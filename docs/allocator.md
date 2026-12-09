@@ -44,8 +44,41 @@ How many allocations of each size the game makes per frame and during a load, an
 which threads. The benchmark is synthetic. The module can count this in a run (hook
 slots 0/2/4 of the vtable with the existing timers) before any replacement is written.
 
-## Candidate fix
+## The large-block allocator (`perpscope/native/bigalloc.h`)
 
-Route blocks over 2048 bytes to a modern allocator with per-thread caches (mimalloc or
-our own size-class cache) by swapping the three vtable slots in memory; keep the
-engine's small-block heap, and keep `Free`/`Realloc` able to tell whose block it is.
+Takes over blocks of 2049 bytes to 4 MiB by swapping the Alloc/Realloc/Free/GetSize
+vtable entries (slots 0/1, 2/3, 4/5, 8) in memory. Smaller and larger blocks stay with
+the engine. tier0 has no direct calls to these functions, only vtable calls, so every
+caller goes through the swapped entries.
+
+- One reserved address range (176 GiB of address space, no memory), 44 size classes
+  (4 per doubling), one 4 GiB span each. A block's class and size follow from its
+  address: no headers, and "ours or the engine's" is one range check.
+- Freed slots are reused last-in-first-out, one short lock per class.
+- Slots of 64 KiB and more: at most 64 MiB of unused ones are kept; beyond that they
+  are given back to the system. Slots under 64 KiB are kept for reuse (their peak).
+- An engine block passed to Realloc stays an engine block.
+- Once installed it cannot be removed (blocks of ours stay alive), so the module must
+  stay loaded.
+
+Offline results, ns per alloc+free through the engine's own vtable:
+
+| Test | Before, 1 / 4 / 8 threads | After, 1 / 4 / 8 threads |
+|---|---|---|
+| 16-64 B | 20 / 224 / 508 | 22 / 170 / 452 (unchanged path) |
+| 512-2048 B | 86 / 238 / 418 | 61 / 230 / 343 (unchanged path) |
+| 4-256 KB | 1224 / 12007 / 39451 | 65 / 338 / 736 |
+| 1-8 MB | 15048 / 55082 / 104021 | 14228 / 64041 / 131406 |
+
+Blocks of 4-256 KB get about 19 times faster on one thread and 35-54 times faster with
+4-8 threads. Blocks over 1 MB do not improve: the test's working set exceeds the 64 MiB
+budget, so they are given back and fetched again like the Windows heap does, and
+everything over 4 MiB still goes to the engine.
+
+Tests (allocbench, all pass): size classes for every size, ownership/GetSize/alignment
+at the borders, Realloc across the engine/ours borders, 8 threads passing 1.2 million
+stamped blocks to each other, and the give-back budget.
+
+Not done: it is not wired into the in-game module, and it has not run in the game. The
+benchmark touches two bytes per block; real code fills the block, so the gain in a real
+load is smaller than these ratios.
