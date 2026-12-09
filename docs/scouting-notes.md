@@ -637,3 +637,17 @@ Leads from the reference, not yet confirmed in the binaries:
 - Lookup-cache invalidation should also cover search-path changes, delete and rename.
 - Allocator contract: the reported size is used as capacity; size of null means total
   heap use.
+
+### Follow-up (same day)
+
+- **Lookup cache invalidation.** RenameFile and CreateDirHierarchy (IFileSystem slots 16
+  and 17, filesystem_stdio 227F0 and 13FB0) now drop every listing. A map load on
+  rp_paralake_city_v6 caused 5 drops; 207,533 of 227,695 probes in the load window were
+  still answered without a system call. Search-path changes and deletes need nothing:
+  the cache is keyed on real folders and only ever answers "not there".
+- **Allocator contract.** Checked against the list above: size of null and foreign
+  blocks go to the engine, the reported size is the whole usable slot, and a failed
+  allocation falls back to the engine. No change needed. The `memory` command's total
+  does not count our blocks.
+- **Self-test** loads a private copy of the module, so the options file in `dist` no
+  longer changes what it installs.

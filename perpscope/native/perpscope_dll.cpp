@@ -1304,20 +1304,28 @@ static void LogBigAlloc()
 extern "C" __declspec(dllexport) const char* PerpScopeSelfTestBigAlloc() { return InstallBigAlloc(); }
 
 // ---- "Not on disk" cache for file lookups (lookupcache.h, docs/filesystem.md) -------------
-// Option lookup_cache=1. Swaps FS_fopen and FS_stat in the file system's vtable (slots at
-// filesystem_stdio B3BD0 and B3C38). Covers everything under the folder that holds the
-// game's folder (so mounted games next to it are included).
-static void** g_lookupSlots[2];
+// Option lookup_cache=1. Swaps four entries of the file system's vtable (filesystem_stdio
+// B37E8): FS_fopen and FS_stat answer from the cache, RenameFile and CreateDirHierarchy
+// drop it. Covers everything under the folder that holds the game's folder (so mounted
+// games next to it are included).
+struct LookupSlot { unsigned slotRva, targetRva; void* hook; void** orig; void** slot; };
+static LookupSlot g_lookupSlots[] = {
+    { 0xB3BD0, 0x28C50, reinterpret_cast<void*>(&lookupcache::HookFopen), reinterpret_cast<void**>(&lookupcache::g_origFopen), nullptr },
+    { 0xB3C38, 0x29A20, reinterpret_cast<void*>(&lookupcache::HookStat), reinterpret_cast<void**>(&lookupcache::g_origStat), nullptr },
+    { 0xB3868, 0x227F0, reinterpret_cast<void*>(&lookupcache::HookRename), reinterpret_cast<void**>(&lookupcache::g_origRename), nullptr },
+    { 0xB3870, 0x13FB0, reinterpret_cast<void*>(&lookupcache::HookMkdir), reinterpret_cast<void**>(&lookupcache::g_origMkdir), nullptr },
+};
+static bool g_lookupOn;
 
 static const char* InstallLookupCache()
 {
     auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
     if (!fs) return "filesystem_stdio.dll not loaded";
-    auto fopenSlot = reinterpret_cast<void**>(fs + 0xB3BD0), statSlot = reinterpret_cast<void**>(fs + 0xB3C38);
-    if (*fopenSlot != fs + 0x28C50 || *statSlot != fs + 0x29A20) return "file system differs from the known build (or is already hooked)";
+    for (auto& s : g_lookupSlots)
+        if (*reinterpret_cast<void**>(fs + s.slotRva) != fs + s.targetRva) return "file system differs from the known build (or is already hooked)";
     char path[MAX_PATH];
     if (!GetModuleFileNameA(reinterpret_cast<HMODULE>(fs), path, MAX_PATH)) return "no module path";
-    for (int up = 0; up < 4; up++)   // ...\common\GarrysMod\bin\win64\filesystem_stdio.dll -> ...\common
+    for (int up = 0; up < 4; up++)   // from .../common/GarrysMod/bin/win64/filesystem_stdio.dll up to .../common
     {
         char* slash = strrchr(path, '\\');
         if (!slash) return "unexpected install path";
@@ -1325,35 +1333,39 @@ static const char* InstallLookupCache()
     }
     lookupcache::SetRoot(path);
     DWORD old;
-    if (!VirtualProtect(fopenSlot, 0x70, PAGE_READWRITE, &old)) return "could not unprotect the vtable";
-    lookupcache::g_origFopen = reinterpret_cast<lookupcache::FopenFn>(*fopenSlot);
-    lookupcache::g_origStat = reinterpret_cast<lookupcache::StatFn>(*statSlot);
-    InterlockedExchangePointer(fopenSlot, reinterpret_cast<void*>(&lookupcache::HookFopen));
-    InterlockedExchangePointer(statSlot, reinterpret_cast<void*>(&lookupcache::HookStat));
-    VirtualProtect(fopenSlot, 0x70, old, &old);
-    g_lookupSlots[0] = fopenSlot; g_lookupSlots[1] = statSlot;
+    if (!VirtualProtect(fs + 0xB37E8, 0x460, PAGE_READWRITE, &old)) return "could not unprotect the vtable";
+    for (auto& s : g_lookupSlots) *s.orig = fs + s.targetRva;
+    // the two that drop the cache first, so no answer is given before they are in place
+    for (int i = 3; i >= 0; i--)
+    {
+        g_lookupSlots[i].slot = reinterpret_cast<void**>(fs + g_lookupSlots[i].slotRva);
+        InterlockedExchangePointer(g_lookupSlots[i].slot, g_lookupSlots[i].hook);
+    }
+    VirtualProtect(fs + 0xB37E8, 0x460, old, &old);
+    g_lookupOn = true;
     Log("lookup cache: on, root %s", path);
     return nullptr;
 }
 
 static void RemoveLookupCache()   // at hand-over to a newer instance
 {
-    if (!g_lookupSlots[0]) return;
+    if (!g_lookupOn) return;
+    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
     DWORD old;
-    if (!VirtualProtect(g_lookupSlots[0], 0x70, PAGE_READWRITE, &old)) return;
-    if (*g_lookupSlots[0] == reinterpret_cast<void*>(&lookupcache::HookFopen)) InterlockedExchangePointer(g_lookupSlots[0], reinterpret_cast<void*>(lookupcache::g_origFopen));
-    if (*g_lookupSlots[1] == reinterpret_cast<void*>(&lookupcache::HookStat)) InterlockedExchangePointer(g_lookupSlots[1], reinterpret_cast<void*>(lookupcache::g_origStat));
-    VirtualProtect(g_lookupSlots[0], 0x70, old, &old);
-    g_lookupSlots[0] = nullptr;
+    if (!fs || !VirtualProtect(fs + 0xB37E8, 0x460, PAGE_READWRITE, &old)) return;
+    for (auto& s : g_lookupSlots)
+        if (*s.slot == s.hook) InterlockedExchangePointer(s.slot, *s.orig);
+    VirtualProtect(fs + 0xB37E8, 0x460, old, &old);
+    g_lookupOn = false;
 }
 
 static void LogLookupCache()
 {
-    if (!g_lookupSlots[0]) return;
+    if (!g_lookupOn) return;
     static uint64_t lastAsked, lastAbsent, lastList;
     uint64_t asked = lookupcache::g_asked, absent = lookupcache::g_absent, listings = lookupcache::g_listings;
-    Log("lookup cache (30 s): %llu disk probes asked, %llu answered 'not there' without a system call, %llu folder listings, %llu not eligible in total",
-        asked - lastAsked, absent - lastAbsent, listings - lastList, lookupcache::g_bypassed.load());
+    Log("lookup cache (30 s): %llu disk probes asked, %llu answered 'not there' without a system call, %llu folder listings, %llu not eligible and %llu full drops in total",
+        asked - lastAsked, absent - lastAbsent, listings - lastList, lookupcache::g_bypassed.load(), lookupcache::g_dropped.load());
     lastAsked = asked; lastAbsent = absent; lastList = listings;
 }
 

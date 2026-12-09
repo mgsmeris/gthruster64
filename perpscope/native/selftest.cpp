@@ -177,6 +177,9 @@ static bool TestLookupCache()
     // a file created behind our back may stay invisible only until the listing expires
     Touch(root + "\\game\\materials\\late.vmt");
     bool stale = lookupcache::Absent((root + "\\game\\materials\\late.vmt").c_str());
+    // ...unless the game renamed something or made a folder: that drops every listing
+    lookupcache::ForgetAll();
+    if (stale && lookupcache::Absent((root + "\\game\\materials\\late.vmt").c_str())) { printf("  still absent after ForgetAll\n"); bad++; }
     // random probes: the cache must never call an existing path absent
     uint32_t s = 77;
     const char* parts[] = { "game", "materials", "models", "addons", "a1", "a2", "a.vmt", "wood.vtf", "x.vmt", "zope", "data" };
@@ -216,7 +219,16 @@ int wmain(int argc, wchar_t** argv)
     std::string relBefore = Run(RelinkScript);
     printf("relink off: %s\n", relBefore.c_str());
 
-    std::wstring dll = std::wstring(argv[1]) + L"\\perpscope-ingame.dll";
+    // Load a private copy: the options file next to the real module must not decide what
+    // this test installs, and a relative folder would not load.
+    wchar_t src[MAX_PATH], tmp[MAX_PATH];
+    if (!GetFullPathNameW(argv[1], MAX_PATH, src, nullptr) || !GetTempPathW(MAX_PATH, tmp)) return 2;
+    std::wstring from = src, to = std::wstring(tmp) + L"gthruster-selftest";
+    CreateDirectoryW(to.c_str(), nullptr);
+    DeleteFileW((to + L"/gthruster-options.txt").c_str());
+    for (const wchar_t* f : { L"/perpscope-ingame.dll", L"/perpscope-gc-sites.txt" })
+        if (!CopyFileW((from + f).c_str(), (to + f).c_str(), FALSE)) { printf("could not copy %ls (%lu)\n", f, GetLastError()); return 2; }
+    std::wstring dll = to + L"/perpscope-ingame.dll";
     HMODULE mod = LoadLibraryW(dll.c_str());
     if (!mod) { printf("module load failed %lu\n", GetLastError()); return 2; }
     auto selftest = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "PerpScopeSelfTest"));

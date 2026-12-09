@@ -182,6 +182,17 @@ inline void Forget(const char* path)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// A rename or a new folder puts a name on disk without a write-mode open, and the hook
+// sees only a relative name. Both are rare, so every listing is dropped.
+inline std::atomic<uint64_t> g_dropped;
+inline void ForgetAll()
+{
+    AcquireSRWLockExclusive(&g_lock);
+    g_dirs.clear();
+    ReleaseSRWLockExclusive(&g_lock);
+    g_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
 // ---- hooks: CFileSystem_Stdio main vtable, slot 125 FS_fopen and slot 138 FS_stat ------------
 using FopenFn = void* (*)(void*, const char*, const char*, unsigned, long long*);
 using StatFn = int (*)(void*, const char*, void*, bool*);
@@ -206,5 +217,24 @@ inline int HookStat(void* self, const char* path, void* buf, bool* fromSteamCach
         return -1;
     }
     return g_origStat(self, path, buf, fromSteamCache);
+}
+
+// IFileSystem slots 16 RenameFile and 17 CreateDirHierarchy (same vtable).
+using RenameFn = bool (*)(void*, const char*, const char*, const char*);
+using MkdirFn = void (*)(void*, const char*, const char*);
+inline RenameFn g_origRename;
+inline MkdirFn g_origMkdir;
+
+inline bool HookRename(void* self, const char* from, const char* to, const char* pathId)
+{
+    bool ok = g_origRename(self, from, to, pathId);
+    ForgetAll();
+    return ok;
+}
+
+inline void HookMkdir(void* self, const char* path, const char* pathId)
+{
+    g_origMkdir(self, path, pathId);
+    ForgetAll();
 }
 }
