@@ -10,9 +10,8 @@ perpscope/bin/
 perpscope/obj/
 perpscope/native/obj/
 
-# Distribution folder: build output and logs; only the tweaks script is source
-perpscope/dist/*
-!perpscope/dist/perpscope-tweaks.lua
+# Distribution folder: build output and logs
+perpscope/dist/
 
 *.log
 *.pdb

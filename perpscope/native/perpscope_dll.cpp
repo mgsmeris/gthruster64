@@ -1,13 +1,14 @@
 ﻿// perpscope-ingame.dll - in-process half of perpscope, loaded into gmod_win64.exe.
 //
 // 1. Finds the client Lua state through lua_shared's ILuaShared interface.
-// 2. Runs work on the game thread by briefly setting a Lua debug hook (LuaJIT allows
-//    lua_sethook from another thread; the hook fires on the game thread).
+// 2. Runs its work on the game thread from a detour at lua_pcall's entry (never through
+//    Lua debug hooks, never from another thread).
 // 3. While perpscope is recording, runs LuaJIT's built-in sampling profiler and emits
 //    every sample (VM state + Lua stack) as an ETW event, so it lands in the same trace
 //    as the CPU samples and frames and the analyzer can merge them by time.
-// 4. Runs perpscope-tweaks.lua (next to this DLL) in the client state whenever a new
-//    client state appears (join / map change).
+// 4. gThruster64's optimizations, all native: userdata relink, GC pause, LuaJIT limits
+//    (NativeSetup), call-site timing, engine profiler reports. It never runs, adds or
+//    changes Lua code: servers see the Lua environment exactly as without it.
 
 #include <windows.h>
 #include <TraceLoggingProvider.h>
@@ -48,6 +49,13 @@ static void* (*p_CreateInterface)(const char*, int*);
 static void (*p_pushcclosure)(lua_State*, int (*)(lua_State*), int);
 static void (*p_setfield)(lua_State*, int, const char*);
 static int (*p_lua_toboolean)(lua_State*, int);
+static int (*p_lua_gc)(lua_State*, int, int);
+static void (*p_getfield)(lua_State*, int, const char*);
+static void (*p_pushstring)(lua_State*, const char*);
+static void (*p_rawget)(lua_State*, int);
+static int (*p_lua_type)(lua_State*, int);
+static int (*(*p_tocfunction)(lua_State*, int))(lua_State*);
+constexpr int LUA_REGISTRYINDEX = -10000;
 constexpr int LUA_GLOBALSINDEX = -10002;
 
 static HMODULE g_self;
@@ -93,7 +101,10 @@ static bool Resolve(HMODULE lua)
            Get(lua, "luaJIT_profile_dumpstack", p_profile_dumpstack) &
            Get(lua, "CreateInterface", p_CreateInterface) &
            Get(lua, "lua_pushcclosure", p_pushcclosure) & Get(lua, "lua_setfield", p_setfield) &
-           Get(lua, "lua_toboolean", p_lua_toboolean);
+           Get(lua, "lua_toboolean", p_lua_toboolean) & Get(lua, "lua_gc", p_lua_gc) &
+           Get(lua, "lua_getfield", p_getfield) & Get(lua, "lua_pushstring", p_pushstring) &
+           Get(lua, "lua_rawget", p_rawget) & Get(lua, "lua_type", p_lua_type) &
+           Get(lua, "lua_tocfunction", p_tocfunction);
     return done;
 }
 
@@ -528,40 +539,9 @@ static void ProfileCallback(void*, lua_State* L, int samples, int vmstate)
         TraceLoggingCountedString(s ? s : "", static_cast<USHORT>(len), "stack"));
 }
 
-// Returns the chunk's first return value if it is a string ("retry": run again later).
-static std::string RunLuaString(lua_State* L, const std::string& code, const char* chunk)
-{
-    int top = p_lua_gettop(L);
-    std::string ret;
-    if (p_luaL_loadbuffer(L, code.data(), code.size(), chunk) != 0 || p_lua_pcall(L, 0, 1, 0) != 0)
-    {
-        const char* err = p_lua_tolstring(L, -1, nullptr);
-        Log("lua error in %s: %s", chunk, err ? err : "?");
-        TraceLoggingWrite(g_tl, "TweakError", TraceLoggingOpcode(12), TraceLoggingString(err ? err : "?", "error"));
-    }
-    else
-    {
-        const char* r = p_lua_tolstring(L, -1, nullptr);
-        if (r) ret = r;
-        Log("ran %s%s%s", chunk, r ? ": " : "", r ? r : "");
-    }
-    p_lua_settop(L, top);
-    return ret;
-}
-static std::atomic<ULONGLONG> g_retryAt{0};   // tweaks asked to run again (GMod not fully loaded)
+static std::atomic<ULONGLONG> g_retryAt{0};   // native setup to run again (GMod not fully loaded)
 
-static std::string ReadFileUtf8(const wchar_t* path)
-{
-    std::string out;
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path, L"rb") != 0 || !f) return out;
-    char buf[8192]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
-    fclose(f);
-    return out;
-}
-
-// perpscope_log(...) in the tweaks script writes its arguments to perpscope-dll.log
+// perpscope_log(...) (selftest only) writes its arguments to perpscope-dll.log
 static int LuaLog(lua_State* L)
 {
     std::string line;
@@ -575,9 +555,6 @@ static int LuaLog(lua_State* L)
     return 0;
 }
 
-// perpscope_gc_type(name, metatable [, relink]): names a userdata type in the histogram;
-// relink = true lets the relink pass move its objects (still only while LuaJIT has
-// cached that the metatable has no __gc).
 // GMod's lua_topointer returns obfuscated addresses, so read the argument's TValue
 // directly: lua_State +0x20 base; GC64 TValue = itype << 47 | GCobj*, table itype 0x1FFF4.
 static const void* TableArg(lua_State* L, int idx)
@@ -589,30 +566,141 @@ static const void* TableArg(lua_State* L, int idx)
     return reinterpret_cast<const void*>(v & ((1ull << 47) - 1));
 }
 
-static int LuaGcType(lua_State* L)
+// Names a userdata type in the histogram; relink = true lets the relink pass move its
+// objects (still only while LuaJIT has cached that the metatable has no __gc).
+static void RegisterType(const char* name, const void* mt, bool relink)
 {
-    const char* name = p_lua_tolstring(L, 1, nullptr);
-    const void* mt = TableArg(L, 2);
-    if (!name || !mt) { Log("perpscope_gc_type: need a name and a table"); return 0; }
-    bool relink = p_lua_toboolean(L, 3) != 0;
     int i = 0;
     while (i < g_nTypes && g_types[i].mt != mt) i++;
-    if (i == g_nTypes) { if (g_nTypes == MaxTypes) return 0; g_nTypes++; }
+    if (i == g_nTypes) { if (g_nTypes == MaxTypes) return; g_nTypes++; }
     g_types[i].mt = mt; g_types[i].relink = relink;
     strncpy_s(g_types[i].name, name, _TRUNCATE);
     RelinkReset();
     Log("gc type %s mt %p%s", name, mt, relink ? " (relink)" : "");
-    return 0;
 }
 
-// perpscope_gc_relink(on): turns the relink pass on or off; logs the next userdata histogram.
-static int LuaGcRelink(lua_State* L)
+static void SetRelink(bool on)
 {
-    g_relinkOn = p_lua_toboolean(L, 1) != 0;
+    g_relinkOn = on;
     RelinkReset();
     g_histLeft = 1;
-    Log("relink %s", g_relinkOn ? "on" : "off");
-    return 0;
+    Log("relink %s", on ? "on" : "off");
+}
+
+// ---- Native setup (gThruster64) ------------------------------------------------------
+// Everything gThruster64 changes in the client Lua state, done through LuaJIT's C API on
+// the game thread. No Lua code runs and nothing is added to the Lua environment: the
+// module only reads the registry (where GMod keeps its metatables) and calls LuaJIT's own
+// C functions. Servers see the same globals, hooks and functions as without it.
+
+// registry[name] as a table pointer (stack left as it was); null if it isn't a table
+static const void* RegistryTable(lua_State* L, const char* name)
+{
+    int top = p_lua_gettop(L);
+    p_getfield(L, LUA_REGISTRYINDEX, name);   // the registry has no metatable: no metamethods run
+    const void* t = TableArg(L, top + 1);
+    p_lua_settop(L, top);
+    return t;
+}
+
+// rawget(registry[name], key) ~= nil, without metamethods
+static bool RegistryRawHas(lua_State* L, const char* name, const char* key)
+{
+    int top = p_lua_gettop(L);
+    p_getfield(L, LUA_REGISTRYINDEX, name);
+    bool has = false;
+    if (TableArg(L, top + 1))
+    {
+        p_pushstring(L, key);
+        p_rawget(L, top + 1);
+        has = p_lua_type(L, -1) != 0;   // LUA_TNIL
+    }
+    p_lua_settop(L, top);
+    return has;
+}
+
+static bool InModule(const void* p, const wchar_t* module)
+{
+    auto base = reinterpret_cast<const unsigned char*>(GetModuleHandleW(module));
+    if (!base || !p) return false;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    return p >= base && p < base + nt->OptionalHeader.SizeOfImage;
+}
+
+// LuaJIT's limits: the defaults (1000 traces, 512 KB machine code) are small for a big
+// gamemode, and once full LuaJIT throws away ALL compiled code. Calls LuaJIT's own
+// jit.opt.start C function directly with the arguments; if anything has replaced it with
+// a Lua function, it is left alone (that would run Lua code).
+static bool SetJitLimits(lua_State* L)
+{
+    int top = p_lua_gettop(L);
+    bool ok = false;
+    p_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
+    if (TableArg(L, top + 1))
+    {
+        p_pushstring(L, "jit.opt");
+        p_rawget(L, top + 1);
+        if (TableArg(L, top + 2))
+        {
+            p_pushstring(L, "start");
+            p_rawget(L, top + 2);
+            auto fn = p_tocfunction(L, top + 3);
+            if (fn && InModule(reinterpret_cast<const void*>(fn), L"lua_shared.dll"))
+            {
+                p_pushstring(L, "maxtrace=20000");
+                p_pushstring(L, "maxrecord=20000");
+                p_pushstring(L, "maxmcode=65536");
+                if (p_lua_pcall(L, 3, 0, 0) == 0) ok = true;
+                else { const char* e = p_lua_tolstring(L, -1, nullptr); Log("jit limits: %s", e ? e : "error"); }
+            }
+            else Log("jit limits: jit.opt.start is not LuaJIT's own function, left alone");
+        }
+    }
+    p_lua_settop(L, top);
+    return ok;
+}
+
+// Userdata types: the relink moves Vector/Angle/VMatrix (only while they have no __gc);
+// the other names only label the userdata histogram in perpscope-dll.log.
+static const char* const g_relinkNames[] = { "Vector", "Angle", "VMatrix" };
+static const char* const g_labelNames[] = { "Entity", "Player", "Weapon", "Vehicle", "NPC", "NextBot", "CSEnt",
+    "PhysObj", "IMaterial", "ITexture", "IMesh", "CEffectData", "CTakeDamageInfo", "CLuaEmitter", "CLuaParticle",
+    "CNewParticleEffect", "CSoundPatch", "ConVar", "CUserCmd", "CMoveData", "Panel", "ProjectedTexture",
+    "pixelvis_handle_t", "bf_read", "IGModAudioChannel", "File", "SurfaceInfo", "CLuaLocomotion" };
+
+// Returns false while GMod hasn't created its metatables yet (run again later).
+static lua_State* g_setupFor;
+static bool g_jitRaised;
+static bool NativeSetup(lua_State* L)
+{
+    if (g_setupFor == L) return true;
+    if (!RegistryTable(L, "Vector")) return false;   // GMod's types not registered yet
+    g_setupFor = L;
+    g_nTypes = 0;
+    for (auto name : g_relinkNames)
+        if (auto mt = RegistryTable(L, name))
+        {
+            bool gc = RegistryRawHas(L, name, "__gc");
+            RegisterType(name, mt, !gc);
+            if (gc) Log("%s has __gc: not relinked", name);
+        }
+    for (auto name : g_labelNames)
+        if (auto mt = RegistryTable(L, name)) RegisterType(name, mt, false);
+    SetRelink(true);
+    int oldPause = p_lua_gc(L, 6, 200);   // LUA_GCSETPAUSE: next cycle when the heap doubles
+    bool jit = g_jitRaised = SetJitLimits(L);
+    Log("native setup: %d types, relink on, gc pause %d -> 200, jit limits %s", g_nTypes, oldPause,
+        jit ? "raised" : "unchanged");
+    return true;
+}
+
+// perpscope_native_setup() (selftest only): NativeSetup on the test's state; returns its result.
+static int LuaNativeSetup(lua_State* L)
+{
+    g_setupFor = nullptr;
+    p_lua_settop(L, 0);
+    p_pushstring(L, !NativeSetup(L) ? "not ready" : g_jitRaised ? "ok" : "ok, jit unchanged");
+    return 1;
 }
 
 // perpscope_gc_pass(): one relink pass now (tests).
@@ -622,34 +710,17 @@ static int LuaGcPass(lua_State* L)
     return 0;
 }
 
-static void RegisterLua(lua_State* L, bool test)
-{
-    p_pushcclosure(L, LuaLog, 0);     p_setfield(L, LUA_GLOBALSINDEX, "perpscope_log");
-    p_pushcclosure(L, LuaGcType, 0);  p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_type");
-    p_pushcclosure(L, LuaGcRelink, 0); p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_relink");
-    if (test) { p_pushcclosure(L, LuaGcPass, 0); p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_pass"); }
-}
-
 // Test hooks for native\selftest.cpp: perpscope_* functions in a state the caller owns.
+// Never registered in the game.
 extern "C" __declspec(dllexport) int PerpScopeRegister(lua_State* L)
 {
     if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return 0;
-    RegisterLua(L, true);
+    p_pushcclosure(L, LuaLog, 0);         p_setfield(L, LUA_GLOBALSINDEX, "perpscope_log");
+    p_pushcclosure(L, LuaNativeSetup, 0); p_setfield(L, LUA_GLOBALSINDEX, "perpscope_native_setup");
+    p_pushcclosure(L, LuaGcPass, 0);      p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_pass");
     return 1;
 }
 extern "C" __declspec(dllexport) unsigned long long PerpScopeRelinked() { LogRelinkSummary(); return g_relinked; }
-
-static FILETIME g_tweaksTime;
-static bool TweaksChanged()
-{
-    wchar_t path[MAX_PATH];
-    swprintf_s(path, L"%sperpscope-tweaks.lua", g_dir);
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a)) return false;
-    if (CompareFileTime(&a.ftLastWriteTime, &g_tweaksTime) == 0) return false;
-    g_tweaksTime = a.ftLastWriteTime;
-    return true;
-}
 
 // Scheduling (gThruster64): Windows may run the game at reduced clocks under power
 // throttling (EcoQoS) and treats the game thread like any other. Opt the process out of
@@ -801,13 +872,8 @@ static void RunTasks(lua_State* main)
         PatchGcSites();
         VprofStart();
         TuneScheduling();
-        wchar_t path[MAX_PATH];
-        swprintf_s(path, L"%sperpscope-tweaks.lua", g_dir);
-        auto code = ReadFileUtf8(path);
-        RegisterLua(main, false);
         static int retries = 0;
-        if (!code.empty() && RunLuaString(main, code, "=perpscope-tweaks.lua") == "retry" && ++retries <= 120)
-            g_retryAt = GetTickCount64() + 1000;
+        if (!NativeSetup(main) && ++retries <= 120) g_retryAt = GetTickCount64() + 1000;
         TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
     }
     if (tasks & TaskVprof) VprofReport();
@@ -1018,11 +1084,10 @@ static DWORD WINAPI Main(LPVOID)
         {
             if (g_profiling) { g_profiling = false; Log("client state changed while profiling"); }
             g_L = L; g_iface = iface;
-            if (L) { Log("client state %p (interface %p)", L, iface); TweaksChanged(); Schedule(TaskInit); }
+            if (L) { Log("client state %p (interface %p)", L, iface); Schedule(TaskInit); }
             else Log("no client state");
             wantProf = false;
         }
-        if (L && TweaksChanged() && g_L.load() == L) Schedule(TaskInit);   // edited: run it again
         if (L && g_retryAt && GetTickCount64() >= g_retryAt) { g_retryAt = 0; Schedule(TaskInit); }
         static DWORD lastSummary = GetTickCount();
         if (GetTickCount() - lastSummary >= 30000)

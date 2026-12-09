@@ -41,14 +41,20 @@ return tostring(acc) .. " keep=" .. #keep .. " kb=" .. math.floor(collectgarbage
 // list; proxies with __gc are whitelisted too but must stay (the nomm gate) and every
 // one of them must still be finalized.
 static const char* RelinkScript = R"LUA(
-local relink = perpscope_gc_pass ~= nil
-local pmt = {}
+local relink = perpscope_native_setup ~= nil
+-- metatables made the way GMod makes them (luaL_newmetatable_type: registry[name]); the
+-- native setup must relink Vector (no __gc) and leave Angle (given a __gc here) alone
+if relink and perpscope_native_setup() ~= "not ready" then error("setup ran without a Vector metatable") end
+local pmt = mkmeta("Vector")
 pmt.__index = function(u, k) return 2 end
-local fmt = {}
+local fmt = mkmeta("Angle")
 local finals = 0
 fmt.__gc = function() finals = finals + 1 end
 if relink then
-  perpscope_gc_type("Plain", pmt, true); perpscope_gc_type("Fin", fmt, true); perpscope_gc_relink(true)
+  local r = perpscope_native_setup()
+  if r ~= "ok" then error("native setup: " .. tostring(r)) end
+  if collectgarbage("setpause", 200) ~= 200 then error("gc pause not set") end
+  for k in pairs(_G) do if type(k) == "string" and k:find("^gThruster") then error("global added: " .. k) end end
 end
 local acc, keep, created = 0, {}, 0
 for round = 1, 40 do
@@ -88,6 +94,16 @@ static int MkUd(lua_State* L)
     return 1;
 }
 
+static void (*p_newmetatable_type)(lua_State*, const char*, int);
+
+// mkmeta(name): GMod's way of creating a type's metatable (stored in the registry by name)
+static int MkMeta(lua_State* L)
+{
+    const char* name = p_tolstring(L, 1, nullptr);
+    p_newmetatable_type(L, name, 100);
+    return 1;
+}
+
 static int (*p_testPcall)(lua_State*, int);
 
 static std::string Run(const char* script = Script, bool reg = false, bool hookTasks = false)
@@ -96,6 +112,7 @@ static std::string Run(const char* script = Script, bool reg = false, bool hookT
     p_openlibs(L);
     if (hookTasks && p_testPcall(L, 1) < 0) return "ERROR pcall hook";
     p_pushcclosure(L, MkUd, 0); p_setfield(L, -10002, "mkud");
+    p_pushcclosure(L, MkMeta, 0); p_setfield(L, -10002, "mkmeta");
     if (reg) p_register(L);
     std::string out;
     if (p_loadbuffer(L, script, strlen(script), "=selftest") != 0 || p_pcall(L, 0, 1, 0) != 0)
@@ -126,7 +143,7 @@ int wmain(int argc, wchar_t** argv)
               Get(lua, "lua_tolstring", p_tolstring) & Get(lua, "lua_settop", p_settop) & Get(lua, "lua_close", p_close) &
               Get(lua, "lua_newuserdata", p_newuserdata) & Get(lua, "lua_pushvalue", p_pushvalue) &
               Get(lua, "lua_setmetatable", p_setmetatable) & Get(lua, "lua_pushcclosure", p_pushcclosure) &
-              Get(lua, "lua_setfield", p_setfield);
+              Get(lua, "lua_setfield", p_setfield) & Get(lua, "luaL_newmetatable_type", p_newmetatable_type);
     if (!ok) return 2;
 
     std::string before = Run();
