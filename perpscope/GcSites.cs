@@ -59,6 +59,15 @@ static class GcSites
             ("client", true, 0x67F3B0, 0x108A00, "lua emitter: simulate"),
             ("client", true, 0x67F3B8, 0x1082E0, "lua emitter: render"),
             ("client", true, 0x6DF4E8, 0x29A210, "simple emitter: simulate"),
+            // asset loading (docs/loading-pipeline.md)
+            ("materialsystem", false, 0x3D4A4, 0x3FD70, "load: texture (whole)"),
+            ("materialsystem", false, 0x3FF07, 0x3ECF0, "load: texture file+process"),
+            ("materialsystem", false, 0xFAD1, 0x10210, "load: material file (.vmt)"),
+            ("datacache", false, 0xF3F2, 0x13180, "load: model hardware data"),
+            ("datacache", false, 0xF71F, 0x13180, "load: model vertex data"),
+            ("datacache", false, 0x1527C, 0x13180, "load: model collision"),
+            ("datacache", false, 0x14979, 0x13180, "load: model data (14620)"),
+            ("datacache", false, 0xBA6C, 0x13180, "load: model data (B98F)"),
         };
         // interface slots, resolved by the module at run time: (global holding the interface, slot)
         //   954680 slot 4: IEngineTrace::TraceRay (Lua particle collision, also every other client trace)

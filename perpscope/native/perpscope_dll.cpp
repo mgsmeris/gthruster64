@@ -367,10 +367,10 @@ static void PatchGcSites()
     if (_wfopen_s(&f, path, L"r") != 0 || !f) { Log("GC timing: no site list"); return; }
     // stubs must sit within 2 GB of the module whose call is patched: one page per module
     struct Mod { char name[32]; unsigned char* base; unsigned char* stubs; int used; };
-    Mod mods[4] = {}; int nMods = 0;
+    Mod mods[8] = {}; int nMods = 0;
     auto modFor = [&](const char* name) -> Mod* {
         for (int m = 0; m < nMods; m++) if (strcmp(mods[m].name, name) == 0) return &mods[m];
-        if (nMods == 4) return nullptr;
+        if (nMods == 8) return nullptr;
         char file[48]; sprintf_s(file, "%s.dll", name);
         auto b = reinterpret_cast<unsigned char*>(GetModuleHandleA(file));
         if (!b) return nullptr;

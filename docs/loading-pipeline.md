@@ -41,6 +41,17 @@ No background loading exists. The only related strings are `mat_queue_mode`,
 Direct3D the first time something uses it, on the game thread (the Direct3D calls are
 forwarded to the material system's thread in queued mode).
 
+Functions found (materialsystem.dll):
+
+| RVA | What it is |
+|---|---|
+| sub_3FD70 | texture load, whole (called at 3D4A4 from the texture's download path) |
+| sub_3ECF0 | reads and processes the `.vtf` / `.hdr.vtf` file (called at 3FF07) |
+| sub_10210 | reads a `.vmt` material file, applies patches (called at FAD1 from sub_F850, the material's variable setup) |
+
+Timers for these and for the model data loads (datacache 13180 call sites) are in the
+module's site list as `load: ...`; they also show up per hitch frame.
+
 ## What we don't know yet
 
 Which part of a load actually takes the time in a hitch frame: file read, mesh
