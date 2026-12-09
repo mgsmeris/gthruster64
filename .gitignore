@@ -17,3 +17,6 @@ perpscope/dist/
 *.pdb
 *.ilk
 .vs/
+
+# Reference tree: read only, never commit
+sdk2013/

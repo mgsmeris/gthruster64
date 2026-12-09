@@ -604,3 +604,36 @@ Not controlled: the game window was in the foreground in run C and in the backgr
 run D, and the not-found burst after spawn did not recur in D, so the hitch counts are
 not a clean before/after. The per-open cost in the load window (0.134 ms -> 0.056 ms) is
 the comparable figure. Not checked: whether anything looked wrong on screen.
+
+## Reference tree study (9 Dec 2026)
+
+The `sdk2013/` folder (the nillerusr source-engine tree) was read as a reference only.
+Nothing from it is copied into this project and it is not committed. Every detail below
+that a patch relies on was confirmed in the game's own binaries.
+
+Confirmed in the game's binaries:
+
+- **Lock sleep.** tier0 `CThreadFastMutex::Lock` (rva B8F0): after two spin phases of
+  0x2000 tries it asks for the thread's priority (B9AB); above normal makes the final
+  wait `Sleep(1)`, otherwise `Sleep(0)`. The module no longer raises the game thread.
+  Two 90 s runs on rp_paralake_city_v6 (normal against above normal) both had 4 frames
+  of 30 ms or more, so the change is based on the code, not on a measured difference.
+- **Worker limit.** vstdlib `CThreadPool::Start` (rva 7B80): logical processors, halved
+  when tier0 reports hyper-threading, minus one, cut to 3 (7BE0-7BF2). tier0 reports
+  16 logical and no hyper-threading on the Ryzen 7 260; the live pool has 3 workers.
+  `-threads N` is read in the one-argument start (rva 9A00). Not changed yet: what the
+  pool's jobs cost per frame has not been measured.
+- **No texture streaming.** The reference's low-resolution-first loader has no trace in
+  the game's materialsystem.dll (none of its settings or file names).
+- **Interface versions** match the reference for the file system, model cache, studio
+  renderer, data cache and shader API; the material system is 080 against 081.
+
+Leads from the reference, not yet confirmed in the binaries:
+
+- File lookups on full paths copy the whole search-path list under a lock about three
+  times per folder tried.
+- The model cache may process finished loads once per host frame (the earlier binary
+  reading found no such pump).
+- Lookup-cache invalidation should also cover search-path changes, delete and rename.
+- Allocator contract: the reported size is used as capacity; size of null means total
+  heap use.

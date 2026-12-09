@@ -725,8 +725,11 @@ extern "C" __declspec(dllexport) int PerpScopeRegister(lua_State* L)
 extern "C" __declspec(dllexport) unsigned long long PerpScopeRelinked() { LogRelinkSummary(); return g_relinked; }
 
 // Scheduling (gThruster64): Windows may run the game at reduced clocks under power
-// throttling (EcoQoS) and treats the game thread like any other. Opt the process out of
-// throttling and raise the game thread one step. Runs on the game thread.
+// throttling (EcoQoS); opt the process out. The game thread stays at normal priority:
+// tier0's CThreadFastMutex::Lock (rva B9A6) asks for the thread's priority once its spin
+// phase is spent and, when it is above normal, waits with Sleep(1) instead of Sleep(0),
+// so a raised game thread stalls a whole millisecond on any long-held engine lock.
+// Runs on the game thread.
 static void TuneScheduling()
 {
     static bool done = false;
@@ -737,8 +740,23 @@ static void TuneScheduling()
     pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     pt.StateMask = 0;   // controlled and off
     BOOL a = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt);
-    BOOL b = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    Log("scheduling: power throttling off %s, game thread above normal %s", a ? "ok" : "failed", b ? "ok" : "failed");
+    Log("scheduling: power throttling off %s, game thread priority %d", a ? "ok" : "failed", GetThreadPriority(GetCurrentThread()));
+}
+
+// The engine's job pool (vstdlib g_pThreadPool) sizes itself in CThreadPool::Start
+// (rva 7B80): logical processors minus one, cut to 3 workers unless -threads is given.
+// Report the live count so the limit is measured before anything changes it. The pool's
+// count getter (rva 85C0) is "mov eax,[rcx+148h]; ret"; the field is read directly after
+// checking those bytes. Measured Dec 2026 on 16 logical processors: 3 workers.
+static void LogThreadPool()
+{
+    HMODULE vs = GetModuleHandleW(L"vstdlib.dll");
+    auto pp = vs ? reinterpret_cast<void**>(GetProcAddress(vs, "g_pThreadPool")) : nullptr;
+    static const unsigned char code[] = { 0x8B, 0x81, 0x48, 0x01, 0x00, 0x00, 0xC3 };
+    if (!pp || !*pp || memcmp(reinterpret_cast<unsigned char*>(vs) + 0x85C0, code, sizeof code))
+    { Log("thread pool: unknown vstdlib build; not read"); return; }
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    Log("thread pool: %d workers on %lu logical processors", *reinterpret_cast<int*>(static_cast<char*>(*pp) + 0x148), si.dwNumberOfProcessors);
 }
 
 // ---- running work on the game thread ------------------------------------------------
@@ -1055,11 +1073,15 @@ static void RunTasks(lua_State* main)
         PatchGcSites();
         VprofStart();
         TuneScheduling();
+        LogThreadPool();
         static int retries = 0;
         if (!NativeSetup(main) && ++retries <= 120) g_retryAt = GetTickCount64() + 1000;
         TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
     }
-    if (tasks & TaskVprof) { VprofReport(); HitchSummary(); }
+    if (tasks & TaskVprof)
+    {
+        VprofReport(); HitchSummary();
+    }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
