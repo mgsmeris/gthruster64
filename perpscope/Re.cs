@@ -239,6 +239,23 @@ static class Re
         }
     }
 
+    /// <summary>perpscope rexref module RVA [LEN]: instructions that reference data in [RVA, RVA+LEN).</summary>
+    public static void DataRefs(string module, uint rva, uint len)
+    {
+        var img = new PeImage(FindDll(module));
+        for (int i = 0; i < img.FuncBegin.Length; i++)
+        {
+            if (i > 0 && img.FuncBegin[i] == img.FuncBegin[i - 1]) continue;
+            foreach (var ins in img.Decode(img.FuncBegin[i], img.FuncEnd[i]))
+            {
+                if (!ins.IsIPRelativeMemoryOperand) continue;
+                uint t = img.Rva(ins.IPRelativeMemoryAddress);
+                if (t >= rva && t < rva + len)
+                    Console.WriteLine($"  {img.NameOf(img.FuncBegin[i])}  at {img.Rva(ins.IP):X}  {ins}");
+            }
+        }
+    }
+
     static string Trunc(string s) => s.Length > 60 ? s[..57] + "..." : s;
 
     static (List<string> strings, List<string> calls) Scan(PeImage img, uint begin, uint end)

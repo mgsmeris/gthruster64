@@ -72,6 +72,10 @@ Captures are written to .\captures\ by default.
                     Re.Run(opts.Positional[0], opts.Get("callers") != null, opts.Get("dis") != null,
                         opts.Get("len") is string l ? Convert.ToUInt32(l, 16) : 0);
                     return 0;
+                case "rexref": // debug: code referencing data: perpscope rexref datacache 6E6E0 [len]
+                    Re.DataRefs(opts.Positional[0], Convert.ToUInt32(opts.Positional[1], 16),
+                        opts.Positional.Count > 2 ? Convert.ToUInt32(opts.Positional[2], 16) : 8);
+                    return 0;
                 case "restr": // debug: functions referencing a string: perpscope restr lua_shared abort
                     Re.StrRefs(opts.Positional[0], opts.Positional[1]);
                     return 0;
