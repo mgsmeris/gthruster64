@@ -68,6 +68,11 @@ static class GcSites
             ("datacache", false, 0x1527C, 0x13180, "load: model collision"),
             ("datacache", false, 0x14979, 0x13180, "load: model data (14620)"),
             ("datacache", false, 0xBA6C, 0x13180, "load: model data (B98F)"),
+            // file system, calls from other modules (IBaseFileSystem vtable of CFileSystem_Stdio)
+            ("filesystem_stdio", true, 0xB3C80, 0x1EEE0, "file: open"),
+            ("filesystem_stdio", true, 0xB3CC0, 0x14B80, "file: exists"),
+            ("filesystem_stdio", true, 0xB3CD8, 0x19A40, "file: time"),
+            ("filesystem_stdio", true, 0xB3CE0, 0x20C10, "file: read whole"),
         };
         // interface slots, resolved by the module at run time: (global holding the interface, slot)
         //   954680 slot 4: IEngineTrace::TraceRay (Lua particle collision, also every other client trace)

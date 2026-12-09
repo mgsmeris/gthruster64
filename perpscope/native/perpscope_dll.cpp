@@ -898,6 +898,79 @@ static void HitchWalkGuarded(void* root, double minMs)
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("hitch: profiler walk failed"); }
 }
 
+// ---- File-open log (option diag_file_opens=1) ---------------------------------------------
+// Diagnostic: wraps IBaseFileSystem::Open of CFileSystem_Stdio (vtable slot at
+// filesystem_stdio B3C80) and records every open the game thread makes in the current
+// frame: name, search path id, time, found or not. A hitch frame lists the slowest ones.
+struct OpenRec { char name[100]; char pathId[16]; float ms; bool ok; };
+static OpenRec g_opens[768];
+static int g_nOpens, g_openCount, g_openFailed;
+static uint64_t g_openTicks, g_openFailTicks;
+static uint64_t g_openTotCount, g_openTotFailed, g_openTotTicks, g_openTotFailTicks;
+using OpenFn = void* (*)(void*, const char*, const char*, const char*);
+static OpenFn g_origOpen;
+static void** g_openSlot;
+
+static void* OpenHook(void* self, const char* name, const char* options, const char* pathId)
+{
+    if (GetCurrentThreadId() != g_gameTid) return g_origOpen(self, name, options, pathId);
+    uint64_t t0 = __rdtsc();
+    void* h = g_origOpen(self, name, options, pathId);
+    uint64_t t = __rdtsc() - t0;
+    g_openCount++; g_openTicks += t;
+    if (!h) { g_openFailed++; g_openFailTicks += t; }
+    if (g_nOpens < 768)
+    {
+        OpenRec& r = g_opens[g_nOpens++];
+        size_t n = name ? strlen(name) : 0;
+        strncpy_s(r.name, name ? name + (n > 99 ? n - 99 : 0) : "(null)", _TRUNCATE);
+        strncpy_s(r.pathId, pathId ? pathId : "(any)", _TRUNCATE);
+        r.ms = static_cast<float>(t / g_tscMs); r.ok = h != nullptr;
+    }
+    return h;
+}
+
+static bool OptionOn(const char* key);
+
+static void InstallOpenLog()   // game thread, before the timing sites are patched
+{
+    if (g_openSlot || !OptionOn("diag_file_opens")) return;
+    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    if (!fs) return;
+    auto slot = reinterpret_cast<void**>(fs + 0xB3C80);
+    DWORD old;
+    if (*slot != fs + 0x1EEE0 || !VirtualProtect(slot, 8, PAGE_READWRITE, &old)) { Log("file-open log: slot differs from the known build"); return; }
+    g_origOpen = reinterpret_cast<OpenFn>(*slot);
+    InterlockedExchangePointer(slot, reinterpret_cast<void*>(&OpenHook));
+    VirtualProtect(slot, 8, old, &old);
+    g_openSlot = slot;
+    Log("file-open log: on");
+}
+
+static void RemoveOpenLog()
+{
+    DWORD old;
+    if (!g_openSlot || *g_openSlot != reinterpret_cast<void*>(&OpenHook) || !VirtualProtect(g_openSlot, 8, PAGE_READWRITE, &old)) return;
+    InterlockedExchangePointer(g_openSlot, reinterpret_cast<void*>(g_origOpen));
+    VirtualProtect(g_openSlot, 8, old, &old);
+    g_openSlot = nullptr;
+}
+
+static void OpenLogFrame(bool hitch)
+{
+    if (!g_openSlot) return;
+    if (hitch && g_openCount)
+    {
+        Log("hitch   file opens: %d (%d not found), %.1f ms (%.1f ms on not-found)", g_openCount, g_openFailed,
+            g_openTicks / g_tscMs, g_openFailTicks / g_tscMs);
+        std::sort(g_opens, g_opens + g_nOpens, [](const OpenRec& a, const OpenRec& b) { return a.ms > b.ms; });
+        for (int i = 0; i < g_nOpens && i < 14; i++)
+            Log("hitch     %6.2f ms %-9s %-6s %s", g_opens[i].ms, g_opens[i].ok ? "found" : "NOT FOUND", g_opens[i].pathId, g_opens[i].name);
+    }
+    g_openTotCount += g_openCount; g_openTotFailed += g_openFailed; g_openTotTicks += g_openTicks; g_openTotFailTicks += g_openFailTicks;
+    g_nOpens = g_openCount = g_openFailed = 0; g_openTicks = g_openFailTicks = 0;
+}
+
 static void HitchCheck()
 {
     if (!g_vp.prof || !g_vpStarted) return;
@@ -914,8 +987,8 @@ static void HitchCheck()
         if (g_hitchLogged < 25)   // per 30 s window: loading screens can produce hundreds
         {
             g_hitchLogged++;
-            Log("hitch: %.1f ms frame (frame %d); stages >= %.1f ms:", ms, frame, (std::max)(2.0, ms * 0.08));
-            HitchWalkGuarded(g_vp.root(g_vp.prof), (std::max)(2.0, ms * 0.08));
+            Log("hitch: %.1f ms frame (frame %d); stages >= %.1f ms:", ms, frame, (std::max)(1.0, ms * 0.03));
+            HitchWalkGuarded(g_vp.root(g_vp.prof), (std::max)(1.0, ms * 0.03));
             for (int i = 0; i < g_nSites; i++)
             {
                 double siteMs = (g_sites[i].ticks.load() - g_siteTicksAtFrame[i]) / g_tscMs;
@@ -923,6 +996,7 @@ static void HitchCheck()
             }
         }
     }
+    OpenLogFrame(!first && ms >= HitchMs && g_hitchLogged <= 25);
     for (int i = 0; i < g_nSites; i++) g_siteTicksAtFrame[i] = g_sites[i].ticks.load();
 }
 
@@ -932,6 +1006,41 @@ static void HitchSummary()
     if (g_hitchFrames) Log("hitches: %d frames >= %.0f ms in the last 30 s, worst %.1f ms (%d logged)", g_hitchFrames,
         HitchMs, g_hitchWorstMs, g_hitchLogged);
     g_hitchFrames = g_hitchLogged = 0; g_hitchWorstMs = 0;
+    if (g_openSlot)
+    {
+        Log("file opens (game thread, 30 s): %llu, %llu not found, %.0f ms total, %.0f ms on not-found", g_openTotCount, g_openTotFailed,
+            g_openTotTicks / g_tscMs, g_openTotFailTicks / g_tscMs);
+        g_openTotCount = g_openTotFailed = g_openTotTicks = g_openTotFailTicks = 0;
+    }
+}
+
+// ---- Background model loading -------------------------------------------------------------
+// Option async_models=1. The model cache can read mesh and animation files in the
+// background instead of blocking the game thread, but the settings for it are hidden
+// (docs/loading-pipeline.md). This calls the cache's own SetAsyncLoad for hardware data
+// (which also covers vertex data) and animation blocks. Collision stays synchronous.
+// Game thread only: it sets ConVars.
+static bool OptionOn(const char* key);
+
+static void ApplyModelAsync()
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    if (!OptionOn("async_models")) return;
+    auto dc = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"datacache.dll"));
+    auto create = dc ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(dc), "CreateInterface")) : nullptr;
+    void* cache = create ? create("MDLCache004", nullptr) : nullptr;
+    if (!cache) { Log("async models: model cache interface not found"); return; }
+    // CMDLCache::SetAsyncLoad of the known build, found by address and code in the vtable
+    static const unsigned char code[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x32, 0xDB, 0x41, 0x0F, 0xB6, 0xF8 };
+    auto vt = *reinterpret_cast<unsigned char***>(cache);
+    bool (*set)(void*, int, bool) = nullptr;
+    for (int i = 0; i < 64 && InModule(vt[i], L"datacache.dll"); i++)
+        if (vt[i] == dc + 0x133D0 && !memcmp(vt[i], code, sizeof code)) set = reinterpret_cast<bool (*)(void*, int, bool)>(vt[i]);
+    if (!set) { Log("async models: SetAsyncLoad differs from the known build; left off"); return; }
+    bool mesh = set(cache, 1, true), anims = set(cache, 3, true);
+    Log("async models: on (mesh was %d, animations was %d)", mesh, anims);
 }
 
 static void RunTasks(lua_State* main)
@@ -939,7 +1048,9 @@ static void RunTasks(lua_State* main)
     int tasks = g_tasks.exchange(0);
     if (tasks & TaskInit)
     {
+        ApplyModelAsync();
         g_gameTid = GetCurrentThreadId();
+        InstallOpenLog();
         PatchGcSites();
         VprofStart();
         TuneScheduling();
@@ -948,7 +1059,7 @@ static void RunTasks(lua_State* main)
         TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
     }
     if (tasks & TaskVprof) { VprofReport(); HitchSummary(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
