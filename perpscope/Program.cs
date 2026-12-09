@@ -1,0 +1,137 @@
+using System.Globalization;
+
+namespace PerpScope;
+
+static class Program
+{
+    const string Usage = """
+perpscope - external frame profiler for Garry's Mod (ETW, no game memory access)
+
+  perpscope capture [max-seconds] [--name NAME] [--interval-ms 1] [--now]
+      Record (admin) then analyze. Start it any time: it waits for the game,
+      then F11 in game starts and stops the recording. F9 marks a stutter.
+      max-seconds is a safety stop (default 600). --now starts immediately.
+      Shows a live overlay over the game; --no-overlay turns it off, F6 hides it.
+
+  perpscope record [max-seconds] [--out FILE.etl] [--interval-ms 1] [--now]
+      Same, without the analysis.
+
+  perpscope live
+      Overlay only (live frame times + where they go), no recording.
+
+  perpscope analyze FILE.etl [--out report.html] [--process gmod]
+      Build the per-frame report (also writes FILE.summary.json).
+
+Captures are written to .\captures\ by default.
+""";
+
+    static int Main(string[] args)
+    {
+        CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        if (args.Length == 0) { Console.WriteLine(Usage); return 1; }
+
+        var opts = Opts.Parse(args.Skip(1).ToArray());
+        try
+        {
+            switch (args[0].ToLowerInvariant())
+            {
+                case "record":
+                {
+                    var etl = opts.Get("out") ?? DefaultEtl(opts.Get("name"));
+                    return Recorder.Record(etl, opts.Seconds(600), opts.Double("interval-ms", 1.0), opts.Get("now") != null, opts.Get("no-overlay") == null, opts.Get("no-inject") == null) ? 0 : 2;
+                }
+                case "capture":
+                {
+                    var etl = DefaultEtl(opts.Get("name"));
+                    if (!Recorder.Record(etl, opts.Seconds(600), opts.Double("interval-ms", 1.0), opts.Get("now") != null, opts.Get("no-overlay") == null, opts.Get("no-inject") == null)) return 2;
+                    var html = Path.ChangeExtension(etl, ".html");
+                    Analyzer.Run(etl, html, opts.Get("process") ?? "gmod");
+                    return 0;
+                }
+                case "analyze":
+                {
+                    if (opts.Positional.Count == 0) { Console.WriteLine(Usage); return 1; }
+                    var etl = Path.GetFullPath(opts.Positional[0]);
+                    var html = opts.Get("out") ?? Path.ChangeExtension(etl, ".html");
+                    Analyzer.Run(etl, html, opts.Get("process") ?? "gmod");
+                    return 0;
+                }
+                case "live":
+                    return Recorder.LiveOnly() ? 0 : 2;
+                case "overlay-preview": // debug: render the overlay with synthetic frames to a PNG
+                    OverlayForm.RenderPreview(opts.Positional.Count > 0 ? opts.Positional[0] : "overlay-preview.png");
+                    return 0;
+                case "inject":
+                {
+                    var g = Injector.FindGame();
+                    if (g == null) { Console.WriteLine("Garry's Mod is not running."); return 2; }
+                    return Injector.Inject(g) ? 0 : 2;
+                }
+                case "re": // reverse engineering: perpscope re engine!sub_1DF188 [--callers]
+                    Re.Run(opts.Positional[0], opts.Get("callers") != null, opts.Get("dis") != null,
+                        opts.Get("len") is string l ? Convert.ToUInt32(l, 16) : 0);
+                    return 0;
+                case "restr": // debug: functions referencing a string: perpscope restr lua_shared abort
+                    Re.StrRefs(opts.Positional[0], opts.Positional[1]);
+                    return 0;
+                case "gcsites": // debug: write and print the GC call sites the module will time
+                    GcSites.Write(AppContext.BaseDirectory);
+                    Console.WriteLine(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, GcSites.FileName)));
+                    return 0;
+                case "peinfo": // debug: name a few addresses in a DLL
+                {
+                    var s = PeSymbols.For(opts.Positional[0]);
+                    Console.WriteLine($"loaded={s.Loaded} {s.Stats}");
+                    foreach (var r in opts.Positional.Skip(1)) Console.WriteLine($"  0x{r} -> {s.Name(Convert.ToUInt32(r, 16))}");
+                    return 0;
+                }
+                default:
+                    Console.WriteLine(Usage);
+                    return 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"error: {ex.Message}");
+            Console.Error.WriteLine(ex.StackTrace);
+            return 3;
+        }
+    }
+
+    static string DefaultEtl(string name)
+    {
+        // next to the tool (perpscope\captures), not the current directory: an admin
+        // terminal starts in System32
+        var dir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "captures"));
+        Directory.CreateDirectory(dir);
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        return Path.Combine(dir, string.IsNullOrEmpty(name) ? $"{stamp}.etl" : $"{stamp}-{name}.etl");
+    }
+}
+
+sealed class Opts
+{
+    public readonly List<string> Positional = new();
+    readonly Dictionary<string, string> named = new(StringComparer.OrdinalIgnoreCase);
+
+    public static Opts Parse(string[] a)
+    {
+        var o = new Opts();
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i].StartsWith("--"))
+            {
+                var key = a[i][2..];
+                var val = i + 1 < a.Length && !a[i + 1].StartsWith("--") ? a[++i] : "true";
+                o.named[key] = val;
+            }
+            else o.Positional.Add(a[i]);
+        }
+        return o;
+    }
+
+    public string Get(string k) => named.TryGetValue(k, out var v) ? v : null;
+    public double Double(string k, double def) => named.TryGetValue(k, out var v) && double.TryParse(v, out var d) ? d : def;
+    public int Seconds(int def) => Positional.Count > 0 && int.TryParse(Positional[0], out var s) ? s : def;
+}

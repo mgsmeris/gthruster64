@@ -1,0 +1,164 @@
+using Iced.Intel;
+
+namespace PerpScope;
+
+/// <summary>
+/// Finds the call sites in lua_shared.dll that the in-game module re-routes through its
+/// timing wrappers: every call to LuaJIT's atomic GC phase, to lj_str_resize and to
+/// lj_gc_fullgc, plus every call made inside atomic (its sub-phases). Functions are
+/// found from the code itself, not hard-coded addresses, so a game update that moves
+/// them still works as long as the code keeps its shape. The module re-checks each
+/// site's bytes before patching it.
+/// </summary>
+static class GcSites
+{
+    public const string FileName = "perpscope-gc-sites.txt";
+
+    public static bool Write(string dir)
+    {
+        try
+        {
+            var img = new PeImage(Re.FindDll("lua_shared"));
+            var lines = Find(img);
+            lines.AddRange(EngineSites());
+            File.WriteAllLines(Path.Combine(dir, FileName), lines);
+            Console.WriteLine($"in-game module: {lines.Count - 1} GC call sites to time");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"in-game module: GC timing off ({ex.Message})");
+            try { File.Delete(Path.Combine(dir, FileName)); } catch { }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Engine hot spots found in the Dec 2026 captures ("module:site target label"). Fixed
+    /// RVAs for this engine.dll build, checked here and again by the module before
+    /// patching, so after a game update they are simply skipped.
+    ///   sub_F6600: R_BuildWorldLists (BSP walk, ~10% of frame), called from
+    ///              IVRenderView::BuildWorldLists (sub_EB9A0) at two spots
+    ///   sub_F4AA0: recursive leaf walk of EnumerateLeavesInBox (sub_F0A30), ~5%
+    /// client particle simulation (CParticleMgr::Simulate, sub_298A60; 1.66 ms/frame in VProf):
+    ///   sub_297ED0 CParticleEffectBinding::SimulateParticles (old-style emitters, Lua's
+    ///   ParticleEmitter), sub_432AA0 bbox, sub_298FC0 UpdateNewEffects, and the emitters'
+    ///   virtual SimulateParticles / RenderParticles through their vtable slots ("vt:").
+    /// </summary>
+    static IEnumerable<string> EngineSites()
+    {
+        var sites = new (string module, bool slot, uint site, uint target, string label)[]
+        {
+            ("engine", false, 0xEB9F7, 0xF6600, "world lists"),
+            ("engine", false, 0xEBA22, 0xF6600, "world lists (2)"),
+            ("engine", false, 0xF0B3A, 0xF4AA0, "leaves in box"),
+            ("client", false, 0x298D53, 0x297ED0, "particles: old-style sim"),
+            ("client", false, 0x298D0C, 0x432AA0, "particles: bbox"),
+            ("client", false, 0x298F0E, 0x298FC0, "particles: new-style"),
+            ("client", false, 0x298EF6, 0x298FC0, "particles: new-style (steps)"),
+            ("client", true, 0x67F3B0, 0x108A00, "lua emitter: simulate"),
+            ("client", true, 0x67F3B8, 0x1082E0, "lua emitter: render"),
+            ("client", true, 0x6DF4E8, 0x29A210, "simple emitter: simulate"),
+        };
+        // interface slots, resolved by the module at run time: (global holding the interface, slot)
+        //   954680 slot 4: IEngineTrace::TraceRay (Lua particle collision, also every other client trace)
+        //   954618 slot 1: the lighting lookup Lua particles with SetLighting do every frame
+        var objects = new (uint global, uint slot, string label)[]
+        {
+            (0x954680, 4, "trace ray (all client)"),
+            (0x954618, 1, "particle lighting (all)"),
+        };
+        bool clientMatches = false;
+        var images = new Dictionary<string, PeImage>();
+        foreach (var (module, slot, site, target, label) in sites)
+        {
+            if (!images.TryGetValue(module, out var img))
+            {
+                try { img = new PeImage(Re.FindDll(module)); } catch { continue; }
+                images[module] = img;
+            }
+            var at = img.Image;
+            if (slot)
+            {
+                // the image is mapped, but vtables hold absolute addresses: compare against the preferred base
+                if (site + 8 > at.Length || BitConverter.ToUInt64(at, (int)site) != img.ImageBase + target) continue;
+                yield return $"{module}:vt:{site:X} {target:X} {label}";
+                continue;
+            }
+            if (site + 5 > at.Length || at[site] != 0xE8) continue;
+            int rel = BitConverter.ToInt32(at, (int)site + 1);
+            if (site + 5 + rel != target) continue;
+            if (module == "client") clientMatches = true;
+            yield return $"{module}:{site:X} {target:X} {label}";
+        }
+        if (clientMatches)   // same client.dll build as the RVAs above
+            foreach (var (global, slot, label) in objects)
+                yield return $"client:obj:{global:X} {slot:X} {label}";
+    }
+
+    static List<(uint site, uint target, Instruction ins)> Calls(PeImage img, uint fn)
+    {
+        var (b, e) = img.Bounds(fn);
+        var list = new List<(uint, uint, Instruction)>();
+        foreach (var ins in img.Decode(b, e))
+            if (ins.FlowControl == FlowControl.Call && ins.Op0Kind == OpKind.NearBranch64 && ins.Length == 5)
+                list.Add((img.Rva(ins.IP), img.Rva(ins.NearBranchTarget), ins));
+        return list;
+    }
+
+    static List<string> Find(PeImage img)
+    {
+        uint luaGc = img.Exports.FirstOrDefault(kv => kv.Value == "lua_gc").Key;
+        uint pushstring = img.Exports.FirstOrDefault(kv => kv.Value == "lua_pushstring").Key;
+        if (luaGc == 0 || pushstring == 0) throw new Exception("lua_gc / lua_pushstring not exported");
+
+        // lua_gc calls lj_gc_step and lj_gc_fullgc; lua_pushstring also calls lj_gc_step
+        var gcCallees = Calls(img, luaGc).Select(c => c.target).Distinct().ToList();
+        var pushCallees = Calls(img, pushstring).Select(c => c.target).ToHashSet();
+        uint step = gcCallees.FirstOrDefault(pushCallees.Contains);
+        uint full = gcCallees.FirstOrDefault(t => t != step);
+        if (step == 0 || full == 0) throw new Exception("lj_gc_step / lj_gc_fullgc not recognized");
+
+        // in lj_gc_step: atomic is the call followed by "gc.state = GCSsweepstring" (mov byte [r+31h],3),
+        // lj_str_resize the call after "shr edx,1" (strmask >> 1)
+        var stepCode = img.Decode(img.Bounds(step).begin, img.Bounds(step).end).ToList();
+        uint atomic = 0, strResize = 0;
+        for (int i = 0; i < stepCode.Count; i++)
+        {
+            var ins = stepCode[i];
+            if (ins.FlowControl != FlowControl.Call || ins.Op0Kind != OpKind.NearBranch64) continue;
+            var next = i + 1 < stepCode.Count ? stepCode[i + 1] : default;
+            if (next.Mnemonic == Mnemonic.Mov && next.Op0Kind == OpKind.Memory && next.MemoryDisplacement64 == 0x31 &&
+                next.Op1Kind == OpKind.Immediate8 && next.Immediate8 == 3)
+                atomic = img.Rva(ins.NearBranchTarget);
+            for (int k = Math.Max(0, i - 3); k < i; k++)
+                if (stepCode[k].Mnemonic == Mnemonic.Shr && stepCode[k].Op0Register == Register.EDX)
+                    strResize = img.Rva(ins.NearBranchTarget);
+        }
+        if (atomic == 0) throw new Exception("atomic GC phase not recognized");
+
+        // lj_gc_fullgc is left out: finalizer errors unwind through it, and the thunk has no unwind data
+        var targets = new Dictionary<uint, string> { [atomic] = "atomic" };
+        if (strResize != 0) targets[strResize] = "string table resize";
+
+        var sites = new List<string>();
+        var seen = new HashSet<uint>();
+        // every direct call to the targets, anywhere in the DLL
+        for (int i = 0; i < img.FuncBegin.Length; i++)
+        {
+            if (i > 0 && img.FuncBegin[i] == img.FuncBegin[i - 1]) continue;
+            foreach (var ins in img.Decode(img.FuncBegin[i], img.FuncEnd[i]))
+                if (ins.FlowControl == FlowControl.Call && ins.Op0Kind == OpKind.NearBranch64 && ins.Length == 5 &&
+                    targets.TryGetValue(img.Rva(ins.NearBranchTarget), out var label) && seen.Add(img.Rva(ins.IP)))
+                    sites.Add($"{img.Rva(ins.IP):X} {img.Rva(ins.NearBranchTarget):X} {label}");
+        }
+        // the sub-phases inside atomic, numbered in call order
+        int n = 0;
+        foreach (var (site, target, _) in Calls(img, atomic))
+            if (seen.Add(site)) sites.Add($"{site:X} {target:X} atomic.{++n:00} sub_{target:X}");
+
+        var header = $"# lua_shared {new FileInfo(img.Path).Length} step={step:X} full={full:X} atomic={atomic:X} strresize={strResize:X}";
+        return sites.Prepend(header).ToList();
+    }
+
+}

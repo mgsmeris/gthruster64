@@ -1,0 +1,1060 @@
+﻿// perpscope-ingame.dll - in-process half of perpscope, loaded into gmod_win64.exe.
+//
+// 1. Finds the client Lua state through lua_shared's ILuaShared interface.
+// 2. Runs work on the game thread by briefly setting a Lua debug hook (LuaJIT allows
+//    lua_sethook from another thread; the hook fires on the game thread).
+// 3. While perpscope is recording, runs LuaJIT's built-in sampling profiler and emits
+//    every sample (VM state + Lua stack) as an ETW event, so it lands in the same trace
+//    as the CPU samples and frames and the analyzer can merge them by time.
+// 4. Runs perpscope-tweaks.lua (next to this DLL) in the client state whenever a new
+//    client state appears (join / map change).
+
+#include <windows.h>
+#include <TraceLoggingProvider.h>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdarg>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <utility>
+#include <intrin.h>
+#include <cstdint>
+
+// {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
+TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
+    (0x6f1b7c2e, 0x9a4d, 0x4e3b, 0x8c, 0x51, 0x2d, 0x7e, 0x9f, 0x0a, 0x4b, 0x13));
+
+struct lua_State;
+struct lua_Debug;
+typedef void (*lua_Hook)(lua_State*, lua_Debug*);
+typedef void (*luaJIT_profile_callback)(void* data, lua_State* L, int samples, int vmstate);
+
+static int (*p_lua_sethook)(lua_State*, lua_Hook, int, int);
+static lua_Hook (*p_lua_gethook)(lua_State*);
+static int (*p_lua_gethookmask)(lua_State*);
+static int (*p_lua_gethookcount)(lua_State*);
+static int (*p_luaL_loadbuffer)(lua_State*, const char*, size_t, const char*);
+static int (*p_lua_pcall)(lua_State*, int, int, int);
+static const char* (*p_lua_tolstring)(lua_State*, int, size_t*);
+static void (*p_lua_settop)(lua_State*, int);
+static int (*p_lua_gettop)(lua_State*);
+static void (*p_profile_start)(lua_State*, const char*, luaJIT_profile_callback, void*);
+static void (*p_profile_stop)(lua_State*);
+static const char* (*p_profile_dumpstack)(lua_State*, const char*, int, size_t*);
+static void* (*p_CreateInterface)(const char*, int*);
+static void (*p_pushcclosure)(lua_State*, int (*)(lua_State*), int);
+static void (*p_setfield)(lua_State*, int, const char*);
+static int (*p_lua_toboolean)(lua_State*, int);
+constexpr int LUA_GLOBALSINDEX = -10002;
+
+static HMODULE g_self;
+static wchar_t g_dir[MAX_PATH];
+static std::atomic<lua_State*> g_L{nullptr};      // current client state
+static std::atomic<void*> g_iface{nullptr};
+static std::atomic<int> g_tasks{0};                // bit flags, run on the game thread
+enum { TaskInit = 1, TaskProfOn = 2, TaskProfOff = 4, TaskUnpatch = 8, TaskTest = 32, TaskVprof = 64 };
+static bool g_profiling;
+static lua_State* g_profL;
+static std::atomic<long long> g_samples{0};
+
+static void Log(const char* fmt, ...)
+{
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sperpscope-dll.log", g_dir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(f, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+template <class T> static bool Get(HMODULE m, const char* name, T& out)
+{
+    out = reinterpret_cast<T>(GetProcAddress(m, name));
+    if (!out) Log("missing export %s", name);
+    return out != nullptr;
+}
+
+static bool Resolve(HMODULE lua)
+{
+    static bool done = false;
+    if (done) return true;
+    done = Get(lua, "lua_sethook", p_lua_sethook) & Get(lua, "lua_gethook", p_lua_gethook) &
+           Get(lua, "lua_gethookmask", p_lua_gethookmask) & Get(lua, "lua_gethookcount", p_lua_gethookcount) &
+           Get(lua, "luaL_loadbuffer", p_luaL_loadbuffer) & Get(lua, "lua_pcall", p_lua_pcall) &
+           Get(lua, "lua_tolstring", p_lua_tolstring) & Get(lua, "lua_settop", p_lua_settop) &
+           Get(lua, "lua_gettop", p_lua_gettop) & Get(lua, "luaJIT_profile_start", p_profile_start) &
+           Get(lua, "luaJIT_profile_stop", p_profile_stop) &
+           Get(lua, "luaJIT_profile_dumpstack", p_profile_dumpstack) &
+           Get(lua, "CreateInterface", p_CreateInterface) &
+           Get(lua, "lua_pushcclosure", p_pushcclosure) & Get(lua, "lua_setfield", p_setfield) &
+           Get(lua, "lua_toboolean", p_lua_toboolean);
+    return done;
+}
+
+// ---- GC phase timing ----------------------------------------------------------------
+// perpscope writes perpscope-gc-sites.txt: call sites in lua_shared that reach LuaJIT's
+// atomic GC phase (and its sub-phases) and lj_str_resize. Each call's rel32 is pointed at
+// a stub near lua_shared ("push site; jmp ThunkEntry", thunk.asm). The thunk is fully
+// transparent: this LuaJIT build relies on volatile registers surviving calls to its own
+// functions, which an ABI-following C++ wrapper breaks (that crashed the game once).
+
+constexpr int MaxSites = 48;
+struct GcSite
+{
+    unsigned char* at = nullptr;   // the patched call instruction, or vtable slot
+    int32_t origRel = 0;
+    bool slot = false;             // at is an 8-byte function pointer (virtual call), not E8 rel32
+    void* origPtr = nullptr;
+    char label[40] = {};
+    std::atomic<uint64_t> count{0}, ticks{0}, maxTicks{0};
+    uint64_t lastCount = 0, lastTicks = 0;
+};
+static GcSite g_sites[MaxSites];
+static int g_nSites;
+static double g_tscMs;                       // TSC ticks per ms
+static std::atomic<bool> g_gcPatched{false};
+constexpr double GcEventMs = 0.25;           // calls longer than this become trace events
+
+// shared with thunk.asm
+extern "C" DWORD g_thunkTid = 0;
+extern "C" uint64_t g_thunkTargets[MaxSites] = {};
+extern "C" uint64_t g_shadowSp = 0;
+extern "C" uint64_t g_shadow[64 * 3] = {};
+extern "C" void ThunkEntry();
+
+// ---- userdata relink ---------------------------------------------------------------
+// LuaJIT keeps every userdata on its own list behind the main thread, and the atomic GC
+// phase walks that whole list looking for finalizers (lj_gc_separateudata, ~85 ns per
+// object). GMod creates hundreds of thousands of Vector/Angle userdata between cycles,
+// which makes atomic take 30-57 ms. A userdata whose metatable has no __gc never needs
+// that check: moving it onto the ordinary root list keeps it collected by the sweep but
+// takes it out of atomic's walk.
+//
+// GCudata (GC64): +0 nextgc, +8 marked (0x08 finalized), +9 gct (12 = udata),
+// +10 udtype (0 = plain), +32 metatable. GCtab +0x0A nomm: bit 0x04 set = no __gc
+// (LuaJIT's negative metamethod cache, only set after a lookup found none).
+// global_State: +0x31 gc state, +0x38 root, +0x70 estimate, +0xC8 mainthread.
+
+constexpr int MaxTypes = 32;
+struct UdType { const void* mt; char name[24]; bool relink; };
+static UdType g_types[MaxTypes];
+static int g_nTypes;
+static bool g_relinkOn;
+static int g_histLeft = 2;                  // userdata histograms still to log
+// The udata list as the relink pass sees it: new objects arrive right after the main
+// thread, then a scanned segment of objects that stay (g_front .. *g_scanPrev), then
+// objects not looked at yet. Nothing is freed while the GC is in pause/propagate, so
+// these pointers stay valid until gc.estimate changes (a cycle finished).
+static char* g_relinkG;
+static uint64_t g_relinkEstimate;
+static char* g_front;                       // first kept object of the scanned segment
+static char** g_scanPrev;                   // link to continue scanning from; null = done
+static uint64_t g_relinked, g_relinkPasses, g_relinkTicks, g_relinkMaxTicks, g_relinkMovedLast;
+constexpr int RelinkBudget = 20000;         // objects looked at per pass
+
+static void RelinkReset() { g_relinkG = nullptr; }
+
+static const char* TypeName(const void* mt)
+{
+    for (int i = 0; i < g_nTypes; i++) if (g_types[i].mt == mt) return g_types[i].name;
+    return nullptr;
+}
+
+static bool Relinkable(char* o)
+{
+    if (static_cast<uint8_t>(o[9]) != 12 || o[10] != 0 || (o[8] & 0x08)) return false;
+    auto mt = *reinterpret_cast<char**>(o + 32);
+    if (!mt) return false;
+    for (int i = 0; i < g_nTypes; i++)
+        if (g_types[i].mt == mt) return g_types[i].relink && (mt[0x0A] & 0x04);
+    return false;
+}
+
+// Game thread only (inside our hook or a Lua call), so the GC is not running.
+static void RelinkPass(char* g)
+{
+    if (!g_relinkOn || !g || *reinterpret_cast<uint8_t*>(g + 0x31) > 1) return;   // sweep keeps a cursor into root
+    auto mainth = *reinterpret_cast<char**>(g + 0xC8);
+    if (!mainth) return;
+    uint64_t est = *reinterpret_cast<uint64_t*>(g + 0x70);
+    if (g != g_relinkG || est != g_relinkEstimate)
+    {
+        g_relinkG = g; g_relinkEstimate = est;
+        g_front = nullptr; g_scanPrev = reinterpret_cast<char**>(mainth);
+    }
+    uint64_t t0 = __rdtsc();
+    auto root = reinterpret_cast<char**>(g + 0x38);
+    int budget = RelinkBudget;
+    uint64_t moved = 0;
+    __try
+    {
+        // 1. objects created since the last pass, in front of the scanned segment
+        if (g_front)
+        {
+            auto prev = reinterpret_cast<char**>(mainth);
+            char* o = *prev;
+            for (; o && o != g_front && budget > 0; budget--)
+            {
+                char* next = *reinterpret_cast<char**>(o);
+                if (Relinkable(o)) { *prev = next; *reinterpret_cast<char**>(o) = *root; *root = o; moved++; }
+                else prev = reinterpret_cast<char**>(o);
+                o = next;
+            }
+            if (o == g_front) g_front = *reinterpret_cast<char**>(mainth);   // first object kept (or the old front)
+        }
+        // 2. continue through objects not looked at yet
+        if (g_scanPrev && budget > 0)
+        {
+            auto prev = g_scanPrev;
+            char* o = *prev;
+            for (; o && budget > 0; budget--)
+            {
+                char* next = *reinterpret_cast<char**>(o);
+                if (Relinkable(o)) { *prev = next; *reinterpret_cast<char**>(o) = *root; *root = o; moved++; }
+                else { if (!g_front) g_front = o; prev = reinterpret_cast<char**>(o); }
+                o = next;
+            }
+            // segment empty: keep scanning from the head (new objects land there)
+            g_scanPrev = o ? prev : (g_front ? nullptr : reinterpret_cast<char**>(mainth));
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_relinkOn = false; Log("relink: fault, turned off"); return; }
+    uint64_t t = __rdtsc() - t0;
+    g_relinked += moved; g_relinkMovedLast += moved; g_relinkPasses++; g_relinkTicks += t;
+    if (t > g_relinkMaxTicks) g_relinkMaxTicks = t;
+}
+
+static void LogRelinkSummary()
+{
+    if (!g_relinkPasses) return;
+    double tsc = g_tscMs ? g_tscMs : 1e6;
+    Log("relink: %llu passes, %llu userdata moved (%llu total), %.1f ms total, max %.2f ms",
+        g_relinkPasses, g_relinkMovedLast, g_relinked, g_relinkTicks / tsc, g_relinkMaxTicks / tsc);
+    g_relinkPasses = 0; g_relinkMovedLast = 0; g_relinkTicks = 0; g_relinkMaxTicks = 0;
+}
+
+// Userdata list by metatable: shows which types fill atomic's walk.
+static void LogUdataHistogram(char* g)
+{
+    struct E { const void* mt; uint64_t n; };
+    static E e[256];
+    int ne = 0; uint64_t total = 0, other = 0;
+    auto mainth = *reinterpret_cast<char**>(g + 0xC8);
+    for (auto o = mainth ? *reinterpret_cast<char**>(mainth) : nullptr; o && total < 20000000; o = *reinterpret_cast<char**>(o))
+    {
+        total++;
+        const void* mt = static_cast<uint8_t>(o[9]) == 12 ? *reinterpret_cast<void**>(o + 32) : reinterpret_cast<void*>(1);
+        int i = 0;
+        while (i < ne && e[i].mt != mt) i++;
+        if (i < ne) e[i].n++;
+        else if (ne < 256) e[ne++] = { mt, 1 };
+        else other++;
+    }
+    Log("userdata list after atomic: %llu objects, %d metatables", total, ne);
+    for (int k = 0; k < 10 && k < ne; k++)
+    {
+        int best = k;
+        for (int i = k + 1; i < ne; i++) if (e[i].n > e[best].n) best = i;
+        std::swap(e[k], e[best]);
+        const char* name = TypeName(e[k].mt);
+        auto mt = static_cast<const char*>(e[k].mt);
+        Log("  %8llu  %-16s mt %p%s", e[k].n, name ? name : "?", mt,
+            mt && mt != reinterpret_cast<const char*>(1) && (mt[0x0A] & 0x04) ? "  (no __gc)" : "");
+    }
+    if (other) Log("  %8llu  (more metatables)", other);
+}
+
+// After each atomic phase: the collector's weak-table list (g->gc.weak, linked through
+// GCtab.gclist) is still intact. Its size explains time spent in the inlined gc_clearweak.
+// GCtab (GC64): +0x08 marked, +0x10 array, +0x18 gclist, +0x30 asize, +0x34 hmask.
+static uint64_t g_subTicksThisAtomic;
+static void LogWeakTables(char* g, double atomicMs, double subMs)
+{
+    __try
+    {
+        uint64_t n = 0, slots = 0, big1 = 0, big2 = 0, big3 = 0, kWeak = 0, vWeak = 0;
+        for (auto t = *reinterpret_cast<char**>(g + 0x58); t && n < 200000; t = *reinterpret_cast<char**>(t + 0x18))
+        {
+            uint64_t sz = *reinterpret_cast<uint32_t*>(t + 0x30) + uint64_t(*reinterpret_cast<uint32_t*>(t + 0x34)) + 1;
+            uint8_t marked = *reinterpret_cast<uint8_t*>(t + 0x08);
+            if (marked & 0x08) kWeak++;
+            if (marked & 0x10) vWeak++;
+            n++; slots += sz;
+            if (sz > big1) { big3 = big2; big2 = big1; big1 = sz; } else if (sz > big2) { big3 = big2; big2 = sz; } else if (sz > big3) big3 = sz;
+        }
+        if (g_histLeft > 0) { g_histLeft--; LogUdataHistogram(g); }   // the walk costs a few ms
+        Log("atomic %.1f ms (%.1f ms outside timed sub-steps): %llu weak tables (%llu weak keys, %llu weak values), %llu slots, largest %llu / %llu / %llu",
+            atomicMs, atomicMs - subMs, n, kWeak, vWeak, slots, big1, big2, big3);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("atomic %.1f ms: weak list walk faulted", atomicMs); }
+}
+
+extern "C" void GcRecordTsc(uint64_t i, uint64_t t)
+{
+    if (i >= MaxSites) return;
+    auto& s = g_sites[i];
+    if (strncmp(s.label, "atomic.", 7) == 0) g_subTicksThisAtomic += t;
+    else if (strcmp(s.label, "atomic") == 0)
+    {
+        auto L = reinterpret_cast<char*>(g_L.load());
+        auto g = L ? *reinterpret_cast<char**>(L + 0x10) : nullptr;
+        if (g && t / g_tscMs >= 2.0) LogWeakTables(g, t / g_tscMs, g_subTicksThisAtomic / g_tscMs);
+        g_subTicksThisAtomic = 0;
+    }
+    s.count++; s.ticks += t;
+    uint64_t m = s.maxTicks.load();
+    while (t > m && !s.maxTicks.compare_exchange_weak(m, t)) {}
+    double ms = t / g_tscMs;
+    if (ms >= GcEventMs)
+    {
+        auto L = reinterpret_cast<char*>(g_L.load());
+        auto g = L ? *reinterpret_cast<char**>(L + 0x10) : nullptr;   // G(L)
+        UINT64 heap = g ? *reinterpret_cast<UINT64*>(g + 0x20) : 0;   // gc.total
+        UINT32 strs = g ? *reinterpret_cast<UINT32*>(g + 0x0C) : 0;   // strnum
+        TraceLoggingWrite(g_tl, "GcPhase", TraceLoggingOpcode(13),
+            TraceLoggingFloat32(static_cast<float>(ms), "ms"),
+            TraceLoggingUInt64(heap, "heap"),
+            TraceLoggingUInt32(strs, "strings"),
+            TraceLoggingString(s.label, "phase"));
+    }
+}
+
+static double CalibrateTsc()
+{
+    LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&q0); uint64_t t0 = __rdtsc();
+    Sleep(50);
+    QueryPerformanceCounter(&q1); uint64_t t1 = __rdtsc();
+    double ms = (q1.QuadPart - q0.QuadPart) * 1000.0 / f.QuadPart;
+    return (t1 - t0) / ms;
+}
+static unsigned char* AllocNear(unsigned char* base, size_t size)
+{
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    uintptr_t gran = si.dwAllocationGranularity;
+    for (uintptr_t a = (reinterpret_cast<uintptr_t>(base) & ~(gran - 1)) - gran;
+         a > reinterpret_cast<uintptr_t>(base) - 0x70000000ull; a -= gran)
+        if (auto p = VirtualAlloc(reinterpret_cast<void*>(a), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
+            return static_cast<unsigned char*>(p);
+    return nullptr;
+}
+
+// Runs on the game thread (inside our Lua hook), so no GC code is executing while the
+// call instructions change.
+static void PatchGcSites()
+{
+    if (g_gcPatched) return;
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sperpscope-gc-sites.txt", g_dir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"r") != 0 || !f) { Log("GC timing: no site list"); return; }
+    // stubs must sit within 2 GB of the module whose call is patched: one page per module
+    struct Mod { char name[32]; unsigned char* base; unsigned char* stubs; int used; };
+    Mod mods[4] = {}; int nMods = 0;
+    auto modFor = [&](const char* name) -> Mod* {
+        for (int m = 0; m < nMods; m++) if (strcmp(mods[m].name, name) == 0) return &mods[m];
+        if (nMods == 4) return nullptr;
+        char file[48]; sprintf_s(file, "%s.dll", name);
+        auto b = reinterpret_cast<unsigned char*>(GetModuleHandleA(file));
+        if (!b) return nullptr;
+        unsigned char* st = AllocNear(b, 4096);
+        if (!st) { Log("site timing: no memory near %s", file); return nullptr; }
+        Mod& m = mods[nMods++];
+        strcpy_s(m.name, name); m.base = b; m.stubs = st; m.used = 0;
+        return &m;
+    };
+    if (g_tscMs == 0) g_tscMs = CalibrateTsc();
+    g_thunkTid = GetCurrentThreadId();   // the game thread: we run inside its Lua hook
+
+    char line[256]; int patched = 0, skipped = 0;
+    while (fgets(line, sizeof line, f) && g_nSites < MaxSites)
+    {
+        if (line[0] == '#') continue;
+        // "site target label" (lua_shared) or "module:site target label"
+        char modName[32] = "lua_shared";
+        const char* rest = line;
+        const char* colon = strchr(line, ':');
+        const char* space = strchr(line, ' ');
+        if (colon && space && colon < space && colon - line < 31)
+        {
+            memcpy(modName, line, colon - line); modName[colon - line] = 0;
+            rest = colon + 1;
+        }
+        // "vt:" = a vtable slot holding the target's address (times every virtual call)
+        bool slot = strncmp(rest, "vt:", 3) == 0;
+        if (slot) rest += 3;
+        // "obj:" = a global in the module holding an interface pointer, then a vtable slot index:
+        // times every call through that slot (e.g. all traces through IEngineTrace)
+        bool obj = strncmp(rest, "obj:", 4) == 0;
+        if (obj) { rest += 4; slot = true; }
+        unsigned site = 0, target = 0; char label[64] = {};
+        if (sscanf_s(rest, "%x %x %63[^\r\n]", &site, &target, label, static_cast<unsigned>(sizeof label)) < 3) continue;
+        Mod* mod = modFor(modName);
+        if (!mod || mod->used >= 4096 / 32) { skipped++; continue; }
+        unsigned char* base = mod->base;
+        unsigned char* at = base + site;
+        if (obj)
+        {
+            // target = slot index; the slot's current value becomes the target
+            unsigned char* object = *reinterpret_cast<unsigned char**>(at);
+            unsigned char** vtable = object ? *reinterpret_cast<unsigned char***>(object) : nullptr;
+            if (!vtable || target > 64) { skipped++; continue; }
+            at = reinterpret_cast<unsigned char*>(vtable + target);
+            unsigned char* fn = *reinterpret_cast<unsigned char**>(at);
+            bool ours = false;
+            for (int m = 0; m < nMods; m++) ours |= fn >= mods[m].stubs && fn < mods[m].stubs + 4096;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (ours || !VirtualQuery(fn, &mbi, sizeof mbi) || !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE)))
+            { skipped++; continue; }
+            base = fn; target = 0;   // the slot check below then compares the slot with itself
+        }
+        int32_t rel = 0;
+        if (slot) { if (*reinterpret_cast<unsigned char**>(at) != base + target) { skipped++; continue; } }
+        else
+        {
+            rel = *reinterpret_cast<int32_t*>(at + 1);
+            if (at[0] != 0xE8 || at + 5 + rel != base + target) { skipped++; continue; } // not the call we expect
+        }
+
+        int i = g_nSites++;
+        g_thunkTargets[i] = reinterpret_cast<uint64_t>(base + target);
+        g_sites[i].at = at; g_sites[i].origRel = rel; g_sites[i].slot = slot;
+        g_sites[i].origPtr = slot ? *reinterpret_cast<void**>(at) : nullptr;
+        strncpy_s(g_sites[i].label, label, _TRUNCATE);
+        unsigned char* stub = mod->stubs + 32 * mod->used++;   // push imm32 i ; jmp qword [rip+0] ; dq ThunkEntry
+        stub[0] = 0x68; *reinterpret_cast<int32_t*>(stub + 1) = i;
+        stub[5] = 0xFF; stub[6] = 0x25; *reinterpret_cast<int32_t*>(stub + 7) = 0;
+        *reinterpret_cast<void**>(stub + 11) = reinterpret_cast<void*>(&ThunkEntry);
+
+        DWORD old;
+        if (slot)
+        {
+            VirtualProtect(at, 8, PAGE_READWRITE, &old);
+            InterlockedExchangePointer(reinterpret_cast<void**>(at), stub);
+            VirtualProtect(at, 8, old, &old);
+        }
+        else
+        {
+            VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old);
+            *reinterpret_cast<int32_t*>(at + 1) = static_cast<int32_t>(stub - (at + 5));
+            VirtualProtect(at, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), at, 5);
+        }
+        patched++;
+    }
+    fclose(f);
+    g_gcPatched = true;
+    Log("GC timing: %d call sites patched, %d skipped (bytes did not match)", patched, skipped);
+}
+
+// Puts the original calls back (game thread), so a newer module can patch them itself.
+static void UnpatchGcSites()
+{
+    for (int i = 0; i < g_nSites; i++)
+    {
+        auto at = g_sites[i].at;
+        if (!at) continue;
+        DWORD old;
+        if (g_sites[i].slot)
+        {
+            VirtualProtect(at, 8, PAGE_READWRITE, &old);
+            InterlockedExchangePointer(reinterpret_cast<void**>(at), g_sites[i].origPtr);
+            VirtualProtect(at, 8, old, &old);
+        }
+        else
+        {
+            VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old);
+            *reinterpret_cast<int32_t*>(at + 1) = g_sites[i].origRel;
+            VirtualProtect(at, 5, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), at, 5);
+        }
+        g_sites[i].at = nullptr;
+    }
+    Log("GC timing: %d call sites restored", g_nSites);
+}
+static std::atomic<bool> g_unpatched{false};
+
+static void LogGcSummary()
+{
+    LogRelinkSummary();
+    if (!g_nSites || g_tscMs == 0) return;
+    auto L = reinterpret_cast<char*>(g_L.load());
+    auto g = L ? *reinterpret_cast<char**>(L + 0x10) : nullptr;
+    if (g)
+        Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d",
+            *reinterpret_cast<UINT64*>(g + 0x20) / 1048576.0, *reinterpret_cast<UINT32*>(g + 0x0C),
+            *reinterpret_cast<int*>(g + 0x7C), *reinterpret_cast<int*>(g + 0x78));
+    for (int i = 0; i < g_nSites; i++)
+    {
+        auto& s = g_sites[i];
+        uint64_t n = s.count.load(), t = s.ticks.load();
+        if (n == s.lastCount) continue;
+        Log("  %-28s %6llu calls  %8.1f ms total  max %6.2f ms", s.label,
+            static_cast<unsigned long long>(n - s.lastCount), (t - s.lastTicks) / g_tscMs, s.maxTicks.exchange(0) / g_tscMs);
+        s.lastCount = n; s.lastTicks = t;
+    }
+}
+
+// Test hook for native\selftest.cpp: patch the GC sites for a Lua state the caller owns,
+// on the calling thread, outside the game.
+extern "C" __declspec(dllexport) int PerpScopeSelfTest(lua_State* L, int unpatch)
+{
+    if (unpatch) { UnpatchGcSites(); g_gcPatched = false; g_nSites = 0; return 0; }
+    g_L = L;
+    PatchGcSites();
+    return g_nSites;
+}
+extern "C" __declspec(dllexport) void PerpScopeSelfTestReport() { LogGcSummary(); }
+
+// ---- game-thread work -------------------------------------------------------------
+
+static void ProfileCallback(void*, lua_State* L, int samples, int vmstate)
+{
+    size_t len = 0;
+    // 'p' full path, 'l' line, ';' separator; negative depth = root first
+    const char* s = p_profile_dumpstack(L, "pl;", -48, &len);
+    if (!s) len = 0;
+    if (len > 4000) len = 4000;
+    g_samples += samples;
+    TraceLoggingWrite(g_tl, "Sample", TraceLoggingOpcode(10),
+        TraceLoggingUInt8(static_cast<UINT8>(vmstate), "vm"),
+        TraceLoggingInt32(samples, "n"),
+        TraceLoggingCountedString(s ? s : "", static_cast<USHORT>(len), "stack"));
+}
+
+// Returns the chunk's first return value if it is a string ("retry": run again later).
+static std::string RunLuaString(lua_State* L, const std::string& code, const char* chunk)
+{
+    int top = p_lua_gettop(L);
+    std::string ret;
+    if (p_luaL_loadbuffer(L, code.data(), code.size(), chunk) != 0 || p_lua_pcall(L, 0, 1, 0) != 0)
+    {
+        const char* err = p_lua_tolstring(L, -1, nullptr);
+        Log("lua error in %s: %s", chunk, err ? err : "?");
+        TraceLoggingWrite(g_tl, "TweakError", TraceLoggingOpcode(12), TraceLoggingString(err ? err : "?", "error"));
+    }
+    else
+    {
+        const char* r = p_lua_tolstring(L, -1, nullptr);
+        if (r) ret = r;
+        Log("ran %s%s%s", chunk, r ? ": " : "", r ? r : "");
+    }
+    p_lua_settop(L, top);
+    return ret;
+}
+static std::atomic<ULONGLONG> g_retryAt{0};   // tweaks asked to run again (GMod not fully loaded)
+
+static std::string ReadFileUtf8(const wchar_t* path)
+{
+    std::string out;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"rb") != 0 || !f) return out;
+    char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    fclose(f);
+    return out;
+}
+
+// perpscope_log(...) in the tweaks script writes its arguments to perpscope-dll.log
+static int LuaLog(lua_State* L)
+{
+    std::string line;
+    for (int i = 1, n = p_lua_gettop(L); i <= n; i++)
+    {
+        size_t len = 0; const char* s = p_lua_tolstring(L, i, &len);
+        if (i > 1) line += "\t";
+        line.append(s ? s : "(non-string)", s ? len : 12);
+    }
+    Log("lua: %s", line.c_str());
+    return 0;
+}
+
+// perpscope_gc_type(name, metatable [, relink]): names a userdata type in the histogram;
+// relink = true lets the relink pass move its objects (still only while LuaJIT has
+// cached that the metatable has no __gc).
+// GMod's lua_topointer returns obfuscated addresses, so read the argument's TValue
+// directly: lua_State +0x20 base; GC64 TValue = itype << 47 | GCobj*, table itype 0x1FFF4.
+static const void* TableArg(lua_State* L, int idx)
+{
+    if (p_lua_gettop(L) < idx) return nullptr;
+    auto base = *reinterpret_cast<uint64_t**>(reinterpret_cast<char*>(L) + 0x20);
+    uint64_t v = base[idx - 1];
+    if ((v >> 47) != 0x1FFF4) return nullptr;
+    return reinterpret_cast<const void*>(v & ((1ull << 47) - 1));
+}
+
+static int LuaGcType(lua_State* L)
+{
+    const char* name = p_lua_tolstring(L, 1, nullptr);
+    const void* mt = TableArg(L, 2);
+    if (!name || !mt) { Log("perpscope_gc_type: need a name and a table"); return 0; }
+    bool relink = p_lua_toboolean(L, 3) != 0;
+    int i = 0;
+    while (i < g_nTypes && g_types[i].mt != mt) i++;
+    if (i == g_nTypes) { if (g_nTypes == MaxTypes) return 0; g_nTypes++; }
+    g_types[i].mt = mt; g_types[i].relink = relink;
+    strncpy_s(g_types[i].name, name, _TRUNCATE);
+    RelinkReset();
+    Log("gc type %s mt %p%s", name, mt, relink ? " (relink)" : "");
+    return 0;
+}
+
+// perpscope_gc_relink(on): turns the relink pass on or off; logs the next userdata histogram.
+static int LuaGcRelink(lua_State* L)
+{
+    g_relinkOn = p_lua_toboolean(L, 1) != 0;
+    RelinkReset();
+    g_histLeft = 1;
+    Log("relink %s", g_relinkOn ? "on" : "off");
+    return 0;
+}
+
+// perpscope_gc_pass(): one relink pass now (tests).
+static int LuaGcPass(lua_State* L)
+{
+    RelinkPass(*reinterpret_cast<char**>(reinterpret_cast<char*>(L) + 0x10));
+    return 0;
+}
+
+static void RegisterLua(lua_State* L, bool test)
+{
+    p_pushcclosure(L, LuaLog, 0);     p_setfield(L, LUA_GLOBALSINDEX, "perpscope_log");
+    p_pushcclosure(L, LuaGcType, 0);  p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_type");
+    p_pushcclosure(L, LuaGcRelink, 0); p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_relink");
+    if (test) { p_pushcclosure(L, LuaGcPass, 0); p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_pass"); }
+}
+
+// Test hooks for native\selftest.cpp: perpscope_* functions in a state the caller owns.
+extern "C" __declspec(dllexport) int PerpScopeRegister(lua_State* L)
+{
+    if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return 0;
+    RegisterLua(L, true);
+    return 1;
+}
+extern "C" __declspec(dllexport) unsigned long long PerpScopeRelinked() { LogRelinkSummary(); return g_relinked; }
+
+static FILETIME g_tweaksTime;
+static bool TweaksChanged()
+{
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sperpscope-tweaks.lua", g_dir);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a)) return false;
+    if (CompareFileTime(&a.ftLastWriteTime, &g_tweaksTime) == 0) return false;
+    g_tweaksTime = a.ftLastWriteTime;
+    return true;
+}
+
+// Scheduling (gThruster64): Windows may run the game at reduced clocks under power
+// throttling (EcoQoS) and treats the game thread like any other. Opt the process out of
+// throttling and raise the game thread one step. Runs on the game thread.
+static void TuneScheduling()
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+    PROCESS_POWER_THROTTLING_STATE pt = {};
+    pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    pt.StateMask = 0;   // controlled and off
+    BOOL a = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt);
+    BOOL b = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    Log("scheduling: power throttling off %s, game thread above normal %s", a ? "ok" : "failed", b ? "ok" : "failed");
+}
+
+// ---- running work on the game thread ------------------------------------------------
+// LuaJIT may only be touched from the game thread. (An earlier version called lua_sethook
+// from our own thread; it raced with the GC and left LuaJIT's hookmask stuck, which
+// switched off hooks and new JIT traces until the game restarted.) Instead the first
+// instruction of lua_pcall jumps to PcallEntry (thunk.asm), which saves every register,
+// calls PcallPre on the calling thread and continues into lua_pcall unchanged. GMod calls
+// lua_pcall for every hook it runs, so this fires many times per frame.
+
+extern "C" uint64_t g_pcallTramp = 0;        // original first instruction + jmp back
+extern "C" void PcallEntry();
+static unsigned char* g_pcallAt;             // lua_pcall
+static uint64_t g_pcallOrig;                 // its first 8 bytes
+static DWORD g_gameTid;
+
+// ---- Engine frame profiler (tier0 VProf) ----------------------------------------------
+// The engine and client are full of named VPROF scopes ("CViewRender::DrawOpaqueRenderables",
+// "CL_ReadPackets", ...) that only record while tier0's profiler is on. We switch it on
+// (what the vprof_on command does) and every 30 s log its tree: exact inclusive time per
+// named stage on the game thread. Runs on the game thread only.
+using VpVoid = void (*)(void*);
+using VpBool = bool (*)(void*);
+using VpPtr = void* (*)(void*);
+using VpStr = const char* (*)(void*);
+using VpDbl = double (*)(void*);
+using VpInt = int (*)(void*);
+static struct { void* prof; VpVoid start, stop; VpBool enabled; VpPtr root, child, sibling; VpStr name; VpDbl total; VpInt calls, frames; } g_vp;
+static bool g_vpStarted;
+struct VpLast { double ms; long long calls; };
+static std::unordered_map<void*, VpLast> g_vpLast;
+static int g_vpFrames;
+
+static bool VprofResolve()
+{
+    if (g_vp.prof) return true;
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    if (!t0) return false;
+    auto get = [&](const char* n) { return reinterpret_cast<void*>(GetProcAddress(t0, n)); };
+    g_vp.prof = get("g_VProfCurrentProfile");
+    g_vp.start = reinterpret_cast<VpVoid>(get("?Start@CVProfile@@QEAAXXZ"));
+    g_vp.stop = reinterpret_cast<VpVoid>(get("?Stop@CVProfile@@QEAAXXZ"));
+    g_vp.enabled = reinterpret_cast<VpBool>(get("?IsEnabled@CVProfile@@QEBA_NXZ"));
+    g_vp.root = reinterpret_cast<VpPtr>(get("?GetRoot@CVProfile@@QEAAPEAVCVProfNode@@XZ"));
+    g_vp.frames = reinterpret_cast<VpInt>(get("?NumFramesSampled@CVProfile@@QEAAHXZ"));
+    g_vp.child = reinterpret_cast<VpPtr>(get("?GetChild@CVProfNode@@QEAAPEAV1@XZ"));
+    g_vp.sibling = reinterpret_cast<VpPtr>(get("?GetSibling@CVProfNode@@QEAAPEAV1@XZ"));
+    g_vp.name = reinterpret_cast<VpStr>(get("?GetName@CVProfNode@@QEAAPEBDXZ"));
+    g_vp.total = reinterpret_cast<VpDbl>(get("?GetTotalTime@CVProfNode@@QEAANXZ"));
+    g_vp.calls = reinterpret_cast<VpInt>(get("?GetTotalCalls@CVProfNode@@QEAAHXZ"));
+    if (!g_vp.prof || !g_vp.start || !g_vp.stop || !g_vp.enabled || !g_vp.root || !g_vp.frames || !g_vp.child ||
+        !g_vp.sibling || !g_vp.name || !g_vp.total || !g_vp.calls)
+    {
+        g_vp = {};
+        Log("vprof: tier0 exports not found");
+        return false;
+    }
+    return true;
+}
+
+static void VprofStart()
+{
+    static bool reading = false;   // on already (started by someone else): only read it
+    if (g_vpStarted || reading || !VprofResolve()) return;
+    if (g_vp.enabled(g_vp.prof)) { reading = true; Log("vprof: already on (someone else started it), reading only"); }
+    else { g_vp.start(g_vp.prof); g_vpStarted = true; }
+    g_vpFrames = g_vp.frames(g_vp.prof);
+    Log("vprof: on (target thread %llu, game thread %lu)",
+        *reinterpret_cast<unsigned long long*>(static_cast<char*>(g_vp.prof) + 0x2200), GetCurrentThreadId());
+}
+
+static void VprofStop()
+{
+    if (!g_vpStarted) return;
+    g_vp.stop(g_vp.prof);
+    g_vpStarted = false;
+    Log("vprof: off");
+}
+
+struct VpRow { void* node; double ms; long long calls; };
+
+static void VprofWalk(void* node, int depth, double rootMs, int frames)
+{
+    std::vector<VpRow> kids;
+    for (void* c = g_vp.child(node); c; c = g_vp.sibling(c))
+    {
+        double ms = g_vp.total(c);
+        long long calls = g_vp.calls(c);
+        auto& last = g_vpLast[c];
+        kids.push_back({ c, ms - last.ms, calls - last.calls });
+        last = { ms, calls };
+    }
+    std::sort(kids.begin(), kids.end(), [](const VpRow& a, const VpRow& b) { return a.ms > b.ms; });
+    for (auto& k : kids)
+    {
+        bool show = depth < 14 && k.ms >= rootMs * 0.005;
+        if (show)
+            Log("vprof %*s%-*s %6.2f ms/frame %5.1f%%  %7.1f calls/frame", depth * 2, "", 52 - depth * 2,
+                g_vp.name(k.node), k.ms / frames, 100.0 * k.ms / rootMs, static_cast<double>(k.calls) / frames);
+        // always walk, so every node's totals stay current for the next window
+        VprofWalk(k.node, depth + 1, show ? rootMs : 1e300, frames);
+    }
+}
+
+static void VprofReportGuarded(double rootMs, int frames)
+{
+    __try { VprofWalk(g_vp.root(g_vp.prof), 0, rootMs, frames); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("vprof: walk failed, turning it off"); VprofStop(); }
+}
+
+static void VprofReport()
+{
+    if (!g_vp.prof || !g_vp.enabled(g_vp.prof)) return;
+    void* root = g_vp.root(g_vp.prof);
+    int frames = g_vp.frames(g_vp.prof) - g_vpFrames;
+    g_vpFrames += frames;
+    double rootTotal = g_vp.total(root);
+    auto& last = g_vpLast[root];
+    double rootMs = rootTotal - last.ms;
+    last.ms = rootTotal;
+    if (frames <= 0 || rootMs <= 0) return;
+    Log("vprof: %d frames, %.2f ms/frame on the game thread (%.1f fps); stages >= 0.5%%:", frames, rootMs / frames,
+        1000.0 * frames / rootMs);
+    VprofReportGuarded(rootMs, frames);
+}
+
+static void RunTasks(lua_State* main)
+{
+    int tasks = g_tasks.exchange(0);
+    if (tasks & TaskInit)
+    {
+        g_gameTid = GetCurrentThreadId();
+        PatchGcSites();
+        VprofStart();
+        TuneScheduling();
+        wchar_t path[MAX_PATH];
+        swprintf_s(path, L"%sperpscope-tweaks.lua", g_dir);
+        auto code = ReadFileUtf8(path);
+        RegisterLua(main, false);
+        static int retries = 0;
+        if (!code.empty() && RunLuaString(main, code, "=perpscope-tweaks.lua") == "retry" && ++retries <= 120)
+            g_retryAt = GetTickCount64() + 1000;
+        TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
+    }
+    if (tasks & TaskVprof) VprofReport();
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); g_unpatched = true; }
+    if ((tasks & TaskProfOff) && g_profiling)
+    {
+        p_profile_stop(g_profL);
+        g_profiling = false;
+        Log("profiler stopped, %lld samples", g_samples.load());
+    }
+    if ((tasks & TaskProfOn) && !g_profiling)
+    {
+        // 'l' line-level, 'i1' 1 ms interval
+        p_profile_start(main, "li1", ProfileCallback, nullptr);
+        g_profiling = true; g_profL = main; g_samples = 0;
+        Log("profiler started");
+    }
+}
+
+static std::atomic<long long> g_pcallCalls{0}, g_taskRuns{0};
+
+extern "C" void PcallPre(lua_State* L)
+{
+    g_pcallCalls++;
+    static bool busy = false;                // our own lua_pcall calls come back here
+    lua_State* main = g_L.load();
+    if (busy || !main || L != main) return;  // client state only (its main thread)
+    auto g = *reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10);
+    // global_State +0xC1 hookmask: 0x10 inside a hook, 0x40 inside a GC finalizer.
+    // Never run Lua work there. A legit hook/finalizer ends within a frame; if these bits
+    // stay set for seconds, an outside thread wedged them (an old build of ours did):
+    // clear them, here on the game thread.
+    static ULONGLONG busySince = 0;
+    if (g[0xC1] & 0x50)
+    {
+        ULONGLONG now = GetTickCount64();
+        if (!busySince) busySince = now;
+        else if (now - busySince > 3000)
+        {
+            Log("lua hookmask stuck at %02x for 3 s: clearing", g[0xC1]);
+            g[0xC1] &= static_cast<uint8_t>(~0x50);
+            busySince = 0;
+        }
+        return;
+    }
+    busySince = 0;
+    static ULONGLONG lastRelink = 0;
+    ULONGLONG now = GetTickCount64();
+    bool relink = g_relinkOn && now - lastRelink >= 100;
+    if (!relink && !g_tasks.load()) return;
+    busy = true;
+    if (g_tasks.load()) { RunTasks(main); g_taskRuns++; }
+    if (relink) { lastRelink = now; RelinkPass(reinterpret_cast<char*>(g)); }
+    busy = false;
+}
+
+// lua_pcall starts with "mov [rsp+8],rbx" (48 89 5C 24 08), 5 bytes, 16-byte aligned:
+// replaced by "jmp rel32" to a stub near lua_shared with one 8-byte atomic write.
+static bool PatchPcall(HMODULE lua)
+{
+    auto at = reinterpret_cast<unsigned char*>(GetProcAddress(lua, "lua_pcall"));
+    static const unsigned char expect[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };
+    if (!at || (reinterpret_cast<uintptr_t>(at) & 7) || memcmp(at, expect, 5) != 0)
+    {
+        Log("lua_pcall: unexpected first bytes %02x %02x %02x %02x %02x; not hooked (another instance still attached?)",
+            at ? at[0] : 0, at ? at[1] : 0, at ? at[2] : 0, at ? at[3] : 0, at ? at[4] : 0);
+        return false;
+    }
+    unsigned char* mem = AllocNear(at, 4096);
+    if (!mem) { Log("lua_pcall: no memory near lua_shared"); return false; }
+    // trampoline: original instruction, jmp [rip+0] -> lua_pcall+5
+    unsigned char* tr = mem;
+    memcpy(tr, expect, 5);
+    tr[5] = 0xFF; tr[6] = 0x25; *reinterpret_cast<int32_t*>(tr + 7) = 0;
+    *reinterpret_cast<void**>(tr + 11) = at + 5;
+    g_pcallTramp = reinterpret_cast<uint64_t>(tr);
+    // stub: jmp [rip+0] -> PcallEntry
+    unsigned char* stub = mem + 32;
+    stub[0] = 0xFF; stub[1] = 0x25; *reinterpret_cast<int32_t*>(stub + 2) = 0;
+    *reinterpret_cast<void**>(stub + 6) = reinterpret_cast<void*>(&PcallEntry);
+    FlushInstructionCache(GetCurrentProcess(), mem, 64);
+
+    uint64_t orig = *reinterpret_cast<volatile uint64_t*>(at), patched = orig;
+    auto pb = reinterpret_cast<unsigned char*>(&patched);
+    pb[0] = 0xE9; *reinterpret_cast<int32_t*>(pb + 1) = static_cast<int32_t>(stub - (at + 5));
+    DWORD old;
+    VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old);
+    g_pcallOrig = orig;
+    InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(at), static_cast<LONG64>(patched), static_cast<LONG64>(orig));
+    VirtualProtect(at, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 8);
+    g_pcallAt = at;
+    Log("lua_pcall hooked (game-thread work runs there)");
+    return true;
+}
+
+static void UnpatchPcall()
+{
+    if (!g_pcallAt) return;
+    DWORD old;
+    VirtualProtect(g_pcallAt, 8, PAGE_EXECUTE_READWRITE, &old);
+    auto cur = *reinterpret_cast<volatile uint64_t*>(g_pcallAt);
+    InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(g_pcallAt), static_cast<LONG64>(g_pcallOrig), static_cast<LONG64>(cur));
+    VirtualProtect(g_pcallAt, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), g_pcallAt, 8);
+    g_pcallAt = nullptr;
+    Log("lua_pcall restored");
+}
+
+static void Schedule(int task) { g_tasks |= task; }
+
+// Test hooks for native\selftest.cpp
+extern "C" __declspec(dllexport) int PerpScopeSelfTestPcall(lua_State* L, int on)
+{
+    if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return -1;
+    if (!on) { UnpatchPcall(); g_L = nullptr; return 0; }
+    g_L = L;
+    if (!g_pcallAt && !PatchPcall(GetModuleHandleW(L"lua_shared.dll"))) return -1;
+    g_tasks |= TaskTest | TaskInit;
+    return 1;
+}
+extern "C" __declspec(dllexport) long long PerpScopePcallStats(long long* taskRuns) { *taskRuns = g_taskRuns.load(); return g_pcallCalls.load(); }
+
+// ---- finding the client state -------------------------------------------------------
+
+static const char* g_why = "";   // why ClientState found nothing (logged on change)
+
+static lua_State* ClientState(void*& ifaceOut)
+{
+    ifaceOut = nullptr;
+    static void* shared = nullptr;
+    if (!shared) shared = p_CreateInterface("LUASHARED003", nullptr);
+    if (!shared) { g_why = "LUASHARED003 not available"; return nullptr; }
+    // ILuaShared vtable: dtor, Init, Shutdown, DumpStats, CreateLuaInterface,
+    // CloseLuaInterface, GetLuaInterface(unsigned char state)  -> index 6
+    using GetLuaInterface_t = void* (*)(void* self, unsigned char state);
+    auto vt = *reinterpret_cast<void***>(shared);
+    auto get = reinterpret_cast<GetLuaInterface_t>(vt[6]);
+    void* iface = get(shared, 0 /* CLIENT */);
+    if (!iface) { g_why = "no client Lua interface (main menu / loading)"; return nullptr; }
+    ifaceOut = iface;
+    // GMod appends a back-pointer to its ILuaBase after LuaJIT's lua_State. On x64 it
+    // sits at +0x78 and the interface holds the state at +0x8 (measured on the running
+    // game, Dec 2026 build). Scan around both so a layout shift doesn't break it.
+    for (int off = 8; off <= 64; off += 8)
+    {
+        __try
+        {
+            auto L = *reinterpret_cast<lua_State**>(reinterpret_cast<char*>(iface) + off);
+            if (!L) continue;
+            if (*reinterpret_cast<void**>(reinterpret_cast<char*>(L) + 0x78) == iface) return L;
+            for (int k = 0x40; k <= 0xA0; k += 8)
+                if (*reinterpret_cast<void**>(reinterpret_cast<char*>(L) + k) == iface)
+                {
+                    Log("note: lua_State back-pointer found at +0x%x (expected +0x78)", k);
+                    return L;
+                }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    g_why = "client interface found but no lua_State matched";
+    return nullptr;
+}
+
+static DWORD WINAPI Main(LPVOID)
+{
+    HMODULE lua = nullptr;
+    while (!(lua = GetModuleHandleW(L"lua_shared.dll"))) Sleep(500);
+
+    if (!Resolve(lua)) { Log("lua_shared exports missing; giving up"); return 0; }
+    Log("attached (pid %lu); lua_shared at %p", GetCurrentProcessId(), lua);
+
+    // A newer build injected into the same game takes over: it signals the quit event,
+    // the running instance stops its profiler and releases the mutex.
+    wchar_t name[96];
+    swprintf_s(name, L"Local\\PerpScopeIngameQuit-%lu", GetCurrentProcessId());
+    HANDLE quit = CreateEventW(nullptr, TRUE, FALSE, name);
+    swprintf_s(name, L"Local\\PerpScopeIngame-%lu", GetCurrentProcessId());
+    HANDLE owner = CreateMutexW(nullptr, FALSE, name);
+    if (quit) SetEvent(quit);
+    DWORD w = owner ? WaitForSingleObject(owner, 5000) : WAIT_FAILED;
+    if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { Log("older instance did not hand over; exiting"); return 0; }
+    if (quit) ResetEvent(quit);
+    if (!PatchPcall(lua)) { Log("no way to run work on the game thread; exiting"); ReleaseMutex(owner); return 0; }
+
+    // perpscope (elevated) sets this while it records; open-only fallback if it made it first
+    HANDLE profEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\PerpScopeProfile");
+    if (!profEvent) profEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\PerpScopeProfile");
+    bool wantProf = false;
+    const char* lastWhy = nullptr;
+    for (;;)
+    {
+        if (quit && WaitForSingleObject(quit, 0) == WAIT_OBJECT_0)
+        {
+            g_relinkOn = false;
+            if (g_profiling || g_nSites) { Schedule(TaskProfOff | TaskUnpatch); for (int i = 0; i < 40 && (g_profiling || (g_nSites && !g_unpatched)); i++) Sleep(50); }
+            UnpatchPcall();
+            Sleep(100);   // let a PcallPre already running on the game thread finish
+            Log("handing over to a newer instance");
+            ReleaseMutex(owner);
+            return 0;
+        }
+        void* iface = nullptr;
+        lua_State* L = ClientState(iface);
+        if (!L && g_why != lastWhy) { lastWhy = g_why; Log("%s", g_why); }
+        if (L) lastWhy = nullptr;
+        if (L != g_L.load())
+        {
+            if (g_profiling) { g_profiling = false; Log("client state changed while profiling"); }
+            g_L = L; g_iface = iface;
+            if (L) { Log("client state %p (interface %p)", L, iface); TweaksChanged(); Schedule(TaskInit); }
+            else Log("no client state");
+            wantProf = false;
+        }
+        if (L && TweaksChanged() && g_L.load() == L) Schedule(TaskInit);   // edited: run it again
+        if (L && g_retryAt && GetTickCount64() >= g_retryAt) { g_retryAt = 0; Schedule(TaskInit); }
+        static DWORD lastSummary = GetTickCount();
+        if (GetTickCount() - lastSummary >= 30000)
+        {
+            lastSummary = GetTickCount();
+            LogGcSummary();
+            if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
+            if (L)  // read only: a byte read from this thread is harmless, a write is not
+                Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
+                    (*reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10))[0xC1]);
+        }
+        bool rec = profEvent && WaitForSingleObject(profEvent, 0) == WAIT_OBJECT_0;
+        if (L && rec != wantProf)
+        {
+            wantProf = rec;
+            Schedule(rec ? TaskProfOn : TaskProfOff);
+        }
+   // spread the relink work: ~10 passes a second
+        Sleep(100);
+    }
+}
+
+BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        g_self = h;
+        DisableThreadLibraryCalls(h);
+        GetModuleFileNameW(h, g_dir, MAX_PATH);
+        if (auto slash = wcsrchr(g_dir, L'\\')) slash[1] = 0;
+        TraceLoggingRegister(g_tl);
+        CloseHandle(CreateThread(nullptr, 0, Main, nullptr, 0, nullptr));
+    }
+    return TRUE;
+}
