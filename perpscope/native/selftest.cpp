@@ -131,6 +131,71 @@ template <class T> static bool Get(HMODULE m, const char* n, T& f)
     return f != nullptr;
 }
 
+// ---- lookup cache: its answers against the real file system, on a temporary tree -----------
+#include "lookupcache.h"
+static bool OnDisk(const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+static void Touch(const std::string& p) { HANDLE h = CreateFileA(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+
+static bool TestLookupCache()
+{
+    char tmp[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    char longTmp[MAX_PATH];
+    if (!GetLongPathNameA(tmp, longTmp, MAX_PATH)) return false;
+    std::string root = std::string(longTmp) + "gthruster_lookup_test";
+    auto mk = [&](const char* rel) { CreateDirectoryA((root + rel).c_str(), nullptr); };
+    mk(""); mk("\\game"); mk("\\game\\materials"); mk("\\game\\materials\\Models"); mk("\\game\\addons"); mk("\\game\\addons\\a1");
+    mk("\\game\\addons\\a1\\materials"); mk("\\game\\data"); mk("\\game\\models");
+    Touch(root + "\\game\\materials\\Models\\Wood.vtf"); Touch(root + "\\game\\materials\\a.vmt"); Touch(root + "\\game\\data\\x.txt");
+    lookupcache::SetRoot(root.c_str());
+    int bad = 0;
+    auto check = [&](const char* rel, int expectAbsent)   // -1: only require "never wrong"
+    {
+        std::string p = root + rel;
+        bool absent = lookupcache::Absent(p.c_str());
+        if (absent && OnDisk(p)) { bad++; printf("lookup cache: WRONG, says absent but exists: %s\n", rel); }
+        if (expectAbsent >= 0 && absent != (expectAbsent != 0)) { bad++; printf("lookup cache: %s: absent=%d expected %d\n", rel, absent, expectAbsent); }
+    };
+    check("\\game\\materials\\a.vmt", 0);
+    check("\\game\\materials\\A.VMT", 0);
+    check("\\game/materials/models/wood.vtf", 0);
+    check("\\game\\materials\\b.vmt", 1);
+    check("\\game\\materials\\models\\stone.vtf", 1);
+    check("\\game\\materials\\zdir\\deep\\x.vtf", 1);
+    check("\\game\\addons\\a1\\models\\props\\c.mdl", 1);
+    check("\\game\\addons\\a2\\materials\\x.vmt", 1);
+    check("\\game\\data\\missing.txt", 0);                 // volatile folder: never answered
+    check("\\game\\materials\\..\\materials\\b.vmt", 0);     // unusual path: never answered
+    check("\\game\\materials\\b~1.vmt", 0);
+    check("\\game\\materials\\", 0);
+    if (lookupcache::Absent("C:\\somewhere\\else\\x.vtf")) { bad++; printf("lookup cache: answered outside the root\n"); }
+    // a file the game creates must be visible at once (a write-mode open forgets the folders)
+    lookupcache::Forget((root + "\\game\\addons\\a2\\materials\\x.vmt").c_str());
+    mk("\\game\\addons\\a2"); mk("\\game\\addons\\a2\\materials"); Touch(root + "\\game\\addons\\a2\\materials\\x.vmt");
+    check("\\game\\addons\\a2\\materials\\x.vmt", 0);
+    check("\\game\\addons\\a2\\materials\\y.vmt", 1);
+    // a file created behind our back may stay invisible only until the listing expires
+    Touch(root + "\\game\\materials\\late.vmt");
+    bool stale = lookupcache::Absent((root + "\\game\\materials\\late.vmt").c_str());
+    // random probes: the cache must never call an existing path absent
+    uint32_t s = 77;
+    const char* parts[] = { "game", "materials", "models", "addons", "a1", "a2", "a.vmt", "wood.vtf", "x.vmt", "zope", "data" };
+    for (int i = 0; i < 20000; i++)
+    {
+        std::string rel;
+        s = s * 1664525 + 1013904223;
+        int depth = 1 + (s >> 8) % 5;
+        for (int d = 0; d < depth; d++) { s = s * 1664525 + 1013904223; rel += "\\"; rel += parts[(s >> 8) % 11]; }
+        check(rel.c_str(), -1);
+    }
+    printf("lookup cache: %s (%llu asked, %llu answered absent, %llu listings; unseen new file %s)\n", bad ? "FAILED" : "never wrong",
+        (unsigned long long)lookupcache::g_asked, (unsigned long long)lookupcache::g_absent, (unsigned long long)lookupcache::g_listings,
+        stale ? "hidden until the listing expires" : "seen");
+    std::string del = "cmd /c rmdir /s /q \"" + root + "\"";
+    system(del.c_str());
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -217,6 +282,7 @@ int wmain(int argc, wchar_t** argv)
         bigOk = bigOk && withBig == before && cut(relBig) == cut(relAfter);
         printf("large-block allocator: %s\n", bigOk ? "installed, same results" : "FAILED");
     }
-    printf(same && bigOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && n > 0 ? 0 : 1;
+    bool lookupOk = TestLookupCache();
+    printf(same && bigOk && lookupOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && n > 0 ? 0 : 1;
 }

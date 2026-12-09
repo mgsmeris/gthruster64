@@ -109,7 +109,7 @@ static void RunTests()
 
     // realloc across the engine/ours borders keeps the contents
     {
-        size_t steps[] = { 100, 3000, 3100, 100000, 5000000, 9000000, 3000, 2600, 100, 70000, 0 };
+        size_t steps[] = { 100, 3000, 3100, 100000, 120000, 90000, 300000, 2600, 4000000, 5000000, 9000000, 3000, 2600, 100, 70000, 0 };
         unsigned char* p = nullptr; size_t have = 0;
         for (size_t n : steps)
         {

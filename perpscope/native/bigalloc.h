@@ -72,17 +72,18 @@ inline size_t SizeOf(const void* p)
     return g_classes[static_cast<uint64_t>(static_cast<const char*>(p) - g_arena) / ClassSpan].slotSize;
 }
 
-// The index stacks are reserved in full and committed as they grow.
-inline bool Push(uint32_t*& stack, uint32_t& count, uint32_t& cap, uint32_t idx)
+// The index stacks are reserved in full. Room for a slot's index is committed when the
+// slot is first handed out (Reserve), so freeing a block can never fail:
+// warmCount + coldCount <= bump <= warmCap (and <= coldCap in the big classes).
+inline bool Reserve(uint32_t* stack, uint32_t& cap, uint32_t idx)
 {
-    if (count == cap)
-    {
-        if (!VirtualAlloc(stack + cap, 65536, MEM_COMMIT, PAGE_READWRITE)) return false;
-        cap += 65536 / sizeof(uint32_t);
-    }
-    stack[count++] = idx;
+    if (idx < cap) return true;
+    if (!VirtualAlloc(stack + cap, 65536, MEM_COMMIT, PAGE_READWRITE)) return false;
+    cap += 65536 / sizeof(uint32_t);
     return true;
 }
+
+inline void Push(uint32_t* stack, uint32_t& count, uint32_t idx) { stack[count++] = idx; }
 
 inline bool Init()
 {
@@ -121,6 +122,11 @@ inline void* Alloc(size_t n)
     else if (k.bump < k.maxSlots)
     {
         idx = k.bump;
+        if (!Reserve(k.warm, k.warmCap, idx) || (big && !Reserve(k.cold, k.coldCap, idx)))
+        {
+            ReleaseSRWLockExclusive(&k.lock);
+            return nullptr;   // the caller falls back to the engine
+        }
         if (big) commit = true;
         else
         {
@@ -146,7 +152,7 @@ inline void* Alloc(size_t n)
     if (commit && !VirtualAlloc(p, k.slotSize, MEM_COMMIT, PAGE_READWRITE))
     {
         AcquireSRWLockExclusive(&k.lock);   // out of memory: the slot stays ours, uncommitted
-        Push(k.cold, k.coldCount, k.coldCap, idx);
+        Push(k.cold, k.coldCount, idx);
         ReleaseSRWLockExclusive(&k.lock);
         return nullptr;
     }
@@ -166,13 +172,13 @@ inline void Free(void* p)
             VirtualFree(k.base + uint64_t(idx) * k.slotSize, k.slotSize, MEM_DECOMMIT);
             AcquireSRWLockExclusive(&k.lock);
             k.decommits++;
-            Push(k.cold, k.coldCount, k.coldCap, idx);
+            Push(k.cold, k.coldCount, idx);
             ReleaseSRWLockExclusive(&k.lock);
             return;
         }
     }
     AcquireSRWLockExclusive(&k.lock);
-    Push(k.warm, k.warmCount, k.warmCap, idx);
+    Push(k.warm, k.warmCount, idx);
     ReleaseSRWLockExclusive(&k.lock);
 }
 

@@ -24,6 +24,7 @@
 #include <intrin.h>
 #include <cstdint>
 #include "bigalloc.h"
+#include "lookupcache.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1280,6 +1281,60 @@ static void LogBigAlloc()
 
 extern "C" __declspec(dllexport) const char* PerpScopeSelfTestBigAlloc() { return InstallBigAlloc(); }
 
+// ---- "Not on disk" cache for file lookups (lookupcache.h, docs/filesystem.md) -------------
+// Option lookup_cache=1. Swaps FS_fopen and FS_stat in the file system's vtable (slots at
+// filesystem_stdio B3BD0 and B3C38). Covers everything under the folder that holds the
+// game's folder (so mounted games next to it are included).
+static void** g_lookupSlots[2];
+
+static const char* InstallLookupCache()
+{
+    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    if (!fs) return "filesystem_stdio.dll not loaded";
+    auto fopenSlot = reinterpret_cast<void**>(fs + 0xB3BD0), statSlot = reinterpret_cast<void**>(fs + 0xB3C38);
+    if (*fopenSlot != fs + 0x28C50 || *statSlot != fs + 0x29A20) return "file system differs from the known build (or is already hooked)";
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(reinterpret_cast<HMODULE>(fs), path, MAX_PATH)) return "no module path";
+    for (int up = 0; up < 4; up++)   // ...\common\GarrysMod\bin\win64\filesystem_stdio.dll -> ...\common
+    {
+        char* slash = strrchr(path, '\\');
+        if (!slash) return "unexpected install path";
+        *slash = 0;
+    }
+    lookupcache::SetRoot(path);
+    DWORD old;
+    if (!VirtualProtect(fopenSlot, 0x70, PAGE_READWRITE, &old)) return "could not unprotect the vtable";
+    lookupcache::g_origFopen = reinterpret_cast<lookupcache::FopenFn>(*fopenSlot);
+    lookupcache::g_origStat = reinterpret_cast<lookupcache::StatFn>(*statSlot);
+    InterlockedExchangePointer(fopenSlot, reinterpret_cast<void*>(&lookupcache::HookFopen));
+    InterlockedExchangePointer(statSlot, reinterpret_cast<void*>(&lookupcache::HookStat));
+    VirtualProtect(fopenSlot, 0x70, old, &old);
+    g_lookupSlots[0] = fopenSlot; g_lookupSlots[1] = statSlot;
+    Log("lookup cache: on, root %s", path);
+    return nullptr;
+}
+
+static void RemoveLookupCache()   // at hand-over to a newer instance
+{
+    if (!g_lookupSlots[0]) return;
+    DWORD old;
+    if (!VirtualProtect(g_lookupSlots[0], 0x70, PAGE_READWRITE, &old)) return;
+    if (*g_lookupSlots[0] == reinterpret_cast<void*>(&lookupcache::HookFopen)) InterlockedExchangePointer(g_lookupSlots[0], reinterpret_cast<void*>(lookupcache::g_origFopen));
+    if (*g_lookupSlots[1] == reinterpret_cast<void*>(&lookupcache::HookStat)) InterlockedExchangePointer(g_lookupSlots[1], reinterpret_cast<void*>(lookupcache::g_origStat));
+    VirtualProtect(g_lookupSlots[0], 0x70, old, &old);
+    g_lookupSlots[0] = nullptr;
+}
+
+static void LogLookupCache()
+{
+    if (!g_lookupSlots[0]) return;
+    static uint64_t lastAsked, lastAbsent, lastList;
+    uint64_t asked = lookupcache::g_asked, absent = lookupcache::g_absent, listings = lookupcache::g_listings;
+    Log("lookup cache (30 s): %llu disk probes asked, %llu answered 'not there' without a system call, %llu folder listings, %llu not eligible in total",
+        asked - lastAsked, absent - lastAbsent, listings - lastList, lookupcache::g_bypassed.load());
+    lastAsked = asked; lastAbsent = absent; lastList = listings;
+}
+
 static DWORD WINAPI Main(LPVOID)
 {
     HMODULE lua = nullptr;
@@ -1292,6 +1347,8 @@ static DWORD WINAPI Main(LPVOID)
         const char* why = InstallBigAlloc();
         Log(why ? "large-block allocator not installed: %s" : "large-block allocator installed%s", why ? why : "");
     }
+    if (OptionOn("lookup_cache"))
+        if (const char* why = InstallLookupCache()) Log("lookup cache not installed: %s", why);
 
     // A newer build injected into the same game takes over: it signals the quit event,
     // the running instance stops its profiler and releases the mutex.
@@ -1318,6 +1375,7 @@ static DWORD WINAPI Main(LPVOID)
             g_relinkOn = false;
             if (g_profiling || g_nSites) { Schedule(TaskProfOff | TaskUnpatch); for (int i = 0; i < 40 && (g_profiling || (g_nSites && !g_unpatched)); i++) Sleep(50); }
             UnpatchPcall();
+            RemoveLookupCache();
             Sleep(100);   // let a PcallPre already running on the game thread finish
             Log("handing over to a newer instance");
             ReleaseMutex(owner);
@@ -1342,6 +1400,7 @@ static DWORD WINAPI Main(LPVOID)
             lastSummary = GetTickCount();
             LogGcSummary();
             LogBigAlloc();
+            LogLookupCache();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
