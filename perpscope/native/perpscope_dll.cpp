@@ -764,7 +764,7 @@ using VpPtr = void* (*)(void*);
 using VpStr = const char* (*)(void*);
 using VpDbl = double (*)(void*);
 using VpInt = int (*)(void*);
-static struct { void* prof; VpVoid start, stop; VpBool enabled; VpPtr root, child, sibling; VpStr name; VpDbl total; VpInt calls, frames; } g_vp;
+static struct { void* prof; VpVoid start, stop; VpBool enabled; VpPtr root, child, sibling; VpStr name; VpDbl total, prev; VpInt calls, prevCalls, frames; } g_vp;
 static bool g_vpStarted;
 struct VpLast { double ms; long long calls; };
 static std::unordered_map<void*, VpLast> g_vpLast;
@@ -787,8 +787,10 @@ static bool VprofResolve()
     g_vp.name = reinterpret_cast<VpStr>(get("?GetName@CVProfNode@@QEAAPEBDXZ"));
     g_vp.total = reinterpret_cast<VpDbl>(get("?GetTotalTime@CVProfNode@@QEAANXZ"));
     g_vp.calls = reinterpret_cast<VpInt>(get("?GetTotalCalls@CVProfNode@@QEAAHXZ"));
+    g_vp.prev = reinterpret_cast<VpDbl>(get("?GetPrevTime@CVProfNode@@QEAANXZ"));
+    g_vp.prevCalls = reinterpret_cast<VpInt>(get("?GetPrevCalls@CVProfNode@@QEAAHXZ"));
     if (!g_vp.prof || !g_vp.start || !g_vp.stop || !g_vp.enabled || !g_vp.root || !g_vp.frames || !g_vp.child ||
-        !g_vp.sibling || !g_vp.name || !g_vp.total || !g_vp.calls)
+        !g_vp.sibling || !g_vp.name || !g_vp.total || !g_vp.calls || !g_vp.prev || !g_vp.prevCalls)
     {
         g_vp = {};
         Log("vprof: tier0 exports not found");
@@ -863,6 +865,74 @@ static void VprofReport()
     VprofReportGuarded(rootMs, frames);
 }
 
+// ---- Hitch report -------------------------------------------------------------------------
+// Every frame of 30 ms or more is logged with the stages that made it slow: the engine
+// profiler keeps each node's time for the last frame (GetPrevTime), and the timed call
+// sites are compared with their totals at the previous frame. Checked once per frame on
+// the game thread (at the first lua_pcall after the engine marked a new frame).
+constexpr double HitchMs = 30.0;
+static uint64_t g_siteTicksAtFrame[MaxSites];
+static int g_hitchFrames, g_hitchLogged;
+static double g_hitchWorstMs;
+
+static void HitchWalk(void* node, int depth, double minMs)
+{
+    std::vector<std::pair<double, void*>> kids;
+    for (void* c = g_vp.child(node); c; c = g_vp.sibling(c))
+    {
+        double ms = g_vp.prev(c);
+        if (ms >= minMs) kids.push_back({ ms, c });
+    }
+    std::sort(kids.begin(), kids.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (auto& [ms, c] : kids)
+    {
+        Log("hitch   %*s%-*s %7.1f ms  %4d calls", depth * 2, "", 50 - depth * 2, g_vp.name(c), ms, g_vp.prevCalls(c));
+        if (depth < 12) HitchWalk(c, depth + 1, minMs);
+    }
+}
+
+static void HitchWalkGuarded(void* root, double minMs)
+{
+    __try { HitchWalk(root, 0, minMs); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("hitch: profiler walk failed"); }
+}
+
+static void HitchCheck()
+{
+    if (!g_vp.prof || !g_vpStarted) return;
+    static int lastFrame = -1;
+    int frame = g_vp.frames(g_vp.prof);
+    if (frame == lastFrame) return;
+    bool first = lastFrame < 0;
+    lastFrame = frame;
+    double ms = g_vp.prev(g_vp.root(g_vp.prof));
+    if (!first && ms >= HitchMs)
+    {
+        g_hitchFrames++;
+        if (ms > g_hitchWorstMs) g_hitchWorstMs = ms;
+        if (g_hitchLogged < 25)   // per 30 s window: loading screens can produce hundreds
+        {
+            g_hitchLogged++;
+            Log("hitch: %.1f ms frame (frame %d); stages >= %.1f ms:", ms, frame, (std::max)(2.0, ms * 0.08));
+            HitchWalkGuarded(g_vp.root(g_vp.prof), (std::max)(2.0, ms * 0.08));
+            for (int i = 0; i < g_nSites; i++)
+            {
+                double siteMs = (g_sites[i].ticks.load() - g_siteTicksAtFrame[i]) / g_tscMs;
+                if (siteMs >= 1.0) Log("hitch   [timed] %-40s %7.1f ms", g_sites[i].label, siteMs);
+            }
+        }
+    }
+    for (int i = 0; i < g_nSites; i++) g_siteTicksAtFrame[i] = g_sites[i].ticks.load();
+}
+
+static void HitchSummary()
+{
+    if (!g_vpStarted) return;
+    if (g_hitchFrames) Log("hitches: %d frames >= %.0f ms in the last 30 s, worst %.1f ms (%d logged)", g_hitchFrames,
+        HitchMs, g_hitchWorstMs, g_hitchLogged);
+    g_hitchFrames = g_hitchLogged = 0; g_hitchWorstMs = 0;
+}
+
 static void RunTasks(lua_State* main)
 {
     int tasks = g_tasks.exchange(0);
@@ -876,7 +946,7 @@ static void RunTasks(lua_State* main)
         if (!NativeSetup(main) && ++retries <= 120) g_retryAt = GetTickCount64() + 1000;
         TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
     }
-    if (tasks & TaskVprof) VprofReport();
+    if (tasks & TaskVprof) { VprofReport(); HitchSummary(); }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
@@ -920,6 +990,7 @@ extern "C" void PcallPre(lua_State* L)
         return;
     }
     busySince = 0;
+    if (!busy) { busy = true; HitchCheck(); busy = false; }
     static ULONGLONG lastRelink = 0;
     ULONGLONG now = GetTickCount64();
     bool relink = g_relinkOn && now - lastRelink >= 100;
