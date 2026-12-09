@@ -117,7 +117,7 @@ static bool Resolve(HMODULE lua)
 // transparent: this LuaJIT build relies on volatile registers surviving calls to its own
 // functions, which an ABI-following C++ wrapper breaks (that crashed the game once).
 
-constexpr int MaxSites = 48;
+constexpr int MaxSites = 96;
 struct GcSite
 {
     unsigned char* at = nullptr;   // the patched call instruction, or vtable slot

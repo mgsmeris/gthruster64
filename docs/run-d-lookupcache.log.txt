@@ -1,0 +1,633 @@
+12:24:21.367 attached (pid 452); lua_shared at 00007FFC1E2F0000
+12:24:21.368 lookup cache: on, root C:\Program Files (x86)\Steam\steamapps\common
+12:24:21.368 lua_pcall hooked (game-thread work runs there)
+12:24:21.368 no client Lua interface (main menu / loading)
+12:24:51.455 lookup cache (30 s): 1132 disk probes asked, 867 answered 'not there' without a system call, 29 folder listings, 77 not eligible in total
+12:25:21.454 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 81 not eligible in total
+12:25:51.453 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 85 not eligible in total
+12:26:21.451 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 89 not eligible in total
+12:26:51.448 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 93 not eligible in total
+12:27:21.542 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 97 not eligible in total
+12:27:51.536 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 101 not eligible in total
+12:28:21.632 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 105 not eligible in total
+12:28:51.727 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 109 not eligible in total
+12:29:21.818 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 113 not eligible in total
+12:29:51.908 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 117 not eligible in total
+12:30:21.900 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 121 not eligible in total
+12:30:51.993 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 125 not eligible in total
+12:31:22.087 lookup cache (30 s): 8 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 133 not eligible in total
+12:31:52.179 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 137 not eligible in total
+12:32:22.277 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 141 not eligible in total
+12:32:52.272 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 145 not eligible in total
+12:33:22.369 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 149 not eligible in total
+12:33:52.464 lookup cache (30 s): 4 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 153 not eligible in total
+12:34:22.463 lookup cache (30 s): 78530 disk probes asked, 74863 answered 'not there' without a system call, 30 folder listings, 3804 not eligible in total
+12:34:33.406 client state 00000254143B0378 (interface 000002551A812E20)
+12:34:33.407 file-open log: on
+12:34:33.459 GC timing: 41 call sites patched, 1 skipped (bytes did not match)
+12:34:33.459 vprof: on (target thread 10872, game thread 10872)
+12:34:33.459 scheduling: power throttling off ok, game thread above normal ok
+12:34:33.459 gc type Vector mt 00000254EA1AE4C8 (relink)
+12:34:33.460 gc type Angle mt 000002542A422F08 (relink)
+12:34:33.460 gc type VMatrix mt 000002542A42BFB0 (relink)
+12:34:33.460 gc type Entity mt 000002542A424250
+12:34:33.460 gc type Player mt 00000254EA1A5D78
+12:34:33.460 gc type Weapon mt 00000254EA1AFC60
+12:34:33.460 gc type Vehicle mt 00000254EA1AFA48
+12:34:33.460 gc type NPC mt 000002542A422E50
+12:34:33.461 gc type NextBot mt 000002542A421488
+12:34:33.461 gc type CSEnt mt 000002542A417E48
+12:34:33.461 gc type PhysObj mt 000002542A423F30
+12:34:33.461 gc type IMaterial mt 000002542A42AD10
+12:34:33.461 gc type ITexture mt 000002542A42BBD0
+12:34:33.461 gc type IMesh mt 000002542A418AE0
+12:34:33.461 gc type CEffectData mt 000002542A42FCD0
+12:34:33.462 gc type CTakeDamageInfo mt 00000254EA1A01B8
+12:34:33.462 gc type CLuaEmitter mt 000002542A420A88
+12:34:33.462 gc type CLuaParticle mt 000002542A41F1B0
+12:34:33.462 gc type CNewParticleEffect mt 00000254EA1A1518
+12:34:33.462 gc type CSoundPatch mt 00000254EA1A3220
+12:34:33.462 gc type ConVar mt 000002542A421698
+12:34:33.462 gc type CUserCmd mt 000002542A42F240
+12:34:33.462 gc type CMoveData mt 000002542A42D800
+12:34:33.462 gc type Panel mt 000002542A4196A8
+12:34:33.463 gc type ProjectedTexture mt 000002542A420DD0
+12:34:33.463 gc type pixelvis_handle_t mt 000002542A420D50
+12:34:33.463 gc type bf_read mt 000002542A418EC8
+12:34:33.463 gc type IGModAudioChannel mt 00000254EA1AC8A8
+12:34:33.463 gc type File mt 000002542A417418
+12:34:33.464 gc type SurfaceInfo mt 00000254EA1AE378
+12:34:33.464 relink on
+12:34:33.464 native setup: 30 types, relink on, gc pause 200 -> 200, jit limits raised
+12:34:40.652 hitch: 7192.8 ms frame (frame 1); stages >= 215.8 ms:
+12:34:40.653 hitch   CBaseFileSystem::Read                               2558.2 ms  36667 calls
+12:34:40.653 hitch     CWin32ReadOnlyFile::FS_fread                      1974.4 ms  17006 calls
+12:34:40.653 hitch   CBaseFileSystem::Open                                418.6 ms  15818 calls
+12:34:40.653 hitch   CLuaInterface::CallFunctionProtected                 303.2 ms   804 calls
+12:34:40.653 hitch   [timed] load: texture (whole)                     4958.0 ms
+12:34:40.654 hitch   [timed] load: texture file+process                2602.7 ms
+12:34:40.654 hitch   [timed] file: time                                  26.1 ms
+12:34:40.654 hitch   file opens: 10195 (66 not found), 431.5 ms (0.4 ms on not-found)
+12:34:40.654 hitch       7.13 ms found     (any)  settings/presets/bloom/1-really sunny.txt
+12:34:40.654 hitch       7.04 ms found     (any)  settings/presets/finger/1-flat.txt
+12:34:40.654 hitch       6.80 ms found     (any)  settings/presets/bloom/2-snow day.txt
+12:34:40.654 hitch       6.77 ms found     (any)  settings/presets/colormod/1-degree in graphic design.txt
+12:34:40.655 hitch       6.68 ms found     (any)  settings/presets/finger/2-point.txt
+12:34:40.655 hitch       6.51 ms found     (any)  settings/presets/colormod/2-trinity dies.txt
+12:34:40.655 hitch       6.20 ms found     (any)  settings/presets/bloom/6-sunshine.txt
+12:34:40.655 hitch       6.19 ms found     (any)  settings/presets/colormod/4-cartoon land.txt
+12:34:40.655 hitch       6.16 ms found     (any)  settings/presets/face/6-happy.txt
+12:34:40.655 hitch       5.98 ms found     (any)  settings/presets/colormod/3-black and white.txt
+12:34:40.655 hitch       5.67 ms found     (any)  settings/presets/colormod/7-old red tint.txt
+12:34:40.655 hitch       5.64 ms found     (any)  settings/presets/bloom/3-dusk.txt
+12:34:40.656 hitch       5.59 ms found     (any)  settings/presets/bloom/4-bad eyes.txt
+12:34:40.656 hitch       5.42 ms found     (any)  settings/presets/fog/1-heaven.txt
+12:34:52.121 hitch: 11468.4 ms frame (frame 2); stages >= 344.1 ms:
+12:34:52.121 hitch   CEngine::Frame                                     11468.3 ms     1 calls
+12:34:52.121 hitch     CL_ReadPackets                                   11238.0 ms     1 calls
+12:34:52.121 hitch       NET_ProcessSocket                              11238.0 ms     1 calls
+12:34:52.121 hitch   [timed] load: texture (whole)                       79.9 ms
+12:34:52.121 hitch   [timed] load: texture file+process                  24.0 ms
+12:34:52.121 hitch   [timed] file: read whole                           117.9 ms
+12:34:52.121 hitch   [timed] trace ray (all client)                     306.7 ms
+12:34:52.121 hitch   file opens: 1897 (0 not found), 246.8 ms (0.0 ms on not-found)
+12:34:52.121 hitch       5.84 ms found     DEFAULT_WRITE_P settings/spawnlist/041-cs_ global offensive.txt
+12:34:52.122 hitch       5.65 ms found     DEFAULT_WRITE_P settings/spawnlist/027-lost coast.txt
+12:34:52.122 hitch       5.60 ms found     DEFAULT_WRITE_P settings/spawnlist/029-player and weapons.txt
+12:34:52.122 hitch       5.59 ms found     DEFAULT_WRITE_P settings/spawnlist/001-construction props.txt
+12:34:52.122 hitch       5.58 ms found     DEFAULT_WRITE_P settings/spawnlist/005-portal.txt
+12:34:52.122 hitch       5.49 ms found     DEFAULT_WRITE_P settings/spawnlist/013-rails and tracks.txt
+12:34:52.122 hitch       5.41 ms found     DEFAULT_WRITE_P settings/spawnlist/025-episode 1.txt
+12:34:52.122 hitch       5.24 ms found     DEFAULT_WRITE_P settings/spawnlist/003-garry_s mod.txt
+12:34:52.122 hitch       5.09 ms found     DEFAULT_WRITE_P settings/spawnlist/019-combine.txt
+12:34:52.122 hitch       4.93 ms found     DEFAULT_WRITE_P settings/spawnlist/023-debris and gibs.txt
+12:34:52.122 hitch       4.91 ms found     DEFAULT_WRITE_P settings/spawnlist/017-characters.txt
+12:34:52.123 hitch       4.88 ms found     DEFAULT_WRITE_P settings/spawnlist/028-day of defeat.txt
+12:34:52.123 hitch       4.87 ms found     DEFAULT_WRITE_P settings/spawnlist/031-team fortress 2.txt
+12:34:52.123 hitch       4.85 ms found     DEFAULT_WRITE_P settings/spawnlist/021-vehicles.txt
+12:34:52.468 relink: 9 passes, 0 userdata moved (0 total), 0.6 ms total, max 0.27 ms
+12:34:52.468 GC heap 10 MB, 23491 strings, pause 200, stepmul 200
+12:34:52.468   atomic                            3 calls       0.2 ms total  max   0.14 ms
+12:34:52.468   string table resize               1 calls       0.5 ms total  max   0.52 ms
+12:34:52.468   atomic.02 sub_1ED60               3 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.04 sub_1F370               3 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.05 sub_1E9F0               3 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.06 sub_1ED60               3 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.07 sub_1ED60               3 calls       0.2 ms total  max   0.11 ms
+12:34:52.469   atomic.08 sub_22790               9 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.09 sub_1E920               8 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.10 sub_1ED60               3 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   atomic.11 sub_34270               3 calls       0.0 ms total  max   0.00 ms
+12:34:52.469   load: texture (whole)          6136 calls    5039.5 ms total  max  27.75 ms
+12:34:52.470   load: texture file+process     5947 calls    2626.7 ms total  max  18.30 ms
+12:34:52.470   load: model hardware data         2 calls       0.0 ms total  max   0.00 ms
+12:34:52.470   load: model vertex data           2 calls       0.0 ms total  max   0.00 ms
+12:34:52.470   load: model collision             3 calls       0.0 ms total  max   0.00 ms
+12:34:52.470   load: model data (14620)        246 calls       0.0 ms total  max   0.00 ms
+12:34:52.470   load: model data (B98F)         253 calls       0.0 ms total  max   0.00 ms
+12:34:52.470   file: exists                      9 calls       0.5 ms total  max   0.13 ms
+12:34:52.470   file: time                      435 calls      28.2 ms total  max   0.49 ms
+12:34:52.470   file: read whole               1382 calls     118.2 ms total  max   3.24 ms
+12:34:52.470   trace ray (all client)       429513 calls     312.5 ms total  max   0.10 ms
+12:34:52.471   particle lighting (all)         131 calls       4.6 ms total  max   0.16 ms
+12:34:52.471 lookup cache (30 s): 161094 disk probes asked, 144419 answered 'not there' without a system call, 70 folder listings, 18885 not eligible in total
+12:34:52.471 lua: 412492 lua_pcall calls, 1 task runs, hookmask 00
+12:34:52.530 vprof: 183 frames, 103.23 ms/frame on the game thread (9.7 fps); stages >= 0.5%:
+12:34:52.530 vprof CEngine::Frame                                        63.05 ms/frame  61.1%      1.0 calls/frame
+12:34:52.530 vprof   CL_ReadPackets                                      61.49 ms/frame  59.6%      0.1 calls/frame
+12:34:52.530 vprof     NET_ProcessSocket                                 61.49 ms/frame  59.6%      0.1 calls/frame
+12:34:52.530 vprof       Timer::Cycle                                     1.87 ms/frame   1.8%      0.1 calls/frame
+12:34:52.530 vprof         CLuaInterface::CallFunctionProtected           1.87 ms/frame   1.8%     20.9 calls/frame
+12:34:52.530 vprof           CBaseFileSystem::Size                        1.10 ms/frame   1.1%      1.1 calls/frame
+12:34:52.531 vprof             CBaseFileSystem::Open                      1.10 ms/frame   1.1%      0.2 calls/frame
+12:34:52.531 vprof       CBaseFileSystem::Read                            0.61 ms/frame   0.6%      8.9 calls/frame
+12:34:52.531 vprof   _Host_RunFrame_Server                                1.45 ms/frame   1.4%      0.1 calls/frame
+12:34:52.531 vprof     SendClientMessages                                 0.70 ms/frame   0.7%      0.1 calls/frame
+12:34:52.531 vprof       SV_ComputeClientPacks                            0.70 ms/frame   0.7%      0.2 calls/frame
+12:34:52.531 vprof     CBaseServer::RunFrame                              0.54 ms/frame   0.5%      0.1 calls/frame
+12:34:52.531 vprof       NET_ProcessSocket                                0.54 ms/frame   0.5%      0.1 calls/frame
+12:34:52.531 vprof CBaseFileSystem::Read                                 13.98 ms/frame  13.5%    200.4 calls/frame
+12:34:52.531 vprof   CWin32ReadOnlyFile::FS_fread                        10.79 ms/frame  10.5%     92.9 calls/frame
+12:34:52.531 vprof CBaseFileSystem::Open                                  2.29 ms/frame   2.2%     86.4 calls/frame
+12:34:52.531 vprof CLuaInterface::CallFunctionProtected                   1.66 ms/frame   1.6%      4.4 calls/frame
+12:34:52.531 vprof   CBaseFileSystem::Open                                0.81 ms/frame   0.8%      1.1 calls/frame
+12:34:52.531 hitches: 2 frames >= 30 ms in the last 30 s, worst 11468.4 ms (2 logged)
+12:34:52.532 file opens (game thread, 30 s): 12130, 66 not found, 679 ms total, 0 ms on not-found
+12:34:54.412 hitch: 2061.9 ms frame (frame 184); stages >= 61.9 ms:
+12:34:54.412 hitch   CEngine::Frame                                      2061.7 ms     1 calls
+12:34:54.413 hitch     Client SimulateEntities                             89.1 ms     1 calls
+12:34:54.413 hitch   [timed] load: texture (whole)                        2.0 ms
+12:34:54.413 hitch   [timed] trace ray (all client)                       7.9 ms
+12:34:54.413 hitch   [timed] particle lighting (all)                      4.6 ms
+12:34:54.413 hitch   file opens: 55 (28 not found), 42.3 ms (2.2 ms on not-found)
+12:34:54.413 hitch      11.60 ms found     GAME   html/js/creations/dupes.js
+12:34:54.413 hitch      11.02 ms found     GAME   html/js/creations/saves.js
+12:34:54.413 hitch      10.72 ms found     GAME   html/js/lua.js
+12:34:54.414 hitch       5.65 ms found     GAME   html/css/creations/Creations.css
+12:34:54.414 hitch       0.24 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.414 hitch       0.17 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.414 hitch       0.16 ms NOT FOUND GAME   materials/materials_infra/cable/cable_003_back.vmt
+12:34:54.414 hitch       0.14 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.414 hitch       0.13 ms NOT FOUND GAME   materials/materials_infra/cable/cable_003_back.vmt
+12:34:54.414 hitch       0.12 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.414 hitch       0.08 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.414 hitch       0.08 ms found     GAME   html/js/menu/TestWorkshop.js
+12:34:54.415 hitch       0.07 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.415 hitch       0.07 ms NOT FOUND GAME   materials/cable/rope_back.vmt
+12:34:54.477 hitch: 64.4 ms frame (frame 185); stages >= 1.9 ms:
+12:34:54.477 hitch   CEngine::Frame                                        64.3 ms     1 calls
+12:34:54.477 hitch     _Host_RunFrame_Server                               31.5 ms    33 calls
+12:34:54.477 hitch       CPhysicsHook::FrameUpdatePostEntityThink          17.8 ms    33 calls
+12:34:54.477 hitch         PhysFrame                                       17.8 ms    33 calls
+12:34:54.477 hitch           CBaseEntity::VPhysicsUpdate                    2.1 ms  18738 calls
+12:34:54.477 hitch     CEngineVGui::Simulate                               12.4 ms     1 calls
+12:34:54.477 hitch       CBaseFileSystem::Open                             10.9 ms     2 calls
+12:34:54.478 hitch     CViewRender::Render                                  5.9 ms     1 calls
+12:34:54.478 hitch       VGui_DrawHud                                       3.5 ms     1 calls
+12:34:54.478 hitch         CEngineVGui::Paint                               3.5 ms     1 calls
+12:34:54.478 hitch     _Host_RunFrame_Input                                 4.8 ms    33 calls
+12:34:54.478 hitch       CLuaGamemode::CallFinish                           3.1 ms   462 calls
+12:34:54.478 hitch         CLuaInterface::CallFunctionProtected             3.1 ms   462 calls
+12:34:54.479 hitch     CPhysicsSystem::PhysicsSimulate                      4.0 ms     1 calls
+12:34:54.479 hitch   [timed] particles: new-style                         1.5 ms
+12:34:54.479 hitch   file opens: 7 (0 not found), 11.0 ms (0.0 ms on not-found)
+12:34:54.479 hitch       5.60 ms found     GAME   html/template/creations/saves.html
+12:34:54.479 hitch       5.30 ms found     GAME   html/template/creations/dupes.html
+12:34:54.480 hitch       0.05 ms found     GAME   materials/gui/crosshair.png
+12:34:54.480 hitch       0.02 ms found     GAME   sound\ambient\energy\zap8.wav
+12:34:54.480 hitch       0.01 ms found     GAME   sound\ambient\energy\zap8.wav
+12:34:54.480 hitch       0.01 ms found     GAME   sound\ambient\energy\zap8.wav
+12:34:54.480 hitch       0.01 ms found     GAME   sound\ambient\energy\zap8.wav
+12:35:22.467 relink: 232 passes, 484787 userdata moved (484787 total), 24.9 ms total, max 1.88 ms
+12:35:22.468 GC heap 18 MB, 22150 strings, pause 200, stepmul 200
+12:35:22.468   atomic                            6 calls       8.3 ms total  max   1.91 ms
+12:35:22.468   atomic.02 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:35:22.468   atomic.04 sub_1F370               6 calls       0.0 ms total  max   0.00 ms
+12:35:22.468   atomic.05 sub_1E9F0               6 calls       0.0 ms total  max   0.00 ms
+12:35:22.468   atomic.06 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:35:22.468   atomic.07 sub_1ED60               6 calls       0.9 ms total  max   0.24 ms
+12:35:22.469   atomic.08 sub_22790           22073 calls       0.4 ms total  max   0.00 ms
+12:35:22.469   atomic.09 sub_1E920           22069 calls       0.3 ms total  max   0.00 ms
+12:35:22.469   atomic.10 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:35:22.469   atomic.11 sub_34270               6 calls       0.0 ms total  max   0.00 ms
+12:35:22.469   world lists                   15855 calls      90.4 ms total  max   0.28 ms
+12:35:22.469   leaves in box                221737 calls     243.5 ms total  max   0.12 ms
+12:35:22.469   particles: old-style sim     224462 calls     298.8 ms total  max   0.13 ms
+12:35:22.469   particles: new-style          15855 calls    2128.7 ms total  max   4.45 ms
+12:35:22.469   simple emitter: simulate      15854 calls       2.5 ms total  max   0.01 ms
+12:35:22.470   load: texture (whole)             3 calls       0.9 ms total  max   0.49 ms
+12:35:22.470   load: texture file+process        1 calls       0.2 ms total  max   0.21 ms
+12:35:22.470   file: exists                      1 calls       5.8 ms total  max   5.75 ms
+12:35:22.470   file: time                       30 calls       3.1 ms total  max   0.54 ms
+12:35:22.470   trace ray (all client)       283055 calls     756.6 ms total  max   0.16 ms
+12:35:22.470   particle lighting (all)          80 calls       1.7 ms total  max   0.09 ms
+12:35:22.470 lookup cache (30 s): 522 disk probes asked, 487 answered 'not there' without a system call, 11 folder listings, 18912 not eligible in total
+12:35:22.470 lua: 1298010 lua_pcall calls, 2 task runs, hookmask 00
+12:35:22.470 vprof: 15855 frames, 1.89 ms/frame on the game thread (527.8 fps); stages >= 0.5%:
+12:35:22.471 vprof CEngine::Frame                                         1.87 ms/frame  98.7%      1.0 calls/frame
+12:35:22.471 vprof   CViewRender::Render                                  0.65 ms/frame  34.3%      1.0 calls/frame
+12:35:22.471 vprof     CViewRender::DrawTranslucentRenderables            0.14 ms/frame   7.5%      1.0 calls/frame
+12:35:22.471 vprof       CParticleEffectBinding::DrawModel                0.06 ms/frame   3.0%      5.0 calls/frame
+12:35:22.471 vprof       C_BaseAnimating::SetupBones                      0.04 ms/frame   2.3%      2.0 calls/frame
+12:35:22.471 vprof         C_BaseAnimating::BuildTransformations          0.03 ms/frame   1.8%      2.0 calls/frame
+12:35:22.471 vprof           C_BaseAnimating::SetupBones                  0.03 ms/frame   1.7%      1.0 calls/frame
+12:35:22.471 vprof       CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves   0.01 ms/frame   0.7%      2.0 calls/frame
+12:35:22.471 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.6%      3.0 calls/frame
+12:35:22.472 vprof     CEngineVGui::Paint                                 0.10 ms/frame   5.3%      1.0 calls/frame
+12:35:22.472 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.7%      4.8 calls/frame
+12:35:22.472 vprof     VGui_DrawHud                                       0.10 ms/frame   5.1%      1.0 calls/frame
+12:35:22.472 vprof       CEngineVGui::Paint                               0.09 ms/frame   5.0%      1.0 calls/frame
+12:35:22.472 vprof         CLuaGamemode::Call                             0.03 ms/frame   1.7%      3.0 calls/frame
+12:35:22.472 vprof           CLuaInterface::CallFunctionProtected         0.03 ms/frame   1.7%      3.0 calls/frame
+12:35:22.472 vprof     DrawWorld                                          0.04 ms/frame   2.3%      1.0 calls/frame
+12:35:22.472 vprof     C_BaseAnimating::DrawModel                         0.03 ms/frame   1.6%      1.0 calls/frame
+12:35:22.472 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:22.472 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:22.473 vprof     CLuaGamemode::CallNoReturns                        0.03 ms/frame   1.6%      1.0 calls/frame
+12:35:22.473 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.6%      2.0 calls/frame
+12:35:22.473 vprof         C_BaseAnimating::DrawModel                     0.02 ms/frame   1.2%      2.0 calls/frame
+12:35:22.473 vprof     CClientLeafSystem::PreRender                       0.02 ms/frame   1.2%      1.0 calls/frame
+12:35:22.474 vprof     CClientLeafSystem::ComputeTranslucentRenderLeaf    0.02 ms/frame   1.1%      1.0 calls/frame
+12:35:22.474 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:22.474 vprof     CViewRender::DrawOpaqueRenderables                 0.02 ms/frame   0.8%      1.0 calls/frame
+12:35:22.474 vprof     CLuaGamemode::Call                                 0.01 ms/frame   0.7%     10.0 calls/frame
+12:35:22.474 vprof       CLuaInterface::CallFunctionProtected             0.01 ms/frame   0.6%     10.0 calls/frame
+12:35:22.474 vprof   CMaterialSystem::SwapBuffers                         0.19 ms/frame  10.0%      1.0 calls/frame
+12:35:22.474 vprof   Client SimulateEntities                              0.18 ms/frame   9.3%      1.0 calls/frame
+12:35:22.474 vprof     C_RopeKeyframe::CalculateEndPointAttachment        0.01 ms/frame   0.5%    304.1 calls/frame
+12:35:22.474 vprof   ParticleMgr()->Simulate                              0.16 ms/frame   8.4%      1.0 calls/frame
+12:35:22.474 vprof     CParticleMSG::UpdateNewEffects                     0.13 ms/frame   7.1%      1.0 calls/frame
+12:35:22.475 vprof       CParticleCollection::Simulate                    0.03 ms/frame   1.8%     66.6 calls/frame
+12:35:22.475 vprof   _Host_RunFrame_Server                                0.15 ms/frame   7.8%      0.1 calls/frame
+12:35:22.475 vprof     SendClientMessages                                 0.04 ms/frame   1.9%      0.1 calls/frame
+12:35:22.476 vprof       SV_ComputeClientPacks                            0.03 ms/frame   1.4%      0.2 calls/frame
+12:35:22.476 vprof         CServerGameEnts::CheckTransmit                 0.01 ms/frame   0.8%      0.1 calls/frame
+12:35:22.476 vprof     CPhysicsHook::FrameUpdatePostEntityThink           0.02 ms/frame   1.1%      0.1 calls/frame
+12:35:22.476 vprof       PhysFrame                                        0.02 ms/frame   1.1%      0.1 calls/frame
+12:35:22.476 vprof     CBasePlayer::PhysicsSimulate                       0.01 ms/frame   0.6%      0.1 calls/frame
+12:35:22.476 vprof   CPhysicsSystem::PhysicsSimulate                      0.14 ms/frame   7.4%      1.0 calls/frame
+12:35:22.476 vprof   CMaterialSystem::BeginFrame                          0.06 ms/frame   2.9%      1.0 calls/frame
+12:35:22.476 vprof   CEngineVGui::Simulate                                0.04 ms/frame   2.0%      1.0 calls/frame
+12:35:22.476 vprof   _Host_RunFrame_Sound                                 0.02 ms/frame   1.3%      1.0 calls/frame
+12:35:22.476 vprof   UpdateClientSideAnimations                           0.02 ms/frame   1.3%      1.0 calls/frame
+12:35:22.477 vprof   CLuaGamemode::Call                                   0.01 ms/frame   0.7%      1.1 calls/frame
+12:35:22.477 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.7%      1.1 calls/frame
+12:35:22.477 vprof   C_BaseAnimating::SetupBones                          0.01 ms/frame   0.5%      1.0 calls/frame
+12:35:22.477 hitches: 2 frames >= 30 ms in the last 30 s, worst 2061.9 ms (2 logged)
+12:35:22.477 file opens (game thread, 30 s): 124, 28 not found, 60 ms total, 2 ms on not-found
+12:35:52.468 relink: 249 passes, 537649 userdata moved (1022436 total), 27.2 ms total, max 1.58 ms
+12:35:52.468 GC heap 19 MB, 22150 strings, pause 200, stepmul 200
+12:35:52.469   atomic                            6 calls       8.6 ms total  max   1.60 ms
+12:35:52.469   atomic.02 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:35:52.469   atomic.04 sub_1F370               6 calls       0.0 ms total  max   0.00 ms
+12:35:52.469   atomic.05 sub_1E9F0               6 calls       0.0 ms total  max   0.00 ms
+12:35:52.469   atomic.06 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:35:52.469   atomic.07 sub_1ED60               6 calls       0.7 ms total  max   0.13 ms
+12:35:52.469   atomic.08 sub_22790           12588 calls       0.2 ms total  max   0.00 ms
+12:35:52.469   atomic.09 sub_1E920           12588 calls       0.2 ms total  max   0.00 ms
+12:35:52.470   atomic.10 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:35:52.470   atomic.11 sub_34270               6 calls       0.0 ms total  max   0.00 ms
+12:35:52.470   world lists                   17370 calls      98.1 ms total  max   0.12 ms
+12:35:52.470   leaves in box                120775 calls     144.8 ms total  max   0.08 ms
+12:35:52.470   particles: old-style sim     237459 calls     357.9 ms total  max   0.14 ms
+12:35:52.470   particles: new-style          17371 calls    1454.0 ms total  max   0.51 ms
+12:35:52.470   simple emitter: simulate      17371 calls       2.5 ms total  max   0.01 ms
+12:35:52.470   file: time                        5 calls       1.2 ms total  max   0.42 ms
+12:35:52.470   trace ray (all client)       196001 calls     615.0 ms total  max   0.15 ms
+12:35:52.470 lookup cache (30 s): 70 disk probes asked, 68 answered 'not there' without a system call, 8 folder listings, 18914 not eligible in total
+12:35:52.471 lua: 2225751 lua_pcall calls, 3 task runs, hookmask 00
+12:35:52.471 vprof: 17370 frames, 1.72 ms/frame on the game thread (580.7 fps); stages >= 0.5%:
+12:35:52.471 vprof CEngine::Frame                                         1.69 ms/frame  98.4%      1.0 calls/frame
+12:35:52.471 vprof   CViewRender::Render                                  0.61 ms/frame  35.2%      1.0 calls/frame
+12:35:52.471 vprof     CViewRender::DrawTranslucentRenderables            0.15 ms/frame   8.6%      1.0 calls/frame
+12:35:52.471 vprof       CParticleEffectBinding::DrawModel                0.06 ms/frame   3.6%      5.0 calls/frame
+12:35:52.471 vprof       C_BaseAnimating::SetupBones                      0.04 ms/frame   2.6%      2.0 calls/frame
+12:35:52.471 vprof         C_BaseAnimating::BuildTransformations          0.03 ms/frame   2.0%      2.0 calls/frame
+12:35:52.471 vprof           C_BaseAnimating::SetupBones                  0.03 ms/frame   1.9%      1.0 calls/frame
+12:35:52.471 vprof       CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves   0.01 ms/frame   0.7%      2.0 calls/frame
+12:35:52.471 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.6%      3.0 calls/frame
+12:35:52.471 vprof     VGui_DrawHud                                       0.09 ms/frame   5.5%      1.0 calls/frame
+12:35:52.471 vprof       CEngineVGui::Paint                               0.09 ms/frame   5.3%      1.0 calls/frame
+12:35:52.471 vprof         CLuaGamemode::Call                             0.03 ms/frame   1.8%      3.0 calls/frame
+12:35:52.471 vprof           CLuaInterface::CallFunctionProtected         0.03 ms/frame   1.8%      3.0 calls/frame
+12:35:52.472 vprof     CEngineVGui::Paint                                 0.07 ms/frame   4.0%      1.0 calls/frame
+12:35:52.472 vprof       CLuaInterface::CallFunctionProtected             0.02 ms/frame   1.2%      3.3 calls/frame
+12:35:52.472 vprof     DrawWorld                                          0.04 ms/frame   2.5%      1.0 calls/frame
+12:35:52.472 vprof     C_BaseAnimating::DrawModel                         0.03 ms/frame   1.8%      1.0 calls/frame
+12:35:52.473 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:52.473 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:52.473 vprof     CLuaGamemode::CallNoReturns                        0.03 ms/frame   1.7%      1.0 calls/frame
+12:35:52.473 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.7%      2.0 calls/frame
+12:35:52.473 vprof         C_BaseAnimating::DrawModel                     0.02 ms/frame   1.4%      2.0 calls/frame
+12:35:52.473 vprof     CClientLeafSystem::ComputeTranslucentRenderLeaf    0.02 ms/frame   1.1%      1.0 calls/frame
+12:35:52.473 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:52.473 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:35:52.473 vprof     CViewRender::DrawOpaqueRenderables                 0.01 ms/frame   0.9%      1.0 calls/frame
+12:35:52.473 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.5%      3.0 calls/frame
+12:35:52.474 vprof     CClientLeafSystem::PreRender                       0.01 ms/frame   0.8%      1.0 calls/frame
+12:35:52.474 vprof     CLuaGamemode::Call                                 0.01 ms/frame   0.7%     10.0 calls/frame
+12:35:52.474 vprof       CLuaInterface::CallFunctionProtected             0.01 ms/frame   0.6%     10.0 calls/frame
+12:35:52.474 vprof   CMaterialSystem::SwapBuffers                         0.18 ms/frame  10.7%      1.0 calls/frame
+12:35:52.474 vprof   Client SimulateEntities                              0.17 ms/frame   9.6%      1.0 calls/frame
+12:35:52.474 vprof     C_RopeKeyframe::CalculateEndPointAttachment        0.01 ms/frame   0.5%    304.0 calls/frame
+12:35:52.474 vprof   CMaterialSystem::BeginFrame                          0.15 ms/frame   8.5%      1.0 calls/frame
+12:35:52.474 vprof   CPhysicsSystem::PhysicsSimulate                      0.14 ms/frame   8.0%      1.0 calls/frame
+12:35:52.474 vprof   _Host_RunFrame_Server                                0.13 ms/frame   7.5%      0.1 calls/frame
+12:35:52.474 vprof     SendClientMessages                                 0.03 ms/frame   2.0%      0.1 calls/frame
+12:35:52.475 vprof       SV_ComputeClientPacks                            0.02 ms/frame   1.4%      0.2 calls/frame
+12:35:52.475 vprof         CServerGameEnts::CheckTransmit                 0.01 ms/frame   0.8%      0.1 calls/frame
+12:35:52.475 vprof     CPhysicsHook::FrameUpdatePostEntityThink           0.01 ms/frame   0.7%      0.1 calls/frame
+12:35:52.475 vprof       PhysFrame                                        0.01 ms/frame   0.7%      0.1 calls/frame
+12:35:52.475 vprof     CBasePlayer::PhysicsSimulate                       0.01 ms/frame   0.6%      0.1 calls/frame
+12:35:52.475 vprof   ParticleMgr()->Simulate                              0.11 ms/frame   6.3%      1.0 calls/frame
+12:35:52.475 vprof     CParticleMSG::UpdateNewEffects                     0.08 ms/frame   4.9%      1.0 calls/frame
+12:35:52.475 vprof   CEngineVGui::Simulate                                0.03 ms/frame   2.0%      1.0 calls/frame
+12:35:52.476 vprof   UpdateClientSideAnimations                           0.02 ms/frame   1.4%      1.0 calls/frame
+12:35:52.476 vprof   _Host_RunFrame_Sound                                 0.02 ms/frame   1.4%      1.0 calls/frame
+12:35:52.476 vprof   CLuaGamemode::Call                                   0.01 ms/frame   0.6%      1.1 calls/frame
+12:35:52.476 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.6%      1.1 calls/frame
+12:35:52.476 vprof   CLuaGamemode::CallReturns                            0.01 ms/frame   0.6%      3.0 calls/frame
+12:35:52.476 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.5%      3.0 calls/frame
+12:35:52.476 vprof   C_BaseAnimating::SetupBones                          0.01 ms/frame   0.5%      1.0 calls/frame
+12:35:52.476 file opens (game thread, 30 s): 10, 0 not found, 0 ms total, 0 ms on not-found
+12:36:22.467 relink: 250 passes, 534622 userdata moved (1557058 total), 24.7 ms total, max 1.26 ms
+12:36:22.468 GC heap 16 MB, 22150 strings, pause 200, stepmul 200
+12:36:22.468   atomic                            6 calls       5.8 ms total  max   1.00 ms
+12:36:22.468   atomic.02 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:36:22.468   atomic.04 sub_1F370               6 calls       0.0 ms total  max   0.00 ms
+12:36:22.468   atomic.05 sub_1E9F0               6 calls       0.0 ms total  max   0.00 ms
+12:36:22.468   atomic.06 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:36:22.468   atomic.07 sub_1ED60               6 calls       0.7 ms total  max   0.13 ms
+12:36:22.468   atomic.10 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:36:22.469   atomic.11 sub_34270               6 calls       0.0 ms total  max   0.00 ms
+12:36:22.469   world lists                   17248 calls      98.4 ms total  max   0.09 ms
+12:36:22.469   leaves in box                113739 calls     141.9 ms total  max   0.09 ms
+12:36:22.469   particles: old-style sim     235945 calls     357.6 ms total  max   0.18 ms
+12:36:22.469   particles: new-style          17247 calls    1461.8 ms total  max   0.50 ms
+12:36:22.469   simple emitter: simulate      17247 calls       2.5 ms total  max   0.01 ms
+12:36:22.469   file: time                        2 calls       0.1 ms total  max   0.04 ms
+12:36:22.470   trace ray (all client)       196580 calls     600.4 ms total  max   0.15 ms
+12:36:22.470 lookup cache (30 s): 18 disk probes asked, 18 answered 'not there' without a system call, 0 folder listings, 18914 not eligible in total
+12:36:22.470 lua: 3112552 lua_pcall calls, 4 task runs, hookmask 00
+12:36:22.470 vprof: 17248 frames, 1.73 ms/frame on the game thread (576.6 fps); stages >= 0.5%:
+12:36:22.470 vprof CEngine::Frame                                         1.70 ms/frame  98.2%      1.0 calls/frame
+12:36:22.470 vprof   CViewRender::Render                                  0.58 ms/frame  33.4%      1.0 calls/frame
+12:36:22.470 vprof     CViewRender::DrawTranslucentRenderables            0.15 ms/frame   8.5%      1.0 calls/frame
+12:36:22.470 vprof       CParticleEffectBinding::DrawModel                0.06 ms/frame   3.6%      5.0 calls/frame
+12:36:22.471 vprof       C_BaseAnimating::SetupBones                      0.04 ms/frame   2.6%      2.0 calls/frame
+12:36:22.471 vprof         C_BaseAnimating::BuildTransformations          0.03 ms/frame   2.0%      2.0 calls/frame
+12:36:22.471 vprof           C_BaseAnimating::SetupBones                  0.03 ms/frame   1.9%      1.0 calls/frame
+12:36:22.471 vprof       CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves   0.01 ms/frame   0.7%      2.0 calls/frame
+12:36:22.471 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.6%      3.0 calls/frame
+12:36:22.471 vprof     VGui_DrawHud                                       0.10 ms/frame   5.5%      1.0 calls/frame
+12:36:22.471 vprof       CEngineVGui::Paint                               0.09 ms/frame   5.3%      1.0 calls/frame
+12:36:22.471 vprof         CLuaGamemode::Call                             0.03 ms/frame   1.8%      3.0 calls/frame
+12:36:22.471 vprof           CLuaInterface::CallFunctionProtected         0.03 ms/frame   1.8%      3.0 calls/frame
+12:36:22.471 vprof     DrawWorld                                          0.04 ms/frame   2.5%      1.0 calls/frame
+12:36:22.472 vprof     CEngineVGui::Paint                                 0.04 ms/frame   2.4%      1.0 calls/frame
+12:36:22.472 vprof     C_BaseAnimating::DrawModel                         0.03 ms/frame   1.7%      1.0 calls/frame
+12:36:22.472 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:22.472 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:22.472 vprof     CLuaGamemode::CallNoReturns                        0.03 ms/frame   1.7%      1.0 calls/frame
+12:36:22.472 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.7%      2.0 calls/frame
+12:36:22.472 vprof         C_BaseAnimating::DrawModel                     0.02 ms/frame   1.3%      2.0 calls/frame
+12:36:22.472 vprof     CClientLeafSystem::ComputeTranslucentRenderLeaf    0.02 ms/frame   1.1%      1.0 calls/frame
+12:36:22.472 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:22.473 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:22.473 vprof     CViewRender::DrawOpaqueRenderables                 0.01 ms/frame   0.9%      1.0 calls/frame
+12:36:22.473 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.5%      3.0 calls/frame
+12:36:22.473 vprof     CClientLeafSystem::PreRender                       0.01 ms/frame   0.7%      1.0 calls/frame
+12:36:22.473 vprof     CLuaGamemode::Call                                 0.01 ms/frame   0.7%     10.0 calls/frame
+12:36:22.474 vprof       CLuaInterface::CallFunctionProtected             0.01 ms/frame   0.7%     10.0 calls/frame
+12:36:22.474 vprof   CMaterialSystem::SwapBuffers                         0.18 ms/frame  10.3%      1.0 calls/frame
+12:36:22.474 vprof   Client SimulateEntities                              0.17 ms/frame   9.6%      1.0 calls/frame
+12:36:22.474 vprof     C_RopeKeyframe::CalculateEndPointAttachment        0.01 ms/frame   0.6%    304.0 calls/frame
+12:36:22.474 vprof   CMaterialSystem::BeginFrame                          0.16 ms/frame   9.5%      1.0 calls/frame
+12:36:22.474 vprof   _Host_RunFrame_Server                                0.15 ms/frame   8.7%      0.1 calls/frame
+12:36:22.474 vprof     SendClientMessages                                 0.03 ms/frame   2.0%      0.1 calls/frame
+12:36:22.474 vprof       SV_ComputeClientPacks                            0.02 ms/frame   1.4%      0.2 calls/frame
+12:36:22.474 vprof         CServerGameEnts::CheckTransmit                 0.01 ms/frame   0.8%      0.1 calls/frame
+12:36:22.474 vprof     CPhysicsHook::FrameUpdatePostEntityThink           0.01 ms/frame   0.7%      0.1 calls/frame
+12:36:22.475 vprof       PhysFrame                                        0.01 ms/frame   0.7%      0.1 calls/frame
+12:36:22.475 vprof     CBasePlayer::PhysicsSimulate                       0.01 ms/frame   0.6%      0.1 calls/frame
+12:36:22.475 vprof   CPhysicsSystem::PhysicsSimulate                      0.14 ms/frame   8.0%      1.0 calls/frame
+12:36:22.476 vprof   ParticleMgr()->Simulate                              0.11 ms/frame   6.3%      1.0 calls/frame
+12:36:22.476 vprof     CParticleMSG::UpdateNewEffects                     0.08 ms/frame   4.9%      1.0 calls/frame
+12:36:22.476 vprof   CEngineVGui::Simulate                                0.03 ms/frame   1.9%      1.0 calls/frame
+12:36:22.476 vprof   UpdateClientSideAnimations                           0.02 ms/frame   1.4%      1.0 calls/frame
+12:36:22.476 vprof   _Host_RunFrame_Sound                                 0.02 ms/frame   1.4%      1.0 calls/frame
+12:36:22.476 vprof   CLuaGamemode::CallReturns                            0.01 ms/frame   0.6%      3.0 calls/frame
+12:36:22.476 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.5%      3.0 calls/frame
+12:36:22.476 vprof   C_BaseAnimating::SetupBones                          0.01 ms/frame   0.5%      1.0 calls/frame
+12:36:22.476 file opens (game thread, 30 s): 2, 0 not found, 0 ms total, 0 ms on not-found
+12:36:52.471 relink: 253 passes, 543407 userdata moved (2100465 total), 25.0 ms total, max 1.15 ms
+12:36:52.471 GC heap 14 MB, 22150 strings, pause 200, stepmul 200
+12:36:52.471   atomic                            6 calls       5.7 ms total  max   1.03 ms
+12:36:52.471   atomic.02 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:36:52.471   atomic.04 sub_1F370               6 calls       0.0 ms total  max   0.00 ms
+12:36:52.471   atomic.05 sub_1E9F0               6 calls       0.0 ms total  max   0.00 ms
+12:36:52.471   atomic.06 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:36:52.471   atomic.07 sub_1ED60               6 calls       0.7 ms total  max   0.13 ms
+12:36:52.471   atomic.10 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:36:52.471   atomic.11 sub_34270               6 calls       0.0 ms total  max   0.00 ms
+12:36:52.471   world lists                   17555 calls      97.8 ms total  max   0.04 ms
+12:36:52.472   leaves in box                122804 calls     148.9 ms total  max   0.09 ms
+12:36:52.472   particles: old-style sim     248386 calls     351.5 ms total  max   0.13 ms
+12:36:52.472   particles: new-style          17555 calls    1626.1 ms total  max   0.41 ms
+12:36:52.472   simple emitter: simulate      17555 calls       2.5 ms total  max   0.01 ms
+12:36:52.472   trace ray (all client)       233194 calls     666.7 ms total  max   0.10 ms
+12:36:52.472   particle lighting (all)          10 calls       0.0 ms total  max   0.01 ms
+12:36:52.472 lookup cache (30 s): 0 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 18914 not eligible in total
+12:36:52.472 lua: 4014263 lua_pcall calls, 5 task runs, hookmask 00
+12:36:52.473 vprof: 17555 frames, 1.70 ms/frame on the game thread (586.8 fps); stages >= 0.5%:
+12:36:52.473 vprof CEngine::Frame                                         1.67 ms/frame  98.2%      1.0 calls/frame
+12:36:52.473 vprof   CViewRender::Render                                  0.57 ms/frame  33.4%      1.0 calls/frame
+12:36:52.474 vprof     CViewRender::DrawTranslucentRenderables            0.15 ms/frame   8.6%      1.0 calls/frame
+12:36:52.474 vprof       CParticleEffectBinding::DrawModel                0.06 ms/frame   3.6%      5.0 calls/frame
+12:36:52.474 vprof       C_BaseAnimating::SetupBones                      0.04 ms/frame   2.6%      2.0 calls/frame
+12:36:52.474 vprof         C_BaseAnimating::BuildTransformations          0.03 ms/frame   2.0%      2.0 calls/frame
+12:36:52.474 vprof           C_BaseAnimating::SetupBones                  0.03 ms/frame   1.9%      1.0 calls/frame
+12:36:52.474 vprof       CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves   0.01 ms/frame   0.8%      2.0 calls/frame
+12:36:52.474 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.6%      3.0 calls/frame
+12:36:52.474 vprof     VGui_DrawHud                                       0.09 ms/frame   5.4%      1.0 calls/frame
+12:36:52.474 vprof       CEngineVGui::Paint                               0.09 ms/frame   5.3%      1.0 calls/frame
+12:36:52.474 vprof         CLuaGamemode::Call                             0.03 ms/frame   1.8%      3.0 calls/frame
+12:36:52.475 vprof           CLuaInterface::CallFunctionProtected         0.03 ms/frame   1.8%      3.0 calls/frame
+12:36:52.475 vprof     DrawWorld                                          0.04 ms/frame   2.5%      1.0 calls/frame
+12:36:52.475 vprof     CEngineVGui::Paint                                 0.04 ms/frame   2.4%      1.0 calls/frame
+12:36:52.475 vprof     C_BaseAnimating::DrawModel                         0.03 ms/frame   1.7%      1.0 calls/frame
+12:36:52.475 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:52.475 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:52.475 vprof     CLuaGamemode::CallNoReturns                        0.03 ms/frame   1.7%      1.0 calls/frame
+12:36:52.475 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.7%      2.0 calls/frame
+12:36:52.475 vprof         C_BaseAnimating::DrawModel                     0.02 ms/frame   1.3%      2.0 calls/frame
+12:36:52.475 vprof     CClientLeafSystem::ComputeTranslucentRenderLeaf    0.02 ms/frame   1.1%      1.0 calls/frame
+12:36:52.476 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:52.476 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:36:52.476 vprof     CViewRender::DrawOpaqueRenderables                 0.01 ms/frame   0.9%      1.0 calls/frame
+12:36:52.476 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.5%      3.0 calls/frame
+12:36:52.476 vprof     CClientLeafSystem::PreRender                       0.01 ms/frame   0.8%      1.0 calls/frame
+12:36:52.476 vprof     CLuaGamemode::Call                                 0.01 ms/frame   0.7%     10.0 calls/frame
+12:36:52.476 vprof       CLuaInterface::CallFunctionProtected             0.01 ms/frame   0.7%     10.0 calls/frame
+12:36:52.476 vprof   CMaterialSystem::BeginFrame                          0.18 ms/frame  10.4%      1.0 calls/frame
+12:36:52.476 vprof   CMaterialSystem::SwapBuffers                         0.17 ms/frame  10.3%      1.0 calls/frame
+12:36:52.477 vprof   Client SimulateEntities                              0.16 ms/frame   9.5%      1.0 calls/frame
+12:36:52.477 vprof     C_RopeKeyframe::CalculateEndPointAttachment        0.01 ms/frame   0.5%    304.0 calls/frame
+12:36:52.477 vprof   CPhysicsSystem::PhysicsSimulate                      0.14 ms/frame   7.9%      1.0 calls/frame
+12:36:52.477 vprof   _Host_RunFrame_Server                                0.13 ms/frame   7.8%      0.1 calls/frame
+12:36:52.477 vprof     SendClientMessages                                 0.03 ms/frame   2.0%      0.1 calls/frame
+12:36:52.477 vprof       SV_ComputeClientPacks                            0.02 ms/frame   1.4%      0.2 calls/frame
+12:36:52.477 vprof         CServerGameEnts::CheckTransmit                 0.01 ms/frame   0.8%      0.1 calls/frame
+12:36:52.477 vprof     CPhysicsHook::FrameUpdatePostEntityThink           0.01 ms/frame   0.7%      0.1 calls/frame
+12:36:52.477 vprof       PhysFrame                                        0.01 ms/frame   0.7%      0.1 calls/frame
+12:36:52.477 vprof     CBasePlayer::PhysicsSimulate                       0.01 ms/frame   0.6%      0.1 calls/frame
+12:36:52.478 vprof   ParticleMgr()->Simulate                              0.12 ms/frame   6.9%      1.0 calls/frame
+12:36:52.478 vprof     CParticleMSG::UpdateNewEffects                     0.09 ms/frame   5.4%      1.0 calls/frame
+12:36:52.478 vprof   CEngineVGui::Simulate                                0.03 ms/frame   1.9%      1.0 calls/frame
+12:36:52.478 vprof   UpdateClientSideAnimations                           0.02 ms/frame   1.4%      1.0 calls/frame
+12:36:52.478 vprof   _Host_RunFrame_Sound                                 0.02 ms/frame   1.4%      1.0 calls/frame
+12:36:52.478 vprof   CLuaGamemode::CallReturns                            0.01 ms/frame   0.6%      3.0 calls/frame
+12:36:52.478 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.5%      3.0 calls/frame
+12:36:52.478 vprof   C_BaseAnimating::SetupBones                          0.01 ms/frame   0.5%      1.0 calls/frame
+12:36:52.478 file opens (game thread, 30 s): 0, 0 not found, 0 ms total, 0 ms on not-found
+12:37:22.469 relink: 251 passes, 528274 userdata moved (2628739 total), 23.4 ms total, max 1.20 ms
+12:37:22.470 GC heap 11 MB, 22150 strings, pause 200, stepmul 200
+12:37:22.470   atomic                            6 calls       6.2 ms total  max   1.25 ms
+12:37:22.470   atomic.02 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:37:22.470   atomic.04 sub_1F370               6 calls       0.0 ms total  max   0.00 ms
+12:37:22.470   atomic.05 sub_1E9F0               6 calls       0.0 ms total  max   0.00 ms
+12:37:22.470   atomic.06 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:37:22.470   atomic.07 sub_1ED60               6 calls       0.8 ms total  max   0.15 ms
+12:37:22.470   atomic.10 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:37:22.471   atomic.11 sub_34270               6 calls       0.0 ms total  max   0.00 ms
+12:37:22.471   world lists                   17247 calls     101.1 ms total  max   0.08 ms
+12:37:22.471   leaves in box                128363 calls     155.8 ms total  max   0.13 ms
+12:37:22.471   particles: old-style sim     249045 calls     388.8 ms total  max   0.15 ms
+12:37:22.471   particles: new-style          17248 calls    1944.4 ms total  max   0.48 ms
+12:37:22.471   simple emitter: simulate      17248 calls       2.7 ms total  max   0.02 ms
+12:37:22.472   trace ray (all client)       258887 calls     760.3 ms total  max   0.13 ms
+12:37:22.472 lookup cache (30 s): 0 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 18914 not eligible in total
+12:37:22.472 lua: 4901356 lua_pcall calls, 6 task runs, hookmask 00
+12:37:22.472 vprof: 17247 frames, 1.73 ms/frame on the game thread (576.7 fps); stages >= 0.5%:
+12:37:22.472 vprof CEngine::Frame                                         1.71 ms/frame  98.3%      1.0 calls/frame
+12:37:22.472 vprof   CViewRender::Render                                  0.59 ms/frame  34.3%      1.0 calls/frame
+12:37:22.472 vprof     CViewRender::DrawTranslucentRenderables            0.15 ms/frame   8.7%      1.0 calls/frame
+12:37:22.472 vprof       CParticleEffectBinding::DrawModel                0.06 ms/frame   3.6%      5.0 calls/frame
+12:37:22.473 vprof       C_BaseAnimating::SetupBones                      0.04 ms/frame   2.6%      2.0 calls/frame
+12:37:22.473 vprof         C_BaseAnimating::BuildTransformations          0.03 ms/frame   2.0%      2.0 calls/frame
+12:37:22.473 vprof           C_BaseAnimating::SetupBones                  0.03 ms/frame   1.9%      1.0 calls/frame
+12:37:22.473 vprof       CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves   0.01 ms/frame   0.8%      2.0 calls/frame
+12:37:22.473 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.6%      3.0 calls/frame
+12:37:22.473 vprof     VGui_DrawHud                                       0.10 ms/frame   5.6%      1.0 calls/frame
+12:37:22.473 vprof       CEngineVGui::Paint                               0.09 ms/frame   5.5%      1.0 calls/frame
+12:37:22.473 vprof         CLuaGamemode::Call                             0.03 ms/frame   1.8%      3.0 calls/frame
+12:37:22.474 vprof           CLuaInterface::CallFunctionProtected         0.03 ms/frame   1.8%      3.0 calls/frame
+12:37:22.474 vprof     DrawWorld                                          0.04 ms/frame   2.5%      1.0 calls/frame
+12:37:22.474 vprof     CEngineVGui::Paint                                 0.04 ms/frame   2.4%      1.0 calls/frame
+12:37:22.474 vprof     C_BaseAnimating::DrawModel                         0.03 ms/frame   1.8%      1.0 calls/frame
+12:37:22.474 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:22.474 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:22.474 vprof     CLuaGamemode::CallNoReturns                        0.03 ms/frame   1.7%      1.0 calls/frame
+12:37:22.474 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.7%      2.0 calls/frame
+12:37:22.474 vprof         C_BaseAnimating::DrawModel                     0.02 ms/frame   1.4%      2.0 calls/frame
+12:37:22.475 vprof     CClientLeafSystem::ComputeTranslucentRenderLeaf    0.02 ms/frame   1.2%      1.0 calls/frame
+12:37:22.475 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:22.475 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:22.475 vprof     CViewRender::DrawOpaqueRenderables                 0.02 ms/frame   0.9%      1.0 calls/frame
+12:37:22.475 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.5%      3.0 calls/frame
+12:37:22.475 vprof     CClientLeafSystem::PreRender                       0.01 ms/frame   0.8%      1.0 calls/frame
+12:37:22.475 vprof     CLuaGamemode::Call                                 0.01 ms/frame   0.7%     10.0 calls/frame
+12:37:22.475 vprof       CLuaInterface::CallFunctionProtected             0.01 ms/frame   0.7%     10.0 calls/frame
+12:37:22.476 vprof   CMaterialSystem::SwapBuffers                         0.19 ms/frame  10.7%      1.0 calls/frame
+12:37:22.476 vprof   Client SimulateEntities                              0.17 ms/frame  10.0%      1.0 calls/frame
+12:37:22.476 vprof     C_RopeKeyframe::CalculateEndPointAttachment        0.01 ms/frame   0.6%    304.0 calls/frame
+12:37:22.476 vprof   ParticleMgr()->Simulate                              0.14 ms/frame   8.1%      1.0 calls/frame
+12:37:22.476 vprof     CParticleMSG::UpdateNewEffects                     0.11 ms/frame   6.5%      1.0 calls/frame
+12:37:22.476 vprof       CParticleCollection::Simulate                    0.01 ms/frame   0.5%      3.3 calls/frame
+12:37:22.476 vprof   CPhysicsSystem::PhysicsSimulate                      0.14 ms/frame   8.0%      1.0 calls/frame
+12:37:22.476 vprof   _Host_RunFrame_Server                                0.13 ms/frame   7.7%      0.1 calls/frame
+12:37:22.477 vprof     SendClientMessages                                 0.03 ms/frame   2.0%      0.1 calls/frame
+12:37:22.477 vprof       SV_ComputeClientPacks                            0.03 ms/frame   1.4%      0.2 calls/frame
+12:37:22.477 vprof         CServerGameEnts::CheckTransmit                 0.01 ms/frame   0.8%      0.1 calls/frame
+12:37:22.477 vprof     CPhysicsHook::FrameUpdatePostEntityThink           0.01 ms/frame   0.7%      0.1 calls/frame
+12:37:22.477 vprof       PhysFrame                                        0.01 ms/frame   0.7%      0.1 calls/frame
+12:37:22.477 vprof     CBasePlayer::PhysicsSimulate                       0.01 ms/frame   0.6%      0.1 calls/frame
+12:37:22.477 vprof   CMaterialSystem::BeginFrame                          0.12 ms/frame   7.0%      1.0 calls/frame
+12:37:22.477 vprof   CEngineVGui::Simulate                                0.03 ms/frame   1.9%      1.0 calls/frame
+12:37:22.477 vprof   UpdateClientSideAnimations                           0.03 ms/frame   1.5%      1.0 calls/frame
+12:37:22.478 vprof   _Host_RunFrame_Sound                                 0.02 ms/frame   1.4%      1.0 calls/frame
+12:37:22.478 vprof   CLuaGamemode::CallReturns                            0.01 ms/frame   0.6%      3.0 calls/frame
+12:37:22.478 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.5%      3.0 calls/frame
+12:37:22.478 vprof   C_BaseAnimating::SetupBones                          0.01 ms/frame   0.6%      1.0 calls/frame
+12:37:22.478 vprof   _Host_RunFrame_Input                                 0.01 ms/frame   0.5%      0.1 calls/frame
+12:37:22.478 file opens (game thread, 30 s): 0, 0 not found, 0 ms total, 0 ms on not-found
+12:37:52.464 relink: 255 passes, 549670 userdata moved (3178409 total), 25.7 ms total, max 1.42 ms
+12:37:52.464 GC heap 20 MB, 22150 strings, pause 200, stepmul 200
+12:37:52.464   atomic                            6 calls       6.5 ms total  max   1.60 ms
+12:37:52.465   atomic.02 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:37:52.465   atomic.04 sub_1F370               6 calls       0.0 ms total  max   0.00 ms
+12:37:52.465   atomic.05 sub_1E9F0               6 calls       0.0 ms total  max   0.00 ms
+12:37:52.465   atomic.06 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:37:52.465   atomic.07 sub_1ED60               6 calls       0.7 ms total  max   0.13 ms
+12:37:52.465   atomic.08 sub_22790               2 calls       0.0 ms total  max   0.00 ms
+12:37:52.465   atomic.10 sub_1ED60               6 calls       0.0 ms total  max   0.00 ms
+12:37:52.465   atomic.11 sub_34270               6 calls       0.0 ms total  max   0.00 ms
+12:37:52.466   world lists                   17534 calls      98.1 ms total  max   0.08 ms
+12:37:52.466   leaves in box                115915 calls     147.6 ms total  max   0.14 ms
+12:37:52.466   particles: old-style sim     253298 calls     353.4 ms total  max   0.62 ms
+12:37:52.466   particles: new-style          17533 calls    1486.3 ms total  max   0.43 ms
+12:37:52.466   simple emitter: simulate      17534 calls       2.4 ms total  max   0.01 ms
+12:37:52.466   trace ray (all client)       200804 calls     616.9 ms total  max   0.61 ms
+12:37:52.466 lookup cache (30 s): 0 disk probes asked, 0 answered 'not there' without a system call, 0 folder listings, 18914 not eligible in total
+12:37:52.466 lua: 5801953 lua_pcall calls, 7 task runs, hookmask 00
+12:37:52.467 vprof: 17534 frames, 1.71 ms/frame on the game thread (586.3 fps); stages >= 0.5%:
+12:37:52.467 vprof CEngine::Frame                                         1.67 ms/frame  98.0%      1.0 calls/frame
+12:37:52.467 vprof   CViewRender::Render                                  0.57 ms/frame  33.4%      1.0 calls/frame
+12:37:52.467 vprof     CViewRender::DrawTranslucentRenderables            0.15 ms/frame   8.6%      1.0 calls/frame
+12:37:52.467 vprof       CParticleEffectBinding::DrawModel                0.06 ms/frame   3.6%      5.0 calls/frame
+12:37:52.467 vprof       C_BaseAnimating::SetupBones                      0.04 ms/frame   2.6%      2.0 calls/frame
+12:37:52.467 vprof         C_BaseAnimating::BuildTransformations          0.03 ms/frame   2.0%      2.0 calls/frame
+12:37:52.467 vprof           C_BaseAnimating::SetupBones                  0.03 ms/frame   1.9%      1.0 calls/frame
+12:37:52.467 vprof       CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves   0.01 ms/frame   0.8%      2.0 calls/frame
+12:37:52.468 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.6%      3.0 calls/frame
+12:37:52.468 vprof     VGui_DrawHud                                       0.09 ms/frame   5.5%      1.0 calls/frame
+12:37:52.468 vprof       CEngineVGui::Paint                               0.09 ms/frame   5.3%      1.0 calls/frame
+12:37:52.468 vprof         CLuaGamemode::Call                             0.03 ms/frame   1.8%      3.0 calls/frame
+12:37:52.468 vprof           CLuaInterface::CallFunctionProtected         0.03 ms/frame   1.8%      3.0 calls/frame
+12:37:52.468 vprof     DrawWorld                                          0.04 ms/frame   2.4%      1.0 calls/frame
+12:37:52.468 vprof     CEngineVGui::Paint                                 0.04 ms/frame   2.4%      1.0 calls/frame
+12:37:52.468 vprof     C_BaseAnimating::DrawModel                         0.03 ms/frame   1.7%      1.0 calls/frame
+12:37:52.468 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:52.468 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:52.469 vprof     CLuaGamemode::CallNoReturns                        0.03 ms/frame   1.7%      1.0 calls/frame
+12:37:52.469 vprof       CLuaInterface::CallFunctionProtected             0.03 ms/frame   1.7%      2.0 calls/frame
+12:37:52.469 vprof         C_BaseAnimating::DrawModel                     0.02 ms/frame   1.3%      2.0 calls/frame
+12:37:52.469 vprof     CClientLeafSystem::ComputeTranslucentRenderLeaf    0.02 ms/frame   1.1%      1.0 calls/frame
+12:37:52.469 vprof       MaterialProxy::OnBind                            0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:52.469 vprof         MaterialProxy::CallBind                        0.01 ms/frame   0.5%      2.0 calls/frame
+12:37:52.469 vprof     CViewRender::DrawOpaqueRenderables                 0.01 ms/frame   0.8%      1.0 calls/frame
+12:37:52.469 vprof       CStaticProp::DrawModel                           0.01 ms/frame   0.5%      3.0 calls/frame
+12:37:52.469 vprof     CClientLeafSystem::PreRender                       0.01 ms/frame   0.8%      1.0 calls/frame
+12:37:52.470 vprof     CLuaGamemode::Call                                 0.01 ms/frame   0.7%     10.0 calls/frame
+12:37:52.470 vprof       CLuaInterface::CallFunctionProtected             0.01 ms/frame   0.6%     10.0 calls/frame
+12:37:52.470 vprof   CMaterialSystem::BeginFrame                          0.20 ms/frame  11.5%      1.0 calls/frame
+12:37:52.470 vprof   CMaterialSystem::SwapBuffers                         0.17 ms/frame  10.0%      1.0 calls/frame
+12:37:52.470 vprof   Client SimulateEntities                              0.16 ms/frame   9.4%      1.0 calls/frame
+12:37:52.470 vprof     C_RopeKeyframe::CalculateEndPointAttachment        0.01 ms/frame   0.5%    304.0 calls/frame
+12:37:52.470 vprof   CPhysicsSystem::PhysicsSimulate                      0.14 ms/frame   8.0%      1.0 calls/frame
+12:37:52.470 vprof   _Host_RunFrame_Server                                0.13 ms/frame   7.6%      0.1 calls/frame
+12:37:52.470 vprof     SendClientMessages                                 0.03 ms/frame   2.0%      0.1 calls/frame
+12:37:52.470 vprof       SV_ComputeClientPacks                            0.03 ms/frame   1.5%      0.2 calls/frame
+12:37:52.471 vprof         CServerGameEnts::CheckTransmit                 0.01 ms/frame   0.8%      0.1 calls/frame
+12:37:52.471 vprof     CPhysicsHook::FrameUpdatePostEntityThink           0.01 ms/frame   0.7%      0.1 calls/frame
+12:37:52.471 vprof       PhysFrame                                        0.01 ms/frame   0.7%      0.1 calls/frame
+12:37:52.471 vprof     CBasePlayer::PhysicsSimulate                       0.01 ms/frame   0.6%      0.1 calls/frame
+12:37:52.471 vprof   ParticleMgr()->Simulate                              0.11 ms/frame   6.4%      1.0 calls/frame
+12:37:52.471 vprof     CParticleMSG::UpdateNewEffects                     0.08 ms/frame   5.0%      1.0 calls/frame
+12:37:52.471 vprof   CEngineVGui::Simulate                                0.03 ms/frame   1.9%      1.0 calls/frame
+12:37:52.471 vprof   UpdateClientSideAnimations                           0.02 ms/frame   1.4%      1.0 calls/frame
+12:37:52.471 vprof   _Host_RunFrame_Sound                                 0.02 ms/frame   1.4%      1.0 calls/frame
+12:37:52.471 vprof   CLuaGamemode::CallReturns                            0.01 ms/frame   0.6%      3.0 calls/frame
+12:37:52.471 vprof     CLuaInterface::CallFunctionProtected               0.01 ms/frame   0.5%      3.0 calls/frame
+12:37:52.471 vprof   C_BaseAnimating::SetupBones                          0.01 ms/frame   0.5%      1.0 calls/frame
+12:37:52.471 file opens (game thread, 30 s): 0, 0 not found, 0 ms total, 0 ms on not-found
