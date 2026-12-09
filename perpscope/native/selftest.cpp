@@ -185,6 +185,38 @@ int wmain(int argc, wchar_t** argv)
     printf("relink: %s\n", relinkOk ? "same results, finalizers intact" : "MISMATCH");
     bool same = before == after && after == again && before.rfind("ERROR", 0) != 0 && relinkOk && pcallOk;
     printf("pcall hook: %s\n", pcallOk ? "same results, work ran on the game thread" : "FAILED");
-    printf(same ? "PASS\n" : "FAIL\n");
-    return same && n > 0 ? 0 : 1;
+
+    // large-block allocator: install into this process's tier0, then the same script must
+    // still give the same result and blocks of every kind must round-trip. Last, because
+    // it cannot be removed.
+    auto bigInstall = reinterpret_cast<const char* (*)()>(GetProcAddress(mod, "PerpScopeSelfTestBigAlloc"));
+    const char* why = bigInstall();
+    bool bigOk = !why;
+    if (why) printf("large-block allocator: not installed: %s\n", why);
+    else
+    {
+        auto mem = *reinterpret_cast<void***>(GetProcAddress(GetModuleHandleW(L"tier0.dll"), "g_pMemAlloc"));
+        auto vt = *reinterpret_cast<void***>(mem);
+        auto alloc = reinterpret_cast<void* (*)(void*, size_t)>(vt[0]);
+        auto realloc_ = reinterpret_cast<void* (*)(void*, void*, size_t)>(vt[2]);
+        auto free_ = reinterpret_cast<void (*)(void*, void*)>(vt[4]);
+        auto size = reinterpret_cast<size_t (*)(void*, void*)>(vt[8]);
+        for (size_t sz : { size_t(64), size_t(3000), size_t(100000), size_t(3u << 20), size_t(9u << 20) })
+        {
+            auto p = static_cast<unsigned char*>(alloc(mem, sz));
+            bigOk = bigOk && p && size(mem, p) >= sz;
+            if (!p) break;
+            memset(p, 0x5A, sz);
+            p = static_cast<unsigned char*>(realloc_(mem, p, sz * 2));
+            bigOk = bigOk && p && p[0] == 0x5A && p[sz - 1] == 0x5A;
+            free_(mem, p);
+        }
+        bigOk = bigOk && bigInstall() != nullptr;   // a second install must refuse
+        std::string withBig = Run();
+        std::string relBig = Run(RelinkScript, true);
+        bigOk = bigOk && withBig == before && cut(relBig) == cut(relAfter);
+        printf("large-block allocator: %s\n", bigOk ? "installed, same results" : "FAILED");
+    }
+    printf(same && bigOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && n > 0 ? 0 : 1;
 }

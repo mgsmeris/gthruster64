@@ -23,6 +23,7 @@
 #include <utility>
 #include <intrin.h>
 #include <cstdint>
+#include "bigalloc.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1109,6 +1110,65 @@ static lua_State* ClientState(void*& ifaceOut)
     return nullptr;
 }
 
+// ---- Options ------------------------------------------------------------------------------
+// gthruster-options.txt next to the module, "key=1" per line. Everything is off without it.
+static bool OptionOn(const char* key)
+{
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sgthruster-options.txt", g_dir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"r") != 0 || !f) return false;
+    char line[256];
+    bool on = false;
+    size_t n = strlen(key);
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, key, n) && line[n] == '=') on = line[n + 1] == '1';
+    fclose(f);
+    return on;
+}
+
+// ---- Large-block allocator (bigalloc.h, docs/allocator.md) --------------------------------
+// Option large_block_allocator=1. Installed once per process and never removed: the module
+// is pinned, and a later instance of the module leaves the first one's hooks in place.
+static bool g_bigAllocOn;
+
+static const char* InstallBigAlloc()   // nullptr when installed, else why not
+{
+    HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
+    auto pp = tier0 ? reinterpret_cast<void***>(GetProcAddress(tier0, "g_pMemAlloc")) : nullptr;
+    if (!pp || !*pp) return "tier0 g_pMemAlloc not found";
+    // The functions this replaces must be the ones it was written for (tier0, Dec 2026).
+    static const unsigned char allocCode[] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x56, 0x48, 0x83, 0xEC, 0x20 };
+    static const unsigned char freeCode[] = { 0x4C, 0x8B, 0xC2, 0x4C, 0x8B, 0xC9, 0x48, 0x85, 0xD2 };
+    static const unsigned char sizeCode[] = { 0x4C, 0x8B, 0xC1, 0x48, 0x85, 0xD2 };
+    auto vt = *reinterpret_cast<unsigned char***>(*pp);
+    if (!InModule(vt, L"tier0.dll")) return "allocator vtable is not in tier0";
+    for (int i : { 0, 2, 4, 8 }) if (!InModule(vt[i], L"tier0.dll")) return "allocator functions are not in tier0 (already replaced?)";
+    if (memcmp(vt[0], allocCode, sizeof allocCode) || memcmp(vt[4], freeCode, sizeof freeCode) || memcmp(vt[8], sizeCode, sizeof sizeCode))
+        return "tier0 allocator code differs from the known build";
+    wchar_t name[96];
+    swprintf_s(name, L"Local\\gThrusterBigAlloc-%lu", GetCurrentProcessId());
+    HANDLE mark = CreateEventW(nullptr, TRUE, FALSE, name);
+    if (!mark) return "could not create the process marker";
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(mark); return "already installed by an earlier instance"; }
+    HMODULE pinned;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&InstallBigAlloc), &pinned)) { CloseHandle(mark); return "could not pin the module"; }
+    if (!bigalloc::Install(*pp)) { CloseHandle(mark); return "install refused (address space or vtable layout)"; }
+    g_bigAllocOn = true;
+    return nullptr;
+}
+
+static void LogBigAlloc()
+{
+    if (!g_bigAllocOn) return;
+    auto t = bigalloc::Stats();
+    Log("large blocks: %llu served, %llu MB live, %llu MB kept unused, %llu MB given back, %llu fallbacks", t.allocs,
+        t.liveBytes >> 20, t.warmBytes >> 20, t.coldBytes >> 20, t.fallbacks);
+}
+
+extern "C" __declspec(dllexport) const char* PerpScopeSelfTestBigAlloc() { return InstallBigAlloc(); }
+
 static DWORD WINAPI Main(LPVOID)
 {
     HMODULE lua = nullptr;
@@ -1116,6 +1176,11 @@ static DWORD WINAPI Main(LPVOID)
 
     if (!Resolve(lua)) { Log("lua_shared exports missing; giving up"); return 0; }
     Log("attached (pid %lu); lua_shared at %p", GetCurrentProcessId(), lua);
+    if (OptionOn("large_block_allocator"))
+    {
+        const char* why = InstallBigAlloc();
+        Log(why ? "large-block allocator not installed: %s" : "large-block allocator installed%s", why ? why : "");
+    }
 
     // A newer build injected into the same game takes over: it signals the quit event,
     // the running instance stops its profiler and releases the mutex.
@@ -1165,6 +1230,7 @@ static DWORD WINAPI Main(LPVOID)
         {
             lastSummary = GetTickCount();
             LogGcSummary();
+            LogBigAlloc();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
