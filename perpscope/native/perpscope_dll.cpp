@@ -891,7 +891,7 @@ static void VprofReport()
 // profiler keeps each node's time for the last frame (GetPrevTime), and the timed call
 // sites are compared with their totals at the previous frame. Checked once per frame on
 // the game thread (at the first lua_pcall after the engine marked a new frame).
-constexpr double HitchMs = 30.0;
+constexpr double HitchMs = 10.0;   // a frame this long is logged with its stages (a spawn stutter is often 10 to 30 ms)
 static uint64_t g_siteTicksAtFrame[MaxSites];
 static int g_hitchFrames, g_hitchLogged;
 static double g_hitchWorstMs;
