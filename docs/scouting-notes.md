@@ -651,3 +651,27 @@ Leads from the reference, not yet confirmed in the binaries:
   does not count our blocks.
 - **Self-test** loads a private copy of the module, so the options file in `dist` no
   longer changes what it installs.
+
+## Map load measurements (10 Dec 2026, rp_paralake_city_v6)
+
+The load frame is about 7.1 to 8.6 s on the game thread. From the timers and VProf:
+
+| Part | Time | Notes |
+|---|---|---|
+| Textures, whole | 5.0 to 5.9 s | about 6,000 loads |
+| of which file read + parse | 2.6 to 2.9 s | 17,006 reads, 2.1 to 2.4 s inside the read call |
+| of which create on the GPU | 1.4 to 1.8 s | |
+| File opens | 0.3 to 0.5 s | with the lookup cache on |
+| Model builds, all kinds | 0.06 s | 7 builds; 0.05 s of it is material lookup |
+
+- **Read volume.** The process reads 3,965 MB in 20,334 operations during the load
+  frame. That is about 1.75 GB/s, so the time is bulk copying out of the file cache,
+  not per-call overhead. `+filesystem_unbuffered_io 0` made no difference (2.4 s).
+- **Models are not a target on this map.** Builds cost 58 ms in total and the cache
+  already processes finished loads once per frame, so forcing builds at load would gain
+  nothing measurable here. Models that first appear mid-game (other players on a
+  server) are not covered by a single-player run.
+- **What this means for textures.** Nearly 4 GB of texture data is read and uploaded
+  at full resolution before the first frame, on a GPU that shares system memory.
+  Loading three mip levels lower first would cut the bytes read and uploaded to about
+  1/64, with full resolution brought in afterwards only for textures that are drawn.

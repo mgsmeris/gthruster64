@@ -1,5 +1,13 @@
 # Asset loading in GMod x64: what runs where
 
+> **Correction (10 Dec 2026).** The model section below is partly wrong. `sub_13180` is
+> only bookkeeping for pending loads. The real work is `10DC0` (process one pending load)
+> into `10130` (build into the cache), then `B5E0` (hardware data) or `B280` (vertex
+> data). The cache does have a per-frame pass: vtable function `F8D0` jumps to `10FA0`,
+> which walks every pending load and stops at the first one still reading. See
+> `docs/scouting-notes.md` for measurements.
+
+
 Findings from the shipped binaries (bin/win64, December 2026 build). RVAs are for that
 build only; the module must verify bytes before patching.
 

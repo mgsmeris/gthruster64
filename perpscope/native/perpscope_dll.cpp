@@ -1015,6 +1015,15 @@ static void HitchCheck()
             }
         }
     }
+    // What the whole process read from files during the frame: tells bulk reading (many
+    // megabytes) from per-call overhead (many small reads).
+    static IO_COUNTERS ioAtFrame;
+    IO_COUNTERS io = {};
+    GetProcessIoCounters(GetCurrentProcess(), &io);
+    if (!first && ms >= HitchMs && g_hitchLogged <= 25 && io.ReadOperationCount != ioAtFrame.ReadOperationCount)
+        Log("hitch   [process] file reads: %.1f MB in %llu operations", (io.ReadTransferCount - ioAtFrame.ReadTransferCount) / 1048576.0,
+            static_cast<unsigned long long>(io.ReadOperationCount - ioAtFrame.ReadOperationCount));
+    ioAtFrame = io;
     OpenLogFrame(!first && ms >= HitchMs && g_hitchLogged <= 25);
     for (int i = 0; i < g_nSites; i++) g_siteTicksAtFrame[i] = g_sites[i].ticks.load();
 }
