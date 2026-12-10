@@ -25,6 +25,7 @@
 #include <cstdint>
 #include "bigalloc.h"
 #include "lookupcache.h"
+#include "texstream.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -990,6 +991,7 @@ static void OpenLogFrame(bool hitch)
     g_nOpens = g_openCount = g_openFailed = 0; g_openTicks = g_openFailTicks = 0;
 }
 
+static void (*g_texFrame)();
 static void HitchCheck()
 {
     if (!g_vp.prof || !g_vpStarted) return;
@@ -998,6 +1000,7 @@ static void HitchCheck()
     if (frame == lastFrame) return;
     bool first = lastFrame < 0;
     lastFrame = frame;
+    if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     if (!first && ms >= HitchMs)
     {
@@ -1050,6 +1053,7 @@ static void HitchSummary()
 // Game thread only: it sets ConVars.
 static bool OptionOn(const char* key);
 
+static bool g_modelAsyncOn;
 static void ApplyModelAsync()
 {
     static bool done;
@@ -1069,8 +1073,99 @@ static void ApplyModelAsync()
     if (!set) { Log("async models: SetAsyncLoad differs from the known build; left off"); return; }
     bool mesh = set(cache, 1, true), anims = set(cache, 3, true);
     Log("async models: on (mesh was %d, animations was %d)", mesh, anims);
+    g_modelAsyncOn = true;
 }
 
+static bool OptionOn(const char* key);
+// Option texture_lowres=1 (texstream.h). Redirects one call inside the texture file load,
+// materialsystem 3EFAA "call 3C370", through a stub next to the module, and swaps Bind in
+// CTexture's vtable (slot 30 at B6428). Textures load on the game thread only, and this
+// runs there, so the call is never executing while it changes.
+static unsigned char* g_texCall;      // address of the E8 instruction
+static int g_texOrigRel;
+static void** g_texBindSlot;
+static uint64_t TexNow() { return __rdtsc(); }
+static void TexStreamFrame();
+
+static const char* InstallTexStream()
+{
+    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    if (!ms) return "materialsystem.dll not loaded";
+    unsigned char* call = ms + 0x3EFAA;
+    int rel; memcpy(&rel, call + 1, 4);
+    static const unsigned char prologue[] = { 0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x28 };
+    if (call[0] != 0xE8 || call + 5 + rel != ms + 0x3C370 || memcmp(ms + 0x3C370, prologue, sizeof prologue))
+        return "material system differs from the known build (or is already patched)";
+    auto vt = reinterpret_cast<void**>(ms + 0xB6338);   // CTexture: 10 add ref, 11 release, 13 Download, 30 Bind
+    if (vt[10] != ms + 0x3E600 || vt[11] != ms + 0x3D3B0 || vt[30] != ms + 0x3C0E0)
+        return "texture class differs from the known build (or is already hooked)";
+    unsigned char* stub = AllocNear(ms, 16);
+    if (!stub) return "no memory near the module";
+    stub[0] = 0x48; stub[1] = 0xB8;                               // mov rax, HookMipSkip
+    void* hook = reinterpret_cast<void*>(&texstream::HookMipSkip);
+    memcpy(stub + 2, &hook, 8);
+    stub[10] = 0xFF; stub[11] = 0xE0;                             // jmp rax
+    texstream::g_origMipSkip = reinterpret_cast<texstream::MipSkipFn>(ms + 0x3C370);
+    DWORD old;
+    if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) return "could not unprotect the code";
+    int newRel = static_cast<int>(stub - (call + 5));
+    g_texOrigRel = rel;
+    memcpy(call + 1, &newRel, 4);
+    VirtualProtect(call, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    g_texCall = call;
+    g_texFrame = TexStreamFrame;
+    texstream::g_origBind = reinterpret_cast<texstream::BindFn>(vt[30]);
+    if (VirtualProtect(&vt[30], sizeof(void*), PAGE_READWRITE, &old))
+    {
+        InterlockedExchangePointer(&vt[30], reinterpret_cast<void*>(&texstream::HookBind));
+        VirtualProtect(&vt[30], sizeof(void*), old, &old);
+        g_texBindSlot = &vt[30];
+    }
+    return nullptr;
+}
+
+static void InstallTexStreamOnce()   // game thread
+{
+    static bool tried;
+    if (tried || !OptionOn("texture_lowres")) return;
+    tried = true;
+    const char* why = InstallTexStream();
+    Log(why ? "low-resolution textures not installed: %s" : "low-resolution textures: on%s", why ? why : "");
+}
+
+static void RemoveTexStream()   // game thread
+{
+    if (!g_texCall) return;
+    g_texFrame = nullptr;
+    DWORD old;
+    if (g_texBindSlot && VirtualProtect(g_texBindSlot, sizeof(void*), PAGE_READWRITE, &old))
+    {
+        if (*g_texBindSlot == reinterpret_cast<void*>(&texstream::HookBind)) InterlockedExchangePointer(g_texBindSlot, reinterpret_cast<void*>(texstream::g_origBind));
+        VirtualProtect(g_texBindSlot, sizeof(void*), old, &old);
+        g_texBindSlot = nullptr;
+    }
+    texstream::ReleaseAll();
+    if (!VirtualProtect(g_texCall, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(g_texCall + 1, &g_texOrigRel, 4);
+    VirtualProtect(g_texCall, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), g_texCall, 5);
+    g_texCall = nullptr;
+}
+
+// At most 3 ms of a frame goes to bringing textures to full size.
+static void TexStreamFrame() { texstream::Promote(static_cast<uint64_t>(3.0 * g_tscMs), TexNow); }
+
+static void LogTexStream()
+{
+    if (!g_texCall) return;
+    texstream::Sweep();
+    Log("textures: %llu file loads, %llu started at %u pixels, %llu brought to full size (%.0f ms in total), %d waiting, %llu unused released",
+        texstream::g_seen.load(), texstream::g_limited.load(), texstream::g_lowLimit, texstream::g_promoted.load(),
+        texstream::g_promoteTicks / g_tscMs, texstream::g_wanted.load(), texstream::g_unused.load());
+}
+
+static void ConsoleBanner();
 static void RunTasks(lua_State* main)
 {
     int tasks = g_tasks.exchange(0);
@@ -1082,6 +1177,8 @@ static void RunTasks(lua_State* main)
         PatchGcSites();
         VprofStart();
         TuneScheduling();
+        InstallTexStreamOnce();
+        ConsoleBanner();
         LogThreadPool();
         static int retries = 0;
         if (!NativeSetup(main) && ++retries <= 120) g_retryAt = GetTickCount64() + 1000;
@@ -1089,9 +1186,9 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary();
+        VprofReport(); HitchSummary(); LogTexStream();
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1113,6 +1210,16 @@ extern "C" void PcallPre(lua_State* L)
 {
     g_pcallCalls++;
     static bool busy = false;                // our own lua_pcall calls come back here
+    // The first Lua call the game makes after the module loads (the menu's, or a map's):
+    // install what has to go in on the game thread and say so in the console.
+    static bool greeted = false;
+    if (!busy && !greeted)
+    {
+        greeted = busy = true;
+        InstallTexStreamOnce();
+        ConsoleBanner();
+        busy = false;
+    }
     lua_State* main = g_L.load();
     if (busy || !main || L != main) return;  // client state only (its main thread)
     auto g = *reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10);
@@ -1376,6 +1483,52 @@ static void LogLookupCache()
     Log("lookup cache (30 s): %llu disk probes asked, %llu answered 'not there' without a system call, %llu folder listings, %llu not eligible and %llu full drops in total",
         asked - lastAsked, absent - lastAbsent, listings - lastList, lookupcache::g_bypassed.load(), lookupcache::g_dropped.load());
     lastAsked = asked; lastAbsent = absent; lastList = listings;
+}
+
+// ---- console banner ---------------------------------------------------------------------
+// Printed in the game's console once per map load, through tier0's coloured print, so the
+// player can see that the module is active and which parts are switched on. Game thread.
+static void ConsoleBanner()
+{
+    struct Rgba { unsigned char r, g, b, a; };
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    auto print = t0 ? reinterpret_cast<void (*)(const Rgba&, const char*, ...)>(GetProcAddress(t0, "?ConColorMsg@@YAXAEBVColor@@PEBDZZ")) : nullptr;
+    if (!print) return;
+    const Rgba flame = { 255, 138, 30, 255 }, ember = { 255, 196, 90, 255 }, on = { 110, 230, 120, 255 },
+               off = { 120, 120, 120, 255 }, text = { 225, 225, 225, 255 }, dim = { 150, 150, 150, 255 };
+    static const char* const art[] = {
+R"(        _____ _                    _             __   _  _)",
+R"(   __ _|_   _| |__  _ __ _   _ ___| |_ ___ _ __ / /_ | || |)",
+R"(  / _` | | | | '_ \| '__| | | / __| __/ _ \ '__| '_ \| || |_)",
+R"( | (_| | | | | | | | |  | |_| \__ \ ||  __/ |  | (_) |__   _|)",
+R"(  \__, | |_| |_| |_|_|   \__,_|___/\__\___|_|   \___/   |_|)",
+R"(  |___/)",
+    };
+    print(dim, "\n");
+    for (size_t i = 0; i < sizeof art / sizeof *art; i++) print(i < 3 ? flame : ember, "%s\n", art[i]);
+    print(dim, "  ------------------------------------------------------------\n");
+    print(text, "   native performance module: ");
+    print(on, "active\n");
+    struct Row { bool active; const char* name; const char* what; };
+    const Row rows[] = {
+        { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
+        { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
+        { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
+        { g_modelAsyncOn,         "background model reads",  "engine async loading" },
+        { true,                   "power throttling opt-out", "full clock speed" },
+        { true,                   "hitch report",            "perpscope-dll.log" },
+    };
+    int active = 0;
+    for (const Row& r : rows)
+    {
+        print(r.active ? on : off, r.active ? "   [ ON  ] " : "   [ off ] ");
+        print(r.active ? text : off, "%-26s", r.name);
+        print(dim, "%s\n", r.what);
+        active += r.active;
+    }
+    print(dim, "  ------------------------------------------------------------\n");
+    print(ember, "   %d of %d parts active", active, static_cast<int>(sizeof rows / sizeof *rows));
+    print(dim, "   (gthruster-options.txt switches them)\n\n");
 }
 
 static DWORD WINAPI Main(LPVOID)

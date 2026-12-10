@@ -675,3 +675,35 @@ The load frame is about 7.1 to 8.6 s on the game thread. From the timers and VPr
   at full resolution before the first frame, on a GPU that shares system memory.
   Loading three mip levels lower first would cut the bytes read and uploaded to about
   1/64, with full resolution brought in afterwards only for textures that are drawn.
+
+## Low-resolution-first textures (10 Dec 2026)
+
+Option `texture_lowres=1`, code in `perpscope/native/texstream.h`. It uses the engine's
+own per-texture size limit (word at CTexture+3Eh) and stock reloads; no texture data is
+read or uploaded by our code.
+
+- **At load:** the call to the mip-skip computation inside the file load (materialsystem
+  3EFAA, calling 3C370) goes through our function, which gives eligible textures a limit
+  of 128 pixels. Eligible: a plain file texture with mips, one frame, not a cubemap, not
+  marked "keep full size", larger than the limit, with no engine limit already set.
+- **When drawn:** CTexture::Bind (vtable slot 30) marks a small texture as wanted. At the
+  start of each frame the game thread reloads wanted textures with the limit lifted, for
+  at most 3 ms per frame.
+- **Lifetime:** each tracked texture holds one engine reference until it is brought to
+  full size or found unused (only our reference left) by a sweep every 30 s.
+
+Measured on rp_paralake_city_v6 (one run each, same script):
+
+| | Off | On |
+|---|---|---|
+| Load frame | 7.1 to 8.6 s | 3.8 s |
+| Texture time in the load frame | 5.0 to 5.9 s | 1.9 s |
+| File data read in the load frame | 3,965 MB | 1,832 MB |
+| Textures started small | 0 | 5,255 of 6,221 |
+| Brought to full size in 45 s of play | all at load | 317, 273 ms in total |
+
+Not checked: a close visual comparison (one screenshot, taken with the menu open, looks
+right); textures used without Bind; code that reads a texture's actual size right after
+loading; a map change (the sweep released nothing in this run); behaviour on a server.
+Hitch counts from this run are not comparable: the window was unfocused, which makes
+the engine sleep 50 ms per frame.

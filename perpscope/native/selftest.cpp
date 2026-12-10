@@ -199,6 +199,99 @@ static bool TestLookupCache()
     return bad == 0;
 }
 
+// ---- texture tracking (texstream.h) against stand-in texture objects -----------------------
+#include "texstream.h"
+namespace faketex
+{
+struct Tex { void** vt; unsigned char pad[0x80]; int downloads; };
+static int& Refs(void* t) { return texstream::Field<int>(t, 0x20); }
+static void AddRef(void* t) { Refs(t)++; }
+static void Release(void* t) { Refs(t)--; }
+static void Download(void* t, void*, int)
+{
+    static_cast<Tex*>(t)->downloads++;
+    texstream::HookMipSkip(t, false, nullptr);                                  // what a real load does
+    texstream::Field<unsigned short>(t, 0x40) = texstream::Field<unsigned short>(t, texstream::OffLimit);
+}
+static void Bind(void*, int, int, int) {}
+static int MipSkip(void*, bool, void*) { return 0; }
+static void* g_vt[31];
+static Tex* Make(unsigned short w, unsigned short h, unsigned flags)
+{
+    Tex* t = new Tex();
+    g_vt[10] = reinterpret_cast<void*>(&AddRef); g_vt[11] = reinterpret_cast<void*>(&Release);
+    g_vt[13] = reinterpret_cast<void*>(&Download); g_vt[30] = reinterpret_cast<void*>(&Bind);
+    t->vt = g_vt;
+    texstream::Field<unsigned>(t, texstream::OffFlags) = flags;
+    texstream::Field<unsigned short>(t, texstream::OffWidth) = w;
+    texstream::Field<unsigned short>(t, texstream::OffHeight) = h;
+    texstream::Field<unsigned short>(t, texstream::OffDepth) = 1;
+    texstream::Field<unsigned short>(t, texstream::OffFrames) = 1;
+    Refs(t) = 1;                                                                // the material's reference
+    return t;
+}
+static uint64_t g_clock;
+static uint64_t Now() { return g_clock++; }
+}
+
+static bool TestTexStream()
+{
+    using namespace faketex;
+    using texstream::Field;
+    int bad = 0;
+    auto expect = [&](bool ok, const char* what) { if (!ok) { bad++; printf("textures: FAILED: %s\n", what); } };
+    texstream::g_origMipSkip = &MipSkip;
+    texstream::g_origBind = &Bind;
+    auto limit = [](Tex* t) { return Field<unsigned short>(t, texstream::OffLimit); };
+
+    Tex* big = Make(1024, 1024, 0), * tiny = Make(64, 64, 0), * nomip = Make(1024, 1024, texstream::FlagNoMip), * cube = Make(512, 512, texstream::FlagEnvMap);
+    for (Tex* t : { big, tiny, nomip, cube }) Download(t, nullptr, 0);
+    expect(limit(big) == 128 && Refs(big) == 2, "a large plain texture starts small and is referenced");
+    expect(limit(tiny) == 0 && limit(nomip) == 0 && limit(cube) == 0, "small, mip-less and cube textures are left alone");
+    expect(Refs(tiny) == 1 && Refs(nomip) == 1, "untouched textures get no reference");
+
+    expect(texstream::Promote(1000, Now) == 0 && big->downloads == 1, "nothing is reloaded before it is drawn");
+    texstream::HookBind(big, 0, 0, 0); texstream::HookBind(big, 1, 0, 0); texstream::HookBind(tiny, 0, 0, 0);
+    expect(texstream::g_wanted == 1, "drawing a small texture asks for it once");
+    expect(texstream::Promote(1000, Now) == 1 && big->downloads == 2 && limit(big) == 0 && Refs(big) == 1, "it is reloaded at full size and the reference returned");
+    texstream::HookBind(big, 0, 0, 0);
+    expect(texstream::Promote(1000, Now) == 0 && big->downloads == 2, "a full-size texture is not reloaded again");
+
+    // a reload by the engine (limit already lifted) must not make it small again while drawn... it may be limited anew:
+    Download(big, nullptr, 0);
+    expect(limit(big) == 128 && Refs(big) == 2, "an engine reload starts small again with one reference");
+    texstream::HookBind(big, 0, 0, 0);
+    expect(texstream::Promote(1000, Now) == 1 && Refs(big) == 1 && limit(big) == 0, "and is brought back when drawn");
+
+    // unused: only our reference is left
+    Tex* idle = Make(2048, 2048, 0);
+    Download(idle, nullptr, 0);
+    Refs(idle)--;                                                               // its material went away
+    texstream::Sweep();
+    expect(Refs(idle) == 0 && limit(idle) == 128, "a texture nothing uses gives its reference back");
+    Refs(idle)++;                                                               // used again by a new material, still small
+    texstream::HookBind(idle, 0, 0, 0);
+    expect(Refs(idle) == 2, "drawing an untracked small texture takes a reference at once");
+    expect(texstream::Promote(1000, Now) == 1 && limit(idle) == 0 && Refs(idle) == 1, "and it is brought to full size");
+
+    // budget: many wanted, a budget that is spent after one
+    Tex* many[40];
+    for (Tex*& t : many) { t = Make(512, 512, 0); Download(t, nullptr, 0); texstream::HookBind(t, 0, 0, 0); }
+    int first = texstream::Promote(1, Now), total = first;
+    for (int i = 0; i < 100 && texstream::g_wanted > 0; i++) total += texstream::Promote(1, Now);
+    expect(first >= 1 && first < 40 && total == 40, "the per-frame budget spreads reloads over frames");
+    int refs = 0; for (Tex* t : many) refs += Refs(t);
+    expect(refs == 40, "every reference is returned");
+
+    // removal gives back what is still held
+    Tex* held = Make(512, 512, 0);
+    Download(held, nullptr, 0);
+    texstream::ReleaseAll();
+    expect(Refs(held) == 1, "removing the hooks returns held references");
+    printf("textures: %s\n", bad ? "FAILED" : "tracking, promotion, budget and references correct");
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -295,6 +388,7 @@ int wmain(int argc, wchar_t** argv)
         printf("large-block allocator: %s\n", bigOk ? "installed, same results" : "FAILED");
     }
     bool lookupOk = TestLookupCache();
-    printf(same && bigOk && lookupOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && n > 0 ? 0 : 1;
+    bool texOk = TestTexStream();
+    printf(same && bigOk && lookupOk && texOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && texOk && n > 0 ? 0 : 1;
 }
