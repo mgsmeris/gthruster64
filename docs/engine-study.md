@@ -121,13 +121,31 @@ timers. The props x models search is the cheapest candidate to rule in or out fi
 | threadpool_affinity | engine | 1 | 1 |
 | r_queued_decals | engine | 0 | not in reference (GMod addition) |
 
-Threaded bone setup (reference `c_baseanimating.cpp` `ThreadedBoneSetup`) re-runs
-SetupBones on the job pool for every entity that set up bones last frame. In GMod,
-SetupBones can reach Lua (bone manipulation and build-bone callbacks); running that on a
-worker would call LuaJIT off the game thread, which this project has already seen
-corrupt the Lua state. Strong hypothesis, not yet traced in client.dll: treat
-`cl_threaded_bone_setup 1` as unsafe until the Lua entry points inside client SetupBones
-are checked.
+### 6. Threaded bone setup and Lua (traced in client.dll with REA/Ghidra)
+Correction: the earlier note here guessed that `cl_threaded_bone_setup 1` would run Lua on
+workers. The binary shows GMod guards the direct route.
+- **Lua is reached from bone setup.** `C_BaseAnimating::BuildTransformations` (client
+  180198960, main vtable 180692F78 slot +680h) ends with a loop over the entity's
+  callback list (count at entity+167Ch): for each live entry it pushes the callback
+  (CLuaObject slot +108h, Push), the entity (180129DD0) and the bone count (client Lua
+  interface DAT_1808F96B0 +F0h), then calls it (+3B0h). The callback names table at
+  180870F78 is { "OnAngleChange", "BuildBonePositions", ... }: this is
+  `Entity:AddCallback("BuildBonePositions")`.
+- **The threaded list excludes those entities.** `C_BaseAnimating::SetupBones` (client
+  1801A5A60) adds an entity to the threaded list (180057330 into 18093D950) only when:
+  threading is on (18093D846, from `cl_threaded_bone_setup`), it is not already inside a
+  threaded pass (18093D845), the callback count is 0, it has no bone manipulator
+  (vtable +800h), it has more than 15 bones, and it has no move parent.
+- **Worker item** (1801A6340) re-checks only the move parent, then calls SetupBones.
+  `ThreadedBoneSetup` (1801A7560) runs the list through ParallelProcess (1801A51B0) with
+  the MDL cache lock as begin/end, as in the reference.
+
+Remaining risk, not resolved: the callback count is checked when the entity is listed
+(frame N) and not again on the worker (frame N+1), so a callback added in between would
+run on a worker; and Lua reached through other paths inside StandardBlendingRules
+(slot +6F0h, 1801A6A40) was not traced. Verdict: deliberately supported by GMod with a
+guard; worth measuring, and the gap above should be closed natively (re-check the
+count in the worker item) before shipping it on by default.
 
 ## Tooling
 - PE code analysis needs
@@ -145,4 +163,5 @@ are checked.
 2. Same session with `-threads 8`: thread-pool report line, frame times, hitch counts.
 3. CPU sample capture during play to split the 5.1 ms of static props between list
    building, lighting lookups and studiorender draws; then decide on a native fix.
-4. Trace client SetupBones for Lua entry points before any bone-setup threading.
+4. Measure `cl_threaded_bone_setup 1` together with `-threads` (single player), then
+   trace StandardBlendingRules for other Lua entry points.
