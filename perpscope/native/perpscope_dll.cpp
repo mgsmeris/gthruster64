@@ -28,6 +28,7 @@
 #include "texstream.h"
 #include "meshstage.h"
 #include "qms.h"
+#include "jobpool.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1272,6 +1273,35 @@ static void RemoveRenderThread()   // game thread
     g_qmsSite = nullptr;
 }
 
+// Job pool workers (jobpool.h): grown once, on the game thread, while the pool is idle.
+static void TryGrowPool()   // game thread
+{
+    static bool done;
+    static ULONGLONG nextTry;
+    static int busyTries;
+    if (done) return;
+    ULONGLONG now = GetTickCount64();
+    if (now < nextTry) return;
+    nextTry = now + 100;
+    if (!OptionOn("worker_pool")) { done = true; return; }
+    HMODULE vs = GetModuleHandleW(L"vstdlib.dll");
+    auto pp = vs ? reinterpret_cast<void**>(GetProcAddress(vs, "g_pThreadPool")) : nullptr;
+    jobpool::Pool pool;
+    const char* why = jobpool::Resolve(reinterpret_cast<unsigned char*>(vs), pp ? *pp : nullptr, pool);
+    if (why) { done = true; Log("job pool: not grown (%s)", why); return; }
+    int cores = jobpool::Cores(), wanted = jobpool::Wanted(cores), before, after;
+    switch (jobpool::Grow(pool, wanted, before, after))
+    {
+    case jobpool::Busy:
+        if (++busyTries % 600 == 0) Log("job pool: still busy after %d tries; waiting for an idle moment", busyTries);
+        return;
+    case jobpool::Grown: Log("job pool: %d -> %d workers (%d cores)", before, after, cores); break;
+    case jobpool::AlreadyEnough: Log("job pool: %d workers already (%d cores)", before, cores); break;
+    case jobpool::Failed: Log("job pool: Start did not add workers (%d -> %d)", before, after); break;
+    }
+    done = true;
+}
+
 static void InstallTexStreamOnce()   // game thread
 {
     static bool tried;
@@ -1393,7 +1423,7 @@ extern "C" void PcallPre(lua_State* L)
         return;
     }
     busySince = 0;
-    if (!busy) { busy = true; HitchCheck(); busy = false; }
+    if (!busy) { busy = true; HitchCheck(); TryGrowPool(); busy = false; }
     static ULONGLONG lastRelink = 0;
     ULONGLONG now = GetTickCount64();
     bool relink = g_relinkOn && now - lastRelink >= 100;

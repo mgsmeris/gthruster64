@@ -482,6 +482,30 @@ static bool TestQms()
     return bad == 0;
 }
 
+#include "jobpool.h"
+// The job pool grower against the real vstdlib in this process: the known build is
+// recognised, Start called again appends workers to a running pool, and a busy pool is left alone.
+static bool TestJobPool()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: job pool: %s\n", what); bad++; } };
+    HMODULE vs = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\vstdlib.dll");
+    auto pp = vs ? reinterpret_cast<void**>(GetProcAddress(vs, "g_pThreadPool")) : nullptr;
+    jobpool::Pool pool;
+    const char* why = jobpool::Resolve(reinterpret_cast<unsigned char*>(vs), pp ? *pp : nullptr, pool);
+    expect(!why, why ? why : "");
+    if (why) return false;
+    int before, after;
+    int start = pool.threads(pool.pool);
+    expect(jobpool::Grow(pool, start + 2, before, after) == jobpool::Grown && after == start + 2, "grows a pool");
+    for (int i = 0; i < 200 && pool.idle(pool.pool) != pool.threads(pool.pool); i++) Sleep(5);
+    expect(jobpool::Grow(pool, start + 5, before, after) == jobpool::Grown && before == start + 2 && after == start + 5, "a second Start appends to the running pool");
+    expect(jobpool::Grow(pool, start + 5, before, after) == jobpool::AlreadyEnough, "stops at the wanted count");
+    expect(jobpool::Wanted(8) == 6 && jobpool::Wanted(2) == 3 && jobpool::Cores() > 0, "wanted count from cores");
+    printf("job pool: %s (%d -> %d workers, %d cores here)\n", bad ? "FAILED" : "known build, grows by appending", start, pool.threads(pool.pool), jobpool::Cores());
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -581,6 +605,7 @@ int wmain(int argc, wchar_t** argv)
     bool texOk = TestTexStream();
     bool meshOk = TestMeshStage();
     bool qmsOk = TestQms();
-    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && n > 0 ? 0 : 1;
+    bool poolOk = TestJobPool();
+    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && n > 0 ? 0 : 1;
 }
