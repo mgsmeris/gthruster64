@@ -29,6 +29,7 @@
 #include "meshstage.h"
 #include "qms.h"
 #include "jobpool.h"
+#include "bones.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1302,6 +1303,45 @@ static void TryGrowPool()   // game thread
     done = true;
 }
 
+// Threaded bone setup (bones.h): worker re-checks the Lua guard, then the pass is switched on.
+static unsigned char* g_bonesAt;   // client base while installed
+
+static void InstallBonesOnce()   // game thread, between frames
+{
+    static bool tried;
+    if (tried || !OptionOn("threaded_bones")) return;
+    tried = true;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    const char* why = cl ? bones::CheckSites(cl) : "client.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(cl, 64);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !bones::HookWorkerSite(cl, mem)) why = "could not unprotect the bone worker";
+    if (!why && !bones::Write(cl + bones::RvaFlagTest, bones::FlagNew, 2))
+    {
+        bones::Write(cl + bones::RvaWorker, bones::WorkerCode, 7);
+        why = "could not unprotect the threaded bone switch";
+    }
+    if (why) { Log("threaded bones: not installed (%s)", why); return; }
+    g_bonesAt = cl;
+    Log("threaded bones: on (entities with Lua bone callbacks or bone manipulators stay on the game thread)");
+}
+
+static void RemoveBones()   // game thread, between frames: no threaded pass is running
+{
+    if (!g_bonesAt) return;
+    static const unsigned char test[2] = { 0x85, 0xC0 };
+    bones::Write(g_bonesAt + bones::RvaFlagTest, test, 2);
+    bones::Write(g_bonesAt + bones::RvaWorker, bones::WorkerCode, 7);
+    g_bonesAt = nullptr;
+}
+
+static void LogBones()
+{
+    if (!g_bonesAt) return;
+    uint64_t t = bones::g_threaded.exchange(0), g = bones::g_leftToGame.exchange(0);
+    if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback or manipulator)", t, g);
+}
+
 static void InstallTexStreamOnce()   // game thread
 {
     static bool tried;
@@ -1357,6 +1397,7 @@ static void RunTasks(lua_State* main)
         InstallTexStreamOnce();
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
+        InstallBonesOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1366,9 +1407,9 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones();
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1399,6 +1440,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallTexStreamOnce();
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
+        InstallBonesOnce();
         ConsoleBanner();
         busy = false;
     }

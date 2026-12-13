@@ -506,6 +506,63 @@ static bool TestJobPool()
     return bad == 0;
 }
 
+#include "bones.h"
+// Threaded bones: both sites match the installed client.dll (on a private copy of its
+// image), and the worker hook sends entities with Lua callbacks or a manipulator back.
+namespace fakebones
+{
+static void* g_manip;
+static void* Manip(void*, int) { return g_manip; }
+static int g_forwarded;
+static void Orig(void**) { g_forwarded++; }
+}
+static unsigned char* CopyImage(const wchar_t* path, HMODULE& img)
+{
+    img = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
+    if (!img) return nullptr;
+    auto base = reinterpret_cast<unsigned char*>(reinterpret_cast<uintptr_t>(img) & ~uintptr_t(3));
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    size_t size = nt->OptionalHeader.SizeOfImage;
+    auto copy = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    for (size_t off = 0; copy && off < size; off += 0x1000)
+    {
+        MEMORY_BASIC_INFORMATION mi;
+        if (VirtualQuery(base + off, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & PAGE_NOACCESS)) memcpy(copy + off, base + off, 0x1000);
+    }
+    return copy;
+}
+static bool TestBones()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: threaded bones: %s\n", what); bad++; } };
+    HMODULE img;
+    unsigned char* cl = CopyImage(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\client.dll", img);
+    expect(cl != nullptr, "installed client.dll maps");
+    if (cl)
+    {
+        const char* why = bones::CheckSites(cl);
+        expect(!why, why ? why : "");
+        expect(bones::Write(cl + bones::RvaFlagTest, bones::FlagNew, 2) && bones::CheckSites(cl), "a rewritten switch is not rewritten again");
+        VirtualFree(cl, 0, MEM_RELEASE); FreeLibrary(img);
+    }
+    static void* vt[0x800 / 8 + 1];
+    vt[bones::SlotManipulator / 8] = reinterpret_cast<void*>(&fakebones::Manip);
+    alignas(16) static char ent[0x2000];
+    *reinterpret_cast<void***>(ent) = vt;
+    void* item = ent;
+    bones::g_origWorker = &fakebones::Orig;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 1, "a plain entity runs on the worker");
+    *reinterpret_cast<int*>(ent + bones::OffCallbacks) = 1;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 1, "an entity with a Lua bone callback stays on the game thread");
+    *reinterpret_cast<int*>(ent + bones::OffCallbacks) = 0; fakebones::g_manip = ent;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 1 && bones::g_leftToGame == 2, "an entity with a bone manipulator stays on the game thread");
+    printf("threaded bones: %s\n", bad ? "FAILED" : "sites match the installed build, Lua guard re-checked on the worker");
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -606,6 +663,7 @@ int wmain(int argc, wchar_t** argv)
     bool meshOk = TestMeshStage();
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
-    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && n > 0 ? 0 : 1;
+    bool bonesOk = TestBones();
+    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && n > 0 ? 0 : 1;
 }
