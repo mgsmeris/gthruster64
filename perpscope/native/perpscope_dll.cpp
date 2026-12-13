@@ -891,7 +891,12 @@ static void VprofReport()
 // profiler keeps each node's time for the last frame (GetPrevTime), and the timed call
 // sites are compared with their totals at the previous frame. Checked once per frame on
 // the game thread (at the first lua_pcall after the engine marked a new frame).
-constexpr double HitchMs = 10.0;   // a frame this long is logged with its stages (a spawn stutter is often 10 to 30 ms)
+// A frame is logged with its stages when it is at least 10 ms and at least 2.5 times the
+// usual frame of the moment: in a scene that runs at 20 ms per frame, 20 ms is not a
+// stutter but 50 ms is.
+constexpr double HitchMinMs = 10.0;
+static double g_usualMs;                    // smoothed frame time, stutters excluded
+static bool IsHitch(double ms) { return ms >= HitchMinMs && (g_usualMs <= 0 || ms >= g_usualMs * 2.5); }
 static uint64_t g_siteTicksAtFrame[MaxSites];
 static int g_hitchFrames, g_hitchLogged;
 static double g_hitchWorstMs;
@@ -1002,7 +1007,9 @@ static void HitchCheck()
     lastFrame = frame;
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
-    if (!first && ms >= HitchMs)
+    bool hitch = !first && IsHitch(ms);
+    if (!first && !hitch) g_usualMs = g_usualMs <= 0 ? ms : g_usualMs * 0.95 + ms * 0.05;
+    if (hitch)
     {
         g_hitchFrames++;
         if (ms > g_hitchWorstMs) g_hitchWorstMs = ms;
@@ -1023,19 +1030,19 @@ static void HitchCheck()
     static IO_COUNTERS ioAtFrame;
     IO_COUNTERS io = {};
     GetProcessIoCounters(GetCurrentProcess(), &io);
-    if (!first && ms >= HitchMs && g_hitchLogged <= 25 && io.ReadOperationCount != ioAtFrame.ReadOperationCount)
+    if (hitch && g_hitchLogged <= 25 && io.ReadOperationCount != ioAtFrame.ReadOperationCount)
         Log("hitch   [process] file reads: %.1f MB in %llu operations", (io.ReadTransferCount - ioAtFrame.ReadTransferCount) / 1048576.0,
             static_cast<unsigned long long>(io.ReadOperationCount - ioAtFrame.ReadOperationCount));
     ioAtFrame = io;
-    OpenLogFrame(!first && ms >= HitchMs && g_hitchLogged <= 25);
+    OpenLogFrame(hitch && g_hitchLogged <= 25);
     for (int i = 0; i < g_nSites; i++) g_siteTicksAtFrame[i] = g_sites[i].ticks.load();
 }
 
 static void HitchSummary()
 {
     if (!g_vpStarted) return;
-    if (g_hitchFrames) Log("hitches: %d frames >= %.0f ms in the last 30 s, worst %.1f ms (%d logged)", g_hitchFrames,
-        HitchMs, g_hitchWorstMs, g_hitchLogged);
+    if (g_hitchFrames) Log("hitches: %d stutter frames in the last 30 s (usual frame %.1f ms), worst %.1f ms (%d logged)", g_hitchFrames,
+        g_usualMs, g_hitchWorstMs, g_hitchLogged);
     g_hitchFrames = g_hitchLogged = 0; g_hitchWorstMs = 0;
     if (g_openSlot)
     {

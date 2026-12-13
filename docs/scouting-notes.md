@@ -707,3 +707,20 @@ right); textures used without Bind; code that reads a texture's actual size righ
 loading; a map change (the sweep released nothing in this run); behaviour on a server.
 Hitch counts from this run are not comparable: the window was unfocused, which makes
 the engine sleep 50 ms per frame.
+
+## The user's own session (13 Dec 2026, listen server, models spawned by hand)
+
+First measurement from real play instead of the empty test spot.
+
+- **Frame time.** 29.9 ms per frame on the game thread over 30 s (about 20 to 24 ms
+  while the window had focus). SwapBuffers is 0.4 ms, so the frame is limited by the
+  game thread, not the GPU. Per frame: view render 13.6 ms (static props 5.1 ms across
+  the main view and the 3D skybox, skybox view 3.5 ms in total, VGUI paint 1.8 ms),
+  VGUI simulate with its Lua 3.1 ms, server 2.2 ms, physics 1.8 ms.
+- **Spawn stutter.** 70 model builds cost 936 ms in 30 s. The hardware (mesh) build is
+  923 ms of that over 23 models: 40 ms on average, 151 ms at worst. Inside it, mesh
+  creation is 660 ms (up to 40 ms per call) and material lookup 262 ms (up to 68 ms).
+  Vertex data is 13 ms. The worst frame of the session was 1,215 ms.
+- **Capture flaw found.** With every frame at 20 ms the fixed 10 ms threshold logged
+  ordinary frames and used up the 25 detailed reports per window, so the spawn frames
+  themselves were not broken down. The threshold is now 2.5 times the usual frame.
