@@ -92,11 +92,50 @@ through the older per-prop path; reading that path in engine.dll is the next FPS
 Bone setup and particles in the job pool interact with finding 1: with 3 workers,
 turning them on competes for the same small pool.
 
+### 4. Static props take the batched "fast pipeline" path (reference + binary)
+Reference: `engine/staticpropmgr.cpp` `CStaticPropMgr::DrawStaticProps` picks Slow (debug
+modes), FastPipeline (`pipeline_static_props` on, DX level >= 80, hardware config
+SupportsColorOnSecondStream and SupportsStaticPlusDynamicLighting) or Fast.
+Binary: engine 2228C7 is the same dispatch (VProf "CStaticPropMgr::DrawStaticProps",
+budget group Static_Prop_Rendering): DX level via hardware config vtable +100h compared
+with 50h, then +148h and +150h, then FastPipeline 222E10, else Fast 222B50; the slow
+per-prop loop calls 2224D0. `pipeline_static_props` (engine ConVar ctor 196F0) defaults
+to "1". GMod adds a thread check at 222950-222976 that the reference does not have.
+
+What the fast pipeline does per call (reference `engine/l_studio.cpp`
+`CModelRender::DrawStaticPropArrayFast`): for every prop a linear search of the
+unique-model list (`FindModel`, marked "UNDONE: This is a perf hit in some scenes! Use a
+hash?"), so props x unique models compares; per object LOD from screen size; a sort by
+model and LOD; per object colour-mesh cache lookup, light-cache lookup, shadow and decal
+checks; then studiorender draws. Which of these dominates the 5.1 ms is not known yet:
+a CPU sample capture (perpscope `record`) during play attributes it without per-prop
+timers. The props x models search is the cheapest candidate to rule in or out first.
+
+### 5. Threading switch defaults (read from the ConVar constructors)
+| ConVar | Module | Default here | Reference default |
+|---|---|---|---|
+| cl_threaded_bone_setup | client | 0 | 0 |
+| r_threaded_particles | client | 1 | 1 |
+| r_queued_ropes | client | 1 | 1 |
+| pipeline_static_props | engine | 1 | 1 |
+| threadpool_affinity | engine | 1 | 1 |
+| r_queued_decals | engine | 0 | not in reference (GMod addition) |
+
+Threaded bone setup (reference `c_baseanimating.cpp` `ThreadedBoneSetup`) re-runs
+SetupBones on the job pool for every entity that set up bones last frame. In GMod,
+SetupBones can reach Lua (bone manipulation and build-bone callbacks); running that on a
+worker would call LuaJIT off the game thread, which this project has already seen
+corrupt the Lua state. Strong hypothesis, not yet traced in client.dll: treat
+`cl_threaded_bone_setup 1` as unsafe until the Lua entry points inside client SetupBones
+are checked.
+
+## Tooling
+- PE code analysis needs
+  Ghidra 12.2+ with a 64-bit JDK 25+ (`GHIDRA_INSTALL_DIR`).
+- `sdk2013/` is used as the reference source; every detail a patch depends on is
+  confirmed in the installed binaries.
+
 ## Not done in this pass
-- Analysis used perpscope
-  `re` (Iced) and a local PE reader.
-- The `sdk2013/` folder is the nillerusr tree, which derives from leaked engine code. It
-  was not read in this pass; see the note to the owner.
 - Per-module maps of client, server, engine, vphysics, GameUI are not done.
 - Static-prop, skybox and VGUI paint paths in engine/client are not yet read.
 
@@ -104,5 +143,6 @@ turning them on competes for the same small pool.
 1. In-game run of model_staging (spawn session as on 13 Dec): compare the
    "mesh group (create+fill)" totals against 655 ms / 1,570 calls.
 2. Same session with `-threads 8`: thread-pool report line, frame times, hitch counts.
-3. Read engine.dll static-prop draw path and the convar defaults above; measure
-   `cl_threaded_bone_setup 1` and `r_threaded_particles 1` one at a time.
+3. CPU sample capture during play to split the 5.1 ms of static props between list
+   building, lighting lookups and studiorender draws; then decide on a native fix.
+4. Trace client SetupBones for Lua entry points before any bone-setup threading.
