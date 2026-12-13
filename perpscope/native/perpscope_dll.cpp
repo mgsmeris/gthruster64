@@ -27,6 +27,7 @@
 #include "lookupcache.h"
 #include "texstream.h"
 #include "meshstage.h"
+#include "qms.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1228,6 +1229,49 @@ static void LogMeshStage()
     }
 }
 
+// Render thread gates (qms.h): logged at start and whenever one of them changes.
+static void LogQms()   // game thread
+{
+    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    static void* sys;
+    if (ms && !sys)
+        if (auto create = reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(ms), "CreateInterface")))
+            sys = create("VMaterialSystem080", nullptr);
+    qms::Gates g = qms::Read(ms, sys);
+    static char last[512];
+    char line[512];
+    if (!g.ok)
+        snprintf(line, sizeof line, "render thread gates: not read (interface %p, EndFrame slot %d, AllowThreading slot %d)", sys, g.endFrameSlot, g.allowSlot);
+    else
+        snprintf(line, sizeof line, "render thread gates: mode %d, ideal %d, allowed %d, device ready %d, forced single %d, unavailable %d, owned %d, deferred %d; %s %d; GMod switch %s %d (slots %d/%d)",
+                 g.mode, g.ideal, g.allow, g.deviceReady, g.forcedSingle, g.unavailable, g.owned, g.deferred,
+                 g.queueName ? g.queueName : "?", g.queueValue, g.gateName ? g.gateName : "?", g.gateValue, g.endFrameSlot, g.allowSlot);
+    if (strcmp(line, last)) { Log("%s", line); strcpy_s(last, line); }
+}
+
+// Render thread (qms.h): the GMod switch in EndFrame no longer holds the queued mode at 0.
+static unsigned char* g_qmsSite;   // materialsystem base while the select is rewritten
+
+static void InstallRenderThreadOnce()   // game thread, between frames
+{
+    static bool tried;
+    if (tried || !OptionOn("render_thread")) return;
+    tried = true;
+    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    const char* why = ms ? qms::CheckSite(ms) : "materialsystem.dll not loaded";
+    if (!why && !qms::WriteSite(ms, qms::GateNew)) why = "could not unprotect the code";
+    if (why) { Log("render thread: not installed (%s)", why); return; }
+    g_qmsSite = ms;
+    Log("render thread: on (EndFrame ignores the GMod switch; the engine's own fallbacks stay)");
+}
+
+static void RemoveRenderThread()   // game thread
+{
+    if (!g_qmsSite) return;
+    qms::WriteSite(g_qmsSite, qms::GateSelect);
+    g_qmsSite = nullptr;
+}
+
 static void InstallTexStreamOnce()   // game thread
 {
     static bool tried;
@@ -1282,17 +1326,19 @@ static void RunTasks(lua_State* main)
         TuneScheduling();
         InstallTexStreamOnce();
         InstallMeshStageOnce();
+        InstallRenderThreadOnce();
         ConsoleBanner();
         LogThreadPool();
+        LogQms();
         static int retries = 0;
         if (!NativeSetup(main) && ++retries <= 120) g_retryAt = GetTickCount64() + 1000;
         TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms();
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1322,6 +1368,7 @@ extern "C" void PcallPre(lua_State* L)
         greeted = busy = true;
         InstallTexStreamOnce();
         InstallMeshStageOnce();
+        InstallRenderThreadOnce();
         ConsoleBanner();
         busy = false;
     }

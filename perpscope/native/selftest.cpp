@@ -417,6 +417,71 @@ static bool TestMeshStage()
     return bad == 0;
 }
 
+#include "qms.h"
+// The render thread gate reader against a stand-in module and material system laid out
+// like the game's: it must find EndFrame and AllowThreading in the object's vtable,
+// decode each gate, and read nothing from an object whose vtable lacks them.
+namespace fakeqms
+{
+static bool g_deviceReady = true;
+static bool CanDownload(void*) { return g_deviceReady; }
+}
+static bool TestQms()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: render thread gates: %s\n", what); bad++; } };
+    using namespace qms;
+    auto ms = static_cast<unsigned char*>(VirtualAlloc(nullptr, RvaShaderApi + 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto sys = static_cast<unsigned char*>(VirtualAlloc(nullptr, OffDeferred + 0x100, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!ms || !sys) { printf("  FAIL: render thread gates: no memory\n"); return false; }
+    static void* vt[256]; static void* apiVt[256]; static void* api = apiVt;
+    vt[40] = ms + RvaAllowThreading; vt[45] = ms + RvaEndFrame;
+    apiVt[0x580 / 8] = reinterpret_cast<void*>(&fakeqms::CanDownload);
+    *reinterpret_cast<void***>(sys) = vt;
+    *reinterpret_cast<int*>(sys + OffMode) = 0; *reinterpret_cast<int*>(sys + OffIdeal) = 2; *reinterpret_cast<int*>(sys + OffDeferred) = 3;
+    sys[OffAllow] = 1; sys[OffForcedSingle] = 0; sys[OffUnavailable] = 1;
+    static char var[0x80], gate[0x80];
+    *reinterpret_cast<const char**>(var + 0x18) = "mat_queue_mode"; *reinterpret_cast<int*>(var + 0x58) = -1;
+    *reinterpret_cast<const char**>(gate + 0x18) = "gmod_switch"; *reinterpret_cast<int*>(gate + 0x58) = 0;
+    *reinterpret_cast<void**>(ms + RvaQueueModeVar) = var;
+    *reinterpret_cast<void**>(ms + RvaGmodGateVar) = gate;
+    *reinterpret_cast<void**>(ms + RvaShaderApi) = &api;
+    Gates g = Read(ms, sys);
+    expect(g.ok && g.endFrameSlot == 45 && g.allowSlot == 40, "finds EndFrame and AllowThreading in the vtable");
+    expect(g.mode == 0 && g.ideal == 2 && g.deferred == 3 && g.allow && !g.forcedSingle && g.unavailable && g.deviceReady, "decodes the gates");
+    expect(g.queueName && !strcmp(g.queueName, "mat_queue_mode") && g.queueValue == -1 && g.gateName && !strcmp(g.gateName, "gmod_switch") && g.gateValue == 0, "reads both switches");
+    vt[45] = nullptr;
+    expect(!Read(ms, sys).ok, "reads nothing from an object without EndFrame");
+    VirtualFree(ms, 0, MEM_RELEASE); VirtualFree(sys, 0, MEM_RELEASE);
+
+    // the rewrite site against the installed materialsystem.dll, on a private copy of its image
+    HMODULE img = LoadLibraryExW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\materialsystem.dll",
+                                 nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
+    auto base = reinterpret_cast<unsigned char*>(reinterpret_cast<uintptr_t>(img) & ~uintptr_t(3));
+    if (!img) { expect(false, "installed materialsystem.dll maps"); }
+    else
+    {
+        auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        size_t size = nt->OptionalHeader.SizeOfImage;
+        auto copy = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        for (size_t off = 0; off < size; off += 0x1000)
+        {
+            MEMORY_BASIC_INFORMATION mi;
+            if (VirtualQuery(base + off, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & PAGE_NOACCESS)) memcpy(copy + off, base + off, 0x1000);
+        }
+        const char* why = CheckSite(copy);
+        expect(!why, why ? why : "");
+        expect(WriteSite(copy, GateNew) && !memcmp(copy + RvaGateSelect, GateNew, 7), "the select is rewritten");
+        why = CheckSite(copy);
+        expect(why && !strcmp(why, "already rewritten"), "a rewritten site is not rewritten again");
+        expect(WriteSite(copy, GateSelect) && !CheckSite(copy), "restoring gives back the original bytes");
+        VirtualFree(copy, 0, MEM_RELEASE);
+        FreeLibrary(img);
+    }
+    printf("render thread gates: %s\n", bad ? "FAILED" : "slots found, gates decoded, rewrite site matches the installed build");
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -515,6 +580,7 @@ int wmain(int argc, wchar_t** argv)
     bool lookupOk = TestLookupCache();
     bool texOk = TestTexStream();
     bool meshOk = TestMeshStage();
-    printf(same && bigOk && lookupOk && texOk && meshOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && texOk && meshOk && n > 0 ? 0 : 1;
+    bool qmsOk = TestQms();
+    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && n > 0 ? 0 : 1;
 }
