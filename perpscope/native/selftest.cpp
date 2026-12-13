@@ -292,6 +292,105 @@ static bool TestTexStream()
     return bad == 0;
 }
 
+#include "meshstage.h"
+// A stand-in for the engine's static mesh: its lock hands out a buffer it owns, laid out
+// like the game's vertex descriptor, and its unlock records what it was given.
+namespace fakemesh
+{
+struct Mesh
+{
+    void** vt;
+    unsigned char gpu[64 * 32];
+    unsigned char dummy[64];
+    int stride = 32, normalSize = 32;
+    int unlocks = 0;
+    bool pointersRestored = false;
+};
+static uint64_t Lock(void* m, int verts, int, void* desc, uint64_t)
+{
+    Mesh* me = static_cast<Mesh*>(m);
+    memset(desc, 0, 0x100);
+    using namespace meshstage;
+    *reinterpret_cast<int*>(static_cast<char*>(desc) + OffVertexSize) = me->stride;
+    for (int i = 0; i < Components; i++) PtrOf(desc, i) = me->dummy;
+    SizeOf(desc, 0) = me->stride; PtrOf(desc, 0) = me->gpu;           // position
+    SizeOf(desc, 3) = me->normalSize; PtrOf(desc, 3) = me->gpu + 12;  // normal
+    SizeOf(desc, 6) = me->stride; PtrOf(desc, 6) = me->gpu + 24;      // texture coordinate 0
+    memset(me->gpu, 0xEE, sizeof me->gpu);                             // what the driver happens to hold
+    (void)verts;
+    return 0;
+}
+static uint64_t Unlock(void* m, int, int, void* desc, uint64_t)
+{
+    Mesh* me = static_cast<Mesh*>(m);
+    me->unlocks++;
+    me->pointersRestored = meshstage::PtrOf(desc, 0) == me->gpu && meshstage::PtrOf(desc, 3) == me->gpu + 12 &&
+                           meshstage::PtrOf(desc, 1) == me->dummy;
+    return 0;
+}
+static void* g_vt[32];
+// the engine's fill: one position, normal and texture coordinate per vertex, through the descriptor
+static void Fill(void* desc, int verts)
+{
+    using namespace meshstage;
+    int stride = SizeOf(desc, 0);
+    for (int v = 0; v < verts; v++)
+    {
+        float* pos = reinterpret_cast<float*>(PtrOf(desc, 0) + v * stride);
+        pos[0] = float(v); pos[1] = float(v * 2); pos[2] = float(v * 3);
+        *reinterpret_cast<unsigned*>(PtrOf(desc, 3) + v * stride) = 0xA0000000u | v;
+        float* uv = reinterpret_cast<float*>(PtrOf(desc, 6) + v * stride);
+        uv[0] = 0.5f; uv[1] = float(v) / 64;
+    }
+}
+}
+
+static bool TestMeshStage()
+{
+    using namespace fakemesh;
+    int bad = 0;
+    auto expect = [&](bool ok, const char* what) { if (!ok) { bad++; printf("model meshes: FAILED: %s\n", what); } };
+    g_vt[meshstage::SlotLock] = reinterpret_cast<void*>(&Lock);
+    g_vt[meshstage::SlotUnlock] = reinterpret_cast<void*>(&Unlock);
+    alignas(16) unsigned char desc[0x100];
+
+    // reference: the stock fill straight into the buffer
+    Mesh stock; stock.vt = g_vt;
+    Lock(&stock, 64, 0, desc, 0); Fill(desc, 64);
+    unsigned char expected[sizeof stock.gpu]; memcpy(expected, stock.gpu, sizeof expected);
+
+    Mesh m; m.vt = g_vt;
+    meshstage::HookLock(&m, 64, 0, desc, 0);
+    expect(meshstage::PtrOf(desc, 0) != m.gpu, "the lock moves the vertex pointers out of the buffer");
+    expect(meshstage::PtrOf(desc, 1) == m.dummy, "absent components keep their pointers");
+    Fill(desc, 64);
+    expect(m.gpu[0] == 0xEE, "nothing is written to the buffer during the fill");
+    meshstage::HookUnlock(&m, 64, 0, desc, 0);
+    expect(m.unlocks == 1 && m.pointersRestored, "the unlock sees the original pointers");
+    // bytes no component covers (20..23 of each vertex) are not compared: the stage holds zero there
+    bool same = true;
+    for (int v = 0; v < 64; v++)
+        for (int b = 0; b < 32; b++)
+            if ((b < 16 || b >= 24) && m.gpu[v * 32 + b] != expected[v * 32 + b]) same = false;
+    expect(same, "the filled vertices arrive in the buffer unchanged");
+
+    // a layout that does not match is filled the stock way
+    Mesh odd; odd.vt = g_vt; odd.normalSize = 16;
+    uint64_t stockBefore = meshstage::g_stock.load();
+    meshstage::HookLock(&odd, 64, 0, desc, 0);
+    expect(meshstage::PtrOf(desc, 0) == odd.gpu && meshstage::g_stock.load() == stockBefore + 1, "an unexpected layout is left alone");
+    Fill(desc, 64);
+    meshstage::HookUnlock(&odd, 64, 0, desc, 0);
+    expect(odd.unlocks == 1 && odd.pointersRestored && *reinterpret_cast<float*>(odd.gpu + 32) == 1.0f, "and still works");
+
+    // a second staged mesh after the first reuses the stage buffer
+    Mesh again; again.vt = g_vt;
+    meshstage::HookLock(&again, 64, 0, desc, 0); Fill(desc, 64); meshstage::HookUnlock(&again, 64, 0, desc, 0);
+    expect(memcmp(again.gpu, m.gpu, sizeof m.gpu) == 0, "a later mesh is staged the same way");
+    printf("model meshes: %s\n", bad ? "FAILED" : "staged fill matches the stock fill, layout checks hold");
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -389,6 +488,7 @@ int wmain(int argc, wchar_t** argv)
     }
     bool lookupOk = TestLookupCache();
     bool texOk = TestTexStream();
-    printf(same && bigOk && lookupOk && texOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && texOk && n > 0 ? 0 : 1;
+    bool meshOk = TestMeshStage();
+    printf(same && bigOk && lookupOk && texOk && meshOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && texOk && meshOk && n > 0 ? 0 : 1;
 }

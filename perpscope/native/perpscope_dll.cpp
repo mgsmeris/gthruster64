@@ -26,6 +26,7 @@
 #include "bigalloc.h"
 #include "lookupcache.h"
 #include "texstream.h"
+#include "meshstage.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1134,71 +1135,83 @@ static const char* InstallTexStream()
     return nullptr;
 }
 
-// One-shot check of the memory the model mesh build writes vertices into. The fill
-// (studiorender 5E500, called once per vertex from 63C8E) writes through pointers the
-// mesh builder keeps at +260h (position) and +270h (texture coordinates). If that memory
-// is write-combined (a locked GPU buffer), scattered small stores are slow, and filling a
-// buffer in ordinary memory first and copying it in one go would be the fix.
-using VertexFn = uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-static VertexFn g_origVertex;
-static unsigned char* g_vertexCall;
-static int g_vertexOrigRel, g_vertexSeen;
+// Staged vertex fill (meshstage.h): the mesh lock and unlock calls of the strip-group
+// build (studiorender 63990) are rewritten from "call [rax+90h]" / "call [rax+A8h]" to a
+// direct call of our hooks, which call the same vtable slots themselves.
+struct CallPatch { size_t rva; unsigned char bytes[6]; void* hook; unsigned char* at; };
+static CallPatch g_meshPatches[] = {
+    { 0x63AC9, { 0xFF, 0x90, 0x90, 0x00, 0x00, 0x00 }, reinterpret_cast<void*>(&meshstage::HookLock), nullptr },
+    { 0x63ED2, { 0xFF, 0x90, 0xA8, 0x00, 0x00, 0x00 }, reinterpret_cast<void*>(&meshstage::HookUnlock), nullptr },
+};
+static bool g_meshStageOn;
 
-static void DescribeMemory(const char* what, void* p)
-{
-    MEMORY_BASIC_INFORMATION mi{};
-    if (!p || !VirtualQuery(p, &mi, sizeof mi)) { Log("vertex memory: %s %p unknown", what, p); return; }
-    Log("vertex memory: %s %p protect %lX (%s), type %s, region %llu KB", what, p, mi.Protect,
-        (mi.Protect & PAGE_WRITECOMBINE) ? "write-combined" : (mi.Protect & PAGE_NOCACHE) ? "uncached" : "cached",
-        mi.Type == MEM_PRIVATE ? "private" : mi.Type == MEM_MAPPED ? "mapped" : mi.Type == MEM_IMAGE ? "image" : "?",
-        static_cast<unsigned long long>(mi.RegionSize / 1024));
-}
-
-static uint64_t HookVertex(uint64_t a, uint64_t b, uint64_t c, uint64_t builder, uint64_t e, uint64_t f, uint64_t g, uint64_t h)
-{
-    if (g_vertexSeen < 3 && builder)
-    {
-        g_vertexSeen++;
-        DescribeMemory("position", *reinterpret_cast<void**>(builder + 0x260));
-        DescribeMemory("texcoord", *reinterpret_cast<void**>(builder + 0x270));
-        if (g_vertexSeen == 3 && g_vertexCall)                    // done: put the call back (we are on the thread that runs it)
-        {
-            DWORD old;
-            if (VirtualProtect(g_vertexCall, 5, PAGE_EXECUTE_READWRITE, &old))
-            {
-                memcpy(g_vertexCall + 1, &g_vertexOrigRel, 4);
-                VirtualProtect(g_vertexCall, 5, old, &old);
-                FlushInstructionCache(GetCurrentProcess(), g_vertexCall, 5);
-            }
-        }
-    }
-    return g_origVertex(a, b, c, builder, e, f, g, h);
-}
-
-static void InstallVertexProbe()
+static const char* InstallMeshStage()
 {
     auto sr = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"studiorender.dll"));
-    if (!sr || g_vertexCall) return;
-    unsigned char* call = sr + 0x63C8E;
-    int rel; memcpy(&rel, call + 1, 4);
-    static const unsigned char prologue[] = { 0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56 };
-    if (call[0] != 0xE8 || call + 5 + rel != sr + 0x5E500 || memcmp(sr + 0x5E500, prologue, sizeof prologue))
-    { Log("vertex memory: studiorender differs from the known build, no check"); return; }
-    unsigned char* stub = AllocNear(sr, 16);
-    if (!stub) return;
-    stub[0] = 0x48; stub[1] = 0xB8;
-    void* hook = reinterpret_cast<void*>(&HookVertex);
-    memcpy(stub + 2, &hook, 8);
-    stub[10] = 0xFF; stub[11] = 0xE0;
-    g_origVertex = reinterpret_cast<VertexFn>(sr + 0x5E500);
-    g_vertexOrigRel = rel;
-    DWORD old;
-    if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) return;
-    int newRel = static_cast<int>(stub - (call + 5));
-    memcpy(call + 1, &newRel, 4);
-    VirtualProtect(call, 5, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), call, 5);
-    g_vertexCall = call;
+    if (!sr) return "studiorender.dll not loaded";
+    for (CallPatch& c : g_meshPatches)
+        if (memcmp(sr + c.rva, c.bytes, 6)) return "studiorender differs from the known build (or is already patched)";
+    unsigned char* stubs = AllocNear(sr, 32);
+    if (!stubs) return "no memory near the module";
+    for (size_t i = 0; i < 2; i++)
+    {
+        unsigned char* st = stubs + 16 * i;
+        st[0] = 0x48; st[1] = 0xB8;                                   // mov rax, hook
+        memcpy(st + 2, &g_meshPatches[i].hook, 8);
+        st[10] = 0xFF; st[11] = 0xE0;                                 // jmp rax
+    }
+    for (size_t i = 0; i < 2; i++)
+    {
+        unsigned char* at = sr + g_meshPatches[i].rva;
+        unsigned char code[6] = { 0xE8, 0, 0, 0, 0, 0x90 };           // call stub; nop
+        int rel = static_cast<int>(stubs + 16 * i - (at + 5));
+        memcpy(code + 1, &rel, 4);
+        DWORD old;
+        if (!VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old)) return "could not unprotect the code";
+        memcpy(at, code, 6);
+        VirtualProtect(at, 6, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, 6);
+        g_meshPatches[i].at = at;
+    }
+    g_meshStageOn = true;
+    return nullptr;
+}
+
+static void RemoveMeshStage()
+{
+    for (CallPatch& c : g_meshPatches)
+    {
+        if (!c.at) continue;
+        DWORD old;
+        if (VirtualProtect(c.at, 6, PAGE_EXECUTE_READWRITE, &old))
+        {
+            memcpy(c.at, c.bytes, 6);
+            VirtualProtect(c.at, 6, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), c.at, 6);
+        }
+        c.at = nullptr;
+    }
+    g_meshStageOn = false;
+}
+
+static void InstallMeshStageOnce()   // game thread, between frames
+{
+    static bool tried;
+    if (tried || !OptionOn("model_staging")) return;
+    tried = true;
+    const char* why = InstallMeshStage();
+    if (why) Log("staged model vertex fill: not installed (%s)", why);
+    else Log("staged model vertex fill: on");
+}
+
+static void LogMeshStage()
+{
+    if (!g_meshStageOn) return;
+    uint64_t staged = meshstage::g_staged.exchange(0), stock = meshstage::g_stock.exchange(0);
+    uint64_t verts = meshstage::g_vertices.exchange(0), fill = meshstage::g_fillTicks.exchange(0), copy = meshstage::g_copyTicks.exchange(0);
+    if (staged || stock)
+        Log("model meshes (30 s): %llu staged (%llu vertices, fill %.1f ms, copy %.1f ms), %llu filled the stock way",
+            staged, verts, fill / g_tscMs, copy / g_tscMs, stock);
 }
 
 static void InstallTexStreamOnce()   // game thread
@@ -1254,7 +1267,7 @@ static void RunTasks(lua_State* main)
         VprofStart();
         TuneScheduling();
         InstallTexStreamOnce();
-        InstallVertexProbe();
+        InstallMeshStageOnce();
         ConsoleBanner();
         LogThreadPool();
         static int retries = 0;
@@ -1263,9 +1276,9 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage();
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1294,7 +1307,7 @@ extern "C" void PcallPre(lua_State* L)
     {
         greeted = busy = true;
         InstallTexStreamOnce();
-        InstallVertexProbe();
+        InstallMeshStageOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -1592,6 +1605,7 @@ R"(  |___/)",
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
+        { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
         { g_modelAsyncOn,         "background model reads",  "engine async loading" },
         { true,                   "power throttling opt-out", "full clock speed" },
         { true,                   "hitch report",            "perpscope-dll.log" },

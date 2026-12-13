@@ -739,3 +739,18 @@ First measurement from real play instead of the empty test spot.
 - **Next check.** A one-shot probe logs whether the vertex pointers point into
   write-combined memory (a locked GPU buffer). If so, filling ordinary memory first and
   copying it in one pass is the likely fix.
+
+## Staged model vertex fill (13 Dec 2026)
+
+- **Measured cause.** The one-shot probe showed the vertex pointers of the model mesh
+  build point into write-combined memory (protect 0x404): the engine writes each vertex
+  in small scattered stores straight into a locked graphics buffer.
+- **Change (`model_staging`).** The lock (studiorender 63AC9, mesh slot 90h) and unlock
+  (63ED2, slot A8h) calls of the strip-group build are rewritten to call our hooks. After
+  the lock, the descriptor's vertex pointers are moved into an ordinary buffer of the
+  same layout; before the unlock it is copied into the graphics buffer in one pass and
+  the pointers are put back. The descriptor layout is checked on every lock; a mesh that
+  does not match is filled the stock way. No path leaves the fill without reaching the
+  unlock (checked in the disassembly).
+- **Checked offline:** the staged fill gives the same bytes as the stock fill, pointers
+  are restored before the unlock, mismatched layouts fall back. Not yet run in game.
