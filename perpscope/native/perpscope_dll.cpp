@@ -1212,6 +1212,20 @@ static void LogMeshStage()
     if (staged || stock)
         Log("model meshes (30 s): %llu staged (%llu vertices, fill %.1f ms, copy %.1f ms), %llu filled the stock way",
             staged, verts, fill / g_tscMs, copy / g_tscMs, stock);
+    for (int r = 0; r < meshstage::RejCount; r++)
+    {
+        uint64_t n = meshstage::g_reject[r].exchange(0);
+        if (n) Log("model meshes: %llu not staged: %s", n, meshstage::RejectName[r]);
+        static bool printed[meshstage::RejCount];
+        auto& s = meshstage::g_sample[r];
+        if (printed[r] || !s.ready) continue;
+        printed[r] = true;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        char line[640]; int at = snprintf(line, sizeof line, "verts %d stride %d compression %d component %d; size/offset:", s.verts, s.stride, s.compression, s.component);
+        for (int i = 0; i < meshstage::Components && at < static_cast<int>(sizeof line) - 24; i++)
+            at += snprintf(line + at, sizeof line - at, " %d/%lld", s.sizes[i], s.offsets[i]);
+        Log("model meshes: first '%s' descriptor: %s", meshstage::RejectName[r], line);
+    }
 }
 
 static void InstallTexStreamOnce()   // game thread

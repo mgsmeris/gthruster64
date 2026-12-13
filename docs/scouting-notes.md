@@ -754,3 +754,35 @@ First measurement from real play instead of the empty test spot.
   unlock (checked in the disassembly).
 - **Checked offline:** the staged fill gives the same bytes as the stock fill, pointers
   are restored before the unlock, mismatched layouts fall back. Not yet run in game.
+
+## Staged vertex fill, first in-game runs (13 Dec 2026, rp_paralake_city_v6, listen server)
+
+- **It never staged a spawned model at first.** Run 1: 8,218 meshes staged during the map
+  load, then 0 of 1,768 spawn-time meshes. Reject counters (run 2) showed every one
+  failed "component outside vertex" on component 17 (user data): compression type 1
+  (VERTEX_COMPRESSION_ON), stride 32, user-data pointer at offset 32.
+- **Why.** With compressed vertices the tangent is packed into the normal: studiorender
+  C6E0 ends with `or [normal], tangent` (reference: `CVertexBuilder::CompressedUserData`,
+  combined UBYTE4 mode, whose own FIXME notes the read back from write-combined memory).
+  The user-data element has no bytes and points one past the vertex; it is never written
+  through. So compressed meshes paid a WC read-modify-write per vertex on top of the
+  scattered stores.
+- **Fix.** That one case (component 17, compression on, pointer exactly one stride along)
+  keeps its original pointer; everything else is staged. Self-test covers the accepted
+  case and three that must stay rejected.
+- **Measured (spawning cars and props; different models per run, so per call):**
+
+| | Stock fill (runs 1-2) | Staged (run 3, two 30 s windows) |
+|---|---|---|
+| Meshes staged | 0 of 4,389 | 3,013 of 3,013 |
+| Mesh group create+fill, per call | 0.52 / 0.57 ms | 0.20 / 0.17 ms |
+| Worst mesh group | 13.7 / 11.0 ms | 6.2 / 2.3 ms |
+| Worst model hardware build | 150 / 190 ms | 50 / 49 ms |
+
+  Fill into ordinary memory 127-140 ms per window for 2.4-2.6 million vertices; the copy
+  into the GPU buffer 4.3-4.4 ms. The user reports spawn stutter as "barely noticeable".
+  Still in the hardware build: material lookup about 185 ms per window (up to 19 ms per
+  model) and mesh creation.
+- **Takeover bug found.** When a newer module is injected, the lookup cache is not
+  reinstalled: the new instance checks the file-system vtable before the old instance
+  has put it back.

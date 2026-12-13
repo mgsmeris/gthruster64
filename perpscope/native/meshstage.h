@@ -28,7 +28,8 @@ namespace meshstage
 // pointers in the same order (position, bone weight, bone index, normal, color, specular,
 // 8 texture coordinates, tangent S, tangent T, wrinkle, user data).
 constexpr int Components = 18;
-constexpr size_t OffSizes = 0x00, OffVertexSize = 0x48, OffPointers = 0x58;
+constexpr size_t OffSizes = 0x00, OffVertexSize = 0x48, OffCompression = 0x4C, OffPointers = 0x58;
+constexpr int UserData = 17, CompressionOn = 1;     // component index; VERTEX_COMPRESSION_ON
 constexpr size_t MaxStage = 64u << 20;              // larger meshes are filled the stock way
 
 using LockFn = uint64_t(*)(void* mesh, int verts, int indices, void* desc, uint64_t extra);
@@ -36,6 +37,15 @@ using UnlockFn = uint64_t(*)(void* mesh, int verts, int indices, void* desc, uin
 constexpr size_t SlotLock = 0x90 / 8, SlotUnlock = 0xA8 / 8;
 
 inline std::atomic<uint64_t> g_staged, g_stock, g_vertices, g_fillTicks, g_copyTicks;
+
+// Why a mesh was filled the stock way (one counter per reason, per mesh, not per vertex).
+enum Reject { RejBusy, RejHeader, RejTooBig, RejSize, RejOutside, RejAlloc, RejCount };
+inline const char* const RejectName[RejCount] = { "busy", "header", "too big", "component size", "component outside vertex", "no memory" };
+inline std::atomic<uint64_t> g_reject[RejCount];
+
+// The first rejected descriptor of each reason, kept for the log (written once, read by the logger).
+struct RejectSample { std::atomic<bool> taken; bool ready; int verts, stride, compression, component; int sizes[18]; long long offsets[18]; };
+inline RejectSample g_sample[RejCount];
 
 struct Active
 {
@@ -62,31 +72,58 @@ inline unsigned char* StageBuffer(size_t bytes)
     return t_stage;
 }
 
+// Count a reject and keep the first descriptor of that kind for the log.
+inline bool Rejected(Reject why, void* desc, int verts, int component)
+{
+    g_reject[why].fetch_add(1, std::memory_order_relaxed);
+    RejectSample& s = g_sample[why];
+    if (!s.taken.exchange(true))
+    {
+        auto d = static_cast<char*>(desc);
+        unsigned char* base = PtrOf(desc, 0);
+        s.verts = verts; s.component = component;
+        s.stride = *reinterpret_cast<int*>(d + OffVertexSize);
+        s.compression = *reinterpret_cast<int*>(d + OffCompression);
+        for (int i = 0; i < Components; i++)
+        { s.sizes[i] = SizeOf(desc, i); s.offsets[i] = static_cast<long long>(PtrOf(desc, i) - base); }
+        std::atomic_thread_fence(std::memory_order_release);
+        s.ready = true;
+    }
+    return false;
+}
+
 // After the engine's lock: move the vertex pointers into the stage buffer, or leave the
 // descriptor as it is. Returns true when staged.
 inline bool Redirect(void* desc, int verts)
 {
     int stride = *reinterpret_cast<int*>(static_cast<char*>(desc) + OffVertexSize);
     unsigned char* base = PtrOf(desc, 0);
-    if (verts <= 0 || stride < 4 || stride > 512 || !base || SizeOf(desc, 0) != stride) return false;
+    if (verts <= 0 || stride < 4 || stride > 512 || !base || SizeOf(desc, 0) != stride) return Rejected(RejHeader, desc, verts, -1);
     size_t bytes = static_cast<size_t>(verts) * static_cast<size_t>(stride);
-    if (bytes > MaxStage) return false;
+    if (bytes > MaxStage) return Rejected(RejTooBig, desc, verts, -1);
+    int compression = *reinterpret_cast<int*>(static_cast<char*>(desc) + OffCompression);
+    unsigned keep = 0;                                            // components whose pointer stays as the lock left it
     for (int i = 0; i < Components; i++)
     {
         int s = SizeOf(desc, i);
-        if (s == 0) continue;                                     // absent: points at a dummy, left alone
+        if (s == 0) { keep |= 1u << i; continue; }                // absent: points at a dummy, left alone
         unsigned char* p = PtrOf(desc, i);
-        if (s != stride || p < base || p >= base + stride) return false;
+        if (s != stride) return Rejected(RejSize, desc, verts, i);
+        // Compressed vertices pack the tangent into the normal (studiorender C6E0 ends with
+        // "or [normal], tangent"); the user-data element has no bytes and points one past the
+        // vertex. It is never written through, so it keeps its original pointer.
+        if (i == UserData && compression == CompressionOn && p == base + stride) { keep |= 1u << i; continue; }
+        if (p < base || p >= base + stride) return Rejected(RejOutside, desc, verts, i);
     }
     unsigned char* stage = StageBuffer(bytes);
-    if (!stage) return false;
+    if (!stage) return Rejected(RejAlloc, desc, verts, -1);
     memset(stage, 0, bytes);
     Active& a = t_active;
     a.desc = desc; a.real = base; a.bytes = bytes;
     for (int i = 0; i < Components; i++)
     {
         a.saved[i] = PtrOf(desc, i);
-        if (SizeOf(desc, i) != 0) PtrOf(desc, i) = stage + (PtrOf(desc, i) - base);
+        if (!(keep & (1u << i))) PtrOf(desc, i) = stage + (PtrOf(desc, i) - base);
     }
     a.started = __rdtsc();
     return true;
@@ -110,7 +147,9 @@ inline uint64_t HookLock(void* mesh, int verts, int indices, void* desc, uint64_
 {
     auto lock = reinterpret_cast<LockFn>((*reinterpret_cast<void***>(mesh))[SlotLock]);
     uint64_t r = lock(mesh, verts, indices, desc, extra);
-    if (t_active.desc == nullptr && Redirect(desc, verts))
+    bool busy = t_active.desc != nullptr;
+    if (busy) Rejected(RejBusy, desc, verts, -1);
+    if (!busy && Redirect(desc, verts))
     {
         g_staged.fetch_add(1, std::memory_order_relaxed);
         g_vertices.fetch_add(static_cast<uint64_t>(verts), std::memory_order_relaxed);

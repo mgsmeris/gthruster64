@@ -303,6 +303,7 @@ struct Mesh
     unsigned char gpu[64 * 32];
     unsigned char dummy[64];
     int stride = 32, normalSize = 32;
+    int compression = 0, userOffset = -1;                              // user data: -1 absent
     int unlocks = 0;
     bool pointersRestored = false;
 };
@@ -316,6 +317,8 @@ static uint64_t Lock(void* m, int verts, int, void* desc, uint64_t)
     SizeOf(desc, 0) = me->stride; PtrOf(desc, 0) = me->gpu;           // position
     SizeOf(desc, 3) = me->normalSize; PtrOf(desc, 3) = me->gpu + 12;  // normal
     SizeOf(desc, 6) = me->stride; PtrOf(desc, 6) = me->gpu + 24;      // texture coordinate 0
+    *reinterpret_cast<int*>(static_cast<char*>(desc) + OffCompression) = me->compression;
+    if (me->userOffset >= 0) { SizeOf(desc, UserData) = me->stride; PtrOf(desc, UserData) = me->gpu + me->userOffset; }
     memset(me->gpu, 0xEE, sizeof me->gpu);                             // what the driver happens to hold
     (void)verts;
     return 0;
@@ -376,12 +379,35 @@ static bool TestMeshStage()
 
     // a layout that does not match is filled the stock way
     Mesh odd; odd.vt = g_vt; odd.normalSize = 16;
-    uint64_t stockBefore = meshstage::g_stock.load();
+    uint64_t stockBefore = meshstage::g_stock.load(), sizeRejects = meshstage::g_reject[meshstage::RejSize].load();
     meshstage::HookLock(&odd, 64, 0, desc, 0);
     expect(meshstage::PtrOf(desc, 0) == odd.gpu && meshstage::g_stock.load() == stockBefore + 1, "an unexpected layout is left alone");
+    expect(meshstage::g_reject[meshstage::RejSize].load() == sizeRejects + 1 && meshstage::g_sample[meshstage::RejSize].ready &&
+           meshstage::g_sample[meshstage::RejSize].component == 3 && meshstage::g_sample[meshstage::RejSize].sizes[3] == 16,
+           "the reject is counted under its reason and the descriptor is kept");
     Fill(desc, 64);
     meshstage::HookUnlock(&odd, 64, 0, desc, 0);
     expect(odd.unlocks == 1 && odd.pointersRestored && *reinterpret_cast<float*>(odd.gpu + 32) == 1.0f, "and still works");
+
+    // compressed vertices: the user-data element points one past the vertex and is left alone
+    Mesh packed; packed.vt = g_vt; packed.compression = 1; packed.userOffset = 32;
+    uint64_t stagedBefore = meshstage::g_staged.load();
+    meshstage::HookLock(&packed, 64, 0, desc, 0);
+    expect(meshstage::g_staged.load() == stagedBefore + 1 && meshstage::PtrOf(desc, 0) != packed.gpu &&
+           meshstage::PtrOf(desc, meshstage::UserData) == packed.gpu + 32, "compressed vertices are staged, user data keeps its pointer");
+    Fill(desc, 64);
+    meshstage::HookUnlock(&packed, 64, 0, desc, 0);
+    expect(packed.unlocks == 1 && packed.pointersRestored && *reinterpret_cast<float*>(packed.gpu + 32) == 1.0f &&
+           meshstage::PtrOf(desc, meshstage::UserData) == packed.gpu + 32, "and arrive in the buffer");
+    for (auto [comp, off] : { std::pair{ 0, 32 }, std::pair{ 1, 40 }, std::pair{ 1, 36 } })
+    {
+        Mesh bad2; bad2.vt = g_vt; bad2.compression = comp; bad2.userOffset = off;
+        uint64_t outside = meshstage::g_reject[meshstage::RejOutside].load();
+        meshstage::HookLock(&bad2, 64, 0, desc, 0);
+        expect(meshstage::PtrOf(desc, 0) == bad2.gpu && meshstage::g_reject[meshstage::RejOutside].load() == outside + 1,
+               "user data outside the vertex is only accepted for compressed vertices, one vertex along");
+        meshstage::HookUnlock(&bad2, 64, 0, desc, 0);
+    }
 
     // a second staged mesh after the first reuses the stage buffer
     Mesh again; again.vt = g_vt;
