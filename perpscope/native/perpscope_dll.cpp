@@ -30,6 +30,7 @@
 #include "qms.h"
 #include "jobpool.h"
 #include "bones.h"
+#include "jitstat.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
@@ -1342,6 +1343,45 @@ static void LogBones()
     if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback or manipulator)", t, g);
 }
 
+// JIT state (jitstat.h): sampled once a second on the game thread, reported every 30 s.
+static jitstat::State g_jitLast;
+
+static void JitSample(const unsigned char* g)   // game thread
+{
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next || !OptionOn("diag_jit")) return;
+    next = now + 1000;
+    g_jitLast = jitstat::Read(g);
+    if (g_jitLast.ok) jitstat::Sample(g_jitLast);
+}
+
+static void LogJit()   // game thread
+{
+    const jitstat::State& s = g_jitLast;
+    if (!s.ok) return;
+    int byReason[256] = {};
+    for (int i = 0; i < jitstat::g_nSeen; i++) byReason[jitstat::g_seen[i].reason & 0xFF]++;
+    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (next free %u of %u), hotloop %d; %d positions penalised, by reason:",
+                                      s.on ? "on" : "OFF", s.alive, s.freetrace, s.sizetrace, s.hotloop, jitstat::g_nSeen);
+    for (int r = 0; r < 256 && at < static_cast<int>(sizeof line) - 48; r++)
+        if (byReason[r]) at += snprintf(line + at, sizeof line - at, " [%s] %d", jitstat::Reason(r), byReason[r]);
+    Log("%s", line);
+    // the 12 positions with the highest penalty (closest to, or past, blacklisting)
+    for (int k = 0; k < 12 && jitstat::g_nSeen; k++)
+    {
+        int best = -1;
+        for (int i = 0; i < jitstat::g_nSeen; i++)
+            if (jitstat::g_seen[i].val && (best < 0 || jitstat::g_seen[i].val > jitstat::g_seen[best].val)) best = i;
+        if (best < 0) break;
+        jitstat::Seen e = jitstat::g_seen[best];
+        jitstat::g_seen[best].val = 0;
+        jitstat::Where w = jitstat::Locate(e.pc);
+        Log("jit:   penalty %5u  %-28s at %-6s %s:%d", e.val, jitstat::Reason(e.reason), jitstat::Op(w.op), w.ok ? w.chunk : "?", w.line);
+    }
+    jitstat::g_nSeen = 0;
+}
+
 static void InstallTexStreamOnce()   // game thread
 {
     static bool tried;
@@ -1407,7 +1447,7 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogJit();
     }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
@@ -1465,7 +1505,7 @@ extern "C" void PcallPre(lua_State* L)
         return;
     }
     busySince = 0;
-    if (!busy) { busy = true; HitchCheck(); TryGrowPool(); busy = false; }
+    if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSample(g); busy = false; }
     static ULONGLONG lastRelink = 0;
     ULONGLONG now = GetTickCount64();
     bool relink = g_relinkOn && now - lastRelink >= 100;

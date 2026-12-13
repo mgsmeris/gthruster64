@@ -563,6 +563,48 @@ static bool TestBones()
     return bad == 0;
 }
 
+#include "jitstat.h"
+// The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
+// compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
+// penalised position resolves to its chunk and line.
+static bool TestJitStat()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: jit monitor: %s\n", what); bad++; } };
+    lua_State* L = p_newstate();
+    p_openlibs(L);
+    static const char chunk[] =
+        "local s = 0\n"
+        "for i = 1, 100000 do s = s + i end\n"                                  // line 2: compiles
+        "local t = {a = 1, b = 2, c = 3}\n"
+        "for n = 1, 2000 do\n"                                                  // line 4
+        "  for k, v in pairs(t) do s = s + v end\n"                             // line 5: pairs is not compiled in beta3
+        "end\n"
+        "return s\n";
+    bool ran = p_loadbuffer(L, chunk, strlen(chunk), "=jittest") == 0 && p_pcall(L, 0, 1, 0) == 0;
+    expect(ran, "test chunk runs");
+    auto g = *reinterpret_cast<const unsigned char**>(reinterpret_cast<char*>(L) + 0x10);
+    jitstat::State st = jitstat::Read(g);
+    expect(st.ok && st.on, "reads the JIT state, JIT on");
+    expect(st.alive > 0, "finds compiled traces");
+    expect(st.hotloop > 0 && st.hotloop < 1000, "reads the hotloop parameter");
+    int found = 0, lineOk = 0;
+    char first[160] = "";
+    for (const auto& pnl : st.pen)
+        if (pnl.pc)
+        {
+            found++;
+            jitstat::Where w = jitstat::Locate(pnl.pc);
+            if (w.ok && !strcmp(w.chunk, "jittest") && w.line >= 4 && w.line <= 5) lineOk++;
+            if (!first[0]) snprintf(first, sizeof first, "reason %u val %u op %d at %s:%d", pnl.reason, pnl.val, w.op, w.ok ? w.chunk : "?", w.line);
+        }
+    expect(found > 0, "the uncompilable loop is penalised");
+    expect(lineOk > 0, "the penalty resolves to jittest line 4-5");
+    p_close(L);
+    printf("jit monitor: %s (%u traces, %d penalties; %s)\n", bad ? "FAILED" : "state read, penalties located", st.alive, found, first);
+    return bad == 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -664,6 +706,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
-    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && n > 0 ? 0 : 1;
+    bool jitOk = TestJitStat();
+    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && jitOk ? "PASS\n" : "FAIL\n");
+    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && jitOk && n > 0 ? 0 : 1;
 }
