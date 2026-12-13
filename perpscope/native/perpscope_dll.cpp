@@ -1008,7 +1008,9 @@ static void HitchCheck()
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     bool hitch = !first && IsHitch(ms);
-    if (!first && !hitch) g_usualMs = g_usualMs <= 0 ? ms : g_usualMs * 0.95 + ms * 0.05;
+    // Stutters count too, but capped, so the usual value follows a scene that has become
+    // slower instead of calling every frame of it a stutter.
+    if (!first) { double m = g_usualMs > 0 && ms > g_usualMs * 1.5 ? g_usualMs * 1.5 : ms; g_usualMs = g_usualMs <= 0 ? m : g_usualMs * 0.95 + m * 0.05; }
     if (hitch)
     {
         g_hitchFrames++;
@@ -1132,6 +1134,73 @@ static const char* InstallTexStream()
     return nullptr;
 }
 
+// One-shot check of the memory the model mesh build writes vertices into. The fill
+// (studiorender 5E500, called once per vertex from 63C8E) writes through pointers the
+// mesh builder keeps at +260h (position) and +270h (texture coordinates). If that memory
+// is write-combined (a locked GPU buffer), scattered small stores are slow, and filling a
+// buffer in ordinary memory first and copying it in one go would be the fix.
+using VertexFn = uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static VertexFn g_origVertex;
+static unsigned char* g_vertexCall;
+static int g_vertexOrigRel, g_vertexSeen;
+
+static void DescribeMemory(const char* what, void* p)
+{
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!p || !VirtualQuery(p, &mi, sizeof mi)) { Log("vertex memory: %s %p unknown", what, p); return; }
+    Log("vertex memory: %s %p protect %lX (%s), type %s, region %llu KB", what, p, mi.Protect,
+        (mi.Protect & PAGE_WRITECOMBINE) ? "write-combined" : (mi.Protect & PAGE_NOCACHE) ? "uncached" : "cached",
+        mi.Type == MEM_PRIVATE ? "private" : mi.Type == MEM_MAPPED ? "mapped" : mi.Type == MEM_IMAGE ? "image" : "?",
+        static_cast<unsigned long long>(mi.RegionSize / 1024));
+}
+
+static uint64_t HookVertex(uint64_t a, uint64_t b, uint64_t c, uint64_t builder, uint64_t e, uint64_t f, uint64_t g, uint64_t h)
+{
+    if (g_vertexSeen < 3 && builder)
+    {
+        g_vertexSeen++;
+        DescribeMemory("position", *reinterpret_cast<void**>(builder + 0x260));
+        DescribeMemory("texcoord", *reinterpret_cast<void**>(builder + 0x270));
+        if (g_vertexSeen == 3 && g_vertexCall)                    // done: put the call back (we are on the thread that runs it)
+        {
+            DWORD old;
+            if (VirtualProtect(g_vertexCall, 5, PAGE_EXECUTE_READWRITE, &old))
+            {
+                memcpy(g_vertexCall + 1, &g_vertexOrigRel, 4);
+                VirtualProtect(g_vertexCall, 5, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), g_vertexCall, 5);
+            }
+        }
+    }
+    return g_origVertex(a, b, c, builder, e, f, g, h);
+}
+
+static void InstallVertexProbe()
+{
+    auto sr = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"studiorender.dll"));
+    if (!sr || g_vertexCall) return;
+    unsigned char* call = sr + 0x63C8E;
+    int rel; memcpy(&rel, call + 1, 4);
+    static const unsigned char prologue[] = { 0x40, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56 };
+    if (call[0] != 0xE8 || call + 5 + rel != sr + 0x5E500 || memcmp(sr + 0x5E500, prologue, sizeof prologue))
+    { Log("vertex memory: studiorender differs from the known build, no check"); return; }
+    unsigned char* stub = AllocNear(sr, 16);
+    if (!stub) return;
+    stub[0] = 0x48; stub[1] = 0xB8;
+    void* hook = reinterpret_cast<void*>(&HookVertex);
+    memcpy(stub + 2, &hook, 8);
+    stub[10] = 0xFF; stub[11] = 0xE0;
+    g_origVertex = reinterpret_cast<VertexFn>(sr + 0x5E500);
+    g_vertexOrigRel = rel;
+    DWORD old;
+    if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    int newRel = static_cast<int>(stub - (call + 5));
+    memcpy(call + 1, &newRel, 4);
+    VirtualProtect(call, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    g_vertexCall = call;
+}
+
 static void InstallTexStreamOnce()   // game thread
 {
     static bool tried;
@@ -1185,6 +1254,7 @@ static void RunTasks(lua_State* main)
         VprofStart();
         TuneScheduling();
         InstallTexStreamOnce();
+        InstallVertexProbe();
         ConsoleBanner();
         LogThreadPool();
         static int retries = 0;
@@ -1224,6 +1294,7 @@ extern "C" void PcallPre(lua_State* L)
     {
         greeted = busy = true;
         InstallTexStreamOnce();
+        InstallVertexProbe();
         ConsoleBanner();
         busy = false;
     }

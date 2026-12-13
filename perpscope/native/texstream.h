@@ -23,7 +23,9 @@ constexpr size_t OffFlags = 0x18, OffWidth = 0x28, OffHeight = 0x2A, OffDepth = 
 constexpr unsigned FlagNoMip = 0x100, FlagNoLod = 0x200, FlagProcedural = 0x800, FlagEnvMap = 0x4000,
                    FlagRenderTarget = 0x8000, FlagDepthTarget = 0x10000;
 
-inline unsigned short g_lowLimit = 128;
+// 128 made the switch to full size plainly visible in play; at 512 only textures of 1024
+// pixels and more start reduced, and the step up is one or two mip levels.
+inline unsigned short g_lowLimit = 512;
 inline std::atomic<uint64_t> g_seen, g_limited;
 
 template <class T> T& Field(void* tex, size_t off) { return *reinterpret_cast<T*>(static_cast<unsigned char*>(tex) + off); }

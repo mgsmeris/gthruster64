@@ -70,13 +70,9 @@ static class GcSites
             ("datacache", false, 0xB485, 0x1EFB0, "load: vvd decompress"),
             ("studiorender", false, 0x636EC, 0x63100, "load: model materials"),
             ("studiorender", false, 0x6370B, 0x64940, "load: model meshes"),
-            // inside the mesh build, per strip group (studiorender 64640)
+            // inside the mesh build, per strip group (studiorender 64640). No timer may sit on
+            // the per-vertex call at 63C8E: a large model makes it hundreds of thousands of times.
             ("studiorender", false, 0x64809, 0x63990, "load: mesh group (create+fill)"),
-            ("studiorender", false, 0x6481F, 0x640C0, "load: mesh strips"),
-            ("studiorender", false, 0x6483A, 0x64280, "load: mesh morph"),
-            ("studiorender", false, 0x63C8E, 0x5E500, "load: mesh group part 5E500"),
-            ("studiorender", false, 0x63CD6, 0x5EA10, "load: mesh group part 5EA10"),
-            ("studiorender", false, 0x63F39, 0x6CFC0, "load: mesh group part 6CFC0"),
             ("materialsystem", true, 0xB0C90, 0x1E590, "material lock (render-thread wait)"),
             ("materialsystem", false, 0x3F3FB, 0x3C730, "load: texture convert"),
             ("materialsystem", false, 0x3FF45, 0x3B950, "load: texture create"),

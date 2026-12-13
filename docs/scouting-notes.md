@@ -724,3 +724,18 @@ First measurement from real play instead of the empty test spot.
 - **Capture flaw found.** With every frame at 20 ms the fixed 10 ms threshold logged
   ordinary frames and used up the 25 detailed reports per window, so the spawn frames
   themselves were not broken down. The threshold is now 2.5 times the usual frame.
+
+## Second spawn session (13 Dec 2026)
+
+- **Mesh build is CPU work, not waiting.** The material lock (where the game thread would
+  wait for the render thread) took 0.3 ms in total over 2,563 calls. The hardware build
+  spent 940 ms of 1,148 ms in the strip-group create+fill (studiorender 63990), and
+  696 ms of that in the per-vertex function 5E500 (1.89 million calls across 8 models,
+  about 236,000 vertices each). Strips and morph data cost nothing.
+- **The timer made it worse.** A timer on a call made per vertex adds its own cost to
+  every vertex; removed. Lesson: never time a call that runs per element.
+- **Texture pop-in.** Starting textures at 128 pixels was plainly visible in play. The
+  start size is now 512, so only textures of 1024 pixels and more start reduced.
+- **Next check.** A one-shot probe logs whether the vertex pointers point into
+  write-combined memory (a locked GPU buffer). If so, filling ordinary memory first and
+  copying it in one pass is the likely fix.

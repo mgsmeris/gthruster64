@@ -246,7 +246,7 @@ static bool TestTexStream()
 
     Tex* big = Make(1024, 1024, 0), * tiny = Make(64, 64, 0), * nomip = Make(1024, 1024, texstream::FlagNoMip), * cube = Make(512, 512, texstream::FlagEnvMap);
     for (Tex* t : { big, tiny, nomip, cube }) Download(t, nullptr, 0);
-    expect(limit(big) == 128 && Refs(big) == 2, "a large plain texture starts small and is referenced");
+    expect(limit(big) == texstream::g_lowLimit && Refs(big) == 2, "a large plain texture starts small and is referenced");
     expect(limit(tiny) == 0 && limit(nomip) == 0 && limit(cube) == 0, "small, mip-less and cube textures are left alone");
     expect(Refs(tiny) == 1 && Refs(nomip) == 1, "untouched textures get no reference");
 
@@ -259,7 +259,7 @@ static bool TestTexStream()
 
     // a reload by the engine (limit already lifted) must not make it small again while drawn... it may be limited anew:
     Download(big, nullptr, 0);
-    expect(limit(big) == 128 && Refs(big) == 2, "an engine reload starts small again with one reference");
+    expect(limit(big) == texstream::g_lowLimit && Refs(big) == 2, "an engine reload starts small again with one reference");
     texstream::HookBind(big, 0, 0, 0);
     expect(texstream::Promote(1000, Now) == 1 && Refs(big) == 1 && limit(big) == 0, "and is brought back when drawn");
 
@@ -268,7 +268,7 @@ static bool TestTexStream()
     Download(idle, nullptr, 0);
     Refs(idle)--;                                                               // its material went away
     texstream::Sweep();
-    expect(Refs(idle) == 0 && limit(idle) == 128, "a texture nothing uses gives its reference back");
+    expect(Refs(idle) == 0 && limit(idle) == texstream::g_lowLimit, "a texture nothing uses gives its reference back");
     Refs(idle)++;                                                               // used again by a new material, still small
     texstream::HookBind(idle, 0, 0, 0);
     expect(Refs(idle) == 2, "drawing an untracked small texture takes a reference at once");
@@ -276,7 +276,7 @@ static bool TestTexStream()
 
     // budget: many wanted, a budget that is spent after one
     Tex* many[40];
-    for (Tex*& t : many) { t = Make(512, 512, 0); Download(t, nullptr, 0); texstream::HookBind(t, 0, 0, 0); }
+    for (Tex*& t : many) { t = Make(1024, 1024, 0); Download(t, nullptr, 0); texstream::HookBind(t, 0, 0, 0); }
     int first = texstream::Promote(1, Now), total = first;
     for (int i = 0; i < 100 && texstream::g_wanted > 0; i++) total += texstream::Promote(1, Now);
     expect(first >= 1 && first < 40 && total == 40, "the per-frame budget spreads reloads over frames");
