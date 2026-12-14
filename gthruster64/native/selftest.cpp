@@ -677,7 +677,37 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
     expect(Cut(hooked) == want && calls > calls0 && runs > runs0, line);
     p_register = reinterpret_cast<int (*)(lua_State*)>(GetProcAddress(mod, "GThruster64Register"));
     std::string rel = Run(RelinkScript, true);
-    expect(Cut(rel) == wantRel, "native setup on the new VM (relink stays off): " + rel);
+    expect(Cut(rel) == wantRel, "native setup on the new VM (relink inside the VM): " + rel);
+
+    // Step 5: the module's GC report from inside the VM. 300000 Vector-like userdata, half
+    // kept; the VM moves them off the finalizer walk and times its own GC phases.
+    auto gcTest = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "GThruster64SelfTest"));
+    auto gcReport = reinterpret_cast<void (*)()>(GetProcAddress(mod, "GThruster64SelfTestReport"));
+    lua_State* L = p_newstate();
+    p_openlibs(L);
+    p_pushcclosure(L, MkUd, 0); p_setfield(L, -10002, "mkud");
+    p_pushcclosure(L, MkMeta, 0); p_setfield(L, -10002, "mkmeta");
+    int sites = gcTest(L, 0);
+    const char* gcScript = "local mt = mkmeta('Vector') local keep = {}"
+                           " for i = 1, 300000 do local u = mkud(mt) if i % 2 == 0 then keep[#keep + 1] = u end end"
+                           " collectgarbage() collectgarbage() return tostring(#keep)";
+    std::string kept = p_loadbuffer(L, gcScript, strlen(gcScript), "=gcreport") || p_pcall(L, 0, 1, 0) ? "error" : p_tolstring(L, -1, nullptr);
+    gcReport();
+    gcTest(L, 1);
+    p_close(L);
+    log.clear();
+    {
+        FILE* f = nullptr;
+        char buf[512];
+        if (!_wfopen_s(&f, (dir + L"/gthruster64-dll.log").c_str(), L"r") && f) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
+    }
+    auto lineOf = [&](const char* what) { size_t at = log.find(what); return at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at); };
+    expect(sites == 8 && log.find("GC timing: inside the new VM (8 phases)") != std::string::npos,
+           "GC phases timed inside the VM (" + std::to_string(sites) + " sites, none patched in lua_shared)");
+    std::string sep = lineOf("atomic.separate udata"), relink = lineOf("relink (in the VM): ");
+    expect(!sep.empty(), "finalizer walk timed: " + (sep.empty() ? std::string("no line") : sep));
+    unsigned long long moved = relink.empty() ? 0 : strtoull(relink.c_str() + strlen("relink (in the VM): "), nullptr, 10);
+    expect(kept == "150000" && moved >= 300000, "userdata moved off the walk, reported by the module: " + (relink.empty() ? std::string("no line") : relink));
     return bad ? 1 : 0;
 }
 

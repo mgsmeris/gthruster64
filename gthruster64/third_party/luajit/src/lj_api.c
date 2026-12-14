@@ -1043,6 +1043,9 @@ LUA_API int lua_setmetatable(lua_State *L, int idx)
     setgcref(udataV(o)->metatable, obj2gco(mt));
     if (mt)
       lj_gc_objbarrier(L, udataV(o), mt);
+#if LUAJIT_GMOD
+    gmod_udata_setmt(L, udataV(o));  /* gthruster64: off the finalizer walk. */
+#endif
   } else {
     /* Flush cache, since traces specialize to basemt. But not during __gc. */
     if (lj_trace_flushall(L))

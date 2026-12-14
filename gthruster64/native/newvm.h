@@ -1,0 +1,44 @@
+// What gthruster64_dll.cpp reads from the new VM through newvm.cpp (docs/luajit-swap.md,
+// step 5). Plain types, so the module needs none of LuaJIT's headers; newvm.cpp copies
+// them from lj_gmodapi.h. Every function here runs on the game thread only.
+#pragma once
+#include <cstdint>
+
+struct lua_State;
+
+struct NvGc
+{
+    uint64_t total;                 // bytes allocated
+    uint32_t strnum;                // interned strings
+    int pause, stepmul;
+    uint64_t udmoved, udback;       // userdata moved off the finalizer walk, and back
+    uint64_t weak, weakslots;       // weak tables on the GC's list (valid after atomic)
+    uint64_t weakbig[3];
+};
+
+struct NvJit
+{
+    bool on;
+    uint32_t alive;                 // live traces
+    int hotloop, maxtrace, maxmcode;
+    uint32_t flushes;               // full trace flushes that dropped traces
+};
+
+struct NvAbort
+{
+    const void* pc;                 // bytecode position
+    const char* chunk;              // valid during the call only
+    int line, op, reason;
+    int val;                        // new penalty; 0 = blacklisted
+};
+
+// GC phases reported to the timer, in the order the atomic phase runs them.
+enum { NvAtomic, NvRemark, NvRoots, NvGrayAgain, NvSeparate, NvMmudata, NvClearWeak, NvStrResize, NvPhases };
+
+extern "C" void NewVmGcTimer(void (*fn)(lua_State* L, int phase, uint64_t ticks));
+extern "C" void NewVmJitAbort(void (*fn)(const NvAbort* a));
+extern "C" void NewVmUdMove(bool on);
+extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak);   // weak: walk the weak-table list too
+extern "C" void NewVmJitState(lua_State* L, NvJit* s);
+extern "C" void NewVmUdataWalk(lua_State* L, void (*fn)(void* ctx, const void* mt), void* ctx);
+extern "C" bool NewVmMtHasGc(lua_State* L, const void* mt);

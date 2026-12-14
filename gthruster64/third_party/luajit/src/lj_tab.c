@@ -13,6 +13,7 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_tab.h"
+#include "lj_gmod.h"
 
 /* -- Object hashing ------------------------------------------------------ */
 
@@ -435,7 +436,14 @@ cTValue *lj_tab_get(lua_State *L, GCtab *t, cTValue *key)
 /* Insert new key. Use Brent's variation to optimize the chain length. */
 TValue *lj_tab_newkey(lua_State *L, GCtab *t, cTValue *key)
 {
-  Node *n = hashkey(t, key);
+  Node *n;
+#if LUAJIT_GMOD
+  /* gthruster64: a watched metatable gets a __gc key (lj_gmod.h). */
+  if (LJ_UNLIKELY(t->marked & GMOD_GC_WATCHMT) && tvisstr(key) &&
+      strV(key) == mmname_str(G(L), MM_gc))
+    G(L)->gmod_udrecheck = 1;
+#endif
+  n = hashkey(t, key);
   if (!tvisnil(&n->val) || t->hmask == 0) {
     Node *nodebase = noderef(t->node);
     Node *collide, *freenode = getfreetop(t, nodebase);

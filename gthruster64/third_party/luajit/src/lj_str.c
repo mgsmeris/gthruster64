@@ -12,6 +12,7 @@
 #include "lj_str.h"
 #include "lj_char.h"
 #include "lj_prng.h"
+#include "lj_gmod.h"
 
 /* -- String helpers ------------------------------------------------------ */
 
@@ -306,7 +307,15 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   /* NOBARRIER: The string table is a GC root. */
   setgcrefp(g->str.tab[hash], ((uintptr_t)s | (u & 1)));
   if (g->str.num++ > g->str.mask)  /* Allow a 100% load factor. */
+#if LUAJIT_GMOD
+  {
+    GMOD_TSTART(tr);
     lj_str_resize(L, (g->str.mask<<1)+1);  /* Grow string table. */
+    GMOD_TLAP(tr, GMOD_GCT_STRRESIZE)
+  }
+#else
+    lj_str_resize(L, (g->str.mask<<1)+1);  /* Grow string table. */
+#endif
   return s;  /* Return newly interned string. */
 }
 

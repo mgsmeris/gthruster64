@@ -31,6 +31,9 @@
 #include "lj_vmevent.h"
 #include "lj_target.h"
 #include "lj_prng.h"
+#if LUAJIT_GMOD
+#include "lj_gmod.h"
+#endif
 
 /* -- Error handling ------------------------------------------------------ */
 
@@ -279,6 +282,11 @@ int lj_trace_flushall(lua_State *L)
   ptrdiff_t i;
   if ((J2G(J)->hookmask & HOOK_GC))
     return 1;
+#if LUAJIT_GMOD
+  /* gthruster64: count flushes that dropped traces (JIT monitor). */
+  for (i = (ptrdiff_t)J->sizetrace-1; i > 0; i--)
+    if (traceref(J, i)) { J2G(J)->gmod_jitflushes++; break; }
+#endif
   for (i = (ptrdiff_t)J->sizetrace-1; i > 0; i--) {
     GCtrace *T = traceref(J, i);
     if (T) {
@@ -394,6 +402,25 @@ static void blacklist_pc(GCproto *pt, BCIns *pc)
 }
 
 /* Penalize a bytecode instruction. */
+#if LUAJIT_GMOD
+/* gthruster64: the JIT monitor (lj_gmod.h). */
+static void gmod_report_abort(jit_State *J, GCproto *pt, BCIns *pc,
+			      TraceError e, uint32_t val)
+{
+  GmodJitAbortFn fn = gmod_jitabort;
+  GmodJitAbort a;
+  if (!fn) return;
+  a.g = J2G(J);
+  a.pc = pc;
+  a.chunk = strdata(proto_chunkname(pt));
+  a.line = (int)lj_debug_line(pt, proto_bcpos(pt, pc));
+  a.op = (int)bc_op(*pc);
+  a.reason = (int)e;
+  a.val = (int)val;
+  fn(&a);
+}
+#endif
+
 static void penalty_pc(jit_State *J, GCproto *pt, BCIns *pc, TraceError e)
 {
   uint32_t i, val = PENALTY_MIN;
@@ -403,6 +430,9 @@ static void penalty_pc(jit_State *J, GCproto *pt, BCIns *pc, TraceError e)
       val = ((uint32_t)J->penalty[i].val << 1) +
 	    (lj_prng_u64(&J2G(J)->prng) & ((1u<<PENALTY_RNDBITS)-1));
       if (val > PENALTY_MAX) {
+#if LUAJIT_GMOD
+	if (gmod_jitabort) gmod_report_abort(J, pt, pc, e, 0);
+#endif
 	blacklist_pc(pt, pc);  /* Blacklist it, if that didn't help. */
 	return;
       }
@@ -416,6 +446,9 @@ setpenalty:
   J->penalty[i].val = (uint16_t)val;
   J->penalty[i].reason = e;
   hotcount_set(J2GG(J), pc+1, val);
+#if LUAJIT_GMOD
+  if (gmod_jitabort) gmod_report_abort(J, pt, pc, e, val);
+#endif
 }
 
 /* -- Trace compiler state machine ---------------------------------------- */

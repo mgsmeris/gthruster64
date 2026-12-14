@@ -78,6 +78,7 @@ extern "C" bool NewVmElsewhere(HMODULE lua);
 extern "C" void NewVmPcallHook(bool on);
 extern "C" int NewVmHookFlags(lua_State* L);
 extern "C" const char* NewVmVersion();
+#include "newvm.h"
 static bool g_newVm;
 static std::atomic<lua_State*> g_L{nullptr};      // current client state
 static std::atomic<void*> g_iface{nullptr};
@@ -260,8 +261,19 @@ static void RelinkPass(char* g)
     if (t > g_relinkMaxTicks) g_relinkMaxTicks = t;
 }
 
-static void LogRelinkSummary()
+static void LogRelinkSummary(lua_State* L)
 {
+    if (g_newVm)   // game thread: the VM moves userdata in lua_setmetatable (lj_gmod.c)
+    {
+        if (!L) return;
+        NvGc st;
+        NewVmGcState(L, &st, false);
+        static uint64_t lastMoved, lastBack;
+        Log("relink (in the VM): %llu userdata moved off the finalizer walk (%llu total), %llu moved back after a __gc appeared",
+            st.udmoved - lastMoved, st.udmoved, st.udback - lastBack);
+        lastMoved = st.udmoved; lastBack = st.udback;
+        return;
+    }
     if (!g_relinkPasses) return;
     double tsc = g_tscMs ? g_tscMs : 1e6;
     Log("relink: %llu passes, %llu userdata moved (%llu total), %.1f ms total, max %.2f ms",
@@ -270,34 +282,48 @@ static void LogRelinkSummary()
 }
 
 // Userdata list by metatable: shows which types fill atomic's walk.
-static void LogUdataHistogram(char* g)
+struct HistE { const void* mt; uint64_t n; };
+static HistE g_hist[256];
+static int g_histN;
+static uint64_t g_histTotal, g_histOther;
+static void HistAdd(void*, const void* mt)
 {
-    struct E { const void* mt; uint64_t n; };
-    static E e[256];
-    int ne = 0; uint64_t total = 0, other = 0;
-    auto mainth = *reinterpret_cast<char**>(g + 0xC8);
-    for (auto o = mainth ? *reinterpret_cast<char**>(mainth) : nullptr; o && total < 20000000; o = *reinterpret_cast<char**>(o))
-    {
-        total++;
-        const void* mt = static_cast<uint8_t>(o[9]) == 12 ? *reinterpret_cast<void**>(o + 32) : reinterpret_cast<void*>(1);
-        int i = 0;
-        while (i < ne && e[i].mt != mt) i++;
-        if (i < ne) e[i].n++;
-        else if (ne < 256) e[ne++] = { mt, 1 };
-        else other++;
-    }
-    Log("userdata list after atomic: %llu objects, %d metatables", total, ne);
-    for (int k = 0; k < 10 && k < ne; k++)
+    g_histTotal++;
+    int i = 0;
+    while (i < g_histN && g_hist[i].mt != mt) i++;
+    if (i < g_histN) g_hist[i].n++;
+    else if (g_histN < 256) g_hist[g_histN++] = { mt, 1 };
+    else g_histOther++;
+}
+static void HistPrint(bool (*noGc)(const void* mt))
+{
+    Log("userdata list after atomic: %llu objects, %d metatables", g_histTotal, g_histN);
+    for (int k = 0; k < 10 && k < g_histN; k++)
     {
         int best = k;
-        for (int i = k + 1; i < ne; i++) if (e[i].n > e[best].n) best = i;
-        std::swap(e[k], e[best]);
-        const char* name = TypeName(e[k].mt);
-        auto mt = static_cast<const char*>(e[k].mt);
-        Log("  %8llu  %-16s mt %p%s", e[k].n, name ? name : "?", mt,
-            mt && mt != reinterpret_cast<const char*>(1) && (mt[0x0A] & 0x04) ? "  (no __gc)" : "");
+        for (int i = k + 1; i < g_histN; i++) if (g_hist[i].n > g_hist[best].n) best = i;
+        std::swap(g_hist[k], g_hist[best]);
+        const char* name = TypeName(g_hist[k].mt);
+        auto mt = g_hist[k].mt;
+        Log("  %8llu  %-16s mt %p%s", g_hist[k].n, name ? name : "?", mt, noGc(mt) ? "  (no __gc)" : "");
     }
-    if (other) Log("  %8llu  (more metatables)", other);
+    if (g_histOther) Log("  %8llu  (more metatables)", g_histOther);
+    g_histN = 0; g_histTotal = g_histOther = 0;
+}
+static void LogUdataHistogram(char* g)
+{
+    auto mainth = *reinterpret_cast<char**>(g + 0xC8);
+    for (auto o = mainth ? *reinterpret_cast<char**>(mainth) : nullptr; o && g_histTotal < 20000000; o = *reinterpret_cast<char**>(o))
+        HistAdd(nullptr, static_cast<uint8_t>(o[9]) == 12 ? *reinterpret_cast<void**>(o + 32) : reinterpret_cast<void*>(1));
+    HistPrint([](const void* mt) { auto t = static_cast<const char*>(mt); return t && t != reinterpret_cast<const char*>(1) && (t[0x0A] & 0x04) != 0; });
+}
+// The same under the new VM, from the VM's own walk (game thread, inside its GC).
+static lua_State* g_histL;
+static void LogUdataHistogramVm(lua_State* L)
+{
+    NewVmUdataWalk(L, HistAdd, nullptr);
+    g_histL = L;
+    HistPrint([](const void* mt) { return mt && !NewVmMtHasGc(g_histL, mt); });
 }
 
 // After each atomic phase: the collector's weak-table list (g->gc.weak, linked through
@@ -325,11 +351,28 @@ static void LogWeakTables(char* g, double atomicMs, double subMs)
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("atomic %.1f ms: weak list walk faulted", atomicMs); }
 }
 
+// The same under the new VM: called from the end of its atomic phase.
+static void LogWeakTablesVm(lua_State* L, double atomicMs, double subMs)
+{
+    NvGc st;
+    NewVmGcState(L, &st, true);
+    if (g_histLeft > 0) { g_histLeft--; LogUdataHistogramVm(L); }
+    Log("atomic %.1f ms (%.1f ms outside timed sub-steps): %llu weak tables, %llu slots, largest %llu / %llu / %llu",
+        atomicMs, atomicMs - subMs, st.weak, st.weakslots, st.weakbig[0], st.weakbig[1], st.weakbig[2]);
+}
+
+static lua_State* g_timerL;   // the state whose GC phase is being reported (new VM)
+
 extern "C" void GcRecordTsc(uint64_t i, uint64_t t)
 {
     if (i >= MaxSites) return;
     auto& s = g_sites[i];
     if (strncmp(s.label, "atomic.", 7) == 0) g_subTicksThisAtomic += t;
+    else if (strcmp(s.label, "atomic") == 0 && g_newVm)
+    {
+        if (g_timerL && t / g_tscMs >= 2.0) LogWeakTablesVm(g_timerL, t / g_tscMs, g_subTicksThisAtomic / g_tscMs);
+        g_subTicksThisAtomic = 0;
+    }
     else if (strcmp(s.label, "atomic") == 0)
     {
         auto L = reinterpret_cast<char*>(g_L.load());
@@ -343,10 +386,19 @@ extern "C" void GcRecordTsc(uint64_t i, uint64_t t)
     double ms = t / g_tscMs;
     if (ms >= GcEventMs)
     {
-        auto L = reinterpret_cast<char*>(g_L.load());
-        auto g = L ? *reinterpret_cast<char**>(L + 0x10) : nullptr;   // G(L)
-        UINT64 heap = g ? *reinterpret_cast<UINT64*>(g + 0x20) : 0;   // gc.total
-        UINT32 strs = g ? *reinterpret_cast<UINT32*>(g + 0x0C) : 0;   // strnum
+        UINT64 heap = 0; UINT32 strs = 0;
+        if (g_newVm)
+        {
+            NvGc st{};
+            if (g_timerL) { NewVmGcState(g_timerL, &st, false); heap = st.total; strs = st.strnum; }
+        }
+        else
+        {
+            auto L = reinterpret_cast<char*>(g_L.load());
+            auto g = L ? *reinterpret_cast<char**>(L + 0x10) : nullptr;   // G(L)
+            heap = g ? *reinterpret_cast<UINT64*>(g + 0x20) : 0;   // gc.total
+            strs = g ? *reinterpret_cast<UINT32*>(g + 0x0C) : 0;   // strnum
+        }
         TraceLoggingWrite(g_tl, "GcPhase", TraceLoggingOpcode(13),
             TraceLoggingFloat32(static_cast<float>(ms), "ms"),
             TraceLoggingUInt64(heap, "heap"),
@@ -375,12 +427,31 @@ static unsigned char* AllocNear(unsigned char* base, size_t size)
     return nullptr;
 }
 
+// New VM: its GC phases arrive here (game thread, inside the GC) and count as sites.
+static int g_vmSite0 = -1;   // first of the phase sites
+static void OnVmGcPhase(lua_State* L, int phase, uint64_t ticks)
+{
+    g_timerL = L;
+    GcRecordTsc(g_vmSite0 + phase, ticks);
+    g_timerL = nullptr;
+}
+
 // Runs on the game thread (inside our Lua hook), so no GC code is executing while the
 // call instructions change.
 static void PatchGcSites()
 {
     if (g_gcPatched) return;
-    if (g_newVm) { static bool said; if (!said) { said = true; Log("GC timing: off under the new VM (its sites are in the stock VM)"); } return; }
+    if (g_newVm && g_vmSite0 < 0 && g_nSites + NvPhases <= MaxSites)
+    {
+        // the new VM times its own phases (lj_gc.c): no call sites in lua_shared to patch
+        if (g_tscMs == 0) g_tscMs = CalibrateTsc();
+        static const char* const labels[NvPhases] = { "atomic", "atomic.remark", "atomic.roots", "atomic.grayagain",
+            "atomic.separate udata", "atomic.mark finalizers", "atomic.clear weak", "string table resize" };
+        g_vmSite0 = g_nSites;
+        for (auto l : labels) strncpy_s(g_sites[g_nSites++].label, l, _TRUNCATE);
+        NewVmGcTimer(OnVmGcPhase);
+        Log("GC timing: inside the new VM (%d phases)", NvPhases);
+    }
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster64-gc-sites.txt", g_dir);
     FILE* f = nullptr;
@@ -424,6 +495,7 @@ static void PatchGcSites()
         // times every call through that slot (e.g. all traces through IEngineTrace)
         bool obj = strncmp(rest, "obj:", 4) == 0;
         if (obj) { rest += 4; slot = true; }
+        if (g_newVm && !strcmp(modName, "lua_shared")) continue;   // the stock VM's code, not running
         unsigned site = 0, target = 0; char label[64] = {};
         if (sscanf_s(rest, "%x %x %63[^\r\n]", &site, &target, label, static_cast<unsigned>(sizeof label)) < 3) continue;
         Mod* mod = modFor(modName);
@@ -507,16 +579,27 @@ static void UnpatchGcSites()
         }
         g_sites[i].at = nullptr;
     }
+    if (g_vmSite0 >= 0) { NewVmGcTimer(nullptr); g_vmSite0 = -1; }
     Log("GC timing: %d call sites restored", g_nSites);
 }
 static std::atomic<bool> g_unpatched{false};
 
-static void LogGcSummary()
+// Every 30 s. Under the new VM only from the game thread (reads the VM through its API).
+// state: the Lua state to report on (default: the client state).
+static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
 {
-    LogRelinkSummary();
+    if (g_newVm != gameThread) return;
+    if (!state) state = g_L.load();
+    LogRelinkSummary(state);
     if (!g_nSites || g_tscMs == 0) return;
-    auto L = reinterpret_cast<char*>(g_L.load());
-    auto g = L ? *reinterpret_cast<char**>(L + 0x10) : nullptr;
+    auto L = reinterpret_cast<char*>(state);
+    auto g = L && !g_newVm ? *reinterpret_cast<char**>(L + 0x10) : nullptr;
+    if (L && g_newVm)
+    {
+        NvGc st;
+        NewVmGcState(reinterpret_cast<lua_State*>(L), &st, false);
+        Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d", st.total / 1048576.0, st.strnum, st.pause, st.stepmul);
+    }
     if (g)
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d",
             *reinterpret_cast<UINT64*>(g + 0x20) / 1048576.0, *reinterpret_cast<UINT32*>(g + 0x0C),
@@ -532,16 +615,19 @@ static void LogGcSummary()
     }
 }
 
+static lua_State* g_testL;
 // Test hook for native\selftest.cpp: patch the GC sites for a Lua state the caller owns,
 // on the calling thread, outside the game.
 extern "C" __declspec(dllexport) int GThruster64SelfTest(lua_State* L, int unpatch)
 {
-    if (unpatch) { UnpatchGcSites(); g_gcPatched = false; g_nSites = 0; return 0; }
+    if (unpatch) { UnpatchGcSites(); g_gcPatched = false; g_nSites = 0; g_testL = nullptr; return 0; }
+    g_newVm = NewVmOn();   // the test may come before Main has looked
     g_L = L;
+    g_testL = L;   // Main may reset g_L (it finds no client state outside the game)
     PatchGcSites();
     return g_nSites;
 }
-extern "C" __declspec(dllexport) void GThruster64SelfTestReport() { LogGcSummary(); }
+extern "C" __declspec(dllexport) void GThruster64SelfTestReport() { LogGcSummary(g_newVm, g_testL); }
 
 // ---- game-thread work -------------------------------------------------------------
 
@@ -601,7 +687,12 @@ static void RegisterType(const char* name, const void* mt, bool relink)
 
 static void SetRelink(bool on)
 {
-    if (g_newVm) on = false;   // walks the stock VM's GC lists by offset
+    if (g_newVm)   // the VM does it itself, for every type without a __gc
+    {
+        g_histLeft = 1;
+        Log("relink: inside the new VM (lua_setmetatable)");
+        return;
+    }
     g_relinkOn = on;
     RelinkReset();
     g_histLeft = 1;
@@ -717,7 +808,7 @@ static bool NativeSetup(lua_State* L)
     SetRelink(true);
     int oldPause = p_lua_gc(L, 6, 200);   // LUA_GCSETPAUSE: next cycle when the heap doubles
     bool jit = g_jitRaised = SetJitLimits(L);
-    Log("native setup: %d types, relink %s, gc pause %d -> 200, jit limits %s", g_nTypes, g_relinkOn ? "on" : "off (new VM)", oldPause,
+    Log("native setup: %d types, relink %s, gc pause %d -> 200, jit limits %s", g_nTypes, g_newVm ? "in the VM" : g_relinkOn ? "on" : "off", oldPause,
         jit ? "raised" : "unchanged");
     return true;
 }
@@ -749,7 +840,7 @@ extern "C" __declspec(dllexport) int GThruster64Register(lua_State* L)
     p_pushcclosure(L, LuaGcPass, 0);      p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_gc_pass");
     return 1;
 }
-extern "C" __declspec(dllexport) unsigned long long GThruster64Relinked() { LogRelinkSummary(); return g_relinked; }
+extern "C" __declspec(dllexport) unsigned long long GThruster64Relinked() { LogRelinkSummary(g_L.load()); return g_relinked; }
 
 // Scheduling (gThruster64): Windows may run the game at reduced clocks under power
 // throttling (EcoQoS); opt the process out. The game thread stays at normal priority:
@@ -1408,8 +1499,81 @@ static void JitSample(const unsigned char* g)   // game thread
     if (g_jitLast.alive > g_jitPeak) g_jitPeak = g_jitLast.alive;
 }
 
+// The same under the new VM: aborts arrive from the JIT itself (lj_trace.c penalty_pc) with
+// chunk and line, and the counts come from jit_State through the VM's API.
+struct VmSeen { const void* pc; int reason, val, op, line; bool black; char chunk[96]; };
+constexpr int MaxVmSeen = 1024;
+static VmSeen g_vmSeen[MaxVmSeen];
+static int g_nVmSeen;
+static NvJit g_vmJit;
+static uint32_t g_vmJitPeak, g_vmJitFlushes0;
+static bool g_vmJitOk;
+
+static void OnVmAbort(const NvAbort* a)   // game thread, inside the JIT
+{
+    int i = 0;
+    while (i < g_nVmSeen && !(g_vmSeen[i].pc == a->pc && g_vmSeen[i].reason == a->reason)) i++;
+    if (i == g_nVmSeen)
+    {
+        if (i == MaxVmSeen) return;
+        g_nVmSeen++;
+        VmSeen& e = g_vmSeen[i];
+        e = { a->pc, a->reason, 0, a->op, a->line, false, {} };
+        const char* c = a->chunk ? a->chunk : "?";
+        if (*c == '=' || *c == '@') c++;
+        size_t len = strlen(c);
+        if (len > sizeof e.chunk - 1) c += len - (sizeof e.chunk - 1);   // keep the tail (file name)
+        strncpy_s(e.chunk, c, _TRUNCATE);
+    }
+    VmSeen& e = g_vmSeen[i];
+    if (!a->val) e.black = true;
+    else if (a->val > e.val) e.val = a->val;
+}
+
+static void JitSampleVm(lua_State* L)   // game thread
+{
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next || !OptionOn("diag_jit")) return;
+    next = now + 1000;
+    if (!g_vmJitOk) NewVmJitAbort(OnVmAbort);
+    NewVmJitState(L, &g_vmJit);
+    if (!g_vmJitOk) { g_vmJitOk = true; g_vmJitFlushes0 = g_vmJit.flushes; }
+    if (g_vmJit.alive > g_vmJitPeak) g_vmJitPeak = g_vmJit.alive;
+}
+
+static void LogJitVm()   // game thread
+{
+    if (!g_vmJitOk) return;
+    const NvJit& s = g_vmJit;
+    int byReason[256] = {}, black = 0;
+    for (int i = 0; i < g_nVmSeen; i++) { byReason[g_vmSeen[i].reason & 0xFF]++; black += g_vmSeen[i].black; }
+    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (peak %u, limit maxtrace %d, maxmcode %d KB), %u full flushes in 30 s, hotloop %d; %d positions penalised (%d blacklisted), by reason:",
+                                      s.on ? "on" : "OFF", s.alive, g_vmJitPeak, s.maxtrace, s.maxmcode, s.flushes - g_vmJitFlushes0, s.hotloop, g_nVmSeen, black);
+    g_vmJitFlushes0 = s.flushes; g_vmJitPeak = 0;
+    for (int r = 0; r < 256 && at < static_cast<int>(sizeof line) - 48; r++)
+        if (byReason[r]) at += snprintf(line + at, sizeof line - at, " [%s] %d", jitstat::Reason(r), byReason[r]);
+    Log("%s", line);
+    // the 12 worst positions: blacklisted first, then the highest penalty
+    for (int k = 0; k < 12; k++)
+    {
+        int best = -1;
+        auto score = [](const VmSeen& e) { return e.black ? 0x10000 : e.val; };
+        for (int i = 0; i < g_nVmSeen; i++)
+            if (score(g_vmSeen[i]) && (best < 0 || score(g_vmSeen[i]) > score(g_vmSeen[best]))) best = i;
+        if (best < 0) break;
+        VmSeen& e = g_vmSeen[best];
+        char pen[16];
+        if (e.black) strcpy_s(pen, "blacklisted"); else snprintf(pen, sizeof pen, "penalty %5d", e.val);
+        Log("jit:   %-13s %-28s at %-6s (op %d) %s:%d", pen, jitstat::Reason(e.reason), jitstat::Op(e.op), e.op, e.chunk, e.line);
+        e.black = false; e.val = 0;
+    }
+    g_nVmSeen = 0;
+}
+
 static void LogJit()   // game thread
 {
+    if (g_newVm) { LogJitVm(); return; }
     const jitstat::State& s = g_jitLast;
     if (!s.ok) return;
     int byReason[256] = {};
@@ -1501,8 +1665,9 @@ static void RunTasks(lua_State* main)
     if (tasks & TaskVprof)
     {
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogJit(); LogParticleThreading();
+        if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1543,7 +1708,7 @@ extern "C" void PcallPre(lua_State* L)
     if (g_newVm)
     {
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
-        if (!busy) { busy = true; HitchCheck(); TryGrowPool(); busy = false; }
+        if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSampleVm(L); busy = false; }
         if (!g_tasks.load()) return;
         busy = true; RunTasks(main); g_taskRuns++; busy = false;
         return;
@@ -1688,6 +1853,22 @@ static lua_State* ClientState(void*& ifaceOut)
 
 // ---- Options ------------------------------------------------------------------------------
 // gthruster-options.txt next to the module, "key=1" per line. Everything is off without it.
+// key=<v> is in gthruster-options.txt (the last line for the key counts).
+static bool OptionIs(const char* key, char v)
+{
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sgthruster-options.txt", g_dir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"r") != 0 || !f) return false;
+    char line[256];
+    char found = 0;
+    size_t n = strlen(key);
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, key, n) && line[n] == '=') found = line[n + 1];
+    fclose(f);
+    return found == v;
+}
+
 static bool OptionOn(const char* key)
 {
     wchar_t path[MAX_PATH];
@@ -1909,7 +2090,7 @@ static DWORD WINAPI Main(LPVOID)
             g_relinkOn = false;
             if (g_profiling || g_nSites) { Schedule(TaskProfOff | TaskUnpatch); for (int i = 0; i < 40 && (g_profiling || (g_nSites && !g_unpatched)); i++) Sleep(50); }
             UnpatchPcall();
-            if (g_newVm) NewVmPcallHook(false);
+            if (g_newVm) { NewVmPcallHook(false); NewVmJitAbort(nullptr); NewVmGcTimer(nullptr); }   // the module stays loaded
             RemoveLookupCache();
             Sleep(100);   // let a PcallPre already running on the game thread finish
             Log("handing over to a newer instance");
@@ -1972,6 +2153,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         {
             char why[200];
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
+            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
         }
         CloseHandle(CreateThread(nullptr, 0, Main, nullptr, 0, nullptr));

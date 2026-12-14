@@ -28,6 +28,7 @@
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
+#include "lj_gmod.h"
 
 #define GCSTEPSIZE	1024u
 #define GCSWEEPMAX	40
@@ -142,8 +143,12 @@ static void gc_mark_mmudata(global_State *g)
 size_t lj_gc_separateudata(global_State *g, int all)
 {
   size_t m = 0;
-  GCRef *p = &mainthread(g)->nextgc;
+  GCRef *p;
   GCobj *o;
+#if LUAJIT_GMOD
+  gmod_udata_recheck(g);  /* gthruster64: moved userdata that need the walk again. */
+#endif
+  p = &mainthread(g)->nextgc;
   while ((o = gcref(*p)) != NULL) {
     if (!(iswhite(o) || all) || isfinalized(gco2ud(o))) {
       p = &o->gch.nextgc;  /* Nothing to do. */
@@ -618,12 +623,22 @@ void lj_gc_freeall(global_State *g)
 /* -- Collector ----------------------------------------------------------- */
 
 /* Atomic part of the GC cycle, transitioning from mark to sweep phase. */
+#if !LUAJIT_GMOD
+#define GMOD_TSTART(v)
+#define GMOD_TLAP(v, phase)
+#endif
+
 static void atomic(global_State *g, lua_State *L)
 {
   size_t udsize;
+#if LUAJIT_GMOD
+  GMOD_TSTART(t0);
+  uint64_t tl = t0;
+#endif
 
   gc_mark_uv(g);  /* Need to remark open upvalues (the thread may be dead). */
   gc_propagate_gray(g);  /* Propagate any left-overs. */
+  GMOD_TLAP(tl, GMOD_GCT_REMARK)
 
   setgcrefr(g->gc.gray, g->gc.weak);  /* Empty the list of weak tables. */
   setgcrefnull(g->gc.weak);
@@ -636,17 +651,22 @@ static void atomic(global_State *g, lua_State *L)
   gc_traverse_curtrace(g);  /* Traverse current trace. */
   gc_mark_gcroot(g);  /* Mark GC roots (again). */
   gc_propagate_gray(g);  /* Propagate all of the above. */
+  GMOD_TLAP(tl, GMOD_GCT_ROOTS)
 
   setgcrefr(g->gc.gray, g->gc.grayagain);  /* Empty the 2nd chance list. */
   setgcrefnull(g->gc.grayagain);
   gc_propagate_gray(g);  /* Propagate it. */
+  GMOD_TLAP(tl, GMOD_GCT_GRAYAGAIN)
 
   udsize = lj_gc_separateudata(g, 0);  /* Separate userdata to be finalized. */
+  GMOD_TLAP(tl, GMOD_GCT_SEPARATE)
   gc_mark_mmudata(g);  /* Mark them. */
   udsize += gc_propagate_gray(g);  /* And propagate the marks. */
+  GMOD_TLAP(tl, GMOD_GCT_MMUDATA)
 
   /* All marking done, clear weak tables. */
   gc_clearweak(g, gcref(g->gc.weak));
+  GMOD_TLAP(tl, GMOD_GCT_CLEARWEAK)
 
   lj_buf_shrink(L, &g->tmpbuf);  /* Shrink temp buffer. */
 
@@ -655,6 +675,9 @@ static void atomic(global_State *g, lua_State *L)
   g->strempty.marked = g->gc.currentwhite;
   setmref(g->gc.sweep, &g->gc.root);
   g->gc.estimate = g->gc.total - (GCSize)udsize;  /* Initial estimate. */
+#if LUAJIT_GMOD
+  if (t0) gmod_gctime(L, GMOD_GCT_ATOMIC, gmod_ticks() - t0);
+#endif
 }
 
 /* GC state machine. Returns a cost estimate for each step performed. */
@@ -693,7 +716,15 @@ static size_t gc_onestep(lua_State *L)
     g->gc.estimate -= old - g->gc.total;
     if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
       if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
+#if LUAJIT_GMOD
+      {
+	GMOD_TSTART(tr);
 	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
+	GMOD_TLAP(tr, GMOD_GCT_STRRESIZE)
+      }
+#else
+	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
+#endif
       if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
 	g->gc.state = GCSfinalize;
       } else {  /* Otherwise skip this phase to help the JIT. */

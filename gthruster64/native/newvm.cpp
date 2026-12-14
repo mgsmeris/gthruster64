@@ -29,3 +29,38 @@ extern "C" bool NewVmElsewhere(HMODULE lua) { return luavm::SwappedElsewhere(lua
 extern "C" void NewVmPcallHook(bool on) { g_pre = on; }
 extern "C" int NewVmHookFlags(lua_State* L) { return gmod_hookflags(L); }
 extern "C" const char* NewVmVersion() { return LUAJIT_VERSION; }
+
+// ---- Step 5: the module's GC and JIT reports, read from the VM itself (newvm.h) ----
+#include "newvm.h"
+#include "obj/luajit/src/lj_gmodapi.h"
+
+static_assert(int(NvAtomic) == int(GMOD_GCT_ATOMIC) && int(NvSeparate) == int(GMOD_GCT_SEPARATE) && int(NvStrResize) == int(GMOD_GCT_STRRESIZE) &&
+              int(NvPhases) == int(GMOD_GCT__MAX), "phase numbers");
+
+static void (*g_onAbort)(const NvAbort*);
+static void OnAbort(const GmodJitAbort* a)
+{
+    NvAbort e{ a->pc, a->chunk, a->line, a->op, a->reason, a->val };
+    if (auto fn = g_onAbort) fn(&e);
+}
+
+extern "C" void NewVmGcTimer(void (*fn)(lua_State*, int, uint64_t)) { gmod_set_gctimer(fn); }
+extern "C" void NewVmJitAbort(void (*fn)(const NvAbort*)) { g_onAbort = fn; gmod_set_jitabort(fn ? OnAbort : nullptr); }
+extern "C" void NewVmUdMove(bool on) { gmod_set_udmove(on); }
+
+extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak)
+{
+    GmodGcState g;
+    gmod_gcstate(L, &g, weak);
+    *s = { g.total, g.strnum, g.pause, g.stepmul, g.udmoved, g.udback, g.weak, g.weakslots, { g.weakbig[0], g.weakbig[1], g.weakbig[2] } };
+}
+
+extern "C" void NewVmJitState(lua_State* L, NvJit* s)
+{
+    GmodJitState j;
+    gmod_jitstate(L, &j);
+    *s = { j.on != 0, j.alive, j.hotloop, j.maxtrace, j.maxmcode, j.flushes };
+}
+
+extern "C" void NewVmUdataWalk(lua_State* L, void (*fn)(void*, const void*), void* ctx) { gmod_udata_walk(L, fn, ctx); }
+extern "C" bool NewVmMtHasGc(lua_State* L, const void* mt) { return gmod_mt_hasgc(L, mt) != 0; }

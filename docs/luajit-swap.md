@@ -161,4 +161,52 @@ Steam must be running. The game folder's own `steam_appid.txt` (4000) keeps the 
     - the native setup works, with the relink off.
   - Child two does what `launch` does: it is created suspended, the module is loaded into it from outside, then it resumes. Its `lua_shared` then runs the new VM.
 
-Next: in-game test through `gthruster64 launch` (single player first); the module's relink and JIT monitor rebuilt on the new VM's own structures (step 5); bytecode; the VAC assessment before any public server.
+Next: in-game test through `gthruster64 launch` (single player first); bytecode; the VAC assessment before any public server.
+
+## Step 5 done: the module's Lua-side features inside the new VM (14 Dec 2026)
+The three features that read beta3's structures by offset now live in the VM source, under `LUAJIT_GMOD` and marked `gthruster64:`. The module reads them through `lj_gmodapi.h` (plain C types) and `native/newvm.h`.
+
+**Userdata off the finalizer walk** (the relink, rebuilt):
+- **The cost.** The atomic GC phase walks every userdata to find finalizers (`lj_gc_separateudata`). GMod's Vector/Angle make that walk the longest GC pause.
+- **The move.** `lua_setmetatable` now moves a userdata to the ordinary object list when:
+  - it is the newest userdata (so the unlink is O(1));
+  - its metatable has no `__gc` key at all.
+
+  The sweep still frees it. During the sweep the move keeps the sweep's cursor valid and whitens the object, as the sweep would. Every type without a `__gc` gets this, not only a list of GMod's types.
+- **Watched metatables.** A metatable with a moved userdata is flagged (bit 0x80 of its `marked`, unused for tables). Two events set a recheck:
+  - a new `__gc` key in a flagged metatable (`lj_tab_newkey`);
+  - a moved userdata getting a metatable with a `__gc`.
+
+  Before the next walk, every moved userdata whose metatable now has a `__gc` key goes back to the walk. Finalizers therefore run exactly as in the stock VM.
+- **Switch.** On by default with `lua_vm=1`; `gc_udata_move=0` turns it off.
+
+**GC phase timers.** The VM times its own atomic sub-phases:
+- the remark, roots, gray-again, finalizer walk, finalizer marking and weak-table clearing;
+- the whole atomic phase;
+- string table resizes.
+
+The results arrive through a hook the module sets. They count as sites in the module's existing GC summary and trace events. The weak-table and userdata-histogram reports read the VM's lists through its API, at the end of atomic. The `lua_shared` lines of `gthruster64-gc-sites.txt` are skipped (that code doesn't run); the engine sites are patched as before. Under the new VM the 30 s GC summary runs on the game thread.
+
+**JIT monitor** (`diag_jit`):
+- **Aborts.** `penalty_pc` reports each abort to a module hook as it happens. The report carries chunk, line, op, reason and the new penalty, or "blacklisted". This replaces reading the penalty cache by offset and walking back to the function header.
+- **Counts.** Trace counts, limits and hotloop come from `jit_State`. `lj_trace_flushall` counts full flushes that dropped traces.
+- **Hook reads.** Each hook pointer is read once per use, so the module can clear it from its own thread.
+
+**Tests:**
+- `vmdiff.exe` "step 5", run on both VMs through the C API:
+  - The same userdata scenario runs in the stock VM and the new one:
+    - 100000 userdata, every 50th with a `__gc` metatable and dropped, one in ten of the rest kept;
+    - 100 switched to the `__gc` metatable after the move;
+    - then `__gc` added to the plain metatable and everything dropped.
+
+    Finalizer counts are equal: 2000, then 10100.
+  - The new VM moved the 98100 userdata without a `__gc` and moved 10100 back. With the move off, nothing moved, and the heap ends the same.
+  - The finalizer walk over 300000 live userdata: 4.4–5.2 M TSC ticks without the move, under 0.4 M with it (offline, warm caches; in game the walk took 30–57 ms).
+  - Every atomic sub-phase is timed, and the weak tables are seen.
+  - A closure in a loop (FNEW) gives 11 aborts at `=jitcase:2`, reason NYI bytecode, then a blacklist; `jit.flush()` counts as one flush.
+- `selftest.exe`, new-VM child, through the module:
+  - its GC timing installs 8 phase sites and patches nothing in `lua_shared`;
+  - the log has the timed finalizer walk;
+  - "relink (in the VM): 300000 userdata moved" for 300000 Vector-like userdata.
+
+Not tested yet: any of it in the game.

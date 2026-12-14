@@ -660,6 +660,12 @@ typedef struct global_State {
   GCRef cur_L;		/* Currently executing lua_State. */
   MRef jit_base;	/* Current JIT code L->base or NULL. */
   MRef ctype_state;	/* Pointer to C type state. */
+#if LUAJIT_GMOD
+  /* gthruster64: userdata moved off the finalizer walk (lj_gmod.c). */
+  uint8_t gmod_udrecheck;	/* A moved userdata may need its finalizer check again. */
+  uint64_t gmod_udmoved, gmod_udback;	/* Moved off the walk, moved back. */
+  uint32_t gmod_jitflushes;	/* Full trace flushes (lj_trace_flushall). */
+#endif
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
 } global_State;
