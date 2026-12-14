@@ -187,3 +187,26 @@ JIT, single player:
 - Fixing it natively means teaching this lua_shared's trace recorder to compile ITERN/`next`. Newer LuaJIT 2.1 does this with a new IR instruction and backend code. That is a large reverse-engineering job, not a patch, and it is not started.
 
 Lookup cache: it now installs after the hand-over. Before, it stayed off after every takeover. VProf: the first report after start no longer includes totals from before the start (it showed up to 2311 ms per frame).
+
+## Render thread in game: where the frame goes now (14 Dec 2026)
+Measured from the second new-VM run (`dist/gthruster64-dll.log`, single player, rp_paralake_city_v6). The render thread was on, in queued mode 2 from 16:00:49.
+
+**Game thread, 30 s VProf windows:**
+- idle play: 8.97 ms/frame (111.5 fps);
+- while spawning: 11.63 ms/frame (86 fps).
+
+**Is the render thread the limit? No, on average.**
+- EndFrame waits for the previous render-thread frame (`g_pThreadPool` vtable +58 on the job, `materialsystem` 1ACE0). That wait is VProf scope `Mat_ThreadedEndframe`.
+- It stays under 0.5% of the window, so the render thread finishes before the game thread needs it.
+- It shows up only in hitch frames, at 5–25 ms.
+- So a faster D3D backend (D3D12) would not raise the average frame rate now: the game thread sets it.
+
+**What is left on the game thread:**
+- `CViewRender::Render`: 4.0–5.4 ms. It now records draws into the queue instead of executing them.
+- 3D skybox: 1.5–1.9 ms, of which `CShadowMgr::RenderShadows` in the skybox displacement chain is 0.73–0.95 ms.
+- `CMaterialSystem::Lock` (1E590), timed as "material lock (render-thread wait)": 0.8–1.8 s per 30 s window, max 130 ms. Every texture download on the game thread:
+  - waits for the running render-thread job (vtable +58 at 1E653);
+  - takes the global material mutex;
+  - switches to the immediate context and runs the queued calls built so far (queued context vtable +718, then 24580).
+
+  In queued mode, each first-use texture load is therefore a full sync with the render thread.
