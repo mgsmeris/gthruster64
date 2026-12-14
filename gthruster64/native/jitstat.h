@@ -1,6 +1,6 @@
 // Why LuaJIT does not compile GMod's Lua: a read-only look at the JIT's own state.
 //
-// The PERPHeads captures spend ~27% of the frame in the bytecode interpreter and almost
+// Large RP server captures spend ~27% of the frame in the bytecode interpreter and almost
 // nothing in compiled traces, although the module raised the JIT's limits. GMod's
 // lua_shared.dll has LuaJIT's trace error messages stripped and jit.attach disabled, so
 // the reasons are read straight from jit_State (lua_shared, LuaJIT 2.1.0-beta3, GC64),

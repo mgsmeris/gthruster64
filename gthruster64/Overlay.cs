@@ -4,7 +4,7 @@ using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-namespace PerpScope;
+namespace GThruster64;
 
 /// <summary>
 /// A separate, click-through, always-on-top window drawn over the game window.
@@ -42,7 +42,7 @@ sealed class OverlayForm : Form
         BackColor = Surface;
         Opacity = 0.9;
         DoubleBuffered = true;
-        Text = "perpscope overlay";
+        Text = "gthruster64 overlay";
         timer.Tick += (_, _) => Tick();
         timer.Start();
     }
@@ -249,7 +249,7 @@ sealed class OverlayForm : Form
             _ = form.Handle; // create the window now so it can be closed from another thread
             ready.Set();
             Application.Run(new ApplicationContext()); // form shows itself when the game is in front
-        }) { IsBackground = true, Name = "perpscope-overlay" };
+        }) { IsBackground = true, Name = "gthruster64-overlay" };
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
         ready.Wait();

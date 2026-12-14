@@ -1,9 +1,9 @@
-﻿// perpscope-ingame.dll - in-process half of perpscope, loaded into gmod_win64.exe.
+﻿// gthruster64-ingame.dll - in-process half of gthruster64, loaded into gmod_win64.exe.
 //
 // 1. Finds the client Lua state through lua_shared's ILuaShared interface.
 // 2. Runs its work on the game thread from a detour at lua_pcall's entry (never through
 //    Lua debug hooks, never from another thread).
-// 3. While perpscope is recording, runs LuaJIT's built-in sampling profiler and emits
+// 3. While gthruster64 is recording, runs LuaJIT's built-in sampling profiler and emits
 //    every sample (VM state + Lua stack) as an ETW event, so it lands in the same trace
 //    as the CPU samples and frames and the analyzer can merge them by time.
 // 4. gThruster64's optimizations, all native: userdata relink, GC pause, LuaJIT limits
@@ -33,7 +33,7 @@
 #include "jitstat.h"
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
-TRACELOGGING_DEFINE_PROVIDER(g_tl, "PerpScope-InGame",
+TRACELOGGING_DEFINE_PROVIDER(g_tl, "GThruster64-InGame",
     (0x6f1b7c2e, 0x9a4d, 0x4e3b, 0x8c, 0x51, 0x2d, 0x7e, 0x9f, 0x0a, 0x4b, 0x13));
 
 struct lua_State;
@@ -79,7 +79,7 @@ static std::atomic<long long> g_samples{0};
 static void Log(const char* fmt, ...)
 {
     wchar_t path[MAX_PATH];
-    swprintf_s(path, L"%sperpscope-dll.log", g_dir);
+    swprintf_s(path, L"%sgthruster64-dll.log", g_dir);
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
     SYSTEMTIME t; GetLocalTime(&t);
@@ -117,7 +117,7 @@ static bool Resolve(HMODULE lua)
 }
 
 // ---- GC phase timing ----------------------------------------------------------------
-// perpscope writes perpscope-gc-sites.txt: call sites in lua_shared that reach LuaJIT's
+// gthruster64 writes gthruster64-gc-sites.txt: call sites in lua_shared that reach LuaJIT's
 // atomic GC phase (and its sub-phases) and lj_str_resize. Each call's rel32 is pointed at
 // a stub near lua_shared ("push site; jmp ThunkEntry", thunk.asm). The thunk is fully
 // transparent: this LuaJIT build relies on volatile registers surviving calls to its own
@@ -370,7 +370,7 @@ static void PatchGcSites()
 {
     if (g_gcPatched) return;
     wchar_t path[MAX_PATH];
-    swprintf_s(path, L"%sperpscope-gc-sites.txt", g_dir);
+    swprintf_s(path, L"%sgthruster64-gc-sites.txt", g_dir);
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"r") != 0 || !f) { Log("GC timing: no site list"); return; }
     // stubs must sit within 2 GB of the module whose call is patched: one page per module
@@ -522,14 +522,14 @@ static void LogGcSummary()
 
 // Test hook for native\selftest.cpp: patch the GC sites for a Lua state the caller owns,
 // on the calling thread, outside the game.
-extern "C" __declspec(dllexport) int PerpScopeSelfTest(lua_State* L, int unpatch)
+extern "C" __declspec(dllexport) int GThruster64SelfTest(lua_State* L, int unpatch)
 {
     if (unpatch) { UnpatchGcSites(); g_gcPatched = false; g_nSites = 0; return 0; }
     g_L = L;
     PatchGcSites();
     return g_nSites;
 }
-extern "C" __declspec(dllexport) void PerpScopeSelfTestReport() { LogGcSummary(); }
+extern "C" __declspec(dllexport) void GThruster64SelfTestReport() { LogGcSummary(); }
 
 // ---- game-thread work -------------------------------------------------------------
 
@@ -549,7 +549,7 @@ static void ProfileCallback(void*, lua_State* L, int samples, int vmstate)
 
 static std::atomic<ULONGLONG> g_retryAt{0};   // native setup to run again (GMod not fully loaded)
 
-// perpscope_log(...) (selftest only) writes its arguments to perpscope-dll.log
+// gthruster64_log(...) (selftest only) writes its arguments to gthruster64-dll.log
 static int LuaLog(lua_State* L)
 {
     std::string line;
@@ -669,7 +669,7 @@ static bool SetJitLimits(lua_State* L)
 }
 
 // Userdata types: the relink moves Vector/Angle/VMatrix (only while they have no __gc);
-// the other names only label the userdata histogram in perpscope-dll.log.
+// the other names only label the userdata histogram in gthruster64-dll.log.
 static const char* const g_relinkNames[] = { "Vector", "Angle", "VMatrix" };
 static const char* const g_labelNames[] = { "Entity", "Player", "Weapon", "Vehicle", "NPC", "NextBot", "CSEnt",
     "PhysObj", "IMaterial", "ITexture", "IMesh", "CEffectData", "CTakeDamageInfo", "CLuaEmitter", "CLuaParticle",
@@ -702,7 +702,7 @@ static bool NativeSetup(lua_State* L)
     return true;
 }
 
-// perpscope_native_setup() (selftest only): NativeSetup on the test's state; returns its result.
+// gthruster64_native_setup() (selftest only): NativeSetup on the test's state; returns its result.
 static int LuaNativeSetup(lua_State* L)
 {
     g_setupFor = nullptr;
@@ -711,24 +711,24 @@ static int LuaNativeSetup(lua_State* L)
     return 1;
 }
 
-// perpscope_gc_pass(): one relink pass now (tests).
+// gthruster64_gc_pass(): one relink pass now (tests).
 static int LuaGcPass(lua_State* L)
 {
     RelinkPass(*reinterpret_cast<char**>(reinterpret_cast<char*>(L) + 0x10));
     return 0;
 }
 
-// Test hooks for native\selftest.cpp: perpscope_* functions in a state the caller owns.
+// Test hooks for native\selftest.cpp: gthruster64_* functions in a state the caller owns.
 // Never registered in the game.
-extern "C" __declspec(dllexport) int PerpScopeRegister(lua_State* L)
+extern "C" __declspec(dllexport) int GThruster64Register(lua_State* L)
 {
     if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return 0;
-    p_pushcclosure(L, LuaLog, 0);         p_setfield(L, LUA_GLOBALSINDEX, "perpscope_log");
-    p_pushcclosure(L, LuaNativeSetup, 0); p_setfield(L, LUA_GLOBALSINDEX, "perpscope_native_setup");
-    p_pushcclosure(L, LuaGcPass, 0);      p_setfield(L, LUA_GLOBALSINDEX, "perpscope_gc_pass");
+    p_pushcclosure(L, LuaLog, 0);         p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_log");
+    p_pushcclosure(L, LuaNativeSetup, 0); p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_native_setup");
+    p_pushcclosure(L, LuaGcPass, 0);      p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_gc_pass");
     return 1;
 }
-extern "C" __declspec(dllexport) unsigned long long PerpScopeRelinked() { LogRelinkSummary(); return g_relinked; }
+extern "C" __declspec(dllexport) unsigned long long GThruster64Relinked() { LogRelinkSummary(); return g_relinked; }
 
 // Scheduling (gThruster64): Windows may run the game at reduced clocks under power
 // throttling (EcoQoS); opt the process out. The game thread stays at normal priority:
@@ -1598,7 +1598,7 @@ static void UnpatchPcall()
 static void Schedule(int task) { g_tasks |= task; }
 
 // Test hooks for native\selftest.cpp
-extern "C" __declspec(dllexport) int PerpScopeSelfTestPcall(lua_State* L, int on)
+extern "C" __declspec(dllexport) int GThruster64SelfTestPcall(lua_State* L, int on)
 {
     if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return -1;
     if (!on) { UnpatchPcall(); g_L = nullptr; return 0; }
@@ -1607,7 +1607,7 @@ extern "C" __declspec(dllexport) int PerpScopeSelfTestPcall(lua_State* L, int on
     g_tasks |= TaskTest | TaskInit;
     return 1;
 }
-extern "C" __declspec(dllexport) long long PerpScopePcallStats(long long* taskRuns) { *taskRuns = g_taskRuns.load(); return g_pcallCalls.load(); }
+extern "C" __declspec(dllexport) long long GThruster64PcallStats(long long* taskRuns) { *taskRuns = g_taskRuns.load(); return g_pcallCalls.load(); }
 
 // ---- finding the client state -------------------------------------------------------
 
@@ -1707,7 +1707,7 @@ static void LogBigAlloc()
         t.liveBytes >> 20, t.warmBytes >> 20, t.coldBytes >> 20, t.fallbacks);
 }
 
-extern "C" __declspec(dllexport) const char* PerpScopeSelfTestBigAlloc() { return InstallBigAlloc(); }
+extern "C" __declspec(dllexport) const char* GThruster64SelfTestBigAlloc() { return InstallBigAlloc(); }
 
 // ---- "Not on disk" cache for file lookups (lookupcache.h, docs/filesystem.md) -------------
 // Option lookup_cache=1. Swaps four entries of the file system's vtable (filesystem_stdio
@@ -1807,7 +1807,7 @@ R"(  |___/)",
         { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
         { g_modelAsyncOn,         "background model reads",  "engine async loading" },
         { true,                   "power throttling opt-out", "full clock speed" },
-        { true,                   "hitch report",            "perpscope-dll.log" },
+        { true,                   "hitch report",            "gthruster64-dll.log" },
     };
     int active = 0;
     for (const Row& r : rows)
@@ -1840,9 +1840,9 @@ static DWORD WINAPI Main(LPVOID)
     // A newer build injected into the same game takes over: it signals the quit event,
     // the running instance stops its profiler and releases the mutex.
     wchar_t name[96];
-    swprintf_s(name, L"Local\\PerpScopeIngameQuit-%lu", GetCurrentProcessId());
+    swprintf_s(name, L"Local\\GThruster64IngameQuit-%lu", GetCurrentProcessId());
     HANDLE quit = CreateEventW(nullptr, TRUE, FALSE, name);
-    swprintf_s(name, L"Local\\PerpScopeIngame-%lu", GetCurrentProcessId());
+    swprintf_s(name, L"Local\\GThruster64Ingame-%lu", GetCurrentProcessId());
     HANDLE owner = CreateMutexW(nullptr, FALSE, name);
     if (quit) SetEvent(quit);
     DWORD w = owner ? WaitForSingleObject(owner, 5000) : WAIT_FAILED;
@@ -1850,9 +1850,9 @@ static DWORD WINAPI Main(LPVOID)
     if (quit) ResetEvent(quit);
     if (!PatchPcall(lua)) { Log("no way to run work on the game thread; exiting"); ReleaseMutex(owner); return 0; }
 
-    // perpscope (elevated) sets this while it records; open-only fallback if it made it first
-    HANDLE profEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\PerpScopeProfile");
-    if (!profEvent) profEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\PerpScopeProfile");
+    // gthruster64 (elevated) sets this while it records; open-only fallback if it made it first
+    HANDLE profEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\GThruster64Profile");
+    if (!profEvent) profEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\GThruster64Profile");
     bool wantProf = false;
     const char* lastWhy = nullptr;
     for (;;)

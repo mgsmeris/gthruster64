@@ -123,7 +123,7 @@ What NOT to do: no Direct3D or shaderapi call from the worker (device is driven 
 - shaderapidx9 | call at 2C248 (call [rax+0F8h], device) | target IDirect3DDevice9::UpdateTexture | upload: staging -> GPU texture
 
 ## filesystem-lookup
-Read-only static RE of filesystem_stdio.dll (shipped GMod win64 binary) with perpscope `re`/`rexref` plus three tiny PE readers. Nothing was edited, built, run in-game or measured; SE2013-master was not touched. Every cost statement below is a count of calls from the disassembly, not a timing.
+Read-only static RE of filesystem_stdio.dll (shipped GMod win64 binary) with gthruster64 `re`/`rexref` plus three tiny PE readers. Nothing was edited, built, run in-game or measured; SE2013-master was not touched. Every cost statement below is a count of calls from the disassembly, not a timing.
 
 HOW A RELATIVE NAME IS RESOLVED (verified)
 - Object: global CFileSystem_Stdio at rva DF980; main vtable B37E8 (145 slots), IBaseFileSystem vtable B3C70 at object+8.
@@ -448,43 +448,43 @@ Conclusion: turning on mesh async (types 1/5) and anim async (type 3) through Se
 ## Allocator review
 
 Confirmed:
-- **Push() failures are ignored: slot is lost for good and g_warmBytes stays inflated** (resource): Confirmed by source reading of C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\bigalloc.h; I could not refute it, but the impact is narrower than the claim states. Severity is low: a leak under commit exhaustion, no corruption.
+- **Push() failures are ignored: slot is lost for good and g_warmBytes stays inflated** (resource): Confirmed by source reading of C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\bigalloc.h; I could not refute it, but the impact is narrower than the claim states. Severity is low: a leak under commit exhaustion, no corruption.
 
 What holds (source, verified):
 - Push() (line 76-85) returns false when the 64 KiB MEM_COMMIT at line 80 fails, and all three callers (149, 169, 175) discard the result. g_classes is a zero-initialised global, so warmCap/coldCap start at 0 and the first push onto each stack needs a commit.
 - Line 175, big class: fetch_add at 163 has already counted the 
 - **After a second module instance is injected, allocator statistics stop and the log claims it is not installed** (minor): Confirmed by reading the code; I could not refute it. Nothing here depends on engine behaviour, so no binary check was needed.
 
-Chain, all in C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native:
+Chain, all in C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native:
 - bigalloc.h Install() patches the tier0 vtable in place (InterlockedExchangePointer on vt[0..5], vt[8]). After build A installs, the vtable is still inside tier0 but vt[0/2/4/8] point into build A's DLL.
 - Injector.cs:23-24 loads a content-hash-named copy, so a rebuilt build B is a separate module with its own bigalloc globals and g_bigAllocOn = false.
-- perpscope_dll.cpp:1257: in build B,
+- gthruster64_dll.cpp:1257: in build B,
 - **allocbench's realloc test never reaches HookRealloc's owned-block path (verified in tier0)** (wrong-behaviour): Confirmed; I could not refute it. This is a test-coverage and documentation defect, not a bug in HookRealloc itself.
 
-**Code trace (C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\allocbench.cpp:110-124, bigalloc.h:207-219)**
+**Code trace (C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\allocbench.cpp:110-124, bigalloc.h:207-219)**
 - Step 1 is `EngineRealloc(nullptr, 100)`: HookRealloc line 209 calls HookAlloc(100), and 100 < MinSize, so it goes to g_origAlloc and returns an engine block.
 - Every later step has a non-null pointer that is not ours, so line 210 returns g_origRealloc. Lines 211-218 can only run if the original Realloc returns a pointer inside our arena.
 
 **Verified in t
 - **Push() result ignored: a failed stack commit drops the slot and, on the warm path, permanently inflates g_warmBytes** (resource): Real, but low severity and narrower than claimed. It only fires when a 64 KiB VirtualAlloc(MEM_COMMIT) fails, i.e. at the system commit limit or a job memory limit. Nothing was built or run (read-only task, no game start, so nothing here was exercised on paralake_v6); the failure is constructed from the code, and no test in allocbench.cpp makes VirtualAlloc fail.
 
-Verified in C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\bigalloc.h:
+Verified in C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\bigalloc.h:
 - Push (76-85) returns false without storing the index when the stack-chunk commit fails. All three callers (149, 169, 175) discard the result.
 -
 - **Warm budget is first-come with no aging: idle slots in unused classes pin all 64 MiB and hot big classes get no caching** (resource): Real as a code defect, but the claimed in-game trigger (paralake_v6 load) is contradicted by the only in-game log. I ran nothing and did not start the game; the conclusions come from reading the code and existing logs.
 
-**Verified in the code (`C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\bigalloc.h`)**
+**Verified in the code (`C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\bigalloc.h`)**
 - `g_warmBytes` is one global counter. It is decremented only at line 118 (same-class pop) and line 165 (undoing the failed add). Nothing ever moves a warm slot to cold.
 - Once idle classes hold more than 64 MiB minus one slot, every big free takes lines 165-171 (decommit) an
 - **Slots under 64 KiB are never returned: commit only ratchets up to the sum of per-class peaks** (resource): Verdict: the mechanism is real and I could not refute it. The size of the effect in a real load is unmeasured, so the out-of-memory scenario is possible but not demonstrated. Treat it as a medium-risk retention defect, not a proven crash.
 
-**Verified in the code** (`C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\bigalloc.h`)
+**Verified in the code** (`C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\bigalloc.h`)
 - **19 small classes:** `ClassSize` gives 2560 to 57344 bytes for classes 0-18; class 19 is 65536, which equals `BigSlot`.
 - **No release path:** for these classes the only commit is the 1 MiB step at lines 127-136. The only `MEM_DECOMMIT` in the file is l
 - **No test executes any failure path, and the budget test cannot detect g_warmBytes drift** (minor): Confirmed by reading the code; nothing was built or run, and nothing was started in the game (this step is read-only). It is a test-coverage gap, not a production bug by itself. One part of the claim is wrong and one is overstated.
 
 **Confirmed: no failure path is ever executed**
-- The only tests of bigalloc are `RunTests` in `C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\allocbench.cpp` (lines 87-170) and the round-trip block in `C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\selftest.cpp` (lines 189-218).
+- The only tests of bigalloc are `RunTests` in `C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\allocbench.cpp` (lines 87-170) and the round-trip block in `C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\selftest.cpp` (lines 189-218).
 - Neither makes `VirtualAlloc` fail: there is no inj
 
 Rejected after verification:
@@ -493,13 +493,13 @@ Rejected after verification:
 Verified by reading the code (C:\Users\Marcel\Documents\Projects\gt
 - SRW class locks can hang the game at exit if a thread is terminated inside the allocator: Refuted: the claim's key premise ("an SRW lock ... has no shutdown handling, unlike the heap's critical section") is wrong on this machine's Windows build, so the exit scenario ends in process termination, not a zombie.
 
-Verified in code (C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\nati
+Verified in code (C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\nati
 - Blocks of ours are no longer process-heap blocks: third-party frees that worked before would now crash (no call site found): Not a defect: I could not construct the failure, and the claim itself names no call site.
 
-What I checked: I read C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\bigalloc.h only (HookAlloc/HookFree/HookRealloc/HookSize and Install). I did not re-run the binary tool for this entry, so
+What I checked: I read C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\bigalloc.h only (HookAlloc/HookFree/HookRealloc/HookSize and Install). I did not re-run the binary tool for this entry, so
 - Recycled blocks of 1 MiB and more now carry stale data where the Windows heap always returned zeroed pages: Verdict: the behaviour change is real and I confirmed it, but no failure can be constructed from it, so by the stated standard this is not a demonstrated defect. It is an optional hardening item.
 
-Verified in the code (C:\Users\Marcel\Documents\Projects\gthruster64\perpscope\native\bigalloc.h):
+Verified in the code (C:\Users\Marcel\Documents\Projects\gthruster64\gthruster64\native\bigalloc.h):
 - Al
 
 ## Prior art
@@ -678,7 +678,7 @@ The load frame is about 7.1 to 8.6 s on the game thread. From the timers and VPr
 
 ## Low-resolution-first textures (10 Dec 2026)
 
-Option `texture_lowres=1`, code in `perpscope/native/texstream.h`. It uses the engine's
+Option `texture_lowres=1`, code in `gthruster64/native/texstream.h`. It uses the engine's
 own per-texture size limit (word at CTexture+3Eh) and stock reloads; no texture data is
 read or uploaded by our code.
 

@@ -3,9 +3,9 @@ using System.Diagnostics.Tracing;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 
-namespace PerpScope;
+namespace GThruster64;
 
-[EventSource(Name = "PerpScope-Markers")]
+[EventSource(Name = "GThruster64-Markers", Guid = "c78007ef-a736-52bd-2058-3cee4ed1297b")]   // GUID of the old name: older captures still decode
 sealed class Markers : EventSource
 {
     public static readonly Markers Log = new();
@@ -26,7 +26,7 @@ static class Providers
     public static readonly Guid D3D9 = new("783ACA0A-790E-4D7F-8451-AA850511C6B9");
     public static readonly Guid DxgKrnl = new("802EC45A-1E99-4B83-9920-87C98277BA9D");
     public static readonly Guid Dxgi = new("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
-    public static readonly Guid InGame = new("6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13"); // perpscope-ingame.dll (TraceLogging)
+    public static readonly Guid InGame = new("6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13"); // gthruster64-ingame.dll (TraceLogging)
     public static Guid MarkerGuid => EventSource.GetGuid(typeof(Markers));
 }
 
@@ -78,13 +78,13 @@ static class Recorder
             }
 
             _ = Markers.Log; // register the provider before the session enables it
-            var profile = Path.Combine(Path.GetTempPath(), "perpscope.wprp");
+            var profile = Path.Combine(Path.GetTempPath(), "gthruster64.wprp");
             File.WriteAllText(profile, BuildProfile());
 
             Wpr("-cancel", quiet: true);
             int interval100ns = Math.Clamp((int)Math.Round(intervalMs * 10000), 1221, 10000000);
             Wpr($"-setprofint {interval100ns}");
-            if (Wpr($"-start \"{profile}\"!PerpScope -filemode") != 0)
+            if (Wpr($"-start \"{profile}\"!GThruster64 -filemode") != 0)
             {
                 Console.Error.WriteLine("wpr -start failed.");
                 Wpr("-setprofint 10000", quiet: true);
@@ -196,13 +196,13 @@ static class Recorder
 
     static string BuildProfile() => $$"""
 <?xml version="1.0" encoding="utf-8"?>
-<WindowsPerformanceRecorder Version="1.0" Author="perpscope">
+<WindowsPerformanceRecorder Version="1.0" Author="gthruster64">
   <Profiles>
     <SystemCollector Id="PS_System" Name="NT Kernel Logger">
       <BufferSize Value="1024"/>
       <Buffers Value="160"/>
     </SystemCollector>
-    <EventCollector Id="PS_Events" Name="perpscope">
+    <EventCollector Id="PS_Events" Name="gthruster64">
       <BufferSize Value="1024"/>
       <Buffers Value="64"/>
     </EventCollector>
@@ -234,7 +234,7 @@ static class Recorder
     <EventProvider Id="PS_Markers" Name="{{Providers.MarkerGuid}}" Level="5"/>
     <EventProvider Id="PS_InGame" Name="{{Providers.InGame}}" Level="5"/>
 
-    <Profile Id="PerpScope.Verbose.File" Name="PerpScope" Description="perpscope frame profile" LoggingMode="File" DetailLevel="Verbose">
+    <Profile Id="GThruster64.Verbose.File" Name="GThruster64" Description="gthruster64 frame profile" LoggingMode="File" DetailLevel="Verbose">
       <Collectors>
         <SystemCollectorId Value="PS_System">
           <SystemProviderId Value="PS_Kernel"/>

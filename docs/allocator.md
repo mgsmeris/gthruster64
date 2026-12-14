@@ -1,7 +1,7 @@
 # The engine's memory allocator (tier0.dll)
 
 Findings from the shipped tier0.dll (December 2026 build) and an offline benchmark
-(`perpscope/native/allocbench.cpp`, loads tier0.dll outside the game, patches nothing).
+(`gthruster64/native/allocbench.cpp`, loads tier0.dll outside the game, patches nothing).
 
 ## How it works
 
@@ -44,7 +44,7 @@ How many allocations of each size the game makes per frame and during a load, an
 which threads. The benchmark is synthetic. The module can count this in a run (hook
 slots 0/2/4 of the vtable with the existing timers) before any replacement is written.
 
-## The large-block allocator (`perpscope/native/bigalloc.h`)
+## The large-block allocator (`gthruster64/native/bigalloc.h`)
 
 Takes over blocks of 2049 bytes to 4 MiB by swapping the Alloc/Realloc/Free/GetSize
 vtable entries (slots 0/1, 2/3, 4/5, 8) in memory. Smaller and larger blocks stay with

@@ -2,7 +2,7 @@ using System.Diagnostics;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
 
-namespace PerpScope;
+namespace GThruster64;
 
 /// <summary>
 /// One sequential pass over the raw .etl (no .etlx conversion). Stack-walk events are

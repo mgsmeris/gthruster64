@@ -108,7 +108,7 @@ unique-model list (`FindModel`, marked "UNDONE: This is a perf hit in some scene
 hash?"), so props x unique models compares; per object LOD from screen size; a sort by
 model and LOD; per object colour-mesh cache lookup, light-cache lookup, shadow and decal
 checks; then studiorender draws. Which of these dominates the 5.1 ms is not known yet:
-a CPU sample capture (perpscope `record`) during play attributes it without per-prop
+a CPU sample capture (gthruster64 `record`) during play attributes it without per-prop
 timers. The props x models search is the cheapest candidate to rule in or out first.
 
 ### 5. Threading switch defaults (read from the ConVar constructors)

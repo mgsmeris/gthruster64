@@ -1,4 +1,4 @@
-namespace PerpScope;
+namespace GThruster64;
 
 record struct Sample(double T, int Tid, int Stack);
 /// <summary>OutStack: stack of OldTid as it was switched out (where it blocked).
@@ -8,11 +8,11 @@ record struct Ready(double T, int Awakened, int ReadierTid, int ReadierPid, int 
 record struct FileOp(double T, int Tid, string File, long Bytes, bool Disk, double DiskMs);
 record struct Present(double T, int Tid, string Source);
 record struct ModInfo(ulong Base, ulong End, string Path);
-/// <summary>One LuaJIT profiler callback from perpscope-ingame.dll: Vm is the VM state
+/// <summary>One LuaJIT profiler callback from gthruster64-ingame.dll: Vm is the VM state
 /// (I interpreted, N JIT code, C in a C function, G garbage collector, J JIT compiler),
 /// N the number of 1 ms samples it stands for.</summary>
 record struct LuaSample(double T, byte Vm, int N, int Stack);
-/// <summary>One timed LuaJIT GC call (≥0.25 ms) from perpscope-ingame.dll; T is when it ended.</summary>
+/// <summary>One timed LuaJIT GC call (≥0.25 ms) from gthruster64-ingame.dll; T is when it ended.</summary>
 record struct GcEvent(double T, float Ms, long Heap, int Strings, string Phase);
 
 /// <summary>

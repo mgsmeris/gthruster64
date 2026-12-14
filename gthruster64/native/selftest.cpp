@@ -1,8 +1,8 @@
 // Outside-the-game test for the GC timing thunks: loads GMod's lua_shared.dll, runs a
-// GC-heavy script unpatched, patches the GC call sites through perpscope-ingame.dll,
+// GC-heavy script unpatched, patches the GC call sites through gthruster64-ingame.dll,
 // runs it again, and checks both runs produce the same results.
 //
-//   selftest.exe <dir with perpscope-ingame.dll and perpscope-gc-sites.txt>
+//   selftest.exe <dir with gthruster64-ingame.dll and gthruster64-gc-sites.txt>
 
 #include <windows.h>
 #include <cstdio>
@@ -41,17 +41,17 @@ return tostring(acc) .. " keep=" .. #keep .. " kb=" .. math.floor(collectgarbage
 // list; proxies with __gc are whitelisted too but must stay (the nomm gate) and every
 // one of them must still be finalized.
 static const char* RelinkScript = R"LUA(
-local relink = perpscope_native_setup ~= nil
+local relink = gthruster64_native_setup ~= nil
 -- metatables made the way GMod makes them (luaL_newmetatable_type: registry[name]); the
 -- native setup must relink Vector (no __gc) and leave Angle (given a __gc here) alone
-if relink and perpscope_native_setup() ~= "not ready" then error("setup ran without a Vector metatable") end
+if relink and gthruster64_native_setup() ~= "not ready" then error("setup ran without a Vector metatable") end
 local pmt = mkmeta("Vector")
 pmt.__index = function(u, k) return 2 end
 local fmt = mkmeta("Angle")
 local finals = 0
 fmt.__gc = function() finals = finals + 1 end
 if relink then
-  local r = perpscope_native_setup()
+  local r = gthruster64_native_setup()
   if r ~= "ok" then error("native setup: " .. tostring(r)) end
   if collectgarbage("setpause", 200) ~= 200 then error("gc pause not set") end
   for k in pairs(_G) do if type(k) == "string" and k:find("^gThruster") then error("global added: " .. k) end end
@@ -65,7 +65,7 @@ for round = 1, 40 do
       if i % 1000 == 0 then keep[#keep + 1] = f end
     end
     if i % 500 == 0 then keep[#keep + 1] = p end
-    if relink and i % 2000 == 0 then perpscope_gc_pass() end
+    if relink and i % 2000 == 0 then gthruster64_gc_pass() end
   end
   if round % 8 == 0 then collectgarbage("collect") else collectgarbage("step", 300) end
   if #keep > 500 then keep = {} end
@@ -633,29 +633,29 @@ int wmain(int argc, wchar_t** argv)
     std::wstring from = src, to = std::wstring(tmp) + L"gthruster-selftest";
     CreateDirectoryW(to.c_str(), nullptr);
     DeleteFileW((to + L"/gthruster-options.txt").c_str());
-    for (const wchar_t* f : { L"/perpscope-ingame.dll", L"/perpscope-gc-sites.txt" })
+    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64-gc-sites.txt" })
         if (!CopyFileW((from + f).c_str(), (to + f).c_str(), FALSE)) { printf("could not copy %ls (%lu)\n", f, GetLastError()); return 2; }
-    std::wstring dll = to + L"/perpscope-ingame.dll";
+    std::wstring dll = to + L"/gthruster64-ingame.dll";
     HMODULE mod = LoadLibraryW(dll.c_str());
     if (!mod) { printf("module load failed %lu\n", GetLastError()); return 2; }
-    auto selftest = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "PerpScopeSelfTest"));
-    auto report = reinterpret_cast<void (*)()>(GetProcAddress(mod, "PerpScopeSelfTestReport"));
+    auto selftest = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "GThruster64SelfTest"));
+    auto report = reinterpret_cast<void (*)()>(GetProcAddress(mod, "GThruster64SelfTestReport"));
     lua_State* probe = p_newstate();
     int n = selftest(probe, 0);
     printf("patched %d sites\n", n);
 
     std::string after = Run();
     printf("patched:   %s\n", after.c_str());
-    p_register = reinterpret_cast<int (*)(lua_State*)>(GetProcAddress(mod, "PerpScopeRegister"));
-    auto relinked = reinterpret_cast<unsigned long long (*)()>(GetProcAddress(mod, "PerpScopeRelinked"));
+    p_register = reinterpret_cast<int (*)(lua_State*)>(GetProcAddress(mod, "GThruster64Register"));
+    auto relinked = reinterpret_cast<unsigned long long (*)()>(GetProcAddress(mod, "GThruster64Relinked"));
     std::string relAfter = Run(RelinkScript, true);
     unsigned long long moved = relinked();
     printf("relink on:  %s  (%llu userdata moved)\n", relAfter.c_str(), moved);
     report();
     selftest(nullptr, 1);
     // lua_pcall entry hook: queued work must run on the calling thread, results unchanged
-    p_testPcall = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "PerpScopeSelfTestPcall"));
-    auto stats = reinterpret_cast<long long (*)(long long*)>(GetProcAddress(mod, "PerpScopePcallStats"));
+    p_testPcall = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "GThruster64SelfTestPcall"));
+    auto stats = reinterpret_cast<long long (*)(long long*)>(GetProcAddress(mod, "GThruster64PcallStats"));
     std::string hooked = Run(Script, false, true);
     long long taskRuns = 0, calls = stats(&taskRuns);
     printf("pcall hook: %s  (%lld lua_pcall calls seen, %lld task runs)\n", hooked.c_str(), calls, taskRuns);
@@ -673,7 +673,7 @@ int wmain(int argc, wchar_t** argv)
     // large-block allocator: install into this process's tier0, then the same script must
     // still give the same result and blocks of every kind must round-trip. Last, because
     // it cannot be removed.
-    auto bigInstall = reinterpret_cast<const char* (*)()>(GetProcAddress(mod, "PerpScopeSelfTestBigAlloc"));
+    auto bigInstall = reinterpret_cast<const char* (*)()>(GetProcAddress(mod, "GThruster64SelfTestBigAlloc"));
     const char* why = bigInstall();
     bool bigOk = !why;
     if (why) printf("large-block allocator: not installed: %s\n", why);

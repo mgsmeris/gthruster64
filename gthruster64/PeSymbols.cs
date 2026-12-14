@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace PerpScope;
+namespace GThruster64;
 
 /// <summary>
 /// Names code addresses without PDBs: function bounds come from the x64 .pdata

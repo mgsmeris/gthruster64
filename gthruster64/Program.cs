@@ -1,25 +1,25 @@
 using System.Globalization;
 
-namespace PerpScope;
+namespace GThruster64;
 
 static class Program
 {
     const string Usage = """
-perpscope - external frame profiler for Garry's Mod (ETW, no game memory access)
+gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory access)
 
-  perpscope capture [max-seconds] [--name NAME] [--interval-ms 1] [--now]
+  gthruster64 capture [max-seconds] [--name NAME] [--interval-ms 1] [--now]
       Record (admin) then analyze. Start it any time: it waits for the game,
       then F11 in game starts and stops the recording. F9 marks a stutter.
       max-seconds is a safety stop (default 600). --now starts immediately.
       Shows a live overlay over the game; --no-overlay turns it off, F6 hides it.
 
-  perpscope record [max-seconds] [--out FILE.etl] [--interval-ms 1] [--now]
+  gthruster64 record [max-seconds] [--out FILE.etl] [--interval-ms 1] [--now]
       Same, without the analysis.
 
-  perpscope live
+  gthruster64 live
       Overlay only (live frame times + where they go), no recording.
 
-  perpscope analyze FILE.etl [--out report.html] [--process gmod]
+  gthruster64 analyze FILE.etl [--out report.html] [--process gmod]
       Build the per-frame report (also writes FILE.summary.json).
 
 Captures are written to .\captures\ by default.
@@ -68,15 +68,15 @@ Captures are written to .\captures\ by default.
                     if (g == null) { Console.WriteLine("Garry's Mod is not running."); return 2; }
                     return Injector.Inject(g) ? 0 : 2;
                 }
-                case "re": // reverse engineering: perpscope re engine!sub_1DF188 [--callers]
+                case "re": // reverse engineering: gthruster64 re engine!sub_1DF188 [--callers]
                     Re.Run(opts.Positional[0], opts.Get("callers") != null, opts.Get("dis") != null,
                         opts.Get("len") is string l ? Convert.ToUInt32(l, 16) : 0);
                     return 0;
-                case "rexref": // debug: code referencing data: perpscope rexref datacache 6E6E0 [len]
+                case "rexref": // debug: code referencing data: gthruster64 rexref datacache 6E6E0 [len]
                     Re.DataRefs(opts.Positional[0], Convert.ToUInt32(opts.Positional[1], 16),
                         opts.Positional.Count > 2 ? Convert.ToUInt32(opts.Positional[2], 16) : 8);
                     return 0;
-                case "restr": // debug: functions referencing a string: perpscope restr lua_shared abort
+                case "restr": // debug: functions referencing a string: gthruster64 restr lua_shared abort
                     Re.StrRefs(opts.Positional[0], opts.Positional[1]);
                     return 0;
                 case "gcsites": // debug: write and print the GC call sites the module will time
@@ -105,7 +105,7 @@ Captures are written to .\captures\ by default.
 
     static string DefaultEtl(string name)
     {
-        // next to the tool (perpscope\captures), not the current directory: an admin
+        // next to the tool (gthruster64\captures), not the current directory: an admin
         // terminal starts in System32
         var dir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "captures"));
         Directory.CreateDirectory(dir);

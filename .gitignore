@@ -2,16 +2,16 @@
 SE2013-master/
 
 # Profiler traces and generated reports
-perpscope/captures/
-perpscope/report.html
+gthruster64/captures/
+gthruster64/report.html
 
 # Build output
-perpscope/bin/
-perpscope/obj/
-perpscope/native/obj/
+gthruster64/bin/
+gthruster64/obj/
+gthruster64/native/obj/
 
 # Distribution folder: build output and logs
-perpscope/dist/
+gthruster64/dist/
 
 *.log
 *.pdb

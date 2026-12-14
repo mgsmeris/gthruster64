@@ -4,7 +4,7 @@ using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
 using Microsoft.Diagnostics.Tracing.Session;
 
-namespace PerpScope;
+namespace GThruster64;
 
 /// <summary>One finished frame for the overlay. G holds ms per display group.</summary>
 sealed class LiveFrame
@@ -78,7 +78,7 @@ static class Live
 /// </summary>
 sealed class LiveMonitor : IDisposable
 {
-    const string SessionName = "perpscope-live";
+    const string SessionName = "gthruster64-live";
     TraceEventSession session;
     Thread worker, pidWatcher;
     volatile bool disposed;
@@ -141,7 +141,7 @@ sealed class LiveMonitor : IDisposable
         }
         src.AllEvents += OnAny;
 
-        worker = new Thread(() => { try { src.Process(); } catch { } }) { IsBackground = true, Name = "perpscope-live" };
+        worker = new Thread(() => { try { src.Process(); } catch { } }) { IsBackground = true, Name = "gthruster64-live" };
         worker.Start();
         pidWatcher = new Thread(WatchPid) { IsBackground = true };
         pidWatcher.Start();

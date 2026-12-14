@@ -1,4 +1,4 @@
-namespace PerpScope;
+namespace GThruster64;
 
 static class Cat
 {

@@ -2,13 +2,13 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace PerpScope;
+namespace GThruster64;
 
-/// <summary>Loads perpscope-ingame.dll into the game and toggles its profiler.</summary>
+/// <summary>Loads gthruster64-ingame.dll into the game and toggles its profiler.</summary>
 static class Injector
 {
-    public static string DllPath => Path.Combine(AppContext.BaseDirectory, "perpscope-ingame.dll");
-    const string ProfileEvent = @"Local\PerpScopeProfile";
+    public static string DllPath => Path.Combine(AppContext.BaseDirectory, "gthruster64-ingame.dll");
+    const string ProfileEvent = @"Local\GThruster64Profile";
 
     public static Process FindGame() =>
         Process.GetProcessesByName("gmod_win64").Concat(Process.GetProcessesByName("gmod")).FirstOrDefault();
@@ -16,14 +16,14 @@ static class Injector
     /// <summary>
     /// The game keeps a loaded DLL locked until it exits, so each build is injected as a
     /// copy named after its content hash: a rebuilt module loads next to the old one and
-    /// takes over from it (see the quit event in perpscope_dll.cpp).
+    /// takes over from it (see the quit event in gthruster64_dll.cpp).
     /// </summary>
     static string BuildCopy()
     {
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(DllPath)))[..10].ToLowerInvariant();
-        var copy = Path.Combine(AppContext.BaseDirectory, $"perpscope-ingame-{hash}.dll");
+        var copy = Path.Combine(AppContext.BaseDirectory, $"gthruster64-ingame-{hash}.dll");
         if (!File.Exists(copy)) File.Copy(DllPath, copy);
-        foreach (var old in Directory.GetFiles(AppContext.BaseDirectory, "perpscope-ingame-*.dll"))
+        foreach (var old in Directory.GetFiles(AppContext.BaseDirectory, "gthruster64-ingame-*.dll"))
             if (!old.Equals(copy, StringComparison.OrdinalIgnoreCase)) try { File.Delete(old); } catch { } // still loaded somewhere
         return copy;
     }
@@ -55,7 +55,7 @@ static class Injector
             CloseHandle(t);
             VirtualFreeEx(h, mem, IntPtr.Zero, 0x8000);
             bool ok = code != 0 || IsLoaded(p, dll); // exit code is the low 32 bits of the HMODULE
-            Console.WriteLine(ok ? "in-game module loaded (log: perpscope-dll.log next to perpscope.exe)" : "in-game module: LoadLibrary failed in the game");
+            Console.WriteLine(ok ? "in-game module loaded (log: gthruster64-dll.log next to gthruster64.exe)" : "in-game module: LoadLibrary failed in the game");
             return ok;
         }
         finally { CloseHandle(h); }

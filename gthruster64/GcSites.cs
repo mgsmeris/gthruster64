@@ -1,6 +1,6 @@
 using Iced.Intel;
 
-namespace PerpScope;
+namespace GThruster64;
 
 /// <summary>
 /// Finds the call sites in lua_shared.dll that the in-game module re-routes through its
@@ -12,7 +12,7 @@ namespace PerpScope;
 /// </summary>
 static class GcSites
 {
-    public const string FileName = "perpscope-gc-sites.txt";
+    public const string FileName = "gthruster64-gc-sites.txt";
 
     public static bool Write(string dir)
     {

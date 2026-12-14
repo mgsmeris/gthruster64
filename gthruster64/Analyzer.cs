@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Collections.Concurrent;
 
-namespace PerpScope;
+namespace GThruster64;
 
 static class Analyzer
 {
@@ -269,7 +269,7 @@ static class Analyzer
 
         var report = new ReportOut
         {
-            tool = "perpscope 0.2",
+            tool = "gthruster64 0.2",
             trace = Path.GetFileName(etlPath),
             created = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
             process = $"{cap.ProcessName} (pid {pid})",
@@ -332,7 +332,7 @@ static class Analyzer
     }
 
     /// <summary>
-    /// LuaJIT profiler samples from perpscope-ingame.dll: each callback stands for N ms in one VM
+    /// LuaJIT profiler samples from gthruster64-ingame.dll: each callback stands for N ms in one VM
     /// state, with the Lua stack ("file:line;..."). GC and JIT-compile time per frame tell
     /// whether the collector's atomic phase is behind the spikes; the frame below hook.lua
     /// names the gamemode hook doing the work.
@@ -358,7 +358,7 @@ static class Analyzer
         };
         static string Hook(string[] st)
         {
-            // the innermost dispatcher (GMod's hook.lua, then PERP's own sh_hook.lua): the
+            // the innermost dispatcher (GMod's hook.lua, then a gamemode's own sh_hook.lua): the
             // frame it calls is the hook function doing the work
             for (int i = st.Length - 2; i >= 0; i--) if (st[i].Contains("hook.lua")) return st[i + 1];
             if (st.Length > 0 && st[^1].Contains("hook.lua")) return st[^1] + "  (in the dispatcher itself)";
@@ -637,7 +637,7 @@ sealed class Symbolizer
 
 sealed class Flame
 {
-    sealed class Node { public Dictionary<string, Node> Kids = new(); public double Ms; public int Cat = PerpScope.Cat.Other; }
+    sealed class Node { public Dictionary<string, Node> Kids = new(); public double Ms; public int Cat = GThruster64.Cat.Other; }
     readonly Node root = new();
     public double Total => root.Ms;
 

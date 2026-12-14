@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Iced.Intel;
 
-namespace PerpScope;
+namespace GThruster64;
 
 /// <summary>
 /// Static look at one function in a game DLL, to match it against Source SDK 2013 /
@@ -161,7 +161,7 @@ static class Re
         throw new FileNotFoundException($"{file} not found in the GMod folders");
     }
 
-    /// <summary>perpscope re module!sub_1DF188 [--callers]</summary>
+    /// <summary>gthruster64 re module!sub_1DF188 [--callers]</summary>
     public static void Run(string target, bool callers, bool dis = false, uint len = 0)
     {
         var parts = target.Split('!');
@@ -222,7 +222,7 @@ static class Re
         }
     }
 
-/// <summary>perpscope restr module text: functions that reference a string containing text.</summary>
+/// <summary>gthruster64 restr module text: functions that reference a string containing text.</summary>
     public static void StrRefs(string module, string text)
     {
         var img = new PeImage(FindDll(module));
@@ -239,7 +239,7 @@ static class Re
         }
     }
 
-    /// <summary>perpscope rexref module RVA [LEN]: instructions that reference data in [RVA, RVA+LEN).</summary>
+    /// <summary>gthruster64 rexref module RVA [LEN]: instructions that reference data in [RVA, RVA+LEN).</summary>
     public static void DataRefs(string module, uint rva, uint len)
     {
         var img = new PeImage(FindDll(module));
