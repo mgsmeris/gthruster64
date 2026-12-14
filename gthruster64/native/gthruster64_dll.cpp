@@ -31,6 +31,8 @@
 #include "jobpool.h"
 #include "bones.h"
 #include "jitstat.h"
+#include "d3d9layer.h"
+static void LogD3d9();
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "GThruster64-InGame",
@@ -1664,7 +1666,7 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
@@ -2019,6 +2021,7 @@ R"(  |___/)",
     struct Row { bool active; const char* name; const char* what; };
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
+        { d3dl::g_layered > 0,    "Direct3D 9 layer",        "census for the D3D12 backend" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
@@ -2133,6 +2136,19 @@ static DWORD WINAPI Main(LPVOID)
     }
 }
 
+// From the loader notification, while d3d9.dll is being loaded (under the loader lock).
+static void ReportD3d9(bool ok, const char* why)
+{
+    Log(ok ? "d3d9 layer: %s" : "d3d9 layer: system Direct3D 9 kept: %s", why);
+}
+
+// D3D9 census (d3d9layer.h): calls and time in D3D9 and the driver, per 30 s window.
+static void LogD3d9()
+{
+    if (!d3dl::g_layered) return;
+    d3dl::Report([](const char* line) { Log("%s", line); }, 30.0);
+}
+
 // From the loader notification, while lua_shared.dll is being loaded (under the loader lock).
 static void ReportNewVm(bool ok, const char* why)
 {
@@ -2153,8 +2169,18 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         {
             char why[200];
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
-            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
+            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
+        }
+        if (OptionOn("d3d9_census"))
+        {
+            // the wrappers' code is in this module: it stays loaded once the layer is armed
+            char why[200];
+            HMODULE pinned;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
+                Log("d3d9 layer: not armed (could not pin the module)");
+            else if (d3dl::Arm(L"shaderapidx9.dll", ReportD3d9, why, sizeof why)) Log("d3d9 layer: %s", why);
+            else Log("d3d9 layer: not possible in this game: %s (start it with: gthruster64 launch)", why);
         }
         CloseHandle(CreateThread(nullptr, 0, Main, nullptr, 0, nullptr));
     }
