@@ -524,8 +524,14 @@ static void gc_call_finalizer(global_State *g, lua_State *L,
   if (LJ_FR2) setnilV(top++);
   setgcV(VL, top, o, ~o->gch.gct);
   VL->top = top+1;
+#if LUAJIT_GMOD
+  gmod_vmthread_enter(VL, L);  /* gthruster64: see lj_gmod.h. */
+#endif
   errcode = lj_vm_pcall(VL, top, 1+0, -1);  /* Stack: |mo|o| -> | */
   setgcref(g->cur_L, obj2gco(L));
+#if LUAJIT_GMOD
+  gmod_vmthread_leave(VL, L);
+#endif
   hook_restore(g, oldh);
   if (LJ_HASPROFILE && (oldh & HOOK_PROFILE)) lj_dispatch_update(g, 0);
   g->gc.threshold = oldt;  /* Restore GC threshold. */

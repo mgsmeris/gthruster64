@@ -15,6 +15,9 @@
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_vmevent.h"
+#if LUAJIT_GMOD
+#include "lj_gmod.h"
+#endif
 
 ptrdiff_t lj_vmevent_prepare(lua_State *L, VMEvent ev)
 {
@@ -44,6 +47,9 @@ void lj_vmevent_call(lua_State *L, ptrdiff_t argbase)
   int status;
   g->vmevmask = 0;  /* Disable all events. */
   hook_vmevent(g);
+#if LUAJIT_GMOD
+  gmod_vmthread_enter(L, oldL);  /* gthruster64: L is the VM thread (lj_gmod.h). */
+#endif
   status = lj_vm_pcall(L, restorestack(L, argbase), 0+1, 0);
   if (LJ_UNLIKELY(status)) {
     /* Really shouldn't use stderr here, but where else to complain? */
@@ -53,6 +59,9 @@ void lj_vmevent_call(lua_State *L, ptrdiff_t argbase)
     fputc('\n', stderr);
   }
   setgcref(g->cur_L, obj2gco(oldL));
+#if LUAJIT_GMOD
+  if (oldL != L) gmod_vmthread_leave(L, oldL);
+#endif
 #if LJ_HASJIT
   G2J(g)->L = oldL;
 #endif

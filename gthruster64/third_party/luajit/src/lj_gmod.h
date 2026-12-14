@@ -42,6 +42,29 @@ static LJ_AINLINE void gmod_msg(void *lb, const char *s, size_t len)
   ((void (*)(void *, const char *, ...))gmod_vtable(lb)[101])(lb, "%.*s", (int)len, s);
 }
 
+/* -- The VM thread -------------------------------------------------------
+** LuaJIT 2.1 runs __gc finalizers and VM event handlers on a thread of its own
+** (g->vmthref); beta3, which GMod ships, ran them on the running thread. The VM
+** thread is made inside luaL_newstate, before GMod stores its ILuaBase* in the
+** main thread (stock aad0), so its +0x78 stays null, and every GMod binding
+** reads it first: a __gc in a GMod binding crashed. Before such a call the VM
+** thread gets the ILuaBase*; afterwards the interface points at the running
+** thread again (the binding's prologue made it the VM thread), as it did when
+** beta3 ran the call on that thread.
+*/
+static LJ_AINLINE void gmod_vmthread_enter(lua_State *VL, lua_State *L)
+{
+  global_State *g = G(VL);
+  VL->gmod_luabase = L && L->gmod_luabase ? L->gmod_luabase :
+					     mainthread(g)->gmod_luabase;
+}
+
+/* L may be null (no running thread while lua_close runs handlers). */
+static LJ_AINLINE void gmod_vmthread_leave(lua_State *VL, lua_State *L)
+{
+  if (L && VL->gmod_luabase) gmod_setstate(VL->gmod_luabase, L);
+}
+
 /* -- Userdata off the finalizer walk -----------------------------------------
 ** The atomic GC phase walks every userdata (lj_gc_separateudata) to find those
 ** with a __gc metamethod; GMod makes hundreds of thousands of Vector/Angle

@@ -233,6 +233,35 @@ static void CaseLua(lua_State* L)
     V<void>(Call, 0, -1);
 }
 
+// A finalizer that is a GMod binding: its prologue reads the ILuaBase* at L+0x78 and calls
+// SetState(L), as every lua_CFunction in client.dll/server.dll does (the in-game crash of the
+// first new-VM test: LuaJIT 2.1 runs __gc on its own VM thread, whose +0x78 was null).
+static int g_gcRuns, g_gcNoBase;
+static int GcBinding(lua_State* L)
+{
+    auto lb = *reinterpret_cast<Iface**>(reinterpret_cast<char*>(L) + 0x78);
+    g_gcRuns++;
+    if (!lb) { g_gcNoBase++; return 0; }
+    reinterpret_cast<void (*)(Iface*, lua_State*)>(lb->vtbl[SetState])(lb, L);
+    return 0;
+}
+static void CaseGcBinding(lua_State* L)
+{
+    g_gcRuns = g_gcNoBase = 0;
+    V<void>(CreateTable); V<void>(PushCFunction, &GcBinding); V<void>(SetField, -2, "__gc");
+    for (int i = 0; i < 3; i++) { V<void*>(NewUserdata, 16u); V<void>(Push, 1); V<void>(SetMetaTable, -2); V<void>(Pop, 1); }
+    Load(L, "collectgarbage() collectgarbage()");
+    V<void>(Call, 0, 0);
+    V<void>(PushNumber, (double)g_gcRuns); V<void>(PushNumber, (double)g_gcNoBase);
+    V<void>(PushBool, g_if.L == L);   // the interface is back on the thread that ran the GC
+    // the same from a coroutine: the finalizers run while it is the running thread
+    for (int i = 0; i < 2; i++) { V<void*>(NewUserdata, 16u); V<void>(Push, 1); V<void>(SetMetaTable, -2); V<void>(Pop, 1); }
+    Load(L, "local co = coroutine.create(function() collectgarbage() collectgarbage() return 1 end) "
+            "local ok, v = coroutine.resume(co) return ok, v");
+    V<void>(Call, 0, 2);
+    V<void>(PushNumber, (double)g_gcRuns); V<void>(PushNumber, (double)g_gcNoBase);
+}
+
 struct Case { const char* name; void (*fn)(lua_State*); };
 static const Case Cases[] = {
     { "stack", CaseStack }, { "table", CaseTable }, { "next", CaseNext }, { "insert/remove/equal", CaseMove },
@@ -241,6 +270,7 @@ static const Case Cases[] = {
     { "CheckString/Number", CaseCheckOk }, { "ThrowError", CaseThrow }, { "ArgError", CaseArgError },
     { "CheckType error", CaseCheckType }, { "Call/PCall", CaseCalls }, { "metatable types", CaseMeta },
     { "Set/GetMetaTable", CaseMetaTable }, { "Vector/Angle", CaseVector }, { "Lua: newproxy, coroutines, libs", CaseLua },
+    { "__gc in a GMod binding", CaseGcBinding },
 
 };
 

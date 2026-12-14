@@ -210,3 +210,24 @@ The results arrive through a hook the module sets. They count as sites in the mo
   - "relink (in the VM): 300000 userdata moved" for 300000 Vector-like userdata.
 
 Not tested yet: any of it in the game.
+
+## First in-game test: crash at world load, fixed (14 Dec 2026)
+**What happened.** Started with `gthruster64 launch` and `lua_vm=1`. The swap went in before GMod's first Lua state, and the main menu ran on the new VM. Loading a map crashed: an access violation in `server.dll` +14986d.
+
+**From GMod's minidump** (`garrysmod/crashes`, read with a small parser; module frames resolved through a map file of the same build):
+- the parser allocated a string, which ran a GC step;
+- the GC step ran a finalizer (`gc_finalize` → `lj_BC_FUNCC`);
+- the finalizer was a `server.dll` binding, whose prologue reads `L+0x78` and calls `SetState(L)`;
+- `L+0x78` was null.
+
+The `lua_State` was not the main thread: the dispatch-table register put the main thread below it.
+
+**Cause.** LuaJIT 2.1 runs `__gc` finalizers and VM event handlers on its own VM thread (`g->vmthref`), unlike beta3, which ran them on the running thread. The VM thread is created inside `luaL_newstate`, before GMod stores its `ILuaBase*` in the main thread (stock `aad0`: `SetState(L)`, then `L+0x78 = this`). So its `+0x78` stayed null.
+
+**Fix** (`lj_gmod.h`: `gmod_vmthread_enter` / `gmod_vmthread_leave`, used in `gc_call_finalizer` and `lj_vmevent_call`):
+- before the call, the VM thread gets the running thread's `ILuaBase*`;
+- after it, the interface is set back to the running thread (the binding's `SetState` had pointed it at the VM thread). GMod's C++ code that set off the GC step then keeps using the right stack, as with beta3.
+
+**Test.** vmslots case "__gc in a GMod binding": userdata with a C finalizer that runs GMod's prologue, collected from the main thread and from a coroutine.
+- Before the fix: all 5 finalizers ran without an `ILuaBase*`.
+- Now: the results equal the stock VM, 21 of 21 interface cases.
