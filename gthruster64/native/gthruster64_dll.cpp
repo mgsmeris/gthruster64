@@ -825,17 +825,6 @@ static bool VprofResolve()
     return true;
 }
 
-static void VprofStart()
-{
-    static bool reading = false;   // on already (started by someone else): only read it
-    if (g_vpStarted || reading || !VprofResolve()) return;
-    if (g_vp.enabled(g_vp.prof)) { reading = true; Log("vprof: already on (someone else started it), reading only"); }
-    else { g_vp.start(g_vp.prof); g_vpStarted = true; }
-    g_vpFrames = g_vp.frames(g_vp.prof);
-    Log("vprof: on (target thread %llu, game thread %lu)",
-        *reinterpret_cast<unsigned long long*>(static_cast<char*>(g_vp.prof) + 0x2200), GetCurrentThreadId());
-}
-
 static void VprofStop()
 {
     if (!g_vpStarted) return;
@@ -873,6 +862,23 @@ static void VprofReportGuarded(double rootMs, int frames)
 {
     __try { VprofWalk(g_vp.root(g_vp.prof), 0, rootMs, frames); }
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("vprof: walk failed, turning it off"); VprofStop(); }
+}
+
+static void VprofStart()
+{
+    static bool reading = false;   // on already (started by someone else): only read it
+    if (g_vpStarted || reading || !VprofResolve()) return;
+    if (g_vp.enabled(g_vp.prof)) { reading = true; Log("vprof: already on (someone else started it), reading only"); }
+    else { g_vp.start(g_vp.prof); g_vpStarted = true; }
+    g_vpFrames = g_vp.frames(g_vp.prof);
+    // Baseline of every node: the profile keeps totals from before (an earlier instance's
+    // session, or time spent while someone else had it on), which the first report would
+    // otherwise divide by its own frame count.
+    g_vpLast.clear();
+    g_vpLast[g_vp.root(g_vp.prof)].ms = g_vp.total(g_vp.root(g_vp.prof));
+    VprofReportGuarded(1e300, 1);
+    Log("vprof: on (target thread %llu, game thread %lu)",
+        *reinterpret_cast<unsigned long long*>(static_cast<char*>(g_vp.prof) + 0x2200), GetCurrentThreadId());
 }
 
 static void VprofReport()
@@ -1834,8 +1840,6 @@ static DWORD WINAPI Main(LPVOID)
         const char* why = InstallBigAlloc();
         Log(why ? "large-block allocator not installed: %s" : "large-block allocator installed%s", why ? why : "");
     }
-    if (OptionOn("lookup_cache"))
-        if (const char* why = InstallLookupCache()) Log("lookup cache not installed: %s", why);
 
     // A newer build injected into the same game takes over: it signals the quit event,
     // the running instance stops its profiler and releases the mutex.
@@ -1848,6 +1852,10 @@ static DWORD WINAPI Main(LPVOID)
     DWORD w = owner ? WaitForSingleObject(owner, 5000) : WAIT_FAILED;
     if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) { Log("older instance did not hand over; exiting"); return 0; }
     if (quit) ResetEvent(quit);
+    // after the hand-over: an older instance removes its file system hooks before it
+    // releases the mutex, so the slots are back to the stock functions here
+    if (OptionOn("lookup_cache"))
+        if (const char* why = InstallLookupCache()) Log("lookup cache not installed: %s", why);
     if (!PatchPcall(lua)) { Log("no way to run work on the game thread; exiting"); ReleaseMutex(owner); return 0; }
 
     // gthruster64 (elevated) sets this while it records; open-only fallback if it made it first
