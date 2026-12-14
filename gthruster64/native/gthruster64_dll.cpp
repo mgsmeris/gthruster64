@@ -32,6 +32,7 @@
 #include "bones.h"
 #include "jitstat.h"
 #include "d3d9layer.h"
+#include "d3d9on12.h"
 static void LogD3d9();
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
@@ -2021,7 +2022,8 @@ R"(  |___/)",
     struct Row { bool active; const char* name; const char* what; };
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
-        { d3dl::g_layered > 0,    "Direct3D 9 layer",        "census for the D3D12 backend" },
+        { d12::g_devices > 0,     "Direct3D 12 renderer",    "D3D9 calls drawn through D3D12" },
+        { d3dl::g_layered > 0 && !d12::g_devices, "Direct3D 9 layer", "census for the D3D12 backend" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
@@ -2145,6 +2147,19 @@ static void ReportD3d9(bool ok, const char* why)
 // D3D9 census (d3d9layer.h): calls and time in D3D9 and the driver, per 30 s window.
 static void LogD3d9()
 {
+    if (d12::g_devices)
+    {
+        // per 30 s window: what the D3D12 device did, and its first-use costs
+        static uint64_t last[10];
+        auto& s = d12::g_stats;
+        uint64_t now[10] = { s.draws, s.drawsSkipped, s.shadersCompiled, s.shaderMs, s.psoCreated, s.psoMs, s.uploads, s.uploadBytes, s.flushes, s.waits };
+        uint64_t d[10];
+        for (int i = 0; i < 10; i++) { d[i] = now[i] - last[i]; last[i] = now[i]; }
+        Log("d3d12: %llu draws (%llu skipped: no shader), %llu shader variants compiled in %llu ms, %llu pipeline states in %llu ms, "
+            "%llu uploads (%.1f MB), %llu submits, %llu CPU waits on the GPU",
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] / 1048576.0, d[8], d[9]);
+        return;
+    }
     if (!d3dl::g_layered) return;
     d3dl::Report([](const char* line) { Log("%s", line); }, 30.0);
 }
@@ -2172,7 +2187,19 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
             if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
         }
-        if (OptionOn("d3d9_census"))
+        if (OptionOn("render_d3d12"))
+        {
+            // shaderapidx9 gets the D3D12 device (d3d9on12.h); the system device if it cannot be made
+            char why[200];
+            HMODULE pinned;
+            d12::g_log = [](const char* line) { Log("%s", line); };
+            d3dl::g_replace = [](IDirect3D9* sys) -> IDirect3D9* { return new d12::Direct3D9(sys); };
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
+                Log("d3d12: not armed (could not pin the module)");
+            else if (d3dl::Arm(L"shaderapidx9.dll", ReportD3d9, why, sizeof why)) Log("d3d12: %s", why);
+            else Log("d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
+        }
+        else if (OptionOn("d3d9_census"))
         {
             // the wrappers' code is in this module: it stays loaded once the layer is armed
             char why[200];

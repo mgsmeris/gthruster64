@@ -253,6 +253,9 @@ inline DWORD g_exportRva;            // its original value
 inline wchar_t g_forModule[64] = L"shaderapidx9.dll";
 inline void (*g_report)(bool ok, const char* why);
 inline std::atomic<long> g_layered, g_passed;
+// When set, shaderapidx9 gets what this returns for the system object instead of the census
+// wrapper (the D3D12 device, d3d9on12.h). It owns the system object; nullptr keeps the wrapper.
+inline IDirect3D9* (*g_replace)(IDirect3D9* sys);
 
 inline bool CallerIs(void* ret)
 {
@@ -270,6 +273,8 @@ inline IDirect3D9* WINAPI Create9(UINT sdk)
     IDirect3D9* real = g_realCreate(sdk);
     if (!real || !CallerIs(_ReturnAddress())) { g_passed++; return real; }
     g_layered++;
+    if (g_replace)
+        if (IDirect3D9* r = g_replace(real)) return r;
     return Wrap(real);
 }
 
