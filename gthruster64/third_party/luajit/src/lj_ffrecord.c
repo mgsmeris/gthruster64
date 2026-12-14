@@ -1502,6 +1502,10 @@ static void LJ_FASTCALL recff_table_insert(jit_State *J, RecordFFData *rd)
       setintV(&ix.keyv, lj_tab_len(t) + 1);
       ix.idxchain = 0;
       lj_record_idx(J, &ix);  /* Set new value. */
+#if LUAJIT_GMOD
+      J->base[0] = ix.key;  /* gthruster64: returns the position (lib_table.c). */
+      rd->nres = 1;
+#endif
     } else {  /* Complex case: insert in the middle. */
       recff_nyiu(J, rd);
       return;

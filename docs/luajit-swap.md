@@ -231,3 +231,18 @@ The `lua_State` was not the main thread: the dispatch-table register put the mai
 **Test.** vmslots case "__gc in a GMod binding": userdata with a C finalizer that runs GMod's prologue, collected from the main thread and from a coroutine.
 - Before the fix: all 5 finalizers ran without an `ILuaBase*`.
 - Now: the results equal the stock VM, 21 of 21 interface cases.
+
+## Second in-game test: in game, Lua errors from table.insert, fixed (14 Dec 2026)
+**What happened.** The map loaded and the game ran on the new VM. GMod's scripts then raised errors:
+- `dcombobox.lua:143: table index is nil`;
+- `undo.lua:357: bad argument #1 to 'WriteInt'`.
+
+**Cause.** Both scripts use the result of `table.insert`. GMod's VM returns the position it inserted at; stock LuaJIT returns nothing. The step 2 audit missed it.
+
+**Fix** (`lib_table.c`): `table.insert` returns the position. The JIT recorder (`lj_ffrecord.c`) returns it from compiled appends too.
+
+**Tests added to vmdiff:**
+- the return values of the standard libraries (table, base, string, math, coroutine, bit, os, debug), including hot insert loops that the JIT compiles;
+- the names and types of everything in `_G`, `string`, `table`, `math`, `os`, `debug`, `coroutine`, `bit` and `package`.
+
+Only `table.insert` differed. Now 124 of 124 cases are equal.

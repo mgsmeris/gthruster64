@@ -102,7 +102,14 @@ LJLIB_CF(table_insert)		LJLIB_REC(.)
     copyTV(L, dst, L->top-1);  /* Set new value. */
     lj_gc_barriert(L, t, dst);
   }
+#if LUAJIT_GMOD
+  /* gthruster64: GMod's table.insert returns the position it inserted at
+  ** (lua/vgui/dcombobox.lua and includes/modules/undo.lua use it). */
+  setintV(L->top++, i);
+  return 1;
+#else
   return 0;
+#endif
 }
 
 LJLIB_LUA(table_remove) /*
