@@ -52,6 +52,14 @@ static class GcSites
             ("engine", false, 0xEB9F7, 0xF6600, "world lists"),
             ("engine", false, 0xEBA22, 0xF6600, "world lists (2)"),
             ("engine", false, 0xF0B3A, 0xF4AA0, "leaves in box"),
+            // world shadow decals, engine CShadowMgr::RenderShadows (sub_150850): one
+            // RenderShadowList (sub_150120) per queued shadow, and the steps inside it
+            ("engine", false, 0x1508FB, 0x150120, "shadows: render list"),
+            ("engine", false, 0x1503AF, 0x14C690, "shadows: generate render info"),
+            ("engine", false, 0x15058C, 0x07FE90, "shadows: step 7FE90"),
+            ("engine", false, 0x1505A0, 0x147240, "shadows: step 147240"),
+            ("engine", false, 0x150603, 0x0D8980, "shadows: step D8980"),
+            ("engine", false, 0x1507C9, 0x14F3D0, "shadows: step 14F3D0"),
             ("client", false, 0x298D53, 0x297ED0, "particles: old-style sim"),
             ("client", false, 0x298D0C, 0x432AA0, "particles: bbox"),
             ("client", false, 0x298F0E, 0x298FC0, "particles: new-style"),
