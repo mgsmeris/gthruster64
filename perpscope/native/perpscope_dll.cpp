@@ -1343,6 +1343,25 @@ static void LogBones()
     if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback or manipulator)", t, g);
 }
 
+// The ConVar UpdateNewEffects (client 298FC0) reads at 299298 to choose serial or parallel
+// particle simulation; logged once with its name so the choice is known, not guessed.
+static void LogParticleThreading()   // game thread
+{
+    static bool done;
+    if (done) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;
+    done = true;
+    __try
+    {
+        auto cv = *reinterpret_cast<unsigned char**>(cl + 0xA31CB8);
+        auto name = *reinterpret_cast<const char**>(cv + 0x18);
+        Log("particles: %s = %d (UpdateNewEffects %s)", name, *reinterpret_cast<int*>(cv + 0x58),
+            *reinterpret_cast<int*>(cv + 0x58) ? "parallel" : "serial");
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log("particles: threading convar unreadable"); }
+}
+
 // JIT state (jitstat.h): sampled once a second on the game thread, reported every 30 s.
 static jitstat::State g_jitLast;
 
@@ -1447,7 +1466,7 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogJit();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogJit(); LogParticleThreading();
     }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)

@@ -56,6 +56,14 @@ static class GcSites
             ("client", false, 0x298D0C, 0x432AA0, "particles: bbox"),
             ("client", false, 0x298F0E, 0x298FC0, "particles: new-style"),
             ("client", false, 0x298EF6, 0x298FC0, "particles: new-style (steps)"),
+            // inside UpdateNewEffects (sub_298FC0), GMod's build: the virtual Update loop at
+            // 2990C9 is not timed (indirect call); it is the remainder of "new-style".
+            ("client", false, 0x299264, 0x294E70, "particles: early retire"),
+            ("client", false, 0x299279, 0x293540, "particles: rebuild sim list"),
+            ("client", false, 0x299293, 0x2292C0, "particles: dirty partition"),
+            ("client", false, 0x299309, 0x296880, "particles: simulate (serial)"),
+            ("client", false, 0x29935E, 0x297AC0, "particles: simulate (parallel)"),
+            ("client", false, 0x299373, 0x29AE90, "particles: detect changes"),
             ("client", true, 0x67F3B0, 0x108A00, "lua emitter: simulate"),
             ("client", true, 0x67F3B8, 0x1082E0, "lua emitter: render"),
             ("client", true, 0x6DF4E8, 0x29A210, "simple emitter: simulate"),
