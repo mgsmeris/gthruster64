@@ -603,6 +603,88 @@ void Teardown(Ctx& c)
     c.rt->Release(); c.ds->Release(); c.decl->Release(); c.vb->Release();
 }
 
+// ---------------------------------------------------------------- submission benchmark
+
+// A frame shaped like Source's: many small indexed draws, each with its own vertex constants
+// (a matrix) and pixel constants, textures changing every few draws, blend and sampler state
+// now and then, shaders and buffers switching every few dozen. The GPU work is tiny, so the
+// time is what the calling thread spends submitting. Returns ms per frame (calling thread).
+const char* kVsBench = R"(
+float4x4 m : register(c20); float4 tint : register(c24);
+struct O { float4 p : POSITION; float4 c : COLOR0; float2 t : TEXCOORD0; };
+O main(float4 p : POSITION, float4 c : COLOR0, float2 t : TEXCOORD0) { O o; o.p = mul(p, m); o.c = c * tint; o.t = t; return o; })";
+const char* kPsBench[4] = {
+    "sampler2D a : register(s0); float4 k[2] : register(c0); float4 main(float4 c : COLOR0, float2 t : TEXCOORD0) : COLOR { return tex2D(a, t) * c * k[0] + k[1]; }",
+    "sampler2D a : register(s0); sampler2D b : register(s1); float4 k[2] : register(c0); float4 main(float4 c : COLOR0, float2 t : TEXCOORD0) : COLOR { return tex2D(a, t) * tex2D(b, t * 2) * k[0] + c * k[1]; }",
+    "sampler2D a : register(s0); float4 k[2] : register(c0); float4 main(float4 c : COLOR0, float2 t : TEXCOORD0) : COLOR { float4 x = tex2D(a, t); return lerp(x, c, k[0].x) + k[1]; }",
+    "sampler2D a : register(s0); sampler2D b : register(s1); float4 k[2] : register(c0); float4 main(float2 t : TEXCOORD0) : COLOR { return tex2D(a, t) + tex2D(b, t) * k[0]; }" };
+
+// busy: if given, gets the calling thread's ms per frame without the time it waited for the
+// command stream thread
+double Bench(IDirect3DDevice9* d, int frames, int draws, double* busy = nullptr)
+{
+    std::atomic<uint64_t>* waitNs = nullptr;
+    if (busy) { auto* x = static_cast<d12::Device9*>(d); if (x->cs) waitNs = &x->cs->waitNs; }
+    uint64_t waited = 0;
+    Ctx c;
+    Setup(c, d);
+    IDirect3DTexture9* tex[8];
+    for (int i = 0; i < 8; i++) tex[i] = Checker(c, 64, 0, D3DFMT_A8R8G8B8, i + 1);
+    IDirect3DVertexBuffer9* vb[2]; IDirect3DIndexBuffer9* ib[2];
+    for (int k = 0; k < 2; k++)
+    {
+        d->CreateVertexBuffer(4096 * sizeof(Vtx), D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &vb[k], nullptr); c.Keep(vb[k]);
+        Vtx* v; vb[k]->Lock(0, 0, reinterpret_cast<void**>(&v), 0);
+        for (int i = 0; i < 4096; i++) { float x = (i % 64) / 32.0f - 1, y = (i / 64) / 32.0f - 1; v[i] = { x, y, 0.5f, 1, D3DCOLOR(0xFF000000 | i * 2654435761u), float(i & 1), float(i >> 1 & 1) }; }
+        vb[k]->Unlock();
+        d->CreateIndexBuffer(6 * 1024 * 2, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib[k], nullptr); c.Keep(ib[k]);
+        uint16_t* p; ib[k]->Lock(0, 0, reinterpret_cast<void**>(&p), 0);
+        for (int q = 0; q < 1024; q++) { uint16_t b = uint16_t(q * 4 % 4000); uint16_t t[6] = { b, uint16_t(b + 1), uint16_t(b + 64), uint16_t(b + 1), uint16_t(b + 65), uint16_t(b + 64) }; memcpy(p + q * 6, t, 12); }
+        ib[k]->Unlock();
+    }
+    IDirect3DVertexShader9* vs = c.Vs(kVsBench);
+    IDirect3DPixelShader9* ps[4];
+    for (int i = 0; i < 4; i++) ps[i] = c.Ps(kPsBench[i]);
+    double total = 0;
+    int warm = 5;
+    for (int f = 0; f < frames + warm; f++)
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t w0 = waitNs ? waitNs->load() : 0;
+        d->BeginScene();
+        d->SetRenderTarget(0, c.rt);
+        d->SetDepthStencilSurface(c.ds);
+        d->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1, 0);
+        d->SetVertexDeclaration(c.decl);
+        d->SetVertexShader(vs);
+        d->SetRenderState(D3DRS_ZENABLE, TRUE); d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE); d->SetRenderState(D3DRS_LIGHTING, FALSE);
+        for (int i = 0; i < draws; i++)
+        {
+            if (i % 40 == 0) { d->SetPixelShader(ps[(i / 40) & 3]); d->SetStreamSource(0, vb[(i / 40) & 1], 0, sizeof(Vtx)); d->SetIndices(ib[(i / 80) & 1]); }
+            if (i % 3 == 0) { d->SetTexture(0, tex[i % 8]); d->SetTexture(1, tex[(i + 3) % 8]); }
+            if (i % 10 == 0)
+            {
+                d->SetRenderState(D3DRS_ALPHABLENDENABLE, (i / 10) & 1);
+                d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA); d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+                d->SetSamplerState(0, D3DSAMP_MINFILTER, (i / 20) & 1 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+            }
+            float s = 0.02f, x = (i % 97) / 48.0f - 1, y = (i % 89) / 44.0f - 1;
+            float m[20] = { s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1, 0, x, y, 0, 1, 1, 1, 1, 1 };
+            d->SetVertexShaderConstantF(20, m, 5);
+            float k[8] = { 1, 1, 1, 1, float(i & 7) / 8.0f, 0, 0, 0 };
+            d->SetPixelShaderConstantF(0, k, 2);
+            d->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, 0, 0, 4096, (i % 1000) * 6, 2);
+        }
+        d->EndScene();
+        d->Present(nullptr, nullptr, nullptr, nullptr);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (f >= warm) { total += ms; if (waitNs) waited += waitNs->load() - w0; }
+    }
+    Teardown(c);
+    if (busy) *busy = (total - waited / 1e6) / frames;
+    return total / frames;
+}
+
 void Dump(const char* dir, const char* tag, int scene, const std::vector<uint32_t>& px)
 {
     if (!dir || px.size() < W * H) return;
@@ -620,6 +702,7 @@ int main(int argc, char** argv)
 {
     int only = -1, frames = 4;
     bool msaa = false;
+    int bench = 0;   // draws per frame
     const char* dump = nullptr;
     for (int i = 1; i < argc; i++)
     {
@@ -628,6 +711,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--debug")) d12::g_debugLayer = true;
         else if (!strcmp(argv[i], "--msaa")) msaa = true;
+        else if (!strcmp(argv[i], "--threaded")) d12::g_threaded = true;
+        else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
     }
     d12::g_log = [](const char* s) { printf("  [d12] %s\n", s); };
     HWND wnd = MakeWindow();
@@ -640,6 +725,29 @@ int main(int argc, char** argv)
     if (!ref || !dev) return 2;
     if (d12::g_fallbacks) { printf("the Direct3D 12 device was not created (fell back to Direct3D 9)\n"); return 2; }
 
+    if (bench)
+    {
+        // each device twice, alternating, so clocks and caches settle; the second run counts
+        // then the same on a device with the command stream thread
+        bool threadedOnly = d12::g_threaded;
+        double r9 = 0, r12 = 0, rT = 0, busy = 0;
+        if (!threadedOnly)
+            for (int round = 0; round < 2; round++) { r9 = Bench(ref, 100, bench); r12 = Bench(dev, 100, bench); }
+        dev->Release();
+        d12::g_threaded = true;
+        dev = MakeDevice(ours, MakeWindow(), msaa);   // a window of its own: the old swap chain may still hold the first
+        if (!dev || d12::g_fallbacks) { printf("the threaded Direct3D 12 device was not created\n"); return 2; }
+        for (int round = 0; round < 2; round++) rT = Bench(dev, 100, bench, &busy);
+        auto& st = d12::g_stats;
+        auto* cs = static_cast<d12::Device9*>(dev)->cs;
+        printf("submission, %d draws per frame, 100 frames, ms per frame on the calling thread:\n", bench);
+        if (!threadedOnly) printf("  Direct3D 9 %.2f, Direct3D 12 %.2f\n", r9, r12);
+        printf("  Direct3D 12 threaded %.2f per frame, of which recording %.2f (the rest waits for the worker)\n", rT, busy);
+        printf("d3d12: %llu submits, %llu CPU waits on the GPU; command stream %llu chunks, %llu caller waits\n", (unsigned long long)st.flushes.load(), (unsigned long long)st.waits.load(),
+               (unsigned long long)cs->chunks.load(), (unsigned long long)cs->waits.load());
+        dev->Release(); ref->Release(); ours->Release();
+        return 0;
+    }
     auto scenes = Scenes();
     int pass = 0, run = 0;
     double tRef = 0, tDev = 0;

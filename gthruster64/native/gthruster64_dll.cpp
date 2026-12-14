@@ -2022,7 +2022,7 @@ R"(  |___/)",
     struct Row { bool active; const char* name; const char* what; };
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
-        { d12::g_devices > 0,     "Direct3D 12 renderer",    "D3D9 calls drawn through D3D12" },
+        { d12::g_devices > 0,     "Direct3D 12 renderer",    d12::g_threaded ? "D3D9 calls drawn through D3D12, on its own thread" : "D3D9 calls drawn through D3D12" },
         { d3dl::g_layered > 0 && !d12::g_devices, "Direct3D 9 layer", "census for the D3D12 backend" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
@@ -2150,14 +2150,17 @@ static void LogD3d9()
     if (d12::g_devices)
     {
         // per 30 s window: what the D3D12 device did, and its first-use costs
-        static uint64_t last[10];
+        static uint64_t last[13];
         auto& s = d12::g_stats;
-        uint64_t now[10] = { s.draws, s.drawsSkipped, s.shadersCompiled, s.shaderMs, s.psoCreated, s.psoMs, s.uploads, s.uploadBytes, s.flushes, s.waits };
-        uint64_t d[10];
-        for (int i = 0; i < 10; i++) { d[i] = now[i] - last[i]; last[i] = now[i]; }
+        uint64_t now[13] = { s.draws, s.drawsSkipped, s.shadersCompiled, s.shaderMs, s.psoCreated, s.psoMs, s.uploads, s.uploadBytes, s.flushes, s.waits, s.csChunks, s.csWaits, s.csWaitNs };
+        uint64_t d[13];
+        for (int i = 0; i < 13; i++) { d[i] = now[i] - last[i]; last[i] = now[i]; }
         Log("d3d12: %llu draws (%llu skipped: no shader), %llu shader variants compiled in %llu ms, %llu pipeline states in %llu ms, "
             "%llu uploads (%.1f MB), %llu submits, %llu CPU waits on the GPU",
             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] / 1048576.0, d[8], d[9]);
+        if (d12::g_threaded)
+            Log("d3d12: command stream: %llu chunks to the worker; the game waited for it %llu times, %.1f ms in all (frame pacing included)",
+                d[10], d[11], d[12] / 1e6);
         return;
     }
     if (!d3dl::g_layered) return;
@@ -2193,6 +2196,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
             char why[200];
             HMODULE pinned;
             d12::g_log = [](const char* line) { Log("%s", line); };
+            d12::g_threaded = OptionOn("render_d3d12_thread");   // D3D12 work on a thread of its own (command stream)
             d3dl::g_replace = [](IDirect3D9* sys) -> IDirect3D9* { return new d12::Direct3D9(sys); };
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
                 Log("d3d12: not armed (could not pin the module)");

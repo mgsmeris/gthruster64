@@ -41,7 +41,7 @@ A Direct3D 9 device of our own, running on D3D12, handed to `shaderapidx9` in pl
    - In game: the real method inventory, and how long the render thread spends inside D3D9 and the driver. That time is the most a new backend can save.
 2. **Shader translator.** Every shader GMod ships is translated and compiled. Offline: all of them compile, and a set of draws matches the system device within tolerance.
 3. **D3D12 device.** Resources, state, draws and present. Offline: scenes drawn by both devices match. In game behind `render_d3d12`, with the fallback above.
-4. **Parallel recording** on the job pool, measured against stage 3 and against D3D9.
+4. **Command stream.** The calling thread records, a worker thread builds the D3D12 command lists; measured against stage 3 and against D3D9. Splitting the worker's lists across the job pool is the step after it.
 
 ## Stage 2: shader translator (`native/sm3hlsl.h`)
 
@@ -153,8 +153,48 @@ Not compared, because the hardware paths differ and neither result is wrong:
 - Not measured in game yet.
 
 ### Known gaps
-- Draws are recorded on the thread that calls the device, one command list at a time: stage 4 splits them.
+- One worker builds one command list at a time; at 10,000 draws a frame it needs about as long as the immediate device (stage 4).
 - Shader variants and pipeline states are compiled when first drawn. Expect hitches the first time each material is seen until a disk cache exists.
 - `GetRenderTargetData` and reading locks of render targets wait for the whole GPU.
 - MSAA back buffers are not made (the swap chain is single-sampled); MSAA render targets work and resolve through `StretchRect`.
 - Gamma ramps, `ShowCursor` and dialog boxes are ignored.
+
+## Stage 4: command stream (`native/d3d9on12.h`, option `render_d3d12_thread`)
+
+### What it does
+With `render_d3d12_thread=1`, the thread that calls the device (the game's render path) only records the calls. One worker thread replays them on the same device and builds the D3D12 command lists:
+- **Chunks.** Calls are packets placed in 64 KB chunks: a callable with the arguments copied in, constants and clear rectangles inline. A chunk goes to the worker when it is full, at `Present`, or when the caller has to wait. The worker holds the device lock for one chunk at a time and lets a waiting caller in between chunks.
+- **References.** Every object a chunk names gets one reference for that chunk, dropped after the chunk has run. Objects can then be released by the game at any time; the last release of the device can happen on the worker, which deletes it there.
+- **Answers.** `Get*` calls for state, `GetRenderTargetData`, reading locks and `Reset` wait for the worker first; render target and depth surface are mirrored, so `GetRenderTarget` does not wait. Queries answer `S_FALSE` until the worker has run their `Issue`; `D3DGETDATA_FLUSH` hands the chunk over and asks the worker to submit.
+- **Buffers.** Dynamic buffers are renamed by the caller. A version is reused only when the worker has passed the chunk that retired it and the GPU has passed the last fence that read it. Writes to static buffers and textures travel with the packet, so the caller can lock again at once.
+- **System memory.** A lock of a system-memory surface waits only for the copies recorded from it (`UpdateSurface`, `UpdateTexture`).
+- **Pacing.** The caller stays at most one frame ahead of the worker.
+- **Several callers.** Recording takes a slim lock, so calls from more than one thread (Source with `D3DCREATE_MULTITHREADED`) keep their order.
+
+The immediate device got cheaper on the way, since the worker runs the same code:
+- sampler tables are looked up only when sampler states change, not when textures change;
+- the vertex stage's tables are set once per command list while its shaders sample nothing;
+- the integer-input variant bits are worked out once per shader and declaration;
+- the last draw's pipeline state is reused without a hash lookup;
+- index buffers are bound only when they change; vertex buffers only when dirty (they were bound on every draw);
+- keys are hashed 8 bytes at a time.
+
+### Results (14 Dec 2026, offline: `d12test --bench N`)
+A frame shaped like Source's: small indexed draws, each with a 4×4 matrix and a tint in vertex constants and two pixel constants; textures changing every 3 draws, blend and sampler state every 10, shaders and buffers every 40. The GPU work is tiny, so the numbers are what the calling thread pays. Milliseconds per frame on the calling thread, mean of 100 frames after warm-up:
+
+| draws per frame | D3D9 | D3D12 stage 3 | D3D12 now, immediate | D3D12 threaded: recording | D3D12 threaded: frame |
+|---|---|---|---|---|---|
+| 2,000 | 1.05 | 1.62 | 1.15 | 0.37 | 1.10 |
+| 10,000 | 5.12 | 7.15 | 4.81 | 1.48 | 4.82 |
+
+The stage 3 column is from the run before these changes (D3D9 measured 1.15 and 5.22 in that run); the others are from one run.
+
+- The calling thread pays about 150 ns per draw in threaded mode, against about 480 ns immediate and about 510 ns in the system D3D9 driver.
+- The worker does the rest: a frame of 10,000 draws still takes it about 4.8 ms, so the frame rate is bound by it whenever the game thread needs less than that for everything else. Splitting its work into several command lists recorded in parallel is the next step.
+- The scenes test passes in both modes: 21 of 21 with 0 differing pixels, 0 references left, 0 debug-layer messages (`--threaded`, `--threaded --debug`, `--threaded --msaa`).
+
+### Not done
+- Not measured in game.
+- The worker builds one command list; recording chunks in parallel needs each chunk's starting state and its own descriptor and upload ranges.
+- A plain lock (neither `DISCARD` nor `NOOVERWRITE`) of a dynamic buffer always renames it in threaded mode, copying its contents.
+- Triangle fans from a dynamic index buffer read its CPU copy on the worker while the caller may be writing it (fans are not used by `shaderapidx9`).

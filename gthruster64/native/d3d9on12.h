@@ -24,6 +24,13 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <new>
+#include <optional>
+#include <thread>
+#include <type_traits>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
@@ -56,6 +63,7 @@ inline void Log(const char* fmt, ...)
 struct Stats
 {
     std::atomic<uint64_t> draws, drawsSkipped, psoCreated, shadersCompiled, shaderMs, psoMs, uploads, uploadBytes, flushes, waits;
+    std::atomic<uint64_t> csChunks, csWaits, csWaitNs;   // threaded mode: chunks handed over, caller waits and their time
 };
 inline Stats g_stats;
 
@@ -65,6 +73,17 @@ inline uint64_t Hash(const void* p, size_t n, uint64_t h = 1469598103934665603ul
 {
     auto b = static_cast<const uint8_t*>(p);
     for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+// Word-wise hash for keys hashed per draw (pipeline keys, sampler tables).
+inline uint64_t FastHash(const void* p, size_t n)
+{
+    auto b = static_cast<const uint8_t*>(p);
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = (h ^ w) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+    uint64_t w = 0; memcpy(&w, b + i, n - i);
+    h = (h ^ w) * 0xC4CEB9FE1A85EC53ull; h ^= h >> 29;
     return h;
 }
 inline uint64_t Align(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
@@ -243,6 +262,7 @@ struct Image : Tracked
 {
     Device9* owner = nullptr;   // GPU images: views and memory go back through it
     ~Image();
+    uint64_t useSeq = 0;        // threaded: the last chunk that reads its system memory
     const Format* fmt = nullptr;
     D3DFORMAT d9fmt = D3DFMT_UNKNOWN;
     D3DRESOURCETYPE type = D3DRTYPE_TEXTURE;
@@ -456,16 +476,22 @@ struct BufData : Tracked
     D3DFORMAT fmt = D3DFMT_UNKNOWN;   // index format, or FVF stays in fvf
     DWORD fvf = 0;
     bool dynamic = false;
-    struct Version { ComPtr<ID3D12Resource> res; uint8_t* cpu = nullptr; D3D12_GPU_VIRTUAL_ADDRESS gpu = 0; uint64_t fence = 0; };
-    std::vector<Version> versions;
-    size_t cur = 0;
+    struct Version
+    {
+        ComPtr<ID3D12Resource> res; uint8_t* cpu = nullptr; D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+        std::atomic<uint64_t> fence{ 0 };   // last submission that read it (set where draws are recorded)
+        uint64_t retireSeq = 0;             // threaded: the command chunk that last may use it
+    };
+    std::vector<std::unique_ptr<Version>> versions;   // owned by the calling thread
+    Version* fcur = nullptr;                          // the version locks write (calling thread)
+    Version* curVer = nullptr;                        // the version draws read (recording thread)
     uint64_t lastUse = 0;             // fence value of the last submission that read it
     std::vector<uint8_t> shadow;      // index buffers: CPU copy, for triangle fans
     // lock
     int locks = 0;
     UINT lockOff = 0, lockSize = 0;
     std::vector<uint8_t> staging;     // static buffers: the locked range
-    D3D12_GPU_VIRTUAL_ADDRESS Gpu() const { return dynamic ? versions[cur].gpu : (res ? res->GetGPUVirtualAddress() : 0); }
+    D3D12_GPU_VIRTUAL_ADDRESS Gpu() const { return dynamic ? (curVer ? curVer->gpu : 0) : (res ? res->GetGPUVirtualAddress() : 0); }
 };
 
 template <class Stub, D3DRESOURCETYPE Type, class DescT>
@@ -599,6 +625,8 @@ struct Query9 final : Obj<SDirect3DQuery9<>>
     UINT slot = 0;               // occlusion: index in the query heap
     uint64_t fence = 0;          // submission that ends it; 0 = never issued
     bool begun = false;
+    uint64_t issueSeq = 0;       // threaded: the chunk holding the last Issue
+    bool flushAsked = false;
     explicit Query9(Device9* d) : Obj(d) {}
     ~Query9() override;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override
@@ -629,8 +657,189 @@ struct PsoKey
 };
 #pragma pack(pop)
 
-struct PsoKeyHash { size_t operator()(const PsoKey& k) const { return size_t(Hash(&k, sizeof k)); } };
+struct PsoKeyHash { size_t operator()(const PsoKey& k) const { return size_t(FastHash(&k, sizeof k)); } };
 struct PsoKeyEq { bool operator()(const PsoKey& a, const PsoKey& b) const { return memcmp(&a, &b, sizeof a) == 0; } };
+
+// ---------------------------------------------------------------- command stream
+
+// Threaded mode (g_threaded): the calling thread records the device calls into chunks of
+// packets, and one worker thread replays them on this device, building the D3D12 command
+// lists. The caller then pays for a copy of each call's arguments, not for the D3D12 work.
+//  - A packet is a callable placed in a chunk; it runs on the worker in order.
+//  - Objects a chunk names get one reference per chunk, dropped after the chunk ran.
+//  - Calls that answer from device state (Get*, readbacks, Reset) wait for the worker first;
+//    render targets are mirrored so GetRenderTarget does not.
+//  - Dynamic buffers are renamed by the caller; a version is reused only after the worker has
+//    passed the chunk that retired it and the GPU has passed its fence.
+//  - The caller stays at most one frame ahead of the worker.
+inline bool g_threaded = false;
+inline thread_local bool t_onWorker = false;
+
+class Device9;
+struct DevLock
+{
+    Device9* d;
+    explicit DevLock(Device9* x);
+    ~DevLock();
+    DevLock(const DevLock&) = delete;
+    DevLock& operator=(const DevLock&) = delete;
+};
+
+class Cs
+{
+public:
+    struct Pkt { void (*fn)(uint8_t* p, bool run); uint32_t size, pad; };
+    struct Chunk { std::unique_ptr<uint8_t[]> mem; size_t cap = 0, used = 0; std::vector<IUnknown*> refs; uint64_t seq = 0; };
+    static constexpr size_t ChunkBytes = 64 * 1024;
+
+    SRWLOCK rec = SRWLOCK_INIT;            // recording: any calling thread, one at a time
+    Chunk* cur = nullptr;
+    IUnknown* refCache[256]{};
+    uint64_t submitted = 0;                // under rec
+    std::atomic<uint64_t> executed{ 0 };   // written under qm
+    std::atomic<uint64_t> framesQueued{ 0 }, framesDone{ 0 };
+    std::mutex qm;
+    std::condition_variable qcv, dcv;
+    std::deque<Chunk*> queue;
+    std::vector<Chunk*> pool;
+    bool stop = false;
+    std::atomic<int> waiters{ 0 };         // calling threads waiting for the device lock
+    std::atomic<bool> deleteDev{ false };  // the last device reference went on the worker
+    std::thread thread;
+    std::atomic<uint64_t> chunks{ 0 }, waits{ 0 }, waitNs{ 0 };   // statistics: chunks, caller waits and their time
+
+    ~Cs()
+    {
+        auto drop = [](Chunk* k)
+        {
+            for (uint8_t *p = k->mem.get(), *e = p + k->used; p < e;) { auto* h = reinterpret_cast<Pkt*>(p); uint32_t n = h->size; h->fn(p, false); p += n; }
+            for (auto* o : k->refs) o->Release();
+            delete k;
+        };
+        if (cur) drop(cur);
+        for (auto* k : queue) drop(k);
+        for (auto* k : pool) delete k;
+    }
+
+    template <class T> static constexpr size_t Head() { return (sizeof(Pkt) + sizeof(T) + 15) & ~size_t(15); }
+    template <class T> static void Thunk(uint8_t* p, bool run)
+    {
+        T* o = std::launder(reinterpret_cast<T*>(p + sizeof(Pkt)));
+        if (run)
+        {
+            if constexpr (std::is_invocable_v<T&, const uint8_t*>) (*o)(p + Head<T>());
+            else (*o)();
+        }
+        o->~T();
+    }
+    // Callers hold rec. The packet is placed before its references are taken, so both land in
+    // the same chunk.
+    template <class F> void Put(std::initializer_list<IUnknown*> refs, F&& f, const void* extra = nullptr, size_t n = 0)
+    {
+        using T = std::decay_t<F>;
+        static_assert(alignof(T) <= 16);
+        size_t need = Head<T>() + ((n + 15) & ~size_t(15));
+        if (!cur || cur->used + need > cur->cap) { Submit(); cur = NewChunk(need); }
+        uint8_t* p = cur->mem.get() + cur->used;
+        new (p) Pkt{ &Thunk<T>, uint32_t(need), 0 };
+        new (p + sizeof(Pkt)) T(std::forward<F>(f));
+        if (n) memcpy(p + Head<T>(), extra, n);
+        cur->used += need;
+        for (IUnknown* o : refs)
+        {
+            if (!o) continue;
+            size_t i = (reinterpret_cast<uintptr_t>(o) >> 4) & 255;
+            if (refCache[i] == o) continue;
+            o->AddRef(); cur->refs.push_back(o); refCache[i] = o;
+        }
+    }
+    Chunk* NewChunk(size_t need)
+    {
+        memset(refCache, 0, sizeof refCache);
+        {
+            std::lock_guard<std::mutex> l(qm);
+            for (size_t i = pool.size(); i-- > 0;)
+                if (pool[i]->cap >= need) { Chunk* k = pool[i]; pool.erase(pool.begin() + ptrdiff_t(i)); return k; }
+        }
+        auto* k = new Chunk;
+        k->cap = (std::max)(ChunkBytes, (need + 4095) & ~size_t(4095));
+        k->mem.reset(new uint8_t[k->cap]);
+        return k;
+    }
+    void Submit()   // under rec
+    {
+        if (!cur || !cur->used) return;
+        cur->seq = ++submitted;
+        { std::lock_guard<std::mutex> l(qm); queue.push_back(cur); }
+        cur = nullptr;
+        memset(refCache, 0, sizeof refCache);
+        qcv.notify_one();
+        chunks++; g_stats.csChunks++;
+    }
+    void Flush() { AcquireSRWLockExclusive(&rec); Submit(); ReleaseSRWLockExclusive(&rec); }
+    void Kick() { if (TryAcquireSRWLockExclusive(&rec)) { Submit(); ReleaseSRWLockExclusive(&rec); } }
+    uint64_t Next() const { return submitted + 1; }   // under rec: the chunk being recorded
+    // Wait until the worker has run chunk seq (everything recorded so far for UINT64_MAX).
+    // Never called with the device lock or rec held.
+    void WaitFor(uint64_t seq)
+    {
+        AcquireSRWLockExclusive(&rec);
+        if (seq > submitted) { Submit(); seq = (std::min)(seq, submitted); }
+        ReleaseSRWLockExclusive(&rec);
+        if (executed.load(std::memory_order_acquire) >= seq) return;
+        waits++; g_stats.csWaits++;
+        auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> l(qm);
+        dcv.wait(l, [&] { return executed.load(std::memory_order_acquire) >= seq; });
+        uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        waitNs += ns; g_stats.csWaitNs += ns;
+    }
+    void Drain() { WaitFor(UINT64_MAX); }
+    void WaitFrames(uint64_t n)
+    {
+        if (framesDone.load(std::memory_order_acquire) >= n) return;
+        auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> l(qm);
+        dcv.wait(l, [&] { return framesDone.load(std::memory_order_acquire) >= n; });
+        uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        waitNs += ns; g_stats.csWaitNs += ns;
+    }
+    Chunk* Pop()
+    {
+        std::unique_lock<std::mutex> l(qm);
+        qcv.wait(l, [&] { return stop || !queue.empty(); });
+        if (queue.empty()) return nullptr;
+        Chunk* k = queue.front(); queue.pop_front();
+        return k;
+    }
+    static void Run(Chunk* k)
+    {
+        for (uint8_t *p = k->mem.get(), *e = p + k->used; p < e;) { auto* h = reinterpret_cast<Pkt*>(p); uint32_t n = h->size; h->fn(p, true); p += n; }
+    }
+    void Done(Chunk* k)
+    {
+        for (auto* o : k->refs) o->Release();
+        k->refs.clear();
+        k->used = 0;
+        { std::lock_guard<std::mutex> l(qm); executed.store(k->seq, std::memory_order_release); pool.push_back(k); }
+        dcv.notify_all();
+    }
+    void Stop()
+    {
+        Drain();
+        { std::lock_guard<std::mutex> l(qm); stop = true; }
+        qcv.notify_all();
+        if (thread.joinable()) thread.join();
+    }
+};
+struct RecGuard
+{
+    Cs* c;
+    explicit RecGuard(Cs* x) : c(x) { AcquireSRWLockExclusive(&c->rec); }
+    ~RecGuard() { ReleaseSRWLockExclusive(&c->rec); }
+    RecGuard(const RecGuard&) = delete;
+    RecGuard& operator=(const RecGuard&) = delete;
+};
 
 // ---------------------------------------------------------------- the device
 
@@ -645,6 +854,11 @@ class Device9 final : public SDirect3DDevice9<IDirect3DDevice9>
 public:
     std::atomic<ULONG> refs{ 1 };
     std::recursive_mutex mu;
+    Cs* cs = nullptr;              // threaded mode
+    ComPtr<Surf9> frontRt[4], frontDs;   // threaded: the targets as the caller last set them
+    bool Front() const { return cs && !t_onWorker; }   // a call to record, not to run
+    void Sync() { if (Front()) cs->Drain(); }
+    void StartCs();
     IDirect3D9* d3d = nullptr;     // the IDirect3D9 that created us (ours), referenced
     IDirect3D9* sys = nullptr;     // the system one, for caps and modes
     UINT adapter = 0;
@@ -727,6 +941,13 @@ public:
     uint64_t curVsv = 0, curPsv = 0;   // Variant::id of the last draw
     uint8_t stencilRef = 0;
     std::unordered_map<DWORD, ComPtr<Decl9>> fvfDecls;   // SetFVF: one declaration per FVF code
+    bool dSmp = true;                                  // sampler tables (dTex: shader resource views)
+    bool vsTablesSet = false;                          // vertex-stage tables set in this list
+    uint32_t depthMask = 0;                            // pixel samplers holding depth textures (compare)
+    uint64_t voShader = 0, voDecl = ~0ull;             // what voUint/voSint were derived from
+    uint32_t voUint = 0, voSint = 0;
+    PsoKey lastKey{};                                  // the last draw's pipeline state
+    ID3D12PipelineState* lastPso = nullptr;
     uint64_t srvEpoch = 0, srvEpochBound = ~0ull;      // bumped by any transition away from shader reads
     std::shared_ptr<Image> resolveTmp;                 // StretchRect: multisampled source resolved before scaling
 
@@ -760,10 +981,11 @@ public:
     template <class T> HRESULT MakeTexture(T** out, D3DRESOURCETYPE type, UINT w, UINT h, UINT d, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL pool);
     HRESULT MakeSurface(IDirect3DSurface9** out, UINT w, UINT h, D3DFORMAT f, D3DPOOL pool, DWORD usage, UINT samples);
     template <class T> HRESULT MakeBuffer(T** out, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT fmt, DWORD fvf);
-    HRESULT LockBuffer(BufData& b, UINT off, UINT size, void** pp, DWORD flags);
-    HRESULT UnlockBuffer(BufData& b);
+    HRESULT LockBuffer(BufData& b, IUnknown* obj, UINT off, UINT size, void** pp, DWORD flags);
+    HRESULT UnlockBuffer(BufData& b, IUnknown* obj);
+    void UploadBuffer(BufData& b, UINT off, const uint8_t* src, UINT size);
     HRESULT LockImage(Image& i, UINT level, UINT layer, LockData& lk, const D3D12_BOX& box, DWORD flags, void** bits);
-    HRESULT UnlockImage(Image& i, UINT level, UINT layer, LockData& lk);
+    HRESULT UnlockImage(const std::shared_ptr<Image>& ip, UINT level, UINT layer, LockData& lk);
     UINT QuerySlot() { if (occFree.empty()) return ~0u; UINT s = occFree.back(); occFree.pop_back(); return s; }
 
     // ------------------------------------------------------------ drawing
@@ -785,7 +1007,17 @@ public:
         *pp = nullptr; return E_NOINTERFACE;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override { ULONG r = --refs; if (!r) delete this; return r; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        ULONG r = --refs;
+        if (!r)
+        {
+            if (cs && t_onWorker) cs->deleteDev = true;   // the worker deletes us after its chunk
+            else delete this;
+        }
+        else if (Front()) cs->Kick();   // chunk references may hold the rest: let them go
+        return r;
+    }
 
     // ------------------------------------------------------------ IDirect3DDevice9
     HRESULT STDMETHODCALLTYPE TestCooperativeLevel() override { return D3D_OK; }
@@ -797,6 +1029,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetCreationParameters(D3DDEVICE_CREATION_PARAMETERS* p) override { *p = cp; return D3D_OK; }
     BOOL STDMETHODCALLTYPE ShowCursor(BOOL show) override { BOOL o = cursorShown; cursorShown = show; return o; }
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS* p) override;
+    HRESULT ResetNow(D3DPRESENT_PARAMETERS* p);
     HRESULT STDMETHODCALLTYPE Present(const RECT*, const RECT*, HWND, const RGNDATA*) override;
     HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT, UINT i, D3DBACKBUFFER_TYPE, IDirect3DSurface9** pp) override
     {
@@ -825,17 +1058,17 @@ public:
     HRESULT STDMETHODCALLTYPE BeginScene() override { inScene = true; return D3D_OK; }
     HRESULT STDMETHODCALLTYPE EndScene() override { inScene = false; return D3D_OK; }
     HRESULT STDMETHODCALLTYPE Clear(DWORD n, const D3DRECT* rects, DWORD flags, D3DCOLOR c, float z, DWORD s) override;
-    HRESULT STDMETHODCALLTYPE SetTransform(D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m) override { if (UINT(t) < 512 && m) transforms[t] = *m; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetTransform(D3DTRANSFORMSTATETYPE t, D3DMATRIX* m) override { if (UINT(t) >= 512 || !m) return D3DERR_INVALIDCALL; *m = transforms[t]; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetViewport(const D3DVIEWPORT9* v) override { if (!v) return D3DERR_INVALIDCALL; vp = *v; dVp = true; dFixed = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetViewport(D3DVIEWPORT9* v) override { if (!v) return D3DERR_INVALIDCALL; *v = vp; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetTransform(D3DTRANSFORMSTATETYPE t, const D3DMATRIX* m) override { if (UINT(t) >= 512 || !m) return D3D_OK; if (Front()) { RecGuard rg_(cs); D3DMATRIX x = *m; cs->Put({}, [this, t, x] { SetTransform(t, &x); }); return D3D_OK; } transforms[t] = *m; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetTransform(D3DTRANSFORMSTATETYPE t, D3DMATRIX* m) override { if (UINT(t) >= 512 || !m) return D3DERR_INVALIDCALL; Sync(); *m = transforms[t]; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetViewport(const D3DVIEWPORT9* v) override { if (!v) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); D3DVIEWPORT9 x = *v; cs->Put({}, [this, x] { SetViewport(&x); }); return D3D_OK; } vp = *v; dVp = true; dFixed = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetViewport(D3DVIEWPORT9* v) override { if (!v) return D3DERR_INVALIDCALL; Sync(); *v = vp; return D3D_OK; }
     HRESULT STDMETHODCALLTYPE SetMaterial(const D3DMATERIAL9*) override { return D3D_OK; }
     HRESULT STDMETHODCALLTYPE SetLight(DWORD, const D3DLIGHT9*) override { return D3D_OK; }
     HRESULT STDMETHODCALLTYPE LightEnable(DWORD, BOOL) override { return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetClipPlane(DWORD i, const float* p) override { if (i >= 6 || !p) return D3DERR_INVALIDCALL; memcpy(clipPlane[i], p, 16); dFixed = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetClipPlane(DWORD i, float* p) override { if (i >= 6 || !p) return D3DERR_INVALIDCALL; memcpy(p, clipPlane[i], 16); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetClipPlane(DWORD i, const float* p) override { if (i >= 6 || !p) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, i](const uint8_t* x) { SetClipPlane(i, reinterpret_cast<const float*>(x)); }, p, 16); return D3D_OK; } memcpy(clipPlane[i], p, 16); dFixed = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetClipPlane(DWORD i, float* p) override { if (i >= 6 || !p) return D3DERR_INVALIDCALL; Sync(); memcpy(p, clipPlane[i], 16); return D3D_OK; }
     HRESULT STDMETHODCALLTYPE SetRenderState(D3DRENDERSTATETYPE s, DWORD v) override;
-    HRESULT STDMETHODCALLTYPE GetRenderState(D3DRENDERSTATETYPE s, DWORD* v) override { if (UINT(s) >= 256 || !v) return D3DERR_INVALIDCALL; *v = rs[s]; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetRenderState(D3DRENDERSTATETYPE s, DWORD* v) override { if (UINT(s) >= 256 || !v) return D3DERR_INVALIDCALL; Sync(); *v = rs[s]; return D3D_OK; }
     HRESULT STDMETHODCALLTYPE GetTexture(DWORD i, IDirect3DBaseTexture9** pp) override;
     HRESULT STDMETHODCALLTYPE SetTexture(DWORD i, IDirect3DBaseTexture9* t) override;
     HRESULT STDMETHODCALLTYPE GetTextureStageState(DWORD, D3DTEXTURESTAGESTATETYPE, DWORD* v) override { if (v) *v = 0; return D3D_OK; }
@@ -843,39 +1076,39 @@ public:
     HRESULT STDMETHODCALLTYPE GetSamplerState(DWORD i, D3DSAMPLERSTATETYPE t, DWORD* v) override;
     HRESULT STDMETHODCALLTYPE SetSamplerState(DWORD i, D3DSAMPLERSTATETYPE t, DWORD v) override;
     HRESULT STDMETHODCALLTYPE ValidateDevice(DWORD* passes) override { if (passes) *passes = 1; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetScissorRect(const RECT* r) override { if (!r) return D3DERR_INVALIDCALL; scissor = *r; dVp = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetScissorRect(RECT* r) override { if (!r) return D3DERR_INVALIDCALL; *r = scissor; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetScissorRect(const RECT* r) override { if (!r) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); RECT x = *r; cs->Put({}, [this, x] { SetScissorRect(&x); }); return D3D_OK; } scissor = *r; dVp = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetScissorRect(RECT* r) override { if (!r) return D3DERR_INVALIDCALL; Sync(); *r = scissor; return D3D_OK; }
     HRESULT STDMETHODCALLTYPE SetSoftwareVertexProcessing(BOOL) override { return D3D_OK; }
     BOOL STDMETHODCALLTYPE GetSoftwareVertexProcessing() override { return FALSE; }
     HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE t, UINT start, UINT count) override;
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT base, UINT minIdx, UINT numV, UINT start, UINT count) override;
     HRESULT STDMETHODCALLTYPE CreateVertexDeclaration(const D3DVERTEXELEMENT9* e, IDirect3DVertexDeclaration9** pp) override;
-    HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9* d) override { std::lock_guard<std::recursive_mutex> g(mu); decl = static_cast<Decl9*>(d); fvf = 0; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetVertexDeclaration(IDirect3DVertexDeclaration9** pp) override { if (!pp) return D3DERR_INVALIDCALL; *pp = decl.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexDeclaration(IDirect3DVertexDeclaration9* d) override { if (Front()) { RecGuard rg_(cs); cs->Put({ d }, [this, d] { SetVertexDeclaration(d); }); return D3D_OK; } DevLock g(this); decl = static_cast<Decl9*>(d); fvf = 0; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetVertexDeclaration(IDirect3DVertexDeclaration9** pp) override { if (!pp) return D3DERR_INVALIDCALL; Sync(); *pp = decl.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
     HRESULT STDMETHODCALLTYPE SetFVF(DWORD f) override;
-    HRESULT STDMETHODCALLTYPE GetFVF(DWORD* f) override { if (!f) return D3DERR_INVALIDCALL; *f = fvf; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetFVF(DWORD* f) override { if (!f) return D3DERR_INVALIDCALL; Sync(); *f = fvf; return D3D_OK; }
     HRESULT STDMETHODCALLTYPE CreateVertexShader(const DWORD* code, IDirect3DVertexShader9** pp) override;
-    HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9* s) override { std::lock_guard<std::recursive_mutex> g(mu); vs = static_cast<Vs9*>(s); dVsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetVertexShader(IDirect3DVertexShader9** pp) override { if (!pp) return D3DERR_INVALIDCALL; *pp = vs.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT r, const float* d, UINT n) override { if (r + n > 256) return D3DERR_INVALIDCALL; memcpy(vsF[r], d, n * 16); dVsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetVertexShaderConstantF(UINT r, float* d, UINT n) override { if (r + n > 256) return D3DERR_INVALIDCALL; memcpy(d, vsF[r], n * 16); return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantI(UINT r, const int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(vsI[r], d, n * 16); dVsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetVertexShaderConstantI(UINT r, int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(d, vsI[r], n * 16); return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantB(UINT r, const BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(&vsB[r], d, n * 4); dVsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetVertexShaderConstantB(UINT r, BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(d, &vsB[r], n * 4); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexShader(IDirect3DVertexShader9* s) override { if (Front()) { RecGuard rg_(cs); cs->Put({ s }, [this, s] { SetVertexShader(s); }); return D3D_OK; } DevLock g(this); vs = static_cast<Vs9*>(s); dVsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetVertexShader(IDirect3DVertexShader9** pp) override { if (!pp) return D3DERR_INVALIDCALL; Sync(); *pp = vs.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantF(UINT r, const float* d, UINT n) override { if (r + n > 256) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, r, n](const uint8_t* x) { SetVertexShaderConstantF(r, reinterpret_cast<const float*>(x), n); }, d, n * 16); return D3D_OK; } memcpy(vsF[r], d, n * 16); dVsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetVertexShaderConstantF(UINT r, float* d, UINT n) override { if (r + n > 256) return D3DERR_INVALIDCALL; Sync(); memcpy(d, vsF[r], n * 16); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantI(UINT r, const int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, r, n](const uint8_t* x) { SetVertexShaderConstantI(r, reinterpret_cast<const int*>(x), n); }, d, n * 16); return D3D_OK; } memcpy(vsI[r], d, n * 16); dVsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetVertexShaderConstantI(UINT r, int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; Sync(); memcpy(d, vsI[r], n * 16); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetVertexShaderConstantB(UINT r, const BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, r, n](const uint8_t* x) { SetVertexShaderConstantB(r, reinterpret_cast<const BOOL*>(x), n); }, d, n * 4); return D3D_OK; } memcpy(&vsB[r], d, n * 4); dVsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetVertexShaderConstantB(UINT r, BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; Sync(); memcpy(d, &vsB[r], n * 4); return D3D_OK; }
     HRESULT STDMETHODCALLTYPE SetStreamSource(UINT i, IDirect3DVertexBuffer9* b, UINT off, UINT stride) override;
     HRESULT STDMETHODCALLTYPE GetStreamSource(UINT i, IDirect3DVertexBuffer9** pp, UINT* off, UINT* stride) override;
-    HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9* b) override { std::lock_guard<std::recursive_mutex> g(mu); ib = static_cast<Ib9*>(b); dIb = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetIndices(IDirect3DIndexBuffer9** pp) override { if (!pp) return D3DERR_INVALIDCALL; *pp = ib.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9* b) override { if (Front()) { RecGuard rg_(cs); cs->Put({ b }, [this, b] { SetIndices(b); }); return D3D_OK; } DevLock g(this); ib = static_cast<Ib9*>(b); dIb = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetIndices(IDirect3DIndexBuffer9** pp) override { if (!pp) return D3DERR_INVALIDCALL; Sync(); *pp = ib.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
     HRESULT STDMETHODCALLTYPE CreatePixelShader(const DWORD* code, IDirect3DPixelShader9** pp) override;
-    HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9* s) override { std::lock_guard<std::recursive_mutex> g(mu); ps = static_cast<Ps9*>(s); dPsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetPixelShader(IDirect3DPixelShader9** pp) override { if (!pp) return D3DERR_INVALIDCALL; *pp = ps.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT r, const float* d, UINT n) override { if (r + n > 224) return D3DERR_INVALIDCALL; memcpy(psF[r], d, n * 16); dPsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetPixelShaderConstantF(UINT r, float* d, UINT n) override { if (r + n > 224) return D3DERR_INVALIDCALL; memcpy(d, psF[r], n * 16); return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantI(UINT r, const int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(psI[r], d, n * 16); dPsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetPixelShaderConstantI(UINT r, int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(d, psI[r], n * 16); return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantB(UINT r, const BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(&psB[r], d, n * 4); dPsC = true; return D3D_OK; }
-    HRESULT STDMETHODCALLTYPE GetPixelShaderConstantB(UINT r, BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; memcpy(d, &psB[r], n * 4); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetPixelShader(IDirect3DPixelShader9* s) override { if (Front()) { RecGuard rg_(cs); cs->Put({ s }, [this, s] { SetPixelShader(s); }); return D3D_OK; } DevLock g(this); ps = static_cast<Ps9*>(s); dPsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetPixelShader(IDirect3DPixelShader9** pp) override { if (!pp) return D3DERR_INVALIDCALL; Sync(); *pp = ps.Get(); if (*pp) (*pp)->AddRef(); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantF(UINT r, const float* d, UINT n) override { if (r + n > 224) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, r, n](const uint8_t* x) { SetPixelShaderConstantF(r, reinterpret_cast<const float*>(x), n); }, d, n * 16); return D3D_OK; } memcpy(psF[r], d, n * 16); dPsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetPixelShaderConstantF(UINT r, float* d, UINT n) override { if (r + n > 224) return D3DERR_INVALIDCALL; Sync(); memcpy(d, psF[r], n * 16); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantI(UINT r, const int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, r, n](const uint8_t* x) { SetPixelShaderConstantI(r, reinterpret_cast<const int*>(x), n); }, d, n * 16); return D3D_OK; } memcpy(psI[r], d, n * 16); dPsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetPixelShaderConstantI(UINT r, int* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; Sync(); memcpy(d, psI[r], n * 16); return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE SetPixelShaderConstantB(UINT r, const BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, r, n](const uint8_t* x) { SetPixelShaderConstantB(r, reinterpret_cast<const BOOL*>(x), n); }, d, n * 4); return D3D_OK; } memcpy(&psB[r], d, n * 4); dPsC = true; return D3D_OK; }
+    HRESULT STDMETHODCALLTYPE GetPixelShaderConstantB(UINT r, BOOL* d, UINT n) override { if (r + n > 16) return D3DERR_INVALIDCALL; Sync(); memcpy(d, &psB[r], n * 4); return D3D_OK; }
     HRESULT STDMETHODCALLTYPE CreateQuery(D3DQUERYTYPE t, IDirect3DQuery9** pp) override;
 };
 
@@ -928,13 +1161,49 @@ inline std::atomic<int> g_fallbacks{ 0 }, g_devices{ 0 };
 template <class B> Obj<B>::Obj(Device9* d) : dev(d), ownsDev(d != nullptr) { if (dev) dev->AddRef(); }
 template <class B> Obj<B>::~Obj() { if (dev && ownsDev) dev->Release(); }
 
+inline DevLock::DevLock(Device9* x) : d(x)
+{
+    Cs* c = x->cs;
+    if (c && !t_onWorker) { c->waiters++; x->mu.lock(); c->waiters--; }   // the worker lets waiting callers in between chunks
+    else x->mu.lock();
+}
+inline DevLock::~DevLock() { d->mu.unlock(); }
+
+inline void CsWorker(Device9* d)
+{
+    t_onWorker = true;
+    Cs& c = *d->cs;
+    for (;;)
+    {
+        Cs::Chunk* k = c.Pop();
+        if (!k) return;
+        while (c.waiters.load(std::memory_order_relaxed)) SwitchToThread();
+        {
+            std::lock_guard<std::recursive_mutex> l(d->mu);
+            Cs::Run(k);
+        }
+        c.Done(k);
+        if (c.deleteDev) { c.thread.detach(); delete d; return; }
+    }
+}
+
+inline void Device9::StartCs()
+{
+    cs = new Cs();
+    for (UINT i = 0; i < 4; i++) frontRt[i] = rt[i];
+    frontDs = ds;
+    cs->thread = std::thread(CsWorker, this);
+    Log("d3d12: command stream thread started");
+}
+
 // GPU memory is released only after the frames that may still read it are done.
-inline Image::~Image() { if (owner && res) owner->FreeImageViews(*this); }
+inline Image::~Image() { if (owner && res) { DevLock g(owner); owner->FreeImageViews(*this); } }
 inline BufData::~BufData()
 {
     if (!owner) return;
+    DevLock g(owner);
     owner->Retire(res.Get());
-    for (auto& v : versions) owner->Retire(v.res.Get());
+    for (auto& v : versions) owner->Retire(v->res.Get());
 }
 template <class B> HRESULT STDMETHODCALLTYPE Obj<B>::GetDevice(IDirect3DDevice9** pp)
 {
@@ -1143,11 +1412,20 @@ inline void Device9::DefaultState()
     for (auto& t : tex) { if (t) t->Release(); t = nullptr; }
     for (auto& s : streams) s = {};
     ib.Reset(); decl.Reset(); vs.Reset(); ps.Reset();
-    dRt = dVp = dVb = dIb = dVsC = dPsC = dFixed = dTex = true;
+    dRt = dVp = dVb = dIb = dVsC = dPsC = dFixed = dTex = dSmp = true;
+    depthMask = 0;
 }
 
 inline Device9::~Device9()
 {
+    if (cs)
+    {
+        if (!t_onWorker) cs->Stop();   // on the worker it has already let go of its thread
+        delete cs;
+        cs = nullptr;
+    }
+    for (auto& r : frontRt) r.Reset();
+    frontDs.Reset();
     if (queue && fence) WaitIdle();
     for (auto& t : tex) if (t) t->Release();
     rt[0].Reset(); rt[1].Reset(); rt[2].Reset(); rt[3].Reset(); ds.Reset();
@@ -1171,7 +1449,8 @@ inline void Device9::Open()
     cl->SetDescriptorHeaps(2, heaps);
     cl->SetGraphicsRootSignature(root.Get());
     curPso = nullptr; curTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    dRt = dVp = dVb = dIb = dVsC = dPsC = dFixed = dTex = dRoot = true;   // a new list starts with no state
+    dRt = dVp = dVb = dIb = dVsC = dPsC = dFixed = dTex = dRoot = dSmp = true;   // a new list starts with no state
+    vsTablesSet = false;
 }
 
 inline uint64_t Device9::Submit()
@@ -1441,7 +1720,7 @@ template <class T>
 HRESULT Device9::MakeTexture(T** out, D3DRESOURCETYPE type, UINT w, UINT h, UINT d, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL pool)
 {
     if (!out || !w || !h) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    DevLock g(this);
     std::shared_ptr<Image> img;
     HRESULT hr = NewImage(img, type, w, h, d, levels, usage, f, pool, 1);
     if (FAILED(hr)) return hr;
@@ -1460,7 +1739,7 @@ HRESULT Device9::MakeTexture(T** out, D3DRESOURCETYPE type, UINT w, UINT h, UINT
 inline HRESULT Device9::MakeSurface(IDirect3DSurface9** out, UINT w, UINT h, D3DFORMAT f, D3DPOOL pool, DWORD usage, UINT samples)
 {
     if (!out || !w || !h) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    DevLock g(this);
     std::shared_ptr<Image> img;
     HRESULT hr = NewImage(img, D3DRTYPE_SURFACE, w, h, 1, 1, usage, f, pool, samples);
     if (FAILED(hr)) return hr;
@@ -1476,9 +1755,17 @@ inline HRESULT Device9::MakeSurface(IDirect3DSurface9** out, UINT w, UINT h, D3D
 
 inline HRESULT Device9::LockImage(Image& i, UINT level, UINT layer, LockData& lk, const D3D12_BOX& box, DWORD flags, void** bits)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
     if (lk.locked || i.d9fmt == Fmt_NULL) return D3DERR_INVALIDCALL;
     const Format& f = *i.fmt;
+    bool reads = !(flags & D3DLOCK_DISCARD) && (flags & D3DLOCK_READONLY || i.usage & D3DUSAGE_RENDERTARGET) && i.res && !f.depth;
+    bool front = Front();
+    if (front)
+    {
+        if (!i.mem.empty()) cs->WaitFor(i.useSeq);   // copies recorded from this memory have run
+        else if (reads) cs->Drain();                  // the GPU image as the calls so far left it
+    }
+    std::optional<DevLock> g;
+    if (!front || reads) g.emplace(this);
     UINT sub = i.Sub(level, layer);
     UINT pitch, rows;
     LockLayout(f, i.W(level), i.H(level), pitch, rows);
@@ -1494,7 +1781,7 @@ inline HRESULT Device9::LockImage(Image& i, UINT level, UINT layer, LockData& lk
     UINT bw = box.right - box.left, bh = box.bottom - box.top, bd = box.back - box.front;
     UINT units = f.block ? (bw + 3) / 4 : bw, r = f.block ? (bh + 3) / 4 : bh;
     lk.pitch = units * f.lockBytes; lk.slice = lk.pitch * r;
-    if (!(flags & D3DLOCK_DISCARD) && (flags & D3DLOCK_READONLY || i.usage & D3DUSAGE_RENDERTARGET) && i.res && !f.depth)
+    if (reads)
     {
         // the application reads: fetch the subresource first (rare: waits for the GPU)
         std::vector<uint8_t> all; UINT ap;
@@ -1510,13 +1797,24 @@ inline HRESULT Device9::LockImage(Image& i, UINT level, UINT layer, LockData& lk
     return D3D_OK;
 }
 
-inline HRESULT Device9::UnlockImage(Image& i, UINT level, UINT layer, LockData& lk)
+inline HRESULT Device9::UnlockImage(const std::shared_ptr<Image>& ip, UINT level, UINT layer, LockData& lk)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    Image& i = *ip;
+    bool front = Front();
+    std::optional<DevLock> g;
+    if (!front) g.emplace(this);
     if (!lk.locked) return D3DERR_INVALIDCALL;
     lk.locked = false;
     if (i.mem.empty() && i.res && !(lk.flags & D3DLOCK_READONLY))
-        Upload(i, i.Sub(level, layer), lk.box, lk.data.data(), lk.pitch, lk.slice);
+    {
+        if (front)
+        {
+            RecGuard rg_(cs);
+            cs->Put({}, [this, ip, sub = i.Sub(level, layer), box = lk.box, pitch = lk.pitch, slice = lk.slice, data = std::move(lk.data)]
+                    { DevLock l(this); Upload(*ip, sub, box, data.data(), pitch, slice); });
+        }
+        else Upload(i, i.Sub(level, layer), lk.box, lk.data.data(), lk.pitch, lk.slice);
+    }
     std::vector<uint8_t>().swap(lk.data);
     return D3D_OK;
 }
@@ -1532,7 +1830,7 @@ inline HRESULT STDMETHODCALLTYPE Surf9::LockRect(D3DLOCKED_RECT* lr, const RECT*
     lr->pBits = bits; lr->Pitch = INT(lk.pitch);
     return D3D_OK;
 }
-inline HRESULT STDMETHODCALLTYPE Surf9::UnlockRect() { return dev->UnlockImage(*img, level, layer, lk); }
+inline HRESULT STDMETHODCALLTYPE Surf9::UnlockRect() { return dev->UnlockImage(img, level, layer, lk); }
 
 inline HRESULT STDMETHODCALLTYPE Vol9::LockBox(D3DLOCKED_BOX* lb, const D3DBOX* bx, DWORD flags)
 {
@@ -1545,7 +1843,7 @@ inline HRESULT STDMETHODCALLTYPE Vol9::LockBox(D3DLOCKED_BOX* lb, const D3DBOX* 
     lb->pBits = bits; lb->RowPitch = INT(lk.pitch); lb->SlicePitch = INT(lk.slice);
     return D3D_OK;
 }
-inline HRESULT STDMETHODCALLTYPE Vol9::UnlockBox() { return dev->UnlockImage(*img, level, 0, lk); }
+inline HRESULT STDMETHODCALLTYPE Vol9::UnlockBox() { return dev->UnlockImage(img, level, 0, lk); }
 
 // ---------------------------------------------------------------- buffers
 
@@ -1553,7 +1851,7 @@ template <class T>
 HRESULT Device9::MakeBuffer(T** out, UINT size, DWORD usage, D3DPOOL pool, D3DFORMAT fmt, DWORD fv)
 {
     if (!out || !size) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    DevLock g(this);
     T* t = new T(this);
     BufData& b = t->b;
     b.owner = this; b.size = size; b.usage = usage; b.pool = pool; b.fmt = fmt; b.fvf = fv;
@@ -1571,41 +1869,51 @@ HRESULT Device9::MakeBuffer(T** out, UINT size, DWORD usage, D3DPOOL pool, D3DFO
     return D3D_OK;
 }
 
-inline HRESULT Device9::LockBuffer(BufData& b, UINT off, UINT size, void** pp, DWORD flags)
+inline HRESULT Device9::LockBuffer(BufData& b, IUnknown* obj, UINT off, UINT size, void** pp, DWORD flags)
 {
     if (!pp) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    bool front = Front();
+    std::optional<DevLock> g;
+    if (!front) g.emplace(this);   // threaded: the lock state and the versions belong to the caller
     if (off > b.size) return D3DERR_INVALIDCALL;
     if (!size || off + size > b.size) size = b.size - off;
     if (b.dynamic)
     {
         uint64_t done = fence->GetCompletedValue();
-        bool busy = b.versions.empty() || b.versions[b.cur].fence > done || b.versions[b.cur].fence == PendingFence();
-        if (b.versions.empty() || (flags & D3DLOCK_DISCARD) || (!(flags & D3DLOCK_NOOVERWRITE) && busy))
+        uint64_t passed = front ? cs->executed.load(std::memory_order_acquire) : UINT64_MAX;
+        auto idle = [&](const BufData::Version& v) { return v.fence.load(std::memory_order_acquire) <= done && v.retireSeq <= passed; };
+        BufData::Version* cur = b.fcur;
+        // threaded: draws recorded but not yet run may read the current version, so a plain lock renames
+        bool busy = !cur || front || !idle(*cur);
+        if (!cur || (flags & D3DLOCK_DISCARD) || (!(flags & D3DLOCK_NOOVERWRITE) && busy))
         {
             // rename: a version the GPU is done with, or a new one
-            size_t pick = SIZE_MAX;
-            for (size_t i = 0; i < b.versions.size(); i++)
-                if (i != b.cur && b.versions[i].fence <= done && b.versions[i].fence != PendingFence()) { pick = i; break; }
-            if (pick == SIZE_MAX)
+            BufData::Version* pick = nullptr;
+            for (auto& v : b.versions) if (v.get() != cur && idle(*v)) { pick = v.get(); break; }
+            if (!pick)
             {
-                BufData::Version v;
+                auto v = std::make_unique<BufData::Version>();
                 D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
                 D3D12_RESOURCE_DESC rd{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, Align(b.size, 256), 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
-                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&v.res)))) return D3DERR_OUTOFVIDEOMEMORY;
+                if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&v->res)))) return D3DERR_OUTOFVIDEOMEMORY;
                 D3D12_RANGE none{ 0, 0 };
-                v.res->Map(0, &none, reinterpret_cast<void**>(&v.cpu));
-                v.gpu = v.res->GetGPUVirtualAddress();
+                v->res->Map(0, &none, reinterpret_cast<void**>(&v->cpu));
+                v->gpu = v->res->GetGPUVirtualAddress();
+                pick = v.get();
                 b.versions.push_back(std::move(v));
-                pick = b.versions.size() - 1;
             }
             // without DISCARD the old contents carry over
-            if (!(flags & D3DLOCK_DISCARD) && !b.versions.empty() && pick != b.cur && b.cur < b.versions.size())
-                memcpy(b.versions[pick].cpu, b.versions[b.cur].cpu, b.size);
-            b.cur = pick;
-            dVb = dIb = true;
+            if (!(flags & D3DLOCK_DISCARD) && cur) memcpy(pick->cpu, cur->cpu, b.size);
+            b.fcur = pick;
+            if (front)
+            {
+                RecGuard rg_(cs);
+                if (cur) cur->retireSeq = cs->Next();
+                cs->Put({ obj }, [this, bp = &b, pick] { DevLock l(this); bp->curVer = pick; dVb = dIb = true; });
+            }
+            else { b.curVer = pick; dVb = dIb = true; }
         }
-        *pp = b.versions[b.cur].cpu + off;
+        *pp = b.fcur->cpu + off;
         if (!b.shadow.empty()) { b.lockOff = off; b.lockSize = size; }
         b.locks++;
         return D3D_OK;
@@ -1617,34 +1925,48 @@ inline HRESULT Device9::LockBuffer(BufData& b, UINT off, UINT size, void** pp, D
     return D3D_OK;
 }
 
-inline HRESULT Device9::UnlockBuffer(BufData& b)
+inline HRESULT Device9::UnlockBuffer(BufData& b, IUnknown* obj)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    bool front = Front();
+    std::optional<DevLock> g;
+    if (!front) g.emplace(this);
     if (!b.locks) return D3DERR_INVALIDCALL;
     b.locks--;
     if (b.dynamic)
     {
-        if (!b.shadow.empty()) memcpy(b.shadow.data() + b.lockOff, b.versions[b.cur].cpu + b.lockOff, b.lockSize);
+        if (!b.shadow.empty() && b.fcur) memcpy(b.shadow.data() + b.lockOff, b.fcur->cpu + b.lockOff, b.lockSize);
         return D3D_OK;
     }
     const uint8_t* src = b.shadow.empty() ? b.staging.data() : b.shadow.data() + b.lockOff;
-    D3D12_GPU_VIRTUAL_ADDRESS gpu; ID3D12Resource* buf; uint64_t off;
-    uint8_t* p = frames[fi].ring.Alloc(b.lockSize, 16, &gpu, &buf, &off);
-    if (!p) return D3DERR_OUTOFVIDEOMEMORY;
-    memcpy(p, src, b.lockSize);
-    Transition(b, 0, D3D12_RESOURCE_STATE_COPY_DEST);
-    FlushBarriers();
-    List()->CopyBufferRegion(b.res.Get(), b.lockOff, buf, off, b.lockSize);
-    Transition(b, 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    if (front)
+    {
+        // the bytes travel with the packet: the caller may lock again before the worker gets here
+        RecGuard rg_(cs);
+        UINT off = b.lockOff, n = b.lockSize;
+        cs->Put({ obj }, [this, bp = &b, off, n](const uint8_t* x) { DevLock l(this); UploadBuffer(*bp, off, x, n); }, src, n);
+    }
+    else UploadBuffer(b, b.lockOff, src, b.lockSize);
     std::vector<uint8_t>().swap(b.staging);
-    g_stats.uploads++; g_stats.uploadBytes += b.lockSize;
     return D3D_OK;
 }
 
+inline void Device9::UploadBuffer(BufData& b, UINT off, const uint8_t* src, UINT size)
+{
+    D3D12_GPU_VIRTUAL_ADDRESS gpu; ID3D12Resource* buf; uint64_t at;
+    uint8_t* p = frames[fi].ring.Alloc(size, 16, &gpu, &buf, &at);
+    if (!p) return;
+    memcpy(p, src, size);
+    Transition(b, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+    FlushBarriers();
+    List()->CopyBufferRegion(b.res.Get(), off, buf, at, size);
+    Transition(b, 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    g_stats.uploads++; g_stats.uploadBytes += size;
+}
+
 template <class S, D3DRESOURCETYPE T, class D>
-HRESULT STDMETHODCALLTYPE BufBase<S, T, D>::Lock(UINT off, UINT size, void** pp, DWORD flags) { return this->dev->LockBuffer(b, off, size, pp, flags); }
+HRESULT STDMETHODCALLTYPE BufBase<S, T, D>::Lock(UINT off, UINT size, void** pp, DWORD flags) { return this->dev->LockBuffer(b, this, off, size, pp, flags); }
 template <class S, D3DRESOURCETYPE T, class D>
-HRESULT STDMETHODCALLTYPE BufBase<S, T, D>::Unlock() { return this->dev->UnlockBuffer(b); }
+HRESULT STDMETHODCALLTYPE BufBase<S, T, D>::Unlock() { return this->dev->UnlockBuffer(b, this); }
 
 // ---------------------------------------------------------------- creation
 
@@ -1743,7 +2065,7 @@ inline HRESULT STDMETHODCALLTYPE Device9::CreateQuery(D3DQUERYTYPE t, IDirect3DQ
 {
     if (t != D3DQUERYTYPE_EVENT && t != D3DQUERYTYPE_OCCLUSION) return D3DERR_NOTAVAILABLE;
     if (!pp) return D3D_OK;   // support check
-    std::lock_guard<std::recursive_mutex> g(mu);
+    DevLock g(this);
     auto q = new Query9(this);
     q->type = t;
     if (t == D3DQUERYTYPE_OCCLUSION && (q->slot = QuerySlot()) == ~0u) { delete q; return D3DERR_OUTOFVIDEOMEMORY; }
@@ -1753,11 +2075,18 @@ inline HRESULT STDMETHODCALLTYPE Device9::CreateQuery(D3DQUERYTYPE t, IDirect3DQ
 
 // ---------------------------------------------------------------- queries
 
-inline Query9::~Query9() { if (type == D3DQUERYTYPE_OCCLUSION && dev && slot != ~0u) { std::lock_guard<std::recursive_mutex> g(dev->mu); dev->occFree.push_back(slot); } }
+inline Query9::~Query9() { if (type == D3DQUERYTYPE_OCCLUSION && dev && slot != ~0u) { DevLock g(dev); dev->occFree.push_back(slot); } }
 
 inline HRESULT STDMETHODCALLTYPE Query9::Issue(DWORD flags)
 {
-    std::lock_guard<std::recursive_mutex> g(dev->mu);
+    if (dev->Front())
+    {
+        RecGuard rg_(dev->cs);
+        issueSeq = dev->cs->Next(); flushAsked = false;
+        dev->cs->Put({ this }, [this, flags] { Issue(flags); });
+        return D3D_OK;
+    }
+    DevLock g(dev);
     if (type == D3DQUERYTYPE_OCCLUSION)
     {
         if (flags & D3DISSUE_BEGIN)
@@ -1782,7 +2111,29 @@ inline HRESULT STDMETHODCALLTYPE Query9::Issue(DWORD flags)
 
 inline HRESULT STDMETHODCALLTYPE Query9::GetData(void* data, DWORD size, DWORD flags)
 {
-    std::lock_guard<std::recursive_mutex> g(dev->mu);
+    if (dev->Front())
+    {
+        // answered without waiting: S_FALSE until the worker has run the Issue and the GPU its list
+        Cs* c = dev->cs;
+        if (issueSeq > c->executed.load(std::memory_order_acquire)) { if (flags & D3DGETDATA_FLUSH) c->Flush(); return S_FALSE; }
+        if (!fence) return type == D3DQUERYTYPE_EVENT ? S_OK : S_FALSE;
+        if (dev->fence->GetCompletedValue() < fence)
+        {
+            if ((flags & D3DGETDATA_FLUSH) && !flushAsked)
+            {
+                flushAsked = true;
+                RecGuard rg_(c);
+                c->Put({}, [d = dev, f = fence] { DevLock l(d); if (f == d->PendingFence()) d->Submit(); });
+                c->Submit();
+            }
+            return S_FALSE;
+        }
+        if (!data || !size) return S_OK;
+        if (type == D3DQUERYTYPE_EVENT) { BOOL t = TRUE; memcpy(data, &t, (std::min)(DWORD(sizeof t), size)); }
+        else { DWORD n = DWORD((std::min)(dev->occData[slot], uint64_t(0xFFFFFFFF))); memcpy(data, &n, (std::min)(DWORD(sizeof n), size)); }
+        return S_OK;
+    }
+    DevLock g(dev);
     if (!fence) return type == D3DQUERYTYPE_EVENT ? S_OK : S_FALSE;
     if (dev->fence->GetCompletedValue() < fence)
     {
@@ -1800,6 +2151,7 @@ inline HRESULT STDMETHODCALLTYPE Query9::GetData(void* data, DWORD size, DWORD f
 inline HRESULT STDMETHODCALLTYPE Device9::SetRenderState(D3DRENDERSTATETYPE s, DWORD v)
 {
     if (UINT(s) >= 256) return D3DERR_INVALIDCALL;
+    if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, s, v] { SetRenderState(s, v); }); return D3D_OK; }
     if (rs[s] == v) return D3D_OK;
     rs[s] = v;
     switch (s)
@@ -1819,13 +2171,15 @@ inline HRESULT STDMETHODCALLTYPE Device9::SetSamplerState(DWORD i, D3DSAMPLERSTA
 {
     UINT s = SamplerIndex(i);
     if (s == ~0u || UINT(t) >= 14) return D3DERR_INVALIDCALL;
-    if (ss[s][t] != v) { ss[s][t] = v; dTex = true; }
+    if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, i, t, v] { SetSamplerState(i, t, v); }); return D3D_OK; }
+    if (ss[s][t] != v) { ss[s][t] = v; if (t == D3DSAMP_SRGBTEXTURE) dTex = true; else dSmp = true; }
     return D3D_OK;
 }
 inline HRESULT STDMETHODCALLTYPE Device9::GetSamplerState(DWORD i, D3DSAMPLERSTATETYPE t, DWORD* v)
 {
     UINT s = SamplerIndex(i);
     if (s == ~0u || UINT(t) >= 14 || !v) return D3DERR_INVALIDCALL;
+    Sync();
     *v = ss[s][t];
     return D3D_OK;
 }
@@ -1833,17 +2187,26 @@ inline HRESULT STDMETHODCALLTYPE Device9::SetTexture(DWORD i, IDirect3DBaseTextu
 {
     UINT s = SamplerIndex(i);
     if (s == ~0u) return D3DERR_INVALIDCALL;
+    if (Front()) { RecGuard rg_(cs); cs->Put({ t }, [this, i, t] { SetTexture(i, t); }); return D3D_OK; }
     if (tex[s] == t) return D3D_OK;
     if (t) t->AddRef();
     if (tex[s]) tex[s]->Release();
     tex[s] = t;
     dTex = true;
+    if (s < 16)
+    {
+        // depth textures sample with a comparison: the sampler and the pixel shader variant change
+        Image* m = ImageOf(t);
+        uint32_t bit = (m && m->fmt->depth && m->d9fmt != Fmt_INTZ && m->d9fmt != Fmt_RAWZ) ? 1u << s : 0;
+        if ((depthMask & (1u << s)) != bit) { depthMask = (depthMask & ~(1u << s)) | bit; dSmp = true; }
+    }
     return D3D_OK;
 }
 inline HRESULT STDMETHODCALLTYPE Device9::GetTexture(DWORD i, IDirect3DBaseTexture9** pp)
 {
     UINT s = SamplerIndex(i);
     if (s == ~0u || !pp) return D3DERR_INVALIDCALL;
+    Sync();
     *pp = tex[s];
     if (*pp) (*pp)->AddRef();
     return D3D_OK;
@@ -1851,7 +2214,8 @@ inline HRESULT STDMETHODCALLTYPE Device9::GetTexture(DWORD i, IDirect3DBaseTextu
 inline HRESULT STDMETHODCALLTYPE Device9::SetStreamSource(UINT i, IDirect3DVertexBuffer9* b, UINT off, UINT stride)
 {
     if (i >= 16) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front()) { RecGuard rg_(cs); cs->Put({ b }, [this, i, b, off, stride] { SetStreamSource(i, b, off, stride); }); return D3D_OK; }
+    DevLock g(this);
     streams[i].vb = static_cast<Vb9*>(b); streams[i].off = off; streams[i].stride = stride;
     dVb = true;
     return D3D_OK;
@@ -1859,6 +2223,7 @@ inline HRESULT STDMETHODCALLTYPE Device9::SetStreamSource(UINT i, IDirect3DVerte
 inline HRESULT STDMETHODCALLTYPE Device9::GetStreamSource(UINT i, IDirect3DVertexBuffer9** pp, UINT* off, UINT* stride)
 {
     if (i >= 16 || !pp || !off || !stride) return D3DERR_INVALIDCALL;
+    Sync();
     *pp = streams[i].vb.Get(); if (*pp) (*pp)->AddRef();
     *off = streams[i].off; *stride = streams[i].stride;
     return D3D_OK;
@@ -1866,7 +2231,8 @@ inline HRESULT STDMETHODCALLTYPE Device9::GetStreamSource(UINT i, IDirect3DVerte
 inline HRESULT STDMETHODCALLTYPE Device9::SetRenderTarget(DWORD i, IDirect3DSurface9* s)
 {
     if (i >= 4 || (i == 0 && !s)) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front()) { RecGuard rg_(cs); frontRt[i] = static_cast<Surf9*>(s); cs->Put({ s }, [this, i, s] { SetRenderTarget(i, s); }); return D3D_OK; }
+    DevLock g(this);
     rt[i] = static_cast<Surf9*>(s);
     if (i == 0)
     {
@@ -1883,14 +2249,16 @@ inline HRESULT STDMETHODCALLTYPE Device9::SetRenderTarget(DWORD i, IDirect3DSurf
 inline HRESULT STDMETHODCALLTYPE Device9::GetRenderTarget(DWORD i, IDirect3DSurface9** pp)
 {
     if (i >= 4 || !pp) return D3DERR_INVALIDCALL;
-    *pp = rt[i].Get();
+    if (Front()) { RecGuard rg_(cs); *pp = frontRt[i].Get(); }
+    else *pp = rt[i].Get();
     if (!*pp) return D3DERR_NOTFOUND;
     (*pp)->AddRef();
     return D3D_OK;
 }
 inline HRESULT STDMETHODCALLTYPE Device9::SetDepthStencilSurface(IDirect3DSurface9* s)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front()) { RecGuard rg_(cs); frontDs = static_cast<Surf9*>(s); cs->Put({ s }, [this, s] { SetDepthStencilSurface(s); }); return D3D_OK; }
+    DevLock g(this);
     ds = static_cast<Surf9*>(s);
     dRt = true;
     return D3D_OK;
@@ -1898,7 +2266,8 @@ inline HRESULT STDMETHODCALLTYPE Device9::SetDepthStencilSurface(IDirect3DSurfac
 inline HRESULT STDMETHODCALLTYPE Device9::GetDepthStencilSurface(IDirect3DSurface9** pp)
 {
     if (!pp) return D3DERR_INVALIDCALL;
-    *pp = ds.Get();
+    if (Front()) { RecGuard rg_(cs); *pp = frontDs.Get(); }
+    else *pp = ds.Get();
     if (!*pp) return D3DERR_NOTFOUND;
     (*pp)->AddRef();
     return D3D_OK;
@@ -2125,16 +2494,21 @@ inline D3D12_SAMPLER_DESC SamplerDesc(const DWORD* s, bool shadow)
     return d;
 }
 
+// Shader resource views are copied into this frame's segment of the shader-visible heap when
+// textures, targets or texture states changed (dTex); sampler tables are found again by content
+// when sampler states changed (dSmp). The vertex stage's tables are set once per list while its
+// shaders sample nothing.
 inline void Device9::BindTextures(const sm3::Info& vsi, const sm3::Info& psi)
 {
-    if (!dTex) return;
-    dTex = false;
-    auto table = [&](UINT first, UINT count, const sm3::Info& info, uint32_t shadowMask, UINT srvParam, UINT smpParam)
+    UINT psCount = 0, vsCount = 0;
+    for (UINT i = 0; i < 16; i++) if (psi.samplers >> i & 1) psCount = i + 1;
+    for (UINT i = 0; i < 4; i++) if (vsi.samplers >> i & 1) vsCount = i + 1;
+    bool vsNeeded = vsCount || !vsTablesSet;
+    auto srvTable = [&](UINT first, UINT count, const sm3::Info& info, UINT param)
     {
         if (srvHead + count > SrvPerFrame) { WaitIdle(); srvHead = 0; Open(); }
         UINT base = fi * SrvPerFrame + srvHead;
         srvHead += count;
-        D3D12_SAMPLER_DESC sd[16];
         for (UINT i = 0; i < count; i++)
         {
             UINT s = first + i;
@@ -2143,7 +2517,7 @@ inline void Device9::BindTextures(const sm3::Info& vsi, const sm3::Info& psi)
             int want = info.samplerType[i] ? info.samplerType[i] : 2;
             bool bound = false;
             for (UINT r = 0; r < 4 && img; r++) if (rt[r] && rt[r]->img.get() == img) bound = true;
-            if (ds && ds->img.get() == img && rs[D3DRS_ZWRITEENABLE]) bound = true;
+            if (img && ds && ds->img.get() == img && rs[D3DRS_ZWRITEENABLE]) bound = true;
             if (img && img->res && !bound && img->srv.ptr)
             {
                 int have = img->type == D3DRTYPE_CUBETEXTURE ? 3 : img->type == D3DRTYPE_VOLUMETEXTURE ? 4 : 2;
@@ -2156,10 +2530,14 @@ inline void Device9::BindTextures(const sm3::Info& vsi, const sm3::Info& psi)
             }
             if (!src.ptr) src = nullSrv[want];
             dev->CopyDescriptorsSimple(1, { gpuSrvCpu.ptr + SIZE_T(base + i) * srvInc }, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            sd[i] = SamplerDesc(ss[s], shadowMask >> i & 1);
         }
-        List()->SetGraphicsRootDescriptorTable(srvParam, { gpuSrvGpu.ptr + UINT64(base) * srvInc });
-        uint64_t h = Hash(sd, sizeof(D3D12_SAMPLER_DESC) * count, count);
+        List()->SetGraphicsRootDescriptorTable(param, { gpuSrvGpu.ptr + UINT64(base) * srvInc });
+    };
+    auto smpTable = [&](UINT first, UINT count, uint32_t shadowMask, UINT param)
+    {
+        D3D12_SAMPLER_DESC sd[16];
+        for (UINT i = 0; i < count; i++) sd[i] = SamplerDesc(ss[first + i], shadowMask >> i & 1);
+        uint64_t h = FastHash(sd, sizeof(D3D12_SAMPLER_DESC) * count);
         auto it = smpTables.find(h);
         UINT t;
         if (it != smpTables.end()) t = it->second;
@@ -2170,16 +2548,22 @@ inline void Device9::BindTextures(const sm3::Info& vsi, const sm3::Info& psi)
             for (UINT i = 0; i < count; i++) dev->CreateSampler(&sd[i], { gpuSmpCpu.ptr + SIZE_T(t * 16 + i) * smpInc });
             smpTables[h] = t;
         }
-        List()->SetGraphicsRootDescriptorTable(smpParam, { gpuSmpGpu.ptr + UINT64(t) * 16 * smpInc });
+        List()->SetGraphicsRootDescriptorTable(param, { gpuSmpGpu.ptr + UINT64(t) * 16 * smpInc });
     };
-    UINT psCount = 0;
-    for (UINT i = 0; i < 16; i++) if (psi.samplers >> i & 1) psCount = i + 1;
-    uint32_t shadow = 0;
-    for (UINT i = 0; i < psCount; i++) { Image* m = ImageOf(tex[i]); if (m && m->fmt->depth && m->d9fmt != Fmt_INTZ && m->d9fmt != Fmt_RAWZ) shadow |= 1u << i; }
-    table(0, (std::max)(psCount, 1u), psi, shadow, 3, 4);
-    UINT vsCount = 0;
-    for (UINT i = 0; i < 4; i++) if (vsi.samplers >> i & 1) vsCount = i + 1;
-    table(VsSamplerBase, (std::max)(vsCount, 1u), vsi, 0, 5, 6);
+    if (dTex)
+    {
+        dTex = false;
+        srvTable(0, (std::max)(psCount, 1u), psi, 3);
+        if (vsNeeded) srvTable(VsSamplerBase, (std::max)(vsCount, 1u), vsi, 5);
+    }
+    if (dSmp)
+    {
+        dSmp = false;
+        UINT n = (std::max)(psCount, 1u);
+        smpTable(0, n, depthMask & ((1u << n) - 1), 4);
+        if (vsNeeded) smpTable(VsSamplerBase, (std::max)(vsCount, 1u), 0, 6);
+    }
+    vsTablesSet = true;
 }
 
 inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
@@ -2188,25 +2572,32 @@ inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
     // shader variants
     sm3::Options vo, po;
     vo.clipMask = rs[D3DRS_CLIPPLANEENABLE] & 63;
-    if (decl)
-        for (auto& e : decl->el)
-            for (auto& in : vs->info.inputs)
-                if (e.Usage == in.usage && e.UsageIndex == in.index)
-                {
-                    if (e.Type == D3DDECLTYPE_UBYTE4) vo.uintInputs |= 1u << in.reg;
-                    else if (e.Type == D3DDECLTYPE_SHORT2 || e.Type == D3DDECLTYPE_SHORT4) vo.sintInputs |= 1u << in.reg;
-                }
+    uint64_t declId = decl ? decl->id : 0;
+    if (vs->hash != voShader || declId != voDecl)
+    {
+        // integer inputs: from the declaration's types for the shader's inputs
+        voShader = vs->hash; voDecl = declId; voUint = voSint = 0;
+        if (decl)
+            for (auto& e : decl->el)
+                for (auto& in : vs->info.inputs)
+                    if (e.Usage == in.usage && e.UsageIndex == in.index)
+                    {
+                        if (e.Type == D3DDECLTYPE_UBYTE4) voUint |= 1u << in.reg;
+                        else if (e.Type == D3DDECLTYPE_SHORT2 || e.Type == D3DDECLTYPE_SHORT4) voSint |= 1u << in.reg;
+                    }
+    }
+    vo.uintInputs = voUint; vo.sintInputs = voSint;
     if (rs[D3DRS_ALPHATESTENABLE] && rs[D3DRS_ALPHAFUNC] != D3DCMP_ALWAYS) po.alphaFunc = rs[D3DRS_ALPHAFUNC];
     if (rs[D3DRS_FOGENABLE])
     {
         DWORD tm = rs[D3DRS_FOGTABLEMODE];
         po.fog = tm == D3DFOG_LINEAR ? sm3::Fog_Linear : tm == D3DFOG_EXP ? sm3::Fog_Exp : tm == D3DFOG_EXP2 ? sm3::Fog_Exp2 : sm3::Fog_Vertex;
     }
-    for (UINT i = 0; i < 16; i++) { Image* m = ImageOf(tex[i]); if (m && m->fmt->depth && m->d9fmt != Fmt_INTZ && m->d9fmt != Fmt_RAWZ) po.shadowMask |= 1u << i; }
+    po.shadowMask = depthMask;
     const Variant* vsv = vs->Get(uint64_t(vo.clipMask) | uint64_t(vo.uintInputs) << 8 | uint64_t(vo.sintInputs) << 24 | 1ull << 63, vo);
     const Variant* psv = ps->Get(uint64_t(po.alphaFunc) | uint64_t(po.fog) << 4 | uint64_t(po.shadowMask) << 8 | 1ull << 63, po);
     if (vsv->code.empty() || psv->code.empty()) { g_stats.drawsSkipped++; return false; }
-    if (vsv->id != curVsv || psv->id != curPsv) dTex = true;
+    if (vsv->id != curVsv || psv->id != curPsv) dTex = dSmp = true;   // sampler counts and types follow the shaders
     if (dRt) dTex = true;   // targets change below: a texture bound as one gets the null view
 
     // pipeline state
@@ -2242,7 +2633,9 @@ inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
         float scale = ds->img->fmt->dsv == DXGI_FORMAT_D16_UNORM ? 65535.0f : ds->img->fmt->dsv == DXGI_FORMAT_D32_FLOAT ? 8388608.0f : 16777215.0f;
         k.depthBias = int32_t(bias * scale); k.slopeBias = slope;
     }
-    ID3D12PipelineState* pso = Pso(k, vsv, psv, decl.Get());
+    ID3D12PipelineState* pso;
+    if (lastPso && !memcmp(&k, &lastKey, sizeof k)) pso = lastPso;   // same state as the last draw
+    else { pso = Pso(k, vsv, psv, decl.Get()); lastKey = k; lastPso = pso; }
     if (!pso) { g_stats.drawsSkipped++; return false; }
     ID3D12GraphicsCommandList* l = List();
     if (pso != curPso) { l->SetPipelineState(pso); curPso = pso; }
@@ -2267,7 +2660,7 @@ inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
         dRoot = false;
     }
     // vertex buffers: the shader's slots, plus the constant slot 15
-    if (dVb || true)
+    if (dVb)
     {
         D3D12_VERTEX_BUFFER_VIEW v[16]{};
         for (UINT i = 0; i < 15; i++)
@@ -2275,7 +2668,7 @@ inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
             auto& s = streams[i];
             if (!s.vb) continue;
             BufData& b = s.vb->b;
-            if (b.dynamic) { if (!b.versions.empty()) b.versions[b.cur].fence = PendingFence(); }
+            if (b.dynamic) { if (b.curVer) b.curVer->fence.store(PendingFence(), std::memory_order_release); }
             else Transition(b, 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
             D3D12_GPU_VIRTUAL_ADDRESS a = b.Gpu();
             if (!a) continue;
@@ -2310,7 +2703,8 @@ inline UINT VertexCount(D3DPRIMITIVETYPE t, UINT prims)
 
 inline HRESULT STDMETHODCALLTYPE Device9::DrawPrimitive(D3DPRIMITIVETYPE t, UINT start, UINT count)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, t, start, count] { DrawPrimitive(t, start, count); }); return D3D_OK; }
+    DevLock g(this);
     if (!count) return D3D_OK;
     if (!PrepareDraw(t)) return D3D_OK;
     if (t == D3DPT_TRIANGLEFAN)
@@ -2332,7 +2726,8 @@ inline HRESULT STDMETHODCALLTYPE Device9::DrawPrimitive(D3DPRIMITIVETYPE t, UINT
 
 inline HRESULT STDMETHODCALLTYPE Device9::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, INT base, UINT, UINT, UINT start, UINT count)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, t, base, start, count] { DrawIndexedPrimitive(t, base, 0, 0, start, count); }); return D3D_OK; }
+    DevLock g(this);
     if (!count || !ib) return D3D_OK;
     if (!PrepareDraw(t)) return D3D_OK;
     BufData& b = ib->b;
@@ -2350,11 +2745,15 @@ inline HRESULT STDMETHODCALLTYPE Device9::DrawIndexedPrimitive(D3DPRIMITIVETYPE 
         dIb = true;
         return D3D_OK;
     }
-    if (b.dynamic) { if (!b.versions.empty()) b.versions[b.cur].fence = PendingFence(); }
-    else Transition(b, 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
-    FlushBarriers();
-    D3D12_INDEX_BUFFER_VIEW iv{ b.Gpu(), b.size, i32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT };
-    List()->IASetIndexBuffer(&iv);
+    if (dIb)
+    {
+        if (b.dynamic) { if (b.curVer) b.curVer->fence.store(PendingFence(), std::memory_order_release); }
+        else Transition(b, 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        FlushBarriers();
+        D3D12_INDEX_BUFFER_VIEW iv{ b.Gpu(), b.size, i32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT };
+        List()->IASetIndexBuffer(&iv);
+        dIb = false;
+    }
     List()->DrawIndexedInstanced(VertexCount(t, count), 1, start, base, 0);
     return D3D_OK;
 }
@@ -2398,7 +2797,8 @@ inline std::vector<D3DVERTEXELEMENT9> FvfElements(DWORD fvf)
 
 inline HRESULT STDMETHODCALLTYPE Device9::SetFVF(DWORD f)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front()) { RecGuard rg_(cs); cs->Put({}, [this, f] { SetFVF(f); }); return D3D_OK; }
+    DevLock g(this);
     fvf = f;
     if (!f) return D3D_OK;
     auto& d = fvfDecls[f];
@@ -2432,7 +2832,14 @@ inline void Device9::ClearRect(UINT n, const D3DRECT* rects, std::vector<D3D12_R
 
 inline HRESULT STDMETHODCALLTYPE Device9::Clear(DWORD n, const D3DRECT* rects, DWORD flags, D3DCOLOR c, float z, DWORD s)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front())
+    {
+        RecGuard rg_(cs);
+        DWORD m = rects ? n : 0;
+        cs->Put({}, [this, m, flags, c, z, s](const uint8_t* x) { Clear(m, m ? reinterpret_cast<const D3DRECT*>(x) : nullptr, flags, c, z, s); }, rects, size_t(m) * sizeof(D3DRECT));
+        return D3D_OK;
+    }
+    DevLock g(this);
     std::vector<D3D12_RECT> r;
     ClearRect(n, rects, r);
     if (r.empty()) return D3D_OK;
@@ -2465,7 +2872,15 @@ inline HRESULT STDMETHODCALLTYPE Device9::Clear(DWORD n, const D3DRECT* rects, D
 
 inline HRESULT STDMETHODCALLTYPE Device9::ColorFill(IDirect3DSurface9* s, const RECT* rc, D3DCOLOR c)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front())
+    {
+        if (!s) return D3DERR_INVALIDCALL;
+        RecGuard rg_(cs);
+        bool h = rc != nullptr; RECT x = rc ? *rc : RECT{};
+        cs->Put({ s }, [this, s, h, x, c] { ColorFill(s, h ? &x : nullptr, c); });
+        return D3D_OK;
+    }
+    DevLock g(this);
     auto* t = static_cast<Surf9*>(s);
     if (!t || !t->img->res || t->img->fmt->rtv == DXGI_FORMAT_UNKNOWN) return D3DERR_INVALIDCALL;
     D3D12_RECT r = rc ? D3D12_RECT{ rc->left, rc->top, rc->right, rc->bottom } : D3D12_RECT{ 0, 0, LONG(t->img->W(t->level)), LONG(t->img->H(t->level)) };
@@ -2479,7 +2894,16 @@ inline HRESULT STDMETHODCALLTYPE Device9::ColorFill(IDirect3DSurface9* s, const 
 
 inline HRESULT STDMETHODCALLTYPE Device9::UpdateSurface(IDirect3DSurface9* src, const RECT* sr, IDirect3DSurface9* dst, const POINT* dp)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front())
+    {
+        if (!src || !dst) return D3DERR_INVALIDCALL;
+        RecGuard rg_(cs);
+        static_cast<Surf9*>(src)->img->useSeq = cs->Next();   // its memory is read when the worker gets here
+        bool hs = sr != nullptr, hp = dp != nullptr; RECT a = sr ? *sr : RECT{}; POINT b = dp ? *dp : POINT{};
+        cs->Put({ src, dst }, [this, src, dst, hs, hp, a, b] { UpdateSurface(src, hs ? &a : nullptr, dst, hp ? &b : nullptr); });
+        return D3D_OK;
+    }
+    DevLock g(this);
     auto* s = static_cast<Surf9*>(src); auto* d = static_cast<Surf9*>(dst);
     if (!s || !d || s->img->mem.empty() || !d->img->res) return D3DERR_INVALIDCALL;
     const Format& f = *s->img->fmt;
@@ -2496,7 +2920,16 @@ inline HRESULT STDMETHODCALLTYPE Device9::UpdateSurface(IDirect3DSurface9* src, 
 
 inline HRESULT STDMETHODCALLTYPE Device9::UpdateTexture(IDirect3DBaseTexture9* src, IDirect3DBaseTexture9* dst)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front())
+    {
+        Image* si = ImageOf(src);
+        if (!si || !dst) return D3DERR_INVALIDCALL;
+        RecGuard rg_(cs);
+        si->useSeq = cs->Next();
+        cs->Put({ src, dst }, [this, src, dst] { UpdateTexture(src, dst); });
+        return D3D_OK;
+    }
+    DevLock g(this);
     Image* s = ImageOf(src); Image* d = ImageOf(dst);
     if (!s || !d || s->mem.empty() || !d->res || s->type != d->type || s->levels < d->levels) return D3DERR_INVALIDCALL;
     UINT skip = s->levels - d->levels;
@@ -2513,7 +2946,8 @@ inline HRESULT STDMETHODCALLTYPE Device9::UpdateTexture(IDirect3DBaseTexture9* s
 
 inline HRESULT STDMETHODCALLTYPE Device9::GetRenderTargetData(IDirect3DSurface9* rtS, IDirect3DSurface9* dst)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    Sync();
+    DevLock g(this);
     auto* s = static_cast<Surf9*>(rtS); auto* d = static_cast<Surf9*>(dst);
     if (!s || !d || !s->img->res || d->img->mem.empty()) return D3DERR_INVALIDCALL;
     std::vector<uint8_t> data; UINT pitch;
@@ -2525,7 +2959,15 @@ inline HRESULT STDMETHODCALLTYPE Device9::GetRenderTargetData(IDirect3DSurface9*
 
 inline HRESULT STDMETHODCALLTYPE Device9::StretchRect(IDirect3DSurface9* src, const RECT* sr, IDirect3DSurface9* dst, const RECT* dr, D3DTEXTUREFILTERTYPE f)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front())
+    {
+        if (!src || !dst) return D3DERR_INVALIDCALL;
+        RecGuard rg_(cs);
+        bool ha = sr != nullptr, hb = dr != nullptr; RECT a = sr ? *sr : RECT{}, b = dr ? *dr : RECT{};
+        cs->Put({ src, dst }, [this, src, dst, ha, hb, a, b, f] { StretchRect(src, ha ? &a : nullptr, dst, hb ? &b : nullptr, f); });
+        return D3D_OK;
+    }
+    DevLock g(this);
     auto* s = static_cast<Surf9*>(src); auto* d = static_cast<Surf9*>(dst);
     if (!s || !d || !s->img->res || !d->img->res) return D3DERR_INVALIDCALL;
     RECT a = sr ? *sr : RECT{ 0, 0, LONG(s->img->W(s->level)), LONG(s->img->H(s->level)) };
@@ -2668,7 +3110,8 @@ inline HRESULT Device9::Blit(Image& src, UINT srcSub, const RECT& sr, Image& dst
     // back to the device's own bindings
     l->SetGraphicsRootSignature(root.Get());
     curPso = nullptr; curTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    dRt = dVp = dVsC = dPsC = dFixed = dTex = dVb = dIb = dRoot = true;
+    dRt = dVp = dVsC = dPsC = dFixed = dTex = dVb = dIb = dRoot = dSmp = true;
+    vsTablesSet = false;
     return D3D_OK;
 }
 
@@ -2676,7 +3119,18 @@ inline HRESULT Device9::Blit(Image& src, UINT srcSub, const RECT& sr, Image& dst
 
 inline HRESULT STDMETHODCALLTYPE Device9::Present(const RECT*, const RECT*, HWND, const RGNDATA*)
 {
-    std::lock_guard<std::recursive_mutex> g(mu);
+    if (Front())
+    {
+        {
+            RecGuard rg_(cs);
+            cs->Put({}, [this] { Present(nullptr, nullptr, nullptr, nullptr); cs->framesDone.fetch_add(1, std::memory_order_release); });
+            cs->Submit();
+        }
+        uint64_t q = ++cs->framesQueued;
+        cs->WaitFrames(q - 1);   // one frame recorded ahead of the worker at most
+        return D3D_OK;
+    }
+    DevLock g(this);
     ComPtr<ID3D12Resource> buf;
     if (FAILED(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buf)))) return D3DERR_DEVICELOST;
     Image& bb = *backBuffer->img;
@@ -2704,7 +3158,16 @@ inline HRESULT STDMETHODCALLTYPE Device9::Present(const RECT*, const RECT*, HWND
 inline HRESULT STDMETHODCALLTYPE Device9::Reset(D3DPRESENT_PARAMETERS* p)
 {
     if (!p) return D3DERR_INVALIDCALL;
-    std::lock_guard<std::recursive_mutex> g(mu);
+    Sync();
+    if (cs) { RecGuard rg_(cs); for (auto& r : frontRt) r.Reset(); frontDs.Reset(); }
+    HRESULT hr = ResetNow(p);
+    if (cs) { RecGuard rg_(cs); for (UINT i = 0; i < 4; i++) frontRt[i] = rt[i]; frontDs = ds; }
+    return hr;
+}
+
+inline HRESULT Device9::ResetNow(D3DPRESENT_PARAMETERS* p)
+{
+    DevLock g(this);
     WaitIdle();
     for (auto& r : rt) r.Reset();
     ds.Reset();
@@ -2730,7 +3193,7 @@ inline HRESULT STDMETHODCALLTYPE Direct3D9::CreateDevice(UINT a, D3DDEVTYPE t, H
     if (!p || !pp) return D3DERR_INVALIDCALL;
     auto d = new Device9();
     HRESULT hr = d->Init(this, sys, a, t, focus, flags, p);
-    if (SUCCEEDED(hr)) { *pp = d; g_devices++; return D3D_OK; }
+    if (SUCCEEDED(hr)) { if (g_threaded) d->StartCs(); *pp = d; g_devices++; return D3D_OK; }
     d->Release();
     g_fallbacks++;
     Log("d3d12: device creation failed (%08X); using Direct3D 9", unsigned(hr));
