@@ -1,0 +1,257 @@
+// Differential test of the new VM (LuaJIT 2.1 from third_party, statically linked) against
+// GMod's stock lua_shared.dll: every case runs in both, and the results or error messages
+// must be identical. Exit code 0 only when no case differs.
+//   vmdiff.exe            run all cases, print the differing ones
+//   vmdiff.exe -v         print every case
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "gmodlibs.h"
+
+struct Vm
+{
+    const char* name;
+    lua_State* (*newstate)();
+    void (*openlibs)(lua_State*);
+    int (*loadbuffer)(lua_State*, const char*, size_t, const char*);
+    int (*pcall)(lua_State*, int, int, int);
+    const char* (*tolstring)(lua_State*, int, size_t*);
+    int (*gettop)(lua_State*);
+    void (*settop)(lua_State*, int);
+    int (*type)(lua_State*, int);
+    void (*close)(lua_State*);
+};
+
+static Vm NewVm()
+{
+    return { "new", luaL_newstate, gmodlibs::OpenLibs, luaL_loadbuffer, lua_pcall, lua_tolstring, lua_gettop, lua_settop, lua_type, lua_close };
+}
+
+template <class T> static bool Get(HMODULE m, const char* n, T& out)
+{
+    out = reinterpret_cast<T>(GetProcAddress(m, n));
+    if (!out) printf("stock lua_shared: %s missing\n", n);
+    return out != nullptr;
+}
+
+static bool StockVm(Vm& vm)
+{
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    HMODULE m = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
+    if (!m) { printf("stock lua_shared: load failed (%lu)\n", GetLastError()); return false; }
+    vm.name = "stock";
+    return Get(m, "luaL_newstate", vm.newstate) & Get(m, "luaL_openlibs", vm.openlibs) & Get(m, "luaL_loadbuffer", vm.loadbuffer) &
+           Get(m, "lua_pcall", vm.pcall) & Get(m, "lua_tolstring", vm.tolstring) & Get(m, "lua_gettop", vm.gettop) &
+           Get(m, "lua_settop", vm.settop) & Get(m, "lua_type", vm.type) & Get(m, "lua_close", vm.close);
+}
+
+// "compile error: <msg>", "runtime error: <msg>" or the results joined by ", "
+// (each through tostring, so types show as their usual text).
+static std::string Run(const Vm& vm, const char* chunk)
+{
+    lua_State* L = vm.newstate();
+    vm.openlibs(L);
+    std::string out;
+    if (vm.loadbuffer(L, chunk, strlen(chunk), "=case") != 0)
+        out = std::string("compile error: ") + vm.tolstring(L, -1, nullptr);
+    else if (vm.pcall(L, 0, LUA_MULTRET, 0) != 0)
+        out = std::string("runtime error: ") + (vm.tolstring(L, -1, nullptr) ? vm.tolstring(L, -1, nullptr) : "(non-string)");
+    else
+    {
+        int n = vm.gettop(L);
+        for (int i = 1; i <= n; i++)
+        {
+            if (i > 1) out += ", ";
+            int t = vm.type(L, i);
+            const char* s = (t == LUA_TSTRING || t == LUA_TNUMBER) ? vm.tolstring(L, i, nullptr) : nullptr;
+            out += s ? s : t == LUA_TNIL ? "nil" : t == LUA_TBOOLEAN ? "(bool)" : "(other)";
+        }
+        if (!n) out = "(no results)";
+    }
+    vm.close(L);
+    return out;
+}
+
+// Syntax GMod adds to Lua, and the edges around it. Booleans are returned through
+// tostring() so both VMs print them the same way.
+static const char* const Cases[] = {
+    // C-style operators
+    "return tostring(1 != 2), tostring(1 != 1)",
+    "return tostring(!true), tostring(!nil), tostring(!0)",
+    "return tostring(true && false), tostring(true && 1)",
+    "return tostring(false || 1), tostring(nil || false)",
+    "return tostring(!1 == 2), tostring(not 1 == 2)",
+    "return tostring(1 || 2 && false), tostring(1 or 2 and false)",
+    "return tostring(1 ~= 2), tostring(not nil)",
+    "return tostring(!(1 == 1))",
+    "local a = 5 return tostring(a != 5 && a != 6)",
+    // comments
+    "// a comment\nreturn 1",
+    "/* block */ return 2",
+    "return 1 /* inline */ + 2",
+    "/*\nline 2\nline 3\n*/ error('after block')",
+    "return 10 // 3",
+    "return '/* not a comment */', \"// nor this\"",
+    "return 1--[[x]]+2",
+    "/* unterminated",
+    "return 1 /* a */ /* b */ + /**/ 3",
+    "/* nested /* not */ return 7",
+    "return 4 /",
+    // continue
+    "local s = 0 for i = 1, 5 do if i == 3 then continue end s = s + i end return s",
+    "local s, i = 0, 0 while i < 5 do i = i + 1 if i % 2 == 0 then continue end s = s + i end return s",
+    "local i, n = 0, 0 repeat i = i + 1 if i < 3 then continue end n = n + 1 until i >= 5 return i, n",
+    "local s = 0 for k, v in pairs({1, 2, 3}) do if v == 2 then continue end s = s + v end return s",
+    "local s = 0 for i = 1, 3 do for j = 1, 3 do if j == 2 then continue end s = s + j end end return s",
+    "continue",
+    "local continue = 1 return continue",
+    "local t = {continue = 1} return t.continue",
+    "for i = 1, 2 do local x = i continue end return 1",
+    "for i = 1, 3 do if i == 1 then continue end do return i end end",
+    "local f = {} for i = 1, 3 do if i == 2 then continue end f[#f+1] = function() return i end end return f[1](), f[2]()",
+    // standard syntax both must agree on
+    "goto skip error('no') ::skip:: return 'goto ok'",
+    "return 0x10, 1e2, 5 % 3, 2 ^ 10, #'abc'",
+    "return 'a' .. 'b', \"\\65\\066\"",
+    "return 1 +",
+    "local x = = 1",
+    "return \"unfinished",
+    "return [[long\nstring]]",
+    "x = 1 return x",
+    "return select('#', 1, nil, 3)",
+    "return 0x7fffffff + 1",
+    "return 1/0, -1/0",
+    "return math.floor(3.7), math.max(1, 5, 3)",
+    "return string.format('%5.2f', 3.14159)",
+    "return ('x'):rep(3)",
+    "return tostring(nil), tostring(true)",
+    "error('plain')",
+    "error({})",
+    "local t = setmetatable({}, {__index = function(t, k) return k .. '!' end}) return t.hi",
+    "return type(jit), type(bit), type(ffi), type(io), type(os)",
+    "return _VERSION",
+    // every global and every library key, sorted, so missing or extra functions show
+    "local o = {} for k, v in pairs(_G) do o[#o+1] = k .. ':' .. type(v) end table.sort(o) return table.concat(o, ' ')",
+    "local o = {} for _, l in ipairs({'string','table','math','os','debug','coroutine','package','jit','bit'}) do"
+    " local t = _G[l] if type(t) == 'table' then local ks = {} for k in pairs(t) do ks[#ks+1] = tostring(k) end"
+    " table.sort(ks) o[#o+1] = l .. '{' .. table.concat(ks, ',') .. '}' end end return table.concat(o, ' ')",
+    "local o = {} for k in pairs(jit.opt or {}) do o[#o+1] = k end table.sort(o) return jit.version, jit.arch, table.concat(o, ',')",
+    "return package.path, package.cpath",
+    "local o = {} for k in pairs(package.loaded) do o[#o+1] = k end table.sort(o) return table.concat(o, ','), #package.loaders",
+    "local o = {} for k in pairs(package.preload) do o[#o+1] = k end table.sort(o) return table.concat(o, ',')",
+    "local o = {} for k in pairs(jit.util or {}) do o[#o+1] = k end table.sort(o) return table.concat(o, ',')",
+    "return string.gfind == string.gmatch, math.mod == math.fmod, tostring(string.gfind ~= nil)",
+    "return os.date('!%Y', 0), os.time({year = 2000, month = 1, day = 1, hour = 12})",
+    "math.randomseed(42) return math.random(1, 1000000), math.random()",
+    "return tostring(1e15), tostring(0.1), tostring(-0), tostring(2^53), 1e300 * 1e10",
+    "return string.format('%q', 'a\\nb\\0c'), ('%5s|%-5s|'):format('a', 'b')",
+    "local t = {} for i = 1, 10 do t[i] = i end table.remove(t, 1) table.insert(t, 1, 0) return table.concat(t, ',')",
+    "local t = {5, 2, 8, 1} table.sort(t, function(a, b) return a > b end) return table.concat(t, ',')",
+    "return tostring(coroutine.wrap(function() coroutine.yield(1) end)())",
+    "return pcall(error, 'x', 0)",
+    "return select(2, pcall(function() local a = nil; return a.b end))",
+    "return select(2, pcall(function() return 1 + {} end))",
+    "return select(2, pcall(function() return #nil end))",
+    "return select(2, pcall(function() undefinedfn() end))",
+    "return select(2, xpcall(function() error('deep') end, debug.traceback))",
+    "return string.rep('ab', 3, ','), ('x'):byte(), #string.dump(function() end) > 0",
+    "return tostring(next({})), rawlen and 'rawlen' or 'none', type(table.pack), type(table.unpack)",
+    "local a <const> = 1 return a",
+    "local f = |x| x + 1 return f(1)",
+    "return 0b101",
+    "return 1LL",
+    "return \"\\u{48}\\z   i\"",
+    "return 1 & 3",
+    "return 7 // 2",
+};
+
+// Differences that are intended: the case prefix, and why it may differ.
+static const struct { const char* prefix; const char* why; } Known[] = {
+    { "local o = {} for k in pairs(jit.opt", "jit.version names the real VM (LuaJIT 2.1 rolling)" },
+    // syntax LuaJIT 2.1 accepts on top of GMod's: code that compiles in GMod means the
+    // same; only code GMod rejects compiles here
+    { "local continue = 1", "continue is a keyword only where a statement starts" },
+    { "local t = {continue = 1}", "continue is a keyword only where a statement starts" },
+    { "return 1 & 3", "bitwise operators" },
+    { "local f = |x|", "short function syntax (different error text)" },
+};
+
+static const char* KnownWhy(const char* c)
+{
+    for (auto& k : Known) if (!strncmp(c, k.prefix, strlen(k.prefix))) return k.why;
+    return nullptr;
+}
+
+// JIT reach: GMod library code that the stock VM leaves interpreted (the JIT monitor's
+// worst positions in game). Each chunk runs hot, then returns the number of live traces
+// and the result, so both VMs must agree on the result and the new one should compile.
+static const char* const JitCases[] = {
+    // table.Merge (lua/includes/extensions/table.lua:85), source as shipped
+    "local function Merge(dest, source, forceOverride) for k, v in pairs(source) do"
+    " if (!forceOverride and istable(v) and istable(dest[k])) then Merge(dest[k], v) else dest[k] = v end end return dest end"
+    " function istable(x) return type(x) == 'table' end"
+    " local src = {a = 1, b = 2, c = {d = 3}, e = 'x'} local n = 0"
+    " for i = 1, 20000 do local d = Merge({c = {}}, src) n = n + d.a end",
+    // table.Copy (table.lua:28), without the debug.getmetatable call
+    "local function Copy(t, lookup) if (t == nil) then return nil end local copy = {}"
+    " for i, v in pairs(t) do if (type(v) != 'table') then copy[i] = v else lookup = lookup or {} lookup[t] = copy"
+    " if (lookup[v]) then copy[i] = lookup[v] else copy[i] = Copy(v, lookup) end end end return copy end"
+    " local src = {1, 2, 3, x = 'y', sub = {4, 5}} local n = 0"
+    " for i = 1, 20000 do n = n + #Copy(src) end",
+    // a Think-style hook loop over a keyed table, as notification.lua:151
+    "local Notices = {} for i = 1, 8 do Notices['n' .. i] = {h = i} end local h = 0"
+    " for f = 1, 20000 do for key, pnl in pairs(Notices) do if (pnl.h > 3) then continue end h = h + pnl.h end end",
+};
+
+static std::string RunJit(const Vm& vm, const char* body)
+{
+    std::string chunk = std::string("for rep = 1, 10 do ") + body + " end" +
+        " local tr = 0 for i = 1, 10000 do if jit.util.traceinfo(i) then tr = tr + 1 end end return tr";
+    return Run(vm, chunk.c_str());
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    bool verbose = argc > 1 && !wcscmp(argv[1], L"-v");
+    Vm stock{}, fresh = NewVm();
+    if (!StockVm(stock)) return 2;
+    int diff = 0, n = 0;
+    for (const char* c : Cases)
+    {
+        n++;
+        std::string a = Run(stock, c), b = Run(fresh, c);
+        bool same = a == b;
+        const char* why = same ? nullptr : KnownWhy(c);
+        if (!same && !why) diff++;
+        if (why && !verbose) continue;
+        if (!same || verbose)
+        {
+            std::string shown = c;
+            for (auto& ch : shown) if (ch == '\n') ch = '|';
+            printf("%s %s\n   stock: %s\n   new:   %s\n", same ? "same" : why ? "KNOWN" : "DIFF", shown.c_str(), a.c_str(), b.c_str());
+            if (why) printf("   (%s)\n", why);
+        }
+    }
+    // JIT reach: report the trace counts, and the run must not fail in either VM
+    for (const char* c : JitCases)
+    {
+        LARGE_INTEGER f, t0, t1, t2;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        std::string a = RunJit(stock, c);
+        QueryPerformanceCounter(&t1);
+        std::string b = RunJit(fresh, c);
+        QueryPerformanceCounter(&t2);
+        double ms1 = 1000.0 * (t1.QuadPart - t0.QuadPart) / f.QuadPart, ms2 = 1000.0 * (t2.QuadPart - t1.QuadPart) / f.QuadPart;
+        bool failed = a.find("error") != std::string::npos || b.find("error") != std::string::npos;
+        if (failed) diff++;
+        std::string shown(c, c + 60);
+        printf("jit %s...\n   stock: %s traces, %.1f ms\n   new:   %s traces, %.1f ms (%.1fx)%s\n", shown.c_str(), a.c_str(), ms1,
+               b.c_str(), ms2, ms1 / ms2, failed ? "  FAILED" : "");
+    }
+    printf("vmdiff: %d of %d cases differ\n", diff, n);
+    return diff ? 1 : 0;
+}

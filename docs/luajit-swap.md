@@ -40,3 +40,33 @@ Verified in this repo (`third_party/luajit`, commit `b82d612`, built by `native/
 - Behaviour must match exactly. Any difference in GMod's layer breaks addons, hence one differential test per slot.
 - VAC: replacing the VM is a far larger change than the current patches. Single player and own test setups only, until the VAC risk assessment the brief requires is done.
 - Bytecode: GMod may load precompiled bytecode (for example `.lua` cache files). The bytecode format of LuaJIT 2.1 differs from beta3, so this needs checking. Any precompiled chunks the game loads must still load, or be compiled from source.
+
+## Step 1 done: the VM (14 Dec 2026)
+Changes to the vendored source (each marked `gthruster64:`; base commit in `third_party/luajit.commit`):
+- `lj_obj.h`: `lua_State` gets `gmod_reserved[0x1C]` and `gmod_luabase`, so GMod's `ILuaBase*` sits at `+0x78`. The state is `0x80` bytes, as the stock VM allocates it (lua_shared `15BB0`).
+- `lj_state.c`/`.h`: a new thread inherits `gmod_luabase` from its parent and calls the hook `lj_gmod_onthread`. This is what the stock VM's `stack_init` tail does (`14570`), which then calls vtable slot 50 of the interface.
+- `lj_lex.c`: GMod's `//` line comments and `/* */` block comments. They don't nest, and an unterminated block runs to the end of the chunk without an error, as in the stock VM.
+- FFI off, as in GMod: `native/luajit-msvcbuild.bat` is a copy of LuaJIT's MSVC script with `/DLUAJIT_DISABLE_FFI` and no DynASM `FFI` flag.
+
+LuaJIT 2.1 already has `continue`, `!=`, `!`, `&&` and `||`, and they behave as in GMod (checked).
+
+`native/gmodlibs.h` opens the standard libraries the way the stock `luaL_openlibs` does:
+- globals: no `io`, `dofile`, `load`, `loadfile`, `loadstring` or `require`;
+- `os` keeps only `clock`, `date`, `difftime` and `time`;
+- `package`: no `path`, `cpath`, `loadlib` or `searchpath`, and `preload` and `loaders` are empty;
+- `string.gfind`, `math.mod`, and `jit.util` as a field, also in `package.loaded`;
+- no `jit.security`.
+
+`native/vmdiff.exe` (`build-luajit.cmd`, then `build-vmdiff.cmd`) runs 81 cases in both VMs: GMod syntax, comments, `continue`, errors and their messages, library keys, number formatting, `math.random` after a seed, `os.date`/`os.time`, coroutines, metatables. 0 differ, apart from these intended ones:
+- `jit.version` names the real VM.
+- Syntax that LuaJIT 2.1 accepts on top of GMod's: `continue` as a field or variable name, bitwise `&`/`|`, short `|x|` functions. Code that compiles in GMod means the same here; only code GMod rejects compiles.
+
+JIT reach, measured with the same chunks in both VMs (10 rounds each, two runs):
+
+| GMod pattern | stock | new |
+|---|---|---|
+| `table.Merge` (table.lua:85) | 0 traces, 88-103 ms | 16-21 traces, 69-75 ms (1.2-1.5x) |
+| `table.Copy` (table.lua:28) | 0 traces, 117-120 ms | 11 traces, 95-104 ms (1.2x) |
+| `pairs` hook loop with `continue` (notification.lua:151 style) | 0 traces, 22-23 ms | 5 traces, 8-9 ms (2.5-2.7x) |
+
+Merge and Copy mostly allocate new tables, so the GC limits their gain.

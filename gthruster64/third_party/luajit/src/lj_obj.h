@@ -703,6 +703,13 @@ struct lua_State {
   GCRef env;		/* Thread environment (table of globals). */
   void *cframe;		/* End of C stack frame chain. */
   MSize stacksize;	/* True stack size (incl. LJ_STACK_EXTRA). */
+#if LJ_GC64
+  /* gthruster64: GMod's game code reads its ILuaBase* at lua_State+0x78 (1814
+  ** "mov rcx,[rcx+78h]" sites in client.dll). The bytes before it are GMod's own
+  ** and are kept zero. */
+  uint8_t gmod_reserved[0x78 - 0x5c];
+  void *gmod_luabase;
+#endif
 };
 
 #define G(L)			(mref(L->glref, global_State))

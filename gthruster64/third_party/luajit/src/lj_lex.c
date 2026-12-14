@@ -378,6 +378,28 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
     case '\f':
       lex_next(ls);
       continue;
+    case '/':  /* gthruster64: GMod's C-style line and block comments. */
+      lex_next(ls);
+      if (ls->c == '/') {  /* Line comment, as "--". */
+	while (!lex_iseol(ls) && ls->c != LEX_EOF)
+	  lex_next(ls);
+	continue;
+      }
+      if (ls->c == '*') {  /* Block comment: not nested; unterminated runs to the end (as GMod). */
+	lex_next(ls);
+	while (ls->c != LEX_EOF) {
+	  if (ls->c == '*') {
+	    lex_next(ls);
+	    if (ls->c == '/') { lex_next(ls); break; }
+	  } else if (lex_iseol(ls)) {
+	    lex_newline(ls);
+	  } else {
+	    lex_next(ls);
+	  }
+	}
+	continue;
+      }
+      return '/';
     case '-':
       lex_next(ls);
       if (ls->c != '-') {
