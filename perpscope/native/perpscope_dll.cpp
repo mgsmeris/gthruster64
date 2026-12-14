@@ -1364,6 +1364,7 @@ static void LogParticleThreading()   // game thread
 
 // JIT state (jitstat.h): sampled once a second on the game thread, reported every 30 s.
 static jitstat::State g_jitLast;
+static uint32_t g_jitFlushes, g_jitPeak;
 
 static void JitSample(const unsigned char* g)   // game thread
 {
@@ -1371,8 +1372,13 @@ static void JitSample(const unsigned char* g)   // game thread
     ULONGLONG now = GetTickCount64();
     if (now < next || !OptionOn("diag_jit")) return;
     next = now + 1000;
+    uint32_t before = g_jitLast.ok ? g_jitLast.alive : 0;
     g_jitLast = jitstat::Read(g);
-    if (g_jitLast.ok) jitstat::Sample(g_jitLast);
+    if (!g_jitLast.ok) return;
+    jitstat::Sample(g_jitLast);
+    // a full trace flush (limit reached, or mcode full) drops every trace at once
+    if (before >= 64 && g_jitLast.alive < before / 4) g_jitFlushes++;
+    if (g_jitLast.alive > g_jitPeak) g_jitPeak = g_jitLast.alive;
 }
 
 static void LogJit()   // game thread
@@ -1381,8 +1387,9 @@ static void LogJit()   // game thread
     if (!s.ok) return;
     int byReason[256] = {};
     for (int i = 0; i < jitstat::g_nSeen; i++) byReason[jitstat::g_seen[i].reason & 0xFF]++;
-    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (next free %u of %u), hotloop %d; %d positions penalised, by reason:",
-                                      s.on ? "on" : "OFF", s.alive, s.freetrace, s.sizetrace, s.hotloop, jitstat::g_nSeen);
+    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (peak %u, limit maxtrace %d, maxmcode %d KB), %u full flushes in 30 s, hotloop %d; %d positions penalised, by reason:",
+                                      s.on ? "on" : "OFF", s.alive, g_jitPeak, s.maxtrace, s.maxmcode, g_jitFlushes, s.hotloop, jitstat::g_nSeen);
+    g_jitFlushes = 0; g_jitPeak = 0;
     for (int r = 0; r < 256 && at < static_cast<int>(sizeof line) - 48; r++)
         if (byReason[r]) at += snprintf(line + at, sizeof line - at, " [%s] %d", jitstat::Reason(r), byReason[r]);
     Log("%s", line);
@@ -1396,7 +1403,7 @@ static void LogJit()   // game thread
         jitstat::Seen e = jitstat::g_seen[best];
         jitstat::g_seen[best].val = 0;
         jitstat::Where w = jitstat::Locate(e.pc);
-        Log("jit:   penalty %5u  %-28s at %-6s %s:%d", e.val, jitstat::Reason(e.reason), jitstat::Op(w.op), w.ok ? w.chunk : "?", w.line);
+        Log("jit:   penalty %5u  %-28s at %-6s (op %d) %s:%d", e.val, jitstat::Reason(e.reason), jitstat::Op(w.op), w.op, w.ok ? w.chunk : "?", w.line);
     }
     jitstat::g_nSeen = 0;
 }

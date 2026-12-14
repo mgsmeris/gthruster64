@@ -588,6 +588,7 @@ static bool TestJitStat()
     expect(st.ok && st.on, "reads the JIT state, JIT on");
     expect(st.alive > 0, "finds compiled traces");
     expect(st.hotloop > 0 && st.hotloop < 1000, "reads the hotloop parameter");
+    expect(st.maxtrace == 1000 && st.maxmcode == 512, "reads maxtrace/maxmcode (LuaJIT defaults 1000 / 512 KB)");
     int found = 0, lineOk = 0;
     char first[160] = "";
     for (const auto& pnl : st.pen)

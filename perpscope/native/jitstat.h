@@ -22,7 +22,7 @@ namespace jitstat
 {
 constexpr size_t OffFlags = 0x338, OffTrace = 0x418, OffFreeTrace = 0x420, OffSizeTrace = 0x424,
                  OffParam = 0x8F8, OffPenalty = 0x9B8;
-constexpr int PenaltySlots = 64, ParamHotloop = 6;
+constexpr int PenaltySlots = 64, ParamHotloop = 6, ParamMaxmcode = 14;   // order: maxtrace .. sizemcode, maxmcode
 // GCproto (GC64): gct +9 (7 = proto), sizebc +0Ch, flags +3Dh, chunkname +40h,
 // firstline +48h, numline +4Ch, lineinfo +50h; bytecode at +68h.
 constexpr size_t ProtoSize = 0x68;
@@ -83,7 +83,7 @@ inline Where Locate(uint64_t pcAddr)
     return w;
 }
 
-struct State { bool ok, on; uint32_t sizetrace, freetrace, alive; int hotloop; Penalty pen[PenaltySlots]; };
+struct State { bool ok, on; uint32_t sizetrace, freetrace, alive; int hotloop, maxtrace, maxmcode; Penalty pen[PenaltySlots]; };
 
 // Game thread (the JIT only runs there).
 inline State Read(const unsigned char* g)
@@ -96,6 +96,8 @@ inline State Read(const unsigned char* g)
         s.sizetrace = *reinterpret_cast<const uint32_t*>(g + OffSizeTrace);
         s.freetrace = *reinterpret_cast<const uint32_t*>(g + OffFreeTrace);
         s.hotloop = *reinterpret_cast<const int*>(g + OffParam + 4 * ParamHotloop);
+        s.maxtrace = *reinterpret_cast<const int*>(g + OffParam);                    // param 0
+        s.maxmcode = *reinterpret_cast<const int*>(g + OffParam + 4 * ParamMaxmcode);
         auto tr = *reinterpret_cast<const uint64_t* const*>(g + OffTrace);
         if (tr && s.sizetrace < (1u << 20))
             for (uint32_t i = 1; i < s.sizetrace; i++) if (tr[i]) s.alive++;
@@ -124,8 +126,8 @@ inline void Sample(const State& s)
     }
 }
 // Names from LuaJIT's lj_traceerr.h / lj_bc.h (v2.1 branch; matches beta3 in the self-test:
-// a pairs loop aborts with 7 NYIBC at a FORL). Bytecodes from 89 on differ in beta3 (the
-// branch added bit operations), so only 0-88 are named.
+// a pairs loop aborts with 7 NYIBC at a FORL). Only 0-88 (up to JMP) are named; from 89 on
+// are the function headers (FUNCF, FUNCV, ...), logged by number.
 inline const char* const ReasonName[] = {
     "error/hook during recording", "trace too short", "trace too long", "trace too deep", "too many snapshots",
     "blacklisted", "retry recording", "NYI bytecode", "leaving loop in root trace", "inner loop in root trace",
