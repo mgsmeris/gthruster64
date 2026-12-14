@@ -265,7 +265,12 @@ static uint32_t nd_round(uint32_t* nd, uint32_t ndlo, uint32_t ndhi, int32_t e)
   lj_strfmt_wuint9(buf, nd[i]);
   if (buf[d] < '5') {
     return ndhi;  /* Don't round up. */
-  } else if (buf[d] == '5') {  /* Must check for round to even. */
+#if LUAJIT_GMOD
+  /* gthruster64: GMod's VM rounds exact ties away from zero (0.25 -> "0.3"). */
+  } else if (0) {
+#else
+  } else if (buf[d] == '5') {
+#endif  /* Must check for round to even. */
     if (d ? (buf[d-1] & 1) : (nd[(i + 1) & 0x3f] & 1))
       goto round_up;  /* Round up '[13579]5.*' */
     while (++d < 9) {  /* Check remaining digits in buffer. */

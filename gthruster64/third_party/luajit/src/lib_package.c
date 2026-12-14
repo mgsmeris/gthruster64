@@ -594,6 +594,34 @@ LUALIB_API int luaopen_package(lua_State *L)
 {
   int i;
   int noenv;
+#if LUAJIT_GMOD
+  /* gthruster64: stock luaopen_package (1C290): no path, cpath, loadlib or
+  ** searchpath, no loaders, and module but no require in _G. */
+  luaL_newmetatable(L, "_LOADLIB");
+  lj_lib_pushcf(L, lj_cf_package_unloadlib, 1);
+  lua_setfield(L, -2, "__gc");
+  luaL_register(L, LUA_LOADLIBNAME, package_lib);
+  lua_copy(L, -1, LUA_ENVIRONINDEX);
+  {
+    static const char *const drop[] = { "loadlib", "searchpath", NULL };
+    const char *const *k;
+    for (k = drop; *k; k++) { lua_pushnil(L); lua_setfield(L, -2, *k); }
+  }
+  lua_newtable(L);
+  lua_setfield(L, -2, "loaders");
+  lua_pushliteral(L, LUA_PATH_CONFIG);
+  lua_setfield(L, -2, "config");
+  luaL_findtable(L, LUA_REGISTRYINDEX, "_LOADED", 16);
+  lua_setfield(L, -2, "loaded");
+  luaL_findtable(L, LUA_REGISTRYINDEX, "_PRELOAD", 4);
+  lua_setfield(L, -2, "preload");
+  lua_pushvalue(L, LUA_GLOBALSINDEX);
+  lua_pushcfunction(L, lj_cf_package_module);  /* as luaL_register does */
+  lua_setfield(L, -2, "module");
+  lua_pop(L, 1);
+  (void)noenv; (void)i;
+  return 1;
+#endif
   luaL_newmetatable(L, "_LOADLIB");
   lj_lib_pushcf(L, lj_cf_package_unloadlib, 1);
   lua_setfield(L, -2, "__gc");

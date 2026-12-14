@@ -10,15 +10,24 @@
 #include "lj_gc.h"
 #include "lj_err.h"
 #include "lj_udata.h"
+#include "lj_gmod.h"
 
 GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
 {
-  GCudata *ud = lj_mem_newt(L, sizeof(GCudata) + sz, GCudata);
+  GCudata *ud;
   global_State *g = G(L);
+#if LUAJIT_GMOD
+  /* gthruster64: stock 299E0: at least the size of GMod's UserData, zeroed. */
+  if (sz < GMOD_UDATA_MIN) sz = GMOD_UDATA_MIN;
+#endif
+  ud = lj_mem_newt(L, sizeof(GCudata) + sz, GCudata);
   newwhite(g, ud);  /* Not finalized. */
   ud->gct = ~LJ_TUDATA;
   ud->udtype = UDTYPE_USERDATA;
   ud->len = sz;
+#if LUAJIT_GMOD
+  memset(uddata(ud), 0, sz);
+#endif
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcrefnull(ud->metatable);
   setgcref(ud->env, obj2gco(env));

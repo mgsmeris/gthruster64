@@ -24,6 +24,7 @@
 #include "lj_trace.h"
 #include "lj_vm.h"
 #include "lj_strscan.h"
+#include "lj_gmod.h"
 #include "lj_strfmt.h"
 
 /* -- Common helper functions --------------------------------------------- */
@@ -721,6 +722,16 @@ LUALIB_API int luaL_newmetatable(lua_State *L, const char *tname)
     settabV(L, tv, mt);
     settabV(L, L->top++, mt);
     lj_gc_anybarriert(L, regt);
+#if LUAJIT_GMOD
+    /* gthruster64: stock 17690: GMod names every new metatable and gives it
+    ** the MetaID set by luaL_newmetatable_type (0 otherwise). */
+    lua_pushstring(L, "MetaName");
+    if (tname) lua_pushstring(L, tname); else lua_pushnil(L);
+    lua_settable(L, -3);
+    lua_pushstring(L, "MetaID");
+    lua_pushnumber(L, (lua_Number)gmod_metaid);
+    lua_settable(L, -3);
+#endif
     return 1;
   } else {
     copyTV(L, L->top++, tv);

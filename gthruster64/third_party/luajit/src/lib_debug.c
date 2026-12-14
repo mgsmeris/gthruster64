@@ -25,7 +25,12 @@
 
 LJLIB_CF(debug_getregistry)
 {
+#if LUAJIT_GMOD
+  /* gthruster64: GMod's debug.getregistry returns a new empty table (lua_shared 38FB0). */
+  lua_createtable(L, 0, 0);
+#else
   copyTV(L, L->top++, registry(L));
+#endif
   return 1;
 }
 

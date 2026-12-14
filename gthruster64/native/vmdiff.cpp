@@ -9,7 +9,11 @@
 #include <string>
 #include <vector>
 
-#include "gmodlibs.h"
+extern "C" {
+#include "obj/luajit/src/lua.h"
+#include "obj/luajit/src/lauxlib.h"
+#include "obj/luajit/src/lualib.h"
+}
 
 struct Vm
 {
@@ -27,7 +31,7 @@ struct Vm
 
 static Vm NewVm()
 {
-    return { "new", luaL_newstate, gmodlibs::OpenLibs, luaL_loadbuffer, lua_pcall, lua_tolstring, lua_gettop, lua_settop, lua_type, lua_close };
+    return { "new", luaL_newstate, luaL_openlibs, luaL_loadbuffer, lua_pcall, lua_tolstring, lua_gettop, lua_settop, lua_type, lua_close };
 }
 
 template <class T> static bool Get(HMODULE m, const char* n, T& out)
@@ -37,11 +41,15 @@ template <class T> static bool Get(HMODULE m, const char* n, T& out)
     return out != nullptr;
 }
 
+static HMODULE g_stock;
+#include "vmslots.h"
+
 static bool StockVm(Vm& vm)
 {
     SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
     HMODULE m = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
     if (!m) { printf("stock lua_shared: load failed (%lu)\n", GetLastError()); return false; }
+    g_stock = m;
     vm.name = "stock";
     return Get(m, "luaL_newstate", vm.newstate) & Get(m, "luaL_openlibs", vm.openlibs) & Get(m, "luaL_loadbuffer", vm.loadbuffer) &
            Get(m, "lua_pcall", vm.pcall) & Get(m, "lua_tolstring", vm.tolstring) & Get(m, "lua_gettop", vm.gettop) &
@@ -140,6 +148,14 @@ static const char* const Cases[] = {
     " table.sort(ks) o[#o+1] = l .. '{' .. table.concat(ks, ',') .. '}' end end return table.concat(o, ' ')",
     "local o = {} for k in pairs(jit.opt or {}) do o[#o+1] = k end table.sort(o) return jit.version, jit.arch, table.concat(o, ',')",
     "return package.path, package.cpath",
+    "local r = debug.getregistry() return type(r), r == debug.getregistry(), next(r), getmetatable(r)",
+    "local r = debug.getregistry() return tostring(r == debug.getregistry()), tostring(rawget(r, '_LOADED') ~= nil), tostring(getmetatable(r) ~= nil), tostring(debug.getmetatable(r) ~= nil), tostring(pcall(rawset, r, 'x', 1)), tostring(r.x)",
+    "local o = {} for k, v in pairs(debug.getregistry()) do o[#o+1] = tostring(k) .. ':' .. type(v) end table.sort(o) return table.concat(o, ' ')",
+    "local f = string.format return f('%.1f %.1f %.1f %.1f', 0.25, 0.35, 2.25, -2.25), f('%.0f %.0f %.0f', 0.5, 1.5, 2.5), f('%.2f %.3f', 1.005, 2.0005)",
+    "local f = string.format return f('%.1e %.0e %g %.3g %.2g', 2.25, 2.5, 0.0001255, 1.2345e10, 0.125)",
+    "local f = string.format return f('%5.2f|%-8.3f|%+.1f|%08.2f', 3.14159, 2.71828, 1.25, -1.5)",
+    "return tostring(0.1 + 0.2), tostring(1e100), tostring(123456789012345678), tostring(2^63), tostring(-0.0), 1e15 + 0.5",
+    "return string.format('%d %5d %x %X %o %c %s %q', 42, -7, 255, 255, 8, 65, 1.5, 1/3)",
     "local o = {} for k in pairs(package.loaded) do o[#o+1] = k end table.sort(o) return table.concat(o, ','), #package.loaders",
     "local o = {} for k in pairs(package.preload) do o[#o+1] = k end table.sort(o) return table.concat(o, ',')",
     "local o = {} for k in pairs(jit.util or {}) do o[#o+1] = k end table.sort(o) return table.concat(o, ',')",
@@ -213,11 +229,23 @@ static std::string RunJit(const Vm& vm, const char* body)
     return Run(vm, chunk.c_str());
 }
 
+// An access violation names its place in lua_shared, so a crash in GMod's code can be found.
+static LONG CALLBACK ReportFault(EXCEPTION_POINTERS* e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    auto at = reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress), base = reinterpret_cast<uintptr_t>(g_stock);
+    printf("\n[access violation at %s+%llX, reading %llX]\n", at - base < 0xC0000 ? "lua_shared" : "?",
+           (unsigned long long)(at - base < 0xC0000 ? at - base : at), (unsigned long long)e->ExceptionRecord->ExceptionInformation[1]);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     bool verbose = argc > 1 && !wcscmp(argv[1], L"-v");
     Vm stock{}, fresh = NewVm();
     if (!StockVm(stock)) return 2;
+    AddVectoredExceptionHandler(1, ReportFault);
     int diff = 0, n = 0;
     for (const char* c : Cases)
     {
@@ -253,5 +281,7 @@ int wmain(int argc, wchar_t** argv)
                b.c_str(), ms2, ms1 / ms2, failed ? "  FAILED" : "");
     }
     printf("vmdiff: %d of %d cases differ\n", diff, n);
+    // last: it redirects the stock exports, which the cases above call
+    diff += vmslots::Test(g_stock, verbose);
     return diff ? 1 : 0;
 }

@@ -36,6 +36,7 @@
 #include "lj_strscan.h"
 #include "lj_strfmt.h"
 #include "lj_lib.h"
+#include "lj_gmod.h"
 
 /* -- Base library: checks ------------------------------------------------ */
 
@@ -492,6 +493,14 @@ LJLIB_PUSH(top-2)  /* Upvalue holds weak table. */
 LJLIB_CF(newproxy)
 {
   lua_settop(L, 1);
+#if LUAJIT_GMOD
+  /* gthruster64: stock 356D0/14500: the proxy is a GMod userdata of type
+  ** UserData. A state without an interface (offline tests) keeps Lua's. */
+  if (L->gmod_luabase) {
+    gmod_setstate(L->gmod_luabase, L);
+    gmod_pushusertype(L->gmod_luabase, NULL, GMOD_TYPE_USERDATA);
+  } else
+#endif
   lua_newuserdata(L, 0);
   if (lua_toboolean(L, 1) == 0) {  /* newproxy(): without metatable. */
     return 1;
@@ -513,6 +522,16 @@ LJLIB_CF(newproxy)
   }
   lua_setmetatable(L, 2);
   return 1;
+}
+
+/* gthruster64: stock 357D0/14540: print goes to ILuaInterface::Msg. A state
+** without an interface (offline tests) prints to stdout. */
+static void gmod_print(lua_State *L, const char *s, size_t len)
+{
+#if LUAJIT_GMOD
+  if (L->gmod_luabase) { gmod_msg(L->gmod_luabase, s, len); return; }
+#endif
+  fwrite(s, 1, len, stdout);
 }
 
 LJLIB_PUSH("tostring")
@@ -548,10 +567,10 @@ LJLIB_CF(print)
       L->top--;
     }
     if (i)
-      putchar('\t');
-    fwrite(str, 1, size, stdout);
+      gmod_print(L, "\t", 1);
+    gmod_print(L, str, size);
   }
-  putchar('\n');
+  gmod_print(L, "\n", 1);
   return 0;
 }
 
@@ -703,6 +722,14 @@ LUALIB_API int luaopen_base(lua_State *L)
   lua_pushliteral(L, LUA_VERSION);  /* top-3. */
   newproxy_weaktable(L);  /* top-2. */
   LJ_LIB_REG(L, "_G", base);
+#if LUAJIT_GMOD
+  /* gthruster64: stock luaopen_base (35D90) has no file or string loaders. */
+  {
+    static const char *const drop[] = { "dofile", "load", "loadfile", "loadstring", NULL };
+    const char *const *k;
+    for (k = drop; *k; k++) { lua_pushnil(L); lua_setfield(L, -2, *k); }
+  }
+#endif
   LJ_LIB_REG(L, LUA_COLIBNAME, coroutine);
   return 2;
 }

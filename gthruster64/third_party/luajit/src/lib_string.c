@@ -682,7 +682,11 @@ LUALIB_API int luaopen_string(lua_State *L)
   setgcref(basemt_it(g, LJ_TSTR), obj2gco(mt));
   settabV(L, lj_tab_setstr(L, mt, mmname_str(g, MM_index)), tabV(L->top-1));
   mt->nomm = (uint8_t)(~(1u<<MM_index));
-#if LJ_HASBUFFER
+#if LUAJIT_GMOD
+  /* gthruster64: stock luaopen_string (37200): gfind as beta3 had it, no string.buffer. */
+  lua_getfield(L, -1, "gmatch");
+  lua_setfield(L, -2, "gfind");
+#elif LJ_HASBUFFER
   lj_lib_prereg(L, LUA_STRLIBNAME ".buffer", luaopen_string_buffer, tabV(L->top-1));
 #endif
   return 1;

@@ -1,6 +1,6 @@
 @rem Script to build LuaJIT with MSVC.
-@rem gthruster64: copy of src\msvcbuild.bat with FFI off (GMod's lua_shared has no FFI):
-@rem /DLUAJIT_DISABLE_FFI and no "-D FFI" for DynASM.
+@rem gthruster64: copy of src\msvcbuild.bat for GMod: FFI off (/DLUAJIT_DISABLE_FFI, no "-D FFI"
+@rem for DynASM), and /DLUAJIT_GMOD for GMod's VM changes (src\lj_gmod.h).
 @rem Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
 @rem
 @rem Open a "Visual Studio Command Prompt" (either x86 or x64).
@@ -19,7 +19,7 @@
 @setlocal
 @rem Add more debug flags here, e.g. DEBUGCFLAGS=/DLUA_USE_ASSERT
 @set DEBUGCFLAGS=
-@set LJCOMPILE=cl /nologo /c /O2 /W3 /D_CRT_SECURE_NO_DEPRECATE /DLUAJIT_DISABLE_FFI /D_CRT_STDIO_INLINE=__declspec(dllexport)__inline
+@set LJCOMPILE=cl /nologo /c /O2 /W3 /D_CRT_SECURE_NO_DEPRECATE /DLUAJIT_DISABLE_FFI /DLUAJIT_GMOD /D_CRT_STDIO_INLINE=__declspec(dllexport)__inline
 @set LJDYNBUILD=/DLUA_BUILD_AS_DLL /MD
 @set LJDYNBUILD_DEBUG=/DLUA_BUILD_AS_DLL /MDd
 @set LJCOMPILETARGET=/Zi

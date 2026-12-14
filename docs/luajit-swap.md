@@ -18,7 +18,7 @@ Verified in this repo (`third_party/luajit`, commit `b82d612`, built by `native/
 
 ## Design
 1. **The VM.** Our module statically links LuaJIT 2.1 (GC64). `lua_State` is padded so that GMod's `ILuaBase*` sits at `+0x78`. GMod's lexer and parser extensions are ported into `lj_lex.c`/`lj_parse.c` (`continue`, `!=`, `!`, `&&`, `||`, `//` and `/* */` comments), each checked against the original by differential tests.
-2. **GMod's Lua layer, rewritten on top of it.** New `CLuaShared`, `CLuaInterface` and `CLuaConVars` that match the vtable slots one for one:
+2. **GMod's Lua layer on top of it.** (Changed in step 2: GMod's own layer is kept and its VM exports are redirected; see "Step 2 done".) Planned originally: New `CLuaShared`, `CLuaInterface` and `CLuaConVars` that match the vtable slots one for one:
    - the stack API;
    - GMod's userdata (`{void* data; uint8 type}`) and the type registry;
    - metatables and the references table;
@@ -50,7 +50,7 @@ Changes to the vendored source (each marked `gthruster64:`; base commit in `thir
 
 LuaJIT 2.1 already has `continue`, `!=`, `!`, `&&` and `||`, and they behave as in GMod (checked).
 
-`native/gmodlibs.h` opens the standard libraries the way the stock `luaL_openlibs` does:
+The standard libraries open the way the stock `luaL_openlibs` does (in step 1 through `native/gmodlibs.h`; since step 2 inside the vendored openers, so plain `luaL_openlibs` is GMod's):
 - globals: no `io`, `dofile`, `load`, `loadfile`, `loadstring` or `require`;
 - `os` keeps only `clock`, `date`, `difftime` and `time`;
 - `package`: no `path`, `cpath`, `loadlib` or `searchpath`, and `preload` and `loaders` are empty;
@@ -70,3 +70,48 @@ JIT reach, measured with the same chunks in both VMs (10 rounds each, two runs):
 | `pairs` hook loop with `continue` (notification.lua:151 style) | 0 traces, 22-23 ms | 5 traces, 8-9 ms (2.5-2.7x) |
 
 Merge and Copy mostly allocate new tables, so the GC limits their gain.
+
+## Step 2 done: GMod's layer on the new VM (14 Dec 2026)
+**Audit (lua_shared, Ghidra/REA and a byte scan of `.pdata` ranges).** GMod's code (`CLuaShared`, `CLuaInterface`, `CLuaConVars`, `~4F00-15700`) reaches the VM only through the exported `lua_*`/`luaL_*` functions:
+- no calls to non-exported LuaJIT internals;
+- no inline TValue decoding (no 47-bit masks or tagged constants in GMod code; the VM region has 223);
+- `CLuaInterface` slots are thin wrappers around the state at `this+8`.
+
+So the rewrite keeps GMod's own interface code and moves the VM under it. The 145 function exports (all but `CreateInterface`, `GMOD_LoadBinaryModule` and `luaJIT_version_2_1_0_beta3`) are redirected to the statically linked LuaJIT 2.1. Binary modules that import these names land on the new VM too (step 4).
+
+**GMod's VM changes**, found where the VM core calls GMod code or differs from LuaJIT 2.1.0-beta3, and ported under `LUAJIT_GMOD` (set in `native/luajit-msvcbuild.bat`; each place is marked `gthruster64:`; `src/lj_gmod.h` has the interface calls):
+
+| Stock (rva) | Change | Ported in |
+|---|---|---|
+| `14570` from `stack_init` | a new thread copies `L+0x78` and calls `SetState(parent)` (slot 50) | `lj_state.c` |
+| `14500` from `newproxy` | `SetState(L)`, then `PushUserType(NULL, 7)` (slot 53) instead of `lua_newuserdata(L, 0)` | `lib_base.c` |
+| `14540` from `print` | output through `Msg("%.*s")` (slot 101) | `lib_base.c` |
+| `14560` from `lj_udata_new` | at least 16 payload bytes, zero-filled | `lj_udata.c` |
+| `19A40` `lua_typename(L, t, idx)` | for userdata with an index, the metatable's `MetaName`, else "UserData" | `lj_gmod.c` (`gmod_lua_typename`) |
+| `17690` `luaL_newmetatable` | sets `MetaName` and `MetaID` | `lj_api.c` |
+| `178E0` `luaL_newmetatable_type`, `19120` `lua_resume_real` | GMod-only exports | `lj_gmod.c` |
+| `38FB0` `debug.getregistry` | returns a new empty table | `lib_debug.c` |
+| number formatting | exact ties round away from zero (`%.1f` of 0.25 is "0.3") | `lj_strfmt_num.c` |
+| library openers | GMod's library set (see step 1) | `lib_*.c` |
+
+**Intended difference.** An error in `__gc`: GMod's VM (beta3) rethrows it into whatever code started the collection. In the offline test that crashed its error unwinder (`16BC0`, endless access violations). LuaJIT 2.1 reports it instead, through the `_VMEVENTS` registry table, as "ERROR in finalizer: …" in GMod's console (`Msg`). The extra registry key is the only visible difference.
+
+**Redirect** (`native/luavm.h`, sites in `native/luavm_sites.h`):
+- each export entry gets a 14-byte `jmp [rip]` to the new function;
+- before anything is written, the CLuaShared vtable and the first 16 bytes of every site are checked against this build;
+- the install is all-or-nothing and is refused while GMod has any Lua state (`CLuaShared+0x78..0x88`), because states cannot move between VMs;
+- `Remove` restores every site, also only while no state exists.
+
+Every export has at least 14 bytes before the next function. The only branches into those bytes come from other exports' bodies, which are unused once redirected.
+
+**Differential test through GMod's code** (`native/vmslots.h`, part of `vmdiff.exe`):
+- an interface object takes the real `CLuaInterface` vtable, with the state at `+8` and itself at `L+0x78`;
+- 20 cases call the slots: stack, tables, `next`, references, `PushSpecial`, the Check* errors, `ThrowError`/`ArgError`, `Call`/`PCall`, typed userdata with `MetaName`/`MetaID`, `SetUserType`/`GetUserdata`, Vector/Angle, plus Lua using `newproxy`, coroutines and the library changes;
+- each case runs on the stock VM, then on the new VM through the same exports after `Install`, then on the stock VM again after `Remove`;
+- result: 0 of 20 differ, apart from the registry key above. The refusals (a live state, a site with other bytes) are tested too.
+
+`CreateMetaTable` and `PushMetaTable` need GMod's object factory (slot 79), which the minimal interface object lacks. Their VM part (`luaL_newmetatable_type`) is tested through the export.
+
+`vmdiff.exe` now runs 89 Lua cases (0 differ) and the 20 interface cases, and exits 0.
+
+Not done yet: wiring the redirect into the module with an option, and loading early enough (step 3); the module's own Lua-side features on the new VM (step 5); bytecode; the VAC assessment.

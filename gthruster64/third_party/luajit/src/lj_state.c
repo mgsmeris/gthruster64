@@ -18,6 +18,7 @@
 #include "lj_func.h"
 #include "lj_meta.h"
 #include "lj_state.h"
+#include "lj_gmod.h"
 #include "lj_frame.h"
 #if LJ_HASFFI
 #include "lj_ctype.h"
@@ -359,10 +360,6 @@ LUA_API void lua_close(lua_State *L)
   close_state(L);
 }
 
-#if LJ_GC64
-void (*lj_gmod_onthread)(lua_State *L1, lua_State *L);  /* gthruster64 */
-#endif
-
 lua_State *lj_state_new(lua_State *L)
 {
   lua_State *L1 = lj_mem_newobj(L, lua_State);
@@ -377,13 +374,12 @@ lua_State *lj_state_new(lua_State *L)
   setmrefr(L1->glref, L->glref);
   setgcrefr(L1->env, L->env);
   stack_init(L1, L);  /* init stack */
-#if LJ_GC64
-  /* gthruster64: as GMod's lua_shared (stack_init tail, rva 14570): a new thread
-  ** inherits ILuaBase* from its parent, then the interface is told (its vtable
-  ** slot 50) through the hook our Lua layer installs. */
+#if LUAJIT_GMOD
+  /* gthruster64: stock 14570 (end of stack_init): a new thread takes its
+  ** parent's ILuaBase*, and the interface gets SetState(parent). */
   memset(L1->gmod_reserved, 0, sizeof(L1->gmod_reserved));
   L1->gmod_luabase = L->gmod_luabase;
-  if (L1->gmod_luabase && lj_gmod_onthread) lj_gmod_onthread(L1, L);
+  if (L1->gmod_luabase) gmod_setstate(L1->gmod_luabase, L);
 #endif
   lj_assertL(iswhite(obj2gco(L1)), "new thread object is not white");
   return L1;

@@ -290,6 +290,15 @@ LJLIB_CF(os_setlocale)
 LUALIB_API int luaopen_os(lua_State *L)
 {
   LJ_LIB_REG(L, LUA_OSLIBNAME, os);
+#if LUAJIT_GMOD
+  /* gthruster64: stock luaopen_os (38F80) has only clock, date, difftime, time. */
+  {
+    static const char *const drop[] = { "execute", "exit", "getenv", "remove", "rename",
+					 "setlocale", "tmpname", NULL };
+    const char *const *k;
+    for (k = drop; *k; k++) { lua_pushnil(L); lua_setfield(L, -2, *k); }
+  }
+#endif
   return 1;
 }
 

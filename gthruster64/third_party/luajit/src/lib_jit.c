@@ -759,11 +759,22 @@ LUALIB_API int luaopen_jit(lua_State *L)
   lua_pushinteger(L, LUAJIT_VERSION_NUM);  /* Deprecated. */
   lua_pushliteral(L, LUAJIT_VERSION);
   LJ_LIB_REG(L, LUA_JITLIBNAME, jit);
-#if LJ_HASPROFILE
+#if LUAJIT_GMOD
+  /* gthruster64: stock luaopen_jit (3AB40), as beta3: jit.util opened right away
+  ** (field and package.loaded), no jit.profile module, no jit.security. */
+  lua_pushnil(L);
+  lua_setfield(L, -2, "security");
+  luaopen_jit_util(L);
+  lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
+  lua_pushvalue(L, -2);
+  lua_setfield(L, -2, LUA_JITLIBNAME ".util");
+  lua_pop(L, 1);
+  lua_setfield(L, -2, "util");
+#elif LJ_HASPROFILE
   lj_lib_prereg(L, LUA_JITLIBNAME ".profile", luaopen_jit_profile,
 		tabref(L->env));
 #endif
-#ifndef LUAJIT_DISABLE_JITUTIL
+#if !defined(LUAJIT_DISABLE_JITUTIL) && !LUAJIT_GMOD
   lj_lib_prereg(L, LUA_JITLIBNAME ".util", luaopen_jit_util, tabref(L->env));
 #endif
 #if LJ_HASJIT

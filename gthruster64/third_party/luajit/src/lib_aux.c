@@ -22,6 +22,7 @@
 #include "lj_trace.h"
 #include "lj_lib.h"
 #include "lj_vmevent.h"
+#include "lj_gmod.h"
 
 #if LJ_TARGET_POSIX
 #include <sys/wait.h>
@@ -323,6 +324,16 @@ static int panic(lua_State *L)
 static int error_finalizer(lua_State *L)
 {
   const char *s = lua_tostring(L, -1);
+#if LUAJIT_GMOD
+  /* gthruster64: GMod's VM (LuaJIT 2.1.0-beta3) rethrew a __gc error into the code
+  ** that started the collection. 2.1 reports it instead; show it in GMod's console. */
+  if (L->gmod_luabase) {
+    gmod_msg(L->gmod_luabase, "ERROR in finalizer: ", 20);
+    if (s) gmod_msg(L->gmod_luabase, s, strlen(s)); else gmod_msg(L->gmod_luabase, "?", 1);
+    gmod_msg(L->gmod_luabase, "\n", 1);
+    return 0;
+  }
+#endif
   fputs("ERROR in finalizer: ", stderr);
   fputs(s ? s : "?", stderr);
   fputc('\n', stderr);
