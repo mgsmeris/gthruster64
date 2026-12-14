@@ -606,20 +606,155 @@ static bool TestJitStat()
     return bad == 0;
 }
 
+static bool GetAll(HMODULE lua)
+{
+    return Get(lua, "luaL_newstate", p_newstate) & Get(lua, "luaL_openlibs", p_openlibs) &
+           Get(lua, "luaL_loadbuffer", p_loadbuffer) & Get(lua, "lua_pcall", p_pcall) &
+           Get(lua, "lua_tolstring", p_tolstring) & Get(lua, "lua_settop", p_settop) & Get(lua, "lua_close", p_close) &
+           Get(lua, "lua_newuserdata", p_newuserdata) & Get(lua, "lua_pushvalue", p_pushvalue) &
+           Get(lua, "lua_setmetatable", p_setmetatable) & Get(lua, "lua_pushcclosure", p_pushcclosure) &
+           Get(lua, "lua_setfield", p_setfield) & Get(lua, "luaL_newmetatable_type", p_newmetatable_type);
+}
+
+static std::string Cut(const std::string& x) { return x.substr(0, x.find(" kb=")); }
+
+// A private copy of the module in its own folder, with the given options file.
+static std::wstring PrivateCopy(const wchar_t* moduleDir, const wchar_t* folder, const char* options)
+{
+    wchar_t src[MAX_PATH], tmp[MAX_PATH];
+    if (!GetFullPathNameW(moduleDir, MAX_PATH, src, nullptr) || !GetTempPathW(MAX_PATH, tmp)) return L"";
+    std::wstring from = src, to = std::wstring(tmp) + folder;
+    CreateDirectoryW(to.c_str(), nullptr);
+    DeleteFileW((to + L"/gthruster-options.txt").c_str());
+    DeleteFileW((to + L"/gthruster64-dll.log").c_str());
+    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64-gc-sites.txt" })
+        if (!CopyFileW((from + f).c_str(), (to + f).c_str(), FALSE)) { printf("could not copy %ls (%lu)\n", f, GetLastError()); return L""; }
+    if (options)
+    {
+        FILE* o = nullptr;
+        if (_wfopen_s(&o, (to + L"/gthruster-options.txt").c_str(), L"w") || !o) return L"";
+        fputs(options, o);
+        fclose(o);
+    }
+    return to;
+}
+
+// selftest <dir> --newvm <stock result> <stock relink result>, in a process of its own:
+// the module loads first with lua_vm=1, as "gthruster64 launch" starts the game, then
+// lua_shared.dll. GMod's exports must run the new VM, give the stock results, and the
+// module's game-thread work must run through the new VM's lua_pcall.
+static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wchar_t* wantRelink)
+{
+    int bad = 0;
+    auto expect = [&](bool ok, const std::string& what) { printf("  new VM: %s: %s\n", ok ? "ok" : "FAIL", what.c_str()); bad += !ok; };
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\n");
+    if (dir.empty()) return 2;
+    HMODULE mod = LoadLibraryW((dir + L"/gthruster64-ingame.dll").c_str());
+    if (!mod) { printf("module load failed %lu\n", GetLastError()); return 2; }
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    HMODULE lua = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
+    if (!lua || !GetAll(lua)) return 2;
+    std::string log;
+    {
+        FILE* f = nullptr;
+        char buf[512];
+        if (!_wfopen_s(&f, (dir + L"/gthruster64-dll.log").c_str(), L"r") && f) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
+    }
+    expect(log.find("lua_vm: 145 exports on LuaJIT 2.1") != std::string::npos, "the module swapped the VM while lua_shared loaded (log)");
+    expect(Run("return jit.version") == "LuaJIT 2.1.ROLLING", "lua_shared's exports run " + Run("return jit.version"));
+    char want[512], wantRel[512];
+    WideCharToMultiByte(CP_UTF8, 0, wantRun, -1, want, sizeof want, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, 0, wantRelink, -1, wantRel, sizeof wantRel, nullptr, nullptr);
+    std::string plain = Run();
+    expect(Cut(plain) == want, "same result as the stock VM: " + plain);
+    p_testPcall = reinterpret_cast<int (*)(lua_State*, int)>(GetProcAddress(mod, "GThruster64SelfTestPcall"));
+    auto stats = reinterpret_cast<long long (*)(long long*)>(GetProcAddress(mod, "GThruster64PcallStats"));
+    long long runs0 = 0, calls0 = stats(&runs0);
+    std::string hooked = Run(Script, false, true);
+    long long runs = 0, calls = stats(&runs);
+    char line[160];
+    snprintf(line, sizeof line, "game-thread work through the new VM's lua_pcall (%lld calls, %lld task runs)", calls - calls0, runs - runs0);
+    expect(Cut(hooked) == want && calls > calls0 && runs > runs0, line);
+    p_register = reinterpret_cast<int (*)(lua_State*)>(GetProcAddress(mod, "GThruster64Register"));
+    std::string rel = Run(RelinkScript, true);
+    expect(Cut(rel) == wantRel, "native setup on the new VM (relink stays off): " + rel);
+    return bad ? 1 : 0;
+}
+
+static bool TestNewVm(const wchar_t* moduleDir, const std::string& run, const std::string& relink)
+{
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" \"" + moduleDir + L"\" --newvm \"" +
+                       std::wstring(run.begin(), run.end()) + L"\" \"" + std::wstring(relink.begin(), relink.end()) + L"\"";
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { printf("new VM: cannot start the child\n"); return false; }
+    WaitForSingleObject(pi.hProcess, 300000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    printf("new VM (lua_vm=1, module loaded first): %s\n", code == 0 ? "PASS" : "FAILED");
+    return code == 0;
+}
+
+// selftest <dir> --probe: started suspended with the module loaded into it from outside, as
+// "gthruster64 launch" starts the game. lua_shared.dll loads afterwards and must run the new VM.
+static int LaunchProbe()
+{
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    HMODULE lua = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
+    if (!lua || !GetAll(lua)) return 2;
+    auto at = reinterpret_cast<const unsigned char*>(p_pcall);
+    std::string v = Run("return jit.version");
+    printf("  launch: lua_pcall starts %02x %02x, exports run %s\n", at[0], at[1], v.c_str());
+    return at[0] == 0xFF && at[1] == 0x25 && v == "LuaJIT 2.1.ROLLING" ? 0 : 1;
+}
+
+// What Injector.Launch does: create the process suspended, LoadLibraryW the module on a remote
+// thread (which also runs the loader's process initialisation), then resume the main thread.
+static bool TestLaunch(const wchar_t* moduleDir)
+{
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\n");
+    if (dir.empty()) return false;
+    std::wstring dll = dir + L"\\gthruster64-ingame.dll";
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" \"" + moduleDir + L"\" --probe";
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self, cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) return false;
+    size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
+    void* mem = VirtualAllocEx(pi.hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD loaded = 0;
+    if (mem && WriteProcessMemory(pi.hProcess, mem, dll.c_str(), bytes, nullptr))
+        if (HANDLE t = CreateRemoteThread(pi.hProcess, nullptr, 0,
+                reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW")), mem, 0, nullptr))
+        {
+            WaitForSingleObject(t, 30000);
+            GetExitCodeThread(t, &loaded);
+            CloseHandle(t);
+        }
+    ResumeThread(pi.hThread);
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    bool ok = loaded != 0 && code == 0;
+    printf("launch (module loaded into a suspended process, then lua_shared): %s\n", ok ? "PASS" : "FAILED");
+    return ok;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) { printf("usage: selftest <module dir>\n"); return 2; }
+    if (argc == 5 && !wcscmp(argv[2], L"--newvm")) return NewVmChild(argv[1], argv[3], argv[4]);
+    if (argc == 3 && !wcscmp(argv[2], L"--probe")) return LaunchProbe();
     SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
     HMODULE lua = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
     if (!lua) { printf("lua_shared load failed %lu\n", GetLastError()); return 2; }
-    bool ok = Get(lua, "luaL_newstate", p_newstate) & Get(lua, "luaL_openlibs", p_openlibs) &
-              Get(lua, "luaL_loadbuffer", p_loadbuffer) & Get(lua, "lua_pcall", p_pcall) &
-              Get(lua, "lua_tolstring", p_tolstring) & Get(lua, "lua_settop", p_settop) & Get(lua, "lua_close", p_close) &
-              Get(lua, "lua_newuserdata", p_newuserdata) & Get(lua, "lua_pushvalue", p_pushvalue) &
-              Get(lua, "lua_setmetatable", p_setmetatable) & Get(lua, "lua_pushcclosure", p_pushcclosure) &
-              Get(lua, "lua_setfield", p_setfield) & Get(lua, "luaL_newmetatable_type", p_newmetatable_type);
-    if (!ok) return 2;
+    if (!GetAll(lua)) return 2;
 
     std::string before = Run();
     printf("unpatched: %s\n", before.c_str());
@@ -708,6 +843,8 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool jitOk = TestJitStat();
-    printf(same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && jitOk ? "PASS\n" : "FAIL\n");
-    return same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && jitOk && n > 0 ? 0 : 1;
+    bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && jitOk && newVmOk;
+    printf(all ? "PASS\n" : "FAIL\n");
+    return all && n > 0 ? 0 : 1;
 }

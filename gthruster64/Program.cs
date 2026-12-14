@@ -22,6 +22,10 @@ gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory acces
   gthruster64 analyze FILE.etl [--out report.html] [--process gmod]
       Build the per-frame report (also writes FILE.summary.json).
 
+  gthruster64 launch [game arguments]
+      Start Garry's Mod with the in-game module loaded before the game's own code
+      (Steam must be running). Needed for lua_vm=1 in gthruster-options.txt.
+
 Captures are written to .\captures\ by default.
 """;
 
@@ -62,6 +66,8 @@ Captures are written to .\captures\ by default.
                 case "overlay-preview": // debug: render the overlay with synthetic frames to a PNG
                     OverlayForm.RenderPreview(opts.Positional.Count > 0 ? opts.Positional[0] : "overlay-preview.png");
                     return 0;
+                case "launch": // start the game with the module loaded first (needed for lua_vm=1)
+                    return Injector.Launch(args.Skip(1));
                 case "inject":
                 {
                     var g = Injector.FindGame();

@@ -9,8 +9,13 @@
 // it changes any, because a partial swap would mix two VMs. It refuses while GMod has a
 // Lua state, since a state cannot move between VMs: the swap belongs before the engine
 // creates its first state, and Remove only while none exists.
+//
+// In the game it goes in from a loader notification (ArmOnLoad): lua_shared.dll is mapped
+// but its initialisation has not run yet, so the checks read the image itself (export
+// table, vtable in .rdata) and use neither GetProcAddress nor CLuaShared's constructor.
 #pragma once
 #include <windows.h>
+#include <winternl.h>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -22,6 +27,7 @@ extern "C" {
 const char* gmod_lua_typename(lua_State* L, int t, int idx);
 int luaL_newmetatable_type(lua_State* L, const char* tname, int type);
 int lua_resume_real(lua_State* L, int nargs);
+int gmod_hookflags(lua_State* L);
 }
 #include "luavm_sites.h"
 
@@ -37,21 +43,43 @@ constexpr size_t JumpLen = 14;   // jmp qword [rip+0]; dq target
 // CLuaShared (the LUASHARED003 object) and where it keeps the interface of each realm:
 // GetLuaInterface (vtable slot 6, rva 13480) returns [this+0x78+realm*8].
 constexpr uint32_t SharedRva = 0xB2C10, SharedVtableRva = 0x8FCF8, SharedIfaces = 0x78;
+constexpr uint32_t GetLuaInterfaceRva = 0x13480;   // CLuaShared vtable slot 6
 
 inline HMODULE g_mod;
 inline bool g_on;
 inline uint8_t g_saved[Count][JumpLen];
+inline void* g_pcallTo;   // when set: lua_pcall's site goes here instead (the module's game-thread hook)
 
 inline uint8_t* At(HMODULE m, uint32_t rva) { return reinterpret_cast<uint8_t*>(m) + rva; }
+
+// An export's address from the image's export table (no loader call: works while the
+// loader is still mapping the module).
+inline uint8_t* Export(HMODULE m, const char* name)
+{
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(At(m, dos->e_lfanew));
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    auto ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(At(m, dir.VirtualAddress));
+    auto names = reinterpret_cast<const uint32_t*>(At(m, ex->AddressOfNames));
+    auto ords = reinterpret_cast<const uint16_t*>(At(m, ex->AddressOfNameOrdinals));
+    auto funcs = reinterpret_cast<const uint32_t*>(At(m, ex->AddressOfFunctions));
+    for (DWORD i = 0; i < ex->NumberOfNames; i++)
+        if (!strcmp(reinterpret_cast<const char*>(At(m, names[i])), name)) return At(m, funcs[ords[i]]);
+    return nullptr;
+}
 
 // Describes the first site that does not match this build, or returns false when all do.
 inline bool Mismatch(HMODULE m, char* why, size_t n)
 {
+    // the vtable in .rdata names this build; the object points to it once constructed
+    auto vt = reinterpret_cast<uint8_t**>(At(m, SharedVtableRva));
+    if (vt[6] != At(m, GetLuaInterfaceRva)) { snprintf(why, n, "CLuaShared vtable at %X is not this build's", SharedVtableRva); return true; }
     auto shared = reinterpret_cast<void**>(At(m, SharedRva));
-    if (shared[0] != At(m, SharedVtableRva)) { snprintf(why, n, "CLuaShared vtable not at %X", SharedVtableRva); return true; }
+    if (shared[0] && shared[0] != vt) { snprintf(why, n, "CLuaShared not at %X", SharedRva); return true; }
     for (const Site& s : Sites)
     {
-        if (reinterpret_cast<uint8_t*>(GetProcAddress(m, s.name)) != At(m, s.rva)) { snprintf(why, n, "%s is not at %X", s.name, s.rva); return true; }
+        if (Export(m, s.name) != At(m, s.rva)) { snprintf(why, n, "%s is not at %X", s.name, s.rva); return true; }
         if (memcmp(At(m, s.rva), s.orig, sizeof s.orig)) { snprintf(why, n, "%s at %X has other bytes", s.name, s.rva); return true; }
     }
     return false;
@@ -84,7 +112,8 @@ inline bool Install(HMODULE m, char* why, size_t n)
         uint8_t* p = At(m, Sites[i].rva);
         memcpy(g_saved[i], p, JumpLen);
         uint8_t jmp[JumpLen] = { 0xFF, 0x25, 0, 0, 0, 0 };
-        auto to = reinterpret_cast<uint64_t>(Sites[i].to);
+        void* target = g_pcallTo && !strcmp(Sites[i].name, "lua_pcall") ? g_pcallTo : Sites[i].to;
+        auto to = reinterpret_cast<uint64_t>(target);
         memcpy(jmp + 6, &to, 8);
         if (!Write(p, jmp))
         {
@@ -108,6 +137,46 @@ inline bool Remove(char* why, size_t n)
     FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
     g_on = false;
     snprintf(why, n, "stock VM restored");
+    return true;
+}
+
+// True when lua_shared's exports already jump somewhere outside it: a VM swap made by
+// another copy of the module in this process.
+inline bool SwappedElsewhere(HMODULE m)
+{
+    auto p = Export(m, "lua_pcall");
+    if (!p || p[0] != 0xFF || p[1] != 0x25) return false;
+    auto to = *reinterpret_cast<uint8_t**>(p + 6);
+    return to != reinterpret_cast<uint8_t*>(&lua_pcall) && to != g_pcallTo;
+}
+
+// ---- install while the loader maps lua_shared.dll ----------------------------------------
+struct DllLoaded { ULONG flags; const UNICODE_STRING* fullName; const UNICODE_STRING* baseName; void* base; ULONG size; };
+using DllNotify = VOID(CALLBACK*)(ULONG reason, const DllLoaded* data, void* ctx);
+inline void (*g_report)(bool ok, const char* why);
+inline void* g_cookie;
+
+inline VOID CALLBACK OnDllLoaded(ULONG reason, const DllLoaded* d, void*)
+{
+    constexpr wchar_t name[] = L"lua_shared.dll";
+    if (reason != 1 /* loaded */ || g_on || !d || !d->baseName) return;
+    if (d->baseName->Length != (sizeof name - sizeof(wchar_t)) || _wcsnicmp(d->baseName->Buffer, name, _countof(name) - 1)) return;
+    char why[200];
+    bool ok = Install(static_cast<HMODULE>(d->base), why, sizeof why);
+    if (g_report) g_report(ok, why);
+}
+
+// Installs the swap the moment lua_shared.dll is loaded. False (why says it) when it is
+// loaded already, or the loader offers no notification.
+inline bool ArmOnLoad(void (*report)(bool ok, const char* why), char* why, size_t n)
+{
+    if (GetModuleHandleW(L"lua_shared.dll")) { snprintf(why, n, "lua_shared.dll is loaded already"); return false; }
+    using Register = LONG(NTAPI*)(ULONG, DllNotify, void*, void**);
+    auto reg = reinterpret_cast<Register>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification"));
+    if (!reg) { snprintf(why, n, "no loader notification"); return false; }
+    g_report = report;
+    if (reg(0, OnDllLoaded, nullptr, &g_cookie) < 0) { snprintf(why, n, "loader notification refused"); return false; }
+    snprintf(why, n, "waiting for lua_shared.dll");
     return true;
 }
 }

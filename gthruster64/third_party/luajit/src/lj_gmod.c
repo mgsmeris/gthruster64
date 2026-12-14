@@ -39,6 +39,13 @@ LUA_API const char *gmod_lua_typename(lua_State *L, int t, int idx)
 ** MetaID. The ID passes through a process-wide value, as in the original. */
 int gmod_metaid;
 
+/* Hook and finalizer flags (HOOK_ACTIVE, HOOK_GC) of the state's VM, for code that must
+** not run Lua work inside a hook or a __gc call. */
+LUA_API int gmod_hookflags(lua_State *L)
+{
+  return G(L)->hookmask & (HOOK_ACTIVE|HOOK_GC);
+}
+
 LUALIB_API int luaL_newmetatable_type(lua_State *L, const char *tname, int type)
 {
   int r;

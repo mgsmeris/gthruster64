@@ -239,9 +239,89 @@ static LONG CALLBACK ReportFault(EXCEPTION_POINTERS* e)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// ---- early install (vmdiff.exe --early, run as a child process) ----------------------------
+// What the in-game module does with lua_vm=1: arm the loader notification before
+// lua_shared.dll is loaded, so the swap goes in while the loader maps it, before its
+// initialisation. The stock exports must then run the new VM.
+static bool g_earlyOk;
+static char g_earlyWhy[200];
+static std::vector<unsigned char> g_earlyData;   // lua_shared's .data at the moment of the swap
+
+static unsigned char* DataSection(HMODULE m, size_t& size)
+{
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<unsigned char*>(m) + reinterpret_cast<IMAGE_DOS_HEADER*>(m)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (!memcmp(sec[i].Name, ".data", 6)) { size = sec[i].Misc.VirtualSize; return reinterpret_cast<unsigned char*>(m) + sec[i].VirtualAddress; }
+    size = 0;
+    return nullptr;
+}
+
+static void EarlyReport(bool ok, const char* why)
+{
+    g_earlyOk = ok;
+    strcpy_s(g_earlyWhy, why);
+    size_t n = 0;
+    if (auto d = luavm::g_mod ? DataSection(luavm::g_mod, n) : nullptr) g_earlyData.assign(d, d + n);
+}
+
+static int EarlyChild()
+{
+    int bad = 0;
+    auto expect = [&](bool ok, const char* what) { printf("  %s: %s\n", ok ? "ok" : "FAIL", what); if (!ok) bad++; };
+    char why[200];
+    expect(luavm::ArmOnLoad(EarlyReport, why, sizeof why), why);
+    Vm stock{};
+    if (!StockVm(stock)) return 2;   // loads lua_shared.dll: the notification fires in here
+    printf("  swap at load: %s\n", g_earlyWhy);
+    expect(g_earlyOk, "installed while the loader mapped lua_shared.dll");
+    // lua_shared's initialisation (its CRT and static constructors) writes its .data after
+    // the swap: proof the swap came first
+    {
+        size_t size = 0;
+        auto d = DataSection(g_stock, size);
+        size_t changed = 0;
+        for (size_t i = 0; d && i < size && i < g_earlyData.size(); i++) changed += d[i] != g_earlyData[i];
+        char msg[128]; snprintf(msg, sizeof msg, "before lua_shared's initialisation (%zu of %zu .data bytes written after the swap)", changed, size);
+        expect(!g_earlyData.empty() && changed > 0, msg);
+    }
+    expect(*reinterpret_cast<void**>(luavm::At(g_stock, luavm::SharedRva)) == luavm::At(g_stock, luavm::SharedVtableRva),
+           "lua_shared initialised normally afterwards");
+    expect(!luavm::StatesExist(g_stock), "no GMod Lua state yet");
+    std::string v = Run(stock, "return jit.version");
+    expect(v == LUAJIT_VERSION, ("lua_shared's luaL_newstate gives " + v).c_str());
+    // every case through the stock exports now equals the new VM linked in directly
+    Vm fresh = NewVm();
+    int same = 0, n = 0;
+    for (const char* c : Cases) { n++; same += Run(stock, c) == Run(fresh, c); }
+    char line[96]; snprintf(line, sizeof line, "%d of %d cases through lua_shared's exports equal the new VM", same, n);
+    expect(same == n, line);
+    return bad ? 1 : 0;
+}
+
+static int EarlyTest()
+{
+    char why[200];
+    bool refused = !luavm::ArmOnLoad(EarlyReport, why, sizeof why) && strstr(why, "loaded already");
+    printf("early install: %s when lua_shared is loaded already (%s)\n", refused ? "refused" : "NOT refused", why);
+    wchar_t self[MAX_PATH], cmd[MAX_PATH + 16];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    swprintf_s(cmd, L"\"%s\" --early", self);
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { printf("early install: cannot start the child\n"); return 1; }
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    printf("early install: %s (child exit %lu)\n", code == 0 ? "PASS" : "FAIL", code);
+    return (code == 0 && refused) ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && !wcscmp(argv[1], L"--early")) return EarlyChild();
     bool verbose = argc > 1 && !wcscmp(argv[1], L"-v");
     Vm stock{}, fresh = NewVm();
     if (!StockVm(stock)) return 2;
@@ -283,5 +363,6 @@ int wmain(int argc, wchar_t** argv)
     printf("vmdiff: %d of %d cases differ\n", diff, n);
     // last: it redirects the stock exports, which the cases above call
     diff += vmslots::Test(g_stock, verbose);
+    diff += EarlyTest();
     return diff ? 1 : 0;
 }

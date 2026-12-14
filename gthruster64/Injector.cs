@@ -40,26 +40,102 @@ static class Injector
         GcSites.Write(AppContext.BaseDirectory);
         var dll = BuildCopy();
         if (IsLoaded(p, dll)) { Console.WriteLine("in-game module: this build is already loaded"); return true; }
-        var path = Encoding.Unicode.GetBytes(dll + "\0");
         var h = OpenProcess(0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0400, false, p.Id);
         if (h == IntPtr.Zero) { Console.WriteLine($"in-game module: OpenProcess failed ({Marshal.GetLastWin32Error()})"); return false; }
         try
+        {
+            bool ok = LoadInto(h, dll) || IsLoaded(p, dll);
+            Console.WriteLine(ok ? "in-game module loaded (log: gthruster64-dll.log next to gthruster64.exe)" : "in-game module: LoadLibrary failed in the game");
+            return ok;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>LoadLibraryW(dll) on a new thread in the process; true when it returned a module.</summary>
+    static bool LoadInto(IntPtr h, string dll)
+    {
+        var path = Encoding.Unicode.GetBytes(dll + "\0");
         {
             var mem = VirtualAllocEx(h, IntPtr.Zero, (IntPtr)path.Length, 0x3000, 0x04);
             if (mem == IntPtr.Zero || !WriteProcessMemory(h, mem, path, (IntPtr)path.Length, out _)) return false;
             var loadLib = GetProcAddress(GetModuleHandleW("kernel32.dll"), "LoadLibraryW");
             var t = CreateRemoteThread(h, IntPtr.Zero, IntPtr.Zero, loadLib, mem, 0, out _);
             if (t == IntPtr.Zero) { Console.WriteLine($"in-game module: CreateRemoteThread failed ({Marshal.GetLastWin32Error()})"); return false; }
-            WaitForSingleObject(t, 10000);
+            // in a process started suspended this thread also runs the loader's process
+            // initialisation (the exe's imports) before LoadLibraryW
+            WaitForSingleObject(t, 30000);
             GetExitCodeThread(t, out var code);
             CloseHandle(t);
             VirtualFreeEx(h, mem, IntPtr.Zero, 0x8000);
-            bool ok = code != 0 || IsLoaded(p, dll); // exit code is the low 32 bits of the HMODULE
-            Console.WriteLine(ok ? "in-game module loaded (log: gthruster64-dll.log next to gthruster64.exe)" : "in-game module: LoadLibrary failed in the game");
-            return ok;
+            return code != 0; // the low 32 bits of the HMODULE
         }
-        finally { CloseHandle(h); }
     }
+
+    /// <summary>Folder of the Garry's Mod install: Steam's library folders, then the default.</summary>
+    public static string GameDir()
+    {
+        var roots = new List<string>();
+        var steam = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) as string;
+        if (steam != null)
+        {
+            roots.Add(steam);
+            var vdf = Path.Combine(steam, "steamapps", "libraryfolders.vdf");
+            if (File.Exists(vdf))
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(vdf), "\"path\"\\s+\"([^\"]+)\""))
+                    roots.Add(m.Groups[1].Value.Replace(@"\\", @"\"));
+        }
+        roots.Add(@"C:\Program Files (x86)\Steam");
+        foreach (var r in roots)
+        {
+            var dir = Path.GetFullPath(Path.Combine(r, "steamapps", "common", "GarrysMod"));
+            if (File.Exists(Path.Combine(dir, "gmod_win64.exe"))) return dir;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Starts the game with the module loaded before any game code runs: the process is
+    /// created suspended, the module is loaded into it, then its main thread starts. This is
+    /// what lua_vm=1 needs (the VM swap goes in when lua_shared.dll loads, before GMod creates
+    /// a Lua state). Steam must be running; steam_appid.txt in the game folder keeps the game
+    /// in this process instead of relaunching through Steam.
+    /// </summary>
+    public static int Launch(IEnumerable<string> gameArgs)
+    {
+        if (FindGame() is Process running) { Console.WriteLine($"Garry's Mod is already running (pid {running.Id}): close it first, or use inject."); return 2; }
+        if (!File.Exists(DllPath)) { Console.WriteLine($"in-game module: {DllPath} not built"); return 2; }
+        var dir = GameDir();
+        if (dir == null) { Console.WriteLine("Garry's Mod (gmod_win64.exe) not found in the Steam library folders."); return 2; }
+        GcSites.Write(AppContext.BaseDirectory);
+        var dll = BuildCopy();
+        var exe = Path.Combine(dir, "gmod_win64.exe");
+        var cmd = new StringBuilder($"\"{exe}\"");
+        foreach (var a in gameArgs) cmd.Append(' ').Append(a.Contains(' ') ? $"\"{a}\"" : a);
+        var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
+        if (!CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x4 /* CREATE_SUSPENDED */, IntPtr.Zero, dir, ref si, out var pi))
+        { Console.WriteLine($"CreateProcess failed ({Marshal.GetLastWin32Error()})"); return 2; }
+        try
+        {
+            bool ok = LoadInto(pi.hProcess, dll);
+            Console.WriteLine(ok ? $"started Garry's Mod (pid {pi.dwProcessId}) with the in-game module loaded first (log: gthruster64-dll.log)"
+                                 : $"started Garry's Mod (pid {pi.dwProcessId}); the module did not load, so it runs without it");
+            ResumeThread(pi.hThread);
+            return ok ? 0 : 2;
+        }
+        finally { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO
+    {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, int flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll")] static extern int ResumeThread(IntPtr h);
 
     /// <summary>Tells the module to run the LuaJIT profiler (only while recording).</summary>
     public static void SetProfiling(bool on)

@@ -114,4 +114,51 @@ Every export has at least 14 bytes before the next function. The only branches i
 
 `vmdiff.exe` now runs 89 Lua cases (0 differ) and the 20 interface cases, and exits 0.
 
-Not done yet: wiring the redirect into the module with an option, and loading early enough (step 3); the module's own Lua-side features on the new VM (step 5); bytecode; the VAC assessment.
+Not done yet at step 2: wiring the redirect into the module with an option, and loading early enough (step 3); the module's own Lua-side features on the new VM (step 5); bytecode; the VAC assessment.
+
+## Step 3 done: launch and early install (14 Dec 2026)
+**Option.** `lua_vm=1` in `gthruster-options.txt`, together with `gthruster64 launch [game arguments]`. Without the launch, the option only logs why it cannot apply, and the game keeps the stock VM.
+
+**Launch** (`Injector.Launch`):
+- starts `gmod_win64.exe` from the Steam library folder, suspended, in the game folder;
+- loads the module with `LoadLibraryW` on a remote thread, which also runs the loader's process initialisation;
+- then resumes the main thread.
+
+Steam must be running. The game folder's own `steam_appid.txt` (4000) keeps the game in this process instead of a relaunch through Steam. `lua_shared.dll` is not a static import of the exe or the engine (checked: gmod_win64, launcher, engine, client, menusystem): the game loads it later with `LoadLibrary`.
+
+**Early install** (`luavm::ArmOnLoad`, called from the module's DllMain when `lua_vm=1`):
+- a loader notification (`LdrRegisterDllNotification`) installs the swap when `lua_shared.dll` is mapped, before its initialisation runs;
+- at that point the checks read the image itself: the export table and the CLuaShared vtable in `.rdata` (slot 6 must be `GetLuaInterface`). They use no `GetProcAddress` and don't need CLuaShared's constructor;
+- if it is too late (lua_shared already loaded), or a check fails, the stock VM stays, and the log says why.
+
+**The module under the new VM** (`native/newvm.cpp`, so LuaJIT's headers stay out of the module's main file):
+- `lua_shared`'s `lua_pcall` export points to a wrapper that runs the module's game-thread work (`PcallPre`), then the new VM's `lua_pcall`. This replaces the stock first-instruction patch.
+- The hook and `__gc` check uses the new VM's own `hookmask` (`gmod_hookflags`).
+- Off under the new VM, because they read beta3's structures by offset:
+  - the userdata relink;
+  - the GC call-site timers;
+  - the JIT monitor (`diag_jit`).
+- Still on:
+  - the GC pause;
+  - the JIT limits (accepted when `jit.opt.start` is the new VM's own function);
+  - the profiler (through the exports);
+  - every engine-side feature.
+- A later copy of the module injected into the same game stays out. The VM lives in the copy that swapped it.
+
+**Tests:**
+- `vmdiff.exe` runs a child process that arms the notification, then loads `lua_shared.dll`. Checks:
+  - the swap went in while the loader mapped it;
+  - lua_shared's initialisation then wrote 1035 bytes of its `.data`, proof the swap came first;
+  - it initialised normally;
+  - all 89 cases through its exports equal the new VM.
+
+  It also checks that arming is refused once `lua_shared` is loaded.
+- `selftest.exe` has two new checks.
+  - Child one loads a private copy of the module with `lua_vm=1` first, then `lua_shared`. Checks:
+    - the log line;
+    - the exports run LuaJIT 2.1 and give the stock results;
+    - game-thread work runs through the new `lua_pcall`;
+    - the native setup works, with the relink off.
+  - Child two does what `launch` does: it is created suspended, the module is loaded into it from outside, then it resumes. Its `lua_shared` then runs the new VM.
+
+Next: in-game test through `gthruster64 launch` (single player first); the module's relink and JIT monitor rebuilt on the new VM's own structures (step 5); bytecode; the VAC assessment before any public server.

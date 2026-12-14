@@ -68,6 +68,17 @@ constexpr int LUA_GLOBALSINDEX = -10002;
 
 static HMODULE g_self;
 static wchar_t g_dir[MAX_PATH];
+
+// The VM swap (newvm.cpp, luavm.h; option lua_vm=1 with "gthruster64 launch"). Under the
+// new VM the parts that read the stock VM's internal structures stay off: the userdata
+// relink, GC call-site timing and the JIT monitor (they work by offsets into beta3).
+extern "C" bool NewVmArm(void (*report)(bool ok, const char* why), char* why, size_t n);
+extern "C" bool NewVmOn();
+extern "C" bool NewVmElsewhere(HMODULE lua);
+extern "C" void NewVmPcallHook(bool on);
+extern "C" int NewVmHookFlags(lua_State* L);
+extern "C" const char* NewVmVersion();
+static bool g_newVm;
 static std::atomic<lua_State*> g_L{nullptr};      // current client state
 static std::atomic<void*> g_iface{nullptr};
 static std::atomic<int> g_tasks{0};                // bit flags, run on the game thread
@@ -369,6 +380,7 @@ static unsigned char* AllocNear(unsigned char* base, size_t size)
 static void PatchGcSites()
 {
     if (g_gcPatched) return;
+    if (g_newVm) { static bool said; if (!said) { said = true; Log("GC timing: off under the new VM (its sites are in the stock VM)"); } return; }
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster64-gc-sites.txt", g_dir);
     FILE* f = nullptr;
@@ -589,6 +601,7 @@ static void RegisterType(const char* name, const void* mt, bool relink)
 
 static void SetRelink(bool on)
 {
+    if (g_newVm) on = false;   // walks the stock VM's GC lists by offset
     g_relinkOn = on;
     RelinkReset();
     g_histLeft = 1;
@@ -635,6 +648,13 @@ static bool InModule(const void* p, const wchar_t* module)
     return p >= base && p < base + nt->OptionalHeader.SizeOfImage;
 }
 
+static bool InSelf(const void* p)
+{
+    HMODULE m = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              static_cast<LPCWSTR>(p), &m) && m == g_self;
+}
+
 // LuaJIT's limits: the defaults (1000 traces, 512 KB machine code) are small for a big
 // gamemode, and once full LuaJIT throws away ALL compiled code. Calls LuaJIT's own
 // jit.opt.start C function directly with the arguments; if anything has replaced it with
@@ -653,7 +673,7 @@ static bool SetJitLimits(lua_State* L)
             p_pushstring(L, "start");
             p_rawget(L, top + 2);
             auto fn = p_tocfunction(L, top + 3);
-            if (fn && InModule(reinterpret_cast<const void*>(fn), L"lua_shared.dll"))
+            if (fn && (g_newVm ? InSelf(reinterpret_cast<const void*>(fn)) : InModule(reinterpret_cast<const void*>(fn), L"lua_shared.dll")))
             {
                 p_pushstring(L, "maxtrace=20000");
                 p_pushstring(L, "maxrecord=20000");
@@ -697,7 +717,7 @@ static bool NativeSetup(lua_State* L)
     SetRelink(true);
     int oldPause = p_lua_gc(L, 6, 200);   // LUA_GCSETPAUSE: next cycle when the heap doubles
     bool jit = g_jitRaised = SetJitLimits(L);
-    Log("native setup: %d types, relink on, gc pause %d -> 200, jit limits %s", g_nTypes, oldPause,
+    Log("native setup: %d types, relink %s, gc pause %d -> 200, jit limits %s", g_nTypes, g_relinkOn ? "on" : "off (new VM)", oldPause,
         jit ? "raised" : "unchanged");
     return true;
 }
@@ -723,6 +743,7 @@ static int LuaGcPass(lua_State* L)
 extern "C" __declspec(dllexport) int GThruster64Register(lua_State* L)
 {
     if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return 0;
+    g_newVm = NewVmOn();
     p_pushcclosure(L, LuaLog, 0);         p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_log");
     p_pushcclosure(L, LuaNativeSetup, 0); p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_native_setup");
     p_pushcclosure(L, LuaGcPass, 0);      p_setfield(L, LUA_GLOBALSINDEX, "gthruster64_gc_pass");
@@ -1519,6 +1540,14 @@ extern "C" void PcallPre(lua_State* L)
     lua_State* main = g_L.load();
     if (busy || !main || L != main) return;  // client state only (its main thread)
     auto g = *reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10);
+    if (g_newVm)
+    {
+        if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
+        if (!busy) { busy = true; HitchCheck(); TryGrowPool(); busy = false; }
+        if (!g_tasks.load()) return;
+        busy = true; RunTasks(main); g_taskRuns++; busy = false;
+        return;
+    }
     // global_State +0xC1 hookmask: 0x10 inside a hook, 0x40 inside a GC finalizer.
     // Never run Lua work there. A legit hook/finalizer ends within a frame; if these bits
     // stay set for seconds, an outside thread wedged them (an old build of ours did):
@@ -1607,9 +1636,10 @@ static void Schedule(int task) { g_tasks |= task; }
 extern "C" __declspec(dllexport) int GThruster64SelfTestPcall(lua_State* L, int on)
 {
     if (!Resolve(GetModuleHandleW(L"lua_shared.dll"))) return -1;
+    g_newVm = NewVmOn();   // the test may come before Main has looked
     if (!on) { UnpatchPcall(); g_L = nullptr; return 0; }
     g_L = L;
-    if (!g_pcallAt && !PatchPcall(GetModuleHandleW(L"lua_shared.dll"))) return -1;
+    if (!g_newVm && !g_pcallAt && !PatchPcall(GetModuleHandleW(L"lua_shared.dll"))) return -1;
     g_tasks |= TaskTest | TaskInit;
     return 1;
 }
@@ -1807,6 +1837,7 @@ R"(  |___/)",
     print(on, "active\n");
     struct Row { bool active; const char* name; const char* what; };
     const Row rows[] = {
+        { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
@@ -1835,6 +1866,13 @@ static DWORD WINAPI Main(LPVOID)
 
     if (!Resolve(lua)) { Log("lua_shared exports missing; giving up"); return 0; }
     Log("attached (pid %lu); lua_shared at %p", GetCurrentProcessId(), lua);
+    g_newVm = NewVmOn();
+    if (!g_newVm && NewVmElsewhere(lua))
+    {
+        // the VM lives in the copy of the module that swapped it, so that copy stays in charge
+        Log("an earlier copy of the module runs the new VM in this game; this copy stays out (restart through gthruster64 launch to use it)");
+        return 0;
+    }
     if (OptionOn("large_block_allocator"))
     {
         const char* why = InstallBigAlloc();
@@ -1856,7 +1894,8 @@ static DWORD WINAPI Main(LPVOID)
     // releases the mutex, so the slots are back to the stock functions here
     if (OptionOn("lookup_cache"))
         if (const char* why = InstallLookupCache()) Log("lookup cache not installed: %s", why);
-    if (!PatchPcall(lua)) { Log("no way to run work on the game thread; exiting"); ReleaseMutex(owner); return 0; }
+    if (g_newVm) Log("new VM: game-thread work runs in its lua_pcall");
+    else if (!PatchPcall(lua)) { Log("no way to run work on the game thread; exiting"); ReleaseMutex(owner); return 0; }
 
     // gthruster64 (elevated) sets this while it records; open-only fallback if it made it first
     HANDLE profEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\GThruster64Profile");
@@ -1870,6 +1909,7 @@ static DWORD WINAPI Main(LPVOID)
             g_relinkOn = false;
             if (g_profiling || g_nSites) { Schedule(TaskProfOff | TaskUnpatch); for (int i = 0; i < 40 && (g_profiling || (g_nSites && !g_unpatched)); i++) Sleep(50); }
             UnpatchPcall();
+            if (g_newVm) NewVmPcallHook(false);
             RemoveLookupCache();
             Sleep(100);   // let a PcallPre already running on the game thread finish
             Log("handing over to a newer instance");
@@ -1897,7 +1937,7 @@ static DWORD WINAPI Main(LPVOID)
             LogBigAlloc();
             LogLookupCache();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
-            if (L)  // read only: a byte read from this thread is harmless, a write is not
+            if (L && !g_newVm)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
                     (*reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10))[0xC1]);
         }
@@ -1912,6 +1952,13 @@ static DWORD WINAPI Main(LPVOID)
     }
 }
 
+// From the loader notification, while lua_shared.dll is being loaded (under the loader lock).
+static void ReportNewVm(bool ok, const char* why)
+{
+    if (ok) Log("lua_vm: %s (%s), before GMod's first Lua state", why, NewVmVersion());
+    else Log("lua_vm: stock VM kept: %s", why);
+}
+
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
@@ -1921,6 +1968,12 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         GetModuleFileNameW(h, g_dir, MAX_PATH);
         if (auto slash = wcsrchr(g_dir, L'\\')) slash[1] = 0;
         TraceLoggingRegister(g_tl);
+        if (OptionOn("lua_vm"))
+        {
+            char why[200];
+            if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
+            else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
+        }
         CloseHandle(CreateThread(nullptr, 0, Main, nullptr, 0, nullptr));
     }
     return TRUE;
