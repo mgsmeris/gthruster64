@@ -165,3 +165,25 @@ count in the worker item) before shipping it on by default.
    building, lighting lookups and studiorender draws; then decide on a native fix.
 4. Measure `cl_threaded_bone_setup 1` together with `-threads` (single player), then
    trace StandardBlendingRules for other Lua entry points.
+
+## Frame pipeline and JIT, 13-14 Dec 2026
+
+In the module, each switchable in `gthruster64/dist/gthruster-options.txt`:
+
+- `render_thread`: GMod's EndFrame keeps the queued material system off behind its own switch (`gmod_mcore_test`). The module rewrites that one decision in memory, and the engine's own fallbacks stay. Verified in game: mode 2, and the render thread owns the device.
+- `worker_pool`: the job pool grows from 3 to logical cores minus 2. Verified: 3 -> 6 workers.
+- `threaded_bones`: bone setup runs on workers. The worker re-checks GMod's Lua callback count and bone manipulator, and leaves those entities to the game thread. Verified: 1200-5290 setups per 30 s on workers.
+- `diag_jit`: a read-only monitor of LuaJIT's jit_State (trace count, limits, penalty cache with abort reason, chunk and line).
+
+Measured in single player (rp map, window focused, 30 s windows):
+- 81-170 fps. Every flat 20.0 fps window is the engine's unfocused-window throttle, not load.
+- Particle updates (`CParticleMSG::UpdateNewEffects`) cost 0.2-2.5 ms per frame, depending on the scene; the 20 ms hitches show up only in heavy scenes. `r_threaded_particles` is 1, so the time is mostly the game thread waiting for the worker simulation.
+- The 3D skybox's displacement chain spends 0.54-0.86 ms per frame in `CShadowMgr::RenderShadows`, more than the whole main-view world (0.2 ms). Timers on `RenderShadowList` (engine `150120`) and its steps are in place, not yet measured.
+- The 60 ms hitches come from the spawn menu loading model icons (model hardware build about 24 ms, file reads about 9 ms).
+
+JIT, single player:
+- 829-842 traces alive. maxtrace is raised to 20000 by the module, so a trace-limit flush is unlikely; flushes are now counted.
+- Of the 31 penalised positions, most are "NYI bytecode" at the entry of functions that loop with `pairs()`: `table.Merge`, `table.Copy`, the notification Think hook, halos, player options. Verified offline in the self-test: a `pairs` loop in this lua_shared aborts with NYIBC. This LuaJIT build does not compile `pairs`/`next` traversal, so every function built around one stays interpreted. That holds for every server, not only one.
+- Fixing it natively means teaching this lua_shared's trace recorder to compile ITERN/`next`. Newer LuaJIT 2.1 does this with a new IR instruction and backend code. That is a large reverse-engineering job, not a patch, and it is not started.
+
+Lookup cache: it now installs after the hand-over. Before, it stayed off after every takeover. VProf: the first report after start no longer includes totals from before the start (it showed up to 2311 ms per frame).
