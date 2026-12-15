@@ -1,0 +1,84 @@
+# Lua stability plan
+
+Goal: steady frame times first (fewer spikes, better 1% and 0.1% lows), high FPS second, on any
+server's addon mix. All work is inside our own VM (LuaJIT 2.1, docs/luajit-swap.md) or native
+engine code. No Lua is added or changed, and nothing is a console setting.
+
+## Threading rule (agreed 2026-12-15)
+
+One thread inside a Lua state at a time. Lua work may run on another thread only while the game
+thread is provably kept out of that state, and never while the game thread is inside a Lua call.
+The 2026-12-08 failure (lua_sethook from our thread while the game thread ran Lua) is what this
+rule forbids. Running the collector while the game thread is blocked outside Lua is allowed.
+
+## Where we start (measured, stress test, single player, 30 s window, 15:50 log)
+
+- The collector finishes 94 cycles in 30 s (about 3 per second); the heap is 11 to 22 MB.
+- The atomic phase, the one step that cannot be split, averages 0.26 ms but peaks at 5.5 ms.
+  Almost all of the peak is "separate udata" (max 5.08 ms), even with 2.08 million userdata
+  already moved off that walk.
+- The game thread waits 1 to 4 ms per frame in the heavy scenes (profile-0219): time a worker
+  could use.
+- The pause is 200 and the step multiplier 200: LuaJIT's defaults, never tuned for GMod.
+
+Not measured yet: the incremental steps' total cost per frame (propagate and sweep), and the
+same figures on public servers.
+
+## Steps
+
+0. **Measure the collector per frame.** Time each phase (propagate, atomic parts, sweep string,
+   sweep, finalize) per frame, and count frames where the collector took more than 2 ms. The
+   timers already exist inside the VM; add the missing phases and a per-frame worst case to the
+   log. This is the baseline for every step below.
+
+1. **Shrink the atomic peak.** Find out why "separate udata" still reaches 5 ms. Likely
+   userdata created since the last move (new Vector and Angle values every frame), which are
+   still on the finalizer list when the atomic step runs. Move them when they are created, by
+   metatable type, so the atomic step never walks them. Exact: finalizers still run for every
+   object that has one.
+
+2. **Pace the collector for GMod.** Make the VM's pause and step size adapt to the allocation
+   rate so the work comes in many small steps instead of a few large ones. These are the VM's
+   own defaults, chosen at run time from measured allocation, not settings. Guard: total
+   collector time must not rise, and the heap must stay bounded.
+
+3. **Collector steps off the game thread.**
+   - Hook the waits where the game thread is blocked outside Lua: the render-thread handoff,
+     present, and the frame limiter.
+   - At a wait, if the game thread is not inside any Lua call (call depth zero, from the
+     lua_pcall hook), a worker runs collector steps until the wait ends.
+   - When the wait ends, the game thread lets the worker finish its current small step
+     (bounded) before it returns.
+   - The atomic phase only starts on the worker when enough of the wait is left. Otherwise it
+     stays on the game thread as today.
+   - Behind a switch, off by default until it holds on several servers.
+   - Test: a stress harness with the game thread and the worker alternating thousands of times
+     a second, checked against a single-thread run.
+
+4. **Less garbage from the bindings.** Fewer temporary Vector, Angle and table allocations in
+   hot C functions (part of the bindings work under way). Less garbage means fewer collector
+   cycles.
+
+5. **JIT coverage (in progress).** Fewer trace aborts on GMod's C functions, trace stitching,
+   and trace limits sized for large addon sets so traces aren't flushed mid-session.
+
+## How each step is judged
+
+1% and 0.1% lows, the count of frames over 2x the median, and collector time per frame. Checked
+in the stress test and on several public servers with different addon sets, never just one.
+
+## After this plan: loading without freezes (queued 2026-12-15)
+
+1. **Shader warm-up at the end of the loading screen.** Once the map and addons are mounted and
+   the materials are precached, and before the first frame:
+   - load every precached material's shader combos from the disk cache, using all cores;
+   - compile any that are missing in parallel;
+   - create their pipelines and keep them in an ID3D12PipelineLibrary on disk;
+   - hold the loading screen until this is done, with a cap of a few seconds; whatever is left
+     carries on in the background.
+   Today the combos are only queued at low priority while materials precache. Disk-cache loads
+   (14 in one 10 s window at 15:50) and pipeline creation (29 new in one window) happen in the
+   map, on first draw, and pipelines are not kept between sessions.
+2. **A loading screen that never freezes.** Keep the window responsive and the progress bar
+   moving through the long loading steps (BSP, static props, materials, Lua startup), and move
+   safe work off the game thread.
