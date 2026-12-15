@@ -651,4 +651,18 @@ inline std::vector<Option> SettingsToSave(const std::vector<Option>& screen)
     for (const char* k : RetiredSwitches()) out.push_back({ k, false });
     return out;
 }
+
+// ---------------------------------------------------------------- the overlay (gthruster64.exe)
+
+// launcher.cfg overlay=0 turns the overlay off; a file without the key means on.
+inline bool OverlayEnabled(const std::vector<Option>& cfg)
+{
+    for (auto& o : cfg) if (o.key == "overlay") return o.on;
+    return true;
+}
+// What the launcher starts next to the game: the overlay and F10 benchmarks for that process.
+inline std::wstring CompanionCommand(const std::wstring& tool, unsigned long pid)
+{
+    return QuoteArg(tool) + L" companion --pid " + std::to_wstring(pid);
+}
 }  // namespace gtl

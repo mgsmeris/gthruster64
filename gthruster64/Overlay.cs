@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -9,11 +10,13 @@ namespace GThruster64;
 /// <summary>
 /// A separate, click-through, always-on-top window drawn over the game window.
 /// Nothing is injected into the game. Needs the game in windowed or borderless
-/// mode; exclusive fullscreen hides other windows.
+/// mode; exclusive fullscreen hides other windows. With the module's telemetry
+/// (TelemetryMonitor) it shows the renderer's own figures and needs no ETW session.
 /// </summary>
 sealed class OverlayForm : Form
 {
-    const int W = 400, H = 214;
+    const int W = 400, H = 214;            // ETW only
+    const int HTelemetry = 316, HCpuRow = 36;
     const int VK_F6 = 0x75;
 
     // categorical slots 1-7 (dark-surface steps) + neutral for the system fold
@@ -60,18 +63,27 @@ sealed class OverlayForm : Form
         }
     }
 
+    static int WantedHeight()
+    {
+        var tm = TelemetryMonitor.Current;
+        if (tm == null || !tm.Connected) return H;
+        return HTelemetry + (Live.KernelOk ? HCpuRow : 0);
+    }
+
     void Tick()
     {
-        bool f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+        var game = FindGameWindow(Live.GamePid);
+        bool gameInFront = game != IntPtr.Zero && GetForegroundWindow() == game;
+        bool f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0 && gameInFront;
         if (f6 && !f6Was) hiddenByUser = !hiddenByUser;
         f6Was = f6;
 
-        var game = FindGameWindow(Live.GamePid);
-        bool gameInFront = game != IntPtr.Zero && GetForegroundWindow() == game;
         bool show = !hiddenByUser && gameInFront;
         if (show)
         {
             GetWindowRect(game, out var r);
+            int h = WantedHeight();
+            if (Height != h) Size = new Size(W, h);
             int x = r.Right - W - 12, y = r.Top + 40;
             if (Left != x || Top != y) Location = new Point(x, y);
             if (!Visible) Show();
@@ -90,6 +102,13 @@ sealed class OverlayForm : Form
         using var dim = new SolidBrush(TextDim);
         using var main = new SolidBrush(TextMain);
 
+        var tm = TelemetryMonitor.Current;
+        if (tm != null && tm.Connected) PaintTelemetry(g, tm, dim, main);
+        else PaintEtw(g, dim, main);
+    }
+
+    void PaintEtw(Graphics g, Brush dim, Brush main)
+    {
         var frames = Live.Recent(6000);
         var last1s = frames.Where(f => f.T + f.Dur >= (frames.Count > 0 ? frames[^1].T + frames[^1].Dur - 1000 : 0)).ToList();
 
@@ -176,8 +195,16 @@ sealed class OverlayForm : Form
             foreach (var b in brushes) b.Dispose();
         }
 
-        // last second: where a frame's time goes, as a split bar + the top three
-        int by = plot.Bottom + 12;
+        DrawCpuSplit(g, plot.Bottom + 12, last1s, dim, main);
+        var tm = TelemetryMonitor.Current;
+        g.DrawString(tm != null ? $"F6 hide · F9 mark · F11 rec · telemetry: {tm.Status}" : "F6 hide · F9 mark · F11 rec",
+            fontSmall, dim, pad, H - 20);
+    }
+
+    /// <summary>Last second from ETW: where a frame's time goes, as a split bar + the top three.</summary>
+    void DrawCpuSplit(Graphics g, int by, List<LiveFrame> last1s, Brush dim, Brush main)
+    {
+        const int pad = 12;
         if (Live.KernelOk && last1s.Count > 0)
         {
             var avg = new double[Live.Groups];
@@ -211,7 +238,192 @@ sealed class OverlayForm : Form
         {
             g.DrawString("CPU breakdown unavailable: frame times only", fontSmall, dim, pad, by + 4);
         }
-        g.DrawString("F6 hide · F9 mark · F11 rec", fontSmall, dim, pad, H - 20);
+    }
+
+    // ---- telemetry from the module (no ETW needed)
+
+    static readonly Color GameColor = GroupColors[0], RenderWaitColor = GroupColors[1], ShaderColor = GroupColors[4],
+        DrawColor = GroupColors[2], RecordColor = GroupColors[6], PresentColor = GroupColors[3], GpuWaitColor = GroupColors[5];
+
+    static List<TmFrame> Tail(List<TmFrame> frames, double ms)
+    {
+        double acc = 0; int i = frames.Count;
+        while (i > 0 && acc < ms) acc += frames[--i].FrameMs;
+        return frames.GetRange(i, frames.Count - i);
+    }
+
+    void PaintTelemetry(Graphics g, TelemetryMonitor tm, Brush dim, Brush main)
+    {
+        const int pad = 12;
+        int h = Height;
+        var st = tm.State ?? new TmState();
+        var hist = tm.Frames(10000);
+        var last1 = Tail(hist, 1000);
+        var graph = Tail(hist, 6000);
+        double freq = tm.QpcFrequency;
+        using var shaderBrush = new SolidBrush(ShaderColor);
+
+        // header: fps, 1% low (last 10 s), frame time; right: benchmark / recording / renderer
+        if (last1.Count >= 2)
+        {
+            double fps = last1.Count / Math.Max(0.001, last1.Sum(f => f.FrameMs) / 1000);
+            var asc = hist.Select(f => (double)f.FrameMs).OrderBy(x => x).ToList();
+            var big = $"{fps:0} fps";
+            g.DrawString(big, fontBig, main, pad, 8);
+            g.DrawString($"1% low {Bench.LowFps(asc, 0.01):0}   ·   {last1.Average(f => f.FrameMs):0.0} ms", font, dim,
+                pad + g.MeasureString(big, fontBig).Width + 6, 12);
+        }
+        else g.DrawString("waiting for frames", font, dim, pad, 12);
+
+        string right; Color rc = TextDim;
+        if (tm.Benchmarking) { var t = tm.BenchClock.Elapsed; right = $"● BENCH {(int)t.TotalMinutes}:{t.Seconds:00}"; rc = Rec; }
+        else if (Live.Recording) { var t = Live.RecordClock.Elapsed; right = $"● REC {(int)t.TotalMinutes}:{t.Seconds:00}"; rc = Rec; }
+        else right = Tm.RendererName(st.Renderer) + (st.SafeMode ? " · safe mode" : "");
+        using (var rb = new SolidBrush(rc))
+        {
+            var rs = g.MeasureString(right, font);
+            g.DrawString(right, font, rb, W - pad - rs.Width, 12);
+        }
+
+        // frame-time graph, last 6 s: game thread, its wait for the render thread, a shader mark on top
+        var plot = new Rectangle(pad + 38, 40, W - pad * 2 - 38, 84);
+        double yMax = 34;
+        if (graph.Count > 0)
+        {
+            var d = graph.Select(f => (double)f.FrameMs).OrderBy(x => x).ToList();
+            yMax = Math.Clamp(d[(int)(d.Count * 0.99)] * 1.15, 34, 120);
+        }
+        using (var gp = new Pen(Grid))
+        {
+            foreach (var (v, label) in new[] { (16.7, "60fps"), (33.3, "30fps") })
+            {
+                if (v > yMax) continue;
+                int y = plot.Bottom - (int)(v / yMax * plot.Height);
+                g.DrawLine(gp, plot.Left, y, plot.Right, y);
+                g.DrawString(label, fontSmall, dim, pad, y - 7);
+            }
+            g.DrawLine(gp, plot.Left, plot.Bottom, plot.Right, plot.Bottom);
+        }
+        if (graph.Count > 0)
+        {
+            double tEnd = graph[^1].QpcEnd * 1000.0 / freq, tStart = tEnd - 6000;
+            using var game = new SolidBrush(GameColor);
+            using var wait = new SolidBrush(RenderWaitColor);
+            g.SetClip(plot);
+            foreach (var f in graph)
+            {
+                double e = f.QpcEnd * 1000.0 / freq;
+                float x0 = plot.Left + (float)((e - f.FrameMs - tStart) / 6000 * plot.Width);
+                float x1 = plot.Left + (float)((e - tStart) / 6000 * plot.Width);
+                float w = Math.Max(1f, x1 - x0 - (x1 - x0 > 4 ? 1 : 0));
+                float total = (float)(f.FrameMs / yMax * plot.Height);
+                float wh = (float)(Math.Min(f.RenderWaitMs, f.FrameMs) / yMax * plot.Height);
+                g.FillRectangle(game, x0, plot.Bottom - total, w, total - wh);
+                if (wh > 0) g.FillRectangle(wait, x0, plot.Bottom - wh, w, wh);
+                if (f.ShadersCompiled > 0 || f.WaitingShaders > 0) g.FillRectangle(shaderBrush, x0, plot.Bottom - total - 3, w, 3);
+            }
+            g.ResetClip();
+        }
+        int y0 = plot.Bottom + 4;
+        float lx = plot.Left;
+        foreach (var (c, s) in new[] { (GameColor, "game"), (RenderWaitColor, "waiting for render thread"), (ShaderColor, "shader work") })
+        {
+            using var b = new SolidBrush(c);
+            g.FillRectangle(b, lx, y0 + 4, 7, 7);
+            g.DrawString(s, fontSmall, dim, lx + 10, y0);
+            lx += 10 + g.MeasureString(s, fontSmall).Width + 8;
+        }
+
+        // percentiles of the last 10 s
+        int y1 = y0 + 18;
+        if (hist.Count > 0)
+        {
+            var asc = hist.Select(f => (double)f.FrameMs).OrderBy(x => x).ToList();
+            g.DrawString($"{asc.Sum() / 1000:0} s:  p50 {Bench.Percentile(asc, 50):0.0}  ·  p95 {Bench.Percentile(asc, 95):0.0}  ·  " +
+                $"p99 {Bench.Percentile(asc, 99):0.0}  ·  max {asc[^1]:0.0} ms", font, main, pad, y1);
+        }
+
+        // render thread, last second
+        int y2 = y1 + 22;
+        bool renderer = last1.Any(f => f.DrawMs > 0 || f.PresentMs > 0 || f.GpuWaitMs > 0);
+        if (renderer && last1.Count > 0)
+        {
+            double draw = last1.Average(f => f.DrawMs), rec = last1.Average(f => f.RecordMs), present = last1.Average(f => f.PresentMs),
+                gpu = last1.Average(f => f.GpuWaitMs), frameMs = last1.Average(f => f.FrameMs);
+            g.DrawString("render thread", fontSmall, dim, pad, y2);
+            var dr = $"{last1.Average(f => (double)f.Draws):N0} draws" + (last1.Sum(f => (long)f.Skipped) > 0 ? $" · {last1.Average(f => (double)f.Skipped):0} skipped" : "");
+            g.DrawString(dr, fontSmall, main, W - pad - g.MeasureString(dr, fontSmall).Width, y2);
+            var parts = new[] { (DrawColor, "draw", Math.Max(0, draw - rec)), (RecordColor, "record", rec), (PresentColor, "present", present), (GpuWaitColor, "GPU wait", gpu) };
+            float x = pad, barW = W - pad * 2;
+            foreach (var (c, _, v) in parts)
+            {
+                float w = (float)(v / Math.Max(frameMs, draw + present + gpu) * barW);
+                if (w < 0.5f) continue;
+                using var b = new SolidBrush(c);
+                g.FillRectangle(b, x, y2 + 17, Math.Max(1, w - 2), 8);
+                x += w;
+            }
+            float tx = pad;
+            foreach (var (c, name, v) in parts)
+            {
+                using var b = new SolidBrush(c);
+                g.FillRectangle(b, tx, y2 + 33, 7, 7);
+                var s = $"{name} {v:0.0}";
+                g.DrawString(s, fontSmall, main, tx + 10, y2 + 29);
+                tx += 10 + g.MeasureString(s, fontSmall).Width + 6;
+            }
+            g.DrawString("ms", fontSmall, dim, tx, y2 + 29);
+        }
+        else g.DrawString($"{Tm.RendererName(st.Renderer)} renderer: no render thread figures", fontSmall, dim, pad, y2);
+
+        // shaders: compiling now, rates, the last few compiled
+        int y3 = y2 + 50;
+        g.DrawString("shaders", fontSmall, dim, pad, y3 + 1);
+        string now = st.ShadersCompiling > 0 ? $"compiling {st.ShadersCompiling} · queued {st.ShadersQueued}" : st.ShadersQueued > 0 ? $"queued {st.ShadersQueued}" : "idle";
+        g.DrawString(now, font, st.ShadersCompiling > 0 ? shaderBrush : dim, pad + 50, y3);
+        double secs = Math.Max(0.001, last1.Sum(f => f.FrameMs) / 1000);
+        var rate = $"{last1.Sum(f => (long)f.ShadersCompiled) / secs:0}/s compiled";
+        g.DrawString(rate, font, main, W - pad - g.MeasureString(rate, font).Width, y3);
+        long waited = last1.Sum(f => (long)f.WaitingShaders);
+        g.DrawString($"cache hits {tm.FromCacheTotal:N0} · prefetched {tm.PrefetchedTotal:N0} · draws waiting {waited / secs:0}/s · {st.ShadersTotal:N0} in memory",
+            fontSmall, dim, pad, y3 + 18);
+        int ly = y3 + 34;
+        if (st.ShadersCompiling > 0 && st.CompilingNow.Length > 0)
+        {
+            g.DrawString("now  " + st.CompilingNow, fontSmall, shaderBrush, pad, ly);
+            ly += 14;
+        }
+        foreach (var r in tm.RecentShaders(4000, st.ShadersCompiling > 0 ? 2 : 3))
+        {
+            long age = Environment.TickCount64 - r.At;
+            int a = age < 2500 ? 255 : (int)Math.Max(60, 255 - (age - 2500) * 195 / 1500);
+            using var b = new SolidBrush(Color.FromArgb(a, r.Kind == Tm.EventHitch ? Rec : TextMain));
+            var label = r.Kind == Tm.EventHitch ? $"hitch {r.Ms:0} ms  {r.Name}" : $"{r.Name}  {r.Ms:0} ms";
+            g.DrawString(label, fontSmall, b, pad, ly);
+            ly += 14;
+        }
+
+        // ETW CPU breakdown when an elevated session runs too
+        if (Live.KernelOk) DrawCpuSplit(g, HTelemetry - 18, Live.Recent(1000), dim, main);
+
+        // a finished benchmark: the summary over the graph for a few seconds
+        if (tm.LastResultAt > 0 && Environment.TickCount64 - tm.LastResultAt < 8000) DrawBenchResult(g, tm, new Rectangle(pad, 38, W - pad * 2, 90), dim, main);
+
+        g.DrawString(Live.Recording ? "F6 hide · F9 mark · F11 rec · F10 benchmark" : "F6 hide · F10 benchmark start/stop", fontSmall, dim, pad, h - 20);
+    }
+
+    void DrawBenchResult(Graphics g, TelemetryMonitor tm, Rectangle box, Brush dim, Brush main)
+    {
+        using (var bg = new SolidBrush(Surface)) g.FillRectangle(bg, box);
+        using (var border = new Pen(Grid)) g.DrawRectangle(border, box);
+        var r = tm.LastResult;
+        int x = box.Left + 10, y = box.Top + 8;
+        if (r == null) { g.DrawString($"Benchmark not saved: {tm.LastError}", font, main, x, y); return; }
+        g.DrawString($"Benchmark saved: {r.Name}", font, main, x, y);
+        if (r.Frames == 0) { g.DrawString("no frames were recorded", font, dim, x, y + 20); return; }
+        g.DrawString($"{r.AvgFps:0.0} fps avg   ·   1% low {r.Low1Fps:0.0}   ·   0.1% low {r.Low01Fps:0.0}", font, main, x, y + 22);
+        g.DrawString($"median {r.MedianMs:0.00} ms · p99 {r.P99Ms:0.00} ms · stutters {r.Stutters2xMedian}", font, dim, x, y + 42);
+        g.DrawString($"{r.Frames:N0} frames in {r.DurationS:0.0} s · {r.ShadersCompiled} shaders compiled", fontSmall, dim, x, y + 62);
     }
 
     protected override void Dispose(bool disposing)
@@ -257,8 +469,9 @@ sealed class OverlayForm : Form
         return t;
     }
 
-    public static void RenderPreview(string png)
+    public static void RenderPreview(string png, bool telemetry = false, bool result = false)
     {
+        if (telemetry) { RenderTelemetryPreview(png, result); return; }
         var rnd = new Random(7);
         double t = 0;
         for (int i = 0; i < 400; i++)
@@ -277,6 +490,49 @@ sealed class OverlayForm : Form
         using var form = new OverlayForm();
         using var bmp = new Bitmap(W, H);
         form.DrawToBitmap(bmp, new Rectangle(0, 0, W, H));
+        bmp.Save(png);
+        Console.WriteLine(Path.GetFullPath(png));
+    }
+
+    /// <summary>The telemetry layout from a synthetic block (TelemetryWriter), rendered to a PNG.</summary>
+    static void RenderTelemetryPreview(string png, bool result)
+    {
+        int pid = Environment.ProcessId;
+        using var w = new TelemetryWriter(pid, Tm.RendererD3D12, "0.9.0", "test-build", "gm_construct");
+        var rnd = new Random(7);
+        long qpc = Stopwatch.GetTimestamp() - Stopwatch.Frequency * 12;
+        string[] names = { "vertexlit_and_unlit_generic_ps30", "lightmappedgeneric_ps30", "water_ps30" };
+        for (int i = 0; i < 1500; i++)
+        {
+            var f = new TmFrame
+            {
+                FrameMs = (float)(6.8 + rnd.NextDouble() * 0.6), GameMs = 4f, RenderWaitMs = (float)(0.6 + rnd.NextDouble() * 0.5),
+                DrawMs = 2.8f, RecordMs = 1.2f, PresentMs = 0.4f, GpuWaitMs = 1.6f, Draws = (uint)(2900 + rnd.Next(200)),
+            };
+            if (i % 300 > 280) { f.ShadersCompiled = 1; f.ShaderMs = 3; f.FrameMs += 3; f.WaitingShaders = 4; }
+            if (i % 517 == 300) f.FrameMs += 38;
+            qpc += (long)(f.FrameMs / 1000 * Stopwatch.Frequency);
+            f.QpcEnd = qpc;
+            w.WriteFrame(f);
+            if (f.ShadersCompiled > 0) w.WriteEvent(Tm.EventShaderCompiled, 12, 3, 1, names[i % 3]);
+            if (i % 9 == 0) w.WriteEvent(Tm.EventShaderFromCache, 0.1f, 0, 0, names[i % 3]);
+        }
+        for (int i = 0; i < 400; i++) w.WriteEvent(Tm.EventShaderPrefetched, 0.5f, 0, 0, names[i % 3]);
+        w.SetLive(2, 7, 1834, 412, "skin_ps30 (static 12, dynamic 3)");
+        using var tm = new TelemetryMonitor(pid, hotkey: false);
+        for (int i = 0; i < 100 && tm.Frames(10000).Count < 1000; i++) Thread.Sleep(20);
+        Thread.Sleep(50);
+        if (result)
+        {
+            tm.LastResult = new BenchResult { Name = "bench-20261215-101500", Frames = 8640, DurationS = 60, AvgFps = 144, Low1Fps = 98.2, Low01Fps = 61.4, MedianMs = 6.91, P99Ms = 10.4, Stutters2xMedian = 3, ShadersCompiled = 41 };
+            tm.LastResultAt = Environment.TickCount64;
+        }
+        Live.GamePid = pid;
+        using var form = new OverlayForm();
+        int h = WantedHeight();
+        form.Size = new Size(W, h);
+        using var bmp = new Bitmap(W, h);
+        form.DrawToBitmap(bmp, new Rectangle(0, 0, W, h));
         bmp.Save(png);
         Console.WriteLine(Path.GetFullPath(png));
     }

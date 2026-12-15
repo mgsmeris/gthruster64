@@ -2,6 +2,7 @@
 rem Builds the release: ..\release\gthruster64\ (the files the installer copies) and
 rem ..\release\gthruster64-<version>.zip. Run build.cmd first. The tested game build recorded
 rem is this computer's Garry's Mod: record it only after the tests passed on it.
+rem dotnet publish needs the win-x64 runtime packs (NuGet downloads them on first use).
 rem   package.cmd <version>
 setlocal
 if "%~1"=="" (echo usage: package.cmd ^<version^> & exit /b 1)
@@ -10,11 +11,15 @@ cd /d "%~dp0"
 if not exist obj mkdir obj
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)
 if not exist obj\gthruster64-ingame.dll (echo run build.cmd first & exit /b 1)
+rem the overlay and benchmark tool as one self-contained exe (players need no .NET install)
+if exist obj\publish rmdir /s /q obj\publish
+dotnet publish ..\gthruster64.csproj -c Release -r win-x64 -o obj\publish --nologo -v q || (echo dotnet publish of gthruster64.exe failed & exit /b 1)
 set OUT=..\release\gthruster64
 if exist ..\release rmdir /s /q ..\release
 mkdir %OUT% || exit /b 1
 copy /y obj\gthruster64-launcher.exe %OUT%\ >nul || exit /b 1
 copy /y obj\gthruster64-ingame.dll %OUT%\ >nul || exit /b 1
+copy /y obj\publish\gthruster64.exe %OUT%\ >nul || exit /b 1
 copy /y launcher\uninstall.cmd %OUT%\ >nul || exit /b 1
 copy /y launcher\gthruster-options.txt %OUT%\ >nul || exit /b 1
 copy /y launcher\launcher.cfg %OUT%\ >nul || exit /b 1
@@ -24,7 +29,7 @@ rem the game build this release was tested with
 del %OUT%\gamehash-cache.txt 2>nul
 del %OUT%\launcher.log 2>nul
 rem manifest: the shipped files the launcher checks and repairs (options and launcher.cfg are the user's)
-powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); foreach($f in 'gthruster64-launcher.exe','gthruster64-ingame.dll','uninstall.cmd'){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
+powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); foreach($f in 'gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64.exe','uninstall.cmd'){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
 pushd ..\release
 tar -a -cf gthruster64-%~1.zip gthruster64 || (popd & exit /b 1)
 popd

@@ -82,6 +82,10 @@ sealed class LiveMonitor : IDisposable
     TraceEventSession session;
     Thread worker, pidWatcher;
     volatile bool disposed;
+    readonly int fixedPid;
+
+    /// <param name="gamePid">The game process; 0 finds Garry's Mod by name.</param>
+    public LiveMonitor(int gamePid = 0) { fixedPid = gamePid; }
 
     // module maps for every process, so a game restart is handled
     sealed class Mod { public ulong Base, End; public int Cat; public bool PresentPath; }
@@ -143,8 +147,12 @@ sealed class LiveMonitor : IDisposable
 
         worker = new Thread(() => { try { src.Process(); } catch { } }) { IsBackground = true, Name = "gthruster64-live" };
         worker.Start();
-        pidWatcher = new Thread(WatchPid) { IsBackground = true };
-        pidWatcher.Start();
+        if (fixedPid > 0) Live.GamePid = fixedPid;
+        else
+        {
+            pidWatcher = new Thread(WatchPid) { IsBackground = true };
+            pidWatcher.Start();
+        }
         return true;
     }
 

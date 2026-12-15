@@ -22,6 +22,21 @@ gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory acces
   gthruster64 analyze FILE.etl [--out report.html] [--process gmod]
       Build the per-frame report (also writes FILE.summary.json).
 
+  gthruster64 bench [seconds] [--name NAME] [--wait] [--pid N]
+      Benchmark from the in-game module's telemetry (no admin): records the
+      running game's frames for the given time (default 60) and writes
+      captures\NAME.bench.json and NAME.frames.csv. --wait starts it on F10 in
+      game (F10 again stops it early).
+
+  gthruster64 compare A.bench.json B.bench.json
+      Side-by-side table of two benchmarks with deltas, % change and the
+      better run per metric.
+
+  gthruster64 companion --pid N
+      What the launcher starts with every game start: the overlay from the
+      module's telemetry, F10 benchmarks, exits with the game. Adds the ETW CPU
+      breakdown only when already elevated.
+
   gthruster64 launch [game arguments]
       Start Garry's Mod with the in-game module loaded before the game's own code
       (Steam must be running). Needed for lua_vm=1 in gthruster-options.txt.
@@ -63,8 +78,20 @@ Captures are written to .\captures\ by default.
                 }
                 case "live":
                     return Recorder.LiveOnly() ? 0 : 2;
-                case "overlay-preview": // debug: render the overlay with synthetic frames to a PNG
-                    OverlayForm.RenderPreview(opts.Positional.Count > 0 ? opts.Positional[0] : "overlay-preview.png");
+                case "bench":
+                    return Bench.Run(opts.Seconds(60), opts.Get("name"), opts.Get("wait") != null, (int)opts.Double("pid", 0));
+                case "compare":
+                    if (opts.Positional.Count < 2) { Console.WriteLine(Usage); return 1; }
+                    return Bench.Compare(opts.Positional[0], opts.Positional[1]);
+                case "companion":
+                    return Companion.Run((int)opts.Double("pid", 0));
+                case "fake-telemetry": // debug: synthetic telemetry and a stand-in game window for companion --pid
+                    return FakeTelemetry.Run(opts.Seconds(0));
+                case "selftest-telemetry":
+                    return SelfTest.Run();
+                case "overlay-preview": // debug: render the overlay with synthetic frames to a PNG (--telemetry, --result)
+                    OverlayForm.RenderPreview(opts.Positional.Count > 0 ? opts.Positional[0] : "overlay-preview.png",
+                        opts.Get("telemetry") != null, opts.Get("result") != null);
                     return 0;
                 case "launch": // start the game with the module loaded first (needed for lua_vm=1)
                     return Injector.Launch(args.Skip(1));
@@ -113,8 +140,7 @@ Captures are written to .\captures\ by default.
     {
         // next to the tool (gthruster64\captures), not the current directory: an admin
         // terminal starts in System32
-        var dir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "captures"));
-        Directory.CreateDirectory(dir);
+        var dir = Bench.CapturesDir();
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         return Path.Combine(dir, string.IsNullOrEmpty(name) ? $"{stamp}.etl" : $"{stamp}-{name}.etl");
     }
@@ -124,6 +150,9 @@ sealed class Opts
 {
     public readonly List<string> Positional = new();
     readonly Dictionary<string, string> named = new(StringComparer.OrdinalIgnoreCase);
+    // switches without a value: the next argument stays positional
+    static readonly HashSet<string> Switches = new(StringComparer.OrdinalIgnoreCase)
+        { "now", "no-overlay", "no-inject", "wait", "callers", "dis", "telemetry", "result" };
 
     public static Opts Parse(string[] a)
     {
@@ -133,7 +162,7 @@ sealed class Opts
             if (a[i].StartsWith("--"))
             {
                 var key = a[i][2..];
-                var val = i + 1 < a.Length && !a[i + 1].StartsWith("--") ? a[++i] : "true";
+                var val = !Switches.Contains(key) && i + 1 < a.Length && !a[i + 1].StartsWith("--") ? a[++i] : "true";
                 o.named[key] = val;
             }
             else o.Positional.Add(a[i]);

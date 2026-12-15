@@ -188,6 +188,22 @@ int main()
         Check(layerOff && dx12Off, "Use recommended + Save on a file with both renderers on");
     }
 
+    // ---- the overlay: on unless launcher.cfg says overlay=0; Save keeps the other settings
+    {
+        std::wstring f = Join(tmp, L"launcher.cfg");
+        WriteAll(f, "# settings\nupdate_repo=owner/name\nupdate_check=1\nshow_window=0\n");
+        Check(OverlayEnabled(ReadOptions(f)) && OverlayEnabled({}), "overlay: on when launcher.cfg has no overlay key (or no file)");
+        WriteOptions(f, { { "overlay", false } });
+        std::string t; ReadAll(f, t);
+        Check(!OverlayEnabled(ReadOptions(f)) && t == "# settings\nupdate_repo=owner/name\nupdate_check=1\nshow_window=0\noverlay=0\n",
+              "overlay: switched off, the other launcher.cfg lines kept", t);
+        WriteOptions(f, { { "overlay", true } });
+        ReadAll(f, t);
+        Check(OverlayEnabled(ReadOptions(f)) && t.find("overlay=1\n") != std::string::npos && t.find("overlay=0") == std::string::npos, "overlay: switched back on in place", t);
+        Check(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321) == L"\"C:\\Steam dir\\gthruster64\\gthruster64.exe\" companion --pid 4321",
+              "overlay: the companion command line", Narrow(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321)));
+    }
+
     RemoveTree(tmp);
     printf(g_fail ? "launchertest: FAIL (%d)\n" : "launchertest: PASS\n", g_fail);
     return g_fail ? 1 : 0;
