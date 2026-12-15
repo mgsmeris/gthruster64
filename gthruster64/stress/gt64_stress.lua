@@ -51,7 +51,7 @@ local function PhaseAt(t)
     return nil
 end
 
--- The flight path: a slow orbit around the spawn point with a figure-eight sweep, at a height
+-- The flight path: a slow orbit around the play area with a figure-eight sweep, at a height
 -- the server measures once (below the sky, above the ground) and shares.
 local function PathAt(center, height, radius, t)
     local a = t * 0.09
@@ -74,24 +74,115 @@ if SERVER then
 
     local function Ply() return player.GetAll()[1] end
 
+    -- Where the map is. Many maps keep the spawn in a closed box away from the playable area, so
+    -- the spawn point says nothing. Columns on a grid over the whole world are traced down from the
+    -- top (through the void and the sky brushes) to the first walkable world surface with open sky
+    -- above it; the 3D skybox (around sky_camera) is left out. The centre is the middle of the
+    -- densest stretch of such ground, and the camera orbits it high up, below the sky.
+    local function DownHit(x, y, ztop, zbot)
+        local start, stop = Vector(x, y, ztop), Vector(x, y, zbot)
+        for _ = 1, 10 do
+            if start.z <= zbot then return nil end
+            local tr = util.TraceLine({ start = start, endpos = stop, mask = MASK_SOLID_BRUSHONLY })
+            if tr.StartSolid then
+                if tr.AllSolid or tr.FractionLeftSolid >= 1 then return nil end
+                start = start + (stop - start) * tr.FractionLeftSolid - Vector(0, 0, 4)
+            elseif not tr.Hit then
+                return nil
+            elseif tr.HitSky or tr.HitNoDraw or tr.HitNormal.z < 0.7 then
+                start = tr.HitPos - Vector(0, 0, 16)
+            else
+                return tr
+            end
+        end
+    end
+
+    local function Ground(x, y, ztop, zbot)
+        local tr = DownHit(x, y, ztop, zbot)
+        if not tr or not tr.HitWorld then return nil end
+        local g = tr.HitPos
+        if bit.band(util.PointContents(g + Vector(0, 0, 8)), bit.bor(CONTENTS_WATER, CONTENTS_SLIME)) ~= 0 then return nil end
+        local up = util.TraceLine({ start = g + Vector(0, 0, 8), endpos = Vector(g.x, g.y, ztop), mask = MASK_SOLID_BRUSHONLY })
+        if not up.HitSky then return nil end
+        local room = up.HitPos.z - g.z
+        if room < 400 then return nil end
+        return g, room
+    end
+
     local function Measure()
-        local ply = Ply()
-        local c = ply:GetPos()
-        local spawn = ents.FindByClass("info_player_start")[1]
-        if IsValid(spawn) then c = spawn:GetPos() end
-        local up = util.TraceLine({ start = c + Vector(0, 0, 32), endpos = c + Vector(0, 0, 6000), mask = MASK_SOLID_BRUSHONLY })
-        local room = (up.HitPos.z - c.z)
-        height = math.Clamp(room * 0.55, 300, 1400)
-        radius = 2200
+        local world = game.GetWorld()
+        local mins, maxs = world:OBBMins(), world:OBBMaxs()
+        if maxs.x - mins.x < 1024 then mins, maxs = Vector(-16384, -16384, -16384), Vector(16384, 16384, 16384) end
+        local ztop, zbot = maxs.z - 1, mins.z + 1
+        local skycam = ents.FindByClass("sky_camera")[1]
+        local skypos = IsValid(skycam) and skycam:GetPos() or nil
+
+        local n = 48
+        local sx, sy = (maxs.x - mins.x) / n, (maxs.y - mins.y) / n
+        local pts = {}
+        for ix = 0, n - 1 do
+            for iy = 0, n - 1 do
+                local x, y = mins.x + (ix + 0.5) * sx, mins.y + (iy + 0.5) * sy
+                if not skypos or math.abs(x - skypos.x) > 4096 or math.abs(y - skypos.y) > 4096 then
+                    local g, room = Ground(x, y, ztop, zbot)
+                    if g then pts[#pts + 1] = { pos = g, room = room } end
+                end
+            end
+        end
+
+        local c, room
+        if #pts > 0 then
+            local R2 = 3500 * 3500
+            local best, bestN = nil, -1
+            for _, p in ipairs(pts) do
+                local k = 0
+                for _, q in ipairs(pts) do
+                    local dx, dy = p.pos.x - q.pos.x, p.pos.y - q.pos.y
+                    if dx * dx + dy * dy < R2 and math.abs(p.pos.z - q.pos.z) < 1500 then k = k + 1 end
+                end
+                if k > bestN then best, bestN = p, k end
+            end
+            -- the middle of that stretch: mean position, the lowest common sky
+            local sum, cnt, zs, rooms = Vector(0, 0, 0), 0, {}, {}
+            for _, q in ipairs(pts) do
+                local dx, dy = best.pos.x - q.pos.x, best.pos.y - q.pos.y
+                if dx * dx + dy * dy < R2 and math.abs(best.pos.z - q.pos.z) < 1500 then
+                    sum = sum + q.pos; cnt = cnt + 1; zs[#zs + 1] = q.pos.z; rooms[#rooms + 1] = q.pos.z + q.room
+                end
+            end
+            table.sort(zs); table.sort(rooms)
+            c = sum / cnt
+            c.z = zs[math.floor(#zs / 2) + 1]
+            local sky = rooms[math.max(1, math.floor(#rooms * 0.25))]     -- a sky most of the area is under
+            room = sky - c.z
+            local spread = 0
+            for _, q in ipairs(pts) do
+                local dx, dy = c.x - q.pos.x, c.y - q.pos.y
+                local d = math.sqrt(dx * dx + dy * dy)
+                if d < 3500 and math.abs(c.z - q.pos.z) < 1500 then spread = math.max(spread, d) end
+            end
+            radius = math.Clamp(spread * 0.7, 1500, 3200)
+            print(string.format("gt64s: play area at %d %d %d, %d of %d ground columns, sky %d above, orbit radius %d",
+                c.x, c.y, c.z, cnt, #pts, room, radius))
+        else
+            -- no open ground found: fall back to the spawn point
+            c = Ply():GetPos()
+            local spawn = ents.FindByClass("info_player_start")[1]
+            if IsValid(spawn) then c = spawn:GetPos() end
+            local up = util.TraceLine({ start = c + Vector(0, 0, 32), endpos = c + Vector(0, 0, 6000), mask = MASK_SOLID_BRUSHONLY })
+            room = up.HitPos.z - c.z
+            radius = 2200
+            print("gt64s: no open ground found, using the spawn point")
+        end
+        -- high up: three quarters of the way to the sky, the sway in PathAt stays under it
+        height = math.Clamp(room * 0.75, 600, 6000)
         center = c
+
         -- ground spots on a grid around the centre, for spawning
         for gx = -7, 7 do
             for gy = -7, 7 do
-                local top = c + Vector(gx * 260, gy * 260, height)
-                local tr = util.TraceLine({ start = top, endpos = top - Vector(0, 0, height + 2000), mask = MASK_SOLID_BRUSHONLY })
-                if tr.Hit and not tr.HitSky and not tr.StartSolid and bit.band(util.PointContents(tr.HitPos + Vector(0, 0, 8)), CONTENTS_WATER) == 0 then
-                    spots[#spots + 1] = tr.HitPos + Vector(0, 0, 8)
-                end
+                local g = Ground(c.x + gx * 260, c.y + gy * 260, ztop, zbot)
+                if g and math.abs(g.z - c.z) < 1500 then spots[#spots + 1] = g + Vector(0, 0, 8) end
             end
         end
         if #spots == 0 then spots[1] = c + Vector(0, 0, 8) end

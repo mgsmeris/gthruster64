@@ -185,7 +185,8 @@ static class Stress
                     var all = Compute(p.Frames);
                     Console.WriteLine(p.Problem != null && p.Frames.Count == 0 ? "FAILED: " + p.Problem
                         : $"{all.AvgFps:0.0} fps avg, {all.Low1:0.0} 1% low{(p.Warmup ? " (warm-up)" : "")}{(p.Problem != null ? "  [not valid: " + p.Problem + "]" : "")}");
-                    File.Copy(Path.Combine(data, $"result_{id}.json"), Path.Combine(outDir, $"result_{id}.json"), true);
+                    if (File.Exists(Path.Combine(data, $"result_{id}.json")))
+                        File.Copy(Path.Combine(data, $"result_{id}.json"), Path.Combine(outDir, $"result_{id}.json"), true);
                 }
         }
         catch (Exception e) { Console.WriteLine("stopped: " + e.Message); }
@@ -195,7 +196,11 @@ static class Stress
             if (o.Get("keep-addon") == null) try { Directory.Delete(addon, true); } catch { }
         }
 
-        if (passes.Count == 0) return 2;
+        if (!passes.Any(p => p.Phases.Count > 0 && p.Frames.Count > 0))
+        {
+            Console.WriteLine("no pass finished, so there is no report.");
+            return 2;
+        }
         var html = Path.Combine(outDir, name + ".html");
         File.WriteAllText(html, Report(passes, name, SystemInfo()));
         File.WriteAllText(Path.Combine(outDir, name + ".json"), Summary(passes));
@@ -261,7 +266,7 @@ static class Stress
         {
             string why = sends == 0 ? "the map command was never sent (the game window or the addon mount was not seen)"
                        : !console.ToString().Contains("Map: " + map, StringComparison.OrdinalIgnoreCase) ? $"the map did not start after {sends} map command(s)"
-                       : "the map loaded but the scenario wrote no result (see garrysmod/console.log)";
+                       : "the game closed before the scenario finished (closed by hand or crashed; see garrysmod/console.log)";
             return new PassData { Id = id, Mode = mode, Map = map, Problem = why };
         }
         // the result file may still be being written as the game quits
