@@ -17,4 +17,7 @@ rem a game that loaded the module directly keeps it locked: rename it aside (all
 if exist ..\dist\gthruster64-ingame.dll (copy /y obj\gthruster64-ingame.dll ..\dist\ >nul 2>&1 || move /y ..\dist\gthruster64-ingame.dll ..\dist\gthruster64-ingame-locked.dll >nul)
 if exist ..\dist copy /y obj\gthruster64-ingame.dll ..\dist\ >nul
 if exist ..\bin\Release\net10.0-windows copy /y obj\gthruster64-ingame.dll ..\bin\Release\net10.0-windows\ >nul
+rem the launcher Steam starts through Garry's Mod's launch option (docs/distribution.md)
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)
+if exist ..\dist copy /y obj\gthruster64-launcher.exe ..\dist\ >nul
 echo built obj\gthruster64-ingame.dll

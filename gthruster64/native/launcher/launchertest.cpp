@@ -1,0 +1,168 @@
+// Offline tests of the launcher's logic (launcher_core.h): integrity repair, the game build
+// check, Steam launch option edits, the start command and the update consent rule. Everything
+// happens in a temporary folder; Steam's own files and the game are not touched.
+#include "launcher_core.h"
+#include <shellapi.h>
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "shell32.lib")
+
+using namespace gtl;
+
+static int g_fail = 0;
+static void Check(bool ok, const char* what, const std::string& detail = "")
+{
+    printf("  %s  %s%s%s\n", ok ? "PASS" : "FAIL", what, detail.empty() ? "" : ": ", detail.c_str());
+    if (!ok) g_fail++;
+}
+
+static std::wstring TempDir()
+{
+    wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t);
+    std::wstring d = Join(t, L"gthruster64-launchertest-" + std::to_wstring(GetCurrentProcessId()));
+    MakeDirs(d);
+    return d;
+}
+static void RemoveTree(const std::wstring& d)
+{
+    std::wstring from = d + L'\0';
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE; op.pFrom = from.c_str(); op.fFlags = FOF_NO_UI;
+    SHFileOperationW(&op);
+}
+
+int main()
+{
+    std::wstring tmp = TempDir();
+    printf("launchertest\n");
+
+    // ---- integrity: a damaged and a missing file come back from pristine\; the
+    // running launcher is never rewritten; a file whose pristine copy is also bad is reported
+    {
+        std::wstring root = Join(tmp, L"install");
+        std::vector<std::wstring> files = { L"gthruster64-ingame.dll", L"gthruster64-launcher.exe", L"data\\extra.bin" };
+        for (auto& f : files) WriteAll(Join(root, f), "content of " + Narrow(f));
+        auto m = MakeManifest(root, files);
+        WriteAll(Join(root, L"manifest.txt"), ManifestText(m));
+        for (auto& f : files) CopyOver(Join(root, f), Join(Join(root, L"pristine"), f));
+        auto r0 = CheckAndRepair(root, L"gthruster64-launcher.exe");
+        Check(r0.ok == 3 && r0.repaired.empty() && r0.broken.empty(), "intact files pass the integrity check");
+        WriteAll(Join(root, L"gthruster64-ingame.dll"), "changed by Steam's verify");
+        DeleteFileW(Join(root, L"data\\extra.bin").c_str());
+        auto r1 = CheckAndRepair(root, L"gthruster64-launcher.exe");
+        Check(r1.repaired.size() == 2 && r1.broken.empty() && Sha256File(Join(root, L"gthruster64-ingame.dll")) == m[0].sha,
+              "a changed and a missing file are restored from pristine", std::to_string(r1.repaired.size()) + " repaired");
+        WriteAll(Join(root, L"gthruster64-launcher.exe"), "damaged launcher");
+        auto r2 = CheckAndRepair(root, L"gthruster64-launcher.exe");
+        Check(r2.broken.size() == 1 && r2.broken[0] == L"gthruster64-launcher.exe", "the running launcher is reported, not rewritten");
+        WriteAll(Join(root, L"gthruster64-ingame.dll"), "bad");
+        WriteAll(Join(Join(root, L"pristine"), L"gthruster64-ingame.dll"), "also bad");
+        auto r3 = CheckAndRepair(root, L"gthruster64-launcher.exe");
+        bool dllBroken = false;
+        for (auto& b : r3.broken) dllBroken |= b == L"gthruster64-ingame.dll";
+        Check(dllBroken, "a file with a bad pristine copy is reported as damaged");
+        auto bad = ReadManifest(Join(root, L"manifest.txt"));
+        WriteAll(Join(root, L"evil.txt"), "0000000000000000000000000000000000000000000000000000000000000000 1 ..\\outside.txt\n");
+        Check(ReadManifest(Join(root, L"evil.txt")).empty() && bad.size() == 3, "manifest paths cannot leave the install folder");
+    }
+
+    // ---- game build: a known build matches; a changed binary means safe mode; the hash cache
+    // follows size and write time
+    {
+        std::wstring game = Join(tmp, L"game");
+        for (auto& rel : GameBinaries()) WriteAll(Join(game, rel), "binary " + Narrow(rel));
+        BuildHashes h(Join(tmp, L"cache.txt"));
+        std::string tested = BuildBlock(game, "test-build", h);
+        WriteAll(Join(tmp, L"tested-builds.txt"), "# tested\n" + tested);
+        auto builds = ReadTestedBuilds(Join(tmp, L"tested-builds.txt"));
+        BuildHashes h2(Join(tmp, L"cache.txt"));
+        auto c1 = CheckGameBuild(game, builds, h2);
+        Check(c1.known && c1.build == "test-build", "the tested game build is recognised");
+        Sleep(20);
+        WriteAll(Join(game, L"bin\\win64\\engine.dll"), "engine after a GMod update");
+        BuildHashes h3(Join(tmp, L"cache.txt"));
+        auto c2 = CheckGameBuild(game, builds, h3);
+        Check(!c2.known && c2.changed.size() == 1 && c2.changed[0] == L"bin\\win64\\engine.dll",
+              "an updated game binary is found (safe mode)", c2.changed.empty() ? "" : Narrow(c2.changed[0]));
+        auto c3 = CheckGameBuild(game, {}, h3);
+        Check(!c3.known, "no tested builds listed: safe mode");
+    }
+
+    // ---- Steam launch option
+    {
+        std::wstring L = L"C:\\Games\\GarrysMod\\gthruster64\\gthruster64-launcher.exe";
+        std::wstring q = L"\"" + L + L"\" %command%";
+        Check(ComposeLaunchOption(L"", L) == q, "empty launch option becomes the launcher");
+        Check(ComposeLaunchOption(L"-dxlevel 95 +mat_queue_mode 2", L) == q + L" -dxlevel 95 +mat_queue_mode 2", "the user's options follow %command%");
+        Check(ComposeLaunchOption(L"PROTON_X=1 %command% -console", L) == L"PROTON_X=1 " + q + L" -console", "an existing %command% keeps its place");
+        Check(ComposeLaunchOption(q + L" -console", L) == q + L" -console", "setting it twice changes nothing");
+        Check(RemoveLaunchOption(q, L).empty(), "uninstall leaves an empty launch option");
+        Check(RemoveLaunchOption(q + L" -dxlevel 95", L) == L"-dxlevel 95", "uninstall gives back the user's options");
+        Check(RemoveLaunchOption(L"PROTON_X=1 " + q + L" -console", L) == L"PROTON_X=1 %command% -console", "uninstall keeps another wrapper's %command%");
+
+        std::string vdf =
+            "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n"
+            "\t\t\t\t\"apps\"\n\t\t\t\t{\n"
+            "\t\t\t\t\t\"220\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid\"\n\t\t\t\t\t}\n"
+            "\t\t\t\t\t\"4000\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LastPlayed\"\t\t\"1700000000\"\n\t\t\t\t\t\t\"cloud\"\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\t\"last_sync_state\"\t\t\"synchronized\"\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n"
+            "\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t\"friends\"\n\t{\n\t\t\"4000\"\n\t\t{\n\t\t\t\"name\"\t\t\"x\"\n\t\t}\n\t}\n}\n";
+        std::string got, text = vdf;
+        Check(VdfAppLaunchOptions(text, "4000", &got, nullptr) && got.empty(), "localconfig: Garry's Mod without a launch option");
+        std::string want = Narrow(q);
+        Check(VdfAppLaunchOptions(text, "4000", nullptr, &want), "localconfig: launch option added");
+        std::string back, other;
+        VdfAppLaunchOptions(text, "4000", &back, nullptr);
+        VdfAppLaunchOptions(text, "220", &other, nullptr);
+        Check(back == want && other == "-novid", "localconfig: read back with escapes; other games unchanged", back);
+        Check(text.find("\"name\"\t\t\"x\"") != std::string::npos && text.find("last_sync_state") != std::string::npos, "localconfig: the rest of the file is kept");
+        std::string empty;
+        VdfAppLaunchOptions(text, "4000", nullptr, &empty);
+        VdfAppLaunchOptions(text, "4000", &back, nullptr);
+        Check(back.empty(), "localconfig: launch option replaced");
+        std::string noApp = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        Check(VdfAppLaunchOptions(noApp, "4000", nullptr, &want) && VdfAppLaunchOptions(noApp, "4000", &back, nullptr) && back == want,
+              "localconfig: an app block is added when Garry's Mod has none");
+        std::string noApps = "\"UserLocalConfigStore\"\n{\n}\n";
+        Check(!VdfAppLaunchOptions(noApps, "4000", nullptr, &want), "localconfig without an apps block is left alone");
+    }
+
+    // ---- start command: %command% with the 32-bit gmod.exe becomes gmod_win64.exe when on
+    {
+        std::wstring game = Join(tmp, L"game");
+        WriteAll(Join(game, L"gmod.exe"), "32");
+        WriteAll(Join(game, L"gmod_win64.exe"), "64");
+        auto a = SplitArgs((L"launcher.exe \"" + Join(game, L"gmod.exe") + L"\" -steam +connect \"1.2.3.4:27015\"").c_str());
+        GameCommand c{ a[1], { a.begin() + 2, a.end() } };
+        Check(GameExecutable(c, true) == Join(game, L"gmod_win64.exe"), "gThruster64 on: the 64-bit game starts");
+        Check(GameExecutable(c, false) == Join(game, L"gmod.exe"), "gThruster64 off: Steam's command as given");
+        std::wstring cl = CommandLine(GameExecutable(c, true), c.args);
+        auto back = SplitArgs(cl.c_str());
+        Check(back.size() == 4 && back[3] == L"1.2.3.4:27015" && back[1] == L"-steam", "arguments pass through unchanged", Narrow(cl));
+        auto tricky = SplitArgs(CommandLine(L"C:\\a b\\x.exe", { L"say \"hi\"", L"C:\\dir with space\\" }).c_str());
+        Check(tricky.size() == 3 && tricky[1] == L"say \"hi\"" && tricky[2] == L"C:\\dir with space\\", "quotes and trailing backslashes survive");
+    }
+
+    // ---- updates: installed only when newer and the user said yes
+    {
+        Check(CompareVersions("v1.2.10", "1.2.9") > 0 && CompareVersions("1.0", "1.0.0") == 0 && CompareVersions("0.9", "1.0") < 0, "version order");
+        Check(!ShouldInstallUpdate("1.0.0", "1.1.0", UserAnswer::None), "no answer: no update");
+        Check(!ShouldInstallUpdate("1.0.0", "1.1.0", UserAnswer::No), "declined: no update");
+        Check(ShouldInstallUpdate("1.0.0", "1.1.0", UserAnswer::Yes), "accepted: update");
+        Check(!ShouldInstallUpdate("1.1.0", "1.1.0", UserAnswer::Yes) && !ShouldInstallUpdate("1.2.0", "1.1.0", UserAnswer::Yes), "same or older: no update");
+    }
+
+    // ---- options: the settings window rewrites switches and keeps everything else
+    {
+        std::wstring f = Join(tmp, L"opts.txt");
+        WriteAll(f, "# comment\nlua_vm=1\nrender_thread=0\nlevel=3x\nlua_vm=0\n");
+        auto o = ReadOptions(f);
+        Check(o.size() == 3 && !o[0].on, "the last line for a key counts");
+        o[0].on = true; o[1].on = true;
+        WriteOptions(f, o);
+        std::string t; ReadAll(f, t);
+        Check(t == "# comment\nlua_vm=1\nrender_thread=1\nlevel=3x\n", "switches rewritten, comments and values kept", t);
+    }
+
+    RemoveTree(tmp);
+    printf(g_fail ? "launchertest: FAIL (%d)\n" : "launchertest: PASS\n", g_fail);
+    return g_fail ? 1 : 0;
+}

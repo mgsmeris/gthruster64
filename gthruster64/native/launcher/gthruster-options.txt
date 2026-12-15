@@ -1,0 +1,12 @@
+lookup_cache=1
+large_block_allocator=1
+texture_lowres=1
+model_staging=1
+render_thread=1
+worker_pool=1
+threaded_bones=1
+diag_jit=1
+lua_vm=1
+d3d9_census=1
+render_d3d12=1
+render_d3d12_thread=1

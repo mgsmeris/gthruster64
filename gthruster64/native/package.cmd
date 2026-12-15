@@ -1,0 +1,31 @@
+@echo off
+rem Builds the release: ..\release\gthruster64\ (the files the installer copies) and
+rem ..\release\gthruster64-<version>.zip. Run build.cmd first. The tested game build recorded
+rem is this computer's Garry's Mod: record it only after the tests passed on it.
+rem   package.cmd <version>
+setlocal
+if "%~1"=="" (echo usage: package.cmd ^<version^> & exit /b 1)
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+cd /d "%~dp0"
+if not exist obj mkdir obj
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)
+if not exist obj\gthruster64-ingame.dll (echo run build.cmd first & exit /b 1)
+set OUT=..\release\gthruster64
+if exist ..\release rmdir /s /q ..\release
+mkdir %OUT% || exit /b 1
+copy /y obj\gthruster64-launcher.exe %OUT%\ >nul || exit /b 1
+copy /y obj\gthruster64-ingame.dll %OUT%\ >nul || exit /b 1
+copy /y launcher\uninstall.cmd %OUT%\ >nul || exit /b 1
+copy /y launcher\gthruster-options.txt %OUT%\ >nul || exit /b 1
+copy /y launcher\launcher.cfg %OUT%\ >nul || exit /b 1
+> %OUT%\version.txt echo %~1
+rem the game build this release was tested with
+%OUT%\gthruster64-launcher.exe --record-build %~1 || (echo could not hash the game binaries & exit /b 1)
+del %OUT%\gamehash-cache.txt 2>nul
+del %OUT%\launcher.log 2>nul
+rem manifest: the shipped files the launcher checks and repairs (options and launcher.cfg are the user's)
+powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); foreach($f in 'gthruster64-launcher.exe','gthruster64-ingame.dll','uninstall.cmd'){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
+pushd ..\release
+tar -a -cf gthruster64-%~1.zip gthruster64 || (popd & exit /b 1)
+popd
+echo packaged ..\release\gthruster64-%~1.zip

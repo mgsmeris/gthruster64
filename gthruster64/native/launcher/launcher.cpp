@@ -1,0 +1,633 @@
+// gThruster64 launcher (gthruster64-launcher.exe). Steam starts it through Garry's Mod's launch
+// option, "<launcher>" %command%, so a normal Play in Steam runs it. It:
+//   1. checks gThruster64's files against manifest.txt and repairs them from pristine\;
+//   2. compares the game binaries with the builds this release was tested on (an unknown build,
+//      e.g. after a GMod update, starts the module in safe mode: every feature off);
+//   3. shows its window for 3 seconds (Settings pauses the countdown) and, when a newer release
+//      is published, asks before installing it;
+//   4. starts the game with the module loaded before game code runs, and waits for it to exit
+//      so that Steam sees the game running.
+// Also: --install (from an unpacked release), --uninstall, --record-build <name> (development).
+#include "launcher_core.h"
+#include <commctrl.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <winhttp.h>
+#include <atomic>
+#include <thread>
+
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+using namespace gtl;
+
+static std::wstring g_root;          // the launcher's folder
+static FILE* g_log = nullptr;
+static const wchar_t* const kLauncher = L"gthruster64-launcher.exe";
+static const wchar_t* const kModule = L"gthruster64-ingame.dll";
+static const wchar_t* const kTitle = L"gThruster64";
+
+static void Log(const char* fmt, ...)
+{
+    if (!g_log) _wfopen_s(&g_log, Join(g_root, L"launcher.log").c_str(), L"a");
+    if (!g_log) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(g_log, "%04d-%02d-%02d %02d:%02d:%02d ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
+    fputc('\n', g_log); fflush(g_log);
+}
+
+static std::string Config(const char* key)
+{
+    std::string text;
+    if (!ReadAll(Join(g_root, L"launcher.cfg"), text)) return {};
+    std::string v;
+    size_t n = strlen(key);
+    for (auto& l : Lines(text)) if (!l.compare(0, n, key) && l.size() > n && l[n] == '=') v = l.substr(n + 1);
+    return v;
+}
+static std::string Version()
+{
+    std::string v;
+    ReadAll(Join(g_root, L"version.txt"), v);
+    auto l = Lines(v);
+    return l.empty() ? "0" : l[0];
+}
+
+static bool ProcessRunning(const wchar_t* name)
+{
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W e{ sizeof e };
+    bool found = false;
+    for (BOOL ok = Process32FirstW(s, &e); ok && !found; ok = Process32NextW(s, &e)) found = _wcsicmp(e.szExeFile, name) == 0;
+    CloseHandle(s);
+    return found;
+}
+
+static void ToClipboard(const std::wstring& s)
+{
+    if (!OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t)))
+    {
+        memcpy(GlobalLock(g), s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(g);
+        if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+    }
+    CloseClipboard();
+}
+
+// ---------------------------------------------------------------- Steam
+
+static std::wstring SteamDir()
+{
+    wchar_t buf[MAX_PATH] = {}; DWORD n = sizeof buf;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS)
+    {
+        std::wstring s = buf;
+        for (auto& c : s) if (c == L'/') c = L'\\';
+        return s;
+    }
+    return L"C:\\Program Files (x86)\\Steam";
+}
+
+// Garry's Mod's folder from Steam's library folders.
+static std::wstring FindGameDir()
+{
+    std::vector<std::wstring> roots{ SteamDir() };
+    std::string vdf;
+    if (ReadAll(Join(roots[0], L"steamapps\\libraryfolders.vdf"), vdf))
+        for (auto& t : VdfTokens(vdf))
+            if (t.kind == 0 && t.text.size() > 2 && t.text[1] == ':') roots.push_back(Widen(t.text));
+    for (auto& r : roots)
+    {
+        std::wstring d = Join(r, L"steamapps\\common\\GarrysMod");
+        if (Exists(Join(d, L"gmod_win64.exe"))) return d;
+    }
+    return {};
+}
+
+// Every Steam account's localconfig.vdf on this computer.
+static std::vector<std::wstring> LocalConfigs()
+{
+    std::vector<std::wstring> out;
+    std::wstring ud = Join(SteamDir(), L"userdata");
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW(Join(ud, L"*").c_str(), &f);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do
+    {
+        if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || f.cFileName[0] == L'.') continue;
+        std::wstring c = Join(ud, std::wstring(f.cFileName) + L"\\config\\localconfig.vdf");
+        if (Exists(c)) out.push_back(c);
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+    return out;
+}
+
+// Sets (or, with remove, takes out) the launcher in Garry's Mod's launch option for every
+// account. Steam must be closed: it rewrites localconfig.vdf when it exits. Each file is backed
+// up next to itself first. Returns the number of accounts changed.
+static int EditLaunchOptions(const std::wstring& launcher, bool remove)
+{
+    int changed = 0;
+    for (auto& file : LocalConfigs())
+    {
+        std::string text;
+        if (!ReadAll(file, text)) continue;
+        std::string cur;
+        std::string probe = text;
+        bool hasApp = VdfAppLaunchOptions(probe, "4000", &cur, nullptr);
+        std::wstring now = Widen(cur);
+        std::wstring want = remove ? RemoveLaunchOption(now, launcher) : ComposeLaunchOption(now, launcher);
+        if (want == now && hasApp) continue;
+        if (remove && !hasApp) continue;
+        std::string w = Narrow(want);
+        if (!VdfAppLaunchOptions(text, "4000", nullptr, &w)) { Log("launch option: no apps block in %s", Narrow(file).c_str()); continue; }
+        CopyFileW(file.c_str(), (file + L".gthruster64-backup").c_str(), FALSE);
+        if (WriteAll(file, text)) { changed++; Log("launch option %s in %s", remove ? "removed" : "set", Narrow(file).c_str()); }
+    }
+    return changed;
+}
+
+// ---------------------------------------------------------------- starting the game
+
+// Starts the game suspended, loads the module into it before any game code runs, then lets it
+// run (the start-up order lua_vm=1 needs). Returns the process, or null.
+static HANDLE StartGame(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& module, bool& loaded)
+{
+    loaded = false;
+    std::wstring cmd = CommandLine(exe, args);
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    DWORD flags = module.empty() ? 0 : CREATE_SUSPENDED;
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, DirOf(exe).c_str(), &si, &pi))
+    {
+        Log("CreateProcess %s failed (%lu)", Narrow(exe).c_str(), GetLastError());
+        return nullptr;
+    }
+    if (!module.empty())
+    {
+        size_t bytes = (module.size() + 1) * sizeof(wchar_t);
+        void* mem = VirtualAllocEx(pi.hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        auto loadLibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
+        if (mem && WriteProcessMemory(pi.hProcess, mem, module.c_str(), bytes, nullptr))
+            if (HANDLE t = CreateRemoteThread(pi.hProcess, nullptr, 0, loadLibrary, mem, 0, nullptr))
+            {
+                // in a process started suspended this thread also runs the loader's process
+                // initialisation (the exe's imports) before LoadLibraryW
+                WaitForSingleObject(t, 30000);
+                DWORD code = 0;
+                GetExitCodeThread(t, &code);
+                loaded = code != 0;
+                CloseHandle(t);
+            }
+        if (mem) VirtualFreeEx(pi.hProcess, mem, 0, MEM_RELEASE);
+        Log(loaded ? "module loaded before game start" : "module did not load; the game runs without it");
+        ResumeThread(pi.hThread);
+    }
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+// ---------------------------------------------------------------- updates
+
+static bool HttpGet(const std::wstring& url, std::string& body, const std::wstring& saveTo = L"")
+{
+    URL_COMPONENTS u{ sizeof u };
+    wchar_t host[256] = {}, path[2048] = {};
+    u.lpszHostName = host; u.dwHostNameLength = 256; u.lpszUrlPath = path; u.dwUrlPathLength = 2048;
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &u)) return false;
+    HINTERNET s = WinHttpOpen(L"gThruster64-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    if (!s) return false;
+    WinHttpSetTimeouts(s, 3000, 3000, 5000, saveTo.empty() ? 5000 : 60000);
+    bool ok = false;
+    HINTERNET c = WinHttpConnect(s, host, u.nPort, 0);
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, nullptr, nullptr, nullptr, u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
+    if (r && WinHttpSendRequest(r, L"Accept: application/vnd.github+json\r\n", DWORD(-1), nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr))
+    {
+        DWORD status = 0, sz = sizeof status;
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
+        if (status == 200)
+        {
+            body.clear();
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(r, &avail) && avail)
+            {
+                size_t at = body.size();
+                body.resize(at + avail);
+                DWORD got = 0;
+                if (!WinHttpReadData(r, body.data() + at, avail, &got)) break;
+                body.resize(at + got);
+            }
+            ok = true;
+            if (!saveTo.empty()) ok = WriteAll(saveTo, body);
+        }
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    return ok;
+}
+
+static std::string JsonString(const std::string& json, const std::string& key, size_t from = 0, size_t* at = nullptr)
+{
+    size_t k = json.find("\"" + key + "\"", from);
+    if (k == std::string::npos) return {};
+    size_t q = json.find('"', json.find(':', k) + 1);
+    if (q == std::string::npos) return {};
+    std::string v;
+    size_t i = q + 1;
+    for (; i < json.size() && json[i] != '"'; i++) { if (json[i] == '\\' && i + 1 < json.size()) i++; v += json[i]; }
+    if (at) *at = i;
+    return v;
+}
+
+struct Release { std::string version, zipUrl; };
+
+// The newest release on GitHub (launcher.cfg: update_repo=owner/name). Nothing is installed here.
+static Release LatestRelease()
+{
+    Release rel;
+    std::string repo = Config("update_repo");
+    if (repo.empty() || Config("update_check") == "0") return rel;
+    std::string body;
+    if (!HttpGet(L"https://api.github.com/repos/" + Widen(repo) + L"/releases/latest", body)) return rel;
+    rel.version = JsonString(body, "tag_name");
+    for (size_t at = 0;;)
+    {
+        std::string url = JsonString(body, "browser_download_url", at, &at);
+        if (url.empty()) break;
+        if (url.size() > 4 && !_stricmp(url.c_str() + url.size() - 4, ".zip")) { rel.zipUrl = url; break; }
+    }
+    if (rel.zipUrl.empty()) rel.version.clear();
+    return rel;
+}
+
+// Adds the options a release introduces to the user's file, keeping the user's choices.
+static void MergeOptions(const std::wstring& fromPackage, const std::wstring& user)
+{
+    if (!Exists(user)) { CopyOver(fromPackage, user); return; }
+    auto mine = ReadOptions(user);
+    bool added = false;
+    for (auto& o : ReadOptions(fromPackage))
+    {
+        bool have = false;
+        for (auto& m : mine) have |= m.key == o.key;
+        if (!have) { mine.push_back(o); added = true; }
+    }
+    if (added) WriteOptions(user, mine);
+}
+
+// Copies a verified release folder into `target`: shipped files, their pristine copies, the
+// manifest and metadata. The user's options and launcher.cfg are kept (new options added).
+static bool InstallFiles(const std::wstring& package, const std::wstring& target, std::wstring& why)
+{
+    auto files = ReadManifest(Join(package, L"manifest.txt"));
+    if (files.empty()) { why = L"the release has no manifest.txt"; return false; }
+    for (auto& e : files)
+        if (Sha256File(Join(package, e.path)) != e.sha) { why = L"the release's " + e.path + L" does not match its manifest"; return false; }
+    std::wstring self(MAX_PATH, L'\0');
+    self.resize(GetModuleFileNameW(nullptr, self.data(), MAX_PATH));
+    for (auto& e : files)
+    {
+        std::wstring to = Join(target, e.path);
+        if (!_wcsicmp(to.c_str(), self.c_str()))
+        {
+            // the running launcher: renamed aside (allowed while it runs), replaced, deleted next start
+            DeleteFileW((to + L".old").c_str());
+            MoveFileExW(to.c_str(), (to + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (!CopyOver(Join(package, e.path), to) || !CopyOver(Join(package, e.path), Join(Join(target, L"pristine"), e.path)))
+        { why = L"could not write " + to; return false; }
+    }
+    for (const wchar_t* f : { L"manifest.txt", L"tested-builds.txt", L"version.txt" })
+        if (Exists(Join(package, f)) && !CopyOver(Join(package, f), Join(target, f))) { why = std::wstring(L"could not write ") + f; return false; }
+    if (Exists(Join(package, L"launcher.cfg")) && !Exists(Join(target, L"launcher.cfg"))) CopyOver(Join(package, L"launcher.cfg"), Join(target, L"launcher.cfg"));
+    if (Exists(Join(package, L"gthruster-options.txt"))) MergeOptions(Join(package, L"gthruster-options.txt"), Join(target, L"gthruster-options.txt"));
+    return true;
+}
+
+// Downloads and installs a release the user agreed to. The release zip is unpacked with
+// Windows' own tar.exe and checked against its manifest before anything is replaced.
+static bool ApplyUpdate(const Release& rel, std::wstring& why)
+{
+    std::wstring dir = Join(g_root, L"update"), zip = Join(dir, L"release.zip"), out = Join(dir, L"release");
+    MakeDirs(out);
+    std::string body;
+    if (!HttpGet(Widen(rel.zipUrl), body, zip)) { why = L"download failed"; return false; }
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring tar = Join(sys, L"tar.exe");
+    std::wstring cmd = QuoteArg(tar) + L" -xf " + QuoteArg(zip) + L" -C " + QuoteArg(out);
+    STARTUPINFOW si{ sizeof si }; PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(tar.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) { why = L"tar.exe not started"; return false; }
+    WaitForSingleObject(pi.hProcess, 120000);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (code != 0) { why = L"the release zip could not be unpacked"; return false; }
+    std::wstring package = Exists(Join(out, L"manifest.txt")) ? out : Join(out, L"gthruster64");
+    return InstallFiles(package, g_root, why);
+}
+
+// ---------------------------------------------------------------- window
+
+enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdOption = 200 };
+static const UINT WmRelease = WM_APP + 1;
+
+struct Ui
+{
+    HWND wnd = nullptr, text = nullptr, status = nullptr, start = nullptr, settings = nullptr, without = nullptr, install = nullptr, later = nullptr;
+    HWND save = nullptr, cancel = nullptr;
+    std::vector<HWND> checks;
+    std::vector<Option> options;
+    HFONT font = nullptr;
+    DWORD deadline = 0;              // tick count when the game starts; 0 while paused
+    bool settingsOpen = false, asking = false;
+    int result = 0;                  // 1 start with gThruster64, 2 start without, 3 install update
+    Release release;
+    std::wstring statusText;
+};
+static Ui g_ui;
+
+static HWND Control(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, g_ui.wnd, HMENU(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, WPARAM(g_ui.font), TRUE);
+    return c;
+}
+
+static void Layout()
+{
+    Ui& u = g_ui;
+    bool s = u.settingsOpen, a = u.asking;
+    for (HWND h : u.checks) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
+    ShowWindow(u.save, s ? SW_SHOW : SW_HIDE); ShowWindow(u.cancel, s ? SW_SHOW : SW_HIDE);
+    ShowWindow(u.start, s || a ? SW_HIDE : SW_SHOW); ShowWindow(u.settings, s || a ? SW_HIDE : SW_SHOW); ShowWindow(u.without, s || a ? SW_HIDE : SW_SHOW);
+    ShowWindow(u.install, a && !s ? SW_SHOW : SW_HIDE); ShowWindow(u.later, a && !s ? SW_SHOW : SW_HIDE);
+    int rows = s ? int(u.checks.size()) : 0;
+    RECT r{ 0, 0, 460, 150 + (rows + 1) / 2 * 24 };
+    AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, 0);
+    SetWindowPos(u.wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+    int y = 112 + (rows + 1) / 2 * 24;
+    for (HWND h : { u.start, u.install, u.save }) SetWindowPos(h, nullptr, 16, y, 130, 28, SWP_NOZORDER);
+    for (HWND h : { u.settings, u.later, u.cancel }) SetWindowPos(h, nullptr, 156, y, 130, 28, SWP_NOZORDER);
+    SetWindowPos(u.without, nullptr, 296, y, 148, 28, SWP_NOZORDER);
+}
+
+static void Restart() { g_ui.deadline = GetTickCount() + 3000; }
+
+static void Tick()
+{
+    Ui& u = g_ui;
+    wchar_t t[200];
+    if (u.settingsOpen) swprintf_s(t, L"Settings (the countdown waits). Saved settings apply to this start.");
+    else if (u.asking) swprintf_s(t, L"gThruster64 %hs is available (you have %hs). Install it now?", u.release.version.c_str(), Version().c_str());
+    else
+    {
+        int left = int(u.deadline - GetTickCount());
+        if (left <= 0) { u.result = 1; DestroyWindow(u.wnd); return; }
+        swprintf_s(t, L"Starting Garry's Mod in %d s", (left + 999) / 1000);
+    }
+    SetWindowTextW(u.text, t);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    Ui& u = g_ui;
+    switch (m)
+    {
+    case WM_TIMER: Tick(); return 0;
+    case WmRelease:
+        if (!u.release.version.empty()) { u.asking = true; u.deadline = 0; Layout(); Tick(); }   // always ask; nothing installs on its own
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(w))
+        {
+        case IdStart: u.result = 1; DestroyWindow(h); return 0;
+        case IdWithout: u.result = 2; DestroyWindow(h); return 0;
+        case IdSettings: u.settingsOpen = true; u.deadline = 0; Layout(); Tick(); return 0;
+        case IdSave:
+            for (size_t i = 0; i < u.checks.size(); i++) u.options[i].on = SendMessageW(u.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
+            WriteOptions(Join(g_root, L"gthruster-options.txt"), u.options);
+            Log("settings saved");
+            [[fallthrough]];
+        case IdCancel:
+            for (size_t i = 0; i < u.checks.size(); i++) SendMessageW(u.checks[i], BM_SETCHECK, u.options[i].on ? BST_CHECKED : BST_UNCHECKED, 0);
+            u.settingsOpen = false; Restart(); Layout(); Tick(); return 0;
+        case IdInstall: u.result = 3; DestroyWindow(h); return 0;
+        case IdLater: u.asking = false; Log("update %s declined", u.release.version.c_str()); Restart(); Layout(); Tick(); return 0;
+        }
+        break;
+    case WM_CLOSE: u.result = 2; DestroyWindow(h); return 0;     // closing the window still starts the game, without us
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// The 3-second window. Returns 1 start with gThruster64, 2 start without, 3 install the update.
+static int ShowLauncher(const std::wstring& statusLine)
+{
+    Ui& u = g_ui;
+    NONCLIENTMETRICSW nm{ sizeof nm };
+    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
+    u.font = CreateFontIndirectW(&nm.lfMessageFont);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"gThruster64Launcher";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = HBRUSH(COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    RegisterClassW(&wc);
+    u.wnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, kTitle, WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 480, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    Control(L"STATIC", (L"gThruster64 " + Widen(Version())).c_str(), 0, 16, 12, 428, 20, 0);
+    u.text = Control(L"STATIC", L"", 0, 16, 40, 428, 20, 0);
+    u.status = Control(L"STATIC", statusLine.c_str(), 0, 16, 64, 428, 40, 0);
+    u.start = Control(L"BUTTON", L"Start now", BS_DEFPUSHBUTTON, 0, 0, 10, 10, IdStart);
+    u.settings = Control(L"BUTTON", L"Settings", 0, 0, 0, 10, 10, IdSettings);
+    u.without = Control(L"BUTTON", L"Start without gThruster64", 0, 0, 0, 10, 10, IdWithout);
+    u.install = Control(L"BUTTON", L"Install update", BS_DEFPUSHBUTTON, 0, 0, 10, 10, IdInstall);
+    u.later = Control(L"BUTTON", L"Not now", 0, 0, 0, 10, 10, IdLater);
+    u.save = Control(L"BUTTON", L"Save", BS_DEFPUSHBUTTON, 0, 0, 10, 10, IdSave);
+    u.cancel = Control(L"BUTTON", L"Cancel", 0, 0, 0, 10, 10, IdCancel);
+    u.options = ReadOptions(Join(g_root, L"gthruster-options.txt"));
+    for (size_t i = 0; i < u.options.size(); i++)
+    {
+        HWND c = Control(L"BUTTON", Widen(u.options[i].key).c_str(), BS_AUTOCHECKBOX, 16 + int(i % 2) * 214, 108 + int(i / 2) * 24, 210, 22, IdOption + int(i));
+        SendMessageW(c, BM_SETCHECK, u.options[i].on ? BST_CHECKED : BST_UNCHECKED, 0);
+        u.checks.push_back(c);
+    }
+    Layout();
+    RECT r; GetWindowRect(u.wnd, &r);
+    SetWindowPos(u.wnd, nullptr, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)) / 2, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)) / 3, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    Restart();
+    Tick();
+    ShowWindow(u.wnd, SW_SHOW);
+    SetForegroundWindow(u.wnd);
+    SetTimer(u.wnd, 1, 100, nullptr);
+    // the update check runs while the window counts down
+    HWND wnd = u.wnd;
+    std::thread([wnd] { Release rel = LatestRelease(); if (!rel.version.empty() && CompareVersions(rel.version, Version()) > 0) { g_ui.release = rel; PostMessageW(wnd, WmRelease, 0, 0); } }).detach();
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+        if (!IsDialogMessageW(u.wnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    DeleteObject(u.font);
+    return u.result;
+}
+
+// ---------------------------------------------------------------- modes
+
+static int Install()
+{
+    std::wstring game = FindGameDir();
+    if (game.empty()) { MessageBoxW(nullptr, L"Garry's Mod was not found in the Steam library folders.", kTitle, MB_ICONERROR); return 2; }
+    std::wstring target = Join(game, L"gthruster64");
+    std::wstring why;
+    if (!InstallFiles(g_root, target, why)) { MessageBoxW(nullptr, (L"Install failed: " + why).c_str(), kTitle, MB_ICONERROR); return 2; }
+    std::wstring launcher = Join(target, kLauncher);
+    std::wstring line = L"\"" + launcher + L"\" %command%";
+    std::wstring msg = L"gThruster64 is installed in\n" + target + L"\n\nSteam starts it through Garry's Mod's launch option:\n" + line +
+        L"\n\nSet this launch option now? (Your own launch options are kept.)";
+    if (MessageBoxW(nullptr, msg.c_str(), kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
+    {
+        if (ProcessRunning(L"steam.exe"))
+        {
+            ToClipboard(line);
+            MessageBoxW(nullptr, (L"Steam is running, and it would overwrite the change when it exits.\n\nClose Steam and run the installer again, or paste the launch option (now on the clipboard) into Garry's Mod > Properties > Launch Options:\n\n" + line).c_str(), kTitle, MB_ICONINFORMATION);
+        }
+        else
+        {
+            int n = EditLaunchOptions(launcher, false);
+            MessageBoxW(nullptr, n ? L"Done: start Garry's Mod from Steam as usual." : L"No Steam account settings were found to change. Paste the launch option yourself (it is on the clipboard).", kTitle, MB_ICONINFORMATION);
+            if (!n) ToClipboard(line);
+        }
+    }
+    else
+    {
+        ToClipboard(line);
+        MessageBoxW(nullptr, (L"The launch option is on the clipboard. Paste it into Garry's Mod > Properties > Launch Options:\n\n" + line).c_str(), kTitle, MB_ICONINFORMATION);
+    }
+    Log("installed %s into %s", Version().c_str(), Narrow(target).c_str());
+    return 0;
+}
+
+static int Uninstall()
+{
+    if (MessageBoxW(nullptr, (L"Remove gThruster64 from\n" + g_root + L"\nand from Garry's Mod's launch option?").c_str(), kTitle, MB_YESNO | MB_ICONQUESTION) != IDYES) return 1;
+    std::wstring launcher = Join(g_root, kLauncher);
+    if (ProcessRunning(L"steam.exe"))
+    {
+        MessageBoxW(nullptr, L"Close Steam first: it would put the launch option back when it exits.", kTitle, MB_ICONINFORMATION);
+        return 1;
+    }
+    EditLaunchOptions(launcher, true);
+    if (g_log) { fclose(g_log); g_log = nullptr; }
+    // the folder goes once this process has exited
+    wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring cmdExe = Join(sys, L"cmd.exe");
+    std::wstring cmd = QuoteArg(cmdExe) + L" /c ping -n 3 127.0.0.1 >nul & rmdir /s /q " + QuoteArg(g_root);
+    STARTUPINFOW si{ sizeof si }; PROCESS_INFORMATION pi{};
+    if (CreateProcessW(cmdExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, sys, &si, &pi))
+    { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    MessageBoxW(nullptr, L"gThruster64 is removed. Garry's Mod starts as before.", kTitle, MB_ICONINFORMATION);
+    return 0;
+}
+
+static int Launch(const std::vector<std::wstring>& argv)
+{
+    // what Steam's %command% gave us; started by hand, the game next to our folder
+    GameCommand game;
+    if (argv.size() > 1) { game.exe = argv[1]; game.args.assign(argv.begin() + 2, argv.end()); }
+    else game.exe = Join(DirOf(g_root), L"gmod_win64.exe");
+    DeleteFileW((Join(g_root, kLauncher) + L".old").c_str());
+    Log("start: %s", Narrow(CommandLine(game.exe, game.args)).c_str());
+
+    IntegrityResult integrity = CheckAndRepair(g_root, kLauncher);
+    for (auto& f : integrity.repaired) Log("repaired %s", Narrow(f).c_str());
+    for (auto& f : integrity.broken) Log("damaged and not repairable: %s", Narrow(f).c_str());
+
+    BuildHashes hashes(Join(g_root, L"gamehash-cache.txt"));
+    BuildCheck build = CheckGameBuild(DirOf(GameExecutable(game, true)), ReadTestedBuilds(Join(g_root, L"tested-builds.txt")), hashes);
+    bool safe = !build.known;
+    if (safe) for (auto& f : build.changed) Log("game binary not tested with this release: %s", Narrow(f).c_str());
+
+    std::wstring status;
+    if (!integrity.broken.empty()) status = L"Some gThruster64 files are damaged: reinstall it. ";
+    else if (!integrity.repaired.empty()) status = std::to_wstring(integrity.repaired.size()) + L" file(s) were restored. ";
+    status += safe ? L"Garry's Mod was updated since this release was tested: safe mode (features off)."
+                   : L"Game build " + Widen(build.build) + L": tested.";
+    bool moduleOk = Exists(Join(g_root, kModule));
+    for (auto& f : integrity.broken) moduleOk &= _wcsicmp(f.c_str(), kModule) != 0;
+    if (!moduleOk) status = L"The module is missing or damaged: Garry's Mod starts without gThruster64. Reinstall it.";
+
+    int choice = Config("show_window") == "0" ? 1 : ShowLauncher(status);
+    if (choice == 3)
+    {
+        std::wstring why;
+        if (ShouldInstallUpdate(Version(), g_ui.release.version, UserAnswer::Yes) && ApplyUpdate(g_ui.release, why))
+        {
+            Log("updated to %s", g_ui.release.version.c_str());
+            // the new launcher continues with the same command
+            std::wstring self = Join(g_root, kLauncher);
+            std::wstring cmd = CommandLine(self, std::vector<std::wstring>(argv.begin() + 1, argv.end()));
+            STARTUPINFOW si{ sizeof si }; PROCESS_INFORMATION pi{};
+            if (CreateProcessW(self.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, g_root.c_str(), &si, &pi))
+            {
+                CloseHandle(pi.hThread);
+                WaitForSingleObject(pi.hProcess, INFINITE);     // Steam keeps tracking this process
+                CloseHandle(pi.hProcess);
+                return 0;
+            }
+            why = L"the new launcher did not start";
+        }
+        Log("update failed: %s", Narrow(why).c_str());
+        MessageBoxW(nullptr, (L"The update was not installed: " + why + L"\nGarry's Mod starts with the current version.").c_str(), kTitle, MB_ICONWARNING);
+        choice = 1;
+    }
+    bool enabled = choice == 1 && moduleOk;
+    if (enabled && safe) SetEnvironmentVariableW(L"GTHRUSTER64_SAFE_MODE", L"1");
+    std::wstring exe = GameExecutable(game, enabled);
+    bool loaded = false;
+    HANDLE p = StartGame(exe, game.args, enabled ? Join(g_root, kModule) : L"", loaded);
+    if (!p) { MessageBoxW(nullptr, (L"Garry's Mod could not be started:\n" + exe).c_str(), kTitle, MB_ICONERROR); return 2; }
+    Log("game started%s%s", enabled ? " with gThruster64" : " without gThruster64", enabled && safe ? " (safe mode)" : "");
+    WaitForSingleObject(p, INFINITE);
+    DWORD code = 0; GetExitCodeProcess(p, &code);
+    CloseHandle(p);
+    Log("game exited (%lu)", code);
+    return int(code);
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
+{
+    std::wstring self(MAX_PATH, L'\0');
+    self.resize(GetModuleFileNameW(nullptr, self.data(), MAX_PATH));
+    g_root = DirOf(self);
+    auto argv = SplitArgs(GetCommandLineW());
+    int r;
+    // double-clicked in an unpacked release (not inside Garry's Mod's folder): install
+    bool inGame = Exists(Join(DirOf(g_root), L"gmod_win64.exe"));
+    if ((argv.size() > 1 && argv[1] == L"--install") || (argv.size() == 1 && !inGame)) r = Install();
+    else if (argv.size() > 2 && argv[1] == L"--install-to")
+    {
+        // files only, into <game folder>\gthruster64 (tests and manual installs; no launch option)
+        std::wstring why;
+        r = InstallFiles(g_root, Join(argv[2], L"gthruster64"), why) ? 0 : 2;
+        if (r) Log("install-to failed: %s", Narrow(why).c_str());
+    }
+    else if (argv.size() > 1 && argv[1] == L"--uninstall") r = Uninstall();
+    else if (argv.size() > 2 && argv[1] == L"--record-build")
+    {
+        // development: add this computer's game binaries as a tested build
+        std::wstring game = argv.size() > 3 ? argv[3] : FindGameDir();
+        BuildHashes hashes(Join(g_root, L"gamehash-cache.txt"));
+        std::string block = BuildBlock(game, Narrow(argv[2]), hashes), text;
+        ReadAll(Join(g_root, L"tested-builds.txt"), text);
+        r = WriteAll(Join(g_root, L"tested-builds.txt"), text + block) ? 0 : 2;
+    }
+    else r = Launch(argv);
+    if (g_log) fclose(g_log);
+    return r;
+}

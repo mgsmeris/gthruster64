@@ -1858,8 +1858,22 @@ static lua_State* ClientState(void*& ifaceOut)
 // ---- Options ------------------------------------------------------------------------------
 // gthruster-options.txt next to the module, "key=1" per line. Everything is off without it.
 // key=<v> is in gthruster-options.txt (the last line for the key counts).
+// Safe mode: the launcher found game binaries we have not tested (a GMod update) and started
+// the game with GTHRUSTER64_SAFE_MODE=1. Every feature is then off; the module only loads and logs.
+static bool SafeMode()
+{
+    static int safe = -1;
+    if (safe < 0)
+    {
+        wchar_t v[8] = {};
+        safe = GetEnvironmentVariableW(L"GTHRUSTER64_SAFE_MODE", v, 8) && v[0] == L'1' ? 1 : 0;
+    }
+    return safe == 1;
+}
+
 static bool OptionIs(const char* key, char v)
 {
+    if (SafeMode()) return false;
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster-options.txt", g_dir);
     FILE* f = nullptr;
@@ -1875,6 +1889,7 @@ static bool OptionIs(const char* key, char v)
 
 static bool OptionOn(const char* key)
 {
+    if (SafeMode()) return false;
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster-options.txt", g_dir);
     FILE* f = nullptr;
@@ -2187,6 +2202,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
         GetModuleFileNameW(h, g_dir, MAX_PATH);
         if (auto slash = wcsrchr(g_dir, L'\\')) slash[1] = 0;
         TraceLoggingRegister(g_tl);
+        if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
         if (OptionOn("lua_vm"))
         {
             char why[200];
