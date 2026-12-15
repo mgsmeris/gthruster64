@@ -252,7 +252,7 @@ typedef struct GCtrace {
   uint16_t nsnap;	/* Number of snapshots. */
   IRRef nins;		/* Next IR instruction. Biased with REF_BIAS. */
 #if LJ_GC64
-  uint32_t unused_gc64;
+  uint32_t gmod_mres;	/* gthruster64: MULTRES a stitched trace needs, 0 any. */
 #endif
   GCRef gclist;
   IRIns *ir;		/* IR instructions/constants. Biased with REF_BIAS. */
@@ -516,6 +516,9 @@ typedef struct jit_State {
   GCproto *prev_pt;	/* Previous prototype. */
   BCLine prev_line;	/* Previous line. */
   int prof_mode;	/* Profiling mode: 0, 'f', 'l'. */
+#endif
+#if LUAJIT_GMOD
+  uint32_t gmod_mres;	/* gthruster64: MULTRES while starting a stitched trace. */
 #endif
 } jit_State;
 

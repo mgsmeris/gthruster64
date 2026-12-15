@@ -32,12 +32,23 @@ struct NvAbort
     int val;                        // new penalty; 0 = blacklisted
 };
 
+// Recorder events counted for the JIT report (diag_jit), since the last read.
+struct NvJitCounts
+{
+    uint32_t traces, aborts;        // compiled, aborted
+    uint32_t stitches, stitchesMm;  // traces ended to stitch around a C call; of these, C metamethods
+    uint32_t cstops[4];             // C calls that ended a trace: multres next, metamethod/C, special, base-frame tail call
+};
+
 // GC phases reported to the timer, in the order the atomic phase runs them.
 enum { NvAtomic, NvRemark, NvRoots, NvGrayAgain, NvSeparate, NvMmudata, NvClearWeak, NvStrResize, NvPhases };
 
 extern "C" void NewVmGcTimer(void (*fn)(lua_State* L, int phase, uint64_t ticks));
 extern "C" void NewVmJitAbort(void (*fn)(const NvAbort* a));
 extern "C" void NewVmUdMove(bool on);
+extern "C" void NewVmJitCov(bool on);          // jit_coverage (lj_gmod.h, gmod_jitcov); before any Lua state
+extern "C" void NewVmJitEvents(bool on);       // count recorder events for NewVmJitCounts
+extern "C" void NewVmJitCounts(NvJitCounts* c);   // and reset them
 extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak);   // weak: walk the weak-table list too
 extern "C" void NewVmJitState(lua_State* L, NvJit* s);
 extern "C" void NewVmUdataWalk(lua_State* L, void (*fn)(void* ctx, const void* mt), void* ctx);

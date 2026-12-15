@@ -539,7 +539,13 @@ void LJ_FASTCALL lj_dispatch_stitch(jit_State *J, const BCIns *pc)
     setcframe_pc(cf, pc);
     /* Before dispatch, have to bias PC by 1. */
     L->top = L->base + cur_topslot(curr_proto(L), pc+1, cframe_multres_n(cf));
+#if LUAJIT_GMOD
+    J->gmod_mres = cframe_multres(cf);  /* gthruster64: see rec_setup_root. */
+#endif
     lj_trace_stitch(J, pc-1);  /* Point to the CALL instruction. */
+#if LUAJIT_GMOD
+    J->gmod_mres = 0;
+#endif
     setcframe_pc(cf, oldpc);
     ERRNO_RESTORE
   }

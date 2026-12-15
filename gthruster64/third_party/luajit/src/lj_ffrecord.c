@@ -29,6 +29,7 @@
 #include "lj_vm.h"
 #include "lj_strscan.h"
 #include "lj_strfmt.h"
+#include "lj_gmod.h"
 #include "lj_serialize.h"
 
 /* Some local macros to save typing. Undef'd at the end. */
@@ -158,6 +159,120 @@ static void recff_stitch(jit_State *J)
   }
 }
 
+#if LUAJIT_GMOD
+/* gthruster64: trace stitching around a C function called as a metamethod,
+** e.g. GMod's Vector __index, __add, __mul and __newindex. LuaJIT stitches
+** only C functions called from a Lua CALL; a metamethod's C function ends
+** the trace instead, and the rest of the loop runs in the interpreter.
+**
+** The metamethod already runs in a continuation frame, [cont|PC] [func|delta]
+** (lj_meta.c, mmcall). For lj_cont_ra and lj_cont_nop, that frame is moved up
+** one slot, the previous trace is put below it, and the continuation becomes
+** lj_cont_stitchra/lj_cont_stitchnop (vm_x64.dasc). When the C function
+** returns, those do exactly what cont_ra/cont_nop do (store the first result,
+** or nil, in RA of the instruction that called the metamethod; or nothing),
+** then link to the next trace like lj_cont_stitch, or start it at the
+** instruction after the one that called the metamethod.
+*/
+static int recff_mm_stitchable(jit_State *J)
+{
+#if LJ_FR2 && LJ_TARGET_X64
+  TValue *frame = J->L->base-1;
+  ASMFunction cont;
+  const BCIns *pc;
+  GCfunc *fn;
+  GCproto *pt;
+  if (!frame_iscont(frame)) return 0;
+  switch (J->fn->c.ffid) {
+  case FF_error: case FF_debug_sethook: case FF_jit_flush: return 0;
+  default: break;
+  }
+  cont = frame_contf(frame);
+  if (cont != lj_cont_ra && cont != lj_cont_nop) return 0;
+  fn = frame_func(frame_prevd(frame));
+  if (!isluafunc(fn)) return 0;  /* Metamethod of a Lua function's bytecode. */
+  pt = funcproto(fn);
+  pc = frame_contpc(frame);
+  if (pc <= proto_bc(pt) || pc >= proto_bc(pt) + pt->sizebc) return 0;
+  switch (bc_op(pc[-1])) {
+  case BC_TGETV: case BC_TGETS: case BC_TGETB: case BC_GGET:
+  case BC_ADDVN: case BC_SUBVN: case BC_MULVN: case BC_DIVVN: case BC_MODVN:
+  case BC_ADDNV: case BC_SUBNV: case BC_MULNV: case BC_DIVNV: case BC_MODNV:
+  case BC_ADDVV: case BC_SUBVV: case BC_MULVV: case BC_DIVVV: case BC_MODVV:
+  case BC_POW: case BC_UNM: case BC_LEN:
+    if (cont != lj_cont_ra) return 0;
+    break;
+  case BC_TSETV: case BC_TSETS: case BC_TSETB: case BC_GSET:
+    if (cont != lj_cont_nop) return 0;
+    break;
+  default:
+    return 0;
+  }
+  switch (bc_op(*pc)) {  /* Never follows these, but don't start a trace there. */
+  case BC_CALLM: case BC_CALLMT: case BC_RETM: case BC_TSETM: return 0;
+  default: break;
+  }
+  if (J->baseslot + J->maxslot + 1 >= LJ_MAX_JSLOTS) return 0;
+  return 1;
+#else
+  UNUSED(J);
+  return 0;
+#endif
+}
+
+#if LJ_FR2 && LJ_TARGET_X64
+static void recff_stitch_mm(jit_State *J)
+{
+  lua_State *L = J->L;
+  TValue *base = L->base;
+  TValue *frame = base-1;
+  ASMFunction cont = frame_contf(frame) == lj_cont_ra ? lj_cont_stitchra :
+							lj_cont_stitchnop;
+  const BCIns *pc = frame_contpc(frame);
+  BCReg nslot = J->maxslot + 4;  /* cont, PC, func, frame link, args. */
+  TValue savecont, savelink;
+  int errcode;
+
+  /* Move [cont|PC] [func|delta] args up one IR slot, the trace below. */
+  memmove(&J->base[-3], &J->base[-4], sizeof(TRef)*nslot);
+  J->base[-3] = lj_ir_k64(J, IR_KNUM, u64ptr(contptr(cont)));
+  J->base[-2] = lj_ir_k64(J, IR_KNUM, u64ptr(pc)) | TREF_CONT;
+  J->ktrace = tref_ref((J->base[-4] = lj_ir_ktrace(J)));
+  J->base += 1;
+  J->baseslot += 1;
+
+  /* Ditto for the Lua stack. The frame link grows by the moved slot. */
+  copyTV(L, &savecont, base-4);
+  copyTV(L, &savelink, base-1);
+  memmove(&base[-3], &base[-4], sizeof(TValue)*nslot);
+  setnilV(base-4);  /* Incorrect, but rec_check_slots() won't run anymore. */
+  setcont(base-3, cont);
+  setframe_ftsz(base, frame_ftsz(base) + (int64_t)sizeof(TValue));
+  L->base += 1;
+  L->top += 1;
+
+  errcode = lj_vm_cpcall(L, NULL, J, rec_stop_stitch_cp);
+
+  /* Undo Lua stack changes. */
+  memmove(&base[-4], &base[-3], sizeof(TValue)*nslot);
+  copyTV(L, base-4, &savecont);
+  copyTV(L, base-1, &savelink);
+  L->base -= 1;
+  L->top -= 1;
+
+  if (errcode) {
+    if (errcode == LUA_ERRRUN)
+      copyTV(L, L->top-1, L->top);
+    else
+      setintV(L->top-1, (int32_t)LJ_TRERR_RECERR);
+    lj_err_throw(L, errcode);  /* Propagate errors. */
+  }
+}
+#else
+#define recff_stitch_mm(J)	UNUSED(J)
+#endif
+#endif
+
 /* Fallback handler for fast functions that are not recorded (yet). */
 static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
 {
@@ -169,19 +284,45 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
       BCOp op = bc_op(*frame_pc(J->L->base-1));
       /* Stitched trace cannot start with *M op with variable # of args. */
       if (!(op == BC_CALLM || op == BC_CALLMT ||
-	    op == BC_RETM || op == BC_TSETM)) {
+	    op == BC_RETM || op == BC_TSETM)
+#if LUAJIT_GMOD && LJ_GC64 && LJ_TARGET_X64
+	  /* gthruster64: it can, for one count of results (rec_setup_root). */
+	  || (gmod_jitcov & GMOD_JC_MRES)
+#endif
+	  ) {
 	switch (J->fn->c.ffid) {
 	case FF_error:
 	case FF_debug_sethook:
 	case FF_jit_flush:
+#if LUAJIT_GMOD
+	  GMOD_JIT_EVENT(J, GMOD_JE_CSTOP, GMOD_CSTOP_SPECIAL, 0);
+#endif
 	  break;  /* Don't stitch across special builtins. */
 	default:
+#if LUAJIT_GMOD
+	  GMOD_JIT_EVENT(J, GMOD_JE_STITCH, 0, 0);
+#endif
 	  recff_stitch(J);  /* Use trace stitching. */
 	  rd->nres = -1;
 	  return;
 	}
       }
+#if LUAJIT_GMOD
+      else GMOD_JIT_EVENT(J, GMOD_JE_CSTOP, GMOD_CSTOP_MULTRES, (int)op);
+#endif
     }
+#if LUAJIT_GMOD
+    else if (J->framedepth == 0) {
+      GMOD_JIT_EVENT(J, GMOD_JE_CSTOP, GMOD_CSTOP_DEPTH0, 0);
+    } else if ((gmod_jitcov & GMOD_JC_MMSTITCH) && recff_mm_stitchable(J)) {
+      GMOD_JIT_EVENT(J, GMOD_JE_STITCH, 0, 1);
+      recff_stitch_mm(J);  /* gthruster64: stitch after the metamethod. */
+      rd->nres = -1;
+      return;
+    } else {
+      GMOD_JIT_EVENT(J, GMOD_JE_CSTOP, GMOD_CSTOP_NOTLUA, 0);
+    }
+#endif
     /* Otherwise stop trace and return to interpreter. */
     lj_record_stop(J, LJ_TRLINK_RETURN, 0);
     rd->nres = -1;

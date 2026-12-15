@@ -47,6 +47,22 @@ static void OnAbort(const GmodJitAbort* a)
 extern "C" void NewVmGcTimer(void (*fn)(lua_State*, int, uint64_t)) { gmod_set_gctimer(fn); }
 extern "C" void NewVmJitAbort(void (*fn)(const NvAbort*)) { g_onAbort = fn; gmod_set_jitabort(fn ? OnAbort : nullptr); }
 extern "C" void NewVmUdMove(bool on) { gmod_set_udmove(on); }
+extern "C" void NewVmJitCov(bool on) { gmod_set_jitcov(on ? GMOD_JC_ALL : 0); }
+
+static NvJitCounts g_jc;   // game thread (the recorder runs there)
+static_assert(GMOD_CSTOP__MAX <= 4, "C stop reasons");
+static void OnJitEvent(const GmodJitEvent* e)
+{
+    switch (e->kind)
+    {
+    case GMOD_JE_TRACE: g_jc.traces++; break;
+    case GMOD_JE_ABORT: g_jc.aborts++; break;
+    case GMOD_JE_STITCH: g_jc.stitches++; if (e->aux) g_jc.stitchesMm++; break;
+    case GMOD_JE_CSTOP: if (e->reason >= 0 && e->reason < GMOD_CSTOP__MAX) g_jc.cstops[e->reason]++; break;
+    }
+}
+extern "C" void NewVmJitEvents(bool on) { gmod_set_jitevent(on ? OnJitEvent : nullptr); }
+extern "C" void NewVmJitCounts(NvJitCounts* c) { *c = g_jc; g_jc = {}; }
 
 extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak)
 {

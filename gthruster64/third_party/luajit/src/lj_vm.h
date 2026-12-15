@@ -112,6 +112,9 @@ LJ_ASMF void lj_cont_condt(void);  /* Branch if result is true. */
 LJ_ASMF void lj_cont_condf(void);  /* Branch if result is false. */
 LJ_ASMF void lj_cont_hook(void);  /* Continue from hook yield. */
 LJ_ASMF void lj_cont_stitch(void);  /* Trace stitching. */
+/* gthruster64: trace stitching after a C metamethod (lj_ffrecord.c). */
+LJ_ASMF void lj_cont_stitchra(void);
+LJ_ASMF void lj_cont_stitchnop(void);
 
 /* Start of the ASM code. */
 LJ_ASMF char lj_vm_asm_begin[];

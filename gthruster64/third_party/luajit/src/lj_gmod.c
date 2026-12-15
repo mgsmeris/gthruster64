@@ -214,6 +214,20 @@ LUA_API void gmod_set_jitabort(void (*fn)(const GmodJitAbort *a))
   gmod_jitabort = fn;
 }
 
+GmodJitEventFn volatile gmod_jitevent;
+
+LUA_API void gmod_set_jitevent(void (*fn)(const GmodJitEvent *e))
+{
+  gmod_jitevent = fn;
+}
+
+int gmod_jitcov = GMOD_JC_ALL;
+
+LUA_API void gmod_set_jitcov(int mask)
+{
+  gmod_jitcov = mask & GMOD_JC_ALL;
+}
+
 LUA_API void gmod_jitstate(lua_State *L, GmodJitState *s)
 {
   memset(s, 0, sizeof(*s));

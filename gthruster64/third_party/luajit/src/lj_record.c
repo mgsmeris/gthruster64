@@ -35,6 +35,7 @@
 #include "lj_dispatch.h"
 #include "lj_vm.h"
 #include "lj_prng.h"
+#include "lj_gmod.h"
 
 /* Some local macros to save typing. Undef'd at the end. */
 #define IR(ref)			(&J->cur.ir[(ref)])
@@ -2074,6 +2075,34 @@ static void rec_varg(jit_State *J, BCReg dst, ptrdiff_t nresults)
       J->base[dst-2-LJ_FR2] = tr;
       J->maxslot = dst-1-LJ_FR2;
       J->bcskip = 2;  /* Skip CALLM + select. */
+#if LUAJIT_GMOD
+    } else if ((gmod_jitcov & GMOD_JC_VARG) && nvararg <= GMOD_VARG_MAX) {
+      /* gthruster64: all varargs passed on, as in hook.Call's v( ... ), with
+      ** the trace starting in the vararg function. Specialise on the number
+      ** of varargs seen while recording: the guard compares the whole frame
+      ** link, so the trace runs only with exactly that many. Any other count
+      ** leaves through the guard's exit, before the VARG has done anything.
+      ** The *M instruction that takes them reads the count from L->top while
+      ** recording, which is that same number. Only for a few varargs, as
+      ** hook.Call passes: each other count needs its own side trace.
+      */
+      ptrdiff_t i;
+      if (nvararg < 0) nvararg = 0;
+      if (J->baseslot + dst + (BCReg)nvararg >= LJ_MAX_JSLOTS)
+	lj_trace_err(J, LJ_TRERR_STACKOV);
+      emitir(IRTGI(IR_EQ), fr,
+	     lj_ir_kint(J, (int32_t)frame_ftsz(J->L->base-1)));
+      if (nvararg > 0) {
+	TRef vbase = emitir(IRT(IR_SUB, IRT_IGC), REF_BASE, fr);
+	vbase = emitir(IRT(IR_ADD, IRT_PGC), vbase,
+		       lj_ir_kintpgc(J, frofs-8*(1+LJ_FR2)));
+	for (i = 0; i < nvararg; i++) {
+	  IRType t = itype2irt(&J->L->base[i-1-LJ_FR2-nvararg]);
+	  J->base[dst+i] = lj_record_vload(J, vbase, (MSize)i, t);
+	}
+      }
+      J->maxslot = dst + (BCReg)nvararg;
+#endif
     } else {
     nyivarg:
       setintV(&J->errinfo, BC_VARG);
@@ -2846,8 +2875,37 @@ static const BCIns *rec_setup_root(jit_State *J)
   case BC_CALL:
   case BC_ITERC:
     /* No bytecode range check for stitched traces. */
+#if LUAJIT_GMOD && LJ_GC64
+    switch (bc_op(pc[1])) {
+    case BC_CALLM: case BC_CALLMT: case BC_RETM: case BC_TSETM:
+      /* gthruster64: stitched before an instruction that takes the C
+      ** function's variable number of results (lj_ffrecord.c, recff_nyi).
+      ** The trace is recorded for the count seen now and only entered
+      ** with that count: cont_stitch (vm_x64.dasc) compares MULTRES with
+      ** gmod_mres and else leaves it to the interpreter. The snapshots
+      ** cover the results, so exits at the *M instruction restore them.
+      */
+      if (!J->gmod_mres) lj_trace_err(J, LJ_TRERR_NYIBC);
+      J->cur.gmod_mres = J->gmod_mres;
+      J->maxslot = (BCReg)(J->L->top - J->L->base);
+      break;
+    default:
+      break;
+    }
+#endif
     pc++;
     break;
+#if LUAJIT_GMOD
+  /* gthruster64: stitched after a C metamethod (lj_ffrecord.c). */
+  case BC_TGETV: case BC_TGETS: case BC_TGETB: case BC_GGET:
+  case BC_TSETV: case BC_TSETS: case BC_TSETB: case BC_GSET:
+  case BC_ADDVN: case BC_SUBVN: case BC_MULVN: case BC_DIVVN: case BC_MODVN:
+  case BC_ADDNV: case BC_SUBNV: case BC_MULNV: case BC_DIVNV: case BC_MODNV:
+  case BC_ADDVV: case BC_SUBVV: case BC_MULVV: case BC_DIVVV: case BC_MODVV:
+  case BC_POW: case BC_UNM: case BC_LEN:
+    pc++;
+    break;
+#endif
   default:
     lj_assertJ(0, "bad root trace start bytecode %d", bc_op(ins));
     break;

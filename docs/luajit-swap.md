@@ -246,3 +246,74 @@ The `lua_State` was not the main thread: the dispatch-table register put the mai
 - the names and types of everything in `_G`, `string`, `table`, `math`, `os`, `debug`, `coroutine`, `bit` and `package`.
 
 Only `table.insert` differed. Now 124 of 124 cases are equal.
+
+## JIT coverage: what still ends traces in GMod-style code (15 Dec 2026)
+**Measuring it.** The VM reports every recorder event to a hook (`gmod_set_jitevent`, `lj_gmodapi.h`): each compiled trace with its link type, each abort with its reason (root and side traces), each C function call that was stitched, and each C call that ended a trace without stitching, with the reason and the place. `native/jitcov.exe` (`build-jitcov.cmd`) uses it. It builds a small GMod-like world in C:
+- 448 entities, 48 of them players;
+- GMod-style userdata (`{void* data; uint8 type}`) with C methods;
+- `Vector` with a C `__index`, `__newindex` and C arithmetic, as in the game;
+- `net`, `surface`, `sql` and `util.TraceLine` as C functions.
+
+On top of it runs GMod's own Lua layer, in the shapes the game ships: the `Entity`/`Player` `__index` functions (`entity.lua`, `player.lua`), `IsValid` (`util.lua`), `hook.Call`/`hook.Run` (`hook.lua`, with `isstring` as a C function), and `timer`, `Color` and `draw.SimpleText`. Twelve workloads run for 600 frames each:
+- think hooks, HUD paint, entity scan, entity fields, pairs over data, net send;
+- `hook.Run` with varargs, vector math, timers, traces, sql and strings, NW writes.
+
+Each runs three ways: interpreter (`jit.off`), the VM before these changes, and with them. The result values and a hash of every C call (name and arguments, in order) must be the same in all three. Three edge workloads check the changes themselves:
+- varargs: 0 to 66 values, `nil` holes, `select`;
+- C metamethods returning 0, 1 or 2 values, throwing inside `pcall`, or calling back into Lua;
+- C results of 0 to 3 values feeding `f(c())`, `{c()}` and `return x, c()`, with a `jit.flush()` while running.
+
+**Found (12 workloads, before the changes).**
+- 37 aborts:
+  - 17 LINNER: the `pairs` loops of `hook.Call` and `table.Count`, reached as inner loops;
+  - 11 LLEAVE;
+  - 9 NYIBC: 4 are the `v( ... )` VARG in `hook.Call`, 5 are FNEW (`timer.Simple(0, function() … end)`).
+- 43 C calls stitched, as LuaJIT 2.1 does for a C function called from a Lua `CALL`.
+- 16 C calls that ended a trace, and the rest of the loop then ran in the interpreter:
+  - 8 C metamethods (`Vector.__index` for `pos.x`, `__add`, `__mul`): LuaJIT stitches only Lua calls;
+  - 5 C results used as a variable number of values (`net.WriteString(ply:Nick())`, `table.insert(t, e:EntIndex())`, `f(c())`): a stitched trace cannot start at a `CALLM`;
+  - 3 tail calls in a trace's base frame (`IsValid`'s `return isvalid(object)`).
+
+**Changes** (vendored VM, all under `LUAJIT_GMOD`, marked `gthruster64:`, switch `jit_coverage`, mask `gmod_set_jitcov`):
+1. **Varargs in a trace's base frame** (`lj_record.c`, `rec_varg`). `v( ... )`, `{...}` and `return ...` with the trace starting in the vararg function were NYI. The trace now specialises on the vararg count seen while recording. The guard compares the whole frame link, the same check LuaJIT already uses for fixed counts. Any other count leaves through the guard before the VARG does anything. Up to 8 varargs; above that it is NYI as before.
+2. **Stitching around C metamethods** (`lj_ffrecord.c`, `recff_stitch_mm`; `vm_x64.dasc`, `cont_stitchra`/`cont_stitchnop`).
+   - Covered: a C function called as a metamethod with LuaJIT's `cont_ra` or `cont_nop` continuation, from table get/set, global get/set, arithmetic, unary minus and length bytecode.
+   - Its continuation frame moves up one slot, and the previous trace goes below it.
+   - When the C function returns, the new continuation does exactly what `cont_ra`/`cont_nop` does: the first result (nil if none) goes to RA of the instruction that called the metamethod, or nothing is stored. It then links to the next trace, or starts it, the same way `cont_stitch` does.
+   - Not covered: comparisons and concatenation (other continuations), which still end the trace.
+3. **Stitching before a `*M` instruction** (`lj_ffrecord.c`, `lj_record.c`, `lj_dispatch.c`, `vm_x64.dasc`).
+   - The stitched trace is recorded for the number of results the C function returned at the time and stores it (`GCtrace.gmod_mres`, the unused GC64 padding).
+   - `cont_stitch` enters it only when `MULTRES` matches; otherwise the interpreter continues.
+   - Its first snapshot covers the results, so an exit at the `*M` instruction restores them.
+
+**Equivalence.** All 15 workloads give the same results and C-call hashes in the interpreter, the old VM and the new VM, with each change alone (mask 1, 2, 4) and all together. `vmdiff.exe` (124 cases, 21 interface cases, step 5, early install) and `selftest.exe` pass.
+
+**After (12 workloads).**
+- 15 aborts: 9 LINNER (the `hook.Call` loop as an inner loop), 5 FNEW, 1 LLEAVE.
+- 113 stitches.
+- One C call still ends a trace: the base-frame tail call.
+
+**Timing.** This thread's CPU cycles, best of 9 runs, modes interleaved; the machine had other load. Unchanged workloads vary by about ±3%.
+
+| Workload | interpreter | JIT before | JIT with the changes |
+|---|---|---|---|
+| hook.Run varargs | 114.9 | 121.6 | 101.0 (-17%) |
+| HUD paint | 79.5 | 73.3 | 64.7 (-12%) |
+| entity scan | 178.3 | 134.3 | 126.3 (-6%) |
+| vector math | 552.8 | 531.5 | 504.7 (-5%) |
+| sql and strings | 185.4 | 168.6 | 160.0 (-5%) |
+| NW writes | 59.5 | 53.3 | 51.1 (-4%) |
+| net send | 290.4 | 283.8 | 286.5 (+1%, noise) |
+| all 12 | 2020.4 | 1761.8 | 1687.3 (-4.2%) |
+
+The values are millions of cycles. The JIT's gain over the interpreter goes from 12.8% to 16.5%. The rest of the time is the C functions themselves: GMod's bindings, `lua_*` API calls and userdata allocation, which no trace removes. Stitching pays off where there is Lua work between C calls, and costs about as much as the interpreter where the C calls are back to back.
+
+**Known edge.** The varargs edge workload sometimes (about 1 run in 16) spawns about 100 side traces and runs slower than the interpreter. It calls a `select(i, ...)` loop with very different vararg counts (0 to 66), and the trace order is random (LuaJIT's PRNG). Stock LuaJIT shows the same tree for varargs passed on inside a trace; the change only makes the vararg function itself compilable. `hook.Call` passes a few, mostly fixed, counts. Off with `jit_coverage=0`.
+
+**Not done.**
+- `isstring`/`isnumber`/… as fast functions: they are `client.dll`/`server.dll` code. Replacing them would mean checking game code per build, and they stitch now.
+- FNEW (closures): NYI in LuaJIT 2.1.
+- The base-frame tail call: the C function would replace the trace's base frame.
+- JIT parameters unchanged: no workload hit maxtrace, maxmcode or a flush with the module's limits (20000 traces, 64 MB). The `diag_jit` report now has one more line per 30 s: traces compiled and aborted, C calls stitched (and how many as metamethods), and C calls that ended a trace, by reason. It is the in-game measurement for tuning.
+
+**Found on the way.** LuaJIT 2.1 seeds its string hash per state, so the `pairs()` order over string keys changes from one game start to the next. In GMod's beta3 it is fixed. Lua does not define that order, but the test sums `net.*` calls order-free because of it.
