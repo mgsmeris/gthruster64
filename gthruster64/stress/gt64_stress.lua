@@ -324,7 +324,7 @@ if SERVER then
     local function StartLuaLoad()
         luaOn = true
         -- scripted entities, thinking and networking their state
-        for i = 1, 150 do
+        for i = 1, 80 do
             local e = ents.Create("gt64s_item")
             if IsValid(e) then
                 e:SetPos(Spot(i * 5 + 2) + Vector(rng(-50, 50), rng(-50, 50), 40))
@@ -336,7 +336,7 @@ if SERVER then
         -- many small hooks and timers doing table and vector work
         local data = {}
         for i = 1, 64 do data[i] = { pos = Vector(i, i * 2, i * 3), ang = Angle(i, 0, 0), name = "item" .. i, value = i } end
-        for h = 1, 150 do
+        for h = 1, 60 do
             hook.Add("Think", "gt64s_think_" .. h, Work("think hooks (server)", function()
                 local acc = Vector(0, 0, 0)
                 for i = 1, #data, 4 do
@@ -348,7 +348,7 @@ if SERVER then
                 if h % 10 == 0 then data[h % 64 + 1].name = string.format("item_%d_%.2f", h, acc.x) end
             end))
         end
-        for t = 1, 300 do
+        for t = 1, 120 do
             timer.Create("gt64s_timer_" .. t, 0.1, 0, Work("timers (server)", function()
                 local s = 0
                 for i = 1, 20 do s = s + math.sin(i * t) end
@@ -358,7 +358,7 @@ if SERVER then
 
         -- entity scans, traces and a net message every tick
         hook.Add("Tick", "gt64s_scan", Work("entity scan and traces (server)", function()
-            if not center then return end
+            if not center or engine.TickCount() % 3 ~= 0 then return end
             local n, list = 0, {}
             for _, e in ipairs(ents.FindInSphere(center, 2500)) do
                 if IsValid(e) then
@@ -367,8 +367,8 @@ if SERVER then
                 end
             end
             table.sort(list, function(x, y) return x[2] < y[2] end)
-            for i = 1, 120 do
-                local a = i * 0.0523
+            for i = 1, 40 do
+                local a = i * 0.157
                 util.TraceLine({ start = center + Vector(0, 0, 64), endpos = center + Vector(math.cos(a) * 2000, math.sin(a) * 2000, -200), mask = MASK_SHOT })
             end
             net.Start("gt64s_load")
@@ -377,12 +377,14 @@ if SERVER then
             net.Broadcast()
         end))
         hook.Add("Tick", "gt64s_hulls", Work("trace hulls (server)", function()
-            for i = 1, 40 do
+            if engine.TickCount() % 2 ~= 0 then return end
+            for i = 1, 15 do
                 local p = Spot(i * 3)
                 util.TraceHull({ start = p + Vector(0, 0, 80), endpos = p + Vector(0, 0, 4), mins = Vector(-16, -16, 0), maxs = Vector(16, 16, 72), mask = MASK_PLAYERSOLID })
             end
         end))
         hook.Add("Tick", "gt64s_npcs", Work("NPC queries (server)", function()
+            if engine.TickCount() % 2 ~= 0 then return end
             for _, e in ipairs(ents.GetAll()) do
                 if IsValid(e) and e:IsNPC() then
                     local en = e:GetEnemy()
@@ -395,6 +397,7 @@ if SERVER then
             end
         end))
         hook.Add("Tick", "gt64s_phys", Work("physics reads (server)", function()
+            if engine.TickCount() % 4 ~= 0 then return end
             for _, e in ipairs(ents.FindByClass("prop_physics")) do
                 local ph = e:GetPhysicsObject()
                 if IsValid(ph) then
@@ -406,8 +409,8 @@ if SERVER then
         hook.Add("Tick", "gt64s_nw", Work("NW var writes (server)", function()
             local tc = engine.TickCount()
             if #items == 0 then return end
-            for i = 1, 30 do
-                local e = items[(tc * 30 + i) % #items + 1]
+            for i = 1, 10 do
+                local e = items[(tc * 10 + i) % #items + 1]
                 if IsValid(e) then
                     e:SetNWVector("gt64s_p", e:GetPos())
                     if i % 10 == 0 then e:SetNWString("gt64s_name", "Item " .. e:EntIndex() .. " #" .. tc % 100) end
@@ -415,11 +418,11 @@ if SERVER then
             end
         end))
         hook.Add("Tick", "gt64s_churn", Work("timer churn (server)", function()
-            for i = 1, 20 do timer.Simple(0, function() data[i].value = data[i].value * 0.99 end) end
+            for i = 1, 5 do timer.Simple(0, function() data[i].value = data[i].value * 0.99 end) end
         end))
         for k = 1, 60 do hook.Add("GT64SEvent", "gt64s_sl" .. k, function(a, b) if a == -1 then return b end end) end
         hook.Add("Tick", "gt64s_hookrun", Work("hook.Run fan-out (server)", function()
-            for i = 1, 4 do hook.Run("GT64SEvent", i, center) end
+            for i = 1, 2 do hook.Run("GT64SEvent", i, center) end
         end))
         timer.Create("gt64s_nettable", 0.2, 0, Work("net tables (server)", function()
             local t = {}
@@ -448,8 +451,8 @@ if SERVER then
     local explosionsOn = false
     local function StartChaos()
         explosionsOn = true
-        SpawnProps(120)
-        SpawnNPCs(16)
+        SpawnProps(60)
+        SpawnNPCs(8)
         timer.Create("gt64s_boom", 0.6, 0, function()
             local p = Spot(math.floor(rng(1, #spots + 1)))
             local ex = ents.Create("env_explosion")
@@ -612,7 +615,7 @@ local function StartClientLua()
     local rr = Rng(4242)
 
     -- clientside models moved every frame
-    for i = 1, 120 do
+    for i = 1, 60 do
         local m = ClientsideModel(i % 2 == 0 and "models/props_junk/watermelon01.mdl" or "models/props_c17/oildrum001.mdl")
         if IsValid(m) then models[#models + 1] = m end
     end
@@ -664,8 +667,8 @@ local function StartClientLua()
 
     -- lens flares: pixel visibility on world lights, then screen-space flare chains on the HUD
     local flarePts, flareVis, flareScreen = {}, {}, {}
-    for i = 1, 48 do
-        local a = i / 48 * math.pi * 2
+    for i = 1, 24 do
+        local a = i / 24 * math.pi * 2
         flarePts[i] = center + Vector(math.cos(a) * 1600, math.sin(a) * 1600, 250 + (i % 5) * 60)
         flareVis[i] = util.GetPixelVisibleHandle()
     end
@@ -695,7 +698,7 @@ local function StartClientLua()
 
     -- window rain: refraction quads drawn over the screen
     local drops = {}
-    for i = 1, 60 do drops[i] = { x = rr(), y = rr(), s = 8 + (i % 7) * 4, v = 0.05 + (i % 5) * 0.02 } end
+    for i = 1, 30 do drops[i] = { x = rr(), y = rr(), s = 8 + (i % 7) * 4, v = 0.05 + (i % 5) * 0.02 } end
     hook.Add("RenderScreenspaceEffects", "gt64s_w_rain", Work("window rain", function()
         render.UpdateRefractTexture()
         render.SetMaterial(warp)
@@ -713,7 +716,7 @@ local function StartClientLua()
         local eye = EyePos()
         util.TraceLine({ start = eye, endpos = eye + Vector(0, 0, 4000), mask = MASK_SOLID_BRUSHONLY })
         emitter:SetPos(eye)
-        for i = 1, 20 do
+        for i = 1, 10 do
             local pt = emitter:Add(smoke, eye + Vector(rr(-1500, 1500), rr(-1500, 1500), rr(200, 600)))
             if pt then
                 pt:SetVelocity(Vector(0, 0, -900))
@@ -734,8 +737,8 @@ local function StartClientLua()
         if sky then return end
         render.SetMaterial(smokeMat)
         local t = CurTime()
-        for i = 1, 40 do
-            local a = i * 0.157 + t * 0.01
+        for i = 1, 16 do
+            local a = i * 0.39 + t * 0.01
             render.DrawQuadEasy(center + Vector(math.cos(a) * 3000, math.sin(a) * 3000, flyHeight + 400), Vector(0, 0, -1), 900, 900, Color(255, 255, 255, 40), i * 9)
         end
     end))
@@ -756,11 +759,11 @@ local function StartClientLua()
         local now = CurTime()
         if now - parsedAt > 0.1 then
             parsedAt = now
-            for i = 1, 12 do parsed[i] = markup.Parse("<font=ChatFont><color=255,200,120>" .. chat[i].name .. "</color>: " .. chat[i].text .. "</font>", 520) end
+            for i = 1, 8 do parsed[i] = markup.Parse("<font=ChatFont><color=255,200,120>" .. chat[i].name .. "</color>: " .. chat[i].text .. "</font>", 520) end
         end
-        for i = 1, 12 do parsed[i]:Draw(x, y + (i - 1) * 18, TEXT_ALIGN_LEFT, TEXT_ALIGN_TOP) end
-        y = y + 230
-        for i = 13, 40 do
+        for i = 1, 8 do parsed[i]:Draw(x, y + (i - 1) * 18, TEXT_ALIGN_LEFT, TEXT_ALIGN_TOP) end
+        y = y + 160
+        for i = 9, 24 do
             local line = chat[i]
             local pre = line.name .. ": "
             local pw = surface.GetTextSize(pre)
@@ -798,7 +801,7 @@ local function StartClientLua()
 
     -- first-person legs: player models with manipulated bones, set up and drawn from Lua
     local legs = {}
-    for i = 1, 6 do
+    for i = 1, 3 do
         local m = ClientsideModel("models/player/kleiner.mdl")
         if IsValid(m) then m:SetNoDraw(true); legs[#legs + 1] = m end
     end
@@ -880,7 +883,7 @@ local function StartClientLua()
         local eye = EyePos()
         local n = 0
         for _, e in ipairs(ents.GetAll()) do
-            if n >= 80 then break end
+            if n >= 40 then break end
             if IsValid(e) and (e:IsNPC() or e:IsVehicle()) and e:GetPos():DistToSqr(eye) < 9000000 then
                 n = n + 1
                 local ang = (eye - e:GetPos()):Angle()
@@ -896,10 +899,10 @@ local function StartClientLua()
     -- hook fan-out, client timers, sql, entity scans with NW reads, JSON and strings
     for k = 1, 60 do hook.Add("GT64SEvent", "gt64s_cl" .. k, function(a, b) if a == -1 then return b end end) end
     hook.Add("Think", "gt64s_w_hookrun", Work("hook.Run fan-out", function()
-        for i = 1, 4 do hook.Run("GT64SEvent", i, LocalPlayer(), "x") end
+        for i = 1, 2 do hook.Run("GT64SEvent", i, LocalPlayer(), "x") end
     end))
     local tdata = {}
-    for t = 1, 100 do
+    for t = 1, 50 do
         tdata[t] = Vector(t, 0, 0)
         timer.Create("gt64s_cl_t" .. t, 0.05, 0, Work("timers", function()
             local v = tdata[t]
