@@ -60,6 +60,7 @@ public:
         std::lock_guard<std::mutex> g(lock);
         auto it = nameIds.find(file);
         if (it != nameIds.end()) return it->second;
+        if (names.capacity() < 4096) names.reserve(4096);     // does not move: NameOf reads without the lock (render thread, warm-up)
         int id = int(names.size());
         names.emplace_back(file);
         nameIds.emplace(names.back(), id);

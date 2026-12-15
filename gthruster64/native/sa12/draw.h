@@ -55,6 +55,36 @@ struct DrawState
     Targets* rt = nullptr;
 };
 
+// What a pipeline is made from, in plain bytes (hashed and stored as such, so it is zeroed before
+// it is filled): the pass's state, the dynamic combos and their options, the vertex format,
+// topology, cull mode and target formats.
+struct PipelineUse
+{
+    Snapshot s;                     // as drawn: the snapshot with the overrides, without the stencil and alpha refs
+    int32_t vsIndex, psIndex;       // dynamic combos (shaders)
+    uint32_t clipMask, shadowMask;
+    uint64_t format;                // the mesh's vertex format
+    uint32_t rtf[4], dsf;           // DXGI_FORMAT
+    uint8_t staticLit, topology, cullCW, targets;
+    ff::Variant ff;                 // fixed function only
+};
+static_assert(std::is_trivially_copyable_v<PipelineUse>, "PipelineUse is copied as bytes");
+
+// A fixed-function shader pair (ff.h).
+struct FfPair { std::unique_ptr<Compiled> vs, ps; };
+
+// Where pipelines come from when the warm-up is on (warmup.h); without one the draw makes them.
+struct PipelineSource
+{
+    enum Answer { Ready, Pending, MakeIt };
+    std::atomic<uint32_t> epoch{ 1 };      // bumps when the map changes: each pipeline's next draw reports its use
+    virtual ~PipelineSource() = default;
+    // The pipeline of this key, waiting at most maxWaitMs for a worker to make it.
+    virtual Answer Find(uint64_t key, const PipelineUse& use, double maxWaitMs, ComPtr<ID3D12PipelineState>& out) = 0;
+    virtual void Used(const PipelineUse& use) = 0;
+    virtual std::shared_ptr<FfPair> FixedFunction(uint64_t key, const Snapshot& s, const ff::Variant& v) = 0;
+};
+
 class Renderer
 {
 public:
@@ -80,7 +110,14 @@ public:
     std::vector<ShaderSlot> shaderCache = std::vector<ShaderSlot>(8192);
     struct Layout { D3D12_INPUT_ELEMENT_DESC il[32]; int nil = 0; uint32_t uintIn = 0, sintIn = 0; uint64_t hash = 0; };
     std::unordered_map<uint64_t, std::unique_ptr<Layout>> layouts;
-    std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos;
+    struct Pso { ComPtr<ID3D12PipelineState> p; uint32_t epoch = 0; };
+    std::unordered_map<uint64_t, Pso> psos;
+    PipelineSource* source = nullptr;            // shaderapi_warmup (warmup.h)
+    static constexpr double PipelineBudgetMs = 2.0;   // a frame's wait for pipelines workers are making
+    static constexpr double PipelineAskMs = 3.0;      // with the asking itself (hundreds missing at once): the rest is asked for next frame
+    bool pipelineWaitUnlimited = false;          // offline tests: every draw is made
+    double pipelineWaitedMs = 0, pipelineWaitWorstMs = 0;     // this frame; the worst frame
+    uint64_t pipelineWaits = 0, pipelinesReady = 0;   // draws skipped while a worker makes the pipeline; pipelines taken from the source
     // what the list has bound (valid while generation matches the list's)
     uint64_t generation = ~0ull;
     uint64_t targetKey = ~0ull;
@@ -233,6 +270,8 @@ public:
         Mesh::s_frameFence = frame->Pending();
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
+        pipelineWaitWorstMs = (std::max)(pipelineWaitWorstMs, pipelineWaitedMs);
+        pipelineWaitedMs = 0;
     }
     // The upload memory starts over within the frame (after a mid-frame submit).
     void UploadsRestart() { upload.Begin(frame->slot); retire.Collect(frame->Completed()); uploadEpoch++; }
@@ -319,19 +358,24 @@ public:
     }
 
     // Fixed-function shader pairs (ff.h), by snapshot and draw variant.
-    struct FfPair { std::unique_ptr<Compiled> vs, ps; };
-    std::unordered_map<uint64_t, FfPair> ffShaders;
-    const FfPair& FixedFunction(const Snapshot& s, uint64_t snapHash, const ff::Variant& v, ShaderManager& shaders)
+    std::unordered_map<uint64_t, std::shared_ptr<FfPair>> ffShaders;
+    static uint64_t FixedFunctionKey(uint64_t snapHash, const ff::Variant& v) { return Mix(snapHash, HashBytes(&v, sizeof v)); }
+    static void MakeFixedFunction(FfPair& p, const Snapshot& s, const ff::Variant& v, ShaderManager& shaders)
     {
-        uint64_t key = Mix(snapHash, HashBytes(&v, sizeof v));
-        auto it = ffShaders.find(key);
-        if (it != ffShaders.end()) return it->second;
-        FfPair& p = ffShaders[key];
         sm3::Info vi, pi;
         std::string vh = ff::VertexHlsl(s, v, vi), ph = ff::PixelHlsl(s, v, pi);
         p.vs = shaders.CompileHlsl(vh, false, "fixed-function vs", vi);
         p.ps = shaders.CompileHlsl(ph, true, "fixed-function ps", pi);
-        return p;
+    }
+    const FfPair& FixedFunction(const Snapshot& s, uint64_t snapHash, const ff::Variant& v, ShaderManager& shaders)
+    {
+        uint64_t key = FixedFunctionKey(snapHash, v);
+        auto it = ffShaders.find(key);
+        if (it != ffShaders.end()) return *it->second;
+        std::shared_ptr<FfPair> p;
+        if (source) p = source->FixedFunction(key, s, v);
+        else { p = std::make_shared<FfPair>(); MakeFixedFunction(*p, s, v, shaders); }
+        return *(ffShaders[key] = std::move(p));
     }
 
     // The input layout of a vertex shader over a vertex format: each input from its element, or zeros.
@@ -340,6 +384,10 @@ public:
         uint64_t key = Mix(Mix(vs->id, fmt), staticLit ? 1 : 2);
         auto it = layouts.find(key);
         if (it != layouts.end()) return it->second.get();
+        return (layouts[key] = BuildLayout(vs, fmt, staticLit)).get();
+    }
+    static std::unique_ptr<Layout> BuildLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
+    {
         auto L = std::make_unique<Layout>();
         Element el[32];
         int ne = VertexSpec(fmt, staticLit, el);
@@ -372,7 +420,18 @@ public:
             h = Mix(h, (uint64_t(d.InputSlot) << 56) ^ (uint64_t(d.Format) << 40) ^ (uint64_t(d.AlignedByteOffset) << 16) ^ (uint64_t(in.usage) << 8) ^ d.SemanticIndex);
         }
         L->hash = h;
-        return (layouts[key] = std::move(L)).get();
+        return L;
+    }
+    // The pixel shader options of a snapshot: its alpha test, done in the shader (D3DCMPFUNC, 0: none).
+    static uint32_t AlphaFunc(const Snapshot& s) { return s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS ? uint32_t(s.alphaFunc) + 1 : 0; }
+    // The cache key of a pipeline (rtf: four formats, unused ones unknown).
+    static uint64_t PipelineKey(uint64_t snapHash, const Compiled* vs, const Compiled* ps, uint64_t layout, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt,
+                                bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
+    {
+        uint64_t key = Mix(Mix(Mix(snapHash, vs->id), Mix(ps ? ps->id : 0x5A5A5A5Aull, layout)),
+                           (uint64_t(tt) << 40) ^ (uint64_t(cullCW) << 32) ^ (uint64_t(rtf[0]) << 16) ^ uint64_t(dsf));
+        if (nrt > 1) key = Mix(key, uint64_t(rtf[1]) | uint64_t(rtf[2]) << 16 | uint64_t(rtf[3]) << 32 | uint64_t(nrt) << 48);
+        return key;
     }
 
     // One mesh draw for the current pass. Every binding is set only when it differs from the
@@ -407,9 +466,10 @@ public:
         // shaders and input layout
         const Compiled *vs = nullptr, *ps = nullptr;
         const Layout* L = nullptr;
+        ff::Variant v{};
+        uint32_t shadowMask = 0;
         if (fixedFunction)
         {
-            ff::Variant v{};
             for (int i = 0; i < ff::Stages; i++) if (ff::StageSamples(s, i)) v.texType[i] = st.tex && st.tex->type[i] ? st.tex->type[i] : 2;
             v.xform = st.ffXform; v.clipMask = uint8_t(st.clipMask);
             v.hasColor = (vm->format & VERTEX_COLOR) || staticLit; v.hasSpecular = (vm->format & VERTEX_SPECULAR) != 0;
@@ -442,8 +502,8 @@ public:
             }
             else
             {
-                if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
-                po.shadowMask = st.tex ? st.tex->depthMask : 0;
+                po.alphaFunc = AlphaFunc(s);
+                po.shadowMask = shadowMask = st.tex ? st.tex->depthMask : 0;
                 ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
                 if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
             }
@@ -458,11 +518,42 @@ public:
         int nrt = rtf[0] != DXGI_FORMAT_UNKNOWN ? 1 : 0;
         if (nrt && st.rt) for (int k = 0; k < st.rt->extraCount; k++) rtf[nrt++] = st.rt->extraFormat[k];
         DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
-        uint64_t key = Mix(Mix(Mix(st.snapHash, vs->id), Mix(ps ? ps->id : 0x5A5A5A5Aull, L->hash)),
-                           (uint64_t(tt) << 40) ^ (uint64_t(st.cullCW) << 32) ^ (uint64_t(rtf[0]) << 16) ^ uint64_t(dsf));
-        if (nrt > 1) key = Mix(key, uint64_t(rtf[1]) | uint64_t(rtf[2]) << 16 | uint64_t(rtf[3]) << 32 | uint64_t(nrt) << 48);
-        ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf);
+        uint64_t key = PipelineKey(st.snapHash, vs, ps, L->hash, tt, st.cullCW, rtf, nrt, dsf);
+        auto use = [&]
+        {
+            PipelineUse u;
+            memset(&u, 0, sizeof u);
+            u.s = s; u.s.alphaRef = 0; u.s.stencilRef = 0;
+            if (fixedFunction) u.ff = v;
+            else { u.vsIndex = st.vsIndex; u.psIndex = ps ? st.psIndex : 0; u.clipMask = st.clipMask; u.shadowMask = shadowMask; }
+            u.format = vm->format; u.staticLit = staticLit; u.topology = uint8_t(tt); u.cullCW = st.cullCW; u.targets = uint8_t(nrt);
+            for (int k = 0; k < nrt; k++) u.rtf[k] = uint32_t(rtf[k]);
+            u.dsf = uint32_t(dsf);
+            return u;
+        };
+        auto at = psos.find(key);
+        if (at == psos.end())
+        {
+            ComPtr<ID3D12PipelineState> made;
+            PipelineSource::Answer a = PipelineSource::MakeIt;
+            if (source)
+            {
+                if (pipelineWaitedMs >= PipelineAskMs && !pipelineWaitUnlimited) { pipelineWaits++; return; }
+                LARGE_INTEGER w0, w1, fq; QueryPerformanceCounter(&w0); QueryPerformanceFrequency(&fq);
+                a = source->Find(key, use(), pipelineWaitUnlimited ? 1e9 : (std::max)(PipelineBudgetMs - pipelineWaitedMs, 0.0), made);
+                QueryPerformanceCounter(&w1);
+                prof.psoTicks += uint64_t(w1.QuadPart - w0.QuadPart);
+                pipelineWaitedMs += double(w1.QuadPart - w0.QuadPart) * 1000.0 / double(fq.QuadPart);
+                if (a == PipelineSource::Pending) { pipelineWaits++; return; }
+                if (a == PipelineSource::Ready) pipelinesReady++;
+            }
+            if (a == PipelineSource::MakeIt) made = MakePipeline(s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf);
+            at = psos.emplace(key, Pso{ std::move(made), 0 }).first;
+        }
+        ID3D12PipelineState* pso = at->second.p.Get();
         if (!pso) { Skip(SkipPipeline, names, s, st.vsIndex, st.psIndex); return; }
+        if (source)
+            if (uint32_t e = source->epoch.load(std::memory_order_relaxed); at->second.epoch != e) { at->second.epoch = e; source->Used(use()); }
 
         // bindings
         auto* l = frame->List();
@@ -541,19 +632,8 @@ public:
               D3D12_CPU_DESCRIPTOR_HANDLE dst, DXGI_FORMAT dstFormat, const RECT& dr, bool linear)
     {
         if (!blitRoot && !MakeBlit()) return false;
-        ComPtr<ID3D12PipelineState>& pso = blitPsos[dstFormat];
-        if (!pso)
-        {
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
-            pd.pRootSignature = blitRoot.Get();
-            pd.VS = { blitVs.data(), blitVs.size() }; pd.PS = { blitPs.data(), blitPs.size() };
-            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
-            pd.SampleMask = ~0u;
-            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
-            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            pd.NumRenderTargets = 1; pd.RTVFormats[0] = dstFormat; pd.SampleDesc.Count = 1;
-            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) { lastError = "blit pipeline not made"; return false; }
-        }
+        ID3D12PipelineState* pso = BlitPipeline(dstFormat);
+        if (!pso) return false;
         UINT ringStart = SrvBlit + SrvBlitPerFrame * frame->slot;
         if (blitCursor < ringStart || blitCursor >= ringStart + SrvBlitPerFrame) blitCursor = ringStart;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = SrvCpu(blitCursor);
@@ -571,7 +651,7 @@ public:
             l->SetDescriptorHeaps(2, h);
         }
         l->SetGraphicsRootSignature(blitRoot.Get());
-        l->SetPipelineState(pso.Get());
+        l->SetPipelineState(pso);
         l->SetGraphicsRoot32BitConstants(0, 8, c, 0);
         l->SetGraphicsRootDescriptorTable(1, gpu);
         l->OMSetRenderTargets(1, &dst, FALSE, nullptr);
@@ -590,6 +670,23 @@ private:
     std::unordered_map<int, ComPtr<ID3D12PipelineState>> blitPsos;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeRoot = nullptr;
 
+    ID3D12PipelineState* BlitPipeline(DXGI_FORMAT dstFormat)
+    {
+        ComPtr<ID3D12PipelineState>& pso = blitPsos[dstFormat];
+        if (!pso)
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = blitRoot.Get();
+            pd.VS = { blitVs.data(), blitVs.size() }; pd.PS = { blitPs.data(), blitPs.size() };
+            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+            pd.SampleMask = ~0u;
+            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
+            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pd.NumRenderTargets = 1; pd.RTVFormats[0] = dstFormat; pd.SampleDesc.Count = 1;
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) lastError = "blit pipeline not made";
+        }
+        return pso.Get();
+    }
     bool MakeBlit()
     {
         static const char* code =
@@ -735,13 +832,12 @@ private:
         return op[o < 5 ? o : 0];
     }
 
-    ID3D12PipelineState* Pipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps,
+public:
+    // The description of a pipeline; d is zeroed by the caller (its bytes are hashed, warmup.h).
+    static void Describe(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3D12RootSignature* rootSignature, const Snapshot& s, const Compiled* vs, const Compiled* ps,
         const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
     {
-        auto it = psos.find(key);
-        if (it != psos.end()) return it->second.Get();
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-        d.pRootSignature = root.Get();
+        d.pRootSignature = rootSignature;
         d.VS = { vs->code.data(), vs->code.size() };
         if (ps) d.PS = { ps->code.data(), ps->code.size() };     // none: depth and stencil only
         auto& rt = d.BlendState.RenderTarget[0];
@@ -779,6 +875,20 @@ private:
         d.DSVFormat = dsf;
         if (dsf == DXGI_FORMAT_UNKNOWN) { ds.DepthEnable = FALSE; ds.StencilEnable = FALSE; }
         d.SampleDesc.Count = 1;
+    }
+    // The blit's shaders and its pipelines for the usual targets, ahead of the first copy.
+    void PrepareBlits()
+    {
+        if (!blitRoot && !MakeBlit()) return;
+        for (DXGI_FORMAT f : { DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT }) BlitPipeline(f);
+    }
+
+private:
+    ComPtr<ID3D12PipelineState> MakePipeline(const Snapshot& s, const Compiled* vs, const Compiled* ps,
+        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        Describe(d, root.Get(), s, vs, ps, il, nil, tt, cullCW, rtf, nrt, dsf);
         ComPtr<ID3D12PipelineState> p;
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         HRESULT hr = dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
@@ -791,7 +901,7 @@ private:
             lastError = b;
         }
         else psoMade++;
-        return (psos[key] = p).Get();
+        return p;
     }
 };
 }  // namespace sa12
