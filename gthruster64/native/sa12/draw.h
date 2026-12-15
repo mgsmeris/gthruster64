@@ -98,10 +98,13 @@ public:
     uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
     // counters
     uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0;
+    uint64_t shaderWaits = 0;       // draws skipped while a shader compiles in the background (not errors)
+    bool shaderPending = false;     // Shader() gave nullptr for a compiling combo: the draw's Skip counts a wait
     void (*log)(const char*, ...) = nullptr;
     // a draw that is not made: logged once per reason and shader pair
     void Skip(const char* why, const SnapshotTable& names, const Snapshot& s, int vsIndex, int psIndex)
     {
+        if (shaderPending) { shaderPending = false; shaderWaits++; return; }
         skipped++;
         if (!log) return;
         static std::mutex m; static std::vector<std::string> seen;
@@ -274,16 +277,18 @@ public:
         b.state = s;
     }
 
-    // The converted shader of a combo with these options; the shader manager is asked only once.
+    // The converted shader of a combo with these options; the shader manager is asked until it
+    // has the combo. nullptr with shaderPending set while it compiles in the background.
     const Compiled* Shader(ShaderManager& shaders, const SnapshotTable& names, int name, int st, int dyn, bool pixel, const sm3::Options& o)
     {
         uint64_t k1 = (uint64_t(uint32_t(name)) << 32) | uint32_t(st);
         uint64_t k2 = Mix(Mix(uint64_t(uint32_t(dyn)) * 2 + (pixel ? 1 : 0), ShaderManager::OptionsKey(o)), 0x51);
         ShaderSlot& e = shaderCache[size_t(Mix(k1, k2) & (shaderCache.size() - 1))];
         if (e.k1 == k1 && e.k2 == k2) return e.c;
-        e.k1 = k1; e.k2 = k2;
-        e.c = shaders.Get(names.NameOf(name), st, dyn, pixel, o);
-        return e.c;
+        const Compiled* c = shaders.Get(names.NameOf(name), st, dyn, pixel, o);
+        if (c == ShaderManager::Pending()) { shaderPending = true; return nullptr; }
+        e.k1 = k1; e.k2 = k2; e.c = c;
+        return c;
     }
 
     // Fixed-function shader pairs (ff.h), by snapshot and draw variant.
