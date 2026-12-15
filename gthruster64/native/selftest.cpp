@@ -925,6 +925,233 @@ static bool TestLightCache()
     return bad == 0;
 }
 
+#include "lightstyles.h"
+// Lightstyle walk inside the light cache lookup: the whole engine function (1E3290) runs on
+// the loaded engine.dll, its cache tables set up the way the engine's clear function leaves
+// them, with the functions it calls that need a loaded map sent to recorders (entries jump to
+// fakes). The same sequence of misses and hits runs with the engine's own walk and with the
+// walk replaced; every recorded call (order and arguments), every output and every byte of the
+// cache tables must match.
+namespace fakestyle
+{
+struct Call { int kind, a, b, pad; long long c, d; uint8_t info[20]; bool b0, b1, b2, b3; };   // no padding: compared with memcmp
+inline std::vector<Call> g_log;
+inline bool g_record = true;
+inline const char* g_lights; inline char* g_cacheBase;
+inline int g_leaf; inline bool g_precalcNull; inline int g_rebuilds; inline long long g_adds;
+inline uint8_t g_pvs[64][32];
+inline void Rec(const Call& c) { if (g_record) g_log.push_back(c); }
+inline int PointLeaf(const float*) { Rec({ 'P', g_leaf }); return g_leaf; }
+inline void* Cubemap(const float* o) { Rec({ 'E', int(o[0]) }); return reinterpret_cast<void*>(0x1234); }
+inline const uint8_t* Rebuild(char* entry, const float*, int leaf, int z)
+{
+    Rec({ 'R', int(entry - g_cacheBase), leaf, z });
+    const int k = ++g_rebuilds;
+    *reinterpret_cast<uint32_t*>(entry + 0x1E8) = (*reinterpret_cast<uint32_t*>(entry + 0x1E8) & ~3u) | uint32_t(k % 4 == 0 ? 0 : k % 3 + 1);
+    for (int b = 0; b < 16; b++) entry[0x1F0 + b] = char((leaf * 37 + k * 11 + b * 13) & (k % 2 ? 0x5B : 0xA6));
+    return g_pvs[(leaf + 1) % 64];
+}
+inline const uint8_t* Precalc(char* entry, const uint8_t* vis) { Rec({ 'C', int(entry - g_cacheBase), 0, 0, (long long)vis }); return g_precalcNull ? nullptr : vis; }
+inline int LeafCluster(int leaf) { Rec({ 'L', leaf }); return leaf * 3 + 1; }
+inline const uint8_t* ClusterPvs(int cluster) { Rec({ 'V', cluster }); return g_pvs[cluster % 64]; }
+inline const uint8_t* AddLight(const char* wl, void* zbuf, void* state, void* info, const float* origin, const uint8_t* vis, bool b0, bool b1, bool b2)
+{
+    Call c{ 'A', int((wl - g_lights) / lightstyles::WlSize), int(static_cast<char*>(state) - g_cacheBase), 0, (long long)zbuf, (long long)vis };
+    memcpy(c.info, info, 20); c.b0 = b0; c.b1 = b1; c.b2 = b2;
+    c.a ^= int(reinterpret_cast<const char*>(origin) - g_cacheBase) << 16;
+    g_adds++;
+    Rec(c);
+    int& nl = *reinterpret_cast<int*>(static_cast<char*>(state) + 0x48); if (nl < 4) nl++;
+    static_cast<uint8_t*>(info)[c.a & 15]++;
+    return reinterpret_cast<const uint8_t*>(0x5555);   // the engine drops this: a wrong use would show
+}
+inline const uint8_t* AddState(char* ls, char* state, char* info, const float*, const uint8_t* vis, bool b0, bool b1)
+{
+    Call c{ 'S', int(state - g_cacheBase), 0, 0, (long long)vis }; memcpy(c.info, info, 20); c.b0 = b0; c.b1 = b1; Rec(c);
+    ls[0] ^= 0x11; return vis;
+}
+inline const uint8_t* Dynamic(char* entry, char*, const float*, int leaf, const uint8_t* vis) { Rec({ 'D', int(entry - g_cacheBase), leaf, 0, (long long)vis }); return vis; }
+}
+
+static bool TestLightStyles()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: light styles: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto en = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll"));
+    SetDllDirectoryW(nullptr);
+    if (!en) { printf("light styles: FAILED (engine.dll does not load)\n"); return false; }
+    const char* why = lightstyles::CheckSite(en);
+    expect(!why, why ? why : "");
+    if (why) { printf("light styles: FAILED\n"); return false; }
+
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem != nullptr, "memory near the engine");
+    if (!mem) return false;
+
+    // The engine's callees that need a map: their entries jump to the recorders.
+    struct Fake { size_t rva; void* to; unsigned char saved[5]; } fakes[] = {
+        { 0x18A0D0, reinterpret_cast<void*>(&fakestyle::PointLeaf) }, { 0x1E1F70, reinterpret_cast<void*>(&fakestyle::Cubemap) },
+        { 0x1E1490, reinterpret_cast<void*>(&fakestyle::Rebuild) },   { 0x1E49B0, reinterpret_cast<void*>(&fakestyle::Precalc) },
+        { lightstyles::RvaLeafCluster, reinterpret_cast<void*>(&fakestyle::LeafCluster) }, { lightstyles::RvaClusterPvs, reinterpret_cast<void*>(&fakestyle::ClusterPvs) },
+        { lightstyles::RvaAddLight, reinterpret_cast<void*>(&fakestyle::AddLight) }, { 0x1DE840, reinterpret_cast<void*>(&fakestyle::AddState) },
+        { 0x1E0840, reinterpret_cast<void*>(&fakestyle::Dynamic) } };
+    int k = 0;
+    for (Fake& f : fakes)
+    {
+        unsigned char* s = mem + 128 + 16 * k++;
+        s[0] = 0xFF; s[1] = 0x25; memset(s + 2, 0, 4); memcpy(s + 6, &f.to, 8);
+        memcpy(f.saved, en + f.rva, 5);
+        unsigned char j[5] = { 0xE9 }; int rel = int(s - (en + f.rva + 5)); memcpy(j + 1, &rel, 4);
+        lightstyles::Write(en + f.rva, j, 5);
+    }
+
+    // Globals: the cache tables, the two convars it reads (both off), the frame counter, the
+    // lightstyle frames, the world. All saved and put back at the end.
+    const size_t RvaCache = 0x8B3B00, RvaTablesEnd = 0xD92570 + 0x205F * 2;
+    const size_t cvars[2] = { 0x8B36F8, 0x8B37B8 };
+    unsigned char* tables = en + RvaCache; const size_t tablesLen = RvaTablesEnd - RvaCache;
+    fakestyle::g_cacheBase = reinterpret_cast<char*>(tables);
+    std::vector<unsigned char> savedTables(tables, tables + tablesLen);
+    static char cvar[0x80]; memset(cvar, 0, sizeof cvar);
+    void* fakeCvar = cvar; void* savedCvar[2]; void* savedWb; int savedFrame; int savedStyleFrames[128];
+    DWORD old;
+    for (int i = 0; i < 2; i++) { VirtualProtect(en + cvars[i], 8, PAGE_READWRITE, &old); memcpy(&savedCvar[i], en + cvars[i], 8); memcpy(en + cvars[i], &fakeCvar, 8); }
+    VirtualProtect(en + lightstyles::RvaWorldBrush, 8, PAGE_READWRITE, &old); memcpy(&savedWb, en + lightstyles::RvaWorldBrush, 8);
+    int* frame = reinterpret_cast<int*>(en + 0x4D8194); savedFrame = *frame;
+    int* styleFrames = reinterpret_cast<int*>(en + 0x7E0130); memcpy(savedStyleFrames, styleFrames, sizeof savedStyleFrames);
+    *frame = 100;
+    for (int i = 0; i < 128; i++) styleFrames[i] = i % 2 ? 1000 : 0;   // odd styles changed since any entry was lit
+    for (int c = 0; c < 64; c++) for (int b = 0; b < 32; b++) fakestyle::g_pvs[c][b] = uint8_t(c * 7 + b);
+
+    // The engine's clear function (1E4EE0), up to its convar and material system calls.
+    auto clear = [&]()
+    {
+        memset(tables, 0, tablesLen);
+        for (int i = 0; i < 0x2061; i++) *reinterpret_cast<uint16_t*>(tables + i * 0x268 + 0x252) = 0xFFFF;
+        for (int i = 0; i < 0x205F; i++) *reinterpret_cast<uint16_t*>(en + 0xD92570 + i * 2) = 0xFFFF;
+        uint16_t prev = 0x205F, d = 0;
+        for (;;)
+        {
+            unsigned char* e = tables + size_t(d) * 0x268;
+            *reinterpret_cast<uint16_t*>(e + 0x254) = prev;
+            prev = d; d = uint16_t(d + 1);
+            *reinterpret_cast<uint16_t*>(e + 0x256) = d;
+            if (!(d < 0x205E)) break;
+        }
+        *reinterpret_cast<uint16_t*>(tables + size_t(d) * 0x268 + 0x256) = 0x2060;
+        *reinterpret_cast<uint16_t*>(tables + size_t(d) * 0x268 + 0x254) = prev;
+        *reinterpret_cast<uint16_t*>(en + 0xD921EE) = 0;
+        *reinterpret_cast<uint16_t*>(en + 0xD92454) = d;
+    };
+
+    // Fake worlds: style 0 for most lights, a spread of styles (also negative and past the
+    // 128 the engine tracks) for one in about 50.
+    constexpr int N = 3000;
+    static char lightsA[N * lightstyles::WlSize], lightsB[N * lightstyles::WlSize];
+    for (int i = 0; i < N; i++)
+    {
+        *reinterpret_cast<int*>(lightsA + size_t(i) * lightstyles::WlSize + lightstyles::WlStyle) = i % 50 == 7 ? (i / 50) % 120 + 1 : i == 1234 ? -3 : i == 2345 ? 300 : 0;
+        *reinterpret_cast<int*>(lightsB + size_t(i) * lightstyles::WlSize + lightstyles::WlStyle) = i % 31 == 3 ? (i * 7) % 127 + 1 : 0;
+        lightsA[size_t(i) * lightstyles::WlSize] = char(i); lightsB[size_t(i) * lightstyles::WlSize] = char(i * 3);
+    }
+    static char wb[0x140]; memset(wb, 0, sizeof wb);
+    void* fakeWb = wb; memcpy(en + lightstyles::RvaWorldBrush, &fakeWb, 8);
+
+    using Fn = void* (*)(const float*, void*, void*, unsigned, bool);
+    auto lookup = reinterpret_cast<Fn>(en + lightstyles::RvaFn);
+    struct Q { float o[3]; int leaf; unsigned flags; bool precalcNull; };
+    const Q seq[] = {
+        { { 10.5f, 20.f, 30.f }, 5, 0xF, false }, { { 10.5f, 20.f, 30.f }, 5, 0xF, false }, { { -100.f, 7.f, 64.f }, 9, 0x4, true },
+        { { -100.f, 7.f, 64.f }, 9, 0x4, true }, { { 10.5f, 20.f, 30.f }, 5, 0x4, false }, { { 400.f, -400.f, 1.f }, 5, 0xB, false },
+        { { 400.f, -400.f, 1.f }, 5, 0xF, false }, { { 3.f, 3.f, 3.f }, 77, 0x5, true }, { { 3.f, 3.f, 3.f }, 77, 0x7, false },
+        { { -9000.f, 512.f, -77.f }, 12, 0xF, true }, { { -9000.f, 512.f, -77.f }, 12, 0xF, true }, { { 10.5f, 20.f, 30.f }, 6, 0xF, false } };
+    struct Out { std::vector<fakestyle::Call> log; std::vector<unsigned char> tables, outs; };
+    auto run = [&](const char* lights, int n)
+    {
+        Out r;
+        fakestyle::g_lights = lights; *reinterpret_cast<const char**>(wb + 0x130) = lights; *reinterpret_cast<int*>(wb + 0x128) = n;
+        clear(); fakestyle::g_rebuilds = 0; fakestyle::g_log.clear();
+        for (const Q& q : seq)
+        {
+            alignas(16) unsigned char ls[0x200]; unsigned char stats[8];
+            memset(ls, 0x77, sizeof ls); memset(stats, 0xEE, sizeof stats);
+            fakestyle::g_leaf = q.leaf; fakestyle::g_precalcNull = q.precalcNull;
+            void* ret = lookup(q.o, ls, stats, q.flags, false);
+            r.outs.insert(r.outs.end(), ls, ls + sizeof ls); r.outs.insert(r.outs.end(), stats, stats + sizeof stats);
+            r.outs.insert(r.outs.end(), reinterpret_cast<unsigned char*>(&ret), reinterpret_cast<unsigned char*>(&ret) + 8);
+        }
+        r.log = fakestyle::g_log; r.tables.assign(tables, tables + tablesLen);
+        return r;
+    };
+    auto same = [](const Out& a, const Out& b)
+    {
+        if (a.log.size() != b.log.size() || a.tables != b.tables || a.outs != b.outs) return false;
+        for (size_t i = 0; i < a.log.size(); i++) if (memcmp(&a.log[i], &b.log[i], sizeof a.log[i])) return false;
+        return true;
+    };
+
+    struct World { const char* lights; int n; } worlds[] = { { lightsA, N }, { lightsB, N }, { lightsA, 40 }, { lightsA, 0 }, { lightsB, 1 }, { lightsA, N } };
+    std::vector<Out> want;
+    for (const World& w : worlds) want.push_back(run(w.lights, w.n));
+    size_t adds = 0; for (auto& c : want[0].log) adds += c.kind == 'A';
+    size_t lazy = 0; for (auto& c : want[0].log) lazy += c.kind == 'V';
+    expect(adds > 20 && lazy > 0, "the engine's walk adds lights, and fetches the visibility row itself when it has none");
+
+    unsigned char* hookMem = mem + 512;
+    expect(lightstyles::HookSite(en, hookMem), "hook goes in");
+    expect(lightstyles::CheckSite(en) != nullptr, "a rewritten lookup is not rewritten again");
+    int cases = 0, equal = 0;
+    for (size_t i = 0; i < sizeof worlds / sizeof worlds[0]; i++)
+    {
+        cases++;
+        Out got = run(worlds[i].lights, worlds[i].n);
+        if (same(want[i], got)) equal++;
+        else if (getenv("GT64_LIGHT_DEBUG"))
+        {
+            size_t j = 0; while (j < want[i].log.size() && j < got.log.size() && !memcmp(&want[i].log[j], &got.log[j], sizeof got.log[j])) j++;
+            printf("    world %zu differs: calls %zu/%zu, first differing %zu, tables %s, outputs %s\n", i, want[i].log.size(), got.log.size(), j,
+                want[i].tables == got.tables ? "same" : "differ", want[i].outs == got.outs ? "same" : "differ");
+        }
+    }
+    expect(equal == cases, "every call (order, arguments), every output and every cache byte match the engine's own walk");
+    expect(lightstyles::g_indexBuilds.load() >= 4, "a new light array gets a new list");
+
+    // Speed: a cache hit whose styles changed (the walk runs every time), 3000 lights, 60 with a style.
+    fakestyle::g_record = false;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    auto time = [&]()
+    {
+        *reinterpret_cast<const char**>(wb + 0x130) = lightsA; *reinterpret_cast<int*>(wb + 0x128) = N; fakestyle::g_lights = lightsA;
+        clear(); fakestyle::g_leaf = 5; fakestyle::g_precalcNull = false; fakestyle::g_rebuilds = 0;
+        alignas(16) unsigned char ls[0x200]; unsigned char stats[8];
+        const float o[3] = { 10.5f, 20.f, 30.f };
+        lookup(o, ls, stats, 0xF, false);
+        fakestyle::g_adds = 0;
+        QueryPerformanceCounter(&a);
+        for (int i = 0; i < 20000; i++) lookup(o, ls, stats, 0x4, false);
+        QueryPerformanceCounter(&b);
+        return double(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / 20000;
+    };
+    const double tFast = time();
+    const long long addsFast = fakestyle::g_adds;
+    expect(lightstyles::Unhook(en) && !lightstyles::CheckSite(en), "removal restores the original bytes");
+    const double tOrig = time();
+    fakestyle::g_record = true;
+    expect(addsFast == fakestyle::g_adds && addsFast >= 20000 * 5, "the timed lookups walk the lights (same adds both ways)");
+
+    for (Fake& fk : fakes) lightstyles::Write(en + fk.rva, fk.saved, 5);
+    memcpy(tables, savedTables.data(), tablesLen);
+    for (int i = 0; i < 2; i++) memcpy(en + cvars[i], &savedCvar[i], 8);
+    memcpy(en + lightstyles::RvaWorldBrush, &savedWb, 8); *frame = savedFrame; memcpy(styleFrames, savedStyleFrames, sizeof savedStyleFrames);
+    expect(!lightstyles::CheckSite(en), "the engine is left as it was");
+    printf("light styles: %s (%d/%d worlds identical over %zu lookups; %.0f ns -> %.0f ns per lookup that walks 3000 lights, %lld adds each)\n",
+        bad ? "FAILED" : "engine walk and rewrite make the same calls and leave the same bytes", equal, cases, sizeof seq / sizeof seq[0], tOrig, tFast, addsFast / 20000);
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -1234,7 +1461,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
-    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache();
+    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache() & TestLightStyles();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
     bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && jitOk && newVmOk;
