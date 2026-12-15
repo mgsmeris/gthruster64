@@ -635,6 +635,42 @@ int main(int argc, char** argv)
                 snprintf(d, sizeof d, "%d pixels at another depth, %d at the same", equalOther, equalSame);
                 Check(equalOther == 0 && equalSame == 10000, "ForceDepthFuncEquals passes only equal depth", d);
 
+                // world brushes (gl_rsurf.cpp): indices built into the dynamic mesh against the static world
+                // mesh, BeginBatch(that mesh), then BindBatch asks for the dynamic mesh with the world mesh as
+                // vertex override and the same dynamic mesh as index override, and DrawBatch draws ranges
+                {
+                    IMesh* world = dev->CreateStaticMesh(g_testFormat, "world", nullptr);
+                    world->SetPrimitiveType(MATERIAL_TRIANGLES);      // CMeshBuilder::Begin sets it
+                    { MeshDesc_t md; world->LockMesh(4, 6, md); fill(md, 4, 0); unsigned short q2[6] = { 0, 2, 1, 1, 2, 3 };
+                      for (int i = 0; i < 6; i++) md.m_pIndices[i] = q2[i]; world->UnlockMesh(4, 6, md); }
+                    setup();
+                    {
+                        // a static mesh's first upload (its GPU buffer is made then) must fill it
+                        int own = counted([&] { world->Draw(); });
+                        snprintf(d, sizeof d, "%d pixels (10000 expected)", own);
+                        Check(own >= 9900 && own <= 10100, "static mesh drawn from its first upload", d);
+                    }
+                    setup();
+                    IMesh* build = api->GetDynamicMeshEx(mat, 0, 0, false, world, nullptr);
+                    build->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    MeshDesc_t md; build->LockMesh(0, 6, md);
+                    unsigned short q[6] = { 0, 2, 1, 1, 2, 3 };
+                    for (int i = 0; i < 6; i++) md.m_pIndices[i] = q[i];
+                    build->UnlockMesh(0, 6, md);
+                    int direct = counted([&] { build->Draw(0, 6); });
+                    snprintf(d, sizeof d, "%d pixels (10000 expected)", direct);
+                    Check(direct >= 9900 && direct <= 10100, "dynamic indices over a static mesh's vertices (vertex override)", d);
+                    int px = counted([&] {
+                        IMesh* batch = api->GetDynamicMeshEx(mat, 0, 0, false, world, build);   // BindBatch
+                        batch->Draw(0, 3);                                                     // DrawBatch: first triangle
+                        batch = api->GetDynamicMeshEx(mat, 0, 0, false, world, build);         // the next BindBatch
+                        batch->Draw(3, 3);                                                     // second triangle
+                    });
+                    dev->DestroyStaticMesh(world);
+                    snprintf(d, sizeof d, "%d pixels (10000 expected)", px);
+                    Check(px >= 9900 && px <= 10100, "world batches: indices of the dynamic mesh kept when it is its own index override", d);
+                }
+
                 // a command buffer with every command the shaders emit
                 {
                     static uint8_t cb[1024]; static uint8_t sub[64];

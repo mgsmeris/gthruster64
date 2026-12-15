@@ -400,9 +400,14 @@ public:
     // The dynamic mesh handed out by GetDynamicMesh: a new batch, with the overrides given.
     void Begin(VertexFormat_t f, Mesh* vo, Mesh* io)
     {
-        vertexOverride = vo; indexOverride = io;
+        // The engine's world batches (BeginBatch/BindBatch, gl_rsurf.cpp) pass this dynamic mesh as
+        // its own index override: its indices, built for the batch, are kept (the reference points
+        // the dynamic mesh at the index data it already holds); only the vertex side starts over.
+        bool ownIndices = io == this;
+        vertexOverride = vo; indexOverride = ownIndices ? nullptr : io;
         SetFormat(vo ? vo->format : f);
-        NewBatch();
+        if (ownIndices) { vertexCount = 0; batchV = 0; drawn = false; }
+        else NewBatch();
     }
     // Vertex and index buffer views of this draw; false when there is nothing to draw.
     bool Views(D3D12_VERTEX_BUFFER_VIEW& v, D3D12_INDEX_BUFFER_VIEW& i)
@@ -445,15 +450,16 @@ public:
         if (dirtyV && !vtx.empty())
         {
             uint64_t need = Stream::Align(uint64_t(vertexCount) * stride, 16);
+            // a new buffer is filled whole (it was made empty); else only the changed range
             if (Grow(gpuV, need, vtx.data())) { dirtyV0 = 0; dirtyV1 = uint32_t((std::min<uint64_t>)(need, vtx.size())); }
-            else if (dirtyV1 > dirtyV0) UploadToBuffer(gpuV, dirtyV0, vtx.data() + dirtyV0, dirtyV1 - dirtyV0);
+            if (dirtyV1 > dirtyV0) UploadToBuffer(gpuV, dirtyV0, vtx.data() + dirtyV0, dirtyV1 - dirtyV0);
             dirtyV = false; dirtyV0 = ~0u; dirtyV1 = 0;
         }
         if (dirtyI && !idx.empty())
         {
             uint64_t need = Stream::Align(uint64_t(indexCount) * 2, 16);
             if (Grow(gpuI, need, idx.data())) { dirtyI0 = 0; dirtyI1 = uint32_t((std::min<uint64_t>)(need, idx.size())); }
-            else if (dirtyI1 > dirtyI0) UploadToBuffer(gpuI, dirtyI0, idx.data() + dirtyI0, dirtyI1 - dirtyI0);
+            if (dirtyI1 > dirtyI0) UploadToBuffer(gpuI, dirtyI0, idx.data() + dirtyI0, dirtyI1 - dirtyI0);
             dirtyI = false; dirtyI0 = ~0u; dirtyI1 = 0;
         }
     }

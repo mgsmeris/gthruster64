@@ -772,6 +772,20 @@ public:
     {
         ApiLock lock;      // the render thread presents while the main thread may upload
         if (!frame.dev) return;
+        // shader compile cost, every 10 s while shaders are being made (first use of each combo)
+        {
+            static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0;
+            ULONGLONG now = GetTickCount64();
+            if (now >= next)
+            {
+                next = now + 10000;
+                if (s_shaders.compiled != lastN)
+                    Say("shaderapi12: shaders made in the last 10 s: %llu in %llu ms (%llu in total, %llu failed)",
+                        (unsigned long long)(s_shaders.compiled - lastN), (unsigned long long)(s_shaders.compileMs - lastMs),
+                        (unsigned long long)s_shaders.compiled, (unsigned long long)s_shaders.failed);
+                lastN = s_shaders.compiled; lastMs = s_shaders.compileMs;
+            }
+        }
         HRESULT hr = frame.Present();
         render.BeginFrame();
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
