@@ -8,6 +8,9 @@
 #include <windows.h>
 #include <cstdio>
 #include <string>
+#include <thread>
+#include <atomic>
+#include <vector>
 
 struct lua_State;
 static lua_State* (*p_newstate)();
@@ -811,8 +814,11 @@ static bool TestLightCache()
     alignas(16) static char cacheA[0x240], cacheB[0x240];
     static fakelight::Call logA[20000];
     const float origins[][3] = { { 100.5f, -37.25f, 64.0f }, { -0.0f, 0.0f, -17.9f }, { -4095.9f, 8191.0f, 3.0f }, { 1e9f, -1e9f, 15.99f } };
+    static uint8_t visNone[64], visAll[64];
+    memset(visAll, 0xFF, sizeof visAll);
     int cases = 0, same = 0;
     for (int nl : { 0, 1, 40, N })
+      for (const uint8_t* vrow : { static_cast<const uint8_t*>(vis), static_cast<const uint8_t*>(visNone), static_cast<const uint8_t*>(visAll) })
         for (auto& o : origins)
             for (int flags = 0; flags < 4; flags++)
                 for (int pre = 0; pre < 2; pre++)
@@ -821,9 +827,9 @@ static bool TestLightCache()
                     bool st = flags & 1, amb = flags & 2;
                     auto prep = [&](char* c) { memset(c, pre ? 0x5A : 0, 0x240); c[0x1F0 + 1] = char(pre ? 0x04 : 0); };
                     cases++;
-                    prep(cacheA); fakelight::g_n = 0; orig(cacheA, o, vis, st, amb);
+                    prep(cacheA); fakelight::g_n = 0; orig(cacheA, o, vrow, st, amb);
                     int nA = fakelight::g_n; memcpy(logA, fakelight::g_log, sizeof(fakelight::Call) * nA);
-                    prep(cacheB); fakelight::g_n = 0; lightcache::Fast(cacheB, o, vis, st, amb);
+                    prep(cacheB); fakelight::g_n = 0; lightcache::Fast(cacheB, o, vrow, st, amb);
                     if (nA == fakelight::g_n && !memcmp(logA, fakelight::g_log, sizeof(fakelight::Call) * nA) && !memcmp(cacheA, cacheB, sizeof cacheA)) same++;
                     else if (getenv("GT64_LIGHT_DEBUG"))
                     {
@@ -835,6 +841,36 @@ static bool TestLightCache()
                     }
                 }
     expect(same == cases, "every call (light, order, arguments, box) and every cache byte match the engine's own loop");
+
+    // A new map at the same address with the same count: the index is rebuilt, the calls still match.
+    {
+        *reinterpret_cast<int*>(wb + 0x128) = N;
+        memset(cacheB, 0, sizeof cacheB); lightcache::Fast(cacheB, origins[0], vis, false, false);
+        uint64_t builds = lightcache::g_indexBuilds.load();
+        int* c0 = reinterpret_cast<int*>(lights + lightcache::WlCluster);
+        int keep = *c0; *c0 = 1;   // light 0 moves to a visible cluster
+        memset(cacheA, 0, sizeof cacheA); fakelight::g_n = 0; orig(cacheA, origins[0], vis, false, false);
+        int nA = fakelight::g_n; memcpy(logA, fakelight::g_log, sizeof(fakelight::Call) * nA);
+        memset(cacheB, 0, sizeof cacheB); fakelight::g_n = 0; lightcache::Fast(cacheB, origins[0], vis, false, false);
+        expect(lightcache::g_indexBuilds.load() == builds + 1, "a changed light array gets a new index");
+        expect(nA == fakelight::g_n && !memcmp(logA, fakelight::g_log, sizeof(fakelight::Call) * nA) && !memcmp(cacheA, cacheB, sizeof cacheA), "after the change the calls still match the engine's loop");
+        *c0 = keep;
+    }
+
+    // Eight threads use the index at once (rebuilt when they start): each gets the single-thread result.
+    {
+        *reinterpret_cast<int*>(wb + 0x128) = N - 1;
+        fakelight::g_record = false;
+        alignas(16) static char want[0x240];
+        memset(want, 0, sizeof want); orig(want, origins[1], vis, false, false);
+        std::atomic<int> wrong{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 8; t++)
+            ts.emplace_back([&] { alignas(16) char c[0x240]; for (int r = 0; r < 200; r++) { memset(c, 0, sizeof c); lightcache::Fast(c, origins[1], vis, false, false); if (memcmp(c, want, sizeof c)) wrong++; } });
+        for (auto& t : ts) t.join();
+        fakelight::g_record = true;
+        expect(wrong == 0, "threads building and reading the index get the engine's result");
+    }
 
     // The real AddWorldLightToLightingState on every light the rewrite skips: it returns the
     // visibility row at once and writes nothing.
@@ -860,8 +896,10 @@ static bool TestLightCache()
     *reinterpret_cast<int*>(wb + 0x128) = N;
     fakelight::g_record = false;
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
-    auto time = [&](Fn fn) { QueryPerformanceCounter(&a); for (int i = 0; i < 400; i++) { memset(cacheA, 0, sizeof cacheA); fn(cacheA, origins[0], vis, false, false); } QueryPerformanceCounter(&b); return double(b.QuadPart - a.QuadPart) * 1e6 / f.QuadPart / 400; };
-    double tOrig = time(orig), tFast = time(&lightcache::Fast);
+    auto time = [&](Fn fn, const uint8_t* row) { QueryPerformanceCounter(&a); for (int i = 0; i < 400; i++) { memset(cacheA, 0, sizeof cacheA); fn(cacheA, origins[0], row, false, false); } QueryPerformanceCounter(&b); return double(b.QuadPart - a.QuadPart) * 1e6 / f.QuadPart / 400; };
+    static uint8_t visSparse[64]; visSparse[3] = 0x21; visSparse[20] = 0x80;
+    double tOrig = time(orig, vis), tFast = time(&lightcache::Fast, vis);
+    double tOrigS = time(orig, visSparse), tFastS = time(&lightcache::Fast, visSparse);
     fakelight::g_record = true;
 
     // Hooked in the loaded engine: the entry runs the rewrite, and the cases it hands back
@@ -882,7 +920,8 @@ static bool TestLightCache()
     expect(lightcache::Unhook(en) && !lightcache::CheckSite(en), "removal restores the original bytes");
     memcpy(en + lightcache::RvaWorldBrush, &savedWb, 8); memcpy(en + lightcache::RvaZbufCvar, &savedCvar, 8); memcpy(frames, savedFrames, sizeof savedFrames);
     expect(!lightcache::CheckSite(en), "the engine is left as it was");
-    printf("light cache: %s (%d/%d cases identical; %.1f us -> %.1f us per entry with 3000 lights)\n", bad ? "FAILED" : "engine loop and rewrite make the same calls and write the same bytes", same, cases, tOrig, tFast);
+    printf("light cache: %s (%d/%d cases identical; per entry with 3000 lights: %.1f us -> %.1f us with 40%% of clusters visible, %.1f us -> %.1f us with 3)\n",
+        bad ? "FAILED" : "engine loop and rewrite make the same calls and write the same bytes", same, cases, tOrig, tFast, tOrigS, tFastS);
     return bad == 0;
 }
 

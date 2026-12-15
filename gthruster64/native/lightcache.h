@@ -11,10 +11,20 @@
 // in the same order and with the same arguments, so the lighting state comes out the same.
 // When the z-buffer convar is on, or the entry has no visibility row, the engine's own code
 // runs (through a trampoline): those are the cases where its per-light work differs.
+//
+// Which lights to visit comes from an index built once per map: plain lights grouped by the
+// visibility cluster they sit in, plus the lights every entry has to see (sky lights and
+// lightstyle lights). An entry then reads one bit per cluster that holds lights instead of a
+// record per light. The index only selects: each selected light goes through the same checks
+// as before, read from the engine's own records. It is keyed on the light array's address,
+// its count and its first and last records (compared on every call), so a new map gets a new index.
 #pragma once
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <vector>
 
 namespace lightcache
 {
@@ -67,6 +77,81 @@ inline float GridMin(float v, int shift)
     return static_cast<float>(static_cast<int>(static_cast<uint32_t>(i) << shift));
 }
 
+struct Index
+{
+    const char* lights; int n; uint64_t fingerprint;
+    char edges[4 * WlSize];      // copies of the first two and last two records
+    std::vector<int> clusters;   // clusters holding plain lights, ascending
+    std::vector<int> start;      // lights of clusters[k]: byCluster[start[k] .. start[k+1])
+    std::vector<int> byCluster;  // light numbers, ascending within a cluster
+    std::vector<uint64_t> always;   // sky and lightstyle lights: one bit per light
+};
+inline std::atomic<Index*> g_index;
+inline SRWLOCK g_indexLock = SRWLOCK_INIT;
+inline std::atomic<uint64_t> g_indexBuilds;
+
+inline uint64_t Fingerprint(const char* lights, int n)
+{
+    const size_t k = size_t(n < 8 ? n : 8) * WlSize;
+    uint64_t h = Fnv(reinterpret_cast<const unsigned char*>(lights), k);
+    return h ^ (Fnv(reinterpret_cast<const unsigned char*>(lights) + size_t(n) * WlSize - k, k) * 31) ^ uint64_t(n);
+}
+
+inline void Edges(const char* lights, int n, char* out)
+{
+    const int a = n < 2 ? n : 2;
+    memset(out, 0, 4 * WlSize);
+    memcpy(out, lights, size_t(a) * WlSize);
+    memcpy(out + 2 * WlSize, lights + size_t(n - a) * WlSize, size_t(a) * WlSize);
+}
+
+inline bool SameEdges(const Index* x, const char* lights, int n)
+{
+    char now[4 * WlSize];
+    Edges(lights, n, now);
+    return !memcmp(now, x->edges, sizeof now);
+}
+
+inline bool Matches(const Index* x, const char* lights, int n)
+{
+    return x && x->lights == lights && x->n == n && SameEdges(x, lights, n) && x->fingerprint == Fingerprint(lights, n);
+}
+
+// The index for the current light array. Built once per map; an index is never freed, since
+// another thread can still be reading it (one per map loaded, a few bytes per light).
+inline const Index* IndexFor(const char* lights, int n)
+{
+    Index* x = g_index.load(std::memory_order_acquire);
+    if (x && x->lights == lights && x->n == n && SameEdges(x, lights, n)) return x;
+    AcquireSRWLockExclusive(&g_indexLock);
+    x = g_index.load(std::memory_order_acquire);
+    if (!Matches(x, lights, n))
+    {
+        x = new Index{ lights, n, Fingerprint(lights, n) };
+        x->always.assign((size_t(n) + 63) / 64, 0);
+        Edges(lights, n, x->edges);
+        std::vector<std::pair<int, int>> plain;   // (cluster, light)
+        for (int i = 0; i < n; i++)
+        {
+            const char* wl = lights + size_t(i) * WlSize;
+            const int cluster = *reinterpret_cast<const int*>(wl + WlCluster);
+            if (*reinterpret_cast<const int*>(wl + WlStyle) != 0 || *reinterpret_cast<const int*>(wl + WlType) == EmitSkylight) x->always[size_t(i) >> 6] |= 1ull << (i & 63);
+            else if (cluster >= 0) plain.push_back({ cluster, i });   // a plain light without a cluster is never seen
+        }
+        std::sort(plain.begin(), plain.end());
+        for (size_t j = 0; j < plain.size(); j++)
+        {
+            if (x->clusters.empty() || x->clusters.back() != plain[j].first) { x->clusters.push_back(plain[j].first); x->start.push_back(int(j)); }
+            x->byCluster.push_back(plain[j].second);
+        }
+        x->start.push_back(int(plain.size()));
+        g_index.store(x, std::memory_order_release);
+        g_indexBuilds.fetch_add(1, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&g_indexLock);
+    return x;
+}
+
 inline void Fast(char* cache, const float* origin, const uint8_t* vis, bool staticProp, bool addedLeafAmbient)
 {
     const char* cvar = *reinterpret_cast<char**>(g_engine + RvaZbufCvar);
@@ -87,8 +172,24 @@ inline void Fast(char* cache, const float* origin, const uint8_t* vis, bool stat
     const int n = *reinterpret_cast<const int*>(wb + 0x128);
     const char* lights = *reinterpret_cast<char* const*>(wb + 0x130);
     const int* styleFrames = reinterpret_cast<const int*>(g_engine + RvaStyleFrames);
-    for (int i = 0; i < n; i++)
+    if (n <= 0) return;
+
+    // The lights to visit, as a bitmap read in ascending order: the engine's order.
+    const Index* x = IndexFor(lights, n);
+    thread_local std::vector<uint64_t> bits;
+    bits.assign(x->always.begin(), x->always.end());
+    for (size_t k = 0; k < x->clusters.size(); k++)
     {
+        const int c = x->clusters[k];
+        if (vis[c >> 3] & (1 << (c & 7)))
+            for (int j = x->start[k]; j < x->start[k + 1]; j++) bits[size_t(x->byCluster[j]) >> 6] |= 1ull << (x->byCluster[j] & 63);
+    }
+
+    for (size_t w = 0; w < bits.size(); w++)
+    for (uint64_t m = bits[w]; m; m &= m - 1)
+    {
+        unsigned long b; _BitScanForward64(&b, m);
+        const int i = int(w * 64 + b);
         const char* wl = lights + size_t(i) * WlSize;
         if (addedLeafAmbient && (wl[WlFlags] & 1)) continue;
         const int style = *reinterpret_cast<const int*>(wl + WlStyle);
