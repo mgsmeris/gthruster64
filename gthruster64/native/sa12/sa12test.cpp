@@ -268,8 +268,14 @@ int main(int argc, char** argv)
             // the game's path: CMaterialSystem::SetMode calls IShaderAPI::SetMode (it was a stub
             // and the game quit at start); DX level 0 means the adapter's own
             auto* api0 = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+            // the engine's mode-change callback reaches the client DLL: never at the first SetMode
+            static int modeChanges = 0;
+            mgr->AddModeChangeCallback([] { modeChanges++; });
             ShaderDeviceInfo_t m0 = mode; m0.m_nDXLevel = 0;
             bool ok0 = api0->SetMode(w, 0, m0);
+            int afterSetMode = modeChanges;
+            api0->ChangeVideoMode(mode);
+            Check(afterSetMode == 0 && modeChanges == 1, "mode-change callbacks: none at SetMode, one at ChangeVideoMode (as the reference)");
             ShaderDeviceInfo_t m80 = mode; m80.m_nDXLevel = 80;
             bool ok80 = api0->SetMode(w, 0, m80);
             Check(ok0 && ok80 && g_badLog == 0, "IShaderAPI::SetMode makes the device (the game's start-up path)");

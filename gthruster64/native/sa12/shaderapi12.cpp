@@ -736,7 +736,9 @@ public:
         if (device->frame.dev && w && h)
             if (const char* why = device->frame.Resize(w, h)) Say("shaderapi12: video mode %ux%u: %s", w, h, why);
         Say("shaderapi12: video mode %ux%u %s", w, h, info.m_bWindowed ? "windowed" : "fullscreen");
+        if (!info.m_bResizing) InvokeModeChangeCallbacks();     // as CShaderDeviceDx8::ResizeWindow
     }
+    static void InvokeModeChangeCallbacks();
     void BeginFrame() override {}       // per-frame work happens at Present
 public:
     Shadow* shadow = nullptr;
@@ -1936,10 +1938,14 @@ CreateInterfaceFn DeviceMgr::SetMode(void* hwnd, int n, const ShaderDeviceInfo_t
 {
     if (n < 0 || n >= int(adapters.size())) return nullptr;
     SetAdapter(n, 0);
+    // no mode-change callbacks here: the reference runs them only when an existing device
+    // changes mode (CShaderDeviceDx8::ResizeWindow). The engine's callback reaches the client
+    // DLL, which is not loaded at the first SetMode (it crashed in engine.dll on a null g_ClientDLL).
     if (!s_dev.Create(static_cast<HWND>(hwnd), n, adapters[n], mode)) return nullptr;
-    for (auto f : modeCallbacks) f();
     return [](const char* name, int* rc) -> void* { return Sa12CreateInterfaceImpl(name, rc); };
 }
+
+void ShaderApi::InvokeModeChangeCallbacks() { for (auto f : s_mgr.modeCallbacks) f(); }
 
 // CShaderAPIDx8::SetMode: the requested DX level, or the adapter's, clamped to what this API
 // draws (SM2 and SM3 shaders: 90 and 95), then the device through the device manager.
