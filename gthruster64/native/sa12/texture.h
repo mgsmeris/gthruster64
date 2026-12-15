@@ -122,19 +122,41 @@ struct Texture
     }
 };
 
-// Descriptor slots in a CPU-only heap, reused when freed.
+// Descriptor slots in a CPU-only heap, or in a region of a shader-visible heap (texture views,
+// which draws point at directly). Slots are reused when freed; with a fence, once the GPU is past it.
 class DescriptorPool
 {
 public:
     ComPtr<ID3D12DescriptorHeap> heap;
-    UINT size = 0;
+    UINT size = 0, base = 0;
     bool Init(ID3D12Device* dev, D3D12_DESCRIPTOR_HEAP_TYPE t, UINT n)
     {
         D3D12_DESCRIPTOR_HEAP_DESC hd{ t, n, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
         size = dev->GetDescriptorHandleIncrementSize(t);
-        capacity = n; next = 0; freed.clear();
+        base = 0; capacity = n; next = 0; freed.clear(); freed2.clear(); pending.clear();
         return true;
+    }
+    bool InitShared(ID3D12DescriptorHeap* h, UINT increment, UINT first, UINT n)
+    {
+        if (!h) return false;
+        heap = h; size = increment; base = first;
+        capacity = n; next = 0; freed.clear(); freed2.clear(); pending.clear();
+        return true;
+    }
+    // Slots given back with a fence become free once the GPU completed it.
+    void Collect(uint64_t completed)
+    {
+        while (!pending.empty() && pending.front().fence <= completed)
+        {
+            (pending.front().count == 2 ? freed2 : freed).push_back(pending.front().i);
+            pending.pop_front();
+        }
+    }
+    void Give(UINT i, UINT count, uint64_t fence) { if (i != ~0u) pending.push_back({ i, count, fence }); }
+    D3D12_GPU_DESCRIPTOR_HANDLE GpuAt(UINT i) const
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = heap->GetGPUDescriptorHandleForHeapStart(); h.ptr += UINT64(base + i) * size; return h;
     }
     UINT Take(UINT count = 1)
     {
@@ -146,11 +168,13 @@ public:
     void Give(UINT i, UINT count = 1) { if (i == ~0u) return; (count == 2 ? freed2 : freed).push_back(i); }
     D3D12_CPU_DESCRIPTOR_HANDLE At(UINT i) const
     {
-        D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * size; return h;
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(base + i) * size; return h;
     }
 private:
+    struct Pending { UINT i, count; uint64_t fence; };
     UINT capacity = 0, next = 0;
     std::vector<UINT> freed, freed2;
+    std::deque<Pending> pending;
 };
 
 class Textures
@@ -166,7 +190,7 @@ public:
     bool Init(Renderer& rr)
     {
         r = &rr; dev = rr.dev;
-        return srvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1 << 18) && rtvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096)
+        return srvs.InitShared(rr.srvHeap.Get(), rr.srvSize, Renderer::SrvPool, Renderer::SrvPoolSize) && rtvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096)
             && dsvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024);
     }
     void Destroy() { list.clear(); freeSlots.clear(); bytes = 0; dev = nullptr; }
@@ -213,7 +237,7 @@ public:
         Texture* t = Get(h);
         if (!t) return;
         r->retire.Add(std::move(t->res), r->frame->Pending());
-        srvs.Give(t->srv, 2); rtvs.Give(t->rtv); dsvs.Give(t->dsv);
+        srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv); dsvs.Give(t->dsv);
         list[size_t(h) - 1].reset();
         freeSlots.push_back(size_t(h) - 1);
     }
@@ -316,6 +340,7 @@ private:
         t.state = init;
         bytes += dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
         // views
+        srvs.Collect(r->frame->Completed());
         t.srv = srvs.Take(2);
         if (t.srv != ~0u)
         {

@@ -16,6 +16,8 @@
 #include "IHardwareConfigInternal.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imesh.h"
+#include "mathlib/lightdesc.h"
+#include "shaderapi/commandbuffer.h"
 #include "pixelwriter.h"
 #include <cstdlib>
 #include "sa12_hook.h"
@@ -58,6 +60,13 @@ template <class F> static int Slot(F f)
     if (b[4] == 0xA0) { int32_t d; memcpy(&d, b + 5, 4); return d / 8; }
     return -1;
 }
+static int g_badLog = 0;
+// CMeshBuilder::End references materialsystem's index generators; the test never generates indices
+void GenerateSequentialIndexBuffer(unsigned short*, int, int) {}
+void GenerateQuadIndexBuffer(unsigned short*, int, int) {}
+void GeneratePolygonIndexBuffer(unsigned short*, int, int) {}
+void GenerateLineStripIndexBuffer(unsigned short*, int, int) {}
+void GenerateLineLoopIndexBuffer(unsigned short*, int, int) {}
 static void Check(bool ok, const char* what, const char* detail = "")
 {
     printf("  %s  %s%s%s\n", ok ? "PASS" : "FAIL", what, *detail ? ": " : "", detail);
@@ -72,7 +81,7 @@ int main(int argc, char** argv)
     // 1. the export switch, on the installed module mapped without running it
     {
         printf("export switch (%s\\shaderapidx9.dll)\n", bin.c_str());
-        sa12::Sa12SetLog([](const char* l) { printf("    log: %s\n", l); }, nullptr);
+        sa12::Sa12SetLog([](const char* l) { printf("    log: %s\n", l); if (strstr(l, "unknown command") || strstr(l, "not implemented")) g_badLog++; }, nullptr);
         HMODULE m = LoadLibraryExA((bin + "\\shaderapidx9.dll").c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
         Check(m != nullptr, "shaderapidx9.dll mapped");
         if (m)
@@ -248,7 +257,7 @@ int main(int argc, char** argv)
         mode.m_DisplayMode.m_nWidth = 640; mode.m_DisplayMode.m_nHeight = 480; mode.m_bWindowed = true; mode.m_nBackBufferCount = 1;
         std::string groot = bin.substr(0, bin.rfind('\\')); groot = groot.substr(0, groot.rfind('\\'));
         Sa12SetGameRoot(std::wstring(groot.begin(), groot.end()).c_str());
-        SetEnvironmentVariableA("SA12_DEBUG", "1");
+        if (!getenv("SA12_BENCH")) SetEnvironmentVariableA("SA12_DEBUG", "1");   // the benchmark runs without the validation layer
         CreateInterfaceFn f = mgr->SetMode(w, 0, mode);
         Check(f != nullptr, "SetMode made the device and swap chain");
         if (f) Check(f(SHADERAPI_INTERFACE_VERSION, nullptr) == sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr), "SetMode's factory gives the shader API");
@@ -293,6 +302,7 @@ int main(int argc, char** argv)
             FakeMaterial fm{ vt };
             IMaterial* mat = reinterpret_cast<IMaterial*>(&fm);
             api->Bind(mat);
+            api->SetStandardVertexShaderConstants(1.0f);     // c0 = (0, 1, 2, 0.5): the shaders build w from it
             auto fill = [](MeshDesc_t& d, int n, float z)
             {
                 for (int i = 0; i < n; i++)
@@ -449,6 +459,241 @@ int main(int argc, char** argv)
                 errs = Sa12DebugErrors(first, sizeof first);
                 snprintf(d4, sizeof d4, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
                 Check(errs == 0, "D3D12 validation layer: no errors with textures", d4);
+            }
+
+            // 9. dynamic state: occlusion queries, stencil, user clip planes, command buffers, flex mesh
+            printf("state\n");
+            {
+                char d[200];
+                api->Bind(mat);
+                auto tri = [&](int nv)   // nv 3: the triangle (0,0) (100,0) (0,100); 4: the 100x100 square
+                {
+                    IMesh* m = api->GetDynamicMeshEx(mat, g_testFormat, 0, true, nullptr, nullptr);
+                    m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    MeshDesc_t md; m->LockMesh(nv, nv == 3 ? 3 : 6, md);
+                    fill(md, nv, 0);
+                    unsigned short q[6] = { 0, 2, 1, 1, 2, 3 };   // clockwise with y up (Ortho as the reference)
+                    for (int i = 0; i < (nv == 3 ? 3 : 6); i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + q[i]);
+                    m->UnlockMesh(nv, nv == 3 ? 3 : 6, md);
+                    m->Draw();
+                };
+                auto setup = [&]()
+                {
+                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    api->ClearBuffers(true, true, true, 800, 600);
+                    int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);   // one unit per pixel
+                    api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->Ortho(0, 0, bw, bh, -1, 1);
+                    api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity();
+                    api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity();
+                };
+                auto counted = [&](auto draw)
+                {
+                    ShaderAPIOcclusionQuery_t q = api->CreateOcclusionQueryObject();
+                    api->BeginOcclusionQueryDrawing(q);
+                    draw();
+                    api->EndOcclusionQueryDrawing(q);
+                    int n = api->OcclusionQuery_GetNumPixelsRendered(q, false);
+                    for (int tries = 0; n == OCCLUSION_QUERY_RESULT_PENDING && tries < 4; tries++) { dev->Present(); setup(); n = api->OcclusionQuery_GetNumPixelsRendered(q, false); }
+                    if (n == OCCLUSION_QUERY_RESULT_PENDING) n = api->OcclusionQuery_GetNumPixelsRendered(q, true);
+                    api->DestroyOcclusionQueryObject(q);
+                    return n;
+                };
+                setup();
+                int whole = counted([&] { tri(4); });
+                snprintf(d, sizeof d, "%d pixels", whole);
+                Check(whole >= 9900 && whole <= 10100, "occlusion query counts a 100x100 square", d);
+
+                // stencil: mark the triangle, then count the square where the stencil is 1
+                setup();
+                api->SetStencilEnable(true);
+                api->SetStencilCompareFunction(STENCILCOMPARISONFUNCTION_ALWAYS);
+                api->SetStencilPassOperation(STENCILOPERATION_REPLACE);
+                api->SetStencilFailOperation(STENCILOPERATION_KEEP);
+                api->SetStencilZFailOperation(STENCILOPERATION_KEEP);
+                api->SetStencilReferenceValue(1);
+                api->SetStencilTestMask(0xFF); api->SetStencilWriteMask(0xFF);
+                tri(3);
+                api->SetStencilCompareFunction(STENCILCOMPARISONFUNCTION_EQUAL);
+                api->SetStencilPassOperation(STENCILOPERATION_KEEP);
+                int inStencil = counted([&] { tri(4); });
+                api->SetStencilEnable(false);
+                snprintf(d, sizeof d, "%d pixels (the triangle has about 5000)", inStencil);
+                Check(inStencil >= 4800 && inStencil <= 5200, "stencil written by one draw limits the next", d);
+
+                // a user clip plane: x <= 50 keeps 3750 of the triangle's pixels
+                setup();
+                float plane[4] = { -1, 0, 0, -50 };
+                api->SetClipPlane(0, plane);
+                api->EnableClipPlane(0, true);
+                int clipped = counted([&] { tri(3); });
+                api->EnableClipPlane(0, false);
+                snprintf(d, sizeof d, "%d pixels (3750 expected)", clipped);
+                Check(clipped >= 3600 && clipped <= 3900, "user clip plane in world space clips the draw", d);
+
+                // depth override: the square drawn again with depth off still counts; ForceDepthFuncEquals at another z counts nothing
+                setup();
+                tri(4);
+                api->ForceDepthFuncEquals(true);
+                int equalOther = counted([&] {
+                    IMesh* m = api->GetDynamicMeshEx(mat, g_testFormat, 0, true, nullptr, nullptr);
+                    m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    MeshDesc_t md; m->LockMesh(4, 6, md); fill(md, 4, 0.5f);
+                    unsigned short q[6] = { 0, 2, 1, 1, 2, 3 };   // clockwise with y up (Ortho as the reference)
+                    for (int i = 0; i < 6; i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + q[i]);
+                    m->UnlockMesh(4, 6, md); m->Draw(); });
+                api->ForceDepthFuncEquals(false);
+                setup(); tri(4);                     // the square's depth again (counted() may have cleared it)
+                api->ForceDepthFuncEquals(true);
+                int equalSame = counted([&] { tri(4); });
+                api->ForceDepthFuncEquals(false);
+                snprintf(d, sizeof d, "%d pixels at another depth, %d at the same", equalOther, equalSame);
+                Check(equalOther == 0 && equalSame == 10000, "ForceDepthFuncEquals passes only equal depth", d);
+
+                // a command buffer with every command the shaders emit
+                {
+                    static uint8_t cb[1024]; static uint8_t sub[64];
+                    uint8_t* w = cb;
+                    auto put = [&](uint8_t*& q, const void* v, size_t n) { memcpy(q, v, n); q += n; };
+                    auto pi = [&](uint8_t*& q, int v) { put(q, &v, 4); };
+                    uint8_t* sw = sub; pi(sw, CBCMD_SET_PSHINDEX); pi(sw, 0); pi(sw, CBCMD_END);
+                    float c4[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+                    pi(w, CBCMD_SET_PIXEL_SHADER_FLOAT_CONST); pi(w, 10); pi(w, 2); put(w, c4, 32);
+                    pi(w, CBCMD_SET_VERTEX_SHADER_FLOAT_CONST); pi(w, 48); pi(w, 1); put(w, c4, 16);
+                    pi(w, CBCMD_SETPIXELSHADERFOGPARAMS); pi(w, 31);
+                    pi(w, CBCMD_STORE_EYE_POS_IN_PSCONST); pi(w, 40);
+                    pi(w, CBCMD_COMMITPIXELSHADERLIGHTING); pi(w, 20);
+                    pi(w, CBCMD_SETPIXELSHADERSTATEAMBIENTLIGHTCUBE); pi(w, 4);
+                    pi(w, CBCMD_SETAMBIENTCUBEDYNAMICSTATEVERTEXSHADER);
+                    float fs = 1.0f; pi(w, CBCMD_SET_DEPTH_FEATHERING_CONST); pi(w, 13); put(w, &fs, 4);
+                    pi(w, CBCMD_BIND_SHADERAPI_TEXTURE_HANDLE); pi(w, 0); ShaderAPITextureHandle_t none = 0; put(w, &none, sizeof none);
+                    pi(w, CBCMD_JSR); uint8_t* sp = sub; put(w, &sp, sizeof sp);
+                    pi(w, CBCMD_SET_VSHINDEX); pi(w, 0);
+                    pi(w, 2004); pi(w, 0); pi(w, 1);     // GMod: point filtering on sampler 0
+                    pi(w, CBCMD_END);
+                    int before = g_badLog;
+                    api->ExecuteCommandBuffer(cb);
+                    Check(g_badLog == before, "a command buffer with every shader command runs to its end");
+                }
+
+                // GMod's OverrideBlend: ZERO/ZERO blacks out the square over a cleared colour, then releases
+                {
+                    int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
+                    std::vector<uint8_t> img(size_t(bw) * bh * 4);
+                    auto black = [&]() {
+                        api->ReadPixels(0, 0, bw, bh, img.data(), IMAGE_FORMAT_RGBA8888);
+                        int n = 0;
+                        for (size_t i = 0; i < img.size(); i += 4) n += img[i] == 0 && img[i + 1] == 0 && img[i + 2] == 0;
+                        return n;
+                    };
+                    api->ClearColor3ub(10, 20, 30);
+                    setup();
+                    api->OverrideBlend(true, true, SHADER_BLEND_ZERO, SHADER_BLEND_ZERO, SHADER_BLEND_OP_ADD);
+                    api->OverrideBlendAlpha(true, true, SHADER_BLEND_ONE, SHADER_BLEND_ZERO, SHADER_BLEND_OP_ADD);
+                    tri(4);
+                    int over = black();
+                    api->OverrideBlend(false, false, 0, 0, 0);
+                    api->OverrideBlendAlpha(false, false, 0, 0, 0);
+                    setup();
+                    api->OverrideBlend(true, true, SHADER_BLEND_ONE, SHADER_BLEND_ONE, SHADER_BLEND_OP_ADD);   // additive: the cleared colour stays (the material is black)
+                    tri(4);
+                    int off = black();
+                    api->OverrideBlend(false, false, 0, 0, 0);
+                    snprintf(d, sizeof d, "%d black pixels with ZERO/ZERO, %d with ONE/ONE", over, off);
+                    Check(over >= 9900 && over <= 10100 && off < 100, "OverrideBlend and OverrideBlendAlpha", d);
+                }
+                // GMod's FlashlightState_t (0x98 bytes) comes back whole, its extra tail included
+                {
+                    alignas(16) uint8_t fl[0x98];
+                    for (int i = 0; i < 0x98; i++) fl[i] = uint8_t(i * 7 + 1);
+                    VMatrix m; m.Identity(); VMatrix got; ITexture* dt = nullptr;
+                    api->SetFlashlightStateEx(*reinterpret_cast<FlashlightState_t*>(fl), m, nullptr);
+                    const FlashlightState_t& back = api->GetFlashlightStateEx(got, &dt);
+                    Check(memcmp(&back, fl, 0x98) == 0, "FlashlightState_t round trip with GMod's 0x98 bytes");
+                }
+                // GMod's filter and border overrides reach the sampler (validation checks the descriptors)
+                {
+                    ShaderAPITextureHandle_t ft = api->CreateTexture(8, 8, 1, IMAGE_FORMAT_RGBA8888, 4, 1, 0, "filter", "test");
+                    setup();
+                    api->BindTexture(Sampler_t(0), ft);
+                    api->OverrideTextureFilter(true, 1); api->OverrideTextureFilter(false, 3);
+                    api->SetSamplerBorderAddressing(0);
+                    tri(4);
+                    api->OverrideTextureFilter(true, 0); api->OverrideTextureFilter(false, 0);
+                    api->BindTexture(Sampler_t(0), 0);
+                    tri(4);
+                    dev->Present();
+                    api->DeleteTexture(ft);
+                    Check(true, "OverrideTextureFilter and SetSamplerBorderAddressing draw");
+                }
+
+                // lights and the ambient cube, then a draw
+                LightDesc_t l; memset(&l, 0, sizeof l);
+                l.m_Type = MATERIAL_LIGHT_SPOT; l.m_Color.Init(1, 1, 1); l.m_Theta = 0.5f; l.m_Phi = 1.0f; l.m_Attenuation0 = 1;
+                api->SetLight(0, l);
+                l.m_Type = MATERIAL_LIGHT_DIRECTIONAL; api->SetLight(1, l);
+                Vector4D cube[6]; for (auto& c : cube) c.Init(0.2f, 0.2f, 0.2f, 0);
+                api->SetAmbientLightCube(cube);
+                LightState_t ls; api->GetDX9LightState(&ls);
+                snprintf(d, sizeof d, "%d lights, ambient %d", ls.m_nNumLights, ls.m_bAmbientLight ? 1 : 0);
+                Check(ls.m_nNumLights == 2 && ls.m_bAmbientLight, "lights and ambient cube", d);
+                api->DisableAllLocalLights();
+                api->GetDX9LightState(&ls);
+                Check(ls.m_nNumLights == 0, "DisableAllLocalLights");
+
+                // the flex mesh: deltas through CMeshBuilder, on stream 2 of a static mesh's draw
+                IMesh* fm = api->GetFlexMesh();
+                IMesh* model = dev->CreateStaticMesh(g_testFormat, "flexed", nullptr);
+                {
+                    MeshDesc_t md; model->LockMesh(4, 6, md);
+                    fill(md, 4, 0);
+                    unsigned short q[6] = { 0, 2, 1, 1, 2, 3 };   // clockwise with y up (Ortho as the reference)
+                    for (int i = 0; i < 6; i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + q[i]);
+                    model->UnlockMesh(4, 6, md);
+                }
+                for (int frame = 0; frame < 3; frame++)
+                {
+                    setup();
+                    for (int k = 0; k < 3; k++)
+                    {
+                        CMeshBuilder mb;
+                        int offset = 0;
+                        mb.Begin(fm, MATERIAL_HETEROGENOUS, 4, 0, &offset);
+                        for (int i = 0; i < 4; i++) { mb.Position3f(0, 0, 0); mb.NormalDelta3f(0, 0, 0); mb.Wrinkle1f(0); mb.AdvanceVertex(); }
+                        mb.End(false, false);
+                        model->SetFlexMesh(fm, offset);
+                        model->Draw();
+                    }
+                    model->DisableFlexMesh();
+                    dev->Present();
+                }
+                dev->DestroyStaticMesh(model);
+
+                // submission cost: 10,000 draws a frame (static mesh, alternating two textures), calling thread only
+                if (getenv("SA12_BENCH"))
+                {
+                    IMesh* bm = dev->CreateStaticMesh(g_testFormat, "bench", nullptr);
+                    { MeshDesc_t md; bm->LockMesh(4, 6, md); fill(md, 4, 0); unsigned short q[6] = { 0, 2, 1, 1, 2, 3 };
+                      for (int i = 0; i < 6; i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + q[i]); bm->UnlockMesh(4, 6, md); }
+                    ShaderAPITextureHandle_t t1 = api->CreateTexture(4, 4, 1, IMAGE_FORMAT_RGBA8888, 1, 1, 0, "b1", "test");
+                    ShaderAPITextureHandle_t t2 = api->CreateTexture(4, 4, 1, IMAGE_FORMAT_RGBA8888, 1, 1, 0, "b2", "test");
+                    double best = 1e9;
+                    for (int frame = 0; frame < 40; frame++)
+                    {
+                        setup();
+                        LARGE_INTEGER a0, a1, fq; QueryPerformanceCounter(&a0);
+                        for (int k = 0; k < 10000; k++) { api->BindTexture(Sampler_t(0), (k & 1) ? t1 : t2); bm->Draw(); }
+                        QueryPerformanceCounter(&a1); QueryPerformanceFrequency(&fq);
+                        double ms = double(a1.QuadPart - a0.QuadPart) * 1000.0 / double(fq.QuadPart);
+                        if (frame >= 5 && ms < best) best = ms;
+                        dev->Present();
+                    }
+                    printf("  bench: 10,000 draws in %.2f ms on the calling thread (best of 35 frames)\n", best);
+                    api->DeleteTexture(t1); api->DeleteTexture(t2);
+                    dev->DestroyStaticMesh(bm);
+                }
+                int errs2 = Sa12DebugErrors(first, sizeof first);
+                snprintf(d4, sizeof d4, "%d messages%s%s", errs2, errs2 > 0 ? ": " : "", errs2 > 0 ? first : "");
+                Check(errs2 == 0, "D3D12 validation layer: no errors with dynamic state", d4);
             }
         }
         DestroyWindow(w);

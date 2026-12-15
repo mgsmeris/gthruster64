@@ -270,6 +270,7 @@ public:
             desc.m_nFirstVertex = 0; desc.m_nOffset = 0;
             return false;
         }
+        if (dynamic && vertexCount + n > MaxVertices()) { vertexCount = 0; batchV = 0; }   // full: start over (drawn data is already uploaded)
         int first = dynamic ? vertexCount : (append ? vertexCount : 0);
         size_t need = size_t(first + n) * stride;
         if (vtx.size() < need) vtx.resize(need);
@@ -351,6 +352,7 @@ public:
     {
         if (Util() && !Util()->OnSetFlexMesh(this, m, offset)) return;
         flexMesh = static_cast<Mesh*>(m); flexOffset = offset;
+        if (m) m->MarkAsDrawn();      // as the reference: its next fill starts a new batch
     }
     void DisableFlexMesh() override { SetFlexMesh(nullptr, 0); }
     void Spew(int, int, const MeshDesc_t&) override {}

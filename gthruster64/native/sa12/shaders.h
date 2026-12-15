@@ -84,12 +84,14 @@ private:
     pD3DCompile compile = nullptr;
     uint64_t nextId = 0;
 
+public:
     static uint64_t OptionsKey(const sm3::Options& o)
     {
         // alpha func 4 bits, fog 3, clip planes 6, shadow samplers 16, unsigned and signed vertex inputs 16 each
         return uint64_t(o.alphaFunc & 15) | (uint64_t(o.fog & 7) << 4) | (uint64_t(o.clipMask & 63) << 7) | (uint64_t(o.shadowMask & 0xFFFF) << 13)
              | (uint64_t(o.uintInputs & 0xFFFF) << 29) | (uint64_t(o.sintInputs & 0xFFFF) << 45);
     }
+private:
 
     FileEntry* File(const std::string& name)
     {
@@ -144,7 +146,15 @@ private:
             compile = m ? reinterpret_cast<pD3DCompile>(GetProcAddress(m, "D3DCompile")) : nullptr;
         }
         std::string hlsl, err;
-        if (!sm3::Translate(reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / 4, o, hlsl, c->info, err))
+        bool translated = sm3::Translate(reinterpret_cast<const uint32_t*>(bytes.data()), bytes.size() / 4, o, hlsl, c->info, err);
+        // SA12_DUMP=<folder>: every translated shader's HLSL goes there (debugging)
+        if (const char* dump = getenv("SA12_DUMP"); dump && *dump && translated)
+        {
+            char path[600];
+            snprintf(path, sizeof path, "%s\\%s_%d_%d_%llx.hlsl", dump, file.c_str(), st, dyn, (unsigned long long)c->id);
+            if (FILE* f = fopen(path, "wb")) { fwrite(hlsl.data(), 1, hlsl.size(), f); fclose(f); }
+        }
+        if (!translated)
         {
             failed++;
             if (log) log("shaderapi12: %s static %d dynamic %d: conversion failed: %s", file.c_str(), st, dyn, err.c_str());

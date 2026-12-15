@@ -11,15 +11,14 @@
 
 namespace sa12
 {
-// Textures of a draw: 16 pixel samplers, then 4 vertex samplers. key changes whenever any
-// binding or sampler state changes (the table of the last draw is reused while it does not).
+// Textures of a draw: 16 pixel samplers, then 4 vertex samplers, as shader-visible descriptors
+// (each texture keeps its own views in the heap; each sampler state exists once).
 struct TextureSet
 {
-    D3D12_CPU_DESCRIPTOR_HANDLE srv[20] = {};   // ptr 0: nothing bound
+    D3D12_GPU_DESCRIPTOR_HANDLE srv[20] = {};   // ptr 0: nothing bound
+    D3D12_GPU_DESCRIPTOR_HANDLE smp[20] = {};
     uint8_t type[20] = {};                      // 2 = 2D, 3 = cube, 4 = volume
-    D3D12_SAMPLER_DESC smp[20] = {};
     uint32_t depthMask = 0;                     // pixel samplers bound to depth textures (comparison)
-    uint64_t key = 0;
 };
 // The render targets of a draw.
 struct Targets
@@ -41,6 +40,8 @@ struct DrawState
     D3D12_RECT scissor{};
     bool scissorOn = false;
     bool cullCW = false;             // MATERIAL_CULLMODE_CW: mirrored rendering
+    uint64_t snapHash = 0;           // of *snap, without the dynamic-only fields (stencil and alpha refs)
+    uint32_t clipMask = 0;           // user clip planes on (their clip-space planes in fixed[16..39])
     TextureSet* tex = nullptr;
     Targets* rt = nullptr;
 };
@@ -56,18 +57,31 @@ public:
     ComPtr<ID3D12Resource> zero;                 // zeros: missing vertex inputs, no flex mesh
     D3D12_GPU_VIRTUAL_ADDRESS zeroVa = 0;
     // shader-visible descriptor rings (per frame slot thirds)
-    ComPtr<ID3D12DescriptorHeap> srvHeap, smpHeap, cpuHeap;
+    // One shader-visible heap: null views, a small ring for blits, then the textures' own views.
+    ComPtr<ID3D12DescriptorHeap> srvHeap, smpHeap;
     UINT srvSize = 0, smpSize = 0;
-    UINT srvCursor = 0, smpCursor = 0;
-    static constexpr UINT SrvRing = 3 * 65536, SmpRing = 2048;
-    D3D12_CPU_DESCRIPTOR_HANDLE nullSrv[5]{};    // by sampler type: 2 = 2D, 3 = cube, 4 = 3D
-    // pipelines
-    std::unordered_map<std::string, ComPtr<ID3D12PipelineState>> psos;
-    uint64_t generation = ~0ull;                 // list generation the bindings were set for
-    uint64_t targetKey = ~0ull, texKey = ~0ull;
-    UINT texSlot = ~0u;
-    D3D12_GPU_DESCRIPTOR_HANDLE texSrv{}, texSmp{};
+    static constexpr UINT SrvBlit = 8, SrvBlitPerFrame = 1024, SrvPool = 4096, SrvPoolSize = 1u << 19, SmpMax = 2048;
+    UINT blitCursor = SrvBlit;
+    D3D12_GPU_DESCRIPTOR_HANDLE nullSrv[5]{};    // by sampler type: 2 = 2D, 3 = cube, 4 = 3D
+    D3D12_GPU_DESCRIPTOR_HANDLE defaultSmp{}, compareSmp{};
+    std::unordered_map<uint64_t, UINT> samplerIds;
+    // caches: shaders by combo and options, input layouts, pipeline states (all keyed by 64-bit hashes)
+    struct ShaderSlot { uint64_t k1 = ~0ull, k2 = ~0ull; const Compiled* c = nullptr; };
+    std::vector<ShaderSlot> shaderCache = std::vector<ShaderSlot>(8192);
+    struct Layout { D3D12_INPUT_ELEMENT_DESC il[32]; int nil = 0; uint32_t uintIn = 0, sintIn = 0; uint64_t hash = 0; };
+    std::unordered_map<uint64_t, std::unique_ptr<Layout>> layouts;
+    std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos;
+    // what the list has bound (valid while generation matches the list's)
+    uint64_t generation = ~0ull;
+    uint64_t targetKey = ~0ull;
     ID3D12PipelineState* lastPso = nullptr;
+    D3D12_GPU_DESCRIPTOR_HANDLE boundSrv[20]{}, boundSmp[20]{};
+    D3D12_VIEWPORT lastVp{}; D3D12_RECT lastSc{}; UINT lastRef = ~0u;
+    D3D12_VERTEX_BUFFER_VIEW lastVb[4]{}; D3D12_INDEX_BUFFER_VIEW lastIb{}; D3D12_PRIMITIVE_TOPOLOGY lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D12_GPU_VIRTUAL_ADDRESS vsCb = 0, psCb = 0, fixedCb = 0, boundCb[3] = {};
+    int vsCbF = 0, psCbF = 0;
+    float lastFixed[64] = {};
+    uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
     // counters
     uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0;
     std::string lastError;
@@ -77,44 +91,52 @@ public:
         frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
         upload.dev = dev;
         Mesh::s_dev = dev; Mesh::s_retire = &retire;
-        D3D12_DESCRIPTOR_RANGE ranges[4] = {
-            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 16, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 16, 0, 0, 0 },
-            { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 4, 0, 0, 0 } };
-        D3D12_ROOT_PARAMETER rp[7]{};
+        // root: b0 (vertex), b1 (pixel), b2 (both); then one single-descriptor table per sampler
+        // register: pixel t0-15 at 3, pixel s0-15 at 19, vertex t0-3 at 35, vertex s0-3 at 39.
+        // Binding a texture or sampler points its table at that object's own descriptor.
+        D3D12_DESCRIPTOR_RANGE ranges[40];
+        D3D12_ROOT_PARAMETER rp[43]{};
         for (int i = 0; i < 3; i++) { rp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[i].Descriptor.ShaderRegister = UINT(i); }
         rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 40; i++)
         {
+            bool vertex = i >= 32, sampler = vertex ? (i - 32) >= 4 : i >= 16;
+            UINT reg = UINT(vertex ? (i - 32) % 4 : i % 16);
+            ranges[i] = { sampler ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER : D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, reg, 0, 0 };
             rp[3 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             rp[3 + i].DescriptorTable = { 1, &ranges[i] };
-            rp[3 + i].ShaderVisibility = i < 2 ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX;
+            rp[3 + i].ShaderVisibility = vertex ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
         }
-        D3D12_ROOT_SIGNATURE_DESC rd{ 7, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+        D3D12_ROOT_SIGNATURE_DESC rd{ 43, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
         ComPtr<ID3DBlob> b, e;
         if (!serialize || FAILED(serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &b, &e)) ||
             FAILED(dev->CreateRootSignature(0, b->GetBufferPointer(), b->GetBufferSize(), IID_PPV_ARGS(&root))))
             return "root signature not made";
         // descriptor heaps
-        D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SrvRing, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+        D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SrvPool + SrvPoolSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return "SRV heap not made";
-        hd = { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SmpRing, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+        hd = { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SmpMax, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&smpHeap)))) return "sampler heap not made";
-        hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cpuHeap)))) return "CPU heap not made";
         srvSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         smpSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         for (int t = 2; t <= 4; t++)
         {
-            nullSrv[t] = cpuHeap->GetCPUDescriptorHandleForHeapStart();
-            nullSrv[t].ptr += SIZE_T(t) * srvSize;
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             if (t == 2) { sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1; }
             else if (t == 3) { sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; sd.TextureCube.MipLevels = 1; }
             else { sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; sd.Texture3D.MipLevels = 1; }
-            dev->CreateShaderResourceView(nullptr, &sd, nullSrv[t]);
+            dev->CreateShaderResourceView(nullptr, &sd, SrvCpu(UINT(t)));
+            nullSrv[t] = SrvGpu(UINT(t));
         }
+        samplerIds.clear();
+        D3D12_SAMPLER_DESC sd{};
+        sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        sd.MaxLOD = D3D12_FLOAT32_MAX; sd.MaxAnisotropy = 1; sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        defaultSmp = Sampler(sd);
+        sd.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; sd.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        compareSmp = Sampler(sd);
         // the zero buffer
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
         D3D12_RESOURCE_DESC bd{};
@@ -130,8 +152,8 @@ public:
 
     void Destroy()
     {
-        psos.clear(); retire.Clear(); upload.Release();
-        root.Reset(); zero.Reset(); srvHeap.Reset(); smpHeap.Reset(); cpuHeap.Reset();
+        psos.clear(); layouts.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); upload.Release();
+        root.Reset(); zero.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
@@ -142,14 +164,53 @@ public:
         upload.Begin(frame->slot);
         retire.Collect(frame->Completed());
         Mesh::s_frameFence = frame->Pending();
-        srvCursor = (SrvRing / Frame::Frames) * frame->slot;
-        smpCursor = (SmpRing / Frame::Frames) * frame->slot;
+        blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
+        uploadEpoch++;
+    }
+    // The upload memory starts over within the frame (after a mid-frame submit).
+    void UploadsRestart() { upload.Begin(frame->slot); retire.Collect(frame->Completed()); uploadEpoch++; }
+    void ClearShaderCache() { for (auto& e : shaderCache) e = ShaderSlot{}; }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(UINT i) const { D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * srvSize; return h; }
+    D3D12_GPU_DESCRIPTOR_HANDLE SrvGpu(UINT i) const { D3D12_GPU_DESCRIPTOR_HANDLE h = srvHeap->GetGPUDescriptorHandleForHeapStart(); h.ptr += UINT64(i) * srvSize; return h; }
+    // The one descriptor of this sampler state (made on first use; 2048 distinct states at most).
+    D3D12_GPU_DESCRIPTOR_HANDLE Sampler(const D3D12_SAMPLER_DESC& d)
+    {
+        uint64_t h = HashBytes(&d, sizeof d);
+        auto it = samplerIds.find(h);
+        UINT id;
+        if (it != samplerIds.end()) id = it->second;
+        else
+        {
+            if (samplerIds.size() >= SmpMax) { lastError = "more than 2048 sampler states"; return defaultSmp; }
+            id = UINT(samplerIds.size());
+            D3D12_CPU_DESCRIPTOR_HANDLE c = smpHeap->GetCPUDescriptorHandleForHeapStart(); c.ptr += SIZE_T(id) * smpSize;
+            dev->CreateSampler(&d, c);
+            samplerIds.emplace(h, id);
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE g = smpHeap->GetGPUDescriptorHandleForHeapStart(); g.ptr += UINT64(id) * smpSize;
+        return g;
+    }
+    static uint64_t Mix(uint64_t h, uint64_t v)
+    {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h *= 0xFF51AFD7ED558CCDull; h ^= h >> 32;
+        return h;
+    }
+    static uint64_t HashBytes(const void* p, size_t n)
+    {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        uint64_t h = 0xCBF29CE484222325ull ^ n;
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); h = Mix(h, w); }
+        if (i < n) { uint64_t w = 0; memcpy(&w, b + i, n - i); h = Mix(h, w); }
+        return h;
     }
 
     // Upload memory for this frame; large mid-frame uploads (map loads) are submitted early.
     Alloc Temp(const void* src, uint64_t bytes, uint64_t align)
     {
-        if (upload.bytesThisFrame > (512ull << 20)) { frame->Flush(); upload.Begin(frame->slot); retire.Collect(frame->Completed()); }
+        if (upload.bytesThisFrame > (512ull << 20)) { frame->Flush(); UploadsRestart(); }
         Alloc a = upload.Take(bytes, align);
         if (src) memcpy(a.cpu, src, size_t(bytes));
         return a;
@@ -176,7 +237,60 @@ public:
         b.state = s;
     }
 
-    // One mesh draw for the current pass.
+    // The converted shader of a combo with these options; the shader manager is asked only once.
+    const Compiled* Shader(ShaderManager& shaders, const SnapshotTable& names, int name, int st, int dyn, bool pixel, const sm3::Options& o)
+    {
+        uint64_t k1 = (uint64_t(uint32_t(name)) << 32) | uint32_t(st);
+        uint64_t k2 = Mix(Mix(uint64_t(uint32_t(dyn)) * 2 + (pixel ? 1 : 0), ShaderManager::OptionsKey(o)), 0x51);
+        ShaderSlot& e = shaderCache[size_t(Mix(k1, k2) & (shaderCache.size() - 1))];
+        if (e.k1 == k1 && e.k2 == k2) return e.c;
+        e.k1 = k1; e.k2 = k2;
+        e.c = shaders.Get(names.NameOf(name), st, dyn, pixel, o);
+        return e.c;
+    }
+
+    // The input layout of a vertex shader over a vertex format: each input from its element, or zeros.
+    const Layout* InputLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
+    {
+        uint64_t key = Mix(Mix(vs->id, fmt), staticLit ? 1 : 2);
+        auto it = layouts.find(key);
+        if (it != layouts.end()) return it->second.get();
+        auto L = std::make_unique<Layout>();
+        Element el[32];
+        int ne = VertexSpec(fmt, staticLit, el);
+        static const char* const usageName[] = { "POSITION", "BLENDWEIGHT", "BLENDINDICES", "NORMAL", "PSIZE", "TEXCOORD",
+            "TANGENT", "BINORMAL", "TESSFACTOR", "POSITIONT", "COLOR", "FOG", "DEPTH", "SAMPLE" };
+        for (auto& in : vs->info.inputs)
+            for (int i = 0; i < ne; i++)
+                if (el[i].usage == in.usage && el[i].index == in.index)
+                {
+                    if (el[i].type == T_UBYTE4) L->uintIn |= 1u << in.reg;
+                    if (el[i].type == T_SHORT2 || el[i].type == T_SHORT4) L->sintIn |= 1u << in.reg;
+                    break;
+                }
+        uint64_t h = 0x1234;
+        for (auto& in : vs->info.inputs)
+        {
+            if (L->nil >= 32) break;
+            D3D12_INPUT_ELEMENT_DESC d{ usageName[in.usage < 14 ? in.usage : 5], UINT(in.index), DXGI_FORMAT_R32G32B32A32_FLOAT, 3, 0,
+                D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
+            bool uintIn = (L->uintIn >> in.reg) & 1, sintIn = (L->sintIn >> in.reg) & 1;
+            for (int i = 0; i < ne; i++)
+                if (el[i].usage == in.usage && el[i].index == in.index)
+                {
+                    d.Format = DeclFormat(el[i].type); d.InputSlot = el[i].stream; d.AlignedByteOffset = el[i].offset;
+                    break;
+                }
+            if (d.InputSlot == 3) d.Format = uintIn ? DXGI_FORMAT_R32G32B32A32_UINT : sintIn ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+            L->il[L->nil++] = d;
+            h = Mix(h, (uint64_t(d.InputSlot) << 56) ^ (uint64_t(d.Format) << 40) ^ (uint64_t(d.AlignedByteOffset) << 16) ^ (uint64_t(in.usage) << 8) ^ d.SemanticIndex);
+        }
+        L->hash = h;
+        return (layouts[key] = std::move(L)).get();
+    }
+
+    // One mesh draw for the current pass. Every binding is set only when it differs from the
+    // list's; pipelines, layouts and shaders come from caches keyed by 64-bit hashes.
     void Draw(Mesh* mesh, const CPrimList* lists, int n, const DrawState& st, ShaderManager& shaders, const SnapshotTable& names)
     {
         const Snapshot& s = *st.snap;
@@ -200,63 +314,30 @@ public:
         else vb[2] = { zeroVa, 256, 0 };
         vb[3] = { zeroVa, 256, 0 };
 
-        // shaders
-        Element el[32];
-        int ne = VertexSpec(vm->format, staticLit, el);
+        // shaders and input layout
         sm3::Options vo{}, po{};
-        const Compiled* vs = shaders.Get(names.NameOf(s.vs), s.vsStatic, st.vsIndex, false, vo);
-        if (vs && !vs->code.empty())
+        vo.clipMask = st.clipMask;
+        const Compiled* vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
+        if (!vs || vs->code.empty()) { skipped++; return; }
+        const Layout* L = InputLayout(vs, vm->format, staticLit);
+        if (L->uintIn || L->sintIn)
         {
-            for (auto& in : vs->info.inputs)
-                for (int i = 0; i < ne; i++)
-                    if (el[i].usage == in.usage && el[i].index == in.index)
-                    {
-                        if (el[i].type == T_UBYTE4) vo.uintInputs |= 1u << in.reg;
-                        if (el[i].type == T_SHORT2 || el[i].type == T_SHORT4) vo.sintInputs |= 1u << in.reg;
-                        break;
-                    }
-            if (vo.uintInputs || vo.sintInputs) vs = shaders.Get(names.NameOf(s.vs), s.vsStatic, st.vsIndex, false, vo);
+            vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
+            vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
         }
         if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
         po.shadowMask = st.tex ? st.tex->depthMask : 0;
-        const Compiled* ps = shaders.Get(names.NameOf(s.ps), s.psStatic, st.psIndex, true, po);
+        const Compiled* ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
         if (!vs || vs->code.empty() || !ps || ps->code.empty()) { skipped++; return; }
 
-        // input layout: each input of the vertex shader from its element, or zeros
-        D3D12_INPUT_ELEMENT_DESC il[32];
-        static const char* const usageName[] = { "POSITION", "BLENDWEIGHT", "BLENDINDICES", "NORMAL", "PSIZE", "TEXCOORD",
-            "TANGENT", "BINORMAL", "TESSFACTOR", "POSITIONT", "COLOR", "FOG", "DEPTH", "SAMPLE" };
-        int nil = 0;
-        std::string key;
-        key.reserve(160);
-        for (auto& in : vs->info.inputs)
-        {
-            if (nil >= 32) break;
-            D3D12_INPUT_ELEMENT_DESC d{ usageName[in.usage < 14 ? in.usage : 5], UINT(in.index), DXGI_FORMAT_R32G32B32A32_FLOAT, 3, 0,
-                D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
-            bool uintIn = (vo.uintInputs >> in.reg) & 1, sintIn = (vo.sintInputs >> in.reg) & 1;
-            for (int i = 0; i < ne; i++)
-                if (el[i].usage == in.usage && el[i].index == in.index)
-                {
-                    d.Format = DeclFormat(el[i].type); d.InputSlot = el[i].stream; d.AlignedByteOffset = el[i].offset;
-                    break;
-                }
-            if (d.InputSlot == 3) d.Format = uintIn ? DXGI_FORMAT_R32G32B32A32_UINT : sintIn ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
-            il[nil++] = d;
-            char b[24];
-            snprintf(b, sizeof b, "%d.%d.%d.%d.%u|", int(d.InputSlot), int(d.Format), int(d.AlignedByteOffset), in.usage, d.SemanticIndex);
-            key += b;
-        }
         D3D12_PRIMITIVE_TOPOLOGY topo = Topology(mesh->type);
         D3D12_PRIMITIVE_TOPOLOGY_TYPE tt = topo == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
             : (topo == D3D_PRIMITIVE_TOPOLOGY_LINELIST || topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
             : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        key.append(reinterpret_cast<const char*>(&s), sizeof s);
-        char tail[64];
         DXGI_FORMAT rtf = st.rt ? st.rt->rtvFormat : DXGI_FORMAT_B8G8R8A8_UNORM, dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
-        snprintf(tail, sizeof tail, "|%llx.%llx.%d.%d.%d.%d", (unsigned long long)vs->id, (unsigned long long)ps->id, int(tt), st.cullCW ? 1 : 0, int(rtf), int(dsf));
-        key += tail;
-        ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, il, nil, tt, st.cullCW, rtf, dsf);
+        uint64_t key = Mix(Mix(Mix(st.snapHash, vs->id), Mix(ps->id, L->hash)),
+                           (uint64_t(tt) << 40) ^ (uint64_t(st.cullCW) << 32) ^ (uint64_t(rtf) << 16) ^ uint64_t(dsf));
+        ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, dsf);
         if (!pso) { skipped++; return; }
 
         // bindings
@@ -267,7 +348,10 @@ public:
             l->SetGraphicsRootSignature(root.Get());
             ID3D12DescriptorHeap* h[2] = { srvHeap.Get(), smpHeap.Get() };
             l->SetDescriptorHeaps(2, h);
-            lastPso = nullptr; targetKey = ~0ull; texKey = ~0ull;
+            lastPso = nullptr; targetKey = ~0ull; lastRef = ~0u; lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+            memset(boundSrv, 0, sizeof boundSrv); memset(boundSmp, 0, sizeof boundSmp);
+            memset(&lastVp, 0, sizeof lastVp); memset(&lastSc, 0, sizeof lastSc);
+            memset(lastVb, 0, sizeof lastVb); memset(&lastIb, 0, sizeof lastIb); memset(boundCb, 0, sizeof boundCb);
         }
         if (st.rt && st.rt->key != targetKey)
         {
@@ -275,21 +359,25 @@ public:
             l->OMSetRenderTargets(st.rt->rtv.ptr ? 1 : 0, st.rt->rtv.ptr ? &st.rt->rtv : nullptr, FALSE, st.rt->dsv.ptr ? &st.rt->dsv : nullptr);
         }
         if (pso != lastPso) { l->SetPipelineState(pso); lastPso = pso; }
-        l->RSSetViewports(1, &st.viewport);
+        if (memcmp(&st.viewport, &lastVp, sizeof lastVp)) { l->RSSetViewports(1, &st.viewport); lastVp = st.viewport; }
         UINT tw = st.rt && st.rt->width ? st.rt->width : frame->width, th = st.rt && st.rt->height ? st.rt->height : frame->height;
         D3D12_RECT sc = st.scissorOn ? st.scissor : D3D12_RECT{ 0, 0, LONG(tw), LONG(th) };
-        l->RSSetScissorRects(1, &sc);
-        if (s.stencil) l->OMSetStencilRef(s.stencilRef);
-        // constants: c starts at byte 272; ci and cb come first
+        if (memcmp(&sc, &lastSc, sizeof sc)) { l->RSSetScissorRects(1, &sc); lastSc = sc; }
+        if (s.stencil && s.stencilRef != lastRef) { l->OMSetStencilRef(s.stencilRef); lastRef = s.stencilRef; }
+        // constants (c starts at byte 272; ci and cb come first), uploaded when they changed
         Constants& c = *st.c;
-        l->SetGraphicsRootConstantBufferView(0, ConstantBuffer(c.vsInt, c.vsBool, c.vs, vs->info.constF));
-        l->SetGraphicsRootConstantBufferView(1, ConstantBuffer(c.psInt, c.psBool, c.ps, ps->info.constF));
-        l->SetGraphicsRootConstantBufferView(2, Temp(st.fixed, sizeof st.fixed, 256).va);
+        if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; vsCb = psCb = fixedCb = 0; }
+        if (c.vsDirty || !vsCb || vs->info.constF > vsCbF) { vsCbF = (std::max)(vs->info.constF, 1); vsCb = ConstantBuffer(c.vsInt, c.vsBool, c.vs, vsCbF); c.vsDirty = false; }
+        if (c.psDirty || !psCb || ps->info.constF > psCbF) { psCbF = (std::max)(ps->info.constF, 1); psCb = ConstantBuffer(c.psInt, c.psBool, c.ps, psCbF); c.psDirty = false; }
+        if (!fixedCb || memcmp(st.fixed, lastFixed, sizeof lastFixed)) { fixedCb = Temp(st.fixed, sizeof st.fixed, 256).va; memcpy(lastFixed, st.fixed, sizeof lastFixed); }
+        if (boundCb[0] != vsCb) { l->SetGraphicsRootConstantBufferView(0, vsCb); boundCb[0] = vsCb; }
+        if (boundCb[1] != psCb) { l->SetGraphicsRootConstantBufferView(1, psCb); boundCb[1] = psCb; }
+        if (boundCb[2] != fixedCb) { l->SetGraphicsRootConstantBufferView(2, fixedCb); boundCb[2] = fixedCb; }
         BindTextures(l, st.tex, ps->info, vs->info);
-        l->IASetVertexBuffers(0, 4, vb);
-        l->IASetPrimitiveTopology(topo);
+        if (memcmp(vb, lastVb, sizeof lastVb)) { l->IASetVertexBuffers(0, 4, vb); memcpy(lastVb, vb, sizeof lastVb); }
+        if (topo != lastTopo) { l->IASetPrimitiveTopology(topo); lastTopo = topo; }
         bool indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
-        if (indexed) l->IASetIndexBuffer(&ib);
+        if (indexed && memcmp(&ib, &lastIb, sizeof ib)) { l->IASetIndexBuffer(&ib); lastIb = ib; }
         for (int i = 0; i < n; i++)
         {
             if (lists[i].m_NumIndices <= 0) continue;
@@ -319,11 +407,11 @@ public:
             pd.NumRenderTargets = 1; pd.RTVFormats[0] = dstFormat; pd.SampleDesc.Count = 1;
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) { lastError = "blit pipeline not made"; return false; }
         }
-        UINT third = SrvRing / Frame::Frames;
-        if (srvCursor + 1 > third * (frame->slot + 1)) srvCursor = third * frame->slot;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srvHeap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(srvCursor) * srvSize;
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu = srvHeap->GetGPUDescriptorHandleForHeapStart(); gpu.ptr += UINT64(srvCursor) * srvSize;
-        srvCursor++;
+        UINT ringStart = SrvBlit + SrvBlitPerFrame * frame->slot;
+        if (blitCursor < ringStart || blitCursor >= ringStart + SrvBlitPerFrame) blitCursor = ringStart;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = SrvCpu(blitCursor);
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = SrvGpu(blitCursor);
+        blitCursor++;
         D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = srcFormat; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
@@ -400,51 +488,22 @@ private:
         return a.va;
     }
 
-    // The texture tables of a draw: views and samplers copied into this frame's ring, or the last
-    // draw's tables when nothing changed.
+    // Each sampler register the shaders declare points at its texture's view and its sampler
+    // state, or at a null view of the declared type and the default sampler.
     void BindTextures(ID3D12GraphicsCommandList* l, const TextureSet* t, const sm3::Info& psi, const sm3::Info& vsi)
     {
-        uint64_t key = t ? t->key : 0;
-        uint8_t types[20];
-        for (int i = 0; i < 16; i++) types[i] = psi.samplerType[i];
-        for (int i = 0; i < 4; i++) types[16 + i] = vsi.samplerType[i];
-        uint64_t typeKey = 0;
-        for (int i = 0; i < 20; i++) typeKey = typeKey * 5 + types[i];
-        key = key * 0x9E3779B97F4A7C15ull ^ typeKey;
-        if (key == texKey && texSlot == frame->slot)
-        {
-            l->SetGraphicsRootDescriptorTable(3, texSrv); l->SetGraphicsRootDescriptorTable(5, D3D12_GPU_DESCRIPTOR_HANDLE{ texSrv.ptr + UINT64(16) * srvSize });
-            l->SetGraphicsRootDescriptorTable(4, texSmp); l->SetGraphicsRootDescriptorTable(6, D3D12_GPU_DESCRIPTOR_HANDLE{ texSmp.ptr + UINT64(16) * smpSize });
-            return;
-        }
-        UINT third = SrvRing / Frame::Frames, sthird = SmpRing / Frame::Frames;
-        if (srvCursor + 20 > third * (frame->slot + 1)) srvCursor = third * frame->slot;
-        if (smpCursor + 20 > sthird * (frame->slot + 1)) smpCursor = sthird * frame->slot;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu = srvHeap->GetGPUDescriptorHandleForHeapStart();
-        cpu.ptr += SIZE_T(srvCursor) * srvSize; gpu.ptr += UINT64(srvCursor) * srvSize;
-        D3D12_CPU_DESCRIPTOR_HANDLE scpu = smpHeap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_GPU_DESCRIPTOR_HANDLE sgpu = smpHeap->GetGPUDescriptorHandleForHeapStart();
-        scpu.ptr += SIZE_T(smpCursor) * smpSize; sgpu.ptr += UINT64(smpCursor) * smpSize;
         for (int i = 0; i < 20; i++)
         {
-            int want = types[i] >= 2 && types[i] <= 4 ? types[i] : 2;
-            D3D12_CPU_DESCRIPTOR_HANDLE src = t && t->srv[i].ptr && t->type[i] == want ? t->srv[i] : nullSrv[want];
-            dev->CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE{ cpu.ptr + SIZE_T(i) * srvSize }, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            D3D12_SAMPLER_DESC d{};
-            if (t && t->srv[i].ptr) d = t->smp[i];
-            else
-            {
-                d.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; d.AddressU = d.AddressV = d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                d.MaxLOD = D3D12_FLOAT32_MAX; d.MaxAnisotropy = 1; d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                if (i < 16 && t && (t->depthMask >> i & 1)) { d.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; d.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; }
-            }
-            dev->CreateSampler(&d, D3D12_CPU_DESCRIPTOR_HANDLE{ scpu.ptr + SIZE_T(i) * smpSize });
+            int type = i < 16 ? psi.samplerType[i] : vsi.samplerType[i - 16];
+            if (!type) continue;
+            int want = type >= 2 && type <= 4 ? type : 2;
+            bool has = t && t->srv[i].ptr && t->type[i] == want;
+            D3D12_GPU_DESCRIPTOR_HANDLE srv = has ? t->srv[i] : nullSrv[want];
+            D3D12_GPU_DESCRIPTOR_HANDLE smp = has ? t->smp[i] : (i < 16 && t && (t->depthMask >> i & 1)) ? compareSmp : defaultSmp;
+            UINT srvParam = i < 16 ? 3 + UINT(i) : 35 + UINT(i - 16), smpParam = i < 16 ? 19 + UINT(i) : 39 + UINT(i - 16);
+            if (boundSrv[i].ptr != srv.ptr) { l->SetGraphicsRootDescriptorTable(srvParam, srv); boundSrv[i] = srv; }
+            if (boundSmp[i].ptr != smp.ptr) { l->SetGraphicsRootDescriptorTable(smpParam, smp); boundSmp[i] = smp; }
         }
-        srvCursor += 20; smpCursor += 20;
-        texKey = key; texSlot = frame->slot; texSrv = gpu; texSmp = sgpu;
-        l->SetGraphicsRootDescriptorTable(3, gpu); l->SetGraphicsRootDescriptorTable(5, D3D12_GPU_DESCRIPTOR_HANDLE{ gpu.ptr + UINT64(16) * srvSize });
-        l->SetGraphicsRootDescriptorTable(4, sgpu); l->SetGraphicsRootDescriptorTable(6, D3D12_GPU_DESCRIPTOR_HANDLE{ sgpu.ptr + UINT64(16) * smpSize });
     }
 
     static D3D12_COMPARISON_FUNC Cmp(int f)      // ShaderDepthFunc_t / ShaderStencilFunc_t order
@@ -491,7 +550,7 @@ private:
         return op[o < 5 ? o : 0];
     }
 
-    ID3D12PipelineState* Pipeline(const std::string& key, const Snapshot& s, const Compiled* vs, const Compiled* ps,
+    ID3D12PipelineState* Pipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps,
         const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, DXGI_FORMAT rtf, DXGI_FORMAT dsf)
     {
         auto it = psos.find(key);

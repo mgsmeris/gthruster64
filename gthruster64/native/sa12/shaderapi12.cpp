@@ -42,6 +42,11 @@
 #include "vtf/vtf.h"
 #include "pixelwriter.h"
 #include "texture.h"
+#include "queries.h"
+#include "shaderapi/commandbuffer.h"
+#include "mathlib/lightdesc.h"
+#include "renderparm.h"
+#include "materialsystem/ishadersystem_declarations.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -387,8 +392,9 @@ public:
     int GetVertexTextureCount() const override { return 4; }
     int GetMaxVertexTextureDimension() const override { return 16384; }
     int MaxTextureDepth() const override { return 2048; }
-    HDRType_t GetHDRType() const override { return hdrEnabled ? HDR_TYPE_FLOAT : HDR_TYPE_NONE; }
-    HDRType_t GetHardwareHDRType() const override { return HDR_TYPE_FLOAT; }
+    // integer HDR, as the reference picks it unless mat_hdr_level is 3 (shaders tone-map for it)
+    HDRType_t GetHDRType() const override { return hdrEnabled ? HDR_TYPE_INTEGER : HDR_TYPE_NONE; }
+    HDRType_t GetHardwareHDRType() const override { return HDR_TYPE_INTEGER; }
     bool SupportsPixelShaders_2_b() const override { return true; }
     bool SupportsStreamOffset() const override { return true; }
     int StencilBufferBits() const override { return 8; }
@@ -595,9 +601,11 @@ public:
     Frame frame;
     Renderer render;
     Textures tex;
+    Queries queries;
 
     bool Create(HWND w, int n, Adapter& a, const ShaderDeviceInfo_t& m)
     {
+        queries.Destroy();
         tex.Destroy();
         render.Destroy();
         frame.Destroy();
@@ -633,6 +641,7 @@ public:
             return false;
         }
         if (!tex.Init(render)) { Say("shaderapi12: texture descriptor heaps not made"); render.Destroy(); frame.Destroy(); return false; }
+        if (!queries.Init(frame.dev.Get())) Say("shaderapi12: occlusion queries not available");
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
     }
@@ -720,7 +729,7 @@ public:
     MaterialFogMode_t sceneFog = MATERIAL_FOG_NONE;
 
     // ---- drawing: the mesh hands its draw here; the material then calls BeginPass/RenderPass
-    void Bind(IMaterial* m) override { material = m; }
+    void Bind(IMaterial* m) override { material = m; vertexLit = m && m->IsVertexLit(); }
     IMesh* GetDynamicMesh(IMaterial* m, int bones, bool buffered, IMesh* vo, IMesh* io) override
     {
         return GetDynamicMeshEx(m, 0, bones, buffered, vo, io);
@@ -771,12 +780,31 @@ public:
     {
         if (!cur.mesh) return;
         Frame& f = device->frame;
-        xf.CommitFastClip(xf.Top(Transforms::View));
+        xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
         float fog[4];
         FogParams(fog);
         xf.Commit(consts, fog, fogZ);
+        if (vertexLit) CommitVertexLighting();
+        {
+            // VERTEX_SHADER_FLEXSCALE: 1 when stream 2 holds flex deltas (as SetVertexStreamState does)
+            Mesh* vm = cur.mesh->vertexOverride ? cur.mesh->vertexOverride : cur.mesh;
+            float c[4] = { vm->flexMesh ? 1.0f : 0.0f, vm->flexMesh ? 1.0f : 0.0f, 0, 0 };
+            consts.SetVs(VERTEX_SHADER_FLEXSCALE, c, 1);
+        }
         DrawState st;
-        st.snap = &s_snapshots.Get(pass);
+        eff = s_snapshots.Get(pass);
+        ApplyDynamicState(eff);
+        st.snap = &eff;
+        if (memcmp(&eff, &hashedSnap, sizeof eff))
+        {
+            // the pipeline key: the state without the refs, which are dynamic (OMSetStencilRef, b2)
+            hashedSnap = eff;
+            Snapshot k = eff; k.alphaRef = 0; k.stencilRef = 0;
+            snapHash = Renderer::HashBytes(&k, sizeof k);
+        }
+        st.snapHash = snapHash;
+        st.clipMask = clipEnabled & 0x3F;
+        if (st.clipMask) CommitClipPlanes(st);
         st.vsIndex = vsIndex; st.psIndex = psIndex;
         st.c = &consts;
         if (viewportSet && viewport.m_nWidth > 0)
@@ -796,6 +824,529 @@ public:
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
     }
 
+    // ---- dynamic render state over the snapshot's: overrides, stencil, user clip planes
+    Snapshot eff{};
+    bool vertexLit = false;
+    bool ovDepth = false, ovDepthOn = false, ovAlpha = false, ovAlphaOn = false, ovColor = false, ovColorOn = false, depthEquals = false;
+    bool ovBlend = false, ovBlendOn = false, ovBlendA = false, ovBlendAOn = false;
+    uint8_t ovSrc = 0, ovDst = 0, ovOp = 0, ovSrcA = 0, ovDstA = 0, ovOpA = 0;
+    struct { bool on = false; uint8_t func = SHADER_STENCILFUNC_ALWAYS, pass = SHADER_STENCILOP_KEEP, fail = SHADER_STENCILOP_KEEP, zfail = SHADER_STENCILOP_KEEP;
+             uint8_t ref = 0; uint32_t mask = ~0u, write = ~0u; } stc;
+
+    void ApplyDynamicState(Snapshot& e) const
+    {
+        if (ovDepth) { e.zTest = ovDepthOn; e.zWrite = ovDepthOn && e.zWrite; }
+        if (depthEquals) { e.zFunc = SHADER_DEPTHFUNC_EQUAL; e.zWrite = 0; }
+        if (ovAlpha) e.alphaWrite = ovAlphaOn;
+        if (alphaToCoverage && e.alphaTest) e.alphaToCoverage = 1;
+        if (ovColor) e.colorWrite = ovColorOn;
+        if (ovBlend)
+        {
+            e.blend = ovBlendOn; e.src = ovSrc; e.dst = ovDst; e.op = ovOp;
+            if (!e.blendSeparate) { e.srcA = ovSrc; e.dstA = ovDst; e.opA = ovOp; }
+        }
+        if (ovBlendA)
+        {
+            if (!e.blendSeparate && !ovBlendAOn) { e.srcA = e.src; e.dstA = e.dst; e.opA = e.op; }
+            e.blendSeparate = ovBlendAOn;
+            if (ovBlendAOn) { e.srcA = ovSrcA; e.dstA = ovDstA; e.opA = ovOpA; }
+        }
+        // the dynamic stencil state (render.SetStencil* and the material system's) wins over the shadow's
+        if (stc.on)
+        {
+            e.stencil = 1; e.stencilFunc = stc.func; e.stencilPass = stc.pass; e.stencilFail = stc.fail; e.stencilZFail = stc.zfail;
+            e.stencilRef = stc.ref; e.stencilMask = stc.mask & 0xFF; e.stencilWriteMask = stc.write & 0xFF;
+        }
+        else if (!e.stencil) { e.stencilFunc = SHADER_STENCILFUNC_ALWAYS; e.stencilPass = e.stencilFail = e.stencilZFail = SHADER_STENCILOP_KEEP; e.stencilRef = 0; e.stencilMask = e.stencilWriteMask = 0xFF; }
+    }
+    void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; }
+    void OverrideAlphaWriteEnable(bool on, bool w) override { ovAlpha = on; ovAlphaOn = w; }
+    void OverrideColorWriteEnable(bool on, bool w) override { ovColor = on; ovColorOn = w; }
+    void ForceDepthFuncEquals(bool b) override { depthEquals = b; }
+    // GMod: blend state over the shadow's until released (render.OverrideBlend); ops beyond MAX are ADD
+    static uint8_t BlendOpOf(int op) { return uint8_t(op >= SHADER_BLEND_OP_ADD && op <= SHADER_BLEND_OP_MAX ? op : SHADER_BLEND_OP_ADD); }
+    static uint8_t FactorOf(int f) { return uint8_t(f >= SHADER_BLEND_ZERO && f <= SHADER_BLEND_ONE_MINUS_SRC_COLOR ? f : SHADER_BLEND_ONE); }
+    void OverrideBlend(bool on, bool enable, int src, int dst, int op) override
+    {
+        ovBlend = on; ovBlendOn = enable; ovSrc = FactorOf(src); ovDst = FactorOf(dst); ovOp = BlendOpOf(op);
+    }
+    void OverrideBlendAlpha(bool on, bool enable, int src, int dst, int op) override
+    {
+        ovBlendA = on; ovBlendAOn = enable; ovSrcA = FactorOf(src); ovDstA = FactorOf(dst); ovOpA = BlendOpOf(op);
+    }
+    // GMod: min (bMin) or mag and mip filter for every texture bound from now on; 0 none, 1 point,
+    // 2 linear, 3 anisotropic (D3DTEXTUREFILTERTYPE)
+    int ovMinFilter = 0, ovMagFilter = 0;
+    void OverrideTextureFilter(bool bMin, int filter) override
+    {
+        int& f = bMin ? ovMinFilter : ovMagFilter;
+        if (filter < 0 || filter > 3) filter = 0;
+        if (f != filter) { f = filter; texVersion++; }
+    }
+    // Per sampler, until another texture is bound there: border addressing (GMod's
+    // SetSamplerBorderAddressing) and point filtering (command 2004: 1 all filters, 2 mag only).
+    uint8_t stageBorder[16] = {}, stagePoint[16] = {};
+    void SetSamplerBorderAddressing(int n) override
+    {
+        if (n >= 0 && n < 16 && !stageBorder[n]) { stageBorder[n] = 1; texVersion++; }
+    }
+    // The sampler of a bound texture with the overrides applied.
+    D3D12_SAMPLER_DESC StageSampler(int i, const Texture* t) const
+    {
+        D3D12_SAMPLER_DESC d = T().Sampler(t, t->depthTarget, anisotropy);
+        if (t->depthTarget) return d;
+        if (i < 16 && stageBorder[i])
+        {
+            d.AddressU = d.AddressV = d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+            if (!t->sampler.border) d.BorderColor[0] = d.BorderColor[1] = d.BorderColor[2] = d.BorderColor[3] = 0.0f;   // D3D9's default
+        }
+        int point = i < 16 ? stagePoint[i] : 0;
+        if (!ovMinFilter && !ovMagFilter && !point) return d;
+        bool aniso = d.Filter == D3D12_FILTER_ANISOTROPIC;
+        int mn = aniso ? 3 : D3D12_DECODE_MIN_FILTER(d.Filter) == D3D12_FILTER_TYPE_LINEAR ? 2 : 1;
+        int mg = aniso ? 3 : D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_LINEAR ? 2 : 1;
+        int mp = aniso ? 2 : D3D12_DECODE_MIP_FILTER(d.Filter) == D3D12_FILTER_TYPE_LINEAR ? 2 : 1;
+        if (ovMinFilter) mn = ovMinFilter;
+        if (ovMagFilter) { mg = ovMagFilter; if (t->mips > 1) mp = ovMagFilter == 3 ? 2 : ovMagFilter; }
+        if (point == 1) mn = mg = mp = 1;
+        else if (point == 2) mg = 1;
+        if ((mn == 3 || mg == 3) && anisotropy > 1 && mn != 1 && mg != 1) { d.Filter = D3D12_FILTER_ANISOTROPIC; d.MaxAnisotropy = UINT(anisotropy); }
+        else
+        {
+            d.Filter = D3D12_ENCODE_BASIC_FILTER(mn >= 2 ? 1 : 0, mg >= 2 ? 1 : 0, mp >= 2 ? 1 : 0, 0);
+            d.MaxAnisotropy = 1;
+        }
+        return d;
+    }
+    // stencil: StencilOperation_t and StencilComparisonFunction_t are D3D's, one above ours
+    static uint8_t Dyn(int v) { return uint8_t(v > 0 ? v - 1 : 0); }
+    void SetStencilEnable(bool b) override { stc.on = b; }
+    void SetStencilFailOperation(StencilOperation_t o) override { stc.fail = Dyn(o); }
+    void SetStencilZFailOperation(StencilOperation_t o) override { stc.zfail = Dyn(o); }
+    void SetStencilPassOperation(StencilOperation_t o) override { stc.pass = Dyn(o); }
+    void SetStencilCompareFunction(StencilComparisonFunction_t f) override { stc.func = Dyn(f); }
+    void SetStencilReferenceValue(int r) override { stc.ref = uint8_t(r); }
+    void SetStencilTestMask(uint32 m) override { stc.mask = m; }
+    void SetStencilWriteMask(uint32 m) override { stc.write = m; }
+    void ClearStencilBufferRectangle(int x0, int y0, int x1, int y1, int value) override
+    {
+        if (!device->frame.dev) return;
+        UpdateTargets();
+        if (!targets.dsv.ptr) return;
+        D3D12_RECT rc{ LONG(x0), LONG(y0), LONG(x1), LONG(y1) };
+        rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
+        if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+        device->frame.List()->ClearDepthStencilView(targets.dsv, D3D12_CLEAR_FLAG_STENCIL, 1.0f, UINT8(value), 1, &rc);
+    }
+    // the material system draws a quad that obeys the stencil state (as the reference does)
+    void ClearBuffersObeyStencil(bool color, bool depth) override { ClearBuffersObeyStencilEx(color, color, depth); }
+    void ClearBuffersObeyStencilEx(bool color, bool alpha, bool depth) override
+    {
+        if (!color && !alpha && !depth) return;
+        if (IShaderUtil* u = Util()) { uint32_t saved = clipEnabled; clipEnabled = 0; u->DrawClearBufferQuad(clear[0] * 255, clear[1] * 255, clear[2] * 255, clear[3] * 255, color, alpha, depth); clipEnabled = saved; }
+    }
+    void PerformFullScreenStencilOperation() override
+    {
+        if (IShaderUtil* u = Util()) { uint32_t saved = clipEnabled; clipEnabled = 0; u->DrawClearBufferQuad(0, 0, 0, 0, false, false, false); clipEnabled = saved; }
+    }
+
+    // user clip planes: world-space planes into clip space, as CommitUserClipPlanes does
+    float clipWorld[6][4] = {};
+    uint32_t clipEnabled = 0;
+    bool clipOverride = false;
+    M4 clipTransform = M4::Identity();
+    MaterialHeightClipMode_t heightClip = MATERIAL_HEIGHTCLIPMODE_DISABLE;
+    float heightZ = 0;
+    void SetClipPlane(int i, const float* p) override
+    {
+        if (i < 0 || i >= 6) return;
+        clipWorld[i][0] = p[0]; clipWorld[i][1] = p[1]; clipWorld[i][2] = p[2]; clipWorld[i][3] = -p[3];
+    }
+    void EnableClipPlane(int i, bool b) override { if (i >= 0 && i < 6) { if (b) clipEnabled |= 1u << i; else clipEnabled &= ~(1u << i); } }
+    void EnableUserClipTransformOverride(bool b) override { clipOverride = b; xf.fastClipDirty = true; }
+    void UserClipTransform(const VMatrix& m) override
+    {
+        for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) clipTransform.m[r][c] = m.m[c][r];   // VMatrix is the transpose
+        if (clipOverride) xf.fastClipDirty = true;
+    }
+    void CommitClipPlanes(DrawState& st)
+    {
+        M4 inv, m = Mul(clipOverride ? clipTransform : xf.Top(Transforms::View), xf.Projection_());
+        if (!Inverse(m, inv)) { st.clipMask = 0; return; }
+        M4 it = Transpose(inv);
+        for (int i = 0; i < 6; i++)
+            if (st.clipMask >> i & 1)
+            {
+                // D3DXPlaneTransform: the plane as a row vector times the inverse transpose
+                const float* p = clipWorld[i];
+                for (int c = 0; c < 4; c++) st.fixed[16 + i * 4 + c] = p[0] * it.m[0][c] + p[1] * it.m[1][c] + p[2] * it.m[2][c] + p[3] * it.m[3][c];
+            }
+    }
+    void UpdateHeightClip()
+    {
+        float plane[4] = { 0, 0, 0, 0 };
+        switch (heightClip)
+        {
+        case MATERIAL_HEIGHTCLIPMODE_RENDER_ABOVE_HEIGHT: plane[2] = 1; plane[3] = heightZ; EnableFastClip(true); SetFastClipPlane(plane); break;
+        case MATERIAL_HEIGHTCLIPMODE_RENDER_BELOW_HEIGHT: plane[2] = -1; plane[3] = -heightZ; EnableFastClip(true); SetFastClipPlane(plane); break;
+        default: EnableFastClip(false); break;
+        }
+    }
+    void SetHeightClipZ(float z) override { if (z != heightZ) { heightZ = z; UpdateHeightClip(); } }
+    void SetHeightClipMode(MaterialHeightClipMode_t m) override { if (m != heightClip) { heightClip = m; UpdateHeightClip(); } }
+
+    // ---- lighting: the vertex shader light constants and the pixel shader light state
+    LightDesc_t lights[4];
+    bool lightOn[4] = {};
+    float ambientCube[6][4] = {};
+    bool lightsDirty = true;
+    Vector lightingOrigin{ 0, 0, 0 };
+    int numLights = 0;
+    int lightOrder[4] = {};
+    int lightTypeOf[4] = {};       // LIGHT_SPOT 0, LIGHT_POINT 1, LIGHT_DIRECTIONAL 2
+
+    void SetLight(int i, const LightDesc_t& d) override
+    {
+        if (i < 0 || i >= 4) return;
+        lights[i] = d;
+        lightOn[i] = d.m_Type == MATERIAL_LIGHT_POINT || d.m_Type == MATERIAL_LIGHT_DIRECTIONAL || d.m_Type == MATERIAL_LIGHT_SPOT;
+        lightsDirty = true;
+    }
+    void DisableAllLocalLights() override
+    {
+        for (int i = 0; i < 4; i++) if (lightOn[i]) { lights[i].m_Type = MATERIAL_LIGHT_DISABLE; lightOn[i] = false; lightsDirty = true; }
+    }
+    int GetMaxLights() const override { return 4; }
+    const LightDesc_t& GetLight(int i) const override { return lights[i >= 0 && i < 4 ? i : 0]; }
+    void SetLightingOrigin(Vector v) override { lightingOrigin = v; }
+    void SetAmbientLight(float, float, float) override {}
+    void SetAmbientLightCube(Vector4D cube[6]) override { memcpy(ambientCube, cube, sizeof ambientCube); ambientDirty = true; }
+    bool ambientDirty = true;
+    void SetVertexShaderStateAmbientLightCube() override
+    {
+        if (ambientDirty) { consts.SetVs(VERTEX_SHADER_AMBIENT_LIGHT, ambientCube[0], 6); ambientDirty = false; }
+    }
+    void SetPixelShaderStateAmbientLightCube(int reg, bool black) override
+    {
+        float zero[6][4] = {};
+        consts.SetPs(reg, black ? zero[0] : ambientCube[0], 6);
+    }
+    float GetAmbientLightCubeLuminance() override
+    {
+        float l = 0;
+        for (auto& c : ambientCube) l += 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2];
+        return l / 6.0f;
+    }
+    void SortLights()
+    {
+        numLights = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            if (!lightOn[i]) continue;
+            int type = lights[i].m_Type == MATERIAL_LIGHT_SPOT ? 0 : lights[i].m_Type == MATERIAL_LIGHT_POINT ? 1 : 2;
+            int j = numLights;
+            while (--j >= 0 && lightTypeOf[j] > type) { lightTypeOf[j + 1] = lightTypeOf[j]; lightOrder[j + 1] = lightOrder[j]; }
+            ++j;
+            lightTypeOf[j] = type; lightOrder[j] = i;
+            ++numLights;
+        }
+    }
+    void CommitVertexLighting()
+    {
+        if (!lightsDirty) return;
+        lightsDirty = false;
+        SortLights();
+        for (int k = 0; k < numLights; k++)
+        {
+            const LightDesc_t& l = lights[lightOrder[k]];
+            float st[5][4] = {};
+            st[0][0] = l.m_Color.x; st[0][1] = l.m_Color.y; st[0][2] = l.m_Color.z; st[0][3] = l.m_Type == MATERIAL_LIGHT_DIRECTIONAL ? 1.0f : 0.0f;
+            st[1][0] = l.m_Direction.x; st[1][1] = l.m_Direction.y; st[1][2] = l.m_Direction.z; st[1][3] = l.m_Type == MATERIAL_LIGHT_SPOT ? 1.0f : 0.0f;
+            st[2][0] = l.m_Position.x; st[2][1] = l.m_Position.y; st[2][2] = l.m_Position.z; st[2][3] = 1.0f;
+            if (l.m_Type == MATERIAL_LIGHT_SPOT)
+            {
+                float phi = (std::min)(l.m_Phi, 3.14159265f), theta = l.m_Theta;
+                if (theta - phi > -1e-3f) theta = phi - 1e-3f;
+                float stopdot = cosf(theta * 0.5f), stopdot2 = cosf(phi * 0.5f);
+                st[3][0] = l.m_Falloff; st[3][1] = stopdot; st[3][2] = stopdot2; st[3][3] = stopdot > stopdot2 ? 1.0f / (stopdot - stopdot2) : 0.0f;
+            }
+            else { st[3][0] = 0; st[3][1] = 1; st[3][2] = 1; st[3][3] = 1; }
+            st[4][0] = l.m_Attenuation0; st[4][1] = l.m_Attenuation1; st[4][2] = l.m_Attenuation2;
+            consts.SetVs(VERTEX_SHADER_LIGHTS + k * 5, st[0], 5);
+        }
+        int loop[4] = { numLights, 0, 1, 0 };
+        Constants::SetInts(consts.vsInt, 0, loop, 1, consts.vsDirty);
+        int enable[4] = {};
+        for (int k = 0; k < numLights; k++) enable[k] = 1;
+        Constants::SetBools(consts.vsBool, VERTEX_SHADER_LIGHT_ENABLE_BOOL_CONST, enable, 4, consts.vsDirty);
+    }
+    void CommitPixelShaderLighting(int reg) override
+    {
+        SortLights();
+        float st[6][4] = {};
+        auto pos = [&](const LightDesc_t& l, float* o)
+        {
+            if (l.m_Type == MATERIAL_LIGHT_DIRECTIONAL)
+            { o[0] = lightingOrigin.x - l.m_Direction.x * 10000.0f; o[1] = lightingOrigin.y - l.m_Direction.y * 10000.0f; o[2] = lightingOrigin.z - l.m_Direction.z * 10000.0f; }
+            else { o[0] = l.m_Position.x; o[1] = l.m_Position.y; o[2] = l.m_Position.z; }
+        };
+        for (int k = 0; k < (std::min)(numLights, 3); k++)
+        {
+            const LightDesc_t& l = lights[lightOrder[k]];
+            st[k * 2][0] = l.m_Color.x; st[k * 2][1] = l.m_Color.y; st[k * 2][2] = l.m_Color.z;
+            pos(l, st[k * 2 + 1]);
+        }
+        if (numLights > 3)
+        {
+            const LightDesc_t& l = lights[lightOrder[3]];
+            st[0][3] = l.m_Color.x; st[1][3] = l.m_Color.y; st[2][3] = l.m_Color.z;
+            float p[3]; pos(l, p);
+            st[3][3] = p[0]; st[4][3] = p[1]; st[5][3] = p[2];
+        }
+        consts.SetPs(reg, st[0], 6);
+    }
+    bool AmbientOn() const { for (int i = 0; i < 6; i++) if (ambientCube[i][0] != 0 || ambientCube[i][1] != 0 || ambientCube[i][2] != 0) return true; return false; }
+    void GetDX9LightState(LightState_t* s) const override
+    {
+        const_cast<ShaderApi*>(this)->SortLights();
+        s->m_bAmbientLight = AmbientOn();
+        s->m_nNumLights = numLights;
+        // GMod's LightState_t has the two bools in the other order: byte 5 is static vertex
+        // lighting (shaderapidx9 writes HasColorMesh there), which the sdk header calls texel
+        s->m_bStaticLightTexel = cur.mesh && cur.mesh->colorMesh != nullptr;
+        s->m_bStaticLightVertex = false;
+    }
+    int GetCurrentLightCombo() const override { return 0; }     // DX8 only
+    void SetStandardVertexShaderConstants(float overbright) override
+    {
+        float c0[4] = { 0.0f, 1.0f, 2.0f, 0.5f };
+        consts.SetVs(VERTEX_SHADER_MATH_CONSTANTS0, c0, 1);
+        float c1[4] = { 1.0f / 2.2f, overbright, 1.0f / 3.0f, 1.0f / overbright };
+        consts.SetVs(VERTEX_SHADER_MATH_CONSTANTS1, c1, 1);
+        float c3[4] = {};
+        consts.SetVs(VERTEX_SHADER_FLEXSCALE, c3, 1);
+    }
+
+    // ---- flashlight state (the shaders read it back; projected textures)
+    // GMod's FlashlightState_t is 0x98 bytes (the reference's 0x88 plus orthographic bounds and
+    // flags, gmod-dynamic.md): kept and returned as GMod's bytes
+    static constexpr size_t GModFlashlightBytes = 0x98;
+    static_assert(sizeof(FlashlightState_t) <= GModFlashlightBytes, "FlashlightState_t");
+    alignas(16) uint8_t flashlight[GModFlashlightBytes] = {};
+    VMatrix flashlightWorldToTexture;
+    ITexture* flashlightDepth = nullptr;
+    bool flashlightMode = false;
+    void SetFlashlightState(const FlashlightState_t& s, const VMatrix& m) override { SetFlashlightStateEx(s, m, nullptr); }
+    void SetFlashlightStateEx(const FlashlightState_t& s, const VMatrix& m, ITexture* d) override
+    {
+        memcpy(flashlight, &s, GModFlashlightBytes); flashlightWorldToTexture = m; flashlightDepth = d;
+    }
+    const FlashlightState_t& GetFlashlightState(VMatrix& m) const override { m = flashlightWorldToTexture; return *reinterpret_cast<const FlashlightState_t*>(flashlight); }
+    const FlashlightState_t& GetFlashlightStateEx(VMatrix& m, ITexture** d) const override
+    {
+        m = flashlightWorldToTexture; *d = flashlightDepth; return *reinterpret_cast<const FlashlightState_t*>(flashlight);
+    }
+    bool InFlashlightMode() const override { return flashlightMode; }
+
+    // ---- rendering parameters, tone mapping, depth feathering
+    int intParms[MAX_INT_RENDER_PARMS] = {};
+    float floatParms[MAX_FLOAT_RENDER_PARMS] = {};
+    Vector vecParms[MAX_VECTOR_RENDER_PARMS];
+    float toneScale[4] = { 1, 1, 1, 1 };
+    void SetFloatRenderingParameter(int i, float v) override { if (i >= 0 && i < MAX_FLOAT_RENDER_PARMS) floatParms[i] = v; }
+    void SetIntRenderingParameter(int i, int v) override { if (i >= 0 && i < MAX_INT_RENDER_PARMS) intParms[i] = v; }
+    void SetVectorRenderingParameter(int i, const Vector& v) override { if (i >= 0 && i < MAX_VECTOR_RENDER_PARMS) vecParms[i] = v; }
+    float GetFloatRenderingParameter(int i) const override { return i >= 0 && i < MAX_FLOAT_RENDER_PARMS ? floatParms[i] : 0.0f; }
+    int GetIntRenderingParameter(int i) const override { return i >= 0 && i < MAX_INT_RENDER_PARMS ? intParms[i] : 0; }
+    Vector GetVectorRenderingParameter(int i) const override { return i >= 0 && i < MAX_VECTOR_RENDER_PARMS ? vecParms[i] : Vector(0, 0, 0); }
+    float GetLightMapScaleFactor() const override { return hwHdr() == HDR_TYPE_INTEGER ? 16.0f : hwHdr() == HDR_TYPE_FLOAT ? 1.0f : 4.5947938f; }   // GammaToLinearFullRange(2)
+    HDRType_t hwHdr() const;
+    void SetToneMappingScaleLinear(const Vector& v) override
+    {
+        HDRType_t t = hwHdr();
+        toneScale[0] = t == HDR_TYPE_NONE ? 1.0f : v.x;
+        toneScale[1] = GetLightMapScaleFactor();
+        toneScale[2] = t == HDR_TYPE_INTEGER ? 16.0f : 1.0f;
+        toneScale[3] = toneScale[0] <= 0 ? 0.0f : powf(toneScale[0], 1.0f / 2.2f);   // LinearToGammaFullRange
+        consts.SetPs(30, toneScale, 1);   // TONE_MAPPING_SCALE_PSH_CONSTANT
+    }
+    const Vector& GetToneMappingScaleLinear() const override { return *reinterpret_cast<const Vector*>(toneScale); }
+    void SetDepthFeatheringPixelShaderConstant(int reg, float scale) override
+    {
+        float c[4] = { (hwHdr() == HDR_TYPE_FLOAT ? 8192.0f : 192.0f) / scale, 0, 0, 0 };
+        consts.SetPs(reg, c, 1);
+    }
+    void SetPSNearAndFarZ(int reg) override
+    {
+        const M4& p = xf.Top(Transforms::Projection);
+        float n = p.m[3][2] / p.m[2][2];
+        float v[4] = { n, (p.m[3][2] * n) / (n + p.m[3][2]), 0, 0 };
+        consts.SetPs(reg, v, 1);
+    }
+    bool ShouldWriteDepthToDestAlpha() const override { return hwHdr() != HDR_TYPE_FLOAT; }
+    bool InEditorMode() const override { return false; }
+    bool IsHWMorphingEnabled() const override { return false; }
+    MorphFormat_t GetBoundMorphFormat() override { return 0; }
+    void EnableHWMorphing(bool) override {}
+    int GetNumActiveDeformations() const override { return 0; }
+    int GetPackedDeformationInformation(int, float*, int, int, int*) const override { return 0; }
+    void PushDeformation(const DeformationBase_t*) override {}
+    void PopDeformation() override {}
+    void MarkUnusedVertexFields(unsigned int, int, bool*) override {}
+
+    // ---- the flex mesh: studiorender writes flex deltas into it, then SetFlexMesh on the model's mesh
+    Mesh flexMesh{ 0, true };
+    IMesh* GetFlexMesh() override
+    {
+        flexMesh.SetFormat(VERTEX_POSITION | VERTEX_NORMAL | VERTEX_WRINKLE | VERTEX_FORMAT_USE_EXACT_FORMAT);   // 28 bytes
+        return &flexMesh;
+    }
+
+    // ---- occlusion queries
+    ShaderAPIOcclusionQuery_t CreateOcclusionQueryObject() override { return ShaderAPIOcclusionQuery_t(device->queries.Create()); }
+    void DestroyOcclusionQueryObject(ShaderAPIOcclusionQuery_t h) override { device->queries.Destroy(uintptr_t(h)); }
+    void BeginOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { if (device->frame.dev) device->queries.Begin(uintptr_t(h), device->frame); }
+    void EndOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { if (device->frame.dev) device->queries.End(uintptr_t(h), device->frame); }
+    int OcclusionQuery_GetNumPixelsRendered(ShaderAPIOcclusionQuery_t h, bool flush) override
+    {
+        return device->frame.dev ? device->queries.Result(uintptr_t(h), flush, device->frame) : OCCLUSION_QUERY_RESULT_ERROR;
+    }
+
+    // ---- small things: answered as the reference does on PC with shaders
+    double CurrentTime() const override { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return double(c.QuadPart) / double(f.QuadPart); }
+    void GetLightmapDimensions(int* w, int* h) override { if (IShaderUtil* u = Util()) u->GetLightmapDimensions(w, h); else { *w = *h = 1; } }
+    ITexture* GetRenderTargetEx(int id) override { IShaderUtil* u = Util(); return u ? u->GetRenderTargetEx(id) : nullptr; }
+    void GetCurrentColorCorrection(ShaderColorCorrectionInfo_t* i) override { if (IShaderUtil* u = Util()) u->GetCurrentColorCorrection(i); else memset(i, 0, sizeof *i); }
+    void GetDXLevelDefaults(uint& maxLevel, uint& recommended) override { maxLevel = 95; recommended = 95; }
+    // fixed-function only (selection, immediate colours, texture transforms): no effect with shaders
+    void PickMatrix(int, int, int, int) override {}
+    void Color3f(float, float, float) override {}
+    void Color3fv(float const*) override {}
+    void Color4f(float, float, float, float) override {}
+    void Color4fv(float const*) override {}
+    void Color3ub(unsigned char, unsigned char, unsigned char) override {}
+    void Color3ubv(unsigned char const*) override {}
+    void Color4ub(unsigned char, unsigned char, unsigned char, unsigned char) override {}
+    void Color4ubv(unsigned char const*) override {}
+    void SetTextureTransformDimension(TextureStage_t, int, bool) override {}
+    void DisableTextureTransform(TextureStage_t) override {}
+    void SetBumpEnvMatrix(TextureStage_t, float, float, float, float) override {}
+    void ShadeMode(ShaderShadeMode_t) override {}
+    int SelectionMode(bool) override { return 0; }
+    void SelectionBuffer(unsigned int*, int) override {}
+    void ClearSelectionNames() override {}
+    void LoadSelectionName(int) override {}
+    void PushSelectionName(int) override {}
+    void PopSelectionName() override {}
+    // DX10 paths, never taken on this API
+    void BindVertexShader(VertexShaderHandle_t) override {}
+    void BindGeometryShader(GeometryShaderHandle_t) override {}
+    void BindPixelShader(PixelShaderHandle_t) override {}
+    void SetRasterState(const ShaderRasterState_t&) override {}
+    // device and frame
+    bool DoRenderTargetsNeedSeparateDepthBuffer() const override { return false; }
+    void FlushHardware() override {}
+    void ForceHardwareSync() override {}
+    void EndFrame() override {}
+    void ResetRenderState(bool) override {}
+    void DestroyVertexBuffers(bool) override {}
+    void EvictManagedResources() override {}
+    void SyncToken(const char*) override {}
+    void ClearVertexAndPixelShaderRefCounts() override {}
+    void PurgeUnusedVertexAndPixelShaders() override {}
+    void DXSupportLevelChanged() override {}
+    void HandleDeviceLost() override {}
+    void EnableLinearColorSpaceFrameBuffer(bool) override {}
+    void SetFullScreenTextureHandle(ShaderAPITextureHandle_t) override {}
+    bool SupportsMSAAMode(int n) override { return n == 0 || n == 2 || n == 4 || n == 8; }
+    bool SupportsCSAAMode(int, int) override { return false; }
+    bool OwnGPUResources(bool) override { return false; }
+    void BeginPIXEvent(unsigned long, const char*) override {}
+    void EndPIXEvent() override {}
+    void SetPIXMarker(unsigned long, const char*) override {}
+    void SetDisallowAccess(bool) override {}
+    void EnableShaderShaderMutex(bool) override {}
+    void ShaderLock() override {}
+    void ShaderUnlock() override {}
+    void InvalidateDelayedShaderConstants() override {}
+    void AcquireThreadOwnership() override {}
+    void ReleaseThreadOwnership() override {}
+    void EnableBuffer2FramesAhead(bool) override {}
+    void SetFlexWeights(int, int, const MorphWeight_t*) override {}
+    void PrintfVA(char*, va_list) override {}
+    void Printf(const char*, ...) override {}
+    float Knob(char*, float* v) override { return v ? *v : 0.0f; }
+    void SetLinearToGammaConversionTextures(ShaderAPITextureHandle_t, ShaderAPITextureHandle_t) override {}
+    float GammaToLinear_HardwareSpecific(float g) const override { return powf(g, 2.2f); }
+    float LinearToGamma_HardwareSpecific(float l) const override { return powf(l, 1.0f / 2.2f); }
+    void SetAnisotropicLevel(int n) override { if (n != anisotropy) { anisotropy = (std::max)(1, (std::min)(n, 16)); texVersion++; } }
+    bool alphaToCoverage = false;
+    void EnableAlphaToCoverage() override { alphaToCoverage = true; }
+    void DisableAlphaToCoverage() override { alphaToCoverage = false; }
+    void SetShadowDepthBiasFactors(float, float) override {}
+    void ComputeVertexDescription(unsigned char* p, VertexFormat_t f, MeshDesc_t& d) const override { ComputeVertexDesc(p, f, static_cast<VertexDesc_t&>(d)); }
+    int CompareSnapshots(StateSnapshot_t a, StateSnapshot_t b) override
+    {
+        const Snapshot& x = s_snapshots.Get(a); const Snapshot& y = s_snapshots.Get(b);
+        if (x.vs != y.vs) return x.vs - y.vs;
+        if (x.vsStatic != y.vsStatic) return x.vsStatic - y.vsStatic;
+        if (x.ps != y.ps) return x.ps - y.ps;
+        if (x.psStatic != y.psStatic) return x.psStatic - y.psStatic;
+        return int(a) - int(b);
+    }
+
+    // ---- the shaders' command buffers (CBaseVSShader's dynamic state, CCommandBufferBuilder)
+    ShaderAPITextureHandle_t stdTex[TEXTURE_MAX_STD_TEXTURES] = {};
+    void SetStandardTextureHandle(StandardTextureId_t id, ShaderAPITextureHandle_t h) override { if (int(id) >= 0 && int(id) < TEXTURE_MAX_STD_TEXTURES) stdTex[id] = h; }
+    void ExecuteCommandBuffer(uint8* p) override
+    {
+        auto I = [](const uint8* q, int k) { int v; memcpy(&v, q + k * 4, 4); return v; };
+        for (int guard = 0; guard < 100000; guard++)
+        {
+            switch (I(p, 0))
+            {
+            case CBCMD_END: return;
+            case CBCMD_JUMP: { uint8* t; memcpy(&t, p + 4, sizeof t); p = t; break; }
+            case CBCMD_JSR: { uint8* t; memcpy(&t, p + 4, sizeof t); ExecuteCommandBuffer(t); p += 4 + sizeof t; break; }
+            case CBCMD_SET_PIXEL_SHADER_FLOAT_CONST: { int r = I(p, 1), n = I(p, 2); consts.SetPs(r, reinterpret_cast<const float*>(p + 12), n); p += 12 + n * 16; break; }
+            case CBCMD_SET_VERTEX_SHADER_FLOAT_CONST: { int r = I(p, 1), n = I(p, 2); consts.SetVs(r, reinterpret_cast<const float*>(p + 12), n); p += 12 + n * 16; break; }
+            case CBCMD_SET_VERTEX_SHADER_FLOAT_CONST_REF: { int r = I(p, 1), n = I(p, 2); const float* v; memcpy(&v, p + 12, sizeof v); consts.SetVs(r, v, n); p += 12 + sizeof v; break; }
+            case CBCMD_SETPIXELSHADERFOGPARAMS: SetPixelShaderFogParams(I(p, 1)); p += 8; break;
+            case CBCMD_STORE_EYE_POS_IN_PSCONST: consts.SetPs(I(p, 1), xf.camera, 1); p += 8; break;
+            case CBCMD_COMMITPIXELSHADERLIGHTING: CommitPixelShaderLighting(I(p, 1)); p += 8; break;
+            case CBCMD_SETPIXELSHADERSTATEAMBIENTLIGHTCUBE: consts.SetPs(I(p, 1), ambientCube[0], 6); p += 8; break;
+            case CBCMD_SETAMBIENTCUBEDYNAMICSTATEVERTEXSHADER: SetVertexShaderStateAmbientLightCube(); p += 4; break;
+            case CBCMD_SET_DEPTH_FEATHERING_CONST: { float f; memcpy(&f, p + 8, 4); SetDepthFeatheringPixelShaderConstant(I(p, 1), f); p += 12; break; }
+            case CBCMD_BIND_STANDARD_TEXTURE:
+            {
+                int smp = I(p, 1), id = I(p, 2);
+                p += 12;
+                if (id >= 0 && id < TEXTURE_MAX_STD_TEXTURES && stdTex[id]) BindTexture(Sampler_t(smp), stdTex[id]);
+                else if (IShaderUtil* u = Util()) u->BindStandardTexture(Sampler_t(smp), StandardTextureId_t(id));
+                break;
+            }
+            case CBCMD_BIND_SHADERAPI_TEXTURE_HANDLE:
+            {
+                ShaderAPITextureHandle_t h; memcpy(&h, p + 8, sizeof h);
+                BindTexture(Sampler_t(I(p, 1)), h);
+                p += 8 + sizeof h;
+                break;
+            }
+            case CBCMD_SET_PSHINDEX: psIndex = I(p, 1); p += 8; break;
+            case CBCMD_SET_VSHINDEX: vsIndex = I(p, 1); p += 8; break;
+            case 2004:     // GMod: point filtering on a sampler (1: min, mag and mip; 2: mag)
+            {
+                int smp = I(p, 1), mode = I(p, 2);
+                if (smp >= 0 && smp < 16 && (mode == 1 || mode == 2) && stagePoint[smp] != mode) { stagePoint[smp] = uint8_t(mode); texVersion++; }
+                p += 12; break;
+            }
+            default:
+                Say("shaderapi12: command buffer: unknown command %d; the rest of the buffer is skipped", I(p, 0));
+                return;
+            }
+        }
+    }
+
     // ---- textures
     Textures& T() const { return device->tex; }
     ShaderAPITextureHandle_t modify = 0;
@@ -803,6 +1354,8 @@ public:
     uint64_t texVersion = 1, texSetVersion = 0;
     uint16_t texSetSrgb = 0xFFFF;
     TextureSet texSet;
+    Snapshot hashedSnap{};
+    uint64_t snapHash = 0;
     int anisotropy = 1;
     ShaderAPITextureHandle_t rtColor = SHADER_RENDERTARGET_BACKBUFFER, rtDepth = SHADER_RENDERTARGET_DEPTHBUFFER;
     Targets targets;
@@ -928,7 +1481,7 @@ public:
     }
     void BindTexture(Sampler_t s, ShaderAPITextureHandle_t h) override
     {
-        if (int(s) >= 0 && int(s) < 16 && bound[s] != h) { bound[s] = h; texVersion++; }
+        if (int(s) >= 0 && int(s) < 16 && bound[s] != h) { bound[s] = h; stageBorder[s] = stagePoint[s] = 0; texVersion++; }
     }
     void BindVertexTexture(VertexTextureSampler_t s, ShaderAPITextureHandle_t h) override
     {
@@ -955,12 +1508,11 @@ public:
             Texture* t = T().Get(bound[i]);
             if (!t || t->srv == ~0u || bound[i] == rtColor || bound[i] == rtDepth) { texSet.srv[i] = {}; texSet.type[i] = 0; continue; }
             bool srgb = i < 16 && (s.srgbRead >> i & 1);
-            texSet.srv[i] = T().srvs.At(t->srv + (srgb ? 1 : 0));
+            texSet.srv[i] = T().srvs.GpuAt(t->srv + (srgb ? 1 : 0));
             texSet.type[i] = uint8_t(t->volume ? 4 : t->cube ? 3 : 2);
-            texSet.smp[i] = T().Sampler(t, t->depthTarget, anisotropy);
+            texSet.smp[i] = device->render.Sampler(StageSampler(i, t));
             if (t->depthTarget && i < 16) texSet.depthMask |= 1u << i;
         }
-        texSet.key = texVersion * 0x10001ull + s.srgbRead;
     }
 
     // ---- render targets
@@ -1263,6 +1815,7 @@ class DebugTextures final : public Stub_IDebugTextureInfo<>
 };
 
 static HwConfig s_hw;
+HDRType_t ShaderApi::hwHdr() const { return s_hw.GetHDRType(); }
 static DeviceMgr s_mgr;
 static Device s_dev;
 static ShaderApi s_api;
