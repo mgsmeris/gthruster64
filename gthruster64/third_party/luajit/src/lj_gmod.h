@@ -94,6 +94,20 @@ static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 typedef void (*GmodJitAbortFn)(const GmodJitAbort *a);
 extern GmodJitAbortFn volatile gmod_jitabort;
 
+/* Recorder events for JIT coverage (lj_trace.c). Cost when unset: one load
+** per trace end, abort or C function call recorded. */
+typedef void (*GmodJitEventFn)(const GmodJitEvent *e);
+extern GmodJitEventFn volatile gmod_jitevent;
+/* JIT coverage changes, GMOD_JC_* (gmod_set_jitcov). */
+extern int gmod_jitcov;
+/* Most varargs a trace passes on in its base frame (lj_record.c, rec_varg). */
+#define GMOD_VARG_MAX	8
+#if LJ_HASJIT
+LJ_FUNC void gmod_jit_event(struct jit_State *J, int kind, int reason, int aux);
+#define GMOD_JIT_EVENT(J, k, r, a) \
+  do { if (gmod_jitevent) gmod_jit_event((J), (k), (r), (a)); } while (0)
+#endif
+
 /* -- Phase timers ---------------------------------------------------------
 ** When set (by the in-game module), called on the GC's thread with the TSC
 ** ticks a phase took. Cost when unset: one load per phase. The module may

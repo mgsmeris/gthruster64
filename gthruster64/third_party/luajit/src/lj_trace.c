@@ -421,6 +421,52 @@ static void gmod_report_abort(jit_State *J, GCproto *pt, BCIns *pc,
 }
 #endif
 
+/* gthruster64: recorder events for JIT coverage (lj_gmodapi.h). The place is
+** the innermost Lua function on the recorder's stack, as for "abort" vmevents.
+*/
+void gmod_jit_event(jit_State *J, int kind, int reason, int aux)
+{
+  GmodJitEventFn fn = gmod_jitevent;
+  lua_State *L = J->L;
+  cTValue *bot = tvref(L->stack)+LJ_FR2;
+  cTValue *frame;
+  const BCIns *pc;
+  GCfunc *cf;
+  GmodJitEvent ev;
+  if (!fn) return;
+  ev.kind = kind; ev.reason = reason; ev.aux = aux;
+  ev.chunk = "?"; ev.line = 0; ev.op = -1; ev.ffid = -1; ev.cfunc = NULL;
+  if (kind == GMOD_JE_TRACE) {
+    GCproto *pt = &gcref(J->cur.startpt)->pt;
+    ev.chunk = strdata(proto_chunkname(pt));
+    ev.line = (int)lj_debug_line(pt, proto_bcpos(pt, mref(J->cur.startpc, BCIns)));
+    ev.op = (int)bc_op(J->cur.startins);
+    fn(&ev);
+    return;
+  }
+  cf = frame_func(L->base-1);
+  if (!isluafunc(cf)) { ev.ffid = cf->c.ffid; ev.cfunc = (const void *)cf->c.f; }
+  for (frame = L->base-1, pc = J->pc; ; frame = frame_prev(frame)) {
+    if (isluafunc(frame_func(frame))) {
+      GCproto *pt = funcproto(frame_func(frame));
+      BCPos pos = proto_bcpos(pt, pc);
+      if (pos < pt->sizebc) {
+	ev.chunk = strdata(proto_chunkname(pt));
+	ev.line = (int)lj_debug_line(pt, pos);
+	ev.op = (int)bc_op(proto_bc(pt)[pos]);
+      }
+      break;
+    } else if (frame_prev(frame) <= bot) {
+      break;
+    } else if (frame_iscont(frame)) {
+      pc = frame_contpc(frame) - 1;
+    } else {
+      pc = frame_pc(frame) - 1;
+    }
+  }
+  fn(&ev);
+}
+
 static void penalty_pc(jit_State *J, GCproto *pt, BCIns *pc, TraceError e)
 {
   uint32_t i, val = PENALTY_MIN;
@@ -587,11 +633,25 @@ static void trace_stop(jit_State *J)
     /* Trace stitching: patch link of previous trace. */
     traceref(J, J->exitno)->link = traceno;
     break;
+#if LUAJIT_GMOD
+  /* gthruster64: stitched after a C metamethod (lj_ffrecord.c). */
+  case BC_TGETV: case BC_TGETS: case BC_TGETB: case BC_GGET:
+  case BC_TSETV: case BC_TSETS: case BC_TSETB: case BC_GSET:
+  case BC_ADDVN: case BC_SUBVN: case BC_MULVN: case BC_DIVVN: case BC_MODVN:
+  case BC_ADDNV: case BC_SUBNV: case BC_MULNV: case BC_DIVNV: case BC_MODNV:
+  case BC_ADDVV: case BC_SUBVV: case BC_MULVV: case BC_DIVVV: case BC_MODVV:
+  case BC_POW: case BC_UNM: case BC_LEN:
+    traceref(J, J->exitno)->link = traceno;
+    break;
+#endif
   default:
     lj_assertJ(0, "bad stop bytecode %d", op);
     break;
   }
 
+#if LUAJIT_GMOD
+  GMOD_JIT_EVENT(J, GMOD_JE_TRACE, J->cur.linktype, (int)op);
+#endif
   /* Commit new mcode only after all patching is done. */
   lj_mcode_commit(J, J->cur.mcode);
   J->postproc = LJ_POST_NONE;
@@ -639,6 +699,9 @@ static int trace_abort(jit_State *J)
     J->state = LJ_TRACE_ASM;
     return 1;  /* Retry ASM with new MCode area. */
   }
+#if LUAJIT_GMOD
+  GMOD_JIT_EVENT(J, GMOD_JE_ABORT, (int)e, J->parent != 0);
+#endif
   /* Penalize or blacklist starting bytecode instruction. */
   if (J->parent == 0 && !bc_isret(bc_op(J->cur.startins))) {
     if (J->exitno == 0) {

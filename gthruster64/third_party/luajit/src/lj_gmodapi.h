@@ -52,9 +52,44 @@ typedef struct GmodJitAbort {
   int val;		/* New penalty value; 0 = blacklisted. */
 } GmodJitAbort;
 
+/* Trace recorder events (JIT coverage), one per trace end or abort. */
+enum {
+  GMOD_JE_TRACE,	/* Trace compiled. reason = TraceLink, aux = start op. */
+  GMOD_JE_ABORT,	/* Trace aborted. reason = TraceError, aux = 1 side trace. */
+  GMOD_JE_STITCH,	/* Trace ended to stitch around a C/fast function call.
+			** aux = 1: called as a metamethod (gmod_jitcov). */
+  GMOD_JE_CSTOP,	/* Trace ended at a C/fast function call without stitching. */
+  GMOD_JE__MAX
+};
+/* reason of GMOD_JE_CSTOP: why the call could not be stitched. */
+enum {
+  GMOD_CSTOP_MULTRES,	/* The next bytecode takes a variable number of values. */
+  GMOD_CSTOP_NOTLUA,	/* Called from a metamethod or C, not a Lua call. */
+  GMOD_CSTOP_SPECIAL,	/* error, debug.sethook, jit.flush. */
+  GMOD_CSTOP_DEPTH0,	/* Tail-called in the trace's base frame. */
+  GMOD_CSTOP__MAX
+};
+
+typedef struct GmodJitEvent {
+  int kind, reason, aux;
+  const char *chunk;	/* Lua function where it happened; valid during the call. */
+  int line, op;		/* Source line and bytecode op there (-1 unknown). */
+  int ffid;		/* Called function: fast function id (1 = plain C), -1 none. */
+  const void *cfunc;	/* Its lua_CFunction, if any. */
+} GmodJitEvent;
+
 /* Hooks, null when off. Set them on the game thread, outside any Lua call. */
 LUA_API void gmod_set_gctimer(void (*fn)(lua_State *L, int phase, uint64_t ticks));
 LUA_API void gmod_set_jitabort(void (*fn)(const GmodJitAbort *a));
+LUA_API void gmod_set_jitevent(void (*fn)(const GmodJitEvent *e));
+/* The JIT coverage changes (lj_gmod.h, gmod_jitcov), a mask; all on by default. */
+enum {
+  GMOD_JC_VARG = 1,	/* Pass on varargs in a trace's base frame (lj_record.c). */
+  GMOD_JC_MMSTITCH = 2,	/* Stitch around C metamethods (lj_ffrecord.c). */
+  GMOD_JC_MRES = 4,	/* Stitch before *M instructions (lj_ffrecord.c). */
+  GMOD_JC_ALL = 7
+};
+LUA_API void gmod_set_jitcov(int mask);
 /* Moving finalizer-free userdata off the walk; on by default. */
 LUA_API void gmod_set_udmove(int on);
 

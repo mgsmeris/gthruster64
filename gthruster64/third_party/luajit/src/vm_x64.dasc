@@ -2400,6 +2400,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RC, RA
   |  ja >9				// More results wanted?
   |
+  |->cont_stitch_link:			// gthruster64: shared with cont_stitchra/nop.
   |  test TRACE:ITYPE, TRACE:ITYPE
   |  jz ->cont_nop
   |  movzx RBd, word TRACE:ITYPE->traceno
@@ -2407,7 +2408,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  cmp RDd, RBd
   |  je ->cont_nop			// Blacklisted.
   |  test RDd, RDd
-  |  jne =>BC_JLOOP			// Jump to stitched trace.
+  |  jne >7				// Jump to stitched trace.
   |
   |  // Stitch a new trace to the previous trace.
   |  mov [DISPATCH+DISPATCH_J(exitno)], RB
@@ -2420,10 +2421,47 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov BASE, L:RB->base
   |  jmp ->cont_nop
   |
+  |7:  // gthruster64: a trace stitched before a *M instruction runs only
+  |  // with the number of results it was recorded for (lj_record.c).
+  |  mov RA, [DISPATCH+DISPATCH_J(trace)]
+  |  mov TRACE:RA, [RA+RD*8]
+  |  test TRACE:RA, TRACE:RA
+  |  jz ->cont_nop
+  |  mov RBd, TRACE:RA->gmod_mres
+  |  test RBd, RBd
+  |  jz =>BC_JLOOP
+  |  cmp RBd, MULTRES
+  |  jne ->cont_nop
+  |  jmp =>BC_JLOOP
+  |
   |9:  // Fill up results with nil.
   |  mov aword [RA], LJ_TNIL
   |  add RA, 8
   |  jmp <3
+  |.endif
+  |
+  |// gthruster64: trace stitching around a C function called as a metamethod
+  |// (lj_ffrecord.c, recff_stitch_mm). The frame is the metamethod's own
+  |// [cont|PC] frame, moved up one slot with the previous trace below it:
+  |// these do what cont_ra/cont_nop do, then link like cont_stitch.
+  |->cont_stitchra:			// Store result in RA, then stitch.
+  |.if JIT
+  |  // BASE = base, RC = result, RB = mbase
+  |  endbr
+  |  mov TRACE:ITYPE, [RB-40]		// Save previous trace.
+  |  cleartp TRACE:ITYPE
+  |  movzx RAd, PC_RA
+  |  mov RB, [RC]
+  |  mov [BASE+RA*8], RB
+  |  jmp ->cont_stitch_link
+  |.endif
+  |
+  |->cont_stitchnop:			// Nothing to store, then stitch.
+  |.if JIT
+  |  endbr
+  |  mov TRACE:ITYPE, [RB-40]		// Save previous trace.
+  |  cleartp TRACE:ITYPE
+  |  jmp ->cont_stitch_link
   |.endif
   |
   |->vm_profhook:			// Dispatch target for profiler hook.

@@ -1766,7 +1766,7 @@ static void JitSampleVm(lua_State* L)   // game thread
     if (now < next) return;
     next = now + 1000;                    // checked once a second whether the option is on or not
     if (!OptionOn("diag_jit")) return;
-    if (!g_vmJitOk) NewVmJitAbort(OnVmAbort);
+    if (!g_vmJitOk) { NewVmJitAbort(OnVmAbort); NewVmJitEvents(true); }
     NewVmJitState(L, &g_vmJit);
     if (!g_vmJitOk) { g_vmJitOk = true; g_vmJitFlushes0 = g_vmJit.flushes; }
     if (g_vmJit.alive > g_vmJitPeak) g_vmJitPeak = g_vmJit.alive;
@@ -1784,6 +1784,10 @@ static void LogJitVm()   // game thread
     for (int r = 0; r < 256 && at < static_cast<int>(sizeof line) - 48; r++)
         if (byReason[r]) at += snprintf(line + at, sizeof line - at, " [%s] %d", jitstat::Reason(r), byReason[r]);
     Log("%s", line);
+    NvJitCounts c;
+    NewVmJitCounts(&c);
+    Log("jit: in 30 s %u traces compiled, %u aborted; %u C calls stitched (%u as metamethods); C calls that ended a trace: %u before a multi-value use, %u from a metamethod, %u tail-called in the trace's base frame, %u special",
+        c.traces, c.aborts, c.stitches, c.stitchesMm, c.cstops[0], c.cstops[1], c.cstops[3], c.cstops[2]);
     // the 12 worst positions: blacklisted first, then the highest penalty
     for (int k = 0; k < 12; k++)
     {
@@ -2573,6 +2577,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
             if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
+            if (OptionIs("jit_coverage", '0')) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
         }
         if (OptionOn("shaderapi_d3d12"))
         {
