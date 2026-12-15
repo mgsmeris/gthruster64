@@ -76,6 +76,7 @@ struct Block
     Sample samples[SampleCapacity];
 };
 #pragma pack(pop)
+static_assert(sizeof(Sample) == 544 && sizeof(Header) == 96, "profiler.h layout: change Profile.cs with it");
 
 inline void NameWithPid(wchar_t* out, size_t n, const wchar_t* prefix, uint32_t pid)
 {
