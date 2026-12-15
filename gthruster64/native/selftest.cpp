@@ -563,6 +563,47 @@ static bool TestBones()
     return bad == 0;
 }
 
+#include "shadowstat.h"
+// Shadow counters: the RenderShadows entry matches the installed engine.dll (on a private
+// copy of its image), the hook goes in and comes out byte for byte, and the counters see
+// the queued decals and sort orders of a fake manager.
+namespace fakeshadow { static int g_forwarded; static void Orig(char*, const void*) { g_forwarded++; } }
+static bool TestShadowStat()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: shadow counters: %s\n", what); bad++; } };
+    HMODULE img;
+    unsigned char* en = CopyImage(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll", img);
+    expect(en != nullptr, "installed engine.dll maps");
+    if (en)
+    {
+        const char* why = shadowstat::CheckSite(en);
+        expect(!why, why ? why : "");
+        auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(en + reinterpret_cast<IMAGE_DOS_HEADER*>(en)->e_lfanew);
+        unsigned char* mem = en + nt->OptionalHeader.SizeOfImage - 64;   // our copy's last bytes stand in for the stub page
+        expect(!why && shadowstat::HookSite(en, mem), "hook goes in");
+        expect(en[shadowstat::RvaRender] == 0xE9 && shadowstat::CheckSite(en), "entry jumps to the stub and is not hooked twice");
+        expect(!memcmp(mem, shadowstat::RenderCode, 7) && mem[7] == 0xFF && mem[8] == 0x25, "trampoline runs the moved bytes, then resumes");
+        expect(shadowstat::Unhook(en) && !shadowstat::CheckSite(en), "removal restores the original bytes");
+        VirtualFree(en, 0, MEM_RELEASE); FreeLibrary(img);
+    }
+    static char mgr[shadowstat::OffDecalsToRender + 16];
+    uint16_t queue[3] = { 5, 0xFFFF, 7 };
+    *reinterpret_cast<uint16_t**>(mgr + shadowstat::OffQueue) = queue;
+    *reinterpret_cast<int*>(mgr + shadowstat::OffQueueCount) = 3;
+    *reinterpret_cast<int*>(mgr + shadowstat::OffDecalsToRender) = 12;
+    shadowstat::g_orig = &fakeshadow::Orig;
+    shadowstat::g_calls = shadowstat::g_busyCalls = shadowstat::g_decals = shadowstat::g_lists = 0;
+    shadowstat::Hook(mgr, nullptr);
+    queue[0] = queue[2] = 0xFFFF; *reinterpret_cast<int*>(mgr + shadowstat::OffDecalsToRender) = 0;
+    shadowstat::Hook(mgr, nullptr);
+    expect(fakeshadow::g_forwarded == 2, "every call reaches the original");
+    expect(shadowstat::g_calls == 2 && shadowstat::g_busyCalls == 1, "calls and calls with work counted");
+    expect(shadowstat::g_decals == 12 && shadowstat::g_lists == 2 && shadowstat::g_maxDecals == 12, "queued decals and sort orders counted");
+    printf("shadow counters: %s\n", bad ? "FAILED" : "site matches the installed build, hook in and out, decals counted");
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -872,9 +913,10 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
+    bool shadowOk = TestShadowStat();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
-    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && jitOk && newVmOk;
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && jitOk && newVmOk;
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }

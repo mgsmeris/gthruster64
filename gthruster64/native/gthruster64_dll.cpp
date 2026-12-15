@@ -30,6 +30,7 @@
 #include "qms.h"
 #include "jobpool.h"
 #include "bones.h"
+#include "shadowstat.h"
 #include "telemetry.h"
 #include "jitstat.h"
 #include "d3d9layer.h"
@@ -1596,6 +1597,44 @@ static void LogBones()
     if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback or manipulator)", t, g);
 }
 
+// Shadow drawing counters (shadowstat.h): calls, queued decals and time of RenderShadows.
+static unsigned char* g_shadowAt;   // engine base while installed
+static bool OptionIs(const char* key, char v);
+
+static void InstallShadowStatOnce()   // game thread, between frames
+{
+    static bool tried;
+    if (tried || OptionIs("shadow_stats", '0')) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? shadowstat::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, 64);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !shadowstat::HookSite(en, mem)) why = "could not unprotect RenderShadows";
+    if (why) { Log("shadow counters: not installed (%s)", why); return; }
+    g_shadowAt = en;
+}
+
+static void RemoveShadowStat()   // game thread, between frames
+{
+    if (!g_shadowAt) return;
+    shadowstat::Unhook(g_shadowAt);
+    g_shadowAt = nullptr;
+}
+
+static void LogShadowStat()
+{
+    if (!g_shadowAt) return;
+    using namespace shadowstat;
+    uint64_t c = g_calls.exchange(0), busy = g_busyCalls.exchange(0), d = g_decals.exchange(0), l = g_lists.exchange(0);
+    uint64_t t = g_ticks.exchange(0), mt = g_maxTicks.exchange(0), md = g_maxDecals.exchange(0);
+    if (!c) return;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    double ms = t * 1000.0 / f.QuadPart, maxMs = mt * 1000.0 / f.QuadPart;
+    Log("shadows: %llu draws (%llu with work), %.2f ms total, %.3f ms per draw, worst %.2f ms; %.1f decals and %.1f sort orders per busy draw, most decals %llu",
+        c, busy, ms, ms / c, maxMs, busy ? double(d) / busy : 0.0, busy ? double(l) / busy : 0.0, md);
+}
+
 // The ConVar UpdateNewEffects (client 298FC0) reads at 299298 to choose serial or parallel
 // particle simulation; logged once with its name so the choice is known, not guessed.
 static void LogParticleThreading()   // game thread
@@ -1792,6 +1831,7 @@ static void RunTasks(lua_State* main)
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
         InstallBonesOnce();
+        InstallShadowStatOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1801,10 +1841,10 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1836,6 +1876,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
         InstallBonesOnce();
+        InstallShadowStatOnce();
         ConsoleBanner();
         busy = false;
     }
