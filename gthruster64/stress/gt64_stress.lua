@@ -15,7 +15,7 @@
 --             timers, sql, net tables, NW vars, traces and hulls, entity scans, JSON and strings
 --   chaos     everything at once, plus explosions and effects
 -- The client records every frame's time; the server records its tick cost. Results go to
--- data/gt64stress/result_<id>.json, then the game quits.
+-- data/gt64stress/result_<id>.json; the runner then closes the game.
 
 if not file.Exists("gt64stress/run.json", "DATA") then return end
 local run = util.JSONToTable(file.Read("gt64stress/run.json", "DATA") or "") or {}
@@ -538,7 +538,6 @@ if SERVER then
         end
         sql.Query("DROP TABLE IF EXISTS gt64s_bench")
         file.Write("gt64stress/server_" .. run.id .. ".json", util.TableToJSON({ phases = out, entities = #ents.GetAll(), workloads = Workloads() }))
-        timer.Simple(2, function() game.ConsoleCommand("quit\n") end)
     end)
     return
 end
@@ -837,32 +836,40 @@ local function StartClientLua()
         end
     end))
 
-    -- derma: an inventory list and a label grid, updated every frame, painted from Lua
-    local frame = vgui.Create("DFrame")
-    frame:SetSize(420, 480); frame:SetPos(ScrW() - 460, 120)
-    frame:SetTitle("Inventory"); frame:ShowCloseButton(false); frame:SetDraggable(false)
-    frame.Paint = function(pnl, w, h) draw.RoundedBox(8, 0, 0, w, h, Color(30, 30, 30, 220)) end
-    local list = vgui.Create("DListView", frame)
-    list:Dock(FILL)
-    list:AddColumn("Item"); list:AddColumn("Count"); list:AddColumn("Value")
-    local lines = {}
-    for i = 1, 60 do lines[i] = list:AddLine("item_" .. i, i, i * 10) end
-    local grid = vgui.Create("DPanel")
-    grid:SetSize(420, 200); grid:SetPos(ScrW() - 460, 620)
-    grid.Paint = function(pnl, w, h) draw.RoundedBox(6, 0, 0, w, h, Color(20, 20, 40, 200)) end
-    local labels = {}
-    for i = 1, 40 do
-        local l = vgui.Create("DLabel", grid)
-        l:SetPos(((i - 1) % 5) * 84 + 4, math.floor((i - 1) / 5) * 24 + 4); l:SetSize(80, 20)
-        labels[i] = l
+    -- derma: an inventory list and a label grid, updated every frame, painted from Lua. If
+    -- something closes them (the game can remove screen panels), they are built again.
+    local frame, lines, labels
+    local function BuildDerma()
+        for _, p in ipairs(panels) do if IsValid(p) then p:Remove() end end
+        frame = vgui.Create("DFrame")
+        frame:SetSize(420, 480); frame:SetPos(ScrW() - 460, 120)
+        frame:SetTitle("Inventory"); frame:ShowCloseButton(false); frame:SetDraggable(false)
+        frame.Paint = function(pnl, w, h) draw.RoundedBox(8, 0, 0, w, h, Color(30, 30, 30, 220)) end
+        local list = vgui.Create("DListView", frame)
+        list:Dock(FILL)
+        list:AddColumn("Item"); list:AddColumn("Count"); list:AddColumn("Value")
+        lines = {}
+        for i = 1, 60 do lines[i] = list:AddLine("item_" .. i, i, i * 10) end
+        local grid = vgui.Create("DPanel")
+        grid:SetSize(420, 200); grid:SetPos(ScrW() - 460, 620)
+        grid.Paint = function(pnl, w, h) draw.RoundedBox(6, 0, 0, w, h, Color(20, 20, 40, 200)) end
+        labels = {}
+        for i = 1, 40 do
+            local l = vgui.Create("DLabel", grid)
+            l:SetPos(((i - 1) % 5) * 84 + 4, math.floor((i - 1) / 5) * 24 + 4); l:SetSize(80, 20)
+            labels[i] = l
+        end
+        panels = { frame, grid }
     end
-    panels = { frame, grid }
+    BuildDerma()
+    local rebuild = Work("derma rebuilt (panels were closed)", BuildDerma)
     hook.Add("Think", "gt64s_w_derma", Work("derma", function()
+        if not IsValid(frame) or not IsValid(lines[1]) or not IsValid(labels[1]) then rebuild() end
         local t = math.floor(CurTime() * 10)
         for k = 1, 10 do
             local i = (t + k * 6) % 60 + 1
-            lines[i]:SetValue(2, t % (i + 3))
-            lines[i]:SetValue(3, string.format("$%d", t * i % 99999))
+            lines[i]:SetColumnText(2, t % (i + 3))
+            lines[i]:SetColumnText(3, string.format("$%d", t * i % 99999))
         end
         for i, l in ipairs(labels) do l:SetText(string.format("%s %d", i % 2 == 0 and "HP" or "AR", (t + i) % 100)) end
     end))

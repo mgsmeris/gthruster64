@@ -20,7 +20,7 @@ namespace GThruster64;
 /// for the run and removed afterwards; it only acts when data/gt64stress/run.json exists. Each
 /// pass starts the game through the launcher (GT64_LAUNCH=on or off, so both modes take the same
 /// path), loads the map in single player, flies the camera over it while props, vehicles, NPCs,
-/// Lua load and explosions are added, records every frame, writes its result and quits.
+/// Lua load and explosions are added, records every frame and writes its result; the runner then closes the game.
 /// Passes alternate between the modes; the first pass of each mode is a warm-up (disk and shader
 /// caches) and is shown but not scored.
 /// </summary>
@@ -286,8 +286,10 @@ static class Stress
                 if (SendConsole(wnd, command)) { sentAt = sw.Elapsed; sends++; Console.Write(sends == 1 ? "map ... " : "map again ... "); }
             }
         }
-        // the scenario quits the game itself; make sure it is gone before the next pass
-        Thread.Sleep(1500);
+        // GMod blocks "quit" from Lua (game.ConsoleCommand), so the runner closes the game through
+        // the engine's console input once the result is written; it is killed only if that fails
+        Thread.Sleep(2500);    // the server writes its own result when the client reports done
+        if (g != null && !g.HasExited && EngineWindow(g.Id) is var qw && qw != IntPtr.Zero) SendConsole(qw, "quit");
         var deadline = DateTime.Now.AddSeconds(25);
         while (Injector.FindGame() is Process left && DateTime.Now < deadline) { left.Dispose(); Thread.Sleep(500); }
         if (Injector.FindGame() is Process stuck) { try { stuck.Kill(); stuck.WaitForExit(10000); } catch { } }
