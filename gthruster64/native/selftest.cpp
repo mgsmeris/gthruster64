@@ -723,6 +723,206 @@ static bool TestDispShadow()
     return bad == 0;
 }
 
+#include "loadscreen.h"
+// Loading screen: the engine's own repaint (153FB0) and Repaint() run in the installed
+// engine.dll against the same recording objects and must make the same calls, less the two
+// left out on purpose. Then the hooks go into the installed modules and are driven: rate
+// limit, no repaint inside a frame or inside a repaint, the summary, and the way back. A
+// real window shows that a game thread that only ticks is not "not responding".
+namespace fakeload
+{
+static std::string g_calls;
+static bool g_inFrame;
+static int g_frames;
+template <char Obj, int Off> static void* Call(void* self) { char b[16]; snprintf(b, sizeof b, "%c%X ", Obj, Off); g_calls += b; return self; }
+static void* g_mat[0x400 / 8], *g_render[2], *g_tools[0x110 / 8], *g_ctx[0x60 / 8], *g_vgui[0x110 / 8];
+static void** g_matObj = g_mat, **g_renderObj = g_render, **g_toolsObj = g_tools, **g_ctxObj = g_ctx;
+static void BeginFrame(void*, float t) { char b[32]; snprintf(b, sizeof b, "begin(%g) ", t); g_calls += b; g_inFrame = true; }
+static void EndFrame(void*) { g_calls += "end "; g_inFrame = false; }
+static void SwapDone(void*) { g_calls += "swap "; g_frames++; }
+static bool InFrame(void*) { return g_inFrame; }
+static void* Context(void*) { g_calls += "context "; return &g_ctxObj; }
+static void Clear(void*, bool a, bool b, bool c) { char t[32]; snprintf(t, sizeof t, "clear(%d%d%d) ", a, b, c); g_calls += t; }
+static void Paint(void*, int mode)
+{
+    char b[16]; snprintf(b, sizeof b, "paint(%d) ", mode); g_calls += b;
+    loadscreen::Mark("from inside a repaint");                  // must do nothing
+}
+static bool Main() { return true; }
+static std::string g_text;
+static void Log(const char* f, ...) { char b[1024]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); g_text += b; g_text += '\n'; }
+static int g_stockLogs;
+static void StockLog(const char*, ...) { g_stockLogs++; }
+static int g_found;
+static uintptr_t Find(void*, const char* f, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) { g_found++; return f[0] + a + b * 10 + c * 100 + d * 1000; }
+// a material system with three materials for the installed CacheUsedMaterials
+static int g_precached;
+static uintptr_t Precache(void*) { g_precached++; return 1; }
+static uint16_t FirstMaterial(void*) { return 0; }
+static uint16_t NextMaterial(void*, uint16_t i) { return static_cast<uint16_t>(i + 1); }
+static uint16_t NoMaterial(void*) { return 3; }
+static int Used(void*) { return 1; }
+static std::atomic<int> g_state;
+static HWND g_wnd;
+static DWORD WINAPI WindowThread(LPVOID tick)
+{
+    WNDCLASSW c{}; c.lpfnWndProc = DefWindowProcW; c.lpszClassName = L"gtLoadTest"; c.hInstance = GetModuleHandleW(nullptr);
+    RegisterClassW(&c);
+    g_wnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, c.lpszClassName, L"", WS_POPUP | WS_VISIBLE, 0, 0, 8, 8, nullptr, nullptr, c.hInstance, nullptr);
+    MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+    g_state = 1;
+    for (int i = 0; i < 65; i++) { Sleep(100); if (tick) loadscreen::LookAtWindow(); }
+    bool kept = PeekMessageW(&m, g_wnd, WM_CLOSE, WM_CLOSE, PM_REMOVE) != 0;   // the close request is still waiting
+    DestroyWindow(g_wnd);
+    UnregisterClassW(c.lpszClassName, c.hInstance);
+    g_state = kept ? 2 : 3;
+    return 0;
+}
+static bool Hung(bool tick, bool& kept)
+{
+    g_state = 0;
+    HANDLE t = CreateThread(nullptr, 0, WindowThread, tick ? &g_state : nullptr, 0, nullptr);
+    bool hung = false;
+    while (g_state < 2) { Sleep(50); if (g_state == 1 && IsHungAppWindow(g_wnd)) hung = true; }
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    kept = g_state == 2;
+    return hung;
+}
+}
+static bool TestLoadScreen()
+{
+    using namespace fakeload;
+    namespace ls = loadscreen;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: loading screen: %s\n", what); bad++; } };
+    const std::wstring bin = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\";
+    SetDllDirectoryW(bin.substr(0, bin.size() - 1).c_str());
+    auto load = [&](const wchar_t* n) { return reinterpret_cast<unsigned char*>(LoadLibraryW((bin + n).c_str())); };
+    unsigned char* en = load(L"engine.dll"), *ms = load(L"materialsystem.dll"), *lua = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"lua_shared.dll"));
+    SetDllDirectoryW(nullptr);
+    void* stockLog = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"tier0.dll"), "COM_TimestampedLog"));
+    const char* why = ls::Check(en, ms, lua, stockLog);
+    expect(!why, why ? why : "");
+    expect(GetProcAddress(GetModuleHandleW(L"tier0.dll"), "ThreadInMainThread") != nullptr, "tier0 exports ThreadInMainThread");
+    if (why) { printf("loading screen: FAILED\n"); return false; }
+
+    // the engine's own repaint and this one, on the same objects
+    g_mat[0x128 / 8] = &BeginFrame; g_mat[0x130 / 8] = &EndFrame; g_mat[0x140 / 8] = &SwapDone; g_mat[0x398 / 8] = &InFrame; g_mat[0x310 / 8] = &Context;
+    g_render[0] = &Call<'r', 0>; g_render[1] = &Call<'r', 8>;
+    g_tools[0x100 / 8] = &Call<'t', 0x100>; g_tools[0x108 / 8] = &Call<'t', 0x108>;
+    g_ctx[0] = &Call<'c', 0>; g_ctx[1] = &Call<'c', 8>; g_ctx[0x50 / 8] = &Clear;
+    g_vgui[0x68 / 8] = &Paint; g_vgui[0x108 / 8] = &Call<'v', 0x108>;
+    auto at = [&](size_t rva) -> void*& { return *reinterpret_cast<void**>(en + rva); };
+    void* vguiObj = reinterpret_cast<void* (*)()>(en + ls::RvaEngineVGui)();
+    void* saved[6] = { at(ls::RvaMaterials), at(ls::RvaRender), at(ls::RvaToolFramework), *static_cast<void**>(vguiObj), at(ls::RvaGameUi), at(ls::RvaVr) };
+    at(ls::RvaMaterials) = &g_matObj; at(ls::RvaRender) = &g_renderObj; at(ls::RvaToolFramework) = &g_toolsObj; *static_cast<void**>(vguiObj) = g_vgui;
+    at(ls::RvaGameUi) = &g_matObj; at(ls::RvaVr) = nullptr;
+    *reinterpret_cast<float*>(en + ls::RvaFrameTime) = 0.5f;
+    ls::g_engine = en; ls::g_mainThread = Main;
+    constexpr size_t RvaConfig = 0x1147A0;
+    DWORD old;
+    VirtualProtect(en + RvaConfig, 1, PAGE_EXECUTE_READWRITE, &old);
+    unsigned char first = en[RvaConfig]; en[RvaConfig] = 0xC3;        // the configuration check, left out of Repaint()
+    reinterpret_cast<void (*)()>(en + ls::RvaRenderVGuiOnly)();
+    en[RvaConfig] = first; VirtualProtect(en + RvaConfig, 1, old, &old);
+    std::string stock = g_calls;
+    size_t sim = stock.find("v108 ");
+    expect(sim != std::string::npos, "the engine's repaint runs the panel Simulate");
+    if (sim != std::string::npos) stock.erase(sim, 5);
+    g_calls.clear();
+    expect(ls::Repaint() && g_calls == stock, "Repaint makes the engine's calls in the engine's order");
+    if (g_calls != stock) printf("    engine: %s\n    ours:   %s\n", stock.c_str(), g_calls.c_str());
+
+    // hooks in, driven, out
+    ls::g_log = Log;
+    why = ls::Install(en, ms, lua, stockLog, Main);
+    expect(!why, why ? why : "");
+    expect(ls::Check(en, ms, lua, stockLog) != nullptr, "hooked modules are not hooked again");
+    expect(at(ls::RvaLogSlot) == reinterpret_cast<void*>(&ls::HookLog), "the engine's log import points at the hook");
+    ls::g_origLog = StockLog; ls::g_origFind = Find; ls::g_origSwap = SwapDone;
+    g_mat[0x140 / 8] = reinterpret_cast<void*>(&ls::HookSwap);
+    unsigned char& flag = en[ls::RvaLoading];
+    auto log = reinterpret_cast<ls::LogFn>(at(ls::RvaLogSlot));
+    g_frames = 0; g_text.clear();
+    flag = 0;
+    log("outside a load %d", 1);
+    expect(g_stockLogs == 1 && !ls::g_load.active && g_frames == 0, "outside a load the hooks only pass on");
+    flag = 1;
+    log("SV_SpawnServer(%s)", "gm_test");
+    expect(ls::g_load.active && !strcmp(ls::g_load.map, "gm_test"), "a load starts with the loading screen; its map is known");
+    for (int i = 0; i < 100; i++) log("  step %d", i);
+    expect(g_frames == 0, "no repaint before the interval is over");
+    Sleep(230);
+    log("  slow step");
+    expect(g_frames == 1 && ls::g_load.repaints == 1, "one repaint once the interval is over");
+    for (int i = 0; i < 100; i++) log("  step %d", i);
+    expect(g_frames == 1, "and not another one right after it");
+    Sleep(230);
+    g_inFrame = true; log("  inside a frame"); g_inFrame = false;
+    expect(g_frames == 1, "no repaint inside a frame");
+    auto vt = reinterpret_cast<void**>(lua + ls::RvaLuaVt);
+    auto find = reinterpret_cast<ls::FindFn>(vt[97]);
+    expect(find(nullptr, "A.lua", 1, 2, 3, 4) == 'A' + 1 + 20 + 300 + 4000 && g_found == 1, "a Lua file gets its arguments and returns its result");
+    expect(g_frames == 2, "repaint before a Lua file starts");
+    {
+        static void* sysVt[0x260 / 8], *matVt[0x200 / 8], *zero[0x80 / 8], *apiVt[0x5A8 / 8], *entries[9], *sys[0x3A8 / 8];
+        static void** mat = matVt, **api = apiVt;
+        sysVt[0x248 / 8] = &FirstMaterial; sysVt[0x250 / 8] = &NextMaterial; sysVt[0x258 / 8] = &NoMaterial;
+        matVt[0x1D0 / 8] = &Used; matVt[0x1F8 / 8] = reinterpret_cast<void*>(&ls::HookPrecache);
+        apiVt[0x5A0 / 8] = &Call<'a', 0x5A0>;
+        for (int i = 0; i < 3; i++) entries[i * 3 + 1] = &mat;
+        sys[0] = sysVt; sys[0x3A0 / 8] = entries;
+        ls::g_origPrecache = Precache;
+        void*& dev = *reinterpret_cast<void**>(ms + 0x20F5548), *&cvar = *reinterpret_cast<void**>(ms + 0xE5918);
+        void* keepDev = dev, *keepCvar = cvar;
+        dev = &api; cvar = zero;
+        ls::g_load.nextTick = 0; ls::g_load.lastWindow -= 1000;
+        int before = g_frames;
+        reinterpret_cast<ls::PtrFn>(matVt[0x1F8 / 8])(&mat);
+        expect(g_frames == before && g_precached == 1, "no repaint when a material is loaded from anywhere else");
+        ls::g_origCacheUsed(sys);
+        expect(g_precached == 4 && g_frames == before + 1, "the engine's loop over all materials repaints between two of them");
+        g_frames = before; ls::g_load.repaints--;
+        dev = keepDev; cvar = keepCvar;
+    }
+    Sleep(230);
+    reinterpret_cast<ls::SwapFn>(g_mat[0x140 / 8])(&g_matObj);
+    log("  after an engine repaint");
+    expect(g_frames == 3 && ls::g_load.stockUpdates == 1, "the engine's own repaints count and delay ours");
+    flag = 0;
+    log("*** Map Load Complete");
+    expect(!ls::g_load.active && g_text.find("load finished") != std::string::npos && g_text.find("gm_test") != std::string::npos &&
+           g_text.find("longest step 1: ") != std::string::npos, "summary written at the end of the load");
+    printf("%s", g_text.c_str());
+    flag = 1; log("again"); flag = 0; log("cancelled");
+    expect(ls::g_load.active, "a short gap in the loading flag does not end the load");
+    ls::g_load.offSince -= 3000; log("later");
+    expect(!ls::g_load.active, "a cancelled load ends after two seconds");
+
+    // many ticks: the cost outside and inside a load
+    LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq);
+    flag = 1; ls::g_responsive = false; log("cost");
+    QueryPerformanceCounter(&q0);
+    for (int i = 0; i < 100000; i++) ls::Mark("x");
+    QueryPerformanceCounter(&q1);
+    flag = 0; ls::g_responsive = true; ls::g_load.active = false;
+    double ns = double(q1.QuadPart - q0.QuadPart) * 1e9 / double(fq.QuadPart) / 100000.0;
+
+    ls::Remove();
+    expect(!ls::Check(en, ms, lua, stockLog), "removal restores every pointer");
+    at(ls::RvaMaterials) = saved[0]; at(ls::RvaRender) = saved[1]; at(ls::RvaToolFramework) = saved[2]; *static_cast<void**>(vguiObj) = saved[3];
+    at(ls::RvaGameUi) = saved[4]; at(ls::RvaVr) = saved[5];
+
+    bool kept = false;
+    bool hungWithout = Hung(false, kept), hungWith = Hung(true, kept);
+    expect(hungWithout, "a thread that never looks at its window is reported as hung (the problem)");
+    expect(!hungWith, "a thread that ticks is not");
+    expect(kept, "the close request stays in the queue");
+    printf("loading screen: %s (%.0f ns per step mark)\n", bad ? "FAILED" : "same calls as the engine's repaint, rate limit and guards hold, window not hung", ns);
+    return bad == 0;
+}
+
 #include "lightcache.h"
 // Light cache static lighting: the engine's own loop (its two per-light calls sent to
 // recorders) and the rewrite make the same calls in the same order and write the same bytes.
@@ -2111,11 +2311,12 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
+    bool loadOk = TestLoadScreen();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
-    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && matOk && bindOk && jitOk && newVmOk;
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && loadOk && matOk && bindOk && jitOk && newVmOk;
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }
