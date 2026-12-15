@@ -338,6 +338,9 @@ public:
         else { p.m_FirstIndex = first; p.m_NumIndices = count; }
         DrawLists(&p, 1);
     }
+    // copies of a mesh into a builder: nothing in the 2013 engine or GMod's material system
+    // calls this on a hardware mesh (the queued context does not support it either)
+    void CopyToMeshBuilder(int, int, int, int, int, CMeshBuilder&) override {}
     void Draw(CPrimList* lists, int n) override
     {
         if (Util() && !Util()->OnDrawMesh(this, lists, n)) { MarkAsDrawn(); return; }

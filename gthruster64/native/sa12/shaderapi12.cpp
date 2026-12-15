@@ -680,6 +680,9 @@ public:
     // loading screens: the reference's PC path presents a loading movie from another thread;
     // here the last frame stays on screen until the game draws again
     void EnableNonInteractiveMode(MaterialNonInteractiveMode_t, ShaderNonInteractiveInfo_t*) override {}
+    // dynamic vertex and index buffers: the NEWMESH path only (see ShaderApi::BindVertexBuffer)
+    IVertexBuffer* GetDynamicVertexBuffer(int, VertexFormat_t, bool) override { Say("shaderapi12: GetDynamicVertexBuffer (NEWMESH path) called"); return nullptr; }
+    IIndexBuffer* GetDynamicIndexBuffer(MaterialIndexFormat_t, bool) override { Say("shaderapi12: GetDynamicIndexBuffer (NEWMESH path) called"); return nullptr; }
     void RefreshFrontBufferNonInteractive() override {}
     // shaders from source at run time (tools only in the reference): not offered
     IShaderBuffer* CompileShader(const char*, size_t, const char*) override { return nullptr; }
@@ -740,6 +743,33 @@ public:
     }
     static void InvokeModeChangeCallbacks();
     void BeginFrame() override {}       // per-frame work happens at Present
+    // IShaderDynamicAPI's own copy (the device's is a separate slot): the back buffer's size
+    void GetBackBufferDimensions(int& w, int& h) const override { w = int(device->frame.width); h = int(device->frame.height); }
+    // CShaderAPIDx8::SetDefaultState, run before each pass: texture transforms 0-3 to identity,
+    // matrix mode back to the model stack, white constant colour, shader indices reset
+    void SetDefaultState() override
+    {
+        for (int i = 0; i < 4; i++) { xf.mode = 2 + i; xf.LoadIdentity(); }      // MATERIAL_TEXTURE0 + i
+        xf.mode = Transforms::Model;
+        Tf(255, 255, 255, 255);
+        vsIndex = 0; psIndex = 0;
+    }
+    bool SupportsFetch4() override { return false; }       // ATI depth fetch: the shaders use comparison samplers
+    // the builder shaders fill to modify a mesh's vertices (CShaderAPIDx8::m_ModifyBuilder)
+    CMeshBuilder modifyBuilder;
+    CMeshBuilder* GetVertexModifyBuilder() override { return &modifyBuilder; }
+    // The vertex and index buffer path (BindVertexBuffer, BindIndexBuffer, Draw) is used only
+    // by engine code built with NEWMESH, which the 2013 engine is not (gl_rsurf.cpp,
+    // shadowmgr.cpp): it draws through meshes. A call here is logged once and draws nothing.
+    void BindVertexBuffer(int, IVertexBuffer*, int, int, int, VertexFormat_t, int) override { Once("BindVertexBuffer (NEWMESH path)"); }
+    void BindIndexBuffer(IIndexBuffer*, int) override { Once("BindIndexBuffer (NEWMESH path)"); }
+    void Draw(MaterialPrimitiveType_t, int, int) override { Once("Draw (NEWMESH path)"); }
+    static void Once(const char* what)
+    {
+        static std::mutex m; static std::vector<const char*> seen;
+        std::lock_guard<std::mutex> g(m);
+        if (std::find(seen.begin(), seen.end(), what) == seen.end()) { seen.push_back(what); Say("shaderapi12: %s called: not drawn", what); }
+    }
 public:
     Shadow* shadow = nullptr;
     Device* device = nullptr;
@@ -2080,4 +2110,24 @@ extern "C" int Sa12TestDxSupport(const wchar_t* exeDir, int* groups, int* dx95, 
         if (g.Hex("VendorID") >= 0 && g.Hex("MinDeviceID") >= 0) (*vendorGroups)++;
     }
     return 1;
+}
+
+// ---------------------------------------------------------------- audit (offline tests)
+// Every interface method this API serves, checked at compile time: a method its class does not
+// override still resolves to the generated stub, so &Class::Method names the stub's class.
+// Sa12Audit reports those methods and returns their count (sa12_audit.inc, from gen_audit.py).
+namespace sa12::audit
+{
+// The class that declares the member function with exactly signature Sig that &Class::Method names.
+template <class Sig, class C> C* Owner(Sig C::*) { return nullptr; }
+}
+extern "C" int Sa12Audit(void (*report)(const char*))
+{
+    using namespace sa12;
+    int missing = 0;
+#define AUDIT(id, cls, label, method, ...) \
+    if (!std::is_same_v<decltype(audit::Owner<__VA_ARGS__>(&cls::method)), cls*>) { missing++; if (report) report(label); }
+#include "sa12_audit.inc"
+#undef AUDIT
+    return missing;
 }

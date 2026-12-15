@@ -25,6 +25,7 @@
 
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
+extern "C" int Sa12Audit(void (*report)(const char*));
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 
 // A stand-in material: GMod's IMaterialInternal vtable is 101 entries; DrawMesh (slot 72) runs
@@ -245,6 +246,14 @@ int main(int argc, char** argv)
         Check(!sm.Get("no_such_shader_ps20", 0, 0, true, sm3::Options{}), "a missing file gives no shader");
         char d[80]; snprintf(d, sizeof d, "%llu converted in %llu ms, %llu failed", (unsigned long long)sm.compiled, (unsigned long long)sm.compileMs, (unsigned long long)sm.failed);
         Check(sm.failed == 0, "conversion", d);
+    }
+
+    // 5b. every served interface method implemented (compile-time check per method, sa12_audit.inc)
+    {
+        static std::string list;
+        int missing = Sa12Audit([](const char* m) { list += std::string("\n      ") + m; });
+        char d[64]; snprintf(d, sizeof d, "%d methods still stubs", missing);
+        Check(missing == 0, "every interface method the API serves is implemented", missing ? (std::string(d) + list).c_str() : d);
     }
 
     // 6. a device and swap chain
