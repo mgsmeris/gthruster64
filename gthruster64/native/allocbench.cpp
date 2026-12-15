@@ -84,6 +84,34 @@ static bool Verify(const unsigned char* p, size_t n)
 
 struct Block { unsigned char* p; size_t n; };
 
+// Reads the TailPad bytes after a block; true if that faults.
+static bool TailFaults(const unsigned char* p, size_t n)
+{
+    volatile unsigned sum = 0;
+    __try { for (size_t i = 0; i < bigalloc::TailPad; i++) sum += p[n + i]; }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return true; }
+    return false;
+}
+
+// The largest block of every class can be read TailPad bytes past its end, as Source's
+// word-sized buffer reads do. Run on a fresh arena: big slots are committed one by one, so
+// the slot after the first block of a class is uncommitted and, without the pad, the read
+// after a slot-filling block faults.
+static void TestTailPad()
+{
+    for (int c = 0; c < bigalloc::NumClasses; c++)
+        for (size_t less : { size_t(0), size_t(1), size_t(3), bigalloc::TailPad })
+        {
+            size_t n = bigalloc::ClassSize(c) - less;
+            if (n < bigalloc::MinSize) continue;
+            auto p = static_cast<unsigned char*>(EngineAlloc(n));
+            CHECK(p && EngineSize(p) >= n, "class %d: %zu byte block", c, n);
+            if (!p) continue;
+            CHECK(!TailFaults(p, n), "class %d: reading past the end of a %zu byte block faults", c, n);
+            EngineFree(p);
+        }
+}
+
 static void RunTests()
 {
     // size classes: every size fits its class, and would not fit the class below
@@ -99,7 +127,7 @@ static void RunTests()
     for (size_t n : { size_t(1), size_t(2048), size_t(2049), size_t(4096), size_t(65536), size_t(4u << 20), size_t((4u << 20) + 1), size_t(20u << 20) })
     {
         auto p = static_cast<unsigned char*>(EngineAlloc(n));
-        bool ours = n >= bigalloc::MinSize && n <= bigalloc::MaxSize;
+        bool ours = n >= bigalloc::MinSize && n + bigalloc::TailPad <= bigalloc::MaxSize;
         CHECK(p && bigalloc::Owns(p) == ours, "ownership of a %zu byte block", n);
         CHECK(EngineSize(p) >= n, "GetSize of a %zu byte block is %zu", n, EngineSize(p));
         CHECK((reinterpret_cast<uintptr_t>(p) & 15) == 0, "alignment of a %zu byte block", n);
@@ -200,6 +228,7 @@ int main(int argc, char** argv)
     };
     run(all[0]); run(all[1]);
     if (!bigalloc::Install(g_mem)) { printf("install failed: unexpected allocator vtable\n"); return 1; }
+    TestTailPad();
     Allocator patched = { "engine + ours", EngineAlloc, EngineFree };
     run(patched);
     RunTests();

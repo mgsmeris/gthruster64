@@ -33,7 +33,7 @@ static class Stress
     public sealed class PhaseInfo { public string Name, Label; public double Start, Len; }
     public sealed class SceneProfile
     {
-        public string Scene; public int Frames; public double CpuMsPerFrame, WaitMsPerFrame;
+        public string Scene; public int Frames; public double CpuMsPerFrame, WaitMsPerFrame, ServerMsPerFrame;
         public List<(string Fn, double Ms)> Self = new(), Inclusive = new();
     }
     public sealed class Workload { public string Name; public bool Server; public long Calls; public double Ms; }
@@ -173,12 +173,17 @@ static class Stress
             int nFrames = Math.Max(1, (int)Math.Round(sceneFrames.Count * ((b - a) / f) / Math.Max(sceneSec, 1e-6)));
             double interval = (win[^1].Qpc - win[0].Qpc) * 1000.0 / f / Math.Max(1, win.Count - 1);
             var cpu = win.Where(s => ProfileReport.WaitKind(sym.Stack(s.Stack)) < 0).ToList();
-            var hot = Analyzer.HotFunctions(cpu.Select(s => new Sample(0, (int)s.Tid, s.Stack)), sym, interval, nFrames);
+            // Single player runs the server's tick on the game thread too. On a public server that work
+            // runs on their machine, so it is counted apart and left out of the function lists.
+            static bool InServer(Symbolizer.StackInfo si) => si.Frames != null && si.Frames.Any(fr => fr.StartsWith("server!", StringComparison.OrdinalIgnoreCase));
+            var client = cpu.Where(s => !InServer(sym.Stack(s.Stack))).ToList();
+            var hot = Analyzer.HotFunctions(client.Select(s => new Sample(0, (int)s.Tid, s.Stack)), sym, interval, nFrames);
             res.Add(new SceneProfile
             {
                 Scene = p.Phases[ph - 1].Label, Frames = nFrames,
                 CpuMsPerFrame = hot.cpuMsPerFrame,
                 WaitMsPerFrame = Math.Round((win.Count - cpu.Count) * interval / nFrames, 2),
+                ServerMsPerFrame = Math.Round((cpu.Count - client.Count) * interval / nFrames, 2),
                 Self = hot.self.Take(25).Select(x => (x.s, x.ms)).ToList(),
                 Inclusive = hot.inclusive.Take(40).Select(x => (x.s, x.ms)).ToList(),
             });
@@ -289,7 +294,7 @@ static class Stress
             var pt = new StringBuilder();
             foreach (var sc in pp.Profile)
             {
-                pt.AppendLine($"== {sc.Scene}: running {sc.CpuMsPerFrame:0.00} ms, waiting {sc.WaitMsPerFrame:0.00} ms per frame ({sc.Frames} frames)");
+                pt.AppendLine($"== {sc.Scene}: client {sc.CpuMsPerFrame:0.00} ms, local server {sc.ServerMsPerFrame:0.00} ms (left out below), waiting {sc.WaitMsPerFrame:0.00} ms per frame ({sc.Frames} frames)");
                 pt.AppendLine("  self:"); foreach (var (fn, ms) in sc.Self) pt.AppendLine($"    {ms,7:0.000}  {fn}");
                 pt.AppendLine("  inclusive:"); foreach (var (fn, ms) in sc.Inclusive) pt.AppendLine($"    {ms,7:0.000}  {fn}");
             }
@@ -759,7 +764,7 @@ th { color:var(--text-secondary); font-weight:600; font-size:13px; }
             sb.Append("<h2>Where the game thread goes (gThruster64 pass, sampled at 1 kHz)</h2>");
             foreach (var sc in pp.Profile)
             {
-                sb.Append($"<div class=\"chart\"><p><b>{H(sc.Scene)}</b> · running {F(sc.CpuMsPerFrame, "0.00")} ms and waiting {F(sc.WaitMsPerFrame, "0.00")} ms per frame</p>");
+                sb.Append($"<div class=\"chart\"><p><b>{H(sc.Scene)}</b> · client {F(sc.CpuMsPerFrame, "0.00")} ms, local server {F(sc.ServerMsPerFrame, "0.00")} ms (not in the tables: on a public server it runs on their machine), waiting {F(sc.WaitMsPerFrame, "0.00")} ms per frame</p>");
                 sb.Append("<table><tr><th style=\"text-align:left\">Self (ms/frame)</th><th></th><th style=\"text-align:left\">Inclusive (ms/frame)</th><th></th></tr>");
                 for (int i = 0; i < 20; i++)
                 {

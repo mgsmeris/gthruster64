@@ -10,6 +10,11 @@
 // one range check. Freed slots are reused first-in-last-out. Slots of 64 KiB and more
 // are handed back to the system when more than WarmBudget bytes of them sit unused.
 //
+// Every block keeps TailPad readable bytes after its end. Source reads whole words past
+// the end of buffers (bf_read fetches 32 bits at a time); on the Windows heap that lands in
+// the next heap block, but a block of ours that ended at its slot's end could be followed
+// by an uncommitted slot and the read would fault (net.ReadFloat on a large net message).
+//
 // Install swaps the Alloc/Realloc/Free/GetSize entries of the allocator's vtable in
 // memory. Once installed it cannot be removed: blocks of ours stay alive in the game.
 #pragma once
@@ -21,7 +26,8 @@
 namespace bigalloc
 {
 constexpr size_t MinSize = 2049;
-constexpr size_t MaxSize = 4u << 20;
+constexpr size_t MaxSize = 4u << 20;              // slot size, TailPad included
+constexpr size_t TailPad = 16;                     // readable bytes kept after every block
 constexpr int NumClasses = 44;                 // 2560 bytes ... 4 MiB
 constexpr uint64_t ClassSpan = 4ull << 30;
 constexpr uint32_t BigSlot = 64u << 10;        // from this slot size: given back when over budget
@@ -67,9 +73,9 @@ inline bool Owns(const void* p)
     return static_cast<uint64_t>(static_cast<const char*>(p) - g_arena) < NumClasses * ClassSpan;
 }
 
-inline size_t SizeOf(const void* p)
+inline size_t SizeOf(const void* p)   // usable bytes: the slot without its tail pad
 {
-    return g_classes[static_cast<uint64_t>(static_cast<const char*>(p) - g_arena) / ClassSpan].slotSize;
+    return g_classes[static_cast<uint64_t>(static_cast<const char*>(p) - g_arena) / ClassSpan].slotSize - TailPad;
 }
 
 // The index stacks are reserved in full. Room for a slot's index is committed when the
@@ -196,9 +202,9 @@ inline SizeFn g_origSize;
 
 inline void* HookAlloc(void* self, size_t n)
 {
-    if (n >= MinSize && n <= MaxSize)
+    if (n >= MinSize && n + TailPad <= MaxSize)
     {
-        if (void* p = Alloc(n)) return p;
+        if (void* p = Alloc(n + TailPad)) return p;
         g_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
     return g_origAlloc(self, n);
