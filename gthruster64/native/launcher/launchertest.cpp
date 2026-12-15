@@ -162,6 +162,32 @@ int main()
         Check(t == "# comment\nlua_vm=1\nrender_thread=1\nlevel=3x\n", "switches rewritten, comments and values kept", t);
     }
 
+    // ---- the Settings screen: every switch named and grouped; Save turns the retired
+    // translation layer off; recommended means the verified performance switches only
+    {
+        bool named = true;
+        for (auto& f : Features()) named &= f.name && *f.name && f.what && *f.what;
+        auto st = FeatureStates({ { "lua_vm", true }, { "render_d3d12", true } });
+        bool luaOn = false, others = true;
+        for (auto& o : st) { if (o.key == "lua_vm") luaOn = o.on; else others &= !o.on; }
+        Check(named && st.size() == Features().size() && luaOn && others, "Settings: every switch has a name and a description; missing ones show off");
+        auto save = SettingsToSave(st);
+        int retiredOff = 0;
+        for (auto& o : save) for (const char* r : RetiredSwitches()) retiredOff += o.key == r && !o.on;
+        Check(retiredOff == int(RetiredSwitches().size()), "Settings: saving switches the old translation layer off");
+        bool recOk = true;
+        for (auto& o : RecommendedStates())
+            for (auto& f : Features()) if (o.key == f.key) recOk &= o.on == (f.group == Group::Recommended);
+        Check(recOk, "Use recommended: the verified switches on, experimental and diagnostics off");
+        std::wstring f = Join(tmp, L"opts2.txt");
+        WriteAll(f, "lua_vm=1\nrender_d3d12=1\nshaderapi_d3d12=1\n");
+        WriteOptions(f, SettingsToSave(RecommendedStates()));
+        auto back = ReadOptions(f);
+        bool layerOff = true, dx12Off = true;
+        for (auto& o : back) { if (o.key == "render_d3d12") layerOff = !o.on; if (o.key == "shaderapi_d3d12") dx12Off = !o.on; }
+        Check(layerOff && dx12Off, "Use recommended + Save on a file with both renderers on");
+    }
+
     RemoveTree(tmp);
     printf(g_fail ? "launchertest: FAIL (%d)\n" : "launchertest: PASS\n", g_fail);
     return g_fail ? 1 : 0;

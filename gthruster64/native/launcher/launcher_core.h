@@ -598,4 +598,57 @@ inline bool WriteOptions(const std::wstring& file, const std::vector<Option>& op
     for (auto& o : opts) if (!done.count(o.key)) out += o.key + "=" + (o.on ? "1" : "0") + "\n";
     return WriteAll(file, out);
 }
+// ---------------------------------------------------------------- the Settings screen's switches
+
+enum class Group { Recommended, Experimental, Diagnostics };
+struct Feature { const char* key; const wchar_t* name; const wchar_t* what; Group group; bool recommended; };
+inline const std::vector<Feature>& Features()
+{
+    static const std::vector<Feature> list = {
+        { "lua_vm", L"Newer Lua engine", L"GMod's Lua runs on LuaJIT 2.1 (faster scripts)", Group::Recommended, true },
+        { "render_thread", L"Render thread", L"draw calls run on their own thread", Group::Recommended, true },
+        { "worker_pool", L"More worker threads", L"engine jobs use more of your CPU cores", Group::Recommended, true },
+        { "threaded_bones", L"Threaded animation", L"bone setup on worker threads", Group::Recommended, true },
+        { "lookup_cache", L"File lookup cache", L"missing-file checks answered from memory", Group::Recommended, true },
+        { "large_block_allocator", L"Faster big allocations", L"large memory blocks reused, not reallocated", Group::Recommended, true },
+        { "texture_lowres", L"Textures load low-res first", L"less stutter when new textures appear", Group::Recommended, true },
+        { "model_staging", L"Faster model building", L"less stutter when models spawn", Group::Recommended, true },
+        { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
+        { "async_models", L"Background model loading", L"model files read in the background; not measured", Group::Experimental, false },
+        { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
+        { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },
+    };
+    return list;
+}
+// Switches of the replaced Direct3D 9 to 12 translation layer: no longer offered, kept off.
+inline const std::vector<const char*>& RetiredSwitches()
+{
+    static const std::vector<const char*> list = { "render_d3d12", "render_d3d12_thread", "render_d3d12_lists", "d3d9_census" };
+    return list;
+}
+// The file's switches for the Settings screen, in its order; a switch not in the file is off.
+inline std::vector<Option> FeatureStates(const std::vector<Option>& file)
+{
+    std::vector<Option> out;
+    for (auto& f : Features())
+    {
+        bool on = false;
+        for (auto& o : file) if (o.key == f.key) on = o.on;
+        out.push_back({ f.key, on });
+    }
+    return out;
+}
+inline std::vector<Option> RecommendedStates()
+{
+    std::vector<Option> out;
+    for (auto& f : Features()) out.push_back({ f.key, f.recommended });
+    return out;
+}
+// What Save writes: the screen's switches, and the retired ones off.
+inline std::vector<Option> SettingsToSave(const std::vector<Option>& screen)
+{
+    std::vector<Option> out = screen;
+    for (const char* k : RetiredSwitches()) out.push_back({ k, false });
+    return out;
+}
 }  // namespace gtl

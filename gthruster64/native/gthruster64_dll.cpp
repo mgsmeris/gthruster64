@@ -1376,6 +1376,8 @@ static void LogQms()   // game thread
 
 // Render thread (qms.h): the GMod switch in EndFrame no longer holds the queued mode at 0.
 static unsigned char* g_qmsSite;   // materialsystem base while the select is rewritten
+static bool g_poolGrown;           // the job pool has its workers (grown, or enough already)
+static std::atomic<bool> g_sa12On; // the native D3D12 shader API serves the game
 
 static void InstallRenderThreadOnce()   // game thread, between frames
 {
@@ -1419,8 +1421,8 @@ static void TryGrowPool()   // game thread
     case jobpool::Busy:
         if (++busyTries % 600 == 0) Log("job pool: still busy after %d tries; waiting for an idle moment", busyTries);
         return;
-    case jobpool::Grown: Log("job pool: %d -> %d workers (%d cores)", before, after, cores); break;
-    case jobpool::AlreadyEnough: Log("job pool: %d workers already (%d cores)", before, cores); break;
+    case jobpool::Grown: Log("job pool: %d -> %d workers (%d cores)", before, after, cores); g_poolGrown = true; break;
+    case jobpool::AlreadyEnough: Log("job pool: %d workers already (%d cores)", before, cores); g_poolGrown = true; break;
     case jobpool::Failed: Log("job pool: Start did not add workers (%d -> %d)", before, after); break;
     }
     done = true;
@@ -2038,8 +2040,10 @@ R"(  |___/)",
     struct Row { bool active; const char* name; const char* what; };
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
-        { d12::g_devices > 0,     "Direct3D 12 renderer",    d12::g_threaded ? "D3D9 calls drawn through D3D12, on its own thread" : "D3D9 calls drawn through D3D12" },
-        { d3dl::g_layered > 0 && !d12::g_devices, "Direct3D 9 layer", "census for the D3D12 backend" },
+        { g_sa12On,               "DirectX 12 renderer",     "native D3D12 shader API (experimental)" },
+        { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread" },
+        { g_poolGrown,            "worker pool",             "more job threads for the cores you have" },
+        { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
@@ -2217,7 +2221,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
             HMODULE pinned;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
                 Log("shaderapi_d3d12: not armed (could not pin the module)");
-            else if (sa12::Arm([](bool ok, const char* w) { Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w); }, [](const char* line) { Log("%s", line); }, why, sizeof why))
+            else if (sa12::Arm([](bool ok, const char* w) { g_sa12On = ok; Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w); }, [](const char* line) { Log("%s", line); }, why, sizeof why))
                 Log("shaderapi_d3d12: %s", why);
             else Log("shaderapi_d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
         }

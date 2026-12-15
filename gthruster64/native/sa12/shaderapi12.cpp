@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -676,6 +677,18 @@ public:
         }
     }
     void GetWindowSize(int& w, int& h) const override { UINT a, b; WindowSize(a, b); w = int(a); h = int(b); }
+    // loading screens: the reference's PC path presents a loading movie from another thread;
+    // here the last frame stays on screen until the game draws again
+    void EnableNonInteractiveMode(MaterialNonInteractiveMode_t, ShaderNonInteractiveInfo_t*) override {}
+    void RefreshFrontBufferNonInteractive() override {}
+    // shaders from source at run time (tools only in the reference): not offered
+    IShaderBuffer* CompileShader(const char*, size_t, const char*) override { return nullptr; }
+    VertexShaderHandle_t CreateVertexShader(IShaderBuffer*) override { return VERTEX_SHADER_HANDLE_INVALID; }
+    void DestroyVertexShader(VertexShaderHandle_t) override {}
+    GeometryShaderHandle_t CreateGeometryShader(IShaderBuffer*) override { return GEOMETRY_SHADER_HANDLE_INVALID; }
+    void DestroyGeometryShader(GeometryShaderHandle_t) override {}
+    PixelShaderHandle_t CreatePixelShader(IShaderBuffer*) override { return PIXEL_SHADER_HANDLE_INVALID; }
+    void DestroyPixelShader(PixelShaderHandle_t) override {}
     void SetHardwareGammaRamp(float, float, float, float, bool) override {}
     bool AddView(void*) override { return true; }
     void RemoveView(void*) override {}
@@ -710,6 +723,21 @@ public:
 
 class ShaderApi final : public Stub_IShaderAPI<Stub_IShaderDynamicAPI<IShaderAPI>>
 {
+public:
+    // CMaterialSystem::SetMode creates the device through here (the reference's backward-compat
+    // path, CShaderAPIDx8::SetMode); defined after the device manager.
+    bool SetMode(void* hwnd, int adapter, const ShaderDeviceInfo_t& info) override;
+    // video settings changed (resolution, window mode): the swap chain takes the new size; the
+    // engine moves and sizes the window itself
+    void ChangeVideoMode(const ShaderDeviceInfo_t& info) override
+    {
+        device->info = info;
+        UINT w = UINT(info.m_DisplayMode.m_nWidth), h = UINT(info.m_DisplayMode.m_nHeight);
+        if (device->frame.dev && w && h)
+            if (const char* why = device->frame.Resize(w, h)) Say("shaderapi12: video mode %ux%u: %s", w, h, why);
+        Say("shaderapi12: video mode %ux%u %s", w, h, info.m_bWindowed ? "windowed" : "fullscreen");
+    }
+    void BeginFrame() override {}       // per-frame work happens at Present
 public:
     Shadow* shadow = nullptr;
     Device* device = nullptr;
@@ -1862,9 +1890,28 @@ public:
     }
 };
 
+// mat_texture_list's data source: there is no debug texture list (as when it is switched off).
 class DebugTextures final : public Stub_IDebugTextureInfo<>
 {
+public:
+    void EnableDebugTextureList(bool) override {}
+    void EnableGetAllTextures(bool) override {}
+    KeyValues* GetDebugTextureList() override { return nullptr; }
+    int GetTextureMemoryUsed(IDebugTextureInfo::TextureMemoryType) override { return 0; }
+    bool IsDebugTextureListFresh(int) override { return false; }
+    bool SetDebugTextureRendering(bool) override { return false; }
 };
+
+// VBAllocTracker001: the engine names its static buffer allocations for a memory report; the
+// report is not kept, so the calls do nothing.
+class VbTracker final : public Stub_IVBAllocTracker<>
+{
+public:
+    void CountVB(void*, bool, int, int, VertexFormat_t) override {}
+    void UnCountVB(void*) override {}
+    bool TrackMeshAllocations(const char*) override { return false; }
+};
+static VbTracker s_vbTracker;
 
 static HwConfig s_hw;
 HDRType_t ShaderApi::hwHdr() const { return s_hw.GetHDRType(); }
@@ -1894,6 +1941,23 @@ CreateInterfaceFn DeviceMgr::SetMode(void* hwnd, int n, const ShaderDeviceInfo_t
     return [](const char* name, int* rc) -> void* { return Sa12CreateInterfaceImpl(name, rc); };
 }
 
+// CShaderAPIDx8::SetMode: the requested DX level, or the adapter's, clamped to what this API
+// draws (SM2 and SM3 shaders: 90 and 95), then the device through the device manager.
+bool ShaderApi::SetMode(void* hwnd, int adapter, const ShaderDeviceInfo_t& info)
+{
+    if (adapter < 0 || adapter >= int(s_mgr.adapters.size())) { Say("shaderapi12: SetMode: no adapter %d", adapter); return false; }
+    ShaderDeviceInfo_t m = info;
+    int level = m.m_nDXLevel ? m.m_nDXLevel : s_mgr.adapters[size_t(adapter)].dxLevel;
+    int maxLevel = s_mgr.adapters[size_t(adapter)].maxDxLevel;
+    if (level > maxLevel) level = maxLevel;
+    if (level < 90) level = 90;
+    m.m_nDXLevel = level >= 95 ? 95 : 90;
+    bool ok = s_mgr.SetMode(hwnd, adapter, m) != nullptr;
+    Say("shaderapi12: SetMode %dx%d, DX level %d, %s: %s", m.m_DisplayMode.m_nWidth, m.m_DisplayMode.m_nHeight, m.m_nDXLevel,
+        m.m_bWindowed ? "windowed" : "fullscreen", ok ? "device ready" : "failed");
+    return ok;
+}
+
 }  // namespace sa12
 
 // CPixelWriter::SetPixelMemory (inline, pixelwriter.h) reports unknown formats through tier0's
@@ -1919,7 +1983,15 @@ extern "C" void* Sa12CreateInterfaceImpl(const char* name, int* rc)
     else if (!_stricmp(name, SHADER_DEVICE_INTERFACE_VERSION)) p = static_cast<IShaderDevice*>(&s_dev);
     else if (!_stricmp(name, SHADERSHADOW_INTERFACE_VERSION)) p = static_cast<IShaderShadow*>(&s_shadow);
     else if (!_stricmp(name, DEBUG_TEXTURE_INFO_VERSION)) p = static_cast<IDebugTextureInfo*>(&s_dbg);
+    else if (!_stricmp(name, VB_ALLOC_TRACKER_INTERFACE_VERSION)) p = static_cast<IVBAllocTracker*>(&s_vbTracker);
     if (rc) *rc = p ? IFACE_OK : IFACE_FAILED;
+    if (!p)
+    {
+        // a name this API does not serve: logged once each, so a game that needs it shows up in the log
+        static std::mutex m; static std::vector<std::string> seen;
+        std::lock_guard<std::mutex> g(m);
+        if (std::find(seen.begin(), seen.end(), name) == seen.end()) { seen.push_back(name); Say("shaderapi12: %s asked for, not served", name); }
+    }
     static std::atomic<bool> logged[6];
     int which = p == static_cast<void*>(static_cast<IShaderDeviceMgr*>(&s_mgr)) ? 0 : p == static_cast<void*>(static_cast<IMaterialSystemHardwareConfig*>(&s_hw)) ? 1
               : p == static_cast<void*>(static_cast<IShaderAPI*>(&s_api)) ? 2 : p == static_cast<void*>(static_cast<IShaderDevice*>(&s_dev)) ? 3

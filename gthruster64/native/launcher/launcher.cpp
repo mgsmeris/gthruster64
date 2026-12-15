@@ -336,47 +336,83 @@ static bool ApplyUpdate(const Release& rel, std::wstring& why)
 
 // ---------------------------------------------------------------- window
 
-enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdOption = 200 };
+enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdDefaults, IdOption = 200 };
 static const UINT WmRelease = WM_APP + 1;
+static const int Width = 640;
 
 struct Ui
 {
     HWND wnd = nullptr, text = nullptr, status = nullptr, start = nullptr, settings = nullptr, without = nullptr, install = nullptr, later = nullptr;
-    HWND save = nullptr, cancel = nullptr;
-    std::vector<HWND> checks;
-    std::vector<Option> options;
-    HFONT font = nullptr;
+    HWND save = nullptr, cancel = nullptr, defaults = nullptr;
+    std::vector<HWND> checks, notes, headers;
+    std::vector<Option> states;      // the Settings screen's switches, Features() order
+    HFONT font = nullptr, bold = nullptr;
     DWORD deadline = 0;              // tick count when the game starts; 0 while paused
     bool settingsOpen = false, asking = false;
-    int result = 0;                  // 1 start with gThruster64, 2 start without, 3 install update
+    int result = 0;                  // 1 start with gThruster64, 2 start without, 3 install the update
     Release release;
-    std::wstring statusText;
 };
 static Ui g_ui;
 
-static HWND Control(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id)
+static HWND Control(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, HFONT font = nullptr)
 {
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, g_ui.wnd, HMENU(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(c, WM_SETFONT, WPARAM(g_ui.font), TRUE);
+    SendMessageW(c, WM_SETFONT, WPARAM(font ? font : g_ui.font), TRUE);
     return c;
 }
 
+static const wchar_t* GroupTitle(Group g)
+{
+    switch (g)
+    {
+    case Group::Recommended: return L"Recommended: keep these on";
+    case Group::Experimental: return L"Experimental: leave off unless you are testing them";
+    default: return L"Diagnostics: leave off (they only write reports)";
+    }
+}
+
+// Places the controls for the current state: the countdown screen, the update question, or Settings.
 static void Layout()
 {
     Ui& u = g_ui;
     bool s = u.settingsOpen, a = u.asking;
+    int y = 108;
+    if (s)
+    {
+        size_t row = 0, header = 0;
+        for (size_t i = 0; i < Features().size(); i++)
+        {
+            if (i == 0 || Features()[i].group != Features()[i - 1].group)
+            {
+                y += i ? 8 : 0;
+                SetWindowPos(u.headers[header++], nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
+                y += 22;
+            }
+            SetWindowPos(u.checks[row], nullptr, 24, y, 230, 22, SWP_NOZORDER);
+            SetWindowPos(u.notes[row], nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
+            row++;
+            y += 24;
+        }
+        y += 10;
+    }
     for (HWND h : u.checks) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
-    ShowWindow(u.save, s ? SW_SHOW : SW_HIDE); ShowWindow(u.cancel, s ? SW_SHOW : SW_HIDE);
+    for (HWND h : u.notes) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
+    for (HWND h : u.headers) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
+    ShowWindow(u.save, s ? SW_SHOW : SW_HIDE); ShowWindow(u.cancel, s ? SW_SHOW : SW_HIDE); ShowWindow(u.defaults, s ? SW_SHOW : SW_HIDE);
     ShowWindow(u.start, s || a ? SW_HIDE : SW_SHOW); ShowWindow(u.settings, s || a ? SW_HIDE : SW_SHOW); ShowWindow(u.without, s || a ? SW_HIDE : SW_SHOW);
     ShowWindow(u.install, a && !s ? SW_SHOW : SW_HIDE); ShowWindow(u.later, a && !s ? SW_SHOW : SW_HIDE);
-    int rows = s ? int(u.checks.size()) : 0;
-    RECT r{ 0, 0, 460, 150 + (rows + 1) / 2 * 24 };
-    AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, 0);
+    for (HWND h : { u.start, u.install, u.save }) SetWindowPos(h, nullptr, 16, y, 150, 28, SWP_NOZORDER);
+    for (HWND h : { u.settings, u.later, u.cancel }) SetWindowPos(h, nullptr, 176, y, 150, 28, SWP_NOZORDER);
+    SetWindowPos(u.without, nullptr, 336, y, 200, 28, SWP_NOZORDER);
+    SetWindowPos(u.defaults, nullptr, 336, y, 150, 28, SWP_NOZORDER);
+    RECT r{ 0, 0, Width, y + 44 };
+    AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST);
     SetWindowPos(u.wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
-    int y = 112 + (rows + 1) / 2 * 24;
-    for (HWND h : { u.start, u.install, u.save }) SetWindowPos(h, nullptr, 16, y, 130, 28, SWP_NOZORDER);
-    for (HWND h : { u.settings, u.later, u.cancel }) SetWindowPos(h, nullptr, 156, y, 130, 28, SWP_NOZORDER);
-    SetWindowPos(u.without, nullptr, 296, y, 148, 28, SWP_NOZORDER);
+}
+
+static void ShowStates(const std::vector<Option>& st)
+{
+    for (size_t i = 0; i < g_ui.checks.size(); i++) SendMessageW(g_ui.checks[i], BM_SETCHECK, st[i].on ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 static void Restart() { g_ui.deadline = GetTickCount() + 3000; }
@@ -385,7 +421,7 @@ static void Tick()
 {
     Ui& u = g_ui;
     wchar_t t[200];
-    if (u.settingsOpen) swprintf_s(t, L"Settings (the countdown waits). Saved settings apply to this start.");
+    if (u.settingsOpen) swprintf_s(t, L"Settings (the countdown waits). Changes apply when the game starts.");
     else if (u.asking) swprintf_s(t, L"gThruster64 %hs is available (you have %hs). Install it now?", u.release.version.c_str(), Version().c_str());
     else
     {
@@ -411,17 +447,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case IdStart: u.result = 1; DestroyWindow(h); return 0;
         case IdWithout: u.result = 2; DestroyWindow(h); return 0;
         case IdSettings: u.settingsOpen = true; u.deadline = 0; Layout(); Tick(); return 0;
+        case IdDefaults: ShowStates(RecommendedStates()); return 0;
         case IdSave:
-            for (size_t i = 0; i < u.checks.size(); i++) u.options[i].on = SendMessageW(u.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
-            WriteOptions(Join(g_root, L"gthruster-options.txt"), u.options);
+            for (size_t i = 0; i < u.checks.size(); i++) u.states[i].on = SendMessageW(u.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
+            WriteOptions(Join(g_root, L"gthruster-options.txt"), SettingsToSave(u.states));
             Log("settings saved");
             [[fallthrough]];
         case IdCancel:
-            for (size_t i = 0; i < u.checks.size(); i++) SendMessageW(u.checks[i], BM_SETCHECK, u.options[i].on ? BST_CHECKED : BST_UNCHECKED, 0);
+            ShowStates(u.states);
             u.settingsOpen = false; Restart(); Layout(); Tick(); return 0;
         case IdInstall: u.result = 3; DestroyWindow(h); return 0;
         case IdLater: u.asking = false; Log("update %s declined", u.release.version.c_str()); Restart(); Layout(); Tick(); return 0;
         }
+        break;
+    case WM_CTLCOLORSTATIC:
+        // the description column in grey
+        for (HWND n : u.notes) if (HWND(l) == n) { SetTextColor(HDC(w), GetSysColor(COLOR_GRAYTEXT)); SetBkMode(HDC(w), TRANSPARENT); return LRESULT(GetSysColorBrush(COLOR_BTNFACE)); }
         break;
     case WM_CLOSE: u.result = 2; DestroyWindow(h); return 0;     // closing the window still starts the game, without us
     case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -436,15 +477,17 @@ static int ShowLauncher(const std::wstring& statusLine)
     NONCLIENTMETRICSW nm{ sizeof nm };
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
     u.font = CreateFontIndirectW(&nm.lfMessageFont);
+    LOGFONTW bf = nm.lfMessageFont; bf.lfWeight = FW_BOLD;
+    u.bold = CreateFontIndirectW(&bf);
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"gThruster64Launcher";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = HBRUSH(COLOR_BTNFACE + 1);
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
-    u.wnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, kTitle, WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 480, 200, nullptr, nullptr, wc.hInstance, nullptr);
-    Control(L"STATIC", (L"gThruster64 " + Widen(Version())).c_str(), 0, 16, 12, 428, 20, 0);
-    u.text = Control(L"STATIC", L"", 0, 16, 40, 428, 20, 0);
-    u.status = Control(L"STATIC", statusLine.c_str(), 0, 16, 64, 428, 40, 0);
+    u.wnd = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, kTitle, WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, Width, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    Control(L"STATIC", (L"gThruster64 " + Widen(Version())).c_str(), 0, 16, 12, Width - 32, 20, 0, u.bold);
+    u.text = Control(L"STATIC", L"", 0, 16, 40, Width - 32, 20, 0);
+    u.status = Control(L"STATIC", statusLine.c_str(), 0, 16, 64, Width - 32, 40, 0);
     u.start = Control(L"BUTTON", L"Start now", BS_DEFPUSHBUTTON, 0, 0, 10, 10, IdStart);
     u.settings = Control(L"BUTTON", L"Settings", 0, 0, 0, 10, 10, IdSettings);
     u.without = Control(L"BUTTON", L"Start without gThruster64", 0, 0, 0, 10, 10, IdWithout);
@@ -452,13 +495,16 @@ static int ShowLauncher(const std::wstring& statusLine)
     u.later = Control(L"BUTTON", L"Not now", 0, 0, 0, 10, 10, IdLater);
     u.save = Control(L"BUTTON", L"Save", BS_DEFPUSHBUTTON, 0, 0, 10, 10, IdSave);
     u.cancel = Control(L"BUTTON", L"Cancel", 0, 0, 0, 10, 10, IdCancel);
-    u.options = ReadOptions(Join(g_root, L"gthruster-options.txt"));
-    for (size_t i = 0; i < u.options.size(); i++)
+    u.defaults = Control(L"BUTTON", L"Use recommended", 0, 0, 0, 10, 10, IdDefaults);
+    u.states = FeatureStates(ReadOptions(Join(g_root, L"gthruster-options.txt")));
+    for (size_t i = 0; i < Features().size(); i++)
     {
-        HWND c = Control(L"BUTTON", Widen(u.options[i].key).c_str(), BS_AUTOCHECKBOX, 16 + int(i % 2) * 214, 108 + int(i / 2) * 24, 210, 22, IdOption + int(i));
-        SendMessageW(c, BM_SETCHECK, u.options[i].on ? BST_CHECKED : BST_UNCHECKED, 0);
-        u.checks.push_back(c);
+        const Feature& f = Features()[i];
+        if (i == 0 || f.group != Features()[i - 1].group) u.headers.push_back(Control(L"STATIC", GroupTitle(f.group), 0, 0, 0, 10, 10, 0, u.bold));
+        u.checks.push_back(Control(L"BUTTON", f.name, BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOption + int(i)));
+        u.notes.push_back(Control(L"STATIC", f.what, 0, 0, 0, 10, 10, 0));
     }
+    ShowStates(u.states);
     Layout();
     RECT r; GetWindowRect(u.wnd, &r);
     SetWindowPos(u.wnd, nullptr, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)) / 2, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)) / 3, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -473,7 +519,7 @@ static int ShowLauncher(const std::wstring& statusLine)
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
         if (!IsDialogMessageW(u.wnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    DeleteObject(u.font);
+    DeleteObject(u.font); DeleteObject(u.bold);
     return u.result;
 }
 
@@ -593,10 +639,27 @@ static int Launch(const std::vector<std::wstring>& argv)
     HANDLE p = StartGame(exe, game.args, enabled ? Join(g_root, kModule) : L"", loaded);
     if (!p) { MessageBoxW(nullptr, (L"Garry's Mod could not be started:\n" + exe).c_str(), kTitle, MB_ICONERROR); return 2; }
     Log("game started%s%s", enabled ? " with gThruster64" : " without gThruster64", enabled && safe ? " (safe mode)" : "");
+    ULONGLONG started = GetTickCount64();
     WaitForSingleObject(p, INFINITE);
     DWORD code = 0; GetExitCodeProcess(p, &code);
     CloseHandle(p);
-    Log("game exited (%lu)", code);
+    ULONGLONG ran = GetTickCount64() - started;
+    Log("game exited (%lu) after %llu s", code, ran / 1000);
+    // the experimental renderer did not get the game going: offer to switch it off
+    if (enabled && !safe && ran < 30000)
+    {
+        std::wstring opts = Join(g_root, L"gthruster-options.txt");
+        auto file = ReadOptions(opts);
+        bool d3d12 = false;
+        for (auto& o : file) d3d12 |= o.key == "shaderapi_d3d12" && o.on;
+        if (d3d12 && MessageBoxW(nullptr, L"Garry's Mod closed while starting with the experimental DirectX 12 renderer on.\n\n"
+                                          L"Switch the DirectX 12 renderer off for the next start? (The log is in gthruster64-dll.log.)",
+                                 kTitle, MB_YESNO | MB_ICONQUESTION) == IDYES)
+        {
+            WriteOptions(opts, { { "shaderapi_d3d12", false } });
+            Log("DirectX 12 renderer switched off after a failed start");
+        }
+    }
     return int(code);
 }
 

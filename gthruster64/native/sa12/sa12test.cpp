@@ -264,6 +264,16 @@ int main(int argc, char** argv)
         auto* hw = static_cast<IMaterialSystemHardwareConfig*>(sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
         char d[80]; snprintf(d, sizeof d, "dx level %d, max %d", hw->GetDXSupportLevel(), hw->GetMaxDXSupportLevel());
         Check(hw->GetDXSupportLevel() >= 90 && hw->SupportsShaderModel_3_0(), "hardware config after SetAdapter", d);
+        {
+            // the game's path: CMaterialSystem::SetMode calls IShaderAPI::SetMode (it was a stub
+            // and the game quit at start); DX level 0 means the adapter's own
+            auto* api0 = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+            ShaderDeviceInfo_t m0 = mode; m0.m_nDXLevel = 0;
+            bool ok0 = api0->SetMode(w, 0, m0);
+            ShaderDeviceInfo_t m80 = mode; m80.m_nDXLevel = 80;
+            bool ok80 = api0->SetMode(w, 0, m80);
+            Check(ok0 && ok80 && g_badLog == 0, "IShaderAPI::SetMode makes the device (the game's start-up path)");
+        }
         if (f)
         {
             auto* api = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
