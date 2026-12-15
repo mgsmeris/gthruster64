@@ -610,6 +610,92 @@ int main(int argc, char** argv)
                     const FlashlightState_t& back = api->GetFlashlightStateEx(got, &dt);
                     Check(memcmp(&back, fl, 0x98) == 0, "FlashlightState_t round trip with GMod's 0x98 bytes");
                 }
+                // fixed-function materials (DrawFlags, no shaders): the stage setup of the reference
+                {
+                    int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
+                    std::vector<uint8_t> img(size_t(bw) * bh * 4);
+                    auto count = [&](int r, int g, int b) {
+                        api->ReadPixels(0, 0, bw, bh, img.data(), IMAGE_FORMAT_RGBA8888);
+                        int n = 0;
+                        for (size_t i = 0; i < img.size(); i += 4)
+                            n += abs(img[i] - r) <= 2 && abs(img[i + 1] - g) <= 2 && abs(img[i + 2] - b) <= 2;
+                        return n;
+                    };
+                    StateSnapshot_t keep = g_testSnap;
+                    VertexFormat_t keepFormat = g_testFormat;
+                    // vertex colour (white) times the constant colour
+                    shadow->SetDefaultState();
+                    shadow->DrawFlags(SHADER_DRAW_POSITION | SHADER_DRAW_COLOR);
+                    shadow->EnableConstantColor(true);
+                    g_testSnap = api->TakeSnapshot();
+                    VertexFormat_t ffFormat = api->ComputeVertexFormat(1, &g_testSnap);
+                    api->ClearColor3ub(0, 0, 0);
+                    setup();
+                    api->Color4ub(255, 0, 0, 255);
+                    tri(4);
+                    int red = count(255, 0, 0);
+                    // a texture modulated by the vertex colour
+                    ShaderAPITextureHandle_t green = api->CreateTexture(4, 4, 1, IMAGE_FORMAT_RGBA8888, 1, 1, 0, "ffgreen", "test");
+                    {
+                        uint8_t px[4 * 4 * 4];
+                        for (int i = 0; i < 16; i++) { px[i * 4] = 0; px[i * 4 + 1] = 200; px[i * 4 + 2] = 0; px[i * 4 + 3] = 255; }
+                        api->ModifyTexture(green);
+                        api->TexImage2D(0, 0, IMAGE_FORMAT_RGBA8888, 0, 4, 4, IMAGE_FORMAT_RGBA8888, false, px);
+                    }
+                    shadow->SetDefaultState();
+                    shadow->DrawFlags(SHADER_DRAW_POSITION | SHADER_DRAW_COLOR | SHADER_DRAW_TEXCOORD0);
+                    shadow->EnableTexture(SHADER_SAMPLER0, true);
+                    g_testSnap = api->TakeSnapshot();
+                    setup();
+                    api->BindTexture(SHADER_SAMPLER0, green);
+                    tri(4);
+                    int tex = count(0, 200, 0);
+                    api->BindTexture(SHADER_SAMPLER0, 0);
+                    // a custom stage: SELECTARG1 of the constant colour, then ADD of the vertex colour times 0
+                    shadow->SetDefaultState();
+                    shadow->DrawFlags(SHADER_DRAW_POSITION | SHADER_DRAW_COLOR);
+                    shadow->EnableCustomPixelPipe(true);
+                    shadow->CustomTextureStages(1);
+                    shadow->CustomTextureOperation(SHADER_TEXTURE_STAGE0, SHADER_TEXCHANNEL_COLOR, SHADER_TEXOP_SELECTARG1, SHADER_TEXARG_CONSTANTCOLOR, SHADER_TEXARG_NONE);
+                    shadow->CustomTextureOperation(SHADER_TEXTURE_STAGE0, SHADER_TEXCHANNEL_ALPHA, SHADER_TEXOP_SELECTARG1, SHADER_TEXARG_CONSTANTCOLOR, SHADER_TEXARG_NONE);
+                    g_testSnap = api->TakeSnapshot();
+                    setup();
+                    api->Color4ub(0, 0, 255, 255);
+                    tri(4);
+                    int blue = count(0, 0, 255);
+                    api->Color4ub(255, 255, 255, 255);
+                    dev->Present();
+                    api->DeleteTexture(green);
+                    g_testSnap = keep; g_testFormat = keepFormat;
+                    uint64_t draws = 0, pipes = 0, skipped = 0; const char* why = "";
+                    Sa12DrawStats(&draws, &pipes, &skipped, &why);
+                    snprintf(d, sizeof d, "constant x vertex %d red, texture x vertex %d green, custom stage %d blue (each 10000); format %s",
+                             red, tex, blue, (ffFormat & VERTEX_COLOR) ? "with colour" : "without colour");
+                    Check(red >= 9900 && red <= 10100 && tex >= 9900 && tex <= 10100 && blue >= 9900 && blue <= 10100 && (ffFormat & VERTEX_COLOR),
+                          "fixed-function materials draw as D3D9's texture stages", d);
+                }
+                // multiple render targets: target 1 is cleared with target 0 and bound with it for draws
+                {
+                    ShaderAPITextureHandle_t ra = api->CreateTexture(128, 128, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "mrt0", "test");
+                    ShaderAPITextureHandle_t rb = api->CreateTexture(128, 128, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "mrt1", "test");
+                    api->SetRenderTargetEx(0, ra, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    api->SetRenderTargetEx(1, rb, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    api->ClearColor3ub(40, 50, 60);
+                    api->ClearBuffers(true, true, true, 128, 128);
+                    api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->Ortho(0, 0, 128, 128, -1, 1);
+                    api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity();
+                    api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity();
+                    tri(3);
+                    api->SetRenderTargetEx(1, 0, 0);
+                    api->SetRenderTarget(rb, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    uint8_t px[4] = {};
+                    api->ReadPixels(120, 4, 1, 1, px, IMAGE_FORMAT_RGBA8888);
+                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    dev->Present();
+                    api->DeleteTexture(ra); api->DeleteTexture(rb);
+                    snprintf(d, sizeof d, "target 1 reads (%d, %d, %d) after the clear", px[0], px[1], px[2]);
+                    Check(abs(px[0] - 40) <= 2 && abs(px[1] - 50) <= 2 && abs(px[2] - 60) <= 2, "multiple render targets: cleared and drawn with target 0", d);
+                }
                 // GMod's filter and border overrides reach the sampler (validation checks the descriptors)
                 {
                     ShaderAPITextureHandle_t ft = api->CreateTexture(8, 8, 1, IMAGE_FORMAT_RGBA8888, 4, 1, 0, "filter", "test");

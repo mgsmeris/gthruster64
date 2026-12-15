@@ -38,6 +38,7 @@
 #include "shaderapidx9/meshbase.h"
 #include "dynamic.h"
 #include "mesh.h"
+#include "ff.h"
 #include "draw.h"
 #include "vtf/vtf.h"
 #include "pixelwriter.h"
@@ -806,6 +807,7 @@ public:
         st.clipMask = clipEnabled & 0x3F;
         if (st.clipMask) CommitClipPlanes(st);
         st.vsIndex = vsIndex; st.psIndex = psIndex;
+        if (!eff.UsesShaders() && eff.ffUsed) FixedFunctionConstants(st);
         st.c = &consts;
         if (viewportSet && viewport.m_nWidth > 0)
             st.viewport = { float(viewport.m_nTopLeftX), float(viewport.m_nTopLeftY), float(viewport.m_nWidth), float(viewport.m_nHeight), viewport.m_flMinZ, viewport.m_flMaxZ };
@@ -822,6 +824,27 @@ public:
         st.fixed[8] = fogStart; st.fixed[9] = fogEnd; st.fixed[10] = fogEnd != fogStart ? 1.0f / (fogEnd - fogStart) : 1.0f; st.fixed[11] = fogMax;
         st.fixed[12] = fogColor[0] / 255.0f; st.fixed[13] = fogColor[1] / 255.0f; st.fixed[14] = fogColor[2] / 255.0f; st.fixed[15] = 1;
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
+    }
+
+    // ---- fixed-function constants (ff.h): transforms, texture transforms, texture factor
+    float ffVs[ff::VsConsts][4] = {}, ffPs[ff::PsConsts][4] = {};
+    void FixedFunctionConstants(DrawState& st)
+    {
+        M4 mvp = Transpose(Mul(Mul(xf.Top(Transforms::Model), xf.Top(Transforms::View)), xf.Projection_()));
+        memcpy(ffVs[0], mvp.F(), 64);
+        st.ffXform = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            const M4& m = xf.Top(2 + i);        // MATERIAL_TEXTURE0 + i
+            static const M4 identity = M4::Identity();
+            if (!memcmp(&m, &identity, sizeof m)) continue;
+            st.ffXform |= uint8_t(1u << i);
+            M4 t = Transpose(m);
+            memcpy(ffVs[4 + 4 * i], t.F(), 64);
+        }
+        memcpy(ffVs[36], tfactor, 16);
+        memcpy(ffPs[0], tfactor, 16);
+        st.ffVs = ffVs; st.ffPs = ffPs;
     }
 
     // ---- dynamic render state over the snapshot's: overrides, stencil, user clip planes
@@ -1220,14 +1243,21 @@ public:
     void GetDXLevelDefaults(uint& maxLevel, uint& recommended) override { maxLevel = 95; recommended = 95; }
     // fixed-function only (selection, immediate colours, texture transforms): no effect with shaders
     void PickMatrix(int, int, int, int) override {}
-    void Color3f(float, float, float) override {}
-    void Color3fv(float const*) override {}
-    void Color4f(float, float, float, float) override {}
-    void Color4fv(float const*) override {}
-    void Color3ub(unsigned char, unsigned char, unsigned char) override {}
-    void Color3ubv(unsigned char const*) override {}
-    void Color4ub(unsigned char, unsigned char, unsigned char, unsigned char) override {}
-    void Color4ubv(unsigned char const*) override {}
+    // the constant colour (D3DRS_TEXTUREFACTOR): fixed-function materials' SHADER_TEXARG_CONSTANTCOLOR
+    float tfactor[4] = { 1, 1, 1, 1 };
+    static unsigned char Byte(float f) { int v = int(f * 255); return (unsigned char)(v < 0 ? 0 : v > 255 ? 255 : v); }
+    void Tf(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
+    {
+        tfactor[0] = r / 255.0f; tfactor[1] = g / 255.0f; tfactor[2] = b / 255.0f; tfactor[3] = a / 255.0f;
+    }
+    void Color3f(float r, float g, float b) override { Tf(Byte(r), Byte(g), Byte(b), 255); }
+    void Color3fv(float const* c) override { Tf(Byte(c[0]), Byte(c[1]), Byte(c[2]), 255); }
+    void Color4f(float r, float g, float b, float a) override { Tf(Byte(r), Byte(g), Byte(b), Byte(a)); }
+    void Color4fv(float const* c) override { Tf(Byte(c[0]), Byte(c[1]), Byte(c[2]), Byte(c[3])); }
+    void Color3ub(unsigned char r, unsigned char g, unsigned char b) override { Tf(r, g, b, 255); }
+    void Color3ubv(unsigned char const* c) override { Tf(c[0], c[1], c[2], 255); }
+    void Color4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a) override { Tf(r, g, b, a); }
+    void Color4ubv(unsigned char const* c) override { Tf(c[0], c[1], c[2], c[3]); }
     void SetTextureTransformDimension(TextureStage_t, int, bool) override {}
     void DisableTextureTransform(TextureStage_t) override {}
     void SetBumpEnvMatrix(TextureStage_t, float, float, float, float) override {}
@@ -1358,6 +1388,8 @@ public:
     uint64_t snapHash = 0;
     int anisotropy = 1;
     ShaderAPITextureHandle_t rtColor = SHADER_RENDERTARGET_BACKBUFFER, rtDepth = SHADER_RENDERTARGET_DEPTHBUFFER;
+    ShaderAPITextureHandle_t rtExtra[3] = {};       // render targets 1-3
+    bool IsTarget(ShaderAPITextureHandle_t h) const { return h == rtColor || h == rtDepth || (h > 0 && (h == rtExtra[0] || h == rtExtra[1] || h == rtExtra[2])); }
     Targets targets;
     std::vector<std::pair<uint64_t, ShaderAPITextureHandle_t>> depthBySize;   // depth buffers for targets of other sizes
 
@@ -1379,6 +1411,7 @@ public:
     {
         for (auto& b : bound) if (b == h) { b = 0; texVersion++; }
         if (rtColor == h) rtColor = SHADER_RENDERTARGET_BACKBUFFER;
+        for (auto& e : rtExtra) if (e == h) e = 0;
         if (rtDepth == h) rtDepth = SHADER_RENDERTARGET_DEPTHBUFFER;
         if (modify == h) modify = 0;
         T().Delete(h);
@@ -1497,7 +1530,7 @@ public:
         auto* l = device->frame.List();
         for (int i = 0; i < 20; i++)
             if (Texture* t = T().Get(bound[i]))
-                if (bound[i] != rtColor && bound[i] != rtDepth)
+                if (!IsTarget(bound[i]))
                     T().To(l, *t, t->depthTarget ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                                  : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (texSetVersion == texVersion && texSetSrgb == s.srgbRead) return;
@@ -1506,7 +1539,7 @@ public:
         for (int i = 0; i < 20; i++)
         {
             Texture* t = T().Get(bound[i]);
-            if (!t || t->srv == ~0u || bound[i] == rtColor || bound[i] == rtDepth) { texSet.srv[i] = {}; texSet.type[i] = 0; continue; }
+            if (!t || t->srv == ~0u || IsTarget(bound[i])) { texSet.srv[i] = {}; texSet.type[i] = 0; continue; }
             bool srgb = i < 16 && (s.srgbRead >> i & 1);
             texSet.srv[i] = T().srvs.GpuAt(t->srv + (srgb ? 1 : 0));
             texSet.type[i] = uint8_t(t->volume ? 4 : t->cube ? 3 : 2);
@@ -1519,7 +1552,10 @@ public:
     void SetRenderTarget(ShaderAPITextureHandle_t c, ShaderAPITextureHandle_t d) override { SetRenderTargetEx(0, c, d); }
     void SetRenderTargetEx(int id, ShaderAPITextureHandle_t c, ShaderAPITextureHandle_t d) override
     {
-        if (id != 0) { if (c > 0) Say("shaderapi12: render target %d (multiple targets) not drawn to yet", id); return; }
+        // D3D9's SetRenderTarget(id): 1-3 are the extra targets of multiple render target
+        // output (oC1-oC3); their depth argument is unused, as in the reference
+        if (id >= 1 && id <= 3) { rtExtra[id - 1] = c > 0 ? c : 0; texVersion++; return; }
+        if (id != 0) return;
         rtColor = c; rtDepth = d;
         texVersion++;          // a texture that was the target may be read now
     }
@@ -1542,6 +1578,15 @@ public:
             f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
             targets.rtv = f.Rtv(); targets.rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM; targets.width = f.width; targets.height = f.height;
         }
+        targets.extraCount = 0;
+        for (int k = 0; k < 3 && targets.rtv.ptr && targets.extraCount == k; k++)
+        {
+            Texture* et = rtExtra[k] > 0 ? T().Get(rtExtra[k]) : nullptr;
+            if (!et || et->rtv == ~0u) break;
+            T().To(l, *et, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            targets.extra[k] = T().rtvs.At(et->rtv); targets.extraFormat[k] = et->dx.rtv;
+            targets.extraCount++;
+        }
         Texture* dt = rtDepth > 0 ? T().Get(rtDepth) : nullptr;
         if (dt && dt->dsv != ~0u)
         {
@@ -1562,6 +1607,7 @@ public:
             else { targets.dsv = {}; targets.dsvFormat = DXGI_FORMAT_UNKNOWN; }
         }
         targets.key = (targets.rtv.ptr * 31 + targets.dsv.ptr) ^ (uint64_t(targets.rtvFormat) << 56);
+        for (int k = 0; k < targets.extraCount; k++) targets.key = targets.key * 0x9E3779B97F4A7C15ull ^ targets.extra[k].ptr;
     }
     // Pixels of the current render target, read back after the GPU has drawn them.
     void ReadPixels(int x, int y, int w, int h, unsigned char* data, ImageFormat f) override
@@ -1781,7 +1827,11 @@ public:
             rc = { LONG(viewport.m_nTopLeftX), LONG(viewport.m_nTopLeftY), LONG(viewport.m_nTopLeftX + viewport.m_nWidth), LONG(viewport.m_nTopLeftY + viewport.m_nHeight) };
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-        if (color && targets.rtv.ptr) l->ClearRenderTargetView(targets.rtv, clear, 1, &rc);
+        if (color && targets.rtv.ptr)
+        {
+            l->ClearRenderTargetView(targets.rtv, clear, 1, &rc);
+            for (int k = 0; k < targets.extraCount; k++) l->ClearRenderTargetView(targets.extra[k], clear, 1, &rc);   // D3D9 clears every target
+        }
         D3D12_CLEAR_FLAGS f = D3D12_CLEAR_FLAGS(0);
         if (depth) f |= D3D12_CLEAR_FLAG_DEPTH;
         if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
@@ -1791,7 +1841,9 @@ public:
     // snapshots (shadow state)
     StateSnapshot_t TakeSnapshot() override
     {
-        int id = s_snapshots.Take(shadow->s);
+        Snapshot t = shadow->s;
+        ff::Compute(t);         // fixed-function materials: the stage setup the reference computes
+        int id = s_snapshots.Take(t);
         if (id < 0) Say("shaderapi12: snapshot table full");
         return StateSnapshot_t(id < 0 ? 0 : id);
     }

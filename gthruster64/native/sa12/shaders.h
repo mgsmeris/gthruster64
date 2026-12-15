@@ -135,6 +135,35 @@ private:
         return s.get();
     }
 
+public:
+    // HLSL made here (fixed-function emulation) to SM5, with the given reflection info.
+    std::unique_ptr<Compiled> CompileHlsl(const std::string& hlsl, bool pixel, const char* name, const sm3::Info& info)
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto c = std::make_unique<Compiled>();
+        c->id = ++nextId;
+        c->info = info;
+        if (!compile)
+        {
+            HMODULE m = LoadLibraryW(L"d3dcompiler_47.dll");
+            compile = m ? reinterpret_cast<pD3DCompile>(GetProcAddress(m, "D3DCompile")) : nullptr;
+        }
+        if (!compile) { failed++; return c; }
+        ID3DBlob *b = nullptr, *m = nullptr;
+        if (SUCCEEDED(compile(hlsl.data(), hlsl.size(), name, nullptr, nullptr, "main", pixel ? "ps_5_0" : "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &m)))
+            c->code.assign(static_cast<uint8_t*>(b->GetBufferPointer()), static_cast<uint8_t*>(b->GetBufferPointer()) + b->GetBufferSize());
+        else
+        {
+            failed++;
+            if (log) log("shaderapi12: %s: compile failed: %.300s", name, m ? static_cast<char*>(m->GetBufferPointer()) : "?");
+        }
+        if (b) b->Release();
+        if (m) m->Release();
+        compiled++;
+        return c;
+    }
+
+private:
     std::unique_ptr<Compiled> Convert(const std::vector<uint8_t>& bytes, bool pixel, const sm3::Options& o, const std::string& file, int st, int dyn)
     {
         auto c = std::make_unique<Compiled>();

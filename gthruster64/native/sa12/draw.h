@@ -25,6 +25,10 @@ struct Targets
 {
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{}, dsv{};
     DXGI_FORMAT rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM, dsvFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    // targets 1-3 (SetRenderTargetEx), drawn to when they follow target 0 without a gap
+    D3D12_CPU_DESCRIPTOR_HANDLE extra[3]{};
+    DXGI_FORMAT extraFormat[3] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
+    int extraCount = 0;
     UINT width = 0, height = 0;
     uint64_t key = 0;                           // changes when the targets change
 };
@@ -41,6 +45,8 @@ struct DrawState
     bool scissorOn = false;
     bool cullCW = false;             // MATERIAL_CULLMODE_CW: mirrored rendering
     uint64_t snapHash = 0;           // of *snap, without the dynamic-only fields (stencil and alpha refs)
+    const float (*ffVs)[4] = nullptr, (*ffPs)[4] = nullptr;   // fixed-function constants (ff.h)
+    uint8_t ffXform = 0;             // fixed function: stages with a texture transform
     uint32_t clipMask = 0;           // user clip planes on (their clip-space planes in fixed[16..39])
     TextureSet* tex = nullptr;
     Targets* rt = nullptr;
@@ -77,7 +83,12 @@ public:
     ID3D12PipelineState* lastPso = nullptr;
     D3D12_GPU_DESCRIPTOR_HANDLE boundSrv[20]{}, boundSmp[20]{};
     D3D12_VIEWPORT lastVp{}; D3D12_RECT lastSc{}; UINT lastRef = ~0u;
-    D3D12_VERTEX_BUFFER_VIEW lastVb[4]{}; D3D12_INDEX_BUFFER_VIEW lastIb{}; D3D12_PRIMITIVE_TOPOLOGY lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D12_VERTEX_BUFFER_VIEW lastVb[5]{};
+    // the vertex ID stream (CMeshMgr's vertex ID buffer): float 0 .. VertexIds - 1, for vertex
+    // shaders that read POSITION2 (hardware morphing) from a mesh without it
+    static constexpr UINT VertexIds = 65536;
+    ComPtr<ID3D12Resource> vertexIdBuffer;
+    D3D12_VERTEX_BUFFER_VIEW vertexIdView{}; D3D12_INDEX_BUFFER_VIEW lastIb{}; D3D12_PRIMITIVE_TOPOLOGY lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     D3D12_GPU_VIRTUAL_ADDRESS vsCb = 0, psCb = 0, fixedCb = 0, boundCb[3] = {};
     int vsCbF = 0, psCbF = 0;
     float lastFixed[64] = {};
@@ -146,14 +157,23 @@ public:
         void* p = nullptr; D3D12_RANGE none{ 0, 0 };
         zero->Map(0, &none, &p); memset(p, 0, 256); zero->Unmap(0, nullptr);
         zeroVa = zero->GetGPUVirtualAddress();
+        bd.Width = VertexIds * 4;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vertexIdBuffer)))) return "vertex ID buffer not made";
+        {
+            float* ids = nullptr;
+            vertexIdBuffer->Map(0, &none, reinterpret_cast<void**>(&ids));
+            for (UINT i = 0; i < VertexIds; i++) ids[i] = float(i);
+            vertexIdBuffer->Unmap(0, nullptr);
+            vertexIdView = { vertexIdBuffer->GetGPUVirtualAddress(), VertexIds * 4, 4 };
+        }
         BeginFrame();
         return nullptr;
     }
 
     void Destroy()
     {
-        psos.clear(); layouts.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); upload.Release();
-        root.Reset(); zero.Reset(); srvHeap.Reset(); smpHeap.Reset();
+        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); upload.Release();
+        root.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
@@ -249,6 +269,22 @@ public:
         return e.c;
     }
 
+    // Fixed-function shader pairs (ff.h), by snapshot and draw variant.
+    struct FfPair { std::unique_ptr<Compiled> vs, ps; };
+    std::unordered_map<uint64_t, FfPair> ffShaders;
+    const FfPair& FixedFunction(const Snapshot& s, uint64_t snapHash, const ff::Variant& v, ShaderManager& shaders)
+    {
+        uint64_t key = Mix(snapHash, HashBytes(&v, sizeof v));
+        auto it = ffShaders.find(key);
+        if (it != ffShaders.end()) return it->second;
+        FfPair& p = ffShaders[key];
+        sm3::Info vi, pi;
+        std::string vh = ff::VertexHlsl(s, v, vi), ph = ff::PixelHlsl(s, v, pi);
+        p.vs = shaders.CompileHlsl(vh, false, "fixed-function vs", vi);
+        p.ps = shaders.CompileHlsl(ph, true, "fixed-function ps", pi);
+        return p;
+    }
+
     // The input layout of a vertex shader over a vertex format: each input from its element, or zeros.
     const Layout* InputLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
     {
@@ -281,7 +317,8 @@ public:
                     d.Format = DeclFormat(el[i].type); d.InputSlot = el[i].stream; d.AlignedByteOffset = el[i].offset;
                     break;
                 }
-            if (d.InputSlot == 3) d.Format = uintIn ? DXGI_FORMAT_R32G32B32A32_UINT : sintIn ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+            if (d.InputSlot == 3 && in.usage == 0 && in.index == 2) { d.InputSlot = 4; d.Format = DXGI_FORMAT_R32_FLOAT; }   // the vertex ID
+            else if (d.InputSlot == 3) d.Format = uintIn ? DXGI_FORMAT_R32G32B32A32_UINT : sintIn ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
             L->il[L->nil++] = d;
             h = Mix(h, (uint64_t(d.InputSlot) << 56) ^ (uint64_t(d.Format) << 40) ^ (uint64_t(d.AlignedByteOffset) << 16) ^ (uint64_t(in.usage) << 8) ^ d.SemanticIndex);
         }
@@ -294,8 +331,9 @@ public:
     void Draw(Mesh* mesh, const CPrimList* lists, int n, const DrawState& st, ShaderManager& shaders, const SnapshotTable& names)
     {
         const Snapshot& s = *st.snap;
-        if (!s.UsesShaders()) { skipped++; return; }    // fixed-function materials: not yet
-        D3D12_VERTEX_BUFFER_VIEW vb[4]{};
+        bool fixedFunction = !s.UsesShaders();
+        if (fixedFunction && !s.ffUsed) { skipped++; return; }
+        D3D12_VERTEX_BUFFER_VIEW vb[5]{};
         D3D12_INDEX_BUFFER_VIEW ib{};
         if (!mesh->Views(vb[0], ib)) return;
         Mesh* vm = mesh->vertexOverride ? mesh->vertexOverride : mesh;
@@ -313,31 +351,52 @@ public:
         }
         else vb[2] = { zeroVa, 256, 0 };
         vb[3] = { zeroVa, 256, 0 };
+        vb[4] = vertexIdView;
 
         // shaders and input layout
-        sm3::Options vo{}, po{};
-        vo.clipMask = st.clipMask;
-        const Compiled* vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
-        if (!vs || vs->code.empty()) { skipped++; return; }
-        const Layout* L = InputLayout(vs, vm->format, staticLit);
-        if (L->uintIn || L->sintIn)
+        const Compiled *vs = nullptr, *ps = nullptr;
+        const Layout* L = nullptr;
+        if (fixedFunction)
         {
-            vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
-            vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
+            ff::Variant v{};
+            for (int i = 0; i < ff::Stages; i++) if (ff::StageSamples(s, i)) v.texType[i] = st.tex && st.tex->type[i] ? st.tex->type[i] : 2;
+            v.xform = st.ffXform; v.clipMask = uint8_t(st.clipMask);
+            v.hasColor = (vm->format & VERTEX_COLOR) || staticLit; v.hasSpecular = (vm->format & VERTEX_SPECULAR) != 0;
+            const FfPair& pr = FixedFunction(s, st.snapHash, v, shaders);
+            vs = pr.vs.get(); ps = pr.ps.get();
+            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { skipped++; return; }
+            L = InputLayout(vs, vm->format, staticLit);
         }
-        if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
-        po.shadowMask = st.tex ? st.tex->depthMask : 0;
-        const Compiled* ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
-        if (!vs || vs->code.empty() || !ps || ps->code.empty()) { skipped++; return; }
+        else
+        {
+            sm3::Options vo{}, po{};
+            vo.clipMask = st.clipMask;
+            vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
+            if (!vs || vs->code.empty()) { skipped++; return; }
+            L = InputLayout(vs, vm->format, staticLit);
+            if (L->uintIn || L->sintIn)
+            {
+                vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
+                vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
+            }
+            if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
+            po.shadowMask = st.tex ? st.tex->depthMask : 0;
+            ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
+            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { skipped++; return; }
+        }
 
         D3D12_PRIMITIVE_TOPOLOGY topo = Topology(mesh->type);
         D3D12_PRIMITIVE_TOPOLOGY_TYPE tt = topo == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
             : (topo == D3D_PRIMITIVE_TOPOLOGY_LINELIST || topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
             : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        DXGI_FORMAT rtf = st.rt ? st.rt->rtvFormat : DXGI_FORMAT_B8G8R8A8_UNORM, dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
+        DXGI_FORMAT rtf[4] = { st.rt ? st.rt->rtvFormat : DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
+        int nrt = rtf[0] != DXGI_FORMAT_UNKNOWN ? 1 : 0;
+        if (nrt && st.rt) for (int k = 0; k < st.rt->extraCount; k++) rtf[nrt++] = st.rt->extraFormat[k];
+        DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
         uint64_t key = Mix(Mix(Mix(st.snapHash, vs->id), Mix(ps->id, L->hash)),
-                           (uint64_t(tt) << 40) ^ (uint64_t(st.cullCW) << 32) ^ (uint64_t(rtf) << 16) ^ uint64_t(dsf));
-        ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, dsf);
+                           (uint64_t(tt) << 40) ^ (uint64_t(st.cullCW) << 32) ^ (uint64_t(rtf[0]) << 16) ^ uint64_t(dsf));
+        if (nrt > 1) key = Mix(key, uint64_t(rtf[1]) | uint64_t(rtf[2]) << 16 | uint64_t(rtf[3]) << 32 | uint64_t(nrt) << 48);
+        ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf);
         if (!pso) { skipped++; return; }
 
         // bindings
@@ -356,7 +415,9 @@ public:
         if (st.rt && st.rt->key != targetKey)
         {
             targetKey = st.rt->key;
-            l->OMSetRenderTargets(st.rt->rtv.ptr ? 1 : 0, st.rt->rtv.ptr ? &st.rt->rtv : nullptr, FALSE, st.rt->dsv.ptr ? &st.rt->dsv : nullptr);
+            D3D12_CPU_DESCRIPTOR_HANDLE h[4] = { st.rt->rtv, st.rt->extra[0], st.rt->extra[1], st.rt->extra[2] };
+            UINT n = st.rt->rtv.ptr ? 1u + UINT(st.rt->extraCount) : 0u;
+            l->OMSetRenderTargets(n, n ? h : nullptr, FALSE, st.rt->dsv.ptr ? &st.rt->dsv : nullptr);
         }
         if (pso != lastPso) { l->SetPipelineState(pso); lastPso = pso; }
         if (memcmp(&st.viewport, &lastVp, sizeof lastVp)) { l->RSSetViewports(1, &st.viewport); lastVp = st.viewport; }
@@ -367,14 +428,26 @@ public:
         // constants (c starts at byte 272; ci and cb come first), uploaded when they changed
         Constants& c = *st.c;
         if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; vsCb = psCb = fixedCb = 0; }
-        if (c.vsDirty || !vsCb || vs->info.constF > vsCbF) { vsCbF = (std::max)(vs->info.constF, 1); vsCb = ConstantBuffer(c.vsInt, c.vsBool, c.vs, vsCbF); c.vsDirty = false; }
-        if (c.psDirty || !psCb || ps->info.constF > psCbF) { psCbF = (std::max)(ps->info.constF, 1); psCb = ConstantBuffer(c.psInt, c.psBool, c.ps, psCbF); c.psDirty = false; }
+        if (fixedFunction)
+        {
+            // the generated shaders' own constants; the next shader draw uploads its constants again
+            static const int noInts[16][4] = {};
+            vsCb = ConstantBuffer(noInts, 0, st.ffVs, ff::VsConsts);
+            psCb = ConstantBuffer(noInts, 0, st.ffPs, ff::PsConsts);
+            vsCbF = psCbF = 0x7FFFFFFF;
+        }
+        else
+        {
+            if (vsCbF == 0x7FFFFFFF) { vsCbF = psCbF = 0; vsCb = psCb = 0; }
+            if (c.vsDirty || !vsCb || vs->info.constF > vsCbF) { vsCbF = (std::max)(vs->info.constF, 1); vsCb = ConstantBuffer(c.vsInt, c.vsBool, c.vs, vsCbF); c.vsDirty = false; }
+            if (c.psDirty || !psCb || ps->info.constF > psCbF) { psCbF = (std::max)(ps->info.constF, 1); psCb = ConstantBuffer(c.psInt, c.psBool, c.ps, psCbF); c.psDirty = false; }
+        }
         if (!fixedCb || memcmp(st.fixed, lastFixed, sizeof lastFixed)) { fixedCb = Temp(st.fixed, sizeof st.fixed, 256).va; memcpy(lastFixed, st.fixed, sizeof lastFixed); }
         if (boundCb[0] != vsCb) { l->SetGraphicsRootConstantBufferView(0, vsCb); boundCb[0] = vsCb; }
         if (boundCb[1] != psCb) { l->SetGraphicsRootConstantBufferView(1, psCb); boundCb[1] = psCb; }
         if (boundCb[2] != fixedCb) { l->SetGraphicsRootConstantBufferView(2, fixedCb); boundCb[2] = fixedCb; }
         BindTextures(l, st.tex, ps->info, vs->info);
-        if (memcmp(vb, lastVb, sizeof lastVb)) { l->IASetVertexBuffers(0, 4, vb); memcpy(lastVb, vb, sizeof lastVb); }
+        if (memcmp(vb, lastVb, sizeof lastVb)) { l->IASetVertexBuffers(0, 5, vb); memcpy(lastVb, vb, sizeof lastVb); }
         if (topo != lastTopo) { l->IASetPrimitiveTopology(topo); lastTopo = topo; }
         bool indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
         if (indexed && memcmp(&ib, &lastIb, sizeof ib)) { l->IASetIndexBuffer(&ib); lastIb = ib; }
@@ -551,7 +624,7 @@ private:
     }
 
     ID3D12PipelineState* Pipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps,
-        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, DXGI_FORMAT rtf, DXGI_FORMAT dsf)
+        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
     {
         auto it = psos.find(key);
         if (it != psos.end()) return it->second.Get();
@@ -588,8 +661,8 @@ private:
         ds.BackFace = ds.FrontFace;
         d.InputLayout = { il, UINT(nil) };
         d.PrimitiveTopologyType = tt;
-        d.NumRenderTargets = rtf != DXGI_FORMAT_UNKNOWN ? 1 : 0;
-        d.RTVFormats[0] = rtf;
+        d.NumRenderTargets = UINT(nrt);
+        for (int k = 0; k < nrt; k++) d.RTVFormats[k] = rtf[k];
         d.DSVFormat = dsf;
         if (dsf == DXGI_FORMAT_UNKNOWN) { ds.DepthEnable = FALSE; ds.StencilEnable = FALSE; }
         d.SampleDesc.Count = 1;

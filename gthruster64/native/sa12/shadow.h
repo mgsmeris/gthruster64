@@ -39,6 +39,11 @@ struct Snapshot
     uint8_t customStages, diffuseSource, texGenMask, pad4;
     uint8_t texOps[8][2][3];   // per stage: color and alpha op, arg1, arg2
     float overbright[8];
+    // fixed function as D3D9 ran it (computed at TakeSnapshot, ff.h): per stage the D3DTOP and
+    // D3DTA values of colour op, arg1, arg2, alpha op, arg1, arg2, and the texture coordinate
+    uint8_t texAlphaMask, ffUsed, ffModulate, pad5;
+    uint8_t ff[8][6];
+    uint8_t ffTexCoord[8];
 
     bool UsesShaders() const { return vs >= 0; }
 };
@@ -161,6 +166,7 @@ public:
     void EnableConstantColor(bool b) override { s.constColor = b; }
     void VertexShaderVertexFormat(unsigned flags, int texCoords, int* dims, int userData) override
     {
+        s.ffUsed = 0;
         flags &= ~VERTEX_BONE_INDEX;
         flags |= VERTEX_FORMAT_VERTEX_SHADER;
         s.vertexUsage = MakeVertexFormat(flags, texCoords, dims, 0, userData);
@@ -183,11 +189,11 @@ public:
         if (unsigned(i) >= StageCount || unsigned(c) > 1) return;
         s.texOps[i][c][0] = uint8_t(op); s.texOps[i][c][1] = uint8_t(a1); s.texOps[i][c][2] = uint8_t(a2);
     }
-    void DrawFlags(unsigned f) override { s.drawFlags = f; }
+    void DrawFlags(unsigned f) override { s.drawFlags = f; s.ffUsed = 1; }
     void EnableAlphaPipe(bool b) override { s.alphaPipe = b; }
     void EnableConstantAlpha(bool b) override { s.constAlpha = b; }
     void EnableVertexAlpha(bool b) override { s.vertexAlpha = b; }
-    void EnableTextureAlpha(TextureStage_t, bool) override {}
+    void EnableTextureAlpha(TextureStage_t i, bool b) override { if (unsigned(i) < 8) s.texAlphaMask = uint8_t(b ? s.texAlphaMask | (1u << i) : s.texAlphaMask & ~(1u << i)); }
     void EnableBlendingSeparateAlpha(bool b) override { s.blendSeparate = b; }
     void BlendFuncSeparateAlpha(ShaderBlendFactor_t a, ShaderBlendFactor_t b) override { s.srcA = uint8_t(a); s.dstA = uint8_t(b); }
     void FogMode(ShaderFogMode_t m) override { s.fog = uint8_t(m); }
