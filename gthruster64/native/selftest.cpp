@@ -1,3 +1,4 @@
+#include <limits>
 // Outside-the-game test for the GC timing thunks: loads GMod's lua_shared.dll, runs a
 // GC-heavy script unpatched, patches the GC call sites through gthruster64-ingame.dll,
 // runs it again, and checks both runs produce the same results.
@@ -604,6 +605,121 @@ static bool TestShadowStat()
     return bad == 0;
 }
 
+#include "dispshadow.h"
+// Displacement shadow vertices: the installed engine.dll is loaded, its own step (D8980) and
+// the rewrite run on the same fake decals, fragments and mesh builder (fade clamped at both
+// ends, a NaN, index stride 1, every component pointer advanced), and every byte written
+// and every builder field must match. Then the step is hooked in the loaded engine, called
+// through its entry, and removed.
+namespace fakedisp
+{
+static float g_o[8] = { 0.25f, -0.5f, 1.0f / 3.0f, 2.5f, 10.0f, 1.0f / 7.0f, 300.0f, -3.0f };
+static uint16_t g_lastShadow;
+static void TexInfo(void*, float* o, uint16_t shadow) { memcpy(o, g_o, sizeof g_o); g_lastShadow = shadow; }
+static void* g_vt[0x108 / 8 + 1];
+static void** g_objVt = g_vt;          // the object: its first field is its vtable
+static void* g_obj = &g_objVt;
+}
+static bool TestDispShadow()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: displacement shadows: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto en = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll"));
+    SetDllDirectoryW(nullptr);
+    expect(en != nullptr, "installed engine.dll loads");
+    if (!en) { printf("displacement shadows: FAILED\n"); return false; }
+    const char* why = dispshadow::CheckSite(en);
+    expect(!why, why ? why : "");
+    if (why) { printf("displacement shadows: FAILED\n"); return false; }
+    dispshadow::g_engine = en;
+
+    // Fake decal and fragment tables, put into the loaded engine's globals.
+    fakedisp::g_vt[0x108 / 8] = reinterpret_cast<void*>(&fakedisp::TexInfo);
+    static char decals[4 * 0x1C], frags[6 * 0x18];
+    static float verts[64 * 6];
+    for (int i = 0; i < 64; i++)
+    {
+        float* v = verts + i * 6;
+        v[0] = i * 1.5f; v[1] = -i * 0.75f; v[2] = 100.0f + i;   // position
+        v[3] = i * 0.125f; v[4] = 1.0f - i * 0.0625f;              // shadow texture s, t
+        v[5] = -20.0f + i * 3.7f;                                  // distance: fade below 0, inside, above 255
+    }
+    verts[9 * 6 + 5] = std::numeric_limits<float>::quiet_NaN();
+    struct F { int n, first; uint16_t next; } fl[] = { { 3, 0, 1 }, { 7, 3, 2 }, { 4, 10, 3 }, { 12, 14, 0xFFFF }, { 5, 26, 0xFFFF } };
+    for (int f = 0; f < 5; f++)
+    {
+        *reinterpret_cast<int*>(frags + f * 0x18) = fl[f].n;
+        *reinterpret_cast<float**>(frags + f * 0x18 + 8) = verts + fl[f].first * 6;
+        *reinterpret_cast<uint16_t*>(frags + f * 0x18 + 0x12) = fl[f].next;
+    }
+    *reinterpret_cast<uint16_t*>(decals + 1 * 0x1C + 0x14) = 77; *reinterpret_cast<uint16_t*>(decals + 1 * 0x1C + 0x16) = 0;
+    *reinterpret_cast<uint16_t*>(decals + 2 * 0x1C + 0x14) = 78; *reinterpret_cast<uint16_t*>(decals + 2 * 0x1C + 0x16) = 4;
+    *reinterpret_cast<uint16_t*>(decals + 3 * 0x1C + 0x14) = 79; *reinterpret_cast<uint16_t*>(decals + 3 * 0x1C + 0x16) = 0xFFFF;
+    void* saved[3];
+    const size_t g[3] = { dispshadow::RvaShadowMgr, dispshadow::RvaDecals, dispshadow::RvaFragments };
+    void* fake[3] = { fakedisp::g_obj, decals, frags };
+    for (int k = 0; k < 3; k++)
+    {
+        DWORD old; VirtualProtect(en + g[k], 8, PAGE_READWRITE, &old);
+        memcpy(&saved[k], en + g[k], 8); memcpy(en + g[k], &fake[k], 8);
+    }
+
+    // Mesh builder and its buffers: everything goes through one arena so one compare covers all writes.
+    static unsigned char arena[16384];
+    alignas(16) static unsigned char mb[0x300];
+    auto reset = [&]()
+    {
+        memset(arena, 0xCD, sizeof arena); memset(mb, 0, sizeof mb);
+        const int strides[11] = { 36, 12, 4, 8, 8, 8, 8, 8, 8, 8, 0 };   // last texcoord pointer: a stride-0 dummy
+        for (int k = 0; k < 11; k++)
+        {
+            *reinterpret_cast<unsigned char**>(mb + dispshadow::PtrOff[k]) = arena + 1024 * k + (k == 2 ? 2 : 0);
+            *reinterpret_cast<int*>(mb + dispshadow::StrideOff[k]) = strides[k];
+        }
+        *reinterpret_cast<unsigned char**>(mb + dispshadow::MbIndexPtr) = arena + 12 * 1024;
+        mb[dispshadow::MbIndexStride] = 1;
+        *reinterpret_cast<uint16_t*>(mb + dispshadow::MbIndexBase) = 7;
+        *reinterpret_cast<int*>(mb + dispshadow::MbIndexCur) = 3;
+        *reinterpret_cast<int*>(mb + dispshadow::MbVertCur) = 5;
+        *reinterpret_cast<int*>(mb + dispshadow::MbVertCount) = 9;
+    };
+    using Step = int (*)(void*, uint16_t, int);
+    auto orig = reinterpret_cast<Step>(en + dispshadow::RvaStep);
+    static unsigned char wantArena[sizeof arena], wantMb[sizeof mb];
+    int same = 0, cases = 0;
+    for (uint16_t decal : { uint16_t(1), uint16_t(2), uint16_t(3) })
+        for (int first : { 0, 40, 65530 })
+        {
+            cases++;
+            reset(); int r1 = orig(mb, decal, first); uint16_t s1 = fakedisp::g_lastShadow;
+            memcpy(wantArena, arena, sizeof arena); memcpy(wantMb, mb, sizeof mb);
+            reset(); fakedisp::g_lastShadow = 0; int r2 = dispshadow::Fast(reinterpret_cast<char*>(mb), decal, first);
+            if (r1 == r2 && s1 == fakedisp::g_lastShadow && !memcmp(wantArena, arena, sizeof arena) && !memcmp(wantMb, mb, sizeof mb)) same++;
+        }
+    expect(same == cases, "every byte written and every builder field match the engine's own step");
+
+    // Speed on the 12-vertex fragment chain, the shape that dominates in the skybox.
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    static unsigned char mb0[sizeof mb];
+    auto time = [&](Step fn) { reset(); memcpy(mb0, mb, sizeof mb); QueryPerformanceCounter(&a); for (int i = 0; i < 20000; i++) { memcpy(mb, mb0, sizeof mb); fn(mb, 1, 0); } QueryPerformanceCounter(&b); return double(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / 20000; };
+    double tOrig = time(orig), tFast = time([](void* m, uint16_t d, int s) { return dispshadow::Fast(static_cast<char*>(m), d, s); });
+
+    // Hooked in the loaded engine: a call through the engine's entry gives the same result.
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem && dispshadow::HookSite(en, mem), "hook goes in");
+    expect(dispshadow::CheckSite(en) != nullptr, "a rewritten step is not rewritten again");
+    reset(); orig(mb, 2, 40); memcpy(wantArena, arena, sizeof arena);
+    reset(); dispshadow::Fast(reinterpret_cast<char*>(mb), 2, 40);
+    expect(!memcmp(wantArena, arena, sizeof arena), "a call through the engine's entry runs the rewrite");
+    expect(dispshadow::Unhook(en) && !dispshadow::CheckSite(en), "removal restores the original bytes");
+    for (int k = 0; k < 3; k++) memcpy(en + g[k], &saved[k], 8);
+    printf("displacement shadows: %s (%d/%d cases identical; %.0f ns -> %.0f ns per decal)\n", bad ? "FAILED" : "engine step and rewrite write the same bytes", same, cases, tOrig, tFast);
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -913,7 +1029,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
-    bool shadowOk = TestShadowStat();
+    bool shadowOk = TestShadowStat() & TestDispShadow();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
     bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && jitOk && newVmOk;

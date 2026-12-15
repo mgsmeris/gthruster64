@@ -31,6 +31,7 @@
 #include "jobpool.h"
 #include "bones.h"
 #include "shadowstat.h"
+#include "dispshadow.h"
 #include "telemetry.h"
 #include "jitstat.h"
 #include "d3d9layer.h"
@@ -1622,6 +1623,31 @@ static void RemoveShadowStat()   // game thread, between frames
     g_shadowAt = nullptr;
 }
 
+// Displacement shadow vertices (dispshadow.h): the per-decal step rewritten, same bytes out.
+static unsigned char* g_dispShadowAt;   // engine base while installed
+
+static void InstallDispShadowOnce()   // game thread, between frames: no shadow list is being built
+{
+    static bool tried;
+    if (tried || OptionIs("disp_shadows", '0')) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? dispshadow::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, 16);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !dispshadow::HookSite(en, mem)) why = "could not unprotect the displacement shadow step";
+    if (why) { Log("displacement shadows: not rewritten (%s)", why); return; }
+    g_dispShadowAt = en;
+    Log("displacement shadows: vertex step rewritten (same output, builder kept in registers)");
+}
+
+static void RemoveDispShadow()
+{
+    if (!g_dispShadowAt) return;
+    dispshadow::Unhook(g_dispShadowAt);
+    g_dispShadowAt = nullptr;
+}
+
 static void LogShadowStat()
 {
     if (!g_shadowAt) return;
@@ -1832,6 +1858,7 @@ static void RunTasks(lua_State* main)
         InstallRenderThreadOnce();
         InstallBonesOnce();
         InstallShadowStatOnce();
+        InstallDispShadowOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1844,7 +1871,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1877,6 +1904,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallRenderThreadOnce();
         InstallBonesOnce();
         InstallShadowStatOnce();
+        InstallDispShadowOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -2236,6 +2264,7 @@ R"(  |___/)",
         { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread" },
         { g_poolGrown,            "worker pool",             "more job threads for the cores you have" },
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
+        { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
