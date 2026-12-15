@@ -90,8 +90,11 @@ static void Check(bool ok, const char* what, const char* detail = "")
     if (!ok) g_fail++;
 }
 
+#include "warmtest.inc"
+
 int main(int argc, char** argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "warm")) return WarmSession(argc, argv);
     std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
     printf("sa12test: native D3D12 shader API\n");
 
@@ -387,6 +390,13 @@ int main(int argc, char** argv)
         mode.m_DisplayMode.m_nWidth = 640; mode.m_DisplayMode.m_nHeight = 480; mode.m_bWindowed = true; mode.m_nBackBufferCount = 1;
         std::string groot = bin.substr(0, bin.rfind('\\')); groot = groot.substr(0, groot.rfind('\\'));
         Sa12SetGameRoot(std::wstring(groot.begin(), groot.end()).c_str());
+        // the whole run with the warm-up on (its own folder): every check must hold the same
+        if (getenv("SA12_WARMUP"))
+        {
+            std::wstring wd = sa12::ShaderManager::ModuleFolder() + L"\\warmup-all\\";
+            CreateDirectoryW(wd.c_str(), nullptr);
+            Sa12SetWarmup(true, wd.c_str());
+        }
         if (!getenv("SA12_BENCH")) SetEnvironmentVariableA("SA12_DEBUG", "1");   // the benchmark runs without the validation layer
         SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");    // draws are read back at once: shaders made at first draw
         CreateInterfaceFn f = mgr->SetMode(w, 0, mode);
@@ -1272,6 +1282,7 @@ int main(int argc, char** argv)
         DestroyWindow(w);
     }
     mgr->Shutdown();
+    WarmupTests(bin);
 
     printf(g_fail ? "sa12test: FAIL (%d)\n" : "sa12test: PASS\n", g_fail);
     return g_fail ? 1 : 0;

@@ -149,6 +149,37 @@ Each has its evidence in `sa12/gmod-vtables.md`, `gmod-vtf.md` or `gmod-dynamic.
   with two alternating textures take 4.4 ms on the calling thread. Before the rewrite they took
   80.9 ms.
 
+## Warm-up (`shaderapi_warmup`, sa12/warmup.h)
+
+Pipelines are made before their first draw, by worker threads (all processors but one while
+loading, a quarter or fewer in the map), and kept between sessions.
+
+- **What is made.** `shadercache\warmup.use` records every pipeline drawn: pass state, dynamic
+  combos, vertex format, topology, targets, shader files by name, and the maps it was drawn on.
+  Once the map's name is known the pipelines recorded for it are queued. Each snapshot taken while
+  materials precache is queued with the combos, formats and targets its shader pair was drawn with
+  before (4 likely ones, up to 8 in all). Pipelines of other maps (1,500 at most) come last.
+- **When.** `IShaderAPI::BeginFrame` (slot 161) is called before anything of a frame is drawn. The
+  first frame with `IsInGame` and without `IsDrawingLoadingImage` waits for the recorded and likely
+  pipelines, 4 s at most, and goes on when they are done. Both are read through the engine's
+  exported `VEngineClient015` (slots 26, 28, 51); their code is compared before the first call, and
+  on a mismatch there is no wait. Nothing is hooked.
+- **Pipeline library.** `shadercache\pipelines-<vendor>-<device>-<subsystem>-<driver>-<versions>.lib`:
+  an `ID3D12PipelineLibrary` behind a header with the card, driver version, `TranslatorVersion`,
+  `WarmFormatVersion` and a checksum. A file that does not match, or that the driver refuses, is
+  deleted and started again. Written when nothing is being made, and at shutdown.
+- **A pipeline nobody foresaw** goes to the front of the queue. A frame waits 2 ms in all for such
+  pipelines, then skips the draws until they are ready. A target drawn only once can therefore miss
+  a draw, as it already could while a shader compiled.
+- **Log.** `warm-up: the first frame of <map> waited ...`, `warm-up: background part done ...`, and
+  every 10 s `pipelines in the last 10 s: ... not foreseen (a draw asked)`: that number should be
+  near zero on a second visit.
+
+Offline (sa12test, RTX 3060, each session a process of its own; `SA12_BENCH=1` for 960 snapshots,
+192 to 384 distinct pipelines): a second session loads every pipeline from the library, waits
+27 to 112 ms, and then compiles, makes and skips nothing; the pixels are the same as without the
+warm-up. `SA12_WARMUP=1` runs the whole test with it on. Not measured in game yet.
+
 ## Tests
 
 - Offline, before any in-game use:

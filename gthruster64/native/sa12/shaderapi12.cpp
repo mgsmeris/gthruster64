@@ -43,6 +43,7 @@
 #include "mesh.h"
 #include "ff.h"
 #include "draw.h"
+#include "warmup.h"
 #include "vtf/vtf.h"
 #include "pixelwriter.h"
 #include "texture.h"
@@ -345,6 +346,7 @@ struct Adapter
     LARGE_INTEGER driver{};
 };
 
+static void StopWarmup();
 class DeviceMgr;
 static DeviceMgr* g_mgr = nullptr;
 class HwConfig;
@@ -541,7 +543,7 @@ public:
         Enumerate();
         return adapters.empty() ? INIT_FAILED : INIT_OK;
     }
-    void Shutdown() override { adapters.clear(); factory.Reset(); }
+    void Shutdown() override { StopWarmup(); adapters.clear(); factory.Reset(); }
 
     void Enumerate()
     {
@@ -716,6 +718,10 @@ static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true;
+// shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
+static bool g_warmup = false;
+static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
+static Warmup s_warm(s_shaders, s_snapshots);
 
 class Device final : public Stub_IShaderDevice<>
 {
@@ -733,6 +739,7 @@ public:
 
     bool Create(HWND w, int n, Adapter& a, const ShaderDeviceInfo_t& m)
     {
+        StopWarmup();
         queries.Destroy();
         tex.Destroy();
         render.Destroy();
@@ -776,8 +783,21 @@ public:
         }
         if (!tex.Init(render)) { Say("shaderapi12: texture descriptor heaps not made"); render.Destroy(); frame.Destroy(); return false; }
         if (!queries.Init(frame.dev.Get())) Say("shaderapi12: occlusion queries not available");
+        if (g_warmup) StartWarmup(a);
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
+    }
+    void StartWarmup(const Adapter& a)
+    {
+        AdapterId id;
+        id.vendor = a.desc.VendorId; id.device = a.desc.DeviceId; id.subsys = a.desc.SubSysId; id.revision = a.desc.Revision;
+        id.driver = a.driver.QuadPart;
+        std::wstring dir = g_warmupDir.empty() ? s_shaders.CacheDir() : g_warmupDir;
+        render.PrepareBlits();
+        s_warm.log = Say;
+        s_warm.Start(frame.dev.Get(), render.root.Get(), wnd, id, dir);
+        render.pipelineWaitUnlimited = !s_shaders.async;
+        render.source = &s_warm;
     }
     // The swap chain's size when the mode gives none: never zero.
     void WindowSize(UINT& w, UINT& h) const
@@ -819,12 +839,24 @@ public:
                         (unsigned long long)(disk - lastDisk), (unsigned long long)(waits - lastWaits),
                         (unsigned long long)n, (unsigned long long)s_shaders.failed.load(), s_shaders.QueueLength());
                 lastN = n; lastMs = ms; lastDisk = disk; lastPre = pre; lastWaits = waits;
+                if (render.source) ReportWarmup();
             }
         }
         HRESULT hr = frame.Present();
         render.BeginFrame();
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
+    }
+    // With it: the pipelines made in the last 10 s, and those a draw had to ask for.
+    void ReportWarmup()
+    {
+        static uint64_t lastMade = 0, lastLoaded = 0, lastUrgent = 0, lastWaits = 0;
+        uint64_t made = s_warm.count.made, loaded = s_warm.count.loaded, urgent = s_warm.count.urgent, waits = render.pipelineWaits;
+        if (made != lastMade || loaded != lastLoaded || urgent != lastUrgent || waits != lastWaits)
+            Say("shaderapi12: pipelines in the last 10 s: %llu made and %llu loaded by workers, %llu of them not foreseen (a draw asked), %llu draws skipped waiting; %llu still to do",
+                (unsigned long long)(made - lastMade), (unsigned long long)(loaded - lastLoaded), (unsigned long long)(urgent - lastUrgent),
+                (unsigned long long)(waits - lastWaits), (unsigned long long)s_warm.Outstanding());
+        lastMade = made; lastLoaded = loaded; lastUrgent = urgent; lastWaits = waits;
     }
     // CShaderDeviceDx8::ResizeWindow, run from CheckDeviceLost at the end of Present: the
     // mode-change callbacks, the material system's textures released, the swap chain reset to
@@ -970,7 +1002,8 @@ public:
         device->pendingInfo = info;
         device->pendingMode = true;
     }
-    void BeginFrame() override {}       // per-frame work happens at Present
+    // per-frame work happens at Present; the first frame in a map waits for its pipelines here
+    void BeginFrame() override { if (device->render.source) s_warm.FrameStart(); }
     // IShaderDynamicAPI's own copy (the device's is a separate slot): the back buffer's size
     void GetBackBufferDimensions(int& w, int& h) const override { w = int(device->frame.width); h = int(device->frame.height); }
     // CShaderAPIDx8::SetDefaultState, run before each pass: texture transforms 0-3 to identity,
@@ -2412,6 +2445,7 @@ public:
         if (id >= 0 && t.UsesShaders())
             s_shaders.PrefetchSnapshot(s_snapshots.NameOf(t.vs), t.vsStatic, s_snapshots.NameOf(t.ps), t.psStatic,
                                        t.alphaTest && t.alphaFunc != SHADER_ALPHAFUNC_ALWAYS ? uint32_t(t.alphaFunc) + 1 : 0);
+        if (id >= 0 && device->render.source) s_warm.Snapshotted(t);
         return StateSnapshot_t(id < 0 ? 0 : id);
     }
     void ClearSnapshots() override { s_snapshots.Clear(); }
@@ -2460,6 +2494,7 @@ static ShaderApi s_api;
 static Shadow s_shadow;
 static struct Wire { Wire() { s_shadow.table = &s_snapshots; s_api.shadow = &s_shadow; s_api.device = &s_dev; s_shadow.SetDefaultState(); } } s_wire;
 static DebugTextures s_dbg;
+static void StopWarmup() { s_dev.render.source = nullptr; s_warm.Stop(true); }
 
 IShaderUtil* Util()
 {
@@ -2567,8 +2602,8 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f)
     f.pipelineMs = ms(p.psoTicks, last.psoTicks);
     f.constantKB = uint32_t((p.cbBytes - last.cbBytes) / 1024);
     last = p;
-    uint64_t draws = r.draws, skipped = r.skipped, waits = r.shaderWaits, compiled = s_shaders.compiled, compileMs = s_shaders.compileMs,
-             disk = s_shaders.diskHits, psos = r.psoMade;
+    uint64_t draws = r.draws, skipped = r.skipped, waits = r.shaderWaits + r.pipelineWaits, compiled = s_shaders.compiled, compileMs = s_shaders.compileMs,
+             disk = s_shaders.diskHits, psos = r.psoMade + s_warm.count.urgent;     // those a draw needed first
     f.draws = uint32_t(draws - lastDraws); f.skipped = uint32_t(skipped - lastSkipped); f.waitingShaders = uint32_t(waits - lastWaits);
     f.shadersCompiled = uint32_t(compiled - lastCompiled); f.shaderMs = float(compileMs - lastCompileMs);
     f.shadersFromCache = uint32_t(disk - lastDisk); f.pipelinesMade = uint32_t(psos - lastPsos);
@@ -2587,7 +2622,7 @@ extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pi
     *compiling = s_shaders.compilingCount;
     *queued = int(s_shaders.QueueLength());
     *shaders = int(s_shaders.compiled + s_shaders.diskHits);
-    *pipelines = int(s_dev.render.psoMade);
+    *pipelines = int(s_dev.render.psoMade + s_warm.count.made + s_warm.count.loaded);
     char copy[96];
     memcpy(copy, s_shaders.compilingNow, sizeof copy);
     copy[sizeof copy - 1] = 0;
@@ -2654,6 +2689,25 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws)
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
+// shaderapi_warmup, for the device made next. dir: where its files go (tests), null for the shader cache folder.
+extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir) { sa12::g_warmup = on; sa12::g_warmupDir = dir ? dir : L""; }
+// The tests' view: the engine state to report (EngineState::State, -1: the engine's own), the map and the wait's cap ...
+extern "C" void Sa12WarmTest(int state, const char* map, int capMs)
+{
+    strncpy_s(sa12::s_warm.engine.testMap, map, _TRUNCATE);
+    sa12::s_warm.engine.testState = state; sa12::s_warm.capMs = capMs;
+}
+// ... the numbers ...
+struct Sa12WarmNumbers { uint64_t made, loaded, shared, failed, urgent, makeUs, loadUs, outstanding, recorded, waits, left, skipped, onDraw, rejected; double waitMs, worstFrameMs; };
+extern "C" void Sa12WarmStats(Sa12WarmNumbers* o)
+{
+    auto& w = sa12::s_warm; auto& r = sa12::s_dev.render;
+    *o = { w.count.made, w.count.loaded, w.count.shared, w.count.failed, w.count.urgent, w.count.makeUs, w.count.loadUs, w.Outstanding(), w.RecordCount(),
+           w.last.waits, w.last.left, r.pipelineWaits, r.psoMade, w.library.rejected, w.last.ms, r.pipelineWaitWorstMs };
+}
+// ... and the checks of the engine's methods and of file contents.
+extern "C" const char* Sa12EngineMethods(void* const* vt) { return sa12::EngineState::CheckMethods(vt); }
+extern "C" uint64_t Sa12Hash(const void* p, size_t n) { return sa12::Renderer::HashBytes(p, n); }
 // The self-test's constant check: each draw's constant buffers compared with the register file.
 extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused)
 {
@@ -2671,7 +2725,7 @@ extern "C" sa12::ShaderManager* Sa12Shaders() { return &sa12::s_shaders; }   // 
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError)
 {
     auto& r = sa12::s_dev.render;
-    *draws = r.draws; *pipelines = r.psoMade; *skipped = r.skipped; *lastError = r.lastError.c_str();
+    *draws = r.draws; *pipelines = r.psoMade + r.pipelinesReady; *skipped = r.skipped; *lastError = r.lastError.c_str();
 }
 
 // The stub counters, for the log and the self-test.

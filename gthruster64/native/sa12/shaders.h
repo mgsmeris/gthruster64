@@ -14,6 +14,9 @@
 //    after the compile finds it);
 //  - Prefetch queues the combos of a static combo at low priority (snapshots are taken while the
 //    material system precaches materials at map load), behind combos a draw is waiting for.
+// With the warm-up on (warmup.h), loadPrefetched makes the background threads also load the
+// prefetched combos that are on disk, so a draw finds them in memory, and the warm-up's own
+// threads call Get with wait set: they load or compile the combo themselves.
 // With async off (the default; the offline tests, which read pixels right after a draw, and the
 // device with SA12_SYNC_SHADERS=1 in the environment) Get compiles on the calling thread and
 // returns the finished shader, taking over a queued prefetch or waiting for a running one.
@@ -66,6 +69,7 @@ public:
     std::atomic<uint64_t> compiled{ 0 }, compileMs{ 0 }, failed{ 0 }, diskHits{ 0 }, diskUs{ 0 }, prefetched{ 0 }, waits{ 0 };
     std::atomic<uint64_t> prefetchStatics{ 0 };   // static combos Prefetch accepted
     bool async = false;
+    std::atomic<bool> loadPrefetched{ false };
     UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL1;   // level 3 gives the same code and is no faster
 
     ShaderManager() = default;
@@ -127,14 +131,15 @@ public:
 
     // Bytecode of a dynamic combo, converted with the given options; nullptr when the file or
     // combo is missing, Pending() while it compiles in the background (async only).
-    const Compiled* Get(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& o)
+    // wait: made on this thread whatever async says (the warm-up's workers).
+    const Compiled* Get(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& o, bool wait = false)
     {
         Static* s = Find(file, staticIndex);
         if (!s || dynamicIndex < 0 || size_t(dynamicIndex) >= s->sm3.size() || s->sm3[size_t(dynamicIndex)].empty()) return nullptr;
         Job j{ s, file, staticIndex, dynamicIndex, pixel, o, false };
         std::unique_lock<std::mutex> g(lock);
         Slot& slot = s->variants[{ dynamicIndex, OptionsKey(o) }];
-        bool background = async && !stop;
+        bool background = async && !stop && !wait;
         for (;;)
         {
             if (slot.state == Done) return slot.c.get();
@@ -166,7 +171,7 @@ public:
         slot.state = Running;
         g.unlock();
         std::unique_ptr<Compiled> c = LoadReported(j);
-        if (!c) c = Make(j);
+        if (!c) { c = Make(j, wait); if (wait) prefetched++; }
         g.lock();
         return Finish(slot, std::move(c));
     }
@@ -377,7 +382,7 @@ private:
             std::unique_ptr<Compiled> c;
             if (!checked)
             {
-                if (pre && OnDisk(Key(j.s->sm3[size_t(j.dyn)], j.pixel, OptionsKey(j.o))))
+                if (pre && !loadPrefetched && OnDisk(Key(j.s->sm3[size_t(j.dyn)], j.pixel, OptionsKey(j.o))))
                 {
                     // already on disk: loaded when a draw asks
                     std::lock_guard<std::mutex> g(lock);
