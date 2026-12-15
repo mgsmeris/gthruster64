@@ -1329,7 +1329,7 @@ static void HitchSummary()
 // Game thread only: it sets ConVars.
 static bool OptionOn(const char* key);
 
-static bool g_modelAsyncOn;
+static bool g_modelAsyncOn, g_modelAsyncFailed;   // failed: switched on but could not be applied
 static void ApplyModelAsync()
 {
     static bool done;
@@ -1339,14 +1339,14 @@ static void ApplyModelAsync()
     auto dc = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"datacache.dll"));
     auto create = dc ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(dc), "CreateInterface")) : nullptr;
     void* cache = create ? create("MDLCache004", nullptr) : nullptr;
-    if (!cache) { Log("async models: model cache interface not found"); return; }
+    if (!cache) { g_modelAsyncFailed = true; Log("async models: model cache interface not found"); return; }
     // CMDLCache::SetAsyncLoad of the known build, found by address and code in the vtable
     static const unsigned char code[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x32, 0xDB, 0x41, 0x0F, 0xB6, 0xF8 };
     auto vt = *reinterpret_cast<unsigned char***>(cache);
     bool (*set)(void*, int, bool) = nullptr;
     for (int i = 0; i < 64 && InModule(vt[i], L"datacache.dll"); i++)
         if (vt[i] == dc + 0x133D0 && !memcmp(vt[i], code, sizeof code)) set = reinterpret_cast<bool (*)(void*, int, bool)>(vt[i]);
-    if (!set) { Log("async models: SetAsyncLoad differs from the known build; left off"); return; }
+    if (!set) { g_modelAsyncFailed = true; Log("async models: SetAsyncLoad differs from the known build; left off"); return; }
     bool mesh = set(cache, 1, true), anims = set(cache, 3, true);
     Log("async models: on (mesh was %d, animations was %d)", mesh, anims);
     g_modelAsyncOn = true;
@@ -1541,6 +1541,7 @@ static void RemoveRenderThread()   // game thread
 }
 
 // Job pool workers (jobpool.h): grown once, on the game thread, while the pool is idle.
+static bool g_poolFailed;   // switched on but the pool could not be grown
 static void TryGrowPool()   // game thread
 {
     static bool done;
@@ -1555,7 +1556,7 @@ static void TryGrowPool()   // game thread
     auto pp = vs ? reinterpret_cast<void**>(GetProcAddress(vs, "g_pThreadPool")) : nullptr;
     jobpool::Pool pool;
     const char* why = jobpool::Resolve(reinterpret_cast<unsigned char*>(vs), pp ? *pp : nullptr, pool);
-    if (why) { done = true; Log("job pool: not grown (%s)", why); return; }
+    if (why) { done = true; g_poolFailed = true; Log("job pool: not grown (%s)", why); return; }
     int cores = jobpool::Cores(), wanted = jobpool::Wanted(cores), before, after;
     switch (jobpool::Grow(pool, wanted, before, after))
     {
@@ -1564,7 +1565,7 @@ static void TryGrowPool()   // game thread
         return;
     case jobpool::Grown: Log("job pool: %d -> %d workers (%d cores)", before, after, cores); g_poolGrown = true; break;
     case jobpool::AlreadyEnough: Log("job pool: %d workers already (%d cores)", before, cores); g_poolGrown = true; break;
-    case jobpool::Failed: Log("job pool: Start did not add workers (%d -> %d)", before, after); break;
+    case jobpool::Failed: g_poolFailed = true; Log("job pool: Start did not add workers (%d -> %d)", before, after); break;
     }
     done = true;
 }
@@ -2459,12 +2460,15 @@ R"(  |___/)",
     print(dim, "  ------------------------------------------------------------\n");
     print(text, "   native performance module: ");
     print(on, "active\n");
+    // ON: switched on and not failed. The pool and the model reads are applied once a map
+    // has a client Lua state, so at the menu they show ON while still to come; a failure
+    // to apply them turns them off here and is logged.
     struct Row { bool active; const char* name; const char* what; };
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
         { g_sa12On,               "DirectX 12 renderer",     "native D3D12 shader API (experimental)" },
         { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread" },
-        { g_poolGrown,            "worker pool",             "more job threads for the cores you have" },
+        { g_poolGrown || (OptionOn("worker_pool") && !g_poolFailed), "worker pool",             "more job threads for the cores you have" },
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
@@ -2477,7 +2481,7 @@ R"(  |___/)",
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
         { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
-        { g_modelAsyncOn,         "background model reads",  "engine async loading" },
+        { g_modelAsyncOn || (OptionOn("async_models") && !g_modelAsyncFailed), "background model reads",  "engine async loading" },
         { true,                   "power throttling opt-out", "full clock speed" },
         { true,                   "hitch report",            "gthruster64-dll.log" },
     };
