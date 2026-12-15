@@ -276,7 +276,7 @@ sealed class OverlayForm : Form
         else g.DrawString("waiting for frames", font, dim, pad, 12);
 
         string right; Color rc = TextDim;
-        if (tm.Benchmarking) { var t = tm.BenchClock.Elapsed; right = $"● BENCH {(int)t.TotalMinutes}:{t.Seconds:00}"; rc = Rec; }
+        if (tm.Benchmarking) { var t = tm.BenchClock.Elapsed; right = $"● {(tm.Profiling ? "RECORDING + PROFILE" : "BENCH")} {(int)t.TotalMinutes}:{t.Seconds:00}"; rc = Rec; }
         else if (Live.Recording) { var t = Live.RecordClock.Elapsed; right = $"● REC {(int)t.TotalMinutes}:{t.Seconds:00}"; rc = Rec; }
         else right = Tm.RendererName(st.Renderer) + (st.SafeMode ? " · safe mode" : "");
         using (var rb = new SolidBrush(rc))
@@ -407,9 +407,9 @@ sealed class OverlayForm : Form
         if (Live.KernelOk) DrawCpuSplit(g, HTelemetry - 18, Live.Recent(1000), dim, main);
 
         // a finished benchmark: the summary over the graph for a few seconds
-        if (tm.LastResultAt > 0 && Environment.TickCount64 - tm.LastResultAt < 8000) DrawBenchResult(g, tm, new Rectangle(pad, 38, W - pad * 2, 90), dim, main);
+        if (tm.LastResultAt > 0 && (tm.WritingReport || Environment.TickCount64 - tm.LastResultAt < 8000)) DrawBenchResult(g, tm, new Rectangle(pad, 38, W - pad * 2, 90), dim, main);
 
-        g.DrawString(Live.Recording ? "F6 hide · F9 mark · F11 rec · F10 benchmark" : "F6 hide · F10 benchmark start/stop", fontSmall, dim, pad, h - 20);
+        g.DrawString(Live.Recording ? "F6 hide · F9 mark · F11 rec · F10 benchmark" : "F6 hide · F10 record benchmark + profile", fontSmall, dim, pad, h - 20);
     }
 
     void DrawBenchResult(Graphics g, TelemetryMonitor tm, Rectangle box, Brush dim, Brush main)
@@ -423,7 +423,11 @@ sealed class OverlayForm : Form
         if (r.Frames == 0) { g.DrawString("no frames were recorded", font, dim, x, y + 20); return; }
         g.DrawString($"{r.AvgFps:0.0} fps avg   ·   1% low {r.Low1Fps:0.0}   ·   0.1% low {r.Low01Fps:0.0}", font, main, x, y + 22);
         g.DrawString($"median {r.MedianMs:0.00} ms · p99 {r.P99Ms:0.00} ms · stutters {r.Stutters2xMedian}", font, dim, x, y + 42);
-        g.DrawString($"{r.Frames:N0} frames in {r.DurationS:0.0} s · {r.ShadersCompiled} shaders compiled", fontSmall, dim, x, y + 62);
+        string report = tm.WritingReport ? "writing the report ..."
+            : tm.LastReportPath != null ? "report: " + tm.LastReportPath
+            : tm.LastReportError != null ? "report not written: " + tm.LastReportError
+            : $"{r.Frames:N0} frames in {r.DurationS:0.0} s · {r.ShadersCompiled} shaders compiled";
+        g.DrawString(report, fontSmall, dim, new RectangleF(x, y + 62, box.Width - 20, 18), new StringFormat { Trimming = StringTrimming.EllipsisPath, FormatFlags = StringFormatFlags.NoWrap });
     }
 
     protected override void Dispose(bool disposing)

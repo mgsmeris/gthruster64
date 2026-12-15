@@ -316,6 +316,7 @@ sealed class BenchRecorder
 {
     public readonly string Name;
     public readonly List<TmFrame> Frames = new();
+    public readonly List<TmEvent> Events = new();
     public long CompiledEvents, PrefetchedEvents, HitchEvents;
     readonly TelemetryReader reader;
     readonly TmState start;
@@ -350,6 +351,7 @@ sealed class BenchRecorder
     {
         foreach (var e in events)
         {
+            Events.Add(e);
             if (e.Kind == Tm.EventShaderCompiled) CompiledEvents++;
             else if (e.Kind == Tm.EventShaderPrefetched) PrefetchedEvents++;
             else if (e.Kind == Tm.EventHitch) HitchEvents++;

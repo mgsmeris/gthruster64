@@ -8,7 +8,8 @@ static class Program
 gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory access)
 
   gthruster64 capture [max-seconds] [--name NAME] [--interval-ms 1] [--now]
-      Record (admin) then analyze. Start it any time: it waits for the game,
+      Optional deep tool (the launcher's F10 profile needs none of this):
+      record with ETW kernel tracing (admin), then analyze. Start it any time: it waits for the game,
       then F11 in game starts and stops the recording. F9 marks a stutter.
       max-seconds is a safety stop (default 600). --now starts immediately.
       Shows a live overlay over the game; --no-overlay turns it off, F6 hides it.
@@ -34,8 +35,11 @@ gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory acces
 
   gthruster64 companion --pid N
       What the launcher starts with every game start: the overlay from the
-      module's telemetry, F10 benchmarks, exits with the game. Adds the ETW CPU
-      breakdown only when already elevated.
+      module's telemetry, and the profiler: F10 in game starts and stops a
+      recording that writes captures\NAME.bench.json, NAME.frames.csv and the
+      full report NAME.html (frame times, telemetry stages, the game and render
+      threads' hottest functions, sampled inside the game: no admin needed).
+      Exits with the game. Adds the ETW CPU breakdown only when already elevated.
 
   gthruster64 launch [game arguments]
       Start Garry's Mod with the in-game module loaded before the game's own code

@@ -81,6 +81,7 @@ static std::atomic<uint8_t> g_stubSeen[StubCount];
 static std::recursive_mutex g_apiLock;
 struct ApiLock { ApiLock() { g_apiLock.lock(); } ~ApiLock() { g_apiLock.unlock(); } ApiLock(const ApiLock&) = delete; };
 static std::atomic<uint64_t> g_stubCalls{ 0 };
+static std::atomic<DWORD> g_presentTid{ 0 };   // the thread that called Present last
 void Unimplemented(int id, const char* name)
 {
     g_stubCalls++;
@@ -796,6 +797,7 @@ public:
     void Present() override
     {
         ApiLock lock;      // the render thread presents while the main thread may upload
+        g_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         if (!frame.dev) return;
         LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
         struct PresentEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PresentEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.presentTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } presentEnd{ render.prof, pt0 };
@@ -2553,6 +2555,9 @@ extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pi
     copy[sizeof copy - 1] = 0;
     strncpy_s(now, nowSize, *compiling > 0 ? copy : "", _TRUNCATE);
 }
+// The thread that presents (the material system's render thread when rendering is queued): the
+// module's profiler samples it.
+extern "C" DWORD Sa12PresentThread() { return sa12::g_presentTid.load(std::memory_order_relaxed); }
 // Each shader compiled, loaded from the disk cache or prefetched, to the module's telemetry.
 extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*)) { sa12::s_shaders.event = sink; }
 
