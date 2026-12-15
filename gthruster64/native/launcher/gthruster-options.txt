@@ -15,6 +15,7 @@ physics_isqrt=1
 
 # Not measured in game yet
 light_styles=1
+material_cache=1
 async_models=0
 shaderapi_d3d12=0
 

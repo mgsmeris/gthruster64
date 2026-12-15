@@ -35,6 +35,7 @@
 #include "lightcache.h"
 #include "lightstyles.h"
 #include "physsqrt.h"
+#include "matcache.h"
 #include "telemetry.h"
 #include "profiler.h"
 #include "jitstat.h"
@@ -1718,6 +1719,41 @@ static void RemovePhysSqrt()
     if (!g_physSqrtAt) return;
     physsqrt::Unhook(g_physSqrtAt);
     g_physSqrtAt = nullptr;
+// Material lookup by name (matcache.h): found names answered from the live dictionary
+// without the engine's string work; everything else runs the engine's own function.
+static unsigned char* g_matCacheAt;   // materialsystem base while installed
+
+static void InstallMatCacheOnce()   // game thread, between frames: no lookup is running
+{
+    static bool tried;
+    if (tried || OptionIs("material_cache", '0')) return;
+    tried = true;
+    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    const char* why = ms ? matcache::CheckSite(ms) : "materialsystem.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(ms, 48);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !matcache::HookSite(ms, mem)) why = "could not unprotect FindMaterial";
+    if (why) { Log("material lookup: not rewritten (%s)", why); return; }
+    g_matCacheAt = ms;
+    Log("material lookup: found names answered from the material dictionary without the name work (misses and loads unchanged)");
+}
+
+static void RemoveMatCache()
+{
+    if (!g_matCacheAt) return;
+    matcache::Unhook(g_matCacheAt);
+    g_matCacheAt = nullptr;
+}
+
+static void LogMatCache()   // any thread: reads counters only
+{
+    if (!g_matCacheAt) return;
+    static uint64_t lastHits, lastPassed, lastLearned;
+    uint64_t hits = matcache::g_hits, passed = matcache::g_passed, learned = matcache::g_learned;
+    if (hits == lastHits && passed == lastPassed) return;
+    Log("material lookup (30 s): %llu found names answered, %llu passed to the engine (not loaded yet, missing or not covered), %llu new names learned, %llu clears in total",
+        hits - lastHits, passed - lastPassed, learned - lastLearned, matcache::g_cleared.load());
+    lastHits = hits; lastPassed = passed; lastLearned = learned;
 }
 
 static void RemoveDispShadow()
@@ -1941,6 +1977,7 @@ static void RunTasks(lua_State* main)
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallPhysSqrtOnce();
+        InstallMatCacheOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1953,7 +1990,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1990,6 +2027,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallPhysSqrtOnce();
+        InstallMatCacheOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -2351,7 +2389,7 @@ R"(  |___/)",
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
-        { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },,         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
+        { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },,         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },,         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
@@ -2522,6 +2560,7 @@ static DWORD WINAPI Main(LPVOID)
             LogGcSummary();
             LogBigAlloc();
             LogLookupCache();
+            LogMatCache();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L && !g_newVm)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
