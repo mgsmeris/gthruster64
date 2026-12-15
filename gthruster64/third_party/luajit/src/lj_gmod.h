@@ -16,6 +16,7 @@
 
 #include "lj_obj.h"
 #include "lj_tab.h"
+#include "luaconf.h"
 #include "lj_gmodapi.h"
 
 #if LUAJIT_GMOD
@@ -99,6 +100,47 @@ static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 {
   return mt && lj_tab_getstr(mt, mmname_str(g, MM_gc)) != NULL;
 }
+
+/* -- Collector pacing --------------------------------------------------------
+** LuaJIT waits until the heap has doubled, then does 2 cost units of work per
+** allocated byte until the cycle is over: many frames without any collector work,
+** then a stretch of frames with all of it. With pacing on and the pause and step
+** multiplier at their defaults (200, 200):
+**   - A cycle starts when the stock rule starts it, so there are as many cycles.
+**   - Marking goes at the stock rate. What a program changes while marking goes
+**     on is marked again in the atomic phase, which cannot be split, so a longer
+**     mark phase would make that one longer.
+**   - The sweep is spread over half of what can be allocated until the next cycle:
+**     rate = sweep work of the last cycle / (live heap/2), at most stock. (Over
+**     3/4 the freed memory came back too late for a program that fills and drops
+**     its heap in turns: 12% more collector time, against 6%.)
+**   - A step takes 1/4 ms at most (plus one object), and a frame has a budget:
+**     0.3 ms, or twice the collector's usual need if that is more. What is due
+**     beyond it waits for the next frames. The budget grows when the work is
+**     behind its plan and ends when the phase has used twice the bytes planned.
+**     Frames over 16 ms, and code that runs without frames, are not held back.
+**     That bounds the heap: over the stock peak by at most the bytes planned for
+**     the phase that is late (marking: half the marked bytes; sweep: half the live heap).
+** A state whose pause or step multiplier was changed (collectgarbage) is run by
+** the stock rule, and collectgarbage("step") does exactly the stock steps.
+*/
+#define GMOD_PACE_INTERVAL	4096u	/* Bytes between two steps. */
+#define GMOD_PACE_MINPLAN	65536u
+#define GMOD_PACE_STOCK		(LUAI_GCMUL*256/100)	/* The stock rate. */
+
+extern int gmod_gcpace;
+#define gmod_pace_on(g) \
+  (gmod_gcpace && (g)->gmod_gccycles && (g)->gc.pause == LUAI_GCPAUSE && \
+   (g)->gc.stepmul == LUAI_GCMUL)
+/* Phase changes, in either mode, so there is always a last cycle to go by. */
+LJ_FUNC void gmod_pace_atomic(global_State *g);	/* Marking done. */
+LJ_FUNC void gmod_pace_cycle(global_State *g);	/* Sweep and finalizers done. */
+LJ_FUNC void gmod_pace_restart(global_State *g);
+LJ_FUNC int gmod_pace_begin(global_State *g);	/* 0 = put off. */
+LJ_FUNC int gmod_pace_timeup(global_State *g);
+LJ_FUNC void gmod_pace_end(global_State *g, int cycleend);
+LJ_FUNC int gmod_pace_due(global_State *g);	/* Would a step do work now? */
+LJ_FUNC int gmod_gc_stepapi(lua_State *L);	/* lj_gc.c */
 
 /* -- JIT monitor ----------------------------------------------------------
 ** When set, called on the game thread each time a trace aborts at a bytecode

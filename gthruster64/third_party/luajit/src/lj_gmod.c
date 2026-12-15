@@ -275,6 +275,124 @@ LUA_API int gmod_mt_hasgc(lua_State *L, const void *mt)
   return gmod_hasgckey(G(L), (GCtab *)mt);
 }
 
+/* -- Collector pacing (lj_gmod.h) ------------------------------------------ */
+
+int gmod_gcpace = 0;
+
+/* The time budget is shared by all states of the game thread. */
+static struct {
+  double perms;		/* TSC ticks per ms, 0 = no time bounds. */
+  uint64_t start;	/* When the current frame began. */
+  uint64_t used;	/* Ticks of paced steps since then. */
+  uint64_t step;	/* When the current step began. */
+  double average;	/* Ticks per frame, smoothed. */
+} pace;
+
+LUA_API void gmod_set_gcpace(int on, double ticksperms)
+{
+  gmod_gcpace = on;
+  memset(&pace, 0, sizeof(pace));
+  pace.perms = ticksperms;
+}
+
+LUA_API void gmod_gcframe(void)
+{
+  pace.average += ((double)pace.used - pace.average) * 0.05;
+  pace.used = 0;
+  pace.start = gmod_ticks();
+}
+
+/* Is this frame's budget used up (lj_gmod.h)? */
+static int pace_overbudget(global_State *g)
+{
+  double budget = 0.3;
+  if (pace.perms == 0 || g->gmod_gcused >= 2*g->gmod_gcplan) return 0;
+  if (g->gmod_gcused > g->gmod_gcplan + g->gmod_gcplan/2) budget = 2;
+  else if (g->gmod_gcused > g->gmod_gcplan ||
+	   g->gmod_gcowed > (int64_t)(g->gmod_gcplan*g->gmod_gcrate/512)) budget = 1;
+  budget *= pace.perms;
+  if (2*pace.average > budget) budget = 2*pace.average;
+  /* A long frame, or no frames at all (loading): nothing to protect any more. */
+  if ((double)(pace.step - pace.start) > 16*pace.perms)
+    budget += (double)(pace.step - pace.start) - 16*pace.perms;
+  return (double)pace.used >= budget;
+}
+
+static void pace_phase(global_State *g, uint64_t plan, uint64_t rate)
+{
+  g->gmod_gcplan = plan < GMOD_PACE_MINPLAN ? GMOD_PACE_MINPLAN : plan;
+  g->gmod_gcrate = rate > GMOD_PACE_STOCK ? GMOD_PACE_STOCK : (uint32_t)rate;
+  g->gmod_gcwork = 0;
+  g->gmod_gcused = 0;
+  gmod_pace_restart(g);
+}
+
+void gmod_pace_atomic(global_State *g)
+{
+  uint64_t heap = g->gc.total, last = g->gmod_gcheap, work = g->gmod_gcsweep;
+  uint64_t bytes = g->gmod_gclive < heap ? g->gmod_gclive : heap;
+  g->gmod_gcall += g->gmod_gcwork;
+  g->gmod_gcmark = g->gmod_gcwork;
+  g->gmod_gcheap = heap;
+  if (last && heap > last) work = (uint64_t)((double)work * heap / last);
+  bytes = bytes/2 + 1;
+  pace_phase(g, bytes, (work + work/8)*256/bytes + 1);
+}
+
+void gmod_pace_cycle(global_State *g)
+{
+  g->gmod_gcall += g->gmod_gcwork;
+  g->gmod_gcsweep = g->gmod_gcwork;
+  g->gmod_gclive = g->gc.estimate;
+  g->gmod_gcwork = 0;
+  g->gmod_gccycles++;
+}
+
+/* Count allocations from here on. */
+void gmod_pace_restart(global_State *g)
+{
+  g->gmod_gcowed = 0;
+  g->gmod_gclast = g->gc.total;
+}
+
+int gmod_pace_begin(global_State *g)
+{
+  uint64_t alloc;
+  uint32_t rate;
+  if (g->gc.state == GCSpause) {
+    pace_phase(g, g->gmod_gcmark*100/LUAI_GCMUL, GMOD_PACE_STOCK);
+    g->gmod_gclast = g->gc.total - GMOD_PACE_INTERVAL;
+  }
+  alloc = g->gc.total > g->gmod_gclast ? g->gc.total - g->gmod_gclast : 0;
+  g->gmod_gcused += alloc;
+  rate = g->gmod_gcused > g->gmod_gcplan ? GMOD_PACE_STOCK : g->gmod_gcrate;
+  g->gmod_gcowed += (int64_t)(alloc*rate/256);
+  pace.step = gmod_ticks();
+  if (pace_overbudget(g)) {
+    g->gmod_gcheld++;
+    return 0;
+  }
+  return 1;
+}
+
+int gmod_pace_due(global_State *g)
+{
+  return !pace_overbudget(g);
+}
+
+int gmod_pace_timeup(global_State *g)
+{
+  UNUSED(g);
+  return pace.perms != 0 && (double)(gmod_ticks() - pace.step) > pace.perms/4;
+}
+
+void gmod_pace_end(global_State *g, int cycleend)
+{
+  pace.used += gmod_ticks() - pace.step;
+  g->gmod_gclast = g->gc.total;
+  if (!cycleend) g->gc.threshold = g->gc.total + GMOD_PACE_INTERVAL;
+}
+
 /* -- GC phase timers and state --------------------------------------------- */
 
 GmodGcTimer volatile gmod_gctimer;
@@ -308,6 +426,11 @@ LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak)
   s->state = g->gc.state;
   s->pause = (int)g->gc.pause;
   s->stepmul = (int)g->gc.stepmul;
+  s->cycles = g->gmod_gccycles;
+  s->held = g->gmod_gcheld;
+  s->work = g->gmod_gcall + g->gmod_gcwork;
+  s->plan = gmod_pace_on(g) ? g->gmod_gcplan : 0;
+  s->rate = gmod_pace_on(g) ? g->gmod_gcrate : 0;
   s->udmoved = g->gmod_udmoved;
   s->udback = g->gmod_udback;
   /* The weak tables found by the last mark phase, linked through gclist;

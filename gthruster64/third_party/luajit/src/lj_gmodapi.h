@@ -37,6 +37,11 @@ typedef struct GmodGcState {
   int state;			/* GCSpause .. GCSfinalize. */
   int pause, stepmul;
   uint64_t udmoved, udback;	/* Userdata kept off the finalizer walk; put on it when their metatable gained a __gc. */
+  uint32_t cycles;		/* Collection cycles finished. */
+  uint64_t work;		/* Cost units of marking and sweeping so far. */
+  uint32_t held;		/* Paced steps put off to a later frame. */
+  uint32_t rate;		/* Cost units per allocated byte times 256, 0 = not paced. */
+  uint64_t plan;		/* Bytes to allocate during this cycle. */
   uint64_t weak, weakslots;	/* Weak tables on the GC's list (after atomic), slots. */
   uint64_t weakbig[3];		/* The three largest, in slots. */
 } GmodGcState;
@@ -98,6 +103,12 @@ enum {
 LUA_API void gmod_set_jitcov(int mask);
 /* Keeping finalizer-free userdata off the walk; on by default. */
 LUA_API void gmod_set_udmove(int on);
+
+/* Collector pacing (lj_gmod.h); off by default. ticksperms: TSC ticks per
+** millisecond, for the time bounds (0 = none). Before any Lua state runs. */
+LUA_API void gmod_set_gcpace(int on, double ticksperms);
+/* A new frame begins: the collector's time budget starts again. Game thread. */
+LUA_API void gmod_gcframe(void);
 
 /* weak: also walk the weak-table list (complete at the end of atomic). */
 LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak);

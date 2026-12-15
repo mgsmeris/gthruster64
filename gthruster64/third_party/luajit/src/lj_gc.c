@@ -110,6 +110,9 @@ static void gc_mark_start(global_State *g)
   setgcrefnull(g->gc.gray);
   setgcrefnull(g->gc.grayagain);
   setgcrefnull(g->gc.weak);
+#if LUAJIT_GMOD
+  setgcrefnull(g->gmod_bigtab);
+#endif
   gc_markobj(g, mainthread(g));
   gc_markobj(g, tabref(mainthread(g)->env));
   gc_markobj(g, vmthread(g));
@@ -333,6 +336,54 @@ static void gc_traverse_thread(global_State *g, lua_State *th)
   lj_state_shrinkstack(th, gc_traverse_frames(g, th));
 }
 
+#if LUAJIT_GMOD
+/* gthruster64: large tables are marked GMOD_BIGTAB_PART slots at a time (with the
+** pacing on, in the propagation phase only). The table is black from the start,
+** so every later store of a white value turns it gray for a second traversal in
+** the atomic phase, as for a table that was traversed whole. What could move a
+** value from a slot not marked yet to one that was, without such a store: a
+** resize (starts again, lj_tab_resize), a new key (always a barrier), and
+** table.insert in the middle (a barrier there, lib_table.c). */
+#define GMOD_BIGTAB		4096
+#define GMOD_BIGTAB_PART	512
+
+static int gc_bigtab_start(global_State *g, GCtab *t)
+{
+  GCtab *mt = tabref(t->metatable);
+  cTValue *mode;
+  if (!gmod_gcpace || g->gc.state != GCSpropagate ||
+      t->asize + (t->hmask ? t->hmask+1 : 0) <= GMOD_BIGTAB)
+    return 0;
+  mode = lj_meta_fastg(g, mt, MM_mode);
+  if (mode && tvisstr(mode)) return 0;  /* Maybe weak. */
+  if (mt) gc_markobj(g, mt);
+  setgcref(g->gmod_bigtab, obj2gco(t));
+  g->gmod_bigidx = 0;
+  return 1;
+}
+
+static size_t gc_bigtab_part(global_State *g)
+{
+  GCtab *t = gco2tab(gcref(g->gmod_bigtab));
+  MSize i = g->gmod_bigidx, asize = t->asize;
+  MSize end = asize + (t->hmask ? t->hmask+1 : 0);
+  MSize stop = end - i > GMOD_BIGTAB_PART ? i + GMOD_BIGTAB_PART : end;
+  size_t cost = 0;
+  for (; i < stop && i < asize; i++, cost += sizeof(TValue))
+    gc_marktv(g, arrayslot(t, i));
+  for (; i < stop; i++, cost += sizeof(Node)) {
+    Node *n = &noderef(t->node)[i - asize];
+    if (!tvisnil(&n->val)) {
+      gc_marktv(g, &n->key);
+      gc_marktv(g, &n->val);
+    }
+  }
+  g->gmod_bigidx = i;
+  if (i == end) setgcrefnull(g->gmod_bigtab);
+  return cost;
+}
+#endif
+
 /* Propagate one gray object. Traverse it and turn it black. */
 static size_t propagatemark(global_State *g)
 {
@@ -343,6 +394,9 @@ static size_t propagatemark(global_State *g)
   setgcrefr(g->gc.gray, o->gch.gclist);  /* Remove from gray list. */
   if (LJ_LIKELY(gct == ~LJ_TTAB)) {
     GCtab *t = gco2tab(o);
+#if LUAJIT_GMOD
+    if (gc_bigtab_start(g, t)) return sizeof(GCtab);
+#endif
     if (gc_traverse_tab(g, t) > 0)
       black2gray(o);  /* Keep weak tables gray. */
     return sizeof(GCtab) + sizeof(TValue) * t->asize +
@@ -710,6 +764,7 @@ static void atomic(global_State *g, lua_State *L)
 #endif
   g->gc.estimate = g->gc.total - (GCSize)udsize;  /* Initial estimate. */
 #if LUAJIT_GMOD
+  gmod_pace_atomic(g);
   if (t0) gmod_gctime(L, GMOD_GCT_ATOMIC, gmod_ticks() - t0);
 #endif
 }
@@ -723,6 +778,10 @@ static size_t gc_onestep(lua_State *L)
     gc_mark_start(g);  /* Start a new GC cycle by marking all GC roots. */
     return 0;
   case GCSpropagate:
+#if LUAJIT_GMOD
+    if (gcref(g->gmod_bigtab) != NULL)
+      return gc_bigtab_part(g);
+#endif
     if (gcref(g->gc.gray) != NULL)
       return propagatemark(g);  /* Propagate one gray object. */
     g->gc.state = GCSatomic;  /* End of mark phase. */
@@ -821,17 +880,89 @@ static void gmod_statelap(lua_State *L, int *st, uint64_t *t, int force)
     *t = t_; *st = now;
   }
 }
+/* gc_onestep, counting the cycle's work for the pacing. */
+static size_t gc_work(lua_State *L)
+{
+  size_t cost = gc_onestep(L);
+  if (cost < LJ_MAX_MEM) G(L)->gmod_gcwork += cost;
+  return cost;
+}
+
+/* A cycle is over. */
+static void gc_cycle_end(global_State *g)
+{
+  g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
+  gmod_pace_cycle(g);
+}
+
+/* gthruster64: a step whose work is set by the plan (lj_gmod.h). */
+static int gc_step_paced(lua_State *L)
+{
+  global_State *g = G(L);
+  int32_t ostate = g->vmstate;
+  int gst = g->gc.state, r = -1, st;
+  size_t done = 0;
+  uint64_t gt = gmod_gctimer ? gmod_ticks() : 0;
+  if (gmod_pace_begin(g)) {
+    setvmstate(g, GC);
+    /* At least one when only a step off trace can go on (lj_trace_exit). */
+    if (g->gmod_gcowed <= 0 &&
+	(g->gc.state == GCSatomic || g->gc.state == GCSfinalize))
+      g->gmod_gcowed = 1;
+    while (g->gmod_gcowed > 0) {
+      size_t cost;
+      st = g->gc.state;
+      cost = gc_work(L);
+      if (cost >= LJ_MAX_MEM) break;  /* Not possible on a trace. */
+      g->gmod_gcowed -= (int64_t)cost;
+      if (st == GCSatomic) break;  /* The longest part of a cycle: leave it at that. */
+      done += cost + 64;
+      gmod_statelap(L, &gst, &gt, g->gc.state == GCSpause);
+      if (g->gc.state == GCSpause) {
+	gc_cycle_end(g);
+	r = 1;
+	break;
+      }
+      if (done >= 4096) {  /* A clock read is dear next to a small object. */
+	done = 0;
+	if (gmod_pace_timeup(g)) break;
+      }
+    }
+    if (r < 0) gmod_statelap(L, &gst, &gt, 1);
+    g->vmstate = ostate;
+  }
+  gmod_pace_end(g, r > 0);
+  return r;
+}
+
 static int gc_step_untimed(lua_State *L);
+static int gc_step_any(lua_State *L)
+{
+  int r;
+  if (gmod_pace_on(G(L))) return gc_step_paced(L);
+  r = gc_step_untimed(L);
+  gmod_pace_restart(G(L));  /* The pacing may be switched on before the next. */
+  return r;
+}
 /* Perform a limited amount of incremental GC steps; timed as a whole when
 ** the module asks for it. */
 int LJ_FASTCALL lj_gc_step(lua_State *L)
 {
   uint64_t t0;
   int r;
-  if (!gmod_gctimer) return gc_step_untimed(L);
+  if (!gmod_gctimer)
+    return gc_step_any(L);
   t0 = gmod_ticks();
-  r = gc_step_untimed(L);
+  r = gc_step_any(L);
   gmod_gctime(L, GMOD_GCT_STEP, gmod_ticks() - t0);
+  return r;
+}
+/* collectgarbage("step"): steps of the stock size, whatever the pacing. */
+int gmod_gc_stepapi(lua_State *L)
+{
+  uint64_t t0 = gmod_gctimer ? gmod_ticks() : 0;
+  int r = gc_step_untimed(L);
+  if (t0) gmod_gctime(L, GMOD_GCT_STEP, gmod_ticks() - t0);
   return r;
 }
 static int gc_step_untimed(lua_State *L)
@@ -854,12 +985,18 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
   if (g->gc.total > g->gc.threshold)
     g->gc.debt += g->gc.total - g->gc.threshold;
   do {
-    lim -= (GCSize)gc_onestep(L);
 #if LUAJIT_GMOD
+    lim -= (GCSize)gc_work(L);
     gmod_statelap(L, &gst, &gt, g->gc.state == GCSpause);
+#else
+    lim -= (GCSize)gc_onestep(L);
 #endif
     if (g->gc.state == GCSpause) {
+#if LUAJIT_GMOD
+      gc_cycle_end(g);
+#else
       g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
+#endif
       g->vmstate = ostate;
       return 1;  /* Finished a GC cycle. */
     }
@@ -895,6 +1032,10 @@ int LJ_FASTCALL lj_gc_step_jit(global_State *g, MSize steps)
   L->top = curr_topL(L);
   while (steps-- > 0 && lj_gc_step(L) == 0)
     ;
+#if LUAJIT_GMOD
+  /* gthruster64: put off to a later frame: there is nothing to exit for. */
+  if (gmod_pace_on(g) && !gmod_pace_due(g)) return 0;
+#endif
   /* Return 1 to force a trace exit. */
   return (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSfinalize);
 }
@@ -917,6 +1058,9 @@ void lj_gc_fullgc(lua_State *L)
     setgcrefnull(g->gc.gray);  /* Reset lists from partial propagation. */
     setgcrefnull(g->gc.grayagain);
     setgcrefnull(g->gc.weak);
+#if LUAJIT_GMOD
+    setgcrefnull(g->gmod_bigtab);
+#endif
     g->gc.state = GCSsweepstring;  /* Fast forward to the sweep phase. */
     g->gc.sweepstr = 0;
   }
@@ -926,8 +1070,14 @@ void lj_gc_fullgc(lua_State *L)
 	     "bad GC state");
   /* Now perform a full GC. */
   g->gc.state = GCSpause;
+#if LUAJIT_GMOD
+  g->gmod_gcwork = 0;
+  do { gc_work(L); } while (g->gc.state != GCSpause);
+  gc_cycle_end(g);
+#else
   do { gc_onestep(L); } while (g->gc.state != GCSpause);
   g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
+#endif
   g->vmstate = ostate;
 #if LUAJIT_GMOD
   if (t0) gmod_gctime(L, GMOD_GCT_FULLGC, gmod_ticks() - t0);

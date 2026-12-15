@@ -6,6 +6,7 @@
 //      measured with hundreds of thousands of userdata and a large heap.
 #pragma once
 #include "gcport.h"
+#include <algorithm>
 #include <random>
 
 namespace gcstab
@@ -289,18 +290,259 @@ static int UdataTest(HMODULE stockDll)
     return bad;
 }
 
+// ---- step 2: pacing ----------------------------------------------------------------------
+// Four ways to allocate, run in frames. setup() makes the live heap, frame(i) is one frame.
+struct Pattern { const char* name; int frames; const char* lua; };
+// Every object made is stored somewhere (ring), so the JIT cannot leave it out.
+static const Pattern g_patterns[] = {
+    { "steady small tables", 6000,
+      "local live, ring = {}, {} for i = 1, 120000 do live[i] = {i, n = 'e' .. (i % 3000)} end\n"
+      "local s = 0\n"
+      "function frame(f) for i = 1, 700 do local t = {i, f, x = i} ring[i % 64 + 1] = t s = s + #('k' .. (i + f) % 9000) + t.x end\n"
+      " local j = f * 37 % 120000 + 1 live[j] = {f, n = 'r'} return s end" },
+    { "bursts", 6000,
+      "local live, ring = {}, {} for i = 1, 120000 do live[i] = {i, n = i} end\n"
+      "local s = 0\n"
+      "function frame(f) local n = f % 60 == 0 and 40000 or 150 for i = 1, n do local t = {i, f, {i}} ring[i % 64 + 1] = t s = s + #t end\n"
+      " local j = f * 37 % 120000 + 1 live[j] = {f, n = f} return s end" },
+    { "large live heap, little garbage", 12000,
+      "local live, ring = {}, {} for i = 1, 900000 do live[i] = {i, n = i} end\n"
+      "local s = 0\n"
+      "function frame(f) for i = 1, 450 do local t = {i, f, x = i} ring[i % 64 + 1] = t s = s + t.x end\n"
+      " for i = 1, 20 do local j = (f * 20 + i) * 37 % 900000 + 1 live[j] = {f, n = f} end return s end" },
+    { "growing heap, dropped every 1500", 12000,
+      "local live, ring, s = {}, {}, 0\n"
+      "function frame(f) if f % 1500 == 0 then live = {} end for i = 1, 400 do local t = {i, f, x = i} ring[i % 64 + 1] = t"
+      " if i % 2 == 0 then live[#live + 1] = t end s = s + t.x end return s + #live end" },
+};
+
+struct Paced
+{
+    double total, worstStep, worstFrame, atomic, wall, steps99;
+    uint64_t peak, end; uint32_t cycles, held, over1, over05;
+    double result, work;
+};
+static struct { uint64_t step, atomic, stepAtomic, worstStep, frame, peak; } g_pc;
+static void PaceTimer(lua_State* L, int phase, uint64_t t)
+{
+    if (phase == GMOD_GCT_ATOMIC) { g_pc.atomic = (std::max)(g_pc.atomic, t); g_pc.stepAtomic += t; return; }
+    if (phase != GMOD_GCT_STEP && phase != GMOD_GCT_FULLGC) return;
+    uint64_t rest = t - (std::min)(t, g_pc.stepAtomic);
+    g_pc.stepAtomic = 0;
+    g_pc.step += t; g_pc.frame += rest; g_pc.worstStep = (std::max)(g_pc.worstStep, rest);
+    GmodGcState s; gmod_gcstate(L, &s, 0);
+    g_pc.peak = (std::max)(g_pc.peak, s.total);
+}
+
+// Times leave the atomic phase out of "step" and "frame" (it cannot be split) and in "total".
+static Paced PaceRun(const Pattern& p, bool on)
+{
+    gmod_set_gcpace(on, 1.0 / Ms(1));
+    g_pc = {};
+    Paced r{};
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    if (luaL_dostring(L, p.lua)) { printf("  %s\n", lua_tostring(L, -1)); return r; }
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    GmodGcState s0, s; gmod_gcstate(L, &s0, 0);
+    gmod_set_gctimer(PaceTimer);
+    std::vector<uint64_t> frames;
+    uint64_t t0 = __rdtsc();
+    for (int f = 1; f <= p.frames; f++)
+    {
+        gmod_gcframe();
+        g_pc.frame = 0;
+        lua_getglobal(L, "frame"); lua_pushinteger(L, f);
+        if (lua_pcall(L, 1, 1, 0)) { printf("  %s\n", lua_tostring(L, -1)); break; }
+        r.result = lua_tonumber(L, -1); lua_settop(L, 0);
+        gmod_gcstate(L, &s, 0);
+        g_pc.peak = (std::max)(g_pc.peak, s.total);
+        frames.push_back(g_pc.frame);
+        r.over1 += Ms(g_pc.frame) >= 1.0; r.over05 += Ms(g_pc.frame) >= 0.5;
+    }
+    r.wall = Ms(__rdtsc() - t0);
+    gmod_set_gctimer(nullptr);
+    std::sort(frames.begin(), frames.end());
+    r.worstFrame = Ms(frames.back()); r.steps99 = Ms(frames[frames.size() * 99 / 100]);
+    r.total = Ms(g_pc.step); r.worstStep = Ms(g_pc.worstStep); r.atomic = Ms(g_pc.atomic);
+    r.peak = g_pc.peak; r.cycles = s.cycles - s0.cycles; r.held = s.held; r.end = s.total; r.work = double(s.work - s0.work);
+    lua_close(L);
+    gmod_set_gcpace(0, 0);
+    return r;
+}
+
+// Large tables are marked in parts with the pacing on, while the program goes on changing
+// them. Everything that moves a value within such a table, against a copy that holds plain
+// numbers: a value the collector missed is freed, reused and no longer has its number (or
+// trips an assertion in obj\gcassert.exe).
+static const char g_bigTables[] =
+    "local seed, rounds = ...\n"
+    "math.randomseed(seed) local R, ins, rem = math.random, table.insert, table.remove\n"
+    "local t, s, h, hs, id, junk = {}, {}, {}, {}, 0, {}\n"
+    "local function new() id = id + 1 return {id = id, x = {id}}, id end\n"
+    "for i = 1, 6000 do t[i], s[i] = new() h['k' .. i], hs['k' .. i] = new() h[i * 1000003], hs[i * 1000003] = new() end\n"
+    // never changed again: no second traversal in the atomic phase makes up for a missed slot
+    "local fa, fh, fs = {}, {}, {} for i = 1, 9000 do fa[i], fs[i] = new() fh['f' .. i] = {id = i, x = {i}} end\n"
+    "local q = {}\n"
+    "for r = 1, rounds do\n"
+    // a table that becomes empty and shrinks on its next new key
+    "  if r % 211 == 0 then for i = 1, 6000 do q[i] = {i} end elseif r % 211 == 60 then for i = 1, 6000 do q[i] = nil end q['x' .. r] = {r} end\n"
+    "  local k = R(1, 9) local n = #s\n"
+    "  if k == 1 then local p = R(1, n) local v, d = new() ins(t, p, v) ins(s, p, d)\n"
+    "  elseif k == 2 then local p = R(1, n) rem(t, p) rem(s, p)\n"
+    "  elseif k == 3 then for c = 1, 20 do local a, b = R(1, n), R(1, n) t[a], t[b] = t[b], t[a] s[a], s[b] = s[b], s[a] end\n"
+    "  elseif k == 4 then local a, b = R(1, n), R(1, n) t[a] = t[b] s[a] = s[b]\n"
+    "  elseif k == 5 then for c = 1, 10 do local a, b = 'k' .. R(1, 6000), 'k' .. R(1, 6000) h[a], h[b] = h[b], h[a] hs[a], hs[b] = hs[b], hs[a] end\n"
+    "  elseif k == 6 then local a, b = R(1, 6000) * 1000003, 'n' .. R(1, 40000) h[b] = h[a] hs[b] = hs[a] h[a], hs[a] = nil, nil\n"
+    "  elseif k == 7 then for c = 1, 5 do t[#s + 1], s[#s + 1] = new() end\n"
+    "  elseif k == 8 then local a = 'k' .. R(1, 6000) h[a], hs[a] = new()\n"
+    "  else for c = 1, 30 do junk[R(1, 50)] = {c, {r}} end end\n"
+    "  if r % 4 == 0 then collectgarbage('step', 0) end\n"
+    "  if r % 2000 == 0 then\n"
+    "    for i = 1, #s do if t[i].id ~= s[i] or t[i].x[1] ~= s[i] then return 'array slot ' .. i .. ' wrong in round ' .. r end end\n"
+    "    for i = 1, 9000 do if fa[i].id ~= fs[i] or fa[i].x[1] ~= fs[i] or fh['f' .. i].id ~= i or fh['f' .. i].x[1] ~= i then return 'fixed slot ' .. i .. ' wrong in round ' .. r end end\n"
+    "    for a, b in pairs(hs) do if h[a].id ~= b or h[a].x[1] ~= b then return 'hash key ' .. a .. ' wrong in round ' .. r end end\n"
+    "  end\n"
+    "end\n"
+    "return 'ok'";
+
+static int BigTableRuns(int runs, int rounds)
+{
+    int bad = 0;
+    gmod_set_gcpace(1, 1.0 / Ms(1));
+    for (int seed = 1; seed <= runs; seed++)
+    {
+        lua_State* L = luaL_newstate();
+        luaL_openlibs(L);
+        if (seed % 3 == 0) luaL_dostring(L, "jit.off()");
+        luaL_loadstring(L, g_bigTables); lua_pushinteger(L, seed); lua_pushinteger(L, rounds);
+        std::string r = lua_pcall(L, 2, 1, 0) ? std::string("error: ") + lua_tostring(L, -1) : lua_tostring(L, -1);
+        if (r != "ok" && !bad++) printf("  first failure, seed %d: %s\n", seed, r.c_str());
+        lua_close(L);
+    }
+    gmod_set_gcpace(0, 0);
+    return bad;
+}
+
+// collectgarbage as documented, the pacing on or off.
+static std::string GcApi(bool on)
+{
+    gmod_set_gcpace(on, 1.0 / Ms(1));
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    int err = luaL_dostring(L,
+        "local out = {} local function p(...) for i = 1, select('#', ...) do out[#out + 1] = tostring((select(i, ...))) end end\n"
+        "local live = {} for i = 1, 100000 do live[i] = {i} end\n"
+        "p(collectgarbage('collect')) local base = collectgarbage('count') p(base > 5000 and base < 12000)\n"
+        // step: returns true when a cycle ends; about as many steps as the stock size needs
+        "local n = 0 repeat n = n + 1 until collectgarbage('step', 1) p(n > 1000 and n < 6000)\n"
+        "n = 0 repeat n = n + 1 until collectgarbage('step', 100000) p(n == 1)\n"
+        "p(math.abs(collectgarbage('count') - base) < 100)\n"
+        // stop and restart
+        "local ring = {} local function fill(k) for i = 1, k do ring[i % 8 + 1] = {i, {i}} end end\n"
+        "collectgarbage('stop') p(collectgarbage('isrunning')) local a = collectgarbage('count') fill(400000)\n"
+        "p(collectgarbage('count') - a > 40000) collectgarbage('restart') p(collectgarbage('isrunning')) fill(2000000)\n"
+        "p(collectgarbage('count') < 80000) collectgarbage()\n"
+        // the previous values come back; other values run the stock rule, the defaults the pacing again
+        "p(collectgarbage('setpause', 400), collectgarbage('setstepmul', 400)) collectgarbage()\n"
+        "local top = 0 for i = 1, 4000 do fill(100) top = math.max(top, collectgarbage('count')) end p(top > 3.5 * base and top < 5.5 * base)\n"
+        "p(collectgarbage('setpause', 200), collectgarbage('setstepmul', 200)) collectgarbage()\n"
+        "top = 0 for i = 1, 4000 do fill(100) top = math.max(top, collectgarbage('count')) end p(top > 1.8 * base and top < 3.5 * base)\n"
+        "return table.concat(out, ' ')");
+    std::string r = std::string(err ? "error: " : "") + lua_tostring(L, -1);
+    lua_close(L);
+    gmod_set_gcpace(0, 0);
+    return r;
+}
+
+// Switched on while a cycle runs (the module does, at the first client Lua call): the first
+// paced steps must not be charged with the whole heap.
+static bool PaceMidCycle(std::string& what)
+{
+    gmod_set_gcpace(0, 0);
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    luaL_dostring(L, "jit.off() live = {} for i = 1, 300000 do live[i] = {i} end collectgarbage() for i = 1, 300000 do live[i % 100 + 1] = {i} end");
+    GmodGcState s; int n = 0;
+    do { lua_createtable(L, 4, 0); lua_pop(L, 1); gmod_gcstate(L, &s, 0); } while (s.state != 1 && ++n < 10000000);
+    const int state = s.state;
+    gmod_set_gcpace(1, 1.0 / Ms(1));
+    uint64_t last = s.work, worst = 0; const uint32_t c0 = s.cycles;
+    for (n = 0; s.cycles == c0 && s.state == 1 && n < 10000000; n++)
+    {
+        if (n % 1000 == 0) gmod_gcframe();
+        lua_createtable(L, 4, 0); lua_pop(L, 1); gmod_gcstate(L, &s, 0);
+        if (s.state == 1 && s.work - last > worst) worst = s.work - last;
+        last = s.work;
+    }
+    lua_close(L);
+    gmod_set_gcpace(0, 0);
+    what = "switched on in the middle of a cycle: worst step " + std::to_string(worst) + " units";
+    return state == 1 && worst > 0 && worst < 100000;
+}
+
+static int PaceTest()
+{
+    int bad = 0;
+    auto expect = [&](bool ok, const std::string& what) { printf("  %s: %s\n", ok ? "ok" : "FAIL", what.c_str()); if (!ok) bad++; };
+    printf("collector pacing (lua-stability-plan step 2), best of 3 runs:\n");
+    {
+        std::string off = GcApi(false), on = GcApi(true);
+        expect(off == on && off == "0 true true true true false true true true 200 200 true 400 400 true", "collectgarbage: stock " + off + ", paced " + on);
+        std::string mid; bool midOk = PaceMidCycle(mid); expect(midOk, mid);
+        int big = BigTableRuns(40, 40000);
+        expect(!big, "40 programs changing large tables while they are marked in parts (" + std::to_string(big) + " failed)");
+    }
+    for (const Pattern& p : g_patterns)
+    {
+        Paced best[2]{};
+        for (int rep = 0; rep < 3; rep++)
+            for (int on = 0; on < 2; on++)
+            {
+                Paced r = PaceRun(p, on != 0);
+                Paced& b = best[on];
+                if (!rep) { b = r; continue; }
+                b.total = (std::min)(b.total, r.total); b.worstStep = (std::min)(b.worstStep, r.worstStep);
+                b.worstFrame = (std::min)(b.worstFrame, r.worstFrame); b.steps99 = (std::min)(b.steps99, r.steps99);
+                b.atomic = (std::min)(b.atomic, r.atomic); b.wall = (std::min)(b.wall, r.wall);
+                b.over1 = (std::min)(b.over1, r.over1); b.over05 = (std::min)(b.over05, r.over05);
+                b.peak = (std::max)(b.peak, r.peak);
+            }
+        for (int on = 0; on < 2; on++)
+        {
+            const Paced& r = best[on];
+            printf("  %-32s %s total %7.1f ms, run %7.1f ms, frame worst %5.2f 99%% %5.2f ms (>=0.5: %u, >=1: %u), step worst %5.2f ms, atomic %5.2f ms, peak %6.1f MB, %u cycles, %.0f M units, %u held\n",
+                   on ? "" : p.name, on ? "paced" : "stock", r.total, r.wall, r.worstFrame, r.steps99, r.over05, r.over1, r.worstStep, r.atomic, r.peak / 1048576.0, r.cycles, r.work / 1e6, r.held);
+        }
+        const Paced &a = best[0], &b = best[1];
+        char line[200];
+        snprintf(line, sizeof line, "%s: same result, work %+.1f%%, time %+.1f%%, peak heap %+.1f%%", p.name, 100 * (b.work / a.work - 1), 100 * (b.total / a.total - 1), 100 * (double(b.peak) / double(a.peak) - 1));
+        // the work is counted, not timed: the machine's other load does not move it
+        expect(a.result == b.result && b.work < a.work * 1.05 && b.peak < a.peak * 5 / 4, line);
+    }
+    printf("collector pacing: %s\n", bad ? "FAIL" : "PASS");
+    return bad;
+}
+
 // obj\gcassert.exe: on a VM with assertions, which abort the process when one fails.
 static int AssertTests()
 {
     int bad = StepRuns(300, 8000, printf);
     printf("userdata programs on incremental steps: %d failed\n", bad);
-    return bad;
+    int big = BigTableRuns(30, 20000);
+    printf("large tables marked in parts: %d failed\n", big);
+    gmod_set_gcpace(1, 1.0 / Ms(1));
+    int paced = StepRuns(100, 8000, printf);
+    gmod_set_gcpace(0, 0);
+    printf("userdata programs with the pacing on: %d failed\n", paced);
+    return bad + big + paced;
 }
 
 static int Test(HMODULE stockDll)
 {
     int bad = 0;
     bad += UdataTest(stockDll);
+    bad += PaceTest();
     return bad;
 }
 }

@@ -431,6 +431,8 @@ extern "C" void GcRecordTsc(uint64_t i, uint64_t t)
     }
 }
 
+static bool OptionIs(const char* key, char v);
+static bool g_gcPacing;   // gc_pacing: the new VM's collector works in small steps (lua-stability-plan, step 2)
 static double CalibrateTsc()
 {
     LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f);
@@ -481,6 +483,10 @@ static void PatchGcSites()
         for (auto l : labels) strncpy_s(g_sites[g_nSites++].label, l, _TRUNCATE);
         NewVmGcTimer(OnVmGcPhase);
         Log("GC timing: inside the new VM (%d phases)", NvPhases);
+        // paced with time bounds per step and per frame; HitchCheck tells it when a frame begins
+        g_gcPacing = !OptionIs("gc_pacing", '0');
+        NewVmGcPace(g_gcPacing, g_tscMs);
+        Log("GC pacing: %s", g_gcPacing ? "on" : "off (gc_pacing=0)");
     }
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster64-gc-sites.txt", g_dir);
@@ -635,6 +641,9 @@ static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
                 static_cast<unsigned long long>(w.frames), w.ms / w.frames, w.worst, static_cast<unsigned long long>(w.over1),
                 static_cast<unsigned long long>(w.over2), static_cast<unsigned long long>(w.over5));
         w = {};
+        if (g_gcPacing)
+            Log("GC pacing: %u collections so far, %u steps put off to a later frame, %.2f work units per byte now%s",
+                st.cycles, st.held, st.rate / 256.0, st.rate ? "" : " (not paced: first collection, or a script set its own pause)");
     }
     if (g)
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d",
@@ -1278,6 +1287,7 @@ static void HitchCheck()
     if (frame == lastFrame) return;
     bool first = lastFrame < 0;
     lastFrame = frame;
+    if (g_gcPacing) NewVmGcFrame();
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     bool hitch = !first && IsHitch(ms);

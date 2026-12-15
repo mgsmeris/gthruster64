@@ -38,7 +38,8 @@ same figures on public servers.
    object that has one.
 
    **Done (15 Dec 2026), tested offline, not measured in game.** The cause was not new Vector and
-   Angle values: the walk's list held 489 objects in that session. It was the search for userdata
+   Angle values: the walk's list held 489 objects in the one
+   count that session logged (17:04:18). It was the search for userdata
    whose metatable got a `__gc` later. `newproxy(true)` gives a userdata its type's metatable (the
    VM moved it off the walk), then one of its own, and the script then sets `__gc` on that. Each
    time, the next atomic step searched the list moved userdata were on, which is the list of every
@@ -63,6 +64,36 @@ same figures on public servers.
    rate so the work comes in many small steps instead of a few large ones. These are the VM's
    own defaults, chosen at run time from measured allocation, not settings. Guard: total
    collector time must not rise, and the heap must stay bounded.
+
+   **Done (15 Dec 2026), tested offline, not measured in game.** How it works (lj_gmod.h has the
+   details):
+   - A cycle starts where the stock one does (heap at twice the live size). Marking runs at the stock
+     rate per allocated byte; the sweep is spread over half the live heap's worth of allocation.
+   - A step runs every 4 KB allocated and lasts 0.25 ms at most, plus the object it is on. Tables over
+     4096 slots are marked 512 slots at a time (a 300000-slot table was one 4 to 16 ms step).
+   - A frame gets 0.3 ms, 1 or 2 ms when the cycle is behind its plan, and no limit from twice the
+     plan on. Frames over 16 ms and code that runs without frames are not held back.
+   - **Heap bound:** the stock peak plus at most the bytes planned for the late phase (marking: half
+     the marked bytes; sweep: half the live heap).
+   - Not covered: the atomic phase cannot be split. The first collection of a state runs as stock.
+   - `collectgarbage` works as documented. A script that sets its own pause or step multiplier gets
+     the stock rule until it sets 200 again; `"step"` does steps of the stock size.
+
+   Measured offline, stock rule and paced, one run of vmdiff (best of 3), without the atomic phase;
+   the collector time is the median of 5 alternating runs, two rounds:
+
+   | Workload | Worst frame, ms | Worst step, ms | Collector time | Peak heap |
+   |---|---|---|---|---|
+   | Steady small tables | 1.78 to 0.36 | 1.73 to 0.25 | +1%, -2% | +2% |
+   | Bursts | 9.43 to 1.19 | 1.70 to 0.32 | -9%, -7% | +7% |
+   | Large live heap, little garbage | 13.98 to 0.33 | 13.96 to 0.11 | -14%, -14% | +2% |
+   | Growing heap, dropped every 1500 frames | 5.21 to 0.79 | 4.91 to 0.31 | -4%, +2% | -5% |
+
+   The growing heap is the noisy one: single runs went from -4% to +15% on a machine with other work.
+   - Also tested: 40 random programs that change, grow, empty and shrink large tables while they are
+     marked in parts, the same on the VM with assertions, and the `collectgarbage` calls against the
+     stock rule.
+   - Switch: `gc_pacing` (on). The log says how many steps were put off every 30 s.
 
 3. **Collector steps off the game thread.**
    - Hook the waits where the game thread is blocked outside Lua: the render-thread handoff,

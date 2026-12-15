@@ -240,6 +240,10 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   Node *oldnode = noderef(t->node);
   uint32_t oldasize = t->asize;
   uint32_t oldhmask = t->hmask;
+#if LUAJIT_GMOD
+  /* gthruster64: being marked in parts (lj_gc.c): its slots move, start again. */
+  if (LJ_UNLIKELY(gcref(G(L)->gmod_bigtab) == obj2gco(t))) G(L)->gmod_bigidx = 0;
+#endif
   if (asize > oldasize) {  /* Array part grows? */
     TValue *array;
     uint32_t i;

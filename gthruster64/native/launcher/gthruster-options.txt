@@ -22,6 +22,8 @@ material_cache=1
 jit_coverage=1
 # gc_udata_move: with lua_vm=1, userdata that cannot need a finalizer stay off the collector's finalizer walk (docs/lua-stability-plan.md, step 1)
 gc_udata_move=1
+# gc_pacing: with lua_vm=1, the collector works in small steps with a time limit per step and per frame (docs/lua-stability-plan.md, step 2)
+gc_pacing=1
 async_models=0
 shaderapi_d3d12=0
 # with shaderapi_d3d12: constant buffers reused while unchanged; passes without a pixel shader (WriteZ, DepthWrite) drawn depth-only

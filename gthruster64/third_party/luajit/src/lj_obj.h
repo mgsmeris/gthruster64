@@ -691,6 +691,21 @@ typedef struct global_State {
   GCRef gmod_udplain;	/* Userdata that cannot need a finalizer. */
   uint64_t gmod_udseq;	/* Userdata made so far. */
   uint64_t gmod_udmoved, gmod_udback;	/* Kept off the walk; put on it by a search. */
+  /* gthruster64: collector pacing (lj_gmod.h). A phase is marking or sweeping. */
+  uint64_t gmod_gcwork;	/* Cost units done in this phase (gc_onestep). */
+  uint64_t gmod_gcall;	/* And in all phases before it. */
+  uint64_t gmod_gcmark, gmod_gcsweep;	/* Of the last cycle's phases. */
+  uint64_t gmod_gcheap;	/* gc.total at the last atomic phase. */
+  uint64_t gmod_gclive;	/* gc.estimate at the end of the last cycle. */
+  uint64_t gmod_gcplan;	/* Bytes to allocate during this phase. */
+  uint64_t gmod_gcused;	/* Of these, allocated so far. */
+  uint64_t gmod_gclast;	/* gc.total at the end of the last paced step. */
+  int64_t gmod_gcowed;	/* Cost units due (negative: done in advance). */
+  GCRef gmod_bigtab;	/* Table being marked in parts (lj_gc.c), black or gray. */
+  MSize gmod_bigidx;	/* Its next slot: array part, then hash nodes. */
+  uint32_t gmod_gcrate;	/* Cost units per allocated byte, times 256. */
+  uint32_t gmod_gccycles;	/* Cycles finished. */
+  uint32_t gmod_gcheld;	/* Paced steps put off to a later frame. */
   uint32_t gmod_jitflushes;	/* Full trace flushes (lj_trace_flushall). */
 #endif
   PRNGState prng;	/* Global PRNG state. */
