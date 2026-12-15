@@ -216,8 +216,11 @@ static class Stress
                     var all = Compute(p.Frames);
                     Console.WriteLine(p.Problem != null && p.Frames.Count == 0 ? "FAILED: " + p.Problem
                         : $"{all.AvgFps:0.0} fps avg, {all.Low1:0.0} 1% low{(p.Warmup ? " (warm-up)" : "")}{(p.Problem != null ? "  [not valid: " + p.Problem + "]" : "")}");
-                    if (File.Exists(Path.Combine(data, $"result_{id}.json")))
-                        File.Copy(Path.Combine(data, $"result_{id}.json"), Path.Combine(outDir, $"result_{id}.json"), true);
+                    foreach (var kind in new[] { "result", "server" })
+                    {
+                        var f = Path.Combine(data, $"{kind}_{id}.json");
+                        if (File.Exists(f)) { File.Copy(f, Path.Combine(outDir, $"{kind}_{id}.json"), true); TryDelete(f); }
+                    }
                 }
         }
         catch (Exception e) { Console.WriteLine("stopped: " + e.Message); }

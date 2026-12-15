@@ -897,7 +897,7 @@ local function StartClientLua()
     end))
 
     -- hook fan-out, client timers, sql, entity scans with NW reads, JSON and strings
-    for k = 1, 60 do hook.Add("GT64SEvent", "gt64s_cl" .. k, function(a, b) if a == -1 then return b end end) end
+    for k = 1, 60 do hook.Add("GT64SEvent", "gt64s_ev" .. k, function(a, b) if a == -1 then return b end end) end
     hook.Add("Think", "gt64s_w_hookrun", Work("hook.Run fan-out", function()
         for i = 1, 2 do hook.Run("GT64SEvent", i, LocalPlayer(), "x") end
     end))
@@ -940,6 +940,14 @@ local function StartClientLua()
 end
 
 local function StopClientLua()
+    -- hooks and timers first, so nothing touches the models and panels removed below
+    for event, list in pairs(hook.GetTable()) do
+        for name in pairs(list) do
+            if isstring(name) and (name:sub(1, 8) == "gt64s_w_" or name:sub(1, 8) == "gt64s_ev") then hook.Remove(event, name) end
+        end
+    end
+    for t = 1, 50 do timer.Remove("gt64s_cl_t" .. t) end
+    timer.Remove("gt64s_cl_sql")
     for _, p in ipairs(panels) do if IsValid(p) then p:Remove() end end
     for _, m in ipairs(models) do if IsValid(m) then m:Remove() end end
     sql.Query("DROP TABLE IF EXISTS gt64s_bench")
