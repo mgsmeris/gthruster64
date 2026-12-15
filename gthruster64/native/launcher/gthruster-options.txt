@@ -11,11 +11,11 @@ render_thread=1
 worker_pool=1
 threaded_bones=1
 light_cache=1
+
+# Not measured in game yet
 physics_isqrt=1
 ents_getall=1
 trace_results=1
-
-# Not measured in game yet
 light_styles=1
 material_cache=1
 # jit_coverage: with lua_vm=1, more GMod Lua compiled (docs/luajit-swap.md, "JIT coverage"); tested offline

@@ -2109,15 +2109,11 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
-    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache();
     bool matOk = TestMatCache();
-    bool jitOk = TestJitStat();
-    bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
-    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && matOk && jitOk && newVmOk;
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
-    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && bindOk && jitOk && newVmOk;
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && matOk && bindOk && jitOk && newVmOk;
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }

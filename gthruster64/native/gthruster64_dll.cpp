@@ -1690,6 +1690,8 @@ static void RemoveLightStyles()
     if (!g_lightStylesAt) return;
     lightstyles::Unhook(g_lightStylesAt);
     g_lightStylesAt = nullptr;
+}
+
 // ents.GetAll (entsgetall.h): the entity walk with the entity push inline, same table out.
 static unsigned char* g_entsGetAllAt;   // client base while installed
 
@@ -1786,6 +1788,8 @@ static void RemovePhysSqrt()
     if (!g_physSqrtAt) return;
     physsqrt::Unhook(g_physSqrtAt);
     g_physSqrtAt = nullptr;
+}
+
 // Material lookup by name (matcache.h): found names answered from the live dictionary
 // without the engine's string work; everything else runs the engine's own function.
 static unsigned char* g_matCacheAt;   // materialsystem base while installed
@@ -2464,7 +2468,9 @@ R"(  |___/)",
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
-        { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },,         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },,         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work" },
+        { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
+        { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
+        { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work" },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },
         { g_traceResultAt != nullptr, "trace results", "util.Trace* result tables filled directly" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
