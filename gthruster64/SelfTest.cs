@@ -250,7 +250,7 @@ static class SelfTest
         sb.Append($"\"focusLostFrames\":{focusLost},\"entities\":900,\"gmodVersion\":\"2024.01.01\",\"branch\":\"x86-64\",\"jit\":\"LuaJIT 2.1.0-beta3\",\"phases\":[");
         string[] names = { "flyover", "props", "vehicles", "npcs", "lua", "chaos" };
         for (int i = 0; i < 6; i++) sb.Append($"{(i > 0 ? "," : "")}{{\"name\":\"{names[i]}\",\"label\":\"Scene {i + 1}\",\"start\":{i * 20},\"len\":20}}");
-        sb.Append("],\"frames\":[");
+        sb.Append("],\"workloads\":[[\"chatbox\",6000,120.5],[\"vehicle lights\",6000,80.25]],\"frames\":[");
         double t = 0; bool firstFrame = true;
         for (int ph = 1; ph <= 6; ph++)
             for (int k = 0; k < 1000; k++)
@@ -267,7 +267,12 @@ static class SelfTest
 
     static void RunStress()
     {
-        var stock = Stress.Parse(StressJson("s1", "stock", 10, spikeMs: 100), "{\"phases\":{\"lua\":{\"ticks\":600,\"avgTickMs\":15.2}}}");
+        var stock = Stress.Parse(StressJson("s1", "stock", 10, spikeMs: 100), "{\"phases\":{\"lua\":{\"ticks\":600,\"avgTickMs\":15.2}},\"workloads\":[[\"sql (server)\",100,4.5]]}");
+        Check(stock.Workloads.Count == 3 && stock.Workloads[0].Name == "chatbox" && stock.Workloads[0].Calls == 6000 && stock.Workloads[2].Server && stock.Workloads[2].Ms == 4.5,
+            "stress: Lua workloads from the client and server results", string.Join(", ", stock.Workloads.Select(w => w.Name)));
+        Check(Stress.ScenarioLuaError("Map: x\n[ERROR] addons/gt64_stress/lua/autorun/gt64_stress.lua:612: attempt to call method 'Foo' (a nil value)\n  1. fn - addons/...\n")?.Contains(":612: attempt to call") == true
+              && Stress.ScenarioLuaError("[ERROR] lua/autorun/other_addon.lua:5: attempt to index nil\nMap: x\n") == null,
+            "stress: a Lua error in the test script is found in the console log, other addons' errors are not");
         Check(stock.Problem == null && stock.Phases.Count == 6 && stock.Frames.Count == 6000 && stock.ServerTickMs["lua"] == 15.2,
             "stress: a result in the scenario's JSON parses (scenes, frames, server ticks)", $"{stock.Frames.Count} frames");
         var ph = Stress.PhaseStats(Stress.Parse(StressJson("a", "addon", 10), null));
@@ -298,7 +303,7 @@ static class SelfTest
         var html = Stress.Report(passes, "selftest", new Dictionary<string, string> { ["CPU"] = "test cpu" });
         if (Environment.GetEnvironmentVariable("GT64_STRESS_PREVIEW") is string preview) File.WriteAllText(preview, html);   // to look at the report
         Check(html.StartsWith("<!DOCTYPE html>") && html.Contains("Garry's Mod stress test") && html.Contains(">" + st.Score + "<") && html.Contains(">" + ad.Score + "<")
-              && html.Contains("not scored: the game window lost focus") && html.Contains("warm-up, not scored") && html.Contains("test cpu") && html.TrimEnd().EndsWith("</html>"),
+              && html.Contains("not scored: the game window lost focus") && html.Contains("warm-up, not scored") && html.Contains("test cpu") && html.Contains("Lua workloads") && html.Contains(">vehicle lights<") && html.TrimEnd().EndsWith("</html>"),
             "stress: report has both scores, pass status, system and is complete");
         Check(System.Text.RegularExpressions.Regex.Matches(html, "<svg").Count == 3 && System.Text.RegularExpressions.Regex.Matches(html, "data-t=").Count == 24,
             "stress: two bar charts (6 scenes x 2 modes, each bar with a tooltip) and the frame-time chart");

@@ -31,6 +31,7 @@ static class Stress
 
     public sealed class Frame { public double T, Ms, LuaMs; public int Phase; }
     public sealed class PhaseInfo { public string Name, Label; public double Start, Len; }
+    public sealed class Workload { public string Name; public bool Server; public long Calls; public double Ms; }
     public sealed class PassData
     {
         public string Id, Mode, Map, GmodVersion, Branch, Jit;
@@ -39,6 +40,7 @@ static class Stress
         public List<PhaseInfo> Phases = new();
         public List<Frame> Frames = new();
         public Dictionary<string, double> ServerTickMs = new();
+        public List<Workload> Workloads = new();
         public string Problem;    // why the pass is not valid, or null
     }
 
@@ -111,9 +113,11 @@ static class Stress
                 var a = e.EnumerateArray().Select(x => x.GetDouble()).ToArray();
                 if (a.Length >= 3) p.Frames.Add(new Frame { T = a[0], Ms = a[1], Phase = (int)a[2], LuaMs = a.Length > 3 ? a[3] : 0 });
             }
+        ReadWorkloads(r, p, false);
         if (!string.IsNullOrEmpty(serverJson))
         {
             using var sd = JsonDocument.Parse(serverJson);
+            ReadWorkloads(sd.RootElement, p, true);
             if (sd.RootElement.TryGetProperty("phases", out var sp) && sp.ValueKind == JsonValueKind.Object)
                 foreach (var e in sp.EnumerateObject())
                     if (e.Value.TryGetProperty("avgTickMs", out var t)) p.ServerTickMs[e.Name] = t.GetDouble();
@@ -122,6 +126,33 @@ static class Stress
         else if (p.FocusLostFrames > p.Frames.Count * 0.02)
             p.Problem = $"the game window lost focus for {p.FocusLostFrames} frames (the engine slows an unfocused window down)";
         return p;
+    }
+
+    // workloads: [[name, calls, ms], ...] (util.TableToJSON writes a Lua sequence as an array)
+    static void ReadWorkloads(JsonElement root, PassData p, bool server)
+    {
+        if (!root.TryGetProperty("workloads", out var wl) || wl.ValueKind != JsonValueKind.Array) return;
+        foreach (var e in wl.EnumerateArray())
+        {
+            if (e.ValueKind != JsonValueKind.Array || e.GetArrayLength() < 3) continue;
+            var a = e.EnumerateArray().ToArray();
+            if (a[0].ValueKind != JsonValueKind.String) continue;
+            p.Workloads.Add(new Workload { Name = a[0].GetString(), Server = server, Calls = (long)a[1].GetDouble(), Ms = a[2].GetDouble() });
+        }
+    }
+
+    /// <summary>The first Lua error the test script raised, from the game's console log, or null.</summary>
+    public static string ScenarioLuaError(string consoleText)
+    {
+        var lines = consoleText.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var l = lines[i].Trim();
+            if (l.Contains("gt64_stress", StringComparison.OrdinalIgnoreCase) &&
+                (l.StartsWith("[ERROR]") || l.Contains("attempt to") || l.Contains("bad argument") || l.Contains("stack overflow")))
+                return l.Length > 220 ? l[..220] : l;
+        }
+        return null;
     }
 
     public static List<Stats> PhaseStats(PassData p) =>
@@ -275,6 +306,8 @@ static class Stress
         var p = json != null ? Parse(json, File.Exists(server) ? File.ReadAllText(server) : null)
                              : new PassData { Id = id, Mode = mode, Map = map, Problem = "the result file could not be read" };
         p.Mode = mode;
+        if (ScenarioLuaError(console.ToString()) is string err)
+            p.Problem = "Lua error in the test script: " + err;
         return p;
     }
 
@@ -613,6 +646,28 @@ th { color:var(--text-secondary); font-weight:600; font-size:13px; }
         foreach (var r in res) sb.Append($"<td><b>{F(r.All.AvgFps)}</b></td><td><b>{F(r.All.Low1)}</b></td><td><b>{F(r.All.Low01)}</b></td><td>{F(r.All.P99Ms)}</td><td>{F(r.All.LuaMs, "0.00")}</td><td></td>");
         sb.Append("</tr></table></div>");
 
+        // Lua workloads: each one's calls and time, median over the scored passes
+        var wnames = res.SelectMany(r => r.Scored.SelectMany(p => p.Workloads)).Select(w => (w.Name, w.Server)).Distinct().ToList();
+        if (wnames.Count > 0)
+        {
+            sb.Append("<h2>Lua workloads</h2><div class=\"chart\"><table><tr><th>Workload</th><th>Realm</th>");
+            foreach (var r in res) sb.Append($"<th>{Label(r.Mode)} calls</th><th>ms total</th><th>µs per call</th>");
+            sb.Append("</tr>");
+            foreach (var (wname, server) in wnames)
+            {
+                sb.Append($"<tr><td>{H(wname)}</td><td>{(server ? "server" : "client")}</td>");
+                foreach (var r in res)
+                {
+                    var ws = r.Scored.Select(p => p.Workloads.FirstOrDefault(w => w.Name == wname && w.Server == server)).Where(w => w != null).ToList();
+                    if (ws.Count == 0) { sb.Append("<td>–</td><td>–</td><td>–</td>"); continue; }
+                    double calls = Median(ws.Select(w => (double)w.Calls)), ms = Median(ws.Select(w => w.Ms));
+                    sb.Append($"<td>{F(calls, "0")}</td><td>{F(ms, "0.0")}</td><td>{(calls > 0 ? F(ms * 1000 / calls, "0.0") : "–")}</td>");
+                }
+                sb.Append("</tr>");
+            }
+            sb.Append("</table></div>");
+        }
+
         // passes
         sb.Append("<h2>Passes</h2><div class=\"chart\"><table><tr><th>Pass</th><th>Mode</th><th>Average FPS</th><th>1% low</th><th>0.1% low</th><th>Stutters/min (&gt;50 ms)</th><th>Status</th></tr>");
         foreach (var p in passes)
@@ -627,7 +682,7 @@ th { color:var(--text-secondary); font-weight:600; font-size:13px; }
         sb.Append("<h2>How this was measured</h2><div class=\"chart\"><p>");
         sb.Append($"Single player on {H(first.Map)}. Each pass loads the map, waits for it to settle, then runs the same {F(phases.Sum(p => p.Len), "0")} s timeline: ");
         sb.Append(string.Join(", ", phases.Select(p => $"{H(p.Label)} ({F(p.Len, "0")} s)")));
-        sb.Append(". The camera flies a fixed path; props, vehicles, NPCs, Lua load (hooks, timers, traces, net messages, HUD and 3D2D drawing) and explosions are added in the same order with the same seed every time. ");
+        sb.Append(". The camera flies a fixed path; props, vehicles, NPCs, Lua load in the shape of a busy RP server's addons (scripted entities drawn from Lua, vehicle lights, lens flares, window rain, precipitation, a chatbox, eye targets, legs, car effects, derma, 3D2D panels, hooks, timers, sql, net tables, NW vars, traces, entity scans; each listed under Lua workloads) and explosions are added in the same order with the same seed every time. ");
         sb.Append("Every frame's time is recorded in the game. Passes alternate between stock and gThruster64; the first pass of each is a warm-up. Each figure is the median of the scored passes. ");
         sb.Append("Score = 10 × (0.7 × geometric mean of the scenes' average FPS + 0.3 × geometric mean of their 1% lows). ");
         sb.Append("Lua ms/frame is the time the test's own client hooks take per frame; server tick ms is the spacing of server ticks.</p><table>");
