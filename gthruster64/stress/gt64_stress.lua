@@ -861,8 +861,8 @@ local function StartClientLua()
         local t = math.floor(CurTime() * 10)
         for k = 1, 10 do
             local i = (t + k * 6) % 60 + 1
-            lines[i]:SetColumnText(2, t % (i + 3))
-            lines[i]:SetColumnText(3, string.format("$%d", t * i % 99999))
+            lines[i]:SetValue(2, t % (i + 3))
+            lines[i]:SetValue(3, string.format("$%d", t * i % 99999))
         end
         for i, l in ipairs(labels) do l:SetText(string.format("%s %d", i % 2 == 0 and "HP" or "AR", (t + i) % 100)) end
     end))
