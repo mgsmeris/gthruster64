@@ -35,6 +35,7 @@ static class Stress
     {
         public string Scene; public int Frames; public double CpuMsPerFrame, WaitMsPerFrame, ServerMsPerFrame;
         public List<(string Fn, List<(string Path, double Ms)> Paths)> Callers = new();
+        public List<(string Fn, List<(string Addr, double Ms)> Addrs)> HotAddrs = new();
         public List<(string Fn, double Ms)> Self = new(), Inclusive = new();
     }
     public sealed class Workload { public string Name; public bool Server; public long Calls; public double Ms; }
@@ -188,9 +189,32 @@ static class Stress
                 Self = hot.self.Take(25).Select(x => (x.s, x.ms)).ToList(),
                 Inclusive = hot.inclusive.Take(40).Select(x => (x.s, x.ms)).ToList(),
                 Callers = CallerPaths(client.Select(s => sym.Stack(s.Stack).Frames), hot.self.Take(12).Select(x => x.s), interval / nFrames),
+                HotAddrs = HotAddresses(client.Select(s => (sym.Stack(s.Stack).Frames, LeafAddr(prof, s.Stack))), hot.self.Take(12).Select(x => x.s), mods, interval / nFrames),
             });
         }
         return res;
+    }
+
+    static ulong LeafAddr(ProfileData prof, int stack) => stack >= 0 && stack < prof.Table.Stacks.Count && prof.Table.Stacks[stack].Length > 0 ? prof.Table.Stacks[stack][0] : 0;
+
+    /// <summary>For each of the given leaf functions, the instruction addresses its samples landed on, as module+offset, most time first.</summary>
+    public static List<(string Fn, List<(string Addr, double Ms)> Addrs)> HotAddresses(IEnumerable<(string[] Frames, ulong Leaf)> samples, IEnumerable<string> leaves, List<ModInfo> mods, double msPerSample)
+    {
+        var want = leaves.ToHashSet();
+        var by = new Dictionary<string, Dictionary<ulong, int>>();
+        foreach (var (fr, leaf) in samples)
+        {
+            if (fr == null || fr.Length == 0 || leaf == 0 || !want.Contains(fr[^1])) continue;
+            if (!by.TryGetValue(fr[^1], out var d)) by[fr[^1]] = d = new();
+            d[leaf] = d.GetValueOrDefault(leaf) + 1;
+        }
+        string Name(ulong a)
+        {
+            foreach (var m in mods) if (a >= m.Base && a < m.End) return $"{Path.GetFileNameWithoutExtension(m.Path)}+{a - m.Base:X}";
+            return $"{a:X}";
+        }
+        return leaves.Where(by.ContainsKey).Select(l => (l, by[l].OrderByDescending(kv => kv.Value).Take(8)
+            .Select(kv => (Name(kv.Key), Math.Round(kv.Value * msPerSample, 3))).ToList())).ToList();
     }
 
     /// <summary>For each of the given leaf functions, its most common call paths (the six frames above it, nearest first).</summary>
@@ -317,6 +341,9 @@ static class Stress
                 pt.AppendLine($"== {sc.Scene}: client {sc.CpuMsPerFrame:0.00} ms, local server {sc.ServerMsPerFrame:0.00} ms (left out below), waiting {sc.WaitMsPerFrame:0.00} ms per frame ({sc.Frames} frames)");
                 pt.AppendLine("  self:"); foreach (var (fn, ms) in sc.Self) pt.AppendLine($"    {ms,7:0.000}  {fn}");
                 pt.AppendLine("  inclusive:"); foreach (var (fn, ms) in sc.Inclusive) pt.AppendLine($"    {ms,7:0.000}  {fn}");
+                pt.AppendLine("  hottest instructions of the top self functions:");
+                foreach (var (fn, addrs) in sc.HotAddrs)
+                    pt.AppendLine($"    {fn}: " + string.Join(", ", addrs.Select(x => $"{x.Addr} {x.Ms:0.000}")));
                 pt.AppendLine("  callers of the top self functions:");
                 foreach (var (fn, paths) in sc.Callers)
                 {

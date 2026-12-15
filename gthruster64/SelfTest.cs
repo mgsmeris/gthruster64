@@ -282,6 +282,10 @@ static class SelfTest
               && cp[0].Paths[1].Path == "b!Trace < a!Think < root",
             "stress: profile caller paths group a function's samples by the frames above it (repeats folded), most time first",
             cp.Count > 0 ? string.Join(" | ", cp[0].Paths.Select(x => x.Path)) : "none");
+        var ha = Stress.HotAddresses(new[] { (new[] { "r", "e!f" }, 0x180001010UL), (new[] { "r", "e!f" }, 0x180001010UL), (new[] { "r", "e!f" }, 0x180001020UL), (new[] { "r", "x!g" }, 0x5UL) },
+            new[] { "e!f" }, new List<ModInfo> { new ModInfo(0x180000000UL, 0x180100000UL, @"C:\g\engine.dll") }, 0.5);
+        Check(ha.Count == 1 && ha[0].Addrs.Count == 2 && ha[0].Addrs[0].Addr == "engine+1010" && ha[0].Addrs[0].Ms == 1.0 && ha[0].Addrs[1].Addr == "engine+1020",
+            "stress: profile names the hottest instructions of a function as module+offset", ha.Count > 0 ? string.Join(", ", ha[0].Addrs.Select(x => x.Addr)) : "none");
         Check(stock.Problem == null && stock.Phases.Count == 6 && stock.Frames.Count == 6000 && stock.ServerTickMs["lua"] == 15.2,
             "stress: a result in the scenario's JSON parses (scenes, frames, server ticks)", $"{stock.Frames.Count} frames");
         var ph = Stress.PhaseStats(Stress.Parse(StressJson("a", "addon", 10), null));
