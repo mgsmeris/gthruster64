@@ -68,19 +68,32 @@ static LJ_AINLINE void gmod_vmthread_leave(lua_State *VL, lua_State *L)
 /* -- Userdata off the finalizer walk -----------------------------------------
 ** The atomic GC phase walks every userdata (lj_gc_separateudata) to find those
 ** with a __gc metamethod; GMod makes hundreds of thousands of Vector/Angle
-** between cycles, so that walk is the GC's longest pause. A userdata whose
-** metatable has no __gc key at all cannot need a finalizer, so lua_setmetatable
-** moves it to the ordinary object list, where the sweep still frees it. The
-** metatable is watched (GMOD_GC_WATCHMT): if it gets a __gc key later, or a
-** moved userdata gets another metatable with one, the moved userdata whose
-** metatable has a __gc key go back before the next walk. Only the newest
-** userdata is moved (GMod sets the metatable right after creating it), so the
-** move is O(1); any other stays where it is, which is always correct.
+** between cycles, so that walk is the GC's longest pause. Userdata are kept on
+** two lists instead: the walk behind the main thread, for those that may need a
+** finalizer, and g->gmod_udplain for the rest, which only the sweep visits.
+**
+** A userdata starts on the plain list (no metatable, no finalizer). Each
+** lua_setmetatable decides where it belongs, in O(1), since the links are kept
+** both ways (GCudata.gmod_pprev). It goes on the walk if
+**   - the metatable has a __gc key, or
+**   - the metatable is new: fewer than GMOD_MT_SETTLED userdata got it so far.
+**     newproxy(true) makes a metatable per userdata and gives it a __gc next.
+** Otherwise the metatable is watched (GMOD_GC_WATCHMT): should it get a __gc key
+** after all, the plain list is searched once, before the next walk. (Until
+** December 2026 moved userdata went to the list of all objects, and every such
+** search went over the whole heap: 58 ms in game.)
+**
+** Finalizers run in reverse order of creation within a cycle, as Lua defines it.
+** Each userdata has a creation number; when one goes on the walk out of order,
+** the walk's list is sorted before it is used.
 */
-#define GMOD_GC_WATCHMT		0x80	/* GCtab.marked: a moved userdata uses it. */
+#define GMOD_GC_WATCHMT		0x80	/* GCtab.marked: plain userdata use it. */
+#define GMOD_MT_SETTLED		8
 
+LJ_FUNC void gmod_udata_new(global_State *g, GCudata *ud);
 LJ_FUNC void gmod_udata_setmt(lua_State *L, GCudata *ud);
-LJ_FUNC void gmod_udata_recheck(global_State *g);
+LJ_FUNC void gmod_udata_plain(global_State *g, GCudata *ud);
+LJ_FUNC void gmod_udata_beforewalk(global_State *g);
 
 static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 {

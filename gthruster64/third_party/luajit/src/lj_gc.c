@@ -65,6 +65,11 @@ static void gc_mark(global_State *g, GCobj *o)
   if (LJ_UNLIKELY(gct == ~LJ_TUDATA)) {
     GCtab *mt = tabref(gco2ud(o)->metatable);
     gray2black(o);  /* Userdata are never gray. */
+#if LUAJIT_GMOD
+    /* gthruster64: dead, kept alive by one to be finalized. The walk marks these
+    ** as finalized; on the plain list it did not see them. */
+    if (g->gmod_udmark) markfinalized(o);
+#endif
     if (mt) gc_markobj(g, mt);
     gc_markobj(g, tabref(gco2ud(o)->env));
     if (LJ_HASBUFFER && gco2ud(o)->udtype == UDTYPE_BUFFER) {
@@ -146,7 +151,7 @@ size_t lj_gc_separateudata(global_State *g, int all)
   GCRef *p;
   GCobj *o;
 #if LUAJIT_GMOD
-  gmod_udata_recheck(g);  /* gthruster64: moved userdata that need the walk again. */
+  gmod_udata_beforewalk(g);  /* gthruster64: lj_gmod.h. */
 #endif
   p = &mainthread(g)->nextgc;
   while ((o = gcref(*p)) != NULL) {
@@ -159,6 +164,9 @@ size_t lj_gc_separateudata(global_State *g, int all)
       m += sizeudata(gco2ud(o));
       markfinalized(o);
       *p = o->gch.nextgc;
+#if LUAJIT_GMOD
+      if (gcref(*p)) setmref(gco2ud(gcref(*p))->gmod_pprev, p);
+#endif
       if (gcref(g->gc.mmudata)) {  /* Link to end of mmudata list. */
 	GCobj *root = gcref(g->gc.mmudata);
 	setgcrefr(o->gch.nextgc, root->gch.nextgc);
@@ -424,6 +432,10 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
       lj_assertG(isdead(g, o) || ow == LJ_GC_SFIXED,
 		 "sweep of unlive object");
       setgcrefr(*p, o->gch.nextgc);
+#if LUAJIT_GMOD
+      if (o->gch.gct == ~LJ_TUDATA && gcref(*p))
+	setmref(gco2ud(gcref(*p))->gmod_pprev, p);
+#endif
       if (o == gcref(g->gc.root))
 	setgcrefr(g->gc.root, o->gch.nextgc);  /* Adjust list anchor. */
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
@@ -577,8 +589,12 @@ static void gc_finalize(lua_State *L)
   }
 #endif
   /* Add userdata back to the main userdata list and make it white. */
+#if LUAJIT_GMOD
+  gmod_udata_plain(g, gco2ud(o));  /* gthruster64: the walk skips finalized ones. */
+#else
   setgcrefr(o->gch.nextgc, mainthread(g)->nextgc);
   setgcref(mainthread(g)->nextgc, o);
+#endif
   makewhite(g, o);
   /* Resolve the __gc metamethod. */
   mo = lj_meta_fastg(g, tabref(gco2ud(o)->metatable), MM_gc);
@@ -622,6 +638,9 @@ void lj_gc_freeall(global_State *g)
   /* Free everything, except super-fixed objects (the main thread). */
   g->gc.currentwhite = LJ_GC_WHITES | LJ_GC_SFIXED;
   gc_fullsweep(g, &g->gc.root);
+#if LUAJIT_GMOD
+  gc_fullsweep(g, &g->gmod_udplain);
+#endif
   for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
     gc_sweepstr(g, &g->str.tab[i]);
 }
@@ -666,8 +685,14 @@ static void atomic(global_State *g, lua_State *L)
 
   udsize = lj_gc_separateudata(g, 0);  /* Separate userdata to be finalized. */
   GMOD_TLAP(tl, GMOD_GCT_SEPARATE)
+#if LUAJIT_GMOD
+  g->gmod_udmark = 1;
+#endif
   gc_mark_mmudata(g);  /* Mark them. */
   udsize += gc_propagate_gray(g);  /* And propagate the marks. */
+#if LUAJIT_GMOD
+  g->gmod_udmark = 0;
+#endif
   GMOD_TLAP(tl, GMOD_GCT_MMUDATA)
 
   /* All marking done, clear weak tables. */
@@ -680,6 +705,9 @@ static void atomic(global_State *g, lua_State *L)
   g->gc.currentwhite = (uint8_t)otherwhite(g);  /* Flip current white. */
   g->strempty.marked = g->gc.currentwhite;
   setmref(g->gc.sweep, &g->gc.root);
+#if LUAJIT_GMOD
+  g->gmod_swplain = 0;
+#endif
   g->gc.estimate = g->gc.total - (GCSize)udsize;  /* Initial estimate. */
 #if LUAJIT_GMOD
   if (t0) gmod_gctime(L, GMOD_GCT_ATOMIC, gmod_ticks() - t0);
@@ -720,6 +748,13 @@ static size_t gc_onestep(lua_State *L)
     setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
     lj_assertG(old >= g->gc.total, "sweep increased memory");
     g->gc.estimate -= old - g->gc.total;
+#if LUAJIT_GMOD
+    if (gcref(*mref(g->gc.sweep, GCRef)) == NULL && !g->gmod_swplain) {
+      g->gmod_swplain = 1;  /* gthruster64: then the plain userdata. */
+      setmref(g->gc.sweep, &g->gmod_udplain);
+      return GCSWEEPMAX*GCSWEEPCOST;
+    }
+#endif
     if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
       if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
 #if LUAJIT_GMOD
@@ -876,6 +911,9 @@ void lj_gc_fullgc(lua_State *L)
   setvmstate(g, GC);
   if (g->gc.state <= GCSatomic) {  /* Caught somewhere in the middle. */
     setmref(g->gc.sweep, &g->gc.root);  /* Sweep everything (preserving it). */
+#if LUAJIT_GMOD
+    g->gmod_swplain = 0;
+#endif
     setgcrefnull(g->gc.gray);  /* Reset lists from partial propagation. */
     setgcrefnull(g->gc.grayagain);
     setgcrefnull(g->gc.weak);

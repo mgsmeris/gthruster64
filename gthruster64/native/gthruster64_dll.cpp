@@ -292,7 +292,8 @@ static void LogRelinkSummary(lua_State* L)
         NvGc st;
         NewVmGcState(L, &st, false);
         static uint64_t lastMoved, lastBack;
-        Log("relink (in the VM): %llu userdata moved off the finalizer walk (%llu total), %llu moved back after a __gc appeared",
+        if (st.udmoved < lastMoved || st.udback < lastBack) lastMoved = lastBack = 0;   // another Lua state than last time
+        Log("relink (in the VM): %llu userdata kept off the finalizer walk (%llu total), %llu put on it after their metatable got a __gc",
             st.udmoved - lastMoved, st.udmoved, st.udback - lastBack);
         lastMoved = st.udmoved; lastBack = st.udback;
         return;
@@ -2789,7 +2790,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             char why[200];
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
-            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
+            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
             if (OptionIs("jit_coverage", '0')) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
         }
         if (OptionOn("shaderapi_d3d12"))

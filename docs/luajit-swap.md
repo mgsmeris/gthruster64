@@ -166,7 +166,7 @@ Next: in-game test through `gthruster64 launch` (single player first); bytecode;
 ## Step 5 done: the module's Lua-side features inside the new VM (14 Dec 2026)
 The three features that read beta3's structures by offset now live in the VM source, under `LUAJIT_GMOD` and marked `gthruster64:`. The module reads them through `lj_gmodapi.h` (plain C types) and `native/newvm.h`.
 
-**Userdata off the finalizer walk** (the relink, rebuilt):
+**Userdata off the finalizer walk** (the relink, rebuilt; replaced by two userdata lists on 15 Dec 2026, see step 1 of docs/lua-stability-plan.md):
 - **The cost.** The atomic GC phase walks every userdata to find finalizers (`lj_gc_separateudata`). GMod's Vector/Angle make that walk the longest GC pause.
 - **The move.** `lua_setmetatable` now moves a userdata to the ordinary object list when:
   - it is the newest userdata (so the unlink is O(1));

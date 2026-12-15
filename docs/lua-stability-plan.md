@@ -37,6 +37,28 @@ same figures on public servers.
    metatable type, so the atomic step never walks them. Exact: finalizers still run for every
    object that has one.
 
+   **Done (15 Dec 2026), tested offline, not measured in game.** The cause was not new Vector and
+   Angle values: the walk's list held 489 objects in that session. It was the search for userdata
+   whose metatable got a `__gc` later. `newproxy(true)` gives a userdata its type's metatable (the
+   VM moved it off the walk), then one of its own, and the script then sets `__gc` on that. Each
+   time, the next atomic step searched the list moved userdata were on, which is the list of every
+   object in the heap (9 such userdata in the 30 s window with the 58.2 ms walk, 220 MB heap).
+   - Userdata now have two lists of their own: the walk, and a plain list for those that cannot
+     need a finalizer. `lua_setmetatable` puts each one on the right list in O(1).
+   - A metatable counts as settled after 8 userdata. Until then its userdata stay on the walk, so
+     the `newproxy` pattern never needs a search. A settled metatable that gets a `__gc` costs one
+     search of the plain list, not of the heap.
+   - The old move also ran finalizers in the wrong order when two or more userdata went back to
+     the walk in one cycle. Each userdata now has a creation number and the walk is kept newest
+     first, the order Lua defines.
+   - Measured offline (1.5 M tables, 200000 live and 400000 dead userdata, one `newproxy` with a
+     `__gc` per cycle): walk 13 to 15 ms before, 0.001 ms now, 4 to 5 ms with every userdata on it.
+   - 600 random programs and one of 600000 operations finalize the same userdata in the same order
+     as the stock `lua_shared.dll` (before: none of the 300 with the move on did). 400 programs on
+     incremental steps keep the lists intact; 300 of them also pass on a VM built with LuaJIT's
+     assertions (`build-gcassert.cmd`).
+   - Switch: `gc_udata_move` (on).
+
 2. **Pace the collector for GMod.** Make the VM's pause and step size adapt to the allocation
    rate so the work comes in many small steps instead of a few large ones. These are the VM's
    own defaults, chosen at run time from measured allocation, not settings. Guard: total

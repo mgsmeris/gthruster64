@@ -152,8 +152,8 @@ static int Test(HMODULE stock)
     if (!Stock(stock, s)) { printf("  FAIL: stock exports missing\n"); return 1; }
     std::string a = Scenario(s, 100000), b = Scenario(Linked(), 100000, Inspect);
     expect(a == b && a == "2000 10100", "finalizers (dead __gc, then kept ones after __gc was added): stock " + a + ", new " + b);
-    expect(g_seen.udmoved == 98100, "userdata moved off the walk: " + std::to_string(g_seen.udmoved) + " (98100 without a __gc)");
-    expect(g_seen.udback == 10100, "moved back when their metatable gained a __gc: " + std::to_string(g_seen.udback) + " (10100)");
+    expect(g_seen.udmoved == 98093, "userdata kept off the walk: " + std::to_string(g_seen.udmoved) + " (98100 without a __gc, less the metatable's first 7)");
+    expect(g_seen.udback == 9999, "put on the walk when their metatable gained a __gc: " + std::to_string(g_seen.udback) + " (9999 of the 10000 kept; one was on it)");
     uint64_t heapOn = g_seen.total;
     gmod_set_udmove(0);
     std::string c = Scenario(Linked(), 100000, Inspect);

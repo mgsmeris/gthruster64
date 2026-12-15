@@ -324,11 +324,30 @@ typedef struct GCudata {
   GCHeader;
   uint8_t udtype;	/* Userdata type. */
   uint8_t unused2;
+#if LUAJIT_GMOD
+  /* gthruster64: in the structure's own padding (lj_gmod.c): when it was made,
+  ** and the link to what points at it on its list. unused2: on g->gmod_udplain,
+  ** else on the finalizer walk behind the main thread. */
+  uint32_t gmod_seqlo;
+#endif
   GCRef env;		/* Should be at same offset in GCfunc. */
   MSize len;		/* Size of payload. */
+#if LUAJIT_GMOD
+  uint32_t gmod_seqhi;
+#endif
   GCRef metatable;	/* Must be at same offset in GCtab. */
+#if LUAJIT_GMOD
+  MRef gmod_pprev;
+#else
   uint32_t align1;	/* To force 8 byte alignment of the payload. */
+#endif
 } GCudata;
+
+#if LUAJIT_GMOD
+/* The size and offsets of LuaJIT's own structure (GMod keeps payload pointers). */
+LJ_STATIC_ASSERT(sizeof(GCudata) == 48 && offsetof(GCudata, env) == 16 &&
+		 offsetof(GCudata, len) == 24 && offsetof(GCudata, metatable) == 32);
+#endif
 
 /* Userdata types. */
 enum {
@@ -500,6 +519,9 @@ typedef struct GCtab {
   GCHeader;
   uint8_t nomm;		/* Negative cache for fast metamethods. */
   int8_t colo;		/* Array colocation. */
+#if LUAJIT_GMOD
+  uint32_t gmod_uses;	/* gthruster64: userdata given this metatable (lj_gmod.c). */
+#endif
   MRef array;		/* Array part. */
   GCRef gclist;
   GCRef metatable;	/* Must be at same offset in GCudata. */
@@ -663,7 +685,12 @@ typedef struct global_State {
 #if LUAJIT_GMOD
   /* gthruster64: userdata moved off the finalizer walk (lj_gmod.c). */
   uint8_t gmod_udrecheck;	/* A moved userdata may need its finalizer check again. */
-  uint64_t gmod_udmoved, gmod_udback;	/* Moved off the walk, moved back. */
+  uint8_t gmod_udunsorted;	/* The walk's list is not newest first. */
+  uint8_t gmod_udmark;	/* Marking from what is to be finalized (atomic). */
+  uint8_t gmod_swplain;	/* GCSsweep: the cursor is on gmod_udplain. */
+  GCRef gmod_udplain;	/* Userdata that cannot need a finalizer. */
+  uint64_t gmod_udseq;	/* Userdata made so far. */
+  uint64_t gmod_udmoved, gmod_udback;	/* Kept off the walk; put on it by a search. */
   uint32_t gmod_jitflushes;	/* Full trace flushes (lj_trace_flushall). */
 #endif
   PRNGState prng;	/* Global PRNG state. */

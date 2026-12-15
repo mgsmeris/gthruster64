@@ -22,6 +22,7 @@
 #include "lj_buf.h"
 #include "lj_str.h"
 #include "lj_state.h"
+#include "lj_gmod.h"
 #include "lj_strfmt.h"
 #include "lj_ff.h"
 #include "lj_lib.h"
@@ -76,6 +77,9 @@ static IOFileUD *io_file_new(lua_State *L)
   ud->udtype = UDTYPE_IO_FILE;
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcrefr(ud->metatable, curr_func(L)->c.env);
+#if LUAJIT_GMOD
+  gmod_udata_setmt(L, ud);  /* gthruster64: lj_gmod.h. */
+#endif
   iof->fp = NULL;
   iof->type = IOFILE_TYPE_FILE;
   return iof;
@@ -534,6 +538,9 @@ static GCobj *io_std_new(lua_State *L, FILE *fp, const char *name)
   ud->udtype = UDTYPE_IO_FILE;
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcref(ud->metatable, gcV(L->top-3));
+#if LUAJIT_GMOD
+  gmod_udata_setmt(L, ud);  /* gthruster64: lj_gmod.h. */
+#endif
   iof->fp = fp;
   iof->type = IOFILE_TYPE_STDF;
   lua_setfield(L, -2, name);

@@ -36,7 +36,7 @@ typedef struct GmodGcState {
   uint32_t strnum;		/* Interned strings. */
   int state;			/* GCSpause .. GCSfinalize. */
   int pause, stepmul;
-  uint64_t udmoved, udback;	/* Userdata moved off the finalizer walk, and back. */
+  uint64_t udmoved, udback;	/* Userdata kept off the finalizer walk; put on it when their metatable gained a __gc. */
   uint64_t weak, weakslots;	/* Weak tables on the GC's list (after atomic), slots. */
   uint64_t weakbig[3];		/* The three largest, in slots. */
 } GmodGcState;
@@ -96,7 +96,7 @@ enum {
   GMOD_JC_ALL = 7
 };
 LUA_API void gmod_set_jitcov(int mask);
-/* Moving finalizer-free userdata off the walk; on by default. */
+/* Keeping finalizer-free userdata off the walk; on by default. */
 LUA_API void gmod_set_udmove(int on);
 
 /* weak: also walk the weak-table list (complete at the end of atomic). */
@@ -108,6 +108,8 @@ LUA_API void gmod_udata_walk(lua_State *L, void (*fn)(void *ctx, const void *mt)
 /* Does this metatable (as passed to the walk) have a __gc key? */
 LUA_API int gmod_mt_hasgc(lua_State *L, const void *mt);
 LUA_API int gmod_hookflags(lua_State *L);
+/* Tests: are the userdata lists as they should be? 0 = yes, else which rule broke. */
+LUA_API int gmod_udata_check(lua_State *L);
 
 #ifdef __cplusplus
 }
