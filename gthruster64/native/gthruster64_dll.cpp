@@ -1215,6 +1215,7 @@ extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pi
 extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*));
 extern "C" DWORD Sa12PresentThread();
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws);
+extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
@@ -2796,6 +2797,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         {
             // the material system gets the native D3D12 shader API (sa12/); shaderapidx9 if no D3D12 device can be made
             Sa12SetSwitches(!OptionIs("shaderapi_constant_reuse", '0'), !OptionIs("shaderapi_depth_only_draws", '0'));
+            Sa12SetWarmup(!OptionIs("shaderapi_warmup", '0'), nullptr);
             char why[200];
             HMODULE pinned;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
