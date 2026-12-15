@@ -738,6 +738,7 @@ public:
             s_shaders.log = Say;
             s_shaders.Open(g_gameRoot.empty() ? ShaderManager::GameRoot() : g_gameRoot);
         }
+        render.log = Say;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
             Say("shaderapi12: %s", why);
@@ -992,6 +993,7 @@ public:
         eff = s_snapshots.Get(pass);
         ApplyDynamicState(eff);
         st.snap = &eff;
+        ReportSnapshotOnce(eff);
         if (memcmp(&eff, &hashedSnap, sizeof eff))
         {
             // the pipeline key: the state without the refs, which are dynamic (OMSetStencilRef, b2)
@@ -1077,6 +1079,22 @@ public:
     static bool HwFogLinear();
     static bool HwFogAlwaysLinear();
 
+    // Diagnostics: each snapshot's first draw, once (shaders, states, what sampler 0 holds)
+    std::vector<uint8_t> snapReported = std::vector<uint8_t>(0x8000);
+    int snapReports = 0;
+    void ReportSnapshotOnce(const Snapshot& e)
+    {
+        if (pass < 0 || pass >= 0x8000 || snapReported[size_t(pass)] || snapReports >= 400) return;
+        snapReported[size_t(pass)] = 1; snapReports++;
+        Texture* t0 = T().Get(bound[0]);
+        const char* std0 = "";
+        for (int i = 0; i < TEXTURE_MAX_STD_TEXTURES; i++) if (bound[0] && stdTex[i] == bound[0]) { std0 = i == TEXTURE_WHITE ? " (standard white)" : i == TEXTURE_BLACK ? " (standard black)" : " (standard)"; break; }
+        Say("shaderapi12: snapshot %d: vs %s %d, ps %s %d, ff %d, blend %d %d>%d, ztest %d zwrite %d, srgb write %d, fog %d, tex mask %04x; sampler 0: %llu%s %s %dx%d format %d",
+            int(pass), s_snapshots.NameOf(e.vs), e.vsStatic, s_snapshots.NameOf(e.ps), e.psStatic, e.ffUsed && !e.UsesShaders() ? 1 : 0,
+            e.blend, e.src, e.dst, e.zTest, e.zWrite, e.srgbWrite, e.fog, e.texEnabled,
+            (unsigned long long)bound[0], std0, t0 ? t0->name.c_str() : "none", t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? int(t0->format) : -1);
+    }
+
     // ---- fixed-function constants (ff.h): transforms, texture transforms, texture factor
     float ffVs[ff::VsConsts][4] = {}, ffPs[ff::PsConsts][4] = {};
     void FixedFunctionConstants(DrawState& st)
@@ -1109,7 +1127,9 @@ public:
 
     void ApplyDynamicState(Snapshot& e) const
     {
-        if (ovDepth) { e.zTest = 1; e.zWrite = ovDepthOn; }      // as the reference: test on, writes as given
+        // the reference's override holds only until the next snapshot is applied (ApplyDepthTest and
+        // ApplyZWriteEnable set the snapshot's values): it acts on draws of the snapshot it was set under
+        if (ovDepth && pass == ovDepthPass) { e.zTest = 1; e.zWrite = ovDepthOn; }
         if (depthEquals) { e.zFunc = SHADER_DEPTHFUNC_EQUAL; e.zWrite = 0; }
         if (ovAlpha) e.alphaWrite = ovAlphaOn;
         if (alphaToCoverage && e.alphaTest) e.alphaToCoverage = 1;
@@ -1133,7 +1153,8 @@ public:
         }
         else if (!e.stencil) { e.stencilFunc = SHADER_STENCILFUNC_ALWAYS; e.stencilPass = e.stencilFail = e.stencilZFail = SHADER_STENCILOP_KEEP; e.stencilRef = 0; e.stencilMask = e.stencilWriteMask = 0xFF; }
     }
-    void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; }
+    StateSnapshot_t ovDepthPass = -1;
+    void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; ovDepthPass = pass; }
     void OverrideAlphaWriteEnable(bool on, bool w) override { ovAlpha = on; ovAlphaOn = w; }
     void OverrideColorWriteEnable(bool on, bool w) override { ovColor = on; ovColorOn = w; }
     void ForceDepthFuncEquals(bool b) override { depthEquals = b; }
@@ -1800,7 +1821,12 @@ public:
     {
         if (int(s) >= 0 && int(s) < 4 && bound[16 + s] != h) { bound[16 + s] = h; texVersion++; }
     }
-    void BindStandardTexture(Sampler_t s, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->BindStandardTexture(s, id); }
+    // CShaderAPIDx8::BindStandardTexture: the handle the material system registered, else its own binding
+    void BindStandardTexture(Sampler_t s, StandardTextureId_t id) override
+    {
+        if (int(id) >= 0 && int(id) < TEXTURE_MAX_STD_TEXTURES && stdTex[id]) BindTexture(s, stdTex[id]);
+        else if (IShaderUtil* u = Util()) u->BindStandardTexture(s, id);
+    }
     void BindStandardVertexTexture(VertexTextureSampler_t s, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->BindStandardVertexTexture(s, id); }
     void GetStandardTextureDimensions(int* w, int* h, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->GetStandardTextureDimensions(w, h, id); }
 

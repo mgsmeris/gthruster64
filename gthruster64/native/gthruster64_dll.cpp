@@ -2065,6 +2065,77 @@ R"(  |___/)",
     print(dim, "   (gthruster-options.txt switches them)\n\n");
 }
 
+// ---- Video settings labels with the D3D12 renderer ---------------------------------------
+// GameUI builds the two DirectX lines of the advanced video settings from format strings
+// (OptionsSubVideo.cpp GetNameForDXLevel and the installed-version line): "DirectX v9.0+",
+// "DirectX v%.1f" (the hardware level: the shader level GMod picks shaders by) and
+// "DirectX v%d.%d" (the installed runtime). With the D3D12 shader API serving the game they
+// would describe a device that is not there. Each string is found by its exact bytes in
+// GameUI.dll's image, checked to occur once, and rewritten in memory to a text of no greater
+// length; the originals are kept so the change can be taken back. Nothing on disk changes.
+struct LabelPatch { const char* from; const char* to; char* at; char saved[24]; };
+static LabelPatch g_labels[] = {
+    { "DirectX v9.0+", "D3D12 (9.0+)", nullptr, {} },      // hardware level 9.2-9.5
+    { "DirectX v%.1f", "D3D12 (%.1f)", nullptr, {} },      // other hardware levels
+    { "DirectX v%d.%d", "Direct3D 12", nullptr, {} },      // the runtime line (its arguments go unused)
+};
+static char* FindUnique(HMODULE m, const char* text)
+{
+    auto base = reinterpret_cast<unsigned char*>(m);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    size_t n = strlen(text) + 1, size = nt->OptionalHeader.SizeOfImage;
+    char* found = nullptr;
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
+    {
+        if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        unsigned char* p = base + sec->VirtualAddress;
+        size_t len = (std::min)(size_t(sec->Misc.VirtualSize), size - sec->VirtualAddress);
+        for (size_t k = 0; k + n <= len; k++)
+            if (p[k] == text[0] && !memcmp(p + k, text, n) && (k == 0 || p[k - 1] == 0))
+            {
+                if (found) return nullptr;      // twice: not the string we know
+                found = reinterpret_cast<char*>(p + k);
+            }
+    }
+    return found;
+}
+static void PatchVideoLabels()
+{
+    HMODULE ui = nullptr;
+    for (int i = 0; i < 1200 && !(ui = GetModuleHandleW(L"GameUI.dll")); i++) Sleep(100);
+    if (!ui) { Log("video labels: GameUI.dll not loaded"); return; }
+    int done = 0;
+    for (auto& l : g_labels)
+    {
+        char* at = FindUnique(ui, l.from);
+        if (!at) { Log("video labels: \"%s\" not found once in GameUI.dll; left as it is", l.from); continue; }
+        size_t n = strlen(l.from) + 1;
+        DWORD old;
+        if (!VirtualProtect(at, n, PAGE_READWRITE, &old)) continue;
+        memcpy(l.saved, at, n);
+        memset(at, 0, n);
+        memcpy(at, l.to, strlen(l.to));
+        VirtualProtect(at, n, old, &old);
+        l.at = at;
+        done++;
+    }
+    Log("video labels: %d of 3 show Direct3D 12", done);
+}
+// Puts the original strings back. Not run on a module hand-over: the D3D12 renderer stays (the
+// module that armed it is pinned), so its labels stay; switching shaderapi_d3d12 off means no patch.
+[[maybe_unused]] static void RestoreVideoLabels()
+{
+    for (auto& l : g_labels)
+    {
+        if (!l.at) continue;
+        size_t n = strlen(l.from) + 1;
+        DWORD old;
+        if (VirtualProtect(l.at, n, PAGE_READWRITE, &old)) { memcpy(l.at, l.saved, n); VirtualProtect(l.at, n, old, &old); }
+        l.at = nullptr;
+    }
+}
+
 static DWORD WINAPI Main(LPVOID)
 {
     HMODULE lua = nullptr;
@@ -2255,7 +2326,12 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             HMODULE pinned;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
                 Log("shaderapi_d3d12: not armed (could not pin the module)");
-            else if (sa12::Arm([](bool ok, const char* w) { g_sa12On = ok; Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w); }, [](const char* line) { Log("%s", line); }, why, sizeof why))
+            else if (sa12::Arm([](bool ok, const char* w)
+                {
+                    g_sa12On = ok;
+                    Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
+                    if (ok) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
+                }, [](const char* line) { Log("%s", line); }, why, sizeof why))
                 Log("shaderapi_d3d12: %s", why);
             else Log("shaderapi_d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
         }

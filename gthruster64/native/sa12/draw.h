@@ -98,6 +98,20 @@ public:
     uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
     // counters
     uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0;
+    void (*log)(const char*, ...) = nullptr;
+    // a draw that is not made: logged once per reason and shader pair
+    void Skip(const char* why, const SnapshotTable& names, const Snapshot& s, int vsIndex, int psIndex)
+    {
+        skipped++;
+        if (!log) return;
+        static std::mutex m; static std::vector<std::string> seen;
+        std::string key = std::string(why) + names.NameOf(s.vs) + "/" + names.NameOf(s.ps) + std::to_string(s.vsStatic) + "." + std::to_string(s.psStatic);
+        std::lock_guard<std::mutex> g(m);
+        if (seen.size() > 200 || std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+        seen.push_back(key);
+        log("shaderapi12: draw skipped (%s): vs %s static %d dynamic %d, ps %s static %d dynamic %d", why,
+            names.NameOf(s.vs), s.vsStatic, vsIndex, names.NameOf(s.ps), s.psStatic, psIndex);
+    }
     std::string lastError;
 
     const char* Init(Frame& f, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize)
@@ -335,7 +349,7 @@ public:
     {
         const Snapshot& s = *st.snap;
         bool fixedFunction = !s.UsesShaders();
-        if (fixedFunction && !s.ffUsed) { skipped++; return; }
+        if (fixedFunction && !s.ffUsed) { Skip("no shaders and no fixed-function setup", names, s, st.vsIndex, st.psIndex); return; }
         D3D12_VERTEX_BUFFER_VIEW vb[5]{};
         D3D12_INDEX_BUFFER_VIEW ib{};
         if (!mesh->Views(vb[0], ib)) return;
@@ -367,7 +381,7 @@ public:
             v.hasColor = (vm->format & VERTEX_COLOR) || staticLit; v.hasSpecular = (vm->format & VERTEX_SPECULAR) != 0;
             const FfPair& pr = FixedFunction(s, st.snapHash, v, shaders);
             vs = pr.vs.get(); ps = pr.ps.get();
-            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { skipped++; return; }
+            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip("fixed-function shaders not compiled", names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
         }
         else
@@ -375,7 +389,7 @@ public:
             sm3::Options vo{}, po{};
             vo.clipMask = st.clipMask;
             vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
-            if (!vs || vs->code.empty()) { skipped++; return; }
+            if (!vs || vs->code.empty()) { Skip("vertex shader combo missing", names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
             if (L->uintIn || L->sintIn)
             {
@@ -385,7 +399,7 @@ public:
             if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
             po.shadowMask = st.tex ? st.tex->depthMask : 0;
             ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
-            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { skipped++; return; }
+            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip(!ps || ps->code.empty() ? "pixel shader combo missing" : "vertex shader combo missing", names, s, st.vsIndex, st.psIndex); return; }
         }
 
         D3D12_PRIMITIVE_TOPOLOGY topo = Topology(mesh->type);
@@ -401,7 +415,7 @@ public:
                            (uint64_t(tt) << 40) ^ (uint64_t(st.cullCW) << 32) ^ (uint64_t(rtf[0]) << 16) ^ uint64_t(dsf));
         if (nrt > 1) key = Mix(key, uint64_t(rtf[1]) | uint64_t(rtf[2]) << 16 | uint64_t(rtf[3]) << 32 | uint64_t(nrt) << 48);
         ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf);
-        if (!pso) { skipped++; return; }
+        if (!pso) { Skip("pipeline not made", names, s, st.vsIndex, st.psIndex); return; }
 
         // bindings
         auto* l = frame->List();
