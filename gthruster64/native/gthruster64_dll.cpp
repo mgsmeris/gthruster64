@@ -2197,8 +2197,42 @@ static void ReportNewVm(bool ok, const char* why)
     else Log("lua_vm: stock VM kept: %s", why);
 }
 
-BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
+// The game is exiting (ExitProcess runs every module's detach on the exiting thread): the
+// calls that led here, as module+offset, so an early exit (an engine Error, a failed device)
+// names the code that decided it. Read-only; runs once, at process end.
+static const char* PathTail(const char* p)
 {
+    const char* s = strrchr(p, '\\');
+    return s ? s + 1 : p;
+}
+static void LogExitCaller()
+{
+    void* frames[48];
+    USHORT n = CaptureStackBackTrace(0, 48, frames, nullptr);
+    char line[2048];
+    size_t used = 0;
+    int shown = 0;
+    for (USHORT i = 0; i < n && shown < 16; i++)
+    {
+        HMODULE m = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(frames[i]), &m) && m)
+        {
+            GetModuleFileNameA(m, name, MAX_PATH);
+            if (m == g_self || !_stricmp(PathTail(name), "ntdll.dll") || !_stricmp(PathTail(name), "kernel32.dll") || !_stricmp(PathTail(name), "kernelbase.dll")) continue;
+        }
+        int w = snprintf(line + used, sizeof line - used, "%s %s+%llX", shown ? "," : "", PathTail(name),
+                         static_cast<unsigned long long>(static_cast<uint8_t*>(frames[i]) - reinterpret_cast<uint8_t*>(m)));
+        if (w <= 0 || size_t(w) >= sizeof line - used) break;
+        used += size_t(w);
+        shown++;
+    }
+    Log("process exit, called from:%s", shown ? line : " (no game frames)");
+}
+
+BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
+{
+    if (reason == DLL_PROCESS_DETACH && reserved) { LogExitCaller(); return TRUE; }
     if (reason == DLL_PROCESS_ATTACH)
     {
         g_self = h;

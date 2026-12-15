@@ -633,6 +633,16 @@ static int Launch(const std::vector<std::wstring>& argv)
         choice = 1;
     }
     bool enabled = choice == 1 && moduleOk;
+    // with the experimental DirectX 12 renderer, the game's console goes to garrysmod\console.log
+    // (-condebug), so an engine error message on a failed start is kept
+    if (enabled)
+    {
+        bool d3d12 = false;
+        for (auto& o : ReadOptions(Join(g_root, L"gthruster-options.txt"))) d3d12 |= o.key == "shaderapi_d3d12" && o.on;
+        bool has = false;
+        for (auto& a : game.args) has |= _wcsicmp(a.c_str(), L"-condebug") == 0;
+        if (d3d12 && !has) game.args.push_back(L"-condebug");
+    }
     if (enabled && safe) SetEnvironmentVariableW(L"GTHRUSTER64_SAFE_MODE", L"1");
     std::wstring exe = GameExecutable(game, enabled);
     bool loaded = false;

@@ -43,16 +43,23 @@ public:
         {
             auto v = std::make_unique<Vpk>();
             if (v->Open(root + p)) vpks.push_back(std::move(v));
-            else if (log) log("shaderapi12: %ls not read", p);
+            else if (log) log("shaderapi12: %ls%ls not read", root.c_str(), p);
         }
     }
-    // The game folder from the running executable (bin\win64\gmod.exe).
+    // The Garry's Mod folder: the first folder above the executable that holds
+    // garrysmod\gameinfo.txt (gmod_win64.exe sits in it; tools sit in bin\win64).
     static std::wstring GameRoot()
     {
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring d(exe);
-        for (int up = 0; up < 3; up++) d.resize(d.find_last_of(L"\\/"));
-        return d;
+        for (int up = 0; up < 5; up++)
+        {
+            size_t s = d.find_last_of(L"\\/");
+            if (s == std::wstring::npos) break;
+            d.resize(s);
+            if (GetFileAttributesW((d + L"\\garrysmod\\gameinfo.txt").c_str()) != INVALID_FILE_ATTRIBUTES) return d;
+        }
+        return {};
     }
 
     // Bytecode of a dynamic combo, converted with the given options; nullptr when the file or
