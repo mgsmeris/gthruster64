@@ -99,7 +99,12 @@ public:
     // counters
     uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0;
     // render-thread timing (QueryPerformanceCounter ticks), reported every 10 s by Present
-    struct Prof { uint64_t drawMeshTicks = 0, recordTicks = 0, psoTicks = 0, presentTicks = 0, syncTicks = 0, cbBytes = 0; } prof;
+    // cumulative counters; the draw path's stages are timed once per draw call or pass (not per
+    // vertex): commit is DrawMesh's transform/fog commit before the material runs, prep the pass
+    // state (transforms, snapshot, clip planes), tex the targets and texture tables, record the
+    // D3D12 recording (psoTicks inside it). Material code is drawMesh minus commit and passes.
+    struct Prof { uint64_t drawMeshTicks = 0, recordTicks = 0, psoTicks = 0, presentTicks = 0, syncTicks = 0, cbBytes = 0,
+                  commitTicks = 0, passTicks = 0, prepTicks = 0, texTicks = 0, meshCalls = 0, passes = 0; } prof;
     uint64_t shaderWaits = 0;       // draws skipped while a shader compiles in the background (not errors)
     bool shaderPending = false;     // Shader() gave nullptr for a compiling combo: the draw's Skip counts a wait
     void (*log)(const char*, ...) = nullptr;

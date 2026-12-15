@@ -31,6 +31,7 @@ extern "C" void Sa12SetGameRoot(const wchar_t* root);
 extern "C" int Sa12Audit(void (*report)(const char*));
 extern "C" sa12::ShaderManager* Sa12Shaders();
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
+extern "C" void Sa12DrawSplit(uint64_t out[7]);
 
 // A stand-in material: GMod's IMaterialInternal vtable is 101 entries; DrawMesh (slot 72) runs
 // one pass of the snapshot the test made, as a shader's DrawElements would.
@@ -562,6 +563,16 @@ int main(int argc, char** argv)
             char d4[360]; snprintf(d4, sizeof d4, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
             Check(errs == 0, "D3D12 validation layer: no errors", d4);
             Check(draws == 30 * 21 && psos >= 1 && skipped == 0 && !*err, "material passes drawn through the D3D12 pipeline", d3);
+            {
+                // the draw path's stage timers: every draw call and pass counted, the stages nested
+                // inside the draws (commit + passes <= draws; setup + textures + recording <= passes)
+                uint64_t sp[7]{};   // drawMesh, commit, pass, prep, tex, record, passes
+                Sa12DrawSplit(sp);
+                char d5[200]; snprintf(d5, sizeof d5, "%llu passes, draws %llu, commit %llu, pass %llu, setup %llu, textures %llu, recording %llu ticks",
+                    (unsigned long long)sp[6], (unsigned long long)sp[0], (unsigned long long)sp[1], (unsigned long long)sp[2], (unsigned long long)sp[3], (unsigned long long)sp[4], (unsigned long long)sp[5]);
+                Check(sp[6] >= 30 * 21 && sp[1] > 0 && sp[3] > 0 && sp[4] > 0 && sp[5] > 0 && sp[1] + sp[2] <= sp[0] && sp[3] + sp[4] + sp[5] <= sp[2],
+                      "draw stage timers: passes counted, stages nested inside the draw time", d5);
+            }
 
             // 8. textures: render targets, clears, copies, uploads, locks, sampling, readback
             printf("textures\n");

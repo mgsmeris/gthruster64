@@ -538,9 +538,9 @@ static int ShowLauncher(const std::wstring& statusLine)
         u.checks.push_back(Control(L"BUTTON", f.name, BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOption + int(i)));
         u.notes.push_back(Control(L"STATIC", f.what, 0, 0, 0, 10, 10, 0));
     }
-    u.overlayHeader = Control(L"STATIC", L"Overlay", 0, 0, 0, 10, 10, 0, u.bold);
-    u.overlay = Control(L"BUTTON", L"Overlay and benchmarks", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOverlay);
-    u.overlayNote = Control(L"STATIC", L"FPS, frame times and shaders over the game; F10 benchmarks", 0, 0, 0, 10, 10, 0);
+    u.overlayHeader = Control(L"STATIC", L"Profiler", 0, 0, 0, 10, 10, 0, u.bold);
+    u.overlay = Control(L"BUTTON", L"Profiler: overlay and benchmarks", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOverlay);
+    u.overlayNote = Control(L"STATIC", L"Runs with the game: FPS, frame times, draws and shaders over the game; F10 benchmarks", 0, 0, 0, 10, 10, 0);
     u.overlayOn = OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")));
     SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
     ShowStates(u.states);

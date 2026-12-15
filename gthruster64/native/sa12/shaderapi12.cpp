@@ -818,6 +818,8 @@ public:
         Renderer::Prof now10 = render.prof, p = now10;
         p.drawMeshTicks -= lastProf.drawMeshTicks; p.recordTicks -= lastProf.recordTicks; p.psoTicks -= lastProf.psoTicks;
         p.presentTicks -= lastProf.presentTicks; p.syncTicks -= lastProf.syncTicks; p.cbBytes -= lastProf.cbBytes;
+        p.commitTicks -= lastProf.commitTicks; p.passTicks -= lastProf.passTicks; p.prepTicks -= lastProf.prepTicks;
+        p.texTicks -= lastProf.texTicks; p.meshCalls -= lastProf.meshCalls; p.passes -= lastProf.passes;
         lastProf = now10;
         uint64_t f = frames ? frames : 1;
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
@@ -827,6 +829,17 @@ public:
                 (unsigned long long)frames, ms(p.drawMeshTicks), ms(p.recordTicks), ms(p.psoTicks), (unsigned long long)(render.psoMade - lastPsos),
                 ms(p.presentTicks), ms(p.syncTicks), (unsigned long long)((render.draws - lastDraws) / f), (unsigned long long)((render.skipped - lastSkipped) / f),
                 double(p.cbBytes) / 1024.0 / double(f));
+        // the material draw split: material code (the shader DLL and the material system between
+        // our calls) is what is left of the draws after our own stages
+        if (!first)
+        {
+            uint64_t ours = p.commitTicks + p.passTicks;
+            uint64_t material = p.drawMeshTicks > ours ? p.drawMeshTicks - ours : 0;
+            uint64_t passOther = p.passTicks > p.prepTicks + p.texTicks + p.recordTicks ? p.passTicks - p.prepTicks - p.texTicks - p.recordTicks : 0;
+            Say("shaderapi12: material draws split: material code %.2f ms, state commit %.2f ms, pass setup %.2f ms, targets and textures %.2f ms, recording %.2f ms, rest of pass %.2f ms; %llu draw calls, %llu passes per frame",
+                ms(material), ms(p.commitTicks), ms(p.prepTicks), ms(p.texTicks), ms(p.recordTicks), ms(passOther),
+                (unsigned long long)(p.meshCalls / f), (unsigned long long)(p.passes / f));
+        }
         frames = 0; lastDraws = render.draws; lastPsos = render.psoMade; lastSkipped = render.skipped;
     }
     void ApplyModeChange()
@@ -1011,6 +1024,7 @@ public:
         Mesh* vm = d.mesh->vertexOverride ? d.mesh->vertexOverride : d.mesh;
         cur = d;
         if (!resetDone) ResetRenderState(true);      // the reference runs it at device init
+        device->render.prof.meshCalls++;
         // the transforms, fog and camera before the material's own constants (the reference's
         // DrawMesh commits state first); RenderPass commits only what the material changed since
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
@@ -1019,6 +1033,7 @@ public:
             FogParams(fog);
             xf.Commit(consts, fog, fogZ);
         }
+        { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); device->render.prof.commitTicks += uint64_t(t1.QuadPart - t0.QuadPart); }
         // IMaterialInternal::DrawMesh(VertexCompressionType_t): GMod slot 72 (reference 71)
         using Fn = void(__fastcall*)(IMaterial*, VertexCompressionType_t);
         (*reinterpret_cast<Fn* const*>(material))[72](material, CompressionType(vm->format));
@@ -1028,6 +1043,10 @@ public:
     void RenderPass(int, int) override
     {
         if (!cur.mesh) return;
+        Renderer::Prof& pf = device->render.prof;
+        pf.passes++;
+        LARGE_INTEGER p0; QueryPerformanceCounter(&p0);
+        struct PassEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PassEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.passTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } passEnd{ pf, p0 };
         Frame& f = device->frame;
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
         float fog[4];
@@ -1063,9 +1082,12 @@ public:
         else st.viewport = { 0, 0, float(f.width), float(f.height), 0, 1 };
         st.scissor = scissor; st.scissorOn = scissorOn;
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
+        LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
+        pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
         UpdateTargets();
         PrepareTextures(*st.snap);
         st.tex = &texSet; st.rt = &targets;
+        { LARGE_INTEGER p2; QueryPerformanceCounter(&p2); pf.texTicks += uint64_t(p2.QuadPart - p1.QuadPart); }
         if (!(viewportSet && viewport.m_nWidth > 0)) st.viewport = { 0, 0, float(targets.width), float(targets.height), 0, 1 };
         // D9Fixed: half pixel, alpha ref, fog, fog colour
         st.fixed[0] = 1.0f / (std::max)(st.viewport.Width, 1.0f); st.fixed[1] = -1.0f / (std::max)(st.viewport.Height, 1.0f);
@@ -2491,6 +2513,12 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f)
     f.shadersCompiled = uint32_t(compiled - lastCompiled); f.shaderMs = float(compileMs - lastCompileMs);
     f.shadersFromCache = uint32_t(disk - lastDisk); f.pipelinesMade = uint32_t(psos - lastPsos);
     lastDraws = draws; lastSkipped = skipped; lastWaits = waits; lastCompiled = compiled; lastCompileMs = compileMs; lastDisk = disk; lastPsos = psos;
+}
+// The draw path's cumulative stage ticks (tests): drawMesh, commit, pass, prep, tex, record, passes
+extern "C" void Sa12DrawSplit(uint64_t out[7])
+{
+    const sa12::Renderer::Prof& p = sa12::s_dev.render.prof;
+    out[0] = p.drawMeshTicks; out[1] = p.commitTicks; out[2] = p.passTicks; out[3] = p.prepTicks; out[4] = p.texTicks; out[5] = p.recordTicks; out[6] = p.passes;
 }
 // Live shader state for the overlay: compiling now, queued, combos made, pipelines, and a file being compiled.
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize)
