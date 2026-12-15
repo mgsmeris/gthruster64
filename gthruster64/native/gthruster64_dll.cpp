@@ -33,6 +33,8 @@
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "lightcache.h"
+#include "entsgetall.h"
+#include "traceresult.h"
 #include "telemetry.h"
 #include "profiler.h"
 #include "jitstat.h"
@@ -1662,6 +1664,72 @@ static void InstallLightCacheOnce()   // game thread, between frames: no light c
     Log("light cache: static lighting rewritten (lights the entry cannot see are skipped inline, same calls for the rest)");
 }
 
+// ents.GetAll (entsgetall.h): the entity walk with the entity push inline, same table out.
+static unsigned char* g_entsGetAllAt;   // client base while installed
+
+static void InstallEntsGetAllOnce()   // game thread, between frames: no Lua call is running
+{
+    static bool tried;
+    if (tried || OptionIs("ents_getall", '0')) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    HMODULE luaMod = GetModuleHandleW(L"lua_shared.dll");
+    auto lua = reinterpret_cast<unsigned char*>(luaMod);
+    auto rawgeti = luaMod ? reinterpret_cast<entsgetall::RawGetI>(GetProcAddress(luaMod, "lua_rawgeti")) : nullptr;
+    auto rawseti = luaMod ? reinterpret_cast<entsgetall::RawSetI>(GetProcAddress(luaMod, "lua_rawseti")) : nullptr;
+    const char* why = !rawgeti || !rawseti ? "lua_shared.dll exports not found" : entsgetall::CheckSite(cl, lua, reinterpret_cast<void*>(rawgeti));
+    unsigned char* mem = why ? nullptr : AllocNear(cl, 48);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why) entsgetall::Bind(cl, lua, rawgeti, rawseti);
+    if (!why && !entsgetall::HookSite(cl, mem)) why = "could not unprotect ents.GetAll";
+    if (why) { Log("ents.GetAll: not rewritten (%s)", why); return; }
+    g_entsGetAllAt = cl;
+    Log("ents.GetAll: rewritten (entities pushed from their registry reference inline, same table)");
+}
+
+static void RemoveEntsGetAll()
+{
+    if (!g_entsGetAllAt) return;
+    entsgetall::Unhook(g_entsGetAllAt);
+    g_entsGetAllAt = nullptr;
+}
+
+// Trace result tables (traceresult.h): pushed once, fields stored by the same setters' values.
+static unsigned char* g_traceResultAt;   // client base while installed
+
+static void InstallTraceResultOnce()   // game thread, between frames: no Lua call is running
+{
+    static bool tried;
+    if (tried || OptionIs("trace_results", '0')) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    HMODULE luaMod = GetModuleHandleW(L"lua_shared.dll");
+    auto lua = reinterpret_cast<unsigned char*>(luaMod);
+    auto get = [&](const char* n) { return luaMod ? reinterpret_cast<void*>(GetProcAddress(luaMod, n)) : nullptr; };
+    auto gettop = reinterpret_cast<traceresult::GetTop>(get("lua_gettop"));
+    auto rawgeti = reinterpret_cast<traceresult::RawGetI>(get("lua_rawgeti"));
+    auto setfield = reinterpret_cast<traceresult::SetField>(get("lua_setfield"));
+    auto remove = reinterpret_cast<traceresult::Remove>(get("lua_remove"));
+    const char* why = !gettop || !rawgeti || !setfield || !remove ? "lua_shared.dll exports not found" : traceresult::CheckSite(cl, lua);
+    if (!why && reinterpret_cast<unsigned char*>(rawgeti) != lua + entsgetall::RvaRawGetI) why = "lua_rawgeti is not the export ReferencePush calls";
+    unsigned char* mem = why ? nullptr : AllocNear(cl, 48);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why) traceresult::Bind(cl, lua, gettop, rawgeti, setfield, remove);
+    if (!why && !traceresult::HookSite(cl, mem)) why = "could not unprotect the trace result builder";
+    if (why) { Log("trace results: not rewritten (%s)", why); return; }
+    g_traceResultAt = cl;
+    Log("trace results: rewritten (result table pushed once, fields stored directly, same values in the same order)");
+}
+
+static void RemoveTraceResult()
+{
+    if (!g_traceResultAt) return;
+    traceresult::Unhook(g_traceResultAt);
+    g_traceResultAt = nullptr;
+}
+
 static void RemoveLightCache()
 {
     if (!g_lightCacheAt) return;
@@ -1888,6 +1956,8 @@ static void RunTasks(lua_State* main)
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallLightCacheOnce();
+        InstallEntsGetAllOnce();
+        InstallTraceResultOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1900,7 +1970,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1935,6 +2005,8 @@ extern "C" void PcallPre(lua_State* L)
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallLightCacheOnce();
+        InstallEntsGetAllOnce();
+        InstallTraceResultOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -2296,6 +2368,8 @@ R"(  |___/)",
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
+        { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },
+        { g_traceResultAt != nullptr, "trace results", "util.Trace* result tables filled directly" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
