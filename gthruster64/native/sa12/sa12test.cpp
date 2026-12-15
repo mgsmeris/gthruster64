@@ -32,6 +32,9 @@ extern "C" int Sa12Audit(void (*report)(const char*));
 extern "C" sa12::ShaderManager* Sa12Shaders();
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 extern "C" void Sa12DrawSplit(uint64_t out[7]);
+extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws);
+extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused);
+extern "C" uint64_t Sa12ConstantBytes();
 
 // A stand-in material: GMod's IMaterialInternal vtable is 101 entries; DrawMesh (slot 72) runs
 // one pass of the snapshot the test made, as a shader's DrawElements would.
@@ -40,9 +43,17 @@ static StateSnapshot_t g_testSnap = 0;
 static VertexFormat_t g_testFormat = 0;
 static void* __fastcall FakeZero(void*) { return nullptr; }
 static VertexFormat_t __fastcall FakeFormat(void*) { return g_testFormat; }
+static bool g_materialConsts = false;   // the fake material sets constants as a material's dynamic state does
 static void __fastcall FakeDrawMesh(void*, VertexCompressionType_t)
 {
     g_testApi->BeginPass(g_testSnap);
+    if (g_materialConsts)
+    {
+        static const float ps[6][4] = { { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 1, 1, 1 } };
+        static const float vs[2][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 } };
+        g_testApi->SetPixelShaderConstant(0, ps[0], 6);
+        g_testApi->SetVertexShaderConstant(48, vs[0], 2);
+    }
     g_testApi->SetVertexShaderIndex(0);
     g_testApi->SetPixelShaderIndex(0);
     g_testApi->RenderPass(0, 1);
@@ -505,6 +516,8 @@ int main(int argc, char** argv)
 
             // 7. draws: a snapshot with real Source shaders, a fake material, dynamic and static meshes
             printf("draws\n");
+            // from here on every draw's constant buffers are compared with the register file (not in the benchmark)
+            if (!getenv("SA12_BENCH")) Sa12ConstantCheck(true, nullptr, nullptr, nullptr, nullptr);
             auto* shadow = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
             shadow->SetDefaultState();
             shadow->SetVertexShader("vertexlit_and_unlit_generic_vs30", 0);
@@ -997,6 +1010,90 @@ int main(int argc, char** argv)
                     Check(true, "OverrideTextureFilter and SetSamplerBorderAddressing draw");
                 }
 
+                // passes without a pixel shader (WriteZ, DepthWrite, Occlusion, WriteStencil): D3D9 drew
+                // them with its fixed-function pixel stage and colour writes off, so they write depth
+                // only. Skipped before (226 draws a frame in game); now the depth they write limits a
+                // later draw at the same depth with ForceDepthFuncEquals, and no colour is written.
+                {
+                    StateSnapshot_t keep = g_testSnap;
+                    shadow->SetDefaultState();
+                    shadow->EnableColorWrites(false);
+                    shadow->EnableAlphaWrites(false);
+                    shadow->SetVertexShader("writez_vs20", 0);
+                    shadow->VertexShaderVertexFormat(VERTEX_POSITION | VERTEX_FORMAT_COMPRESSED, 1, nullptr, 0);
+                    StateSnapshot_t writez = api->TakeSnapshot();
+                    int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
+                    std::vector<uint8_t> img(size_t(bw) * bh * 4);
+                    auto run = [&](bool on, int& black, uint64_t& skippedNow) {
+                        Sa12SetSwitches(true, on);
+                        uint64_t dr0 = 0, ps0 = 0, sk0 = 0; const char* e0 = "";
+                        Sa12DrawStats(&dr0, &ps0, &sk0, &e0);
+                        api->ClearColor3ub(0, 0, 0);
+                        setup();
+                        g_testSnap = writez;
+                        tri(4);
+                        g_testSnap = keep;
+                        api->ReadPixels(0, 0, bw, bh, img.data(), IMAGE_FORMAT_RGBA8888);
+                        black = 0;
+                        for (size_t i = 0; i < img.size(); i += 4) black += img[i] == 0 && img[i + 1] == 0 && img[i + 2] == 0;
+                        uint64_t dr1 = 0, ps1 = 0, sk1 = 0; const char* e1 = "";
+                        Sa12DrawStats(&dr1, &ps1, &sk1, &e1);
+                        skippedNow = sk1 - sk0;
+                        api->ForceDepthFuncEquals(true);
+                        int n = counted([&] { tri(4); });
+                        api->ForceDepthFuncEquals(false);
+                        return n;
+                    };
+                    int blackOn = 0, blackOff = 0; uint64_t skOn = 0, skOff = 0;
+                    int off = run(false, blackOff, skOff);
+                    int on = run(true, blackOn, skOn);
+                    snprintf(d, sizeof d, "%d pixels at its depth (10000 expected), %d of %d unchanged, %llu skipped; switched off: %d pixels, %llu skipped",
+                             on, blackOn, bw * bh, (unsigned long long)skOn, off, (unsigned long long)skOff);
+                    Check(on == 10000 && blackOn == bw * bh && skOn == 0 && off == 0 && skOff == 1,
+                          "a vertex shader without pixel shader (WriteZ) draws depth only, as D3D9's fixed-function pixel stage with colour writes off", d);
+                    dev->Present();
+                }
+                // constant buffers reused while the registers a shader reads are unchanged: the same
+                // pixels with reuse on and off, and (checked for every draw of the test) the same
+                // values in each draw's buffers as in the register file
+                {
+                    int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
+                    auto scene = [&](bool reuse, std::vector<uint8_t>& out, uint64_t& made, uint64_t& kept) {
+                        Sa12SetSwitches(reuse, true);
+                        uint64_t u0 = 0, r0 = 0, u1 = 0, r1 = 0;
+                        Sa12ConstantCheck(!getenv("SA12_BENCH"), nullptr, nullptr, &u0, &r0);
+                        api->ClearColor3ub(40, 50, 60);
+                        setup();
+                        g_materialConsts = true;
+                        for (int k = 0; k < 6; k++)
+                        {
+                            // a register no shader of the scene reads, one the vertex shader reads, the model
+                            // matrix, and two passes with nothing changed in between
+                            float hi[4] = { float(k), 0, 0, 0 };
+                            api->SetVertexShaderConstant(220, hi, 1);
+                            api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity(); api->Translate(float(k * 110), float((k & 1) * 120), 0);
+                            tri(k & 1 ? 3 : 4);
+                            tri(k & 1 ? 3 : 4);
+                        }
+                        api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity();
+                        g_materialConsts = false;
+                        out.resize(size_t(bw) * bh * 4);
+                        api->ReadPixels(0, 0, bw, bh, out.data(), IMAGE_FORMAT_RGBA8888);
+                        Sa12ConstantCheck(!getenv("SA12_BENCH"), nullptr, nullptr, &u1, &r1);
+                        made = u1 - u0; kept = r1 - r0;
+                        dev->Present();
+                    };
+                    std::vector<uint8_t> a, b;
+                    uint64_t madeOn = 0, keptOn = 0, madeOff = 0, keptOff = 0;
+                    scene(false, a, madeOff, keptOff);
+                    scene(true, b, madeOn, keptOn);
+                    size_t diff = 0, lit = 0;
+                    for (size_t i = 0; i < a.size(); i += 4) { diff += memcmp(&a[i], &b[i], 3) != 0; lit += a[i] != 40 || a[i + 1] != 50 || a[i + 2] != 60; }
+                    snprintf(d, sizeof d, "%zu pixels differ (%zu drawn); buffers made: %llu with reuse (%llu reused), %llu without",
+                             diff, lit, (unsigned long long)madeOn, (unsigned long long)keptOn, (unsigned long long)madeOff);
+                    Check(diff == 0 && lit > 40000 && keptOn > 0 && madeOn < madeOff, "constant buffers reused while unchanged: the same image as uploading every draw", d);
+                }
+
                 // lights and the ambient cube, then a draw
                 LightDesc_t l; memset(&l, 0, sizeof l);
                 l.m_Type = MATERIAL_LIGHT_SPOT; l.m_Color.Init(1, 1, 1); l.m_Theta = 0.5f; l.m_Phi = 1.0f; l.m_Attenuation0 = 1;
@@ -1059,12 +1156,52 @@ int main(int argc, char** argv)
                         dev->Present();
                     }
                     printf("  bench: 10,000 draws in %.2f ms on the calling thread (best of 35 frames)\n", best);
+                    // as in game: a model matrix per draw and the material's constants set again each draw
+                    for (int reuse = 0; reuse < 2; reuse++)
+                    {
+                        Sa12SetSwitches(reuse != 0, true);
+                        g_materialConsts = true;
+                        double bestC = 1e9; uint64_t u0 = 0, r0 = 0, u1 = 0, r1 = 0;
+                        uint64_t sp0[7]{}, sp1[7]{}, b0 = 0, b1 = 0;
+                        for (int frame = 0; frame < 40; frame++)
+                        {
+                            setup();
+                            if (frame == 39) { Sa12ConstantCheck(false, nullptr, nullptr, &u0, &r0); Sa12DrawSplit(sp0); b0 = Sa12ConstantBytes(); }
+                            LARGE_INTEGER a0, a1, fq; QueryPerformanceCounter(&a0);
+                            for (int k = 0; k < 10000; k++)
+                            {
+                                api->BindTexture(Sampler_t(0), (k & 1) ? t1 : t2);
+                                if ((k & 3) == 0) { api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity(); api->Translate(float(k % 300), 0, 0); }
+                                bm->Draw();
+                            }
+                            QueryPerformanceCounter(&a1); QueryPerformanceFrequency(&fq);
+                            if (frame == 39) { Sa12ConstantCheck(false, nullptr, nullptr, &u1, &r1); Sa12DrawSplit(sp1); b1 = Sa12ConstantBytes(); }
+                            double ms = double(a1.QuadPart - a0.QuadPart) * 1000.0 / double(fq.QuadPart);
+                            if (frame >= 5 && ms < bestC) bestC = ms;
+                            dev->Present();
+                        }
+                        g_materialConsts = false;
+                        api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity();
+                        LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+                        printf("  bench: 10,000 draws with a model matrix every 4th draw and material constants, constant reuse %s: %.2f ms (best of 35 frames); "
+                               "%llu buffers made, %llu reused, %.0f KB constants; targets and textures %.2f ms, recording %.2f ms in the last frame\n",
+                               reuse ? "on" : "off", bestC, (unsigned long long)(u1 - u0), (unsigned long long)(r1 - r0), double(b1 - b0) / 1024.0,
+                               double(sp1[4] - sp0[4]) * 1000.0 / double(fq.QuadPart), double(sp1[5] - sp0[5]) * 1000.0 / double(fq.QuadPart));
+                    }
+                    Sa12SetSwitches(true, true);
                     api->DeleteTexture(t1); api->DeleteTexture(t2);
                     dev->DestroyStaticMesh(bm);
                 }
                 int errs2 = Sa12DebugErrors(first, sizeof first);
                 snprintf(d4, sizeof d4, "%d messages%s%s", errs2, errs2 > 0 ? ": " : "", errs2 > 0 ? first : "");
                 Check(errs2 == 0, "D3D12 validation layer: no errors with dynamic state", d4);
+                if (!getenv("SA12_BENCH"))
+                {
+                    uint64_t checked = 0, bad = 0;
+                    Sa12ConstantCheck(false, &checked, &bad, nullptr, nullptr);
+                    snprintf(d, sizeof d, "%llu shader stages checked, %llu differ", (unsigned long long)checked, (unsigned long long)bad);
+                    Check(checked > 500 && bad == 0, "every draw's constant buffers hold the register file's values for the registers its shaders read", d);
+                }
 
                 // viewports are clamped to the current target (CShaderAPIDx8::SetViewports)
                 {

@@ -97,48 +97,56 @@ inline M4 PerspectiveOffCenterRH(float l, float r, float b, float t, float zn, f
 
 // ---------------------------------------------------------------- constants
 
-// Shader constant registers as D3D9 had them; the draw uploads what the shaders read.
+// Shader constant registers as D3D9 had them; the draw uploads what the shaders read. Each
+// stage keeps the range of float registers written with new values since its last commit
+// (lo..hi, empty when lo >= hi) and whether an integer or bool register changed; a write of
+// the values a register already holds changes nothing (the draw path, draw.h, reuses the
+// stage's last constant buffer while the registers its shader reads are unchanged).
 struct Constants
 {
     static constexpr int VsFloat = 256, PsFloat = 224;
     float vs[VsFloat][4] = {}, ps[PsFloat][4] = {};
     int vsInt[16][4] = {}, psInt[16][4] = {};
     uint32_t vsBool = 0, psBool = 0;
-    bool vsDirty = true, psDirty = true;
+    int vsLo = 0, vsHi = VsFloat, psLo = 0, psHi = PsFloat;
+    bool vsIntDirty = true, psIntDirty = true;
 
-    void SetVs(int first, const float* v, int n)
+    static void Mark(int& lo, int& hi, int first, int end)
+    {
+        if (first < lo) lo = first;
+        if (end > hi) hi = end;
+    }
+    void AllDirty() { vsLo = 0; vsHi = VsFloat; psLo = 0; psHi = PsFloat; vsIntDirty = psIntDirty = true; }
+    static void SetFloats(float (*dst)[4], int count, int first, const float* v, int n, int& lo, int& hi)
     {
         if (first < 0 || !v) return;
-        if (first + n > VsFloat) n = VsFloat - first;
+        if (first + n > count) n = count - first;
         if (n <= 0) return;
-        memcpy(vs[first], v, size_t(n) * 16);
-        vsDirty = true;
+        if (!memcmp(dst[first], v, size_t(n) * 16)) return;
+        memcpy(dst[first], v, size_t(n) * 16);
+        Mark(lo, hi, first, first + n);
     }
-    void SetPs(int first, const float* v, int n)
-    {
-        if (first < 0 || !v) return;
-        if (first + n > PsFloat) n = PsFloat - first;
-        if (n <= 0) return;
-        memcpy(ps[first], v, size_t(n) * 16);
-        psDirty = true;
-    }
+    void SetVs(int first, const float* v, int n) { SetFloats(vs, VsFloat, first, v, n, vsLo, vsHi); }
+    void SetPs(int first, const float* v, int n) { SetFloats(ps, PsFloat, first, v, n, psLo, psHi); }
     static void SetInts(int (*dst)[4], int first, const int* v, int n, bool& dirty)
     {
         if (first < 0 || !v) return;
         if (first + n > 16) n = 16 - first;
         if (n <= 0) return;
+        if (!memcmp(dst[first], v, size_t(n) * 16)) return;
         memcpy(dst[first], v, size_t(n) * 16);
         dirty = true;
     }
     static void SetBools(uint32_t& bits, int first, const int* v, int n, bool& dirty)
     {
+        uint32_t was = bits;
         for (int i = 0; i < n && first + i < 16; i++)
         {
             if (first + i < 0) continue;
             uint32_t b = 1u << (first + i);
             bits = v[i] ? bits | b : bits & ~b;
         }
-        dirty = true;
+        if (bits != was) dirty = true;
     }
 };
 
