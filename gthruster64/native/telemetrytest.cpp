@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <cstdio>
 #include "telemetry.h"
+#include "profiler.h"
 
 int main(int argc, char** argv)
 {
@@ -26,6 +27,22 @@ int main(int argc, char** argv)
         check(b && b->header.frameCount == 0, "no frames before the game runs");
         if (b) UnmapViewOfFile(b);
         CloseHandle(h);
+    }
+    {
+        // the profiler's block and wake event, with its sampler waiting (no samples until asked)
+        wchar_t pn[64];
+        profiler::BlockName(pn, 64, GetCurrentProcessId());
+        HANDLE ph = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, pn);
+        auto* pb = ph ? static_cast<const profiler::Block*>(MapViewOfFile(ph, FILE_MAP_READ, 0, 0, sizeof(profiler::Block))) : nullptr;
+        check(pb && pb->header.magic == profiler::Magic && pb->header.version == profiler::Version && pb->header.processId == GetCurrentProcessId(),
+              "the module publishes Local\\GThruster64Profile.<pid> (read-write for the companion)");
+        check(pb && pb->header.active == 0 && pb->header.sampleCount == 0, "the profiler is idle until the companion asks");
+        profiler::WakeName(pn, 64, GetCurrentProcessId());
+        HANDLE pe = OpenEventW(EVENT_MODIFY_STATE, FALSE, pn);
+        check(pe != nullptr, "the profiler's wake event");
+        if (pe) CloseHandle(pe);
+        if (pb) UnmapViewOfFile(pb);
+        if (ph) CloseHandle(ph);
     }
     {
         // feature switches are read from gthruster-options.txt once and answered from memory:

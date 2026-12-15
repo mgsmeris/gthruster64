@@ -31,6 +31,7 @@
 #include "jobpool.h"
 #include "bones.h"
 #include "telemetry.h"
+#include "profiler.h"
 #include "jitstat.h"
 #include "d3d9layer.h"
 #include "d3d9on12.h"
@@ -1192,6 +1193,7 @@ extern "C" void GtTelemetryEvent(uint32_t kind, float ms, int32_t a, int32_t b, 
 extern "C" void Sa12FrameStats(telemetry::Frame& f);                                     // sa12/shaderapi12.cpp
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
 extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*));
+extern "C" DWORD Sa12PresentThread();
 static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
@@ -1211,6 +1213,7 @@ static void* FindVpNode(void* node, const char* name, int depth)
 static void TelemetryFrame(double gameMs)
 {
     if (!g_tm) return;
+    profiler::SetGameThread();   // the thread the F10 profile samples
     static LARGE_INTEGER last{};
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     int64_t seq = g_tm->header.frameCount;
@@ -2465,6 +2468,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         TraceLoggingRegister(g_tl);
         if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
         TelemetryOpen();
+        profiler::Open();            // waits until the companion asks for a profile
         if (OptionOn("lua_vm"))
         {
             char why[200];
@@ -2483,6 +2487,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
                 {
                     g_sa12On = ok;
                     if (ok && g_tm) g_tm->header.renderer = telemetry::RendererD3D12;
+                    if (ok) profiler::SetRenderThreadSource(Sa12PresentThread);
                     if (ok) Sa12SetShaderEvents([](uint32_t kind, float ms, int st, int dyn, const char* file) { GtTelemetryEvent(kind, ms, st, dyn, file); });
                     Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
                     static std::atomic<bool> labels{ false };
