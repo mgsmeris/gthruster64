@@ -29,6 +29,7 @@
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
 extern "C" int Sa12Audit(void (*report)(const char*));
+extern "C" sa12::ShaderManager* Sa12Shaders();
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 
 // A stand-in material: GMod's IMaterialInternal vtable is 101 entries; DrawMesh (slot 72) runs
@@ -267,6 +268,95 @@ int main(int argc, char** argv)
         Check(sm.failed == 0, "conversion", d);
     }
 
+    // 5c. the shader disk cache and background compiles
+    printf("shader cache\n");
+    {
+        std::string root = bin.substr(0, bin.rfind('\\')); root = root.substr(0, root.rfind('\\'));
+        std::wstring wroot(root.begin(), root.end());
+        std::wstring dir = sa12::ShaderManager::ModuleFolder() + L"\\shadercache-test";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        {
+            WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+                while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+        struct { const char* file; bool pixel; } t[] = { { "vertexlit_and_unlit_generic_vs30", false }, { "vertexlit_and_unlit_generic_ps30", true },
+                                                        { "lightmappedgeneric_vs20", false }, { "lightmappedgeneric_ps20b", true }, { "screenspaceeffect_vs20", false } };
+        sm3::Options o{};
+        std::vector<std::vector<uint8_t>> first;
+        std::vector<int> firstConstF;
+        {
+            sa12::ShaderManager a;
+            a.Open(wroot); a.SetCacheDir(dir);
+            for (auto& x : t) { const sa12::Compiled* c = a.Get(x.file, 0, 0, x.pixel, o); first.push_back(c ? c->code : std::vector<uint8_t>{}); firstConstF.push_back(c ? c->info.constF : -1); }
+            char d[120]; snprintf(d, sizeof d, "%llu compiled in %llu ms, %llu from disk", (unsigned long long)a.compiled.load(), (unsigned long long)a.compileMs.load(), (unsigned long long)a.diskHits.load());
+            Check(a.compiled == 5 && a.diskHits == 0, "an empty cache compiles every combo", d);
+        }
+        {
+            sa12::ShaderManager b;
+            b.Open(wroot); b.SetCacheDir(dir);
+            bool same = true;
+            for (size_t i = 0; i < 5; i++)
+            {
+                const sa12::Compiled* c = b.Get(t[i].file, 0, 0, t[i].pixel, o);
+                same = same && c && !c->code.empty() && c->code == first[i] && c->info.constF == firstConstF[i] && c->info.pixel == t[i].pixel;
+            }
+            char d[120]; snprintf(d, sizeof d, "%llu compiled, %llu from disk in %llu us (%.0f us each)", (unsigned long long)b.compiled.load(),
+                                  (unsigned long long)b.diskHits.load(), (unsigned long long)b.diskUs.load(), b.diskHits ? double(b.diskUs) / double(b.diskHits) : 0.0);
+            Check(b.compiled == 0 && b.diskHits == 5 && same, "a second manager loads the same bytecode from the disk cache", d);
+        }
+        {
+            // a file cut short and a file with one byte changed: both ignored and made again
+            sa12::ShaderManager c;
+            c.Open(wroot); c.SetCacheDir(dir);
+            std::wstring f0 = c.CacheFile(t[0].file, 0, 0, t[0].pixel, o), f1 = c.CacheFile(t[1].file, 0, 0, t[1].pixel, o);
+            HANDLE h = CreateFileW(f0.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            LARGE_INTEGER sz{}; GetFileSizeEx(h, &sz);
+            LARGE_INTEGER half; half.QuadPart = sz.QuadPart / 2;
+            SetFilePointerEx(h, half, nullptr, FILE_BEGIN); SetEndOfFile(h); CloseHandle(h);
+            h = CreateFileW(f1.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            GetFileSizeEx(h, &sz);
+            LARGE_INTEGER mid; mid.QuadPart = sz.QuadPart - 40;
+            uint8_t byte = 0; DWORD io = 0;
+            SetFilePointerEx(h, mid, nullptr, FILE_BEGIN); ReadFile(h, &byte, 1, &io, nullptr);
+            byte ^= 0x5A;
+            SetFilePointerEx(h, mid, nullptr, FILE_BEGIN); WriteFile(h, &byte, 1, &io, nullptr); CloseHandle(h);
+            const sa12::Compiled* a0 = c.Get(t[0].file, 0, 0, t[0].pixel, o);
+            const sa12::Compiled* a1 = c.Get(t[1].file, 0, 0, t[1].pixel, o);
+            bool ok = a0 && a0->code == first[0] && a1 && a1->code == first[1];
+            char d[120]; snprintf(d, sizeof d, "%llu compiled, %llu from disk", (unsigned long long)c.compiled.load(), (unsigned long long)c.diskHits.load());
+            Check(ok && c.compiled == 2 && c.diskHits == 0, "a truncated or changed cache file is ignored and recompiled", d);
+            sa12::ShaderManager e;
+            e.Open(wroot); e.SetCacheDir(dir);
+            e.Get(t[0].file, 0, 0, t[0].pixel, o); e.Get(t[1].file, 0, 0, t[1].pixel, o);
+            Check(e.compiled == 0 && e.diskHits == 2, "the recompiled combos are written back");
+        }
+        {
+            // background compiles: Pending() first, the shader once the pool has made it
+            sa12::ShaderManager b;
+            b.Open(wroot); b.async = true;
+            const sa12::Compiled* p = b.Get("lightmappedgeneric_ps20b", 0, 0, true, o);
+            const sa12::Compiled* r = p;
+            ULONGLONG until = GetTickCount64() + 60000;
+            while (r == sa12::ShaderManager::Pending() && GetTickCount64() < until) { Sleep(5); r = b.Get("lightmappedgeneric_ps20b", 0, 0, true, o); }
+            char d[120]; snprintf(d, sizeof d, "%llu answered pending, %llu compiled", (unsigned long long)b.waits.load(), (unsigned long long)b.compiled.load());
+            Check(p == sa12::ShaderManager::Pending() && r && r != p && !r->code.empty() && b.compiled == 1, "a background compile is not ready, then ready", d);
+            Check(!b.Get("no_such_shader_ps20", 0, 0, true, o), "a missing file is not pending");
+            // prefetch: every combo of a static combo made without a draw
+            b.Prefetch("screenspaceeffect_vs20", 0, false, o);
+            until = GetTickCount64() + 120000;
+            while (!b.Idle() && GetTickCount64() < until) Sleep(5);
+            int n = b.DynamicCount("screenspaceeffect_vs20", 0), ready = 0, exist = 0;
+            for (int i = 0; i < n; i++) { int k = b.Ready("screenspaceeffect_vs20", 0, i, false, o); if (k >= 0) exist++; if (k == 1) ready++; }
+            snprintf(d, sizeof d, "%d of %d combos ready, %llu prefetched", ready, exist, (unsigned long long)b.prefetched.load());
+            Check(exist > 0 && ready == exist && b.prefetched == uint64_t(exist), "Prefetch makes a static combo's combos in the background", d);
+        }
+    }
+
     // 5b. every served interface method implemented (compile-time check per method, sa12_audit.inc)
     {
         static std::string list;
@@ -286,12 +376,42 @@ int main(int argc, char** argv)
         std::string groot = bin.substr(0, bin.rfind('\\')); groot = groot.substr(0, groot.rfind('\\'));
         Sa12SetGameRoot(std::wstring(groot.begin(), groot.end()).c_str());
         if (!getenv("SA12_BENCH")) SetEnvironmentVariableA("SA12_DEBUG", "1");   // the benchmark runs without the validation layer
+        SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");    // draws are read back at once: shaders made at first draw
         CreateInterfaceFn f = mgr->SetMode(w, 0, mode);
         Check(f != nullptr, "SetMode made the device and swap chain");
         if (f) Check(f(SHADERAPI_INTERFACE_VERSION, nullptr) == sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr), "SetMode's factory gives the shader API");
         auto* hw = static_cast<IMaterialSystemHardwareConfig*>(sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
         char d[80]; snprintf(d, sizeof d, "dx level %d, max %d", hw->GetDXSupportLevel(), hw->GetMaxDXSupportLevel());
         Check(hw->GetDXSupportLevel() >= 90 && hw->SupportsShaderModel_3_0(), "hardware config after SetAdapter", d);
+        {
+            // a snapshot queues its shaders' combos; they are made without a draw
+            auto* sm = Sa12Shaders();
+            auto* sh = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
+            auto* ap = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+            uint64_t pre0 = sm->prefetched, st0 = sm->prefetchStatics;
+            sh->SetDefaultState();
+            sh->SetVertexShader("lightmappedgeneric_vs20", 0);
+            sh->SetPixelShader("lightmappedgeneric_ps20b", 0);
+            ap->TakeSnapshot();
+            size_t queued = size_t(sm->prefetchStatics - st0);
+            ULONGLONG t0 = GetTickCount64(), until = t0 + 180000;
+            while (!sm->Idle() && GetTickCount64() < until) Sleep(5);
+            ULONGLONG took = GetTickCount64() - t0;
+            sh->SetDefaultState();
+            int ready = 0, exist = 0;
+            sm3::Options vo{}, po{};
+            const char* files[2] = { "lightmappedgeneric_vs20", "lightmappedgeneric_ps20b" };
+            for (int k = 0; k < 2; k++)
+                for (int i = 0, n = sm->DynamicCount(files[k], 0); i < n; i++)
+                {
+                    int r = sm->Ready(files[k], 0, i, k == 1, k ? po : vo);
+                    if (r >= 0) exist++;
+                    if (r == 1) ready++;
+                }
+            char dp[256]; snprintf(dp, sizeof dp, "%zu static combos queued, %d of %d combos ready after %llu ms, %llu compiled by prefetch (the others were already in memory or on disk)",
+                                   queued, ready, exist, (unsigned long long)took, (unsigned long long)(sm->prefetched - pre0));
+            Check(queued == 2 && exist > 0 && ready == exist, "TakeSnapshot queues its shader combos and they are made without a draw", dp);
+        }
         {
             // the game's path: CMaterialSystem::SetMode calls IShaderAPI::SetMode (it was a stub
             // and the game quit at start); DX level 0 means the adapter's own

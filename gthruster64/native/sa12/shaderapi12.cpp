@@ -47,6 +47,7 @@
 #include "pixelwriter.h"
 #include "texture.h"
 #include "queries.h"
+#include "../telemetry.h"
 #include "shaderapi/commandbuffer.h"
 #include "mathlib/lightdesc.h"
 #include "renderparm.h"
@@ -736,6 +737,10 @@ public:
         if (!s_shaders.Opened())
         {
             s_shaders.log = Say;
+            s_shaders.SetCacheDir(ShaderManager::ModuleFolder() + L"\\shadercache");
+            // combos compile in the background; SA12_SYNC_SHADERS=1 (offline tests): at first draw
+            char sync[4] = {};
+            s_shaders.async = !(GetEnvironmentVariableA("SA12_SYNC_SHADERS", sync, sizeof sync) && sync[0] == '1');
             s_shaders.Open(g_gameRoot.empty() ? ShaderManager::GameRoot() : g_gameRoot);
         }
         render.log = Say;
@@ -777,16 +782,18 @@ public:
         ReportFrameCost();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
-            static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0;
+            static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0, lastDisk = 0, lastPre = 0, lastWaits = 0;
             ULONGLONG now = GetTickCount64();
             if (now >= next)
             {
                 next = now + 10000;
-                if (s_shaders.compiled != lastN)
-                    Say("shaderapi12: shaders made in the last 10 s: %llu in %llu ms (%llu in total, %llu failed)",
-                        (unsigned long long)(s_shaders.compiled - lastN), (unsigned long long)(s_shaders.compileMs - lastMs),
-                        (unsigned long long)s_shaders.compiled, (unsigned long long)s_shaders.failed);
-                lastN = s_shaders.compiled; lastMs = s_shaders.compileMs;
+                uint64_t n = s_shaders.compiled, ms = s_shaders.compileMs, disk = s_shaders.diskHits, pre = s_shaders.prefetched, waits = render.shaderWaits;
+                if (n != lastN || disk != lastDisk || waits != lastWaits)
+                    Say("shaderapi12: shaders in the last 10 s: %llu compiled in %llu ms (%llu of them prefetched), %llu from the disk cache, %llu draws skipped waiting (%llu compiled in total, %llu failed, %zu queued)",
+                        (unsigned long long)(n - lastN), (unsigned long long)(ms - lastMs), (unsigned long long)(pre - lastPre),
+                        (unsigned long long)(disk - lastDisk), (unsigned long long)(waits - lastWaits),
+                        (unsigned long long)n, (unsigned long long)s_shaders.failed.load(), s_shaders.QueueLength());
+                lastN = n; lastMs = ms; lastDisk = disk; lastPre = pre; lastWaits = waits;
             }
         }
         HRESULT hr = frame.Present();
@@ -806,8 +813,12 @@ public:
         if (now < next) return;
         bool first = next == 0;
         next = now + 10000;
-        Renderer::Prof p = render.prof;
-        render.prof = {};
+        // the counters are cumulative (telemetry reads them too): the window is the difference
+        static Renderer::Prof lastProf{};
+        Renderer::Prof now10 = render.prof, p = now10;
+        p.drawMeshTicks -= lastProf.drawMeshTicks; p.recordTicks -= lastProf.recordTicks; p.psoTicks -= lastProf.psoTicks;
+        p.presentTicks -= lastProf.presentTicks; p.syncTicks -= lastProf.syncTicks; p.cbBytes -= lastProf.cbBytes;
+        lastProf = now10;
         uint64_t f = frames ? frames : 1;
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         auto ms = [&](uint64_t t) { return double(t) * 1000.0 / double(fq.QuadPart) / double(f); };
@@ -2315,6 +2326,10 @@ public:
         if (t.alphaToCoverage && (t.blend || !t.alphaTest)) t.alphaToCoverage = 0;
         int id = s_snapshots.Take(t);
         if (id < 0) Say("shaderapi12: snapshot table full");
+        // the snapshot's shader combos compile in the background (materials are precached at map load)
+        if (id >= 0 && t.UsesShaders())
+            s_shaders.PrefetchSnapshot(s_snapshots.NameOf(t.vs), t.vsStatic, s_snapshots.NameOf(t.ps), t.psStatic,
+                                       t.alphaTest && t.alphaFunc != SHADER_ALPHAFUNC_ALWAYS ? uint32_t(t.alphaFunc) + 1 : 0);
         return StateSnapshot_t(id < 0 ? 0 : id);
     }
     void ClearSnapshots() override { s_snapshots.Clear(); }
@@ -2452,6 +2467,47 @@ extern "C" void* Sa12CreateInterfaceImpl(const char* name, int* rc)
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc) { return Sa12CreateInterfaceImpl(name, rc); }
 
+// ---- telemetry (telemetry.h): the module reads these at the end of each game frame
+// The renderer's work since the last call: render-thread times, draws, shader and pipeline work.
+extern "C" void Sa12FrameStats(telemetry::Frame& f)
+{
+    using namespace sa12;
+    static Renderer::Prof last{};
+    static uint64_t lastDraws = 0, lastSkipped = 0, lastWaits = 0, lastCompiled = 0, lastCompileMs = 0, lastDisk = 0, lastPsos = 0;
+    Renderer& r = s_dev.render;
+    Renderer::Prof p = r.prof;
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    auto ms = [&](uint64_t now, uint64_t before) { return float(double(now - before) * 1000.0 / double(fq.QuadPart)); };
+    f.drawMs = ms(p.drawMeshTicks, last.drawMeshTicks);
+    f.recordMs = ms(p.recordTicks, last.recordTicks);
+    f.presentMs = ms(p.presentTicks, last.presentTicks);
+    f.gpuWaitMs = ms(p.syncTicks, last.syncTicks);
+    f.pipelineMs = ms(p.psoTicks, last.psoTicks);
+    f.constantKB = uint32_t((p.cbBytes - last.cbBytes) / 1024);
+    last = p;
+    uint64_t draws = r.draws, skipped = r.skipped, waits = r.shaderWaits, compiled = s_shaders.compiled, compileMs = s_shaders.compileMs,
+             disk = s_shaders.diskHits, psos = r.psoMade;
+    f.draws = uint32_t(draws - lastDraws); f.skipped = uint32_t(skipped - lastSkipped); f.waitingShaders = uint32_t(waits - lastWaits);
+    f.shadersCompiled = uint32_t(compiled - lastCompiled); f.shaderMs = float(compileMs - lastCompileMs);
+    f.shadersFromCache = uint32_t(disk - lastDisk); f.pipelinesMade = uint32_t(psos - lastPsos);
+    lastDraws = draws; lastSkipped = skipped; lastWaits = waits; lastCompiled = compiled; lastCompileMs = compileMs; lastDisk = disk; lastPsos = psos;
+}
+// Live shader state for the overlay: compiling now, queued, combos made, pipelines, and a file being compiled.
+extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize)
+{
+    using namespace sa12;
+    *compiling = s_shaders.compilingCount;
+    *queued = int(s_shaders.QueueLength());
+    *shaders = int(s_shaders.compiled + s_shaders.diskHits);
+    *pipelines = int(s_dev.render.psoMade);
+    char copy[96];
+    memcpy(copy, s_shaders.compilingNow, sizeof copy);
+    copy[sizeof copy - 1] = 0;
+    strncpy_s(now, nowSize, *compiling > 0 ? copy : "", _TRUNCATE);
+}
+// Each shader compiled, loaded from the disk cache or prefetched, to the module's telemetry.
+extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*)) { sa12::s_shaders.event = sink; }
+
 extern "C" bool Sa12Probe(char* why, size_t n)
 {
     using namespace sa12;
@@ -2503,6 +2559,7 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
 
 // Draw counters, for the log and the tests.
+extern "C" sa12::ShaderManager* Sa12Shaders() { return &sa12::s_shaders; }   // the self-test's view
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError)
 {
     auto& r = sa12::s_dev.render;

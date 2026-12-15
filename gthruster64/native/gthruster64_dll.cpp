@@ -1189,6 +1189,10 @@ extern "C" void GtTelemetryEvent(uint32_t kind, float ms, int32_t a, int32_t b, 
 }
 // Renderer figures for the frame being finished, filled by the D3D12 shader API (sa12) when it
 // serves the game; zero otherwise.
+extern "C" void Sa12FrameStats(telemetry::Frame& f);                                     // sa12/shaderapi12.cpp
+extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
+extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*));
+static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
 extern "C" void GtTelemetrySetRenderStats(RenderStatsFn f) { g_renderStats = f; }
@@ -1221,6 +1225,17 @@ static void TelemetryFrame(double gameMs)
     if (!g_vpEndframe && searches < 600 && (++searches % 60) == 1) g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
     if (g_vpEndframe) r.renderWaitMs = float(g_vp.prev(g_vpEndframe));
     if (RenderStatsFn rs = g_renderStats.load()) rs(r);
+    if (g_sa12On)
+    {
+        // the D3D12 shader API's figures for this frame and its live shader state
+        Sa12FrameStats(r);
+        int compiling = 0, queued = 0, shaders = 0, pipelines = 0;
+        char now[96];
+        Sa12LiveState(&compiling, &queued, &shaders, &pipelines, now, sizeof now);
+        g_tm->header.shadersCompiling = compiling; g_tm->header.shadersQueued = queued;
+        g_tm->header.shadersTotal = shaders; g_tm->header.pipelinesTotal = pipelines;
+        memcpy(const_cast<char*>(g_tm->header.compilingNow), now, sizeof now);
+    }
     last = now;
     r.seq = -1;
     f = r;
@@ -1490,7 +1505,7 @@ static void LogQms()   // game thread
 // Render thread (qms.h): the GMod switch in EndFrame no longer holds the queued mode at 0.
 static unsigned char* g_qmsSite;   // materialsystem base while the select is rewritten
 static bool g_poolGrown;           // the job pool has its workers (grown, or enough already)
-static std::atomic<bool> g_sa12On; // the native D3D12 shader API serves the game
+// g_sa12On (the native D3D12 shader API serves the game) is declared with the telemetry above
 
 static void InstallRenderThreadOnce()   // game thread, between frames
 {
@@ -2446,6 +2461,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
                 {
                     g_sa12On = ok;
                     if (ok && g_tm) g_tm->header.renderer = telemetry::RendererD3D12;
+                    if (ok) Sa12SetShaderEvents([](uint32_t kind, float ms, int st, int dyn, const char* file) { GtTelemetryEvent(kind, ms, st, dyn, file); });
                     Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
                     static std::atomic<bool> labels{ false };
                     if (ok && !labels.exchange(true)) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
