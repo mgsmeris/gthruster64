@@ -92,17 +92,26 @@ static bool g_profiling;
 static lua_State* g_profL;
 static std::atomic<long long> g_samples{0};
 
+// One line per call, appended atomically: the file is opened with append-only access, which
+// Windows serves at the end of file in one step, so lines from several threads or processes
+// (the game, the tests' child processes) never overwrite each other.
 static void Log(const char* fmt, ...)
 {
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster64-dll.log", g_dir);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
+    char line[2048];
     SYSTEMTIME t; GetLocalTime(&t);
-    fprintf(f, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fputc('\n', f);
-    fclose(f);
+    int n = snprintf(line, sizeof line, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap; va_start(ap, fmt);
+    int m = vsnprintf(line + n, sizeof line - size_t(n) - 1, fmt, ap);
+    va_end(ap);
+    size_t len = size_t(n) + (m < 0 ? 0 : (std::min)(size_t(m), sizeof line - size_t(n) - 2));
+    line[len++] = '\n';
+    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD put = 0;
+    WriteFile(f, line, DWORD(len), &put, nullptr);
+    CloseHandle(f);
 }
 
 template <class T> static bool Get(HMODULE m, const char* name, T& out)
