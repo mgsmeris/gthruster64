@@ -36,7 +36,13 @@ typedef struct GmodGcState {
   uint32_t strnum;		/* Interned strings. */
   int state;			/* GCSpause .. GCSfinalize. */
   int pause, stepmul;
-  uint64_t udmoved, udback;	/* Userdata moved off the finalizer walk, and back. */
+  uint64_t udmoved, udback;	/* Userdata kept off the finalizer walk; put on it when their metatable gained a __gc. */
+  uint32_t cycles;		/* Collection cycles finished. */
+  uint64_t work;		/* Cost units of marking and sweeping so far. */
+  uint64_t offwork;		/* Part of work done by gmod_gcoff_step. */
+  uint32_t held;		/* Paced steps put off to a later frame. */
+  uint32_t rate;		/* Cost units per allocated byte times 256, 0 = not paced. */
+  uint64_t plan;		/* Bytes to allocate during this cycle. */
   uint64_t weak, weakslots;	/* Weak tables on the GC's list (after atomic), slots. */
   uint64_t weakbig[3];		/* The three largest, in slots. */
 } GmodGcState;
@@ -96,8 +102,29 @@ enum {
   GMOD_JC_ALL = 7
 };
 LUA_API void gmod_set_jitcov(int mask);
-/* Moving finalizer-free userdata off the walk; on by default. */
+/* Keeping finalizer-free userdata off the walk; on by default. */
 LUA_API void gmod_set_udmove(int on);
+
+/* Collector pacing (lj_gmod.h); off by default. ticksperms: TSC ticks per
+** millisecond, for the time bounds (0 = none). Before any Lua state runs. */
+LUA_API void gmod_set_gcpace(int on, double ticksperms);
+/* A new frame begins: the collector's time budget starts again. Game thread. */
+LUA_API void gmod_gcframe(void);
+
+/* Marking and sweeping from a worker thread, with the pacing on (gcworker.h).
+** The caller keeps the game thread out of the state while the worker has it:
+**   gmod_gcoff_state     game thread: the state to work on; lua_close clears it.
+**   gmod_gcoff_getstate  game thread.
+**   gmod_gcoff_ready     game thread: 1 if it is outside all Lua calls, hooks,
+**                        finalizers and traces, and there is work.
+**   gmod_gcoff_step      worker: one small step (4096 cost units plus an object);
+**                        0 = nothing left for it. It never starts a cycle, runs
+**                        the atomic phase, ends a sweep or calls a finalizer,
+**                        and allocates nothing. */
+LUA_API void gmod_gcoff_state(lua_State *L);
+LUA_API lua_State *gmod_gcoff_getstate(void);
+LUA_API int gmod_gcoff_ready(lua_State *L);
+LUA_API int gmod_gcoff_step(lua_State *L);
 
 /* weak: also walk the weak-table list (complete at the end of atomic). */
 LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak);
@@ -108,6 +135,8 @@ LUA_API void gmod_udata_walk(lua_State *L, void (*fn)(void *ctx, const void *mt)
 /* Does this metatable (as passed to the walk) have a __gc key? */
 LUA_API int gmod_mt_hasgc(lua_State *L, const void *mt);
 LUA_API int gmod_hookflags(lua_State *L);
+/* Tests: are the userdata lists as they should be? 0 = yes, else which rule broke. */
+LUA_API int gmod_udata_check(lua_State *L);
 
 #ifdef __cplusplus
 }

@@ -14,6 +14,9 @@ struct NvGc
     uint64_t udmoved, udback;       // userdata moved off the finalizer walk, and back
     uint64_t weak, weakslots;       // weak tables on the GC's list (valid after atomic)
     uint64_t weakbig[3];
+    uint32_t cycles, held;          // collections finished; paced steps put off to a later frame
+    uint64_t work, offwork;         // collector work so far in cost units; of it, done by the worker
+    uint32_t rate;                  // pacing: work units per allocated byte times 256 (stock 512), 0 = not paced
 };
 
 struct NvJit
@@ -48,6 +51,14 @@ enum { NvAtomic, NvRemark, NvRoots, NvGrayAgain, NvSeparate, NvMmudata, NvClearW
 extern "C" void NewVmGcTimer(void (*fn)(lua_State* L, int phase, uint64_t ticks));
 extern "C" void NewVmJitAbort(void (*fn)(const NvAbort* a));
 extern "C" void NewVmUdMove(bool on);
+extern "C" void NewVmGcPace(bool on, double ticksPerMs);   // gc_pacing (lj_gmod.h)
+extern "C" void NewVmGcFrame();                // once per frame, with gc_pacing
+// gc_worker (gcworker.h, lj_gmodapi.h). NewVmGcOffStep is the one function here that runs on
+// another thread, while the game thread sleeps and has handed the state over.
+extern "C" void NewVmGcOffSet(lua_State* L);
+extern "C" lua_State* NewVmGcOffGet();
+extern "C" int NewVmGcOffReady(lua_State* L);
+extern "C" int NewVmGcOffStep(lua_State* L);
 extern "C" void NewVmJitCov(bool on);          // jit_coverage (lj_gmod.h, gmod_jitcov); before any Lua state
 extern "C" void NewVmJitEvents(bool on);       // count recorder events for NewVmJitCounts
 extern "C" void NewVmJitCounts(NvJitCounts* c);   // and reset them

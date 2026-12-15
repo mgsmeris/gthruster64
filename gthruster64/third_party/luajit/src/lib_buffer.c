@@ -19,6 +19,7 @@
 #include "lj_str.h"
 #include "lj_tab.h"
 #include "lj_udata.h"
+#include "lj_gmod.h"
 #include "lj_meta.h"
 #if LJ_HASFFI
 #include "lj_ctype.h"
@@ -318,6 +319,9 @@ LJLIB_CF(buffer_new)
   ud->udtype = UDTYPE_BUFFER;
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcref(ud->metatable, obj2gco(env));
+#if LUAJIT_GMOD
+  gmod_udata_setmt(L, ud);  /* gthruster64: lj_gmod.h. */
+#endif
   setudataV(L, L->top++, ud);
   sbx = (SBufExt *)uddata(ud);
   lj_bufx_init(L, sbx);

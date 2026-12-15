@@ -16,6 +16,7 @@
 
 #include "lj_obj.h"
 #include "lj_tab.h"
+#include "luaconf.h"
 #include "lj_gmodapi.h"
 
 #if LUAJIT_GMOD
@@ -68,24 +69,80 @@ static LJ_AINLINE void gmod_vmthread_leave(lua_State *VL, lua_State *L)
 /* -- Userdata off the finalizer walk -----------------------------------------
 ** The atomic GC phase walks every userdata (lj_gc_separateudata) to find those
 ** with a __gc metamethod; GMod makes hundreds of thousands of Vector/Angle
-** between cycles, so that walk is the GC's longest pause. A userdata whose
-** metatable has no __gc key at all cannot need a finalizer, so lua_setmetatable
-** moves it to the ordinary object list, where the sweep still frees it. The
-** metatable is watched (GMOD_GC_WATCHMT): if it gets a __gc key later, or a
-** moved userdata gets another metatable with one, the moved userdata whose
-** metatable has a __gc key go back before the next walk. Only the newest
-** userdata is moved (GMod sets the metatable right after creating it), so the
-** move is O(1); any other stays where it is, which is always correct.
+** between cycles, so that walk is the GC's longest pause. Userdata are kept on
+** two lists instead: the walk behind the main thread, for those that may need a
+** finalizer, and g->gmod_udplain for the rest, which only the sweep visits.
+**
+** A userdata starts on the plain list (no metatable, no finalizer). Each
+** lua_setmetatable decides where it belongs, in O(1), since the links are kept
+** both ways (GCudata.gmod_pprev). It goes on the walk if
+**   - the metatable has a __gc key, or
+**   - the metatable is new: fewer than GMOD_MT_SETTLED userdata got it so far.
+**     newproxy(true) makes a metatable per userdata and gives it a __gc next.
+** Otherwise the metatable is watched (GMOD_GC_WATCHMT): should it get a __gc key
+** after all, the plain list is searched once, before the next walk. (Until
+** December 2026 moved userdata went to the list of all objects, and every such
+** search went over the whole heap: 58 ms in game.)
+**
+** Finalizers run in reverse order of creation within a cycle, as Lua defines it.
+** Each userdata has a creation number; when one goes on the walk out of order,
+** the walk's list is sorted before it is used.
 */
-#define GMOD_GC_WATCHMT		0x80	/* GCtab.marked: a moved userdata uses it. */
+#define GMOD_GC_WATCHMT		0x80	/* GCtab.marked: plain userdata use it. */
+#define GMOD_MT_SETTLED		8
 
+LJ_FUNC void gmod_udata_new(global_State *g, GCudata *ud);
 LJ_FUNC void gmod_udata_setmt(lua_State *L, GCudata *ud);
-LJ_FUNC void gmod_udata_recheck(global_State *g);
+LJ_FUNC void gmod_udata_plain(global_State *g, GCudata *ud);
+LJ_FUNC void gmod_udata_beforewalk(global_State *g);
 
 static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 {
   return mt && lj_tab_getstr(mt, mmname_str(g, MM_gc)) != NULL;
 }
+
+/* -- Collector pacing --------------------------------------------------------
+** LuaJIT waits until the heap has doubled, then does 2 cost units of work per
+** allocated byte until the cycle is over: many frames without any collector work,
+** then a stretch of frames with all of it. With pacing on and the pause and step
+** multiplier at their defaults (200, 200):
+**   - A cycle starts when the stock rule starts it, so there are as many cycles.
+**   - Marking goes at the stock rate. What a program changes while marking goes
+**     on is marked again in the atomic phase, which cannot be split, so a longer
+**     mark phase would make that one longer.
+**   - The sweep is spread over half of what can be allocated until the next cycle:
+**     rate = sweep work of the last cycle / (live heap/2), at most stock. (Over
+**     3/4 the freed memory came back too late for a program that fills and drops
+**     its heap in turns: 12% more collector time, against 6%.)
+**   - A step takes 1/4 ms at most (plus one object), and a frame has a budget:
+**     0.3 ms, or twice the collector's usual need if that is more. What is due
+**     beyond it waits for the next frames. The budget grows when the work is
+**     behind its plan and ends when the phase has used twice the bytes planned.
+**     Frames over 16 ms, and code that runs without frames, are not held back.
+**     That bounds the heap: over the stock peak by at most the bytes planned for
+**     the phase that is late (marking: half the marked bytes; sweep: half the live heap).
+** A state whose pause or step multiplier was changed (collectgarbage) is run by
+** the stock rule, and collectgarbage("step") does exactly the stock steps.
+*/
+#define GMOD_PACE_INTERVAL	4096u	/* Bytes between two steps. */
+#define GMOD_PACE_MINPLAN	65536u
+#define GMOD_PACE_STOCK		(LUAI_GCMUL*256/100)	/* The stock rate. */
+
+extern int gmod_gcpace;
+extern lua_State *gmod_gcoff_L;
+extern int gmod_gcoff_busy;	/* lj_gc.c */
+#define gmod_pace_on(g) \
+  (gmod_gcpace && (g)->gmod_gccycles && (g)->gc.pause == LUAI_GCPAUSE && \
+   (g)->gc.stepmul == LUAI_GCMUL)
+/* Phase changes, in either mode, so there is always a last cycle to go by. */
+LJ_FUNC void gmod_pace_atomic(global_State *g);	/* Marking done. */
+LJ_FUNC void gmod_pace_cycle(global_State *g);	/* Sweep and finalizers done. */
+LJ_FUNC void gmod_pace_restart(global_State *g);
+LJ_FUNC int gmod_pace_begin(global_State *g);	/* 0 = put off. */
+LJ_FUNC int gmod_pace_timeup(global_State *g);
+LJ_FUNC void gmod_pace_end(global_State *g, int cycleend);
+LJ_FUNC int gmod_pace_due(global_State *g);	/* Would a step do work now? */
+LJ_FUNC int gmod_gc_stepapi(lua_State *L);	/* lj_gc.c */
 
 /* -- JIT monitor ----------------------------------------------------------
 ** When set, called on the game thread each time a trace aborts at a bytecode

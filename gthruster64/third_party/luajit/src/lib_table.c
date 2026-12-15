@@ -85,6 +85,11 @@ LJLIB_CF(table_insert)		LJLIB_REC(.)
     if (nargs != 3*sizeof(TValue))
       lj_err_caller(L, LJ_ERR_TABINS);
     /* NOBARRIER: This just moves existing elements around. */
+#if LUAJIT_GMOD
+    /* gthruster64: except in a table being marked in parts (lj_gc.c). */
+    if (LJ_UNLIKELY(gcref(G(L)->gmod_bigtab) == obj2gco(t)))
+      lj_gc_anybarriert(L, t);
+#endif
     for (n = lj_lib_checkint(L, 2); i > n; i--) {
       /* The set may invalidate the get pointer, so need to do it first! */
       TValue *dst = lj_tab_setint(L, t, i);

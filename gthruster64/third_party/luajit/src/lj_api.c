@@ -1264,6 +1264,9 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     break;
   case LUA_GCRESTART:
     g->gc.threshold = data == -1 ? (g->gc.total/100)*g->gc.pause : g->gc.total;
+#if LUAJIT_GMOD
+    gmod_pace_restart(g);  /* gthruster64: lj_gmod.h. */
+#endif
     break;
   case LUA_GCCOLLECT:
     lj_gc_fullgc(L);
@@ -1278,19 +1281,32 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     GCSize a = (GCSize)data << 10;
     g->gc.threshold = (a <= g->gc.total) ? (g->gc.total - a) : 0;
     while (g->gc.total >= g->gc.threshold)
+#if LUAJIT_GMOD
+      if (gmod_gc_stepapi(L) > 0) {  /* gthruster64: the stock steps. */
+#else
       if (lj_gc_step(L) > 0) {
+#endif
 	res = 1;
 	break;
       }
+#if LUAJIT_GMOD
+    g->gmod_gclast = g->gc.total;
+#endif
     break;
   }
   case LUA_GCSETPAUSE:
     res = (int)(g->gc.pause);
     g->gc.pause = (MSize)data;
+#if LUAJIT_GMOD
+    gmod_pace_restart(g);
+#endif
     break;
   case LUA_GCSETSTEPMUL:
     res = (int)(g->gc.stepmul);
     g->gc.stepmul = (MSize)data;
+#if LUAJIT_GMOD
+    gmod_pace_restart(g);
+#endif
     break;
   case LUA_GCISRUNNING:
     res = (g->gc.threshold != LJ_MAX_MEM);

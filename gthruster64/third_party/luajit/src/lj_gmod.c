@@ -79,66 +79,188 @@ LUA_API void gmod_set_udmove(int on)
   gmod_udmove = on;
 }
 
+#define ud_seq(ud)	(((uint64_t)(ud)->gmod_seqhi << 32) | (ud)->gmod_seqlo)
+
+/* Link a userdata in at *p, or take it off its list. The sweep's cursor may be
+** the link inside the userdata: it then stays at the same place on that list. */
+static void ud_link(GCRef *p, GCudata *ud)
+{
+  GCobj *next = gcref(*p);
+  setgcrefr(ud->nextgc, *p);
+  if (next) setmref(gco2ud(next)->gmod_pprev, &ud->nextgc);
+  setgcref(*p, obj2gco(ud));
+  setmref(ud->gmod_pprev, p);
+}
+
+static void ud_unlink(global_State *g, GCudata *ud)
+{
+  GCRef *p = mref(ud->gmod_pprev, GCRef);
+  GCobj *next = gcref(ud->nextgc);
+  lj_assertG(gcref(*p) == obj2gco(ud), "broken userdata chain");
+  setgcrefr(*p, ud->nextgc);
+  if (next) setmref(gco2ud(next)->gmod_pprev, p);
+  if (mref(g->gc.sweep, GCRef) == &ud->nextgc) setmref(g->gc.sweep, p);
+}
+
+/* On the walk's list, keeping track of its order (newest first). */
+static void ud_towalk(global_State *g, GCudata *ud)
+{
+  GCRef *p = &mainthread(g)->nextgc;
+  GCobj *first = gcref(*p);
+  if (first && ud_seq(gco2ud(first)) > ud_seq(ud)) g->gmod_udunsorted = 1;
+  ud_link(p, ud);
+  ud->unused2 = 0;
+}
+
+/* A new userdata (no metatable yet). */
+void gmod_udata_new(global_State *g, GCudata *ud)
+{
+  uint64_t seq = ++g->gmod_udseq;
+  ud->gmod_seqlo = (uint32_t)seq;
+  ud->gmod_seqhi = (uint32_t)(seq >> 32);
+  if (gmod_udmove) gmod_udata_plain(g, ud);
+  else ud_towalk(g, ud);
+}
+
+/* A userdata on no list that needs no finalizer (any more). */
+void gmod_udata_plain(global_State *g, GCudata *ud)
+{
+  ud_link(&g->gmod_udplain, ud);
+  ud->unused2 = 1;
+}
+
 /* After lua_setmetatable on a userdata. */
 void gmod_udata_setmt(lua_State *L, GCudata *ud)
 {
   global_State *g = G(L);
   GCtab *mt = tabref(ud->metatable);
-  if (ud->unused2) {  /* Moved already: the new metatable decides. */
-    if (gmod_hasgckey(g, mt))
-      g->gmod_udrecheck = 1;
-    else if (mt)
-      mt->marked |= GMOD_GC_WATCHMT;
-    return;
-  }
-  /* Only the newest userdata can be unlinked in O(1). */
-  if (!gmod_udmove || !mt || ud->udtype != UDTYPE_USERDATA ||
-      (ud->marked & LJ_GC_FINALIZED) ||
-      gcref(mainthread(g)->nextgc) != obj2gco(ud) || gmod_hasgckey(g, mt))
-    return;
-  mt->marked |= GMOD_GC_WATCHMT;
-  setgcrefr(mainthread(g)->nextgc, ud->nextgc);
-  if (g->gc.state == GCSsweep) {
-    /* The sweep keeps a cursor into the object list and has swept everything
-    ** in front of it, where the userdata goes now: do what it does to a live
-    ** object (it is live: the caller holds it), and keep the cursor on the
-    ** list if it pointed into this userdata. */
-    if (mref(g->gc.sweep, GCRef) == &ud->nextgc)
-      setmref(g->gc.sweep, &mainthread(g)->nextgc);
-    makewhite(g, obj2gco(ud));
-  }
-  setgcrefr(ud->nextgc, g->gc.root);  /* Where every new object goes. */
-  setgcref(g->gc.root, obj2gco(ud));
-  ud->unused2 = 1;
-  g->gmod_udmoved++;
-}
-
-/* Before the finalizer walk: a watched metatable got a __gc key, or a moved
-** userdata got a metatable with one. Moved userdata sit in front of the main
-** thread on the object list; those whose metatable has a __gc key now go back
-** to the walk, so finalizers run exactly as without the move. */
-void gmod_udata_recheck(global_State *g)
-{
-  GCobj *mainth = obj2gco(mainthread(g)), *o;
-  GCRef *p = &g->gc.root;
-  if (!g->gmod_udrecheck)
-    return;
-  g->gmod_udrecheck = 0;
-  while ((o = gcref(*p)) != NULL && o != mainth) {
-    GCudata *ud = gco2ud(o);
-    if (o->gch.gct == ~LJ_TUDATA && ud->unused2 &&
-	gmod_hasgckey(g, tabref(ud->metatable))) {
-      setgcrefr(*p, ud->nextgc);
-      if (mref(g->gc.sweep, GCRef) == &ud->nextgc)
-	setmref(g->gc.sweep, p);  /* The sweep's cursor stays on its object. */
-      ud->unused2 = 0;
-      setgcrefr(ud->nextgc, mainthread(g)->nextgc);
-      setgcref(mainthread(g)->nextgc, o);
-      g->gmod_udback++;
-    } else {
-      p = &o->gch.nextgc;
+  int walk = 0;
+  /* Finalized, or about to be (then it is on the mmudata list): never again. */
+  if (ud->marked & LJ_GC_FINALIZED) return;
+  if (mt) {
+    if (gmod_hasgckey(g, mt)) {
+      walk = 1;
+    } else if (!(mt->marked & GMOD_GC_WATCHMT)) {
+      if (++mt->gmod_uses < GMOD_MT_SETTLED) walk = 1;
+      else mt->marked |= GMOD_GC_WATCHMT;
     }
   }
+  if (walk == !ud->unused2 || (!walk && !gmod_udmove)) {
+    if (!walk && ud->unused2) g->gmod_udmoved++;
+    return;  /* On the right list already. */
+  }
+  ud_unlink(g, ud);
+  /* The sweep may have been past the one place and not the other: do what it
+  ** does to a live object (it is live, the caller holds it). */
+  if (g->gc.state == GCSsweep) makewhite(g, obj2gco(ud));
+  if (walk) {
+    ud_towalk(g, ud);
+  } else {
+    gmod_udata_plain(g, ud);
+    g->gmod_udmoved++;
+  }
+}
+
+/* Merge two lists of userdata, each newest first. */
+static GCobj *ud_merge(GCobj *a, GCobj *b)
+{
+  GCRef head;
+  GCRef *p = &head;
+  while (a && b) {
+    GCobj **n = ud_seq(gco2ud(a)) > ud_seq(gco2ud(b)) ? &a : &b;
+    setgcref(*p, *n);
+    p = &(*n)->gch.nextgc;
+    *n = gcref(*p);
+  }
+  if (a) setgcref(*p, a); else if (b) setgcref(*p, b); else setgcrefnull(*p);
+  return gcref(head);
+}
+
+/* Sort the walk's list newest first: a merge sort over the runs that are in
+** order already, so a few userdata out of place cost one pass. */
+static void ud_sort(global_State *g)
+{
+  GCobj *bin[64];
+  GCobj *o = gcref(mainthread(g)->nextgc), *all = NULL;
+  GCRef *p;
+  int i, n = 0;
+  while (o) {
+    GCobj *run = o, *next;
+    while ((next = gcref(o->gch.nextgc)) != NULL &&
+	   ud_seq(gco2ud(next)) < ud_seq(gco2ud(o)))
+      o = next;
+    setgcrefnull(o->gch.nextgc);
+    for (i = 0; i < n && bin[i]; i++) {
+      run = ud_merge(bin[i], run);
+      bin[i] = NULL;
+    }
+    if (i == n) n++;
+    bin[i] = run;
+    o = next;
+  }
+  for (i = 0; i < n; i++)
+    all = ud_merge(bin[i], all);
+  p = &mainthread(g)->nextgc;
+  if (all) setgcref(*p, all); else setgcrefnull(*p);
+  for (; (o = gcref(*p)) != NULL; p = &o->gch.nextgc)
+    setmref(gco2ud(o)->gmod_pprev, p);
+  g->gmod_udunsorted = 0;
+}
+
+/* Before the finalizer walk: a watched metatable got a __gc key, so userdata on
+** the plain list may need a finalizer now; and the walk's order. */
+void gmod_udata_beforewalk(global_State *g)
+{
+  if (g->gmod_udrecheck) {
+    GCRef *to = &mainthread(g)->nextgc;
+    GCobj *o = gcref(g->gmod_udplain);
+    g->gmod_udrecheck = 0;
+    while (o) {
+      GCudata *ud = gco2ud(o);
+      o = gcref(o->gch.nextgc);
+      if (!(ud->marked & LJ_GC_FINALIZED) &&
+	  gmod_hasgckey(g, tabref(ud->metatable))) {
+	ud_unlink(g, ud);
+	ud_link(to, ud);
+	ud->unused2 = 0;
+	to = &ud->nextgc;  /* Keeps their order, so the sort has little to do. */
+	g->gmod_udunsorted = 1;
+	g->gmod_udback++;
+      }
+    }
+  }
+  if (g->gmod_udunsorted)
+    ud_sort(g);
+  if (g->gc.state == GCSsweep) {  /* From lua_close: the lists have changed. */
+    setmref(g->gc.sweep, &g->gc.root);
+    g->gmod_swplain = 0;
+  }
+}
+
+LUA_API int gmod_udata_check(lua_State *L)
+{
+  global_State *g = G(L);
+  GCRef *p = &mainthread(g)->nextgc;
+  GCobj *o;
+  uint64_t last = ~(uint64_t)0;
+  for (; (o = gcref(*p)) != NULL; p = &o->gch.nextgc) {
+    GCudata *ud = gco2ud(o);
+    if (o->gch.gct != ~LJ_TUDATA || ud->unused2) return 1;
+    if (mref(ud->gmod_pprev, GCRef) != p) return 2;
+    if (ud_seq(ud) >= last && !g->gmod_udunsorted) return 3;
+    last = ud_seq(ud);
+  }
+  for (p = &g->gmod_udplain; (o = gcref(*p)) != NULL; p = &o->gch.nextgc) {
+    GCudata *ud = gco2ud(o);
+    GCtab *mt = tabref(ud->metatable);
+    if (o->gch.gct != ~LJ_TUDATA || !ud->unused2) return 4;
+    if (mref(ud->gmod_pprev, GCRef) != p) return 5;
+    /* A dead one's metatable may have been freed by the same sweep. */
+    if ((ud->marked & LJ_GC_FINALIZED) || isdead(g, o) || !mt) continue;
+    if (!(mt->marked & GMOD_GC_WATCHMT)) return 6;
+    if (gmod_hasgckey(g, mt) && !g->gmod_udrecheck) return 7;
+  }
+  return 0;
 }
 
 LUA_API void gmod_udata_walk(lua_State *L, void (*fn)(void *ctx, const void *mt), void *ctx)
@@ -151,6 +273,136 @@ LUA_API void gmod_udata_walk(lua_State *L, void (*fn)(void *ctx, const void *mt)
 LUA_API int gmod_mt_hasgc(lua_State *L, const void *mt)
 {
   return gmod_hasgckey(G(L), (GCtab *)mt);
+}
+
+/* -- Collector pacing (lj_gmod.h) ------------------------------------------ */
+
+int gmod_gcpace = 0;
+
+/* The time budget is shared by all states of the game thread. */
+static struct {
+  double perms;		/* TSC ticks per ms, 0 = no time bounds. */
+  uint64_t start;	/* When the current frame began. */
+  uint64_t used;	/* Ticks of paced steps since then. */
+  uint64_t step;	/* When the current step began. */
+  double average;	/* Ticks per frame, smoothed. */
+} pace;
+
+LUA_API void gmod_set_gcpace(int on, double ticksperms)
+{
+  gmod_gcpace = on;
+  memset(&pace, 0, sizeof(pace));
+  pace.perms = ticksperms;
+}
+
+LUA_API void gmod_gcframe(void)
+{
+  pace.average += ((double)pace.used - pace.average) * 0.05;
+  pace.used = 0;
+  pace.start = gmod_ticks();
+}
+
+/* Is this frame's budget used up (lj_gmod.h)? */
+static int pace_overbudget(global_State *g)
+{
+  double budget = 0.3;
+  if (pace.perms == 0 || g->gmod_gcused >= 2*g->gmod_gcplan) return 0;
+  if (g->gmod_gcused > g->gmod_gcplan + g->gmod_gcplan/2) budget = 2;
+  else if (g->gmod_gcused > g->gmod_gcplan ||
+	   g->gmod_gcowed > (int64_t)(g->gmod_gcplan*g->gmod_gcrate/512)) budget = 1;
+  budget *= pace.perms;
+  if (2*pace.average > budget) budget = 2*pace.average;
+  /* A long frame, or no frames at all (loading): nothing to protect any more. */
+  if ((double)(pace.step - pace.start) > 16*pace.perms)
+    budget += (double)(pace.step - pace.start) - 16*pace.perms;
+  return (double)pace.used >= budget;
+}
+
+static void pace_phase(global_State *g, uint64_t plan, uint64_t rate)
+{
+  g->gmod_gcplan = plan < GMOD_PACE_MINPLAN ? GMOD_PACE_MINPLAN : plan;
+  g->gmod_gcrate = rate > GMOD_PACE_STOCK ? GMOD_PACE_STOCK : (uint32_t)rate;
+  g->gmod_gcwork = 0;
+  g->gmod_gcused = 0;
+  gmod_pace_restart(g);
+}
+
+void gmod_pace_atomic(global_State *g)
+{
+  uint64_t heap = g->gc.total, last = g->gmod_gcheap, work = g->gmod_gcsweep;
+  uint64_t bytes = g->gmod_gclive < heap ? g->gmod_gclive : heap;
+  g->gmod_gcall += g->gmod_gcwork;
+  g->gmod_gcmark = g->gmod_gcwork;
+  g->gmod_gcheap = heap;
+  if (last && heap > last) work = (uint64_t)((double)work * heap / last);
+  bytes = bytes/2 + 1;
+  pace_phase(g, bytes, (work + work/8)*256/bytes + 1);
+}
+
+void gmod_pace_cycle(global_State *g)
+{
+  g->gmod_gcall += g->gmod_gcwork;
+  g->gmod_gcsweep = g->gmod_gcwork;
+  g->gmod_gclive = g->gc.estimate;
+  g->gmod_gcwork = 0;
+  g->gmod_gccycles++;
+}
+
+/* Count allocations from here on. */
+void gmod_pace_restart(global_State *g)
+{
+  g->gmod_gcowed = 0;
+  g->gmod_gclast = g->gc.total;
+}
+
+int gmod_pace_begin(global_State *g)
+{
+  uint64_t alloc;
+  uint32_t rate;
+  if (g->gc.state == GCSpause) {
+    pace_phase(g, g->gmod_gcmark*100/LUAI_GCMUL, GMOD_PACE_STOCK);
+    g->gmod_gclast = g->gc.total - GMOD_PACE_INTERVAL;
+  }
+  alloc = g->gc.total > g->gmod_gclast ? g->gc.total - g->gmod_gclast : 0;
+  g->gmod_gcused += alloc;
+  rate = g->gmod_gcused > g->gmod_gcplan ? GMOD_PACE_STOCK : g->gmod_gcrate;
+  g->gmod_gcowed += (int64_t)(alloc*rate/256);
+  pace.step = gmod_ticks();
+  if (pace_overbudget(g)) {
+    g->gmod_gcheld++;
+    return 0;
+  }
+  return 1;
+}
+
+int gmod_pace_due(global_State *g)
+{
+  return !pace_overbudget(g);
+}
+
+int gmod_pace_timeup(global_State *g)
+{
+  UNUSED(g);
+  return pace.perms != 0 && (double)(gmod_ticks() - pace.step) > pace.perms/4;
+}
+
+void gmod_pace_end(global_State *g, int cycleend)
+{
+  pace.used += gmod_ticks() - pace.step;
+  g->gmod_gclast = g->gc.total;
+  if (!cycleend) g->gc.threshold = g->gc.total + GMOD_PACE_INTERVAL;
+}
+
+lua_State *gmod_gcoff_L;
+
+LUA_API void gmod_gcoff_state(lua_State *L)
+{
+  gmod_gcoff_L = L;
+}
+
+LUA_API lua_State *gmod_gcoff_getstate(void)
+{
+  return gmod_gcoff_L;
 }
 
 /* -- GC phase timers and state --------------------------------------------- */
@@ -186,6 +438,12 @@ LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak)
   s->state = g->gc.state;
   s->pause = (int)g->gc.pause;
   s->stepmul = (int)g->gc.stepmul;
+  s->cycles = g->gmod_gccycles;
+  s->held = g->gmod_gcheld;
+  s->offwork = g->gmod_gcoffwork;
+  s->work = g->gmod_gcall + g->gmod_gcwork;
+  s->plan = gmod_pace_on(g) ? g->gmod_gcplan : 0;
+  s->rate = gmod_pace_on(g) ? g->gmod_gcrate : 0;
   s->udmoved = g->gmod_udmoved;
   s->udback = g->gmod_udback;
   /* The weak tables found by the last mark phase, linked through gclist;

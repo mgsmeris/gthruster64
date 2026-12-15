@@ -89,6 +89,9 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t = (GCtab *)lj_mem_newgco(L, sizetabcolo(asize));
     t->gct = ~LJ_TTAB;
     t->nomm = (uint8_t)~0;
+#if LUAJIT_GMOD
+    t->gmod_uses = 0;
+#endif
     t->colo = (int8_t)asize;
     setmref(t->array, (TValue *)((char *)t + sizeof(GCtab)));
     setgcrefnull(t->metatable);
@@ -104,6 +107,9 @@ static GCtab *newtab(lua_State *L, uint32_t asize, uint32_t hbits)
     t = lj_mem_newobj(L, GCtab);
     t->gct = ~LJ_TTAB;
     t->nomm = (uint8_t)~0;
+#if LUAJIT_GMOD
+    t->gmod_uses = 0;
+#endif
     t->colo = 0;
     setmref(t->array, NULL);
     setgcrefnull(t->metatable);
@@ -234,6 +240,10 @@ void lj_tab_resize(lua_State *L, GCtab *t, uint32_t asize, uint32_t hbits)
   Node *oldnode = noderef(t->node);
   uint32_t oldasize = t->asize;
   uint32_t oldhmask = t->hmask;
+#if LUAJIT_GMOD
+  /* gthruster64: being marked in parts (lj_gc.c): its slots move, start again. */
+  if (LJ_UNLIKELY(gcref(G(L)->gmod_bigtab) == obj2gco(t))) G(L)->gmod_bigidx = 0;
+#endif
   if (asize > oldasize) {  /* Array part grows? */
     TValue *array;
     uint32_t i;

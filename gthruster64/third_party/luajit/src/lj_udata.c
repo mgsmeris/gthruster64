@@ -27,14 +27,17 @@ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
   ud->len = sz;
 #if LUAJIT_GMOD
   memset(uddata(ud), 0, sz);
-  ud->unused2 = 0;  /* Not moved off the finalizer walk (lj_gmod.c). */
 #endif
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcrefnull(ud->metatable);
   setgcref(ud->env, obj2gco(env));
+#if LUAJIT_GMOD
+  gmod_udata_new(g, ud);  /* gthruster64: without a metatable: no finalizer. */
+#else
   /* Chain to userdata list (after main thread). */
   setgcrefr(ud->nextgc, mainthread(g)->nextgc);
   setgcref(mainthread(g)->nextgc, obj2gco(ud));
+#endif
   return ud;
 }
 

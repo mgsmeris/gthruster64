@@ -294,7 +294,8 @@ static void LogRelinkSummary(lua_State* L)
         NvGc st;
         NewVmGcState(L, &st, false);
         static uint64_t lastMoved, lastBack;
-        Log("relink (in the VM): %llu userdata moved off the finalizer walk (%llu total), %llu moved back after a __gc appeared",
+        if (st.udmoved < lastMoved || st.udback < lastBack) lastMoved = lastBack = 0;   // another Lua state than last time
+        Log("relink (in the VM): %llu userdata kept off the finalizer walk (%llu total), %llu put on it after their metatable got a __gc",
             st.udmoved - lastMoved, st.udmoved, st.udback - lastBack);
         lastMoved = st.udmoved; lastBack = st.udback;
         return;
@@ -432,6 +433,8 @@ extern "C" void GcRecordTsc(uint64_t i, uint64_t t)
     }
 }
 
+static bool OptionIs(const char* key, char v);
+static bool g_gcPacing;   // gc_pacing: the new VM's collector works in small steps (lua-stability-plan, step 2)
 static double CalibrateTsc()
 {
     LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f);
@@ -482,6 +485,10 @@ static void PatchGcSites()
         for (auto l : labels) strncpy_s(g_sites[g_nSites++].label, l, _TRUNCATE);
         NewVmGcTimer(OnVmGcPhase);
         Log("GC timing: inside the new VM (%d phases)", NvPhases);
+        // paced with time bounds per step and per frame; HitchCheck tells it when a frame begins
+        g_gcPacing = !OptionIs("gc_pacing", '0');
+        NewVmGcPace(g_gcPacing, g_tscMs);
+        Log("GC pacing: %s", g_gcPacing ? "on" : "off (gc_pacing=0)");
     }
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster64-gc-sites.txt", g_dir);
@@ -617,6 +624,40 @@ static std::atomic<bool> g_unpatched{false};
 
 // Every 30 s. Under the new VM only from the game thread (reads the VM through its API).
 // state: the Lua state to report on (default: the client state).
+#include "gcworker.h"
+static bool g_gcWorkerOn;   // gc_worker: the collector also works while the frame limiter sleeps (gcworker.h)
+static void InstallGcWorkerOnce()   // game thread, between frames; after PatchGcSites
+{
+    static bool tried;
+    if (tried || !OptionIs("gc_worker", '1')) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    void* sleep = t0 ? reinterpret_cast<void*>(GetProcAddress(t0, "ThreadSleep")) : nullptr;
+    const char* why = !g_newVm ? "needs lua_vm=1" : !g_gcPacing ? "needs gc_pacing=1" : !en ? "engine.dll not loaded" : gcworker::CheckSite(en, sleep);
+    if (!why && !gcworker::Start({ NewVmGcOffGet, NewVmGcOffReady, NewVmGcOffStep }, g_tscMs)) why = "no worker thread";
+    if (!why && !gcworker::Hook(en, sleep)) { gcworker::Stop(); why = "could not write the import slot"; }
+    g_gcWorkerOn = !why;
+    if (why) Log("GC worker: not installed (%s)", why);
+    else Log("GC worker: marks and sweeps while the frame limiter sleeps");
+}
+static void RemoveGcWorker()   // game thread
+{
+    if (!g_gcWorkerOn || !gcworker::Unhook()) return;
+    g_gcWorkerOn = false;
+    NewVmGcOffSet(nullptr);
+    gcworker::Stop();
+}
+static void LogGcWorker(const NvGc& st)
+{
+    using namespace gcworker;
+    if (!g_gcWorkerOn) return;
+    Log("GC worker: %llu sleeps used (%llu ended before it began), %.1f ms of work, %.0f%% of all collector work so far; game thread waited for it %.3f ms in total, worst %.3f ms",
+        static_cast<unsigned long long>(g_offers), static_cast<unsigned long long>(g_missed), g_workTicks / g_ticksPerMs,
+        st.work ? 100.0 * st.offwork / st.work : 0.0, g_waitTotal / g_ticksPerMs, g_waitWorst / g_ticksPerMs);
+    g_offers = g_missed = g_steps = g_workTicks = g_waitWorst = g_waitTotal = 0;
+}
+
 static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
 {
     if (g_newVm != gameThread) return;
@@ -636,6 +677,10 @@ static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
                 static_cast<unsigned long long>(w.frames), w.ms / w.frames, w.worst, static_cast<unsigned long long>(w.over1),
                 static_cast<unsigned long long>(w.over2), static_cast<unsigned long long>(w.over5));
         w = {};
+        if (g_gcPacing)
+            Log("GC pacing: %u collections so far, %u steps put off to a later frame, %.2f work units per byte now%s",
+                st.cycles, st.held, st.rate / 256.0, st.rate ? "" : " (not paced: first collection, or a script set its own pause)");
+        LogGcWorker(st);
     }
     if (g)
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d",
@@ -1280,6 +1325,7 @@ static void HitchCheck()
     if (frame == lastFrame) return;
     bool first = lastFrame < 0;
     lastFrame = frame;
+    if (g_gcPacing) NewVmGcFrame();
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     bool hitch = !first && IsHitch(ms);
@@ -2095,6 +2141,7 @@ static void RunTasks(lua_State* main)
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
+        InstallGcWorkerOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -2107,6 +2154,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
+    if (tasks & TaskUnpatch) RemoveGcWorker();
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
@@ -2155,6 +2203,7 @@ extern "C" void PcallPre(lua_State* L)
     auto g = *reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10);
     if (g_newVm)
     {
+        if (g_gcWorkerOn) NewVmGcOffSet(L);   // lua_close takes it back
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
         if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSampleVm(L); busy = false; }
         if (!g_tasks.load()) return;
@@ -2851,7 +2900,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             char why[200];
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
-            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
+            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
             if (OptionIs("jit_coverage", '0')) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
         }
         if (OptionOn("shaderapi_d3d12"))

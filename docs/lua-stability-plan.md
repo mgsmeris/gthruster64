@@ -37,10 +37,63 @@ same figures on public servers.
    metatable type, so the atomic step never walks them. Exact: finalizers still run for every
    object that has one.
 
+   **Done (15 Dec 2026), tested offline, not measured in game.** The cause was not new Vector and
+   Angle values: the walk's list held 489 objects in the one
+   count that session logged (17:04:18). It was the search for userdata
+   whose metatable got a `__gc` later. `newproxy(true)` gives a userdata its type's metatable (the
+   VM moved it off the walk), then one of its own, and the script then sets `__gc` on that. Each
+   time, the next atomic step searched the list moved userdata were on, which is the list of every
+   object in the heap (9 such userdata in the 30 s window with the 58.2 ms walk, 220 MB heap).
+   - Userdata now have two lists of their own: the walk, and a plain list for those that cannot
+     need a finalizer. `lua_setmetatable` puts each one on the right list in O(1).
+   - A metatable counts as settled after 8 userdata. Until then its userdata stay on the walk, so
+     the `newproxy` pattern never needs a search. A settled metatable that gets a `__gc` costs one
+     search of the plain list, not of the heap.
+   - The old move also ran finalizers in the wrong order when two or more userdata went back to
+     the walk in one cycle. Each userdata now has a creation number and the walk is kept newest
+     first, the order Lua defines.
+   - Measured offline (1.5 M tables, 200000 live and 400000 dead userdata, one `newproxy` with a
+     `__gc` per cycle): walk 13 to 15 ms before, 0.001 ms now, 4 to 5 ms with every userdata on it.
+   - 600 random programs and one of 600000 operations finalize the same userdata in the same order
+     as the stock `lua_shared.dll` (before: none of the 300 with the move on did). 400 programs on
+     incremental steps keep the lists intact; 300 of them also pass on a VM built with LuaJIT's
+     assertions (`build-gcassert.cmd`).
+   - Switch: `gc_udata_move` (on).
+
 2. **Pace the collector for GMod.** Make the VM's pause and step size adapt to the allocation
    rate so the work comes in many small steps instead of a few large ones. These are the VM's
    own defaults, chosen at run time from measured allocation, not settings. Guard: total
    collector time must not rise, and the heap must stay bounded.
+
+   **Done (15 Dec 2026), tested offline, not measured in game.** How it works (lj_gmod.h has the
+   details):
+   - A cycle starts where the stock one does (heap at twice the live size). Marking runs at the stock
+     rate per allocated byte; the sweep is spread over half the live heap's worth of allocation.
+   - A step runs every 4 KB allocated and lasts 0.25 ms at most, plus the object it is on. Tables over
+     4096 slots are marked 512 slots at a time (a 300000-slot table was one 4 to 16 ms step).
+   - A frame gets 0.3 ms, 1 or 2 ms when the cycle is behind its plan, and no limit from twice the
+     plan on. Frames over 16 ms and code that runs without frames are not held back.
+   - **Heap bound:** the stock peak plus at most the bytes planned for the late phase (marking: half
+     the marked bytes; sweep: half the live heap).
+   - Not covered: the atomic phase cannot be split. The first collection of a state runs as stock.
+   - `collectgarbage` works as documented. A script that sets its own pause or step multiplier gets
+     the stock rule until it sets 200 again; `"step"` does steps of the stock size.
+
+   Measured offline, stock rule and paced, one run of vmdiff (best of 3), without the atomic phase;
+   the collector time is the median of 5 alternating runs, two rounds:
+
+   | Workload | Worst frame, ms | Worst step, ms | Collector time | Peak heap |
+   |---|---|---|---|---|
+   | Steady small tables | 1.78 to 0.36 | 1.73 to 0.25 | +1%, -2% | +2% |
+   | Bursts | 9.43 to 1.19 | 1.70 to 0.32 | -9%, -7% | +7% |
+   | Large live heap, little garbage | 13.98 to 0.33 | 13.96 to 0.11 | -14%, -14% | +2% |
+   | Growing heap, dropped every 1500 frames | 5.21 to 0.79 | 4.91 to 0.31 | -4%, +2% | -5% |
+
+   The growing heap is the noisy one: single runs went from -4% to +15% on a machine with other work.
+   - Also tested: 40 random programs that change, grow, empty and shrink large tables while they are
+     marked in parts, the same on the VM with assertions, and the `collectgarbage` calls against the
+     stock rule.
+   - Switch: `gc_pacing` (on). The log says how many steps were put off every 30 s.
 
 3. **Collector steps off the game thread.**
    - Hook the waits where the game thread is blocked outside Lua: the render-thread handoff,
@@ -54,6 +107,31 @@ same figures on public servers.
    - Behind a switch, off by default until it holds on several servers.
    - Test: a stress harness with the game thread and the worker alternating thousands of times
      a second, checked against a single-thread run.
+
+   **Done for the frame limiter only (15 Dec 2026), off by default, tested offline, not run in game.**
+   It does something only when the frame rate is at its cap; at an uncapped frame rate there is no
+   such sleep. Code: `gcworker.h`, and `gmod_gcoff_*` in lj_gc.c.
+   - *The wait.* `CEngine::Frame` (engine 22BF70) sleeps through tier0's `ThreadSleep`, which ends in
+     `Sleep`: not alertable, so the game thread runs no message, callback or Lua until it returns. The
+     hook acts only on that function's two calls, on the game thread, under the engine's main loop
+     (return address checked), so no code above it holds a pointer to a Lua value.
+   - *The handover.* Only when the VM is outside all calls, hooks, finalizers and traces, and the
+     state uses LuaJIT's own allocator (private to the state; tier0 is not involved). The worker stops
+     when the sleep should end; the game thread takes the state back before it does anything else,
+     waiting for at most the step in progress. `lua_close` withdraws the state.
+   - *The work.* Marking and sweeping. Starting a cycle, the atomic phase, large weak tables, the
+     end of the sweep and finalizers stay on the game thread. What the worker does is taken off what
+     the pacing would make the game thread do.
+   - *Tested.* 200000 calls with about 73000 handovers: same results, same finalizer count, each once,
+     as without the worker. The worker did about 90% of the collector's work. Waiting for it took
+     0.005 ms on average, 0.25 ms at worst. 60000 calls pass on the VM with assertions, and that run
+     fails when the game thread is made not to wait. The hook is tested in a copy of engine.dll.
+   - *Left out: the render-thread wait* (`Mat_ThreadedEndframe`, materialsystem 1AF08). The sleep
+     itself would be as safe, but the frame's caller chain in engine.dll was not established, so it is
+     not proven that no code above the wait holds a Lua string or userdata the worker could free. It
+     was 0.17 ms per frame in the 17:06 log, so little is lost there; heavy scenes had 1 to 4 ms.
+   - *Left out: present.* The wait is inside Direct3D and the driver, which may run other code.
+   - Switch: `gc_worker` (0). Needs `gc_pacing=1`.
 
 4. **Less garbage from the bindings.** Fewer temporary Vector, Angle and table allocations in
    hot C functions (part of the bindings work under way). Less garbage means fewer collector
