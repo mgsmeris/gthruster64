@@ -45,6 +45,7 @@ static HMODULE g_stock;
 #include "vmslots.h"
 #include "gcport.h"
 #include "gcstab.h"
+#include "gcworkertest.h"
 
 static bool StockVm(Vm& vm)
 {
@@ -402,6 +403,7 @@ int wmain(int argc, wchar_t** argv)
     printf("vmdiff: %d of %d cases differ\n", diff, n);
     diff += gcport::Test(g_stock);
     diff += gcstab::Test(g_stock);
+    diff += gcworkertest::Test(200000);
     // last: it redirects the stock exports, which the cases above call
     diff += vmslots::Test(g_stock, verbose);
     diff += EarlyTest();

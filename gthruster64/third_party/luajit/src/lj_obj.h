@@ -705,6 +705,7 @@ typedef struct global_State {
   MSize gmod_bigidx;	/* Its next slot: array part, then hash nodes. */
   uint32_t gmod_gcrate;	/* Cost units per allocated byte, times 256. */
   uint32_t gmod_gccycles;	/* Cycles finished. */
+  uint64_t gmod_gcoffwork;	/* Cost units done by the worker (gmod_gcoff_step). */
   uint32_t gmod_gcheld;	/* Paced steps put off to a later frame. */
   uint32_t gmod_jitflushes;	/* Full trace flushes (lj_trace_flushall). */
 #endif

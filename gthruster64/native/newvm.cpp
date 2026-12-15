@@ -49,6 +49,10 @@ extern "C" void NewVmJitAbort(void (*fn)(const NvAbort*)) { g_onAbort = fn; gmod
 extern "C" void NewVmUdMove(bool on) { gmod_set_udmove(on); }
 extern "C" void NewVmGcPace(bool on, double ticksPerMs) { gmod_set_gcpace(on, ticksPerMs); }
 extern "C" void NewVmGcFrame() { gmod_gcframe(); }
+extern "C" void NewVmGcOffSet(lua_State* L) { gmod_gcoff_state(L); }
+extern "C" lua_State* NewVmGcOffGet() { return gmod_gcoff_getstate(); }
+extern "C" int NewVmGcOffReady(lua_State* L) { return gmod_gcoff_ready(L); }
+extern "C" int NewVmGcOffStep(lua_State* L) { return gmod_gcoff_step(L); }
 extern "C" void NewVmJitCov(bool on) { gmod_set_jitcov(on ? GMOD_JC_ALL : 0); }
 
 static NvJitCounts g_jc;   // game thread (the recorder runs there)
@@ -70,7 +74,7 @@ extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak)
 {
     GmodGcState g;
     gmod_gcstate(L, &g, weak);
-    *s = { g.total, g.strnum, g.pause, g.stepmul, g.udmoved, g.udback, g.weak, g.weakslots, { g.weakbig[0], g.weakbig[1], g.weakbig[2] }, g.cycles, g.held, g.rate };
+    *s = { g.total, g.strnum, g.pause, g.stepmul, g.udmoved, g.udback, g.weak, g.weakslots, { g.weakbig[0], g.weakbig[1], g.weakbig[2] }, g.cycles, g.held, g.work, g.offwork, g.rate };
 }
 
 extern "C" void NewVmJitState(lua_State* L, NvJit* s)

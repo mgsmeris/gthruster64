@@ -29,6 +29,9 @@
 #include "lj_vm.h"
 #include "lj_vmevent.h"
 #include "lj_gmod.h"
+#if LUAJIT_GMOD
+#include "lj_alloc.h"
+#endif
 
 #define GCSTEPSIZE	1024u
 #define GCSWEEPMAX	40
@@ -333,6 +336,12 @@ static void gc_traverse_thread(global_State *g, lua_State *th)
       setnilV(o);
   }
   gc_markobj(g, tabref(th->env));
+#if LUAJIT_GMOD
+  if (gmod_gcoff_busy) {  /* Allocates; the atomic phase does it anyway. */
+    gc_traverse_frames(g, th);
+    return;
+  }
+#endif
   lj_state_shrinkstack(th, gc_traverse_frames(g, th));
 }
 
@@ -933,6 +942,81 @@ static int gc_step_paced(lua_State *L)
   }
   gmod_pace_end(g, r > 0);
   return r;
+}
+
+/* -- Steps from a worker thread (gmod_gcoff_*, lj_gmodapi.h) -- */
+
+int gmod_gcoff_busy = 0;  /* The worker is in a step. One worker, one state. */
+
+/* Is there work for the worker: marking or sweeping, not their ends? */
+static int gcoff_haswork(global_State *g)
+{
+  GCobj *o;
+  switch (g->gc.state) {
+  case GCSpropagate:
+    if (gcref(g->gmod_bigtab) != NULL) return 1;
+    o = gcref(g->gc.gray);
+    if (o == NULL) return 0;
+    if (o->gch.gct == ~LJ_TTAB) {  /* A large weak table is marked in one go. */
+      GCtab *t = gco2tab(o), *mt = tabref(t->metatable);
+      if (t->asize + (t->hmask ? t->hmask+1 : 0) > GMOD_BIGTAB && mt &&
+	  lj_tab_getstr(mt, mmname_str(g, MM_mode)))
+	return 0;
+    }
+    return 1;
+  case GCSsweepstring:
+    return 1;
+  case GCSsweep:  /* The end may resize the string table: not here. */
+    return !g->gmod_swplain || gcref(*mref(g->gc.sweep, GCRef)) != NULL;
+  default:
+    return 0;
+  }
+}
+
+LUA_API int gmod_gcoff_ready(lua_State *L)
+{
+  global_State *g = G(L);
+  int vs = (int)~g->vmstate;
+  return L == mainthread(g) && L->cframe == NULL && L->status == LUA_OK &&
+	 tvref(g->jit_base) == NULL && G2J(g)->state == LJ_TRACE_IDLE &&
+	 !(g->hookmask & (HOOK_ACTIVE|HOOK_VMEVENT|HOOK_GC|HOOK_PROFILE)) &&
+	 g->vmstate < 0 && vs != LJ_VMST_GC && vs != LJ_VMST_EXIT &&
+	 vs != LJ_VMST_RECORD && vs != LJ_VMST_OPT && vs != LJ_VMST_ASM &&
+	 g->allocf == lj_alloc_f && g->gc.threshold < LJ_MAX_MEM &&
+	 gmod_pace_on(g) && gcoff_haswork(g);
+}
+
+LUA_API int gmod_gcoff_step(lua_State *L)
+{
+  global_State *g = G(L);
+  size_t done = 0;
+  GCSize before = g->gc.total, freed;
+  gmod_gcoff_busy = 1;
+  while (done < 4096 && gcoff_haswork(g)) {
+    size_t cost;
+    if (g->gc.state == GCSsweep) {
+      GCSize old = g->gc.total;
+      setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
+      g->gc.estimate -= old - g->gc.total;
+      if (gcref(*mref(g->gc.sweep, GCRef)) == NULL && !g->gmod_swplain) {
+	g->gmod_swplain = 1;
+	setmref(g->gc.sweep, &g->gmod_udplain);
+      }
+      cost = GCSWEEPMAX*GCSWEEPCOST;
+    } else {
+      cost = gc_onestep(L);
+    }
+    g->gmod_gcwork += cost;
+    g->gmod_gcowed -= (int64_t)cost;  /* The game thread has less to do. */
+    g->gmod_gcoffwork += cost;
+    done += cost + 64;
+  }
+  /* The next paced step stays as far away as it was. */
+  freed = before - g->gc.total;
+  g->gmod_gclast -= freed < g->gmod_gclast ? freed : g->gmod_gclast;
+  g->gc.threshold -= freed < g->gc.threshold ? freed : g->gc.threshold;
+  gmod_gcoff_busy = 0;
+  return gcoff_haswork(g);
 }
 
 static int gc_step_untimed(lua_State *L);

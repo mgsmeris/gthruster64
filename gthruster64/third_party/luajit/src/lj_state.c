@@ -334,6 +334,9 @@ LUA_API void lua_close(lua_State *L)
   global_State *g = G(L);
   int i;
   L = mainthread(g);  /* Only the main thread can be closed. */
+#if LUAJIT_GMOD
+  if (gmod_gcoff_L == L) gmod_gcoff_L = NULL;  /* No more worker steps. */
+#endif
 #if LJ_HASPROFILE
   luaJIT_profile_stop(L);
 #endif

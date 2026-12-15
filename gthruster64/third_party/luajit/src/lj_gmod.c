@@ -393,6 +393,18 @@ void gmod_pace_end(global_State *g, int cycleend)
   if (!cycleend) g->gc.threshold = g->gc.total + GMOD_PACE_INTERVAL;
 }
 
+lua_State *gmod_gcoff_L;
+
+LUA_API void gmod_gcoff_state(lua_State *L)
+{
+  gmod_gcoff_L = L;
+}
+
+LUA_API lua_State *gmod_gcoff_getstate(void)
+{
+  return gmod_gcoff_L;
+}
+
 /* -- GC phase timers and state --------------------------------------------- */
 
 GmodGcTimer volatile gmod_gctimer;
@@ -428,6 +440,7 @@ LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak)
   s->stepmul = (int)g->gc.stepmul;
   s->cycles = g->gmod_gccycles;
   s->held = g->gmod_gcheld;
+  s->offwork = g->gmod_gcoffwork;
   s->work = g->gmod_gcall + g->gmod_gcwork;
   s->plan = gmod_pace_on(g) ? g->gmod_gcplan : 0;
   s->rate = gmod_pace_on(g) ? g->gmod_gcrate : 0;

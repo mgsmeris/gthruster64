@@ -608,6 +608,60 @@ static bool TestShadowStat()
     return bad == 0;
 }
 
+#include "gcworker.h"
+// The collector worker's hook in a copy of the installed engine.dll: the frame limiter's own two
+// calls, reached from the main loop's return address through a frame like CEngine::Frame's, offer
+// the state; the same calls from elsewhere, for no time or from another thread do not.
+namespace fakesleep
+{
+static int g_sleeps, g_ready; static unsigned g_ms;
+static void Sleep(unsigned ms) { g_sleeps++; g_ms = ms; }
+static lua_State* State() { return reinterpret_cast<lua_State*>(16); }
+static int Ready(lua_State*) { g_ready++; return 1; }
+static int Step(lua_State*) { return 0; }
+}
+static bool TestGcWorkerHook()
+{
+    using namespace gcworker;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: GC worker: %s\n", what); bad++; } };
+    HMODULE img;
+    unsigned char* en = CopyImage(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll", img);
+    expect(en != nullptr, "installed engine.dll maps");
+    if (!en) return false;
+    void* sleep = reinterpret_cast<void*>(&fakesleep::Sleep);
+    expect(CheckSite(en, sleep) != nullptr, "refused while the import is not ThreadSleep");
+    expect(WriteSlot(en, sleep), "import slot written");
+    const char* why = CheckSite(en, sleep);
+    expect(!why, why ? why : "");
+    expect(Start({ fakesleep::State, fakesleep::Ready, fakesleep::Step }, 3e6) && Hook(en, sleep), "worker starts, hook goes in");
+    expect(CheckSite(en, sleep) != nullptr, "not hooked twice");
+    DWORD old; VirtualProtect(en + 0x1000, 0x390000, PAGE_EXECUTE_READWRITE, &old);
+    auto jump = [&](size_t from, unsigned char op, size_t to) { en[from] = op; int rel = int(to - (from + 5)); memcpy(en + from + 1, &rel, 4); };
+    const unsigned char leave[] = { 0x48, 0x81, 0xC4, 0x80, 0, 0, 0, 0x5F, 0xC3 };   // add rsp,80h; pop rdi; ret
+    const unsigned char in[] = { 0x48, 0x83, 0xEC, 0x28 }, out[] = { 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+    // each caller: sub rsp,28h; call CEngine::Frame; add rsp,28h; ret
+    auto caller = [&](size_t ret) { memcpy(en + ret - 9, in, 4); jump(ret - 5, 0xE8, RvaFrame); memcpy(en + ret, out, 5); return reinterpret_cast<void (*)(unsigned)>(en + ret - 9); };
+    auto loop = caller(RvaLoopRet), other = caller(RvaLoopRet + 0x40);
+    auto limiter = [&](size_t ret) { memcpy(en + ret, leave, sizeof leave); jump(RvaFrame + sizeof FrameCode, 0xE9, ret - 6); FlushInstructionCache(GetCurrentProcess(), nullptr, 0); };
+    for (size_t ret : { RvaRet2, RvaRet1 })   // the second first: its call lies behind the first one's return
+    {
+        limiter(ret);
+        const uint64_t offers = g_offers; const int sleeps = fakesleep::g_sleeps;
+        loop(5);  expect(g_offers == offers + 1 && fakesleep::g_sleeps == sleeps + 1 && fakesleep::g_ms == 5, "the limiter's sleep offers the state and sleeps as long");
+        loop(0);  expect(g_offers == offers + 1 && fakesleep::g_sleeps == sleeps + 2, "a sleep of 0 does not");
+        other(5); expect(g_offers == offers + 1 && fakesleep::g_sleeps == sleeps + 3, "nor one not called from the main loop");
+        g_tid++; loop(5); g_tid--;
+        expect(g_offers == offers + 1 && fakesleep::g_sleeps == sleeps + 4, "nor one on another thread");
+        expect(g_turn == Game, "the state is back");
+    }
+    expect(Unhook() && *reinterpret_cast<void**>(en + RvaSleepSlot) == sleep, "removal restores the import");
+    Stop();
+    VirtualFree(en, 0, MEM_RELEASE); FreeLibrary(img);
+    printf("GC worker: %s\n", bad ? "FAILED" : "limiter matches the installed build, only its sleeps under the main loop offer the state");
+    return bad == 0;
+}
+
 #include "dispshadow.h"
 // Displacement shadow vertices: the installed engine.dll is loaded, its own step (D8980) and
 // the rewrite run on the same fake decals, fragments and mesh builder (fade clamped at both
@@ -2110,7 +2164,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
-    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
+    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();

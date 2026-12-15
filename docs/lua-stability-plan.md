@@ -108,6 +108,31 @@ same figures on public servers.
    - Test: a stress harness with the game thread and the worker alternating thousands of times
      a second, checked against a single-thread run.
 
+   **Done for the frame limiter only (15 Dec 2026), off by default, tested offline, not run in game.**
+   It does something only when the frame rate is at its cap; at an uncapped frame rate there is no
+   such sleep. Code: `gcworker.h`, and `gmod_gcoff_*` in lj_gc.c.
+   - *The wait.* `CEngine::Frame` (engine 22BF70) sleeps through tier0's `ThreadSleep`, which ends in
+     `Sleep`: not alertable, so the game thread runs no message, callback or Lua until it returns. The
+     hook acts only on that function's two calls, on the game thread, under the engine's main loop
+     (return address checked), so no code above it holds a pointer to a Lua value.
+   - *The handover.* Only when the VM is outside all calls, hooks, finalizers and traces, and the
+     state uses LuaJIT's own allocator (private to the state; tier0 is not involved). The worker stops
+     when the sleep should end; the game thread takes the state back before it does anything else,
+     waiting for at most the step in progress. `lua_close` withdraws the state.
+   - *The work.* Marking and sweeping. Starting a cycle, the atomic phase, large weak tables, the
+     end of the sweep and finalizers stay on the game thread. What the worker does is taken off what
+     the pacing would make the game thread do.
+   - *Tested.* 200000 calls with about 73000 handovers: same results, same finalizer count, each once,
+     as without the worker. The worker did about 90% of the collector's work. Waiting for it took
+     0.005 ms on average, 0.25 ms at worst. 60000 calls pass on the VM with assertions, and that run
+     fails when the game thread is made not to wait. The hook is tested in a copy of engine.dll.
+   - *Left out: the render-thread wait* (`Mat_ThreadedEndframe`, materialsystem 1AF08). The sleep
+     itself would be as safe, but the frame's caller chain in engine.dll was not established, so it is
+     not proven that no code above the wait holds a Lua string or userdata the worker could free. It
+     was 0.17 ms per frame in the 17:06 log, so little is lost there; heavy scenes had 1 to 4 ms.
+   - *Left out: present.* The wait is inside Direct3D and the driver, which may run other code.
+   - Switch: `gc_worker` (0). Needs `gc_pacing=1`.
+
 4. **Less garbage from the bindings.** Fewer temporary Vector, Angle and table allocations in
    hot C functions (part of the bindings work under way). Less garbage means fewer collector
    cycles.

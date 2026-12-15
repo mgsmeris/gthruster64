@@ -8,9 +8,10 @@
 #include <vector>
 #include "obj/luajit-assert/src/lua.hpp"
 #include "gcstab.h"
+#include "gcworkertest.h"
 
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    return gcstab::AssertTests() ? 1 : 0;
+    return gcstab::AssertTests() + gcworkertest::Test(60000) ? 1 : 0;
 }

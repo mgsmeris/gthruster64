@@ -129,6 +129,8 @@ static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 #define GMOD_PACE_STOCK		(LUAI_GCMUL*256/100)	/* The stock rate. */
 
 extern int gmod_gcpace;
+extern lua_State *gmod_gcoff_L;
+extern int gmod_gcoff_busy;	/* lj_gc.c */
 #define gmod_pace_on(g) \
   (gmod_gcpace && (g)->gmod_gccycles && (g)->gc.pause == LUAI_GCPAUSE && \
    (g)->gc.stepmul == LUAI_GCMUL)
