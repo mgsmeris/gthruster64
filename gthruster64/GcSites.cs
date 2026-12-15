@@ -79,6 +79,10 @@ static class GcSites
             ("materialsystem", false, 0x3D4A4, 0x3FD70, "load: texture (whole)"),
             ("materialsystem", false, 0x3FF07, 0x3ECF0, "load: texture file+process"),
             ("materialsystem", false, 0xFAD1, 0x10210, "load: material file (.vmt)"),
+            // inside FindMaterialEx (1B880), names not in the dictionary: the .vmt read (found or
+            // missing on disk) and the new material's precache (shader init, its textures)
+            ("materialsystem", false, 0x1BAD5, 0x10210, "load: material .vmt read (find)"),
+            ("materialsystem", true, 0xAE168, 0x11050, "load: material precache (shader, textures)"),
             ("datacache", false, 0x10F20, 0x10130, "load: model build (all types)"),
             ("datacache", false, 0x106C2, 0xB5E0, "load: model hardware build"),
             ("datacache", false, 0x101F7, 0xB280, "load: model vertex build"),

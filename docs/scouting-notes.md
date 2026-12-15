@@ -786,3 +786,44 @@ First measurement from real play instead of the empty test spot.
 - **Takeover bug found.** When a newer module is injected, the lookup cache is not
   reinstalled: the new instance checks the file-system vtable before the old instance
   has put it back.
+
+## Material lookup (15 Dec 2026, static reading and offline test)
+
+Where a model's "load: model materials" time goes (studiorender 63100, materialsystem
+FindMaterialEx 1B880, reached through FindMaterial 1B850 and vtable +3B8):
+
+- **Per texture, per $cdmaterials path** until one is not the error material, with
+  complain off; a texture missing from every path is asked again on every path with
+  complain on (the reference's "go through the motions" second pass).
+- **Found name** (already in the dictionary): copy, lower-case (CRT tolower for bytes
+  >= 80h), strip extension, slashes, intern in the DLL-wide symbol table (string tree
+  behind a critical section), walk the dictionary (RB tree keyed by "manually created"
+  flag then symbol id, compared through a function pointer, one Links() call per level).
+  About 0.5 to 0.75 us per call offline; more in game, where the symbol table is larger.
+- **Name not in the dictionary:** a new KeyValues pair and LoadVMTFile (10210), which
+  opens "materials/<name>.vmt" through every GAME search path. Missing: nothing is
+  remembered (only the warning list when complain is on), so every later lookup of a
+  missing name repeats the disk probe. Found: AddMaterial and PrecacheVars (CMaterial
+  vtable +200h, 11050): shader init and every texture the material names, so the
+  texture loads counted under "load: texture" run inside this.
+- **In the 14 Dec log:** a 138 ms spawn frame had 81 ms of material lookup, of which
+  17 ms texture download, about 11 ms file opens and 23 ms file reads (both also used by
+  textures). The rest is .vmt parsing, shader init and the per-name work above; the new
+  timers below split it.
+
+Change (`material_cache`, `gthruster64/native/matcache.h`): a found name is answered
+without the string work. The raw name maps to the symbol id it normalises to (learned
+once with the DLL's own functions; ASCII names within the engine's 259-character limit
+only); each call walks the live dictionary with the engine's comparison and returns the
+node's GetQueueFriendlyVersion. Not found, or a node without a material: the engine's own
+function runs through a trampoline. Nothing about the dictionary is stored, so reloads,
+map changes and removed or duplicated materials need no invalidation. Offline (selftest):
+256,172 lookups in many spellings, the dictionary changed three times under a warm cache,
+same material and same virtual calls every time; found names about 2x faster per call.
+
+Not done: a cache of missing names. It would skip the repeated .vmt probes, but a name can
+appear on disk at any time (downloads, workshop mounts, files copied in), so it would not
+give the engine's answer in every case.
+
+New timers: "load: material .vmt read (find)" (the LoadVMTFile call at 1BAD5) and
+"load: material precache (shader, textures)" (CMaterial vtable slot AE168).

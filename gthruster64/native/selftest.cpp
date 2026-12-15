@@ -886,6 +886,226 @@ static bool TestLightCache()
     return bad == 0;
 }
 
+#include "matcache.h"
+#include <algorithm>
+#include <random>
+#include <vector>
+// Material lookup: the installed materialsystem.dll is loaded and its own FindMaterialEx and
+// the rewrite run on the same fake material system, whose dictionary is a tree of the engine's
+// layout keyed by symbols from the DLL's own symbol table. Names are asked in many spellings
+// (case, backslashes, extensions, '!' prefix, length limit, non-ASCII); every answer and every
+// virtual call must match. Names the engine would load from disk go to a recorder instead (the
+// test has no file system) and must reach it with the caller's arguments. Then the dictionary
+// changes under a warm cache (materials removed, replaced, duplicated) and everything is asked
+// again. Last, the hook goes into the loaded DLL and is called through the engine's entry.
+namespace fakemat
+{
+struct Mat { void** vt; Mat* queued; int id; };
+static int g_virtualCalls;
+static void* Queue(Mat* m) { g_virtualCalls++; return m->queued ? m->queued : m; }
+static void* RealTime(Mat* m) { g_virtualCalls++; return reinterpret_cast<char*>(m) + 1; }
+static void* g_vt[0x300 / 8 + 1];
+struct Rec { void* self; const char* name; const char* group; int context; bool complain; const char* prefix; };
+static Rec g_rec; static int g_recorded;
+static char g_recResult;
+static void* Recorder(void* self, const char* name, const char* group, int context, bool complain, const char* prefix)
+{ g_rec = { self, name, group, context, complain, prefix }; g_recorded++; return &g_recResult; }
+}
+static bool TestMatCache()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: material lookup: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto ms = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\materialsystem.dll"));
+    SetDllDirectoryW(nullptr);
+    if (!ms) { printf("material lookup: FAILED (materialsystem.dll does not load, error %lu)\n", GetLastError()); return false; }
+    const char* why = matcache::CheckSite(ms);
+    expect(!why, why ? why : "");
+    if (why) { printf("material lookup: FAILED\n"); return false; }
+    matcache::Bind(ms);
+    auto orig = reinterpret_cast<matcache::FindFn>(ms + matcache::RvaFind);
+
+    // Materials: the canonical (normalised) names, as the dictionary holds them.
+    fakemat::g_vt[matcache::SlotQueueFriendly] = reinterpret_cast<void*>(&fakemat::Queue);
+    fakemat::g_vt[0x2F0 / 8] = reinterpret_cast<void*>(&fakemat::RealTime);
+    const char* dirs[] = { "models/props_c17/", "models/player/", "models/weapons/v_models/", "maxofs2d/", "", "models/a.b/", "effects/", "models/props/de_inferno/" };
+    std::vector<std::string> names;
+    for (int i = 0; i < 4000; i++) names.push_back(std::string(dirs[i % 8]) + "furniture_" + std::to_string(i * 7919 % 100003) + (i % 5 == 0 ? "_skin1" : ""));
+    names.push_back("x"); names.push_back("a/b.c/d");
+    const int N = static_cast<int>(names.size());
+    static fakemat::Mat mats[8000], queued[8000];
+    for (int i = 0; i < 8000; i++) { mats[i] = { fakemat::g_vt, i % 3 ? &queued[i] : nullptr, i }; queued[i] = { fakemat::g_vt, nullptr, 100000 + i }; }
+    static fakemat::Mat errorMat = { fakemat::g_vt, nullptr, -1 };
+    void* savedError; void* fakeError = &errorMat;
+    const size_t RvaErrorMaterial = 0x20EA488;
+    DWORD old;
+    VirtualProtect(ms + RvaErrorMaterial, 8, PAGE_READWRITE, &old);
+    memcpy(&savedError, ms + RvaErrorMaterial, 8); memcpy(ms + RvaErrorMaterial, &fakeError, 8);
+
+    // The dictionary: CUtlRBTree<MaterialLookup_t, unsigned short> as the engine lays it out.
+    struct Item { uint16_t sym; uint8_t manual; void* mat; };
+    static char sys[0x400];
+    static unsigned char nodes[9000 * matcache::NodeSize];
+    char* dict = sys + matcache::OffDict;
+    auto symOf = [&](const char* s) { uint16_t v; matcache::g_symbol(&v, s); return v; };
+    auto less = [](const Item& a, const Item& b) { return a.manual != b.manual ? a.manual != 0 : a.sym < b.sym; };
+    auto build = [&](std::vector<Item> items, unsigned seed) {
+        std::shuffle(items.begin(), items.end(), std::mt19937(seed));   // tree shape of an insertion order; equal keys go right, as in Insert
+        memset(nodes, 0xEE, sizeof nodes);
+        uint16_t root = 0xFFFF;
+        for (size_t i = 0; i < items.size(); i++)
+        {
+            unsigned char* nd = nodes + i * matcache::NodeSize;
+            *reinterpret_cast<uint16_t*>(nd + matcache::NodeLeft) = 0xFFFF; *reinterpret_cast<uint16_t*>(nd + matcache::NodeRight) = 0xFFFF;
+            *reinterpret_cast<void**>(nd + matcache::NodeMaterial) = items[i].mat;
+            *reinterpret_cast<uint16_t*>(nd + matcache::NodeSymbol) = items[i].sym;
+            nd[matcache::NodeManual] = items[i].manual;
+            if (root == 0xFFFF) { root = uint16_t(i); continue; }
+            uint16_t cur = root;
+            for (;;)
+            {
+                unsigned char* c = nodes + size_t(cur) * matcache::NodeSize;
+                Item ci{ *reinterpret_cast<uint16_t*>(c + matcache::NodeSymbol), c[matcache::NodeManual], nullptr };
+                uint16_t* link = reinterpret_cast<uint16_t*>(c + (less(items[i], ci) ? matcache::NodeLeft : matcache::NodeRight));
+                if (*link == 0xFFFF) { *link = uint16_t(i); break; }
+                cur = *link;
+            }
+        }
+        *reinterpret_cast<void**>(dict + matcache::DictLess) = ms + matcache::RvaLess;
+        *reinterpret_cast<void**>(dict + matcache::DictMemory) = nodes;
+        *reinterpret_cast<uint16_t*>(dict + matcache::DictRoot) = root;
+    };
+    std::vector<Item> items;
+    std::vector<bool> present(N, true), manualToo(N, false);
+    for (int i = 0; i < N; i++)
+    {
+        uint16_t s = symOf(names[i].c_str());
+        items.push_back({ s, 0, i % 97 == 13 ? nullptr : &mats[i] });            // a few nodes without a material
+        if (i % 11 == 0) { items.push_back({ s, 1, &mats[4000 + i] }); manualToo[i] = true; }   // procedural twins ('!' names)
+    }
+    build(items, 1);
+
+    // Spellings of each name the engine normalises to the same dictionary key.
+    auto spell = [&](const std::string& n, int v) {
+        std::string s = n;
+        if (v & 1) for (auto& c : s) if (c >= 'a' && c <= 'z' && ((&c - s.data()) % 3 == 0)) c = char(c - 32);
+        if (v & 2) for (auto& c : s) if (c == '/') c = '\\';
+        if (v & 4) s += (v & 1) ? ".VMT" : ".vmt";
+        return s;
+    };
+    // Engine and rewrite on the same name; disk-bound names go to the recorder from both.
+    int cases = 0, same = 0, recorded = 0;
+    auto ask = [&](const char* q, bool diskBound) {
+        cases++;
+        fakemat::g_virtualCalls = 0; fakemat::g_recorded = 0;
+        void* a = nullptr; int callsA = 0;
+        if (!diskBound) { a = orig(sys, q, "Model textures", 0, false, nullptr); callsA = fakemat::g_virtualCalls; }
+        fakemat::g_virtualCalls = 0;
+        matcache::g_orig = diskBound ? &fakemat::Recorder : orig;
+        void* b = matcache::Fast(sys, q, "Model textures", 7, true, "pre");
+        bool ok;
+        if (diskBound)
+        {
+            ok = b == &fakemat::g_recResult && fakemat::g_recorded == 1 && fakemat::g_rec.self == sys && fakemat::g_rec.name == q &&
+                 !strcmp(fakemat::g_rec.group, "Model textures") && fakemat::g_rec.context == 7 && fakemat::g_rec.complain && !strcmp(fakemat::g_rec.prefix, "pre");
+            recorded += ok;
+        }
+        else ok = a == b && callsA == fakemat::g_virtualCalls;
+        same += ok;
+        if (!ok && getenv("GT64_MAT_DEBUG")) printf("    differs: '%s' %p/%p calls %d/%d\n", q, a, b, callsA, fakemat::g_virtualCalls);
+    };
+    auto pass = [&]() {
+        for (int i = 0; i < N; i++)
+            for (int v = 0; v < 8; v++)
+            {
+                std::string q = spell(names[i], v);
+                bool hasMat = present[i] && i % 97 != 13;
+                ask(q.c_str(), !hasMat);                                     // not in the dictionary, or no material: the engine loads from disk
+                ask(("!" + q).c_str(), false);                               // procedural: found, or the error material
+            }
+        ask("", true); ask("!", false); ask("models/never_made", true); ask("!never_made", false);
+        ask("models/\xC9t\xE9/caf\xE9", true); ask("!models/\xC9t\xE9", false);   // non-ASCII: always the engine's own path
+        std::string longName(258, 'a'); ask(longName.c_str(), true); ask(("!" + std::string(257, 'a')).c_str(), false);
+        ask(std::string(259, 'c').c_str(), true);                                    // the longest name the engine looks up
+        std::string tooLong(260, 'b'); ask(tooLong.c_str(), false); ask(("!" + tooLong).c_str(), false);   // over the limit: the engine returns NULL
+    };
+    pass();
+    int learned = int(matcache::g_learned.load());
+    pass();
+    expect(matcache::g_learned.load() == uint64_t(learned), "names are learned once");
+
+    // The dictionary changes under the warm cache.
+    std::vector<Item> changed;
+    for (int i = 0; i < N; i++)
+    {
+        uint16_t s = symOf(names[i].c_str());
+        if (i % 7 == 3) { present[i] = false; continue; }                               // removed
+        changed.push_back({ s, 0, i % 97 == 13 ? nullptr : &mats[(i % 13 == 0) ? 7999 - i % 3000 : i] });   // some replaced
+        if (i % 29 == 0 && i % 97 != 13) changed.push_back({ s, 0, &queued[i] });     // duplicate keys
+        if (manualToo[i] && i % 2) changed.push_back({ s, 1, &mats[4000 + i] });
+    }
+    build(changed, 2);
+    pass();
+    build(changed, 3);   // same contents, different tree shape (other duplicate found first)
+    pass();
+    expect(same == cases, "every answer and virtual call matches the engine's own lookup (dictionary changed three times)");
+    expect(recorded > 0, "names the engine would load from disk reach the engine's function with the caller's arguments");
+
+    // Speed on found names: the spellings a model build and Lua ask for.
+    build(items, 1);
+    std::fill(present.begin(), present.end(), true);
+    std::vector<std::string> queries;
+    for (int i = 0; i < N; i++) if (i % 97 != 13) queries.push_back(spell(names[i], i % 8));
+    matcache::g_orig = orig;
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+    auto time = [&](matcache::FindFn fn) {
+        QueryPerformanceCounter(&t0);
+        for (int r = 0; r < 20; r++) for (auto& q : queries) fn(sys, q.c_str(), "Model textures", 0, false, nullptr);
+        QueryPerformanceCounter(&t1);
+        return double(t1.QuadPart - t0.QuadPart) * 1e9 / f.QuadPart / (20.0 * queries.size());
+    };
+    time(orig); time(&matcache::Fast);
+    double tOrig = time(orig), tFast = time(&matcache::Fast);
+
+    // Hooked in the loaded DLL: calls through the engine's entry (and through FindMaterial's
+    // virtual call) run the rewrite; names it hands back run the engine's code (trampoline).
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(ms) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(ms); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem != nullptr, "memory near the material system");
+    {
+        // the module's site timer rewrites the LoadVMTFile call inside the function
+        unsigned char saved[4], other[4] = { 0x11, 0x22, 0x33, 0x44 };
+        memcpy(saved, ms + matcache::RvaVmtCall + 1, 4);
+        matcache::Write(ms + matcache::RvaVmtCall + 1, other, 4);
+        expect(!matcache::CheckSite(ms), "a timed LoadVMTFile call still matches");
+        matcache::Write(ms + matcache::RvaVmtCall + 1, saved, 4);
+    }
+    if (mem)
+    {
+        expect(matcache::HookSite(ms, mem), "hook goes in");
+        expect(matcache::CheckSite(ms) != nullptr, "a rewritten function is not rewritten again");
+        static void* sysVt[0x400 / 8];
+        sysVt[0x3B8 / 8] = ms + matcache::RvaFind;
+        *reinterpret_cast<void**>(sys) = sysVt;
+        using FindMaterialFn = void* (*)(void*, const char*, const char*, bool, const char*);
+        auto findMaterial = reinterpret_cast<FindMaterialFn>(ms + 0x1B850);
+        uint64_t hits = matcache::g_hits, passed = matcache::g_passed;
+        fakemat::g_virtualCalls = 0;
+        void* r1 = findMaterial(sys, "Models\\Props_C17\\" "furniture_0_skin1.vmt", "Model textures", false, nullptr);
+        void* r2 = findMaterial(sys, "!no_such_procedural", "Model textures", true, nullptr);
+        expect(r1 == &mats[0] && matcache::g_hits == hits + 1, "a found name is answered by the rewrite through the engine's entry");
+        expect(r2 == reinterpret_cast<char*>(&errorMat) + 1 && matcache::g_passed == passed + 1 && fakemat::g_virtualCalls == 2,
+            "a missing name runs the engine's own code through the trampoline (error material)");
+        expect(matcache::Unhook(ms) && !matcache::CheckSite(ms), "removal restores the original bytes");
+        VirtualFree(mem, 0, MEM_RELEASE);
+    }
+    memcpy(ms + RvaErrorMaterial, &savedError, 8);
+    printf("material lookup: %s (%d/%d lookups identical, %d to the engine's disk path; found names %.0f ns -> %.0f ns per call)\n",
+        bad ? "FAILED" : "engine and rewrite return the same materials", same, cases, recorded, tOrig, tFast);
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -1196,9 +1416,10 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache();
+    bool matOk = TestMatCache();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
-    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && jitOk && newVmOk;
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && matOk && jitOk && newVmOk;
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }
