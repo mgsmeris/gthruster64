@@ -30,7 +30,7 @@ static std::wstring g_root;          // the launcher's folder
 static FILE* g_log = nullptr;
 static const wchar_t* const kLauncher = L"gthruster64-launcher.exe";
 static const wchar_t* const kModule = L"gthruster64-ingame.dll";
-static const wchar_t* const kTool = L"gthruster64.exe";         // overlay and benchmarks
+static const wchar_t* const kTool = L"gthruster64.exe";         // overlay, benchmarks and profile reports
 static const wchar_t* const kTitle = L"gThruster64";
 
 static void Log(const char* fmt, ...)
@@ -540,7 +540,7 @@ static int ShowLauncher(const std::wstring& statusLine)
     }
     u.overlayHeader = Control(L"STATIC", L"Profiler", 0, 0, 0, 10, 10, 0, u.bold);
     u.overlay = Control(L"BUTTON", L"Profiler: overlay and benchmarks", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOverlay);
-    u.overlayNote = Control(L"STATIC", L"Runs with the game: FPS, frame times, draws and shaders over the game; F10 benchmarks", 0, 0, 0, 10, 10, 0);
+    u.overlayNote = Control(L"STATIC", L"F10 in game records a benchmark with a full profile report", 0, 0, 0, 10, 10, 0);
     u.overlayOn = OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")));
     SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
     ShowStates(u.states);
