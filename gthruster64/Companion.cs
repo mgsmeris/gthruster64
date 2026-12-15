@@ -37,6 +37,18 @@ sealed class TelemetryMonitor : IDisposable
     public string LastResultPath, LastError;
     public long LastResultAt;
 
+    // the module's CPU sampler (profiler.h), run while a benchmark records
+    ProfileReader profile;
+    ProfileData profData;
+    List<ModInfo> profModules;
+    long modulesAt;
+    /// <summary>The HTML report of the last recording: written in the background after the stop.</summary>
+    public volatile string LastReportPath, LastReportError;
+    public volatile bool WritingReport;
+    public Task ReportTask = Task.CompletedTask;
+    /// <summary>Whose modules name the samples; 0: the game's (tests use their own process).</summary>
+    public int ModulesPid;
+
     public volatile string Status = "waiting for telemetry";
     /// <summary>Where F10 benchmarks are saved; null: Bench.CapturesDir().</summary>
     public string SaveDir;
@@ -53,6 +65,7 @@ sealed class TelemetryMonitor : IDisposable
 
     public bool Connected { get { lock (gate) return reader != null && state != null; } }
     public bool Benchmarking { get { lock (gate) return bench != null; } }
+    public bool Profiling { get { lock (gate) return bench != null && profile != null; } }
     public double QpcFrequency { get { lock (gate) return state != null && state.QpcFrequency > 0 ? state.QpcFrequency : Stopwatch.Frequency; } }
 
     public TmState State { get { lock (gate) return state; } }
@@ -131,6 +144,12 @@ sealed class TelemetryMonitor : IDisposable
                         }
                     }
                     if (bench != null) { bench.Frames.AddRange(frames); bench.Add(events); }
+                    if (bench != null && profile != null)
+                    {
+                        profile.Poll(profData);
+                        // the game's modules, to name the samples (refreshed: the game may be gone at the stop)
+                        if (now - modulesAt > 5000) { modulesAt = now; var m = ProfileReport.Modules(ModulesPid > 0 ? ModulesPid : reader.Pid); if (m.Count > 0) profModules = m; }
+                    }
                 }
             }
 
@@ -148,17 +167,27 @@ sealed class TelemetryMonitor : IDisposable
     {
         lock (gate)
         {
+            profile?.Stop(); profile?.Dispose(); profile = null;
             reader?.Dispose(); reader = null; state = null;
             written = 0; recent.Clear(); CompiledTotal = FromCacheTotal = PrefetchedTotal = 0;
         }
         Status = why;
     }
 
-    /// <summary>F10: starts a benchmark of the running session, or stops and saves it.</summary>
+    /// <summary>
+    /// F10: starts a recording of the running session (frames, events and the module's CPU
+    /// samples of the game and render threads), or stops it and saves NAME.bench.json,
+    /// NAME.frames.csv and the report NAME.html (written in the background).
+    /// </summary>
     public void ToggleBenchmark()
     {
         BenchRecorder done = null;
+        ProfileData prof = null;
+        List<ModInfo> mods = null;
         long lost = 0;
+        double qpcFreq;
+        TmState st;
+        int pid;
         lock (gate)
         {
             if (reader == null) return;
@@ -166,20 +195,53 @@ sealed class TelemetryMonitor : IDisposable
             {
                 bench = new BenchRecorder(state, Bench.DefaultName(), reader.FramesLost);
                 BenchClock.Restart();
+                LastReportPath = null; LastReportError = null;
+                string why = null;
+                profile ??= ProfileReader.Open(reader.Pid, out why);
+                if (profile != null)
+                {
+                    profData = new ProfileData();
+                    profModules = ProfileReport.Modules(ModulesPid > 0 ? ModulesPid : reader.Pid); modulesAt = Environment.TickCount64;
+                    profile.Start();
+                }
+                else Console.WriteLine($"profile: {why}; recording frames only");
                 return;
             }
             done = bench; bench = null; lost = reader.FramesLost;
             BenchClock.Stop();
+            if (profile != null) { profile.Poll(profData); profile.Stop(); prof = profData; profData = null; }
+            var m = ProfileReport.Modules(ModulesPid > 0 ? ModulesPid : reader.Pid);
+            mods = m.Count > 0 ? m : profModules;
+            qpcFreq = state != null && state.QpcFrequency > 0 ? state.QpcFrequency : Stopwatch.Frequency;
+            st = state; pid = reader.Pid;
         }
+        BenchResult r;
+        string path;
         try
         {
-            var (r, path) = done.Finish(SaveDir ?? Bench.CapturesDir(), lost);
+            (r, path) = done.Finish(SaveDir ?? Bench.CapturesDir(), lost);
             lock (gate) { LastResult = r; LastResultPath = path; LastError = null; LastResultAt = Environment.TickCount64; }
+            Console.WriteLine($"Saved {path}");
         }
         catch (Exception ex)
         {
             lock (gate) { LastResult = null; LastError = ex.Message; LastResultAt = Environment.TickCount64; }
+            return;
         }
+        if (done.Frames.Count < 2) return;
+        var html = Path.Combine(Path.GetDirectoryName(path)!, r.Name + ".html");
+        WritingReport = true;
+        ReportTask = Task.Run(() =>
+        {
+            try
+            {
+                ProfileReport.Write(html, r.Name, done.Frames, done.Events, prof, mods ?? new(), st, qpcFreq, r);
+                LastReportPath = html;
+                Console.WriteLine($"Report {html}");
+            }
+            catch (Exception ex) { LastReportError = ex.Message; Console.WriteLine($"report not written: {ex.Message}"); }
+            finally { WritingReport = false; LastResultAt = Environment.TickCount64; }
+        });
     }
 
     public void Dispose()
@@ -187,7 +249,7 @@ sealed class TelemetryMonitor : IDisposable
         disposed = true;
         thread.Join(500);
         if (Benchmarking) ToggleBenchmark();       // a running benchmark is saved
-        Close("closed");
+        ReportTask.Wait(60000);        Close("closed");
         if (Current == this) Current = null;
     }
 

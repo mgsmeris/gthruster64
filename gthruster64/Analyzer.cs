@@ -485,7 +485,7 @@ static class Analyzer
     }
 
     /// <summary>Per-frame CPU of a thread's samples by function: self (leaf) and inclusive (on the stack once).</summary>
-    static HotOut HotFunctions(IEnumerable<Sample> samples, Symbolizer sym, double interval, int nFrames)
+    internal static HotOut HotFunctions(IEnumerable<Sample> samples, Symbolizer sym, double interval, int nFrames)
     {
         var self = new Dictionary<string, int>(); var incl = new Dictionary<string, int>();
         var seen = new HashSet<string>(); int n = 0;
@@ -726,6 +726,8 @@ sealed class ReportOut
     public GcOut gc;
     public string[] diag;
     public HotOut renderHot, gameHot;
+    public SiteOut[] stages;    // the in-game profiler's report: telemetry averages per frame
+    public string[] notes;
 }
 sealed class GcOut { public GcPhaseOut[] phases; public double heapMinMb, heapMaxMb; public int strings; }
 sealed class GcPhaseOut { public string phase; public int count; public double totalMs, maxMs, spikeMs; }

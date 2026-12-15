@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace GThruster64;
@@ -236,7 +237,151 @@ static class SelfTest
             Check(fpsLine.TrimEnd().EndsWith("B") && fpsLine.Contains('%'), "compare table: delta, % change and the better run", fpsLine.Trim());
             try { Directory.Delete(dir, true); } catch { }
         }
+        RunProfile(pid + 10);
         return Finish();
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll")] static extern bool FreeLibrary(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr h, string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+
+    /// <summary>The in-game profiler's side: the sample ring, naming addresses, and the report.</summary>
+    static unsafe void RunProfile(int pid)
+    {
+        Console.WriteLine("profile:");
+        Check(sizeof(PfHeader) == 96 && sizeof(PfSample) == 544 && Pf.BlockSize == 96 + 8192 * 544 &&
+              Marshal.OffsetOf<PfHeader>("Request") == 32 && Marshal.OffsetOf<PfHeader>("KeepAliveMs") == 40 &&
+              Marshal.OffsetOf<PfHeader>("SampleCount") == 56 && Marshal.OffsetOf<PfSample>("Pc") == 32,
+            "profile struct sizes and offsets match profiler.h", $"header {sizeof(PfHeader)}, sample {sizeof(PfSample)}");
+        Check(ProfileReader.Open(pid, out var why0) == null && why0 != null, "no profile block: no reader", why0);
+
+        // addresses with known names: exports of kernel32 and ntdll in this process
+        IntPtr k32 = GetModuleHandleW("kernel32.dll"), nt = GetModuleHandleW("ntdll.dll");
+        ulong Exp(IntPtr m, string n, int off) => (ulong)GetProcAddress(m, n) + (ulong)off;
+        ulong leafGame = Exp(k32, "GetCurrentProcessId", 2), callerGame = Exp(k32, "GetProcAddress", 8);
+        ulong leafRender = Exp(k32, "QueryPerformanceCounter", 3), wait = Exp(nt, "NtWaitForSingleObject", 0x14);
+        var mods = ProfileReport.Modules(Environment.ProcessId);
+
+        // ---- the ring: request, keep-alive, samples, stop
+        using (var w = new ProfileWriter(pid))
+        {
+            using var r = ProfileReader.Open(pid, out var why);
+            Check(r != null, "the reader opens the profile block and wake event", why ?? "");
+            if (r == null) return;
+            Check(!w.Requested, "idle until a recording starts");
+            r.Start();
+            Check(w.Requested && w.WaitWake(1000) && Math.Abs(w.KeepAlive - Environment.TickCount64) < 2000, "start: request, keep-alive and the wake event");
+            var data = new ProfileData();
+            for (int i = 0; i < 100; i++) w.Write(i % 2 == 0 ? Pf.RoleGame : Pf.RoleRender, i % 2 == 0 ? 11u : 22u, 1000 + i,
+                i % 2 == 0 ? new[] { leafGame, callerGame } : new[] { leafRender });
+            int got = r.Poll(data);
+            Check(got == 100 && data.Samples.Count == 100 && data.Table.Stacks.Count == 2 && data.Samples[0].Qpc == 1000 &&
+                  data.Samples[1].Role == Pf.RoleRender && data.Samples[1].Tid == 22 && data.Table.Stacks[data.Samples[0].Stack].SequenceEqual(new[] { leafGame, callerGame }),
+                "100 samples round trip, stacks interned", $"{got} read, {data.Table.Stacks.Count} distinct stacks");
+            Check(data.Taken == 100 && data.QpcFrequency == Stopwatch.Frequency && data.GameTid == 11 && data.RenderTid == 22, "sampler counters and thread ids");
+            for (int i = 0; i < Pf.SampleCapacity + 50; i++) w.Write(Pf.RoleGame, 11, 5000 + i, new[] { leafGame });
+            var data2 = new ProfileData();
+            r.Poll(data2);
+            // 8242 written past the reader: 50 overwritten; the oldest left shares its slot with the next write (dropped)
+            Check(data2.Lost == 50 && data2.Torn == 1 && data2.Samples.Count == Pf.SampleCapacity - 1, "a reader a whole ring behind loses the overwritten samples",
+                $"lost {data2.Lost}, torn {data2.Torn}, read {data2.Samples.Count}");
+            r.Stop();
+            Check(!w.Requested, "stop clears the request");
+        }
+
+        // ---- naming: an export, a wait, and the module's own functions from its PDB
+        {
+            var cap = new Capture { Modules = mods, Stacks = new() { new[] { leafGame, callerGame }, new[] { wait, callerGame } } };
+            var sym = new Symbolizer(cap); sym.Precompute();
+            var a = sym.Stack(0);
+            Check(a.Frames.Length == 2 && a.Frames[1] == "kernel32!GetCurrentProcessId" && a.Frames[0] == "kernel32!GetProcAddress",
+                "addresses in a loaded module are named (root first)", string.Join(" <- ", a.Frames));
+            var b = sym.Stack(1);
+            Check(b.Frames[^1] == "ntdll!NtWaitForSingleObject" && ProfileReport.WaitKind(b) == Cat.WSync && ProfileReport.WaitKind(a) == -1,
+                "a sample in a wait is a wait, not CPU", b.Frames[^1]);
+            var dll = Path.Combine(AppContext.BaseDirectory, "gthruster64-ingame.dll");
+            if (File.Exists(dll) && File.Exists(Path.ChangeExtension(dll, ".pdb")))
+            {
+                IntPtr h = LoadLibraryExW(dll, IntPtr.Zero, 0x1);   // DONT_RESOLVE_DLL_REFERENCES: mapped, DllMain not run
+                ulong f = h != IntPtr.Zero ? (ulong)GetProcAddress(h, "GtOptionLookupNs") : 0;
+                var cap2 = new Capture { Modules = new() { new ModInfo((ulong)h, (ulong)h + 0x4000000, dll) }, Stacks = new() { new[] { f + 4 } } };
+                var sym2 = new Symbolizer(cap2); sym2.Precompute();
+                string n = sym2.Stack(0).Frames[0];
+                Check(f != 0 && n == "gthruster64-ingame!GtOptionLookupNs", "the module's functions are named from its PDB", n);
+                if (h != IntPtr.Zero) FreeLibrary(h);
+            }
+            else Console.WriteLine("  skip  gthruster64-ingame.dll with its PDB is not beside this tool");
+        }
+
+        // ---- a report from synthetic frames and samples
+        var dir = Path.Combine(Path.GetTempPath(), "gthruster64-profiletest-" + Environment.ProcessId);
+        try
+        {
+            long freq = Stopwatch.Frequency, q = 1_000_000;
+            var frames = new List<TmFrame>();
+            var prof = new ProfileData { QpcFrequency = freq, Taken = 4200, SuspendedTicks = 4200 * freq / 100000, WorkTicks = 4200 * freq / 50000 };
+            for (int i = 0; i < 300; i++)
+            {
+                float ms = i == 150 ? 40 : 7;
+                long start = q;
+                q += (long)(ms * freq / 1000);
+                frames.Add(new TmFrame { Seq = i, QpcEnd = q, FrameMs = ms, GameMs = ms - 1, DrawMs = 3, Draws = 2000 });
+                for (long t = start; t < q; t += freq / 1000)
+                {
+                    // the game thread: mostly GetCurrentProcessId under GetProcAddress, a fifth of it waiting
+                    bool waiting = (t / (freq / 1000)) % 5 == 0;
+                    prof.Add(t, Pf.RoleGame, 11, waiting ? new[] { wait, callerGame } : new[] { leafGame, callerGame }, false);
+                    prof.Add(t + 1, Pf.RoleRender, 22, new[] { leafRender, callerGame }, false);
+                }
+            }
+            var state = new TmState { ProcessId = 1234, Renderer = Tm.RendererD3D12, Map = "gm_test", QpcFrequency = freq };
+            var bench = Bench.Compute(frames, state); bench.Name = "profiletest";
+            var rep = ProfileReport.Build("profiletest", frames, new List<TmEvent>(), prof, mods, state, freq, bench, out _);
+            Check(rep.gameHot?.self.Length > 0 && rep.gameHot.self[0].s == "kernel32!GetCurrentProcessId" &&
+                  rep.gameHot.inclusive.Any(x => x.s == "kernel32!GetProcAddress") && !rep.gameHot.self.Any(x => x.s.Contains("NtWait")),
+                "game thread's hottest functions: self and inclusive, waits left out", rep.gameHot?.self.FirstOrDefault()?.s ?? "none");
+            Check(rep.renderHot?.self.Length > 0 && rep.renderHot.self[0].s == "kernel32!QueryPerformanceCounter", "render thread's hottest functions",
+                rep.renderHot?.self.FirstOrDefault()?.s ?? "none");
+            double cpuPerFrame = rep.gameHot.cpuMsPerFrame, waitShare = rep.frames.Average(f => f.w[Cat.WSync] / f.d);
+            Check(Math.Abs(cpuPerFrame - 0.8 * 7.1) < 0.6 && Math.Abs(waitShare - 0.2) < 0.06,
+                "frames split into CPU and waits by the samples", $"cpu {cpuPerFrame:0.00} ms per frame, wait share {waitShare:0.00}");
+            Check(rep.stats.frames == 300 && rep.stats.spikes == 1 && rep.frames[150].spike && rep.flame?.c?.Length > 0, "frame statistics, spike and flame graph");
+            var html = ProfileReport.Write(Path.Combine(dir, "profiletest.html"), "profiletest", frames, new List<TmEvent>(), prof, mods, state, freq, bench);
+            var text = File.ReadAllText(html);
+            Check(text.Contains("kernel32!GetCurrentProcessId") && text.Contains("kernel32!QueryPerformanceCounter") && text.Contains("id=\"hotGame\"") &&
+                  text.Contains("gameHot") && !text.Contains("/*__DATA__*/null"), "the HTML report holds the data and the hottest function tables", html);
+
+            // ---- the companion's F10: frames, events and the module's samples into the three files
+            int pid2 = pid + 1;
+            using (var tw = new TelemetryWriter(pid2))
+            using (var pw = new ProfileWriter(pid2))
+            using (var mon = new TelemetryMonitor(pid2, hotkey: false) { SaveDir = dir, ModulesPid = Environment.ProcessId })
+            {
+                for (int i = 0; i < 100 && !mon.Connected; i++) Thread.Sleep(20);
+                mon.ToggleBenchmark();
+                bool requested = pw.Requested && mon.Profiling;
+                for (int i = 0; i < 200; i++)
+                {
+                    var f = new TmFrame { FrameMs = 7 };
+                    tw.WriteFrame(f);
+                    pw.Write(Pf.RoleGame, 11, Stopwatch.GetTimestamp(), new[] { leafGame, callerGame });
+                    pw.Write(Pf.RoleRender, 22, Stopwatch.GetTimestamp(), new[] { leafRender });
+                    if (i % 20 == 0) Thread.Sleep(20);
+                }
+                Thread.Sleep(100);
+                mon.ToggleBenchmark();
+                bool stopped = !pw.Requested;
+                mon.ReportTask.Wait(60000);
+                var name = mon.LastResult?.Name ?? "?";
+                var h = mon.LastReportPath;
+                bool three = File.Exists(Path.Combine(dir, name + ".bench.json")) && File.Exists(Path.Combine(dir, name + ".frames.csv")) && h != null && File.Exists(h);
+                Check(requested && stopped && three && File.ReadAllText(h).Contains("kernel32!GetCurrentProcessId"),
+                    "F10 in the companion: profiling on, then NAME.bench.json, NAME.frames.csv and NAME.html with named functions",
+                    $"requested {requested}, stopped {stopped}, files {three}: {h ?? mon.LastReportError ?? "no report"}");
+            }
+        }
+        finally { if (Environment.GetEnvironmentVariable("GT64_KEEP_REPORTS") != "1") try { Directory.Delete(dir, true); } catch { } }
     }
 
     static int Finish()
