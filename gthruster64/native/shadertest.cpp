@@ -54,6 +54,13 @@ static std::string One(const std::vector<uint32_t>& code, const sm3::Options& o,
     sm3::Info info;
     if (!sm3::Translate(code.data(), code.size(), o, hlsl, info, err)) return "translate: " + err;
     if (hlslOut) *hlslOut = hlsl;
+    // constIB clear: the device skips writing ci[] and cb, so the shader must not read them
+    if (!info.constIB)
+    {
+        size_t uses = 0;
+        for (size_t p = hlsl.find("ci["); p != std::string::npos; p = hlsl.find("ci[", p + 1)) uses++;
+        if (uses > 1 || hlsl.find("(cb ") != std::string::npos) return "info: integer or bool constants read with constIB clear";
+    }
     ID3DBlob *blob = nullptr, *msg = nullptr;
     HRESULT hr = g_compile(hlsl.data(), hlsl.size(), "d9", nullptr, nullptr, "main", info.pixel ? "ps_5_0" : "vs_5_0",
                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &msg);

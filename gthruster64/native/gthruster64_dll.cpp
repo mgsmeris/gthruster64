@@ -2150,17 +2150,20 @@ static void LogD3d9()
     if (d12::g_devices)
     {
         // per 30 s window: what the D3D12 device did, and its first-use costs
-        static uint64_t last[13];
+        static uint64_t last[15];
         auto& s = d12::g_stats;
-        uint64_t now[13] = { s.draws, s.drawsSkipped, s.shadersCompiled, s.shaderMs, s.psoCreated, s.psoMs, s.uploads, s.uploadBytes, s.flushes, s.waits, s.csChunks, s.csWaits, s.csWaitNs };
-        uint64_t d[13];
-        for (int i = 0; i < 13; i++) { d[i] = now[i] - last[i]; last[i] = now[i]; }
+        uint64_t now[15] = { s.draws, s.drawsSkipped, s.shadersCompiled, s.shaderMs, s.psoCreated, s.psoMs, s.uploads, s.uploadBytes, s.flushes, s.waits, s.csChunks, s.csWaits, s.csWaitNs,
+                             s.lists, s.emitNs };
+        uint64_t d[15];
+        for (int i = 0; i < 15; i++) { d[i] = now[i] - last[i]; last[i] = now[i]; }
         Log("d3d12: %llu draws (%llu skipped: no shader), %llu shader variants compiled in %llu ms, %llu pipeline states in %llu ms, "
             "%llu uploads (%.1f MB), %llu submits, %llu CPU waits on the GPU",
             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] / 1048576.0, d[8], d[9]);
         if (d12::g_threaded)
             Log("d3d12: command stream: %llu chunks to the worker; the game waited for it %llu times, %.1f ms in all (frame pacing included)",
                 d[10], d[11], d[12] / 1e6);
+        if (d12::g_listThreads > 0)
+            Log("d3d12: parallel command lists: %llu lists built by %d emitter threads in %.1f ms", d[13], d12::g_listThreads, d[14] / 1e6);
         return;
     }
     if (!d3dl::g_layered) return;
@@ -2197,6 +2200,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
             HMODULE pinned;
             d12::g_log = [](const char* line) { Log("%s", line); };
             d12::g_threaded = OptionOn("render_d3d12_thread");   // D3D12 work on a thread of its own (command stream)
+            if (!OptionIs("render_d3d12_lists", '0'))            // D3D12 command lists built by emitter threads
+                d12::g_listThreads = int((std::min)(2u, (std::max)(1u, std::thread::hardware_concurrency() / 4)));
             d3dl::g_replace = [](IDirect3D9* sys) -> IDirect3D9* { return new d12::Direct3D9(sys); };
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
                 Log("d3d12: not armed (could not pin the module)");

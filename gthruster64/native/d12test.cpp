@@ -712,6 +712,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--debug")) d12::g_debugLayer = true;
         else if (!strcmp(argv[i], "--msaa")) msaa = true;
         else if (!strcmp(argv[i], "--threaded")) d12::g_threaded = true;
+        else if (!strcmp(argv[i], "--lists") && i + 1 < argc) d12::g_listThreads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
     }
     d12::g_log = [](const char* s) { printf("  [d12] %s\n", s); };
@@ -737,7 +738,7 @@ int main(int argc, char** argv)
         d12::g_threaded = true;
         dev = MakeDevice(ours, MakeWindow(), msaa);   // a window of its own: the old swap chain may still hold the first
         if (!dev || d12::g_fallbacks) { printf("the threaded Direct3D 12 device was not created\n"); return 2; }
-        for (int round = 0; round < 2; round++) rT = Bench(dev, 100, bench, &busy);
+        for (int round = 0; round < 2; round++) { if (round) d12::g_stats.emitNs = 0; rT = Bench(dev, 100, bench, &busy); }
         auto& st = d12::g_stats;
         auto* cs = static_cast<d12::Device9*>(dev)->cs;
         printf("submission, %d draws per frame, 100 frames, ms per frame on the calling thread:\n", bench);
@@ -745,6 +746,9 @@ int main(int argc, char** argv)
         printf("  Direct3D 12 threaded %.2f per frame, of which recording %.2f (the rest waits for the worker)\n", rT, busy);
         printf("d3d12: %llu submits, %llu CPU waits on the GPU; command stream %llu chunks, %llu caller waits\n", (unsigned long long)st.flushes.load(), (unsigned long long)st.waits.load(),
                (unsigned long long)cs->chunks.load(), (unsigned long long)cs->waits.load());
+        if (d12::g_listThreads > 0)
+            printf("parallel lists: %d emitter threads, %llu lists, emitters busy %.2f ms per frame (threaded run, all threads)\n", d12::g_listThreads,
+                   (unsigned long long)st.lists.load(), st.emitNs.load() / 1e6 / 105.0);
         dev->Release(); ref->Release(); ours->Release();
         return 0;
     }

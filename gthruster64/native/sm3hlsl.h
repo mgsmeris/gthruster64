@@ -52,6 +52,7 @@ struct Info
     uint32_t writesColor = 0;        // oC# written
     bool writesDepth = false;
     int constF = 0;                  // float constants read: c0 .. c[constF-1] (all with relative addressing)
+    bool constIB = false;            // integer or bool constants read from the constant buffer
 };
 
 namespace detail
@@ -129,6 +130,7 @@ public:
         info.writesColor = m_colorOut;
         info.writesDepth = m_depthOut;
         info.constF = m_constF;
+        info.constIB = m_constIB;
         return true;
     }
 
@@ -153,6 +155,7 @@ private:
     std::string m_main, m_subs, m_protos, *m_body = nullptr;
     bool m_inf = false;   // the shader has an op that can make an infinity (rcp, rsq, log, exp, pow, nrm)
     int m_constF = 0;     // float constants read
+    bool m_constIB = false;   // ci[] or cb read
     bool m_inSub = false;
     int m_depth = 1, m_loops = 0;
     std::vector<std::string> m_loopStep;
@@ -302,6 +305,7 @@ private:
             snprintf(b, sizeof b, "oT%d", n); return b;
         case R_CONSTINT:
             if (n < 16 && m_defI[n]) { snprintf(b, sizeof b, "cid%d", n); return b; }
+            m_constIB = true;
             snprintf(b, sizeof b, "ci[%d]", n); return b;
         case R_COLOROUT: snprintf(b, sizeof b, "oC%d", n); return b;
         case R_DEPTHOUT: return "oDepth";
@@ -369,6 +373,7 @@ private:
         if (p.type() == R_CONSTBOOL)
         {
             if (n < 16 && m_defB[n]) return "cbd" + std::to_string(n);
+            m_constIB = true;
             return "((cb >> " + std::to_string(n) + ") & 1)";
         }
         if (p.type() == R_PREDICATE)

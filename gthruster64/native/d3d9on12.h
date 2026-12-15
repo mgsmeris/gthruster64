@@ -64,6 +64,7 @@ struct Stats
 {
     std::atomic<uint64_t> draws, drawsSkipped, psoCreated, shadersCompiled, shaderMs, psoMs, uploads, uploadBytes, flushes, waits;
     std::atomic<uint64_t> csChunks, csWaits, csWaitNs;   // threaded mode: chunks handed over, caller waits and their time
+    std::atomic<uint64_t> lists, emitNs;                 // command lists executed; time the emitter threads spent building them
 };
 inline Stats g_stats;
 
@@ -674,6 +675,7 @@ struct PsoKeyEq { bool operator()(const PsoKey& a, const PsoKey& b) const { retu
 //  - The caller stays at most one frame ahead of the worker.
 inline bool g_threaded = false;
 inline thread_local bool t_onWorker = false;
+inline thread_local const void* t_held = nullptr;   // the device whose lock this thread holds for a whole chunk
 
 class Device9;
 struct DevLock
@@ -841,6 +843,276 @@ struct RecGuard
     RecGuard& operator=(const RecGuard&) = delete;
 };
 
+// ---------------------------------------------------------------- parallel command lists
+
+// With g_listThreads > 0 the thread that runs the device (the worker, or the caller in
+// immediate mode) does not call D3D12 list methods itself. It records them as data into
+// segments of a few hundred draws; emitter threads replay each segment into a command list of
+// its own, and Submit executes the lists in order. The recording thread keeps everything that
+// depends on order (state, transitions, descriptor and upload allocation); the emitters only
+// pay the driver's cost of building the lists.
+inline int g_listThreads = 0;
+
+class CmdRec
+{
+public:
+    ID3D12GraphicsCommandList* direct = nullptr;   // set: calls go straight to this list
+    uint32_t draws = 0;
+    void Clear() { used = 0; draws = 0; }
+    bool Empty() const { return used == 0; }
+
+    void SetPipelineState(ID3D12PipelineState* p) { if (direct) return direct->SetPipelineState(p); Put<PPtr>(kPso)->p = p; }
+    void SetGraphicsRootSignature(ID3D12RootSignature* r) { if (direct) return direct->SetGraphicsRootSignature(r); Put<PPtr>(kRoot)->p = r; }
+    void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY t) { if (direct) return direct->IASetPrimitiveTopology(t); Put<PU>(kTopo)->a = UINT(t); }
+    void IASetVertexBuffers(UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v)
+    {
+        if (direct) return direct->IASetVertexBuffers(start, n, v);
+        auto* o = Put<PUU>(kVb, n * sizeof *v); o->a = start; o->b = n; memcpy(Extra(o), v, n * sizeof *v);
+    }
+    void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* v) { if (direct) return direct->IASetIndexBuffer(v); Put<D3D12_INDEX_BUFFER_VIEW>(kIb)[0] = *v; }
+    void RSSetViewports(UINT n, const D3D12_VIEWPORT* v) { if (direct) return direct->RSSetViewports(n, v); auto* o = Put<PU>(kVp, n * sizeof *v); o->a = n; memcpy(Extra(o), v, n * sizeof *v); }
+    void RSSetScissorRects(UINT n, const D3D12_RECT* r) { if (direct) return direct->RSSetScissorRects(n, r); auto* o = Put<PU>(kSc, n * sizeof *r); o->a = n; memcpy(Extra(o), r, n * sizeof *r); }
+    void OMSetRenderTargets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* h, BOOL single, const D3D12_CPU_DESCRIPTOR_HANDLE* ds)
+    {
+        if (direct) return direct->OMSetRenderTargets(n, h, single, ds);
+        UINT m = single ? (n ? 1 : 0) : n;
+        auto* o = Put<PRt>(kRt, m * sizeof *h); o->n = n; o->single = single; o->ds = ds ? *ds : D3D12_CPU_DESCRIPTOR_HANDLE{}; o->hasDs = ds != nullptr;
+        if (m) memcpy(Extra(o), h, m * sizeof *h);
+    }
+    void OMSetStencilRef(UINT r) { if (direct) return direct->OMSetStencilRef(r); Put<PU>(kStRef)->a = r; }
+    void OMSetBlendFactor(const FLOAT f[4]) { if (direct) return direct->OMSetBlendFactor(f); memcpy(Put<PF4>(kBlendF)->f, f, 16); }
+    void SetGraphicsRootConstantBufferView(UINT p, D3D12_GPU_VIRTUAL_ADDRESS a) { if (direct) return direct->SetGraphicsRootConstantBufferView(p, a); auto* o = Put<PU64>(kCbv); o->a = p; o->v = a; }
+    void SetGraphicsRootDescriptorTable(UINT p, D3D12_GPU_DESCRIPTOR_HANDLE h) { if (direct) return direct->SetGraphicsRootDescriptorTable(p, h); auto* o = Put<PU64>(kTable); o->a = p; o->v = h.ptr; }
+    void SetGraphicsRoot32BitConstants(UINT p, UINT n, const void* d, UINT off)
+    {
+        if (direct) return direct->SetGraphicsRoot32BitConstants(p, n, d, off);
+        auto* o = Put<PUUU>(kRoot32, n * 4); o->a = p; o->b = n; o->c = off; memcpy(Extra(o), d, n * 4);
+    }
+    void DrawInstanced(UINT v, UINT i, UINT sv, UINT si)
+    {
+        draws++;
+        if (direct) return direct->DrawInstanced(v, i, sv, si);
+        auto* o = Put<PDraw>(kDraw); o->a = v; o->b = i; o->c = sv; o->d = 0; o->e = si;
+    }
+    void DrawIndexedInstanced(UINT n, UINT i, UINT si, INT base, UINT sinst)
+    {
+        draws++;
+        if (direct) return direct->DrawIndexedInstanced(n, i, si, base, sinst);
+        auto* o = Put<PDraw>(kDrawIdx); o->a = n; o->b = i; o->c = si; o->d = base; o->e = sinst;
+    }
+    void ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER* b) { if (direct) return direct->ResourceBarrier(n, b); auto* o = Put<PU>(kBarrier, n * sizeof *b); o->a = n; memcpy(Extra(o), b, n * sizeof *b); }
+    void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE h, const FLOAT c[4], UINT n, const D3D12_RECT* r)
+    {
+        if (direct) return direct->ClearRenderTargetView(h, c, n, r);
+        auto* o = Put<PClear>(kClearRt, n * sizeof *r); o->h = h; memcpy(o->c, c, 16); o->n = n; if (n) memcpy(Extra(o), r, n * sizeof *r);
+    }
+    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f, FLOAT z, UINT8 s, UINT n, const D3D12_RECT* r)
+    {
+        if (direct) return direct->ClearDepthStencilView(h, f, z, s, n, r);
+        auto* o = Put<PClear>(kClearDs, n * sizeof *r); o->h = h; o->c[0] = z; o->flags = UINT(f); o->stencil = s; o->n = n; if (n) memcpy(Extra(o), r, n * sizeof *r);
+    }
+    void CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box)
+    {
+        if (direct) return direct->CopyTextureRegion(dst, x, y, z, src, box);
+        auto* o = Put<PCopyTex>(kCopyTex); o->dst = *dst; o->src = *src; o->x = x; o->y = y; o->z = z; o->hasBox = box != nullptr; if (box) o->box = *box;
+    }
+    void CopyBufferRegion(ID3D12Resource* d, UINT64 dOff, ID3D12Resource* s, UINT64 sOff, UINT64 n)
+    {
+        if (direct) return direct->CopyBufferRegion(d, dOff, s, sOff, n);
+        auto* o = Put<PCopyBuf>(kCopyBuf); o->d = d; o->s = s; o->dOff = dOff; o->sOff = sOff; o->n = n;
+    }
+    void CopyResource(ID3D12Resource* d, ID3D12Resource* s) { if (direct) return direct->CopyResource(d, s); auto* o = Put<PCopyBuf>(kCopyRes); o->d = d; o->s = s; }
+    void ResolveSubresource(ID3D12Resource* d, UINT ds, ID3D12Resource* s, UINT ss, DXGI_FORMAT f)
+    {
+        if (direct) return direct->ResolveSubresource(d, ds, s, ss, f);
+        auto* o = Put<PCopyBuf>(kResolve); o->d = d; o->s = s; o->dOff = ds; o->sOff = ss; o->n = UINT64(f);
+    }
+    void BeginQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) { if (direct) return direct->BeginQuery(h, t, i); auto* o = Put<PQuery>(kBeginQ); o->h = h; o->t = t; o->i = i; }
+    void EndQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) { if (direct) return direct->EndQuery(h, t, i); auto* o = Put<PQuery>(kEndQ); o->h = h; o->t = t; o->i = i; }
+    void ResolveQueryData(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i, UINT n, ID3D12Resource* d, UINT64 off)
+    {
+        if (direct) return direct->ResolveQueryData(h, t, i, n, d, off);
+        auto* o = Put<PQuery>(kResolveQ); o->h = h; o->t = t; o->i = i; o->n = n; o->d = d; o->off = off;
+    }
+
+    // Issues the recorded commands on l (any thread; the recorder is not touched meanwhile).
+    void Replay(ID3D12GraphicsCommandList* l) const
+    {
+        for (const uint8_t *p = mem.get(), *e = p + used; p < e;)
+        {
+            const Hdr& h = *reinterpret_cast<const Hdr*>(p);
+            const uint8_t* b = p + sizeof(Hdr);
+            p += h.size;
+            switch (h.op)
+            {
+            case kPso: l->SetPipelineState(static_cast<ID3D12PipelineState*>(As<PPtr>(b)->p)); break;
+            case kRoot: l->SetGraphicsRootSignature(static_cast<ID3D12RootSignature*>(As<PPtr>(b)->p)); break;
+            case kTopo: l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(As<PU>(b)->a)); break;
+            case kVb: { auto* o = As<PUU>(b); l->IASetVertexBuffers(o->a, o->b, reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(Extra(o))); break; }
+            case kIb: l->IASetIndexBuffer(As<D3D12_INDEX_BUFFER_VIEW>(b)); break;
+            case kVp: { auto* o = As<PU>(b); l->RSSetViewports(o->a, reinterpret_cast<const D3D12_VIEWPORT*>(Extra(o))); break; }
+            case kSc: { auto* o = As<PU>(b); l->RSSetScissorRects(o->a, reinterpret_cast<const D3D12_RECT*>(Extra(o))); break; }
+            case kRt:
+            {
+                auto* o = As<PRt>(b);
+                l->OMSetRenderTargets(o->n, o->n ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(Extra(o)) : nullptr, o->single, o->hasDs ? &o->ds : nullptr);
+                break;
+            }
+            case kStRef: l->OMSetStencilRef(As<PU>(b)->a); break;
+            case kBlendF: l->OMSetBlendFactor(As<PF4>(b)->f); break;
+            case kCbv: { auto* o = As<PU64>(b); l->SetGraphicsRootConstantBufferView(o->a, o->v); break; }
+            case kTable: { auto* o = As<PU64>(b); l->SetGraphicsRootDescriptorTable(o->a, { o->v }); break; }
+            case kRoot32: { auto* o = As<PUUU>(b); l->SetGraphicsRoot32BitConstants(o->a, o->b, Extra(o), o->c); break; }
+            case kDraw: { auto* o = As<PDraw>(b); l->DrawInstanced(o->a, o->b, o->c, o->e); break; }
+            case kDrawIdx: { auto* o = As<PDraw>(b); l->DrawIndexedInstanced(o->a, o->b, o->c, o->d, o->e); break; }
+            case kBarrier: { auto* o = As<PU>(b); l->ResourceBarrier(o->a, reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(Extra(o))); break; }
+            case kClearRt: { auto* o = As<PClear>(b); l->ClearRenderTargetView(o->h, o->c, o->n, o->n ? reinterpret_cast<const D3D12_RECT*>(Extra(o)) : nullptr); break; }
+            case kClearDs:
+            {
+                auto* o = As<PClear>(b);
+                l->ClearDepthStencilView(o->h, D3D12_CLEAR_FLAGS(o->flags), o->c[0], o->stencil, o->n, o->n ? reinterpret_cast<const D3D12_RECT*>(Extra(o)) : nullptr);
+                break;
+            }
+            case kCopyTex: { auto* o = As<PCopyTex>(b); l->CopyTextureRegion(&o->dst, o->x, o->y, o->z, &o->src, o->hasBox ? &o->box : nullptr); break; }
+            case kCopyBuf: { auto* o = As<PCopyBuf>(b); l->CopyBufferRegion(o->d, o->dOff, o->s, o->sOff, o->n); break; }
+            case kCopyRes: { auto* o = As<PCopyBuf>(b); l->CopyResource(o->d, o->s); break; }
+            case kResolve: { auto* o = As<PCopyBuf>(b); l->ResolveSubresource(o->d, UINT(o->dOff), o->s, UINT(o->sOff), DXGI_FORMAT(o->n)); break; }
+            case kBeginQ: { auto* o = As<PQuery>(b); l->BeginQuery(o->h, o->t, o->i); break; }
+            case kEndQ: { auto* o = As<PQuery>(b); l->EndQuery(o->h, o->t, o->i); break; }
+            case kResolveQ: { auto* o = As<PQuery>(b); l->ResolveQueryData(o->h, o->t, o->i, o->n, o->d, o->off); break; }
+            }
+        }
+    }
+
+private:
+    enum Op : uint16_t { kPso, kRoot, kTopo, kVb, kIb, kVp, kSc, kRt, kStRef, kBlendF, kCbv, kTable, kRoot32, kDraw, kDrawIdx, kBarrier,
+                         kClearRt, kClearDs, kCopyTex, kCopyBuf, kCopyRes, kResolve, kBeginQ, kEndQ, kResolveQ };
+    struct Hdr { uint16_t op, pad; uint32_t size; };
+    struct PPtr { void* p; };
+    struct PU { UINT a; };
+    struct PUU { UINT a, b; };
+    struct PUUU { UINT a, b, c; };
+    struct PU64 { UINT a; UINT64 v; };
+    struct PF4 { FLOAT f[4]; };
+    struct PDraw { UINT a, b, c; INT d; UINT e; };
+    struct PRt { UINT n; BOOL single; D3D12_CPU_DESCRIPTOR_HANDLE ds; bool hasDs; };
+    struct PClear { D3D12_CPU_DESCRIPTOR_HANDLE h; FLOAT c[4]; UINT flags, n; UINT8 stencil; };
+    struct PCopyTex { D3D12_TEXTURE_COPY_LOCATION dst, src; UINT x, y, z; bool hasBox; D3D12_BOX box; };
+    struct PCopyBuf { ID3D12Resource *d, *s; UINT64 dOff, sOff, n; };
+    struct PQuery { ID3D12QueryHeap* h; D3D12_QUERY_TYPE t; UINT i, n; ID3D12Resource* d; UINT64 off; };
+
+    std::unique_ptr<uint8_t[]> mem;
+    size_t cap = 0, used = 0;
+
+    template <class T> static constexpr size_t Body() { return (sizeof(T) + 7) & ~size_t(7); }
+    template <class T> static uint8_t* Extra(T* o) { return reinterpret_cast<uint8_t*>(o) + Body<T>(); }
+    template <class T> static const uint8_t* Extra(const T* o) { return reinterpret_cast<const uint8_t*>(o) + Body<T>(); }
+    template <class T> static const T* As(const uint8_t* b) { return reinterpret_cast<const T*>(b); }
+    template <class T> T* Put(Op op, size_t extra = 0)
+    {
+        static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 8);
+        size_t need = sizeof(Hdr) + Body<T>() + ((extra + 7) & ~size_t(7));
+        if (used + need > cap) Grow(used + need);
+        uint8_t* p = mem.get() + used;
+        used += need;
+        *reinterpret_cast<Hdr*>(p) = { uint16_t(op), 0, uint32_t(need) };
+        return reinterpret_cast<T*>(p + sizeof(Hdr));
+    }
+    void Grow(size_t need)
+    {
+        size_t n = (std::max)(need, (std::max)(cap * 2, size_t(256 * 1024)));
+        std::unique_ptr<uint8_t[]> m(new uint8_t[n]);
+        if (used) memcpy(m.get(), mem.get(), used);
+        mem = std::move(m); cap = n;
+    }
+};
+
+// A segment: recorded commands and the list they become.
+struct Seg
+{
+    CmdRec cmds;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    UINT frame = 0;
+};
+
+// Emitter threads: each takes the next segment, replays it into its list with the allocator
+// it owns for the segment's frame slot, and closes the list.
+class Emitters
+{
+public:
+    static constexpr UINT MaxThreads = 8;
+    ID3D12Device* dev = nullptr;
+    ID3D12RootSignature* root = nullptr;
+    ID3D12DescriptorHeap* heaps[2]{};
+    ComPtr<ID3D12CommandAllocator> alloc[3][MaxThreads];   // [frame slot][thread]
+
+    bool Start(UINT n)
+    {
+        n = (std::min)(n, MaxThreads);
+        for (auto& f : alloc)
+            for (UINT i = 0; i < n; i++)
+                if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f[i])))) return false;
+        for (UINT i = 0; i < n; i++) th.emplace_back([this, i] { Loop(i); });
+        count = n;
+        return true;
+    }
+    void Stop()
+    {
+        { std::lock_guard<std::mutex> l(m); stop = true; }
+        cv.notify_all();
+        for (auto& t : th) t.join();
+        th.clear();
+    }
+    void Push(Seg* s)
+    {
+        { std::lock_guard<std::mutex> l(m); q.push_back(s); pending++; }
+        cv.notify_one();
+    }
+    void WaitAll()
+    {
+        for (int spin = 0; spin < 2000 && pending.load(std::memory_order_acquire); spin++) YieldProcessor();
+        if (!pending.load(std::memory_order_acquire)) return;
+        std::unique_lock<std::mutex> l(m);
+        done.wait(l, [&] { return pending.load(std::memory_order_acquire) == 0; });
+    }
+    void ResetFrame(UINT f) { for (UINT i = 0; i < count; i++) alloc[f][i]->Reset(); }
+    UINT Count() const { return count; }
+
+private:
+    std::vector<std::thread> th;
+    UINT count = 0;
+    std::mutex m;
+    std::condition_variable cv, done;
+    std::deque<Seg*> q;
+    std::atomic<int> pending{ 0 };
+    bool stop = false;
+
+    void Loop(UINT i)
+    {
+        for (;;)
+        {
+            Seg* s;
+            {
+                std::unique_lock<std::mutex> l(m);
+                cv.wait(l, [&] { return stop || !q.empty(); });
+                if (q.empty()) return;
+                s = q.front(); q.pop_front();
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            ID3D12GraphicsCommandList* l = s->list.Get();
+            l->Reset(alloc[s->frame][i].Get(), nullptr);
+            l->SetDescriptorHeaps(2, heaps);
+            l->SetGraphicsRootSignature(root);
+            s->cmds.Replay(l);
+            l->Close();
+            g_stats.emitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            bool last;
+            { std::lock_guard<std::mutex> g(m); last = --pending == 0; }
+            if (last) done.notify_all();
+        }
+    }
+};
+
 // ---------------------------------------------------------------- the device
 
 constexpr UINT Frames = 3;
@@ -889,6 +1161,13 @@ public:
     UINT fi = 0;
     ComPtr<ID3D12GraphicsCommandList> cl;
     bool listOpen = false;
+    CmdRec cmds;                                   // direct mode: forwards to cl
+    CmdRec* rec = &cmds;                           // what List() records into
+    Emitters* emit = nullptr;                      // parallel command lists (g_listThreads)
+    Seg* seg = nullptr;                            // the segment being recorded
+    std::vector<Seg*> segsOpen, segPool;           // pushed and not yet executed; free
+    ComPtr<ID3D12CommandAllocator> segInit;        // new segment lists are created on it, then closed
+    static constexpr uint32_t SegDraws = 256;      // draws per segment
     CpuHeap cpuSrv, cpuRtv, cpuDsv;
     ComPtr<ID3D12DescriptorHeap> gpuSrv, gpuSmp;
     D3D12_CPU_DESCRIPTOR_HANDLE gpuSrvCpu{}, gpuSmpCpu{};
@@ -948,6 +1227,9 @@ public:
     uint32_t voUint = 0, voSint = 0;
     PsoKey lastKey{};                                  // the last draw's pipeline state
     ID3D12PipelineState* lastPso = nullptr;
+    bool dPso = true;                                  // a render state in the pipeline key changed
+    uint64_t lastVsv = 0, lastPsv = 0, lastDecl = ~0ull;   // Variant::id and declaration id the key was built from
+    uint8_t lastTopoType = 0;
     uint64_t srvEpoch = 0, srvEpochBound = ~0ull;      // bumped by any transition away from shader reads
     std::shared_ptr<Image> resolveTmp;                 // StretchRect: multisampled source resolved before scaling
 
@@ -966,7 +1248,10 @@ public:
     void DrainDebug();
     void Retire(IUnknown* p) { if (p) frames[fi].garbage.emplace_back(p); }
     uint64_t PendingFence() const { return fenceSignaled + 1; }   // value the open list will signal
-    ID3D12GraphicsCommandList* List() { if (!listOpen) Open(); return cl.Get(); }
+    CmdRec* List() { if (!listOpen) Open(); return rec; }
+    void StartLists(UINT threads);
+    Seg* NewSeg();
+    void EndSeg();
 
     // ------------------------------------------------------------ resources
     void Transition(Tracked& t, UINT sub, D3D12_RESOURCE_STATES s);   // sub = ~0u: all
@@ -1163,11 +1448,12 @@ template <class B> Obj<B>::~Obj() { if (dev && ownsDev) dev->Release(); }
 
 inline DevLock::DevLock(Device9* x) : d(x)
 {
+    if (t_held == x) { d = nullptr; return; }   // the worker, inside a chunk: already locked
     Cs* c = x->cs;
     if (c && !t_onWorker) { c->waiters++; x->mu.lock(); c->waiters--; }   // the worker lets waiting callers in between chunks
     else x->mu.lock();
 }
-inline DevLock::~DevLock() { d->mu.unlock(); }
+inline DevLock::~DevLock() { if (d) d->mu.unlock(); }
 
 inline void CsWorker(Device9* d)
 {
@@ -1180,11 +1466,49 @@ inline void CsWorker(Device9* d)
         while (c.waiters.load(std::memory_order_relaxed)) SwitchToThread();
         {
             std::lock_guard<std::recursive_mutex> l(d->mu);
+            t_held = d;
             Cs::Run(k);
+            t_held = nullptr;
         }
         c.Done(k);
         if (c.deleteDev) { c.thread.detach(); delete d; return; }
     }
+}
+
+inline void Device9::StartLists(UINT threads)
+{
+    DevLock g(this);
+    if (listOpen) Submit();
+    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&segInit)))) return;
+    auto* e = new Emitters;
+    e->dev = dev.Get(); e->root = root.Get(); e->heaps[0] = gpuSrv.Get(); e->heaps[1] = gpuSmp.Get();
+    if (!e->Start(threads)) { e->Stop(); delete e; Log("d3d12: parallel command lists not started"); return; }
+    emit = e;
+    Log("d3d12: parallel command lists, %u emitter threads", emit->Count());
+}
+
+inline Seg* Device9::NewSeg()
+{
+    Seg* s;
+    if (!segPool.empty()) { s = segPool.back(); segPool.pop_back(); }
+    else
+    {
+        s = new Seg;
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, segInit.Get(), nullptr, IID_PPV_ARGS(&s->list)))) { delete s; return nullptr; }
+        s->list->Close();
+    }
+    s->cmds.Clear();
+    return s;
+}
+
+// Hands the segment being recorded to the emitters (empty ones go back to the pool).
+inline void Device9::EndSeg()
+{
+    if (!seg) return;
+    if (seg->cmds.Empty()) segPool.push_back(seg);
+    else { seg->frame = fi; segsOpen.push_back(seg); emit->Push(seg); }
+    seg = nullptr;
+    rec = &cmds;
 }
 
 inline void Device9::StartCs()
@@ -1385,6 +1709,7 @@ inline void Device9::DefaultState()
 {
     auto f = [](float x) { DWORD d; memcpy(&d, &x, 4); return d; };
     memset(rs, 0, sizeof rs);
+    dPso = true;
     rs[D3DRS_ZENABLE] = pres.EnableAutoDepthStencil ? D3DZB_TRUE : D3DZB_FALSE;
     rs[D3DRS_FILLMODE] = D3DFILL_SOLID; rs[D3DRS_SHADEMODE] = D3DSHADE_GOURAUD;
     rs[D3DRS_ZWRITEENABLE] = TRUE; rs[D3DRS_LASTPIXEL] = TRUE;
@@ -1433,6 +1758,10 @@ inline Device9::~Device9()
     for (auto& s : streams) s.vb.Reset();
     ib.Reset(); decl.Reset(); vs.Reset(); ps.Reset();
     WaitIdle();
+    if (emit) { emit->Stop(); delete emit; emit = nullptr; }
+    for (Seg* x : segPool) delete x;
+    for (Seg* x : segsOpen) delete x;
+    delete seg;
     for (auto& f : frames) f.garbage.clear();
     if (fenceEvent) CloseHandle(fenceEvent);
     if (d3d) d3d->Release();
@@ -1442,14 +1771,19 @@ inline Device9::~Device9()
 
 inline void Device9::Open()
 {
-    Frame& f = frames[fi];
-    cl->Reset(f.alloc.Get(), nullptr);
+    if (emit) { seg = NewSeg(); rec = &seg->cmds; }   // the emitter sets heaps and root signature
+    else
+    {
+        Frame& f = frames[fi];
+        cl->Reset(f.alloc.Get(), nullptr);
+        ID3D12DescriptorHeap* heaps[2] = { gpuSrv.Get(), gpuSmp.Get() };
+        cl->SetDescriptorHeaps(2, heaps);
+        cl->SetGraphicsRootSignature(root.Get());
+        cmds.direct = cl.Get(); cmds.draws = 0; rec = &cmds;
+    }
     listOpen = true;
-    ID3D12DescriptorHeap* heaps[2] = { gpuSrv.Get(), gpuSmp.Get() };
-    cl->SetDescriptorHeaps(2, heaps);
-    cl->SetGraphicsRootSignature(root.Get());
     curPso = nullptr; curTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    dRt = dVp = dVb = dIb = dVsC = dPsC = dFixed = dTex = dRoot = dSmp = true;   // a new list starts with no state
+    dRt = dVp = dVb = dIb = dVsC = dPsC = dFixed = dTex = dRoot = dSmp = dPso = true;   // a new list starts with no state
     vsTablesSet = false;
 }
 
@@ -1458,9 +1792,28 @@ inline uint64_t Device9::Submit()
     if (listOpen)
     {
         FlushBarriers();
-        cl->Close();
-        ID3D12CommandList* l = cl.Get();
-        queue->ExecuteCommandLists(1, &l);
+        if (emit)
+        {
+            EndSeg();
+            emit->WaitAll();
+            ID3D12CommandList* ls[64];
+            for (size_t i = 0; i < segsOpen.size(); i += 64)
+            {
+                UINT n = UINT((std::min)(segsOpen.size() - i, size_t(64)));
+                for (UINT j = 0; j < n; j++) ls[j] = segsOpen[i + j]->list.Get();
+                queue->ExecuteCommandLists(n, ls);
+            }
+            g_stats.lists += segsOpen.size();
+            for (Seg* x : segsOpen) segPool.push_back(x);
+            segsOpen.clear();
+        }
+        else
+        {
+            cl->Close();
+            ID3D12CommandList* l = cl.Get();
+            queue->ExecuteCommandLists(1, &l);
+            g_stats.lists++;
+        }
         listOpen = false;
         g_stats.flushes++;
     }
@@ -1505,6 +1858,7 @@ inline void Device9::NextFrame()
     Frame& f = frames[fi];
     WaitFence(f.fence);
     f.alloc->Reset();
+    if (emit) emit->ResetFrame(fi);
     f.ring.Reset();
     f.garbage.clear();
     for (auto h : f.freeSrv) cpuSrv.Free(h);
@@ -2156,11 +2510,13 @@ inline HRESULT STDMETHODCALLTYPE Device9::SetRenderState(D3DRENDERSTATETYPE s, D
     rs[s] = v;
     switch (s)
     {
-    case D3DRS_ALPHAREF: case D3DRS_FOGCOLOR: case D3DRS_FOGSTART: case D3DRS_FOGEND: case D3DRS_FOGDENSITY: case D3DRS_CLIPPLANEENABLE: dFixed = true; break;
+    case D3DRS_ALPHAREF: case D3DRS_FOGCOLOR: case D3DRS_FOGSTART: case D3DRS_FOGEND: case D3DRS_FOGDENSITY: dFixed = true; break;
+    case D3DRS_CLIPPLANEENABLE: dFixed = dPso = true; break;
     case D3DRS_SCISSORTESTENABLE: dVp = true; break;
     case D3DRS_SRGBWRITEENABLE: dRt = true; break;
     case D3DRS_BLENDFACTOR: dRoot = true; break;
-    default: break;
+    case D3DRS_STENCILREF: case D3DRS_LIGHTING: case D3DRS_TEXTUREFACTOR: case D3DRS_AMBIENT: break;
+    default: dPso = true; break;
     }
     return D3D_OK;
 }
@@ -2433,18 +2789,24 @@ inline ID3D12PipelineState* Device9::Pso(const PsoKey& k, const Variant* vsv, co
 inline void Device9::UploadConstants(const Variant* vsv, const Variant* psv)
 {
     auto& ring = frames[fi].ring;
-    auto put = [&](int n, const int (*ci)[4], const BOOL* b, const float (*c)[4], D3D12_GPU_VIRTUAL_ADDRESS& out)
+    // layout: ci[16] at 0, the bool bits at 256, c[] at 272; ci and cb are written only for
+    // shaders that read them (the upload memory is write-combined: bytes cost)
+    auto put = [&](const sm3::Info& info, const int (*ci)[4], const BOOL* b, const float (*c)[4], D3D12_GPU_VIRTUAL_ADDRESS& out)
     {
+        int n = info.constF;
         uint8_t* p = ring.Alloc(272 + uint64_t(n) * 16, 256, &out);
         if (!p) return;
-        memcpy(p, ci, 256);
-        uint32_t bits = 0;
-        for (int i = 0; i < 16; i++) if (b[i]) bits |= 1u << i;
-        memcpy(p + 256, &bits, 4); memset(p + 260, 0, 12);
+        if (info.constIB)
+        {
+            memcpy(p, ci, 256);
+            uint32_t bits = 0;
+            for (int i = 0; i < 16; i++) if (b[i]) bits |= 1u << i;
+            memcpy(p + 256, &bits, 4); memset(p + 260, 0, 12);
+        }
         memcpy(p + 272, c, size_t(n) * 16);
     };
-    if (dVsC || vsv->id != curVsv) { put(vsv->info.constF, vsI, vsB, vsF, cbVs); dVsC = false; List()->SetGraphicsRootConstantBufferView(0, cbVs); }
-    if (dPsC || psv->id != curPsv) { put(psv->info.constF, psI, psB, psF, cbPs); dPsC = false; List()->SetGraphicsRootConstantBufferView(1, cbPs); }
+    if (dVsC || vsv->id != curVsv) { put(vsv->info, vsI, vsB, vsF, cbVs); dVsC = false; List()->SetGraphicsRootConstantBufferView(0, cbVs); }
+    if (dPsC || psv->id != curPsv) { put(psv->info, psI, psB, psF, cbPs); dPsC = false; List()->SetGraphicsRootConstantBufferView(1, cbPs); }
     if (dFixed)
     {
         float* p = reinterpret_cast<float*>(ring.Alloc(160, 256, &cbFixed));
@@ -2568,7 +2930,8 @@ inline void Device9::BindTextures(const sm3::Info& vsi, const sm3::Info& psi)
 
 inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
 {
-    if (!vs || !ps) { g_stats.drawsSkipped++; return false; }   // fixed function: not drawn (counted)
+    if (!vs || !ps) { g_stats.drawsSkipped++; return false; }
+    if (emit && listOpen && rec->draws >= SegDraws) { FlushBarriers(); EndSeg(); Open(); }   // next segment: bindings start over   // fixed function: not drawn (counted)
     // shader variants
     sm3::Options vo, po;
     vo.clipMask = rs[D3DRS_CLIPPLANEENABLE] & 63;
@@ -2600,44 +2963,48 @@ inline bool Device9::PrepareDraw(D3DPRIMITIVETYPE type)
     if (vsv->id != curVsv || psv->id != curPsv) dTex = dSmp = true;   // sampler counts and types follow the shaders
     if (dRt) dTex = true;   // targets change below: a texture bound as one gets the null view
 
-    // pipeline state
-    PsoKey k{};
-    k.vsHash = vs->hash; k.vsKey = vsv->key; k.psHash = ps->hash; k.psKey = psv->key;
-    k.layout = decl ? decl->id : 0;
-    DWORD sep = rs[D3DRS_SEPARATEALPHABLENDENABLE] ? 1 : 0;
-    k.blend = (rs[D3DRS_ALPHABLENDENABLE] ? 1u : 0u) | (rs[D3DRS_SRCBLEND] & 31) << 1 | (rs[D3DRS_DESTBLEND] & 31) << 6 | (rs[D3DRS_BLENDOP] & 7) << 11 |
-              (rs[D3DRS_SRCBLENDALPHA] & 31) << 14 | (rs[D3DRS_DESTBLENDALPHA] & 31) << 19 | (rs[D3DRS_BLENDOPALPHA] & 7) << 24 | sep << 27;
-    if (!rs[D3DRS_ALPHABLENDENABLE]) k.blend = 0;
-    k.writeMask = uint16_t((rs[D3DRS_COLORWRITEENABLE] & 15) | (rs[D3DRS_COLORWRITEENABLE1] & 15) << 4 | (rs[D3DRS_COLORWRITEENABLE2] & 15) << 8 | (rs[D3DRS_COLORWRITEENABLE3] & 15) << 12);
-    bool hasDs = ds && ds->img->res;
-    k.zEnable = hasDs && rs[D3DRS_ZENABLE] != D3DZB_FALSE; k.zWrite = k.zEnable && rs[D3DRS_ZWRITEENABLE]; k.zFunc = uint8_t(rs[D3DRS_ZFUNC]);
-    k.stencil = hasDs && ds->img->fmt->stencil && rs[D3DRS_STENCILENABLE];
-    if (k.stencil)
+    // pipeline state: the key is built again only when something in it may have changed
+    uint8_t topoType = uint8_t(type == D3DPT_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : type <= D3DPT_LINESTRIP ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    ID3D12PipelineState* pso = lastPso;
+    if (!pso || dPso || dRt || vsv->id != lastVsv || psv->id != lastPsv || declId != lastDecl || topoType != lastTopoType)
     {
-        k.twoSided = rs[D3DRS_TWOSIDEDSTENCILMODE] != 0;
-        k.sFunc = uint8_t(rs[D3DRS_STENCILFUNC]); k.sFail = uint8_t(rs[D3DRS_STENCILFAIL]); k.sZFail = uint8_t(rs[D3DRS_STENCILZFAIL]); k.sPass = uint8_t(rs[D3DRS_STENCILPASS]);
-        if (k.twoSided) { k.cFunc = uint8_t(rs[D3DRS_CCW_STENCILFUNC]); k.cFail = uint8_t(rs[D3DRS_CCW_STENCILFAIL]); k.cZFail = uint8_t(rs[D3DRS_CCW_STENCILZFAIL]); k.cPass = uint8_t(rs[D3DRS_CCW_STENCILPASS]); }
-        k.sRead = uint8_t(rs[D3DRS_STENCILMASK]); k.sWrite = uint8_t(rs[D3DRS_STENCILWRITEMASK]);
+        PsoKey k{};
+        k.vsHash = vs->hash; k.vsKey = vsv->key; k.psHash = ps->hash; k.psKey = psv->key;
+        k.layout = declId;
+        DWORD sep = rs[D3DRS_SEPARATEALPHABLENDENABLE] ? 1 : 0;
+        k.blend = (rs[D3DRS_ALPHABLENDENABLE] ? 1u : 0u) | (rs[D3DRS_SRCBLEND] & 31) << 1 | (rs[D3DRS_DESTBLEND] & 31) << 6 | (rs[D3DRS_BLENDOP] & 7) << 11 |
+                  (rs[D3DRS_SRCBLENDALPHA] & 31) << 14 | (rs[D3DRS_DESTBLENDALPHA] & 31) << 19 | (rs[D3DRS_BLENDOPALPHA] & 7) << 24 | sep << 27;
+        if (!rs[D3DRS_ALPHABLENDENABLE]) k.blend = 0;
+        k.writeMask = uint16_t((rs[D3DRS_COLORWRITEENABLE] & 15) | (rs[D3DRS_COLORWRITEENABLE1] & 15) << 4 | (rs[D3DRS_COLORWRITEENABLE2] & 15) << 8 | (rs[D3DRS_COLORWRITEENABLE3] & 15) << 12);
+        bool hasDs = ds && ds->img->res;
+        k.zEnable = hasDs && rs[D3DRS_ZENABLE] != D3DZB_FALSE; k.zWrite = k.zEnable && rs[D3DRS_ZWRITEENABLE]; k.zFunc = uint8_t(rs[D3DRS_ZFUNC]);
+        k.stencil = hasDs && ds->img->fmt->stencil && rs[D3DRS_STENCILENABLE];
+        if (k.stencil)
+        {
+            k.twoSided = rs[D3DRS_TWOSIDEDSTENCILMODE] != 0;
+            k.sFunc = uint8_t(rs[D3DRS_STENCILFUNC]); k.sFail = uint8_t(rs[D3DRS_STENCILFAIL]); k.sZFail = uint8_t(rs[D3DRS_STENCILZFAIL]); k.sPass = uint8_t(rs[D3DRS_STENCILPASS]);
+            if (k.twoSided) { k.cFunc = uint8_t(rs[D3DRS_CCW_STENCILFUNC]); k.cFail = uint8_t(rs[D3DRS_CCW_STENCILFAIL]); k.cZFail = uint8_t(rs[D3DRS_CCW_STENCILZFAIL]); k.cPass = uint8_t(rs[D3DRS_CCW_STENCILPASS]); }
+            k.sRead = uint8_t(rs[D3DRS_STENCILMASK]); k.sWrite = uint8_t(rs[D3DRS_STENCILWRITEMASK]);
+        }
+        k.fill = uint8_t(rs[D3DRS_FILLMODE]); k.cull = uint8_t(rs[D3DRS_CULLMODE]);
+        k.multisample = rs[D3DRS_MULTISAMPLEANTIALIAS] != 0; k.aaLine = rs[D3DRS_ANTIALIASEDLINEENABLE] != 0;
+        k.alphaToCoverage = rs[D3DRS_ADAPTIVETESS_Y] == DWORD(FourCC('A', 'T', 'O', 'C')) && rs[D3DRS_ALPHATESTENABLE];
+        k.topo = topoType;
+        UINT samples = rt[0] ? rt[0]->img->samples : 1;
+        k.samples = uint8_t(samples);
+        for (UINT i = 0; i < 4; i++) { k.rtv[i] = RtFormat(i); if (k.rtv[i] != DXGI_FORMAT_UNKNOWN) k.numRt = uint8_t(i + 1); }
+        k.dsv = hasDs ? ds->img->fmt->dsv : DXGI_FORMAT_UNKNOWN;
+        if (hasDs)
+        {
+            float bias, slope; memcpy(&bias, &rs[D3DRS_DEPTHBIAS], 4); memcpy(&slope, &rs[D3DRS_SLOPESCALEDEPTHBIAS], 4);
+            float scale = ds->img->fmt->dsv == DXGI_FORMAT_D16_UNORM ? 65535.0f : ds->img->fmt->dsv == DXGI_FORMAT_D32_FLOAT ? 8388608.0f : 16777215.0f;
+            k.depthBias = int32_t(bias * scale); k.slopeBias = slope;
+        }
+        if (!lastPso || memcmp(&k, &lastKey, sizeof k)) { pso = Pso(k, vsv, psv, decl.Get()); lastKey = k; lastPso = pso; }
+        dPso = false; lastVsv = vsv->id; lastPsv = psv->id; lastDecl = declId; lastTopoType = topoType;
     }
-    k.fill = uint8_t(rs[D3DRS_FILLMODE]); k.cull = uint8_t(rs[D3DRS_CULLMODE]);
-    k.multisample = rs[D3DRS_MULTISAMPLEANTIALIAS] != 0; k.aaLine = rs[D3DRS_ANTIALIASEDLINEENABLE] != 0;
-    k.alphaToCoverage = rs[D3DRS_ADAPTIVETESS_Y] == DWORD(FourCC('A', 'T', 'O', 'C')) && rs[D3DRS_ALPHATESTENABLE];
-    k.topo = uint8_t(type == D3DPT_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT : type <= D3DPT_LINESTRIP ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-    UINT samples = rt[0] ? rt[0]->img->samples : 1;
-    k.samples = uint8_t(samples);
-    for (UINT i = 0; i < 4; i++) { k.rtv[i] = RtFormat(i); if (k.rtv[i] != DXGI_FORMAT_UNKNOWN) k.numRt = uint8_t(i + 1); }
-    k.dsv = hasDs ? ds->img->fmt->dsv : DXGI_FORMAT_UNKNOWN;
-    if (hasDs)
-    {
-        float bias, slope; memcpy(&bias, &rs[D3DRS_DEPTHBIAS], 4); memcpy(&slope, &rs[D3DRS_SLOPESCALEDEPTHBIAS], 4);
-        float scale = ds->img->fmt->dsv == DXGI_FORMAT_D16_UNORM ? 65535.0f : ds->img->fmt->dsv == DXGI_FORMAT_D32_FLOAT ? 8388608.0f : 16777215.0f;
-        k.depthBias = int32_t(bias * scale); k.slopeBias = slope;
-    }
-    ID3D12PipelineState* pso;
-    if (lastPso && !memcmp(&k, &lastKey, sizeof k)) pso = lastPso;   // same state as the last draw
-    else { pso = Pso(k, vsv, psv, decl.Get()); lastKey = k; lastPso = pso; }
     if (!pso) { g_stats.drawsSkipped++; return false; }
-    ID3D12GraphicsCommandList* l = List();
+    CmdRec* l = List();
     if (pso != curPso) { l->SetPipelineState(pso); curPso = pso; }
     D3D_PRIMITIVE_TOPOLOGY topo = type == D3DPT_POINTLIST ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : type == D3DPT_LINELIST ? D3D_PRIMITIVE_TOPOLOGY_LINELIST :
                                   type == D3DPT_LINESTRIP ? D3D_PRIMITIVE_TOPOLOGY_LINESTRIP : type == D3DPT_TRIANGLESTRIP ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -2843,7 +3210,7 @@ inline HRESULT STDMETHODCALLTYPE Device9::Clear(DWORD n, const D3DRECT* rects, D
     std::vector<D3D12_RECT> r;
     ClearRect(n, rects, r);
     if (r.empty()) return D3D_OK;
-    ID3D12GraphicsCommandList* l = List();
+    CmdRec* l = List();
     if (flags & D3DCLEAR_TARGET)
     {
         float col[4] = { float(c >> 16 & 255) / 255.0f, float(c >> 8 & 255) / 255.0f, float(c & 255) / 255.0f, float(c >> 24) / 255.0f };
@@ -3095,7 +3462,7 @@ inline HRESULT Device9::Blit(Image& src, UINT srcSub, const RECT& sr, Image& dst
     Transition(src, srcSub, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Transition(dst, dstSub, D3D12_RESOURCE_STATE_RENDER_TARGET);
     FlushBarriers();
-    ID3D12GraphicsCommandList* l = List();
+    CmdRec* l = List();
     l->SetGraphicsRootSignature(blitRoot.Get());
     l->SetPipelineState(pso.Get());
     l->SetGraphicsRoot32BitConstants(0, 8, c, 0);
@@ -3193,7 +3560,7 @@ inline HRESULT STDMETHODCALLTYPE Direct3D9::CreateDevice(UINT a, D3DDEVTYPE t, H
     if (!p || !pp) return D3DERR_INVALIDCALL;
     auto d = new Device9();
     HRESULT hr = d->Init(this, sys, a, t, focus, flags, p);
-    if (SUCCEEDED(hr)) { if (g_threaded) d->StartCs(); *pp = d; g_devices++; return D3D_OK; }
+    if (SUCCEEDED(hr)) { if (g_listThreads > 0) d->StartLists(UINT(g_listThreads)); if (g_threaded) d->StartCs(); *pp = d; g_devices++; return D3D_OK; }
     d->Release();
     g_fallbacks++;
     Log("d3d12: device creation failed (%08X); using Direct3D 9", unsigned(hr));
