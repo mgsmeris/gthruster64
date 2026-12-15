@@ -1357,11 +1357,20 @@ static void HitchSummary()
 static bool OptionOn(const char* key);
 
 static bool g_modelAsyncOn, g_modelAsyncFailed;   // failed: switched on but could not be applied
+static volatile bool AsyncModelsRetired = true;     // see ApplyModelAsync
 static void ApplyModelAsync()
 {
     static bool done;
     if (done) return;
     done = true;
+    // Retired: on 2026-12-15 it crashed the game thread in bone setup (a bone index past the
+    // model's bone array) on joining a server with new models; joining with it off did not.
+    // Not applied whatever the options file says, until it is made safe.
+    if (AsyncModelsRetired)
+    {
+        if (OptionOn("async_models")) Log("async models: switched on in the options file but retired (crashed on joining new servers); left off");
+        return;
+    }
     if (!OptionOn("async_models")) return;
     auto dc = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"datacache.dll"));
     auto create = dc ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(dc), "CreateInterface")) : nullptr;
@@ -2508,7 +2517,6 @@ R"(  |___/)",
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
         { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
-        { g_modelAsyncOn || (OptionOn("async_models") && !g_modelAsyncFailed), "background model reads",  "engine async loading" },
         { true,                   "power throttling opt-out", "full clock speed" },
         { true,                   "hitch report",            "gthruster64-dll.log" },
     };

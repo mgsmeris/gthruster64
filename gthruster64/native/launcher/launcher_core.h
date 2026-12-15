@@ -614,16 +614,16 @@ inline const std::vector<Feature>& Features()
         { "texture_lowres", L"Textures load low-res first", L"less stutter when new textures appear", Group::Recommended, true },
         { "model_staging", L"Faster model building", L"less stutter when models spawn", Group::Recommended, true },
         { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
-        { "async_models", L"Background model loading", L"model files read in the background; not measured", Group::Experimental, false },
         { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
         { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },
     };
     return list;
 }
-// Switches of the replaced Direct3D 9 to 12 translation layer: no longer offered, kept off.
+// Switches no longer offered, kept off: the replaced Direct3D 9 to 12 translation layer, and
+// background model loading (async_models), which crashed in bone setup on joining a new server.
 inline const std::vector<const char*>& RetiredSwitches()
 {
-    static const std::vector<const char*> list = { "render_d3d12", "render_d3d12_thread", "render_d3d12_lists", "d3d9_census" };
+    static const std::vector<const char*> list = { "render_d3d12", "render_d3d12_thread", "render_d3d12_lists", "d3d9_census", "async_models" };
     return list;
 }
 // The file's switches for the Settings screen, in its order; a switch not in the file is off.
