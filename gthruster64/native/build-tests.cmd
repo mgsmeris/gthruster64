@@ -1,5 +1,5 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe and obj\allocbench.exe.
+rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\vcstest.exe and obj\allocbench.exe.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
@@ -9,5 +9,10 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ d3dtest.cpp /Feobj\d3dtest.exe u
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ shadertest.cpp /Feobj\shadertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ shadereq.cpp /Feobj\shadereq.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ d12test.cpp /Feobj\d12test.exe || exit /b 1
+set SDK=..\..\sdk2013
+set SA=/nologo /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /Isa12\gmod /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
+cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ sa12\vcstest.cpp obj\LzmaDec.obj /Feobj\vcstest.exe || exit /b 1
+cl %SA% /I%SDK%\utils\lzma\C /Foobj\ sa12\sa12test.cpp sa12\shaderapi12.cpp obj\LzmaDec.obj /Feobj\sa12test.exe user32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ allocbench.cpp /Feobj\allocbench.exe || exit /b 1
 echo built tests

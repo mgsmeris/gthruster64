@@ -1,0 +1,348 @@
+// Textures of the D3D12 shader API: Source image formats on DXGI formats, texture resources with
+// shader, render target and depth views, uploads through the frame's upload memory, sampler
+// state and the per-draw texture tables. Included by shaderapi12.cpp after draw.h.
+#pragma once
+#include <d3d12.h>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace sa12
+{
+// ---------------------------------------------------------------- formats
+
+struct DxFormat
+{
+    DXGI_FORMAT res = DXGI_FORMAT_UNKNOWN;    // the resource (typeless where sRGB views exist)
+    DXGI_FORMAT srv = DXGI_FORMAT_UNKNOWN, srgb = DXGI_FORMAT_UNKNOWN, rtv = DXGI_FORMAT_UNKNOWN, dsv = DXGI_FORMAT_UNKNOWN;
+    UINT swizzle = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    uint8_t block = 1;                        // 4 for block-compressed formats
+    uint8_t bytes = 4;                        // per pixel, or per block
+};
+
+inline DxFormat FormatOf(ImageFormat f)
+{
+    DxFormat d;
+    auto set = [&](DXGI_FORMAT res, DXGI_FORMAT srv, DXGI_FORMAT srgb, DXGI_FORMAT rtv, uint8_t bytes, uint8_t block = 1)
+    {
+        d.res = res; d.srv = srv; d.srgb = srgb; d.rtv = rtv; d.bytes = bytes; d.block = block;
+    };
+    switch (f)
+    {
+    case IMAGE_FORMAT_RGBA8888: set(DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, 4); break;
+    case IMAGE_FORMAT_BGRA8888: set(DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM, 4); break;
+    case IMAGE_FORMAT_BGRX8888: set(DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB, DXGI_FORMAT_UNKNOWN, 4); break;
+    case IMAGE_FORMAT_DXT1: case IMAGE_FORMAT_DXT1_ONEBITALPHA:
+        set(DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_UNKNOWN, 8, 4); break;
+    case IMAGE_FORMAT_DXT3: set(DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_UNKNOWN, 16, 4); break;
+    case IMAGE_FORMAT_DXT5: set(DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_UNKNOWN, 16, 4); break;
+    case IMAGE_FORMAT_ATI2N: set(DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 16, 4); break;
+    case IMAGE_FORMAT_ATI1N: set(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 8, 4); break;
+    case IMAGE_FORMAT_I8:    // D3D9 L8 reads (l, l, l, 1)
+        set(DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8_UNORM, 1);
+        d.swizzle = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1); break;
+    case IMAGE_FORMAT_IA88:  // A8L8 reads (l, l, l, a)
+        set(DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 2);
+        d.swizzle = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, 1); break;
+    case IMAGE_FORMAT_A8: set(DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_A8_UNORM, 1); break;
+    case IMAGE_FORMAT_BGR565: set(DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 2); break;
+    case IMAGE_FORMAT_BGRA5551: set(DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 2); break;
+    case IMAGE_FORMAT_UV88: set(DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 2); break;
+    case IMAGE_FORMAT_UVWQ8888: set(DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 4); break;
+    case IMAGE_FORMAT_RGBA16161616F: set(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16G16B16A16_FLOAT, 8); break;
+    case IMAGE_FORMAT_RGBA16161616: set(DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R16G16B16A16_UNORM, 8); break;
+    case IMAGE_FORMAT_R32F: set(DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R32_FLOAT, 4); break;
+    case IMAGE_FORMAT_RGBA32323232F: set(DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R32G32B32A32_FLOAT, 16); break;
+    case IMAGE_FORMAT_NV_DST16: case IMAGE_FORMAT_ATI_DST16:
+        set(DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 2); d.dsv = DXGI_FORMAT_D16_UNORM; break;
+    case IMAGE_FORMAT_NV_DST24: case IMAGE_FORMAT_ATI_DST24: case IMAGE_FORMAT_NV_INTZ: case IMAGE_FORMAT_NV_RAWZ:
+        set(DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 4); d.dsv = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+    default: break;
+    }
+    return d;
+}
+
+// The format a texture of format f is stored in (GetNearestSupportedFormat); the game converts
+// its data to it through IShaderUtil::ConvertImageFormat.
+inline ImageFormat NearestFormat(ImageFormat f, bool renderTarget)
+{
+    if (renderTarget)
+    {
+        switch (f)
+        {
+        case IMAGE_FORMAT_RGBA8888: case IMAGE_FORMAT_BGRA8888: case IMAGE_FORMAT_RGBA16161616F: case IMAGE_FORMAT_RGBA16161616:
+        case IMAGE_FORMAT_R32F: case IMAGE_FORMAT_RGBA32323232F: case IMAGE_FORMAT_NV_NULL: case IMAGE_FORMAT_A8: case IMAGE_FORMAT_I8:
+        case IMAGE_FORMAT_NV_DST16: case IMAGE_FORMAT_NV_DST24: case IMAGE_FORMAT_ATI_DST16: case IMAGE_FORMAT_ATI_DST24: case IMAGE_FORMAT_NV_INTZ: case IMAGE_FORMAT_NV_RAWZ:
+            return f;
+        case IMAGE_FORMAT_RGB323232F: return IMAGE_FORMAT_RGBA32323232F;
+        default: return IMAGE_FORMAT_BGRA8888;
+        }
+    }
+    switch (f)
+    {
+    case IMAGE_FORMAT_ABGR8888: case IMAGE_FORMAT_ARGB8888: case IMAGE_FORMAT_P8: return IMAGE_FORMAT_RGBA8888;
+    case IMAGE_FORMAT_RGB888: case IMAGE_FORMAT_BGR888: case IMAGE_FORMAT_RGB888_BLUESCREEN: case IMAGE_FORMAT_BGR888_BLUESCREEN:
+    case IMAGE_FORMAT_RGB565: case IMAGE_FORMAT_BGRX5551: return IMAGE_FORMAT_BGRX8888;
+    case IMAGE_FORMAT_BGRA4444: return IMAGE_FORMAT_BGRA8888;
+    case IMAGE_FORMAT_UVLX8888: return IMAGE_FORMAT_UVWQ8888;
+    case IMAGE_FORMAT_RGB323232F: return IMAGE_FORMAT_RGBA32323232F;
+    default: return FormatOf(f).res != DXGI_FORMAT_UNKNOWN || f == IMAGE_FORMAT_NV_NULL ? f : IMAGE_FORMAT_RGBA8888;
+    }
+}
+
+// ---------------------------------------------------------------- textures
+
+struct SamplerState
+{
+    uint8_t minFilter = SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR, magFilter = SHADER_TEXFILTERMODE_LINEAR;
+    uint8_t wrap[3] = { SHADER_TEXWRAPMODE_REPEAT, SHADER_TEXWRAPMODE_REPEAT, SHADER_TEXWRAPMODE_REPEAT };
+    uint8_t border = 0;     // GMod's SetSamplerBorderAddressing colour choice
+};
+
+struct Texture
+{
+    ComPtr<ID3D12Resource> res;
+    ImageFormat format = IMAGE_FORMAT_UNKNOWN;
+    DxFormat dx;
+    int width = 0, height = 0, depth = 1, mips = 1, faces = 1, flags = 0;
+    bool cube = false, volume = false, renderTarget = false, depthTarget = false, nullTarget = false;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    UINT srv = ~0u, rtv = ~0u, dsv = ~0u;     // CPU descriptors (srv: linear, srv + 1: sRGB)
+    SamplerState sampler;
+    uint32_t version = 0;                    // bumps when views or sampler state change
+    std::vector<uint8_t> lockData;           // TexLock staging
+    int lockLevel = -1, lockFace = 0, lockX = 0, lockY = 0, lockW = 0, lockH = 0;
+    std::string name;
+
+    UINT Sub(int mip, int face) const { return UINT(mip + face * mips); }
+    void MipSize(int mip, int& w, int& h, int& d) const
+    {
+        w = (std::max)(width >> mip, 1); h = (std::max)(height >> mip, 1); d = volume ? (std::max)(depth >> mip, 1) : 1;
+    }
+};
+
+// Descriptor slots in a CPU-only heap, reused when freed.
+class DescriptorPool
+{
+public:
+    ComPtr<ID3D12DescriptorHeap> heap;
+    UINT size = 0;
+    bool Init(ID3D12Device* dev, D3D12_DESCRIPTOR_HEAP_TYPE t, UINT n)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{ t, n, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
+        size = dev->GetDescriptorHandleIncrementSize(t);
+        capacity = n; next = 0; freed.clear();
+        return true;
+    }
+    UINT Take(UINT count = 1)
+    {
+        if (count == 1 && !freed.empty()) { UINT i = freed.back(); freed.pop_back(); return i; }
+        if (count == 2 && !freed2.empty()) { UINT i = freed2.back(); freed2.pop_back(); return i; }
+        if (next + count > capacity) return ~0u;
+        UINT i = next; next += count; return i;
+    }
+    void Give(UINT i, UINT count = 1) { if (i == ~0u) return; (count == 2 ? freed2 : freed).push_back(i); }
+    D3D12_CPU_DESCRIPTOR_HANDLE At(UINT i) const
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * size; return h;
+    }
+private:
+    UINT capacity = 0, next = 0;
+    std::vector<UINT> freed, freed2;
+};
+
+class Textures
+{
+public:
+    Renderer* r = nullptr;
+    ID3D12Device* dev = nullptr;
+    DescriptorPool srvs, rtvs, dsvs;
+    std::vector<std::unique_ptr<Texture>> list;    // handle = index + 1
+    std::vector<size_t> freeSlots;
+    uint64_t bytes = 0, uploads = 0;
+
+    bool Init(Renderer& rr)
+    {
+        r = &rr; dev = rr.dev;
+        return srvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1 << 18) && rtvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4096)
+            && dsvs.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1024);
+    }
+    void Destroy() { list.clear(); freeSlots.clear(); bytes = 0; dev = nullptr; }
+
+    Texture* Get(ShaderAPITextureHandle_t h) const
+    {
+        size_t i = size_t(h) - 1;
+        return h > 0 && i < list.size() ? list[i].get() : nullptr;
+    }
+
+    ShaderAPITextureHandle_t Create(int w, int h, int d, ImageFormat fmt, int mips, int flags, const char* name)
+    {
+        auto t = std::make_unique<Texture>();
+        t->cube = (flags & TEXTURE_CREATE_CUBEMAP) != 0;
+        t->volume = d > 1;
+        t->renderTarget = (flags & TEXTURE_CREATE_RENDERTARGET) != 0;
+        t->depthTarget = (flags & TEXTURE_CREATE_DEPTHBUFFER) != 0;
+        t->format = NearestFormat(fmt, t->renderTarget);
+        t->dx = FormatOf(t->format);
+        t->width = (std::max)(w, 1); t->height = (std::max)(h, 1); t->depth = (std::max)(d, 1);
+        t->faces = t->cube ? 6 : 1;
+        int maxMips = 1;
+        for (int s = (std::max)((std::max)(t->width, t->height), t->depth); s > 1; s >>= 1) maxMips++;
+        t->mips = mips <= 0 ? maxMips : (std::min)(mips, maxMips);
+        t->flags = flags;
+        t->name = name ? name : "";
+        if (t->format == IMAGE_FORMAT_NV_NULL) t->nullTarget = true;
+        else if (!Make(*t)) return 0;
+        return Insert(std::move(t));
+    }
+    ShaderAPITextureHandle_t CreateDepth(ImageFormat fmt, int w, int h, const char* name, bool sampled)
+    {
+        auto t = std::make_unique<Texture>();
+        t->depthTarget = true;
+        t->format = sampled && FormatOf(fmt).dsv != DXGI_FORMAT_UNKNOWN ? fmt : IMAGE_FORMAT_NV_DST24;
+        t->dx = FormatOf(t->format);
+        t->width = (std::max)(w, 1); t->height = (std::max)(h, 1);
+        t->name = name ? name : "";
+        if (!Make(*t)) return 0;
+        return Insert(std::move(t));
+    }
+    void Delete(ShaderAPITextureHandle_t h)
+    {
+        Texture* t = Get(h);
+        if (!t) return;
+        r->retire.Add(std::move(t->res), r->frame->Pending());
+        srvs.Give(t->srv, 2); rtvs.Give(t->rtv); dsvs.Give(t->dsv);
+        list[size_t(h) - 1].reset();
+        freeSlots.push_back(size_t(h) - 1);
+    }
+
+    // Whole-subresource or region upload of tightly packed rows (rowBytes apart).
+    void Upload(Texture& t, int mip, int face, int x, int y, int z, int w, int h, const uint8_t* src, size_t rowBytes)
+    {
+        if (!t.res || !src || w <= 0 || h <= 0) return;
+        int bw = t.dx.block;
+        int cols = (w + bw - 1) / bw, rows = (h + bw - 1) / bw;
+        UINT pitch = UINT(Stream::Align(uint64_t(cols) * t.dx.bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        Alloc a = r->Temp(nullptr, uint64_t(pitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        size_t copy = (std::min)(rowBytes, size_t(cols) * t.dx.bytes);
+        for (int i = 0; i < rows; i++) memcpy(a.cpu + size_t(i) * pitch, src + size_t(i) * rowBytes, copy);
+        D3D12_TEXTURE_COPY_LOCATION dst{ t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        dst.SubresourceIndex = t.volume ? UINT(mip) : t.Sub(mip, face);
+        D3D12_TEXTURE_COPY_LOCATION from{ a.block, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        from.PlacedFootprint.Offset = a.offset;
+        from.PlacedFootprint.Footprint = { t.dx.res, UINT(cols * bw), UINT(rows * bw), 1, pitch };
+        int mw, mh, md; t.MipSize(mip, mw, mh, md);
+        // a block-compressed mip smaller than a block takes the whole block
+        // block-compressed: whole blocks, also for mips smaller than a block
+        UINT physW = UINT((mw + bw - 1) / bw * bw), physH = UINT((mh + bw - 1) / bw * bw);
+        D3D12_BOX box{ 0, 0, 0, (std::min)(UINT(cols * bw), physW - UINT(x)), (std::min)(UINT(rows * bw), physH - UINT(y)), 1 };
+        auto* l = r->frame->List();
+        To(l, t, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyTextureRegion(&dst, UINT(x), UINT(y), UINT(z), &from, &box);
+        uploads++;
+    }
+
+    void To(ID3D12GraphicsCommandList* l, Texture& t, D3D12_RESOURCE_STATES s)
+    {
+        if (t.state == s || !t.res) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = t.res.Get();
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = t.state; b.Transition.StateAfter = s;
+        l->ResourceBarrier(1, &b);
+        t.state = s;
+    }
+
+    D3D12_SAMPLER_DESC Sampler(const Texture* t, bool comparison, int anisotropy) const
+    {
+        SamplerState s = t ? t->sampler : SamplerState{};
+        D3D12_SAMPLER_DESC d{};
+        bool minLinear = s.minFilter == SHADER_TEXFILTERMODE_LINEAR || s.minFilter == SHADER_TEXFILTERMODE_LINEAR_MIPMAP_NEAREST
+            || s.minFilter == SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR || s.minFilter == SHADER_TEXFILTERMODE_ANISOTROPIC;
+        bool mipLinear = s.minFilter == SHADER_TEXFILTERMODE_NEAREST_MIPMAP_LINEAR || s.minFilter == SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR
+            || s.minFilter == SHADER_TEXFILTERMODE_ANISOTROPIC;
+        bool noMips = s.minFilter == SHADER_TEXFILTERMODE_NEAREST || s.minFilter == SHADER_TEXFILTERMODE_LINEAR;
+        bool magLinear = s.magFilter != SHADER_TEXFILTERMODE_NEAREST;
+        if (s.minFilter == SHADER_TEXFILTERMODE_ANISOTROPIC && anisotropy > 1) { d.Filter = D3D12_FILTER_ANISOTROPIC; d.MaxAnisotropy = UINT(anisotropy); }
+        else d.Filter = D3D12_ENCODE_BASIC_FILTER(minLinear ? 1 : 0, magLinear ? 1 : 0, mipLinear ? 1 : 0, 0);
+        if (comparison) { d.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; d.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; }
+        else d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        if (!d.MaxAnisotropy) d.MaxAnisotropy = 1;
+        static const D3D12_TEXTURE_ADDRESS_MODE wrap[] = { D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_BORDER };
+        d.AddressU = wrap[s.wrap[0] < 3 ? s.wrap[0] : 1]; d.AddressV = wrap[s.wrap[1] < 3 ? s.wrap[1] : 1]; d.AddressW = wrap[s.wrap[2] < 3 ? s.wrap[2] : 1];
+        if (s.border) d.BorderColor[0] = d.BorderColor[1] = d.BorderColor[2] = d.BorderColor[3] = 1.0f;
+        d.MaxLOD = noMips ? 0.0f : D3D12_FLOAT32_MAX;
+        return d;
+    }
+
+private:
+    ShaderAPITextureHandle_t Insert(std::unique_ptr<Texture> t)
+    {
+        size_t i;
+        if (!freeSlots.empty()) { i = freeSlots.back(); freeSlots.pop_back(); list[i] = std::move(t); }
+        else { i = list.size(); list.push_back(std::move(t)); }
+        return ShaderAPITextureHandle_t(i + 1);
+    }
+
+    bool Make(Texture& t)
+    {
+        if (t.dx.res == DXGI_FORMAT_UNKNOWN) return false;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = t.volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        int bw = t.dx.block;
+        t.width = (t.width + bw - 1) / bw * bw; t.height = (t.height + bw - 1) / bw * bw;   // block-compressed: whole blocks
+        rd.Width = UINT64(t.width); rd.Height = UINT(t.height);
+        rd.DepthOrArraySize = UINT16(t.volume ? t.depth : t.faces);
+        rd.MipLevels = UINT16(t.mips);
+        rd.Format = t.dx.res;
+        rd.SampleDesc.Count = 1;
+        D3D12_CLEAR_VALUE cv{}; D3D12_CLEAR_VALUE* pcv = nullptr;
+        D3D12_RESOURCE_STATES init = D3D12_RESOURCE_STATE_COPY_DEST;
+        if (t.depthTarget)
+        {
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL; rd.MipLevels = 1; t.mips = 1;
+            cv.Format = t.dx.dsv; cv.DepthStencil.Depth = 1.0f; pcv = &cv; init = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        }
+        else if (t.renderTarget && t.dx.rtv != DXGI_FORMAT_UNKNOWN)
+        {
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            cv.Format = t.dx.rtv; pcv = &cv; init = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init, pcv, IID_PPV_ARGS(&t.res)))) return false;
+        t.state = init;
+        bytes += dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+        // views
+        t.srv = srvs.Take(2);
+        if (t.srv != ~0u)
+        {
+            for (int k = 0; k < 2; k++)
+            {
+                DXGI_FORMAT f = k ? (t.dx.srgb != DXGI_FORMAT_UNKNOWN ? t.dx.srgb : t.dx.srv) : t.dx.srv;
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Format = f; sd.Shader4ComponentMapping = t.dx.swizzle;
+                if (t.volume) { sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D; sd.Texture3D.MipLevels = UINT(t.mips); }
+                else if (t.cube) { sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE; sd.TextureCube.MipLevels = UINT(t.mips); }
+                else { sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = UINT(t.mips); }
+                dev->CreateShaderResourceView(t.res.Get(), &sd, srvs.At(t.srv + UINT(k)));
+            }
+        }
+        if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        {
+            t.rtv = rtvs.Take();
+            D3D12_RENDER_TARGET_VIEW_DESC v{}; v.Format = t.dx.rtv; v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            if (t.rtv != ~0u) dev->CreateRenderTargetView(t.res.Get(), &v, rtvs.At(t.rtv));
+        }
+        if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        {
+            t.dsv = dsvs.Take();
+            D3D12_DEPTH_STENCIL_VIEW_DESC v{}; v.Format = t.dx.dsv; v.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            if (t.dsv != ~0u) dev->CreateDepthStencilView(t.res.Get(), &v, dsvs.At(t.dsv));
+        }
+        return true;
+    }
+};
+}  // namespace sa12

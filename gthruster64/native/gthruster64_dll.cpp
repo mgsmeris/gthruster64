@@ -33,6 +33,7 @@
 #include "jitstat.h"
 #include "d3d9layer.h"
 #include "d3d9on12.h"
+#include "sa12/sa12_hook.h"
 static void LogD3d9();
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
@@ -2193,7 +2194,18 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
             if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: userdata stay on the finalizer walk (gc_udata_move=0)"); }
         }
-        if (OptionOn("render_d3d12"))
+        if (OptionOn("shaderapi_d3d12"))
+        {
+            // the material system gets the native D3D12 shader API (sa12/); shaderapidx9 if no D3D12 device can be made
+            char why[200];
+            HMODULE pinned;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
+                Log("shaderapi_d3d12: not armed (could not pin the module)");
+            else if (sa12::Arm([](bool ok, const char* w) { Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w); }, [](const char* line) { Log("%s", line); }, why, sizeof why))
+                Log("shaderapi_d3d12: %s", why);
+            else Log("shaderapi_d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
+        }
+        else if (OptionOn("render_d3d12"))
         {
             // shaderapidx9 gets the D3D12 device (d3d9on12.h); the system device if it cannot be made
             char why[200];

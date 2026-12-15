@@ -1,0 +1,460 @@
+// Offline test of the native D3D12 shader API (sa12): the export switch on the installed
+// shaderapidx9.dll, the factory, the device manager on this machine's adapters, the
+// dxsupport.cfg reader, and device plus swap chain creation on a hidden window.
+//   sa12test [path to GMod's bin\win64]
+#include <windows.h>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "shaderapi/ishaderapi.h"
+#include "shaderapi/IShaderDevice.h"
+#include "shaderapi/ishadershadow.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
+#include "materialsystem/idebugtextureinfo.h"
+#include "IHardwareConfigInternal.h"
+#include "materialsystem/imaterial.h"
+#include "materialsystem/imesh.h"
+#include "pixelwriter.h"
+#include <cstdlib>
+#include "sa12_hook.h"
+#include "shaders.h"
+
+extern "C" int Sa12DebugErrors(char* first, size_t n);
+extern "C" void Sa12SetGameRoot(const wchar_t* root);
+extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
+
+// A stand-in material: GMod's IMaterialInternal vtable is 101 entries; DrawMesh (slot 72) runs
+// one pass of the snapshot the test made, as a shader's DrawElements would.
+static IShaderAPI* g_testApi = nullptr;
+static StateSnapshot_t g_testSnap = 0;
+static VertexFormat_t g_testFormat = 0;
+static void* __fastcall FakeZero(void*) { return nullptr; }
+static VertexFormat_t __fastcall FakeFormat(void*) { return g_testFormat; }
+static void __fastcall FakeDrawMesh(void*, VertexCompressionType_t)
+{
+    g_testApi->BeginPass(g_testSnap);
+    g_testApi->SetVertexShaderIndex(0);
+    g_testApi->SetPixelShaderIndex(0);
+    g_testApi->RenderPass(0, 1);
+}
+struct FakeMaterial { void** vt; };
+
+extern "C" int Sa12TestDxSupport(const wchar_t* exeDir, int* groups, int* dx95, int* vendorGroups);
+
+static int g_fail = 0;
+
+// The vtable slot a virtual method occupies, from MSVC's vcall thunk for its member pointer:
+// mov rax,[rcx]; jmp qword ptr [rax+disp] (disp8 or disp32). -1 if the thunk has another shape.
+template <class F> static int Slot(F f)
+{
+    void* p; memcpy(&p, &f, sizeof p);
+    auto b = static_cast<const unsigned char*>(p);
+    for (int hop = 0; hop < 2 && b[0] == 0xE9; hop++) { int32_t r; memcpy(&r, b + 1, 4); b += 5 + r; }   // incremental-link jumps
+    if (b[0] != 0x48 || b[1] != 0x8B || b[2] != 0x01 || b[3] != 0xFF) return -1;
+    if (b[4] == 0x20) return 0;
+    if (b[4] == 0x60) return b[5] / 8;
+    if (b[4] == 0xA0) { int32_t d; memcpy(&d, b + 5, 4); return d / 8; }
+    return -1;
+}
+static void Check(bool ok, const char* what, const char* detail = "")
+{
+    printf("  %s  %s%s%s\n", ok ? "PASS" : "FAIL", what, *detail ? ": " : "", detail);
+    if (!ok) g_fail++;
+}
+
+int main(int argc, char** argv)
+{
+    std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
+    printf("sa12test: native D3D12 shader API\n");
+
+    // 1. the export switch, on the installed module mapped without running it
+    {
+        printf("export switch (%s\\shaderapidx9.dll)\n", bin.c_str());
+        sa12::Sa12SetLog([](const char* l) { printf("    log: %s\n", l); }, nullptr);
+        HMODULE m = LoadLibraryExA((bin + "\\shaderapidx9.dll").c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        Check(m != nullptr, "shaderapidx9.dll mapped");
+        if (m)
+        {
+            void* stock = reinterpret_cast<void*>(GetProcAddress(m, "CreateInterface"));
+            const char* why = sa12::PatchExport(m);
+            Check(!why, "CreateInterface export pointed at the switch", why ? why : "");
+            void* now = reinterpret_cast<void*>(GetProcAddress(m, "CreateInterface"));
+            Check(now && now != stock, "GetProcAddress returns the switch's stub");
+            Check(reinterpret_cast<void*>(sa12::g_stock) == stock, "the stock factory is kept");
+            sa12::Disarm();
+            Check(reinterpret_cast<void*>(GetProcAddress(m, "CreateInterface")) == stock, "Disarm puts the export back");
+            // the stub forwards: ask it (through the switch) for our manager
+            sa12::PatchExport(m);
+            auto f = reinterpret_cast<sa12::CreateInterfaceFn>(GetProcAddress(m, "CreateInterface"));
+            int rc = -1;
+            void* mgr = f(SHADER_DEVICE_MGR_INTERFACE_VERSION, &rc);
+            printf("    switch decided: %s\n", sa12::g_mode == 1 ? "D3D12 shader API" : "stock");
+            Check(sa12::g_mode == 1, "this machine gets the D3D12 shader API");
+            Check(mgr == sa12::Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr) && rc == 0, "the switch serves our device manager");
+            sa12::Disarm();
+        }
+    }
+
+    // 2. the interfaces have GMod's slot layout (sa12/gmod-vtables.md, read from its binaries)
+    printf("vtable layout (GMod x64)\n");
+    struct { const char* what; int got, want; } slots[] = {
+        { "IShaderAPI::SetDepthFeatheringPixelShaderConstant", Slot(&IShaderAPI::SetDepthFeatheringPixelShaderConstant), 98 },
+        { "IShaderAPI::SetSamplerBorderAddressing (GMod only)", Slot(&IShaderAPI::SetSamplerBorderAddressing), 99 },
+        { "IShaderAPI::ClearBuffers", Slot(&IShaderAPI::ClearBuffers), 100 },
+        { "IShaderAPI::SupportsFetch4", Slot(&IShaderAPI::SupportsFetch4), 226 },
+        { "IShaderAPI::SupportsNormalMapCompression", Slot(&IShaderAPI::SupportsNormalMapCompression), 246 },
+        { "IShaderAPI::ClearBuffersObeyStencilEx", Slot(&IShaderAPI::ClearBuffersObeyStencilEx), 253 },
+        { "IShaderAPI::OverrideTextureFilter (GMod only)", Slot(&IShaderAPI::OverrideTextureFilter), 254 },
+        { "IShaderAPI::GetFogMaxDensity (GMod only, last)", Slot(&IShaderAPI::GetFogMaxDensity), 257 },
+        { "IShaderDevice::HandleThreadEvent (last)", Slot(&IShaderDevice::HandleThreadEvent), 32 },
+        { "IShaderDeviceMgr::RemoveModeChangeCallback (last)", Slot(&IShaderDeviceMgr::RemoveModeChangeCallback), 14 },
+        { "IShaderShadow::BlendOpSeparateAlpha (last)", Slot(&IShaderShadow::BlendOpSeparateAlpha), 51 },
+        { "hardware config SupportsNormalMapCompression", Slot(&IMaterialSystemHardwareConfig::SupportsNormalMapCompression), 7 },
+        { "hardware config SupportsFetch4", Slot(&IMaterialSystemHardwareConfig::SupportsFetch4), 72 },
+        { "hardware config GetHWSpecificShaderDLLName (last)", Slot(&IHardwareConfigInternal::GetHWSpecificShaderDLLName), 73 },
+    };
+    for (auto& sl : slots)
+    {
+        char d[40]; snprintf(d, sizeof d, "slot %d, GMod %d", sl.got, sl.want);
+        Check(sl.got == sl.want, sl.what, d);
+    }
+
+    // 3. the factory
+    printf("factory\n");
+    const char* names[] = { SHADER_DEVICE_MGR_INTERFACE_VERSION, MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, SHADERAPI_INTERFACE_VERSION,
+                            SHADER_DEVICE_INTERFACE_VERSION, SHADERSHADOW_INTERFACE_VERSION, DEBUG_TEXTURE_INFO_VERSION };
+    for (auto* n : names)
+    {
+        int rc = -1;
+        void* p = sa12::Sa12CreateInterface(n, &rc);
+        Check(p && rc == 0, n);
+    }
+    {
+        int rc = 0;
+        Check(!sa12::Sa12CreateInterface("VEngineClient015", &rc) && rc == 1, "other names are refused (left to the stock factory)");
+    }
+
+    // 3b. shadow state and snapshots
+    printf("snapshots\n");
+    {
+        auto* sh = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
+        auto* api = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+        sh->SetDefaultState();
+        int dims[2] = { 2, 3 };
+        sh->VertexShaderVertexFormat(VERTEX_POSITION | VERTEX_NORMAL, 2, dims, 0);
+        sh->SetVertexShader("vertexlit_and_unlit_generic_vs20", 3);
+        sh->SetPixelShader("vertexlit_and_unlit_generic_ps20b", 5);
+        StateSnapshot_t opaque = api->TakeSnapshot();
+        sh->EnableBlending(true);
+        sh->BlendFunc(SHADER_BLEND_SRC_ALPHA, SHADER_BLEND_ONE_MINUS_SRC_ALPHA);
+        sh->EnableDepthWrites(false);
+        StateSnapshot_t trans = api->TakeSnapshot();
+        sh->SetDefaultState();
+        int dims2[1] = { 4 };
+        sh->VertexShaderVertexFormat(VERTEX_POSITION | VERTEX_COLOR, 1, dims2, 2);
+        sh->SetVertexShader("vertexlit_and_unlit_generic_vs20", 3);
+        sh->SetPixelShader("vertexlit_and_unlit_generic_ps20b", 5);
+        sh->EnableBlending(true);
+        sh->BlendFunc(SHADER_BLEND_SRC_ALPHA, SHADER_BLEND_ONE_MINUS_SRC_ALPHA);
+        StateSnapshot_t trans2 = api->TakeSnapshot();
+        sh->SetDefaultState();
+        sh->VertexShaderVertexFormat(VERTEX_POSITION | VERTEX_NORMAL, 2, dims, 0);
+        sh->SetVertexShader("vertexlit_and_unlit_generic_vs20", 3);
+        sh->SetPixelShader("vertexlit_and_unlit_generic_ps20b", 5);
+        Check(api->TakeSnapshot() == opaque, "same state gives the same snapshot");
+        Check(trans != opaque && trans2 != trans, "different state gives a new snapshot");
+        Check(!api->IsTranslucent(opaque) && api->IsTranslucent(trans), "IsTranslucent");
+        Check(api->IsDepthWriteEnabled(opaque) && !api->IsDepthWriteEnabled(trans), "IsDepthWriteEnabled");
+        Check(api->UsesVertexAndPixelShaders(opaque), "UsesVertexAndPixelShaders");
+        StateSnapshot_t both[2] = { opaque, trans2 };
+        VertexFormat_t f = api->ComputeVertexFormat(2, both);
+        char d[120]; snprintf(d, sizeof d, "flags %x, tc0 %d tc1 %d, user %d", VertexFlags(f), TexCoordSize(0, f), TexCoordSize(1, f), UserDataSize(f));
+        Check((VertexFlags(f) & (VERTEX_POSITION | VERTEX_NORMAL | VERTEX_COLOR)) == (VERTEX_POSITION | VERTEX_NORMAL | VERTEX_COLOR) && TexCoordSize(0, f) == 4 && TexCoordSize(1, f) == 3 && UserDataSize(f) == 2,
+              "ComputeVertexFormat aggregates two passes", d);
+        api->ClearSnapshots();
+    }
+
+    // 4. the device manager
+    printf("device manager\n");
+    auto* mgr = static_cast<IShaderDeviceMgr*>(sa12::Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
+    Check(mgr->Connect(nullptr), "Connect");
+    Check(mgr->Init() == INIT_OK, "Init (DXGI factory, D3D12 adapters)");
+    int n = mgr->GetAdapterCount();
+    Check(n > 0, "at least one D3D12 adapter");
+    for (int i = 0; i < n; i++)
+    {
+        MaterialAdapterInfo_t ai;
+        mgr->GetAdapterInfo(i, ai);
+        char d[700];
+        snprintf(d, sizeof d, "%s, vendor %04x device %04x, dx level %d/%d, %d modes", ai.m_pDriverName, ai.m_VendorID, ai.m_DeviceID, ai.m_nDXSupportLevel, ai.m_nMaxDXSupportLevel, mgr->GetModeCount(i));
+        Check(ai.m_VendorID != 0 && ai.m_pDriverName[0], "adapter info", d);
+    }
+    if (n > 0 && mgr->GetModeCount(0) > 0)
+    {
+        ShaderDisplayMode_t m;
+        mgr->GetModeInfo(&m, 0, mgr->GetModeCount(0) - 1);
+        char d[100]; snprintf(d, sizeof d, "%dx%d @ %d/%d", m.m_nWidth, m.m_nHeight, m.m_nRefreshRateNumerator, m.m_nRefreshRateDenominator);
+        Check(m.m_nWidth > 0 && m.m_nHeight > 0, "largest mode", d);
+    }
+    {
+        ShaderDisplayMode_t m;
+        mgr->GetCurrentModeInfo(&m, 0);
+        char d[100]; snprintf(d, sizeof d, "%dx%d @ %d", m.m_nWidth, m.m_nHeight, m.m_nRefreshRateNumerator);
+        Check(m.m_nWidth > 0, "desktop mode", d);
+    }
+    Check(mgr->QueryInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION) == sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr),
+          "QueryInterface gives the hardware config");
+
+    // 5. dxsupport.cfg
+    printf("dxsupport.cfg\n");
+    {
+        int groups = 0, dx95 = 0, vendors = 0;
+        std::wstring wb(bin.begin(), bin.end());
+        int ok = Sa12TestDxSupport(wb.c_str(), &groups, &dx95, &vendors);
+        char d[160]; snprintf(d, sizeof d, "%d groups, dx level 95 group has %d keys, %d vendor/device groups", groups, dx95, vendors);
+        Check(ok && groups > 50 && dx95 > 5 && vendors > 10, "parsed the installed file", d);
+    }
+
+    // 5b. shaders: .vcs combos to Shader Model 5
+    printf("shaders\n");
+    {
+        sa12::ShaderManager sm;
+        sm.log = [](const char* f, ...) { va_list a; va_start(a, f); printf("    log: "); vprintf(f, a); printf("\n"); va_end(a); };
+        std::string root = bin.substr(0, bin.rfind('\\')); root = root.substr(0, root.rfind('\\'));
+        sm.Open(std::wstring(root.begin(), root.end()));
+        struct { const char* file; bool pixel; } t[] = { { "vertexlit_and_unlit_generic_vs30", false }, { "vertexlit_and_unlit_generic_ps30", true },
+                                                        { "lightmappedgeneric_vs20", false }, { "lightmappedgeneric_ps20b", true }, { "screenspaceeffect_vs20", false } };
+        for (auto& x : t)
+        {
+            const sa12::Compiled* c = sm.Get(x.file, 0, 0, x.pixel, sm3::Options{});
+            char d[120]; snprintf(d, sizeof d, "static 0 dynamic 0: %zu bytes of SM5, %d float constants", c ? c->code.size() : 0, c ? c->info.constF : 0);
+            Check(c && !c->code.empty() && c->info.pixel == x.pixel, x.file, d);
+        }
+        Check(sm.Get("vertexlit_and_unlit_generic_ps30", 0, 0, true, sm3::Options{}) == sm.Get("vertexlit_and_unlit_generic_ps30", 0, 0, true, sm3::Options{}), "a combo is converted once");
+        Check(!sm.Get("no_such_shader_ps20", 0, 0, true, sm3::Options{}), "a missing file gives no shader");
+        char d[80]; snprintf(d, sizeof d, "%llu converted in %llu ms, %llu failed", (unsigned long long)sm.compiled, (unsigned long long)sm.compileMs, (unsigned long long)sm.failed);
+        Check(sm.failed == 0, "conversion", d);
+    }
+
+    // 6. a device and swap chain
+    printf("device\n");
+    {
+        WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"sa12test";
+        RegisterClassW(&wc);
+        HWND w = CreateWindowExW(0, L"sa12test", L"sa12test", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
+        ShaderDeviceInfo_t mode;
+        mode.m_DisplayMode.m_nWidth = 640; mode.m_DisplayMode.m_nHeight = 480; mode.m_bWindowed = true; mode.m_nBackBufferCount = 1;
+        std::string groot = bin.substr(0, bin.rfind('\\')); groot = groot.substr(0, groot.rfind('\\'));
+        Sa12SetGameRoot(std::wstring(groot.begin(), groot.end()).c_str());
+        SetEnvironmentVariableA("SA12_DEBUG", "1");
+        CreateInterfaceFn f = mgr->SetMode(w, 0, mode);
+        Check(f != nullptr, "SetMode made the device and swap chain");
+        if (f) Check(f(SHADERAPI_INTERFACE_VERSION, nullptr) == sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr), "SetMode's factory gives the shader API");
+        auto* hw = static_cast<IMaterialSystemHardwareConfig*>(sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
+        char d[80]; snprintf(d, sizeof d, "dx level %d, max %d", hw->GetDXSupportLevel(), hw->GetMaxDXSupportLevel());
+        Check(hw->GetDXSupportLevel() >= 90 && hw->SupportsShaderModel_3_0(), "hardware config after SetAdapter", d);
+        if (f)
+        {
+            auto* api = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+            auto* dev = static_cast<IShaderDevice*>(sa12::Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+            LARGE_INTEGER t0, t1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
+            for (int i = 0; i < 120; i++)
+            {
+                api->ClearColor4ub(uint8_t(i * 2), 64, 160, 255);
+                api->ClearBuffers(true, true, true, 640, 480);
+                dev->Present();
+                MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+                if (i == 60) SetWindowPos(w, nullptr, 0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            QueryPerformanceCounter(&t1);
+            int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
+            int ww = 0, wh = 0; dev->GetWindowSize(ww, wh);
+            char d2[120]; snprintf(d2, sizeof d2, "120 frames in %.1f ms, back buffer %dx%d, window %dx%d", (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, bw, bh, ww, wh);
+            Check(bw == ww && bh == wh && bw > 640, "clear and present 120 frames, resized with the window", d2);
+
+            // 7. draws: a snapshot with real Source shaders, a fake material, dynamic and static meshes
+            printf("draws\n");
+            auto* shadow = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
+            shadow->SetDefaultState();
+            shadow->SetVertexShader("vertexlit_and_unlit_generic_vs30", 0);
+            shadow->SetPixelShader("vertexlit_and_unlit_generic_ps30", 0);
+            int tc[1] = { 2 };
+            shadow->VertexShaderVertexFormat(VERTEX_POSITION | VERTEX_COLOR, 1, tc, 0);
+            g_testSnap = api->TakeSnapshot();
+            g_testApi = api;
+            g_testFormat = VERTEX_POSITION | VERTEX_COLOR | VERTEX_TEXCOORD_SIZE(0, 2);
+            static void* vt[101];
+            for (auto& e : vt) e = reinterpret_cast<void*>(&FakeZero);
+            vt[Slot(&IMaterial::GetVertexFormat)] = reinterpret_cast<void*>(&FakeFormat);
+            vt[72] = reinterpret_cast<void*>(&FakeDrawMesh);
+            FakeMaterial fm{ vt };
+            IMaterial* mat = reinterpret_cast<IMaterial*>(&fm);
+            api->Bind(mat);
+            auto fill = [](MeshDesc_t& d, int n, float z)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    float* p = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d.m_pPosition) + i * d.m_VertexSize_Position);
+                    p[0] = float(i & 1) * 100; p[1] = float(i >> 1) * 100; p[2] = z;
+                    uint8_t* c = d.m_pColor + i * d.m_VertexSize_Color; c[0] = c[1] = c[2] = c[3] = 255;
+                }
+            };
+            IMesh* sm = dev->CreateStaticMesh(g_testFormat, "test", nullptr);
+            {
+                MeshDesc_t d; sm->LockMesh(4, 6, d);
+                fill(d, 4, 0);
+                unsigned short q[6] = { 0, 1, 2, 1, 3, 2 };
+                for (int i = 0; i < 6; i++) d.m_pIndices[i] = unsigned short(d.m_nFirstVertex + q[i]);
+                sm->UnlockMesh(4, 6, d);
+            }
+            for (int frame = 0; frame < 30; frame++)
+            {
+                api->ClearBuffers(true, true, true, 800, 600);
+                api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->Ortho(0, 0, 800, 600, -1, 1);
+                api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity();
+                api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity();
+                for (int k = 0; k < 20; k++)       // dynamic: 20 batches of two locks each
+                {
+                    IMesh* m = api->GetDynamicMeshEx(mat, g_testFormat, 0, true, nullptr, nullptr);
+                    m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    for (int lock = 0; lock < 2; lock++)
+                    {
+                        MeshDesc_t d; m->LockMesh(3, 3, d);
+                        fill(d, 3, 0);
+                        for (int i = 0; i < 3; i++) d.m_pIndices[i] = unsigned short(d.m_nFirstVertex + i);
+                        m->UnlockMesh(3, 3, d);
+                    }
+                    m->Draw();
+                }
+                sm->Draw();
+                if (frame == 15)
+                {
+                    MeshDesc_t d; sm->ModifyBegin(0, 4, 0, 6, d);
+                    fill(d, 4, 0.5f);
+                    sm->ModifyEnd(d);
+                }
+                dev->Present();
+            }
+            dev->DestroyStaticMesh(sm);
+            uint64_t draws = 0, psos = 0, skipped = 0; const char* err = "";
+            Sa12DrawStats(&draws, &psos, &skipped, &err);
+            char d3[160]; snprintf(d3, sizeof d3, "%llu draws, %llu pipelines, %llu skipped%s%s", (unsigned long long)draws, (unsigned long long)psos, (unsigned long long)skipped, *err ? ", " : "", err);
+            char first[300]; int errs = Sa12DebugErrors(first, sizeof first);
+            char d4[360]; snprintf(d4, sizeof d4, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
+            Check(errs == 0, "D3D12 validation layer: no errors", d4);
+            Check(draws == 30 * 21 && psos >= 1 && skipped == 0 && !*err, "material passes drawn through the D3D12 pipeline", d3);
+
+            // 8. textures: render targets, clears, copies, uploads, locks, sampling, readback
+            printf("textures\n");
+            {
+                auto px = [&](int x, int y, int w, int h, uint8_t* out) { api->ReadPixels(x, y, w, h, out, IMAGE_FORMAT_RGBA8888); };
+                auto same = [](const uint8_t* p, int n, uint8_t r, uint8_t g, uint8_t b, int tol = 1)
+                {
+                    for (int i = 0; i < n; i++)
+                        if (abs(p[i * 4] - r) > tol || abs(p[i * 4 + 1] - g) > tol || abs(p[i * 4 + 2] - b) > tol) return false;
+                    return true;
+                };
+                char d[160];
+                ShaderAPITextureHandle_t rt = api->CreateTexture(64, 64, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "rt", "test");
+                ShaderAPITextureHandle_t depth = api->CreateDepthTexture(IMAGE_FORMAT_NV_DST24, 64, 64, "depth", true);
+                Check(rt && depth && api->IsTexture(rt) && api->IsTexture(depth), "render target and depth texture made");
+                api->SetRenderTarget(rt, depth);
+                api->ClearColor4ub(10, 20, 30, 255);
+                api->ClearBuffers(true, true, true, 64, 64);
+                static uint8_t buf[64 * 64 * 4];
+                px(0, 0, 64, 64, buf);
+                snprintf(d, sizeof d, "first pixel %d %d %d %d", buf[0], buf[1], buf[2], buf[3]);
+                Check(same(buf, 64 * 64, 10, 20, 30), "clear a render target and read it back", d);
+
+                ShaderAPITextureHandle_t smallRt = api->CreateTexture(32, 32, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "smallRt", "test");
+                api->CopyRenderTargetToTexture(smallRt);
+                api->SetRenderTarget(smallRt, SHADER_RENDERTARGET_NONE);
+                memset(buf, 0, sizeof buf);
+                px(0, 0, 32, 32, buf);
+                snprintf(d, sizeof d, "first pixel %d %d %d", buf[0], buf[1], buf[2]);
+                Check(same(buf, 32 * 32, 10, 20, 30), "copy a render target into a smaller texture (scaled)", d);
+
+                ShaderAPITextureHandle_t tex = api->CreateTexture(16, 16, 1, IMAGE_FORMAT_RGBA8888, 1, 1, 0, "tex", "test");
+                static uint8_t img[16 * 16 * 4];
+                for (int i = 0; i < 16 * 16; i++) { img[i * 4] = 200; img[i * 4 + 1] = 100; img[i * 4 + 2] = 50; img[i * 4 + 3] = 255; }
+                api->ModifyTexture(tex);
+                api->TexImage2D(0, 0, IMAGE_FORMAT_RGBA8888, 0, 16, 16, IMAGE_FORMAT_RGBA8888, false, img);
+                CPixelWriter wr;
+                bool locked = api->TexLock(0, 0, 0, 0, 4, 4, wr);
+                if (locked)
+                {
+                    for (int y = 0; y < 4; y++) { wr.Seek(0, y); for (int x = 0; x < 4; x++) wr.WritePixel(0, 255, 0, 255); }
+                    api->TexUnlock();
+                }
+                api->SetRenderTarget(rt, depth);
+                Rect_t dst{ 0, 0, 16, 16 };
+                api->CopyTextureToRenderTargetEx(0, tex, nullptr, &dst);
+                memset(buf, 0, sizeof buf);
+                px(0, 0, 16, 16, buf);
+                bool lockOk = buf[0] == 0 && buf[1] == 255 && buf[2] == 0;
+                snprintf(d, sizeof d, "pixel (8,8) %d %d %d, pixel (0,0) %d %d %d", buf[(8 * 16 + 8) * 4], buf[(8 * 16 + 8) * 4 + 1], buf[(8 * 16 + 8) * 4 + 2], buf[0], buf[1], buf[2]);
+                Check(same(buf + (8 * 16 + 8) * 4, 1, 200, 100, 50) && same(buf + (15 * 16) * 4, 1, 200, 100, 50), "upload a texture and draw it into a render target", d);
+                Check(locked && lockOk, "TexLock writes a region through CPixelWriter", d);
+
+                // a DXT1 texture with its whole mip chain, down to 1x1 (smaller than one block)
+                ShaderAPITextureHandle_t dxt = api->CreateTexture(64, 64, 1, IMAGE_FORMAT_DXT1, 7, 1, 0, "dxt", "test");
+                api->ModifyTexture(dxt);
+                static uint8_t blocks[16 * 16 * 8];
+                for (int i = 0; i < 16 * 16; i++) { uint16_t c = 0xF800; memcpy(blocks + i * 8, &c, 2); memcpy(blocks + i * 8 + 2, &c, 2); memset(blocks + i * 8 + 4, 0, 4); }
+                for (int mip = 0, s = 64; mip < 7; mip++, s >>= 1) api->TexImage2D(mip, 0, IMAGE_FORMAT_DXT1, 0, s, s, IMAGE_FORMAT_DXT1, false, blocks);
+                api->TexMinFilter(SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR);
+                api->TexWrap(SHADER_TEXCOORD_S, SHADER_TEXWRAPMODE_CLAMP);
+                // a cube map and a volume texture
+                ShaderAPITextureHandle_t cube = api->CreateTexture(8, 8, 1, IMAGE_FORMAT_RGBA8888, 1, 1, TEXTURE_CREATE_CUBEMAP, "cube", "test");
+                api->ModifyTexture(cube);
+                for (int f = 0; f < 6; f++) api->TexImage2D(0, f, IMAGE_FORMAT_RGBA8888, 0, 8, 8, IMAGE_FORMAT_RGBA8888, false, img);
+                ShaderAPITextureHandle_t vol = api->CreateTexture(8, 8, 4, IMAGE_FORMAT_RGBA8888, 1, 1, 0, "volume", "test");
+                api->ModifyTexture(vol);
+                for (int z = 0; z < 4; z++) api->TexImage2D(0, 0, IMAGE_FORMAT_RGBA8888, z, 8, 8, IMAGE_FORMAT_RGBA8888, false, img);
+                Check(dxt && cube && vol, "DXT1 with mips to 1x1, cube map and volume texture made");
+
+                // draws that sample textures, into the render target, then the back buffer again
+                api->Bind(mat);
+                for (int frame = 0; frame < 4; frame++)
+                {
+                    api->SetRenderTarget(rt, depth);
+                    api->ClearBuffers(true, true, true, 64, 64);
+                    for (int s = 0; s < 16; s++) api->BindTexture(Sampler_t(s), (s & 1) ? dxt : tex);
+                    IMesh* m = api->GetDynamicMeshEx(mat, g_testFormat, 0, true, nullptr, nullptr);
+                    m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    MeshDesc_t md; m->LockMesh(3, 3, md);
+                    fill(md, 3, 0);
+                    for (int i = 0; i < 3; i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + i);
+                    m->UnlockMesh(3, 3, md);
+                    m->Draw();
+                    api->BindTexture(Sampler_t(0), rt);       // the target itself: must not be read while drawn to
+                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    api->ClearBuffers(true, true, true, 800, 600);
+                    m = api->GetDynamicMeshEx(mat, g_testFormat, 0, true, nullptr, nullptr);
+                    m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    m->LockMesh(3, 3, md);
+                    fill(md, 3, 0);
+                    for (int i = 0; i < 3; i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + i);
+                    m->UnlockMesh(3, 3, md);
+                    m->Draw();
+                    dev->Present();
+                }
+                for (int s = 0; s < 16; s++) api->BindTexture(Sampler_t(s), 0);
+                for (ShaderAPITextureHandle_t h : { rt, depth, smallRt, tex, dxt, cube, vol }) api->DeleteTexture(h);
+                Check(!api->IsTexture(tex), "deleted textures are gone");
+                for (int frame = 0; frame < 4; frame++) dev->Present();     // retire them
+                errs = Sa12DebugErrors(first, sizeof first);
+                snprintf(d4, sizeof d4, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
+                Check(errs == 0, "D3D12 validation layer: no errors with textures", d4);
+            }
+        }
+        DestroyWindow(w);
+    }
+    mgr->Shutdown();
+
+    printf(g_fail ? "sa12test: FAIL (%d)\n" : "sa12test: PASS\n", g_fail);
+    return g_fail ? 1 : 0;
+}

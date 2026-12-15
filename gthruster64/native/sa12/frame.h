@@ -1,0 +1,201 @@
+// Frame core of the D3D12 shader API: device, queue, flip-model swap chain, back buffer and
+// depth views, per-frame command allocators and fence pacing. Included by shaderapi12.cpp.
+#pragma once
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <cstdint>
+
+namespace sa12
+{
+using Microsoft::WRL::ComPtr;
+
+class Frame
+{
+public:
+    static constexpr UINT Frames = 3;
+    ComPtr<ID3D12Device> dev;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<IDXGISwapChain3> swap;
+    ComPtr<ID3D12CommandAllocator> alloc[Frames];
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE event = nullptr;
+    uint64_t fenceValue = 0, frameFence[Frames] = {};
+    UINT slot = 0;                       // frame slot (allocators)
+    ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+    UINT rtvSize = 0;
+    ComPtr<ID3D12Resource> back[Frames], depth;
+    UINT width = 0, height = 0;
+    bool vsync = false, tearing = false, open = false;
+    D3D12_RESOURCE_STATES backState = D3D12_RESOURCE_STATE_PRESENT;
+    uint64_t presents = 0;
+    uint64_t generation = 0;            // bumps whenever the list is (re)opened: state must be set again
+
+    const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync)
+    {
+        dev = d; vsync = waitVsync;
+        D3D12_COMMAND_QUEUE_DESC qd{ D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0 };
+        if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) return "command queue not made";
+        BOOL allow = FALSE;
+        factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof allow);
+        tearing = allow != FALSE;
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.Width = w; sd.Height = h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = Frames;
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.Flags = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        ComPtr<IDXGISwapChain1> s1;
+        if (FAILED(factory->CreateSwapChainForHwnd(queue.Get(), wnd, &sd, nullptr, nullptr, &s1))) return "swap chain not made";
+        factory->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER);
+        if (FAILED(s1.As(&swap))) return "no IDXGISwapChain3";
+        for (auto& a : alloc) if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return "command allocator not made";
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0].Get(), nullptr, IID_PPV_ARGS(&list)))) return "command list not made";
+        list->Close();
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return "fence not made";
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Frames, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap));
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 1;
+        dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap));
+        rtvSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        return Views(w, h);
+    }
+
+    void Destroy()
+    {
+        if (queue) Idle();
+        for (auto& b : back) b.Reset();
+        depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
+        fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
+        if (event) { CloseHandle(event); event = nullptr; }
+        open = false;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += SIZE_T(swap->GetCurrentBackBufferIndex()) * rtvSize;
+        return h;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    ID3D12Resource* Back() const { return back[swap->GetCurrentBackBufferIndex()].Get(); }
+
+    // The list for this frame, opened on first use, with the back buffer as the render target.
+    ID3D12GraphicsCommandList* List()
+    {
+        if (open) return list.Get();
+        list->Reset(alloc[slot].Get(), nullptr);
+        open = true;
+        generation++;
+        ToState(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(), dsv = Dsv();
+        list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+        D3D12_VIEWPORT vp{ 0, 0, float(width), float(height), 0, 1 };
+        D3D12_RECT sc{ 0, 0, LONG(width), LONG(height) };
+        list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc);
+        return list.Get();
+    }
+
+    void Clear(bool color, bool depthBuf, bool stencil, const float rgba[4], float z, UINT8 s)
+    {
+        auto* l = List();
+        if (color) l->ClearRenderTargetView(Rtv(), rgba, 0, nullptr);
+        D3D12_CLEAR_FLAGS f = D3D12_CLEAR_FLAGS(0);
+        if (depthBuf) f |= D3D12_CLEAR_FLAG_DEPTH;
+        if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
+        if (f) l->ClearDepthStencilView(Dsv(), f, z, s, 0, nullptr);
+    }
+
+    // Ends the frame: present, then wait until the slot about to be reused is free.
+    HRESULT Present()
+    {
+        List();
+        ToState(D3D12_RESOURCE_STATE_PRESENT);
+        list->Close(); open = false;
+        ID3D12CommandList* l = list.Get();
+        queue->ExecuteCommandLists(1, &l);
+        HRESULT hr = swap->Present(vsync ? 1 : 0, !vsync && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        queue->Signal(fence.Get(), ++fenceValue);
+        frameFence[slot] = fenceValue;
+        slot = (slot + 1) % Frames;
+        Wait(frameFence[slot]);
+        alloc[slot]->Reset();
+        presents++;
+        return hr;
+    }
+
+    // Submits what is recorded and waits for it (large uploads mid-frame); the list reopens on use.
+    void Flush()
+    {
+        if (!open) return;
+        list->Close(); open = false;
+        ID3D12CommandList* l = list.Get();
+        queue->ExecuteCommandLists(1, &l);
+        Idle();
+        alloc[slot]->Reset();
+    }
+    // The fence value the frame being recorded will signal.
+    uint64_t Pending() const { return fenceValue + 1; }
+    uint64_t Completed() const { return fence ? fence->GetCompletedValue() : 0; }
+
+    // New size: waits for the GPU, then resizes the swap chain and depth buffer.
+    const char* Resize(UINT w, UINT h)
+    {
+        if (!w || !h || (w == width && h == height)) return nullptr;
+        if (open) { list->Close(); open = false; }
+        Idle();
+        for (auto& b : back) b.Reset();
+        depth.Reset();
+        if (FAILED(swap->ResizeBuffers(Frames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0))) return "ResizeBuffers failed";
+        return Views(w, h);
+    }
+
+    void BackTo(D3D12_RESOURCE_STATES s) { ToState(s); }
+
+    void Idle()
+    {
+        if (!fence) return;
+        queue->Signal(fence.Get(), ++fenceValue);
+        Wait(fenceValue);
+    }
+
+private:
+    void Wait(uint64_t v)
+    {
+        if (fence->GetCompletedValue() >= v) return;
+        fence->SetEventOnCompletion(v, event);
+        WaitForSingleObject(event, INFINITE);
+    }
+    void ToState(D3D12_RESOURCE_STATES s)
+    {
+        if (backState == s) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = Back();
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = backState; b.Transition.StateAfter = s;
+        list->ResourceBarrier(1, &b);
+        backState = s;
+    }
+    const char* Views(UINT w, UINT h)
+    {
+        width = w; height = h;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        for (UINT i = 0; i < Frames; i++)
+        {
+            if (FAILED(swap->GetBuffer(i, IID_PPV_ARGS(&back[i])))) return "no back buffer";
+            dev->CreateRenderTargetView(back[i].Get(), nullptr, rtv);
+            rtv.ptr += rtvSize;
+        }
+        backState = D3D12_RESOURCE_STATE_PRESENT;
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format; cv.DepthStencil.Depth = 1.0f;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depth)))) return "depth buffer not made";
+        dev->CreateDepthStencilView(depth.Get(), nullptr, Dsv());
+        return nullptr;
+    }
+};
+}  // namespace sa12
