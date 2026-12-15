@@ -307,9 +307,19 @@ static class Analyzer
             diag = cap.Diag.OrderByDescending(kv => kv.Value).Take(30).Select(kv => $"{kv.Value,8}  {kv.Key}").ToArray(),
         };
 
+        // ---- where the render thread's time goes: hottest functions, self and inclusive --------
+        // (queued rendering: the material system's draws run there; named from PDBs when present)
+        if (renderTid > 0)
+        {
+            report.renderHot = HotFunctions(samples.Where(s => s.Tid == renderTid), sym, interval, nFrames);
+            Console.WriteLine($"  render thread {renderTid}: {report.renderHot.cpuMsPerFrame:0.00} ms of CPU per frame; hottest functions (self / inclusive ms per frame):");
+            foreach (var f in report.renderHot.self.Take(25)) Console.WriteLine($"    self {f.ms,7:0.000}  {f.s}");
+            foreach (var f in report.renderHot.inclusive.Take(25)) Console.WriteLine($"    incl {f.ms,7:0.000}  {f.s}");
+        }
+
         var json = JsonSerializer.Serialize(report, new JsonSerializerOptions { IncludeFields = true, MaxDepth = 4096, DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
         var summaryPath = Path.ChangeExtension(etlPath, ".summary.json");
-        File.WriteAllText(summaryPath, JsonSerializer.Serialize(new { report.trace, report.created, report.stats, totals = Enumerable.Range(0, nb).ToDictionary(BucketName, k => report.totalsMs[k]) }, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true }));
+        File.WriteAllText(summaryPath, JsonSerializer.Serialize(new { report.trace, report.created, report.stats, report.renderHot, totals = Enumerable.Range(0, nb).ToDictionary(BucketName, k => report.totalsMs[k]) }, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true }));
 
         using var res = typeof(Analyzer).Assembly.GetManifestResourceStream("report.html")!;
         var template = new StreamReader(res).ReadToEnd();
@@ -466,6 +476,25 @@ static class Analyzer
             heapMaxMb = heaps.Length > 0 ? Math.Round(heaps.Max(), 1) : 0,
             strings = cap.GcEvents.Count > 0 ? cap.GcEvents.Max(x => x.Strings) : 0,
         };
+    }
+
+    /// <summary>Per-frame CPU of a thread's samples by function: self (leaf) and inclusive (on the stack once).</summary>
+    static HotOut HotFunctions(IEnumerable<Sample> samples, Symbolizer sym, double interval, int nFrames)
+    {
+        var self = new Dictionary<string, int>(); var incl = new Dictionary<string, int>();
+        var seen = new HashSet<string>(); int n = 0;
+        foreach (var s in samples)
+        {
+            var fr = sym.Stack(s.Stack).Frames;
+            n++;
+            if (fr == null || fr.Length == 0) continue;
+            self[fr[^1]] = self.GetValueOrDefault(fr[^1]) + 1;
+            seen.Clear();
+            foreach (var f in fr) if (seen.Add(f)) incl[f] = incl.GetValueOrDefault(f) + 1;
+        }
+        double per = interval / Math.Max(1, nFrames);
+        SiteOut[] Top(Dictionary<string, int> d) => d.OrderByDescending(kv => kv.Value).Take(60).Select(kv => new SiteOut { s = kv.Key, ms = Math.Round(kv.Value * per, 3) }).ToArray();
+        return new HotOut { cpuMsPerFrame = Math.Round(n * per, 2), self = Top(self), inclusive = Top(incl) };
     }
 
     static (int cat, string site, string waker) ClassifyWait(Symbolizer sym, int stack, double a, double b, int reason, int state,
@@ -690,6 +719,7 @@ sealed class ReportOut
     public LuaOut lua;
     public GcOut gc;
     public string[] diag;
+    public HotOut renderHot;
 }
 sealed class GcOut { public GcPhaseOut[] phases; public double heapMinMb, heapMaxMb; public int strings; }
 sealed class GcPhaseOut { public string phase; public int count; public double totalMs, maxMs, spikeMs; }
@@ -705,5 +735,6 @@ sealed class FrameOut { public double t, d, lua, lgc, ljit, lprof; public SiteOu
 sealed class SiteOut { public string s; public double ms; }
 sealed class FileOut { public string f; public double kb, diskMs; public bool main, disk; }
 sealed class MarkerOut { public double t; public int frame; }
+sealed class HotOut { public double cpuMsPerFrame; public SiteOut[] self, inclusive; }
 sealed class ThreadOut { public int tid; public bool main; public string name, cat, site; public double cpuMs, util; }
 sealed class FlameOut { public string n; public double v; public int k; public FlameOut[] c; }

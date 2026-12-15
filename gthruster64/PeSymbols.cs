@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace GThruster64;
@@ -7,6 +8,9 @@ namespace GThruster64;
 /// Names code addresses without PDBs: function bounds come from the x64 .pdata
 /// table, names from the export table. Unexported functions get a stable
 /// "sub_RVA" name, which stays the same as long as the DLL build does.
+/// A module whose .pdb lies beside it (gthruster64-ingame.pdb) is named from the
+/// PDB through the system's DbgHelp, which loads it only when its signature
+/// matches the DLL.
 /// </summary>
 sealed class PeSymbols
 {
@@ -15,7 +19,8 @@ sealed class PeSymbols
     readonly Dictionary<uint, string> exports = new();
     readonly uint[] exportRvas = Array.Empty<uint>();
     public bool Loaded { get; }
-    public string Stats => $"{funcBegin.Length} functions, {exports.Count} exports";
+    readonly Pdb pdb;
+    public string Stats => $"{funcBegin.Length} functions, {exports.Count} exports{(pdb != null ? ", PDB symbols" : "")}";
 
     static readonly Dictionary<string, PeSymbols> cache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -114,6 +119,7 @@ sealed class PeSymbols
                 }
             }
             Loaded = true;
+            pdb = Pdb.Open(path);
         }
         catch
         {
@@ -124,6 +130,7 @@ sealed class PeSymbols
     /// <summary>Name for a module-relative address.</summary>
     public string Name(uint rva)
     {
+        if (pdb != null && pdb.Name(rva) is string named) return named;
         // Containing function from .pdata.
         int i = UpperBound(funcBegin, rva) - 1;
         if (i >= 0 && rva < funcEnd[i])
@@ -146,5 +153,95 @@ sealed class PeSymbols
             if (a[m] <= v) lo = m + 1; else hi = m;
         }
         return lo;
+    }
+
+    /// <summary>Function names from a PDB beside the module, through DbgHelp (not thread-safe: one lock).</summary>
+    sealed class Pdb
+    {
+        static readonly object gate = new();
+        static long nextHandle = 0x6774;
+        const ulong Base = 0x10000000;
+        readonly IntPtr process;
+        readonly Dictionary<uint, string> names = new();
+
+        Pdb(IntPtr process) { this.process = process; }
+
+        public static Pdb Open(string path)
+        {
+            string pdbPath = Path.ChangeExtension(path, ".pdb");
+            if (!File.Exists(pdbPath)) return null;
+            lock (gate)
+            {
+                try
+                {
+                    var h = new IntPtr(Interlocked.Increment(ref nextHandle));
+                    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
+                    if (!SymInitializeW(h, Path.GetDirectoryName(Path.GetFullPath(path)), false)) return null;
+                    ulong b = SymLoadModuleExW(h, IntPtr.Zero, path, null, Base, (uint)new FileInfo(path).Length, IntPtr.Zero, 0);
+                    var info = new IMAGEHLP_MODULEW64 { SizeOfStruct = (uint)Marshal.SizeOf<IMAGEHLP_MODULEW64>() };
+                    // SymPdb (3): the matching PDB was loaded; anything else (exports only) adds nothing
+                    bool got = b != 0 && SymGetModuleInfoW64(h, b, ref info);
+                    if (Environment.GetEnvironmentVariable("GT64_SYMDEBUG") == "1")
+                        Console.Error.WriteLine($"pdb: base {b:X} info {got} type {info.SymType} err {Marshal.GetLastWin32Error()} pdb {info.LoadedPdbName}");
+                    if (!got || info.SymType != 3) { SymCleanup(h); return null; }
+                    return new Pdb(h);
+                }
+                catch { return null; }
+            }
+        }
+
+        public string Name(uint rva)
+        {
+            lock (gate)
+            {
+                if (names.TryGetValue(rva, out var cached)) return cached;
+                string name = null;
+                var buf = Marshal.AllocHGlobal(SymbolInfoSize + MaxName * 2);
+                try
+                {
+                    unsafe
+                    {
+                        new Span<byte>((void*)buf, SymbolInfoSize + MaxName * 2).Clear();
+                        *(uint*)buf = SymbolInfoSize;              // SizeOfStruct
+                        *(uint*)(buf + 80) = (uint)MaxName;              // MaxNameLen
+                    }
+                    if (SymFromAddrW(process, Base + rva, out _, buf))
+                    {
+                        int len = Marshal.ReadInt32(buf, 76);      // NameLen
+                        name = Marshal.PtrToStringUni(buf + 84, Math.Min(len, MaxName));
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+                names[rva] = name;
+                return name;
+            }
+        }
+
+        const uint SYMOPT_UNDNAME = 0x2, SYMOPT_DEFERRED_LOADS = 0x4, SYMOPT_FAIL_CRITICAL_ERRORS = 0x200, SYMOPT_NO_PROMPTS = 0x80000;
+        const int SymbolInfoSize = 88;     // SYMBOL_INFOW up to Name[1]
+        const int MaxName = 512;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct IMAGEHLP_MODULEW64
+        {
+            public uint SizeOfStruct; public ulong BaseOfImage; public uint ImageSize, TimeDateStamp, CheckSum, NumSyms, SymType;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ModuleName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string ImageName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string LoadedImageName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string LoadedPdbName;
+            public uint CVSig;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 780)] public string CVData;
+            public uint PdbSig; public Guid PdbSig70; public uint PdbAge;
+            public int PdbUnmatched, DbgUnmatched, LineNumbers, GlobalSymbols, TypeInfo, SourceIndexed, Publics;
+            public uint MachineType, Reserved;
+        }
+
+        [DllImport("dbghelp.dll", SetLastError = true)] static extern uint SymSetOptions(uint options);
+        [DllImport("dbghelp.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool SymInitializeW(IntPtr h, string searchPath, bool invade);
+        [DllImport("dbghelp.dll", SetLastError = true)] static extern bool SymCleanup(IntPtr h);
+        [DllImport("dbghelp.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern ulong SymLoadModuleExW(IntPtr h, IntPtr file, string image, string module, ulong baseOfDll, uint dllSize, IntPtr data, uint flags);
+        [DllImport("dbghelp.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool SymGetModuleInfoW64(IntPtr h, ulong addr, ref IMAGEHLP_MODULEW64 info);
+        [DllImport("dbghelp.dll", SetLastError = true)] static extern bool SymFromAddrW(IntPtr h, ulong addr, out ulong displacement, IntPtr symbol);
     }
 }

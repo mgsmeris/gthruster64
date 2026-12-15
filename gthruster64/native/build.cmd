@@ -10,13 +10,15 @@ if not exist obj\luajit\src\lua51.lib (echo run build-luajit.cmd first & exit /b
 rem the native D3D12 shader API (sa12): its own unit, compiled against the reference interface headers
 set SDK=..\..\sdk2013
 set SAINC=/Isa12\gmod /I%SDK%\utils\lzma\C /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
-cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS %SAINC% /Foobj\shaderapi12.obj sa12\shaderapi12.cpp >nul || (echo shaderapi12.cpp failed & exit /b 1)
+cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /Zi /Fdobj\shaderapi12.pdb %SAINC% /Foobj\shaderapi12.obj sa12\shaderapi12.cpp >nul || (echo shaderapi12.cpp failed & exit /b 1)
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
-cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Foobj\ gthruster64_dll.cpp newvm.cpp obj\thunk.obj obj\shaderapi12.obj obj\LzmaDec.obj obj\luajit\src\lua51.lib /Feobj\gthruster64-ingame.dll /link advapi32.lib user32.lib || exit /b 1
+rem symbols (gthruster64-ingame.pdb) so CPU captures name the module's functions; the code is unchanged (/OPT:REF,ICF as without /DEBUG)
+cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\gthruster64_c.pdb /Foobj\ gthruster64_dll.cpp newvm.cpp obj\thunk.obj obj\shaderapi12.obj obj\LzmaDec.obj obj\luajit\src\lua51.lib /Feobj\gthruster64-ingame.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\gthruster64-ingame.pdb advapi32.lib user32.lib || exit /b 1
 rem a game that loaded the module directly keeps it locked: rename it aside (allowed while loaded)
 if exist ..\dist\gthruster64-ingame.dll (copy /y obj\gthruster64-ingame.dll ..\dist\ >nul 2>&1 || move /y ..\dist\gthruster64-ingame.dll ..\dist\gthruster64-ingame-locked.dll >nul)
 if exist ..\dist copy /y obj\gthruster64-ingame.dll ..\dist\ >nul
-if exist ..\bin\Release\net10.0-windows copy /y obj\gthruster64-ingame.dll ..\bin\Release\net10.0-windows\ >nul
+if exist ..\dist copy /y obj\gthruster64-ingame.pdb ..\dist\ >nul
+if exist ..\bin\Release\net10.0-windows (copy /y obj\gthruster64-ingame.dll ..\bin\Release\net10.0-windows\ >nul & copy /y obj\gthruster64-ingame.pdb ..\bin\Release\net10.0-windows\ >nul)
 rem the launcher Steam starts through Garry's Mod's launch option (docs/distribution.md)
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)
 if exist ..\dist copy /y obj\gthruster64-launcher.exe ..\dist\ >nul
