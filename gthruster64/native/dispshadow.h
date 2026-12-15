@@ -10,9 +10,16 @@
 // step was 2.86 s of 2.97 s of shadow time in 30 s (542672 calls, about 30 per draw).
 //
 // Fast() does the same float operations in the same order (mulss/addss/maxss/comiss/
-// cvttss2si through intrinsics), writes the same bytes to the same addresses in the same
-// order, and leaves the builder in the same state; the self-test runs both on the same
-// input and compares. The entry is replaced with a jump; removal writes the bytes back.
+// cvttss2si through intrinsics; the two texture coordinates as one packed mulps/addps,
+// the same rounding per lane), writes the same bytes to the same addresses, and leaves the
+// builder in the same state. Only the position, colour and texcoord 0 pointers move per
+// vertex; the other 8 are advanced once by vertices x stride at the end, and the vertex
+// count once, which is where the per-vertex adds end up. Caching the generated vertices
+// between frames was looked at and not done: the fragments already are the cache (built
+// once when the shadow moves), each vertex is a copy plus a handful of independent float
+// operations, and proving a cached copy still current would mean comparing every input,
+// which costs what regenerating does. The self-test runs both on the same input and
+// compares. The entry is replaced with a jump; removal writes the bytes back.
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
@@ -49,36 +56,38 @@ inline int Fast(char* mb, uint16_t decal, int first)
     uint16_t frag = At<uint16_t>(d, 0x16);
     if (frag == 0xFFFF) return first;
 
-    char* p[NPtr];
-    intptr_t s[NPtr];
-    for (int k = 0; k < NPtr; k++) { p[k] = At<char*>(mb, PtrOff[k]); s[k] = At<int>(mb, StrideOff[k]); }
-    int vcur = At<int>(mb, MbVertCur), vmax = At<int>(mb, MbVertCount);
+    // Only position, colour and texcoord 0 are written; the other 8 pointers are advanced
+    // once at the end by (vertices x stride), the same value the per-vertex adds reach.
+    char* pPos = At<char*>(mb, PtrOff[0]);
+    char* pCol = At<char*>(mb, PtrOff[2]);
+    char* pTex = At<char*>(mb, PtrOff[3]);
+    const intptr_t sPos = At<int>(mb, StrideOff[0]), sCol = At<int>(mb, StrideOff[2]), sTex = At<int>(mb, StrideOff[3]);
     uint16_t* const ib = At<uint16_t*>(mb, MbIndexPtr);
     const int istride = At<unsigned char>(mb, MbIndexStride);
     const uint16_t ibase = At<uint16_t>(mb, MbIndexBase);
     int icur = At<int>(mb, MbIndexCur), imax = At<int>(mb, MbIndexMax);
     bool wroteIndex = false;
+    intptr_t written = 0;
 
     const __m128 zero = _mm_setzero_ps(), lim = _mm_set_ss(*reinterpret_cast<const float*>(en + Rva255));
-    const __m128 o0 = _mm_set_ss(o[0]), o1 = _mm_set_ss(o[1]), o2 = _mm_set_ss(o[2]), o3 = _mm_set_ss(o[3]);
+    // Texture coordinates: s * size + origin for both axes in one packed multiply and add
+    // (per lane the same rounding as the scalar mulss/addss pairs).
+    const __m128 tScale = _mm_setr_ps(o[2], o[3], 0.0f, 0.0f), tOrigin = _mm_setr_ps(o[0], o[1], 0.0f, 0.0f);
     const __m128 o4 = _mm_set_ss(o[4]), o5 = _mm_set_ss(o[5]), o6 = _mm_set_ss(o[6]), o7 = _mm_set_ss(o[7]);
     auto vertex = [&](const char* v)
     {
         __m128 f = _mm_mul_ss(_mm_sub_ss(_mm_load_ss(reinterpret_cast<const float*>(v + 0x14)), o4), o5);
-        __m128 u = _mm_add_ss(_mm_mul_ss(o2, _mm_load_ss(reinterpret_cast<const float*>(v + 0xC))), o0);
+        const __m128 st = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(v + 0xC)));
+        const __m128 uw = _mm_add_ps(_mm_mul_ps(tScale, st), tOrigin);
         f = _mm_max_ss(f, zero);
-        __m128 w = _mm_add_ss(_mm_mul_ss(o3, _mm_load_ss(reinterpret_cast<const float*>(v + 0x10))), o1);
         f = _mm_add_ss(_mm_mul_ss(f, o6), o7);
         const float fv = _mm_cvtss_f32(f), lv = _mm_cvtss_f32(lim);
         if (!(fv < lv || fv != fv)) f = lim;              // comiss f,255; jc: kept when below or unordered
-        memcpy(p[0], v, 8); memcpy(p[0] + 8, v + 8, 4);
-        uint32_t c = static_cast<unsigned char>(_mm_cvttss_si32(f));
-        c = ((c << 8 | c) << 8 | c) << 8 | c;
-        memcpy(p[2], &c, 4);
-        _mm_store_ss(reinterpret_cast<float*>(p[3]), u);
-        _mm_store_ss(reinterpret_cast<float*>(p[3] + 4), w);
-        if (++vcur > vmax) vmax = vcur;
-        for (int k = 0; k < NPtr; k++) p[k] += s[k];
+        memcpy(pPos, v, 8); memcpy(pPos + 8, v + 8, 4);
+        const uint32_t c = static_cast<unsigned char>(_mm_cvttss_si32(f)) * 0x01010101u;   // the byte in all four
+        memcpy(pCol, &c, 4);
+        _mm_store_sd(reinterpret_cast<double*>(pTex), _mm_castps_pd(uw));
+        pPos += sPos; pCol += sCol; pTex += sTex;
     };
 
     char* frags = *reinterpret_cast<char**>(en + RvaFragments);
@@ -98,14 +107,22 @@ inline int Fast(char* mb, uint16_t decal, int first)
         }
         vertex(v);
         vertex(v + 0x18);
+        written += (n > 2 ? n - 2 : 0) + 2;
         first += n;
         frags = *reinterpret_cast<char**>(en + RvaFragments);
         frag = At<uint16_t>(frags + size_t(frag) * 0x18, 0x12);
     } while (frag != 0xFFFF);
 
-    for (int k = 0; k < NPtr; k++) At<char*>(mb, PtrOff[k]) = p[k];
+    At<char*>(mb, PtrOff[0]) = pPos;
+    At<char*>(mb, PtrOff[2]) = pCol;
+    At<char*>(mb, PtrOff[3]) = pTex;
+    for (int k = 0; k < NPtr; k++)
+        if (k != 0 && k != 2 && k != 3)
+            At<char*>(mb, PtrOff[k]) += static_cast<intptr_t>(static_cast<uintptr_t>(written) * static_cast<uintptr_t>(intptr_t(At<int>(mb, StrideOff[k]))));
+    // AdvanceVertex per vertex: ++current, count = max(count, current); the same after all of them.
+    const int vcur = static_cast<int>(static_cast<unsigned>(At<int>(mb, MbVertCur)) + static_cast<unsigned>(written));
     At<int>(mb, MbVertCur) = vcur;
-    At<int>(mb, MbVertCount) = vmax;
+    if (vcur > At<int>(mb, MbVertCount)) At<int>(mb, MbVertCount) = vcur;
     At<int>(mb, MbIndexCur) = icur;
     if (wroteIndex) At<int>(mb, MbIndexMax) = imax;
     return first;
