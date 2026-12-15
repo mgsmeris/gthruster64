@@ -1,0 +1,247 @@
+using System.Runtime.InteropServices;
+
+namespace GThruster64;
+
+/// <summary>
+/// gthruster64 selftest-telemetry: the telemetry reader, the benchmark statistics and compare,
+/// against the test writer; no game needed. Ends with PASS or FAIL (exit code 0 / 1).
+/// </summary>
+static class SelfTest
+{
+    static int fails;
+
+    static void Check(bool ok, string what, string detail = "")
+    {
+        Console.WriteLine($"  {(ok ? "PASS" : "FAIL")}  {what}{(detail.Length > 0 ? ": " + detail : "")}");
+        if (!ok) fails++;
+    }
+
+    static bool Near(double a, double b, double eps = 1e-3) => Math.Abs(a - b) <= eps;
+
+    static TmFrame Synth(long i) => new()
+    {
+        QpcEnd = 1000 + i * 100, FrameMs = i % 1000, GameMs = i % 997, DrawMs = 1.5f, RecordMs = 0.5f,
+        Draws = (uint)i, ShadersCompiled = (uint)(i % 3), ConstantKB = (uint)(i * 7),
+    };
+    static bool Consistent(TmFrame f) => f.FrameMs == f.Seq % 1000 && f.GameMs == f.Seq % 997 && f.Draws == (uint)f.Seq && f.ConstantKB == (uint)(f.Seq * 7);
+
+    public static unsafe int Run()
+    {
+        fails = 0;
+        // fake pids: names that cannot belong to a running game
+        int pid = 900000000 + Environment.ProcessId % 1000000;
+
+        // ---- layout: the same sizes and offsets as telemetry.h (MSVC x64)
+        Check(sizeof(TmHeader) == 280 && sizeof(TmFrame) == 88 && sizeof(TmEvent) == 128 && Tm.BlockSize == 983320,
+            "struct sizes match telemetry.h", $"header {sizeof(TmHeader)}, frame {sizeof(TmFrame)}, event {sizeof(TmEvent)}, block {Tm.BlockSize}");
+        Check(Marshal.OffsetOf<TmHeader>("QpcFrequency") == 16 && Marshal.OffsetOf<TmHeader>("Renderer") == 24 &&
+              Marshal.OffsetOf<TmHeader>("ModuleVersion") == 40 && Marshal.OffsetOf<TmHeader>("GameBuild") == 56 &&
+              Marshal.OffsetOf<TmHeader>("Map") == 88 && Marshal.OffsetOf<TmHeader>("FrameCount") == 152 &&
+              Marshal.OffsetOf<TmHeader>("EventCount") == 160 && Marshal.OffsetOf<TmHeader>("ShadersCompiling") == 168 &&
+              Marshal.OffsetOf<TmHeader>("CompilingNow") == 184 &&
+              Marshal.OffsetOf<TmFrame>("FrameMs") == 16 && Marshal.OffsetOf<TmFrame>("Draws") == 52 && Marshal.OffsetOf<TmFrame>("ConstantKB") == 76 &&
+              Marshal.OffsetOf<TmEvent>("Kind") == 16 && Marshal.OffsetOf<TmEvent>("Ms") == 20 && Marshal.OffsetOf<TmEvent>("A") == 24 &&
+              Marshal.OffsetOf<TmEvent>("Name") == 32 && Tm.EventsOffset == 721176,
+            "field offsets match telemetry.h");
+
+        // ---- no block, and a block that is not ready
+        Check(TelemetryReader.Open(pid, out var why0) == null && why0 != null, "no block: no reader", why0);
+
+        using (var w = new TelemetryWriter(pid, Tm.RendererD3D12, "1.2.3", "build-x", "gm_flatgrass", Tm.FlagSafeMode | Tm.FlagRenderThread))
+        {
+            // ---- round trip: header, live state, frames, events
+            using var r = TelemetryReader.Open(pid, out var why);
+            Check(r != null, "the reader opens the block", why ?? "");
+            if (r == null) return Finish();
+            var st = r.State();
+            Check(st.Renderer == Tm.RendererD3D12 && st.ModuleVersion == "1.2.3" && st.GameBuild == "build-x" && st.Map == "gm_flatgrass" && st.SafeMode && st.ProcessId == (uint)pid,
+                "header round trip", $"{st.ModuleVersion} {st.GameBuild} {st.Map}");
+            w.SetLive(3, 9, 1500, 220, "water_ps30");
+            st = r.State();
+            Check(st.ShadersCompiling == 3 && st.ShadersQueued == 9 && st.ShadersTotal == 1500 && st.PipelinesTotal == 220 && st.CompilingNow == "water_ps30",
+                "live state round trip");
+
+            for (long i = 0; i < 100; i++) w.WriteFrame(Synth(i));
+            for (int i = 0; i < 10; i++) w.WriteEvent(Tm.EventShaderCompiled, i * 1.5f, i, -i, $"shader_{i}_ps30", 5000 + i);
+            w.WriteEvent(Tm.EventMarker, 0, 0, 0, new string('x', 200));
+            var frames = new List<TmFrame>();
+            var events = new List<TmEvent>();
+            r.ReadFrames(frames); r.ReadEvents(events);
+            bool same = frames.Count == 100;
+            for (int i = 0; same && i < 100; i++)
+            {
+                var a = frames[i]; var b = Synth(i);
+                same = a.Seq == i && a.QpcEnd == b.QpcEnd && a.FrameMs == b.FrameMs && a.GameMs == b.GameMs && a.DrawMs == b.DrawMs &&
+                       a.RecordMs == b.RecordMs && a.Draws == b.Draws && a.ShadersCompiled == b.ShadersCompiled && a.ConstantKB == b.ConstantKB;
+            }
+            Check(same, "100 frames round trip", $"{frames.Count} read");
+            bool evOk = events.Count == 11;
+            for (int i = 0; evOk && i < 10; i++)
+                evOk = events[i].Seq == i && events[i].Kind == Tm.EventShaderCompiled && events[i].Ms == i * 1.5f && events[i].A == i &&
+                       events[i].B == -i && events[i].NameText == $"shader_{i}_ps30" && events[i].Qpc == 5000 + i;
+            Check(evOk && events[10].NameText == new string('x', 95), "11 events round trip; a long name is cut at 95 chars");
+            frames.Clear(); events.Clear();
+            Check(r.ReadFrames(frames) == 0 && r.ReadEvents(events) == 0, "nothing new: nothing returned");
+
+            // ---- ring wraparound: the reader fell behind by more than the ring
+            for (long i = 100; i < 100 + Tm.FrameCapacity + 500; i++) w.WriteFrame(Synth(i));
+            r.ReadFrames(frames);
+            long end = 100 + Tm.FrameCapacity + 500;
+            // the oldest record's slot is the one the writer fills next, so it is never trusted
+            bool contiguous = frames.Count == Tm.FrameCapacity - 1 && frames[0].Seq == end - Tm.FrameCapacity + 1 && frames[^1].Seq == end - 1;
+            for (int i = 1; contiguous && i < frames.Count; i++) contiguous = frames[i].Seq == frames[i - 1].Seq + 1 && Consistent(frames[i]);
+            Check(contiguous && r.FramesLost == 500 && r.FramesTorn == 1, "wraparound: the newest 8191 frames in order; 500 lost, the oldest (slot being reused) dropped",
+                $"{frames.Count} read, lost {r.FramesLost}, dropped {r.FramesTorn}");
+            frames.Clear();
+            for (long i = end; i < end + 10; i++) w.WriteFrame(Synth(i));
+            r.ReadFrames(frames);
+            Check(frames.Count == 10 && frames[0].Seq == end && frames[9].Seq == end + 9, "after wraparound: new frames from the right slots");
+            end += 10;
+
+            // ---- torn records
+            // 1. the writer is part way through frame `end`, whose slot holds the oldest record
+            //    (end - capacity): the fields are new, the sequence number and the counter not
+            //    yet. By its sequence number the copy looks valid; the counter shows the slot is
+            //    being reused, so it is dropped.
+            frames.Clear();
+            using (var r1 = TelemetryReader.Open(pid, out _))
+            {
+                w.BeginFrameWithoutCommit(end, Synth(end));
+                r1.NextFrame = end - Tm.FrameCapacity;
+                r1.ReadFrames(frames);
+                Check(frames.Count == Tm.FrameCapacity - 1 && frames.All(f => f.Seq != end - Tm.FrameCapacity) && frames.All(Consistent) && r1.FramesTorn == 1,
+                    "a slot the writer is rewriting is dropped (sequence number unchanged, counter reached it)",
+                    $"read {frames.Count}, torn {r1.FramesTorn}");
+            }
+            w.SetFrameSeq(end, end);      // the writer finishes frame `end`
+            w.SetFrameCount(end + 1);
+            end += 1;
+
+            // 2. a slot whose sequence number is not its index (overwritten before the copy)
+            frames.Clear();
+            long idx = end - 3;
+            w.SetFrameSeq(idx, idx + 12345);
+            var r2 = TelemetryReader.Open(pid, out _);
+            r2.NextFrame = end - 5;
+            r2.ReadFrames(frames);
+            Check(frames.Count == 4 && frames.All(f => f.Seq != idx) && frames.All(Consistent), "a record with a foreign sequence number is dropped",
+                $"{frames.Count} of 5 read");
+            w.SetFrameSeq(idx, idx);
+            r2.Dispose();
+        }
+
+        // 3. a writer running flat out while a reader polls: every frame accepted is whole
+        {
+            int pid2 = pid + 1;
+            using var w = new TelemetryWriter(pid2);
+            using var r = TelemetryReader.Open(pid2, out _);
+            const long total = 400_000;
+            var writer = new Thread(() => { for (long i = 0; i < total; i++) w.WriteFrame(Synth(i)); });
+            var got = new List<TmFrame>();
+            writer.Start();
+            long bad = 0, accepted = 0, lastSeq = -1; bool ordered = true;
+            while (writer.IsAlive || r.NextFrame < w.FrameCount)
+            {
+                got.Clear();
+                r.ReadFrames(got);
+                foreach (var f in got) { accepted++; if (!Consistent(f)) bad++; if (f.Seq <= lastSeq) ordered = false; lastSeq = f.Seq; }
+                Thread.SpinWait(200);   // the writer gets ahead, at times a whole ring
+            }
+            Check(bad == 0 && ordered && accepted + r.FramesLost + r.FramesTorn == total,
+                "concurrent writer: no torn frame accepted, every frame read, lost or dropped",
+                $"accepted {accepted}, lost {r.FramesLost}, torn {r.FramesTorn}, bad {bad}");
+        }
+
+        // ---- benchmark statistics on a hand-computed series (shuffled)
+        {
+            // 1000 frames: 980 x 10 ms, 10 x 20 ms, 9 x 40 ms, 1 x 100 ms
+            var ms = new List<float>();
+            for (int i = 0; i < 980; i++) ms.Add(10);
+            for (int i = 0; i < 10; i++) ms.Add(20);
+            for (int i = 0; i < 9; i++) ms.Add(40);
+            ms.Add(100);
+            var rnd = new Random(3);
+            var series = ms.OrderBy(_ => rnd.Next()).Select((v, i) => new TmFrame { Seq = i, FrameMs = v, Draws = 100, DrawMs = 2, ShadersCompiled = i % 100 == 0 ? 1u : 0 }).ToList();
+            var b = Bench.Compute(series, new TmState { Renderer = Tm.RendererD3D12, ModuleVersion = "1.0", GameBuild = "g", Map = "m" });
+            Check(b.Frames == 1000 && Near(b.DurationS, 10.46) && Near(b.AvgFps, 1000 / 10.46), "frames, duration, average fps", $"{b.DurationS} s, {b.AvgFps:0.000} fps");
+            Check(b.MedianMs == 10 && b.P90Ms == 10 && b.P95Ms == 10 && b.P99Ms == 20 && b.P999Ms == 40 && b.MaxMs == 100,
+                "median / p90 / p95 / p99 / p99.9 / max (nearest rank)", $"{b.MedianMs} {b.P90Ms} {b.P95Ms} {b.P99Ms} {b.P999Ms} {b.MaxMs}");
+            // 1% low: slowest 10 = 100 + 9 x 40 = 460 ms, mean 46 ms -> 21.739 fps; 0.1% low: the slowest frame, 100 ms -> 10 fps
+            Check(Near(b.Low1Fps, 1000.0 / 46) && Near(b.Low01Fps, 10), "1% low and 0.1% low", $"{b.Low1Fps:0.000} / {b.Low01Fps:0.000}");
+            Check(b.Stutters2xMedian == 10 && b.StuttersOver50Ms == 1, "stutters: over 2x median, over 50 ms", $"{b.Stutters2xMedian} / {b.StuttersOver50Ms}");
+            // E[x^2] = (980*100 + 10*400 + 9*1600 + 10000) / 1000 = 126.4; mean 10.46 -> sd = sqrt(126.4 - 109.4116)
+            Check(Near(b.StddevMs, Math.Sqrt(16.9884)), "standard deviation", $"{b.StddevMs:0.0000}");
+            Check(b.Averages["draws"] == 100 && b.Averages["draw_ms"] == 2 && Near(b.Averages["frame_ms"], 10.46) && b.ShadersCompiled == 10 &&
+                  b.Averages.Count == Bench.Fields.Length && b.Renderer == "D3D12", "per-frame averages, shaders compiled, renderer");
+            // a short run: fewer than 100 frames still has a 1% low (the slowest frame)
+            var shortRun = new[] { 10f, 10f, 10f, 50f }.Select(v => new TmFrame { FrameMs = v }).ToList();
+            var s = Bench.Compute(shortRun);
+            Check(Near(s.Low1Fps, 20) && Near(s.Low01Fps, 20) && s.MedianMs == 10, "under 100 frames: 1% low from the slowest frame");
+
+            // save + load
+            var dir = Path.Combine(Path.GetTempPath(), "gthruster64-selftest-" + Environment.ProcessId);
+            b.Name = "unit";
+            var json = Bench.Save(b, series, 10_000_000, dir);
+            var back = Bench.Load(json);
+            var csv = File.ReadAllLines(Path.Combine(dir, "unit.frames.csv"));
+            Check(back.Frames == b.Frames && back.Low1Fps == b.Low1Fps && back.Averages["draws"] == 100 && back.Map == "m" &&
+                  csv.Length == 1001 && csv[0].StartsWith("index,t_ms,frame_ms,"), "bench.json and frames.csv written and read back");
+
+            // the recorder: frames from a reader, from the moment it starts
+            int pid3 = pid + 2;
+            using (var w = new TelemetryWriter(pid3, Tm.RendererD3D9, "2.0", "gb", "gm_x"))
+            using (var r = TelemetryReader.Open(pid3, out _))
+            {
+                for (int i = 0; i < 50; i++) w.WriteFrame(new TmFrame { FrameMs = 99 });       // before the benchmark
+                var rec = new BenchRecorder(r, "rec");
+                foreach (var f in series) w.WriteFrame(f);
+                w.WriteEvent(Tm.EventShaderCompiled, 1, 0, 0, "a"); w.WriteEvent(Tm.EventShaderPrefetched, 1, 0, 0, "b"); w.WriteEvent(Tm.EventHitch, 60, 0, 0, "c");
+                rec.Poll();
+                var (rr, _) = rec.Finish(dir);
+                Check(rr.Frames == 1000 && Near(rr.Low1Fps, 1000.0 / 46) && rr.Renderer == "D3D9" && rr.Map == "gm_x" &&
+                      rr.ShaderCompiledEvents == 1 && rr.ShaderPrefetchedEvents == 1 && rr.HitchEvents == 1 && rr.FramesLost == 0,
+                    "benchmark recorder: only frames after the start, events counted", $"{rr.Frames} frames");
+            }
+
+            // the overlay's F10 benchmark: the monitor's frames between two toggles
+            int pid4 = pid + 3;
+            using (var w = new TelemetryWriter(pid4))
+            using (var mon = new TelemetryMonitor(pid4, hotkey: false) { SaveDir = dir })
+            {
+                for (int i = 0; i < 100 && !mon.Connected; i++) Thread.Sleep(20);
+                for (int i = 0; i < 30; i++) w.WriteFrame(new TmFrame { FrameMs = 99 });
+                Thread.Sleep(100);
+                mon.ToggleBenchmark();
+                foreach (var f in series) w.WriteFrame(f);
+                for (int i = 0; i < 100 && mon.Frames(1e9).Count < 1030; i++) Thread.Sleep(20);
+                mon.ToggleBenchmark();
+                var lr = mon.LastResult;
+                Check(lr != null && lr.Frames == 1000 && Near(lr.Low1Fps, 1000.0 / 46) && File.Exists(mon.LastResultPath),
+                    "overlay F10 benchmark: frames between start and stop, saved", lr != null ? $"{lr.Frames} frames" : mon.LastError ?? "no result");
+            }
+
+            // ---- compare marks the better run
+            var slow = Bench.Compute(series);
+            var fastSeries = series.Select(f => { f.FrameMs = f.FrameMs > 30 ? 25 : f.FrameMs * 0.9f; return f; }).ToList();
+            var fast = Bench.Compute(fastSeries);
+            var rows = Bench.CompareRows(slow, fast).ToDictionary(x => x.Metric);
+            Check(rows["average fps"].Winner == "B" && rows["1% low fps"].Winner == "B" && rows["p99 ms"].Winner == "B" &&
+                  rows["stutters >50 ms"].Winner == "B" && rows["frames"].Winner == "" && rows["avg draws"].Winner == "",
+                "compare: the faster run wins fps, lows, percentiles; counts are not judged");
+            var rev = Bench.CompareRows(fast, slow).ToDictionary(x => x.Metric);
+            Check(rev["average fps"].Winner == "A" && rev["p99 ms"].Winner == "A" && rows["avg draw_ms"].Winner == "=",
+                "compare: swapped inputs mark A; equal values marked =");
+            var text = Bench.CompareText(slow, fast, "slow", "fast");
+            var fpsLine = text.Split('\n').First(l => l.StartsWith("average fps"));
+            Check(fpsLine.TrimEnd().EndsWith("B") && fpsLine.Contains('%'), "compare table: delta, % change and the better run", fpsLine.Trim());
+            try { Directory.Delete(dir, true); } catch { }
+        }
+        return Finish();
+    }
+
+    static int Finish()
+    {
+        Console.WriteLine(fails == 0 ? "selftest-telemetry: PASS" : $"selftest-telemetry: FAIL ({fails})");
+        return fails == 0 ? 0 : 1;
+    }
+}

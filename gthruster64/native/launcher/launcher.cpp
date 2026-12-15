@@ -5,8 +5,9 @@
 //      e.g. after a GMod update, starts the module in safe mode: every feature off);
 //   3. shows its window for 3 seconds (Settings pauses the countdown) and, when a newer release
 //      is published, asks before installing it;
-//   4. starts the game with the module loaded before game code runs, and waits for it to exit
-//      so that Steam sees the game running.
+//   4. starts the game with the module loaded before game code runs, starts the overlay
+//      (gthruster64.exe companion, unless launcher.cfg has overlay=0), and waits for the game to
+//      exit so that Steam sees the game running.
 // Also: --install (from an unpacked release), --uninstall, --record-build <name> (development).
 #include "launcher_core.h"
 #include <commctrl.h>
@@ -29,6 +30,7 @@ static std::wstring g_root;          // the launcher's folder
 static FILE* g_log = nullptr;
 static const wchar_t* const kLauncher = L"gthruster64-launcher.exe";
 static const wchar_t* const kModule = L"gthruster64-ingame.dll";
+static const wchar_t* const kTool = L"gthruster64.exe";         // overlay and benchmarks
 static const wchar_t* const kTitle = L"gThruster64";
 
 static void Log(const char* fmt, ...)
@@ -195,6 +197,26 @@ static HANDLE StartGame(const std::wstring& exe, const std::vector<std::wstring>
     return pi.hProcess;
 }
 
+// The overlay for this game process: gthruster64.exe companion, without a console window and
+// with the launcher's own (normal) rights; it exits with the game, so it is not waited for.
+static void StartCompanion(DWORD pid)
+{
+    if (!OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")))) return;
+    std::wstring tool = Join(g_root, kTool);
+    if (!Exists(tool)) { Log("overlay: %s not found", Narrow(tool).c_str()); return; }
+    std::wstring cmd = CompanionCommand(tool, pid);
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(tool.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, g_root.c_str(), &si, &pi))
+    {
+        Log("overlay: CreateProcess failed (%lu)", GetLastError());
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    Log("overlay started");
+}
+
 // ---------------------------------------------------------------- updates
 
 static bool HttpGet(const std::wstring& url, std::string& body, const std::wstring& saveTo = L"")
@@ -336,7 +358,7 @@ static bool ApplyUpdate(const Release& rel, std::wstring& why)
 
 // ---------------------------------------------------------------- window
 
-enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdDefaults, IdOption = 200 };
+enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdDefaults, IdOverlay, IdOption = 200 };
 static const UINT WmRelease = WM_APP + 1;
 static const int Width = 640;
 
@@ -346,6 +368,8 @@ struct Ui
     HWND save = nullptr, cancel = nullptr, defaults = nullptr;
     std::vector<HWND> checks, notes, headers;
     std::vector<Option> states;      // the Settings screen's switches, Features() order
+    HWND overlay = nullptr, overlayNote = nullptr, overlayHeader = nullptr;
+    bool overlayOn = true;           // launcher.cfg overlay
     HFONT font = nullptr, bold = nullptr;
     DWORD deadline = 0;              // tick count when the game starts; 0 while paused
     bool settingsOpen = false, asking = false;
@@ -393,8 +417,14 @@ static void Layout()
             row++;
             y += 24;
         }
-        y += 10;
+        y += 8;
+        SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
+        y += 22;
+        SetWindowPos(u.overlay, nullptr, 24, y, 230, 22, SWP_NOZORDER);
+        SetWindowPos(u.overlayNote, nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
+        y += 24 + 10;
     }
+    for (HWND h : { u.overlay, u.overlayNote, u.overlayHeader }) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
     for (HWND h : u.checks) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
     for (HWND h : u.notes) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
     for (HWND h : u.headers) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
@@ -447,14 +477,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case IdStart: u.result = 1; DestroyWindow(h); return 0;
         case IdWithout: u.result = 2; DestroyWindow(h); return 0;
         case IdSettings: u.settingsOpen = true; u.deadline = 0; Layout(); Tick(); return 0;
-        case IdDefaults: ShowStates(RecommendedStates()); return 0;
+        case IdDefaults: ShowStates(RecommendedStates()); SendMessageW(u.overlay, BM_SETCHECK, BST_CHECKED, 0); return 0;
         case IdSave:
             for (size_t i = 0; i < u.checks.size(); i++) u.states[i].on = SendMessageW(u.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
             WriteOptions(Join(g_root, L"gthruster-options.txt"), SettingsToSave(u.states));
+            u.overlayOn = SendMessageW(u.overlay, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            WriteOptions(Join(g_root, L"launcher.cfg"), { { "overlay", u.overlayOn } });
             Log("settings saved");
             [[fallthrough]];
         case IdCancel:
             ShowStates(u.states);
+            SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
             u.settingsOpen = false; Restart(); Layout(); Tick(); return 0;
         case IdInstall: u.result = 3; DestroyWindow(h); return 0;
         case IdLater: u.asking = false; Log("update %s declined", u.release.version.c_str()); Restart(); Layout(); Tick(); return 0;
@@ -462,6 +495,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         break;
     case WM_CTLCOLORSTATIC:
         // the description column in grey
+        if (HWND(l) == u.overlayNote) { SetTextColor(HDC(w), GetSysColor(COLOR_GRAYTEXT)); SetBkMode(HDC(w), TRANSPARENT); return LRESULT(GetSysColorBrush(COLOR_BTNFACE)); }
         for (HWND n : u.notes) if (HWND(l) == n) { SetTextColor(HDC(w), GetSysColor(COLOR_GRAYTEXT)); SetBkMode(HDC(w), TRANSPARENT); return LRESULT(GetSysColorBrush(COLOR_BTNFACE)); }
         break;
     case WM_CLOSE: u.result = 2; DestroyWindow(h); return 0;     // closing the window still starts the game, without us
@@ -504,6 +538,11 @@ static int ShowLauncher(const std::wstring& statusLine)
         u.checks.push_back(Control(L"BUTTON", f.name, BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOption + int(i)));
         u.notes.push_back(Control(L"STATIC", f.what, 0, 0, 0, 10, 10, 0));
     }
+    u.overlayHeader = Control(L"STATIC", L"Overlay", 0, 0, 0, 10, 10, 0, u.bold);
+    u.overlay = Control(L"BUTTON", L"Overlay and benchmarks", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOverlay);
+    u.overlayNote = Control(L"STATIC", L"FPS, frame times and shaders over the game; F10 benchmarks", 0, 0, 0, 10, 10, 0);
+    u.overlayOn = OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")));
+    SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
     ShowStates(u.states);
     Layout();
     RECT r; GetWindowRect(u.wnd, &r);
@@ -649,6 +688,7 @@ static int Launch(const std::vector<std::wstring>& argv)
     HANDLE p = StartGame(exe, game.args, enabled ? Join(g_root, kModule) : L"", loaded);
     if (!p) { MessageBoxW(nullptr, (L"Garry's Mod could not be started:\n" + exe).c_str(), kTitle, MB_ICONERROR); return 2; }
     Log("game started%s%s", enabled ? " with gThruster64" : " without gThruster64", enabled && safe ? " (safe mode)" : "");
+    if (enabled && loaded) StartCompanion(GetProcessId(p));     // the overlay reads the module's telemetry
     ULONGLONG started = GetTickCount64();
     WaitForSingleObject(p, INFINITE);
     DWORD code = 0; GetExitCodeProcess(p, &code);

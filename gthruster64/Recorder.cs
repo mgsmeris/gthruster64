@@ -145,14 +145,15 @@ static class Recorder
 
     sealed class OverlayHandle : IDisposable
     {
-        public LiveMonitor Monitor; public Func<OverlayForm> Form;
-        public void Dispose() { Form?.Invoke()?.CloseFromAnyThread(); Monitor?.Dispose(); }
+        public LiveMonitor Monitor; public Func<OverlayForm> Form; public TelemetryMonitor Telemetry;
+        public void Dispose() { Form?.Invoke()?.CloseFromAnyThread(); Monitor?.Dispose(); Telemetry?.Dispose(); }
     }
 
     static OverlayHandle StartOverlay()
     {
         var h = new OverlayHandle { Monitor = new LiveMonitor() };
         if (!h.Monitor.Start()) { h.Monitor.Dispose(); return null; }
+        h.Telemetry = new TelemetryMonitor(0, hotkey: true);   // the module's own figures when it publishes them
         OverlayForm.Launch(out h.Form);
         Console.WriteLine("Overlay on (shows over the game in windowed / borderless mode, F6 hides it).");
         return h;
