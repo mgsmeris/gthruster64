@@ -29,6 +29,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="report.html" LogicalName="report.html" />
+    <EmbeddedResource Include="stress\gt64_stress.lua" LogicalName="gt64_stress.lua" />
   </ItemGroup>
 
 </Project>

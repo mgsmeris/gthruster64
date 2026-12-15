@@ -41,6 +41,14 @@ gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory acces
       threads' hottest functions, sampled inside the game: no admin needed).
       Exits with the game. Adds the ETW CPU breakdown only when already elevated.
 
+  gthruster64 stress [--map NAME] [--passes N] [--modes stock,addon] [--quick]
+      Scripted benchmark: loads the map in single player, flies over it and adds
+      physics props, vehicles, NPCs, heavy Lua and explosions in fixed scenes, on
+      the stock game and with gThruster64 (passes alternate, first is a warm-up).
+      Writes a report with scores, FPS, 1% and 0.1% lows per scene. Default map
+      rp_paralake_city_v6 (gm_construct when it is not installed). --no-warmup,
+      --no-open, --keep-addon, --game "<GarrysMod folder>".
+
   gthruster64 launch [game arguments]
       Start Garry's Mod with the in-game module loaded before the game's own code
       (Steam must be running). Needed for lua_vm=1 in gthruster-options.txt.
@@ -97,6 +105,8 @@ Captures are written to .\captures\ by default.
                     OverlayForm.RenderPreview(opts.Positional.Count > 0 ? opts.Positional[0] : "overlay-preview.png",
                         opts.Get("telemetry") != null, opts.Get("result") != null);
                     return 0;
+                case "stress":
+                    return Stress.Run(opts);
                 case "launch": // start the game with the module loaded first (needed for lua_vm=1)
                     return Injector.Launch(args.Skip(1));
                 case "inject":
@@ -156,7 +166,7 @@ sealed class Opts
     readonly Dictionary<string, string> named = new(StringComparer.OrdinalIgnoreCase);
     // switches without a value: the next argument stays positional
     static readonly HashSet<string> Switches = new(StringComparer.OrdinalIgnoreCase)
-        { "now", "no-overlay", "no-inject", "wait", "callers", "dis", "telemetry", "result" };
+        { "now", "no-overlay", "no-inject", "wait", "callers", "dis", "telemetry", "result", "quick", "no-warmup", "no-open", "keep-addon" };
 
     public static Opts Parse(string[] a)
     {

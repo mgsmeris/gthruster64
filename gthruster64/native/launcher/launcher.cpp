@@ -647,7 +647,12 @@ static int Launch(const std::vector<std::wstring>& argv)
     for (auto& f : integrity.broken) moduleOk &= _wcsicmp(f.c_str(), kModule) != 0;
     if (!moduleOk) status = L"The module is missing or damaged: Garry's Mod starts without gThruster64. Reinstall it.";
 
-    int choice = Config("show_window") == "0" ? 1 : ShowLauncher(status);
+    // GT64_LAUNCH=on or off: started by "gthruster64 stress" for a benchmark pass, with or
+    // without gThruster64, so both modes take this same path; no window and no overlay
+    wchar_t forced[8] = L"";
+    GetEnvironmentVariableW(L"GT64_LAUNCH", forced, 8);
+    bool unattended = !_wcsicmp(forced, L"on") || !_wcsicmp(forced, L"off");
+    int choice = unattended ? (!_wcsicmp(forced, L"on") ? 1 : 2) : Config("show_window") == "0" ? 1 : ShowLauncher(status);
     if (choice == 3)
     {
         std::wstring why;
@@ -688,7 +693,7 @@ static int Launch(const std::vector<std::wstring>& argv)
     HANDLE p = StartGame(exe, game.args, enabled ? Join(g_root, kModule) : L"", loaded);
     if (!p) { MessageBoxW(nullptr, (L"Garry's Mod could not be started:\n" + exe).c_str(), kTitle, MB_ICONERROR); return 2; }
     Log("game started%s%s", enabled ? " with gThruster64" : " without gThruster64", enabled && safe ? " (safe mode)" : "");
-    if (enabled && loaded) StartCompanion(GetProcessId(p));     // the overlay reads the module's telemetry
+    if (enabled && loaded && !unattended) StartCompanion(GetProcessId(p));     // the overlay reads the module's telemetry
     ULONGLONG started = GetTickCount64();
     WaitForSingleObject(p, INFINITE);
     DWORD code = 0; GetExitCodeProcess(p, &code);
@@ -696,7 +701,7 @@ static int Launch(const std::vector<std::wstring>& argv)
     ULONGLONG ran = GetTickCount64() - started;
     Log("game exited (%lu) after %llu s", code, ran / 1000);
     // the experimental renderer did not get the game going: offer to switch it off
-    if (enabled && !safe && ran < 30000)
+    if (enabled && !safe && !unattended && ran < 30000)
     {
         std::wstring opts = Join(g_root, L"gthruster-options.txt");
         auto file = ReadOptions(opts);

@@ -238,7 +238,86 @@ static class SelfTest
             try { Directory.Delete(dir, true); } catch { }
         }
         RunProfile(pid + 10);
+        RunStress();
         return Finish();
+    }
+
+    // ---- stress test: results as the scenario writes them (util.TableToJSON), scored and reported
+    static string StressJson(string id, string mode, double ms, int focusLost = 0, double spikeMs = 0)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"{{\"version\":1,\"id\":\"{id}\",\"mode\":\"{mode}\",\"map\":\"rp_test\",\"width\":1920,\"height\":1080,");
+        sb.Append($"\"focusLostFrames\":{focusLost},\"entities\":900,\"gmodVersion\":\"2024.01.01\",\"branch\":\"x86-64\",\"jit\":\"LuaJIT 2.1.0-beta3\",\"phases\":[");
+        string[] names = { "flyover", "props", "vehicles", "npcs", "lua", "chaos" };
+        for (int i = 0; i < 6; i++) sb.Append($"{(i > 0 ? "," : "")}{{\"name\":\"{names[i]}\",\"label\":\"Scene {i + 1}\",\"start\":{i * 20},\"len\":20}}");
+        sb.Append("],\"frames\":[");
+        double t = 0; bool firstFrame = true;
+        for (int ph = 1; ph <= 6; ph++)
+            for (int k = 0; k < 1000; k++)
+            {
+                double f = ms * ph;                                   // scene n runs at ms * n
+                if (spikeMs > 0 && k < 10) f = spikeMs;               // 1% of the frames slow
+                t += f / 1000;
+                sb.Append($"{(firstFrame ? "" : ",")}[{t.ToString(System.Globalization.CultureInfo.InvariantCulture)},{f.ToString(System.Globalization.CultureInfo.InvariantCulture)},{ph},0.5]");
+                firstFrame = false;
+            }
+        sb.Append("]}");
+        return sb.ToString();
+    }
+
+    static void RunStress()
+    {
+        var stock = Stress.Parse(StressJson("s1", "stock", 10, spikeMs: 100), "{\"phases\":{\"lua\":{\"ticks\":600,\"avgTickMs\":15.2}}}");
+        Check(stock.Problem == null && stock.Phases.Count == 6 && stock.Frames.Count == 6000 && stock.ServerTickMs["lua"] == 15.2,
+            "stress: a result in the scenario's JSON parses (scenes, frames, server ticks)", $"{stock.Frames.Count} frames");
+        var ph = Stress.PhaseStats(Stress.Parse(StressJson("a", "addon", 10), null));
+        Check(Near(ph[0].AvgFps, 100) && Near(ph[1].AvgFps, 50) && Near(ph[0].Low1, 100) && Near(ph[0].P50Ms, 10),
+            "stress: per-scene FPS, 1% low and median from the frame times", $"{ph[0].AvgFps:0.###} / {ph[1].AvgFps:0.###}");
+        var sp = Stress.PhaseStats(stock);
+        Check(Near(sp[0].Low1, 10) && Near(sp[0].MaxMs, 100) && sp[0].Stutters > 0,
+            "stress: 1% of frames at 100 ms gives a 10 FPS 1% low and counts as stutter", $"1% low {sp[0].Low1:0.##}");
+        var even = new List<Stress.Stats> { new() { Frames = 1, AvgFps = 100, Low1 = 50 }, new() { Frames = 1, AvgFps = 100, Low1 = 50 } };
+        Check(Stress.Score(even) == 850, "stress: score = 10 x (0.7 x geomean avg + 0.3 x geomean 1% low)", Stress.Score(even).ToString());
+
+        var passes = new List<Stress.PassData>
+        {
+            Stress.Parse(StressJson("w1", "stock", 40), null), Stress.Parse(StressJson("w2", "addon", 40), null),     // warm-ups: slow, not scored
+            Stress.Parse(StressJson("s1", "stock", 10), null), Stress.Parse(StressJson("a1", "addon", 5), null),
+            Stress.Parse(StressJson("s2", "stock", 10), null), Stress.Parse(StressJson("a2", "addon", 5, focusLost: 3000), null),   // lost focus: not scored
+        };
+        passes[0].Warmup = passes[1].Warmup = true;
+        for (int i = 0; i < passes.Count; i++) { passes[i].Pass = i / 2 + 1; passes[i].Mode = i % 2 == 0 ? "stock" : "addon"; }
+        var res = Stress.Results(passes);
+        var st = res.First(r => r.Mode == "stock"); var ad = res.First(r => r.Mode == "addon");
+        Check(st.Scored.Count == 2 && ad.Scored.Count == 1 && passes[5].Problem != null,
+            "stress: warm-ups and a pass that lost focus are not scored", passes[5].Problem ?? "");
+        Check(Near(st.Phases[0].AvgFps, 100) && Near(ad.Phases[0].AvgFps, 200) && ad.Score > st.Score,
+            "stress: medians per mode, the faster mode scores higher", $"stock {st.Score}, addon {ad.Score}");
+        var text = Stress.Text(passes);
+        Check(text.Contains("gThruster64 vs stock: score +100%"), "stress: console summary gives the change", text.Split('\n').Last(l => l.Length > 0).Trim());
+        var html = Stress.Report(passes, "selftest", new Dictionary<string, string> { ["CPU"] = "test cpu" });
+        if (Environment.GetEnvironmentVariable("GT64_STRESS_PREVIEW") is string preview) File.WriteAllText(preview, html);   // to look at the report
+        Check(html.StartsWith("<!DOCTYPE html>") && html.Contains("Garry's Mod stress test") && html.Contains(">" + st.Score + "<") && html.Contains(">" + ad.Score + "<")
+              && html.Contains("not scored: the game window lost focus") && html.Contains("warm-up, not scored") && html.Contains("test cpu") && html.TrimEnd().EndsWith("</html>"),
+            "stress: report has both scores, pass status, system and is complete");
+        Check(System.Text.RegularExpressions.Regex.Matches(html, "<svg").Count == 3 && System.Text.RegularExpressions.Regex.Matches(html, "data-t=").Count == 24,
+            "stress: two bar charts (6 scenes x 2 modes, each bar with a tooltip) and the frame-time chart");
+
+        var root = Path.Combine(Path.GetTempPath(), "gt64-stress-" + Environment.ProcessId);
+        try
+        {
+            var game = Path.Combine(root, "steamapps", "common", "GarrysMod");
+            Directory.CreateDirectory(Path.Combine(game, "garrysmod", "maps"));
+            File.WriteAllText(Path.Combine(game, "garrysmod", "maps", "gm_local.bsp"), "VBSP");
+            var ws = Path.Combine(root, "steamapps", "workshop", "content", "4000", "123");
+            Directory.CreateDirectory(ws);
+            File.WriteAllBytes(Path.Combine(ws, "map.gma"), System.Text.Encoding.ASCII.GetBytes("GMAD\0\0maps/rp_workshop.bsp\0more"));
+            Check(Stress.MapInstalled(game, "gm_local") && Stress.MapInstalled(game, "rp_workshop") && !Stress.MapInstalled(game, "rp_missing"),
+                "stress: maps found in garrysmod/maps and in subscribed workshop addons");
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+        Check(typeof(Stress).Assembly.GetManifestResourceStream("gt64_stress.lua") is Stream lua && lua.Length > 1000,
+            "stress: the scenario is embedded in the tool");
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
