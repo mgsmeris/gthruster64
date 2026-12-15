@@ -206,26 +206,49 @@ static class Stress
         return 0;
     }
 
+    // The game starts at the main menu: a map on the command line loads before Steam has mounted
+    // the workshop addons, so a workshop map is not found yet. The console log (-condebug, on in
+    // both modes) says when every addon is mounted; then the map command goes to the game's
+    // window as WM_COPYDATA, which the engine runs as console input (as Hammer's -hijack does).
     static PassData RunPass(string game, string launcher, string data, string map, string mode, string id, TimeSpan timeout)
     {
         Directory.CreateDirectory(data);
         string result = Path.Combine(data, $"result_{id}.json"), server = Path.Combine(data, $"server_{id}.json");
         TryDelete(result); TryDelete(server);
         File.WriteAllText(Path.Combine(data, "run.json"), JsonSerializer.Serialize(new { id, mode }));
+        string log = Path.Combine(game, "garrysmod", "console.log");
+        long logAt = File.Exists(log) ? new FileInfo(log).Length : 0;
 
         var psi = new ProcessStartInfo(launcher) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(launcher) };
-        foreach (var a in new[] { Path.Combine(game, "gmod_win64.exe"), "-novid", "+gamemode", "sandbox", "+maxplayers", "1", "+map", map })
-            psi.ArgumentList.Add(a);
+        foreach (var a in new[] { Path.Combine(game, "gmod_win64.exe"), "-novid", "-condebug" }) psi.ArgumentList.Add(a);
         psi.Environment["GT64_LAUNCH"] = mode == "addon" ? "on" : "off";
         using var l = Process.Start(psi);
         var sw = Stopwatch.StartNew();
         Process g = null;
+        var console = new StringBuilder();
+        TimeSpan? mountedAt = null, sentAt = null, windowAt = null;
+        int sends = 0;
+        string command = $"maxplayers 1; gamemode sandbox; map {map}";
         while (sw.Elapsed < timeout && !File.Exists(result))
         {
             Thread.Sleep(1000);
             g ??= Injector.FindGame();
-            if (g != null) KeepInFront(g.Id);
-            if (l.HasExited && g != null && g.HasExited) break;
+            if (g == null) { if (l.HasExited) break; continue; }
+            if (g.HasExited) break;
+            KeepInFront(g.Id);
+            console.Append(ReadNew(log, ref logAt));
+            var text = console.ToString();
+            var wnd = EngineWindow(g.Id);
+            if (wnd != IntPtr.Zero) windowAt ??= sw.Elapsed;
+            if (mountedAt == null && AllAddonsMounted(text)) mountedAt = sw.Elapsed;
+            // no mount line (no workshop addons): go 30 s after the window appears
+            bool ready = mountedAt != null ? sw.Elapsed - mountedAt > TimeSpan.FromSeconds(4)
+                                           : windowAt != null && sw.Elapsed - windowAt > TimeSpan.FromSeconds(30);
+            bool loading = text.Contains("Map: " + map, StringComparison.OrdinalIgnoreCase);
+            if (ready && wnd != IntPtr.Zero && !loading && (sentAt == null || (sw.Elapsed - sentAt > TimeSpan.FromSeconds(90) && sends < 3)))
+            {
+                if (SendConsole(wnd, command)) { sentAt = sw.Elapsed; sends++; Console.Write(sends == 1 ? "map ... " : "map again ... "); }
+            }
         }
         // the scenario quits the game itself; make sure it is gone before the next pass
         Thread.Sleep(1500);
@@ -234,7 +257,13 @@ static class Stress
         if (Injector.FindGame() is Process stuck) { try { stuck.Kill(); stuck.WaitForExit(10000); } catch { } }
         try { if (!l.HasExited) l.WaitForExit(10000); } catch { }
 
-        if (!File.Exists(result)) return new PassData { Id = id, Mode = mode, Map = map, Problem = "the game finished without a result (did the map load?)" };
+        if (!File.Exists(result))
+        {
+            string why = sends == 0 ? "the map command was never sent (the game window or the addon mount was not seen)"
+                       : !console.ToString().Contains("Map: " + map, StringComparison.OrdinalIgnoreCase) ? $"the map did not start after {sends} map command(s)"
+                       : "the map loaded but the scenario wrote no result (see garrysmod/console.log)";
+            return new PassData { Id = id, Mode = mode, Map = map, Problem = why };
+        }
         // the result file may still be being written as the game quits
         string json = null;
         for (int i = 0; i < 20 && json == null; i++) { try { json = File.ReadAllText(result); JsonDocument.Parse(json).Dispose(); } catch { json = null; Thread.Sleep(250); } }
@@ -243,6 +272,61 @@ static class Stress
         p.Mode = mode;
         return p;
     }
+
+    /// <summary>True once the log's last mount line says every workshop addon is mounted ("Mounted 7 of 7").</summary>
+    public static bool AllAddonsMounted(string consoleText)
+    {
+        var ms = System.Text.RegularExpressions.Regex.Matches(consoleText, @"Mounted (\d+) of (\d+) workshop addons!");
+        if (ms.Count == 0) return false;
+        var last = ms[^1];
+        return last.Groups[1].Value == last.Groups[2].Value;
+    }
+
+    static string ReadNew(string path, ref long at)
+    {
+        try
+        {
+            using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (f.Length < at) at = 0;                  // the log was started over
+            if (f.Length == at) return "";
+            f.Position = at;
+            var buf = new byte[f.Length - at];
+            int n = f.Read(buf, 0, buf.Length);
+            at += n;
+            return Encoding.UTF8.GetString(buf, 0, n);
+        }
+        catch { return ""; }
+    }
+
+    static IntPtr EngineWindow(int pid)
+    {
+        IntPtr found = IntPtr.Zero;
+        var cls = new StringBuilder(64);
+        EnumWindows((h, _) =>
+        {
+            GetWindowThreadProcessId(h, out var p);
+            if (p == pid && GetClassName(h, cls, cls.Capacity) > 0 && cls.ToString() == "Valve001") { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    static bool SendConsole(IntPtr wnd, string command)
+    {
+        var bytes = Encoding.ASCII.GetBytes(command + "\0");
+        var mem = Marshal.AllocHGlobal(bytes.Length);
+        try
+        {
+            Marshal.Copy(bytes, 0, mem, bytes.Length);
+            var cds = new COPYDATASTRUCT { dwData = IntPtr.Zero, cbData = bytes.Length, lpData = mem };
+            return SendMessageTimeout(wnd, 0x004A, IntPtr.Zero, ref cds, 0x0002, 5000, out var r) != IntPtr.Zero && r != IntPtr.Zero;
+        }
+        finally { Marshal.FreeHGlobal(mem); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, ref COPYDATASTRUCT l, int flags, int ms, out IntPtr result);
 
     static void InstallScenario(string addon)
     {

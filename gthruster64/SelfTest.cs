@@ -316,6 +316,10 @@ static class SelfTest
                 "stress: maps found in garrysmod/maps and in subscribed workshop addons");
         }
         finally { try { Directory.Delete(root, true); } catch { } }
+        Check(!Stress.AllAddonsMounted("Attempting to load Chromium...\nMounted 0 of 7 workshop addons!\n")
+              && Stress.AllAddonsMounted("Mounted 0 of 7 workshop addons!\nAddons have changes - remounting\nMounted 7 of 7 workshop addons!\n")
+              && !Stress.AllAddonsMounted("Mounted 7 of 7 workshop addons!\nMounted 0 of 8 workshop addons!\n") && !Stress.AllAddonsMounted(""),
+            "stress: the map waits until the console log's last mount line has every workshop addon mounted");
         Check(typeof(Stress).Assembly.GetManifestResourceStream("gt64_stress.lua") is Stream lua && lua.Length > 1000,
             "stress: the scenario is embedded in the tool");
     }
