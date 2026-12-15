@@ -31,6 +31,11 @@ static class Stress
 
     public sealed class Frame { public double T, Ms, LuaMs; public int Phase; }
     public sealed class PhaseInfo { public string Name, Label; public double Start, Len; }
+    public sealed class SceneProfile
+    {
+        public string Scene; public int Frames; public double CpuMsPerFrame, WaitMsPerFrame;
+        public List<(string Fn, double Ms)> Self = new(), Inclusive = new();
+    }
     public sealed class Workload { public string Name; public bool Server; public long Calls; public double Ms; }
     public sealed class PassData
     {
@@ -41,6 +46,7 @@ static class Stress
         public List<Frame> Frames = new();
         public Dictionary<string, double> ServerTickMs = new();
         public List<Workload> Workloads = new();
+        public List<SceneProfile> Profile = new();    // --profile: the game thread per scene
         public string Problem;    // why the pass is not valid, or null
     }
 
@@ -141,6 +147,45 @@ static class Stress
         }
     }
 
+    /// <summary>
+    /// The game thread's samples per scene: running time by function (self and inclusive) and the
+    /// time it waited, per frame. Each scene's window skips its first and last half second, since
+    /// the marks are read from the console log up to a quarter second late.
+    /// </summary>
+    static List<SceneProfile> SceneProfiles(PassData p, ProfileData prof, List<ModInfo> mods, int pid, List<(string Scene, long Qpc)> marks)
+    {
+        var cap = new Capture { ProcessName = "gmod", Pid = pid, Modules = mods, Stacks = prof.Table.Stacks };
+        var sym = new Symbolizer(cap);
+        sym.Precompute();
+        var game = prof.Samples.Where(s => s.Role == Pf.RoleGame).OrderBy(s => s.Qpc).ToList();
+        double f = prof.QpcFrequency > 0 ? prof.QpcFrequency : Stopwatch.Frequency;
+        var res = new List<SceneProfile>();
+        for (int i = 0; i + 1 < marks.Count; i++)
+        {
+            if (!int.TryParse(marks[i].Scene, out int ph) || ph < 1 || ph > p.Phases.Count) continue;
+            long a = marks[i].Qpc + (long)(0.5 * f), b = marks[i + 1].Qpc - (long)(0.5 * f);
+            if (b <= a) continue;
+            var win = game.Where(s => s.Qpc >= a && s.Qpc < b).ToList();
+            if (win.Count < 50) continue;
+            // frames in the window: the scene's frame rate times the window's length
+            var sceneFrames = p.Frames.Where(fr => fr.Phase == ph).ToList();
+            double sceneSec = sceneFrames.Sum(fr => fr.Ms) / 1000;
+            int nFrames = Math.Max(1, (int)Math.Round(sceneFrames.Count * ((b - a) / f) / Math.Max(sceneSec, 1e-6)));
+            double interval = (win[^1].Qpc - win[0].Qpc) * 1000.0 / f / Math.Max(1, win.Count - 1);
+            var cpu = win.Where(s => ProfileReport.WaitKind(sym.Stack(s.Stack)) < 0).ToList();
+            var hot = Analyzer.HotFunctions(cpu.Select(s => new Sample(0, (int)s.Tid, s.Stack)), sym, interval, nFrames);
+            res.Add(new SceneProfile
+            {
+                Scene = p.Phases[ph - 1].Label, Frames = nFrames,
+                CpuMsPerFrame = hot.cpuMsPerFrame,
+                WaitMsPerFrame = Math.Round((win.Count - cpu.Count) * interval / nFrames, 2),
+                Self = hot.self.Take(25).Select(x => (x.s, x.ms)).ToList(),
+                Inclusive = hot.inclusive.Take(40).Select(x => (x.s, x.ms)).ToList(),
+            });
+        }
+        return res;
+    }
+
     /// <summary>The first Lua error the test script raised, from the game's console log, or null.</summary>
     public static string ScenarioLuaError(string consoleText)
     {
@@ -197,7 +242,7 @@ static class Stress
         string addon = Path.Combine(game, "garrysmod", "addons", "gt64_stress");
 
         Console.WriteLine($"gThruster64 stress test: {map}, {string.Join(" and ", modes)}, {perMode} pass(es) each" +
-                          (warmup ? " (the first of each is a warm-up)" : "") + $", about {perMode * modes.Count * 4} minutes.");
+                          (warmup ? " (the first of each is a warm-up)" : "") + $", about {perMode * modes.Count * 3} minutes.");
         Console.WriteLine("Leave the game window in front and don't touch the mouse or keyboard until it finishes.");
 
         var passes = new List<PassData>();
@@ -209,7 +254,8 @@ static class Stress
                 {
                     string id = $"{name}-{mode}-{round + 1}";
                     Console.Write($"  pass {round + 1}/{perMode} {mode,-5} ... ");
-                    var p = RunPass(game, launcher, data, map, mode, id, TimeSpan.FromMinutes(o.Double("timeout-min", 12)));
+                    var p = RunPass(game, launcher, data, map, mode, id, TimeSpan.FromMinutes(o.Double("timeout-min", 12)),
+                                    o.Get("profile") != null && mode == "addon");
                     p.Pass = round + 1;
                     p.Warmup = warmup && round == 0;
                     passes.Add(p);
@@ -238,6 +284,17 @@ static class Stress
         var html = Path.Combine(outDir, name + ".html");
         File.WriteAllText(html, Report(passes, name, SystemInfo()));
         File.WriteAllText(Path.Combine(outDir, name + ".json"), Summary(passes));
+        if (passes.FirstOrDefault(x => x.Profile.Count > 0) is PassData pp)
+        {
+            var pt = new StringBuilder();
+            foreach (var sc in pp.Profile)
+            {
+                pt.AppendLine($"== {sc.Scene}: running {sc.CpuMsPerFrame:0.00} ms, waiting {sc.WaitMsPerFrame:0.00} ms per frame ({sc.Frames} frames)");
+                pt.AppendLine("  self:"); foreach (var (fn, ms) in sc.Self) pt.AppendLine($"    {ms,7:0.000}  {fn}");
+                pt.AppendLine("  inclusive:"); foreach (var (fn, ms) in sc.Inclusive) pt.AppendLine($"    {ms,7:0.000}  {fn}");
+            }
+            File.WriteAllText(Path.Combine(outDir, name + ".profile.txt"), pt.ToString());
+        }
         Console.WriteLine();
         Console.WriteLine(Text(passes));
         Console.WriteLine($"report: {html}");
@@ -249,8 +306,10 @@ static class Stress
     // the workshop addons, so a workshop map is not found yet. The console log (-condebug, on in
     // both modes) says when every addon is mounted; then the map command goes to the game's
     // window as WM_COPYDATA, which the engine runs as console input (as Hammer's -hijack does).
-    static PassData RunPass(string game, string launcher, string data, string map, string mode, string id, TimeSpan timeout)
+    static PassData RunPass(string game, string launcher, string data, string map, string mode, string id, TimeSpan timeout, bool profile = false)
     {
+        ProfileReader prof = null; ProfileData profData = null; List<ModInfo> mods = null;
+        var marks = new List<(string Scene, long Qpc)>();
         Directory.CreateDirectory(data);
         string result = Path.Combine(data, $"result_{id}.json"), server = Path.Combine(data, $"server_{id}.json");
         TryDelete(result); TryDelete(server);
@@ -270,13 +329,27 @@ static class Stress
         string command = $"maxplayers 1; gamemode sandbox; map {map}";
         while (sw.Elapsed < timeout && !File.Exists(result))
         {
-            Thread.Sleep(1000);
+            Thread.Sleep(250);
             g ??= Injector.FindGame();
             if (g == null) { if (l.HasExited) break; continue; }
             if (g.HasExited) break;
             KeepInFront(g.Id);
-            console.Append(ReadNew(log, ref logAt));
+            var chunk = ReadNew(log, ref logAt);
+            console.Append(chunk);
             var text = console.ToString();
+            if (profile)
+            {
+                // scene marks: read within a quarter second of the scenario printing them
+                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(chunk, @"gt64s: scene (\w+)"))
+                    marks.Add((m.Groups[1].Value, Stopwatch.GetTimestamp()));
+                if (prof == null && text.Contains("gt64s: play area"))
+                {
+                    prof = ProfileReader.Open(g.Id, out var why);
+                    if (prof != null) { profData = new ProfileData(); mods = ProfileReport.Modules(g.Id); prof.Start(); }
+                    else { Console.Write($"(no profile: {why}) "); profile = false; }
+                }
+                if (prof != null) prof.Poll(profData);
+            }
             var wnd = EngineWindow(g.Id);
             if (wnd != IntPtr.Zero) windowAt ??= sw.Elapsed;
             if (mountedAt == null && AllAddonsMounted(text)) mountedAt = sw.Elapsed;
@@ -288,6 +361,11 @@ static class Stress
             {
                 if (SendConsole(wnd, command)) { sentAt = sw.Elapsed; sends++; Console.Write(sends == 1 ? "map ... " : "map again ... "); }
             }
+        }
+        if (prof != null)
+        {
+            try { prof.Poll(profData); prof.Stop(); if (g != null && !g.HasExited) { var m2 = ProfileReport.Modules(g.Id); if (m2.Count > 0) mods = m2; } } catch { }
+            prof.Dispose();
         }
         // GMod blocks "quit" from Lua (game.ConsoleCommand), so the runner closes the game through
         // the engine's console input once the result is written; it is killed only if that fails
@@ -311,6 +389,8 @@ static class Stress
         var p = json != null ? Parse(json, File.Exists(server) ? File.ReadAllText(server) : null)
                              : new PassData { Id = id, Mode = mode, Map = map, Problem = "the result file could not be read" };
         p.Mode = mode;
+        if (profData != null && mods != null && marks.Count > 1)
+            try { p.Profile = SceneProfiles(p, profData, mods, g?.Id ?? 0, marks); } catch (Exception ex) { Console.Write($"(profile failed: {ex.Message}) "); }
         if (ScenarioLuaError(console.ToString()) is string err)
             p.Problem = "Lua error in the test script: " + err;
         return p;
@@ -671,6 +751,23 @@ th { color:var(--text-secondary); font-weight:600; font-size:13px; }
                 sb.Append("</tr>");
             }
             sb.Append("</table></div>");
+        }
+
+        // profile of the gThruster64 pass, per scene
+        if (passes.FirstOrDefault(x => x.Profile.Count > 0) is PassData pp)
+        {
+            sb.Append("<h2>Where the game thread goes (gThruster64 pass, sampled at 1 kHz)</h2>");
+            foreach (var sc in pp.Profile)
+            {
+                sb.Append($"<div class=\"chart\"><p><b>{H(sc.Scene)}</b> · running {F(sc.CpuMsPerFrame, "0.00")} ms and waiting {F(sc.WaitMsPerFrame, "0.00")} ms per frame</p>");
+                sb.Append("<table><tr><th style=\"text-align:left\">Self (ms/frame)</th><th></th><th style=\"text-align:left\">Inclusive (ms/frame)</th><th></th></tr>");
+                for (int i = 0; i < 20; i++)
+                {
+                    string c(List<(string Fn, double Ms)> l) => i < l.Count ? $"<td style=\"text-align:left\">{H(l[i].Fn)}</td><td>{F(l[i].Ms, "0.00")}</td>" : "<td></td><td></td>";
+                    sb.Append($"<tr>{c(sc.Self)}{c(sc.Inclusive)}</tr>");
+                }
+                sb.Append("</table></div>");
+            }
         }
 
         // passes

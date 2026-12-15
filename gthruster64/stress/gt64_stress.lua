@@ -84,14 +84,14 @@ end
 AddCSLuaFile()
 
 local VERSION = 1
-local SETTLE = 12          -- seconds after the player spawns before the clock starts
+local SETTLE = 8           -- seconds after the player spawns before the clock starts
 local PHASES = {
-    { name = "flyover",  label = "Fly-over",        len = 20 },
-    { name = "props",    label = "Physics props",   len = 20 },
-    { name = "vehicles", label = "Vehicles",        len = 20 },
-    { name = "npcs",     label = "NPC battle",      len = 25 },
-    { name = "lua",      label = "Lua stress",      len = 25 },
-    { name = "chaos",    label = "Everything",      len = 25 },
+    { name = "flyover",  label = "Fly-over",        len = 15 },
+    { name = "props",    label = "Physics props",   len = 15 },
+    { name = "vehicles", label = "Vehicles",        len = 15 },
+    { name = "npcs",     label = "NPC battle",      len = 18 },
+    { name = "lua",      label = "Lua stress",      len = 18 },
+    { name = "chaos",    label = "Everything",      len = 18 },
 }
 local TOTAL = 0
 for i, p in ipairs(PHASES) do p.start = TOTAL; TOTAL = TOTAL + p.len end
@@ -965,12 +965,14 @@ hook.Add("PostRender", "gt64s_clock", function()
     end
     if i and i ~= lastClientPhase then
         lastClientPhase = i
+        print("gt64s: scene " .. i)          -- the runner marks scene times for the profiler
         if p.name == "lua" then StartClientLua() end
     end
     lastFrame = now
     luaClock = 0
     if not i and t > TOTAL then
         done = true
+        print("gt64s: scene end")
         local phases = {}
         for k, ph in ipairs(PHASES) do phases[k] = { name = ph.name, label = ph.label, start = ph.start, len = ph.len } end
         StopClientLua()
