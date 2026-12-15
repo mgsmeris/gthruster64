@@ -158,8 +158,9 @@ Each has its evidence in `sa12/gmod-vtables.md`, `gmod-vtf.md` or `gmod-dynamic.
   - textures: VTF upload, locks, render targets, copies, readback, cube and volume, BC formats;
   - dynamic state: constants, matrices, fog, lights, stencil, clip planes, occlusion queries,
     command buffers, the GMod overrides.
-- Not done:
-  - fixed-function materials, which are skipped;
-  - multiple render targets;
-  - the vertex ID stream;
-  - an in-game run. The game has not been started on it yet, so `shaderapi_d3d12` stays 0.
+  - fixed-function materials: the reference's texture stage setup (`sa12/ff.h`), drawn by
+    generated shaders. There is no texture coordinate generation and no D3D9 fixed fog,
+    because the reference has neither at DX level 95;
+  - multiple render targets (targets 1-3), and the vertex ID stream for POSITION2.
+- Not done: an in-game run. The game has not been started on it yet, so `shaderapi_d3d12`
+  stays 0.
