@@ -1,5 +1,5 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\vcstest.exe, obj\launchertest.exe and obj\allocbench.exe.
+rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe and obj\allocbench.exe.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
@@ -16,4 +16,5 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ sa12\vcstes
 cl %SA% /I%SDK%\utils\lzma\C /Foobj\ sa12\sa12test.cpp sa12\shaderapi12.cpp obj\LzmaDec.obj /Feobj\sa12test.exe user32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ allocbench.cpp /Feobj\allocbench.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ launcher\launchertest.cpp /Feobj\launchertest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ telemetrytest.cpp /Feobj\telemetrytest.exe || exit /b 1
 echo built tests

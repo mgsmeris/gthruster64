@@ -30,6 +30,7 @@
 #include "qms.h"
 #include "jobpool.h"
 #include "bones.h"
+#include "telemetry.h"
 #include "jitstat.h"
 #include "d3d9layer.h"
 #include "d3d9on12.h"
@@ -1133,6 +1134,101 @@ static void OpenLogFrame(bool hitch)
 }
 
 static void (*g_texFrame)();
+// ---- Telemetry for the overlay and benchmarks (telemetry.h) -------------------------------
+// Named shared memory, written by this module only: one record per game frame and events.
+// gthruster64.exe reads it without an ETW session or administrator rights.
+static bool SafeMode();
+static telemetry::Block* g_tm;
+static HANDLE g_tmMap;
+static void TelemetryOpen()
+{
+    if (g_tm) return;
+    wchar_t name[64];
+    telemetry::BlockName(name, 64, GetCurrentProcessId());
+    g_tmMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(sizeof(telemetry::Block)), name);
+    if (!g_tmMap) return;
+    auto* b = static_cast<telemetry::Block*>(MapViewOfFile(g_tmMap, FILE_MAP_WRITE, 0, 0, sizeof(telemetry::Block)));
+    if (!b) { CloseHandle(g_tmMap); g_tmMap = nullptr; return; }
+    telemetry::Header& h = b->header;
+    h.version = telemetry::Version;
+    h.frameCapacity = telemetry::FrameCapacity; h.eventCapacity = telemetry::EventCapacity;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f); h.qpcFrequency = f.QuadPart;
+    h.processId = GetCurrentProcessId();
+    // version.txt of the install, if there is one next to the module
+    wchar_t vp[MAX_PATH]; swprintf_s(vp, L"%sversion.txt", g_dir);
+    if (FILE* vf = nullptr; _wfopen_s(&vf, vp, L"r") == 0 && vf)
+    {
+        if (fgets(h.moduleVersion, sizeof h.moduleVersion, vf)) h.moduleVersion[strcspn(h.moduleVersion, "\r\n")] = 0;
+        fclose(vf);
+    }
+    char build[32] = {};
+    if (GetEnvironmentVariableA("GTHRUSTER64_GAME_BUILD", build, sizeof build)) memcpy(h.gameBuild, build, sizeof build);
+    else strcpy_s(h.gameBuild, SafeMode() ? "untested" : "");
+    h.flags = SafeMode() ? telemetry::FlagSafeMode : 0;
+    MemoryBarrier();
+    h.magic = telemetry::Magic;
+    g_tm = b;
+}
+static void TelemetryFlags(uint32_t set, bool on)
+{
+    if (g_tm) g_tm->header.flags = on ? (g_tm->header.flags | set) : (g_tm->header.flags & ~set);
+}
+// An event (any thread): the slot is claimed atomically, written, then its seq published.
+extern "C" void GtTelemetryEvent(uint32_t kind, float ms, int32_t a, int32_t b, const char* name)
+{
+    if (!g_tm) return;
+    int64_t i = InterlockedIncrement64(&g_tm->header.eventCount) - 1;
+    telemetry::Event& e = g_tm->events[size_t(i % telemetry::EventCapacity)];
+    e.seq = -1;
+    MemoryBarrier();
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    e.qpc = q.QuadPart; e.kind = kind; e.ms = ms; e.a = a; e.b = b;
+    strncpy_s(e.name, name ? name : "", _TRUNCATE);
+    MemoryBarrier();
+    e.seq = i;
+}
+// Renderer figures for the frame being finished, filled by the D3D12 shader API (sa12) when it
+// serves the game; zero otherwise.
+using RenderStatsFn = void (*)(telemetry::Frame&);
+static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
+extern "C" void GtTelemetrySetRenderStats(RenderStatsFn f) { g_renderStats = f; }
+static void* g_vpEndframe;     // the engine profiler's Mat_ThreadedEndframe node, once found
+static void* FindVpNode(void* node, const char* name, int depth)
+{
+    if (!node || depth > 14) return nullptr;
+    const char* n = g_vp.name(node);
+    if (n && !strcmp(n, name)) return node;
+    for (void* c = g_vp.child(node); c; c = g_vp.sibling(c))
+        if (void* f = FindVpNode(c, name, depth + 1)) return f;
+    return nullptr;
+}
+// One game frame (game thread, from HitchCheck): its time, the game thread's busy time and the
+// wait for the render thread, plus the renderer's figures.
+static void TelemetryFrame(double gameMs)
+{
+    if (!g_tm) return;
+    static LARGE_INTEGER last{};
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    int64_t seq = g_tm->header.frameCount;
+    telemetry::Frame& f = g_tm->frames[size_t(seq % telemetry::FrameCapacity)];
+    f.seq = -1;
+    MemoryBarrier();
+    telemetry::Frame r{};
+    r.qpcEnd = now.QuadPart;
+    r.frameMs = last.QuadPart ? float(double(now.QuadPart - last.QuadPart) * 1000.0 / double(g_tm->header.qpcFrequency)) : 0.0f;
+    r.gameMs = float(gameMs);
+    static int searches = 0;
+    if (!g_vpEndframe && searches < 600 && (++searches % 60) == 1) g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
+    if (g_vpEndframe) r.renderWaitMs = float(g_vp.prev(g_vpEndframe));
+    if (RenderStatsFn rs = g_renderStats.load()) rs(r);
+    last = now;
+    r.seq = -1;
+    f = r;
+    MemoryBarrier();
+    f.seq = seq;
+    g_tm->header.frameCount = seq + 1;
+}
+
 static void HitchCheck()
 {
     if (!g_vp.prof || !g_vpStarted) return;
@@ -1144,6 +1240,7 @@ static void HitchCheck()
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     bool hitch = !first && IsHitch(ms);
+    if (!first) TelemetryFrame(ms);
     // Stutters count too, but capped, so the usual value follows a scene that has become
     // slower instead of calling every frame of it a stutter.
     if (!first) { double m = g_usualMs > 0 && ms > g_usualMs * 1.5 ? g_usualMs * 1.5 : ms; g_usualMs = g_usualMs <= 0 ? m : g_usualMs * 0.95 + m * 0.05; }
@@ -1151,6 +1248,13 @@ static void HitchCheck()
     {
         g_hitchFrames++;
         if (ms > g_hitchWorstMs) g_hitchWorstMs = ms;
+        {
+            // the slowest top-level stage names the hitch for the overlay
+            void* worst = nullptr; double worstMs = 0;
+            for (void* c = g_vp.child(g_vp.root(g_vp.prof)); c; c = g_vp.sibling(c))
+                if (g_vp.prev(c) > worstMs) { worstMs = g_vp.prev(c); worst = c; }
+            GtTelemetryEvent(telemetry::EventHitch, float(ms), frame, 0, worst ? g_vp.name(worst) : "");
+        }
         if (g_hitchLogged < 25)   // per 30 s window: loading screens can produce hundreds
         {
             g_hitchLogged++;
@@ -1399,6 +1503,7 @@ static void InstallRenderThreadOnce()   // game thread, between frames
     if (why) { Log("render thread: not installed (%s)", why); return; }
     g_qmsSite = ms;
     Log("render thread: on (EndFrame ignores the GMod switch; the engine's own fallbacks stay)");
+    TelemetryFlags(telemetry::FlagRenderThread, true);
 }
 
 static void RemoveRenderThread()   // game thread
@@ -2153,6 +2258,7 @@ static DWORD WINAPI Main(LPVOID)
     if (!Resolve(lua)) { Log("lua_shared exports missing; giving up"); return 0; }
     Log("attached (pid %lu); lua_shared at %p", GetCurrentProcessId(), lua);
     g_newVm = NewVmOn();
+    TelemetryFlags(telemetry::FlagLuaVm, g_newVm);
     if (!g_newVm && NewVmElsewhere(lua))
     {
         // the VM lives in the copy of the module that swapped it, so that copy stays in charge
@@ -2321,6 +2427,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         if (auto slash = wcsrchr(g_dir, L'\\')) slash[1] = 0;
         TraceLoggingRegister(g_tl);
         if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
+        TelemetryOpen();
         if (OptionOn("lua_vm"))
         {
             char why[200];
@@ -2338,6 +2445,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             else if (sa12::Arm([](bool ok, const char* w)
                 {
                     g_sa12On = ok;
+                    if (ok && g_tm) g_tm->header.renderer = telemetry::RendererD3D12;
                     Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
                     static std::atomic<bool> labels{ false };
                     if (ok && !labels.exchange(true)) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
