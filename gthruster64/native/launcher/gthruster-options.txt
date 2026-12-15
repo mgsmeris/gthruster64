@@ -21,6 +21,9 @@ material_cache=1
 # jit_coverage: with lua_vm=1, more GMod Lua compiled (docs/luajit-swap.md, "JIT coverage"); tested offline
 jit_coverage=1
 async_models=0
+# map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
+loading_responsive=1
+loading_readahead=1
 shaderapi_d3d12=0
 # with shaderapi_d3d12: constant buffers reused while unchanged; passes without a pixel shader (WriteZ, DepthWrite) drawn depth-only
 shaderapi_constant_reuse=1

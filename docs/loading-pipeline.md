@@ -78,3 +78,82 @@ the game (singleplayer is enough).
 3. Build our own background path for whatever dominates: most likely reading and
    processing textures on a worker thread, drawing a stand-in until ready, and handing
    the finished data to Direct3D in small pieces per frame.
+
+## A load that never freezes (loadscreen.h, readahead.h)
+
+Switches `loading_responsive` and `loading_readahead`. Tested offline only so far.
+
+### Where the long frame comes from
+
+Joining a public server (15 Dec 2026, 16:58): one frame of 27.8 s, all of it inside the
+network message that moves the client to the spawn state (engine B2950, `SetSignonState`).
+A second server at 17:04: 22.2 s.
+
+| Step in that frame | 16:58 | 17:04 |
+|---|---|---|
+| Lua calls | 8.4 s | 7.9 s |
+| `SetGamemode` | 2.4 s | 1.7 s |
+| `LoadGamemode` | 1.1 s | 2.0 s |
+| File reads (`CBaseFileSystem::Read`) | 6.1 s, 38,315 calls | 5.4 s, 20,050 calls |
+| Read by the process | 3,689 MB | 2,949 MB |
+
+The rows overlap (scripts are read inside the Lua steps), so they do not add up to the frame.
+
+After client Lua has started, client.dll 7DE10 asks the material system to unload every
+material and load every one in use again (F5A80: `UncacheAllMaterials`, then
+`CacheUsedMaterials`). console.log agrees: the same material warnings appear twice in every
+load, the second time after Lua startup. This is likely most of the non-Lua part of the
+frame; the summary line below measures it. Skipping it is not safe as it stands: scripts and
+gamemodes can mount content that changes what a material file says.
+
+The precache phase before that frame already repaints: the engine calls its loading repaint
+(153FB0, `V_RenderVGuiOnly`) between string table entries, at most every 80 ms (9BFA0).
+
+### Keeping the window alive
+
+Between two items of a step, at most every 200 ms and never for more than about 5% of the
+load, the module draws the loading screen and looks at the window's message queue. Points:
+
+| Point | How | Covers |
+|---|---|---|
+| The engine's load step log (`COM_TimestampedLog`) | import slot 398C30 | BSP lumps, collision, static props, each model, server start |
+| Before and after a Lua file | lua_shared vtable 8D8C8 slot 97, `FindAndRunScript` | client and server Lua startup, gamemode, entities |
+| Before the next material | `CMaterial` vtable ADF68 slot 63, only for the call at materialsystem 18D47 | the reload of all materials |
+
+Rules: game thread only, only while the engine's loading flag (7E22B4) is set, never inside a
+material system frame, never inside another repaint. The repaint is the engine's own less the
+panel `Simulate` (panel logic during Lua startup) and less the video configuration check
+(1147A0, which can reload all materials). The client DLL's panels are hidden while the UI
+panels paint, as in the engine's repaint.
+
+Windows stops calling a window "not responding" only for a `PeekMessage` without a filter
+(measured: filtered calls and `GetQueueStatus` do not count). It is called without removing
+anything: keys, clicks and close requests wait for the next normal frame. Messages another
+thread sends directly are delivered by any such call; the engine's window procedure (230D50)
+only queues events or console text for them.
+
+One item that takes long by itself still blocks: a single Lua file, `UncacheAllMaterials`, one
+large BSP lump. The summary names it.
+
+### Reading ahead
+
+While a load runs, the file system's reads are noted as 256 KB blocks per file, in order, and
+kept per map in `gthruster64\readahead` when the load completes (the 20 newest lists). The next
+load of that map reads the same blocks on two threads of the module and drops the data, which
+leaves them in the Windows file cache. The game's reads are not changed or answered, so the
+contents are the same by construction. A map without a list gets its loose BSP read ahead.
+
+Offline, 256 MB of the game's packs read in 88-124 ms after being put out of the Windows cache
+and in 41-55 ms after read-ahead. That is a fast drive reading large blocks; a load reads many
+small files, and the gain there is not known. With everything in the cache already (a second
+load soon after) there is no gain.
+
+Not moved: decompression and parsing. VTF and VMT processing runs inside functions that also
+create engine objects, so there is no step to hand to a worker with a provably equal result.
+
+### The summary
+
+After each load gthruster64-dll.log gets: total time, the longest time without a window update
+and the step it ended in, repaints by the engine and added, Lua files, models and material
+reloads with their times, file reads and MB, and the five longest steps. Goal: the longest time
+without a window update is well under 1 s.

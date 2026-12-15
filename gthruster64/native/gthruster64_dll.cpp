@@ -24,6 +24,8 @@
 #include <intrin.h>
 #include <cstdint>
 #include "bigalloc.h"
+#include "loadscreen.h"
+#include "readahead.h"
 #include "lookupcache.h"
 #include "texstream.h"
 #include "meshstage.h"
@@ -2472,6 +2474,61 @@ static void LogLookupCache()
     lastAsked = asked; lastAbsent = absent; lastList = listings;
 }
 
+// ---- Loads: a living window, read-ahead, and a summary (loadscreen.h, readahead.h) --------
+// Options loading_responsive=1 and loading_readahead=1. Installed from this module's own
+// thread as soon as the engine is up, so the first load is covered: pointer swaps only.
+// The summary after each load is written with either switch on.
+static bool g_loadOn, g_readAheadOn;
+
+static void InstallLoadingOnce()
+{
+    static bool tried;
+    const bool responsive = OptionOn("loading_responsive"), ahead = OptionOn("loading_readahead");
+    if (tried || (!responsive && !ahead)) return;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto lua = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"lua_shared.dll"));
+    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    if (!en || !ms || !lua || !fs || !t0) return;                    // not started up yet: asked again
+    tried = true;
+    auto mainThread = reinterpret_cast<bool (*)()>(GetProcAddress(t0, "ThreadInMainThread"));
+    if (!mainThread) { Log("loading: not installed: tier0 ThreadInMainThread not found"); return; }
+    loadscreen::g_log = Log;
+    loadscreen::g_responsive = responsive;
+    if (ahead)
+    {
+        readahead::g_log = Log;
+        swprintf_s(readahead::g_dir, L"%sreadahead\\", g_dir);
+        wcscpy_s(readahead::g_maps, g_dir);                          // <game>\gthruster64\ -> <game>\garrysmod\maps\ (folders)
+        if (auto p = wcsrchr(readahead::g_maps, L'\\')) *p = 0;
+        if (auto p = wcsrchr(readahead::g_maps, L'\\')) p[1] = 0;
+        wcscat_s(readahead::g_maps, L"garrysmod\\maps\\");
+        if (const char* why = readahead::Install(fs)) Log("loading: read-ahead not installed: %s", why);
+        else
+        {
+            g_readAheadOn = true;
+            loadscreen::g_onMap = readahead::Start;
+            loadscreen::g_onEnd = readahead::End;
+        }
+    }
+    if (const char* why = loadscreen::Install(en, ms, lua, reinterpret_cast<void*>(GetProcAddress(t0, "COM_TimestampedLog")), mainThread))
+    {
+        Log("loading: not installed: %s", why);
+        if (g_readAheadOn) { readahead::Remove(); g_readAheadOn = false; }
+        return;
+    }
+    g_loadOn = true;
+    Log("loading: window kept alive %s, read-ahead %s", responsive ? "on" : "off", g_readAheadOn ? "on" : "off");
+}
+
+static void RemoveLoading()   // at hand-over to a newer instance
+{
+    if (g_loadOn) loadscreen::Remove();
+    if (g_readAheadOn) readahead::Remove();
+    g_loadOn = g_readAheadOn = false;
+}
+
 // ---- console banner ---------------------------------------------------------------------
 // Printed in the game's console once per map load, through tier0's coloured print, so the
 // player can see that the module is active and which parts are switched on. Game thread.
@@ -2517,6 +2574,8 @@ R"(  |___/)",
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
         { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
+        { g_loadOn && loadscreen::g_responsive, "responsive loading", "loading screen keeps moving" },
+        { g_readAheadOn,          "load read-ahead",         "files read before the load needs them" },
         { true,                   "power throttling opt-out", "full clock speed" },
         { true,                   "hitch report",            "gthruster64-dll.log" },
     };
@@ -2657,11 +2716,13 @@ static DWORD WINAPI Main(LPVOID)
             UnpatchPcall();
             if (g_newVm) { NewVmPcallHook(false); NewVmJitAbort(nullptr); NewVmGcTimer(nullptr); }   // the module stays loaded
             RemoveLookupCache();
+            RemoveLoading();
             Sleep(100);   // let a PcallPre already running on the game thread finish
             Log("handing over to a newer instance");
             ReleaseMutex(owner);
             return 0;
         }
+        InstallLoadingOnce();
         void* iface = nullptr;
         lua_State* L = ClientState(iface);
         if (!L && g_why != lastWhy) { lastWhy = g_why; Log("%s", g_why); }
