@@ -27,6 +27,16 @@ int main(int argc, char** argv)
         if (b) UnmapViewOfFile(b);
         CloseHandle(h);
     }
+    {
+        // feature switches are read from gthruster-options.txt once and answered from memory:
+        // they are asked for on every Lua call (a file read there cost ~15 ms per frame)
+        using Fn = double (*)(const char*, int*);
+        auto cost = reinterpret_cast<Fn>(GetProcAddress(m, "GtOptionLookupNs"));
+        int on = -1;
+        double ns = cost ? cost("diag_jit", &on) : -1;
+        char d[96]; snprintf(d, sizeof d, "feature switch lookup: %.1f ns per call (diag_jit=%d)", ns, on);
+        check(cost && ns >= 0 && ns < 1000.0, d);
+    }
     printf(fail ? "telemetrytest: FAIL (%d)\n" : "telemetrytest: PASS\n", fail);
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), fail ? 1 : 0);   // the module waits for lua_shared on its own thread

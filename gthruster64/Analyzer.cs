@@ -309,6 +309,12 @@ static class Analyzer
 
         // ---- where the render thread's time goes: hottest functions, self and inclusive --------
         // (queued rendering: the material system's draws run there; named from PDBs when present)
+        {
+            report.gameHot = HotFunctions(samples.Where(s => s.Tid == mainTid), sym, interval, nFrames);
+            Console.WriteLine($"  game thread {mainTid}: {report.gameHot.cpuMsPerFrame:0.00} ms of CPU per frame; hottest functions (self / inclusive ms per frame):");
+            foreach (var f in report.gameHot.self.Take(40)) Console.WriteLine($"    self {f.ms,7:0.000}  {f.s}");
+            foreach (var f in report.gameHot.inclusive.Take(60)) Console.WriteLine($"    incl {f.ms,7:0.000}  {f.s}");
+        }
         if (renderTid > 0)
         {
             report.renderHot = HotFunctions(samples.Where(s => s.Tid == renderTid), sym, interval, nFrames);
@@ -319,7 +325,7 @@ static class Analyzer
 
         var json = JsonSerializer.Serialize(report, new JsonSerializerOptions { IncludeFields = true, MaxDepth = 4096, DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
         var summaryPath = Path.ChangeExtension(etlPath, ".summary.json");
-        File.WriteAllText(summaryPath, JsonSerializer.Serialize(new { report.trace, report.created, report.stats, report.renderHot, totals = Enumerable.Range(0, nb).ToDictionary(BucketName, k => report.totalsMs[k]) }, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true }));
+        File.WriteAllText(summaryPath, JsonSerializer.Serialize(new { report.trace, report.created, report.stats, report.renderHot, report.gameHot, totals = Enumerable.Range(0, nb).ToDictionary(BucketName, k => report.totalsMs[k]) }, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true }));
 
         using var res = typeof(Analyzer).Assembly.GetManifestResourceStream("report.html")!;
         var template = new StreamReader(res).ReadToEnd();
@@ -719,7 +725,7 @@ sealed class ReportOut
     public LuaOut lua;
     public GcOut gc;
     public string[] diag;
-    public HotOut renderHot;
+    public HotOut renderHot, gameHot;
 }
 sealed class GcOut { public GcPhaseOut[] phases; public double heapMinMb, heapMaxMb; public int strings; }
 sealed class GcPhaseOut { public string phase; public int count; public double totalMs, maxMs, spikeMs; }

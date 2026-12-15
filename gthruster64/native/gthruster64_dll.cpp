@@ -1623,8 +1623,9 @@ static void JitSample(const unsigned char* g)   // game thread
 {
     static ULONGLONG next;
     ULONGLONG now = GetTickCount64();
-    if (now < next || !OptionOn("diag_jit")) return;
-    next = now + 1000;
+    if (now < next) return;
+    next = now + 1000;                    // checked once a second whether the option is on or not
+    if (!OptionOn("diag_jit")) return;
     uint32_t before = g_jitLast.ok ? g_jitLast.alive : 0;
     g_jitLast = jitstat::Read(g);
     if (!g_jitLast.ok) return;
@@ -1669,8 +1670,9 @@ static void JitSampleVm(lua_State* L)   // game thread
 {
     static ULONGLONG next;
     ULONGLONG now = GetTickCount64();
-    if (now < next || !OptionOn("diag_jit")) return;
-    next = now + 1000;
+    if (now < next) return;
+    next = now + 1000;                    // checked once a second whether the option is on or not
+    if (!OptionOn("diag_jit")) return;
     if (!g_vmJitOk) NewVmJitAbort(OnVmAbort);
     NewVmJitState(L, &g_vmJit);
     if (!g_vmJitOk) { g_vmJitOk = true; g_vmJitFlushes0 = g_vmJit.flushes; }
@@ -2002,36 +2004,56 @@ static bool SafeMode()
     return safe == 1;
 }
 
+// gthruster-options.txt, read once: the switches are fixed for the process (the launcher
+// writes them before the game starts). Asking for a switch is a lookup in memory: some
+// callers run on every Lua call (a disk read there cost ~15 ms per frame).
+static const std::unordered_map<std::string, char>* OptionsRead()
+{
+    static std::atomic<const std::unordered_map<std::string, char>*> cached{ nullptr };
+    if (auto* m = cached.load(std::memory_order_acquire)) return m;
+    if (!g_dir[0]) return nullptr;            // the module folder is not known yet: read later
+    auto* m = new std::unordered_map<std::string, char>();
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sgthruster-options.txt", g_dir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"r") == 0 && f)
+    {
+        char line[256];
+        while (fgets(line, sizeof line, f))
+        {
+            if (line[0] == '#') continue;
+            char* eq = strchr(line, '=');
+            if (!eq || eq == line) continue;
+            (*m)[std::string(line, eq)] = eq[1];      // a later line wins, as before
+        }
+        fclose(f);
+    }
+    const std::unordered_map<std::string, char>* expect = nullptr;
+    if (!cached.compare_exchange_strong(expect, m)) { delete m; return expect; }
+    return m;
+}
+
 static bool OptionIs(const char* key, char v)
 {
     if (SafeMode()) return false;
-    wchar_t path[MAX_PATH];
-    swprintf_s(path, L"%sgthruster-options.txt", g_dir);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path, L"r") != 0 || !f) return false;
-    char line[256];
-    char found = 0;
-    size_t n = strlen(key);
-    while (fgets(line, sizeof line, f))
-        if (!strncmp(line, key, n) && line[n] == '=') found = line[n + 1];
-    fclose(f);
-    return found == v;
+    auto* m = OptionsRead();
+    if (!m) return false;
+    auto it = m->find(key);
+    return it != m->end() && it->second == v;
 }
 
-static bool OptionOn(const char* key)
+static bool OptionOn(const char* key) { return OptionIs(key, '1'); }
+
+// For the tests: the average cost of asking for a switch (ns), and its value
+extern "C" __declspec(dllexport) double GtOptionLookupNs(const char* key, int* on)
 {
-    if (SafeMode()) return false;
-    wchar_t path[MAX_PATH];
-    swprintf_s(path, L"%sgthruster-options.txt", g_dir);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path, L"r") != 0 || !f) return false;
-    char line[256];
-    bool on = false;
-    size_t n = strlen(key);
-    while (fgets(line, sizeof line, f))
-        if (!strncmp(line, key, n) && line[n] == '=') on = line[n + 1] == '1';
-    fclose(f);
-    return on;
+    LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq);
+    int n = 0;
+    QueryPerformanceCounter(&q0);
+    for (int i = 0; i < 100000; i++) n += OptionOn(key) ? 1 : 0;
+    QueryPerformanceCounter(&q1);
+    if (on) *on = n ? 1 : 0;
+    return double(q1.QuadPart - q0.QuadPart) * 1e9 / double(fq.QuadPart) / 100000.0;
 }
 
 // ---- Large-block allocator (bigalloc.h, docs/allocator.md) --------------------------------
