@@ -351,33 +351,53 @@ static HwConfig* g_hw = nullptr;
 IShaderUtil* Util();
 
 // mat_hdr_level, the engine's ConVar (the reference's GetHDRType reads it). Found once through
-// vstdlib's ICvar; GMod's ConVar keeps the reference's x64 layout (name +0x18, parent +0x38, int
-// value +0x58: qms.h). 2, the ConVar's default, when it cannot be read (offline tests).
+// vstdlib's ICvar, which GMod registers as VEngineCvar004 (the 2013 SDK's version; checked in
+// the shipped vstdlib: slots 12 and 13 are FindVar, through FindCommandBase at 10 and 11).
+// GMod's ConVar keeps the reference's x64 layout (name +0x18, parent +0x38, int value +0x58:
+// qms.h). 2, the ConVar's default, when it cannot be read (offline tests).
+// The shader DLL asks for the HDR type several times per draw (on the render thread), so the
+// lookup must never repeat per call: it is resolved once, and while vstdlib is not loaded it is
+// retried at most once a second.
 static int HdrLevel()
 {
-    static void* var = nullptr;
-    static bool looked = false;
-    if (!looked)
+    static std::atomic<void*> found{ nullptr };
+    static std::atomic<int> state{ 0 };            // 0 not tried, 1 resolved (found or not), 2 resolving
+    static std::atomic<ULONGLONG> retryAt{ 0 };
+    void* var = found.load(std::memory_order_acquire);
+    if (!var && state.load(std::memory_order_acquire) != 1)
     {
-        HMODULE v = GetModuleHandleW(L"vstdlib.dll");
-        auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
-        void* cvar = create ? create("VEngineCvar007", nullptr) : nullptr;
-        if (!cvar) return 2;           // not loaded yet: looked up again on the next call
-        looked = true;
-        // ICvar: IAppSystem's 5, then AllocateDLLIdentifier, Register/UnregisterConCommand,
-        // UnregisterConCommands, GetCommandLineValue, FindCommandBase x2, then FindVar and its
-        // const twin at 12 and 13 (same lookup either way); kept only if the result is named so
-        using Find = void* (__fastcall*)(void*, const char*);
-        void** vt = *static_cast<void***>(cvar);
-        for (int slot : { 12, 13 })
+        int expect = 0;
+        ULONGLONG now = GetTickCount64();
+        if (now >= retryAt.load(std::memory_order_relaxed) && state.compare_exchange_strong(expect, 2))
         {
-            __try
+            HMODULE v = GetModuleHandleW(L"vstdlib.dll");
+            auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
+            void* cvar = nullptr;
+            for (const char* name : { "VEngineCvar004", "VEngineCvar007" })
+                if (create && (cvar = create(name, nullptr)) != nullptr) break;
+            if (!cvar)
             {
-                void* p = reinterpret_cast<Find>(vt[slot])(cvar, "mat_hdr_level");
-                const char* name = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
-                if (name && !strcmp(name, "mat_hdr_level")) { var = p; break; }
+                // not loaded yet (or no ICvar at all): try again in a second
+                retryAt.store(now + 1000, std::memory_order_relaxed);
+                state.store(v && create ? 1 : 0, std::memory_order_release);
+                return 2;
             }
-            __except (EXCEPTION_EXECUTE_HANDLER) {}
+            using Find = void* (__fastcall*)(void*, const char*);
+            void** vt = *static_cast<void***>(cvar);
+            for (int slot : { 12, 13 })
+            {
+                __try
+                {
+                    void* p = reinterpret_cast<Find>(vt[slot])(cvar, "mat_hdr_level");
+                    const char* nm = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
+                    if (nm && !strcmp(nm, "mat_hdr_level")) { var = p; break; }
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {}
+            }
+            // the ConVar is registered by a DLL that may load after the first call: look again
+            // later while it is missing, else never again
+            if (var) { found.store(var, std::memory_order_release); state.store(1, std::memory_order_release); }
+            else { retryAt.store(now + 1000, std::memory_order_relaxed); state.store(0, std::memory_order_release); }
         }
     }
     if (!var) return 2;

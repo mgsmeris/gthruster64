@@ -385,6 +385,19 @@ int main(int argc, char** argv)
         char d[80]; snprintf(d, sizeof d, "dx level %d, max %d", hw->GetDXSupportLevel(), hw->GetMaxDXSupportLevel());
         Check(hw->GetDXSupportLevel() >= 90 && hw->SupportsShaderModel_3_0(), "hardware config after SetAdapter", d);
         {
+            // the shader DLL asks for the HDR type several times per draw on the render thread: it
+            // must cost a load, not a module or ConVar lookup (it cost ~12 ms per frame in game)
+            LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq);
+            int sum = 0;
+            hw->GetHDRType();
+            QueryPerformanceCounter(&q0);
+            for (int i = 0; i < 200000; i++) sum += int(hw->GetHDRType());
+            QueryPerformanceCounter(&q1);
+            double ns = double(q1.QuadPart - q0.QuadPart) * 1e9 / double(fq.QuadPart) / 200000.0;
+            char dh[80]; snprintf(dh, sizeof dh, "%.1f ns per call (%d)", ns, sum & 1);
+            Check(ns < 50.0, "HDR type query is cheap (no lookup per call)", dh);
+        }
+        {
             // a snapshot queues its shaders' combos; they are made without a draw
             auto* sm = Sa12Shaders();
             auto* sh = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
