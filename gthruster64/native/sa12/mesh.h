@@ -270,7 +270,7 @@ public:
             desc.m_nFirstVertex = 0; desc.m_nOffset = 0;
             return false;
         }
-        if (dynamic && vertexCount + n > MaxVertices()) { vertexCount = 0; batchV = 0; }   // full: start over (drawn data is already uploaded)
+        if (dynamic && vertexCount + n > MaxVertices()) { vertexCount = 0; batchV = 0; indexCount = 0; batchI = 0; }   // full: start over; indices already appended pointed at the old vertices
         int first = dynamic ? vertexCount : (append ? vertexCount : 0);
         size_t need = size_t(first + n) * stride;
         if (vtx.size() < need) vtx.resize(need);

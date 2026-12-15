@@ -25,6 +25,9 @@ struct Targets
 {
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{}, dsv{};
     DXGI_FORMAT rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM, dsvFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    // the same colour target through an sRGB view (D3DRS_SRGBWRITEENABLE); ptr 0 when none
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvSrgb{};
+    DXGI_FORMAT rtvSrgbFormat = DXGI_FORMAT_UNKNOWN;
     // targets 1-3 (SetRenderTargetEx), drawn to when they follow target 0 without a gap
     D3D12_CPU_DESCRIPTOR_HANDLE extra[3]{};
     DXGI_FORMAT extraFormat[3] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
@@ -389,7 +392,8 @@ public:
         D3D12_PRIMITIVE_TOPOLOGY_TYPE tt = topo == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
             : (topo == D3D_PRIMITIVE_TOPOLOGY_LINELIST || topo == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
             : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        DXGI_FORMAT rtf[4] = { st.rt ? st.rt->rtvFormat : DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
+        bool srgbTarget = s.srgbWrite && st.rt && st.rt->rtvSrgb.ptr;
+        DXGI_FORMAT rtf[4] = { st.rt ? (srgbTarget ? st.rt->rtvSrgbFormat : st.rt->rtvFormat) : DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
         int nrt = rtf[0] != DXGI_FORMAT_UNKNOWN ? 1 : 0;
         if (nrt && st.rt) for (int k = 0; k < st.rt->extraCount; k++) rtf[nrt++] = st.rt->extraFormat[k];
         DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -412,10 +416,12 @@ public:
             memset(&lastVp, 0, sizeof lastVp); memset(&lastSc, 0, sizeof lastSc);
             memset(lastVb, 0, sizeof lastVb); memset(&lastIb, 0, sizeof lastIb); memset(boundCb, 0, sizeof boundCb);
         }
-        if (st.rt && st.rt->key != targetKey)
+        // sRGB writes: the material's shadow state picks the sRGB view of the colour target
+        bool srgb = s.srgbWrite && st.rt && st.rt->rtvSrgb.ptr;
+        if (st.rt && (st.rt->key ^ (srgb ? 1ull << 63 : 0)) != targetKey)
         {
-            targetKey = st.rt->key;
-            D3D12_CPU_DESCRIPTOR_HANDLE h[4] = { st.rt->rtv, st.rt->extra[0], st.rt->extra[1], st.rt->extra[2] };
+            targetKey = st.rt->key ^ (srgb ? 1ull << 63 : 0);
+            D3D12_CPU_DESCRIPTOR_HANDLE h[4] = { srgb ? st.rt->rtvSrgb : st.rt->rtv, st.rt->extra[0], st.rt->extra[1], st.rt->extra[2] };
             UINT n = st.rt->rtv.ptr ? 1u + UINT(st.rt->extraCount) : 0u;
             l->OMSetRenderTargets(n, n ? h : nullptr, FALSE, st.rt->dsv.ptr ? &st.rt->dsv : nullptr);
         }
@@ -652,8 +658,9 @@ private:
         if (s.polyOffset == 1) { r.SlopeScaledDepthBias = -2.0f; r.DepthBias = -64; }
         else if (s.polyOffset == 2) { r.SlopeScaledDepthBias = 16.0f; r.DepthBias = 1342; }
         auto& ds = d.DepthStencilState;
-        ds.DepthEnable = s.zTest || s.zWrite ? TRUE : FALSE;
-        ds.DepthWriteMask = s.zWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        // D3DRS_ZENABLE off also stops depth writes (D3D9), as DepthEnable off does here
+        ds.DepthEnable = s.zTest ? TRUE : FALSE;
+        ds.DepthWriteMask = s.zTest && s.zWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         ds.DepthFunc = s.zTest ? Cmp(s.zFunc) : D3D12_COMPARISON_FUNC_ALWAYS;
         ds.StencilEnable = s.stencil ? TRUE : FALSE;
         ds.StencilReadMask = UINT8(s.stencilMask); ds.StencilWriteMask = UINT8(s.stencilWriteMask);

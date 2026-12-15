@@ -74,6 +74,7 @@ public:
         auto it = ids.find(key);
         if (it != ids.end()) return it->second;
         if (list.size() >= 0x7FFF) return -1;
+        if (list.capacity() < 0x7FFF) list.reserve(0x7FFF);   // never moves: Get reads without the lock (render thread)
         int id = int(list.size());
         list.push_back(s);
         ids.emplace(std::move(key), id);
@@ -124,7 +125,7 @@ public:
         s.srcA = SHADER_BLEND_ONE; s.dstA = SHADER_BLEND_ZERO; s.opA = SHADER_BLEND_OP_ADD;
         AlphaFunc(SHADER_ALPHAFUNC_GEQUAL, 0.7f);
         s.fill = SHADER_POLYMODE_FILL; s.cull = 1;
-        s.drawFlags = SHADER_DRAW_POSITION;
+        s.drawFlags = SHADER_DRAW_POSITION; s.ffUsed = 1;     // the reference's SetDefaultState calls DrawFlags(SHADER_DRAW_POSITION)
         s.vs = s.ps = -1;
         s.fog = SHADER_FOGMODE_DISABLED;
         s.diffuseSource = SHADER_MATERIALSOURCE_MATERIAL;

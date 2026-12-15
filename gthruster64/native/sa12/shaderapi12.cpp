@@ -69,6 +69,12 @@ static void Say(const char* fmt, ...)
 }
 
 static std::atomic<uint8_t> g_stubSeen[StubCount];
+
+// LOCK_SHADERAPI: with the queued material system (mat_queue_mode 2) draws come from the render
+// thread while texture uploads and snapshots can come from the main thread; every entry point
+// that records into the command list holds this (recursive: the API calls itself).
+static std::recursive_mutex g_apiLock;
+struct ApiLock { ApiLock() { g_apiLock.lock(); } ~ApiLock() { g_apiLock.unlock(); } ApiLock(const ApiLock&) = delete; };
 static std::atomic<uint64_t> g_stubCalls{ 0 };
 void Unimplemented(int id, const char* name)
 {
@@ -826,11 +832,21 @@ public:
 
     void DrawMesh(const DrawCall& d)
     {
+        ApiLock lock;
         if (!material || !device->render.dev) return;
         if (IShaderUtil* u = Util())
             if (reinterpret_cast<const uint8_t*>(&u->GetConfig())[0x4B]) return;   // m_bSuppressRendering
         Mesh* vm = d.mesh->vertexOverride ? d.mesh->vertexOverride : d.mesh;
         cur = d;
+        if (!resetDone) ResetRenderState(true);      // the reference runs it at device init
+        // the transforms, fog and camera before the material's own constants (the reference's
+        // DrawMesh commits state first); RenderPass commits only what the material changed since
+        xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
+        {
+            float fog[4];
+            FogParams(fog);
+            xf.Commit(consts, fog, fogZ);
+        }
         // IMaterialInternal::DrawMesh(VertexCompressionType_t): GMod slot 72 (reference 71)
         using Fn = void(__fastcall*)(IMaterial*, VertexCompressionType_t);
         (*reinterpret_cast<Fn* const*>(material))[72](material, CompressionType(vm->format));
@@ -856,6 +872,7 @@ public:
         eff = s_snapshots.Get(pass);
         ApplyDynamicState(eff);
         st.snap = &eff;
+        CommitFogColor(eff);
         if (memcmp(&eff, &hashedSnap, sizeof eff))
         {
             // the pipeline key: the state without the refs, which are dynamic (OMSetStencilRef, b2)
@@ -884,6 +901,36 @@ public:
         st.fixed[8] = fogStart; st.fixed[9] = fogEnd; st.fixed[10] = fogEnd != fogStart ? 1.0f / (fogEnd - fogStart) : 1.0f; st.fixed[11] = fogMax;
         st.fixed[12] = fogColor[0] / 255.0f; st.fixed[13] = fogColor[1] / 255.0f; st.fixed[14] = fogColor[2] / 255.0f; st.fixed[15] = 1;
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
+    }
+
+    // LINEAR_FOG_COLOR (pixel c29), as ApplyFogMode and UpdatePixelFogColorConstant compute it:
+    // the snapshot's fog colour (black, grey, white or the scene's), linear when sRGB writes are
+    // on, scaled by the tone mapping scale; w = 1 / the dest-alpha depth range (192 for LDR/integer HDR)
+    void CommitFogColor(const Snapshot& e)
+    {
+        float c[4] = { 0, 0, 0, 1.0f / 192.0f };
+        if (e.fog != SHADER_FOGMODE_DISABLED && sceneFog != MATERIAL_FOG_NONE)
+        {
+            unsigned char rgb[3] = {};
+            bool correct = true;
+            switch (e.fog)
+            {
+            case SHADER_FOGMODE_BLACK: correct = false; break;
+            case SHADER_FOGMODE_OO_OVERBRIGHT: case SHADER_FOGMODE_GREY: rgb[0] = rgb[1] = rgb[2] = 128; break;
+            case SHADER_FOGMODE_WHITE: rgb[0] = rgb[1] = rgb[2] = 255; correct = false; break;
+            case SHADER_FOGMODE_FOGCOLOR: memcpy(rgb, fogColor, 3); break;
+            default: break;
+            }
+            correct = correct && !e.fogGammaOff;
+            for (int i = 0; i < 3; i++)
+            {
+                float v = rgb[i] / 255.0f;
+                if (sceneFog == MATERIAL_FOG_LINEAR_BELOW_FOG_Z || e.srgbWrite) v = GammaToLinear_HardwareSpecific(v);
+                if (correct && hwHdr() == HDR_TYPE_INTEGER) v *= toneScale[0];
+                c[i] = v;
+            }
+        }
+        if (memcmp(consts.ps[29], c, 16)) consts.SetPs(29, c, 1);
     }
 
     // ---- fixed-function constants (ff.h): transforms, texture transforms, texture factor
@@ -918,7 +965,7 @@ public:
 
     void ApplyDynamicState(Snapshot& e) const
     {
-        if (ovDepth) { e.zTest = ovDepthOn; e.zWrite = ovDepthOn && e.zWrite; }
+        if (ovDepth) { e.zTest = 1; e.zWrite = ovDepthOn; }      // as the reference: test on, writes as given
         if (depthEquals) { e.zFunc = SHADER_DEPTHFUNC_EQUAL; e.zWrite = 0; }
         if (ovAlpha) e.alphaWrite = ovAlphaOn;
         if (alphaToCoverage && e.alphaTest) e.alphaToCoverage = 1;
@@ -976,7 +1023,7 @@ public:
     // The sampler of a bound texture with the overrides applied.
     D3D12_SAMPLER_DESC StageSampler(int i, const Texture* t) const
     {
-        D3D12_SAMPLER_DESC d = T().Sampler(t, t->depthTarget, anisotropy);
+        D3D12_SAMPLER_DESC d = T().Sampler(t, t->ShadowCompare(), anisotropy);
         if (t->depthTarget) return d;
         if (i < 16 && stageBorder[i])
         {
@@ -1338,7 +1385,21 @@ public:
     void FlushHardware() override {}
     void ForceHardwareSync() override {}
     void EndFrame() override {}
-    void ResetRenderState(bool) override {}
+    // CShaderAPIDx8::ResetRenderState / InitVertexAndPixelShaders: every shader constant to
+    // zero, then the standard ones (c0 = (0, 1, 2, 0.5) builds w in every vertex shader, c1 the
+    // gamma and overbright terms), and all transforms committed again
+    bool resetDone = false;
+    void ResetRenderState(bool) override
+    {
+        Constants fresh;
+        memcpy(consts.vs, fresh.vs, sizeof consts.vs); memcpy(consts.ps, fresh.ps, sizeof consts.ps);
+        memcpy(consts.vsInt, fresh.vsInt, sizeof consts.vsInt); memcpy(consts.psInt, fresh.psInt, sizeof consts.psInt);
+        consts.vsBool = consts.psBool = 0; consts.vsDirty = consts.psDirty = true;
+        SetStandardVertexShaderConstants(OVERBRIGHT);
+        for (auto& c : xf.changed) c = true;
+        Tf(255, 255, 255, 255);
+        resetDone = true;
+    }
     void DestroyVertexBuffers(bool) override {}
     void EvictManagedResources() override {}
     void SyncToken(const char*) override {}
@@ -1355,9 +1416,9 @@ public:
     void EndPIXEvent() override {}
     void SetPIXMarker(unsigned long, const char*) override {}
     void SetDisallowAccess(bool) override {}
-    void EnableShaderShaderMutex(bool) override {}
-    void ShaderLock() override {}
-    void ShaderUnlock() override {}
+    void EnableShaderShaderMutex(bool) override {}       // the lock is always on (it costs one uncontended lock per call)
+    void ShaderLock() override { g_apiLock.lock(); }
+    void ShaderUnlock() override { g_apiLock.unlock(); }
     void InvalidateDelayedShaderConstants() override {}
     void AcquireThreadOwnership() override {}
     void ReleaseThreadOwnership() override {}
@@ -1455,20 +1516,24 @@ public:
 
     ShaderAPITextureHandle_t CreateTexture(int w, int h, int d, ImageFormat f, int mips, int, int flags, const char* name, const char*) override
     {
+        ApiLock lock;
         ShaderAPITextureHandle_t t = device->tex.dev ? T().Create(w, h, d, f, mips, flags, name) : 0;
         if (!t) Say("shaderapi12: texture %s (%dx%dx%d, format %d) not made", name ? name : "?", w, h, d, int(f));
         return t;
     }
     void CreateTextures(ShaderAPITextureHandle_t* out, int n, int w, int h, int d, ImageFormat f, int mips, int copies, int flags, const char* name, const char* group) override
     {
+        ApiLock lock;
         for (int i = 0; i < n; i++) out[i] = CreateTexture(w, h, d, f, mips, copies, flags, name, group);
     }
     ShaderAPITextureHandle_t CreateDepthTexture(ImageFormat f, int w, int h, const char* name, bool sampled) override
     {
+        ApiLock lock;
         return device->tex.dev ? T().CreateDepth(f, w, h, name, sampled) : 0;
     }
     void DeleteTexture(ShaderAPITextureHandle_t h) override
     {
+        ApiLock lock;
         for (auto& b : bound) if (b == h) { b = 0; texVersion++; }
         if (rtColor == h) rtColor = SHADER_RENDERTARGET_BACKBUFFER;
         for (auto& e : rtExtra) if (e == h) e = 0;
@@ -1477,7 +1542,7 @@ public:
         T().Delete(h);
     }
     bool IsTexture(ShaderAPITextureHandle_t h) override { return T().Get(h) != nullptr; }
-    bool IsTextureResident(ShaderAPITextureHandle_t h) override { return T().Get(h) != nullptr; }
+    bool IsTextureResident(ShaderAPITextureHandle_t) override { return true; }      // as the reference
     void ModifyTexture(ShaderAPITextureHandle_t h) override { modify = h; }
     void TexSetPriority(int) override {}
     ImageFormat GetNearestSupportedFormat(ImageFormat f, bool) const override { return NearestFormat(f, false); }
@@ -1507,6 +1572,7 @@ public:
     }
     void TexImage2D(int level, int face, ImageFormat, int z, int w, int h, ImageFormat srcFormat, bool, void* data) override
     {
+        ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || !t->res || !data || level >= t->mips) return;
         std::vector<uint8_t> tmp;
@@ -1515,6 +1581,7 @@ public:
     }
     void TexSubImage2D(int level, int face, int x, int y, int z, int w, int h, ImageFormat srcFormat, int srcStride, bool, void* data) override
     {
+        ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || !t->res || !data || level >= t->mips) return;
         std::vector<uint8_t> tmp;
@@ -1523,6 +1590,7 @@ public:
     }
     void TexImageFromVTF(IVTFTexture* vtf, int frameIndex) override
     {
+        ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || !t->res || !vtf) return;
         ImageFormat src = vtf->Format();
@@ -1530,14 +1598,19 @@ public:
         if (faces != t->faces) faces = (std::min)(faces, t->faces);
         // GMod's IVTFTexture has no GetMipmapRange (its slot runs NormalizeTopMipLevel, which
         // rewrites the image): every mip goes up, as GMod's own loader does (gmod-vtf.md)
-        int finest = 0, coarsest = (std::min)(vtf->MipCount(), t->mips) - 1;
+        // a VTF larger than the texture (low-res first, picmip) starts at the mip of the texture's size
+        int skip = 0, w0 = 0, h0 = 0, d0 = 0;
+        vtf->ComputeMipLevelDimensions(0, &w0, &h0, &d0);
+        while (skip + 1 < vtf->MipCount() && ((w0 >> skip) > t->width || (h0 >> skip) > t->height)) skip++;
+        if ((std::max)(w0 >> skip, 1) != t->width && t->dx.block == 1) { Say("shaderapi12: VTF %dx%d does not fit texture %s %dx%d", w0, h0, t->name.c_str(), t->width, t->height); return; }
+        int finest = 0, coarsest = (std::min)(vtf->MipCount() - skip, t->mips) - 1;
         std::vector<uint8_t> tmp;
         for (int face = 0; face < faces; face++)
             for (int mip = finest; mip <= coarsest; mip++)
             {
                 int w = 0, h = 0, d = 0;
-                vtf->ComputeMipLevelDimensions(mip, &w, &h, &d);
-                const uint8_t* data = vtf->ImageData(frameIndex, face, mip);
+                vtf->ComputeMipLevelDimensions(mip + skip, &w, &h, &d);
+                const uint8_t* data = vtf->ImageData(frameIndex, face, mip + skip);
                 if (!data) continue;
                 IShaderUtil* u = Util();
                 DxFormat sf = FormatOf(src);
@@ -1551,6 +1624,7 @@ public:
     }
     bool TexLock(int level, int face, int x, int y, int w, int h, CPixelWriter& writer) override
     {
+        ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || !t->res || level >= t->mips || t->dx.block > 1 || w <= 0 || h <= 0) return false;
         t->lockData.assign(RowBytes(t->dx, w) * size_t(h), 0);
@@ -1560,6 +1634,7 @@ public:
     }
     void TexUnlock() override
     {
+        ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || t->lockLevel < 0) return;
         T().Upload(*t, t->lockLevel, t->lockFace, t->lockX, t->lockY, 0, t->lockW, t->lockH, t->lockData.data(), RowBytes(t->dx, t->lockW));
@@ -1604,7 +1679,7 @@ public:
             texSet.srv[i] = T().srvs.GpuAt(t->srv + (srgb ? 1 : 0));
             texSet.type[i] = uint8_t(t->volume ? 4 : t->cube ? 3 : 2);
             texSet.smp[i] = device->render.Sampler(StageSampler(i, t));
-            if (t->depthTarget && i < 16) texSet.depthMask |= 1u << i;
+            if (t->ShadowCompare() && i < 16) texSet.depthMask |= 1u << i;
         }
     }
 
@@ -1616,9 +1691,44 @@ public:
         // output (oC1-oC3); their depth argument is unused, as in the reference
         if (id >= 1 && id <= 3) { rtExtra[id - 1] = c > 0 ? c : 0; texVersion++; return; }
         if (id != 0) return;
+        // a colour target that is neither the back buffer nor a texture: the reference finds no
+        // surface for it and changes nothing (SHADER_RENDERTARGET_NONE, handle 0)
+        if (c != SHADER_RENDERTARGET_BACKBUFFER && !T().Get(c)) return;
         rtColor = c; rtDepth = d;
         texVersion++;          // a texture that was the target may be read now
     }
+    // sRGB render target views of the swap chain's buffers (a flip-model buffer is UNORM; an
+    // _SRGB view of it is allowed). Kept per buffer, made again after a resize or a new device.
+    ComPtr<ID3D12DescriptorHeap> backSrgbHeap;
+    struct BackSrgb { ID3D12Resource* res = nullptr; UINT w = 0, h = 0; ID3D12Device* dev = nullptr; };
+    BackSrgb backSrgb[8];
+    D3D12_CPU_DESCRIPTOR_HANDLE BackBufferSrgbRtv(Frame& f)
+    {
+        ID3D12Resource* bb = f.Back();
+        if (!bb || !f.dev) return {};
+        ID3D12Device* dev = f.dev.Get();
+        UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        if (!backSrgbHeap || backSrgb[0].dev != dev)
+        {
+            backSrgbHeap.Reset();
+            for (auto& b : backSrgb) b = {};
+            D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+            if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&backSrgbHeap)))) return {};
+            backSrgb[0].dev = dev;
+        }
+        int slot = -1;
+        for (int i = 0; i < 8 && slot < 0; i++) if (backSrgb[i].res == bb && backSrgb[i].w == f.width && backSrgb[i].h == f.height) slot = i;
+        D3D12_CPU_DESCRIPTOR_HANDLE h = backSrgbHeap->GetCPUDescriptorHandleForHeapStart();
+        if (slot >= 0) { h.ptr += SIZE_T(slot) * inc; return h; }
+        static int next = 0;
+        slot = next++ & 7;
+        backSrgb[slot].res = bb; backSrgb[slot].w = f.width; backSrgb[slot].h = f.height; backSrgb[slot].dev = dev;
+        h.ptr += SIZE_T(slot) * inc;
+        D3D12_RENDER_TARGET_VIEW_DESC v{}; v.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev->CreateRenderTargetView(bb, &v, h);
+        return h;
+    }
+
     void UpdateTargets()
     {
         Frame& f = device->frame;
@@ -1628,15 +1738,19 @@ public:
         {
             T().To(l, *ct, D3D12_RESOURCE_STATE_RENDER_TARGET);
             targets.rtv = T().rtvs.At(ct->rtv); targets.rtvFormat = ct->dx.rtv; targets.width = UINT(ct->width); targets.height = UINT(ct->height);
+            targets.rtvSrgb = T().rtvs.At(ct->rtv + 1);
+            targets.rtvSrgbFormat = ct->dx.srgb != DXGI_FORMAT_UNKNOWN ? ct->dx.srgb : ct->dx.rtv;
         }
         else if (ct)
         {
             targets.rtv = {}; targets.rtvFormat = DXGI_FORMAT_UNKNOWN; targets.width = UINT(ct->width); targets.height = UINT(ct->height);
+            targets.rtvSrgb = {}; targets.rtvSrgbFormat = DXGI_FORMAT_UNKNOWN;
         }
         else
         {
             f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
             targets.rtv = f.Rtv(); targets.rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM; targets.width = f.width; targets.height = f.height;
+            targets.rtvSrgb = BackBufferSrgbRtv(f); targets.rtvSrgbFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         }
         targets.extraCount = 0;
         for (int k = 0; k < 3 && targets.rtv.ptr && targets.extraCount == k; k++)
@@ -1666,7 +1780,7 @@ public:
             if (t && t->dsv != ~0u) { T().To(l, *t, D3D12_RESOURCE_STATE_DEPTH_WRITE); targets.dsv = T().dsvs.At(t->dsv); targets.dsvFormat = t->dx.dsv; }
             else { targets.dsv = {}; targets.dsvFormat = DXGI_FORMAT_UNKNOWN; }
         }
-        targets.key = (targets.rtv.ptr * 31 + targets.dsv.ptr) ^ (uint64_t(targets.rtvFormat) << 56);
+        targets.key = ((targets.rtv.ptr * 31 + targets.dsv.ptr) ^ (uint64_t(targets.rtvFormat) << 56) ^ targets.rtvSrgb.ptr) & ~(1ull << 63);
         for (int k = 0; k < targets.extraCount; k++) targets.key = targets.key * 0x9E3779B97F4A7C15ull ^ targets.extra[k].ptr;
     }
     // Pixels of the current render target, read back after the GPU has drawn them.
@@ -1675,10 +1789,15 @@ public:
         Rect_t r{ x, y, w, h };
         ReadPixels(&r, nullptr, data, f, 0);
     }
-    void ReadPixels(Rect_t* src, Rect_t*, unsigned char* data, ImageFormat dstFormat, int dstStride) override
+    void ReadPixels(Rect_t* srcRect, Rect_t*, unsigned char* data, ImageFormat dstFormat, int dstStride) override
     {
-        if (!device->frame.dev || !src || !data || src->width <= 0 || src->height <= 0) return;
+        ApiLock lock;
+        if (!device->frame.dev || !data) return;
         UpdateTargets();
+        // no source rectangle: the whole target, as the reference reads the whole window
+        Rect_t whole{ 0, 0, int(targets.width), int(targets.height) };
+        Rect_t* src = srcRect ? srcRect : &whole;
+        if (src->width <= 0 || src->height <= 0) return;
         Frame& f = device->frame;
         Texture* ct = rtColor > 0 ? T().Get(rtColor) : nullptr;
         ID3D12Resource* from = ct ? ct->res.Get() : f.Back();
@@ -1727,12 +1846,15 @@ public:
     void CopyRenderTargetToTexture(ShaderAPITextureHandle_t h) override { CopyRenderTargetToTextureEx(h, 0, nullptr, nullptr); }
     void CopyRenderTargetToTextureEx(ShaderAPITextureHandle_t h, int id, Rect_t* src, Rect_t* dst) override
     {
+        ApiLock lock;
         Texture* t = T().Get(h);
-        if (!t || !t->res || id != 0 || !device->frame.dev) return;
+        if (!t || !t->res || id < 0 || id > 3 || !device->frame.dev) return;
         UpdateTargets();
         Frame& f = device->frame;
         auto* l = f.List();
-        Texture* ct = rtColor > 0 ? T().Get(rtColor) : nullptr;
+        // from target id: 0 the colour target, 1-3 the extra targets (GetRenderTarget(id))
+        Texture* ct = id == 0 ? (rtColor > 0 ? T().Get(rtColor) : nullptr) : T().Get(rtExtra[id - 1]);
+        if (id != 0 && !ct) return;
         ID3D12Resource* from = ct ? ct->res.Get() : f.Back();
         DXGI_FORMAT fromFormat = ct ? ct->dx.srv : DXGI_FORMAT_B8G8R8A8_UNORM;
         UINT fw = targets.width, fh = targets.height;
@@ -1747,6 +1869,7 @@ public:
     }
     void CopyTextureToRenderTargetEx(int id, ShaderAPITextureHandle_t h, Rect_t* src, Rect_t* dst) override
     {
+        ApiLock lock;
         Texture* t = T().Get(h);
         if (!t || !t->res || id != 0 || !device->frame.dev || t->srv == ~0u) return;
         UpdateTargets();
@@ -1879,6 +2002,7 @@ public:
     }
     void ClearBuffers(bool color, bool depth, bool stencil, int, int) override
     {
+        ApiLock lock;
         if (!device->frame.dev) return;
         UpdateTargets();
         auto* l = device->frame.List();
@@ -1903,6 +2027,8 @@ public:
     {
         Snapshot t = shadow->s;
         ff::Compute(t);         // fixed-function materials: the stage setup the reference computes
+        // ComputeAggregateShadowState: alpha to coverage only with alpha test on and blending off
+        if (t.alphaToCoverage && (t.blend || !t.alphaTest)) t.alphaToCoverage = 0;
         int id = s_snapshots.Take(t);
         if (id < 0) Say("shaderapi12: snapshot table full");
         return StateSnapshot_t(id < 0 ? 0 : id);

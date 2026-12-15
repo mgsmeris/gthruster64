@@ -327,7 +327,8 @@ int main(int argc, char** argv)
             FakeMaterial fm{ vt };
             IMaterial* mat = reinterpret_cast<IMaterial*>(&fm);
             api->Bind(mat);
-            api->SetStandardVertexShaderConstants(1.0f);     // c0 = (0, 1, 2, 0.5): the shaders build w from it
+            // no SetStandardVertexShaderConstants here: the API sets c0 = (0, 1, 2, 0.5) itself, as the
+            // reference's ResetRenderState does (the game never calls it; the shaders build w from c0)
             auto fill = [](MeshDesc_t& d, int n, float z)
             {
                 for (int i = 0; i < n; i++)
@@ -688,6 +689,25 @@ int main(int argc, char** argv)
                     api->Color4ub(0, 0, 255, 255);
                     tri(4);
                     int blue = count(0, 0, 255);
+                    // sRGB writes: the same constant colour (128) through the sRGB view comes out about 188
+                    shadow->SetDefaultState();
+                    shadow->DrawFlags(SHADER_DRAW_POSITION | SHADER_DRAW_COLOR);
+                    shadow->EnableConstantColor(true);
+                    shadow->EnableSRGBWrite(true);
+                    g_testSnap = api->TakeSnapshot();
+                    setup();
+                    api->Color4ub(128, 128, 128, 255);
+                    tri(4);
+                    int srgbOn = count(188, 188, 188);
+                    shadow->EnableSRGBWrite(false);
+                    g_testSnap = api->TakeSnapshot();
+                    setup();
+                    tri(4);
+                    int srgbOff = count(128, 128, 128);
+                    {
+                        char ds[96]; snprintf(ds, sizeof ds, "%d pixels at 188 with sRGB writes, %d at 128 without", srgbOn, srgbOff);
+                        Check(srgbOn >= 9900 && srgbOn <= 10100 && srgbOff >= 9900 && srgbOff <= 10100, "sRGB writes go through the sRGB view (D3DRS_SRGBWRITEENABLE)", ds);
+                    }
                     api->Color4ub(255, 255, 255, 255);
                     dev->Present();
                     api->DeleteTexture(green);

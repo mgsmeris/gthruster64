@@ -95,8 +95,10 @@ inline ImageFormat NearestFormat(ImageFormat f, bool renderTarget)
 
 struct SamplerState
 {
-    uint8_t minFilter = SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR, magFilter = SHADER_TEXFILTERMODE_LINEAR;
-    uint8_t wrap[3] = { SHADER_TEXWRAPMODE_REPEAT, SHADER_TEXWRAPMODE_REPEAT, SHADER_TEXWRAPMODE_REPEAT };
+    // the reference's defaults (shaderapidx8.cpp, CreateD3DTexture): clamp, linear; a mip filter
+    // only for textures with mips that are not render targets (set in Textures::Create)
+    uint8_t minFilter = SHADER_TEXFILTERMODE_LINEAR, magFilter = SHADER_TEXFILTERMODE_LINEAR;
+    uint8_t wrap[3] = { SHADER_TEXWRAPMODE_CLAMP, SHADER_TEXWRAPMODE_CLAMP, SHADER_TEXWRAPMODE_CLAMP };
     uint8_t border = 0;     // GMod's SetSamplerBorderAddressing colour choice
 };
 
@@ -108,7 +110,7 @@ struct Texture
     int width = 0, height = 0, depth = 1, mips = 1, faces = 1, flags = 0;
     bool cube = false, volume = false, renderTarget = false, depthTarget = false, nullTarget = false;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    UINT srv = ~0u, rtv = ~0u, dsv = ~0u;     // CPU descriptors (srv: linear, srv + 1: sRGB)
+    UINT srv = ~0u, rtv = ~0u, dsv = ~0u;     // descriptors (srv and rtv: linear, + 1: sRGB)
     SamplerState sampler;
     uint32_t version = 0;                    // bumps when views or sampler state change
     std::vector<uint8_t> lockData;           // TexLock staging
@@ -116,6 +118,9 @@ struct Texture
     std::string name;
 
     UINT Sub(int mip, int face) const { return UINT(mip + face * mips); }
+    // shadow depth formats are sampled with a comparison; INTZ, RAWZ and the ATI formats return
+    // raw depth with point filtering (shaderapidx8.cpp, the depth texture sampler defaults)
+    bool ShadowCompare() const { return depthTarget && (format == IMAGE_FORMAT_NV_DST16 || format == IMAGE_FORMAT_NV_DST24); }
     void MipSize(int mip, int& w, int& h, int& d) const
     {
         w = (std::max)(width >> mip, 1); h = (std::max)(height >> mip, 1); d = volume ? (std::max)(depth >> mip, 1) : 1;
@@ -207,14 +212,18 @@ public:
         t->cube = (flags & TEXTURE_CREATE_CUBEMAP) != 0;
         t->volume = d > 1;
         t->renderTarget = (flags & TEXTURE_CREATE_RENDERTARGET) != 0;
-        t->depthTarget = (flags & TEXTURE_CREATE_DEPTHBUFFER) != 0;
         t->format = NearestFormat(fmt, t->renderTarget);
         t->dx = FormatOf(t->format);
+        // depth formats made as render targets are depth-stencil surfaces, as the reference makes
+        // them (texturedx8.cpp: NV_DST*, INTZ, RAWZ, ATI_DST* become D3DUSAGE_DEPTHSTENCIL)
+        t->depthTarget = (flags & TEXTURE_CREATE_DEPTHBUFFER) != 0 || (t->renderTarget && t->dx.dsv != DXGI_FORMAT_UNKNOWN);
         t->width = (std::max)(w, 1); t->height = (std::max)(h, 1); t->depth = (std::max)(d, 1);
         t->faces = t->cube ? 6 : 1;
         int maxMips = 1;
         for (int s = (std::max)((std::max)(t->width, t->height), t->depth); s > 1; s >>= 1) maxMips++;
         t->mips = mips <= 0 ? maxMips : (std::min)(mips, maxMips);
+        if (t->renderTarget) t->mips = 1;                 // the reference makes render targets with one level
+        if (t->mips > 1) t->sampler.minFilter = SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR;
         t->flags = flags;
         t->name = name ? name : "";
         if (t->format == IMAGE_FORMAT_NV_NULL) t->nullTarget = true;
@@ -237,7 +246,7 @@ public:
         Texture* t = Get(h);
         if (!t) return;
         r->retire.Add(std::move(t->res), r->frame->Pending());
-        srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv); dsvs.Give(t->dsv);
+        srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv, 2); dsvs.Give(t->dsv);
         list[size_t(h) - 1].reset();
         freeSlots.push_back(size_t(h) - 1);
     }
@@ -357,9 +366,16 @@ private:
         }
         if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
         {
-            t.rtv = rtvs.Take();
-            D3D12_RENDER_TARGET_VIEW_DESC v{}; v.Format = t.dx.rtv; v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            if (t.rtv != ~0u) dev->CreateRenderTargetView(t.res.Get(), &v, rtvs.At(t.rtv));
+            // a linear and an sRGB view (D3DRS_SRGBWRITEENABLE picks between them at the draw)
+            t.rtv = rtvs.Take(2);
+            for (int k = 0; k < 2 && t.rtv != ~0u; k++)
+            {
+                D3D12_RENDER_TARGET_VIEW_DESC v{};
+                v.Format = k && t.dx.srgb != DXGI_FORMAT_UNKNOWN ? t.dx.srgb : t.dx.rtv;
+                if (t.cube) { v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY; v.Texture2DArray.ArraySize = 1; }   // face 0
+                else v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                dev->CreateRenderTargetView(t.res.Get(), &v, rtvs.At(t.rtv + UINT(k)));
+            }
         }
         if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
         {
