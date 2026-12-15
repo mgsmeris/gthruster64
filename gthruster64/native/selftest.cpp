@@ -1459,6 +1459,344 @@ static bool TestMatCache()
     return bad == 0;
 }
 
+#include "entsgetall.h"
+#include "traceresult.h"
+#include <algorithm>
+#include <vector>
+// ents.GetAll: the installed client.dll is loaded and run on a stock lua_shared state through
+// GMod's real CLuaInterface vtable, with a fake entity list whose entities use the real
+// C_BaseEntity vtable and real CLuaObjects (registry references to userdata). The shipped
+// function and the rewrite must build the same table (same keys, same values, same order of
+// traversal), also for entities they push the shipped way: skipped by flag, no Lua object, no
+// reference, a vtable with another push, list nodes that hold nothing or no entity.
+namespace fakeents
+{
+struct Iface { void** vt; lua_State* L; unsigned char rest[0x1000]; };
+static Iface g_if;
+static int g_count;
+static int Count(void*, int) { return g_count; }
+static void* g_counterVt[8] = { nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<void*>(&Count) };
+static void (*p_pushstring)(lua_State*, const char*);
+static void PushOdd(void* ent) { char b[32]; snprintf(b, sizeof b, "odd %d", *reinterpret_cast<int*>(static_cast<char*>(ent) + 0x900)); p_pushstring(g_if.L, b); }
+static void* NoEntity(void*) { return nullptr; }
+}
+static bool TestLuaBindings()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: ents.GetAll: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto cl = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\client.dll"));
+    SetDllDirectoryW(nullptr);
+    HMODULE luaMod = GetModuleHandleW(L"lua_shared.dll");
+    auto lua = reinterpret_cast<unsigned char*>(luaMod);
+    if (!cl || !lua) { printf("ents.GetAll: FAILED (client.dll does not load)\n"); return false; }
+    void (*rawgeti)(lua_State*, int, int), (*rawseti)(lua_State*, int, int), (*pushnil)(lua_State*);
+    int (*ref)(lua_State*, int), (*gettop)(lua_State*), (*next)(lua_State*, int), (*type)(lua_State*, int);
+    void* (*touserdata)(lua_State*, int); double (*tonumber)(lua_State*, int);
+    if (!(Get(luaMod, "lua_rawgeti", rawgeti) & Get(luaMod, "lua_rawseti", rawseti) & Get(luaMod, "lua_pushnil", pushnil) & Get(luaMod, "luaL_ref", ref) &
+          Get(luaMod, "lua_gettop", gettop) & Get(luaMod, "lua_next", next) & Get(luaMod, "lua_type", type) & Get(luaMod, "lua_touserdata", touserdata) &
+          Get(luaMod, "lua_tonumber", tonumber) & Get(luaMod, "lua_pushstring", fakeents::p_pushstring)))
+        return false;
+    const char* why = entsgetall::CheckSite(cl, lua, reinterpret_cast<void*>(rawgeti));
+    expect(!why, why ? why : "");
+    if (why) { printf("ents.GetAll: FAILED\n"); return false; }
+    entsgetall::Bind(cl, lua, rawgeti, rawseti);
+    entsgetall::g_orig = reinterpret_cast<entsgetall::LuaFn>(cl + entsgetall::RvaFn);
+    // the shipped push warns about entities without a Lua object: kept off the console
+    using Spew = int (*)(int, const char*);
+    HMODULE tier0 = GetModuleHandleW(L"tier0.dll");
+    auto setSpew = tier0 ? reinterpret_cast<void (*)(Spew)>(GetProcAddress(tier0, "SpewOutputFunc")) : nullptr;
+    auto getSpew = tier0 ? reinterpret_cast<Spew (*)()>(GetProcAddress(tier0, "GetSpewOutputFunc")) : nullptr;
+    Spew savedSpew = getSpew ? getSpew() : nullptr;
+    if (setSpew && savedSpew) setSpew([](int, const char*) { return 1; });   // SPEW_CONTINUE
+
+    lua_State* L = p_newstate();
+    p_openlibs(L);
+    auto& iface = fakeents::g_if;
+    iface.vt = reinterpret_cast<void**>(lua + entsgetall::RvaIfaceVt);
+    iface.L = L;
+    memset(iface.rest, 0, sizeof iface.rest);
+    *reinterpret_cast<void**>(reinterpret_cast<char*>(&iface) + 0x1A0) = &iface;   // what interface slot 58 returns: set in the game
+    *reinterpret_cast<void**>(reinterpret_cast<char*>(L) + 0x78) = &iface;
+
+    // client globals: g_Lua, the Lua state generation, the entity list
+    void* savedLua = entsgetall::At<void*>(cl, entsgetall::RvaGLua); int savedGen = entsgetall::At<int>(cl, entsgetall::RvaGen);
+    void* savedList = entsgetall::At<void*>(cl, entsgetall::RvaEntList);
+    constexpr int Gen = 5;
+    entsgetall::At<void*>(cl, entsgetall::RvaGLua) = &iface; entsgetall::At<int>(cl, entsgetall::RvaGen) = Gen;
+    std::vector<unsigned char> listMem(0x80100);
+    unsigned char* list = listMem.data();
+    *reinterpret_cast<void***>(list + 0x80028) = fakeents::g_counterVt;
+    entsgetall::At<void*>(cl, entsgetall::RvaEntList) = list;
+
+    // vtables: the real C_BaseEntity one, and copies with another push or no entity behind the node
+    auto realVt = reinterpret_cast<void**>(cl + 0x698620);
+    static void* oddVt[0x100], * noEntVt[0x100];
+    memcpy(oddVt, realVt, sizeof oddVt); memcpy(noEntVt, realVt, sizeof noEntVt);
+    oddVt[0x570 / 8] = reinterpret_cast<void*>(&fakeents::PushOdd);
+    noEntVt[0x38 / 8] = reinterpret_cast<void*>(&fakeents::NoEntity);
+
+    constexpr int N = 4000;
+    std::vector<unsigned char> entMem(size_t(N) * 0xA00), objMem(size_t(N) * 0x18);
+    std::vector<int> order(N);
+    auto build = [&](bool variety)
+    {
+        memset(list, 0, 0x80028);
+        memset(entMem.data(), 0, entMem.size());
+        for (int k = 0; k < N; k++) order[k] = k;
+        for (int k = N - 1; k > 0; k--) { int j = (k * 7919 + 13) % (k + 1); std::swap(order[k], order[j]); }   // list order is not slot order
+        unsigned char* prev = nullptr;
+        for (int n = 0; n < N; n++)
+        {
+            int k = order[n];
+            int slot = k * 3 + 1;
+            unsigned char* node = list + 8 + size_t(slot) * 32;
+            unsigned char* ent = entMem.data() + size_t(k) * 0xA00;
+            unsigned char* obj = objMem.data() + size_t(k) * 0x18;
+            *reinterpret_cast<void***>(ent) = realVt;
+            *reinterpret_cast<uint32_t*>(ent + 0x100) = uint32_t(slot) | (uint32_t(k & 0xFF) << 14);   // handle: slot and serial
+            *reinterpret_cast<int*>(ent + 0x900) = k;
+            *reinterpret_cast<void**>(obj) = cl + entsgetall::RvaObjVt;
+            obj[8] = 0;
+            *reinterpret_cast<int*>(obj + 0x0C) = 9;
+            *reinterpret_cast<int*>(obj + 0x14) = Gen;
+            p_newuserdata(L, 8);
+            *reinterpret_cast<int*>(obj + 0x10) = ref(L, -10000);
+            *reinterpret_cast<void**>(ent + 0x950) = obj;
+            if (variety)
+            {
+                if (k % 11 == 3) ent[0x1F8] |= 1;
+                if (k % 13 == 4) *reinterpret_cast<int*>(obj + 0x10) = -1;
+                if (k % 17 == 5) *reinterpret_cast<void***>(ent) = oddVt;
+                if (k % 19 == 6) *reinterpret_cast<void***>(ent) = noEntVt;
+                if (k % 31 == 9) *reinterpret_cast<void**>(ent + 0x950) = nullptr;
+            }
+            *reinterpret_cast<void**>(node) = (variety && k % 23 == 8) ? nullptr : ent;
+            if (prev) *reinterpret_cast<unsigned char**>(prev + 0x18) = node; else *reinterpret_cast<unsigned char**>(list + 0x80008) = node;
+            prev = node;
+        }
+    };
+    struct Pair { double key; int type; const void* value; std::string text; bool operator==(const Pair&) const = default; };
+    auto snapshot = [&](int (*fn)(lua_State*), std::vector<Pair>& out) -> int
+    {
+        out.clear();
+        int base = gettop(L);
+        p_pushcclosure(L, fn, 0);
+        int r = p_pcall(L, 0, 1, 0);
+        if (r == 0)
+        {
+            pushnil(L);
+            while (next(L, -2))
+            {
+                Pair p{ tonumber(L, -2), type(L, -1), touserdata(L, -1), "" };
+                if (p.type == 4) p.text = p_tolstring(L, -1, nullptr);
+                out.push_back(p);
+                p_settop(L, -2);
+            }
+        }
+        p_settop(L, base);
+        return r;
+    };
+    std::vector<Pair> a, b;
+    int cases = 0, same = 0;
+    for (bool variety : { false, true })
+        for (int countDiv : { 1, 3, 0 })
+        {
+            build(variety);
+            fakeents::g_count = countDiv ? N / countDiv : 0;   // the table's array part: exact, short, none
+            cases++;
+            int ra = snapshot(entsgetall::g_orig, a), rb = snapshot(&entsgetall::Fast, b);
+            if (ra == 0 && rb == 0 && a.size() > 100 && a == b) same++;
+            else printf("    differs: variety %d count %d: results %d/%d, pairs %zu/%zu\n", variety, fakeents::g_count, ra, rb, a.size(), b.size());
+        }
+    expect(same == cases, "the same table from the shipped function and the rewrite");
+
+    // The interface is not the client's g_Lua: the shipped function runs whole.
+    {
+        entsgetall::At<void*>(cl, entsgetall::RvaGLua) = nullptr;
+        static int origRuns; origRuns = 0;
+        auto saved = entsgetall::g_orig;
+        entsgetall::g_orig = [](lua_State*) { origRuns++; return 0; };
+        p_pushcclosure(L, &entsgetall::Fast, 0); p_pcall(L, 0, 0, 0);
+        entsgetall::g_orig = saved;
+        entsgetall::At<void*>(cl, entsgetall::RvaGLua) = &iface;
+        expect(origRuns == 1, "another interface goes to the shipped function");
+    }
+
+    // Speed: 4000 entities, all with a Lua object.
+    build(false); fakeents::g_count = N;
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+    auto time = [&](int (*fn)(lua_State*))
+    {
+        constexpr int Reps = 300;
+        QueryPerformanceCounter(&t0);
+        for (int r = 0; r < Reps; r++) { p_pushcclosure(L, fn, 0); p_pcall(L, 0, 1, 0); p_settop(L, 0); }
+        QueryPerformanceCounter(&t1);
+        return double(t1.QuadPart - t0.QuadPart) * 1e6 / f.QuadPart / Reps;
+    };
+    time(entsgetall::g_orig); time(&entsgetall::Fast);
+    double tOrig = time(entsgetall::g_orig), tFast = time(&entsgetall::Fast);
+
+    // Hooked in the loaded client: the entry runs the rewrite; removal restores the bytes.
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(cl) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(cl); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem && entsgetall::HookSite(cl, mem), "hook goes in");
+    expect(entsgetall::CheckSite(cl, lua, reinterpret_cast<void*>(rawgeti)) != nullptr, "a rewritten function is not rewritten again");
+    build(true); fakeents::g_count = N;
+    snapshot(&entsgetall::Fast, a);
+    snapshot(reinterpret_cast<int (*)(lua_State*)>(cl + entsgetall::RvaFn), b);
+    expect(a == b && a.size() > 100, "a call through the shipped entry runs the rewrite");
+    snapshot(entsgetall::g_orig, b);   // the trampoline: the moved bytes, then the shipped code from its sixth byte
+    expect(a == b, "the trampoline runs the shipped function");
+    expect(entsgetall::Unhook(cl) && !entsgetall::CheckSite(cl, lua, reinterpret_cast<void*>(rawgeti)), "removal restores the original bytes");
+    const int badEnts = bad;
+    printf("ents.GetAll: %s (%d/%d cases identical; %.0f us -> %.0f us per call with %d entities)\n", bad ? "FAILED" : "shipped function and rewrite build the same table", same, cases, tOrig, tFast, N);
+
+    // ---- trace result table (EAE20): the shipped builder and the rewrite on the same traces ----
+    auto expectT = [&](bool c, const char* what) { if (!c) { printf("  FAIL: trace results: %s\n", what); bad++; } };
+    int (*gettopT)(lua_State*); void (*setfield)(lua_State*, int, const char*), (*removeT)(lua_State*, int);
+    int (*loadbuffer)(lua_State*, const char*, size_t, const char*);
+    int (*toboolean)(lua_State*, int);
+    Get(luaMod, "lua_toboolean", toboolean);
+    Get(luaMod, "lua_gettop", gettopT); Get(luaMod, "lua_setfield", setfield); Get(luaMod, "lua_remove", removeT); Get(luaMod, "luaL_loadbuffer", loadbuffer);
+    why = traceresult::CheckSite(cl, lua);
+    expectT(!why, why ? why : "");
+    traceresult::Bind(cl, lua, gettopT, rawgeti, setfield, removeT);
+    traceresult::g_orig = reinterpret_cast<traceresult::BuildFn>(cl + traceresult::RvaFn);
+    build(false);
+    // the world entity: what the list holds at index 0
+    unsigned char* world = entMem.data() + 7 * 0xA00;
+    *reinterpret_cast<void**>(list + 8) = world;
+    // surface data: physprops (A32848), slot 5 GetSurfaceData(index)
+    static unsigned char surf[3][0x50];
+    for (int k = 0; k < 3; k++) *reinterpret_cast<uint16_t*>(surf[k] + 0x48) = uint16_t(40 + k);
+    struct Props { static void* Get(void*, int i) { return i == 5 ? nullptr : surf[i % 3]; } };
+    static void* propsVt[8] = { nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<void*>(&Props::Get) };
+    static void** propsObj = propsVt;
+    void* savedProps = entsgetall::At<void*>(cl, 0xA32848);
+    entsgetall::At<void*>(cl, 0xA32848) = &propsObj;
+
+    // output tables: a plain one and one whose __newindex logs the order of the stores
+    const char* mk = "local log = {} local t = setmetatable({}, { __newindex = function(t, k, v) log[#log + 1] = k rawset(t, k, v) end }) return {}, t, log";
+    loadbuffer(L, mk, strlen(mk), "=trace"); p_pcall(L, 0, 3, 0);
+    int logRef = ref(L, -10000), metaRef = ref(L, -10000), plainRef = ref(L, -10000);
+    auto makeObj = [&](unsigned char* o, int r, int t) { memset(o, 0, 0x18); *reinterpret_cast<void**>(o) = cl + entsgetall::RvaObjVt; *reinterpret_cast<int*>(o + 0x0C) = t; *reinterpret_cast<int*>(o + 0x10) = r; *reinterpret_cast<int*>(o + 0x14) = Gen; };
+    // a table's contents, keys sorted; Vectors by their floats, entities by identity
+    auto describe = [&](int r) -> std::string
+    {
+        rawgeti(L, -10000, r);
+        std::vector<std::pair<std::string, std::string>> kv;
+        pushnil(L);
+        while (next(L, -2))
+        {
+            char b[160]; int t = type(L, -1);
+            if (t == 3) snprintf(b, sizeof b, "%.17g", tonumber(L, -1));
+            else if (t == 1) snprintf(b, sizeof b, "%s", toboolean(L, -1) ? "true" : "false");
+            else if (t == 4) snprintf(b, sizeof b, "'%s'", p_tolstring(L, -1, nullptr));
+            else if (t == 7)
+            {
+                auto u = static_cast<unsigned char*>(touserdata(L, -1));
+                if (*reinterpret_cast<void**>(u) == u + 0x10) { float v3[3]; memcpy(v3, u + 0x10, 12); snprintf(b, sizeof b, "vector type %d %a %a %a", u[8], v3[0], v3[1], v3[2]); }
+                else snprintf(b, sizeof b, "userdata %p", static_cast<void*>(u));
+            }
+            else snprintf(b, sizeof b, "type %d", t);
+            char key[64];
+            if (type(L, -2) == 3) snprintf(key, sizeof key, "%08d", int(tonumber(L, -2)));   // lua_tolstring would turn the key into a string under next
+            else snprintf(key, sizeof key, "%s", p_tolstring(L, -2, nullptr));
+            kv.push_back({ key, b });
+            p_settop(L, -2);
+        }
+        p_settop(L, -2);
+        std::sort(kv.begin(), kv.end());
+        std::string out;
+        for (auto& [k, v] : kv) out += k + "=" + v + "; ";
+        return out;
+    };
+    auto clearTables = [&]()
+    {
+        const char* c = "local a, b, log = ... for k in pairs(a) do a[k] = nil end for k in pairs(b) do rawset(b, k, nil) end for i = #log, 1, -1 do log[i] = nil end";
+        loadbuffer(L, c, strlen(c), "=clear"); rawgeti(L, -10000, plainRef); rawgeti(L, -10000, metaRef); rawgeti(L, -10000, logRef); p_pcall(L, 3, 0, 0);
+    };
+    alignas(16) unsigned char tr[0x70];
+    auto makeTrace = [&](int v)
+    {
+        memset(tr, 0, sizeof tr);
+        float* f = reinterpret_cast<float*>(tr);
+        f[0] = 10.5f + v; f[1] = -3.25f; f[2] = 64.0f;                         // start
+        f[3] = v % 5 == 0 ? f[0] : 200.0f; f[4] = v % 5 == 0 ? f[1] : 17.0f; f[5] = v % 5 == 0 ? f[2] : -1.5f;   // end (same as start: zero direction)
+        f[6] = 0.0f; f[7] = v % 2 ? 1.0f : 0.0f; f[8] = v % 2 ? 0.0f : -1.0f;   // plane normal
+        *reinterpret_cast<float*>(tr + 0x2C) = v % 3 == 0 ? 1.0f : v % 3 == 1 ? 0.375f : 0.0f;
+        *reinterpret_cast<int*>(tr + 0x30) = 0x4001 * v;
+        *reinterpret_cast<uint16_t*>(tr + 0x34) = uint16_t(v * 3);
+        tr[0x36] = v % 4 == 1; tr[0x37] = v % 7 == 2;
+        *reinterpret_cast<float*>(tr + 0x38) = 0.125f * v;
+        *reinterpret_cast<const char**>(tr + 0x40) = v % 2 ? "metal_box" : nullptr;
+        *reinterpret_cast<int16_t*>(tr + 0x48) = int16_t(v % 6);
+        *reinterpret_cast<uint16_t*>(tr + 0x4A) = uint16_t(0x84 * v);
+        *reinterpret_cast<int*>(tr + 0x50) = v % 8;
+        *reinterpret_cast<int16_t*>(tr + 0x54) = int16_t(v - 2);
+        *reinterpret_cast<void**>(tr + 0x58) = v % 3 == 2 ? world : entMem.data() + size_t(v % 50) * 0xA00;
+        *reinterpret_cast<int*>(tr + 0x60) = v % 4 == 3 ? 2 : -1;
+    };
+    alignas(16) unsigned char objA[0x18];
+    int tcases = 0, tsame = 0;
+    for (int v = 0; v < 24; v++)
+        for (int which : { 0, 1, 2 })   // plain table, logging table, an object that is not a table
+        {
+            makeTrace(v);
+            int r = which == 0 ? plainRef : metaRef;
+            std::string want, got;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                clearTables();
+                makeObj(objA, r, which == 2 ? 3 : 5);
+                int top = gettopT(L);
+                static traceresult::BuildFn s_fn; static void* s_tr; static void* s_obj;
+                s_fn = pass ? traceresult::Fast : traceresult::g_orig; s_tr = tr; s_obj = objA;
+                p_pushcclosure(L, [](lua_State*) { s_fn(s_tr, s_obj); return 0; }, 0);   // as the bindings run: inside a Lua call
+                if (p_pcall(L, 0, 0, 0)) { printf("    trace %d table %d pass %d: error %s\n", v, which, pass, p_tolstring(L, -1, nullptr)); p_settop(L, -2); }
+                std::string d = describe(r) + "| log " + describe(logRef) + "| top " + std::to_string(gettopT(L) - top);
+                (pass ? got : want) = d;
+            }
+            tcases++;
+            if (getenv("GT64_BINDINGS_DEBUG") && v == 3 && which == 1) printf("    trace 3 into the logging table: %s\n", want.c_str());
+            if (want == got && (which == 2 || want.size() > 40)) tsame++;
+            else if (getenv("GT64_BINDINGS_DEBUG")) printf("    trace %d table %d differs:\n      %s\n      %s\n", v, which, want.c_str(), got.c_str());
+        }
+    expectT(tsame == tcases, "the same fields, values and store order from the shipped builder and the rewrite");
+
+    makeTrace(4);
+    auto timeT = [&](traceresult::BuildFn fn)
+    {
+        constexpr int Reps = 20000;
+        makeObj(objA, plainRef, 5);
+        QueryPerformanceCounter(&t0);
+        for (int r = 0; r < Reps; r++) fn(tr, objA);
+        QueryPerformanceCounter(&t1);
+        return double(t1.QuadPart - t0.QuadPart) * 1e9 / f.QuadPart / Reps;
+    };
+    timeT(traceresult::g_orig); timeT(traceresult::Fast);
+    double tTrOrig = timeT(traceresult::g_orig), tTrFast = timeT(traceresult::Fast);
+
+    expectT(mem && traceresult::HookSite(cl, mem + 64), "hook goes in");
+    expectT(traceresult::CheckSite(cl, lua) != nullptr, "a rewritten builder is not rewritten again");
+    makeTrace(7); clearTables(); makeObj(objA, metaRef, 5);
+    traceresult::g_orig(tr, objA); std::string viaTramp = describe(metaRef) + describe(logRef);
+    clearTables(); makeObj(objA, metaRef, 5);
+    reinterpret_cast<traceresult::BuildFn>(cl + traceresult::RvaFn)(tr, objA); std::string viaEntry = describe(metaRef) + describe(logRef);
+    expectT(viaTramp == viaEntry && viaTramp.size() > 40, "the shipped entry runs the rewrite, the trampoline the shipped builder");
+    expectT(traceresult::Unhook(cl) && !traceresult::CheckSite(cl, lua), "removal restores the original bytes");
+    entsgetall::At<void*>(cl, 0xA32848) = savedProps;
+    printf("trace results: %s (%d/%d cases identical; %.0f ns -> %.0f ns per result table)\n", bad > badEnts ? "FAILED" : "shipped builder and rewrite store the same fields in the same order", tsame, tcases, tTrOrig, tTrFast);
+
+    entsgetall::At<void*>(cl, entsgetall::RvaGLua) = savedLua; entsgetall::At<int>(cl, entsgetall::RvaGen) = savedGen;
+    entsgetall::At<void*>(cl, entsgetall::RvaEntList) = savedList;
+    p_close(L);
+    if (setSpew && savedSpew) setSpew(savedSpew);
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -1571,6 +1909,7 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
     char line[160];
     snprintf(line, sizeof line, "game-thread work through the new VM's lua_pcall (%lld calls, %lld task runs)", calls - calls0, runs - runs0);
     expect(Cut(hooked) == want && calls > calls0 && runs > runs0, line);
+    expect(TestLuaBindings(), "Lua binding rewrites give the shipped results on the new VM");
     p_register = reinterpret_cast<int (*)(lua_State*)>(GetProcAddress(mod, "GThruster64Register"));
     std::string rel = Run(RelinkScript, true);
     expect(Cut(rel) == wantRel, "native setup on the new VM (relink inside the VM): " + rel);
@@ -1681,6 +2020,7 @@ int wmain(int argc, wchar_t** argv)
     HMODULE lua = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
     if (!lua) { printf("lua_shared load failed %lu\n", GetLastError()); return 2; }
     if (!GetAll(lua)) return 2;
+    if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
 
     std::string before = Run();
     printf("unpatched: %s\n", before.c_str());
@@ -1774,6 +2114,10 @@ int wmain(int argc, wchar_t** argv)
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
     bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && matOk && jitOk && newVmOk;
+    bool bindOk = TestLuaBindings();
+    bool jitOk = TestJitStat();
+    bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && bindOk && jitOk && newVmOk;
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }
