@@ -32,6 +32,7 @@
 #include "bones.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
+#include "lightcache.h"
 #include "telemetry.h"
 #include "profiler.h"
 #include "jitstat.h"
@@ -1644,6 +1645,30 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     Log("displacement shadows: vertex step rewritten (same output, builder kept in registers)");
 }
 
+static unsigned char* g_lightCacheAt;   // engine base while installed
+
+static void InstallLightCacheOnce()   // game thread, between frames: no light cache entry is being built
+{
+    static bool tried;
+    if (tried || OptionIs("light_cache", '0')) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? lightcache::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, 48);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !lightcache::HookSite(en, mem)) why = "could not unprotect the light cache function";
+    if (why) { Log("light cache: not rewritten (%s)", why); return; }
+    g_lightCacheAt = en;
+    Log("light cache: static lighting rewritten (lights the entry cannot see are skipped inline, same calls for the rest)");
+}
+
+static void RemoveLightCache()
+{
+    if (!g_lightCacheAt) return;
+    lightcache::Unhook(g_lightCacheAt);
+    g_lightCacheAt = nullptr;
+}
+
 static void RemoveDispShadow()
 {
     if (!g_dispShadowAt) return;
@@ -1862,6 +1887,7 @@ static void RunTasks(lua_State* main)
         InstallBonesOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
+        InstallLightCacheOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1874,7 +1900,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1908,6 +1934,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallBonesOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
+        InstallLightCacheOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -2268,6 +2295,7 @@ R"(  |___/)",
         { g_poolGrown,            "worker pool",             "more job threads for the cores you have" },
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
+        { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },

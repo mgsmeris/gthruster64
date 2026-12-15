@@ -720,6 +720,172 @@ static bool TestDispShadow()
     return bad == 0;
 }
 
+#include "lightcache.h"
+// Light cache static lighting: the engine's own loop (its two per-light calls sent to
+// recorders) and the rewrite make the same calls in the same order and write the same bytes.
+namespace fakelight
+{
+struct Call { char kind; int light; int flags; float mins[3], maxs[3]; const void* vis; bool b0, b1, b2; const void* zbuf; };
+inline Call g_log[20000]; inline int g_n; inline const char* g_lights; inline bool g_record = true;
+inline const uint8_t* Add(const char* wl, void* zbuf, void* state, void* info, const float*, const uint8_t* vis, bool b0, bool b1, bool b2)
+{
+    // The engine's function first drops lights the entry cannot see, changing nothing (checked
+    // against the real function below); only the calls that get past that are recorded.
+    int cl = *reinterpret_cast<const int*>(wl + lightcache::WlCluster);
+    if (vis && *reinterpret_cast<const int*>(wl + lightcache::WlType) != lightcache::EmitSkylight && (cl < 0 || !(vis[cl >> 3] & (1 << (cl & 7)))))
+        return vis;
+    if (g_record && g_n < 20000) { Call& c = g_log[g_n++]; memset(&c, 0, sizeof c); c.kind = 'A'; c.light = int((wl - g_lights) / lightcache::WlSize); c.vis = vis; c.b0 = b0; c.b1 = b1; c.b2 = b2; c.zbuf = zbuf; }
+    auto st = static_cast<char*>(state); auto inf = static_cast<char*>(info);
+    if (st != inf + 0x18) return vis;
+    if (*reinterpret_cast<const int*>(wl + lightcache::WlType) == lightcache::EmitSkylight) inf[0x10] = 1;   // has skylight: later skylights stop early
+    int& nl = *reinterpret_cast<int*>(st + 0x48); if (nl < 4) nl++;
+    return vis;
+}
+inline float InBox(const char* wl, void* zbuf, const float*, const float* mins, const float* maxs, int flags, float* dir)
+{
+    int i = int((wl - g_lights) / lightcache::WlSize);
+    if (g_record && g_n < 20000) { Call& c = g_log[g_n++]; memset(&c, 0, sizeof c); c.kind = 'B'; c.light = i; c.flags = flags; c.zbuf = zbuf; memcpy(c.mins, mins, 12); memcpy(c.maxs, maxs, 12); c.b0 = dir[0] == 0 && dir[1] == 0 && dir[2] == 0; }
+    return i % 3 == 0 ? 0.5f : 0.0f;
+}
+}
+
+static bool TestLightCache()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: light cache: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto en = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll"));
+    SetDllDirectoryW(nullptr);
+    if (!en) { printf("light cache: FAILED (engine.dll does not load)\n"); return false; }
+    const char* why = lightcache::CheckSite(en);
+    expect(!why, why ? why : "");
+    if (why) { printf("light cache: FAILED\n"); return false; }
+
+    // Near stubs: the engine's two per-light call sites are sent to the recorders.
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem != nullptr, "memory near the engine");
+    if (!mem) return false;
+    auto stub = [](unsigned char* at, void* to) { at[0] = 0xFF; at[1] = 0x25; memset(at + 2, 0, 4); memcpy(at + 6, &to, 8); };
+    stub(mem + 64, reinterpret_cast<void*>(&fakelight::Add));
+    stub(mem + 96, reinterpret_cast<void*>(&fakelight::InBox));
+    const size_t siteAdd = 0x1DEBF9, siteBox = 0x1DED16;
+    unsigned char savedAdd[5], savedBox[5];
+    memcpy(savedAdd, en + siteAdd, 5); memcpy(savedBox, en + siteBox, 5);
+    auto call = [&](size_t site, unsigned char* to) { unsigned char c[5] = { 0xE8 }; int rel = int(to - (en + site + 5)); memcpy(c + 1, &rel, 4); lightcache::Write(en + site, c, 5); };
+    call(siteAdd, mem + 64); call(siteBox, mem + 96);
+
+    // A fake world: lights of every type, style, cluster and ambient-cube flag.
+    constexpr int N = 3000;
+    static char lights[N * lightcache::WlSize];
+    memset(lights, 0, sizeof lights);
+    for (int i = 0; i < N; i++)
+    {
+        char* wl = lights + size_t(i) * lightcache::WlSize;
+        *reinterpret_cast<int*>(wl + lightcache::WlCluster) = (i % 17 == 0) ? -1 : (i * 7) % 300;
+        *reinterpret_cast<int*>(wl + lightcache::WlType) = i % 23 == 5 ? 3 : i % 4;
+        *reinterpret_cast<int*>(wl + lightcache::WlStyle) = i % 9 == 0 ? (i / 9) % 40 + 1 : 0;
+        wl[lightcache::WlFlags] = char(i % 5 == 0 ? 1 : 0);
+    }
+    fakelight::g_lights = lights;
+    static char wb[0x140]; memset(wb, 0, sizeof wb);
+    *reinterpret_cast<char**>(wb + 0x130) = lights;
+    static char cvar[0x80]; memset(cvar, 0, sizeof cvar);
+    static uint8_t vis[64];
+    for (int i = 0; i < 64; i++) vis[i] = uint8_t(i * 37 % 7 == 0 ? 0xFF : (i * 13) & 0x11);
+    void* fakeWb = wb; void* fakeCvar = cvar;
+    void* savedWb; void* savedCvar; int savedFrames[64];
+    DWORD old;
+    VirtualProtect(en + lightcache::RvaWorldBrush, 8, PAGE_READWRITE, &old); memcpy(&savedWb, en + lightcache::RvaWorldBrush, 8); memcpy(en + lightcache::RvaWorldBrush, &fakeWb, 8);
+    VirtualProtect(en + lightcache::RvaZbufCvar, 8, PAGE_READWRITE, &old); memcpy(&savedCvar, en + lightcache::RvaZbufCvar, 8); memcpy(en + lightcache::RvaZbufCvar, &fakeCvar, 8);
+    int* frames = reinterpret_cast<int*>(en + lightcache::RvaStyleFrames);
+    VirtualProtect(frames, sizeof savedFrames, PAGE_READWRITE, &old); memcpy(savedFrames, frames, sizeof savedFrames);
+    for (int i = 0; i < 64; i++) frames[i] = i % 3;
+    lightcache::g_engine = en;
+    lightcache::g_addLight = &fakelight::Add;
+    lightcache::g_inBox = &fakelight::InBox;
+
+    using Fn = void (*)(char*, const float*, const uint8_t*, bool, bool);
+    auto orig = reinterpret_cast<Fn>(en + lightcache::RvaFn);
+    alignas(16) static char cacheA[0x240], cacheB[0x240];
+    static fakelight::Call logA[20000];
+    const float origins[][3] = { { 100.5f, -37.25f, 64.0f }, { -0.0f, 0.0f, -17.9f }, { -4095.9f, 8191.0f, 3.0f }, { 1e9f, -1e9f, 15.99f } };
+    int cases = 0, same = 0;
+    for (int nl : { 0, 1, 40, N })
+        for (auto& o : origins)
+            for (int flags = 0; flags < 4; flags++)
+                for (int pre = 0; pre < 2; pre++)
+                {
+                    *reinterpret_cast<int*>(wb + 0x128) = nl;
+                    bool st = flags & 1, amb = flags & 2;
+                    auto prep = [&](char* c) { memset(c, pre ? 0x5A : 0, 0x240); c[0x1F0 + 1] = char(pre ? 0x04 : 0); };
+                    cases++;
+                    prep(cacheA); fakelight::g_n = 0; orig(cacheA, o, vis, st, amb);
+                    int nA = fakelight::g_n; memcpy(logA, fakelight::g_log, sizeof(fakelight::Call) * nA);
+                    prep(cacheB); fakelight::g_n = 0; lightcache::Fast(cacheB, o, vis, st, amb);
+                    if (nA == fakelight::g_n && !memcmp(logA, fakelight::g_log, sizeof(fakelight::Call) * nA) && !memcmp(cacheA, cacheB, sizeof cacheA)) same++;
+                    else if (getenv("GT64_LIGHT_DEBUG"))
+                    {
+                        int k = 0; while (k < nA && k < fakelight::g_n && !memcmp(&logA[k], &fakelight::g_log[k], sizeof(fakelight::Call))) k++;
+                        int cb = 0; while (cb < 0x240 && cacheA[cb] == cacheB[cb]) cb++;
+                        printf("    differs: lights %d origin %g %g %g static %d amb %d pre %d: calls %d/%d, first differing call %d (%c%d vs %c%d), first differing byte %#x\n",
+                            nl, o[0], o[1], o[2], st, amb, pre, nA, fakelight::g_n, k, k < nA ? logA[k].kind : '-', k < nA ? logA[k].light : -1,
+                            k < fakelight::g_n ? fakelight::g_log[k].kind : '-', k < fakelight::g_n ? fakelight::g_log[k].light : -1, cb);
+                    }
+                }
+    expect(same == cases, "every call (light, order, arguments, box) and every cache byte match the engine's own loop");
+
+    // The real AddWorldLightToLightingState on every light the rewrite skips: it returns the
+    // visibility row at once and writes nothing.
+    {
+        using AddFn = const uint8_t* (*)(const char*, void*, void*, void*, const float*, const uint8_t*, bool, bool, bool);
+        auto realAdd = reinterpret_cast<AddFn>(en + lightcache::RvaAddLight);
+        alignas(16) static char info[0x240], before[0x240];
+        int skipped = 0, clean = 0;
+        for (int i = 0; i < N; i++)
+        {
+            const char* wl = lights + size_t(i) * lightcache::WlSize;
+            int cl = *reinterpret_cast<const int*>(wl + lightcache::WlCluster);
+            if (*reinterpret_cast<const int*>(wl + lightcache::WlStyle) != 0 || *reinterpret_cast<const int*>(wl + lightcache::WlType) == lightcache::EmitSkylight) continue;
+            if (cl >= 0 && (vis[cl >> 3] & (1 << (cl & 7)))) continue;
+            skipped++;
+            memset(info, 0x33, sizeof info); info[0x10] = 0; memcpy(before, info, sizeof info);
+            if (realAdd(wl, nullptr, info + 0x18, info, origins[0], vis, false, false, false) == vis && !memcmp(before, info, sizeof info)) clean++;
+        }
+        expect(skipped > 100 && clean == skipped, "the engine's per-light function changes nothing for the lights the rewrite skips");
+    }
+
+    // Speed: 3000 lights, about a third of the clusters visible.
+    *reinterpret_cast<int*>(wb + 0x128) = N;
+    fakelight::g_record = false;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    auto time = [&](Fn fn) { QueryPerformanceCounter(&a); for (int i = 0; i < 400; i++) { memset(cacheA, 0, sizeof cacheA); fn(cacheA, origins[0], vis, false, false); } QueryPerformanceCounter(&b); return double(b.QuadPart - a.QuadPart) * 1e6 / f.QuadPart / 400; };
+    double tOrig = time(orig), tFast = time(&lightcache::Fast);
+    fakelight::g_record = true;
+
+    // Hooked in the loaded engine: the entry runs the rewrite, and the cases it hands back
+    // (no visibility row, z-buffer convar on) run the engine's own code through the trampoline.
+    unsigned char* hookMem = mem + 256;
+    expect(lightcache::HookSite(en, hookMem), "hook goes in");
+    lightcache::g_addLight = &fakelight::Add; lightcache::g_inBox = &fakelight::InBox;
+    expect(lightcache::CheckSite(en) != nullptr, "a rewritten function is not rewritten again");
+    *reinterpret_cast<int*>(wb + 0x128) = 200;
+    memset(cacheA, 0, sizeof cacheA); fakelight::g_n = 0; lightcache::Fast(cacheA, origins[2], vis, false, false);
+    int nA = fakelight::g_n; memcpy(logA, fakelight::g_log, sizeof(fakelight::Call) * nA);
+    memset(cacheB, 0, sizeof cacheB); fakelight::g_n = 0; orig(cacheB, origins[2], vis, false, false);
+    expect(nA == fakelight::g_n && !memcmp(logA, fakelight::g_log, sizeof(fakelight::Call) * nA) && !memcmp(cacheA, cacheB, sizeof cacheA), "a call through the engine's entry runs the rewrite");
+    fakelight::g_n = 0; orig(cacheB, origins[2], nullptr, false, false);
+    int nulls = 0; for (int i = 0; i < fakelight::g_n; i++) nulls += fakelight::g_log[i].kind == 'A' && !fakelight::g_log[i].vis;
+    expect(nulls > 0, "without a visibility row the engine's own loop runs (trampoline)");
+    lightcache::Write(en + siteAdd, savedAdd, 5); lightcache::Write(en + siteBox, savedBox, 5);
+    expect(lightcache::Unhook(en) && !lightcache::CheckSite(en), "removal restores the original bytes");
+    memcpy(en + lightcache::RvaWorldBrush, &savedWb, 8); memcpy(en + lightcache::RvaZbufCvar, &savedCvar, 8); memcpy(frames, savedFrames, sizeof savedFrames);
+    expect(!lightcache::CheckSite(en), "the engine is left as it was");
+    printf("light cache: %s (%d/%d cases identical; %.1f us -> %.1f us per entry with 3000 lights)\n", bad ? "FAILED" : "engine loop and rewrite make the same calls and write the same bytes", same, cases, tOrig, tFast);
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -1029,7 +1195,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
-    bool shadowOk = TestShadowStat() & TestDispShadow();
+    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
     bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && jitOk && newVmOk;

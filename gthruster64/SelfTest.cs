@@ -273,6 +273,15 @@ static class SelfTest
         Check(Stress.ScenarioLuaError("Map: x\n[ERROR] addons/gt64_stress/lua/autorun/gt64_stress.lua:612: attempt to call method 'Foo' (a nil value)\n  1. fn - addons/...\n")?.Contains(":612: attempt to call") == true
               && Stress.ScenarioLuaError("[ERROR] lua/autorun/other_addon.lua:5: attempt to index nil\nMap: x\n") == null,
             "stress: a Lua error in the test script is found in the console log, other addons' errors are not");
+        var cp = Stress.CallerPaths(new[]
+        {
+            new[] { "root", "a!Draw", "b!Trace", "c!Leaf" }, new[] { "root", "a!Draw", "b!Trace", "c!Leaf" },
+            new[] { "root", "a!Think", "b!Trace", "b!Trace", "c!Leaf" }, new[] { "root", "d!Other" },
+        }, new[] { "c!Leaf", "x!Missing" }, 0.5);
+        Check(cp.Count == 1 && cp[0].Fn == "c!Leaf" && cp[0].Paths.Count == 2 && cp[0].Paths[0].Path == "b!Trace < a!Draw < root" && cp[0].Paths[0].Ms == 1.0
+              && cp[0].Paths[1].Path == "b!Trace < a!Think < root",
+            "stress: profile caller paths group a function's samples by the frames above it (repeats folded), most time first",
+            cp.Count > 0 ? string.Join(" | ", cp[0].Paths.Select(x => x.Path)) : "none");
         Check(stock.Problem == null && stock.Phases.Count == 6 && stock.Frames.Count == 6000 && stock.ServerTickMs["lua"] == 15.2,
             "stress: a result in the scenario's JSON parses (scenes, frames, server ticks)", $"{stock.Frames.Count} frames");
         var ph = Stress.PhaseStats(Stress.Parse(StressJson("a", "addon", 10), null));

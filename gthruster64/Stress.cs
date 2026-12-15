@@ -34,6 +34,7 @@ static class Stress
     public sealed class SceneProfile
     {
         public string Scene; public int Frames; public double CpuMsPerFrame, WaitMsPerFrame, ServerMsPerFrame;
+        public List<(string Fn, List<(string Path, double Ms)> Paths)> Callers = new();
         public List<(string Fn, double Ms)> Self = new(), Inclusive = new();
     }
     public sealed class Workload { public string Name; public bool Server; public long Calls; public double Ms; }
@@ -186,9 +187,28 @@ static class Stress
                 ServerMsPerFrame = Math.Round((cpu.Count - client.Count) * interval / nFrames, 2),
                 Self = hot.self.Take(25).Select(x => (x.s, x.ms)).ToList(),
                 Inclusive = hot.inclusive.Take(40).Select(x => (x.s, x.ms)).ToList(),
+                Callers = CallerPaths(client.Select(s => sym.Stack(s.Stack).Frames), hot.self.Take(12).Select(x => x.s), interval / nFrames),
             });
         }
         return res;
+    }
+
+    /// <summary>For each of the given leaf functions, its most common call paths (the six frames above it, nearest first).</summary>
+    public static List<(string Fn, List<(string Path, double Ms)> Paths)> CallerPaths(IEnumerable<string[]> stacks, IEnumerable<string> leaves, double msPerSample)
+    {
+        var want = leaves.ToHashSet();
+        var paths = new Dictionary<string, Dictionary<string, int>>();
+        foreach (var fr in stacks)
+        {
+            if (fr == null || fr.Length == 0 || !want.Contains(fr[^1])) continue;
+            var up = new List<string>();
+            for (int i = fr.Length - 2; i >= 0 && up.Count < 6; i--) if (up.Count == 0 || up[^1] != fr[i]) up.Add(fr[i]);
+            string key = string.Join(" < ", up);
+            if (!paths.TryGetValue(fr[^1], out var d)) paths[fr[^1]] = d = new();
+            d[key] = d.GetValueOrDefault(key) + 1;
+        }
+        return leaves.Where(paths.ContainsKey).Select(l => (l, paths[l].OrderByDescending(kv => kv.Value).Take(4)
+            .Select(kv => (kv.Key, Math.Round(kv.Value * msPerSample, 3))).ToList())).ToList();
     }
 
     /// <summary>The first Lua error the test script raised, from the game's console log, or null.</summary>
@@ -297,6 +317,12 @@ static class Stress
                 pt.AppendLine($"== {sc.Scene}: client {sc.CpuMsPerFrame:0.00} ms, local server {sc.ServerMsPerFrame:0.00} ms (left out below), waiting {sc.WaitMsPerFrame:0.00} ms per frame ({sc.Frames} frames)");
                 pt.AppendLine("  self:"); foreach (var (fn, ms) in sc.Self) pt.AppendLine($"    {ms,7:0.000}  {fn}");
                 pt.AppendLine("  inclusive:"); foreach (var (fn, ms) in sc.Inclusive) pt.AppendLine($"    {ms,7:0.000}  {fn}");
+                pt.AppendLine("  callers of the top self functions:");
+                foreach (var (fn, paths) in sc.Callers)
+                {
+                    pt.AppendLine($"    {fn}");
+                    foreach (var (path, ms) in paths) pt.AppendLine($"      {ms,7:0.000}  < {path}");
+                }
             }
             File.WriteAllText(Path.Combine(outDir, name + ".profile.txt"), pt.ToString());
         }

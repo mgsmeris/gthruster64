@@ -10,6 +10,7 @@ model_staging=1
 render_thread=1
 worker_pool=1
 threaded_bones=1
+light_cache=1
 
 # Not measured in game yet
 async_models=0
