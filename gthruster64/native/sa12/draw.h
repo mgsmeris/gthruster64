@@ -98,6 +98,8 @@ public:
     uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
     // counters
     uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0;
+    // render-thread timing (QueryPerformanceCounter ticks), reported every 10 s by Present
+    struct Prof { uint64_t drawMeshTicks = 0, recordTicks = 0, psoTicks = 0, presentTicks = 0, syncTicks = 0, cbBytes = 0; } prof;
     void (*log)(const char*, ...) = nullptr;
     // a draw that is not made: logged once per reason and shader pair
     void Skip(const char* why, const SnapshotTable& names, const Snapshot& s, int vsIndex, int psIndex)
@@ -347,6 +349,8 @@ public:
     // list's; pipelines, layouts and shaders come from caches keyed by 64-bit hashes.
     void Draw(Mesh* mesh, const CPrimList* lists, int n, const DrawState& st, ShaderManager& shaders, const SnapshotTable& names)
     {
+        LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
+        struct End { Prof& p; LARGE_INTEGER t0; ~End() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.recordTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } end{ prof, t0 };
         const Snapshot& s = *st.snap;
         bool fixedFunction = !s.UsesShaders();
         if (fixedFunction && !s.ffUsed) { Skip("no shaders and no fixed-function setup", names, s, st.vsIndex, st.psIndex); return; }
@@ -573,6 +577,7 @@ private:
     D3D12_GPU_VIRTUAL_ADDRESS ConstantBuffer(const int (*ci)[4], uint32_t cb, const float (*cf)[4], int constF)
     {
         uint64_t bytes = 272 + 16ull * uint64_t(constF > 0 ? constF : 1);
+        prof.cbBytes += bytes;
         Alloc a = Temp(nullptr, Stream::Align(bytes, 256), 256);
         memcpy(a.cpu, ci, 256);
         memcpy(a.cpu + 256, &cb, 4);
@@ -688,7 +693,10 @@ private:
         if (dsf == DXGI_FORMAT_UNKNOWN) { ds.DepthEnable = FALSE; ds.StencilEnable = FALSE; }
         d.SampleDesc.Count = 1;
         ComPtr<ID3D12PipelineState> p;
+        LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         HRESULT hr = dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
+        QueryPerformanceCounter(&t1);
+        prof.psoTicks += uint64_t(t1.QuadPart - t0.QuadPart);
         if (FAILED(hr))
         {
             char b[96];

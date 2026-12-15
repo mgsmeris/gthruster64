@@ -772,6 +772,9 @@ public:
     {
         ApiLock lock;      // the render thread presents while the main thread may upload
         if (!frame.dev) return;
+        LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
+        struct PresentEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PresentEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.presentTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } presentEnd{ render.prof, pt0 };
+        ReportFrameCost();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
             static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0;
@@ -794,6 +797,27 @@ public:
     // CShaderDeviceDx8::ResizeWindow, run from CheckDeviceLost at the end of Present: the
     // mode-change callbacks, the material system's textures released, the swap chain reset to
     // the new mode, the textures restored. A resizing (tools) window only takes the new mode.
+    // Every 10 s: where the render thread's frame goes (per frame averages)
+    void ReportFrameCost()
+    {
+        static ULONGLONG next = 0; static uint64_t frames = 0, lastDraws = 0, lastPsos = 0, lastSkipped = 0;
+        frames++;
+        ULONGLONG now = GetTickCount64();
+        if (now < next) return;
+        bool first = next == 0;
+        next = now + 10000;
+        Renderer::Prof p = render.prof;
+        render.prof = {};
+        uint64_t f = frames ? frames : 1;
+        LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+        auto ms = [&](uint64_t t) { return double(t) * 1000.0 / double(fq.QuadPart) / double(f); };
+        if (!first)
+            Say("shaderapi12: per frame over %llu frames: material draws %.2f ms (recording %.2f ms), pipelines made %.2f ms (%llu new), present %.2f ms, sync wait %.2f ms; %llu draws, %llu skipped, %.0f KB constants",
+                (unsigned long long)frames, ms(p.drawMeshTicks), ms(p.recordTicks), ms(p.psoTicks), (unsigned long long)(render.psoMade - lastPsos),
+                ms(p.presentTicks), ms(p.syncTicks), (unsigned long long)((render.draws - lastDraws) / f), (unsigned long long)((render.skipped - lastSkipped) / f),
+                double(p.cbBytes) / 1024.0 / double(f));
+        frames = 0; lastDraws = render.draws; lastPsos = render.psoMade; lastSkipped = render.skipped;
+    }
     void ApplyModeChange()
     {
         ShaderDeviceInfo_t m;
@@ -968,6 +992,8 @@ public:
     void DrawMesh(const DrawCall& d)
     {
         ApiLock lock;
+        LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
+        struct End { Renderer::Prof& p; LARGE_INTEGER t0; ~End() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.drawMeshTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } end{ device->render.prof, t0 };
         if (!material || !device->render.dev) return;
         if (IShaderUtil* u = Util())
             if (reinterpret_cast<const uint8_t*>(&u->GetConfig())[0x4B]) return;   // m_bSuppressRendering
@@ -1563,7 +1589,14 @@ public:
     bool DoRenderTargetsNeedSeparateDepthBuffer() const override { return false; }
     void FlushHardware() override {}
     // CMaterialSystem::BeginFrame (mat_forcehardwaresync): the CPU no more than one frame ahead
-    void ForceHardwareSync() override { if (device->frame.dev) device->frame.SyncPrevious(); }
+    void ForceHardwareSync() override
+    {
+        if (!device->frame.dev) return;
+        LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+        device->frame.SyncPrevious();
+        QueryPerformanceCounter(&t1);
+        device->render.prof.syncTicks += uint64_t(t1.QuadPart - t0.QuadPart);
+    }
     void EndFrame() override {}
     // CShaderAPIDx8::ResetRenderState / InitVertexAndPixelShaders: every shader constant to
     // zero, then the standard ones (c0 = (0, 1, 2, 0.5) builds w in every vertex shader, c1 the
