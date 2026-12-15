@@ -724,6 +724,7 @@ static bool TestDispShadow()
 }
 
 #include "loadscreen.h"
+#include "readahead.h"
 // Loading screen: the engine's own repaint (153FB0) and Repaint() run in the installed
 // engine.dll against the same recording objects and must make the same calls, less the two
 // left out on purpose. Then the hooks go into the installed modules and are driven: rate
@@ -920,6 +921,141 @@ static bool TestLoadScreen()
     expect(!hungWith, "a thread that ticks is not");
     expect(kept, "the close request stays in the queue");
     printf("loading screen: %s (%.0f ns per step mark)\n", bad ? "FAILED" : "same calls as the engine's repaint, rate limit and guards hold, window not hung", ns);
+    return bad == 0;
+}
+
+// Read-ahead: the imports of the installed filesystem_stdio.dll are swapped and called as it
+// calls them; what they return must be what Windows returns. The recorded list survives the
+// disk, and the readers cope with files that are gone or changed. Then a timing on real
+// files of the game, put out of the Windows cache first by opening them unbuffered.
+static bool TestReadAhead()
+{
+    namespace ra = readahead;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: read-ahead: %s\n", what); bad++; } };
+    const std::wstring game = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\";
+    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    if (!fs)
+    {
+        SetDllDirectoryW((game + L"bin\\win64").c_str());
+        fs = reinterpret_cast<unsigned char*>(LoadLibraryW((game + L"bin\\win64\\filesystem_stdio.dll").c_str()));
+        SetDllDirectoryW(nullptr);
+    }
+    const char* why = ra::Check(fs);
+    expect(!why, why ? why : "");
+    if (why) { printf("read-ahead: FAILED\n"); return false; }
+
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"gtra-" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring a = dir + L"a.bin", b = dir + L"b.bin";
+    std::string data(1000000, 0);
+    for (size_t i = 0; i < data.size(); i++) data[i] = static_cast<char>(i * 2654435761u >> 24);
+    for (auto& p : { a, b }) { FILE* f = _wfopen(p.c_str(), L"wb"); fwrite(data.data(), 1, data.size(), f); fclose(f); }
+
+    expect(!ra::Install(fs), "imports swapped");
+    expect(ra::Check(fs) != nullptr, "and not swapped twice");
+    auto read = *reinterpret_cast<decltype(&ReadFile)*>(fs + ra::RvaReadFile);
+    auto openA = *reinterpret_cast<decltype(&CreateFileA)*>(fs + ra::RvaCreateFileA);
+    auto openW = *reinterpret_cast<decltype(&CreateFileW)*>(fs + ra::RvaCreateFileW);
+    auto close = *reinterpret_cast<decltype(&CloseHandle)*>(fs + ra::RvaCloseHandle);
+    std::vector<char> buf(data.size() + 16);
+    DWORD got = 0;
+    HANDLE early = CreateFileW(b.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr);       // like a mounted pack
+    ra::StartRecording();
+    HANDLE h = openA(std::string(a.begin(), a.end()).c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr);
+    OVERLAPPED ov{}; ov.Offset = 300000;
+    expect(read(h, buf.data(), 1000, &got, &ov) && got == 1000 && !memcmp(buf.data(), data.data() + 300000, 1000), "read at an offset: same bytes");
+    SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+    expect(read(h, buf.data(), 500, &got, nullptr) && got == 500 && !memcmp(buf.data(), data.data(), 500), "read at the file position: same bytes");
+    expect(read(h, buf.data(), 500, &got, nullptr) && got == 500 && !memcmp(buf.data(), data.data() + 500, 500), "the position moves as before");
+    ov.Offset = 2000000;
+    expect(!read(h, buf.data(), 10, &got, &ov) && GetLastError() == ERROR_HANDLE_EOF, "a read past the end fails as before");
+    close(h);
+    expect(openW((dir + L"none").c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, "a missing file fails as before");
+    expect(read(early, buf.data(), static_cast<DWORD>(data.size()), &got, nullptr) && got == data.size() && !memcmp(buf.data(), data.data(), data.size()), "a handle from before the load: same bytes");
+    CloseHandle(early);
+    ra::List l = ra::StopRecording();
+    expect(l.files.size() == 2 && l.entries.size() == 2 + 4 && l.entries[0].block == 1 && l.entries[1].block == 0 && l.entries[2].file == 1, "blocks noted once, in order");
+    ra::Remove();
+    expect(!ra::Check(fs), "removal restores the imports");
+
+    std::wstring list = dir + L"list.gra";
+    ra::List back;
+    expect(ra::Save(list.c_str(), l) && ra::Load(list.c_str(), back) && back.files == l.files && back.entries.size() == l.entries.size() &&
+           !memcmp(back.entries.data(), l.entries.data(), l.entries.size() * sizeof(ra::Entry)), "the list comes back from disk");
+    HANDLE t = CreateFileW(list.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    SetFilePointer(t, -3, nullptr, FILE_END); SetEndOfFile(t); CloseHandle(t);
+    expect(!ra::Load(list.c_str(), back) && back.files.empty(), "a damaged list is refused");
+
+    ra::Run run;
+    run.list = l;
+    run.list.files.push_back(dir + L"none"); run.list.entries.push_back({ 2, 0 }); run.list.entries.push_back({ 0, 9999 });
+    t = CreateFileW(b.c_str(), GENERIC_WRITE, 7, nullptr, OPEN_EXISTING, 0, nullptr);                    // b shrank since
+    SetFilePointer(t, 100, nullptr, FILE_BEGIN); SetEndOfFile(t); CloseHandle(t);
+    ra::g_stop = false;
+    ra::ReadBlocks(run);
+    expect(run.missing == 1 && run.bytes > 0 && run.bytes < data.size() + 200, "missing and changed files are passed over");
+    DeleteFileW(a.c_str()); DeleteFileW(b.c_str()); DeleteFileW(list.c_str());
+
+    // the whole path: record a load, write the list, read it ahead in the next load
+    swprintf_s(ra::g_dir, L"%slists\\", dir.c_str()); wcscpy_s(ra::g_maps, (game + L"garrysmod\\maps\\").c_str());
+    fakeload::g_text.clear(); ra::g_log = fakeload::Log;
+    auto wait = [](auto done) { for (int i = 0; i < 400 && !done(); i++) Sleep(25); };
+    ra::Start("gm_construct");
+    ra::NoteRead(INVALID_HANDLE_VALUE, 0, 0);
+    { HANDLE c = CreateFileW((game + L"garrysmod\\maps\\gm_construct.bsp").c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr); ra::NoteRead(c, 0, 5000000); CloseHandle(c); }
+    wait([] { return !ra::g_run.load(); });
+    ra::End(true);
+    wait([] { return fakeload::g_text.find("saved") != std::string::npos; });
+    ra::List made;
+    expect(ra::Load(ra::ListPath("gm_construct").c_str(), made) && made.entries.size() == 20, "a completed load leaves its list");
+    ra::Start("gm_construct");
+    wait([] { return !ra::g_run.load(); });
+    ra::End(false);
+    expect(fakeload::g_text.find("20 of 20 blocks") != std::string::npos, "the next load reads it ahead");
+    expect(ra::ListPath("../x:y").find(L"..") == std::wstring::npos || ra::ListPath("../x:y").find(L"___x_y") != std::wstring::npos, "a map name cannot leave the folder");
+    Sleep(100);
+    DeleteFileW(ra::ListPath("gm_construct").c_str()); ra::g_dir[wcslen(ra::g_dir) - 1] = 0; RemoveDirectoryW(ra::g_dir); RemoveDirectoryW(dir.c_str());
+
+    // timing: the game's largest packs, 256 MB of 256 KB blocks, cold, then read ahead, then read
+    ra::Run big;
+    WIN32_FIND_DATAW d;
+    HANDLE ff = FindFirstFileW((game + L"garrysmod\\*.vpk").c_str(), &d);
+    if (ff != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            uint32_t blocks = static_cast<uint32_t>(((uint64_t(d.nFileSizeHigh) << 32) + d.nFileSizeLow) / ra::Block);
+            big.list.files.push_back(game + L"garrysmod\\" + d.cFileName);
+            for (uint32_t k = 0; k < blocks && big.list.entries.size() < 1024; k++) big.list.entries.push_back({ static_cast<uint32_t>(big.list.files.size() - 1), k });
+        } while (big.list.entries.size() < 1024 && FindNextFileW(ff, &d));
+        FindClose(ff);
+    }
+    auto evict = [&] { for (auto& n : big.list.files) { HANDLE e = CreateFileW(n.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr); if (e != INVALID_HANDLE_VALUE) CloseHandle(e); } };
+    auto gameReads = [&](uint64_t& sum)
+    {
+        static char part[ra::Block]; LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q0);
+        uint32_t open = ra::NoFile; HANDLE f = INVALID_HANDLE_VALUE; sum = 0;
+        for (auto& e : big.list.entries)
+        {
+            if (e.file != open) { if (f != INVALID_HANDLE_VALUE) CloseHandle(f); f = CreateFileW(big.list.files[e.file].c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr); open = e.file; }
+            OVERLAPPED o{}; uint64_t off = uint64_t(e.block) * ra::Block; o.Offset = DWORD(off); o.OffsetHigh = DWORD(off >> 32);
+            DWORD n = 0; ReadFile(f, part, ra::Block, &n, &o);
+            for (DWORD k = 0; k + 8 <= n; k += 512) { uint64_t v; memcpy(&v, part + k, 8); sum = sum * 31 + v; }
+        }
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        QueryPerformanceCounter(&q1);
+        return double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(fq.QuadPart);
+    };
+    uint64_t s1 = 0, s2 = 0;
+    evict(); double cold = gameReads(s1);
+    evict(); ra::g_stop = false;
+    { std::thread t1([&] { ra::ReadBlocks(big); }), t2([&] { ra::ReadBlocks(big); }); t1.join(); t2.join(); }
+    double warm = gameReads(s2);
+    expect(s1 == s2 && s1, "same contents with and without read-ahead");
+    printf("read-ahead: %s (%zu blocks of 256 KB: %.0f ms as first read, %.0f ms after read-ahead)\n", bad ? "FAILED" : "same results through the imports, list kept, missing and changed files passed over",
+           big.list.entries.size(), cold, warm);
     return bad == 0;
 }
 
@@ -2311,7 +2447,7 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
-    bool loadOk = TestLoadScreen();
+    bool loadOk = TestLoadScreen() & TestReadAhead();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();
