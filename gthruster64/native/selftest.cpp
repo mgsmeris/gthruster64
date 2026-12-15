@@ -886,6 +886,93 @@ static bool TestLightCache()
     return bad == 0;
 }
 
+#include "physsqrt.h"
+#include <thread>
+#include <atomic>
+#include <vector>
+// IVP inverse square root: the installed vphysics.dll is mapped (a private copy, its code
+// made executable: both functions only read two constants next to them), and the shipped
+// float entry (6EDB0) and the rewrite are run on every one of the 2^32 float bit patterns
+// under the default MXCSR, and a sample under DAZ/FTZ and the other rounding modes; the
+// shipped double function (6ECF0) and Newton() on random doubles of every kind. Every
+// result must be the same bits. Then both entries are hooked in the copy, called through,
+// and removed.
+static bool TestPhysSqrt()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: physics inverse sqrt: %s\n", what); bad++; } };
+    HMODULE img;
+    unsigned char* vp = CopyImage(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\vphysics.dll", img);
+    expect(vp != nullptr, "installed vphysics.dll maps");
+    if (!vp) { printf("physics inverse sqrt: FAILED\n"); return false; }
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(vp + reinterpret_cast<IMAGE_DOS_HEADER*>(vp)->e_lfanew);
+    const size_t size = nt->OptionalHeader.SizeOfImage;
+    DWORD old; VirtualProtect(vp, size, PAGE_EXECUTE_READWRITE, &old);
+    const char* why = physsqrt::CheckSite(vp);
+    expect(!why, why ? why : "");
+    if (why) { printf("physics inverse sqrt: FAILED\n"); VirtualFree(vp, 0, MEM_RELEASE); FreeLibrary(img); return false; }
+    using FF = float (*)(float);
+    using DD = double (*)(double);
+    const FF origF = reinterpret_cast<FF>(vp + physsqrt::RvaIsqrtF);
+    const DD origD = reinterpret_cast<DD>(vp + physsqrt::RvaIsqrt);
+
+    std::atomic<uint64_t> diff{0}, checked{0};
+    const int nth = std::thread::hardware_concurrency() ? int(std::thread::hardware_concurrency()) : 1;
+    for (unsigned csr : { 0u, 0x8040u, 0x2000u, 0x4000u, 0x6000u })
+    {
+        std::vector<std::thread> th;
+        for (int t = 0; t < nth; t++)
+            th.emplace_back([&, t, csr]
+            {
+                _mm_setcsr((_mm_getcsr() & ~0xE040u) | csr);
+                uint64_t d = 0, n = 0;
+                const uint64_t step = csr ? 61ull * nth : uint64_t(nth);   // every pattern under the default mode
+                for (uint64_t u = t; u < 0x100000000ull; u += step, n++)
+                {
+                    float x, a, b; const uint32_t ui = uint32_t(u); memcpy(&x, &ui, 4);
+                    a = origF(x); b = physsqrt::IsqrtFloat(x);
+                    if (memcmp(&a, &b, 4)) d++;
+                }
+                uint64_t r = 0x9E3779B97F4A7C15ull * (t + 1) + csr;
+                for (int i = 0; i < 1000000; i++, n++)
+                {
+                    r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+                    double x; uint64_t xb = r;
+                    if (i & 1) xb = (xb & 0x800FFFFFFFFFFFFFull) | (uint64_t(0x3FF - 80 + (r >> 52) % 160) << 52);   // |x| in 2^-80..2^80
+                    memcpy(&x, &xb, 8);
+                    const double a = origD(x), b = physsqrt::Newton(x);
+                    if (memcmp(&a, &b, 8)) d++;
+                }
+                diff += d; checked += n;
+            });
+        for (auto& x : th) x.join();
+    }
+    expect(diff == 0, "every float and double input gives the same bits as the shipped functions");
+
+    // Speed: a dependent chain (each input waits on the last result, like the solvers) and
+    // independent calls, over lengths a collision pass sees.
+    static float in[4096];
+    for (int i = 0; i < 4096; i++) in[i] = 1e-3f + float(i) * float(i) * 0.37f;
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    auto chain = [&](FF fn) { float acc = 0; QueryPerformanceCounter(&a); for (int k = 0; k < 200; k++) for (int i = 0; i < 4096; i++) acc = fn(in[i] + acc * 1e-30f); QueryPerformanceCounter(&b); volatile float sink = acc; (void)sink; return double(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / (200.0 * 4096); };
+    auto spread = [&](FF fn) { float acc = 0; QueryPerformanceCounter(&a); for (int k = 0; k < 200; k++) for (int i = 0; i < 4096; i++) acc += fn(in[i]); QueryPerformanceCounter(&b); volatile float sink = acc; (void)sink; return double(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / (200.0 * 4096); };
+    const double c0 = chain(origF), c1 = chain(&physsqrt::IsqrtFloat), s0 = spread(origF), s1 = spread(&physsqrt::IsqrtFloat);
+
+    // Hooked in the copy: calls through both entries run the rewrite; removal restores them.
+    unsigned char* mem = vp + size - 64;   // our copy's last bytes stand in for the stub page
+    expect(physsqrt::HookSite(vp, mem), "hook goes in");
+    expect(physsqrt::CheckSite(vp) != nullptr, "a rewritten entry is not rewritten again");
+    expect(vp[physsqrt::RvaIsqrtF] == 0xE9 && vp[physsqrt::RvaIsqrt] == 0xE9, "both entries jump to the stubs");
+    const float hf = origF(2.0f), wf = physsqrt::IsqrtFloat(2.0f);
+    const double hd = origD(3.0), wd = physsqrt::Newton(3.0);
+    expect(!memcmp(&hf, &wf, 4) && !memcmp(&hd, &wd, 8), "calls through the entries run the rewrite");
+    expect(physsqrt::Unhook(vp) && !physsqrt::CheckSite(vp), "removal restores the original bytes");
+    VirtualFree(vp, 0, MEM_RELEASE); FreeLibrary(img);
+    printf("physics inverse sqrt: %s (%llu inputs identical; float entry %.1f -> %.1f ns chained, %.1f -> %.1f ns independent)\n",
+           bad ? "FAILED" : "shipped functions and rewrite give the same bits", static_cast<unsigned long long>(checked.load()), c0, c1, s0, s1);
+    return bad == 0;
+}
+
 #include "jitstat.h"
 // The JIT monitor on a real LuaJIT state from the installed lua_shared: a numeric loop
 // compiles (live traces), a loop LuaJIT 2.1.0-beta3 cannot compile is penalised, and the
@@ -1195,7 +1282,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
-    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache();
+    bool shadowOk = TestShadowStat() & TestDispShadow() & TestLightCache() & TestPhysSqrt();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
     bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && jitOk && newVmOk;
