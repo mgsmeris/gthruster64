@@ -2330,7 +2330,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
                 {
                     g_sa12On = ok;
                     Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
-                    if (ok) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
+                    static std::atomic<bool> labels{ false };
+                    if (ok && !labels.exchange(true)) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
                 }, [](const char* line) { Log("%s", line); }, why, sizeof why))
                 Log("shaderapi_d3d12: %s", why);
             else Log("shaderapi_d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);

@@ -1614,7 +1614,63 @@ public:
 
     // ---- the shaders' command buffers (CBaseVSShader's dynamic state, CCommandBufferBuilder)
     ShaderAPITextureHandle_t stdTex[TEXTURE_MAX_STD_TEXTURES] = {};
-    void SetStandardTextureHandle(StandardTextureId_t id, ShaderAPITextureHandle_t h) override { if (int(id) >= 0 && int(id) < TEXTURE_MAX_STD_TEXTURES) stdTex[id] = h; }
+    void SetStandardTextureHandle(StandardTextureId_t id, ShaderAPITextureHandle_t h) override
+    {
+        if (int(id) < 0 || int(id) >= TEXTURE_MAX_STD_TEXTURES) return;
+        stdTex[id] = h;
+        Say("shaderapi12: standard texture %d registered: handle %llu", int(id), (unsigned long long)h);
+    }
+    // CShaderAPIDx8::BindStandardTexture, used by the shaders' calls and their command buffers:
+    // the handle the material system registered; else the material system's own binding
+    // (lightmaps, frame buffer copies); and for the constant textures, if neither gives a
+    // texture, one made here with the material system's texel values. Each id's route is logged once.
+    ShaderAPITextureHandle_t ownStd[TEXTURE_MAX_STD_TEXTURES] = {};
+    uint8_t stdLogged[TEXTURE_MAX_STD_TEXTURES] = {};
+    ShaderAPITextureHandle_t OwnStandardTexture(StandardTextureId_t id)
+    {
+        if (ownStd[id]) return ownStd[id];
+        unsigned char t[4] = { 0, 0, 0, 255 };     // B, G, R, A
+        ImageFormat f = IMAGE_FORMAT_BGRA8888;
+        switch (id)
+        {
+        case TEXTURE_WHITE: t[0] = t[1] = t[2] = 255; break;
+        case TEXTURE_BLACK: break;
+        case TEXTURE_GREY: t[0] = t[1] = t[2] = 128; break;
+        case TEXTURE_GREY_ALPHA_ZERO: t[0] = t[1] = t[2] = 128; t[3] = 0; break;
+        case TEXTURE_NORMALMAP_FLAT: t[0] = 255; t[1] = 127; t[2] = 127; break;
+        default: return 0;
+        }
+        if (!device->tex.dev) return 0;
+        ShaderAPITextureHandle_t h = T().Create(1, 1, 1, f, 1, 0, "[gthruster64 standard texture]");
+        if (!h) return 0;
+        ShaderAPITextureHandle_t keep = modify;
+        modify = h;
+        TexImage2D(0, 0, f, 0, 1, 1, f, false, t);
+        modify = keep;
+        return ownStd[id] = h;
+    }
+    void BindStd(Sampler_t s, StandardTextureId_t id)
+    {
+        if (int(id) < 0 || int(id) >= TEXTURE_MAX_STD_TEXTURES) return;
+        const char* route;
+        if (stdTex[id]) { BindTexture(s, stdTex[id]); route = "registered handle"; }
+        else
+        {
+            int si = int(s);
+            if (si >= 0 && si < 16 && bound[si]) { bound[si] = 0; texVersion++; }   // so "nothing bound" is seen
+            if (IShaderUtil* u = Util()) u->BindStandardTexture(s, id);
+            route = "material system";
+            if (si >= 0 && si < 16 && !T().Get(bound[si]))
+                if (ShaderAPITextureHandle_t own = OwnStandardTexture(id)) { BindTexture(s, own); route = "made here (nothing was bound)"; }
+        }
+        if (!stdLogged[id])
+        {
+            stdLogged[id] = 1;
+            int si = int(s);
+            Texture* t = si >= 0 && si < 16 ? T().Get(bound[si]) : nullptr;
+            Say("shaderapi12: standard texture %d on sampler %d: %s; bound %s %dx%d", int(id), si, route, t ? t->name.c_str() : "nothing", t ? t->width : 0, t ? t->height : 0);
+        }
+    }
     void ExecuteCommandBuffer(uint8* p) override
     {
         auto I = [](const uint8* q, int k) { int v; memcpy(&v, q + k * 4, 4); return v; };
@@ -1638,8 +1694,7 @@ public:
             {
                 int smp = I(p, 1), id = I(p, 2);
                 p += 12;
-                if (id >= 0 && id < TEXTURE_MAX_STD_TEXTURES && stdTex[id]) BindTexture(Sampler_t(smp), stdTex[id]);
-                else if (IShaderUtil* u = Util()) u->BindStandardTexture(Sampler_t(smp), StandardTextureId_t(id));
+                BindStd(Sampler_t(smp), StandardTextureId_t(id));
                 break;
             }
             case CBCMD_BIND_SHADERAPI_TEXTURE_HANDLE:
@@ -1822,11 +1877,7 @@ public:
         if (int(s) >= 0 && int(s) < 4 && bound[16 + s] != h) { bound[16 + s] = h; texVersion++; }
     }
     // CShaderAPIDx8::BindStandardTexture: the handle the material system registered, else its own binding
-    void BindStandardTexture(Sampler_t s, StandardTextureId_t id) override
-    {
-        if (int(id) >= 0 && int(id) < TEXTURE_MAX_STD_TEXTURES && stdTex[id]) BindTexture(s, stdTex[id]);
-        else if (IShaderUtil* u = Util()) u->BindStandardTexture(s, id);
-    }
+    void BindStandardTexture(Sampler_t s, StandardTextureId_t id) override { BindStd(s, id); }
     void BindStandardVertexTexture(VertexTextureSampler_t s, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->BindStandardVertexTexture(s, id); }
     void GetStandardTextureDimensions(int* w, int* h, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->GetStandardTextureDimensions(w, h, id); }
 
