@@ -41,7 +41,9 @@ struct NvJitCounts
 };
 
 // GC phases reported to the timer, in the order the atomic phase runs them.
-enum { NvAtomic, NvRemark, NvRoots, NvGrayAgain, NvSeparate, NvMmudata, NvClearWeak, NvStrResize, NvPhases };
+// NvStep and NvFullGc are whole collector calls; NvPropagate..NvFinalize are the parts of a step.
+enum { NvAtomic, NvRemark, NvRoots, NvGrayAgain, NvSeparate, NvMmudata, NvClearWeak, NvStrResize,
+       NvStep, NvFullGc, NvPropagate, NvSweepStr, NvSweep, NvFinalize, NvPhases };
 
 extern "C" void NewVmGcTimer(void (*fn)(lua_State* L, int phase, uint64_t ticks));
 extern "C" void NewVmJitAbort(void (*fn)(const NvAbort* a));

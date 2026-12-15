@@ -83,8 +83,33 @@ static std::string Scenario(const Fns& f, int n, void (*inspect)(lua_State*) = n
 static GmodGcState g_seen;
 static void Inspect(lua_State* L) { gmod_gcstate(L, &g_seen, 0); }
 
-static uint64_t g_phase[GMOD_GCT__MAX];
-static void Timer(lua_State*, int phase, uint64_t ticks) { if (phase >= 0 && phase < GMOD_GCT__MAX) g_phase[phase] += ticks; }
+static uint64_t g_phase[GMOD_GCT__MAX], g_calls[GMOD_GCT__MAX];
+static void Timer(lua_State*, int phase, uint64_t ticks) { if (phase >= 0 && phase < GMOD_GCT__MAX) { g_phase[phase] += ticks; g_calls[phase]++; } }
+
+// A garbage-heavy workload run on incremental steps only (no full collection): tables,
+// strings and userdata with a __gc that counts. Returns what Lua computed.
+static std::string StepWorkload(bool timed)
+{
+    memset(g_phase, 0, sizeof g_phase); memset(g_calls, 0, sizeof g_calls);
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+    if (timed) gmod_set_gctimer(Timer);
+    const char* chunk =
+        "local fin = 0\n"
+        "local mt = { __gc = function() fin = fin + 1 end }\n"
+        "local keep, sum = {}, 0\n"
+        "for i = 1, 400000 do\n"
+        "  local t = { i, i * 2, s = 'k' .. (i % 5000) }\n"
+        "  sum = sum + t[2] + #t.s\n"
+        "  if i % 50 == 0 then local u = newproxy(true); getmetatable(u).__gc = mt.__gc end\n"
+        "  if i % 1000 == 0 then keep[#keep + 1] = t end\n"
+        "end\n"
+        "return sum .. ' ' .. #keep .. ' ' .. fin";
+    std::string out = luaL_dostring(L, chunk) == 0 ? lua_tostring(L, -1) : std::string("error: ") + lua_tostring(L, -1);
+    gmod_set_gctimer(nullptr);
+    lua_close(L);
+    return out;
+}
 
 // Ticks of the finalizer walk in one full collection with n live userdata.
 static uint64_t WalkTicks(int n, bool move)
@@ -145,7 +170,7 @@ static int Test(HMODULE stock)
         lua_State* L = luaL_newstate();
         luaL_openlibs(L);
         luaL_dostring(L, "W = {} for i = 1, 3 do W[i] = setmetatable({}, {__mode = 'k'}) end");
-        memset(g_phase, 0, sizeof g_phase);
+        memset(g_phase, 0, sizeof g_phase); memset(g_calls, 0, sizeof g_calls);
         gmod_set_gctimer(Timer);
         lua_gc(L, LUA_GCCOLLECT, 0);
         gmod_set_gctimer(nullptr);
@@ -154,7 +179,28 @@ static int Test(HMODULE stock)
         for (int p = 0; p < GMOD_GCT_STRRESIZE; p++) all &= g_phase[p] > 0;
         expect(all && g_phase[GMOD_GCT_ATOMIC] >= g_phase[GMOD_GCT_SEPARATE], "every atomic sub-phase timed, inside the atomic total");
         expect(st.weak >= 3, "weak tables seen after atomic: " + std::to_string(st.weak));
+        snprintf(line, sizeof line, "%llu full, %llu steps, %llu atomic", (unsigned long long)g_calls[GMOD_GCT_FULLGC],
+                 (unsigned long long)g_calls[GMOD_GCT_STEP], (unsigned long long)g_calls[GMOD_GCT_ATOMIC]);
+        expect(g_calls[GMOD_GCT_FULLGC] == 1 && g_phase[GMOD_GCT_FULLGC] >= g_phase[GMOD_GCT_ATOMIC] && g_calls[GMOD_GCT_STEP] == 0,
+               std::string("a full collection is timed once as a whole, its atomic phase inside it, and is not counted as a step: ") + line);
         lua_close(L);
+    }
+    {
+        // incremental steps: each part timed, the parts inside the steps, results unchanged
+        // the finalizer count (third number) is left out: LuaJIT 2.1 seeds each state's string hash
+        // at random, which moves the collector's pacing, so how many finalizers have run by the end
+        // differs between two untimed runs as well
+        auto computed = [](const std::string& s) { return s.substr(0, s.rfind(' ')); };
+        std::string plain = StepWorkload(false), timed = StepWorkload(true);
+        uint64_t parts = g_phase[GMOD_GCT_PROPAGATE] + g_phase[GMOD_GCT_SWEEPSTR] + g_phase[GMOD_GCT_SWEEP] +
+                         g_phase[GMOD_GCT_FINALIZE] + g_phase[GMOD_GCT_ATOMIC], steps = g_phase[GMOD_GCT_STEP];
+        bool finalized = std::stoll(timed.substr(timed.rfind(' ') + 1)) > 0;
+        expect(computed(plain) == computed(timed) && plain.rfind("error", 0) != 0 && finalized, "same results with the step timers on, finalizers run: " + timed);
+        bool each = g_calls[GMOD_GCT_STEP] > 0 && g_phase[GMOD_GCT_PROPAGATE] > 0 && g_phase[GMOD_GCT_SWEEPSTR] > 0 &&
+                    g_phase[GMOD_GCT_SWEEP] > 0 && g_phase[GMOD_GCT_FINALIZE] > 0 && g_calls[GMOD_GCT_ATOMIC] > 0 && g_calls[GMOD_GCT_FULLGC] == 0;
+        snprintf(line, sizeof line, "%llu steps, %llu atomic; parts %.2f M ticks of %.2f M in the steps (%.0f%%)",
+                 (unsigned long long)g_calls[GMOD_GCT_STEP], (unsigned long long)g_calls[GMOD_GCT_ATOMIC], parts / 1e6, steps / 1e6, steps ? 100.0 * parts / steps : 0.0);
+        expect(each && parts <= steps && parts * 10 >= steps * 7, std::string("every part of a step timed, the parts within the step total: ") + line);
     }
 
     // 3. JIT monitor: a closure in a loop (FNEW is not compiled) aborts until blacklisted

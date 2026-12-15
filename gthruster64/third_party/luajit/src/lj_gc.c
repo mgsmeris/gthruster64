@@ -761,12 +761,57 @@ static size_t gc_onestep(lua_State *L)
   }
 }
 
+#if LUAJIT_GMOD
+/* Phase timer of a GC state (the atomic state reports its own sub-phases). */
+static int gmod_statephase(int state)
+{
+  switch (state) {
+  case GCSpause: case GCSpropagate: return GMOD_GCT_PROPAGATE;
+  case GCSsweepstring: return GMOD_GCT_SWEEPSTR;
+  case GCSsweep: return GMOD_GCT_SWEEP;
+  case GCSfinalize: return GMOD_GCT_FINALIZE;
+  default: return -1;
+  }
+}
+/* When the GC state has changed (or with force): report the time spent in
+** the previous state and start timing the current one. One clock read per
+** state change, not per object. */
+static void gmod_statelap(lua_State *L, int *st, uint64_t *t, int force)
+{
+  int now = G(L)->gc.state;
+  if (*t && (force || now != *st)) {
+    uint64_t t_ = gmod_ticks();
+    int ph = gmod_statephase(*st);
+    if (ph >= 0) gmod_gctime(L, ph, t_ - *t);
+    *t = t_; *st = now;
+  }
+}
+static int gc_step_untimed(lua_State *L);
+/* Perform a limited amount of incremental GC steps; timed as a whole when
+** the module asks for it. */
+int LJ_FASTCALL lj_gc_step(lua_State *L)
+{
+  uint64_t t0;
+  int r;
+  if (!gmod_gctimer) return gc_step_untimed(L);
+  t0 = gmod_ticks();
+  r = gc_step_untimed(L);
+  gmod_gctime(L, GMOD_GCT_STEP, gmod_ticks() - t0);
+  return r;
+}
+static int gc_step_untimed(lua_State *L)
+#else
 /* Perform a limited amount of incremental GC steps. */
 int LJ_FASTCALL lj_gc_step(lua_State *L)
+#endif
 {
   global_State *g = G(L);
   GCSize lim;
   int32_t ostate = g->vmstate;
+#if LUAJIT_GMOD
+  int gst = g->gc.state;
+  uint64_t gt = gmod_gctimer ? gmod_ticks() : 0;
+#endif
   setvmstate(g, GC);
   lim = (GCSTEPSIZE/100) * g->gc.stepmul;
   if (lim == 0)
@@ -775,12 +820,18 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
     g->gc.debt += g->gc.total - g->gc.threshold;
   do {
     lim -= (GCSize)gc_onestep(L);
+#if LUAJIT_GMOD
+    gmod_statelap(L, &gst, &gt, g->gc.state == GCSpause);
+#endif
     if (g->gc.state == GCSpause) {
       g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
       g->vmstate = ostate;
       return 1;  /* Finished a GC cycle. */
     }
   } while (sizeof(lim) == 8 ? ((int64_t)lim > 0) : ((int32_t)lim > 0));
+#if LUAJIT_GMOD
+  gmod_statelap(L, &gst, &gt, 1);
+#endif
   if (g->gc.debt < GCSTEPSIZE) {
     g->gc.threshold = g->gc.total + GCSTEPSIZE;
     g->vmstate = ostate;
@@ -819,6 +870,9 @@ void lj_gc_fullgc(lua_State *L)
 {
   global_State *g = G(L);
   int32_t ostate = g->vmstate;
+#if LUAJIT_GMOD
+  uint64_t t0 = gmod_gctimer ? gmod_ticks() : 0;
+#endif
   setvmstate(g, GC);
   if (g->gc.state <= GCSatomic) {  /* Caught somewhere in the middle. */
     setmref(g->gc.sweep, &g->gc.root);  /* Sweep everything (preserving it). */
@@ -837,6 +891,9 @@ void lj_gc_fullgc(lua_State *L)
   do { gc_onestep(L); } while (g->gc.state != GCSpause);
   g->gc.threshold = (g->gc.estimate/100) * g->gc.pause;
   g->vmstate = ostate;
+#if LUAJIT_GMOD
+  if (t0) gmod_gctime(L, GMOD_GCT_FULLGC, gmod_ticks() - t0);
+#endif
 }
 
 /* -- Write barriers ------------------------------------------------------ */

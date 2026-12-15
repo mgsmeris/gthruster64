@@ -49,7 +49,7 @@ struct Frame
     uint32_t shadersFromCache;  // shader combos loaded from the disk cache in this frame
     uint32_t pipelinesMade;     // new pipeline states
     uint32_t constantKB;        // constant data uploaded
-    uint32_t pad;
+    float gcMs;                 // Lua collector steps and full collections in this frame (LuaJIT 2.1 VM; every Lua state on the game thread)
 };
 
 enum EventKind : uint32_t

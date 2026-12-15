@@ -22,6 +22,12 @@ enum {
   GMOD_GCT_MMUDATA,	/* Marking what is to be finalized. */
   GMOD_GCT_CLEARWEAK,	/* Clearing weak tables. */
   GMOD_GCT_STRRESIZE,	/* String table resize (not part of atomic). */
+  GMOD_GCT_STEP,	/* One incremental step (lj_gc_step): the parts below. */
+  GMOD_GCT_FULLGC,	/* One full collection (lj_gc_fullgc, collectgarbage()). */
+  GMOD_GCT_PROPAGATE,	/* Part of a step: marking (cycle start, gray objects). */
+  GMOD_GCT_SWEEPSTR,	/* Part of a step: string table sweep. */
+  GMOD_GCT_SWEEP,	/* Part of a step: object sweep (and string table resize). */
+  GMOD_GCT_FINALIZE,	/* Part of a step: __gc finalizers, their Lua included. */
   GMOD_GCT__MAX
 };
 

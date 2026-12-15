@@ -1937,7 +1937,9 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
         if (!_wfopen_s(&f, (dir + L"/gthruster64-dll.log").c_str(), L"r") && f) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
     }
     auto lineOf = [&](const char* what) { size_t at = log.find(what); return at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at); };
-    expect(sites == 8 && log.find("GC timing: inside the new VM (8 phases)") != std::string::npos,
+    // the VM's phase timers: the atomic phase and its parts, string table resize, whole steps and
+    // full collections, and the parts of a step (newvm.h NvPhases)
+    expect(sites == 14 && log.find("GC timing: inside the new VM (14 phases)") != std::string::npos,
            "GC phases timed inside the VM (" + std::to_string(sites) + " sites, none patched in lua_shared)");
     std::string sep = lineOf("atomic.separate udata"), relink = lineOf("relink (in the VM): ");
     expect(!sep.empty(), "finalizer walk timed: " + (sep.empty() ? std::string("no line") : sep));

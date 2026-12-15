@@ -452,6 +452,11 @@ static unsigned char* AllocNear(unsigned char* base, size_t size)
 
 // New VM: its GC phases arrive here (game thread, inside the GC) and count as sites.
 static int g_vmSite0 = -1;   // first of the phase sites
+// Lua collector time per frame (new VM: its step and full-collection timers), for the 30 s
+// summary and the telemetry frame. Game thread only.
+struct GcFrames { uint64_t frames; double ms, worst; uint64_t over1, over2, over5; };
+static GcFrames g_gcFrames;
+static double g_frameGcMs;
 static void OnVmGcPhase(lua_State* L, int phase, uint64_t ticks)
 {
     g_timerL = L;
@@ -469,7 +474,8 @@ static void PatchGcSites()
         // the new VM times its own phases (lj_gc.c): no call sites in lua_shared to patch
         if (g_tscMs == 0) g_tscMs = CalibrateTsc();
         static const char* const labels[NvPhases] = { "atomic", "atomic.remark", "atomic.roots", "atomic.grayagain",
-            "atomic.separate udata", "atomic.mark finalizers", "atomic.clear weak", "string table resize" };
+            "atomic.separate udata", "atomic.mark finalizers", "atomic.clear weak", "string table resize",
+            "step", "full collection", "step.propagate", "step.sweep strings", "step.sweep", "step.finalize" };
         g_vmSite0 = g_nSites;
         for (auto l : labels) strncpy_s(g_sites[g_nSites++].label, l, _TRUNCATE);
         NewVmGcTimer(OnVmGcPhase);
@@ -622,6 +628,12 @@ static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
         NvGc st;
         NewVmGcState(reinterpret_cast<lua_State*>(L), &st, false);
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d", st.total / 1048576.0, st.strnum, st.pause, st.stepmul);
+        GcFrames& w = g_gcFrames;
+        if (w.frames)
+            Log("GC per frame: %llu frames, %.3f ms average, worst %.2f ms; frames with >= 1 ms: %llu, >= 2 ms: %llu, >= 5 ms: %llu",
+                static_cast<unsigned long long>(w.frames), w.ms / w.frames, w.worst, static_cast<unsigned long long>(w.over1),
+                static_cast<unsigned long long>(w.over2), static_cast<unsigned long long>(w.over5));
+        w = {};
     }
     if (g)
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d",
@@ -1233,6 +1245,7 @@ static void TelemetryFrame(double gameMs)
     r.qpcEnd = now.QuadPart;
     r.frameMs = last.QuadPart ? float(double(now.QuadPart - last.QuadPart) * 1000.0 / double(g_tm->header.qpcFrequency)) : 0.0f;
     r.gameMs = float(gameMs);
+    r.gcMs = float(g_frameGcMs);
     static int searches = 0;
     if (!g_vpEndframe && searches < 600 && (++searches % 60) == 1) g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
     if (g_vpEndframe) r.renderWaitMs = float(g_vp.prev(g_vpEndframe));
@@ -1267,6 +1280,20 @@ static void HitchCheck()
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     bool hitch = !first && IsHitch(ms);
+    g_frameGcMs = 0;
+    if (g_vmSite0 >= 0 && g_tscMs > 0)
+    {
+        uint64_t gcTicks = 0;
+        for (int p : { int(NvStep), int(NvFullGc) }) gcTicks += g_sites[g_vmSite0 + p].ticks.load() - g_siteTicksAtFrame[g_vmSite0 + p];
+        g_frameGcMs = gcTicks / g_tscMs;
+        if (!first)
+        {
+            GcFrames& w = g_gcFrames;
+            w.frames++; w.ms += g_frameGcMs;
+            if (g_frameGcMs > w.worst) w.worst = g_frameGcMs;
+            w.over1 += g_frameGcMs >= 1.0; w.over2 += g_frameGcMs >= 2.0; w.over5 += g_frameGcMs >= 5.0;
+        }
+    }
     if (!first) TelemetryFrame(ms);
     // Stutters count too, but capped, so the usual value follows a scene that has become
     // slower instead of calling every frame of it a stutter.

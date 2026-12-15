@@ -53,7 +53,8 @@ struct TmFrame
     public long Seq;
     public long QpcEnd;
     public float FrameMs, GameMs, RenderWaitMs, DrawMs, RecordMs, PresentMs, GpuWaitMs, ShaderMs, PipelineMs;
-    public uint Draws, Skipped, WaitingShaders, ShadersCompiled, ShadersFromCache, PipelinesMade, ConstantKB, Pad;
+    public uint Draws, Skipped, WaitingShaders, ShadersCompiled, ShadersFromCache, PipelinesMade, ConstantKB;
+    public float GcMs;   // Lua collector time in the frame (the native field was padding before 0.2.24: 0 from older modules)
 }
 
 /// <summary>telemetry::Event.</summary>
