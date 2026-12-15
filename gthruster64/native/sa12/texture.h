@@ -113,6 +113,9 @@ struct Texture
     UINT srv = ~0u, rtv = ~0u, dsv = ~0u;     // descriptors (srv and rtv: linear, + 1: sRGB)
     SamplerState sampler;
     uint32_t version = 0;                    // bumps when views or sampler state change
+    // the sampler descriptor last used for this texture, and what it was made from (draw path)
+    uint64_t smpKey = ~0ull;
+    D3D12_GPU_DESCRIPTOR_HANDLE smpGpu{};
     std::vector<uint8_t> lockData;           // TexLock staging
     int lockLevel = -1, lockFace = 0, lockX = 0, lockY = 0, lockW = 0, lockH = 0;
     std::string name;
@@ -191,6 +194,7 @@ public:
     std::vector<std::unique_ptr<Texture>> list;    // handle = index + 1
     std::vector<size_t> freeSlots;
     uint64_t bytes = 0, uploads = 0;
+    uint64_t transitions = 0;       // bumps on every texture state change, creation and deletion
 
     bool Init(Renderer& rr)
     {
@@ -249,6 +253,7 @@ public:
         srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv, 2); dsvs.Give(t->dsv);
         list[size_t(h) - 1].reset();
         freeSlots.push_back(size_t(h) - 1);
+        transitions++;
     }
 
     // Whole-subresource or region upload of tightly packed rows (rowBytes apart).
@@ -287,6 +292,7 @@ public:
         b.Transition.StateBefore = t.state; b.Transition.StateAfter = s;
         l->ResourceBarrier(1, &b);
         t.state = s;
+        transitions++;
     }
 
     D3D12_SAMPLER_DESC Sampler(const Texture* t, bool comparison, int anisotropy) const
@@ -347,6 +353,7 @@ private:
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init, pcv, IID_PPV_ARGS(&t.res)))) return false;
         t.state = init;
+        transitions++;
         bytes += dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
         // views
         srvs.Collect(r->frame->Completed());

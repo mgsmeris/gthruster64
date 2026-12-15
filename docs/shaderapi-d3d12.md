@@ -129,7 +129,22 @@ Each has its evidence in `sa12/gmod-vtables.md`, `gmod-vtf.md` or `gmod-dynamic.
 - **Redundant work skipped:**
   - Bindings, viewport, scissor, stencil ref and streams are set only when they differ from
     what the list has.
-  - Constant buffers are uploaded only when a constant changed.
+  - Constants: each stage keeps the range of registers written with new values since its last
+    buffer (a write of the value a register holds changes nothing). A draw reuses the stage's
+    last buffer while none of the registers its shader reads (c0 .. c[constF-1], and the integer
+    and bool registers only if it reads them) changed; registers written above that only shrink
+    what the buffer is valid for. A new buffer holds c0 .. c[constF-1], with the integer block
+    only for shaders that read it. Switch: `shaderapi_constant_reuse` (off: both stages
+    uploaded every draw). sa12test compares every draw's buffers with the register file.
+  - Targets and texture states are taken again only when the render targets, the bound
+    textures, any resource state or the command list changed; each texture keeps its sampler
+    descriptor and the state it was made from.
+- **Passes without a pixel shader** (WriteZ, DepthWrite without alpha clip, Occlusion,
+  WriteStencil: "no pixel shader on Direct3D") ran on D3D9's fixed-function pixel stage with
+  colour and alpha writes off; they get a pipeline without a pixel shader (depth and stencil
+  only). These were the ~226 skipped draws a frame in game. Switch: `shaderapi_depth_only_draws`.
+  Such a pass with colour writes or alpha test on is still skipped, and counted by reason
+  in the 10 s log line ("skipped by reason").
 - **Cost (sa12test `SA12_BENCH`, without the validation layer):** 10,000 draws of a static mesh
   with two alternating textures take 4.4 ms on the calling thread. Before the rewrite they took
   80.9 ms.

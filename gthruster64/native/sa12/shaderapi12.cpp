@@ -714,6 +714,8 @@ static ShaderManager s_shaders;
 static void* ShaderFactory(const char* name, int* rc);     // what DeviceMgr::SetMode returns
 static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
+// gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
+static bool g_constantReuse = true, g_depthOnlyDraws = true;
 
 class Device final : public Stub_IShaderDevice<>
 {
@@ -765,6 +767,7 @@ public:
             s_shaders.Open(g_gameRoot.empty() ? ShaderManager::GameRoot() : g_gameRoot);
         }
         render.log = Say;
+        render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
             Say("shaderapi12: %s", why);
@@ -862,6 +865,20 @@ public:
                 ms(material), ms(p.commitTicks), ms(p.prepTicks), ms(p.texTicks), ms(p.recordTicks), ms(passOther),
                 (unsigned long long)(p.meshCalls / f), (unsigned long long)(p.passes / f));
         }
+        // why draws were skipped, and how the constant buffers were made
+        static uint64_t lastBy[Renderer::SkipReasons] = {}, lastDepthOnly = 0, lastUploads = 0, lastReused = 0;
+        if (!first)
+        {
+            char why[400] = ""; size_t at = 0;
+            for (int r = 0; r < Renderer::SkipReasons; r++)
+                if (uint64_t n = render.skippedBy[r] - lastBy[r]; n && at < sizeof why)
+                    at += size_t(snprintf(why + at, sizeof why - at, "%s%s %.1f", at ? ", " : "", Renderer::SkipName(r), double(n) / double(f)));
+            Say("shaderapi12: per frame: %.1f constant buffers made, %.1f reused; %.1f depth-only draws; skipped by reason: %s",
+                double(render.cbUploads - lastUploads) / double(f), double(render.cbReused - lastReused) / double(f),
+                double(render.depthOnly - lastDepthOnly) / double(f), at ? why : "none");
+        }
+        memcpy(lastBy, render.skippedBy, sizeof lastBy);
+        lastDepthOnly = render.depthOnly; lastUploads = render.cbUploads; lastReused = render.cbReused;
         frames = 0; lastDraws = render.draws; lastPsos = render.psoMade; lastSkipped = render.skipped;
     }
     void ApplyModeChange()
@@ -1106,8 +1123,17 @@ public:
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
         LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
         pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
-        UpdateTargets();
-        PrepareTextures(*st.snap);
+        {
+            // targets and texture states as the last pass left them while nothing they come
+            // from changed: bindings (texVersion), the list, and every resource state
+            Frame& fr = device->frame;
+            fr.List();
+            bool sameTargets = prepGeneration == fr.generation && prepRtVersion == rtVersion && prepTransitions == T().transitions
+                               && prepBack == fr.backTransitions;
+            if (!sameTargets) UpdateTargets();
+            PrepareTextures(*st.snap, !sameTargets || prepTexVersion != texVersion);
+            prepGeneration = fr.generation; prepRtVersion = rtVersion; prepTexVersion = texVersion; prepTransitions = T().transitions; prepBack = fr.backTransitions;
+        }
         st.tex = &texSet; st.rt = &targets;
         { LARGE_INTEGER p2; QueryPerformanceCounter(&p2); pf.texTicks += uint64_t(p2.QuadPart - p1.QuadPart); }
         if (!(viewportSet && viewport.m_nWidth > 0)) st.viewport = { 0, 0, float(targets.width), float(targets.height), 0, 1 };
@@ -1465,10 +1491,10 @@ public:
             consts.SetVs(VERTEX_SHADER_LIGHTS + k * 5, st[0], 5);
         }
         int loop[4] = { numLights, 0, 1, 0 };
-        Constants::SetInts(consts.vsInt, 0, loop, 1, consts.vsDirty);
+        Constants::SetInts(consts.vsInt, 0, loop, 1, consts.vsIntDirty);
         int enable[4] = {};
         for (int k = 0; k < numLights; k++) enable[k] = 1;
-        Constants::SetBools(consts.vsBool, VERTEX_SHADER_LIGHT_ENABLE_BOOL_CONST, enable, 4, consts.vsDirty);
+        Constants::SetBools(consts.vsBool, VERTEX_SHADER_LIGHT_ENABLE_BOOL_CONST, enable, 4, consts.vsIntDirty);
     }
     void CommitPixelShaderLighting(int reg) override
     {
@@ -1662,7 +1688,7 @@ public:
         Constants fresh;
         memcpy(consts.vs, fresh.vs, sizeof consts.vs); memcpy(consts.ps, fresh.ps, sizeof consts.ps);
         memcpy(consts.vsInt, fresh.vsInt, sizeof consts.vsInt); memcpy(consts.psInt, fresh.psInt, sizeof consts.psInt);
-        consts.vsBool = consts.psBool = 0; consts.vsDirty = consts.psDirty = true;
+        consts.vsBool = consts.psBool = 0; consts.AllDirty();
         SetStandardVertexShaderConstants(OVERBRIGHT);
         for (auto& c : xf.changed) c = true;
         Tf(255, 255, 255, 255);
@@ -1826,6 +1852,7 @@ public:
     ShaderAPITextureHandle_t modify = 0;
     ShaderAPITextureHandle_t bound[20] = {};
     uint64_t texVersion = 1, texSetVersion = 0;
+    uint64_t rtVersion = 1;         // bumps when the render targets are set (the draw path's target cache)
     uint16_t texSetSrgb = 0xFFFF;
     TextureSet texSet;
     Snapshot hashedSnap{};
@@ -1984,9 +2011,11 @@ public:
     void GetStandardTextureDimensions(int* w, int* h, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->GetStandardTextureDimensions(w, h, id); }
 
     // The texture tables of the next draw, and the bound textures readable by shaders.
-    void PrepareTextures(const Snapshot& s)
+    uint64_t prepGeneration = ~0ull, prepRtVersion = 0, prepTexVersion = 0, prepTransitions = 0, prepBack = 0;
+    void PrepareTextures(const Snapshot& s, bool transitions = true)
     {
         auto* l = device->frame.List();
+        if (transitions)
         for (int i = 0; i < 20; i++)
             if (Texture* t = T().Get(bound[i]))
                 if (!IsTarget(bound[i]))
@@ -2002,7 +2031,15 @@ public:
             bool srgb = i < 16 && (s.srgbRead >> i & 1);
             texSet.srv[i] = T().srvs.GpuAt(t->srv + (srgb ? 1 : 0));
             texSet.type[i] = uint8_t(t->volume ? 4 : t->cube ? 3 : 2);
-            texSet.smp[i] = device->render.Sampler(StageSampler(i, t));
+            // the texture's sampler descriptor, made again only when what it depends on changed
+            uint64_t k = uint64_t(t->sampler.minFilter) | uint64_t(t->sampler.magFilter) << 4 | uint64_t(t->sampler.wrap[0]) << 8
+                | uint64_t(t->sampler.wrap[1]) << 12 | uint64_t(t->sampler.wrap[2]) << 16 | uint64_t(t->sampler.border) << 20
+                | uint64_t(t->ShadowCompare()) << 24 | uint64_t(t->depthTarget) << 25 | uint64_t(t->mips > 1) << 26
+                | uint64_t(i < 16 ? stageBorder[i] : 0) << 27 | uint64_t(i < 16 ? stagePoint[i] : 0) << 28
+                | uint64_t(ovMinFilter & 15) << 32 | uint64_t(ovMagFilter & 15) << 36 | uint64_t(anisotropy & 31) << 40
+                | uint64_t(device->render.samplerGeneration & 0xFFFF) << 48;
+            if (t->smpKey != k) { t->smpGpu = device->render.Sampler(StageSampler(i, t)); t->smpKey = k; }
+            texSet.smp[i] = t->smpGpu;
             if (t->ShadowCompare() && i < 16) texSet.depthMask |= 1u << i;
         }
     }
@@ -2013,13 +2050,14 @@ public:
     {
         // D3D9's SetRenderTarget(id): 1-3 are the extra targets of multiple render target
         // output (oC1-oC3); their depth argument is unused, as in the reference
-        if (id >= 1 && id <= 3) { rtExtra[id - 1] = c > 0 ? c : 0; texVersion++; return; }
+        if (id >= 1 && id <= 3) { rtExtra[id - 1] = c > 0 ? c : 0; texVersion++; rtVersion++; return; }
         if (id != 0) return;
         // a colour target that is neither the back buffer nor a texture: the reference finds no
         // surface for it and changes nothing (SHADER_RENDERTARGET_NONE, handle 0)
         if (c != SHADER_RENDERTARGET_BACKBUFFER && !T().Get(c)) return;
         rtColor = c; rtDepth = d;
         texVersion++;          // a texture that was the target may be read now
+        rtVersion++;
     }
     // sRGB render target views of the swap chain's buffers (a flip-model buffer is UNORM; an
     // _SRGB view of it is allowed). Kept per buffer, made again after a resize or a new device.
@@ -2267,10 +2305,10 @@ public:
     // ---- constants
     void SetVertexShaderConstant(int r, const float* v, int n, bool) override { consts.SetVs(r, v, n); }
     void SetPixelShaderConstant(int r, const float* v, int n, bool) override { consts.SetPs(r, v, n); }
-    void SetBooleanVertexShaderConstant(int r, const BOOL* v, int n, bool) override { Constants::SetBools(consts.vsBool, r, v, n, consts.vsDirty); }
-    void SetBooleanPixelShaderConstant(int r, const BOOL* v, int n, bool) override { Constants::SetBools(consts.psBool, r, v, n, consts.psDirty); }
-    void SetIntegerVertexShaderConstant(int r, const int* v, int n, bool) override { Constants::SetInts(consts.vsInt, r, v, n, consts.vsDirty); }
-    void SetIntegerPixelShaderConstant(int r, const int* v, int n, bool) override { Constants::SetInts(consts.psInt, r, v, n, consts.psDirty); }
+    void SetBooleanVertexShaderConstant(int r, const BOOL* v, int n, bool) override { Constants::SetBools(consts.vsBool, r, v, n, consts.vsIntDirty); }
+    void SetBooleanPixelShaderConstant(int r, const BOOL* v, int n, bool) override { Constants::SetBools(consts.psBool, r, v, n, consts.psIntDirty); }
+    void SetIntegerVertexShaderConstant(int r, const int* v, int n, bool) override { Constants::SetInts(consts.vsInt, r, v, n, consts.vsIntDirty); }
+    void SetIntegerPixelShaderConstant(int r, const int* v, int n, bool) override { Constants::SetInts(consts.psInt, r, v, n, consts.psIntDirty); }
 
     // ---- viewport, scissor, culling
     // clamped to the current target as CShaderAPIDx8::SetViewports does: the back buffer, or a
@@ -2610,7 +2648,24 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
 
 // Where the game's shaders are (offline tests run outside the game folder).
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
+// shaderapi_constant_reuse and shaderapi_depth_only_draws; applied to the device made next and the current one
+extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws)
+{
+    sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
+    sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
+}
+// The self-test's constant check: each draw's constant buffers compared with the register file.
+extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused)
+{
+    auto& r = sa12::s_dev.render;
+    r.verifyConstants = on;
+    if (checked) *checked = r.verifyChecked;
+    if (bad) *bad = r.verifyBad;
+    if (uploads) *uploads = r.cbUploads;
+    if (reused) *reused = r.cbReused;
+}
 
+extern "C" uint64_t Sa12ConstantBytes() { return sa12::s_dev.render.prof.cbBytes; }
 // Draw counters, for the log and the tests.
 extern "C" sa12::ShaderManager* Sa12Shaders() { return &sa12::s_shaders; }   // the self-test's view
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError)

@@ -74,6 +74,7 @@ public:
     D3D12_GPU_DESCRIPTOR_HANDLE nullSrv[5]{};    // by sampler type: 2 = 2D, 3 = cube, 4 = 3D
     D3D12_GPU_DESCRIPTOR_HANDLE defaultSmp{}, compareSmp{};
     std::unordered_map<uint64_t, UINT> samplerIds;
+    uint32_t samplerGeneration = 0;              // bumps when the sampler heap starts over (textures' cached descriptors)
     // caches: shaders by combo and options, input layouts, pipeline states (all keyed by 64-bit hashes)
     struct ShaderSlot { uint64_t k1 = ~0ull, k2 = ~0ull; const Compiled* c = nullptr; };
     std::vector<ShaderSlot> shaderCache = std::vector<ShaderSlot>(8192);
@@ -92,12 +93,30 @@ public:
     static constexpr UINT VertexIds = 65536;
     ComPtr<ID3D12Resource> vertexIdBuffer;
     D3D12_VERTEX_BUFFER_VIEW vertexIdView{}; D3D12_INDEX_BUFFER_VIEW lastIb{}; D3D12_PRIMITIVE_TOPOLOGY lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    D3D12_GPU_VIRTUAL_ADDRESS vsCb = 0, psCb = 0, fixedCb = 0, boundCb[3] = {};
-    int vsCbF = 0, psCbF = 0;
+    // A stage's last constant buffer: registers c0 .. c[regs-1] as the register file holds them
+    // (and ci/cb when ints is set). A draw reuses it while the registers its shader reads are
+    // unchanged; registers written since then shrink regs to the first of them.
+    struct StageCb { D3D12_GPU_VIRTUAL_ADDRESS va = 0; uint8_t* cpu = nullptr; int regs = 0; bool ints = false; };
+    StageCb vsB, psB;
+    D3D12_GPU_VIRTUAL_ADDRESS fixedCb = 0, boundCb[3] = {};
     float lastFixed[64] = {};
     uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
+    // switches (gthruster-options.txt): constant buffers reused while unchanged (off: each draw
+    // uploads both stages' registers); vertex-shader-only passes drawn depth and stencil only
+    bool constantReuse = true, depthOnlyDraws = true;
+    // the self-test's check: every draw's constant buffers compared with the register file
+    bool verifyConstants = false;
+    uint64_t verifyChecked = 0, verifyBad = 0;
     // counters
-    uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0;
+    uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0, depthOnly = 0, cbReused = 0, cbUploads = 0;
+    enum SkipReason { SkipNoShaders, SkipFfNotCompiled, SkipVsMissing, SkipPsMissing, SkipNoPsColour, SkipPipeline, SkipNoMesh, SkipReasons };
+    uint64_t skippedBy[SkipReasons] = {};
+    static const char* SkipName(int r)
+    {
+        static const char* const n[] = { "no shaders and no fixed-function setup", "fixed-function shaders not compiled", "vertex shader combo missing",
+            "pixel shader combo missing", "no pixel shader, colour writes or alpha test on", "pipeline not made", "mesh has no buffers" };
+        return r >= 0 && r < SkipReasons ? n[r] : "?";
+    }
     // render-thread timing (QueryPerformanceCounter ticks), reported every 10 s by Present
     // cumulative counters; the draw path's stages are timed once per draw call or pass (not per
     // vertex): commit is DrawMesh's transform/fog commit before the material runs, prep the pass
@@ -109,10 +128,11 @@ public:
     bool shaderPending = false;     // Shader() gave nullptr for a compiling combo: the draw's Skip counts a wait
     void (*log)(const char*, ...) = nullptr;
     // a draw that is not made: logged once per reason and shader pair
-    void Skip(const char* why, const SnapshotTable& names, const Snapshot& s, int vsIndex, int psIndex)
+    void Skip(SkipReason reason, const SnapshotTable& names, const Snapshot& s, int vsIndex, int psIndex)
     {
         if (shaderPending) { shaderPending = false; shaderWaits++; return; }
-        skipped++;
+        skipped++; skippedBy[reason]++;
+        const char* why = SkipName(reason);
         if (!log) return;
         static std::mutex m; static std::vector<std::string> seen;
         std::string key = std::string(why) + names.NameOf(s.vs) + "/" + names.NameOf(s.ps) + std::to_string(s.vsStatic) + "." + std::to_string(s.psStatic);
@@ -168,7 +188,7 @@ public:
             dev->CreateShaderResourceView(nullptr, &sd, SrvCpu(UINT(t)));
             nullSrv[t] = SrvGpu(UINT(t));
         }
-        samplerIds.clear();
+        samplerIds.clear(); samplerGeneration++;
         D3D12_SAMPLER_DESC sd{};
         sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         sd.MaxLOD = D3D12_FLOAT32_MAX; sd.MaxAnisotropy = 1; sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
@@ -363,10 +383,10 @@ public:
         struct End { Prof& p; LARGE_INTEGER t0; ~End() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.recordTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } end{ prof, t0 };
         const Snapshot& s = *st.snap;
         bool fixedFunction = !s.UsesShaders();
-        if (fixedFunction && !s.ffUsed) { Skip("no shaders and no fixed-function setup", names, s, st.vsIndex, st.psIndex); return; }
+        if (fixedFunction && !s.ffUsed) { Skip(SkipNoShaders, names, s, st.vsIndex, st.psIndex); return; }
         D3D12_VERTEX_BUFFER_VIEW vb[5]{};
         D3D12_INDEX_BUFFER_VIEW ib{};
-        if (!mesh->Views(vb[0], ib)) return;
+        if (!mesh->Views(vb[0], ib)) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
         Mesh* vm = mesh->vertexOverride ? mesh->vertexOverride : mesh;
         // streams 1 (static lighting colours) and 2 (flex deltas); 3 feeds inputs the mesh lacks
         bool staticLit = false;
@@ -395,7 +415,7 @@ public:
             v.hasColor = (vm->format & VERTEX_COLOR) || staticLit; v.hasSpecular = (vm->format & VERTEX_SPECULAR) != 0;
             const FfPair& pr = FixedFunction(s, st.snapHash, v, shaders);
             vs = pr.vs.get(); ps = pr.ps.get();
-            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip("fixed-function shaders not compiled", names, s, st.vsIndex, st.psIndex); return; }
+            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip(SkipFfNotCompiled, names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
         }
         else
@@ -403,17 +423,30 @@ public:
             sm3::Options vo{}, po{};
             vo.clipMask = st.clipMask;
             vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
-            if (!vs || vs->code.empty()) { Skip("vertex shader combo missing", names, s, st.vsIndex, st.psIndex); return; }
+            if (!vs || vs->code.empty()) { Skip(SkipVsMissing, names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
             if (L->uintIn || L->sintIn)
             {
                 vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
                 vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
             }
-            if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
-            po.shadowMask = st.tex ? st.tex->depthMask : 0;
-            ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
-            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip(!ps || ps->code.empty() ? "pixel shader combo missing" : "vertex shader combo missing", names, s, st.vsIndex, st.psIndex); return; }
+            if (!vs || vs->code.empty()) { Skip(SkipVsMissing, names, s, st.vsIndex, st.psIndex); return; }
+            if (s.ps < 0)
+            {
+                // No pixel shader: D3D9 ran its fixed-function pixel stage. The materials that do
+                // this (WriteZ, DepthWrite without alpha clip, Occlusion, WriteStencil: "no pixel
+                // shader on Direct3D, doubles fill rate") write neither colour nor alpha and do
+                // not alpha test, so only depth and stencil are made: a pipeline without one.
+                bool alphaTest = s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS;
+                if (!depthOnlyDraws || s.colorWrite || s.alphaWrite || alphaTest) { Skip(depthOnlyDraws ? SkipNoPsColour : SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
+            }
+            else
+            {
+                if (s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS) po.alphaFunc = uint32_t(s.alphaFunc) + 1;   // D3DCMPFUNC
+                po.shadowMask = st.tex ? st.tex->depthMask : 0;
+                ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
+                if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
+            }
         }
 
         D3D12_PRIMITIVE_TOPOLOGY topo = Topology(mesh->type);
@@ -425,11 +458,11 @@ public:
         int nrt = rtf[0] != DXGI_FORMAT_UNKNOWN ? 1 : 0;
         if (nrt && st.rt) for (int k = 0; k < st.rt->extraCount; k++) rtf[nrt++] = st.rt->extraFormat[k];
         DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
-        uint64_t key = Mix(Mix(Mix(st.snapHash, vs->id), Mix(ps->id, L->hash)),
+        uint64_t key = Mix(Mix(Mix(st.snapHash, vs->id), Mix(ps ? ps->id : 0x5A5A5A5Aull, L->hash)),
                            (uint64_t(tt) << 40) ^ (uint64_t(st.cullCW) << 32) ^ (uint64_t(rtf[0]) << 16) ^ uint64_t(dsf));
         if (nrt > 1) key = Mix(key, uint64_t(rtf[1]) | uint64_t(rtf[2]) << 16 | uint64_t(rtf[3]) << 32 | uint64_t(nrt) << 48);
         ID3D12PipelineState* pso = Pipeline(key, s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf);
-        if (!pso) { Skip("pipeline not made", names, s, st.vsIndex, st.psIndex); return; }
+        if (!pso) { Skip(SkipPipeline, names, s, st.vsIndex, st.psIndex); return; }
 
         // bindings
         auto* l = frame->List();
@@ -461,26 +494,32 @@ public:
         if (s.stencil && s.stencilRef != lastRef) { l->OMSetStencilRef(s.stencilRef); lastRef = s.stencilRef; }
         // constants (c starts at byte 272; ci and cb come first), uploaded when they changed
         Constants& c = *st.c;
-        if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; vsCb = psCb = fixedCb = 0; }
+        if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; fixedCb = 0; vsB = StageCb{}; psB = StageCb{}; }
+        D3D12_GPU_VIRTUAL_ADDRESS vsCb, psCb;
         if (fixedFunction)
         {
-            // the generated shaders' own constants; the next shader draw uploads its constants again
+            // the generated shaders' own constants
             static const int noInts[16][4] = {};
-            vsCb = ConstantBuffer(noInts, 0, st.ffVs, ff::VsConsts);
-            psCb = ConstantBuffer(noInts, 0, st.ffPs, ff::PsConsts);
-            vsCbF = psCbF = 0x7FFFFFFF;
+            vsCb = ConstantBuffer(noInts, 0, st.ffVs, ff::VsConsts, true, nullptr);
+            psCb = ConstantBuffer(noInts, 0, st.ffPs, ff::PsConsts, true, nullptr);
         }
         else
         {
-            if (vsCbF == 0x7FFFFFFF) { vsCbF = psCbF = 0; vsCb = psCb = 0; }
-            if (c.vsDirty || !vsCb || vs->info.constF > vsCbF) { vsCbF = (std::max)(vs->info.constF, 1); vsCb = ConstantBuffer(c.vsInt, c.vsBool, c.vs, vsCbF); c.vsDirty = false; }
-            if (c.psDirty || !psCb || ps->info.constF > psCbF) { psCbF = (std::max)(ps->info.constF, 1); psCb = ConstantBuffer(c.psInt, c.psBool, c.ps, psCbF); c.psDirty = false; }
+            vsCb = StageConstants(vsB, vs->info.constF, vs->info.constIB, c.vsLo, c.vsHi, c.vsIntDirty, c.vsInt, c.vsBool, c.vs);
+            psCb = ps ? StageConstants(psB, ps->info.constF, ps->info.constIB, c.psLo, c.psHi, c.psIntDirty, c.psInt, c.psBool, c.ps)
+                      : (psB.va ? psB.va : StageConstants(psB, 1, false, c.psLo, c.psHi, c.psIntDirty, c.psInt, c.psBool, c.ps));
+            if (verifyConstants)
+            {
+                VerifyStage(vsB, vs->info, c.vsInt, c.vsBool, c.vs);
+                if (ps) VerifyStage(psB, ps->info, c.psInt, c.psBool, c.ps);
+            }
         }
         if (!fixedCb || memcmp(st.fixed, lastFixed, sizeof lastFixed)) { fixedCb = Temp(st.fixed, sizeof st.fixed, 256).va; memcpy(lastFixed, st.fixed, sizeof lastFixed); }
         if (boundCb[0] != vsCb) { l->SetGraphicsRootConstantBufferView(0, vsCb); boundCb[0] = vsCb; }
         if (boundCb[1] != psCb) { l->SetGraphicsRootConstantBufferView(1, psCb); boundCb[1] = psCb; }
         if (boundCb[2] != fixedCb) { l->SetGraphicsRootConstantBufferView(2, fixedCb); boundCb[2] = fixedCb; }
-        BindTextures(l, st.tex, ps->info, vs->info);
+        static const sm3::Info noPixelShader{};
+        BindTextures(l, st.tex, ps ? ps->info : noPixelShader, vs->info);
         if (memcmp(vb, lastVb, sizeof lastVb)) { l->IASetVertexBuffers(0, 5, vb); memcpy(lastVb, vb, sizeof lastVb); }
         if (topo != lastTopo) { l->IASetPrimitiveTopology(topo); lastTopo = topo; }
         bool indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
@@ -493,6 +532,7 @@ public:
             prims++;
         }
         draws++;
+        if (!ps) depthOnly++;
     }
 
     // A scaled or format-converting copy: one triangle sampling src's rect into dst's rect.
@@ -584,16 +624,53 @@ private:
         return true;
     }
 
-    D3D12_GPU_VIRTUAL_ADDRESS ConstantBuffer(const int (*ci)[4], uint32_t cb, const float (*cf)[4], int constF)
+    // A constant buffer: ci and cb (when the shader reads them), then c0 .. c[constF-1].
+    D3D12_GPU_VIRTUAL_ADDRESS ConstantBuffer(const int (*ci)[4], uint32_t cb, const float (*cf)[4], int constF, bool ints, uint8_t** cpu)
     {
-        uint64_t bytes = 272 + 16ull * uint64_t(constF > 0 ? constF : 1);
-        prof.cbBytes += bytes;
+        int n = constF > 0 ? constF : 1;
+        uint64_t bytes = 272 + 16ull * uint64_t(n);
         Alloc a = Temp(nullptr, Stream::Align(bytes, 256), 256);
-        memcpy(a.cpu, ci, 256);
-        memcpy(a.cpu + 256, &cb, 4);
-        memset(a.cpu + 260, 0, 12);
-        memcpy(a.cpu + 272, cf, size_t(16 * (constF > 0 ? constF : 1)));
+        if (ints)
+        {
+            memcpy(a.cpu, ci, 256);
+            memcpy(a.cpu + 256, &cb, 4);
+            memset(a.cpu + 260, 0, 12);
+        }
+        memcpy(a.cpu + 272, cf, size_t(16 * n));
+        prof.cbBytes += (ints ? 272 : 0) + 16ull * uint64_t(n);
+        cbUploads++;
+        if (cpu) *cpu = a.cpu;
         return a.va;
+    }
+
+    // A stage's constants for a shader reading c0 .. c[constF-1] (and ci/cb when readsInts): the
+    // last buffer when none of those registers changed since it was made, else a new one.
+    D3D12_GPU_VIRTUAL_ADDRESS StageConstants(StageCb& b, int constF, bool readsInts, int& lo, int& hi, bool& intDirty,
+                                             const int (*ci)[4], uint32_t cb, const float (*cf)[4])
+    {
+        int need = constF > 0 ? constF : 1;
+        if (constantReuse && b.va && need <= b.regs && !(lo < hi && lo < need) && !(readsInts && (!b.ints || intDirty)))
+        {
+            // the registers written since are not read by this shader: the buffer stays valid below them
+            if (lo < hi && lo < b.regs) b.regs = lo;
+            if (intDirty) b.ints = false;
+            lo = Constants::VsFloat; hi = 0; intDirty = false;
+            cbReused++;
+            return b.va;
+        }
+        bool ints = readsInts || !constantReuse;
+        b.va = ConstantBuffer(ci, cb, cf, need, ints, &b.cpu);
+        b.regs = need; b.ints = ints;
+        lo = Constants::VsFloat; hi = 0; intDirty = false;
+        return b.va;
+    }
+    void VerifyStage(const StageCb& b, const sm3::Info& info, const int (*ci)[4], uint32_t cb, const float (*cf)[4])
+    {
+        verifyChecked++;
+        int need = info.constF > 0 ? info.constF : 1;
+        bool ok = b.cpu && b.regs >= need && !memcmp(b.cpu + 272, cf, size_t(16 * need));
+        if (ok && info.constIB) ok = b.ints && !memcmp(b.cpu, ci, 256) && !memcmp(b.cpu + 256, &cb, 4);
+        if (!ok) verifyBad++;
     }
 
     // Each sampler register the shaders declare points at its texture's view and its sampler
@@ -666,7 +743,7 @@ private:
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root.Get();
         d.VS = { vs->code.data(), vs->code.size() };
-        d.PS = { ps->code.data(), ps->code.size() };
+        if (ps) d.PS = { ps->code.data(), ps->code.size() };     // none: depth and stencil only
         auto& rt = d.BlendState.RenderTarget[0];
         rt.BlendEnable = s.blend ? TRUE : FALSE;
         rt.SrcBlend = Blend(s.src, false); rt.DestBlend = Blend(s.dst, false); rt.BlendOp = BlendOp(s.op);

@@ -33,6 +33,7 @@ public:
     D3D12_RESOURCE_STATES backState = D3D12_RESOURCE_STATE_PRESENT;
     uint64_t presents = 0;
     uint64_t generation = 0;            // bumps whenever the list is (re)opened: state must be set again
+    uint64_t backTransitions = 0;       // bumps on every back buffer state change
 
     const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync, bool isWindowed)
     {
@@ -196,6 +197,7 @@ private:
         b.Transition.StateBefore = backState; b.Transition.StateAfter = s;
         list->ResourceBarrier(1, &b);
         backState = s;
+        backTransitions++;
     }
     const char* Views(UINT w, UINT h)
     {
@@ -207,7 +209,7 @@ private:
             dev->CreateRenderTargetView(back[i].Get(), nullptr, rtv);
             rtv.ptr += rtvSize;
         }
-        backState = D3D12_RESOURCE_STATE_PRESENT;
+        backState = D3D12_RESOURCE_STATE_PRESENT; backTransitions++;
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
