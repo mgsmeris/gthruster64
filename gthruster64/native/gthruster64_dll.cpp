@@ -34,6 +34,7 @@
 #include "dispshadow.h"
 #include "lightcache.h"
 #include "lightstyles.h"
+#include "physsqrt.h"
 #include "telemetry.h"
 #include "profiler.h"
 #include "jitstat.h"
@@ -1694,6 +1695,31 @@ static void RemoveLightCache()
     g_lightCacheAt = nullptr;
 }
 
+// IVP inverse square root (physsqrt.h): vphysics' isqrt and isqrt_float, same bits out.
+static unsigned char* g_physSqrtAt;   // vphysics base while installed
+
+static void InstallPhysSqrtOnce()   // game thread, between frames: no physics step is running
+{
+    static bool tried;
+    if (tried || OptionIs("physics_isqrt", '0')) return;
+    tried = true;
+    auto vp = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vphysics.dll"));
+    const char* why = vp ? physsqrt::CheckSite(vp) : "vphysics.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(vp, 32);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !physsqrt::HookSite(vp, mem)) why = "could not unprotect the inverse square root";
+    if (why) { Log("physics inverse sqrt: not rewritten (%s)", why); return; }
+    g_physSqrtAt = vp;
+    Log("physics inverse sqrt: rewritten (guess built in registers; float entry by sqrtsd/divsd, same bits for every input)");
+}
+
+static void RemovePhysSqrt()
+{
+    if (!g_physSqrtAt) return;
+    physsqrt::Unhook(g_physSqrtAt);
+    g_physSqrtAt = nullptr;
+}
+
 static void RemoveDispShadow()
 {
     if (!g_dispShadowAt) return;
@@ -1914,6 +1940,7 @@ static void RunTasks(lua_State* main)
         InstallDispShadowOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallPhysSqrtOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -1926,7 +1953,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -1962,6 +1989,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallDispShadowOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallPhysSqrtOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -2323,7 +2351,7 @@ R"(  |___/)",
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
-        { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
+        { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },,         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
