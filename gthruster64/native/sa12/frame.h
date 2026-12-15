@@ -27,14 +27,16 @@ public:
     UINT rtvSize = 0;
     ComPtr<ID3D12Resource> back[Frames], depth;
     UINT width = 0, height = 0;
-    bool vsync = false, tearing = false, open = false;
+    bool vsync = false, windowed = true, tearing = false, open = false;
+    UINT flags = 0;                      // the swap chain's creation flags (ResizeBuffers keeps them)
+    HANDLE latency = nullptr;            // frame latency waitable object: one frame queued at most
     D3D12_RESOURCE_STATES backState = D3D12_RESOURCE_STATE_PRESENT;
     uint64_t presents = 0;
     uint64_t generation = 0;            // bumps whenever the list is (re)opened: state must be set again
 
-    const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync)
+    const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync, bool isWindowed)
     {
-        dev = d; vsync = waitVsync;
+        dev = d; vsync = waitVsync; windowed = isWindowed;
         D3D12_COMMAND_QUEUE_DESC qd{ D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0 };
         if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) return "command queue not made";
         BOOL allow = FALSE;
@@ -43,11 +45,14 @@ public:
         DXGI_SWAP_CHAIN_DESC1 sd{};
         sd.Width = w; sd.Height = h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = Frames;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.Flags = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.Flags = flags;
         ComPtr<IDXGISwapChain1> s1;
         if (FAILED(factory->CreateSwapChainForHwnd(queue.Get(), wnd, &sd, nullptr, nullptr, &s1))) return "swap chain not made";
         factory->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER);
         if (FAILED(s1.As(&swap))) return "no IDXGISwapChain3";
+        swap->SetMaximumFrameLatency(1);
+        latency = swap->GetFrameLatencyWaitableObject();
         for (auto& a : alloc) if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return "command allocator not made";
         if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0].Get(), nullptr, IID_PPV_ARGS(&list)))) return "command list not made";
         list->Close();
@@ -68,6 +73,7 @@ public:
         depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
         if (event) { CloseHandle(event); event = nullptr; }
+        if (latency) { CloseHandle(latency); latency = nullptr; }
         open = false;
     }
 
@@ -106,7 +112,9 @@ public:
         if (f) l->ClearDepthStencilView(Dsv(), f, z, s, 0, nullptr);
     }
 
-    // Ends the frame: present, then wait until the slot about to be reused is free.
+    // Ends the frame: present, then wait until the slot about to be reused is free and the
+    // swap chain takes another frame (maximum frame latency 1). A windowed game presents
+    // immediately, as the reference does (D3DPRESENT_INTERVAL_IMMEDIATE); fullscreen honours vsync.
     HRESULT Present()
     {
         List();
@@ -114,14 +122,24 @@ public:
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
-        HRESULT hr = swap->Present(vsync ? 1 : 0, !vsync && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        UINT interval = vsync && !windowed ? 1 : 0;
+        HRESULT hr = swap->Present(interval, !interval && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
         queue->Signal(fence.Get(), ++fenceValue);
         frameFence[slot] = fenceValue;
         slot = (slot + 1) % Frames;
         Wait(frameFence[slot]);
         alloc[slot]->Reset();
+        if (latency) WaitForSingleObjectEx(latency, 1000, TRUE);
         presents++;
         return hr;
+    }
+
+    // ForceHardwareSync: waits until the GPU has finished the frame before the one just
+    // presented (the reference's two frame sync queries, one frame of latency allowed).
+    void SyncPrevious()
+    {
+        if (!fence) return;
+        Wait(frameFence[(slot + Frames - 2) % Frames]);
     }
 
     // Submits what is recorded and waits for it (large uploads mid-frame); the list reopens on use.
@@ -138,15 +156,17 @@ public:
     uint64_t Pending() const { return fenceValue + 1; }
     uint64_t Completed() const { return fence ? fence->GetCompletedValue() : 0; }
 
-    // New size: waits for the GPU, then resizes the swap chain and depth buffer.
-    const char* Resize(UINT w, UINT h)
+    // New mode: recorded work is submitted, the GPU waited for, then the swap chain and depth
+    // buffer take the new size (the present settings apply from the next Present).
+    const char* Resize(UINT w, UINT h, bool waitVsync, bool isWindowed)
     {
+        vsync = waitVsync; windowed = isWindowed;
         if (!w || !h || (w == width && h == height)) return nullptr;
-        if (open) { list->Close(); open = false; }
+        Flush();
         Idle();
         for (auto& b : back) b.Reset();
         depth.Reset();
-        if (FAILED(swap->ResizeBuffers(Frames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0))) return "ResizeBuffers failed";
+        if (FAILED(swap->ResizeBuffers(Frames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, flags))) return "ResizeBuffers failed";
         return Views(w, h);
     }
 

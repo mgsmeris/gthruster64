@@ -7,10 +7,13 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "shaderapi/ishaderapi.h"
 #include "shaderapi/IShaderDevice.h"
 #include "shaderapi/ishadershadow.h"
+#include "shaderapi/ishaderutil.h"
+#include "materialsystem/materialsystem_config.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "materialsystem/idebugtextureinfo.h"
 #include "IHardwareConfigInternal.h"
@@ -208,6 +211,22 @@ int main(int argc, char** argv)
         char d[100]; snprintf(d, sizeof d, "%dx%d @ %d/%d", m.m_nWidth, m.m_nHeight, m.m_nRefreshRateNumerator, m.m_nRefreshRateDenominator);
         Check(m.m_nWidth > 0 && m.m_nHeight > 0, "largest mode", d);
     }
+    if (n > 0)
+    {
+        // whole hertz over 1, one entry per size and rate (as D3D9 lists modes)
+        int bad = 0, dups = 0, count = mgr->GetModeCount(0);
+        std::vector<ShaderDisplayMode_t> seen;
+        for (int i = 0; i < count; i++)
+        {
+            ShaderDisplayMode_t m; mgr->GetModeInfo(&m, 0, i);
+            if (m.m_nRefreshRateDenominator != 1 || m.m_nRefreshRateNumerator <= 0 || m.m_nRefreshRateNumerator > 1000) bad++;
+            for (auto& x : seen) if (x.m_nWidth == m.m_nWidth && x.m_nHeight == m.m_nHeight && x.m_nRefreshRateNumerator == m.m_nRefreshRateNumerator) dups++;
+            seen.push_back(m);
+        }
+        ShaderDisplayMode_t cur; mgr->GetCurrentModeInfo(&cur, 0);
+        char d[120]; snprintf(d, sizeof d, "%d modes, %d not whole hertz, %d duplicates, desktop %d/%d", count, bad, dups, cur.m_nRefreshRateNumerator, cur.m_nRefreshRateDenominator);
+        Check(bad == 0 && dups == 0 && cur.m_nRefreshRateDenominator == 1, "refresh rates in whole hertz", d);
+    }
     {
         ShaderDisplayMode_t m;
         mgr->GetCurrentModeInfo(&m, 0);
@@ -283,8 +302,25 @@ int main(int argc, char** argv)
             ShaderDeviceInfo_t m0 = mode; m0.m_nDXLevel = 0;
             bool ok0 = api0->SetMode(w, 0, m0);
             int afterSetMode = modeChanges;
-            api0->ChangeVideoMode(mode);
-            Check(afterSetMode == 0 && modeChanges == 1, "mode-change callbacks: none at SetMode, one at ChangeVideoMode (as the reference)");
+            auto* dev0 = static_cast<IShaderDevice*>(sa12::Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
+            ShaderDeviceInfo_t bigger = mode; bigger.m_DisplayMode.m_nWidth = 800; bigger.m_DisplayMode.m_nHeight = 600;
+            api0->ChangeVideoMode(bigger);
+            int bw0 = 0, bh0 = 0; dev0->GetBackBufferDimensions(bw0, bh0);
+            int beforePresent = modeChanges;
+            dev0->Present();
+            int bw1 = 0, bh1 = 0; dev0->GetBackBufferDimensions(bw1, bh1);
+            int afterPresent = modeChanges;
+            dev0->Present();
+            char dm[160]; snprintf(dm, sizeof dm, "callbacks %d at SetMode, %d after ChangeVideoMode, %d after Present, %d after another; back buffer %dx%d then %dx%d",
+                                   afterSetMode, beforePresent, afterPresent, modeChanges, bw0, bh0, bw1, bh1);
+            Check(afterSetMode == 0 && beforePresent == 0 && afterPresent == 1 && modeChanges == 1 && bw0 == 640 && bh0 == 480 && bw1 == 800 && bh1 == 600,
+                  "ChangeVideoMode applied at the next Present, callbacks once (as the reference)", dm);
+            ShaderDeviceInfo_t resizing = mode; resizing.m_bResizing = true;
+            api0->ChangeVideoMode(resizing);
+            dev0->Present();
+            dev0->GetBackBufferDimensions(bw1, bh1);
+            snprintf(dm, sizeof dm, "callbacks %d, back buffer %dx%d", modeChanges, bw1, bh1);
+            Check(modeChanges == 1 && bw1 == 800 && bh1 == 600, "a resizing mode change changes nothing (no callbacks, back buffer kept, as ResizeWindow)", dm);
             ShaderDeviceInfo_t m80 = mode; m80.m_nDXLevel = 80;
             bool ok80 = api0->SetMode(w, 0, m80);
             Check(ok0 && ok80 && g_badLog == 0, "IShaderAPI::SetMode makes the device (the game's start-up path)");
@@ -307,7 +343,31 @@ int main(int argc, char** argv)
             int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
             int ww = 0, wh = 0; dev->GetWindowSize(ww, wh);
             char d2[120]; snprintf(d2, sizeof d2, "120 frames in %.1f ms, back buffer %dx%d, window %dx%d", (t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart, bw, bh, ww, wh);
-            Check(bw == ww && bh == wh && bw > 640, "clear and present 120 frames, resized with the window", d2);
+            Check(bw == 640 && bh == 480 && ww > 640 && wh > 480, "clear and present 120 frames; the back buffer keeps its mode when the window is resized", d2);
+            {
+                // minimised: GetWindowSize gives 0 x 0 (CShaderDeviceBase::GetWindowSize)
+                ShowWindow(w, SW_MINIMIZE);
+                int mw = -1, mh = -1; dev->GetWindowSize(mw, mh);
+                ShowWindow(w, SW_SHOWNOACTIVATE);
+                int rw = 0, rh = 0; dev->GetWindowSize(rw, rh);
+                snprintf(d2, sizeof d2, "minimised %dx%d, restored %dx%d", mw, mh, rw, rh);
+                Check(mw == 0 && mh == 0 && rw == ww && rh == wh, "GetWindowSize: 0 x 0 while minimised", d2);
+            }
+            {
+                auto* hw = static_cast<IMaterialSystemHardwareConfig*>(sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
+                MaterialAdapterInfo_t ai; mgr->GetAdapterInfo(0, ai);
+                bool fogOk = ai.m_VendorID == 0x10DE ? hw->SpecifiesFogColorInLinearSpace() : true;
+                char d5[200]; snprintf(d5, sizeof d5, "stages %d, ps constants %d, vertex texture %d, dynamic textures %d, border colour %d, MSAA 4x %d, fog linear %d",
+                                       hw->GetTextureStageCount(), hw->NumPixelShaderConstants(), hw->GetMaxVertexTextureDimension(), hw->PreferDynamicTextures(),
+                                       hw->SupportsBorderColor(), api->SupportsMSAAMode(4), hw->SpecifiesFogColorInLinearSpace());
+                Check(hw->GetTextureStageCount() == 2 && hw->NumPixelShaderConstants() == 32 && hw->GetMaxVertexTextureDimension() == 4096 && hw->PreferDynamicTextures()
+                      && !hw->SupportsBorderColor() && api->SupportsMSAAMode(0) && !api->SupportsMSAAMode(4) && fogOk, "hardware config as the reference's for this card", d5);
+                LARGE_INTEGER s0, s1; QueryPerformanceCounter(&s0);
+                for (int i = 0; i < 5; i++) { api->ForceHardwareSync(); dev->Present(); }
+                QueryPerformanceCounter(&s1);
+                snprintf(d5, sizeof d5, "5 frames in %.1f ms", (s1.QuadPart - s0.QuadPart) * 1000.0 / fq.QuadPart);
+                Check(true, "ForceHardwareSync with present", d5);
+            }
 
             // 7. draws: a snapshot with real Source shaders, a fake material, dynamic and static meshes
             printf("draws\n");
@@ -825,6 +885,71 @@ int main(int argc, char** argv)
                 int errs2 = Sa12DebugErrors(first, sizeof first);
                 snprintf(d4, sizeof d4, "%d messages%s%s", errs2, errs2 > 0 ? ": " : "", errs2 > 0 ? first : "");
                 Check(errs2 == 0, "D3D12 validation layer: no errors with dynamic state", d4);
+
+                // viewports are clamped to the current target (CShaderAPIDx8::SetViewports)
+                {
+                    int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
+                    ShaderViewport_t big; big.Init(0, 0, 5000, 4000);
+                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    api->SetViewports(1, &big);
+                    ShaderViewport_t got; api->GetViewports(&got, 1);
+                    ShaderAPITextureHandle_t vrt = api->CreateTexture(64, 32, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "vprt", "test");
+                    api->SetRenderTarget(vrt, SHADER_RENDERTARGET_NONE);
+                    api->SetViewports(1, &big);
+                    ShaderViewport_t gotRt; api->GetViewports(&gotRt, 1);
+                    ShaderViewport_t tiny; tiny.Init(2, 3, 10, 12);
+                    api->SetViewports(1, &tiny);
+                    ShaderViewport_t gotSmall; api->GetViewports(&gotSmall, 1);
+                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    big.Init(0, 0, bw, bh); api->SetViewports(1, &big);
+                    api->DeleteTexture(vrt);
+                    snprintf(d, sizeof d, "back buffer %dx%d, 64x32 target %dx%d, small %d,%d %dx%d", got.m_nWidth, got.m_nHeight, gotRt.m_nWidth, gotRt.m_nHeight,
+                             gotSmall.m_nTopLeftX, gotSmall.m_nTopLeftY, gotSmall.m_nWidth, gotSmall.m_nHeight);
+                    Check(got.m_nWidth == bw && got.m_nHeight == bh && gotRt.m_nWidth == 64 && gotRt.m_nHeight == 32
+                          && gotSmall.m_nTopLeftX == 2 && gotSmall.m_nTopLeftY == 3 && gotSmall.m_nWidth == 10 && gotSmall.m_nHeight == 12, "viewports clamped to the target", d);
+                }
+
+                // the material system (a stand-in IShaderUtil, connected last: the API keeps it):
+                // a mode change runs callbacks, release, swap chain reset, restore with the factory
+                {
+                    static std::string order;
+                    static void* restoredApi = nullptr;
+                    static MaterialSystem_Config_t cfg;
+                    cfg.dxSupportLevel = 90;
+                    static void* ut[64];
+                    for (auto& e : ut) e = reinterpret_cast<void*>(&FakeZero);
+                    struct U
+                    {
+                        static MaterialSystem_Config_t* __fastcall Config(void*) { return &cfg; }
+                        static void __fastcall Release(void*) { order += 'R'; }
+                        static void __fastcall Restore(void*, CreateInterfaceFn f, int)
+                        {
+                            order += 'S';
+                            restoredApi = f ? f(SHADERAPI_INTERFACE_VERSION, nullptr) : nullptr;
+                            auto* dv = static_cast<IShaderDevice*>(f(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
+                            int bw = 0, bh = 0; dv->GetBackBufferDimensions(bw, bh);
+                            order += bw == 720 && bh == 400 ? "+" : "-";
+                        }
+                    };
+                    ut[Slot(&IShaderUtil::GetConfig)] = reinterpret_cast<void*>(&U::Config);
+                    ut[Slot(&IShaderUtil::ReleaseShaderObjects)] = reinterpret_cast<void*>(&U::Release);
+                    ut[Slot(&IShaderUtil::RestoreShaderObjects)] = reinterpret_cast<void*>(&U::Restore);
+                    static struct { void** vt; } util{ ut };
+                    mgr->Connect([](const char* name, int* rc) -> void* {
+                        if (rc) *rc = 0;
+                        return !strcmp(name, SHADER_UTIL_INTERFACE_VERSION) ? static_cast<void*>(&util) : nullptr; });
+                    mgr->AddModeChangeCallback([] { order += 'C'; });
+                    ShaderDeviceInfo_t nm = mode; nm.m_DisplayMode.m_nWidth = 720; nm.m_DisplayMode.m_nHeight = 400;
+                    api->ChangeVideoMode(nm);
+                    order += 'P';
+                    dev->Present();
+                    auto* hw = static_cast<IMaterialSystemHardwareConfig*>(sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
+                    int lvl = hw->GetDXSupportLevel();
+                    for (int frame = 0; frame < 3; frame++) dev->Present();
+                    int errs3 = Sa12DebugErrors(first, sizeof first);
+                    snprintf(d, sizeof d, "order %s (C callbacks, R release, S restore, + new size), dx level %d with mat_dxlevel 90, %d validation messages", order.c_str(), lvl, errs3);
+                    Check(order == "PCRS+" && restoredApi == api && lvl == 90 && errs3 == 0, "mode change through the material system's release and restore", d);
+                }
             }
         }
         DestroyWindow(w);

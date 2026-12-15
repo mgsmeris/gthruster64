@@ -8,6 +8,7 @@
 // Interface methods that are not implemented yet are counted stubs (sa12_stubs.h, generated):
 // each logs its name once when reached.
 #include <windows.h>
+#include <intrin.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -28,6 +29,7 @@
 #include "shaderapi/ishadershadow.h"
 #include "shaderapi/ishaderutil.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
+#include "materialsystem/materialsystem_config.h"
 #include "IHardwareConfigInternal.h"
 #include "materialsystem/idebugtextureinfo.h"
 #include "materialsystem/ivballoctracker.h"
@@ -51,6 +53,8 @@
 #include "materialsystem/ishadersystem_declarations.h"
 
 using Microsoft::WRL::ComPtr;
+
+#pragma comment(lib, "advapi32.lib")     // RegGetValueW: the processor's clock for dxsupport.cfg
 
 extern "C" void* Sa12CreateInterfaceImpl(const char* name, int* rc);
 
@@ -125,6 +129,14 @@ struct Kv
         return e != s ? int(v) : -1;
     }
 };
+
+// Q_stristr: s contains what, case ignored.
+static bool StrIStr(const char* s, const char* what)
+{
+    size_t n = strlen(what);
+    for (; *s; s++) if (!_strnicmp(s, what, n)) return true;
+    return false;
+}
 
 static bool KvCondition(const std::string& c)
 {
@@ -335,6 +347,46 @@ class DeviceMgr;
 static DeviceMgr* g_mgr = nullptr;
 class HwConfig;
 static HwConfig* g_hw = nullptr;
+IShaderUtil* Util();
+
+// mat_hdr_level, the engine's ConVar (the reference's GetHDRType reads it). Found once through
+// vstdlib's ICvar; GMod's ConVar keeps the reference's x64 layout (name +0x18, parent +0x38, int
+// value +0x58: qms.h). 2, the ConVar's default, when it cannot be read (offline tests).
+static int HdrLevel()
+{
+    static void* var = nullptr;
+    static bool looked = false;
+    if (!looked)
+    {
+        HMODULE v = GetModuleHandleW(L"vstdlib.dll");
+        auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
+        void* cvar = create ? create("VEngineCvar007", nullptr) : nullptr;
+        if (!cvar) return 2;           // not loaded yet: looked up again on the next call
+        looked = true;
+        // ICvar: IAppSystem's 5, then AllocateDLLIdentifier, Register/UnregisterConCommand,
+        // UnregisterConCommands, GetCommandLineValue, FindCommandBase x2, then FindVar and its
+        // const twin at 12 and 13 (same lookup either way); kept only if the result is named so
+        using Find = void* (__fastcall*)(void*, const char*);
+        void** vt = *static_cast<void***>(cvar);
+        for (int slot : { 12, 13 })
+        {
+            __try
+            {
+                void* p = reinterpret_cast<Find>(vt[slot])(cvar, "mat_hdr_level");
+                const char* name = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
+                if (name && !strcmp(name, "mat_hdr_level")) { var = p; break; }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    }
+    if (!var) return 2;
+    __try
+    {
+        void* parent = *reinterpret_cast<void**>(static_cast<char*>(var) + 0x38);
+        return *reinterpret_cast<int*>(static_cast<char*>(parent ? parent : var) + 0x58);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return 2; }
+}
 
 // ---------------------------------------------------------------- hardware config
 
@@ -346,6 +398,9 @@ public:
     int dxLevel = 95, maxDxLevel = 95;
     bool hdrEnabled = false;
     int vramMB = 0;
+    // fog colour in linear space (CShaderDeviceMgrDx8::ComputeCapsFromD3D): NVIDIA, DX10-class
+    // AMD and Intel's DX10-blending parts; every D3D12 part of the first two is DX10-class
+    bool fogLinear = true, fogAlwaysLinear = true;
 
     bool HasDestAlphaBuffer() const override { return true; }
     bool HasStencilBuffer() const override { return true; }
@@ -367,9 +422,11 @@ public:
     bool SupportsCubeMaps() const override { return true; }
     bool SupportsMipmappedCubemaps() const override { return true; }
     bool SupportsNonPow2Textures() const override { return true; }
-    int GetTextureStageCount() const override { return 16; }
+    // clamped to 2 as the reference does (fixed function only); the fixed-function emulation
+    // keeps its own 8 stages (ff.h)
+    int GetTextureStageCount() const override { return 2; }
     int NumVertexShaderConstants() const override { return 256; }
-    int NumPixelShaderConstants() const override { return 224; }
+    int NumPixelShaderConstants() const override { return 32; }     // ps 2.0 and later, as the reference counts them
     int MaxNumLights() const override { return 4; }
     bool SupportsHardwareLighting() const override { return true; }
     int MaxBlendMatrices() const override { return 4; }
@@ -378,10 +435,16 @@ public:
     int MaxVertexShaderBlendMatrices() const override { return 53; }
     int MaxUserClipPlanes() const override { return 6; }
     bool UseFastClipping() const override { return false; }
-    int GetDXSupportLevel() const override { return dxLevel; }
+    // the configured level (mat_dxlevel) when it is lower, as CHardwareConfig::GetDXSupportLevel
+    int GetDXSupportLevel() const override
+    {
+        IShaderUtil* u = Util();
+        int cfg = u ? u->GetConfig().dxSupportLevel : 0;
+        return cfg ? (std::min)(cfg, dxLevel) : dxLevel;
+    }
     const char* GetShaderDLLName() const override { return "DEFAULT"; }
     bool ReadPixelsFromFrontBuffer() const override { return false; }
-    bool PreferDynamicTextures() const override { return false; }
+    bool PreferDynamicTextures() const override { return true; }      // D3DCAPS2_DYNAMICTEXTURES
     bool SupportsHDR() const override { return false; }
     bool HasProjectedBumpEnv() const override { return false; }
     bool SupportsSpheremapping() const override { return false; }
@@ -391,17 +454,21 @@ public:
     bool SupportsStaticPlusDynamicLighting() const override { return true; }
     bool PreferReducedFillrate() const override { return false; }
     int GetMaxDXSupportLevel() const override { return maxDxLevel; }
-    bool SpecifiesFogColorInLinearSpace() const override { return false; }
+    bool SpecifiesFogColorInLinearSpace() const override { return fogLinear; }
     bool SupportsSRGB() const override { return true; }
     bool FakeSRGBWrite() const override { return false; }
     bool CanDoSRGBReadFromRTs() const override { return true; }
     bool SupportsGLMixedSizeTargets() const override { return false; }
     bool IsAAEnabled() const override { return false; }
     int GetVertexTextureCount() const override { return 4; }
-    int GetMaxVertexTextureDimension() const override { return 16384; }
+    int GetMaxVertexTextureDimension() const override { return 4096; }
     int MaxTextureDepth() const override { return 2048; }
-    // integer HDR, as the reference picks it unless mat_hdr_level is 3 (shaders tone-map for it)
-    HDRType_t GetHDRType() const override { return hdrEnabled ? HDR_TYPE_INTEGER : HDR_TYPE_NONE; }
+    // integer HDR, as the reference picks it unless mat_hdr_level is 3 (shaders tone-map for it);
+    // on when enabled, mat_hdr_level is 2 or more and the level is 90 or more (CHardwareConfig)
+    HDRType_t GetHDRType() const override
+    {
+        return hdrEnabled && HdrLevel() >= 2 && GetDXSupportLevel() >= 90 ? HDR_TYPE_INTEGER : HDR_TYPE_NONE;
+    }
     HDRType_t GetHardwareHDRType() const override { return HDR_TYPE_INTEGER; }
     bool SupportsPixelShaders_2_b() const override { return true; }
     bool SupportsStreamOffset() const override { return true; }
@@ -418,7 +485,7 @@ public:
     bool SupportsHDRMode(HDRType_t t) const override { return t == HDR_TYPE_NONE || t == HDR_TYPE_FLOAT || t == HDR_TYPE_INTEGER; }
     bool GetHDREnabled() const override { return hdrEnabled; }
     void SetHDREnabled(bool b) override { hdrEnabled = b; }
-    bool SupportsBorderColor() const override { return true; }
+    bool SupportsBorderColor() const override { return false; }      // CheckBorderColorSupport: false on PC
     bool SupportsFetch4() const override { return false; }
     const char* GetHWSpecificShaderDLLName() const override { return nullptr; }
 };
@@ -473,12 +540,13 @@ public:
                 out->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &n, nullptr);
                 ad.modes.resize(n);
                 if (n) out->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &n, ad.modes.data());
-                // one entry per size and rate
+                // whole hertz, as D3D9 lists them (59.94 is 60), one entry per size and rate
                 std::vector<DXGI_MODE_DESC> u;
-                for (auto& m : ad.modes)
+                for (auto m : ad.modes)
                 {
+                    m.RefreshRate = { WholeHz(m.RefreshRate), 1 };
                     bool dup = false;
-                    for (auto& x : u) if (x.Width == m.Width && x.Height == m.Height && x.RefreshRate.Numerator * m.RefreshRate.Denominator == m.RefreshRate.Numerator * x.RefreshRate.Denominator) dup = true;
+                    for (auto& x : u) if (x.Width == m.Width && x.Height == m.Height && x.RefreshRate.Numerator == m.RefreshRate.Numerator) dup = true;
                     if (!dup) u.push_back(m);
                 }
                 ad.modes.swap(u);
@@ -488,6 +556,8 @@ public:
         Say("shaderapi12: %zu D3D12 adapters", adapters.size());
         for (auto& ad : adapters) Say("shaderapi12:   %ls, %llu MB, %zu modes", ad.desc.Description, (unsigned long long)(ad.desc.DedicatedVideoMemory >> 20), ad.modes.size());
     }
+
+    static UINT WholeHz(DXGI_RATIONAL r) { return r.Denominator ? (r.Numerator + r.Denominator / 2) / r.Denominator : r.Numerator; }
 
     const Kv* DxSupport()
     {
@@ -538,6 +608,22 @@ public:
         if (byCard && byCard->Hex("MinDeviceID") == 0 && byCard->Hex("MaxDeviceID") == 0xffff) { load(byLevel); load(byCard); load(byLevelVendor); }
         else { load(byLevel); load(byCard); }
         // CPU, memory and video memory groups
+        {
+            // the processor's vendor (CPUID) and clock: the AMD or Intel group of its speed
+            int r[4]; __cpuid(r, 0);
+            char vendorId[13] = {}; memcpy(vendorId, &r[1], 4); memcpy(vendorId + 4, &r[3], 4); memcpy(vendorId + 8, &r[2], 4);
+            bool amd = strstr(vendorId, "AMD") != nullptr;
+            DWORD mhz = 0, size = sizeof mhz;
+            RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz", RRF_RT_REG_DWORD, nullptr, &mhz, &size);
+            for (auto& g : cfg->sub)
+            {
+                const char* name = g.Str("name", nullptr);
+                if (!name || !StrIStr(name, amd ? "AMD" : "Intel")) continue;
+                int lo = g.Int("min megahertz", -1), hi = g.Int("max megahertz", -1);
+                if (lo == -1 || hi == -1) continue;
+                if (lo <= int(mhz) && int(mhz) < hi) { load(&g); break; }
+            }
+        }
         MEMORYSTATUSEX ms{ sizeof ms }; GlobalMemoryStatusEx(&ms);
         int ramMB = int(ms.ullTotalPhys >> 20);
         int vidMB = int((std::min<uint64_t>)(a.desc.DedicatedVideoMemory >> 20, 0x7FFFFFFF));
@@ -568,7 +654,7 @@ public:
         if (!info || n < 0 || n >= int(adapters.size()) || mode < 0 || mode >= int(adapters[n].modes.size())) return;
         auto& m = adapters[n].modes[mode];
         info->m_nWidth = int(m.Width); info->m_nHeight = int(m.Height); info->m_Format = IMAGE_FORMAT_BGRX8888;
-        info->m_nRefreshRateNumerator = int(m.RefreshRate.Numerator); info->m_nRefreshRateDenominator = int(m.RefreshRate.Denominator);
+        info->m_nRefreshRateNumerator = int(m.RefreshRate.Numerator); info->m_nRefreshRateDenominator = 1;
     }
     void GetCurrentModeInfo(ShaderDisplayMode_t* info, int) const override
     {
@@ -584,6 +670,11 @@ public:
         current = n;
         g_hw->dxLevel = adapters[n].dxLevel; g_hw->maxDxLevel = adapters[n].maxDxLevel;
         g_hw->vramMB = int((std::min<uint64_t>)(adapters[n].desc.DedicatedVideoMemory >> 20, 0x7FFFFFFF));
+        // ComputeCapsFromD3D's fog colour space: NVIDIA (G80 and later: always linear), AMD
+        // DX10-class parts, Intel's DX10-blending device ranges; other vendors gamma
+        UINT vendor = adapters[n].desc.VendorId, device = adapters[n].desc.DeviceId;
+        bool intelDx10 = vendor == 0x8086 && ((device >= 0x29A2 && device <= 0x2A43) || (device >= 0x0042 && device <= 0x2500));
+        g_hw->fogLinear = g_hw->fogAlwaysLinear = vendor == 0x10DE || vendor == 0x1002 || intelDx10;
         return true;
     }
     CreateInterfaceFn SetMode(void* hwnd, int n, const ShaderDeviceInfo_t& mode) override;
@@ -598,6 +689,8 @@ public:
 
 static SnapshotTable s_snapshots;
 static ShaderManager s_shaders;
+static void* ShaderFactory(const char* name, int* rc);     // what DeviceMgr::SetMode returns
+static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
 
 class Device final : public Stub_IShaderDevice<>
@@ -606,6 +699,9 @@ public:
     HWND wnd = nullptr;
     int adapter = 0;
     ShaderDeviceInfo_t info;
+    ShaderDeviceInfo_t pendingInfo;     // ChangeVideoMode's, applied at the end of the next Present
+    std::atomic<bool> pendingMode{ false };
+    std::mutex pendingLock;
     Frame frame;
     Renderer render;
     Textures tex;
@@ -617,7 +713,7 @@ public:
         tex.Destroy();
         render.Destroy();
         frame.Destroy();
-        wnd = w; info = m; adapter = n;
+        wnd = w; info = m; adapter = n; pendingMode = false;
         ComPtr<ID3D12Device> d;
         // offline tests: the D3D12 validation layer (SA12_DEBUG=1 in the test's environment)
         char dbg[4] = {};
@@ -631,7 +727,7 @@ public:
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
-        if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync))
+        if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
         {
             Say("shaderapi12: %s", why);
             frame.Destroy();
@@ -653,6 +749,7 @@ public:
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
     }
+    // The swap chain's size when the mode gives none: never zero.
     void WindowSize(UINT& w, UINT& h) const
     {
         RECT r{}; GetClientRect(wnd, &r);
@@ -668,21 +765,48 @@ public:
     void SpewDriverInfo() const override { Say("shaderapi12: Direct3D 12 shader API, %ux%u", frame.width, frame.height); }
     int StencilBufferBits() const override { return 8; }
     bool IsAAEnabled() const override { return false; }
+    // The back buffer keeps the size SetMode or ChangeVideoMode gave it; a window of another
+    // size shows it stretched (DXGI_SCALING_STRETCH), as D3D9's Present(0, 0, 0, 0) does.
     void Present() override
     {
+        ApiLock lock;      // the render thread presents while the main thread may upload
         if (!frame.dev) return;
         HRESULT hr = frame.Present();
         render.BeginFrame();
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
-        // a windowed game follows its window's size
-        if (info.m_bWindowed)
-        {
-            UINT w, h; WindowSize(w, h);
-            if (w != frame.width || h != frame.height)
-                if (const char* why = frame.Resize(w, h)) Say("shaderapi12: resize to %ux%u: %s", w, h, why);
-        }
+        if (pendingMode) ApplyModeChange();
     }
-    void GetWindowSize(int& w, int& h) const override { UINT a, b; WindowSize(a, b); w = int(a); h = int(b); }
+    // CShaderDeviceDx8::ResizeWindow, run from CheckDeviceLost at the end of Present: the
+    // mode-change callbacks, the material system's textures released, the swap chain reset to
+    // the new mode, the textures restored. A resizing (tools) window only takes the new mode.
+    void ApplyModeChange()
+    {
+        ShaderDeviceInfo_t m;
+        {
+            std::lock_guard<std::mutex> g(pendingLock);
+            m = pendingInfo;
+            pendingMode = false;
+        }
+        // a window being resized changes nothing: the back buffer keeps its size and is stretched
+        // (CShaderDeviceDx8::ResizeWindow returns at once for m_bResizing)
+        if (m.m_bResizing) return;
+        IShaderUtil* u = Util();
+        InvokeModeChangeCallbacks();
+        if (u) u->ReleaseShaderObjects();
+        info = m;
+        UINT w = UINT(m.m_DisplayMode.m_nWidth), h = UINT(m.m_DisplayMode.m_nHeight);
+        if (!w || !h) WindowSize(w, h);
+        if (const char* why = frame.Resize(w, h, m.m_bWaitForVSync, m.m_bWindowed)) Say("shaderapi12: video mode %ux%u: %s", w, h, why);
+        if (u) u->RestoreShaderObjects(ShaderFactory);
+        Say("shaderapi12: video mode %ux%u %s%s", frame.width, frame.height, m.m_bWindowed ? "windowed" : "fullscreen", m.m_bWaitForVSync ? ", vsync" : "");
+    }
+    // the client area, 0 x 0 while minimised (CShaderDeviceBase::GetWindowSize)
+    void GetWindowSize(int& w, int& h) const override
+    {
+        RECT r{};
+        if (wnd && !IsIconic(wnd) && GetClientRect(wnd, &r)) { w = int(r.right - r.left); h = int(r.bottom - r.top); }
+        else w = h = 0;
+    }
     // loading screens: the reference's PC path presents a loading movie from another thread;
     // here the last frame stays on screen until the game draws again
     void EnableNonInteractiveMode(MaterialNonInteractiveMode_t, ShaderNonInteractiveInfo_t*) override {}
@@ -736,18 +860,14 @@ public:
     // CMaterialSystem::SetMode creates the device through here (the reference's backward-compat
     // path, CShaderAPIDx8::SetMode); defined after the device manager.
     bool SetMode(void* hwnd, int adapter, const ShaderDeviceInfo_t& info) override;
-    // video settings changed (resolution, window mode): the swap chain takes the new size; the
-    // engine moves and sizes the window itself
+    // video settings changed (resolution, window mode): kept, and applied at the end of the
+    // next Present (CShaderAPIDx8::ChangeVideoMode); the engine moves and sizes the window itself
     void ChangeVideoMode(const ShaderDeviceInfo_t& info) override
     {
-        device->info = info;
-        UINT w = UINT(info.m_DisplayMode.m_nWidth), h = UINT(info.m_DisplayMode.m_nHeight);
-        if (device->frame.dev && w && h)
-            if (const char* why = device->frame.Resize(w, h)) Say("shaderapi12: video mode %ux%u: %s", w, h, why);
-        Say("shaderapi12: video mode %ux%u %s", w, h, info.m_bWindowed ? "windowed" : "fullscreen");
-        if (!info.m_bResizing) InvokeModeChangeCallbacks();     // as CShaderDeviceDx8::ResizeWindow
+        std::lock_guard<std::mutex> g(device->pendingLock);
+        device->pendingInfo = info;
+        device->pendingMode = true;
     }
-    static void InvokeModeChangeCallbacks();
     void BeginFrame() override {}       // per-frame work happens at Present
     // IShaderDynamicAPI's own copy (the device's is a separate slot): the back buffer's size
     void GetBackBufferDimensions(int& w, int& h) const override { w = int(device->frame.width); h = int(device->frame.height); }
@@ -872,7 +992,6 @@ public:
         eff = s_snapshots.Get(pass);
         ApplyDynamicState(eff);
         st.snap = &eff;
-        CommitFogColor(eff);
         if (memcmp(&eff, &hashedSnap, sizeof eff))
         {
             // the pipeline key: the state without the refs, which are dynamic (OMSetStencilRef, b2)
@@ -899,39 +1018,64 @@ public:
         st.fixed[0] = 1.0f / (std::max)(st.viewport.Width, 1.0f); st.fixed[1] = -1.0f / (std::max)(st.viewport.Height, 1.0f);
         st.fixed[4] = st.snap->alphaRef / 255.0f;
         st.fixed[8] = fogStart; st.fixed[9] = fogEnd; st.fixed[10] = fogEnd != fogStart ? 1.0f / (fogEnd - fogStart) : 1.0f; st.fixed[11] = fogMax;
-        st.fixed[12] = fogColor[0] / 255.0f; st.fixed[13] = fogColor[1] / 255.0f; st.fixed[14] = fogColor[2] / 255.0f; st.fixed[15] = 1;
+        ApplyFogColor(eff);
+        st.fixed[12] = fixedFog[0]; st.fixed[13] = fixedFog[1]; st.fixed[14] = fixedFog[2]; st.fixed[15] = 1;
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
     }
 
-    // LINEAR_FOG_COLOR (pixel c29), as ApplyFogMode and UpdatePixelFogColorConstant compute it:
-    // the snapshot's fog colour (black, grey, white or the scene's), linear when sRGB writes are
-    // on, scaled by the tone mapping scale; w = 1 / the dest-alpha depth range (192 for LDR/integer HDR)
-    void CommitFogColor(const Snapshot& e)
+    // ---- fog colour of the pass (CShaderAPIDx8::ApplyFogMode): the fog mode picks the colour; the
+    // D3D9 fog colour (D9Fixed) is gamma corrected as ComputeGammaCorrectedFogColor does, the
+    // pixel shader's (LINEAR_FOG_COLOR, c29) as UpdatePixelFogColorConstant does. A pass with
+    // fog disabled leaves both as they were, as the reference does.
+    float fixedFog[3] = {};
+    static float GammaToLinearTable(float g)     // mathlib's GammaToLinear: table of 2.2, 1 from 0.95
     {
-        float c[4] = { 0, 0, 0, 1.0f / 192.0f };
-        if (e.fog != SHADER_FOGMODE_DISABLED && sceneFog != MATERIAL_FOG_NONE)
+        if (g < 0) return 0;
+        if (g >= 0.95f) return 1;
+        return powf(float(int(g * 255.0f + 0.5f)) / 255.0f, 2.2f);
+    }
+    void ApplyFogColor(const Snapshot& e)
+    {
+        if (e.fog == SHADER_FOGMODE_DISABLED) return;
+        HDRType_t hdr = hwHdr();
+        bool gamma = true;
+        unsigned char r = 0, g = 0, b = 0;
+        switch (e.fog)
         {
-            unsigned char rgb[3] = {};
-            bool correct = true;
-            switch (e.fog)
+        case SHADER_FOGMODE_BLACK: gamma = false; break;
+        case SHADER_FOGMODE_OO_OVERBRIGHT:
+        case SHADER_FOGMODE_GREY: r = g = b = 128; break;
+        case SHADER_FOGMODE_WHITE: r = g = b = 255; gamma = false; break;
+        default: r = fogColor[0]; g = fogColor[1]; b = fogColor[2]; break;
+        }
+        gamma = gamma && !e.fogGammaOff;
+        bool srgb = e.srgbWrite != 0;
+        float c[3] = { r / 255.0f, g / 255.0f, b / 255.0f };
+        if (gamma)
+        {
+            bool linear = HwFogAlwaysLinear() || (srgb && (HwFogLinear() || hdr == HDR_TYPE_FLOAT));
+            for (float& v : c)
             {
-            case SHADER_FOGMODE_BLACK: correct = false; break;
-            case SHADER_FOGMODE_OO_OVERBRIGHT: case SHADER_FOGMODE_GREY: rgb[0] = rgb[1] = rgb[2] = 128; break;
-            case SHADER_FOGMODE_WHITE: rgb[0] = rgb[1] = rgb[2] = 255; correct = false; break;
-            case SHADER_FOGMODE_FOGCOLOR: memcpy(rgb, fogColor, 3); break;
-            default: break;
-            }
-            correct = correct && !e.fogGammaOff;
-            for (int i = 0; i < 3; i++)
-            {
-                float v = rgb[i] / 255.0f;
-                if (sceneFog == MATERIAL_FOG_LINEAR_BELOW_FOG_Z || e.srgbWrite) v = GammaToLinear_HardwareSpecific(v);
-                if (correct && hwHdr() == HDR_TYPE_INTEGER) v *= toneScale[0];
-                c[i] = v;
+                if (linear) { v = GammaToLinearTable(v); if (hdr == HDR_TYPE_INTEGER) v *= toneScale[0]; }
+                else if (hdr == HDR_TYPE_INTEGER) v *= toneScale[3];
+                v = float(int((std::min)(v, 1.0f) * 255)) / 255.0f;      // D3DCOLOR
             }
         }
-        if (memcmp(consts.ps[29], c, 16)) consts.SetPs(29, c, 1);
+        memcpy(fixedFog, c, sizeof c);
+        // the pixel shader's: from the mode's colour before gamma correction
+        float p[4] = {};
+        MaterialFogMode_t pixelFog = sceneFog == MATERIAL_FOG_LINEAR || sceneFog == MATERIAL_FOG_LINEAR_BELOW_FOG_Z ? sceneFog : MATERIAL_FOG_NONE;
+        float raw[3] = { r / 255.0f, g / 255.0f, b / 255.0f };
+        for (int i = 0; i < 3; i++)
+        {
+            if (pixelFog == MATERIAL_FOG_LINEAR) { p[i] = srgb ? GammaToLinear_HardwareSpecific(raw[i]) : raw[i]; if (gamma && hdr == HDR_TYPE_INTEGER) p[i] *= toneScale[0]; }
+            else if (pixelFog == MATERIAL_FOG_LINEAR_BELOW_FOG_Z) { p[i] = GammaToLinear_HardwareSpecific(raw[i]); if (gamma && hdr == HDR_TYPE_INTEGER) p[i] *= toneScale[0]; }
+        }
+        p[3] = 1.0f / (hdr == HDR_TYPE_FLOAT ? 8192.0f : 192.0f);      // 1 / dest alpha depth range
+        if (memcmp(p, consts.ps[29], sizeof p)) consts.SetPs(29, p, 1);
     }
+    static bool HwFogLinear();
+    static bool HwFogAlwaysLinear();
 
     // ---- fixed-function constants (ff.h): transforms, texture transforms, texture factor
     float ffVs[ff::VsConsts][4] = {}, ffPs[ff::PsConsts][4] = {};
@@ -1383,7 +1527,8 @@ public:
     // device and frame
     bool DoRenderTargetsNeedSeparateDepthBuffer() const override { return false; }
     void FlushHardware() override {}
-    void ForceHardwareSync() override {}
+    // CMaterialSystem::BeginFrame (mat_forcehardwaresync): the CPU no more than one frame ahead
+    void ForceHardwareSync() override { if (device->frame.dev) device->frame.SyncPrevious(); }
     void EndFrame() override {}
     // CShaderAPIDx8::ResetRenderState / InitVertexAndPixelShaders: every shader constant to
     // zero, then the standard ones (c0 = (0, 1, 2, 0.5) builds w in every vertex shader, c1 the
@@ -1409,7 +1554,7 @@ public:
     void HandleDeviceLost() override {}
     void EnableLinearColorSpaceFrameBuffer(bool) override {}
     void SetFullScreenTextureHandle(ShaderAPITextureHandle_t) override {}
-    bool SupportsMSAAMode(int n) override { return n == 0 || n == 2 || n == 4 || n == 8; }
+    bool SupportsMSAAMode(int n) override { return n == 0; }       // no multisampled back buffer
     bool SupportsCSAAMode(int, int) override { return false; }
     bool OwnGPUResources(bool) override { return false; }
     void BeginPIXEvent(unsigned long, const char*) override {}
@@ -1949,7 +2094,22 @@ public:
     void SetIntegerPixelShaderConstant(int r, const int* v, int n, bool) override { Constants::SetInts(consts.psInt, r, v, n, consts.psDirty); }
 
     // ---- viewport, scissor, culling
-    void SetViewports(int n, const ShaderViewport_t* v) override { if (n > 0 && v) { viewport = v[0]; viewportSet = true; } }
+    // clamped to the current target as CShaderAPIDx8::SetViewports does: the back buffer, or a
+    // texture target (its depth buffer's size when it has one)
+    void SetViewports(int n, const ShaderViewport_t* v) override
+    {
+        if (n != 1 || !v) return;
+        viewport = v[0]; viewportSet = true;
+        int maxW = int(device->frame.width), maxH = int(device->frame.height);
+        if (rtColor > 0 && device->tex.dev)
+        {
+            const Texture* t = rtDepth > 0 ? T().Get(rtDepth) : nullptr;
+            if (!t) t = T().Get(rtColor);
+            if (t) { maxW = t->width; maxH = t->height; }
+        }
+        if (unsigned(viewport.m_nWidth) > unsigned(maxW) && maxW > 0) viewport.m_nWidth = maxW;
+        if (unsigned(viewport.m_nHeight) > unsigned(maxH) && maxH > 0) viewport.m_nHeight = maxH;
+    }
     int GetViewports(ShaderViewport_t* v, int n) const override
     {
         if (n <= 0 || !v) return 1;
@@ -2098,10 +2258,13 @@ CreateInterfaceFn DeviceMgr::SetMode(void* hwnd, int n, const ShaderDeviceInfo_t
     // changes mode (CShaderDeviceDx8::ResizeWindow). The engine's callback reaches the client
     // DLL, which is not loaded at the first SetMode (it crashed in engine.dll on a null g_ClientDLL).
     if (!s_dev.Create(static_cast<HWND>(hwnd), n, adapters[n], mode)) return nullptr;
-    return [](const char* name, int* rc) -> void* { return Sa12CreateInterfaceImpl(name, rc); };
+    return ShaderFactory;
 }
 
-void ShaderApi::InvokeModeChangeCallbacks() { for (auto f : s_mgr.modeCallbacks) f(); }
+static void* ShaderFactory(const char* name, int* rc) { return Sa12CreateInterfaceImpl(name, rc); }
+static void InvokeModeChangeCallbacks() { for (auto f : s_mgr.modeCallbacks) f(); }
+bool ShaderApi::HwFogLinear() { return s_hw.fogLinear; }
+bool ShaderApi::HwFogAlwaysLinear() { return s_hw.fogAlwaysLinear; }
 
 // CShaderAPIDx8::SetMode: the requested DX level, or the adapter's, clamped to what this API
 // draws (SM2 and SM3 shaders: 90 and 95), then the device through the device manager.
@@ -2115,6 +2278,7 @@ bool ShaderApi::SetMode(void* hwnd, int adapter, const ShaderDeviceInfo_t& info)
     if (level < 90) level = 90;
     m.m_nDXLevel = level >= 95 ? 95 : 90;
     bool ok = s_mgr.SetMode(hwnd, adapter, m) != nullptr;
+    if (ok) s_hw.dxLevel = m.m_nDXLevel;          // the hardware config takes the chosen level (SetupHardwareCaps)
     Say("shaderapi12: SetMode %dx%d, DX level %d, %s: %s", m.m_DisplayMode.m_nWidth, m.m_DisplayMode.m_nHeight, m.m_nDXLevel,
         m.m_bWindowed ? "windowed" : "fullscreen", ok ? "device ready" : "failed");
     return ok;
