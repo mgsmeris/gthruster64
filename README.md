@@ -166,6 +166,7 @@ These refine another setting and do nothing while that setting is off.
 | `shaderapi_constant_reuse` | `shaderapi_d3d12` | 1 | Reuses shader constants that did not change |
 | `shaderapi_depth_only_draws` | `shaderapi_d3d12` | 1 | Draws depth-only passes without a pixel shader |
 | `shaderapi_warmup` | `shaderapi_d3d12` | 1 | Prepares pipelines while a map loads |
+| `shaderapi_texture_heaps` | `shaderapi_d3d12` | 1 | Textures share large blocks of graphics memory (faster loading) |
 
 `async_models`, `d3d9_census` and the `render_d3d12*` keys are retired. The Settings screen always saves them as off.
 
