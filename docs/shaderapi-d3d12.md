@@ -208,5 +208,10 @@ warm-up. `SA12_WARMUP=1` runs the whole test with it on. Not measured in game ye
     generated shaders. There is no texture coordinate generation and no D3D9 fixed fog,
     because the reference has neither at DX level 95;
   - multiple render targets (targets 1-3), and the vertex ID stream for POSITION2.
-- Not done: an in-game run. The game has not been started on it yet, so `shaderapi_d3d12`
-  stays 0.
+- Runs in game since December 2026, on public servers too (RTX 3060 only). Black surfaces, z-fighting
+  and flat colours were fixed and confirmed in game on 2026-12-16 (0.2.28).
+- Open: a graphics card hang on 2026-12-16 (0.2.28). Faults that can cause one are fixed in 0.2.29;
+  that they caused this one is not proven, and 0.2.29 has not been confirmed in game. See
+  `known-issues.md`, issues 13 and 14.
+- `shaderapi_d3d12` is still 0 by default: experimental, and not measured against the stock
+  renderer under controlled conditions.

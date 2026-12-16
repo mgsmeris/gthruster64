@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>perpscope report</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f6f6f4;
+  --surface-1: #ffffff;
+  --border: #e2e2de;
+  --grid: #ececea;
+  --text-primary: #191919;
+  --text-secondary: #5f5f5b;
+  --accent: #1b64be;
+  --select: #191919;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --series-5: #ee7fac; --series-6: #008a17; --series-7: #6a4ce2; --series-other: #a8a8a4;
+  --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-0: #121212; --surface-1: #191919; --border: #2e2e2c; --grid: #262624;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --accent: #6aabf1; --select: #efefef;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+    --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-other: #5c5c5a;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--surface-0); color: var(--text-primary);
+  font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+}
+main { max-width: 1440px; margin: 0 auto; padding: 24px 28px 64px; }
+header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+h1 { font-size: 20px; margin: 0; font-weight: 600; }
+h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+.meta { color: var(--text-secondary); font-size: 13px; }
+.panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.tile .v { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .v small { font-size: 13px; font-weight: 400; color: var(--text-secondary); margin-left: 3px; }
+.tile .l { color: var(--text-secondary); font-size: 12.5px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 10px; font-size: 12.5px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; flex: none; }
+.chart-wrap { position: relative; }
+canvas { display: block; width: 100%; }
+#ft { height: 300px; cursor: crosshair; }
+#flame { cursor: pointer; }
+.hint { color: var(--text-secondary); font-size: 12.5px; margin-top: 6px; }
+.tip {
+  position: absolute; pointer-events: none; z-index: 5; display: none;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px;
+  padding: 8px 10px; font-size: 12.5px; box-shadow: 0 4px 14px rgb(0 0 0 / .14); max-width: 420px;
+}
+.tip b { font-variant-numeric: tabular-nums; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; font-weight: 600; color: var(--text-secondary); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+td { padding: 4px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; word-break: break-all; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: var(--surface-0); }
+tr.sel td { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.bar { height: 8px; border-radius: 2px; background: var(--accent); min-width: 1px; }
+.barcell { width: 24%; }
+#breakdown td:first-child { white-space: nowrap; }
+.scroll { max-height: 360px; overflow: auto; }
+.seg { display: flex; height: 14px; gap: 2px; margin: 6px 0 12px; }
+.seg div { border-radius: 2px; }
+.btns { display: inline-flex; gap: 6px; margin-left: 12px; }
+button {
+  font: inherit; font-size: 12.5px; padding: 3px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary);
+}
+button[aria-pressed="true"] { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+button:focus-visible, tr.click:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.empty { color: var(--text-secondary); padding: 8px 0; }
+details summary { cursor: pointer; color: var(--text-secondary); }
+pre { font-size: 12px; overflow: auto; }
+.flag { font-size: 11px; padding: 0 5px; border-radius: 3px; border: 1px solid var(--border); color: var(--text-secondary); margin-left: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>perpscope</h1>
+    <span class="meta" id="meta"></span>
+  </header>
+
+  <div class="tiles" id="tiles"></div>
+
+  <section class="panel">
+    <h2>Frame times, split by where the main thread spent each frame</h2>
+    <div class="legend" id="legend"></div>
+    <div class="chart-wrap">
+      <canvas id="ft"></canvas>
+      <div class="tip" id="tip"></div>
+    </div>
+    <div class="hint">Scroll to zoom, drag to pan, double-click to reset. Click a frame for its breakdown. Dashed vertical lines are your F9 markers.</div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel">
+      <h2 id="fdTitle">Frame detail</h2>
+      <div id="fd"><div class="empty">Click a frame in the chart or a spike below.</div></div>
+    </section>
+    <section class="panel">
+      <h2>Spikes <span class="meta" id="spikeMeta"></span></h2>
+      <div class="scroll"><table id="spikes"></table></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Average main-thread time per frame: normal frames vs spikes</h2>
+    <table id="breakdown"></table>
+  </section>
+
+  <section class="panel">
+    <h2>Lua (LuaJIT profiler inside the game) <span class="meta" id="luaMeta"></span></h2>
+    <div id="lua"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Main-thread flame graph
+      <span class="btns">
+        <button id="flAll" aria-pressed="true">All frames</button>
+        <button id="flSpk" aria-pressed="false">Spike frames only</button>
+        <button id="flLua" aria-pressed="false">Lua</button>
+        <button id="flLuaSpk" aria-pressed="false">Lua, spikes only</button>
+        <button id="flReset">Reset zoom</button>
+      </span>
+    </h2>
+    <div class="chart-wrap">
+      <canvas id="flame"></canvas>
+      <div class="tip" id="ftip"></div>
+    </div>
+    <div class="hint">Callers on top, callees below. Width is CPU time. Click a box to zoom into it. Names without symbols show as <code>module!sub_RVA</code>, stable for a given game build.</div>
+  </section>
+
+  <section class="panel">
+    <h2>Threads in the game process</h2>
+    <table id="threads"></table>
+  </section>
+
+  <section class="panel">
+    <details><summary>Capture diagnostics</summary><pre id="diag"></pre></details>
+  </section>
+</main>
+
+<script>
+const DATA = /*__DATA__*/null;
+
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v, d = 1) => (v ?? 0).toFixed(d);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// Eight display groups, stacked in this order (bottom to top). Colors follow the
+// fixed categorical order; the last group is the neutral "other" fold.
+const GROUPS = [
+  { name: 'Lua',                 color: '--series-1', cpu: [0, 1] },
+  { name: 'Game + engine logic', color: '--series-2', cpu: [2, 3, 6, 7, 8, 11] },
+  { name: 'Rendering (CPU)',     color: '--series-3', cpu: [4] },
+  { name: 'GPU driver (CPU)',    color: '--series-4', cpu: [5] },
+  { name: 'Waiting on GPU / render thread', color: '--series-5', wait: [0, 1] },
+  { name: 'Sleep / fps cap',     color: '--series-6', wait: [2] },
+  { name: 'Waiting: IO, locks, preempted', color: '--series-7', wait: [3, 4, 5, 6] },
+  { name: 'Kernel / system / unsampled',   color: '--series-other', cpu: [9, 10, 12] },
+];
+// cpu category index -> group index (for flame colors)
+const CPU_GROUP = [];
+GROUPS.forEach((g, gi) => (g.cpu || []).forEach(c => CPU_GROUP[c] = gi));
+
+function groupMs(fr) {
+  return GROUPS.map(g => (g.cpu || []).reduce((s, i) => s + fr.c[i], 0) + (g.wait || []).reduce((s, i) => s + fr.w[i], 0));
+}
+
+let colors = [];
+function readColors() { colors = GROUPS.map(g => css(g.color)); }
+
+// ---------- header + tiles ----------
+function renderHeader() {
+  const s = DATA.stats;
+  document.getElementById('meta').textContent =
+    `${DATA.trace} · ${DATA.process} · ${DATA.created} · ${fmt(s.seconds)} s · frames from ${DATA.frameSource} · sampling ${DATA.sampleMs} ms`;
+  const tiles = [
+    [fmt(s.avgFps), 'fps', 'Average FPS'],
+    [fmt(s.low1), 'fps', '1% low'],
+    [fmt(s.low01), 'fps', '0.1% low'],
+    [fmt(s.p50, 2), 'ms', 'Median frame'],
+    [fmt(s.p99, 2), 'ms', '99th percentile frame'],
+    [fmt(s.max, 1), 'ms', 'Worst frame'],
+    [s.spikes, '', `Spikes (≥ ${fmt(s.spikeThreshold)} ms)`],
+    [fmt(s.mainBusyPct), '%', 'Main thread on CPU'],
+    [fmt(s.luaPct), '%', 'Wall time with Lua on stack'],
+  ];
+  document.getElementById('tiles').innerHTML = tiles.map(([v, u, l]) =>
+    `<div class="tile"><div class="v">${v}<small>${u}</small></div><div class="l">${l}</div></div>`).join('');
+  document.getElementById('legend').innerHTML = GROUPS.map((g, i) =>
+    `<span><i class="sw" style="background:var(${g.color})"></i>${g.name}</span>`).join('') +
+    `<span><i class="sw" style="background:transparent;border:1px dashed var(--critical)"></i>Spike threshold</span>`;
+}
+
+// ---------- frame-time chart ----------
+const F = DATA.frames;
+const T0 = F[0].t, T1 = F[F.length - 1].t + F[F.length - 1].d;
+let view = [T0, T1];
+let selected = -1;
+const ft = document.getElementById('ft'), tip = document.getElementById('tip');
+const PAD = { l: 46, r: 12, t: 10, b: 24 };
+const groupCache = F.map(groupMs);
+
+function yMax() {
+  const vis = F.filter(f => f.t + f.d >= view[0] && f.t <= view[1]).map(f => f.d).sort((a, b) => a - b);
+  const p = vis.length ? vis[Math.min(vis.length - 1, Math.floor(vis.length * 0.995))] : 50;
+  const mx = vis.length ? vis[vis.length - 1] : 50;
+  // show every visible frame unless one outlier would flatten the rest
+  return Math.max(Math.min(mx * 1.05, p * 4), DATA.stats.spikeThreshold * 1.2, 20);
+}
+
+function drawFT() {
+  const dpr = devicePixelRatio || 1, W = ft.clientWidth, H = ft.clientHeight;
+  ft.width = W * dpr; ft.height = H * dpr;
+  const g = ft.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const pw = W - PAD.l - PAD.r, ph = H - PAD.t - PAD.b, ym = yMax();
+  const X = t => PAD.l + (t - view[0]) / (view[1] - view[0]) * pw;
+  const Y = v => PAD.t + ph - Math.min(v, ym) / ym * ph;
+
+  // grid + y labels
+  g.font = '11px Segoe UI, sans-serif'; g.fillStyle = css('--text-secondary'); g.strokeStyle = css('--grid'); g.lineWidth = 1;
+  const step = ym > 120 ? 40 : ym > 60 ? 20 : ym > 30 ? 10 : 5;
+  for (let v = 0; v <= ym; v += step) {
+    const y = Math.round(Y(v)) + .5;
+    g.beginPath(); g.moveTo(PAD.l, y); g.lineTo(W - PAD.r, y); g.stroke();
+    g.textAlign = 'right'; g.textBaseline = 'middle'; g.fillText(v + ' ms', PAD.l - 6, y);
+  }
+  // x labels (seconds)
+  const span = (view[1] - view[0]) / 1000;
+  const xs = span > 60 ? 10 : span > 20 ? 5 : span > 8 ? 2 : span > 3 ? 1 : span > 1 ? 0.25 : 0.05;
+  g.textAlign = 'center'; g.textBaseline = 'top';
+  for (let s = Math.ceil((view[0] - T0) / 1000 / xs) * xs; s * 1000 + T0 <= view[1]; s += xs)
+    g.fillText(+s.toFixed(2) + ' s', X(T0 + s * 1000), H - PAD.b + 6);
+
+  g.save(); g.beginPath(); g.rect(PAD.l, PAD.t, pw, ph); g.clip();
+  // stacked frames. Sub-pixel frames are merged per pixel column (tallest wins).
+  const pxPerMs = pw / (view[1] - view[0]);
+  let lastCol = -1, best = -1;
+  const flush = () => { if (best >= 0) drawFrame(best); };
+  function drawFrame(i) {
+    const f = F[i], x0 = X(f.t), x1 = Math.max(X(f.t + f.d), x0 + 1);
+    const gap = (x1 - x0) > 6 ? 1 : 0;
+    let acc = 0; const gm = groupCache[i]; const scale = f.d / Math.max(1e-6, gm.reduce((a, b) => a + b, 0));
+    for (let k = 0; k < GROUPS.length; k++) {
+      const v = gm[k] * scale; if (v <= 0) continue;
+      const yTop = Y(acc + v), yBot = Y(acc);
+      g.fillStyle = colors[k];
+      g.fillRect(x0 + gap, yTop, x1 - x0 - gap, Math.max(0, yBot - yTop - (yBot - yTop > 4 ? 1 : 0)));
+      acc += v;
+    }
+  }
+  for (let i = 0; i < F.length; i++) {
+    const f = F[i]; if (f.t + f.d < view[0] || f.t > view[1]) continue;
+    if (f.d * pxPerMs >= 1) { flush(); best = -1; lastCol = -1; drawFrame(i); continue; }
+    const col = Math.floor(X(f.t));
+    if (col !== lastCol) { flush(); lastCol = col; best = i; }
+    else if (f.d > F[best].d) best = i;
+  }
+  flush();
+
+  // threshold line
+  g.setLineDash([4, 4]); g.strokeStyle = css('--critical'); g.lineWidth = 1;
+  const ty = Math.round(Y(DATA.stats.spikeThreshold)) + .5;
+  g.beginPath(); g.moveTo(PAD.l, ty); g.lineTo(W - PAD.r, ty); g.stroke();
+  // markers
+  g.strokeStyle = css('--text-primary'); g.fillStyle = css('--text-primary');
+  for (const m of DATA.markers) {
+    if (m.t < view[0] || m.t > view[1]) continue;
+    const x = Math.round(X(m.t)) + .5;
+    g.beginPath(); g.moveTo(x, PAD.t); g.lineTo(x, PAD.t + ph); g.stroke();
+    g.textAlign = 'left'; g.textBaseline = 'top'; g.fillText('F9', x + 3, PAD.t + 2);
+  }
+  g.setLineDash([]);
+  // selection
+  if (selected >= 0) {
+    const f = F[selected], x0 = X(f.t), x1 = Math.max(X(f.t + f.d), x0 + 2);
+    g.strokeStyle = css('--select'); g.lineWidth = 2;
+    g.strokeRect(x0 - 1, Y(f.d) - 1, x1 - x0 + 2, Y(0) - Y(f.d) + 2);
+  }
+  g.restore();
+}
+
+function frameAt(px) {
+  const pw = ft.clientWidth - PAD.l - PAD.r;
+  const t = view[0] + (px - PAD.l) / pw * (view[1] - view[0]);
+  const tol = 3 / pw * (view[1] - view[0]);
+  // binary search, then pick the tallest frame within a few pixels (hit target > mark)
+  let lo = 0, hi = F.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (F[m].t <= t) lo = m; else hi = m - 1; }
+  let best = lo;
+  for (let i = lo; i >= 0 && F[i].t + F[i].d >= t - tol; i--) if (F[i].d > F[best].d) best = i;
+  for (let i = lo + 1; i < F.length && F[i].t <= t + tol; i++) if (F[i].d > F[best].d) best = i;
+  return best;
+}
+
+let drag = null;
+ft.addEventListener('mousedown', e => { drag = { x: e.offsetX, v: [...view], moved: false }; });
+addEventListener('mouseup', e => {
+  if (drag && !drag.moved && e.target === ft) selectFrame(frameAt(e.offsetX));
+  drag = null;
+});
+ft.addEventListener('mousemove', e => {
+  if (drag) {
+    const dx = e.offsetX - drag.x; if (Math.abs(dx) > 3) drag.moved = true;
+    const pw = ft.clientWidth - PAD.l - PAD.r, span = drag.v[1] - drag.v[0];
+    let a = drag.v[0] - dx / pw * span; a = Math.max(T0, Math.min(a, T1 - span));
+    view = [a, a + span]; drawFT(); tip.style.display = 'none'; return;
+  }
+  const i = frameAt(e.offsetX), f = F[i], gm = groupCache[i];
+  const top = gm.map((v, k) => [v, k]).sort((a, b) => b[0] - a[0]).filter(x => x[0] > 0.05).slice(0, 4);
+  tip.innerHTML = `Frame ${i + 1} at ${fmt((f.t - T0) / 1000, 2)} s · <b>${fmt(f.d, 2)} ms</b> (${fmt(1000 / f.d, 0)} fps)` +
+    (f.spike ? `<br>Spike: ${esc(f.cause)} +${fmt(f.excess)} ms` : '') +
+    top.map(([v, k]) => `<br><i class="sw" style="background:${colors[k]}"></i> ${GROUPS[k].name}: <b>${fmt(v, 2)} ms</b>`).join('');
+  tip.style.display = 'block';
+  const W = ft.clientWidth, tw = tip.offsetWidth;
+  tip.style.left = Math.min(e.offsetX + 14, W - tw - 4) + 'px';
+  tip.style.top = (e.offsetY + 14) + 'px';
+});
+ft.addEventListener('mouseleave', () => tip.style.display = 'none');
+ft.addEventListener('wheel', e => {
+  e.preventDefault();
+  const pw = ft.clientWidth - PAD.l - PAD.r;
+  const t = view[0] + (e.offsetX - PAD.l) / pw * (view[1] - view[0]);
+  const k = e.deltaY < 0 ? 0.8 : 1.25;
+  let span = Math.min(T1 - T0, Math.max(50, (view[1] - view[0]) * k));
+  let a = t - (t - view[0]) * span / (view[1] - view[0]);
+  a = Math.max(T0, Math.min(a, T1 - span));
+  view = [a, a + span]; drawFT();
+}, { passive: false });
+ft.addEventListener('dblclick', () => { view = [T0, T1]; drawFT(); });
+
+// ---------- frame detail ----------
+function selectFrame(i) {
+  selected = i; const f = F[i], gm = groupCache[i];
+  // make sure it is visible
+  if (f.t < view[0] || f.t > view[1]) {
+    const span = Math.min(view[1] - view[0], 2000);
+    let a = Math.max(T0, Math.min(f.t - span / 2, T1 - span)); view = [a, a + span];
+  }
+  drawFT();
+  document.querySelectorAll('#spikes tr.sel').forEach(r => r.classList.remove('sel'));
+  document.querySelector(`#spikes tr[data-i="${i}"]`)?.classList.add('sel');
+
+  document.getElementById('fdTitle').textContent =
+    `Frame ${i + 1} · ${fmt(f.d, 2)} ms · ${fmt((f.t - T0) / 1000, 2)} s`;
+  const total = gm.reduce((a, b) => a + b, 0) || 1;
+  let h = `<div class="seg">${gm.map((v, k) => v > 0 ? `<div title="${GROUPS[k].name}: ${fmt(v, 2)} ms" style="flex:${v / total};background:${colors[k]}"></div>` : '').join('')}</div>`;
+  if (f.spike) h += `<p><b>Spike.</b> Largest excess over a normal frame: <b>${esc(f.cause)}</b>, +${fmt(f.excess, 2)} ms.</p>`;
+  h += `<table><tr><th>Bucket</th><th class="n">This frame</th><th class="n">Normal frame</th></tr>`;
+  const rows = [];
+  DATA.cpuCats.forEach((n, k) => rows.push([n, f.c[k], DATA.baselineMs[k]]));
+  DATA.waitCats.forEach((n, k) => rows.push([n, f.w[k], DATA.baselineMs[DATA.cpuCats.length + k]]));
+  rows.filter(r => r[1] > 0.01 || r[2] > 0.3).sort((a, b) => b[1] - a[1])
+    .forEach(r => h += `<tr><td>${esc(r[0])}</td><td class="n">${fmt(r[1], 2)} ms</td><td class="n">${fmt(r[2], 2)} ms</td></tr>`);
+  h += `<tr><td>Lua on the stack (overlaps the rows above)</td><td class="n">${fmt(f.lua, 2)} ms</td><td class="n"></td></tr></table>`;
+
+  h += `<h2 style="margin-top:16px">Where the CPU time went <span class="meta">${f.n} samples</span></h2>`;
+  h += f.sites?.length ? `<table>${f.sites.map(s => `<tr><td class="code">${esc(s.s)}</td><td class="n">${fmt(s.ms, 2)} ms</td></tr>`).join('')}</table>`
+    : '<div class="empty">No CPU samples in this frame.</div>';
+  h += `<h2 style="margin-top:16px">What it waited on</h2>`;
+  h += f.waits?.length ? `<table>${f.waits.map(s => `<tr><td class="code">${esc(s.s)}</td><td class="n">${fmt(s.ms, 2)} ms</td></tr>`).join('')}</table>`
+    : '<div class="empty">The main thread did not block during this frame.</div>';
+  if (f.gcp?.length) {
+    h += `<h2 style="margin-top:16px">Garbage collector calls in this frame <span class="meta">timed in the game, ≥0.25 ms each; atomic.NN are steps inside atomic</span></h2>` +
+      `<table>${f.gcp.map(s => `<tr><td class="code">${esc(s.s)}</td><td class="n">${fmt(s.ms, 2)} ms</td></tr>`).join('')}</table>`;
+  }
+  if (f.lsites?.length) {
+    h += `<h2 style="margin-top:16px">Lua in this frame <span class="meta">${fmt(f.lprof, 0)} ms profiled · GC ${fmt(f.lgc, 0)} ms · JIT compile ${fmt(f.ljit, 0)} ms</span></h2>` +
+      `<table>${f.lsites.map(s => `<tr><td class="code">${esc(s.s)}</td><td class="n">${fmt(s.ms, 0)} ms</td></tr>`).join('')}</table>`;
+  }
+  if (f.files?.length) {
+    h += `<h2 style="margin-top:16px">Files touched by the game during this frame</h2><table>` +
+      f.files.map(x => `<tr><td class="code">${esc(x.f)}${x.main ? '<span class="flag">main thread</span>' : ''}${x.disk ? `<span class="flag">disk ${fmt(x.diskMs, 1)} ms</span>` : ''}</td><td class="n">${fmt(x.kb, 1)} KB</td></tr>`).join('') + '</table>';
+  }
+  document.getElementById('fd').innerHTML = h;
+}
+
+// ---------- spikes ----------
+function renderSpikes() {
+  const idx = F.map((f, i) => i).filter(i => F[i].spike).sort((a, b) => F[b].d - F[a].d);
+  const markerFrames = new Set(DATA.markers.map(m => m.frame));
+  document.getElementById('spikeMeta').textContent = `${idx.length} frames ≥ ${fmt(DATA.stats.spikeThreshold)} ms, worst first`;
+  const t = document.getElementById('spikes');
+  if (!idx.length) { t.innerHTML = '<tr><td class="empty">No spikes.</td></tr>'; return; }
+  t.innerHTML = `<tr><th>At</th><th class="n">Frame</th><th>Main cause</th><th class="n">Excess</th><th>Top CPU site</th></tr>` +
+    idx.slice(0, 400).map(i => {
+      const f = F[i];
+      return `<tr class="click" tabindex="0" data-i="${i}"><td class="n">${fmt((f.t - T0) / 1000, 2)} s${markerFrames.has(i) ? '<span class="flag">F9</span>' : ''}</td>` +
+        `<td class="n">${fmt(f.d, 1)} ms</td><td>${esc(f.cause)}</td><td class="n">+${fmt(f.excess)} ms</td>` +
+        `<td class="code">${esc(f.sites?.[0]?.s ?? '')}</td></tr>`;
+    }).join('');
+  t.querySelectorAll('tr.click').forEach(r => {
+    const go = () => selectFrame(+r.dataset.i);
+    r.addEventListener('click', go);
+    r.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  });
+}
+
+// ---------- breakdown ----------
+function renderBreakdown() {
+  const spikes = F.filter(f => f.spike);
+  const names = [...DATA.cpuCats, ...DATA.waitCats];
+  const nCpu = DATA.cpuCats.length;
+  const avgSpike = names.map((_, k) => spikes.length ? spikes.reduce((s, f) => s + (k < nCpu ? f.c[k] : f.w[k - nCpu]), 0) / spikes.length : 0);
+  const rows = names.map((n, k) => ({ n, normal: DATA.baselineMs[k], spike: avgSpike[k], share: DATA.totalsMs[k] }))
+    .filter(r => r.normal > 0.02 || r.spike > 0.02).sort((a, b) => b.normal - a.normal);
+  const max = Math.max(...rows.map(r => Math.max(r.normal, r.spike)), 0.001);
+  const totalAll = DATA.totalsMs.reduce((a, b) => a + b, 0) || 1;
+  document.getElementById('breakdown').innerHTML =
+    `<tr><th>Bucket</th><th class="n">Normal frame</th><th class="barcell"></th><th class="n">Spike frame</th><th class="barcell"></th><th class="n">Share of capture</th></tr>` +
+    rows.map(r => `<tr><td>${esc(r.n)}</td><td class="n">${fmt(r.normal, 2)} ms</td><td class="barcell"><div class="bar" style="width:${r.normal / max * 100}%"></div></td>` +
+      `<td class="n">${fmt(r.spike, 2)} ms</td><td class="barcell"><div class="bar" style="width:${r.spike / max * 100}%"></div></td>` +
+      `<td class="n">${fmt(r.share / totalAll * 100)}%</td></tr>`).join('');
+}
+
+// ---------- threads ----------
+function renderThreads() {
+  document.getElementById('threads').innerHTML =
+    `<tr><th class="n">TID</th><th>Name</th><th class="n">CPU</th><th class="n">Core use</th><th>Mostly in</th><th>Top site</th></tr>` +
+    DATA.threads.map(t => `<tr><td class="n">${t.tid}</td><td>${t.main ? '<b>game thread (frame breakdown)</b>' : esc(t.name || '')}</td>` +
+      `<td class="n">${fmt(t.cpuMs / 1000, 2)} s</td><td class="n">${fmt(t.util)}%</td><td>${esc(t.cat)}</td><td class="code">${esc(t.site)}</td></tr>`).join('');
+}
+
+// ---------- flame graph ----------
+const fl = document.getElementById('flame'), ftip = document.getElementById('ftip');
+let flameRoot = DATA.flame, flameFocus = null, flameRects = [];
+const ROW = 18;
+
+function depthOf(n) { return 1 + Math.max(0, ...(n.c || []).map(depthOf)); }
+function pathTo(root, target, acc = []) {
+  if (root === target) return [...acc, root];
+  for (const c of root.c || []) { const p = pathTo(c, target, [...acc, root]); if (p) return p; }
+  return null;
+}
+
+function inkFor(hex) {
+  const n = parseInt(hex.slice(1), 16), r = (n >> 16) / 255, gr = (n >> 8 & 255) / 255, b = (n & 255) / 255;
+  const lin = v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  const L = 0.2126 * lin(r) + 0.7152 * lin(gr) + 0.0722 * lin(b);
+  return L > 0.18 ? '#191919' : '#ffffff';
+}
+
+function drawFlame() {
+  const focus = flameFocus || flameRoot;
+  const ancestors = flameFocus ? pathTo(flameRoot, flameFocus).slice(0, -1) : [];
+  const rows = ancestors.length + depthOf(focus);
+  const dpr = devicePixelRatio || 1, W = fl.clientWidth, H = Math.min(rows, 70) * ROW + 4;
+  fl.style.height = H + 'px'; fl.width = W * dpr; fl.height = H * dpr;
+  const g = fl.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  g.font = '11.5px Consolas, monospace'; g.textBaseline = 'middle';
+  flameRects = [];
+  const box = (n, x, y, w, faded) => {
+    if (w < 0.5 || y > H) return;
+    const gi = n === flameRoot ? GROUPS.length - 1 : (CPU_GROUP[n.k] ?? GROUPS.length - 1);
+    g.globalAlpha = faded ? 0.5 : 1;
+    g.fillStyle = colors[gi]; g.fillRect(x, y, Math.max(w - 1, 0.5), ROW - 2);
+    g.globalAlpha = 1;
+    if (w > 40) {
+      g.fillStyle = inkFor(colors[gi]);
+      const label = `${n.n} (${fmt(n.v / 1000, 2)} s)`;
+      let s = label; const max = Math.floor((w - 8) / 6.6);
+      if (s.length > max) s = s.slice(0, Math.max(0, max - 1)) + '…';
+      g.fillText(s, x + 4, y + ROW / 2 - 1);
+    }
+    flameRects.push({ n, x, y, w });
+  };
+  ancestors.forEach((a, i) => box(a, 0, i * ROW, W, true));
+  const lay = (n, x, w, d) => {
+    box(n, x, d * ROW, w, false);
+    let cx = x;
+    for (const c of n.c || []) { const cw = w * c.v / n.v; lay(c, cx, cw, d + 1); cx += cw; }
+  };
+  lay(focus, 0, W, ancestors.length);
+}
+fl.addEventListener('click', e => {
+  const r = flameRects.find(r => e.offsetX >= r.x && e.offsetX < r.x + r.w && e.offsetY >= r.y && e.offsetY < r.y + ROW);
+  if (!r) return; flameFocus = r.n === flameRoot ? null : r.n; drawFlame();
+});
+fl.addEventListener('mousemove', e => {
+  const r = flameRects.find(r => e.offsetX >= r.x && e.offsetX < r.x + r.w && e.offsetY >= r.y && e.offsetY < r.y + ROW);
+  if (!r) { ftip.style.display = 'none'; return; }
+  const tot = flameRoot.v || 1;
+  ftip.innerHTML = `<span class="code">${esc(r.n.n)}</span><br><b>${fmt(r.n.v / 1000, 3)} s</b> · ${fmt(r.n.v / tot * 100, 2)}% of this graph`;
+  ftip.style.display = 'block';
+  ftip.style.left = Math.min(e.offsetX + 14, fl.clientWidth - ftip.offsetWidth - 4) + 'px';
+  ftip.style.top = (e.offsetY + 14) + 'px';
+});
+fl.addEventListener('mouseleave', () => ftip.style.display = 'none');
+const flameSources = [['flAll', DATA.flame], ['flSpk', DATA.flameSpikes], ['flLua', DATA.lua?.flame], ['flLuaSpk', DATA.lua?.flameSpikes]];
+for (const [id, root] of flameSources) {
+  const b = document.getElementById(id);
+  if (!root) { b.disabled = true; continue; }
+  b.onclick = () => {
+    flameRoot = root; flameFocus = null;
+    for (const [other] of flameSources) document.getElementById(other).setAttribute('aria-pressed', String(other === id));
+    drawFlame();
+  };
+}
+document.getElementById('flReset').onclick = () => { flameFocus = null; drawFlame(); };
+
+// ---------- Lua ----------
+function renderLua() {
+  const L = DATA.lua, el = document.getElementById('lua');
+  if (!L) {
+    document.getElementById('luaMeta').textContent = 'not recorded';
+    el.innerHTML = '<div class="empty">No Lua samples: the in-game module (perpscope-ingame.dll) was not loaded while recording.</div>';
+    return;
+  }
+  document.getElementById('luaMeta').textContent = `${L.samples} callbacks, ${fmt(L.totalMs / 1000, 1)} s sampled`;
+  const state = [['Garbage collector', L.gcMs], ['JIT compiler', L.jitMs], ['Interpreted Lua', L.interpMs], ['JIT-compiled Lua', L.nativeMs], ['C functions called from Lua', L.cMs], ['Outside Lua (engine time LuaJIT reports late; not in the tables below)', L.outsideMs]];
+  let h = `<table><tr><th>LuaJIT state</th><th class="n">Time</th><th class="n">Share</th></tr>` +
+    state.map(([n, v]) => `<tr><td>${n}</td><td class="n">${fmt(v / 1000, 2)} s</td><td class="n">${fmt(v / (L.totalMs || 1) * 100)}%</td></tr>`).join('') + '</table>';
+  h += `<p>Garbage collection per frame: <b>${fmt(L.gcNormalPerFrame, 2)} ms</b> in normal frames, <b>${fmt(L.gcSpikePerFrame, 2)} ms</b> in spike frames. ${fmt(L.gcPctSpike)}% of all GC time falls in spike frames.</p>`;
+  const tbl = (title, rows) => `<h2 style="margin-top:16px">${title}</h2>` + (rows?.length
+    ? `<table>${rows.slice(0, 20).map(s => `<tr><td class="code">${esc(s.s)}</td><td class="n">${fmt(s.ms / 1000, 2)} s</td></tr>`).join('')}</table>`
+    : '<div class="empty">None.</div>');
+  const G = DATA.gc;
+  if (G) {
+    h += `<h2 style="margin-top:16px">Garbage collector phases <span class="meta">heap ${fmt(G.heapMinMb, 0)}–${fmt(G.heapMaxMb, 0)} MB, ${G.strings.toLocaleString()} strings</span></h2>` +
+      `<table><tr><th>Phase (calls ≥0.25 ms)</th><th class="n">Calls</th><th class="n">Total</th><th class="n">Longest</th><th class="n">In spike frames</th></tr>` +
+      G.phases.map(p => `<tr><td class="code">${esc(p.phase)}</td><td class="n">${p.count}</td><td class="n">${fmt(p.totalMs, 1)} ms</td><td class="n">${fmt(p.maxMs, 2)} ms</td><td class="n">${fmt(p.spikeMs, 1)} ms</td></tr>`).join('') + '</table>';
+  }
+  h += tbl('Hooks and callers by Lua time (the function called by hook.lua)', L.hooks);
+  h += tbl('Hooks in spike frames', L.hooksSpike);
+  h += tbl('Hottest Lua lines in spike frames', L.linesSpike);
+  el.innerHTML = h;
+}
+
+// ---------- boot ----------
+document.getElementById('diag').textContent =
+  `tool: ${DATA.tool}\ngame thread: ${DATA.mainTid}\nrender thread: ${DATA.renderTid}\nframe source: ${DATA.frameSource}\nsample interval: ${DATA.sampleMs} ms\n\ngraphics events seen in the game process:\n` +
+  (DATA.diag || []).join('\n');
+readColors(); renderHeader(); renderSpikes(); renderBreakdown(); renderThreads(); renderLua();
+drawFT(); drawFlame();
+const worst = F.reduce((b, f, i) => f.d > F[b].d ? i : b, 0);
+selectFrame(worst);
+addEventListener('resize', () => { drawFT(); drawFlame(); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { readColors(); drawFT(); drawFlame(); selectFrame(selected); });
+</script>
+</body>
+</html>

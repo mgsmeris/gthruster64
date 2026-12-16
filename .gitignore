@@ -1,9 +1,8 @@
 # Leaked-source tree: never commit (we don't use it)
 SE2013-master/
 
-# Profiler traces and generated reports
+# Profiler traces
 gthruster64/captures/
-gthruster64/report.html
 
 # Build output
 gthruster64/bin/
