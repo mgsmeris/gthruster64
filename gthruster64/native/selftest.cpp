@@ -780,6 +780,7 @@ static bool TestDispShadow()
 #include "loadscreen.h"
 #include "loadprof.h"
 #include "readahead.h"
+#include "packcache.h"
 // Loading screen: the engine's own repaint (153FB0) and Repaint() run in the installed
 // engine.dll against the same recording objects and must make the same calls, less the two
 // left out on purpose. Then the hooks go into the installed modules and are driven: rate
@@ -1012,6 +1013,174 @@ static bool TestLoadScreen()
     expect(kept, "the close request stays in the queue");
     printf("loading screen: %s (%.0f ns per step mark)\n", bad ? "FAILED" : "same calls as the engine's repaint, rate limit and guards hold, window not hung", ns);
     return bad == 0;
+}
+
+// Pack cache: the game's own pack reader (ReadFromPack) runs on a stand-in pack object over the
+// map file the last server sent, first as it is and then with the cache. Every file must match
+// the checksum in the map, and every return value the one without the cache.
+namespace packtest
+{
+static HANDLE file;
+static std::atomic<int64_t> pos;                     // the reader holds the pack's lock over seek and read
+static void Seek(void*, void*, int64_t p, int) { pos = p; }
+static size_t Read(void*, void* out, size_t, size_t n, void*)
+{
+    OVERLAPPED at{}; at.Offset = static_cast<DWORD>(pos); at.OffsetHigh = static_cast<DWORD>(pos >> 32);
+    DWORD got = 0; ReadFile(file, out, static_cast<DWORD>(n), &got, &at); pos += got; return got;
+}
+static void Name(void*, int i, char* out, int n) { snprintf(out, static_cast<size_t>(n), "file %d", i); }
+static double Now() { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return 1000.0 * static_cast<double>(q.QuadPart) / static_cast<double>(f.QuadPart); }
+static uint32_t Crc(const unsigned char* p, size_t n)
+{
+    static const struct T { uint32_t t[256]; T() { for (uint32_t i = 0; i < 256; i++) { uint32_t c = i; for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1; t[i] = c; } } } t;
+    uint32_t c = ~0u;
+    while (n--) c = t.t[(c ^ *p++) & 255] ^ (c >> 8);
+    return ~c;
+}
+}
+static bool TestPackCache()
+{
+    namespace pc = packcache;
+    using namespace packtest;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: pack cache: %s\n", what); bad++; } };
+    const std::string path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\cache\\map_pack.bsp";
+    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    const char* why = pc::Check(fs);
+    expect(!why, why ? why : "");
+    file = CreateFileA(path.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (why || file == INVALID_HANDLE_VALUE) { printf("pack cache: %s\n", why ? "FAILED" : "SKIPPED, no map_pack.bsp from a server"); return !why; }
+
+    // the BSP's pack lump (40) and its zip directory
+    std::vector<unsigned char> bsp(GetFileSize(file, nullptr));
+    DWORD got; ReadFile(file, bsp.data(), static_cast<DWORD>(bsp.size()), &got, nullptr);
+    auto u32 = [&](size_t o) { uint32_t v; memcpy(&v, &bsp[o], 4); return v; };
+    auto u16 = [&](size_t o) { uint16_t v; memcpy(&v, &bsp[o], 2); return v; };
+    const size_t base = u32(8 + 40 * 16), len = u32(12 + 40 * 16);
+    size_t e = base + len - 22;
+    while (u32(e) != 0x06054B50) e--;
+    std::vector<pc::PackEntry> entries;
+    std::vector<uint32_t> crc;
+    uint64_t total = 0;
+    for (size_t i = 0, q = base + u32(e + 16); i < u16(e + 10); i++, q += 46u + u16(q + 28) + u16(q + 30) + u16(q + 32))
+    {
+        const uint32_t lh = u32(q + 42);
+        pc::PackEntry en{};
+        en.offset = lh + 30 + u16(base + lh + 26) + u16(base + lh + 28);
+        en.size = u32(q + 24); en.packed = u32(q + 20); en.preload = 0xFFFF; en.method = u16(q + 10);
+        if (!en.size) continue;
+        entries.push_back(en); crc.push_back(u32(q + 16)); total += en.size;
+    }
+    static void* fsVt[0x420 / 8];
+    fsVt[0x400 / 8] = reinterpret_cast<void*>(&Seek); fsVt[0x418 / 8] = reinterpret_cast<void*>(&Read);
+    static void* packVt[16];
+    packVt[8] = reinterpret_cast<void*>(&Name);
+    void* fsObj = fsVt;
+    alignas(16) unsigned char pack[0x120]{};
+    auto put = [&](size_t o, auto v) { memcpy(pack + o, &v, sizeof v); };
+    put(0, static_cast<void*>(packVt)); put(pc::OffBase, static_cast<int64_t>(base)); put(pc::OffName, path.c_str());
+    put(0x48, static_cast<void*>(file)); put(0x98, static_cast<void*>(&fsObj));
+    put(pc::OffEntries, entries.data()); put(pc::OffCount, static_cast<int>(entries.size()));
+    auto read = reinterpret_cast<size_t (*)(void*, int, void*, int, int, int64_t)>(fs + pc::RvaRead);
+
+    // every file: its first 512 bytes and then all of it
+    std::vector<unsigned char> buf;
+    struct Pass { double ms = 0, worst = 0; size_t wrong = 0; std::vector<uint32_t> heads; std::vector<size_t> rets; };
+    auto run = [&]
+    {
+        Pass p;
+        for (size_t i = 0; i < entries.size(); i++)
+        {
+            auto& en = entries[i];
+            buf.assign(size_t(en.size) + 8, 0xCD);
+            const int head = static_cast<int>((std::min)(en.size, 512u)), size = static_cast<int>(en.size), at = static_cast<int>(i);
+            const int64_t off = static_cast<int64_t>(base) + en.offset;
+            double t0 = Now();
+            size_t a = read(pack, at, buf.data(), head, head, off);
+            double t1 = Now();
+            p.heads.push_back(Crc(buf.data(), static_cast<size_t>(head)));
+            double t2 = Now();
+            size_t b = read(pack, at, buf.data(), size, size, off);
+            double t3 = Now();
+            p.ms += t1 - t0 + t3 - t2;
+            p.worst = (std::max)(p.worst, (std::max)(t1 - t0, t3 - t2));
+            p.rets.push_back(a); p.rets.push_back(b);
+            p.wrong += Crc(buf.data(), en.size) != crc[i] || buf[en.size] != 0xCD;
+        }
+        return p;
+    };
+    Pass plain = run();
+    expect(!plain.wrong, "the game's reader returns every file as the map has it (the test itself)");
+    fakeload::g_text.clear(); pc::g_log = fakeload::Log;
+    expect(!pc::Install(fs), "installed");
+    expect(pc::Check(fs) != nullptr, "and not installed twice");
+    Pass first = run();                              // racing the threads that work ahead
+    Pass again = run();                              // from memory
+    for (auto* p : { &first, &again })
+        expect(!p->wrong && p->heads == plain.heads && p->rets == plain.rets, "same bytes and same return values as without it");
+    expect(pc::g_stats.hits > 0 && pc::g_stats.ahead > 0, "reads answered from files unpacked ahead");
+
+    // another file at the same place in the same pack object
+    {
+        size_t i = 0;
+        while (entries[i].method != 14 || entries[i].size < 5000) i++;
+        size_t j = i + 1;
+        while (entries[j].method != 14 || entries[j].size < 5000 || crc[j] == crc[i]) j++;
+        std::swap(entries[i], entries[j]);
+        buf.assign(entries[i].size, 0);
+        const int n = static_cast<int>(buf.size());
+        read(pack, static_cast<int>(i), buf.data(), n, n, static_cast<int64_t>(base) + entries[i].offset);
+        expect(Crc(buf.data(), buf.size()) == crc[j], "a changed pack returns its own contents");
+        std::swap(entries[i], entries[j]);
+    }
+    // damaged data
+    {
+        std::vector<unsigned char> in(200, 0xFF), o1(5000, 1), o2(5000, 1);
+        const unsigned char props[5] = { 0x5D, 0, 0, 1, 0 };
+        size_t n1 = 200, n2 = 200, n3 = 200, s1 = 5000, s2 = 5000, s3 = 5000;
+        int r1 = pc::g_decode(o1.data(), &s1, in.data(), &n1, props, 5), r2 = pc::HookDecode(o2.data(), &s2, in.data(), &n2, props, 5);
+        const uint64_t before = pc::g_stats.misses;
+        bool same = o1 == o2;
+        int r3 = pc::HookDecode(o2.data(), &s3, in.data(), &n3, props, 5);
+        expect(r1 != 0 && r1 == r2 && r2 == r3 && s1 == s2 && n1 == n2 && same && pc::g_stats.misses == before + 1, "damaged data fails as before and is not kept");
+    }
+    // several threads at once, from an empty table
+    {
+        pc::Clear();
+        std::atomic<int> wrong{ 0 };
+        std::vector<std::thread> ts;
+        for (size_t t = 0; t < 4; t++) ts.emplace_back([&, t]
+        {
+            std::vector<unsigned char> o, in;
+            for (size_t n = 0; n < 300; n++)
+            {
+                size_t i = (n + t * 2) % entries.size();
+                auto& en = entries[i];
+                if (en.method != 14) continue;
+                in.assign(size_t(en.packed) + 64, static_cast<unsigned char>(t));        // the 9 bytes past the end differ, as they do in the game
+                memcpy(in.data(), &bsp[base + en.offset], en.packed);
+                o.assign(en.size, 0);
+                size_t os = en.size, is = en.packed;
+                if (pc::HookDecode(o.data(), &os, in.data() + 9, &is, in.data() + 4, 5) || os != en.size || Crc(o.data(), os) != crc[i]) wrong++;
+            }
+        });
+        for (auto& t : ts) t.join();
+        expect(!wrong, "several threads at once get the right files");
+    }
+    expect(pc::Tab().bytes <= pc::Tab().cap, "the table stays within its limit");
+    pc::Clear();
+    pc::Tab().cap = 1 << 20;
+    Pass tight = run();
+    expect(!tight.wrong && tight.rets == plain.rets && pc::Tab().bytes <= pc::Tab().cap, "with little room the files are still right");
+    pc::Remove();
+    for (int i = 0; i < 200 && pc::g_live; i++) Sleep(25);
+    expect(!pc::g_live && pc::Tab().bytes == 0 && !pc::Check(fs), "removal restores the calls, ends the threads and frees the memory");
+    CloseHandle(file);
+    printf("pack cache: %zu files, %.0f MB, each read twice: %.0f ms without it (worst read %.1f ms); %.0f ms while others unpack ahead (worst %.1f); %.0f ms from memory (worst %.1f)\n",
+           entries.size(), static_cast<double>(total) / 1048576.0, plain.ms, plain.worst, first.ms, first.worst, again.ms, again.worst);
+    printf("%s\n", fakeload::g_text.c_str());
+    printf("pack cache: %s\n", bad ? "FAILED" : "ok");
+    return !bad;
 }
 
 // Read-ahead: the imports of the installed filesystem_stdio.dll are swapped and called as it
@@ -2537,7 +2706,7 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
-    bool loadOk = TestLoadScreen() & TestReadAhead() & TestLoadProf();
+    bool loadOk = TestLoadScreen() & TestReadAhead() & TestPackCache() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();

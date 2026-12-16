@@ -26,6 +26,7 @@
 #include "bigalloc.h"
 #include "loadscreen.h"
 #include "readahead.h"
+#include "packcache.h"
 #include "lookupcache.h"
 #include "texstream.h"
 #include "meshstage.h"
@@ -2528,13 +2529,13 @@ static void LogLookupCache()
 // Options loading_responsive=1 and loading_readahead=1. Installed from this module's own
 // thread as soon as the engine is up, so the first load is covered: pointer swaps only.
 // The summary after each load is written with either switch on.
-static bool g_loadOn, g_readAheadOn;
+static bool g_loadOn, g_readAheadOn, g_packCacheOn;
 
 static void InstallLoadingOnce()
 {
     static bool tried;
-    const bool responsive = OptionOn("loading_responsive"), ahead = OptionOn("loading_readahead");
-    if (tried || (!responsive && !ahead)) return;
+    const bool responsive = OptionOn("loading_responsive"), ahead = OptionOn("loading_readahead"), packs = OptionOn("pack_cache");
+    if (tried || (!responsive && !ahead && !packs)) return;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
     auto lua = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"lua_shared.dll"));
@@ -2542,6 +2543,14 @@ static void InstallLoadingOnce()
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
     if (!en || !ms || !lua || !fs || !t0) return;                    // not started up yet: asked again
     tried = true;
+    if (packs)                                                       // a map's compressed files unpacked ahead and kept (packcache.h)
+    {
+        packcache::g_log = Log;
+        const char* why = packcache::Install(fs);
+        g_packCacheOn = !why;
+        Log("loading: pack cache %s%s", why ? "not installed: " : "on", why ? why : "");
+    }
+    if (!responsive && !ahead) return;
     auto mainThread = reinterpret_cast<bool (*)()>(GetProcAddress(t0, "ThreadInMainThread"));
     if (!mainThread) { Log("loading: not installed: tier0 ThreadInMainThread not found"); return; }
     loadscreen::g_log = Log;
@@ -2585,7 +2594,8 @@ static void RemoveLoading()   // at hand-over to a newer instance
 {
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();
-    g_loadOn = g_readAheadOn = false;
+    if (g_packCacheOn) packcache::Remove();
+    g_loadOn = g_readAheadOn = g_packCacheOn = false;
 }
 
 // ---- console banner ---------------------------------------------------------------------
