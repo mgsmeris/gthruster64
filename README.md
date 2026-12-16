@@ -70,7 +70,7 @@ It cannot help much when:
 |---|---|
 | Operating system | 64-bit Windows. Developed on Windows 11; other versions are untested |
 | Game | Garry's Mod from Steam, with the 64-bit game (`gmod_win64.exe`) in its folder |
-| Disk space | About 160 MB, including the spare copies used for repairs |
+| Disk space | About 150 MB, including the spare copies used for repairs |
 | For the optional DirectX 12 renderer | A graphics card and driver with Direct3D 12. Tested on an NVIDIA RTX 3060 only |
 
 Each release is tied to the exact game version it was tested with. After a Garry's Mod update, gthruster64 starts in [safe mode](#after-a-garrys-mod-update) until a matching release is available.
@@ -105,7 +105,7 @@ If Steam was still running, the installer puts the launch option on your clipboa
 
 Launch options you already had are kept.
 
-**To check that it works,** open the game's console. gthruster64 prints a banner that lists each part as `[ ON  ]` or `[ off ]`.
+**To check that it works,** open the game's console. gthruster64 prints a banner that lists most of its parts as `[ ON  ]` or `[ off ]`.
 
 ## Using it
 
@@ -146,7 +146,7 @@ The defaults are the recommended settings, and most people never need to change 
 | Faster repeat loading | `loading_readahead` | On | Not yet |
 | Faster map files | `pack_cache` | On | Not yet |
 | DirectX 12 renderer | `shaderapi_d3d12` | Off | Experimental, with open bugs |
-| Lua cleanup on a second thread | `gc_worker` | Off | Experimental |
+| Lua cleanup on a second thread | `gc_worker` | Off | Experimental; needs `lua_vm` and `gc_pacing` |
 
 The three report settings (`diag_jit`, `diag_file_opens`, `shadow_stats`) only write extra information to the log. Two of them cost performance, so leave them off unless you are investigating something.
 
@@ -596,17 +596,31 @@ This section is for developers. Players only need the [installation](#installati
 
 - Visual Studio 18 Community with the C++ desktop workload. The scripts expect it in `C:\Program Files\Microsoft Visual Studio\18\Community`.
 - A Windows SDK with the Direct3D 12 headers.
-- The .NET 10 SDK.
-- Garry's Mod, installed through Steam. The tests load its DLLs.
-- A Source engine source tree in `sdk2013\` at the repository root.
+- The .NET 10 SDK, and internet access for the first build: it downloads the NuGet packages, and `package.cmd` also downloads the .NET runtime files for `win-x64`.
+- Garry's Mod, installed through Steam. The tests load its DLLs, and `package.cmd` records their hashes.
+- Source engine headers in `sdk2013\` at the repository root. **You have to supply these yourself, and Valve's public SDK does not contain all of them.** See [Source engine headers](#source-engine-headers).
 - Python 3, only for regenerating generated files and extracting the shader corpus.
 
-> [!NOTE]
-> `sdk2013\` is not part of this repository and must never be committed. The Direct3D 12 renderer compiles against its headers, and the LZMA decoder comes from its `utils\lzma`. It needs files from `materialsystem\`, such as `shaderapidx9\meshbase.h`, as well as those in `public\`.
+### Source engine headers
+
+`sdk2013\` is not part of this repository and must never be committed. `build.cmd` and `build-tests.cmd` stop with an error without it. They use these parts:
+
+| Path in `sdk2013\` | Used for |
+|---|---|
+| `public\` | Interface headers for the Direct3D 12 renderer |
+| `utils\lzma\C\` | The LZMA decoder: `LzmaDec.c` and the headers it includes |
+| `materialsystem\IHardwareConfigInternal.h` | An interface the renderer implements |
+| `materialsystem\shaderapidx9\meshbase.h` | The vertex layout function `ComputeVertexDesc`, used by the renderer's meshes |
+
+The folder layout is that of the `src` folder in Valve's public [Source SDK 2013](https://github.com/ValveSoftware/source-sdk-2013). That repository has `public\` and `utils\lzma\C\`, but **not the two `materialsystem\` headers** (checked in December 2026). This project does not supply them either, so a clone and the public SDK are not enough to build the module.
+
+The build has only been tested with the development tree, which is not the public SDK. Whether the public versions of the other headers compile and match the game has not been tested. Where Garry's Mod's interfaces are known to differ, the corrected headers in [sa12/gmod/](gthruster64/native/sa12/gmod/) are used first.
+
+The C# tool, LuaJIT and `vmdiff` build without `sdk2013\`.
 
 ### Steps
 
-Run these from the repository root, in this order.
+Run these from the repository root, in this order. The output folders are created as needed.
 
 1. Build the C# tool:
 
@@ -634,7 +648,7 @@ Run these from the repository root, in this order.
 
 `package.cmd` records the game installed on your PC as the tested build, which is what turns the features on for that version. Only package a build for other people after the tests and an in-game check have passed.
 
-[gthruster64.sln](gthruster64.sln) opens both projects in Visual Studio. The native project wraps the same scripts.
+The repository has no Visual Studio solution. [gthruster64.csproj](gthruster64/gthruster64.csproj) opens in Visual Studio on its own; the native code is built with the scripts above.
 
 ### Repository layout
 
@@ -654,13 +668,15 @@ gthruster64/                 C# tool: overlay, benchmarks, reports, reverse engi
 | Dependency | Used for | How it is included |
 |---|---|---|
 | [LuaJIT 2.1](https://luajit.org/) | The replacement Lua VM | Vendored, pinned in [luajit.commit](gthruster64/third_party/luajit.commit), linked statically |
-| LZMA SDK decoder | Reading `.vcs` shader files | Compiled from `sdk2013\` |
+| LZMA SDK decoder | Reading `.vcs` shader files | Not included; compiled from `sdk2013\` |
 | Iced | x86 disassembly in the C# tool | NuGet |
 | Microsoft TraceEvent | Reading ETW traces | NuGet |
 
 ## Testing
 
 A mistake in a patch crashes the game, so patches are tested outside it first. The tests load the real game DLLs into a small process and compare the original code with the replacement.
+
+Run these from the repository root, after the [build steps](#steps). `build-vmdiff.cmd` needs LuaJIT, and `build-tests.cmd` needs `sdk2013\`.
 
 ```powershell
 .\gthruster64\native\build-tests.cmd
@@ -672,15 +688,18 @@ A mistake in a patch crashes the game, so patches are tested outside it first. T
 
 The programs end up in `gthruster64\native\obj`:
 
-| Program | Checks |
-|---|---|
-| `selftest` | Every engine patch: same results, clean removal, refusal on unknown code |
-| `vmdiff` | The new Lua VM against the stock one, including Garry's Mod's own interface code |
-| `sa12test` | The Direct3D 12 renderer through the real interfaces |
-| `shadertest`, `shadereq` | Shader translation: that it compiles, and that the pixels match |
-| `allocbench` | Allocator correctness and speed |
-| `launchertest` | Integrity check, launch options, updates and settings |
-| `telemetrytest`, `profilertest` | Shared memory layout and the sampler |
+| Program | Arguments | Checks |
+|---|---|---|
+| `selftest` | Folder with the module, see below | Every engine patch: same results, clean removal, refusal on unknown code |
+| `vmdiff` | None | The new Lua VM against the stock one, including Garry's Mod's own interface code |
+| `sa12test` | None | The Direct3D 12 renderer through the real interfaces |
+| `vcstest` | None | Reading every `.vcs` shader file in the game's archives |
+| `shadertest`, `shadereq` | Shader corpus folder, see below | Shader translation: that it compiles, and that the pixels match |
+| `allocbench` | The game's `bin\win64` folder | Allocator correctness and speed |
+| `launchertest` | None, but run it from `gthruster64\native` | Integrity check, launch options, updates and settings |
+| `telemetrytest` | Path of `gthruster64-ingame.dll` | Shared memory layout |
+| `profilertest` | None | The sampler |
+| `d3dtest`, `d12test` | None | The retired Direct3D 9 layer |
 
 `build-jitcov.cmd` and `build-gcassert.cmd` build two more, for JIT coverage and for collector stress tests with LuaJIT's assertions on.
 
@@ -694,7 +713,19 @@ The programs end up in `gthruster64\native\obj`:
 .\gthruster64\native\obj\selftest.exe gthruster64\bin\Release\net10.0-windows
 ```
 
-Some tests assume the default Steam folder, `C:\Program Files (x86)\Steam`.
+Its pack cache test needs a map that a server has sent you (`garrysmod\cache\map_pack.bsp`) and is skipped without one.
+
+`shadertest` and `shadereq` read shaders extracted from the game. The corpus is about 350,000 small files, so choose a folder outside the repository:
+
+```powershell
+py gthruster64\native\shadercorpus.py "C:\Program Files (x86)\Steam\steamapps\common\GarrysMod" C:\shader-corpus
+```
+
+```powershell
+.\gthruster64\native\obj\shadertest.exe C:\shader-corpus
+```
+
+Several tests only work with the game in the default Steam folder, `C:\Program Files (x86)\Steam`.
 
 ## Contributing
 
