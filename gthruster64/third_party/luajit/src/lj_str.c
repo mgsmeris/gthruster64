@@ -126,6 +126,15 @@ static LJ_NOINLINE StrHash hash_dense(uint64_t seed, StrHash h,
 
 #define LJ_STR_MAXCOLL		32
 
+/* gthruster64: the sparse hash has no seed, as in beta3 (stock lua_shared), since
+** it is the string's ID too (lj_gmod.h). The dense hash, which takes over in
+** chains that get too long, keeps the random one. */
+#if LUAJIT_GMOD
+#define STR_SPARSESEED(g)	0
+#else
+#define STR_SPARSESEED(g)	((g)->str.seed)
+#endif
+
 /* Resize the string interning hash table (grow and shrink). */
 void lj_str_resize(lua_State *L, MSize newmask)
 {
@@ -149,7 +158,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
       GCobj *o = (GCobj *)(gcrefu(oldtab[i]) & ~(uintptr_t)1);
       while (o) {
 	GCstr *s = gco2str(o);
-	MSize hash = s->hashalg ? hash_sparse(g->str.seed, strdata(s), s->len) :
+	MSize hash = s->hashalg ? hash_sparse(STR_SPARSESEED(g), strdata(s), s->len) :
 				  s->hash;
 	hash &= newmask;
 	setgcrefp(newtab[hash], gcrefu(newtab[hash]) + 1);
@@ -185,7 +194,7 @@ void lj_str_resize(lua_State *L, MSize newmask)
 	  u = gcrefu(newtab[hash]);
 	}
       } else {  /* String hashed with secondary hash. */
-	MSize shash = hash_sparse(g->str.seed, strdata(s), s->len);
+	MSize shash = hash_sparse(STR_SPARSESEED(g), strdata(s), s->len);
 	u = gcrefu(newtab[shash & newmask]);
 	if (u & 1) {
 	  hash &= newmask;
@@ -325,7 +334,11 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
   global_State *g = G(L);
   if (lenx-1 < LJ_MAX_STR-1) {
     MSize len = (MSize)lenx;
-    StrHash hash = hash_sparse(g->str.seed, str, len);
+    StrHash hash = hash_sparse(STR_SPARSESEED(g), str, len);
+#if LUAJIT_GMOD
+    StrHash sparse = hash;
+    MSize same = 0;
+#endif
     MSize coll = 0;
     int hashalg = 0;
     /* Check if the string has already been interned. */
@@ -345,6 +358,9 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 	  return sx;  /* Return existing string. */
 	}
 	coll++;
+#if LUAJIT_GMOD
+	same++;
+#endif
       }
       coll++;
       o = gcnext(o);
@@ -356,7 +372,17 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     }
 #endif
     /* Otherwise allocate a new string. */
+#if LUAJIT_GMOD
+    {
+      GCstr *s = lj_str_alloc(L, str, len, hash, hashalg);
+      if (gmod_pairsorder)  /* See lj_gmod.h. */
+	s->sid = (hashalg || same >= GMOD_SID_SAME) ?
+		 hash_dense(0, sparse, str, len) : sparse;
+      return s;
+    }
+#else
     return lj_str_alloc(L, str, len, hash, hashalg);
+#endif
   } else {
     if (lenx)
       lj_err_msg(L, LJ_ERR_STROV);

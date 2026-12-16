@@ -53,6 +53,7 @@ extern "C" void NewVmGcOffSet(lua_State* L) { gmod_gcoff_state(L); }
 extern "C" lua_State* NewVmGcOffGet() { return gmod_gcoff_getstate(); }
 extern "C" int NewVmGcOffReady(lua_State* L) { return gmod_gcoff_ready(L); }
 extern "C" int NewVmGcOffStep(lua_State* L) { return gmod_gcoff_step(L); }
+extern "C" void NewVmPairsOrder(bool on) { gmod_set_pairsorder(on); }
 extern "C" void NewVmJitCov(bool on) { gmod_set_jitcov(on ? GMOD_JC_ALL : 0); }
 
 static NvJitCounts g_jc;   // game thread (the recorder runs there)

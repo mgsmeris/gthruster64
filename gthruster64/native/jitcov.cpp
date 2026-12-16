@@ -191,8 +191,8 @@ static int G_PlayerGetAll(lua_State* L) { return PushEntList(L, true); }
 static int G_EntsGetAll(lua_State* L) { return PushEntList(L, false); }
 static int G_FindInSphere(lua_State* L) { double* c = ToVector(L, 1); double r = luaL_checknumber(L, 2); return PushEntList(L, false, c, r * r); }
 static int G_Entity(lua_State* L) { PushEnt(L, static_cast<int>(luaL_checkinteger(L, 1)) - 1); return 1; }
-// net.* calls are summed, not chained: pairs() order over string keys depends on the
-// state's string hash seed, which LuaJIT 2.1 randomises per state.
+// net.* calls are summed, not chained: pairs() order over string keys changes per state
+// with lua_pairs_order=0 (-p 0), as LuaJIT 2.1 has it.
 static uint64_t g_netsum;
 static int N_Generic(lua_State* L)
 {
@@ -773,6 +773,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) only = argv[++i];
         else if (!strcmp(argv[i], "-t")) g_traceSites = true;
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) g_covMask = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) gmod_set_pairsorder(atoi(argv[++i]));
     Names();
     int bad = 0;
     uint64_t tot[3][GMOD_JE__MAX][64] = {};

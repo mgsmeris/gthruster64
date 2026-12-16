@@ -3032,6 +3032,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
             if (!OptionOn("gc_udata_move")) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
             if (!OptionOn("jit_coverage")) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
+            if (!OptionOn("lua_pairs_order")) { NewVmPairsOrder(false); Log("lua_vm: pairs() order changes with every start (lua_pairs_order=0)"); }
         }
         if (OptionOn("shaderapi_d3d12"))
         {

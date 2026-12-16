@@ -70,6 +70,13 @@ LUA_API int lua_resume_real(lua_State *L, int nargs)
   return lua_resume(L, nargs);
 }
 
+int gmod_pairsorder = 1;
+
+LUA_API void gmod_set_pairsorder(int on)
+{
+  gmod_pairsorder = on;
+}
+
 /* -- Userdata off the finalizer walk (lj_gmod.h) --------------------------- */
 
 static int gmod_udmove = 1;

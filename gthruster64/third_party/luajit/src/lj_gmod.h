@@ -101,6 +101,26 @@ static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
   return mt && lj_tab_getstr(mt, mmname_str(g, MM_gc)) != NULL;
 }
 
+/* -- The order of pairs() ----------------------------------------------------
+** Where a string key goes in a table is decided by GCstr.sid. Current LuaJIT 2.1
+** numbers strings as they are made, from a random start that changes every few
+** strings, so pairs() gives another order in every game start. In beta3, which
+** GMod ships, it was the string's hash, without a seed: the same order for the
+** same insertions, always and on every computer. Addons can depend on that
+** without knowing it. With gmod_pairsorder the ID is that hash, and tables are
+** laid out as in the stock VM (vmdiff compares them).
+** The hash reads at most 16 bytes of a string, so in beta3 all keys that differ
+** only elsewhere share one chain in a table: with 2000 model paths that differ
+** in a number before ".mdl", a lookup takes 1 us. So only the first strings with
+** the same hash get it as their ID (GMOD_SID_SAME of them at a time); the others
+** get a hash of the whole string. Tables with many such keys do not have the
+** stock order, and theirs can depend on the order the strings were made in.
+** Interning: chains that get long switch to the dense hash with its random seed,
+** whatever the sparse hash does, so a fixed one does not weaken that.
+*/
+#define GMOD_SID_SAME		8
+extern int gmod_pairsorder;
+
 /* -- Collector pacing --------------------------------------------------------
 ** LuaJIT waits until the heap has doubled, then does 2 cost units of work per
 ** allocated byte until the cycle is over: many frames without any collector work,

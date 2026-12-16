@@ -46,6 +46,7 @@ static HMODULE g_stock;
 #include "gcport.h"
 #include "gcstab.h"
 #include "gcworkertest.h"
+#include "pairsorder.h"
 
 static bool StockVm(Vm& vm)
 {
@@ -362,6 +363,7 @@ int wmain(int argc, wchar_t** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc > 1 && !wcscmp(argv[1], L"--early")) return EarlyChild();
+    if (argc > 1 && !wcscmp(argv[1], L"--order")) return int(pairsorder::Hash(NewVm()));
     bool verbose = argc > 1 && !wcscmp(argv[1], L"-v");
     Vm stock{}, fresh = NewVm();
     if (!StockVm(stock)) return 2;
@@ -401,6 +403,7 @@ int wmain(int argc, wchar_t** argv)
                b.c_str(), ms2, ms1 / ms2, failed ? "  FAILED" : "");
     }
     printf("vmdiff: %d of %d cases differ\n", diff, n);
+    diff += pairsorder::Test(stock, fresh);
     diff += gcport::Test(g_stock);
     diff += gcstab::Test(g_stock);
     diff += gcworkertest::Test(200000);

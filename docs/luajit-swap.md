@@ -316,4 +316,23 @@ The values are millions of cycles. The JIT's gain over the interpreter goes from
 - The base-frame tail call: the C function would replace the trace's base frame.
 - JIT parameters unchanged: no workload hit maxtrace, maxmcode or a flush with the module's limits (20000 traces, 64 MB). The `diag_jit` report now has one more line per 30 s: traces compiled and aborted, C calls stitched (and how many as metamethods), and C calls that ended a trace, by reason. It is the in-game measurement for tuning.
 
-**Found on the way.** LuaJIT 2.1 seeds its string hash per state, so the `pairs()` order over string keys changes from one game start to the next. In GMod's beta3 it is fixed. Lua does not define that order, but the test sums `net.*` calls order-free because of it.
+## The order of pairs() (16 Dec 2026)
+
+`pairs()` gave string keys in another order in every game start. Lua does not define the order, but in GMod's VM it was always the same for the same insertions, on every computer, so an addon can depend on it without anyone having noticed.
+
+**Cause.** Not the hash seed alone. Where a string key goes in a table is decided by `GCstr.sid`, and current LuaJIT 2.1 numbers strings as they are made, from a random start that changes every few strings (`LUAJIT_SECURITY_STRID`). GMod's 2.1.0-beta3 used the string's hash there, and that hash had no seed.
+
+**Change** (`lj_str.c`, `lj_gmod.h`; switch `lua_pairs_order`, on): the sparse hash has no seed, which makes it beta3's, and it is the string's ID. Table code is unchanged, and the layout rules are still beta3's, so the order is the stock VM's.
+
+**One exception, on purpose.** The hash reads at most 16 bytes of a string. In beta3 all keys that differ only elsewhere share one chain in a table: measured with a build that did only the above, 2000 model paths that differ in a number before `.mdl` cost 1,040 ns per lookup and 20000 cost 4,970 ns (2.5 ns with LuaJIT 2.1's IDs). So only the first 8 strings alive with the same hash get it as their ID; later ones get a hash of the whole string. Such tables do not iterate in the stock order, and their order can depend on which of the strings were made first. With that: 2.5 to 7.5 ns per lookup in every key shape tested (numbered names, SteamIDs, model, material and URL paths).
+
+**Safety.** The seed protected string interning against chosen collisions. Interning still switches a chain that grows past 32 to the dense hash, which keeps its random seed, so a fixed sparse hash does not open that again (the sparse hash was easy to collide with any seed: it does not read most bytes). What a script can do again is fill one table with keys of the same ID, as in the stock game; it can also just loop. A server's Lua harms only a client that joined it.
+
+**Tested** (`pairsorder.h`, in `vmdiff.exe`):
+- 100 random programs that fill, empty and refill tables with string, number and boolean keys and table constructors iterate exactly as in the stock `lua_shared.dll`, and none does with the switch off.
+- With the collector running 83 of 100 do: a removed key whose string was collected in between is a new string when it comes back and takes another place. That depends on when the collector ran, in the stock VM as well.
+- Two fresh processes give the same order.
+- The model path case stays fast.
+- jitcov: 15 workloads give the same results; time within the noise of the machine (three alternating runs, -7% to +9%).
+
+**Not matched.** `pairs(_G)`, `pairs(os)` and `pairs(jit)` in an empty state differ from stock in a few places, because the libraries register their functions in another order (`string`, `table`, `math`, `debug`, `coroutine`, `bit` and `package` are equal). Keys that are tables, functions or userdata are placed by address, in both VMs.

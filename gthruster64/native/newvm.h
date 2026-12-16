@@ -59,6 +59,7 @@ extern "C" void NewVmGcOffSet(lua_State* L);
 extern "C" lua_State* NewVmGcOffGet();
 extern "C" int NewVmGcOffReady(lua_State* L);
 extern "C" int NewVmGcOffStep(lua_State* L);
+extern "C" void NewVmPairsOrder(bool on);      // lua_pairs_order (lj_gmod.h); before any Lua state
 extern "C" void NewVmJitCov(bool on);          // jit_coverage (lj_gmod.h, gmod_jitcov); before any Lua state
 extern "C" void NewVmJitEvents(bool on);       // count recorder events for NewVmJitCounts
 extern "C" void NewVmJitCounts(NvJitCounts* c);   // and reset them

@@ -102,6 +102,9 @@ enum {
   GMOD_JC_ALL = 7
 };
 LUA_API void gmod_set_jitcov(int mask);
+/* pairs() over string keys in the stock VM's order (lj_gmod.h); on by default.
+** Before any Lua state is made. */
+LUA_API void gmod_set_pairsorder(int on);
 /* Keeping finalizer-free userdata off the walk; on by default. */
 LUA_API void gmod_set_udmove(int on);
 

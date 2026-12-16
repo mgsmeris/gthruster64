@@ -641,6 +641,7 @@ inline const std::vector<Dependent>& DependentSwitches()
 {
     static const std::vector<Dependent> list = {
         { "jit_coverage", "lua_vm" }, { "gc_udata_move", "lua_vm" }, { "gc_pacing", "lua_vm" },
+        { "lua_pairs_order", "lua_vm" },
         { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
     };
