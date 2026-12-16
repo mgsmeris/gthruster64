@@ -145,6 +145,7 @@ The defaults are the recommended settings, and most people never need to change 
 | Lighter stutter report | `fast_profiler` | On | Not yet |
 | Responsive loading | `loading_responsive` | On | Not yet |
 | Faster repeat loading | `loading_readahead` | On | Not yet |
+| Even loading bar | `loading_bar` | On | Not yet |
 | Faster map files | `pack_cache` | On | Not yet |
 | Faster picture loading | `image_resize` | On | Not yet |
 | Animation crash fix | `ik_lock_check` | On | Not yet |
@@ -161,6 +162,7 @@ These refine another setting and do nothing while that setting is off.
 | Key | Needs | Default | Effect |
 |---|---|---|---|
 | `jit_coverage` | `lua_vm` | 1 | Compiles more kinds of Garry's Mod Lua |
+| `lua_pairs_order` | `lua_vm` | 1 | `pairs()` gives string keys in the same order as the game's own Lua, in every start |
 | `gc_udata_move` | `lua_vm` | 1 | Keeps objects that need no cleanup step out of the collector's longest pause |
 | `gc_pacing` | `lua_vm` | 1 | Does Lua cleanup in small, time-limited steps |
 | `shaderapi_constant_reuse` | `shaderapi_d3d12` | 1 | Reuses shader constants that did not change |

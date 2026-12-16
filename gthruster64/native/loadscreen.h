@@ -11,8 +11,16 @@
 //   - where the engine logs a load step (its import of tier0 COM_TimestampedLog),
 //   - before a Lua file starts (CLuaInterface::FindAndRunScript, vtable slot 97),
 //   - before the next material in CMaterialSystem::CacheUsedMaterials (the material's
-//     Precache, vtable slot 63, only for the call made at 18D47).
+//     Precache, vtable slot 63, only for the call made at 18D47),
+//   - before the next surface of the map while its flags are set (engine 11E810, "RecomputeSurfaceFlags"):
+//     that loop loads the map's materials. Its first call on a material is vtable slot 21, which is
+//     hooked only while a load runs, and only for the call made at 11E8B2.
 // All are pointer swaps in an import table or a vtable; no code is changed.
+//
+// The browser of the loading page (html_chromium.dll) runs on its own threads and the page's panel
+// takes the newest picture when it is painted (menusystem D260), so a repaint is all it needs.
+// The engine's own repaints between string table entries (9BFA0) come every 200 ms instead of 80:
+// one costs about 30 ms, most of it the browser's picture (0.08 at 3B8748, read only there).
 //
 // The repaint is the engine's own loading repaint (V_RenderVGuiOnly, 153FB0, which the
 // engine itself calls between precached models) without two of its calls: the panel
@@ -30,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include "loadbar.h"
 
 #pragma comment(lib, "user32.lib")
 
@@ -38,10 +47,11 @@ namespace loadscreen
 // engine.dll
 constexpr size_t RvaLoading = 0x7E22B4, RvaMaterials = 0xDBD180, RvaRender = 0x4D7DF8, RvaToolFramework = 0x4F5F48, RvaVr = 0xD9CD38;
 constexpr size_t RvaFrameTime = 0x8ACFB4, RvaGameUi = 0xDA07F0, RvaEngineVGui = 0x249890, RvaRenderVGuiOnly = 0x153FB0, RvaNoSwap = 0x1544AF;
+constexpr size_t RvaSurfaceReturn = 0x11E8B8, RvaTableWait = 0x3B8748, RvaTableWaitRead = 0x9BFF0;
 constexpr size_t RvaLogSlot = 0x398C30, RvaLevelNameFn = 0x7F370, RvaLevelName = 0x6563C8, RvaSignon = 0x65634C;
 // materialsystem.dll
 constexpr size_t RvaMsVt = 0xB0960, RvaMaterialVt = 0xADF68, RvaSwap = 0x241D0, RvaBegin = 0x18650, RvaEnd = 0x1ACE0, RvaInFrame = 0x1E310,
-                 RvaCacheUsed = 0x18CC0, RvaUncache = 0x249F0, RvaPrecache = 0x10EE0, RvaPrecacheReturn = 0x18D4D;
+                 RvaCacheUsed = 0x18CC0, RvaUncache = 0x249F0, RvaPrecache = 0x10EE0, RvaPrecacheReturn = 0x18D4D, RvaTwoSided = 0xF260;
 // lua_shared.dll
 constexpr size_t RvaLuaVt = 0x8D8C8, RvaFindAndRun = 0x98F0;
 
@@ -57,10 +67,15 @@ inline const unsigned char LevelNameCode[] = { 0x80, 0x3D, 0xE1, 0x25, 0x7A, 0x0
 inline const unsigned char InFrameCode[] = { 0x0F, 0xB6, 0x81, 0xF7, 0x2F, 0x00, 0x02, 0xC3 };
 inline const unsigned char LoopCallCode[] = { 0xFF, 0x90, 0xF8, 0x01, 0x00, 0x00 };   // call [rax+1F8h] just before 18D4D
 
-constexpr double IntervalMs = 200.0;
+inline const unsigned char SurfaceCallCode[] = { 0x48, 0x8B, 0xCF, 0x48, 0x8B, 0x07, 0xFF, 0x90, 0xA8, 0x00, 0x00, 0x00 };   // up to 11E8B8
+inline const unsigned char TableWaitCode[] = { 0xF2, 0x0F, 0x10, 0x3D, 0x50, 0xC7, 0x31, 0x00 };                          // movsd xmm7, [3B8748]
+inline const unsigned char TwoSidedCode[] = { 0x80, 0x79, 0x33, 0x00, 0x0F, 0x97, 0xC0, 0xC3 };
+
+constexpr double IntervalMs = 200.0, StockTableWait = 0.08;
 
 inline unsigned char* g_engine;
 inline void* g_loopReturn;
+inline void** g_twoSidedSlot;                        // CMaterial vtable slot 21
 inline bool (*g_mainThread)();
 inline void (*g_log)(const char* fmt, ...);
 inline void (*g_onMap)(const char* map);             // the map of the running load is known
@@ -98,6 +113,7 @@ inline double NowMs()
 template <class T> inline T& En(size_t rva) { return *reinterpret_cast<T*>(g_engine + rva); }
 template <class F> inline F Virt(void* obj, size_t off) { return reinterpret_cast<F>((*static_cast<void***>(obj))[off / 8]); }
 using Plain = void (*)(void*);
+inline bool (*g_origTwoSided)(void*);
 
 inline bool Loading() { return g_engine && En<unsigned char>(RvaLoading) != 0; }
 
@@ -158,6 +174,16 @@ inline void EndGap(double now)
     l.lastWindow = now;
 }
 
+inline bool HookTwoSided(void* material);
+inline bool Swap(void** at, void* value);
+
+// The surface loop's hook is in place only while a load runs: the slot is also used when drawing.
+inline void WatchSurfaces(bool on)
+{
+    void* stock = reinterpret_cast<void*>(g_origTwoSided), *hook = reinterpret_cast<void*>(&HookTwoSided);
+    if (g_twoSidedSlot && *g_twoSidedSlot == (on ? stock : hook)) Swap(g_twoSidedSlot, on ? hook : stock);
+}
+
 inline void Begin(double now)
 {
     Load& l = g_load;
@@ -169,6 +195,8 @@ inline void Begin(double now)
     GetProcessIoCounters(GetCurrentProcess(), &l.io);
     if (g_onStep) g_onStep(0);
     if (g_onBegin) g_onBegin();
+    loadbar::Begin(now);
+    if (g_responsive) WatchSurfaces(true);
 }
 
 inline void Finish(double now, bool complete)
@@ -178,6 +206,8 @@ inline void Finish(double now, bool complete)
     Keep(l.longest, now - l.lastStep, l.step, l.stepId);
     EndGap(now);
     l.active = false;
+    WatchSurfaces(false);
+    loadbar::End(complete, now);
     IO_COUNTERS io{};
     GetProcessIoCounters(GetCurrentProcess(), &io);
     if (g_log)
@@ -200,6 +230,7 @@ inline void SetMap(const char* name)
     if (!name || !*name || l.map[0]) return;
     strncpy_s(l.map, name, _TRUNCATE);
     if (g_onMap) g_onMap(l.map);
+    loadbar::Map(l.map, NowMs());
 }
 
 // Game thread. Follows the engine's loading flag; true while a load runs. The flag drops for
@@ -226,6 +257,7 @@ inline void Tick(double now)
     Load& l = g_load;
     if (!g_responsive || g_busy || now < l.nextTick || now - l.lastWindow < IntervalMs || InFrame()) return;
     g_busy = true;
+    loadbar::Push(now);
     if (Repaint()) l.repaints++;                     // its SwapBuffers notes the window update
     LookAtWindow();
     g_busy = false;
@@ -243,6 +275,7 @@ inline void Mark(const char* name)
     if (!Follow(now)) return;
     Load& l = g_load;
     Keep(l.longest, now - l.lastStep, l.step, l.stepId);
+    loadbar::g_bar.Step(name, now);
     if (g_onStep) g_onStep(-1);                      // the repaint
     Tick(now);
     strncpy_s(l.step, name, _TRUNCATE);
@@ -288,12 +321,14 @@ inline void HookLog(const char* fmt, ...)
 inline void HookSwap(void* ms)
 {
     g_origSwap(ms);
+    if (loadbar::g_wanted && !loadbar::g_tried && g_mainThread && g_mainThread()) loadbar::InstallOnce();
     if (!Ours()) return;
     double now = NowMs();
     Follow(now);
     if (!g_load.active) return;
     EndGap(now);
     if (g_busy) return;
+    loadbar::Push(now);                              // shown by the next frame
     g_load.stockUpdates++;
 }
 
@@ -305,6 +340,16 @@ inline uintptr_t HookPrecache(void* material)
         if (Follow(now)) Tick(now);
     }
     return g_origPrecache(material);
+}
+
+inline bool HookTwoSided(void* material)
+{
+    if (_ReturnAddress() == g_engine + RvaSurfaceReturn && Ours())
+    {
+        double now = NowMs();
+        if (Follow(now)) Tick(now);
+    }
+    return g_origTwoSided(material);
 }
 
 inline uintptr_t HookCacheUsed(void* ms)
@@ -352,6 +397,11 @@ inline const char* Check(unsigned char* en, unsigned char* ms, unsigned char* lu
     if (memcmp(en + RvaRenderVGuiOnly, RenderVGuiOnlyCode, sizeof RenderVGuiOnlyCode) || memcmp(en + RvaNoSwap, NoSwapCode, sizeof NoSwapCode) ||
         memcmp(en + RvaEngineVGui, EngineVGuiCode, sizeof EngineVGuiCode) || memcmp(en + RvaLevelNameFn, LevelNameCode, sizeof LevelNameCode))
         return "engine.dll differs from the known build";
+    if (memcmp(en + RvaSurfaceReturn - sizeof SurfaceCallCode, SurfaceCallCode, sizeof SurfaceCallCode) ||
+        memcmp(en + RvaTableWaitRead, TableWaitCode, sizeof TableWaitCode) || memcmp(en + RvaTableWait, &StockTableWait, 8))
+        return "the engine's loading loops differ from the known build (or are already changed)";
+    if (memcmp(ms + RvaTwoSided, TwoSidedCode, sizeof TwoSidedCode) || reinterpret_cast<unsigned char**>(ms + RvaMaterialVt)[0xA8 / 8] != ms + RvaTwoSided)
+        return "the material functions differ from the known build (or are already hooked)";
     if (memcmp(ms + RvaInFrame, InFrameCode, sizeof InFrameCode) || memcmp(ms + RvaPrecacheReturn - sizeof LoopCallCode, LoopCallCode, sizeof LoopCallCode))
         return "materialsystem.dll differs from the known build";
     auto vt = reinterpret_cast<unsigned char**>(ms + RvaMsVt);
@@ -373,8 +423,21 @@ inline bool Swap(void** at, void* value)
     return true;
 }
 
+// Seconds between the engine's repaints while it goes through the string tables; read at each call.
+inline bool SetTableWait(double seconds)
+{
+    long long v;
+    memcpy(&v, &seconds, 8);
+    void* p;
+    memcpy(&p, &v, 8);
+    return Swap(reinterpret_cast<void**>(g_engine + RvaTableWait), p);
+}
+
 inline void Remove()
 {
+    loadbar::Remove();
+    WatchSurfaces(false);
+    if (g_engine && En<double>(RvaTableWait) != StockTableWait) SetTableWait(StockTableWait);
     for (Slot& s : g_slots)
         if (s.at && *s.at == s.hook) Swap(s.at, s.stock);
     g_on = false;
@@ -396,9 +459,15 @@ inline const char* Install(unsigned char* en, unsigned char* ms, unsigned char* 
     g_engine = en;
     g_loopReturn = ms + RvaPrecacheReturn;
     g_mainThread = mainThread;
+    g_origTwoSided = reinterpret_cast<bool (*)(void*)>(ms + RvaTwoSided);
+    g_twoSidedSlot = reinterpret_cast<void**>(ms + RvaMaterialVt) + 0xA8 / 8;
+    loadbar::g_engine = en;
+    loadbar::g_mainThread = mainThread;
+    loadbar::g_now = NowMs;
     for (int i = 0; i < 6; i++) { g_slots[i] = slots[i]; *slots[i].orig = slots[i].stock; }
     for (const Slot& s : slots)
         if (!Swap(s.at, s.hook)) { Remove(); return "could not write a pointer"; }
+    if (g_responsive) SetTableWait(IntervalMs / 1000);
     g_on = true;
     return nullptr;
 }

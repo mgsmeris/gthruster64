@@ -2611,8 +2611,9 @@ static bool g_loadOn, g_readAheadOn, g_packCacheOn;
 static void InstallLoadingOnce()
 {
     static bool tried;
-    const bool responsive = OptionOn("loading_responsive"), ahead = OptionOn("loading_readahead"), packs = OptionOn("pack_cache");
-    if (tried || (!responsive && !ahead && !packs)) return;
+    const bool responsive = OptionOn("loading_responsive"), ahead = OptionOn("loading_readahead"), packs = OptionOn("pack_cache"),
+               bar = OptionOn("loading_bar");
+    if (tried || (!responsive && !ahead && !packs && !bar)) return;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
     auto lua = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"lua_shared.dll"));
@@ -2627,11 +2628,13 @@ static void InstallLoadingOnce()
         g_packCacheOn = !why;
         Log("loading: pack cache %s%s", why ? "not installed: " : "on", why ? why : "");
     }
-    if (!responsive && !ahead) return;
+    if (!responsive && !ahead && !bar) return;
     auto mainThread = reinterpret_cast<bool (*)()>(GetProcAddress(t0, "ThreadInMainThread"));
     if (!mainThread) { Log("loading: not installed: tier0 ThreadInMainThread not found"); return; }
     loadscreen::g_log = Log;
     loadscreen::g_responsive = responsive;
+    loadbar::g_log = Log;                                            // the bar by the time of the map's last load (loadbar.h)
+    swprintf_s(loadbar::g_dir, L"%sloadbar\\", g_dir);
     loadprof::g_log = Log;                                           // what each long step ran (loadprof.h)
     loadscreen::g_onBegin = loadprof::Begin;
     loadscreen::g_onStep = [](int id) { loadprof::g_step = id; };
@@ -2664,6 +2667,7 @@ static void InstallLoadingOnce()
         return;
     }
     g_loadOn = true;
+    loadbar::g_wanted = bar;                                         // once GameUI.dll is there
     Log("loading: window kept alive %s, read-ahead %s", responsive ? "on" : "off", g_readAheadOn ? "on" : "off");
 }
 

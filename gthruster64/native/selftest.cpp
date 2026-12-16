@@ -1286,9 +1286,11 @@ static void SwapDone(void*) { g_calls += "swap "; g_frames++; }
 static bool InFrame(void*) { return g_inFrame; }
 static void* Context(void*) { g_calls += "context "; return &g_ctxObj; }
 static void Clear(void*, bool a, bool b, bool c) { char t[32]; snprintf(t, sizeof t, "clear(%d%d%d) ", a, b, c); g_calls += t; }
+static int g_paintMs;                                           // what one repaint costs
 static void Paint(void*, int mode)
 {
     char b[16]; snprintf(b, sizeof b, "paint(%d) ", mode); g_calls += b;
+    if (g_paintMs) Sleep(static_cast<DWORD>(g_paintMs));
     loadscreen::Mark("from inside a repaint");                  // must do nothing
 }
 static bool Main() { return true; }
@@ -1305,6 +1307,7 @@ static uint16_t FirstMaterial(void*) { return 0; }
 static uint16_t NextMaterial(void*, uint16_t i) { return static_cast<uint16_t>(i + 1); }
 static uint16_t NoMaterial(void*) { return 3; }
 static int Used(void*) { return 1; }
+static bool No(void*) { return false; }
 static std::atomic<int> g_state;
 static HWND g_wnd;
 static DWORD WINAPI WindowThread(LPVOID tick)
@@ -1366,6 +1369,146 @@ static bool TestLoadProf()
     printf("load profile: %s\n", ok ? "PASS" : "FAILED");
     if (!ok) printf("%s", g_profText.c_str());
     return ok;
+}
+
+// loadbar.h: the installed engine's own progress functions drive a stand-in for GameUI through a
+// made-up server join, first as they are, then with the hooks; then a second load of the map.
+namespace bartest
+{
+static double g_clock;
+static std::vector<std::pair<double, float>> g_values;          // time, what the dialog was given
+static std::string g_texts;
+static bool Update(void*, float f, const char* text) { g_values.push_back({ g_clock, f }); if (text) { g_texts += text; g_texts += '|'; } return false; }
+static void Started(void*, bool) { g_values.push_back({ g_clock, 0.f }); }
+static void Finished(void*, bool, const char*, const char*) {}
+static double Now() { return g_clock; }
+static bool Yes() { return true; }
+struct Result { float back = 0, jump = 0, slack = 0; double still = 0; float end = 0; };
+}
+static bool TestLoadBar()
+{
+    using namespace bartest;
+    namespace lb = loadbar;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: loading bar: %s\n", what); bad++; } };
+    const std::wstring bin = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\";
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    SetDllDirectoryW(bin.substr(0, bin.size() - 1).c_str());
+    auto ui = reinterpret_cast<unsigned char*>(LoadLibraryW((bin + L"GameUI.dll").c_str()));
+    SetDllDirectoryW(nullptr);
+    if (!en || !ui) { printf("loading bar: FAILED (engine.dll or GameUI.dll not loaded)\n"); return false; }
+    const char* why = lb::Install(en, ui);
+    expect(!why, why ? why : "");
+    expect(lb::Check(en, ui) != nullptr, "a hooked GameUI is not hooked again");
+    lb::Remove();
+    expect(!lb::Check(en, ui), "removal restores every pointer");
+
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    swprintf_s(lb::g_dir, L"%sgtloadbar-%lu\\", tmp, GetCurrentProcessId());
+    static void* vt[0x120 / 8], **obj = vt;
+    auto at = [&](size_t rva) -> void*& { return *reinterpret_cast<void**>(en + rva); };
+    void* keep[3] = { at(lb::RvaGameUiPtr), at(lb::RvaTablePtr), at(0x398C28) };
+    at(lb::RvaGameUiPtr) = &obj; at(lb::RvaTablePtr) = en + lb::RvaRemoteTable;
+    expect(loadscreen::Swap(&at(0x398C28), reinterpret_cast<void*>(&Yes)), "the engine's thread check can be answered");
+    static unsigned char vgui[0x200];
+    auto number = [&](int n) { reinterpret_cast<void (*)(void*, int)>(en + 0x24BAF0)(vgui, n); };
+    auto custom = [&](float f, const wchar_t* t) { reinterpret_cast<void (*)(void*, float, const wchar_t*)>(en + 0x24BA90)(vgui, f, t); };
+    auto started = [&] { *reinterpret_cast<int*>(vgui + 0x114) = 0; *reinterpret_cast<int*>(vgui + 0x118) = 0; reinterpret_cast<lb::StartedFn>(vt[10])(&obj, true); };
+
+    // a join of about 60 s in the engine's order; `speed` stretches it, downloads only on the first visit
+    auto join = [&](double speed, bool downloads, bool hooked, const char* map, bool complete)
+    {
+        g_values.clear(); g_texts.clear();
+        auto wait = [&](double ms) { for (double end = g_clock + ms * speed; g_clock < end;) { g_clock += (std::min)(100.0, end - g_clock); if (hooked) lb::Push(g_clock); } };
+        auto step = [&](const char* n) { if (hooked) lb::g_bar.Step(n, g_clock); };
+        started(); number(12); wait(300); number(13); wait(300); number(15); started();
+        if (hooked) lb::Begin(g_clock);
+        number(16); wait(1000);
+        for (int i = 0; i < 18; i++) { number(17); wait(10); }
+        if (hooked) lb::Map(map, g_clock);
+        if (downloads) for (int f = 0; f < 5; f++) for (int k = 0; k < 10; k++) { custom(static_cast<float>(f) / 5, L"1/5 - addon is downloading"); g_clock += 400; }
+        step("CClientState::SetSignonState: start 3"); number(18); custom(0.79f, L"Loading the map...");
+        for (int i = 0; i < 8; i++) { char n[32]; snprintf(n, sizeof n, "Mod_Load %d", i); step(n); number(3); wait(i == 5 ? 8000 : 1000); }
+        custom(0.8f, L"Loading server cache content..."); step("materials: load all in use"); wait(9000); number(19); custom(0.89f, L"Client info sent!"); number(20);
+        step("CClientState::SetSignonState: start 5"); number(21);
+        for (int i = 0; i < 100; i++) { char n[32]; snprintf(n, sizeof n, "Lua file %d", i); step(n); wait(120); }
+        step("materials: load all in use"); wait(14000);
+        if (hooked) lb::End(complete, g_clock);
+        if (complete) { number(22); number(23); }
+        Result r;
+        double moved = g_values[0].first; float top = 0, last = 0;
+        for (auto& [t, f] : g_values)
+        {
+            r.back = (std::max)(r.back, last - f);
+            if (f >= top + 0.005f) { r.still = (std::max)(r.still, t - moved); r.jump = (std::max)(r.jump, f - top); moved = t; top = f; }
+            last = f;
+        }
+        r.end = last;
+        reinterpret_cast<lb::FinishedFn>(vt[11])(&obj, false, "", "");
+        g_clock += 60000;
+        return r;
+    };
+    vt[10] = reinterpret_cast<void*>(&Started); vt[11] = reinterpret_cast<void*>(&Finished); vt[12] = reinterpret_cast<void*>(&Update);
+    Result stock = join(1, false, false, "gm_test", true);
+    expect(stock.back > 0.039f && stock.jump > 0.04f && stock.still > 12000, "the engine alone steps back and stands (the problem)");
+    float tables = 0; for (auto& v : g_values) if (v.first < g_values[0].first + 2500) tables = (std::max)(tables, v.second);
+    expect(tables > 0.74f, "the engine alone passes half of the bar with the string tables (the problem)");
+    std::string texts = g_texts;
+
+    lb::g_engine = en; lb::g_mainThread = Yes; lb::g_now = Now; lb::g_log = nullptr; lb::g_slots = vt; lb::g_bar = {};
+    lb::g_origUpdate = Update; lb::g_origStarted = Started; lb::g_origFinished = Finished;
+    vt[10] = reinterpret_cast<void*>(&lb::HookStarted); vt[11] = reinterpret_cast<void*>(&lb::HookFinished); vt[12] = reinterpret_cast<void*>(&lb::HookUpdate);
+    // the dialog's own opening at 0 is in g_values too, followed at once by the bar's value: not shown, no repaint between
+    auto shown = [&](Result r, const char* name)
+    {
+        float top = 0, back = 0;
+        for (size_t i = 0; i < g_values.size(); i++)
+        {
+            if (g_values[i].second == 0 && i + 1 < g_values.size() && g_values[i + 1].first == g_values[i].first) continue;
+            back = (std::max)(back, top - g_values[i].second); top = (std::max)(top, g_values[i].second);
+        }
+        r.back = back;
+        printf("  bar, %s: furthest back %.1f%%, largest jump %.1f%%, longest still %.1f s, end %.0f%%\n", name, r.back * 100, r.jump * 100, r.still / 1000, r.end * 100);
+        return r;
+    };
+    printf("  bar, engine alone: furthest back %.1f%%, largest jump %.1f%%, longest still %.1f s, at %.0f%% after the string tables\n", stock.back * 100, stock.jump * 100, stock.still / 1000, tables * 100);
+    Result first = shown(join(1, true, true, "gm_test", true), "first load, with downloads");
+    expect(first.back <= 0, "never back on a first load with downloads");
+    expect(g_texts.find("is downloading") != std::string::npos && g_texts.find("Client info sent!") != std::string::npos, "the status texts are passed on");
+    lb::Plan p;
+    expect(lb::Load(lb::ListPath("gm_test", true).c_str(), p) && p.marks.size() > 50 && p.total > 50000 && p.total < 60000, "the list is kept, without the download time");
+    Result second = shown(join(1, false, true, "gm_test", true), "second load");
+    expect(second.back <= 0 && second.jump < 0.08f && second.still < 2500 && second.end > 0.98f, "second load: even, forward, to the end");
+    expect(g_texts == texts, "second load: the same texts as the engine alone");
+    Result quick = shown(join(0.5, false, true, "gm_test", true), "twice as fast");
+    expect(quick.back <= 0 && quick.jump < 0.2f, "a faster load: forward");
+    Result slow = shown(join(2, false, true, "gm_test", true), "four times slower than the load before");
+    expect(slow.back <= 0 && slow.still < 9000 && slow.end > 0.98f, "a slower load: forward and still moving");
+    join(1, false, true, "gm_test", false);
+    expect(!lb::g_bar.active && lb::g_bar.shown == 0, "a cancelled load leaves nothing behind");
+    Result other = shown(join(1, false, true, "gm_other", true), "after a cancelled load, other map");
+    expect(other.back <= 0 && g_values[1].second < 0.06f, "the next load starts at the beginning");
+    {
+        std::wstring path = lb::ListPath("gm_test", true);
+        FILE* f = _wfsopen(path.c_str(), L"r+b", _SH_DENYNO);
+        if (f) { fseek(f, 12, SEEK_SET); for (int i = 0; i < 40; i++) fputc(0xFF, f); fclose(f); }
+        expect(!lb::Load(path.c_str(), p) && p.marks.empty(), "a damaged list is refused");
+    }
+    LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq);
+    lb::Begin(g_clock);
+    QueryPerformanceCounter(&q0);
+    for (int i = 0; i < 20000; i++) { char n[32]; snprintf(n, sizeof n, "Lua file %d", i % 5000); lb::g_bar.Step(n, g_clock += 1); }
+    QueryPerformanceCounter(&q1);
+    lb::End(false, g_clock);
+    double us = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1e6 / static_cast<double>(fq.QuadPart) / 20000;
+    expect(us < 20, "a step costs almost nothing");
+
+    for (auto& f : lb::Lists(L"*.glb")) DeleteFileW(f.c_str());
+    RemoveDirectoryW(std::wstring(lb::g_dir, wcslen(lb::g_dir) - 1).c_str());
+    lb::g_slots = nullptr; lb::g_bar = {};
+    at(lb::RvaGameUiPtr) = keep[0]; at(lb::RvaTablePtr) = keep[1]; loadscreen::Swap(&at(0x398C28), keep[2]);
+    printf("loading bar: %s (%.2f us per step)\n", bad ? "FAILED" : "PASS", us);
+    return bad == 0;
 }
 
 static bool TestLoadScreen()
@@ -1464,6 +1607,27 @@ static bool TestLoadScreen()
         g_frames = before; ls::g_load.repaints--;
         dev = keepDev; cvar = keepCvar;
     }
+    {
+        // the engine's surface loop (11E810) over three surfaces of a stand-in map
+        static void* matVt[0x110 / 8], **mat = matVt;
+        static unsigned char shared[0xF0], model[0x80], surf[3 * 40], info[0x58];
+        for (size_t o : { 0x88, 0x90, 0xC0, 0xF0, 0x108 }) matVt[o / 8] = reinterpret_cast<void*>(&No);
+        matVt[0xA8 / 8] = reinterpret_cast<void**>(ms + ls::RvaMaterialVt)[0xA8 / 8];
+        expect(matVt[0xA8 / 8] == reinterpret_cast<void*>(&ls::HookTwoSided), "the surface loop is watched while a load runs");
+        auto stockTwoSided = ls::g_origTwoSided;
+        ls::g_origTwoSided = No;
+        auto put = [](unsigned char* p, size_t o, auto v) { memcpy(p + o, &v, sizeof v); };
+        put(info, 0x50, static_cast<void*>(&mat));
+        put(shared, 0xD8, 3); put(shared, 0xA8, 1); put(shared, 0xE8, static_cast<void*>(surf)); put(shared, 0xB0, static_cast<void*>(info));
+        put(model, 0x60, static_cast<void*>(shared)); put(model, 0x6C, 3);
+        ls::g_load.nextTick = 0; ls::g_load.lastWindow -= 1000;
+        int before = g_frames;
+        reinterpret_cast<ls::PtrFn>(en + 0x11E810)(model);
+        expect(g_frames == before + 1, "the engine's loop over the map's surfaces repaints between two of them");
+        g_frames = before; ls::g_load.repaints--;
+        ls::g_origTwoSided = stockTwoSided;
+    }
+    expect(ls::En<double>(ls::RvaTableWait) == 0.2, "the engine's repaints between string tables come every 200 ms");
     Sleep(230);
     reinterpret_cast<ls::SwapFn>(g_mat[0x140 / 8])(&g_matObj);
     log("  after an engine repaint");
@@ -1477,6 +1641,16 @@ static bool TestLoadScreen()
     expect(ls::g_load.active, "a short gap in the loading flag does not end the load");
     ls::g_load.offSince -= 3000; log("later");
     expect(!ls::g_load.active, "a cancelled load ends after two seconds");
+
+    // repaints that cost 30 ms each, as with a full-screen loading page: the share of the load they may take
+    expect(*ls::g_twoSidedSlot == reinterpret_cast<void*>(ls::g_origTwoSided), "outside a load the material function is the game's own");
+    flag = 1; log("dear repaints"); g_paintMs = 30;
+    double began = ls::NowMs();
+    while (ls::NowMs() - began < 6000) { Sleep(5); log("  step"); }
+    double share = ls::g_load.repaintMs / (ls::NowMs() - began);
+    printf("  repaints of 30 ms: %d in 6 s, %.1f%% of the load\n", ls::g_load.repaints, share * 100);
+    expect(ls::g_load.repaints >= 6 && share < 0.08, "dear repaints stay below 8% of the load");
+    g_paintMs = 0; flag = 0; ls::Finish(ls::NowMs(), false);
 
     // many ticks: the cost outside and inside a load
     LARGE_INTEGER q0, q1, fq; QueryPerformanceFrequency(&fq);
@@ -3307,7 +3481,7 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones() & TestIkGuard();
     bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
-    bool loadOk = TestLoadScreen() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
+    bool loadOk = TestLoadScreen() & TestLoadBar() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();

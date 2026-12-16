@@ -33,6 +33,8 @@ async_models=0
 # map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
 loading_responsive=1
 loading_readahead=1
+# the loading bar moves with the time each step took on the last load of the map, never backwards
+loading_bar=1
 # the compressed files inside a map are unpacked once, ahead of time on other threads, instead of on every read
 pack_cache=1
 # PNG and JPG files that scripts turn into materials are scaled with AVX2 on several threads, same pixels

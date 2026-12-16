@@ -615,6 +615,7 @@ inline const std::vector<Feature>& Features()
         { "model_staging", L"Faster model building", L"less stutter when models spawn", Group::Recommended, true },
         { "loading_responsive", L"Responsive loading", L"the loading screen keeps moving", Group::Recommended, true },
         { "loading_readahead", L"Faster repeat loading", L"files of maps you loaded before are read ahead", Group::Recommended, true },
+        { "loading_bar", L"Steady loading bar", L"the bar follows the time a map took last time", Group::Recommended, true },
         { "pack_cache", L"Faster map files", L"a map's compressed textures are unpacked ahead", Group::Recommended, true },
         { "image_resize", L"Faster picture loading", L"less stutter when scripts load PNG or JPG files", Group::Recommended, true },
         { "ik_lock_check", L"Animation crash fix", L"player models broken by a server's addon", Group::Recommended, true },

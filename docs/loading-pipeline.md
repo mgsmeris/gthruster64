@@ -118,6 +118,7 @@ load, the module draws the loading screen and looks at the window's message queu
 |---|---|---|
 | The engine's load step log (`COM_TimestampedLog`) | import slot 398C30 | BSP lumps, collision, static props, each model, server start |
 | Before and after a Lua file | lua_shared vtable 8D8C8 slot 97, `FindAndRunScript` | client and server Lua startup, gamemode, entities |
+| Before the next surface of the map | `CMaterial` vtable ADF68 slot 21, only for the call at engine 11E8B2, hooked only during a load | `RecomputeSurfaceFlags`, which loads the map's materials |
 | Before the next material | `CMaterial` vtable ADF68 slot 63, only for the call at materialsystem 18D47 | the reload of all materials |
 
 Rules: game thread only, only while the engine's loading flag (7E22B4) is set, never inside a
@@ -150,6 +151,40 @@ load soon after) there is no gain.
 
 Not moved: decompression and parsing. VTF and VMT processing runs inside functions that also
 create engine objects, so there is no step to hand to a worker with a provably equal result.
+
+### The bar and the moving picture (loadbar.h)
+
+Switch `loading_bar`. Two things are on screen during a load:
+
+| What | Drawn by | Moves when |
+|---|---|---|
+| The loading page (GMod's own, or the server's from `sv_loadingurl`) | `html_chromium.dll`, on the browser's own threads | The page's panel is painted: it copies the newest picture then (menusystem D260). Any repaint is enough; there is nothing to pump |
+| The dialog with status text and bar, bottom right | `GameUI.dll`, `CLoadingDialog` | `CGameUI::UpdateProgressBar` (244D0) is called; the engine then repaints if a segment changed |
+
+The bar's values while joining a server, read from the engine's table (4F6230) and its callers:
+
+| Moment | Value |
+|---|---|
+| Begin, challenge, connected, server info | 5, 10, 15, 20% (the dialog starts again at 0 after 15%) |
+| String tables, all within a moment | 25 to 75%: the next value is looked up by number (18), not by list position |
+| Downloads | Share of the files, from 0 again |
+| "Loading the map..." | 79%. The eight updates inside the map load are dropped: number 3 is lower than the string tables' 17 |
+| Server content; client info sent; signon data | 80%; 89%; 85% |
+| Client Lua and the reload of all materials | 90% |
+| Connected, ready | 95%, 99% |
+
+loadbar.h replaces the value, not the text: time gone by the steps of the map's last complete load
+(`gthruster64\loadbar`, the 40 newest lists), never backwards. The first load ever uses rough
+shares that were assumed, not measured.
+
+A bar or percentage inside a server's own page is that page's script. It gets the status texts and
+the number of files from GMod's menu Lua, which runs in the panel `Simulate` of a normal frame, so it
+does not hear anything during a long step. That cannot be changed natively without running menu Lua
+inside a load step.
+
+The `Sleep` in the load profile of 16 Dec is the frame limiter (engine 22C194 and 22C1A7) between
+frames, while the client waits for the server. It is not called by the repaint: the profile lists
+functions by time, not by caller.
 
 ### The summary
 
