@@ -661,6 +661,40 @@ int main(int argc, char** argv)
                 snprintf(d, sizeof d, "pixel (8,8) %d %d %d, pixel (0,0) %d %d %d", buf[(8 * 16 + 8) * 4], buf[(8 * 16 + 8) * 4 + 1], buf[(8 * 16 + 8) * 4 + 2], buf[0], buf[1], buf[2]);
                 Check(same(buf + (8 * 16 + 8) * 4, 1, 200, 100, 50) && same(buf + (15 * 16) * 4, 1, 200, 100, 50), "upload a texture and draw it into a render target", d);
                 Check(locked && lockOk, "TexLock writes a region through CPixelWriter", d);
+                {
+                    // a lock keeps what it does not write (lightmap pages: the whole page is locked, one
+                    // surface is written). Page 1 was uploaded before its first lock, page 2 only locked.
+                    auto shows = [&](ShaderAPITextureHandle_t h, int x, int y, uint8_t r, uint8_t g, uint8_t b)
+                    {
+                        api->SetRenderTarget(rt, depth);
+                        api->CopyTextureToRenderTargetEx(0, h, nullptr, &dst);
+                        memset(buf, 0, sizeof buf); px(0, 0, 16, 16, buf);
+                        return same(buf + (y * 16 + x) * 4, 1, r, g, b);
+                    };
+                    auto write = [&](ShaderAPITextureHandle_t h, int x0, int y0, int n, uint8_t r, uint8_t g, uint8_t b)
+                    {
+                        CPixelWriter pw; api->ModifyTexture(h);
+                        if (!api->TexLock(0, 0, 0, 0, 16, 16, pw)) return;
+                        for (int y = 0; y < n; y++) { pw.Seek(x0, y0 + y); for (int x = 0; x < n; x++) pw.WritePixel(r, g, b, 255); }
+                        api->TexUnlock();
+                    };
+                    write(tex, 8, 0, 4, 255, 0, 0);
+                    bool first = shows(tex, 9, 1, 255, 0, 0) && shows(tex, 1, 1, 0, 255, 0) && shows(tex, 8, 8, 200, 100, 50);
+                    ShaderAPITextureHandle_t page = api->CreateTexture(16, 16, 1, IMAGE_FORMAT_RGBA8888, 1, 1, TEXTURE_CREATE_DYNAMIC, "[lightmap test]", "test");
+                    write(page, 0, 0, 16, 40, 50, 60);
+                    write(page, 4, 4, 4, 90, 80, 70);
+                    write(page, 12, 12, 4, 10, 200, 10);
+                    bool second = shows(page, 0, 0, 40, 50, 60) && shows(page, 5, 5, 90, 80, 70) && shows(page, 13, 13, 10, 200, 10);
+                    api->ModifyTexture(page);
+                    static uint8_t blue[4 * 4 * 4];
+                    for (int i = 0; i < 16; i++) { blue[i * 4] = 0; blue[i * 4 + 1] = 0; blue[i * 4 + 2] = 250; blue[i * 4 + 3] = 255; }
+                    api->TexSubImage2D(0, 0, 8, 0, 0, 4, 4, IMAGE_FORMAT_RGBA8888, 0, false, blue);
+                    write(page, 0, 12, 4, 1, 2, 3);
+                    bool third = shows(page, 9, 1, 0, 0, 250) && shows(page, 1, 13, 1, 2, 3) && shows(page, 5, 5, 90, 80, 70);
+                    char dk[120]; snprintf(dk, sizeof dk, "uploaded then locked %d, locked three times %d, upload between locks %d", first, second, third);
+                    Check(first && second && third, "TexLock keeps the pixels it does not write", dk);
+                    api->DeleteTexture(page);
+                }
 
                 // a DXT1 texture with its whole mip chain, down to 1x1 (smaller than one block)
                 ShaderAPITextureHandle_t dxt = api->CreateTexture(64, 64, 1, IMAGE_FORMAT_DXT1, 7, 1, 0, "dxt", "test");
@@ -1061,6 +1095,85 @@ int main(int argc, char** argv)
                              on, blackOn, bw * bh, (unsigned long long)skOn, off, (unsigned long long)skOff);
                     Check(on == 10000 && blackOn == bw * bh && skOn == 0 && off == 0 && skOff == 1,
                           "a vertex shader without pixel shader (WriteZ) draws depth only, as D3D9's fixed-function pixel stage with colour writes off", d);
+                    dev->Present();
+                }
+                // Passes over the same surface with different shaders (the flashlight and other light
+                // passes over the first pass) are drawn where the depth is equal or nearer. D3D9 drivers
+                // gave the same position for the same arithmetic in every shader; D3D12 only promises it
+                // for positions computed as "precise" (sm3hlsl.h). A tilted wall of small triangles in
+                // perspective, drawn with one shader, then with another where the depth is equal.
+                {
+                    StateSnapshot_t keep = g_testSnap;
+                    struct Pass { const char* vs; int vsStatic; const char* ps; int psStatic; };
+                    static const Pass passes[] = {
+                        { "lightmappedgeneric_vs30", 0, "lightmappedgeneric_ps30", 0 }, { "lightmappedgeneric_vs30", 96, "lightmappedgeneric_ps30", 221952 },
+                        { "lightmappedgeneric_vs30", 608, "lightmappedgeneric_ps30", 7299840 }, { "flashlight_vs30", 0, "flashlight_ps30", 0 }, { "flashlight_vs20", 0, "flashlight_ps20b", 0 },
+                        { "vertexlit_and_unlit_generic_vs20", 0, "vertexlit_and_unlit_generic_ps20b", 0 }, { "vertexlit_and_unlit_generic_vs30", 0, "vertexlit_and_unlit_generic_ps30", 0 },
+                        { "vertexlit_and_unlit_generic_bump_vs20", 0, "vertexlit_and_unlit_generic_bump_ps20b", 0 }, { "writez_vs20", 0, nullptr, 0 }, { "depthwrite_vs20", 0, nullptr, 0 } };
+                    auto* sm2 = Sa12Shaders();
+                    std::vector<StateSnapshot_t> snaps; std::vector<std::string> names;
+                    for (const Pass& q : passes)
+                    {
+                        if (!sm2->Has(q.vs) || (q.ps && !sm2->Has(q.ps))) { printf("  (not in this game: %s)\n", q.vs); continue; }
+                        shadow->SetDefaultState();
+                        if (!q.ps) { shadow->EnableColorWrites(false); shadow->EnableAlphaWrites(false); }
+                        shadow->SetVertexShader(q.vs, q.vsStatic);
+                        if (q.ps) shadow->SetPixelShader(q.ps, q.psStatic);
+                        int tc1[2] = { 2, 2 };
+                        shadow->VertexShaderVertexFormat(VERTEX_POSITION, 2, tc1, 0);
+                        snaps.push_back(api->TakeSnapshot()); names.push_back(std::string(q.vs) + " " + std::to_string(q.vsStatic));
+                    }
+                    for (ULONGLONG until = GetTickCount64() + 180000; !sm2->Idle() && GetTickCount64() < until;) Sleep(5);
+                    constexpr int G = 40;
+                    auto wall = [&] {
+                        IMesh* m = api->GetDynamicMeshEx(mat, g_testFormat, 0, true, nullptr, nullptr);
+                        m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                        MeshDesc_t md; m->LockMesh((G + 1) * (G + 1), G * G * 6, md);
+                        for (int i = 0; i < (G + 1) * (G + 1); i++)
+                        {
+                            float* v = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(md.m_pPosition) + i * md.m_VertexSize_Position);
+                            float u = float(i % (G + 1)), w2 = float(i / (G + 1));
+                            v[0] = 1017.3f + u * 13.7f + w2 * 1.13f; v[1] = -2311.9f + w2 * 11.9f; v[2] = 77.7f + u * 3.31f + w2 * 2.17f;
+                        }
+                        int n = 0;
+                        for (int y = 0; y < G; y++)
+                            for (int x = 0; x < G; x++)
+                            {
+                                int v0 = md.m_nFirstVertex + y * (G + 1) + x;
+                                for (int k : { v0, v0 + G + 1, v0 + 1, v0 + 1, v0 + G + 1, v0 + G + 2 }) md.m_pIndices[n++] = unsigned short(k);
+                            }
+                        m->UnlockMesh((G + 1) * (G + 1), G * G * 6, md);
+                        m->Draw();
+                    };
+                    // worst share of pixels a second shader draws at another depth
+                    int covered = 0, worst = 0, pairs = 0, off = 0; std::string worstName;
+                    for (size_t i = 0; i < snaps.size(); i++)
+                        for (size_t j = 0; j < snaps.size(); j++)
+                        {
+                            auto view = [&] {
+                                setup();
+                                api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->PerspectiveX(75, 800.0 / 600, 7, 28378);
+                                api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity();
+                                api->Rotate(17.3f, 1, 0, 0); api->Rotate(31.7f, 0, 1, 0); api->Translate(-1270.0f, 2080.0f, -900.0f);
+                                g_testSnap = snaps[i];
+                            };
+                            view();
+                            int all = counted(wall);
+                            view();
+                            wall();                      // the depth again: counted() ends the frame and clears it
+                            g_testSnap = snaps[j];
+                            api->ForceDepthFuncEquals(true);
+                            int eq = counted(wall);
+                            api->ForceDepthFuncEquals(false);
+                            covered = (std::max)(covered, all);
+                            pairs++;
+                            if (all - eq) off++;
+                            if (getenv("SA12_DEPTH")) printf("    %-42s then %-42s %7d of %7d at equal depth\n", names[i].c_str(), names[j].c_str(), eq, all);
+                            if (all - eq > worst) { worst = all - eq; worstName = names[i] + " then " + names[j]; }
+                        }
+                    g_testSnap = keep;
+                    snprintf(d, sizeof d, "%d of %d shader pairs differ, at worst %d of %d pixels", off, pairs, worst, covered);
+                    Check(covered > 20000 && off == 0, "every shader gives a vertex the same depth (no z-fighting between passes)", (std::string(d) + (worst ? ": " + worstName : "")).c_str());
                     dev->Present();
                 }
                 // constant buffers reused while the registers a shader reads are unchanged: the same

@@ -116,7 +116,11 @@ struct Texture
     // the sampler descriptor last used for this texture, and what it was made from (draw path)
     uint64_t smpKey = ~0ull;
     D3D12_GPU_DESCRIPTOR_HANDLE smpGpu{};
-    std::vector<uint8_t> lockData;           // TexLock staging
+    // TexLock gives the caller the level's current pixels, as Direct3D 9 does: the material system
+    // locks whole lightmap pages and writes only the surfaces that changed (CMatLightmaps::
+    // LockLightmap). kept: a copy of each level and face that was ever locked, by Sub().
+    std::vector<std::vector<uint8_t>> kept;
+    bool uploaded = false;                   // pixels were uploaded, so a first lock has to read them back
     int lockLevel = -1, lockFace = 0, lockX = 0, lockY = 0, lockW = 0, lockH = 0;
     std::string name;
 
@@ -256,10 +260,50 @@ public:
         transitions++;
     }
 
+    static bool bw1(const Texture& t) { return t.dx.block == 1; }
+
+    // The pixels of one level and face, tightly packed, read back from the GPU (waits for it).
+    bool Read(Texture& t, int mip, int face, std::vector<uint8_t>& out)
+    {
+        int w, h, d; t.MipSize(mip, w, h, d);
+        const size_t row = size_t(w) * t.dx.bytes;
+        UINT pitch = UINT(Stream::Align(row, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        ComPtr<ID3D12Resource> rb;
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = uint64_t(pitch) * h; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) return false;
+        auto* l = r->frame->List();
+        To(l, t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        to.PlacedFootprint.Footprint = { t.dx.res, UINT(w), UINT(h), 1, pitch };
+        D3D12_TEXTURE_COPY_LOCATION from{ t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        from.SubresourceIndex = t.volume ? UINT(mip) : t.Sub(mip, face);
+        D3D12_BOX box{ 0, 0, 0, UINT(w), UINT(h), 1 };
+        l->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+        r->frame->Flush();               // waits; the list reopens
+        r->UploadsRestart();
+        uint8_t* p = nullptr; D3D12_RANGE all{ 0, SIZE_T(rd.Width) };
+        if (FAILED(rb->Map(0, &all, reinterpret_cast<void**>(&p)))) return false;
+        for (int i = 0; i < h; i++) memcpy(out.data() + size_t(i) * row, p + size_t(i) * pitch, row);
+        rb->Unmap(0, nullptr);
+        return true;
+    }
+
     // Whole-subresource or region upload of tightly packed rows (rowBytes apart).
     void Upload(Texture& t, int mip, int face, int x, int y, int z, int w, int h, const uint8_t* src, size_t rowBytes)
     {
         if (!t.res || !src || w <= 0 || h <= 0) return;
+        t.uploaded = true;
+        if (size_t sub = t.Sub(mip, face); bw1(t) && z == 0 && sub < t.kept.size() && !t.kept[sub].empty())
+        {
+            // the kept copy follows uploads that do not come from it
+            std::vector<uint8_t>& k = t.kept[sub];
+            int kw, kh, kd; t.MipSize(mip, kw, kh, kd);
+            if ((src < k.data() || src >= k.data() + k.size()) && x >= 0 && y >= 0 && x + w <= kw && y + h <= kh)
+                for (int i = 0; i < h; i++) memcpy(k.data() + (size_t(y + i) * kw + x) * t.dx.bytes, src + size_t(i) * rowBytes, size_t(w) * t.dx.bytes);
+        }
         int bw = t.dx.block;
         int cols = (w + bw - 1) / bw, rows = (h + bw - 1) / bw;
         UINT pitch = UINT(Stream::Align(uint64_t(cols) * t.dx.bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));

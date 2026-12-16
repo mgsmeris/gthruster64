@@ -632,7 +632,10 @@ private:
         if (m_pixel) o += "cbuffer D9Ps : register(b1) { int4 ci[16]; uint cb; float4 c[224]; }\n";
         else o += "cbuffer D9Vs : register(b0) { int4 ci[16]; uint cb; float4 c[256]; }\n";
         o += "cbuffer D9Fixed : register(b2) { float4 dx_halfpixel; float4 dx_alpharef; float4 dx_fog; float4 dx_fogcolor; float4 dx_clip[6]; }\n";
-        o += "struct D9Link\n{\n    float4 pos : SV_Position;\n";
+        // The vertex position is "precise": d9mul has two forms (below), and without it the compiler
+        // fuses the plain one's multiply and add into one rounding. Two shaders with the same
+        // position instructions then gave a vertex two depths, and their passes z-fought.
+        o += std::string("struct D9Link\n{\n    ") + (m_pixel ? "" : "precise ") + "float4 pos : SV_Position;\n";
         for (int i = 0; i < 16; i++) o += "    " + std::string(Centroid("t" + std::to_string(i)) ? "centroid " : "") + "float4 t" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";\n";
         o += "    " + std::string(Centroid("c0") ? "centroid " : "") + "float4 c0 : COLOR0;\n";
         o += "    " + std::string(Centroid("c1") ? "centroid " : "") + "float4 c1 : COLOR1;\n";

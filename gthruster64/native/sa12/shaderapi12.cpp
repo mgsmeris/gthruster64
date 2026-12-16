@@ -2010,9 +2010,18 @@ public:
         ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || !t->res || level >= t->mips || t->dx.block > 1 || w <= 0 || h <= 0) return false;
-        t->lockData.assign(RowBytes(t->dx, w) * size_t(h), 0);
+        int lw, lh, ld; t->MipSize(level, lw, lh, ld);
+        if (level < 0 || face < 0 || face >= t->faces || x < 0 || y < 0 || x + w > lw || y + h > lh) return false;
+        const size_t sub = t->Sub(level, face), row = size_t(lw) * t->dx.bytes;
+        if (t->kept.size() <= sub) t->kept.resize(sub + 1);
+        std::vector<uint8_t>& kept = t->kept[sub];
+        if (kept.empty())
+        {
+            kept.assign(row * size_t(lh), 0);
+            if (t->uploaded && !T().Read(*t, level, face, kept)) { kept.clear(); return false; }
+        }
         t->lockLevel = level; t->lockFace = face; t->lockX = x; t->lockY = y; t->lockW = w; t->lockH = h;
-        writer.SetPixelMemory(t->format, t->lockData.data(), int(RowBytes(t->dx, w)));
+        writer.SetPixelMemory(t->format, kept.data() + size_t(y) * row + size_t(x) * t->dx.bytes, int(row));
         return true;
     }
     void TexUnlock() override
@@ -2020,9 +2029,11 @@ public:
         ApiLock lock;
         Texture* t = T().Get(modify);
         if (!t || t->lockLevel < 0) return;
-        T().Upload(*t, t->lockLevel, t->lockFace, t->lockX, t->lockY, 0, t->lockW, t->lockH, t->lockData.data(), RowBytes(t->dx, t->lockW));
+        int lw, lh, ld; t->MipSize(t->lockLevel, lw, lh, ld);
+        const size_t row = size_t(lw) * t->dx.bytes;
+        T().Upload(*t, t->lockLevel, t->lockFace, t->lockX, t->lockY, 0, t->lockW, t->lockH,
+                   t->kept[t->Sub(t->lockLevel, t->lockFace)].data() + size_t(t->lockY) * row + size_t(t->lockX) * t->dx.bytes, row);
         t->lockLevel = -1;
-        std::vector<uint8_t>().swap(t->lockData);
     }
     void TexMinFilter(ShaderTexFilterMode_t m) override { if (Texture* t = T().Get(modify)) { t->sampler.minFilter = uint8_t(m); texVersion++; } }
     void TexMagFilter(ShaderTexFilterMode_t m) override { if (Texture* t = T().Get(modify)) { t->sampler.magFilter = uint8_t(m); texVersion++; } }

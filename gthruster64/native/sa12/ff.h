@@ -278,11 +278,13 @@ inline std::string VertexHlsl(const Snapshot& s, const Variant& v, sm3::Info& in
     if (v.hasSpecular) { o += "    float4 spec : COLOR1;\n"; info.inputs.push_back({ reg++, 10, 1 }); }
     for (int k = 0; k < 8; k++)
         if (coords >> k & 1) { o += "    float4 tc" + std::to_string(k) + " : TEXCOORD" + std::to_string(k) + ";\n"; info.inputs.push_back({ reg++, 5, k }); }
-    o += "};\nstruct Out\n{\n    float4 pos : SV_Position;\n    float4 diff : COLOR0;\n    float4 spec : COLOR1;\n";
+    o += "};\nstruct Out\n{\n    precise float4 pos : SV_Position;\n    float4 diff : COLOR0;\n    float4 spec : COLOR1;\n";
     for (int i = 0; i < Stages; i++) o += "    float4 t" + std::to_string(i) + " : TEXCOORD" + std::to_string(i) + ";\n";
     if (v.clipMask) o += "    float4 clip0 : SV_ClipDistance0;\n    float2 clip1 : SV_ClipDistance1;\n";
     o += "};\nOut main(In i)\n{\n    Out o;\n    float4 p = float4(i.pos.xyz, 1.0);\n";
-    o += "    float4 hp = float4(dot(p, c[0]), dot(p, c[1]), dot(p, c[2]), dot(p, c[3]));\n";
+    // the sums in sm3hlsl.h's order (d9dp4), for the same depth as the shader materials
+    o += "    float4 hx = p * c[0], hy = p * c[1], hz = p * c[2], hw = p * c[3];\n";
+    o += "    float4 hp = float4(hx.x + hx.y + hx.z + hx.w, hy.x + hy.y + hy.z + hy.w, hz.x + hz.y + hz.z + hz.w, hw.x + hw.y + hw.z + hw.w);\n";
     // D3D9's defaults for a vertex without them: white diffuse; specular as Valve's arguments
     // expect it (SHADER_TEXARG_ONE is D3DTA_SPECULAR)
     o += std::string("    o.diff = ") + (v.hasColor ? "i.col" : "float4(1, 1, 1, 1)") + ";\n";

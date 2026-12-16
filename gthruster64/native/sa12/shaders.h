@@ -44,7 +44,10 @@ namespace sa12
 {
 // Part of every disk cache key: bump it whenever sm3hlsl.h's output or the compile flags change,
 // so files made by an older converter are never loaded.
-constexpr uint32_t TranslatorVersion = 1;
+// Vertex and pixel shaders have their own, so a change to one keeps the other's files.
+constexpr uint32_t VertexTranslatorVersion = 2, PixelTranslatorVersion = 1;
+constexpr uint32_t TranslatorVersion = VertexTranslatorVersion * 100 + PixelTranslatorVersion;   // both (warmup.h)
+constexpr uint32_t VersionOf(bool pixel) { return pixel ? PixelTranslatorVersion : VertexTranslatorVersion; }
 
 struct Compiled
 {
@@ -474,7 +477,7 @@ private:
 
     static DiskKey Key(const std::vector<uint8_t>& sm3, bool pixel, uint64_t options)
     {
-        uint64_t tag = (uint64_t(TranslatorVersion) << 8) | (pixel ? 1 : 0);
+        uint64_t tag = (uint64_t(VersionOf(pixel)) << 8) | (pixel ? 1 : 0);
         DiskKey k;
         k.a = Mix(Mix(Fnv(sm3.data(), sm3.size(), 0xcbf29ce484222325ull), options), tag);
         k.b = Mix(Mix(Fnv(sm3.data(), sm3.size(), 0x84222325cbf29ce4ull ^ sm3.size()), tag), options);
@@ -543,7 +546,7 @@ private:
         CloseHandle(h);
         if (!ok) return nullptr;
         DiskHeader hd; memcpy(&hd, b.data(), sizeof hd);
-        if (hd.magic != DiskMagic || hd.version != TranslatorVersion || hd.pixel != k.pixel || hd.a != k.a || hd.b != k.b || hd.options != k.options
+        if (hd.magic != DiskMagic || hd.version != VersionOf(k.pixel != 0) || hd.pixel != k.pixel || hd.a != k.a || hd.b != k.b || hd.options != k.options
             || !hd.codeSize || uint64_t(sizeof hd) + hd.codeSize + hd.infoSize != b.size()
             || Fnv(b.data() + sizeof hd, b.size() - sizeof hd, 0xcbf29ce484222325ull) != hd.sum)
             return nullptr;
@@ -563,7 +566,7 @@ private:
         if (cacheDir.empty() || c.code.empty()) return;
         DiskKey k = Key(j.s->sm3[size_t(j.dyn)], j.pixel, OptionsKey(j.o));
         std::vector<uint8_t> info = InfoBytes(c.info);
-        DiskHeader hd{ DiskMagic, TranslatorVersion, k.pixel, uint32_t(c.code.size()), uint32_t(info.size()), 0, k.a, k.b, k.options, 0 };
+        DiskHeader hd{ DiskMagic, VersionOf(k.pixel != 0), k.pixel, uint32_t(c.code.size()), uint32_t(info.size()), 0, k.a, k.b, k.options, 0 };
         std::vector<uint8_t> b(sizeof hd);
         b.insert(b.end(), c.code.begin(), c.code.end());
         b.insert(b.end(), info.begin(), info.end());
