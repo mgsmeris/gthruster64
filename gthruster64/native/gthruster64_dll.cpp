@@ -1289,7 +1289,7 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f);                            
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
 extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*));
 extern "C" DWORD Sa12PresentThread();
-extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws);
+extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
@@ -3036,7 +3036,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         if (OptionOn("shaderapi_d3d12"))
         {
             // the material system gets the native D3D12 shader API (sa12/); shaderapidx9 if no D3D12 device can be made
-            Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"));
+            Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"), OptionOn("shaderapi_texture_heaps"));
             Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
             char why[200];
             HMODULE pinned;

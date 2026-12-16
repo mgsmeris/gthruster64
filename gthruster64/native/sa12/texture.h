@@ -113,6 +113,12 @@ struct SamplerState
 struct Texture
 {
     ComPtr<ID3D12Resource> res;
+    uint64_t size = 0;                       // of its memory
+    // in a shared heap (heaps.h), whose memory held something else: levels and faces not written yet,
+    // by Sub(), and their number. They are set to zero before anything reads the texture.
+    Place place;
+    std::vector<bool> blank;
+    UINT blanks = 0;
     ImageFormat format = IMAGE_FORMAT_UNKNOWN;
     DxFormat dx;
     int width = 0, height = 0, depth = 1, mips = 1, faces = 1, flags = 0;
@@ -261,7 +267,8 @@ public:
     {
         Texture* t = Get(h);
         if (!t) return;
-        r->retire.Add(std::move(t->res), r->frame->Pending());
+        bytes -= t->size;
+        r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
         srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv, 2); dsvs.Give(t->dsv);
         list[size_t(h) - 1].reset();
         freeSlots.push_back(size_t(h) - 1);
@@ -326,13 +333,25 @@ public:
         UINT physW = UINT((mw + bw - 1) / bw * bw), physH = UINT((mh + bw - 1) / bw * bw);
         D3D12_BOX box{ 0, 0, 0, (std::min)(UINT(cols * bw), physW - UINT(x)), (std::min)(UINT(rows * bw), physH - UINT(y)), 1 };
         auto* l = r->frame->List();
-        To(l, t, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (t.blanks)
+        {
+            Claim(l, t);
+            const size_t sub = t.Sub(mip, face);
+            if (t.blank[sub] && (x || y || box.right < physW || box.bottom < physH)) Zero(l, t, mip, face);
+            else if (t.blank[sub]) { t.blank[sub] = false; t.blanks--; }
+        }
+        else To(l, t, D3D12_RESOURCE_STATE_COPY_DEST);
         l->CopyTextureRegion(&dst, UINT(x), UINT(y), UINT(z), &from, &box);
         uploads++;
     }
 
     void To(ID3D12GraphicsCommandList* l, Texture& t, D3D12_RESOURCE_STATES s)
     {
+        if (t.blanks)
+        {
+            Claim(l, t);
+            for (int face = 0; face < t.faces; face++) for (int mip = 0; mip < t.mips; mip++) if (t.blank[t.Sub(mip, face)]) Zero(l, t, mip, face);
+        }
         if (t.state == s || !t.res) return;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -367,6 +386,64 @@ public:
     }
 
 private:
+    // The first use of a texture in a shared heap: its memory was another texture's. It is in the
+    // copy destination state until every level and face was written.
+    static void Claim(ID3D12GraphicsCommandList* l, const Texture& t)
+    {
+        if (t.blanks != t.blank.size()) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        b.Aliasing.pResourceAfter = t.res.Get();
+        l->ResourceBarrier(1, &b);
+    }
+    // Zeros in a whole level and face: what a texture with memory of its own starts with.
+    void Zero(ID3D12GraphicsCommandList* l, Texture& t, int mip, int face)
+    {
+        int w, h, d; t.MipSize(mip, w, h, d);
+        const int bw = t.dx.block, cols = (w + bw - 1) / bw, rows = (h + bw - 1) / bw;
+        UINT pitch = UINT(Stream::Align(uint64_t(cols) * t.dx.bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        Alloc a = r->upload.Take(uint64_t(pitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);      // not Bulk: the list stays open
+        memset(a.cpu, 0, size_t(pitch) * rows);
+        D3D12_TEXTURE_COPY_LOCATION dst{ t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        dst.SubresourceIndex = t.Sub(mip, face);
+        D3D12_TEXTURE_COPY_LOCATION from{ a.block, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        from.PlacedFootprint.Offset = a.offset;
+        from.PlacedFootprint.Footprint = { t.dx.res, UINT(cols * bw), UINT(rows * bw), 1, pitch };
+        l->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+        t.blank[t.Sub(mip, face)] = false; t.blanks--;
+    }
+    // Whether the largest level takes at most 16 tiles of 4 KB, the condition for 4 KB placement
+    // (the runtime is asked as well, but the validation layer reports a question it has to deny).
+    static bool SmallEnough(const Texture& t)
+    {
+        static const int W[] = { 64, 64, 32, 32, 16 }, H[] = { 64, 32, 32, 16, 16 };      // a tile by bytes per element: 1, 2, 4, 8, 16
+        int k = 0;
+        while (k < 4 && (1 << k) < t.dx.bytes) k++;
+        const int e = t.dx.block, w = (t.width + e - 1) / e, h = (t.height + e - 1) / e;
+        return ((w + W[k] - 1) / W[k]) * ((h + H[k] - 1) / H[k]) <= 16;
+    }
+    // Makes the texture in a shared heap; false when it needs memory of its own.
+    bool PlaceInHeap(Texture& t, D3D12_RESOURCE_DESC rd)
+    {
+        if (!r->textureHeaps || t.volume || rd.Flags != D3D12_RESOURCE_FLAG_NONE) return false;
+        TextureHeaps::Pool pool = SmallEnough(t) ? TextureHeaps::Small : TextureHeaps::Large;
+        if (pool == TextureHeaps::Small) rd.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        D3D12_RESOURCE_ALLOCATION_INFO ai = dev->GetResourceAllocationInfo(0, 1, &rd);
+        if (pool == TextureHeaps::Small && ai.Alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+        {
+            pool = TextureHeaps::Large; rd.Alignment = 0;
+            ai = dev->GetResourceAllocationInfo(0, 1, &rd);
+        }
+        if (ai.Alignment > TextureHeaps::Step[pool] || ai.SizeInBytes > TextureHeaps::MaxPlaced) return false;     // an invalid description has size ~0
+        Place p;
+        ID3D12Heap* heap = r->heaps.Take(pool, ai.SizeInBytes, p);
+        if (!heap) return false;
+        if (FAILED(dev->CreatePlacedResource(heap, p.offset, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&t.res)))) { r->heaps.Give(p); return false; }
+        t.place = p; t.size = p.size;
+        t.blanks = UINT(t.mips * t.faces); t.blank.assign(t.blanks, true);
+        return true;
+    }
+
     ShaderAPITextureHandle_t Insert(std::unique_ptr<Texture> t)
     {
         size_t i;
@@ -399,11 +476,17 @@ private:
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             cv.Format = t.dx.rtv; pcv = &cv; init = D3D12_RESOURCE_STATE_RENDER_TARGET;
         }
-        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init, pcv, IID_PPV_ARGS(&t.res)))) return false;
+        if (!PlaceInHeap(t, rd))
+        {
+            D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+            HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, init, pcv, IID_PPV_ARGS(&t.res));
+            if (hr == E_OUTOFMEMORY || (FAILED(hr) && FAILED(dev->GetDeviceRemovedReason()))) DeviceLost("a texture", hr);
+            if (FAILED(hr)) return false;
+            t.size = dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+        }
         t.state = init;
         transitions++;
-        bytes += dev->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+        bytes += t.size;
         // views
         srvs.Collect(r->frame->Completed());
         t.srv = srvs.Take(2);

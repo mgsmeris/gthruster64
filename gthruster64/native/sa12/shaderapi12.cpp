@@ -718,7 +718,7 @@ static void* ShaderFactory(const char* name, int* rc);     // what DeviceMgr::Se
 static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
-static bool g_constantReuse = true, g_depthOnlyDraws = true;
+static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
 static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
@@ -777,7 +777,7 @@ public:
             s_shaders.Open(g_gameRoot.empty() ? ShaderManager::GameRoot() : g_gameRoot);
         }
         render.log = Say;
-        render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws;
+        render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
             Say("shaderapi12: %s", why);
@@ -928,6 +928,15 @@ public:
             Say("shaderapi12: per frame: %.1f constant buffers made, %.1f reused; %.1f depth-only draws; skipped by reason: %s",
                 double(render.cbUploads - lastUploads) / double(f), double(render.cbReused - lastReused) / double(f),
                 double(render.depthOnly - lastDepthOnly) / double(f), at ? why : "none");
+        }
+        // texture memory, when its heaps changed
+        static uint64_t lastHeaps = 0;
+        if (const auto& h = render.heaps.Count(); h.made + h.released != lastHeaps)
+        {
+            lastHeaps = h.made + h.released;
+            Say("shaderapi12: texture memory: %llu MB in all; %llu textures use %llu MB of %llu shared heaps with %llu MB (%llu heaps made, %llu of them ahead, %llu released)",
+                (unsigned long long)(tex.bytes >> 20), (unsigned long long)h.blocks, (unsigned long long)(h.usedBytes >> 20), (unsigned long long)h.heaps,
+                (unsigned long long)(h.heapBytes >> 20), (unsigned long long)h.made, (unsigned long long)h.madeAhead, (unsigned long long)h.released);
         }
         // lists submitted before the end of their frame, by cause
         static uint64_t lastSubmits[Frame::Causes] = {}, lastWait = 0;
@@ -2797,9 +2806,10 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
 
 // Where the game's shaders are (offline tests run outside the game folder).
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
-// shaderapi_constant_reuse and shaderapi_depth_only_draws; applied to the device made next and the current one
-extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws)
+// shaderapi_constant_reuse, shaderapi_depth_only_draws and shaderapi_texture_heaps; applied to the device made next and the current one
+extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps)
 {
+    sa12::g_textureHeaps = sa12::s_dev.render.textureHeaps = textureHeaps;
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
@@ -2843,6 +2853,12 @@ extern "C" double Sa12Submits(uint64_t out[5])
     memcpy(out, f.submits, sizeof f.submits);
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     return double(f.submitWaitTicks) * 1000.0 / double(fq.QuadPart);
+}
+// Shared texture heaps: heaps, their bytes, bytes used, textures, heaps made, made ahead, released.
+extern "C" void Sa12TextureHeaps(uint64_t out[7])
+{
+    static_assert(sizeof(sa12::TextureHeaps::Numbers) == 7 * sizeof(uint64_t), "the tests read seven");
+    memcpy(out, &sa12::s_dev.render.heaps.Count(), 7 * sizeof(uint64_t));
 }
 // Offline test: the device is removed, as after a hang of the card.
 extern "C" void Sa12LoseDevice()

@@ -92,6 +92,7 @@ public:
     ID3D12Device* dev = nullptr;
     Stream upload;
     Retire retire;
+    TextureHeaps heaps;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12Resource> zero;                 // zeros: missing vertex inputs, no flex mesh
     D3D12_GPU_VIRTUAL_ADDRESS zeroVa = 0;
@@ -141,7 +142,8 @@ public:
     uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
     // switches (gthruster-options.txt): constant buffers reused while unchanged (off: each draw
     // uploads both stages' registers); vertex-shader-only passes drawn depth and stencil only
-    bool constantReuse = true, depthOnlyDraws = true;
+    // textures placed in shared heaps (off: each in memory of its own)
+    bool constantReuse = true, depthOnlyDraws = true, textureHeaps = true;
     // the self-test's check: every draw's constant buffers compared with the register file
     bool verifyConstants = false;
     uint64_t verifyChecked = 0, verifyBad = 0;
@@ -186,6 +188,7 @@ public:
     {
         frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
         upload.dev = dev;
+        heaps.Init(dev); retire.heaps = &heaps;
         Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
         // root: b0 (vertex), b1 (pixel), b2 (both); then one single-descriptor table per sampler
         // register: pixel t0-15 at 3, pixel s0-15 at 19, vertex t0-3 at 35, vertex s0-3 at 39.
@@ -257,7 +260,7 @@ public:
 
     void Destroy()
     {
-        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); upload.Release();
+        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;

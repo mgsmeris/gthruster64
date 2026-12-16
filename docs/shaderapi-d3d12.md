@@ -156,6 +156,30 @@ Each has its evidence in `sa12/gmod-vtables.md`, `gmod-vtf.md` or `gmod-dynamic.
   with two alternating textures take 4.4 ms on the calling thread. Before the rewrite they took
   80.9 ms.
 
+## Texture memory (`shaderapi_texture_heaps`, sa12/heaps.h)
+
+Textures are placed in shared heaps instead of each in memory of its own.
+
+- 64 MB heaps with 64 KB steps, and 16 MB heaps with 4 KB steps for small textures. The smallest free
+  range that fits is used; an empty heap is released, but for one per kind. A worker thread makes the
+  next heap when half of the newest one is used.
+- Render targets, depth buffers, volumes and textures over 16 MB keep memory of their own.
+- The memory of a deleted texture is used again once the GPU is past the frame.
+- Reused memory is not zero. Levels and faces that were not uploaded (or only partly) are set to zero
+  before the texture is read, so it looks as it did with memory of its own.
+- If there is no memory left for a texture, the game ends with the message a mesh buffer gives.
+- Cost (sa12test `SA12_BENCH`, RTX 3060): 4,000 textures of 1.8 GB are made in 0.12 to 0.33 s instead of
+  1.4 to 3.4 s; with their uploads in 0.5 to 0.7 s instead of 1.7 to 3.3 s (two of the twelve runs
+  without the heaps took 8.8 and 26 s while other programs used the card). Not measured in game yet.
+
+## Submits within a frame
+
+ReadPixels, the first lock of a texture that was uploaded before, more than 512 MB of uploads in one
+frame, and waiting for the card on a mode change submit the frame's work so far and wait for it. An
+occlusion query asked with flush only submits (as `D3DGETDATA_FLUSH`); the material system asks again.
+The 10 s log line `submits within frames` counts them by cause. The reference locks only lightmap
+pages, before anything is uploaded to them, so a lock there never waits.
+
 ## Warm-up (`shaderapi_warmup`, sa12/warmup.h)
 
 Pipelines are made before their first draw, by worker threads (all processors but one while

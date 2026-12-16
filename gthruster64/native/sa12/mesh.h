@@ -18,6 +18,7 @@
 #include <deque>
 #include <memory>
 #include <vector>
+#include "heaps.h"
 
 namespace sa12
 {
@@ -95,16 +96,26 @@ private:
 // ---------------------------------------------------------------- static buffers
 
 // A default-heap buffer that can be rewritten: each rewrite of a buffer the GPU may still read
-// goes to a new buffer; retired ones are freed once their last frame's fence has passed.
+// goes to a new buffer; retired ones are freed once their last frame's fence has passed. The
+// memory of a texture placed in a shared heap goes back to it then.
 class Retire
 {
 public:
-    void Add(ComPtr<ID3D12Resource> r, uint64_t fence) { if (r) list.push_back({ std::move(r), fence }); }
-    void Collect(uint64_t completed) { while (!list.empty() && list.front().fence <= completed) list.pop_front(); }
+    TextureHeaps* heaps = nullptr;
+    void Add(ComPtr<ID3D12Resource> r, uint64_t fence, const Place& place = {}) { if (r) list.push_back({ std::move(r), fence, place }); }
+    void Collect(uint64_t completed)
+    {
+        while (!list.empty() && list.front().fence <= completed)
+        {
+            Place p = list.front().place;
+            list.pop_front();
+            if (heaps && p.size) heaps->Give(p);
+        }
+    }
     void Clear() { list.clear(); }
     uint64_t Newest() const { return list.empty() ? 0 : list.back().fence; }   // the tests' view
 private:
-    struct Item { ComPtr<ID3D12Resource> r; uint64_t fence; };
+    struct Item { ComPtr<ID3D12Resource> r; uint64_t fence; Place place; };
     std::deque<Item> list;
 };
 

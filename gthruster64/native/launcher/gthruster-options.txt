@@ -45,6 +45,8 @@ shaderapi_constant_reuse=1
 shaderapi_depth_only_draws=1
 # with shaderapi_d3d12: the pipelines a map drew with before are made while it loads (up to 4 s wait at the end of loading) and kept between sessions
 shaderapi_warmup=1
+# with shaderapi_d3d12: textures share large blocks of graphics memory instead of each getting its own (faster loading)
+shaderapi_texture_heaps=1
 
 # Diagnostics (cost time, no gain for play)
 diag_jit=0

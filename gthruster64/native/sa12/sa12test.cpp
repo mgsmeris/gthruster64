@@ -33,7 +33,8 @@ extern "C" int Sa12Audit(void (*report)(const char*));
 extern "C" sa12::ShaderManager* Sa12Shaders();
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 extern "C" void Sa12DrawSplit(uint64_t out[7]);
-extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws);
+extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
+extern "C" void Sa12TextureHeaps(uint64_t out[7]);
 extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending);
 extern "C" int Sa12LoopCount(int reg);
 extern "C" double Sa12Submits(uint64_t out[5]);
@@ -96,6 +97,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 }
 
 #include "warmtest.inc"
+#include "heaptest.inc"
 
 int main(int argc, char** argv)
 {
@@ -753,6 +755,8 @@ int main(int argc, char** argv)
                 Check(errs == 0, "D3D12 validation layer: no errors with textures", d4);
             }
 
+            HeapTests(api, dev);
+
             // 9. dynamic state: occlusion queries, stencil, user clip planes, command buffers, flex mesh
             printf("state\n");
             {
@@ -1171,7 +1175,7 @@ int main(int argc, char** argv)
                     int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
                     std::vector<uint8_t> img(size_t(bw) * bh * 4);
                     auto run = [&](bool on, int& black, uint64_t& skippedNow) {
-                        Sa12SetSwitches(true, on);
+                        Sa12SetSwitches(true, on, true);
                         uint64_t dr0 = 0, ps0 = 0, sk0 = 0; const char* e0 = "";
                         Sa12DrawStats(&dr0, &ps0, &sk0, &e0);
                         api->ClearColor3ub(0, 0, 0);
@@ -1284,7 +1288,7 @@ int main(int argc, char** argv)
                 {
                     int bw = 0, bh = 0; dev->GetBackBufferDimensions(bw, bh);
                     auto scene = [&](bool reuse, std::vector<uint8_t>& out, uint64_t& made, uint64_t& kept) {
-                        Sa12SetSwitches(reuse, true);
+                        Sa12SetSwitches(reuse, true, true);
                         uint64_t u0 = 0, r0 = 0, u1 = 0, r1 = 0;
                         Sa12ConstantCheck(!getenv("SA12_BENCH"), nullptr, nullptr, &u0, &r0);
                         api->ClearColor3ub(40, 50, 60);
@@ -1361,6 +1365,7 @@ int main(int argc, char** argv)
                 }
                 dev->DestroyStaticMesh(model);
 
+                if (getenv("SA12_BENCH")) HeapBench(api, dev);
                 // several read-backs in a frame, as while the game makes spawn icons
                 if (getenv("SA12_BENCH"))
                 {
@@ -1404,7 +1409,7 @@ int main(int argc, char** argv)
                     // as in game: a model matrix per draw and the material's constants set again each draw
                     for (int reuse = 0; reuse < 2; reuse++)
                     {
-                        Sa12SetSwitches(reuse != 0, true);
+                        Sa12SetSwitches(reuse != 0, true, true);
                         g_materialConsts = true;
                         double bestC = 1e9; uint64_t u0 = 0, r0 = 0, u1 = 0, r1 = 0;
                         uint64_t sp0[7]{}, sp1[7]{}, b0 = 0, b1 = 0;
@@ -1433,7 +1438,7 @@ int main(int argc, char** argv)
                                reuse ? "on" : "off", bestC, (unsigned long long)(u1 - u0), (unsigned long long)(r1 - r0), double(b1 - b0) / 1024.0,
                                double(sp1[4] - sp0[4]) * 1000.0 / double(fq.QuadPart), double(sp1[5] - sp0[5]) * 1000.0 / double(fq.QuadPart));
                     }
-                    Sa12SetSwitches(true, true);
+                    Sa12SetSwitches(true, true, true);
                     api->DeleteTexture(t1); api->DeleteTexture(t2);
                     dev->DestroyStaticMesh(bm);
                 }
