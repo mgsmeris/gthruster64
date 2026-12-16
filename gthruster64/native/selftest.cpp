@@ -511,6 +511,9 @@ static bool TestJobPool()
 }
 
 #include "bones.h"
+#include "ikguard.h"
+#include <thread>
+#include <vector>
 // Threaded bones: both sites match the installed client.dll (on a private copy of its
 // image), and the worker hook sends entities with Lua callbacks or a manipulator back.
 namespace fakebones
@@ -553,6 +556,12 @@ static bool TestBones()
     vt[bones::SlotManipulator / 8] = reinterpret_cast<void*>(&fakebones::Manip);
     alignas(16) static char ent[0x2000];
     *reinterpret_cast<void***>(ent) = vt;
+    // a model of 60 bones, attached, with a bone array to match
+    alignas(8) static char hdr[0x200], fewer[0x200];
+    const void* studio[2] = { hdr, nullptr };
+    *reinterpret_cast<int*>(hdr + bones::HdrBones) = 60; *reinterpret_cast<int*>(fewer + bones::HdrBones) = 24;
+    *reinterpret_cast<const void**>(ent + bones::OffStudio) = studio;
+    *reinterpret_cast<int*>(ent + bones::OffBoneCount) = 60;
     void* item = ent;
     bones::g_origWorker = &fakebones::Orig;
     bones::HookWorker(&item);
@@ -563,7 +572,222 @@ static bool TestBones()
     *reinterpret_cast<int*>(ent + bones::OffCallbacks) = 0; fakebones::g_manip = ent;
     bones::HookWorker(&item);
     expect(fakebones::g_forwarded == 1 && bones::g_leftToGame == 2, "an entity with a bone manipulator stays on the game thread");
-    printf("threaded bones: %s\n", bad ? "FAILED" : "sites match the installed build, Lua guard re-checked on the worker");
+    fakebones::g_manip = nullptr;
+    // the model changes between listing and the pass
+    studio[0] = fewer;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 1, "an entity whose new model has fewer bones than its array stays on the game thread");
+    studio[0] = hdr; *reinterpret_cast<int*>(ent + bones::OffBoneCount) = 24;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 1, "an entity whose new model has more bones than its array stays on the game thread");
+    *reinterpret_cast<const void**>(ent + bones::OffStudio) = nullptr;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 1 && bones::g_leftToGame == 5, "an entity whose model is not attached stays on the game thread");
+    *reinterpret_cast<const void**>(ent + bones::OffStudio) = studio; *reinterpret_cast<int*>(ent + bones::OffBoneCount) = 60;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 2, "and runs on the worker again once model and array agree");
+    printf("threaded bones: %s\n", bad ? "FAILED" : "sites match the installed build, Lua guard and model re-checked on the worker");
+    return bad == 0;
+}
+
+// IK lock check: the installed client.dll runs its own CalcAutoplaySequences (AddAutoplayLocks,
+// then SolveAutoplayLocks) on a model whose include was replaced by a file without IK locks.
+// The numbers are those of the crash: lock list of 4 built from the game's m_anm.mdl, a new
+// file with none, where the first "lock" reads chain 10039 of 4. The shipped code must fault on
+// it, the hooked code must leave the pose alone, and a sound model must come out bit for bit
+// the same with and without the hook, on one thread and on several.
+namespace fakeik
+{
+constexpr int Bones = 12, Chains = 4, BadChain = 10039;
+constexpr int ChainAt = 0x1000, LinksAt = 0x2000, LocksAt = 0x38CC;
+static int NoAutoplay(void*, int, unsigned short** list) { *list = nullptr; return 0; }
+static void* g_cacheVt[64];
+static void* g_cache[1] = { g_cacheVt };
+struct Model
+{
+    std::vector<char> hdr, inc;      // the model and the file its locks come from
+    char vm[0x100] = {};
+    int locks[2 * Chains];           // { group, index }
+    const char* groups[2];
+    int counter = 1;
+    int flags[Bones], parents[Bones];
+    alignas(8) char studio[0x100] = {};
+    static void Put(std::vector<char>& b, size_t at, int v) { memcpy(b.data() + at, &v, 4); }
+    static void PutF(std::vector<char>& b, size_t at, float v) { memcpy(b.data() + at, &v, 4); }
+    Model() : hdr(0x40000), inc(0x6000)
+    {
+        strcpy(hdr.data() + 0x0C, "player/test.mdl"); strcpy(inc.data() + 0x0C, "m_anm.mdl");
+        Put(hdr, 0x9C, Bones); Put(hdr, 0x11C, Chains); Put(hdr, 0x120, ChainAt);
+        for (int c = 0; c < Chains; c++)   // chain c: bones 3c, 3c+1, 3c+2
+        {
+            int at = ChainAt + 16 * c, links = LinksAt + 0x54 * c;
+            Put(hdr, at + 8, 3); Put(hdr, at + 12, links - at);
+            for (int k = 0; k < 3; k++) Put(hdr, links + 0x1C * k, 3 * c + k);
+            if (c & 1) PutF(hdr, links + 4, 1.0f);   // a knee direction on every other chain
+        }
+        // what the crash read at chain 10039: first bone 1.275 as an integer, last bone 0
+        int at = ChainAt + 16 * BadChain, links = at + 0x100;
+        Put(hdr, at + 12, 0x100); PutF(hdr, links, 1.275007963f); PutF(hdr, links + 4, 1.0f);
+        Locks(4);
+        for (int i = 0; i < Chains; i++) { locks[2 * i] = 1; locks[2 * i + 1] = i; }
+        groups[0] = hdr.data(); groups[1] = inc.data();
+        for (int i = 0; i < Bones; i++) { flags[i] = 0x100; parents[i] = i % 3 ? i - 1 : -1; }
+        Set(vm, 0xD0, locks); memcpy(vm + 0xE0, &Four, 4);
+        Set(studio, 0, hdr.data()); Set(studio, 8, vm); Set(studio, 0x10, groups);
+        int two = 2; memcpy(studio + 0x20, &two, 4); memcpy(studio + 0x30, &counter, 4); Set(studio, 0x38, &counter);
+        Set(studio, 0x50, flags); Set(studio, 0x70, parents);
+    }
+    static constexpr int Four = 4;
+    template <class T> static void Set(char* b, size_t at, T* p) { const void* v = p; memcpy(b + at, &v, 8); }
+    void Locks(int n)   // the include's file: n locks, or the replacement with none
+    {
+        Put(inc, 0x140, n); Put(inc, 0x144, LocksAt);
+        for (int i = 0; i < 4; i++)
+        {
+            Put(inc, LocksAt + 32 * i, n ? i : i ? 0 : BadChain);
+            PutF(inc, LocksAt + 32 * i + 4, 1.0f); PutF(inc, LocksAt + 32 * i + 8, 0.25f * i);
+        }
+    }
+};
+struct Pose { float pos[256][3], q[256][4]; };
+static void Start(Pose& p, int seed)
+{
+    memset(&p, 0, sizeof p);
+    for (int i = 0; i < Bones; i++)
+    {
+        p.pos[i][0] = 10.0f + i; p.pos[i][1] = float((seed + i) % 5); p.pos[i][2] = 1.5f * (i % 3);
+        float a = 0.1f * (i + seed % 7); p.q[i][2] = sinf(a); p.q[i][3] = cosf(a);
+    }
+}
+using CalcFn = void (*)(void* setup, float (*pos)[3], float (*q)[4], float time, char* ctx);
+static CalcFn g_calc;
+struct Ctx { alignas(16) char b[0x1200]; };
+static void Run(Model& m, Pose& p, Ctx& c)
+{
+    int none = 0, mask = 0x100; void* setup[4] = { m.studio };
+    float one = 1.0f;
+    memcpy(c.b + 0x1128, &none, 4);
+    Model::Set(c.b, 0x10F0, m.studio); memcpy(c.b + 0x1178, &mask, 4);
+    for (int i = 0; i < 3; i++) memcpy(c.b + 0x1138 + 20 * i, &one, 4);   // root transform: identity
+    g_calc(setup, p.pos, p.q, 1.0f, c.b);
+}
+static void* g_faultAt;
+static int Filter(EXCEPTION_POINTERS* e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_faultAt = e->ExceptionRecord->ExceptionAddress;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static bool Faults(Model& m, Pose& p, Ctx& c)
+{
+    __try { Run(m, p, c); return false; }
+    __except (Filter(GetExceptionInformation())) { return true; }
+}
+}
+static bool TestIkGuard()
+{
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: IK lock check: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto cl = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\client.dll"));
+    SetDllDirectoryW(nullptr);
+    if (!cl) { printf("IK lock check: FAILED (client.dll does not load)\n"); return false; }
+    const char* why = ikguard::CheckSites(cl);
+    expect(!why, why ? why : "");
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(cl) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(cl); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem != nullptr, "memory near client.dll");
+    if (bad) { printf("IK lock check: FAILED\n"); return false; }
+
+    void** cacheSlot = reinterpret_cast<void**>(cl + 0x954648);   // the client's model cache interface
+    void* savedCache = *cacheSlot;
+    fakeik::g_cacheVt[0x120 / 8] = reinterpret_cast<void*>(&fakeik::NoAutoplay);
+    *cacheSlot = fakeik::g_cache;
+    fakeik::g_calc = reinterpret_cast<fakeik::CalcFn>(cl + 0x187AE0);
+
+    static fakeik::Model good, stale;
+    stale.Locks(0);
+    static fakeik::Ctx ctx;
+    static fakeik::Pose want[16], got, start;
+    int moved = 0;
+    for (int i = 0; i < 16; i++)
+    {
+        fakeik::Start(want[i], i); start = want[i];
+        fakeik::Run(good, want[i], ctx);
+        moved += memcmp(&want[i], &start, sizeof start) != 0;
+    }
+    expect(moved == 16, "the shipped code solves the IK locks of a sound model");
+    fakeik::Start(got, 1);
+    static fakeik::Ctx lost;
+    expect(fakeik::Faults(stale, got, lost) && fakeik::g_faultAt == cl + 0x4334F0, "the shipped code faults at client+4334F0 when the include was replaced (the crash)");
+
+    expect(ikguard::HookSite(cl, mem) && ikguard::CheckSites(cl), "hook goes in once");
+    int same = 0;
+    for (int i = 0; i < 16; i++) { fakeik::Start(got, i); fakeik::Run(good, got, ctx); same += !memcmp(&got, &want[i], sizeof got); }
+    expect(same == 16 && ikguard::g_skipped == 0, "a sound model comes out bit for bit the same");
+    fakeik::Start(got, 1); start = got;
+    expect(!fakeik::Faults(stale, got, ctx), "a replaced include does not fault any more");
+    expect(!memcmp(&got, &start, sizeof got) && ikguard::g_skipped == 1, "its pose is left alone and counted");
+    expect(ikguard::g_named == 2 && !strcmp(ikguard::g_name, "player/test.mdl"), "and the model is noted for the log");
+
+    // each way a list can lead outside: more than the crash had
+    auto rejects = [&](const char* what, auto change)
+    {
+        auto m = std::make_unique<fakeik::Model>();
+        expect(ikguard::ListValid(m->studio), "a sound model passes");
+        change(*m);
+        expect(!ikguard::ListValid(m->studio), what);
+    };
+    using M = fakeik::Model;
+    rejects("fewer locks than the list expects", [](M& m) { M::Put(m.inc, 0x140, 3); });
+    rejects("a chain past the model's chains", [](M& m) { M::Put(m.inc, fakeik::LocksAt + 32, 4); });
+    rejects("a negative chain", [](M& m) { M::Put(m.inc, fakeik::LocksAt + 64, -1); });
+    rejects("a model with fewer chains", [](M& m) { M::Put(m.hdr, 0x11C, 2); });
+    rejects("a first chain bone past the model's bones", [](M& m) { M::Put(m.hdr, fakeik::LinksAt, fakeik::Bones); });
+    rejects("a negative middle chain bone", [](M& m) { M::Put(m.hdr, fakeik::LinksAt + 0x1C, -1); });
+    {
+        auto m = std::make_unique<M>();
+        M::Put(m->hdr, fakeik::LinksAt + 0x38, fakeik::Bones); M::Put(m->hdr, fakeik::LinksAt, -5);
+        expect(ikguard::ListValid(m->studio), "a chain the engine skips itself is left to it");
+        M::Put(m->hdr, 0x11C, 0); M::Put(m->inc, 0x140, 0);
+        expect(ikguard::ListValid(m->studio), "a model without chains is left to the engine");
+    }
+
+    // as on the bone workers: several threads, sound and stale models mixed
+    std::atomic<int> wrong{0};
+    uint64_t before = ikguard::g_skipped;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 6; t++) threads.emplace_back([&, t]
+    {
+        auto c = std::make_unique<fakeik::Ctx>(); auto p = std::make_unique<fakeik::Pose>(); auto s = std::make_unique<fakeik::Pose>();
+        memset(c.get(), 0, sizeof *c);
+        for (int i = 0; i < 4000; i++)
+        {
+            int k = (i + t) % 16;
+            fakeik::Start(*p, k); *s = *p;
+            bool useStale = i % 3 == 0;
+            if (fakeik::Faults(useStale ? stale : good, *p, *c)) { wrong++; break; }
+            if (memcmp(p.get(), useStale ? s.get() : &want[k], sizeof *p)) wrong++;
+        }
+    });
+    for (auto& t : threads) t.join();
+    expect(wrong == 0 && ikguard::g_skipped - before == 6 * 1334, "the same on six threads at once");
+
+    LARGE_INTEGER f, a, b, c; QueryPerformanceFrequency(&f);
+    volatile int pass = 0;
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < 1000000; i++) pass = pass + ikguard::ListValid(good.studio);
+    QueryPerformanceCounter(&b);
+    for (int i = 0; i < 100000; i++) { fakeik::Start(got, 1); fakeik::Run(good, got, ctx); }
+    QueryPerformanceCounter(&c);
+    double checkNs = (b.QuadPart - a.QuadPart) * 1e3 / f.QuadPart, allNs = (c.QuadPart - b.QuadPart) * 1e4 / f.QuadPart;
+
+    ikguard::Unhook(cl);
+    expect(!ikguard::CheckSites(cl), "undone");
+    *cacheSlot = savedCache;
+    printf("IK lock check: %s (check %.0f ns, add and solve of 4 locks %.0f ns)\n",
+        bad ? "FAILED" : "the shipped code crashes on a replaced include, the checked code does not; sound models unchanged", checkNs, allNs);
     return bad == 0;
 }
 
@@ -2817,7 +3041,7 @@ int wmain(int argc, wchar_t** argv)
     bool meshOk = TestMeshStage();
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
-    bool bonesOk = TestBones();
+    bool bonesOk = TestBones() & TestIkGuard();
     bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
     bool loadOk = TestLoadScreen() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();

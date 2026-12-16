@@ -617,6 +617,7 @@ inline const std::vector<Feature>& Features()
         { "loading_readahead", L"Faster repeat loading", L"files of maps you loaded before are read ahead", Group::Recommended, true },
         { "pack_cache", L"Faster map files", L"a map's compressed textures are unpacked ahead", Group::Recommended, true },
         { "image_resize", L"Faster picture loading", L"less stutter when scripts load PNG or JPG files", Group::Recommended, true },
+        { "ik_lock_check", L"Animation crash fix", L"player models broken by a server's addon", Group::Recommended, true },
         { "light_cache", L"Faster static lighting", L"lights out of view are skipped", Group::Recommended, true },
         { "light_styles", L"Faster light styles", L"only lights with a style are visited", Group::Recommended, true },
         { "disp_shadows", L"Faster terrain shadows", L"shadow step on displacements rewritten", Group::Recommended, true },
@@ -645,7 +646,7 @@ inline const std::vector<Dependent>& DependentSwitches()
     return list;
 }
 // Switches no longer offered, kept off: the replaced Direct3D 9 to 12 translation layer, and
-// background model loading (async_models), which crashed in bone setup on joining a new server.
+// background model loading (async_models), which was never measured in game.
 inline const std::vector<const char*>& RetiredSwitches()
 {
     static const std::vector<const char*> list = { "render_d3d12", "render_d3d12_thread", "render_d3d12_lists", "d3d9_census", "async_models" };

@@ -140,12 +140,9 @@ workers. The binary shows GMod guards the direct route.
   `ThreadedBoneSetup` (1801A7560) runs the list through ParallelProcess (1801A51B0) with
   the MDL cache lock as begin/end, as in the reference.
 
-Remaining risk, not resolved: the callback count is checked when the entity is listed
-(frame N) and not again on the worker (frame N+1), so a callback added in between would
-run on a worker; and Lua reached through other paths inside StandardBlendingRules
-(slot +6F0h, 1801A6A40) was not traced. Verdict: deliberately supported by GMod with a
-guard; worth measuring, and the gap above should be closed natively (re-check the
-count in the worker item) before shipping it on by default.
+Both gaps noted here earlier are closed: the module re-checks the callback count on the worker
+(bones.h), and the Lua path inside StandardBlendingRules (`ShouldCollide` from the IK ground
+traces, 7BBF0) is guarded by GMod with `ThreadInMainThread`. See docs/bone-setup-design.md.
 
 ## Tooling
 - PE code analysis needs

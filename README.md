@@ -146,6 +146,7 @@ The defaults are the recommended settings, and most people never need to change 
 | Faster repeat loading | `loading_readahead` | On | Not yet |
 | Faster map files | `pack_cache` | On | Not yet |
 | Faster picture loading | `image_resize` | On | Not yet |
+| Animation crash fix | `ik_lock_check` | On | Not yet |
 | DirectX 12 renderer | `shaderapi_d3d12` | Off | Experimental, with open bugs |
 | Lua cleanup on a second thread | `gc_worker` | Off | Experimental; needs `lua_vm` and `gc_pacing` |
 
@@ -354,7 +355,7 @@ The module uses the least invasive technique that does the job:
 | Vtable slot swap | One pointer | `lookup_cache`, `large_block_allocator`, `loading_responsive` |
 | Import slot swap | One pointer in the import table | `loading_readahead`, `gc_worker` |
 | Call-site redirect | The target of one `call` | `texture_lowres`, `model_staging`, `pack_cache`, `image_resize` |
-| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones` |
+| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `ik_lock_check` |
 | Export redirect | Jumps at export entries, or an export table entry | `lua_vm`, `shaderapi_d3d12` |
 | Instruction rewrite | A few bytes inside a function | `render_thread`, `threaded_bones` |
 

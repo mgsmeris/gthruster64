@@ -34,6 +34,7 @@
 #include "qms.h"
 #include "jobpool.h"
 #include "bones.h"
+#include "ikguard.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "lightcache.h"
@@ -1415,12 +1416,12 @@ static void ApplyModelAsync()
     static bool done;
     if (done) return;
     done = true;
-    // Retired: on 2026-12-15 it crashed the game thread in bone setup (a bone index past the
-    // model's bone array) on joining a server with new models; joining with it off did not.
-    // Not applied whatever the options file says, until it is made safe.
+    // Retired after a crash in bone setup on 2026-12-15, on joining a server. That crash has
+    // another cause (ikguard.h, docs/bone-setup-design.md), but this option was never measured.
+    // Not applied whatever the options file says.
     if (AsyncModelsRetired)
     {
-        if (OptionOn("async_models")) Log("async models: switched on in the options file but retired (crashed on joining new servers); left off");
+        if (OptionOn("async_models")) Log("async models: switched on in the options file but retired; left off");
         return;
     }
     if (!OptionOn("async_models")) return;
@@ -1678,7 +1679,7 @@ static void InstallBonesOnce()   // game thread, between frames
     }
     if (why) { Log("threaded bones: not installed (%s)", why); return; }
     g_bonesAt = cl;
-    Log("threaded bones: on (entities with Lua bone callbacks or bone manipulators stay on the game thread)");
+    Log("threaded bones: on (entities with Lua bone callbacks, bone manipulators or a model not ready stay on the game thread)");
 }
 
 static void RemoveBones()   // game thread, between frames: no threaded pass is running
@@ -1694,7 +1695,45 @@ static void LogBones()
 {
     if (!g_bonesAt) return;
     uint64_t t = bones::g_threaded.exchange(0), g = bones::g_leftToGame.exchange(0);
-    if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback or manipulator)", t, g);
+    if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback, manipulator or model not ready)", t, g);
+}
+
+// IK lock check (ikguard.h): a model whose lock list no longer fits its files is animated without it.
+static unsigned char* g_ikGuardAt;   // client base while installed
+
+static void InstallIkGuardOnce()   // game thread, between frames: no bone setup is running
+{
+    static bool tried;
+    if (tried || !OptionOn("ik_lock_check")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    const char* why = ikguard::CheckSites(cl);
+    unsigned char* mem = why ? nullptr : AllocNear(cl, 48);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !ikguard::HookSite(cl, mem)) why = "could not unprotect the function";
+    if (why) { Log("IK lock check: not installed (%s)", why); return; }
+    g_ikGuardAt = cl;
+    Log("IK lock check: on (models whose IK locks do not fit their files are animated without them)");
+}
+
+static void RemoveIkGuard()   // game thread, between frames: no bone setup is running
+{
+    if (!g_ikGuardAt) return;
+    ikguard::Unhook(g_ikGuardAt);
+    g_ikGuardAt = nullptr;
+}
+
+static void LogIkGuard()
+{
+    if (!g_ikGuardAt) return;
+    static bool named;
+    if (!named && ikguard::g_named.load(std::memory_order_acquire) == 2)
+    {
+        named = true;
+        Log("IK lock check: the IK locks of %s do not fit its animation files (one was probably replaced by an addon); the game would have crashed or read stray data", ikguard::g_name);
+    }
+    if (uint64_t n = ikguard::g_skipped.exchange(0)) Log("IK lock check (30 s): %llu bone setups without autoplay IK locks", n);
 }
 
 // Shadow drawing counters (shadowstat.h): calls, queued decals and time of RenderShadows.
@@ -2136,6 +2175,7 @@ static void RunTasks(lua_State* main)
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
         InstallBonesOnce();
+        InstallIkGuardOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallLightCacheOnce();
@@ -2154,11 +2194,11 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogIkGuard(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) RemoveGcWorker();
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2190,6 +2230,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
         InstallBonesOnce();
+        InstallIkGuardOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallLightCacheOnce();
@@ -2662,6 +2703,7 @@ R"(  |___/)",
         { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread" },
         { g_poolGrown || (OptionOn("worker_pool") && !g_poolFailed), "worker pool",             "more job threads for the cores you have" },
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
+        { g_ikGuardAt != nullptr, "IK lock check",           "bad IK data of a model cannot crash bone setup" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
