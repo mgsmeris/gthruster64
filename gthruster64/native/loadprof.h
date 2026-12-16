@@ -39,16 +39,36 @@ struct Names
     // The start of the function pc is in; pc itself where there is no unwind information.
     static uint64_t Start(uint64_t pc)
     {
-        DWORD64 base = 0;
-        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(pc, &base, nullptr);
-        for (int i = 0; f && i < 8; i++)                        // a chained part belongs to its function
+        // the module may be unloaded while the report is written: guarded reads only
+        uint64_t base = 0; RUNTIME_FUNCTION f;
+        if (!profiler::FindFunction(pc, base, f)) return pc;
+        for (int i = 0; i < 8; i++)                             // a chained part belongs to its function
         {
-            auto info = reinterpret_cast<const uint8_t*>(base + (f->UnwindData & ~DWORD(1)));
-            if (f->UnwindData & 1) { f = reinterpret_cast<PRUNTIME_FUNCTION>(base + (f->UnwindData & ~DWORD(1))); continue; }
+            const uint64_t at = base + (f.UnwindData & ~DWORD(1));
+            uint8_t info[4];
+            if (f.UnwindData & 1) { if (!profiler::detail::CopyGuarded(&f, at, sizeof f)) return pc; continue; }
+            if (!profiler::detail::CopyGuarded(info, at, sizeof info)) return pc;
             if (!((info[0] >> 3) & UNW_FLAG_CHAININFO)) break;
-            f = reinterpret_cast<PRUNTIME_FUNCTION>(const_cast<uint8_t*>(info) + 4 + ((info[2] + 1) & ~1) * 2);
+            if (!profiler::detail::CopyGuarded(&f, at + 4 + ((info[2] + 1) & ~1) * 2, sizeof f)) return pc;
         }
-        return f ? base + f->BeginAddress : pc;
+        return base + f.BeginAddress;
+    }
+    // The name a module exports rva under.
+    static bool Export(const uint8_t* base, DWORD rva, char (&out)[61])
+    {
+        __try
+        {
+            auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+            auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            if (!dir.VirtualAddress || !dir.Size) return false;
+            auto e = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+            auto fns = reinterpret_cast<const DWORD*>(base + e->AddressOfFunctions), names = reinterpret_cast<const DWORD*>(base + e->AddressOfNames);
+            auto ords = reinterpret_cast<const WORD*>(base + e->AddressOfNameOrdinals);
+            for (DWORD i = 0; i < e->NumberOfNames; i++)
+                if (fns[ords[i]] == rva) { strncpy_s(out, reinterpret_cast<const char*>(base + names[i]), _TRUNCATE); return true; }
+            return false;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
     static std::string Make(uint64_t fn)
     {
@@ -61,17 +81,9 @@ struct Names
         if (size_t dot = name.rfind('.'); dot != std::string::npos) name.resize(dot);
         // an exported function has a name
         auto base = reinterpret_cast<const uint8_t*>(m);
-        auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
-        auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
         DWORD rva = DWORD(fn - reinterpret_cast<uint64_t>(base));
-        if (dir.VirtualAddress && dir.Size)
-        {
-            auto e = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
-            auto fns = reinterpret_cast<const DWORD*>(base + e->AddressOfFunctions), names = reinterpret_cast<const DWORD*>(base + e->AddressOfNames);
-            auto ords = reinterpret_cast<const WORD*>(base + e->AddressOfNameOrdinals);
-            for (DWORD i = 0; i < e->NumberOfNames; i++)
-                if (fns[ords[i]] == rva) return name + "!" + std::string(reinterpret_cast<const char*>(base + names[i])).substr(0, 60);
-        }
+        char exported[61];
+        if (Export(base, rva, exported)) return name + "!" + exported;
         char t[24]; snprintf(t, sizeof t, "+%lX", rva);
         return name + t;
     }

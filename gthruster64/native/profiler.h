@@ -14,7 +14,7 @@
 // One sample: SuspendThread, GetThreadContext, a copy of up to StackCopy bytes of the stack from
 // Rsp, ResumeThread. Nothing else runs while the thread is suspended: no allocation, no logging,
 // no lock (the suspended thread could hold the heap, loader or function table lock). The copy is
-// unwound afterwards with RtlLookupFunctionEntry + RtlVirtualUnwind, stack reads rebased onto the
+// unwound afterwards with FindFunction + RtlVirtualUnwind, stack reads rebased onto the
 // copy (which ends at a no-access page; a read past it ends the walk). Code without unwind
 // information (LuaJIT traces) ends the walk, except for the leaf when it lies in a loaded image
 // (syscall stubs, small leaf functions): its return address is at Rsp.
@@ -198,7 +198,46 @@ inline bool InImage(uint64_t pc)
     MEMORY_BASIC_INFORMATION mbi;
     return VirtualQuery(reinterpret_cast<void*>(pc), &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE;
 }
+inline bool CopyGuarded(void* to, uint64_t from, size_t n)
+{
+    __try { memcpy(to, reinterpret_cast<const void*>(from), n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 }  // namespace detail
+
+// The unwind entry of the function pc is in, copied. RtlLookupFunctionEntry reads an image's
+// table without a guard, and the thread is running again by now: it can unload the module
+// meanwhile (the game unloads all of its modules when it closes). Here an image's table is read
+// guarded, and no ntdll lock is held if a read faults. Generated code still goes through ntdll.
+inline bool FindFunction(uint64_t pc, uint64_t& base, RUNTIME_FUNCTION& f)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(reinterpret_cast<void*>(pc), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
+    if (mbi.Type != MEM_IMAGE)
+    {
+        DWORD64 b = 0;
+        PRUNTIME_FUNCTION e = RtlLookupFunctionEntry(pc, &b, nullptr);
+        base = b;
+        return e && detail::CopyGuarded(&f, reinterpret_cast<uint64_t>(e), sizeof f);
+    }
+    base = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+    IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS64 nt;
+    if (!detail::CopyGuarded(&dos, base, sizeof dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) return false;
+    if (!detail::CopyGuarded(&nt, base + dos.e_lfanew, sizeof nt) || nt.Signature != IMAGE_NT_SIGNATURE
+        || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    const IMAGE_DATA_DIRECTORY dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    const DWORD rva = DWORD(pc - base);
+    DWORD lo = 0, hi = dir.VirtualAddress ? dir.Size / DWORD(sizeof f) : 0;
+    while (lo < hi)
+    {
+        const DWORD mid = lo + (hi - lo) / 2;
+        if (!detail::CopyGuarded(&f, base + dir.VirtualAddress + uint64_t(mid) * sizeof f, sizeof f)) return false;
+        if (rva < f.BeginAddress) hi = mid;
+        else if (rva >= f.EndAddress) lo = mid + 1;
+        else return !(f.UnwindData & 1) || detail::CopyGuarded(&f, base + (f.UnwindData & ~DWORD(1)), sizeof f);
+    }
+    return false;
+}
 
 // Walks the copied stack (thread running again). ctx is the context CaptureSuspended returned,
 // copyLen its result. Fills pcs leaf first; returns the depth. truncated: the walk stopped early.
@@ -217,10 +256,10 @@ inline int Unwind(CONTEXT ctx, uint8_t* copyEnd, size_t copyLen, uint64_t* pcs, 
     while (n < max)
     {
         if (ctx.Rsp < copyLo || ctx.Rsp >= copyHi) { *truncated = ctx.Rsp != copyHi; break; }
-        DWORD64 imageBase = 0;
-        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
+        uint64_t imageBase = 0;
+        RUNTIME_FUNCTION fe;
         const uint64_t prevRsp = ctx.Rsp;
-        if (!fe)
+        if (!FindFunction(ctx.Rip, imageBase, fe))
         {
             // only the leaf may lack unwind information, and only inside a loaded image
             if (n != 1 || !detail::InImage(ctx.Rip)) { *truncated = true; break; }
@@ -231,14 +270,15 @@ inline int Unwind(CONTEXT ctx, uint8_t* copyEnd, size_t copyLen, uint64_t* pcs, 
         else
         {
             // a frame register that points outside the copy would make the unwind read the live stack
-            const uint8_t* info = reinterpret_cast<const uint8_t*>(imageBase + (fe->UnwindData & ~DWORD(1)));
-            int frameReg = (fe->UnwindData & 1) ? 0 : info[3] & 0xF;
+            uint8_t info[4];
+            if (!detail::CopyGuarded(info, imageBase + (fe.UnwindData & ~DWORD(1)), sizeof info)) { *truncated = true; break; }
+            int frameReg = (fe.UnwindData & 1) ? 0 : info[3] & 0xF;
             if (frameReg)
             {
                 uint64_t v = *detail::Reg(ctx, frameReg);
                 if (v < copyLo || v >= copyHi) { *truncated = true; break; }
             }
-            if (!detail::VirtualUnwindGuarded(imageBase, ctx, fe)) { *truncated = true; break; }
+            if (!detail::VirtualUnwindGuarded(imageBase, ctx, &fe)) { *truncated = true; break; }
             detail::Rebase(ctx, origLo, origHi, delta);
         }
         if (!ctx.Rip) break;                    // the thread's first frame

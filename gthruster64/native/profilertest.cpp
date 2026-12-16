@@ -226,6 +226,42 @@ int main()
 
     g_phase = 4;
     WaitForSingleObject(w, 2000);
+    // A module the game unloads while its stack is walked: its unwind table can no longer be read.
+    // Same entries as ntdll finds before that, no crash after it, and modules still load.
+    {
+        HMODULE m = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto base = reinterpret_cast<uint8_t*>(m);
+        auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        auto table = reinterpret_cast<RUNTIME_FUNCTION*>(base + dir.VirtualAddress);
+        const DWORD count = dir.Size / sizeof *table;
+        int differ = 0, looked = 0;
+        for (DWORD rva = nt->OptionalHeader.BaseOfCode; rva < nt->OptionalHeader.BaseOfCode + nt->OptionalHeader.SizeOfCode; rva += 61, looked++)
+        {
+            DWORD64 b = 0; uint64_t b2 = 0; RUNTIME_FUNCTION f;
+            auto* fe = RtlLookupFunctionEntry(DWORD64(base) + rva, &b, nullptr);
+            bool found = profiler::FindFunction(uint64_t(base) + rva, b2, f);
+            if (found != (fe != nullptr) || (fe && (b != b2 || memcmp(fe, &f, sizeof f)))) differ++;
+        }
+        printf("  %d addresses of dbghelp looked up, %d differ from ntdll\n", looked, differ);
+        Check(looked > 1000 && !differ, "unwind entries: the same as ntdll's");
+
+        const uint64_t pc = uint64_t(base) + table[count / 2].BeginAddress;
+        alignas(16) uint8_t stack[256]{};
+        CONTEXT c{}; c.Rip = pc; c.Rsp = 0x10000;
+        uint64_t pcs[8]; bool cut = false;
+        DWORD old = 0, old2 = 0;
+        VirtualProtect(table, dir.Size, PAGE_NOACCESS, &old);
+        int depth = profiler::Unwind(c, stack + sizeof stack, sizeof stack, pcs, 8, &cut);
+        VirtualProtect(table, dir.Size, old, &old2);
+        Check(depth >= 1 && pcs[0] == pc, "a module whose table cannot be read: the walk ends, no crash");
+        FreeLibrary(m);
+        uint64_t b = 0; RUNTIME_FUNCTION f;
+        if (!GetModuleHandleW(L"dbghelp.dll")) Check(!profiler::FindFunction(pc, b, f), "an unloaded module: no entry");
+        HMODULE again = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        Check(again != nullptr, "modules still load afterwards");
+    }
+
     printf(fails ? "profilertest: FAIL (%d)\n" : "profilertest: PASS\n", fails);
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), fails ? 1 : 0);   // the sampler thread waits forever
