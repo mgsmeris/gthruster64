@@ -118,7 +118,12 @@ static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 **     0.3 ms, or twice the collector's usual need if that is more. What is due
 **     beyond it waits for the next frames. The budget grows when the work is
 **     behind its plan and ends when the phase has used twice the bytes planned.
-**     Frames over 16 ms, and code that runs without frames, are not held back.
+**     A frame over 16 ms gets 1/16 of the time beyond that on top, more when the
+**     work is behind its plan; so does code that runs without frames (loading).
+**     (Until December 2026 such a frame had no limit, and a script that ran long
+**     and allocated all the time paid for much of the sweep: 33 of 136 ms.)
+**   - Freeing counts by size as well: a block of 128 KB or more goes back to the
+**     system at once, which takes far longer than freeing a small object.
 **     That bounds the heap: over the stock peak by at most the bytes planned for
 **     the phase that is late (marking: half the marked bytes; sweep: half the live heap).
 ** A state whose pause or step multiplier was changed (collectgarbage) is run by
@@ -126,6 +131,7 @@ static LJ_AINLINE int gmod_hasgckey(global_State *g, GCtab *mt)
 */
 #define GMOD_PACE_INTERVAL	4096u	/* Bytes between two steps. */
 #define GMOD_PACE_MINPLAN	65536u
+#define GMOD_PACE_FREE		262144u	/* Bytes freed between two looks at the clock. */
 #define GMOD_PACE_STOCK		(LUAI_GCMUL*256/100)	/* The stock rate. */
 
 extern int gmod_gcpace;

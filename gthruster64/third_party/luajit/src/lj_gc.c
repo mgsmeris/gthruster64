@@ -483,6 +483,12 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
   /* Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown. */
   int ow = otherwhite(g);
   GCobj *o;
+#if LUAJIT_GMOD
+  /* gthruster64: a paced unit also ends after freeing this much (lj_gmod.h). */
+  GCSize stop = 0;
+  if (lim == GCSWEEPMAX && gmod_pace_on(g) && g->gc.total > GMOD_PACE_FREE)
+    stop = g->gc.total - GMOD_PACE_FREE;
+#endif
   while ((o = gcref(*p)) != NULL && lim-- > 0) {
     if (o->gch.gct == ~LJ_TTHREAD)  /* Need to sweep open upvalues, too. */
       gc_fullsweep(g, &gco2th(o)->openupval);
@@ -502,6 +508,9 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
       if (o == gcref(g->gc.root))
 	setgcrefr(g->gc.root, o->gch.nextgc);  /* Adjust list anchor. */
       gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o);
+#if LUAJIT_GMOD
+      if (g->gc.total < stop) break;
+#endif
     }
   }
   return p;
@@ -920,12 +929,15 @@ static int gc_step_paced(lua_State *L)
       g->gmod_gcowed = 1;
     while (g->gmod_gcowed > 0) {
       size_t cost;
+      GCSize before = g->gc.total;
       st = g->gc.state;
       cost = gc_work(L);
       if (cost >= LJ_MAX_MEM) break;  /* Not possible on a trace. */
       g->gmod_gcowed -= (int64_t)cost;
       if (st == GCSatomic) break;  /* The longest part of a cycle: leave it at that. */
       done += cost + 64;
+      if (g->gc.total < before)  /* Large blocks go back to the system: dear. */
+	done += (before - g->gc.total)/(GMOD_PACE_FREE/4096);
       gmod_statelap(L, &gst, &gt, g->gc.state == GCSpause);
       if (g->gc.state == GCSpause) {
 	gc_cycle_end(g);

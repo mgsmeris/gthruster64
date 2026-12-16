@@ -72,7 +72,8 @@ same figures on public servers.
    - A step runs every 4 KB allocated and lasts 0.25 ms at most, plus the object it is on. Tables over
      4096 slots are marked 512 slots at a time (a 300000-slot table was one 4 to 16 ms step).
    - A frame gets 0.3 ms, 1 or 2 ms when the cycle is behind its plan, and no limit from twice the
-     plan on. Frames over 16 ms and code that runs without frames are not held back.
+     plan on. A frame over 16 ms gets a share of the time beyond that on top (1/16, then 1/8 and 1/4
+     when the cycle is behind); so does code that runs without frames.
    - **Heap bound:** the stock peak plus at most the bytes planned for the late phase (marking: half
      the marked bytes; sweep: half the live heap).
    - Not covered: the atomic phase cannot be split. The first collection of a state runs as stock.
@@ -93,6 +94,19 @@ same figures on public servers.
    - Also tested: 40 random programs that change, grow, empty and shrink large tables while they are
      marked in parts, the same on the VM with assertions, and the `collectgarbage` calls against the
      stock rule.
+   - **Long frames (16 Dec 2026).** Until then a frame over 16 ms had no limit at all. In game
+     (06:21:07) a 136 ms Lua call had 33 ms of sweeping in it, and other long frames had 5 to 8 ms.
+     The time is in `CallFinish` because the collector runs inside whatever Lua call allocates; the
+     other 103 ms were the script's own. Freeing also counts by size now: a step that freed large
+     tables looked at the clock too late.
+     Measured offline at a high thread priority (350000 tables, 60000 userdata, 8 tables of 100000
+     slots, a long call every 97th frame), old pacing and new: collector in the worst long frame 57
+     to 84 ms of about 200, now 13 ms of 173; worst step 2.8 to 3.0 ms, now 0.5; peak heap 240 and
+     252 MB. The work moves to the frames after the long one, at 1 to 2 ms each (438 of 6000 frames
+     over 1 ms, before 127). A call that allocates more than a phase's whole plan still gets a large
+     part of the work, or the heap would grow without bound (59 ms, before 170).
+     Not ruled out: a step that the system interrupted also counts as long, by 15 to 30 ms at a time
+     on a busy machine (seen in the offline runs), and the log cannot tell the two apart.
    - Switch: `gc_pacing` (on). The log says how many steps were put off every 30 s.
 
 3. **Collector steps off the game thread.**

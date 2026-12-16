@@ -316,11 +316,36 @@ static const Pattern g_patterns[] = {
       " if i % 2 == 0 then live[#live + 1] = t end s = s + t.x end return s + #live end" },
 };
 
+// A state shaped like a client's on a large server: several hundred thousand tables, strings and
+// userdata, and large tables. Most frames allocate little; every 97th is one long Lua call that
+// computes and allocates (in game a 136 ms hook had 33 ms of sweeping in it), and every 400th drops
+// large tables and strings at once. The second one's long calls allocate more than the collector
+// plans for a whole phase, so the bound on the heap decides there.
+#define GCSTAB_SERVER(calls, inner) \
+    "local live, ring, ud, big, drop, proto = {}, {}, {}, {}, {}, newproxy(true)\n" \
+    "for i = 1, 350000 do live[i] = {i, n = 'ent' .. (i % 120000)} end\n" \
+    "for i = 1, 60000 do ud[i] = newproxy(proto) end\n" \
+    "for b = 1, 8 do local t = {} for i = 1, 100000 do t[i] = i end big[b] = t end\n" \
+    "local s = 0\n" \
+    "local function work(n, f, m) for i = 1, n do local t = {i, f, x = {i}} ring[i % 512 + 1] = t\n" \
+    "  for k = 1, m do s = (s * 31 + k) % 1000003 end\n" \
+    "  s = s + #('k' .. (i * 7 + f) % 50000) + t.x[1] if i % 8 == 0 then ring[600 + i % 64] = newproxy(proto) end end end\n" \
+    "function frame(f) if f % 97 == 0 then work(" calls ", f, " inner ") else work(250, f, 0) end\n" \
+    "  if f % 400 == 1 then for i = 1, 300 do local t = {} for k = 1, 9000 do t[k] = k end drop[i] = t end\n" \
+    "    for i = 301, 308 do drop[i] = string.rep('x', 1000000 + f + i) end\n" \
+    "  elseif f % 400 == 41 then for i = 1, 308 do drop[i] = nil end end\n" \
+    "  local j = f * 37 % 350000 + 1 live[j] = {f, n = 'r' .. f} return s end"
+static const Pattern g_servers[] = {
+    { "large server, long calls", 6000, GCSTAB_SERVER("60000", "300") },
+    { "large server, calls over the plan", 6000, GCSTAB_SERVER("250000", "0") },
+};
+
 struct Paced
 {
     double total, worstStep, worstFrame, atomic, wall, steps99;
     uint64_t peak, end; uint32_t cycles, held, over1, over05;
     double result, work;
+    double longest, longGc, shortGc;   // the longest frame; worst collector time in a frame over and under 16 ms
 };
 static struct { uint64_t step, atomic, stepAtomic, worstStep, frame, peak; } g_pc;
 static void PaceTimer(lua_State* L, int phase, uint64_t t)
@@ -352,9 +377,14 @@ static Paced PaceRun(const Pattern& p, bool on)
     {
         gmod_gcframe();
         g_pc.frame = 0;
+        const uint64_t tf = __rdtsc();
         lua_getglobal(L, "frame"); lua_pushinteger(L, f);
         if (lua_pcall(L, 1, 1, 0)) { printf("  %s\n", lua_tostring(L, -1)); break; }
         r.result = lua_tonumber(L, -1); lua_settop(L, 0);
+        const double len = Ms(__rdtsc() - tf);
+        r.longest = (std::max)(r.longest, len);
+        double& gc = len > 16 ? r.longGc : r.shortGc;
+        gc = (std::max)(gc, Ms(g_pc.frame));
         gmod_gcstate(L, &s, 0);
         g_pc.peak = (std::max)(g_pc.peak, s.total);
         frames.push_back(g_pc.frame);
@@ -520,6 +550,33 @@ static int PaceTest()
         // the work is counted, not timed: the machine's other load does not move it
         expect(a.result == b.result && b.work < a.work * 1.05 && b.peak < a.peak * 5 / 4, line);
     }
+    // At a high priority, so that a step interrupted by the machine's other load (15 to 30 ms at a
+    // time) does not count as one that took long.
+    const int priority = GetThreadPriority(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    for (const Pattern& p : g_servers)
+    {
+        Paced best[2]{};
+        for (int rep = 0; rep < 3; rep++)
+            for (int on = 0; on < 2; on++)
+            {
+                Paced r = PaceRun(p, on != 0);
+                Paced& b = best[on];
+                if (!rep) { b = r; continue; }
+                b.total = (std::min)(b.total, r.total); b.worstStep = (std::min)(b.worstStep, r.worstStep);
+                if (r.longGc < b.longGc) { b.longGc = r.longGc; b.longest = r.longest; }
+                b.shortGc = (std::min)(b.shortGc, r.shortGc); b.peak = (std::max)(b.peak, r.peak);
+            }
+        for (int on = 0; on < 2; on++)
+            printf("  %-32s %s total %7.1f ms, worst in a long frame %6.2f of %5.1f ms, in a short one %5.2f ms, step worst %5.2f ms, atomic %5.2f ms, peak %6.1f MB, %u cycles, %u held\n",
+                   on ? "" : p.name, on ? "paced" : "stock", best[on].total, best[on].longGc, best[on].longest, best[on].shortGc, best[on].worstStep, best[on].atomic, best[on].peak / 1048576.0, best[on].cycles, best[on].held);
+        const Paced &a = best[0], &b = best[1];
+        char line[240];
+        snprintf(line, sizeof line, "%s: same result, %.0f%% of a long frame, worst step %.2f ms, work %+.1f%%, peak heap %+.1f%%", p.name, 100 * b.longGc / b.longest, b.worstStep, 100 * (b.work / a.work - 1), 100 * (double(b.peak) / double(a.peak) - 1));
+        const bool frames = &p != &g_servers[0] || b.longGc < b.longest * 0.15;   // over the plan, the heap's bound decides
+        expect(a.result == b.result && frames && b.worstStep < 1.5 && b.work < a.work * 1.05 && b.peak < a.peak * 7 / 5, line);
+    }
+    SetThreadPriority(GetCurrentThread(), priority);
     printf("collector pacing: %s\n", bad ? "FAIL" : "PASS");
     return bad;
 }

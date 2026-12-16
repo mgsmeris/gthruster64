@@ -297,7 +297,11 @@ LUA_API void gmod_set_gcpace(int on, double ticksperms)
 
 LUA_API void gmod_gcframe(void)
 {
-  pace.average += ((double)pace.used - pace.average) * 0.05;
+  /* What one long frame took is not the usual need: it counts as a little more
+  ** than the average at most, which still doubles in 15 frames of real need. */
+  double used = (double)pace.used, most = 2*pace.average + 0.3*pace.perms;
+  if (used > most) used = most;
+  pace.average += (used - pace.average) * 0.05;
   pace.used = 0;
   pace.start = gmod_ticks();
 }
@@ -305,16 +309,17 @@ LUA_API void gmod_gcframe(void)
 /* Is this frame's budget used up (lj_gmod.h)? */
 static int pace_overbudget(global_State *g)
 {
-  double budget = 0.3;
+  double budget = 0.3, share = 1.0/16, frame;
   if (pace.perms == 0 || g->gmod_gcused >= 2*g->gmod_gcplan) return 0;
-  if (g->gmod_gcused > g->gmod_gcplan + g->gmod_gcplan/2) budget = 2;
+  if (g->gmod_gcused > g->gmod_gcplan + g->gmod_gcplan/2) { budget = 2; share = 1.0/4; }
   else if (g->gmod_gcused > g->gmod_gcplan ||
-	   g->gmod_gcowed > (int64_t)(g->gmod_gcplan*g->gmod_gcrate/512)) budget = 1;
+	   g->gmod_gcowed > (int64_t)(g->gmod_gcplan*g->gmod_gcrate/512)) { budget = 1; share = 1.0/8; }
   budget *= pace.perms;
   if (2*pace.average > budget) budget = 2*pace.average;
-  /* A long frame, or no frames at all (loading): nothing to protect any more. */
-  if ((double)(pace.step - pace.start) > 16*pace.perms)
-    budget += (double)(pace.step - pace.start) - 16*pace.perms;
+  /* A long frame, or no frames at all (loading): a share of the time, so that
+  ** the work goes on but does not make the frame much longer still. */
+  frame = (double)(pace.step - pace.start);
+  if (frame > 16*pace.perms) budget += (frame - 16*pace.perms)*share;
   return (double)pace.used >= budget;
 }
 
