@@ -142,6 +142,7 @@ The defaults are the recommended settings, and most people never need to change 
 | Faster material lookup | `material_cache` | On | Not yet |
 | Faster ents.GetAll | `ents_getall` | On | Not yet |
 | Faster trace results | `trace_results` | On | Not yet |
+| Lighter stutter report | `fast_profiler` | On | Not yet |
 | Responsive loading | `loading_responsive` | On | Not yet |
 | Faster repeat loading | `loading_readahead` | On | Not yet |
 | Faster map files | `pack_cache` | On | Not yet |
@@ -355,7 +356,7 @@ The module uses the least invasive technique that does the job:
 | Vtable slot swap | One pointer | `lookup_cache`, `large_block_allocator`, `loading_responsive` |
 | Import slot swap | One pointer in the import table | `loading_readahead`, `gc_worker` |
 | Call-site redirect | The target of one `call` | `texture_lowres`, `model_staging`, `pack_cache`, `image_resize` |
-| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `ik_lock_check` |
+| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `ik_lock_check`, `fast_profiler` |
 | Export redirect | Jumps at export entries, or an export table entry | `lua_vm`, `shaderapi_d3d12` |
 | Instruction rewrite | A few bytes inside a function | `render_thread`, `threaded_bones` |
 
@@ -571,7 +572,7 @@ An earlier approach implemented the Direct3D 9 API on top of Direct3D 12 ([d3d9o
 | Telemetry ([telemetry.h](gthruster64/native/telemetry.h)) | A lock-free, single-writer ring of frames and events, read by the overlay and benchmarks |
 | Sampling profiler ([profiler.h](gthruster64/native/profiler.h)) | Stacks of the game and render threads at about 1 kHz while an F10 benchmark runs |
 | Hitch report | Frames of at least 10 ms and 2.5 times the usual length, with the engine stages that caused them |
-| VProf summary | Source's own profiler, read through `tier0` and logged every 30 seconds |
+| VProf summary | Source's own profiler scopes, logged every 30 seconds. With `fast_profiler`, [vprofrec.h](gthruster64/native/vprofrec.h) records them instead of `tier0` |
 | Load profile ([loadprof.h](gthruster64/native/loadprof.h)) | What ran during the five longest steps of a load |
 | ETW capture | System-wide trace with context switches; needs administrator rights |
 

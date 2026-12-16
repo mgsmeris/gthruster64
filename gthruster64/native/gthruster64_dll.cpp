@@ -47,6 +47,7 @@
 #include "profiler.h"
 #include "loadprof.h"
 #include "jitstat.h"
+#include "vprofrec.h"
 #include "d3d9layer.h"
 #include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
@@ -990,6 +991,9 @@ using VpDbl = double (*)(void*);
 using VpInt = int (*)(void*);
 static struct { void* prof; VpVoid start, stop; VpBool enabled; VpPtr root, child, sibling; VpStr name; VpDbl total, prev; VpInt calls, prevCalls, frames; } g_vp;
 static bool g_vpStarted;
+static bool g_vpRec;           // the scopes are recorded by vprofrec.h, and g_vp reads its tree
+static void* g_vpEndframe;     // the Mat_ThreadedEndframe node, once found
+static bool OptionOn(const char* key);
 struct VpLast { double ms; long long calls; };
 static std::unordered_map<void*, VpLast> g_vpLast;
 static int g_vpFrames;
@@ -1023,11 +1027,30 @@ static bool VprofResolve()
     return true;
 }
 
+// Option fast_profiler=1 (vprofrec.h): our own recording behind tier0's profiler entry points.
+// Game thread, with the profiler off: nothing is inside those functions.
+static void InstallVprofRec()
+{
+    if (!OptionOn("fast_profiler")) return;
+    static unsigned char* mem;
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    if (!mem) mem = AllocNear(reinterpret_cast<unsigned char*>(t0), vprofrec::StubSize);
+    if (g_tscMs == 0) g_tscMs = CalibrateTsc();
+    const char* why = mem ? vprofrec::Install(t0, mem, g_tscMs) : "no memory near the module";
+    if (why) { Log("vprof: recorded by the engine (%s)", why); return; }
+    g_vpRec = true;
+    g_vp.root = vprofrec::Root; g_vp.child = vprofrec::Child; g_vp.sibling = vprofrec::Sibling;
+    g_vp.name = vprofrec::Name; g_vp.frames = vprofrec::Frames;
+    g_vp.total = vprofrec::TotalMs; g_vp.calls = vprofrec::TotalCalls;
+    g_vp.prev = vprofrec::PrevMs; g_vp.prevCalls = vprofrec::PrevCalls;
+}
+
 static void VprofStop()
 {
     if (!g_vpStarted) return;
     g_vp.stop(g_vp.prof);
     g_vpStarted = false;
+    if (g_vpRec) { vprofrec::g_w.own = 0; vprofrec::Uninstall(); g_vpRec = false; g_vpEndframe = nullptr; g_vp = {}; }   // resolved again at the next start
     Log("vprof: off");
 }
 
@@ -1067,7 +1090,7 @@ static void VprofStart()
     static bool reading = false;   // on already (started by someone else): only read it
     if (g_vpStarted || reading || !VprofResolve()) return;
     if (g_vp.enabled(g_vp.prof)) { reading = true; Log("vprof: already on (someone else started it), reading only"); }
-    else { g_vp.start(g_vp.prof); g_vpStarted = true; }
+    else { InstallVprofRec(); vprofrec::g_w.own = 1; g_vp.start(g_vp.prof); g_vpStarted = true; }
     g_vpFrames = g_vp.frames(g_vp.prof);
     // Baseline of every node: the profile keeps totals from before (an earlier instance's
     // session, or time spent while someone else had it on), which the first report would
@@ -1075,8 +1098,9 @@ static void VprofStart()
     g_vpLast.clear();
     g_vpLast[g_vp.root(g_vp.prof)].ms = g_vp.total(g_vp.root(g_vp.prof));
     VprofReportGuarded(1e300, 1);
-    Log("vprof: on (target thread %llu, game thread %lu)",
-        *reinterpret_cast<unsigned long long*>(static_cast<char*>(g_vp.prof) + 0x2200), GetCurrentThreadId());
+    Log("vprof: on (target thread %llu, game thread %lu, %s)",
+        *reinterpret_cast<unsigned long long*>(static_cast<char*>(g_vp.prof) + 0x2200), GetCurrentThreadId(),
+        g_vpRec ? "own recording" : "the engine's recording");
 }
 
 static void VprofReport()
@@ -1271,7 +1295,6 @@ static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
 extern "C" void GtTelemetrySetRenderStats(RenderStatsFn f) { g_renderStats = f; }
-static void* g_vpEndframe;     // the engine profiler's Mat_ThreadedEndframe node, once found
 static void* FindVpNode(void* node, const char* name, int depth)
 {
     if (!node || depth > 14) return nullptr;
@@ -1299,7 +1322,11 @@ static void TelemetryFrame(double gameMs)
     r.gameMs = float(gameMs);
     r.gcMs = float(g_frameGcMs);
     static int searches = 0;
-    if (!g_vpEndframe && searches < 600 && (++searches % 60) == 1) g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
+    if (!g_vpEndframe && searches < 600 && (++searches % 60) == 1)
+    {
+        g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
+        if (g_vpEndframe && g_vpRec) vprofrec::Watch(g_vpEndframe);
+    }
     if (g_vpEndframe) r.renderWaitMs = float(g_vp.prev(g_vpEndframe));
     if (RenderStatsFn rs = g_renderStats.load()) rs(r);
     if (g_sa12On)
@@ -1375,14 +1402,22 @@ static void HitchCheck()
         }
     }
     // What the whole process read from files during the frame: tells bulk reading (many
-    // megabytes) from per-call overhead (many small reads).
+    // megabytes) from per-call overhead (many small reads). Asking Windows for the counters
+    // takes 0.035 ms, so it is done after a slow frame and otherwise every 16th one; the line
+    // says how many quick frames before the slow one are in it.
     static IO_COUNTERS ioAtFrame;
-    IO_COUNTERS io = {};
-    GetProcessIoCounters(GetCurrentProcess(), &io);
-    if (hitch && g_hitchLogged <= 25 && io.ReadOperationCount != ioAtFrame.ReadOperationCount)
-        Log("hitch   [process] file reads: %.1f MB in %llu operations", (io.ReadTransferCount - ioAtFrame.ReadTransferCount) / 1048576.0,
-            static_cast<unsigned long long>(io.ReadOperationCount - ioAtFrame.ReadOperationCount));
-    ioAtFrame = io;
+    static int ioFrames;
+    if (hitch || ++ioFrames >= 16)
+    {
+        IO_COUNTERS io = {};
+        GetProcessIoCounters(GetCurrentProcess(), &io);
+        if (hitch && g_hitchLogged <= 25 && io.ReadOperationCount != ioAtFrame.ReadOperationCount)
+            Log("hitch   [process] file reads: %.1f MB in %llu operations (with the %d frames before)",
+                (io.ReadTransferCount - ioAtFrame.ReadTransferCount) / 1048576.0,
+                static_cast<unsigned long long>(io.ReadOperationCount - ioAtFrame.ReadOperationCount), ioFrames);
+        ioAtFrame = io;
+        ioFrames = 0;
+    }
     OpenLogFrame(hitch && g_hitchLogged <= 25);
     for (int i = 0; i < g_nSites; i++) g_siteTicksAtFrame[i] = g_sites[i].ticks.load();
 }

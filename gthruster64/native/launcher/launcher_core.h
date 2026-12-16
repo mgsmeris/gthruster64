@@ -625,6 +625,7 @@ inline const std::vector<Feature>& Features()
         { "material_cache", L"Faster material lookup", L"known material names skip the string work", Group::Recommended, true },
         { "ents_getall", L"Faster ents.GetAll", L"entity table built directly", Group::Recommended, true },
         { "trace_results", L"Faster trace results", L"util.Trace* result tables filled directly", Group::Recommended, true },
+        { "fast_profiler", L"Lighter stutter report", L"the engine's profiler records at less cost", Group::Recommended, true },
         { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
         { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
         { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },

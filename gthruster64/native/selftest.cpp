@@ -486,6 +486,267 @@ static bool TestQms()
     return bad == 0;
 }
 
+#include <algorithm>
+#include "vprofrec.h"
+// The profiler recording against the real tier0 in this process. A synthetic game frame (about
+// 3000 nodes, 1700 scopes a frame, names spread over memory, caches emptied between frames) runs
+// on tier0's own code and on ours: with both recording at once the two trees must be the same,
+// and the cost per frame of each is printed.
+namespace fakevprof
+{
+struct Api
+{
+    char* prof;
+    vprofrec::EnterFn enter; vprofrec::ProfFn exit, mark, start, stop;
+    void* (*root)(void*); void* (*child)(void*); void* (*sibling)(void*); const char* (*name)(void*);
+    double (*total)(void*); double (*prev)(void*); double (*prevLess)(void*); int (*calls)(void*); int (*prevCalls)(void*);
+    void (*clearPrev)(void*); void (*setThread)(void*, uint64_t);
+};
+static Api g;
+static bool Load(HMODULE t)
+{
+    auto get = [&](auto& f, const char* n) { f = reinterpret_cast<std::decay_t<decltype(f)>>(GetProcAddress(t, n)); return f != nullptr; };
+    return get(g.prof, "g_VProfCurrentProfile") & get(g.enter, "?EnterScope@CVProfile@@QEAAXPEBDH0_NH@Z") & get(g.exit, "?ExitScope@CVProfile@@QEAAXXZ")
+        & get(g.mark, "?MarkFrame@CVProfile@@QEAAXXZ") & get(g.start, "?Start@CVProfile@@QEAAXXZ") & get(g.stop, "?Stop@CVProfile@@QEAAXXZ")
+        & get(g.root, "?GetRoot@CVProfile@@QEAAPEAVCVProfNode@@XZ") & get(g.child, "?GetChild@CVProfNode@@QEAAPEAV1@XZ")
+        & get(g.sibling, "?GetSibling@CVProfNode@@QEAAPEAV1@XZ") & get(g.name, "?GetName@CVProfNode@@QEAAPEBDXZ")
+        & get(g.total, "?GetTotalTime@CVProfNode@@QEAANXZ") & get(g.prev, "?GetPrevTime@CVProfNode@@QEAANXZ")
+        & get(g.prevLess, "?GetPrevTimeLessChildren@CVProfNode@@QEAANXZ") & get(g.calls, "?GetTotalCalls@CVProfNode@@QEAAHXZ")
+        & get(g.prevCalls, "?GetPrevCalls@CVProfNode@@QEAAHXZ") & get(g.clearPrev, "?ClearPrevTime@CVProfNode@@QEAAXXZ")
+        & get(g.setThread, "?SetTargetThreadId@CVProfile@@QEAAX_K@Z");
+}
+// engine.dll 232A00: the budget panel's walk, run every frame while the profiler is on
+static double Budget(void* n)
+{
+    double t = g.prevLess(n);
+    if (void* s = g.sibling(n)) t += Budget(s);
+    if (void* c = g.child(n)) t += Budget(c);
+    g.clearPrev(n);
+    return t;
+}
+static char g_names[96 * 64];
+static const char* N(int i) { return g_names + size_t(i % 96) * 64; }
+static void Scope(int name) { g.enter(g.prof, N(name), 1, "Other", false, 4); }
+static void End() { g.exit(g.prof); }
+static int g_scopes;
+// 40 systems; each has 12 children of which a few run per frame, with leaves below; all of
+// them have been seen after a while, only part of them runs in any one frame.
+static void Frame(int f)
+{
+    g_scopes = 0;
+    Scope(0); g_scopes++;
+    for (int s = 1; s <= 40; s++)
+    {
+        Scope(s); g_scopes++;
+        for (int k = 0; k < 3; k++)
+        {
+            Scope(41 + (f * 5 + s + k * 5) % 12); g_scopes++;
+            for (int l = 0; l < 12; l++)
+            {
+                const int leaf = 60 + (f + l / 4) % 5;
+                Scope(leaf); g_scopes++;
+                if (l == 5) { Scope(leaf); Scope(leaf); End(); End(); g_scopes += 2; }   // direct recursion
+                End();
+            }
+            End();
+        }
+        End();
+    }
+    End();
+}
+static int Count(void* n) { int c = 0; for (void* k = g.child(n); k; k = g.sibling(k)) c += 1 + Count(k); return c; }
+// Every node of tier0's tree against ours: same children, same calls, time within 2 us a call.
+static int g_diff, g_seen;
+static bool AtRoot() { g.mark(g.prof); vprofrec::Sync(); return vprofrec::g_cur == vprofrec::g_nodes && vprofrec::g_w.depth == 0; }
+static void Same(void* a, void* b, double rate)
+{
+    for (void* k = g.child(a); k; k = g.sibling(k))
+    {
+        void* m = vprofrec::Child(b);
+        while (m && vprofrec::Name(m) != g.name(k)) m = vprofrec::Sibling(m);
+        g_seen++;
+        if (!m) { g_diff++; continue; }
+        if (vprofrec::TotalCalls(m) != g.calls(k) || vprofrec::PrevCalls(m) != g.prevCalls(k)) g_diff++;
+        if (abs(vprofrec::PrevMs(m) - g.prev(k) * rate) > 0.002 * (g.prevCalls(k) + 50)) g_diff++;
+        Same(k, m, rate);
+    }
+}
+}
+
+static bool TestVprofRec()
+{
+    using namespace fakevprof;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: profiler recording: %s\n", what); bad++; } };
+    HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    if (!t0 || !Load(t0)) { printf("profiler recording: FAILED (no tier0)\n"); return false; }
+    vprofrec::Sites at;
+    const char* why = vprofrec::Find(t0, at);
+    expect(!why, why ? why : "");
+    if (why) return false;
+    for (int i = 0; i < 96; i++) sprintf_s(g_names + i * 64, 64, "scope %d", i);
+    unsigned char before[3][16];
+    unsigned char* fn[3] = { at.enter, at.exit, at.mark };
+    for (int i = 0; i < 3; i++) memcpy(before[i], fn[i], 16);
+    unsigned char* mem = nullptr;
+    for (uintptr_t a = (reinterpret_cast<uintptr_t>(t0) & ~uintptr_t(0xFFFF)) - 0x10000; !mem && a > reinterpret_cast<uintptr_t>(t0) - 0x70000000ull; a -= 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(a), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    LARGE_INTEGER fq, q0, q1; QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&q0); uint64_t c0 = __rdtsc(); Sleep(100); QueryPerformanceCounter(&q1);
+    const double perMs = double(__rdtsc() - c0) / (double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(fq.QuadPart));
+
+    std::vector<char> big(24 << 20);
+    bool cold = true;
+    auto evict = [&] { if (cold) for (size_t i = 0; i < big.size(); i += 64) big[i]++; };
+    // per frame: the scopes, the end of the frame, the engine's walk over tier0's tree
+    struct Cost { double scopes, mark, walk; double All() const { return scopes + mark + walk; } };
+    auto run = [&](int frames)
+    {
+        std::vector<double> t[3];
+        for (int f = 0; f < frames; f++)
+        {
+            evict();
+            uint64_t a = __rdtsc(); Frame(f);
+            uint64_t b = __rdtsc(); g.mark(g.prof);
+            evict();
+            uint64_t c = __rdtsc(); if (void* n = g.child(g.root(g.prof))) Budget(n);
+            uint64_t d = __rdtsc();
+            evict();
+            t[0].push_back((b - a) / perMs); t[1].push_back((c - b) / perMs); t[2].push_back((d - c) / perMs);
+        }
+        // the eviction between mark and walk is not part of either
+        for (auto& v : t) std::sort(v.begin(), v.end());
+        return Cost{ t[0][frames / 2], 0, t[2][frames / 2] };
+    };
+    auto runMark = [&](int frames)
+    {
+        std::vector<double> t;
+        for (int f = 0; f < frames; f++)
+        {
+            Frame(f); evict();
+            uint64_t a = __rdtsc(); g.mark(g.prof);
+            t.push_back((__rdtsc() - a) / perMs);
+        }
+        std::sort(t.begin(), t.end());
+        return t[frames / 2];
+    };
+
+    g.setThread(g.prof, GetCurrentThreadId());
+    expect(g.child(g.root(g.prof)) == nullptr, "tier0's tree is empty at first");
+    why = mem ? vprofrec::Install(t0, mem, perMs) : "no memory";
+    expect(!why, why ? why : "");
+    if (why) return false;
+    expect(vprofrec::Find(t0, at) != nullptr, "an installed recorder is not installed again");
+    vprofrec::g_w.own = 1;
+    g.start(g.prof);
+    for (int f = 0; f < 60; f++) { Frame(f); g.mark(g.prof); }
+    const int scopes = g_scopes;
+    vprofrec::Sync();
+    Cost ours = run(200);
+    ours.mark = runMark(200);
+    cold = false;
+    Cost oursWarm = run(400);
+    oursWarm.mark = runMark(400);
+    cold = true;
+    expect(g.child(g.root(g.prof)) == nullptr, "tier0's tree stays empty");
+    expect(vprofrec::Frames(nullptr) == 1260, "frames are counted");
+    expect(AtRoot(), "scopes balance");
+    const int oursNodes = int(vprofrec::g_count) - 1;
+
+    // a scope that spans the end of a frame, and one other thread's scopes
+    {
+        Scope(80); g.mark(g.prof); End();
+        void* n = vprofrec::Child(vprofrec::g_nodes);
+        while (n && vprofrec::Name(n) != N(80)) n = vprofrec::Sibling(n);
+        expect(n && vprofrec::PrevCalls(n) == 1 && vprofrec::PrevMs(n) == 0, "a scope spanning two frames");
+        std::thread([] { Scope(81); End(); End(); }).join();
+        expect(AtRoot() && vprofrec::g_count == uint32_t(oursNodes + 2), "other threads are ignored");
+        End();
+        expect(AtRoot(), "an end without a beginning is ignored");
+    }
+
+    // Somebody else switches it on too, inside a scope: from the next outermost scope on both
+    // trees record. Both start empty, so they must agree node by node.
+    vprofrec::Uninstall();
+    expect(!memcmp(before[0], fn[0], 16) && !memcmp(before[1], fn[1], 16) && !memcmp(before[2], fn[2], 16), "uninstalling gives back the original code");
+    expect(!vprofrec::Install(t0, mem, perMs), "installs again");
+    Scope(82);
+    g.start(g.prof);
+    Scope(83); End();
+    End();
+    expect(g.child(g.root(g.prof)) == nullptr, "a scope that began earlier is not passed on");
+    vprofrec::Uninstall();
+    vprofrec::Install(t0, mem, perMs);
+    for (int f = 0; f < 60; f++)
+    {
+        Frame(f);
+        if (f == 30) { Scope(84); g.mark(g.prof); End(); }
+        if (f == 59)   // a slow frame
+        {
+            QueryPerformanceCounter(&q0);
+            Scope(88); Sleep(20); End();
+            QueryPerformanceCounter(&q1);
+        }
+        g.mark(g.prof);
+    }
+    {
+        void* n = vprofrec::Child(vprofrec::g_nodes);
+        while (n && vprofrec::Name(n) != N(88)) n = vprofrec::Sibling(n);
+        const double slept = double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(fq.QuadPart);
+        expect(n && abs(vprofrec::PrevMs(n) / slept - 1) < 0.02 && vprofrec::PrevMs(vprofrec::g_nodes) >= vprofrec::PrevMs(n), "a slow scope is reported with its real time");
+    }
+    // tier0 converts with the clock rate it measured at its start, which is off when the machine
+    // was busy then: compared relative to the root's time.
+    const double rate = vprofrec::PrevMs(vprofrec::g_nodes) / g.prev(g.root(g.prof));
+    Same(g.root(g.prof), vprofrec::g_nodes, rate);
+    expect(g_seen > 1000 && g_seen == int(vprofrec::g_count) - 1 && g_diff == 0, "same tree, calls and times as tier0's own");
+    printf("  %d nodes compared, %d differ (clock rate against tier0's %.3f)\n", g_seen, g_diff, rate);
+
+    // The watched scope: its time of the last frame without reading the tree, wherever it ran
+    {
+        double sum = 0;
+        auto all = [&](auto& self, void* n) -> void { if (vprofrec::Name(n) == N(60)) sum += vprofrec::PrevMs(n); for (void* k = vprofrec::Child(n); k; k = vprofrec::Sibling(k)) self(self, k); };
+        uint32_t at60 = 1;
+        while (vprofrec::g_nodes[at60].name != N(60)) at60++;
+        vprofrec::Watch(&vprofrec::g_nodes[at60]);
+        Frame(5); g.mark(g.prof);
+        const double watched = vprofrec::PrevMs(&vprofrec::g_nodes[at60]);
+        vprofrec::g_watchNode = nullptr;
+        all(all, vprofrec::g_nodes);
+        expect(watched > 0 && abs(watched - sum) < 1e-9, "the watched scope's time is the sum over the tree");
+    }
+
+    // Removed while a scope that tier0 knows is open, then tier0's own recording alone.
+    Scope(85);
+    vprofrec::Uninstall();
+    End();
+    expect(*reinterpret_cast<char**>(g.prof + vprofrec::OffCurNode) == g.prof + vprofrec::OffRoot, "tier0 is back at its root");
+    // ... and installed while one is open
+    Scope(86);
+    vprofrec::Install(t0, mem, perMs);
+    Scope(87); End(); End();
+    expect(*reinterpret_cast<char**>(g.prof + vprofrec::OffCurNode) == g.prof + vprofrec::OffRoot && AtRoot(), "a scope open at the install ends in tier0's tree");
+    vprofrec::Uninstall();
+    const int stockNodes = Count(g.root(g.prof));
+    Cost stock = run(200);
+    stock.mark = runMark(200);
+    cold = false;
+    Cost stockWarm = run(400);
+    stockWarm.mark = runMark(400);
+    cold = true;
+    vprofrec::g_w.own = 0;
+    g.stop(g.prof); g.stop(g.prof);
+    expect(*reinterpret_cast<int*>(g.prof + vprofrec::OffEnabled) == 0, "the profiler is off again");
+    printf("  per frame: %d scopes, %d nodes (ours %d)\n", scopes, stockNodes, oursNodes);
+    auto show = [](const char* what, const Cost& c)
+    { printf("    %-32s %.3f ms (scopes %.3f, end of frame %.3f, engine's walk %.3f)\n", what, c.All(), c.scopes, c.mark, c.walk); };
+    show("tier0, caches emptied", stock); show("ours,  caches emptied", ours);
+    show("tier0, caches warm", stockWarm); show("ours,  caches warm", oursWarm);
+    expect(ours.All() < stock.All() * 0.5, "less than half of tier0's cost");
+    printf("profiler recording: %s\n", bad ? "FAILED" : "same tree as tier0's, removable");
+    return bad == 0;
+}
+
 #include "jobpool.h"
 // The job pool grower against the real vstdlib in this process: the known build is
 // recognised, Start called again appends workers to a running pool, and a busy pool is left alone.
@@ -2954,7 +3215,10 @@ int wmain(int argc, wchar_t** argv)
     HMODULE lua = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
     if (!lua) { printf("lua_shared load failed %lu\n", GetLastError()); return 2; }
     if (!GetAll(lua)) return 2;
+    if (argc == 3 && !wcscmp(argv[2], L"--vprof")) return TestVprofRec() ? 0 : 1;
     if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
+
+    bool vprofOk = TestVprofRec();   // before the module is loaded: it switches the profiler on
 
     std::string before = Run();
     printf("unpatched: %s\n", before.c_str());
@@ -3048,7 +3312,7 @@ int wmain(int argc, wchar_t** argv)
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
-    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && loadOk && matOk && bindOk && jitOk && newVmOk;
+    bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && loadOk && matOk && bindOk && jitOk && newVmOk && vprofOk;
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }
