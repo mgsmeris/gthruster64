@@ -133,8 +133,13 @@ struct Constants
         if (first < 0 || !v) return;
         if (first + n > 16) n = 16 - first;
         if (n <= 0) return;
-        if (!memcmp(dst[first], v, size_t(n) * 16)) return;
-        memcpy(dst[first], v, size_t(n) * 16);
+        // they are loop counts, steps and starts; a count is 0 to 255 in Direct3D 9, and an
+        // unlimited one would stop the graphics card
+        int lim[16][4];
+        memcpy(lim, v, size_t(n) * 16);
+        for (int i = 0; i < n; i++) lim[i][0] = lim[i][0] < 0 ? 0 : lim[i][0] > 255 ? 255 : lim[i][0];
+        if (!memcmp(dst[first], lim, size_t(n) * 16)) return;
+        memcpy(dst[first], lim, size_t(n) * 16);
         dirty = true;
     }
     static void SetBools(uint32_t& bits, int first, const int* v, int n, bool& dirty)

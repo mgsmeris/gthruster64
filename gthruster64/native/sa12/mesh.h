@@ -21,6 +21,9 @@
 
 namespace sa12
 {
+// The device is gone or out of memory: logs why, tells the player and ends the game (shaderapi12.cpp).
+[[noreturn]] void DeviceLost(const char* where, HRESULT hr);
+
 // ---------------------------------------------------------------- upload streams
 
 struct Alloc { uint8_t* cpu = nullptr; D3D12_GPU_VIRTUAL_ADDRESS va = 0; uint64_t offset = 0; ID3D12Resource* block = nullptr; };
@@ -81,9 +84,10 @@ private:
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = b.size; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&b.res));
+        HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&b.res));
         D3D12_RANGE none{ 0, 0 };
-        b.res->Map(0, &none, reinterpret_cast<void**>(&b.cpu));
+        if (SUCCEEDED(hr)) hr = b.res->Map(0, &none, reinterpret_cast<void**>(&b.cpu));
+        if (FAILED(hr)) DeviceLost("upload memory", hr);
         s.blocks.insert(s.blocks.begin() + ptrdiff_t(s.used), std::move(b));
     }
 };
@@ -98,6 +102,7 @@ public:
     void Add(ComPtr<ID3D12Resource> r, uint64_t fence) { if (r) list.push_back({ std::move(r), fence }); }
     void Collect(uint64_t completed) { while (!list.empty() && list.front().fence <= completed) list.pop_front(); }
     void Clear() { list.clear(); }
+    uint64_t Newest() const { return list.empty() ? 0 : list.back().fence; }   // the tests' view
 private:
     struct Item { ComPtr<ID3D12Resource> r; uint64_t fence; };
     std::deque<Item> list;
@@ -423,6 +428,7 @@ public:
         if (!vertexCount || !stride) return false;
         if (dynamic)
         {
+            FreshBatch();
             if (!batchV) batchV = UploadTemp(vtx.data(), uint64_t(vertexCount) * stride, 16).va;
             v = { batchV, UINT(vertexCount * stride), UINT(stride) };
             return true;
@@ -436,6 +442,7 @@ public:
         if (!indexCount) return false;
         if (dynamic)
         {
+            FreshBatch();
             if (!batchI) batchI = UploadTemp(idx.data(), uint64_t(indexCount) * 2, 16).va;
             i = { batchI, UINT(indexCount * 2), DXGI_FORMAT_R16_UINT };
             return true;
@@ -466,9 +473,12 @@ public:
 
     static ID3D12Device* s_dev;
     static Retire* s_retire;
-    static uint64_t s_frameFence;                   // the fence value the open frame signals
+    static const Frame* s_frame;                    // its Pending(): what the work being recorded signals (a submit within the frame moves it on)
+    static const uint64_t* s_uploadEpoch;           // changes when upload memory starts over: a batch made before is gone
 
 private:
+    uint64_t batchEpoch = 0;
+    void FreshBatch() { if (batchEpoch != *s_uploadEpoch) { batchEpoch = *s_uploadEpoch; batchV = batchI = 0; } }
     void NewBatch()
     {
         vertexCount = 0; indexCount = 0; batchV = batchI = 0; drawn = false;
@@ -496,13 +506,14 @@ private:
     static bool Grow(GpuBuffer& b, uint64_t need, const void*)
     {
         if (b.res && b.size >= need) return false;
-        if (b.res) s_retire->Add(std::move(b.res), s_frameFence);
+        if (b.res) s_retire->Add(std::move(b.res), s_frame->Pending());
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = need; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         b.res.Reset();
-        s_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b.res));
+        HRESULT hr = s_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b.res));
+        if (FAILED(hr)) DeviceLost("a mesh buffer", hr);
         b.size = need;
         b.state = D3D12_RESOURCE_STATE_COMMON;
         return true;
@@ -516,5 +527,6 @@ private:
 };
 inline ID3D12Device* Mesh::s_dev = nullptr;
 inline Retire* Mesh::s_retire = nullptr;
-inline uint64_t Mesh::s_frameFence = 0;
+inline const Frame* Mesh::s_frame = nullptr;
+inline const uint64_t* Mesh::s_uploadEpoch = nullptr;
 }  // namespace sa12

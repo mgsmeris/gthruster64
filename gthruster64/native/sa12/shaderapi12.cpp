@@ -347,6 +347,7 @@ struct Adapter
 };
 
 static void StopWarmup();
+static void ArmLossReport();
 class DeviceMgr;
 static DeviceMgr* g_mgr = nullptr;
 class HwConfig;
@@ -754,6 +755,7 @@ public:
                 ComPtr<ID3D12Debug> debug;
                 if (SUCCEEDED(get(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
             }
+        ArmLossReport();
         if (FAILED(g_apis.createDevice(a.dxgi.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)))) { Say("shaderapi12: D3D12CreateDevice failed"); return false; }
         UINT width, height;
         WindowSize(width, height);
@@ -844,6 +846,7 @@ public:
         }
         HRESULT hr = frame.Present();
         render.BeginFrame();
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
     }
@@ -2227,7 +2230,6 @@ public:
         D3D12_BOX box{ UINT(src->x), UINT(src->y), 0, UINT(src->x + w), UINT(src->y + h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &fromLoc, &box);
         f.Flush();                       // wait for it; the list reopens with the targets set again
-        device->render.upload.Begin(f.slot);
         uint8_t* p = nullptr;
         D3D12_RANGE all{ 0, SIZE_T(rd.Width) };
         if (FAILED(rb->Map(0, &all, reinterpret_cast<void**>(&p)))) return;
@@ -2499,12 +2501,73 @@ static VbTracker s_vbTracker;
 
 static HwConfig s_hw;
 HDRType_t ShaderApi::hwHdr() const { return s_hw.GetHDRType(); }
-static DeviceMgr s_mgr;
-static Device s_dev;
+// Never destroyed: at process exit the other threads are gone and the Steam overlay, which hooks
+// the swap chain, is already shut down; releasing the device then crashed on closing the game.
+static DeviceMgr& s_mgr = *new DeviceMgr;
+static Device& s_dev = *new Device;
 static ShaderApi s_api;
 static Shadow s_shadow;
 static struct Wire { Wire() { s_shadow.table = &s_snapshots; s_api.shadow = &s_shadow; s_api.device = &s_dev; s_shadow.SetDefaultState(); } } s_wire;
 static DebugTextures s_dbg;
+
+// ---- a lost graphics device
+// The report of what the card was doing costs some speed, so it is only collected in the sessions
+// after a loss: the loss leaves a file beside the shader cache.
+static std::wstring LossFile() { return ShaderManager::ModuleFolder() + L"\\gpu-lost.txt"; }
+static void ArmLossReport()
+{
+    if (GetFileAttributesW(LossFile().c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    auto get = reinterpret_cast<PFN_D3D12_GET_DEBUG_INTERFACE>(GetProcAddress(g_apis.d3d12, "D3D12GetDebugInterface"));
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> s;
+    if (!get || FAILED(get(IID_PPV_ARGS(&s)))) return;
+    s->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    s->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    Say("shaderapi12: the graphics device was lost in an earlier session: this one records what the card does");
+}
+static void SayLossReport()
+{
+    ComPtr<ID3D12DeviceRemovedExtendedData> d;
+    if (!s_dev.frame.dev || FAILED(s_dev.frame.dev.As(&d))) return;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT b{};
+    if (SUCCEEDED(d->GetAutoBreadcrumbsOutput(&b)))
+        for (auto* n = b.pHeadAutoBreadcrumbNode; n; n = n->pNext)
+        {
+            UINT done = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+            if (!done || done >= n->BreadcrumbCount) continue;
+            std::string ops;
+            for (UINT i = done > 6 ? done - 6 : 0; i < n->BreadcrumbCount && i < done + 4; i++)
+                ops += (i == done ? " [" : " ") + std::to_string(int(n->pCommandHistory[i])) + (i == done ? "]" : "");
+            Say("shaderapi12: the card stopped at operation %u of %u; operations around it (D3D12_AUTO_BREADCRUMB_OP):%s", done, n->BreadcrumbCount, ops.c_str());
+        }
+    D3D12_DRED_PAGE_FAULT_OUTPUT p{};
+    if (SUCCEEDED(d->GetPageFaultAllocationOutput(&p)) && p.PageFaultVA)
+    {
+        int live = 0, freed = 0;
+        for (auto* n = p.pHeadExistingAllocationNode; n; n = n->pNext) live++;
+        for (auto* n = p.pHeadRecentFreedAllocationNode; n; n = n->pNext) freed++;
+        Say("shaderapi12: the card read address %llx, where nothing is mapped; there now: %d allocations, freed shortly before: %d", (unsigned long long)p.PageFaultVA, live, freed);
+    }
+}
+void DeviceLost(const char* where, HRESULT hr)
+{
+    static std::atomic<bool> once{ false };
+    if (once.exchange(true)) Sleep(INFINITE);           // another thread is reporting it
+    HRESULT why = s_dev.frame.dev ? s_dev.frame.dev->GetDeviceRemovedReason() : S_OK;
+    Say("shaderapi12: the graphics device is lost (%s: 0x%08x, reason 0x%08x); frame %llu, %llu submits", where, unsigned(hr), unsigned(why),
+        (unsigned long long)s_dev.frame.presents, (unsigned long long)s_dev.frame.generation);
+    if (FAILED(why))
+    {
+        SayLossReport();
+        HANDLE f = CreateFileW(LossFile().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+    if (!GetEnvironmentVariableW(L"SA12_LOSE", nullptr, 0))      // the offline test reads the log instead
+    MessageBoxW(nullptr, FAILED(why) ? L"The graphics card stopped responding, so the game has to close.\n\nThe cause was written to gthruster64-dll.log."
+                                     : L"There is no graphics memory left, so the game has to close.\n\nDetails are in gthruster64-dll.log.",
+                L"gThruster64", MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+    TerminateProcess(GetCurrentProcess(), 1);
+    for (;;) Sleep(INFINITE);
+}
 static void StopWarmup() { s_dev.render.source = nullptr; s_warm.Stop(true); }
 
 IShaderUtil* Util()
@@ -2730,6 +2793,15 @@ extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uin
     if (reused) *reused = r.cbReused;
 }
 
+// The fence the last retired buffer waits for, and the one the frame being recorded signals.
+extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending) { *newest = sa12::s_dev.render.retire.Newest(); *pending = sa12::s_dev.frame.Pending(); }
+// Offline test: the device is removed, as after a hang of the card.
+extern "C" void Sa12LoseDevice()
+{
+    ComPtr<ID3D12Device5> d;
+    if (sa12::s_dev.frame.dev && SUCCEEDED(sa12::s_dev.frame.dev.As(&d))) d->RemoveDevice();
+}
+extern "C" int Sa12LoopCount(int reg) { return sa12::s_api.consts.vsInt[reg][0]; }
 extern "C" uint64_t Sa12ConstantBytes() { return sa12::s_dev.render.prof.cbBytes; }
 // Draw counters, for the log and the tests.
 extern "C" sa12::ShaderManager* Sa12Shaders() { return &sa12::s_shaders; }   // the self-test's view

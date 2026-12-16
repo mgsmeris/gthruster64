@@ -185,7 +185,7 @@ public:
     {
         frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
         upload.dev = dev;
-        Mesh::s_dev = dev; Mesh::s_retire = &retire;
+        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
         // root: b0 (vertex), b1 (pixel), b2 (both); then one single-descriptor table per sampler
         // register: pixel t0-15 at 3, pixel s0-15 at 19, vertex t0-3 at 35, vertex s0-3 at 39.
         // Binding a texture or sampler points its table at that object's own descriptor.
@@ -267,7 +267,6 @@ public:
     {
         upload.Begin(frame->slot);
         retire.Collect(frame->Completed());
-        Mesh::s_frameFence = frame->Pending();
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
         pipelineWaitWorstMs = (std::max)(pipelineWaitWorstMs, pipelineWaitedMs);
@@ -313,10 +312,16 @@ public:
         return h;
     }
 
-    // Upload memory for this frame; large mid-frame uploads (map loads) are submitted early.
-    Alloc Temp(const void* src, uint64_t bytes, uint64_t align)
+    // Upload memory for texture pixels: much of it in one frame (map loads) is submitted early and
+    // starts over. Never within a draw, whose vertices and constants would be overwritten.
+    Alloc Bulk(uint64_t bytes, uint64_t align)
     {
         if (upload.bytesThisFrame > (512ull << 20)) { frame->Flush(); UploadsRestart(); }
+        return upload.Take(bytes, align);
+    }
+    // Upload memory that stays as it is until the frame is done.
+    Alloc Temp(const void* src, uint64_t bytes, uint64_t align)
+    {
         Alloc a = upload.Take(bytes, align);
         if (src) memcpy(a.cpu, src, size_t(bytes));
         return a;

@@ -283,7 +283,6 @@ public:
         D3D12_BOX box{ 0, 0, 0, UINT(w), UINT(h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
         r->frame->Flush();               // waits; the list reopens
-        r->UploadsRestart();
         uint8_t* p = nullptr; D3D12_RANGE all{ 0, SIZE_T(rd.Width) };
         if (FAILED(rb->Map(0, &all, reinterpret_cast<void**>(&p)))) return false;
         for (int i = 0; i < h; i++) memcpy(out.data() + size_t(i) * row, p + size_t(i) * pitch, row);
@@ -307,7 +306,7 @@ public:
         int bw = t.dx.block;
         int cols = (w + bw - 1) / bw, rows = (h + bw - 1) / bw;
         UINT pitch = UINT(Stream::Align(uint64_t(cols) * t.dx.bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        Alloc a = r->Temp(nullptr, uint64_t(pitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        Alloc a = r->Bulk(uint64_t(pitch) * rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
         size_t copy = (std::min)(rowBytes, size_t(cols) * t.dx.bytes);
         for (int i = 0; i < rows; i++) memcpy(a.cpu + size_t(i) * pitch, src + size_t(i) * rowBytes, copy);
         D3D12_TEXTURE_COPY_LOCATION dst{ t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };

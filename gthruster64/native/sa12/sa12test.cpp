@@ -33,6 +33,9 @@ extern "C" sa12::ShaderManager* Sa12Shaders();
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 extern "C" void Sa12DrawSplit(uint64_t out[7]);
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws);
+extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending);
+extern "C" int Sa12LoopCount(int reg);
+extern "C" void Sa12LoseDevice();
 extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused);
 extern "C" uint64_t Sa12ConstantBytes();
 
@@ -1052,6 +1055,64 @@ int main(int argc, char** argv)
                     dev->Present();
                     api->DeleteTexture(ft);
                     Check(true, "OverrideTextureFilter and SetSamplerBorderAddressing draw");
+                }
+
+                // ReadPixels submits the frame's work so far and waits. What the frame records after it must
+                // not reuse memory the rest of the frame reads, and a buffer replaced after it lives until
+                // the whole frame is done. (A game session ended in a GPU hang with three such submits in
+                // each of its last frames.)
+                {
+                    uint64_t bad0 = 0, bad1 = 0, n0 = 0, n1 = 0;
+                    Sa12ConstantCheck(true, &n0, &bad0, nullptr, nullptr);
+                    setup();
+                    uint8_t one[4];
+                    for (int k = 0; k < 3; k++) tri(4);
+                    api->ReadPixels(0, 0, 1, 1, one, IMAGE_FORMAT_RGBA8888);
+                    for (int k = 0; k < 12; k++) tri(4);
+                    Sa12ConstantCheck(true, &n1, &bad1, nullptr, nullptr);
+                    snprintf(d, sizeof d, "%llu of %llu draws read other values than were set", (unsigned long long)(bad1 - bad0), (unsigned long long)(n1 - n0));
+                    Check(n1 > n0 && bad1 == bad0, "constants stay intact after a submit within the frame", d);
+
+                    auto square = [&](IMesh* m, int nv)
+                    {
+                        m->SetPrimitiveType(MATERIAL_TRIANGLES);
+                        MeshDesc_t md; m->LockMesh(nv, 6, md);
+                        fill(md, 4, 0);
+                        unsigned short q[6] = { 0, 2, 1, 1, 2, 3 };
+                        for (int i = 0; i < 6; i++) md.m_pIndices[i] = unsigned short(md.m_nFirstVertex + q[i]);
+                        m->UnlockMesh(nv, 6, md);
+                        m->Draw();
+                    };
+                    IMesh* grown = dev->CreateStaticMesh(g_testFormat, "grown", nullptr);
+                    setup();
+                    square(grown, 4);
+                    api->ReadPixels(0, 0, 1, 1, one, IMAGE_FORMAT_RGBA8888);
+                    grown->Draw();
+                    square(grown, 400);                  // larger: a new buffer; the draw above reads the old one
+                    uint64_t newest = 0, pending = 0;
+                    Sa12RetireFences(&newest, &pending);
+                    snprintf(d, sizeof d, "kept until fence %llu, the frame signals %llu", (unsigned long long)newest, (unsigned long long)pending);
+                    Check(newest >= pending, "a buffer replaced after a submit within the frame lives until the frame is done", d);
+                    dev->Present();
+                    dev->DestroyStaticMesh(grown);
+
+                    // a loop runs at most 255 times, as Direct3D 9's integer registers allow
+                    int loops[4] = { 0x7FFFFFFF, 0, 1, 0 }, none[4] = { 0, 0, 0, 0 }, got = 0;
+                    api->SetIntegerVertexShaderConstant(3, loops, 1, true);
+                    got = Sa12LoopCount(3);
+                    api->SetIntegerVertexShaderConstant(3, none, 1, true);
+                    snprintf(d, sizeof d, "2147483647 asked, %d kept", got);
+                    Check(got == 255, "loop counts are limited to 255", d);
+                }
+
+                // SA12_LOSE=1: the card is lost here; the process reports it and ends with code 1
+                if (getenv("SA12_LOSE"))
+                {
+                    setup(); tri(4);
+                    fflush(stdout); setvbuf(stdout, nullptr, _IONBF, 0);   // the process ends without flushing
+                    Sa12LoseDevice();
+                    for (int k = 0; k < 4; k++) { tri(4); dev->Present(); }
+                    Check(false, "a lost device ends the process");
                 }
 
                 // passes without a pixel shader (WriteZ, DepthWrite, Occlusion, WriteStencil): D3D9 drew
