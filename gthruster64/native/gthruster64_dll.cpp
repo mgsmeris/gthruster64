@@ -42,6 +42,7 @@
 #include "traceresult.h"
 #include "telemetry.h"
 #include "profiler.h"
+#include "loadprof.h"
 #include "jitstat.h"
 #include "d3d9layer.h"
 #include "d3d9on12.h"
@@ -2545,6 +2546,15 @@ static void InstallLoadingOnce()
     if (!mainThread) { Log("loading: not installed: tier0 ThreadInMainThread not found"); return; }
     loadscreen::g_log = Log;
     loadscreen::g_responsive = responsive;
+    loadprof::g_log = Log;                                           // what each long step ran (loadprof.h)
+    loadscreen::g_onBegin = loadprof::Begin;
+    loadscreen::g_onStep = [](int id) { loadprof::g_step = id; };
+    loadscreen::g_onSteps = [](const loadscreen::Step (&top)[5])
+    {
+        loadprof::Step s[loadprof::Steps]{};
+        for (int i = 0; i < 5; i++) { s[i].ms = top[i].ms; s[i].id = top[i].id; strncpy_s(s[i].name, top[i].name, _TRUNCATE); }
+        loadprof::End(s);
+    };
     if (ahead)
     {
         readahead::g_log = Log;

@@ -65,9 +65,11 @@ inline bool (*g_mainThread)();
 inline void (*g_log)(const char* fmt, ...);
 inline void (*g_onMap)(const char* map);             // the map of the running load is known
 inline void (*g_onEnd)(bool complete);
+inline void (*g_onBegin)();                        // a load begins (loadprof.h)
+inline void (*g_onStep)(int id);                     // the step with this number begins
 inline bool g_responsive = true;                     // off: measure only
 
-struct Step { double ms; char name[112]; };
+struct Step { double ms; int id; char name[112]; };
 struct Load
 {
     bool active;
@@ -78,8 +80,10 @@ struct Load
     Step gap;                                        // longest time without a window update, and the step it ended in
     int repaints, stockUpdates, luaDepth, luaFiles, models, reloads;
     double luaStart, luaMs, reloadMs, repaintMs, offSince;
+    int stepId;
     IO_COUNTERS io;
 };
+inline void (*g_onSteps)(const Step (&longest)[5]);  // the load is over
 inline Load g_load;
 inline bool g_busy;                                  // game thread: inside Tick
 
@@ -137,12 +141,13 @@ inline void LookAtWindow()
     PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
 }
 
-inline void Keep(Step (&top)[5], double ms, const char* name)
+inline void Keep(Step (&top)[5], double ms, const char* name, int id)
 {
     if (ms <= top[4].ms) return;
     int i = 4;
     for (; i > 0 && top[i - 1].ms < ms; i--) top[i] = top[i - 1];
     top[i].ms = ms;
+    top[i].id = id;
     strncpy_s(top[i].name, name, _TRUNCATE);
 }
 
@@ -162,13 +167,15 @@ inline void Begin(double now)
     l.nextTick = now + IntervalMs;
     strcpy_s(l.step, "load start");
     GetProcessIoCounters(GetCurrentProcess(), &l.io);
+    if (g_onStep) g_onStep(0);
+    if (g_onBegin) g_onBegin();
 }
 
 inline void Finish(double now, bool complete)
 {
     Load& l = g_load;
     if (!l.active) return;
-    Keep(l.longest, now - l.lastStep, l.step);
+    Keep(l.longest, now - l.lastStep, l.step, l.stepId);
     EndGap(now);
     l.active = false;
     IO_COUNTERS io{};
@@ -183,6 +190,7 @@ inline void Finish(double now, bool complete)
               (io.ReadTransferCount - l.io.ReadTransferCount) / 1048576.0);
         for (int i = 0; i < 5 && l.longest[i].ms > 0; i++) g_log("load: longest step %d: %.0f ms, %s", i + 1, l.longest[i].ms, l.longest[i].name);
     }
+    if (g_onSteps) g_onSteps(l.longest);
     if (g_onEnd) g_onEnd(complete);
 }
 
@@ -234,10 +242,12 @@ inline void Mark(const char* name)
     double now = NowMs();
     if (!Follow(now)) return;
     Load& l = g_load;
-    Keep(l.longest, now - l.lastStep, l.step);
+    Keep(l.longest, now - l.lastStep, l.step, l.stepId);
+    if (g_onStep) g_onStep(-1);                      // the repaint
     Tick(now);
     strncpy_s(l.step, name, _TRUNCATE);
     l.lastStep = NowMs();                            // the repaint is not part of either step
+    if (g_onStep) g_onStep(++l.stepId);
 }
 
 // ---- the swapped pointers ------------------------------------------------------------------

@@ -778,6 +778,7 @@ static bool TestDispShadow()
 }
 
 #include "loadscreen.h"
+#include "loadprof.h"
 #include "readahead.h"
 // Loading screen: the engine's own repaint (153FB0) and Repaint() run in the installed
 // engine.dll against the same recording objects and must make the same calls, less the two
@@ -845,6 +846,41 @@ static bool Hung(bool tick, bool& kept)
     return hung;
 }
 }
+// loadprof.h: a step that computes and a step that waits, each found under its own function.
+static std::string g_profText;
+static void ProfLog(const char* fmt, ...) { char t[1024]; va_list a; va_start(a, fmt); vsnprintf(t, sizeof t, fmt, a); va_end(a); g_profText += t; g_profText += "\n"; }
+__declspec(noinline) static double ProfSpin(int ms)
+{
+    volatile double x = 1; ULONGLONG end = GetTickCount64() + ULONGLONG(ms);
+    while (GetTickCount64() < end) for (int i = 0; i < 2000; i++) x = x * 1.0000001 + 0.1;
+    return x;
+}
+__declspec(noinline) static int ProfWait(int ms) { Sleep(DWORD(ms)); return int(GetTickCount()) | 1; }
+static bool TestLoadProf()
+{
+    g_profText.clear();
+    loadprof::g_log = ProfLog;
+    loadprof::g_step = 1;
+    loadprof::Begin();
+    volatile double keep = ProfSpin(700);
+    loadprof::g_step = 2;
+    volatile int keep2 = ProfWait(500);
+    loadprof::g_step = 3;
+    loadprof::Step s[loadprof::Steps]{};
+    s[0] = { 700, 1, "computing" }; s[1] = { 500, 2, "waiting" };
+    loadprof::End(s);
+    for (int i = 0; i < 400 && loadprof::g_state != loadprof::Idle; i++) Sleep(10);
+    (void)keep; (void)keep2;
+    auto name = [](auto* f) { return loadprof::Names::Make(loadprof::Names::Start(reinterpret_cast<uint64_t>(f))); };
+    size_t second = g_profText.find("step 2, 500 ms after \"waiting\"");
+    std::string a = g_profText.substr(0, second), b = second == std::string::npos ? "" : g_profText.substr(second);
+    bool ok = loadprof::g_state == loadprof::Idle && a.find("step 1, 700 ms after \"computing\"") != std::string::npos && a.find(name(&ProfSpin)) != std::string::npos
+        && a.find(name(&ProfWait)) == std::string::npos && b.find(name(&ProfWait)) != std::string::npos && b.find("ntdll!") != std::string::npos;
+    printf("load profile: %s\n", ok ? "PASS" : "FAILED");
+    if (!ok) printf("%s", g_profText.c_str());
+    return ok;
+}
+
 static bool TestLoadScreen()
 {
     using namespace fakeload;
@@ -2501,7 +2537,7 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
-    bool loadOk = TestLoadScreen() & TestReadAhead();
+    bool loadOk = TestLoadScreen() & TestReadAhead() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();
