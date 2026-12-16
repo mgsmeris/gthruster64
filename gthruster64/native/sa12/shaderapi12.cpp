@@ -784,10 +784,26 @@ public:
             return false;
         }
         if (!tex.Init(render)) { Say("shaderapi12: texture descriptor heaps not made"); render.Destroy(); frame.Destroy(); return false; }
+        MakeUnboundTextures();
         if (!queries.Init(frame.dev.Get())) Say("shaderapi12: occlusion queries not available");
         if (g_warmup) StartWarmup(a);
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
+    }
+    // What a sampler without a texture reads: opaque black in Direct3D 9, where a null view of
+    // Direct3D 12 gives alpha 0 (a blended or alpha-tested pass would draw nothing).
+    void MakeUnboundTextures()
+    {
+        static const uint8_t black[2 * 4] = { 0, 0, 0, 255, 0, 0, 0, 255 };
+        for (int type = 2; type <= 4; type++)        // 2D, cube, volume
+        {
+            Texture* t = tex.Get(tex.Create(1, 1, type == 4 ? 2 : 1, IMAGE_FORMAT_BGRA8888, 1, type == 3 ? TEXTURE_CREATE_CUBEMAP : 0, "[gthruster64 unbound sampler]"));
+            if (!t || t->srv == ~0u) continue;       // the null view stays
+            for (int face = 0; face < t->faces; face++)
+                for (int z = 0; z < t->depth; z++) tex.Upload(*t, 0, face, 0, 0, z, 1, 1, black, 4);
+            tex.To(frame.List(), *t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            render.nullSrv[type] = tex.srvs.GpuAt(t->srv);
+        }
     }
     void StartWarmup(const Adapter& a)
     {
@@ -1179,7 +1195,24 @@ public:
         st.fixed[8] = fogStart; st.fixed[9] = fogEnd; st.fixed[10] = fogEnd != fogStart ? 1.0f / (fogEnd - fogStart) : 1.0f; st.fixed[11] = fogMax;
         ApplyFogColor(eff);
         st.fixed[12] = fixedFog[0]; st.fixed[13] = fixedFog[1]; st.fixed[14] = fixedFog[2]; st.fixed[15] = 1;
+        device->render.unbound = 0;
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
+        if (device->render.unbound) ReportUnbound(eff, device->render.unbound);
+    }
+    // Diagnostics: a shader that reads a sampler without a texture of its type draws black there.
+    // Logged once per snapshot, 60 at most, with the material.
+    std::vector<uint8_t> unboundReported = std::vector<uint8_t>(0x8000);
+    int unboundReports = 0;
+    void ReportUnbound(const Snapshot& e, uint32_t mask)
+    {
+        if (pass < 0 || pass >= 0x8000 || unboundReported[size_t(pass)] || unboundReports >= 60) return;
+        unboundReported[size_t(pass)] = 1; unboundReports++;
+        int i = 0;
+        while (!(mask >> i & 1)) i++;                // the first one
+        Texture* t = T().Get(bound[i]);
+        const char* name = material ? material->GetName() : nullptr;
+        Say("shaderapi12: material %s (snapshot %d, vs %s, ps %s) reads samplers without a texture, mask %05x; the first, %d: %s%s", name ? name : "?", int(pass),
+            s_snapshots.NameOf(e.vs), s_snapshots.NameOf(e.ps), mask, i, !t ? "nothing bound" : IsTarget(bound[i]) ? "the render target itself, " : "a texture of another type, ", t ? t->name.c_str() : "");
     }
 
     // ---- fog colour of the pass (CShaderAPIDx8::ApplyFogMode): the fog mode picks the colour; the

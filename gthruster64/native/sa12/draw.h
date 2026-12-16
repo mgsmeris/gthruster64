@@ -101,7 +101,8 @@ public:
     UINT srvSize = 0, smpSize = 0;
     static constexpr UINT SrvBlit = 8, SrvBlitPerFrame = 1024, SrvPool = 4096, SrvPoolSize = 1u << 19, SmpMax = 2048;
     UINT blitCursor = SrvBlit;
-    D3D12_GPU_DESCRIPTOR_HANDLE nullSrv[5]{};    // by sampler type: 2 = 2D, 3 = cube, 4 = 3D
+    D3D12_GPU_DESCRIPTOR_HANDLE nullSrv[5]{};    // by sampler type: 2 = 2D, 3 = cube, 4 = 3D (black textures once Device::Create made them)
+    uint32_t unbound = 0;                        // samplers a shader reads that had no texture of their type (the caller clears it)
     D3D12_GPU_DESCRIPTOR_HANDLE defaultSmp{}, compareSmp{};
     std::unordered_map<uint64_t, UINT> samplerIds;
     uint32_t samplerGeneration = 0;              // bumps when the sampler heap starts over (textures' cached descriptors)
@@ -785,6 +786,7 @@ private:
             if (!type) continue;
             int want = type >= 2 && type <= 4 ? type : 2;
             bool has = t && t->srv[i].ptr && t->type[i] == want;
+            if (!has) unbound |= 1u << i;
             D3D12_GPU_DESCRIPTOR_HANDLE srv = has ? t->srv[i] : nullSrv[want];
             D3D12_GPU_DESCRIPTOR_HANDLE smp = has ? t->smp[i] : (i < 16 && t && (t->depthMask >> i & 1)) ? compareSmp : defaultSmp;
             UINT srvParam = i < 16 ? 3 + UINT(i) : 35 + UINT(i - 16), smpParam = i < 16 ? 19 + UINT(i) : 39 + UINT(i - 16);

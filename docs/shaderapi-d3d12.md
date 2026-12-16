@@ -121,6 +121,13 @@ Each has its evidence in `sa12/gmod-vtables.md`, `gmod-vtf.md` or `gmod-dynamic.
   - Each sampler state has one descriptor, made on first use.
   - So a draw points tables at existing descriptors and copies nothing.
   - A texture's descriptor slots are reused only once the GPU is past the frame that freed them.
+  - Formats read as in Direct3D 9 (measured on an RTX 3060, checked by sa12test): L8, A8L8 and 16-bit
+    colour are decoded on an sRGB read. DXGI has no sRGB format for them, so I8, IA88, BGR565 and
+    BGRA5551 textures are stored as 8888 (render targets are not). Channels V8U8, R32F and ATI2 lack
+    read 1, and ATI2's two blocks are swapped against BC5.
+  - A sampler without a texture of its type reads opaque black, from a small texture: a null view
+    has alpha 0. The log names the material, once per snapshot and 60 at most ("reads samplers
+    without a texture").
 - **Caches, keyed by 64-bit hashes:**
   - converted shaders by combo and options;
   - input layouts by shader and vertex format;

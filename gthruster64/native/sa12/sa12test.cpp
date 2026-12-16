@@ -1450,6 +1450,101 @@ int main(int argc, char** argv)
                     int errs3 = Sa12DebugErrors(first, sizeof first);
                     snprintf(d, sizeof d, "order %s (C callbacks, R release, S restore, + new size), dx level %d with mat_dxlevel 90, %d validation messages", order.c_str(), lvl, errs3);
                     Check(order == "PCRS+" && restoredApi == api && lvl == 90 && errs3 == 0, "mode change through the material system's release and restore", d);
+
+                    // What each format reads as, without and with an sRGB read. The expected values were
+                    // measured with a Direct3D 9 device on an RTX 3060. Direct3D 9 decodes L8, A8L8 and
+                    // 16-bit colour too; DXGI has no sRGB view for them.
+                    struct Conv      // the material system's converter, for the formats used here
+                    {
+                        static bool __fastcall Image(void*, unsigned char* src, ImageFormat sf, unsigned char* dst, ImageFormat df, int w, int h, int, int)
+                        {
+                            if (df != IMAGE_FORMAT_BGRA8888 && df != IMAGE_FORMAT_BGRX8888) return false;
+                            for (int i = 0; i < w * h; i++, dst += 4)
+                            {
+                                uint16_t v; memcpy(&v, src + (sf == IMAGE_FORMAT_I8 ? i & ~1 : i * 2), 2);
+                                auto five = [](int c) { return (unsigned char)((c & 31) * 255 / 31); };
+                                dst[3] = 255;
+                                if (sf == IMAGE_FORMAT_I8) dst[0] = dst[1] = dst[2] = src[i];
+                                else if (sf == IMAGE_FORMAT_IA88) { dst[0] = dst[1] = dst[2] = src[i * 2]; dst[3] = src[i * 2 + 1]; }
+                                else if (sf == IMAGE_FORMAT_BGR565) { dst[0] = five(v); dst[1] = (unsigned char)((v >> 5 & 63) * 255 / 63); dst[2] = five(v >> 11); }
+                                else if (sf == IMAGE_FORMAT_BGRA5551) { dst[0] = five(v); dst[1] = five(v >> 5); dst[2] = five(v >> 10); dst[3] = v >> 15 ? 255 : 0; }
+                                else return false;
+                            }
+                            return true;
+                        }
+                    };
+                    ut[Slot(&IShaderUtil::ConvertImageFormat)] = reinterpret_cast<void*>(&Conv::Image);
+                    // not queued: the mesh calls go through
+                    auto yes = reinterpret_cast<void*>(+[](void*) { return true; });
+                    ut[Slot(&IShaderUtil::OnSetPrimitiveType)] = yes;
+                    ut[Slot(static_cast<bool (IShaderUtil::*)(IMesh*, int, int)>(&IShaderUtil::OnDrawMesh))] = yes;
+                    ut[Slot(static_cast<bool (IShaderUtil::*)(IMesh*, CPrimList*, int)>(&IShaderUtil::OnDrawMesh))] = yes;
+                    StateSnapshot_t keep = g_testSnap;
+                    auto textured = [&](bool srgb, bool alphaTest)
+                    {
+                        shadow->SetDefaultState();
+                        shadow->DrawFlags(SHADER_DRAW_POSITION | SHADER_DRAW_COLOR | SHADER_DRAW_TEXCOORD0);
+                        shadow->EnableTexture(SHADER_SAMPLER0, true);
+                        shadow->EnableSRGBRead(SHADER_SAMPLER0, srgb);
+                        shadow->EnableAlphaTest(alphaTest);
+                        g_testSnap = api->TakeSnapshot();
+                    };
+                    auto centre = [&](uint8_t* p)
+                    {
+                        int w = 0, h = 0; dev->GetBackBufferDimensions(w, h);
+                        ShaderViewport_t full; full.Init(0, 0, w, h); api->SetViewports(1, &full);
+                        api->ClearColor3ub(40, 50, 60);
+                        setup();
+                        api->Color4ub(255, 255, 255, 255);
+                        tri(4);
+                        api->ReadPixels(50, h - 50, 1, 1, p, IMAGE_FORMAT_BGRA8888);
+                    };
+                    static const struct { ImageFormat f; const char* name; int bytes, block; uint8_t px[16]; int linear[3], srgb[3]; } formats[] = {
+                        { IMAGE_FORMAT_I8, "I8", 1, 0, { 128 }, { 128, 128, 128 }, { 55, 55, 55 } },
+                        { IMAGE_FORMAT_IA88, "IA88", 2, 0, { 128, 64 }, { 128, 128, 128 }, { 55, 55, 55 } },
+                        { IMAGE_FORMAT_BGR565, "BGR565", 2, 0, { 0x10, 0x84 }, { 132, 130, 132 }, { 59, 57, 59 } },
+                        { IMAGE_FORMAT_BGRA5551, "BGRA5551", 2, 0, { 0x10, 0x42 }, { 132, 132, 132 }, { 59, 59, 59 } },
+                        { IMAGE_FORMAT_BGRA8888, "BGRA8888", 4, 0, { 64, 96, 128, 160 }, { 128, 96, 64 }, { 55, 30, 13 } },
+                        { IMAGE_FORMAT_DXT1, "DXT1", 8, 1, { 0x10, 0x84, 0x10, 0x84 }, { 132, 130, 132 }, { 59, 57, 59 } },
+                        { IMAGE_FORMAT_UV88, "UV88", 2, 0, { 0x40, 0x20 }, { 128, 64, 255 }, { 128, 64, 255 } },
+                        { IMAGE_FORMAT_R32F, "R32F", 4, 0, { 0, 0, 0x80, 0x3E }, { 64, 255, 255 }, { 64, 255, 255 } },
+                        { IMAGE_FORMAT_ATI2N, "ATI2N", 16, 1, { 0x40, 0x40, 0, 0, 0, 0, 0, 0, 0xC0, 0xC0 }, { 192, 64, 255 }, { 192, 64, 255 } },
+                    };
+                    for (auto& t : formats)
+                    {
+                        uint8_t img[4 * 4 * 4], got[2][4] = {};
+                        for (int i = 0; i < (t.block ? 1 : 16); i++) memcpy(img + i * t.bytes, t.px, size_t(t.bytes));
+                        ImageFormat stored = api->GetNearestSupportedFormat(t.f);
+                        ShaderAPITextureHandle_t h = api->CreateTexture(4, 4, 1, stored, 1, 1, 0, t.name, "test");
+                        api->ModifyTexture(h);
+                        api->TexImage2D(0, 0, stored, 0, 4, 4, t.f, false, img);
+                        bool same = true;
+                        for (int s = 0; s < 2; s++)
+                        {
+                            textured(s != 0, false);
+                            api->BindTexture(SHADER_SAMPLER0, h);
+                            centre(got[s]);
+                            const int* want = s ? t.srgb : t.linear;
+                            for (int c = 0; c < 3; c++) same = same && abs(got[s][2 - c] - want[c]) <= 2;
+                        }
+                        api->BindTexture(SHADER_SAMPLER0, 0);
+                        api->DeleteTexture(h);
+                        snprintf(d, sizeof d, "%s reads (%d, %d, %d), with sRGB (%d, %d, %d); Direct3D 9 (%d, %d, %d), (%d, %d, %d)", t.name, got[0][2], got[0][1], got[0][0],
+                                 got[1][2], got[1][1], got[1][0], t.linear[0], t.linear[1], t.linear[2], t.srgb[0], t.srgb[1], t.srgb[2]);
+                        Check(same, "a texture format reads as in Direct3D 9", d);
+                    }
+                    {
+                        // nothing bound: Direct3D 9 reads opaque black, so the pass passes its alpha test
+                        uint8_t p[4] = {};
+                        textured(false, true);
+                        centre(p);
+                        snprintf(d, sizeof d, "(%d, %d, %d) over (40, 50, 60)", p[2], p[1], p[0]);
+                        Check(p[0] == 0 && p[1] == 0 && p[2] == 0, "a sampler with no texture reads opaque black", d);
+                    }
+                    g_testSnap = keep;
+                    dev->Present();
+                    errs3 = Sa12DebugErrors(first, sizeof first);
+                    Check(errs3 == 0, "D3D12 validation layer: no errors with the texture formats", errs3 ? first : "");
                 }
             }
         }
