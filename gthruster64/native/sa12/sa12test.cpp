@@ -3,6 +3,7 @@
 // dxsupport.cfg reader, and device plus swap chain creation on a hidden window.
 //   sa12test [path to GMod's bin\win64]
 #include <windows.h>
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,7 @@ extern "C" void Sa12DrawSplit(uint64_t out[7]);
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws);
 extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending);
 extern "C" int Sa12LoopCount(int reg);
+extern "C" double Sa12Submits(uint64_t out[5]);
 extern "C" void Sa12LoseDevice();
 extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused);
 extern "C" uint64_t Sa12ConstantBytes();
@@ -1105,6 +1107,45 @@ int main(int argc, char** argv)
                     Check(got == 255, "loop counts are limited to 255", d);
                 }
 
+                // A query result asked with flush is submitted, not waited for (D3DGETDATA_FLUSH), and one
+                // whose frame was presented needs no submit at all. The frame goes on in its upload memory.
+                {
+                    uint64_t s0[5], s1[5], s2[5];
+                    setup();
+                    ShaderAPIOcclusionQuery_t q = api->CreateOcclusionQueryObject();
+                    api->BeginOcclusionQueryDrawing(q); tri(4); api->EndOcclusionQueryDrawing(q);
+                    double w0 = Sa12Submits(s0);
+                    int asked = 0, n;
+                    while ((n = api->OcclusionQuery_GetNumPixelsRendered(q, true)) == OCCLUSION_QUERY_RESULT_PENDING) asked++;
+                    double w1 = Sa12Submits(s1);
+                    for (int k = 0; k < 12; k++) tri(4);
+                    uint8_t in[4] = {}, out[4] = {};
+                    api->ReadPixels(50, 550, 1, 1, in, IMAGE_FORMAT_RGBA8888); api->ReadPixels(400, 300, 1, 1, out, IMAGE_FORMAT_RGBA8888);
+                    snprintf(d, sizeof d, "%d pixels, %llu submit, %.3f ms waited inside, pending %d times; drawn (%d, %d, %d), beside it (%d, %d, %d)", n, (unsigned long long)(s1[0] - s0[0]), w1 - w0, asked,
+                             in[0], in[1], in[2], out[0], out[1], out[2]);
+                    Check(n >= 9900 && n <= 10100 && s1[0] - s0[0] == 1 && w1 == w0 && memcmp(in, out, 3) != 0, "a query asked with flush is submitted without waiting", d);
+
+                    setup();
+                    api->BeginOcclusionQueryDrawing(q); tri(4); api->EndOcclusionQueryDrawing(q);
+                    dev->Present();
+                    setup(); tri(4);
+                    Sa12Submits(s1);
+                    while ((n = api->OcclusionQuery_GetNumPixelsRendered(q, true)) == OCCLUSION_QUERY_RESULT_PENDING) {}
+                    Sa12Submits(s2);
+                    snprintf(d, sizeof d, "%d pixels, %llu submits", n, (unsigned long long)(s2[0] - s1[0]));
+                    Check(n >= 9900 && n <= 10100 && s2[0] == s1[0], "a query of a presented frame needs no submit", d);
+
+                    // ReleaseResources waits for the GPU: recorded work must run before its fence passes
+                    setup();
+                    api->BeginOcclusionQueryDrawing(q); tri(3); api->EndOcclusionQueryDrawing(q);
+                    dev->ReleaseResources();
+                    n = api->OcclusionQuery_GetNumPixelsRendered(q, false);
+                    snprintf(d, sizeof d, "%d pixels (the triangle has about 5000)", n);
+                    Check(n > 4800 && n < 5200, "waiting for the GPU within a frame runs what is recorded", d);
+                    api->DestroyOcclusionQueryObject(q);
+                    dev->Present();
+                }
+
                 // SA12_LOSE=1: the card is lost here; the process reports it and ends with code 1
                 if (getenv("SA12_LOSE"))
                 {
@@ -1320,6 +1361,26 @@ int main(int argc, char** argv)
                 }
                 dev->DestroyStaticMesh(model);
 
+                // several read-backs in a frame, as while the game makes spawn icons
+                if (getenv("SA12_BENCH"))
+                {
+                    ShaderAPITextureHandle_t icon = api->CreateTexture(512, 512, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "icon", "test");
+                    std::vector<uint8_t> px(512 * 512 * 4);
+                    std::vector<double> t;
+                    for (int frame = 0; frame < 200; frame++)
+                    {
+                        api->SetRenderTarget(icon, SHADER_RENDERTARGET_NONE);
+                        LARGE_INTEGER a0, a1, fq; QueryPerformanceCounter(&a0);
+                        for (int k = 0; k < 3; k++) { api->ClearBuffers(true, false, false, 512, 512); api->ReadPixels(0, 0, 512, 512, px.data(), IMAGE_FORMAT_BGRA8888); }
+                        QueryPerformanceCounter(&a1); QueryPerformanceFrequency(&fq);
+                        t.push_back(double(a1.QuadPart - a0.QuadPart) * 1000.0 / double(fq.QuadPart));
+                        dev->Present();
+                    }
+                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
+                    api->DeleteTexture(icon);
+                    std::sort(t.begin(), t.end());
+                    printf("  bench: three 512x512 ReadPixels in a frame: median %.2f ms, 95%% %.2f ms\n", t[100], t[190]);
+                }
                 // submission cost: 10,000 draws a frame (static mesh, alternating two textures), calling thread only
                 if (getenv("SA12_BENCH"))
                 {

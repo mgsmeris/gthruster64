@@ -741,6 +741,7 @@ public:
     bool Create(HWND w, int n, Adapter& a, const ShaderDeviceInfo_t& m)
     {
         StopWarmup();
+        frame.Drain();
         queries.Destroy();
         tex.Destroy();
         render.Destroy();
@@ -824,7 +825,7 @@ public:
         w = UINT(r.right > 0 ? r.right : 1); h = UINT(r.bottom > 0 ? r.bottom : 1);
     }
 
-    void ReleaseResources() override { frame.Idle(); }
+    void ReleaseResources() override { ApiLock lock; frame.Idle(); }
     void ReacquireResources() override {}
     ImageFormat GetBackBufferFormat() const override { return IMAGE_FORMAT_BGRA8888; }
     void GetBackBufferDimensions(int& w, int& h) const override { w = int(frame.width); h = int(frame.height); }
@@ -928,6 +929,15 @@ public:
                 double(render.cbUploads - lastUploads) / double(f), double(render.cbReused - lastReused) / double(f),
                 double(render.depthOnly - lastDepthOnly) / double(f), at ? why : "none");
         }
+        // lists submitted before the end of their frame, by cause
+        static uint64_t lastSubmits[Frame::Causes] = {}, lastWait = 0;
+        uint64_t s[Frame::Causes], any = 0;
+        for (int k = 0; k < Frame::Causes; k++) { s[k] = frame.submits[k] - lastSubmits[k]; any += s[k]; lastSubmits[k] = frame.submits[k]; }
+        if (!first && any)
+            Say("shaderapi12: submits within frames: %llu for ReadPixels, %llu for texture locks, %llu for uploads, %llu for mode changes, %llu for occlusion queries (no wait); %.1f ms waited in %llu frames",
+                (unsigned long long)s[Frame::ForReadPixels], (unsigned long long)s[Frame::ForTextureLock], (unsigned long long)s[Frame::ForUploads], (unsigned long long)s[Frame::ForMode],
+                (unsigned long long)s[Frame::ForQuery], double(frame.submitWaitTicks - lastWait) * 1000.0 / double(fq.QuadPart), (unsigned long long)frames);
+        lastWait = frame.submitWaitTicks;
         memcpy(lastBy, render.skippedBy, sizeof lastBy);
         lastDepthOnly = render.depthOnly; lastUploads = render.cbUploads; lastReused = render.cbReused;
         frames = 0; lastDraws = render.draws; lastPsos = render.psoMade; lastSkipped = render.skipped;
@@ -1688,12 +1698,13 @@ public:
     }
 
     // ---- occlusion queries
-    ShaderAPIOcclusionQuery_t CreateOcclusionQueryObject() override { return ShaderAPIOcclusionQuery_t(device->queries.Create()); }
-    void DestroyOcclusionQueryObject(ShaderAPIOcclusionQuery_t h) override { device->queries.Destroy(uintptr_t(h)); }
-    void BeginOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { if (device->frame.dev) device->queries.Begin(uintptr_t(h), device->frame); }
-    void EndOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { if (device->frame.dev) device->queries.End(uintptr_t(h), device->frame); }
+    ShaderAPIOcclusionQuery_t CreateOcclusionQueryObject() override { ApiLock lock; return ShaderAPIOcclusionQuery_t(device->queries.Create()); }
+    void DestroyOcclusionQueryObject(ShaderAPIOcclusionQuery_t h) override { ApiLock lock; device->queries.Destroy(uintptr_t(h)); }
+    void BeginOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { ApiLock lock; if (device->frame.dev) device->queries.Begin(uintptr_t(h), device->frame); }
+    void EndOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { ApiLock lock; if (device->frame.dev) device->queries.End(uintptr_t(h), device->frame); }
     int OcclusionQuery_GetNumPixelsRendered(ShaderAPIOcclusionQuery_t h, bool flush) override
     {
+        ApiLock lock;      // a flush submits the list other threads may be uploading into
         return device->frame.dev ? device->queries.Result(uintptr_t(h), flush, device->frame) : OCCLUSION_QUERY_RESULT_ERROR;
     }
 
@@ -2249,12 +2260,8 @@ public:
         int w = (std::min)(src->width, int(targets.width) - src->x), h = (std::min)(src->height, int(targets.height) - src->y);
         if (w <= 0 || h <= 0 || src->x < 0 || src->y < 0) return;
         UINT pitch = UINT(Stream::Align(uint64_t(w) * dx.bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        ComPtr<ID3D12Resource> rb;
-        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = uint64_t(pitch) * h; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(f.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) return;
+        ComPtr<ID3D12Resource> rb = device->render.Readback(uint64_t(pitch) * h);
+        if (!rb) return;
         auto* l = f.List();
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_COPY_SOURCE); else f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
@@ -2262,9 +2269,9 @@ public:
         D3D12_TEXTURE_COPY_LOCATION fromLoc{ from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
         D3D12_BOX box{ UINT(src->x), UINT(src->y), 0, UINT(src->x + w), UINT(src->y + h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &fromLoc, &box);
-        f.Flush();                       // wait for it; the list reopens with the targets set again
+        f.Flush(Frame::ForReadPixels);   // wait for it; the list reopens with the targets set again
         uint8_t* p = nullptr;
-        D3D12_RANGE all{ 0, SIZE_T(rd.Width) };
+        D3D12_RANGE all{ 0, SIZE_T(pitch) * h };
         if (FAILED(rb->Map(0, &all, reinterpret_cast<void**>(&p)))) return;
         std::vector<uint8_t> packed(size_t(w) * dx.bytes * size_t(h));
         for (int row = 0; row < h; row++) memcpy(packed.data() + size_t(row) * w * dx.bytes, p + size_t(row) * pitch, size_t(w) * dx.bytes);
@@ -2828,6 +2835,15 @@ extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uin
 
 // The fence the last retired buffer waits for, and the one the frame being recorded signals.
 extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending) { *newest = sa12::s_dev.render.retire.Newest(); *pending = sa12::s_dev.frame.Pending(); }
+// Lists submitted within frames by cause (Frame::Cause: query, ReadPixels, lock, uploads, mode), and the time waited in them.
+extern "C" double Sa12Submits(uint64_t out[5])
+{
+    auto& f = sa12::s_dev.frame;
+    static_assert(sa12::Frame::Causes == 5, "the tests read five");
+    memcpy(out, f.submits, sizeof f.submits);
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    return double(f.submitWaitTicks) * 1000.0 / double(fq.QuadPart);
+}
 // Offline test: the device is removed, as after a hang of the card.
 extern "C" void Sa12LoseDevice()
 {

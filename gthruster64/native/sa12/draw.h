@@ -258,7 +258,7 @@ public:
     void Destroy()
     {
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); upload.Release();
-        root.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
+        root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
@@ -317,8 +317,23 @@ public:
     // starts over. Never within a draw, whose vertices and constants would be overwritten.
     Alloc Bulk(uint64_t bytes, uint64_t align)
     {
-        if (upload.bytesThisFrame > (512ull << 20)) { frame->Flush(); UploadsRestart(); }
+        if (upload.bytesThisFrame > (512ull << 20)) { frame->Flush(Frame::ForUploads); UploadsRestart(); }
         return upload.Take(bytes, align);
+    }
+    // A buffer for pixels read back at once (the caller waits for the GPU before it reads them).
+    // While spawn icons are made there are several in a frame, so one of ordinary size is used again.
+    ComPtr<ID3D12Resource> Readback(uint64_t bytes)
+    {
+        static constexpr uint64_t Keep = 8ull << 20;
+        if (readback && bytes <= readback->GetDesc().Width) return readback;
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = Stream::Align(bytes, 1 << 20); rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> b;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&b)))) return nullptr;
+        if (bytes <= Keep) readback = b;
+        return b;
     }
     // Upload memory that stays as it is until the frame is done.
     Alloc Temp(const void* src, uint64_t bytes, uint64_t align)
@@ -675,6 +690,7 @@ private:
     std::vector<uint8_t> blitVs, blitPs;
     std::unordered_map<int, ComPtr<ID3D12PipelineState>> blitPsos;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeRoot = nullptr;
+    ComPtr<ID3D12Resource> readback;
 
     ID3D12PipelineState* BlitPipeline(DXGI_FORMAT dstFormat)
     {

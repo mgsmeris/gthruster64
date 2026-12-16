@@ -205,7 +205,7 @@ public:
     DescriptorPool srvs, rtvs, dsvs;
     std::vector<std::unique_ptr<Texture>> list;    // handle = index + 1
     std::vector<size_t> freeSlots;
-    uint64_t bytes = 0, uploads = 0;
+    uint64_t bytes = 0, uploads = 0, readBacks = 0;
     uint64_t transitions = 0;       // bumps on every texture state change, creation and deletion
 
     bool Init(Renderer& rr)
@@ -276,12 +276,10 @@ public:
         int w, h, d; t.MipSize(mip, w, h, d);
         const size_t row = size_t(w) * t.dx.bytes;
         UINT pitch = UINT(Stream::Align(row, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        ComPtr<ID3D12Resource> rb;
-        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = uint64_t(pitch) * h; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) return false;
+        ComPtr<ID3D12Resource> rb = r->Readback(uint64_t(pitch) * h);
+        if (!rb) return false;
+        // once per level and face; the reference's lightmap pages are locked before anything is uploaded
+        if (readBacks++ < 10 && r->log) r->log("shaderapi12: texture %s (%dx%d, format %d) read back for its first lock", t.name.c_str(), t.width, t.height, int(t.format));
         auto* l = r->frame->List();
         To(l, t, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
@@ -290,8 +288,8 @@ public:
         from.SubresourceIndex = t.volume ? UINT(mip) : t.Sub(mip, face);
         D3D12_BOX box{ 0, 0, 0, UINT(w), UINT(h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-        r->frame->Flush();               // waits; the list reopens
-        uint8_t* p = nullptr; D3D12_RANGE all{ 0, SIZE_T(rd.Width) };
+        r->frame->Flush(Frame::ForTextureLock);      // waits; the list reopens
+        uint8_t* p = nullptr; D3D12_RANGE all{ 0, SIZE_T(pitch) * h };
         if (FAILED(rb->Map(0, &all, reinterpret_cast<void**>(&p)))) return false;
         for (int i = 0; i < h; i++) memcpy(out.data() + size_t(i) * row, p + size_t(i) * pitch, row);
         rb->Unmap(0, nullptr);

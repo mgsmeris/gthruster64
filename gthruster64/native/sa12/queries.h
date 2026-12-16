@@ -68,7 +68,9 @@ public:
         l->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(h - 1), 1, results.Get(), UINT64(h - 1) * 8);
         s->fence = f.Pending(); s->ended = true; s->failed = false;
     }
-    // OCCLUSION_QUERY_RESULT_PENDING (-1) until the GPU has passed it; flush waits for it.
+    // OCCLUSION_QUERY_RESULT_PENDING (-1) until the GPU has passed it. flush only makes sure the GPU
+    // gets to it, as D3DGETDATA_FLUSH does: a query still being recorded is submitted, nothing waits.
+    // COcclusionQueryMgr asks again until it has the result.
     int Result(uintptr_t h, bool flush, Frame& f)
     {
         Slot* s = Get(h);
@@ -76,8 +78,7 @@ public:
         if (s->failed) return -2;
         if (f.Completed() < s->fence)
         {
-            if (!flush) return -1;
-            f.Flush();
+            if (flush && s->fence > f.fenceValue) f.Submit(Frame::ForQuery);
             if (f.Completed() < s->fence) return -1;
         }
         uint64_t n = mapped[h - 1];

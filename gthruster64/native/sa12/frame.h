@@ -34,6 +34,10 @@ public:
     uint64_t presents = 0;
     uint64_t generation = 0;            // bumps whenever the list is (re)opened: state must be set again
     uint64_t backTransitions = 0;       // bumps on every back buffer state change
+    // Lists submitted before the end of their frame, by cause, and the time spent waiting for the GPU
+    // in them (a submit for a query does not wait). Logged every 10 s.
+    enum Cause { ForQuery, ForReadPixels, ForTextureLock, ForUploads, ForMode, Causes };
+    uint64_t submits[Causes] = {}, submitWaitTicks = 0;
 
     const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync, bool isWindowed)
     {
@@ -69,7 +73,7 @@ public:
 
     void Destroy()
     {
-        if (queue) Idle();
+        Drain();
         for (auto& b : back) b.Reset();
         depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
@@ -143,14 +147,26 @@ public:
         Wait(frameFence[(slot + Frames - 2) % Frames]);
     }
 
-    // Submits what is recorded and waits for it (large uploads mid-frame); the list reopens on use.
-    void Flush()
+    // Submits what is recorded so far without waiting; the list reopens on use. The frame goes on in
+    // the same allocator and upload memory, which start over only once the GPU is past the frame.
+    void Submit(Cause why)
     {
         if (!open) return;
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
-        Idle();
+        queue->Signal(fence.Get(), ++fenceValue);
+        submits[why]++;
+    }
+    // Submits what is recorded and waits for it (pixels read back, large uploads within a frame).
+    void Flush(Cause why)
+    {
+        if (!open) return;
+        Submit(why);
+        LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+        Wait(fenceValue);
+        QueryPerformanceCounter(&t1);
+        submitWaitTicks += uint64_t(t1.QuadPart - t0.QuadPart);
         alloc[slot]->Reset();
     }
     // The fence value the frame being recorded will signal.
@@ -163,7 +179,6 @@ public:
     {
         vsync = waitVsync; windowed = isWindowed;
         if (!w || !h || (w == width && h == height)) return nullptr;
-        Flush();
         Idle();
         for (auto& b : back) b.Reset();
         depth.Reset();
@@ -173,11 +188,21 @@ public:
 
     void BackTo(D3D12_RESOURCE_STATES s) { ToState(s); }
 
+    // Waits until the GPU has finished everything recorded. What is recorded is submitted first: its
+    // fence value (Pending) must not pass while the list still has to run.
     void Idle()
     {
         if (!fence) return;
+        Flush(ForMode);
         queue->Signal(fence.Get(), ++fenceValue);
         Wait(fenceValue);
+    }
+    // Before the device's objects are released: the open list is dropped and the GPU waited for.
+    void Drain()
+    {
+        if (!fence) return;
+        if (open) { list->Close(); open = false; }
+        Idle();
     }
 
 private:
