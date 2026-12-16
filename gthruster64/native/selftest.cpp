@@ -781,6 +781,7 @@ static bool TestDispShadow()
 #include "loadprof.h"
 #include "readahead.h"
 #include "packcache.h"
+#include "imgresize.h"
 // Loading screen: the engine's own repaint (153FB0) and Repaint() run in the installed
 // engine.dll against the same recording objects and must make the same calls, less the two
 // left out on purpose. Then the hooks go into the installed modules and are driven: rate
@@ -1180,6 +1181,118 @@ static bool TestPackCache()
            entries.size(), static_cast<double>(total) / 1048576.0, plain.ms, plain.worst, first.ms, first.worst, again.ms, again.worst);
     printf("%s\n", fakeload::g_text.c_str());
     printf("pack cache: %s\n", bad ? "FAILED" : "ok");
+    return !bad;
+}
+
+// Image scaling: the game's own resources.dll scales pictures before and after the redirect;
+// every byte of the result must be the same, for every filter and with other rounding modes.
+static bool TestImageResize()
+{
+    namespace ir = imgresize;
+    using packtest::Now;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: image resize: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto r = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\resources.dll"));
+    SetDllDirectoryW(nullptr);
+    if (r && !ir::HasAvx2()) { printf("image resize: SKIPPED, no AVX2\n"); return true; }
+    const char* why = ir::Check(r);
+    expect(!why, why ? why : "");
+    if (why) { if (r) printf("  code hash 0x%016llX\n", ir::HashCode(r)); printf("image resize: FAILED\n"); return false; }
+
+    auto make = reinterpret_cast<void* (*)(int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)>(r + 0x9770);
+    auto drop = reinterpret_cast<void (*)(void*)>(r + 0xBDC0);
+    auto scale = reinterpret_cast<void* (*)(void*, uint32_t, uint32_t, int)>(r + 0xDDF0);
+    auto bits = reinterpret_cast<unsigned char* (*)(void*)>(r + ir::RvaBits);
+    auto pitch = reinterpret_cast<uint32_t (*)(void*)>(r + ir::RvaPitch);
+    uint32_t seed = 1;
+    auto rnd = [&] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    auto picture = [&](uint32_t w, uint32_t h, uint32_t bpp, int kind)
+    {
+        void* p = make(1, w, h, bpp, 0xFF0000, 0xFF00, 0xFF);
+        unsigned char* b = bits(p);
+        const uint32_t n = pitch(p);
+        for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < n; x++)
+            b[size_t(y) * n + x] = static_cast<unsigned char>(kind == 0 ? rnd() : kind == 1 ? x / 4 + y * (x & 3) : (rnd() & 1) * 255);
+        return p;
+    };
+    struct Case { uint32_t w, h, bpp, tw, th; int kind, filter; unsigned csr; };
+    std::vector<Case> cases;
+    static const uint32_t sizes[][2] = { { 1, 1 }, { 1, 300 }, { 300, 1 }, { 3, 5 }, { 127, 65 }, { 512, 512 }, { 637, 358 }, { 1000, 47 } };
+    static const uint32_t targets[][2] = { { 1, 1 }, { 2, 1 }, { 4, 4 }, { 64, 64 }, { 128, 512 }, { 512, 128 }, { 1024, 1024 }, { 637, 64 }, { 64, 358 } };
+    for (auto& s : sizes) for (auto& t : targets) for (int k = 0; k < 3; k++) cases.push_back({ s[0], s[1], 32, t[0], t[1], k, 2, 0x1F80 });
+    for (int f = 0; f < 6; f++) for (unsigned rc : { 0x1F80u, 0x3F80u, 0x5F80u, 0x7F80u }) { cases.push_back({ 301, 203, 32, 64, 128, 0, f, rc }); cases.push_back({ 301, 203, 32, 512, 256, 2, f, rc }); }
+    cases.push_back({ 301, 203, 24, 64, 128, 0, 2, 0x1F80 });
+    cases.push_back({ 301, 203, 8, 64, 128, 0, 2, 0x1F80 });
+    auto run = [&](const std::vector<Case>& list)
+    {
+        std::vector<std::vector<unsigned char>> out;
+        seed = 2463534242u;
+        for (auto& c : list)
+        {
+            void* p = picture(c.w, c.h, c.bpp, c.kind);
+            const unsigned saved = _mm_getcsr();
+            _mm_setcsr(c.csr);
+            void* q = scale(p, c.tw, c.th, c.filter);
+            _mm_setcsr(saved);
+            out.emplace_back();
+            if (q) { out.back().assign(bits(q), bits(q) + size_t(pitch(q)) * c.th); drop(q); }
+            drop(p);
+        }
+        return out;
+    };
+    auto same = [&](const std::vector<std::vector<unsigned char>>& a, const std::vector<std::vector<unsigned char>>& b)
+    {
+        for (size_t i = 0; i < a.size(); i++) if (a[i] != b[i] || a[i].empty())
+        {
+            printf("  case %zu: %ux%u %u bit to %ux%u, filter %d\n", i, cases[i].w, cases[i].h, cases[i].bpp, cases[i].tw, cases[i].th, cases[i].filter);
+            return false;
+        }
+        return true;
+    };
+    auto plain = run(cases);
+    // what a material does: to a power of two, then every mip level from that picture
+    struct Time { double pot = 1e9, mips = 1e9; };
+    auto time = [&]
+    {
+        Time t;
+        void* p = picture(1280, 720, 32, 0);
+        for (int n = 0; n < 5; n++)
+        {
+            double t0 = Now();
+            void* q = scale(p, 2048, 1024, 2);
+            double t1 = Now();
+            for (uint32_t w = 1024, h = 512; w; w /= 2, h = h > 1 ? h / 2 : 1) drop(scale(q, w, h, 2));
+            double t2 = Now();
+            drop(q);
+            t.pot = (std::min)(t.pot, t1 - t0); t.mips = (std::min)(t.mips, t2 - t1);
+        }
+        drop(p);
+        return t;
+    };
+    Time before = time();
+    expect(!ir::Install(r), "installed");
+    expect(ir::Check(r) != nullptr, "and not installed twice");
+    const uint64_t p0 = ir::g_passes;
+    expect(same(plain, run(cases)), "every byte as the game makes it");
+    expect(ir::g_passes > p0 + cases.size(), "by the new passes");
+    expect(ir::g_left >= 2, "other pictures go to the game's");
+    Time after = time();
+    {
+        std::atomic<int> wrong{ 0 };
+        std::vector<std::thread> ts;
+        void* p = picture(700, 500, 32, 0);
+        void* want = scale(p, 1024, 512, 2);
+        for (int t = 0; t < 4; t++) ts.emplace_back([&] { for (int i = 0; i < 25; i++) { void* q = scale(p, 1024, 512, 2); if (memcmp(bits(q), bits(want), 1024 * 512 * 4)) wrong++; drop(q); } });
+        for (auto& t : ts) t.join();
+        expect(!wrong, "from several threads at once");
+        drop(p); drop(want);
+    }
+    ir::Remove();
+    const uint64_t p1 = ir::g_passes;
+    expect(!ir::Check(r) && same(plain, run(cases)) && ir::g_passes == p1, "removal restores the calls");
+    printf("image resize: %zu pictures%s; 1280x720 to 2048x1024: %.1f ms, now %.1f; its mip levels: %.1f ms, now %.1f (best of 5)\n",
+           cases.size(), bad ? ", FAILED" : " with the same bytes", before.pot, after.pot, before.mips, after.mips);
     return !bad;
 }
 
@@ -2706,7 +2819,7 @@ int wmain(int argc, wchar_t** argv)
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones();
     bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
-    bool loadOk = TestLoadScreen() & TestReadAhead() & TestPackCache() & TestLoadProf();
+    bool loadOk = TestLoadScreen() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();
     bool jitOk = TestJitStat();

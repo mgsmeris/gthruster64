@@ -827,3 +827,49 @@ give the engine's answer in every case.
 
 New timers: "load: material .vmt read (find)" (the LoadVMTFile call at 1BAD5) and
 "load: material precache (shader, textures)" (CMaterial vtable slot AE168).
+
+## Steam callbacks and network messages: where their hitches go (2026-12-16)
+
+Measured: game-thread stack samples of bench-20261216-054518 (0.2.27, public server), the part under
+CSteam3Client::RunFrame (engine+A3870) and under CL_ReadPackets (engine+9C850), frames over the spike
+threshold only. Sampled CPU time: waits are not in it, and time inside Windows file calls counts as one.
+
+| Inside | RunFrame, 1,796 ms | CL_ReadPackets, 1,751 ms |
+|---|---|---|
+| Picture files made into materials: scaling | 816 | 415 |
+| the same: PNG/JPG decoding | 172 | 309 |
+| the same: texture download, material, rest | 138 | 236 |
+| Model rebuild in game.MountGMA (client+D8610) | 574 | - |
+| Lua itself (interpreter, compiled code, library) | 24 | 365 |
+| Engine and client code outside Lua (entities, prediction) | 12 | 362 |
+| Other functions called from Lua | 6 | 64 |
+| Steam itself | 32 | 0 |
+| File system outside the above | 23 | 0 |
+
+File time, from the engine profiler in the hitch lines of the same run: RunFrame 171 ms in opens (111 ms of
+it in 20 opens outside Lua, about 5.5 ms each) and 103 ms in reads, of 1,460 ms; CL_ReadPackets 42 ms in
+opens and 99 ms in reads, of 1,191 ms. The two sources count different frames, so do not add them.
+
+JSON, string conversion, net.Read* and decompression do not show up. In bench-20261215-170457 the
+scaling was 1,641 of 2,642 ms in RunFrame; CL_ReadPackets loaded no pictures there.
+
+`Material("x.png")` and `AddonMaterial` go to resources.dll 3EF0 -> 1F00. It decodes the file with
+FreeImage, scales it to a power of two, and RegenerateTextureBits (2DF0) scales every mip level again
+from that full picture. CResizeEngine (16FE0) does this in scalar doubles: 13200 along the rows, 17580
+along the columns, weights from 12E40.
+
+Change (`image_resize`, `gthruster64/native/imgresize.h`): the four calls of the two passes go to AVX2
+versions on several threads, for 32-bit pictures; the rest stays with the game's functions. The sums are
+formed in the same order, so the bytes are the same. Offline (selftest, the installed resources.dll):
+266 pictures identical over six filters and four rounding modes; 1280x720 to 2048x1024 25-38 ms before,
+5-8 ms now; its mip levels 84-114 ms before, 9-19 ms now (three runs on a busy machine).
+
+Not done:
+- Model rebuild after game.MountGMA: about 300 of the 574 ms build virtual models (datacache 18310,
+  merging the animation lists of included models). Whether the same models are rebuilt after every
+  mount is not measured. Keeping a result would need proof that no included file changed.
+- Decoding on another thread: the name is known only when the script asks, and the script can read
+  the material's size at once, so only the decoder itself could be made faster.
+- The 20 slow opens in Steam callbacks: which file they open is not recorded (diag_file_opens=1 shows it).
+- Spreading Steam callbacks over frames: the cost is inside single callbacks, so it would not shorten
+  the worst frame, and it would change the frame in which scripts see the result.

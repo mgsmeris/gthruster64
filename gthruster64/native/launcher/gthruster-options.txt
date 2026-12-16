@@ -33,6 +33,8 @@ loading_responsive=1
 loading_readahead=1
 # the compressed files inside a map are unpacked once, ahead of time on other threads, instead of on every read
 pack_cache=1
+# PNG and JPG files that scripts turn into materials are scaled with AVX2 on several threads, same pixels
+image_resize=1
 shaderapi_d3d12=0
 # with shaderapi_d3d12: constant buffers reused while unchanged; passes without a pixel shader (WriteZ, DepthWrite) drawn depth-only
 shaderapi_constant_reuse=1

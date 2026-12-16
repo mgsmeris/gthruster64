@@ -27,6 +27,7 @@
 #include "loadscreen.h"
 #include "readahead.h"
 #include "packcache.h"
+#include "imgresize.h"
 #include "lookupcache.h"
 #include "texstream.h"
 #include "meshstage.h"
@@ -2598,6 +2599,35 @@ static void RemoveLoading()   // at hand-over to a newer instance
     g_loadOn = g_readAheadOn = g_packCacheOn = false;
 }
 
+// ---- Image files that become materials (imgresize.h) --------------------------------------
+// Option image_resize=1. resources.dll comes with the client; asked again until it is there.
+static bool g_imgResizeOn;
+static void InstallImageResizeOnce()
+{
+    static bool tried;
+    if (tried || !OptionOn("image_resize")) return;
+    auto r = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"resources.dll"));
+    if (!r) return;
+    tried = true;
+    const char* why = imgresize::Install(r);
+    g_imgResizeOn = !why;
+    Log("image resize: %s%s", why ? "not installed: " : "on", why ? why : "");
+}
+static void RemoveImageResize()   // at hand-over to a newer instance
+{
+    if (g_imgResizeOn) imgresize::Remove();
+    g_imgResizeOn = false;
+}
+static void LogImageResize()
+{
+    static uint64_t lastPasses, lastTicks, lastLeft;
+    const uint64_t passes = imgresize::g_passes, ticks = imgresize::g_ticks, left = imgresize::g_left;
+    if (!g_imgResizeOn || (passes == lastPasses && left == lastLeft)) return;
+    LARGE_INTEGER q; QueryPerformanceFrequency(&q);
+    Log("image resize (30 s): %llu passes in %.1f ms, %llu left to the game", passes - lastPasses, static_cast<double>(ticks - lastTicks) * 1000.0 / static_cast<double>(q.QuadPart), left - lastLeft);
+    lastPasses = passes; lastTicks = ticks; lastLeft = left;
+}
+
 // ---- console banner ---------------------------------------------------------------------
 // Printed in the game's console once per map load, through tier0's coloured print, so the
 // player can see that the module is active and which parts are switched on. Game thread.
@@ -2645,6 +2675,7 @@ R"(  |___/)",
         { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
         { g_loadOn && loadscreen::g_responsive, "responsive loading", "loading screen keeps moving" },
         { g_readAheadOn,          "load read-ahead",         "files read before the load needs them" },
+        { g_imgResizeOn,          "image resize",            "picture files scaled on several threads" },
         { true,                   "power throttling opt-out", "full clock speed" },
         { true,                   "hitch report",            "gthruster64-dll.log" },
     };
@@ -2786,12 +2817,14 @@ static DWORD WINAPI Main(LPVOID)
             if (g_newVm) { NewVmPcallHook(false); NewVmJitAbort(nullptr); NewVmGcTimer(nullptr); }   // the module stays loaded
             RemoveLookupCache();
             RemoveLoading();
+            RemoveImageResize();
             Sleep(100);   // let a PcallPre already running on the game thread finish
             Log("handing over to a newer instance");
             ReleaseMutex(owner);
             return 0;
         }
         InstallLoadingOnce();
+        InstallImageResizeOnce();
         void* iface = nullptr;
         lua_State* L = ClientState(iface);
         if (!L && g_why != lastWhy) { lastWhy = g_why; Log("%s", g_why); }
@@ -2813,6 +2846,7 @@ static DWORD WINAPI Main(LPVOID)
             LogBigAlloc();
             LogLookupCache();
             LogMatCache();
+            LogImageResize();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L && !g_newVm)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
