@@ -403,6 +403,10 @@ static void Layout()
     int y = 108;
     if (s)
     {
+        // rows closer together where the list would not fit on the screen
+        RECT area{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+        const int rows = int(Features().size()) + 1, rest = 108 + 30 * (int(u.headers.size()) + 1) + 10 + 44 + 40;
+        const int pitch = rows * 24 + rest <= area.bottom - area.top ? 24 : 20;
         size_t row = 0, header = 0;
         for (size_t i = 0; i < Features().size(); i++)
         {
@@ -412,10 +416,10 @@ static void Layout()
                 SetWindowPos(u.headers[header++], nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
                 y += 22;
             }
-            SetWindowPos(u.checks[row], nullptr, 24, y, 230, 22, SWP_NOZORDER);
-            SetWindowPos(u.notes[row], nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
+            SetWindowPos(u.checks[row], nullptr, 24, y, 230, pitch - 2, SWP_NOZORDER);
+            SetWindowPos(u.notes[row], nullptr, 260, y + 3, Width - 276, pitch - 4, SWP_NOZORDER);
             row++;
-            y += 24;
+            y += pitch;
         }
         y += 8;
         SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
@@ -438,6 +442,15 @@ static void Layout()
     RECT r{ 0, 0, Width, y + 44 };
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST);
     SetWindowPos(u.wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+}
+
+// Settings is much taller than the countdown: moves the window up where it would run off the screen.
+static void KeepOnScreen()
+{
+    RECT area{}, r{};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0) || !GetWindowRect(g_ui.wnd, &r) || r.bottom <= area.bottom) return;
+    LONG top = area.bottom - (r.bottom - r.top);
+    SetWindowPos(g_ui.wnd, nullptr, r.left, top > area.top ? top : area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
 static void ShowStates(const std::vector<Option>& st)
@@ -476,7 +489,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         {
         case IdStart: u.result = 1; DestroyWindow(h); return 0;
         case IdWithout: u.result = 2; DestroyWindow(h); return 0;
-        case IdSettings: u.settingsOpen = true; u.deadline = 0; Layout(); Tick(); return 0;
+        case IdSettings: u.settingsOpen = true; u.deadline = 0; Layout(); KeepOnScreen(); Tick(); return 0;
         case IdDefaults: ShowStates(RecommendedStates()); SendMessageW(u.overlay, BM_SETCHECK, BST_CHECKED, 0); return 0;
         case IdSave:
             for (size_t i = 0; i < u.checks.size(); i++) u.states[i].on = SendMessageW(u.checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED;

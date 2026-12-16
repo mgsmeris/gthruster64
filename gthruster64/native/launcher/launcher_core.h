@@ -613,9 +613,32 @@ inline const std::vector<Feature>& Features()
         { "large_block_allocator", L"Faster big allocations", L"large memory blocks reused, not reallocated", Group::Recommended, true },
         { "texture_lowres", L"Textures load low-res first", L"less stutter when new textures appear", Group::Recommended, true },
         { "model_staging", L"Faster model building", L"less stutter when models spawn", Group::Recommended, true },
+        { "loading_responsive", L"Responsive loading", L"the loading screen keeps moving", Group::Recommended, true },
+        { "loading_readahead", L"Faster repeat loading", L"files of maps you loaded before are read ahead", Group::Recommended, true },
+        { "light_cache", L"Faster static lighting", L"lights out of view are skipped", Group::Recommended, true },
+        { "light_styles", L"Faster light styles", L"only lights with a style are visited", Group::Recommended, true },
+        { "disp_shadows", L"Faster terrain shadows", L"shadow step on displacements rewritten", Group::Recommended, true },
+        { "physics_isqrt", L"Faster physics maths", L"inverse square root, same results", Group::Recommended, true },
+        { "material_cache", L"Faster material lookup", L"known material names skip the string work", Group::Recommended, true },
+        { "ents_getall", L"Faster ents.GetAll", L"entity table built directly", Group::Recommended, true },
+        { "trace_results", L"Faster trace results", L"util.Trace* result tables filled directly", Group::Recommended, true },
         { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
+        { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
         { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
         { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },
+        { "shadow_stats", L"Shadow report", L"shadow counts in the log", Group::Diagnostics, false },
+    };
+    return list;
+}
+// Switches that only change how another switch's feature works and do nothing while that one
+// is off. Set in the file, not on the Settings screen.
+struct Dependent { const char* key; const char* parent; };
+inline const std::vector<Dependent>& DependentSwitches()
+{
+    static const std::vector<Dependent> list = {
+        { "jit_coverage", "lua_vm" }, { "gc_udata_move", "lua_vm" }, { "gc_pacing", "lua_vm" },
+        { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
+        { "shaderapi_warmup", "shaderapi_d3d12" },
     };
     return list;
 }

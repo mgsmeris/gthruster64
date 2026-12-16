@@ -433,7 +433,7 @@ extern "C" void GcRecordTsc(uint64_t i, uint64_t t)
     }
 }
 
-static bool OptionIs(const char* key, char v);
+static bool OptionOn(const char* key);
 static bool g_gcPacing;   // gc_pacing: the new VM's collector works in small steps (lua-stability-plan, step 2)
 static double CalibrateTsc()
 {
@@ -486,7 +486,7 @@ static void PatchGcSites()
         NewVmGcTimer(OnVmGcPhase);
         Log("GC timing: inside the new VM (%d phases)", NvPhases);
         // paced with time bounds per step and per frame; HitchCheck tells it when a frame begins
-        g_gcPacing = !OptionIs("gc_pacing", '0');
+        g_gcPacing = OptionOn("gc_pacing");
         NewVmGcPace(g_gcPacing, g_tscMs);
         Log("GC pacing: %s", g_gcPacing ? "on" : "off (gc_pacing=0)");
     }
@@ -629,7 +629,7 @@ static bool g_gcWorkerOn;   // gc_worker: the collector also works while the fra
 static void InstallGcWorkerOnce()   // game thread, between frames; after PatchGcSites
 {
     static bool tried;
-    if (tried || !OptionIs("gc_worker", '1')) return;
+    if (tried || !OptionOn("gc_worker")) return;
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
@@ -1696,12 +1696,12 @@ static void LogBones()
 
 // Shadow drawing counters (shadowstat.h): calls, queued decals and time of RenderShadows.
 static unsigned char* g_shadowAt;   // engine base while installed
-static bool OptionIs(const char* key, char v);
+static bool OptionOn(const char* key);
 
 static void InstallShadowStatOnce()   // game thread, between frames
 {
     static bool tried;
-    if (tried || OptionIs("shadow_stats", '0')) return;
+    if (tried || !OptionOn("shadow_stats")) return;
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     const char* why = en ? shadowstat::CheckSite(en) : "engine.dll not loaded";
@@ -1725,7 +1725,7 @@ static unsigned char* g_dispShadowAt;   // engine base while installed
 static void InstallDispShadowOnce()   // game thread, between frames: no shadow list is being built
 {
     static bool tried;
-    if (tried || OptionIs("disp_shadows", '0')) return;
+    if (tried || !OptionOn("disp_shadows")) return;
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     const char* why = en ? dispshadow::CheckSite(en) : "engine.dll not loaded";
@@ -1742,7 +1742,7 @@ static unsigned char* g_lightCacheAt;   // engine base while installed
 static void InstallLightCacheOnce()   // game thread, between frames: no light cache entry is being built
 {
     static bool tried;
-    if (tried || OptionIs("light_cache", '0')) return;
+    if (tried || !OptionOn("light_cache")) return;
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     const char* why = en ? lightcache::CheckSite(en) : "engine.dll not loaded";
@@ -1759,7 +1759,7 @@ static unsigned char* g_lightStylesAt;   // engine base while installed
 static void InstallLightStylesOnce()   // game thread, between frames: no light cache lookup is running
 {
     static bool tried;
-    if (tried || OptionIs("light_styles", '0')) return;
+    if (tried || !OptionOn("light_styles")) return;
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     const char* why = en ? lightstyles::CheckSite(en) : "engine.dll not loaded";
@@ -1784,7 +1784,7 @@ static unsigned char* g_entsGetAllAt;   // client base while installed
 static void InstallEntsGetAllOnce()   // game thread, between frames: no Lua call is running
 {
     static bool tried;
-    if (tried || OptionIs("ents_getall", '0')) return;
+    if (tried || !OptionOn("ents_getall")) return;
     auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
     if (!cl) return;   // client.dll comes with the first map: try again then
     tried = true;
@@ -1815,7 +1815,7 @@ static unsigned char* g_traceResultAt;   // client base while installed
 static void InstallTraceResultOnce()   // game thread, between frames: no Lua call is running
 {
     static bool tried;
-    if (tried || OptionIs("trace_results", '0')) return;
+    if (tried || !OptionOn("trace_results")) return;
     auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
     if (!cl) return;   // client.dll comes with the first map: try again then
     tried = true;
@@ -1857,7 +1857,7 @@ static unsigned char* g_physSqrtAt;   // vphysics base while installed
 static void InstallPhysSqrtOnce()   // game thread, between frames: no physics step is running
 {
     static bool tried;
-    if (tried || OptionIs("physics_isqrt", '0')) return;
+    if (tried || !OptionOn("physics_isqrt")) return;
     tried = true;
     auto vp = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vphysics.dll"));
     const char* why = vp ? physsqrt::CheckSite(vp) : "vphysics.dll not loaded";
@@ -1883,7 +1883,7 @@ static unsigned char* g_matCacheAt;   // materialsystem base while installed
 static void InstallMatCacheOnce()   // game thread, between frames: no lookup is running
 {
     static bool tried;
-    if (tried || OptionIs("material_cache", '0')) return;
+    if (tried || !OptionOn("material_cache")) return;
     tried = true;
     auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
     const char* why = ms ? matcache::CheckSite(ms) : "materialsystem.dll not loaded";
@@ -2350,7 +2350,6 @@ static lua_State* ClientState(void*& ifaceOut)
 
 // ---- Options ------------------------------------------------------------------------------
 // gthruster-options.txt next to the module, "key=1" per line. Everything is off without it.
-// key=<v> is in gthruster-options.txt (the last line for the key counts).
 // Safe mode: the launcher found game binaries we have not tested (a GMod update) and started
 // the game with GTHRUSTER64_SAFE_MODE=1. Every feature is then off; the module only loads and logs.
 static bool SafeMode()
@@ -2393,16 +2392,16 @@ static const std::unordered_map<std::string, char>* OptionsRead()
     return m;
 }
 
-static bool OptionIs(const char* key, char v)
+// The one question a feature asks. Off in safe mode, without the file, and for a switch the
+// file does not name, so "everything off" holds in each of those cases.
+static bool OptionOn(const char* key)
 {
     if (SafeMode()) return false;
     auto* m = OptionsRead();
     if (!m) return false;
     auto it = m->find(key);
-    return it != m->end() && it->second == v;
+    return it != m->end() && it->second == '1';
 }
-
-static bool OptionOn(const char* key) { return OptionIs(key, '1'); }
 
 // For the tests: the average cost of asking for a switch (ns), and its value
 extern "C" __declspec(dllexport) double GtOptionLookupNs(const char* key, int* on)
@@ -2900,14 +2899,14 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             char why[200];
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
-            if (OptionIs("gc_udata_move", '0')) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
-            if (OptionIs("jit_coverage", '0')) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
+            if (!OptionOn("gc_udata_move")) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
+            if (!OptionOn("jit_coverage")) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
         }
         if (OptionOn("shaderapi_d3d12"))
         {
             // the material system gets the native D3D12 shader API (sa12/); shaderapidx9 if no D3D12 device can be made
-            Sa12SetSwitches(!OptionIs("shaderapi_constant_reuse", '0'), !OptionIs("shaderapi_depth_only_draws", '0'));
-            Sa12SetWarmup(!OptionIs("shaderapi_warmup", '0'), nullptr);
+            Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"));
+            Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
             char why[200];
             HMODULE pinned;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
@@ -2932,7 +2931,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             HMODULE pinned;
             d12::g_log = [](const char* line) { Log("%s", line); };
             d12::g_threaded = OptionOn("render_d3d12_thread");   // D3D12 work on a thread of its own (command stream)
-            if (!OptionIs("render_d3d12_lists", '0'))            // D3D12 command lists built by emitter threads
+            if (OptionOn("render_d3d12_lists"))            // D3D12 command lists built by emitter threads
                 d12::g_listThreads = int((std::min)(2u, (std::max)(1u, std::thread::hardware_concurrency() / 4)));
             d3dl::g_replace = [](IDirect3D9* sys) -> IDirect3D9* { return new d12::Direct3D9(sys); };
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))

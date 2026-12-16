@@ -5,9 +5,45 @@
 #include <cstdio>
 #include "telemetry.h"
 #include "profiler.h"
+#include <string>
+
+// In a process of its own (the switches are read once): loads the module next to an options
+// file and returns which of the three switches answer "on", as bits; 64 when it cannot ask.
+static int AskSwitches(const char* dll)
+{
+    HMODULE m = LoadLibraryA(dll);
+    auto ask = m ? reinterpret_cast<double (*)(const char*, int*)>(GetProcAddress(m, "GtOptionLookupNs")) : nullptr;
+    int bits = ask ? 0 : 64, on = 0;
+    if (ask)
+    {
+        ask("light_cache", &on);  bits |= on ? 1 : 0;     // =1 in the file
+        ask("disp_shadows", &on); bits |= on ? 2 : 0;     // =0 in the file
+        ask("trace_results", &on); bits |= on ? 4 : 0;    // not in the file
+    }
+    TerminateProcess(GetCurrentProcess(), bits);
+    return bits;
+}
+static int RunAskSwitches(const std::string& dll, const char* safe)
+{
+    char self[MAX_PATH]; GetModuleFileNameA(nullptr, self, MAX_PATH);
+    std::string cmd = "\"" + std::string(self) + "\" --switches \"" + dll + "\"";
+    SetEnvironmentVariableA("GTHRUSTER64_SAFE_MODE", safe);
+    STARTUPINFOA si{ sizeof si }; PROCESS_INFORMATION pi{};
+    DWORD code = 128;
+    if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+    {
+        if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 129);
+        WaitForSingleObject(pi.hProcess, 5000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    SetEnvironmentVariableA("GTHRUSTER64_SAFE_MODE", nullptr);
+    return int(code);
+}
 
 int main(int argc, char** argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "--switches")) return AskSwitches(argv[2]);
     if (argc < 2) { printf("usage: telemetrytest <gthruster64-ingame.dll>\n"); return 2; }
     HMODULE m = LoadLibraryA(argv[1]);
     if (!m) { printf("telemetrytest: FAIL: module not loaded (%lu)\n", GetLastError()); return 1; }
@@ -53,6 +89,27 @@ int main(int argc, char** argv)
         double ns = cost ? cost("diag_jit", &on) : -1;
         char d[96]; snprintf(d, sizeof d, "feature switch lookup: %.1f ns per call (diag_jit=%d)", ns, on);
         check(cost && ns >= 0 && ns < 1000.0, d);
+    }
+    {
+        // a switch is on only when the file says 1; safe mode (an untested game build) turns all off
+        char t[MAX_PATH]; GetTempPathA(MAX_PATH, t);
+        std::string dir = std::string(t) + "gthruster64-switches-" + std::to_string(GetCurrentProcessId()), dll = dir + "\\gthruster64-ingame.dll";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        bool ready = CopyFileA(argv[1], dll.c_str(), FALSE) != 0;
+        FILE* f = nullptr;
+        if (!fopen_s(&f, (dir + "\\gthruster-options.txt").c_str(), "w") && f) { fputs("light_cache=1\ndisp_shadows=0\n", f); fclose(f); }
+        int normal = ready ? RunAskSwitches(dll, nullptr) : -1, safe = ready ? RunAskSwitches(dll, "1") : -1;
+        char d[128]; snprintf(d, sizeof d, "only a switch set to 1 is on; 0 and missing are off (answers %d)", normal);
+        check(normal == 1, d);
+        snprintf(d, sizeof d, "safe mode: every switch is off (answers %d)", safe);
+        check(safe == 0, d);
+        WIN32_FIND_DATAA fd; HANDLE h2 = FindFirstFileA((dir + "\\*").c_str(), &fd);
+        if (h2 != INVALID_HANDLE_VALUE)
+        {
+            do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileA((dir + "\\" + fd.cFileName).c_str()); while (FindNextFileA(h2, &fd));
+            FindClose(h2);
+        }
+        RemoveDirectoryA(dir.c_str());
     }
     printf(fail ? "telemetrytest: FAIL (%d)\n" : "telemetrytest: PASS\n", fail);
     fflush(stdout);

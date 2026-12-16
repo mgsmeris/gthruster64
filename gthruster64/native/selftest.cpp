@@ -2271,7 +2271,7 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
 {
     int bad = 0;
     auto expect = [&](bool ok, const std::string& what) { printf("  new VM: %s: %s\n", ok ? "ok" : "FAIL", what.c_str()); bad += !ok; };
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\ngc_udata_move=1\ngc_pacing=1\n");
     if (dir.empty()) return 2;
     HMODULE mod = LoadLibraryW((dir + L"/gthruster64-ingame.dll").c_str());
     if (!mod) { printf("module load failed %lu\n", GetLastError()); return 2; }
@@ -2372,7 +2372,7 @@ static int LaunchProbe()
 // thread (which also runs the loader's process initialisation), then resume the main thread.
 static bool TestLaunch(const wchar_t* moduleDir)
 {
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\njit_coverage=1\ngc_udata_move=1\ngc_pacing=1\n");
     if (dir.empty()) return false;
     std::wstring dll = dir + L"\\gthruster64-ingame.dll";
     wchar_t self[MAX_PATH];
