@@ -97,6 +97,7 @@ bool Material::setSource(std::unique_ptr<VmtDoc> source) {
     source_ = std::move(source);
     precachedVars_ = buildVars();
     precached_ = precachedVars_;
+    if (precached_) buildProxies();
     return precachedVars_;
 }
 
@@ -291,7 +292,12 @@ void Material::DeleteIfUnreferenced() {
     if (refCount_ <= 0 && !error_) dict_.destroy(this);
 }
 
+void Material::buildProxies() {
+    if (source_) proxies_.build(dict_.proxyHost(), this, name_, *source_);
+}
+
 void Material::Uncache(bool preserveVars) {
+    proxies_.release();
     if (!preserveVars) {
         vars_.clear();
         paramPointers_.clear();
@@ -303,6 +309,7 @@ void Material::Uncache(bool preserveVars) {
 void Material::Precache() {
     if (!precachedVars_) PrecacheVars();
     precached_ = precachedVars_;
+    if (precached_ && proxies_.empty()) buildProxies();
 }
 
 bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {

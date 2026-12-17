@@ -663,3 +663,55 @@ Each fact below is marked V when the REA call that produced it was preceded by `
 4. The error material's definition (`Wireframe`, `$color [1 0 1]`) is a stand-in; the stock one was not read.
 5. `$fallbackmaterial`, the undecoded conditional tokens, `SetVecComponentValue`, and `CreateMaterial` on a duplicate name need REA against the stock code.
 6. The `NameTable` is single-thread; worker-thread readers (3.2) need a seqlock or a snapshot.
+
+## 12. Phase 7 status: the rest of the surface
+
+Sources are in `gthruster64/native/matsys/`; `build-matsys-p7.cmd` builds and runs `p7test.exe` (172 checks, all
+passing; every slot a foreign DLL calls is called through the raw vtable). Stock facts below are from the stock
+materialsystem.dll (sha256 2f26f006...e788), read offline from the file with a disassembler because the shared
+REA session kept switching to other targets.
+
+### 12.1 What exists
+
+| Part | Files | Binary that forces the layout |
+|---|---|---|
+| ICvar (34 slots), ConCommandBase / ConCommand / ConVar with the x64 layout (vptr 0, next 8, registered 0x10, name 0x18, help 0x20, flags 0x28; ConVar: IConVar vptr 0x30, parent 0x38, default 0x40, string 0x48, length 0x50, float 0x54, int 0x58, min 0x5C/0x60, max 0x64/0x68, change callback 0x70, GMod override string 0x78, size 0x80) | `gmod/icvar.h`, `convar.h/.cpp` | engine.dll (it registers, reads and sets them) |
+| The 77 console objects and their change callbacks, the 66-name dxsupport whitelist and its apply function | `console.h/.cpp`, `console_census.inc` (generated from `docs/gmod-materialsystem-cvars.md`) | engine.dll and every cfg/launch-option user |
+| `COLORCORRECTION_VERSION_1`, 29 slots, 64-bit handles | `color_correction.h/.cpp` | client.dll (colorcorrectionmgr) |
+| `CMorphMgr` (17 slots) and `IMorph` (6 slots), data side | `morph.h/.cpp` | studiorender (ours) and the shader API |
+| Proxy factory hookup and per-material proxy sets | `material_proxies.h/.cpp`, `Material`, `MaterialDict::proxyHost` | client.dll (IMaterialProxy, IMaterialProxyFactory) |
+| `MaterialSystem_Config_t` (0x7C bytes, defaults equal to the stock bytes at RVA 0xDB080) | `gmod/material_config.h` | engine.dll and the game DLLs (read by offset) |
+| Slots 55/56 and the GMod-only 120-125, 128 | `system_tail.h/.cpp` | client.dll / server.dll |
+
+Not done here: the `VMaterialSystemStub001` stub (not in the P7 brief), `UpdateConfig` / `OverrideConfig` cvar logic
+(slots 15 and 16: not decoded), the KeyValues bridge implementation (KeyValues is a tier1 type; the integration
+supplies `ProxyKeyValuesBridge`), the drawing side of the morph accumulation pass and of the colour-correction blend
+pass (both belong to the render backend and are reached through `MorphHost` / `ColorCorrectionHost`).
+
+### 12.2 The GMod-only IMaterialSystem slots
+
+| Slot | Stock address | Meaning | Evidence |
+|---|---|---|---|
+| 120 | 0x1C820 | `FlushIfRenderQueueTooLarge()`: when the render context's call queue is over its limit it prints "Render queue too large, flushing! ...", waits for the async job and flushes the context | the string and the context-slot calls in the body |
+| 121 | 0x1CA20 | `TextureExistsByName(const char*)`: the texture dictionary lookup of the texture manager (its slot 35) | forwards to 0x4E570 which compares the dictionary index with 0xFFFF |
+| 122 | 0x1C980 | `IsMissing(const char*)`: lookup in the missing-material tree | body walks the tree at +0x3C0 |
+| 123 | 0x1C910 | `GetErrorMaterialRealTimeVersion()`: the error material's slot 94, or null | loads the error material global and calls vtable +0x2F0 |
+| 124 | 0x1C9C0 | `NoteMissing(const char*)`: insert into the missing tree when absent | the insert half of the lookup in 122 |
+| 125 | 0x1C3B0 | `ClearMissing(bool unloadUnreferenced)`, stock symbol name `GMOD_ClearMissing`: clears the list; with the flag also uncaches unused materials, and with `gmod_unload_test` set removes unreferenced ones first; prints "GMOD_ClearMissing during multicore!" when threaded | the string, the cvar read, the call to slot 66 |
+| 128 | 0x1CA10 | `SetFlag(bool)`: stores a byte at +0x2003030, initial value 1 (constructor at 0x1628B) | a scan of all of .text finds only those two writes and no reader; callers in engine.dll or client.dll were not scanned |
+
+`mat_proxy` going from non-zero to zero uses slot 125 with `false`, then slots 65 and 67 and the shader-object
+release and restore of the shader utility; `ConsoleHost::proxyModeDisabled` carries that.
+
+### 12.3 Decisions and open points
+
+- MSVC lays the overloads of an interface out in reverse declaration order within the first class that declares
+  them; every interface here is declared as the SDK does and the slot numbers are asserted in `p7test` by raw
+  vtable calls (colour correction `GetLookupWeight(int)` is slot 5, the handle form 6; `IConVar::SetValue` int,
+  float, string are secondary slots 0, 1, 2).
+- The ConVar here does not register itself through a static list; `MaterialConsole::registerAll` registers every
+  object it owns through the engine's ICvar and `unregisterAll` removes them by DLL identifier.
+- Names of CMorphMgr slots 10, 11 and 13 and of IMorph slots 3 and 4 are by behaviour only; CMorphMgr slot 0
+  forwards to slot 65 of an object in the global at 0x2108AB0 whose purpose is not resolved.
+- `Material::HasProxy` and `CallBindProxy` are real now; proxies are built when a material is precached and
+  released on `Uncache`. The proxy teardown through `DeleteProxy` was not seen in the stock binary and is assumed.

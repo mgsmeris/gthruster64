@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "gmod/imaterial.h"
+#include "material_proxies.h"
 #include "material_var.h"
 #include "shader_catalog.h"
 #include "vmt.h"
@@ -60,7 +61,7 @@ public:
     bool IsAlphaTested() override { return flag(1u << 8); }
     bool IsVertexLit() override { return false; }
     VertexFormat_t GetVertexFormat() const override { return 0; }
-    bool HasProxy() const override { return false; }
+    bool HasProxy() const override { return !proxies_.empty(); }
     bool UsesEnvCubemap() override { return false; }
     bool NeedsTangentSpace() override { return false; }
     bool NeedsPowerOfTwoFrameBufferTexture(bool = true) override { return false; }
@@ -91,7 +92,7 @@ public:
     const char* GetShaderName() const override { return shaderName_.c_str(); }
     void DeleteIfUnreferenced() override;
     bool IsSpriteCard() override { return false; }
-    void CallBindProxy(void*) override {}
+    void CallBindProxy(void* renderable) override { proxies_.bind(renderable); }
     IMaterial* CheckProxyReplacement(void*) override { return this; }
     void RefreshPreservingMaterialVars() override;
     bool WasReloadedFromWhitelist() override { return false; }
@@ -147,6 +148,7 @@ private:
     bool flag(uint32_t bit) const;
     void setFlags(uint32_t flags);
     bool buildVars();
+    void buildProxies();
     MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
     MaterialVar* findOwnVar(std::string_view name) const;
     void rebuildParamPointers();
@@ -156,6 +158,7 @@ private:
     std::string textureGroup_;
     std::string shaderName_;
     std::unique_ptr<VmtDoc> source_;
+    MaterialProxySet proxies_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     int refCount_ = 0;
