@@ -476,15 +476,44 @@ Built (`native/sr`): `studio_front.*` (all 53 slots; `DrawModelInfo` to `DrawArg
 
 Tests (`fronttest.exe`): stock vtable 53 of 53; 20000 random lighting cases bit-identical to a literal transliteration of the stock sequences (both slots, flags 0..7, 0..5 lights); front called through the vtable by slot index; six draws each after one `AddDecal` give exactly 1+2+3+4+5+5 decal meshes with a limit of five, equal inline and on workers; shadow passes open and close once per draw, equal inline and on workers; the DLL links.
 
-Honest limits:
+Honest limits of this round (what the fourth round, 11.6, replaced is struck there):
 
-- Decal projection is functional, not stock (`0x1800082E0`, `0x180005260`, `0x18005E500` unread).
-- Eye basis is from the stock code at `0x1800251AD`-`0x180025546`; the iris scale and the config eye shift are not traced, so `eyes.cpp` is unverified numerically.
-- Debug line shapes and colours are ours.
 - The A2 and data-cache provider in `sr_main.cpp` fails `Connect` honestly until those DLLs exist; the front is exercised through `attach` with fakes.
 
-### 11.5 Left
+### 11.5 Left (before the fourth round)
 
-- `GetTriangles` (slot 43) is a no-op; static prop baked colour meshes (`ColorMeshInfo`) are not supported; the stock flashlight pass `0x18000DA50` is unidentified; the BeginFrame eye-glint regenerator (`0x180024B30`) is not done; `studio_queue_mode`, `r_hwmorph` and the other cvars are not registered.
-- The engine.dll and client.dll slot-caller survey (Q4: ten engine `GetHardwareData` sites, client `0xEF8E0` and `0x53AFC0`) is not done.
+- `GetTriangles` (slot 43), static prop colour meshes, the flashlight pass, the eye-glint regenerator, the cvars, the caller survey and the debug shapes: see 11.6 for what was done and what is still open.
 - The A1 compute pass for the weight stage and the CPU fallback's dynamic mesh output are A1/A2 work.
+
+### 11.6 Fourth round: stock decals, eyes, colour meshes, flashlight, cvars, survey
+
+Tests call the stock DLL itself (`stock_dll.h`: the file is found through the game folder, its SHA-256 is checked, the pure functions are called through a fake `this`) and compare every bit.
+
+Decals (read from `0x180005260`, `0x180007650`, `0x18000AF40`, `0x18000ABA0`, `0x18000BD70`, `0x180005D80`, `0x1800074E0`, `0x18000A9B0`, `0x180005020`, `0x1800079B0`, `0x18000B780`; `0x18005E500` is `R_AddVertexToMesh`, the hardware vertex pack, already covered by `vertex_format.cpp`):
+
+- The decal is not ray traced: it is centred on the ray's start and projected orthographically along the delta. Stock `AddDecal` takes two more floats (the scale of the texture coordinates), now in the slot signature, the proxy and the replay.
+- Basis: normal = normalise(-delta); right = normalise(cross(up, normal)), with an odd fallback when that is shorter than 0.001; rows right, normal x right, normal. Decal to bone matrices are `ConcatTransforms` in the compiled SSE order. `VectorNormalize` is `v * (1 / (length + 1.1920929e-07))`.
+- Per vertex: facing test (weighted `n . row2 >= 0.1`), planar coordinates `((m1 y + m0 x) + m2 z) + m3` weighted over the bones, depth test only with `noPokeThru`, texture coordinates `0.5 * x / radius / scale + 0.5`. Per triangle: all three vertices must face the decal, one must be in range, the three clip codes must share no bit; models with more than one bone or with flexes draw the whole original triangle, others are clipped (Sutherland-Hodgman, order u low, u high, v low, v high) and emitted as a fan. The new vertex's normal is the normalised position (a stock bug, kept).
+- Meshes with `NO_DECAL`, translucent meshes of a two pass model and meshes without vertices receive no decals. Eviction: global `1.5 x maxDecals`, per model `maxDecals`, per mesh 0x800 indices; a draw over 0x7FFF indices is skipped.
+- Tests against the stock functions: basis and decal-to-bone matrices (4000 cases, 572 refused by both), facing (40000), planar and depth (40000), clipping (20000): 0 differ. The planar sum order had to be matched to the compiled one (the translation joins the z term first).
+- Not ported: the `$modelmaterial` substitution (needs a material lookup in A2); decals are built once on the root LOD, not per LOD; the per model and global counts apply to operations (misses count); strips are emitted `(a, b, c)`, stock emits `(a, c, b)` for even strip triangles (strip groups are rare).
+
+Eyes (`0x1800250A0`, called per eyeball; the table of the procedural texture at `0x1800A8310`):
+
+- The shift is `sign(coordinate) * shift + coordinate` per axis with the config's `eyeShiftX/Y/Z`; the scale is `1 / irisScale + eyeSize` in double precision, times `boneScale / sqrt(3)` (`0.5773672`) when positive, then reciprocal; the planes are `-scale * axis` with the offset `0.5 - dot(origin, plane)`. When `bEyeMove` is clear the view direction is the eyeball's own forward vector, negated.
+- 20000 random eyeballs, bones, targets and configs: 0 differ from the stock function.
+- `BeginFrame`'s regenerator (`0x180024B30`) creates the 32x32 render target `_rt_eyeglint` and the procedural texture `proc_eyeglint` (group "Model textures", regenerator `0x180023AA0`, which draws the glint list built by `0x180024610` through `0x180024040`), and loads `vgui/black`. Not ported: it needs an A2 procedural texture and render target API.
+
+Static prop colour meshes: the engine sums `numVertices` over the groups of every mesh to check the lighting file (`.vhv`) against the model; `model_finish.cpp` keeps the .vtx's counts for that. The colour mesh of mesh `i` of the LOD is now handed to A2 as a `ColorStream` (`setColorStream`, default no-op for a backend without per vertex lighting) before the groups of that mesh and released after the last one; the index is the flat mesh index of the LOD, which is what `CColorMeshData::CreateResource` (engine.dll string at `0x1803CB858`) allocates. Not checked against a running game.
+
+Flashlight (`0x18000DA50`): per shadow entry whose first field is null (`AddShadow` without a material) it sets the flashlight state on the render context (`+0x428`: state copy, matrix copy, depth texture) and draws the model's own materials through `0x1800082E0`. `AddShadow` copies the 0x98 byte flashlight state and the 0x40 byte matrix (`0x18005FC30`). Done in `recordShadows`; tested by counting that the model's meshes are drawn once more.
+
+Cvars: `studio_queue_mode` (default "1", change callback `0x1800650C0`) and `r_hwmorph` (default "1", FCVAR_CHEAT), registered through the verified x64 `ConVar` of `matsys/convar.*` (copied from the material system rewrite branch; the review dedupes). `studio_queue_mode` selects the drawer's mode between frames; `r_hwmorph` is registered and inert (one flex path, the GPU's).
+
+Caller survey: `sr/tools/slot_callers.py <module>` finds the global the module stores `VStudioRender025` in and lists every call through a slot of it, with the containing function from the exception table. engine.dll: slot 29 (DrawModel) in `0x180104450` and `0x1801079A4`; slot 30 in `0x180104B80` and `0x1801063E0`; slots 14 and 15 (ambient light queries) in `0x1801DEE78`, `0x1801E0647`, `0x1801E02C0`, `0x1801E4D40`; slots 35 to 38 in `0x18010392D`, `0x180103C6F`, `0x18010372A`, `0x180103DBE`, `0x1801091B9`; slot 39 (AddShadow) in `0x180150CF2`; slots 44 and 45 in `0x1801169B8`, `0x18011EC10`, `0x1801224C8`, `0x1801EC9F0`. client.dll: slot 43 (GetTriangles) only in `0x1800EFA4A` (inside `0xEF8E0`); slots 47 to 51 in `0x1800B6EC0`, `0x1800BFF30`, `0x1802F4152`, `0x1800BFE49`, `0x1801BBEE6`, `0x1800BFE6D`, `0x1800A2EB9`; slot 33 in `0x1800BFD21`, `0x1800BFD67`; slots 22 and 23 in `0x18053AF2C`, slots 13, 20, 21 and 29 in `0x18053B13A`. Calls made through a copied pointer outside a 40 instruction window are not seen.
+
+Still open:
+
+- `GetTriangles` (slot 43, stock `0x180027200`): the output is two nested `CUtlVector`s of the caller (a batch is the material, a vertex vector of 0x54 byte records and an index vector, stride 0x48; bone matrices at output +0x20 through `0x1800043F0`), per mesh, from the .vvd's mesh-local vertices (position, normal, tangent, texture coordinates, weights, bones) and the .vtx's origMeshVertID indices with strips converted to lists. Needs the mesh-local vertex ids and tangents kept at prepare time and the tier0 allocator to grow the caller's vectors; the only client user is `0xEF8E0`.
+- Debug line shapes and colours (`0x18000EC00` is in materialsystem.dll in the analysis session that was open; the studiorender functions were not located) remain ours.
+- The eye-glint regenerator and the `$modelmaterial` decal substitution (A2 API needed).
