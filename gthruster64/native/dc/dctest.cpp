@@ -375,6 +375,7 @@ void testStockScene(const Options& options) {
     };
     {
         const shim::Replayer plain = replayOn(Mutation{});
+        shim::g_dumpReplay = false;
         std::printf("  replayed %llu calls on the second image, %zu differences\n", static_cast<unsigned long long>(plain.calls()),
                     plain.mismatches().size());
         for (size_t i = 0; i < plain.mismatches().size() && i < 12; ++i) {
@@ -441,6 +442,7 @@ int main(int argc, char** argv) {
         if (arg == "-v") g_verbose = true;
         else if (arg == "--trace") dctest::g_traceScene = true;
         else if (arg == "--trace-replay") shim::g_traceReplay = true;
+        else if (arg == "--dump") shim::g_dumpReplay = true;
         else if (arg == "--models" && i + 1 < argc) options.models = static_cast<size_t>(std::atoi(argv[++i]));
     }
 

@@ -19,6 +19,16 @@ namespace g64dc {
 namespace shim {
 
 inline bool g_traceReplay = false;   // prints each call before it is made, to find where a crash happened
+inline bool g_dumpReplay = false;    // prints each recorded call with its arguments and recorded outcome
+
+template <class T>
+void dumpArg(const T& value) {
+    if constexpr (std::is_same_v<T, const char*>) std::printf(" \"%s\"", value ? value : "(null)");
+    else if constexpr (std::is_same_v<T, float>) std::printf(" %g", value);
+    else if constexpr (std::is_pointer_v<T>) std::printf(" %s", value ? "ptr" : "null");
+    else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) std::printf(" %lld", static_cast<long long>(value));
+    else std::printf(" out");
+}
 
 struct Mismatch {
     uint64_t seq = 0;
@@ -165,6 +175,12 @@ void Replayer::call(const conform::Rec& rec, R (*)(A...)) {
     if (rd.malformed()) {
         report(rec, "malformed record");
         return;
+    }
+    if (g_dumpReplay) {
+        std::printf("    %s::%s(", I == kIfaceMdl ? "mdl" : I == kIfaceStudio ? "studio" : "datacache", slotNameOf(I, S));
+        std::apply([](const A&... a) { (dumpArg(a), ...); }, args);
+        std::printf(" ) -> scalar %lld ptr %d image %d/%llu text %s\n", static_cast<long long>(expected.scalar), expected.hasPointer && expected.pointerValue != 0,
+                    expected.image.present, static_cast<unsigned long long>(expected.image.size), expected.hasText ? expected.text.c_str() : "-");
     }
     Shim& target = *targets_[I];
     Outcome fresh;
