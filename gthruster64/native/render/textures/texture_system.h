@@ -1,0 +1,123 @@
+// Owns the textures, the stand-ins and the streaming work.
+#pragma once
+#include "texture.h"
+
+namespace g64tex {
+
+struct TextureSystemConfig {
+    const G64Core* core = nullptr;
+    ID3D12Device* device = nullptr;
+    GpuUploader* uploader = nullptr;
+    const FileOpener* files = nullptr;
+    uint64_t frameUploadBudget = 16ull << 20;    // bytes of mips started per frame
+    uint32_t tailMaxDimension = 32;              // the first load covers every mip up to this size
+    int picmip = 0;
+};
+
+struct TextureStats {
+    uint64_t texturesLoaded = 0, texturesFailed = 0;
+    uint64_t mipsUploaded = 0, bytesUploaded = 0;
+    uint64_t jobsDeferred = 0;
+    uint32_t chainsActive = 0;
+};
+
+class TextureSystem {
+public:
+    // Null when the stand-ins cannot be made.
+    static std::unique_ptr<TextureSystem> create(const TextureSystemConfig& config);
+    ~TextureSystem();
+
+    // ---- creating textures (game thread). Every one returns the texture with one reference.
+    // `name` is the path under materials/ without the extension; the same normalised name gives the same texture.
+    Texture* loadFile(std::string_view name, std::string_view group);
+    Texture* findLoaded(std::string_view name) const;
+    Texture* createProcedural(std::string_view name, std::string_view group, uint32_t width, uint32_t height, ImageFormat format,
+                              uint32_t flags);
+    // The mips are `mips` levels of `format` data packed from the largest down, `bytes` long in all.
+    Texture* createFromBits(std::string_view name, std::string_view group, uint32_t width, uint32_t height, int mips,
+                            ImageFormat format, const uint8_t* bits, size_t bytes, uint32_t flags);
+    Texture* createRenderTarget(std::string_view name, std::string_view group, const RenderTargetDesc& desc);
+
+    void release(Texture* texture);                       // drops one reference; the texture stays until swept or removed
+    void removeIfUnreferenced(Texture* texture);          // the DeleteIfUnreferenced rule
+    // Recreates the render targets whose size follows the back buffer.
+    void onBackBufferResized(int width, int height);
+
+    // ---- frame work (game thread)
+    void beginFrame(uint64_t frame);
+    // Applies finished uploads and frees dead textures. Cheap when idle.
+    void pump();
+    void setLoading(bool loading) { loading_.store(loading, std::memory_order_relaxed); }
+    void setPicmip(int picmip) { picmip_.store(picmip, std::memory_order_relaxed); }
+    // Waits until no chain is running and every upload has been applied (tests, shutdown).
+    bool waitForIdle(uint32_t timeoutMs);
+
+    TextureView standIn(StandInKind kind) const;
+    ID3D12Device* device() const { return config_.device; }
+    GpuUploader& uploader() const { return *config_.uploader; }
+    const G64Core* core() const { return config_.core; }
+    int backBufferWidth() const { return backWidth_; }
+    int backBufferHeight() const { return backHeight_; }
+    uint64_t frame() const { return frame_.load(std::memory_order_relaxed); }
+    int picmip() const { return picmip_.load(std::memory_order_relaxed); }
+    TextureStats stats() const;
+
+    // Normalises a name as the game does for lookups: lower case, forward slashes, no extension.
+    static std::string normalizeName(std::string_view name);
+
+private:
+    friend class Texture;
+    enum Step { StepHeader, StepTail, StepMip };
+    struct Publication {
+        Texture* texture;
+        uint32_t firstMip;
+        uint64_t fence;
+    };
+    struct Deferred {
+        Texture* texture;
+        int mip;
+    };
+
+    explicit TextureSystem(const TextureSystemConfig& config) : config_(config) {}
+    bool createStandIns();
+    Texture* adopt(std::unique_ptr<Texture> texture);
+    void startChain(Texture& texture);
+    void submitStep(Texture& texture, Step step, int mip);
+    static void runJob(void* context);
+    void runStep(Texture& texture, Step step, int mip);
+    void stepHeader(Texture& texture);
+    void stepTail(Texture& texture);
+    void stepMip(Texture& texture, int mip);
+    bool uploadMips(Texture& texture, int firstMip, int lastMip);
+    void finishChain(Texture& texture);
+    void failTexture(Texture& texture, const char* reason);
+    void addPublication(Texture& texture, uint32_t firstMip, uint64_t fence);
+    uint32_t chooseBaseMip(const VtfInfo& info) const;
+    G64Priority priorityFor(const Texture& texture) const;
+    bool createFileResources(Texture& texture);
+    bool createRenderTargetResources(Texture& texture, int width, int height);
+    void sweep();
+    void log(const char* format, ...) const;
+
+    TextureSystemConfig config_;
+    std::atomic<uint64_t> frame_{0};
+    std::atomic<bool> loading_{false};
+    std::atomic<int> picmip_{0};
+    int backWidth_ = 1920, backHeight_ = 1080;
+
+    mutable std::mutex mutex_;                                  // textures_, byName_
+    std::vector<std::unique_ptr<Texture>> textures_;
+    std::unordered_map<std::string, Texture*> byName_;
+
+    std::mutex publicationMutex_;
+    std::vector<Publication> publications_;
+    std::mutex deferredMutex_;
+    std::vector<Deferred> deferred_;
+    std::atomic<uint64_t> frameBytes_{0};
+
+    std::atomic<uint32_t> activeChains_{0};
+    std::atomic<uint64_t> loaded_{0}, failed_{0}, mipsUploaded_{0}, bytesUploaded_{0}, deferredCount_{0};
+    std::unique_ptr<GpuTexture> standIns_[static_cast<size_t>(StandInKind::Count)];
+};
+
+}   // namespace g64tex
