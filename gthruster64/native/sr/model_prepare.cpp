@@ -468,9 +468,11 @@ private:
         return vertex;
     }
 
-    // A bone of a flexed vertex gets the next decal slot the first time it is seen (slot 0 stays free).
-    static void registerDecalBones(const VertexBones& bones, LodData* lod) {
+    // A bone with a non-zero weight on a flexed vertex gets the next decal slot the first time it is seen, in the order of
+    // the vertex's bone slots (slot 0 stays free). Stock 0x18005FFA0 skips bones whose weight is exactly zero.
+    static void registerDecalBones(const VertexBones& bones, const SourceVertex& vertex, LodData* lod) {
         for (int k = 0; k < bones.count; ++k) {
+            if (vertex.weight[k] == 0.0f) continue;
             int32_t& slot = lod->decalBoneRemap[bones.bone[k]];
             if (slot < 0) slot = ++lod->decalBoneCount;
         }
@@ -481,7 +483,7 @@ private:
         const uint32_t meshVertex = groupMeshVertex_[groupVertex];
         const auto first = std::lower_bound(context.flexes->begin(), context.flexes->end(), meshVertex,
                                             [](const FlexEntry& entry, uint32_t id) { return entry.meshVertex < id; });
-        if (first != context.flexes->end() && first->meshVertex == meshVertex) registerDecalBones(groupBones_[groupVertex], lod);
+        if (first != context.flexes->end() && first->meshVertex == meshVertex) registerDecalBones(groupBones_[groupVertex], groupVertices_[groupVertex], lod);
         for (auto entry = first; entry != context.flexes->end() && entry->meshVertex == meshVertex; ++entry)
             lod->flexDeltas.push_back({runVertex, entry->flexDesc, entry->record, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
     }

@@ -57,18 +57,19 @@ size_t accumulateFlexes(std::span<const FlexDelta> deltas, std::span<const FlexR
             for (size_t d = i; d < end; ++d) {
                 const FlexDelta& delta = deltas[d];
                 const float speed = static_cast<float>(delta.speed) * kByteToUnit;
-                const float side = static_cast<float>(delta.side) * kByteToUnit;
                 const float own = speed * (activation.weight - activation.delayedWeight) + activation.delayedWeight;
                 const float pair = speed * (activation.pairWeight - activation.pairDelayedWeight) + activation.pairDelayedWeight;
-                const float blended = (pair - own) * side + own;
+                // Stock 0x18000C850 and the wrinkle variant 0x18000CB40 scale the side byte after the subtraction:
+                // ((pair - own) * side) * (1/255) + own. Both variants use the same blend and the same operation order.
+                const float blended = (pair - own) * static_cast<float>(delta.side) * kByteToUnit + own;
                 MorphDelta& target = out[delta.vertex];
-                target.position.x = blended * delta.position.x * flex.scale + target.position.x;
-                target.position.y = blended * delta.position.y * flex.scale + target.position.y;
-                target.position.z = blended * delta.position.z * flex.scale + target.position.z;
-                target.normal.x = blended * delta.normal.x * flex.scale + target.normal.x;
-                target.normal.y = blended * delta.normal.y * flex.scale + target.normal.y;
-                target.normal.z = blended * delta.normal.z * flex.scale + target.normal.z;
-                if (flex.wrinkle) target.wrinkle = blended * delta.wrinkle * flex.scale + target.wrinkle;
+                target.position.x = blended * (delta.position.x * flex.scale) + target.position.x;
+                target.position.y = blended * (delta.position.y * flex.scale) + target.position.y;
+                target.position.z = blended * (delta.position.z * flex.scale) + target.position.z;
+                target.normal.x = blended * (delta.normal.x * flex.scale) + target.normal.x;
+                target.normal.y = blended * (delta.normal.y * flex.scale) + target.normal.y;
+                target.normal.z = blended * (delta.normal.z * flex.scale) + target.normal.z;
+                if (flex.wrinkle) target.wrinkle = blended * (delta.wrinkle * flex.scale) + target.wrinkle;
             }
         }
         i = end;
