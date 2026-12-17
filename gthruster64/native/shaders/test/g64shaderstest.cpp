@@ -56,6 +56,38 @@ void Check(HRESULT hr, const char* what)
 
 // ---------------------------------------------------------------------------- scene data
 
+// What the frame and the pass choose that no material does: fog, destination alpha uses, HDR, and
+// the draw's skinning and vertex lighting.
+struct Environment
+{
+    enum class Fog { Off, Range, Height };
+    Fog fog = Fog::Off;
+    bool depthToAlpha = false;
+    bool waterFogToAlpha = false;
+    bool hdr = false;
+    bool skinned = false;
+    int dynamicLights = 0;
+    bool staticLight = false;
+};
+
+constexpr float FogEndOverRange = 0.4f, WaterPlaneZ = 0.5f, FogMaxDensity = 0.9f, RangeFogOverRange = 2.5f, HeightFogOverRange = 8.0f;
+constexpr float FogColorLinear[3] = { 0.7f, 0.3f, 0.2f };
+constexpr float DestAlphaDepthScale = 1.2f;
+
+void FogParamsOf(const Environment& env, float (&out)[4])
+{
+    if (env.fog == Environment::Fog::Off)
+    {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
+    out[0] = FogEndOverRange;
+    out[1] = WaterPlaneZ;
+    out[2] = FogMaxDensity;
+    out[3] = env.fog == Environment::Fog::Height ? HeightFogOverRange : RangeFogOverRange;
+}
+
+
 struct Vertex
 {
     float position[3];
@@ -66,6 +98,11 @@ struct Vertex
     float tangentS[3];
     float tangentT[3];
     float uv2[2];
+    uint8_t specular[4];          // stock COLOR1: the baked vertex lighting
+    float staticLight[3];         // the same, as g64shaders reads it
+    float boneWeights[4];
+    uint8_t boneIndices[4];       // g64shaders: index of bone 0, 1, 2
+    uint8_t boneIndicesD3D[4];    // the stock D3DCOLOR order: bytes 2, 1, 0 are bones 0, 1, 2
 };
 constexpr UINT VertexStride = sizeof(Vertex);
 
@@ -82,11 +119,15 @@ std::array<Vertex, 6> MakeQuad()
     for (int i = 0; i < 4; i++)
     {
         const Corner& c = corners[i];
+        const uint8_t baked[3] = { uint8_t(70 + 60 * (c.x > 0)), uint8_t(100 + 40 * (c.y > 0)), uint8_t(150 - 50 * (c.x > 0)) };
+        const float weights[4][2] = { { 1.0f, 0.0f }, { 0.2f, 0.5f }, { 0.3f, 0.3f }, { 0.0f, 1.0f } };
         float nx = c.x * 0.45f, ny = c.y * 0.35f, nz = -1.0f;
         const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-        v[i] = { { c.x, c.y, 0.5f }, { nx / len, ny / len, nz / len }, { c.c[0], c.c[1], c.c[2], c.c[3] },
+        v[i] = { { c.x, c.y, 0.5f + 0.2f * c.x + 0.1f * c.y }, { nx / len, ny / len, nz / len }, { c.c[0], c.c[1], c.c[2], c.c[3] },
                  { (c.x + 1) * 0.5f, (1 - c.y) * 0.5f }, { (c.x + 1) * 0.5f * 0.9f + 0.05f, (1 - c.y) * 0.5f * 0.9f + 0.05f },
-                 { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0 } };
+                 { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0 },
+                 { baked[0], baked[1], baked[2], 0 }, { baked[0] / 255.0f, baked[1] / 255.0f, baked[2] / 255.0f },
+                 { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 } };
     }
     return { v[0], v[1], v[2], v[0], v[2], v[3] };
 }
@@ -359,8 +400,6 @@ D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
     rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE |
                                (alphaWrite ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0u);
     rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-    rt.SrcBlendAlpha = D3D12_BLEND_ONE;
-    rt.DestBlendAlpha = D3D12_BLEND_ZERO;
     rt.BlendEnable = mode != g64::BlendMode::None;
     switch (mode)
     {
@@ -370,6 +409,9 @@ D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
     case g64::BlendMode::InvAlphaAdd: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
     default:                          rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ZERO; break;
     }
+    // Direct3D 9 blends the alpha channel with the colour factors.
+    rt.SrcBlendAlpha = rt.SrcBlend;
+    rt.DestBlendAlpha = rt.DestBlend;
     return desc;
 }
 
@@ -563,6 +605,22 @@ constexpr float AmbientCube[6][4] = {
     { 0.2f, 0.2f, 0.3f, 0 }, { 0.6f, 0.7f, 0.9f, 0 }, { 0.3f, 0.1f, 0.4f, 0 },
 };
 
+// Dynamic lights: a point light, a spot light and a directional light, in the stock LightInfo layout.
+constexpr int TestLightCount = 3;
+constexpr float TestLights[TestLightCount][5][4] = {
+    { { 0.9f, 0.7f, 0.5f, 0 }, { 0, 0, 0, 0 }, { 0.4f, 0.3f, -1.0f, 0 }, { 0, 0, 0, 0 }, { 1.0f, 0.2f, 0.1f, 0 } },
+    { { 0.3f, 0.6f, 0.9f, 0 }, { 0.1f, -0.2f, 0.9746f, 1 }, { -0.3f, 0.2f, -1.5f, 0 }, { 1.5f, 0.9f, 0.6f, 3.3333f }, { 1.0f, 0.1f, 0.05f, 0 } },
+    { { 0.5f, 0.4f, 0.2f, 1 }, { -0.5f, 0.3f, 0.8124f, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 1.0f, 0, 0, 0 } },
+};
+
+// Bones as the stock cModel registers hold them: register r of bone b gives output component r from
+// (x, y, z, 1). Bone 0 is the identity, so an unskinned draw is unaffected.
+constexpr float TestBones[3][3][4] = {
+    { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } },
+    { { 0.96f, 0.28f, 0, 0.05f }, { -0.28f, 0.96f, 0, -0.04f }, { 0, 0, 1, 0.02f } },
+    { { 1.1f, 0, 0.1f, -0.03f }, { 0, 0.9f, 0, 0.06f }, { 0, 0.1f, 1.0f, -0.02f } },
+};
+
 // The vertex shader registers every stock shader reads: c0 and c1 of common_vs_fxc.h, the eye,
 // the identity view projection, cModel[0] at c58 (identity), the fog parameters (no fog) and the ambient cube.
 void SetCommonVertexConstants(D9Constants& vs)
@@ -578,9 +636,12 @@ void SetCommonVertexConstants(D9Constants& vs)
     SetRegister(vs, 16, 0, 0, 0, 0);
     for (int i = 0; i < 6; i++)
         SetRegister(vs, 21 + i, AmbientCube[i][0], AmbientCube[i][1], AmbientCube[i][2], 0);
-    SetRegister(vs, 58, 1, 0, 0, 0);
-    SetRegister(vs, 59, 0, 1, 0, 0);
-    SetRegister(vs, 60, 0, 0, 1, 0);
+    for (int b = 0; b < 3; b++)
+        for (int r = 0; r < 3; r++)
+            SetRegister(vs, 58 + 3 * b + r, TestBones[b][r][0], TestBones[b][r][1], TestBones[b][r][2], TestBones[b][r][3]);
+    for (int l = 0; l < TestLightCount; l++)
+        for (int k = 0; k < 5; k++)
+            SetRegister(vs, 27 + 5 * l + k, TestLights[l][k][0], TestLights[l][k][1], TestLights[l][k][2], TestLights[l][k][3]);
 }
 
 // ---------------------------------------------------------------------------- drawing both ways
@@ -621,6 +682,12 @@ void InputElementsFor(uint32_t attributes, std::vector<D3D12_INPUT_ELEMENT_DESC>
     if (attributes & g64::VertexColor) add("COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
     if (attributes & g64::VertexTexCoord0) add("TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
     if (attributes & g64::VertexTexCoord1) add("TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
+    if (attributes & g64::VertexStaticLight) add("COLOR", 1, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, staticLight));
+    if (attributes & g64::VertexBones)
+    {
+        add("BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, boneWeights));
+        add("BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, offsetof(Vertex, boneIndices));
+    }
 }
 
 struct OurResult
@@ -633,7 +700,7 @@ struct OurResult
 };
 
 OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::MaterialParams& params, const g64::ShaderConfig& config,
-                   const g64::DrawVariant& variant, bool srgbTarget)
+                   const g64::DrawVariant& variant, const Environment& env, bool srgbTarget)
 {
     OurResult result;
     g64::PreparedMaterial material;
@@ -660,14 +727,32 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
         (&frame.viewProj.row[i].x)[i] = 1.0f;
     frame.eyePosWaterZ = { EyePos[0], EyePos[1], EyePos[2], -1000.0f };
     frame.lightScale = { 1.0f, LightmapScale, 1.0f, 1.0f };
+    float fogParams[4];
+    FogParamsOf(env, fogParams);
+    frame.fogParams = { fogParams[0], fogParams[1], fogParams[2], fogParams[3] };
+    frame.fogColor = { FogColorLinear[0], FogColorLinear[1], FogColorLinear[2], DestAlphaDepthScale };
     g64::ObjectConstants object{};
     for (int i = 0; i < 4; i++)
         (&object.world.row[i].x)[i] = 1.0f;
     object.entityColor = { 1, 1, 1, 1 };
+    object.drawState.x = env.fog == Environment::Fog::Height ? G64_FOG_HEIGHT : G64_FOG_RANGE;
+    object.drawState.y = env.depthToAlpha ? 1 : 0;
+    object.drawState.z = env.waterFogToAlpha ? 1 : 0;
     g64::LightingConstants lighting{};
     for (int i = 0; i < 6; i++)
         lighting.ambientCube[i] = { AmbientCube[i][0], AmbientCube[i][1], AmbientCube[i][2], 0 };
     g64::BoneConstants bones{};
+    for (int b = 0; b < 3; b++)
+        for (int r = 0; r < 3; r++)
+            bones.bones[b * 3 + r] = { TestBones[b][r][0], TestBones[b][r][1], TestBones[b][r][2], TestBones[b][r][3] };
+    for (int l = 0; l < TestLightCount; l++)
+    {
+        const auto& in = TestLights[l];
+        lighting.lights[l] = { { in[0][0], in[0][1], in[0][2], in[0][3] }, { in[1][0], in[1][1], in[1][2], in[1][3] },
+                               { in[2][0], in[2][1], in[2][2], in[2][3] }, { in[3][0], in[3][1], in[3][2], in[3][3] },
+                               { in[4][0], in[4][1], in[4][2], in[4][3] } };
+    }
+    lighting.lightState.x = uint32_t(env.dynamicLights);
 
     std::vector<ComPtr<ID3D12PipelineState>> pipelines;
     result.pixels = RenderTo(scene.gpu, srgbTarget, [&](ID3D12GraphicsCommandList* list) {
@@ -696,7 +781,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
             for (uint32_t t = 0; t < pass.textureCount; t++)
             {
                 const g64::TextureBinding& b = pass.textures[t];
-                uint64_t pool = b.texture;
+                uint64_t pool = b.texture + b.frame;   // the pool holds frame n of a texture right after it
                 if (b.texture == 0)
                 {
                     switch (b.standard)
@@ -715,6 +800,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
             ID3D12DescriptorHeap* heaps[] = { scene.gpu.SrvHeap(), scene.gpu.SamplerHeap() };
             list->SetDescriptorHeaps(2, heaps);
             list->SetGraphicsRootConstantBufferView(0, UploadBytes(scene.gpu, &frame, sizeof(frame)));
+            object.drawState.w = pass.state.fog == g64::FogMode::Black ? 1 : 0;
             list->SetGraphicsRootConstantBufferView(1, UploadBytes(scene.gpu, &object, sizeof(object)));
             list->SetGraphicsRootConstantBufferView(2, UploadBytes(scene.gpu, pass.constants, std::max<size_t>(pass.constantBytes, 16)));
             list->SetGraphicsRootConstantBufferView(3, UploadBytes(scene.gpu, &lighting, sizeof(lighting)));
@@ -755,6 +841,9 @@ Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
                 if (n == "POSITION") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, position));
                 else if (n == "NORMAL") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, normal));
                 else if (n == "COLOR" && index == 0) add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+                else if (n == "COLOR" && index == 1) add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, specular));
+                else if (n == "BLENDWEIGHT") add(DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, boneWeights));
+                else if (n == "BLENDINDICES") add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, boneIndicesD3D));
                 else if (n == "TEXCOORD" && index == 0) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
                 else if (n == "TEXCOORD" && index == 1) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
                 else if (n == "TEXCOORD" && index == 2) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv2));
@@ -829,12 +918,28 @@ std::string Flag(const char* name, bool value) { return std::string(name) + "=" 
 
 float Linear(float v) { return std::pow(v, 2.2f); }
 
+// The pixel shader fog registers of the stock shaders: where each puts the fog parameters, the fog colour (black
+// for the additive passes) and the water fog and depth alpha controls.
+void SetReferenceFog(ReferencePass& r, const Environment& env, int fogParamsRegister, bool fogToBlack)
+{
+    float params[4];
+    FogParamsOf(env, params);
+    SetRegister(r.ps, fogParamsRegister, params[0], params[1], params[2], params[3]);
+    const bool black = fogToBlack;
+    SetRegister(r.ps, 29, black ? 0.0f : FogColorLinear[0], black ? 0.0f : FogColorLinear[1], black ? 0.0f : FogColorLinear[2], DestAlphaDepthScale);
+    SetRegister(r.vs, 16, params[0], params[1], params[2], params[3]);
+}
+
+std::string DefineValue(const char* name, int value) { return std::string(name) + "=" + std::to_string(value); }
+
+bool BlendIsAdditive(g64::BlendMode blend) { return blend == g64::BlendMode::AlphaAdd || blend == g64::BlendMode::Add; }
+
 struct LightmappedSpec
 {
     std::string name;
     const char* shader = "LightmappedGeneric";
     uint64_t base = PoolBaseOpaque, base2 = 0, detail = 0, envmap = 0, envmapMask = 0;
-    bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false;
+    bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false, additive = false;
     int detailMode = 0;
     float color[3] = { 1, 1, 1 };
     float alpha = 1;
@@ -846,6 +951,7 @@ struct LightmappedSpec
     float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
     float maskTransform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
     g64::BlendMode expectBlend = g64::BlendMode::None;
+    Environment env;
 };
 
 g64::MaterialParams LightmappedParams(const g64::IShader& shader, const LightmappedSpec& s, const std::vector<Image>& images)
@@ -872,13 +978,14 @@ g64::MaterialParams LightmappedParams(const g64::IShader& shader, const Lightmap
     SetParam(p, "basealphaenvmapmask", { s.baseAlphaEnvmapMask ? 1.0f : 0.0f });
     SetParam(p, "vertexcolor", { s.vertexColor ? 1.0f : 0.0f });
     SetParam(p, "alphatest", { s.alphaTest ? 1.0f : 0.0f });
+    SetParam(p, "additive", { s.additive ? 1.0f : 0.0f });
     if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
     if (!IsIdentity(s.maskTransform)) SetTransform(p, "envmapmasktransform", s.maskTransform);
     return p;
 }
 
 // lightmappedgeneric_dx9_helper.cpp, written out for the materials the test uses.
-std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s)
+std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s, const Environment& env)
 {
     ReferencePass r;
     r.vsFile = "lightmappedgeneric_vs20.fxc";
@@ -897,8 +1004,9 @@ std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s)
                     Flag("SELFILLUM", s.selfIllum), "NORMALMAPALPHAENVMAPMASK=0", "BASETEXTURENOENVMAP=0", "BASETEXTURE2NOENVMAP=0",
                     "WARPLIGHTING=0", "FANCY_BLENDING=0", "MASKEDBLENDING=0", "RELIEF_MAPPING=0", "SEAMLESS=0", "OUTLINE=0", "SOFTEDGES=0",
                     "NORMAL_DECODE_MODE=0", "NORMALMASK_DECODE_MODE=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), "FLASHLIGHT=0",
-                    Flag("FASTPATH", psFast), Flag("FASTPATHENVMAPCONTRAST", psFast && s.envmapContrast == 1), "WRITEWATERFOGTODESTALPHA=0",
-                    "PIXELFOGTYPE=0", "LIGHTING_PREVIEW=0", "WRITE_DEPTH_TO_DESTALPHA=0", "CONVERT_TO_SRGB=0" };
+                    Flag("FASTPATH", psFast), Flag("FASTPATHENVMAPCONTRAST", psFast && s.envmapContrast == 1), Flag("WRITEWATERFOGTODESTALPHA", env.waterFogToAlpha),
+                    DefineValue("PIXELFOGTYPE", env.fog == Environment::Fog::Height ? 1 : 0), "LIGHTING_PREVIEW=0", Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha),
+                    "CONVERT_TO_SRGB=0" };
 
     SetCommonVertexConstants(r.vs);
     SetRegister(r.vs, 47, s.color[0] * LightmapScale, s.color[1] * LightmapScale, s.color[2] * LightmapScale, s.alpha);
@@ -921,16 +1029,17 @@ std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s)
     SetRegister(r.ps, 10, EyePos[0], EyePos[1], EyePos[2], 0);
     SetRegister(r.ps, 12, s.color[0] * LightmapScale, s.color[1] * LightmapScale, s.color[2] * LightmapScale, s.alpha * s.alpha2);
     SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, env, 11, BlendIsAdditive(s.expectBlend));
 
     r.textures.push_back({ 0, s.base, true, false });
-    r.textures.push_back({ 1, PoolLightmap, true, false });
-    if (hasEnvmap) r.textures.push_back({ 2, s.envmap, true, true });
+    r.textures.push_back({ 1, PoolLightmap, !env.hdr, false });
+    if (hasEnvmap) r.textures.push_back({ 2, s.envmap, !env.hdr, true });
     if (hasBase2) r.textures.push_back({ 7, s.base2, true, false });
     if (hasDetail) r.textures.push_back({ 12, s.detail, s.detailMode == 1, false });
     if (hasMask) r.textures.push_back({ 5, s.envmapMask, false, false });
 
     r.blend = s.expectBlend;
-    r.alphaWrite = s.expectBlend == g64::BlendMode::None && !s.alphaTest;
+    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
     if (s.alphaTest)
     {
         r.alphaFunc = 7;   // D3DCMP_GREATEREQUAL
@@ -944,7 +1053,7 @@ struct GenericSpec
     std::string name;
     bool vertexLit = false;
     uint64_t base = PoolBaseOpaque, detail = 0, envmap = 0, envmapMask = 0;
-    bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false, halfLambert = false, blendTintByBaseAlpha = false;
+    bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false, additive = false, halfLambert = false, blendTintByBaseAlpha = false;
     int detailMode = 0;
     float color[3] = { 1, 1, 1 };
     float alpha = 1;
@@ -953,7 +1062,9 @@ struct GenericSpec
     float selfIllumTint[3] = { 1, 1, 1 };
     float detailScale = 4, detailBlend = 1, detailTint[3] = { 1, 1, 1 };
     float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    float hdrScale = 1;
     g64::BlendMode expectBlend = g64::BlendMode::None;
+    Environment env;
 };
 
 g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec& s, const std::vector<Image>& images)
@@ -979,13 +1090,15 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     SetParam(p, "vertexcolor", { s.vertexColor ? 1.0f : 0.0f });
     SetParam(p, "alphatest", { s.alphaTest ? 1.0f : 0.0f });
     SetParam(p, "halflambert", { s.halfLambert ? 1.0f : 0.0f });
+    SetParam(p, "additive", { s.additive ? 1.0f : 0.0f });
     SetParam(p, "blendtintbybasealpha", { s.blendTintByBaseAlpha ? 1.0f : 0.0f });
+    SetParam(p, "hdrcolorscale", { s.hdrScale });
     if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
     return p;
 }
 
 // vertexlitgeneric_dx9_helper.cpp, written out for the materials the test uses.
-std::vector<ReferencePass> GenericReference(const GenericSpec& s)
+std::vector<ReferencePass> GenericReference(const GenericSpec& s, const Environment& env)
 {
     ReferencePass r;
     r.vsFile = "vertexlit_and_unlit_generic_vs20.fxc";
@@ -994,8 +1107,9 @@ std::vector<ReferencePass> GenericReference(const GenericSpec& s)
     const bool vertexColor = !s.vertexLit && s.vertexColor;
     r.vsDefines = { Flag("VERTEXCOLOR", vertexColor), Flag("CUBEMAP", hasEnvmap), Flag("HALFLAMBERT", s.halfLambert), "FLASHLIGHT=0", "SEAMLESS_BASE=0",
                     "SEAMLESS_DETAIL=0", "SEPARATE_DETAIL_UVS=0", "DECAL=0", "USE_STATIC_CONTROL_FLOW=0", "DONT_GAMMA_CONVERT_VERTEX_COLOR=0",
-                    "COMPRESSED_VERTS=0", "DYNAMIC_LIGHT=0", "STATIC_LIGHT_VERTEX=0", "STATIC_LIGHT_LIGHTMAP=0", "DOWATERFOG=0", "SKINNING=0",
-                    "LIGHTING_PREVIEW=0", "MORPHING=0", "NUM_LIGHTS=0" };
+                    "COMPRESSED_VERTS=0", Flag("DYNAMIC_LIGHT", s.vertexLit && !vertexColor && env.dynamicLights > 0), Flag("STATIC_LIGHT_VERTEX", s.vertexLit && !vertexColor && env.staticLight),
+                    "STATIC_LIGHT_LIGHTMAP=0", "DOWATERFOG=0", Flag("SKINNING", env.skinned), "LIGHTING_PREVIEW=0", "MORPHING=0",
+                    DefineValue("NUM_LIGHTS", s.vertexLit ? env.dynamicLights : 0) };
     r.psDefines = { Flag("DETAILTEXTURE", hasDetail), Flag("CUBEMAP", hasEnvmap), Flag("DIFFUSELIGHTING", s.vertexLit), Flag("ENVMAPMASK", hasMask),
                     Flag("BASEALPHAENVMAPMASK", s.baseAlphaEnvmapMask), Flag("SELFILLUM", s.selfIllum && s.vertexLit), Flag("VERTEXCOLOR", vertexColor),
                     "FLASHLIGHT=0", "SELFILLUM_ENVMAPMASK_ALPHA=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0),
@@ -1012,22 +1126,25 @@ std::vector<ReferencePass> GenericReference(const GenericSpec& s)
     SetRegister(r.vs, 53, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
 
     SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), s.tintReplace);
-    SetRegister(r.ps, 1, Linear(s.color[0]), Linear(s.color[1]), Linear(s.color[2]), s.alpha);
+    const float hdrScale = env.hdr ? s.hdrScale : 1.0f;
+    SetRegister(r.ps, 1, Linear(s.color[0]) * hdrScale, Linear(s.color[1]) * hdrScale, Linear(s.color[2]) * hdrScale, s.alpha);
     SetRegister(r.ps, 2, s.envmapContrast, s.envmapContrast, s.envmapContrast, 0);
     SetRegister(r.ps, 3, s.envmapSaturation, s.envmapSaturation, s.envmapSaturation, 0);
     SetRegister(r.ps, 4, s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2], s.detailBlend);
     SetRegister(r.ps, 10, Linear(s.detailTint[0]), Linear(s.detailTint[1]), Linear(s.detailTint[2]), 0);
-    SetRegister(r.ps, 12, 0, 0, 0, 0);
+    const bool heightFog = env.fog == Environment::Fog::Height;
+    SetRegister(r.ps, 12, heightFog ? 1.0f : 0.0f, env.depthToAlpha ? 1.0f : 0.0f, env.waterFogToAlpha ? 1.0f : 0.0f, 0);
     SetRegister(r.ps, 20, EyePos[0], EyePos[1], EyePos[2], 0);
     SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, env, 21, BlendIsAdditive(s.expectBlend));
 
     r.textures.push_back({ 0, s.base, true, false });
-    if (hasEnvmap) r.textures.push_back({ 1, s.envmap, true, true });
+    if (hasEnvmap) r.textures.push_back({ 1, s.envmap, !env.hdr, true });
     if (hasDetail) r.textures.push_back({ 2, s.detail, s.detailMode != 0, false });
     if (hasMask) r.textures.push_back({ 4, s.envmapMask, false, false });
 
     r.blend = s.expectBlend;
-    r.alphaWrite = s.expectBlend == g64::BlendMode::None && !s.alphaTest;
+    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
     if (s.alphaTest)
     {
         r.alphaFunc = 7;
@@ -1039,10 +1156,13 @@ std::vector<ReferencePass> GenericReference(const GenericSpec& s)
 struct SpriteSpec
 {
     std::string name;
-    int renderMode = 2;   // 2 trans texture, 3 glow, 5 trans add
+    int renderMode = 2;   // 0 normal, 2 trans texture, 3 glow, 5 trans add, 7 trans add frame blend, 8 trans alpha add
+    float frame = 0;
     bool noSrgb = true;
     float color[3] = { 1, 1, 1 };
     float alpha = 1;
+    float hdrScale = 1;
+    Environment env;
 };
 
 g64::MaterialParams SpriteParams(const g64::IShader& shader, const SpriteSpec& s, const std::vector<Image>& images)
@@ -1053,30 +1173,66 @@ g64::MaterialParams SpriteParams(const g64::IShader& shader, const SpriteSpec& s
     SetParam(p, "nosrgb", { s.noSrgb ? 1.0f : 0.0f });
     SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
     SetParam(p, "alpha", { s.alpha });
+    SetParam(p, "hdrcolorscale", { s.hdrScale });
+    SetParam(p, "frame", { s.frame });
+    p[p.Find("basetexture")].textureFrames = 2;
     return p;
 }
 
-// sprite_dx9.cpp for the render modes the test uses.
-std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
+// One pass of sprite_dx9.cpp: the shader combos, the constant colour and the state of a render mode.
+ReferencePass SpritePass(const SpriteSpec& s, bool vertexColor, bool constantColor, const float (&constant)[4], g64::BlendMode blend, uint64_t texture)
 {
     ReferencePass r;
     r.vsFile = "sprite_vs20.fxc";
     r.psFile = "sprite_ps2x.fxc";
     const bool srgb = !s.noSrgb;
-    const bool constantColor = s.renderMode == 5;
-    const bool vertexColor = s.renderMode != 0 && s.renderMode != 5;
     r.vsDefines = { Flag("VERTEXCOLOR", vertexColor), Flag("SRGB", srgb), "DOWATERFOG=0" };
-    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("VERTEXCOLOR", vertexColor), Flag("CONSTANTCOLOR", constantColor), "HDRTYPE=0", Flag("SRGB", srgb),
-                    "SRGB_OUTPUT_ADAPTER=0", "HDRENABLED=0", "PIXELFOGTYPE=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("VERTEXCOLOR", vertexColor), Flag("CONSTANTCOLOR", constantColor), DefineValue("HDRTYPE", s.env.hdr ? 2 : 0),
+                    Flag("SRGB", srgb), "SRGB_OUTPUT_ADAPTER=0", Flag("HDRENABLED", s.env.hdr),
+                    DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0) };
     SetCommonVertexConstants(r.vs);
-    SetRegister(r.ps, 0, srgb ? Linear(s.color[0]) : s.color[0], srgb ? Linear(s.color[1]) : s.color[1], srgb ? Linear(s.color[2]) : s.color[2], s.alpha);
-    SetRegister(r.ps, 1, 1, 0, 0, 0);
+    SetRegister(r.ps, 0, constant[0], constant[1], constant[2], constant[3]);
+    const float hdrScale = s.env.hdr ? (srgb ? Linear(s.hdrScale) : s.hdrScale) : 1.0f;
+    SetRegister(r.ps, 1, hdrScale, 0, 0, 0);
     SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
-    r.textures.push_back({ 0, PoolBase, srgb, false });
+    SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetReferenceFog(r, s.env, 12, BlendIsAdditive(blend) || blend == g64::BlendMode::InvAlphaAdd);
+    r.textures.push_back({ 0, texture, srgb, false });
     r.srgbTarget = srgb;
-    r.blend = s.renderMode == 0 ? g64::BlendMode::None : s.renderMode == 2 ? g64::BlendMode::Alpha : g64::BlendMode::AlphaAdd;
+    r.blend = blend;
     r.alphaWrite = false;
-    return { r };
+    return r;
+}
+
+// sprite_dx9.cpp for the render modes the test uses.
+std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
+{
+    using g64::BlendMode;
+    const bool srgb = !s.noSrgb;
+    auto channel = [&](float v) { return srgb ? Linear(v) : v; };
+    const float color[4] = { channel(s.color[0]), channel(s.color[1]), channel(s.color[2]), s.alpha };
+    const float none[4] = {};
+    switch (s.renderMode)
+    {
+    case 0:
+        return { SpritePass(s, false, false, none, BlendMode::None, PoolBase) };
+    case 2:
+        return { SpritePass(s, true, false, none, BlendMode::Alpha, PoolBase) };
+    case 3:
+        return { SpritePass(s, true, false, none, BlendMode::AlphaAdd, PoolBase) };
+    case 5:
+        return { SpritePass(s, false, true, color, BlendMode::AlphaAdd, PoolBase) };
+    case 8:
+        return { SpritePass(s, true, false, none, BlendMode::Alpha, PoolBase), SpritePass(s, true, false, none, BlendMode::InvAlphaAdd, PoolBase) };
+    default:   // 7, the frame blend: the frame and the next one, weighted by the fraction of $frame
+    {
+        const float fraction = s.frame - std::floor(s.frame);
+        const float first = s.alpha * (1.0f - fraction), second = s.alpha * fraction;
+        const float firstColor[4] = { channel(first), channel(first), channel(first), 1.0f };
+        const float secondColor[4] = { channel(second), channel(second), channel(second), 1.0f };
+        return { SpritePass(s, false, true, firstColor, BlendMode::AlphaAdd, PoolBase), SpritePass(s, false, true, secondColor, BlendMode::AlphaAdd, PoolBase + 1) };
+    }
+    }
 }
 
 // ---------------------------------------------------------------------------- comparison
@@ -1129,15 +1285,19 @@ struct Outcome
 };
 
 Outcome RunComparison(Scene& scene, const std::string& name, const g64::IShader& shader, const g64::MaterialParams& params,
-                      const std::vector<ReferencePass>& reference, g64::BlendMode expectBlend)
+                      const std::vector<ReferencePass>& reference, g64::BlendMode expectBlend, const Environment& env)
 {
     Outcome outcome;
     try
     {
-        const g64::ShaderConfig config{};
-        const g64::DrawVariant variant{};
+        g64::ShaderConfig config{};
+        config.hdrEnabled = env.hdr;
+        g64::DrawVariant variant{};
+        variant.skinned = env.skinned;
+        variant.dynamicLights = env.dynamicLights > 0;
+        variant.staticVertexLighting = env.staticLight;
         scene.gpu.ResetUpload();
-        OurResult ours = DrawOurs(scene, shader, params, config, variant, true);
+        OurResult ours = DrawOurs(scene, shader, params, config, variant, env, true);
         for (const std::string& p : ours.problems)
             outcome.text += p + "; ";
         if (!ours.problems.empty())
@@ -1232,24 +1392,33 @@ int main(int argc, char** argv)
         gpu.ResetUpload();
 
         using g64::BlendMode;
-        auto run = [&](const std::string& name, const char* shaderName, const g64::MaterialParams& params, const std::vector<ReferencePass>& ref, BlendMode blend) {
+        auto run = [&](const std::string& name, const char* shaderName, const g64::MaterialParams& params, const std::vector<ReferencePass>& ref, BlendMode blend,
+                        const Environment& env) {
             if (!only.empty() && only != name)
                 return;
             const g64::IShader* shader = library->Find(shaderName);
-            const Outcome o = shader ? RunComparison(scene, name, *shader, params, ref, blend) : Outcome{ false, "shader not found" };
+            const Outcome o = shader ? RunComparison(scene, name, *shader, params, ref, blend, env) : Outcome{ false, "shader not found" };
             std::printf("%s %s: %s\n", o.ok ? "ok  " : "FAIL", name.c_str(), o.text.c_str());
             failures += o.ok ? 0 : 1;
         };
 
         {
-            std::vector<SpriteSpec> specs(3);
+            std::vector<SpriteSpec> specs(10);
             specs[0].name = "sprite_normal_gamma"; specs[0].renderMode = 0;
             specs[1].name = "sprite_glow_srgb"; specs[1].renderMode = 3; specs[1].noSrgb = false;
             specs[2].name = "sprite_transadd_const"; specs[2].renderMode = 5; specs[2].noSrgb = false;
             specs[2].color[0] = 0.6f; specs[2].color[2] = 0.3f; specs[2].alpha = 0.7f;
+            specs[3].name = "sprite_range_fog"; specs[3].renderMode = 2; specs[3].noSrgb = false; specs[3].env.fog = Environment::Fog::Range;
+            specs[4].name = "sprite_glow_height_fog_black"; specs[4].renderMode = 3; specs[4].noSrgb = false; specs[4].env.fog = Environment::Fog::Height;
+            specs[5].name = "sprite_hdr_srgb"; specs[5].renderMode = 2; specs[5].noSrgb = false; specs[5].env.hdr = true; specs[5].hdrScale = 0.6f;
+            specs[6].name = "sprite_hdr_gamma_range_fog"; specs[6].renderMode = 0; specs[6].env.hdr = true; specs[6].hdrScale = 0.8f; specs[6].env.fog = Environment::Fog::Range;
+            specs[7].name = "sprite_alphaadd_two_pass"; specs[7].renderMode = 8; specs[7].noSrgb = false; specs[7].env.fog = Environment::Fog::Range;
+            specs[8].name = "sprite_frameblend"; specs[8].renderMode = 7; specs[8].noSrgb = false; specs[8].frame = 0.3f; specs[8].alpha = 0.9f;
+            specs[9].name = "sprite_frameblend_hdr_fog"; specs[9].renderMode = 7; specs[9].noSrgb = false; specs[9].frame = 0.75f; specs[9].alpha = 0.8f;
+            specs[9].env.hdr = true; specs[9].hdrScale = 0.7f; specs[9].env.fog = Environment::Fog::Height;
             const g64::IShader& sprite = *library->Find("Sprite");
             for (const SpriteSpec& s : specs)
-                run(s.name, "Sprite", SpriteParams(sprite, s, scene.images), SpriteReference(s), s.renderMode == 0 ? BlendMode::None : s.renderMode == 2 ? BlendMode::Alpha : BlendMode::AlphaAdd);
+                run(s.name, "Sprite", SpriteParams(sprite, s, scene.images), SpriteReference(s), s.renderMode == 0 ? BlendMode::None : (s.renderMode == 2 || s.renderMode == 8) ? BlendMode::Alpha : BlendMode::AlphaAdd, s.env);
         }
 
         {
@@ -1275,10 +1444,20 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "lmg_baseenvmapmask"; s.base = PoolBase; s.envmap = PoolEnvmap; s.baseAlphaEnvmapMask = true; s.expectBlend = BlendMode::Alpha;
             specs.push_back(s);
+            s = {}; s.name = "lmg_range_fog"; s.env.fog = Environment::Fog::Range;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_height_fog_water_alpha"; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.env.fog = Environment::Fog::Height; s.env.waterFogToAlpha = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_depth_alpha_range_fog"; s.env.fog = Environment::Fog::Range; s.env.depthToAlpha = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_additive_fog_black"; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_hdr_envmap"; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.env.hdr = true;
+            specs.push_back(s);
             for (const LightmappedSpec& spec : specs)
             {
                 const g64::IShader& shader = *library->Find(spec.shader);
-                run(spec.name, spec.shader, LightmappedParams(shader, spec, scene.images), LightmappedReference(spec), spec.expectBlend);
+                run(spec.name, spec.shader, LightmappedParams(shader, spec, scene.images), LightmappedReference(spec, spec.env), spec.expectBlend, spec.env);
             }
         }
 
@@ -1297,11 +1476,31 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "unlit_alphatest_color"; s.base = PoolBase; s.alphaTest = true; s.color[0] = 0.7f; s.color[1] = 0.9f;
             specs.push_back(s);
+            s = {}; s.name = "vertexlit_range_fog"; s.vertexLit = true; s.env.fog = Environment::Fog::Range; s.env.staticLight = true;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_height_fog_water_alpha"; s.vertexLit = true; s.env.fog = Environment::Fog::Height; s.env.waterFogToAlpha = true; s.env.staticLight = true;
+            specs.push_back(s);
+            s = {}; s.name = "unlit_depth_alpha"; s.vertexColor = true; s.env.depthToAlpha = true; s.env.fog = Environment::Fog::Range;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_additive_fog_black"; s.vertexLit = true; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range; s.env.staticLight = true;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_hdr_envmap"; s.vertexLit = true; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.color[0] = 0.6f; s.hdrScale = 2.0f; s.env.hdr = true; s.env.staticLight = true;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_dynamic_lights"; s.vertexLit = true; s.env.dynamicLights = 3;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_dynamic_lights_halflambert"; s.vertexLit = true; s.halfLambert = true; s.env.dynamicLights = 2; s.env.staticLight = true;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_static_light"; s.vertexLit = true; s.env.staticLight = true; s.color[1] = 0.8f;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_skinned_lit_envmap"; s.vertexLit = true; s.envmap = PoolEnvmap; s.envmapContrast = 0.5f; s.env.skinned = true; s.env.dynamicLights = 3; s.env.staticLight = true;
+            specs.push_back(s);
+            s = {}; s.name = "unlit_skinned_envmap"; s.envmap = PoolEnvmap; s.env.skinned = true;
+            specs.push_back(s);
             for (const GenericSpec& spec : specs)
             {
                 const char* shaderName = spec.vertexLit ? "VertexLitGeneric" : "UnlitGeneric";
                 const g64::IShader& shader = *library->Find(shaderName);
-                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), GenericReference(spec), spec.expectBlend);
+                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), GenericReference(spec, spec.env), spec.expectBlend, spec.env);
             }
         }
         library->Release();

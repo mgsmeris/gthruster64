@@ -143,7 +143,8 @@ private:
             PreparedPass& pass = BeginPass(out, srgb, flags, state);
             SpriteMaterial& material = InitConstants<SpriteMaterial>(pass);
             const float weight = fade * (half == 0 ? 1.0f - blend : blend);
-            material.common.tint = { LinearOrRaw(weight, srgb), LinearOrRaw(weight, srgb), LinearOrRaw(weight, srgb), 1.0f };
+            const float shade = srgb ? GammaToLinear(weight) : weight;
+            material.common.tint = { shade, shade, shade, 1.0f };
             material.hdrColorScale.x = config.hdrEnabled ? LinearOrRaw(params[HdrColorScale].v[0], srgb) : 1.0f;
             const uint32_t textureFrame = half == 0 ? uint32_t(frame) : (uint32_t(frame) + 1) % frameCount;
             AddTexture(pass, G64_SPRITE_TEXTURE_BASE, params[BaseTexture], textureFrame, srgb);

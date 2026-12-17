@@ -184,6 +184,7 @@ public:
         state.depthTest = params[IgnoreZ].v[0] == 0;
         state.depthWrite = params[IgnoreZ].v[0] == 0 && params[Translucent].v[0] == 0 && params[Additive].v[0] == 0;
         state.alphaWrite = fullyOpaque;
+        state.fog = params[Additive].v[0] != 0 ? FogMode::Black : FogMode::FogColor;
 
         FillConstants(params, hasEnvmap, hasDetail, selfIllum, alphaTest, pass);
         BindTextures(params, config, hasBase, hasEnvmap, hasEnvmapMask, hasBase2, hasDetail, detailMode, pass);

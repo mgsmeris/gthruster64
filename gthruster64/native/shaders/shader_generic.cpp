@@ -215,6 +215,7 @@ public:
         state.depthTest = p[IgnoreZ].v[0] == 0;
         state.depthWrite = p[IgnoreZ].v[0] == 0 && p[Translucent].v[0] == 0 && p[Additive].v[0] == 0;
         state.alphaWrite = fullyOpaque;
+        state.fog = p[Additive].v[0] != 0 ? FogMode::Black : FogMode::FogColor;
 
         FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, pass);
         BindTextures(p, config, hasBase, hasEnvmap, hasEnvmapMask, hasDetail, detailMode, selfIllumMask, pass);
