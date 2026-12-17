@@ -456,8 +456,35 @@ Code in `gthruster64/native/sr/`: `model_build.h/.cpp` (async handshake), `flex.
 | `context_block.h`: slots 33, 47, 48, 49 and the material pick, `StudioContext` publishing immutable `ContextBlock`s into the frame arena | truth table in `drawtest` |
 | `a2_api.h` + `draw_request.cpp`: `StudioDrawer::drawModel` (LOD, binds, arena copies, ordered slot, pins), `recordDraw` (only reads the request), batches of 16 into jobs, `RetireList` | inline and parallel (batch 16, 1, 7; delayed workers) execute identical operation logs and the same proxy order; the same when the caller overwrites bones, flex arrays, arguments and the context after each call; 300-frame unload-while-drawn stress: 0 draws of released geometry, 0 retired models left, 0 double releases |
 
-### 11.3 Left
+### 11.3 Left (before the third round)
 
 - The 53-slot DLL front (`CreateInterface`, the slot bodies mapping `DrawModelInfo_t` and the engine's calling conventions onto `DrawArgs`), `ComputeLighting*`, ambient and local lights in `ContextBlock`, decal and shadow application (the data is built; the ordered op log of 3.6 is not), eyes (`EyeData` is built, the eye mesh job is not written), debug draws and the direct-path cases of T2, `SetLODSwitchValue`.
 - The recorder emits the weight stage (`morphWeights`) for flexed groups; the A1 compute pass that applies it, and the CPU fallback's dynamic mesh output, are A1/A2 work.
 - Q4: ten engine and two client `GetHardwareData` sites not read. Q2, Q3, Q5-Q8, Q10-Q14 as before. Unchecked: whether stock's material pick keeps a by-index choice for the later meshes of the same draw (pick is applied per mesh here).
+
+### 11.4 Third round: the front, lighting, decals, shadows, eyes, debug draws
+
+Recovered from stock (studiorender.dll, sha256 f9fd6eb4...0d58da, base 0x180000000):
+
+- Slots 37 and 38 (`0x180028020`, `0x180028390`): fullbright (config +0x30) returns white; otherwise the cube is summed as n^2 times the face (x>0 uses face 0 else 1, y: 2/3, z: 4/5) accumulated x, y, z as `n2*c + prev`, then the first four lights only. Per light the pre-pass `0x1800280D0` computes the direction (position minus point for types 1 and 3, minus the direction for type 2), the falloff from the unnormalised delta through the table at `0x1800A8370` indexed by `flags & 7` (0: 1/eps, 1: 1/a0, 2: 1/(d a1 + eps), 3: 1/(d a1 + a0), 4: 1/(d2 a2 + eps), 5: 1/(d2 a2 + a0), 6: 1/((d2 a2 + d a1) + eps), 7: 1/(d2 a2 + (a0 + d a1)); 0 beyond `range`), then normalises with `v * (1 / (sqrt(x2+y2+z2) + 1.1920929e-07))`. Point lights give `max(dot, 0) * falloff` (dot summed y, x, z); directional ones `max(-dot(direction, n), 0) * falloff`; spots test the dot, then the cone cosine against `phiDot`/`thetaDot` and use `ratio` or `pow(ratio, falloff)` in double (CRT `0x18007ABF0`). Contributions are added only when positive, in light order. Slot 38 replaces the lambert dot with `max(amount, 0)` (point, directional) or `amount` under the same `>= 0` test (spot). Dispatch tables: `0x1800ACB50` (built at `0x180001080`) and `0x1800AC340` (`0x180001E84`), masks from `0x1800A8358`. `SetLocalLights` (`0x180028450`) derives `flags` from a0/a1/a2 non-zero.
+- Open question 1: the by-index material pick does not persist across the meshes of one draw (`0x1800045F0` only reads `ctx+0x250/0x258`, never stores). The per-mesh pick is right.
+- `0x18005FFA0`, the decal bone remap helper: per vertex, for each bone, weight non-zero and map entry negative gives the next index. Zero-weight bones are skipped (fixed in `model_prepare.cpp`).
+- `0x18000CB40` and `0x18000C850` (wrinkle and plain flex blend): `blended = ((pair - own) * side) * (1/255) + own`; deltas `raw * scale` first, then times the blend (fixed in `flex.cpp`).
+- Slot table of the stock vtable at `0x1800915F8`; the test reads the installed DLL and compares all 53 entries.
+
+Built (`native/sr`): `studio_front.*` (all 53 slots; `DrawModelInfo` to `DrawArgs`, LOD written back, static props, arrays, overrides, decal lists, shadows, config, modulation, perf stats, material lists), `sr_main.cpp` (`CreateInterface("VStudioRender025")`, exported `cvar`), `lighting.*`, `decals.*` (ordered operation log with tickets, lazily applied meshes), `eyes.*`, `debug_draw.*` (bone, hitbox, wireframe lines), `direct_path.h` (T2 seam), `vec_math.h`, `ContextBlock` with ambient cube, local lights and view state, A2 ops `Lighting`, `EyeParams`, `Shadow`, `Dynamic`.
+
+Tests (`fronttest.exe`): stock vtable 53 of 53; 20000 random lighting cases bit-identical to a literal transliteration of the stock sequences (both slots, flags 0..7, 0..5 lights); front called through the vtable by slot index; six draws each after one `AddDecal` give exactly 1+2+3+4+5+5 decal meshes with a limit of five, equal inline and on workers; shadow passes open and close once per draw, equal inline and on workers; the DLL links.
+
+Honest limits:
+
+- Decal projection is functional, not stock (`0x1800082E0`, `0x180005260`, `0x18005E500` unread).
+- Eye basis is from the stock code at `0x1800251AD`-`0x180025546`; the iris scale and the config eye shift are not traced, so `eyes.cpp` is unverified numerically.
+- Debug line shapes and colours are ours.
+- The A2 and data-cache provider in `sr_main.cpp` fails `Connect` honestly until those DLLs exist; the front is exercised through `attach` with fakes.
+
+### 11.5 Left
+
+- `GetTriangles` (slot 43) is a no-op; static prop baked colour meshes (`ColorMeshInfo`) are not supported; the stock flashlight pass `0x18000DA50` is unidentified; the BeginFrame eye-glint regenerator (`0x180024B30`) is not done; `studio_queue_mode`, `r_hwmorph` and the other cvars are not registered.
+- The engine.dll and client.dll slot-caller survey (Q4: ten engine `GetHardwareData` sites, client `0xEF8E0` and `0x53AFC0`) is not done.
+- The A1 compute pass for the weight stage and the CPU fallback's dynamic mesh output are A1/A2 work.
