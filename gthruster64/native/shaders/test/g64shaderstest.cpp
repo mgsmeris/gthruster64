@@ -1710,16 +1710,18 @@ std::vector<ReferencePass> BumpReference(const GenericSpec& s, const Environment
     r.vsFile = "vertexlit_and_unlit_generic_bump_vs20.fxc";
     r.psFile = "vertexlit_and_unlit_generic_bump_ps2x.fxc";
     r.tangentUserData = true;
-    const bool hasEnvmap = s.envmap != 0, hasDetail = s.detail != 0;
-    const bool fresnel = s.selfIllum && s.selfIllumFresnel && !hasDetail;
-    r.vsDefines = { Flag("HALFLAMBERT", s.halfLambert), "USE_WITH_2B=1", "DECAL=0", "FLASHLIGHT=0", "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0",
+    const bool lit = !env.flashlight;   // the flashlight pass has no environment map, self-illumination or light warp
+    const bool hasEnvmap = s.envmap != 0 && lit, hasDetail = s.detail != 0;
+    const bool selfIllum = s.selfIllum && lit;
+    const bool fresnel = selfIllum && s.selfIllumFresnel && !hasDetail;
+    r.vsDefines = { Flag("HALFLAMBERT", s.halfLambert), "USE_WITH_2B=1", "DECAL=0", Flag("FLASHLIGHT", env.flashlight), "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0",
                     "DOWATERFOG=0", Flag("SKINNING", env.skinned), "MORPHING=0", DefineValue("NUM_LIGHTS", env.dynamicLights) };
-    r.psDefines = { Flag("CUBEMAP", hasEnvmap), "DIFFUSELIGHTING=1", Flag("LIGHTWARPTEXTURE", s.lightWarp && !fresnel), Flag("SELFILLUM", s.selfIllum),
+    r.psDefines = { Flag("CUBEMAP", hasEnvmap), "DIFFUSELIGHTING=1", Flag("LIGHTWARPTEXTURE", s.lightWarp && !fresnel && lit), Flag("SELFILLUM", selfIllum),
                     Flag("SELFILLUMFRESNEL", fresnel), Flag("NORMALMAPALPHAENVMAPMASK", s.normalMapAlphaEnvmapMask && hasEnvmap && !fresnel),
-                    Flag("HALFLAMBERT", s.halfLambert), "FLASHLIGHT=0", Flag("DETAILTEXTURE", hasDetail),
-                    "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), "FLASHLIGHTDEPTHFILTERMODE=0",
-                    Flag("BLENDTINTBYBASEALPHA", s.blendTintByBaseAlpha && !s.selfIllum), DefineValue("NUM_LIGHTS", env.dynamicLights),
-                    Flag("AMBIENT_LIGHT", !env.noAmbient), "FLASHLIGHTSHADOWS=0", "PIXELFOGTYPE=0", "WRITEWATERFOGTODESTALPHA=0" };
+                    Flag("HALFLAMBERT", s.halfLambert), Flag("FLASHLIGHT", env.flashlight), Flag("DETAILTEXTURE", hasDetail),
+                    "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), DefineValue("FLASHLIGHTDEPTHFILTERMODE", env.flashlight ? 1 : 0),
+                    Flag("BLENDTINTBYBASEALPHA", s.blendTintByBaseAlpha && !selfIllum), DefineValue("NUM_LIGHTS", env.dynamicLights),
+                    Flag("AMBIENT_LIGHT", !env.noAmbient), Flag("FLASHLIGHTSHADOWS", env.flashlight && env.flashlightShadows), "PIXELFOGTYPE=0", "WRITEWATERFOGTODESTALPHA=0" };
 
     SetCommonVertexConstants(r.vs);
     SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
@@ -1748,43 +1750,46 @@ std::vector<ReferencePass> BumpReference(const GenericSpec& s, const Environment
     if (hasEnvmap) r.textures.push_back({ 1, s.envmap, !env.hdr, true });
     if (hasDetail) r.textures.push_back({ 2, s.detail, s.detailMode != 0, false });
     r.textures.push_back({ 3, s.bump ? s.bump : PoolFlatBump, false, false });
-    if (s.lightWarp && !fresnel) r.textures.push_back({ 9, s.lightWarp, false, false });
+    if (s.lightWarp && !fresnel && lit) r.textures.push_back({ 9, s.lightWarp, false, false });
+    if (env.flashlight)
+        SetReferenceFlashlight(r, env, 2, 22, 28, 31, 6, 7, 8);
 
     r.blend = s.expectBlend;
-    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
-    if (s.alphaTest)
+    r.alphaWrite = lit && s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
+    if (s.alphaTest && lit)
     {
         r.alphaFunc = 7;
         r.alphaRef = 0.7f;
     }
     return { r };
 }
-// skin_dx9_helper.cpp, non-flashlight pass, written out for the materials the test uses.
+// skin_dx9_helper.cpp, both passes, written out for the materials the test uses.
 std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment& env)
 {
     ReferencePass r;
     r.vsFile = "skin_vs20.fxc";
     r.psFile = "skin_ps20b.fxc";
     r.tangentUserData = true;
-    const bool hasEnvmap = s.envmap != 0, hasDetail = s.detail != 0, hasBump = s.bump != 0, hasExponentMap = s.phongExponentTexture != 0;
+    const bool lit = !env.flashlight;   // the flashlight pass has no environment map, self-illumination, light warp or rim light
+    const bool hasEnvmap = s.envmap != 0 && lit, hasDetail = s.detail != 0, hasBump = s.bump != 0, hasExponentMap = s.phongExponentTexture != 0;
     const bool baseTranslucent = s.base == PoolBase;
-    const bool selfIllum = s.selfIllum && (baseTranslucent || s.selfIllumFresnel);
+    const bool selfIllum = s.selfIllum && (baseTranslucent || s.selfIllumFresnel) && lit;
     const bool fresnel = selfIllum && s.selfIllumFresnel;
     const bool blendTint = s.blendTintByBaseAlpha && !selfIllum;
     const bool phongTintMap = hasExponentMap && s.phongAlbedoTint;
-    const bool fastPath = !hasBump && !hasExponentMap && !phongTintMap && !s.phongWarp && !s.rimLight && !hasDetail &&
+    const bool fastPath = !hasBump && !hasExponentMap && !phongTintMap && !s.phongWarp && !(s.rimLight && lit) && !hasDetail &&
                           (s.baseAlphaPhongMask || !baseTranslucent) && !selfIllum && !blendTint;
     const bool baseWrinkle = s.wrinkle && s.stretch, bumpWrinkle = hasBump && s.bumpWrinkle && s.bumpStretch;
     const bool wrinkleMap = baseWrinkle || bumpWrinkle;
     const bool heightFog = env.fog == Environment::Fog::Height;
     r.vsDefines = { "DECAL=0", "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0", "DOWATERFOG=0", Flag("SKINNING", env.skinned), "LIGHTING_PREVIEW=0",
                     "MORPHING=0", DefineValue("NUM_LIGHTS", env.dynamicLights) };
-    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("CUBEMAP", hasEnvmap), Flag("SELFILLUM", selfIllum), Flag("SELFILLUMFRESNEL", fresnel), "FLASHLIGHT=0",
-                    Flag("LIGHTWARPTEXTURE", s.lightWarp), Flag("PHONGWARPTEXTURE", s.phongWarp), Flag("WRINKLEMAP", wrinkleMap),
-                    "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), Flag("DETAILTEXTURE", hasDetail), Flag("RIMLIGHT", s.rimLight),
-                    "FLASHLIGHTDEPTHFILTERMODE=0", Flag("FASTPATH_NOBUMP", fastPath), Flag("BLENDTINTBYBASEALPHA", blendTint),
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("CUBEMAP", hasEnvmap), Flag("SELFILLUM", selfIllum), Flag("SELFILLUMFRESNEL", fresnel), Flag("FLASHLIGHT", env.flashlight),
+                    Flag("LIGHTWARPTEXTURE", s.lightWarp && lit), Flag("PHONGWARPTEXTURE", s.phongWarp), Flag("WRINKLEMAP", wrinkleMap),
+                    "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), Flag("DETAILTEXTURE", hasDetail), Flag("RIMLIGHT", s.rimLight && lit),
+                    DefineValue("FLASHLIGHTDEPTHFILTERMODE", env.flashlight ? 1 : 0), Flag("FASTPATH_NOBUMP", fastPath), Flag("BLENDTINTBYBASEALPHA", blendTint),
                     Flag("WRITEWATERFOGTODESTALPHA", heightFog && env.waterFogToAlpha), Flag("PIXELFOGTYPE", heightFog), DefineValue("NUM_LIGHTS", env.dynamicLights),
-                    Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha), "FLASHLIGHTSHADOWS=0", Flag("PHONG_USE_EXPONENT_FACTOR", s.phongExponentFactor != 0) };
+                    Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha), Flag("FLASHLIGHTSHADOWS", env.flashlight && env.flashlightShadows), Flag("PHONG_USE_EXPONENT_FACTOR", s.phongExponentFactor != 0) };
 
     SetCommonVertexConstants(r.vs);
     SetRegister(r.vs, 3, 0, 1, 0, 0);   // cFlexScale: no position deltas, the wrinkle weight unscaled
@@ -1836,7 +1841,7 @@ std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment
 
     r.textures.push_back({ 0, s.base, true, false });
     if (s.phongWarp) r.textures.push_back({ 1, s.phongWarp, false, false });
-    if (s.lightWarp) r.textures.push_back({ 2, s.lightWarp, false, false });
+    if (s.lightWarp && lit) r.textures.push_back({ 2, s.lightWarp, false, false });
     r.textures.push_back({ 3, hasBump ? s.bump : PoolFlatBump, false, false });
     if (!fastPath) r.textures.push_back({ 7, hasExponentMap ? s.phongExponentTexture : PoolWhite, false, false });
     if (wrinkleMap)
@@ -1851,8 +1856,10 @@ std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment
     if (selfIllum && !fresnel) r.textures.push_back({ 14, PoolBlack, false, false });
 
     r.blend = s.expectBlend;
-    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
-    if (s.alphaTest)
+    if (env.flashlight)
+        SetReferenceFlashlight(r, env, 2, 13, 28, 31, 5, 6, 4);
+    r.alphaWrite = lit && s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
+    if (s.alphaTest && lit)
     {
         r.alphaFunc = 7;
         r.alphaRef = 0.7f;
@@ -2994,6 +3001,17 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "bump_alphatest"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.alphaTest = true; s.env.dynamicLights = 1;
             specs.push_back(s);
+            s = {}; s.name = "bump_flashlight"; s.vertexLit = true; s.bump = PoolBump; s.expectBlend = BlendMode::Add; s.env.flashlight = true;
+            specs.push_back(s);
+            s = {}; s.name = "bump_flashlight_shadows_nolambert_skinned"; s.vertexLit = true; s.bump = PoolBump; s.expectBlend = BlendMode::Add; s.env.flashlight = true;
+            s.env.flashlightShadows = true; s.env.flashlightNoLambert = true; s.env.skinned = true;
+            specs.push_back(s);
+            s = {}; s.name = "bump_flashlight_translucent_detail_fog"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.detail = PoolDetail; s.detailBlend = 0.6f;
+            s.transform[0] = 1.5f; s.transform[3] = 0.1f; s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true; s.env.fog = Environment::Fog::Range;
+            specs.push_back(s);
+            s = {}; s.name = "bump_flashlight_alphatest_ignores_envmap_and_lights"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.alphaTest = true; s.envmap = PoolEnvmap;
+            s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true;
+            specs.push_back(s);
             s = {}; s.name = "bump_skinned_lights_envmap"; s.vertexLit = true; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 0.5f; s.env.skinned = true; s.env.dynamicLights = 3;
             specs.push_back(s);
             s = {}; s.name = "bump_fog_depth_hdr"; s.vertexLit = true; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.color[1] = 0.8f; s.hdrScale = 2.0f;
@@ -3011,6 +3029,18 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "skin_wrinkle_bump_only_fast_path"; s.vertexLit = true; s.phong = true; s.baseAlphaPhongMask = true; s.base = PoolBaseOpaque; s.bump = PoolBump;
             s.bumpWrinkle = PoolBump2; s.bumpStretch = PoolBump2; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_flashlight"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 20.0f; s.expectBlend = BlendMode::Add;
+            s.env.flashlight = true;
+            specs.push_back(s);
+            s = {}; s.name = "skin_flashlight_shadows_skinned_nolambert"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 8.0f; s.phongBoost = 2.0f;
+            s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.env.flashlightShadows = true; s.env.flashlightNoLambert = true; s.env.skinned = true;
+            specs.push_back(s);
+            s = {}; s.name = "skin_flashlight_fast_path_translucent"; s.vertexLit = true; s.phong = true; s.baseAlphaPhongMask = true; s.base = PoolBase; s.bump = PoolBump;
+            s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true; s.env.fog = Environment::Fog::Range;
+            specs.push_back(s);
+            s = {}; s.name = "skin_flashlight_warp_detail_exponent_map"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongWarp = PoolLightWarp; s.detail = PoolDetail;
+            s.phongExponentTexture = PoolDetail; s.detailBlend = 0.5f; s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.env.flashlightShadows = true;
             specs.push_back(s);
             s = {}; s.name = "skin_phong_exponent_map"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.env.dynamicLights = 3;
             specs.push_back(s);

@@ -1,14 +1,17 @@
 // VertexLitGeneric with phong and rim light: port of skin_vs20.fxc and skin_ps20b.fxc without the
-// flashlight pass and the morph targets (the wrinkle weight of a flexed model arrives as a vertex attribute). Every player and NPC model with phong uses this shader.
+// morph targets (the wrinkle weight of a flexed model arrives as a vertex attribute). Every player and NPC model with phong uses this shader.
 // The vertex shader passes the tangent space and the per-light attenuation; the pixel shader lights
 // with up to four lights, the ambient cube, a phong highlight and an optional rim light.
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, SELFILLUM, SELFILLUMFRESNEL, LIGHTWARPTEXTURE,
 // PHONGWARPTEXTURE, DETAILTEXTURE, RIMLIGHT, FASTPATH_NOBUMP,
-// PHONG_USE_EXPONENT_FACTOR, WRINKLEMAP. The detail blend mode, $blendtintbybasealpha and the alpha test are material
+// PHONG_USE_EXPONENT_FACTOR, WRINKLEMAP, FLASHLIGHT (the flashlight alone lights the model, with its own phong highlight). The detail blend mode, $blendtintbybasealpha and the alpha test are material
 // constants, which keeps the number of shaders down.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
+#if FLASHLIGHT
+#include "g64_flashlight.hlsli"
+#endif
 
 ConstantBuffer<GenericSkinMaterial> g_material : register(b2);
 
@@ -18,10 +21,10 @@ Texture2D<float4> g_diffuseWarp : register(t2);
 Texture2D<float4> g_normalMap : register(t3);
 Texture2D<float4> g_specularExponent : register(t7);
 #if WRINKLEMAP
-Texture2D<float4> g_wrinkle : register(t9);
-Texture2D<float4> g_stretch : register(t10);
-Texture2D<float4> g_normalWrinkle : register(t11);
-Texture2D<float4> g_normalStretch : register(t12);
+Texture2D<float4> g_wrinkle : register(t4);
+Texture2D<float4> g_stretch : register(t5);
+Texture2D<float4> g_normalWrinkle : register(t6);
+Texture2D<float4> g_normalStretch : register(t11);
 #endif
 TextureCube<float4> g_envmap : register(t8);
 Texture2D<float4> g_detail : register(t13);
@@ -32,10 +35,10 @@ SamplerState g_diffuseWarpSampler : register(s2);
 SamplerState g_normalMapSampler : register(s3);
 SamplerState g_specularExponentSampler : register(s7);
 #if WRINKLEMAP
-SamplerState g_wrinkleSampler : register(s9);
-SamplerState g_stretchSampler : register(s10);
-SamplerState g_normalWrinkleSampler : register(s11);
-SamplerState g_normalStretchSampler : register(s12);
+SamplerState g_wrinkleSampler : register(s4);
+SamplerState g_stretchSampler : register(s5);
+SamplerState g_normalWrinkleSampler : register(s6);
+SamplerState g_normalStretchSampler : register(s11);
 #endif
 SamplerState g_envmapSampler : register(s8);
 SamplerState g_detailSampler : register(s13);
@@ -70,6 +73,9 @@ struct VsOutput
 #if WRINKLEMAP
     float wrinkleWeight : TEXCOORD7;
 #endif
+#if FLASHLIGHT
+    float2 projPosXy : TEXCOORD8;
+#endif
 };
 
 [RootSignature(G64_ROOT_SIGNATURE)]
@@ -92,6 +98,9 @@ VsOutput VSMain(VsInput v)
     float4 projPos = mul(float4(worldPos, 1), g_frame.viewProj);
     o.position = projPos;
     o.worldPosProjZ = float4(worldPos, projPos.z);
+#if FLASHLIGHT
+    o.projPosXy = projPos.xy;
+#endif
     o.worldVertToEye = g_frame.eyePosWaterZ.xyz - worldPos;
 
     float atten[4] = { 0, 0, 0, 0 };
@@ -230,10 +239,8 @@ float4 PSMain(VsOutput i) : SV_Target0
     float rimFresnel = Fresnel4(worldSpaceNormal, eyeDir);
     float3 reflectVect = 2 * worldSpaceNormal * dot(worldSpaceNormal, eyeDir) - eyeDir;
 
-    float3 diffuseLighting = PixelLighting(worldPos, worldSpaceNormal, i.lightAtten);
-
     float3 envMapColor = 0;
-#if CUBEMAP
+#if CUBEMAP && !FLASHLIGHT
     {
 #if SELFILLUMFRESNEL
         // This matches the version 2.0 of the stock vertexlitgeneric.
@@ -264,8 +271,31 @@ float4 PSMain(VsOutput i) : SV_Target0
     specularTint = g_material.specularTintRimExponent.x >= 0.0f ? g_material.specularTintRimExponent.xyz : specularTint;
 #endif
 
-    float3 specularLighting, rimLighting;
+    float3 diffuseLighting, specularLighting, rimLighting = 0;
+#if FLASHLIGHT
+    {
+        // common_flashlight_fxc.h DoSpecularFlashlight: the flashlight's diffuse term, and its highlight masked by it.
+        float3 toLight, flashlightColor;
+        float attenuation, endFalloffFactor;
+        float4 flashlightSpacePosition = mul(float4(worldPos, 1.0f), g_flashlight.worldToTexture);
+        // The noise texel comes from the position divided by the linear depth, not by w, as in the stock shader.
+        FlashlightLight(worldPos, flashlightSpacePosition, i.projPosXy / projZ, toLight, attenuation, flashlightColor, endFalloffFactor);
+        diffuseLighting = attenuation;
+        diffuseLighting *= saturate(dot(toLight, worldSpaceNormal) + g_flashlight.color.w);
+        diffuseLighting *= flashlightColor;
+        diffuseLighting *= endFalloffFactor;
+
+        float3 reflection = 2 * worldSpaceNormal * dot(worldSpaceNormal, eyeDir) - eyeDir;
+        float3 specular = PowDirect3D9(saturate(dot(reflection, toLight)), specularExponent);
+#if PHONGWARPTEXTURE
+        specular *= g_specularWarp.Sample(g_specularWarpSampler, float2(specular.x, fresnelRanges)).rgb;
+#endif
+        specularLighting = diffuseLighting * specular;
+    }
+#else
+    diffuseLighting = PixelLighting(worldPos, worldSpaceNormal, i.lightAtten);
     SpecularLighting(worldPos, worldSpaceNormal, specularExponent, eyeDir, i.lightAtten, fresnelRanges, specularLighting, rimLighting);
+#endif
 
     // The specular warp already holds the fresnel; otherwise modulate by it.
 #if !PHONGWARPTEXTURE
@@ -308,7 +338,7 @@ float4 PSMain(VsOutput i) : SV_Target0
     diffuseComponent = TextureCombinePostLighting(diffuseComponent, detailColor, (int)g_material.specularExponent.y, g_material.selfIllumTintDetailBlend.w);
 #endif
 
-#if RIMLIGHT
+#if RIMLIGHT && !FLASHLIGHT
     {
         float rimMultiply = rimMask * rimFresnel;
         rimLighting *= rimMultiply;

@@ -49,12 +49,12 @@ void FillGenericPassState(const MaterialParams& p, BlendMode blend, bool fullyOp
 // The bump program (vertexlit_and_unlit_generic_bump): a normal map or a light warp on a vertex-lit material.
 extern const ProgramInfo GenericBumpProgram;
 bool WantsGenericBump(const MaterialParams& p, const ShaderConfig& config);
-bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out);
+bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out);
 DrawPlan PlanGenericBumpDraw(const PreparedPass& pass, const DrawVariant& draw);
 
 // The skin program (skin_ps20b): phong and rim light on a vertex-lit material.
 extern const ProgramInfo GenericSkinProgram;
 bool WantsGenericSkin(const MaterialParams& p, const ShaderConfig& config);
-bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out);
+bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out);
 DrawPlan PlanGenericSkinDraw(const PreparedPass& pass, const DrawVariant& draw);
 }   // namespace g64

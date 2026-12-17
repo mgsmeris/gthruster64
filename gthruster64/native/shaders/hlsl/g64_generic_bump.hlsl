@@ -1,13 +1,15 @@
 // VertexLitGeneric with a normal map or a light warp: port of vertexlit_and_unlit_generic_bump_vs20.fxc
-// and vertexlit_and_unlit_generic_bump_ps2x.fxc without the flashlight pass (g64_generic_flashlight)
-// and morphing. The vertex shader only passes the per-light attenuation; the pixel shader lights with
+// and vertexlit_and_unlit_generic_bump_ps2x.fxc without morphing. The flashlight pass lights with the flashlight alone. The vertex shader only passes the per-light attenuation; the pixel shader lights with
 // up to four lights and the ambient cube using the normal of the normal map.
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, LIGHTWARPTEXTURE, SELFILLUM, SELFILLUMFRESNEL,
-// NORMALMAPALPHAENVMAPMASK, DETAILTEXTURE. Half lambert, $blendtintbybasealpha, the alpha test and the detail blend mode
+// NORMALMAPALPHAENVMAPMASK, DETAILTEXTURE, FLASHLIGHT. Half lambert, $blendtintbybasealpha, the alpha test and the detail blend mode
 // are material constants: the detail modes differ in a few instructions and would multiply the shader count by eight.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
+#if FLASHLIGHT
+#include "g64_flashlight.hlsli"
+#endif
 
 ConstantBuffer<GenericBumpMaterial> g_material : register(b2);
 
@@ -44,6 +46,9 @@ struct VsOutput
     float3 worldNormal : TEXCOORD3;
     float4 worldTangent : TEXCOORD4;     // w is the sign of the binormal
     float4 worldPosProjZ : TEXCOORD5;
+#if FLASHLIGHT
+    float4 projPos : TEXCOORD6;
+#endif
 };
 
 [RootSignature(G64_ROOT_SIGNATURE)]
@@ -67,6 +72,9 @@ VsOutput VSMain(VsInput v)
     float4 projPos = mul(float4(worldPos, 1), g_frame.viewProj);
     o.position = projPos;
     o.worldPosProjZ = float4(worldPos, projPos.z);
+#if FLASHLIGHT
+    o.projPos = projPos;
+#endif
     o.worldVertToEye = normalize(g_frame.eyePosWaterZ.xyz - worldPos);
 
     float atten[4] = { 0, 0, 0, 0 };
@@ -135,7 +143,13 @@ float4 PSMain(VsOutput i) : SV_Target0
 
     float3 worldSpaceNormal = normalize(tangentSpaceNormal.x * i.worldTangent.xyz + tangentSpaceNormal.y * worldBinormal +
                                         tangentSpaceNormal.z * i.worldNormal);
+#if FLASHLIGHT
+    // The flashlight pass lights with the flashlight alone.
+    float4 flashlightSpacePosition = mul(float4(i.worldPosProjZ.xyz, 1.0f), g_flashlight.worldToTexture);
+    float3 diffuseLighting = DoFlashlight(i.worldPosProjZ.xyz, flashlightSpacePosition, worldSpaceNormal, i.projPos.xy / i.projPos.w, true);
+#else
     float3 diffuseLighting = PixelLighting(i.worldPosProjZ.xyz, worldSpaceNormal, i.lightAtten);
+#endif
 
     float3 diffuseModulation = g_material.common.tint.rgb;
     float3 albedo = baseColor.rgb;

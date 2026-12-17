@@ -1,7 +1,7 @@
-// VertexLitGeneric with a normal map or a light warp: the C++ half of the bump branch of
+﻿// VertexLitGeneric with a normal map or a light warp: the C++ half of the bump branch of
 // vertexlitgeneric_dx9_helper.cpp (the Source SDK's stdshaders) on the Direct3D 12 types. The stock
-// helper sends such materials to vertexlit_and_unlit_generic_bump; so does this. Not ported (the stock
-// shader draws these): the flashlight pass and the phong shader's materials.
+// helper sends such materials to vertexlit_and_unlit_generic_bump; so does this, for the pass without and the pass
+// with the flashlight. Not ported (the stock shader draws these): the phong shader's materials.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_generic.h"
 
@@ -15,7 +15,7 @@ enum BumpAxis : size_t
 {
     // pixel shader
     AxisCubemap, AxisLightWarp, AxisSelfIllum, AxisSelfIllumFresnel, AxisNormalMapAlphaEnvmapMask,
-    AxisDetail,
+    AxisDetail, AxisFlashlight,
     // vertex shader
     AxisSkinning
 };
@@ -27,12 +27,13 @@ const ComboAxis kBumpAxes[] = {
     { "SELFILLUMFRESNEL", 1, 2 },
     { "NORMALMAPALPHAENVMAPMASK", 1, 2 },
     { "DETAILTEXTURE", 1, 2 },
+    { "FLASHLIGHT", 1, 3 },
     { "SKINNING", 1, 1 },
 };
 
 constexpr int MaxBumpDetailMode = 6;   // the stock static combo is 0..6
 
-// The SKIP rules of vertexlit_and_unlit_generic_bump_ps2x.fxc that apply without the flashlight.
+// The SKIP rules of vertexlit_and_unlit_generic_bump_ps2x.fxc.
 bool IsValidBumpCombo(const ComboPacker& c)
 {
     const bool selfIllum = c.Get(AxisSelfIllum) != 0;
@@ -40,6 +41,8 @@ bool IsValidBumpCombo(const ComboPacker& c)
     if (fresnel && (!selfIllum || c.Get(AxisLightWarp) || c.Get(AxisDetail) || c.Get(AxisNormalMapAlphaEnvmapMask)))
         return false;
     if (c.Get(AxisNormalMapAlphaEnvmapMask) && !c.Get(AxisCubemap))
+        return false;
+    if (c.Get(AxisFlashlight) && (c.Get(AxisCubemap) || selfIllum || c.Get(AxisLightWarp)))
         return false;
     return true;
 }
@@ -55,7 +58,7 @@ bool WantsGenericBump(const MaterialParams& p, const ShaderConfig& config)
     return HasBumpMap(p, config) || (config.bumpMapping && p[DiffuseWarp].texture != 0);
 }
 
-bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out)
+bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out)
 {
     // Not ported.
     if (p[SeamlessBase].v[0] != 0 || p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 ||
@@ -76,12 +79,12 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
     // The normal map's alpha is the envmap mask; every other mask is dropped, and an envmap whose mask
     // cannot be honoured is dropped with it.
     const bool normalAlphaMask = p[NormalMapAlphaEnvmapMask].v[0] != 0;
-    bool hasEnvmap = p[Envmap].texture != 0;
+    bool hasEnvmap = p[Envmap].texture != 0 && !flashlight;
     if (hasBump && !normalAlphaMask && (p[BaseAlphaEnvmapMask].v[0] != 0 || p[EnvmapMask].texture != 0))
         hasEnvmap = false;
 
     // InitVertexLitGeneric_DX9: the alpha channel keeps its uses only when the base texture has one.
-    bool selfIllum = p[SelfIllum].v[0] != 0;
+    bool selfIllum = p[SelfIllum].v[0] != 0 && !flashlight;
     const bool hasSelfIllumMask = selfIllum && p[SelfIllumMask].texture != 0;
     bool fresnelRequested = selfIllum && p[SelfIllumFresnel].v[0] != 0;
     if (!hasBase)
@@ -90,13 +93,15 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
         selfIllum = false;
     const bool selfIllumFresnel = !hasDetail && selfIllum && p[SelfIllumFresnel].v[0] != 0;
     const bool normalAlphaEnvmapMask = normalAlphaMask && hasEnvmap && !selfIllumFresnel;
-    const bool lightWarp = p[DiffuseWarp].texture != 0 && !selfIllumFresnel;
+    const bool lightWarp = p[DiffuseWarp].texture != 0 && !selfIllumFresnel && !flashlight;
     const bool baseAlphaEnvmapMask = p[BaseAlphaEnvmapMask].v[0] != 0 && !normalAlphaMask && hasBase && base.textureTranslucent;
-    const bool alphaTest = p[AlphaTest].v[0] != 0 && !selfIllum && !baseAlphaEnvmapMask;
+    const bool materialAlphaTest = p[AlphaTest].v[0] != 0 && !selfIllum && !baseAlphaEnvmapMask;
+    // A flashlight pass does not test alpha: it draws where the first pass drew, at equal depth.
+    const bool alphaTest = materialAlphaTest && !flashlight;
     const bool blendTint = p[BlendTintByBaseAlpha].v[0] != 0 && !selfIllum;
 
-    const BlendMode blend = EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, detailMode);
-    const bool fullyOpaque = blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
+    const BlendMode blend = flashlight ? EvaluateFlashlightBlend(p, hasBase) : EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, detailMode);
+    const bool fullyOpaque = !flashlight && blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
 
     out = PreparedMaterial{};
     out.passCount = 1;
@@ -113,9 +118,12 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
     combo.Set(AxisSelfIllumFresnel, selfIllumFresnel);
     combo.Set(AxisNormalMapAlphaEnvmapMask, normalAlphaEnvmapMask);
     combo.Set(AxisDetail, hasDetail);
+    combo.Set(AxisFlashlight, flashlight);
     pass.combo = combo.Key();
 
     FillGenericPassState(p, blend, fullyOpaque, pass);
+    if (flashlight)
+        MakeFlashlightPass(materialAlphaTest, pass);
 
     GenericBumpMaterial& m = InitConstants<GenericBumpMaterial>(pass);
     FillMaterialCommon(p, config, alphaTest, m.common, pass);

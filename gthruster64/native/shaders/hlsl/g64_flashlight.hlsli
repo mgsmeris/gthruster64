@@ -60,23 +60,25 @@ float FlashlightShadow(float3 projCoords, float2 screenPos)
     return dot(accum, float4(0.125f, 0.125f, 0.125f, 0.125f));
 }
 
-// common_flashlight_fxc.h DoFlashlight (the diffuse version). `screenPos` is the pixel's position in
-// clip space divided by w, which selects the noise texel.
-float3 DoFlashlight(float3 worldPos, float4 flashlightSpacePosition, float3 worldNormal, float2 screenPos, bool hasNormal)
+// The part of common_flashlight_fxc.h DoFlashlight and DoSpecularFlashlight that does not depend on the surface: the
+// direction to the light, its attenuation, its colour (cookie, flashlight colour and shadow) and the fade at its far end.
+// `screenPos` is the pixel's position in clip space divided by w, which selects the noise texel.
+void FlashlightLight(float3 worldPos, float4 flashlightSpacePosition, float2 screenPos,
+                     out float3 toLight, out float attenuation, out float3 flashlightColor, out float endFalloffFactor)
 {
     float3 projCoords = flashlightSpacePosition.xyz / flashlightSpacePosition.w;
-    float3 flashlightColor = g_flashlightCookie.Sample(g_flashlightCookieSampler, projCoords.xy).rgb;
+    flashlightColor = g_flashlightCookie.Sample(g_flashlightCookieSampler, projCoords.xy).rgb;
     flashlightColor *= g_flashlight.color.xyz;
 
     float3 delta = g_flashlight.position.xyz - worldPos;
-    float3 toLight = normalize(delta);
+    toLight = normalize(delta);
     float distSquared = dot(delta, delta);
     float dist = sqrt(distSquared);
     float farZ = g_flashlight.attenuation.w;
-    float endFalloffFactor = RemapValClamped(dist, farZ, 0.6f * farZ, 0.0f, 1.0f);
+    endFalloffFactor = RemapValClamped(dist, farZ, 0.6f * farZ, 0.0f, 1.0f);
 
     // Attenuation for the light, which also fades the shadow out over distance.
-    float attenuation = saturate(dot(g_flashlight.attenuation.xyz, float3(1.0f, 1.0f / dist, 1.0f / distSquared)));
+    attenuation = saturate(dot(g_flashlight.attenuation.xyz, float3(1.0f, 1.0f / dist, 1.0f / distSquared)));
 
     if (g_flashlight.state.x != 0)
     {
@@ -85,6 +87,14 @@ float3 DoFlashlight(float3 worldPos, float4 flashlightSpacePosition, float3 worl
         shadow = saturate(lerp(attenuatedShadow, shadow, attenuation));
         flashlightColor *= shadow;
     }
+}
+
+// common_flashlight_fxc.h DoFlashlight (the diffuse version).
+float3 DoFlashlight(float3 worldPos, float4 flashlightSpacePosition, float3 worldNormal, float2 screenPos, bool hasNormal)
+{
+    float3 toLight, flashlightColor;
+    float attenuation, endFalloffFactor;
+    FlashlightLight(worldPos, flashlightSpacePosition, screenPos, toLight, attenuation, flashlightColor, endFalloffFactor);
 
     float3 diffuseLighting = attenuation;
     float nDotL = hasNormal ? dot(toLight, worldNormal) : 1.0f;

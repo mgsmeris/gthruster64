@@ -1,7 +1,7 @@
 // VertexLitGeneric with phong: the C++ half of skin_dx9_helper.cpp (the Source SDK's stdshaders) on the
 // Direct3D 12 types, for the pass without the flashlight. The stock helper sends every material with
 // $phong (and a normal map or a light warp) to the skin shader; so does this. Not ported (the stock
-// shader draws these): the flashlight pass.
+// shader draws these): morph targets.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_generic.h"
 
@@ -15,7 +15,7 @@ enum SkinAxis : size_t
 {
     // pixel shader
     AxisCubemap, AxisSelfIllum, AxisSelfIllumFresnel, AxisLightWarp, AxisPhongWarp, AxisDetail, AxisRimLight,
-    AxisFastPathNoBump, AxisExponentFactor,
+    AxisFastPathNoBump, AxisExponentFactor, AxisFlashlight,
     // vertex and pixel shader
     AxisWrinkleMap,
     // vertex shader
@@ -32,6 +32,7 @@ const ComboAxis kSkinAxes[] = {
     { "RIMLIGHT", 1, 2 },
     { "FASTPATH_NOBUMP", 1, 2 },
     { "PHONG_USE_EXPONENT_FACTOR", 1, 2 },
+    { "FLASHLIGHT", 1, 3 },
     { "WRINKLEMAP", 1, 3 },
     { "SKINNING", 1, 1 },
 };
@@ -39,13 +40,15 @@ const ComboAxis kSkinAxes[] = {
 constexpr int MaxSkinDetailMode = 6;
 constexpr float DefaultRimExponent = 4.0f;
 
-// The SKIP rules of skin_ps20b.fxc that apply without the flashlight.
+// The SKIP rules of skin_ps20b.fxc, and no combo for what the flashlight pass leaves out.
 bool IsValidSkinCombo(const ComboPacker& c)
 {
     const bool selfIllum = c.Get(AxisSelfIllum) != 0;
     if (c.Get(AxisSelfIllumFresnel) && !selfIllum)
         return false;
     if (c.Get(AxisFastPathNoBump) && (c.Get(AxisRimLight) || c.Get(AxisDetail) || c.Get(AxisPhongWarp) || selfIllum))
+        return false;
+    if (c.Get(AxisFlashlight) && (selfIllum || c.Get(AxisCubemap) || c.Get(AxisRimLight) || c.Get(AxisLightWarp)))
         return false;
     return true;
 }
@@ -63,7 +66,7 @@ bool WantsGenericSkin(const MaterialParams& p, const ShaderConfig& config)
     return p[BaseMapAlphaPhongMask].v[0] == 1.0f || p[BumpMap].texture != 0;
 }
 
-bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out)
+bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out)
 {
     if (p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
         return false;
@@ -107,8 +110,12 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     const bool fastPath = !hasBump && !hasExponentTexture && !phongTintMap && !hasPhongWarp && !rimLight && !hasDetail &&
                           (baseAlphaPhongMask || !(hasBase && base.textureTranslucent)) && !selfIllum && !blendTint;
 
-    const BlendMode blend = EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, 0);
-    const bool fullyOpaque = blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
+    // A flashlight pass lights with the flashlight alone, adds to the target and does not test alpha: it draws where the first
+    // pass drew, at equal depth. The fast path and the blend tint come from the material, as they do in the stock helper.
+    const bool lit = !flashlight;
+    const bool shaderAlphaTest = alphaTest && lit;
+    const BlendMode blend = flashlight ? EvaluateFlashlightBlend(p, hasBase) : EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, 0);
+    const bool fullyOpaque = lit && blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
 
     out = PreparedMaterial{};
     out.passCount = 1;
@@ -119,25 +126,28 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     pass.vertexAttributes = VertexPosition | VertexNormal | VertexTexCoord0 | VertexTangentS | VertexTangentT | (wrinkleMap ? VertexWrinkle : 0);
 
     ComboPacker combo(kSkinAxes);
-    combo.Set(AxisCubemap, hasEnvmap);
-    combo.Set(AxisSelfIllum, selfIllum);
-    combo.Set(AxisSelfIllumFresnel, fresnel);
-    combo.Set(AxisLightWarp, p[DiffuseWarp].texture != 0);
+    combo.Set(AxisCubemap, hasEnvmap && lit);
+    combo.Set(AxisSelfIllum, selfIllum && lit);
+    combo.Set(AxisSelfIllumFresnel, fresnel && lit);
+    combo.Set(AxisLightWarp, p[DiffuseWarp].texture != 0 && lit);
     combo.Set(AxisPhongWarp, hasPhongWarp);
     combo.Set(AxisDetail, hasDetail);
-    combo.Set(AxisRimLight, rimLight);
+    combo.Set(AxisRimLight, rimLight && lit);
     combo.Set(AxisFastPathNoBump, fastPath);
     combo.Set(AxisExponentFactor, exponentFactor != 0.0f);
+    combo.Set(AxisFlashlight, flashlight);
     combo.Set(AxisWrinkleMap, wrinkleMap);
     pass.combo = combo.Key();
 
     FillGenericPassState(p, blend, fullyOpaque, pass);
+    if (flashlight)
+        MakeFlashlightPass(alphaTest, pass);
 
     // The skin shader modulates with the plain colour: $hdrcolorscale does not apply.
     ShaderConfig unscaled = config;
     unscaled.hdrEnabled = false;
     GenericSkinMaterial& m = InitConstants<GenericSkinMaterial>(pass);
-    FillMaterialCommon(p, unscaled, alphaTest, m.common, pass);
+    FillMaterialCommon(p, unscaled, shaderAlphaTest, m.common, pass);
     m.selfIllumTintDetailBlend = { p[SelfIllumTint].v[0], p[SelfIllumTint].v[1], p[SelfIllumTint].v[2], p[DetailBlendFactor].v[0] };
 
     // The envmap tint reaches this shader as the material wrote it, not converted to linear.
@@ -232,7 +242,7 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     }
     if (hasPhongWarp)
         AddTexture(pass, G64_SKIN_TEXTURE_SPECWARP, p[PhongWarpTexture], 0, false);
-    if (p[DiffuseWarp].texture != 0)
+    if (p[DiffuseWarp].texture != 0 && lit)
         AddTexture(pass, G64_SKIN_TEXTURE_DIFFUSEWARP, p[DiffuseWarp], 0, false);
     if (hasBump)
         AddTexture(pass, G64_SKIN_TEXTURE_BUMPMAP, p[BumpMap], uint32_t(p[BumpFrame].v[0]), false);
@@ -245,11 +255,11 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
         else
             AddStandardTexture(pass, G64_SKIN_TEXTURE_SPECEXPONENT, StandardTexture::White, false);
     }
-    if (hasEnvmap)
+    if (hasEnvmap && lit)
         AddTexture(pass, G64_SKIN_TEXTURE_ENVMAP, p[Envmap], uint32_t(p[EnvmapFrame].v[0]), !config.hdrEnabled, true);
     if (hasDetail)
         AddTexture(pass, G64_SKIN_TEXTURE_DETAIL, p[Detail], uint32_t(p[DetailFrame].v[0]), detailMode != 0);
-    if (selfIllum && !fresnel)
+    if (selfIllum && !fresnel && lit)
     {
         if (hasSelfIllumMask)
             AddTexture(pass, G64_SKIN_TEXTURE_SELFILLUMMASK, p[SelfIllumMask], 0, false);

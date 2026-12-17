@@ -156,18 +156,22 @@ public:
         if (!config.srgbWrite)
             return false;
         if (m_vertexLit && WantsGenericSkin(p, config))
-            return PrepareGenericSkin(p, config, out);
+            return PrepareGenericSkin(p, config, false, out);
         if (m_vertexLit && WantsGenericBump(p, config))
-            return PrepareGenericBump(p, config, out);
+            return PrepareGenericBump(p, config, false, out);
         return PrepareGeneric(p, config, false, out);
     }
 
     // The stock helper's flashlight pass of VertexLitGeneric: the flashlight alone lights the surface, without
-    // environment map or self-illumination, added to the target. Materials with a normal map or phong are not ported.
+    // environment map or self-illumination, added to the target.
     bool PrepareFlashlight(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out) const override
     {
-        if (!m_vertexLit || !config.srgbWrite || WantsGenericSkin(p, config) || WantsGenericBump(p, config))
+        if (!m_vertexLit || !config.srgbWrite)
             return false;
+        if (WantsGenericSkin(p, config))
+            return PrepareGenericSkin(p, config, true, out);
+        if (WantsGenericBump(p, config))
+            return PrepareGenericBump(p, config, true, out);
         return PrepareGeneric(p, config, true, out);
     }
 
