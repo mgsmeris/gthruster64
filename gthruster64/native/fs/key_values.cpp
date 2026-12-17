@@ -78,4 +78,21 @@ bool loadPathEntries(void* baseFileSystem, const char* fileName, std::vector<Pat
     return true;
 }
 
+bool loadKeyValueList(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, std::vector<std::string>& values) {
+    KeyValues* const root = new KeyValues(rootName);
+    const bool loaded = root->LoadFromFile(static_cast<IBaseFileSystem*>(baseFileSystem), fileName, pathId);
+    if (loaded)
+        for (KeyValues* entry = root->GetFirstSubKey(); entry; entry = entry->GetNextKey()) values.push_back(entry->GetString(nullptr, ""));
+    root->deleteThis();
+    return loaded;
+}
+
+bool saveKeyValueList(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, const std::vector<std::string>& values) {
+    KeyValues* const root = new KeyValues(rootName);
+    for (const std::string& value : values) root->CreateNewKey()->SetStringValue(value.c_str());
+    const bool saved = root->SaveToFile(static_cast<IBaseFileSystem*>(baseFileSystem), fileName, pathId);
+    root->deleteThis();
+    return saved;
+}
+
 }   // namespace g64fs

@@ -20,8 +20,8 @@ lib /nologo /machine:x64 /def:fs\tier0.def /out:obj\fs\tier0.lib || exit /b 1
 lib /nologo /machine:x64 /def:fs\vstdlib.def /out:obj\fs\vstdlib.lib || exit /b 1
 set SDK_FLAGS=/nologo /O2 /EHsc /std:c++20 /W0 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS %SDK_INCLUDES%
 for %%f in (KeyValues utlbuffer strtools strtools_unicode characterset generichash) do cl %SDK_FLAGS% /Dmalloc=g64fs_malloc /Dfree=g64fs_free /Drealloc=g64fs_realloc /c /Foobj\fs\sdk\ %SDK%\tier1\%%f.cpp || exit /b 1
-cl %SDK_FLAGS% /c /Foobj\fs\sdk\ fs\key_values.cpp fs\sdk_support.cpp || exit /b 1
-set SDK_OBJECTS=obj\fs\sdk\KeyValues.obj obj\fs\sdk\utlbuffer.obj obj\fs\sdk\strtools.obj obj\fs\sdk\strtools_unicode.obj obj\fs\sdk\characterset.obj obj\fs\sdk\generichash.obj obj\fs\sdk\key_values.obj obj\fs\sdk\sdk_support.obj
+cl %SDK_FLAGS% /c /Foobj\fs\sdk\ fs\key_values.cpp fs\sdk_support.cpp fs\gamemode_file.cpp || exit /b 1
+set SDK_OBJECTS=obj\fs\sdk\KeyValues.obj obj\fs\sdk\utlbuffer.obj obj\fs\sdk\strtools.obj obj\fs\sdk\strtools_unicode.obj obj\fs\sdk\characterset.obj obj\fs\sdk\generichash.obj obj\fs\sdk\key_values.obj obj\fs\sdk\sdk_support.obj obj\fs\sdk\gamemode_file.obj
 rem The LZMA decoder (public domain, from the SDK tree) decodes the compressed entries of a map pack.
 cl /nologo /O2 /MT /DNDEBUG /c /Foobj\fs\ %LZMA%\LzmaDec.c || exit /b 1
 cl %FS_FLAGS% /LD /Zi /Fdobj\fs\filesystem_stdio.pdb /Foobj\fs\ %FS_SOURCES% obj\fs\LzmaDec.obj %SDK_OBJECTS% /Feobj\fs\filesystem_stdio.dll /link /DEBUG /OPT:REF /OPT:ICF /LIBPATH:obj\fs tier0.lib vstdlib.lib synchronization.lib shell32.lib || exit /b 1

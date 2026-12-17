@@ -280,3 +280,92 @@ These are bugs or quirks of the stock DLL that the scenario leaves out; the test
 
 * Not decoded or not compared yet: the write-path rules without a path ID, `AddSearchPath` with relative paths, wildcards that contain a directory part with wildcards, `FindFirst` with absolute paths.
 * `ReadFile`/`WriteFile` and `ReadToBuffer` are compared with the stock DLL by `fstest` directly because the conformance harness buffer has no overflow function (see `gmod-filesystem.md`, section 6).
+
+### Addon subsystem (milestone 5)
+
+Files: `fs/addon.cpp` (object and slots), `fs/key_values.cpp` (`loadKeyValueList`/`saveKeyValueList` for cfg/addonnomount.txt), test `fs/fstest_addon.inc`.
+
+**Object layout the callers read** (stock, 0xc8 bytes): list of subscribed addons at +0x48 (`std::list` head + count; nodes of 0xd0 bytes: four `std::string` at +0x10, +0x30, +0x50, +0x70 = name, cache path, title, error; id at +0x98; flags at +0xc4..+0xc8), details list at +0x58 (slot 23), id list at +0x68 (slot 7), value at +0x78 (slots 10, 11), job count at +0xb0 (slot 20), pending-mount flag at +0xc0 (slots 29, 30). The mounted-GMA list at +0x18 and the file index at +0x08 are internal to the stock object; here they are `AddonState`.
+
+**Slot map (stock RVA, what it does, state here)**
+
+| slot | stock | meaning | here |
+|---|---|---|---|
+| 0, 21 | 490D0, 4F170 | forget every mounted addon (21 tail-calls 0) | implemented |
+| 1 | 4E9B0 (+4F8B0) | UpdateModPath (`<MOD>\workshop\`, `Addon[UpdateModPath]` developer messages), pass over the subscriptions, "Mounted %i of %i workshop addons!" | implemented; "usable" is approximated (file found under MOD, no error text), the stock test 4BBB0 is not decoded |
+| 2 | 4CC30 | Mount (below) | implemented |
+| 3, 4 | 4F0F0, 4F0C0 | should-mount set by id; slot 3 loads the file first | implemented |
+| 5, 33 | 4ECE0, 4B9D0 | write / read `cfg/addonnomount.txt` (KeyValues `addonnomount`, one numbered key per switched-off id, path ID `DEFAULT_WRITE_PATH`; the read is done once per process) | implemented |
+| 6, 7, 23 | 4B660, 4B680, 4B670 | list accessors (+0x48, +0x68, +0x58) | implemented |
+| 10, 11 | 4F0B0, 4E4C0 | set / get the value at +0x78 | implemented |
+| 12 | 4B980 | IsKnown(id): subscribed list (+0x98) and id list (+0x58 of its nodes) | implemented |
+| 14 | 47900 | add a subscription copy; an equal id is replaced with "Replacing existing addon '%llu'!" | implemented |
+| 17 | 4F3F0 | unmount by id, "Unmounting (%s) '%s'" | implemented |
+| 18 | 4F7E0 | unmount the addons marked as downloaded from a server, then update when a mount is pending | implemented |
+| 20 | 490C0 | no worker job pending | implemented |
+| 22 | 485E0 | register a worker job (calls its slot 4 with the object, then keeps it) | implemented |
+| 24 | 4DC30 | every `*.gma` of GAME becomes a floating-addon subscription, "Mounting Floating Addon '%s'" | implemented |
+| 26 | 4E590 | append a 0x2638-byte details block to the list at +0x58 | implemented |
+| 28 | 49430 | drop the "No info about this addon from Steam" text | implemented |
+| 29, 30 | 4B690, 4BBA0 | pending-mount flag | implemented |
+| 31, 32 | 4E520, 4E4D0 | copy a details record's flag into the subscription with its id (31 also marks the mount pending) | implemented |
+| 8 | 4EEF0 | registers the Steam callbacks and creates the worker jobs ("SFS: !get") | gap: needs SteamUGC |
+| 9 | 4F210 | worker teardown | gap: Steam jobs |
+| 13 | 494B0 | refresh of the subscription titles from Steam details | gap: Steam |
+| 15 | 491B0 | allocates a job and hands it to slot 22 | gap: Steam jobs |
+| 16 | 4A660 | looks into a workshop folder (`%s/*.*`) for the addon file by extension (gma, dupe, gms, dem) | gap: the argument order was not pinned down |
+| 19 | 4B6A0 | checks workshop details ("Addon is banned", "Bad consumer AppID", ...) | gap: Steam |
+| 25 | 479C0 | adds an addon to the file index: tag check, whitelist, duplicate check against the other addons | gap: the whitelist table (B5E08-B6410) and the index are stock-internal; our GMA parser already refuses malformed packs and applies the stock structural limits |
+| 27 | 48870 | fills a subscription from Steam state / the folder ("Unknown UGC Addon #") | gap: Steam |
+
+Slots without a body here report once ("not implemented in this build") and return 0.
+
+**Mount (4CC30), recovered.** Arguments `(this, const std::string& path, result, workshopId, context, mode)`; `result` is a `std::vector<std::string>` (begin, end, capacity: 24 bytes, the "48-byte block" of milestone 3 was larger than the real one) that gets one string per file of the addon, only when the pointer is not null. `workshopId` 0 means "take it from the path": the lower-cased path is searched for `content/4000/` and the digits up to the next slash are the id. The mounted list is searched for the same path: with `mode == 1` the call prints `Addon '%s' is already mounted, ignoring...` and returns true; with another mode the addon is mounted again. A missing file prints `Couldn't mount file [%s]`, a pack the reader refuses prints `Couldn't mount file [%s] (invalid pack file)`, both return false. The entry records the id and the "server downloaded" flag, which is set for `mode` 1 or 2 (used by slot 18). The path ID is GAME (the stock files go into the addon layer that GAME opens fall back to; here the pack is added to the head of GAME).
+
+**Callers.** `g64fs`'s survey of `call [reg+0x390]` followed by a vtable call found Addon slots 1, 2, 13, 17 (client.dll, server.dll) and 113 (lua_shared); the Lua side reaches the rest through the stock object it holds a pointer to, so the call set is wider than the direct calls and every slot above was kept callable.
+
+**Tests (`compareAddon`, run on the game folder after BuildSearchPaths, stock and ours in the same process).** List shapes, slots 3/4/10/11/12/14/20/28/29/30/31/32 compared field by field with the stock object (subscribed nodes include the strings, the id and the flag bytes), Mount of a generated GMA (false for an empty path, a missing file and a broken pack, the same served file, the result block, mode 1 and mode 2 on a second mount, a workshop path), slot 17 and slot 0. The save slot (5) is not called because it writes to the game folder.
+
+### Gamemode, LegacyAddons and Language (milestone 5)
+
+Sources: `fs/gamemode.cpp`, `fs/gamemode_file.cpp` (the SDK KeyValues reader, built with the SDK flags like `key_values.cpp`), `fs/legacy_addons.cpp`, `fs/language.cpp`; headers `legacy_addons.h` (the list node and `modDirectory`) and `language.h`. All stock addresses are RVAs of the stock `filesystem_stdio.dll`. The three objects keep the stock layouts (`static_assert`ed), because the game's modules read the lists directly: `server.dll` calls LegacyAddons slot 1 and Gamemode slot 4 (caller survey; it also found a call of Language slot 5, which the 5-slot object cannot answer, so that one is probably a mis-decoded call).
+
+**Gamemode** (vtable B0038, constructor 7D00, object at fs+0x5D8). Layout: vptr, `std::list` of records at +8 (container: head pointer, count at +0x10), `current` at +0x18 (starts as "sandbox"), `previous` at +0x38, `pending` at +0x58. A list node is the two links and the 0xB0-byte record: exists (+0), menusystem (+1), title (+8), name (+0x28), maps (+0x48), base (+0x68), category (+0x88), workshop id (+0xA8).
+
+| Slot | Stock | What it does |
+|---|---|---|
+| 0 | 9750 | SetGamemode: `pending = name`; the first switch stores the current name in `previous`; switches (8A70) and counts a generation (main slot 119) when it did |
+| 1 | 97E0 | RestorePrevious: clears `pending`, switches back to `previous` ("Restoring gamemode to %s") and counts a generation, clears `previous` |
+| 2 | 9860 | Scan: Clear, every `gamemodes/*` of GAME through 7FA0, mounts the content of the current gamemode (8D30), reapplies the language (Language slot 2) |
+| 3 | 8B40 | Clear: drops the list, RemoveSearchPathsByStoreId(10) |
+| 4 | 7F90 | GetCurrentInfo = Find(current) |
+| 5 | 8BD0 | Find(name): linear, case-sensitive; an unknown name gets a record with `exists` false and the name filled in (ours: a thread-local record, the stock one is a shared static) |
+| 6 | 99E0 | SetCurrentName |
+| 7 | 66D0 | the list container (`this+8`) |
+| 9 | 9850 | Scan when a switch is pending |
+| 8 | 8CE0 | a tail call through the game's script interface (`[df5e8]->[7]->[9]`): left as the reporting stub |
+
+8A70 (switch): returns false when the name is the current one or has no record; otherwise `Msg("%s gamemode to %s\n", "Switching" or "Restoring", name)`, SetCurrentName, Scan. 7FA0 (one gamemode): "." and ".." are skipped, the name is lower-cased, `gamemodes/<name>/<name>.txt` is loaded as KeyValues "Info" from GAME (a file that does not load adds nothing); each block of `settings` without `dontcreate` is checked: no `name` gives "Gamemode '%s' has a convar in 'settings' block without a 'name' key!", a name with a character outside `!+-.0-9A-Z^_a-z~` gives "Not registering convar '%s' for gamemode '%s' beacuse it has invalid symbols!", one shorter than 2 characters gives "... beacuse its name is too short!" (the stock spelling is kept); fields: title (default "Missing Title"), maps, base, category, menusystem (bool), workshopid (`sscanf %llu`). 8D30 (mount): for each legacy addon with a gamemodes folder `<addon gamemodes path>/<name>/content`, if it is a directory under MOD, is added to GAME and thirdparty with type 0xB (priority 5); `<game>/workshop/gamemodes/<name>/content` is added without a check with type 0x10B (addon layer); `gamemodes/<name>/content` the same way as the addon folders; then the same for `base`, up the chain. A chain that returns to a name it has seen stops there (the stock function would recurse forever).
+
+**LegacyAddons** (vtable B07E0, constructor D900, object at fs+0x670): vptr, container at +8. A node is 0x90 bytes: links, then four strings at +0x10 (folder name), +0x30 (`addons/<name>`), +0x50 (`addons/<name>/lua` when the folder exists, else empty), +0x70 (`addons/<name>/gamemodes`, same rule). Slot 1 (66D0) returns the container. Slot 0 (DA90) clears the list, RemoveSearchPathsByStoreId(8) and (0x12), lists `<game>\addons\*` (an absolute wildcard), and for every directory that does not start with '.' and resolves under MOD: `Msg("Adding Filesystem Addon '%s'\n", "addons/<name>")`; the folder is mounted under GAME and thirdparty with type 8|1, or 0x12|1 when it holds all three files of one of these sets (each set that matches prints its own warning): `scripts/game_sounds_manifest.txt`, `scripts/game_sounds_physics.txt`, `scripts/propdata.txt` ("\tAddon contain game scripts?! Lowering mount priority."); `scripts/kb_act.lst`, `scripts/kb_def.lst`, `scripts/soundmixers.txt` ("... (2)"); `resource/loadingdialog.res`, `resource/clientscheme.res`, `resource/gamemenu.res` ("\tAddon contains game resources?! Lowering mount priority.").
+
+**Language** (vtable B0E48, built by the file system constructor FA90, object at fs+0x688): vptr, `std::map<std::string, std::wstring>` at +8, `code` at +0x18, two unused strings at +0x38 and +0x58.
+
+| Slot | Stock | What it does |
+|---|---|---|
+| 0 | A2C0 | SetLanguage(code, force): returns when the code is unchanged and not forced; lists `resource/localization/en/*.properties` and, unless the code is "en", `resource/localization/<code>/*.properties` (GAME); with at least one file the map is cleared and each file loaded through BDC0, English first |
+| 1 | AF80 | SetLanguageByName: a Steam name to a code (english en, danish da, dutch nl, finnish fi, french fr, german de, italian it, koreana ko, norwegian no, polish pl, portuguese pt-PT, russian ru, schinese zh-CN, tchinese zh-TW, spanish es-ES, swedish sv-SE, thai th, japanese ja, hungarian hu, czech cs, turkish tr, bulgarian bg, greek el); unknown or null is "en" |
+| 2 | C760 | Reapply: SetLanguage(code, true) when the code has at least 2 characters |
+| 3 | B4C0 | Localize(key, out, count): `map.find(key)`, else `find(key+1)` for a key that starts with '#'; the destination is zeroed (count characters) and gets at most count-1 |
+| 4 | C780 | no argument: the Source name of the current code; "[Language] Cannot find Source Engine language for '%s'" (DevMsg) for an unknown code |
+
+BDC0 (load a file): `ReadFile` of the path into a text buffer (CRLF to LF, Ctrl-Z ends), "Failed to read language file %s" when it cannot be read. The text is split at line feeds; a line that starts with '#' is skipped; a line with '=' sets `map[text before the first '=']` to the unescaped text after it (nothing is trimmed); a value with an odd number of trailing backslashes continues in the next line, which has its leading tabs and spaces removed and is appended to the last key's value. B7D0 (unescape): UTF-8 to UTF-16 (at most 0xFFF characters); `\uXXXX` is one code unit (a bad digit prints "Error pasring localization string.." and leaves the raw digit value in), `\n` a line feed, any other backslash is dropped and the next character is read on its own.
+
+**Left out (gaps).** All of them need the engine's console system or script interface, which this DLL is not connected to (`mainConnect` takes no factory):
+- Gamemode 7FA0 does not register the console variables of a `settings` block (ConVar flags 0x80180, or 0x82180 with `replicate`; skipped when `ICvar::FindVar` (+0x68) finds the name, refused with "... because there's a command with that name!" when `FindCommand` (+0x78) does). Only the three refusals that do not need the console are reported. Needs the cvar interface (`VEngineCvar004`, stock global E4D50) and the game's `ConVar` class.
+- Language slot 0 does not store the code in `gmod_language` (done by the stock slot when the variable holds fewer than 2 characters) and does not run the `LanguageChanged` hook; slot 4 does not set `cl_language`.
+- Gamemode slot 8 is a tail call into the script interface (`[df5e8]`, the value of main slot 113).
+- The game folder (the stock `[df5e8]->[1]()` in LegacyAddons slot 0 and in the workshop part of 8D30) is the first MOD search path without its trailing separator (`modDirectory`); the game hands over the same folder.
+- Deviations on purpose: Localize with `count <= 0` returns true without writing (the stock memset size would wrap); the base chain stops on a repeat.
+
+**Tests.** `fstest_language.inc` (`compareLanguage`): the real game folder plus a generated properties file with CRLF line ends, escapes, continuations, duplicate and empty keys; the whole phrase map (read with our own `std::map` type, same layout) is compared with the stock object after each of the 23 Steam names, an unknown one, a repeat and Reapply; Localize is compared for sampled keys, with and without '#', with destinations of 1, 2, 5 and 512 characters. `fstest_gamemode.inc` (`compareGamemodeAndLegacy`): a generated tree in front of MOD and GAME with seven addons (scripts, resources, lua, gamemode, hidden folder, plain file) and a gamemode with settings blocks; legacy list and the GAME and thirdparty search path lists, gamemode list records, Find, GetCurrentInfo, SetGamemode/RestorePrevious/slot 9/SetCurrentName/Clear (strings at +0x18, +0x38, +0x58, the list, the search paths, the generation counter) compared with the stock objects. The stock objects get a console system and a game interface that answer every question (`FakeConsole` writes the stock global E4D50, `FakeGame` is handed over through main slot 113), and every stock call runs under a hardware-exception guard. The checks above were compiled with the full test source; the language parsing (properties syntax, escapes, Localize, the name table) was also run on its own with the file system calls stubbed (all passed). The stock-vs-ours runs have not been executed yet: they need the full build.

@@ -878,3 +878,10 @@ extern "C" __declspec(dllexport) void* CreateInterface(const char* name, int* re
     if (returnCode) *returnCode = found ? kInterfaceOk : kInterfaceFailed;
     return found;
 }
+
+namespace g64fs {
+
+// The IBaseFileSystem interface of this DLL for the subsystems, which read key-value files through it.
+void* gameBaseInterface() { return baseInterface(); }
+
+}   // namespace g64fs

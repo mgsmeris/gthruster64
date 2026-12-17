@@ -39,4 +39,9 @@ struct PathEntry {
 // Loads `fileName` from the MOD path ID and lists the direct subkeys of its root. False, with a warning, when the file cannot be read.
 bool loadPathEntries(void* baseFileSystem, const char* fileName, std::vector<PathEntry>& entries);
 
+// The values of the direct subkeys of the root of `fileName` under `pathId`, in file order. False when the file cannot be read.
+bool loadKeyValueList(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, std::vector<std::string>& values);
+// Writes a root named `rootName` with one subkey per value (the keys are numbered by the key-value class) to `fileName` under `pathId`.
+bool saveKeyValueList(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, const std::vector<std::string>& values);
+
 }   // namespace g64fs
