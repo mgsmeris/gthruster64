@@ -466,6 +466,8 @@ public:
         t->width = info.width; t->height = info.height; t->depth = info.depth; t->mips = info.mips;
         t->cube = info.cube; t->volume = info.volume; t->faces = info.cube ? 6 : 1;
         t->format = ImageFormat(info.imageFormat);
+        const DxFormat own = FormatOf(t->format);       // the layout of its pixels, which the copies read (the views are the caller's)
+        t->dx.res = own.res; t->dx.bytes = own.bytes; t->dx.block = own.block;
         t->sampler.minFilter = info.minFilter; t->sampler.magFilter = info.magFilter;
         for (int axis = 0; axis < 3; axis++) t->sampler.wrap[axis] = info.wrap[axis];
         srvs.Collect(r->frame->Completed());
