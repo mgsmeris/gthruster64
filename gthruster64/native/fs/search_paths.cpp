@@ -1,7 +1,10 @@
 #include "search_paths.h"
 
+#include "bsp_pack.h"
+#include "gma.h"
 #include "path.h"
 #include "report.h"
+#include "vpk.h"
 
 #include <algorithm>
 
@@ -38,24 +41,59 @@ bool SearchPaths::takesPart(const SearchPathSet& set, const SearchPath& entry, c
     return std::find(set.requestOnlyPathIds.begin(), set.requestOnlyPathIds.end(), entry.pathId) == set.requestOnlyPathIds.end();
 }
 
+namespace {
+
+// Mounts the pack a path names, by its extension; null when `root` names a directory or the pack cannot be mounted.
+// A map without a pack to mount (BspPack::mount returns null and no error) is not worth a report.
+std::shared_ptr<Pack> mountPack(const std::string& root) {
+    std::string error;
+    std::shared_ptr<Pack> pack;
+    if (endsWithNoCase(root, ".vpk")) pack = VpkArchive::mount(root, error);
+    else if (endsWithNoCase(root, ".gma")) pack = GmaArchive::mount(root, error);
+    else if (endsWithNoCase(root, ".bsp")) pack = BspPack::mount(root, error);
+    else return nullptr;
+    if (!pack && !error.empty()) report("filesystem: cannot mount %s: %s\n", root.c_str(), error.c_str());
+    return pack;
+}
+
+bool isPackPath(const std::string& root) {
+    return endsWithNoCase(root, ".vpk") || endsWithNoCase(root, ".gma") || endsWithNoCase(root, ".bsp");
+}
+
+bool samePlace(const SearchPath& entry, const SearchPath& other) {
+    return entry.pathId == other.pathId && _stricmp(entry.root.c_str(), other.root.c_str()) == 0;
+}
+
+}   // namespace
+
 void SearchPaths::add(std::string_view path, std::string_view pathId, AddType where) {
     auto entry = std::make_shared<SearchPath>();
     entry->root = makeAbsolutePath(path);
     entry->pathId = toLowerAscii(pathId);
-    if (endsWithNoCase(entry->root, ".vpk")) {
-        std::string error;
-        entry->pack = VpkArchive::mount(entry->root, error);
-        if (!entry->pack) {
-            report("filesystem: cannot mount %s: %s\n", entry->root.c_str(), error.c_str());
-            return;
-        }
+    if (isPackPath(entry->root)) {
+        // The same pack under the same ID is not parsed a second time.
+        const std::shared_ptr<const SearchPathSet> current = snapshot();
+        for (const SearchPathPtr& existing : current->paths)
+            if (samePlace(*existing, *entry)) return;
+        // The stock DLL drops the pack of the current map as soon as another map is added, even when the new map has no pack to mount.
+        if (endsWithNoCase(entry->root, ".bsp")) removeMapPacks();
+        entry->pack = mountPack(entry->root);
+        if (!entry->pack) return;
     }
     edit([&](SearchPathSet& set) {
         for (const SearchPathPtr& existing : set.paths)
-            if (existing->pathId == entry->pathId && _stricmp(existing->root.c_str(), entry->root.c_str()) == 0) return false;
+            if (samePlace(*existing, *entry)) return false;
         if (where == AddType::ToHead) set.paths.insert(set.paths.begin(), entry);
         else set.paths.push_back(entry);
         return true;
+    });
+}
+void SearchPaths::removeMapPacks() {
+    edit([](SearchPathSet& set) {
+        const auto last = std::remove_if(set.paths.begin(), set.paths.end(), [](const SearchPathPtr& entry) { return entry->isMapPack(); });
+        const bool removed = last != set.paths.end();
+        set.paths.erase(last, set.paths.end());
+        return removed;
     });
 }
 

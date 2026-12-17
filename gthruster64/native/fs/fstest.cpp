@@ -12,6 +12,7 @@
 //
 // Exit code 0: everything passed.
 #include "abi.h"
+#include "fixtures.h"
 #include "fsreplay.h"
 #include "fstrace.h"
 
@@ -227,8 +228,44 @@ struct Tree {
     std::string pack;      // path of test_dir.vpk
     std::string writeDir;
     std::string packModel, packBlob, packNested, packMaterial, packReadme;
+    std::string mapA, mapB, mapOld, mapL4d2;   // BSP files with a zip in lump 40, see runMapScenario
 };
 
+// The files of the map pack: stored and LZMA.
+std::string compressibleBytes(size_t length, unsigned seed) {
+    std::string bytes(length, '\0');
+    for (size_t i = 0; i < length; ++i) bytes[i] = static_cast<char>('a' + (i * 7 + seed + (i / 97) % 5) % 23);
+    return bytes;
+}
+
+std::vector<fixtures::ZipEntry> mapZipEntries() {
+    using fixtures::ZipMethod;
+    return {
+        {"materials/maps/test/a.vmt", "\"LightmappedGeneric\"\r\n{\r\n}\r\n", ZipMethod::Stored},
+        {"models/test/big.mdl", compressibleBytes(150000, 1), ZipMethod::LzmaZip},
+        {"sound/test/small.wav", compressibleBytes(4000, 2), ZipMethod::LzmaZip},
+        {"Maps\\Test.nav", patternBytes(900, 22), ZipMethod::Stored},
+        {"particles/empty.pcf", "", ZipMethod::Stored},
+    };
+}
+
+// BSP files for the map pack tests: one with the full set of entries, a second with one entry, an old
+// version (nothing to mount) and one in the L4D2 lump layout.
+void writeMapFixtures(Tree& tree) {
+    const std::string zip = fixtures::buildZip(mapZipEntries());
+    tree.mapA = tree.root + "\\maps\\conform_a.bsp";
+    tree.mapB = tree.root + "\\maps\\conform_b.bsp";
+    tree.mapOld = tree.root + "\\maps\\conform_old.bsp";
+    tree.mapL4d2 = tree.root + "\\maps\\conform_l4d2.bsp";
+    writeFile(tree.mapA, fixtures::buildBsp(zip));
+    writeFile(tree.mapB, fixtures::buildBsp(fixtures::buildZip({{"materials/only/b.vmt", "bee", fixtures::ZipMethod::Stored}})));
+    fixtures::BspOptions old;
+    old.version = 17;
+    writeFile(tree.mapOld, fixtures::buildBsp(zip, old));
+    fixtures::BspOptions l4d2;
+    l4d2.l4d2Layout = true;
+    writeFile(tree.mapL4d2, fixtures::buildBsp(zip, l4d2));
+}
 Tree buildTree() {
     Tree tree;
     tree.root = (fs::temp_directory_path() / ("FsTest_Root_" + std::to_string(GetCurrentProcessId()))).string();
@@ -265,6 +302,7 @@ Tree buildTree() {
         {"materials/x.vmt", tree.packMaterial, 8, kInDirectoryFile},
         {"readme", tree.packReadme, 0, kInDirectoryFile},
     });
+    writeMapFixtures(tree);
     return tree;
 }
 
@@ -858,6 +896,258 @@ void testThreads(const Api& api, const Tree&) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// GMA addons and map packs.
+
+// The whole file through an asynchronous read with flag 1, or a description of the failure.
+std::string asyncReadAll(const Api& api, const char* name, const char* pathId) {
+    void* control = nullptr;
+    const int submitted = asyncRead(api, makeRequest(name, kAsyncAllocNoFree, pathId), &control);
+    if (!control) return "<submit " + std::to_string(submitted) + ">";
+    finishJob(api, control);
+    void* data = nullptr;
+    int size = 0;
+    const int status = api.callMain<int>(slot::AsyncGetResult, control, &data, &size);
+    std::string result = status == kOk ? std::string(static_cast<const char*>(data), static_cast<size_t>(size)) : "<status " + std::to_string(status) + ">";
+    if (data) api.callMain<void>(slot::FreeOptimalReadBuffer, data);
+    api.callMain<void>(slot::AsyncRelease, control);
+    return result;
+}
+
+// Mounts `bytes` as a pack under a path ID of its own and reports whether it serves `probe`.
+bool mountsAndServes(const Api& api, const Tree& tree, const std::string& fileName, const std::string& bytes, const char* probe) {
+    const std::string path = tree.root + "\\" + fileName;
+    writeFile(path, bytes);
+    api.addSearchPath(path, "BADPACK");
+    const bool served = api.exists(probe, "BADPACK");
+    api.callMain<void>(slot::RemoveSearchPaths, "BADPACK");
+    return served;
+}
+
+void testGma(const Api& api, const Tree& tree) {
+    section("GMA");
+    const std::string lua = "print('hello')\r\nreturn 1\r\n";
+    const std::string model = patternBytes(70000, 11);
+    const std::string sound = patternBytes(300, 12);
+    const std::string gmaPath = tree.root + "\\addon.gma";
+    writeFile(gmaPath, fixtures::buildGma({{"lua/autorun/test.lua", lua},
+                                           {"Models\\Props\\Box.MDL", model},
+                                           {"sound/a/b/c.wav", sound},
+                                           {"empty.txt", ""},
+                                           {"a.txt", "from the addon"},
+                                           {"sub/deep.txt", "from the addon"}}));
+    api.addSearchPath(gmaPath, "GMA");
+    expectText(api.readAll("lua/autorun/test.lua", "GMA"), lua, "a file of the addon");
+    expectText(api.readAll("MODELS/props/box.mdl", "GMA"), model, "a name stored with backslashes and capitals is found in any case");
+    expectText(api.readAll("sound/a/b/c.wav", "GMA"), sound, "a file in nested directories");
+    expectText(api.readAll("lua/autorun/test.lua", "GMA", "rt"), "print('hello')\nreturn 1\n", "text mode turns CRLF into LF");
+    expectEqual(api.sizeOf("models/props/box.mdl", "GMA"), 70000u, "Size of an addon file");
+    expect(api.exists("empty.txt", "GMA") && api.sizeOf("empty.txt", "GMA") == 0 && api.readAll("empty.txt", "GMA").empty(), "an empty file");
+    expect(!api.exists("lua/autorun/test.lua", "OTHERID") && !api.exists("missing.txt", "GMA"), "path IDs and missing names");
+    expect(api.isDirectory("models/props", "GMA") && api.isDirectory("sound/a", "GMA") && !api.isDirectory("sound/a/b/c.wav", "GMA"), "IsDirectory, implied parents included");
+    const std::vector<std::string> root = api.list("*", "GMA");
+    expect(std::set<std::string>(root.begin(), root.end()) == std::set<std::string>({"empty.txt", "a.txt", "lua/", "models/", "sound/", "sub/"}), "listing the root of an addon");
+    expectText(api.fullPath("sound/a/b/c.wav", "GMA"), gmaPath + "\\sound\\a\\b\\c.wav", "the full path of an addon file: the addon file, then the entry");
+    unsigned type = 99;
+    api.fullPath("sound/a/b/c.wav", "GMA", &type);
+    expectEqual(type, static_cast<unsigned>(kPathNormal), "an addon file is PATH_IS_NORMAL");
+
+    void* file = api.open("models/props/box.mdl", "rb", "GMA");
+    char buffer[64];
+    api.seek(file, 69990, SeekOrigin::Head);
+    expectEqual(api.read(buffer, 64, file), 10, "a read at the end of an addon file");
+    expectText(std::string(buffer, 10), model.substr(69990), "its bytes");
+    expect(api.atEnd(file), "EndOfFile on an addon file");
+    api.close(file);
+
+    expectText(asyncReadAll(api, "models/props/box.mdl", "GMA"), model, "an asynchronous read of an addon file");
+    expectText(asyncReadAll(api, "empty.txt", "GMA"), "", "an asynchronous read of an empty addon file");
+
+    // The addon's position among the search paths decides which a.txt wins.
+    expectText(api.readAll("a.txt", "GAME"), "hello\nworld\n", "a loose file in front of the addon");
+    api.callMain<void>(slot::RemoveSearchPath, gmaPath.c_str(), "GMA");
+    expect(!api.exists("lua/autorun/test.lua", "GMA"), "unmounting an addon");
+    api.addSearchPath(gmaPath, "GAME", AddType::ToHead);
+    expectText(api.readAll("a.txt", "GAME"), "from the addon", "an addon added to the head wins over loose files");
+    expectText(api.readAll("sub/deep.txt", "GAME"), "from the addon", "also in a directory that exists loose");
+    api.callMain<bool>(slot::RemoveSearchPath, gmaPath.c_str(), "GAME");
+    expectText(api.readAll("a.txt", "GAME"), "hello\nworld\n", "the loose file again once it is removed");
+
+    // A table longer than the first window parsed is read in a larger one.
+    std::vector<fixtures::GmaFile> many;
+    for (int i = 0; i < 3000; ++i) many.push_back({"materials/generated/" + std::string(60, 'd') + "/file" + std::to_string(i) + ".vmt", std::to_string(i)});
+    const std::string manyPath = tree.root + "\\many.gma";
+    writeFile(manyPath, fixtures::buildGma(many));
+    api.addSearchPath(manyPath, "GMA");
+    expectText(api.readAll(("materials/generated/" + std::string(60, 'd') + "/file2999.vmt").c_str(), "GMA"), "2999", "a table of 3000 files, longer than the first window");
+    expectText(api.readAll(("materials/generated/" + std::string(60, 'd') + "/file0.vmt").c_str(), "GMA"), "0", "its first file");
+    api.callMain<void>(slot::RemoveSearchPaths, "GMA");
+
+    // Version 1 has no required content.
+    fixtures::GmaOptions versionOne;
+    versionOne.version = 1;
+    expect(mountsAndServes(api, tree, "v1.gma", fixtures::buildGma({{"f.txt", "x"}}, versionOne), "f.txt"), "a version 1 addon mounts");
+
+    // Addons are untrusted: nothing of a malformed one may be served.
+    const std::string good = fixtures::buildGma({{"f.txt", "abc"}});
+    const std::string header = fixtures::buildGmaHeader(fixtures::GmaOptions());
+    const auto entry = [](uint64_t size, const std::string& name) {
+        std::string record;
+        fixtures::appendLittleEndian(record, 1, 4);
+        record += name + '\0';
+        fixtures::appendLittleEndian(record, size, 8);
+        fixtures::appendLittleEndian(record, 0, 4);
+        return record;
+    };
+    std::string badMagic = good;
+    badMagic[0] = 'X';
+    fixtures::GmaOptions unterminated;
+    unterminated.terminateTable = false;
+    fixtures::GmaOptions unendedRequired;
+    const std::string unendedHeader = header.substr(0, 5 + 16) + "hl2";   // a required content list the file ends in
+    const struct {
+        const char* what;
+        std::string bytes;
+    } cases[] = {
+        {"an empty file", ""},
+        {"a file too small to hold a header", good.substr(0, 20)},
+        {"a wrong magic", badMagic},
+        {"a required content list that never ends", unendedHeader + std::string(40, 'x')},
+        {"a table cut in the middle of a name", (header + entry(3, "f.txt")).substr(0, header.size() + 9)},
+        {"a table cut after a name", (header + entry(3, "f.txt")).substr(0, header.size() + 12)},
+        {"a table without its terminator", fixtures::buildGma({{"f.txt", "abc"}}, unterminated).substr(0, header.size() + entry(3, "f.txt").size())},
+        {"data cut short", good.substr(0, good.size() - 6)},
+        {"a file larger than the pack", header + entry(1000, "f.txt") + std::string(4, '\0') + "abc"},
+        {"a file size above 2 GB", header + entry(2000000001ull, "f.txt") + std::string(4, '\0') + "abc"},
+        {"a file size that wraps around", header + entry(UINT64_MAX, "f.txt") + std::string(4, '\0') + "abc"},
+        {"a file name of 300 characters", header + entry(3, std::string(300, 'n')) + std::string(4, '\0') + "abc"},
+        {"an empty file name", header + entry(3, "") + std::string(4, '\0') + "abc"},
+    };
+    int index = 0;
+    for (const auto& malformed : cases)
+        expect(!mountsAndServes(api, tree, "bad" + std::to_string(index++) + ".gma", malformed.bytes, "f.txt"), std::string("an addon with ") + malformed.what + " is not mounted");
+    expect(mountsAndServes(api, tree, "good.gma", good, "f.txt"), "the same addon, well formed, mounts");
+    expect(!api.exists("f.txt", "BADPACK"), "and leaves nothing behind once removed");
+}
+
+void testMapPack(const Api& api, const Tree& tree) {
+    section("map pack in a BSP");
+    const std::vector<fixtures::ZipEntry> entries = mapZipEntries();
+    const std::string zip = fixtures::buildZip(entries);
+    api.addSearchPath(tree.mapA, "GAME");
+    expectText(api.readAll("materials/maps/test/a.vmt", "GAME"), entries[0].content, "a stored entry");
+    expectText(api.readAll("models/test/big.mdl", "GAME"), entries[1].content, "an LZMA entry of a zip");
+    expectText(api.readAll("sound/test/small.wav", "GAME"), entries[2].content, "a small LZMA entry");
+    expectText(api.readAll("maps/test.nav", "GAME"), entries[3].content, "a name stored with a backslash and capitals");
+    expect(api.exists("particles/empty.pcf", "GAME") && api.sizeOf("particles/empty.pcf", "GAME") == 0, "an empty entry");
+    expectEqual(api.sizeOf("models/test/big.mdl", "GAME"), 150000u, "Size of a compressed entry is its uncompressed size");
+    expect(!api.exists("models", "GAME") || api.isDirectory("models", "GAME"), "a directory entry is not a file");
+    expect(!api.isDirectory("models/test", "GAME") && !api.isDirectory("materials/maps", "GAME"), "IsDirectory does not see the directories of a map pack, as in the stock DLL");
+    const std::vector<std::string> models = api.list("models/*", "GAME");
+    std::string listed;
+    for (const std::string& name : models) listed += name + ";";
+    expect(listed.find("test/;") != std::string::npos, "listing a map pack directory: " + listed);
+    expectText(api.readAll("materials/maps/test/a.vmt", "GAME", "rt"), entries[0].content, "text mode reads a map pack file as it is, as the stock DLL does");
+
+    void* file = api.open("models/test/big.mdl", "rb", "GAME");
+    char buffer[64];
+    api.seek(file, 1000, SeekOrigin::Head);
+    expectEqual(api.read(buffer, 40, file), 40, "a read in the middle of an LZMA entry");
+    expectText(std::string(buffer, 40), entries[1].content.substr(1000, 40), "its bytes");
+    api.seek(file, 149990, SeekOrigin::Head);
+    expectEqual(api.read(buffer, 64, file), 10, "a read at its end");
+    expect(api.atEnd(file) && api.sizeOfHandle(file) == 150000u, "EndOfFile and the size of the open entry");
+    api.close(file);
+    expectText(asyncReadAll(api, "models/test/big.mdl", "GAME"), entries[1].content, "an asynchronous read of an LZMA entry");
+    expectText(asyncReadAll(api, "materials/maps/test/a.vmt", "GAME"), entries[0].content, "an asynchronous read of a stored entry");
+
+    unsigned type = 99;
+    api.fullPath("maps/test.nav", "GAME", &type);
+    expectEqual(type, static_cast<unsigned>(kPathMapPackFile), "a map pack file is PATH_IS_MAPPACKFILE, as the stock DLL reports it");
+    expectText(api.fullPath("maps/test.nav", "GAME", nullptr, kFilterCullPack), "<null>", "FILTER_CULLPACK skips the map pack");
+    expect(api.fullPath("maps/test.nav", "GAME", nullptr, kFilterCullNonPack) != "<null>", "FILTER_CULLNONPACK keeps it");
+    expectText(api.fullPath("a.txt", "GAME", nullptr, kFilterCullNonPack), "<null>", "and skips loose paths");
+
+    // One map at a time: the pack of the next map replaces this one.
+    api.addSearchPath(tree.mapB, "GAME");
+    expect(api.exists("materials/only/b.vmt", "GAME") && !api.exists("maps/test.nav", "GAME"), "mounting a second map removes the pack of the first");
+    api.addSearchPath(tree.mapB, "GAME");
+    expect(api.exists("materials/only/b.vmt", "GAME"), "mounting it twice changes nothing");
+    expect(api.callMain<bool>(slot::RemoveSearchPath, tree.mapB.c_str(), "GAME") && !api.exists("materials/only/b.vmt", "GAME"), "unmounting a map");
+
+    // Maps the stock DLL mounts nothing for, and the other lump layout.
+    fixtures::BspOptions oldVersion;
+    oldVersion.version = 17;
+    expect(!mountsAndServes(api, tree, "maps\\v17.bsp", fixtures::buildBsp(zip, oldVersion), "maps/test.nav"), "a BSP version below 19 has no pack mounted");
+    oldVersion.version = 22;
+    expect(!mountsAndServes(api, tree, "maps\\v22.bsp", fixtures::buildBsp(zip, oldVersion), "maps/test.nav"), "nor one above 21");
+    fixtures::BspOptions l4d2;
+    l4d2.l4d2Layout = true;
+    expect(mountsAndServes(api, tree, "maps\\l4d2.bsp", fixtures::buildBsp(zip, l4d2), "maps/test.nav"), "the L4D2 lump layout is detected");
+    fixtures::BspOptions newest;
+    newest.version = 21;
+    expect(mountsAndServes(api, tree, "maps\\v21.bsp", fixtures::buildBsp(zip, newest), "maps/test.nav"), "version 21 mounts");
+    expect(!mountsAndServes(api, tree, "maps\\tiny.bsp", fixtures::buildBsp(std::string(16, 'z')), "maps/test.nav"), "a pak lump of 16 bytes is too short to be a zip");
+
+    // Maps are untrusted: a broken zip is refused as a whole, and a broken entry fails when it is opened.
+    std::string badMagic = fixtures::buildBsp(zip);
+    badMagic[0] = 'X';
+    std::string pakPastEnd = fixtures::buildBsp(zip);
+    pakPastEnd.resize(pakPastEnd.size() - 40);
+    // Fields of the end record (22 bytes at the end of the zip) and of the first central record are patched in place.
+    const auto patched = [](std::string bytes, size_t position, char value) {
+        bytes[position] = value;
+        return bytes;
+    };
+    const auto firstCentralRecord = [](const std::string& bytes) { return bytes.find(std::string("PK\x01\x02", 4)); };
+    const size_t endRecord = zip.size() - 22;
+    const std::string noEnd = patched(zip, endRecord, 'X');
+    const std::string twoDisks = patched(zip, endRecord + 4, 1);
+    const std::string directoryOutside = patched(zip, endRecord + 15, static_cast<char>(0xFF));   // top byte of the central directory size
+    const std::string badDirectoryRecord = patched(zip, firstCentralRecord(zip), 'X');
+    const std::string singleStored = fixtures::buildZip({{"f.txt", "abc", fixtures::ZipMethod::Stored}});
+    const std::string deflated = patched(singleStored, firstCentralRecord(singleStored) + 10, 8);   // compression method 8
+    const struct {
+        const char* what;
+        std::string bytes;
+    } cases[] = {
+        {"a wrong magic", badMagic},
+        {"a pak lump that reaches past the file", pakPastEnd},
+        {"no end record", fixtures::buildBsp(noEnd)},
+        {"a second disk", fixtures::buildBsp(twoDisks)},
+        {"a central directory that leaves the zip", fixtures::buildBsp(directoryOutside)},
+        {"a damaged central record", fixtures::buildBsp(badDirectoryRecord)},
+        {"a method that is neither stored nor LZMA", fixtures::buildBsp(deflated)},
+    };
+    int index = 0;
+    for (const auto& malformed : cases)
+        expect(!mountsAndServes(api, tree, "maps\\bad" + std::to_string(index++) + ".bsp", malformed.bytes, "f.txt") && !api.exists("maps/test.nav", "BADPACK"),
+               std::string("a map with ") + malformed.what + " is not mounted");
+
+    // An entry whose local header or data is damaged mounts with the rest of the zip but fails to open.
+    const std::string brokenLocal = patched(zip, 0, 'X');   // the local header of the first entry
+    const std::string brokenPath = tree.root + "\\maps\\broken.bsp";
+    writeFile(brokenPath, fixtures::buildBsp(brokenLocal));
+    api.addSearchPath(brokenPath, "GAME");
+    expect(api.open("materials/maps/test/a.vmt", "rb", "GAME") == nullptr, "an entry with a damaged local header does not open");
+    expectText(api.readAll("maps/test.nav", "GAME"), entries[3].content, "while the other entries do");
+    const std::vector<fixtures::ZipEntry> cutStream = {{"models/cut.mdl", compressibleBytes(5000, 3), fixtures::ZipMethod::LzmaZip}};
+    std::string corrupt = fixtures::buildZip(cutStream);
+    for (size_t i = 60; i < 120 && i < corrupt.size(); ++i) corrupt[i] = static_cast<char>(corrupt[i] ^ 0x5A);
+    writeFile(brokenPath, fixtures::buildBsp(corrupt));
+    api.callMain<bool>(slot::RemoveSearchPath, brokenPath.c_str(), "GAME");
+    api.addSearchPath(brokenPath, "GAME");
+    const std::string corruptRead = api.readAll("models/cut.mdl", "GAME");
+    expect(corruptRead != cutStream[0].content, "corrupt LZMA data never reads back as the original");
+    api.callMain<bool>(slot::RemoveSearchPath, brokenPath.c_str(), "GAME");
+
+    // A claim of a huge uncompressed size must not allocate it.
+    const std::string lzmaZip = fixtures::buildZip({{"big.bin", "abc", fixtures::ZipMethod::LzmaZip}});
+    const std::string hugeClaim = patched(lzmaZip, firstCentralRecord(lzmaZip) + 24 + 3, 0x7F);   // top byte of the uncompressed size
+    expect(!mountsAndServes(api, tree, "maps\\huge.bsp", fixtures::buildBsp(hugeClaim), "big.bin"), "an entry that claims over 256 MiB is refused");
+    expect(mountsAndServes(api, tree, "maps\\fine.bsp", fixtures::buildBsp(zip), "maps/test.nav"), "the same map, well formed, mounts");
+}
+
+// ---------------------------------------------------------------------------------------------
 // 2. The shape of the object.
 
 void testInterface(Module& module) {
@@ -1044,22 +1334,10 @@ LONG CALLBACK reportFault(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// Records the scenario on the stock DLL, replays it on ours.
-void testConformance(Module& ours, const std::string& stockDirectory, const Tree& tree, const std::string& scratchDirectory) {
-    section("conformance against the stock DLL");
-    const std::string stockDll = stockDirectory + "\\filesystem_stdio.dll";
-    if (!fs::exists(stockDll)) {
-        printf("  SKIPPED: %s not found\n", stockDll.c_str());
-        return;
-    }
-    Module stock;
-    if (!loadModule(stockDll, stockDirectory, stock)) {
-        ++g_failures;
-        printf("  FAIL: cannot load the stock DLL: %s\n", stock.error.c_str());
-        return;
-    }
+using Scenario = void (*)(const Api&, const Tree&);
 
-    printf("  stock DLL loaded and initialised\n");
+// Records `scenario` on the stock DLL and replays it on ours; the two must not differ on any call.
+void recordAndReplay(const char* label, Scenario scenario, size_t minimumCalls, Module& stock, Module& ours, const Tree& tree, const std::string& scratchDirectory) {
     const std::string tracePath = scratchDirectory + "\\fstest.gtrace";
     {
         conform::Writer writer;
@@ -1069,9 +1347,9 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
             return;
         }
         const std::unique_ptr<conform::Proxy> proxy = conform::createProxy(stock.api->main(), stock.api->base(), &writer);
-        runScenario(Api(proxy->mainIface(), proxy->baseIface()), tree);
+        scenario(Api(proxy->mainIface(), proxy->baseIface()), tree);
         writer.close();
-        printf("  recorded %llu calls on the stock DLL\n", static_cast<unsigned long long>(writer.count()));
+        printf("  %s: recorded %llu calls on the stock DLL\n", label, static_cast<unsigned long long>(writer.count()));
     }
 
     // The scenario's own output files must not exist when the same scenario runs again on our DLL.
@@ -1089,9 +1367,113 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
     for (const std::string& line : result.lines) printf("  DIFF %s\n", line.c_str());
     printf("  records %zu, replayed %zu, not covered by the harness %zu, skipped %zu, differences %zu\n", result.records, result.replayed,
            result.skippedUncovered, result.skippedOther, result.diffs);
-    expectEqual(result.diffs, size_t{0}, "no difference between the stock DLL and ours on the recorded calls");
-    expect(result.replayed > 1000, "the scenario replayed a meaningful number of calls");
+    expectEqual(result.diffs, size_t{0}, std::string(label) + ": no difference between the stock DLL and ours on the recorded calls");
+    expect(result.replayed >= minimumCalls, std::string(label) + ": the scenario replayed a meaningful number of calls");
+}
 
+// The map pack calls: lookups, reads, listings and path conversions on a map mounted as a search path.
+void runMapScenario(const Api& api, const Tree& tree) {
+    api.addSearchPath(tree.loose, "MAPS");
+    api.addSearchPath(tree.mapA, "MAPS");
+
+    const char* const names[] = {"materials/maps/test/a.vmt", "models/test/big.mdl", "sound/test/small.wav", "maps/test.nav", "MAPS\\TEST.NAV", "particles/empty.pcf",
+                                 "models", "models/test", "models/", "missing.txt", "a.txt", "materials/maps/test"};
+    for (const char* name : names) {
+        api.exists(name, "MAPS");
+        api.sizeOf(name, "MAPS");
+        api.isDirectory(name, "MAPS");
+        unsigned type = 77;
+        for (int filter : {kFilterNone, kFilterCullPack, kFilterCullNonPack}) {
+            api.fullPath(name, "MAPS", &type, filter);
+            api.fullPath(name, nullptr, nullptr, filter);
+        }
+        char local[512];
+        api.callMain<const char*>(slot::GetLocalPath, name, local, static_cast<int>(sizeof local));
+    }
+    for (const char* name : {"materials/maps/test/a.vmt", "models/test/big.mdl", "sound/test/small.wav", "maps/test.nav", "particles/empty.pcf"}) {
+        for (const char* mode : {"rb", "rt"}) {
+            void* file = api.open(name, mode, "MAPS");
+            if (!file) continue;
+            char buffer[300];
+            api.sizeOfHandle(file);
+            api.read(buffer, 7, file);
+            api.tell(file);
+            api.atEnd(file);
+            api.read(buffer, 300, file);
+            api.tell(file);
+            api.atEnd(file);
+            api.seek(file, 3, SeekOrigin::Head);
+            api.tell(file);
+            api.read(buffer, 11, file);
+            api.seek(file, 2, SeekOrigin::Current);
+            api.tell(file);
+            api.seek(file, 100000, SeekOrigin::Head);
+            api.tell(file);
+            api.atEnd(file);
+            api.read(buffer, 10, file);
+            api.seek(file, 0, SeekOrigin::Tail);
+            api.tell(file);
+            api.seek(file, 0, SeekOrigin::Head);
+            while (api.readLine(buffer, 16, file)) {}
+            api.atEnd(file);
+            api.close(file);
+        }
+    }
+    // The order of the subdirectories of a map pack root is the stock DLL's hash order, so the root is not listed.
+    for (const char* wildcard : {"*.vmt", "models/*", "models/test/*", "materials/maps/test/*", "maps/*", "*.nav", "sound/*", "particles/*", "nothing/*"}) {
+        for (const char* pathId : {"MAPS"}) {
+            FindHandle handle = kInvalidFindHandle;
+            const char* name = api.callMain<const char*>(slot::FindFirstEx, wildcard, pathId, &handle);
+            while (name) {
+                api.callMain<bool>(slot::FindIsDirectory, handle);
+                name = api.callMain<const char*>(slot::FindNext, handle);
+            }
+            if (handle != kInvalidFindHandle) api.callMain<void>(slot::FindClose, handle);
+        }
+    }
+    for (const std::string& full : {tree.mapA + "\\maps\\test.nav", tree.mapA, tree.mapA + "\\", tree.loose + "\\a.txt"}) {
+        char relative[512];
+        api.callMain<bool>(slot::FullPathToRelativePath, full.c_str(), relative, static_cast<int>(sizeof relative));
+        api.callMain<bool>(slot::FullPathToRelativePathEx, full.c_str(), "MAPS", relative, static_cast<int>(sizeof relative));
+    }
+
+    // The second map replaces the first; the same map twice changes nothing.
+    api.addSearchPath(tree.mapB, "MAPS");
+    api.addSearchPath(tree.mapB, "MAPS");
+    for (const char* name : {"materials/only/b.vmt", "maps/test.nav", "a.txt"}) {
+        api.exists(name, "MAPS");
+        api.fullPath(name, "MAPS");
+    }
+    api.callMain<bool>(slot::RemoveSearchPath, tree.mapB.c_str(), "MAPS");
+    api.exists("materials/only/b.vmt", "MAPS");
+    api.addSearchPath(tree.mapA, "MAPS", AddType::ToHead);
+    api.exists("maps/test.nav", "MAPS");
+    api.fullPath("a.txt", "MAPS");
+    api.addSearchPath(tree.mapOld, "MAPS");
+    api.exists("maps/test.nav", "MAPS");
+    api.addSearchPath(tree.mapL4d2, "MAPS");
+    api.exists("maps/test.nav", "MAPS");
+    api.fullPath("maps/test.nav", "MAPS");
+    api.callMain<void>(slot::RemoveSearchPaths, "MAPS");
+}
+// Records the scenario on the stock DLL, replays it on ours.
+void testConformance(Module& ours, const std::string& stockDirectory, const Tree& tree, const std::string& scratchDirectory) {
+    section("conformance against the stock DLL");
+    const std::string stockDll = stockDirectory + "\\filesystem_stdio.dll";
+    if (!fs::exists(stockDll)) {
+        printf("  SKIPPED: %s not found\n", stockDll.c_str());
+        return;
+    }
+    Module stock;
+    if (!loadModule(stockDll, stockDirectory, stock)) {
+        ++g_failures;
+        printf("  FAIL: cannot load the stock DLL: %s\n", stock.error.c_str());
+        return;
+    }
+
+    printf("  stock DLL loaded and initialised\n");
+    recordAndReplay("search paths, loose files and VPK", runScenario, 1000, stock, ours, tree, scratchDirectory);
+    recordAndReplay("map pack", runMapScenario, 200, stock, ours, tree, scratchDirectory);
     // The stock DLL on the same tree, for the pieces the harness cannot carry.
     Api stockApi(stock.api->main(), stock.api->base());
     Api oursApi(ours.api->main(), ours.api->base());
@@ -1167,6 +1549,8 @@ int main(int argc, char** argv) {
     testFiles(api, tree);
     testWrites(api, tree);
     testPack(api, tree);
+    testGma(api, tree);
+    testMapPack(api, tree);
     testFind(api, tree);
     testBufferTransfers(api, tree);
     testAsync(api, tree);

@@ -3,7 +3,7 @@
 // never sees a half-changed list.
 #pragma once
 #include "abi.h"
-#include "vpk.h"
+#include "pack.h"
 
 #include <memory>
 #include <mutex>
@@ -14,10 +14,12 @@
 namespace g64fs {
 
 struct SearchPath {
-    std::string root;                  // absolute directory, or the pack's directory file
+    std::string root;                  // absolute directory, or the pack file
     std::string pathId;                // lower case; empty when added without one
-    std::shared_ptr<VpkArchive> pack;  // null for a loose directory
+    std::shared_ptr<Pack> pack;        // null for a loose directory
     bool isPack() const { return pack != nullptr; }
+    // The zip inside a map: the only pack the PATH_IS_PACKFILE filters treat as a pack (a VPK is not one for them).
+    bool isMapPack() const { return pack && pack->kind() == PackKind::MapPack; }
 };
 using SearchPathPtr = std::shared_ptr<const SearchPath>;
 
@@ -30,12 +32,14 @@ class SearchPaths {
 public:
     SearchPaths();
 
-    // Adds a directory, or a pack when `path` ends in ".vpk". A path already present under the same ID is ignored.
+    // Adds a directory, or a pack when `path` ends in ".vpk", ".gma" or ".bsp". A path already present under the same ID is ignored.
+    // A map has one pack at a time, as for the stock DLL: mounting a map removes the pack of the previous one.
     void add(std::string_view path, std::string_view pathId, AddType where);
     // Removes the entries equal to `path` with the given ID (any ID when `pathId` is null). True if one was removed.
     bool remove(std::string_view path, const char* pathId);
     void removeAll();
     void removePathId(std::string_view pathId);
+    void removeMapPacks();
     void markRequestOnly(std::string_view pathId, bool requestOnly);
 
     std::shared_ptr<const SearchPathSet> snapshot() const;

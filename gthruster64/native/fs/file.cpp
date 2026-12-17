@@ -14,17 +14,19 @@ std::unique_ptr<FileReader> FileReader::openLoose(const std::string& osPath, std
     return reader;
 }
 
-std::unique_ptr<FileReader> FileReader::openPackEntry(std::shared_ptr<const VpkArchive> pack, const VpkEntry& entry,
-                                                      std::string name, bool text) {
-    std::unique_ptr<FileReader> reader(new FileReader(std::move(name), text));
-    if (entry.length != 0) {
-        reader->file_ = pack->dataFile(entry);
-        if (!reader->file_) return nullptr;
-        reader->fileBase_ = pack->dataOffset(entry);
-    }
-    reader->preload_ = pack->preloadBytes(entry);
-    reader->preloadLength_ = entry.preloadBytes;
-    reader->size_ = pack->entrySize(entry);
+std::unique_ptr<FileReader> FileReader::openPackEntry(std::shared_ptr<const Pack> pack, PackEntryId entry, std::string name, bool text) {
+    // The stock DLL reads the entries of a map pack as they are, also in text mode; only ReadLine folds line ends there.
+    std::unique_ptr<FileReader> reader(new FileReader(std::move(name), text && pack->kind() != PackKind::MapPack));
+    PackSource source;
+    if (!pack->openEntry(entry, source)) return nullptr;
+    reader->file_ = source.file;
+    reader->fileBase_ = source.fileOffset;
+    reader->preload_ = source.preload;
+    reader->preloadLength_ = source.preloadLength;
+    reader->size_ = source.size;
+    reader->entryMemory_ = std::move(source.keepAlive);
+    reader->clampSeekToSize_ = pack->kind() == PackKind::MapPack;
+    reader->dropCarriageReturns_ = text && pack->kind() == PackKind::MapPack;
     reader->pack_ = std::move(pack);
     return reader;
 }
@@ -111,6 +113,7 @@ char* FileReader::readLine(char* destination, int capacity) {
     while (count < capacity - 1) {
         int c = readByte();
         if (c < 0) break;
+        if (c == '\r' && dropCarriageReturns_) continue;
         // The stock DLL ends the line at a NUL byte and returns it as a newline.
         if (c == 0) c = '\n';
         destination[count++] = static_cast<char>(c);
@@ -125,6 +128,7 @@ void FileReader::seek(int position, SeekOrigin origin) {
     int64_t target = position;
     if (origin == SeekOrigin::Current) target += static_cast<int64_t>(position_);
     else if (origin == SeekOrigin::Tail) target += static_cast<int64_t>(size_);
+    if (clampSeekToSize_) target = std::min<int64_t>(target, static_cast<int64_t>(size_));
     if (target >= 0) position_ = static_cast<uint64_t>(target);
 }
 

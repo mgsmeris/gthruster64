@@ -18,7 +18,8 @@ namespace g64fs {
 // Where a name was found.
 struct Location {
     SearchPathPtr searchPath;        // null for an absolute path
-    const VpkEntry* entry = nullptr; // set for a pack file
+    PackEntryId packEntry = kNoPackEntry;   // set for a pack file
+    bool isPackFile() const { return packEntry != kNoPackEntry; }
     std::string osPath;              // set for a loose file
     uint64_t size = 0;
     PathType type = kPathNormal;

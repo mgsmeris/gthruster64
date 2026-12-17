@@ -1,5 +1,6 @@
 #include "vpk.h"
 
+#include "bytes.h"
 #include "path.h"
 
 #include <algorithm>
@@ -14,25 +15,6 @@ constexpr size_t kHeaderSizeV1 = 12;
 constexpr size_t kHeaderSizeV2 = 28;
 constexpr size_t kEntryRecordSize = 18;
 constexpr uint16_t kEntryTerminator = 0xFFFF;
-constexpr uint64_t kFnvBasis = 14695981039346656037ull;
-constexpr uint64_t kFnvPrime = 1099511628211ull;
-// The engine asks for names through MAX_PATH buffers, so a longer path could never be looked up. The limit
-// also bounds what a hostile tree costs: every file repeats its directory in the name arena, and
-// directoryIndex recurses once per directory level.
-constexpr size_t kMaxPathLength = MAX_PATH - 1;
-
-uint64_t hashPath(std::string_view path) {
-    uint64_t hash = kFnvBasis;
-    for (const char c : path) hash = (hash ^ static_cast<unsigned char>(c)) * kFnvPrime;
-    return hash;
-}
-
-template <class T>
-T readLittleEndian(const uint8_t* bytes) {
-    T value;
-    std::memcpy(&value, bytes, sizeof value);   // x64 is little endian, like the format
-    return value;
-}
 
 // A bounds-checked cursor over the tree.
 class TreeReader {
@@ -69,8 +51,7 @@ bool isPlaceholder(std::string_view name) { return name == " "; }
 }   // namespace
 
 std::shared_ptr<VpkArchive> VpkArchive::mount(const std::string& directoryPath, std::string& error) {
-    std::shared_ptr<VpkArchive> archive(new VpkArchive());
-    archive->path_ = directoryPath;
+    std::shared_ptr<VpkArchive> archive(new VpkArchive(directoryPath));
     constexpr std::string_view kDirSuffix = "_dir.vpk";
     if (endsWithNoCase(directoryPath, kDirSuffix))
         archive->chunkPrefix_ = directoryPath.substr(0, directoryPath.size() - kDirSuffix.size());
@@ -79,7 +60,7 @@ std::shared_ptr<VpkArchive> VpkArchive::mount(const std::string& directoryPath, 
 }
 
 bool VpkArchive::parse(std::string& error) {
-    if (!directoryFile_.open(path_.c_str())) {
+    if (!directoryFile_.open(path().c_str())) {
         error = "cannot open the file";
         return false;
     }
@@ -110,9 +91,6 @@ bool VpkArchive::parse(std::string& error) {
     }
     treeEnd_ = headerSize + treeSize;
 
-    directories_.push_back(Directory{});
-    directoryIds_.emplace(std::string(), 0);
-
     TreeReader reader(tree_);
     std::string path;
     std::string_view extension, directory, name;
@@ -126,11 +104,11 @@ bool VpkArchive::parse(std::string& error) {
         for (;;) {
             if (!reader.readString(directory)) { error = "truncated tree"; return false; }
             if (directory.empty()) break;
-            if (directory.size() > kMaxPathLength) { error = "a directory name is too long"; return false; }
+            if (directory.size() > PathIndex::kMaxPathLength) { error = "a directory name is too long"; return false; }
             const std::string directoryPath = isPlaceholder(directory) ? std::string() : toLowerAscii(directory);
             if (directoryPath != currentDirectoryPath || currentDirectory == 0) {
                 currentDirectoryPath = directoryPath;
-                currentDirectory = directoryIndex(directoryPath);
+                currentDirectory = index_.directoryIndex(directoryPath);
             }
             for (;;) {
                 if (!reader.readString(name)) { error = "truncated tree"; return false; }
@@ -158,70 +136,19 @@ bool VpkArchive::parse(std::string& error) {
                     path.append(extension);
                 }
                 makeLowerAscii(path);
-                if (path.size() > kMaxPathLength) { error = "a file path is too long"; return false; }
-                entry.pathOffset = static_cast<uint32_t>(names_.size());
-                entry.pathLength = static_cast<uint32_t>(path.size());
-                entry.directory = currentDirectory;
-                names_.append(path);
+                if (!index_.addFile(path, currentDirectory)) { error = "a file path is too long"; return false; }
                 if (entry.archiveIndex != kInDirectoryFile && entry.length != 0) {
                     anyChunkEntry = true;
                     highestArchive = std::max<uint32_t>(highestArchive, entry.archiveIndex);
                 }
-                directories_[currentDirectory].files.push_back(static_cast<uint32_t>(entries_.size()));
                 entries_.push_back(entry);
             }
         }
     }
     chunkCount_ = anyChunkEntry ? highestArchive + 1 : 0;
     chunks_ = std::make_unique<Chunk[]>(chunkCount_);
-    buildLookupTable();
+    index_.finish();
     return true;
-}
-
-// Creates the directory and its missing ancestors; every directory knows its direct subdirectories.
-uint32_t VpkArchive::directoryIndex(std::string_view path) {
-    const auto found = directoryIds_.find(path);
-    if (found != directoryIds_.end()) return found->second;
-    std::string_view parentPath, leaf;
-    splitDirectoryAndName(path, parentPath, leaf);
-    const uint32_t parent = directoryIndex(parentPath);
-    const uint32_t index = static_cast<uint32_t>(directories_.size());
-    directories_.push_back(Directory{std::string(path), {}, {}});
-    directoryIds_.emplace(std::string(path), index);
-    directories_[parent].subdirectories.push_back(index);
-    return index;
-}
-
-void VpkArchive::buildLookupTable() {
-    size_t size = 16;
-    while (size < entries_.size() * 2) size *= 2;
-    lookupTable_.assign(size, 0);
-    for (uint32_t i = 0; i < entries_.size(); ++i) {
-        size_t slot = hashPath(entryPath(entries_[i])) & (size - 1);
-        while (lookupTable_[slot] != 0) slot = (slot + 1) & (size - 1);
-        lookupTable_[slot] = i + 1;
-    }
-}
-
-size_t VpkArchive::PathHash::operator()(std::string_view path) const { return static_cast<size_t>(hashPath(path)); }
-
-const VpkEntry* VpkArchive::find(std::string_view path) const {
-    const size_t mask = lookupTable_.size() - 1;
-    for (size_t slot = hashPath(path) & mask; lookupTable_[slot] != 0; slot = (slot + 1) & mask) {
-        const VpkEntry& candidate = entries_[lookupTable_[slot] - 1];
-        if (entryPath(candidate) == path) return &candidate;
-    }
-    return nullptr;
-}
-
-bool VpkArchive::isDirectory(std::string_view path) const {
-    return directoryIds_.find(path) != directoryIds_.end();
-}
-
-std::string_view VpkArchive::leafName(std::string_view path) {
-    std::string_view directory, name;
-    splitDirectoryAndName(path, directory, name);
-    return name;
 }
 
 const IoFile* VpkArchive::dataFile(const VpkEntry& entry) const {
@@ -236,8 +163,18 @@ const IoFile* VpkArchive::dataFile(const VpkEntry& entry) const {
     return chunk.file.isOpen() ? &chunk.file : nullptr;
 }
 
-uint64_t VpkArchive::dataOffset(const VpkEntry& entry) const {
-    return entry.archiveIndex == kInDirectoryFile ? treeEnd_ + entry.offset : entry.offset;
+bool VpkArchive::openEntry(PackEntryId id, PackSource& out) const {
+    const VpkEntry& entry = entries_[id];
+    out = PackSource{};
+    if (entry.length != 0) {
+        out.file = dataFile(entry);
+        if (!out.file) return false;
+        out.fileOffset = entry.archiveIndex == kInDirectoryFile ? treeEnd_ + entry.offset : entry.offset;
+    }
+    out.preload = tree_.data() + entry.preloadOffset;
+    out.preloadLength = entry.preloadBytes;
+    out.size = entrySize(id);
+    return true;
 }
 
 }   // namespace g64fs

@@ -171,19 +171,19 @@ AsyncStatus AsyncEngine::prepare(AsyncJob& job, bool& needsRead) {
     if (!job.buffer_) return AsyncStatus::NoMemory;
     job.request_.data = job.buffer_;
 
-    if (location.entry) {
-        const VpkArchive& pack = *location.searchPath->pack;
-        const uint64_t preloadSize = location.entry->preloadBytes;
+    if (location.isPackFile()) {
+        PackSource source;
+        if (!location.searchPath->pack->openEntry(location.packEntry, source)) return AsyncStatus::FileOpen;
+        const uint64_t preloadSize = source.preloadLength;
         job.preloadLength_ = offset < preloadSize ? static_cast<size_t>(std::min<uint64_t>(wanted, preloadSize - offset)) : 0;
-        if (job.preloadLength_) std::memcpy(job.buffer_, pack.preloadBytes(*location.entry) + offset, job.preloadLength_);
+        if (job.preloadLength_) std::memcpy(job.buffer_, source.preload + offset, job.preloadLength_);
         job.sourceLength_ = wanted - job.preloadLength_;
         if (job.sourceLength_) {
-            job.source_ = pack.dataFile(*location.entry);
+            job.source_ = source.file;
             if (!job.source_) return AsyncStatus::FileOpen;
-            job.sourceOffset_ = pack.dataOffset(*location.entry) + (offset + job.preloadLength_ - preloadSize);
+            job.sourceOffset_ = source.fileOffset + (offset + job.preloadLength_ - preloadSize);
             job.keepPackMounted_ = location.searchPath;
-        }
-    } else if (wanted != 0) {
+        }    } else if (wanted != 0) {
         if (!job.looseFile_.open(location.osPath.c_str())) return AsyncStatus::FileOpen;
         job.source_ = &job.looseFile_;
         job.sourceOffset_ = offset;
