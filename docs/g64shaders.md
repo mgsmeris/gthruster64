@@ -159,8 +159,7 @@ Ported in round 6 (all in `gthruster64/native/shaders`; every port has cases in 
 15.5 MB, up from 1450 / 1116 / 11.0 MB; the wrinkle axis alone added about 2.8 MB, the water, refract and eye programs the rest):
 
 - Water (`Program::Water`, `Program::WaterCheap`, `shader_water.cpp`): the pass with reflection and refraction (`water_ps2x.fxc`) and the cheap pass
-  (`WaterCheap_ps2x.fxc`), scrolling normal maps, fog tint, fresnel, `$bottommaterial` as a base texture, refraction of the frame buffer, `$reflectentities`
-  as a material constant. 16 cases, bit identical except the unblended cheap pass against the 8 bit normalisation cube (worst 3, tolerance 6, assuming a
+  (`WaterCheap_ps2x.fxc`), scrolling normal maps, fog tint, fresnel, reflection and refraction. 16 cases, bit identical except the unblended cheap pass against the 8 bit normalisation cube (worst 3, tolerance 6, assuming a
   32x32 per face signed 8 bit cube). Not ported: HDR integer reflection (x4), ATI2N normal compression, `$translucent` beyond sorting, reflection only without a
   base texture and without refraction (falls back), `r_waterforceexpensive`. The water tint alpha is taken as 1. `FrameConstants` gained `time` (see below).
 - Refract (`Program::Refract`, `shader_refract.cpp`): normal map warp, blur, masked pass (blend `InverseAlpha`), secondary normal map, tint texture,
@@ -198,9 +197,7 @@ Ported in round 6 (all in `gthruster64/native/shaders`; every port has cases in 
 
 Not started or not finished in round 6: UnlitTwoTexture, SubRect, the 16 bit integer HDR sky, morph targets, and the ones listed under not ported above.
 
-Still the fallback after round 6: UnlitTwoTexture, SubRect, Sky_HDR_DX9 method B, the rest of the unported lists above, and every shader that has no class. Of the
-shaders in the usage table, all of the top 20 except Wireframe, Cable, Teeth, Modulate, ScreenSpace_General, SubRect, UnlitTwoTexture and EyeBall (a model's eye
-material name; it is the Eyes shader in the VMT) are native now.
+Still the fallback after round 6: UnlitTwoTexture, SubRect, Sky_HDR_DX9 method B, the rest of the unported lists above, and every shader that has no class.
 
 What g64render must follow after round 6 (ABI changes, `abi/g64_abi.h` and `g64shaders.h`):
 
