@@ -90,6 +90,14 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
     return it == byLowerName_.end() ? nullptr : &it->second;
 }
 
+Material::~Material() {
+    for (const ProxyEntry& entry : proxies_) entry.factory->DeleteProxy(entry.proxy);
+}
+
+void Material::CallBindProxy(void* boundObject) {
+    for (const ProxyEntry& entry : proxies_) entry.proxy->OnBind(boundObject);
+}
+
 Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
     : dict_(dict), name_(std::move(name)), textureGroup_(std::move(textureGroup)), manual_(manual) {}
 

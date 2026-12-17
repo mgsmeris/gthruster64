@@ -1,0 +1,425 @@
+#include "render_context.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "shaderapi/ishaderapi.h"
+#include "shaderapi/IShaderDevice.h"
+#include "mathlib/vmatrix.h"
+
+#include "diag.h"
+#include "material.h"
+
+namespace g64ms {
+
+namespace {
+
+unsigned char colourByte(float channel) {
+    return static_cast<unsigned char>(std::clamp(channel, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+Material* materialOf(IMaterial* material) {
+    return static_cast<Material*>(static_cast<IMaterialInternal*>(material));
+}
+
+}   // namespace
+
+RenderContext::RenderContext(const RenderContextParts& parts)
+    : api_(parts.api),
+      device_(parts.device),
+      immediate_(parts.immediate),
+      lightmaps_(parts.lightmaps),
+      util_(parts.util),
+      textures_(parts.textures) {}
+
+void RenderContext::unsupported(const char* name) {
+    if (!unsupportedSeen_.insert(name).second) return;
+    unsupportedNames_.push_back(name);
+    Warn("RenderContext: %s is not available in the immediate context yet\n", name);
+}
+
+void RenderContext::applyViewport(int x, int y, int width, int height) {
+    viewport_[0] = x;
+    viewport_[1] = y;
+    viewport_[2] = width;
+    viewport_[3] = height;
+    ShaderViewport_t viewport;
+    viewport.Init(x, y, width, height);
+    viewport.m_flMinZ = depthRange_[0];
+    viewport.m_flMaxZ = depthRange_[1];
+    api_.SetViewports(1, &viewport);
+}
+
+// ---- frame and flush
+
+void RenderContext::BeginRender() { ++renderDepth_; }
+void RenderContext::EndRender() { --renderDepth_; }
+void RenderContext::Flush(bool flushHardware) {
+    api_.FlushBufferedPrimitives();
+    if (flushHardware) api_.FlushHardware();
+}
+void RenderContext::SyncToken(const char* token) { api_.SyncToken(token); }
+void RenderContext::BeginPIXEvent(unsigned long color, const char* name) { api_.BeginPIXEvent(color, name); }
+void RenderContext::EndPIXEvent() { api_.EndPIXEvent(); }
+void RenderContext::SetPIXMarker(unsigned long color, const char* name) { api_.SetPIXMarker(color, name); }
+
+// ---- binding
+
+void RenderContext::Bind(IMaterial* material, void* proxyData) {
+    Material* target = materialOf(material);
+    // Proxies change the material's variables for this bind, before the shader reads them in its dynamic pass.
+    if (target->HasProxy()) target->CallBindProxy(proxyData);
+    immediate_.bind(*target);
+}
+
+void RenderContext::BindLocalCubemap(ITexture* texture) {
+    localCubemap_ = texture;
+    util_.setLocalCubemap(texture ? textures_.apiHandle(texture, 0, 0) : 0);
+}
+ITexture* RenderContext::GetLocalCubemap() { return localCubemap_; }
+void RenderContext::BindLightmapPage(int lightmapPageId) { lightmaps_.setCurrentPage(lightmapPageId); }
+void RenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
+IMaterial* RenderContext::GetCurrentMaterial() { return immediate_.currentMaterial(); }
+int RenderContext::GetCurrentNumBones() const { return api_.GetCurrentNumBones(); }
+void* RenderContext::GetCurrentProxy() { return nullptr; }
+void RenderContext::SetNumBoneWeights(int numBones) { api_.SetNumBoneWeights(numBones); }
+void RenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { api_.LoadBoneMatrix(boneIndex, matrix.Base()); }
+int RenderContext::CompareMaterialCombos(IMaterial*, IMaterial*, int, int) { return 0; }
+
+// ---- render targets and viewport
+
+void RenderContext::SetRenderTarget(ITexture* texture) { SetRenderTargetEx(0, texture); }
+void RenderContext::SetRenderTargetEx(int renderTargetId, ITexture* texture) {
+    if (texture || renderTargetId) {
+        unsupported("SetRenderTarget to a texture");
+        return;
+    }
+    renderTarget_ = nullptr;
+    immediate_.setRenderTarget(0, 0);
+}
+ITexture* RenderContext::GetRenderTarget() { return renderTarget_; }
+void RenderContext::GetRenderTargetDimensions(int& width, int& height) const { device_.GetBackBufferDimensions(width, height); }
+void RenderContext::GetWindowSize(int& width, int& height) const { device_.GetBackBufferDimensions(width, height); }
+void RenderContext::Viewport(int x, int y, int width, int height) { applyViewport(x, y, width, height); }
+void RenderContext::GetViewport(int& x, int& y, int& width, int& height) const {
+    x = viewport_[0];
+    y = viewport_[1];
+    width = viewport_[2];
+    height = viewport_[3];
+}
+void RenderContext::PushRenderTargetAndViewport() { unsupported("PushRenderTargetAndViewport"); }
+void RenderContext::PushRenderTargetAndViewport(ITexture*) { unsupported("PushRenderTargetAndViewport"); }
+void RenderContext::PushRenderTargetAndViewport(ITexture*, int, int, int, int) { unsupported("PushRenderTargetAndViewport"); }
+void RenderContext::PushRenderTargetAndViewport(ITexture*, ITexture*, int, int, int, int) { unsupported("PushRenderTargetAndViewport"); }
+void RenderContext::PopRenderTargetAndViewport() { unsupported("PopRenderTargetAndViewport"); }
+void RenderContext::CopyRenderTargetToTexture(ITexture*) { unsupported("CopyRenderTargetToTexture"); }
+void RenderContext::CopyRenderTargetToTextureEx(ITexture*, int, Rect_t*, Rect_t*) { unsupported("CopyRenderTargetToTextureEx"); }
+void RenderContext::CopyTextureToRenderTargetEx(int, ITexture*, Rect_t*, Rect_t*) { unsupported("CopyTextureToRenderTargetEx"); }
+void RenderContext::SetFrameBufferCopyTexture(ITexture*, int) { unsupported("SetFrameBufferCopyTexture"); }
+ITexture* RenderContext::GetFrameBufferCopyTexture(int) { return nullptr; }
+void RenderContext::ReadPixels(int x, int y, int width, int height, unsigned char* data, ImageFormat dstFormat) {
+    api_.ReadPixels(x, y, width, height, data, dstFormat);
+}
+void RenderContext::ReadPixelsAndStretch(Rect_t* srcRect, Rect_t* dstRect, unsigned char* buffer, ImageFormat dstFormat, int dstStride) {
+    api_.ReadPixels(srcRect, dstRect, buffer, dstFormat, dstStride);
+}
+
+// ---- clears and depth
+
+void RenderContext::ClearBuffers(bool clearColor, bool clearDepth, bool clearStencil) {
+    int width = 0, height = 0;
+    device_.GetBackBufferDimensions(width, height);
+    api_.ClearBuffers(clearColor, clearDepth, clearStencil, width, height);
+}
+void RenderContext::ClearColor3ub(unsigned char r, unsigned char g, unsigned char b) { api_.ClearColor3ub(r, g, b); }
+void RenderContext::ClearColor4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a) { api_.ClearColor4ub(r, g, b, a); }
+void RenderContext::ClearBuffersObeyStencil(bool clearColor, bool clearDepth) { api_.ClearBuffersObeyStencil(clearColor, clearDepth); }
+void RenderContext::ClearBuffersObeyStencilEx(bool clearColor, bool clearAlpha, bool clearDepth) {
+    api_.ClearBuffersObeyStencilEx(clearColor, clearAlpha, clearDepth);
+}
+void RenderContext::DepthRange(float zNear, float zFar) {
+    depthRange_[0] = zNear;
+    depthRange_[1] = zFar;
+    applyViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3]);
+}
+void RenderContext::CullMode(MaterialCullMode_t cullMode) { api_.CullMode(cullMode); }
+void RenderContext::OverrideDepthEnable(bool enable, bool depthEnable) { api_.OverrideDepthEnable(enable, depthEnable); }
+void RenderContext::OverrideAlphaWriteEnable(bool enable, bool alphaWriteEnable) { api_.OverrideAlphaWriteEnable(enable, alphaWriteEnable); }
+void RenderContext::OverrideColorWriteEnable(bool enable, bool colorWriteEnable) { api_.OverrideColorWriteEnable(enable, colorWriteEnable); }
+void RenderContext::OverrideTextureFilter(bool minFilter, int filter) { api_.OverrideTextureFilter(minFilter, filter); }
+void RenderContext::Unidentified195() { unsupported("IMatRenderContext slot 195"); }
+void RenderContext::OverrideBlend(bool enable, bool separate, int source, int destination, int operation) {
+    api_.OverrideBlend(enable, separate, source, destination, operation);
+}
+void RenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, int destination, int operation) {
+    api_.OverrideBlendAlpha(enable, separate, source, destination, operation);
+}
+void RenderContext::SetScissorRect(int left, int top, int right, int bottom, bool enableScissor) {
+    api_.SetScissorRect(left, top, right, bottom, enableScissor);
+}
+bool RenderContext::EnableClipping(bool enable) {
+    api_.EnableFastClip(enable);
+    return true;
+}
+void RenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
+    heightClipMode_ = mode;
+    api_.SetHeightClipMode(mode);
+}
+MaterialHeightClipMode_t RenderContext::GetHeightClipMode() { return static_cast<MaterialHeightClipMode_t>(heightClipMode_); }
+void RenderContext::SetHeightClipZ(float z) { api_.SetHeightClipZ(z); }
+void RenderContext::PushCustomClipPlane(const float* plane) { api_.SetFastClipPlane(plane); }
+void RenderContext::PopCustomClipPlane() { api_.EnableFastClip(false); }
+void RenderContext::EnableUserClipTransformOverride(bool enable) { api_.EnableUserClipTransformOverride(enable); }
+void RenderContext::UserClipTransform(const ::VMatrix& worldToView) { api_.UserClipTransform(worldToView); }
+
+// ---- stencil
+
+void RenderContext::SetStencilEnable(bool on) { api_.SetStencilEnable(on); }
+void RenderContext::SetStencilFailOperation(StencilOperation_t op) { api_.SetStencilFailOperation(op); }
+void RenderContext::SetStencilZFailOperation(StencilOperation_t op) { api_.SetStencilZFailOperation(op); }
+void RenderContext::SetStencilPassOperation(StencilOperation_t op) { api_.SetStencilPassOperation(op); }
+void RenderContext::SetStencilCompareFunction(StencilComparisonFunction_t function) { api_.SetStencilCompareFunction(function); }
+void RenderContext::SetStencilReferenceValue(int reference) { api_.SetStencilReferenceValue(reference); }
+void RenderContext::SetStencilTestMask(uint32 mask) { api_.SetStencilTestMask(mask); }
+void RenderContext::SetStencilWriteMask(uint32 mask) { api_.SetStencilWriteMask(mask); }
+void RenderContext::ClearStencilBufferRectangle(int xmin, int ymin, int xmax, int ymax, int value) {
+    api_.ClearStencilBufferRectangle(xmin, ymin, xmax, ymax, value);
+}
+void RenderContext::PerformFullScreenStencilOperation() { api_.PerformFullScreenStencilOperation(); }
+
+// ---- matrices
+
+void RenderContext::MatrixMode(MaterialMatrixMode_t mode) { api_.MatrixMode(mode); }
+void RenderContext::PushMatrix() { api_.PushMatrix(); }
+void RenderContext::PopMatrix() { api_.PopMatrix(); }
+void RenderContext::LoadMatrix(const ::VMatrix& matrix) { api_.LoadMatrix(const_cast<float*>(matrix.Base())); }
+void RenderContext::LoadMatrix(const matrix3x4_t& matrix) { LoadMatrix(::VMatrix(matrix)); }
+void RenderContext::MultMatrix(const ::VMatrix& matrix) { api_.MultMatrix(const_cast<float*>(matrix.Base())); }
+void RenderContext::MultMatrix(const matrix3x4_t& matrix) { MultMatrix(::VMatrix(matrix)); }
+void RenderContext::MultMatrixLocal(const ::VMatrix& matrix) { api_.MultMatrixLocal(const_cast<float*>(matrix.Base())); }
+void RenderContext::MultMatrixLocal(const matrix3x4_t& matrix) { MultMatrixLocal(::VMatrix(matrix)); }
+void RenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) { api_.GetMatrix(mode, matrix->Base()); }
+void RenderContext::GetMatrix(MaterialMatrixMode_t mode, matrix3x4_t* matrix) {
+    ::VMatrix full;
+    api_.GetMatrix(mode, full.Base());
+    std::copy_n(full.Base(), 12, matrix->Base());
+}
+void RenderContext::LoadIdentity() { api_.LoadIdentity(); }
+void RenderContext::Ortho(double left, double top, double right, double bottom, double zNear, double zFar) {
+    api_.Ortho(left, top, right, bottom, zNear, zFar);
+}
+void RenderContext::PerspectiveX(double fovx, double aspect, double zNear, double zFar) { api_.PerspectiveX(fovx, aspect, zNear, zFar); }
+void RenderContext::PerspectiveOffCenterX(double fovx, double aspect, double zNear, double zFar, double bottom, double top, double left, double right) {
+    api_.PerspectiveOffCenterX(fovx, aspect, zNear, zFar, bottom, top, left, right);
+}
+void RenderContext::PickMatrix(int x, int y, int width, int height) { api_.PickMatrix(x, y, width, height); }
+void RenderContext::Rotate(float angle, float x, float y, float z) { api_.Rotate(angle, x, y, z); }
+void RenderContext::Translate(float x, float y, float z) { api_.Translate(x, y, z); }
+void RenderContext::Scale(float x, float y, float z) { api_.Scale(x, y, z); }
+void RenderContext::GetWorldSpaceCameraPosition(Vector* position) { api_.GetWorldSpaceCameraPosition(&position->x); }
+void RenderContext::GetWorldSpaceCameraVectors(Vector*, Vector*, Vector*) { unsupported("GetWorldSpaceCameraVectors"); }
+float RenderContext::ComputePixelWidthOfSphere(const Vector&, float) {
+    unsupported("ComputePixelWidthOfSphere");
+    return 0.0f;
+}
+float RenderContext::ComputePixelDiameterOfSphere(const Vector&, float) {
+    unsupported("ComputePixelDiameterOfSphere");
+    return 0.0f;
+}
+
+// ---- fog
+
+void RenderContext::FogMode(MaterialFogMode_t mode) { api_.SceneFogMode(mode); }
+MaterialFogMode_t RenderContext::GetFogMode() { return api_.GetSceneFogMode(); }
+void RenderContext::FogStart(float start) { api_.FogStart(start); }
+void RenderContext::FogEnd(float end) { api_.FogEnd(end); }
+void RenderContext::SetFogZ(float fogZ) { api_.SetFogZ(fogZ); }
+void RenderContext::FogColor3f(float r, float g, float b) { api_.SceneFogColor3ub(colourByte(r), colourByte(g), colourByte(b)); }
+void RenderContext::FogColor3fv(const float* rgb) { FogColor3f(rgb[0], rgb[1], rgb[2]); }
+void RenderContext::FogColor3ub(unsigned char r, unsigned char g, unsigned char b) { api_.SceneFogColor3ub(r, g, b); }
+void RenderContext::FogColor3ubv(const unsigned char* rgb) { api_.SceneFogColor3ub(rgb[0], rgb[1], rgb[2]); }
+void RenderContext::GetFogColor(unsigned char* rgb) { api_.GetSceneFogColor(rgb); }
+void RenderContext::GetFogDistances(float* start, float* end, float* fogZ) { api_.GetFogDistances(start, end, fogZ); }
+void RenderContext::FogMaxDensity(float maxDensity) {
+    fogMaxDensity_ = maxDensity;
+    api_.FogMaxDensity(maxDensity);
+}
+float RenderContext::GetFogMaxDensity() { return fogMaxDensity_; }
+
+// ---- lights, flashlight, tone mapping, rendering parameters
+
+void RenderContext::SetAmbientLight(float r, float g, float b) { api_.SetAmbientLight(r, g, b); }
+void RenderContext::SetLight(int lightNum, const LightDesc_t& desc) { api_.SetLight(lightNum, desc); }
+void RenderContext::SetAmbientLightCube(Vector4D cube[6]) { api_.SetAmbientLightCube(cube); }
+void RenderContext::SetLightingOrigin(Vector origin) { api_.SetLightingOrigin(origin); }
+void RenderContext::DisableAllLocalLights() { api_.DisableAllLocalLights(); }
+void RenderContext::SetFlashlightMode(bool enable) {
+    flashlightMode_ = enable;
+    util_.setFlashlightMode(enable);
+}
+bool RenderContext::GetFlashlightMode() const { return flashlightMode_; }
+void RenderContext::SetFlashlightState(const FlashlightState_t& state, const ::VMatrix& worldToTexture) {
+    api_.SetFlashlightState(state, worldToTexture);
+}
+void RenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const ::VMatrix& worldToTexture, ITexture*) {
+    // The flashlight's depth texture is a render target of the texture library, which the shader API cannot sample yet.
+    api_.SetFlashlightState(state, worldToTexture);
+    unsupported("SetFlashlightStateEx depth texture");
+}
+void RenderContext::SetShadowDepthBiasFactors(float slopeScaleDepthBias, float depthBias) {
+    api_.SetShadowDepthBiasFactors(slopeScaleDepthBias, depthBias);
+}
+void RenderContext::SetToneMappingScaleLinear(const Vector& scale) {
+    immediate_.setToneMappingScale(scale);
+    api_.SetToneMappingScaleLinear(scale);
+}
+Vector RenderContext::GetToneMappingScaleLinear() { return immediate_.toneMappingScale(); }
+void RenderContext::ResetToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
+void RenderContext::SetGoalToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
+void RenderContext::TurnOnToneMapping() {}
+void RenderContext::SetFloatRenderingParameter(int index, float value) {
+    if (index >= 0 && index < kRenderingParameters) floatParameters_[index] = value;
+    api_.SetFloatRenderingParameter(index, value);
+}
+void RenderContext::SetIntRenderingParameter(int index, int value) {
+    if (index >= 0 && index < kRenderingParameters) intParameters_[index] = value;
+    api_.SetIntRenderingParameter(index, value);
+}
+void RenderContext::SetVectorRenderingParameter(int index, const Vector& value) {
+    if (index >= 0 && index < kRenderingParameters) vectorParameters_[index] = value;
+    api_.SetVectorRenderingParameter(index, value);
+}
+
+// ---- meshes, buffers and drawing
+
+IMesh* RenderContext::CreateStaticMesh(VertexFormat_t format, const char* textureBudgetGroup, IMaterial*) {
+    return immediate_.createStaticMesh(format, textureBudgetGroup);
+}
+void RenderContext::DestroyStaticMesh(IMesh* mesh) { immediate_.destroyStaticMesh(mesh); }
+IMesh* RenderContext::GetDynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
+    if (autoBind) Bind(autoBind, nullptr);
+    return immediate_.dynamicMesh(buffered, vertexOverride, indexOverride);
+}
+IMesh* RenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
+    if (autoBind) Bind(autoBind, nullptr);
+    return immediate_.dynamicMeshWithFormat(format, buffered, vertexOverride, indexOverride);
+}
+IMesh* RenderContext::GetFlexMesh() { return api_.GetFlexMesh(); }
+IVertexBuffer* RenderContext::CreateStaticVertexBuffer(VertexFormat_t format, int vertexCount, const char* budgetGroup) {
+    return device_.CreateVertexBuffer(SHADER_BUFFER_TYPE_STATIC, format, vertexCount, budgetGroup);
+}
+IIndexBuffer* RenderContext::CreateStaticIndexBuffer(MaterialIndexFormat_t format, int indexCount, const char* budgetGroup) {
+    return device_.CreateIndexBuffer(SHADER_BUFFER_TYPE_STATIC, format, indexCount, budgetGroup);
+}
+void RenderContext::DestroyVertexBuffer(IVertexBuffer* buffer) { device_.DestroyVertexBuffer(buffer); }
+void RenderContext::DestroyIndexBuffer(IIndexBuffer* buffer) { device_.DestroyIndexBuffer(buffer); }
+IVertexBuffer* RenderContext::GetDynamicVertexBuffer(int streamId, VertexFormat_t format, bool buffered) {
+    return device_.GetDynamicVertexBuffer(streamId, format, buffered);
+}
+IIndexBuffer* RenderContext::GetDynamicIndexBuffer(MaterialIndexFormat_t format, bool buffered) {
+    return device_.GetDynamicIndexBuffer(format, buffered);
+}
+void RenderContext::BindVertexBuffer(int streamId, IVertexBuffer* buffer, int offsetInBytes, int firstVertex, int vertexCount, VertexFormat_t format, int repetitions) {
+    api_.BindVertexBuffer(streamId, buffer, offsetInBytes, firstVertex, vertexCount, format, repetitions);
+}
+void RenderContext::BindIndexBuffer(IIndexBuffer* buffer, int offsetInBytes) { api_.BindIndexBuffer(buffer, offsetInBytes); }
+void RenderContext::Draw(MaterialPrimitiveType_t primitiveType, int firstIndex, int numIndices) { api_.Draw(primitiveType, firstIndex, numIndices); }
+void RenderContext::GetMaxToRender(IMesh* mesh, bool maxUntilFlush, int* maxVertices, int* maxIndices) {
+    api_.GetMaxToRender(mesh, maxUntilFlush, maxVertices, maxIndices);
+}
+int RenderContext::GetMaxVerticesToRender(IMaterial*) { return 32768; }
+int RenderContext::GetMaxIndicesToRender() { return 32768; }
+void RenderContext::DrawScreenSpaceQuad(IMaterial*) { unsupported("DrawScreenSpaceQuad"); }
+void RenderContext::DrawScreenSpaceRectangle(IMaterial*, int, int, int, int, float, float, float, float, int, int, void*, int, int) {
+    unsupported("DrawScreenSpaceRectangle");
+}
+void RenderContext::BeginBatch(IMesh*) { unsupported("BeginBatch"); }
+void RenderContext::BindBatch(IMesh*, IMaterial*) { unsupported("BindBatch"); }
+void RenderContext::DrawBatch(int, int) { unsupported("DrawBatch"); }
+void RenderContext::EndBatch() { unsupported("EndBatch"); }
+ICallQueue* RenderContext::GetCallQueue() { return nullptr; }   // the stock hardware context has none either
+
+// ---- selection mode (picking), occlusion queries, deformations
+
+int RenderContext::SelectionMode(bool selectionMode) { return api_.SelectionMode(selectionMode); }
+void RenderContext::SelectionBuffer(unsigned int* buffer, int size) { api_.SelectionBuffer(buffer, size); }
+void RenderContext::ClearSelectionNames() { api_.ClearSelectionNames(); }
+void RenderContext::LoadSelectionName(int name) { api_.LoadSelectionName(name); }
+void RenderContext::PushSelectionName(int name) { api_.PushSelectionName(name); }
+void RenderContext::PopSelectionName() { api_.PopSelectionName(); }
+// The game's handle and the shader API's are both opaque pointers to the same query object.
+static ShaderAPIOcclusionQuery_t queryOf(OcclusionQueryObjectHandle_t handle) { return reinterpret_cast<ShaderAPIOcclusionQuery_t>(handle); }
+
+OcclusionQueryObjectHandle_t RenderContext::CreateOcclusionQueryObject() {
+    return reinterpret_cast<OcclusionQueryObjectHandle_t>(api_.CreateOcclusionQueryObject());
+}
+void RenderContext::DestroyOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { api_.DestroyOcclusionQueryObject(queryOf(query)); }
+void RenderContext::ResetOcclusionQueryObject(OcclusionQueryObjectHandle_t) {}
+void RenderContext::BeginOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { api_.BeginOcclusionQueryDrawing(queryOf(query)); }
+void RenderContext::EndOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { api_.EndOcclusionQueryDrawing(queryOf(query)); }
+int RenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjectHandle_t query) {
+    return api_.OcclusionQuery_GetNumPixelsRendered(queryOf(query));
+}
+void RenderContext::PushDeformation(const DeformationBase_t* deformation) { api_.PushDeformation(deformation); }
+void RenderContext::PopDeformation() { api_.PopDeformation(); }
+int RenderContext::GetNumActiveDeformations() const { return api_.GetNumActiveDeformations(); }
+
+// ---- morphs and flex weights, colour correction: later phases
+
+IMorph* RenderContext::CreateMorph(MorphFormat_t, const char*) {
+    unsupported("CreateMorph");
+    return nullptr;
+}
+void RenderContext::DestroyMorph(IMorph*) { unsupported("DestroyMorph"); }
+void RenderContext::BindMorph(IMorph*) { unsupported("BindMorph"); }
+void RenderContext::SetFlexWeights(int firstWeight, int count, const MorphWeight_t* weights) { api_.SetFlexWeights(firstWeight, count, weights); }
+void RenderContext::BeginMorphAccumulation() { unsupported("BeginMorphAccumulation"); }
+void RenderContext::EndMorphAccumulation() { unsupported("EndMorphAccumulation"); }
+void RenderContext::AccumulateMorph(IMorph*, int, const MorphWeight_t*) { unsupported("AccumulateMorph"); }
+bool RenderContext::GetMorphAccumulatorTexCoord(Vector2D*, IMorph*, int) {
+    unsupported("GetMorphAccumulatorTexCoord");
+    return false;
+}
+void RenderContext::EnableColorCorrection(bool) { unsupported("EnableColorCorrection"); }
+ColorCorrectionHandle_t RenderContext::AddLookup(const char*) {
+    unsupported("AddLookup");
+    return 0;   // INVALID_COLOR_CORRECTION_HANDLE
+}
+bool RenderContext::RemoveLookup(ColorCorrectionHandle_t) { return false; }
+void RenderContext::LockLookup(ColorCorrectionHandle_t) {}
+void RenderContext::LoadLookup(ColorCorrectionHandle_t, const char*) {}
+void RenderContext::UnlockLookup(ColorCorrectionHandle_t) {}
+void RenderContext::SetLookupWeight(ColorCorrectionHandle_t, float) {}
+void RenderContext::ResetLookupWeights() {}
+void RenderContext::SetResetable(ColorCorrectionHandle_t, bool) {}
+
+// ---- calls the stock hardware context ignores, and render data
+
+void RenderContext::Unused3() {}
+void RenderContext::Unused4() {}
+void RenderContext::Unused5() {}
+void RenderContext::Unused6() {}
+void RenderContext::Unused7() {}
+void RenderContext::Unused8() {}
+void RenderContext::SetFullScreenDepthTextureValidityFlag(bool) {}
+void RenderContext::SetNonInteractivePacifierTexture(ITexture*, float, float, float) {}
+void RenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture*, MaterialNonInteractiveMode_t) {}
+void RenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t) {}
+void RenderContext::RefreshFrontBufferNonInteractive() {}
+void* RenderContext::LockRenderData(int sizeInBytes) {
+    renderData_.push_back(std::make_unique<uint8_t[]>(static_cast<size_t>(sizeInBytes)));
+    return renderData_.back().get();
+}
+void RenderContext::UnlockRenderData(void* data) {
+    std::erase_if(renderData_, [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
+}
+void RenderContext::AddRefRenderData() {}
+void RenderContext::ReleaseRenderData() {}
+bool RenderContext::IsRenderData(const void* data) const {
+    return std::any_of(renderData_.begin(), renderData_.end(), [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
+}
+void RenderContext::PrintfVA(char*, va_list) {}
+void RenderContext::Printf(const char*, ...) {}
+float RenderContext::Knob(char*, float*) { return 0.0f; }
+
+}   // namespace g64ms

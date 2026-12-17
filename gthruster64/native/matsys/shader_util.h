@@ -30,7 +30,7 @@ public:
     void ReleaseShaderObjects() override {}
     void RestoreShaderObjects(CreateInterfaceFn, int) override {}
     bool IsInStubMode() override { return false; }
-    bool InFlashlightMode() const override { return false; }
+    bool InFlashlightMode() const override { return flashlightMode_; }
     void NoteAnisotropicLevel(int level) override { anisotropicLevel_ = level; }
     bool InEditorMode() const override { return false; }
     ::MorphFormat_t GetBoundMorphFormat() override { return 0; }
@@ -55,12 +55,17 @@ public:
 
     int anisotropicLevel() const { return anisotropicLevel_; }
     void setShaderApi(IShaderAPI* api) { api_ = api; }
+    void setFlashlightMode(bool enabled) { flashlightMode_ = enabled; }
+    // The cubemap TEXTURE_LOCAL_ENV_CUBEMAP binds: the one the map's env_cubemap entity nearest the surface chose.
+    void setLocalCubemap(intptr_t handle) { localCubemap_ = handle; }
 
 private:
     MaterialSystem_Config_t& config_;
     LightmapPages& lightmaps_;
     IShaderAPI* api_ = nullptr;
     int anisotropicLevel_ = 1;
+    bool flashlightMode_ = false;
+    intptr_t localCubemap_ = 0;
 };
 
 }   // namespace g64ms

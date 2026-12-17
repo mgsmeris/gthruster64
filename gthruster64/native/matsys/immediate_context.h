@@ -6,6 +6,8 @@
 #pragma once
 #include <cstdint>
 
+#include "mathlib/vector.h"
+
 #include "material.h"
 
 class IShaderAPI;
@@ -37,8 +39,14 @@ public:
     void bind(Material& material);
     Material* currentMaterial() const { return current_; }
 
+    // The scale every pixel shader multiplies its output by; 1 without HDR. Sent with every bind.
+    void setToneMappingScale(const Vector& scale) { toneMappingScale_ = scale; }
+    const Vector& toneMappingScale() const { return toneMappingScale_; }
+
     // The dynamic mesh for the bound material (GetDynamicMesh) and static meshes.
-    IMesh* dynamicMesh();
+    // The dynamic mesh for the bound material, with the caller's own vertex or index buffers when given.
+    IMesh* dynamicMesh(bool buffered = true, IMesh* vertexOverride = nullptr, IMesh* indexOverride = nullptr);
+    IMesh* dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride);
     IMesh* createStaticMesh(VertexFormat_t format, const char* textureGroup);
     void destroyStaticMesh(IMesh* mesh);
 
@@ -55,6 +63,7 @@ private:
     IShaderAPI& api_;
     IShaderDevice& device_;
     Material* current_ = nullptr;
+    Vector toneMappingScale_ = Vector(1.0f, 1.0f, 1.0f);
     uint64_t drawCalls_ = 0;
 };
 

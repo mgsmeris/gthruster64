@@ -26,6 +26,7 @@
 #include "diag.h"
 #include "immediate_context.h"
 #include "lightmaps.h"
+#include "render_context.h"
 #include "material_dict.h"
 #include "shader_system.h"
 #include "shader_util.h"
@@ -140,6 +141,50 @@ bool isSceneShader(const std::string& name) {
         if (lower(name) == lower(wanted)) return true;
     return false;
 }
+
+// The vtable slot a virtual method occupies, from MSVC's vcall thunk for its member pointer:
+// mov rax,[rcx]; jmp qword ptr [rax+disp] (disp8 or disp32). -1 if the thunk has another shape.
+template <class F>
+int slotOf(F method) {
+    void* code;
+    std::memcpy(&code, &method, sizeof code);
+    auto* b = static_cast<const unsigned char*>(code);
+    for (int hop = 0; hop < 2 && b[0] == 0xE9; ++hop) {   // incremental-link jumps
+        int32_t relative;
+        std::memcpy(&relative, b + 1, 4);
+        b += 5 + relative;
+    }
+    if (b[0] != 0x48 || b[1] != 0x8B || b[2] != 0x01 || b[3] != 0xFF) return -1;
+    if (b[4] == 0x20) return 0;
+    if (b[4] == 0x60) return b[5] / 8;
+    if (b[4] == 0xA0) {
+        int32_t displacement;
+        std::memcpy(&displacement, b + 5, 4);
+        return displacement / 8;
+    }
+    return -1;
+}
+
+// A proxy that counts its binds, as client.dll's proxies change their material's variables on every bind.
+class CountingProxy final : public g64ms::IMaterialProxy {
+public:
+    bool Init(g64ms::IMaterial* material, void*) override { material_ = material; return true; }
+    void OnBind(void* boundObject) override { ++binds; lastObject = boundObject; }
+    void Release() override { ++releases; }
+    g64ms::IMaterial* GetMaterial() override { return material_; }
+    int binds = 0;
+    int releases = 0;
+    void* lastObject = nullptr;
+
+private:
+    g64ms::IMaterial* material_ = nullptr;
+};
+
+class CountingProxyFactory final : public g64ms::IMaterialProxyFactory {
+public:
+    g64ms::IMaterialProxy* CreateProxy(const char*) override { return nullptr; }
+    void DeleteProxy(g64ms::IMaterialProxy* proxy) override { proxy->Release(); }
+};
 
 constexpr int kCells = 8;
 
@@ -388,6 +433,70 @@ int main(int argc, char** argv) {
           std::to_string(lightmapDarker) + " of " + std::to_string(lightmapPairs));
     check(lightmapRamps >= 3 && lightmapRampsRising * 10 >= lightmapRamps * 8, "LightmappedGeneric quads follow the lightmap's gradient (right quarter brighter than left)",
           std::to_string(lightmapRampsRising) + " of " + std::to_string(lightmapRamps));
+
+    // 6. the render context: GMod's 199-slot vtable, binds with proxies, state forwarded to the shader API
+    std::printf("render context\n");
+    {
+        RenderContext rc({*api, *device, context, lightmaps, util, stack->services()});
+        struct Anchor { const char* name; int found; int expected; };
+        using Ctx = g64ms::IMatRenderContext;
+        const Anchor anchors[] = {
+            {"BeginRender", slotOf(&Ctx::BeginRender), 0},
+            {"SetRenderTarget", slotOf(&Ctx::SetRenderTarget), 4},
+            {"CullMode", slotOf(&Ctx::CullMode), 38},
+            {"CreateStaticMesh", slotOf(&Ctx::CreateStaticMesh), 52},
+            {"DestroyStaticMesh", slotOf(&Ctx::DestroyStaticMesh), 53},
+            {"SetFloatRenderingParameter", slotOf(&Ctx::SetFloatRenderingParameter), 112},
+            {"SetStencilEnable", slotOf(&Ctx::SetStencilEnable), 115},
+            {"BeginBatch", slotOf(&Ctx::BeginBatch), 141},
+            {"GetCallQueue", slotOf(&Ctx::GetCallQueue), 145},
+            {"SetShadowDepthBiasFactors", slotOf(&Ctx::SetShadowDepthBiasFactors), 153},
+            {"FogMaxDensity", slotOf(&Ctx::FogMaxDensity), 165},
+            {"GetCurrentMaterial", slotOf(&Ctx::GetCurrentMaterial), 166},
+            {"GetCurrentProxy", slotOf(&Ctx::GetCurrentProxy), 168},
+            {"LockRenderData", slotOf(&Ctx::LockRenderData), 183},
+            {"Knob", slotOf(&Ctx::Knob), 190},
+            {"OverrideAlphaWriteEnable", slotOf(&Ctx::OverrideAlphaWriteEnable), 191},
+            {"ClearBuffersObeyStencilEx", slotOf(&Ctx::ClearBuffersObeyStencilEx), 193},
+            {"OverrideTextureFilter", slotOf(&Ctx::OverrideTextureFilter), 194},
+            {"GetFogMaxDensity", slotOf(&Ctx::GetFogMaxDensity), 198},
+        };
+        int wrongSlots = 0;
+        for (const Anchor& anchor : anchors)
+            if (anchor.found != anchor.expected) {
+                ++wrongSlots;
+                std::printf("    %s is slot %d, GMod's is %d\n", anchor.name, anchor.found, anchor.expected);
+            }
+        check(wrongSlots == 0, "IMatRenderContext slots agree with the stock context's anchors (docs/gmod-materialsystem.md section 5)");
+
+        static CountingProxy proxy;   // the material holds them until the dictionary is destroyed, after this block
+        static CountingProxyFactory proxyFactory;
+        Material* probe = scene[0].material;
+        probe->addProxy(&proxy, &proxyFactory);
+        int boundObject = 0;
+        rc.BeginRender();
+        rc.Bind(probe, &boundObject);
+        rc.Bind(probe, nullptr);
+        rc.EndRender();
+        check(proxy.binds == 2 && proxy.lastObject == nullptr && rc.GetCurrentMaterial() == static_cast<g64ms::IMaterial*>(probe) && rc.renderDepth() == 0,
+              "Bind runs the material's proxies before binding it and GetCurrentMaterial reports the material");
+        rc.FogMode(MATERIAL_FOG_LINEAR);
+        rc.FogColor3f(1.0f, 0.5f, 0.0f);
+        unsigned char fog[3] = {};
+        rc.GetFogColor(fog);
+        check(rc.GetFogMode() == MATERIAL_FOG_LINEAR && fog[0] == 255 && fog[1] == 128 && fog[2] == 0, "fog state goes through the shader API and comes back");
+        rc.FogMode(MATERIAL_FOG_NONE);
+        rc.Viewport(1, 2, 30, 40);
+        int vx = 0, vy = 0, vw = 0, vh = 0;
+        rc.GetViewport(vx, vy, vw, vh);
+        check(vx == 1 && vy == 2 && vw == 30 && vh == 40, "Viewport and GetViewport");
+        rc.Viewport(0, 0, kSize, kSize);
+        void* data = rc.LockRenderData(64);
+        check(data && rc.IsRenderData(data), "LockRenderData hands out memory IsRenderData recognises");
+        rc.UnlockRenderData(data);
+        rc.PushRenderTargetAndViewport();
+        check(rc.unsupportedCalls().size() == 1, "a call that needs a later phase is reported once", rc.unsupportedCalls().empty() ? "" : rc.unsupportedCalls()[0]);
+    }
 
     stack->releaseUnusedHandles();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);

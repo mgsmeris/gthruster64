@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "gmod/imaterial.h"
+#include "material_proxy.h"
 #include "material_var.h"
 #include "render_state.h"
 #include "shader_services.h"
@@ -42,6 +43,10 @@ public:
     ShaderRenderState* renderState() const { return renderState_.get(); }
     void setRenderState(std::unique_ptr<ShaderRenderState> state) { renderState_ = std::move(state); }
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
+    // Proxies run, in the order added, every time the material is bound. The material gives each back to its factory
+    // when it is destroyed. `factory` made the proxy and stays alive for as long as the material does.
+    void addProxy(IMaterialProxy* proxy, IMaterialProxyFactory* factory) { proxies_.push_back({proxy, factory}); }
+    ~Material();
     bool useFallbackShader(std::string_view shaderName);
     bool shaderReady() const { return renderState_ != nullptr; }
     const std::string& shaderName() const { return shaderName_; }
@@ -70,7 +75,7 @@ public:
     bool IsAlphaTested() override { return flag(1u << 8); }
     bool IsVertexLit() override { return flag(MATERIAL_VAR_MODEL); }
     VertexFormat_t GetVertexFormat() const override { return renderState_ ? renderState_->vertexFormat : 0; }
-    bool HasProxy() const override { return false; }
+    bool HasProxy() const override { return !proxies_.empty(); }
     bool UsesEnvCubemap() override { return false; }
     bool NeedsTangentSpace() override { return false; }
     bool NeedsPowerOfTwoFrameBufferTexture(bool = true) override { return false; }
@@ -101,7 +106,7 @@ public:
     const char* GetShaderName() const override { return shaderName_.c_str(); }
     void DeleteIfUnreferenced() override;
     bool IsSpriteCard() override { return false; }
-    void CallBindProxy(void*) override {}
+    void CallBindProxy(void* boundObject) override;
     IMaterial* CheckProxyReplacement(void*) override { return this; }
     void RefreshPreservingMaterialVars() override;
     bool WasReloadedFromWhitelist() override { return false; }
@@ -171,6 +176,11 @@ private:
     std::string shaderOverride_;
     IShader* shader_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
+    struct ProxyEntry {
+        IMaterialProxy* proxy;
+        IMaterialProxyFactory* factory;
+    };
+    std::vector<ProxyEntry> proxies_;
     int refCount_ = 0;
     int artificialRefs_ = 0;
     int enumerationId_ = 0;

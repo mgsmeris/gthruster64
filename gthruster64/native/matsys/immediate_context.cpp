@@ -87,13 +87,17 @@ void ImmediateContext::bind(Material& material) {
     material.Precache();
     // Every pixel shader multiplies its output by the tone mapping scale (constant c30), and the shader API resets its
     // constants to zero when it resets its render state: without this call every draw is black. 1 is the scale without HDR.
-    api_.SetToneMappingScaleLinear(Vector(1.0f, 1.0f, 1.0f));
+    api_.SetToneMappingScaleLinear(toneMappingScale_);
     current_ = &material;
     api_.Bind(asApiMaterial(material));
 }
 
-IMesh* ImmediateContext::dynamicMesh() {
-    return current_ ? api_.GetDynamicMeshEx(asApiMaterial(*current_), 0, 0, true, nullptr, nullptr) : nullptr;
+IMesh* ImmediateContext::dynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride) {
+    return current_ ? api_.GetDynamicMesh(asApiMaterial(*current_), 0, buffered, vertexOverride, indexOverride) : nullptr;
+}
+
+IMesh* ImmediateContext::dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride) {
+    return current_ ? api_.GetDynamicMeshEx(asApiMaterial(*current_), format, 0, buffered, vertexOverride, indexOverride) : nullptr;
 }
 
 IMesh* ImmediateContext::createStaticMesh(VertexFormat_t format, const char* textureGroup) {
