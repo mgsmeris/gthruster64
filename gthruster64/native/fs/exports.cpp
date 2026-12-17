@@ -13,9 +13,12 @@
 #include "report.h"
 #include "slots.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <iterator>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -74,6 +77,48 @@ int64_t unimplementedBaseSlot() {
         report("filesystem: slot %d (%s) of VBaseFileSystem011 is not implemented in this build\n", Slot, baseSlotName(Slot));
     return 0;
 }
+
+// ---------------------------------------------------------------------------------------------
+// The GMod subsystem objects behind slots 114-118. Their slots are not known well enough to implement, but the
+// caller gets an object whose every slot reports once and fails, not a null pointer to call through.
+
+struct SubsystemShape {
+    const char* name;
+    int slotCount;
+};
+constexpr SubsystemShape kSubsystems[] = {
+    {"Addon", 34}, {"Gamemode", 10}, {"GameDepot", 7}, {"LegacyAddons", 2}, {"Language", 5},
+};
+constexpr int kMaxSubsystemSlots = 34;
+
+std::atomic<bool> g_subsystemReported[std::size(kSubsystems)][kMaxSubsystemSlots];
+
+template <int Subsystem, int Slot>
+int64_t unimplementedSubsystemSlot() {
+    if (!g_subsystemReported[Subsystem][Slot].exchange(true))
+        report("filesystem: slot %d of the %s object is not implemented in this build\n", Slot, kSubsystems[Subsystem].name);
+    return 0;
+}
+
+template <int Subsystem, int... Slots>
+void fillSubsystem(void** table, std::integer_sequence<int, Slots...>) {
+    ((table[Slots] = reinterpret_cast<void*>(&unimplementedSubsystemSlot<Subsystem, Slots>)), ...);
+}
+
+struct SubsystemObject {
+    void** vtable;
+};
+void* g_subsystemVtables[std::size(kSubsystems)][kMaxSubsystemSlots];
+SubsystemObject g_subsystems[std::size(kSubsystems)];
+
+template <int... Subsystems>
+void buildSubsystems(std::integer_sequence<int, Subsystems...>) {
+    ((fillSubsystem<Subsystems>(g_subsystemVtables[Subsystems], std::make_integer_sequence<int, kMaxSubsystemSlots>()),
+      g_subsystems[Subsystems].vtable = g_subsystemVtables[Subsystems]), ...);
+}
+
+template <int Subsystem>
+void* mainGetSubsystem(void*) { return &g_subsystems[Subsystem]; }
 
 template <int... Slots>
 void fillUnimplementedMain(std::integer_sequence<int, Slots...>) {
@@ -280,6 +325,30 @@ int mainAsyncStatus(void*, AsyncJob* job) { return static_cast<int>(AsyncEngine:
 void mainAsyncAddRef(void*, AsyncJob* job) { job->addRef(); }
 void mainAsyncRelease(void*, AsyncJob* job) { job->release(); }
 
+// The stock DLL counts changes of the search paths in a plain integer and hands it out as it is.
+std::atomic<int> g_generation{0};
+
+int mainGenerationCounterIncrement(void*) { return ++g_generation; }
+int mainGenerationCounterGet(void*) { return g_generation.load(); }
+
+// AddVPKFile enters a VPK as a search path at the tail, with the path ID the caller names.
+void mainAddVpkFile(void*, const char* path, const char* pathId) {
+    if (path) fileSystem().searchPaths().add(path, pathId ? pathId : "", AddType::ToTail);
+}
+
+void mainSlot123(void*) {}
+
+bool mainGetCurrentDirectory(void*, char* destination, int capacity) {
+    if (capacity <= 0) return false;
+    const DWORD length = GetCurrentDirectoryA(static_cast<DWORD>(capacity), destination);
+    return length > 0 && length < static_cast<DWORD>(capacity);
+}
+
+bool mainIsFileImmediatelyAvailable(void*, const char* name, const char* pathId) {
+    Location location;
+    return name && fileSystem().locateFile(name, pathId, kFilterNone, location);
+}
+
 template <class Function>
 void setSlot(void** table, int slot, Function function) {
     table[slot] = reinterpret_cast<void*>(function);
@@ -288,6 +357,7 @@ void setSlot(void** table, int slot, Function function) {
 void buildVtables() {
     fillUnimplementedMain(std::make_integer_sequence<int, kMainSlotCount>());
     fillUnimplementedBase(std::make_integer_sequence<int, kBaseSlotCount>());
+    buildSubsystems(std::make_integer_sequence<int, static_cast<int>(std::size(kSubsystems))>());
 
     void** main = g_mainVtable;
     setSlot(main, slot::Connect, &mainConnect);
@@ -328,6 +398,17 @@ void buildVtables() {
     setSlot(main, slot::AllocOptimalReadBuffer, &mainAllocOptimalReadBuffer);
     setSlot(main, slot::FreeOptimalReadBuffer, &mainFreeOptimalReadBuffer);
     setSlot(main, slot::FullPathToRelativePathEx, &mainFullPathToRelativePathEx);
+    setSlot(main, slot::CurrentDirectory, &mainGetCurrentDirectory);
+    setSlot(main, slot::IsFileImmediatelyAvailable, &mainIsFileImmediatelyAvailable);
+    setSlot(main, slot::GetAddonSystem, &mainGetSubsystem<0>);
+    setSlot(main, slot::GetGamemodeSystem, &mainGetSubsystem<1>);
+    setSlot(main, slot::GetGameDepotSystem, &mainGetSubsystem<2>);
+    setSlot(main, slot::GetLegacyAddons, &mainGetSubsystem<3>);
+    setSlot(main, slot::GetLanguage, &mainGetSubsystem<4>);
+    setSlot(main, slot::GenerationCounterIncrement, &mainGenerationCounterIncrement);
+    setSlot(main, slot::GenerationCounterGet, &mainGenerationCounterGet);
+    setSlot(main, slot::AddVPKFile, &mainAddVpkFile);
+    setSlot(main, slot::Slot123, &mainSlot123);
 
     void** base = g_baseVtable;
     setSlot(base, baseslot::Read, &baseRead);

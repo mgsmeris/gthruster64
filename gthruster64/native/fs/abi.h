@@ -31,6 +31,9 @@ constexpr int AsyncAddRef = 54, AsyncRelease = 55;
 constexpr int OpenEx = 69, ReadEx = 70, AsyncReadMultipleCreditAlloc = 81;
 constexpr int ReadToBuffer = 83, AllocOptimalReadBuffer = 85, FreeOptimalReadBuffer = 86;
 constexpr int FullPathToRelativePathEx = 89;
+constexpr int CurrentDirectory = 34, IsFileImmediatelyAvailable = 60;
+constexpr int GetAddonSystem = 114, GetGamemodeSystem = 115, GetGameDepotSystem = 116, GetLegacyAddons = 117, GetLanguage = 118;
+constexpr int GenerationCounterIncrement = 119, GenerationCounterGet = 120, AddVPKFile = 121, Slot123 = 123;
 
 constexpr int AsyncAppend = 38, AsyncAppendFile = 39, AsyncFlush = 42, AsyncBeginRead = 47, AsyncEndRead = 48;
 constexpr int AsyncSetPriority = 53, AsyncWrite = 79, AsyncWriteFile = 80;

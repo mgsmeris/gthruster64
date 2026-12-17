@@ -1147,6 +1147,35 @@ void testMapPack(const Api& api, const Tree& tree) {
     expect(mountsAndServes(api, tree, "maps\\fine.bsp", fixtures::buildBsp(zip), "maps/test.nav"), "the same map, well formed, mounts");
 }
 
+// The slots that are small: the current directory, immediate availability, the generation counter, AddVPKFile, and the
+// GMod subsystem objects, whose slots fail without crashing.
+void testSmallSlots(const Api& api, const Tree& tree) {
+    printf("small slots and subsystem objects\n");
+    char directory[MAX_PATH];
+    expect(api.callMain<bool>(slot::CurrentDirectory, directory, static_cast<int>(sizeof directory)) && directory[0] != '\0', "GetCurrentDirectory");
+    char tiny[2];
+    expect(!api.callMain<bool>(slot::CurrentDirectory, tiny, static_cast<int>(sizeof tiny)), "GetCurrentDirectory with a buffer that is too small");
+
+    api.addSearchPath(tree.loose, "SMALL");
+    expect(api.callMain<bool>(slot::IsFileImmediatelyAvailable, "a.txt", "SMALL"), "a loose file is immediately available");
+    expect(!api.callMain<bool>(slot::IsFileImmediatelyAvailable, "missing.txt", "SMALL"), "a missing file is not");
+
+    const int before = api.callMain<int>(slot::GenerationCounterGet);
+    expectEqual(api.callMain<int>(slot::GenerationCounterIncrement), before + 1, "the generation counter increments");
+    expectEqual(api.callMain<int>(slot::GenerationCounterGet), before + 1, "the generation counter reads back");
+
+    api.callMain<void>(slot::AddVPKFile, tree.pack.c_str(), "SMALL");
+    expect(api.exists("models/a.mdl", "SMALL"), "AddVPKFile mounts a pack");
+
+    for (int subsystem : {slot::GetAddonSystem, slot::GetGamemodeSystem, slot::GetGameDepotSystem, slot::GetLegacyAddons, slot::GetLanguage}) {
+        void** object = api.callMain<void**>(subsystem);
+        expect(object != nullptr && *object != nullptr, "a subsystem object with a table");
+        if (!object || !*object) continue;
+        using Slot0 = intptr_t (*)(void*);
+        expectEqual(static_cast<long long>(reinterpret_cast<Slot0>((*reinterpret_cast<void***>(object))[0])(object)), 0LL, "a subsystem slot fails with zero");
+    }
+    api.callMain<void>(slot::RemoveSearchPaths, "SMALL");
+}
 // ---------------------------------------------------------------------------------------------
 // 2. The shape of the object.
 
@@ -1551,6 +1580,7 @@ int main(int argc, char** argv) {
     testPack(api, tree);
     testGma(api, tree);
     testMapPack(api, tree);
+    testSmallSlots(api, tree);
     testFind(api, tree);
     testBufferTransfers(api, tree);
     testAsync(api, tree);

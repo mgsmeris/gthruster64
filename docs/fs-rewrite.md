@@ -1,9 +1,11 @@
-# Our filesystem_stdio.dll: first milestone
+# Our filesystem_stdio.dll: milestones 1 and 2
 
 `native\fs\` builds `obj\fs\filesystem_stdio.dll`, written from scratch against the contract documented in
 `gmod-filesystem.md`. It serves `VFileSystem022` and `VBaseFileSystem011` from one two-vtable object like the stock DLL (144 and 17 slots).
 Build and test with `native\build-fs.cmd`; it builds the DLL and `obj\fstest.exe` and runs the test.
 The DLL exports no `G64TestedBuilds`, so the redirect loader (`native\redirect.h`) refuses to load it in the game until it is complete.
+
+Milestone 2 adds GMA addon packs, BSP map packs (zip in lump 40, stored and LZMA entries), and a handful of small slots (see "Milestone 2" below).
 
 What works: search paths and path IDs, loose files and VPKs (v1 and v2, chunk files), open/read/write/seek/tell/size/EOF/ReadLine,
 FileExists, IsDirectory, FindFirst/FindNext/FindClose, RelativePathToFullPath, FullPathToRelativePath, ReadFile, WriteFile, ReadToBuffer,
@@ -21,12 +23,12 @@ A null file name, path or wildcard fails the call (false, null, 0, or an invalid
 
 | Interface | Slots |
 |---|---|
-| VFileSystem022, SDK part | 6 MountSteamContent, 13 GetSearchPath, 14 AddPackFile, 15 RemoveFile, 16 RenameFile, 17 CreateDirHierarchy, 19 FileTimeToString, 20 SetBufferSize, 21 IsOk, 24 FPrintf, 25 LoadModule, 26 UnloadModule, 34 GetCurrentDirectory, 35 FindOrAddFileName, 36 String |
+| VFileSystem022, SDK part | 6 MountSteamContent, 13 GetSearchPath, 14 AddPackFile, 15 RemoveFile, 16 RenameFile, 17 CreateDirHierarchy, 19 FileTimeToString, 20 SetBufferSize, 21 IsOk, 24 FPrintf, 25 LoadModule, 26 UnloadModule, 35 FindOrAddFileName, 36 String |
 | async | 38 AsyncAppend, 39 AsyncAppendFile, 42 AsyncFlush, 43 AsyncSuspend, 44 AsyncResume, 45 AsyncAddFetcher, 46 AsyncRemoveFetcher, 47 AsyncBeginRead, 48 AsyncEndRead, 53 AsyncSetPriority, 79 AsyncWrite, 80 AsyncWriteFile |
-| resources, tracing | 56 WaitForResources, 57 GetWaitForResourcesProgress, 58 CancelWaitForResources, 59 HintResourceNeed, 60 IsFileImmediatelyAvailable, 61 GetLocalCopy, 62 PrintOpenedFiles, 63 PrintSearchPaths, 64 SetWarningFunc, 65 SetWarningLevel, 66 AddLoggingFunc, 67 RemoveLoggingFunc, 68 GetFilesystemStatistics |
+| resources, tracing | 56 WaitForResources, 57 GetWaitForResourcesProgress, 58 CancelWaitForResources, 59 HintResourceNeed, 61 GetLocalCopy, 62 PrintOpenedFiles, 63 PrintSearchPaths, 64 SetWarningFunc, 65 SetWarningLevel, 66 AddLoggingFunc, 67 RemoveLoggingFunc, 68 GetFilesystemStatistics |
 | key values, preload, misc | 71 ReadFileEx, 72 FindFileName, 73 SetupPreloadData, 74 DiscardPreloadData, 75 LoadCompiledKeyValues, 76 and 77 LoadKeyValues, 78 ExtractRootKeyName, 82 GetFileTypeForFullPath, 84 GetOptimalIOConstraints, 87 BeginMapAccess, 88 EndMapAccess, 90 GetPathIndex, 91 GetPathTime, 92 GetDVDMode |
 | whitelist, CRC, file cache | 93 EnableWhitelistFileTracking, 94 RegisterFileWhitelist, 95 MarkAllCRCsUnverified, 96 CacheFileCRCs, 97 CheckCachedFileHash, 98 GetUnverifiedFileHashes, 99 GetWhitelistSpewFlags, 100 SetWhitelistSpewFlags, 101 InstallDirtyDiskReportFunc, 102 CreateFileCache, 103 AddFilesToFileCache, 104 IsFileCacheFileLoaded, 105 IsFileCacheLoaded, 106 DestroyFileCache, 107 RegisterMemoryFile, 108 UnregisterMemoryFile, 109 CacheAllVPKFileHashes, 110 CheckVPKFileHash, 111 NotifyFileUnloaded |
-| GMod | 112 RemoveSearchPathsByStoreId, 113, 114 GetAddonSystem, 115 GetGamemodeSystem, 116 GetGameDepotSystem, 117 GetLegacyAddons, 118 GetLanguage, 119 GenerationCounterIncrement, 120 GenerationCounterGet, 121 AddVPKFile, 122 BuildSearchPaths, 123, 124 FixUpPath |
+| GMod | 112 RemoveSearchPathsByStoreId (the source of the store id is unknown), 113, 122 BuildSearchPaths, 124 FixUpPath |
 | GMod stdio | 125 FS_fopen, 126 FS_setbufsize, 127 FS_fclose, 128 FS_fseek, 129 FS_ftell, 130 FS_feof, 131 FS_fread, 132 FS_fwrite, 133 FS_setmode, 134 FS_vfprintf, 135 FS_ferror, 136 FS_fflush, 137 FS_fgets, 138 FS_stat, 139 FS_chmod, 140 FS_FindFirstFile, 141 FS_FindNextFile, 142 FS_FindClose, 143 FS_SectorSize |
 | VBaseFileSystem011 | 9 Precache, 11 IsFileWritable, 12 SetFileWritable, 13 GetFileTime, 16 UnzipFile |
 
@@ -95,19 +97,54 @@ Read buffers come from `_aligned_malloc` with 4096 alignment so unbuffered reads
   a per-directory listing cache with a negative cache keyed by search path generation (the GMod `GenerationCounter` slots 119/120 are the engine's invalidation hook).
 * Loose reads use a 16 KiB read-ahead block; larger reads bypass it.
 
-### Adding GMA and BSP packs next
+### Packs
 
-A pack is anything that can answer `find(lowerCasePath) -> entry`, `isDirectory`, `forEachInDirectory`, `entrySize`, and give a read source
-(a file and an offset, plus preload bytes). `VpkArchive` is the only one today and `SearchPath::pack` points to it. The next step turns that
-interface into an abstract `Pack` with `VpkArchive`, `GmaArchive` (header, file table, one offset per file; `AddVPKFile`/`AddSearchPath` of a
-`.gma` and slot 112 `RemoveSearchPathsByStoreId` for addons) and `BspPack` (the zip lump of a map, `AddPackFile` slot 14, `PATH_IS_MAPPACKFILE`)
-as implementations. `FileReader::openPackEntry` already reads through a source that is only a file, a base offset and a preload span, so it does not change.
-`PathType` and the `FILTER_CULLPACK`/`FILTER_CULLNONPACK` filters in `locateFile` then start to distinguish real packs from VPKs (see below).
+`Pack` (`pack.h`) is the abstract interface: a `PathIndex` (name arena, directory tree, FNV-1a hash table, built once and then read-only) plus
+`entrySize(id)` and `openEntry(id, PackSource&)`. A `PackSource` is a file, a base offset, optional preload bytes and an optional buffer that keeps
+decoded bytes alive; `FileReader::openPackEntry` and the async engine read through it, so a VPK, a GMA and a map pack share one read path.
+`VpkArchive`, `GmaArchive` and `BspPack` implement it; `SearchPath::pack` is a `shared_ptr<Pack>`. `SearchPaths::add` picks the pack by extension.
 
+## Milestone 2
+
+### Slots implemented
+
+34 GetCurrentDirectory (Win32 call, false when the buffer is too small), 60 IsFileImmediatelyAvailable (a file that is found is available),
+114-118 the subsystem objects (see below), 119 and 120 the generation counter (a plain integer, increment returns the new value), 121 AddVPKFile
+(search path at the tail with the given path ID, `jmp`ed from the VPK branch of AddSearchPath in the stock DLL), 123 (no-op in the stock DLL).
+Slots 114-118 return objects with the stock shape (Addon 34 slots, Gamemode 10, GameDepot 7, LegacyAddons 2, Language 5): every slot reports once and
+returns 0, so a caller never dereferences null. Their semantics were not established: the addon system's slot 2 takes MSVC `std::string` objects across the ABI.
+
+### GMA
+
+Verified against the stock addon parser by disassembly (the stock cannot mount a GMA through the public slots, so there is no replay test for GMA):
+magic `GMAD`, version byte, steam id (u64), timestamp (u64), required content strings when the version is 3 or newer (version byte >= 2 in the stock
+code path), title, description and author as zero-terminated strings, addon version (u32), then entries until a file number of 0: file number (u32),
+name, size (u64), CRC (u32). Data follows the table, one entry after another. The stock refuses an entry above 2,000,000,000 bytes, a file of 4 GB or more,
+and an offset that passes the end of the file ("Malformed .gma file"); any error leaves the whole addon unmounted. We do the same with a bounds-checked
+reader, lower-case and normalise names, refuse empty names and names longer than 259 characters.
+A GMA is mounted by `AddSearchPath("x.gma", pathId)`, which is our extension: the stock DLL treats such a path as a loose directory and consults GMAs through
+its addon layer after the loose search of each path. We treat each GMA as a search path in mount order. The stock whitelist of file names (`lua/*.lua`,
+`maps/*.bsp`, ...) is not enforced, and CRCs are not verified.
+
+### BSP map packs
+
+`AddSearchPath("maps/x.bsp", pathId)` mounts the zip in lump 40, as `AddMapPackFile` in the stock DLL does (checked by disassembly and by replay).
+The BSP version must be 19, 20 or 21, else nothing is mounted and nothing is reported; a lump under 17 bytes mounts nothing; we also check the `VBSP` magic.
+The L4D2 layout (an int above 1000 at header offset 0x10) is detected and its lump table rotated. The zip is read from its end record and central directory
+(multi-disk, zip64, directory outside the lump are refused); entries are stored (method 0) or LZMA (method 14, zip layout: version, property size,
+properties, raw stream; decoded with the public domain LzmaDec.c from the SDK, size capped at 256 MiB). The stock DLL also fails to extract Valve's own
+LZMA container, so it is not supported.
+Only one map pack exists at a time: adding a `.bsp` removes the previous map pack first, even when the new map has no pack (stock). A duplicate is ignored.
+Replay against the stock DLL (`fstest.exe`, 21074 calls, 0 differences) fixed these behaviours, all copied:
+
+* the stock whitelist applies to map pack files: a file in a directory outside the stock patterns is not served ("BSP embedded file failed whitelist check"); fixtures use `materials/`, `models/`, `sound/`, `maps/`, `particles/`. We do not enforce the whitelist, so a hostile map can serve more names than stock, but never outside the map.
+* `RelativePathToFullPath` of a map pack file is `<lower-case bsp path>\<entry path>`, path type `PATH_IS_MAPPACKFILE` (2); `FILTER_CULLPACK` skips it and `FILTER_CULLNONPACK` keeps only it.
+* `IsDirectory` is false inside a map pack; directories are listed by `FindFirst` (files first, in zip order), but the order of subdirectories at the root is the stock's hash order, which we do not copy, so the root is not compared.
+* text mode returns the bytes as they are for `Read`; `ReadLine` drops every CR; `Seek` past the end stops at the end.
 ## Stock behaviour we copy
 
 All of this was found by recording one scenario against the stock DLL and replaying it on ours until the harness showed no difference
-(`fstest.exe`, 15553 calls, 0 differences).
+(`fstest.exe`; the first scenario has 15553 calls, the map pack scenario 21074, both with 0 differences).
 
 * `RelativePathToFullPath` returns the whole path of a loose file or directory in lower case, with backslashes. A VPK file is
   `<vpk path without "_dir">.vpk\<entry path>` in the case the pack was added with, and its path type is `PATH_IS_NORMAL` (a VPK is not a
