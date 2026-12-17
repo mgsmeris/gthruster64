@@ -40,7 +40,7 @@ public:
     void* append(CommandFn run, uint32_t payloadBytes);
     template <class Payload>
     Payload* append(CommandFn run) {
-        static_assert(std::is_trivially_copyable_v<Payload>, "a payload is copied through memory and never destroyed");
+        static_assert(std::is_trivially_destructible_v<Payload>, "a payload is never destroyed");
         return static_cast<Payload*>(append(run, static_cast<uint32_t>(sizeof(Payload))));
     }
 

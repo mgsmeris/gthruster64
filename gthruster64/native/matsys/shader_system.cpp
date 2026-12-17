@@ -153,7 +153,7 @@ void ShaderSystem::initialiseMaterial(Material& material) {
     material.setRenderState(std::move(state));
     if (!shader) return;
     shader->InitShaderInstance(material.GetShaderParams(), initFace_.get(), material.GetName(), material.GetTextureGroupName());
-    buildGroup(material, 0);
+    buildGroup(material, 0, material.GetShaderParams());
     ShaderRenderState& built = *material.renderState();
     const SnapshotGroup& base = built.groups[0];
     IMaterialVar** params = material.GetShaderParams();
@@ -180,14 +180,14 @@ void ShaderSystem::releaseMaterial(Material& material) {
     }
 }
 
-void ShaderSystem::buildGroup(Material& material, int modulation) {
+void ShaderSystem::buildGroup(Material& material, int modulation, IMaterialVar** params) {
     SnapshotGroup& group = material.renderState()->groups[modulation];
     group = SnapshotGroup{};
     group.built = true;
     ActiveGroup saved = *active_;
     *active_ = {&group, 0, true};
     shadow_.SetDefaultState();
-    material.shader()->DrawElements(material.GetShaderParams(), modulation, &shadow_, nullptr, 0, &group.contextData);
+    material.shader()->DrawElements(params, modulation, &shadow_, nullptr, 0, &group.contextData);
     group.passCount = static_cast<uint8_t>(active_->pass);
     *active_ = saved;
 }
@@ -225,9 +225,9 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     ShaderRenderState* state = material.renderState();
     IShader* shader = material.shader();
     if (!state || !shader) return;
-    IMaterialVar** params = material.GetShaderParams();
+    IMaterialVar** params = material.drawParams();
     const int modulation = shader->ComputeModulationFlags(params, &api_) & (kModulationGroupCount - 1);
-    if (!state->groups[modulation].built) buildGroup(material, modulation);
+    if (!state->groups[modulation].built) buildGroup(material, modulation, params);
     SnapshotGroup& group = state->groups[modulation];
     if (group.passCount == 0) return;
 

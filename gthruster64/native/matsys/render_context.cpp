@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
+#include "materialsystem/imesh.h"
 #include "shaderapi/ishaderapi.h"
 #include "shaderapi/IShaderDevice.h"
 #include "mathlib/vmatrix.h"
@@ -31,8 +33,10 @@ RenderContext::RenderContext(const RenderContextParts& parts)
       lightmaps_(parts.lightmaps),
       util_(parts.util),
       textures_(parts.textures),
-      targets_(1) {
-    device_.GetBackBufferDimensions(targets_[0].viewport[2], targets_[0].viewport[3]);
+      targets_(textures_, 0, 0) {
+    int width = 0, height = 0;
+    device_.GetBackBufferDimensions(width, height);
+    targets_.reset(width, height);
     util_.setRenderTargetSource(this);
 }
 
@@ -72,6 +76,28 @@ void RenderContext::Bind(IMaterial* material, void* proxyData) {
     immediate_.bind(*target);
 }
 
+void RenderContext::bindRecorded(Material& material, IMaterialVar** params) {
+    material.setRenderParams(params);
+    immediate_.bind(material);
+}
+
+void RenderContext::drawDynamic(const DynamicDraw& draw) {
+    IMesh* mesh = draw.format ? immediate_.dynamicMeshWithFormat(draw.format, draw.buffered, draw.vertexOverride, draw.indexOverride)
+                              : immediate_.dynamicMesh(draw.buffered, draw.vertexOverride, draw.indexOverride);
+    if (!mesh) return;
+    mesh->SetPrimitiveType(draw.primitive);
+    MeshDesc_t desc;
+    mesh->LockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);
+    if (!draw.vertexOverride && draw.vertexCount > 0 && desc.m_pPosition)
+        std::memcpy(desc.m_pPosition, draw.vertices, static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
+    if (!draw.indexOverride && draw.indexCount > 0 && desc.m_pIndices) {
+        const unsigned short firstVertex = static_cast<unsigned short>(desc.m_nFirstVertex);
+        for (int i = 0; i < draw.indexCount; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(draw.indices[i] + firstVertex);
+    }
+    mesh->UnlockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);
+    mesh->Draw(draw.firstIndex, draw.indexDrawCount);
+}
+
 void RenderContext::BindLocalCubemap(ITexture* texture) {
     localCubemap_ = texture;
     util_.setLocalCubemap(texture ? textures_.apiHandle(texture, 0, 0) : 0);
@@ -88,92 +114,60 @@ int RenderContext::CompareMaterialCombos(IMaterial*, IMaterial*, int, int) { ret
 
 // ---- render targets and viewport
 
-ITexture* RenderContext::renderTarget(int id) const {
-    return id >= 0 && id < kMaxRenderTargets ? targets_.back().colour[id] : nullptr;
-}
-
-void RenderContext::textureSize(ITexture* texture, int& width, int& height) const {
-    if (texture) {
-        width = texture->GetActualWidth();
-        height = texture->GetActualHeight();
-    } else {
-        device_.GetBackBufferDimensions(width, height);
-    }
+::ITexture* RenderContext::renderTarget(int id) const {
+    return id >= 0 && id < RenderTargetStack::kMaxTargets ? reinterpret_cast<::ITexture*>(targets_.top().colour[id]) : nullptr;
 }
 
 void RenderContext::commitRenderTargets() {
-    const RenderTargetState& top = targets_.back();
+    const RenderTargetStack::Level& top = targets_.top();
     ShaderApiTextureHandle depthHandle = SHADER_RENDERTARGET_DEPTHBUFFER;
     if (top.depth) depthHandle = textures_.apiHandle(top.depth, 0, 0);
     else if (top.colour[0])
         if (const ShaderApiTextureHandle own = textures_.apiDepthHandle(top.colour[0])) depthHandle = own;
     const ShaderApiTextureHandle colourHandle = top.colour[0] ? textures_.apiHandle(top.colour[0], 0, 0) : SHADER_RENDERTARGET_BACKBUFFER;
     api_.SetRenderTargetEx(0, colourHandle, depthHandle);
-    for (int id = 1; id < kMaxRenderTargets; ++id)
+    for (int id = 1; id < RenderTargetStack::kMaxTargets; ++id)
         api_.SetRenderTargetEx(id, top.colour[id] ? textures_.apiHandle(top.colour[id], 0, 0) : 0, 0);
     applyViewport(top.viewport[0], top.viewport[1], top.viewport[2], top.viewport[3]);
 }
 
 void RenderContext::SetRenderTarget(ITexture* texture) { SetRenderTargetEx(0, texture); }
 void RenderContext::SetRenderTargetEx(int renderTargetId, ITexture* texture) {
-    if (renderTargetId < 0 || renderTargetId >= kMaxRenderTargets) return;
-    RenderTargetState& top = targets_.back();
-    top.colour[renderTargetId] = texture;
-    if (renderTargetId == 0) {   // as with a Direct3D 9 target change, the viewport covers the new target
-        top.viewport[0] = top.viewport[1] = 0;
-        textureSize(texture, top.viewport[2], top.viewport[3]);
-        top.depth = nullptr;
-    }
+    targets_.setTarget(renderTargetId, texture);
     commitRenderTargets();
 }
-ITexture* RenderContext::GetRenderTarget() { return targets_.back().colour[0]; }
-void RenderContext::GetRenderTargetDimensions(int& width, int& height) const { textureSize(targets_.back().colour[0], width, height); }
+ITexture* RenderContext::GetRenderTarget() { return targets_.top().colour[0]; }
+void RenderContext::GetRenderTargetDimensions(int& width, int& height) const { targets_.sizeOf(targets_.top().colour[0], width, height); }
 void RenderContext::GetWindowSize(int& width, int& height) const { device_.GetBackBufferDimensions(width, height); }
 void RenderContext::Viewport(int x, int y, int width, int height) {
-    int* viewport = targets_.back().viewport;
-    viewport[0] = x;
-    viewport[1] = y;
-    viewport[2] = width;
-    viewport[3] = height;
+    targets_.setViewport(x, y, width, height);
     applyViewport(x, y, width, height);
 }
 void RenderContext::GetViewport(int& x, int& y, int& width, int& height) const {
-    const int* viewport = targets_.back().viewport;
+    const int* viewport = targets_.top().viewport;
     x = viewport[0];
     y = viewport[1];
     width = viewport[2];
     height = viewport[3];
 }
-void RenderContext::pushRenderTarget(ITexture* colour, ITexture* depth, int x, int y, int width, int height) {
-    RenderTargetState level;
-    level.colour[0] = colour;
-    level.depth = depth;
-    level.viewport[0] = x;
-    level.viewport[1] = y;
-    level.viewport[2] = width;
-    level.viewport[3] = height;
-    targets_.push_back(level);
-    commitRenderTargets();
-}
 void RenderContext::PushRenderTargetAndViewport() {
-    targets_.push_back(targets_.back());
+    targets_.push();
     commitRenderTargets();
 }
 void RenderContext::PushRenderTargetAndViewport(ITexture* texture) {
-    int width = 0, height = 0;
-    textureSize(texture, width, height);
-    pushRenderTarget(texture, nullptr, 0, 0, width, height);
+    targets_.push(texture);
+    commitRenderTargets();
 }
 void RenderContext::PushRenderTargetAndViewport(ITexture* texture, int viewX, int viewY, int viewWidth, int viewHeight) {
-    pushRenderTarget(texture, nullptr, viewX, viewY, viewWidth, viewHeight);
+    targets_.push(texture, nullptr, viewX, viewY, viewWidth, viewHeight);
+    commitRenderTargets();
 }
 void RenderContext::PushRenderTargetAndViewport(ITexture* texture, ITexture* depthTexture, int viewX, int viewY, int viewWidth, int viewHeight) {
-    pushRenderTarget(texture, depthTexture, viewX, viewY, viewWidth, viewHeight);
+    targets_.push(texture, depthTexture, viewX, viewY, viewWidth, viewHeight);
+    commitRenderTargets();
 }
 void RenderContext::PopRenderTargetAndViewport() {
-    if (targets_.size() == 1) return;   // the bottom level is the back buffer and stays
-    targets_.pop_back();
-    commitRenderTargets();
+    if (targets_.pop()) commitRenderTargets();
 }
 void RenderContext::CopyRenderTargetToTexture(ITexture* texture) {
     if (const ShaderApiTextureHandle handle = textures_.apiHandle(texture, 0, 0)) api_.CopyRenderTargetToTextureEx(handle, 0, nullptr, nullptr);
@@ -215,7 +209,7 @@ void RenderContext::ClearBuffersObeyStencilEx(bool clearColor, bool clearAlpha, 
 void RenderContext::DepthRange(float zNear, float zFar) {
     depthRange_[0] = zNear;
     depthRange_[1] = zFar;
-    const int* viewport = targets_.back().viewport;
+    const int* viewport = targets_.top().viewport;
     applyViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
 }
 void RenderContext::CullMode(MaterialCullMode_t cullMode) { api_.CullMode(cullMode); }

@@ -2416,7 +2416,7 @@ public:
     }
 
     // ---- matrices
-    void MatrixMode(MaterialMatrixMode_t m) override { xf.mode = int(m) >= 0 && int(m) < Transforms::Modes ? int(m) : Transforms::Model; }
+    void MatrixMode(MaterialMatrixMode_t m) override { xf.SetMode(int(m)); }
     void PushMatrix() override { xf.Push(); }
     void PopMatrix() override { xf.Pop(); }
     void LoadMatrix(float* m) override { xf.Load(m); }
@@ -2425,27 +2425,15 @@ public:
     void LoadIdentity() override { xf.LoadIdentity(); }
     void LoadCameraToWorld() override { xf.LoadCameraToWorld(); }
     void GetMatrix(MaterialMatrixMode_t m, float* dst) override { memcpy(dst, xf.Top(int(m) < Transforms::Modes ? int(m) : Transforms::Model).F(), 64); }
-    void Ortho(double a, double b, double c, double d, double zn, double zf) override
-    {
-        xf.MultLocal(OrthoOffCenterRH(float(a), float(c), float(b), float(d), float(zn), float(zf)));
-    }
-    void PerspectiveX(double fovx, double aspect, double zn, double zf) override
-    {
-        float w = float(2 * zn * tan(fovx * M_PI / 360.0)), h = w / float(aspect);
-        xf.MultLocal(PerspectiveRH(w, h, float(zn), float(zf)));
-    }
+    void Ortho(double a, double b, double c, double d, double zn, double zf) override { xf.Ortho(a, b, c, d, zn, zf); }
+    void PerspectiveX(double fovx, double aspect, double zn, double zf) override { xf.PerspectiveX(fovx, aspect, zn, zf); }
     void PerspectiveOffCenterX(double fovx, double aspect, double zn, double zf, double bottom, double top, double left, double right) override
     {
-        float w = float(2 * zn * tan(fovx * M_PI / 360.0)), h = w / float(aspect);
-        float l = float(-(w / 2.0f) * (1.0f - left) + left * (w / 2.0f));
-        float r = float(-(w / 2.0f) * (1.0f - right) + right * (w / 2.0f));
-        float b = float(-(h / 2.0f) * (1.0f - bottom) + bottom * (h / 2.0f));
-        float t = float(-(h / 2.0f) * (1.0f - top) + top * (h / 2.0f));
-        xf.MultLocal(PerspectiveOffCenterRH(l, r, b, t, float(zn), float(zf)));
+        xf.PerspectiveOffCenterX(fovx, aspect, zn, zf, bottom, top, left, right);
     }
-    void Rotate(float angle, float x, float y, float z) override { xf.MultLocal(RotationAxis(x, y, z, float(M_PI) * angle / 180.0f)); }
-    void Translate(float x, float y, float z) override { xf.MultLocal(Translation(x, y, z)); }
-    void Scale(float x, float y, float z) override { xf.MultLocal(Scaling(x, y, z)); }
+    void Rotate(float angle, float x, float y, float z) override { xf.Rotate(angle, x, y, z); }
+    void Translate(float x, float y, float z) override { xf.Translate(x, y, z); }
+    void Scale(float x, float y, float z) override { xf.Scale(x, y, z); }
     void ScaleXY(float x, float y) override { xf.MultLocal(Scaling(x, y, 1)); }
     void LoadBoneMatrix(int i, const float* m) override
     {

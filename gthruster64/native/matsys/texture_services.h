@@ -23,6 +23,9 @@ public:
     ITexture* loadCubeMap(const char* name, int creationFlags) override;
     ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
     ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
+    void actualSize(ITexture* texture, int& width, int& height) override;
+    void retain(ITexture* texture) override;
+    void release(ITexture* texture) override;
 
     // Deletes the shader API handles of textures that only this object still references, and drops that reference.
     void releaseUnusedHandles();

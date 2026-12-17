@@ -3,6 +3,7 @@
 // gmod/imaterial.h's. Everything that needs the render backend (textures, state snapshots, proxies, drawing)
 // answers the "not loaded yet" value until the phases that provide it.
 #pragma once
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 namespace g64ms {
 
 class MaterialDict;
+class VarBlock;
 
 // The conditional prefixes of a key ("gpu>=2?$detail") are decided by the machine, not by the file.
 struct MaterialConditions {
@@ -50,6 +52,19 @@ public:
     bool useFallbackShader(std::string_view shaderName);
     bool shaderReady() const { return renderState_ != nullptr; }
     const std::string& shaderName() const { return shaderName_; }
+    // ---- the queued draw path (render_queue.h): the vars a draw reads, and what the recording side remembers
+    // The params a shader reads while drawing: the snapshot the bound command carries, else the live vars.
+    IMaterialVar** drawParams() { return renderParams_ ? renderParams_ : paramPointers_.data(); }
+    // Render thread only: selects the snapshot of the next draws (null for the live vars).
+    void setRenderParams(IMaterialVar** params) { renderParams_ = params; }
+    // Game thread only: the frame this material was last kept alive for, and the vars snapshot made for its last bind.
+    uint64_t lastQueuedFrame() const { return lastQueuedFrame_; }
+    void setLastQueuedFrame(uint64_t frame) { lastQueuedFrame_ = frame; }
+    VarBlock* publishedVars() const { return publishedVars_; }
+    uint32_t publishedChangeId() const { return publishedChangeId_; }
+    // Takes the caller's reference on `block` and gives back the one held for the block before.
+    void publishVars(VarBlock* block, uint32_t changeId);
+    void releasePublishedVars() { publishVars(nullptr, 0); }
     size_t varCount() const { return vars_.size(); }
     MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
 
@@ -146,8 +161,8 @@ public:
     bool IsPreloaded() const override { return preloaded_; }
     void ArtificialAddRef() override { ++artificialRefs_; }
     void ArtificialRelease() override { --artificialRefs_; }
-    void ReportVarChanged(IMaterialVar*) override { ++changeId_; }
-    uint32_t GetChangeID() const override { return changeId_; }
+    void ReportVarChanged(IMaterialVar*) override { changeId_.fetch_add(1, std::memory_order_relaxed); }
+    uint32_t GetChangeID() const override { return changeId_.load(std::memory_order_relaxed); }
     bool IsTranslucentInternal(float alphaModulation) const override { return flag(1u << 21) || alphaModulation < 1.0f; }
     bool IsRealTimeVersion() const override { return true; }
     void ClearContextData() override {}
@@ -178,12 +193,17 @@ private:
     std::string shaderOverride_;
     IShader* shader_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
+    IMaterialVar** renderParams_ = nullptr;   // render thread only
+    uint64_t lastQueuedFrame_ = ~0ull;
+    VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
+    uint32_t publishedChangeId_ = 0;
     int refCount_ = 0;
     int artificialRefs_ = 0;
     int enumerationId_ = 0;
     int minLightmapPage_ = 0;
     int maxLightmapPage_ = 0;
-    uint32_t changeId_ = 0;
+    // Counts var changes; a shader that sets a var while drawing reports it from the render thread, so it is atomic.
+    std::atomic<uint32_t> changeId_{0};
     float alpha_ = 1.0f;
     uint16_t handle_ = 0xFFFF;
     bool manual_;

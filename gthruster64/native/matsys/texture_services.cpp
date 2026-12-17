@@ -84,6 +84,20 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     return bind(source, frameIndex, view);
 }
 
+void StreamingTextureServices::actualSize(ITexture* texture, int& width, int& height) {
+    auto* gameTexture = reinterpret_cast<g64tex::gmod::ITexture*>(texture);
+    width = gameTexture->GetActualWidth();
+    height = gameTexture->GetActualHeight();
+}
+
+void StreamingTextureServices::retain(ITexture* texture) {
+    if (g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture))) front->texture().addRef();
+}
+
+void StreamingTextureServices::release(ITexture* texture) {
+    if (g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture))) system_.release(&front->texture());
+}
+
 ShaderApiTextureHandle StreamingTextureServices::apiDepthHandle(ITexture* texture) {
     g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
     if (!front || !front->texture().depthTexture()) return 0;

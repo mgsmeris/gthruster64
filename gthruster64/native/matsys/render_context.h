@@ -14,6 +14,7 @@
 #include "immediate_context.h"
 #include "lightmaps.h"
 #include "material_proxies.h"
+#include "render_target_stack.h"
 #include "shader_services.h"
 #include "shader_util.h"
 
@@ -31,6 +32,21 @@ struct RenderContextParts {
     TextureServices& textures;
 };
 
+// One draw of the dynamic mesh as the game thread recorded it: the vertices and indices the caller wrote, to be written
+// into the shader API's dynamic mesh and drawn (QueuedRenderContext::Draw).
+struct DynamicDraw {
+    VertexFormat_t format = 0;           // 0: the bound material's own format (GetDynamicMesh without Ex)
+    bool buffered = true;
+    MaterialPrimitiveType_t primitive = MATERIAL_TRIANGLES;
+    int vertexCount = 0, indexCount = 0;
+    int vertexBytes = 0;                 // bytes per vertex of the recorded data
+    const uint8_t* vertices = nullptr;
+    const uint16_t* indices = nullptr;   // relative to the first vertex of the data
+    IMesh* vertexOverride = nullptr;
+    IMesh* indexOverride = nullptr;
+    int firstIndex = -1, indexDrawCount = 0;
+};
+
 class RenderContext final : public IMatRenderContext, public RenderTargetSource {
 public:
     explicit RenderContext(const RenderContextParts& parts);
@@ -38,8 +54,17 @@ public:
     // Calls the context could not carry out (a feature that needs a later phase), by name, in the order first seen.
     const std::vector<std::string>& unsupportedCalls() const { return unsupportedNames_; }
     int renderDepth() const { return renderDepth_; }
+    // What the render thread runs for the queued context (queued_context.cpp): the same work as the calls with these
+    // names, minus what the game thread already did when it recorded them (proxies, variable snapshots).
+    // Binds `material` for drawing with the variable copies `params` (null: the material's own variables).
+    void bindRecorded(Material& material, IMaterialVar** params);
+    void drawDynamic(const DynamicDraw& draw);
+    // Draws a mesh made by createStaticMeshRecorded, or the part of it given.
+    IMesh* createStaticMeshRecorded(VertexFormat_t format, const char* textureGroup) { return immediate_.createStaticMesh(format, textureGroup); }
+    void destroyStaticMeshRecorded(IMesh* mesh) { immediate_.destroyStaticMesh(mesh); }
+    ImmediateContext& immediate() { return immediate_; }
     // RenderTargetSource: the colour target `id` (0 to 3) of the top of the render target stack.
-    ITexture* renderTarget(int id) const override;
+    ::ITexture* renderTarget(int id) const override;
 
     void BeginRender() override;
     void EndRender() override;
@@ -247,18 +272,8 @@ private:
     void applyViewport(int x, int y, int width, int height);
 
     static constexpr int kRenderingParameters = 20;
-    static constexpr int kMaxRenderTargets = 4;
-
-    // One level of the render target stack: what SetRenderTarget and PushRenderTargetAndViewport replace together.
-    struct RenderTargetState {
-        ITexture* colour[kMaxRenderTargets] = {};
-        ITexture* depth = nullptr;   // an explicit depth texture; null takes the colour target's own or the shared buffer
-        int viewport[4] = {};
-    };
-    // Sends the top of the stack to the shader API and applies its viewport.
+    // Sends the top of the render target stack to the shader API and applies its viewport.
     void commitRenderTargets();
-    void pushRenderTarget(ITexture* colour, ITexture* depth, int x, int y, int width, int height);
-    void textureSize(ITexture* texture, int& width, int& height) const;
 
     IShaderAPI& api_;
     IShaderDevice& device_;
@@ -269,7 +284,7 @@ private:
 
     int renderDepth_ = 0;
     ITexture* localCubemap_ = nullptr;
-    std::vector<RenderTargetState> targets_;   // never empty: the bottom level is the back buffer
+    RenderTargetStack targets_;
     static constexpr int kFrameBufferCopies = 4;
     ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     float depthRange_[2] = {0.0f, 1.0f};

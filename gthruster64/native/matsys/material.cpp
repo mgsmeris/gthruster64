@@ -8,6 +8,7 @@
 
 #include "diag.h"
 #include "material_dict.h"
+#include "var_block.h"
 
 namespace g64ms {
 
@@ -91,8 +92,15 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 }
 
 Material::~Material() {
+    releasePublishedVars();
     if (renderState_)
         if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
+}
+
+void Material::publishVars(VarBlock* block, uint32_t changeId) {
+    if (publishedVars_) publishedVars_->release();
+    publishedVars_ = block;
+    publishedChangeId_ = changeId;
 }
 
 Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
@@ -289,7 +297,7 @@ void Material::SetShader(const char* shaderName) {
         addVar(std::move(var));
     }
     rebuildParamPointers();
-    ++changeId_;
+    changeId_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Material::Refresh() {
@@ -315,6 +323,7 @@ void Material::Uncache(bool preserveVars) {
     renderState_.reset();
     proxies_.release();
     if (!preserveVars) {
+        releasePublishedVars();
         vars_.clear();
         paramPointers_.clear();
         precachedVars_ = false;
@@ -336,7 +345,8 @@ bool Material::IsTranslucent() {
 
 void Material::DrawMesh(VertexCompressionType_t compression) {
     MaterialShaderRuntime* runtime = dict_.shaderRuntime();
-    if (!runtime || !precachedVars_ || flag(MATERIAL_VAR_NO_DRAW)) return;
+    if (!runtime || !precachedVars_) return;
+    if (const IMaterialVar* const* params = drawParams(); params[0] && (params[0]->GetIntValueInternal() & MATERIAL_VAR_NO_DRAW)) return;
     if (!renderState_) Precache();
     if (renderState_) runtime->drawMesh(*this, compression);
 }

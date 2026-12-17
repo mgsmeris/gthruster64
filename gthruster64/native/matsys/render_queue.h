@@ -72,6 +72,9 @@ public:
     // Executes what is published, stops the render thread and releases everything. Safe to call twice.
     void shutdown();
 
+    // Counts the buffers published so far: an object the game thread keeps alive for a buffer is stamped with it, so one
+    // keepalive per buffer is enough however often the buffer uses the object.
+    uint64_t bufferSerial() const { return bufferSerial_; }
     uint64_t frameNumber() const { return stats_.framesRecorded; }     // the frame being recorded has this number
     uint64_t framesExecuted() const { return executedFrames_.load(std::memory_order_acquire); }
     RenderQueueStats stats() const;
@@ -105,6 +108,7 @@ private:
     std::deque<Job> jobs_;                  // published, not yet started
     std::vector<std::unique_ptr<FrameBuffer>> finished_;   // executed, waiting for the game thread to recycle
     std::vector<std::unique_ptr<FrameBuffer>> free_;
+    uint64_t bufferSerial_ = 0;             // game thread only
     uint64_t jobsPublished_ = 0;            // under mutex_
     uint64_t jobsFinished_ = 0;             // under mutex_
     bool stopping_ = false;                 // under mutex_

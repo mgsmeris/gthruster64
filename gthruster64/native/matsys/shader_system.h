@@ -56,7 +56,7 @@ private:
     struct ActiveGroup;
 
     // The shadow pass of one modulation group: fills its snapshots.
-    void buildGroup(Material& material, int modulation);
+    void buildGroup(Material& material, int modulation, IMaterialVar** params);
     void takeSnapshot();
     void drawSnapshot(bool makeActualDrawCall);
     ShaderApiTextureHandle textureHandle(ITexture* texture, int frame, int channel);

@@ -1,0 +1,945 @@
+#include "queued_context.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <type_traits>
+#include <utility>
+
+#include "materialsystem/imesh.h"
+#include "materialsystem/imorph.h"
+#include "mathlib/vmatrix.h"
+
+#include "diag.h"
+#include "material.h"
+#include "queued_mesh.h"
+#include "var_block.h"
+
+namespace g64ms {
+
+namespace {
+
+constexpr int kMaxDrawVertices = 32768;
+constexpr int kMaxDrawIndices = 32768;
+
+unsigned char colourByte(float channel) {
+    return static_cast<unsigned char>(std::clamp(channel, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+Material* materialOf(IMaterial* material) {
+    return static_cast<Material*>(static_cast<IMaterialInternal*>(material));
+}
+
+// ---- generic call recording: a call of RenderContext and the values of its arguments, in one payload
+
+template <class... Parameters>
+struct Packed;
+template <>
+struct Packed<> {};
+template <class Head, class... Tail>
+struct Packed<Head, Tail...> {
+    Head head;
+    Packed<Tail...> tail;
+};
+
+template <class Result, class... Parameters>
+struct Call {
+    Result (RenderContext::*function)(Parameters...);
+    Packed<std::decay_t<Parameters>...> arguments;
+};
+
+inline void store(Packed<>&) {}
+template <class Head, class... Tail, class Value, class... Values>
+void store(Packed<Head, Tail...>& packed, Value&& value, Values&&... values) {
+    packed.head = std::forward<Value>(value);
+    store(packed.tail, std::forward<Values>(values)...);
+}
+
+template <class Result, class... Parameters, class... Done>
+void invoke(RenderContext& context, Result (RenderContext::*function)(Parameters...), const Packed<>&, const Done&... done) {
+    (context.*function)(done...);
+}
+template <class Result, class... Parameters, class Head, class... Tail, class... Done>
+void invoke(RenderContext& context, Result (RenderContext::*function)(Parameters...), const Packed<Head, Tail...>& packed, const Done&... done) {
+    invoke(context, function, packed.tail, done..., packed.head);
+}
+
+template <class Result, class... Parameters>
+void runCall(void* executor, const void* payload) {
+    const auto* call = static_cast<const Call<Result, Parameters...>*>(payload);
+    invoke(*static_cast<RenderContext*>(executor), call->function, call->arguments);
+}
+
+RenderContext& contextOf(void* executor) { return *static_cast<RenderContext*>(executor); }
+
+// ---- the commands that need more than a call and its arguments
+
+struct TextureRef {
+    TextureServices* services;
+    ITexture* texture;
+};
+void releaseTexture(void* object) {
+    auto* ref = static_cast<TextureRef*>(object);
+    ref->services->release(ref->texture);
+}
+void releaseMaterial(void* object) { static_cast<Material*>(object)->DecrementReferenceCount(); }
+void releaseBlock(void* object) { static_cast<VarBlock*>(object)->release(); }
+void deleteMesh(void* object) { delete static_cast<QueuedMesh*>(object); }
+
+struct BindCommand {
+    Material* material;
+    VarBlock* block;
+};
+void runBind(void* executor, const void* payload) {
+    const auto* command = static_cast<const BindCommand*>(payload);
+    contextOf(executor).bindRecorded(*command->material, command->block->params());
+}
+
+struct DynamicCommand {
+    DynamicDraw draw;
+    QueuedMesh* vertexOverride;   // when the override is one of ours: its twin is the shader API's mesh
+    QueuedMesh* indexOverride;
+};
+void runDynamic(void* executor, const void* payload) {
+    const auto* command = static_cast<const DynamicCommand*>(payload);
+    DynamicDraw draw = command->draw;
+    if (command->vertexOverride) draw.vertexOverride = command->vertexOverride->backing();
+    if (command->indexOverride) draw.indexOverride = command->indexOverride->backing();
+    contextOf(executor).drawDynamic(draw);
+}
+
+struct CreateStaticCommand {
+    QueuedMesh* mesh;
+    VertexFormat_t format;
+    const char* group;
+};
+void runCreateStatic(void* executor, const void* payload) {
+    const auto* command = static_cast<const CreateStaticCommand*>(payload);
+    command->mesh->setBacking(contextOf(executor).createStaticMeshRecorded(command->format, command->group));
+}
+
+struct MeshCommand {
+    QueuedMesh* mesh;
+    int first;
+    int count;
+    int type;
+};
+void runDestroyStatic(void* executor, const void* payload) {
+    QueuedMesh* mesh = static_cast<const MeshCommand*>(payload)->mesh;
+    if (mesh->backing()) contextOf(executor).destroyStaticMeshRecorded(mesh->backing());
+    mesh->setBacking(nullptr);
+}
+void runDrawStatic(void* executor, const void* payload) {
+    const auto* command = static_cast<const MeshCommand*>(payload);
+    if (command->mesh->backing()) command->mesh->backing()->Draw(command->first, command->count);
+}
+void runPrimitive(void* executor, const void* payload) {
+    const auto* command = static_cast<const MeshCommand*>(payload);
+    if (command->mesh->backing()) command->mesh->backing()->SetPrimitiveType(static_cast<MaterialPrimitiveType_t>(command->type));
+}
+
+struct SideMeshCommand {
+    QueuedMesh* mesh;
+    QueuedMesh* sideFront;   // the side mesh when it is one of ours
+    IMesh* sideRaw;          // else the shader API's own
+    int offset;
+    bool flex;
+};
+void runSideMesh(void* executor, const void* payload) {
+    const auto* command = static_cast<const SideMeshCommand*>(payload);
+    IMesh* target = command->mesh->backing();
+    if (!target) return;
+    IMesh* side = command->sideFront ? command->sideFront->backing() : command->sideRaw;
+    if (command->flex) {
+        if (side) target->SetFlexMesh(side, command->offset);
+        else target->DisableFlexMesh();
+    } else {
+        target->SetColorMesh(side, command->offset);
+    }
+}
+
+struct UploadCommand {
+    QueuedMesh* mesh;
+    const uint8_t* vertices;
+    const uint16_t* indices;
+    int firstVertex, vertexCount, firstIndex, indexCount, stride;
+    bool modify;
+};
+void runUpload(void* executor, const void* payload) {
+    const auto* command = static_cast<const UploadCommand*>(payload);
+    IMesh* mesh = command->mesh->backing();
+    if (!mesh) return;
+    MeshDesc_t desc;
+    const bool whole = !command->modify && command->firstVertex == 0 && command->firstIndex == 0;
+    if (whole) mesh->LockMesh(command->vertexCount, command->indexCount, desc);
+    else mesh->ModifyBeginEx(false, command->firstVertex, command->vertexCount, command->firstIndex, command->indexCount, desc);
+    if (command->vertexCount > 0 && desc.m_pPosition)
+        std::memcpy(desc.m_pPosition, command->vertices, static_cast<size_t>(command->vertexCount) * command->stride);
+    if (command->indexCount > 0 && desc.m_pIndices)
+        std::memcpy(desc.m_pIndices, command->indices, static_cast<size_t>(command->indexCount) * sizeof(uint16_t));
+    if (whole) mesh->UnlockMesh(command->vertexCount, command->indexCount, desc);
+    else mesh->ModifyEnd(desc);
+}
+
+struct CopyCommand {
+    ITexture* texture;
+    int renderTargetId;
+    bool hasSource, hasDestination;
+    Rect_t source, destination;
+};
+void runCopyToTexture(void* executor, const void* payload) {
+    const auto* command = static_cast<const CopyCommand*>(payload);
+    Rect_t source = command->source, destination = command->destination;
+    contextOf(executor).CopyRenderTargetToTextureEx(command->texture, command->renderTargetId, command->hasSource ? &source : nullptr,
+                                                    command->hasDestination ? &destination : nullptr);
+}
+void runCopyToTarget(void* executor, const void* payload) {
+    const auto* command = static_cast<const CopyCommand*>(payload);
+    Rect_t source = command->source, destination = command->destination;
+    contextOf(executor).CopyTextureToRenderTargetEx(command->renderTargetId, command->texture, command->hasSource ? &source : nullptr,
+                                                    command->hasDestination ? &destination : nullptr);
+}
+
+struct StringCommand {
+    unsigned long colour;
+    const char* text;
+};
+void runBeginPix(void* executor, const void* payload) {
+    const auto* command = static_cast<const StringCommand*>(payload);
+    contextOf(executor).BeginPIXEvent(command->colour, command->text);
+}
+void runPixMarker(void* executor, const void* payload) {
+    const auto* command = static_cast<const StringCommand*>(payload);
+    contextOf(executor).SetPIXMarker(command->colour, command->text);
+}
+void runSyncToken(void* executor, const void* payload) { contextOf(executor).SyncToken(static_cast<const StringCommand*>(payload)->text); }
+
+struct AmbientCubeCommand {
+    float cube[6][4];
+};
+void runAmbientCube(void* executor, const void* payload) {
+    const auto* command = static_cast<const AmbientCubeCommand*>(payload);
+    Vector4D cube[6];
+    for (int face = 0; face < 6; ++face) cube[face].Init(command->cube[face][0], command->cube[face][1], command->cube[face][2], command->cube[face][3]);
+    contextOf(executor).SetAmbientLightCube(cube);
+}
+
+struct ClipPlaneCommand {
+    float plane[4];
+};
+void runClipPlane(void* executor, const void* payload) { contextOf(executor).PushCustomClipPlane(static_cast<const ClipPlaneCommand*>(payload)->plane); }
+
+struct FlexWeightsCommand {
+    int first, count;
+    const MorphWeight_t* weights;
+};
+void runFlexWeights(void* executor, const void* payload) {
+    const auto* command = static_cast<const FlexWeightsCommand*>(payload);
+    contextOf(executor).SetFlexWeights(command->first, command->count, command->weights);
+}
+
+template <class Work>
+void runService(void* executor, void* argument) {
+    (*static_cast<Work*>(argument))(contextOf(executor));
+}
+
+}   // namespace
+
+// ---- construction, recording helpers
+
+QueuedRenderContext::QueuedRenderContext(const QueuedContextParts& parts)
+    : queue_(parts.queue),
+      executor_(parts.executor),
+      textures_(parts.textures),
+      targets_(parts.textures, parts.backBufferWidth, parts.backBufferHeight),
+      backWidth_(parts.backBufferWidth),
+      backHeight_(parts.backBufferHeight),
+      dynamicMesh_(std::make_unique<QueuedMesh>(*this, 0, true)) {}
+
+QueuedRenderContext::~QueuedRenderContext() {
+    queue_.drain();
+    for (QueuedMesh* mesh : staticMeshes_) delete mesh;
+}
+
+void QueuedRenderContext::endFrame() { queue_.endFrame(); }
+
+void QueuedRenderContext::unsupported(const char* name) {
+    if (!unsupportedSeen_.insert(name).second) return;
+    unsupportedNames_.push_back(name);
+    Warn("QueuedRenderContext: %s is not available yet\n", name);
+}
+
+template <class Result, class... Parameters, class... Arguments>
+void QueuedRenderContext::record(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments) {
+    auto* call = queue_.recording().append<Call<Result, Parameters...>>(&runCall<Result, Parameters...>);
+    call->function = function;
+    store(call->arguments, std::forward<Arguments>(arguments)...);
+}
+
+template <class Work>
+void QueuedRenderContext::sync(Work&& work) {
+    using Stored = std::remove_reference_t<Work>;
+    queue_.runSync(&runService<Stored>, &work);
+}
+
+void QueuedRenderContext::keepTexture(ITexture* texture) {
+    if (!texture) return;
+    const uint64_t serial = queue_.bufferSerial();
+    if (serial == lastKeptSerial_ && texture == lastKeptTexture_) return;
+    textures_.retain(texture);
+    auto* reference = static_cast<TextureRef*>(queue_.recording().allocateData(sizeof(TextureRef)));
+    *reference = {&textures_, texture};
+    queue_.recording().retain(reference, &releaseTexture);
+    lastKeptSerial_ = serial;
+    lastKeptTexture_ = texture;
+}
+
+const char* QueuedRenderContext::copyString(const char* text) {
+    if (!text) text = "";
+    const size_t bytes = std::strlen(text) + 1;
+    char* copy = static_cast<char*>(queue_.recording().allocateData(bytes));
+    std::memcpy(copy, text, bytes);
+    return copy;
+}
+
+// ---- frame and flush
+
+void QueuedRenderContext::BeginRender() { ++renderDepth_; }
+void QueuedRenderContext::EndRender() { --renderDepth_; }
+void QueuedRenderContext::SyncToken(const char* token) {
+    queue_.recording().append<StringCommand>(&runSyncToken)->text = copyString(token);
+}
+void QueuedRenderContext::BeginPIXEvent(unsigned long color, const char* name) {
+    auto* command = queue_.recording().append<StringCommand>(&runBeginPix);
+    command->colour = color;
+    command->text = copyString(name);
+}
+void QueuedRenderContext::EndPIXEvent() { record(&RenderContext::EndPIXEvent); }
+void QueuedRenderContext::SetPIXMarker(unsigned long color, const char* name) {
+    auto* command = queue_.recording().append<StringCommand>(&runPixMarker);
+    command->colour = color;
+    command->text = copyString(name);
+}
+
+// ---- binding
+
+void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
+    if (!material.IsPrecached()) sync([&material](RenderContext&) { material.Precache(); });
+    // Proxies run here, on the game thread, before the variables are copied for this draw.
+    if (material.HasProxy()) material.CallBindProxy(proxyData);
+
+    const uint32_t changeId = material.GetChangeID();
+    VarBlock* block = material.publishedVars();
+    if (!block || material.publishedChangeId() != changeId) {
+        block = VarBlock::capture(material, textures_);
+        material.publishVars(block, changeId);
+    }
+
+    FrameBuffer& buffer = queue_.recording();
+    const uint64_t serial = queue_.bufferSerial();
+    if (material.lastQueuedFrame() != serial) {
+        material.IncrementReferenceCount();
+        buffer.retain(&material, &releaseMaterial);
+        material.setLastQueuedFrame(serial);
+    }
+    if (block->lastBuffer != serial) {
+        block->addRef();
+        buffer.retain(block, &releaseBlock);
+        block->lastBuffer = serial;
+    }
+    auto* command = buffer.append<BindCommand>(&runBind);
+    command->material = &material;
+    command->block = block;
+    currentMaterial_ = &material;
+}
+
+void QueuedRenderContext::Bind(IMaterial* material, void* proxyData) {
+    if (material) bindMaterial(*materialOf(material), proxyData);
+}
+
+void QueuedRenderContext::BindLocalCubemap(ITexture* texture) {
+    localCubemap_ = texture;
+    keepTexture(texture);
+    record(&RenderContext::BindLocalCubemap, texture);
+}
+ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_; }
+void QueuedRenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
+IMaterial* QueuedRenderContext::GetCurrentMaterial() { return currentMaterial_; }
+int QueuedRenderContext::GetCurrentNumBones() const { return numBones_; }
+void* QueuedRenderContext::GetCurrentProxy() { return nullptr; }
+void QueuedRenderContext::SetNumBoneWeights(int numBones) {
+    numBones_ = numBones;
+    record(&RenderContext::SetNumBoneWeights, numBones);
+}
+void QueuedRenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { record(&RenderContext::LoadBoneMatrix, boneIndex, matrix); }
+int QueuedRenderContext::CompareMaterialCombos(IMaterial*, IMaterial*, int, int) { return 0; }
+
+// ---- render targets and viewport
+
+void QueuedRenderContext::SetRenderTarget(ITexture* texture) { SetRenderTargetEx(0, texture); }
+void QueuedRenderContext::SetRenderTargetEx(int renderTargetId, ITexture* texture) {
+    targets_.setTarget(renderTargetId, texture);
+    keepTexture(texture);
+    record(&RenderContext::SetRenderTargetEx, renderTargetId, texture);
+}
+ITexture* QueuedRenderContext::GetRenderTarget() { return targets_.top().colour[0]; }
+void QueuedRenderContext::GetRenderTargetDimensions(int& width, int& height) const { targets_.sizeOf(targets_.top().colour[0], width, height); }
+void QueuedRenderContext::GetWindowSize(int& width, int& height) const {
+    width = backWidth_;
+    height = backHeight_;
+}
+void QueuedRenderContext::Viewport(int x, int y, int width, int height) {
+    targets_.setViewport(x, y, width, height);
+    record(&RenderContext::Viewport, x, y, width, height);
+}
+void QueuedRenderContext::GetViewport(int& x, int& y, int& width, int& height) const {
+    const int* viewport = targets_.top().viewport;
+    x = viewport[0];
+    y = viewport[1];
+    width = viewport[2];
+    height = viewport[3];
+}
+void QueuedRenderContext::PushRenderTargetAndViewport() {
+    targets_.push();
+    record(static_cast<void (RenderContext::*)()>(&RenderContext::PushRenderTargetAndViewport));
+}
+void QueuedRenderContext::PushRenderTargetAndViewport(ITexture* texture) {
+    targets_.push(texture);
+    keepTexture(texture);
+    record(static_cast<void (RenderContext::*)(ITexture*)>(&RenderContext::PushRenderTargetAndViewport), texture);
+}
+void QueuedRenderContext::PushRenderTargetAndViewport(ITexture* texture, int viewX, int viewY, int viewWidth, int viewHeight) {
+    targets_.push(texture, nullptr, viewX, viewY, viewWidth, viewHeight);
+    keepTexture(texture);
+    record(static_cast<void (RenderContext::*)(ITexture*, int, int, int, int)>(&RenderContext::PushRenderTargetAndViewport), texture, viewX, viewY,
+           viewWidth, viewHeight);
+}
+void QueuedRenderContext::PushRenderTargetAndViewport(ITexture* texture, ITexture* depthTexture, int viewX, int viewY, int viewWidth, int viewHeight) {
+    targets_.push(texture, depthTexture, viewX, viewY, viewWidth, viewHeight);
+    keepTexture(texture);
+    keepTexture(depthTexture);
+    record(static_cast<void (RenderContext::*)(ITexture*, ITexture*, int, int, int, int)>(&RenderContext::PushRenderTargetAndViewport), texture,
+           depthTexture, viewX, viewY, viewWidth, viewHeight);
+}
+void QueuedRenderContext::PopRenderTargetAndViewport() {
+    if (targets_.pop()) record(&RenderContext::PopRenderTargetAndViewport);
+}
+void QueuedRenderContext::CopyRenderTargetToTexture(ITexture* texture) {
+    keepTexture(texture);
+    record(&RenderContext::CopyRenderTargetToTexture, texture);
+}
+
+void QueuedRenderContext::CopyRenderTargetToTextureEx(ITexture* texture, int renderTargetId, Rect_t* sourceRect, Rect_t* destinationRect) {
+    keepTexture(texture);
+    auto* command = queue_.recording().append<CopyCommand>(&runCopyToTexture);
+    *command = {texture, renderTargetId, sourceRect != nullptr, destinationRect != nullptr, sourceRect ? *sourceRect : Rect_t(), destinationRect ? *destinationRect : Rect_t()};
+}
+void QueuedRenderContext::CopyTextureToRenderTargetEx(int renderTargetId, ITexture* texture, Rect_t* sourceRect, Rect_t* destinationRect) {
+    keepTexture(texture);
+    auto* command = queue_.recording().append<CopyCommand>(&runCopyToTarget);
+    *command = {texture, renderTargetId, sourceRect != nullptr, destinationRect != nullptr, sourceRect ? *sourceRect : Rect_t(), destinationRect ? *destinationRect : Rect_t()};
+}
+void QueuedRenderContext::SetFrameBufferCopyTexture(ITexture* texture, int textureIndex) {
+    if (textureIndex >= 0 && textureIndex < kFrameBufferCopies) frameBufferCopies_[textureIndex] = texture;
+    keepTexture(texture);
+    record(&RenderContext::SetFrameBufferCopyTexture, texture, textureIndex);
+}
+ITexture* QueuedRenderContext::GetFrameBufferCopyTexture(int textureIndex) {
+    return textureIndex >= 0 && textureIndex < kFrameBufferCopies ? frameBufferCopies_[textureIndex] : nullptr;
+}
+void QueuedRenderContext::ReadPixels(int x, int y, int width, int height, unsigned char* data, ImageFormat dstFormat) {
+    sync([=](RenderContext& context) { context.ReadPixels(x, y, width, height, data, dstFormat); });
+}
+void QueuedRenderContext::ReadPixelsAndStretch(Rect_t* srcRect, Rect_t* dstRect, unsigned char* buffer, ImageFormat dstFormat, int dstStride) {
+    sync([=](RenderContext& context) { context.ReadPixelsAndStretch(srcRect, dstRect, buffer, dstFormat, dstStride); });
+}
+
+// ---- clears, clipping, fog and the state the game reads back
+
+
+void QueuedRenderContext::Flush(bool flushHardware) { record(&RenderContext::Flush, flushHardware); }
+void QueuedRenderContext::BindLightmapPage(int lightmapPageID) { record(&RenderContext::BindLightmapPage, lightmapPageID); }
+void QueuedRenderContext::DepthRange(float zNear, float zFar) { record(&RenderContext::DepthRange, zNear, zFar); }
+void QueuedRenderContext::ClearBuffers(bool bClearColor, bool bClearDepth, bool bClearStencil) { record(&RenderContext::ClearBuffers, bClearColor, bClearDepth, bClearStencil); }
+void QueuedRenderContext::SetAmbientLight(float r, float g, float b) { record(&RenderContext::SetAmbientLight, r, g, b); }
+void QueuedRenderContext::SetLight(int lightNum, const LightDesc_t& desc) { record(&RenderContext::SetLight, lightNum, desc); }
+void QueuedRenderContext::CullMode(MaterialCullMode_t cullMode) { record(&RenderContext::CullMode, cullMode); }
+void QueuedRenderContext::SetHeightClipZ(float z) { record(&RenderContext::SetHeightClipZ, z); }
+void QueuedRenderContext::ClearSelectionNames() { record(&RenderContext::ClearSelectionNames); }
+void QueuedRenderContext::LoadSelectionName(int name) { record(&RenderContext::LoadSelectionName, name); }
+void QueuedRenderContext::PushSelectionName(int name) { record(&RenderContext::PushSelectionName, name); }
+void QueuedRenderContext::PopSelectionName() { record(&RenderContext::PopSelectionName); }
+void QueuedRenderContext::ClearColor3ub(unsigned char r, unsigned char g, unsigned char b) { record(&RenderContext::ClearColor3ub, r, g, b); }
+void QueuedRenderContext::ClearColor4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a) { record(&RenderContext::ClearColor4ub, r, g, b, a); }
+void QueuedRenderContext::OverrideDepthEnable(bool bEnable, bool bDepthEnable) { record(&RenderContext::OverrideDepthEnable, bEnable, bDepthEnable); }
+void QueuedRenderContext::DestroyOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { record(&RenderContext::DestroyOcclusionQueryObject, query); }
+void QueuedRenderContext::BeginOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { record(&RenderContext::BeginOcclusionQueryDrawing, query); }
+void QueuedRenderContext::EndOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { record(&RenderContext::EndOcclusionQueryDrawing, query); }
+void QueuedRenderContext::EnableUserClipTransformOverride(bool bEnable) { record(&RenderContext::EnableUserClipTransformOverride, bEnable); }
+void QueuedRenderContext::UserClipTransform(const ::VMatrix &worldToView) { record(&RenderContext::UserClipTransform, worldToView); }
+void QueuedRenderContext::SetFloatRenderingParameter(int parm_number, float value) { record(&RenderContext::SetFloatRenderingParameter, parm_number, value); }
+void QueuedRenderContext::SetIntRenderingParameter(int parm_number, int value) { record(&RenderContext::SetIntRenderingParameter, parm_number, value); }
+void QueuedRenderContext::SetVectorRenderingParameter(int parm_number, Vector const &value) { record(&RenderContext::SetVectorRenderingParameter, parm_number, value); }
+void QueuedRenderContext::SetStencilEnable(bool onoff) { record(&RenderContext::SetStencilEnable, onoff); }
+void QueuedRenderContext::SetStencilFailOperation(StencilOperation_t op) { record(&RenderContext::SetStencilFailOperation, op); }
+void QueuedRenderContext::SetStencilZFailOperation(StencilOperation_t op) { record(&RenderContext::SetStencilZFailOperation, op); }
+void QueuedRenderContext::SetStencilPassOperation(StencilOperation_t op) { record(&RenderContext::SetStencilPassOperation, op); }
+void QueuedRenderContext::SetStencilCompareFunction(StencilComparisonFunction_t cmpfn) { record(&RenderContext::SetStencilCompareFunction, cmpfn); }
+void QueuedRenderContext::SetStencilReferenceValue(int ref) { record(&RenderContext::SetStencilReferenceValue, ref); }
+void QueuedRenderContext::SetStencilTestMask(uint32 msk) { record(&RenderContext::SetStencilTestMask, msk); }
+void QueuedRenderContext::SetStencilWriteMask(uint32 msk) { record(&RenderContext::SetStencilWriteMask, msk); }
+void QueuedRenderContext::ClearStencilBufferRectangle(int xmin, int ymin, int xmax, int ymax,int value) { record(&RenderContext::ClearStencilBufferRectangle, xmin, ymin, xmax, ymax, value); }
+void QueuedRenderContext::PopCustomClipPlane() { record(&RenderContext::PopCustomClipPlane); }
+void QueuedRenderContext::DisableAllLocalLights() { record(&RenderContext::DisableAllLocalLights); }
+void QueuedRenderContext::ClearBuffersObeyStencil(bool bClearColor, bool bClearDepth) { record(&RenderContext::ClearBuffersObeyStencil, bClearColor, bClearDepth); }
+void QueuedRenderContext::SetShadowDepthBiasFactors(float fSlopeScaleDepthBias, float fDepthBias) { record(&RenderContext::SetShadowDepthBiasFactors, fSlopeScaleDepthBias, fDepthBias); }
+void QueuedRenderContext::PerformFullScreenStencilOperation() { record(&RenderContext::PerformFullScreenStencilOperation); }
+void QueuedRenderContext::SetLightingOrigin(Vector vLightingOrigin) { record(&RenderContext::SetLightingOrigin, vLightingOrigin); }
+void QueuedRenderContext::SetScissorRect(const int nLeft, const int nTop, const int nRight, const int nBottom, const bool bEnableScissor) { record(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor); }
+void QueuedRenderContext::OverrideAlphaWriteEnable(bool bEnable, bool bAlphaWriteEnable) { record(&RenderContext::OverrideAlphaWriteEnable, bEnable, bAlphaWriteEnable); }
+void QueuedRenderContext::OverrideColorWriteEnable(bool bOverrideEnable, bool bColorWriteEnable) { record(&RenderContext::OverrideColorWriteEnable, bOverrideEnable, bColorWriteEnable); }
+void QueuedRenderContext::ClearBuffersObeyStencilEx(bool bClearColor, bool bClearAlpha, bool bClearDepth) { record(&RenderContext::ClearBuffersObeyStencilEx, bClearColor, bClearAlpha, bClearDepth); }
+void QueuedRenderContext::OverrideTextureFilter(bool minFilter, int filter) { record(&RenderContext::OverrideTextureFilter, minFilter, filter); }
+void QueuedRenderContext::OverrideBlend(bool enable, bool separate, int source, int destination, int operation) { record(&RenderContext::OverrideBlend, enable, separate, source, destination, operation); }
+void QueuedRenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, int destination, int operation) { record(&RenderContext::OverrideBlendAlpha, enable, separate, source, destination, operation); }
+
+bool QueuedRenderContext::EnableClipping(bool enable) {
+    record(&RenderContext::EnableClipping, enable);
+    return true;
+}
+void QueuedRenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
+    heightClipMode_ = mode;
+    record(&RenderContext::SetHeightClipMode, mode);
+}
+MaterialHeightClipMode_t QueuedRenderContext::GetHeightClipMode() { return static_cast<MaterialHeightClipMode_t>(heightClipMode_); }
+void QueuedRenderContext::PushCustomClipPlane(const float* plane) {
+    auto* command = queue_.recording().append<ClipPlaneCommand>(&runClipPlane);
+    std::memcpy(command->plane, plane, sizeof(command->plane));
+}
+
+void QueuedRenderContext::FogMode(MaterialFogMode_t mode) {
+    fogMode_ = mode;
+    record(&RenderContext::FogMode, mode);
+}
+MaterialFogMode_t QueuedRenderContext::GetFogMode() { return fogMode_; }
+void QueuedRenderContext::FogStart(float start) {
+    fogStart_ = start;
+    record(&RenderContext::FogStart, start);
+}
+void QueuedRenderContext::FogEnd(float end) {
+    fogEnd_ = end;
+    record(&RenderContext::FogEnd, end);
+}
+void QueuedRenderContext::SetFogZ(float fogZ) {
+    fogZ_ = fogZ;
+    record(&RenderContext::SetFogZ, fogZ);
+}
+void QueuedRenderContext::FogColor3ub(unsigned char r, unsigned char g, unsigned char b) {
+    fogColour_[0] = r;
+    fogColour_[1] = g;
+    fogColour_[2] = b;
+    record(&RenderContext::FogColor3ub, r, g, b);
+}
+void QueuedRenderContext::FogColor3f(float r, float g, float b) { FogColor3ub(colourByte(r), colourByte(g), colourByte(b)); }
+void QueuedRenderContext::FogColor3fv(const float* rgb) { FogColor3f(rgb[0], rgb[1], rgb[2]); }
+void QueuedRenderContext::FogColor3ubv(const unsigned char* rgb) { FogColor3ub(rgb[0], rgb[1], rgb[2]); }
+void QueuedRenderContext::GetFogColor(unsigned char* rgb) { std::memcpy(rgb, fogColour_, sizeof(fogColour_)); }
+void QueuedRenderContext::GetFogDistances(float* start, float* end, float* fogZ) {
+    if (start) *start = fogStart_;
+    if (end) *end = fogEnd_;
+    if (fogZ) *fogZ = fogZ_;
+}
+void QueuedRenderContext::FogMaxDensity(float maxDensity) {
+    fogMaxDensity_ = maxDensity;
+    record(&RenderContext::FogMaxDensity, maxDensity);
+}
+float QueuedRenderContext::GetFogMaxDensity() { return fogMaxDensity_; }
+
+// ---- matrices: the game thread keeps the stacks too, so that GetMatrix and the camera position answer at once
+
+void QueuedRenderContext::MatrixMode(MaterialMatrixMode_t mode) {
+    transforms_.SetMode(static_cast<int>(mode));
+    record(&RenderContext::MatrixMode, mode);
+}
+void QueuedRenderContext::PushMatrix() {
+    transforms_.Push();
+    record(&RenderContext::PushMatrix);
+}
+void QueuedRenderContext::PopMatrix() {
+    transforms_.Pop();
+    record(&RenderContext::PopMatrix);
+}
+void QueuedRenderContext::LoadIdentity() {
+    transforms_.LoadIdentity();
+    record(&RenderContext::LoadIdentity);
+}
+void QueuedRenderContext::LoadMatrix(const ::VMatrix& matrix) {
+    transforms_.Load(matrix.Base());
+    record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::LoadMatrix), matrix);
+}
+void QueuedRenderContext::LoadMatrix(const matrix3x4_t& matrix) {
+    transforms_.Load(::VMatrix(matrix).Base());
+    record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::LoadMatrix), matrix);
+}
+void QueuedRenderContext::MultMatrix(const ::VMatrix& matrix) {
+    sa12::M4 a;
+    std::memcpy(a.F(), matrix.Base(), 64);
+    transforms_.Mult(a);
+    record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrix), matrix);
+}
+void QueuedRenderContext::MultMatrix(const matrix3x4_t& matrix) {
+    sa12::M4 a;
+    std::memcpy(a.F(), ::VMatrix(matrix).Base(), 64);
+    transforms_.Mult(a);
+    record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrix), matrix);
+}
+void QueuedRenderContext::MultMatrixLocal(const ::VMatrix& matrix) {
+    sa12::M4 a;
+    std::memcpy(a.F(), matrix.Base(), 64);
+    transforms_.MultLocal(a);
+    record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrixLocal), matrix);
+}
+void QueuedRenderContext::MultMatrixLocal(const matrix3x4_t& matrix) {
+    sa12::M4 a;
+    std::memcpy(a.F(), ::VMatrix(matrix).Base(), 64);
+    transforms_.MultLocal(a);
+    record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrixLocal), matrix);
+}
+void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) {
+    const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
+    std::memcpy(matrix->Base(), transforms_.Top(index).F(), 64);
+}
+void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, matrix3x4_t* matrix) {
+    const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
+    std::copy_n(transforms_.Top(index).F(), 12, matrix->Base());
+}
+void QueuedRenderContext::Ortho(double left, double top, double right, double bottom, double zNear, double zFar) {
+    transforms_.Ortho(left, top, right, bottom, zNear, zFar);
+    record(&RenderContext::Ortho, left, top, right, bottom, zNear, zFar);
+}
+void QueuedRenderContext::PerspectiveX(double fovx, double aspect, double zNear, double zFar) {
+    transforms_.PerspectiveX(fovx, aspect, zNear, zFar);
+    record(&RenderContext::PerspectiveX, fovx, aspect, zNear, zFar);
+}
+void QueuedRenderContext::PerspectiveOffCenterX(double fovx, double aspect, double zNear, double zFar, double bottom, double top, double left, double right) {
+    transforms_.PerspectiveOffCenterX(fovx, aspect, zNear, zFar, bottom, top, left, right);
+    record(&RenderContext::PerspectiveOffCenterX, fovx, aspect, zNear, zFar, bottom, top, left, right);
+}
+void QueuedRenderContext::PickMatrix(int x, int y, int width, int height) { record(&RenderContext::PickMatrix, x, y, width, height); }
+void QueuedRenderContext::Rotate(float angle, float x, float y, float z) {
+    transforms_.Rotate(angle, x, y, z);
+    record(&RenderContext::Rotate, angle, x, y, z);
+}
+void QueuedRenderContext::Translate(float x, float y, float z) {
+    transforms_.Translate(x, y, z);
+    record(&RenderContext::Translate, x, y, z);
+}
+void QueuedRenderContext::Scale(float x, float y, float z) {
+    transforms_.Scale(x, y, z);
+    record(&RenderContext::Scale, x, y, z);
+}
+void QueuedRenderContext::GetWorldSpaceCameraPosition(Vector* position) { std::memcpy(&position->x, transforms_.camera, 12); }
+void QueuedRenderContext::GetWorldSpaceCameraVectors(Vector*, Vector*, Vector*) { unsupported("GetWorldSpaceCameraVectors"); }
+float QueuedRenderContext::ComputePixelWidthOfSphere(const Vector&, float) {
+    unsupported("ComputePixelWidthOfSphere");
+    return 0.0f;
+}
+float QueuedRenderContext::ComputePixelDiameterOfSphere(const Vector&, float) {
+    unsupported("ComputePixelDiameterOfSphere");
+    return 0.0f;
+}
+
+// ---- lights, flashlight, tone mapping
+
+void QueuedRenderContext::SetAmbientLightCube(Vector4D cube[6]) {
+    auto* command = queue_.recording().append<AmbientCubeCommand>(&runAmbientCube);
+    for (int face = 0; face < 6; ++face) std::copy_n(cube[face].Base(), 4, command->cube[face]);
+}
+void QueuedRenderContext::SetFlashlightMode(bool enable) {
+    flashlightMode_ = enable;
+    record(&RenderContext::SetFlashlightMode, enable);
+}
+bool QueuedRenderContext::GetFlashlightMode() const { return flashlightMode_; }
+void QueuedRenderContext::SetFlashlightState(const FlashlightState_t& state, const ::VMatrix& worldToTexture) {
+    keepTexture(reinterpret_cast<ITexture*>(state.m_pSpotlightTexture));
+    record(&RenderContext::SetFlashlightState, state, worldToTexture);
+}
+void QueuedRenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const ::VMatrix& worldToTexture, ITexture* depthTexture) {
+    keepTexture(reinterpret_cast<ITexture*>(state.m_pSpotlightTexture));
+    keepTexture(depthTexture);
+    record(&RenderContext::SetFlashlightStateEx, state, worldToTexture, depthTexture);
+}
+void QueuedRenderContext::SetToneMappingScaleLinear(const Vector& scale) {
+    toneMappingScale_ = scale;
+    record(&RenderContext::SetToneMappingScaleLinear, scale);
+}
+Vector QueuedRenderContext::GetToneMappingScaleLinear() { return toneMappingScale_; }
+void QueuedRenderContext::ResetToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
+void QueuedRenderContext::SetGoalToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
+void QueuedRenderContext::TurnOnToneMapping() {}
+
+// ---- meshes, buffers and drawing
+
+IMesh* QueuedRenderContext::CreateStaticMesh(VertexFormat_t format, const char* textureBudgetGroup, IMaterial*) {
+    auto* mesh = new QueuedMesh(*this, format, false);
+    staticMeshes_.insert(mesh);
+    auto* command = queue_.recording().append<CreateStaticCommand>(&runCreateStatic);
+    command->mesh = mesh;
+    command->format = format;
+    command->group = copyString(textureBudgetGroup);
+    return mesh;
+}
+
+void QueuedRenderContext::DestroyStaticMesh(IMesh* mesh) {
+    auto* ours = reinterpret_cast<QueuedMesh*>(mesh);
+    if (staticMeshes_.erase(ours) == 0) {
+        sync([mesh](RenderContext& context) { context.destroyStaticMeshRecorded(mesh); });
+        return;
+    }
+    queue_.recording().append<MeshCommand>(&runDestroyStatic)->mesh = ours;
+    queue_.recording().retain(ours, &deleteMesh);
+}
+
+IMesh* QueuedRenderContext::GetDynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
+    return GetDynamicMeshEx(0, buffered, vertexOverride, indexOverride, autoBind);
+}
+
+IMesh* QueuedRenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
+    if (autoBind) Bind(autoBind, nullptr);
+    if (!currentMaterial_) return nullptr;
+    const VertexFormat_t layout = format ? format : currentMaterial_->GetVertexFormat();
+    dynamicMesh_->beginDynamic(format, layout, vertexOverride, indexOverride);
+    dynamicBuffered_ = buffered;
+    return dynamicMesh_.get();
+}
+
+void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCount) {
+    if (mesh.IsDynamic()) {
+        drawDynamic(mesh, firstIndex, indexCount);
+        return;
+    }
+    auto* command = queue_.recording().append<MeshCommand>(&runDrawStatic);
+    command->mesh = &mesh;
+    command->first = firstIndex;
+    command->count = indexCount;
+}
+
+void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount) {
+    mesh.drawn();
+    if (!currentMaterial_) return;
+    FrameBuffer& buffer = queue_.recording();
+    auto* command = buffer.append<DynamicCommand>(&runDynamic);
+    DynamicDraw& draw = command->draw;
+    draw = DynamicDraw();
+    draw.format = mesh.requestedFormat();
+    draw.buffered = dynamicBuffered_;
+    draw.primitive = mesh.primitive();
+    draw.vertexBytes = mesh.vertexBytes();
+    draw.firstIndex = firstIndex;
+    draw.indexDrawCount = indexCount;
+    command->vertexOverride = nullptr;
+    command->indexOverride = nullptr;
+
+    if (IMesh* override = mesh.vertexOverride()) {
+        auto* ours = reinterpret_cast<QueuedMesh*>(override);
+        if (staticMeshes_.count(ours)) command->vertexOverride = ours;
+        else draw.vertexOverride = override;
+    } else if (mesh.pendingVertices() > 0) {
+        const size_t bytes = static_cast<size_t>(mesh.pendingVertices()) * mesh.vertexBytes();
+        auto* vertices = static_cast<uint8_t*>(buffer.allocateData(bytes));
+        std::memcpy(vertices, mesh.vertexData(), bytes);
+        draw.vertices = vertices;
+        draw.vertexCount = mesh.pendingVertices();
+    }
+    if (IMesh* override = mesh.indexOverride()) {
+        auto* ours = reinterpret_cast<QueuedMesh*>(override);
+        if (staticMeshes_.count(ours)) command->indexOverride = ours;
+        else draw.indexOverride = override;
+    } else if (mesh.pendingIndices() > 0) {
+        const size_t bytes = static_cast<size_t>(mesh.pendingIndices()) * sizeof(uint16_t);
+        auto* indices = static_cast<uint16_t*>(buffer.allocateData(bytes));
+        std::memcpy(indices, mesh.indexData(), bytes);
+        draw.indices = indices;
+        draw.indexCount = mesh.pendingIndices();
+    }
+}
+
+void QueuedRenderContext::recordPrimitive(QueuedMesh& mesh, MaterialPrimitiveType_t type) {
+    auto* command = queue_.recording().append<MeshCommand>(&runPrimitive);
+    command->mesh = &mesh;
+    command->type = type;
+}
+
+void QueuedRenderContext::recordColorMesh(QueuedMesh& mesh, IMesh* colorMesh, int vertexOffset) {
+    auto* command = queue_.recording().append<SideMeshCommand>(&runSideMesh);
+    auto* ours = reinterpret_cast<QueuedMesh*>(colorMesh);
+    *command = {&mesh, staticMeshes_.count(ours) ? ours : nullptr, staticMeshes_.count(ours) ? nullptr : colorMesh, vertexOffset, false};
+}
+
+void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int vertexOffset) {
+    auto* command = queue_.recording().append<SideMeshCommand>(&runSideMesh);
+    auto* ours = reinterpret_cast<QueuedMesh*>(flexMesh);
+    *command = {&mesh, staticMeshes_.count(ours) ? ours : nullptr, staticMeshes_.count(ours) ? nullptr : flexMesh, vertexOffset, true};
+}
+
+void QueuedRenderContext::recordUpload(QueuedMesh& mesh, int firstVertex, int vertexCount, int firstIndex, int indexCount, bool modify) {
+    FrameBuffer& buffer = queue_.recording();
+    auto* command = buffer.append<UploadCommand>(&runUpload);
+    const size_t vertexBytes = static_cast<size_t>(vertexCount) * mesh.vertexBytes();
+    const size_t indexBytes = static_cast<size_t>(indexCount) * sizeof(uint16_t);
+    uint8_t* vertices = vertexBytes ? static_cast<uint8_t*>(buffer.allocateData(vertexBytes)) : nullptr;
+    uint16_t* indices = indexBytes ? static_cast<uint16_t*>(buffer.allocateData(indexBytes)) : nullptr;
+    if (vertices) std::memcpy(vertices, mesh.vertexData() + static_cast<size_t>(firstVertex) * mesh.vertexBytes(), vertexBytes);
+    if (indices) std::memcpy(indices, mesh.indexData() + firstIndex, indexBytes);
+    *command = {&mesh, vertices, indices, firstVertex, vertexCount, firstIndex, indexCount, mesh.vertexBytes(), modify};
+}
+
+IMesh* QueuedRenderContext::GetFlexMesh() {
+    unsupported("GetFlexMesh");
+    return nullptr;
+}
+IVertexBuffer* QueuedRenderContext::CreateStaticVertexBuffer(VertexFormat_t format, int vertexCount, const char* budgetGroup) {
+    IVertexBuffer* buffer = nullptr;
+    sync([&](RenderContext& context) { buffer = context.CreateStaticVertexBuffer(format, vertexCount, budgetGroup); });
+    return buffer;
+}
+IIndexBuffer* QueuedRenderContext::CreateStaticIndexBuffer(MaterialIndexFormat_t format, int indexCount, const char* budgetGroup) {
+    IIndexBuffer* buffer = nullptr;
+    sync([&](RenderContext& context) { buffer = context.CreateStaticIndexBuffer(format, indexCount, budgetGroup); });
+    return buffer;
+}
+void QueuedRenderContext::DestroyVertexBuffer(IVertexBuffer* buffer) {
+    sync([buffer](RenderContext& context) { context.DestroyVertexBuffer(buffer); });
+}
+void QueuedRenderContext::DestroyIndexBuffer(IIndexBuffer* buffer) {
+    sync([buffer](RenderContext& context) { context.DestroyIndexBuffer(buffer); });
+}
+IVertexBuffer* QueuedRenderContext::GetDynamicVertexBuffer(int streamId, VertexFormat_t format, bool buffered) {
+    IVertexBuffer* buffer = nullptr;
+    sync([&](RenderContext& context) { buffer = context.GetDynamicVertexBuffer(streamId, format, buffered); });
+    return buffer;
+}
+IIndexBuffer* QueuedRenderContext::GetDynamicIndexBuffer(MaterialIndexFormat_t format, bool buffered) {
+    IIndexBuffer* buffer = nullptr;
+    sync([&](RenderContext& context) { buffer = context.GetDynamicIndexBuffer(format, buffered); });
+    return buffer;
+}
+void QueuedRenderContext::BindVertexBuffer(int streamId, IVertexBuffer* buffer, int offsetInBytes, int firstVertex, int vertexCount, VertexFormat_t format, int repetitions) {
+    record(&RenderContext::BindVertexBuffer, streamId, buffer, offsetInBytes, firstVertex, vertexCount, format, repetitions);
+}
+void QueuedRenderContext::BindIndexBuffer(IIndexBuffer* buffer, int offsetInBytes) { record(&RenderContext::BindIndexBuffer, buffer, offsetInBytes); }
+void QueuedRenderContext::Draw(MaterialPrimitiveType_t primitiveType, int firstIndex, int numIndices) {
+    record(&RenderContext::Draw, primitiveType, firstIndex, numIndices);
+}
+void QueuedRenderContext::GetMaxToRender(IMesh* mesh, bool, int* maxVertices, int* maxIndices) {
+    auto* ours = reinterpret_cast<QueuedMesh*>(mesh);
+    *maxVertices = ours == dynamicMesh_.get() ? (std::max)(ours->GetRoomRemaining(), 0) : kMaxDrawVertices;
+    *maxIndices = kMaxDrawIndices;
+}
+int QueuedRenderContext::GetMaxVerticesToRender(IMaterial*) { return kMaxDrawVertices; }
+int QueuedRenderContext::GetMaxIndicesToRender() { return kMaxDrawIndices; }
+void QueuedRenderContext::DrawScreenSpaceQuad(IMaterial*) { unsupported("DrawScreenSpaceQuad"); }
+void QueuedRenderContext::DrawScreenSpaceRectangle(IMaterial*, int, int, int, int, float, float, float, float, int, int, void*, int, int) {
+    unsupported("DrawScreenSpaceRectangle");
+}
+void QueuedRenderContext::BeginBatch(IMesh*) { unsupported("BeginBatch"); }
+void QueuedRenderContext::BindBatch(IMesh*, IMaterial*) { unsupported("BindBatch"); }
+void QueuedRenderContext::DrawBatch(int, int) { unsupported("DrawBatch"); }
+void QueuedRenderContext::EndBatch() { unsupported("EndBatch"); }
+ICallQueue* QueuedRenderContext::GetCallQueue() { return nullptr; }
+
+// ---- selection mode, occlusion queries, deformations
+
+int QueuedRenderContext::SelectionMode(bool selectionMode) {
+    int result = 0;
+    sync([&](RenderContext& context) { result = context.SelectionMode(selectionMode); });
+    return result;
+}
+void QueuedRenderContext::SelectionBuffer(unsigned int* buffer, int size) {
+    sync([=](RenderContext& context) { context.SelectionBuffer(buffer, size); });
+}
+OcclusionQueryObjectHandle_t QueuedRenderContext::CreateOcclusionQueryObject() {
+    OcclusionQueryObjectHandle_t handle = nullptr;
+    sync([&](RenderContext& context) { handle = context.CreateOcclusionQueryObject(); });
+    return handle;
+}
+void QueuedRenderContext::ResetOcclusionQueryObject(OcclusionQueryObjectHandle_t) {}
+int QueuedRenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjectHandle_t query) {
+    int pixels = 0;
+    sync([&](RenderContext& context) { pixels = context.OcclusionQuery_GetNumPixelsRendered(query); });
+    return pixels;
+}
+void QueuedRenderContext::PushDeformation(const DeformationBase_t*) {
+    unsupported("PushDeformation");
+    ++deformations_;
+}
+void QueuedRenderContext::PopDeformation() { deformations_ = (std::max)(deformations_ - 1, 0); }
+int QueuedRenderContext::GetNumActiveDeformations() const { return deformations_; }
+
+// ---- morphs and colour correction: as in RenderContext
+
+IMorph* QueuedRenderContext::CreateMorph(MorphFormat_t, const char*) {
+    unsupported("CreateMorph");
+    return nullptr;
+}
+void QueuedRenderContext::DestroyMorph(IMorph*) { unsupported("DestroyMorph"); }
+void QueuedRenderContext::BindMorph(IMorph*) { unsupported("BindMorph"); }
+void QueuedRenderContext::SetFlexWeights(int firstWeight, int count, const MorphWeight_t* weights) {
+    FrameBuffer& buffer = queue_.recording();
+    auto* command = buffer.append<FlexWeightsCommand>(&runFlexWeights);
+    const size_t bytes = static_cast<size_t>((std::max)(count, 0)) * sizeof(MorphWeight_t);
+    auto* copy = static_cast<MorphWeight_t*>(buffer.allocateData(bytes));
+    if (bytes) std::memcpy(copy, weights, bytes);
+    *command = {firstWeight, count, copy};
+}
+void QueuedRenderContext::BeginMorphAccumulation() { unsupported("BeginMorphAccumulation"); }
+void QueuedRenderContext::EndMorphAccumulation() { unsupported("EndMorphAccumulation"); }
+void QueuedRenderContext::AccumulateMorph(IMorph*, int, const MorphWeight_t*) { unsupported("AccumulateMorph"); }
+bool QueuedRenderContext::GetMorphAccumulatorTexCoord(Vector2D*, IMorph*, int) {
+    unsupported("GetMorphAccumulatorTexCoord");
+    return false;
+}
+void QueuedRenderContext::EnableColorCorrection(bool) { unsupported("EnableColorCorrection"); }
+ColorCorrectionHandle_t QueuedRenderContext::AddLookup(const char*) {
+    unsupported("AddLookup");
+    return 0;
+}
+bool QueuedRenderContext::RemoveLookup(ColorCorrectionHandle_t) { return false; }
+void QueuedRenderContext::LockLookup(ColorCorrectionHandle_t) {}
+void QueuedRenderContext::LoadLookup(ColorCorrectionHandle_t, const char*) {}
+void QueuedRenderContext::UnlockLookup(ColorCorrectionHandle_t) {}
+void QueuedRenderContext::SetLookupWeight(ColorCorrectionHandle_t, float) {}
+void QueuedRenderContext::ResetLookupWeights() {}
+void QueuedRenderContext::SetResetable(ColorCorrectionHandle_t, bool) {}
+
+// ---- calls the stock hardware context ignores, and render data
+
+void QueuedRenderContext::Unused3() {}
+void QueuedRenderContext::Unused4() {}
+void QueuedRenderContext::Unused5() {}
+void QueuedRenderContext::Unused6() {}
+void QueuedRenderContext::Unused7() {}
+void QueuedRenderContext::Unused8() {}
+void QueuedRenderContext::Unidentified195() { unsupported("IMatRenderContext slot 195"); }
+void QueuedRenderContext::SetFullScreenDepthTextureValidityFlag(bool) {}
+void QueuedRenderContext::SetNonInteractivePacifierTexture(ITexture*, float, float, float) {}
+void QueuedRenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture*, MaterialNonInteractiveMode_t) {}
+void QueuedRenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t) {}
+void QueuedRenderContext::RefreshFrontBufferNonInteractive() {}
+void* QueuedRenderContext::LockRenderData(int sizeInBytes) {
+    renderData_.push_back(std::make_unique<uint8_t[]>(static_cast<size_t>(sizeInBytes)));
+    return renderData_.back().get();
+}
+void QueuedRenderContext::UnlockRenderData(void* data) {
+    std::erase_if(renderData_, [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
+}
+void QueuedRenderContext::AddRefRenderData() {}
+void QueuedRenderContext::ReleaseRenderData() {}
+bool QueuedRenderContext::IsRenderData(const void* data) const {
+    return std::any_of(renderData_.begin(), renderData_.end(), [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
+}
+void QueuedRenderContext::PrintfVA(char*, va_list) {}
+void QueuedRenderContext::Printf(const char*, ...) {}
+float QueuedRenderContext::Knob(char*, float*) { return 0.0f; }
+
+}   // namespace g64ms
