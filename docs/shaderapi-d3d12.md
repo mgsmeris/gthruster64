@@ -30,6 +30,44 @@ factory does not serve also go to the stock factory. The export entry is checked
 written and put back by `Disarm`; nothing on disk changes. Option: `shaderapi_d3d12` in
 `gthruster-options.txt` (it takes precedence over the older `render_d3d12`).
 
+### The drop-in module (`shaderapidx9.dll`)
+
+The same sources build a second target, `obj\sa12\shaderapidx9.dll` (`sa12/shaderapidx9_dll.cpp`
+plus `shaderapi12.cpp`), which `build.cmd` copies to `dist\bin\win64\` and `package.cmd` ships as
+`gthruster64\bin\win64\shaderapidx9.dll` (in the manifest, so the installer and the launcher's
+repair place and check it like any other file). The redirect loader (`redirect.h`) loads it in
+place of the game's file when `mod_shaderapi=1` and its build list allows it. Nothing intercepts
+a factory then: materialsystem gets our `CreateInterface` from the file it loaded.
+
+- **Exports.** The stock file exports `CreateInterface` and a data symbol `cvar`; ours exports
+  `CreateInterface` only.
+- **Interfaces served** (the version strings in the stock file; `VShaderUtil001`,
+  `VEngineCvar004`, `VFileSystem022` and the others found there are interfaces it asks for):
+  `ShaderDeviceMgr001`, `MaterialSystemHardwareConfig012`, `ShaderApi030`, `ShaderDevice001`,
+  `ShaderShadow010`, `DebugTextureInfo001` and `VBAllocTracker001`. Every other name returns
+  null with `IFACE_FAILED`, as the stock factory does.
+- **Core.** On the first `CreateInterface` call (never in `DllMain`) the DLL loads
+  `gthruster64_core.dll` by full path from the gthruster64 folder, two levels above itself, opens
+  `gthruster64-dll.log` through it (the first user names the file) and hands the profiler to the
+  shader API. It reads the four `shaderapi_*` switches from `gthruster-options.txt` there.
+- **Build lock: not exported yet.** The loader refuses a file with no readable
+  `G64TestedBuilds` export ("build unknown ... has no readable G64TestedBuilds export"). This
+  DLL has not been run in the game, so the export is only a commented-out line in
+  `shaderapidx9_dll.cpp`. The commit that has it tested adds the line with the SHA-256 of the
+  game's `engine.dll`, `client.dll` and stock `shaderapidx9.dll`.
+- **The in-module path stays.** `shaderapi_d3d12` and the factory intercept work as before and
+  share the same object file; the intercept goes in the commit that makes `mod_shaderapi` the
+  default.
+- **Not moved yet.** The telemetry and profiler hooks the in-game module reads
+  (`Sa12FrameStats`, `Sa12LiveState`, `Sa12PresentThread`, `Sa12SetShaderEvents`) are not
+  reachable from a separate DLL; the shader cache lives in `bin\win64\shadercache` beside the DLL
+  instead of beside the module.
+- **Test.** `sa12dlltest` copies the DLL and the core into a folder with the game's layout, loads
+  it with `LoadLibrary`, checks the export list and that no build list is exported, asks for
+  each interface by name (the header's last slot against GMod's slot count, every vtable entry
+  inside the DLL), makes a device and swap chain on a hidden window, and reads the log the DLL
+  wrote through the core.
+
 ### dxsupport.cfg and KeyValues
 
 `GetRecommendedConfigurationInfo` fills a `KeyValues` the material system owns. The config file
