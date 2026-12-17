@@ -11,6 +11,7 @@
 #include "sr_fake_geometry.h"
 #include "sr_test_pool.h"
 #include "stock_dll.h"
+#include "studio_cvars.h"
 #include "studio_front.h"
 #include "vec_math.h"
 
@@ -578,6 +579,17 @@ void testPasses(const PackLibrary& library, const std::vector<std::string>& path
 
 // The eye basis against the stock function (0x1800250A0), which reads the configuration, the view target and the bone array
 // from its owner and writes the shader parameters into an eye record: random eyeballs, bones, targets and configurations.
+// The two variables stock registers: names, defaults, the cheat flag, and the x64 object size engine.dll steps over.
+void testCvars() {
+    StudioCvars cvars;
+    check(cvars.queued() && cvars.hardwareMorph(), "studio_queue_mode and r_hwmorph default to 1");
+    const g64ms::ConVar& queueMode = cvars.queueModeVariable();
+    const g64ms::ConVar& hardwareMorph = cvars.hardwareMorphVariable();
+    check(std::strcmp(queueMode.GetName(), "studio_queue_mode") == 0 && std::strcmp(hardwareMorph.GetName(), "r_hwmorph") == 0, "the variables carry the stock names");
+    check(!queueMode.IsFlagSet(g64ms::FCVAR_CHEAT) && hardwareMorph.IsFlagSet(g64ms::FCVAR_CHEAT), "r_hwmorph is a cheat variable, studio_queue_mode is not");
+    printf("cvars: studio_queue_mode and r_hwmorph registered with the stock defaults and flags\n");
+}
+
 void testEyes(const StockStudioRender* stock) {
     MdlEyeball plain = {};
     plain.radius = 0.5f;
@@ -655,6 +667,7 @@ int main(int argc, char** argv) {
     testLighting(stockLoaded ? &stock : nullptr);
     if (stockLoaded) testDecalsAgainstStock(stock);
     testSlots();
+    testCvars();
     testEyes(stockLoaded ? &stock : nullptr);
 
     PackLibrary library;

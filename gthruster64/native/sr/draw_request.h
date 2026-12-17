@@ -102,6 +102,8 @@ public:
 
     // Game thread. A draw of an empty or unbuilt model returns false and records nothing.
     bool drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results);
+    // Game thread, between frames: how the draws are recorded from now on (studio_queue_mode). Queues the open batch first.
+    void setMode(Mode mode);
     // Queues the open batch. Call before the frame is handed to the render thread.
     void flush();
     // Game thread, once per frame after the render thread reported `completedFrame()`: releases the pins of finished frames.
@@ -117,7 +119,7 @@ private:
 
     RenderFront& front_;
     JobSystem& jobs_;
-    const Mode mode_;
+    Mode mode_;
     const size_t batchSize_;
     std::vector<DrawRequest*> open_;
     struct Pinned {

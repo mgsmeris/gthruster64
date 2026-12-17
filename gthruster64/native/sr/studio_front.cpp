@@ -56,6 +56,7 @@ void StudioRenderFront::attach(const FrontServices& services) {
     services_ = services;
     build_.emplace(*services.jobs, *services.materials, *services.geometry);
     drawer_.emplace(*services.front, *services.jobs, services.mode);
+    cvars_.registerWith(services.cvar);
 }
 
 void StudioRenderFront::report(const std::string& message) const {
@@ -70,6 +71,7 @@ bool StudioRenderFront::Connect(CreateInterfaceFn factory) {
 }
 
 void StudioRenderFront::Disconnect() {
+    cvars_.unregisterAll();
     drawer_.reset();
     build_.reset();
     services_.reset();
@@ -84,7 +86,9 @@ int StudioRenderFront::Init() { return kInitOk; }
 void StudioRenderFront::Shutdown() {}
 
 void StudioRenderFront::BeginFrame() {
-    if (drawer_) drawer_->releaseFinishedFrames(&retired_);
+    if (!drawer_) return;
+    if (services_ && services_->cvar) drawer_->setMode(cvars_.queued() ? StudioDrawer::Mode::Parallel : StudioDrawer::Mode::Inline);
+    drawer_->releaseFinishedFrames(&retired_);
 }
 
 void StudioRenderFront::EndFrame() {

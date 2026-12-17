@@ -273,6 +273,12 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     return true;
 }
 
+void StudioDrawer::setMode(Mode mode) {
+    if (mode == mode_) return;
+    flush();
+    mode_ = mode;
+}
+
 void StudioDrawer::flush() {
     if (open_.empty()) return;
     std::vector<DrawRequest*> batch;
