@@ -373,7 +373,8 @@ void MdlCache::cancelJob(TypeData& data) {
     LoadJob* job = data.job;
     if (!job) return;
     job->cancelled.store(true);
-    if (job->arrivals.load() < 2 && job->control) fs_.abort(job->control);
+    // The read is not aborted: the stock file system never calls back for an aborted read, and the job must live until it does.
+    // The read completes, the decode is skipped, and the job is freed with the others.
     data.job = nullptr;
     data.state.store(LoadState::Absent);
 }

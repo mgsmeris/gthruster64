@@ -368,3 +368,4 @@ Code: `gthruster64/native/dc/` (`mdl_cache.*` handles, headers and virtual model
 - The `include` collision flag is the rule that fits the one included model the scene queries (`male_ss`).
 - A getter that misses on a worker thread returns null (D5).
 - The file system callback fires just before the request records its final status; `decodeEntry` waits for it with `AsyncFinish`.
+- A flush does not abort a pending read: the stock file system never calls back for an aborted read, so the job could not be freed. The read completes, the decode is skipped and the job is freed with the others (`AsyncAbort` stays unused).

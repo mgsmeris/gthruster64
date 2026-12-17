@@ -383,11 +383,30 @@ StressResult stressCache(void* mdl, const std::vector<std::string>& names, int o
         });
     }
 
+    // A stuck operation is reported with its number and kind, then the test ends: a hang must not look like a slow run.
+    std::atomic<int> progress{0}, currentOp{-1};
+    std::atomic<bool> finished{false};
+    std::thread watchdog([&] {
+        int last = -1;
+        int quiet = 0;
+        while (!finished.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const int now = progress.load();
+            quiet = now == last ? quiet + 1 : 0;
+            last = now;
+            if (quiet >= 20) {
+                std::printf("STUCK at operation %d (kind %d)\n", now, currentOp.load());
+                std::_Exit(2);
+            }
+        }
+    });
     std::mt19937 random(seed);
     for (int i = 0; i < operations; ++i) {
+        progress.store(i);
         const MdlHandle handle = known[random() % known.size()];
         const unsigned op = random() % 14;
         if (g_verbose) std::printf("    op %d: %u on %u\n", i, op, static_cast<unsigned>(handle));
+        currentOp.store(static_cast<int>(op));
         switch (op) {
         case 0: case 1: conform::vcall<void*>(mdl, mdl::GetStudioHdr, handle); break;
         case 2: case 3: conform::vcall<void>(mdl, mdl::TouchAllData, handle); break;
@@ -407,6 +426,8 @@ StressResult stressCache(void* mdl, const std::vector<std::string>& names, int o
     }
     stop.store(true);
     for (std::thread& reader : readers) reader.join();
+    finished.store(true);
+    watchdog.join();
     conform::vcall<void>(mdl, mdl::FinishPendingLoads);
     result.readerChecks = checks.load();
     result.badValues = bad.load();

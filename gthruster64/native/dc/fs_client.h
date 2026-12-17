@@ -43,7 +43,6 @@ public:
     g64fs::AsyncStatus finish(FsControl control) const {
         return static_cast<g64fs::AsyncStatus>(call<int>(g64fs::slot::AsyncFinish, control, true));
     }
-    void abort(FsControl control) const { call<int>(g64fs::slot::AsyncAbort, control); }
     void release(FsControl control) const { call<void>(g64fs::slot::AsyncRelease, control); }
     void freeBuffer(void* data) const { call<void>(g64fs::slot::FreeOptimalReadBuffer, data); }
 
