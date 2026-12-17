@@ -52,6 +52,17 @@ struct SubscriptionRecord {
 };
 static_assert(offsetof(SubscriptionRecord, workshopId) == 0x88 && offsetof(SubscriptionRecord, flagB4) == 0xb4, "the layout of the stock record");
 
+// The record of a subscribed node is the record slot 14 takes, shifted by the list links: the stock code hands `node + 0x10` to
+// functions that take a record.
+static_assert(offsetof(SubscribedAddon, size) - sizeof(ListNode) == offsetof(SubscriptionRecord, size) &&
+                  offsetof(SubscribedAddon, workshopId) - sizeof(ListNode) == offsetof(SubscriptionRecord, workshopId) &&
+                  offsetof(SubscribedAddon, flagC4) - sizeof(ListNode) == offsetof(SubscriptionRecord, flagB4) &&
+                  offsetof(SubscribedAddon, reservedB8) - sizeof(ListNode) == offsetof(SubscriptionRecord, fieldA8),
+              "a subscribed node holds a subscription record after its links");
+inline const SubscriptionRecord& recordOf(const SubscribedAddon& node) {
+    return *reinterpret_cast<const SubscriptionRecord*>(reinterpret_cast<const char*>(&node) + sizeof(ListNode));
+}
+
 // SteamUGCDetails_t as Steam fills it for one item (x64, 8-byte packing). The stock code keeps the whole 0x2638 bytes of the
 // struct in the details list (slot 26) and passes it to slot 25 and to slot 19; the fields below are the ones it reads.
 struct UgcDetails {

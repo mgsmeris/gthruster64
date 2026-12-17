@@ -37,7 +37,6 @@ struct AddonState {
     std::map<uint64_t, bool> shouldMount;   // addons with a false entry are not mounted (cfg/addonnomount.txt)
     bool noMountListLoaded = false;
     std::string modPath;
-    std::vector<void*> jobs;
 };
 
 // The stock object is 0xc8 bytes. Only the lists at +0x48, +0x58 and +0x68, the value at +0x78 and the idle test at +0xb0 are read

@@ -37,6 +37,8 @@ protected:
 // tests install their own.
 struct SteamApiExports {
     void* (*contextInit)(void* initData);
+    int32_t (*currentUser)();
+    void* (*findInterface)(int32_t user, const char* version);
     void (*registerCallback)(CallbackBase* callback, int callbackId);
     void (*unregisterCallback)(CallbackBase* callback);
     void (*registerCallResult)(CallbackBase* callback, SteamApiCall call);
@@ -48,7 +50,7 @@ const SteamApiExports* steamApiExports();                  // null when the modu
 // The ISteamUGC slots the workshop code calls (STEAMUGC_INTERFACE_VERSION021).
 namespace ugc_slot {
 constexpr int CreateQueryUgcDetailsRequest = 3, SendQueryUgcRequest = 4, GetQueryUgcResult = 5, ReleaseQueryUgcRequest = 21;
-constexpr int GetNumSubscribedItems = 74, GetSubscribedItems = 75, GetItemState = 76, GetItemInstallInfo = 77, DownloadItem = 79;
+constexpr int GetNumSubscribedItems = 74, GetSubscribedItems = 75, GetItemState = 76, GetItemInstallInfo = 77, GetItemDownloadInfo = 78, DownloadItem = 79;
 }   // namespace ugc_slot
 
 struct UgcDetails;
@@ -72,6 +74,7 @@ public:
     bool queryResult(UgcQueryHandle query, uint32_t index, UgcDetails& details);
     void releaseQuery(UgcQueryHandle query);
     bool downloadItem(PublishedFileId id, bool highPriority);
+    bool itemDownloadInfo(PublishedFileId id, uint64_t& bytesDownloaded, uint64_t& bytesTotal);
 };
 
 // ISteamUser::BLoggedOn and ISteamUtils::GetAppID, the guards of the subscription callbacks.

@@ -3,6 +3,7 @@
 // records the callers read: the subscribed addons, the list of mounted ones, the "do not mount" set of cfg/addonnomount.txt.
 // docs/fs-rewrite.md ("Addon subsystem") lists the stock RVA of every slot and what is left out.
 #include "addon_state.h"
+#include "addon_workshop.h"
 #include "subsystem_objects.h"
 
 #include "key_values.h"
@@ -321,13 +322,6 @@ bool addonIsIdle(AddonObject* self) { return self->pendingJobs == 0; }
 bool addonMountAvailablePending(AddonObject* self) { return self->mountAvailablePending != 0; }
 void addonSetMountAvailablePending(AddonObject* self) { self->mountAvailablePending = 1; }
 
-// Slot 22 (485E0): a worker job is told which object it works for, then kept until the object lets go of it.
-void addonAddJob(AddonObject* self, void* job) {
-    using Attach = void (*)(void*, AddonObject*);
-    (*static_cast<Attach**>(job))[4](job, self);
-    self->state->jobs.push_back(job);
-}
-
 // Slot 26 (4E590): a details block of 0x2638 bytes, kept in the list at +0x58 as the stock list keeps it.
 constexpr size_t kDetailsSize = 0x2638;
 void addonAddDetails(AddonObject* self, const void* details) {
@@ -363,7 +357,6 @@ void* createAddonObject(FileSystem& files, void** table) {
     table[18] = reinterpret_cast<void*>(&addonUnmountServerDownloads);
     table[20] = reinterpret_cast<void*>(&addonIsIdle);
     table[21] = reinterpret_cast<void*>(&addonClearAgain);
-    table[22] = reinterpret_cast<void*>(&addonAddJob);
     table[23] = reinterpret_cast<void*>(&addonDetailsList);
     table[24] = reinterpret_cast<void*>(&addonScanFloatingAddons);
     table[25] = reinterpret_cast<void*>(&addonAddFromDetails);
@@ -376,6 +369,7 @@ void* createAddonObject(FileSystem& files, void** table) {
     table[33] = reinterpret_cast<void*>(&addonLoadNoMountList);
 
     g_addon = {};
+    registerWorkshopSlots(files, table, &g_addon.pendingJobs);
     g_addon.vtable = table;
     g_addon.state = &g_state;
     g_addon.subscribed = {newEmptySentinel(), 0};

@@ -14,9 +14,6 @@ constexpr int kUserLoggedOnSlot = 1;
 constexpr int kUtilsGetAppIdSlot = 9;
 constexpr uint64_t kInvalidQuery = ~0ull;
 
-using GetHSteamUserFn = int32_t (*)();
-using FindOrCreateUserInterfaceFn = void* (*)(int32_t, const char*);
-
 // The static of steam_api.h's context accessors: a function that fills `interfacePointer`, a counter Steam uses to know whether the
 // function has run for the current Steam session, and the pointer itself, which SteamInternal_ContextInit hands back by address.
 struct ContextSlot {
@@ -35,12 +32,9 @@ HMODULE steamApiModule() { return GetModuleHandleA("steam_api64.dll"); }
 
 // `utilities` interfaces belong to no user: the stock code asks for them with user handle 0.
 void* userInterface(const char* version, bool utilities) {
-    const HMODULE module = steamApiModule();
-    if (!module) return nullptr;
-    const auto getUser = reinterpret_cast<GetHSteamUserFn>(GetProcAddress(module, "SteamAPI_GetHSteamUser"));
-    const auto findInterface = reinterpret_cast<FindOrCreateUserInterfaceFn>(GetProcAddress(module, "SteamInternal_FindOrCreateUserInterface"));
-    if (!getUser || !findInterface) return nullptr;
-    return findInterface(utilities ? 0 : getUser(), version);
+    const SteamApiExports* const exports = steamApiExports();
+    if (!exports || !exports->currentUser || !exports->findInterface) return nullptr;
+    return exports->findInterface(utilities ? 0 : exports->currentUser(), version);
 }
 
 void initialiseUgc(void* context) { *static_cast<void**>(context) = userInterface(kUgcVersion, false); }
@@ -73,6 +67,8 @@ const SteamApiExports* steamApiExports() {
     if (!module) return nullptr;   // not cached: Steam's module may be loaded later
     g_resolvedOnce = true;
     g_resolved.contextInit = reinterpret_cast<void* (*)(void*)>(GetProcAddress(module, "SteamInternal_ContextInit"));
+    g_resolved.currentUser = reinterpret_cast<int32_t (*)()>(GetProcAddress(module, "SteamAPI_GetHSteamUser"));
+    g_resolved.findInterface = reinterpret_cast<void* (*)(int32_t, const char*)>(GetProcAddress(module, "SteamInternal_FindOrCreateUserInterface"));
     g_resolved.registerCallback = reinterpret_cast<void (*)(CallbackBase*, int)>(GetProcAddress(module, "SteamAPI_RegisterCallback"));
     g_resolved.unregisterCallback = reinterpret_cast<void (*)(CallbackBase*)>(GetProcAddress(module, "SteamAPI_UnregisterCallback"));
     g_resolved.registerCallResult = reinterpret_cast<void (*)(CallbackBase*, SteamApiCall)>(GetProcAddress(module, "SteamAPI_RegisterCallResult"));
@@ -130,6 +126,11 @@ void SteamUgc::releaseQuery(UgcQueryHandle query) {
 bool SteamUgc::downloadItem(PublishedFileId id, bool highPriority) {
     void* const ugc = interfacePointer();
     return ugc && callSlot<bool>(ugc, ugc_slot::DownloadItem, id, highPriority);
+}
+
+bool SteamUgc::itemDownloadInfo(PublishedFileId id, uint64_t& bytesDownloaded, uint64_t& bytesTotal) {
+    void* const ugc = interfacePointer();
+    return ugc && callSlot<bool>(ugc, ugc_slot::GetItemDownloadInfo, id, &bytesDownloaded, &bytesTotal);
 }
 
 bool steamUserAvailable() { return interfaceOf(g_userSlot) != nullptr; }
