@@ -37,6 +37,7 @@ constexpr int kStalledBytesPerWindow = 0x2000;
 constexpr int kStalledWindowsBeforeCancel = 5;
 constexpr auto kStallWindow = std::chrono::seconds(10);
 constexpr uint32_t kInstallPathCapacity = 0x400;
+constexpr int kGameBeforeProgressSlot = 19;
 
 uint32_t readLittleEndian32(const uint8_t* at) {
     uint32_t value;
@@ -168,6 +169,8 @@ public:
         constexpr uint32_t kLegacyAndInstalled = ugc_item_state::LegacyItem | ugc_item_state::Installed;
         if ((ugc.itemState(record_.workshopId) & kLegacyAndInstalled) == kLegacyAndInstalled && !record_.flagB4) {
             beginExtraction();
+            if (workshop::Notifier notifier(addon_); notifier)
+                notifier.itemDownloadStarted(record_.workshopId, record_.fieldA8, record_.name.c_str(), static_cast<int>(record_.fieldA0));
             return;
         }
         callVirtual<void>(addon_, addon_slot::Unmount, record_.workshopId, "for update");
@@ -185,6 +188,8 @@ public:
     }
 
     void update() override {
+        // Without an interface to report to, the stock task does not advance at all.
+        if (!workshop::Notifier(addon_)) return;
         if (reader_) {
             pollReader();
         } else if (extractor_) {
@@ -234,8 +239,6 @@ private:
         outputPath_ = outputPath();
         reader_ = std::make_unique<ReadInstalledFile>(record_.workshopId);
         done_ = false;
-        if (workshop::Notifier notifier(addon_); notifier)
-            notifier.itemDownloadStarted(record_.workshopId, record_.fieldA8, record_.name.c_str(), static_cast<int>(record_.fieldA0));
     }
 
     void onItemDownloaded(const DownloadItemResult& event) {
@@ -310,6 +313,8 @@ private:
 
     // Reports the transfer and cancels a download that moved less than 8 KiB in six ten-second windows.
     void pollDownload() {
+        // The stock task calls this game interface slot first; what it does is not identified, so the call is only repeated.
+        if (void* const game = gameInterface()) callVirtual<void>(game, kGameBeforeProgressSlot);
         SteamUgc& ugc = SteamUgc::instance();
         uint64_t downloaded = 0, total = 0;
         if (ugc.itemDownloadInfo(record_.workshopId, downloaded, total) && total != 0) {
