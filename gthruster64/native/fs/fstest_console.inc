@@ -8,8 +8,10 @@ constexpr const char* kStockOnlyRegistration = "  registered command \"loader_du
 
 void compareConsoleRegistration(const SubsystemContext& context) {
     CallLog stock, ours;
-    for (const std::string& line : context.stock.observer->loadLog)
+    for (const std::string& line : context.stock.observer->loadLog) {
         if (line.rfind(kStockOnlyRegistration, 0) != 0) stock.add(line);
+        else stock.lines.pop_back();   // the Register call that announced it
+    }
     ours.lines = context.ours.observer->loadLog;
     expectSameCalls(stock, ours, "Console: Connect and Init register the same variables and commands in the same order");
     if (stock.lines != ours.lines) {
@@ -51,6 +53,7 @@ void compareLanguageConsole(const SubsystemContext& context) {
     if (!stockVariable || !oursVariable) return;
 
     // A change of language runs the LanguageChanged hook in the menu and the client script state, a forced one does not.
+    bothLanguage("SetLanguage english", [&](void* object) { callSubsystem<void>(object, 0, static_cast<const char*>("en"), true); });
     bothLanguage("SetLanguage german", [&](void* object) { callSubsystem<void>(object, 0, static_cast<const char*>("de"), false); });
     expectSameCalls(context.stock.observer->log, context.ours.observer->log, "Console: SetLanguage runs the LanguageChanged call the same way");
     expectText(stringAt(oursLanguage, 0x18), "de", "Console: the language code is stored");
