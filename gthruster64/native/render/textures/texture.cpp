@@ -1,0 +1,505 @@
+#include "texture_system.h"
+
+#include "pixel_convert.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <thread>
+
+namespace g64tex {
+namespace {
+
+constexpr uint32_t kBlockSize = 4;
+constexpr int kBoundGraceFrames = 3;        // a texture bound this recently is "wanted"
+constexpr size_t kKeepBufferBytes = 16u << 20;   // a worker's read buffer larger than this is dropped after use
+constexpr int kFileMipsFloorForBlocks = 4;
+
+std::vector<uint8_t>& readBuffer() {
+    thread_local std::vector<uint8_t> buffer;
+    return buffer;
+}
+
+}   // namespace
+
+// ============================================================ Texture
+
+Texture::Texture(TextureSystem& system, std::string name, std::string group, TextureKind kind)
+    : system_(system), name_(std::move(name)), group_(std::move(group)), kind_(kind) {}
+
+void Texture::waitForHeader() {
+    if (headerReady()) return;
+    if (const G64Core* core = system_.core()) core->Wait(&headerPending_, G64_FRAME);
+    while (!headerReady()) std::this_thread::yield();
+}
+
+TextureView Texture::view(uint32_t frame) const {
+    if (state() == TextureState::Failed) return system_.standIn(StandInKind::Error);
+    const Residency* resident = residency_.load(std::memory_order_acquire);
+    if (!resident) {
+        if (!headerReady()) return TextureView{};
+        StandInKind kind = StandInKind::Texture2D;
+        if (props_.cube) kind = StandInKind::Cube;
+        else if (props_.volume) kind = StandInKind::Volume;
+        else if (props_.flags & VtfFlag::Normal) kind = StandInKind::Normal;
+        TextureView standIn = system_.standIn(kind);
+        return standIn;
+    }
+    TextureView result;
+    result.gpu = frames_.empty() ? nullptr : frames_[frames_.size() > 1 ? frame % frames_.size() : 0].get();
+    result.firstMip = resident->firstMip;
+    result.version = resident->version;
+    result.standIn = false;
+    return result;
+}
+
+void Texture::publish(uint32_t firstMip) {
+    const Residency* current = residency_.load(std::memory_order_relaxed);
+    if (current && current->firstMip == firstMip) return;
+    // A file's mips arrive from the smallest up, so a publication less detailed than what is resident is stale.
+    if (current && kind_ == TextureKind::File && firstMip > current->firstMip) return;
+    residencyHistory_.push_back({firstMip, current ? current->version + 1 : 1});
+    residency_.store(&residencyHistory_.back(), std::memory_order_release);
+    if (state() == TextureState::Failed) return;
+    if (firstMip == 0) state_.store(TextureState::Full, std::memory_order_release);
+    else state_.store(current ? TextureState::Partial : TextureState::LowMips, std::memory_order_release);
+}
+
+void Texture::lowResColorSample(float s, float t, float* color) const {
+    if (lowRes_.empty()) {
+        color[0] = 255.0f;
+        color[1] = 255.0f;
+        color[2] = 0.0f;
+        return;
+    }
+    if (s < 0.0f) s += 1.0f - static_cast<float>(static_cast<int>(s));
+    if (t < 0.0f) t += 1.0f - static_cast<float>(static_cast<int>(t));
+    const float x = (s - static_cast<float>(static_cast<int>(s))) * static_cast<float>(lowResWidth_);
+    const float y = (t - static_cast<float>(static_cast<int>(t))) * static_cast<float>(lowResHeight_);
+    const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+    const int x1 = (x0 + 1) % static_cast<int>(lowResWidth_), y1 = (y0 + 1) % static_cast<int>(lowResHeight_);
+    const float fx = x - static_cast<float>(x0), fy = y - static_cast<float>(y0);
+    auto texel = [&](int px, int py, int channel) {
+        return lowRes_[(static_cast<size_t>(py) * lowResWidth_ + static_cast<size_t>(px)) * 3 + channel] * (1.0f / 255.0f);
+    };
+    for (int c = 0; c < 3; c++) {
+        const float top = texel(x0, y1, c) * (1 - fx) + texel(x1, y1, c) * fx;
+        const float bottom = texel(x0, y0, c) * (1 - fx) + texel(x1, y0, c) * fx;
+        color[c] = top * fy + bottom * (1 - fy);
+    }
+}
+
+const uint8_t* Texture::resourceData(uint32_t tag, size_t* bytes) const {
+    for (const Resource& resource : resources_) {
+        if (resource.tag != tag) continue;
+        if (bytes) *bytes = resource.bytes.size();
+        return resource.bytes.data();
+    }
+    return nullptr;
+}
+
+uint64_t Texture::approximateBytes() const {
+    uint64_t total = 0;
+    for (uint32_t mip = 0; mip < props_.mips; mip++)
+        total += ImageBytes(props_.format, MipDimension(props_.actualWidth, static_cast<int>(mip)),
+                            MipDimension(props_.actualHeight, static_cast<int>(mip)), MipDimension(props_.actualDepth, static_cast<int>(mip)));
+    return total * props_.frames * (props_.cube ? 6 : 1);
+}
+
+bool Texture::swapContents(Texture& other) {
+    if (pendingJobs_.load() != 0 || other.pendingJobs_.load() != 0 || pendingPublications_.load() != 0 ||
+        other.pendingPublications_.load() != 0)
+        return false;
+    std::swap(props_, other.props_);
+    std::swap(info_, other.info_);
+    frames_.swap(other.frames_);
+    depth_.swap(other.depth_);
+    lowRes_.swap(other.lowRes_);
+    std::swap(lowResWidth_, other.lowResWidth_);
+    std::swap(lowResHeight_, other.lowResHeight_);
+    resources_.swap(other.resources_);
+    retainedBits_.swap(other.retainedBits_);
+    std::swap(renderTarget_, other.renderTarget_);
+    source_.swap(other.source_);
+    std::swap(kind_, other.kind_);
+    residencyHistory_.swap(other.residencyHistory_);
+    const Residency* mine = residency_.load();
+    const Residency* theirs = other.residency_.load();
+    // The deques swapped their elements without moving them, so the pointers follow their elements.
+    residency_.store(theirs);
+    other.residency_.store(mine);
+    const TextureState myState = state_.load();
+    state_.store(other.state_.load());
+    other.state_.store(myState);
+    const bool myHeader = headerReady_.load();
+    headerReady_.store(other.headerReady_.load());
+    other.headerReady_.store(myHeader);
+    return true;
+}
+
+bool Texture::uploadImage(uint32_t mip, uint32_t frame, uint32_t face, ImageFormat format, const uint8_t* bytes) {
+    if (frame >= frames_.size() || mip >= props_.mips) return false;
+    return system_.uploader().uploadImage(*frames_[frame], mip, face, format, bytes);
+}
+
+void Texture::flushUploads() {
+    system_.addPublication(*this, 0, system_.uploader().flush());
+}
+
+// ============================================================ names
+
+std::string TextureSystem::normalizeName(std::string_view name) {
+    std::string result(name);
+    for (char& c : result) c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    constexpr std::string_view kExtension = ".vtf";
+    if (result.size() > kExtension.size() && result.compare(result.size() - kExtension.size(), kExtension.size(), kExtension) == 0)
+        result.resize(result.size() - kExtension.size());
+    return result;
+}
+
+void TextureSystem::log(const char* format, ...) const {
+    if (!config_.core) return;
+    va_list args;
+    va_start(args, format);
+    config_.core->LogV(format, args);
+    va_end(args);
+}
+
+// ============================================================ loading a file texture
+
+Texture* TextureSystem::loadFile(std::string_view name, std::string_view group) {
+    const std::string key = normalizeName(name);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const auto found = byName_.find(key); found != byName_.end()) {
+        Texture* existing = found->second;
+        existing->dead_.store(false);
+        existing->addRef();
+        return existing;
+    }
+    auto texture = std::unique_ptr<Texture>(new Texture(*this, key, std::string(group), TextureKind::File));
+    Texture* raw = texture.get();
+    raw->addRef();
+    textures_.push_back(std::move(texture));
+    byName_.emplace(key, raw);
+    startChain(*raw);
+    return raw;
+}
+
+Texture* TextureSystem::findLoaded(std::string_view name) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = byName_.find(normalizeName(name));
+    return found == byName_.end() ? nullptr : found->second;
+}
+
+void TextureSystem::startChain(Texture& texture) {
+    activeChains_.fetch_add(1);
+    texture.pendingJobs_.fetch_add(1);
+    texture.job_ = {this, &texture, StepHeader, 0};
+    config_.core->Submit(&TextureSystem::runJob, &texture.job_, G64_FRAME, &texture.headerPending_);
+}
+
+void TextureSystem::submitStep(Texture& texture, Step step, int mip) {
+    texture.pendingJobs_.fetch_add(1);
+    texture.job_ = {this, &texture, step, mip};
+    config_.core->Submit(&TextureSystem::runJob, &texture.job_, step == StepTail ? G64_LOAD : priorityFor(texture), nullptr);
+}
+
+G64Priority TextureSystem::priorityFor(const Texture& texture) const {
+    const uint64_t bound = texture.lastBoundFrame_.load(std::memory_order_relaxed);
+    const bool wanted = bound != 0 && frame_.load(std::memory_order_relaxed) - bound <= kBoundGraceFrames;
+    return wanted || loading_.load(std::memory_order_relaxed) ? G64_LOAD : G64_STREAM;
+}
+
+void TextureSystem::runJob(void* context) {
+    const Texture::Job job = *static_cast<Texture::Job*>(context);
+    job.system->runStep(*job.texture, static_cast<Step>(job.step), job.mip);
+}
+
+void TextureSystem::runStep(Texture& texture, Step step, int mip) {
+    if (texture.dead_.load() && step != StepHeader) {
+        finishChain(texture);
+    } else if (texture.state() == TextureState::Failed) {
+        // an earlier step failed and already ended the chain
+    } else {
+        switch (step) {
+            case StepHeader: stepHeader(texture); break;
+            case StepTail: stepTail(texture); break;
+            case StepMip: stepMip(texture, mip); break;
+        }
+    }
+    texture.pendingJobs_.fetch_sub(1, std::memory_order_release);
+}
+
+void TextureSystem::failTexture(Texture& texture, const char* reason) {
+    log("textures: %s failed: %s", texture.name_.c_str(), reason);
+    texture.state_.store(TextureState::Failed, std::memory_order_release);
+    texture.headerReady_.store(true, std::memory_order_release);
+    texture.source_.reset();
+    failed_.fetch_add(1);
+    activeChains_.fetch_sub(1);
+}
+
+void TextureSystem::finishChain(Texture& texture) {
+    texture.source_.reset();
+    activeChains_.fetch_sub(1);
+}
+
+uint32_t TextureSystem::chooseBaseMip(const VtfInfo& info) const {
+    if (info.mips <= 1 || (info.flags & (VtfFlag::NoLod | VtfFlag::IgnorePicmip | VtfFlag::AllMips))) return 0;
+    const uint32_t picmip = static_cast<uint32_t>(std::max(picmip_.load(), 0));
+    uint32_t skip = picmip;
+    // The LOD resource gives the log2 of the largest size at picmip 0; each picmip step halves it.
+    if (info.lodClampX != 0 || info.lodClampY != 0) {
+        auto limit = [&](uint8_t clamp) { return clamp > picmip ? 1u << (clamp - picmip) : 1u; };
+        const uint32_t limitX = info.lodClampX ? limit(info.lodClampX) : kMaxDimension;
+        const uint32_t limitY = info.lodClampY ? limit(info.lodClampY) : kMaxDimension;
+        while (skip + 1 < info.mips && (info.width >> skip > limitX || info.height >> skip > limitY)) skip++;
+    }
+    skip = std::min(skip, info.mips - 1);
+    if (IsBlockCompressed(info.format))
+        while (skip > 0 && std::min(MipDimension(info.width, static_cast<int>(skip)), MipDimension(info.height, static_cast<int>(skip))) < kFileMipsFloorForBlocks)
+            skip--;
+    return skip;
+}
+
+bool TextureSystem::createFileResources(Texture& texture) {
+    const VtfInfo& info = texture.info_;
+    GpuFormat plan;
+    if (!PlanGpuFormat(info.format, plan)) return false;
+    const uint32_t base = chooseBaseMip(info);
+    GpuTextureDesc desc;
+    desc.width = MipDimension(info.width, static_cast<int>(base));
+    desc.height = MipDimension(info.height, static_cast<int>(base));
+    desc.depth = MipDimension(info.depth, static_cast<int>(base));
+    desc.mips = info.mips - base;
+    desc.cube = info.isCubeMap();
+    desc.format = plan;
+
+    TextureProps& props = texture.props_;
+    props.mappingWidth = info.width;
+    props.mappingHeight = info.height;
+    props.mappingDepth = info.depth;
+    props.actualWidth = desc.width;
+    props.actualHeight = desc.height;
+    props.actualDepth = desc.depth;
+    props.frames = info.frames;
+    props.mips = desc.mips;
+    props.baseMip = base;
+    props.flags = info.flags;
+    props.format = info.format;
+    props.cube = desc.cube;
+    props.volume = info.depth > 1;
+    std::copy(std::begin(info.reflectivity), std::end(info.reflectivity), props.reflectivity);
+    props.bumpScale = info.bumpScale;
+
+    for (uint32_t frame = 0; frame < info.frames; frame++) {
+        std::unique_ptr<GpuTexture> gpu = GpuTexture::create(config_.device, desc);
+        if (!gpu) return false;
+        texture.frames_.push_back(std::move(gpu));
+    }
+    return true;
+}
+
+void TextureSystem::stepHeader(Texture& texture) {
+    const std::string path = "materials/" + texture.name_ + ".vtf";
+    texture.source_ = config_.files->open(path);
+    if (!texture.source_) return failTexture(texture, "file not found");
+    if (const VtfError error = ReadVtfInfo(*texture.source_, texture.info_); error != VtfError::None)
+        return failTexture(texture, VtfErrorName(error));
+    const VtfInfo& info = texture.info_;
+
+    if (info.lowResBytes != 0) {
+        std::vector<uint8_t> thumbnail;
+        std::vector<float> decoded(size_t{info.lowResWidth} * info.lowResHeight * 4);
+        if (ReadVtfLowRes(*texture.source_, info, thumbnail) == VtfError::None &&
+            DecodeToRgbaF(info.lowResFormat, thumbnail.data(), info.lowResWidth, info.lowResHeight, 1, decoded.data())) {
+            texture.lowResWidth_ = info.lowResWidth;
+            texture.lowResHeight_ = info.lowResHeight;
+            texture.lowRes_.resize(decoded.size() / 4 * 3);
+            for (size_t i = 0; i < decoded.size() / 4; i++)
+                for (int c = 0; c < 3; c++)
+                    texture.lowRes_[i * 3 + c] = static_cast<uint8_t>(std::lround(std::clamp(decoded[i * 4 + c], 0.0f, 1.0f) * 255.0f));
+        }
+    }
+    for (int i = 0; i < info.resourceCount; i++) {
+        const uint32_t tag = info.resources[i].tag;
+        if (tag == VtfResourceTag::LowRes || tag == VtfResourceTag::Image) continue;
+        Texture::Resource resource{tag, {}};
+        if (ReadVtfResource(*texture.source_, info, tag, resource.bytes) == VtfError::None) texture.resources_.push_back(std::move(resource));
+    }
+    if (!createFileResources(texture)) return failTexture(texture, "unsupported format or out of GPU memory");
+
+    texture.state_.store(TextureState::HeaderRead, std::memory_order_release);
+    texture.headerReady_.store(true, std::memory_order_release);
+    loaded_.fetch_add(1);
+    submitStep(texture, StepTail, 0);
+}
+
+void TextureSystem::addPublication(Texture& texture, uint32_t firstMip, uint64_t fence) {
+    texture.pendingPublications_.fetch_add(1);
+    std::lock_guard<std::mutex> lock(publicationMutex_);
+    publications_.push_back({&texture, firstMip, fence});
+}
+
+// Reads file mips firstMip..lastMip in one range, uploads every frame and face of them, and queues
+// the publication of the new residency.
+bool TextureSystem::uploadMips(Texture& texture, int firstMip, int lastMip) {
+    const VtfInfo& info = texture.info_;
+    const int base = static_cast<int>(texture.props_.baseMip);
+    std::vector<uint8_t>& data = readBuffer();
+    if (const VtfError error = ReadVtfMips(*texture.source_, info, firstMip, lastMip, data); error != VtfError::None) {
+        failTexture(texture, VtfErrorName(error));
+        return false;
+    }
+    const uint64_t spanStart = VtfMipSpan(info, firstMip, lastMip).offset;
+    uint64_t uploaded = 0;
+    for (int mip = lastMip; mip >= firstMip; mip--) {
+        for (uint32_t frame = 0; frame < info.frames; frame++) {
+            for (uint32_t face = 0; face < info.gpuFaces(); face++) {
+                const uint8_t* source = data.data() + (VtfFaceOffset(info, mip, frame, face) - spanStart);
+                if (!uploader().uploadImage(*texture.frames_[frame], static_cast<uint32_t>(mip - base), face, info.format, source)) {
+                    failTexture(texture, "upload failed");
+                    return false;
+                }
+            }
+        }
+        uploaded += info.mipBlockBytes[mip] * info.frames * info.faces;
+    }
+    mipsUploaded_.fetch_add(static_cast<uint64_t>(lastMip - firstMip + 1));
+    bytesUploaded_.fetch_add(uploaded);
+    addPublication(texture, static_cast<uint32_t>(firstMip - base), uploader().flush());
+    if (data.capacity() > kKeepBufferBytes) std::vector<uint8_t>().swap(data);
+    return true;
+}
+
+void TextureSystem::stepTail(Texture& texture) {
+    const VtfInfo& info = texture.info_;
+    const int base = static_cast<int>(texture.props_.baseMip);
+    const int last = static_cast<int>(info.mips) - 1;
+    int tailFirst = last;
+    while (tailFirst > base && std::max(MipDimension(info.width, tailFirst - 1), MipDimension(info.height, tailFirst - 1)) <= config_.tailMaxDimension)
+        tailFirst--;
+    if (!uploadMips(texture, tailFirst, last)) return;
+    if (tailFirst > base) submitStep(texture, StepMip, tailFirst - 1);
+    else finishChain(texture);
+}
+
+void TextureSystem::stepMip(Texture& texture, int mip) {
+    const VtfInfo& info = texture.info_;
+    const uint64_t bytes = info.mipBlockBytes[mip] * info.frames * info.faces;
+    const uint64_t before = frameBytes_.fetch_add(bytes, std::memory_order_relaxed);
+    if (before != 0 && before >= config_.frameUploadBudget && !loading_.load(std::memory_order_relaxed)) {
+        frameBytes_.fetch_sub(bytes, std::memory_order_relaxed);
+        deferredCount_.fetch_add(1);
+        std::lock_guard<std::mutex> lock(deferredMutex_);
+        deferred_.push_back({&texture, mip});
+        return;
+    }
+    if (!uploadMips(texture, mip, mip)) return;
+    if (mip > static_cast<int>(texture.props_.baseMip)) submitStep(texture, StepMip, mip - 1);
+    else finishChain(texture);
+}
+
+// ============================================================ frame work
+
+void TextureSystem::beginFrame(uint64_t frame) {
+    frame_.store(frame, std::memory_order_relaxed);
+    frameBytes_.store(0, std::memory_order_relaxed);
+    std::vector<Deferred> resume;
+    {
+        std::lock_guard<std::mutex> lock(deferredMutex_);
+        resume.swap(deferred_);
+    }
+    // The budget lets a few of them through; the rest are deferred again by their own job.
+    for (const Deferred& item : resume) {
+        item.texture->pendingJobs_.fetch_add(1);
+        item.texture->job_ = {this, item.texture, StepMip, item.mip};
+        config_.core->Submit(&TextureSystem::runJob, &item.texture->job_, priorityFor(*item.texture), nullptr);
+        item.texture->pendingJobs_.fetch_sub(1);
+    }
+    pump();
+}
+
+void TextureSystem::pump() {
+    {
+        std::lock_guard<std::mutex> lock(publicationMutex_);
+        for (size_t i = 0; i < publications_.size();) {
+            if (!uploader().isComplete(publications_[i].fence)) {
+                i++;
+                continue;
+            }
+            publications_[i].texture->publish(publications_[i].firstMip);
+            publications_[i].texture->pendingPublications_.fetch_sub(1);
+            publications_.erase(publications_.begin() + static_cast<ptrdiff_t>(i));   // in order: a texture's earlier publication goes first
+        }
+    }
+    sweep();
+}
+
+void TextureSystem::sweep() {
+    const uint64_t now = frame_.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < textures_.size();) {
+        Texture& texture = *textures_[i];
+        const uint64_t bound = texture.lastBoundFrame_.load(std::memory_order_relaxed);
+        const bool idle = texture.pendingJobs_.load() == 0 && texture.pendingPublications_.load() == 0;
+        // Draws recorded up to kBoundGraceFrames ago may still be executing on the GPU.
+        const bool unused = now >= texture.deadFrame_ + kBoundGraceFrames && (bound == 0 || now >= bound + kBoundGraceFrames);
+        if (!texture.dead_.load() || !idle || !unused) {
+            i++;
+            continue;
+        }
+        if (texture.front_) texture.front_->textureDestroyed();
+        byName_.erase(texture.name_);
+        textures_[i] = std::move(textures_.back());
+        textures_.pop_back();
+    }
+}
+
+void TextureSystem::release(Texture* texture) {
+    if (texture->release() > 0) return;
+    if (texture->headerReady() && (texture->props_.flags & VtfFlag::ImmediateCleanup)) removeIfUnreferenced(texture);
+}
+
+void TextureSystem::removeIfUnreferenced(Texture* texture) {
+    if (texture->refCount() > 0 || texture->dead_.load()) return;
+    texture->deadFrame_ = frame_.load(std::memory_order_relaxed);
+    texture->dead_.store(true);
+}
+
+bool TextureSystem::waitForIdle(uint32_t timeoutMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        beginFrame(frame_.load() + 1);
+        bool publicationsDone;
+        {
+            std::lock_guard<std::mutex> lock(publicationMutex_);
+            publicationsDone = publications_.empty();
+        }
+        if (activeChains_.load() == 0 && publicationsDone) return true;
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+TextureStats TextureSystem::stats() const {
+    TextureStats result;
+    result.texturesLoaded = loaded_.load();
+    result.texturesFailed = failed_.load();
+    result.mipsUploaded = mipsUploaded_.load();
+    result.bytesUploaded = bytesUploaded_.load();
+    result.jobsDeferred = deferredCount_.load();
+    result.chainsActive = activeChains_.load();
+    return result;
+}
+
+TextureSystem::~TextureSystem() {
+    waitForIdle(30000);
+    config_.uploader->waitIdle();
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& texture : textures_)
+        if (texture->front_) texture->front_->textureDestroyed();
+}
+
+}   // namespace g64tex
