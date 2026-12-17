@@ -75,13 +75,16 @@ void compareGamemodeAndLegacy(const SubsystemContext& context) {
               "\t\t\"2\"\t{ \"name\" \"tg_skipped\" \"dontcreate\" \"1\" }\n"
               "\t\t\"3\"\t{ \"name\" \"x\" }\n"
               "\t\t\"4\"\t{ \"name\" \"bad name\" }\n"
-              "\t\t\"5\"\t{ \"text\" \"no name\" }\n\t}\n}\n");
+              "\t\t\"5\"\t{ \"text\" \"no name\" }\n"
+              "\t\t\"6\"\t{ \"name\" \"tg_local_var\" \"default\" \"5\" \"replicate\" \"0\" }\n"
+              "\t\t\"7\"\t{ \"name\" \"tg_taken_var\" \"default\" \"9\" }\n"
+              "\t\t\"8\"\t{ \"name\" \"tg_taken_command\" }\n\t}\n}\n");
     writeFile(folder / "gamemodes" / "NoInfo" / "other.txt", "x");   // a folder without an info file is no gamemode
     writeFile(folder / "gamemodes" / "UpperCase" / "uppercase.txt", "\"uppercase\"\n{\n\t\"title\"\t\"Upper\"\n}\n");
 
     const std::string gameFolder = lowerCase(folder.string());
-    const FakeConsole console(context.stock);
-    const FakeGame game(stockApi, gameFolder);
+    const InstalledGame stockGame(context.stock, stockApi, gameFolder, kFakeContentFolder);
+    const InstalledGame oursGame(context.ours, oursApi, gameFolder, kFakeContentFolder);
     for (const Api* api : {&stockApi, &oursApi}) {
         api->addSearchPath(folder.string(), "MOD", AddType::ToHead);
         api->addSearchPath(folder.string(), "GAME", AddType::ToHead);
@@ -103,8 +106,24 @@ void compareGamemodeAndLegacy(const SubsystemContext& context) {
     }
     for (const char* pathId : {"GAME", "thirdparty"})
         expectText(searchPathsOf(oursApi, pathId), searchPathsOf(stockApi, pathId), std::string("LegacyAddons: the ") + pathId + " search paths");
-    // Gamemode slot 2 lists gamemodes/*.
+    // Gamemode slot 2 lists gamemodes/*, and registers the console variables of the settings blocks: the same lookups and registrations.
+    for (const Module* module : {&context.stock, &context.ours}) {
+        module->observer->console.addForeignVariable("tg_taken_var");
+        module->observer->console.addForeignCommand("tg_taken_command");
+        module->observer->log.clear();
+    }
     onBoth("Gamemode Scan", stockGamemode, oursGamemode, [&](void* object) { callSubsystem<void>(object, 2); });
+    expectSameCalls(context.stock.observer->log, context.ours.observer->log, "Gamemode: the scan asks the console for the same names and registers the same variables");
+    const auto registeredLine = [&](const std::string& name) {
+        for (const std::string& line : context.ours.observer->log.lines)
+            if (line.find("registered variable \"" + name + "\"") != std::string::npos) return line;
+        return std::string();
+    };
+    expectText(registeredLine("tg_ok_var"), "  registered variable \"tg_ok_var\" default \"1\" flags 0x82180 help \"h\"", "Gamemode: a settings block becomes a replicated variable");
+    expectText(registeredLine("tg_local_var"), "  registered variable \"tg_local_var\" default \"5\" flags 0x80180 help \"\"", "Gamemode: replicate 0 leaves the replicate flag out");
+    expect(registeredLine("tg_taken_var").empty() && registeredLine("tg_taken_command").empty() && registeredLine("tg_skipped").empty() && registeredLine("x").empty() &&
+               registeredLine("bad name").empty(),
+           "Gamemode: names that exist, are refused or are marked dontcreate are not registered");
     const std::vector<GamemodeRecord> stockList = readGamemodeList(stockGamemode);
     const std::vector<GamemodeRecord> oursList = readGamemodeList(oursGamemode);
     expect(stockList == oursList, "Gamemode: the list holds the same records, in the same order");

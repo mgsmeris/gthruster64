@@ -44,67 +44,51 @@ inline std::string searchPathsOf(const Api& api, const char* pathId) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// What the stock objects take from the engine and the test has to provide.
+// What the DLL objects take from the engine: each loaded DLL is connected to a recording console (fstest_fakes.inc), and a game
+// interface can be handed over through slot 113 of the file system.
 
-// A console system and a game interface whose every method returns a pointer to one dummy object: FindVar and FindCommand find
-// something, so a gamemode's console variables count as registered and nothing is created, and a console variable reference
-// resolves to the dummy, which swallows SetValue.
-inline void* fakeEngineMethod(void*);
-struct FakeEngineObject {
-    void** vtable;
-};
-inline FakeEngineObject g_fakeEngineObject;
-inline void* fakeEngineMethod(void*) { return &g_fakeEngineObject; }
+constexpr const char* kFakeContentFolder = "C:\\g64fake\\content";
 
-constexpr size_t kStockConsolePointer = 0xE4D50;       // the stock DLL's exported pointer to the console system (RVA of the global in .data)
-constexpr size_t kStockConsoleInternalPointer = 0xE4D58;   // the copy its own code reads
-
-class FakeConsole {
+// Hands a recording game interface to the DLL for the lifetime of the object.
+class InstalledGame {
 public:
-    explicit FakeConsole(const Module& stock)
-        : slot_(reinterpret_cast<void**>(reinterpret_cast<char*>(stock.handle) + kStockConsolePointer)), internalSlot_(slot_ + (kStockConsoleInternalPointer - kStockConsolePointer) / sizeof(void*)),
-          saved_(*slot_), savedInternal_(*internalSlot_) {
-        for (void*& method : methods_) method = reinterpret_cast<void*>(&fakeEngineMethod);
-        g_fakeEngineObject.vtable = methods_;
-        *slot_ = &g_fakeEngineObject;
-        *internalSlot_ = &g_fakeEngineObject;
+    InstalledGame(const Module& module, const Api& api, const std::string& gameFolder, const std::string& contentFolder) : module_(module), api_(api) {
+        module_.observer->game = std::make_unique<RecordingGame>(module_.observer->log, gameFolder, contentFolder);
+        api_.callMain<void>(slot::SetGlobal113, module_.observer->game->pointer());
     }
-    ~FakeConsole() {
-        *slot_ = saved_;
-        *internalSlot_ = savedInternal_;
+    ~InstalledGame() {
+        api_.callMain<void>(slot::SetGlobal113, static_cast<void*>(nullptr));
+        module_.observer->game.reset();
     }
-    FakeConsole(const FakeConsole&) = delete;
-    FakeConsole& operator=(const FakeConsole&) = delete;
+    InstalledGame(const InstalledGame&) = delete;
+    InstalledGame& operator=(const InstalledGame&) = delete;
 
 private:
-    void** slot_;
-    void** internalSlot_;
-    void* saved_;
-    void* savedInternal_;
-    void* methods_[64];
-};
-
-// The game interface the stock objects ask for the game folder (slot 113 of the file system hands it over). Method 1 returns the
-// folder; the other methods are the game's script interface and are never reached by the calls the tests make.
-class FakeGame {
-public:
-    FakeGame(const Api& stockApi, std::string folder) : api_(stockApi), folder_(std::move(folder)) {
-        for (void*& method : methods_) method = nullptr;
-        methods_[1] = reinterpret_cast<void*>(&folderOf);
-        object_.vtable = methods_;
-        g_folder = &folder_;
-        api_.callMain<void>(slot::SetGlobal113, static_cast<void*>(&object_));
-    }
-    ~FakeGame() { api_.callMain<void>(slot::SetGlobal113, static_cast<void*>(nullptr)); }
-    FakeGame(const FakeGame&) = delete;
-    FakeGame& operator=(const FakeGame&) = delete;
-
-private:
-    static inline const std::string* g_folder = nullptr;
-    static const char* folderOf(void*) { return g_folder->c_str(); }
-
+    const Module& module_;
     const Api& api_;
-    std::string folder_;
-    FakeEngineObject object_;
-    void* methods_[16];
 };
+
+// SetValue(const char*) on a console variable object: slot 2 of its IConVar part at +0x30.
+inline void setVariable(void* variable, const char* text) {
+    void* const iconvar = static_cast<char*>(variable) + 0x30;
+    reinterpret_cast<void (*)(void*, const char*)>((*static_cast<void***>(iconvar))[2])(iconvar, text);
+}
+
+// The text the variable holds now (the string pointer at +0x48).
+inline std::string variableText(const void* variable) { return textAt(*reinterpret_cast<const char* const*>(static_cast<const char*>(variable) + 0x48)); }
+
+// The two DLLs made the same calls in the same order; on a difference the first lines that differ are printed.
+inline void expectSameCalls(const CallLog& stock, const CallLog& ours, const std::string& what) {
+    const size_t common = std::min(stock.lines.size(), ours.lines.size());
+    size_t first = 0;
+    while (first < common && stock.lines[first] == ours.lines[first]) ++first;
+    const bool same = first == common && stock.lines.size() == ours.lines.size();
+    if (!same) {
+        printf("    calls differ at line %zu of %zu (stock) / %zu (ours)\n", first, stock.lines.size(), ours.lines.size());
+        for (size_t line = first; line < first + 3; ++line) {
+            if (line < stock.lines.size()) printf("      stock: %s\n", stock.lines[line].c_str());
+            if (line < ours.lines.size()) printf("      ours : %s\n", ours.lines[line].c_str());
+        }
+    }
+    expect(same, what);
+}

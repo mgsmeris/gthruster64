@@ -30,6 +30,7 @@
 #include <type_traits>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -318,15 +319,21 @@ Tree buildTree() {
 
 using CreateInterfaceFn = void* (*)(const char*, int*);
 
+#include "fstest_fakes.inc"
+
 struct Module {
     HMODULE handle = nullptr;
     Api* api = nullptr;
+    Observer* observer = nullptr;   // what the DLL was connected to; never freed, like the Api
     std::string error;
 };
 
-void* ignoreFactory(const char*, int* returnCode) {
-    if (returnCode) *returnCode = 1;
-    return nullptr;
+// The factory the DLL under test is connected with: the engine's console is the one interface it asks for.
+Observer* g_connectingObserver = nullptr;
+void* consoleFactory(const char* name, int* returnCode) {
+    const bool wanted = g_connectingObserver && name && std::strcmp(name, "VEngineCvar004") == 0;
+    if (returnCode) *returnCode = wanted ? 0 : 1;
+    return wanted ? g_connectingObserver->console.pointer() : nullptr;
 }
 
 int callGuarded(void (*function)(void*), void* argument) {
@@ -339,7 +346,7 @@ int callGuarded(void (*function)(void*), void* argument) {
 }
 
 void connectAndInit(void* main) {
-    conform::vcall<bool>(main, conform::M_Connect, reinterpret_cast<void*>(&ignoreFactory));
+    conform::vcall<bool>(main, conform::M_Connect, reinterpret_cast<void*>(&consoleFactory));
     conform::vcall<int>(main, conform::M_Init);
 }
 
@@ -362,7 +369,12 @@ bool loadModule(const std::string& dll, const std::string& dependencyDirectory, 
         out.error = "CreateInterface did not serve both interfaces";
         return false;
     }
-    if (const int exception = callGuarded(connectAndInit, main)) {
+    out.observer = new Observer();
+    g_connectingObserver = out.observer;
+    const int exception = callGuarded(connectAndInit, main);
+    g_connectingObserver = nullptr;
+    out.observer->loadLog = out.observer->log.lines;
+    if (exception) {
         out.error = "Connect/Init raised exception " + std::to_string(exception);
         return false;
     }
@@ -1532,7 +1544,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
         Api onlyStockApi(stock.api->main(), stock.api->base());
         Api onlyOursApi(ours.api->main(), ours.api->base());
         compareBuildSearchPaths(onlyStockApi, onlyOursApi, stockDirectory);
-        compareSubsystems({stock, onlyStockApi, onlyOursApi, fs::path(stockDirectory).parent_path().parent_path(), stockDirectory});
+        compareSubsystems({stock, ours, onlyStockApi, onlyOursApi, fs::path(stockDirectory).parent_path().parent_path(), stockDirectory});
         return;
     }
     recordAndReplay("search paths, loose files and VPK", runScenario, 1000, stock, ours, tree, scratchDirectory);
@@ -1581,7 +1593,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
     }
     compareBuildSearchPaths(stockApi, oursApi, stockDirectory);   // last: it replaces the search paths of both DLLs
     const fs::path installFolder = fs::path(stockDirectory).parent_path().parent_path();
-    if (fs::exists(installFolder / "garrysmod" / "gameinfo.txt")) compareSubsystems({stock, stockApi, oursApi, installFolder, stockDirectory});
+    if (fs::exists(installFolder / "garrysmod" / "gameinfo.txt")) compareSubsystems({stock, ours, stockApi, oursApi, installFolder, stockDirectory});
 }
 
 // ---------------------------------------------------------------------------------------------

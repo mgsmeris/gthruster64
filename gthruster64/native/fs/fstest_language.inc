@@ -26,7 +26,6 @@ LocalizeResult localizeWith(void* object, const char* key, int count) {
 
 void compareLanguage(const SubsystemContext& context) {
     section("Language object compared with the stock object");
-    const FakeConsole console(context.stock);
     void* const stock = context.stockApi.callMain<void*>(slot::GetLanguage);
     void* const ours = context.oursApi.callMain<void*>(slot::GetLanguage);
     expectEqual(stringAt(stock, 0x18), stringAt(ours, 0x18), "Language: the code starts the same");
