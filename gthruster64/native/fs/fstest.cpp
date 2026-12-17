@@ -14,6 +14,7 @@
 #include "abi.h"
 #include "fixtures.h"
 #include "fsreplay.h"
+#include "memory_files.h"
 #include "fstrace.h"
 
 #include <algorithm>
@@ -22,6 +23,10 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <iterator>
+#include <sys/stat.h>
+#include <type_traits>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -722,6 +727,8 @@ struct CallbackLog {
     std::atomic<int> lastBytes{-1};
     std::atomic<int> lastStatus{99};
     std::atomic<void*> lastContext{nullptr};
+    std::atomic<void*> lastData{nullptr};
+    std::atomic<int> firstByte{-1};   // the first byte at request.data when the callback ran
 };
 CallbackLog g_callbacks;
 
@@ -729,6 +736,8 @@ void recordCallback(const FileAsyncRequest& request, int bytesRead, AsyncStatus 
     g_callbacks.lastBytes = bytesRead;
     g_callbacks.lastStatus = static_cast<int>(status);
     g_callbacks.lastContext = request.context;
+    g_callbacks.lastData = request.data;
+    g_callbacks.firstByte = request.data && bytesRead > 0 ? static_cast<unsigned char>(*static_cast<const char*>(request.data)) : -1;
     ++g_callbacks.calls;
 }
 
@@ -784,6 +793,22 @@ void testAsync(const Api& api, const Tree& tree) {
     asyncRead(api, request, &control);
     expect(g_callbacks.calls == 1 && g_callbacks.lastBytes == 60 && g_callbacks.lastStatus == kOk && g_callbacks.lastContext == &own, "the callback gets the byte count, status and context");
     expect(std::memcmp(own.data(), patternBytes(1000, 1).data() + 900, 60) == 0 && own[60] == 'z', "a caller buffer, offset and length");
+    expect(g_callbacks.lastData == own.data() && g_callbacks.firstByte == static_cast<unsigned char>(own[0]), "the callback sees request.data: the caller's buffer, already filled");
+    api.callMain<void>(slot::AsyncRelease, control);
+
+    request = makeRequest("bin.dat", kAsyncAllocNoFree);
+    request.callback = &recordCallback;
+    g_callbacks.calls = 0;
+    g_callbacks.lastData = nullptr;
+    control = nullptr;
+    asyncRead(api, request, &control);
+    finishJob(api, control);
+    for (int wait = 0; wait < 1000 && g_callbacks.calls == 0; ++wait) Sleep(1);
+    api.callMain<int>(slot::AsyncGetResult, control, &data, &size);
+    expect(g_callbacks.calls == 1 && g_callbacks.lastBytes == 1000 && g_callbacks.lastData == data && data != nullptr,
+           "the callback of an allocating read sees request.data: the buffer the read allocated, and its byte count");
+    expect(g_callbacks.firstByte == static_cast<unsigned char>(patternBytes(1000, 1)[0]), "with the data already in it");
+    api.callMain<void>(slot::FreeOptimalReadBuffer, data);
     api.callMain<void>(slot::AsyncRelease, control);
 
     request = makeRequest("big/blob.bin", 0);
@@ -1158,7 +1183,7 @@ void testSmallSlots(const Api& api, const Tree& tree) {
 
     api.addSearchPath(tree.loose, "SMALL");
     expect(api.callMain<bool>(slot::IsFileImmediatelyAvailable, "a.txt", "SMALL"), "a loose file is immediately available");
-    expect(!api.callMain<bool>(slot::IsFileImmediatelyAvailable, "missing.txt", "SMALL"), "a missing file is not");
+    expect(api.callMain<bool>(slot::IsFileImmediatelyAvailable, "missing.txt", "SMALL"), "the stock slot answers true for every name");
 
     const int before = api.callMain<int>(slot::GenerationCounterGet);
     expectEqual(api.callMain<int>(slot::GenerationCounterIncrement), before + 1, "the generation counter increments");
@@ -1201,9 +1226,9 @@ void testInterface(Module& module) {
 
     // An unimplemented slot returns its failure value whatever the arguments; the stock count of slots keeps
     // callers that use higher slots from reading past the table.
-    expectEqual(conform::vcall<int64_t>(main, 15, "x", "y"), int64_t{0}, "RemoveFile (15) fails with 0");
-    expectEqual(conform::vcall<int64_t>(main, 38, "x", "y", 1, 1, nullptr), static_cast<int64_t>(AsyncStatus::Failure), "AsyncAppend (38) fails with FSASYNC_ERR_FAILURE");
-    expectEqual(conform::vcall<int64_t>(main, 143), int64_t{0}, "slot 143 fails with 0");
+    expectEqual(conform::vcall<int64_t>(main, 14, "x", "y"), int64_t{0}, "AddPackFile (14) fails with 0");
+    expectEqual(conform::vcall<int64_t>(main, 87), int64_t{0}, "BeginMapAccess (87) fails with 0");
+    expectEqual(conform::vcall<int64_t>(main, 122, "x", "y"), int64_t{0}, "BuildSearchPaths (122) fails with 0");
     expectEqual(conform::vcall<int64_t>(base, 16, "a", "b", "c"), int64_t{0}, "UnzipFile (base 16) fails with 0");
 }
 
@@ -1486,6 +1511,8 @@ void runMapScenario(const Api& api, const Tree& tree) {
     api.callMain<void>(slot::RemoveSearchPaths, "MAPS");
 }
 // Records the scenario on the stock DLL, replays it on ours.
+void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree);
+
 void testConformance(Module& ours, const std::string& stockDirectory, const Tree& tree, const std::string& scratchDirectory) {
     section("conformance against the stock DLL");
     const std::string stockDll = stockDirectory + "\\filesystem_stdio.dll";
@@ -1506,6 +1533,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
     // The stock DLL on the same tree, for the pieces the harness cannot carry.
     Api stockApi(stock.api->main(), stock.api->base());
     Api oursApi(ours.api->main(), ours.api->base());
+    compareWithStock(stockApi, oursApi, tree);
     section("ReadFile / WriteFile compared with the stock DLL");
     for (const char* name : {"bin.dat", "crlf.txt", "a.txt", "empty.txt", "missing.txt", "models/a.mdl"}) {
         for (unsigned char flags : {static_cast<unsigned char>(0), static_cast<unsigned char>(UtlBuffer::kText),
@@ -1544,6 +1572,541 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
             expect(stockResult == oursResult && stockFile == oursFile, what);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Milestone 3: the remaining slots.
+
+std::string readAllOf(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+struct FakeBacking : MemoryFileBacking {
+    std::string name;
+    std::string bytes;
+    int finalReleases = 0;
+};
+
+void fakeDestroy(void*, unsigned) {}
+bool fakeFinalRelease(void* self) {
+    ++static_cast<FakeBacking*>(static_cast<MemoryFileBacking*>(self))->finalReleases;
+    return false;
+}
+void* g_fakeVtable[] = {reinterpret_cast<void*>(&fakeDestroy), reinterpret_cast<void*>(&fakeFinalRelease)};
+
+void makeFake(FakeBacking& fake, const char* name, const std::string& bytes, int length) {
+    fake.vtable = g_fakeVtable;
+    fake.references = 1;
+    fake.fileSystem = nullptr;
+    fake.registrations = 0;
+    fake.name = name;
+    fake.bytes = bytes;
+    fake.fileName = fake.name.c_str();
+    fake.data = fake.bytes.data();
+    fake.length = length;
+}
+
+void testFileManagement(const Api& api, const Tree& tree) {
+    section("file management: create, rename, remove, times, attributes");
+    const std::string dir = tree.root + "\\m3";
+    fs::create_directories(dir);
+    api.addSearchPath(dir, "M3");
+
+    api.callMain<void>(slot::CreateDirHierarchy, "one/two/three", "M3");
+    expect(fs::is_directory(dir + "\\one\\two\\three"), "CreateDirHierarchy builds every level");
+    expect(api.callMain<bool>(slot::IsDirectory, "one/two", "M3"), "and they are visible as directories");
+    api.callMain<void>(slot::CreateDirHierarchy, "one/two/three", "M3");
+    api.callMain<void>(slot::CreateDirHierarchy, "../escape", "M3");
+    expect(!fs::exists(tree.root + "\\escape"), "a name that steps out of the write path creates nothing");
+    api.callMain<void>(slot::CreateDirHierarchy, "//M3/viaid/x", nullptr);
+    expect(fs::is_directory(dir + "\\viaid\\x"), "a //id/ prefix names the path ID");
+
+    void* file = api.open("one/f.txt", "wb", "M3");
+    expect(file != nullptr, "write a file");
+    api.write("hello", 5, file);
+    api.close(file);
+    expect(api.callMain<bool>(slot::RenameFile, "one/f.txt", "one/two/g.txt", "M3"), "RenameFile");
+    expect(!fs::exists(dir + "\\one\\f.txt") && fs::exists(dir + "\\one\\two\\g.txt"), "the file moved");
+    expect(api.callMain<bool>(slot::RenameFile, "one/two/g.txt", "fresh/deep/h.txt", "M3") && fs::exists(dir + "\\fresh\\deep\\h.txt"),
+           "RenameFile creates the destination directory");
+    expect(!api.callMain<bool>(slot::RenameFile, "nothing.txt", "x.txt", "M3"), "RenameFile of a missing file fails");
+
+    expect(api.callMain<bool>(slot::RemoveFile, "fresh/deep/h.txt", "M3") && !fs::exists(dir + "\\fresh\\deep\\h.txt"), "RemoveFile removes a file");
+    expect(!api.callMain<bool>(slot::RemoveFile, "fresh/deep/h.txt", "M3"), "and fails the second time");
+    expect(api.callMain<bool>(slot::RemoveFile, "fresh/deep", "M3") && !fs::exists(dir + "\\fresh\\deep"), "RemoveFile removes an empty directory");
+    expect(!api.callMain<bool>(slot::RemoveFile, "../m3escape", "M3"), "RemoveFile refuses a name that steps out");
+
+    api.callMain<void>(slot::CreateDirHierarchy, "stamp", "M3");
+    file = api.open("stamp/t.txt", "wb", "M3");
+    api.write("x", 1, file);
+    api.close(file);
+    const long when = api.callBase<long>(baseslot::GetFileTime, "stamp/t.txt", "M3");
+    expect(when > 1600000000 && std::abs(static_cast<long long>(when) - static_cast<long long>(time(nullptr))) < 3600, "GetFileTime is a recent unix time");
+    expectEqual(api.callBase<long>(baseslot::GetFileTime, "stamp/none.txt", "M3"), 0L, "GetFileTime of a missing file is 0");
+    char text[64];
+    const char* formatted = api.callMain<const char*>(slot::FileTimeToString, text, static_cast<int>(sizeof text), 86400L * 365);
+    expect(formatted == text && std::strlen(text) == 24, "FileTimeToString: ctime text without the line feed");
+
+    expect(api.callBase<bool>(baseslot::IsFileWritable, "stamp/t.txt", "M3"), "a new file is writable");
+    expect(api.callBase<bool>(baseslot::SetFileWritable, "stamp/t.txt", false, "M3") && !api.callBase<bool>(baseslot::IsFileWritable, "stamp/t.txt", "M3"), "SetFileWritable(false)");
+    expect(api.callBase<bool>(baseslot::SetFileWritable, "stamp/t.txt", true, "M3") && api.callBase<bool>(baseslot::IsFileWritable, "stamp/t.txt", "M3"), "and back");
+    expect(!api.callBase<bool>(baseslot::IsFileWritable, "stamp/none.txt", "M3"), "a missing file is not writable");
+    expect(api.callBase<bool>(baseslot::Precache, "stamp/t.txt", "M3") && !api.callBase<bool>(baseslot::Precache, "stamp/none.txt", "M3"), "Precache");
+
+    char list[512];
+    const int length = api.callMain<int>(slot::GetSearchPath, "M3", false, list, static_cast<int>(sizeof list));
+    expect(length == static_cast<int>(std::strlen(list)) + 1 && std::string(list) == lowerCase(dir) + "\\", "GetSearchPath lists the path of the ID, lower case with a trailing separator");
+    expect(api.callMain<int>(slot::GetSearchPath, "NOSUCH", false, list, static_cast<int>(sizeof list)) == 1 && list[0] == '\0', "an empty string for an unknown ID");
+    char tiny[4];
+    api.callMain<int>(slot::GetSearchPath, "M3", false, tiny, static_cast<int>(sizeof tiny));
+    expectEqual(std::string(tiny), lowerCase(dir).substr(0, 3), "GetSearchPath cuts to the buffer");
+
+    section("FPrintf, file names, path fix-up, ReadFileEx, OpenEx");
+    file = api.open("stamp/p.txt", "wb", "M3");
+    expectEqual(api.callMain<int>(slot::FPrintf, file, "%s=%d;", "value", 42), 9, "FPrintf returns the byte count");
+    api.close(file);
+    expectText(readAllOf(dir + "\\stamp\\p.txt"), "value=42;", "FPrintf wrote the text");
+
+    const auto findOrAdd = [&](const char* name) { return api.callMain<uint32_t>(slot::FindOrAddFileName, name); };
+    const uint32_t first = findOrAdd("models/props/crate.mdl");
+    expect(first != 0 && findOrAdd("MODELS\\props\\CRATE.mdl") == first, "FindOrAddFileName: same name, any case or slash, same handle");
+    expect(findOrAdd("models/props/other.mdl") != first, "another file gets another handle");
+    expectEqual(api.callMain<int>(slot::GetPathIndex, &first), static_cast<int>(first & 0xFFFF), "GetPathIndex is the directory part");
+    expectEqual(api.callMain<uint32_t>(slot::FindFileName, "models/props/crate.mdl"), first, "FindFileName finds it");
+    expectEqual(api.callMain<uint32_t>(slot::FindFileName, "never/added.mdl"), 0u, "and answers 0 for an unknown name");
+    char name[128];
+    const uint32_t zeroHandle = 0;
+    expect(api.callMain<bool>(slot::String, &first, name, static_cast<int>(sizeof name)) && std::string(name) == "models\\props\\crate.mdl", "String gives the name back with backslashes");
+    expect(!api.callMain<bool>(slot::String, &first, name, 5), "String refuses a buffer that is too small");
+    expect(!api.callMain<bool>(slot::String, &zeroHandle, name, static_cast<int>(sizeof name)), "and handle 0");
+
+    char fixed[128];
+    expect(api.callMain<bool>(slot::FixUpPath, "Models/Props//Crate.MDL", fixed, static_cast<int>(sizeof fixed)) && std::string(fixed) == "models\\props\\crate.mdl", "FixUpPath: backslashes, one separator, lower case");
+    expect(!api.callMain<bool>(slot::FixUpPath, "Models/Props//Crate.MDL", fixed, 8), "FixUpPath with a small buffer");
+
+    api.addSearchPath(tree.loose, "SMALL");
+    void* data = nullptr;
+    int bytes = api.callMain<int>(slot::ReadFileEx, "a.txt", "SMALL", &data, true, false, 0, 0, nullptr);
+    expect(bytes > 0 && data && static_cast<char*>(data)[bytes] == '\0' && api.sizeOf("a.txt", "SMALL") == static_cast<unsigned>(bytes), "ReadFileEx reads the file and terminates it");
+    std::free(data);   // a plain allocation: the game allocator, which is the C runtime without tier0
+    data = nullptr;
+    bytes = api.callMain<int>(slot::ReadFileEx, "bin.dat", "SMALL", &data, false, true, 100, 10, nullptr);
+    expect(bytes == 100 && data && std::memcmp(data, patternBytes(1000, 1).data() + 10, 100) == 0, "with a limit, a start and an optimal buffer");
+    api.callMain<void>(slot::FreeOptimalReadBuffer, data);
+    data = nullptr;
+    expectEqual(api.callMain<int>(slot::ReadFileEx, "missing.txt", "SMALL", &data, false, false, 0, 0, nullptr), 0, "ReadFileEx of a missing file");
+
+    char* resolved = reinterpret_cast<char*>(1);
+    void* handle = api.callMain<void*>(slot::OpenEx, "a.txt", "rb", 0u, "SMALL", &resolved);
+    expect(handle != nullptr && resolved && fs::path(resolved).filename() == "a.txt" && fs::exists(resolved), "OpenEx reports the full path it opened");
+    api.close(handle);
+    std::free(resolved);
+    resolved = reinterpret_cast<char*>(1);
+    expect(api.callMain<void*>(slot::OpenEx, "missing.txt", "rb", 0u, "SMALL", &resolved) == nullptr && resolved == nullptr, "OpenEx of a missing file gives no name");
+
+    unsigned a = 0, b = 0, c = 0;
+    expect(!api.callMain<bool>(slot::GetOptimalIOConstraints, nullptr, &a, &b, &c) && a == 1 && b == 1 && c == 1, "GetOptimalIOConstraints: no constraint");
+    float progress = 1.0f;
+    bool complete = false;
+    expect(api.callMain<bool>(slot::GetWaitForResourcesProgress, 0, &progress, &complete) && progress == 0.0f && complete, "GetWaitForResourcesProgress: complete");
+    expectEqual(api.callMain<int>(slot::WaitForResources, "x"), 1, "WaitForResources");
+    expectEqual(api.callMain<int>(slot::GetDVDMode), 0, "GetDVDMode");
+    void* reload = reinterpret_cast<void*>(1);
+    api.callMain<void>(slot::RegisterFileWhitelist, nullptr, &reload);
+    expect(reload == nullptr, "RegisterFileWhitelist clears the reload list");
+    api.callMain<void>(slot::SetWhitelistSpewFlags, 5);
+    expectEqual(api.callMain<int>(slot::GetWhitelistSpewFlags), 5, "the whitelist spew flags read back");
+    api.callMain<void>(slot::SetWarningLevel, 2);
+    api.callMain<void>(slot::AddLoggingFunc, reinterpret_cast<void*>(0x10));
+    api.callMain<void>(slot::RemoveLoggingFunc, reinterpret_cast<void*>(0x10));
+
+    void* module = api.callMain<void*>(slot::LoadModule, "kernel32.dll", "NOSUCH", false);
+    expect(module != nullptr, "LoadModule falls back to the bare name");
+    api.callMain<void>(slot::UnloadModule, module);
+    expect(api.callMain<void*>(slot::LoadModule, "no_such_module_here.dll", "M3", false) == nullptr, "LoadModule of a missing module");
+    api.callMain<void>(slot::RemoveSearchPaths, "SMALL");
+}
+
+void testMemoryFiles(const Api& api, const Tree& tree) {
+    section("memory files and file caches");
+    FakeBacking one;
+    makeFake(one, "scripts\\fake.txt", "in memory", 9);
+    FakeBacking* existing = reinterpret_cast<FakeBacking*>(1);
+    expect(api.callMain<bool>(slot::RegisterMemoryFile, &one, &existing) && existing == nullptr, "RegisterMemoryFile");
+    expectEqual(one.registrations, 1, "one registration");
+    void* file = api.open("scripts/fake.txt", "rb", nullptr);
+    expect(file != nullptr && api.sizeOfHandle(file) == 9, "Open finds it by name, without a path ID");
+    char buffer[16] = {};
+    expectEqual(api.read(buffer, 9, file), 9, "reading it");
+    expectEqual(std::string(buffer), std::string("in memory"), "gives the registered bytes");
+    api.seek(file, 3, SeekOrigin::Head);
+    expectEqual(api.read(buffer, 4, file), 4, "after a seek");
+    api.close(file);
+    expectEqual(one.references, 2L, "a closed file gives its reference back (the creator's and the registry's remain)");
+    file = api.open("scripts/fake.txt", "rb", "GAME");
+    expect(file != nullptr, "also under the GAME path ID");
+    if (file) api.close(file);
+    expect(api.open("scripts/fake.txt", "rb", "M3") == nullptr, "but not under another");
+
+    FakeBacking two;
+    makeFake(two, "scripts\\fake.txt", "other", 5);
+    existing = nullptr;
+    expect(!api.callMain<bool>(slot::RegisterMemoryFile, &two, &existing) && existing == &one, "a second backing with the same name reports the first");
+    expectEqual(one.registrations, 2, "and counts as a registration of it");
+    api.callMain<void>(slot::UnregisterMemoryFile, &one);
+    api.callMain<void>(slot::UnregisterMemoryFile, &one);
+    expect(api.open("scripts/fake.txt", "rb", nullptr) == nullptr, "after the last unregistration the name is gone");
+
+    FakeBacking hidden;
+    makeFake(hidden, "scripts\\hidden.txt", "", -1);
+    existing = nullptr;
+    api.callMain<bool>(slot::RegisterMemoryFile, &hidden, &existing);
+    fs::create_directories(tree.loose + "\\scripts");
+    writeFile(fs::path(tree.loose) / "scripts" / "hidden.txt", "on disk");
+    api.addSearchPath(tree.loose, "GAME");
+    expect(api.open("scripts/hidden.txt", "rb", nullptr) == nullptr, "a backing of length -1 hides the file on disk");
+    api.callMain<void>(slot::UnregisterMemoryFile, &hidden);
+    void* disk = api.open("scripts/hidden.txt", "rb", nullptr);
+    expect(disk != nullptr, "and unregistering shows it again");
+    if (disk) api.close(disk);
+
+    void* cache = api.callMain<void*>(slot::CreateFileCache);
+    expect(cache != nullptr, "CreateFileCache");
+    const char* names[] = {"a.txt", "missing.txt", "models/a.mdl"};
+    api.callMain<void>(slot::AddFilesToFileCache, cache, names, 3, "GAME");
+    for (int wait = 0; wait < 5000 && !api.callMain<bool>(slot::IsFileCacheLoaded, cache); ++wait) Sleep(1);
+    expect(api.callMain<bool>(slot::IsFileCacheLoaded, cache), "the file cache finishes loading");
+    expect(api.callMain<bool>(slot::IsFileCacheFileLoaded, cache, "a.txt") && api.callMain<bool>(slot::IsFileCacheFileLoaded, cache, "models/a.mdl"), "its files are registered");
+    file = api.open("models/a.mdl", "rb", nullptr);
+    expect(file != nullptr && api.sizeOfHandle(file) == 5000, "Open serves a cached file");
+    if (file) {
+        std::string content(5000, '\0');
+        api.read(content.data(), 5000, file);
+        expect(content == tree.packModel, "with its bytes");
+        api.close(file);
+    }
+    api.callMain<void>(slot::NotifyFileUnloaded, "a.txt", "GAME");
+    api.callMain<void>(slot::DestroyFileCache, cache);
+    expect(!api.callMain<bool>(slot::IsFileCacheFileLoaded, nullptr, "a.txt"), "destroying the cache unregisters its files");
+    file = api.open("models/a.mdl", "rb", "GAME");
+    expect(file != nullptr, "and the files are still found on the search paths");
+    if (file) api.close(file);
+    api.callMain<bool>(slot::RemoveSearchPath, tree.loose.c_str(), "GAME");
+}
+
+void testAsyncWrites(const Api& api, const Tree& tree) {
+    section("async writes, flush, suspend, priority");
+    const std::string dir = tree.root + "\\m3";
+    void* control = nullptr;
+    const char payload[] = "async payload";
+    expectEqual(api.callMain<int>(slot::AsyncWrite, (dir + "\\aw.bin").c_str(), payload, 13, false, false, &control), kOk, "AsyncWrite");
+    expect(control != nullptr, "returns a control");
+    expectEqual(finishJob(api, control), kOk, "finishes");
+    api.callMain<void>(slot::AsyncRelease, control);
+    expectText(readAllOf(dir + "\\aw.bin"), "async payload", "the file has the bytes");
+
+    control = nullptr;
+    expectEqual(api.callMain<int>(slot::AsyncAppend, (dir + "\\aw.bin").c_str(), "++", 2, false, &control), kOk, "AsyncAppend");
+    finishJob(api, control);
+    api.callMain<void>(slot::AsyncRelease, control);
+    expectText(readAllOf(dir + "\\aw.bin"), "async payload++", "appended");
+
+    writeFile(fs::path(dir) / "src.txt", "[from]");
+    control = nullptr;
+    expectEqual(api.callMain<int>(slot::AsyncAppendFile, (dir + "\\aw.bin").c_str(), "src.txt", &control), kOk, "AsyncAppendFile");
+    finishJob(api, control);
+    api.callMain<void>(slot::AsyncRelease, control);
+    expectText(readAllOf(dir + "\\aw.bin"), "async payload++[from]", "the other file's bytes were appended");
+
+    TestBuffer buffer(0, 64, 4);
+    std::memcpy(buffer.buffer.memory, "buff", 4);
+    control = nullptr;
+    expectEqual(api.callMain<int>(slot::AsyncWriteFile, (dir + "\\aw2.bin").c_str(), &buffer.buffer, 4, false, false, &control), kOk, "AsyncWriteFile");
+    finishJob(api, control);
+    api.callMain<void>(slot::AsyncRelease, control);
+    expectText(readAllOf(dir + "\\aw2.bin"), "buff", "writes a buffer's bytes");
+
+    expectEqual(api.callMain<int>(slot::AsyncWrite, nullptr, payload, 13, false, false, nullptr), static_cast<int>(AsyncStatus::Failure), "AsyncWrite without a name fails");
+
+    api.addSearchPath(tree.loose, "ASYNCM3");
+    control = nullptr;
+    FileAsyncRequest request = makeRequest("bin.dat", kAsyncAllocNoFree, "ASYNCM3");
+    api.callMain<int>(slot::AsyncReadMultiple, &request, 1, &control);
+    expectEqual(api.callMain<int>(slot::AsyncSetPriority, control, 9), kOk, "AsyncSetPriority");
+    expectEqual(finishJob(api, control, false), kOk, "AsyncFinish without waiting: raises the priority and answers Ok");
+    for (int wait = 0; wait < 5000 && api.callMain<int>(slot::AsyncStatus, control) != kOk; ++wait) Sleep(1);
+    void* data = nullptr;
+    int size = 0;
+    api.callMain<int>(slot::AsyncGetResult, control, &data, &size);
+    api.callMain<void>(slot::FreeOptimalReadBuffer, data);
+    api.callMain<void>(slot::AsyncRelease, control);
+
+    expect(api.callMain<bool>(slot::AsyncSuspend), "AsyncSuspend");
+    control = nullptr;
+    api.callMain<int>(slot::AsyncReadMultiple, &request, 1, &control);
+    Sleep(50);
+    expect(api.callMain<int>(slot::AsyncStatus, control) != kOk, "a request waits while suspended");
+    expect(api.callMain<bool>(slot::AsyncResume), "AsyncResume");
+    expectEqual(finishJob(api, control), kOk, "and runs after it");
+    api.callMain<int>(slot::AsyncGetResult, control, &data, &size);
+    api.callMain<void>(slot::FreeOptimalReadBuffer, data);
+    api.callMain<void>(slot::AsyncRelease, control);
+
+    api.callMain<bool>(slot::AsyncSuspend);
+    control = nullptr;
+    api.callMain<int>(slot::AsyncReadMultiple, &request, 1, &control);
+    expectEqual(api.callMain<int>(slot::AsyncFlush), kOk, "AsyncFlush");
+    expectEqual(api.callMain<int>(slot::AsyncStatus, control), static_cast<int>(AsyncStatus::Aborted), "aborts what was queued");
+    api.callMain<void>(slot::AsyncRelease, control);
+    api.callMain<bool>(slot::AsyncResume);
+
+    unsigned short handle = 0;
+    expectEqual(api.callMain<int>(slot::AsyncBeginRead, "bin.dat", &handle), kOk, "AsyncBeginRead");
+    expectEqual(static_cast<int>(handle), 0xFFFF, "hands out the 'no file' handle");
+    expectEqual(api.callMain<int>(slot::AsyncEndRead, handle), kOk, "AsyncEndRead");
+    api.callMain<void>(slot::AsyncFinishAllWrites);
+    api.callMain<void>(slot::RemoveSearchPaths, "ASYNCM3");
+}
+
+void testAddonMountAndStdio(const Api& api, const Tree& tree) {
+    section("Addon mount slot and the stdio layer");
+    void** addon = api.callMain<void**>(slot::GetAddonSystem);
+    using Mount = bool (*)(void*, const std::string&, void*, int, void*, int);
+    const Mount mount = reinterpret_cast<Mount>((*reinterpret_cast<void***>(addon))[2]);
+    unsigned char result[48] = {};
+    expect(tree.pack.size() > 15, "the test path needs the heap layout");
+    expect(!mount(addon, std::string(), result, 0, nullptr, 2), "an empty path is not mounted");
+    expect(mount(addon, tree.pack, result, 0, nullptr, 2), "the Addon slot mounts a pack given as std::string");
+    expect(api.exists("models/a.mdl", "GAME"), "its files are found");
+    api.callMain<bool>(slot::RemoveSearchPath, tree.pack.c_str(), "GAME");
+
+    const std::string path = tree.root + "\\m3\\stdio.txt";
+    int64_t size = -1;
+    void* f = api.callMain<void*>(slot::StdioFirst, path.c_str(), "wb", 0u, &size);
+    expect(f != nullptr, "FS_fopen");
+    expectEqual(api.callMain<size_t>(slot::StdioFirst + 7, "line one\nline two\n", size_t{18}, f), size_t{18}, "FS_fwrite");
+    expectEqual(api.callMain<int>(slot::StdioFirst + 11, f), 0, "FS_fflush");
+    expectEqual(api.callMain<int>(slot::StdioFirst + 10, f), 0, "FS_ferror");
+    api.callMain<void>(slot::StdioFirst + 2, f);
+    f = api.callMain<void*>(slot::StdioFirst, path.c_str(), "rb", 0u, &size);
+    expect(f != nullptr && size == 18, "FS_fopen reports the size");
+    char line[32];
+    expect(api.callMain<char*>(slot::StdioFirst + 12, line, 32, f) == line && std::string(line) == "line one\n", "FS_fgets");
+    expectEqual(api.callMain<int64_t>(slot::StdioFirst + 4, f), int64_t{9}, "FS_ftell");
+    expectEqual(api.callMain<int>(slot::StdioFirst + 3, f, int64_t{5}, 0), 0, "FS_fseek");
+    char four[8] = {};
+    expectEqual(api.callMain<size_t>(slot::StdioFirst + 6, four, sizeof four, size_t{4}, f), size_t{4}, "FS_fread");
+    expectEqual(std::string(four), std::string("one\n"), "reads from the new position");
+    expectEqual(api.callMain<int>(slot::StdioFirst + 5, f), 0, "FS_feof is false before the end");
+    api.callMain<void>(slot::StdioFirst + 2, f);
+    expect(api.callMain<void*>(slot::StdioFirst, (tree.root + "\\none\\nothing").c_str(), "rb", 0u, nullptr) == nullptr, "FS_fopen of a missing file");
+
+    struct _stat64 info = {};
+    expectEqual(api.callMain<int>(slot::StdioFirst + 13, path.c_str(), &info, nullptr), 0, "FS_stat");
+    expectEqual(static_cast<int64_t>(info.st_size), int64_t{18}, "with the size");
+    WIN32_FIND_DATAA found = {};
+    void* search = api.callMain<void*>(slot::StdioFirst + 15, (tree.root + "\\m3\\stdio.*").c_str(), &found);
+    expect(search != INVALID_HANDLE_VALUE && std::string(found.cFileName) == "stdio.txt", "FS_FindFirstFile");
+    expect(!api.callMain<bool>(slot::StdioFirst + 16, search, &found), "FS_FindNextFile at the end");
+    expect(api.callMain<bool>(slot::StdioFirst + 17, search), "FS_FindClose");
+    expectEqual(api.callMain<size_t>(slot::StdioLast, nullptr), size_t{512}, "FS_SectorSize");
+}
+
+template <class Stock>
+std::string describe(const Stock& value) {
+    if constexpr (std::is_same_v<Stock, std::string>) return value;
+    else return std::to_string(static_cast<long long>(value));
+}
+
+// The same operations on the stock DLL and on ours, in directories of their own, must give the same results.
+void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree) {
+    section("milestone 3 slots compared with the stock DLL");
+    const std::string stockDir = tree.root + "\\cmp3_stock";
+    const std::string oursDir = tree.root + "\\cmp3_ours";
+    fs::create_directories(stockDir);
+    fs::create_directories(oursDir);
+    stockApi.addSearchPath(stockDir, "CMP3");
+    oursApi.addSearchPath(oursDir, "CMP3");
+    const auto both = [&](const char* what, auto&& probe) {
+        const auto stockResult = probe(stockApi, stockDir);
+        const auto oursResult = probe(oursApi, oursDir);
+        expect(stockResult == oursResult, std::string("compared: ") + what);
+        if (!(stockResult == oursResult)) printf("    stock: %s; ours: %s\n", describe(stockResult).c_str(), describe(oursResult).c_str());
+    };
+    const auto write = [](const Api& api, const char* name, const char* content) {
+        void* file = api.open(name, "wb", "CMP3");
+        if (!file) return false;
+        api.write(content, static_cast<int>(std::strlen(content)), file);
+        api.close(file);
+        return true;
+    };
+    const auto recent = [](long when) { return static_cast<long long>(std::abs(static_cast<long long>(when) - static_cast<long long>(time(nullptr))) < 120); };
+
+    both("IsFileImmediatelyAvailable of a missing file", [&](const Api& api, const std::string&) { return api.callMain<bool>(slot::IsFileImmediatelyAvailable, "nothing.txt", "CMP3") ? 1 : 0; });
+    both("CreateDirHierarchy", [&](const Api& api, const std::string& dir) {
+        api.callMain<void>(slot::CreateDirHierarchy, "A/B/C", "CMP3");
+        return (fs::is_directory(dir + "\\a\\b\\c") ? 1 : 0) + (fs::is_directory(dir + "\\A\\B\\C") ? 2 : 0);
+    });
+    both("CreateDirHierarchy escaping", [&](const Api& api, const std::string& dir) {
+        api.callMain<void>(slot::CreateDirHierarchy, "../esc_x", "CMP3");
+        return fs::exists(fs::path(dir).parent_path() / "esc_x") ? 1 : 0;
+    });
+    both("RenameFile", [&](const Api& api, const std::string& dir) {
+        write(api, "r1.txt", "abc");
+        const bool renamed = api.callMain<bool>(slot::RenameFile, "r1.txt", "sub/r2.txt", "CMP3");
+        return (renamed ? 1 : 0) + (fs::exists(dir + "\\sub\\r2.txt") ? 2 : 0) + (fs::exists(dir + "\\r1.txt") ? 4 : 0);
+    });
+    both("RenameFile of a missing file", [&](const Api& api, const std::string&) { return api.callMain<bool>(slot::RenameFile, "none.txt", "x.txt", "CMP3") ? 1 : 0; });
+    both("RemoveFile of a file, twice, and of a directory", [&](const Api& api, const std::string& dir) {
+        write(api, "d1.txt", "x");
+        int outcome = api.callMain<bool>(slot::RemoveFile, "d1.txt", "CMP3") ? 1 : 0;
+        outcome += api.callMain<bool>(slot::RemoveFile, "d1.txt", "CMP3") ? 2 : 0;
+        outcome += api.callMain<bool>(slot::RemoveFile, "a/b/c", "CMP3") ? 4 : 0;
+        outcome += fs::exists(dir + "\\a\\b\\c") ? 8 : 0;
+        return outcome;
+    });
+    both("RemoveFile with a //id/ prefix", [&](const Api& api, const std::string&) {
+        write(api, "d2.txt", "x");
+        return api.callMain<bool>(slot::RemoveFile, "//CMP3/d2.txt", nullptr) ? 1 : 0;
+    });
+    both("GetFileTime of a missing file", [&](const Api& api, const std::string&) { return static_cast<long long>(api.callBase<long>(baseslot::GetFileTime, "none.txt", "CMP3")); });
+    both("GetFileTime of a file", [&](const Api& api, const std::string&) {
+        write(api, "t.txt", "x");
+        return recent(api.callBase<long>(baseslot::GetFileTime, "t.txt", "CMP3"));
+    });
+    both("GetPathTime of a file", [&](const Api& api, const std::string&) { return recent(api.callMain<long>(slot::GetPathTime, "t.txt", "CMP3")); });
+    both("IsFileWritable and SetFileWritable", [&](const Api& api, const std::string&) {
+        int outcome = api.callBase<bool>(baseslot::IsFileWritable, "t.txt", "CMP3") ? 1 : 0;
+        outcome += api.callBase<bool>(baseslot::SetFileWritable, "t.txt", false, "CMP3") ? 2 : 0;
+        outcome += api.callBase<bool>(baseslot::IsFileWritable, "t.txt", "CMP3") ? 4 : 0;
+        outcome += api.callBase<bool>(baseslot::SetFileWritable, "t.txt", true, "CMP3") ? 8 : 0;
+        outcome += api.callBase<bool>(baseslot::IsFileWritable, "none.txt", "CMP3") ? 16 : 0;
+        return outcome;
+    });
+    both("FileTimeToString", [&](const Api& api, const std::string&) {
+        char text[64] = {};
+        api.callMain<const char*>(slot::FileTimeToString, text, static_cast<int>(sizeof text), 1000000000L);
+        return std::string(text);
+    });
+    both("FPrintf", [&](const Api& api, const std::string& dir) {
+        void* file = api.open("p.txt", "wb", "CMP3");
+        const int count = api.callMain<int>(slot::FPrintf, file, "%s-%d\n", "x", 7);
+        api.close(file);
+        return std::to_string(count) + ":" + readAllOf(dir + "\\p.txt");
+    });
+    // The stock table already holds names of its own, so the handles are compared relative to the first one: the
+    // numbering of directory and file symbols must be the same.
+    both("FindOrAddFileName handles", [&](const Api& api, const std::string&) {
+        std::string handles;
+        long long baseFile = -1, baseDirectory = -1;
+        const auto add = [&](uint32_t handle) {
+            const long long file = handle >> 16, directory = handle & 0xFFFF;
+            if (baseFile < 0 && handle) baseFile = file, baseDirectory = directory;
+            handles += handle ? std::to_string(file - baseFile) + "/" + std::to_string(directory - baseDirectory) + "," : "0,";
+        };
+        for (const char* name : {"models/a.mdl", "models\\A.MDL", "models/b.mdl", "sound/x.wav", "readme", "models/c/d.mdl"})
+            add(api.callMain<uint32_t>(slot::FindOrAddFileName, name));
+        add(api.callMain<uint32_t>(slot::FindFileName, "unknown.bin"));
+        return handles;
+    });
+    both("String of a handle", [&](const Api& api, const std::string&) {
+        const uint32_t handle = api.callMain<uint32_t>(slot::FindOrAddFileName, "Sound/Deep/Name.WAV");
+        char name[64] = {};
+        const bool ok = api.callMain<bool>(slot::String, &handle, name, static_cast<int>(sizeof name));
+        return std::string(ok ? "1" : "0") + name;
+    });
+    both("GetSearchPath", [&](const Api& api, const std::string& dir) {
+        const std::string second = dir + "_2";
+        fs::create_directories(second);
+        api.addSearchPath(second, "CMP3");
+        api.addSearchPath(tree.pack, "CMP3");
+        std::string joined;
+        for (const bool packs : {false, true}) {
+            char list[1024] = {};
+            const int length = api.callMain<int>(slot::GetSearchPath, "CMP3", packs, list, static_cast<int>(sizeof list));
+            std::string text = list;
+            std::string lowerDir = dir, lowerSecond = second, lowerPack = tree.pack;
+            for (std::string* path : {&lowerDir, &lowerSecond, &lowerPack}) std::transform(path->begin(), path->end(), path->begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const auto mask = [&](const std::string& what, const char* tag) {
+                const size_t at = text.find(what);
+                if (at != std::string::npos) text.replace(at, what.size(), tag);
+            };
+            mask(lowerSecond, "<second>");
+            mask(lowerDir, "<dir>");
+            mask(lowerPack, "<pack>");
+            mask(std::string(tree.pack).replace(tree.pack.size() - 8, 4, ""), "<pack>");
+            joined += std::to_string(length == static_cast<int>(std::strlen(list)) + 1 ? 1 : 0) + text + "|";
+        }
+        char none[16] = {};
+        joined += std::to_string(api.callMain<int>(slot::GetSearchPath, "NOSUCH", false, none, static_cast<int>(sizeof none)));
+        return joined;
+    });
+    both("FixUpPath", [&](const Api& api, const std::string&) {
+        std::string joined;
+        for (const char* path : {"Models/Props//Crate.MDL", "a\\\\b", "UPPER", ""}) {
+            char out[128] = {};
+            const bool ok = api.callMain<bool>(slot::FixUpPath, path, out, static_cast<int>(sizeof out));
+            joined += std::string(ok ? "1" : "0") + out + "|";
+        }
+        return joined;
+    });
+    both("GetOptimalIOConstraints", [&](const Api& api, const std::string&) {
+        unsigned a = 7, b = 7, c = 7;
+        write(api, "rf.txt", "0123456789");
+        void* file = api.open("rf.txt", "rb", "CMP3");
+        const bool result = api.callMain<bool>(slot::GetOptimalIOConstraints, file, &a, &b, &c);
+        api.close(file);
+        return std::to_string(result) + "," + std::to_string(a) + "," + std::to_string(b) + "," + std::to_string(c);
+    });
+    both("memory file keys", [&](const Api& api, const std::string&) {
+        FakeBacking backing;
+        makeFake(backing, "dir\\mem.txt", "memory", 6);
+        FakeBacking* existing = nullptr;
+        api.callMain<bool>(slot::RegisterMemoryFile, &backing, &existing);
+        std::string outcome;
+        for (const char* name : {"dir/mem.txt", "Dir\\Mem.TXT", "DIR/MEM.TXT", "mem.txt"}) {
+            void* file = api.open(name, "rb", nullptr);
+            outcome += file ? "1" : "0";
+            if (file) api.close(file);
+        }
+        outcome += api.exists("dir/mem.txt", nullptr) ? "e" : "n";
+        outcome += std::to_string(api.sizeOf("dir/mem.txt", nullptr));
+        api.callMain<void>(slot::UnregisterMemoryFile, &backing);
+        outcome += api.open("dir/mem.txt", "rb", nullptr) ? "1" : "0";
+        return outcome;
+    });
+    both("AsyncFinish without waiting", [&](const Api& api, const std::string&) {
+        FileAsyncRequest request = makeRequest("rf.txt", kAsyncAllocNoFree, "CMP3");
+        void* control = nullptr;
+        api.callMain<int>(slot::AsyncReadMultiple, &request, 1, &control);
+        const int result = finishJob(api, control, false);
+        finishJob(api, control, true);
+        void* data = nullptr;
+        int size = 0;
+        api.callMain<int>(slot::AsyncGetResult, control, &data, &size);
+        api.callMain<void>(slot::FreeOptimalReadBuffer, data);
+        api.callMain<void>(slot::AsyncRelease, control);
+        return result;
+    });
+    both("AsyncWrite and AsyncAppend", [&](const Api& api, const std::string& dir) {
+        void* control = nullptr;
+        const int status = api.callMain<int>(slot::AsyncWrite, (dir + "\\aw.txt").c_str(), "async", 5, false, false, &control);
+        finishJob(api, control, true);
+        api.callMain<void>(slot::AsyncRelease, control);
+        control = nullptr;
+        const int appended = api.callMain<int>(slot::AsyncAppend, (dir + "\\aw.txt").c_str(), "++", 2, false, &control);
+        finishJob(api, control, true);
+        api.callMain<void>(slot::AsyncRelease, control);
+        return std::to_string(status) + "," + std::to_string(appended) + "," + readAllOf(dir + "\\aw.txt");
+    });
+    both("WaitForResources group", [&](const Api& api, const std::string&) {
+        float progress = 5.0f;
+        bool complete = false;
+        const bool ok = api.callMain<bool>(slot::GetWaitForResourcesProgress, 0, &progress, &complete);
+        return std::to_string(api.callMain<int>(slot::WaitForResources, "x")) + std::to_string(ok) + std::to_string(progress) + std::to_string(complete) +
+               std::to_string(api.callMain<int>(slot::GetDVDMode)) + std::to_string(api.callMain<int>(slot::HintResourceNeed, "x", 0));
+    });
 }
 
 }   // namespace
@@ -1585,6 +2148,10 @@ int main(int argc, char** argv) {
     testBufferTransfers(api, tree);
     testAsync(api, tree);
     testThreads(api, tree);
+    testFileManagement(api, tree);
+    testMemoryFiles(api, tree);
+    testAsyncWrites(api, tree);
+    testAddonMountAndStdio(api, tree);
 
     // The conformance run needs our DLL in its initial state: a copy loaded under another name is a second instance.
     const fs::path freshDll = fs::path(tree.root) / "fresh" / "filesystem_stdio.dll";

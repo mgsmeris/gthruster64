@@ -11,6 +11,7 @@ namespace g64fs {
 namespace {
 
 constexpr const char* kDefaultWritePathId = "default_write_path";
+constexpr const char* kGamePathId = "GAME";
 
 struct OpenMode {
     bool valid = false;
@@ -45,6 +46,8 @@ bool queryAttributes(const std::string& osPath, WIN32_FILE_ATTRIBUTE_DATA& data)
 uint64_t fileSizeOf(const WIN32_FILE_ATTRIBUTE_DATA& data) {
     return (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
 }
+
+
 
 // The lookup key of a relative name: normalized and lower case. Loose paths use it too: the file system
 // ignores case, and the stock DLL returns the full path of a relative name in lower case anyway.
@@ -118,6 +121,7 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
         out = Location{};
         out.osPath = std::move(osPath);
         out.size = fileSizeOf(attributes);
+        out.modified = fileTimeOf(attributes);
         return true;
     }
 
@@ -147,6 +151,7 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
                 out.searchPath = entry;
                 out.osPath = std::move(osPath);
                 out.size = fileSizeOf(attributes);
+                out.modified = fileTimeOf(attributes);
                 return true;
             }
         }
@@ -184,11 +189,11 @@ bool FileSystem::locateDirectory(std::string_view name, const char* pathId, std:
     return false;
 }
 
-std::string FileSystem::writePathFor(std::string_view name, const char* pathId) const {
+std::string FileSystem::writeTargetFor(std::string_view name, const char* pathId) const {
     if (isAbsolutePath(name)) return toOsSeparators(name);
     std::string relative;
     normalizeRelativeName(name, relative);
-    if (relative.empty()) return std::string();
+    if (relative.empty() || escapesDirectory(relative)) return std::string();
     const std::string requestedId = toLowerAscii(pathId ? pathId : kDefaultWritePathId);
     const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
     const SearchPath* firstLoose = nullptr;
@@ -207,16 +212,48 @@ std::unique_ptr<FileObject> FileSystem::openAt(const Location& location, std::st
     return FileReader::openLoose(location.osPath, std::move(name), text);
 }
 
+std::optional<int> FileSystem::memoryFileLength(std::string_view name, const char* pathId) const {
+    if (memoryFiles_.empty() || (pathId && !equalsNoCase(pathId, kGamePathId))) return std::nullopt;
+    MemoryFileBacking* const backing = memoryFiles_.acquire(fixUpPath(name));
+    if (!backing) return std::nullopt;
+    const int length = backing->length;
+    releaseBacking(backing);
+    return length;
+}
+
 std::unique_ptr<FileObject> FileSystem::open(const char* name, const char* mode, const char* pathId) const {
     const OpenMode parsed = parseOpenMode(mode);
     if (!name || !parsed.valid) return nullptr;
+    std::string prefixedId;
+    bool hasPrefix = false;
+    const std::string_view bare = splitPathIdPrefix(name, prefixedId, hasPrefix);
+    if (name[0] == '/' && name[1] == '/') pathId = hasPrefix ? prefixedId.c_str() : nullptr;
+
     if (parsed.write) {
-        const std::string osPath = writePathFor(name, pathId);
+        const std::string osPath = writeTargetFor(bare, pathId);
         if (osPath.empty()) return nullptr;
-        return FileWriter::open(osPath, name, parsed.append ? WriteMode::Append : WriteMode::Truncate, parsed.text);
+        return FileWriter::open(osPath, std::string(bare), parsed.append ? WriteMode::Append : WriteMode::Truncate, parsed.text);
+    }
+    if (!memoryFiles_.empty() && (!pathId || equalsNoCase(pathId, kGamePathId))) {
+        if (MemoryFileBacking* const backing = memoryFiles_.acquire(fixUpPath(bare))) {
+            if (backing->length >= 0) return std::make_unique<MemoryFileReader>(std::string(bare), backing);
+            releaseBacking(backing);   // a file known not to exist: no search
+            return nullptr;
+        }
     }
     Location location;
-    if (!locateFile(name, pathId, kFilterNone, location)) return nullptr;
+    if (!locateFile(bare, pathId, kFilterNone, location)) return nullptr;
+    return openAt(location, std::string(bare), parsed.text);
+}
+
+std::unique_ptr<FileObject> FileSystem::openResolved(const char* name, const char* mode, const char* pathId, std::string& resolvedPath) const {
+    resolvedPath.clear();
+    const OpenMode parsed = parseOpenMode(mode);
+    if (!name || !parsed.valid) return nullptr;
+    if (parsed.write) return open(name, mode, pathId);
+    Location location;
+    PathType type;
+    if (!locateFile(name, pathId, kFilterNone, location) || !relativeToFullPath(name, pathId, kFilterNone, resolvedPath, type)) return nullptr;
     return openAt(location, name, parsed.text);
 }
 

@@ -74,6 +74,31 @@ void splitDirectoryAndName(std::string_view path, std::string_view& dir, std::st
     }
 }
 
+std::string_view splitPathIdPrefix(std::string_view name, std::string& pathId, bool& hasPathId) {
+    constexpr size_t kMaxPathIdLength = 259;
+    pathId.clear();
+    hasPathId = false;
+    if (name.size() < 2 || name[0] != '/' || name[1] != '/') return name;
+    size_t end = 2;
+    while (end < name.size() && name[end] != '/' && name[end] != '\\' && end - 2 < kMaxPathIdLength) ++end;
+    pathId.assign(name.substr(2, end - 2));
+    hasPathId = pathId != "*";
+    if (!hasPathId) pathId.clear();
+    if (end < name.size()) ++end;
+    return name.substr(end);
+}
+
+bool escapesDirectory(std::string_view relativeName) {
+    size_t start = 0;
+    while (start <= relativeName.size()) {
+        size_t end = relativeName.find_first_of("/\\", start);
+        if (end == std::string_view::npos) end = relativeName.size();
+        if (relativeName.substr(start, end - start) == "..") return true;
+        start = end + 1;
+    }
+    return false;
+}
+
 bool wildcardMatch(std::string_view pattern, std::string_view text) {
     size_t p = 0, t = 0;
     size_t starPattern = std::string_view::npos, starText = 0;

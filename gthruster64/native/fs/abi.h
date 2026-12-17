@@ -35,14 +35,30 @@ constexpr int CurrentDirectory = 34, IsFileImmediatelyAvailable = 60;
 constexpr int GetAddonSystem = 114, GetGamemodeSystem = 115, GetGameDepotSystem = 116, GetLegacyAddons = 117, GetLanguage = 118;
 constexpr int GenerationCounterIncrement = 119, GenerationCounterGet = 120, AddVPKFile = 121, Slot123 = 123;
 
-constexpr int AsyncAppend = 38, AsyncAppendFile = 39, AsyncFlush = 42, AsyncBeginRead = 47, AsyncEndRead = 48;
+constexpr int AsyncAppend = 38, AsyncAppendFile = 39, AsyncFlush = 42, AsyncSuspend = 43, AsyncResume = 44;
+constexpr int AsyncAddFetcher = 45, AsyncRemoveFetcher = 46, AsyncBeginRead = 47, AsyncEndRead = 48;
 constexpr int AsyncSetPriority = 53, AsyncWrite = 79, AsyncWriteFile = 80;
+
+constexpr int MountSteamContent = 6, GetSearchPath = 13, RemoveFile = 15, RenameFile = 16, CreateDirHierarchy = 17;
+constexpr int FileTimeToString = 19, SetBufferSize = 20, IsOk = 21, FPrintf = 24, LoadModule = 25, UnloadModule = 26;
+constexpr int FindOrAddFileName = 35, String = 36;
+constexpr int WaitForResources = 56, GetWaitForResourcesProgress = 57, CancelWaitForResources = 58, HintResourceNeed = 59;
+constexpr int GetFilesystemStatistics = 68;
+constexpr int GetLocalCopy = 61, PrintOpenedFiles = 62, SetWarningFunc = 64, SetWarningLevel = 65, AddLoggingFunc = 66, RemoveLoggingFunc = 67;
+constexpr int ReadFileEx = 71, FindFileName = 72, SetupPreloadData = 73, DiscardPreloadData = 74;
+constexpr int GetFileTypeForFullPath = 82, GetOptimalIOConstraints = 84, BeginMapAccess = 87, EndMapAccess = 88;
+constexpr int GetPathIndex = 90, GetPathTime = 91, GetDVDMode = 92, EnableWhitelistFileTracking = 93, CacheFileCRCs = 96;
+constexpr int GetWhitelistSpewFlags = 99, SetWhitelistSpewFlags = 100, InstallDirtyDiskReportFunc = 101;
+constexpr int CreateFileCache = 102, AddFilesToFileCache = 103, IsFileCacheFileLoaded = 104, IsFileCacheLoaded = 105, DestroyFileCache = 106;
+constexpr int RegisterFileWhitelist = 94, RegisterMemoryFile = 107, UnregisterMemoryFile = 108, NotifyFileUnloaded = 111;
+constexpr int RemoveSearchPathsByStoreId = 112, SetGlobal113 = 113, FixUpPath = 124;
+constexpr int StdioFirst = 125, StdioLast = 143;
 }   // namespace slot
 
 // Base interface slot numbers.
 namespace baseslot {
 constexpr int Read = 0, Write = 1, Open = 2, Close = 3, Seek = 4, Tell = 5, SizeByName = 6, SizeByHandle = 7;
-constexpr int Flush = 8, FileExists = 10, ReadFile = 14, WriteFile = 15;
+constexpr int Flush = 8, Precache = 9, FileExists = 10, IsFileWritable = 11, SetFileWritable = 12, GetFileTime = 13, ReadFile = 14, WriteFile = 15;
 }   // namespace baseslot
 
 // GMod x64: FileFindHandle_t is 8 bytes (the stock FindFirst stores 64 bits through the pointer).

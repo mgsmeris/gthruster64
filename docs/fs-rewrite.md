@@ -1,4 +1,4 @@
-# Our filesystem_stdio.dll: milestones 1 and 2
+# Our filesystem_stdio.dll: milestones 1 to 3
 
 `native\fs\` builds `obj\fs\filesystem_stdio.dll`, written from scratch against the contract documented in
 `gmod-filesystem.md`. It serves `VFileSystem022` and `VBaseFileSystem011` from one two-vtable object like the stock DLL (144 and 17 slots).
@@ -12,25 +12,22 @@ FileExists, IsDirectory, FindFirst/FindNext/FindClose, RelativePathToFullPath, F
 and the async reads (AsyncReadMultiple, AsyncFinish, AsyncFinishAll, AsyncGetResult, AsyncAbort, AsyncStatus, AsyncAddRef, AsyncRelease,
 Alloc/FreeOptimalReadBuffer).
 
-## Slots not implemented yet
+## Slots not implemented
 
 An unimplemented slot reports `filesystem: slot N (Name) of VFileSystem022 is not implemented in this build` once (debug output, tier0
-`Warning`, or stderr) and returns the documented failure value: `FSASYNC_ERR_FAILURE` (-5) for slots 38, 39, 42, 47, 48, 53, 79, 80
-(they return an `FSAsyncStatus_t`) and 0 (false, null, no-op) for all others.
+`Warning`, or stderr) and returns the documented failure value: `FSASYNC_ERR_FAILURE` (-5) for the slots that return an `FSAsyncStatus_t`
+and 0 (false, null, no-op) for all others. After milestone 3 these are the slots that fail this way:
+
+| Slot | Why it is left |
+|---|---|
+| 6 MountSteamContent, 14 AddPackFile, 63 PrintSearchPaths, 73 SetupPreloadData, 74 DiscardPreloadData, 87 BeginMapAccess, 88 EndMapAccess, 95 MarkAllCRCsUnverified, 97 CheckCachedFileHash, 98 GetUnverifiedFileHashes, 109 CacheAllVPKFileHashes, 110 CheckVPKFileHash, base 16 UnzipFile | no module in the survey calls them, and the stock bodies were not recovered |
+| 45 AsyncAddFetcher, 46 AsyncRemoveFetcher | no caller; the stock fetchers are offered each request, ours would need the dispatch |
+| 75 LoadCompiledKeyValues, 76 and 77 LoadKeyValues, 78 ExtractRootKeyName | **called** (76: client 1, server 2, soundemittersystem 2). They build a `KeyValues` object with the engine's own statically linked class; we have no x64 vstdlib import library and no KeyValues implementation, and a hand-built object in raw layout is too risky. Open item |
+| 122 BuildSearchPaths | **called by engine.dll at RVA 1B957B** (through a stored object, so the survey does not count it). The stock body (17C60, 7.5 KB) builds the whole GMod search path set and reads `cfg/mount.cfg` with KeyValues. Needed before the DLL can be loaded in the game. Open item |
+| Addon 0, 1, 3-33; Gamemode, GameDepot, LegacyAddons and Language 0-n | the workshop client (SteamUGC). Only Addon slot 2 (Mount) is implemented, partly |
+
 `CreateInterface` with any other name (for example `QueuedLoaderVersion004`) returns null with code 1 and reports each such name once.
 A null file name, path or wildcard fails the call (false, null, 0, or an invalid find handle) instead of faulting.
-`OpenEx` with a non-null `ppszResolvedFilename` reports once and fails, because the caller would free the name with an allocator we do not share.
-
-| Interface | Slots |
-|---|---|
-| VFileSystem022, SDK part | 6 MountSteamContent, 13 GetSearchPath, 14 AddPackFile, 15 RemoveFile, 16 RenameFile, 17 CreateDirHierarchy, 19 FileTimeToString, 20 SetBufferSize, 21 IsOk, 24 FPrintf, 25 LoadModule, 26 UnloadModule, 35 FindOrAddFileName, 36 String |
-| async | 38 AsyncAppend, 39 AsyncAppendFile, 42 AsyncFlush, 43 AsyncSuspend, 44 AsyncResume, 45 AsyncAddFetcher, 46 AsyncRemoveFetcher, 47 AsyncBeginRead, 48 AsyncEndRead, 53 AsyncSetPriority, 79 AsyncWrite, 80 AsyncWriteFile |
-| resources, tracing | 56 WaitForResources, 57 GetWaitForResourcesProgress, 58 CancelWaitForResources, 59 HintResourceNeed, 61 GetLocalCopy, 62 PrintOpenedFiles, 63 PrintSearchPaths, 64 SetWarningFunc, 65 SetWarningLevel, 66 AddLoggingFunc, 67 RemoveLoggingFunc, 68 GetFilesystemStatistics |
-| key values, preload, misc | 71 ReadFileEx, 72 FindFileName, 73 SetupPreloadData, 74 DiscardPreloadData, 75 LoadCompiledKeyValues, 76 and 77 LoadKeyValues, 78 ExtractRootKeyName, 82 GetFileTypeForFullPath, 84 GetOptimalIOConstraints, 87 BeginMapAccess, 88 EndMapAccess, 90 GetPathIndex, 91 GetPathTime, 92 GetDVDMode |
-| whitelist, CRC, file cache | 93 EnableWhitelistFileTracking, 94 RegisterFileWhitelist, 95 MarkAllCRCsUnverified, 96 CacheFileCRCs, 97 CheckCachedFileHash, 98 GetUnverifiedFileHashes, 99 GetWhitelistSpewFlags, 100 SetWhitelistSpewFlags, 101 InstallDirtyDiskReportFunc, 102 CreateFileCache, 103 AddFilesToFileCache, 104 IsFileCacheFileLoaded, 105 IsFileCacheLoaded, 106 DestroyFileCache, 107 RegisterMemoryFile, 108 UnregisterMemoryFile, 109 CacheAllVPKFileHashes, 110 CheckVPKFileHash, 111 NotifyFileUnloaded |
-| GMod | 112 RemoveSearchPathsByStoreId (the source of the store id is unknown), 113, 122 BuildSearchPaths, 124 FixUpPath |
-| GMod stdio | 125 FS_fopen, 126 FS_setbufsize, 127 FS_fclose, 128 FS_fseek, 129 FS_ftell, 130 FS_feof, 131 FS_fread, 132 FS_fwrite, 133 FS_setmode, 134 FS_vfprintf, 135 FS_ferror, 136 FS_fflush, 137 FS_fgets, 138 FS_stat, 139 FS_chmod, 140 FS_FindFirstFile, 141 FS_FindNextFile, 142 FS_FindClose, 143 FS_SectorSize |
-| VBaseFileSystem011 | 9 Precache, 11 IsFileWritable, 12 SetFileWritable, 13 GetFileTime, 16 UnzipFile |
 
 Implemented, with the notes that apply:
 
@@ -40,8 +37,8 @@ Implemented, with the notes that apply:
 | main 7 AddSearchPath, 8 RemoveSearchPath, 9 RemoveAllSearchPaths, 10 RemoveSearchPaths, 11 MarkPathIDByRequestOnly | a path ending in `.vpk` is mounted as a pack |
 | main 12 RelativePathToFullPath, 32 GetLocalPath, 33 and 89 FullPathToRelativePath(Ex) | formats as in the stock DLL, see "Stock behaviour we copy" |
 | main 18 IsDirectory, 22 EndOfFile, 23 ReadLine, 27-31 FindFirst, FindNext, FindIsDirectory, FindClose, FindFirstEx | |
-| main 37 AsyncReadMultiple, 40 AsyncFinishAll, 41 AsyncFinishAllWrites, 49-52, 54, 55, 81, 85, 86 | `AsyncFinishAllWrites` returns at once: no write is ever queued |
-| main 69 OpenEx, 70 ReadEx, 83 ReadToBuffer | `OpenEx` without a resolved-name pointer only |
+| main 37 AsyncReadMultiple, 40 AsyncFinishAll, 41 AsyncFinishAllWrites, 49-52, 54, 55, 81, 85, 86 | `AsyncFinishAllWrites` finishes every queued job |
+| main 69 OpenEx, 70 ReadEx, 83 ReadToBuffer | |
 | base 0-8, 10 | Read, Write, Open, Close, Seek, Tell, Size(name), Size(handle), Flush, FileExists. `Flush` does nothing: every write already went to the system, which is all a stdio `fflush` does (`FlushFileBuffers` would wait for the disk) |
 | base 14 ReadFile, 15 WriteFile | CUtlBuffer, see `gmod-filesystem.md` section 6 |
 
@@ -141,6 +138,88 @@ Replay against the stock DLL (`fstest.exe`, 21074 calls, 0 differences) fixed th
 * `RelativePathToFullPath` of a map pack file is `<lower-case bsp path>\<entry path>`, path type `PATH_IS_MAPPACKFILE` (2); `FILTER_CULLPACK` skips it and `FILTER_CULLNONPACK` keeps only it.
 * `IsDirectory` is false inside a map pack; directories are listed by `FindFirst` (files first, in zip order), but the order of subdirectories at the root is the stock's hash order, which we do not copy, so the root is not compared.
 * text mode returns the bytes as they are for `Read`; `ReadLine` drops every CR; `Seek` past the end stops at the end.
+## Milestone 3: the remaining slots
+
+### Caller survey
+
+Which `VFileSystem022` slots the game's modules call, counted statically: for each module, find the global that receives the factory
+result for `"VFileSystem022"`, follow the register through `mov` and `lea`, and count every `call [reg+disp]` with slot = disp / 8
+(`capstone`, `native` scratch script; not REA). It is a lower bound: calls through an object member or a copied pointer are not seen
+(for example engine.dll's slot 122 and 121 calls from RVA 1B957B). Counts are call sites. Slots with no count were not seen.
+
+| Module | Slot:call sites |
+|---|---|
+| engine.dll | 0:1 1:1 12:2 13:6 15:3 17:5 18:2 19:2 24:7 27:2 28:3 29:2 30:3 31:1 34:3 35:2 36:9 64:2 70:1 72:1 82:1 83:1 89:2 90:2 91:1 93:2 113:1 114:5 115:4 |
+| client.dll | 12:2 15:17 16:3 17:16 18:6 22:1 23:1 24:2 27:7 28:15 29:5 30:15 31:8 37:3 49:4 55:4 70:1 71:6 76:1 79:1 89:1 114:26 115:7 116:3 117:3 118:9 120:2 |
+| server.dll | 7:1 11:1 12:2 13:2 15:27 16:1 17:9 18:6 22:1 23:3 24:4 27:2 28:8 29:4 30:8 31:6 35:3 36:10 37:1 71:3 76:2 83:2 86:1 90:2 91:2 114:14 115:5 116:4 117:3 120:2 |
+| datacache.dll | 37:4 49:2 50:2 51:1 55:1 85:1 86:11 102:1 103:1 105:1 106:2 111:1 |
+| materialsystem.dll | 24:1 25:1 26:6 35:3 36:1 69:1 70:2 84:1 85:1 86:2 103:1 111:3 |
+| studiorender.dll | none (the global is found, no call) |
+| other modules that matter | menusystem 12:5 15 16:2 17 18:3 22 23 28-31 37 49:3 55:3 89 114:26 115:4 116:4 118:5 119:2 120:2; lua_shared 7:2 12:3 18:2 28-31 33 71 86 89; vgui2 13:2 27 28 30 32:2 61 70 84 85 86:2; soundemittersystem 35:2 36:2 72 76:2; launcher 5 15 17:3 66 67; shaderapidx9 23 84 85 86; vguimatsurface 12 32 61:3 92 123 |
+
+Called and not implemented before milestone 3: 13, 15, 16, 17, 19, 20, 24, 25, 26, 35, 36, 61, 64, 66, 67, 71, 72, 76, 79, 82, 84, 90, 91, 92, 93,
+102, 103, 105, 106, 111, 113 and the five subsystem accessors' objects. All but 76 are implemented now. No module calls the base interface through a global.
+
+Subsystem objects (slots 114-118): Addon is called by client (2:1 3:3 6 7 11:8 12:3 13:3 16:2 17 19), server, engine and menusystem; Gamemode, GameDepot,
+LegacyAddons and Language by client, server and menusystem. They are the workshop client and stay failures except Addon slot 2.
+
+Not called through a global by any module, and implemented where it was cheap (the brief listed them): 38, 39, 42-44, 47, 48, 53, 56-59, 62, 65, 68, 80, 94, 96, 99-101, 104, 107, 108, 112, 124, 125-143.
+
+### Implemented, with the evidence
+
+Stock bodies were read from the stock DLL's disassembly (RVAs of `filesystem_stdio.dll`); "differential" means `fstest` runs the same calls on the stock DLL and ours and compares.
+
+| Slot | What we do | Evidence |
+|---|---|---|
+| 13 GetSearchPath | `;`-joined list for the path ID: loose directories lower case with a trailing backslash, a VPK as the set name without `_dir` in the case it was added with, map packs only when asked; returns the length plus 1 (the terminator); `NOSUCH` gives "" and 1 | differential (the stock lists VPKs even with `bGetPackFiles` false) |
+| 15 RemoveFile, 16 RenameFile, 17 CreateDirHierarchy | `//id/` prefix beats the argument; names are made under the write path of the ID; a name with `..` is refused; Rename creates the destination's directory; Remove takes files and empty directories | stock 22250, 227F0, 13FB0; differential; the `..` refusal is ours (the stock does not check) |
+| 19 FileTimeToString | ctime text without the line feed | stock 14D10; differential |
+| 20 SetBufferSize, 21 IsOk | no-op; true for a non-null file | IsOk not verified (no caller) |
+| 24 FPrintf | formats and writes through the file object | differential |
+| 25 LoadModule, 26 UnloadModule | each loose path of the ID (default `EXECUTABLE_PATH`) joined with the name, then the bare name; `.dll` is added when the name has no extension | stock 1D9D0 and 66370 |
+| 35 FindOrAddFileName, 36 String, 72 FindFileName, 90 GetPathIndex | handle = file symbol << 16 \| directory symbol; both symbols are interned in one pool, directory first, text stored in lower case; `String` and `GetPathIndex` take the handle **by reference** (the stock reads two 16-bit words through the pointer); the stock pool already holds names of its own, so the symbol numbers start higher there | differential, compared relative to the first handle |
+| 56-59, 61, 62, 64-68, 92, 93, 94, 96, 99-101, 113 | the stock bodies are stores, constants or `ret`: WaitForResources 1, progress 0 and complete, DVD mode 0, whitelist flag stores | stock disassembly |
+| 60 IsFileImmediatelyAvailable | true for every name (milestone 2 answered "found") | stock 1EED0; differential |
+| 71 ReadFileEx | stock 20D00: open `rb`, size, `maxBytes` limit minus the terminator, buffer from the caller's allocator, an optimal buffer or the game allocator, `ReadEx`, terminator | differential |
+| 82 GetFileTypeForFullPath | `SHGetFileInfoW` type name | no differential (shell text) |
+| 84 GetOptimalIOConstraints | 1, 1, 1 and false | differential |
+| 91 GetPathTime, base 13 GetFileTime | unix seconds of a file or directory, 0 if absent (a pack file: the pack's time) | differential |
+| base 9 Precache, 11 IsFileWritable, 12 SetFileWritable | existence, the read-only attribute | differential for 11 and 12 |
+| 38, 39, 79, 80 AsyncAppend, AppendFile, Write, WriteFile | the bytes are copied, the job runs on the async pool (write or append, or read-then-append); `bFreeMemory` frees with the game allocator | differential for 38 and 79 |
+| 42 AsyncFlush, 43/44 Suspend/Resume, 47/48 Begin/EndRead, 53 SetPriority | flush aborts everything and waits; suspend stops starting queued jobs; BeginRead gives the "pool off" handle 0xFFFF; priority reorders a queued job | stock 42-48 bodies |
+| 49 AsyncFinish with `wait` false | raises the priority to the highest and returns Ok instead of the job's status | stock; differential |
+| 102-106, 111 file cache; 107/108 memory files | see below | stock 14190, 11540, 1AE90, 11030, 21A30, 24630 |
+| 112 RemoveSearchPathsByStoreId | finishes all async reads; search paths carry no store id, so none is removed | stock 22740, first half only |
+| 124 FixUpPath | backslashes, repeated separators collapsed, lower case; an absolute path keeps nothing special (base path compare is case-insensitive) | stock 174F0; differential |
+| OpenEx with `ppszResolvedFilename` | the resolved full path is copied with the game allocator | stock allocates through `g_pMemAlloc` |
+| 125-143 stdio layer | thin CRT wrappers; the handle is a `FILE*` (the stock handle type is private: no module calls these) | stock forwards to a file object; signatures inferred |
+| Addon slot 2 | `bool Mount(const std::string& path, void* result, int, void*, int mode)`; mounts the pack as a search path with ID `GAME` at the head and reports success; the 48-byte result block is left as the caller zeroed it | std::string layout from the stock body (4CC30: SSO threshold 16, heap block with 0x27 header, 32-byte alignment); the result block and the real path ID are open items |
+
+Memory files: the registry is keyed by the **exact name the backing carries**; the open path looks up the *fixed-up* name (slot 124), so only
+lower-case backslash names are found, as in the stock DLL (found by differential: a registration of `Dir/Mem.TXT` is never hit).
+`Open`, `FileExists` and `Size` consult it when the path ID is null or `GAME`; a backing of length -1 hides a file on disk. Register adds a registration and
+a reference; Unregister removes the entry at the last registration. The file cache loads its files with flag 1 through the async engine, registers them as
+`OwnedBacking` objects (own vtable) and its destroy aborts and waits for each job first.
+
+### Asynchronous callback
+
+The completion callback gets the request with `data` set to the buffer that was filled (the caller's, or the one the read allocated) and the byte count;
+`fstest` checks both (the datacache loader depends on it). A failed read with a system-allocated buffer hands the callback a null `data`, since the
+stock callbacks free the data themselves on failure and would free it twice.
+
+### Facts re-verified
+
+All survey counts and slot bodies above come from my own capstone disassembly of the stock DLL, which no other session can switch. Two REA batches returned
+results for other binaries (`stdshader_dx9.dll`, `engine.dll`) and were discarded. Facts that REA gave for `filesystem_stdio.dll` and that were cross-checked
+by disassembly or by the differential tests: the async callback shim, AsyncReadMultipleCreditAlloc (25B30), RemoveFile (22250), LoadKeyValues (1D8A0).
+
+### Gaps
+
+* 76/77/75/78 key values; 122 BuildSearchPaths (blocks loading in the game); Addon's other slots and the four other subsystem objects; 45/46 fetchers.
+* Registered warning and logging functions are stored and never called; the statistics block stays zero.
+* AddFilesToFileCache's path ID argument is ignored, as in the stock DLL.
+* Addon Mount: the result block and the path ID of the mount are guesses.
+
 ## Stock behaviour we copy
 
 All of this was found by recording one scenario against the stock DLL and replaying it on ours until the harness showed no difference

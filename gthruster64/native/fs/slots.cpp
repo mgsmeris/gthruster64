@@ -53,20 +53,9 @@ const char* baseSlotName(int slot) {
     return (slot >= 0 && slot < kBaseSlotCount) ? kBaseSlotNames[slot] : "?";
 }
 
-int64_t mainSlotFailureValue(int index) {
-    switch (index) {
-    case slot::AsyncAppend:
-    case slot::AsyncAppendFile:
-    case slot::AsyncFlush:
-    case slot::AsyncBeginRead:
-    case slot::AsyncEndRead:
-    case slot::AsyncSetPriority:
-    case slot::AsyncWrite:
-    case slot::AsyncWriteFile:
-        return static_cast<int64_t>(AsyncStatus::Failure);
-    default:
-        return 0;
-    }
+int64_t mainSlotFailureValue(int /*index*/) {
+    // Every slot that returns an FSAsyncStatus_t is implemented; the ones left fail with 0 (false, null, no-op).
+    return 0;
 }
 
 }   // namespace g64fs
