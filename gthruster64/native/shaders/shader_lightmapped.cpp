@@ -85,7 +85,7 @@ static_assert(std::size(kParams) == LightmappedParamCount);
 enum LightmappedAxis : size_t
 {
     AxisBaseTexture2, AxisDetail, AxisDetailBlendMode, AxisCubemap, AxisEnvmapMask, AxisBaseAlphaEnvmapMask, AxisSelfIllum,
-    AxisVertexColor, AxisAlphaTest, AxisBumpMap, AxisBumpMap2, AxisBumpMask, AxisDiffuseBumpMap, AxisNormalMapAlphaEnvmapMask,
+    AxisVertexColor, AxisBumpMap, AxisBumpMap2, AxisBumpMask, AxisDiffuseBumpMap, AxisNormalMapAlphaEnvmapMask,
     AxisWarpLighting
 };
 
@@ -98,7 +98,6 @@ const ComboAxis kAxes[] = {
     { "BASEALPHAENVMAPMASK", 1, 2 },
     { "SELFILLUM", 1, 2 },
     { "VERTEXCOLOR", 1, 1 },
-    { "ALPHATEST", 1, 2 },
     { "BUMPMAP", 2, 3 },
     { "BUMPMAP2", 1, 3 },
     { "BUMPMASK", 1, 2 },
@@ -144,8 +143,6 @@ bool IsValidCombo(const ComboPacker& c)
     if (envmapMask && (!cubemap || baseAlphaMask))
         return false;
     if (baseAlphaMask && selfIllum)
-        return false;
-    if (c.Get(AxisAlphaTest) && (selfIllum || baseAlphaMask))
         return false;
     return true;
 }
@@ -200,7 +197,6 @@ public:
         combo.Set(AxisBaseAlphaEnvmapMask, f.baseAlphaEnvmapMask);
         combo.Set(AxisSelfIllum, f.selfIllum);
         combo.Set(AxisVertexColor, f.vertexColor);
-        combo.Set(AxisAlphaTest, f.alphaTest);
         combo.Set(AxisBumpMap, f.ssbump ? 2 : f.bump ? 1 : 0);
         combo.Set(AxisBumpMap2, f.bump2);
         combo.Set(AxisBumpMask, f.bumpMask);
@@ -304,6 +300,7 @@ private:
         const float reference = p[AlphaTestReference].v[0];
         pass.alphaTestReference = f.alphaTest ? (reference > 0.0f ? reference : DefaultAlphaTestReference) : 0.0f;
         m.common.alphaParams.x = pass.alphaTestReference;
+        m.common.alphaParams.w = f.alphaTest ? 1.0f : 0.0f;
 
         m.envmapTint = { p[EnvmapTint].v[0], p[EnvmapTint].v[1], p[EnvmapTint].v[2], 1.0f };
 

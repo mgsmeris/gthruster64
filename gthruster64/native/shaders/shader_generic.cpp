@@ -91,9 +91,9 @@ enum GenericAxis : size_t
 {
     // pixel shader (some also read by the vertex shader)
     AxisDiffuseLighting, AxisVertexColor, AxisCubemap, AxisDetail, AxisDetailBlendMode, AxisEnvmapMask, AxisBaseAlphaEnvmapMask,
-    AxisSelfIllum, AxisSelfIllumMask, AxisBlendTintByBaseAlpha, AxisAlphaTest,
+    AxisSelfIllum, AxisSelfIllumMask,
     // vertex shader
-    AxisHalfLambert, AxisSeparateDetailUvs, AxisSkinning, AxisDynamicLight, AxisStaticLightVertex
+    AxisSeparateDetailUvs, AxisSkinning, AxisDynamicLight, AxisStaticLightVertex
 };
 
 const ComboAxis kAxes[] = {
@@ -106,9 +106,6 @@ const ComboAxis kAxes[] = {
     { "BASEALPHAENVMAPMASK", 1, 2 },
     { "SELFILLUM", 1, 2 },
     { "SELFILLUMMASK", 1, 2 },
-    { "BLENDTINTBYBASEALPHA", 1, 2 },
-    { "ALPHATEST", 1, 2 },
-    { "HALFLAMBERT", 1, 1 },
     { "SEPARATE_DETAIL_UVS", 1, 1 },
     { "SKINNING", 1, 1 },
     { "DYNAMIC_LIGHT", 1, 1 },
@@ -127,8 +124,6 @@ bool IsValidCombo(const ComboPacker& c)
     const bool selfIllum = c.Get(AxisSelfIllum) != 0;
     if (lit && vertexColor)
         return false;   // VertexLitGeneric ignores $vertexcolor
-    if (c.Get(AxisHalfLambert) && !lit)
-        return false;
     if ((c.Get(AxisDynamicLight) || c.Get(AxisStaticLightVertex)) && !lit)
         return false;
     if (c.Get(AxisSeparateDetailUvs) && !detail)
@@ -140,8 +135,6 @@ bool IsValidCombo(const ComboPacker& c)
     if (baseAlphaMask && selfIllum)
         return false;
     if (c.Get(AxisSelfIllumMask) && !selfIllum)
-        return false;
-    if ((c.Get(AxisAlphaTest) || c.Get(AxisBlendTintByBaseAlpha)) && (selfIllum || baseAlphaMask))
         return false;
     return true;
 }
@@ -218,15 +211,12 @@ public:
         combo.Set(AxisBaseAlphaEnvmapMask, baseAlphaEnvmapMask);
         combo.Set(AxisSelfIllum, selfIllum);
         combo.Set(AxisSelfIllumMask, selfIllumMask);
-        combo.Set(AxisBlendTintByBaseAlpha, blendTint);
-        combo.Set(AxisAlphaTest, alphaTest);
-        combo.Set(AxisHalfLambert, m_vertexLit && p[HalfLambert].v[0] != 0);
         combo.Set(AxisSeparateDetailUvs, separateDetailUvs);
         pass.combo = combo.Key();
 
         FillGenericPassState(p, blend, fullyOpaque, pass);
 
-        FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, pass);
+        FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, blendTint, m_vertexLit && p[HalfLambert].v[0] != 0, pass);
         BindTextures(p, config, hasBase, hasEnvmap, hasEnvmapMask, hasDetail, detailMode, selfIllumMask, pass);
         return true;
     }
@@ -267,10 +257,12 @@ private:
     }
 
     static void FillConstants(const MaterialParams& p, const ShaderConfig& config, bool hasEnvmap, bool hasDetail,
-                              bool hasSelfIllumMask, bool vertexAlpha, bool alphaTest, PreparedPass& pass)
+                              bool hasSelfIllumMask, bool vertexAlpha, bool alphaTest, bool blendTint, bool halfLambert, PreparedPass& pass)
     {
         GenericMaterial& m = InitConstants<GenericMaterial>(pass);
         FillMaterialCommon(p, config, alphaTest, m.common, pass);
+        m.common.alphaParams.z = halfLambert ? 1.0f : 0.0f;
+        m.vertexAlpha.y = blendTint ? 1.0f : 0.0f;
 
         const float tintReplace = p[TintReplacesBaseColor].v[0];
         if (hasEnvmap)
@@ -345,6 +337,7 @@ void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, boo
     const float reference = p[AlphaTestReference].v[0];
     pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : 0.7f) : 0.0f;
     common.alphaParams.x = pass.alphaTestReference;
+    common.alphaParams.w = alphaTest ? 1.0f : 0.0f;
 }
 
 void FillGenericPassState(const MaterialParams& p, BlendMode blend, bool fullyOpaque, PreparedPass& pass)

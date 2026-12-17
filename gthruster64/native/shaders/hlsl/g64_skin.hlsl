@@ -4,8 +4,9 @@
 // with up to four lights, the ambient cube, a phong highlight and an optional rim light.
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, SELFILLUM, SELFILLUMFRESNEL, LIGHTWARPTEXTURE,
-// PHONGWARPTEXTURE, DETAILTEXTURE, RIMLIGHT, FASTPATH_NOBUMP, BLENDTINTBYBASEALPHA,
-// PHONG_USE_EXPONENT_FACTOR, ALPHATEST. The detail blend mode is a material constant, which keeps the\n// number of shaders down.
+// PHONGWARPTEXTURE, DETAILTEXTURE, RIMLIGHT, FASTPATH_NOBUMP,
+// PHONG_USE_EXPONENT_FACTOR. The detail blend mode, $blendtintbybasealpha and the alpha test are material
+// constants, which keeps the number of shaders down.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
 
@@ -238,13 +239,17 @@ float4 PSMain(VsOutput i) : SV_Target0
     specularLighting *= specularMask * g_material.fresnelRangesSpecularBoost.w;
 
     float3 albedo = baseColor.rgb;
-#if BLENDTINTBYBASEALPHA
-    float3 tintedColor = albedo * g_material.common.tint.rgb;
-    tintedColor = lerp(tintedColor, g_material.common.tint.rgb, g_material.shaderControls.z);
-    albedo = lerp(albedo, tintedColor, baseColor.a);
-#else
-    albedo = albedo * g_material.common.tint.rgb;
-#endif
+    const bool blendTint = g_material.shaderControls.y != 0.0f;
+    if (blendTint)
+    {
+        float3 tintedColor = albedo * g_material.common.tint.rgb;
+        tintedColor = lerp(tintedColor, g_material.common.tint.rgb, g_material.shaderControls.z);
+        albedo = lerp(albedo, tintedColor, baseColor.a);
+    }
+    else
+    {
+        albedo = albedo * g_material.common.tint.rgb;
+    }
 
     float3 diffuseComponent = albedo * diffuseLighting;
 #if SELFILLUM
@@ -281,16 +286,16 @@ float4 PSMain(VsOutput i) : SV_Target0
     float3 result = specularLighting * specularTint + envMapColor + diffuseComponent;
 
     float alpha = g_material.common.tint.a;
-#if !SELFILLUM && !BLENDTINTBYBASEALPHA
-    alpha = lerp(baseColor.a * alpha, alpha, g_material.shaderControls.x);
+#if !SELFILLUM
+    if (!blendTint)
+        alpha = lerp(baseColor.a * alpha, alpha, g_material.shaderControls.x);
 #endif
     alpha = lerp(alpha, fogFactor, (float)(g_object.drawState.z * fogType));
 
     float4 output;
     output.rgb = BlendPixelFog(result * g_frame.lightScale.x, fogFactor, fogType);
     output.a = lerp(alpha, DepthToDestAlpha(projZ), (float)g_object.drawState.y);
-#if ALPHATEST
-    clip(output.a - g_material.common.alphaParams.x);
-#endif
+    if (g_material.common.alphaParams.w != 0.0f)
+        clip(output.a - g_material.common.alphaParams.x);
     return output;
 }

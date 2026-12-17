@@ -4,8 +4,8 @@
 // up to four lights and the ambient cube using the normal of the normal map.
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, LIGHTWARPTEXTURE, SELFILLUM, SELFILLUMFRESNEL,
-// NORMALMAPALPHAENVMAPMASK, HALFLAMBERT, DETAILTEXTURE, BLENDTINTBYBASEALPHA, ALPHATEST. The detail blend mode
-// is a material constant: the modes differ in a few instructions and would multiply the shader count by eight.
+// NORMALMAPALPHAENVMAPMASK, DETAILTEXTURE. Half lambert, $blendtintbybasealpha, the alpha test and the detail blend mode
+// are material constants: the detail modes differ in a few instructions and would multiply the shader count by eight.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
 
@@ -82,11 +82,7 @@ VsOutput VSMain(VsInput v)
 // common_vertexlitgeneric_dx9.h DiffuseTerm
 float3 DiffuseTerm(float3 worldNormal, float3 lightDir)
 {
-#if HALFLAMBERT
-    const bool halfLambert = true;
-#else
-    const bool halfLambert = false;
-#endif
+    const bool halfLambert = g_material.common.alphaParams.z != 0.0f;
 #if LIGHTWARPTEXTURE
     const bool warped = true;
 #else
@@ -143,17 +139,22 @@ float4 PSMain(VsOutput i) : SV_Target0
 
     float3 diffuseModulation = g_material.common.tint.rgb;
     float3 albedo = baseColor.rgb;
-#if BLENDTINTBYBASEALPHA
-    float3 tintedColor = albedo * diffuseModulation;
-    tintedColor = lerp(tintedColor, diffuseModulation, g_material.envmapTintTintReplace.w);
-    albedo = lerp(albedo, tintedColor, baseColor.a);
-#else
-    albedo = albedo * diffuseModulation;
-#endif
+    const bool blendTint = g_material.envmapContrast.z != 0.0f;
+    if (blendTint)
+    {
+        float3 tintedColor = albedo * diffuseModulation;
+        tintedColor = lerp(tintedColor, diffuseModulation, g_material.envmapTintTintReplace.w);
+        albedo = lerp(albedo, tintedColor, baseColor.a);
+    }
+    else
+    {
+        albedo = albedo * diffuseModulation;
+    }
 
     float alpha = g_material.common.tint.a;
-#if !SELFILLUM && !BLENDTINTBYBASEALPHA
-    alpha *= baseColor.a;
+#if !SELFILLUM
+    if (!blendTint)
+        alpha *= baseColor.a;
 #endif
 
     float3 diffuseComponent = albedo * diffuseLighting;
@@ -195,8 +196,7 @@ float4 PSMain(VsOutput i) : SV_Target0
     float4 output;
     output.rgb = BlendPixelFog(result * g_frame.lightScale.x, fogFactor, fogType);
     output.a = lerp(alpha, DepthToDestAlpha(i.worldPosProjZ.w), (float)g_object.drawState.y);
-#if ALPHATEST
-    clip(output.a - g_material.common.alphaParams.x);
-#endif
+    if (g_material.common.alphaParams.w != 0.0f)
+        clip(output.a - g_material.common.alphaParams.x);
     return output;
 }

@@ -15,7 +15,7 @@ enum SkinAxis : size_t
 {
     // pixel shader
     AxisCubemap, AxisSelfIllum, AxisSelfIllumFresnel, AxisLightWarp, AxisPhongWarp, AxisDetail, AxisRimLight,
-    AxisFastPathNoBump, AxisBlendTintByBaseAlpha, AxisExponentFactor, AxisAlphaTest,
+    AxisFastPathNoBump, AxisExponentFactor,
     // vertex shader
     AxisSkinning
 };
@@ -29,9 +29,7 @@ const ComboAxis kSkinAxes[] = {
     { "DETAILTEXTURE", 1, 2 },
     { "RIMLIGHT", 1, 2 },
     { "FASTPATH_NOBUMP", 1, 2 },
-    { "BLENDTINTBYBASEALPHA", 1, 2 },
     { "PHONG_USE_EXPONENT_FACTOR", 1, 2 },
-    { "ALPHATEST", 1, 2 },
     { "SKINNING", 1, 1 },
 };
 
@@ -44,10 +42,7 @@ bool IsValidSkinCombo(const ComboPacker& c)
     const bool selfIllum = c.Get(AxisSelfIllum) != 0;
     if (c.Get(AxisSelfIllumFresnel) && !selfIllum)
         return false;
-    if (c.Get(AxisBlendTintByBaseAlpha) && selfIllum)
-        return false;
-    if (c.Get(AxisFastPathNoBump) && (c.Get(AxisRimLight) || c.Get(AxisDetail) || c.Get(AxisPhongWarp) || selfIllum ||
-                                      c.Get(AxisBlendTintByBaseAlpha)))
+    if (c.Get(AxisFastPathNoBump) && (c.Get(AxisRimLight) || c.Get(AxisDetail) || c.Get(AxisPhongWarp) || selfIllum))
         return false;
     return true;
 }
@@ -124,9 +119,7 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     combo.Set(AxisDetail, hasDetail);
     combo.Set(AxisRimLight, rimLight);
     combo.Set(AxisFastPathNoBump, fastPath);
-    combo.Set(AxisBlendTintByBaseAlpha, blendTint);
     combo.Set(AxisExponentFactor, exponentFactor != 0.0f);
-    combo.Set(AxisAlphaTest, alphaTest);
     pass.combo = combo.Key();
 
     FillGenericPassState(p, blend, fullyOpaque, pass);
@@ -190,7 +183,7 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
         rimExponent = std::max(p[RimLightExponent].v[0], 1.0f);
     m.specularTintRimExponent = { tint[0], tint[1], tint[2], rimExponent };
     m.rimControl = { rimMaskMap ? p[RimMask].v[0] : 0.0f, rimLight && p[RimLightBoost].defined ? p[RimLightBoost].v[0] : 1.0f, 0.0f, 0.0f };
-    m.shaderControls = { baseAlphaPhongMask ? 1.0f : 0.0f, 0.0f, p[TintReplacesBaseColor].v[0], p[InvertPhongMask].v[0] != 0 ? 1.0f : 0.0f };
+    m.shaderControls = { baseAlphaPhongMask ? 1.0f : 0.0f, blendTint ? 1.0f : 0.0f, p[TintReplacesBaseColor].v[0], p[InvertPhongMask].v[0] != 0 ? 1.0f : 0.0f };
 
     float rows[2][4];
     CopyTransform(rows, p[BaseTextureTransform]);

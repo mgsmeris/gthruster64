@@ -5,7 +5,7 @@
 // soft edges, fancy and masked blending, relief mapping, the flashlight.
 //
 // Static combos (compile-time defines): BASETEXTURE2, DETAILTEXTURE, DETAIL_BLEND_MODE, CUBEMAP,
-// ENVMAPMASK, BASEALPHAENVMAPMASK, SELFILLUM, VERTEXCOLOR, ALPHATEST, BUMPMAP (1 normal map,
+// ENVMAPMASK, BASEALPHAENVMAPMASK, SELFILLUM, VERTEXCOLOR, BUMPMAP (1 normal map,
 // 2 self-shadowed), BUMPMAP2, BUMPMASK, DIFFUSEBUMPMAP, NORMALMAPALPHAENVMAPMASK, WARPLIGHTING.
 // Dynamic combos of the stock shader are data here: the fog type, depth and water fog written
 // to destination alpha come from ObjectConstants; FASTPATH, FASTPATHENVMAPCONTRAST, the fresnel
@@ -316,8 +316,7 @@ float4 PSMain(VsOutput i) : SV_Target0
     float4 output;
     output.rgb = BlendPixelFog(result * g_frame.lightScale.x, fogFactor, fogType);
     output.a = writeDepthToAlpha ? DepthToDestAlpha(i.worldPosProjZ.w) : alpha;
-#if ALPHATEST
-    clip(output.a - g_material.common.alphaParams.x);
-#endif
+    if (g_material.common.alphaParams.w != 0.0f)
+        clip(output.a - g_material.common.alphaParams.x);
     return output;
 }

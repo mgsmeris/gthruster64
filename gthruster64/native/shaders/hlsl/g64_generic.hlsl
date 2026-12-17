@@ -4,9 +4,9 @@
 // does this one: DIFFUSELIGHTING says whether the vertex shader lights the vertices.
 //
 // Static combos (compile-time defines): DIFFUSELIGHTING, VERTEXCOLOR, SKINNING, CUBEMAP,
-// HALFLAMBERT, DYNAMIC_LIGHT, STATIC_LIGHT_VERTEX, DONT_GAMMA_CONVERT_VERTEX_COLOR,
+// DYNAMIC_LIGHT, STATIC_LIGHT_VERTEX, DONT_GAMMA_CONVERT_VERTEX_COLOR,
 // SEPARATE_DETAIL_UVS, DETAILTEXTURE, DETAIL_BLEND_MODE, ENVMAPMASK, BASEALPHAENVMAPMASK,
-// SELFILLUM, SELFILLUMMASK, BLENDTINTBYBASEALPHA, ALPHATEST.
+// SELFILLUM, SELFILLUMMASK. Half lambert, $blendtintbybasealpha and the alpha test are material constants.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
 
@@ -72,11 +72,7 @@ VsOutput VSMain(VsInput v)
 #else
     bool staticLight = false;
 #endif
-#if HALFLAMBERT
-    bool halfLambert = true;
-#else
-    bool halfLambert = false;
-#endif
+    bool halfLambert = g_material.common.alphaParams.z != 0.0f;
     bool doLighting = !vertexColor && (dynamicLight || staticLight);
 
     float3 worldPos, worldNormal;
@@ -146,17 +142,22 @@ float4 PSMain(VsOutput i) : SV_Target0
 
     float3 diffuseModulation = g_material.common.tint.rgb;
     float3 albedo = baseColor.rgb;
-#if BLENDTINTBYBASEALPHA
-    float3 tintedColor = albedo * diffuseModulation;
-    tintedColor = lerp(tintedColor, diffuseModulation, g_material.envmapTintTintReplace.w);
-    albedo = lerp(albedo, tintedColor, baseColor.a);
-#else
-    albedo = albedo * diffuseModulation;
-#endif
+    const bool blendTint = g_material.vertexAlpha.y != 0.0f;
+    if (blendTint)
+    {
+        float3 tintedColor = albedo * diffuseModulation;
+        tintedColor = lerp(tintedColor, diffuseModulation, g_material.envmapTintTintReplace.w);
+        albedo = lerp(albedo, tintedColor, baseColor.a);
+    }
+    else
+    {
+        albedo = albedo * diffuseModulation;
+    }
 
     float alpha = g_material.common.tint.a;
-#if !BASEALPHAENVMAPMASK && !SELFILLUM && !BLENDTINTBYBASEALPHA
-    alpha *= baseColor.a;
+#if !BASEALPHAENVMAPMASK && !SELFILLUM
+    if (!blendTint)
+        alpha *= baseColor.a;
 #endif
 
 #if VERTEXCOLOR && DIFFUSELIGHTING
@@ -203,9 +204,8 @@ float4 PSMain(VsOutput i) : SV_Target0
     float4 output;
     output.rgb = BlendPixelFogConst(result * g_frame.lightScale.x, fogFactor, fogType);
     output.a = lerp(alpha, DepthToDestAlpha(i.worldPosProjZ.w), (float)g_object.drawState.y);
-#if ALPHATEST
-    clip(output.a - g_material.common.alphaParams.x);
-#endif
+    if (g_material.common.alphaParams.w != 0.0f)
+        clip(output.a - g_material.common.alphaParams.x);
     return output;
 }
 

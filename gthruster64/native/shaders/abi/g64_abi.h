@@ -83,8 +83,9 @@ G64_STATIC_ASSERT_SIZE(BoneConstants, G64_MAX_BONES * 48);
 struct MaterialCommon
 {
     float4 tint;         // rgb $color, w $alpha
-    float4 alphaParams;  // x alpha test reference (the pixel is dropped below it when the shader has
-                         // ALPHATEST), y the alpha the lightmapped shaders multiply in a second time
+    float4 alphaParams;  // x alpha test reference (the pixel is dropped below it when w is 1), y the alpha
+                         // the lightmapped shaders multiply in a second time, z 1 for half lambert
+                         // lighting (the vertex-lit shaders), w 1 when the alpha test runs
 };
 
 // ---- Sprite ----
@@ -143,7 +144,7 @@ struct GenericMaterial
     float4 detailTint;                // rgb
     float4 baseTransform[2];
     float4 detailTransform[2];
-    float4 vertexAlpha;               // x 1 when the vertex alpha multiplies the result
+    float4 vertexAlpha;               // x 1 when the vertex alpha multiplies the result, y 1 for $blendtintbybasealpha
 };
 G64_STATIC_ASSERT_SIZE(GenericMaterial, 16 * 12);
 
@@ -158,7 +159,7 @@ struct GenericBumpMaterial
 {
     MaterialCommon common;
     float4 envmapTintTintReplace;     // rgb envmap tint, w the tint replace factor of $blendtintbybasealpha
-    float4 envmapContrast;            // x contrast, y $detailblendmode
+    float4 envmapContrast;            // x contrast, y $detailblendmode, z 1 for $blendtintbybasealpha
     float4 envmapSaturation;          // rgb
     float4 selfIllumTintDetailBlend;  // rgb self-illumination tint, w detail blend factor
     float4 selfIllumFresnel;          // x scale, y bias, z exponent, w brightness
@@ -188,7 +189,7 @@ struct GenericSkinMaterial
     float4 fresnelRangesSpecularBoost;   // xyz fresnel ranges encoded as ((mid - min) * 2, mid, (max - mid) * 2), w boost
     float4 specularTintRimExponent;      // xyz specular tint (negative x: tint with the albedo by the map), w rim light exponent
     float4 rimControl;                   // x 1 when the exponent map's alpha masks the rim, y rim boost
-    float4 shaderControls;               // x base alpha is the phong mask, z tint replacement, w invert phong mask
+    float4 shaderControls;               // x base alpha is the phong mask, y 1 for $blendtintbybasealpha, z tint replacement, w invert phong mask
     float4 baseTransform[2];
     float4 detailTransform[2];
 };

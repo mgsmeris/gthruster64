@@ -14,8 +14,8 @@ namespace
 enum BumpAxis : size_t
 {
     // pixel shader
-    AxisCubemap, AxisLightWarp, AxisSelfIllum, AxisSelfIllumFresnel, AxisNormalMapAlphaEnvmapMask, AxisHalfLambert,
-    AxisDetail, AxisBlendTintByBaseAlpha, AxisAlphaTest,
+    AxisCubemap, AxisLightWarp, AxisSelfIllum, AxisSelfIllumFresnel, AxisNormalMapAlphaEnvmapMask,
+    AxisDetail,
     // vertex shader
     AxisSkinning
 };
@@ -26,10 +26,7 @@ const ComboAxis kBumpAxes[] = {
     { "SELFILLUM", 1, 2 },
     { "SELFILLUMFRESNEL", 1, 2 },
     { "NORMALMAPALPHAENVMAPMASK", 1, 2 },
-    { "HALFLAMBERT", 1, 2 },
     { "DETAILTEXTURE", 1, 2 },
-    { "BLENDTINTBYBASEALPHA", 1, 2 },
-    { "ALPHATEST", 1, 2 },
     { "SKINNING", 1, 1 },
 };
 
@@ -43,10 +40,6 @@ bool IsValidBumpCombo(const ComboPacker& c)
     if (fresnel && (!selfIllum || c.Get(AxisLightWarp) || c.Get(AxisDetail) || c.Get(AxisNormalMapAlphaEnvmapMask)))
         return false;
     if (c.Get(AxisNormalMapAlphaEnvmapMask) && !c.Get(AxisCubemap))
-        return false;
-    if (c.Get(AxisBlendTintByBaseAlpha) && selfIllum)
-        return false;
-    if (c.Get(AxisAlphaTest) && selfIllum)
         return false;
     return true;
 }
@@ -119,10 +112,7 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
     combo.Set(AxisSelfIllum, selfIllum);
     combo.Set(AxisSelfIllumFresnel, selfIllumFresnel);
     combo.Set(AxisNormalMapAlphaEnvmapMask, normalAlphaEnvmapMask);
-    combo.Set(AxisHalfLambert, p[HalfLambert].v[0] != 0);
     combo.Set(AxisDetail, hasDetail);
-    combo.Set(AxisBlendTintByBaseAlpha, blendTint);
-    combo.Set(AxisAlphaTest, alphaTest);
     pass.combo = combo.Key();
 
     FillGenericPassState(p, blend, fullyOpaque, pass);
@@ -137,7 +127,8 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
         m.envmapTintTintReplace.y = ModulationToLinear(p[EnvmapTint].v[1]);
         m.envmapTintTintReplace.z = ModulationToLinear(p[EnvmapTint].v[2]);
     }
-    m.envmapContrast = { p[EnvmapContrast].v[0], float(detailMode), 0.0f, 0.0f };
+    m.envmapContrast = { p[EnvmapContrast].v[0], float(detailMode), blendTint ? 1.0f : 0.0f, 0.0f };
+    m.common.alphaParams.z = p[HalfLambert].v[0] != 0 ? 1.0f : 0.0f;
     m.envmapSaturation = { saturation, saturation, saturation, 0.0f };
     m.selfIllumTintDetailBlend = { p[SelfIllumTint].v[0], p[SelfIllumTint].v[1], p[SelfIllumTint].v[2], p[DetailBlendFactor].v[0] };
 
