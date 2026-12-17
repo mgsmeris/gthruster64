@@ -1,0 +1,13 @@
+@echo off
+rem Builds the studiorender phase 1 test (obj\srtest.exe) and runs it. Phase 1 makes no DLL: the recording shim, the
+rem model views, the replay and the intent reducer are headers and sources the later phases build on.
+rem Arguments are passed to the test (--game <folder>, --no-corpus, --models <n>).
+setlocal
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+cd /d "%~dp0"
+if not exist obj mkdir obj
+if not exist obj\sr mkdir obj\sr
+set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
+cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
+echo built sr
+obj\srtest.exe %*

@@ -328,3 +328,46 @@ The per-draw game-thread cost target is **3 us or less** (target, stock figure t
    five owners; a hole is a use-after-free in a worker, found late. Poisoning, generation tags and the unload-while-drawn stress test must exist before phase 4 is accepted.
 3. **GPU skin and morph equivalence (3.5, Q9).** The stock shaders the morph path needs, and A1 compute, are not read yet. If the hardware-morph route cannot be reproduced, flexed faces stay on the CPU fallback (in a job), the 2x goal for
    servers full of flexed player faces is at risk, and the plan keeps phase 6 limited to bone re-striping.
+
+## 9. Phase 1 results (recording shim, layouts, census)
+
+Code: `gthruster64/native/sr/` (`gmod/studio_gmod.h`, `gmod/istudiorender_gmod.h`, `mdl_view`, `corpus`, `sr_trace.h`, `sr_proxy.h`, `sr_replay.h`, `sr_intent.h`, `sr_fake.h`, `sr_scene.h`, `srtest.cpp`), built and run by `native/build-sr.cmd` (`obj\srtest.exe`). No DLL is produced; `G64TestedBuilds` is not exported anywhere.
+
+### 9.1 Layouts proven on real data
+
+The corpus walk reads every `.mdl` under `models/` of the eight mounted packs (`fallbacks`, `garrysmod`, `content_cstrike`, `content_hl2`, `hl2_misc`, `hl2_sound_misc`, `hl2_sound_vo_english`, `hl2_textures`) with its `.vvd` and first of `.dx90.vtx`, `.dx80.vtx`, `.sw.vtx`:
+
+- 6343 `.mdl`, 6256 with geometry, 87 without (animation-only), 0 unreadable, 0 failures. 167 flexed, 167 with eyes, 601 with vvd fixups, 2017 multi-LOD.
+- 21,062 meshes, 20,691 strip groups, 20,995 strips, 13,726,961 vertices, 36,673,419 indices. Versions 44 to 48. 0.2 s on 8 threads.
+- Strides 0x94 (`mstudiomodel_t`), 0x74 (`mstudiomesh_t`), 0xAC (`mstudioeyeball_t`), 0x40 (`mstudiotexture_t`) and the `.vtx` packed sizes hold on all of them; `.vtx` and `.vvd` checksums equal the `.mdl`'s; the meshes' vertex counts add up to the model's; the fixup runs add up to each LOD's vertex count; every index lies inside its strip group; no compressed vvd.
+- `mstudiomesh_t` +0x34 holds the real per-LOD vertex counts (`numLODVertexes`, non-increasing, first equals `numvertices`). The pointer slots (+0x30, model +0x78) hold stale compiler values in the file and are never read.
+- `studiohdr2index` (0x190) with `name2` overrides the 64-byte name (alyx.mdl: "Alyx.mdl"). VTX indices sit at odd byte offsets, so they are read as packed `uint16_t`.
+- Only one loose `.mdl` exists in the install (`gamemodes/terrortown/content/models/ttt/deerstalker.mdl`); Workshop `.gma` content is not scanned (no GMA reader yet).
+- `VertexDesc_t` (240), `IndexDesc_t` (24), `MeshDesc_t` (264) sizes and offsets of the SDK x64 compile are in the phase 1 notes for the downstream proxy: `m_pPosition` 88, `m_pBoneWeight` 96, `m_pBoneMatrixIndex` 104, `m_pNormal` 112, `m_NumBoneWeights` 80, `m_ActualVertexSize` 72, `m_nFirstVertex` 232, index pointer 240, index size 256.
+
+### 9.2 Cvar census of the stock DLL (all `ConVar` constructors in static init)
+
+| name | default | flags | notes |
+|---|---|---|---|
+| `studio_queue_mode` | 1 | 0 | change callback at 0x1800650C0 |
+| `r_hwmorph` | 1 | 0x4000 (cheat) | |
+| `r_randomflex` | 0 | 0x4000 (cheat) | |
+| `r_glint_procedural` | 0 | 0 | |
+| `r_glint_alwaysdraw` | 0 | 0 | |
+
+The string inventory has no other `r_*` or `studio_*` cvar names. The `mat_*_shadowmap` bias cvars the earlier review used belong to the client, not to this DLL.
+
+### 9.3 What the offline tests cover (`srtest.exe`, 121 checks, 0 failures)
+
+- Slot order through the raw vtable of a fake (the destructor is slot 52, GMod-only slots 47-51).
+- The model views on a real model and on 11 mutated copies, each refused.
+- The corpus walk above.
+- A scripted scene (13,344 calls, 60 frames, 14 real models) recorded through the proxy into a trace of 13,360 records, parsed back, truncated, and replayed against a fresh fake: 0 differences, every recorded slot but `GetTriangles` replayed. The same trace replayed against 22 fakes with one mutation each: every mutation is reported on its own slot, and the 20 that cannot change later results on no other slot.
+- The intent reducer: synthetic cases (split draws, corner order, strip against list, changed bone matrix, material or index each give another intent), and on `male_01` (8 draws, 4449 triangles) splitting the draws and permuting the palette slots leave the intent, a changed bone matrix does not.
+- `fstest` (614 checks) and `conformselftest` still pass after the trace container took a magic parameter.
+
+### 9.4 Not done in phase 1
+
+- The downstream recording proxy (wrapped `IMatRenderContext` and `IMesh` feeding the reducer from a live game) is not written; the reducer is tested on synthetic scenes and on geometry rebuilt from real model files. It needs the `MeshDesc_t` offsets above and a thunk table of 236 context slots and 44 mesh slots.
+- The stock trace corpus needs the user to run the game with the shim installed (not done: the game was not launched).
+- Q1 (meaning of slots 47-51 and the global at 0x7EE600), Q2-Q4 (traces, heavy scans) and the confirmation of the `Bind` slot (GMod slot 7, computed from the SDK header minus 2) by disassembly of 0x45F0 / 0x121A0 remain open.
