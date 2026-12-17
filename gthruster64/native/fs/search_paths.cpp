@@ -66,28 +66,47 @@ bool samePlace(const SearchPath& entry, const SearchPath& other) {
 
 }   // namespace
 
-void SearchPaths::add(std::string_view path, std::string_view pathId, AddType where) {
+void SearchPaths::add(std::string_view path, std::string_view pathId, int addType) {
     auto entry = std::make_shared<SearchPath>();
     entry->root = makeAbsolutePath(path);
     entry->pathId = toLowerAscii(pathId);
+    entry->addonFallback = (addType & kAddTypeAddonFallback) != 0;
+    const int shifted = (addType & ~kAddTypeAddonFallback) >> 1;
+    entry->priority = shifted == 0 ? 1 : shifted;
+    const bool atTail = (addType & kAddTypeTail) != 0;
     if (isPackPath(entry->root)) {
-        // The same pack under the same ID is not parsed a second time.
+        // The same pack under the same ID is not parsed a second time: the mounted pack moves to its new place.
         const std::shared_ptr<const SearchPathSet> current = snapshot();
         for (const SearchPathPtr& existing : current->paths)
-            if (samePlace(*existing, *entry)) return;
-        // The stock DLL drops the pack of the current map as soon as another map is added, even when the new map has no pack to mount.
-        if (endsWithNoCase(entry->root, ".bsp")) removeMapPacks();
-        entry->pack = mountPack(entry->root);
-        if (!entry->pack) return;
+            if (samePlace(*existing, *entry)) entry->pack = existing->pack;
+        if (!entry->pack) {
+            // The stock DLL drops the pack of the current map as soon as another map is added, even when the new map has no pack to mount.
+            if (endsWithNoCase(entry->root, ".bsp")) removeMapPacks();
+            entry->pack = mountPack(entry->root);
+            if (!entry->pack) return;
+        }
     }
     edit([&](SearchPathSet& set) {
-        for (const SearchPathPtr& existing : set.paths)
-            if (samePlace(*existing, *entry)) return false;
-        if (where == AddType::ToHead) set.paths.insert(set.paths.begin(), entry);
-        else set.paths.push_back(entry);
+        const auto same = std::remove_if(set.paths.begin(), set.paths.end(), [&](const SearchPathPtr& existing) { return samePlace(*existing, *entry); });
+        set.paths.erase(same, set.paths.end());
+        const auto position = std::find_if(set.paths.begin(), set.paths.end(), [&](const SearchPathPtr& existing) {
+            return atTail ? existing->priority > entry->priority : existing->priority >= entry->priority;
+        });
+        set.paths.insert(position, entry);
         return true;
     });
 }
+
+void SearchPaths::removeStoreId(int storeId) {
+    const int priority = storeId >> 1;
+    edit([&](SearchPathSet& set) {
+        const auto last = std::remove_if(set.paths.begin(), set.paths.end(), [&](const SearchPathPtr& entry) { return entry->priority == priority; });
+        const bool removed = last != set.paths.end();
+        set.paths.erase(last, set.paths.end());
+        return removed;
+    });
+}
+
 void SearchPaths::removeMapPacks() {
     edit([](SearchPathSet& set) {
         const auto last = std::remove_if(set.paths.begin(), set.paths.end(), [](const SearchPathPtr& entry) { return entry->isMapPack(); });

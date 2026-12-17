@@ -8,14 +8,17 @@
 // is ignored. A null name or path ID where one is required fails the call: names come from game code and Lua.
 #include "abi.h"
 #include "async.h"
+#include "build_search_paths.h"
 #include "file_system.h"
 #include "game_memory.h"
+#include "key_values.h"
 #include "memory_files.h"
 #include "name_table.h"
 #include "path.h"
 #include "report.h"
 #include "slots.h"
 #include "stdio_layer.h"
+#include "subsystems.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -89,49 +92,11 @@ int64_t unimplementedBaseSlot() {
     return 0;
 }
 
-// ---------------------------------------------------------------------------------------------
-// The GMod subsystem objects behind slots 114-118. Their slots are not known well enough to implement, but the
-// caller gets an object whose every slot reports once and fails, not a null pointer to call through.
-
-struct SubsystemShape {
-    const char* name;
-    int slotCount;
-};
-constexpr SubsystemShape kSubsystems[] = {
-    {"Addon", 34}, {"Gamemode", 10}, {"GameDepot", 7}, {"LegacyAddons", 2}, {"Language", 5},
-};
-constexpr int kMaxSubsystemSlots = 34;
-constexpr int kAddonSubsystem = 0;
-constexpr int kAddonMountSlot = 2;
-
-std::atomic<bool> g_subsystemReported[std::size(kSubsystems)][kMaxSubsystemSlots];
-
-template <int Subsystem, int Slot>
-int64_t unimplementedSubsystemSlot() {
-    if (!g_subsystemReported[Subsystem][Slot].exchange(true))
-        report("filesystem: slot %d of the %s object is not implemented in this build\n", Slot, kSubsystems[Subsystem].name);
-    return 0;
-}
-
-template <int Subsystem, int... Slots>
-void fillSubsystem(void** table, std::integer_sequence<int, Slots...>) {
-    ((table[Slots] = reinterpret_cast<void*>(&unimplementedSubsystemSlot<Subsystem, Slots>)), ...);
-}
-
-struct SubsystemObject {
-    void** vtable;
-};
-void* g_subsystemVtables[std::size(kSubsystems)][kMaxSubsystemSlots];
-SubsystemObject g_subsystems[std::size(kSubsystems)];
-
-template <int... Subsystems>
-void buildSubsystems(std::integer_sequence<int, Subsystems...>) {
-    ((fillSubsystem<Subsystems>(g_subsystemVtables[Subsystems], std::make_integer_sequence<int, kMaxSubsystemSlots>()),
-      g_subsystems[Subsystems].vtable = g_subsystemVtables[Subsystems]), ...);
-}
-
-template <int Subsystem>
-void* mainGetSubsystem(void*) { return &g_subsystems[Subsystem]; }
+void* mainGetAddonSystem(void*) { return subsystemObject(Subsystem::Addon); }
+void* mainGetGamemodeSystem(void*) { return subsystemObject(Subsystem::Gamemode); }
+void* mainGetGameDepotSystem(void*) { return subsystemObject(Subsystem::GameDepot); }
+void* mainGetLegacyAddons(void*) { return subsystemObject(Subsystem::LegacyAddons); }
+void* mainGetLanguage(void*) { return subsystemObject(Subsystem::Language); }
 
 template <int... Slots>
 void fillUnimplementedMain(std::integer_sequence<int, Slots...>) {
@@ -218,7 +183,7 @@ void mainShutdown(void*) { state().async.finishAll(INT_MIN); }
 bool mainIsSteam(void*) { return false; }
 
 void mainAddSearchPath(void*, const char* path, const char* pathId, int addType) {
-    if (path) fileSystem().searchPaths().add(path, pathId ? pathId : "", static_cast<AddType>(addType));
+    if (path) fileSystem().searchPaths().add(path, pathId ? pathId : "", addType);
 }
 
 bool mainRemoveSearchPath(void*, const char* path, const char* pathId) {
@@ -356,9 +321,43 @@ std::atomic<int> g_generation{0};
 int mainGenerationCounterIncrement(void*) { return ++g_generation; }
 int mainGenerationCounterGet(void*) { return g_generation.load(); }
 
-// AddVPKFile enters a VPK as a search path at the tail, with the path ID the caller names.
-void mainAddVpkFile(void*, const char* path, const char* pathId) {
-    if (path) fileSystem().searchPaths().add(path, pathId ? pathId : "", AddType::ToTail);
+// AddVPKFile enters a VPK as a search path with the path ID the caller names. The name may omit its ".vpk".
+void mainAddVpkFile(void*, const char* path, const char* pathId, int addType) {
+    if (!path) return;
+    std::string pack = path;
+    if (!endsWithNoCase(pack, ".vpk")) pack += ".vpk";
+    fileSystem().searchPaths().add(pack, pathId ? pathId : "", addType);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Key values and the GMod search path set
+
+// The IBaseFileSystem interface of the object: the KeyValues class reads through it.
+void* baseInterface() { return &g_object.baseVtable; }
+
+// Slot 75 only interns the name of the compiled archive; nothing in this DLL reads a compiled key-value archive back.
+void mainLoadCompiledKeyValues(void*, int /*type*/, const char* archiveName) {
+    if (archiveName) fileSystem().names().findOrAdd(archiveName);
+}
+
+bool mainLoadKeyValuesInto(void*, void* keyValues, int /*type*/, const char* resourceName, const char* pathId) {
+    if (!keyValues || !resourceName) return false;
+    const KeyValuesFileName file = parseKeyValuesFileName(resourceName, pathId);
+    return loadKeyValuesFromFile(baseInterface(), keyValues, file.name, file.pathId);
+}
+
+void* mainLoadKeyValuesNew(void*, int /*type*/, const char* resourceName, const char* pathId) {
+    return resourceName ? newKeyValuesFromFile(baseInterface(), resourceName, pathId) : nullptr;
+}
+
+bool mainExtractRootKeyName(void*, int /*type*/, char* rootName, size_t capacity, const char* resourceName, const char* pathId) {
+    if (!rootName || !resourceName) return false;
+    const KeyValuesFileName file = parseKeyValuesFileName(resourceName, pathId);
+    return extractRootKeyName(&g_object, baseInterface(), file.name, file.pathId, rootName, capacity);
+}
+
+void mainBuildSearchPaths(void*, const char* installDirectory, const char* gameDirectory) {
+    if (installDirectory && gameDirectory) buildSearchPaths(fileSystem(), baseInterface(), gameDepot(), installDirectory, gameDirectory);
 }
 
 void mainSlot123(void*) {}
@@ -561,7 +560,10 @@ void mainSetGlobal113(void*, void* value) { g_global113 = value; }
 
 // Finishes every request, then drops the search paths that belong to the store id. Search paths here carry no store id,
 // so only the first half is done.
-void mainRemoveSearchPathsByStoreId(void*, int /*storeId*/) { state().async.finishAll(INT_MIN); }
+void mainRemoveSearchPathsByStoreId(void*, int storeId) {
+    state().async.finishAll(INT_MIN);
+    fileSystem().searchPaths().removeStoreId(storeId);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Asynchronous writes and the rest of the async group
@@ -649,21 +651,6 @@ void mainDestroyFileCache(void*, void* cache) {
 void mainNotifyFileUnloaded(void*, const char*, const char*) {}
 
 // ---------------------------------------------------------------------------------------------
-// The Addon object's Mount slot (slot 2). An MSVC std::string crosses the ABI by reference; this DLL is built with the
-// same standard library layout as the stock one (32 bytes: 16-byte small buffer or pointer, size, capacity).
-static_assert(sizeof(std::string) == 32, "the Addon object takes the MSVC x64 std::string by reference");
-
-constexpr const char* kAddonPathId = "GAME";
-
-// Mounts the GMA at `path` as a search path. The stock slot also fills a 48-byte result block and consults the Steam
-// workshop; this one reports success once the pack is mounted and leaves the block as the caller zeroed it.
-bool addonMount(void*, const std::string& path, void* /*result*/, int /*flags*/, void* /*context*/, int /*mode*/) {
-    if (path.empty()) return false;
-    fileSystem().searchPaths().add(path.c_str(), kAddonPathId, AddType::ToHead);
-    return true;
-}
-
-// ---------------------------------------------------------------------------------------------
 // The stdio layer
 
 void* stdioOpen(void*, const char* path, const char* mode, unsigned flags, int64_t* size) { return stdio::open(path, mode, flags, size); }
@@ -712,7 +699,7 @@ void setSlot(void** table, int slot, Function function) {
 void buildVtables() {
     fillUnimplementedMain(std::make_integer_sequence<int, kMainSlotCount>());
     fillUnimplementedBase(std::make_integer_sequence<int, kBaseSlotCount>());
-    buildSubsystems(std::make_integer_sequence<int, static_cast<int>(std::size(kSubsystems))>());
+    initSubsystems(fileSystem());
 
     void** main = g_mainVtable;
     setSlot(main, slot::Connect, &mainConnect);
@@ -755,14 +742,19 @@ void buildVtables() {
     setSlot(main, slot::FullPathToRelativePathEx, &mainFullPathToRelativePathEx);
     setSlot(main, slot::CurrentDirectory, &mainGetCurrentDirectory);
     setSlot(main, slot::IsFileImmediatelyAvailable, &mainIsFileImmediatelyAvailable);
-    setSlot(main, slot::GetAddonSystem, &mainGetSubsystem<0>);
-    setSlot(main, slot::GetGamemodeSystem, &mainGetSubsystem<1>);
-    setSlot(main, slot::GetGameDepotSystem, &mainGetSubsystem<2>);
-    setSlot(main, slot::GetLegacyAddons, &mainGetSubsystem<3>);
-    setSlot(main, slot::GetLanguage, &mainGetSubsystem<4>);
+    setSlot(main, slot::GetAddonSystem, &mainGetAddonSystem);
+    setSlot(main, slot::GetGamemodeSystem, &mainGetGamemodeSystem);
+    setSlot(main, slot::GetGameDepotSystem, &mainGetGameDepotSystem);
+    setSlot(main, slot::GetLegacyAddons, &mainGetLegacyAddons);
+    setSlot(main, slot::GetLanguage, &mainGetLanguage);
     setSlot(main, slot::GenerationCounterIncrement, &mainGenerationCounterIncrement);
     setSlot(main, slot::GenerationCounterGet, &mainGenerationCounterGet);
     setSlot(main, slot::AddVPKFile, &mainAddVpkFile);
+    setSlot(main, slot::LoadCompiledKeyValues, &mainLoadCompiledKeyValues);
+    setSlot(main, slot::LoadKeyValuesInto, &mainLoadKeyValuesInto);
+    setSlot(main, slot::LoadKeyValuesNew, &mainLoadKeyValuesNew);
+    setSlot(main, slot::ExtractRootKeyName, &mainExtractRootKeyName);
+    setSlot(main, slot::BuildSearchPaths, &mainBuildSearchPaths);
     setSlot(main, slot::Slot123, &mainSlot123);
 
     setSlot(main, slot::GetSearchPath, &mainGetSearchPath);
@@ -842,7 +834,6 @@ void buildVtables() {
     setSlot(main, slot::StdioFirst + 17, &stdioFindClose);
     setSlot(main, slot::StdioFirst + 18, &stdioSectorSize);
     static_assert(slot::StdioFirst + 18 == slot::StdioLast, "one function per stdio slot");
-    g_subsystemVtables[kAddonSubsystem][kAddonMountSlot] = reinterpret_cast<void*>(&addonMount);
 
     void** base = g_baseVtable;
     setSlot(base, baseslot::Read, &baseRead);

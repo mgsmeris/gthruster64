@@ -51,7 +51,8 @@ constexpr int GetPathIndex = 90, GetPathTime = 91, GetDVDMode = 92, EnableWhitel
 constexpr int GetWhitelistSpewFlags = 99, SetWhitelistSpewFlags = 100, InstallDirtyDiskReportFunc = 101;
 constexpr int CreateFileCache = 102, AddFilesToFileCache = 103, IsFileCacheFileLoaded = 104, IsFileCacheLoaded = 105, DestroyFileCache = 106;
 constexpr int RegisterFileWhitelist = 94, RegisterMemoryFile = 107, UnregisterMemoryFile = 108, NotifyFileUnloaded = 111;
-constexpr int RemoveSearchPathsByStoreId = 112, SetGlobal113 = 113, FixUpPath = 124;
+constexpr int LoadCompiledKeyValues = 75, LoadKeyValuesInto = 76, LoadKeyValuesNew = 77, ExtractRootKeyName = 78;
+constexpr int RemoveSearchPathsByStoreId = 112, SetGlobal113 = 113, BuildSearchPaths = 122, FixUpPath = 124;
 constexpr int StdioFirst = 125, StdioLast = 143;
 }   // namespace slot
 
@@ -67,7 +68,13 @@ constexpr FindHandle kInvalidFindHandle = -1;
 
 enum class SeekOrigin : int { Head = 0, Current = 1, Tail = 2 };
 
+// The `addType` argument of AddSearchPath (stock DLL, node creation at 1EB00): bit 0 selects the tail, bit 8 marks the entry as one
+// the addon layer is asked after a failed loose open, and the remaining bits shifted down by one are the priority (0 reads as 1).
+// The list is kept sorted by priority: a head entry goes before the first entry of an equal or higher priority, a tail entry
+// before the first entry of a higher priority.
 enum class AddType : int { ToHead = 0, ToTail = 1 };
+constexpr int kAddTypeTail = 1;
+constexpr int kAddTypeAddonFallback = 0x100;
 
 enum PathType : unsigned { kPathNormal = 0, kPathPackFile = 1, kPathMapPackFile = 2 };
 

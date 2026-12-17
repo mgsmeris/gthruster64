@@ -9,6 +9,8 @@ namespace g64fs {
 // tier0 is loaded or absent for the whole life of the block.
 void* allocateGameMemory(size_t bytes);
 void freeGameMemory(void* block);
+// Resizes a block of game memory (null `block` allocates); null with the old block kept when the allocation fails.
+void* reallocateGameMemory(void* block, size_t bytes);
 
 // A copy of `text` in game memory, or null when the allocation fails.
 char* duplicateToGameMemory(const char* text, size_t length);

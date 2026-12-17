@@ -1,4 +1,4 @@
-// fstest.exe: tests our filesystem_stdio.dll through its exported interface, the way the game calls it.
+﻿// fstest.exe: tests our filesystem_stdio.dll through its exported interface, the way the game calls it.
 //
 //   fstest [--dll <our filesystem_stdio.dll>] [--stock-dir <GarrysMod\bin\win64>] [--keep]
 //
@@ -13,6 +13,7 @@
 // Exit code 0: everything passed.
 #include "abi.h"
 #include "fixtures.h"
+#include "game_memory.h"
 #include "fsreplay.h"
 #include "memory_files.h"
 #include "fstrace.h"
@@ -381,7 +382,7 @@ struct TestBuffer {
         if (self->allocationCount >= needed) return true;
         if (self->growSize < 0) return false;
         const int capacity = std::max(needed, self->allocationCount * 2);
-        auto* grown = static_cast<unsigned char*>(std::realloc(self->memory, static_cast<size_t>(capacity)));
+        auto* grown = static_cast<unsigned char*>(reallocateGameMemory(self->memory, static_cast<size_t>(capacity)));
         if (!grown) return false;
         self->memory = grown;
         self->allocationCount = capacity;
@@ -408,7 +409,7 @@ struct TestBuffer {
         buffer.getOverflow = &overflow;
     }
     ~TestBuffer() {
-        if (external.empty()) std::free(buffer.memory);
+        if (external.empty()) freeGameMemory(buffer.memory);
     }
     TestBuffer(const TestBuffer&) = delete;
     TestBuffer& operator=(const TestBuffer&) = delete;
@@ -687,19 +688,19 @@ void testBufferTransfers(const Api& api, const Tree& tree) {
     static std::vector<void*> allocations;
     AllocFunc allocator = [](const char* name, unsigned bytes) -> void* {
         allocatedFor.push_back(std::string(name) + ":" + std::to_string(bytes));
-        allocations.push_back(std::malloc(bytes + 1));
+        allocations.push_back(allocateGameMemory(bytes + 1));
         return allocations.back();
     };
     TestBuffer custom(0);
     expect(readFileInto(api, "bin.dat", "GAME", custom.buffer, 0, 0, allocator), "ReadFile with an allocator");
     expect(allocatedFor.size() == 1 && allocatedFor[0] == "bin.dat:1000", "the allocator got the name and the size");
     expect(custom.buffer.memory == allocations.back() && custom.buffer.growSize < 0 && custom.buffer.put == 1000, "the buffer adopts that memory");
-    std::free(allocations.back());
+    freeGameMemory(allocations.back());
     custom.buffer.memory = nullptr;
 
     TestBuffer out(0);
     const std::string payload = patternBytes(777, 9);
-    out.buffer.memory = static_cast<unsigned char*>(std::malloc(payload.size()));
+    out.buffer.memory = static_cast<unsigned char*>(allocateGameMemory(payload.size()));
     std::memcpy(out.buffer.memory, payload.data(), payload.size());
     out.buffer.allocationCount = static_cast<int>(payload.size());
     out.buffer.put = static_cast<int>(payload.size());
@@ -1189,7 +1190,7 @@ void testSmallSlots(const Api& api, const Tree& tree) {
     expectEqual(api.callMain<int>(slot::GenerationCounterIncrement), before + 1, "the generation counter increments");
     expectEqual(api.callMain<int>(slot::GenerationCounterGet), before + 1, "the generation counter reads back");
 
-    api.callMain<void>(slot::AddVPKFile, tree.pack.c_str(), "SMALL");
+    api.callMain<void>(slot::AddVPKFile, tree.pack.c_str(), "SMALL", 1);
     expect(api.exists("models/a.mdl", "SMALL"), "AddVPKFile mounts a pack");
 
     for (int subsystem : {slot::GetAddonSystem, slot::GetGamemodeSystem, slot::GetGameDepotSystem, slot::GetLegacyAddons, slot::GetLanguage}) {
@@ -1228,7 +1229,6 @@ void testInterface(Module& module) {
     // callers that use higher slots from reading past the table.
     expectEqual(conform::vcall<int64_t>(main, 14, "x", "y"), int64_t{0}, "AddPackFile (14) fails with 0");
     expectEqual(conform::vcall<int64_t>(main, 87), int64_t{0}, "BeginMapAccess (87) fails with 0");
-    expectEqual(conform::vcall<int64_t>(main, 122, "x", "y"), int64_t{0}, "BuildSearchPaths (122) fails with 0");
     expectEqual(conform::vcall<int64_t>(base, 16, "a", "b", "c"), int64_t{0}, "UnzipFile (base 16) fails with 0");
 }
 
@@ -1512,6 +1512,7 @@ void runMapScenario(const Api& api, const Tree& tree) {
 }
 // Records the scenario on the stock DLL, replays it on ours.
 void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree);
+void compareBuildSearchPaths(const Api& stockApi, const Api& oursApi, const std::string& binDirectory);
 
 void testConformance(Module& ours, const std::string& stockDirectory, const Tree& tree, const std::string& scratchDirectory) {
     section("conformance against the stock DLL");
@@ -1572,6 +1573,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
             expect(stockResult == oursResult && stockFile == oursFile, what);
         }
     }
+    compareBuildSearchPaths(stockApi, oursApi, stockDirectory);   // last: it replaces the search paths of both DLLs
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1689,7 +1691,7 @@ void testFileManagement(const Api& api, const Tree& tree) {
     void* data = nullptr;
     int bytes = api.callMain<int>(slot::ReadFileEx, "a.txt", "SMALL", &data, true, false, 0, 0, nullptr);
     expect(bytes > 0 && data && static_cast<char*>(data)[bytes] == '\0' && api.sizeOf("a.txt", "SMALL") == static_cast<unsigned>(bytes), "ReadFileEx reads the file and terminates it");
-    std::free(data);   // a plain allocation: the game allocator, which is the C runtime without tier0
+    freeGameMemory(data);
     data = nullptr;
     bytes = api.callMain<int>(slot::ReadFileEx, "bin.dat", "SMALL", &data, false, true, 100, 10, nullptr);
     expect(bytes == 100 && data && std::memcmp(data, patternBytes(1000, 1).data() + 10, 100) == 0, "with a limit, a start and an optimal buffer");
@@ -1701,7 +1703,7 @@ void testFileManagement(const Api& api, const Tree& tree) {
     void* handle = api.callMain<void*>(slot::OpenEx, "a.txt", "rb", 0u, "SMALL", &resolved);
     expect(handle != nullptr && resolved && fs::path(resolved).filename() == "a.txt" && fs::exists(resolved), "OpenEx reports the full path it opened");
     api.close(handle);
-    std::free(resolved);
+    freeGameMemory(resolved);
     resolved = reinterpret_cast<char*>(1);
     expect(api.callMain<void*>(slot::OpenEx, "missing.txt", "rb", 0u, "SMALL", &resolved) == nullptr && resolved == nullptr, "OpenEx of a missing file gives no name");
 
@@ -1869,6 +1871,126 @@ void testAsyncWrites(const Api& api, const Tree& tree) {
     api.callMain<void>(slot::RemoveSearchPaths, "ASYNCM3");
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Milestone 4: the priority of search paths, key values, BuildSearchPaths and the subsystem objects
+
+// The layout of KeyValues in the SDK and in the game (0x40 bytes), read here without the class.
+struct RawKeyValues {
+    int keyName;
+    char* stringValue;
+    wchar_t* wideValue;
+    union {
+        int intValue;
+        float floatValue;
+        void* pointerValue;
+        unsigned char color[4];
+    };
+    char dataType;
+    char hasEscapeSequences;
+    char evaluateConditionals;
+    char unused;
+    RawKeyValues* peer;
+    RawKeyValues* sub;
+    RawKeyValues* chain;
+};
+static_assert(sizeof(RawKeyValues) == 0x40 && offsetof(RawKeyValues, dataType) == 0x20 && offsetof(RawKeyValues, peer) == 0x28, "the stock layout");
+
+constexpr char kKeyValuesString = 1;
+
+// The first difference between two trees, or an empty string. The key names are symbols of the shared table, so equal names are equal numbers.
+std::string compareKeyValues(const RawKeyValues* stock, const RawKeyValues* ours, const std::string& at) {
+    if (!stock || !ours) return stock == ours ? std::string() : at + ": one side is missing";
+    if (stock->keyName != ours->keyName) return at + ": key name symbol";
+    if (stock->dataType != ours->dataType) return at + ": data type " + std::to_string(stock->dataType) + " against " + std::to_string(ours->dataType);
+    if (stock->hasEscapeSequences != ours->hasEscapeSequences || stock->evaluateConditionals != ours->evaluateConditionals) return at + ": flags";
+    if (stock->dataType == kKeyValuesString) {
+        const char* a = stock->stringValue ? stock->stringValue : "";
+        const char* b = ours->stringValue ? ours->stringValue : "";
+        if (std::strcmp(a, b) != 0) return at + ": string \"" + a + "\" against \"" + b + "\"";
+    } else if (stock->dataType != 0 && stock->intValue != ours->intValue) {
+        return at + ": value";
+    }
+    const std::string below = compareKeyValues(stock->sub, ours->sub, at + "/sub");
+    return below.empty() ? compareKeyValues(stock->peer, ours->peer, at + "/peer") : below;
+}
+
+int countKeyValues(const RawKeyValues* node) {
+    return node ? 1 + countKeyValues(node->sub) + countKeyValues(node->peer) : 0;
+}
+
+void testPriorityAndKeyValues(const Api& api, const Tree& tree) {
+    section("search path priority, key values");
+    const std::string a = tree.root + "\\m4\\a", b = tree.root + "\\m4\\b", c = tree.root + "\\m4\\c", d = tree.root + "\\m4\\d";
+    for (const std::string& directory : {a, b, c, d}) fs::create_directories(directory);
+    auto order = [&](const char* pathId) {
+        char buffer[2048] = {};
+        api.callMain<int>(slot::GetSearchPath, pathId, false, buffer, static_cast<int>(sizeof buffer));
+        return std::string(buffer);
+    };
+    auto lower = [](std::string text) {
+        for (char& character : text) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        return text + "\\";
+    };
+    // Priority 6 (0xd), tail; priority 1 (3), tail; priority 6 head; priority 8 (0x11), head; priority 6 tail again.
+    api.callMain<void>(slot::AddSearchPath, a.c_str(), "PRIO", 0xd);
+    api.callMain<void>(slot::AddSearchPath, b.c_str(), "PRIO", 3);
+    api.callMain<void>(slot::AddSearchPath, c.c_str(), "PRIO", 0xc);
+    api.callMain<void>(slot::AddSearchPath, d.c_str(), "PRIO", 0x10);
+    expectText(order("PRIO"), lower(b) + ";" + lower(c) + ";" + lower(a) + ";" + lower(d), "the list is ordered by priority, a head entry before its equals");
+    api.callMain<void>(slot::AddSearchPath, b.c_str(), "PRIO", 0x10);   // present: it is added again at its new place
+    expectText(order("PRIO"), lower(c) + ";" + lower(a) + ";" + lower(b) + ";" + lower(d), "an entry added again moves");
+    api.callMain<void>(slot::RemoveSearchPathsByStoreId, 6 * 2);   // priority 6: a and c
+    expectText(order("PRIO"), lower(b) + ";" + lower(d), "RemoveSearchPathsByStoreId removes one priority");
+    api.callMain<void>(slot::RemoveSearchPaths, "PRIO");
+
+    // Key values: a file with nested keys, comments and quoting, through slots 77, 76 and 78.
+    const std::string kv = tree.root + "\\m4\\kv";
+    fs::create_directories(kv);
+    {
+        std::ofstream file(kv + "\\sample.txt", std::ios::binary);
+        file << "\"GameInfo\"\n{\n\t// a comment\n\tgame \"Sample\"\n\tcount 12\n\t\"FileSystem\"\n\t{\n\t\t\"SearchPaths\"\n\t\t{\n\t\t\tgame+mod\t|gameinfo_path|.\n\t\t}\n\t}\n}\n";
+    }
+    api.addSearchPath(kv, "KV");
+    auto* loaded = api.callMain<RawKeyValues*>(slot::LoadKeyValuesNew, 0, "sample.txt", "KV");
+    expect(loaded != nullptr, "slot 77 returns an object");
+    if (loaded) {
+        expectEqual(countKeyValues(loaded), 6, "the tree has six keys");
+        expect(loaded->sub && loaded->sub->dataType == kKeyValuesString && std::strcmp(loaded->sub->stringValue, "Sample") == 0, "the first key holds its string");
+        expect(loaded->sub && loaded->sub->peer && loaded->sub->peer->dataType == 2 && loaded->sub->peer->intValue == 12, "an integer is typed");
+    }
+    auto* missing = api.callMain<RawKeyValues*>(slot::LoadKeyValuesNew, 0, "nothere.txt", "KV");
+    expect(missing != nullptr && missing->sub == nullptr, "slot 77 returns an empty object for a file that is missing");
+    expect(api.callMain<bool>(slot::LoadKeyValuesInto, missing, 0, "sample.txt", "KV") && countKeyValues(missing->sub) == 5, "slot 76 loads into an object");
+    expect(!api.callMain<bool>(slot::LoadKeyValuesInto, missing, 0, "nothere.txt", "KV"), "slot 76 fails for a file that is missing");
+    expect(api.callMain<bool>(slot::LoadKeyValuesInto, missing, 0, "//KV/sample.txt", nullptr), "slot 76 takes a //path id/ prefix");
+    expect(api.callMain<bool>(slot::LoadKeyValuesInto, missing, 0, "//*/sample.txt", "KV"), "slot 76 takes //*/ as no path id");
+    char root[64] = {};
+    expect(api.callMain<bool>(slot::ExtractRootKeyName, 0, root, size_t{64}, "sample.txt", "KV") && std::string(root) == "GameInfo", "slot 78 reads the root key name");
+    expect(!api.callMain<bool>(slot::ExtractRootKeyName, 0, root, size_t{64}, "nothere.txt", "KV"), "slot 78 fails for a file that is missing");
+    api.callMain<void>(slot::LoadCompiledKeyValues, 0, "archive.kvc");
+    api.callMain<void>(slot::RemoveSearchPaths, "KV");
+}
+
+void testSubsystemObjects(const Api& api) {
+    section("subsystem objects");
+    void** addon = api.callMain<void**>(slot::GetAddonSystem);
+    using ListAccessor = void* (*)(void*);
+    for (const int accessor : {6, 7}) {
+        void** list = reinterpret_cast<ListAccessor>((*reinterpret_cast<void***>(addon))[accessor])(addon) ? reinterpret_cast<void**>(reinterpret_cast<ListAccessor>((*reinterpret_cast<void***>(addon))[accessor])(addon)) : nullptr;
+        expect(list != nullptr, "an Addon list accessor returns a list");
+        if (!list) continue;
+        void** head = reinterpret_cast<void**>(list[0]);
+        expect(head != nullptr && head[0] == head && head[1] == head && list[1] == nullptr, "the list is empty: its head points to itself");
+    }
+    using IsKnown = bool (*)(void*, unsigned long long);
+    expect(!reinterpret_cast<IsKnown>((*reinterpret_cast<void***>(addon))[12])(addon, 123456789ULL), "Addon slot 12 knows no addon");
+    void** depot = api.callMain<void**>(slot::GetGameDepotSystem);
+    using Count = int (*)(void*);
+    expectEqual(reinterpret_cast<Count>((*reinterpret_cast<void***>(depot))[6])(depot), 0, "GameDepot slot 6 starts at zero");
+    expect(reinterpret_cast<ListAccessor>((*reinterpret_cast<void***>(depot))[5])(depot) == static_cast<void*>(reinterpret_cast<char*>(depot) + 8), "GameDepot slot 5 is the list at +8");
+}
+
 void testAddonMountAndStdio(const Api& api, const Tree& tree) {
     section("Addon mount slot and the stdio layer");
     void** addon = api.callMain<void**>(slot::GetAddonSystem);
@@ -1920,6 +2042,60 @@ std::string describe(const Stock& value) {
 }
 
 // The same operations on the stock DLL and on ours, in directories of their own, must give the same results.
+
+// BuildSearchPaths and the key-value slots on the real game folder, read only, compared with the stock DLL: the order of every path ID
+// that the stock body fills, what a few names resolve to, and the key-value trees of the files the engine reads at start.
+void compareBuildSearchPaths(const Api& stockApi, const Api& oursApi, const std::string& binDirectory) {
+    section("BuildSearchPaths and key values on the game folder, compared with the stock DLL");
+    const fs::path install = fs::path(binDirectory).parent_path().parent_path();
+    if (!fs::exists(install / "garrysmod" / "gameinfo.txt")) {
+        printf("  SKIPPED: no game folder at %s\n", install.string().c_str());
+        return;
+    }
+    char previous[MAX_PATH];
+    GetCurrentDirectoryA(sizeof previous, previous);
+    SetCurrentDirectoryA(install.string().c_str());
+    for (const Api* api : {&stockApi, &oursApi}) {
+        api->callMain<void>(slot::RemoveAllSearchPaths);
+        api->callMain<void>(slot::BuildSearchPaths, install.string().c_str(), "garrysmod");
+    }
+    auto listOf = [](const Api& api, const char* pathId, bool packs) {
+        char buffer[16384] = {};
+        api.callMain<int>(slot::GetSearchPath, pathId, packs, buffer, static_cast<int>(sizeof buffer));
+        return std::string(buffer);
+    };
+
+    for (const char* pathId : {"GAME", "MOD", "MOD_WRITE", "DEFAULT_WRITE_PATH", "GAME_WRITE", "GAMEBIN", "garrysmod", "workshop", "thirdparty", "DOWNLOAD", "platform"})
+        for (const bool packs : {false, true})
+            expectText(listOf(oursApi, pathId, packs), listOf(stockApi, pathId, packs), std::string("search paths of ") + pathId + (packs ? " with packs" : ""));
+    printf("  GAME: %s\n", listOf(oursApi, "GAME", true).c_str());
+
+    for (const char* name : {"gameinfo.txt", "scripts/game_sounds_manifest.txt", "resource/gamemenu.res", "cfg/config.cfg", "lua/menu/menu.lua", "materials/dev/dev_measuregeneric01.vmt", "models/error.mdl", "cfg/mount.cfg"}) {
+        expectText(oursApi.fullPath(name, "GAME"), stockApi.fullPath(name, "GAME"), std::string("full path of ") + name);
+        expectEqual(oursApi.sizeOf(name, "GAME"), stockApi.sizeOf(name, "GAME"), std::string("size of ") + name);
+    }
+
+    for (const char* name : {"gameinfo.txt", "cfg/mount.cfg", "resource/gamemenu.res", "scripts/surfaceproperties.txt", "missing.txt"}) {
+        auto* fromStock = stockApi.callMain<RawKeyValues*>(slot::LoadKeyValuesNew, 0, name, "GAME");
+        auto* fromOurs = oursApi.callMain<RawKeyValues*>(slot::LoadKeyValuesNew, 0, name, "GAME");
+        const std::string difference = compareKeyValues(fromStock, fromOurs, name);
+        expect(difference.empty() && fromStock && fromOurs, std::string("key values of ") + name + " " + difference);
+        if (fromOurs) printf("  %s: %d keys\n", name, countKeyValues(fromOurs->sub));
+        char stockRoot[64] = {}, oursRoot[64] = {};
+        const bool stockFound = stockApi.callMain<bool>(slot::ExtractRootKeyName, 0, stockRoot, size_t{64}, name, "GAME");
+        const bool oursFound = oursApi.callMain<bool>(slot::ExtractRootKeyName, 0, oursRoot, size_t{64}, name, "GAME");
+        expect(stockFound == oursFound && std::string(stockRoot) == oursRoot, std::string("root key name of ") + name + ": stock " + (stockFound ? "found" : "missing") + " \"" + stockRoot + "\" length " + std::to_string(std::strlen(stockRoot)) + ", ours " + (oursFound ? "found" : "missing") + " \"" + oursRoot + "\" length " + std::to_string(std::strlen(oursRoot)));
+        if (fromStock && fromOurs && std::strcmp(name, "missing.txt") != 0) {
+            auto* intoStock = stockApi.callMain<RawKeyValues*>(slot::LoadKeyValuesNew, 0, "empty", "GAME");
+            auto* intoOurs = oursApi.callMain<RawKeyValues*>(slot::LoadKeyValuesNew, 0, "empty", "GAME");
+            const bool stockLoaded = stockApi.callMain<bool>(slot::LoadKeyValuesInto, intoStock, 0, name, "GAME");
+            const bool oursLoaded = oursApi.callMain<bool>(slot::LoadKeyValuesInto, intoOurs, 0, name, "GAME");
+            expect(stockLoaded == oursLoaded && compareKeyValues(intoStock->sub, intoOurs->sub, name).empty(), std::string("slot 76 loads ") + name + " as the stock one");
+        }
+    }
+    SetCurrentDirectoryA(previous);
+}
+
 void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree) {
     section("milestone 3 slots compared with the stock DLL");
     const std::string stockDir = tree.root + "\\cmp3_stock";
@@ -2130,7 +2306,7 @@ int main(int argc, char** argv) {
     AddVectoredExceptionHandler(1, &reportFault);
     Tree tree = buildTree();
     Module ours;
-    if (!loadModule(fs::absolute(ourDll).string(), std::string(), ours)) {
+    if (!loadModule(fs::absolute(ourDll).string(), stockDirectory, ours)) {
         fprintf(stderr, "cannot load %s: %s\n", ourDll.c_str(), ours.error.c_str());
         return 2;
     }
@@ -2152,13 +2328,15 @@ int main(int argc, char** argv) {
     testMemoryFiles(api, tree);
     testAsyncWrites(api, tree);
     testAddonMountAndStdio(api, tree);
+    testPriorityAndKeyValues(api, tree);
+    testSubsystemObjects(api);
 
     // The conformance run needs our DLL in its initial state: a copy loaded under another name is a second instance.
     const fs::path freshDll = fs::path(tree.root) / "fresh" / "filesystem_stdio.dll";
     fs::create_directories(freshDll.parent_path());
     fs::copy_file(fs::absolute(ourDll), freshDll, fs::copy_options::overwrite_existing);
     Module fresh;
-    if (!loadModule(freshDll.string(), std::string(), fresh)) {
+    if (!loadModule(freshDll.string(), stockDirectory, fresh)) {
         fprintf(stderr, "cannot load the second instance: %s\n", fresh.error.c_str());
         return 2;
     }

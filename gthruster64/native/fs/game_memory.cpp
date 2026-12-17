@@ -15,9 +15,12 @@ namespace {
 // Slots of tier0's IMemAlloc in the x64 build, read from the stock DLL's wrappers (36 3B0 alloc: vtable + 8, 363D0 free: vtable + 0x28).
 constexpr size_t kAllocSlot = 1;
 constexpr size_t kFreeSlot = 5;
+// Realloc(void*, size_t): the second member of the pair of overloads MSVC places at slots 2 and 3 (the pair at 0 and 1 is Alloc, the one at 4 and 5 Free).
+constexpr size_t kReallocSlot = 3;
 
 using AllocFn = void* (*)(void* self, size_t bytes);
 using FreeFn = void (*)(void* self, void* block);
+using ReallocFn = void* (*)(void* self, void* block, size_t bytes);
 
 void** findMemAlloc() {
     static std::atomic<void**> cached{nullptr};
@@ -46,6 +49,12 @@ void freeGameMemory(void* block) {
         reinterpret_cast<FreeFn>((*reinterpret_cast<void***>(allocator))[kFreeSlot])(allocator, block);
     else
         std::free(block);
+}
+
+void* reallocateGameMemory(void* block, size_t bytes) {
+    if (void** const allocator = findMemAlloc())
+        return reinterpret_cast<ReallocFn>((*reinterpret_cast<void***>(allocator))[kReallocSlot])(allocator, block, bytes);
+    return std::realloc(block, bytes);
 }
 
 char* duplicateToGameMemory(const char* text, size_t length) {

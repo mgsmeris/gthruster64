@@ -220,6 +220,29 @@ by disassembly or by the differential tests: the async callback shim, AsyncReadM
 * AddFilesToFileCache's path ID argument is ignored, as in the stock DLL.
 * Addon Mount: the result block and the path ID of the mount are guesses.
 
+## Milestone 4: key values, BuildSearchPaths, subsystem objects
+
+### Key-value slots 75-78
+- The SDK's `tier1/KeyValues.cpp` (with `utlbuffer`, `strtools`, `strtools_unicode`, `characterset`, `generichash`) is compiled into the DLL, its C allocation calls renamed to `game_heap.cpp`, so every block comes from the game's allocator. The layout is the stock one (0x40 bytes); the stock DLL embeds the same class (ctor at RVA 5F010, LoadFromFile at 60210). `tier0.dll` and `vstdlib.dll` (`KeyValuesSystem`) are now load-time imports, made from `fs/tier0.def` and `fs/vstdlib.def`.
+- Slot 75 interns the archive name only (stock 1D7B0). Slot 77 (1D7F0) returns a new object even when the load fails. Slot 76 (1D8A0) loads into a given object; a `//id/` prefix names the path ID, `//*/` means none, and a path ID argument besides the prefix warns "FS: Specified two path IDs". Slot 78 (147A0, helper 1DFA0) opens the file with mode "r" (text), reads the first line, drops a leading quote and the trailing line end and quotes.
+
+### Slot 122 BuildSearchPaths (stock 17C60)
+Order, with the AddSearchPath type in brackets: GAMEBIN [3]; workshop with workshop, GAME, thirdparty [0x10d]; garrysmod.vpk and, only when `vpk_build` exists under BASE_PATH, overrides [0xd]; the game folder for MOD, MOD_WRITE, DEFAULT_WRITE_PATH, GAME, GAME_WRITE, garrysmod [0xd]; request-only marks for workshop, thirdparty, garrysmod; the sourceengine packs and folder, then platform [0x11]; the `mount.cfg` paths [0x17] (name from `-mountcfgfile`, validated; "Failed to load keyvalues file" when missing; each mounted game depot named in it is marked); download for GAME and DOWNLOAD [0x19]; fallbacks.vpk and, only with `vpk_build`, the fallbacks folder [0x1b].
+
+### AddSearchPath type
+Bit 0 is tail (1) or head (0). Bit 8 (0x100) marks "ask the addon layer after a failed loose open". The rest shifted right once is the priority (0 becomes 1). The list is sorted by priority ascending: a head entry goes before the first entry of priority >= its own, a tail entry before the first of priority > its own. Adding an existing path+ID again removes the old entry first. `RemoveSearchPathsByStoreId(id)` removes the entries of priority `id >> 1`. AddVPKFile takes `(path, id, type)` and accepts a name without ".vpk". A pack named `x.vpk` is read from `x_dir.vpk` when that exists.
+
+### Subsystem objects
+Addon slots 2 (Mount: the GMA becomes a search path of GAME), 6, 7 (empty lists in the MSVC `std::list` layout), 11, 12; GameDepot slots 4 (MarkMounted, a no-op), 5, 6. Other slots report once and return 0.
+
+### Tests
+`fstest` runs BuildSearchPaths on the real game folder in both DLLs and compares the search path list of every path ID, the full path and size of eight names, and the key-value trees and root names of five files (slots 76-78), plus priority ordering, re-adding, removal by priority and the subsystem list shapes.
+
+### Gaps
+- The Addon Mount result block, its path ID and the workshop-aware parts of the stock 4CC30 are not recovered; Mount here ignores the result block.
+- The GameDepot table of mountable games (static data in the stock constructor) is not recovered, so MarkMounted matches nothing. Gamemode, LegacyAddons and Language slots are not implemented.
+- The `developer`-gated "mount.cfg looking in/adding" messages are not printed.
+
 ## Stock behaviour we copy
 
 All of this was found by recording one scenario against the stock DLL and replaying it on ours until the harness showed no difference

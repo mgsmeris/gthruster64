@@ -111,7 +111,15 @@ char* FileReader::readLine(char* destination, int capacity) {
     if (capacity <= 1) return nullptr;
     int count = 0;
     while (count < capacity - 1) {
-        int c = readByte();
+        // The stock ReadLine takes the bytes of a pack entry as they are (a map pack's CRs are dropped below); a loose file
+        // goes through the text translation of Read.
+        int c;
+        if (pack_) {
+            uint8_t raw;
+            c = readRaw(&raw, 1) == 1 ? raw : -1;
+        } else {
+            c = readByte();
+        }
         if (c < 0) break;
         if (c == '\r' && dropCarriageReturns_) continue;
         // The stock DLL ends the line at a NUL byte and returns it as a newline.

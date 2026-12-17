@@ -53,14 +53,21 @@ bool isPlaceholder(std::string_view name) { return name == " "; }
 std::shared_ptr<VpkArchive> VpkArchive::mount(const std::string& directoryPath, std::string& error) {
     std::shared_ptr<VpkArchive> archive(new VpkArchive(directoryPath));
     constexpr std::string_view kDirSuffix = "_dir.vpk";
-    if (endsWithNoCase(directoryPath, kDirSuffix))
-        archive->chunkPrefix_ = directoryPath.substr(0, directoryPath.size() - kDirSuffix.size());
+    archive->directoryFilePath_ = directoryPath;
+    if (!endsWithNoCase(directoryPath, kDirSuffix)) {
+        // A pack named without "_dir" is the pack of that name when its directory file exists, as the stock reader resolves it.
+        const std::string stem = directoryPath.substr(0, directoryPath.size() - 4);
+        const std::string candidate = stem + std::string(kDirSuffix);
+        if (GetFileAttributesA(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) archive->directoryFilePath_ = candidate;
+    }
+    if (endsWithNoCase(archive->directoryFilePath_, kDirSuffix))
+        archive->chunkPrefix_ = archive->directoryFilePath_.substr(0, archive->directoryFilePath_.size() - kDirSuffix.size());
     if (!archive->parse(error)) return nullptr;
     return archive;
 }
 
 bool VpkArchive::parse(std::string& error) {
-    if (!directoryFile_.open(path().c_str())) {
+    if (!directoryFile_.open(directoryFilePath_.c_str())) {
         error = "cannot open the file";
         return false;
     }

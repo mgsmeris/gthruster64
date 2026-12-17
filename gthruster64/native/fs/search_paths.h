@@ -17,6 +17,8 @@ struct SearchPath {
     std::string root;                  // absolute directory, or the pack file
     std::string pathId;                // lower case; empty when added without one
     std::shared_ptr<Pack> pack;        // null for a loose directory
+    int priority = 1;                  // the store id of the stock node: the list is ordered by it (see AddType)
+    bool addonFallback = false;        // the stock node's flag for the addon layer
     bool isPack() const { return pack != nullptr; }
     // The zip inside a map: the only pack the PATH_IS_PACKFILE filters treat as a pack (a VPK is not one for them).
     bool isMapPack() const { return pack && pack->kind() == PackKind::MapPack; }
@@ -34,7 +36,11 @@ public:
 
     // Adds a directory, or a pack when `path` ends in ".vpk", ".gma" or ".bsp". A path already present under the same ID is ignored.
     // A map has one pack at a time, as for the stock DLL: mounting a map removes the pack of the previous one.
-    void add(std::string_view path, std::string_view pathId, AddType where);
+    // An entry already present under the same ID is removed and added again, as the stock DLL does.
+    void add(std::string_view path, std::string_view pathId, int addType);
+    void add(std::string_view path, std::string_view pathId, AddType where) { add(path, pathId, static_cast<int>(where)); }
+    // Removes the entries whose priority is `storeId >> 1` (the argument of RemoveSearchPathsByStoreId).
+    void removeStoreId(int storeId);
     // Removes the entries equal to `path` with the given ID (any ID when `pathId` is null). True if one was removed.
     bool remove(std::string_view path, const char* pathId);
     void removeAll();

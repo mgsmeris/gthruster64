@@ -28,7 +28,7 @@ class VpkArchive final : public Pack {
 public:
     static constexpr uint16_t kInDirectoryFile = 0x7FFF;
 
-    // Parses `directoryPath` (a "_dir.vpk" or a single-file ".vpk"). On failure returns null and sets `error`.
+    // Parses `directoryPath` (a "_dir.vpk", a name whose "_dir.vpk" exists, or a single-file ".vpk"). On failure returns null and sets `error`.
     static std::shared_ptr<VpkArchive> mount(const std::string& directoryPath, std::string& error);
 
     uint64_t entrySize(PackEntryId id) const override { return uint64_t{entries_[id].preloadBytes} + entries_[id].length; }
@@ -45,6 +45,7 @@ private:
     // The chunk file holding the entry's data, opened on first use; null when it cannot be opened.
     const IoFile* dataFile(const VpkEntry& entry) const;
 
+    std::string directoryFilePath_;           // the file holding the tree: the pack's own path, or its "_dir" sibling
     std::string chunkPrefix_;                 // "<pack>" of "<pack>_dir.vpk"; empty for a single-file pack
     IoFile directoryFile_;
     uint64_t treeEnd_ = 0;                    // file position after the tree: where in-directory data starts
