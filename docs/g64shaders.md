@@ -108,9 +108,10 @@ setup. Nothing is lost relative to today; each port moves a shader from the fall
 Unported features (fall back): blend modulate, seamless mapping, outline and soft edges, masked blending, the
 lightmapped flashlight pass with a second normal map, self-shadowed bump, envmap or light warp, rare lightmapped mixes the pack leaves out (second normal map with a detail texture, light
 warp with detail / second normal map / second base texture, self-shadowed bump without diffuse bump lighting); for
-VertexLitGeneric: the flashlight pass of normal-mapped (`bump`) and phong (`skin`) materials, and of materials with a cubemap, self-illum or a flashlight-incompatible feature, wrinkle and stretch maps, depth blend, seamless mapping, `selfillum_envmapmask_alpha`,
-envmap sphere legacy, cloak, sheen, emissive blend, distance alpha, compressed vertex normals (the renderer decompresses); all stock shaders without a class (Sky_HDR_DX9 and the compressed HDR sky, a 16 bit integer HDR sky texture,
-SpriteCard, Water, Eyes, Refract, DecalModulate, WorldTwoTextureBlend, UnlitTwoTexture, SubRect, ...).
+VertexLitGeneric: the flashlight pass of materials with a cubemap, self-illum or a flashlight-incompatible feature
+(these materials draw the flashlight without them in the stock engine; ours does the same for the bump and skin programs), depth blend, seamless mapping, `selfillum_envmapmask_alpha`,
+envmap sphere legacy, cloak, sheen, emissive blend, distance alpha, compressed vertex normals (the renderer decompresses), morph targets; all stock shaders without a class (a 16 bit integer HDR sky texture,
+UnlitTwoTexture, SubRect, ...). The list of what round 6 ported and did not port is below.
 
 Ported in round 2: LightmappedGeneric / WorldVertexTransition normal maps (diffuse bump over three lightmaps, self-shadowed
 bump, second normal map blended by vertex alpha, bump mask, normal map alpha as envmap mask, `$basetexturenoenvmap`,
@@ -154,17 +155,72 @@ Ported in round 5:
   mask mode), normal map with diffuse bump lighting, self-illumination, vertex colour, `$albedo`. It ignores `$color`, as the stock one does. Not ported (fallback):
   seamless mapping, the flashlight, a material with no `$detail` (the stock shader uses a default texture of its own), a normal map without the detail alpha mask
   or with vertex colour (the stock pixel shader skips those combos).
-- Water, Refract, Eyes and EyeRefract, DecalModulate, Sky_HDR_DX9, wrinkle and stretch maps, and the flashlight of the bump and skin programs were not started;
-  they stay on the fallback. DecalModulate has no `.fxc` in the SDK (section 1), so a port could only be tested against our own reading of it. The SDK's water
-  shader has no flow map (`water.cpp` has `$scroll1` and `$scroll2` only), so there is no flow to port.
+Ported in round 6 (all in `gthruster64/native/shaders`; every port has cases in `test/g64shaderstest.cpp`; the pack is now 1864 shaders, 1497 unique,
+15.5 MB, up from 1450 / 1116 / 11.0 MB; the wrinkle axis alone added about 2.8 MB, the water, refract and eye programs the rest):
 
-Still the fallback after round 5: Sky_HDR_DX9 and the compressed HDR sky, UnlitTwoTexture, Water, Eyes and
-EyeRefract, Refract, DecalModulate, SubRect, the flashlight of the bump and skin programs, and wrinkle
-and stretch maps of the skin program. (Round 4 list, of which SpriteCard and WorldTwoTextureBlend are now ported:)
+- Water (`Program::Water`, `Program::WaterCheap`, `shader_water.cpp`): the pass with reflection and refraction (`water_ps2x.fxc`) and the cheap pass
+  (`WaterCheap_ps2x.fxc`), scrolling normal maps, fog tint, fresnel, `$bottommaterial` as a base texture, refraction of the frame buffer, `$reflectentities`
+  as a material constant. 16 cases, bit identical except the unblended cheap pass against the 8 bit normalisation cube (worst 3, tolerance 6, assuming a
+  32x32 per face signed 8 bit cube). Not ported: HDR integer reflection (x4), ATI2N normal compression, `$translucent` beyond sorting, reflection only without a
+  base texture and without refraction (falls back), `r_waterforceexpensive`. The water tint alpha is taken as 1. `FrameConstants` gained `time` (see below).
+- Refract (`Program::Refract`, `shader_refract.cpp`): normal map warp, blur, masked pass (blend `InverseAlpha`), secondary normal map, tint texture,
+  cubemap, silhouette fade, vertex colour modulate, models and skinning. 15 cases, bit identical. Not ported (fall back): compressed normal maps, `$alphatest`,
+  masked with blur. The stock tangent-space eye vector mixed with the world normal is ported as it is. The renderer supplies the default secondary normal map,
+  environment map and tint texture (white, flat normal, black cube) when the material has none, and the frame buffer copy as `StandardTexture::FrameBuffer`.
+- Eyes and EyeRefract (`Program::Eyes`, `Program::EyeRefract`, `shader_eyes.cpp`, `shader_eye_refract.cpp`): planar iris and glint projections with vertex
+  lighting (Eyes); sphere ray cast, parallax iris, cornea normal, pupil dilation, ambient occlusion, environment reflection (EyeRefract). 4 and 6 cases, bit
+  identical. Not ported (fall back): `$intro`, flashlight, cloak, light warp, emissive blend, the flex stream. The glint damping that the stock code computes on the CPU
+  (`GetAmbientLightCubeLuminance`) is computed in the vertex shader from the ambient cube as the mean over the six faces of the dot product with
+  (0.3, 0.59, 0.11): an assumption, the stock function is not in the SDK. The stock Eyes shader ignores the baked static light colour, so does ours. EyeRefract
+  writes no alpha (assumed stock default). `vortwarp_vs20_helper.h` is missing from the SDK; the test replaces it by the shared vertex code (`INTRO` is 0).
+- Sky_HDR_DX9 (`Program::SkyHdrCompressed`, in `shader_sky.cpp`): the compressed HDR texture (method A, rgbs) with the hand filtered exposure scale, and the
+  plain HDR texture through the sky program. 4 cases, bit identical. Method B (`hdrcompressedtexture0`) is not ported: the stock pixel shader for it is a
+  debug shader that writes solid red. `ParamValue` gained the texture size.
+- Wrinkle and stretch maps of the skin program (`WRINKLEMAP` axis): base and normal, with the flex wrinkle weight as a vertex attribute. 3 cases, bit identical.
+  The weight comes from the new vertex attribute `VertexWrinkle` (a float at TEXCOORD3: the stock flex stream's w times the model's wrinkle flex scale); the stock
+  morph deltas of the same stream are not ported. The VMT parameters are `$compress`, `$stretch`, `$bumpcompress`, `$bumpstretch`.
+- The flashlight pass of the bump and skin programs: `PrepareFlashlight` of VertexLitGeneric now accepts normal-mapped and phong materials and returns the
+  bump or skin program with a `FLASHLIGHT` combo. The flashlight alone lights the surface (no lights, no ambient cube, no environment map, no self-illumination,
+  no light warp, no rim light), added to the target, as the stock helper does. `flashlight_ps2x.fxc` is not in the SDK, but for these two shaders the stock pixel shaders
+  carry the flashlight code themselves (`vertexlit_and_unlit_generic_bump_ps2x.fxc` and `skin_ps20b.fxc` with `FLASHLIGHT=1`, stock `DoFlashlight` and
+  `DoSpecularFlashlight`), so the references are the stock shaders and the 8 cases (`bump_flashlight*`, `skin_flashlight*`) are bit identical: plain, shadows with no
+  lambert and skinning, translucent with detail and fog, alpha test with an ignored environment map; skin plain, shadows with no lambert and skinning, fast path
+  translucent with fog, phong warp with detail and an exponent map. The skin pass adds the flashlight's phong highlight (masked by the diffuse flashlight term,
+  fresnel ranges and boost as stock). The stock skin shader takes the noise texel from the position divided by the linear depth (`vProjPos.xy / vProjPos.z`) and
+  ours does the same; the bump shader divides by w. The skin program's wrinkle textures moved to slots 4, 5, 6 and 11 so that slots 10, 12 and 15 stay the
+  flashlight's. Round 4's flashlight rules (section 2.5) apply unchanged.
+- DecalModulate (`Program::DecalModulate`, `shader_decal_modulate.cpp`): `$basetexture`, `$frame`, `$color`, `$alpha`, `$vertexcolor`. The SDK has no source for it
+  (it is one of the shaders that exist only in the DLL, section 1), so this is our reading of how the engine draws it, not a port: the sprite shaders' arithmetic
+  (texture times vertex colour times constant colour, sRGB) without the light scale, blend `Modulate2x` (destination colour times source colour, so 0.5 leaves the
+  target alone), fog toward grey 0.5 (`FogMode::Grey`, `drawState.w` 2), no depth write, the decal depth bias, no alpha write, no culling. The 4 cases (`decal_modulate_*`)
+  compare against the stock sprite shaders with those states; they prove the arithmetic and the state we chose, not that GMod's DLL does the same. Check the
+  result in game against a stock decal (blood, scorches) before trusting it; if it differs, only `shader_decal_modulate.cpp` and its HLSL change.
 
-Still the fallback after round 4: Sky_HDR_DX9 and the compressed HDR sky, SpriteCard, UnlitTwoTexture, Water, Eyes and
-EyeRefract, Refract, DecalModulate, WorldTwoTextureBlend, SubRect, the flashlight of the bump and skin programs, and wrinkle
-and stretch maps of the skin program. The round ended before these were started.
+Not started or not finished in round 6: UnlitTwoTexture, SubRect, the 16 bit integer HDR sky, morph targets, and the ones listed under not ported above.
+
+Still the fallback after round 6: UnlitTwoTexture, SubRect, Sky_HDR_DX9 method B, the rest of the unported lists above, and every shader that has no class. Of the
+shaders in the usage table, all of the top 20 except Wireframe, Cable, Teeth, Modulate, ScreenSpace_General, SubRect, UnlitTwoTexture and EyeBall (a model's eye
+material name; it is the Eyes shader in the VMT) are native now.
+
+What g64render must follow after round 6 (ABI changes, `abi/g64_abi.h` and `g64shaders.h`):
+
+1. `FrameConstants.time` (+16 bytes, the struct is 208 bytes): the water's scroll clock.
+2. New programs: Water = 10, WaterCheap = 11, Refract = 12, Eyes = 13, EyeRefract = 14, SkyHdrCompressed = 15, DecalModulate = 16, each with its material
+   struct and `G64_*_TEXTURE_*` slots (`WaterMaterial`, `WaterCheapMaterial`, `RefractMaterial`, `EyesMaterial`, `EyeRefractMaterial`,
+   `SkyHdrCompressedMaterial`, `DecalModulateMaterial`), and the vertex formats the `PreparedPass.vertexAttributes` ask for: Refract Position, Normal, TexCoord0,
+   TangentS, TangentT (optional Color, Bones); Eyes and EyeRefract Position, TexCoord0 (Bones when skinned); Water Position, Normal, TexCoord0, TangentS,
+   TangentT, with TexCoord1 and TexCoord2 when `$basetexture` is set; DecalModulate Position, TexCoord0 and Color when `$vertexcolor`.
+3. `BlendMode::InverseAlpha` (D3D12 source `INV_SRC_ALPHA`, destination `SRC_ALPHA`) and `BlendMode::Modulate2x` (source `DEST_COLOR`, destination `SRC_COLOR`;
+   the alpha channel takes `DEST_ALPHA` and `SRC_ALPHA`, because Direct3D 12 has no colour factors for alpha).
+4. `FogMode::Grey` and `ObjectConstants.drawState.w` 2: fog toward (0.5, 0.5, 0.5).
+5. `PassState.decalDepthBias`: the decal polygon offset (the stock `SHADER_POLYOFFSET_DECAL`). The test has no depth buffer, so nothing checks it; the renderer
+   picks the depth bias values.
+6. `StandardTexture::FrameBuffer`: the frame buffer copy that Refract and Water sample. `ParamValue.textureWidth` and `textureHeight`: the texture sizes the
+   renderer fills in for the compressed HDR sky.
+7. Skin program: wrinkle texture slots 4, 5, 6 and 11 (`G64_SKIN_TEXTURE_WRINKLE`, `_STRETCH`, `_NORMALWRINKLE`, `_NORMALSTRETCH`) and the vertex attribute
+   `VertexWrinkle` (`1u << 12`): a float at TEXCOORD3.
+8. `PrepareFlashlight` now returns passes of the bump and skin programs: nothing new in the root signature, but `PlanDraw` of those passes needs the draw's
+   `DrawVariant` (skinned) as for the first pass. The flashlight pass of the skin program binds its textures at the same fixed slots (t10, t12, t15).
 
 ### 2.5 What g64render must submit for the flashlight pass
 
@@ -265,5 +321,8 @@ alpha, maximum luminance, dual sequence with all blend modes and zoom, orientati
 WorldTwoTextureBlend (`wttb_*`, 10 cases: plain, detail alpha mask, normal map with and without diffuse bump lighting, self-illumination, vertex colour with alpha, alpha test,
 transforms with fog and depth alpha, additive with height fog, HDR lightmap; bit identical). All bump and skin cases are bit identical except
 two bump cases with a worst difference of 1.
+Round 6 added (all bit identical except the water note above): water (`water_*`, 16 cases), refract (15), eyes (4) and eye refract (6), HDR sky (`skyhdr_*`, 4),
+skin wrinkle (`skin_wrinkle_*`, 3), the flashlight of the bump and skin programs (`bump_flashlight*` and `skin_flashlight*`, 8), DecalModulate (`decal_modulate_*`, 4, against our
+reading, section 2.3). The run has 213 cases, all pass.
 A deliberate 10% error in one reference constant was caught by 5 cases in round 1, so the comparison is sensitive.
 The lightmap offset of the test quad is large enough that the three bumped lightmap samples differ.
