@@ -431,7 +431,7 @@ all checks hold
 
 ## 11. Phase 3 onwards: results of the second round
 
-Code in `gthruster64/native/sr/`: `model_build.h/.cpp` (async handshake), `flex.h/.cpp`, `lod.h/.cpp`, `context_block.h`, `a2_api.h`, `draw_request.h/.cpp`, `sr_fake_a2.h`, `sr_test_pool.h`; tests `asynctest.cpp`, `drawtest.cpp`, extended `modeltest.cpp`. `native/build-sr.cmd` builds and runs `srtest`, `modeltest`, `asynctest`, `drawtest`. Binaries were `open_binary`-ed right before each query; every answer below names the subject it came from (studiorender.dll sha256 `f9fd6eb4...`, engine.dll `f65f5e99...`, client.dll `40561 9a2...`).
+Code in `gthruster64/native/sr/`: `model_build.h/.cpp` (async handshake), `flex.h/.cpp`, `lod.h/.cpp`, `context_block.h`, `a2_api.h`, `draw_request.h/.cpp`, `sr_fake_a2.h`, `sr_test_pool.h`; tests `asynctest.cpp`, `drawtest.cpp`, extended `modeltest.cpp`. `native/build-sr.cmd` builds and runs `srtest`, `modeltest`, `asynctest`, `drawtest`. Binaries were `open_binary`-ed right before each query; every answer below names the subject it came from (studiorender.dll sha256 `f9fd6eb4...`, engine.dll `f65f5e99...`, client.dll `405619a2...`).
 
 ### 11.1 Findings
 
