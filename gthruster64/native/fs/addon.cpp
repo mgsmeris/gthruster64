@@ -2,6 +2,7 @@
 // index and drives the Steam workshop from worker jobs; this one mounts a GMA as a pack search path (search_paths.h) and keeps the
 // records the callers read: the subscribed addons, the list of mounted ones, the "do not mount" set of cfg/addonnomount.txt.
 // docs/fs-rewrite.md ("Addon subsystem") lists the stock RVA of every slot and what is left out.
+#include "addon_state.h"
 #include "subsystem_objects.h"
 
 #include "key_values.h"
@@ -36,97 +37,11 @@ constexpr const char* kAddonPathId = "GAME";
 constexpr const char* kNoMountFile = "cfg/addonnomount.txt";
 constexpr const char* kNoMountRoot = "addonnomount";
 constexpr const char* kNoMountPathId = "DEFAULT_WRITE_PATH";
-constexpr std::string_view kWorkshopContentFolder = "content/4000/";
 constexpr std::string_view kCachePrefix = "cache/";
 constexpr std::string_view kModWorkshopFolder = "\\workshop\\";
 
-// The value of `mode` for which Mount returns early on an addon that is already mounted.
-constexpr int kMountModeIgnoreMounted = 1;
-
-// A record of the subscribed list (slot 6), 0xd0 bytes with the list links. Slot 14 copies a 0xc0 byte record into one; the
-// workshop code fills the first three strings with the addon's file, its cache path and its title, the fourth with an error text.
-struct SubscribedAddon {
-    ListNode links;
-    std::string name;                 // +0x10
-    std::string cachePath;            // +0x30
-    std::string title;                // +0x50
-    std::string error;                // +0x70: an addon with an error is not mounted
-    uint32_t size;                    // +0x90
-    uint32_t reserved94;
-    uint64_t workshopId;              // +0x98
-    uint64_t reservedA0;
-    uint64_t reservedA8;
-    uint32_t reservedB0;
-    uint64_t reservedB8;
-    uint32_t reservedC0;
-    uint8_t flagC4, flagC5, flagC6, flagC7, flagC8;   // +0xc4..: flagC7 marks an addon that may be deleted when it is bad
-    uint8_t padding[7];
-};
-static_assert(sizeof(SubscribedAddon) == 0xd0, "the node size of the stock list");
-static_assert(offsetof(SubscribedAddon, name) == 0x10 && offsetof(SubscribedAddon, cachePath) == 0x30 && offsetof(SubscribedAddon, title) == 0x50 &&
-                  offsetof(SubscribedAddon, error) == 0x70 && offsetof(SubscribedAddon, workshopId) == 0x98 && offsetof(SubscribedAddon, flagC4) == 0xc4,
-              "the layout the stock callers read");
-
-// The record slot 14, 31 and 32 take: the same fields at the offsets of the stock source (the id at +0x88, the flags at +0xb4).
-struct SubscriptionRecord {
-    std::string name;                 // +0
-    std::string cachePath;            // +0x20
-    std::string title;                // +0x40
-    std::string error;                // +0x60
-    uint32_t size;                    // +0x80
-    uint32_t size2;                   // +0x84
-    uint64_t workshopId;              // +0x88
-    uint64_t field90;
-    uint64_t field98;
-    uint32_t fieldA0;
-    uint64_t fieldA8;
-    uint32_t fieldB0;
-    uint8_t flagB4, flagB5, flagB6, flagB7, flagB8;
-};
-static_assert(offsetof(SubscriptionRecord, workshopId) == 0x88 && offsetof(SubscriptionRecord, flagB4) == 0xb4, "the layout of the stock record");
-
 // An MSVC std::string crosses the ABI by reference; this DLL is built with the same standard library layout as the stock one.
 static_assert(sizeof(std::string) == 32, "the Addon object takes the MSVC x64 std::string by reference");
-
-// What the engine's Lua side reads of an addon file after a mount: the paths of its files, one string per entry.
-using MountResult = std::vector<std::string>;
-
-struct MountedAddon {
-    std::string path;            // as the search path names it
-    std::string key;             // lower case, forward slashes: how a second mount of it is recognised
-    uint64_t workshopId = 0;
-    bool serverDownloaded = false;
-};
-
-struct AddonState {
-    FileSystem* files = nullptr;
-    std::vector<MountedAddon> mounted;
-    std::map<uint64_t, bool> shouldMount;   // addons with a false entry are not mounted (cfg/addonnomount.txt)
-    bool noMountListLoaded = false;
-    std::string modPath;
-    std::vector<void*> jobs;
-};
-
-// The stock object is 0xc8 bytes. Only the lists at +0x48, +0x58 and +0x68, the value at +0x78 and the idle test at +0xb0 are read
-// from outside; everything else lives in AddonState.
-struct AddonObject {
-    void** vtable;
-    AddonState* state;               // +0x08: the stock object has its file index here
-    char reserved0[0x48 - 0x10];
-    ListContainer subscribed;        // +0x48, slot 6
-    ListContainer details;           // +0x58, slot 23
-    ListContainer mountedIds;        // +0x68, slot 7
-    void* slot11Value;               // +0x78
-    char reserved1[0xb0 - 0x80];
-    uint64_t pendingJobs;            // +0xb0: slot 20 reports whether there are none
-    char reserved2[0xc0 - 0xb8];
-    uint8_t mountAvailablePending;   // +0xc0, slots 29 and 30
-    char reserved3[0xc8 - 0xc1];
-};
-static_assert(offsetof(AddonObject, subscribed) == 0x48 && offsetof(AddonObject, details) == 0x58 && offsetof(AddonObject, mountedIds) == 0x68 &&
-                  offsetof(AddonObject, slot11Value) == 0x78 && offsetof(AddonObject, pendingJobs) == 0xb0 && offsetof(AddonObject, mountAvailablePending) == 0xc0 &&
-                  sizeof(AddonObject) == 0xc8,
-              "the layout the stock callers read");
 
 AddonObject g_addon;
 AddonState g_state;
@@ -134,28 +49,6 @@ void** g_table = nullptr;
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
-
-std::string lowerWithForwardSlashes(std::string_view path) {
-    std::string result = toLowerAscii(path);
-    for (char& character : result)
-        if (character == '\\') character = '/';
-    return result;
-}
-
-// The workshop id of a path through the workshop content folder ("<steam>/workshop/content/4000/<id>/<file>"), 0 for any other path.
-uint64_t workshopIdOfPath(const std::string& key) {
-    const size_t folder = key.find(kWorkshopContentFolder);
-    if (folder == std::string::npos) return 0;
-    const size_t begin = folder + kWorkshopContentFolder.size();
-    const size_t end = key.find('/', begin);
-    if (end == std::string::npos || end == begin) return 0;
-    uint64_t id = 0;
-    for (size_t at = begin; at < end; ++at) {
-        if (key[at] < '0' || key[at] > '9') return 0;
-        id = id * 10 + static_cast<uint64_t>(key[at] - '0');
-    }
-    return id;
-}
 
 bool startsWith(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
@@ -235,59 +128,9 @@ void addonSaveNoMountList(AddonObject* self) {
 // ---------------------------------------------------------------------------------------------
 // Mounting
 
-std::string absoluteKey(const std::string& path) { return lowerWithForwardSlashes(makeAbsolutePath(path)); }
-
-void unmountPack(AddonState& state, const MountedAddon& addon) { state.files->searchPaths().remove(addon.path, kAddonPathId); }
-
-// Slot 2 (4CC30). `result` receives the file names of the mounted addon when it is given; `workshopId` is 0 when the caller does
-// not know it, then it comes from the path. `mode` 1 returns at once for an addon that is mounted already.
-bool addonMount(AddonObject* self, const std::string& path, MountResult* result, uint64_t workshopId, void* /*context*/, int mode) {
-    if (path.empty()) return false;
-    AddonState& state = *self->state;
-    const std::string key = absoluteKey(path);
-    if (workshopId == 0) workshopId = workshopIdOfPath(key);
-
-    bool replacing = false;
-    for (const MountedAddon& mounted : state.mounted) {
-        if (mounted.key != key) continue;
-        if (mode == kMountModeIgnoreMounted) {
-            Msg("Addon '%s' is already mounted, ignoring...\n", path.c_str());
-            return true;
-        }
-        replacing = true;
-        break;
-    }
-
-    WIN32_FILE_ATTRIBUTE_DATA attributes;
-    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &attributes) || (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        Warning("Couldn't mount file [%s]\n", path.c_str());
-        return false;
-    }
-    if (replacing) {
-        for (auto at = state.mounted.begin(); at != state.mounted.end(); ++at)
-            if (at->key == key) {
-                unmountPack(state, *at);
-                state.mounted.erase(at);
-                break;
-            }
-    }
-
-    state.files->searchPaths().add(path, kAddonPathId, AddType::ToHead);
-    std::shared_ptr<const Pack> pack;
-    for (const SearchPathPtr& entry : state.files->searchPaths().snapshot()->paths)
-        if (entry->isPack() && absoluteKey(entry->root) == key) {
-            pack = entry->pack;
-            break;
-        }
-    if (!pack) {
-        Warning("Couldn't mount file [%s] (invalid pack file)\n", path.c_str());
-        return false;
-    }
-
-    state.mounted.push_back({path, key, workshopId, mode == 1 || mode == 2});
-    if (result)
-        for (PackEntryId id = 0; id < pack->index().fileCount(); ++id) result->emplace_back(pack->entryPath(id));
-    return true;
+void unmountPack(AddonState& state, const MountedAddon& addon) {
+    state.files->searchPaths().remove(addon.diskPath, kAddonPathId);
+    forgetAddonFiles(state, addon.key);
 }
 
 // Slot 17 (4F3F0): unmounts the addon of a workshop id; `label` only names the caller in the message.
@@ -327,20 +170,13 @@ void updateModPath(AddonState& state) {
     DevMsg("Addon[UpdateModPath]: ModPath [%s]\n", state.modPath.c_str());
 }
 
-// A subscription whose file is there and that carries no error is usable.
-bool isUsable(const AddonState& state, const SubscribedAddon& addon) {
-    if (!addon.error.empty() || addon.name.empty()) return false;
-    Location location;
-    return state.files->locateFile(addon.name, "MOD", kFilterNone, location);
-}
-
 void addonUpdateModPath(AddonObject* self) {
     AddonState& state = *self->state;
     updateModPath(state);
     int enabled = 0;
     forEachSubscribed(*self, [&](SubscribedAddon& addon) {
         if (!addon.error.empty()) return;
-        if (!isUsable(state, addon)) {
+        if (!mountSubscription(self, addon)) {
             if (addon.flagC7 && startsWith(addon.cachePath, kCachePrefix)) {
                 Warning("Removing bad addon %s\n\n", addon.cachePath.c_str());
                 state.files->removeFile(addon.cachePath, "MOD");
@@ -513,7 +349,7 @@ void* createAddonObject(FileSystem& files, void** table) {
     g_table = table;
     table[0] = reinterpret_cast<void*>(&addonClear);
     table[1] = reinterpret_cast<void*>(&addonUpdateModPath);
-    table[2] = reinterpret_cast<void*>(&addonMount);
+    table[2] = reinterpret_cast<void*>(&mountAddonFile);
     table[3] = reinterpret_cast<void*>(&addonShouldMount);
     table[4] = reinterpret_cast<void*>(&addonSetShouldMount);
     table[5] = reinterpret_cast<void*>(&addonSaveNoMountList);
@@ -530,6 +366,7 @@ void* createAddonObject(FileSystem& files, void** table) {
     table[22] = reinterpret_cast<void*>(&addonAddJob);
     table[23] = reinterpret_cast<void*>(&addonDetailsList);
     table[24] = reinterpret_cast<void*>(&addonScanFloatingAddons);
+    table[25] = reinterpret_cast<void*>(&addonAddFromDetails);
     table[26] = reinterpret_cast<void*>(&addonAddDetails);
     table[28] = reinterpret_cast<void*>(&addonClearMissingInfoTitles);
     table[29] = reinterpret_cast<void*>(&addonMountAvailablePending);

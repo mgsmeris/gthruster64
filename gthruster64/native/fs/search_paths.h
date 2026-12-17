@@ -37,8 +37,11 @@ public:
     // Adds a directory, or a pack when `path` ends in ".vpk", ".gma" or ".bsp". A path already present under the same ID is ignored.
     // A map has one pack at a time, as for the stock DLL: mounting a map removes the pack of the previous one.
     // An entry already present under the same ID is removed and added again, as the stock DLL does.
-    void add(std::string_view path, std::string_view pathId, int addType);
-    void add(std::string_view path, std::string_view pathId, AddType where) { add(path, pathId, static_cast<int>(where)); }
+    // `mounted` is the pack the caller has parsed already; without it a pack path is parsed here.
+    void add(std::string_view path, std::string_view pathId, int addType, std::shared_ptr<Pack> mounted = nullptr);
+    void add(std::string_view path, std::string_view pathId, AddType where, std::shared_ptr<Pack> mounted = nullptr) {
+        add(path, pathId, static_cast<int>(where), std::move(mounted));
+    }
     // Removes the entries whose priority is `storeId >> 1` (the argument of RemoveSearchPathsByStoreId).
     void removeStoreId(int storeId);
     // Removes the entries equal to `path` with the given ID (any ID when `pathId` is null). True if one was removed.

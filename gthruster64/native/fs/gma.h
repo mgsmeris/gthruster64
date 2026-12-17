@@ -16,10 +16,19 @@
 
 namespace g64fs {
 
+// What the addon layer asks of a pack it mounts. A pack added as a plain search path is not checked against the whitelist.
+struct GmaMountOptions {
+    bool applyWhitelist = false;
+    uint64_t creationTime = 0;   // see checkAddonFileName
+};
+
 class GmaArchive final : public Pack {
 public:
-    // Parses the header and the file table of `path`. On failure returns null and sets `error`.
-    static std::shared_ptr<GmaArchive> mount(const std::string& path, std::string& error);
+    // Parses the header and the file table of `path`. On failure returns null and sets `error` to the line the stock DLL logs for
+    // it (without the line feed); the error is empty when the stock DLL logs nothing.
+    static std::shared_ptr<GmaArchive> mount(const std::string& path, std::string& error, const GmaMountOptions& options = {});
+
+    const std::string& title() const { return title_; }
 
     uint64_t entrySize(PackEntryId id) const override { return entries_[id].size; }
     bool openEntry(PackEntryId id, PackSource& out) const override;
@@ -33,6 +42,7 @@ private:
     explicit GmaArchive(std::string path) : Pack(PackKind::Gma, std::move(path)) {}
 
     IoFile file_;
+    std::string title_;
     std::vector<Entry> entries_;   // by PackEntryId
 };
 

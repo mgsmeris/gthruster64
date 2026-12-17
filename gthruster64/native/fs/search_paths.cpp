@@ -66,7 +66,7 @@ bool samePlace(const SearchPath& entry, const SearchPath& other) {
 
 }   // namespace
 
-void SearchPaths::add(std::string_view path, std::string_view pathId, int addType) {
+void SearchPaths::add(std::string_view path, std::string_view pathId, int addType, std::shared_ptr<Pack> mounted) {
     auto entry = std::make_shared<SearchPath>();
     entry->root = makeAbsolutePath(path);
     entry->pathId = toLowerAscii(pathId);
@@ -76,9 +76,10 @@ void SearchPaths::add(std::string_view path, std::string_view pathId, int addTyp
     const bool atTail = (addType & kAddTypeTail) != 0;
     if (isPackPath(entry->root)) {
         // The same pack under the same ID is not parsed a second time: the mounted pack moves to its new place.
+        entry->pack = std::move(mounted);
         const std::shared_ptr<const SearchPathSet> current = snapshot();
         for (const SearchPathPtr& existing : current->paths)
-            if (samePlace(*existing, *entry)) entry->pack = existing->pack;
+            if (!entry->pack && samePlace(*existing, *entry)) entry->pack = existing->pack;
         if (!entry->pack) {
             // The stock DLL drops the pack of the current map as soon as another map is added, even when the new map has no pack to mount.
             if (endsWithNoCase(entry->root, ".bsp")) removeMapPacks();
