@@ -7,6 +7,7 @@
 //   b2 <shader>Material    once per material, built by the shader's Prepare()
 //   b3 LightingConstants   vertex-lit shaders only
 //   b4 BoneConstants       skinned draws only
+//   b5 FlashlightConstants flashlight passes only (a fourth root parameter after the two tables)
 //   t0..t15 / s0..s15      one descriptor table each; the slot of every texture is named below
 //
 // Conventions kept from Source because the data arrives that way, not because a binary needs
@@ -72,6 +73,26 @@ struct LightingConstants
     float4 lightingOrigin;          // xyz where the model was lit from: directional lights sit far from it for the pixel shaders
 };
 G64_STATIC_ASSERT_SIZE(LightingConstants, 96 + 4 * 80 + 32);
+
+// The flashlight of a flashlight pass. Every field is the value that the stock shaders read from the
+// register named in its comment; docs/g64shaders.md section 2.5 says how g64render fills it.
+struct FlashlightConstants
+{
+    G64_ROW_MAJOR float4x4 worldToTexture;   // world space to the flashlight's texture space (xy cookie, z depth)
+    float4 color;           // rgb flashlight colour times the stock scale, w 2 when $flashlightnolambert is set (c28)
+    float4 position;        // xyz flashlight origin
+    float4 attenuation;     // constant, linear and quadratic attenuation, w far plane distance
+    float4 shadowTweaks;    // x filter size / shadow map size, y shadow attenuation, zw jitter offset into the noise map
+    float4 screenScale;     // xy back buffer size / 32: the noise map repeats every 32 pixels (c31)
+    uint4 state;            // x 1 when the shadow depth map is bound and shadows are on
+};
+G64_STATIC_ASSERT_SIZE(FlashlightConstants, 64 + 6 * 16);
+
+// Texture slots of a flashlight pass. The programs' own textures keep their slots; these three are free
+// in every program.
+#define G64_FLASHLIGHT_TEXTURE_NOISE 10        // the tiled random rotation map of the shadow filter
+#define G64_FLASHLIGHT_TEXTURE_SHADOW_DEPTH 12 // r = depth of the flashlight's depth pass, sampled with a point filter
+#define G64_FLASHLIGHT_TEXTURE_COOKIE 15       // the spotlight texture, read as sRGB
 
 struct BoneConstants
 {

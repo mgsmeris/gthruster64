@@ -69,7 +69,23 @@ struct Environment
     int dynamicLights = 0;
     bool staticLight = false;
     bool noAmbient = false;        // the model's ambient cube is empty (AMBIENT_LIGHT 0 of the bump shaders)
+    bool flashlight = false;       // the draw is the flashlight pass of the material
+    bool flashlightShadows = false;
+    bool flashlightNoLambert = false;
 };
+
+// The test flashlight, as the stock registers hold it. The matrix registers c24 to c27 each hold the
+// coefficients of one output component of mul(float4(position, 1), matrix); the shadow tweaks are
+// filter size / map size, shadow attenuation and the noise offset; the screen scale tiles the noise map.
+constexpr float FlashlightMatrixRegisters[4][4] = {
+    { 0.45f, 0, 0.2f, 0.5f }, { 0, -0.45f, 0.1f, 0.5f }, { 0, 0, 0.3f, 0.25f }, { 0, 0, 0.15f, 1.0f },
+};
+constexpr float FlashlightPosition[3] = { 0.3f, -0.2f, -1.5f };
+constexpr float FlashlightAttenuation[4] = { 0.5f, 0.4f, 0.3f, 3.0f };
+constexpr float FlashlightColor[3] = { 0.8f, 0.7f, 0.9f };
+constexpr float FlashlightShadowTweaks[4] = { 0.02f, 0.2f, 0.13f, 0.27f };
+constexpr float FlashlightScreenScale[2] = { 2.0f, 1.5f };
+constexpr float FlashlightNoLambertValue = 2.0f;
 
 constexpr float FogEndOverRange = 0.4f, WaterPlaneZ = 0.5f, FogMaxDensity = 0.9f, RangeFogOverRange = 2.5f, HeightFogOverRange = 8.0f;
 constexpr float FogColorLinear[3] = { 0.7f, 0.3f, 0.2f };
@@ -206,8 +222,35 @@ enum Pool : uint64_t
     PoolLightWarp,
     PoolDetailSsbump,
     PoolFlatBump,
+    PoolCookie,        // the flashlight's spotlight texture
+    PoolShadowDepth,   // r is the depth the flashlight's depth pass stored
+    PoolNoise,         // the shadow filter's rotation: r and g are the cosine and sine of an angle
     PoolCount,
 };
+
+// The flashlight's depth map: a ramp with ripples, so that the shadow taps pass for part of the target and fail for the rest.
+Image MakeShadowDepthImage(UINT size)
+{
+    Image image{ size, size, 1, {}, false };
+    for (UINT y = 0; y < size; y++)
+        for (UINT x = 0; x < size; x++)
+        {
+            const float depth = 0.25f + 0.3f * x / size + 0.08f * std::sin(12.5664f * y / size);
+            image.pixels.push_back(Pack(int(depth * 255.0f + 0.5f), 0, 0, 255));
+        }
+    return image;
+}
+
+Image MakeRotationNoiseImage(UINT size)
+{
+    Image image{ size, size, 1, {}, false };
+    for (UINT i = 0; i < size * size; i++)
+    {
+        const float angle = 6.28318f * float((i * 2654435761u) >> 8 & 0xFFFF) / 65536.0f;
+        image.pixels.push_back(Pack(int((0.5f + 0.5f * std::cos(angle)) * 255.0f + 0.5f), int((0.5f + 0.5f * std::sin(angle)) * 255.0f + 0.5f), 0, 255));
+    }
+    return image;
+}
 
 std::vector<Image> MakePool()
 {
@@ -227,6 +270,9 @@ std::vector<Image> MakePool()
     pool[PoolDetailSsbump] = MakeSsbumpImage(16, 2);
     pool[PoolDetailSsbump].ssbump = true;
     pool[PoolFlatBump] = { 1, 1, 1, { Pack(128, 128, 255, 255) }, false };
+    pool[PoolCookie] = MakeImage(16, 1, 11, false);
+    pool[PoolShadowDepth] = MakeShadowDepthImage(32);
+    pool[PoolNoise] = MakeRotationNoiseImage(8);
     pool[PoolNone] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolWhite] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolBlack] = { 1, 1, 1, { 0xFF000000u }, false };
@@ -755,7 +801,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
 {
     OurResult result;
     g64::PreparedMaterial material;
-    if (!shader.Prepare(params, config, material))
+    if (!(env.flashlight ? shader.PrepareFlashlight(params, config, material) : shader.Prepare(params, config, material)))
     {
         result.problems.push_back("Prepare refused the material");
         return result;
@@ -792,6 +838,16 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
     g64::LightingConstants lighting{};
     for (int i = 0; i < 6; i++)
         lighting.ambientCube[i] = { AmbientCube[i][0], AmbientCube[i][1], AmbientCube[i][2], 0 };
+    g64::FlashlightConstants flashlight{};
+    for (int row = 0; row < 4; row++)
+        flashlight.worldToTexture.row[row] = { FlashlightMatrixRegisters[0][row], FlashlightMatrixRegisters[1][row],
+                                               FlashlightMatrixRegisters[2][row], FlashlightMatrixRegisters[3][row] };
+    flashlight.color = { FlashlightColor[0], FlashlightColor[1], FlashlightColor[2], env.flashlightNoLambert ? FlashlightNoLambertValue : 0.0f };
+    flashlight.position = { FlashlightPosition[0], FlashlightPosition[1], FlashlightPosition[2], 1.0f };
+    flashlight.attenuation = { FlashlightAttenuation[0], FlashlightAttenuation[1], FlashlightAttenuation[2], FlashlightAttenuation[3] };
+    flashlight.shadowTweaks = { FlashlightShadowTweaks[0], FlashlightShadowTweaks[1], FlashlightShadowTweaks[2], FlashlightShadowTweaks[3] };
+    flashlight.screenScale = { FlashlightScreenScale[0], FlashlightScreenScale[1], 0, 0 };
+    flashlight.state = { env.flashlightShadows ? 1u : 0u, 0, 0, 0 };
     g64::BoneConstants bones{};
     for (int b = 0; b < 3; b++)
         for (int r = 0; r < 3; r++)
@@ -846,6 +902,12 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
                 }
                 uses.push_back({ b.slot, pool, b.srgbRead, b.cube });
             }
+            if (pass.flashlight)
+            {
+                uses.push_back({ G64_FLASHLIGHT_TEXTURE_NOISE, PoolNoise, false, false });
+                uses.push_back({ G64_FLASHLIGHT_TEXTURE_SHADOW_DEPTH, PoolShadowDepth, false, false });
+                uses.push_back({ G64_FLASHLIGHT_TEXTURE_COOKIE, PoolCookie, true, false });
+            }
             FillDescriptors(scene, p, uses);
 
             list->SetGraphicsRootSignature(root.Get());
@@ -860,6 +922,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
             list->SetGraphicsRootConstantBufferView(4, UploadBytes(scene.gpu, &bones, sizeof(bones)));
             list->SetGraphicsRootDescriptorTable(5, scene.gpu.SrvGpu(p));
             list->SetGraphicsRootDescriptorTable(6, scene.gpu.SamplerGpu(p));
+            list->SetGraphicsRootConstantBufferView(7, UploadBytes(scene.gpu, &flashlight, sizeof(flashlight)));
             list->IASetVertexBuffers(0, 1, &scene.vertices);
             list->DrawInstanced(6, 1, 0, 0);
         }
@@ -1218,25 +1281,41 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     return p;
 }
 
+// The flashlight registers of the stock pixel shaders and its three textures (noise, cookie, depth).
+void SetReferenceFlashlight(ReferencePass& r, const Environment& env, int shadowTweaksRegister, int attenuationRegister, int colorRegister,
+                            int screenScaleRegister, int noiseSampler, int cookieSampler, int depthSampler)
+{
+    SetRegister(r.ps, shadowTweaksRegister, FlashlightShadowTweaks[0], FlashlightShadowTweaks[1], FlashlightShadowTweaks[2], FlashlightShadowTweaks[3]);
+    SetRegister(r.ps, attenuationRegister, FlashlightAttenuation[0], FlashlightAttenuation[1], FlashlightAttenuation[2], FlashlightAttenuation[3]);
+    SetRegister(r.ps, attenuationRegister + 1, FlashlightPosition[0], FlashlightPosition[1], FlashlightPosition[2], 1.0f);
+    for (int k = 0; k < 4; k++)
+        SetRegister(r.ps, attenuationRegister + 2 + k, FlashlightMatrixRegisters[k][0], FlashlightMatrixRegisters[k][1], FlashlightMatrixRegisters[k][2], FlashlightMatrixRegisters[k][3]);
+    SetRegister(r.ps, colorRegister, FlashlightColor[0], FlashlightColor[1], FlashlightColor[2], env.flashlightNoLambert ? FlashlightNoLambertValue : 0.0f);
+    SetRegister(r.ps, screenScaleRegister, FlashlightScreenScale[0], FlashlightScreenScale[1], 0, 0);
+    r.textures.push_back({ UINT(noiseSampler), PoolNoise, false, false });
+    r.textures.push_back({ UINT(cookieSampler), PoolCookie, true, false });
+    r.textures.push_back({ UINT(depthSampler), PoolShadowDepth, false, false });
+}
+
 // vertexlitgeneric_dx9_helper.cpp, written out for the materials the test uses.
 std::vector<ReferencePass> GenericReference(const GenericSpec& s, const Environment& env)
 {
     ReferencePass r;
     r.vsFile = "vertexlit_and_unlit_generic_vs20.fxc";
     r.psFile = "vertexlit_and_unlit_generic_ps2x.fxc";
-    const bool hasEnvmap = s.envmap != 0, hasMask = hasEnvmap && s.envmapMask != 0, hasDetail = s.detail != 0;
+    const bool hasEnvmap = s.envmap != 0 && !env.flashlight, hasMask = hasEnvmap && s.envmapMask != 0, hasDetail = s.detail != 0;
     const bool vertexColor = !s.vertexLit && s.vertexColor;
-    r.vsDefines = { Flag("VERTEXCOLOR", vertexColor), Flag("CUBEMAP", hasEnvmap), Flag("HALFLAMBERT", s.halfLambert), "FLASHLIGHT=0", "SEAMLESS_BASE=0",
+    r.vsDefines = { Flag("VERTEXCOLOR", vertexColor), Flag("CUBEMAP", hasEnvmap), Flag("HALFLAMBERT", s.halfLambert), Flag("FLASHLIGHT", env.flashlight), "SEAMLESS_BASE=0",
                     "SEAMLESS_DETAIL=0", "SEPARATE_DETAIL_UVS=0", "DECAL=0", "USE_STATIC_CONTROL_FLOW=0", "DONT_GAMMA_CONVERT_VERTEX_COLOR=0",
                     "COMPRESSED_VERTS=0", Flag("DYNAMIC_LIGHT", s.vertexLit && !vertexColor && env.dynamicLights > 0), Flag("STATIC_LIGHT_VERTEX", s.vertexLit && !vertexColor && env.staticLight),
                     "STATIC_LIGHT_LIGHTMAP=0", "DOWATERFOG=0", Flag("SKINNING", env.skinned), "LIGHTING_PREVIEW=0", "MORPHING=0",
                     DefineValue("NUM_LIGHTS", s.vertexLit ? env.dynamicLights : 0) };
     r.psDefines = { Flag("DETAILTEXTURE", hasDetail), Flag("CUBEMAP", hasEnvmap), Flag("DIFFUSELIGHTING", s.vertexLit), Flag("ENVMAPMASK", hasMask),
-                    Flag("BASEALPHAENVMAPMASK", s.baseAlphaEnvmapMask), Flag("SELFILLUM", s.selfIllum && s.vertexLit), Flag("VERTEXCOLOR", vertexColor),
-                    "FLASHLIGHT=0", "SELFILLUM_ENVMAPMASK_ALPHA=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0),
+                    Flag("BASEALPHAENVMAPMASK", s.baseAlphaEnvmapMask), Flag("SELFILLUM", s.selfIllum && s.vertexLit && !env.flashlight), Flag("VERTEXCOLOR", vertexColor),
+                    Flag("FLASHLIGHT", env.flashlight), "SELFILLUM_ENVMAPMASK_ALPHA=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0),
                     "SEAMLESS_BASE=0", "SEAMLESS_DETAIL=0", "DISTANCEALPHA=0", "DISTANCEALPHAFROMDETAIL=0", "SOFT_MASK=0", "OUTLINE=0", "OUTER_GLOW=0",
-                    "FLASHLIGHTDEPTHFILTERMODE=0", "DEPTHBLEND=0", Flag("BLENDTINTBYBASEALPHA", s.blendTintByBaseAlpha), "SRGB_INPUT_ADAPTER=0",
-                    "CUBEMAP_SPHERE_LEGACY=0", "PIXELFOGTYPE=0", "LIGHTING_PREVIEW=0", "FLASHLIGHTSHADOWS=0", "STATIC_LIGHT_LIGHTMAP=0", "DEBUG_LUXELS=0",
+                    DefineValue("FLASHLIGHTDEPTHFILTERMODE", env.flashlight ? 1 : 0), "DEPTHBLEND=0", Flag("BLENDTINTBYBASEALPHA", s.blendTintByBaseAlpha), "SRGB_INPUT_ADAPTER=0",
+                    "CUBEMAP_SPHERE_LEGACY=0", "PIXELFOGTYPE=0", "LIGHTING_PREVIEW=0", Flag("FLASHLIGHTSHADOWS", env.flashlight && env.flashlightShadows), "STATIC_LIGHT_LIGHTMAP=0", "DEBUG_LUXELS=0",
                     "WRITEWATERFOGTODESTALPHA=0", "WRITE_DEPTH_TO_DESTALPHA=0", "CONVERT_TO_SRGB=0" };
 
     SetCommonVertexConstants(r.vs);
@@ -1260,13 +1339,15 @@ std::vector<ReferencePass> GenericReference(const GenericSpec& s, const Environm
     SetReferenceFog(r, env, 21, BlendIsAdditive(s.expectBlend));
 
     r.textures.push_back({ 0, s.base, true, false });
+    if (env.flashlight)
+        SetReferenceFlashlight(r, env, 2, 22, 28, 31, 6, 7, 8);
     if (hasEnvmap) r.textures.push_back({ 1, s.envmap, !env.hdr, true });
     if (hasDetail) r.textures.push_back({ 2, s.detail, s.detailMode != 0, false });
     if (hasMask) r.textures.push_back({ 4, s.envmapMask, false, false });
 
     r.blend = s.expectBlend;
-    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
-    if (s.alphaTest)
+    r.alphaWrite = !env.flashlight && s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
+    if (s.alphaTest && !env.flashlight)
     {
         r.alphaFunc = 7;
         r.alphaRef = 0.7f;
@@ -1934,7 +2015,25 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "skin_alphatest"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.alphaTest = true; s.env.dynamicLights = 1;
             specs.push_back(s);            s = {}; s.name = "bump_additive_fog_black"; s.vertexLit = true; s.bump = PoolBump; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range; s.env.dynamicLights = 1;
-            specs.push_back(s);            for (const GenericSpec& spec : specs)
+            specs.push_back(s);
+            // flashlight passes of VertexLitGeneric (the stock FLASHLIGHT combo of the generic shaders)
+            s = {}; s.name = "flash_generic"; s.vertexLit = true; s.expectBlend = BlendMode::Add; s.env.flashlight = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_generic_shadows"; s.vertexLit = true; s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.env.flashlightShadows = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_generic_translucent_nolambert"; s.vertexLit = true; s.base = PoolBase; s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true;
+            s.env.flashlightNoLambert = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_generic_detail_fog_shadows"; s.vertexLit = true; s.detail = PoolDetail; s.detailMode = 1; s.detailBlend = 0.6f; s.expectBlend = BlendMode::Add;
+            s.env.flashlight = true; s.env.flashlightShadows = true; s.env.fog = Environment::Fog::Range; s.color[0] = 0.7f; s.color[2] = 0.8f;
+            specs.push_back(s);
+            s = {}; s.name = "flash_generic_skinned_alpha_depth"; s.vertexLit = true; s.alpha = 0.7f; s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true;
+            s.env.skinned = true; s.env.depthToAlpha = true; s.env.fog = Environment::Fog::Height;
+            specs.push_back(s);
+            s = {}; s.name = "flash_generic_alphatest_ignores_envmap"; s.vertexLit = true; s.base = PoolBase; s.alphaTest = true; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true; s.env.flashlightShadows = true;
+            specs.push_back(s);
+            for (const GenericSpec& spec : specs)
             {
                 const char* shaderName = spec.vertexLit ? "VertexLitGeneric" : "UnlitGeneric";
                 const g64::IShader& shader = *library->Find(shaderName);

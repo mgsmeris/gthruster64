@@ -91,7 +91,7 @@ enum GenericAxis : size_t
 {
     // pixel shader (some also read by the vertex shader)
     AxisDiffuseLighting, AxisVertexColor, AxisCubemap, AxisDetail, AxisDetailBlendMode, AxisEnvmapMask, AxisBaseAlphaEnvmapMask,
-    AxisSelfIllum, AxisSelfIllumMask,
+    AxisSelfIllum, AxisSelfIllumMask, AxisFlashlight,
     // vertex shader
     AxisSeparateDetailUvs, AxisSkinning, AxisDynamicLight, AxisStaticLightVertex
 };
@@ -106,6 +106,7 @@ const ComboAxis kAxes[] = {
     { "BASEALPHAENVMAPMASK", 1, 2 },
     { "SELFILLUM", 1, 2 },
     { "SELFILLUMMASK", 1, 2 },
+    { "FLASHLIGHT", 1, 3 },
     { "SEPARATE_DETAIL_UVS", 1, 1 },
     { "SKINNING", 1, 1 },
     { "DYNAMIC_LIGHT", 1, 1 },
@@ -136,6 +137,9 @@ bool IsValidCombo(const ComboPacker& c)
         return false;
     if (c.Get(AxisSelfIllumMask) && !selfIllum)
         return false;
+    // The flashlight pass of the stock shader: lit by the flashlight alone, no environment map or self-illumination.
+    if (c.Get(AxisFlashlight) && (!lit || cubemap || selfIllum || c.Get(AxisDynamicLight) || c.Get(AxisStaticLightVertex)))
+        return false;
     return true;
 }
 
@@ -155,6 +159,46 @@ public:
             return PrepareGenericSkin(p, config, out);
         if (m_vertexLit && WantsGenericBump(p, config))
             return PrepareGenericBump(p, config, out);
+        return PrepareGeneric(p, config, false, out);
+    }
+
+    // The stock helper's flashlight pass of VertexLitGeneric: the flashlight alone lights the surface, without
+    // environment map or self-illumination, added to the target. Materials with a normal map or phong are not ported.
+    bool PrepareFlashlight(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out) const override
+    {
+        if (!m_vertexLit || !config.srgbWrite || WantsGenericSkin(p, config) || WantsGenericBump(p, config))
+            return false;
+        return PrepareGeneric(p, config, true, out);
+    }
+
+    DrawPlan PlanDraw(const PreparedPass& pass, const DrawVariant& draw) const override
+    {
+        if (pass.program == Program::GenericSkin)
+            return PlanGenericSkinDraw(pass, draw);
+        if (pass.program == Program::GenericBump)
+            return PlanGenericBumpDraw(pass, draw);
+        ComboPacker combo(kAxes, pass.combo);
+        DrawPlan plan{ pass.combo, pass.vertexAttributes };
+        if (draw.skinned)
+        {
+            combo.Set(AxisSkinning, 1);
+            plan.vertexAttributes |= VertexBones;
+        }
+        const bool lit = combo.Get(AxisDiffuseLighting) != 0 && combo.Get(AxisVertexColor) == 0 && combo.Get(AxisFlashlight) == 0;
+        if (lit && draw.dynamicLights)
+            combo.Set(AxisDynamicLight, 1);
+        if (lit && draw.staticVertexLighting)
+        {
+            combo.Set(AxisStaticLightVertex, 1);
+            plan.vertexAttributes |= VertexStaticLight;
+        }
+        plan.combo = combo.Key();
+        return plan;
+    }
+
+private:
+    bool PrepareGeneric(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out) const
+    {
         if (UsesUnportedFeature(p))
             return false;
 
@@ -163,7 +207,7 @@ public:
         const int detailMode = hasDetail ? int(p[DetailBlendMode].v[0]) : 0;
         if (detailMode < 0 || detailMode > 9)
             return false;
-        const bool hasEnvmap = p[Envmap].texture != 0;
+        const bool hasEnvmap = !flashlight && p[Envmap].texture != 0;
         const bool hasEnvmapMask = hasEnvmap && p[EnvmapMask].texture != 0;
 
         // InitParamsVertexLitGeneric / InitVertexLitGeneric: the alpha channel keeps its other
@@ -181,16 +225,19 @@ public:
             selfIllum = selfIllum && hasSelfIllumMask;
             baseAlphaEnvmapMask = false;
         }
+        selfIllum = selfIllum && !flashlight;
         const bool selfIllumMask = selfIllum && hasSelfIllumMask;
-        const bool alphaTest = p[AlphaTest].v[0] != 0 && !selfIllum && !baseAlphaEnvmapMask;
+        const bool materialAlphaTest = p[AlphaTest].v[0] != 0 && !selfIllum && !baseAlphaEnvmapMask;
+        // A flashlight pass does not test alpha: it draws where the first pass drew, at equal depth.
+        const bool alphaTest = materialAlphaTest && !flashlight;
 
         const bool vertexColor = !m_vertexLit && p[VertexColorFlag].v[0] != 0;
         const bool vertexAlpha = !m_vertexLit && p[VertexAlphaFlag].v[0] != 0;
         const bool blendTint = p[BlendTintByBaseAlpha].v[0] != 0 && !selfIllum && !baseAlphaEnvmapMask;
         const bool separateDetailUvs = hasDetail && p[SeparateDetailUvs].v[0] != 0;
 
-        const BlendMode blend = EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, detailMode);
-        const bool fullyOpaque = blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
+        const BlendMode blend = flashlight ? EvaluateFlashlightBlend(p, hasBase) : EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, detailMode);
+        const bool fullyOpaque = !flashlight && blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
 
         out = PreparedMaterial{};
         out.passCount = 1;
@@ -212,41 +259,18 @@ public:
         combo.Set(AxisSelfIllum, selfIllum);
         combo.Set(AxisSelfIllumMask, selfIllumMask);
         combo.Set(AxisSeparateDetailUvs, separateDetailUvs);
+        combo.Set(AxisFlashlight, flashlight);
         pass.combo = combo.Key();
 
         FillGenericPassState(p, blend, fullyOpaque, pass);
+        if (flashlight)
+            MakeFlashlightPass(materialAlphaTest, pass);
 
         FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, blendTint, m_vertexLit && p[HalfLambert].v[0] != 0, pass);
         BindTextures(p, config, hasBase, hasEnvmap, hasEnvmapMask, hasDetail, detailMode, selfIllumMask, pass);
         return true;
     }
 
-    DrawPlan PlanDraw(const PreparedPass& pass, const DrawVariant& draw) const override
-    {
-        if (pass.program == Program::GenericSkin)
-            return PlanGenericSkinDraw(pass, draw);
-        if (pass.program == Program::GenericBump)
-            return PlanGenericBumpDraw(pass, draw);
-        ComboPacker combo(kAxes, pass.combo);
-        DrawPlan plan{ pass.combo, pass.vertexAttributes };
-        if (draw.skinned)
-        {
-            combo.Set(AxisSkinning, 1);
-            plan.vertexAttributes |= VertexBones;
-        }
-        const bool lit = combo.Get(AxisDiffuseLighting) != 0 && combo.Get(AxisVertexColor) == 0;
-        if (lit && draw.dynamicLights)
-            combo.Set(AxisDynamicLight, 1);
-        if (lit && draw.staticVertexLighting)
-        {
-            combo.Set(AxisStaticLightVertex, 1);
-            plan.vertexAttributes |= VertexStaticLight;
-        }
-        plan.combo = combo.Key();
-        return plan;
-    }
-
-private:
     static bool UsesUnportedFeature(const MaterialParams& p)
     {
         return p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
@@ -338,6 +362,21 @@ void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, boo
     pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : 0.7f) : 0.0f;
     common.alphaParams.x = pass.alphaTestReference;
     common.alphaParams.w = alphaTest ? 1.0f : 0.0f;
+}
+
+BlendMode EvaluateFlashlightBlend(const MaterialParams& p, bool hasBase)
+{
+    const bool translucent = p[Alpha].v[0] != 1.0f || (hasBase && p[BaseTexture].textureTranslucent);
+    return translucent ? BlendMode::AlphaAdd : BlendMode::Add;
+}
+
+void MakeFlashlightPass(bool alphaTested, PreparedPass& pass)
+{
+    pass.flashlight = true;
+    pass.state.depthWrite = false;
+    pass.state.depthEqual = alphaTested;
+    pass.state.alphaWrite = false;
+    pass.state.fog = FogMode::Black;
 }
 
 void FillGenericPassState(const MaterialParams& p, BlendMode blend, bool fullyOpaque, PreparedPass& pass)

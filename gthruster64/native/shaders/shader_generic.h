@@ -35,6 +35,14 @@ BlendMode EvaluateGenericBlend(const MaterialParams& p, bool hasBase, bool blend
 // The alpha test reference and the colour modulation every program of the shader writes first.
 void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, bool alphaTest, MaterialCommon& common, PreparedPass& pass);
 
+// CBaseShader::SetAdditiveBlendingShadowState for a flashlight pass: the light adds to the target, weighted by the
+// alpha of the surface when the material or its base texture has one.
+BlendMode EvaluateFlashlightBlend(const MaterialParams& p, bool hasBase);
+
+// The state every flashlight pass shares: additive blend toward black fog, no depth or alpha writes, and at equal
+// depth for an alpha-tested material (the pass does not test alpha, it redraws what the first pass kept).
+void MakeFlashlightPass(bool alphaTested, PreparedPass& pass);
+
 // Pass state shared by the lit programs: cull, depth, additive fog, blend.
 void FillGenericPassState(const MaterialParams& p, BlendMode blend, bool fullyOpaque, PreparedPass& pass);
 

@@ -12,7 +12,8 @@
     "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), " \
     "CBV(b0), CBV(b1), CBV(b2), CBV(b3), CBV(b4), " \
     "DescriptorTable(SRV(t0, numDescriptors = 16)), " \
-    "DescriptorTable(Sampler(s0, numDescriptors = 16))"
+    "DescriptorTable(Sampler(s0, numDescriptors = 16)), " \
+    "CBV(b5)"
 
 ConstantBuffer<FrameConstants> g_frame : register(b0);
 ConstantBuffer<ObjectConstants> g_object : register(b1);

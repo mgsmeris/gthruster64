@@ -1,5 +1,5 @@
 // UnlitGeneric and VertexLitGeneric: port of vertexlit_and_unlit_generic_vs20.fxc and
-// vertexlit_and_unlit_generic_ps2x.fxc without flashlight, bump, phong, seamless mapping,
+// vertexlit_and_unlit_generic_ps2x.fxc without bump, phong, seamless mapping,
 // distance alpha, depth feathering and morphing. The stock shader serves both materials, and so
 // does this one: DIFFUSELIGHTING says whether the vertex shader lights the vertices.
 //
@@ -9,6 +9,9 @@
 // SELFILLUM, SELFILLUMMASK. Half lambert, $blendtintbybasealpha and the alpha test are material constants.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
+#if FLASHLIGHT
+#include "g64_flashlight.hlsli"
+#endif
 
 ConstantBuffer<GenericMaterial> g_material : register(b2);
 
@@ -51,6 +54,9 @@ struct VsOutput
     float3 worldVertToEye : TEXCOORD2;
     float3 worldNormal : TEXCOORD3;
     float4 worldPosProjZ : TEXCOORD4;
+#if FLASHLIGHT
+    float4 projPos : TEXCOORD5;
+#endif
 };
 
 [RootSignature(G64_ROOT_SIGNATURE)]
@@ -88,6 +94,9 @@ VsOutput VSMain(VsInput v)
     float4 projPos = mul(float4(worldPos, 1), g_frame.viewProj);
     o.position = projPos;
     o.worldPosProjZ = float4(worldPos, projPos.z);
+#if FLASHLIGHT
+    o.projPos = projPos;
+#endif
     o.worldVertToEye = g_frame.eyePosWaterZ.xyz - worldPos;
 
 #if VERTEXCOLOR
@@ -138,6 +147,14 @@ float4 PSMain(VsOutput i) : SV_Target0
     float3 diffuseLighting = i.color.rgb;
 #else
     float3 diffuseLighting = 1.0f;
+#endif
+
+#if FLASHLIGHT
+    // The flashlight pass lights with the flashlight alone.
+    {
+        float4 flashlightSpacePosition = mul(float4(i.worldPosProjZ.xyz, 1.0f), g_flashlight.worldToTexture);
+        diffuseLighting = DoFlashlight(i.worldPosProjZ.xyz, flashlightSpacePosition, i.worldNormal, i.projPos.xy / i.projPos.w, true);
+    }
 #endif
 
     float3 diffuseModulation = g_material.common.tint.rgb;

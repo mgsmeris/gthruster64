@@ -136,11 +136,12 @@ struct PassState
     bool cullBackFaces = true;
     bool depthTest = true;
     bool depthWrite = true;
+    bool depthEqual = false;       // the depth test passes only at equal depth (an alpha-tested flashlight pass)
     bool alphaWrite = false;
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant
@@ -164,6 +165,7 @@ struct PreparedPass
     TextureBinding textures[G64_TEXTURE_SLOTS];
     uint32_t textureCount = 0;
     float alphaTestReference = 0;        // informational: the value in the constants
+    bool flashlight = false;             // a flashlight pass: the renderer also sets b5 and the flashlight textures
 };
 
 struct PreparedMaterial
@@ -195,6 +197,16 @@ public:
 
     // The pipeline of a pass for one draw (skinning and the vertex lighting change the vertex shader).
     virtual DrawPlan PlanDraw(const PreparedPass& pass, const DrawVariant& draw) const = 0;
+
+    // The pass that adds one flashlight to a draw of the material (a pass with `flashlight` set; one
+    // pass, additive, depth writes off). The renderer draws it after the material's own passes once
+    // per flashlight that reaches the draw; docs/g64shaders.md section 2.5 lists what it submits. False when the
+    // material receives no flashlight or uses something this shader does not port in that pass.
+    virtual bool PrepareFlashlight(const MaterialParams& params, const ShaderConfig& config, PreparedMaterial& out) const
+    {
+        (void)params; (void)config; (void)out;
+        return false;
+    }
 
 protected:
     ~IShader() = default;
