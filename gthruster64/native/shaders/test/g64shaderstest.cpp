@@ -68,6 +68,7 @@ struct Environment
     bool skinned = false;
     int dynamicLights = 0;
     bool staticLight = false;
+    bool noAmbient = false;        // the model's ambient cube is empty (AMBIENT_LIGHT 0 of the bump shaders)
 };
 
 constexpr float FogEndOverRange = 0.4f, WaterPlaneZ = 0.5f, FogMaxDensity = 0.9f, RangeFogOverRange = 2.5f, HeightFogOverRange = 8.0f;
@@ -103,6 +104,7 @@ struct Vertex
     float boneWeights[4];
     uint8_t boneIndices[4];       // g64shaders: index of bone 0, 1, 2
     uint8_t boneIndicesD3D[4];    // the stock D3DCOLOR order: bytes 2, 1, 0 are bones 0, 1, 2
+    float tangentUserData[4];     // the stock tangent: S and the sign of the binormal (cross(normal, S) * w is T)
 };
 constexpr UINT VertexStride = sizeof(Vertex);
 
@@ -127,7 +129,7 @@ std::array<Vertex, 6> MakeQuad()
                  { (c.x + 1) * 0.5f, (1 - c.y) * 0.5f }, { (c.x + 1) * 0.5f * 0.9f + 0.05f, (1 - c.y) * 0.5f * 0.9f + 0.05f },
                  { 0.8f, 0.6f, 0 }, { -0.6f, 0.8f, 0 }, { 0.08f, 0.02f },
                  { baked[0], baked[1], baked[2], 0 }, { baked[0] / 255.0f, baked[1] / 255.0f, baked[2] / 255.0f },
-                 { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 } };
+                 { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 }, { 0.8f, 0.6f, 0, -1.0f } };
     }
     return { v[0], v[1], v[2], v[0], v[2], v[3] };
 }
@@ -636,6 +638,7 @@ struct ReferencePass
     uint32_t alphaFunc = 0;
     float alphaRef = 0;
     bool srgbTarget = true;
+    bool tangentUserData = false;   // TANGENT is the four-component tangent of the model vertex format
 };
 
 void SetRegister(D9Constants& k, int reg, float x, float y, float z, float w)
@@ -649,11 +652,13 @@ constexpr float AmbientCube[6][4] = {
 };
 
 // Dynamic lights: a point light, a spot light and a directional light, in the stock LightInfo layout.
-constexpr int TestLightCount = 3;
+constexpr int TestLightCount = 4;
+constexpr float LightingOrigin[3] = { 0.1f, -0.2f, 0.3f };
 constexpr float TestLights[TestLightCount][5][4] = {
     { { 0.9f, 0.7f, 0.5f, 0 }, { 0, 0, 0, 0 }, { 0.4f, 0.3f, -1.0f, 0 }, { 0, 0, 0, 0 }, { 1.0f, 0.2f, 0.1f, 0 } },
     { { 0.3f, 0.6f, 0.9f, 0 }, { 0.1f, -0.2f, 0.9746f, 1 }, { -0.3f, 0.2f, -1.5f, 0 }, { 1.5f, 0.9f, 0.6f, 3.3333f }, { 1.0f, 0.1f, 0.05f, 0 } },
     { { 0.5f, 0.4f, 0.2f, 1 }, { -0.5f, 0.3f, 0.8124f, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 1.0f, 0, 0, 0 } },
+    { { 0.6f, 0.2f, 0.4f, 0 }, { 0, 0, 0, 0 }, { 0.5f, -0.4f, -0.9f, 0 }, { 0, 0, 0, 0 }, { 1.0f, 0.3f, 0.1f, 0 } },
 };
 
 // Bones as the stock cModel registers hold them: register r of bone b gives output component r from
@@ -798,7 +803,8 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
                                { in[2][0], in[2][1], in[2][2], in[2][3] }, { in[3][0], in[3][1], in[3][2], in[3][3] },
                                { in[4][0], in[4][1], in[4][2], in[4][3] } };
     }
-    lighting.lightState.x = uint32_t(env.dynamicLights);
+    lighting.lightState = { uint32_t(env.dynamicLights), env.noAmbient ? 0u : 1u, 0, 0 };
+    lighting.lightingOrigin = { LightingOrigin[0], LightingOrigin[1], LightingOrigin[2], 0 };
 
     std::vector<ComPtr<ID3D12PipelineState>> pipelines;
     result.pixels = RenderTo(scene.gpu, srgbTarget, [&](ID3D12GraphicsCommandList* list) {
@@ -834,6 +840,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
                     {
                     case g64::StandardTexture::Black: pool = PoolBlack; break;
                     case g64::StandardTexture::Lightmap: pool = PoolLightmap; break;
+                    case g64::StandardTexture::FlatNormal: pool = PoolFlatBump; break;
                     default: pool = PoolWhite; break;
                     }
                 }
@@ -893,6 +900,7 @@ Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
                 else if (n == "TEXCOORD" && index == 0) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
                 else if (n == "TEXCOORD" && index == 1) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
                 else if (n == "TEXCOORD" && index == 2) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv2));
+                else if (n == "TANGENT" && pass.tangentUserData) add(DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, tangentUserData));
                 else if (n == "TANGENT") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentS));
                 else if (n == "BINORMAL") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentT));
                 else throw std::runtime_error("reference vertex input " + n + std::to_string(index) + " has no data");
@@ -1134,6 +1142,9 @@ struct GenericSpec
     bool vertexLit = false;
     uint64_t base = PoolBaseOpaque, detail = 0, envmap = 0, envmapMask = 0;
     bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false, additive = false, halfLambert = false, blendTintByBaseAlpha = false;
+    uint64_t bump = 0, lightWarp = 0;   // a normal map or a light warp sends the material down the bump path
+    bool normalMapAlphaEnvmapMask = false, selfIllumFresnel = false;
+    float fresnelMinMaxExp[3] = { 0, 1, 1 };
     int detailMode = 0;
     float color[3] = { 1, 1, 1 };
     float alpha = 1;
@@ -1154,6 +1165,11 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     if (s.detail) SetTexture(p, "detail", s.detail, images);
     if (s.envmap) SetTexture(p, "envmap", s.envmap, images);
     if (s.envmapMask) SetTexture(p, "envmapmask", s.envmapMask, images);
+    if (s.bump) SetTexture(p, "bumpmap", s.bump, images);
+    if (s.lightWarp) SetTexture(p, "lightwarptexture", s.lightWarp, images);
+    SetParam(p, "normalmapalphaenvmapmask", { s.normalMapAlphaEnvmapMask ? 1.0f : 0.0f });
+    SetParam(p, "selfillumfresnel", { s.selfIllumFresnel ? 1.0f : 0.0f });
+    SetParam(p, "selfillumfresnelminmaxexp", { s.fresnelMinMaxExp[0], s.fresnelMinMaxExp[1], s.fresnelMinMaxExp[2] });
     SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
     SetParam(p, "alpha", { s.alpha });
     SetParam(p, "envmaptint", { s.envmapTint[0], s.envmapTint[1], s.envmapTint[2] });
@@ -1233,6 +1249,92 @@ std::vector<ReferencePass> GenericReference(const GenericSpec& s, const Environm
     return { r };
 }
 
+// The pixel shader's light constants as CommitPixelShaderLighting packs them: colour and position of
+// three lights in c13 to c18, the fourth in the w components. A directional light sits far along its direction.
+void SetReferencePixelLights(D9Constants& ps, int count)
+{
+    float packed[6][4] = {};
+    for (int l = 0; l < count; l++)
+    {
+        const auto& in = TestLights[l];
+        float position[3] = { in[2][0], in[2][1], in[2][2] };
+        if (in[0][3] != 0)
+            for (int k = 0; k < 3; k++)
+                position[k] = LightingOrigin[k] - in[1][k] * 10000.0f;
+        if (l < 3)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                packed[l * 2][k] = in[0][k];
+                packed[l * 2 + 1][k] = position[k];
+            }
+        }
+        else
+        {
+            packed[0][3] = in[0][0]; packed[1][3] = in[0][1]; packed[2][3] = in[0][2];
+            packed[3][3] = position[0]; packed[4][3] = position[1]; packed[5][3] = position[2];
+        }
+    }
+    for (int r = 0; r < 6; r++)
+        SetRegister(ps, 13 + r, packed[r][0], packed[r][1], packed[r][2], packed[r][3]);
+}
+
+// vertexlitgeneric_dx9_helper.cpp, bump branch, written out for the materials the test uses.
+std::vector<ReferencePass> BumpReference(const GenericSpec& s, const Environment& env)
+{
+    ReferencePass r;
+    r.vsFile = "vertexlit_and_unlit_generic_bump_vs20.fxc";
+    r.psFile = "vertexlit_and_unlit_generic_bump_ps2x.fxc";
+    r.tangentUserData = true;
+    const bool hasEnvmap = s.envmap != 0, hasDetail = s.detail != 0;
+    const bool fresnel = s.selfIllum && s.selfIllumFresnel && !hasDetail;
+    r.vsDefines = { Flag("HALFLAMBERT", s.halfLambert), "USE_WITH_2B=1", "DECAL=0", "FLASHLIGHT=0", "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0",
+                    "DOWATERFOG=0", Flag("SKINNING", env.skinned), "MORPHING=0", DefineValue("NUM_LIGHTS", env.dynamicLights) };
+    r.psDefines = { Flag("CUBEMAP", hasEnvmap), "DIFFUSELIGHTING=1", Flag("LIGHTWARPTEXTURE", s.lightWarp && !fresnel), Flag("SELFILLUM", s.selfIllum),
+                    Flag("SELFILLUMFRESNEL", fresnel), Flag("NORMALMAPALPHAENVMAPMASK", s.normalMapAlphaEnvmapMask && hasEnvmap && !fresnel),
+                    Flag("HALFLAMBERT", s.halfLambert), "FLASHLIGHT=0", Flag("DETAILTEXTURE", hasDetail),
+                    "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), "FLASHLIGHTDEPTHFILTERMODE=0",
+                    Flag("BLENDTINTBYBASEALPHA", s.blendTintByBaseAlpha && !s.selfIllum), DefineValue("NUM_LIGHTS", env.dynamicLights),
+                    Flag("AMBIENT_LIGHT", !env.noAmbient), "FLASHLIGHTSHADOWS=0", "PIXELFOGTYPE=0", "WRITEWATERFOGTODESTALPHA=0" };
+
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.vs, 52, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
+    SetRegister(r.vs, 53, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
+
+    SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), s.tintReplace);
+    const float hdrScale = env.hdr ? s.hdrScale : 1.0f;
+    SetRegister(r.ps, 1, Linear(s.color[0]) * hdrScale, Linear(s.color[1]) * hdrScale, Linear(s.color[2]) * hdrScale, s.alpha);
+    SetRegister(r.ps, 2, s.envmapContrast, s.envmapContrast, s.envmapContrast, s.envmapContrast);
+    SetRegister(r.ps, 3, s.envmapSaturation, s.envmapSaturation, s.envmapSaturation, 0);
+    SetRegister(r.ps, 4, s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2], s.detailBlend);
+    for (int i = 0; i < 6; i++)
+        SetRegister(r.ps, 5 + i, AmbientCube[i][0], AmbientCube[i][1], AmbientCube[i][2], 0);
+    const float bias = s.fresnelMinMaxExp[1] != 0 ? s.fresnelMinMaxExp[0] / s.fresnelMinMaxExp[1] : 0;
+    SetRegister(r.ps, 11, 1.0f - bias, bias, s.fresnelMinMaxExp[2], s.fresnelMinMaxExp[1]);
+    const bool heightFog = env.fog == Environment::Fog::Height;
+    SetRegister(r.ps, 12, heightFog ? 1.0f : 0.0f, env.depthToAlpha ? 1.0f : 0.0f, env.waterFogToAlpha ? 1.0f : 0.0f, 0);
+    SetReferencePixelLights(r.ps, env.dynamicLights);
+    SetRegister(r.ps, 20, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, env, 21, BlendIsAdditive(s.expectBlend));
+
+    r.textures.push_back({ 0, s.base, true, false });
+    if (hasEnvmap) r.textures.push_back({ 1, s.envmap, !env.hdr, true });
+    if (hasDetail) r.textures.push_back({ 2, s.detail, s.detailMode != 0, false });
+    r.textures.push_back({ 3, s.bump ? s.bump : PoolFlatBump, false, false });
+    if (s.lightWarp && !fresnel) r.textures.push_back({ 9, s.lightWarp, false, false });
+
+    r.blend = s.expectBlend;
+    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
+    if (s.alphaTest)
+    {
+        r.alphaFunc = 7;
+        r.alphaRef = 0.7f;
+    }
+    return { r };
+}
 struct SpriteSpec
 {
     std::string name;
@@ -1624,11 +1726,58 @@ int main(int argc, char** argv)
                 s.detailBlend = 0.6f; s.detailTint[1] = 0.8f; s.env.staticLight = true; s.expectBlend = BlendMode::Alpha;
                 specs.push_back(s);
             }
-            for (const GenericSpec& spec : specs)
+            // vertexlit_and_unlit_generic_bump: pixel lighting with the normal map
+            s = {}; s.name = "bump_ambient_only"; s.vertexLit = true; s.bump = PoolBump;
+            specs.push_back(s);
+            s = {}; s.name = "bump_one_light"; s.vertexLit = true; s.bump = PoolBump; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_three_lights_halflambert"; s.vertexLit = true; s.bump = PoolBump; s.halfLambert = true; s.env.dynamicLights = 3;
+            specs.push_back(s);
+            s = {}; s.name = "bump_four_lights_no_ambient"; s.vertexLit = true; s.bump = PoolBump; s.env.dynamicLights = 4; s.env.noAmbient = true;
+            specs.push_back(s);
+            s = {}; s.name = "bump_envmap_lights"; s.vertexLit = true; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 0.8f; s.envmapSaturation = 0.6f;
+            s.envmapTint[0] = 0.7f; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "bump_normalmap_alpha_envmap_mask"; s.vertexLit = true; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.normalMapAlphaEnvmapMask = true;
+            s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_selfillum_translucent"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.selfIllum = true; s.selfIllumTint[1] = 0.6f;
+            s.expectBlend = BlendMode::Alpha; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "bump_selfillum_fresnel"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.selfIllum = true; s.selfIllumFresnel = true;
+            s.fresnelMinMaxExp[0] = 0.2f; s.fresnelMinMaxExp[1] = 1.4f; s.fresnelMinMaxExp[2] = 2.0f; s.expectBlend = BlendMode::Alpha; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_light_warp"; s.vertexLit = true; s.bump = PoolBump; s.lightWarp = PoolLightWarp; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "bump_light_warp_halflambert_flat"; s.vertexLit = true; s.lightWarp = PoolLightWarp; s.halfLambert = true; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_detail_mod2x_transform"; s.vertexLit = true; s.bump = PoolBump; s.detail = PoolDetail; s.detailBlend = 0.7f; s.transform[0] = 1.5f; s.transform[3] = 0.1f;
+            s.env.dynamicLights = 1;
+            specs.push_back(s);
+            for (int mode : { 1, 2, 3, 4, 5, 6 })
+            {
+                s = {}; s.name = "bump_detail_mode_" + std::to_string(mode); s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.detail = PoolDetail; s.detailMode = mode;
+                s.detailBlend = 0.6f; s.expectBlend = BlendMode::Alpha; s.env.dynamicLights = 1;
+                specs.push_back(s);
+            }
+            s = {}; s.name = "bump_blendtint_translucent"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.blendTintByBaseAlpha = true; s.color[0] = 0.5f; s.tintReplace = 0.3f;
+            s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_alphatest"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.alphaTest = true; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_skinned_lights_envmap"; s.vertexLit = true; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 0.5f; s.env.skinned = true; s.env.dynamicLights = 3;
+            specs.push_back(s);
+            s = {}; s.name = "bump_fog_depth_hdr"; s.vertexLit = true; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.color[1] = 0.8f; s.hdrScale = 2.0f;
+            s.env.fog = Environment::Fog::Range; s.env.depthToAlpha = true; s.env.hdr = true; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "bump_height_fog_water_alpha"; s.vertexLit = true; s.bump = PoolBump; s.env.fog = Environment::Fog::Height; s.env.waterFogToAlpha = true; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "bump_additive_fog_black"; s.vertexLit = true; s.bump = PoolBump; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range; s.env.dynamicLights = 1;
+            specs.push_back(s);            for (const GenericSpec& spec : specs)
             {
                 const char* shaderName = spec.vertexLit ? "VertexLitGeneric" : "UnlitGeneric";
                 const g64::IShader& shader = *library->Find(shaderName);
-                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), GenericReference(spec, spec.env), spec.expectBlend, spec.env);
+                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), spec.bump || spec.lightWarp ? BumpReference(spec, spec.env) : GenericReference(spec, spec.env), spec.expectBlend, spec.env);
             }
         }
         library->Release();

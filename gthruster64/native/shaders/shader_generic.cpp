@@ -2,25 +2,13 @@
 // SDK's stdshaders) for materials without bump maps, phong, flashlight, seamless mapping and
 // distance alpha, on the Direct3D 12 types. The stock helper serves both shaders, and so does this.
 //========= Copyright Valve Corporation, All rights reserved. ============//
-#include "shader_support.h"
+#include "shader_generic.h"
 
 namespace g64
 {
 namespace
 {
-enum GenericParam : size_t
-{
-    Color, Alpha, BaseTexture, Frame, BaseTextureTransform, Detail, DetailFrame, DetailScale, DetailBlendMode,
-    DetailBlendFactor, DetailTint, DetailTextureTransform, Envmap, EnvmapFrame, EnvmapMask, EnvmapMaskFrame, EnvmapTint,
-    EnvmapContrast, EnvmapSaturation, SelfIllumTint, SelfIllumMask, BlendTintByBaseAlpha, TintReplacesBaseColor,
-    AlphaTestReference, HdrColorScale, SeparateDetailUvs, GammaColorRead,
-    // material flags
-    Translucent, AlphaTest, Additive, NoCull, IgnoreZ, VertexColorFlag, VertexAlphaFlag, SelfIllum, BaseAlphaEnvmapMask, HalfLambert,
-    // parameters of features that are not ported: a material that sets one is not prepared
-    BumpMap, Phong, DiffuseWarp, SeamlessBase, SeamlessDetail, DistanceAlpha, DepthBlend, SelfIllumEnvmapMaskAlpha,
-    SelfIllumFresnel, RimLight, NormalMapAlphaEnvmapMask, EnvmapSphere, EmissiveBlendEnabled, CloakPassEnabled, SheenPassEnabled,
-    GenericParamCount
-};
+using namespace generic;
 
 const ParamDesc kParams[] = {
     { "color", ParamType::Vec3, { 1, 1, 1, 0 } },
@@ -75,6 +63,9 @@ const ParamDesc kParams[] = {
     { "emissiveblendenabled", ParamType::Bool, {} },
     { "cloakpassenabled", ParamType::Bool, {} },
     { "sheenpassenabled", ParamType::Bool, {} },
+    { "bumpframe", ParamType::Int, {} },
+    { "albedo", ParamType::Texture, {} },
+    { "selfillumfresnelminmaxexp", ParamType::Vec3, { 0, 1, 1, 0 } },
 };
 static_assert(std::size(kParams) == GenericParamCount);
 
@@ -147,7 +138,11 @@ public:
 
     bool Prepare(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out) const override
     {
-        if (!config.srgbWrite || UsesUnportedFeature(p))
+        if (!config.srgbWrite)
+            return false;
+        if (m_vertexLit && WantsGenericBump(p, config))
+            return PrepareGenericBump(p, config, out);
+        if (UsesUnportedFeature(p))
             return false;
 
         const bool hasBase = p[BaseTexture].texture != 0;
@@ -181,7 +176,7 @@ public:
         const bool blendTint = p[BlendTintByBaseAlpha].v[0] != 0 && !selfIllum && !baseAlphaEnvmapMask;
         const bool separateDetailUvs = hasDetail && p[SeparateDetailUvs].v[0] != 0;
 
-        const BlendMode blend = EvaluateBlendMode(p, hasBase, blendTint, alphaTest, detailMode);
+        const BlendMode blend = EvaluateGenericBlend(p, hasBase, blendTint, alphaTest, detailMode);
         const bool fullyOpaque = blend != BlendMode::Alpha && blend != BlendMode::AlphaAdd && !alphaTest;
 
         out = PreparedMaterial{};
@@ -209,13 +204,7 @@ public:
         combo.Set(AxisSeparateDetailUvs, separateDetailUvs);
         pass.combo = combo.Key();
 
-        PassState& state = pass.state;
-        state.blend = blend;
-        state.cullBackFaces = p[NoCull].v[0] == 0;
-        state.depthTest = p[IgnoreZ].v[0] == 0;
-        state.depthWrite = p[IgnoreZ].v[0] == 0 && p[Translucent].v[0] == 0 && p[Additive].v[0] == 0;
-        state.alphaWrite = fullyOpaque;
-        state.fog = p[Additive].v[0] != 0 ? FogMode::Black : FogMode::FogColor;
+        FillGenericPassState(p, blend, fullyOpaque, pass);
 
         FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, pass);
         BindTextures(p, config, hasBase, hasEnvmap, hasEnvmapMask, hasDetail, detailMode, selfIllumMask, pass);
@@ -224,6 +213,8 @@ public:
 
     DrawPlan PlanDraw(const PreparedPass& pass, const DrawVariant& draw) const override
     {
+        if (pass.program == Program::GenericBump)
+            return PlanGenericBumpDraw(pass, draw);
         ComboPacker combo(kAxes, pass.combo);
         DrawPlan plan{ pass.combo, pass.vertexAttributes };
         if (draw.skinned)
@@ -246,35 +237,18 @@ public:
 private:
     static bool UsesUnportedFeature(const MaterialParams& p)
     {
-        return p[BumpMap].texture || p[Phong].v[0] != 0 || p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
+        return p[Phong].v[0] != 0 || p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
                p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 || p[DepthBlend].v[0] != 0 ||
                p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[SelfIllumFresnel].v[0] != 0 || p[RimLight].v[0] != 0 ||
-               p[NormalMapAlphaEnvmapMask].v[0] != 0 || p[EnvmapSphere].v[0] != 0 || p[EmissiveBlendEnabled].v[0] != 0 ||
+               p[EnvmapSphere].v[0] != 0 || p[EmissiveBlendEnabled].v[0] != 0 ||
                p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0;
-    }
-
-    // CBaseVSShader::EvaluateBlendRequirements with the detail texture of modes 3, 8 and 9.
-    static BlendMode EvaluateBlendMode(const MaterialParams& p, bool hasBase, bool blendTint, bool alphaTest, int detailMode)
-    {
-        const ParamValue& alphaTexture = hasBase ? p[BaseTexture] : p[EnvmapMask];
-        bool translucent = p[Alpha].v[0] != 1.0f || p[VertexAlphaFlag].v[0] != 0;
-        if (!blendTint && alphaTexture.texture != 0 && alphaTexture.textureTranslucent && !alphaTest)
-            translucent = true;
-        if (!translucent && p[Detail].texture != 0 && (detailMode == 3 || detailMode == 8 || detailMode == 9))
-            translucent = p[Detail].textureTranslucent;
-        return EvaluateBlend(translucent, p[Additive].v[0] != 0);
     }
 
     static void FillConstants(const MaterialParams& p, const ShaderConfig& config, bool hasEnvmap, bool hasDetail,
                               bool hasSelfIllumMask, bool vertexAlpha, bool alphaTest, PreparedPass& pass)
     {
         GenericMaterial& m = InitConstants<GenericMaterial>(pass);
-        const float hdrScale = config.hdrEnabled ? p[HdrColorScale].v[0] : 1.0f;
-        m.common.tint = { ModulationToLinear(p[Color].v[0]) * hdrScale, ModulationToLinear(p[Color].v[1]) * hdrScale,
-                          ModulationToLinear(p[Color].v[2]) * hdrScale, p[Alpha].v[0] };
-        const float reference = p[AlphaTestReference].v[0];
-        pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : 0.7f) : 0.0f;
-        m.common.alphaParams.x = pass.alphaTestReference;
+        FillMaterialCommon(p, config, alphaTest, m.common, pass);
 
         const float tintReplace = p[TintReplacesBaseColor].v[0];
         if (hasEnvmap)
@@ -328,6 +302,39 @@ const GenericShader kUnlitGeneric("UnlitGeneric", false);
 const GenericShader kVertexLitGeneric("VertexLitGeneric", true);
 }   // namespace
 
+std::span<const ParamDesc> GenericParamTable() { return kParams; }
+
+BlendMode EvaluateGenericBlend(const MaterialParams& p, bool hasBase, bool blendTint, bool alphaTest, int detailMode)
+{
+    const ParamValue& alphaTexture = hasBase ? p[BaseTexture] : p[EnvmapMask];
+    bool translucent = p[Alpha].v[0] != 1.0f || p[VertexAlphaFlag].v[0] != 0;
+    if (!blendTint && alphaTexture.texture != 0 && alphaTexture.textureTranslucent && !alphaTest)
+        translucent = true;
+    if (!translucent && p[Detail].texture != 0 && (detailMode == 3 || detailMode == 8 || detailMode == 9))
+        translucent = p[Detail].textureTranslucent;
+    return EvaluateBlend(translucent, p[Additive].v[0] != 0);
+}
+
+void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, bool alphaTest, MaterialCommon& common, PreparedPass& pass)
+{
+    const float hdrScale = config.hdrEnabled ? p[HdrColorScale].v[0] : 1.0f;
+    common.tint = { ModulationToLinear(p[Color].v[0]) * hdrScale, ModulationToLinear(p[Color].v[1]) * hdrScale,
+                    ModulationToLinear(p[Color].v[2]) * hdrScale, p[Alpha].v[0] };
+    const float reference = p[AlphaTestReference].v[0];
+    pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : 0.7f) : 0.0f;
+    common.alphaParams.x = pass.alphaTestReference;
+}
+
+void FillGenericPassState(const MaterialParams& p, BlendMode blend, bool fullyOpaque, PreparedPass& pass)
+{
+    PassState& state = pass.state;
+    state.blend = blend;
+    state.cullBackFaces = p[NoCull].v[0] == 0;
+    state.depthTest = p[IgnoreZ].v[0] == 0;
+    state.depthWrite = p[IgnoreZ].v[0] == 0 && p[Translucent].v[0] == 0 && p[Additive].v[0] == 0;
+    state.alphaWrite = fullyOpaque;
+    state.fog = p[Additive].v[0] != 0 ? FogMode::Black : FogMode::FogColor;
+}
 const ProgramInfo GenericProgram{ Program::Generic, "hlsl/g64_generic.hlsl", kAxes, IsValidCombo };
 const IShader& UnlitGenericInstance() { return kUnlitGeneric; }
 const IShader& VertexLitGenericInstance() { return kVertexLitGeneric; }

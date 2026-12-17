@@ -68,9 +68,10 @@ struct LightingConstants
 {
     float4 ambientCube[6];          // +x -x +y -y +z -z
     LightInfo lights[G64_MAX_LIGHTS];
-    uint4 lightState;               // x number of dynamic lights
+    uint4 lightState;               // x number of dynamic lights, y 1 when the pixel shaders add the ambient cube
+    float4 lightingOrigin;          // xyz where the model was lit from: directional lights sit far from it for the pixel shaders
 };
-G64_STATIC_ASSERT_SIZE(LightingConstants, 96 + 4 * 80 + 16);
+G64_STATIC_ASSERT_SIZE(LightingConstants, 96 + 4 * 80 + 32);
 
 struct BoneConstants
 {
@@ -145,6 +146,26 @@ struct GenericMaterial
     float4 vertexAlpha;               // x 1 when the vertex alpha multiplies the result
 };
 G64_STATIC_ASSERT_SIZE(GenericMaterial, 16 * 12);
+
+// ---- VertexLitGeneric with a normal map or a light warp (the stock vertexlit_and_unlit_generic_bump) ----
+#define G64_BUMP_TEXTURE_BASE 0
+#define G64_BUMP_TEXTURE_ENVMAP 1          // cube
+#define G64_BUMP_TEXTURE_DETAIL 2
+#define G64_BUMP_TEXTURE_BUMPMAP 3
+#define G64_BUMP_TEXTURE_LIGHTWARP 9
+
+struct GenericBumpMaterial
+{
+    MaterialCommon common;
+    float4 envmapTintTintReplace;     // rgb envmap tint, w the tint replace factor of $blendtintbybasealpha
+    float4 envmapContrast;            // x contrast
+    float4 envmapSaturation;          // rgb
+    float4 selfIllumTintDetailBlend;  // rgb self-illumination tint, w detail blend factor
+    float4 selfIllumFresnel;          // x scale, y bias, z exponent, w brightness
+    float4 baseTransform[2];
+    float4 detailTransform[2];
+};
+G64_STATIC_ASSERT_SIZE(GenericBumpMaterial, 16 * 11);
 
 #ifdef __cplusplus
 }   // namespace g64

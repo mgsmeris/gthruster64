@@ -1,0 +1,42 @@
+// The material parameters and the pieces that the plain, the normal-mapped and the phong
+// programs of VertexLitGeneric / UnlitGeneric share.
+#pragma once
+#include "shader_support.h"
+
+namespace g64
+{
+namespace generic
+{
+enum GenericParam : size_t
+{
+    Color, Alpha, BaseTexture, Frame, BaseTextureTransform, Detail, DetailFrame, DetailScale, DetailBlendMode,
+    DetailBlendFactor, DetailTint, DetailTextureTransform, Envmap, EnvmapFrame, EnvmapMask, EnvmapMaskFrame, EnvmapTint,
+    EnvmapContrast, EnvmapSaturation, SelfIllumTint, SelfIllumMask, BlendTintByBaseAlpha, TintReplacesBaseColor,
+    AlphaTestReference, HdrColorScale, SeparateDetailUvs, GammaColorRead,
+    // material flags
+    Translucent, AlphaTest, Additive, NoCull, IgnoreZ, VertexColorFlag, VertexAlphaFlag, SelfIllum, BaseAlphaEnvmapMask, HalfLambert,
+    // parameters of features that are not ported: a material that sets one is not prepared
+    BumpMap, Phong, DiffuseWarp, SeamlessBase, SeamlessDetail, DistanceAlpha, DepthBlend, SelfIllumEnvmapMaskAlpha,
+    SelfIllumFresnel, RimLight, NormalMapAlphaEnvmapMask, EnvmapSphere, EmissiveBlendEnabled, CloakPassEnabled, SheenPassEnabled,
+    BumpFrame, Albedo, SelfIllumFresnelMinMaxExp,
+    GenericParamCount
+};
+}   // namespace generic
+
+std::span<const ParamDesc> GenericParamTable();
+
+// CBaseVSShader::EvaluateBlendRequirements with the detail texture of modes 3, 8 and 9.
+BlendMode EvaluateGenericBlend(const MaterialParams& p, bool hasBase, bool blendTint, bool alphaTest, int detailMode);
+
+// The alpha test reference and the colour modulation every program of the shader writes first.
+void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, bool alphaTest, MaterialCommon& common, PreparedPass& pass);
+
+// Pass state shared by the lit programs: cull, depth, additive fog, blend.
+void FillGenericPassState(const MaterialParams& p, BlendMode blend, bool fullyOpaque, PreparedPass& pass);
+
+// The bump program (vertexlit_and_unlit_generic_bump): a normal map or a light warp on a vertex-lit material.
+extern const ProgramInfo GenericBumpProgram;
+bool WantsGenericBump(const MaterialParams& p, const ShaderConfig& config);
+bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out);
+DrawPlan PlanGenericBumpDraw(const PreparedPass& pass, const DrawVariant& draw);
+}   // namespace g64

@@ -1,11 +1,11 @@
 // The program tables and the shader classes in one place.
-#include "shader_support.h"
+#include "shader_generic.h"
 
 namespace g64
 {
 std::span<const ProgramInfo> Programs()
 {
-    static const ProgramInfo programs[] = { SpriteProgram, LightmappedProgram, GenericProgram };
+    static const ProgramInfo programs[] = { SpriteProgram, LightmappedProgram, GenericProgram, GenericBumpProgram };
     return programs;
 }
 

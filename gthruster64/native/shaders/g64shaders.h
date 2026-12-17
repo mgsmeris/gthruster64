@@ -116,7 +116,7 @@ enum class BlendMode : uint8_t
 
 enum class FogMode : uint8_t { FogColor, Black };
 
-enum class StandardTexture : uint8_t { None, White, Black, Lightmap };
+enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal };
 
 struct TextureBinding
 {
@@ -138,7 +138,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant
