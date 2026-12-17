@@ -60,13 +60,14 @@ const ProgramInfo& GetProgram(Program program);
 void ForEachCombo(const ProgramInfo& program, const std::function<void(uint64_t)>& visit);
 
 // The program tables and shader classes, defined by the shader_*.cpp files.
-extern const ProgramInfo SpriteProgram, LightmappedProgram, GenericProgram, WorldFlashlightProgram, SkyProgram, SpriteCardProgram, WorldTwoTextureProgram, WaterProgram, WaterCheapProgram, RefractProgram;
+extern const ProgramInfo SpriteProgram, LightmappedProgram, GenericProgram, WorldFlashlightProgram, SkyProgram, SpriteCardProgram, WorldTwoTextureProgram, WaterProgram, WaterCheapProgram, RefractProgram, EyesProgram;
 const IShader& SpriteShaderInstance();
 const IShader& SpriteCardShaderInstance();
 const IShader& WorldTwoTextureShaderInstance();
 const IShader& SkyShaderInstance();
 const IShader& WaterShaderInstance();
 const IShader& RefractShaderInstance();
+const IShader& EyesShaderInstance();
 const IShader& LightmappedGenericInstance();
 const IShader& WorldVertexTransitionInstance();
 const IShader& UnlitGenericInstance();

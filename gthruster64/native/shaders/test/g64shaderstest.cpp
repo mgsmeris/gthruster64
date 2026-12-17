@@ -18,6 +18,8 @@
 // and that the ABI structs have the sizes the HLSL expects.
 #define NOMINMAX
 #define _CRT_SECURE_NO_WARNINGS
+#include <fstream>
+#include <iterator>
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -769,6 +771,7 @@ ComPtr<ID3D12RootSignature> CreateReferenceRoot(ID3D12Device* device)
 struct ReferencePass
 {
     std::string vsFile, psFile;
+    std::string vsSource;               // the vertex shader as text, used instead of vsFile when set
     std::string psSource;               // a pixel shader written for the test, used instead of psFile when set
     std::vector<std::string> vsDefines, psDefines;
     D9Constants vs{}, ps{};
@@ -1056,7 +1059,8 @@ Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
             std::vector<std::string> vsDefines = pass.vsDefines, psDefines = pass.psDefines;
             vsDefines.push_back("SHADER_MODEL_VS_2_0=1");
             psDefines.push_back("SHADER_MODEL_PS_2_B=1");
-            const Compiled vs = TranslateSm3(CompileFxc(g_sdkDir + "\\" + pass.vsFile, vsDefines, "vs_2_0"), {}, "vs_5_0");
+            const Compiled vs = TranslateSm3(pass.vsSource.empty() ? CompileFxc(g_sdkDir + "\\" + pass.vsFile, vsDefines, "vs_2_0")
+                                                                   : CompileFxcSource(pass.vsSource, vsDefines, "vs_2_0"), {}, "vs_5_0");
             sm3::Options psOptions;
             psOptions.alphaFunc = pass.alphaFunc;
             const Compiled ps = TranslateSm3(pass.psSource.empty() ? CompileFxc(g_sdkDir + "\\" + pass.psFile, psDefines, "ps_2_b")
@@ -2235,6 +2239,77 @@ std::vector<ReferencePass> RefractReference(const RefractSpec& s)
     return { r };
 }
 
+// Eyes: eyes.cpp and eyes_dx8_dx9_helper.cpp. The glint damping is the stock CPU value for the test's ambient cube.
+struct EyesSpec
+{
+    std::string name;
+    bool halfLambert = false;
+    float eyeOrigin[3] = { 0.1f, 0.0f, 0.2f }, eyeUp[3] = { 0.0f, 0.3f, 0.95f };
+    float irisU[4] = { 0.7f, 0.1f, 0.0f, 0.5f }, irisV[4] = { 0.0f, 0.6f, 0.2f, 0.5f };
+    float glintU[4] = { 0.5f, 0.0f, 0.2f, 0.3f }, glintV[4] = { 0.1f, 0.4f, 0.0f, 0.4f };
+    Environment env;
+};
+
+g64::MaterialParams EyesParams(const g64::IShader& shader, const EyesSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", PoolBaseOpaque, images);
+    SetTexture(p, "iris", PoolBase, images);
+    SetTexture(p, "glint", PoolBase2, images);
+    SetParam(p, "halflambert", { s.halfLambert ? 1.0f : 0.0f });
+    SetParam(p, "eyeorigin", { s.eyeOrigin[0], s.eyeOrigin[1], s.eyeOrigin[2] });
+    SetParam(p, "eyeup", { s.eyeUp[0], s.eyeUp[1], s.eyeUp[2] });
+    SetParam(p, "irisu", { s.irisU[0], s.irisU[1], s.irisU[2], s.irisU[3] });
+    SetParam(p, "irisv", { s.irisV[0], s.irisV[1], s.irisV[2], s.irisV[3] });
+    SetParam(p, "glintu", { s.glintU[0], s.glintU[1], s.glintU[2], s.glintU[3] });
+    SetParam(p, "glintv", { s.glintV[0], s.glintV[1], s.glintV[2], s.glintV[3] });
+    return p;
+}
+
+std::vector<ReferencePass> EyesReference(const EyesSpec& s)
+{
+    ReferencePass r;
+    // The SDK does not ship vortwarp_vs20_helper.h, which only adds the intro warp (INTRO 0 here): the shared vertex code stands in for it.
+    r.vsFile = "Eyes_vs20.fxc";
+    std::ifstream file(g_sdkDir + "\\Eyes_vs20.fxc", std::ios::binary);
+    r.vsSource.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    const std::string helperInclude = "#include \"vortwarp_vs20_helper.h\"";
+    r.vsSource.replace(r.vsSource.find(helperInclude), helperInclude.size(), "#include \"common_vs_fxc.h\"");
+    r.psFile = "eyes_ps2x.fxc";
+    r.vsDefines = { "INTRO=0", Flag("HALFLAMBERT", s.halfLambert), "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0", Flag("SKINNING", s.env.skinned),
+                    "DOWATERFOG=0", Flag("DYNAMIC_LIGHT", s.env.dynamicLights > 0), Flag("STATIC_LIGHT", s.env.staticLight), DefineValue("NUM_LIGHTS", s.env.dynamicLights) };
+    r.psDefines = { DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0), Flag("WRITE_DEPTH_TO_DESTALPHA", s.env.depthToAlpha) };
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 48, s.eyeOrigin[0], s.eyeOrigin[1], s.eyeOrigin[2], 0);
+    SetRegister(r.vs, 49, s.eyeUp[0], s.eyeUp[1], s.eyeUp[2], 0);
+    SetRegister(r.vs, 50, s.irisU[0], s.irisU[1], s.irisU[2], s.irisU[3]);
+    SetRegister(r.vs, 51, s.irisV[0], s.irisV[1], s.irisV[2], s.irisV[3]);
+    SetRegister(r.vs, 52, s.glintU[0], s.glintU[1], s.glintU[2], s.glintU[3]);
+    SetRegister(r.vs, 53, s.glintV[0], s.glintV[1], s.glintV[2], s.glintV[3]);
+
+    // GetAmbientLightCubeLuminance and the smoothing of the helper
+    float luminance = 0;
+    for (const auto& face : AmbientCube)
+        luminance += face[0] * 0.3f + face[1] * 0.59f + face[2] * 0.11f;
+    float damping = std::clamp(luminance / 6.0f, 0.0f, 1.0f);
+    if (damping > 0.01f)
+        damping = 1.0f;
+    else
+    {
+        const float t = std::clamp(damping / 0.01f, 0.0f, 1.0f);
+        damping *= t * t * (3.0f - 2.0f * t);
+    }
+    SetRegister(r.ps, 0, 0, damping, 0, 0);
+    SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, s.env, 12, false);
+    r.textures.push_back({ 0, PoolBaseOpaque, true, false });
+    r.textures.push_back({ 1, PoolBase, true, false });
+    r.textures.push_back({ 2, PoolBase2, false, false });
+    r.alphaWrite = true;
+    return { r };
+}
+
 // ---------------------------------------------------------------------------- comparison
 
 struct Comparison
@@ -2345,6 +2420,7 @@ bool CheckAbi()
     expect("WaterMaterial", sizeof(g64::WaterMaterial), 16 * 7);
     expect("WaterCheapMaterial", sizeof(g64::WaterCheapMaterial), 16 * 4);
     expect("RefractMaterial", sizeof(g64::RefractMaterial), 16 * 7);
+    expect("EyesMaterial", sizeof(g64::EyesMaterial), 16 * 7);
     return ok;
 }
 
@@ -2534,6 +2610,19 @@ int main(int argc, char** argv)
             const g64::IShader& refract = *library->Find("Refract");
             for (const RefractSpec& spec : refractions)
                 run(spec.name, "Refract", RefractParams(refract, spec, scene.images), RefractReference(spec), spec.expectBlend, spec.env);
+        }
+
+
+        {
+            std::vector<EyesSpec> eyes;
+            EyesSpec e;
+            e.name = "eyes_static_light"; e.env.staticLight = true; eyes.push_back(e);
+            e = {}; e.name = "eyes_dynamic_lights_halflambert"; e.halfLambert = true; e.env.dynamicLights = 3; eyes.push_back(e);
+            e = {}; e.name = "eyes_skinned_lit_range_fog"; e.env.skinned = true; e.env.dynamicLights = 2; e.env.staticLight = true; e.env.fog = Environment::Fog::Range; eyes.push_back(e);
+            e = {}; e.name = "eyes_height_fog_depth_alpha"; e.env.fog = Environment::Fog::Height; e.env.depthToAlpha = true; e.env.dynamicLights = 1; eyes.push_back(e);
+            const g64::IShader& eyeShader = *library->Find("Eyes");
+            for (const EyesSpec& spec : eyes)
+                run(spec.name, "Eyes", EyesParams(eyeShader, spec, scene.images), EyesReference(spec), g64::BlendMode::None, spec.env);
         }
 
         {
