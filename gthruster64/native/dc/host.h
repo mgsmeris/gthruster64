@@ -5,6 +5,7 @@
 // and no game file is written.
 #pragma once
 #include "deep.h"
+#include "gmod/g64_ext.h"
 #include "gmod/imdlcache_gmod.h"
 #include "gmod/studio_gmod.h"
 #include "../conform/fsslots.h"
@@ -203,6 +204,43 @@ inline void fakeUnloadModel(void*, StudioHwDataImage* hw) {
     hw->lods = nullptr;
 }
 
+// G64StudioRender001 as a studio renderer of ours would serve it: a build finishes after `pendingFinishes` calls of
+// FinishModel, or never when `neverFinish` is set; `failAll` makes every build fail.
+struct FakeStudioExt final : g64dc::ext::IG64StudioRender {
+    struct Build {
+        const void* studioHdr;
+        const void* vtx;
+        int calls = 0;
+    };
+    int pendingFinishes = 2;
+    bool neverFinish = false;
+    bool failAll = false;
+    int prepared = 0, finished = 0, failed = 0, cancelled = 0;
+
+    g64dc::ext::ModelBuild* PrepareModel(const g64dc::ext::PrepareDesc& desc, G64Counter*) override {
+        ++prepared;
+        return reinterpret_cast<g64dc::ext::ModelBuild*>(new Build{desc.studioHdr, desc.vtxData});
+    }
+    g64dc::ext::FinishResult FinishModel(g64dc::ext::ModelBuild* handle, StudioHwDataImage* out, uint64_t) override {
+        Build* build = reinterpret_cast<Build*>(handle);
+        if (neverFinish || ++build->calls <= pendingFinishes) return g64dc::ext::FinishResult::Pending;
+        const bool ok = !failAll && fakeLoadModel(nullptr, build->studioHdr, build->vtx, out);
+        ++(ok ? finished : failed);
+        delete build;
+        return ok ? g64dc::ext::FinishResult::Ready : g64dc::ext::FinishResult::Failed;
+    }
+    void CancelModel(g64dc::ext::ModelBuild* handle) override {
+        ++cancelled;
+        delete reinterpret_cast<Build*>(handle);
+    }
+};
+
+// G64MaterialSystem001: the names the datacache asked to have warmed.
+struct FakeMaterialExt final : g64dc::ext::IG64MaterialSystem {
+    std::vector<std::string> names;
+    void PrefetchMaterial(const char* name, G64Priority) override { names.push_back(name); }
+};
+
 // IMaterialSystem slots 44-47: Add/RemoveReleaseFunc, Add/RemoveRestoreFunc.
 inline void fakeMaterialCallback(void*, void*) { ++g_materialCallbacks; }
 
@@ -289,6 +327,10 @@ public:
     void setFileSystem(void* fileSystem) { fileSystem_ = fileSystem; }
     void setCvar(void* cvar) { cvar_ = cvar; }
     void setWithoutStudioRender(bool without) { withoutStudioRender_ = without; }
+    void setExtensions(g64dc::ext::IG64StudioRender* studio, g64dc::ext::IG64MaterialSystem* material) {
+        studioExt_ = studio;
+        materialExt_ = material;
+    }
 
     void* find(const char* name) {
         if (!std::strcmp(name, "VEngineCvar004")) return cvar_;
@@ -298,6 +340,8 @@ public:
         if (!std::strcmp(name, "VStudioRender025")) return withoutStudioRender_ ? nullptr : studioRender_.object();
         if (!std::strcmp(name, "VMaterialSystem080")) return materialSystem_.object();
         if (!std::strcmp(name, "QueuedLoaderVersion004")) return queuedLoader_.object();
+        if (!std::strcmp(name, g64dc::ext::kStudioRenderName)) return studioExt_;
+        if (!std::strcmp(name, g64dc::ext::kMaterialSystemName)) return materialExt_;
         return nullptr;
     }
 
@@ -310,6 +354,8 @@ private:
     void* fileSystem_ = nullptr;
     void* cvar_ = nullptr;
     bool withoutStudioRender_ = false;
+    g64dc::ext::IG64StudioRender* studioExt_ = nullptr;
+    g64dc::ext::IG64MaterialSystem* materialExt_ = nullptr;
 };
 
 inline FakeWorld*& activeWorld() {

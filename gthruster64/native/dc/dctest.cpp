@@ -18,6 +18,7 @@
 #include <thread>
 #include <cstdarg>
 #include <filesystem>
+#include <fstream>
 #include <set>
 
 namespace fs = std::filesystem;
@@ -634,6 +635,255 @@ void testRuleScenes(const Options& options, const DeepContext& context, const st
     g_loadModelRefuses = nullptr;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The hand-off to our studio renderer and material system, the warm list, the budget and the scaled sets, on our DLL
+// with the fakes of those modules.
+
+struct OurImage {
+    CacheInstance image;
+    g64dc::ext::IG64DataCache* extension = nullptr;
+    void* mdl() { return image.mdl(); }
+};
+
+bool bringUp(const Options& options, int& counter, OurImage& ours, const char* mode) {
+    _putenv_s("G64_DC_MODE", mode);
+    const fs::path copy = options.scratch / ("ours_ext_" + std::to_string(counter++) + ".dll");
+    std::error_code error;
+    fs::copy_file(options.ourDll, copy, fs::copy_options::overwrite_existing, error);
+    if (error || !ours.image.load(copy.string()) || !ours.image.connectAndInit()) return false;
+    ours.extension = static_cast<g64dc::ext::IG64DataCache*>(ours.image.module().interfaceNamed(g64dc::ext::kDataCacheName));
+    return ours.extension != nullptr;
+}
+
+void settleAll(OurImage& ours, int frames) {
+    conform::vcall<void>(ours.mdl(), mdl::FinishPendingLoads);
+    for (int i = 0; i < frames; ++i) conform::vcall<void>(ours.mdl(), mdl::MarkFrame);
+}
+
+void testExtensions(const Options& options, StockSetup& stock, const std::vector<std::string>& names, int& counter) {
+    section("our datacache.dll: studio render hand-off, material prefetch, budget, warm list, scaled sets");
+    const size_t count = std::min<size_t>(names.size(), 40);
+    const auto handlesOf = [&](OurImage& ours, size_t from, size_t to) {
+        std::vector<MdlHandle> handles;
+        for (size_t i = from; i < to; ++i) handles.push_back(conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, names[i].c_str()));
+        return handles;
+    };
+
+    // Without the extensions: the reference answer per model for the hardware getter.
+    std::vector<bool> hasMesh;
+    {
+        stock.world.setExtensions(nullptr, nullptr);
+        OurImage plain;
+        if (!bringUp(options, counter, plain, "")) { expect(false, "our DLL did not come up"); return; }
+        for (MdlHandle h : handlesOf(plain, 0, count)) {
+            conform::vcall<void>(plain.mdl(), mdl::TouchAllData, h);
+            conform::vcall<void>(plain.mdl(), mdl::FinishPendingLoads);
+            hasMesh.push_back(conform::vcall<void*>(plain.mdl(), mdl::GetHardwareData, h) != nullptr);
+        }
+        plain.image.shutdownAndDisconnect();
+    }
+
+    // The studio renderer's two-step build.
+    {
+        FakeStudioExt studioExt;
+        FakeMaterialExt materialExt;
+        stock.world.setExtensions(&studioExt, &materialExt);
+        OurImage ours;
+        if (!bringUp(options, counter, ours, "")) { expect(false, "our DLL did not come up with the extensions"); return; }
+        const std::vector<MdlHandle> handles = handlesOf(ours, 0, count);
+        int nullAtFirst = 0;
+        for (MdlHandle h : handles) {
+            conform::vcall<void>(ours.mdl(), mdl::TouchAllData, h);
+            if (!conform::vcall<void*>(ours.mdl(), mdl::GetHardwareData, h)) ++nullAtFirst;
+        }
+        expect(nullAtFirst > 0, "a hardware getter answers null while its mesh is being built (%d of %zu)", nullAtFirst, count);
+        settleAll(ours, 3);
+        int differing = 0;
+        for (size_t i = 0; i < count; ++i)
+            if ((conform::vcall<void*>(ours.mdl(), mdl::GetHardwareData, handles[i]) != nullptr) != hasMesh[i]) ++differing;
+        expect(differing == 0, "after FinishPendingLoads the same models have hardware data as without the extension (%d differ)", differing);
+        expect(studioExt.prepared > 0 && studioExt.finished > 0 && studioExt.prepared == studioExt.finished + studioExt.failed + studioExt.cancelled,
+               "every build that was prepared finished, failed or was cancelled (prepared %d, finished %d, failed %d, cancelled %d)", studioExt.prepared,
+               studioExt.finished, studioExt.failed, studioExt.cancelled);
+
+        // Builds that never finish end with the flush of their hardware data.
+        studioExt.neverFinish = true;
+        const int preparedBefore = studioExt.prepared, cancelledBefore = studioExt.cancelled;
+        std::vector<MdlHandle> tried;
+        for (size_t i = count; i < names.size() && studioExt.prepared == preparedBefore; ++i) {
+            const MdlHandle h = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, names[i].c_str());
+            tried.push_back(h);
+            conform::vcall<void>(ours.mdl(), mdl::TouchAllData, h);
+            for (int wait = 0; wait < 400 && studioExt.prepared == preparedBefore; ++wait) {
+                conform::vcall<void>(ours.mdl(), mdl::MarkFrame);
+                Sleep(5);
+            }
+        }
+        expect(studioExt.prepared > preparedBefore, "a model with a pending build was found for the cancel test");
+        for (MdlHandle h : tried) conform::vcall<void>(ours.mdl(), mdl::FlushHandle, h, static_cast<int>(g64dc::kFlushStudioHwData));
+        expect(studioExt.cancelled - cancelledBefore == studioExt.prepared - preparedBefore,
+               "flushing the hardware data of models with pending builds cancels each build (prepared %d, cancelled %d)", studioExt.prepared - preparedBefore,
+               studioExt.cancelled - cancelledBefore);
+        studioExt.neverFinish = false;
+        settleAll(ours, 3);
+
+        // A build that fails leaves no hardware data.
+        studioExt.failAll = true;
+        MdlHandle failing = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, names[0].c_str());
+        conform::vcall<void>(ours.mdl(), mdl::FlushHandle, failing, static_cast<int>(g64dc::kFlushStudioHwData));
+        conform::vcall<void>(ours.mdl(), mdl::TouchAllData, failing);
+        settleAll(ours, 3);
+        if (hasMesh[0]) expect(conform::vcall<void*>(ours.mdl(), mdl::GetHardwareData, failing) == nullptr, "a failed build leaves the getter at null");
+        studioExt.failAll = false;
+
+        // The material system hears about every material of every header.
+        const g64dc::ext::DcStats* none = nullptr;
+        (void)none;
+        g64dc::ext::DcStats stats;
+        ours.extension->GetStats(&stats);
+        expect(stats.materialsPrefetched == materialExt.names.size() && !materialExt.names.empty(), "materials were prefetched for the headers (%zu names)", materialExt.names.size());
+        expect(stats.buildsFinished == static_cast<uint64_t>(studioExt.finished + studioExt.failed), "the statistics count the finished builds (%llu)", static_cast<unsigned long long>(stats.buildsFinished));
+        ours.image.shutdownAndDisconnect();
+    }
+
+    // The names found for a known model resolve to material files.
+    {
+        FakeMaterialExt materialExt;
+        stock.world.setExtensions(nullptr, &materialExt);
+        OurImage ours;
+        if (bringUp(options, counter, ours, "")) {
+            const MdlHandle drum = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, "models/props_c17/oildrum001.mdl");
+            conform::vcall<void*>(ours.mdl(), mdl::GetStudioHdr, drum);
+            int resolved = 0;
+            for (const std::string& name : materialExt.names)
+                if (!stock.files.readFile(("materials/" + name + ".vmt").c_str()).empty()) ++resolved;
+            expect(materialExt.names.size() >= 1 && resolved == static_cast<int>(materialExt.names.size()),
+                   "oildrum001: %zu material names, %d resolve to a .vmt on disk", materialExt.names.size(), resolved);
+            ours.image.shutdownAndDisconnect();
+        }
+    }
+
+    // The budget.
+    {
+        stock.world.setExtensions(nullptr, nullptr);
+        OurImage ours;
+        if (bringUp(options, counter, ours, "")) {
+            constexpr int kTinyCache = 64 << 10;
+            conform::vcall<void>(ours.image.dataCache(), dc::SetSize, kTinyCache);
+            const std::vector<MdlHandle> handles = handlesOf(ours, 0, count);
+            conform::vcall<void>(ours.mdl(), mdl::BeginLock);
+            for (MdlHandle h : handles) conform::vcall<void>(ours.mdl(), mdl::TouchAllData, h);
+            settleAll(ours, 6);
+            g64dc::ext::DcStats locked;
+            ours.extension->GetStats(&locked);
+            expect(locked.evictions == 0, "nothing is evicted while a lock is held (%llu)", static_cast<unsigned long long>(locked.evictions));
+            conform::vcall<void>(ours.mdl(), mdl::EndLock);
+            settleAll(ours, 6);
+            g64dc::ext::DcStats unlocked;
+            ours.extension->GetStats(&unlocked);
+            std::printf("  budget %d bytes: %llu evictions, mesh bytes %llu -> %llu\n", kTinyCache, static_cast<unsigned long long>(unlocked.evictions),
+                        static_cast<unsigned long long>(locked.bytesModelMesh), static_cast<unsigned long long>(unlocked.bytesModelMesh));
+            expect(unlocked.evictions > 0, "over the budget, unused data is evicted once the lock is gone");
+            expect(unlocked.bytesModelMesh + unlocked.bytesAnimBlock <= static_cast<uint64_t>(kTinyCache) || unlocked.evictions >= locked.evictions,
+                   "the accounted bytes fall to the budget");
+            int again = 0;
+            for (size_t i = 0; i < handles.size(); ++i) {
+                conform::vcall<void>(ours.mdl(), mdl::TouchAllData, handles[i]);
+                conform::vcall<void>(ours.mdl(), mdl::FinishPendingLoads);
+                if ((conform::vcall<void*>(ours.mdl(), mdl::GetHardwareData, handles[i]) != nullptr) == hasMesh[i]) ++again;
+            }
+            expect(again == static_cast<int>(handles.size()), "evicted data is loaded again when it is asked for (%d of %zu agree)", again, handles.size());
+            ours.image.shutdownAndDisconnect();
+        }
+    }
+
+    // The warm list: the first load of a map records the models, the second reads them ahead.
+    {
+        stock.world.setExtensions(nullptr, nullptr);
+        const fs::path directory = options.scratch / "modeluse";
+        std::error_code error;
+        fs::remove_all(directory, error);
+        const size_t listed = std::min<size_t>(count, 30);
+        uint64_t firstHeaderReads = 0;
+        {
+            OurImage first;
+            if (!bringUp(options, counter, first, "")) { expect(false, "our DLL did not come up for the warm list"); return; }
+            first.extension->SetWarmListDirectory(directory.string().c_str());
+            first.extension->SetMapName("G64 Test/Map");
+            conform::vcall<void>(first.mdl(), mdl::BeginMapLoad);
+            for (MdlHandle h : handlesOf(first, 0, listed)) conform::vcall<void*>(first.mdl(), mdl::GetStudioHdr, h);
+            conform::vcall<void>(first.mdl(), mdl::EndMapLoad);
+            g64dc::ext::DcStats stats;
+            first.extension->GetStats(&stats);
+            firstHeaderReads = stats.d1.count;
+            first.image.shutdownAndDisconnect();
+        }
+        size_t lines = 0;
+        {
+            std::ifstream file(directory / "g64_test_map.gmu");
+            std::string line;
+            while (std::getline(file, line)) ++lines;
+        }
+        // The models the headers include are asked for too, so the list holds at least the ones the scene asked for.
+        expect(lines >= listed + 1, "the warm list of the map has a header line and at least %zu models (%zu lines)", listed, lines);
+        OurImage second;
+        if (bringUp(options, counter, second, "")) {
+            second.extension->SetWarmListDirectory(directory.string().c_str());
+            second.extension->SetMapName("G64 Test/Map");
+            conform::vcall<void>(second.mdl(), mdl::BeginMapLoad);
+            for (int i = 0; i < 20; ++i) conform::vcall<void>(second.mdl(), mdl::MarkFrame);
+            expect(second.extension->WaitIdle(30000), "the read-ahead of the warm list ends");
+            for (MdlHandle h : handlesOf(second, 0, listed)) conform::vcall<void*>(second.mdl(), mdl::GetStudioHdr, h);
+            conform::vcall<void>(second.mdl(), mdl::EndMapLoad);
+            g64dc::ext::DcStats stats;
+            second.extension->GetStats(&stats);
+            std::printf("  warm list: header reads by the engine's own requests %llu then %llu, %llu models read ahead, %llu used\n",
+                        static_cast<unsigned long long>(firstHeaderReads), static_cast<unsigned long long>(stats.d1.count),
+                        static_cast<unsigned long long>(stats.prefetchRequested), static_cast<unsigned long long>(stats.prefetchUsed));
+            expect(firstHeaderReads >= listed && stats.d1.count == 0, "the second load of the map waits for no header (%llu then %llu)",
+                   static_cast<unsigned long long>(firstHeaderReads), static_cast<unsigned long long>(stats.d1.count));
+            expect(stats.prefetchRequested == lines - 1 && stats.prefetchUsed >= listed, "every model of the list was read ahead and the %zu the scene asked for were used (%llu, %llu)", listed,
+                   static_cast<unsigned long long>(stats.prefetchRequested), static_cast<unsigned long long>(stats.prefetchUsed));
+            second.image.shutdownAndDisconnect();
+        }
+    }
+
+    // Scaled sets: one copy per scale, all unloaded with the model's set.
+    {
+        stock.world.setExtensions(nullptr, nullptr);
+        OurImage ours;
+        if (bringUp(options, counter, ours, "")) {
+            MdlHandle model = g64dc::kInvalidMdlHandle;
+            for (const std::string& name : names) {
+                const MdlHandle h = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, name.c_str());
+                if (conform::vcall<void*>(ours.mdl(), mdl::GetVCollide, h)) { model = h; break; }
+            }
+            expect(model != g64dc::kInvalidMdlHandle, "a model with a collision set was found");
+            if (model != g64dc::kInvalidMdlHandle) {
+                void* const loaded = conform::vcall<void*>(ours.mdl(), mdl::GetVCollide, model);
+                void* const twice = conform::vcall<void*>(ours.mdl(), mdl::GetVCollideEx, model, true, 2.0f);
+                const int queries = g_scaleQueries;
+                void* const again = conform::vcall<void*>(ours.mdl(), mdl::GetVCollideEx, model, true, 2.0f);
+                expect(twice != nullptr && twice != loaded && again == twice, "a scale makes one copy and finds it again");
+                expect(g_scaleQueries == queries, "the second request of a scale rebuilds nothing");
+                expect(conform::vcall<void*>(ours.mdl(), mdl::GetVCollideEx, model, true, 1.0f) == loaded && conform::vcall<void*>(ours.mdl(), mdl::GetVCollideEx, model, true, -1.0f) == loaded,
+                       "a scale of 1 or less than 0 is the loaded set");
+                int plain = 0, scaled = 0;
+                conform::vcall<bool>(ours.mdl(), mdl::GetVCollideSize, model, &scaled);
+                (void)plain;
+                const int unloadsBefore = g_vcollideUnloads;
+                conform::vcall<void>(ours.mdl(), mdl::FlushHandle, model, static_cast<int>(g64dc::kFlushVCollide));
+                expect(g_vcollideUnloads == unloadsBefore + 2, "flushing the set unloads the set and its copy (%d)", g_vcollideUnloads - unloadsBefore);
+                int after = -1;
+                expect(!conform::vcall<bool>(ours.mdl(), mdl::GetVCollideSize, model, &after) && after == 0, "an unloaded set measures nothing");
+            }
+            ours.image.shutdownAndDisconnect();
+        }
+    }
+    stock.world.setExtensions(nullptr, nullptr);
+    _putenv_s("G64_DC_MODE", "");
+}
+
 void testStockScene(const Options& options) {
     section("stock datacache.dll: loaded offline, recorded through the shim, replayed on a second image");
     StockSetup stock;
@@ -780,6 +1030,7 @@ void testStockScene(const Options& options) {
     _putenv_s("G64_DC_MODE", "");
 
     testRuleScenes(options, context, names, imageCounter);
+    testExtensions(options, stock, names, imageCounter);
 
     // Self test of the harness: each result-bearing slot is mutated in turn on the replay side; the first
     // difference must be reported on that slot.

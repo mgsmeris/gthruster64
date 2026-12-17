@@ -6,7 +6,7 @@
 #pragma once
 #include "imdlcache_gmod.h"
 #include "studio_gmod.h"
-#include "../core/g64core.h"
+#include "../../core/g64core.h"
 
 #include <cstddef>
 #include <cstdint>
