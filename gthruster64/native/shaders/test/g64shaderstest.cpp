@@ -2310,6 +2310,88 @@ std::vector<ReferencePass> EyesReference(const EyesSpec& s)
     return { r };
 }
 
+// EyeRefract: eye_refract.cpp and eye_refract_helper.cpp. The SDK does not ship vortwarp_vs20_helper.h (see EyesReference).
+struct EyeRefractSpec
+{
+    std::string name;
+    bool halfLambert = false, raytrace = true, texKill = true;
+    float eyeOrigin[3] = { 0.1f, 0.0f, 0.2f };
+    float irisU[4] = { 0.0f, 0.9f, 0.1f, 0.4f }, irisV[4] = { 0.0f, 0.1f, 0.9f, 0.5f };
+    float dilation = 0.6f, glossiness = 0.8f, parallax = 0.25f, corneaBump = 1.2f, radius = 1.4f;
+    float occlusionColor[3] = { 0.4f, 0.5f, 0.6f };
+    Environment env;
+};
+
+g64::MaterialParams EyeRefractParams(const g64::IShader& shader, const EyeRefractSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "iris", PoolBase, images);
+    SetTexture(p, "corneatexture", PoolBump, images);
+    SetTexture(p, "ambientoccltexture", PoolDetail, images);
+    SetTexture(p, "envmap", PoolEnvmap, images);
+    SetParam(p, "halflambert", { s.halfLambert ? 1.0f : 0.0f });
+    SetParam(p, "raytracesphere", { s.raytrace ? 1.0f : 0.0f });
+    SetParam(p, "spheretexkillcombo", { s.texKill ? 1.0f : 0.0f });
+    SetParam(p, "eyeorigin", { s.eyeOrigin[0], s.eyeOrigin[1], s.eyeOrigin[2] });
+    SetParam(p, "irisu", { s.irisU[0], s.irisU[1], s.irisU[2], s.irisU[3] });
+    SetParam(p, "irisv", { s.irisV[0], s.irisV[1], s.irisV[2], s.irisV[3] });
+    SetParam(p, "dilation", { s.dilation });
+    SetParam(p, "glossiness", { s.glossiness });
+    SetParam(p, "parallaxstrength", { s.parallax });
+    SetParam(p, "corneabumpstrength", { s.corneaBump });
+    SetParam(p, "eyeballradius", { s.radius });
+    SetParam(p, "ambientocclcolor", { s.occlusionColor[0], s.occlusionColor[1], s.occlusionColor[2] });
+    return p;
+}
+
+std::vector<ReferencePass> EyeRefractReference(const EyeRefractSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "eye_refract_vs20.fxc";
+    std::ifstream file(g_sdkDir + "\\eye_refract_vs20.fxc", std::ios::binary);
+    r.vsSource.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    const std::string helperInclude = "#include \"vortwarp_vs20_helper.h\"";
+    r.vsSource.replace(r.vsSource.find(helperInclude), helperInclude.size(), "#include \"common_vs_fxc.h\"");
+    r.psFile = "eye_refract_ps2x.fxc";
+    r.vsDefines = { "INTRO=0", Flag("HALFLAMBERT", s.halfLambert), "FLASHLIGHT=0", "LIGHTWARPTEXTURE=0", "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0",
+                    Flag("SKINNING", s.env.skinned), "DOWATERFOG=0", Flag("DYNAMIC_LIGHT", s.env.dynamicLights > 0), Flag("STATIC_LIGHT", s.env.staticLight),
+                    DefineValue("NUM_LIGHTS", s.env.dynamicLights), "MORPHING=0" };
+    r.psDefines = { "FLASHLIGHT=0", "LIGHTWARPTEXTURE=0", Flag("SPHERETEXKILLCOMBO", s.raytrace && s.texKill), Flag("RAYTRACESPHERE", s.raytrace),
+                    "FLASHLIGHTDEPTHFILTERMODE=0", DefineValue("NUM_LIGHTS", s.env.dynamicLights), "FLASHLIGHTSHADOWS=0" };
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 48, s.eyeOrigin[0], s.eyeOrigin[1], s.eyeOrigin[2], 0);
+    SetRegister(r.vs, 50, s.irisU[0], s.irisU[1], s.irisU[2], s.irisU[3]);
+    SetRegister(r.vs, 51, s.irisV[0], s.irisV[1], s.irisV[2], s.irisV[3]);
+
+    float luminance = 0;
+    for (const auto& face : AmbientCube)
+        luminance += face[0] * 0.3f + face[1] * 0.59f + face[2] * 0.11f;
+    const float averageAmbient = std::clamp(luminance / 6.0f, 0.0f, 1.0f);
+    SetRegister(r.ps, 0, s.dilation, s.glossiness, averageAmbient, s.corneaBump);
+    SetRegister(r.ps, 1, s.eyeOrigin[0], s.eyeOrigin[1], s.eyeOrigin[2], 0);
+    SetRegister(r.ps, 2, s.irisU[0], s.irisU[1], s.irisU[2], s.irisU[3]);
+    SetRegister(r.ps, 3, s.irisV[0], s.irisV[1], s.irisV[2], s.irisV[3]);
+    SetRegister(r.ps, 4, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 5, s.occlusionColor[0], s.occlusionColor[1], s.occlusionColor[2], 0);
+    SetRegister(r.ps, 6, 1, s.radius, 1, s.parallax);
+    SetRegister(r.ps, 10, s.env.fog == Environment::Fog::Height ? 1.0f : 0.0f, 0, 0, 0);
+    SetReferencePixelLights(r.ps, s.env.dynamicLights);
+    // SetReferencePixelLights writes c13 to c18; this shader keeps its lights at c20 to c25.
+    for (int k = 0; k < 6; k++)
+    {
+        std::memcpy(r.ps.c[20 + k], r.ps.c[13 + k], sizeof(r.ps.c[0]));
+        std::memset(r.ps.c[13 + k], 0, sizeof(r.ps.c[0]));
+    }
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, s.env, 12, false);
+    r.textures.push_back({ 0, PoolBump, false, false });
+    r.textures.push_back({ 1, PoolBase, true, false });
+    r.textures.push_back({ 2, PoolEnvmap, true, true });
+    r.textures.push_back({ 3, PoolDetail, true, false });
+    r.alphaWrite = false;
+    return { r };
+}
+
 // ---------------------------------------------------------------------------- comparison
 
 struct Comparison
@@ -2421,6 +2503,7 @@ bool CheckAbi()
     expect("WaterCheapMaterial", sizeof(g64::WaterCheapMaterial), 16 * 4);
     expect("RefractMaterial", sizeof(g64::RefractMaterial), 16 * 7);
     expect("EyesMaterial", sizeof(g64::EyesMaterial), 16 * 7);
+    expect("EyeRefractMaterial", sizeof(g64::EyeRefractMaterial), 16 * 7);
     return ok;
 }
 
@@ -2623,6 +2706,21 @@ int main(int argc, char** argv)
             const g64::IShader& eyeShader = *library->Find("Eyes");
             for (const EyesSpec& spec : eyes)
                 run(spec.name, "Eyes", EyesParams(eyeShader, spec, scene.images), EyesReference(spec), g64::BlendMode::None, spec.env);
+        }
+
+
+        {
+            std::vector<EyeRefractSpec> eyeRefractions;
+            EyeRefractSpec e;
+            e.name = "eyerefract_raytrace_ambient"; eyeRefractions.push_back(e);
+            e = {}; e.name = "eyerefract_lights_halflambert"; e.halfLambert = true; e.env.dynamicLights = 3; eyeRefractions.push_back(e);
+            e = {}; e.name = "eyerefract_four_lights_static"; e.env.dynamicLights = 4; e.env.staticLight = true; eyeRefractions.push_back(e);
+            e = {}; e.name = "eyerefract_no_raytrace_skinned"; e.raytrace = false; e.texKill = false; e.env.skinned = true; e.env.dynamicLights = 2; eyeRefractions.push_back(e);
+            e = {}; e.name = "eyerefract_raytrace_no_texkill_range_fog"; e.texKill = false; e.env.fog = Environment::Fog::Range; e.env.dynamicLights = 1; eyeRefractions.push_back(e);
+            e = {}; e.name = "eyerefract_height_fog"; e.env.fog = Environment::Fog::Height; e.env.dynamicLights = 2; e.dilation = 0.2f; eyeRefractions.push_back(e);
+            const g64::IShader& eyeRefract = *library->Find("EyeRefract");
+            for (const EyeRefractSpec& spec : eyeRefractions)
+                run(spec.name, "EyeRefract", EyeRefractParams(eyeRefract, spec, scene.images), EyeRefractReference(spec), g64::BlendMode::None, spec.env);
         }
 
         {

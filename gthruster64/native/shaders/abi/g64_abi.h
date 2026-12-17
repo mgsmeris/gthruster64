@@ -210,6 +210,23 @@ struct EyesMaterial
 };
 G64_STATIC_ASSERT_SIZE(EyesMaterial, 16 * 7);
 
+// ---- EyeRefract ----
+#define G64_EYEREFRACT_TEXTURE_CORNEA 0
+#define G64_EYEREFRACT_TEXTURE_IRIS 1
+#define G64_EYEREFRACT_TEXTURE_ENVMAP 2   // cube
+#define G64_EYEREFRACT_TEXTURE_AMBIENTOCCLUSION 3
+
+struct EyeRefractMaterial
+{
+    float4 eyeOrigin;             // xyz
+    float4 irisU, irisV;          // the planar projections of the cornea and iris texture coordinates
+    float4 ambientOcclusionColor; // rgb $ambientocclcolor
+    float4 scalars;               // x $dilation, y $glossiness, w $corneabumpstrength
+    float4 eyeball;               // x $eyeballradius, y $parallaxstrength
+    float4 eyeScalars;            // x 1 for $halflambert
+};
+G64_STATIC_ASSERT_SIZE(EyeRefractMaterial, 16 * 7);
+
 // ---- Refract ----
 #define G64_REFRACT_TEXTURE_NORMALMAP2 1
 #define G64_REFRACT_TEXTURE_SOURCE 2     // the material's $basetexture, or the frame buffer copy
