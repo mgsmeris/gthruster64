@@ -15,7 +15,7 @@ enum BumpAxis : size_t
 {
     // pixel shader
     AxisCubemap, AxisLightWarp, AxisSelfIllum, AxisSelfIllumFresnel, AxisNormalMapAlphaEnvmapMask, AxisHalfLambert,
-    AxisDetail, AxisDetailBlendMode, AxisBlendTintByBaseAlpha, AxisAlphaTest,
+    AxisDetail, AxisBlendTintByBaseAlpha, AxisAlphaTest,
     // vertex shader
     AxisSkinning
 };
@@ -28,7 +28,6 @@ const ComboAxis kBumpAxes[] = {
     { "NORMALMAPALPHAENVMAPMASK", 1, 2 },
     { "HALFLAMBERT", 1, 2 },
     { "DETAILTEXTURE", 1, 2 },
-    { "DETAIL_BLEND_MODE", 3, 2 },
     { "BLENDTINTBYBASEALPHA", 1, 2 },
     { "ALPHATEST", 1, 2 },
     { "SKINNING", 1, 1 },
@@ -41,13 +40,9 @@ bool IsValidBumpCombo(const ComboPacker& c)
 {
     const bool selfIllum = c.Get(AxisSelfIllum) != 0;
     const bool fresnel = c.Get(AxisSelfIllumFresnel) != 0;
-    const bool detail = c.Get(AxisDetail) != 0;
-    const int detailMode = int(c.Get(AxisDetailBlendMode));
-    if (fresnel && (!selfIllum || c.Get(AxisLightWarp) || detail || c.Get(AxisNormalMapAlphaEnvmapMask)))
+    if (fresnel && (!selfIllum || c.Get(AxisLightWarp) || c.Get(AxisDetail) || c.Get(AxisNormalMapAlphaEnvmapMask)))
         return false;
     if (c.Get(AxisNormalMapAlphaEnvmapMask) && !c.Get(AxisCubemap))
-        return false;
-    if (detailMode > MaxBumpDetailMode || (!detail && detailMode != 0))
         return false;
     if (c.Get(AxisBlendTintByBaseAlpha) && selfIllum)
         return false;
@@ -69,9 +64,9 @@ bool WantsGenericBump(const MaterialParams& p, const ShaderConfig& config)
 
 bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out)
 {
-    // The phong shader takes these.
-    if (p[Phong].v[0] != 0 || p[SeamlessBase].v[0] != 0 || p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 ||
-        p[DepthBlend].v[0] != 0 || p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[RimLight].v[0] != 0 || p[EnvmapSphere].v[0] != 0 ||
+    // Not ported.
+    if (p[SeamlessBase].v[0] != 0 || p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 ||
+        p[DepthBlend].v[0] != 0 || p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[EnvmapSphere].v[0] != 0 ||
         p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
         return false;
 
@@ -126,7 +121,6 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
     combo.Set(AxisNormalMapAlphaEnvmapMask, normalAlphaEnvmapMask);
     combo.Set(AxisHalfLambert, p[HalfLambert].v[0] != 0);
     combo.Set(AxisDetail, hasDetail);
-    combo.Set(AxisDetailBlendMode, detailMode);
     combo.Set(AxisBlendTintByBaseAlpha, blendTint);
     combo.Set(AxisAlphaTest, alphaTest);
     pass.combo = combo.Key();
@@ -143,7 +137,7 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, Pre
         m.envmapTintTintReplace.y = ModulationToLinear(p[EnvmapTint].v[1]);
         m.envmapTintTintReplace.z = ModulationToLinear(p[EnvmapTint].v[2]);
     }
-    m.envmapContrast.x = p[EnvmapContrast].v[0];
+    m.envmapContrast = { p[EnvmapContrast].v[0], float(detailMode), 0.0f, 0.0f };
     m.envmapSaturation = { saturation, saturation, saturation, 0.0f };
     m.selfIllumTintDetailBlend = { p[SelfIllumTint].v[0], p[SelfIllumTint].v[1], p[SelfIllumTint].v[2], p[DetailBlendFactor].v[0] };
 

@@ -19,6 +19,10 @@ enum GenericParam : size_t
     BumpMap, Phong, DiffuseWarp, SeamlessBase, SeamlessDetail, DistanceAlpha, DepthBlend, SelfIllumEnvmapMaskAlpha,
     SelfIllumFresnel, RimLight, NormalMapAlphaEnvmapMask, EnvmapSphere, EmissiveBlendEnabled, CloakPassEnabled, SheenPassEnabled,
     BumpFrame, Albedo, SelfIllumFresnelMinMaxExp,
+    // the phong shader's parameters
+    PhongExponent, PhongTint, PhongAlbedoTint, PhongWarpTexture, PhongBoost, PhongExponentTexture, PhongExponentFactor,
+    PhongFresnelRanges, BaseMapAlphaPhongMask, InvertPhongMask, RimLightExponent, RimLightBoost, RimMask, EnvmapFresnel,
+    Wrinkle, Stretch, NormalWrinkle, NormalStretch,
     GenericParamCount
 };
 }   // namespace generic
@@ -39,4 +43,10 @@ extern const ProgramInfo GenericBumpProgram;
 bool WantsGenericBump(const MaterialParams& p, const ShaderConfig& config);
 bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out);
 DrawPlan PlanGenericBumpDraw(const PreparedPass& pass, const DrawVariant& draw);
+
+// The skin program (skin_ps20b): phong and rim light on a vertex-lit material.
+extern const ProgramInfo GenericSkinProgram;
+bool WantsGenericSkin(const MaterialParams& p, const ShaderConfig& config);
+bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out);
+DrawPlan PlanGenericSkinDraw(const PreparedPass& pass, const DrawVariant& draw);
 }   // namespace g64

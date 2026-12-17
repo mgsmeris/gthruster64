@@ -4,7 +4,8 @@
 // up to four lights and the ambient cube using the normal of the normal map.
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, LIGHTWARPTEXTURE, SELFILLUM, SELFILLUMFRESNEL,
-// NORMALMAPALPHAENVMAPMASK, HALFLAMBERT, DETAILTEXTURE, DETAIL_BLEND_MODE, BLENDTINTBYBASEALPHA, ALPHATEST.
+// NORMALMAPALPHAENVMAPMASK, HALFLAMBERT, DETAILTEXTURE, BLENDTINTBYBASEALPHA, ALPHATEST. The detail blend mode
+// is a material constant: the modes differ in a few instructions and would multiply the shader count by eight.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
 
@@ -81,22 +82,24 @@ VsOutput VSMain(VsInput v)
 // common_vertexlitgeneric_dx9.h DiffuseTerm
 float3 DiffuseTerm(float3 worldNormal, float3 lightDir)
 {
-    float nDotL = dot(worldNormal, lightDir);
 #if HALFLAMBERT
-    float result = saturate(nDotL * 0.5f + 0.5f);
-#if !LIGHTWARPTEXTURE
-    result *= result;
-#endif
+    const bool halfLambert = true;
 #else
-    float result = saturate(nDotL);
+    const bool halfLambert = false;
 #endif
 #if LIGHTWARPTEXTURE
+    const bool warped = true;
+#else
+    const bool warped = false;
+#endif
+    float result = DiffuseFactor(dot(worldNormal, lightDir), halfLambert, warped);
+#if LIGHTWARPTEXTURE
+    // The stock tex1D on a scalar reads it into both coordinates; real warp textures are one pixel high.
     return 2.0f * g_lightWarp.Sample(g_lightWarpSampler, float2(result, result)).rgb;
 #else
     return result;
 #endif
 }
-
 // common_vertexlitgeneric_dx9.h PixelShaderDoGeneralDiffuseLight
 float3 DiffuseLight(float atten, float3 worldPos, float3 worldNormal, LightInfo light)
 {
@@ -123,7 +126,7 @@ float4 PSMain(VsOutput i) : SV_Target0
     float4 baseColor = g_baseTexture.Sample(g_baseSampler, i.baseDetailUv.xy);
 #if DETAILTEXTURE
     float4 detailColor = g_detail.Sample(g_detailSampler, i.baseDetailUv.zw);
-    baseColor = TextureCombine(baseColor, detailColor, DETAIL_BLEND_MODE, g_material.selfIllumTintDetailBlend.w);
+    baseColor = TextureCombine(baseColor, detailColor, (int)g_material.envmapContrast.y, g_material.selfIllumTintDetailBlend.w);
 #endif
 
     float4 normalTexel = g_bumpmap.Sample(g_bumpmapSampler, i.baseDetailUv.xy);

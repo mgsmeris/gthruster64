@@ -116,4 +116,14 @@ float3 PixelLightPosition(LightInfo light)
     return light.color.w != 0.0f ? g_lighting.lightingOrigin.xyz - light.dir.xyz * 10000.0f : light.pos.xyz;
 }
 
+// common_vertexlitgeneric_dx9.h DiffuseTerm before the optional warp: the Lambert factor, or the
+// half-Lambert factor (squared only when no warp texture reshapes it).
+float DiffuseFactor(float nDotL, bool halfLambert, bool warped)
+{
+    if (!halfLambert)
+        return saturate(nDotL);
+    float result = saturate(nDotL * 0.5f + 0.5f);
+    return warped ? result : result * result;
+}
+
 #endif

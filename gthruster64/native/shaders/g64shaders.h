@@ -89,6 +89,8 @@ struct ShaderConfig
     bool useSpecular = true;       // mat_specular: off removes environment maps from textured materials
     bool srgbWrite = true;         // the render target is sRGB (the only mode implemented)
     bool bumpMapping = true;       // mat_bumpmap: off draws materials without their normal maps
+    bool phong = true;             // the phong shader of models; off draws them without highlights
+    bool rimLight = true;          // r_rimlight
 };
 
 enum VertexAttribute : uint32_t
@@ -138,7 +140,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant

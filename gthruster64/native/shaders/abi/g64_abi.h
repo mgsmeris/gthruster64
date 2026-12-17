@@ -158,7 +158,7 @@ struct GenericBumpMaterial
 {
     MaterialCommon common;
     float4 envmapTintTintReplace;     // rgb envmap tint, w the tint replace factor of $blendtintbybasealpha
-    float4 envmapContrast;            // x contrast
+    float4 envmapContrast;            // x contrast, y $detailblendmode
     float4 envmapSaturation;          // rgb
     float4 selfIllumTintDetailBlend;  // rgb self-illumination tint, w detail blend factor
     float4 selfIllumFresnel;          // x scale, y bias, z exponent, w brightness
@@ -166,6 +166,33 @@ struct GenericBumpMaterial
     float4 detailTransform[2];
 };
 G64_STATIC_ASSERT_SIZE(GenericBumpMaterial, 16 * 11);
+
+// ---- VertexLitGeneric with phong (the stock skin shader) ----
+#define G64_SKIN_TEXTURE_BASE 0
+#define G64_SKIN_TEXTURE_SPECWARP 1
+#define G64_SKIN_TEXTURE_DIFFUSEWARP 2
+#define G64_SKIN_TEXTURE_BUMPMAP 3
+#define G64_SKIN_TEXTURE_SPECEXPONENT 7
+#define G64_SKIN_TEXTURE_ENVMAP 8          // cube
+#define G64_SKIN_TEXTURE_DETAIL 13
+#define G64_SKIN_TEXTURE_SELFILLUMMASK 14
+
+struct GenericSkinMaterial
+{
+    MaterialCommon common;
+    float4 selfIllumTintDetailBlend;     // rgb self-illumination tint, w detail blend factor
+    float4 envmapTintMaskControl;        // rgb envmap tint, w 1 when the normal map alpha is the envmap mask
+    float4 selfIllumFresnel;             // x scale, y bias, z exponent, w brightness
+    float4 envmapFresnelSelfIllumMask;   // x envmap fresnel, w 1 when a self-illumination mask replaces base alpha
+    float4 specularExponent;             // x exponent (negative: read it from the map), or the factor of PHONG_USE_EXPONENT_FACTOR; y $detailblendmode
+    float4 fresnelRangesSpecularBoost;   // xyz fresnel ranges encoded as ((mid - min) * 2, mid, (max - mid) * 2), w boost
+    float4 specularTintRimExponent;      // xyz specular tint (negative x: tint with the albedo by the map), w rim light exponent
+    float4 rimControl;                   // x 1 when the exponent map's alpha masks the rim, y rim boost
+    float4 shaderControls;               // x base alpha is the phong mask, z tint replacement, w invert phong mask
+    float4 baseTransform[2];
+    float4 detailTransform[2];
+};
+G64_STATIC_ASSERT_SIZE(GenericSkinMaterial, 16 * 15);
 
 #ifdef __cplusplus
 }   // namespace g64

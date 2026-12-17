@@ -66,6 +66,24 @@ const ParamDesc kParams[] = {
     { "bumpframe", ParamType::Int, {} },
     { "albedo", ParamType::Texture, {} },
     { "selfillumfresnelminmaxexp", ParamType::Vec3, { 0, 1, 1, 0 } },
+    { "phongexponent", ParamType::Float, {} },
+    { "phongtint", ParamType::Vec3, {} },
+    { "phongalbedotint", ParamType::Bool, {} },
+    { "phongwarptexture", ParamType::Texture, {} },
+    { "phongboost", ParamType::Float, { 1, 0, 0, 0 } },
+    { "phongexponenttexture", ParamType::Texture, {} },
+    { "phongexponentfactor", ParamType::Float, {} },
+    { "phongfresnelranges", ParamType::Vec3, { 1, 0.5f, 1, 0 } },
+    { "basemapalphaphongmask", ParamType::Int, {} },
+    { "invertphongmask", ParamType::Bool, {} },
+    { "rimlightexponent", ParamType::Float, { 4, 0, 0, 0 } },
+    { "rimlightboost", ParamType::Float, { 1, 0, 0, 0 } },
+    { "rimmask", ParamType::Bool, {} },
+    { "envmapfresnel", ParamType::Float, {} },
+    { "wrinkle", ParamType::Texture, {} },
+    { "stretch", ParamType::Texture, {} },
+    { "normalwrinkle", ParamType::Texture, {} },
+    { "normalstretch", ParamType::Texture, {} },
 };
 static_assert(std::size(kParams) == GenericParamCount);
 
@@ -140,6 +158,8 @@ public:
     {
         if (!config.srgbWrite)
             return false;
+        if (m_vertexLit && WantsGenericSkin(p, config))
+            return PrepareGenericSkin(p, config, out);
         if (m_vertexLit && WantsGenericBump(p, config))
             return PrepareGenericBump(p, config, out);
         if (UsesUnportedFeature(p))
@@ -213,6 +233,8 @@ public:
 
     DrawPlan PlanDraw(const PreparedPass& pass, const DrawVariant& draw) const override
     {
+        if (pass.program == Program::GenericSkin)
+            return PlanGenericSkinDraw(pass, draw);
         if (pass.program == Program::GenericBump)
             return PlanGenericBumpDraw(pass, draw);
         ComboPacker combo(kAxes, pass.combo);
@@ -237,9 +259,9 @@ public:
 private:
     static bool UsesUnportedFeature(const MaterialParams& p)
     {
-        return p[Phong].v[0] != 0 || p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
+        return p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
                p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 || p[DepthBlend].v[0] != 0 ||
-               p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[SelfIllumFresnel].v[0] != 0 || p[RimLight].v[0] != 0 ||
+               p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[SelfIllumFresnel].v[0] != 0 ||
                p[EnvmapSphere].v[0] != 0 || p[EmissiveBlendEnabled].v[0] != 0 ||
                p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0;
     }

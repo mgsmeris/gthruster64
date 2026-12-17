@@ -6,8 +6,8 @@ call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 cd /d "%~dp0"
 set DXC=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe
 if not exist obj mkdir obj
-set SRC=g64shaders.cpp shader_catalog.cpp shader_sprite.cpp shader_lightmapped.cpp shader_generic.cpp shader_generic_bump.cpp
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ tools\listcombos.cpp shader_catalog.cpp shader_sprite.cpp shader_lightmapped.cpp shader_generic.cpp shader_generic_bump.cpp /Feobj\listcombos.exe || exit /b 1
+set SRC=g64shaders.cpp shader_catalog.cpp shader_sprite.cpp shader_lightmapped.cpp shader_generic.cpp shader_generic_bump.cpp shader_generic_skin.cpp
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ tools\listcombos.cpp shader_catalog.cpp shader_sprite.cpp shader_lightmapped.cpp shader_generic.cpp shader_generic_bump.cpp shader_generic_skin.cpp /Feobj\listcombos.exe || exit /b 1
 obj\listcombos.exe > obj\combos.txt || exit /b 1
 python -I tools\buildshaders.py "%DXC%" obj\combos.txt "%~dp0." obj\g64shaders.pack || exit /b 1
 echo G64PACK RCDATA "obj\\g64shaders.pack"> obj\g64shaders.rc

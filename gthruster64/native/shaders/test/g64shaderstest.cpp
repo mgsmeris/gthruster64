@@ -1145,6 +1145,12 @@ struct GenericSpec
     uint64_t bump = 0, lightWarp = 0;   // a normal map or a light warp sends the material down the bump path
     bool normalMapAlphaEnvmapMask = false, selfIllumFresnel = false;
     float fresnelMinMaxExp[3] = { 0, 1, 1 };
+    // the phong shader: a material that sets phong and has a normal map (or a base alpha phong mask) goes down this path
+    bool phong = false, phongTintSet = false, fresnelRangesSet = false, rimLight = false, rimMask = false;
+    bool baseAlphaPhongMask = false, invertPhongMask = false, phongAlbedoTint = false;
+    uint64_t phongExponentTexture = 0, phongWarp = 0;
+    float phongExponent = 0, phongExponentFactor = 0, phongBoost = 1, phongTint[3] = { 0, 0, 0 }, fresnelRanges[3] = { 0, 0.5f, 1 };
+    float rimExponent = 4, rimBoost = 1, envmapFresnel = 0;
     int detailMode = 0;
     float color[3] = { 1, 1, 1 };
     float alpha = 1;
@@ -1167,6 +1173,25 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     if (s.envmapMask) SetTexture(p, "envmapmask", s.envmapMask, images);
     if (s.bump) SetTexture(p, "bumpmap", s.bump, images);
     if (s.lightWarp) SetTexture(p, "lightwarptexture", s.lightWarp, images);
+    if (s.phongExponentTexture) SetTexture(p, "phongexponenttexture", s.phongExponentTexture, images);
+    if (s.phongWarp) SetTexture(p, "phongwarptexture", s.phongWarp, images);
+    if (s.phong)
+    {
+        SetParam(p, "phong", { 1.0f });
+        if (s.phongExponent != 0) SetParam(p, "phongexponent", { s.phongExponent });
+        if (s.phongExponentFactor != 0) SetParam(p, "phongexponentfactor", { s.phongExponentFactor });
+        if (s.phongTintSet) SetParam(p, "phongtint", { s.phongTint[0], s.phongTint[1], s.phongTint[2] });
+        if (s.fresnelRangesSet) SetParam(p, "phongfresnelranges", { s.fresnelRanges[0], s.fresnelRanges[1], s.fresnelRanges[2] });
+        SetParam(p, "phongboost", { s.phongBoost });
+        SetParam(p, "phongalbedotint", { s.phongAlbedoTint ? 1.0f : 0.0f });
+        SetParam(p, "basemapalphaphongmask", { s.baseAlphaPhongMask ? 1.0f : 0.0f });
+        SetParam(p, "invertphongmask", { s.invertPhongMask ? 1.0f : 0.0f });
+        SetParam(p, "rimlight", { s.rimLight ? 1.0f : 0.0f });
+        SetParam(p, "rimmask", { s.rimMask ? 1.0f : 0.0f });
+        if (s.rimLight) SetParam(p, "rimlightexponent", { s.rimExponent });
+        if (s.rimLight) SetParam(p, "rimlightboost", { s.rimBoost });
+        if (s.envmapFresnel != 0) SetParam(p, "envmapfresnel", { s.envmapFresnel });
+    }
     SetParam(p, "normalmapalphaenvmapmask", { s.normalMapAlphaEnvmapMask ? 1.0f : 0.0f });
     SetParam(p, "selfillumfresnel", { s.selfIllumFresnel ? 1.0f : 0.0f });
     SetParam(p, "selfillumfresnelminmaxexp", { s.fresnelMinMaxExp[0], s.fresnelMinMaxExp[1], s.fresnelMinMaxExp[2] });
@@ -1325,6 +1350,96 @@ std::vector<ReferencePass> BumpReference(const GenericSpec& s, const Environment
     if (hasDetail) r.textures.push_back({ 2, s.detail, s.detailMode != 0, false });
     r.textures.push_back({ 3, s.bump ? s.bump : PoolFlatBump, false, false });
     if (s.lightWarp && !fresnel) r.textures.push_back({ 9, s.lightWarp, false, false });
+
+    r.blend = s.expectBlend;
+    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
+    if (s.alphaTest)
+    {
+        r.alphaFunc = 7;
+        r.alphaRef = 0.7f;
+    }
+    return { r };
+}
+// skin_dx9_helper.cpp, non-flashlight pass, written out for the materials the test uses.
+std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment& env)
+{
+    ReferencePass r;
+    r.vsFile = "skin_vs20.fxc";
+    r.psFile = "skin_ps20b.fxc";
+    r.tangentUserData = true;
+    const bool hasEnvmap = s.envmap != 0, hasDetail = s.detail != 0, hasBump = s.bump != 0, hasExponentMap = s.phongExponentTexture != 0;
+    const bool baseTranslucent = s.base == PoolBase;
+    const bool selfIllum = s.selfIllum && (baseTranslucent || s.selfIllumFresnel);
+    const bool fresnel = selfIllum && s.selfIllumFresnel;
+    const bool blendTint = s.blendTintByBaseAlpha && !selfIllum;
+    const bool phongTintMap = hasExponentMap && s.phongAlbedoTint;
+    const bool fastPath = !hasBump && !hasExponentMap && !phongTintMap && !s.phongWarp && !s.rimLight && !hasDetail &&
+                          (s.baseAlphaPhongMask || !baseTranslucent) && !selfIllum && !blendTint;
+    const bool heightFog = env.fog == Environment::Fog::Height;
+    r.vsDefines = { "DECAL=0", "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0", "DOWATERFOG=0", Flag("SKINNING", env.skinned), "LIGHTING_PREVIEW=0",
+                    "MORPHING=0", DefineValue("NUM_LIGHTS", env.dynamicLights) };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("CUBEMAP", hasEnvmap), Flag("SELFILLUM", selfIllum), Flag("SELFILLUMFRESNEL", fresnel), "FLASHLIGHT=0",
+                    Flag("LIGHTWARPTEXTURE", s.lightWarp), Flag("PHONGWARPTEXTURE", s.phongWarp), "WRINKLEMAP=0",
+                    "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), Flag("DETAILTEXTURE", hasDetail), Flag("RIMLIGHT", s.rimLight),
+                    "FLASHLIGHTDEPTHFILTERMODE=0", Flag("FASTPATH_NOBUMP", fastPath), Flag("BLENDTINTBYBASEALPHA", blendTint),
+                    Flag("WRITEWATERFOGTODESTALPHA", heightFog && env.waterFogToAlpha), Flag("PIXELFOGTYPE", heightFog), DefineValue("NUM_LIGHTS", env.dynamicLights),
+                    Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha), "FLASHLIGHTSHADOWS=0", Flag("PHONG_USE_EXPONENT_FACTOR", s.phongExponentFactor != 0) };
+
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.vs, 52, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
+    SetRegister(r.vs, 53, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
+
+    SetRegister(r.ps, 0, s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2], s.detailBlend);
+    SetRegister(r.ps, 1, Linear(s.color[0]), Linear(s.color[1]), Linear(s.color[2]), s.alpha);
+    SetRegister(r.ps, 2, s.envmapTint[0], s.envmapTint[1], s.envmapTint[2], s.normalMapAlphaEnvmapMask ? 1.0f : 0.0f);
+    const float bias = s.fresnelMinMaxExp[1] != 0 ? s.fresnelMinMaxExp[0] / s.fresnelMinMaxExp[1] : 0;
+    SetRegister(r.ps, 3, 1.0f - bias, bias, s.fresnelMinMaxExp[2], s.fresnelMinMaxExp[1]);
+    for (int i = 0; i < 6; i++)
+        SetRegister(r.ps, 4 + i, env.noAmbient ? 0.0f : AmbientCube[i][0], env.noAmbient ? 0.0f : AmbientCube[i][1], env.noAmbient ? 0.0f : AmbientCube[i][2], 0);
+    SetRegister(r.ps, 10, s.envmapFresnel, 0, 0, 0);
+    float exponent = -1.0f;
+    if (s.phongExponentFactor != 0) exponent = s.phongExponentFactor;
+    else if (s.phongExponent > 0) exponent = s.phongExponent;
+    SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], exponent);
+    SetReferencePixelLights(r.ps, env.dynamicLights);
+    // SetReferencePixelLights writes c13 to c18; the skin shader keeps its lights at c20 to c25.
+    for (int k = 0; k < 6; k++)
+    {
+        std::memcpy(r.ps.c[20 + k], r.ps.c[13 + k], sizeof(r.ps.c[0]));
+        std::memset(r.ps.c[13 + k], 0, sizeof(r.ps.c[0]));
+    }
+    SetRegister(r.ps, 13, s.rimMask ? 1.0f : 0.0f, 0, 0, 0);
+    SetRegister(r.ps, 14, 0, 0, 0, s.rimLight ? s.rimBoost : 1.0f);
+    float ranges[3] = { 1.0f, 0.5f, 1.0f };
+    if (s.fresnelRangesSet)
+    {
+        ranges[0] = (s.fresnelRanges[1] - s.fresnelRanges[0]) * 2;
+        ranges[1] = s.fresnelRanges[1];
+        ranges[2] = (s.fresnelRanges[2] - s.fresnelRanges[1]) * 2;
+    }
+    SetRegister(r.ps, 19, ranges[0], ranges[1], ranges[2], s.phongBoost);
+    float tint[3] = { 1, 1, 1 };
+    if (s.phongTintSet) std::memcpy(tint, s.phongTint, sizeof(tint));
+    if (tint[0] == 0 && tint[1] == 0 && tint[2] == 0)
+    {
+        tint[0] = phongTintMap ? -1.0f : 1.0f;
+        tint[1] = tint[2] = 1.0f;
+    }
+    SetRegister(r.ps, 26, tint[0], tint[1], tint[2], s.rimLight ? std::max(s.rimExponent, 1.0f) : 4.0f);
+    SetRegister(r.ps, 27, s.baseAlphaPhongMask ? 1.0f : 0.0f, 0, s.tintReplace, s.invertPhongMask ? 1.0f : 0.0f);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, env, 12, BlendIsAdditive(s.expectBlend));
+
+    r.textures.push_back({ 0, s.base, true, false });
+    if (s.phongWarp) r.textures.push_back({ 1, s.phongWarp, false, false });
+    if (s.lightWarp) r.textures.push_back({ 2, s.lightWarp, false, false });
+    r.textures.push_back({ 3, hasBump ? s.bump : PoolFlatBump, false, false });
+    if (!fastPath) r.textures.push_back({ 7, hasExponentMap ? s.phongExponentTexture : PoolWhite, false, false });
+    if (hasEnvmap) r.textures.push_back({ 8, s.envmap, !env.hdr, true });
+    if (hasDetail) r.textures.push_back({ 13, s.detail, s.detailMode != 0, false });
+    if (selfIllum && !fresnel) r.textures.push_back({ 14, PoolBlack, false, false });
 
     r.blend = s.expectBlend;
     r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
@@ -1772,12 +1887,58 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "bump_height_fog_water_alpha"; s.vertexLit = true; s.bump = PoolBump; s.env.fog = Environment::Fog::Height; s.env.waterFogToAlpha = true; s.env.dynamicLights = 1;
             specs.push_back(s);
-            s = {}; s.name = "bump_additive_fog_black"; s.vertexLit = true; s.bump = PoolBump; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range; s.env.dynamicLights = 1;
+            s = {}; s.name = "skin_phong_bump"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 20.0f; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_phong_exponent_map"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.env.dynamicLights = 3;
+            specs.push_back(s);
+            s = {}; s.name = "skin_phong_exponent_factor"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.phongExponentFactor = 40.0f;
+            s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_phong_four_lights_boost_tint"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 8.0f; s.phongBoost = 2.5f;
+            s.phongTintSet = true; s.phongTint[0] = 1.0f; s.phongTint[1] = 0.5f; s.phongTint[2] = 0.3f; s.env.dynamicLights = 4;
+            specs.push_back(s);
+            s = {}; s.name = "skin_phong_albedo_tint_map"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.phongAlbedoTint = true;
+            s.expectBlend = BlendMode::Alpha; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_phong_fresnel_ranges"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 16.0f; s.fresnelRangesSet = true;
+            s.fresnelRanges[0] = 0.1f; s.fresnelRanges[1] = 0.4f; s.fresnelRanges[2] = 0.9f; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_phong_warp"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 16.0f; s.phongWarp = PoolLightWarp; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_diffuse_warp"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 16.0f; s.lightWarp = PoolLightWarp; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_base_alpha_phong_mask_no_bump"; s.vertexLit = true; s.base = PoolBase; s.phong = true; s.phongExponent = 12.0f; s.baseAlphaPhongMask = true; s.expectBlend = BlendMode::Alpha;
+            s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_invert_phong_mask_envmap"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.phong = true; s.phongExponent = 12.0f; s.invertPhongMask = true;
+            s.envmap = PoolEnvmap; s.envmapTint[0] = 0.8f; s.envmapFresnel = 1.0f; s.expectBlend = BlendMode::Alpha; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "skin_rimlight"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.rimLight = true; s.rimExponent = 3.0f; s.rimBoost = 2.0f;
+            s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_rimlight_mask"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.rimLight = true; s.rimMask = true;
+            s.env.dynamicLights = 3;
+            specs.push_back(s);
+            s = {}; s.name = "skin_selfillum_fresnel"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.selfIllum = true;
+            s.selfIllumFresnel = true; s.fresnelMinMaxExp[0] = 0.2f; s.fresnelMinMaxExp[1] = 1.4f; s.fresnelMinMaxExp[2] = 2.0f; s.expectBlend = BlendMode::Alpha; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "skin_detail"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.detail = PoolDetail; s.detailBlend = 0.6f; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "skin_blendtint"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.blendTintByBaseAlpha = true;
+            s.color[0] = 0.5f; s.tintReplace = 0.3f; s.env.dynamicLights = 1;
+            specs.push_back(s);
+            s = {}; s.name = "skin_no_ambient_no_lights"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.rimLight = true; s.env.noAmbient = true;
+            specs.push_back(s);
+            s = {}; s.name = "skin_skinned_fog_depth_hdr"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.env.skinned = true; s.env.dynamicLights = 3;
+            s.env.fog = Environment::Fog::Range; s.env.depthToAlpha = true; s.env.hdr = true;
+            specs.push_back(s);
+            s = {}; s.name = "skin_alphatest"; s.vertexLit = true; s.base = PoolBase; s.bump = PoolBump; s.phong = true; s.phongExponent = 10.0f; s.alphaTest = true; s.env.dynamicLights = 1;
+            specs.push_back(s);            s = {}; s.name = "bump_additive_fog_black"; s.vertexLit = true; s.bump = PoolBump; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range; s.env.dynamicLights = 1;
             specs.push_back(s);            for (const GenericSpec& spec : specs)
             {
                 const char* shaderName = spec.vertexLit ? "VertexLitGeneric" : "UnlitGeneric";
                 const g64::IShader& shader = *library->Find(shaderName);
-                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), spec.bump || spec.lightWarp ? BumpReference(spec, spec.env) : GenericReference(spec, spec.env), spec.expectBlend, spec.env);
+                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), spec.phong ? SkinReference(spec, spec.env) : spec.bump || spec.lightWarp ? BumpReference(spec, spec.env) : GenericReference(spec, spec.env), spec.expectBlend, spec.env);
             }
         }
         library->Release();
