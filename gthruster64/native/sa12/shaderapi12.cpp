@@ -38,7 +38,7 @@
 #include "shadow.h"
 #include "frame.h"
 #include "shaders.h"
-#include "shaderapidx9/meshbase.h"
+#include "vertexdesc.h"
 #include "dynamic.h"
 #include "mesh.h"
 #include "ff.h"
@@ -1643,12 +1643,12 @@ public:
     void SetFlashlightState(const FlashlightState_t& s, const VMatrix& m) override { SetFlashlightStateEx(s, m, nullptr); }
     void SetFlashlightStateEx(const FlashlightState_t& s, const VMatrix& m, ITexture* d) override
     {
-        memcpy(flashlight, &s, GModFlashlightBytes); flashlightWorldToTexture = m; flashlightDepth = d;
+        memcpy(flashlight, &s, GModFlashlightBytes); memcpy(&flashlightWorldToTexture, &m, sizeof m); flashlightDepth = d;   // VMatrix copy without mathlib
     }
-    const FlashlightState_t& GetFlashlightState(VMatrix& m) const override { m = flashlightWorldToTexture; return *reinterpret_cast<const FlashlightState_t*>(flashlight); }
+    const FlashlightState_t& GetFlashlightState(VMatrix& m) const override { memcpy(&m, &flashlightWorldToTexture, sizeof m); return *reinterpret_cast<const FlashlightState_t*>(flashlight); }
     const FlashlightState_t& GetFlashlightStateEx(VMatrix& m, ITexture** d) const override
     {
-        m = flashlightWorldToTexture; *d = flashlightDepth; return *reinterpret_cast<const FlashlightState_t*>(flashlight);
+        memcpy(&m, &flashlightWorldToTexture, sizeof m); *d = flashlightDepth; return *reinterpret_cast<const FlashlightState_t*>(flashlight);
     }
     bool InFlashlightMode() const override { return flashlightMode; }
 

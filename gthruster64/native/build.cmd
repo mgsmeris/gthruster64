@@ -8,8 +8,8 @@ ml64 /nologo /c /Foobj\thunk.obj thunk.asm >nul || exit /b 1
 rem the new VM (lua_vm=1): LuaJIT 2.1 from build-luajit.cmd, linked in
 if not exist obj\luajit\src\lua51.lib (echo run build-luajit.cmd first & exit /b 1)
 rem the native D3D12 shader API (sa12): its own unit, compiled against the reference interface headers
-set SDK=..\..\sdk2013
-set SAINC=/Isa12\gmod /I%SDK%\utils\lzma\C /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
+set SDK=..\..\sdk2013\mp\src
+set SAINC=/Isa12\gmod /Isdkfix /I%SDK%\utils\lzma\C /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
 cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /Zi /Fdobj\shaderapi12.pdb %SAINC% /Foobj\shaderapi12.obj sa12\shaderapi12.cpp >nul || (echo shaderapi12.cpp failed & exit /b 1)
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
 rem symbols (gthruster64-ingame.pdb) so CPU captures name the module's functions; the code is unchanged (/OPT:REF,ICF as without /DEBUG)

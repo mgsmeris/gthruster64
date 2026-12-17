@@ -937,10 +937,35 @@ int main(int argc, char** argv)
                 {
                     alignas(16) uint8_t fl[0x98];
                     for (int i = 0; i < 0x98; i++) fl[i] = uint8_t(i * 7 + 1);
-                    VMatrix m; m.Identity(); VMatrix got; ITexture* dt = nullptr;
+                    VMatrix m; for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) m.m[r][c] = float(r * 4 + c + 1); VMatrix got; ITexture* dt = nullptr;
                     api->SetFlashlightStateEx(*reinterpret_cast<FlashlightState_t*>(fl), m, nullptr);
                     const FlashlightState_t& back = api->GetFlashlightStateEx(got, &dt);
                     Check(memcmp(&back, fl, 0x98) == 0, "FlashlightState_t round trip with GMod's 0x98 bytes");
+                    Check(memcmp(&got, &m, sizeof m) == 0, "flashlight world-to-texture matrix round trip");
+                }
+                // vertex layouts (our ComputeVertexDesc, from GMod's shaderapidx9 0x5A60, gmod-structs.md §1-2)
+                {
+                    alignas(16) static unsigned char vb[256];
+                    auto off = [&](const void* p) { return int(static_cast<const unsigned char*>(p) - vb); };
+                    MeshDesc_t d{};
+                    // position, normal, color, 2D texcoord 0: 12+12+4+8 = 36 bytes, rounded to 48
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x2 | 0x4 | (2ull << 17)), d);
+                    Check(d.m_ActualVertexSize == 48 && off(d.m_pPosition) == 0 && off(d.m_pNormal) == 12 && off(d.m_pColor) == 24 &&
+                          off(d.m_pTexCoord[0]) == 28 && d.m_VertexSize_Position == 48 && d.m_VertexSize_TexCoord[0] == 48 &&
+                          d.m_VertexSize_Specular == 0 && d.m_VertexSize_TexCoord[1] == 0 && d.m_CompressionType == VERTEX_COMPRESSION_NONE,
+                          "vertex layout: position, normal, color, texcoord 0 (48 bytes)");
+                    // compressed, two bone weights with indices, user data 4 (inside the normal): 12+4+4+4+8 = 32
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x2 | 0x80 | 0x400 | (2ull << 11) | (4ull << 14) | (2ull << 17)), d);
+                    Check(d.m_ActualVertexSize == 32 && off(d.m_pBoneWeight) == 12 && off(d.m_pBoneMatrixIndex) == 16 && off(d.m_pNormal) == 20 &&
+                          off(d.m_pTexCoord[0]) == 24 && d.m_VertexSize_UserData == 0 && d.m_NumBoneWeights == 2 &&
+                          d.m_CompressionType == VERTEX_COMPRESSION_ON, "vertex layout: compressed, bones, user data in the normal");
+                    // exact format keeps 28 bytes; wrinkle sits right after the position
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x40 | 0x2 | 0x200), d);
+                    Check(d.m_ActualVertexSize == 28 && off(d.m_pWrinkle) == 12 && off(d.m_pNormal) == 16, "vertex layout: exact format, wrinkle");
+                    // tangents and 3D texcoord 1 after texcoord 0, uncompressed user data 2 last
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x10 | 0x20 | (2ull << 14) | (2ull << 17) | (3ull << 20)), d);
+                    Check(off(d.m_pTexCoord[1]) == 20 && off(d.m_pTangentS) == 32 && off(d.m_pTangentT) == 44 && off(d.m_pUserData) == 56 &&
+                          d.m_ActualVertexSize == 64, "vertex layout: texcoords, tangents, user data");
                 }
                 // fixed-function materials (DrawFlags, no shaders): the stage setup of the reference
                 {
