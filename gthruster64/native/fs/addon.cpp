@@ -393,20 +393,21 @@ SubscribedAddon* newSubscribedNode(const SubscriptionRecord& record) {
     return node;
 }
 
-// Slot 14 (47900): appends a subscription; an addon with the same id is replaced.
+// Slot 14 (47900): adds a subscription at the end of the list; an addon with the same id is replaced in its place.
 void addonAddSubscription(AddonObject* self, const SubscriptionRecord* record) {
+    ListNode* position = self->subscribed.head;
     if (record->workshopId != 0)
         forEachSubscribed(*self, [&](SubscribedAddon& existing) {
             if (existing.workshopId != record->workshopId) return;
             Warning("Replacing existing addon '%llu'!\n", static_cast<unsigned long long>(record->workshopId));
+            position = existing.links.next;
             unlinkSubscribed(*self, existing);
         });
     SubscribedAddon* const node = newSubscribedNode(*record);
-    ListNode* const head = self->subscribed.head;
-    node->links.next = head;
-    node->links.previous = head->previous;
-    head->previous->next = &node->links;
-    head->previous = &node->links;
+    node->links.next = position;
+    node->links.previous = position->previous;
+    position->previous->next = &node->links;
+    position->previous = &node->links;
     ++self->subscribed.size;
 }
 
@@ -430,7 +431,6 @@ void addonDetailsToFlagsDownloaded(AddonObject* self, const SubscriptionRecord* 
         addon->flagC7 = details->flagB7;
         addon->flagC4 = 0;
         addon->flagC5 = 1;
-        addon->flagC6 = 0;
     }
 }
 void addonDetailsToFlagsPending(AddonObject* self, const SubscriptionRecord* details) {

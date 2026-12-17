@@ -61,7 +61,7 @@ void compareLanguage(const SubsystemContext& context) {
         return found == phrases.end() ? std::wstring(L"<none>") : found->second;
     };
     expect(phrase("Plain") == L"Hello" && phrase("Spaces ") == L" padded " && phrase("After") == L"y", "Language: plain values keep their spaces");
-    expect(phrase("Esc") == L"AAé\nB", "Language: \\u escapes and \\n");
+    expect(phrase("Esc") == L"AA\u00e9\nB", "Language: \\u escapes and \\n");
     expect(phrase("Cont") == L"one two three", "Language: a continued value joins its lines without the leading blanks");
     expect(phrase("Even") == L"x" && phrase("After") == L"y", "Language: two backslashes do not continue the value");
     expect(phrase("Lone") == L"aqb" && phrase("Dup") == L"second" && phrase("Equals") == L"a=b=c", "Language: lone backslash, duplicate key, first equals sign");

@@ -14,6 +14,7 @@
 extern "C" {
 __declspec(dllimport) void* CommandLine_Tier0();
 __declspec(dllimport) void Msg(const char* format, ...);
+__declspec(dllimport) void DevMsg(const char* format, ...);
 __declspec(dllimport) void Warning(const char* format, ...);
 }
 
@@ -167,13 +168,16 @@ void Builder::mountConfigPath(const std::string& configuredPath) {
         if (character == '/') character = '\\';
 
     constexpr std::string_view kChunkSuffix = "_000.vpk";
+    const std::string pattern = directory + "\\*.vpk";
+    DevMsg("mount.cfg looking in '%s'...\n", pattern.c_str());
     WIN32_FIND_DATAA found;
-    const HANDLE search = FindFirstFileA((directory + "\\*.vpk").c_str(), &found);
+    const HANDLE search = FindFirstFileA(pattern.c_str(), &found);
     if (search != INVALID_HANDLE_VALUE) {
         do {
             const std::string_view name = found.cFileName;
             if (name[0] == '.' || !endsWith(name, kChunkSuffix)) continue;
             std::string pack = directory + '\\' + std::string(name);
+            DevMsg("mount.cfg adding '%s'\n", pack.c_str());
             for (size_t at = pack.find(kChunkSuffix); at != std::string::npos; at = pack.find(kChunkSuffix, at))
                 pack.erase(at, kChunkSuffix.size());
             addPack(std::move(pack), "GAME", kMountConfigType);
@@ -187,6 +191,7 @@ void Builder::mountConfigPath(const std::string& configuredPath) {
 }   // namespace
 
 void buildSearchPaths(FileSystem& files, void* baseFileSystem, GameDepot& gameDepot, std::string_view installDirectory, std::string_view gameDirectory) {
+    gameDepot.setBaseDirectory(installDirectory);
     Builder(files, baseFileSystem, gameDepot, std::string(installDirectory), std::string(gameDirectory)).run();
 }
 

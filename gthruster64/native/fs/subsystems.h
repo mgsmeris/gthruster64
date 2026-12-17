@@ -17,7 +17,10 @@ void* subsystemObject(Subsystem which);
 class GameDepot {
 public:
     // Marks the depot whose folder name is `name` as mounted, as the stock slot 4 does for each name of mount.cfg.
+    // Only the entries of the list count: it is empty until the object's Refresh slot has built it, as for the stock object.
     void markMounted(std::string_view name);
+    // The install directory that holds the engine's content packs (sourceengine\content_<game>.vpk).
+    void setBaseDirectory(std::string_view directory);
 };
 GameDepot& gameDepot();
 

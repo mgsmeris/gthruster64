@@ -44,4 +44,13 @@ bool loadKeyValueList(void* baseFileSystem, const char* rootName, const char* fi
 // Writes a root named `rootName` with one subkey per value (the keys are numbered by the key-value class) to `fileName` under `pathId`.
 bool saveKeyValueList(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, const std::vector<std::string>& values);
 
+// A key-value file whose direct subkeys are flags: the name and integer value of each, in file order (cfg/mountdepots.txt).
+struct FlagEntry {
+    std::string name;
+    int value;
+};
+bool loadFlagEntries(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, std::vector<FlagEntry>& entries);
+// Writes a root named `rootName` with the entries as subkeys.
+bool saveFlagEntries(void* baseFileSystem, const char* rootName, const char* fileName, const char* pathId, const std::vector<FlagEntry>& entries);
+
 }   // namespace g64fs

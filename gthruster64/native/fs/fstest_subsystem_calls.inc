@@ -56,23 +56,31 @@ struct FakeEngineObject {
 inline FakeEngineObject g_fakeEngineObject;
 inline void* fakeEngineMethod(void*) { return &g_fakeEngineObject; }
 
-constexpr size_t kStockConsolePointer = 0xE4D50;   // the stock DLL's pointer to the console system (RVA of the global in .data)
+constexpr size_t kStockConsolePointer = 0xE4D50;       // the stock DLL's exported pointer to the console system (RVA of the global in .data)
+constexpr size_t kStockConsoleInternalPointer = 0xE4D58;   // the copy its own code reads
 
 class FakeConsole {
 public:
     explicit FakeConsole(const Module& stock)
-        : slot_(reinterpret_cast<void**>(reinterpret_cast<char*>(stock.handle) + kStockConsolePointer)), saved_(*slot_) {
+        : slot_(reinterpret_cast<void**>(reinterpret_cast<char*>(stock.handle) + kStockConsolePointer)), internalSlot_(slot_ + (kStockConsoleInternalPointer - kStockConsolePointer) / sizeof(void*)),
+          saved_(*slot_), savedInternal_(*internalSlot_) {
         for (void*& method : methods_) method = reinterpret_cast<void*>(&fakeEngineMethod);
         g_fakeEngineObject.vtable = methods_;
         *slot_ = &g_fakeEngineObject;
+        *internalSlot_ = &g_fakeEngineObject;
     }
-    ~FakeConsole() { *slot_ = saved_; }
+    ~FakeConsole() {
+        *slot_ = saved_;
+        *internalSlot_ = savedInternal_;
+    }
     FakeConsole(const FakeConsole&) = delete;
     FakeConsole& operator=(const FakeConsole&) = delete;
 
 private:
     void** slot_;
+    void** internalSlot_;
     void* saved_;
+    void* savedInternal_;
     void* methods_[64];
 };
 
