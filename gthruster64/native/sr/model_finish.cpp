@@ -39,6 +39,23 @@ bool fail(std::string* error, const char* reason) {
     return false;
 }
 
+// The engine sums numVertices over every group of every mesh to check a static prop's lighting file against the model
+// (engine.dll 110540, 10B330), so the count must be the .vtx's, not the larger one of re-striped batches.
+void buildStockTree(const LodGeometry& built, size_t numMeshes, std::vector<StudioMeshData>* meshes, std::vector<StudioMeshGroup>* groups) {
+    groups->assign(built.groups.size(), StudioMeshGroup{});
+    for (size_t g = 0; g < built.groups.size(); ++g) {
+        StudioMeshGroup& stock = (*groups)[g];
+        stock.numStrips = static_cast<int32_t>(built.groups[g].numRanges);
+        stock.flags = built.groups[g].flags;
+        stock.numVertices = static_cast<int32_t>(built.groups[g].sourceVertexCount);
+    }
+    meshes->assign(numMeshes, StudioMeshData{});
+    for (size_t m = 0; m < numMeshes; ++m) {
+        (*meshes)[m].numGroups = static_cast<int32_t>(built.meshes[m].numGroups);
+        (*meshes)[m].groups = built.meshes[m].numGroups ? groups->data() + built.meshes[m].firstGroup : nullptr;
+    }
+}
+
 }   // namespace
 
 HardwareModel* hardwareModelOf(StudioHardwareData* hardwareData) {
@@ -131,12 +148,14 @@ bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials
                 group.model = source.model;
                 group.mesh = source.mesh;
                 group.vertexCount = source.vertexCount;
+                group.sourceVertexCount = source.sourceVertexCount;
                 group.triangleCount = source.triangleCount;
                 group.firstFlexDelta = source.firstFlexDelta;
                 group.numFlexDeltas = source.numFlexDeltas;
             }
         }
         built.flexDeltas = lod.flexDeltas;
+        buildStockTree(built, static_cast<size_t>(data.numMeshes), &model->stockMeshes[static_cast<size_t>(lodIndex)], &model->stockGroups[static_cast<size_t>(lodIndex)]);
     }
     model->palettes = std::move(data.palettes);
 
@@ -146,7 +165,7 @@ bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials
 
     for (int lodIndex = 0; lodIndex < data.numLods; ++lodIndex) {
         StudioLodData& stock = model->lods[static_cast<size_t>(lodIndex)];
-        stock.geometry = &model->lodGeometry[static_cast<size_t>(lodIndex)];
+        stock.meshData = model->stockMeshes[static_cast<size_t>(lodIndex)].data();
         stock.switchPoint = data.lods[static_cast<size_t>(lodIndex)].switchPoint;
         stock.numMaterials = header.numTextures;
         stock.materials = model->materials.empty() ? nullptr : model->materials.data();

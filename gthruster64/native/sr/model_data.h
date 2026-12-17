@@ -12,6 +12,7 @@
 // leaves to the VTX strips' bone state changes is done once here, for the palette size of the hardware.
 #pragma once
 #include "mdl_view.h"
+#include "model_restrip.h"
 #include "vertex_format.h"
 
 #include <cstdint>
@@ -26,6 +27,7 @@ constexpr int kMinHardwareBones = 9;             // three vertices of three bone
 
 struct BuildOptions {
     int hardwareBones = kStockHardwareBones;     // palette size; a test lowers it to force the restriping on every skinned model
+    PaletteOrder paletteOrder = PaletteOrder::Sequential;   // see model_restrip.h; Sequential draws every triangle in the .vtx's order
 };
 
 // slot -> model bone. A palette whose slot i holds bone i is the identity: no per-draw map is needed.
@@ -59,6 +61,7 @@ struct GroupData {
     uint32_t firstVertex = 0, vertexCount = 0;   // the group's run in LodData::vertices (all its batches)
     uint32_t firstRange = 0, numRanges = 0;      // in LodData::ranges
     uint32_t firstFlexDelta = 0, numFlexDeltas = 0;   // in LodData::flexDeltas, sorted by flex
+    uint32_t sourceVertexCount = 0;              // the .vtx group's vertex count: stock's studiomeshgroup_t::m_NumVertices
     uint32_t triangleCount = 0;
 };
 

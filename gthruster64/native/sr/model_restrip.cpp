@@ -34,9 +34,39 @@ struct TriangleBones {
     }
 };
 
+// A run of consecutive triangles shares a palette until the next triangle would need a slot beyond `hardwareBones`.
+void planSequential(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int hardwareBones, PalettePlan* plan) {
+    Palette current;
+    bool open = false;
+    const auto closeRun = [&] {
+        if (open) plan->palettes.push_back(std::move(current.bones));
+        current = Palette{};
+        open = false;
+    };
+    for (size_t t = 0; t < triangleCount; ++t) {
+        TriangleBones needed;
+        for (int corner = 0; corner < 3; ++corner) {
+            const VertexBones& vertex = vertices[indices[t * 3 + corner]];
+            for (int k = 0; k < vertex.count; ++k) needed.add(vertex.bone[k]);
+        }
+        int missing = 0;
+        for (int k = 0; k < needed.count; ++k) missing += !current.members.contains(needed.bone[k]);
+        if (open && static_cast<int>(current.bones.size()) + missing > hardwareBones) closeRun();
+        open = true;
+        for (int k = 0; k < needed.count; ++k) {
+            if (current.members.contains(needed.bone[k])) continue;
+            current.members.add(needed.bone[k]);
+            current.bones.push_back(needed.bone[k]);
+        }
+        plan->trianglePalette[t] = static_cast<uint16_t>(plan->palettes.size());
+    }
+    closeRun();
+}
+
 }   // namespace
 
-void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int modelBones, int hardwareBones, PalettePlan* plan) {
+void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int modelBones, int hardwareBones,
+                   PaletteOrder order, PalettePlan* plan) {
     plan->palettes.clear();
     plan->trianglePalette.assign(triangleCount, 0);
     plan->triangleWeightClass.assign(triangleCount, 1);
@@ -55,6 +85,11 @@ void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t t
         return;
     }
     plan->identity = false;
+
+    if (order == PaletteOrder::Sequential) {
+        planSequential(vertices, indices, triangleCount, hardwareBones, plan);
+        return;
+    }
 
     // First fit with the fewest new bones: a triangle joins the palette it adds the least to, and opens a new one when
     // none has room. The .vtx lists triangles by locality, so a palette fills with neighbouring triangles.

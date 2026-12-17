@@ -10,6 +10,11 @@
 
 namespace sr {
 
+// Greedy packs triangles from anywhere in the group into the fewest palettes, which reorders triangles across draws.
+// Sequential keeps the group's triangle order: a palette is a run of consecutive triangles and a new one starts where
+// the run no longer fits, as the strips of the .vtx do. Alpha-blended materials draw correctly only in source order.
+enum class PaletteOrder { Greedy, Sequential };
+
 struct VertexBones {
     uint8_t count;           // bones the vertex is weighted to, 1 to 3
     uint8_t bone[3];
@@ -23,6 +28,7 @@ struct PalettePlan {
 };
 
 // `indices` is a triangle list over `vertices`. hardwareBones must be at least 9.
-void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int modelBones, int hardwareBones, PalettePlan* plan);
+void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int modelBones, int hardwareBones,
+                   PaletteOrder order, PalettePlan* plan);
 
 }   // namespace sr

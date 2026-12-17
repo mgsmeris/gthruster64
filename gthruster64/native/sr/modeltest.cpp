@@ -39,7 +39,8 @@ constexpr float kMaxQuantisedNormalAngle = 4.5f;
 
 struct Totals {
     size_t models = 0, buildFailures = 0, structureFailures = 0, contentFailures = 0, skinFailures = 0, compressionFailures = 0, publishFailures = 0;
-    size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0;
+    size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0, orderFailures = 0;
+    uint64_t greedyRanges = 0, sequentialRanges = 0;   // draw ranges of the models that need a non-identity palette, by palette order
     uint64_t flexDeltas = 0;
     size_t lodSanityFailures = 0, meshIdMismatches = 0, tristrips = 0, weightSumOdd = 0;
     uint64_t groups = 0, ranges = 0, stockStrips = 0, sourceVertices = 0, builtVertices = 0, triangles = 0;
@@ -54,6 +55,7 @@ struct Totals {
         contentFailures += other.contentFailures; skinFailures += other.skinFailures; compressionFailures += other.compressionFailures;
         publishFailures += other.publishFailures; lodSanityFailures += other.lodSanityFailures; meshIdMismatches += other.meshIdMismatches;
         tristrips += other.tristrips; weightSumOdd += other.weightSumOdd;
+        orderFailures += other.orderFailures; greedyRanges += other.greedyRanges; sequentialRanges += other.sequentialRanges;
         flexFailures += other.flexFailures; flexModels += other.flexModels; flexConvertedModels += other.flexConvertedModels; flexDeltas += other.flexDeltas;
         groups += other.groups; ranges += other.ranges; stockStrips += other.stockStrips;
         sourceVertices += other.sourceVertices; builtVertices += other.builtVertices; triangles += other.triangles;
@@ -341,6 +343,7 @@ public:
         if (!checkStructure()) return;
         checkMeshIds();
         checkLodSanity();
+        checkTriangleOrder();
         checkContentAndSkinning();
         checkCompression();
         checkPublish();
@@ -459,6 +462,58 @@ private:
     }
 
     // Lower LODs must still be the same model: their bounding boxes lie around the root LOD's.
+    // The triangles of every group, as position triples in draw order.
+    static std::vector<float> drawOrder(const LodData& lod, const GroupData& group) {
+        std::vector<float> order;
+        for (uint32_t r = 0; r < group.numRanges; ++r) {
+            const DrawRange& range = lod.ranges[group.firstRange + r];
+            for (uint32_t i = 0; i < range.indexCount; ++i) {
+                const Vec3& position = lod.vertices[range.baseVertex + lod.indices[range.firstIndex + i]].position;
+                order.insert(order.end(), {position.x, position.y, position.z});
+            }
+        }
+        return order;
+    }
+
+    // A model that needs several palettes must still draw its triangles in the order of the one-palette build, which is
+    // the .vtx's order (alpha-blended meshes depend on it). Also counts what the greedy fit would have saved.
+    void checkTriangleOrder() {
+        if (data_.numBones <= hardwareBones_) return;
+        BuildOptions reference;
+        reference.hardwareBones = 256;
+        ModelData whole;
+        std::string error;
+        if (!prepareModel(m_.mdl, m_.vvd, m_.vtx, reference, &whole, &error)) {
+            ++t_->orderFailures;
+            note("order", error);
+            return;
+        }
+        BuildOptions greedyOptions;
+        greedyOptions.hardwareBones = hardwareBones_;
+        greedyOptions.paletteOrder = PaletteOrder::Greedy;
+        ModelData greedy;
+        if (prepareModel(m_.mdl, m_.vvd, m_.vtx, greedyOptions, &greedy, &error)) {
+            for (int l = data_.rootLod; l < data_.numLods; ++l) t_->greedyRanges += greedy.lods[static_cast<size_t>(l)].ranges.size();
+        }
+        for (int l = data_.rootLod; l < data_.numLods; ++l) {
+            const LodData& lod = data_.lods[static_cast<size_t>(l)];
+            const LodData& expected = whole.lods[static_cast<size_t>(l)];
+            t_->sequentialRanges += lod.ranges.size();
+            if (lod.groups.size() != expected.groups.size()) {
+                ++t_->orderFailures;
+                note("order", "group count differs from the one-palette build");
+                return;
+            }
+            for (size_t g = 0; g < lod.groups.size(); ++g) {
+                if (drawOrder(lod, lod.groups[g]) != drawOrder(expected, expected.groups[g])) {
+                    ++t_->orderFailures;
+                    note("order", "triangles are drawn in another order than the .vtx lists them");
+                    return;
+                }
+            }
+        }
+    }
+
     void checkLodSanity() {
         const auto bounds = [&](const LodData& lod, Vec3* low, Vec3* high) {
             if (lod.vertices.empty()) return false;
@@ -632,8 +687,15 @@ private:
             for (int l = 0; l < hardware.numLods && problem.empty(); ++l) {
                 const StudioLodData& lod = hardware.lods[l];
                 if (lod.switchPoint != data_.lods[static_cast<size_t>(l)].switchPoint || lod.numMaterials != m_.mdl.header().numTextures) problem = "LOD switch point or materials";
-                if (l < hardware.rootLod || !lod.geometry) continue;
-                const LodGeometry& built = *lod.geometry;
+                if (l < hardware.rootLod) continue;
+                const LodGeometry& built = hardwareModelOf(&hardware)->lodGeometry[static_cast<size_t>(l)];
+                if (!lod.meshData && hardware.numStudioMeshes > 0) { problem = "stock mesh tree missing"; break; }
+                // The engine's walk (110540): every mesh, every group, numVertices of the .vtx group.
+                uint64_t treeVertices = 0, sourceVertices = 0;
+                for (int m = 0; m < hardware.numStudioMeshes; ++m)
+                    for (int g = 0; g < lod.meshData[m].numGroups; ++g) treeVertices += static_cast<uint32_t>(lod.meshData[m].groups[g].numVertices);
+                for (const GroupData& group : data_.lods[static_cast<size_t>(l)].groups) sourceVertices += group.sourceVertexCount;
+                if (treeVertices != sourceVertices) problem = "stock mesh tree vertex count";
                 if (built.groups.size() != data_.lods[static_cast<size_t>(l)].groups.size() || built.meshes.size() != static_cast<size_t>(data_.numMeshes)) problem = "group table";
                 for (const HwGroup& group : built.groups) {
                     const GeometryHandle handle = built.geometries[group.geometry];
@@ -732,6 +794,9 @@ int main(int argc, char** argv) {
                t.worstNormalAngle);
         printf("  %zu flexed models (%zu with converted flex data), %llu flex deltas; %zu models whose LOD 1 leaves LOD 0's bounds\n", t.flexModels, t.flexConvertedModels,
                static_cast<unsigned long long>(t.flexDeltas), t.lodSanityFailures);
+        if (t.sequentialRanges)
+            printf("  triangle order kept across palettes: %llu draw ranges in order, %llu if triangles could move between palettes\n", static_cast<unsigned long long>(t.sequentialRanges),
+                   static_cast<unsigned long long>(t.greedyRanges));
         for (const std::string& line : t.lines) printf("  %s\n", line.c_str());
 
         const auto check = [&](bool ok, const char* what, size_t count) {
@@ -749,6 +814,7 @@ int main(int argc, char** argv) {
         check(t.publishFailures == 0, "hardware data publishes and unloads cleanly", t.publishFailures);
         check(t.flexFailures == 0, "flex deltas lie on their group's vertices and are sane", t.flexFailures);
         check(t.lodSanityFailures <= t.models / 1000, "lower LODs lie around the root LOD (a few authored LOD models differ)", t.lodSanityFailures);
+        check(t.orderFailures == 0, "triangles keep the .vtx order across palettes", t.orderFailures);
         check(t.tristrips == 0, "no tristrips in the corpus", t.tristrips);
     }
     printf("%s\n", failures ? "FAILED" : "all checks hold");

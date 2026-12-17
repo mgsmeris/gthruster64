@@ -80,7 +80,8 @@ private:
 class ModelBuilder {
 public:
     ModelBuilder(const MdlView& mdl, const VvdView& vvd, const VtxView& vtx, const BuildOptions& options, ModelData* out)
-        : mdl_(mdl), vvd_(vvd), vtx_(vtx), out_(out), hardwareBones_(std::clamp(options.hardwareBones, kMinHardwareBones, kBoneIdLimit)) {}
+        : mdl_(mdl), vvd_(vvd), vtx_(vtx), out_(out), hardwareBones_(std::clamp(options.hardwareBones, kMinHardwareBones, kBoneIdLimit)),
+          paletteOrder_(options.paletteOrder) {}
 
     bool run(std::string* error) {
         error_ = error;
@@ -256,7 +257,7 @@ private:
             plan.trianglePalette.assign(triangleCount, 0);
             plan.triangleWeightClass.assign(triangleCount, 1);
         } else {
-            planPalettes(groupBones_.data(), triangles_.data(), triangleCount, out_->numBones, hardwareBones_, &plan);
+            planPalettes(groupBones_.data(), triangles_.data(), triangleCount, out_->numBones, hardwareBones_, paletteOrder_, &plan);
         }
 
         LodData& lod = *context.lod;
@@ -271,6 +272,7 @@ private:
         data.firstVertex = static_cast<uint32_t>(lod.vertices.size());
         data.firstRange = static_cast<uint32_t>(lod.ranges.size());
         data.triangleCount = static_cast<uint32_t>(triangleCount);
+        data.sourceVertexCount = static_cast<uint32_t>(group.numVerts);
 
         emitBatches(plan, context, &lod, &data);
         data.vertexCount = static_cast<uint32_t>(lod.vertices.size()) - data.firstVertex;
@@ -397,6 +399,7 @@ private:
     const VtxView& vtx_;
     ModelData* out_;
     const int hardwareBones_;
+    const PaletteOrder paletteOrder_;
     std::string* error_ = nullptr;
     VertexSource source_;
     bool rigid_ = false;

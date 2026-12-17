@@ -27,6 +27,7 @@ struct HwGroup {
     int32_t textureSlot = 0;         // skin-ref slot of the mesh
     int32_t bodyPart = 0, model = 0, mesh = 0;
     uint32_t vertexCount = 0, triangleCount = 0;
+    uint32_t sourceVertexCount = 0;  // see GroupData
     uint32_t firstFlexDelta = 0, numFlexDeltas = 0;
 };
 
@@ -47,6 +48,10 @@ struct LodGeometry {
 struct HardwareModel {
     std::array<StudioLodData, kMaxLods> lods{};
     std::array<LodGeometry, kMaxLods> lodGeometry{};
+    // The stock mesh data tree the engine walks to count vertices (StudioLodData::meshData): per LOD, one entry per mesh
+    // of the model, each pointing at its groups. Only numVertices, flags and numStrips are filled.
+    std::array<std::vector<StudioMeshData>, kMaxLods> stockMeshes;
+    std::array<std::vector<StudioMeshGroup>, kMaxLods> stockGroups;
     std::vector<BonePalette> palettes;          // shared by every LOD's ranges
     std::vector<void*> materials;               // per texture of the .mdl
     std::vector<int32_t> materialFlags;

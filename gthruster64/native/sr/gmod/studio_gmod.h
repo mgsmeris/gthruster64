@@ -143,7 +143,6 @@ struct StudioHardwareData;
 struct StudioLodData;
 struct StudioMeshData;
 struct StudioMeshGroup;
-struct LodGeometry;             // ours (model_finish.h): replaces the stock mesh data tree below
 
 struct StudioMeshGroup {
     void* mesh;                     // 0x00  IMesh*
@@ -179,7 +178,7 @@ struct StudioMeshData {
 static_assert(sizeof(StudioMeshData) == 0x10, "read with stride 0x10 in 121A0");
 
 struct StudioLodData {
-    LodGeometry* geometry;          // 0x00  stock: StudioMeshData*. Only studiorender reads it (the engine never does), so it points at our own tree
+    StudioMeshData* meshData;       // 0x00  engine.dll 110540 and 10B330 walk it (numStudioMeshes entries, groups at stride 0x48) and sum numVertices; our draw data is in HardwareModel
     float switchPoint;              // 0x08
     int32_t numMaterials;           // 0x0C
     void** materials;               // 0x10  IMaterial**
