@@ -107,7 +107,7 @@ public:
             out_->lods[static_cast<size_t>(lod)].switchPoint = entry ? entry->switchPoint : 0.0f;
         }
 
-        if (!collectFlexes() || !collectEyes()) return false;
+        if (!collectFlexes() || !collectEyes() || !collectBodyTable()) return false;
         for (int lod = out_->rootLod; lod < numLods; ++lod)
             if (!buildLod(lod)) return false;
         return true;
@@ -148,6 +148,31 @@ private:
             return mesh.numFlexes == 0 || readFlexes(mesh, &flexByMesh_.back());
         });
         return ok;
+    }
+
+    bool collectBodyTable() {
+        const MdlHeader& header = mdl_.header();
+        BodyTable& table = out_->body;
+        uint32_t nextMesh = 0;
+        for (int b = 0; b < header.numBodyParts; ++b) {
+            const MdlBodyPart* bodyPart = mdl_.bodyPart(b);
+            if (!bodyPart) return fail(format("body part %d does not fit", b));
+            table.bodyParts.push_back({bodyPart->base, bodyPart->numModels, static_cast<uint32_t>(table.models.size())});
+            for (int m = 0; m < bodyPart->numModels; ++m) {
+                const MdlModel* model = mdl_.model(*bodyPart, m);
+                if (!model) return fail(format("model %d/%d does not fit", b, m));
+                table.models.push_back({nextMesh, static_cast<uint32_t>(model->numMeshes)});
+                nextMesh += static_cast<uint32_t>(model->numMeshes);
+            }
+        }
+        table.numSkinRef = header.numSkinRef;
+        table.numSkinFamilies = header.numSkinFamilies;
+        for (int family = 0; family < header.numSkinFamilies; ++family) {
+            const int16_t* row = mdl_.skinFamily(family);
+            if (!row && header.numSkinRef > 0) return fail(format("skin family %d does not fit", family));
+            table.skinRef.insert(table.skinRef.end(), row, row + header.numSkinRef);
+        }
+        return true;
     }
 
     bool collectEyes() {

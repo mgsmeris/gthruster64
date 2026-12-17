@@ -81,6 +81,37 @@ struct EyeData {
     MdlEyeball record{};
 };
 
+// Which models and meshes a body value and a skin select, copied out of the .mdl so that draw code never reads it.
+struct BodyPartData {
+    int32_t base = 1, numModels = 0;
+    uint32_t firstModel = 0;                     // in BodyTable::models
+};
+
+struct ModelSpan {
+    uint32_t firstMesh = 0, numMeshes = 0;       // mesh ids, which run in file order
+};
+
+struct BodyTable {
+    std::vector<BodyPartData> bodyParts;
+    std::vector<ModelSpan> models;
+    int numSkinRef = 0, numSkinFamilies = 0;
+    std::vector<int16_t> skinRef;                // numSkinFamilies rows of numSkinRef texture indices
+
+    // The model a body part shows for `body` (stock 04570); null when the body part has no models.
+    const ModelSpan* selectModel(size_t bodyPart, int body) const {
+        const BodyPartData& part = bodyParts[bodyPart];
+        if (part.numModels <= 0) return nullptr;
+        const int index = (body / (part.base > 0 ? part.base : 1)) % part.numModels;
+        return &models[part.firstModel + static_cast<uint32_t>(index < 0 ? 0 : index)];
+    }
+    // Texture index of a mesh's skin-ref slot in a skin family (a family out of range uses the first).
+    int textureOf(int skin, int slot) const {
+        if (numSkinRef == 0 || slot < 0 || slot >= numSkinRef) return 0;
+        const int family = skin >= 0 && skin < numSkinFamilies ? skin : 0;
+        return skinRef[static_cast<size_t>(family) * static_cast<size_t>(numSkinRef) + static_cast<size_t>(slot)];
+    }
+};
+
 struct GroupData {
     int32_t bodyPart = 0, model = 0, mesh = 0;   // where the group lives in the .mdl
     int32_t meshId = 0;                          // index of the mesh among all meshes of the model (studiohwdata mesh slot)
@@ -120,6 +151,7 @@ struct ModelData {
     std::vector<BonePalette> palettes;
     std::vector<LodData> lods;
     std::vector<EyeData> eyes;
+    BodyTable body;
     std::vector<FlexRecord> flexRecords;         // every mesh's flexes in file order
     bool decalBonesOverflow = false;             // flexed vertices use more bones than the hardware has slots for (stock warns and goes on)
     // Totals for the report.

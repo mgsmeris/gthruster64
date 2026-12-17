@@ -1,0 +1,56 @@
+// What the studiorender draw path needs from the material system's command stream (docs/studiorender-rewrite.md 4.1,
+// X1-X4, X6-X8). A2 provides the real implementation behind `G64MaterialSystem001`; the tests use sr_fake_a2.h.
+//
+// The game thread reserves an ordered slot per draw, in draw order, and prepares the material binds (proxies run there).
+// Any worker later opens the slot as a sub-stream, records commands into it and closes it; the render thread executes the
+// slots in order and waits for an unfinished one.
+#pragma once
+#include "geometry_api.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace sr {
+
+struct BoneMatrix {
+    float m[3][4];
+};
+
+struct BindToken {
+    uint64_t value = 0;              // 0: nothing to bind, the mesh is not drawn
+    explicit operator bool() const { return value != 0; }
+};
+
+using OrderedSlot = uint64_t;
+
+// Commands of one draw. A sub-stream runs inside a state scope: whatever it changes is restored when it ends.
+class SubStream {
+public:
+    virtual ~SubStream() = default;
+    virtual void bind(BindToken token) = 0;
+    virtual void setColorModulation(const float rgba[4]) = 0;
+    virtual void setModelMatrix(const BoneMatrix& matrix) = 0;                 // a model with one bone
+    virtual void setBonePalette(const BoneMatrix* bones, int count) = 0;       // all bones of the draw, copied
+    virtual void setBoneMap(const uint16_t* slotToBone, int count) = 0;        // palette slot -> bone; count 0 is the identity
+    virtual void setNumBoneWeights(int count) = 0;
+    virtual void drawGeometry(GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount) = 0;
+    // One active flex of a group of the geometry: the weight stage's result for the GPU to accumulate (docs 3.5, flex.h).
+    virtual void morphWeights(GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) = 0;
+};
+
+class RenderFront {
+public:
+    virtual ~RenderFront() = default;
+    // Game thread.
+    virtual OrderedSlot reserveOrdered() = 0;
+    virtual BindToken prepareBind(void* material, void* proxyData) = 0;
+    virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
+    // Any thread.
+    virtual SubStream* openSubStream(OrderedSlot slot) = 0;
+    virtual void closeSubStream(SubStream* stream) = 0;
+    virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;          // valid until the frame has been executed
+    virtual uint64_t recordingFrame() const = 0;                               // the frame draws are being added to
+    virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
+};
+
+}   // namespace sr

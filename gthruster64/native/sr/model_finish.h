@@ -55,10 +55,16 @@ struct HardwareModel {
     std::array<std::vector<StudioMeshData>, kMaxLods> stockMeshes;
     std::array<std::vector<StudioMeshGroup>, kMaxLods> stockGroups;
     std::vector<EyeData> eyes;
+    BodyTable body;
+    int numBones = 0;
+    std::vector<FlexRecord> flexRecords;
     std::vector<BonePalette> palettes;          // shared by every LOD's ranges
     std::vector<void*> materials;               // per texture of the .mdl
     std::vector<int32_t> materialFlags;
     GeometryService* service = nullptr;
+    // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
+    int framePins = 0;
+    uint64_t lastUseFrame = 0;
 
     explicit HardwareModel(GeometryService* geometryService) : service(geometryService) {}
     HardwareModel(const HardwareModel&) = delete;

@@ -193,6 +193,9 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
     }
     model->palettes = std::move(data.palettes);
     model->eyes = std::move(data.eyes);
+    model->body = std::move(data.body);
+    model->numBones = data.numBones;
+    model->flexRecords = std::move(data.flexRecords);
 
     result->resident = true;
     for (const LodGeometry& lod : model->lodGeometry)
