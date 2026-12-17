@@ -216,6 +216,22 @@ struct GenericSkinMaterial
 };
 G64_STATIC_ASSERT_SIZE(GenericSkinMaterial, 16 * 15);
 
+// ---- the flashlight pass of LightmappedGeneric and WorldVertexTransition ----
+#define G64_WORLDFLASH_TEXTURE_BASE 0
+#define G64_WORLDFLASH_TEXTURE_DETAIL 2
+#define G64_WORLDFLASH_TEXTURE_BASE2 3
+#define G64_WORLDFLASH_TEXTURE_BUMPMAP 6
+
+struct WorldFlashlightMaterial
+{
+    MaterialCommon common;          // tint.a is $alpha
+    float4 detailTintBlend;         // rgb detail tint, w blend factor
+    float4 baseTransform[2];
+    float4 detailTransform[2];      // the base transform scaled by $detailscale
+    float4 bumpTransform[2];        // the normal map's transform; unused with a detail texture, which makes the normal map follow the base
+};
+G64_STATIC_ASSERT_SIZE(WorldFlashlightMaterial, 16 * 9);
+
 #ifdef __cplusplus
 }   // namespace g64
 #endif

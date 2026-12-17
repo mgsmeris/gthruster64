@@ -5,7 +5,7 @@ namespace g64
 {
 std::span<const ProgramInfo> Programs()
 {
-    static const ProgramInfo programs[] = { SpriteProgram, LightmappedProgram, GenericProgram, GenericBumpProgram, GenericSkinProgram };
+    static const ProgramInfo programs[] = { SpriteProgram, LightmappedProgram, GenericProgram, GenericBumpProgram, GenericSkinProgram, WorldFlashlightProgram };
     return programs;
 }
 

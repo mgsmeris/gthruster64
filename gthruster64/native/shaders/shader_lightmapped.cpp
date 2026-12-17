@@ -1,7 +1,8 @@
 // LightmappedGeneric and WorldVertexTransition: the C++ half of lightmappedgeneric_dx9_helper.cpp
 // (the Source SDK's stdshaders) on the Direct3D 12 types. WorldVertexTransition is the same helper
 // with $basetexture2 as its reason to exist. Not ported (the stock shader draws these): seamless
-// mapping, outline and soft edges, blend modulation, masked blending, the flashlight pass.
+// mapping, outline and soft edges, blend modulation, masked blending; the flashlight pass is ported for plain, normal-mapped
+// and two-texture surfaces (not for self-shadowed or two normal maps, which the stock shader draws).
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_support.h"
 
@@ -105,6 +106,21 @@ const ComboAxis kAxes[] = {
     { "NORMALMAPALPHAENVMAPMASK", 1, 3 },
     { "WARPLIGHTING", 1, 2 },
 };
+
+// The flashlight pass has a program of its own, like the stock engine's flashlight shader.
+enum WorldFlashlightAxis : size_t { FlashlightAxisNormalMap, FlashlightAxisBaseTexture2, FlashlightAxisDetail, FlashlightAxisDetailBlendMode };
+
+const ComboAxis kWorldFlashlightAxes[] = {
+    { "NORMALMAP", 1, 3 },
+    { "WORLDVERTEXTRANSITION", 1, 3 },
+    { "DETAILTEXTURE", 1, 3 },
+    { "DETAIL_BLEND_MODE", 1, 2 },
+};
+
+bool IsValidWorldFlashlightCombo(const ComboPacker& c)
+{
+    return c.Get(FlashlightAxisDetail) != 0 || c.Get(FlashlightAxisDetailBlendMode) == 0;
+}
 
 // The detail blend modes of the stock shader: 0 and 1, and 10 and 11 for a detail texture that is
 // a self-shadowed bump map, with and without a normal map. Modes 2 to 9 are skipped by
@@ -234,6 +250,70 @@ public:
     DrawPlan PlanDraw(const PreparedPass& pass, const DrawVariant&) const override
     {
         return { pass.combo, pass.vertexAttributes };
+    }
+
+    // CBaseVSShader::DrawFlashlight_dx90 for a lightmapped material: the flashlight adds to what the first pass drew.
+    bool PrepareFlashlight(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out) const override
+    {
+        if (!config.srgbWrite || UsesUnportedFeature(p))
+            return false;
+        LightmappedFeatures f;
+        if (!ResolveFeatures(p, config, f) || f.ssbump || f.bump2)
+            return false;
+
+        const int detailMode = f.detail ? std::clamp(int(p[DetailBlendMode].v[0]), 0, 1) : 0;
+        ComboPacker combo(kWorldFlashlightAxes);
+        combo.Set(FlashlightAxisNormalMap, f.bump);
+        combo.Set(FlashlightAxisBaseTexture2, f.base2);
+        combo.Set(FlashlightAxisDetail, f.detail);
+        combo.Set(FlashlightAxisDetailBlendMode, detailMode);
+
+        out = PreparedMaterial{};
+        out.passCount = 1;
+        PreparedPass& pass = out.passes[0];
+        pass.program = Program::WorldFlashlight;
+        pass.combo = combo.Key();
+        pass.vertexAttributes = VertexPosition | VertexNormal | VertexTexCoord0 | (f.base2 ? VertexColor : 0) |
+                                (f.bump ? (VertexTangentS | VertexTangentT) : 0);
+
+        const bool translucent = p[Alpha].v[0] != 1.0f || (f.base && p[BaseTexture].textureTranslucent);
+        out.translucent = translucent;
+        PassState& state = pass.state;
+        state.blend = translucent ? BlendMode::AlphaAdd : BlendMode::Add;
+        state.cullBackFaces = p[NoCull].v[0] == 0;
+        state.depthTest = p[IgnoreZ].v[0] == 0;
+        state.depthWrite = false;
+        state.alphaWrite = false;
+        state.fog = FogMode::Black;
+        pass.flashlight = true;
+
+        WorldFlashlightMaterial& m = InitConstants<WorldFlashlightMaterial>(pass);
+        const bool alphaTest = p[AlphaTest].v[0] != 0;
+        const float reference = p[AlphaTestReference].v[0];
+        pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : DefaultAlphaTestReference) : 0.0f;
+        m.common.tint = { 1.0f, 1.0f, 1.0f, p[Alpha].v[0] };
+        m.common.alphaParams = { pass.alphaTestReference, 0.0f, 0.0f, alphaTest ? 1.0f : 0.0f };
+        m.detailTintBlend = { p[DetailTint].v[0], p[DetailTint].v[1], p[DetailTint].v[2], p[DetailBlendFactor].v[0] };
+        float rows[2][4];
+        CopyTransform(rows, p[BaseTextureTransform]);
+        std::memcpy(m.baseTransform, rows, sizeof(rows));
+        const float detailScale = p[DetailScale].v[0];
+        CopyTransform(rows, p[BaseTextureTransform], detailScale, detailScale);
+        std::memcpy(m.detailTransform, rows, sizeof(rows));
+        CopyTransform(rows, p[BumpTransform]);
+        std::memcpy(m.bumpTransform, rows, sizeof(rows));
+
+        if (f.base)
+            AddTexture(pass, G64_WORLDFLASH_TEXTURE_BASE, p[BaseTexture], uint32_t(p[Frame].v[0]), true);
+        else
+            AddStandardTexture(pass, G64_WORLDFLASH_TEXTURE_BASE, StandardTexture::Grey, true);
+        if (f.detail)
+            AddTexture(pass, G64_WORLDFLASH_TEXTURE_DETAIL, p[Detail], uint32_t(p[DetailFrame].v[0]), detailMode != 0);
+        if (f.base2)
+            AddTexture(pass, G64_WORLDFLASH_TEXTURE_BASE2, p[BaseTexture2], uint32_t(p[Frame2].v[0]), true);
+        if (f.bump)
+            AddTexture(pass, G64_WORLDFLASH_TEXTURE_BUMPMAP, p[BumpMap], uint32_t(p[BumpFrame].v[0]), false);
+        return true;
     }
 
 private:
@@ -382,6 +462,7 @@ const LightmappedShader kWorldVertexTransition("WorldVertexTransition");
 }   // namespace
 
 const ProgramInfo LightmappedProgram{ Program::Lightmapped, "hlsl/g64_lightmapped.hlsl", kAxes, IsValidCombo };
+const ProgramInfo WorldFlashlightProgram{ Program::WorldFlashlight, "hlsl/g64_world_flashlight.hlsl", kWorldFlashlightAxes, IsValidWorldFlashlightCombo };
 const IShader& LightmappedGenericInstance() { return kLightmappedGeneric; }
 const IShader& WorldVertexTransitionInstance() { return kWorldVertexTransition; }
 }   // namespace g64

@@ -611,6 +611,34 @@ std::string g_sdkDir;
 
 std::string ErrorText(ID3DBlob* errors) { return errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()) : "?"; }
 
+std::vector<D3D_SHADER_MACRO> ToMacros(const std::vector<std::string>& defines, std::vector<std::string>& names, std::vector<std::string>& values)
+{
+    for (const std::string& d : defines)
+    {
+        const size_t eq = d.find('=');
+        names.push_back(d.substr(0, eq));
+        values.push_back(d.substr(eq + 1));
+    }
+    std::vector<D3D_SHADER_MACRO> macros;
+    for (size_t i = 0; i < names.size(); i++)
+        macros.push_back({ names[i].c_str(), values[i].c_str() });
+    macros.push_back({ nullptr, nullptr });
+    return macros;
+}
+
+ComPtr<ID3DBlob> CompileFxcSource(const std::string& source, const std::vector<std::string>& defines, const char* target)
+{
+    std::vector<std::string> names, values;
+    const std::vector<D3D_SHADER_MACRO> macros = ToMacros(defines, names, values);
+    ComPtr<ID3DBlob> code, errors;
+    // The name puts the source in the SDK's directory, which is where its includes are searched.
+    const std::string name = g_sdkDir + "\\test_reference.fxc";
+    const HRESULT hr = D3DCompile(source.data(), source.size(), name.c_str(), macros.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", target, 0, 0, &code, &errors);
+    if (FAILED(hr))
+        throw std::runtime_error(std::string("test reference shader (") + target + "): " + ErrorText(errors.Get()));
+    return code;
+}
+
 ComPtr<ID3DBlob> CompileFxc(const std::string& file, const std::vector<std::string>& defines, const char* target)
 {
     std::vector<std::string> names, values;
@@ -675,6 +703,7 @@ ComPtr<ID3D12RootSignature> CreateReferenceRoot(ID3D12Device* device)
 struct ReferencePass
 {
     std::string vsFile, psFile;
+    std::string psSource;               // a pixel shader written for the test, used instead of psFile when set
     std::vector<std::string> vsDefines, psDefines;
     D9Constants vs{}, ps{};
     D9Fixed fixed{};
@@ -943,7 +972,8 @@ Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
             const Compiled vs = TranslateSm3(CompileFxc(g_sdkDir + "\\" + pass.vsFile, vsDefines, "vs_2_0"), {}, "vs_5_0");
             sm3::Options psOptions;
             psOptions.alphaFunc = pass.alphaFunc;
-            const Compiled ps = TranslateSm3(CompileFxc(g_sdkDir + "\\" + pass.psFile, psDefines, "ps_2_b"), psOptions, "ps_5_0");
+            const Compiled ps = TranslateSm3(pass.psSource.empty() ? CompileFxc(g_sdkDir + "\\" + pass.psFile, psDefines, "ps_2_b")
+                                                                   : CompileFxcSource(pass.psSource, psDefines, "ps_2_b"), psOptions, "ps_5_0");
 
             std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
             for (const sm3::Input& in : vs.info.inputs)
@@ -1116,9 +1146,137 @@ g64::MaterialParams LightmappedParams(const g64::IShader& shader, const Lightmap
     return p;
 }
 
+// The flashlight registers of the stock pixel shaders and its three textures (noise, cookie, depth).
+void SetReferenceFlashlight(ReferencePass& r, const Environment& env, int shadowTweaksRegister, int attenuationRegister, int colorRegister,
+                            int screenScaleRegister, int noiseSampler, int cookieSampler, int depthSampler)
+{
+    SetRegister(r.ps, shadowTweaksRegister, FlashlightShadowTweaks[0], FlashlightShadowTweaks[1], FlashlightShadowTweaks[2], FlashlightShadowTweaks[3]);
+    SetRegister(r.ps, attenuationRegister, FlashlightAttenuation[0], FlashlightAttenuation[1], FlashlightAttenuation[2], FlashlightAttenuation[3]);
+    SetRegister(r.ps, attenuationRegister + 1, FlashlightPosition[0], FlashlightPosition[1], FlashlightPosition[2], 1.0f);
+    for (int k = 0; k < 4; k++)
+        SetRegister(r.ps, attenuationRegister + 2 + k, FlashlightMatrixRegisters[k][0], FlashlightMatrixRegisters[k][1], FlashlightMatrixRegisters[k][2], FlashlightMatrixRegisters[k][3]);
+    SetRegister(r.ps, colorRegister, FlashlightColor[0], FlashlightColor[1], FlashlightColor[2], env.flashlightNoLambert ? FlashlightNoLambertValue : 0.0f);
+    SetRegister(r.ps, screenScaleRegister, FlashlightScreenScale[0], FlashlightScreenScale[1], 0, 0);
+    r.textures.push_back({ UINT(noiseSampler), PoolNoise, false, false });
+    r.textures.push_back({ UINT(cookieSampler), PoolCookie, true, false });
+    r.textures.push_back({ UINT(depthSampler), PoolShadowDepth, false, false });
+}
+
+// The pixel shader that the stock flashlight pass of lightmapped materials runs is not in the SDK. This one is
+// written from the stock vertex shader's outputs and the stock DoFlashlight of common_flashlight_fxc.h: base
+// texture (blended with the second one, combined with the detail), times the flashlight.
+std::string WorldFlashlightPixelSource()
+{
+    return std::string("#include \"common_ps_fxc.h\"\n#include \"common_flashlight_fxc.h\"\n") + R"(
+const float4 g_DetailTint_Blend : register(c0);
+const float4 g_Modulation : register(c1);
+const float4 g_ShadowTweaks : register(c2);
+const float4 g_FlashlightAttenuationFactors : register(c13);
+const float3 g_FlashlightPos : register(c14);
+sampler SpotSampler : register(s0);
+sampler BaseSampler : register(s1);
+sampler NormalSampler : register(s3);
+sampler Base2Sampler : register(s4);
+sampler RandRotSampler : register(s5);
+sampler DepthSampler : register(s7);
+sampler DetailSampler : register(s8);
+
+struct PS_INPUT
+{
+    float4 spotTexCoord : TEXCOORD0;
+    float2 baseTexCoord : TEXCOORD1;
+#if NORMALMAP
+    float3 tangentPosToLightVector : TEXCOORD2;
+    float2 normalMapTexCoord : TEXCOORD3;
+#else
+    float3 worldPosToLightVector : TEXCOORD2;
+    float3 normal : TEXCOORD3;
+#endif
+    float2 detailCoords : TEXCOORD4;
+    float4 worldPos_worldTransition : TEXCOORD5;
+    float3 vProjPos : TEXCOORD6;
+};
+
+float4 main(PS_INPUT i) : COLOR
+{
+    float4 baseColor = tex2D(BaseSampler, i.baseTexCoord);
+#if WORLDVERTEXTRANSITION
+    baseColor = lerp(baseColor, tex2D(Base2Sampler, i.baseTexCoord), i.worldPos_worldTransition.w);
+#endif
+#if DETAILTEXTURE
+    float4 detailColor = tex2D(DetailSampler, i.detailCoords);
+    detailColor.rgb *= g_DetailTint_Blend.rgb;
+    baseColor = TextureCombine(baseColor, detailColor, DETAIL_BLEND_MODE, g_DetailTint_Blend.w);
+#endif
+    float2 screenPos = i.vProjPos.xy / i.vProjPos.z;
+    float3 worldPos = i.worldPos_worldTransition.xyz;
+#if NORMALMAP
+    float3 tangentNormal = tex2D(NormalSampler, i.normalMapTexCoord).xyz * 2.0f - 1.0f;
+    float3 flashlight = DoFlashlight(g_FlashlightPos, worldPos, i.spotTexCoord, float3(0, 0, 1), g_FlashlightAttenuationFactors.xyz,
+        g_FlashlightAttenuationFactors.w, SpotSampler, DepthSampler, RandRotSampler, ATI_NOPCF, FLASHLIGHTSHADOWS, false, screenPos, false, g_ShadowTweaks, false);
+    flashlight *= saturate(dot(tangentNormal, normalize(i.tangentPosToLightVector)) + flFlashlightNoLambertValue);
+#else
+    float3 flashlight = DoFlashlight(g_FlashlightPos, worldPos, i.spotTexCoord, normalize(i.normal), g_FlashlightAttenuationFactors.xyz,
+        g_FlashlightAttenuationFactors.w, SpotSampler, DepthSampler, RandRotSampler, ATI_NOPCF, FLASHLIGHTSHADOWS, false, screenPos, false, g_ShadowTweaks, true);
+#endif
+    float4 result;
+    result.rgb = baseColor.rgb * flashlight;
+    result.a = baseColor.a * g_Modulation.a;
+    return result;
+}
+)";
+}
+
+// The flashlight pass of lightmapped_generic: lightmappedgeneric_flashlight_vs20.fxc with the constants
+// CBaseVSShader::SetFlashlightVertexShaderConstants sets.
+std::vector<ReferencePass> WorldFlashlightReference(const LightmappedSpec& s, const Environment& env)
+{
+    ReferencePass r;
+    const bool bump = s.bump != 0, base2 = s.base2 != 0, detail = s.detail != 0;
+    const int detailMode = detail ? std::min(s.detailMode, 1) : 0;
+    r.vsFile = "lightmappedgeneric_flashlight_vs20.fxc";
+    r.psSource = WorldFlashlightPixelSource();
+    r.vsDefines = { Flag("NORMALMAP", bump), Flag("WORLDVERTEXTRANSITION", base2), "SEAMLESS=0", Flag("DETAIL", detail), "DOWATERFOG=0", "COMPRESSED_VERTS=0" };
+    r.psDefines = { Flag("NORMALMAP", bump), Flag("WORLDVERTEXTRANSITION", base2), Flag("DETAILTEXTURE", detail), DefineValue("DETAIL_BLEND_MODE", detailMode),
+                    Flag("FLASHLIGHTSHADOWS", env.flashlightShadows) };
+
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 48, FlashlightPosition[0], FlashlightPosition[1], FlashlightPosition[2], 1.0f / (0.6f * FlashlightAttenuation[3] - FlashlightAttenuation[3]));
+    for (int k = 0; k < 4; k++)
+        SetRegister(r.vs, 49 + k, FlashlightMatrixRegisters[k][0], FlashlightMatrixRegisters[k][1], FlashlightMatrixRegisters[k][2], FlashlightMatrixRegisters[k][3]);
+    SetRegister(r.vs, 53, FlashlightAttenuation[0], FlashlightAttenuation[1], FlashlightAttenuation[2], FlashlightAttenuation[3]);
+    SetRegister(r.vs, 54, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 55, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    const float (&second)[8] = detail ? s.transform : s.bumpTransform;
+    const float scale = detail ? s.detailScale : 1.0f;
+    SetRegister(r.vs, 56, second[0] * scale, second[1] * scale, second[2], second[3] * scale);
+    SetRegister(r.vs, 57, second[4] * scale, second[5] * scale, second[6], second[7] * scale);
+
+    SetRegister(r.ps, 0, s.detailTint[0], s.detailTint[1], s.detailTint[2], s.detailBlend);
+    SetRegister(r.ps, 1, 1, 1, 1, s.alpha);
+    SetRegister(r.ps, 14, FlashlightPosition[0], FlashlightPosition[1], FlashlightPosition[2], 1.0f);
+    SetReferenceFlashlight(r, env, 2, 13, 28, 31, 5, 0, 7);
+    SetReferenceFog(r, env, 21, true);
+
+    r.textures.push_back({ 1, s.base, true, false });
+    if (base2) r.textures.push_back({ 4, s.base2, true, false });
+    if (bump) r.textures.push_back({ 3, s.bump, false, false });
+    if (detail) r.textures.push_back({ 8, s.detail, detailMode != 0, false });
+    r.blend = s.expectBlend;
+    r.alphaWrite = false;
+    if (s.alphaTest)
+    {
+        r.alphaFunc = 7;
+        r.alphaRef = 0.7f;
+    }
+    return { r };
+}
+
 // lightmappedgeneric_dx9_helper.cpp, written out for the materials the test uses.
 std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s, const Environment& env)
 {
+    if (env.flashlight)
+        return WorldFlashlightReference(s, env);
     ReferencePass r;
     r.vsFile = "lightmappedgeneric_vs20.fxc";
     r.psFile = "lightmappedgeneric_ps2x.fxc";
@@ -1279,22 +1437,6 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     SetParam(p, "hdrcolorscale", { s.hdrScale });
     if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
     return p;
-}
-
-// The flashlight registers of the stock pixel shaders and its three textures (noise, cookie, depth).
-void SetReferenceFlashlight(ReferencePass& r, const Environment& env, int shadowTweaksRegister, int attenuationRegister, int colorRegister,
-                            int screenScaleRegister, int noiseSampler, int cookieSampler, int depthSampler)
-{
-    SetRegister(r.ps, shadowTweaksRegister, FlashlightShadowTweaks[0], FlashlightShadowTweaks[1], FlashlightShadowTweaks[2], FlashlightShadowTweaks[3]);
-    SetRegister(r.ps, attenuationRegister, FlashlightAttenuation[0], FlashlightAttenuation[1], FlashlightAttenuation[2], FlashlightAttenuation[3]);
-    SetRegister(r.ps, attenuationRegister + 1, FlashlightPosition[0], FlashlightPosition[1], FlashlightPosition[2], 1.0f);
-    for (int k = 0; k < 4; k++)
-        SetRegister(r.ps, attenuationRegister + 2 + k, FlashlightMatrixRegisters[k][0], FlashlightMatrixRegisters[k][1], FlashlightMatrixRegisters[k][2], FlashlightMatrixRegisters[k][3]);
-    SetRegister(r.ps, colorRegister, FlashlightColor[0], FlashlightColor[1], FlashlightColor[2], env.flashlightNoLambert ? FlashlightNoLambertValue : 0.0f);
-    SetRegister(r.ps, screenScaleRegister, FlashlightScreenScale[0], FlashlightScreenScale[1], 0, 0);
-    r.textures.push_back({ UINT(noiseSampler), PoolNoise, false, false });
-    r.textures.push_back({ UINT(cookieSampler), PoolCookie, true, false });
-    r.textures.push_back({ UINT(depthSampler), PoolShadowDepth, false, false });
 }
 
 // vertexlitgeneric_dx9_helper.cpp, written out for the materials the test uses.
@@ -1873,6 +2015,27 @@ int main(int argc, char** argv)
             s = {}; s.name = "lmg_bump_selfillum_translucent", s.base = PoolBase; s.bump = PoolBump; s.selfIllum = true; s.selfIllumTint[1] = 0.6f; s.expectBlend = BlendMode::Alpha;
             specs.push_back(s);
             s = {}; s.name = "lmg_bump_vertexcolor_alpha", s.bump = PoolBump; s.vertexColor = true; s.alpha = 0.7f; s.expectBlend = BlendMode::Alpha; s.env.fog = Environment::Fog::Height;
+            specs.push_back(s);
+            // flashlight passes of the lightmapped shaders
+            s = {}; s.name = "flash_lmg"; s.expectBlend = BlendMode::Add; s.env.flashlight = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_lmg_shadows_translucent"; s.base = PoolBase; s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true; s.env.flashlightShadows = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_lmg_bump"; s.bump = PoolBump; s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.bumpTransform[0] = 2; s.bumpTransform[5] = 2;
+            specs.push_back(s);
+            s = {}; s.name = "flash_lmg_bump_shadows_nolambert"; s.bump = PoolBump; s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.env.flashlightShadows = true;
+            s.env.flashlightNoLambert = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_wvt_base2_detail"; s.shader = "WorldVertexTransition"; s.base2 = PoolBase2; s.detail = PoolDetail; s.detailMode = 1; s.detailBlend = 0.6f;
+            s.detailScale = 2; s.transform[0] = 1.5f; s.transform[3] = 0.1f; s.expectBlend = BlendMode::Add; s.env.flashlight = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_wvt_bump_detail_mod2x_shadows"; s.shader = "WorldVertexTransition"; s.base2 = PoolBase2; s.bump = PoolBump; s.detail = PoolDetail;
+            s.detailMode = 0; s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.env.flashlightShadows = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_lmg_alphatest_additive_ignores_envmap"; s.base = PoolBase; s.alphaTest = true; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true;
+            specs.push_back(s);
+            s = {}; s.name = "flash_lmg_alpha"; s.alpha = 0.6f; s.expectBlend = BlendMode::AlphaAdd; s.env.flashlight = true;
             specs.push_back(s);
             for (const LightmappedSpec& spec : specs)
             {

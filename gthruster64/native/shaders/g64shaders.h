@@ -118,7 +118,7 @@ enum class BlendMode : uint8_t
 
 enum class FogMode : uint8_t { FogColor, Black };
 
-enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal };
+enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal, Grey };
 
 struct TextureBinding
 {
