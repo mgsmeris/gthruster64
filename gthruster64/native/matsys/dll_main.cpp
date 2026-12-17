@@ -1,6 +1,7 @@
 // materialsystem.dll: the exports the engine and the other game modules resolve.
 #include <windows.h>
 
+#include <cstdio>
 #include <mutex>
 
 #include "diag.h"
@@ -17,6 +18,7 @@ PrintFn g_warning = nullptr;
 
 void forwardWarning(const char* message) {
     if (g_warning) g_warning("%s", message);
+    else std::fputs(message, stderr);   // no engine log (offline tests)
 }
 
 // The warnings of the material code go to the engine's log, which tier0 exports.

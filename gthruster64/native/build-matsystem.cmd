@@ -1,6 +1,6 @@
 @echo off
 rem Builds materialsystem.dll (obj\matsystem\materialsystem.dll): the material system front object over sa12, the texture library
-rem and the stock shader DLLs. Needs sdk2013 beside the repository. With "test" it also builds and runs obj\matsystemtest.exe.
+rem and the stock shader DLLs. Needs sdk2013 beside the repository. With "test" it also builds and runs obj\matsystemtest.exe in the three render modes; "testexe" only builds it.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
@@ -8,10 +8,11 @@ if not exist obj mkdir obj
 if not exist obj\matsystem mkdir obj\matsystem
 set SDK=..\..\sdk2013\mp\src
 set SDKINC=/Isa12\gmod /Isdkfix /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
-set DEFS=/DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS
+set DEFS=/DNDEBUG /DNOMINMAX /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS
 if not exist obj\LzmaDec.obj cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
 cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT %DEFS% %SDKINC% /I%SDK%\utils\lzma\C /Foobj\matsystem\shaderapi12.obj sa12\shaderapi12.cpp || exit /b 1
 if not exist obj\matsystem\tex mkdir obj\matsystem\tex
+if not exist obj\matsystem\test mkdir obj\matsystem\test
 set TEX=render\textures\image_format.cpp render\textures\vtf_file.cpp render\textures\pixel_convert.cpp render\textures\gpu_texture.cpp render\textures\gpu_upload.cpp render\textures\texture.cpp render\textures\texture_special.cpp render\textures\scratch_vtf.cpp render\textures\gmod_texture.cpp matsys\texture_services.cpp matsys\texture_stack.cpp matsys\game_files.cpp
 cl /nologo /c /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /I. /Imatsys /Ifs /Icore /Foobj\matsystem\tex\ %TEX% core\g64core.cpp || exit /b 1
 set MS=matsys\names.cpp matsys\vmt_parse.cpp matsys\vmt_patch.cpp matsys\diag.cpp matsys\material_var.cpp matsys\material.cpp matsys\material_dict.cpp matsys\material_proxies.cpp matsys\shader_dll.cpp matsys\shader_system.cpp matsys\immediate_context.cpp matsys\lightmaps.cpp matsys\shader_util.cpp matsys\render_context.cpp matsys\var_block.cpp matsys\clear_buffer_quad.cpp matsys\frame_buffer.cpp matsys\render_queue.cpp matsys\queued_mesh.cpp matsys\queued_context.cpp matsys\lightmap_layout.cpp matsys\lightmap_system.cpp
@@ -20,7 +21,11 @@ set FS=fs\io.cpp fs\vpk.cpp fs\path.cpp fs\search_paths.cpp fs\report.cpp
 set FRONT=matsys\material_system.cpp matsys\material_system_resources.cpp matsys\render_backend.cpp matsys\stub_system.cpp matsys\dll_main.cpp
 cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\ /LD %FRONT% %MS% %P7% %FS% obj\matsystem\shaderapi12.obj obj\LzmaDec.obj obj\matsystem\tex\*.obj /Feobj\matsystem\materialsystem.dll /link user32.lib synchronization.lib d3d12.lib dxgi.lib || exit /b 1
 echo built materialsystem.dll
+if /i "%1"=="test" set BUILDTEST=1
+if /i "%1"=="testexe" set BUILDTEST=1
+if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp fs\io.cpp fs\vpk.cpp fs\path.cpp /Feobj\matsystemtest.exe /link user32.lib || exit /b 1
 if /i "%1"=="test" (
-  cl /nologo /O2 /EHsc /std:c++20 /W3 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /Imatsys /Ifs /Foobj\matsystem\ matsys\matsystemtest.cpp /Feobj\matsystemtest.exe /link user32.lib || exit /b 1
-  obj\matsystemtest.exe
+  obj\matsystemtest.exe 0 || exit /b 1
+  obj\matsystemtest.exe 1 || exit /b 1
+  obj\matsystemtest.exe 2 || exit /b 1
 )

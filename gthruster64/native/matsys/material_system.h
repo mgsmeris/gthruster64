@@ -62,7 +62,7 @@ private:
 
     void registerConsole();
     bool createBackend(void* window);
-    void loadShaderDlls();
+    std::vector<std::wstring> shaderDllPaths() const;
     void applyConfig(const MaterialSystem_Config_t& config);
     ShaderDeviceInfo_t deviceInfo(const MaterialSystem_Config_t& config) const;
     RenderMode renderMode() const;
@@ -81,7 +81,6 @@ private:
     BaseFileSystemSlots* baseFiles_ = nullptr;
     bool connected_ = false;
     bool initialised_ = false;
-    bool shaderDllsPending_ = false;
     bool modInitialised_ = false;
     bool inFrame_ = false;
     bool inStubMode_ = false;

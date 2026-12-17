@@ -62,6 +62,18 @@ public:
     // plane) with one vertex colour: the draw behind DrawClearBufferQuad.
     void drawClipSpaceQuad(Material& material, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
+    // The source and destination of IMatRenderContext::DrawScreenSpaceRectangle, in pixels of the viewport and of the source.
+    struct ScreenRect {
+        int x, y, width, height;
+        float u0, v0, u1, v1;
+        int sourceWidth, sourceHeight;
+        int xDice, yDice;
+    };
+    // Both draw with the bound material over the whole render target (the quad) or a rectangle of the viewport, in clip space:
+    // the caller has set the view and projection matrices to identity.
+    void drawScreenSpaceQuad(int targetWidth, int targetHeight);
+    void drawScreenSpaceRectangle(const ScreenRect& rect, int viewportWidth, int viewportHeight);
+
     // Reads the bound render target back as RGBA8; waits for the GPU.
     void readPixels(int x, int y, int width, int height, uint8_t* rgba);
 

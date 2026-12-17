@@ -2,6 +2,8 @@
 
 #include <thread>
 
+#include "diag.h"
+
 namespace g64ms {
 
 namespace {
@@ -31,6 +33,10 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
 
     backend->shaders_ = std::make_unique<ShaderSystem>(parts.api, parts.shadow, backend->stack_->services(), &parts.hardware, &parts.config,
                                                        parts.appFactory);
+    for (const std::wstring& path : parts.shaderDlls) {
+        std::string error;
+        if (!backend->shaders_->loadShaderDll(path, error)) Warn("Could not load a shader DLL: %s\n", error.c_str());
+    }
     backend->dict_ = std::make_unique<MaterialDict>(parts.files, backend->shaders_->catalog());
     backend->immediate_ = std::make_unique<ImmediateContext>(parts.api, parts.device);
     backend->render_ = std::make_unique<RenderContext>(

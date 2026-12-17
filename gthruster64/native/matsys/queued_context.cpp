@@ -848,9 +848,17 @@ void QueuedRenderContext::GetMaxToRender(IMesh* mesh, bool, int* maxVertices, in
 }
 int QueuedRenderContext::GetMaxVerticesToRender(IMaterial*) { return kMaxDrawVertices; }
 int QueuedRenderContext::GetMaxIndicesToRender() { return kMaxDrawIndices; }
-void QueuedRenderContext::DrawScreenSpaceQuad(IMaterial*) { unsupported("DrawScreenSpaceQuad"); }
-void QueuedRenderContext::DrawScreenSpaceRectangle(IMaterial*, int, int, int, int, float, float, float, float, int, int, void*, int, int) {
-    unsupported("DrawScreenSpaceRectangle");
+void QueuedRenderContext::DrawScreenSpaceQuad(IMaterial* material) {
+    if (!material) return;
+    bindMaterial(*materialOf(material), nullptr);
+    record(&RenderContext::drawBoundScreenSpaceQuad);
+}
+
+void QueuedRenderContext::DrawScreenSpaceRectangle(IMaterial* material, int destx, int desty, int width, int height, float srcX0, float srcY0, float srcX1,
+                                                   float srcY1, int srcWidth, int srcHeight, void*, int xDice, int yDice) {
+    if (!material) return;
+    bindMaterial(*materialOf(material), nullptr);
+    record(&RenderContext::drawBoundScreenSpaceRectangle, destx, desty, width, height, srcX0, srcY0, srcX1, srcY1, srcWidth, srcHeight, xDice, yDice);
 }
 void QueuedRenderContext::BeginBatch(IMesh*) { unsupported("BeginBatch"); }
 void QueuedRenderContext::BindBatch(IMesh*, IMaterial*) { unsupported("BindBatch"); }

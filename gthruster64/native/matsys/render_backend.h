@@ -3,6 +3,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "materialsystem/materialsystem_config.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
@@ -38,6 +39,7 @@ struct RenderBackendParts {
     GameFiles& files;
     CreateInterfaceFn appFactory;
     RenderMode mode;
+    std::vector<std::wstring> shaderDlls;   // loaded before the first material is made: the error material needs its shader
 };
 
 // Drops the shader state of a material only when no queued frame can still draw with it.

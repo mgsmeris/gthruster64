@@ -403,9 +403,48 @@ void RenderContext::GetMaxToRender(IMesh* mesh, bool maxUntilFlush, int* maxVert
 }
 int RenderContext::GetMaxVerticesToRender(IMaterial*) { return 32768; }
 int RenderContext::GetMaxIndicesToRender() { return 32768; }
-void RenderContext::DrawScreenSpaceQuad(IMaterial*) { unsupported("DrawScreenSpaceQuad"); }
-void RenderContext::DrawScreenSpaceRectangle(IMaterial*, int, int, int, int, float, float, float, float, int, int, void*, int, int) {
-    unsupported("DrawScreenSpaceRectangle");
+namespace {
+// Screen space draws run with the view and projection matrices at identity and put the caller's matrices back.
+template <class Draw>
+void withIdentityMatrices(IShaderAPI& api, Draw&& draw) {
+    for (const MaterialMatrixMode_t mode : {MATERIAL_VIEW, MATERIAL_PROJECTION}) {
+        api.MatrixMode(mode);
+        api.PushMatrix();
+        api.LoadIdentity();
+    }
+    draw();
+    for (const MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW}) {
+        api.MatrixMode(mode);
+        api.PopMatrix();
+    }
+}
+}   // namespace
+
+void RenderContext::DrawScreenSpaceQuad(IMaterial* material) {
+    if (!material) return;
+    Bind(material, nullptr);
+    drawBoundScreenSpaceQuad();
+}
+
+void RenderContext::DrawScreenSpaceRectangle(IMaterial* material, int destx, int desty, int width, int height, float srcX0, float srcY0, float srcX1,
+                                             float srcY1, int srcWidth, int srcHeight, void*, int xDice, int yDice) {
+    if (!material) return;
+    Bind(material, nullptr);
+    drawBoundScreenSpaceRectangle(destx, desty, width, height, srcX0, srcY0, srcX1, srcY1, srcWidth, srcHeight, xDice, yDice);
+}
+
+void RenderContext::drawBoundScreenSpaceQuad() {
+    int width = 0, height = 0;
+    GetRenderTargetDimensions(width, height);
+    withIdentityMatrices(api_, [&] { immediate_.drawScreenSpaceQuad(width, height); });
+}
+
+void RenderContext::drawBoundScreenSpaceRectangle(int destX, int destY, int width, int height, float u0, float v0, float u1, float v1, int sourceWidth,
+                                                  int sourceHeight, int xDice, int yDice) {
+    int x = 0, y = 0, viewportWidth = 0, viewportHeight = 0;
+    GetViewport(x, y, viewportWidth, viewportHeight);
+    const ImmediateContext::ScreenRect rect{destX, destY, width, height, u0, v0, u1, v1, sourceWidth, sourceHeight, xDice, yDice};
+    withIdentityMatrices(api_, [&] { immediate_.drawScreenSpaceRectangle(rect, viewportWidth, viewportHeight); });
 }
 void RenderContext::BeginBatch(IMesh*) { unsupported("BeginBatch"); }
 void RenderContext::BindBatch(IMesh*, IMaterial*) { unsupported("BindBatch"); }

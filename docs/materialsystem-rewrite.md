@@ -805,3 +805,25 @@ Binary compatibility that forces a layout: the 199-slot vtable (client.dll, engi
 - `GetFlexMesh` is reported unsupported; `GetDynamicVertexBuffer` and `GetDynamicIndexBuffer` hand out sa12's buffers, which the game would write while the render thread may read them. Morphs, colour correction, deformations, `DrawScreenSpaceQuad`, `BeginBatch` and friends are unsupported as in the immediate context.
 - A material with a proxy gets a new variable block at every bind (its variables change each time).
 - The front `IMaterialSystem` (BeginFrame/EndFrame/SwapBuffers calling `endFrame` and recording the present) is the next step; `QueuedRenderContext::endFrame` and `queue().recording()` are its hooks.
+
+## 15. Phase 8 status: materialsystem.dll as a drop-in
+
+Delivered in `gthruster64/native/matsys/` (build and test: `build-matsystem.cmd test`, which builds `obj\matsystem\materialsystem.dll` and runs `obj\matsystemtest.exe` in the three render modes).
+
+- `gmod/imaterialsystem.h`: `IMaterialSystem` (slots 0..128), `IMaterialSystemInternal` (129..145) and `IMaterialSystemStub` (129 = SetRealMaterialSystem). The layout is forced by engine.dll, client.dll, studiorender and the shader DLLs, which all call this vtable.
+- `material_system.h`, `material_system.cpp`, `material_system_resources.cpp`: the front object, every slot. The slot declarations (`system_slots.inc`, `system_internal_slots.inc`) and the stub forwarders (`stub_slots.inc`) are generated from the header by `gen_system_slots.py` and committed.
+- `render_backend.*`: what needs the device, made at the first `SetMode`: texture library, shader system (the stock `stdshader_dx9.dll` and `game_shader_generic_garrysmod.dll` beside the DLL, loaded before the first material because the error material needs its shader), material dictionary, immediate and queued contexts, lightmap system. `GetRenderContext` returns the immediate context in mode 0 and the queued one in modes 1 and 2.
+- `dll_main.cpp`: `CreateInterface` serves `VMaterialSystem080`, `VMaterialSystemStub001`, `MaterialSystemHardwareConfig012`, `VMaterialSystemConfig002`, `VEngineCvar004` and what the shader system serves; the data export `cvar`; `G64TestedBuilds` is not exported.
+- Frame bracket: `BeginFrame`, `EndFrame` and `SwapBuffers` are commands of the frame being recorded (`RenderContext::beginFrame`, `endFrame`, `present`); `SwapBuffers` publishes the frame.
+- `Material::Uncache` synchronises with the queue: `SynchronisedRuntime` drains the queue before a material's shader state is released, unless the caller is the render thread.
+- `DrawScreenSpaceQuad` and `DrawScreenSpaceRectangle` are implemented on the render thread from the stock bodies (RVA 0x36230 and 0x72FA0 of sha 2f26f006: clip space corners with the half pixel offset, texel centre UVs, nXDice by nYDice grid).
+- `RenderTargetSource::renderTarget` returns the library's `ITexture`; the one conversion to the SDK's declaration is `sdkTexture` in `shader_util.cpp`.
+- Mode: queued threaded by default; `G64_MATSYS_MODE` 0 or 1 selects the immediate or the inline queue for debugging. Test hooks: `G64_SHADER_DLL_DIR`, `G64_GAME_ROOT`.
+
+Open items:
+
+- `CreateMaterial` and `FindProceduralMaterial` with a `KeyValues` tree return the error material: the KeyValues reader (the game's tier1 layout) is not written.
+- Not done: dynamic vertex and index buffer wrappers safe against the render thread, `GetFlexMesh`, the batch path (`BeginBatch` and the rest), the morph, colour correction and deformation hosts on sa12 (`COLORCORRECTION_VERSION_1` is not served), `ShaderDLL004`, lightmap pixel conversion, HDR pages and last page trim from stock.
+- `VMaterialSystemStub001` forwards every slot to the real system; the stock stub (`CDummyMaterialSystem`) has no-op bodies.
+- `ReadPixels` through the DLL returned zeros outside a frame in the load test, and a `ReadPixels` between a draw and `EndFrame` in mode 0 ended in a device hang (`DXGI_ERROR_DEVICE_HUNG`, which sa12 records in `gpu-lost.txt`, making the next run a recording run). Both need looking at in sa12 before screenshots can be trusted.
+- `ShaderUtil::GetCurrentColorCorrection` still reports no correction.

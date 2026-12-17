@@ -14,6 +14,7 @@
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
+extern "C" void Sa12SetLog(void (*log)(const char*), void* stockFactory);
 
 namespace g64ms {
 
@@ -26,6 +27,8 @@ constexpr const char* kHardwareConfigVersion = "MaterialSystemHardwareConfig012"
 constexpr const char* kStdShaderDll = "stdshader_dx9.dll";
 constexpr const char* kGameShaderDll = "game_shader_generic_garrysmod.dll";
 constexpr const char* kModeVariable = "G64_MATSYS_MODE";
+constexpr const char* kGameRootVariable = "G64_GAME_ROOT";   // the game folder, when this DLL is not in its bin\win64 (tests)
+constexpr const char* kShaderDirectoryVariable = "G64_SHADER_DLL_DIR";   // where the shader DLLs are, when not beside this DLL (tests)
 constexpr int kRenderModeImmediate = 0;
 constexpr int kRenderModeQueuedInline = 1;
 
@@ -111,6 +114,7 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
         if (!cvar_) cvar_ = static_cast<ICvar*>(factory(version, nullptr));
     PublishCvar(cvar_);
 
+    Sa12SetLog([](const char* line) { Warn("sa12: %s\n", line); }, nullptr);
     deviceMgr_ = static_cast<IShaderDeviceMgr*>(Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
     api_ = static_cast<IShaderAPI*>(Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
     device_ = static_cast<IShaderDevice*>(Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
@@ -143,7 +147,8 @@ InitReturnVal_t MaterialSystem::Init() {
     deviceMgr_->SetAdapter(adapter_, adapterFlags_);
     const InitReturnVal_t status = deviceMgr_->Init();
     if (status != INIT_OK) return status;
-    const std::filesystem::path root = moduleDirectory().parent_path().parent_path();
+    const char* rootOverride = std::getenv(kGameRootVariable);
+    const std::filesystem::path root = rootOverride ? std::filesystem::path(rootOverride) : moduleDirectory().parent_path().parent_path();
     Sa12SetGameRoot(root.c_str());
     initialised_ = true;
     registerConsole();
@@ -176,23 +181,20 @@ void MaterialSystem::SetAdapter(int adapter, int flags) {
     adapterFlags_ = flags;
 }
 
-void MaterialSystem::ModInit() {
-    modInitialised_ = true;
-    if (backend_) loadShaderDlls();
-    else shaderDllsPending_ = true;
-}
-
+// The shader DLLs are loaded when the backend is made rather than in ModInit: the error material, which the dictionary makes
+// first, needs its shader. ModInit only has to mark the mod as running.
+void MaterialSystem::ModInit() { modInitialised_ = true; }
 void MaterialSystem::ModShutdown() { modInitialised_ = false; }
 
-void MaterialSystem::loadShaderDlls() {
-    shaderDllsPending_ = false;
-    const std::filesystem::path directory = moduleDirectory();
+std::vector<std::wstring> MaterialSystem::shaderDllPaths() const {
+    std::vector<std::wstring> paths;
+    const char* override = std::getenv(kShaderDirectoryVariable);
+    const std::filesystem::path directory = override ? std::filesystem::path(override) : moduleDirectory();
     for (const char* name : {kStdShaderDll, kGameShaderDll}) {
         const std::filesystem::path path = directory / name;
-        if (!std::filesystem::exists(path)) continue;
-        std::string error;
-        if (!backend_->shaders().loadShaderDll(path.wstring(), error)) Warn("Could not load %s: %s\n", name, error.c_str());
+        if (std::filesystem::exists(path)) paths.push_back(path.wstring());
     }
+    return paths;
 }
 
 // ---- device and configuration
@@ -240,12 +242,11 @@ bool MaterialSystem::createBackend(void* window) {
     config_.dxSupportLevel = hardware_->GetDXSupportLevel();
     if (backend_) return true;
 
-    RenderBackendParts parts{*api_, *device_, *shadow_, *hardware_, config_, *util_, *lightmaps_, *files_, appFactory_, renderMode()};
+    RenderBackendParts parts{*api_, *device_, *shadow_, *hardware_, config_, *util_, *lightmaps_, *files_, appFactory_, renderMode(), shaderDllPaths()};
     backend_ = RenderBackend::create(parts);
     if (!backend_) return false;
     tail_ = std::make_unique<SystemTail>(backend_->materials(), static_cast<SystemTailHost&>(*this));
     if (pendingProxyFactory_) tail_->setProxyFactory(pendingProxyFactory_);
-    if (modInitialised_ || shaderDllsPending_) loadShaderDlls();
     return true;
 }
 

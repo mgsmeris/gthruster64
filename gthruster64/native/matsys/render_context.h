@@ -68,6 +68,11 @@ public:
     void beginFrame();
     void endFrame();
     void present();
+    // The draws of DrawScreenSpaceQuad and DrawScreenSpaceRectangle with the material bound already (the queued context binds
+    // with its variable snapshot first).
+    void drawBoundScreenSpaceQuad();
+    void drawBoundScreenSpaceRectangle(int destX, int destY, int width, int height, float u0, float v0, float u1, float v1, int sourceWidth,
+                                       int sourceHeight, int xDice, int yDice);
 
     void BeginRender() override;
     void EndRender() override;
