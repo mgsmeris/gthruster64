@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <cstdio>
+#include <share.h>
 #include <string>
 #include <thread>
 #include <atomic>
@@ -3228,7 +3229,7 @@ static std::wstring PrivateCopy(const wchar_t* moduleDir, const wchar_t* folder,
     CreateDirectoryW(to.c_str(), nullptr);
     DeleteFileW((to + L"/gthruster-options.txt").c_str());
     DeleteFileW((to + L"/gthruster64-dll.log").c_str());
-    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64-gc-sites.txt" })
+    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64_core.dll", L"/gthruster64-gc-sites.txt" })
         if (!CopyFileW((from + f).c_str(), (to + f).c_str(), FALSE)) { printf("could not copy %ls (%lu)\n", f, GetLastError()); return L""; }
     if (options)
     {
@@ -3259,7 +3260,8 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
     {
         FILE* f = nullptr;
         char buf[512];
-        if (!_wfopen_s(&f, (dir + L"/gthruster64-dll.log").c_str(), L"r") && f) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
+        if (auto flush = reinterpret_cast<void (*)()>(GetProcAddress(mod, "GThruster64FlushLog"))) flush();
+        if ((f = _wfsopen((dir + L"/gthruster64-dll.log").c_str(), L"r", _SH_DENYNO)) != nullptr) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
     }
     expect(log.find("lua_vm: 145 exports on LuaJIT 2.1") != std::string::npos, "the module swapped the VM while lua_shared loaded (log)");
     expect(Run("return jit.version") == "LuaJIT 2.1.ROLLING", "lua_shared's exports run " + Run("return jit.version"));
@@ -3301,7 +3303,8 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
     {
         FILE* f = nullptr;
         char buf[512];
-        if (!_wfopen_s(&f, (dir + L"/gthruster64-dll.log").c_str(), L"r") && f) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
+        if (auto flush = reinterpret_cast<void (*)()>(GetProcAddress(mod, "GThruster64FlushLog"))) flush();
+        if ((f = _wfsopen((dir + L"/gthruster64-dll.log").c_str(), L"r", _SH_DENYNO)) != nullptr) { while (fgets(buf, sizeof buf, f)) log += buf; fclose(f); }
     }
     auto lineOf = [&](const char* what) { size_t at = log.find(what); return at == std::string::npos ? std::string() : log.substr(at, log.find('\n', at) - at); };
     // the VM's phase timers: the atomic phase and its parts, string table resize, whole steps and
@@ -3375,6 +3378,17 @@ static bool TestLaunch(const wchar_t* moduleDir)
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     bool ok = loaded != 0 && code == 0;
+    // the shared core took over the log, and its last lines reached the file when the process ended
+    std::string log;
+    if (FILE* lf = _wfsopen((dir + L"\\gthruster64-dll.log").c_str(), L"rb", _SH_DENYNO))
+    {
+        char buf[4096]; size_t n;
+        while ((n = fread(buf, 1, sizeof buf, lf)) > 0) log.append(buf, n);
+        fclose(lf);
+    }
+    bool core = log.find("core: log on its own thread") != std::string::npos;
+    printf("  launch: the shared core writes the log: %s\n", core ? "yes" : "NO");
+    ok = ok && core;
     printf("launch (module loaded into a suspended process, then lua_shared): %s\n", ok ? "PASS" : "FAILED");
     return ok;
 }
@@ -3406,7 +3420,7 @@ int wmain(int argc, wchar_t** argv)
     std::wstring from = src, to = std::wstring(tmp) + L"gthruster-selftest";
     CreateDirectoryW(to.c_str(), nullptr);
     DeleteFileW((to + L"/gthruster-options.txt").c_str());
-    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64-gc-sites.txt" })
+    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64_core.dll", L"/gthruster64-gc-sites.txt" })
         if (!CopyFileW((from + f).c_str(), (to + f).c_str(), FALSE)) { printf("could not copy %ls (%lu)\n", f, GetLastError()); return 2; }
     std::wstring dll = to + L"/gthruster64-ingame.dll";
     HMODULE mod = LoadLibraryW(dll.c_str());

@@ -21,6 +21,8 @@ copy /y obj\gthruster64-launcher.exe %OUT%\ >nul || exit /b 1
 copy /y obj\gthruster64-ingame.dll %OUT%\ >nul || exit /b 1
 rem the module's symbols: CPU captures name its functions from them
 copy /y obj\gthruster64-ingame.pdb %OUT%\ >nul || exit /b 1
+copy /y obj\gthruster64_core.dll %OUT%\ >nul || exit /b 1
+copy /y obj\gthruster64_core.pdb %OUT%\ >nul || exit /b 1
 copy /y obj\publish\gthruster64.exe %OUT%\ >nul || exit /b 1
 copy /y launcher\uninstall.cmd %OUT%\ >nul || exit /b 1
 copy /y launcher\gthruster-options.txt %OUT%\ >nul || exit /b 1
@@ -31,7 +33,7 @@ rem the game build this release was tested with
 del %OUT%\gamehash-cache.txt 2>nul
 del %OUT%\launcher.log 2>nul
 rem manifest: the shipped files the launcher checks and repairs (options and launcher.cfg are the user's)
-powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); foreach($f in 'gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64-ingame.pdb','gthruster64.exe','uninstall.cmd'){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
+powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); foreach($f in 'gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64-ingame.pdb','gthruster64_core.dll','gthruster64_core.pdb','gthruster64.exe','uninstall.cmd'){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
 pushd ..\release
 tar -a -cf gthruster64-%~1.zip gthruster64 || (popd & exit /b 1)
 popd

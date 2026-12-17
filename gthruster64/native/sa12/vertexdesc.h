@@ -14,11 +14,16 @@ namespace sa12
 {
 inline int ComputeVertexDesc(unsigned char* buffer, VertexFormat_t format, VertexDesc_t& desc)
 {
+    // position, wrinkle, bone weights, bone matrix index, normal, color, specular, the texture
+    // coordinates, tangent S, tangent T, user data
+    constexpr int MaxElements = 10 + VERTEX_MAX_TEXTURE_COORDINATES;
+    constexpr int VertexAlign = 16;
     alignas(16) static unsigned char s_dummy[64];
     const uint64_t f = uint64_t(format);
-    const bool compressed = (f & 0x400) != 0;          // VERTEX_FORMAT_COMPRESSED
+    const bool compressed = (f & VERTEX_FORMAT_COMPRESSED) != 0;
     int offset = 0;
-    int* sizes[20]; int nSizes = 0;
+    int* sizes[MaxElements];
+    int nSizes = 0;
     auto place = [&](bool present, int bytes, int& size, auto& ptr)
     {
         using P = std::remove_reference_t<decltype(ptr)>;
@@ -36,26 +41,26 @@ inline int ComputeVertexDesc(unsigned char* buffer, VertexFormat_t format, Verte
     };
 
     desc.m_CompressionType = compressed ? VERTEX_COMPRESSION_ON : VERTEX_COMPRESSION_NONE;
-    desc.m_NumBoneWeights = int((f >> 11) & 7);
-    place((f & 0x1) != 0, 12, desc.m_VertexSize_Position, desc.m_pPosition);
-    place((f & 0x40) != 0, 4, desc.m_VertexSize_Wrinkle, desc.m_pWrinkle);
-    const bool bones = (f & 0x80) != 0;                // VERTEX_BONE_INDEX: always two weights
+    desc.m_NumBoneWeights = NumBoneWeights(format);
+    place((f & VERTEX_POSITION) != 0, 12, desc.m_VertexSize_Position, desc.m_pPosition);
+    place((f & VERTEX_WRINKLE) != 0, 4, desc.m_VertexSize_Wrinkle, desc.m_pWrinkle);
+    const bool bones = (f & VERTEX_BONE_INDEX) != 0;   // always two weights
     place(bones, compressed ? 4 : 8, desc.m_VertexSize_BoneWeight, desc.m_pBoneWeight);
     place(bones, 4, desc.m_VertexSize_BoneMatrixIndex, desc.m_pBoneMatrixIndex);
-    place((f & 0x2) != 0, compressed ? 4 : 12, desc.m_VertexSize_Normal, desc.m_pNormal);
-    place((f & 0x4) != 0, 4, desc.m_VertexSize_Color, desc.m_pColor);
-    place((f & 0x8) != 0, 4, desc.m_VertexSize_Specular, desc.m_pSpecular);
+    place((f & VERTEX_NORMAL) != 0, compressed ? 4 : 12, desc.m_VertexSize_Normal, desc.m_pNormal);
+    place((f & VERTEX_COLOR) != 0, 4, desc.m_VertexSize_Color, desc.m_pColor);
+    place((f & VERTEX_SPECULAR) != 0, 4, desc.m_VertexSize_Specular, desc.m_pSpecular);
     for (int i = 0; i < VERTEX_MAX_TEXTURE_COORDINATES; i++)
     {
-        const int n = int((f >> (17 + 3 * i)) & 7);
+        const int n = TexCoordSize(i, format);
         place(n != 0, 4 * n, desc.m_VertexSize_TexCoord[i], desc.m_pTexCoord[i]);
     }
-    place((f & 0x10) != 0, 12, desc.m_VertexSize_TangentS, desc.m_pTangentS);
-    place((f & 0x20) != 0, 12, desc.m_VertexSize_TangentT, desc.m_pTangentT);
-    const int user = int((f >> 14) & 7);               // compressed USERDATA4 rides in the normal
+    place((f & VERTEX_TANGENT_S) != 0, 12, desc.m_VertexSize_TangentS, desc.m_pTangentS);
+    place((f & VERTEX_TANGENT_T) != 0, 12, desc.m_VertexSize_TangentT, desc.m_pTangentT);
+    const int user = UserDataSize(format);             // compressed USERDATA4 rides in the normal
     place(user != 0, (compressed && user == 4) ? 0 : 4 * user, desc.m_VertexSize_UserData, desc.m_pUserData);
 
-    if (!(f & 0x200) && offset > 16) offset = (offset + 15) & ~15;
+    if (!(f & VERTEX_FORMAT_USE_EXACT_FORMAT) && offset > VertexAlign) offset = (offset + VertexAlign - 1) & ~(VertexAlign - 1);
     desc.m_ActualVertexSize = offset;
     for (int i = 0; i < nSizes; i++) *sizes[i] = offset;
     return offset;

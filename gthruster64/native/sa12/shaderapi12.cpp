@@ -65,6 +65,25 @@ namespace sa12
 // ---------------------------------------------------------------- log
 
 static void (*g_log)(const char*) = nullptr;
+// The shared frame profiler (core/g64core.h), set by the module once the core is loaded: render-thread
+// stages per frame, so a slow frame's report shows where the render thread spent it.
+// g_profAdd is published last (release), so a thread that sees it also sees the ids and the namer.
+enum ProfStage { ProfPresent, ProfDrawMesh, ProfCommit, ProfPass, ProfTextures, ProfGpuWait, ProfStages };
+static std::atomic<void (*)(int id, uint64_t ticks)> g_profAdd{ nullptr };
+static void (*g_profName)(const char* name) = nullptr;
+static int g_profIds[ProfStages] = { -1, -1, -1, -1, -1, -1 };
+static inline void Prof(ProfStage stage, uint64_t ticks)
+{
+    const auto add = g_profAdd.load(std::memory_order_acquire);
+    if (!add) return;
+    static thread_local bool named;         // a thread that draws; the core keeps the first name a thread gets
+    if (!named)
+    {
+        named = true;
+        g_profName("render");
+    }
+    add(g_profIds[stage], ticks);
+}
 static CreateInterfaceFn g_stockFactory = nullptr;
 
 static void Say(const char* fmt, ...)
@@ -842,7 +861,17 @@ public:
         g_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         if (!frame.dev) return;
         LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
-        struct PresentEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PresentEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.presentTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } presentEnd{ render.prof, pt0 };
+        struct PresentEnd
+        {
+            Renderer::Prof& p; LARGE_INTEGER t0;
+            ~PresentEnd()
+            {
+                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                p.presentTicks += ticks;
+                Prof(ProfPresent, ticks);
+            }
+        } presentEnd{ render.prof, pt0 };
         ReportFrameCost();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
@@ -1127,7 +1156,17 @@ public:
     {
         ApiLock lock;
         LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
-        struct End { Renderer::Prof& p; LARGE_INTEGER t0; ~End() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.drawMeshTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } end{ device->render.prof, t0 };
+        struct End
+        {
+            Renderer::Prof& p; LARGE_INTEGER t0;
+            ~End()
+            {
+                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                p.drawMeshTicks += ticks;
+                Prof(ProfDrawMesh, ticks);
+            }
+        } end{ device->render.prof, t0 };
         if (!material || !device->render.dev) return;
         if (IShaderUtil* u = Util())
             if (reinterpret_cast<const uint8_t*>(&u->GetConfig())[0x4B]) return;   // m_bSuppressRendering
@@ -1143,7 +1182,12 @@ public:
             FogParams(fog);
             xf.Commit(consts, fog, fogZ);
         }
-        { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); device->render.prof.commitTicks += uint64_t(t1.QuadPart - t0.QuadPart); }
+        {
+            LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+            const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+            device->render.prof.commitTicks += ticks;
+            Prof(ProfCommit, ticks);
+        }
         // IMaterialInternal::DrawMesh(VertexCompressionType_t): GMod slot 72 (reference 71)
         using Fn = void(__fastcall*)(IMaterial*, VertexCompressionType_t);
         (*reinterpret_cast<Fn* const*>(material))[72](material, CompressionType(vm->format));
@@ -1156,7 +1200,17 @@ public:
         Renderer::Prof& pf = device->render.prof;
         pf.passes++;
         LARGE_INTEGER p0; QueryPerformanceCounter(&p0);
-        struct PassEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PassEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.passTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } passEnd{ pf, p0 };
+        struct PassEnd
+        {
+            Renderer::Prof& p; LARGE_INTEGER t0;
+            ~PassEnd()
+            {
+                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                p.passTicks += ticks;
+                Prof(ProfPass, ticks);
+            }
+        } passEnd{ pf, p0 };
         Frame& f = device->frame;
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
         float fog[4];
@@ -1206,7 +1260,12 @@ public:
             prepGeneration = fr.generation; prepRtVersion = rtVersion; prepTexVersion = texVersion; prepTransitions = T().transitions; prepBack = fr.backTransitions;
         }
         st.tex = &texSet; st.rt = &targets;
-        { LARGE_INTEGER p2; QueryPerformanceCounter(&p2); pf.texTicks += uint64_t(p2.QuadPart - p1.QuadPart); }
+        {
+            LARGE_INTEGER p2; QueryPerformanceCounter(&p2);
+            const uint64_t ticks = uint64_t(p2.QuadPart - p1.QuadPart);
+            pf.texTicks += ticks;
+            Prof(ProfTextures, ticks);
+        }
         if (!(viewportSet && viewport.m_nWidth > 0)) st.viewport = { 0, 0, float(targets.width), float(targets.height), 0, 1 };
         // D9Fixed: half pixel, alpha ref, fog, fog colour
         st.fixed[0] = 1.0f / (std::max)(st.viewport.Width, 1.0f); st.fixed[1] = -1.0f / (std::max)(st.viewport.Height, 1.0f);
@@ -1765,7 +1824,9 @@ public:
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         device->frame.SyncPrevious();
         QueryPerformanceCounter(&t1);
-        device->render.prof.syncTicks += uint64_t(t1.QuadPart - t0.QuadPart);
+        const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+        device->render.prof.syncTicks += ticks;
+        Prof(ProfGpuWait, ticks);
     }
     void EndFrame() override {}
     // CShaderAPIDx8::ResetRenderState / InitVertexAndPixelShaders: every shader constant to
@@ -2706,6 +2767,17 @@ extern "C" void* Sa12CreateInterfaceImpl(const char* name, int* rc)
 }
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc) { return Sa12CreateInterfaceImpl(name, rc); }
+
+// The module hands over the shared profiler: the add function and a scope id per render stage.
+extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name))
+{
+    using namespace sa12;
+    static const char* const names[ProfStages] = { "render: present", "render: draw mesh (material code and ours)", "render: commit state",
+                                                    "render: pass setup", "render: textures", "render: wait for the GPU" };
+    for (int i = 0; i < ProfStages; i++) g_profIds[i] = idOf(names[i]);
+    g_profName = nameThread;
+    g_profAdd.store(add, std::memory_order_release);
+}
 
 // ---- telemetry (telemetry.h): the module reads these at the end of each game frame
 // The renderer's work since the last call: render-thread times, draws, shader and pipeline work.
