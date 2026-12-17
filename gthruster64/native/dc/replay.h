@@ -1,0 +1,231 @@
+// Replay of a recorded datacache trace against another implementation of the same interfaces (through a
+// proxy from shim.h, so the replay observes the target exactly as the recording observed the original).
+//
+// Each recorded call is decoded from the signature table, made on the target, observed with the same deep
+// hashers, and compared with the recorded outcome. Pointers the recording returned (a studiohdr_t, a
+// section) stand for pointers the target returned: the driver maps one to the other as it goes, so a later
+// call that passes the recorded pointer passes the live one. Notifications from the target are collected and
+// compared, in order, with the recorded ones. Phase 1 replays against implementations that answer at once, so
+// the first answer is the settled answer (docs/datacache-rewrite.md 5.2).
+#pragma once
+#include "shim.h"
+
+#include <deque>
+#include <map>
+#include <sstream>
+#include <tuple>
+
+namespace g64dc {
+namespace shim {
+
+inline bool g_traceReplay = false;   // prints each call before it is made, to find where a crash happened
+
+struct Mismatch {
+    uint64_t seq = 0;
+    int iface = 0;
+    int slot = 0;
+    std::string detail;
+};
+
+// The objects a replay supplies where the recording passed one of the engine's own.
+struct ReplayHost {
+    void* factory = nullptr;       // the argument of Connect
+    void* cacheClient = nullptr;   // the client of a section
+};
+
+class Replayer {
+public:
+    Replayer(Shim* mdlTarget, Shim* studioTarget, Shim* dataCacheTarget, NotifyProxy* notifySink, ReplayHost host)
+        : notify_(notifySink), host_(host) {
+        targets_[kIfaceMdl] = mdlTarget;
+        targets_[kIfaceStudio] = studioTarget;
+        targets_[kIfaceDataCache] = dataCacheTarget;
+        notify_->sink = &Replayer::collect;
+        notify_->sinkUser = this;
+    }
+
+    void run(const conform::Trace& trace);
+
+    const std::vector<Mismatch>& mismatches() const { return mismatches_; }
+    uint64_t calls() const { return calls_; }
+    uint64_t callsOf(int iface, int slot) const { return perSlot_[iface][slot]; }
+
+private:
+    struct NotifyEvent {
+        int slot;
+        int type;
+        int handle;
+    };
+    using ReplayFn = void (*)(Replayer&, const conform::Rec&);
+
+    struct Tables {
+        ReplayFn mdl[kMdlCacheSlotCount] = {};
+        ReplayFn studio[kStudioDataCacheSlotCount] = {};
+        ReplayFn dataCache[kDataCacheSlotCount] = {};
+        Tables();
+    };
+
+    static void collect(void* user, int type, int handle, bool loaded) {
+        static_cast<Replayer*>(user)->events_.push_back({loaded ? notify::OnDataLoaded : notify::OnDataUnloaded, type, handle});
+    }
+
+    template <int I, int S, class T>
+    T decode(conform::RecReader& rd);
+    template <int I, int S, class R, class... A>
+    void call(const conform::Rec& rec, R (*)(A...));
+    template <int I, int S>
+    static void replayOne(Replayer& r, const conform::Rec& rec) {
+        r.call<I, S>(rec, static_cast<typename SlotSig<I, S>::type*>(nullptr));
+    }
+    template <int I, int... Slots>
+    static void fillTable(ReplayFn* table, std::integer_sequence<int, Slots...>) {
+        ((table[Slots] = &replayOne<I, Slots>), ...);
+    }
+
+    void compareNotify(const conform::Rec& rec);
+    void report(const conform::Rec& rec, std::string detail) {
+        mismatches_.push_back({rec.seq, rec.iface(), rec.slot(), std::move(detail)});
+    }
+
+    Shim* targets_[8] = {};
+    NotifyProxy* notify_;
+    ReplayHost host_;
+    std::map<int64_t, int64_t> pointers_;   // recorded pointer -> live pointer
+    std::deque<std::string> strings_;       // storage of decoded string arguments
+    std::deque<std::unique_ptr<uint8_t[]>> arena_;
+    std::deque<NotifyEvent> events_;
+    std::vector<Mismatch> mismatches_;
+    uint64_t calls_ = 0;
+    uint64_t perSlot_[8][kMdlCacheSlotCount] = {};
+};
+
+inline Replayer::Tables::Tables() {
+    fillTable<kIfaceMdl>(mdl, std::make_integer_sequence<int, kMdlCacheSlotCount>());
+    fillTable<kIfaceStudio>(studio, std::make_integer_sequence<int, kStudioDataCacheSlotCount>());
+    fillTable<kIfaceDataCache>(dataCache, std::make_integer_sequence<int, kDataCacheSlotCount>());
+}
+
+// The decoder is the mirror of recordArg in shim.h.
+template <int I, int S, class T>
+T Replayer::decode(conform::RecReader& rd) {
+    if constexpr (std::is_same_v<T, const char*>) {
+        bool isNull = false;
+        std::string text = rd.nextString(&isNull);
+        if (isNull) return nullptr;
+        strings_.push_back(std::move(text));
+        return strings_.back().c_str();
+    } else if constexpr (std::is_same_v<T, const DataCacheLimits*>) {
+        bool isNull = false;
+        const std::string bytes = rd.nextBytes(&isNull);
+        if (isNull || bytes.size() != sizeof(DataCacheLimits)) return nullptr;
+        arena_.push_back(std::make_unique<uint8_t[]>(sizeof(DataCacheLimits)));
+        std::memcpy(arena_.back().get(), bytes.data(), bytes.size());
+        return reinterpret_cast<const DataCacheLimits*>(arena_.back().get());
+    } else if constexpr (std::is_same_v<T, float>) {
+        const uint32_t bits = static_cast<uint32_t>(rd.nextInt());
+        float value;
+        std::memcpy(&value, &bits, sizeof value);
+        return value;
+    } else if constexpr (std::is_pointer_v<T>) {
+        const int64_t recorded = rd.nextInt();
+        if (recorded == 0) return nullptr;
+        if constexpr (S == appsystem::Connect) {
+            return static_cast<T>(host_.factory);
+        } else if constexpr (I == kIfaceMdl && S == mdl::SetCacheNotify) {
+            return reinterpret_cast<T>(notify_);
+        } else if constexpr (I == kIfaceDataCache && S == datacache::AddSection) {
+            return static_cast<T>(host_.cacheClient);
+        } else {
+            const auto it = pointers_.find(recorded);
+            return reinterpret_cast<T>(static_cast<uintptr_t>(it != pointers_.end() ? it->second : recorded));
+        }
+    } else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) {
+        return static_cast<T>(rd.nextInt());
+    } else {   // Out<X>: the replay supplies the variable
+        using Variable = std::remove_pointer_t<decltype(T::target)>;
+        if (rd.nextInt() == 0) return T{nullptr};   // the recording passed no variable
+        arena_.push_back(std::make_unique<uint8_t[]>(sizeof(Variable)));
+        std::memset(arena_.back().get(), 0, sizeof(Variable));
+        return T{reinterpret_cast<Variable*>(arena_.back().get())};
+    }
+}
+
+inline const char* differingPart(const Outcome& a, const Outcome& b) {
+    if (a.scalar != b.scalar) return "result";
+    if (a.hasText != b.hasText || a.text != b.text) return "text";
+    if (!(a.image == b.image)) return "image";
+    return "output";
+}
+
+template <int I, int S, class R, class... A>
+void Replayer::call(const conform::Rec& rec, R (*)(A...)) {
+    conform::RecReader rd(rec);
+    std::tuple<A...> args{decode<I, S, A>(rd)...};
+    const Outcome expected = Outcome::read(rd);
+    if (rd.malformed()) {
+        report(rec, "malformed record");
+        return;
+    }
+    Shim& target = *targets_[I];
+    Outcome fresh;
+    if constexpr (std::is_void_v<R>) {
+        std::apply([&](A... a) { conform::vcall<void>(target.object(), S, a...); }, args);
+        fresh = std::apply([&](A... a) { return observeOutcome<I, S, int>(target, 0, a...); }, args);
+    } else {
+        const R result = std::apply([&](A... a) { return conform::vcall<R>(target.object(), S, a...); }, args);
+        fresh = std::apply([&](A... a) { return observeOutcome<I, S>(target, result, a...); }, args);
+        if (expected.hasPointer && expected.pointerValue != 0) pointers_[expected.pointerValue] = fresh.pointerValue;
+    }
+    if (!expected.sameAs(fresh)) {
+        std::ostringstream text;
+        text << differingPart(expected, fresh) << " differs: recorded scalar " << expected.scalar << " size "
+             << expected.image.size << " hash " << std::hex << expected.image.hash << std::dec << ", replayed scalar "
+             << fresh.scalar << " size " << fresh.image.size << " hash " << std::hex << fresh.image.hash;
+        report(rec, text.str());
+    }
+}
+
+inline void Replayer::compareNotify(const conform::Rec& rec) {
+    conform::RecReader rd(rec);
+    const int type = static_cast<int>(rd.nextInt());
+    const int handle = static_cast<int>(rd.nextInt());
+    if (events_.empty()) {
+        report(rec, "notification missing in the replay: type " + std::to_string(type) + " handle " + std::to_string(handle));
+        return;
+    }
+    const NotifyEvent seen = events_.front();
+    events_.pop_front();
+    if (seen.slot != rec.slot() || seen.type != type || seen.handle != handle)
+        report(rec, "notification differs: recorded type " + std::to_string(type) + " handle " + std::to_string(handle) +
+                        ", replayed slot " + std::to_string(seen.slot) + " type " + std::to_string(seen.type) + " handle " +
+                        std::to_string(seen.handle));
+}
+
+inline void Replayer::run(const conform::Trace& trace) {
+    static const Tables tables;
+    for (const conform::Rec& rec : trace.recs) {
+        const int iface = rec.iface();
+        const int slot = rec.slot();
+        if (iface == kIfaceNotify) {
+            compareNotify(rec);
+            continue;
+        }
+        ReplayFn fn = nullptr;
+        if (iface == kIfaceMdl && slot < kMdlCacheSlotCount) fn = tables.mdl[slot];
+        else if (iface == kIfaceStudio && slot < kStudioDataCacheSlotCount) fn = tables.studio[slot];
+        else if (iface == kIfaceDataCache && slot < kDataCacheSlotCount) fn = tables.dataCache[slot];
+        if (!fn) continue;   // a record of the file system traces
+        if (g_traceReplay) std::printf("    replay #%llu iface %d slot %d\n", static_cast<unsigned long long>(rec.seq), iface, slot);
+        ++calls_;
+        ++perSlot_[iface][slot];
+        fn(*this, rec);
+    }
+    for (const NotifyEvent& extra : events_)
+        mismatches_.push_back({0, kIfaceNotify, extra.slot,
+                               "notification not in the recording: type " + std::to_string(extra.type) + " handle " +
+                                   std::to_string(extra.handle)});
+    events_.clear();
+}
+
+}   // namespace shim
+}   // namespace g64dc

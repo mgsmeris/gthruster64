@@ -1,0 +1,451 @@
+// Offline test of phase 1 of our datacache.dll (docs/datacache-rewrite.md section 6):
+//   * the slot tables and our DLL's interface objects (CreateInterface, the three vtables, the IAppSystem slots);
+//   * the layouts the engine reads by offset, checked on real .mdl/.vvd files and against the stock DLL's memory;
+//   * the recording shim: a scripted scene is recorded from the stock DLL and replayed on a second instance of
+//     it through the shim (0 differences), and every result-bearing slot is mutated in turn to prove the
+//     harness reports a difference on exactly that slot.
+// It never launches the game and writes no game file.
+#include "host.h"
+#include "replay.h"
+#include "scenario.h"
+#include "studio_convert.h"
+#include "vvd_fixup.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <filesystem>
+#include <set>
+
+namespace fs = std::filesystem;
+using namespace dctest;
+namespace shim = g64dc::shim;
+namespace mdl = g64dc::mdl;
+using g64dc::MdlHandle;
+using g64dc::DeepContext;
+using shim::Mutation;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+bool g_verbose = false;
+
+void expect(bool condition, const char* format, ...) {
+    ++g_checks;
+    if (condition) return;
+    ++g_failures;
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    std::printf("  FAIL: %s\n", text);
+}
+
+void section(const char* title) { std::printf("%s\n", title); }
+
+struct Options {
+    size_t models = 120;
+    std::string ourDll;      // our datacache.dll
+    std::string ourFs;       // our filesystem_stdio.dll, when present
+    fs::path scratch;
+};
+
+fs::path scratchDirectory() {
+    const char* temp = std::getenv("TMP");
+    fs::path path = fs::path(temp ? temp : ".") / "g64dc-test";
+    fs::create_directories(path);
+    return path;
+}
+
+// The stock DLL, copied under a new name per use: every copy is a separate image with its own state.
+std::string stockCopy(const Options& options, int index) {
+    const std::string source = std::string(kGameDir) + "\\bin\\win64\\datacache.dll";
+    const fs::path target = options.scratch / ("stock_" + std::to_string(index) + ".dll");
+    std::error_code error;
+    fs::copy_file(source, target, fs::copy_options::overwrite_existing, error);
+    return error ? std::string() : target.string();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The corpus: a spread of the game's models.
+
+std::vector<std::string> corpusModels(size_t count) {
+    std::vector<std::string> all;
+    for (const char* vpk : {"garrysmod\\garrysmod_dir.vpk", "sourceengine\\content_hl2_dir.vpk", "sourceengine\\content_cstrike_dir.vpk"}) {
+        const std::vector<std::string> names = listModels(std::string(kGameDir) + "\\" + vpk);
+        all.insert(all.end(), names.begin(), names.end());
+    }
+    std::sort(all.begin(), all.end());
+    all.erase(std::unique(all.begin(), all.end()), all.end());
+
+    // Models of known shapes first: old versions, anim blocks, includes, flexes, static props.
+    std::vector<std::string> chosen = {
+        "models/props_c17/oildrum001.mdl", "models/humans/group01/male_01.mdl", "models/alyx.mdl", "models/airboat.mdl",
+        "models/player/group01/male_01.mdl", "models/props_junk/watermelon01.mdl", "models/error.mdl", "models/does/not/exist.mdl",
+        "models/combine_soldier.mdl", "models/zombie/classic.mdl", "models/headcrabclassic.mdl", "models/gman.mdl",
+    };
+    const size_t wanted = std::max(count, chosen.size());
+    const size_t step = std::max<size_t>(1, all.size() / std::max<size_t>(1, wanted - chosen.size()));
+    for (size_t i = 0; i < all.size() && chosen.size() < wanted; i += step) chosen.push_back(all[i]);
+    chosen.resize(std::min(chosen.size(), wanted));
+    return chosen;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Our DLL: the interface objects and their IAppSystem slots.
+
+void testOurDll(const Options& options) {
+    section("our datacache.dll: exports and interface objects");
+    Module module;
+    if (!module.load(options.ourDll, std::string(kGameDir) + "\\bin\\win64")) {
+        expect(false, "load %s: %s", options.ourDll.c_str(), module.error().c_str());
+        return;
+    }
+    expect(module.symbol("CreateInterface") != nullptr, "exports CreateInterface");
+    expect(module.symbol("cvar") != nullptr, "exports the data symbol cvar");
+    expect(module.symbol("G64TestedBuilds") == nullptr, "does not export G64TestedBuilds (the redirect loader refuses it)");
+
+    int code = -1;
+    void* dataCache = module.interfaceNamed(kDataCacheName);
+    void* mdl = module.interfaceNamed(kMdlCacheName);
+    void* studio = module.interfaceNamed(kStudioDataCacheName);
+    expect(dataCache && mdl && studio, "serves VDataCache003, MDLCache004 and VStudioDataCache005");
+    expect(dataCache != mdl && mdl != studio, "the three interfaces are three objects");
+    expect(reinterpret_cast<CreateInterfaceFn>(module.symbol("CreateInterface"))("VPrecacheSystem001", &code) == nullptr && code == 1,
+           "an unknown name returns null and IFACE_FAILED");
+    expect(module.interfaceNamed(kExtensionName) == nullptr, "G64DataCache001 is not served yet");
+    if (!dataCache || !mdl || !studio) return;
+
+    // Connect needs the four interfaces the stock DLL needs, and fails without any of them.
+    FakeWorld world;
+    FakeWorld missing;
+    missing.setWithoutStudioRender(true);
+    int fakeCvar = 0;
+    world.setCvar(&fakeCvar);
+    activeWorld() = &missing;
+    expect(!conform::vcall<bool>(mdl, appsystem::Connect, reinterpret_cast<void*>(&factoryFunction)), "Connect fails without a studio renderer");
+    activeWorld() = &world;
+    for (void* object : {dataCache, mdl, studio})
+        expect(conform::vcall<bool>(object, appsystem::Connect, reinterpret_cast<void*>(&factoryFunction)), "Connect succeeds with the fakes");
+    expect(*static_cast<void**>(module.symbol("cvar")) == &fakeCvar, "Connect stores the cvar interface in the exported cvar");
+    for (void* object : {dataCache, mdl, studio}) expect(conform::vcall<int>(object, appsystem::Init) == 1, "Init returns INIT_OK");
+
+    for (void* object : {dataCache, mdl, studio}) {
+        expect(conform::vcall<void*>(object, appsystem::QueryInterface, kMdlCacheName) == mdl, "QueryInterface(MDLCache004)");
+        expect(conform::vcall<void*>(object, appsystem::QueryInterface, kStudioDataCacheName) == studio, "QueryInterface(VStudioDataCache005)");
+        expect(conform::vcall<void*>(object, appsystem::QueryInterface, kDataCacheName) == dataCache, "QueryInterface(VDataCache003)");
+        expect(conform::vcall<void*>(object, appsystem::QueryInterface, "Other001") == nullptr, "QueryInterface of an unknown name is null");
+    }
+
+    // Every other slot reports once and returns zero: none faults, none returns data.
+    int calls = 0;
+    int nonZero = 0;
+    for (int slot = 5; slot < kMdlCacheSlotCount; ++slot, ++calls)
+        nonZero += conform::vcall<int64_t>(mdl, slot, 0, 0, 0) != 0;
+    for (int slot = 5; slot < kStudioDataCacheSlotCount; ++slot, ++calls)
+        nonZero += conform::vcall<int64_t>(studio, slot, 0, 0, 0) != 0;
+    for (int slot = 5; slot < kDataCacheSlotCount; ++slot, ++calls)
+        nonZero += conform::vcall<int64_t>(dataCache, slot, 0, 0, 0) != 0;
+    expect(nonZero == 0, "all %d unimplemented slots return zero (%d did not)", calls, nonZero);
+    std::printf("  %d unimplemented slots called\n", calls);
+
+    for (void* object : {studio, mdl, dataCache}) conform::vcall<void>(object, appsystem::Shutdown);
+    for (void* object : {studio, mdl, dataCache}) conform::vcall<void>(object, appsystem::Disconnect);
+    expect(*static_cast<void**>(module.symbol("cvar")) == &fakeCvar, "the exported cvar outlives Disconnect (stock only writes it in Connect)");
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// The stock DLL, loaded offline: two separate images of it over the same fakes and the same file system.
+
+struct StockSetup {
+    FakeWorld world;
+    FileSystemHost files;
+    CacheInstance a;
+    CacheInstance b;
+    int fakeCvar = 0;
+    bool ready = false;
+
+    bool open(const Options& options) {
+        activeWorld() = &world;
+        world.setCvar(nullptr);
+        if (!files.load(std::string(kGameDir) + "\\bin\\win64\\filesystem_stdio.dll")) return false;
+        files.mountGameContent();
+        world.setFileSystem(files.object());
+        const std::string pathA = stockCopy(options, 1);
+        const std::string pathB = stockCopy(options, 2);
+        if (pathA.empty() || pathB.empty()) return false;
+        if (!a.load(pathA) || !b.load(pathB)) return false;
+        ready = a.connectAndInit() && b.connectAndInit();
+        return ready;
+    }
+};
+
+std::vector<std::pair<size_t, size_t>> diffRuns(const uint8_t* x, const uint8_t* y, size_t size) {
+    std::vector<std::pair<size_t, size_t>> runs;
+    for (size_t i = 0; i < size;) {
+        if (x[i] == y[i]) { ++i; continue; }
+        size_t j = i;
+        while (j < size && x[j] != y[j]) ++j;
+        runs.push_back({i, j - i});
+        i = j;
+    }
+    return runs;
+}
+
+// Two stock instances loading the same model differ only in process addresses; the offsets where they differ
+// are the studiohdr_t fields that hold pointers or handles, and the deep hasher skips them.
+std::vector<g64dc::Mask> deriveHeaderMasks(StockSetup& stock, const std::vector<std::string>& names) {
+    std::set<size_t> offsets;
+    for (const std::string& name : names) {
+        MdlHandle ha = conform::vcall<MdlHandle>(stock.a.mdl(), mdl::FindMDL, name.c_str());
+        MdlHandle hb = conform::vcall<MdlHandle>(stock.b.mdl(), mdl::FindMDL, name.c_str());
+        const uint8_t* x = static_cast<const uint8_t*>(conform::vcall<void*>(stock.a.mdl(), mdl::GetStudioHdr, ha));
+        const uint8_t* y = static_cast<const uint8_t*>(conform::vcall<void*>(stock.b.mdl(), mdl::GetStudioHdr, hb));
+        if (!x || !y) continue;
+        const ByteView hx(x, hdr::Size), hy(y, hdr::Size);
+        const int length = hx.i32(hdr::Length);
+        if (length != hy.i32(hdr::Length) || length <= 0) continue;
+        for (const auto& run : diffRuns(x, y, static_cast<size_t>(length)))
+            for (size_t k = 0; k < run.second; ++k) offsets.insert(run.first + k);
+    }
+    std::vector<g64dc::Mask> masks;
+    for (size_t offset : offsets) {
+        if (!masks.empty() && masks.back().offset + masks.back().length == offset) ++masks.back().length;
+        else masks.push_back({offset, 1});
+    }
+    return masks;
+}
+
+
+// The in-memory images the stock loader makes, against what our pure conversion functions make from the file.
+void testLayouts(StockSetup& stock, const std::vector<std::string>& names) {
+    section("layouts: stock memory images against images derived from the files");
+    int headers = 0, headerDiffs = 0, vertexFiles = 0, vertexDiffs = 0, missing = 0, errors = 0;
+    std::set<std::string> versionsSeen;
+    for (const std::string& name : names) {
+        const std::vector<uint8_t> file = stock.files.readFile(name.c_str());
+        const MdlHandle handle = conform::vcall<MdlHandle>(stock.a.mdl(), mdl::FindMDL, name.c_str());
+        const uint8_t* live = static_cast<const uint8_t*>(conform::vcall<void*>(stock.a.mdl(), mdl::GetStudioHdr, handle));
+        if (file.empty() || !live) { ++missing; continue; }
+        std::vector<uint8_t> expected;
+        if (g64dc::buildStudioHeaderImage(file.data(), file.size(), handle, expected) != g64dc::HeaderError::None) { ++errors; continue; }
+        const ByteView liveView(live, hdr::Size);
+        const size_t length = static_cast<size_t>(liveView.i32(hdr::Length));
+        ++headers;
+        versionsSeen.insert(std::to_string(ByteView(file.data(), file.size()).i32(hdr::Version)));
+        if (length != expected.size() && length != ByteView(expected.data(), expected.size()).u32(hdr::Length)) {
+            ++headerDiffs;
+            std::printf("    %s: stock length %zu, ours %zu\n", name.c_str(), length, expected.size());
+            continue;
+        }
+        const size_t compared = std::min(length, expected.size());
+        const auto runs = diffRuns(live, expected.data(), compared);
+        if (!runs.empty()) {
+            ++headerDiffs;
+            if (headerDiffs <= 8) {
+                std::printf("    %s (version %d): %zu differing runs, first at %zu length %zu\n", name.c_str(),
+                            ByteView(file.data(), file.size()).i32(hdr::Version), runs.size(), runs[0].first, runs[0].second);
+                for (size_t r = 0; r < 3 && r < runs.size(); ++r) {
+                    std::printf("      at %zu stock:", runs[r].first);
+                    for (size_t k = 0; k < 16 && runs[r].first + k < compared; ++k) std::printf(" %02x", live[runs[r].first + k]);
+                    std::printf("\n      at %zu file :", runs[r].first);
+                    for (size_t k = 0; k < 16 && runs[r].first + k < compared; ++k) std::printf(" %02x", expected[runs[r].first + k]);
+                    std::printf("\n");
+                }
+            }
+        }
+
+        // The flattened vertex file.
+        std::string vvdName = name.substr(0, name.size() - 4) + ".vvd";
+        const std::vector<uint8_t> vvdFile = stock.files.readFile(vvdName.c_str());
+        const uint8_t* liveVertex = static_cast<const uint8_t*>(conform::vcall<void*>(stock.a.mdl(), mdl::GetVertexData, handle));
+        if (vvdFile.empty() || !liveVertex) continue;
+        std::vector<uint8_t> flat;
+        const g64dc::VertexFileError err = g64dc::flattenVertexFile(vvdFile.data(), vvdFile.size(), liveView.i32(hdr::Checksum),
+                                                                    liveView.u8(hdr::RootLod), g_dxSupportLevel > 79, flat);
+        ++vertexFiles;
+        if (err != g64dc::VertexFileError::None) { ++vertexDiffs; std::printf("    %s: flatten failed (%d)\n", vvdName.c_str(), static_cast<int>(err)); continue; }
+        if (!diffRuns(liveVertex, flat.data(), flat.size()).empty()) {
+            ++vertexDiffs;
+            if (vertexDiffs <= 8) std::printf("    %s: flattened image differs from stock (%zu bytes)\n", vvdName.c_str(), flat.size());
+        }
+    }
+    std::printf("  %d headers compared (%d unreadable, %d refused), versions seen:", headers, missing, errors);
+    for (const std::string& v : versionsSeen) std::printf(" %s", v.c_str());
+    std::printf("\n  %d vertex files compared\n", vertexFiles);
+    expect(headers > 20, "enough headers compared (%d)", headers);
+    expect(headerDiffs == 0, "stock header images equal the derived ones (%d differ)", headerDiffs);
+    expect(vertexDiffs == 0, "stock vertex data equals the flattened file (%d differ)", vertexDiffs);
+}
+
+
+// The console variables and commands the stock DLL registers, seen through a fake ICvar.
+void testCvarCensus(const Options& options, StockSetup& stock) {
+    section("cvar census of the stock datacache.dll");
+    FakeCvar cvar;
+    stock.world.setCvar(cvar.object());
+    registeredCommands().clear();
+    CacheInstance image;
+    if (!image.load(stockCopy(options, 900)) || !image.connectAndInit()) {
+        expect(false, "stock image for the census did not start");
+        stock.world.setCvar(nullptr);
+        return;
+    }
+    stock.world.setCvar(nullptr);
+    std::set<std::string> names;
+    for (const RegisteredCommand& c : registeredCommands()) {
+        names.insert(c.name);
+        std::printf("  %-32s flags 0x%08x%s\n", c.name.c_str(), c.flags, c.help.empty() ? "" : "  (has help)");
+    }
+    g64dc::DataCacheStatus status = {};
+    g64dc::DataCacheLimits limits = {};
+    conform::vcall<void>(image.dataCache(), g64dc::datacache::GetStatus, &status, &limits);
+    const uint32_t* l = reinterpret_cast<const uint32_t*>(&limits);
+    const uint32_t* st = reinterpret_cast<const uint32_t*>(&status);
+    std::printf("  GetStatus after Init: limits %u %u %u %u, status words %u %u %u %u %u %u\n", l[0], l[1], l[2], l[3], st[0], st[1], st[2], st[3], st[4], st[5]);
+    for (const char* section : {"ModelData", "ModelMesh", "AnimBlock", "VCollide", "StudioHdr", "VertexData", "Vertex Data", "Models"})
+        std::printf("  section %-12s %s\n", section, conform::vcall<void*>(image.dataCache(), g64dc::datacache::FindSection, section) ? "present" : "absent");
+    for (const char* wanted : {"mod_load_mesh_async", "mod_load_vcollide_async", "mod_load_anims_async", "mod_forcedata", "mod_test_not_available",
+                               "mod_test_mesh_not_available", "mod_test_verts_not_available", "mod_trace_load", "mod_lock_mdls_on_load",
+                               "mod_load_fakestall", "mod_load_showstall", "datacachesize"})
+        expect(names.count(wanted) != 0, "stock registers %s", wanted);
+}
+
+void testStockScene(const Options& options) {
+    section("stock datacache.dll: loaded offline, recorded through the shim, replayed on a second image");
+    StockSetup stock;
+    if (!stock.open(options)) {
+        expect(false, "the stock DLL did not load and initialise offline (%s %s)", stock.a.error().c_str(), stock.b.error().c_str());
+        return;
+    }
+    std::printf("  stock datacache.dll loaded twice (separate images) and initialised against the fakes\n");
+
+    const std::vector<std::string> names = corpusModels(options.models);
+    testCvarCensus(options, stock);
+    testLayouts(stock, names);
+    const std::vector<g64dc::Mask> masks = deriveHeaderMasks(stock, names);
+    std::printf("  %zu models, %zu header byte runs differ between two stock images (process addresses)\n", names.size(), masks.size());
+    if (g_verbose)
+        for (const auto& m : masks) std::printf("    header offset %zu length %zu\n", m.offset, m.length);
+
+    DeepContext context;
+    context.solidHash = &hashFakeSolid;
+    context.studioHdrMasks = masks.data();
+    context.studioHdrMaskCount = masks.size();
+
+    // The recording runs on an image no other call has touched: a model's reference count and loaded state are part of what is recorded.
+    int imageCounter = 100;
+    CacheInstance recordImage;
+    if (!recordImage.load(stockCopy(options, imageCounter++))) std::printf("  cannot load a fresh stock image: %s\n", recordImage.error().c_str());
+    const fs::path tracePath = options.scratch / "dc.gtrace";
+    {
+        conform::Writer writer;
+        writer.openFile(tracePath.string().c_str());
+        shim::Proxies proxies(&writer, &context);
+        shim::NotifyProxy* notify = proxies.wrapNotify(nullptr);
+        CacheClient client;
+        Targets targets{proxies.wrapMdl(recordImage.mdl()), proxies.wrapStudio(recordImage.studio()), proxies.wrapDataCache(recordImage.dataCache()), notify,
+                        client.object()};
+        scene::run(targets, reinterpret_cast<void*>(&factoryFunction), names);
+        writer.close();
+        std::printf("  recorded %llu calls\n", static_cast<unsigned long long>(writer.count()));
+    }
+    conform::Trace trace;
+    expect(trace.loadFile(tracePath.string().c_str()), "the trace reads back: %s", trace.error.c_str());
+    std::printf("  trace: %zu records\n", trace.recs.size());
+    expect(g_trapCalls == 0, "the fakes were never called on a slot they do not provide (%d)", g_trapCalls);
+
+    // Replay on image B.
+    int remaining = 0;   // mutations the replay did not get to apply
+    const auto replayOn = [&](const Mutation& mutation) {
+        // A fresh stock image per replay: a mutated result (a wrong handle) corrupts the state of the image it ran on.
+        CacheInstance image;
+        if (!image.load(stockCopy(options, imageCounter++))) std::printf("  cannot load a fresh stock image: %s\n", image.error().c_str());
+        shim::Proxies proxies(nullptr, &context);
+        proxies.setMutation(mutation);
+        shim::NotifyProxy* notify = proxies.wrapNotify(nullptr);
+        CacheClient client;
+        shim::Replayer replayer(proxies.wrapMdl(image.mdl()), proxies.wrapStudio(image.studio()), proxies.wrapDataCache(image.dataCache()),
+                                notify, {reinterpret_cast<void*>(&factoryFunction), client.object()});
+        replayer.run(trace);
+        remaining = proxies.mutation()->remaining;
+        return replayer;
+    };
+    {
+        const shim::Replayer plain = replayOn(Mutation{});
+        std::printf("  replayed %llu calls on the second image, %zu differences\n", static_cast<unsigned long long>(plain.calls()),
+                    plain.mismatches().size());
+        for (size_t i = 0; i < plain.mismatches().size() && i < 12; ++i) {
+            const shim::Mismatch& m = plain.mismatches()[i];
+            std::printf("    DIFF #%llu iface %d slot %d: %s\n", static_cast<unsigned long long>(m.seq), m.iface, m.slot, m.detail.c_str());
+        }
+        expect(plain.mismatches().empty(), "the recording replays on a second stock image with 0 differences");
+
+        // Every slot of the three interfaces except the ones the scene must not call is exercised.
+        int uncovered = 0;
+        const struct { int iface; int count; const char* (*name)(int); } faces[] = {
+            {shim::kIfaceMdl, kMdlCacheSlotCount, &mdlSlotName}, {shim::kIfaceStudio, kStudioDataCacheSlotCount, &studioSlotName},
+            {shim::kIfaceDataCache, kDataCacheSlotCount, &dataCacheSlotName}};
+        for (const auto& face : faces)
+            for (int slot = 0; slot < face.count; ++slot)
+                if (plain.callsOf(face.iface, slot) == 0) {
+                    ++uncovered;
+                    std::printf("    not called by the scene: iface %d slot %d %s\n", face.iface, slot, face.name(slot));
+                }
+        expect(uncovered == 1, "the scene calls every slot but DataCache SetOptions (%d not called)", uncovered);
+    }
+
+    // Self test of the harness: each result-bearing slot is mutated in turn on the replay side; the first
+    // difference must be reported on that slot.
+    section("self test: mutated results are reported on their own slot");
+    {
+        shim::Replayer baseline = replayOn(Mutation{});
+        int mutated = 0, notApplicable = 0, wrongSlot = 0, undetected = 0;
+        const struct { int iface; int count; } faces[] = {{shim::kIfaceMdl, kMdlCacheSlotCount}, {shim::kIfaceStudio, kStudioDataCacheSlotCount},
+                                                           {shim::kIfaceDataCache, kDataCacheSlotCount}};
+        for (const auto& face : faces) {
+            for (int slot = 0; slot < face.count; ++slot) {
+                if (baseline.callsOf(face.iface, slot) == 0) continue;
+                const shim::Replayer r = replayOn(Mutation{face.iface, slot, 1});
+                if (remaining != 0) { ++notApplicable; continue; }
+                ++mutated;
+                if (r.mismatches().empty()) {
+                    ++undetected;
+                    std::printf("    iface %d slot %d: mutation not detected\n", face.iface, slot);
+                } else if (r.mismatches().front().iface != face.iface || r.mismatches().front().slot != slot) {
+                    ++wrongSlot;
+                    std::printf("    iface %d slot %d: first difference on iface %d slot %d\n", face.iface, slot, r.mismatches().front().iface,
+                                r.mismatches().front().slot);
+                }
+            }
+        }
+        std::printf("  %d slots mutated, %d have no result to mutate\n", mutated, notApplicable);
+        expect(undetected == 0, "every mutation is detected (%d were not)", undetected);
+        expect(wrongSlot == 0, "every mutation is reported on its own slot (%d were not)", wrongSlot);
+    }
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    Options options;
+    options.scratch = scratchDirectory();
+    const fs::path exeDir = fs::absolute(fs::path(argv[0])).parent_path();
+    options.ourDll = (exeDir / "dc" / "datacache.dll").string();
+    options.ourFs = (exeDir / "fs" / "filesystem_stdio.dll").string();
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "-v") g_verbose = true;
+        else if (arg == "--trace") dctest::g_traceScene = true;
+        else if (arg == "--trace-replay") shim::g_traceReplay = true;
+        else if (arg == "--models" && i + 1 < argc) options.models = static_cast<size_t>(std::atoi(argv[++i]));
+    }
+
+    testOurDll(options);
+    testStockScene(options);
+    std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+}
