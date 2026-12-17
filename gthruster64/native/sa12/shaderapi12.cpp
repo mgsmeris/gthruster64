@@ -1401,6 +1401,7 @@ public:
         if (depthEquals) { e.zFunc = SHADER_DEPTHFUNC_EQUAL; e.zWrite = 0; }
         if (ovAlpha) e.alphaWrite = ovAlphaOn;
         if (alphaToCoverage && e.alphaTest) e.alphaToCoverage = 1;
+        if (e.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { e.shadowSlopeBias = shadowSlopeBias; e.shadowDepthBias = shadowDepthBias; }
         if (ovColor) e.colorWrite = ovColorOn;
         if (ovBlend)
         {
@@ -1422,6 +1423,8 @@ public:
         else if (!e.stencil) { e.stencilFunc = SHADER_STENCILFUNC_ALWAYS; e.stencilPass = e.stencilFail = e.stencilZFail = SHADER_STENCILOP_KEEP; e.stencilRef = 0; e.stencilMask = e.stencilWriteMask = 0xFF; }
     }
     StateSnapshot_t ovDepthPass = -1;
+    // the shadow map bias as the client sets it for each flashlight (IMaterialSystem's defaults until then)
+    float shadowSlopeBias = 16.0f, shadowDepthBias = 0.0005f;
     void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; ovDepthPass = pass; }
     void OverrideAlphaWriteEnable(bool on, bool w) override { ovAlpha = on; ovAlphaOn = w; }
     void OverrideColorWriteEnable(bool on, bool w) override { ovColor = on; ovColorOn = w; }
@@ -1878,7 +1881,7 @@ public:
     bool alphaToCoverage = false;
     void EnableAlphaToCoverage() override { alphaToCoverage = true; }
     void DisableAlphaToCoverage() override { alphaToCoverage = false; }
-    void SetShadowDepthBiasFactors(float, float) override {}
+    void SetShadowDepthBiasFactors(float slopeScale, float depthBias) override { shadowSlopeBias = slopeScale; shadowDepthBias = depthBias; }
     void ComputeVertexDescription(unsigned char* p, VertexFormat_t f, MeshDesc_t& d) const override { ComputeVertexDesc(p, f, static_cast<VertexDesc_t&>(d)); }
     int CompareSnapshots(StateSnapshot_t a, StateSnapshot_t b) override
     {
@@ -2937,6 +2940,14 @@ extern "C" void Sa12LoseDevice()
 {
     ComPtr<ID3D12Device5> d;
     if (sa12::s_dev.frame.dev && SUCCEEDED(sa12::s_dev.frame.dev.As(&d))) d->RemoveDevice();
+}
+// The depth bias a draw of this snapshot gets with a depth buffer of this format (tests).
+extern "C" void Sa12PolygonOffset(StateSnapshot_t snapshot, int depthFormat, int* bias, float* slope)
+{
+    sa12::Snapshot eff = sa12::s_snapshots.Get(snapshot);
+    sa12::s_api.ApplyDynamicState(eff);
+    *bias = 0; *slope = 0;
+    sa12::Renderer::PolygonOffset(eff, DXGI_FORMAT(depthFormat), *bias, *slope);
 }
 extern "C" int Sa12LoopCount(int reg) { return sa12::s_api.consts.vsInt[reg][0]; }
 extern "C" uint64_t Sa12ConstantBytes() { return sa12::s_dev.render.prof.cbBytes; }

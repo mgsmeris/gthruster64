@@ -3,6 +3,7 @@
 // shaderapi12.cpp after shadow.h, frame.h, shaders.h, dynamic.h and mesh.h.
 #pragma once
 #include <d3d12.h>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -859,6 +860,23 @@ private:
     }
 
 public:
+    // The rasterizer's depth bias of a snapshot. Direct3D 9 took the bias in depth units and the slope
+    // scale as a factor; Direct3D 12 takes the bias in steps of the depth format's smallest value.
+    // The reference sets the decal values from its config (-0.5 slope and -262144 bias are divided
+    // into 1 / value: -2 and -3.8e-6) and the shadow map's from SetShadowDepthBiasFactors.
+    static void PolygonOffset(const Snapshot& s, DXGI_FORMAT dsf, INT& bias, FLOAT& slope)
+    {
+        float depthUnits = 0;
+        switch (s.polyOffset)
+        {
+        case SHADER_POLYOFFSET_DECAL: slope = 1.0f / -0.5f; depthUnits = 1.0f / -262144.0f; break;
+        case SHADER_POLYOFFSET_SHADOW_BIAS: slope = s.shadowSlopeBias; depthUnits = s.shadowDepthBias; break;
+        default: return;
+        }
+        // 2^bits steps per 1.0; a float depth buffer counts in its 23 mantissa bits
+        float steps = dsf == DXGI_FORMAT_D16_UNORM ? 65536.0f : dsf == DXGI_FORMAT_D32_FLOAT || dsf == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 8388608.0f : 16777216.0f;
+        bias = INT(std::lround(depthUnits * steps));
+    }
     // The description of a pipeline; d is zeroed by the caller (its bytes are hashed, warmup.h).
     static void Describe(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3D12RootSignature* rootSignature, const Snapshot& s, const Compiled* vs, const Compiled* ps,
         const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
@@ -881,10 +899,7 @@ public:
         r.CullMode = s.cull ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
         r.FrontCounterClockwise = cullCW ? TRUE : FALSE;
         r.DepthClipEnable = TRUE;
-        // polygon offset, from the reference's config defaults: decals -2 slope and 1/-262144,
-        // shadow maps 16 slope and 0.00008 (in 24-bit depth units, 2^24 per 1.0)
-        if (s.polyOffset == 1) { r.SlopeScaledDepthBias = -2.0f; r.DepthBias = -64; }
-        else if (s.polyOffset == 2) { r.SlopeScaledDepthBias = 16.0f; r.DepthBias = 1342; }
+        PolygonOffset(s, dsf, r.DepthBias, r.SlopeScaledDepthBias);
         auto& ds = d.DepthStencilState;
         // D3DRS_ZENABLE off also stops depth writes (D3D9), as DepthEnable off does here
         ds.DepthEnable = s.zTest ? TRUE : FALSE;

@@ -3,6 +3,7 @@
 // dxsupport.cfg reader, and device plus swap chain creation on a hidden window.
 //   sa12test [path to GMod's bin\win64]
 #include <windows.h>
+#include <dxgiformat.h>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -37,6 +38,7 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
 extern "C" void Sa12TextureHeaps(uint64_t out[7]);
 extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending);
 extern "C" int Sa12LoopCount(int reg);
+extern "C" void Sa12PolygonOffset(StateSnapshot_t snapshot, int depthFormat, int* bias, float* slope);
 extern "C" double Sa12Submits(uint64_t out[5]);
 extern "C" void Sa12LoseDevice();
 extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused);
@@ -209,6 +211,33 @@ int main(int argc, char** argv)
         char d[120]; snprintf(d, sizeof d, "flags %x, tc0 %d tc1 %d, user %d", VertexFlags(f), TexCoordSize(0, f), TexCoordSize(1, f), UserDataSize(f));
         Check((VertexFlags(f) & (VERTEX_POSITION | VERTEX_NORMAL | VERTEX_COLOR)) == (VERTEX_POSITION | VERTEX_NORMAL | VERTEX_COLOR) && TexCoordSize(0, f) == 4 && TexCoordSize(1, f) == 3 && UserDataSize(f) == 2,
               "ComputeVertexFormat aggregates two passes", d);
+        api->ClearSnapshots();
+    }
+
+    // 3c. depth bias: Direct3D 9 gave it in depth units, Direct3D 12 takes steps of the depth format
+    printf("polygon offset\n");
+    {
+        auto* sh = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
+        auto* api = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+        sh->SetDefaultState();
+        StateSnapshot_t plain = api->TakeSnapshot();
+        sh->EnablePolyOffset(SHADER_POLYOFFSET_DECAL);
+        StateSnapshot_t decal = api->TakeSnapshot();
+        sh->EnablePolyOffset(SHADER_POLYOFFSET_SHADOW_BIAS);
+        StateSnapshot_t shadow = api->TakeSnapshot();
+        int bias; float slope;
+        Sa12PolygonOffset(plain, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == 0 && slope == 0, "no polygon offset: no bias");
+        Sa12PolygonOffset(decal, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == -64 && slope == -2.0f, "decal on a 24-bit buffer: -2 slope, 1/-262144 of the depth range", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == 8389 && slope == 16.0f, "shadow map defaults (SDK: slope 16, bias 0.0005)", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D16_UNORM, &bias, &slope);
+        Check(bias == 33, "the same bias on a 16-bit buffer is 256 times fewer steps", std::to_string(bias).c_str());
+        api->SetShadowDepthBiasFactors(4.0f, 0.001f);
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == 16777 && slope == 4.0f, "SetShadowDepthBiasFactors reaches the next draw", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        api->SetShadowDepthBiasFactors(16.0f, 0.0005f);
         api->ClearSnapshots();
     }
 
