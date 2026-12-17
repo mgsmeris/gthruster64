@@ -81,6 +81,8 @@ public:
     bool threaded() const { return thread_.joinable(); }
     // The thread that executes commands (the game thread when inline).
     std::thread::id executorThread() const { return executorThread_; }
+    // The Windows thread id of the render thread; 0 while the queue runs inline.
+    unsigned long nativeThreadId() const { return nativeThreadId_.load(std::memory_order_acquire); }
 
 private:
     struct Job {
@@ -117,6 +119,7 @@ private:
     std::atomic<uint64_t> executedBuffers_{0};
     std::atomic<uint64_t> executedCommands_{0};
     std::thread::id executorThread_;
+    std::atomic<unsigned long> nativeThreadId_{0};
     std::thread thread_;
     bool shutDown_ = false;
 };

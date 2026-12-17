@@ -54,6 +54,11 @@ public:
     // Waits until the render thread executed everything recorded.
     void finish() { queue_.drain(); }
 
+    // The frame bracket of IMaterialSystem (BeginFrame, EndFrame, SwapBuffers) as commands of the frame being recorded.
+    void recordBeginFrame();
+    void recordEndFrame();
+    void recordPresent();
+
     const std::vector<std::string>& unsupportedCalls() const { return unsupportedNames_; }
     RenderQueue& queue() { return queue_; }
 

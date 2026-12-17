@@ -114,9 +114,13 @@ int RenderContext::CompareMaterialCombos(IMaterial*, IMaterial*, int, int) { ret
 
 // ---- render targets and viewport
 
-::ITexture* RenderContext::renderTarget(int id) const {
-    return id >= 0 && id < RenderTargetStack::kMaxTargets ? reinterpret_cast<::ITexture*>(targets_.top().colour[id]) : nullptr;
+ITexture* RenderContext::renderTarget(int id) const {
+    return id >= 0 && id < RenderTargetStack::kMaxTargets ? targets_.top().colour[id] : nullptr;
 }
+
+void RenderContext::beginFrame() { api_.BeginFrame(); }
+void RenderContext::endFrame() { api_.EndFrame(); }
+void RenderContext::present() { device_.Present(); }
 
 void RenderContext::commitRenderTargets() {
     const RenderTargetStack::Level& top = targets_.top();

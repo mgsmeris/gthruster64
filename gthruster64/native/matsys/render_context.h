@@ -64,7 +64,10 @@ public:
     void destroyStaticMeshRecorded(IMesh* mesh) { immediate_.destroyStaticMesh(mesh); }
     ImmediateContext& immediate() { return immediate_; }
     // RenderTargetSource: the colour target `id` (0 to 3) of the top of the render target stack.
-    ::ITexture* renderTarget(int id) const override;
+    ITexture* renderTarget(int id) const override;
+    void beginFrame();
+    void endFrame();
+    void present();
 
     void BeginRender() override;
     void EndRender() override;

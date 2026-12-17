@@ -16,7 +16,13 @@ size_t rowBytes(g64tex::ImageFormat format, int width) {
     return static_cast<size_t>(g64tex::ImageBytes(format, static_cast<uint32_t>(width), 1, 1));
 }
 
+// The library's textures (ITexture of this folder) carry GMod's ITexture layout, which is what the shader DLLs call through the
+// SDK's declaration: one object seen through two headers. This is the only place the two meet.
+::ITexture* sdkTexture(ITexture* texture) { return reinterpret_cast<::ITexture*>(texture); }
+
 }   // namespace
+
+::ITexture* ShaderUtil::GetRenderTargetEx(int id) { return sdkTexture(targets_ ? targets_->renderTarget(id) : nullptr); }
 
 bool ShaderUtil::ConvertImageFormat(unsigned char* src, ImageFormat srcFormat, unsigned char* dst, ImageFormat dstFormat, int width,
                                     int height, int srcStride, int dstStride) {

@@ -175,6 +175,7 @@ void RenderQueue::executePending() {
 
 void RenderQueue::renderThreadMain() {
     SetThreadDescription(GetCurrentThread(), kRenderThreadName);
+    nativeThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
     for (;;) {
         Job job;
         {

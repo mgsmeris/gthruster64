@@ -1,6 +1,7 @@
 // One loaded shader DLL (stdshader_dx9.dll or game_shader_generic_garrysmod.dll) and the catalog of the shaders the
 // loaded DLLs provide.
 #pragma once
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -38,6 +39,8 @@ public:
     void add(const ShaderDll& dll);
     const ShaderDef* find(std::string_view name) const override;
     size_t size() const { return byLowerName_.size(); }
+    // The shader at `index` in name order (the order the material system lists them in).
+    IShader* shaderAt(size_t index) const { return std::next(byLowerName_.begin(), static_cast<std::ptrdiff_t>(index))->second.def.shader; }
 
 private:
     struct Entry {

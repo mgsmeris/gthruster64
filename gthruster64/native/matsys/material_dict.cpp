@@ -62,6 +62,11 @@ Material* MaterialDict::add(std::unique_ptr<Material> material, const Normalized
     return raw;
 }
 
+bool MaterialDict::isLoaded(std::string_view name) const {
+    NormalizedName key;
+    return NormalizeName(name, key) && names_.find(key) != NameTable::kNotFound;
+}
+
 Material* MaterialDict::find(std::string_view name, std::string_view textureGroup, bool complain) {
     ++stats_.lookups;
     NormalizedName key;

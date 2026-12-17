@@ -15,7 +15,7 @@ namespace g64ms {
 class RenderTargetSource {
 public:
     virtual ~RenderTargetSource() = default;
-    virtual ::ITexture* renderTarget(int id) const = 0;
+    virtual ITexture* renderTarget(int id) const = 0;
 };
 
 class ShaderUtil final : public IShaderUtil {
@@ -43,7 +43,7 @@ public:
     void NoteAnisotropicLevel(int level) override { anisotropicLevel_ = level; }
     bool InEditorMode() const override { return false; }
     ::MorphFormat_t GetBoundMorphFormat() override { return 0; }
-    ::ITexture* GetRenderTargetEx(int id) override { return targets_ ? targets_->renderTarget(id) : nullptr; }
+    ::ITexture* GetRenderTargetEx(int id) override;
     void DrawClearBufferQuad(unsigned char r, unsigned char g, unsigned char b, unsigned char a, bool clearColour, bool clearAlpha, bool clearDepth) override;
     bool OnDrawMesh(IMesh*, int, int) override { return true; }
     bool OnDrawMesh(IMesh*, CPrimList*, int) override { return true; }

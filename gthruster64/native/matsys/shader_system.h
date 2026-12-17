@@ -39,7 +39,7 @@ public:
 
     // Loads a shader DLL and adds its shaders to the catalog. False with `error` set on failure.
     bool loadShaderDll(const std::wstring& path, std::string& error);
-    const ShaderCatalog& catalog() const { return catalog_; }
+    const LoadedShaderCatalog& catalog() const { return catalog_; }
 
     // MaterialShaderRuntime
     void initialiseMaterial(Material& material) override;

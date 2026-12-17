@@ -46,13 +46,13 @@ public:
             outerX = highestIndex + 1;
         }
         if (bestX < 0 || lowest + 1 + height >= height_ - 1) {
-            failWidth_ = std::min(failWidth_, width);
-            failHeight_ = std::min(failHeight_, height);
+            failWidth_ = (std::min)(failWidth_, width);
+            failHeight_ = (std::min)(failHeight_, height);
             return false;
         }
         x = bestX;
         y = lowest + 1;
-        usedHeight_ = std::max(usedHeight_, y + height);
+        usedHeight_ = (std::max)(usedHeight_, y + height);
         std::fill_n(wavefront_.begin() + bestX, width, lowest + height);
         usedArea_ += static_cast<int64_t>(width) * height;
         return true;

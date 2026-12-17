@@ -264,6 +264,9 @@ QueuedRenderContext::~QueuedRenderContext() {
 }
 
 void QueuedRenderContext::endFrame() { queue_.endFrame(); }
+void QueuedRenderContext::recordBeginFrame() { record(&RenderContext::beginFrame); }
+void QueuedRenderContext::recordEndFrame() { record(&RenderContext::endFrame); }
+void QueuedRenderContext::recordPresent() { record(&RenderContext::present); }
 
 void QueuedRenderContext::unsupported(const char* name) {
     if (!unsupportedSeen_.insert(name).second) return;

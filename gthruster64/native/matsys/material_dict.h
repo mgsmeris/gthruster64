@@ -41,6 +41,8 @@ public:
     Material* create(std::string_view name, std::unique_ptr<VmtDoc> source);
 
     Material* errorMaterial() { return error_; }
+    // True when a material of this name is in the dictionary; nothing is loaded.
+    bool isLoaded(std::string_view name) const;
     Material* at(MaterialHandle handle) const;
     MaterialHandle first() const;
     MaterialHandle next(MaterialHandle handle) const;
