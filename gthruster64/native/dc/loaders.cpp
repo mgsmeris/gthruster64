@@ -7,55 +7,34 @@
 //   either arrival that comes second submits the decode job to g64core (or runs it inline without a core)
 //   worker:        decodeEntry   result of the read, LZMA, validation, vertex flattening; queues the job
 //   game thread:   pump          finish step (studio renderer, physics, notification) and publication
+#include "load_job.h"
 #include "lzma.h"
 #include "mdl_cache.h"
 #include "vvd_fixup.h"
 #include "../fs/report.h"
 
+#define NOMINMAX
 #include <windows.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 
 namespace g64dc {
-
-struct LoadJob {
-    MdlCache* cache = nullptr;
-    MdlHandle handle = kInvalidMdlHandle;
-    DataType type = DataType::StudioHdr;
-    int blockIndex = 0;
-    std::string path;
-    std::string modelName;
-    int offset = 0;
-    int bytes = 0;
-    bool urgent = false;
-    int32_t checksum = 0;
-    int rootLod = 0;
-    bool withTangents = false;
-
-    std::atomic<int> arrivals{0};   // 1: the callback ran, 2: the control is stored too; the second one decodes
-    std::atomic<bool> submitted{false};   // the decode is queued (or has run): `done` is meaningful from here on
-    std::atomic<bool> cancelled{false};
-    FsControl control = nullptr;
-    g64fs::AsyncStatus readStatus = g64fs::AsyncStatus::Failure;
-    G64Counter done = {};
-
-    std::vector<uint8_t> result;
-    bool ok = false;
-};
 
 namespace {
 
 constexpr size_t kMaxDecodedBytes = size_t{1} << 30;
 constexpr int kReadWaitMilliseconds = 10000;
+constexpr int kBuildWaitMilliseconds = 10000;       // a model build or an include walk that has not finished by then is given up
+constexpr int kFinishAllMilliseconds = 60000;
+constexpr double kIdleCallbackIntervalMs = 100.0;
 constexpr double kFrameFinishBudgetMs = 1.0;
 constexpr double kMapLoadFinishBudgetMs = 4.0;
 constexpr int kDxSupportLevelHardwareMesh90 = 90;
 constexpr int kDxSupportLevelHardwareMesh80 = 80;
 constexpr int kDxSupportLevelTangents = 79;
-constexpr int kStudioRenderLoadModel = 10;
-constexpr int kPhysicsVCollideLoad = 36;
 constexpr uint32_t kPhyHeaderSize = 16;
 
 // The file name a model's side file is read from: the model's name with its extension replaced.
@@ -83,14 +62,20 @@ bool inflate(const uint8_t* in, size_t size, std::vector<uint8_t>& storage, cons
     return true;
 }
 
-double nowMilliseconds() {
+double ticksPerMillisecond() {
     static const double ticksPerMs = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return static_cast<double>(f.QuadPart) / 1000.0; }();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return static_cast<double>(now.QuadPart) / ticksPerMs;
+    return ticksPerMs;
 }
 
+constexpr double kNoDeadline = std::numeric_limits<double>::infinity();
+
 }   // namespace
+
+double nowMilliseconds() {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) / ticksPerMillisecond();
+}
 
 // ---------------------------------------------------------------------------------------------
 // The core module
@@ -177,7 +162,9 @@ void MdlCache::requestData(MdlHandle handle, Entry& e, DataType type, int blockI
     job->rootLod = view.u8(hdr::RootLod);
     const int dxLevel = dxSupportLevel();
     job->withTangents = dxLevel > kDxSupportLevelTangents;
-    job->urgent = !asyncFor(type);
+    const bool caller_waits = !asyncFor(type);
+    job->priority = requestOverridesPriority_ ? requestPriority_ : caller_waits ? G64_FRAME : G64_LOAD;
+    job->readPriority = requestOverridesPriority_ ? 0 : caller_waits ? 2 : 1;
 
     switch (type) {
     case DataType::Vertexes: job->path = sideFile(modelName, ".vvd"); break;
@@ -208,7 +195,7 @@ void MdlCache::requestData(MdlHandle handle, Entry& e, DataType type, int blockI
     active_.push_back(raw);
     data.job = raw;
     data.state.store(LoadState::Reading, std::memory_order_release);
-    fs_.read(raw->path.c_str(), raw->offset, raw->bytes, !asyncFor(type), raw->urgent ? 2 : 1, &MdlCache::readCallback, raw, &raw->control);
+    fs_.read(raw->path.c_str(), raw->offset, raw->bytes, caller_waits, raw->readPriority, &MdlCache::readCallback, raw, &raw->control);
     if (!raw->control) {   // the request was not accepted: no callback will come
         raw->ok = false;
         raw->arrivals.store(2);
@@ -226,7 +213,7 @@ void MdlCache::readCallback(const g64fs::FileAsyncRequest& request, int, g64fs::
 }
 
 void MdlCache::startDecode(LoadJob* job) {
-    if (core_) core_->Submit(&MdlCache::decodeEntry, job, job->urgent ? G64_FRAME : G64_LOAD, &job->done);
+    if (core_) core_->Submit(&MdlCache::decodeEntry, job, job->priority, &job->done);
     else decodeEntry(job);
     job->submitted.store(true, std::memory_order_release);
 }
@@ -297,19 +284,57 @@ bool MdlCache::canFinish(const Entry& e, DataType type) const {
     return true;
 }
 
-bool MdlCache::finishJob(LoadJob* job) {
+bool MdlCache::finishJob(LoadJob* job, double deadlineMs) {
     Entry* e = entry(job->handle);
     const bool blockGone = job->type == DataType::AnimBlock && job->blockIndex >= e->animBlockCount;   // its header was flushed
     if (blockGone || job->cancelled.load() || typeData(*e, job->type, job->blockIndex).job != job) {
-        ++stats_.jobsCancelled;
         freeJob(job);
         return true;
     }
+    if (job->chain) return finishCollisionChain(job, *e);
     if (!canFinish(*e, job->type)) return false;
+    if (job->type == DataType::StudioHwData && job->ok && studioExt_ && driveBuild(job, *e, deadlineMs) == BuildStep::Pending) return false;
     settle(job->handle, *e, job);
     freeJob(job);
-    ++stats_.finished;
     return true;
+}
+
+// The two steps of a mesh build by the studio renderer (docs 4.3): Prepare starts its worker jobs once the vertex file
+// is here, Finish runs on the game thread for as much of the budget as is left and says Pending until the geometry
+// is resident.
+MdlCache::BuildStep MdlCache::driveBuild(LoadJob* job, Entry& e, double deadlineMs) {
+    if (!job->build) {
+        const Block* header = e.types[static_cast<int>(DataType::StudioHdr)].block.get();
+        const Block* vertexes = e.types[static_cast<int>(DataType::Vertexes)].block.get();
+        if (!vertexes || e.types[static_cast<int>(DataType::Vertexes)].state.load() != LoadState::Ready) return BuildStep::Done;   // settle fails it
+        const ext::PrepareDesc desc = {header->bytes.data(), header->bytes.size(), vertexes->bytes.data(), vertexes->bytes.size(),
+                                       job->result.data(), job->result.size(), job->rootLod, job->modelName.c_str()};
+        job->building = std::make_unique<Block>();
+        job->build = studioExt_->PrepareModel(desc, &job->buildDone);
+        if (!job->build) {
+            job->building.reset();
+            return BuildStep::Done;
+        }
+        ++stats_.buildsPending;
+    }
+    const double leftMs = deadlineMs - nowMilliseconds();
+    const uint64_t ticks = leftMs <= 0.0 ? 0 : leftMs > 1.0e9 ? UINT64_MAX : static_cast<uint64_t>(leftMs * ticksPerMillisecond());
+    const ext::FinishResult result = studioExt_->FinishModel(job->build, &job->building->hardware, ticks);
+    if (result == ext::FinishResult::Pending) return BuildStep::Pending;
+    job->build = nullptr;
+    --stats_.buildsPending;
+    ++stats_.buildsFinished;
+    job->builtOk = result == ext::FinishResult::Ready;
+    return BuildStep::Done;
+}
+
+// The stock rules for a built mesh (docs 10.4): the renderer must have accepted the model, and a result with no studio
+// meshes is no mesh (the getter answers null). A mesh that was built but is refused is given back to the renderer.
+bool MdlCache::acceptHardware(bool built, Block& block) {
+    if (!built) return false;
+    if (block.hardware.numStudioMeshes != 0) return true;
+    callHost<void>(studioRender_, kStudioRenderUnloadModel, &block.hardware);
+    return false;
 }
 
 void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
@@ -322,15 +347,25 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
     switch (job->type) {
     case DataType::Vertexes:
     case DataType::AnimBlock:
-        if (ok) block->bytes = std::move(job->result);
+        if (ok) {
+            block->bytes = std::move(job->result);
+            block->accountedBytes = block->bytes.size();
+        }
         break;
     case DataType::StudioHwData:
         // Hardware data is built from the vertex file the renderer asks CacheVertexData for.
         ok = ok && e.types[static_cast<int>(DataType::Vertexes)].state.load() == LoadState::Ready;
         if (ok) {
-            const Block* header = e.types[static_cast<int>(DataType::StudioHdr)].block.get();
-            callHost<void>(studioRender_, kStudioRenderLoadModel, header->bytes.data(), job->result.data(), &block->hardware);
-            ok = block->hardware.numLods > block->hardware.rootLod + 1;   // the stock cache refuses a model with a single level
+            bool built = false;
+            if (job->building) {
+                block = std::move(job->building);
+                built = job->builtOk;
+            } else {
+                const Block* header = e.types[static_cast<int>(DataType::StudioHdr)].block.get();
+                built = callHost<bool>(studioRender_, kStudioRenderLoadModel, header->bytes.data(), job->result.data(), &block->hardware);
+            }
+            ok = acceptHardware(built, *block);
+            block->accountedBytes = job->result.size();   // the mesh files stand for the renderer's footprint, which only it knows
         }
         break;
     case DataType::VCollide:
@@ -349,9 +384,10 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
         const void* published = job->type == DataType::StudioHwData ? static_cast<const void*>(&block->hardware)
                                 : job->type == DataType::VCollide   ? static_cast<const void*>(&block->collide)
                                                                     : static_cast<const void*>(block->bytes.data());
-        account(job->type, static_cast<int64_t>(block->bytes.size()));
+        account(job->type, static_cast<int64_t>(block->accountedBytes));
         data.block = std::move(block);
         data.published.store(published, std::memory_order_release);
+        data.lastUse.store(frame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         data.state.store(LoadState::Ready, std::memory_order_release);
     } else {
         data.state.store(LoadState::Failed, std::memory_order_release);
@@ -363,7 +399,14 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
 }
 
 void MdlCache::freeJob(LoadJob* job) {
-    if (core_) core_->Wait(&job->done, G64_FRAME);   // the worker may still be leaving decodeEntry
+    if (job->build) {   // a build that was not finished: the renderer ends its jobs before the inputs go
+        studioExt_->CancelModel(job->build);
+        job->build = nullptr;
+        --stats_.buildsPending;
+        ++stats_.buildsCancelled;
+    }
+    if (!job->cancelled.load()) ++stats_.finished;
+    if (core_ && !job->chain) core_->Wait(&job->done, G64_FRAME);   // the worker may still be leaving decodeEntry
     if (job->control) fs_.release(job->control);
     active_.erase(std::remove(active_.begin(), active_.end(), job), active_.end());
     delete job;
@@ -373,8 +416,16 @@ void MdlCache::cancelJob(TypeData& data) {
     LoadJob* job = data.job;
     if (!job) return;
     job->cancelled.store(true);
-    // The read is not aborted: the stock file system never calls back for an aborted read, and the job must live until it does.
-    // The read completes, the decode is skipped, and the job is freed with the others.
+    ++stats_.jobsCancelled;
+    // A mesh build reads the vertex file and the header: it ends now. A file read is not aborted: the stock file
+    // system never calls back for an aborted read, and the job must live until it does. The read completes, the
+    // decode is skipped, and the job is freed with the others.
+    if (job->build) {
+        studioExt_->CancelModel(job->build);
+        job->build = nullptr;
+        --stats_.buildsPending;
+        ++stats_.buildsCancelled;
+    }
     data.job = nullptr;
     data.state.store(LoadState::Absent);
 }
@@ -388,19 +439,21 @@ void MdlCache::pump(bool block) {
         batch.insert(batch.end(), completed_.begin(), completed_.end());
         completed_.clear();
     }
-    const double budget = mapLoading_ ? kMapLoadFinishBudgetMs : kFrameFinishBudgetMs;
+    if (batch.empty()) return;
     const double start = nowMilliseconds();
+    const double deadline = block ? kNoDeadline : start + (mapLoading_ ? kMapLoadFinishBudgetMs : kFrameFinishBudgetMs);
     // A job that has to wait for another type's job goes round again after the others have settled.
     for (size_t pass = 0; !batch.empty() && pass < 3; ++pass) {
         std::vector<LoadJob*> waiting;
         for (LoadJob* job : batch) {
-            if ((!block && nowMilliseconds() - start > budget) || !finishJob(job)) waiting.push_back(job);
+            if ((!block && nowMilliseconds() > deadline) || !finishJob(job, deadline)) waiting.push_back(job);
         }
         const bool progress = waiting.size() < batch.size();
         batch.swap(waiting);
         if (!progress) break;
     }
     deferred_.insert(deferred_.end(), batch.begin(), batch.end());
+    if (!block) stats_.maxFinishFrameMs = std::max(stats_.maxFinishFrameMs, nowMilliseconds() - start);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -408,6 +461,11 @@ void MdlCache::pump(bool block) {
 
 void MdlCache::waitFor(LoadJob* job) {
     ++stats_.waits;
+    if (job->chain) {   // the walk has no read of its own: wait for the included model it is on
+        if (Entry* included = entry(job->waitingOn))
+            if (LoadJob* inner = included->types[static_cast<int>(DataType::VCollide)].job) waitFor(inner);
+        return;
+    }
     if (job->control) fs_.finish(job->control);   // the read is done; its callback may still be on its way
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kReadWaitMilliseconds);
     while (!job->submitted.load(std::memory_order_acquire)) {
@@ -423,19 +481,76 @@ void MdlCache::waitFor(LoadJob* job) {
         }
         std::this_thread::yield();
     }
-    if (core_) core_->Wait(&job->done, G64_FRAME);
+    if (core_) {
+        core_->Wait(&job->done, G64_FRAME);
+        if (job->build) core_->Wait(&job->buildDone, G64_FRAME);
+    }
 }
 
 void MdlCache::finishAllPending() {
-    for (int round = 0; !active_.empty() && round < 1000; ++round) {
+    const double started = nowMilliseconds();
+    double lastIdle = started;
+    const bool hadWork = !active_.empty();
+    while (!active_.empty() && nowMilliseconds() - started < kFinishAllMilliseconds) {
         const std::vector<LoadJob*> jobs = active_;
-        for (LoadJob* job : jobs) waitFor(job);
+        for (LoadJob* job : jobs) {
+            waitFor(job);
+            if (idleCallback_ && nowMilliseconds() - lastIdle >= kIdleCallbackIntervalMs) {
+                idleCallback_(idleContext_);
+                lastIdle = nowMilliseconds();
+            }
+        }
         pump(true);
+        std::this_thread::yield();
     }
+    if (hadWork) recordSyncPoint(stats_.d4, nowMilliseconds() - started);
 }
 
 void MdlCache::finishPendingLoads() {
     if (onGameThread()) finishAllPending();
+}
+
+bool MdlCache::waitIdle(int timeoutMs) {
+    if (!onGameThread()) return false;
+    const double deadline = nowMilliseconds() + timeoutMs;
+    while (nowMilliseconds() < deadline) {
+        while (!prefetchQueue_.empty()) {
+            const std::string name = std::move(prefetchQueue_.front());
+            prefetchQueue_.pop_front();
+            prefetchModel(name.c_str(), G64_STREAM);
+        }
+        pump(true);
+        if (active_.empty() && deferred_.empty()) return true;
+        for (LoadJob* job : std::vector<LoadJob*>(active_)) waitFor(job);
+        std::this_thread::yield();
+    }
+    return active_.empty() && deferred_.empty() && prefetchQueue_.empty();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefetch (the warm list and G64DataCache001::Prefetch)
+
+void MdlCache::prefetchModel(const char* name, G64Priority priority) {
+    if (!name || !*name || !core_ || !onGameThread()) return;
+    requestOverridesPriority_ = true;
+    requestPriority_ = priority;
+    const MdlHandle handle = findMdl(name);
+    if (handle != kInvalidMdlHandle) {
+        touchAllData(handle);
+        release(handle);
+    }
+    requestOverridesPriority_ = false;
+}
+
+// The warm list is read ahead a few models per frame, inside the finish budget.
+void MdlCache::stepPrefetch() {
+    if (prefetchQueue_.empty() || !onGameThread()) return;
+    const double deadline = nowMilliseconds() + (mapLoading_ ? kMapLoadFinishBudgetMs : kFrameFinishBudgetMs);
+    while (!prefetchQueue_.empty() && nowMilliseconds() < deadline) {
+        const std::string name = std::move(prefetchQueue_.front());
+        prefetchQueue_.pop_front();
+        prefetchModel(name.c_str(), G64_STREAM);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -448,28 +563,54 @@ const void* MdlCache::getData(MdlHandle handle, DataType type, int blockIndex, b
         if (!getStudioHdr(handle) || blockIndex < 0 || blockIndex >= e->animBlockCount) return nullptr;
     }
     const auto fast = [&](TypeData& data) -> const void* {
-        return data.state.load(std::memory_order_acquire) == LoadState::Ready ? data.published.load(std::memory_order_acquire) : nullptr;
+        if (data.state.load(std::memory_order_acquire) != LoadState::Ready) return nullptr;
+        data.lastUse.store(frame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return data.published.load(std::memory_order_acquire);
     };
     if (type != DataType::AnimBlock) {
         if (const void* ready = fast(e->types[static_cast<int>(type)])) return ready;
     } else if (const void* ready = fast(e->animBlocks[static_cast<size_t>(blockIndex)])) {
         return ready;
     }
-    if (!onGameThread() || !getStudioHdr(handle)) return nullptr;
+    if (!onGameThread()) {
+        workerMisses_.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    const void* header = getStudioHdr(handle);
+    if (!header) return nullptr;
     if (type == DataType::AnimBlock && (blockIndex < 0 || blockIndex >= e->animBlockCount)) return nullptr;
 
     pump(false);
     TypeData& data = typeData(*e, type, blockIndex);
     if (data.state.load() == LoadState::Absent) {
+        if (type == DataType::StudioHwData && ByteView(header, hdr::Size).i32(hdr::NumBodyParts) == 0) {
+            data.state.store(LoadState::Failed);   // a model without body parts has no mesh and reads no file (docs 10.4)
+            return nullptr;
+        }
         if (type == DataType::StudioHwData && e->types[static_cast<int>(DataType::Vertexes)].state.load() == LoadState::Absent)
             requestData(handle, *e, DataType::Vertexes, 0);
-        requestData(handle, *e, type, blockIndex);
+        if (type == DataType::VCollide) {
+            getVirtualModel(handle);   // the includes decide whether the model's own file is read
+            requestCollision(handle, *e);
+        } else {
+            requestData(handle, *e, type, blockIndex);
+        }
     }
-    while ((wait || !asyncFor(type)) && data.state.load() == LoadState::Reading) {
-        if (LoadJob* job = data.job) waitFor(job);
-        if (type == DataType::StudioHwData && e->types[static_cast<int>(DataType::Vertexes)].job) waitFor(e->types[static_cast<int>(DataType::Vertexes)].job);
-        if (type == DataType::VCollide && e->types[static_cast<int>(DataType::StudioHwData)].job) waitFor(e->types[static_cast<int>(DataType::StudioHwData)].job);
-        pump(true);
+    if ((wait || !asyncFor(type)) && data.state.load() == LoadState::Reading) {
+        const double started = nowMilliseconds();
+        while (data.state.load() == LoadState::Reading) {
+            if (nowMilliseconds() - started > kBuildWaitMilliseconds) {
+                g64fs::report("datacache: giving up on %s of %s\n", type == DataType::VCollide ? "the collision set" : "a model file", e->name.c_str());
+                cancelJob(data);
+                data.state.store(LoadState::Failed);
+                break;
+            }
+            if (LoadJob* job = data.job) waitFor(job);
+            if (type == DataType::StudioHwData && e->types[static_cast<int>(DataType::Vertexes)].job) waitFor(e->types[static_cast<int>(DataType::Vertexes)].job);
+            if (type == DataType::VCollide && e->types[static_cast<int>(DataType::StudioHwData)].job) waitFor(e->types[static_cast<int>(DataType::StudioHwData)].job);
+            pump(true);
+        }
+        recordSyncPoint(type == DataType::VCollide ? stats_.d2 : stats_.inlineLoads, nowMilliseconds() - started);
     }
     return fast(data);
 }
@@ -478,8 +619,11 @@ void* MdlCache::getVertexData(MdlHandle handle) { return const_cast<void*>(getDa
 void* MdlCache::getHardwareData(MdlHandle handle) { return const_cast<void*>(getData(handle, DataType::StudioHwData, 0, false)); }
 void* MdlCache::getAnimBlock(MdlHandle handle, int block) { return const_cast<void*>(getData(handle, DataType::AnimBlock, block, false)); }
 
-void* MdlCache::getVCollideEx(MdlHandle handle, bool synchronous, float) {
-    return const_cast<void*>(getData(handle, DataType::VCollide, 0, synchronous));
+// A scale of zero or less, or exactly one, is the loaded set; any other scale gets a copy made once (docs 10.4).
+void* MdlCache::getVCollideEx(MdlHandle handle, bool synchronous, float scale) {
+    const auto* loaded = static_cast<const VCollideImage*>(getData(handle, DataType::VCollide, 0, synchronous));
+    if (!loaded || scale <= 0.0f || scale == 1.0f) return const_cast<VCollideImage*>(loaded);
+    return const_cast<VCollideImage*>(scaledCollision(*entry(handle), *loaded, scale));
 }
 
 void MdlCache::requestEverything(MdlHandle handle) {

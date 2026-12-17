@@ -119,7 +119,7 @@ void testOurDll(const Options& options) {
     expect(dataCache != mdl && mdl != studio, "the three interfaces are three objects");
     expect(reinterpret_cast<CreateInterfaceFn>(module.symbol("CreateInterface"))("VPrecacheSystem001", &code) == nullptr && code == 1,
            "an unknown name returns null and IFACE_FAILED");
-    expect(module.interfaceNamed(kExtensionName) == nullptr, "G64DataCache001 is not served yet");
+    expect(module.interfaceNamed(kExtensionName) != nullptr, "serves G64DataCache001");
     if (!dataCache || !mdl || !studio) return;
 
     // Connect needs the four interfaces the stock DLL needs, and fails without any of them.
@@ -296,6 +296,7 @@ void testLayouts(StockSetup& stock, const std::vector<std::string>& names) {
 }
 
 
+
 // The console variables and commands the stock DLL registers, seen through a fake ICvar.
 void testCvarCensus(const Options& options, StockSetup& stock) {
     section("cvar census of the stock datacache.dll");
@@ -326,6 +327,141 @@ void testCvarCensus(const Options& options, StockSetup& stock) {
                                "mod_test_mesh_not_available", "mod_test_verts_not_available", "mod_trace_load", "mod_lock_mdls_on_load",
                                "mod_load_fakestall", "mod_load_showstall", "datacachesize"})
         expect(names.count(wanted) != 0, "stock registers %s", wanted);
+}
+
+// A module's executable sections, to tell a vtable slot (a pointer into code) from the data that follows a vtable.
+struct CodeRange {
+    uintptr_t begin = 0, end = 0;
+    bool contains(const void* pointer) const {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
+        return address >= begin && address < end;
+    }
+};
+
+CodeRange codeRangeOf(HMODULE module) {
+    const auto* base = reinterpret_cast<const uint8_t*>(module);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+    CodeRange range;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (!(sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(base) + sections[i].VirtualAddress;
+        range.begin = range.begin ? std::min(range.begin, begin) : begin;
+        range.end = std::max(range.end, begin + sections[i].Misc.VirtualSize);
+    }
+    return range;
+}
+
+// The number of consecutive code pointers a vtable starts with.
+int vtableSlotCount(void* const* vtable, const CodeRange& code) {
+    int count = 0;
+    while (code.contains(vtable[count])) ++count;
+    return count;
+}
+
+// Read-only views of a ConVar object by the offsets the engine uses (matsys/convar.h).
+struct RawConVar {
+    const uint8_t* bytes;
+    template <class T>
+    T at(size_t offset) const { T value; std::memcpy(&value, bytes + offset, sizeof value); return value; }
+    void** vtable() const { return at<void**>(0); }
+    void** conVarVtable() const { return at<void**>(0x30); }
+    std::string text(size_t pointerOffset) const {
+        const char* string = at<const char*>(pointerOffset);
+        return string ? string : "";
+    }
+};
+
+// Our ConVar objects against the stock DLL's: the same vtable lengths, the same field values, the same answers from the
+// same slots and the same state after each of the SetValue overloads and the override string (slots 16 and 17 are GMod's).
+void testConVarLayout(const Options& options, StockSetup& stock) {
+    section("ConVar layout: our objects against the stock datacache.dll's");
+    FakeCvar cvar;
+    stock.world.setCvar(cvar.object());
+    registeredCommands().clear();
+    CacheInstance stockImage;
+    if (!stockImage.load(stockCopy(options, 901)) || !stockImage.connectAndInit()) {
+        expect(false, "stock image for the ConVar test did not start");
+        stock.world.setCvar(nullptr);
+        return;
+    }
+    const std::vector<RegisteredCommand> stockObjects = registeredCommands();
+    registeredCommands().clear();
+    const fs::path copy = options.scratch / "ours_convars.dll";
+    std::error_code error;
+    fs::copy_file(options.ourDll, copy, fs::copy_options::overwrite_existing, error);
+    CacheInstance ours;
+    if (error || !ours.load(copy.string()) || !ours.connectAndInit()) {
+        expect(false, "our image for the ConVar test did not start");
+        stock.world.setCvar(nullptr);
+        return;
+    }
+    const std::vector<RegisteredCommand> ourObjects = registeredCommands();
+    stock.world.setCvar(nullptr);
+
+    const CodeRange stockCode = codeRangeOf(stockImage.module().handle());
+    const CodeRange ourCode = codeRangeOf(ours.module().handle());
+    constexpr int kConVarSlots = 18, kIConVarSlots = 5;
+    constexpr int kSlotIsCommand = 1, kSlotIsFlagSet = 2, kSlotGetName = 4, kSlotSetOverride = 16, kSlotGetFlags = 17;
+    constexpr int kSetInt = 0, kSetFloat = 1, kSetString = 2;
+    constexpr size_t kIConVarOffset = 0x30;
+    const std::set<std::string> intentionalDefaults = {"mod_load_vcollide_async", "mod_load_anims_async", "mod_load_mesh_async"};
+
+    int compared = 0;
+    for (const RegisteredCommand& wanted : ourObjects) {
+        const auto match = std::find_if(stockObjects.begin(), stockObjects.end(), [&](const RegisteredCommand& c) { return c.name == wanted.name; });
+        if (match == stockObjects.end()) { expect(false, "the stock DLL registers %s", wanted.name.c_str()); continue; }
+        const RawConVar a{static_cast<const uint8_t*>(match->object)}, b{static_cast<const uint8_t*>(wanted.object)};
+        void* const stockObject = match->object;
+        void* const ourObject = wanted.object;
+        ++compared;
+        const char* name = wanted.name.c_str();
+        expect(vtableSlotCount(a.vtable(), stockCode) == kConVarSlots && vtableSlotCount(b.vtable(), ourCode) == kConVarSlots,
+               "%s: ConVar vtable of %d slots in both (stock %d, ours %d)", name, kConVarSlots, vtableSlotCount(a.vtable(), stockCode), vtableSlotCount(b.vtable(), ourCode));
+        expect(vtableSlotCount(a.conVarVtable(), stockCode) == kIConVarSlots && vtableSlotCount(b.conVarVtable(), ourCode) == kIConVarSlots,
+               "%s: IConVar vtable of %d slots in both", name, kIConVarSlots);
+        expect(a.at<const void*>(0x38) == stockObject && b.at<const void*>(0x38) == ourObject, "%s: the parent is the object itself", name);
+        expect(a.at<int>(0x28) == b.at<int>(0x28), "%s: flags (stock 0x%x, ours 0x%x)", name, a.at<int>(0x28), b.at<int>(0x28));
+        expect(a.text(0x18) == b.text(0x18), "%s: name", name);
+        if (!intentionalDefaults.count(wanted.name)) {
+            expect(a.text(0x40) == b.text(0x40), "%s: default value (stock '%s', ours '%s')", name, a.text(0x40).c_str(), b.text(0x40).c_str());
+            expect(a.text(0x48) == b.text(0x48), "%s: current string", name);
+            expect(a.at<int>(0x58) == b.at<int>(0x58) && a.at<float>(0x54) == b.at<float>(0x54), "%s: integer and float value", name);
+        }
+        if (g_verbose) std::printf("    %s: stock min %d %g max %d %g callback rva %llx\n", name, a.at<bool>(0x5C), a.at<float>(0x60), a.at<bool>(0x64), a.at<float>(0x68), static_cast<unsigned long long>(a.at<uintptr_t>(0x70) ? a.at<uintptr_t>(0x70) - reinterpret_cast<uintptr_t>(stockImage.module().handle()) : 0));
+        expect(a.at<bool>(0x5C) == b.at<bool>(0x5C) && a.at<bool>(0x64) == b.at<bool>(0x64), "%s: has-min and has-max", name);
+        expect((a.at<void*>(0x70) == nullptr) == (b.at<void*>(0x70) == nullptr), "%s: change callback present in both or neither", name);
+
+        expect(conform::vcall<bool>(stockObject, kSlotIsCommand) == conform::vcall<bool>(ourObject, kSlotIsCommand), "%s: IsCommand", name);
+        for (int flag : {0x2, 0x80, 0x4000})
+            expect(conform::vcall<bool>(stockObject, kSlotIsFlagSet, flag) == conform::vcall<bool>(ourObject, kSlotIsFlagSet, flag), "%s: IsFlagSet(0x%x)", name, flag);
+        expect(std::string(conform::vcall<const char*>(stockObject, kSlotGetName)) == std::string(conform::vcall<const char*>(ourObject, kSlotGetName)), "%s: GetName", name);
+        expect(conform::vcall<int>(stockObject, kSlotGetFlags) == conform::vcall<int>(ourObject, kSlotGetFlags), "%s: GetFlags (slot 17)", name);
+
+        // The console changes a variable through the IConVar sub-object at +0x30; the state after each overload must agree.
+        void* const stockIConVar = static_cast<uint8_t*>(stockObject) + kIConVarOffset;
+        void* const ourIConVar = static_cast<uint8_t*>(ourObject) + kIConVarOffset;
+        const auto sameState = [&](const char* step) {
+            expect(a.text(0x48) == b.text(0x48) && a.at<int>(0x58) == b.at<int>(0x58) && a.at<float>(0x54) == b.at<float>(0x54),
+                   "%s after %s: stock '%s' %d %g, ours '%s' %d %g", name, step, a.text(0x48).c_str(), a.at<int>(0x58), a.at<float>(0x54), b.text(0x48).c_str(),
+                   b.at<int>(0x58), b.at<float>(0x54));
+        };
+        conform::vcall<void>(stockIConVar, kSetInt, 7);
+        conform::vcall<void>(ourIConVar, kSetInt, 7);
+        sameState("SetValue(int)");
+        conform::vcall<void>(stockIConVar, kSetFloat, 2.5f);
+        conform::vcall<void>(ourIConVar, kSetFloat, 2.5f);
+        sameState("SetValue(float)");
+        conform::vcall<void>(stockIConVar, kSetString, "13");
+        conform::vcall<void>(ourIConVar, kSetString, "13");
+        sameState("SetValue(string)");
+        conform::vcall<void>(stockObject, kSlotSetOverride, "9");
+        conform::vcall<void>(ourObject, kSlotSetOverride, "9");
+        expect(a.text(0x78) == "9" && b.text(0x78) == "9", "%s: SetOverrideString stores the text at +0x78 (stock '%s', ours '%s')", name, a.text(0x78).c_str(), b.text(0x78).c_str());
+    }
+    expect(compared == 15, "all 15 of our variables exist in the stock DLL and were compared (%d)", compared);
+    ours.shutdownAndDisconnect();
+    stockImage.shutdownAndDisconnect();
 }
 
 // Concurrent use of our cache: the calling thread is the game thread and runs the full mix (loads, touches, flushes, frames);
@@ -435,6 +571,69 @@ StressResult stressCache(void* mdl, const std::vector<std::string>& names, int o
     return result;
 }
 
+// Scenes that ask the stock DLL one question each, recorded on a stock image and replayed on a second one and on ours
+// in both modes. The renderer refuses the models whose checksum is odd, so the rule for refused hardware data is
+// exercised; the collision scene meets every model both before and after the models it includes.
+int g_ruleRefused, g_ruleAccepted;
+
+bool refuseOddChecksum(const void* studioHdr, const void*) {
+    const bool refuse = (g64dc::ByteView(studioHdr, g64dc::hdr::Size).i32(g64dc::hdr::Checksum) & 1) != 0;
+    ++(refuse ? g_ruleRefused : g_ruleAccepted);
+    return refuse;
+}
+
+void testRuleScenes(const Options& options, const DeepContext& context, const std::vector<std::string>& names, int& imageCounter) {
+    section("stock rules: hardware data refused by the renderer, collision sets counted as loaded");
+    g_ruleRefused = g_ruleAccepted = 0;
+    g_loadModelRefuses = &refuseOddChecksum;
+    const fs::path tracePath = options.scratch / "dc_rules.gtrace";
+    {
+        CacheInstance record;
+        if (!record.load(stockCopy(options, imageCounter++))) { expect(false, "stock image for the rule scene: %s", record.error().c_str()); g_loadModelRefuses = nullptr; return; }
+        conform::Writer writer;
+        writer.openFile(tracePath.string().c_str());
+        shim::Proxies proxies(&writer, &context);
+        shim::NotifyProxy* notify = proxies.wrapNotify(nullptr);
+        CacheClient client;
+        Targets targets{proxies.wrapMdl(record.mdl()), proxies.wrapStudio(record.studio()), proxies.wrapDataCache(record.dataCache()), notify, client.object()};
+        scene::rules(targets, reinterpret_cast<void*>(&factoryFunction), names);
+        writer.close();
+        std::printf("  recorded %llu calls\n", static_cast<unsigned long long>(writer.count()));
+    }
+    conform::Trace trace;
+    expect(trace.loadFile(tracePath.string().c_str()), "the rule trace reads back: %s", trace.error.c_str());
+    std::printf("  the renderer was asked for %d models while recording: %d refused, %d accepted\n", g_ruleRefused + g_ruleAccepted, g_ruleRefused, g_ruleAccepted);
+    expect(g_ruleRefused > 0 && g_ruleAccepted > 0, "the rule scene meets both refused and accepted models");
+    const auto replayWith = [&](const std::string& dll, bool settle, const char* label) {
+        CacheInstance image;
+        if (!image.load(dll)) { expect(false, "%s: image did not load: %s", label, image.error().c_str()); return; }
+        shim::Proxies proxies(nullptr, &context);
+        shim::NotifyProxy* notify = proxies.wrapNotify(nullptr);
+        CacheClient client;
+        shim::Replayer replayer(proxies.wrapMdl(image.mdl()), proxies.wrapStudio(image.studio()), proxies.wrapDataCache(image.dataCache()), notify,
+                                {reinterpret_cast<void*>(&factoryFunction), client.object()});
+        if (settle) replayer.settleAsynchronousLoads();
+        replayer.run(trace);
+        std::printf("  %s: replayed %llu calls, %zu differences\n", label, static_cast<unsigned long long>(replayer.calls()), replayer.mismatches().size());
+        for (size_t i = 0; i < replayer.mismatches().size() && i < 8; ++i) {
+            const shim::Mismatch& m = replayer.mismatches()[i];
+            std::printf("    DIFF #%llu iface %d slot %d: %s\n", static_cast<unsigned long long>(m.seq), m.iface, m.slot, m.detail.c_str());
+        }
+        expect(replayer.mismatches().empty(), "the rule scene replays with 0 differences: %s", label);
+    };
+    replayWith(stockCopy(options, imageCounter++), false, "second stock image");
+    for (const char* mode : {"synchronous", "asynchronous"}) {
+        _putenv_s("G64_DC_MODE", mode[0] == 's' ? "0" : "");
+        const fs::path copy = options.scratch / ("ours_rules_" + std::to_string(imageCounter++) + ".dll");
+        std::error_code error;
+        fs::copy_file(options.ourDll, copy, fs::copy_options::overwrite_existing, error);
+        if (error) { expect(false, "copying our DLL: %s", error.message().c_str()); continue; }
+        replayWith(copy.string(), true, mode[0] == 's' ? "our DLL, synchronous" : "our DLL, asynchronous");
+    }
+    _putenv_s("G64_DC_MODE", "");
+    g_loadModelRefuses = nullptr;
+}
+
 void testStockScene(const Options& options) {
     section("stock datacache.dll: loaded offline, recorded through the shim, replayed on a second image");
     StockSetup stock;
@@ -446,6 +645,7 @@ void testStockScene(const Options& options) {
 
     const std::vector<std::string> names = corpusModels(options.models);
     testCvarCensus(options, stock);
+    testConVarLayout(options, stock);
     testLayouts(stock, names);
     const std::vector<g64dc::Mask> masks = deriveHeaderMasks(stock, names);
     std::printf("  %zu models, %zu header byte runs differ between two stock images (process addresses)\n", names.size(), masks.size());
@@ -578,6 +778,8 @@ void testStockScene(const Options& options) {
         }
     }
     _putenv_s("G64_DC_MODE", "");
+
+    testRuleScenes(options, context, names, imageCounter);
 
     // Self test of the harness: each result-bearing slot is mutated in turn on the replay side; the first
     // difference must be reported on that slot.

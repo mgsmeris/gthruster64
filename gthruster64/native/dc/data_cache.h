@@ -24,6 +24,8 @@ public:
     void shutdown();
 
     void setSize(int bytes);
+    // The size the model cache keeps its evictable data within (VDataCache003::SetSize, the datacachesize console variable).
+    unsigned maxBytes() const { return totalLimits_.maxBytes; }
     void setOptions(unsigned) {}
     void setSectionLimits(const char* name, const DataCacheLimits* limits);
     void getStatus(DataCacheStatus* status, DataCacheLimits* limits);

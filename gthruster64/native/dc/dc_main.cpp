@@ -10,6 +10,7 @@
 // phase 6 passes.
 #include "data_cache.h"
 #include "mdl_cache.h"
+#include "ext_interface.h"
 
 #include <cstring>
 
@@ -66,6 +67,7 @@ void* queryInterface(const char* name, bool dataCacheObject) {
     if (!std::strcmp(name, kMdlCacheName)) return &g_mdlCacheObject;
     if (!std::strcmp(name, kStudioDataCacheName)) return &g_studioDataCacheObject;
     if (dataCacheObject && !std::strcmp(name, kDataCacheName)) return &g_dataCacheObject;
+    if (!std::strcmp(name, ext::kDataCacheName)) return dataCacheExtension();
     return nullptr;
 }
 

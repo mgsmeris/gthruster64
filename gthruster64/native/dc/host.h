@@ -126,9 +126,62 @@ inline void fakeVCollideLoad(void*, VCollideImage* out, int solidCount, const ch
 
 inline void fakeVCollideUnload(void*, VCollideImage*) { ++g_vcollideUnloads; }
 
+// The collision system's scaling calls (CPhysCollide to query model to convexes to a new CPhysCollide), as the stock
+// datacache.dll makes them for a scaled collision set. A solid has a query model whose shape is derived from its hash.
+struct QueryModelTag { static constexpr const char* kName = "ICollisionQuery"; };
+
+struct FakeConvex {
+    uint64_t hash;
+};
+
+struct FakeQueryModel {
+    FakeInterface<QueryModelTag> face;   // first member: the object pointer is the vtable pointer
+    const FakeSolid* solid;
+};
+
+inline int fakeQueryConvexCount(void* self) { return 1 + static_cast<int>(static_cast<FakeQueryModel*>(self)->solid->hash % 3); }
+inline int fakeQueryTriangleCount(void* self, int convex) {
+    return 1 + static_cast<int>(((static_cast<FakeQueryModel*>(self)->solid->hash >> 8) + static_cast<uint64_t>(convex)) % 4);
+}
+inline void fakeQueryTriangleVerts(void* self, int convex, int triangle, float* nineFloats) {
+    const uint64_t hash = static_cast<FakeQueryModel*>(self)->solid->hash;
+    for (int k = 0; k < 9; ++k)
+        nineFloats[k] = static_cast<float>((hash >> (k * 3) & 0xFF) + static_cast<uint64_t>(convex * 7 + triangle * 13 + k)) * 0.37f - 11.0f;
+}
+
+inline int g_scaleQueries = 0;
+inline void* fakeCreateQueryModel(void*, const void* solid) {
+    ++g_scaleQueries;
+    auto* query = new FakeQueryModel;
+    query->face.set(1, reinterpret_cast<void*>(&fakeQueryConvexCount));
+    query->face.set(2, reinterpret_cast<void*>(&fakeQueryTriangleCount));
+    query->face.set(4, reinterpret_cast<void*>(&fakeQueryTriangleVerts));
+    query->solid = static_cast<const FakeSolid*>(solid);
+    return query;
+}
+inline void fakeDestroyQueryModel(void*, void* query) { delete static_cast<FakeQueryModel*>(query); }
+
+// ConvexFromVerts(Vector** vertices, int count): the hash covers the vertices' bit patterns in order.
+inline void* fakeConvexFromVerts(void*, float** vertices, int count) {
+    Fnv h;
+    for (int i = 0; i < count; ++i) h.bytes(vertices[i], 3 * sizeof(float));
+    return new FakeConvex{h.result()};
+}
+
+// ConvertConvexToCollide(CPhysConvex** convexes, int count): the new solid is derived from the convexes in order.
+inline void* fakeConvertConvexToCollide(void*, FakeConvex** convexes, int count) {
+    Fnv h;
+    for (int i = 0; i < count; ++i) h.bytes(&convexes[i]->hash, sizeof(uint64_t));
+    return new FakeSolid{static_cast<uint32_t>(16 * count), h.result()};
+}
+
+
 // IStudioRender slot 10: LoadModel(studiohdr, vtxData, studiohwdata_t*). Fills what deep::hardwareData reads.
-inline void fakeLoadModel(void*, const void* studioHdr, const void* vtx, StudioHwDataImage* out) {
+inline bool (*g_loadModelRefuses)(const void* studioHdr, const void* vtx) = nullptr;   // a test's rule for refusing a model
+
+inline bool fakeLoadModel(void*, const void* studioHdr, const void* vtx, StudioHwDataImage* out) {
     ++g_loadModelCalls;
+    if (g_loadModelRefuses && g_loadModelRefuses(studioHdr, vtx)) return false;
     const ByteView header(studioHdr, hdr::Size);
     const ByteView vtxHeader(vtx, vtx::VerifySize);
     const int lods = vtxHeader.i32(vtx::NumLods);
@@ -141,6 +194,7 @@ inline void fakeLoadModel(void*, const void* studioHdr, const void* vtx, StudioH
         images[i].numMaterials = header.i32(hdr::NumTextures);
     }
     out->lods = images;
+    return true;
 }
 
 inline void fakeUnloadModel(void*, StudioHwDataImage* hw) {
@@ -164,6 +218,7 @@ struct RegisteredCommand {
     std::string help;
     uint32_t flags;
     std::string defaultValue;   // a ConVar's default string; empty for a command
+    void* object = nullptr;     // the registered object, for tests that read its memory
 };
 
 inline std::vector<RegisteredCommand>& registeredCommands() {
@@ -177,6 +232,10 @@ inline void fakeUnregisterConCommands(void*, int) {}
 // Slot 33 is FindVar (the stock DLL looks up "developer"); no variable exists.
 inline void* fakeFindVar(void*, const char*) { return nullptr; }
 
+// Slot 20 CallGlobalChangeCallbacks and slot 28 IsMaterialThreadSetAllowed: what a ConVar calls when the console changes it.
+inline void fakeCallGlobalChangeCallbacks(void*, void*, const char*, float) {}
+inline bool fakeIsMaterialThreadSetAllowed(void*) { return true; }
+
 inline void fakeRegisterConCommand(void*, void* command) {
     const uint8_t* bytes = static_cast<const uint8_t*>(command);
     const auto text = [&](size_t offset) {
@@ -185,6 +244,7 @@ inline void fakeRegisterConCommand(void*, void* command) {
         return p ? std::string(p) : std::string();
     };
     RegisteredCommand c;
+    c.object = command;
     c.name = text(24);
     c.help = text(32);
     std::memcpy(&c.flags, bytes + 40, sizeof c.flags);
@@ -197,6 +257,8 @@ public:
         cvar_.set(5, reinterpret_cast<void*>(&fakeAllocateDllIdentifier));
         cvar_.set(6, reinterpret_cast<void*>(&fakeRegisterConCommand));
         cvar_.set(8, reinterpret_cast<void*>(&fakeUnregisterConCommands));
+        cvar_.set(20, reinterpret_cast<void*>(&fakeCallGlobalChangeCallbacks));
+        cvar_.set(28, reinterpret_cast<void*>(&fakeIsMaterialThreadSetAllowed));
         cvar_.set(33, reinterpret_cast<void*>(&fakeFindVar));
     }
     void* object() { return cvar_.object(); }
@@ -210,7 +272,11 @@ class FakeWorld {
 public:
     FakeWorld() {
         hardwareConfig_.set(32, reinterpret_cast<void*>(&fakeDxSupportLevel));
+        physics_.set(1, reinterpret_cast<void*>(&fakeConvexFromVerts));
+        physics_.set(14, reinterpret_cast<void*>(&fakeConvertConvexToCollide));
         physics_.set(17, reinterpret_cast<void*>(&fakeCollideSize));
+        physics_.set(42, reinterpret_cast<void*>(&fakeCreateQueryModel));
+        physics_.set(43, reinterpret_cast<void*>(&fakeDestroyQueryModel));
         physics_.set(36, reinterpret_cast<void*>(&fakeVCollideLoad));
         physics_.set(37, reinterpret_cast<void*>(&fakeVCollideUnload));
         studioRender_.set(10, reinterpret_cast<void*>(&fakeLoadModel));
@@ -279,6 +345,7 @@ public:
     void* interfaceNamed(const char* name) const { return create_ ? create_(name, nullptr) : nullptr; }
     void* symbol(const char* name) const { return handle_ ? reinterpret_cast<void*>(GetProcAddress(handle_, name)) : nullptr; }
     const std::string& error() const { return error_; }
+    HMODULE handle() const { return handle_; }
 
 private:
     HMODULE handle_ = nullptr;
@@ -356,6 +423,7 @@ public:
     void* studio() const { return studio_; }
     void* dataCache() const { return dataCache_; }
     const Module& module() const { return module_; }
+    HMODULE handle() const { return module_.handle(); }
     const std::string& error() const { return module_.error(); }
 
 private:

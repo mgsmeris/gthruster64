@@ -83,6 +83,12 @@ inline MdlHandle touchModel(const Targets& t, const char* name, uint64_t userTok
     vcall<void*>(t.mdl, mdl::GetVCollideScaled, h, 1.0f);
     vcall<void*>(t.mdl, mdl::GetVCollideEx, h, true, 1.0f);
     vcall<void*>(t.mdl, mdl::GetVCollideEx, h, false, 1.0f);
+    // Scaled sets (docs 10.4): a new scale builds a copy, a repeated one finds it, zero and negative scales mean the loaded set.
+    vcall<void*>(t.mdl, mdl::GetVCollideEx, h, true, 2.0f);
+    vcall<void*>(t.mdl, mdl::GetVCollideScaled, h, 0.5f);
+    vcall<void*>(t.mdl, mdl::GetVCollideEx, h, true, 2.0f);
+    vcall<void*>(t.mdl, mdl::GetVCollideEx, h, true, 0.0f);
+    vcall<void*>(t.mdl, mdl::GetVCollideEx, h, true, -3.0f);
     int collisionSize = 0;
     vcall<bool>(t.mdl, mdl::GetVCollideSize, h, &collisionSize);
 
@@ -175,6 +181,40 @@ inline void run(const Targets& t, void* factory, const std::vector<std::string>&
     dataCacheCalls(t);
     if (g_traceScene) std::printf("    flushes\n");
     flushes(t, handles);
+    shutDown(t);
+}
+
+// The rules the stock DLL applies, one scene per question (docs/datacache-rewrite.md 10.4): which models have hardware
+// data when the renderer refuses some, and which collision sets count as loaded, asked in two orders so a model that
+// borrows an included model's set is met both before and after the included model.
+inline void rules(const Targets& t, void* factory, const std::vector<std::string>& names) {
+    startUp(t, factory);
+    vcall<void>(t.mdl, mdl::SetCacheNotify, t.notify);
+    std::vector<MdlHandle> handles;
+    for (const std::string& name : names) handles.push_back(vcall<MdlHandle>(t.mdl, mdl::FindMDL, name.c_str()));
+    const auto report = [&](MdlHandle h) {
+        for (int type = 0; type < g64dc::kDataTypeCount; ++type) vcall<bool>(t.mdl, mdl::IsDataLoaded, h, type);
+        int size = 0;
+        vcall<bool>(t.mdl, mdl::GetVCollideSize, h, &size);
+    };
+    for (MdlHandle h : handles) {
+        vcall<void*>(t.mdl, mdl::GetStudioHdr, h);
+        vcall<void*>(t.mdl, mdl::GetHardwareData, h);
+        vcall<void*>(t.mdl, mdl::GetVertexData, h);
+        vcall<void>(t.mdl, mdl::FinishPendingLoads);
+        report(h);
+    }
+    for (auto it = handles.rbegin(); it != handles.rend(); ++it) {   // collision of the last model first: its includes are met first
+        vcall<void*>(t.mdl, mdl::GetVCollide, *it);
+        vcall<void>(t.mdl, mdl::FinishPendingLoads);
+    }
+    for (MdlHandle h : handles) report(h);
+    for (size_t i = 0; i < handles.size(); i += 2) vcall<void>(t.mdl, mdl::FlushHandle, handles[i], static_cast<int>(g64dc::kFlushVCollide));
+    for (MdlHandle h : handles) vcall<void*>(t.mdl, mdl::GetVCollide, h);
+    for (MdlHandle h : handles) report(h);
+    vcall<void>(t.mdl, mdl::FlushAll, static_cast<int>(g64dc::kFlushAll));
+    for (MdlHandle h : handles) report(h);
+    for (MdlHandle h : handles) vcall<int>(t.mdl, mdl::Release, h);
     shutDown(t);
 }
 

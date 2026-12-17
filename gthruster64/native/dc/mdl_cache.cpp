@@ -2,8 +2,13 @@
 // The load state machines are in loaders.cpp.
 #include "mdl_cache.h"
 
+#include "load_job.h"
+#include "material_names.h"
 #include "studio_convert.h"
 #include "../fs/report.h"
+
+#define NOMINMAX
+#include <windows.h>
 
 #include <algorithm>
 #include <cstring>
@@ -15,12 +20,6 @@ constexpr const char* kErrorModelName = "models/error.mdl";
 constexpr size_t kMaxHandles = 0xFFFF;
 constexpr int kRetireFrames = 2;   // a block is freed once the frame counter advanced this often since it was unloaded
 
-// IStudioRender and IPhysicsCollision slots the cache calls (docs/gmod-datacache.md 3.4).
-constexpr int kStudioRenderUnloadModel = 11;
-constexpr int kPhysicsCollideSize = 17;
-constexpr int kPhysicsVCollideUnload = 37;
-constexpr int kHardwareConfigDxSupportLevel = 32;
-
 std::string fixedName(const char* name) {
     std::string fixed(name ? name : "");
     for (char& c : fixed)
@@ -31,6 +30,23 @@ std::string fixedName(const char* name) {
 std::string lowerCase(std::string text) {
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
+}
+
+// Where the warm lists go unless the host says otherwise: gthruster64\modeluse in the game folder, which is two levels
+// above this DLL (bin\win64).
+std::string defaultWarmListDirectory() {
+    HMODULE self = nullptr;
+    char path[MAX_PATH] = {};
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&modelCache), &self) ||
+        !GetModuleFileNameA(self, path, MAX_PATH))
+        return {};
+    std::string directory(path);
+    for (int level = 0; level < 3; ++level) {   // the file name, win64, bin
+        const size_t slash = directory.find_last_of('\\');
+        if (slash == std::string::npos) return {};
+        directory.resize(slash);
+    }
+    return directory + "\\gthruster64\\modeluse";
 }
 
 }   // namespace
@@ -49,6 +65,8 @@ bool MdlCache::connect(FactoryFn factory) {
     studioRender_ = factory("VStudioRender025", nullptr);
     physics_ = factory("VPhysicsCollision007", nullptr);
     hardwareConfig_ = factory("MaterialSystemHardwareConfig012", nullptr);
+    studioExt_ = static_cast<ext::IG64StudioRender*>(factory(ext::kStudioRenderName, nullptr));
+    materialExt_ = static_cast<ext::IG64MaterialSystem*>(factory(ext::kMaterialSystemName, nullptr));
     cvars().registerAll(factory("VEngineCvar004", nullptr));
     return studioRender_ && physics_ && hardwareConfig_ && factory("VMaterialSystem080", nullptr);
 }
@@ -57,12 +75,15 @@ void MdlCache::disconnect() {
     cvars().unregisterAll();
     fs_.attach(nullptr);
     studioRender_ = physics_ = hardwareConfig_ = nullptr;
+    studioExt_ = nullptr;
+    materialExt_ = nullptr;
 }
 
 int MdlCache::init() {
     gameThread_ = std::this_thread::get_id();
     if (!entries_) entries_ = std::make_unique<std::atomic<Entry*>[]>(kMaxHandles);
     loadCoreModule();
+    if (warm_.directory().empty()) warm_.setDirectory(defaultWarmListDirectory());
     return 1;   // INIT_OK
 }
 
@@ -85,6 +106,12 @@ MdlHandle MdlCache::findMdl(const char* name) {
     const std::string key = lowerCase(fixed);
     const auto found = byName_.find(key);
     if (found != byName_.end()) {
+        Entry* known = entry(found->second);
+        if (known && known->prefetched && !requestOverridesPriority_) {
+            known->prefetched = false;   // the engine asked for what the warm list had started
+            ++stats_.prefetchUsed;
+        }
+        if (mapLoading_ && !requestOverridesPriority_) warm_.note(fixed);
         addRef(found->second);
         return found->second;
     }
@@ -93,6 +120,8 @@ MdlHandle MdlCache::findMdl(const char* name) {
     Entry& e = owned_.emplace_back();
     e.name = fixed;
     e.refs = 1;
+    e.prefetched = requestOverridesPriority_;
+    if (mapLoading_ && !requestOverridesPriority_) warm_.note(fixed);
     byName_.emplace(key, handle);
     entries_[handle].store(&e, std::memory_order_release);
     return handle;
@@ -149,23 +178,27 @@ void* MdlCache::getStudioHdr(MdlHandle handle) {
 }
 
 void MdlCache::loadHeader(MdlHandle handle, Entry& e) {
+    const double started = nowMilliseconds();
     TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
     FsControl control = nullptr;
     void* data = nullptr;
     int size = 0;
     bool read = fs_.read(e.name.c_str(), 0, 0, true, 0, nullptr, nullptr, &control) >= g64fs::AsyncStatus::Ok && control &&
                 fs_.result(control, &data, &size) == g64fs::AsyncStatus::Ok && data && size > 0;
-    ++stats_.headerReads;
     std::vector<uint8_t> image;
     HeaderError error = HeaderError::Truncated;
     if (read) {
-        stats_.headerBytes += static_cast<uint64_t>(size);
         error = buildStudioHeaderImage(static_cast<const uint8_t*>(data), static_cast<size_t>(size), handle, image);
         if (error == HeaderError::NotAStudioFile) g64fs::report("Model %s not a .MDL format file!\n", e.name.c_str());
     }
     if (data) fs_.freeBuffer(data);
     if (control) fs_.release(control);
-    if (error == HeaderError::None && publishHeader(handle, e, std::move(image))) return;
+    // A header the warm list reads ahead of the engine is not a stall of the game thread's own request (D1).
+    if (error == HeaderError::None && publishHeader(handle, e, std::move(image))) {
+        if (!requestOverridesPriority_) recordSyncPoint(stats_.d1, nowMilliseconds() - started);
+        return;
+    }
+    if (!requestOverridesPriority_) recordSyncPoint(stats_.d1, nowMilliseconds() - started);
 
     if (e.errorModel || e.name == kErrorModelName) {
         header.state.store(LoadState::Failed);   // the error model itself is missing: nothing to fall back to
@@ -205,14 +238,27 @@ bool MdlCache::publishHeader(MdlHandle handle, Entry& e, std::vector<uint8_t>&& 
     const ByteView view(block->bytes.data(), block->bytes.size());
     e.animBlockCount = std::max(view.i32(hdr::NumAnimBlocks), 0);
     e.animBlocks = std::make_unique<TypeData[]>(static_cast<size_t>(e.animBlockCount));
-    account(DataType::StudioHdr, static_cast<int64_t>(block->bytes.size()));
+    block->accountedBytes = block->bytes.size();
+    account(DataType::StudioHdr, static_cast<int64_t>(block->accountedBytes));
     const void* pointer = block->bytes.data();
     header.block = std::move(block);
     header.published.store(pointer, std::memory_order_release);
     header.state.store(LoadState::Ready, std::memory_order_release);
+    prefetchMaterials(e);
     notify(DataType::StudioHdr, handle, true);
     if (view.i32(hdr::NumIncludeModels) > 0) buildVirtualModel(handle, e);
     return true;
+}
+
+// The material system reads and parses every material the model can use while the renderer is still waiting for the
+// vertex and mesh files (docs 4.4).
+void MdlCache::prefetchMaterials(const Entry& e) {
+    if (!materialExt_) return;
+    const Block& header = *e.types[static_cast<int>(DataType::StudioHdr)].block;
+    for (const std::string& name : materialNames(header.bytes.data(), header.bytes.size())) {
+        materialExt_->PrefetchMaterial(name.c_str(), requestOverridesPriority_ ? G64_STREAM : G64_LOAD);
+        ++stats_.materialsPrefetched;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -224,7 +270,6 @@ void MdlCache::buildVirtualModel(MdlHandle handle, Entry& e) {
     const IncludeResolver resolve = [this](const char* includeName) {
         IncludedModel included;
         included.handle = findMdl(includeName);
-        if (Entry* includedEntry = entry(included.handle)) includedEntry->included = true;
         void* includeHeader = getStudioHdr(included.handle);
         Entry* includeEntry = entry(included.handle);
         if (includeHeader && includeEntry) {
@@ -233,9 +278,11 @@ void MdlCache::buildVirtualModel(MdlHandle handle, Entry& e) {
         }
         return included;
     };
+    const double started = nowMilliseconds();
     Block* headerBlock = header.block.get();
     auto block = std::make_unique<Block>();
     block->virtualModel = VirtualModel::build(handle, headerBlock->bytes.data(), headerBlock->bytes.size(), resolve);
+    recordSyncPoint(stats_.d3, nowMilliseconds() - started);
     const void* image = block->virtualModel->image();
     virtualModel.block = std::move(block);
     virtualModel.published.store(image, std::memory_order_release);
@@ -285,23 +332,47 @@ void MdlCache::account(DataType type, int64_t delta) {
     sectionBytes_[section].fetch_add(delta, std::memory_order_relaxed);
 }
 
+void MdlCache::getStats(ext::DcStats* out) {
+    if (!out) return;
+    *out = stats_;
+    out->d5.count = workerMisses_.load(std::memory_order_relaxed);
+    for (MdlHandle handle = 0; handle < nextHandle_; ++handle) {
+        const Entry* e = entry(handle);
+        if (!e) continue;
+        for (int type = 0; type < kDataTypeCount; ++type) {
+            const LoadState state = e->types[type].state.load(std::memory_order_acquire);
+            if (state == LoadState::Ready) ++out->loaded[type];
+            else if (state == LoadState::Reading) ++out->pending[type];
+        }
+    }
+    out->bytesModelData = bytesInUse(DataType::StudioHdr);
+    out->bytesModelMesh = bytesInUse(DataType::StudioHwData);
+    out->bytesAnimBlock = bytesInUse(DataType::AnimBlock);
+}
+
 size_t MdlCache::bytesInUse(DataType section) const {
     const int index = section == DataType::AnimBlock ? 2 : section == DataType::StudioHwData ? 1 : 0;
     return static_cast<size_t>(std::max<int64_t>(sectionBytes_[index].load(std::memory_order_relaxed), 0));
 }
 
 void MdlCache::retire(std::unique_ptr<Block> block) {
-    if (block) retired_.push_back({std::move(block), frame_});
+    if (block) retired_.push_back({std::move(block), frame_.load(std::memory_order_relaxed)});
 }
 
 void MdlCache::drainRetired(bool all) {
     if (!all && lockDepth_.load() != 0) return;
-    const auto expired = [&](const Retired& r) { return all || frame_ - r.frame >= kRetireFrames; };
+    const auto expired = [&](const Retired& r) { return all || frame_.load(std::memory_order_relaxed) - r.frame >= kRetireFrames; };
     retired_.erase(std::remove_if(retired_.begin(), retired_.end(), expired), retired_.end());
 }
 
 void MdlCache::unloadType(MdlHandle handle, Entry& e, DataType type, bool notifyUnload) {
     TypeData& data = e.types[static_cast<int>(type)];
+    if (type == DataType::VCollide) {
+        unloadCollision(handle, e, notifyUnload);
+        return;
+    }
+    // A hardware build in flight reads this model's vertex data: it ends with it.
+    if (type == DataType::Vertexes) cancelJob(e.types[static_cast<int>(DataType::StudioHwData)]);
     cancelJob(data);
     if (data.state.load() != LoadState::Ready) {
         data.state.store(LoadState::Absent);
@@ -313,10 +384,6 @@ void MdlCache::unloadType(MdlHandle handle, Entry& e, DataType type, bool notify
         callHost<void>(studioRender_, kStudioRenderUnloadModel, &block->hardware);
         if (notifyUnload) notify(type, handle, false);
         break;
-    case DataType::VCollide:
-        callHost<void>(physics_, kPhysicsVCollideUnload, &block->collide);
-        if (notifyUnload) notify(type, handle, false);
-        break;
     case DataType::VirtualModel:
         for (MdlHandle include : block->virtualModel->includes()) release(include);
         break;
@@ -325,29 +392,32 @@ void MdlCache::unloadType(MdlHandle handle, Entry& e, DataType type, bool notify
     }
     data.state.store(LoadState::Absent, std::memory_order_release);
     data.published.store(nullptr, std::memory_order_release);
-    account(type, -static_cast<int64_t>(block->bytes.size()));
+    account(type, -static_cast<int64_t>(block->accountedBytes));
     retire(std::move(data.block));
+}
+
+void MdlCache::unloadAnimBlock(Entry& e, int index) {
+    TypeData& block = e.animBlocks[static_cast<size_t>(index)];
+    cancelJob(block);
+    if (block.state.load() == LoadState::Ready) {
+        account(DataType::AnimBlock, -static_cast<int64_t>(block.block->accountedBytes));
+        block.published.store(nullptr, std::memory_order_release);
+        retire(std::move(block.block));
+    }
+    block.state.store(LoadState::Absent);
 }
 
 void MdlCache::flushHandle(MdlHandle handle, int flags) {
     Entry* e = entry(handle);
     if (!e) return;
     const uint32_t mask = static_cast<uint32_t>(flags);
+    const double started = nowMilliseconds();
+    const bool loadsInFlight = std::any_of(active_.begin(), active_.end(), [&](const LoadJob* job) { return job->handle == handle; });
     if (mask & kFlushStudioHwData) unloadType(handle, *e, DataType::StudioHwData, true);
     if (mask & kFlushVCollide) unloadType(handle, *e, DataType::VCollide, true);
     if (mask & kFlushVertexes) unloadType(handle, *e, DataType::Vertexes, false);
-    if (mask & kFlushAnimBlock) {
-        for (int i = 0; i < e->animBlockCount; ++i) {
-            TypeData& block = e->animBlocks[static_cast<size_t>(i)];
-            cancelJob(block);
-            if (block.state.load() == LoadState::Ready) {
-                account(DataType::AnimBlock, -static_cast<int64_t>(block.block->bytes.size()));
-                block.published.store(nullptr, std::memory_order_release);
-                retire(std::move(block.block));
-            }
-            block.state.store(LoadState::Absent);
-        }
-    }
+    if (mask & kFlushAnimBlock)
+        for (int i = 0; i < e->animBlockCount; ++i) unloadAnimBlock(*e, i);
     if (mask & kFlushVirtualModel) unloadType(handle, *e, DataType::VirtualModel, false);
     if (mask & kFlushAutoplay) e->localAutoplay.clear();
     if (mask & kFlushStudioHdr) {
@@ -356,6 +426,7 @@ void MdlCache::flushHandle(MdlHandle handle, int flags) {
         e->animBlocks.reset();
         e->animBlockCount = 0;
     }
+    if (loadsInFlight) recordSyncPoint(stats_.d6, nowMilliseconds() - started);
 }
 
 void MdlCache::flushAll(int flags) {
@@ -372,11 +443,12 @@ void MdlCache::resetErrorModelStatus(MdlHandle handle) {
 void MdlCache::destroyEntries() {
     for (MdlHandle handle = 0; handle < nextHandle_; ++handle)
         if (Entry* e = entry(handle)) {
+            e->scaled.reset();
             for (int type = 0; type < kDataTypeCount; ++type) {
                 TypeData& data = e->types[type];
                 if (data.state.load() != LoadState::Ready) continue;
                 if (type == static_cast<int>(DataType::StudioHwData)) callHost<void>(studioRender_, kStudioRenderUnloadModel, &data.block->hardware);
-                if (type == static_cast<int>(DataType::VCollide)) callHost<void>(physics_, kPhysicsVCollideUnload, &data.block->collide);
+                if (type == static_cast<int>(DataType::VCollide) && !data.block->borrowed) callHost<void>(physics_, kPhysicsVCollideUnload, &data.block->collide);
             }
             entries_[handle].store(nullptr);
         }
@@ -413,10 +485,27 @@ int* MdlCache::getFrameUnlockCounterPtr(int type) {
 }
 
 void MdlCache::markFrame() {
-    ++frame_;
+    frame_.fetch_add(1, std::memory_order_relaxed);
     for (int& counter : frameCounter_) ++counter;
     pump(false);
+    stepPrefetch();
+    enforceBudget();
     drainRetired(false);
+}
+
+// The warm list of the map being loaded starts reading before the engine asks for its models; the engine's own
+// requests during the load are recorded for the next one.
+void MdlCache::beginMapLoad() {
+    mapLoading_ = true;
+    warm_.beginRecording();
+    if (!warm_.hasMap()) return;
+    for (std::string& name : warm_.read()) prefetchQueue_.push_back(std::move(name));
+    stats_.prefetchRequested += prefetchQueue_.size();
+}
+
+void MdlCache::endMapLoad() {
+    mapLoading_ = false;
+    warm_.endRecording();
 }
 
 void MdlCache::markAsLoaded(MdlHandle) {}
@@ -426,21 +515,34 @@ bool MdlCache::preloadModel(MdlHandle) { return false; }
 bool MdlCache::isDataLoaded(MdlHandle handle, int type) {
     Entry* e = entry(handle);
     if (!e || type < 0 || type >= kDataTypeCount || type == static_cast<int>(DataType::AnimBlock)) return false;
-    if (type == static_cast<int>(DataType::VCollide) && e->included) return true;
-    return e->types[type].state.load(std::memory_order_acquire) == LoadState::Ready;
+    const LoadState state = e->types[type].state.load(std::memory_order_acquire);
+    if (type == static_cast<int>(DataType::VCollide)) {
+        // The stock entry flags a collision set as loaded once its load was attempted, whether or not a file was there
+        // (the error model is never attempted). A set borrowed from an included model is not flagged (docs 10.4).
+        if (state == LoadState::Failed) return !e->isErrorEntry();
+        return state == LoadState::Ready && !e->types[type].block->borrowed;
+    }
+    return state == LoadState::Ready;
 }
 
 // ---------------------------------------------------------------------------------------------
 // The slots that read other modules
 
+// Measures what is loaded and loads nothing: false, with size 0, unless the collision set was loaded (the stock
+// entry's flag), and the copies made for other scales are measured too (read from the stock DLL).
 bool MdlCache::getVCollideSize(MdlHandle handle, int* size) {
     if (size) *size = 0;
-    const auto* collide = static_cast<const VCollideImage*>(getVCollideEx(handle, true, 1.0f));
     Entry* e = entry(handle);
-    if (!collide) return e && !e->errorModel && e->name != kErrorModelName;   // a model without a collision set measures 0
+    if (!e || !isDataLoaded(handle, static_cast<int>(DataType::VCollide))) return false;
+    const TypeData& data = e->types[static_cast<int>(DataType::VCollide)];
+    const auto measure = [&](const VCollideImage& set) {
+        int total = 0;
+        for (unsigned i = 0; i < set.solidCount(); ++i) total += callHost<int>(physics_, kPhysicsCollideSize, set.solids[i]);
+        return total + set.descSize;   // the key values text
+    };
     int total = 0;
-    for (unsigned i = 0; i < collide->solidCount(); ++i) total += callHost<int>(physics_, kPhysicsCollideSize, collide->solids[i]);
-    total += collide->descSize;   // the key values text
+    if (data.state.load() == LoadState::Ready) total += measure(data.block->collide);
+    if (e->scaled) total += e->scaled->measure([&](const VCollideImage& set) { return measure(set); });
     if (size) *size = total;
     return true;
 }

@@ -5,17 +5,25 @@
 //     the moment it asks); every other type has a state machine
 //         Absent -> Reading -> Ready        (or Failed)
 //     driven by the file system's completion callback, a decode job on g64core and a finish step on the game
-//     thread (the three stages live in the job; the entry shows Reading until the block is published). Getters on any thread read an atomic state and, when Ready, an immutable published block.
+//     thread (the stages live in the job; the entry shows Reading until the block is published). Getters on any
+//     thread read an atomic state and, when Ready, an immutable published block.
 //   - Everything that touches another module (the studio renderer, physics, notifications) runs on the game
 //     thread, in `pump`, which every getter and MarkFrame call.
 //   - Without g64core or with SetAsyncLoad(type, false) a load completes inside the call that asked for it.
+//   - With the studio renderer's G64StudioRender001 the hardware mesh is built in two steps (PrepareModel on the
+//     workers, FinishModel on the game thread within a budget) and the getter answers null until it is done.
+//   - Over its budget (datacachesize) the cache evicts vertex data, hardware data and animation blocks, least
+//     recently used first (budget.cpp); a getter that finds one gone requests it again.
 // Threads: the interface slots other than the getters are for the game thread only.
 #pragma once
 #include "cvars.h"
 #include "fs_client.h"
+#include "gmod/g64_ext.h"
 #include "gmod/imdlcache_gmod.h"
 #include "gmod/studio_gmod.h"
+#include "scaled_collide.h"
 #include "virtual_model.h"
+#include "warm_list.h"
 #include "../core/g64core.h"
 
 #include <atomic>
@@ -29,6 +37,14 @@
 
 namespace g64dc {
 
+// IStudioRender, IPhysicsCollision and hardware config slots the cache calls (docs/gmod-datacache.md 3.4).
+constexpr int kStudioRenderLoadModel = 10;
+constexpr int kStudioRenderUnloadModel = 11;
+constexpr int kPhysicsCollideSize = 17;
+constexpr int kPhysicsVCollideLoad = 36;
+constexpr int kPhysicsVCollideUnload = 37;
+constexpr int kHardwareConfigDxSupportLevel = 32;
+
 // Reading covers the read, the decode job and the wait for the finish step; the job knows which.
 enum class LoadState : uint8_t { Absent, Reading, Ready, Failed };
 
@@ -38,6 +54,9 @@ struct Block {
     StudioHwDataImage hardware = {};           // the hardware data the renderer filled
     VCollideImage collide = {};                // the physics module's collision set
     std::unique_ptr<VirtualModel> virtualModel;
+    size_t accountedBytes = 0;                 // what the section accounting was charged for this block
+    bool borrowed = false;                     // a collision set that points into another model's (docs 10.4)
+    MdlHandle owner = kInvalidMdlHandle;       // for a borrowed set: the model that owns the solids
 };
 
 struct LoadJob;
@@ -45,6 +64,7 @@ struct LoadJob;
 struct TypeData {
     std::atomic<LoadState> state{LoadState::Absent};
     std::atomic<const void*> published{nullptr};   // what the getter returns; valid when state is Ready
+    std::atomic<int> lastUse{0};                   // frame of the last getter hit, for the eviction order
     std::unique_ptr<Block> block;                  // owner of the published payload (game thread only)
     LoadJob* job = nullptr;                        // the load in flight (game thread only)
 };
@@ -54,19 +74,15 @@ struct Entry {
     uint16_t refs = 0;
     void* userData = nullptr;
     bool errorModel = false;
-    bool included = false;                         // loaded as an include of another model: its collision set counts as loaded
+    bool prefetched = false;                       // created by the warm list, not yet asked for by the engine
     TypeData types[kDataTypeCount];
     std::unique_ptr<TypeData[]> animBlocks;        // sized when the header is published
     int animBlockCount = 0;
     std::vector<uint16_t> localAutoplay;           // autoplay list of a model with no virtual model
-};
-
-// Counters of the 10 s log (docs 2.5): what the game thread waited for.
-struct CacheStats {
-    uint64_t headerReads = 0, headerBytes = 0;
-    uint64_t waits = 0;                // times a getter or FinishPendingLoads had to wait for a job
-    uint64_t jobsSubmitted = 0, jobsFailed = 0, jobsCancelled = 0;
-    uint64_t finished = 0;
+    std::vector<MdlHandle> borrowers;              // models whose collision set points into this one's
+    std::unique_ptr<ScaledCollideSet> scaled;
+    // The stock entry's error flag: set for a model standing in for a missing one and for the error model itself.
+    bool isErrorEntry() const { return errorModel || name == "models/error.mdl"; }      // collision sets made for scales other than 1
 };
 
 class MdlCache {
@@ -110,8 +126,8 @@ public:
     void finishPendingLoads();
     bool getAsyncLoad(int type);
     bool setAsyncLoad(int type, bool async);
-    void beginMapLoad() { mapLoading_ = true; }
-    void endMapLoad() { mapLoading_ = false; }
+    void beginMapLoad();
+    void endMapLoad();
     void markAsLoaded(MdlHandle handle);
     void initPreloadData(bool) {}
     void shutdownPreloadData() {}
@@ -126,8 +142,18 @@ public:
     bool verifyHeaders(const void* studioHdr);
     void* cacheVertexData(const void* studioHdr);
 
-    const CacheStats& stats() const { return stats_; }
+    // G64DataCache001 (ext_interface.cpp)
+    void prefetchModel(const char* name, G64Priority priority);
+    void getStats(ext::DcStats* stats);
+    void setIdleCallback(void (*callback)(void*), void* context) { idleCallback_ = callback; idleContext_ = context; }
+    bool waitIdle(int timeoutMs);
+    void setMapName(const char* name) { warm_.setMapName(name ? name : ""); }
+    void setWarmListDirectory(const char* directory) { warm_.setDirectory(directory ? directory : ""); }
+
     size_t bytesInUse(DataType section) const;   // accounted bytes of ModelData, ModelMesh, AnimBlock
+    // Frees the least recently used evictable data until the accounted bytes are within the budget; returns the
+    // number of blocks freed. The pump calls it once per frame; tests call it directly.
+    int enforceBudget();
 
 private:
     friend struct LoadJobAccess;
@@ -141,10 +167,11 @@ private:
     void buildVirtualModel(MdlHandle handle, Entry& e);
     void notify(DataType type, MdlHandle handle, bool loaded);
     void unloadType(MdlHandle handle, Entry& e, DataType type, bool notifyUnload);
+    void unloadAnimBlock(Entry& e, int index);
     void retire(std::unique_ptr<Block> block);
     void drainRetired(bool all);
     void destroyEntries();
-    Block* publishedBlock(const TypeData& data) const { return data.block.get(); }
+    void prefetchMaterials(const Entry& e);
 
     // loading (loaders.cpp)
     bool loadCoreModule();
@@ -155,7 +182,7 @@ private:
     void startDecode(LoadJob* job);
     void waitFor(LoadJob* job);
     void pump(bool block);
-    bool finishJob(LoadJob* job);
+    bool finishJob(LoadJob* job, double deadlineMs);
     bool canFinish(const Entry& e, DataType type) const;
     void settle(MdlHandle handle, Entry& e, LoadJob* job);
     void account(DataType type, int64_t delta);
@@ -164,6 +191,19 @@ private:
     void freeJob(LoadJob* job);
     void finishAllPending();
     void requestEverything(MdlHandle handle);
+    void stepPrefetch();
+
+    // hardware builds through the studio renderer's extension (loaders.cpp)
+    enum class BuildStep { Pending, Done };
+    BuildStep driveBuild(LoadJob* job, Entry& e, double deadlineMs);
+    bool acceptHardware(bool built, Block& block);
+
+    // collision sets (collision.cpp)
+    void requestCollision(MdlHandle handle, Entry& e);
+    bool finishCollisionChain(LoadJob* job, Entry& e);
+    void publishBorrowedCollision(MdlHandle handle, Entry& e, MdlHandle lender);
+    const VCollideImage* scaledCollision(Entry& e, const VCollideImage& loaded, float scale);
+    void unloadCollision(MdlHandle handle, Entry& e, bool notifyUnload);
 
     static void readCallback(const g64fs::FileAsyncRequest& request, int bytesRead, g64fs::AsyncStatus status);
     static void decodeEntry(void* context);
@@ -177,6 +217,8 @@ private:
     // interfaces of other modules
     FsClient fs_;
     void* studioRender_ = nullptr;
+    ext::IG64StudioRender* studioExt_ = nullptr;      // G64StudioRender001, when the renderer is ours
+    ext::IG64MaterialSystem* materialExt_ = nullptr;  // G64MaterialSystem001, when the material system is ours
     void* physics_ = nullptr;
     void* hardwareConfig_ = nullptr;
     void* notify_ = nullptr;
@@ -193,8 +235,14 @@ private:
     std::mutex completedMutex_;
     std::deque<LoadJob*> completed_;                      // decoded, waiting for the game thread
     std::vector<LoadJob*> active_;                        // every job not yet freed (game thread)
-    std::vector<LoadJob*> deferred_;                      // decoded jobs whose finish step waits for another type
+    std::vector<LoadJob*> deferred_;                      // decoded jobs whose finish step waits for another type or the budget
     std::atomic<int> asyncSwitch_[kDataTypeCount];        // SetAsyncLoad overrides, -1: follow the console variable
+    G64Priority requestPriority_ = G64_LOAD;              // the job class of the requests being made (G64_STREAM while prefetching)
+    bool requestOverridesPriority_ = false;
+
+    // warm list and prefetch
+    WarmList warm_;
+    std::deque<std::string> prefetchQueue_;
 
     // lifetime
     struct Retired {
@@ -204,13 +252,27 @@ private:
     std::vector<Retired> retired_;
     std::atomic<int> lockDepth_{0};
     int frameCounter_[kDataTypeCount + 1] = {};
-    int frame_ = 0;
+    std::atomic<int> frame_{0};
     std::atomic<int64_t> sectionBytes_[3] = {};           // ModelData, ModelMesh, AnimBlock
     std::thread::id gameThread_;
     bool mapLoading_ = false;
     bool shuttingDown_ = false;
-    CacheStats stats_;
+    void (*idleCallback_)(void*) = nullptr;
+    void* idleContext_ = nullptr;
+
+    // counters (docs 2.5); the sync points are written on the game thread, D5 from any thread
+    ext::DcStats stats_;
+    std::atomic<uint64_t> workerMisses_{0};
 };
+
+// Milliseconds on the performance counter, for the sync point statistics and the finish budget.
+double nowMilliseconds();
+
+inline void recordSyncPoint(ext::SyncPointStats& point, double milliseconds) {
+    ++point.count;
+    point.totalMs += milliseconds;
+    if (milliseconds > point.maxMs) point.maxMs = milliseconds;
+}
 
 MdlCache& modelCache();
 
