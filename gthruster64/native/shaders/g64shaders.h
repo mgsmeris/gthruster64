@@ -106,6 +106,8 @@ enum VertexAttribute : uint32_t
     VertexTangentS = 1u << 7,      // float3 TANGENT
     VertexTangentT = 1u << 8,      // float3 BINORMAL
     VertexTexCoord2 = 1u << 9,     // float2 TEXCOORD2: the step between the three lightmaps of a bumped surface
+    VertexParticleCard = 1u << 10, // a particle card corner: float4 TEXCOORD0, TEXCOORD1, TEXCOORD2, float2 TEXCOORD3, float4 TEXCOORD4
+    VertexParticleSecondSequence = 1u << 11,   // float4 TEXCOORD5, TEXCOORD6, TEXCOORD7
 };
 
 enum class BlendMode : uint8_t
@@ -115,11 +117,13 @@ enum class BlendMode : uint8_t
     AlphaAdd,         // src alpha, one
     Add,              // one, one
     InvAlphaAdd,      // 1 - src alpha, one (second pass of kRenderTransAlphaAdd)
+    PremultipliedAlpha,   // one, 1 - src alpha
 };
 
 enum class FogMode : uint8_t { FogColor, Black };
 
-enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal, Grey };
+// FrameBufferDepth: the frame buffer copy whose alpha channel holds the scene depth (the stock TEXTURE_FRAME_BUFFER_FULL_DEPTH).
+enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal, Grey, FrameBufferDepth };
 
 struct TextureBinding
 {
@@ -142,7 +146,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant

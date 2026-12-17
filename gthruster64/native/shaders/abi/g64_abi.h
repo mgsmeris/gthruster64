@@ -44,8 +44,10 @@ struct FrameConstants
     float4 fogParams;            // x end / range, y water plane height, z maximum density, w 1 / range
     float4 fogColor;             // rgb linear fog colour, w 1 / destination alpha depth range
     float4 lightScale;           // x linear, y lightmap, z environment map, w gamma light scale
+    float4 viewAxes[3];          // xyz: the world-space direction of the view's x (right), y (up) and z axes; screen-aligned particles expand along them
+    float4 viewport;             // xy: viewport size / back buffer size, zw: viewport origin / back buffer size (the stock ViewportTransformScaled)
 };
-G64_STATIC_ASSERT_SIZE(FrameConstants, 128);
+G64_STATIC_ASSERT_SIZE(FrameConstants, 128 + 64);
 
 struct ObjectConstants
 {
@@ -118,6 +120,22 @@ struct SpriteMaterial
     float4 hdrColorScale;   // x $hdrcolorscale
 };
 G64_STATIC_ASSERT_SIZE(SpriteMaterial, 48);
+
+// ---- SpriteCard (every particle system) ----
+#define G64_SPRITECARD_TEXTURE_BASE 0
+#define G64_SPRITECARD_TEXTURE_RAMP 1
+#define G64_SPRITECARD_TEXTURE_DEPTH 2   // the frame buffer's destination alpha depth, read for soft particles
+
+struct SpriteCardMaterial
+{
+    MaterialCommon common;          // alphaParams x and w: the alpha test
+    float4 weights;                 // x $addbasetexture2, y $overbrightfactor, z $addself, w 1 to blend between animation frames
+    float4 sizeLimits;              // x $minsize, y $maxsize, z $startfadesize, w $endfadesize (fractions of the distance to the eye)
+    float4 distanceFade;            // x where the far fade starts, y 1 / its interval, z $depthblendscale
+    float4 zoom;                    // x 0.5 (1 + 1 / $zoomanimateseq2), y 1 / $zoomanimateseq2
+    float4 luminanceBlend;          // x pick the brighter frame of the first sequence, y of the second
+};
+G64_STATIC_ASSERT_SIZE(SpriteCardMaterial, 16 * 7);
 
 // ---- Sky ----
 #define G64_SKY_TEXTURE_BASE 0

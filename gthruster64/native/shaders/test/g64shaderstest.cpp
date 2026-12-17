@@ -121,6 +121,8 @@ struct Vertex
     uint8_t boneIndices[4];       // g64shaders: index of bone 0, 1, 2
     uint8_t boneIndicesD3D[4];    // the stock D3DCOLOR order: bytes 2, 1, 0 are bones 0, 1, 2
     float tangentUserData[4];     // the stock tangent: S and the sign of the binormal (cross(normal, S) * w is T)
+    // A particle card corner (spritecard_vsxx.fxc's VS_INPUT): the stock TEXCOORD0 to 7
+    float card0[4], card1[4], cardParms[4], cardCorner[2], card2[4], sequence0[4], sequence1[4], sequenceParms[4];
 };
 constexpr UINT VertexStride = sizeof(Vertex);
 
@@ -146,6 +148,24 @@ std::array<Vertex, 6> MakeQuad()
                  { 0.8f, 0.6f, 0 }, { -0.6f, 0.8f, 0 }, { 0.08f, 0.02f },
                  { baked[0], baked[1], baked[2], 0 }, { baked[0] / 255.0f, baked[1] / 255.0f, baked[2] / 255.0f },
                  { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 }, { 0.8f, 0.6f, 0, -1.0f } };
+    }
+    // Card data: the four corners of one particle each, with frame blend, rotation, radius and yaw varying so that the corners differ.
+    const float cornerIds[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    const float frameBlends[4] = { 0.1f, 0.5f, 0.9f, 0.3f };
+    for (int i = 0; i < 4; i++)
+    {
+        const float parms[4] = { frameBlends[i], 0.3f * i - 0.2f, 0.55f + 0.04f * i, 0.15f * i };
+        const float parms1[4] = { 0.35f + 0.1f * i, 0, 0, 0 };
+        std::copy(std::begin(parms), std::end(parms), v[i].cardParms);
+        std::copy(std::begin(cornerIds[i]), std::end(cornerIds[i]), v[i].cardCorner);
+        std::copy(std::begin(parms1), std::end(parms1), v[i].sequenceParms);
+        const float bounds[5][4] = { { 0.95f, 0.9f, 0.05f, 0.1f }, { 0.9f, 0.95f, 0.1f, 0.05f }, { 0.8f, 0.7f, 0.2f, 0.3f },
+                                     { 0.7f, 0.6f, 0.3f, 0.2f }, { 0.85f, 0.9f, 0.15f, 0.1f } };
+        std::copy(std::begin(bounds[0]), std::end(bounds[0]), v[i].card0);
+        std::copy(std::begin(bounds[1]), std::end(bounds[1]), v[i].card1);
+        std::copy(std::begin(bounds[2]), std::end(bounds[2]), v[i].card2);
+        std::copy(std::begin(bounds[3]), std::end(bounds[3]), v[i].sequence0);
+        std::copy(std::begin(bounds[4]), std::end(bounds[4]), v[i].sequence1);
     }
     return { v[0], v[1], v[2], v[0], v[2], v[3] };
 }
@@ -498,6 +518,7 @@ D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
     case g64::BlendMode::AlphaAdd:    rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
     case g64::BlendMode::Add:         rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ONE; break;
     case g64::BlendMode::InvAlphaAdd: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
+    case g64::BlendMode::PremultipliedAlpha: rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; break;
     default:                          rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ZERO; break;
     }
     // Direct3D 9 blends the alpha channel with the colour factors.
@@ -714,6 +735,7 @@ struct ReferencePass
     float alphaRef = 0;
     bool srgbTarget = true;
     bool tangentUserData = false;   // TANGENT is the four-component tangent of the model vertex format
+    bool particleCard = false;      // TEXCOORD0 to 7 are the card corner's four-component coordinates
 };
 
 void SetRegister(D9Constants& k, int reg, float x, float y, float z, float w)
@@ -809,6 +831,20 @@ void InputElementsFor(uint32_t attributes, std::vector<D3D12_INPUT_ELEMENT_DESC>
     if (attributes & g64::VertexTangentS) add("TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentS));
     if (attributes & g64::VertexTangentT) add("BINORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentT));
     if (attributes & g64::VertexStaticLight) add("COLOR", 1, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, staticLight));
+    if (attributes & g64::VertexParticleCard)
+    {
+        add("TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, card0));
+        add("TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, card1));
+        add("TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, cardParms));
+        add("TEXCOORD", 3, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, cardCorner));
+        add("TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, card2));
+    }
+    if (attributes & g64::VertexParticleSecondSequence)
+    {
+        add("TEXCOORD", 5, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, sequence0));
+        add("TEXCOORD", 6, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, sequence1));
+        add("TEXCOORD", 7, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, sequenceParms));
+    }
     if (attributes & g64::VertexBones)
     {
         add("BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, boneWeights));
@@ -857,6 +893,9 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
     FogParamsOf(env, fogParams);
     frame.fogParams = { fogParams[0], fogParams[1], fogParams[2], fogParams[3] };
     frame.fogColor = { FogColorLinear[0], FogColorLinear[1], FogColorLinear[2], DestAlphaDepthScale };
+    for (int i = 0; i < 3; i++)
+        (&frame.viewAxes[i].x)[i] = 1.0f;
+    frame.viewport = { 1, 1, 0, 0 };
     g64::ObjectConstants object{};
     for (int i = 0; i < 4; i++)
         (&object.world.row[i].x)[i] = 1.0f;
@@ -926,6 +965,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
                     case g64::StandardTexture::Black: pool = PoolBlack; break;
                     case g64::StandardTexture::Lightmap: pool = PoolLightmap; break;
                     case g64::StandardTexture::FlatNormal: pool = PoolFlatBump; break;
+                    case g64::StandardTexture::FrameBufferDepth: pool = PoolBase; break;   // its alpha ramp stands in for the scene depth
                     default: pool = PoolWhite; break;
                     }
                 }
@@ -990,6 +1030,12 @@ Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
                 else if (n == "COLOR" && index == 1) add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, specular));
                 else if (n == "BLENDWEIGHT") add(DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, boneWeights));
                 else if (n == "BLENDINDICES") add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, boneIndicesD3D));
+                else if (n == "TEXCOORD" && pass.particleCard)
+                {
+                    static constexpr size_t offsets[8] = { offsetof(Vertex, card0), offsetof(Vertex, card1), offsetof(Vertex, cardParms), offsetof(Vertex, cardCorner),
+                                                           offsetof(Vertex, card2), offsetof(Vertex, sequence0), offsetof(Vertex, sequence1), offsetof(Vertex, sequenceParms) };
+                    add(index == 3 ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT, UINT(offsets[index]));
+                }
                 else if (n == "TEXCOORD" && index == 0) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
                 else if (n == "TEXCOORD" && index == 1) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
                 else if (n == "TEXCOORD" && index == 2) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv2));
@@ -1755,6 +1801,90 @@ std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
     }
 }
 
+struct SpriteCardSpec
+{
+    std::string name;
+    int orientation = 0;
+    bool dual = false, extractGreenAlpha = false, colorRamp = false, depthBlend = false, blendFrames = true, additive = false, addOverBlend = false;
+    bool maxLuminance = false;
+    int blendMode = 0;
+    float zoom = 0, addBase2 = 0, addSelf = 0, overbright = 1, depthScale = 50;
+    float minSize = 0, maxSize = 20, startFade = 10, endFade = 20, maxDistance = 100000, farFadeInterval = 400;
+    g64::BlendMode expectBlend = g64::BlendMode::Alpha;
+    Environment env;
+};
+
+g64::MaterialParams SpriteCardParams(const g64::IShader& shader, const SpriteCardSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", PoolBase, images);
+    if (s.colorRamp)
+        SetTexture(p, "ramptexture", PoolDetail, images);
+    SetParam(p, "orientation", { float(s.orientation) });
+    SetParam(p, "dualsequence", { s.dual ? 1.0f : 0.0f });
+    SetParam(p, "sequence_blend_mode", { float(s.blendMode) });
+    SetParam(p, "extractgreenalpha", { s.extractGreenAlpha ? 1.0f : 0.0f });
+    SetParam(p, "depthblend", { s.depthBlend ? 1.0f : 0.0f });
+    SetParam(p, "depthblendscale", { s.depthScale });
+    SetParam(p, "blendframes", { s.blendFrames ? 1.0f : 0.0f });
+    SetParam(p, "additive", { s.additive ? 1.0f : 0.0f });
+    SetParam(p, "addoverblend", { s.addOverBlend ? 1.0f : 0.0f });
+    SetParam(p, "maxlumframeblend1", { s.maxLuminance ? 1.0f : 0.0f });
+    SetParam(p, "zoomanimateseq2", { s.zoom });
+    SetParam(p, "addbasetexture2", { s.addBase2 });
+    SetParam(p, "addself", { s.addSelf });
+    SetParam(p, "overbrightfactor", { s.overbright });
+    SetParam(p, "minsize", { s.minSize });
+    SetParam(p, "maxsize", { s.maxSize });
+    SetParam(p, "startfadesize", { s.startFade });
+    SetParam(p, "endfadesize", { s.endFade });
+    SetParam(p, "maxdistance", { s.maxDistance });
+    SetParam(p, "farfadeinterval", { s.farFadeInterval });
+    return p;
+}
+
+// spritecard.cpp: spritecard_vsxx.fxc and spritecard_ps2x.fxc with the stock combos and the registers of its DYNAMIC_STATE.
+std::vector<ReferencePass> SpriteCardReference(const SpriteCardSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "spritecard_vsxx.fxc";
+    r.psFile = "spritecard_ps2x.fxc";
+    r.particleCard = true;
+    const bool addSelf = s.addSelf != 0, addBase2 = s.addBase2 != 0;
+    r.vsDefines = { Flag("ZOOM_ANIMATE_SEQ2", s.zoom > 1.0f), Flag("DUALSEQUENCE", s.dual), Flag("EXTRACTGREENALPHA", s.extractGreenAlpha), "USE_INSTANCING=0",
+                    DefineValue("ORIENTATION", s.orientation), "DOWATERFOG=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("DUALSEQUENCE", s.dual), DefineValue("SEQUENCE_BLEND_MODE", s.dual ? s.blendMode : 0), Flag("ADDBASETEXTURE2", addBase2),
+                    Flag("MAXLUMFRAMEBLEND1", s.maxLuminance), Flag("MAXLUMFRAMEBLEND2", s.dual && s.maxLuminance), Flag("EXTRACTGREENALPHA", s.extractGreenAlpha),
+                    Flag("COLORRAMP", s.colorRamp), Flag("ANIMBLEND", s.blendFrames), Flag("ADDSELF", addSelf), Flag("DEPTHBLEND", s.depthBlend), "SRGB_OUTPUT_ADAPTER=0" };
+    SetCommonVertexConstants(r.vs);
+    for (int column = 0; column < 3; column++)
+        SetRegister(r.vs, 48 + column, column == 0, column == 1, column == 2, 0);   // cModelView, identity
+    for (int column = 0; column < 4; column++)
+        SetRegister(r.vs, 51 + column, column == 0, column == 1, column == 2, column == 3);   // cProj, identity
+    const float zoomScale = s.zoom > 1.0f ? 1.0f / s.zoom : 0.0f;
+    SetRegister(r.vs, 55, 0.5f * (1.0f + zoomScale), zoomScale, 0, 0);
+    SetRegister(r.vs, 56, s.minSize, s.maxSize, s.startFade, s.endFade);
+    const float farFadeStart = std::max(1.0f, s.maxDistance - s.farFadeInterval);
+    SetRegister(r.vs, 57, farFadeStart, 1.0f / (s.maxDistance - farFadeStart), 0, 0);
+    SetRegister(r.vs, 14, 1, 1, 0, 0);
+    SetRegister(r.ps, 0, s.addBase2, s.overbright, s.addSelf, 0);
+    SetRegister(r.ps, 2, s.depthScale, 0, 0, 0);
+    SetRegister(r.ps, 29, 0, 0, 0, DestAlphaDepthScale);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    r.textures.push_back({ 0, PoolBase, !s.extractGreenAlpha, false });
+    if (s.colorRamp)
+        r.textures.push_back({ 1, PoolDetail, true, false });
+    if (s.depthBlend)
+        r.textures.push_back({ 2, PoolBase, false, false });
+    r.blend = s.expectBlend;
+    if (!addBase2 && !addSelf)
+    {
+        r.alphaFunc = 5;
+        r.alphaRef = 0.01f;
+    }
+    return { r };
+}
+
 struct SkySpec
 {
     std::string name;
@@ -1893,7 +2023,7 @@ bool CheckAbi()
             ok = false;
         }
     };
-    expect("FrameConstants", sizeof(g64::FrameConstants), 128);
+    expect("FrameConstants", sizeof(g64::FrameConstants), 128 + 64);
     expect("ObjectConstants", sizeof(g64::ObjectConstants), 96);
     expect("SpriteMaterial", sizeof(g64::SpriteMaterial), 48);
     expect("LightmappedMaterial", sizeof(g64::LightmappedMaterial), 16 * 16);
@@ -1985,6 +2115,34 @@ int main(int argc, char** argv)
             const g64::IShader& sprite = *library->Find("Sprite");
             for (const SpriteSpec& s : specs)
                 run(s.name, "Sprite", SpriteParams(sprite, s, scene.images), SpriteReference(s), s.renderMode == 0 ? BlendMode::None : (s.renderMode == 2 || s.renderMode == 8) ? BlendMode::Alpha : BlendMode::AlphaAdd, s.env);
+        }
+
+        {
+            std::vector<SpriteCardSpec> cards;
+            SpriteCardSpec c;
+            c.name = "card_plain";
+            cards.push_back(c);
+            c = {}; c.name = "card_additive_noblend"; c.additive = true; c.blendFrames = false; c.expectBlend = BlendMode::AlphaAdd; cards.push_back(c);
+            c = {}; c.name = "card_addself"; c.addSelf = 0.6f; c.overbright = 1.5f; c.expectBlend = BlendMode::PremultipliedAlpha; cards.push_back(c);
+            c = {}; c.name = "card_addoverblend"; c.addOverBlend = true; c.expectBlend = BlendMode::PremultipliedAlpha; cards.push_back(c);
+            c = {}; c.name = "card_addbase2"; c.addBase2 = 0.5f; c.overbright = 1.3f; c.expectBlend = BlendMode::PremultipliedAlpha; cards.push_back(c);
+            c = {}; c.name = "card_addbase2_ramp"; c.addBase2 = 0.4f; c.colorRamp = true; c.expectBlend = BlendMode::PremultipliedAlpha; cards.push_back(c);
+            c = {}; c.name = "card_ramp_depthblend"; c.colorRamp = true; c.depthBlend = true; c.depthScale = 30; cards.push_back(c);
+            c = {}; c.name = "card_depthblend_additive"; c.depthBlend = true; c.additive = true; c.overbright = 2; c.expectBlend = BlendMode::AlphaAdd; cards.push_back(c);
+            c = {}; c.name = "card_extractgreenalpha"; c.extractGreenAlpha = true; cards.push_back(c);
+            c = {}; c.name = "card_extractgreenalpha_addbase2"; c.extractGreenAlpha = true; c.addBase2 = 0.7f; c.expectBlend = BlendMode::PremultipliedAlpha; cards.push_back(c);
+            c = {}; c.name = "card_maxluminance"; c.maxLuminance = true; cards.push_back(c);
+            c = {}; c.name = "card_dual_average"; c.dual = true; cards.push_back(c);
+            c = {}; c.name = "card_dual_alphamask_zoom"; c.dual = true; c.blendMode = 1; c.zoom = 2.0f; cards.push_back(c);
+            c = {}; c.name = "card_dual_over_luminance"; c.dual = true; c.blendMode = 2; c.maxLuminance = true; c.addSelf = 0.3f; c.expectBlend = BlendMode::PremultipliedAlpha; cards.push_back(c);
+            c = {}; c.name = "card_orientation_z"; c.orientation = 1; cards.push_back(c);
+            c = {}; c.name = "card_orientation_z_near"; c.orientation = 1; c.minSize = 0.6f; cards.push_back(c);
+            c = {}; c.name = "card_orientation_ground"; c.orientation = 2; cards.push_back(c);
+            c = {}; c.name = "card_size_fade"; c.startFade = 0.22f; c.endFade = 0.3f; cards.push_back(c);
+            c = {}; c.name = "card_far_fade_max_size"; c.maxDistance = 3.0f; c.farFadeInterval = 1.0f; c.maxSize = 0.2f; cards.push_back(c);
+            const g64::IShader& card = *library->Find("SpriteCard");
+            for (const SpriteCardSpec& spec : cards)
+                run(spec.name, "SpriteCard", SpriteCardParams(card, spec, scene.images), SpriteCardReference(spec), spec.expectBlend, spec.env);
         }
 
         {
