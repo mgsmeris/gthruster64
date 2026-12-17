@@ -29,6 +29,8 @@ gc_udata_move=1
 gc_pacing=1
 # gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter (docs/lua-stability-plan.md, step 3)
 gc_worker=0
+# engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook (docs/engine-frame.md)
+engine_frame=0
 async_models=0
 # map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
 loading_responsive=1

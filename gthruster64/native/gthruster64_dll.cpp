@@ -647,7 +647,7 @@ static bool g_gcWorkerOn;   // gc_worker: the collector also works while the fra
 static void InstallGcWorkerOnce()   // game thread, between frames; after PatchGcSites
 {
     static bool tried;
-    if (tried || !OptionOn("gc_worker")) return;
+    if (tried || !OptionOn("gc_worker") || OptionOn("engine_frame")) return;   // engine_frame runs the collector as a job itself
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
@@ -666,14 +666,52 @@ static void RemoveGcWorker()   // game thread
     NewVmGcOffSet(nullptr);
     gcworker::Stop();
 }
+static bool g_gcJobOn;       // engine_frame: the collector's turns run as scheduler jobs in the limiter's wait
 static void LogGcWorker(const NvGc& st)
 {
     using namespace gcworker;
-    if (!g_gcWorkerOn) return;
+    if (!g_gcWorkerOn && !g_gcJobOn) return;
     Log("GC worker: %llu sleeps used (%llu ended before it began), %.1f ms of work, %.0f%% of all collector work so far; game thread waited for it %.3f ms in total, worst %.3f ms",
         static_cast<unsigned long long>(g_offers), static_cast<unsigned long long>(g_missed), g_workTicks / g_ticksPerMs,
         st.work ? 100.0 * st.offwork / st.work : 0.0, g_waitTotal / g_ticksPerMs, g_waitWorst / g_ticksPerMs);
     g_offers = g_missed = g_steps = g_workTicks = g_waitWorst = g_waitTotal = 0;
+}
+
+#include "engine/frame.h"
+static bool g_engineFrameOn;   // engine_frame: our own CEngine::Frame (engine/frame.h, docs/engine-frame.md)
+static void InstallEngineFrameOnce()   // game thread, between frames; after PatchGcSites
+{
+    static bool tried;
+    if (tried || !OptionOn("engine_frame")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const G64Core* core = g_core.load(std::memory_order_acquire);
+    const bool collector = OptionOn("gc_worker") && g_newVm && g_gcPacing;
+    engineframe::IdleWork idle{};
+    if (collector) idle = { gcworker::Offer, gcworker::RunTurn, gcworker::TakeBack };
+    const char* why = !core ? "the shared core is not loaded" : engineframe::CheckSites(en);
+    if (collector && !why) gcworker::StartAsJob({ NewVmGcOffGet, NewVmGcOffReady, NewVmGcOffStep }, g_tscMs);
+    if (!why) why = engineframe::Install(en, core, idle);
+    g_engineFrameOn = !why;
+    g_gcJobOn = collector && g_engineFrameOn;
+    if (collector && !g_gcJobOn) gcworker::Stop();
+    if (why) Log("engine frame: not installed (%s)", why);
+    else Log("engine frame: our own CEngine::Frame%s", g_gcJobOn ? ", the collector works in the limiter's wait" : "");
+}
+static void RemoveEngineFrame()   // game thread
+{
+    if (!g_engineFrameOn) return;
+    engineframe::Remove();
+    g_engineFrameOn = false;
+    if (g_gcJobOn) { NewVmGcOffSet(nullptr); gcworker::Stop(); g_gcJobOn = false; }
+}
+static void LogEngineFrame()
+{
+    if (!g_engineFrameOn) return;
+    const engineframe::Stats st = engineframe::ReadStats();
+    Log("engine frame: %llu frames, %llu limiter waits (%llu offered to the collector), game thread held back by the render thread %llu times",
+        static_cast<unsigned long long>(st.frames), static_cast<unsigned long long>(st.limiterWaits),
+        static_cast<unsigned long long>(st.idleOffers), static_cast<unsigned long long>(st.renderStalls));
 }
 
 static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
@@ -699,6 +737,7 @@ static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
             Log("GC pacing: %u collections so far, %u steps put off to a later frame, %.2f work units per byte now%s",
                 st.cycles, st.held, st.rate / 256.0, st.rate ? "" : " (not paced: first collection, or a script set its own pause)");
         LogGcWorker(st);
+        LogEngineFrame();
     }
     if (g)
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d",
@@ -2249,6 +2288,7 @@ static void RunTasks(lua_State* main)
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
         InstallGcWorkerOnce();
+        InstallEngineFrameOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -2261,7 +2301,7 @@ static void RunTasks(lua_State* main)
         VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogIkGuard(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) RemoveGcWorker();
+    if (tasks & TaskUnpatch) { RemoveEngineFrame(); RemoveGcWorker(); }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
@@ -2311,7 +2351,7 @@ extern "C" void PcallPre(lua_State* L)
     auto g = *reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10);
     if (g_newVm)
     {
-        if (g_gcWorkerOn) NewVmGcOffSet(L);   // lua_close takes it back
+        if (g_gcWorkerOn || g_gcJobOn) NewVmGcOffSet(L);   // lua_close takes it back
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
         if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSampleVm(L); busy = false; }
         if (!g_tasks.load()) return;
