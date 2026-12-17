@@ -27,6 +27,7 @@ constexpr int kMinHardwareBones = 9;             // three vertices of three bone
 
 struct BuildOptions {
     int hardwareBones = kStockHardwareBones;     // palette size; a test lowers it to force the restriping on every skinned model
+    bool keepDecalGeometry = false;              // keep the .vtx order vertices and triangles decals are projected onto (LodData::decalVertices)
     PaletteOrder paletteOrder = PaletteOrder::Sequential;   // see model_restrip.h; Sequential draws every triangle in the .vtx's order
 };
 
@@ -53,6 +54,22 @@ struct FlexDelta {
     float wrinkle;
 };
 
+// A vertex of a strip group in the .vtx's order, with model bones, as the decal code projects onto it. 40 bytes.
+struct DecalVertex {
+    Vec3 position, normal;
+    uint8_t bone[3];
+    uint8_t numBones;
+    float weight[3];
+};
+static_assert(sizeof(DecalVertex) == 40, "decal runs are sized by this");
+
+// An eyeball of the .mdl and the mesh drawn with it (stock 0FFC0 and 24ED0 build the eye's projection from the record).
+struct EyeData {
+    int32_t bodyPart = 0, model = 0, index = 0;   // the eyeball's place: model `model` of body part `bodyPart`, eyeball `index`
+    int32_t meshId = -1;                          // mesh with materialType 1 and materialParam == index; -1 when the model draws none
+    MdlEyeball record{};
+};
+
 struct GroupData {
     int32_t bodyPart = 0, model = 0, mesh = 0;   // where the group lives in the .mdl
     int32_t meshId = 0;                          // index of the mesh among all meshes of the model (studiohwdata mesh slot)
@@ -61,6 +78,8 @@ struct GroupData {
     uint32_t firstVertex = 0, vertexCount = 0;   // the group's run in LodData::vertices (all its batches)
     uint32_t firstRange = 0, numRanges = 0;      // in LodData::ranges
     uint32_t firstFlexDelta = 0, numFlexDeltas = 0;   // in LodData::flexDeltas, sorted by flex
+    int32_t eyeball = -1;                        // index into ModelData::eyes for the group of an eye mesh, else -1
+    uint32_t firstDecalVertex = 0, firstDecalIndex = 0;   // in LodData::decalVertices / decalIndices (sourceVertexCount and triangleCount * 3 of them); only with keepDecalGeometry
     uint32_t sourceVertexCount = 0;              // the .vtx group's vertex count: stock's studiomeshgroup_t::m_NumVertices
     uint32_t triangleCount = 0;
 };
@@ -72,6 +91,12 @@ struct LodData {
     std::vector<DrawRange> ranges;
     std::vector<GroupData> groups;
     std::vector<FlexDelta> flexDeltas;
+    std::vector<DecalVertex> decalVertices;
+    std::vector<uint16_t> decalIndices;          // group-local triangle list, the .vtx's order
+    // Hardware morphing of decals (stock 60430): model bone -> 1-based slot, -1 for a bone no flexed vertex uses.
+    // Slot 0 is reserved. Empty when the LOD has no flexed vertex.
+    std::vector<int32_t> decalBoneRemap;
+    int32_t decalBoneCount = 0;
 };
 
 struct ModelData {
@@ -83,6 +108,8 @@ struct ModelData {
     int hardwareBones = kStockHardwareBones;
     std::vector<BonePalette> palettes;
     std::vector<LodData> lods;
+    std::vector<EyeData> eyes;
+    bool decalBonesOverflow = false;             // flexed vertices use more bones than the hardware has slots for (stock warns and goes on)
     // Totals for the report.
     uint64_t sourceTriangles = 0, builtVertices = 0, sourceVertices = 0;
 };

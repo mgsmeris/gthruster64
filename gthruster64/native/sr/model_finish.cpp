@@ -21,7 +21,9 @@ std::string joinPath(const char* directory, const char* name) {
     return path + name;
 }
 
-// Stock walks the model's cd-texture directories and keeps the first real material; when none is, it keeps the last.
+// Stock walks the model's cd-texture directories and keeps the first real material; when none is, it keeps the last
+// (the error material) and, to get the warning printed, looks every directory up again with complaints on (063100).
+// Material errors do not create a material of their own: the model keeps the error material.
 MaterialInfo resolveTexture(const MdlView& mdl, MaterialSource& source, int texture) {
     const char* name = mdl.textureName(texture);
     MaterialInfo info;
@@ -30,6 +32,10 @@ MaterialInfo resolveTexture(const MdlView& mdl, MaterialSource& source, int text
     for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) {
         info = source.findMaterial(joinPath(mdl.cdTexture(dir), name).c_str());
         if (!info.isError && info.material) break;
+    }
+    if (info.isError || !info.material) {
+        const std::string prefix = std::string(mdl.name()) + " : ";
+        for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) source.reportMissing(joinPath(mdl.cdTexture(dir), name).c_str(), prefix.c_str());
     }
     return info;
 }
@@ -149,15 +155,18 @@ bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials
                 group.mesh = source.mesh;
                 group.vertexCount = source.vertexCount;
                 group.sourceVertexCount = source.sourceVertexCount;
+                group.eyeball = source.eyeball;
                 group.triangleCount = source.triangleCount;
                 group.firstFlexDelta = source.firstFlexDelta;
                 group.numFlexDeltas = source.numFlexDeltas;
             }
         }
         built.flexDeltas = lod.flexDeltas;
+        built.decalBoneRemap = lod.decalBoneRemap;
         buildStockTree(built, static_cast<size_t>(data.numMeshes), &model->stockMeshes[static_cast<size_t>(lodIndex)], &model->stockGroups[static_cast<size_t>(lodIndex)]);
     }
     model->palettes = std::move(data.palettes);
+    model->eyes = std::move(data.eyes);
 
     result->resident = true;
     for (const LodGeometry& lod : model->lodGeometry)
@@ -165,6 +174,9 @@ bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials
 
     for (int lodIndex = 0; lodIndex < data.numLods; ++lodIndex) {
         StudioLodData& stock = model->lods[static_cast<size_t>(lodIndex)];
+        LodGeometry& built = model->lodGeometry[static_cast<size_t>(lodIndex)];
+        stock.hwMorphDecalBoneRemap = built.decalBoneRemap.empty() ? nullptr : built.decalBoneRemap.data();
+        stock.decalBoneCount = data.lods[static_cast<size_t>(lodIndex)].decalBoneCount;
         stock.meshData = model->stockMeshes[static_cast<size_t>(lodIndex)].data();
         stock.switchPoint = data.lods[static_cast<size_t>(lodIndex)].switchPoint;
         stock.numMaterials = header.numTextures;

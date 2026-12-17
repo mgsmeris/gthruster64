@@ -287,6 +287,8 @@ static_assert(sizeof(MdlModel) == 0x94, "stock: imul 0x94 (45D4)");
 static_assert(offsetof(MdlModel, numMeshes) == 0x48 && offsetof(MdlModel, meshIndex) == 0x4C &&
               offsetof(MdlModel, numEyeballs) == 0x64 && offsetof(MdlModel, eyeballIndex) == 0x68, "stock 3.8");
 
+constexpr int32_t kMeshMaterialEyes = 1;   // mstudiomesh_t::materialtype of an eyeball mesh; materialparam is then the eyeball index
+
 struct MdlMesh {
     int32_t material;               // 0x00  skin-ref slot
     int32_t modelIndex;             // 0x04  offset back to the model (negative)

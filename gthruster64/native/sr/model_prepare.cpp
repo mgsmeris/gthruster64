@@ -81,7 +81,7 @@ class ModelBuilder {
 public:
     ModelBuilder(const MdlView& mdl, const VvdView& vvd, const VtxView& vtx, const BuildOptions& options, ModelData* out)
         : mdl_(mdl), vvd_(vvd), vtx_(vtx), out_(out), hardwareBones_(std::clamp(options.hardwareBones, kMinHardwareBones, kBoneIdLimit)),
-          paletteOrder_(options.paletteOrder) {}
+          paletteOrder_(options.paletteOrder), keepDecalGeometry_(options.keepDecalGeometry) {}
 
     bool run(std::string* error) {
         error_ = error;
@@ -110,7 +110,7 @@ public:
             out_->lods[static_cast<size_t>(lod)].switchPoint = entry ? entry->switchPoint : 0.0f;
         }
 
-        if (!collectFlexes()) return false;
+        if (!collectFlexes() || !collectEyes()) return false;
         for (int lod = out_->rootLod; lod < numLods; ++lod)
             if (!buildLod(lod)) return false;
         return true;
@@ -153,6 +153,40 @@ private:
         return ok;
     }
 
+    bool collectEyes() {
+        const MdlHeader& header = mdl_.header();
+        for (int b = 0; b < header.numBodyParts; ++b) {
+            const MdlBodyPart* bodyPart = mdl_.bodyPart(b);
+            if (!bodyPart) return fail(format("body part %d does not fit", b));
+            for (int m = 0; m < bodyPart->numModels; ++m) {
+                const MdlModel* model = mdl_.model(*bodyPart, m);
+                if (!model) return fail(format("model %d/%d does not fit", b, m));
+                for (int e = 0; e < model->numEyeballs; ++e) {
+                    const MdlEyeball* eyeball = mdl_.eyeball(*model, e);
+                    if (!eyeball) return fail(format("eyeball %d/%d/%d does not fit", b, m, e));
+                    EyeData eye;
+                    eye.bodyPart = b;
+                    eye.model = m;
+                    eye.index = e;
+                    eye.record = *eyeball;
+                    out_->eyes.push_back(eye);
+                }
+            }
+        }
+        return forEachMesh([&](int b, int m, int, const MdlModel&, const MdlMesh& mesh, int meshId) {
+            if (mesh.materialType != kMeshMaterialEyes) return true;
+            for (EyeData& eye : out_->eyes)
+                if (eye.bodyPart == b && eye.model == m && eye.index == mesh.materialParam) eye.meshId = meshId;
+            return true;
+        });
+    }
+
+    int32_t eyeOfMesh(int meshId) const {
+        for (size_t i = 0; i < out_->eyes.size(); ++i)
+            if (out_->eyes[i].meshId == meshId) return static_cast<int32_t>(i);
+        return -1;
+    }
+
     bool readFlexes(const MdlMesh& mesh, std::vector<FlexEntry>* entries) {
         const ByteView& bytes = mdl_.bytes();
         for (int f = 0; f < mesh.numFlexes; ++f) {
@@ -186,7 +220,8 @@ private:
     bool buildLod(int lod) {
         LodData& data = out_->lods[static_cast<size_t>(lod)];
         firstFlexOfGroup_ = 0;
-        return forEachMesh([&](int b, int m, int k, const MdlModel& model, const MdlMesh& mesh, int meshId) {
+        data.decalBoneRemap.assign(static_cast<size_t>(out_->numBones), -1);
+        const bool built = forEachMesh([&](int b, int m, int k, const MdlModel& model, const MdlMesh& mesh, int meshId) {
             const VtxBodyPart* vtxBodyPart = vtx_.bodyPart(b);
             const VtxModel* vtxModel = vtxBodyPart ? vtx_.model(*vtxBodyPart, m) : nullptr;
             const VtxModelLod* vtxLod = vtxModel ? vtx_.lod(*vtxModel, lod) : nullptr;
@@ -202,6 +237,10 @@ private:
             }
             return true;
         });
+        if (!built) return false;
+        if (data.decalBoneCount == 0) data.decalBoneRemap.clear();
+        out_->decalBonesOverflow = out_->decalBonesOverflow || data.decalBoneCount + 1 > hardwareBones_;
+        return true;
     }
 
     struct GroupContext {
@@ -273,6 +312,8 @@ private:
         data.firstRange = static_cast<uint32_t>(lod.ranges.size());
         data.triangleCount = static_cast<uint32_t>(triangleCount);
         data.sourceVertexCount = static_cast<uint32_t>(group.numVerts);
+        data.eyeball = context.mesh->materialType == kMeshMaterialEyes ? eyeOfMesh(context.meshId) : -1;
+        if (keepDecalGeometry_) keepDecalRun(lod, &data);
 
         emitBatches(plan, context, &lod, &data);
         data.vertexCount = static_cast<uint32_t>(lod.vertices.size()) - data.firstVertex;
@@ -280,6 +321,22 @@ private:
         out_->builtVertices += data.vertexCount;
         lod.groups.push_back(data);
         return true;
+    }
+
+    // The group as the decal code reads it: the .vtx's vertices with their model bones, and its triangle list.
+    void keepDecalRun(LodData& lod, GroupData* group) {
+        group->firstDecalVertex = static_cast<uint32_t>(lod.decalVertices.size());
+        group->firstDecalIndex = static_cast<uint32_t>(lod.decalIndices.size());
+        for (size_t i = 0; i < groupVertices_.size(); ++i) {
+            const SourceVertex& source = groupVertices_[i];
+            DecalVertex vertex{source.position, source.normal, {}, source.numBones, {}};
+            for (int k = 0; k < source.numBones; ++k) {
+                vertex.bone[k] = source.bone[k];
+                vertex.weight[k] = source.weight[k];
+            }
+            lod.decalVertices.push_back(vertex);
+        }
+        lod.decalIndices.insert(lod.decalIndices.end(), triangles_.begin(), triangles_.end());
     }
 
     bool collectTriangles(const VtxStripGroup& group, const VtxIndex* indices) {
@@ -377,11 +434,20 @@ private:
         return vertex;
     }
 
+    // A bone of a flexed vertex gets the next decal slot the first time it is seen (slot 0 stays free).
+    static void registerDecalBones(const VertexBones& bones, LodData* lod) {
+        for (int k = 0; k < bones.count; ++k) {
+            int32_t& slot = lod->decalBoneRemap[bones.bone[k]];
+            if (slot < 0) slot = ++lod->decalBoneCount;
+        }
+    }
+
     void attachFlexes(const GroupContext& context, uint16_t groupVertex, uint32_t runVertex, LodData* lod) {
         if (context.flexes->empty()) return;
         const uint32_t meshVertex = groupMeshVertex_[groupVertex];
         const auto first = std::lower_bound(context.flexes->begin(), context.flexes->end(), meshVertex,
                                             [](const FlexEntry& entry, uint32_t id) { return entry.meshVertex < id; });
+        if (first != context.flexes->end() && first->meshVertex == meshVertex) registerDecalBones(groupBones_[groupVertex], lod);
         for (auto entry = first; entry != context.flexes->end() && entry->meshVertex == meshVertex; ++entry)
             lod->flexDeltas.push_back({runVertex, entry->flexDesc, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
     }
@@ -400,6 +466,7 @@ private:
     ModelData* out_;
     const int hardwareBones_;
     const PaletteOrder paletteOrder_;
+    const bool keepDecalGeometry_;
     std::string* error_ = nullptr;
     VertexSource source_;
     bool rigid_ = false;

@@ -73,7 +73,9 @@ public:
         ++lookups;
         return info;
     }
+    void reportMissing(const char* path, const char* prefix) override { reports.push_back(std::string(prefix) + path); }
     size_t lookups = 0;
+    std::vector<std::string> reports;
 
 private:
     static const std::vector<VertexFormat>& formats() {

@@ -39,7 +39,9 @@ constexpr float kMaxQuantisedNormalAngle = 4.5f;
 
 struct Totals {
     size_t models = 0, buildFailures = 0, structureFailures = 0, contentFailures = 0, skinFailures = 0, compressionFailures = 0, publishFailures = 0;
-    size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0, orderFailures = 0;
+    size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0, orderFailures = 0, extraFailures = 0;
+    size_t eyeModels = 0, eyesWithoutMesh = 0, remapModels = 0, remapOverflows = 0;
+    uint64_t decalVertices = 0;
     uint64_t greedyRanges = 0, sequentialRanges = 0;   // draw ranges of the models that need a non-identity palette, by palette order
     uint64_t flexDeltas = 0;
     size_t lodSanityFailures = 0, meshIdMismatches = 0, tristrips = 0, weightSumOdd = 0;
@@ -55,6 +57,8 @@ struct Totals {
         contentFailures += other.contentFailures; skinFailures += other.skinFailures; compressionFailures += other.compressionFailures;
         publishFailures += other.publishFailures; lodSanityFailures += other.lodSanityFailures; meshIdMismatches += other.meshIdMismatches;
         tristrips += other.tristrips; weightSumOdd += other.weightSumOdd;
+        extraFailures += other.extraFailures; eyeModels += other.eyeModels; eyesWithoutMesh += other.eyesWithoutMesh; remapModels += other.remapModels;
+        remapOverflows += other.remapOverflows; decalVertices += other.decalVertices;
         orderFailures += other.orderFailures; greedyRanges += other.greedyRanges; sequentialRanges += other.sequentialRanges;
         flexFailures += other.flexFailures; flexModels += other.flexModels; flexConvertedModels += other.flexConvertedModels; flexDeltas += other.flexDeltas;
         groups += other.groups; ranges += other.ranges; stockStrips += other.stockStrips;
@@ -331,6 +335,7 @@ public:
         ++t_->models;
         BuildOptions options;
         options.hardwareBones = hardwareBones_;
+        options.keepDecalGeometry = true;
         std::string error;
         const auto start = std::chrono::steady_clock::now();
         const bool built = prepareModel(m_.mdl, m_.vvd, m_.vtx, options, &data_, &error);
@@ -344,6 +349,7 @@ public:
         checkMeshIds();
         checkLodSanity();
         checkTriangleOrder();
+        checkEyesAndDecals();
         checkContentAndSkinning();
         checkCompression();
         checkPublish();
@@ -462,6 +468,71 @@ private:
     }
 
     // Lower LODs must still be the same model: their bounding boxes lie around the root LOD's.
+    void extraFailure(const char* what) {
+        ++t_->extraFailures;
+        note("eyes/decals", what);
+    }
+
+    // Eyeball records, the decal runs and the hardware-morph decal bone remap.
+    void checkEyesAndDecals() {
+        int expectedEyes = 0;
+        for (int b = 0; b < m_.mdl.header().numBodyParts; ++b) {
+            const MdlBodyPart* bodyPart = m_.mdl.bodyPart(b);
+            for (int m = 0; bodyPart && m < bodyPart->numModels; ++m) expectedEyes += m_.mdl.model(*bodyPart, m)->numEyeballs;
+        }
+        if (static_cast<int>(data_.eyes.size()) != expectedEyes) return extraFailure("eyeball count");
+        t_->eyeModels += expectedEyes > 0;
+        for (size_t e = 0; e < data_.eyes.size(); ++e) {
+            const EyeData& eye = data_.eyes[e];
+            if (eye.meshId < 0) {
+                ++t_->eyesWithoutMesh;
+                continue;
+            }
+            bool drawn = false;
+            for (const GroupData& group : data_.lods[static_cast<size_t>(data_.rootLod)].groups) {
+                if (group.meshId != eye.meshId) continue;
+                drawn = true;
+                if (group.eyeball != static_cast<int32_t>(e)) return extraFailure("a group of an eye mesh does not name its eyeball");
+            }
+            if (!drawn) return extraFailure("the eye mesh has no group");
+        }
+
+        for (int l = data_.rootLod; l < data_.numLods; ++l) {
+            const LodData& lod = data_.lods[static_cast<size_t>(l)];
+            uint64_t indices = 0, vertices = 0;
+            for (const GroupData& group : lod.groups) {
+                vertices += group.sourceVertexCount;
+                indices += uint64_t{group.triangleCount} * 3;
+                if (group.firstDecalVertex + group.sourceVertexCount > lod.decalVertices.size() || group.firstDecalIndex + group.triangleCount * 3 > lod.decalIndices.size())
+                    return extraFailure("decal run outside the arrays");
+                for (uint32_t i = 0; i < group.triangleCount * 3; ++i)
+                    if (lod.decalIndices[group.firstDecalIndex + i] >= group.sourceVertexCount) return extraFailure("decal index outside the group");
+            }
+            if (vertices != lod.decalVertices.size() || indices != lod.decalIndices.size()) return extraFailure("decal run sizes");
+            for (const DecalVertex& vertex : lod.decalVertices) {
+                float sum = 0;
+                for (int k = 0; k < vertex.numBones; ++k) {
+                    if (vertex.bone[k] >= data_.numBones) return extraFailure("decal vertex bone outside the model");
+                    sum += vertex.weight[k];
+                }
+                if (std::fabs(sum - 1.0f) > 0.02f) ++t_->weightSumOdd;
+            }
+            t_->decalVertices += lod.decalVertices.size();
+
+            if (lod.decalBoneRemap.empty() != (lod.decalBoneCount == 0) || (lod.decalBoneCount > 0 && lod.flexDeltas.empty())) return extraFailure("decal bone remap and flexes disagree");
+            std::vector<bool> used(static_cast<size_t>(lod.decalBoneCount) + 1, false);
+            for (const int32_t slot : lod.decalBoneRemap) {
+                if (slot < 0) continue;
+                if (slot < 1 || slot > lod.decalBoneCount || used[static_cast<size_t>(slot)]) return extraFailure("decal bone slot out of range or used twice");
+                used[static_cast<size_t>(slot)] = true;
+            }
+            for (int32_t slot = 1; slot <= lod.decalBoneCount; ++slot)
+                if (!used[static_cast<size_t>(slot)]) return extraFailure("decal bone slots are not dense");
+            if (l == data_.rootLod && lod.decalBoneCount > 0) ++t_->remapModels;
+        }
+        t_->remapOverflows += data_.decalBonesOverflow;
+    }
+
     // The triangles of every group, as position triples in draw order.
     static std::vector<float> drawOrder(const LodData& lod, const GroupData& group) {
         std::vector<float> order;
@@ -797,6 +868,8 @@ int main(int argc, char** argv) {
         if (t.sequentialRanges)
             printf("  triangle order kept across palettes: %llu draw ranges in order, %llu if triangles could move between palettes\n", static_cast<unsigned long long>(t.sequentialRanges),
                    static_cast<unsigned long long>(t.greedyRanges));
+        printf("  %zu models with eyeballs (%zu eyeballs drawn by no mesh), %llu decal vertices kept, %zu models with a hardware-morph decal bone remap (%zu over the slot count)\n", t.eyeModels,
+               t.eyesWithoutMesh, static_cast<unsigned long long>(t.decalVertices), t.remapModels, t.remapOverflows);
         for (const std::string& line : t.lines) printf("  %s\n", line.c_str());
 
         const auto check = [&](bool ok, const char* what, size_t count) {
@@ -814,6 +887,7 @@ int main(int argc, char** argv) {
         check(t.publishFailures == 0, "hardware data publishes and unloads cleanly", t.publishFailures);
         check(t.flexFailures == 0, "flex deltas lie on their group's vertices and are sane", t.flexFailures);
         check(t.lodSanityFailures <= t.models / 1000, "lower LODs lie around the root LOD (a few authored LOD models differ)", t.lodSanityFailures);
+        check(t.extraFailures == 0, "eyes, decal runs and the decal bone remap are consistent", t.extraFailures);
         check(t.orderFailures == 0, "triangles keep the .vtx order across palettes", t.orderFailures);
         check(t.tristrips == 0, "no tristrips in the corpus", t.tristrips);
     }

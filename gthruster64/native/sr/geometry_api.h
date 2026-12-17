@@ -45,6 +45,9 @@ class MaterialSource {
 public:
     virtual ~MaterialSource() = default;
     virtual MaterialInfo findMaterial(const char* path) = 0;
+    // Looks `path` up again with complaints on (stock's FindMaterial with its complain flag and the prefix text), so the
+    // material system prints its missing-material warning once per directory the model searched.
+    virtual void reportMissing(const char* path, const char* prefix) = 0;
 };
 
 }   // namespace sr
