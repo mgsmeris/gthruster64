@@ -28,7 +28,7 @@ set SDK_FLAGS=/nologo /O2 /EHsc /std:c++20 /W0 /MT /DNDEBUG /D_CRT_SECURE_NO_WAR
 for %%f in (KeyValues utlbuffer strtools strtools_unicode characterset generichash) do cl %SDK_FLAGS% /Dmalloc=g64ms_malloc /Dfree=g64ms_free /Drealloc=g64ms_realloc /c /Foobj\matsystem\sdk\ %SDK%\tier1\%%f.cpp || exit /b 1
 cl %SDK_FLAGS% /c /Foobj\matsystem\sdk\ matsys\sdk_support.cpp matsys\game_heap.cpp matsys\game_memory.cpp || exit /b 1
 set SDK_OBJECTS=obj\matsystem\sdk\KeyValues.obj obj\matsystem\sdk\utlbuffer.obj obj\matsystem\sdk\strtools.obj obj\matsystem\sdk\strtools_unicode.obj obj\matsystem\sdk\characterset.obj obj\matsystem\sdk\generichash.obj obj\matsystem\sdk\sdk_support.obj obj\matsystem\sdk\game_heap.obj obj\matsystem\sdk\game_memory.obj
-set FRONT=matsys\key_values_bridge.cpp matsys\material_system.cpp matsys\material_system_resources.cpp matsys\render_backend.cpp matsys\stub_system.cpp matsys\dll_main.cpp
+set FRONT=matsys\system_config.cpp matsys\key_values_bridge.cpp matsys\material_system.cpp matsys\material_system_resources.cpp matsys\render_backend.cpp matsys\stub_system.cpp matsys\dll_main.cpp
 cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\ /LD %FRONT% %MS% %P7% %FS% obj\matsystem\shaderapi12.obj obj\LzmaDec.obj obj\matsystem\tex\*.obj %SDK_OBJECTS% /Feobj\matsystem\materialsystem.dll /link /LIBPATH:obj\matsystem tier0.lib vstdlib.lib user32.lib synchronization.lib d3d12.lib dxgi.lib || exit /b 1
 echo built materialsystem.dll
 if /i "%1"=="test" set BUILDTEST=1

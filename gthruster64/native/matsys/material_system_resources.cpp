@@ -61,6 +61,16 @@ private:
     MaterialConsole console_;
 };
 
+int MaterialSystem::consoleInt(const char* name, int fallback) const {
+    const ConVar* var = console_ ? console_->console().find(name) : nullptr;
+    return var ? var->getInt() : fallback;
+}
+
+float MaterialSystem::consoleFloat(const char* name, float fallback) const {
+    const ConVar* var = console_ ? console_->console().find(name) : nullptr;
+    return var ? var->getFloat() : fallback;
+}
+
 MaterialSystem::MaterialSystem() = default;
 MaterialSystem::~MaterialSystem() = default;   // here, where SystemConsole is complete
 
@@ -361,8 +371,13 @@ void MaterialSystem::SetFlag(bool value) { if (tail_) tail_->setFlag(value); }
 
 // ---- IMaterialSystemInternal
 
+// Stock: the current thread's render context answers. On the executor that is the immediate context; anywhere else, in a queued mode,
+// it is the queued context's shadow of what the recorded commands will have set.
 IMaterial* MaterialSystem::GetCurrentMaterial() {
-    return backend_ && backend_->mode() != RenderMode::QueuedThreaded ? backend_->immediateContext().GetCurrentMaterial() : nullptr;
+    if (!backend_) return nullptr;
+    if (backend_->mode() == RenderMode::Immediate || (backend_->queue() && backend_->queue()->onExecutor())) return backend_->immediateContext().GetCurrentMaterial();
+    QueuedRenderContext* queued = backend_->queuedContext();
+    return queued ? queued->GetCurrentMaterial() : backend_->immediateContext().GetCurrentMaterial();
 }
 
 int MaterialSystem::GetLightmapPage() { return lightmaps_ ? lightmaps_->currentPage() : LightmapPages::kInvalidPage; }
@@ -379,7 +394,12 @@ int MaterialSystem::GetLightmapHeight(int lightmap) const {
     return height;
 }
 
-ITexture* MaterialSystem::GetLocalCubemap() { return backend_ ? backend_->immediateContext().GetLocalCubemap() : nullptr; }
+ITexture* MaterialSystem::GetLocalCubemap() {
+    if (!backend_) return nullptr;
+    if (backend_->mode() == RenderMode::Immediate || (backend_->queue() && backend_->queue()->onExecutor())) return backend_->immediateContext().GetLocalCubemap();
+    QueuedRenderContext* queued = backend_->queuedContext();
+    return queued ? queued->GetLocalCubemap() : backend_->immediateContext().GetLocalCubemap();
+}
 void MaterialSystem::ForceDepthFuncEquals(bool enable) { if (api_) api_->ForceDepthFuncEquals(enable); }
 MaterialHeightClipMode_t MaterialSystem::GetHeightClipMode() { return heightClip_; }
 void MaterialSystem::AddMaterialToMaterialList(IMaterialInternal*) {}

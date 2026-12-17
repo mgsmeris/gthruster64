@@ -63,7 +63,11 @@ private:
     void registerConsole();
     bool createBackend(void* window);
     std::vector<std::wstring> shaderDllPaths() const;
-    void applyConfig(const MaterialSystem_Config_t& config);
+    // Reads the console variables into a configuration, as UpdateConfig does (system_config.cpp).
+    MaterialSystem_Config_t configFromConsole() const;
+    // The current value of a material system console variable; `fallback` before the console exists.
+    int consoleInt(const char* name, int fallback) const;
+    float consoleFloat(const char* name, float fallback) const;
     ShaderDeviceInfo_t deviceInfo(const MaterialSystem_Config_t& config) const;
     RenderMode renderMode() const;
     void forEachMaterial(void (*action)(Material&, void*), void* context);

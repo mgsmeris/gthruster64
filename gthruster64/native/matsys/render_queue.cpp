@@ -142,6 +142,12 @@ void RenderQueue::runSync(ServiceFn fn, void* argument) {
 }
 
 void RenderQueue::runJob(Job& job) {
+    struct InlineScope {
+        bool& flag;
+        bool saved;
+        InlineScope(bool& f, bool on) : flag(f), saved(f) { if (on) flag = true; }
+        ~InlineScope() { flag = saved; }
+    } scope(inlineExecuting_, !threaded());
     uint64_t commands = 0;
     bool endsFrame = false;
     if (job.buffer) {

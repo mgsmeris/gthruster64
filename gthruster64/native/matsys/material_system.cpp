@@ -37,6 +37,16 @@ constexpr int kRenderModeQueuedInline = 1;
 void* deviceManagerFactory(const char* name, int* returnCode) { return MaterialSystem::instance().shaderApiClientInterface(name, returnCode); }
 void* shaderApiFactory(const char* name, int* returnCode) { return Sa12CreateInterface(name, returnCode); }
 
+// ShaderDLL004 as the stock material system serves it (CShaderDLL, vtable 0xB9910): it holds no shaders of its own, so it counts none, and
+// connecting it only succeeds.
+class EmptyShaderDll final : public IShaderDllInternal {
+public:
+    bool Connect(CreateInterfaceFn, bool) override { return true; }
+    void Disconnect(bool) override {}
+    int ShaderCount() const override { return 0; }
+    IShader* GetShader(int) override { return nullptr; }
+};
+
 CreateInterfaceFn s_initCvarFactory = nullptr;
 CreateInterfaceFn s_initFileSystemFactory = nullptr;
 void* initFactory(const char* name, int* returnCode) {
@@ -70,6 +80,10 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
     if (!std::strcmp(name, kMaterialSystemStubVersion)) {
         static StubSystem stub(MaterialSystem::instance());
         return &stub;
+    }
+    if (!std::strcmp(name, "ShaderDLL004")) {
+        static EmptyShaderDll shaderDll;
+        return &shaderDll;
     }
     if (!std::strcmp(name, kHardwareConfigVersion)) return Sa12CreateInterface(name, returnCode);
     if (!std::strcmp(name, "VMaterialSystemConfig002")) return &config_;
@@ -260,23 +274,8 @@ bool MaterialSystem::SetMode(void* hwnd, const MaterialSystem_Config_t& config) 
     return true;
 }
 
-void MaterialSystem::applyConfig(const MaterialSystem_Config_t& config) {
-    const bool resized = config.m_VideoMode.m_Width != config_.m_VideoMode.m_Width || config.m_VideoMode.m_Height != config_.m_VideoMode.m_Height ||
-                         config.Windowed() != config_.Windowed();
-    config_ = config;
-    if (backend_ && resized) SetMode(nullptr, config_);
-    else if (backend_) backend_->textures().setPicmip(config_.skipMipLevels);
-}
-
 IMaterialSystemHardwareConfig* MaterialSystem::GetHardwareConfig(const char* version, int* returnCode) {
     return static_cast<IMaterialSystemHardwareConfig*>(Sa12CreateInterface(version, returnCode));
-}
-
-bool MaterialSystem::UpdateConfig(bool) { return backend_ != nullptr; }
-
-bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& config, bool) {
-    applyConfig(config);
-    return true;
 }
 
 const MaterialSystem_Config_t& MaterialSystem::GetCurrentConfigForVideoCard() const { return config_; }
@@ -315,8 +314,7 @@ void MaterialSystem::GetDisplayMode(MaterialVideoMode_t& mode) const {
     mode.m_RefreshRate = config_.m_VideoMode.m_RefreshRate;
 }
 
-// The D3D12 back end does not multisample the back buffer.
-bool MaterialSystem::SupportsMSAAMode(int msaaMode) { return msaaMode <= 1; }
+bool MaterialSystem::SupportsMSAAMode(int msaaMode) { return api_ && api_->SupportsMSAAMode(msaaMode); }
 const MaterialSystemHardwareIdentifier_t& MaterialSystem::GetVideoCardIdentifier() const { return identifier_; }
 
 void MaterialSystem::SpewDriverInfo() const {

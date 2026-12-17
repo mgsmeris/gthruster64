@@ -81,6 +81,9 @@ public:
     bool threaded() const { return thread_.joinable(); }
     // The thread that executes commands (the game thread when inline).
     std::thread::id executorThread() const { return executorThread_; }
+    // True on the thread that is executing commands right now: the render thread, or the game thread while it runs the published jobs
+    // inline. Code the executor calls back into (a proxy, a shader) uses it to read the executor's state, not the recording one.
+    bool onExecutor() const { return threaded() ? std::this_thread::get_id() == executorThread_ : inlineExecuting_; }
     // The Windows thread id of the render thread; 0 while the queue runs inline.
     unsigned long nativeThreadId() const { return nativeThreadId_.load(std::memory_order_acquire); }
 
@@ -122,6 +125,7 @@ private:
     std::atomic<unsigned long> nativeThreadId_{0};
     std::thread thread_;
     bool shutDown_ = false;
+    bool inlineExecuting_ = false;          // game thread, inline mode: a job is running
 };
 
 }   // namespace g64ms
