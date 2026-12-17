@@ -10,12 +10,8 @@ namespace sr {
 
 namespace {
 
-constexpr uint32_t kStudioFlexesConverted = 0x00004000;
-constexpr uint32_t kStudioVertAnimFixedPointScale = 0x00200000;
-constexpr float kDefaultVertAnimScale = 1.0f / 4096.0f;
 constexpr uint32_t kVvdVertexBytes = sizeof(VvdVertex);
 constexpr int kBoneIdLimit = 256;
-constexpr int kVertAnimWrinkleType = 1;
 
 std::string format(const char* text, ...) {
     char buffer[256];
@@ -30,6 +26,7 @@ std::string format(const char* text, ...) {
 struct FlexEntry {
     uint32_t meshVertex;
     uint16_t flexDesc;
+    uint16_t record;
     uint8_t speed, side;
     Vec3 position, normal;
     float wrinkle;
@@ -193,20 +190,32 @@ private:
             const MdlFlex* flex = mdl_.flex(mesh, f);
             if (!flex) return fail("a flex does not fit");
             const bool wrinkle = flex->vertAnimType == kVertAnimWrinkleType;
+            FlexRecord record;
+            record.flexDesc = static_cast<uint16_t>(flex->flexDesc);
+            record.target[0] = flex->target0;
+            record.target[1] = flex->target1;
+            record.target[2] = flex->target2;
+            record.target[3] = flex->target3;
+            record.flexPair = flex->flexPair;
+            record.wrinkle = wrinkle;
+            record.scale = flexConverted_ ? flexScale_ : 1.0f;
+            const uint16_t recordIndex = static_cast<uint16_t>(out_->flexRecords.size());
+            out_->flexRecords.push_back(record);
             const size_t stride = wrinkle ? kMdlVertAnimWrinkleBytes : kMdlVertAnimBytes;
             const uint8_t* records = bytes.array<uint8_t>(bytes.offsetOf(flex) + flex->vertIndex, int64_t{flex->numVerts} * static_cast<int64_t>(stride));
             if (!records && flex->numVerts > 0) return fail("flex vertex animations do not fit");
             for (int i = 0; i < flex->numVerts; ++i) {
-                const uint8_t* record = records + i * stride;
-                const auto word = [&](size_t offset) { return static_cast<uint16_t>(record[offset] | (record[offset + 1] << 8)); };
+                const uint8_t* bytesOfRecord = records + i * stride;
+                const auto word = [&](size_t offset) { return static_cast<uint16_t>(bytesOfRecord[offset] | (bytesOfRecord[offset + 1] << 8)); };
                 const auto scalar = [&](size_t offset) {
-                    return flexConverted_ ? static_cast<float>(static_cast<int16_t>(word(offset))) * flexScale_ : halfToFloat(word(offset));
+                    return flexConverted_ ? static_cast<float>(static_cast<int16_t>(word(offset))) : halfToFloat(word(offset));
                 };
                 FlexEntry entry;
                 entry.meshVertex = word(0);
                 entry.flexDesc = static_cast<uint16_t>(flex->flexDesc);
-                entry.speed = record[2];
-                entry.side = record[3];
+                entry.record = recordIndex;
+                entry.speed = bytesOfRecord[2];
+                entry.side = bytesOfRecord[3];
                 entry.position = {scalar(4), scalar(6), scalar(8)};
                 entry.normal = {scalar(10), scalar(12), scalar(14)};
                 entry.wrinkle = wrinkle ? scalar(16) : 0.0f;
@@ -449,14 +458,14 @@ private:
                                             [](const FlexEntry& entry, uint32_t id) { return entry.meshVertex < id; });
         if (first != context.flexes->end() && first->meshVertex == meshVertex) registerDecalBones(groupBones_[groupVertex], lod);
         for (auto entry = first; entry != context.flexes->end() && entry->meshVertex == meshVertex; ++entry)
-            lod->flexDeltas.push_back({runVertex, entry->flexDesc, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
+            lod->flexDeltas.push_back({runVertex, entry->flexDesc, entry->record, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
     }
 
     void sortFlexDeltas(LodData* lod, GroupData* group) {
         group->firstFlexDelta = firstFlexOfGroup_;
         group->numFlexDeltas = static_cast<uint32_t>(lod->flexDeltas.size()) - firstFlexOfGroup_;
         std::stable_sort(lod->flexDeltas.begin() + group->firstFlexDelta, lod->flexDeltas.end(),
-                         [](const FlexDelta& a, const FlexDelta& b) { return a.flexDesc < b.flexDesc; });
+                         [](const FlexDelta& a, const FlexDelta& b) { return a.record < b.record; });
         firstFlexOfGroup_ = static_cast<uint32_t>(lod->flexDeltas.size());
     }
 

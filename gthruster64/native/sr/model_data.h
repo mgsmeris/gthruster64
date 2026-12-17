@@ -45,10 +45,21 @@ struct DrawRange {
     uint8_t weightClass = 0;         // most bones on one vertex of the range: 1 to 3; 0 for a rigid model
 };
 
-// One vertex-animation record of a flex (mstudiovertanim_t), resolved to the vertex of the group's run.
+// A flex of a mesh (mstudioflex_t) as the weight stage reads it (stock 13B30 and 26140).
+struct FlexRecord {
+    uint16_t flexDesc = 0;           // the flex controller weight that drives it
+    float target[4] = {};            // the ramp the controller weight is mapped through
+    int32_t flexPair = 0;            // second controller of a left/right pair, 0 for none
+    bool wrinkle = false;
+    float scale = 1.0f;              // multiplies the deltas: the fixed-point scale of converted data, 1 for float data
+};
+
+// One vertex-animation record of a flex (mstudiovertanim_t), resolved to the vertex of the group's run. Position and
+// normal are the stored values: the model's float values, or for converted data the raw fixed-point integers (FlexRecord::scale applies).
 struct FlexDelta {
     uint32_t vertex;                 // index within the group's vertex run
     uint16_t flexDesc;               // the flex controller weight that drives it
+    uint16_t record;                 // index into ModelData::flexRecords
     uint8_t speed, side;
     Vec3 position, normal;
     float wrinkle;
@@ -109,6 +120,7 @@ struct ModelData {
     std::vector<BonePalette> palettes;
     std::vector<LodData> lods;
     std::vector<EyeData> eyes;
+    std::vector<FlexRecord> flexRecords;         // every mesh's flexes in file order
     bool decalBonesOverflow = false;             // flexed vertices use more bones than the hardware has slots for (stock warns and goes on)
     // Totals for the report.
     uint64_t sourceTriangles = 0, builtVertices = 0, sourceVertices = 0;

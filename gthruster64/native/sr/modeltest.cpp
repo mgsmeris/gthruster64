@@ -12,6 +12,7 @@
 //   publish      finishModel fills the studiohwdata_t, unloadModel releases every geometry
 // Exit code 0 when every check holds; a missing install is reported and fails.
 #include "corpus.h"
+#include "flex.h"
 #include "model_finish.h"
 #include "sr_fake_geometry.h"
 
@@ -39,7 +40,8 @@ constexpr float kMaxQuantisedNormalAngle = 4.5f;
 
 struct Totals {
     size_t models = 0, buildFailures = 0, structureFailures = 0, contentFailures = 0, skinFailures = 0, compressionFailures = 0, publishFailures = 0;
-    size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0, orderFailures = 0, extraFailures = 0;
+    size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0, orderFailures = 0, extraFailures = 0, flexSumFailures = 0;
+    uint64_t activeFlexes = 0;
     size_t eyeModels = 0, eyesWithoutMesh = 0, remapModels = 0, remapOverflows = 0;
     uint64_t decalVertices = 0;
     uint64_t greedyRanges = 0, sequentialRanges = 0;   // draw ranges of the models that need a non-identity palette, by palette order
@@ -57,6 +59,7 @@ struct Totals {
         contentFailures += other.contentFailures; skinFailures += other.skinFailures; compressionFailures += other.compressionFailures;
         publishFailures += other.publishFailures; lodSanityFailures += other.lodSanityFailures; meshIdMismatches += other.meshIdMismatches;
         tristrips += other.tristrips; weightSumOdd += other.weightSumOdd;
+        flexSumFailures += other.flexSumFailures; activeFlexes += other.activeFlexes;
         extraFailures += other.extraFailures; eyeModels += other.eyeModels; eyesWithoutMesh += other.eyesWithoutMesh; remapModels += other.remapModels;
         remapOverflows += other.remapOverflows; decalVertices += other.decalVertices;
         orderFailures += other.orderFailures; greedyRanges += other.greedyRanges; sequentialRanges += other.sequentialRanges;
@@ -350,6 +353,7 @@ public:
         checkLodSanity();
         checkTriangleOrder();
         checkEyesAndDecals();
+        checkFlexAccumulation();
         checkContentAndSkinning();
         checkCompression();
         checkPublish();
@@ -445,12 +449,12 @@ private:
             const FlexDelta& delta = lod.flexDeltas[group.firstFlexDelta + i];
             const float magnitude = std::max({std::fabs(delta.position.x), std::fabs(delta.position.y), std::fabs(delta.position.z), std::fabs(delta.normal.x),
                                               std::fabs(delta.normal.y), std::fabs(delta.normal.z), std::fabs(delta.wrinkle)});
-            if (delta.vertex >= group.vertexCount || delta.flexDesc < previous || !(magnitude <= 512.0f)) {
+            if (delta.vertex >= group.vertexCount || delta.record < previous || !(magnitude <= 512.0f)) {
                 ++t_->flexFailures;
                 note("flex", text("delta %u: vertex %u of %u, flex %u, magnitude %g", i, delta.vertex, group.vertexCount, delta.flexDesc, magnitude));
                 return false;
             }
-            previous = delta.flexDesc;
+            previous = delta.record;
         }
         return (group.flags & kGroupFlexed) != 0 || group.numFlexDeltas == 0;
     }
@@ -531,6 +535,92 @@ private:
             if (l == data_.rootLod && lod.decalBoneCount > 0) ++t_->remapModels;
         }
         t_->remapOverflows += data_.decalBonesOverflow;
+    }
+
+    // The weight stage and the accumulate against a second reading of the .mdl's flex records, in double precision:
+    // the sums of the position deltas of a random pose must agree mesh by mesh. (A model whose vertices are
+    // duplicated across palettes would count some deltas twice, so only identity-palette models are compared.)
+    void checkFlexAccumulation() {
+        const MdlHeader& header = m_.mdl.header();
+        if (header.numFlexDesc <= 0 || data_.flexRecords.empty()) return;
+        for (const BonePalette& palette : data_.palettes)
+            if (!palette.identity) return;
+        std::uniform_real_distribution<float> dist(-0.2f, 1.2f);
+        std::vector<float> current(static_cast<size_t>(header.numFlexDesc)), delayed(current.size());
+        for (size_t i = 0; i < current.size(); ++i) {
+            current[i] = random_() % 3 ? dist(random_) : 0.0f;
+            delayed[i] = random_() % 3 ? dist(random_) : 0.0f;
+        }
+        const FlexWeights weights{current, delayed};
+        const LodData& lod = data_.lods[static_cast<size_t>(data_.rootLod)];
+        const ByteView& bytes = m_.mdl.bytes();
+        const float scale = (header.flags & kStudioFlexesConverted) ? ((header.flags & kStudioVertAnimFixedPointScale) ? header.vertAnimFixedPointScale : kDefaultVertAnimScale) : 1.0f;
+
+        int meshId = 0;
+        for (int b = 0; b < header.numBodyParts; ++b) {
+            const MdlBodyPart* bodyPart = m_.mdl.bodyPart(b);
+            for (int m = 0; m < bodyPart->numModels; ++m) {
+                const MdlModel* model = m_.mdl.model(*bodyPart, m);
+                for (int k = 0; k < model->numMeshes; ++k, ++meshId) {
+                    const MdlMesh* mesh = m_.mdl.mesh(*model, k);
+                    // Deltas of vertices no strip group uses are dropped by the build (nothing draws them).
+                    std::vector<bool> used(static_cast<size_t>(std::max(mesh->numVertices, 1)), false);
+                    const VtxBodyPart* vtxBodyPart = m_.vtx.bodyPart(b);
+                    const VtxModel* vtxModel = vtxBodyPart ? m_.vtx.model(*vtxBodyPart, m) : nullptr;
+                    const VtxModelLod* vtxLod = vtxModel ? m_.vtx.lod(*vtxModel, data_.rootLod) : nullptr;
+                    const VtxMesh* vtxMesh = vtxLod ? m_.vtx.mesh(*vtxLod, k) : nullptr;
+                    for (int g = 0; vtxMesh && g < vtxMesh->numStripGroups; ++g) {
+                        const VtxStripGroup* group = m_.vtx.stripGroup(*vtxMesh, g);
+                        const VtxVertex* vertices = group ? m_.vtx.vertices(*group) : nullptr;
+                        for (int v = 0; vertices && v < group->numVerts; ++v)
+                            if (vertices[v].origMeshVertId < used.size()) used[vertices[v].origMeshVertId] = true;
+                    }
+                    double expected = 0;
+                    size_t expectedActive = 0;
+                    for (int f = 0; f < mesh->numFlexes; ++f) {
+                        const MdlFlex* flex = m_.mdl.flex(*mesh, f);
+                        FlexRecord record;
+                        record.flexDesc = static_cast<uint16_t>(flex->flexDesc);
+                        record.flexPair = flex->flexPair;
+                        record.target[0] = flex->target0; record.target[1] = flex->target1; record.target[2] = flex->target2; record.target[3] = flex->target3;
+                        const FlexActivation activation = activateFlex(record, weights);
+                        if (!activation.active) continue;
+                        ++expectedActive;
+                        const bool wrinkle = flex->vertAnimType == kVertAnimWrinkleType;
+                        const size_t stride = wrinkle ? kMdlVertAnimWrinkleBytes : kMdlVertAnimBytes;
+                        const uint8_t* records = bytes.array<uint8_t>(bytes.offsetOf(flex) + flex->vertIndex, int64_t{flex->numVerts} * static_cast<int64_t>(stride));
+                        for (int i = 0; i < flex->numVerts; ++i) {
+                            const uint8_t* r = records + i * stride;
+                            const uint16_t meshVertex = static_cast<uint16_t>(r[0] | (r[1] << 8));
+                            if (meshVertex >= used.size() || !used[meshVertex]) continue;
+                            const double speed = r[2] / 255.0, side = r[3] / 255.0;
+                            const double own = speed * (activation.weight - activation.delayedWeight) + activation.delayedWeight;
+                            const double pair = speed * (activation.pairWeight - activation.pairDelayedWeight) + activation.pairDelayedWeight;
+                            const double blended = (pair - own) * side + own;
+                            for (int c = 0; c < 3; ++c) {
+                                const uint16_t word = static_cast<uint16_t>(r[4 + c * 2] | (r[5 + c * 2] << 8));
+                                const double value = (header.flags & kStudioFlexesConverted) ? static_cast<double>(static_cast<int16_t>(word)) : static_cast<double>(halfToFloat(word));
+                                expected += blended * value * scale;
+                            }
+                        }
+                    }
+                    double got = 0;
+                    size_t gotActive = 0;
+                    for (const GroupData& group : lod.groups) {
+                        if (group.meshId != meshId) continue;
+                        std::vector<MorphDelta> out(group.vertexCount);
+                        gotActive += accumulateFlexes({lod.flexDeltas.data() + group.firstFlexDelta, group.numFlexDeltas}, data_.flexRecords, weights, out);
+                        for (const MorphDelta& delta : out) got += double{delta.position.x} + delta.position.y + delta.position.z;
+                    }
+                    t_->activeFlexes += gotActive;
+                    if (std::fabs(got - expected) > 1e-3 * (std::fabs(expected) + 1.0) + 0.05) {
+                        ++t_->flexSumFailures;
+                        note("flex sum", text("mesh %d: got %g expected %g (%zu of %zu flexes active)", meshId, got, expected, gotActive, expectedActive));
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     // The triangles of every group, as position triples in draw order.
@@ -887,6 +977,8 @@ int main(int argc, char** argv) {
         check(t.publishFailures == 0, "hardware data publishes and unloads cleanly", t.publishFailures);
         check(t.flexFailures == 0, "flex deltas lie on their group's vertices and are sane", t.flexFailures);
         check(t.lodSanityFailures <= t.models / 1000, "lower LODs lie around the root LOD (a few authored LOD models differ)", t.lodSanityFailures);
+        printf("  flex weight stage: %llu active flexes over random poses\n", static_cast<unsigned long long>(t.activeFlexes));
+        check(t.flexSumFailures == 0, "flex accumulation equals a second reading of the .mdl", t.flexSumFailures);
         check(t.extraFailures == 0, "eyes, decal runs and the decal bone remap are consistent", t.extraFailures);
         check(t.orderFailures == 0, "triangles keep the .vtx order across palettes", t.orderFailures);
         check(t.tristrips == 0, "no tristrips in the corpus", t.tristrips);

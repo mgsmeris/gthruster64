@@ -287,6 +287,11 @@ static_assert(sizeof(MdlModel) == 0x94, "stock: imul 0x94 (45D4)");
 static_assert(offsetof(MdlModel, numMeshes) == 0x48 && offsetof(MdlModel, meshIndex) == 0x4C &&
               offsetof(MdlModel, numEyeballs) == 0x64 && offsetof(MdlModel, eyeballIndex) == 0x68, "stock 3.8");
 
+constexpr uint32_t kStudioFlexesConverted = 0x00004000;          // vertex animations are int16 fixed point instead of float16 (studiohdr_t::flags)
+constexpr uint32_t kStudioVertAnimFixedPointScale = 0x00200000;  // the header carries its own fixed-point scale
+constexpr float kDefaultVertAnimScale = 1.0f / 4096.0f;
+constexpr int kVertAnimWrinkleType = 1;                          // mstudioflex_t::vertanimtype of a flex with wrinkle deltas
+
 constexpr int32_t kMeshMaterialEyes = 1;   // mstudiomesh_t::materialtype of an eyeball mesh; materialparam is then the eyeball index
 
 struct MdlMesh {
