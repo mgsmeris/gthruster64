@@ -28,6 +28,15 @@ inline bool MatchesBuild(const unsigned char* module, const FunctionSite& f)
     return Fnv1a(module + f.rva, f.size) == f.hash;
 }
 
+// A "call rel32" (E8) at rva `site` whose target is the function at rva `target`.
+inline bool CallsFunction(const unsigned char* module, size_t site, size_t target)
+{
+    if (module[site] != 0xE8) return false;
+    int rel;
+    memcpy(&rel, module + site + 1, sizeof rel);
+    return static_cast<ptrdiff_t>(site) + 5 + rel == static_cast<ptrdiff_t>(target);
+}
+
 inline bool WriteCode(void* at, const void* bytes, size_t n)
 {
     DWORD old;

@@ -241,8 +241,9 @@ Stats ReadStats();
 IdleWindow* Idle();
 
 // Step 4 of CEngine::Frame (fs_report_sync_opens, a file system diagnostic) is not reproduced. The
-// engine runs it only when a gate convar (engine.dll rva D9D048, a pointer to a ConVar) is non-zero;
-// then the whole frame is left to the engine's own function. convar: the ConVar object, null when
+// engine runs it only when its gate is non-zero: the convar "async_serialize" (a static ConVar at engine.dll rva
+// D9D010; D9D048 is its m_pParent, which points to itself), read through that pointer. Then the whole frame is
+// left to the engine's own function (the fallback). convar: the ConVar object, null when
 // the gate is not initialised yet. A string override on the convar counts as on: its value is not read here.
 inline bool FileSystemDiagnosticOn(const unsigned char* convar)
 {

@@ -716,20 +716,25 @@ static void LogEngineFrame()
 }
 
 #include "engine/renderwait.h"
-static bool g_renderWaitOn;   // render_wait_idle: the game thread's wait for the render thread runs the idle work (engine/renderwait.h)
+static bool g_renderWaitOn;   // render_wait_idle, render_queue_idle, async_server_idle: the game thread's waits for a pool job run the idle work (engine/renderwait.h)
 static void InstallRenderWaitOnce()   // game thread, between frames; after InstallEngineFrameOnce
 {
     static bool tried;
-    if (tried || !g_engineFrameOn || !OptionOn("render_wait_idle")) return;
+    if (tried || !g_engineFrameOn) return;
+    const unsigned sites = (OptionOn("render_wait_idle") ? renderwait::EndFrame : 0u) | (OptionOn("render_queue_idle") ? renderwait::QueueFlush : 0u)
+                         | (OptionOn("async_server_idle") ? renderwait::AsyncServer : 0u);
+    if (!sites) return;
     tried = true;
     auto vstdlib = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vstdlib.dll"));
     auto matsys = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
     auto poolVar = vstdlib ? reinterpret_cast<void**>(GetProcAddress(reinterpret_cast<HMODULE>(vstdlib), "g_pThreadPool")) : nullptr;
     void* pool = poolVar ? *poolVar : nullptr;
-    const char* why = renderwait::Install(vstdlib, matsys, pool, GetCurrentThreadId());
+    auto engine = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = renderwait::Install(vstdlib, matsys, engine, pool, GetCurrentThreadId(), sites);
     g_renderWaitOn = !why;
     if (why) Log("render wait: not installed (%s)", why);
-    else Log("render wait: the collector works while the game thread waits for the render thread");
+    else Log("render wait: the collector works while the game thread waits for a pool job (render thread at the end of the frame %s, full render queue %s, async server %s)",
+             sites & renderwait::EndFrame ? "on" : "off", sites & renderwait::QueueFlush ? "on" : "off", sites & renderwait::AsyncServer ? "on" : "off");
 }
 static void RemoveRenderWait()   // game thread, before RemoveEngineFrame
 {
@@ -741,8 +746,11 @@ static void LogRenderWait()
 {
     if (!g_renderWaitOn) return;
     const renderwait::Stats st = renderwait::ReadStats();
-    Log("render wait: %llu waits for the render thread, %llu offered to the idle work",
-        static_cast<unsigned long long>(st.waits), static_cast<unsigned long long>(st.offers));
+    Log("render wait: %llu waits for a pool job, %llu offered to the idle work (end of frame %llu/%llu, full render queue %llu/%llu, async server %llu/%llu)",
+        static_cast<unsigned long long>(st.waits), static_cast<unsigned long long>(st.offers),
+        static_cast<unsigned long long>(st.offersAt[0]), static_cast<unsigned long long>(st.waitsAt[0]),
+        static_cast<unsigned long long>(st.offersAt[1]), static_cast<unsigned long long>(st.waitsAt[1]),
+        static_cast<unsigned long long>(st.offersAt[2]), static_cast<unsigned long long>(st.waitsAt[2]));
 }
 
 #include "engine/passjobs.h"

@@ -17,6 +17,10 @@ constexpr size_t RvaFrameAfterHead = RvaFrame + 5;          // the hook replaces
 constexpr size_t RvaFilterTime = 0x22BC80, RvaEndProfileFrame = 0x232E20, RvaDeviceFrameCall = 0x7D1A0,
                  RvaMarkProfileFrame = 0x232D70, RvaHostState = 0x1DCD80;
 constexpr size_t RvaDedicated = 0x821958, RvaNegativeFrameTime = 0x8ACFF8, RvaFsDiagnosticGate = 0xD9D048;
+// The gate is the m_pParent field (offset 38h) of the static ConVar "async_serialize" at D9D010 ("Force async reads to
+// serialize for profiling", default "0"; its constructor is called from 19CE0 and sets m_pParent = this).
+constexpr size_t RvaGateConVar = 0xD9D010, RvaGateName = 0x3F1620, OffConVarParent = 0x38;
+const char GateName[] = "async_serialize";
 constexpr size_t RvaPlatFloatTime = 0x398CB0, RvaEtwRenderFrameMark = 0x3989D0, RvaProfile = 0x398C58,
                  RvaProfileEnter = 0x398C68, RvaProfileExit = 0x398C60;
 constexpr size_t RvaScopeName = 0x3F1758, RvaScopeGroup = 0x3F1748, RvaSlackFloat = 0x3F1768, RvaThousandFloat = 0x39EA5C;
@@ -30,6 +34,11 @@ const enginepatch::FunctionSite Callees[] = {
     { RvaDeviceFrameCall,  25,   0x32E4AA8169C1EE5D },
     { RvaMarkProfileFrame, 169,  0x376DE771290FD9A3 },
     { RvaHostState,        15,   0x8389B517228E951D },
+    // under HostState_Frame: the state switch, the run state and the host frame, whose layout the loop's state change and the render wait depend on
+    { 0x1DC760,            1484, 0x34CCB4D5A924FC15 },   // CHostState::FrameUpdate
+    { 0x1DD610,            473,  0x626AD4D58D3E6719 },   // state 4: clamps the frame time, calls Host_RunFrame
+    { 0x1CAB50,            471,  0xC82C0C9B6AAC28A0 },   // Host_RunFrame
+    { 0x1CC720,            3715, 0xC6C25D1D1B5E38FC },   // _Host_RunFrame
 };
 const unsigned char FrameHead[5] = { 0x48, 0x89, 0x5C, 0x24, 0x20 };   // mov [rsp+20h],rbx
 
@@ -150,6 +159,7 @@ const char* CheckSites(const unsigned char* engine)
         if (!enginepatch::MatchesBuild(engine, f)) return "a function CEngine::Frame calls differs from the known build";
     if (ReadFloat(engine + RvaSlackFloat) != LimiterSlackMs || ReadFloat(engine + RvaThousandFloat) != 1000.0f)
         return "the limiter's constants differ from the known build";
+    if (memcmp(engine + RvaGateName, GateName, sizeof GateName)) return "the file system diagnostic's gate is not the known convar";
     return nullptr;
 }
 
@@ -159,6 +169,8 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
     if (const char* why = CheckSites(engine)) return why;
     for (size_t slot : { RvaPlatFloatTime, RvaEtwRenderFrameMark, RvaProfile, RvaProfileEnter, RvaProfileExit })
         if (!*reinterpret_cast<void**>(engine + slot)) return "an engine import is not resolved";
+    const auto* parent = *reinterpret_cast<const unsigned char* const*>(engine + RvaFsDiagnosticGate);   // null until the static convar is constructed
+    if (parent && parent != engine + RvaGateConVar) return "the file system diagnostic's gate does not point to its convar";
     unsigned char* block = enginepatch::AllocateNear(engine, 64);
     if (!block) return "no memory near engine.dll";
 

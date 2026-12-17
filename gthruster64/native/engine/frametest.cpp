@@ -62,7 +62,10 @@ static void TestEngineSites()
     constexpr size_t Frame = 0x22BF70;
     Check(CheckSites(image) == nullptr, "the known build is accepted");
 
-    for (size_t at : { Frame + 3, Frame + 0x200, Frame + 0x487, size_t(0x22BC80), size_t(0x1DCD80), size_t(0x3F1768) })
+    // the frame, the functions it calls, the state switch and host frames under HostState_Frame, the limiter's constant, the gate convar's name
+    for (size_t at : { Frame + 3, Frame + 0x200, Frame + 0x487, size_t(0x22BC80), size_t(0x1DCD80), size_t(0x3F1768),
+                       size_t(0x1DC760), size_t(0x1DC760) + 1483, size_t(0x1DD610) + 200, size_t(0x1CAB50) + 470, size_t(0x1CC720) + 1000, size_t(0x1CC720) + 3714,
+                       size_t(0x3F1620), size_t(0x3F1620) + 14 })
     {
         image[at] ^= 0x10;
         Check(CheckSites(image) != nullptr, "a changed byte is refused");
@@ -75,8 +78,17 @@ static void TestEngineSites()
     DWORD old;
     VirtualProtect(image, 0x1000, PAGE_EXECUTE_READWRITE, &old);
     G64Core core{};
+    // the gate: D9D048 is the m_pParent of the static convar at D9D010; null before it is built, itself afterwards, anything else is refused
+    constexpr size_t Gate = 0xD9D048, GateConVar = 0xD9D010;
+    const unsigned char* none = nullptr;
+    Check(!memcmp(&none, image + Gate, sizeof none), "the gate pointer is empty in the file (the engine builds the convar at load)");
+    const unsigned char* other = image + 0x1000;
+    memcpy(image + Gate, &other, sizeof other);
+    Check(Install(image, &core, IdleWork{}) != nullptr, "a gate that points elsewhere than its convar is refused");
+    const unsigned char* self = image + GateConVar;
+    memcpy(image + Gate, &self, sizeof self);
     const char* why = Install(image, &core, IdleWork{});
-    Check(why == nullptr, why ? why : "the hook goes into the private copy");
+    Check(why == nullptr, why ? why : "the hook goes into the private copy (gate pointing to its convar)");
     if (!why)
     {
         Check(image[Frame] == 0xE9, "CEngine::Frame starts with a relative jump");
@@ -92,6 +104,7 @@ static void TestEngineSites()
         Remove();
         Check(!memcmp(image + Frame, original, sizeof original) && CheckSites(image) == nullptr, "Remove restores the original bytes");
     }
+    memcpy(image + Gate, &none, sizeof none);
     TestRenderWaitSites(image);
     VirtualFree(image, 0, MEM_RELEASE);
 }
@@ -103,7 +116,8 @@ static std::wstring GamePath(const wchar_t* relative) { return std::wstring(Game
 static void TestRenderWaitSites(unsigned char* engineImage)
 {
     printf("render wait sites\n");
-    constexpr size_t PoolVtable = 0x37268, YieldWait = 0x89F0, EndFrame = 0x1ACE0, Slot = 11;
+    constexpr size_t PoolVtable = 0x37268, YieldWait = 0x89F0, YieldWaitEvents = 0x87B0, EndFrame = 0x1ACE0, QueueFlush = 0x1C820, HostRunFrame = 0x1CC720, Slot = 11;
+    constexpr unsigned All = renderwait::EndFrame | renderwait::QueueFlush | renderwait::AsyncServer;
     unsigned char* vstdlib = MapImage(GamePath(L"bin\\win64\\vstdlib.dll").c_str());
     unsigned char* matsys = MapImage(GamePath(L"bin\\win64\\materialsystem.dll").c_str());
     Check(vstdlib && matsys, "vstdlib.dll and materialsystem.dll read from disk");
@@ -111,29 +125,48 @@ static void TestRenderWaitSites(unsigned char* engineImage)
     auto vtable = reinterpret_cast<void**>(vstdlib + PoolVtable);
     vtable[Slot] = vstdlib + YieldWait;          // the file holds the preferred-base address; a loaded module holds this one
     struct PoolObject { void** vtable; } object{ vtable };
+    auto check = [&](unsigned sites) { return renderwait::CheckSites(vstdlib, matsys, engineImage, &object, sites); };
 
-    Check(renderwait::CheckSites(vstdlib, matsys, &object) == nullptr, "the known builds are accepted");
-    for (size_t at : { YieldWait + 1, YieldWait + 0x40, YieldWait + 187 })
+    Check(check(All) == nullptr, "the known builds are accepted, all three places");
+    Check(check(0) != nullptr, "no place is refused");
+    for (size_t at : { YieldWait + 1, YieldWait + 0x40, YieldWait + 187, YieldWaitEvents + 1, YieldWaitEvents + 300, YieldWaitEvents + 564 })
     {
         vstdlib[at] ^= 0x10;
-        Check(renderwait::CheckSites(vstdlib, matsys, &object) != nullptr, "a changed byte in YieldWait is refused");
+        Check(check(All) != nullptr && check(renderwait::EndFrame) != nullptr, "a changed byte in YieldWait or the wait it calls is refused");
         vstdlib[at] ^= 0x10;
     }
     for (size_t at : { EndFrame, EndFrame + 0x300, EndFrame + 0x6FF })
     {
         matsys[at] ^= 0x10;
-        Check(renderwait::CheckSites(vstdlib, matsys, &object) != nullptr, "a changed byte in EndFrame is refused");
+        Check(check(All) != nullptr && check(renderwait::EndFrame) != nullptr, "a changed byte in EndFrame is refused");
+        Check(check(renderwait::QueueFlush | renderwait::AsyncServer) == nullptr, "and does not matter for the places that do not use it");
         matsys[at] ^= 0x10;
     }
+    for (size_t at : { QueueFlush, QueueFlush + 0x60, QueueFlush + 235 })
+    {
+        matsys[at] ^= 0x10;
+        Check(check(All) != nullptr && check(renderwait::QueueFlush) != nullptr, "a changed byte in the queue flush is refused");
+        Check(check(renderwait::EndFrame) == nullptr, "and does not matter for the end of the frame");
+        matsys[at] ^= 0x10;
+    }
+    for (size_t at : { HostRunFrame, HostRunFrame + 0x6D0, HostRunFrame + 3714 })
+    {
+        engineImage[at] ^= 0x10;
+        Check(check(All) != nullptr && check(renderwait::AsyncServer) != nullptr, "a changed byte in _Host_RunFrame is refused");
+        Check(check(renderwait::EndFrame | renderwait::QueueFlush) == nullptr, "and does not matter for the other places");
+        engineImage[at] ^= 0x10;
+    }
+    Check(renderwait::CheckSites(vstdlib, matsys, nullptr, &object, renderwait::AsyncServer) != nullptr, "the async server place without engine.dll is refused");
+    Check(renderwait::CheckSites(vstdlib, matsys, nullptr, &object, renderwait::EndFrame | renderwait::QueueFlush) == nullptr, "the others do not need it");
     vtable[Slot] = vstdlib + 0x8730;
-    Check(renderwait::CheckSites(vstdlib, matsys, &object) != nullptr, "another function in the slot is refused");
+    Check(check(All) != nullptr, "another function in the slot is refused");
     vtable[Slot] = vstdlib + YieldWait;
-    PoolObject other{ reinterpret_cast<void**>(vstdlib + 0x37330) };
-    Check(renderwait::CheckSites(vstdlib, matsys, &other) != nullptr, "a pool of another class is refused");
-    Check(renderwait::CheckSites(vstdlib, matsys, nullptr) != nullptr, "no pool is refused");
+    PoolObject otherPool{ reinterpret_cast<void**>(vstdlib + 0x37330) };
+    Check(renderwait::CheckSites(vstdlib, matsys, engineImage, &otherPool, All) != nullptr, "a pool of another class is refused");
+    Check(renderwait::CheckSites(vstdlib, matsys, engineImage, nullptr, All) != nullptr, "no pool is refused");
 
     // the hook needs the frame loop's window: refused without it, goes in and comes out with it
-    Check(renderwait::Install(vstdlib, matsys, &object, GetCurrentThreadId()) != nullptr, "without the frame loop nothing is hooked");
+    Check(renderwait::Install(vstdlib, matsys, engineImage, &object, GetCurrentThreadId(), All) != nullptr, "without the frame loop nothing is hooked");
     G64Core core{};
     DWORD old;
     VirtualProtect(engineImage, 0x1000, PAGE_EXECUTE_READWRITE, &old);
@@ -141,11 +174,13 @@ static void TestRenderWaitSites(unsigned char* engineImage)
     Check(why == nullptr, why ? why : "the frame loop goes in");
     if (!why)
     {
-        Check(renderwait::Install(vstdlib, matsys, &object, GetCurrentThreadId()) == nullptr && vtable[Slot] != vstdlib + YieldWait,
+        Check(renderwait::Install(vstdlib, matsys, engineImage, &object, GetCurrentThreadId(), All) == nullptr && vtable[Slot] != vstdlib + YieldWait,
               "the slot points to the hook");
-        Check(renderwait::Install(vstdlib, matsys, &object, GetCurrentThreadId()) != nullptr, "a second install is refused");
+        Check(renderwait::Install(vstdlib, matsys, engineImage, &object, GetCurrentThreadId(), All) != nullptr, "a second install is refused");
         renderwait::Remove();
         Check(vtable[Slot] == vstdlib + YieldWait, "Remove puts the original back");
+        Check(renderwait::Install(vstdlib, matsys, engineImage, &object, GetCurrentThreadId(), renderwait::QueueFlush) == nullptr, "one place alone goes in");
+        renderwait::Remove();
         Remove();
     }
     VirtualFree(vstdlib, 0, MEM_RELEASE);
@@ -166,6 +201,15 @@ static void TestPassSites()
         Check(passjobs::CheckSites(client) != nullptr, "a changed byte is refused");
         client[at] ^= 0x10;
     }
+    // the engine's own loop, the begin and end of the model cache lock, the shadow worker, and the three calls that build the processors
+    for (size_t at : { size_t(0x19BB00), size_t(0x19BB00) + 117, size_t(0x1A4390), size_t(0x1A4390) + 16, size_t(0x1A41F0), size_t(0x1A41F0) + 10,
+                       size_t(0x223400), size_t(0x223400) + 54, size_t(0x1A762B) + 1, size_t(0x21C210) + 2, size_t(0x21C282) + 4 })
+    {
+        client[at] ^= 0x10;
+        Check(passjobs::CheckSites(client) != nullptr, "a changed byte in a function or call the passes depend on is refused");
+        client[at] ^= 0x10;
+    }
+    Check(passjobs::CheckSites(client) == nullptr, "and the build is accepted again once restored");
     DWORD old;
     VirtualProtect(client, 0x1000, PAGE_EXECUTE_READWRITE, &old);
     G64Core core{};
@@ -288,6 +332,9 @@ struct FakeEngine
     int passItemsPerFrame = 0;
     bool passResultsComplete = true;
     uint64_t renderWaits = 0;
+    bool waitInLua = false;                      // a wait inside the Lua section: a full render queue that a draw call flushes
+    uint64_t waitsInLua = 0, offersAfter = 0;
+    bool waitOutsideLua = false;                 // a wait between Lua and the pass: the listen server's job
 };
 
 // The collector's real handover, with a step that checks nobody else is in Lua.
@@ -296,7 +343,7 @@ namespace fakelua
 static FakeEngine* g_engine;
 static std::atomic<int> g_steps, g_inStep;
 static lua_State* State() { return reinterpret_cast<lua_State*>(16); }
-static int Ready(lua_State*) { return 1; }
+static int Ready(lua_State*) { return g_engine->gameInLua.load() == 0; }    // outside Lua only, as gmod_gcoff_ready says
 static int Step(lua_State*)
 {
     g_inStep++;
@@ -341,7 +388,15 @@ static void FakeStages(void* c, uint64_t frame, float)
     if (fakelua::g_inStep.load()) e->luaOverlaps++;              // a step still running as the game thread enters Lua
     for (int i = 0; i < e->jobsPerFrame; i++) e->jobs->Submit(FakeJob, e);
     Spin(300);
+    if (e->idle && e->waitInLua)
+    {
+        const uint64_t before = e->idle->Offers();
+        e->idle->Around(1.0, [] { Spin(150); return 0; });
+        e->waitsInLua++;
+        e->offersAfter += e->idle->Offers() - before;     // must stay 0: Lua is running
+    }
     e->gameInLua--;
+    if (e->idle && e->waitOutsideLua) e->idle->Around(1.0, [] { Spin(150); return 0; });
     if (e->passItemsPerFrame) FakePass(e);
     if (e->idle) { e->renderWaits++; e->idle->Around(2.0, [] { Spin(600); return 0; }); }   // the render thread finishing the previous frame
     if (e->autoRender && frame > 1) { e->rendered = frame - 1; e->pacer->RenderDone(frame - 1); }
@@ -373,6 +428,7 @@ static void TestLoop()
         IdleWindow idle(core, gc, FakeSleep);
         FrameLoop loop(FakeStagesFor(e), pacer, idle, jobs);
         e.idle = &idle; e.passItemsPerFrame = 24;            // a bone pass and the render-thread wait in every frame
+        e.waitInLua = true; e.waitOutsideLua = true;         // and a flush wait inside Lua, a server wait outside it
         Clock clock{ 0, 0, 0, e.target };
         constexpr int Frames = 40;
         bool jobsComplete = true, turnBack = true;
@@ -397,8 +453,9 @@ static void TestLoop()
         Check(ordered && begins == Frames && stages == Frames, "per frame: limiter, begin, stages, in that order");
         Check(jobsComplete && e.jobsDone == Frames * e.jobsPerFrame, "the jobs a frame submitted are done when it ends");
         Check(idle.Waits() > 0 && clock.previous == clock.current, "the limiter waited, and the frame's time moved on");
-        Check(idle.Offers() == idle.Waits() + e.renderWaits && static_cast<uint64_t>(gcworker::g_offers) == idle.Offers(),
-              "every wait, the limiter's and the render thread's, offered the idle work");
+        Check(idle.Offers() == idle.Waits() + e.renderWaits + Frames && static_cast<uint64_t>(gcworker::g_offers) == idle.Offers(),
+              "every wait outside Lua, the limiter's, the render thread's and the server's, offered the idle work");
+        Check(e.waitsInLua == Frames && e.offersAfter == 0, "a wait inside Lua (a queue flush from a draw call) offered nothing");
         Check(e.renderWaits == Frames, "the render-thread wait ran once per frame");
         Check(e.passItems == Frames * e.passItemsPerFrame && e.passResultsComplete, "every bone pass was done before its results were read");
         Check(e.passOverlaps == 0 && e.passBegins > 0, "no collector step ran while a pass was running");
@@ -478,8 +535,11 @@ namespace passtest
 static std::atomic<int> g_begins, g_ends, g_active;
 static std::atomic<int> g_maxActive;
 static std::vector<std::atomic<int>>* g_counts;
+static thread_local bool t_inShare;      // between this thread's begin and end
+static std::atomic<int> g_outsideShare;  // items run by a thread that had not called begin
 static void Work(void** item)
 {
+    if (!t_inShare) g_outsideShare++;
     const int now = ++g_active;
     int seen = g_maxActive.load();
     while (now > seen && !g_maxActive.compare_exchange_weak(seen, now)) {}
@@ -487,8 +547,8 @@ static void Work(void** item)
     Spin(50);
     --g_active;
 }
-static void Begin() { g_begins++; }
-static void End() { g_ends++; }
+static void Begin() { g_begins++; t_inShare = true; Spin(30); }   // a lock that takes a moment, as the frame lock can
+static void End() { g_ends++; t_inShare = false; }
 }
 
 static void TestPassJobs()
@@ -510,6 +570,23 @@ static void TestPassJobs()
     Check(passtest::g_begins == passtest::g_ends && passtest::g_begins >= 1 && passtest::g_begins <= 3,
           "begin and end ran once per participating thread");
     Check(passtest::g_maxActive <= 3, "never more threads than the workers and the caller");
+    Check(passtest::g_outsideShare == 0, "no item was claimed before its thread's begin ran");
+
+    // a scheduler with many workers: the model cache has four frame locks, so a pass uses four threads at most, the caller among them
+    {
+        const uint64_t jobsBefore = passjobs::ReadStats().jobs;
+        for (auto& c : counts) c = 0;
+        passjobs::RunPass(core, 12, processor, items.data(), Items, 0x7FFFFFFF);
+        bool all = true;
+        for (auto& c : counts) all &= c == 1;
+        Check(all && passjobs::ReadStats().jobs - jobsBefore == 3, "twelve workers: three helper jobs and the caller, one item each time");
+        const uint64_t before2 = passjobs::ReadStats().jobs;
+        passjobs::RunPass(core, 12, processor, items.data(), 3, 0x7FFFFFFF);
+        Check(passjobs::ReadStats().jobs - before2 == 2, "three items: two helpers");
+        passjobs::RunPass(core, 12, processor, items.data(), 200, 2);
+        Check(passjobs::ReadStats().jobs - before2 == 4, "a thread limit of 2 means two helpers");
+        for (auto& c : counts) c = 0;
+    }
 
     passtest::g_maxActive = 0;
     for (auto& c : counts) c = 0;

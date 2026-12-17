@@ -11,7 +11,17 @@ namespace passjobs
 namespace
 {
 const enginepatch::FunctionSite ParallelProcess = { 0x1A51B0, 550, 0x3600C39D62D574F6 };
-constexpr int MaxJobsPerPass = 32;
+// What the processors hand to ParallelProcess is proved by the functions they name and by the three calls (docs/engine-frame.md, 11).
+const enginepatch::FunctionSite ProcessorLoop = { 0x19BB00, 118, 0xD8B0ED2BB4C0F0DD };    // the engine's own per-thread loop: the layout this file mirrors
+const enginepatch::FunctionSite BoneBegin = { 0x1A4390, 17, 0xB0A842E677CE3E66 };         // IMDLCache::BeginLock through the global (datacache slot 26)
+const enginepatch::FunctionSite BoneEnd = { 0x1A41F0, 17, 0x900A42B767649097 };           // IMDLCache::EndLock (slot 27)
+const enginepatch::FunctionSite ShadowWorker = { 0x223400, 55, 0xB3F99DE4D2ABA8C4 };      // IClientRenderable::SetupBones(NULL, -1, -1, curtime); no begin, no end
+constexpr size_t CallSites[] = { 0x1A762B, 0x21C210, 0x21C282 };                          // every caller of ParallelProcess
+
+// The model cache's frame lock is a record per thread, taken from four the section made when it was built
+// (datacache.dll CDataCacheSection constructor, 5468 to 5594). A fifth thread inside BeginLock sleeps 1 ms
+// and tries again until another ends its lock, so a pass uses four threads at most, the caller among them.
+constexpr int MaxParticipants = 4;
 
 struct Pass
 {
@@ -21,16 +31,17 @@ struct Pass
     std::atomic<uint64_t> next{ 0 };
 };
 
-// One thread's share: items taken one at a time until none is left. A thread that finds nothing
-// does not call begin and end, as in the engine.
+// One thread's share, in the order of the engine's loop (client.dll 19BB00): a thread that finds
+// nothing left does not call begin and end; otherwise begin comes first and only then does it
+// claim an item, so a thread held up in begin (the frame lock) never sits on an item the others
+// could run. Items are taken one at a time until none is left.
 void RunShare(void* ctx)
 {
     Pass& pass = *static_cast<Pass*>(ctx);
-    uint64_t i = pass.next.fetch_add(1, std::memory_order_relaxed);
-    if (i >= pass.count) return;
+    if (pass.next.load(std::memory_order_relaxed) >= pass.count) return;
     if (pass.processor->begin) pass.processor->begin();
-    do pass.processor->work(&pass.items[i]);
-    while ((i = pass.next.fetch_add(1, std::memory_order_relaxed)) < pass.count);
+    for (uint64_t i; (i = pass.next.fetch_add(1, std::memory_order_relaxed)) < pass.count;)
+        pass.processor->work(&pass.items[i]);
     if (pass.processor->end) pass.processor->end();
 }
 
@@ -51,7 +62,7 @@ void RunPass(const G64Core& core, int workers, const Processor& processor, void*
 {
     if (!count) return;
     Pass pass{ &processor, items, count };
-    const int jobs = std::max(0, std::min({ static_cast<int>(count) - 1, workers, maxThreads, MaxJobsPerPass }));
+    const int jobs = std::max(0, std::min({ static_cast<int>(count) - 1, workers, maxThreads, MaxParticipants - 1 }));
     G64Counter done{};
     for (int i = 0; i < jobs; i++) core.Submit(RunShare, &pass, G64_FRAME, &done);
     RunShare(&pass);                        // the calling thread takes a share too
@@ -65,6 +76,10 @@ const char* CheckSites(const unsigned char* client)
 {
     if (!client) return "client.dll is not loaded";
     if (!enginepatch::MatchesBuild(client, ParallelProcess)) return "ParallelProcess differs from the known build (or is already hooked)";
+    for (const enginepatch::FunctionSite* f : { &ProcessorLoop, &BoneBegin, &BoneEnd, &ShadowWorker })
+        if (!enginepatch::MatchesBuild(client, *f)) return "a function the passes run (loop, begin, end or shadow worker) differs from the known build";
+    for (size_t site : CallSites)
+        if (!enginepatch::CallsFunction(client, site, ParallelProcess.rva)) return "a caller of ParallelProcess is not where it was";
     return nullptr;
 }
 
