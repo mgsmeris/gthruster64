@@ -125,6 +125,7 @@ struct Vertex
     uint8_t boneIndices[4];       // g64shaders: index of bone 0, 1, 2
     uint8_t boneIndicesD3D[4];    // the stock D3DCOLOR order: bytes 2, 1, 0 are bones 0, 1, 2
     float tangentUserData[4];     // the stock tangent: S and the sign of the binormal (cross(normal, S) * w is T)
+    float posFlex[4];             // the stock flex stream POSITION1: w is the wrinkle weight (before the model's scale)
     // A particle card corner (spritecard_vsxx.fxc's VS_INPUT): the stock TEXCOORD0 to 7
     float card0[4], card1[4], cardParms[4], cardCorner[2], card2[4], sequence0[4], sequence1[4], sequenceParms[4];
 };
@@ -145,13 +146,15 @@ std::array<Vertex, 6> MakeQuad()
         const Corner& c = corners[i];
         const uint8_t baked[3] = { uint8_t(70 + 60 * (c.x > 0)), uint8_t(100 + 40 * (c.y > 0)), uint8_t(150 - 50 * (c.x > 0)) };
         const float weights[4][2] = { { 1.0f, 0.0f }, { 0.2f, 0.5f }, { 0.3f, 0.3f }, { 0.0f, 1.0f } };
+        const float wrinkles[4] = { -0.9f, 0.4f, 0.0f, 0.7f };
         float nx = c.x * 0.45f, ny = c.y * 0.35f, nz = -1.0f;
         const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
         v[i] = { { c.x, c.y, 0.5f + 0.2f * c.x + 0.1f * c.y }, { nx / len, ny / len, nz / len }, { c.c[0], c.c[1], c.c[2], c.c[3] },
                  { (c.x + 1) * 0.5f, (1 - c.y) * 0.5f }, { (c.x + 1) * 0.5f * 0.9f + 0.05f, (1 - c.y) * 0.5f * 0.9f + 0.05f },
                  { 0.8f, 0.6f, 0 }, { -0.6f, 0.8f, 0 }, { 0.08f, 0.02f },
                  { baked[0], baked[1], baked[2], 0 }, { baked[0] / 255.0f, baked[1] / 255.0f, baked[2] / 255.0f },
-                 { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 }, { 0.8f, 0.6f, 0, -1.0f } };
+                 { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 }, { 0.8f, 0.6f, 0, -1.0f },
+                 { 0, 0, 0, wrinkles[i] } };
     }
     // Card data: the four corners of one particle each, with frame blend, rotation, radius and yaw varying so that the corners differ.
     const float cornerIds[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
@@ -878,6 +881,7 @@ void InputElementsFor(uint32_t attributes, std::vector<D3D12_INPUT_ELEMENT_DESC>
     if (attributes & g64::VertexTexCoord2) add("TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv2));
     if (attributes & g64::VertexTangentS) add("TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentS));
     if (attributes & g64::VertexTangentT) add("BINORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentT));
+    if (attributes & g64::VertexWrinkle) add("TEXCOORD", 3, DXGI_FORMAT_R32_FLOAT, offsetof(Vertex, posFlex) + 3 * sizeof(float));
     if (attributes & g64::VertexStaticLight) add("COLOR", 1, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, staticLight));
     if (attributes & g64::VertexParticleCard)
     {
@@ -1075,7 +1079,8 @@ Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
                 auto add = [&](DXGI_FORMAT format, UINT offset) {
                     elements.push_back({ name, index, format, 0, offset, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
                 };
-                if (n == "POSITION") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, position));
+                if (n == "POSITION" && index == 1) add(DXGI_FORMAT_R32G32B32A32_FLOAT, offsetof(Vertex, posFlex));
+                else if (n == "POSITION") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, position));
                 else if (n == "NORMAL") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, normal));
                 else if (n == "COLOR" && index == 0) add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
                 else if (n == "COLOR" && index == 1) add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, specular));
@@ -1536,6 +1541,7 @@ struct GenericSpec
     bool phong = false, phongTintSet = false, fresnelRangesSet = false, rimLight = false, rimMask = false;
     bool baseAlphaPhongMask = false, invertPhongMask = false, phongAlbedoTint = false;
     uint64_t phongExponentTexture = 0, phongWarp = 0;
+    uint64_t wrinkle = 0, stretch = 0, bumpWrinkle = 0, bumpStretch = 0;   // the skin shader's wrinkle maps
     float phongExponent = 0, phongExponentFactor = 0, phongBoost = 1, phongTint[3] = { 0, 0, 0 }, fresnelRanges[3] = { 0, 0.5f, 1 };
     float rimExponent = 4, rimBoost = 1, envmapFresnel = 0;
     int detailMode = 0;
@@ -1562,6 +1568,10 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     if (s.lightWarp) SetTexture(p, "lightwarptexture", s.lightWarp, images);
     if (s.phongExponentTexture) SetTexture(p, "phongexponenttexture", s.phongExponentTexture, images);
     if (s.phongWarp) SetTexture(p, "phongwarptexture", s.phongWarp, images);
+    if (s.wrinkle) SetTexture(p, "compress", s.wrinkle, images);
+    if (s.stretch) SetTexture(p, "stretch", s.stretch, images);
+    if (s.bumpWrinkle) SetTexture(p, "bumpcompress", s.bumpWrinkle, images);
+    if (s.bumpStretch) SetTexture(p, "bumpstretch", s.bumpStretch, images);
     if (s.phong)
     {
         SetParam(p, "phong", { 1.0f });
@@ -1764,17 +1774,20 @@ std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment
     const bool phongTintMap = hasExponentMap && s.phongAlbedoTint;
     const bool fastPath = !hasBump && !hasExponentMap && !phongTintMap && !s.phongWarp && !s.rimLight && !hasDetail &&
                           (s.baseAlphaPhongMask || !baseTranslucent) && !selfIllum && !blendTint;
+    const bool baseWrinkle = s.wrinkle && s.stretch, bumpWrinkle = hasBump && s.bumpWrinkle && s.bumpStretch;
+    const bool wrinkleMap = baseWrinkle || bumpWrinkle;
     const bool heightFog = env.fog == Environment::Fog::Height;
     r.vsDefines = { "DECAL=0", "USE_STATIC_CONTROL_FLOW=0", "COMPRESSED_VERTS=0", "DOWATERFOG=0", Flag("SKINNING", env.skinned), "LIGHTING_PREVIEW=0",
                     "MORPHING=0", DefineValue("NUM_LIGHTS", env.dynamicLights) };
     r.psDefines = { "CONVERT_TO_SRGB=0", Flag("CUBEMAP", hasEnvmap), Flag("SELFILLUM", selfIllum), Flag("SELFILLUMFRESNEL", fresnel), "FLASHLIGHT=0",
-                    Flag("LIGHTWARPTEXTURE", s.lightWarp), Flag("PHONGWARPTEXTURE", s.phongWarp), "WRINKLEMAP=0",
+                    Flag("LIGHTWARPTEXTURE", s.lightWarp), Flag("PHONGWARPTEXTURE", s.phongWarp), Flag("WRINKLEMAP", wrinkleMap),
                     "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), Flag("DETAILTEXTURE", hasDetail), Flag("RIMLIGHT", s.rimLight),
                     "FLASHLIGHTDEPTHFILTERMODE=0", Flag("FASTPATH_NOBUMP", fastPath), Flag("BLENDTINTBYBASEALPHA", blendTint),
                     Flag("WRITEWATERFOGTODESTALPHA", heightFog && env.waterFogToAlpha), Flag("PIXELFOGTYPE", heightFog), DefineValue("NUM_LIGHTS", env.dynamicLights),
                     Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha), "FLASHLIGHTSHADOWS=0", Flag("PHONG_USE_EXPONENT_FACTOR", s.phongExponentFactor != 0) };
 
     SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 3, 0, 1, 0, 0);   // cFlexScale: no position deltas, the wrinkle weight unscaled
     SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
     SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
     SetRegister(r.vs, 52, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
@@ -1826,6 +1839,13 @@ std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment
     if (s.lightWarp) r.textures.push_back({ 2, s.lightWarp, false, false });
     r.textures.push_back({ 3, hasBump ? s.bump : PoolFlatBump, false, false });
     if (!fastPath) r.textures.push_back({ 7, hasExponentMap ? s.phongExponentTexture : PoolWhite, false, false });
+    if (wrinkleMap)
+    {
+        r.textures.push_back({ 9, baseWrinkle ? s.wrinkle : s.base, true, false });
+        r.textures.push_back({ 10, baseWrinkle ? s.stretch : s.base, true, false });
+        r.textures.push_back({ 11, bumpWrinkle ? s.bumpWrinkle : (hasBump ? s.bump : PoolFlatBump), false, false });
+        r.textures.push_back({ 12, bumpWrinkle ? s.bumpStretch : (hasBump ? s.bump : PoolFlatBump), false, false });
+    }
     if (hasEnvmap) r.textures.push_back({ 8, s.envmap, !env.hdr, true });
     if (hasDetail) r.textures.push_back({ 13, s.detail, s.detailMode != 0, false });
     if (selfIllum && !fresnel) r.textures.push_back({ 14, PoolBlack, false, false });
@@ -2982,6 +3002,15 @@ int main(int argc, char** argv)
             s = {}; s.name = "bump_height_fog_water_alpha"; s.vertexLit = true; s.bump = PoolBump; s.env.fog = Environment::Fog::Height; s.env.waterFogToAlpha = true; s.env.dynamicLights = 1;
             specs.push_back(s);
             s = {}; s.name = "skin_phong_bump"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 20.0f; s.env.dynamicLights = 2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_wrinkle_base_and_bump"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 20.0f; s.env.dynamicLights = 2;
+            s.wrinkle = PoolDetail; s.stretch = PoolBase2; s.bumpWrinkle = PoolBump2; s.bumpStretch = PoolBump;
+            specs.push_back(s);
+            s = {}; s.name = "skin_wrinkle_base_only"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 12.0f; s.env.dynamicLights = 1; s.env.skinned = true;
+            s.wrinkle = PoolDetail; s.stretch = PoolBase2;
+            specs.push_back(s);
+            s = {}; s.name = "skin_wrinkle_bump_only_fast_path"; s.vertexLit = true; s.phong = true; s.baseAlphaPhongMask = true; s.base = PoolBaseOpaque; s.bump = PoolBump;
+            s.bumpWrinkle = PoolBump2; s.bumpStretch = PoolBump2; s.env.dynamicLights = 2;
             specs.push_back(s);
             s = {}; s.name = "skin_phong_exponent_map"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.env.dynamicLights = 3;
             specs.push_back(s);

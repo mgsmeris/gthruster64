@@ -110,6 +110,7 @@ enum VertexAttribute : uint32_t
     VertexTexCoord2 = 1u << 9,     // float2 TEXCOORD2: the step between the three lightmaps of a bumped surface
     VertexParticleCard = 1u << 10, // a particle card corner: float4 TEXCOORD0, TEXCOORD1, TEXCOORD2, float2 TEXCOORD3, float4 TEXCOORD4
     VertexParticleSecondSequence = 1u << 11,   // float4 TEXCOORD5, TEXCOORD6, TEXCOORD7
+    VertexWrinkle = 1u << 12,      // float TEXCOORD3: the flexed wrinkle weight (the stock flex stream's w times the model's wrinkle flex scale)
 };
 
 enum class BlendMode : uint8_t

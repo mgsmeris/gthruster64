@@ -1,11 +1,11 @@
 // VertexLitGeneric with phong and rim light: port of skin_vs20.fxc and skin_ps20b.fxc without the
-// flashlight pass, wrinkle maps and morphing. Every player and NPC model with phong uses this shader.
+// flashlight pass and the morph targets (the wrinkle weight of a flexed model arrives as a vertex attribute). Every player and NPC model with phong uses this shader.
 // The vertex shader passes the tangent space and the per-light attenuation; the pixel shader lights
 // with up to four lights, the ambient cube, a phong highlight and an optional rim light.
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, SELFILLUM, SELFILLUMFRESNEL, LIGHTWARPTEXTURE,
 // PHONGWARPTEXTURE, DETAILTEXTURE, RIMLIGHT, FASTPATH_NOBUMP,
-// PHONG_USE_EXPONENT_FACTOR. The detail blend mode, $blendtintbybasealpha and the alpha test are material
+// PHONG_USE_EXPONENT_FACTOR, WRINKLEMAP. The detail blend mode, $blendtintbybasealpha and the alpha test are material
 // constants, which keeps the number of shaders down.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
@@ -17,6 +17,12 @@ Texture2D<float4> g_specularWarp : register(t1);
 Texture2D<float4> g_diffuseWarp : register(t2);
 Texture2D<float4> g_normalMap : register(t3);
 Texture2D<float4> g_specularExponent : register(t7);
+#if WRINKLEMAP
+Texture2D<float4> g_wrinkle : register(t9);
+Texture2D<float4> g_stretch : register(t10);
+Texture2D<float4> g_normalWrinkle : register(t11);
+Texture2D<float4> g_normalStretch : register(t12);
+#endif
 TextureCube<float4> g_envmap : register(t8);
 Texture2D<float4> g_detail : register(t13);
 Texture2D<float4> g_selfIllumMask : register(t14);
@@ -25,6 +31,12 @@ SamplerState g_specularWarpSampler : register(s1);
 SamplerState g_diffuseWarpSampler : register(s2);
 SamplerState g_normalMapSampler : register(s3);
 SamplerState g_specularExponentSampler : register(s7);
+#if WRINKLEMAP
+SamplerState g_wrinkleSampler : register(s9);
+SamplerState g_stretchSampler : register(s10);
+SamplerState g_normalWrinkleSampler : register(s11);
+SamplerState g_normalStretchSampler : register(s12);
+#endif
 SamplerState g_envmapSampler : register(s8);
 SamplerState g_detailSampler : register(s13);
 SamplerState g_selfIllumMaskSampler : register(s14);
@@ -36,6 +48,9 @@ struct VsInput
     float2 baseUv : TEXCOORD0;
     float3 tangentS : TANGENT;
     float3 tangentT : BINORMAL;
+#if WRINKLEMAP
+    float wrinkleWeight : TEXCOORD3;      // the flexed wrinkle: negative compresses, positive stretches
+#endif
 #if SKINNING
     float4 boneWeights : BLENDWEIGHT;
     uint4 boneIndices : BLENDINDICES;
@@ -52,6 +67,9 @@ struct VsOutput
     float3 tangentSpaceRow1 : TEXCOORD4; // (tangent, binormal, normal) of each world axis
     float3 tangentSpaceRow2 : TEXCOORD5;
     float4 worldPosProjZ : TEXCOORD6;
+#if WRINKLEMAP
+    float wrinkleWeight : TEXCOORD7;
+#endif
 };
 
 [RootSignature(G64_ROOT_SIGNATURE)]
@@ -84,6 +102,9 @@ VsOutput VSMain(VsInput v)
     o.baseDetailUv.xy = TransformTexCoord(v.baseUv, g_material.baseTransform);
     o.baseDetailUv.zw = TransformTexCoord(v.baseUv, g_material.detailTransform);
 
+#if WRINKLEMAP
+    o.wrinkleWeight = v.wrinkleWeight;
+#endif
     o.tangentSpaceRow0 = float3(worldTangentS.x, worldTangentT.x, worldNormal.x);
     o.tangentSpaceRow1 = float3(worldTangentS.y, worldTangentT.y, worldNormal.y);
     o.tangentSpaceRow2 = float3(worldTangentS.z, worldTangentT.z, worldNormal.z);
@@ -168,7 +189,17 @@ float4 PSMain(VsOutput i) : SV_Target0
     float3 worldPos = i.worldPosProjZ.xyz;
     float projZ = i.worldPosProjZ.w;
 
+#if WRINKLEMAP
+    float wrinkleAmount = saturate(-i.wrinkleWeight);
+    float stretchAmount = saturate(i.wrinkleWeight);
+    float textureAmount = 1.0f - wrinkleAmount - stretchAmount;
+#endif
     float4 baseColor = g_baseTexture.Sample(g_baseSampler, i.baseDetailUv.xy);
+#if WRINKLEMAP
+    // The blend leaves the alpha channel to the base texture.
+    baseColor.rgb = textureAmount * baseColor.rgb + wrinkleAmount * g_wrinkle.Sample(g_wrinkleSampler, i.baseDetailUv.xy).rgb +
+                    stretchAmount * g_stretch.Sample(g_stretchSampler, i.baseDetailUv.xy).rgb;
+#endif
 #if DETAILTEXTURE
     float4 detailColor = g_detail.Sample(g_detailSampler, i.baseDetailUv.zw);
     baseColor = TextureCombine(baseColor, detailColor, (int)g_material.specularExponent.y, g_material.selfIllumTintDetailBlend.w);
@@ -181,6 +212,10 @@ float4 PSMain(VsOutput i) : SV_Target0
     float3 rimAmbientCubeColor = g_lighting.lightState.y != 0 ? PixelAmbientLight(eyeDir) : float3(0, 0, 0);
 
     float4 normalTexel = g_normalMap.Sample(g_normalMapSampler, i.baseDetailUv.xy);
+#if WRINKLEMAP
+    normalTexel = textureAmount * normalTexel + wrinkleAmount * g_normalWrinkle.Sample(g_normalWrinkleSampler, i.baseDetailUv.xy) +
+                  stretchAmount * g_normalStretch.Sample(g_normalStretchSampler, i.baseDetailUv.xy);
+#endif
 #if FASTPATH_NOBUMP
     float3 tangentSpaceNormal = float3(0, 0, 1);
     float specularMask = baseColor.a;

@@ -80,10 +80,10 @@ const ParamDesc kParams[] = {
     { "rimlightboost", ParamType::Float, { 1, 0, 0, 0 } },
     { "rimmask", ParamType::Bool, {} },
     { "envmapfresnel", ParamType::Float, {} },
-    { "wrinkle", ParamType::Texture, {} },
+    { "compress", ParamType::Texture, {} },
     { "stretch", ParamType::Texture, {} },
-    { "normalwrinkle", ParamType::Texture, {} },
-    { "normalstretch", ParamType::Texture, {} },
+    { "bumpcompress", ParamType::Texture, {} },
+    { "bumpstretch", ParamType::Texture, {} },
 };
 static_assert(std::size(kParams) == GenericParamCount);
 

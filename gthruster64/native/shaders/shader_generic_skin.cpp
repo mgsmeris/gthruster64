@@ -1,7 +1,7 @@
 // VertexLitGeneric with phong: the C++ half of skin_dx9_helper.cpp (the Source SDK's stdshaders) on the
 // Direct3D 12 types, for the pass without the flashlight. The stock helper sends every material with
 // $phong (and a normal map or a light warp) to the skin shader; so does this. Not ported (the stock
-// shader draws these): wrinkle maps and the flashlight pass.
+// shader draws these): the flashlight pass.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_generic.h"
 
@@ -16,6 +16,8 @@ enum SkinAxis : size_t
     // pixel shader
     AxisCubemap, AxisSelfIllum, AxisSelfIllumFresnel, AxisLightWarp, AxisPhongWarp, AxisDetail, AxisRimLight,
     AxisFastPathNoBump, AxisExponentFactor,
+    // vertex and pixel shader
+    AxisWrinkleMap,
     // vertex shader
     AxisSkinning
 };
@@ -30,6 +32,7 @@ const ComboAxis kSkinAxes[] = {
     { "RIMLIGHT", 1, 2 },
     { "FASTPATH_NOBUMP", 1, 2 },
     { "PHONG_USE_EXPONENT_FACTOR", 1, 2 },
+    { "WRINKLEMAP", 1, 3 },
     { "SKINNING", 1, 1 },
 };
 
@@ -62,8 +65,7 @@ bool WantsGenericSkin(const MaterialParams& p, const ShaderConfig& config)
 
 bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out)
 {
-    if (p[Wrinkle].texture != 0 || p[Stretch].texture != 0 || p[NormalWrinkle].texture != 0 || p[NormalStretch].texture != 0 ||
-        p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
+    if (p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
         return false;
 
     const bool hasBump = p[BumpMap].texture != 0;
@@ -75,6 +77,12 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     // $albedo replaces $basetexture when there is a normal map (InitParamsSkin_DX9).
     const ParamValue& base = (hasBump && p[Albedo].texture != 0 && p[BaseTexture].texture != 0) ? p[Albedo] : p[BaseTexture];
     const bool hasBase = base.texture != 0;
+
+    // A wrinkle map needs a compressed and a stretched texture; a bumped one blends the base texture with itself when
+    // only the normal map wrinkles, and the normal map with itself when only the base texture does.
+    const bool baseWrinkle = hasBase && p[Wrinkle].texture != 0 && p[Stretch].texture != 0;
+    const bool bumpWrinkle = hasBump && p[NormalWrinkle].texture != 0 && p[NormalStretch].texture != 0;
+    const bool wrinkleMap = baseWrinkle || bumpWrinkle;
 
     // InitSkin_DX9: the alpha channel keeps its self-illumination uses only through a fresnel or a mask.
     bool selfIllum = p[SelfIllum].v[0] != 0;
@@ -108,7 +116,7 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     out.translucent = p[Translucent].v[0] != 0 || blend != BlendMode::None;
     PreparedPass& pass = out.passes[0];
     pass.program = Program::GenericSkin;
-    pass.vertexAttributes = VertexPosition | VertexNormal | VertexTexCoord0 | VertexTangentS | VertexTangentT;
+    pass.vertexAttributes = VertexPosition | VertexNormal | VertexTexCoord0 | VertexTangentS | VertexTangentT | (wrinkleMap ? VertexWrinkle : 0);
 
     ComboPacker combo(kSkinAxes);
     combo.Set(AxisCubemap, hasEnvmap);
@@ -120,6 +128,7 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
     combo.Set(AxisRimLight, rimLight);
     combo.Set(AxisFastPathNoBump, fastPath);
     combo.Set(AxisExponentFactor, exponentFactor != 0.0f);
+    combo.Set(AxisWrinkleMap, wrinkleMap);
     pass.combo = combo.Key();
 
     FillGenericPassState(p, blend, fullyOpaque, pass);
@@ -197,6 +206,30 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, Pre
         AddTexture(pass, G64_SKIN_TEXTURE_BASE, base, uint32_t(p[Frame].v[0]), true);
     else
         AddStandardTexture(pass, G64_SKIN_TEXTURE_BASE, StandardTexture::White, true);
+    if (wrinkleMap)
+    {
+        const uint32_t baseFrame = uint32_t(p[Frame].v[0]);
+        const uint32_t bumpFrame = uint32_t(p[BumpFrame].v[0]);
+        const ParamValue& compressed = baseWrinkle ? p[Wrinkle] : base;
+        const ParamValue& stretched = baseWrinkle ? p[Stretch] : base;
+        AddTexture(pass, G64_SKIN_TEXTURE_WRINKLE, compressed, baseFrame, true);
+        AddTexture(pass, G64_SKIN_TEXTURE_STRETCH, stretched, baseFrame, true);
+        if (bumpWrinkle)
+        {
+            AddTexture(pass, G64_SKIN_TEXTURE_NORMALWRINKLE, p[NormalWrinkle], bumpFrame, false);
+            AddTexture(pass, G64_SKIN_TEXTURE_NORMALSTRETCH, p[NormalStretch], bumpFrame, false);
+        }
+        else if (hasBump)
+        {
+            AddTexture(pass, G64_SKIN_TEXTURE_NORMALWRINKLE, p[BumpMap], bumpFrame, false);
+            AddTexture(pass, G64_SKIN_TEXTURE_NORMALSTRETCH, p[BumpMap], bumpFrame, false);
+        }
+        else
+        {
+            AddStandardTexture(pass, G64_SKIN_TEXTURE_NORMALWRINKLE, StandardTexture::FlatNormal, false);
+            AddStandardTexture(pass, G64_SKIN_TEXTURE_NORMALSTRETCH, StandardTexture::FlatNormal, false);
+        }
+    }
     if (hasPhongWarp)
         AddTexture(pass, G64_SKIN_TEXTURE_SPECWARP, p[PhongWarpTexture], 0, false);
     if (p[DiffuseWarp].texture != 0)

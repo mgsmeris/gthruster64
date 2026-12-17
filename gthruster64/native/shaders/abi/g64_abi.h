@@ -329,6 +329,10 @@ G64_STATIC_ASSERT_SIZE(GenericBumpMaterial, 16 * 11);
 #define G64_SKIN_TEXTURE_DIFFUSEWARP 2
 #define G64_SKIN_TEXTURE_BUMPMAP 3
 #define G64_SKIN_TEXTURE_SPECEXPONENT 7
+#define G64_SKIN_TEXTURE_WRINKLE 9         // the compressed base texture (WRINKLEMAP)
+#define G64_SKIN_TEXTURE_STRETCH 10        // the stretched base texture
+#define G64_SKIN_TEXTURE_NORMALWRINKLE 11  // the compressed normal map
+#define G64_SKIN_TEXTURE_NORMALSTRETCH 12  // the stretched normal map
 #define G64_SKIN_TEXTURE_ENVMAP 8          // cube
 #define G64_SKIN_TEXTURE_DETAIL 13
 #define G64_SKIN_TEXTURE_SELFILLUMMASK 14
