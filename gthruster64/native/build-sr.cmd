@@ -10,12 +10,16 @@ if not exist obj\sr mkdir obj\sr
 set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
 cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
 echo built sr
-cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\modeltest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\modeltest.exe /link synchronization.lib || exit /b 1
 echo built modeltest
-cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
 echo built asynctest
+cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
+echo built drawtest
 obj\srtest.exe %*
 if errorlevel 1 exit /b 1
 obj\modeltest.exe
 if errorlevel 1 exit /b 1
 obj\asynctest.exe
+if errorlevel 1 exit /b 1
+obj\drawtest.exe
