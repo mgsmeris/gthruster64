@@ -9,14 +9,14 @@ namespace g64fs {
 
 enum class Subsystem : int { Addon, Gamemode, GameDepot, LegacyAddons, Language };
 
-// The stock objects fill their own tables from the Steam workshop and from files; the vtables of ours are set up once, here.
+// Fills the vtables once; the stock objects fill their own tables from files, the Steam apps interface and the workshop.
 void initSubsystems(FileSystem& files);
 void* subsystemObject(Subsystem which);
 
-// The list of mountable games. The table of the stock object (app ids and names of the games whose content can be mounted) is
-// not recovered, so the list stays empty and a name from mount.cfg matches no entry.
+// The list of mountable games, owned by the GameDepot object (game_depot.cpp).
 class GameDepot {
 public:
+    // Marks the depot whose folder name is `name` as mounted, as the stock slot 4 does for each name of mount.cfg.
     void markMounted(std::string_view name);
 };
 GameDepot& gameDepot();

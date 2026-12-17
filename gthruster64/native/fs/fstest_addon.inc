@@ -1,0 +1,1 @@
+void compareAddon(const SubsystemContext&) {}

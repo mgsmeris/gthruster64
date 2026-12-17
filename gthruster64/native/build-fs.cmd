@@ -9,7 +9,7 @@ if not exist obj mkdir obj
 if not exist obj\fs mkdir obj\fs
 if not exist obj\conform_thunks.obj call "%~dp0build-conform.cmd" || exit /b 1
 set LZMA=..\..\sdk2013\mp\src\utils\lzma\C
-set FS_SOURCES=fs\async.cpp fs\bsp_pack.cpp fs\build_search_paths.cpp fs\exports.cpp fs\file.cpp fs\file_ops.cpp fs\file_system.cpp fs\game_heap.cpp fs\game_memory.cpp fs\gma.cpp fs\io.cpp fs\memory_files.cpp fs\name_table.cpp fs\pack.cpp fs\path.cpp fs\report.cpp fs\search_paths.cpp fs\slots.cpp fs\stdio_layer.cpp fs\subsystems.cpp fs\vpk.cpp
+set FS_SOURCES=fs\async.cpp fs\bsp_pack.cpp fs\build_search_paths.cpp fs\exports.cpp fs\file.cpp fs\file_ops.cpp fs\file_system.cpp fs\game_heap.cpp fs\game_memory.cpp fs\gma.cpp fs\io.cpp fs\memory_files.cpp fs\name_table.cpp fs\pack.cpp fs\path.cpp fs\report.cpp fs\search_paths.cpp fs\slots.cpp fs\stdio_layer.cpp fs\addon.cpp fs\game_depot.cpp fs\gamemode.cpp fs\language.cpp fs\legacy_addons.cpp fs\subsystems.cpp fs\vpk.cpp
 set FS_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I%LZMA%
 rem The SDK's KeyValues class and the tier1 helpers it needs (SDK license, headers kept in the sources). Their C allocation calls are
 rem renamed to game_heap.cpp's, so that every block comes from the game's allocator, and the tier0 and vstdlib imports come from the .def files.

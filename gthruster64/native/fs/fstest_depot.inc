@@ -1,0 +1,1 @@
+void compareGameDepot(const SubsystemContext&) {}

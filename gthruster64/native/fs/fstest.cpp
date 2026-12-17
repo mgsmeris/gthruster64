@@ -1513,6 +1513,7 @@ void runMapScenario(const Api& api, const Tree& tree) {
 // Records the scenario on the stock DLL, replays it on ours.
 void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree);
 void compareBuildSearchPaths(const Api& stockApi, const Api& oursApi, const std::string& binDirectory);
+#include "fstest_subsystems.inc"
 
 void testConformance(Module& ours, const std::string& stockDirectory, const Tree& tree, const std::string& scratchDirectory) {
     section("conformance against the stock DLL");
@@ -1574,6 +1575,8 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
         }
     }
     compareBuildSearchPaths(stockApi, oursApi, stockDirectory);   // last: it replaces the search paths of both DLLs
+    const fs::path installFolder = fs::path(stockDirectory).parent_path().parent_path();
+    if (fs::exists(installFolder / "garrysmod" / "gameinfo.txt")) compareSubsystems({stock, stockApi, oursApi, installFolder, stockDirectory});
 }
 
 // ---------------------------------------------------------------------------------------------
