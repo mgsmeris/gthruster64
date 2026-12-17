@@ -1,0 +1,145 @@
+// Constant buffer layouts and binding slots shared by the C++ side of g64shaders and its HLSL.
+// The same file is included by both languages, so a layout cannot drift between them.
+//
+// Binding model (the root signature is G64_ROOT_SIGNATURE in g64_common.hlsli):
+//   b0 FrameConstants      once per view
+//   b1 ObjectConstants     once per draw (the renderer's per-object upload)
+//   b2 <shader>Material    once per material, built by the shader's Prepare()
+//   b3 LightingConstants   vertex-lit shaders only
+//   b4 BoneConstants       skinned draws only
+//   t0..t15 / s0..s15      one descriptor table each; the slot of every texture is named below
+//
+// Conventions kept from Source because the data arrives that way, not because a binary needs
+// them: row vectors (mul(float4(p, 1), M)), matrices stored row-major, Direct3D clip space.
+#ifndef G64_ABI_H
+#define G64_ABI_H
+
+#ifdef __cplusplus
+#include <cstdint>
+#define G64_ROW_MAJOR
+#define G64_STATIC_ASSERT_SIZE(type, bytes) static_assert(sizeof(type) == (bytes), #type " layout")
+namespace g64
+{
+struct float4 { float x, y, z, w; };
+struct uint4 { uint32_t x, y, z, w; };
+struct float4x4 { float4 row[4]; };
+#else
+#define G64_ROW_MAJOR row_major
+#define G64_STATIC_ASSERT_SIZE(type, bytes)
+#endif
+
+#define G64_MAX_BONES 53      // Source's limit; a bone is a 4x3 matrix
+#define G64_MAX_LIGHTS 4
+#define G64_TEXTURE_SLOTS 16
+
+// Values of ObjectConstants.drawState.x: which pixel fog the draw uses.
+#define G64_FOG_RANGE 0   // distance fog, or none when the frame's fog parameters say so
+#define G64_FOG_HEIGHT 1  // fog below the water plane
+
+struct FrameConstants
+{
+    G64_ROW_MAJOR float4x4 viewProj;
+    float4 eyePosWaterZ;         // xyz camera position, w water plane height
+    float4 fogParams;            // x end / range, y water plane height, z maximum density, w 1 / range
+    float4 fogColor;             // rgb linear fog colour, w 1 / destination alpha depth range
+    float4 lightScale;           // x linear, y lightmap, z environment map, w gamma light scale
+};
+G64_STATIC_ASSERT_SIZE(FrameConstants, 128);
+
+struct ObjectConstants
+{
+    G64_ROW_MAJOR float4x4 world;   // model to world; the fourth row is the translation
+    float4 entityColor;             // render colour and alpha of the entity
+    uint4 drawState;                // x fog type (G64_FOG_*), y write depth to alpha, z write water fog to alpha,
+                                    // w 1 when the pass fades fog toward black (additive passes)
+};
+G64_STATIC_ASSERT_SIZE(ObjectConstants, 96);
+
+struct LightInfo
+{
+    float4 color;        // rgb colour, w 1 for a directional light
+    float4 dir;          // xyz direction, w 1 for a spot light
+    float4 pos;
+    float4 spotParams;   // x exponent, y stop angle cosine 1, z cosine 2, w 1 / (cosine1 - cosine2)
+    float4 atten;        // constant, linear, quadratic
+};
+
+struct LightingConstants
+{
+    float4 ambientCube[6];          // +x -x +y -y +z -z
+    LightInfo lights[G64_MAX_LIGHTS];
+    uint4 lightState;               // x number of dynamic lights
+};
+G64_STATIC_ASSERT_SIZE(LightingConstants, 96 + 4 * 80 + 16);
+
+struct BoneConstants
+{
+    float4 bones[G64_MAX_BONES * 3];   // three rows of a 4x3 matrix per bone
+};
+G64_STATIC_ASSERT_SIZE(BoneConstants, G64_MAX_BONES * 48);
+
+// Per-material constants. Each begins with MaterialCommon.
+struct MaterialCommon
+{
+    float4 tint;         // rgb $color, w $alpha
+    float4 alphaParams;  // x alpha test reference (the pixel is dropped below it when the shader has
+                         // ALPHATEST), y the alpha the lightmapped shaders multiply in a second time
+};
+
+// ---- Sprite ----
+#define G64_SPRITE_TEXTURE_BASE 0
+
+struct SpriteMaterial
+{
+    MaterialCommon common;
+    float4 hdrColorScale;   // x $hdrcolorscale
+};
+G64_STATIC_ASSERT_SIZE(SpriteMaterial, 48);
+
+// ---- LightmappedGeneric and WorldVertexTransition ----
+#define G64_LMG_TEXTURE_BASE 0
+#define G64_LMG_TEXTURE_LIGHTMAP 1
+#define G64_LMG_TEXTURE_ENVMAP 2     // cube
+#define G64_LMG_TEXTURE_BASE2 3
+#define G64_LMG_TEXTURE_DETAIL 4
+#define G64_LMG_TEXTURE_ENVMAPMASK 5
+
+struct LightmappedMaterial
+{
+    MaterialCommon common;
+    float4 envmapTint;           // rgb
+    float4 selfIllumTint;        // rgb
+    float4 envmapParams;         // x contrast, y saturation, z fresnel R(0), w 1 - R(0)
+    float4 detailTintBlend;      // rgb tint, w blend factor
+    float4 baseTransform[2];     // texture coordinate transforms, one row of 2x3 per float4
+    float4 detailTransform[2];
+    float4 envmapMaskTransform[2];
+    float4 vertexState;          // x 1 on the vertex shader fast path (no texture transforms)
+};
+G64_STATIC_ASSERT_SIZE(LightmappedMaterial, 16 * 13);
+
+// ---- UnlitGeneric and VertexLitGeneric (one shader, the stock ones share it too) ----
+#define G64_GENERIC_TEXTURE_BASE 0
+#define G64_GENERIC_TEXTURE_ENVMAP 1       // cube
+#define G64_GENERIC_TEXTURE_DETAIL 2
+#define G64_GENERIC_TEXTURE_ENVMAPMASK 4
+#define G64_GENERIC_TEXTURE_SELFILLUMMASK 11
+
+struct GenericMaterial
+{
+    MaterialCommon common;
+    float4 envmapTintTintReplace;     // rgb envmap tint, w the tint replace factor of $blendtintbybasealpha
+    float4 envmapContrast;            // x contrast
+    float4 envmapSaturationMask;      // rgb saturation, w how much the self-illumination mask replaces base alpha
+    float4 selfIllumTintDetailBlend;  // rgb self-illumination tint, w detail blend factor
+    float4 detailTint;                // rgb
+    float4 baseTransform[2];
+    float4 detailTransform[2];
+    float4 vertexAlpha;               // x 1 when the vertex alpha multiplies the result
+};
+G64_STATIC_ASSERT_SIZE(GenericMaterial, 16 * 12);
+
+#ifdef __cplusplus
+}   // namespace g64
+#endif
+#endif

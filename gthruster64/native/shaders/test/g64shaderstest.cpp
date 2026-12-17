@@ -1,0 +1,1316 @@
+// Offline test of g64shaders.dll.
+//
+//   g64shaderstest [--sdk <stdshaders dir>] [--dump <dir>] [--case <name>]
+//
+// Every case is one material drawn twice into a 64x64 target on the WARP adapter:
+//   - ours: the material goes through the DLL (Prepare, PlanDraw, the DXIL of the pack) and its
+//     own root signature;
+//   - the reference: the stock shader. The SDK's fxc sources are compiled with the combos the
+//     stock C++ would pick (vs_2_0 and ps_2_b, which is what the stock engine builds), the
+//     bytecode goes through sm3hlsl.h to Shader Model 5 (the same path the sa12 backend runs the
+//     game's shaders on, checked against Direct3D 9 by shadereq), and the constants are the
+//     registers the SDK's helper .cpp files fill, written out here from the VMT values.
+// Both read the same vertex buffer and the same textures. The images are compared in 8 bit:
+// a case passes when at most 0.2% of the pixels differ by more than 3 in a channel and none by
+// more than 8.
+//
+// The test also checks that every combo Prepare and PlanDraw reach for the cases is in the pack,
+// and that the ABI structs have the sizes the HLSL expects.
+#define NOMINMAX
+#define _CRT_SECURE_NO_WARNINGS
+#include <windows.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "../g64shaders.h"
+#include "../../sm3hlsl.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+constexpr UINT TargetSize = 64;
+constexpr size_t MaxDraws = 16;
+constexpr float EyePos[3] = { 0.2f, -0.3f, -2.0f };
+constexpr float LightmapScale = 1.5f;
+
+void Check(HRESULT hr, const char* what)
+{
+    if (FAILED(hr))
+    {
+        char text[160];
+        std::snprintf(text, sizeof(text), "%s failed (0x%08lx)", what, static_cast<unsigned long>(hr));
+        throw std::runtime_error(text);
+    }
+}
+
+// ---------------------------------------------------------------------------- scene data
+
+struct Vertex
+{
+    float position[3];
+    float normal[3];
+    uint8_t color[4];
+    float uv0[2];
+    float uv1[2];
+    float tangentS[3];
+    float tangentT[3];
+    float uv2[2];
+};
+constexpr UINT VertexStride = sizeof(Vertex);
+
+// A quad over the whole target: the vertices differ in normal, colour and coordinates so that
+// interpolation, lighting and reflection are all exercised.
+std::array<Vertex, 6> MakeQuad()
+{
+    struct Corner { float x, y; uint8_t c[4]; };
+    const Corner corners[4] = {
+        { -1, -1, { 255, 200, 120, 255 } }, { 1, -1, { 90, 255, 160, 200 } },
+        { 1, 1, { 60, 120, 255, 100 } },    { -1, 1, { 255, 255, 255, 30 } },
+    };
+    Vertex v[4];
+    for (int i = 0; i < 4; i++)
+    {
+        const Corner& c = corners[i];
+        float nx = c.x * 0.45f, ny = c.y * 0.35f, nz = -1.0f;
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        v[i] = { { c.x, c.y, 0.5f }, { nx / len, ny / len, nz / len }, { c.c[0], c.c[1], c.c[2], c.c[3] },
+                 { (c.x + 1) * 0.5f, (1 - c.y) * 0.5f }, { (c.x + 1) * 0.5f * 0.9f + 0.05f, (1 - c.y) * 0.5f * 0.9f + 0.05f },
+                 { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0 } };
+    }
+    return { v[0], v[1], v[2], v[0], v[2], v[3] };
+}
+
+struct Image
+{
+    UINT width, height, faces;
+    std::vector<uint32_t> pixels;   // RGBA8, faces of width * height
+    bool translucent;
+};
+
+uint32_t Pack(int r, int g, int b, int a) { return uint32_t(r) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (uint32_t(a) << 24); }
+
+Image MakeImage(UINT size, UINT faces, int seed, bool alphaPattern)
+{
+    Image image{ size, size, faces, {}, alphaPattern };
+    for (UINT f = 0; f < faces; f++)
+        for (UINT y = 0; y < size; y++)
+            for (UINT x = 0; x < size; x++)
+            {
+                const int r = int(40 + 200 * x / size) ^ (seed * 37 & 0x3F);
+                const int g = int(30 + 190 * y / size) + seed * 11 % 40;
+                const int b = ((x / 4 + y / 4 + f) & 1) ? 220 - seed * 20 : 60 + seed * 15;
+                const int a = alphaPattern ? int(255 * x / size) : 255;
+                image.pixels.push_back(Pack(std::min(r, 255), std::min(g, 255), std::clamp(b, 0, 255), a));
+            }
+    return image;
+}
+
+enum Pool : uint64_t
+{
+    PoolNone,
+    PoolBase,          // translucent alpha ramp
+    PoolBaseOpaque,
+    PoolBase2,
+    PoolLightmap,
+    PoolEnvmap,        // cube
+    PoolDetail,
+    PoolEnvmapMask,
+    PoolWhite,
+    PoolBlack,
+    PoolCount,
+};
+
+std::vector<Image> MakePool()
+{
+    std::vector<Image> pool(PoolCount);
+    pool[PoolBase] = MakeImage(32, 1, 1, true);
+    pool[PoolBaseOpaque] = MakeImage(32, 1, 2, false);
+    pool[PoolBase2] = MakeImage(32, 1, 3, false);
+    pool[PoolLightmap] = MakeImage(16, 1, 4, false);
+    pool[PoolEnvmap] = MakeImage(8, 6, 5, false);
+    pool[PoolDetail] = MakeImage(16, 1, 6, false);
+    pool[PoolEnvmapMask] = MakeImage(16, 1, 7, false);
+    pool[PoolNone] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
+    pool[PoolWhite] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
+    pool[PoolBlack] = { 1, 1, 1, { 0xFF000000u }, false };
+    return pool;
+}
+
+// ---------------------------------------------------------------------------- Direct3D 12
+
+struct GpuTexture
+{
+    ComPtr<ID3D12Resource> resource;
+    bool cube = false;
+};
+
+struct UploadSlice
+{
+    D3D12_GPU_VIRTUAL_ADDRESS address;
+    uint8_t* data;
+};
+
+class Gpu
+{
+public:
+    Gpu()
+    {
+        ComPtr<IDXGIFactory4> factory;
+        Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+        ComPtr<IDXGIAdapter> warp;
+        Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "EnumWarpAdapter");
+        Check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&m_device)), "D3D12CreateDevice");
+
+        D3D12_COMMAND_QUEUE_DESC queueDesc{};
+        Check(m_device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&m_queue)), "CreateCommandQueue");
+        Check(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_allocator)), "CreateCommandAllocator");
+        Check(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_allocator.Get(), nullptr, IID_PPV_ARGS(&m_list)), "CreateCommandList");
+        Check(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)), "CreateFence");
+        m_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        D3D12_DESCRIPTOR_HEAP_DESC rtv{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+        Check(m_device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&m_rtvHeap)), "rtv heap");
+        D3D12_DESCRIPTOR_HEAP_DESC srv{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, UINT(16 * MaxDraws), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+        Check(m_device->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&m_srvHeap)), "srv heap");
+        D3D12_DESCRIPTOR_HEAP_DESC smp{ D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, UINT(16 * MaxDraws), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+        Check(m_device->CreateDescriptorHeap(&smp, IID_PPV_ARGS(&m_samplerHeap)), "sampler heap");
+        m_srvStep = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        m_samplerStep = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
+        m_uploadSize = 4u << 20;
+        m_upload = CreateBuffer(m_uploadSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        Check(m_upload->Map(0, nullptr, reinterpret_cast<void**>(&m_uploadBase)), "Map upload");
+    }
+
+    ~Gpu()
+    {
+        if (m_event)
+            CloseHandle(m_event);
+    }
+
+    ID3D12Device* Device() const { return m_device.Get(); }
+    ID3D12GraphicsCommandList* List() const { return m_list.Get(); }
+
+    ComPtr<ID3D12Resource> CreateBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state) const
+    {
+        D3D12_HEAP_PROPERTIES props{ heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+        D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+        ComPtr<ID3D12Resource> buffer;
+        Check(m_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&buffer)), "CreateBuffer");
+        return buffer;
+    }
+
+    UploadSlice Upload(size_t size, size_t alignment = 256)
+    {
+        m_uploadOffset = (m_uploadOffset + alignment - 1) & ~(alignment - 1);
+        if (m_uploadOffset + size > m_uploadSize)
+            throw std::runtime_error("upload ring exhausted");
+        UploadSlice slice{ m_upload->GetGPUVirtualAddress() + m_uploadOffset, m_uploadBase + m_uploadOffset };
+        m_uploadOffset += size;
+        return slice;
+    }
+
+    void ResetUpload() { m_uploadOffset = 0; }
+
+    GpuTexture CreateTexture(const Image& image)
+    {
+        GpuTexture texture;
+        texture.cube = image.faces == 6;
+        D3D12_HEAP_PROPERTIES props{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+        D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, image.width, image.height, UINT16(image.faces), 1,
+                                  DXGI_FORMAT_R8G8B8A8_TYPELESS, { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE };
+        Check(m_device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                IID_PPV_ARGS(&texture.resource)), "CreateTexture");
+        const UINT rowPitch = (image.width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+        for (UINT face = 0; face < image.faces; face++)
+        {
+            UploadSlice slice = Upload(size_t(rowPitch) * image.height, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+            for (UINT y = 0; y < image.height; y++)
+                std::memcpy(slice.data + size_t(y) * rowPitch, &image.pixels[(size_t(face) * image.height + y) * image.width], image.width * 4);
+            D3D12_TEXTURE_COPY_LOCATION dst{ texture.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+            dst.SubresourceIndex = face;
+            D3D12_TEXTURE_COPY_LOCATION src{ m_upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+            src.PlacedFootprint = { slice.address - m_upload->GetGPUVirtualAddress(),
+                                    { DXGI_FORMAT_R8G8B8A8_UNORM, image.width, image.height, 1, rowPitch } };
+            m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+        Barrier(texture.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return texture;
+    }
+
+    void Barrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) const
+    {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = { resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after };
+        m_list->ResourceBarrier(1, &barrier);
+    }
+
+    void Execute()
+    {
+        Check(m_list->Close(), "Close");
+        ID3D12CommandList* lists[] = { m_list.Get() };
+        m_queue->ExecuteCommandLists(1, lists);
+        Check(m_queue->Signal(m_fence.Get(), ++m_fenceValue), "Signal");
+        if (m_fence->GetCompletedValue() < m_fenceValue)
+        {
+            Check(m_fence->SetEventOnCompletion(m_fenceValue, m_event), "SetEventOnCompletion");
+            WaitForSingleObject(m_event, INFINITE);
+        }
+        Check(m_allocator->Reset(), "allocator Reset");
+        Check(m_list->Reset(m_allocator.Get(), nullptr), "list Reset");
+    }
+
+    // Descriptor slots of draw `draw`: 16 SRVs and 16 samplers.
+    D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(size_t draw, UINT slot) const
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (draw * 16 + slot) * m_srvStep;
+        return h;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE SrvGpu(size_t draw) const
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += draw * 16 * m_srvStep;
+        return h;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE SamplerCpu(size_t draw, UINT slot) const
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = m_samplerHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (draw * 16 + slot) * m_samplerStep;
+        return h;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE SamplerGpu(size_t draw) const
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = m_samplerHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += draw * 16 * m_samplerStep;
+        return h;
+    }
+    ID3D12DescriptorHeap* SrvHeap() const { return m_srvHeap.Get(); }
+    ID3D12DescriptorHeap* SamplerHeap() const { return m_samplerHeap.Get(); }
+    ID3D12DescriptorHeap* RtvHeap() const { return m_rtvHeap.Get(); }
+
+    // Writes the SRV of a pool texture (sRGB or linear view; cube or 2D) and the matching sampler.
+    void BindTexture(size_t draw, UINT slot, const GpuTexture& texture, bool srgb, bool cube)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (cube && texture.cube)
+        {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            view.TextureCube = { 0, 1, 0.0f };
+        }
+        else
+        {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D = { 0, 1, 0, 0.0f };
+        }
+        m_device->CreateShaderResourceView(texture.resource.Get(), &view, SrvCpu(draw, slot));
+        D3D12_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        m_device->CreateSampler(&sampler, SamplerCpu(draw, slot));
+    }
+
+private:
+    ComPtr<ID3D12Device> m_device;
+    ComPtr<ID3D12CommandQueue> m_queue;
+    ComPtr<ID3D12CommandAllocator> m_allocator;
+    ComPtr<ID3D12GraphicsCommandList> m_list;
+    ComPtr<ID3D12Fence> m_fence;
+    UINT64 m_fenceValue = 0;
+    HANDLE m_event = nullptr;
+    ComPtr<ID3D12DescriptorHeap> m_rtvHeap, m_srvHeap, m_samplerHeap;
+    UINT m_srvStep = 0, m_samplerStep = 0;
+    ComPtr<ID3D12Resource> m_upload;
+    uint8_t* m_uploadBase = nullptr;
+    size_t m_uploadSize = 0, m_uploadOffset = 0;
+};
+
+// ---------------------------------------------------------------------------- the two ways of drawing
+
+struct TextureUse
+{
+    UINT slot;           // shader register
+    uint64_t pool;
+    bool srgb;
+    bool cube;
+};
+
+D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
+{
+    D3D12_BLEND_DESC desc{};
+    D3D12_RENDER_TARGET_BLEND_DESC& rt = desc.RenderTarget[0];
+    rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE |
+                               (alphaWrite ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0u);
+    rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+    rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+    rt.BlendEnable = mode != g64::BlendMode::None;
+    switch (mode)
+    {
+    case g64::BlendMode::Alpha:       rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; break;
+    case g64::BlendMode::AlphaAdd:    rt.SrcBlend = D3D12_BLEND_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
+    case g64::BlendMode::Add:         rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ONE; break;
+    case g64::BlendMode::InvAlphaAdd: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
+    default:                          rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ZERO; break;
+    }
+    return desc;
+}
+
+D3D12_GRAPHICS_PIPELINE_STATE_DESC BasePipeline(ID3D12RootSignature* root, g64::BlendMode blend, bool alphaWrite, bool srgbTarget)
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root;
+    desc.BlendState = BlendDesc(blend, alphaWrite);
+    desc.SampleMask = UINT_MAX;
+    desc.RasterizerState = { D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF };
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = srgbTarget ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc = { 1, 0 };
+    return desc;
+}
+
+struct Target
+{
+    ComPtr<ID3D12Resource> texture;
+    bool srgb;
+};
+
+Target CreateTarget(Gpu& gpu, bool srgb)
+{
+    Target target{ {}, srgb };
+    D3D12_HEAP_PROPERTIES props{ D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1 };
+    D3D12_RESOURCE_DESC desc{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, TargetSize, TargetSize, 1, 1, srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM,
+                              { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+    D3D12_CLEAR_VALUE clear{ desc.Format, { 0.25f, 0.4f, 0.6f, 0.5f } };
+    Check(gpu.Device()->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear,
+                                                IID_PPV_ARGS(&target.texture)), "CreateTarget");
+    return target;
+}
+
+using Pixels = std::vector<uint32_t>;
+
+// Draws what `record` issues into a fresh target and reads it back (RGBA8 bytes as stored).
+Pixels RenderTo(Gpu& gpu, bool srgbTarget, const std::function<void(ID3D12GraphicsCommandList*)>& record)
+{
+    Target target = CreateTarget(gpu, srgbTarget);
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    rtvDesc.Format = srgbTarget ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = gpu.RtvHeap()->GetCPUDescriptorHandleForHeapStart();
+    gpu.Device()->CreateRenderTargetView(target.texture.Get(), &rtvDesc, rtv);
+
+    ID3D12GraphicsCommandList* list = gpu.List();
+    const float clear[4] = { 0.25f, 0.4f, 0.6f, 0.5f };
+    list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT viewport{ 0, 0, float(TargetSize), float(TargetSize), 0, 1 };
+    D3D12_RECT scissor{ 0, 0, LONG(TargetSize), LONG(TargetSize) };
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    record(list);
+
+    gpu.Barrier(target.texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    const UINT rowPitch = TargetSize * 4;
+    static_assert(TargetSize * 4 % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0);
+    ComPtr<ID3D12Resource> readback = gpu.CreateBuffer(size_t(rowPitch) * TargetSize, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dst{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {} };
+    dst.PlacedFootprint = { 0, { target.srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM, TargetSize, TargetSize, 1, rowPitch } };
+    D3D12_TEXTURE_COPY_LOCATION src{ target.texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {} };
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    gpu.Execute();
+
+    Pixels pixels(size_t(TargetSize) * TargetSize);
+    void* mapped = nullptr;
+    D3D12_RANGE range{ 0, pixels.size() * 4 };
+    Check(readback->Map(0, &range, &mapped), "Map readback");
+    std::memcpy(pixels.data(), mapped, pixels.size() * 4);
+    readback->Unmap(0, nullptr);
+    return pixels;
+}
+
+// ---------------------------------------------------------------------------- the stock side
+
+// Registers as sm3hlsl's constant buffers lay them out: ci, cb, then c from byte 272.
+struct D9Constants
+{
+    int32_t ci[16][4];
+    uint32_t cb;
+    uint32_t padding[3];
+    float c[256][4];
+};
+static_assert(offsetof(D9Constants, c) == 272);
+
+struct D9Fixed
+{
+    float halfPixel[4];
+    float alphaRef[4];
+    float fog[4];
+    float fogColor[4];
+    float clip[6][4];
+};
+
+struct Compiled
+{
+    ComPtr<ID3DBlob> code;
+    sm3::Info info;
+};
+
+std::string g_sdkDir;
+
+std::string ErrorText(ID3DBlob* errors) { return errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()) : "?"; }
+
+ComPtr<ID3DBlob> CompileFxc(const std::string& file, const std::vector<std::string>& defines, const char* target)
+{
+    std::vector<std::string> names, values;
+    for (const std::string& d : defines)
+    {
+        const size_t eq = d.find('=');
+        names.push_back(d.substr(0, eq));
+        values.push_back(d.substr(eq + 1));
+    }
+    std::vector<D3D_SHADER_MACRO> macros;
+    for (size_t i = 0; i < names.size(); i++)
+        macros.push_back({ names[i].c_str(), values[i].c_str() });
+    macros.push_back({ nullptr, nullptr });
+    const std::wstring wide(file.begin(), file.end());
+    ComPtr<ID3DBlob> code, errors;
+    const HRESULT hr = D3DCompileFromFile(wide.c_str(), macros.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", target, 0, 0, &code, &errors);
+    if (FAILED(hr))
+        throw std::runtime_error("fxc " + file + " (" + target + "): " + ErrorText(errors.Get()));
+    return code;
+}
+
+// Direct3D 9 bytecode to a Shader Model 5 blob through sm3hlsl.h.
+Compiled TranslateSm3(const ComPtr<ID3DBlob>& bytecode, const sm3::Options& options, const char* target)
+{
+    Compiled out;
+    std::string hlsl, error;
+    if (!sm3::Translate(static_cast<const uint32_t*>(bytecode->GetBufferPointer()), bytecode->GetBufferSize() / 4, options, hlsl, out.info, error))
+        throw std::runtime_error("translate: " + error);
+    ComPtr<ID3DBlob> errors;
+    const HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), "translated", nullptr, nullptr, "main", target, 0, 0, &out.code, &errors);
+    if (FAILED(hr))
+        throw std::runtime_error("compile translated: " + ErrorText(errors.Get()));
+    return out;
+}
+
+ComPtr<ID3D12RootSignature> CreateReferenceRoot(ID3D12Device* device)
+{
+    D3D12_DESCRIPTOR_RANGE srv{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 16, 0, 0, 0 };
+    D3D12_DESCRIPTOR_RANGE smp{ D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 16, 0, 0, 0 };
+    D3D12_ROOT_PARAMETER params[5]{};
+    for (UINT i = 0; i < 3; i++)
+    {
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[i].Descriptor = { i, 0 };
+        params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    }
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[3].DescriptorTable = { 1, &srv };
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[4].DescriptorTable = { 1, &smp };
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC desc{ 5, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+    ComPtr<ID3DBlob> blob, errors;
+    Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "serialize reference root signature");
+    ComPtr<ID3D12RootSignature> root;
+    Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "reference root signature");
+    return root;
+}
+
+// What the stock shader is given for one pass.
+struct ReferencePass
+{
+    std::string vsFile, psFile;
+    std::vector<std::string> vsDefines, psDefines;
+    D9Constants vs{}, ps{};
+    D9Fixed fixed{};
+    std::vector<TextureUse> textures;   // pixel shader sampler registers
+    g64::BlendMode blend = g64::BlendMode::None;
+    bool alphaWrite = false;
+    uint32_t alphaFunc = 0;
+    float alphaRef = 0;
+    bool srgbTarget = true;
+};
+
+void SetRegister(D9Constants& k, int reg, float x, float y, float z, float w)
+{
+    k.c[reg][0] = x; k.c[reg][1] = y; k.c[reg][2] = z; k.c[reg][3] = w;
+}
+
+constexpr float AmbientCube[6][4] = {
+    { 0.8f, 0.3f, 0.2f, 0 }, { 0.1f, 0.4f, 0.7f, 0 }, { 0.5f, 0.5f, 0.2f, 0 },
+    { 0.2f, 0.2f, 0.3f, 0 }, { 0.6f, 0.7f, 0.9f, 0 }, { 0.3f, 0.1f, 0.4f, 0 },
+};
+
+// The vertex shader registers every stock shader reads: c0 and c1 of common_vs_fxc.h, the eye,
+// the identity view projection, cModel[0] at c58 (identity), the fog parameters (no fog) and the ambient cube.
+void SetCommonVertexConstants(D9Constants& vs)
+{
+    SetRegister(vs, 0, 0.0f, 1.0f, 2.0f, 0.5f);
+    SetRegister(vs, 1, 1.0f / 2.2f, 0.0f, 1.0f / 3.0f, 0.0f);
+    SetRegister(vs, 2, EyePos[0], EyePos[1], EyePos[2], -1000.0f);
+    for (int base : { 4, 8 })
+        for (int i = 0; i < 4; i++)
+            SetRegister(vs, base + i, i == 0, i == 1, i == 2, i == 3);
+    SetRegister(vs, 12, 0, 0, 1, 0);
+    SetRegister(vs, 13, 0, 0, 1, 0);
+    SetRegister(vs, 16, 0, 0, 0, 0);
+    for (int i = 0; i < 6; i++)
+        SetRegister(vs, 21 + i, AmbientCube[i][0], AmbientCube[i][1], AmbientCube[i][2], 0);
+    SetRegister(vs, 58, 1, 0, 0, 0);
+    SetRegister(vs, 59, 0, 1, 0, 0);
+    SetRegister(vs, 60, 0, 0, 1, 0);
+}
+
+// ---------------------------------------------------------------------------- drawing both ways
+
+struct Scene
+{
+    Gpu& gpu;
+    g64::IShaderLibrary& library;
+    ComPtr<ID3D12RootSignature> referenceRoot;
+    std::vector<GpuTexture> textures;
+    std::vector<Image> images;
+    D3D12_VERTEX_BUFFER_VIEW vertices{};
+    std::string dump;
+};
+
+void FillDescriptors(Scene& scene, size_t draw, const std::vector<TextureUse>& uses)
+{
+    for (UINT slot = 0; slot < 16; slot++)
+        scene.gpu.BindTexture(draw, slot, scene.textures[PoolWhite], false, false);
+    for (const TextureUse& use : uses)
+        scene.gpu.BindTexture(draw, use.slot, scene.textures[use.pool], use.srgb, use.cube);
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS UploadBytes(Gpu& gpu, const void* data, size_t size)
+{
+    UploadSlice slice = gpu.Upload(size);
+    std::memcpy(slice.data, data, size);
+    return slice.address;
+}
+
+void InputElementsFor(uint32_t attributes, std::vector<D3D12_INPUT_ELEMENT_DESC>& out)
+{
+    auto add = [&](const char* name, UINT index, DXGI_FORMAT format, UINT offset) {
+        out.push_back({ name, index, format, 0, offset, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+    };
+    if (attributes & g64::VertexPosition) add("POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, position));
+    if (attributes & g64::VertexNormal) add("NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, normal));
+    if (attributes & g64::VertexColor) add("COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+    if (attributes & g64::VertexTexCoord0) add("TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
+    if (attributes & g64::VertexTexCoord1) add("TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
+}
+
+struct OurResult
+{
+    Pixels pixels;
+    std::vector<std::string> problems;
+    uint32_t passCount = 0;
+    g64::BlendMode firstBlend = g64::BlendMode::None;
+    bool firstAlphaWrite = false;
+};
+
+OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::MaterialParams& params, const g64::ShaderConfig& config,
+                   const g64::DrawVariant& variant, bool srgbTarget)
+{
+    OurResult result;
+    g64::PreparedMaterial material;
+    if (!shader.Prepare(params, config, material))
+    {
+        result.problems.push_back("Prepare refused the material");
+        return result;
+    }
+    result.passCount = material.passCount;
+    result.firstBlend = material.passes[0].state.blend;
+    result.firstAlphaWrite = material.passes[0].state.alphaWrite;
+
+    const auto blob = scene.library.RootSignature();
+    if (blob.empty())
+    {
+        result.problems.push_back("the pack has no root signature");
+        return result;
+    }
+    ComPtr<ID3D12RootSignature> root;
+    Check(scene.gpu.Device()->CreateRootSignature(0, blob.data(), blob.size(), IID_PPV_ARGS(&root)), "CreateRootSignature");
+
+    g64::FrameConstants frame{};
+    for (int i = 0; i < 4; i++)
+        (&frame.viewProj.row[i].x)[i] = 1.0f;
+    frame.eyePosWaterZ = { EyePos[0], EyePos[1], EyePos[2], -1000.0f };
+    frame.lightScale = { 1.0f, LightmapScale, 1.0f, 1.0f };
+    g64::ObjectConstants object{};
+    for (int i = 0; i < 4; i++)
+        (&object.world.row[i].x)[i] = 1.0f;
+    object.entityColor = { 1, 1, 1, 1 };
+    g64::LightingConstants lighting{};
+    for (int i = 0; i < 6; i++)
+        lighting.ambientCube[i] = { AmbientCube[i][0], AmbientCube[i][1], AmbientCube[i][2], 0 };
+    g64::BoneConstants bones{};
+
+    std::vector<ComPtr<ID3D12PipelineState>> pipelines;
+    result.pixels = RenderTo(scene.gpu, srgbTarget, [&](ID3D12GraphicsCommandList* list) {
+        for (uint32_t p = 0; p < material.passCount; p++)
+        {
+            const g64::PreparedPass& pass = material.passes[p];
+            const g64::DrawPlan plan = shader.PlanDraw(pass, variant);
+            const auto vs = scene.library.Bytecode(pass.program, g64::Stage::Vertex, plan.combo);
+            const auto ps = scene.library.Bytecode(pass.program, g64::Stage::Pixel, plan.combo);
+            if (vs.empty() || ps.empty())
+            {
+                result.problems.push_back("combo " + std::to_string(plan.combo) + " is not in the pack");
+                return;
+            }
+            std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+            InputElementsFor(plan.vertexAttributes, elements);
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = BasePipeline(root.Get(), pass.state.blend, pass.state.alphaWrite, srgbTarget);
+            desc.VS = { vs.data(), vs.size() };
+            desc.PS = { ps.data(), ps.size() };
+            desc.InputLayout = { elements.data(), UINT(elements.size()) };
+            ComPtr<ID3D12PipelineState> pso;
+            Check(scene.gpu.Device()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)), "CreateGraphicsPipelineState (ours)");
+            pipelines.push_back(pso);
+
+            std::vector<TextureUse> uses;
+            for (uint32_t t = 0; t < pass.textureCount; t++)
+            {
+                const g64::TextureBinding& b = pass.textures[t];
+                uint64_t pool = b.texture;
+                if (b.texture == 0)
+                {
+                    switch (b.standard)
+                    {
+                    case g64::StandardTexture::Black: pool = PoolBlack; break;
+                    case g64::StandardTexture::Lightmap: pool = PoolLightmap; break;
+                    default: pool = PoolWhite; break;
+                    }
+                }
+                uses.push_back({ b.slot, pool, b.srgbRead, b.cube });
+            }
+            FillDescriptors(scene, p, uses);
+
+            list->SetGraphicsRootSignature(root.Get());
+            list->SetPipelineState(pso.Get());
+            ID3D12DescriptorHeap* heaps[] = { scene.gpu.SrvHeap(), scene.gpu.SamplerHeap() };
+            list->SetDescriptorHeaps(2, heaps);
+            list->SetGraphicsRootConstantBufferView(0, UploadBytes(scene.gpu, &frame, sizeof(frame)));
+            list->SetGraphicsRootConstantBufferView(1, UploadBytes(scene.gpu, &object, sizeof(object)));
+            list->SetGraphicsRootConstantBufferView(2, UploadBytes(scene.gpu, pass.constants, std::max<size_t>(pass.constantBytes, 16)));
+            list->SetGraphicsRootConstantBufferView(3, UploadBytes(scene.gpu, &lighting, sizeof(lighting)));
+            list->SetGraphicsRootConstantBufferView(4, UploadBytes(scene.gpu, &bones, sizeof(bones)));
+            list->SetGraphicsRootDescriptorTable(5, scene.gpu.SrvGpu(p));
+            list->SetGraphicsRootDescriptorTable(6, scene.gpu.SamplerGpu(p));
+            list->IASetVertexBuffers(0, 1, &scene.vertices);
+            list->DrawInstanced(6, 1, 0, 0);
+        }
+    });
+    return result;
+}
+
+Pixels DrawReference(Scene& scene, const std::vector<ReferencePass>& passes)
+{
+    std::vector<ComPtr<ID3D12PipelineState>> pipelines;
+    return RenderTo(scene.gpu, passes[0].srgbTarget, [&](ID3D12GraphicsCommandList* list) {
+        for (size_t p = 0; p < passes.size(); p++)
+        {
+            const ReferencePass& pass = passes[p];
+            std::vector<std::string> vsDefines = pass.vsDefines, psDefines = pass.psDefines;
+            vsDefines.push_back("SHADER_MODEL_VS_2_0=1");
+            psDefines.push_back("SHADER_MODEL_PS_2_B=1");
+            const Compiled vs = TranslateSm3(CompileFxc(g_sdkDir + "\\" + pass.vsFile, vsDefines, "vs_2_0"), {}, "vs_5_0");
+            sm3::Options psOptions;
+            psOptions.alphaFunc = pass.alphaFunc;
+            const Compiled ps = TranslateSm3(CompileFxc(g_sdkDir + "\\" + pass.psFile, psDefines, "ps_2_b"), psOptions, "ps_5_0");
+
+            std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+            for (const sm3::Input& in : vs.info.inputs)
+            {
+                const char* name = sm3::detail::Usage[in.usage];
+                const UINT index = UINT(in.index);
+                const std::string n = name;
+                auto add = [&](DXGI_FORMAT format, UINT offset) {
+                    elements.push_back({ name, index, format, 0, offset, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+                };
+                if (n == "POSITION") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, position));
+                else if (n == "NORMAL") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, normal));
+                else if (n == "COLOR" && index == 0) add(DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+                else if (n == "TEXCOORD" && index == 0) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
+                else if (n == "TEXCOORD" && index == 1) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
+                else if (n == "TEXCOORD" && index == 2) add(DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv2));
+                else if (n == "TANGENT") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentS));
+                else if (n == "BINORMAL") add(DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentT));
+                else throw std::runtime_error("reference vertex input " + n + std::to_string(index) + " has no data");
+            }
+
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = BasePipeline(scene.referenceRoot.Get(), pass.blend, pass.alphaWrite, pass.srgbTarget);
+            desc.VS = { vs.code->GetBufferPointer(), vs.code->GetBufferSize() };
+            desc.PS = { ps.code->GetBufferPointer(), ps.code->GetBufferSize() };
+            desc.InputLayout = { elements.data(), UINT(elements.size()) };
+            ComPtr<ID3D12PipelineState> pso;
+            Check(scene.gpu.Device()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)), "CreateGraphicsPipelineState (reference)");
+            pipelines.push_back(pso);
+
+            const size_t draw = MaxDraws / 2 + p;
+            FillDescriptors(scene, draw, pass.textures);
+            D9Fixed fixed = pass.fixed;
+            fixed.alphaRef[0] = pass.alphaRef;
+
+            list->SetGraphicsRootSignature(scene.referenceRoot.Get());
+            list->SetPipelineState(pso.Get());
+            ID3D12DescriptorHeap* heaps[] = { scene.gpu.SrvHeap(), scene.gpu.SamplerHeap() };
+            list->SetDescriptorHeaps(2, heaps);
+            list->SetGraphicsRootConstantBufferView(0, UploadBytes(scene.gpu, &pass.vs, sizeof(pass.vs)));
+            list->SetGraphicsRootConstantBufferView(1, UploadBytes(scene.gpu, &pass.ps, sizeof(pass.ps)));
+            list->SetGraphicsRootConstantBufferView(2, UploadBytes(scene.gpu, &fixed, sizeof(fixed)));
+            list->SetGraphicsRootDescriptorTable(3, scene.gpu.SrvGpu(draw));
+            list->SetGraphicsRootDescriptorTable(4, scene.gpu.SamplerGpu(draw));
+            list->IASetVertexBuffers(0, 1, &scene.vertices);
+            list->DrawInstanced(6, 1, 0, 0);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------- materials
+
+void SetParam(g64::MaterialParams& params, const char* name, std::initializer_list<float> values)
+{
+    const size_t index = params.Find(name);
+    if (index == g64::MaterialParams::NotFound)
+        throw std::runtime_error(std::string("no parameter ") + name);
+    g64::ParamValue& value = params[index];
+    size_t i = 0;
+    for (float v : values)
+        value.v[i++] = v;
+    value.defined = true;
+}
+
+void SetTransform(g64::MaterialParams& params, const char* name, const float (&t)[8])
+{
+    SetParam(params, name, { t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7] });
+}
+
+void SetTexture(g64::MaterialParams& params, const char* name, uint64_t pool, const std::vector<Image>& images)
+{
+    const size_t index = params.Find(name);
+    if (index == g64::MaterialParams::NotFound)
+        throw std::runtime_error(std::string("no parameter ") + name);
+    g64::ParamValue& value = params[index];
+    value.texture = pool;
+    value.textureTranslucent = images[pool].translucent;
+    value.defined = true;
+}
+
+const float IdentityTransform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+
+bool IsIdentity(const float (&t)[8]) { return std::memcmp(t, IdentityTransform, sizeof(t)) == 0; }
+
+std::string Flag(const char* name, bool value) { return std::string(name) + "=" + (value ? "1" : "0"); }
+
+float Linear(float v) { return std::pow(v, 2.2f); }
+
+struct LightmappedSpec
+{
+    std::string name;
+    const char* shader = "LightmappedGeneric";
+    uint64_t base = PoolBaseOpaque, base2 = 0, detail = 0, envmap = 0, envmapMask = 0;
+    bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false;
+    int detailMode = 0;
+    float color[3] = { 1, 1, 1 };
+    float alpha = 1;
+    float alpha2 = 1;
+    float envmapTint[3] = { 1, 1, 1 };
+    float envmapContrast = 0, envmapSaturation = 1, fresnel = 1;
+    float selfIllumTint[3] = { 1, 1, 1 };
+    float detailScale = 4, detailBlend = 1, detailTint[3] = { 1, 1, 1 };
+    float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    float maskTransform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    g64::BlendMode expectBlend = g64::BlendMode::None;
+};
+
+g64::MaterialParams LightmappedParams(const g64::IShader& shader, const LightmappedSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", s.base, images);
+    if (s.base2) SetTexture(p, "basetexture2", s.base2, images);
+    if (s.detail) SetTexture(p, "detail", s.detail, images);
+    if (s.envmap) SetTexture(p, "envmap", s.envmap, images);
+    if (s.envmapMask) SetTexture(p, "envmapmask", s.envmapMask, images);
+    SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
+    SetParam(p, "alpha", { s.alpha });
+    SetParam(p, "alpha2", { s.alpha2 });
+    SetParam(p, "envmaptint", { s.envmapTint[0], s.envmapTint[1], s.envmapTint[2] });
+    SetParam(p, "envmapcontrast", { s.envmapContrast });
+    SetParam(p, "envmapsaturation", { s.envmapSaturation });
+    SetParam(p, "fresnelreflection", { s.fresnel });
+    SetParam(p, "selfillumtint", { s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2] });
+    SetParam(p, "detailscale", { s.detailScale });
+    SetParam(p, "detailblendfactor", { s.detailBlend });
+    SetParam(p, "detailblendmode", { float(s.detailMode) });
+    SetParam(p, "detailtint", { s.detailTint[0], s.detailTint[1], s.detailTint[2] });
+    SetParam(p, "selfillum", { s.selfIllum ? 1.0f : 0.0f });
+    SetParam(p, "basealphaenvmapmask", { s.baseAlphaEnvmapMask ? 1.0f : 0.0f });
+    SetParam(p, "vertexcolor", { s.vertexColor ? 1.0f : 0.0f });
+    SetParam(p, "alphatest", { s.alphaTest ? 1.0f : 0.0f });
+    if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
+    if (!IsIdentity(s.maskTransform)) SetTransform(p, "envmapmasktransform", s.maskTransform);
+    return p;
+}
+
+// lightmappedgeneric_dx9_helper.cpp, written out for the materials the test uses.
+std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "lightmappedgeneric_vs20.fxc";
+    r.psFile = "lightmappedgeneric_ps2x.fxc";
+    const bool hasEnvmap = s.envmap != 0, hasMask = hasEnvmap && s.envmapMask != 0, hasBase2 = s.base2 != 0, hasDetail = s.detail != 0;
+    const bool vsFast = IsIdentity(s.transform) && IsIdentity(s.maskTransform) && !hasDetail;
+    const bool usingContrast = hasEnvmap && s.envmapContrast != 0 && s.envmapContrast != 1 && s.envmapSaturation != 1;
+    const bool usingFresnel = hasEnvmap && s.fresnel != 1;
+    const bool usingSelfIllumTint = s.selfIllum && (s.selfIllumTint[0] != 1 || s.selfIllumTint[1] != 1 || s.selfIllumTint[2] != 1);
+    const bool psFast = !(usingContrast || usingFresnel || usingSelfIllumTint);
+    r.vsDefines = { Flag("ENVMAP_MASK", hasMask), Flag("TANGENTSPACE", hasEnvmap), "BUMPMAP=0", "DIFFUSEBUMPMAP=0", Flag("VERTEXCOLOR", s.vertexColor),
+                    Flag("VERTEXALPHATEXBLENDFACTOR", hasBase2), "RELIEF_MAPPING=0", "SEAMLESS=0", "BUMPMASK=0", "FLASHLIGHT=0",
+                    Flag("FASTPATH", vsFast), "DOWATERFOG=0", "LIGHTING_PREVIEW=0" };
+    r.psDefines = { Flag("BASETEXTURE2", hasBase2), Flag("DETAILTEXTURE", hasDetail), "BUMPMAP=0", "BUMPMAP2=0", "BUMPMASK=0", "DIFFUSEBUMPMAP=0",
+                    Flag("CUBEMAP", hasEnvmap), Flag("ENVMAPMASK", hasMask), Flag("BASEALPHAENVMAPMASK", s.baseAlphaEnvmapMask),
+                    Flag("SELFILLUM", s.selfIllum), "NORMALMAPALPHAENVMAPMASK=0", "BASETEXTURENOENVMAP=0", "BASETEXTURE2NOENVMAP=0",
+                    "WARPLIGHTING=0", "FANCY_BLENDING=0", "MASKEDBLENDING=0", "RELIEF_MAPPING=0", "SEAMLESS=0", "OUTLINE=0", "SOFTEDGES=0",
+                    "NORMAL_DECODE_MODE=0", "NORMALMASK_DECODE_MODE=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), "FLASHLIGHT=0",
+                    Flag("FASTPATH", psFast), Flag("FASTPATHENVMAPCONTRAST", psFast && s.envmapContrast == 1), "WRITEWATERFOGTODESTALPHA=0",
+                    "PIXELFOGTYPE=0", "LIGHTING_PREVIEW=0", "WRITE_DEPTH_TO_DESTALPHA=0", "CONVERT_TO_SRGB=0" };
+
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 47, s.color[0] * LightmapScale, s.color[1] * LightmapScale, s.color[2] * LightmapScale, s.alpha);
+    SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.vs, 50, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
+    SetRegister(r.vs, 51, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
+    SetRegister(r.vs, 52, s.maskTransform[0], s.maskTransform[1], s.maskTransform[2], s.maskTransform[3]);
+    SetRegister(r.vs, 53, s.maskTransform[4], s.maskTransform[5], s.maskTransform[6], s.maskTransform[7]);
+
+    SetRegister(r.ps, 0, s.envmapTint[0], s.envmapTint[1], s.envmapTint[2], 1);
+    if (!psFast)
+    {
+        SetRegister(r.ps, 2, s.envmapContrast, s.envmapContrast, s.envmapContrast, 0);
+        SetRegister(r.ps, 3, s.envmapSaturation, s.envmapSaturation, s.envmapSaturation, 0);
+        SetRegister(r.ps, 4, 0, 0, 1 - s.fresnel, s.fresnel);
+        SetRegister(r.ps, 7, s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2], 1);
+    }
+    SetRegister(r.ps, 8, s.detailTint[0], s.detailTint[1], s.detailTint[2], s.detailBlend);
+    SetRegister(r.ps, 10, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 12, s.color[0] * LightmapScale, s.color[1] * LightmapScale, s.color[2] * LightmapScale, s.alpha * s.alpha2);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+
+    r.textures.push_back({ 0, s.base, true, false });
+    r.textures.push_back({ 1, PoolLightmap, true, false });
+    if (hasEnvmap) r.textures.push_back({ 2, s.envmap, true, true });
+    if (hasBase2) r.textures.push_back({ 7, s.base2, true, false });
+    if (hasDetail) r.textures.push_back({ 12, s.detail, s.detailMode == 1, false });
+    if (hasMask) r.textures.push_back({ 5, s.envmapMask, false, false });
+
+    r.blend = s.expectBlend;
+    r.alphaWrite = s.expectBlend == g64::BlendMode::None && !s.alphaTest;
+    if (s.alphaTest)
+    {
+        r.alphaFunc = 7;   // D3DCMP_GREATEREQUAL
+        r.alphaRef = 0.7f;
+    }
+    return { r };
+}
+
+struct GenericSpec
+{
+    std::string name;
+    bool vertexLit = false;
+    uint64_t base = PoolBaseOpaque, detail = 0, envmap = 0, envmapMask = 0;
+    bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false, halfLambert = false, blendTintByBaseAlpha = false;
+    int detailMode = 0;
+    float color[3] = { 1, 1, 1 };
+    float alpha = 1;
+    float envmapTint[3] = { 1, 1, 1 };
+    float envmapContrast = 0, envmapSaturation = 1, tintReplace = 0;
+    float selfIllumTint[3] = { 1, 1, 1 };
+    float detailScale = 4, detailBlend = 1, detailTint[3] = { 1, 1, 1 };
+    float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    g64::BlendMode expectBlend = g64::BlendMode::None;
+};
+
+g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", s.base, images);
+    if (s.detail) SetTexture(p, "detail", s.detail, images);
+    if (s.envmap) SetTexture(p, "envmap", s.envmap, images);
+    if (s.envmapMask) SetTexture(p, "envmapmask", s.envmapMask, images);
+    SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
+    SetParam(p, "alpha", { s.alpha });
+    SetParam(p, "envmaptint", { s.envmapTint[0], s.envmapTint[1], s.envmapTint[2] });
+    SetParam(p, "envmapcontrast", { s.envmapContrast });
+    SetParam(p, "envmapsaturation", { s.envmapSaturation });
+    SetParam(p, "tintreplacesbasecolor", { s.tintReplace });
+    SetParam(p, "selfillumtint", { s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2] });
+    SetParam(p, "detailscale", { s.detailScale });
+    SetParam(p, "detailblendfactor", { s.detailBlend });
+    SetParam(p, "detailblendmode", { float(s.detailMode) });
+    SetParam(p, "detailtint", { s.detailTint[0], s.detailTint[1], s.detailTint[2] });
+    SetParam(p, "selfillum", { s.selfIllum ? 1.0f : 0.0f });
+    SetParam(p, "basealphaenvmapmask", { s.baseAlphaEnvmapMask ? 1.0f : 0.0f });
+    SetParam(p, "vertexcolor", { s.vertexColor ? 1.0f : 0.0f });
+    SetParam(p, "alphatest", { s.alphaTest ? 1.0f : 0.0f });
+    SetParam(p, "halflambert", { s.halfLambert ? 1.0f : 0.0f });
+    SetParam(p, "blendtintbybasealpha", { s.blendTintByBaseAlpha ? 1.0f : 0.0f });
+    if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
+    return p;
+}
+
+// vertexlitgeneric_dx9_helper.cpp, written out for the materials the test uses.
+std::vector<ReferencePass> GenericReference(const GenericSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "vertexlit_and_unlit_generic_vs20.fxc";
+    r.psFile = "vertexlit_and_unlit_generic_ps2x.fxc";
+    const bool hasEnvmap = s.envmap != 0, hasMask = hasEnvmap && s.envmapMask != 0, hasDetail = s.detail != 0;
+    const bool vertexColor = !s.vertexLit && s.vertexColor;
+    r.vsDefines = { Flag("VERTEXCOLOR", vertexColor), Flag("CUBEMAP", hasEnvmap), Flag("HALFLAMBERT", s.halfLambert), "FLASHLIGHT=0", "SEAMLESS_BASE=0",
+                    "SEAMLESS_DETAIL=0", "SEPARATE_DETAIL_UVS=0", "DECAL=0", "USE_STATIC_CONTROL_FLOW=0", "DONT_GAMMA_CONVERT_VERTEX_COLOR=0",
+                    "COMPRESSED_VERTS=0", "DYNAMIC_LIGHT=0", "STATIC_LIGHT_VERTEX=0", "STATIC_LIGHT_LIGHTMAP=0", "DOWATERFOG=0", "SKINNING=0",
+                    "LIGHTING_PREVIEW=0", "MORPHING=0", "NUM_LIGHTS=0" };
+    r.psDefines = { Flag("DETAILTEXTURE", hasDetail), Flag("CUBEMAP", hasEnvmap), Flag("DIFFUSELIGHTING", s.vertexLit), Flag("ENVMAPMASK", hasMask),
+                    Flag("BASEALPHAENVMAPMASK", s.baseAlphaEnvmapMask), Flag("SELFILLUM", s.selfIllum && s.vertexLit), Flag("VERTEXCOLOR", vertexColor),
+                    "FLASHLIGHT=0", "SELFILLUM_ENVMAPMASK_ALPHA=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0),
+                    "SEAMLESS_BASE=0", "SEAMLESS_DETAIL=0", "DISTANCEALPHA=0", "DISTANCEALPHAFROMDETAIL=0", "SOFT_MASK=0", "OUTLINE=0", "OUTER_GLOW=0",
+                    "FLASHLIGHTDEPTHFILTERMODE=0", "DEPTHBLEND=0", Flag("BLENDTINTBYBASEALPHA", s.blendTintByBaseAlpha), "SRGB_INPUT_ADAPTER=0",
+                    "CUBEMAP_SPHERE_LEGACY=0", "PIXELFOGTYPE=0", "LIGHTING_PREVIEW=0", "FLASHLIGHTSHADOWS=0", "STATIC_LIGHT_LIGHTMAP=0", "DEBUG_LUXELS=0",
+                    "WRITEWATERFOGTODESTALPHA=0", "WRITE_DEPTH_TO_DESTALPHA=0", "CONVERT_TO_SRGB=0" };
+
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 47, 1, 1, 1, s.alpha);
+    SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.vs, 52, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
+    SetRegister(r.vs, 53, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
+
+    SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), s.tintReplace);
+    SetRegister(r.ps, 1, Linear(s.color[0]), Linear(s.color[1]), Linear(s.color[2]), s.alpha);
+    SetRegister(r.ps, 2, s.envmapContrast, s.envmapContrast, s.envmapContrast, 0);
+    SetRegister(r.ps, 3, s.envmapSaturation, s.envmapSaturation, s.envmapSaturation, 0);
+    SetRegister(r.ps, 4, s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2], s.detailBlend);
+    SetRegister(r.ps, 10, Linear(s.detailTint[0]), Linear(s.detailTint[1]), Linear(s.detailTint[2]), 0);
+    SetRegister(r.ps, 12, 0, 0, 0, 0);
+    SetRegister(r.ps, 20, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+
+    r.textures.push_back({ 0, s.base, true, false });
+    if (hasEnvmap) r.textures.push_back({ 1, s.envmap, true, true });
+    if (hasDetail) r.textures.push_back({ 2, s.detail, s.detailMode != 0, false });
+    if (hasMask) r.textures.push_back({ 4, s.envmapMask, false, false });
+
+    r.blend = s.expectBlend;
+    r.alphaWrite = s.expectBlend == g64::BlendMode::None && !s.alphaTest;
+    if (s.alphaTest)
+    {
+        r.alphaFunc = 7;
+        r.alphaRef = 0.7f;
+    }
+    return { r };
+}
+
+struct SpriteSpec
+{
+    std::string name;
+    int renderMode = 2;   // 2 trans texture, 3 glow, 5 trans add
+    bool noSrgb = true;
+    float color[3] = { 1, 1, 1 };
+    float alpha = 1;
+};
+
+g64::MaterialParams SpriteParams(const g64::IShader& shader, const SpriteSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", PoolBase, images);
+    SetParam(p, "spriterendermode", { float(s.renderMode) });
+    SetParam(p, "nosrgb", { s.noSrgb ? 1.0f : 0.0f });
+    SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
+    SetParam(p, "alpha", { s.alpha });
+    return p;
+}
+
+// sprite_dx9.cpp for the render modes the test uses.
+std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "sprite_vs20.fxc";
+    r.psFile = "sprite_ps2x.fxc";
+    const bool srgb = !s.noSrgb;
+    const bool constantColor = s.renderMode == 5;
+    const bool vertexColor = s.renderMode != 0 && s.renderMode != 5;
+    r.vsDefines = { Flag("VERTEXCOLOR", vertexColor), Flag("SRGB", srgb), "DOWATERFOG=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("VERTEXCOLOR", vertexColor), Flag("CONSTANTCOLOR", constantColor), "HDRTYPE=0", Flag("SRGB", srgb),
+                    "SRGB_OUTPUT_ADAPTER=0", "HDRENABLED=0", "PIXELFOGTYPE=0" };
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.ps, 0, srgb ? Linear(s.color[0]) : s.color[0], srgb ? Linear(s.color[1]) : s.color[1], srgb ? Linear(s.color[2]) : s.color[2], s.alpha);
+    SetRegister(r.ps, 1, 1, 0, 0, 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    r.textures.push_back({ 0, PoolBase, srgb, false });
+    r.srgbTarget = srgb;
+    r.blend = s.renderMode == 0 ? g64::BlendMode::None : s.renderMode == 2 ? g64::BlendMode::Alpha : g64::BlendMode::AlphaAdd;
+    r.alphaWrite = false;
+    return { r };
+}
+
+// ---------------------------------------------------------------------------- comparison
+
+struct Comparison
+{
+    size_t over = 0;
+    int worst = 0;
+    size_t worstIndex = 0;
+};
+
+Comparison Compare(const Pixels& a, const Pixels& b, int tolerance)
+{
+    Comparison c;
+    for (size_t i = 0; i < a.size(); i++)
+        for (int ch = 0; ch < 4; ch++)
+        {
+            const int d = std::abs(int((a[i] >> (8 * ch)) & 0xFF) - int((b[i] >> (8 * ch)) & 0xFF));
+            if (d > tolerance)
+                c.over++;
+            if (d > c.worst)
+            {
+                c.worst = d;
+                c.worstIndex = i;
+            }
+        }
+    return c;
+}
+
+void DumpPpm(const std::string& dir, const std::string& name, const Pixels& pixels)
+{
+    if (dir.empty())
+        return;
+    FILE* f = std::fopen((dir + "\\" + name + ".ppm").c_str(), "wb");
+    if (!f)
+        return;
+    std::fprintf(f, "P6\n%u %u\n255\n", TargetSize, TargetSize);
+    for (uint32_t p : pixels)
+    {
+        const uint8_t rgb[3] = { uint8_t(p), uint8_t(p >> 8), uint8_t(p >> 16) };
+        std::fwrite(rgb, 1, 3, f);
+    }
+    std::fclose(f);
+}
+
+struct Outcome
+{
+    bool ok = false;
+    std::string text;
+};
+
+Outcome RunComparison(Scene& scene, const std::string& name, const g64::IShader& shader, const g64::MaterialParams& params,
+                      const std::vector<ReferencePass>& reference, g64::BlendMode expectBlend)
+{
+    Outcome outcome;
+    try
+    {
+        const g64::ShaderConfig config{};
+        const g64::DrawVariant variant{};
+        scene.gpu.ResetUpload();
+        OurResult ours = DrawOurs(scene, shader, params, config, variant, true);
+        for (const std::string& p : ours.problems)
+            outcome.text += p + "; ";
+        if (!ours.problems.empty())
+            return outcome;
+        scene.gpu.ResetUpload();
+        const Pixels ref = DrawReference(scene, reference);
+        if (ours.passCount != reference.size())
+            outcome.text += "passes " + std::to_string(ours.passCount) + " expected " + std::to_string(reference.size()) + "; ";
+        if (ours.firstBlend != expectBlend)
+            outcome.text += "blend " + std::to_string(int(ours.firstBlend)) + " expected " + std::to_string(int(expectBlend)) + "; ";
+        if (ours.firstAlphaWrite != reference[0].alphaWrite)
+            outcome.text += "alpha write differs; ";
+        const Comparison c = Compare(ours.pixels, ref, 3);
+        const size_t samples = ref.size() * 4;
+        char line[160];
+        std::snprintf(line, sizeof(line), "worst %d at (%zu,%zu), %zu of %zu samples over 3", c.worst, c.worstIndex % TargetSize, c.worstIndex / TargetSize, c.over, samples);
+        outcome.text += line;
+        outcome.ok = outcome.text.find(';') == std::string::npos && c.worst <= 8 && c.over * 500 <= samples;
+        DumpPpm(scene.dump, name + "_ours", ours.pixels);
+        DumpPpm(scene.dump, name + "_ref", ref);
+    }
+    catch (const std::exception& e)
+    {
+        outcome.text = e.what();
+    }
+    return outcome;
+}
+
+bool CheckAbi()
+{
+    bool ok = true;
+    auto expect = [&](const char* what, size_t actual, size_t wanted) {
+        if (actual != wanted)
+        {
+            std::printf("FAIL abi %s: %zu, HLSL expects %zu\n", what, actual, wanted);
+            ok = false;
+        }
+    };
+    expect("FrameConstants", sizeof(g64::FrameConstants), 128);
+    expect("ObjectConstants", sizeof(g64::ObjectConstants), 96);
+    expect("SpriteMaterial", sizeof(g64::SpriteMaterial), 48);
+    expect("LightmappedMaterial", sizeof(g64::LightmappedMaterial), 16 * 13);
+    expect("GenericMaterial", sizeof(g64::GenericMaterial), 16 * 12);
+    return ok;
+}
+
+std::string Directory(const std::string& path) { return path.substr(0, path.find_last_of("\\/")); }
+}   // namespace
+
+int main(int argc, char** argv)
+{
+    char exePath[MAX_PATH];
+    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    const std::string exeDir = Directory(exePath);
+    g_sdkDir = exeDir + "\\..\\..\\..\\..\\sdk2013\\mp\\src\\materialsystem\\stdshaders";
+    std::string dump, only;
+    for (int i = 1; i + 1 < argc; i += 2)
+    {
+        const std::string flag = argv[i];
+        if (flag == "--sdk") g_sdkDir = argv[i + 1];
+        else if (flag == "--dump") dump = argv[i + 1];
+        else if (flag == "--case") only = argv[i + 1];
+    }
+    if (!CheckAbi())
+        return 1;
+
+    int failures = 0;
+    try
+    {
+        HMODULE dll = LoadLibraryA((exeDir + "\\g64shaders.dll").c_str());
+        if (!dll)
+            throw std::runtime_error("cannot load g64shaders.dll");
+        const auto create = reinterpret_cast<g64::IShaderLibrary* (*)()>(GetProcAddress(dll, "G64CreateShaderLibrary"));
+        if (!create)
+            throw std::runtime_error("G64CreateShaderLibrary is not exported");
+        g64::IShaderLibrary* library = create();
+        if (!library || library->RootSignature().empty())
+            throw std::runtime_error("the library has no pack");
+
+        Gpu gpu;
+        Scene scene{ gpu, *library, CreateReferenceRoot(gpu.Device()), {}, MakePool(), {}, dump };
+        for (const Image& image : scene.images)
+            scene.textures.push_back(gpu.CreateTexture(image));
+        const auto quad = MakeQuad();
+        ComPtr<ID3D12Resource> vertexBuffer = gpu.CreateBuffer(sizeof(quad), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* mapped = nullptr;
+        Check(vertexBuffer->Map(0, nullptr, &mapped), "Map vertices");
+        std::memcpy(mapped, quad.data(), sizeof(quad));
+        vertexBuffer->Unmap(0, nullptr);
+        scene.vertices = { vertexBuffer->GetGPUVirtualAddress(), sizeof(quad), VertexStride };
+        gpu.Execute();
+        gpu.ResetUpload();
+
+        using g64::BlendMode;
+        auto run = [&](const std::string& name, const char* shaderName, const g64::MaterialParams& params, const std::vector<ReferencePass>& ref, BlendMode blend) {
+            if (!only.empty() && only != name)
+                return;
+            const g64::IShader* shader = library->Find(shaderName);
+            const Outcome o = shader ? RunComparison(scene, name, *shader, params, ref, blend) : Outcome{ false, "shader not found" };
+            std::printf("%s %s: %s\n", o.ok ? "ok  " : "FAIL", name.c_str(), o.text.c_str());
+            failures += o.ok ? 0 : 1;
+        };
+
+        {
+            std::vector<SpriteSpec> specs(3);
+            specs[0].name = "sprite_normal_gamma"; specs[0].renderMode = 0;
+            specs[1].name = "sprite_glow_srgb"; specs[1].renderMode = 3; specs[1].noSrgb = false;
+            specs[2].name = "sprite_transadd_const"; specs[2].renderMode = 5; specs[2].noSrgb = false;
+            specs[2].color[0] = 0.6f; specs[2].color[2] = 0.3f; specs[2].alpha = 0.7f;
+            const g64::IShader& sprite = *library->Find("Sprite");
+            for (const SpriteSpec& s : specs)
+                run(s.name, "Sprite", SpriteParams(sprite, s, scene.images), SpriteReference(s), s.renderMode == 0 ? BlendMode::None : s.renderMode == 2 ? BlendMode::Alpha : BlendMode::AlphaAdd);
+        }
+
+        {
+            std::vector<LightmappedSpec> specs;
+            LightmappedSpec s;
+            s.name = "lmg_plain";
+            specs.push_back(s);
+            s = {}; s.name = "wvt_base2_detail"; s.shader = "WorldVertexTransition"; s.base2 = PoolBase2; s.vertexColor = true; s.detail = PoolDetail;
+            s.detailTint[0] = 0.9f; s.detailTint[2] = 0.8f; s.transform[0] = 1.5f; s.transform[3] = 0.1f; s.transform[5] = 1.5f; s.transform[7] = -0.2f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_envmap_mask_contrast"; s.envmap = PoolEnvmap; s.envmapMask = PoolEnvmapMask; s.envmapContrast = 0.7f; s.envmapSaturation = 0.5f;
+            s.fresnel = 0.4f; s.envmapTint[0] = 0.8f; s.envmapTint[1] = 0.9f; s.maskTransform[0] = 2; s.maskTransform[5] = 2;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_envmap_fast"; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_selfillum_tint"; s.base = PoolBase; s.selfIllum = true; s.selfIllumTint[1] = 0.6f; s.selfIllumTint[2] = 0.3f; s.expectBlend = BlendMode::Alpha;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_translucent_vertexcolor"; s.alpha = 0.6f; s.alpha2 = 0.8f; s.vertexColor = true; s.color[1] = 0.8f; s.color[2] = 0.7f; s.expectBlend = BlendMode::Alpha;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_alphatest"; s.base = PoolBase; s.alphaTest = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_detail_additive"; s.detail = PoolDetail; s.detailMode = 1; s.detailBlend = 0.5f; s.detailScale = 2;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_baseenvmapmask"; s.base = PoolBase; s.envmap = PoolEnvmap; s.baseAlphaEnvmapMask = true; s.expectBlend = BlendMode::Alpha;
+            specs.push_back(s);
+            for (const LightmappedSpec& spec : specs)
+            {
+                const g64::IShader& shader = *library->Find(spec.shader);
+                run(spec.name, spec.shader, LightmappedParams(shader, spec, scene.images), LightmappedReference(spec), spec.expectBlend);
+            }
+        }
+
+        {
+            std::vector<GenericSpec> specs;
+            GenericSpec s;
+            s.name = "unlit_vertexcolor"; s.vertexColor = true;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_translucent"; s.vertexLit = true; s.base = PoolBase; s.alpha = 0.8f; s.expectBlend = BlendMode::Alpha;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_envmap_detail"; s.vertexLit = true; s.envmap = PoolEnvmap; s.envmapMask = PoolEnvmapMask; s.envmapContrast = 0.6f;
+            s.envmapSaturation = 0.4f; s.detail = PoolDetail; s.detailTint[0] = 0.9f; s.detailTint[1] = 0.8f; s.transform[0] = 1.25f; s.transform[3] = 0.05f;
+            specs.push_back(s);
+            s = {}; s.name = "vertexlit_selfillum_halflambert"; s.vertexLit = true; s.base = PoolBase; s.selfIllum = true; s.halfLambert = true;
+            s.selfIllumTint[1] = 0.7f; s.selfIllumTint[2] = 0.5f; s.expectBlend = BlendMode::Alpha;
+            specs.push_back(s);
+            s = {}; s.name = "unlit_alphatest_color"; s.base = PoolBase; s.alphaTest = true; s.color[0] = 0.7f; s.color[1] = 0.9f;
+            specs.push_back(s);
+            for (const GenericSpec& spec : specs)
+            {
+                const char* shaderName = spec.vertexLit ? "VertexLitGeneric" : "UnlitGeneric";
+                const g64::IShader& shader = *library->Find(shaderName);
+                run(spec.name, shaderName, GenericParams(shader, spec, scene.images), GenericReference(spec), spec.expectBlend);
+            }
+        }
+        library->Release();
+    }
+    catch (const std::exception& e)
+    {
+        std::printf("FAIL: %s\n", e.what());
+        return 1;
+    }
+    std::printf(failures ? "%d cases failed\n" : "all cases passed\n", failures);
+    return failures ? 1 : 0;
+}
