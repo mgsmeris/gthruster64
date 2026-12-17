@@ -1403,6 +1403,73 @@ std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s, const 
     return { r };
 }
 
+struct WorldTwoTextureSpec
+{
+    std::string name;
+    uint64_t base = PoolBaseOpaque, detail = PoolBase, bump = 0;
+    bool detailAlphaMask = false, noDiffuseBump = false, selfIllum = false, vertexColor = false, alphaTest = false, additive = false;
+    float alpha = 1, detailScale = 4, selfIllumTint[3] = { 1, 1, 1 };
+    float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    g64::BlendMode expectBlend = g64::BlendMode::None;
+    Environment env;
+};
+
+g64::MaterialParams WorldTwoTextureParams(const g64::IShader& shader, const WorldTwoTextureSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", s.base, images);
+    SetTexture(p, "detail", s.detail, images);
+    if (s.bump) SetTexture(p, "bumpmap", s.bump, images);
+    SetParam(p, "detail_alpha_mask_base_texture", { s.detailAlphaMask ? 1.0f : 0.0f });
+    SetParam(p, "nodiffusebumplighting", { s.noDiffuseBump ? 1.0f : 0.0f });
+    SetParam(p, "selfillum", { s.selfIllum ? 1.0f : 0.0f });
+    SetParam(p, "selfillumtint", { s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2] });
+    SetParam(p, "vertexcolor", { s.vertexColor ? 1.0f : 0.0f });
+    SetParam(p, "alphatest", { s.alphaTest ? 1.0f : 0.0f });
+    SetParam(p, "additive", { s.additive ? 1.0f : 0.0f });
+    SetParam(p, "alpha", { s.alpha });
+    SetParam(p, "detailscale", { s.detailScale });
+    if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
+    return p;
+}
+
+// worldtwotextureblend.cpp (DrawPass without the flashlight): lightmappedgeneric_vs20.fxc with worldtwotextureblend_ps2x.fxc.
+std::vector<ReferencePass> WorldTwoTextureReference(const WorldTwoTextureSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "lightmappedgeneric_vs20.fxc";
+    r.psFile = "worldtwotextureblend_ps2x.fxc";
+    const bool hasBump = s.bump != 0, hasDiffuseBump = hasBump && !s.noDiffuseBump;
+    r.vsDefines = { "ENVMAP_MASK=0", "TANGENTSPACE=0", Flag("BUMPMAP", hasBump), Flag("DIFFUSEBUMPMAP", hasDiffuseBump), Flag("VERTEXCOLOR", s.vertexColor),
+                    "VERTEXALPHATEXBLENDFACTOR=0", "RELIEF_MAPPING=0", "SEAMLESS=0", "BUMPMASK=0", "FLASHLIGHT=0", "FASTPATH=0", "DOWATERFOG=0", "LIGHTING_PREVIEW=0" };
+    r.psDefines = { "DETAILTEXTURE=1", Flag("BUMPMAP", hasBump), Flag("DIFFUSEBUMPMAP", hasDiffuseBump), Flag("VERTEXCOLOR", s.vertexColor), Flag("SELFILLUM", s.selfIllum),
+                    Flag("DETAIL_ALPHA_MASK_BASE_TEXTURE", s.detailAlphaMask), "FLASHLIGHT=0", "SEAMLESS=0", "FLASHLIGHTDEPTHFILTERMODE=0", "FLASHLIGHTSHADOWS=0",
+                    Flag("WRITEWATERFOGTODESTALPHA", s.env.waterFogToAlpha), DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0),
+                    Flag("WRITE_DEPTH_TO_DESTALPHA", s.env.depthToAlpha), "CONVERT_TO_SRGB=0" };
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 47, 1, 1, 1, s.alpha);
+    SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.vs, 50, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
+    SetRegister(r.vs, 51, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
+    SetRegister(r.ps, 7, Linear(s.selfIllumTint[0]), Linear(s.selfIllumTint[1]), Linear(s.selfIllumTint[2]), 1);
+    SetRegister(r.ps, 10, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, s.env, 11, BlendIsAdditive(s.expectBlend));
+    r.textures.push_back({ 0, s.base, true, false });
+    r.textures.push_back({ 1, PoolLightmap, !s.env.hdr, false });
+    r.textures.push_back({ 3, s.detail, false, false });
+    if (hasBump) r.textures.push_back({ 4, s.bump, false, false });
+    r.blend = s.expectBlend;
+    r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
+    if (s.alphaTest)
+    {
+        r.alphaFunc = 7;
+        r.alphaRef = 0.7f;
+    }
+    return { r };
+}
+
 struct GenericSpec
 {
     std::string name;
@@ -2143,6 +2210,24 @@ int main(int argc, char** argv)
             const g64::IShader& card = *library->Find("SpriteCard");
             for (const SpriteCardSpec& spec : cards)
                 run(spec.name, "SpriteCard", SpriteCardParams(card, spec, scene.images), SpriteCardReference(spec), spec.expectBlend, spec.env);
+        }
+
+        {
+            std::vector<WorldTwoTextureSpec> blends;
+            WorldTwoTextureSpec w;
+            w.name = "wttb_plain"; blends.push_back(w);
+            w = {}; w.name = "wttb_detail_alpha_mask"; w.detailAlphaMask = true; blends.push_back(w);
+            w = {}; w.name = "wttb_bump_diffuse"; w.detailAlphaMask = true; w.bump = PoolBump; blends.push_back(w);
+            w = {}; w.name = "wttb_bump_nodiffuse_transform"; w.detailAlphaMask = true; w.bump = PoolBump; w.noDiffuseBump = true; w.transform[0] = 1.5f; w.transform[3] = 0.1f; blends.push_back(w);
+            w = {}; w.name = "wttb_selfillum_tint"; w.base = PoolBase; w.selfIllum = true; w.selfIllumTint[1] = 0.6f; w.selfIllumTint[2] = 0.3f; w.expectBlend = BlendMode::Alpha; blends.push_back(w);
+            w = {}; w.name = "wttb_vertexcolor_alpha"; w.vertexColor = true; w.alpha = 0.7f; w.expectBlend = BlendMode::Alpha; blends.push_back(w);
+            w = {}; w.name = "wttb_alphatest"; w.base = PoolBase; w.alphaTest = true; blends.push_back(w);
+            w = {}; w.name = "wttb_scale_range_fog_depth"; w.detailScale = 2; w.transform[0] = 2; w.transform[5] = 1.5f; w.env.fog = Environment::Fog::Range; w.env.depthToAlpha = true; blends.push_back(w);
+            w = {}; w.name = "wttb_additive_height_fog"; w.additive = true; w.expectBlend = BlendMode::Add; w.env.fog = Environment::Fog::Height; w.env.waterFogToAlpha = true; blends.push_back(w);
+            w = {}; w.name = "wttb_hdr_lightmap_bump"; w.detailAlphaMask = true; w.bump = PoolBump; w.env.hdr = true; blends.push_back(w);
+            const g64::IShader& blend = *library->Find("WorldTwoTextureBlend");
+            for (const WorldTwoTextureSpec& spec : blends)
+                run(spec.name, "WorldTwoTextureBlend", WorldTwoTextureParams(blend, spec, scene.images), WorldTwoTextureReference(spec), spec.expectBlend, spec.env);
         }
 
         {

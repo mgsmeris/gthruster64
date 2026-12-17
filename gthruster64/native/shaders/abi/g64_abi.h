@@ -137,6 +137,21 @@ struct SpriteCardMaterial
 };
 G64_STATIC_ASSERT_SIZE(SpriteCardMaterial, 16 * 7);
 
+// ---- WorldTwoTextureBlend ----
+#define G64_WORLDTWO_TEXTURE_BASE 0
+#define G64_WORLDTWO_TEXTURE_LIGHTMAP 1
+#define G64_WORLDTWO_TEXTURE_DETAIL 2
+#define G64_WORLDTWO_TEXTURE_BUMPMAP 3
+
+struct WorldTwoTextureMaterial
+{
+    MaterialCommon common;          // tint.a is $alpha (this shader ignores $color); alphaParams x and w: the alpha test
+    float4 selfIllumTint;           // rgb, linear
+    float4 baseTransform[2];
+    float4 detailTransform[2];      // the base transform scaled by $detailscale; the normal map follows it
+};
+G64_STATIC_ASSERT_SIZE(WorldTwoTextureMaterial, 16 * 7);
+
 // ---- Sky ----
 #define G64_SKY_TEXTURE_BASE 0
 
