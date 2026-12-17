@@ -55,7 +55,8 @@ struct ObjectConstants
     G64_ROW_MAJOR float4x4 world;   // model to world; the fourth row is the translation
     float4 entityColor;             // render colour and alpha of the entity
     uint4 drawState;                // x fog type (G64_FOG_*), y write depth to alpha, z write water fog to alpha,
-                                    // w 1 when the pass fades fog toward black (additive passes)
+                                    // w which colour fog fades toward: 0 the frame's fog colour, 1 black (additive
+                                    // passes), 2 grey 0.5 (modulating passes)
 };
 G64_STATIC_ASSERT_SIZE(ObjectConstants, 96);
 
@@ -121,6 +122,15 @@ struct SpriteMaterial
     float4 hdrColorScale;   // x $hdrcolorscale
 };
 G64_STATIC_ASSERT_SIZE(SpriteMaterial, 48);
+
+// ---- DecalModulate ----
+#define G64_DECAL_MODULATE_TEXTURE_BASE 0
+
+struct DecalModulateMaterial
+{
+    MaterialCommon common;  // rgb $color in linear space
+};
+G64_STATIC_ASSERT_SIZE(DecalModulateMaterial, 32);
 
 // ---- SpriteCard (every particle system) ----
 #define G64_SPRITECARD_TEXTURE_BASE 0

@@ -569,11 +569,18 @@ D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
     case g64::BlendMode::InvAlphaAdd: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
     case g64::BlendMode::PremultipliedAlpha: rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; break;
     case g64::BlendMode::InverseAlpha: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_SRC_ALPHA; break;
+    case g64::BlendMode::Modulate2x:  rt.SrcBlend = D3D12_BLEND_DEST_COLOR; rt.DestBlend = D3D12_BLEND_SRC_COLOR; break;
     default:                          rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ZERO; break;
     }
     // Direct3D 9 blends the alpha channel with the colour factors.
     rt.SrcBlendAlpha = rt.SrcBlend;
     rt.DestBlendAlpha = rt.DestBlend;
+    if (mode == g64::BlendMode::Modulate2x)
+    {
+        // Direct3D 12 takes no colour factors for the alpha channel.
+        rt.SrcBlendAlpha = D3D12_BLEND_DEST_ALPHA;
+        rt.DestBlendAlpha = D3D12_BLEND_SRC_ALPHA;
+    }
     return desc;
 }
 
@@ -1038,7 +1045,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
             ID3D12DescriptorHeap* heaps[] = { scene.gpu.SrvHeap(), scene.gpu.SamplerHeap() };
             list->SetDescriptorHeaps(2, heaps);
             list->SetGraphicsRootConstantBufferView(0, UploadBytes(scene.gpu, &frame, sizeof(frame)));
-            object.drawState.w = pass.state.fog == g64::FogMode::Black ? 1 : 0;
+            object.drawState.w = pass.state.fog == g64::FogMode::Black ? 1 : pass.state.fog == g64::FogMode::Grey ? 2 : 0;
             list->SetGraphicsRootConstantBufferView(1, UploadBytes(scene.gpu, &object, sizeof(object)));
             list->SetGraphicsRootConstantBufferView(2, UploadBytes(scene.gpu, pass.constants, std::max<size_t>(pass.constantBytes, 16)));
             list->SetGraphicsRootConstantBufferView(3, UploadBytes(scene.gpu, &lighting, sizeof(lighting)));
@@ -1948,6 +1955,52 @@ std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
     }
 }
 
+// DecalModulate has no source in the SDK. Our reading: the sprite shaders with the vertex colour and the constant colour,
+// without the light scale (the test's is 1), blended as destination times source twice, with fog fading toward grey.
+struct DecalSpec
+{
+    std::string name;
+    bool vertexColor = false;
+    float color[3] = { 1, 1, 1 };
+    float alpha = 1;
+    float frame = 0;
+    Environment env;
+};
+
+g64::MaterialParams DecalParams(const g64::IShader& shader, const DecalSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", PoolBase, images);
+    SetParam(p, "vertexcolor", { s.vertexColor ? 1.0f : 0.0f });
+    SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
+    SetParam(p, "alpha", { s.alpha });
+    SetParam(p, "frame", { s.frame });
+    p[p.Find("basetexture")].textureFrames = 2;
+    return p;
+}
+
+std::vector<ReferencePass> DecalReference(const DecalSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "sprite_vs20.fxc";
+    r.psFile = "sprite_ps2x.fxc";
+    r.vsDefines = { Flag("VERTEXCOLOR", s.vertexColor), "SRGB=1", "DOWATERFOG=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("VERTEXCOLOR", s.vertexColor), "CONSTANTCOLOR=1", "HDRTYPE=0", "SRGB=1", "SRGB_OUTPUT_ADAPTER=0", "HDRENABLED=0",
+                    DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0) };
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.ps, 0, Linear(s.color[0]), Linear(s.color[1]), Linear(s.color[2]), s.alpha);
+    SetRegister(r.ps, 1, 1.0f, 0, 0, 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetReferenceFog(r, s.env, 12, false);
+    SetRegister(r.ps, 29, 0.5f, 0.5f, 0.5f, DestAlphaDepthScale);
+    r.textures.push_back({ 0, PoolBase + (unsigned(s.frame) % 2), true, false });
+    r.srgbTarget = true;
+    r.blend = g64::BlendMode::Modulate2x;
+    r.alphaWrite = false;
+    return { r };
+}
+
 struct SpriteCardSpec
 {
     std::string name;
@@ -2584,6 +2637,7 @@ bool CheckAbi()
     expect("EyesMaterial", sizeof(g64::EyesMaterial), 16 * 7);
     expect("EyeRefractMaterial", sizeof(g64::EyeRefractMaterial), 16 * 7);
     expect("SkyHdrCompressedMaterial", sizeof(g64::SkyHdrCompressedMaterial), 16 * 4);
+    expect("DecalModulateMaterial", sizeof(g64::DecalModulateMaterial), 32);
     return ok;
 }
 
@@ -2686,6 +2740,17 @@ int main(int argc, char** argv)
             const g64::IShader& sprite = *library->Find("Sprite");
             for (const SpriteSpec& s : specs)
                 run(s.name, "Sprite", SpriteParams(sprite, s, scene.images), SpriteReference(s), s.renderMode == 0 ? BlendMode::None : (s.renderMode == 2 || s.renderMode == 8) ? BlendMode::Alpha : BlendMode::AlphaAdd, s.env);
+        }
+
+        {
+            std::vector<DecalSpec> decals(4);
+            decals[0].name = "decal_modulate_plain";
+            decals[1].name = "decal_modulate_vertex_color_tint"; decals[1].vertexColor = true; decals[1].color[0] = 0.6f; decals[1].color[2] = 0.8f; decals[1].alpha = 0.7f;
+            decals[2].name = "decal_modulate_range_fog_second_frame"; decals[2].env.fog = Environment::Fog::Range; decals[2].frame = 1;
+            decals[3].name = "decal_modulate_height_fog_vertex_color"; decals[3].vertexColor = true; decals[3].env.fog = Environment::Fog::Height;
+            const g64::IShader& decal = *library->Find("DecalModulate");
+            for (const DecalSpec& d : decals)
+                run(d.name, "DecalModulate", DecalParams(decal, d, scene.images), DecalReference(d), BlendMode::Modulate2x, d.env);
         }
 
         {

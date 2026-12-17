@@ -70,9 +70,14 @@ float PixelFogFactor(uint fogType, float eyeZ, float worldZ, float projZ)
     return RangeFogFactor(projZ, p.x, p.z, p.w);
 }
 
-// The colour fog blends toward: the frame's fog colour, or black for the additive passes (the
-// stock shaders' FogToBlack), which the renderer says in drawState.w.
-float3 PassFogColor() { return g_object.drawState.w != 0 ? float3(0, 0, 0) : g_frame.fogColor.rgb; }
+// The colour fog blends toward: the frame's fog colour, black for the additive passes (the stock
+// shaders' FogToBlack) or grey for the modulating ones (FogToGrey), which the renderer says in drawState.w.
+float3 PassFogColor()
+{
+    if (g_object.drawState.w == 2)
+        return float3(0.5f, 0.5f, 0.5f);
+    return g_object.drawState.w != 0 ? float3(0, 0, 0) : g_frame.fogColor.rgb;
+}
 
 // common_ps_fxc.h BlendPixelFog
 float3 BlendPixelFog(float3 color, float fogFactor, uint fogType)

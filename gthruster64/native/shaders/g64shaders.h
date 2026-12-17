@@ -122,9 +122,11 @@ enum class BlendMode : uint8_t
     InvAlphaAdd,      // 1 - src alpha, one (second pass of kRenderTransAlphaAdd)
     PremultipliedAlpha,   // one, 1 - src alpha
     InverseAlpha,         // 1 - src alpha, src alpha (the masked refraction)
+    Modulate2x,           // destination colour, source colour: twice the product, so that 0.5 leaves the target as it is (decals)
 };
 
-enum class FogMode : uint8_t { FogColor, Black };
+// Grey fades toward 0.5, the colour that leaves a Modulate2x target unchanged.
+enum class FogMode : uint8_t { FogColor, Black, Grey };
 
 // FrameBufferDepth: the frame buffer copy whose alpha channel holds the scene depth (the stock TEXTURE_FRAME_BUFFER_FULL_DEPTH).
 // FrameBuffer: the copy of the frame buffer that refractive materials sample (the stock TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0).
@@ -148,10 +150,11 @@ struct PassState
     bool depthWrite = true;
     bool depthEqual = false;       // the depth test passes only at equal depth (an alpha-tested flashlight pass)
     bool alphaWrite = false;
+    bool decalDepthBias = false;   // the stock decal polygon offset: the surface draws in front of the one it lies on
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11, Refract = 12, Eyes = 13, EyeRefract = 14, SkyHdrCompressed = 15 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11, Refract = 12, Eyes = 13, EyeRefract = 14, SkyHdrCompressed = 15, DecalModulate = 16 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant
