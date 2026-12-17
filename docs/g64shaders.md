@@ -105,17 +105,29 @@ the existing sm3hlsl translation. `ShaderEntryLock` is not needed for our shader
 (`sm3hlsl.h`, already verified against D3D9 by `shadereq`), with constants and state from the stock shader
 setup. Nothing is lost relative to today; each port moves a shader from the fallback to the native path.
 
-Unported features (fall back): bump maps, ssbump, bump masks, light warp, blend modulate, seamless mapping,
-outline and soft edges, distance alpha, flashlight pass, phong, rim light, depth blend, self-illum fresnel,
-envmap sphere legacy, cloak, sheen, emissive blend, compressed vertex normals (the renderer decompresses),
-the DETAIL_BLEND_MODEs the stock lightmapped shader itself skips.
+Unported features (fall back): blend modulate, seamless mapping, outline and soft edges, masked blending, the
+lightmapped flashlight pass, rare lightmapped mixes the pack leaves out (second normal map with a detail texture, light
+warp with detail / second normal map / second base texture, self-shadowed bump without diffuse bump lighting); for
+VertexLitGeneric: bump maps (separate stock shader `vertexlit_and_unlit_generic_bump`), phong, rim light, specular warp,
+diffuse warp, flashlight pass, depth blend, self-illum fresnel, envmap sphere legacy, cloak, sheen, emissive blend,
+distance alpha, compressed vertex normals (the renderer decompresses); all stock shaders without a class (Sky,
+SpriteCard, Water, Eyes, Refract, DecalModulate, WorldTwoTextureBlend, UnlitTwoTexture, SubRect, ...).
+
+Ported in round 2: LightmappedGeneric / WorldVertexTransition normal maps (diffuse bump over three lightmaps, self-shadowed
+bump, second normal map blended by vertex alpha, bump mask, normal map alpha as envmap mask, `$basetexturenoenvmap`,
+`$basetexture2noenvmap`, `$bumptransform`, `$bumptransform2`, light warp, `$ssbump` detail modes 10 and 11, `$albedo`
+replacing `$basetexture`, envmap reflecting the bumped normal); fog, depth and water-fog alpha, HDR, skinning, dynamic
+and static vertex lights for all ported shaders, with test cases (round 1 had written them without testing).
 
 ### 2.4 Assumptions to verify with an sa12 trace
 
-`BaseShader.cpp` (shaderlib) is not in the SDK. Used from memory: default state (depth nearer-or-equal, depth
-writes on, alpha function GEQUAL 0.7, cull on), blend types (BT_BLEND src alpha / inv src alpha, BT_BLENDADD src alpha / one,
-BT_ADD one / one), translucent materials do not write depth. The test cannot check these because it compares
-shader output, not state. The sprite constant colour handling (gamma to linear when SRGB) is from `sprite_dx9.cpp`.
+`BaseShader.cpp` (shaderlib) is not in the SDK. Used from memory and NOT yet checked against `stdshader_dx9.dll`
+(it has no symbols, so finding `DefaultFog`, `SetDefaultBlendingShadowState` and the state setup by REA needs a trace
+of a running game, which this round did not do): default state (depth nearer-or-equal, depth writes on, alpha function
+GEQUAL 0.7, cull on), blend types (BT_BLEND src alpha / inv src alpha, BT_BLENDADD src alpha / one, BT_ADD one / one,
+alpha channel blended with the colour factors), translucent materials do not write depth, additive materials fade fog
+to black (`DefaultFog`), and `SetPixelShaderConstantGammaToLinear` / `ModulationToLinear` for the sprite colour and HDR
+scale. The test cannot check these because it compares shader output, not state.
 
 ## 3. Test
 
@@ -133,12 +145,15 @@ the stock C++ side is reproduced by hand in the test (constants, combos), so a w
 in both; the fixed-function state (depth, culling) is not compared.
 
 A case passes with at most 0.2% of the samples differing by more than 3 and none by more than 8. Result of the last run:
-17 of 17 cases pass, with a worst difference of 0 (bit identical) in all of them: sprite normal / glow / transadd,
-LightmappedGeneric plain / envmap with mask and contrast / envmap fast path / self-illum tint / translucent with vertex
-colour and `$alpha2` / alpha test / additive detail / base alpha envmap mask, WorldVertexTransition with base2 and detail
-and texture transform, UnlitGeneric vertex colour / alpha test, VertexLitGeneric translucent / envmap + mask + detail +
-contrast / self-illum with half lambert. A deliberate 10% error in one reference constant was caught by 5 cases, so the
-comparison is sensitive.
-
-Not covered by the test: skinning, dynamic lights, fog, depth/water-fog alpha, HDR, the sprite
-frame-blend and alpha-add two-pass modes, DETAIL_BLEND_MODE above 1 for generic.
+all cases pass, nearly all bit identical (worst difference 0). Covered: sprite normal / glow / transadd / range and
+height fog / HDR (sRGB and gamma) / alpha-add two-pass / frame-blend two-pass (with HDR and fog);
+LightmappedGeneric plain / envmap with mask and contrast / fast path / self-illum tint / translucent with vertex colour
+and `$alpha2` / alpha test / additive detail / base alpha envmap mask / range fog / height fog with water-fog alpha /
+depth alpha / additive with black fog / HDR envmap; normal maps: plain, with envmap, with envmap mask, normal map
+alpha mask, `$basetexturenoenvmap`, self-shadowed bump (with envmap, with second map), transforms, detail (additive
+and self-shadowed modes 10 and 11), WorldVertexTransition with second normal map and `$basetexture2noenvmap`, bump
+mask, light warp (plain and bumped), fog / depth alpha / HDR with bump, bump with self-illum, vertex colour and alpha;
+UnlitGeneric / VertexLitGeneric: all of the above environment variants, 1 to 3 dynamic lights (point, spot,
+directional) with half lambert, static vertex light, skinning with envmap lit and unlit, detail blend modes 2 to 9.
+A deliberate 10% error in one reference constant was caught by 5 cases in round 1, so the comparison is sensitive.
+The lightmap offset of the test quad is large enough that the three bumped lightmap samples differ.
