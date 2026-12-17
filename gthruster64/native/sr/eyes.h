@@ -3,10 +3,11 @@
 // the job only computes the iris projection: the eye's world position and the two planes that map a point to the iris
 // texture's coordinates (`$eyeorigin`, `$irisu`, `$irisv`).
 //
-// Structure read from studiorender.dll 0x1800251AD-0x180025546 (eye basis from the target direction and the bone's up vector,
-// right = forward x up, up = right x forward, planes scaled by the iris size, offset by 0.5 minus the origin's projection).
-// The scale and eye-shift terms were not traced to their sources: the scale is 1 / (2 radius irisScale eyeSize) as the SDK
-// documents it, and the configuration's eye shift is not applied.
+// A transliteration of stock studiorender.dll 0x1800250A0 (the floating point order included; fronttest calls the stock
+// function and compares every bit): the eyeball's origin moved by the configuration's eye shift in the direction of the
+// origin's own sign, the view direction (to the view target, or the eyeball's own forward vector negated when the eye does not
+// follow), a basis from it and the bone's up vector, the eyeball's z offset applied sideways, and a scale from the iris scale,
+// the configured eye size and the bone matrix's own scale.
 #pragma once
 #include "a2_api.h"
 #include "gmod/studio_gmod.h"

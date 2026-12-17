@@ -576,20 +576,68 @@ void testPasses(const PackLibrary& library, const std::vector<std::string>& path
     check(withShadows.size() > plain.size(), "the shadow pass draws the model again");
 }
 
-void testEyes() {
-    MdlEyeball eyeball = {};
-    eyeball.radius = 0.5f;
-    eyeball.irisScale = 1.0f;
-    eyeball.up = {0, 0, 1};
-    eyeball.forward = {1, 0, 0};
-    BoneMatrix bone = {};
-    bone.m[0][0] = bone.m[1][1] = bone.m[2][2] = 1.0f;
-    StudioRenderConfig config = {};
-    config.eyeSize = 1.0f;
-    const EyeShaderParams params = computeEyeParams(eyeball, bone, {100, 0, 0}, config);
+// The eye basis against the stock function (0x1800250A0), which reads the configuration, the view target and the bone array
+// from its owner and writes the shader parameters into an eye record: random eyeballs, bones, targets and configurations.
+void testEyes(const StockStudioRender* stock) {
+    MdlEyeball plain = {};
+    plain.radius = 0.5f;
+    plain.irisScale = 1.0f;
+    plain.up = {0, 0, 1};
+    plain.forward = {1, 0, 0};
+    BoneMatrix identity = {};
+    identity.m[0][0] = identity.m[1][1] = identity.m[2][2] = 1.0f;
+    StudioRenderConfig plainConfig = {};
+    plainConfig.eyeSize = 1.0f;
+    const EyeShaderParams params = computeEyeParams(plain, identity, {100, 0, 0}, plainConfig);
     check(std::isfinite(params.irisU[0]) && std::isfinite(params.irisV[3]) && std::isfinite(params.origin[0]), "eye parameters are finite for a plain eyeball");
     check(std::fabs(params.irisU[1]) > 0.0f || std::fabs(params.irisU[2]) > 0.0f, "the iris plane has an extent across the view direction");
-    printf("eyes: parameters computed\n");
+    if (!stock) return;
+
+    constexpr size_t kOriginOffset = 0x38, kIrisUOffset = 0x08, kIrisVOffset = 0x18, kTargetOffset = 0x3C;
+    using StockEye = void (*)(void*, const void*, void*);
+    const StockEye stockEye = stock->function<StockEye>(0x1800250A0);
+    std::mt19937 random(11);
+    const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    constexpr int kCases = 20000;
+    size_t differ = 0;
+    for (int trial = 0; trial < kCases; ++trial) {
+        MdlEyeball eyeball = {};
+        eyeball.bone = 1;
+        eyeball.org = {real(-4, 4), real(-4, 4), trial % 5 == 0 ? 0.0f : real(-4, 4)};
+        eyeball.zOffset = real(-0.5f, 0.5f);
+        eyeball.irisScale = real(0.3f, 2.0f);
+        eyeball.up = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        eyeball.forward = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        BoneMatrix bones[2];
+        for (BoneMatrix& bone : bones)
+            for (auto& row : bone.m)
+                for (float& value : row) value = real(-2, 2);
+        StudioRenderConfig config = {};
+        config.eyeShiftX = real(-1, 1);
+        config.eyeShiftY = real(-1, 1);
+        config.eyeShiftZ = real(-1, 1);
+        config.eyeSize = real(0, 1.5f);
+        config.flags = trial % 3 == 0 ? 0u : 1u;
+        const Vec3 target = {real(-200, 200), real(-200, 200), real(-200, 200)};
+
+        std::vector<uint8_t> context(0x60, 0);
+        std::memcpy(context.data(), &config, sizeof config);
+        std::memcpy(context.data() + kTargetOffset, &target, sizeof target);
+        std::vector<uint8_t> self(0x100, 0);
+        const void* contextPointer = context.data();
+        const void* bonePointer = bones;
+        std::memcpy(self.data() + 8, &contextPointer, sizeof contextPointer);
+        std::memcpy(self.data() + 0xE8, &bonePointer, sizeof bonePointer);
+        std::vector<uint8_t> record(0x80, 0);
+        stockEye(self.data(), &eyeball, record.data());
+
+        const EyeShaderParams ours = computeEyeParams(eyeball, bones[1], target, config);
+        differ += std::memcmp(record.data() + kOriginOffset, ours.origin, sizeof ours.origin) != 0 ||
+                  std::memcmp(record.data() + kIrisUOffset, ours.irisU, sizeof ours.irisU) != 0 ||
+                  std::memcmp(record.data() + kIrisVOffset, ours.irisV, sizeof ours.irisV) != 0;
+    }
+    printf("eyes: %d random eyeballs, %zu differ from the stock function\n", kCases, differ);
+    check(differ == 0, "the eye origin and iris planes match the stock function bit for bit");
 }
 
 }   // namespace
@@ -607,7 +655,7 @@ int main(int argc, char** argv) {
     testLighting(stockLoaded ? &stock : nullptr);
     if (stockLoaded) testDecalsAgainstStock(stock);
     testSlots();
-    testEyes();
+    testEyes(stockLoaded ? &stock : nullptr);
 
     PackLibrary library;
     if (library.mount(defaultPacks(gameDirectory)) == 0) {

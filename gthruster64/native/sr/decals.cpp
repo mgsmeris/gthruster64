@@ -1,5 +1,7 @@
 #include "decals.h"
 
+#include "vec_math.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -8,7 +10,6 @@ namespace sr {
 
 namespace {
 
-constexpr float kNormalizeEpsilon = 1.1920929e-07f;     // 0x180065470 divides by the length plus this
 constexpr float kMinimumAxisLength = 0.001f;
 constexpr float kFacingThreshold = 0.1f;                // a vertex faces the decal when its weighted normal dot the decal normal reaches this
 constexpr size_t kMaxDecalVertices = 0x7FFF;            // stock draws no decal mesh with more indices than this
@@ -25,17 +26,6 @@ struct VertexProjection {
     float u = 0, v = 0;
     uint8_t flags = 0;
 };
-
-// 0x180065470: scales by 1 / (length + eps) and returns the length.
-float normalizeInPlace(float vector[3]) {
-    const float lengthSquared = vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
-    const float length = std::sqrt(lengthSquared);
-    const float scale = 1.0f / (length + kNormalizeEpsilon);
-    vector[0] *= scale;
-    vector[1] *= scale;
-    vector[2] *= scale;
-    return length;
-}
 
 // One of the three rows of a decal-to-bone matrix dotted with a point (the first three columns, and the fourth when `translated`).
 float rowDot(const BoneMatrix& matrix, int row, const Vec3& point) {
@@ -61,7 +51,7 @@ DecalClipVertex intersect(const DecalClipVertex& from, const DecalClipVertex& to
     out.position = {t * to.position.x + s * from.position.x, s * from.position.y + t * to.position.y, s * from.position.z + t * to.position.z};
     // Stock normalises the interpolated position into the normal's slot (not the interpolated normal); kept as it is.
     float normal[3] = {t * to.position.x + s * from.position.x, s * from.position.y + t * to.position.y, s * from.position.z + t * to.position.z};
-    normalizeInPlace(normal);
+    normalizeLikeStock(normal);
     out.normal = {normal[0], normal[1], normal[2]};
     out.u = (to.u - from.u) * t + from.u;
     out.v = (to.v - from.v) * t + from.v;
@@ -202,14 +192,14 @@ uint32_t decalClipCode(float u, float v) { return clipCodeOf(u, v); }
 
 bool computeDecalBasis(const Vec3& start, const Vec3& delta, const Vec3& up, DecalBasis* basis) {
     float normal[3] = {-delta.x, -delta.y, -delta.z};
-    if (normalizeInPlace(normal) == 0.0f) return false;
+    if (normalizeLikeStock(normal) == 0.0f) return false;
 
     float right[3] = {up.y * normal[2] - up.z * normal[1], up.z * normal[0] - up.x * normal[2], up.x * normal[1] - up.y * normal[0]};
-    if (normalizeInPlace(right) < kMinimumAxisLength) {
+    if (normalizeLikeStock(right) < kMinimumAxisLength) {
         right[0] = up.z * normal[2] - up.x * normal[1];
         right[2] = up.y * normal[1] - up.z * normal[0];
         right[1] = up.x * normal[0] - up.y * normal[2];
-        if (normalizeInPlace(right) < kMinimumAxisLength) return false;
+        if (normalizeLikeStock(right) < kMinimumAxisLength) return false;
     }
     const float vAxis[3] = {normal[1] * right[2] - normal[2] * right[1], normal[2] * right[0] - normal[0] * right[2], normal[0] * right[1] - normal[1] * right[0]};
 

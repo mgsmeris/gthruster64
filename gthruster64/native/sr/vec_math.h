@@ -18,6 +18,18 @@ inline Vec3 normalized(const Vec3& a) {
     return l > 0.0f ? a * (1.0f / l) : a;
 }
 
+// The studio code's vector normalisation (stock 0x180065470): scales by 1 / (length + epsilon) in place and returns the length.
+// A zero vector stays zero and a unit vector comes out a few ulps short of unit, as in stock.
+inline float normalizeLikeStock(float v[3]) {
+    constexpr float kEpsilon = 1.1920929e-07f;
+    const float length = std::sqrt((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2]);
+    const float scale = 1.0f / (length + kEpsilon);
+    v[0] *= scale;
+    v[1] *= scale;
+    v[2] *= scale;
+    return length;
+}
+
 inline Vec3 transformPoint(const BoneMatrix& m, const Vec3& p) {
     return {m.m[0][0] * p.x + m.m[0][1] * p.y + m.m[0][2] * p.z + m.m[0][3],
             m.m[1][0] * p.x + m.m[1][1] * p.y + m.m[1][2] * p.z + m.m[1][3],
