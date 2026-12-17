@@ -27,6 +27,8 @@ lua_pairs_order=1
 gc_udata_move=1
 # gc_pacing: with lua_vm=1, the collector works in small steps with a time limit per step and per frame (docs/lua-stability-plan.md, step 2)
 gc_pacing=1
+# engine_load: the map load as a graph on worker threads (docs/engine-load.md); the BSP lumps are read and unpacked ahead and answered from memory. Not tested in game
+engine_load=0
 # gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter (docs/lua-stability-plan.md, step 3)
 gc_worker=0
 async_models=0

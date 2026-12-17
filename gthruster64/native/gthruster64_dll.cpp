@@ -25,6 +25,7 @@
 #include <cstdint>
 #include "bigalloc.h"
 #include "loadscreen.h"
+#include "engine/load.h"
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
@@ -2608,6 +2609,30 @@ static void LogLookupCache()
 // The summary after each load is written with either switch on.
 static bool g_loadOn, g_readAheadOn, g_packCacheOn;
 
+// engine_load (engine/load.h, docs/engine-load.md): the BSP lumps of a map read ahead on the core's workers and answered from memory.
+static bool g_engineLoadOn;
+static void (*g_afterOnMap)(const char*);
+static void (*g_afterOnEnd)(bool);
+
+static void InstallEngineLoad(unsigned char* en, bool (*mainThread)())
+{
+    if (!OptionOn("engine_load")) return;
+    const G64Core* core = load::LoadCore(g_dir);
+    wchar_t maps[MAX_PATH];
+    wcscpy_s(maps, g_dir);                                           // the game's maps folder, from this module's folder
+    if (auto p = wcsrchr(maps, L'\\')) *p = 0;
+    if (auto p = wcsrchr(maps, L'\\')) p[1] = 0;
+    wcscat_s(maps, L"garrysmod\\maps\\");
+    const char* why = core ? load::Install(en, *core, mainThread, maps) : "gthruster64_core.dll is missing or too old";
+    if (why) { Log("engine load: not installed: %s", why); return; }
+    g_engineLoadOn = true;
+    g_afterOnMap = loadscreen::g_onMap;
+    g_afterOnEnd = loadscreen::g_onEnd;
+    loadscreen::g_onMap = [](const char* map) { if (g_afterOnMap) g_afterOnMap(map); load::OnMap(map); };
+    loadscreen::g_onEnd = [](bool complete) { load::OnEnd(complete); if (g_afterOnEnd) g_afterOnEnd(complete); };
+    Log("engine load: lumps of loose maps are read ahead and unpacked on worker threads");
+}
+
 static void InstallLoadingOnce()
 {
     static bool tried;
@@ -2667,12 +2692,15 @@ static void InstallLoadingOnce()
         return;
     }
     g_loadOn = true;
+    InstallEngineLoad(en, mainThread);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
     Log("loading: window kept alive %s, read-ahead %s", responsive ? "on" : "off", g_readAheadOn ? "on" : "off");
 }
 
 static void RemoveLoading()   // at hand-over to a newer instance
 {
+    if (g_engineLoadOn) load::Remove();
+    g_engineLoadOn = false;
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();
     if (g_packCacheOn) packcache::Remove();
