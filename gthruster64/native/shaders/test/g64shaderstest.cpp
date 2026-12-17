@@ -1755,6 +1755,43 @@ std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
     }
 }
 
+struct SkySpec
+{
+    std::string name;
+    float color[3] = { 1, 1, 1 };
+    float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    Environment env;
+};
+
+g64::MaterialParams SkyParams(const g64::IShader& shader, const SkySpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "basetexture", PoolBase, images);
+    SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
+    if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
+    return p;
+}
+
+// sky_dx9.cpp: sky_vs20.fxc and sky_ps2x.fxc with the texel offsets zero.
+std::vector<ReferencePass> SkyReference(const SkySpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "sky_vs20.fxc";
+    r.psFile = "sky_ps2x.fxc";
+    r.vsDefines = { "DOWATERFOG=0", "COMPRESSED_VERTS=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("WRITE_DEPTH_TO_DESTALPHA", s.env.depthToAlpha) };
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 48, 0, 0, 0, 0);
+    SetRegister(r.vs, 49, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 50, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.ps, 0, s.color[0], s.color[1], s.color[2], 1);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetRegister(r.ps, 29, 0, 0, 0, DestAlphaDepthScale);
+    r.textures.push_back({ 0, PoolBase, true, false });
+    r.alphaWrite = true;
+    return { r };
+}
+
 // ---------------------------------------------------------------------------- comparison
 
 struct Comparison
@@ -1936,6 +1973,15 @@ int main(int argc, char** argv)
             specs[8].name = "sprite_frameblend"; specs[8].renderMode = 7; specs[8].noSrgb = false; specs[8].frame = 0.3f; specs[8].alpha = 0.9f;
             specs[9].name = "sprite_frameblend_hdr_fog"; specs[9].renderMode = 7; specs[9].noSrgb = false; specs[9].frame = 0.75f; specs[9].alpha = 0.8f;
             specs[9].env.hdr = true; specs[9].hdrScale = 0.7f; specs[9].env.fog = Environment::Fog::Height;
+            {
+                std::vector<SkySpec> skies(3);
+                skies[0].name = "sky_plain";
+                skies[1].name = "sky_color_transform"; skies[1].color[0] = 0.5f; skies[1].color[2] = 0.8f; skies[1].transform[0] = 2; skies[1].transform[3] = 0.25f;
+                skies[2].name = "sky_depth_alpha"; skies[2].env.depthToAlpha = true;
+                const g64::IShader& sky = *library->Find("Sky");
+                for (const SkySpec& k : skies)
+                    run(k.name, "Sky", SkyParams(sky, k, scene.images), SkyReference(k), BlendMode::None, k.env);
+            }
             const g64::IShader& sprite = *library->Find("Sprite");
             for (const SpriteSpec& s : specs)
                 run(s.name, "Sprite", SpriteParams(sprite, s, scene.images), SpriteReference(s), s.renderMode == 0 ? BlendMode::None : (s.renderMode == 2 || s.renderMode == 8) ? BlendMode::Alpha : BlendMode::AlphaAdd, s.env);

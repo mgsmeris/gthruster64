@@ -119,6 +119,16 @@ struct SpriteMaterial
 };
 G64_STATIC_ASSERT_SIZE(SpriteMaterial, 48);
 
+// ---- Sky ----
+#define G64_SKY_TEXTURE_BASE 0
+
+struct SkyMaterial
+{
+    float4 color;           // rgb $color (times 16 for 16 bit integer HDR textures, which this renderer has none of)
+    float4 baseTransform[2];
+};
+G64_STATIC_ASSERT_SIZE(SkyMaterial, 48);
+
 // ---- LightmappedGeneric and WorldVertexTransition ----
 #define G64_LMG_TEXTURE_BASE 0
 #define G64_LMG_TEXTURE_LIGHTMAP 1

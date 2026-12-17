@@ -34,6 +34,7 @@ struct ParamValue
     uint64_t texture = 0;           // g64render's handle; 0 when the material has no such texture
     uint32_t textureFrames = 1;     // animation frames of the texture
     bool textureTranslucent = false;   // the texture has an alpha channel that blends (not an alpha test)
+    bool textureFloat = false;      // the texture is a 16 bit float format, which is read without sRGB conversion
     bool textureSsbump = false;     // the texture is a self-shadowed bump map (VTF flag SSBUMP)
     bool defined = false;           // the material's VMT sets this variable
 };
@@ -141,7 +142,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant
