@@ -1496,6 +1496,12 @@ int main(int argc, char** argv)
             specs.push_back(s);
             s = {}; s.name = "unlit_skinned_envmap"; s.envmap = PoolEnvmap; s.env.skinned = true;
             specs.push_back(s);
+            for (int mode = 2; mode <= 9; mode++)
+            {
+                s = {}; s.name = "vertexlit_detail_mode_" + std::to_string(mode); s.vertexLit = true; s.base = PoolBase; s.detail = PoolDetail; s.detailMode = mode;
+                s.detailBlend = 0.6f; s.detailTint[1] = 0.8f; s.env.staticLight = true; s.expectBlend = BlendMode::Alpha;
+                specs.push_back(s);
+            }
             for (const GenericSpec& spec : specs)
             {
                 const char* shaderName = spec.vertexLit ? "VertexLitGeneric" : "UnlitGeneric";
