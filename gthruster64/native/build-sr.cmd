@@ -22,6 +22,8 @@ cl %SR_FLAGS% /LD sr\sr_main.cpp sr\studio_front.cpp sr\studio_cvars.cpp matsys\
 echo built studiorender_sr.dll
 cl %SR_FLAGS% sr\triangletest.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\triangletest.exe /link synchronization.lib || exit /b 1
 echo built triangletest
+cl %SR_FLAGS% sr\vertextest.cpp sr\vertex_format.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\vertextest.exe /link synchronization.lib || exit /b 1
+echo built vertextest
 obj\srtest.exe %*
 if errorlevel 1 exit /b 1
 obj\modeltest.exe
@@ -33,3 +35,5 @@ if errorlevel 1 exit /b 1
 obj\fronttest.exe
 if errorlevel 1 exit /b 1
 obj\triangletest.exe
+if errorlevel 1 exit /b 1
+obj\vertextest.exe

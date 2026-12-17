@@ -83,7 +83,19 @@ float halfToFloat(uint16_t half) {
     return sign ? -value : value;
 }
 
-// Port of PackNormal_UBYTE4 (mathlib.h): per-octant projection onto x+y+z=1, signs of z and the binormal folded into the bytes.
+bool normalizeBoneWeights(float* weights, int count, int fileNumBones) {
+    float sum = 0.0f;
+    for (int k = 0; k < count; ++k) sum += weights[k];
+    constexpr int kUncheckedBones = 3;
+    if (count != 0 && fileNumBones <= kUncheckedBones && static_cast<double>(std::fabs(sum - 1.0f)) > kBoneWeightSumTolerance) return false;
+    if (sum == 0.0f) sum = 1.0f;
+    const float scale = 1.0f / sum;
+    for (int k = 0; k < count; ++k) weights[k] = scale * weights[k];
+    return true;
+}
+
+// PackNormal_UBYTE4 as stock compiled it (0x18000C590 for a normal, 0x18000C6E0 for a tangent): per-octant projection onto x+y+z=1 through
+// a reciprocal of the sum, signs of z and the binormal folded into the bytes. A normal's second byte gets its bias in one addition.
 uint32_t packNormalUbyte4(const Vec3& normal, bool isTangent, float binormalSign) {
     const float xSign = normal.x < 0.0f ? -1.0f : 1.0f;
     const float ySign = normal.y < 0.0f ? -1.0f : 1.0f;
@@ -94,13 +106,17 @@ uint32_t packNormalUbyte4(const Vec3& normal, bool isTangent, float binormalSign
     const float tSignBit = 0.5f * (1 - binormalSign);
 
     const float absX = xSign * normal.x, absY = ySign * normal.y, absZ = zSign * normal.z;
-    const float sum = absX + absY + absZ;
-    float xBits = absX / sum * 63;
-    float yBits = absY / sum * 63;
+    const float scale = 1.0f / (absZ + (absY + absX));
+    float xBits = (scale * absX) * 63;
+    float yBits = (scale * absY) * 63;
     xBits = xBits * xSign - xSignBit + 64.0f;
-    yBits = yBits * ySign - ySignBit + 64.0f;
+    yBits = yBits * ySign - ySignBit;
     xBits = xBits * zSign - zSignBit + 128.0f;
-    yBits = yBits * binormalSign - tSignBit + 128.0f;
+    if (isTangent) {
+        yBits = (yBits + 64.0f) * binormalSign - tSignBit + 128.0f;
+    } else {
+        yBits += 192.0f;
+    }
 
     const uint32_t x = static_cast<uint8_t>(xBits);
     const uint32_t y = static_cast<uint8_t>(yBits);

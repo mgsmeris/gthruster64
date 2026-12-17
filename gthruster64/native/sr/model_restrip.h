@@ -18,6 +18,7 @@ enum class PaletteOrder { Greedy, Sequential };
 struct VertexBones {
     uint8_t count;           // bones the vertex is weighted to, 1 to 3
     uint8_t bone[3];
+    uint8_t fileCount;       // the .vvd's own bone count, which decides whether stock checks the weights' sum
 };
 
 struct PalettePlan {

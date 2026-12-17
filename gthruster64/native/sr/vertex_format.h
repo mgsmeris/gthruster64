@@ -89,6 +89,12 @@ SourceVertex unpackVertex(const VertexLayout& layout, const uint8_t* source);
 uint32_t packNormalUbyte4(const Vec3& normal, bool isTangent, float binormalSign);
 Vec3 unpackNormalUbyte4(uint32_t packed, bool isTangent, float* binormalSign);
 
+// The bone weights of a vertex as stock stores them (R_AddVertexToMesh, 0x18005E500): the `count` weights of the vertex's bones are scaled
+// by one over their sum (a zero sum counts as one). A vertex of at most three bones in the file whose weights sum further from one than
+// kBoneWeightSumTolerance is refused: stock drops the strip group it belongs to. Returns false for a refused vertex.
+constexpr double kBoneWeightSumTolerance = 0.001;
+bool normalizeBoneWeights(float* weights, int count, int fileNumBones);
+
 float halfToFloat(uint16_t half);
 
 }   // namespace sr

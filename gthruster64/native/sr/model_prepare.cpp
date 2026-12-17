@@ -254,6 +254,7 @@ private:
         groupVertices_.resize(static_cast<size_t>(group.numVerts));
         groupBones_.resize(groupVertices_.size());
         groupMeshVertex_.resize(groupVertices_.size());
+        bool refused = false;
         for (int i = 0; i < group.numVerts; ++i) {
             const int64_t raw = source_.rawIndex(context.meshBase + vtxVertices[i].origMeshVertId);
             if (raw < 0) return fail(format("mesh %d: vertex %u is outside the .vvd", context.meshId, vtxVertices[i].origMeshVertId));
@@ -268,6 +269,7 @@ private:
             vertex.numBones = static_cast<uint8_t>(std::clamp<int>(file.numBones, 1, kMaxBonesPerVertex));
             VertexBones& bones = groupBones_[static_cast<size_t>(i)];
             bones.count = vertex.numBones;
+            bones.fileCount = file.numBones;
             for (int k = 0; k < vertex.numBones; ++k) {
                 const uint8_t bone = static_cast<uint8_t>(file.bone[k]);
                 if (bone >= out_->numBones) return fail(format("mesh %d: vertex bone %u of %d", context.meshId, bone, out_->numBones));
@@ -276,8 +278,14 @@ private:
                 vertex.weight[k] = file.numBones ? file.weight[k] : 1.0f;
             }
             if (!file.numBones) vertex.weight[0] = 1.0f;
+            float stored[kMaxBonesPerVertex];
+            std::copy(vertex.weight, vertex.weight + kMaxBonesPerVertex, stored);
+            refused = refused || !normalizeBoneWeights(stored, vertex.numBones, file.numBones);
             groupMeshVertex_[static_cast<size_t>(i)] = vtxVertices[i].origMeshVertId;
         }
+
+        // Stock refuses a skinned group with a vertex whose weights do not sum to one (R_AddVertexToMesh) and builds nothing for it.
+        if (refused && !rigid_) return true;
 
         if (!collectTriangles(group, vtxIndices)) return false;
         const size_t triangleCount = triangles_.size() / 3;
@@ -411,7 +419,7 @@ private:
                     int32_t& emitted = remap_[groupVertex];
                     if (emitted < 0) {
                         emitted = static_cast<int32_t>(lod->vertices.size() - baseVertex);
-                        lod->vertices.push_back(slotted(groupVertices_[groupVertex], slotOfBone));
+                        lod->vertices.push_back(slotted(groupVertices_[groupVertex], groupBones_[groupVertex], slotOfBone));
                         attachFlexes(context, groupVertex, static_cast<uint32_t>(lod->vertices.size() - 1) - group->firstVertex, lod);
                     }
                     lod->indices.push_back(static_cast<uint16_t>(emitted));
@@ -422,8 +430,9 @@ private:
         sortFlexDeltas(lod, group);
     }
 
-    // The vertex as the palette stores it: bones named by slot. A rigid model's vertices all use matrix 0.
-    SourceVertex slotted(SourceVertex vertex, const std::vector<int32_t>& slotOfBone) const {
+    // The vertex as the palette stores it: bones named by slot, weights scaled to sum to one as stock stores them. A rigid model's vertices all
+    // use matrix 0.
+    SourceVertex slotted(SourceVertex vertex, const VertexBones& bones, const std::vector<int32_t>& slotOfBone) const {
         if (rigid_) {
             vertex.numBones = 1;
             vertex.bone[0] = 0;
@@ -431,6 +440,7 @@ private:
             vertex.weight[1] = vertex.weight[2] = 0.0f;
             return vertex;
         }
+        normalizeBoneWeights(vertex.weight, vertex.numBones, bones.fileCount);
         for (int k = 0; k < vertex.numBones; ++k) vertex.bone[k] = static_cast<uint8_t>(slotOfBone[vertex.bone[k]]);
         return vertex;
     }
