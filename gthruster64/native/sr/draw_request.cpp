@@ -121,10 +121,15 @@ void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cur
 // The model once more for every shadow of the frame, drawn with that shadow's material and projection.
 void recordShadows(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
     for (int s = 0; s < request.numShadows; ++s) {
-        if (!request.shadowBinds[s]) continue;
+        const bool flashlight = request.shadowIsFlashlight[s] != 0;
+        if (!flashlight && !request.shadowBinds[s]) continue;
         setIdentityMap(stream, cursor);
         cursor->weights = -1;
         stream.setShadow(&request.shadowStates[s]);
+        if (flashlight) {
+            recordMeshes(request, stream, cursor, false);
+            continue;
+        }
         stream.bind(request.shadowBinds[s]);
         recordMeshes(request, stream, cursor, true);
     }
@@ -219,10 +224,12 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     }
     std::vector<BindToken> shadowBinds;
     std::vector<ShadowState> shadowStates;
+    std::vector<uint8_t> shadowIsFlashlight;
     if ((args.passes & kPassShadows) && args.shadows) {
         for (int s = 0; s < args.numShadows; ++s) {
             shadowBinds.push_back(args.shadows[s].material ? front_.prepareBind(args.shadows[s].material, args.shadows[s].proxyData) : BindToken{});
             shadowStates.push_back(args.shadows[s].state);
+            shadowIsFlashlight.push_back(!args.shadows[s].material && args.shadows[s].state.hasFlashlightState ? 1 : 0);
         }
     }
 
@@ -247,6 +254,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->numShadows = static_cast<int>(shadowBinds.size());
     request->shadowBinds = copyToArena(front_, shadowBinds.data(), shadowBinds.size());
     request->shadowStates = copyToArena(front_, shadowStates.data(), shadowStates.size());
+    request->shadowIsFlashlight = copyToArena(front_, shadowIsFlashlight.data(), shadowIsFlashlight.size());
     if (args.colorMeshes && (args.passes & kPassModel)) {
         std::vector<ColorStream> colorStreams(geometry.meshes.size());
         for (size_t mesh = 0; mesh < colorStreams.size(); ++mesh) {

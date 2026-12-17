@@ -48,7 +48,7 @@ public:
         push({OpCode::ColorStream, stream ? reinterpret_cast<uint64_t>(stream->mesh) : 0, stream ? static_cast<uint64_t>(stream->vertexOffsetInBytes) : 0, stream ? static_cast<uint32_t>(stream->vertexCount) : 0});
     }
     void setShadow(const ShadowState* shadow) override {
-        push({OpCode::Shadow, shadow ? hashBytes(shadow->worldToTexture, sizeof shadow->worldToTexture) : 0, shadow ? reinterpret_cast<uint64_t>(shadow->flashlightState) : 0});
+        push({OpCode::Shadow, shadow ? hashBytes(shadow->worldToTexture, sizeof shadow->worldToTexture) : 0, shadow ? hashBytes(shadow->flashlightState, sizeof shadow->flashlightState) * (shadow->hasFlashlightState ? 1 : 0) : 0});
     }
     void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) override {
         push({OpCode::Dynamic, hashBytes(vertices, sizeof(DynamicVertex) * vertexCount), hashBytes(indices, sizeof(uint16_t) * indexCount), vertexCount, indexCount});

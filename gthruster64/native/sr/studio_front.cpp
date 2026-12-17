@@ -430,7 +430,8 @@ void StudioRenderFront::AddShadow(Material* material, ProxyData proxyData, Flash
     ShadowCaster caster;
     caster.material = material;
     caster.proxyData = proxyData;
-    caster.state.flashlightState = flashlightState;
+    caster.state.hasFlashlightState = flashlightState != nullptr;
+    if (flashlightState) std::memcpy(caster.state.flashlightState, flashlightState, sizeof caster.state.flashlightState);
     caster.state.depthTexture = flashlightDepthTexture;
     if (worldToTexture) std::memcpy(caster.state.worldToTexture, worldToTexture, sizeof caster.state.worldToTexture);
     shadows_.push_back(caster);

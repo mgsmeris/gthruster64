@@ -44,8 +44,11 @@ struct EyeShaderParams {
 };
 
 // The projected-texture state of one shadow or flashlight pass (stock AddShadow's arguments).
+// The flashlight state is copied (stock AddShadow copies its 0x98 bytes and the 0x40 byte matrix: the caller's are transient).
+constexpr size_t kFlashlightStateBytes = 0x98;
 struct ShadowState {
-    void* flashlightState = nullptr;
+    bool hasFlashlightState = false;
+    uint8_t flashlightState[kFlashlightStateBytes] = {};
     void* depthTexture = nullptr;
     float worldToTexture[16] = {};
 };

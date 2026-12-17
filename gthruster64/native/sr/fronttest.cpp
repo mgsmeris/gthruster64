@@ -503,7 +503,9 @@ Signature signatureOf(const std::vector<Op>& log) {
     return signature;
 }
 
-std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLibrary& library, const std::vector<std::string>& paths, bool decals, bool shadows, size_t* decalMeshes, size_t* shadowOps) {
+enum class ShadowKind { None, Projected, Flashlight };
+
+std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLibrary& library, const std::vector<std::string>& paths, bool decals, ShadowKind shadows, size_t* decalMeshes, size_t* shadowOps) {
     FrontRig rig(mode, threads);
     Scene scene;
     std::vector<Op> log;
@@ -518,9 +520,9 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
 
     DecalHandle list = decals ? front.CreateDecalList(&scene.hardware) : nullptr;
     int decalMaterial = 0, shadowMaterial = 0, flashlight = 0, depth = 0;
-    if (shadows) {
+    if (shadows != ShadowKind::None) {
         Matrix4x4 worldToTexture = {};
-        front.AddShadow(reinterpret_cast<Material*>(&shadowMaterial), nullptr, reinterpret_cast<FlashlightState*>(&flashlight), &worldToTexture, reinterpret_cast<Texture*>(&depth));
+        front.AddShadow(shadows == ShadowKind::Projected ? reinterpret_cast<Material*>(&shadowMaterial) : nullptr, nullptr, reinterpret_cast<FlashlightState*>(&flashlight), &worldToTexture, reinterpret_cast<Texture*>(&depth));
     }
     DrawModelInfo info = {};
     info.studioHdr = scene.header.data();
@@ -557,24 +559,30 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
 
 void testPasses(const PackLibrary& library, const std::vector<std::string>& paths) {
     size_t decalMeshes = 0, shadowOps = 0, plainDecals = 0, plainShadows = 0;
-    const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, false, &plainDecals, &plainShadows);
+    const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::None, &plainDecals, &plainShadows);
     check(!plain.empty(), "the front loads and draws a model through LoadModel and DrawModel");
     check(plainDecals == 0 && plainShadows == 0, "no decal or shadow operations without them");
 
-    const std::vector<Op> withDecals = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, true, false, &decalMeshes, &shadowOps);
-    const std::vector<Op> parallelDecals = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, true, false, nullptr, nullptr);
+    const std::vector<Op> withDecals = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, true, ShadowKind::None, &decalMeshes, &shadowOps);
+    const std::vector<Op> parallelDecals = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, true, ShadowKind::None, nullptr, nullptr);
     printf("decals: %zu dynamic meshes over six draws that each follow one AddDecal\n", decalMeshes);
     check(signatureOf(withDecals) == signatureOf(parallelDecals), "decal operations are the same recorded inline and on workers");
     // Draw k follows k operations and shows the newest five: 1+2+3+4+5+5 meshes when every operation hits the model.
     check(decalMeshes > 0 && decalMeshes <= 20, "decals are drawn, never one added after its draw nor more than the limit");
 
     size_t shadows = 0, shadowDecals = 0;
-    const std::vector<Op> withShadows = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, true, &shadowDecals, &shadows);
-    const std::vector<Op> parallelShadows = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, false, true, nullptr, nullptr);
+    const std::vector<Op> withShadows = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::Projected, &shadowDecals, &shadows);
+    const std::vector<Op> parallelShadows = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, false, ShadowKind::Projected, nullptr, nullptr);
     printf("shadows: %zu shadow state ops over six draws with one caster\n", shadows);
     check(shadows == 12, "each draw opens and closes one shadow pass");
     check(signatureOf(withShadows) == signatureOf(parallelShadows), "shadow passes are the same recorded inline and on workers");
     check(withShadows.size() > plain.size(), "the shadow pass draws the model again");
+    // A flashlight entry (no material) draws the model's own materials again under the flashlight state.
+    size_t flashlightStates = 0;
+    const std::vector<Op> withFlashlight = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::Flashlight, nullptr, &flashlightStates);
+    const auto countOps = [](const std::vector<Op>& log, OpCode code) { return static_cast<size_t>(std::count_if(log.begin(), log.end(), [code](const Op& op) { return op.code == code; })); };
+    printf("flashlight: %zu state ops, %zu geometry draws against %zu without it\n", flashlightStates, countOps(withFlashlight, OpCode::Draw), countOps(plain, OpCode::Draw));
+    check(flashlightStates == 12 && countOps(withFlashlight, OpCode::Draw) == 2 * countOps(plain, OpCode::Draw), "a flashlight draws every mesh of the model once more with its own materials");
 }
 
 // The eye basis against the stock function (0x1800250A0), which reads the configuration, the view target and the bone array

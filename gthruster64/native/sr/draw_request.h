@@ -20,7 +20,8 @@ namespace sr {
 // The parts of a draw: the model, the decals of its list, and the projected-texture (shadow) passes.
 enum DrawPass : uint32_t { kPassModel = 1, kPassDecals = 2, kPassShadows = 4, kPassAll = 7 };
 
-// One AddShadow of the frame: the material that draws the projection and the state it needs.
+// One AddShadow of the frame: the material that draws the projection and the state it needs. Without a material the entry is
+// a flashlight (stock 0x18000DA50): the model's own materials are drawn again with the flashlight state set.
 struct ShadowCaster {
     void* material = nullptr;
     void* proxyData = nullptr;
@@ -71,6 +72,7 @@ struct DrawRequest {
     const BindToken* decalBinds = nullptr;      // one per shown operation
     const ShadowState* shadowStates = nullptr;  // copies in the frame arena
     const BindToken* shadowBinds = nullptr;
+    const uint8_t* shadowIsFlashlight = nullptr;  // one per shadow: 1 draws the model's own materials under the flashlight state
     int numShadows = 0;
     const ColorStream* colorStreams = nullptr;  // one per mesh of the LOD (copies in the frame arena); null when the draw has none
 };
