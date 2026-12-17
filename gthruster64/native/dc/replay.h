@@ -108,7 +108,7 @@ private:
     }
     template <int I, int S>
     static constexpr bool isChangedOnPurpose() {
-        return (I == kIfaceMdl && (S == mdl::GetAsyncLoad || S == mdl::SetAsyncLoad)) || (I == kIfaceDataCache && S == datacache::Flush);
+        return (I == kIfaceMdl && (S == mdl::GetAsyncLoad || S == mdl::SetAsyncLoad)) || (I == kIfaceDataCache && (S == datacache::Flush || S == datacache::GetStatus));   // the stock accounting ends with negative locked counts
     }
     void report(const conform::Rec& rec, std::string detail) {
         mismatches_.push_back({rec.seq, rec.iface(), rec.slot(), std::move(detail)});
@@ -215,6 +215,12 @@ void Replayer::call(const conform::Rec& rec, R (*)(A...)) {
         }
     };
     Outcome fresh = invoke();
+    if constexpr (I == kIfaceDataCache && S == datacache::GetStatus) {
+        if (g_dumpReplay && std::get<0>(args).target) {
+            const unsigned* w = reinterpret_cast<const unsigned*>(std::get<0>(args).target);
+            std::printf("      status words %u %u %u %u %u %u\n", w[0], w[1], w[2], w[3], w[4], w[5]);
+        }
+    }
     if constexpr (isGetterThatMayPend<I, S>()) {
         if (settled_ && !expected.sameAs(fresh)) {
             conform::vcall<void>(target.object(), mdl::FinishPendingLoads);
@@ -228,8 +234,12 @@ void Replayer::call(const conform::Rec& rec, R (*)(A...)) {
     if (!expected.sameAs(fresh)) {
         std::ostringstream text;
         text << differingPart(expected, fresh) << " differs: recorded scalar " << expected.scalar << " size "
-             << expected.image.size << " hash " << std::hex << expected.image.hash << std::dec << ", replayed scalar "
-             << fresh.scalar << " size " << fresh.image.size << " hash " << std::hex << fresh.image.hash;
+             << expected.image.size << (expected.image.present ? " present" : " absent") << " hash " << std::hex << expected.image.hash << std::dec
+             << ", replayed scalar " << fresh.scalar << " size " << fresh.image.size << (fresh.image.present ? " present" : " absent") << " hash "
+             << std::hex << fresh.image.hash << std::dec;
+        if (!(expected.output == fresh.output))
+            text << "; output recorded size " << expected.output.size << " hash " << std::hex << expected.output.hash << ", replayed size "
+                 << fresh.output.size << " hash " << fresh.output.hash;
         report(rec, text.str());
     }
 }

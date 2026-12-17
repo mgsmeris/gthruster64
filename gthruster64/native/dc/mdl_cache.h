@@ -54,6 +54,7 @@ struct Entry {
     uint16_t refs = 0;
     void* userData = nullptr;
     bool errorModel = false;
+    bool included = false;                         // loaded as an include of another model: its collision set counts as loaded
     TypeData types[kDataTypeCount];
     std::unique_ptr<TypeData[]> animBlocks;        // sized when the header is published
     int animBlockCount = 0;
@@ -133,7 +134,6 @@ private:
 
     // entries and names (mdl_cache.cpp)
     Entry* entry(MdlHandle handle) const;
-    MdlHandle errorModelHandle();
     int dxSupportLevel() const;
     void loadHeader(MdlHandle handle, Entry& e);
     bool publishHeader(MdlHandle handle, Entry& e, std::vector<uint8_t>&& image);
@@ -187,7 +187,7 @@ private:
     std::deque<Entry> owned_;                             // entries never move: callers hold pointers into them
     std::unordered_map<std::string, MdlHandle> byName_;   // lower case name
     MdlHandle nextHandle_ = 0;
-    MdlHandle errorHandle_ = kInvalidMdlHandle;
+    std::vector<uint8_t> errorFile_;                      // models/error.mdl as read from disk, for substitutions
 
     // loading
     std::mutex completedMutex_;

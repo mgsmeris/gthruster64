@@ -144,7 +144,9 @@ void testOurDll(const Options& options) {
     for (void* object : {dataCache, mdl, studio}) {
         expect(conform::vcall<void*>(object, appsystem::QueryInterface, kMdlCacheName) == mdl, "QueryInterface(MDLCache004)");
         expect(conform::vcall<void*>(object, appsystem::QueryInterface, kStudioDataCacheName) == studio, "QueryInterface(VStudioDataCache005)");
-        expect(conform::vcall<void*>(object, appsystem::QueryInterface, kDataCacheName) == dataCache, "QueryInterface(VDataCache003)");
+        // The stock DLL serves its own interface name only from the data cache object.
+        expect(conform::vcall<void*>(object, appsystem::QueryInterface, kDataCacheName) == (object == dataCache ? dataCache : nullptr),
+               "QueryInterface(VDataCache003)");
         expect(conform::vcall<void*>(object, appsystem::QueryInterface, "Other001") == nullptr, "QueryInterface of an unknown name is null");
     }
 

@@ -135,11 +135,6 @@ bool MdlCache::isErrorModel(MdlHandle handle) {
     return e && e->errorModel;
 }
 
-MdlHandle MdlCache::errorModelHandle() {
-    if (errorHandle_ == kInvalidMdlHandle) errorHandle_ = findMdl(kErrorModelName);
-    return errorHandle_;
-}
-
 // ---------------------------------------------------------------------------------------------
 // The studiohdr (D1: read at once, the caller needs it now)
 
@@ -172,26 +167,33 @@ void MdlCache::loadHeader(MdlHandle handle, Entry& e) {
     if (control) fs_.release(control);
     if (error == HeaderError::None && publishHeader(handle, e, std::move(image))) return;
 
-    if (handle == errorHandle_ || handle == kInvalidMdlHandle) {
+    if (e.errorModel || e.name == kErrorModelName) {
         header.state.store(LoadState::Failed);   // the error model itself is missing: nothing to fall back to
         return;
     }
     useErrorModel(handle, e);
 }
 
+// A model that cannot be loaded is served the error model's header, converted for its own handle. The error
+// model is read from its file directly: a substitution takes no handle, so the numbering of the next models is
+// the stock one.
 void MdlCache::useErrorModel(MdlHandle handle, Entry& e) {
-    const MdlHandle errorHandle = errorModelHandle();
-    const auto* errorHeader = static_cast<const uint8_t*>(getStudioHdr(errorHandle));
-    Entry* errorEntry = entry(errorHandle);
     TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
-    if (!errorHeader || !errorEntry) {
+    if (errorFile_.empty()) {
+        FsControl control = nullptr;
+        void* data = nullptr;
+        int size = 0;
+        if (fs_.read(kErrorModelName, 0, 0, true, 0, nullptr, nullptr, &control) >= g64fs::AsyncStatus::Ok && control &&
+            fs_.result(control, &data, &size) == g64fs::AsyncStatus::Ok && data && size > 0)
+            errorFile_.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
+        if (data) fs_.freeBuffer(data);
+        if (control) fs_.release(control);
+    }
+    std::vector<uint8_t> image;
+    if (errorFile_.empty() || buildStudioHeaderImage(errorFile_.data(), errorFile_.size(), handle, image) != HeaderError::None) {
         header.state.store(LoadState::Failed);
         return;
     }
-    std::vector<uint8_t> image = errorEntry->types[static_cast<int>(DataType::StudioHdr)].block->bytes;
-    const int32_t hdr2 = ByteView(image.data(), image.size()).i32(hdr::Studiohdr2Index);
-    const uint64_t cacheHandle = handle;
-    if (hdr2 > 0 && static_cast<size_t>(hdr2) + hdr2::CacheHandle + 8 <= image.size()) std::memcpy(image.data() + hdr2 + hdr2::CacheHandle, &cacheHandle, 8);
     e.errorModel = true;
     publishHeader(handle, e, std::move(image));
 }
@@ -222,6 +224,7 @@ void MdlCache::buildVirtualModel(MdlHandle handle, Entry& e) {
     const IncludeResolver resolve = [this](const char* includeName) {
         IncludedModel included;
         included.handle = findMdl(includeName);
+        if (Entry* includedEntry = entry(included.handle)) includedEntry->included = true;
         void* includeHeader = getStudioHdr(included.handle);
         Entry* includeEntry = entry(included.handle);
         if (includeHeader && includeEntry) {
@@ -380,7 +383,7 @@ void MdlCache::destroyEntries() {
     owned_.clear();
     byName_.clear();
     nextHandle_ = 0;
-    errorHandle_ = kInvalidMdlHandle;
+    errorFile_.clear();
     drainRetired(true);
     for (auto& counter : sectionBytes_) counter.store(0);
 }
@@ -423,6 +426,7 @@ bool MdlCache::preloadModel(MdlHandle) { return false; }
 bool MdlCache::isDataLoaded(MdlHandle handle, int type) {
     Entry* e = entry(handle);
     if (!e || type < 0 || type >= kDataTypeCount || type == static_cast<int>(DataType::AnimBlock)) return false;
+    if (type == static_cast<int>(DataType::VCollide) && e->included) return true;
     return e->types[type].state.load(std::memory_order_acquire) == LoadState::Ready;
 }
 
@@ -432,9 +436,11 @@ bool MdlCache::isDataLoaded(MdlHandle handle, int type) {
 bool MdlCache::getVCollideSize(MdlHandle handle, int* size) {
     if (size) *size = 0;
     const auto* collide = static_cast<const VCollideImage*>(getVCollideEx(handle, true, 1.0f));
-    if (!collide) return false;
+    Entry* e = entry(handle);
+    if (!collide) return e && !e->errorModel && e->name != kErrorModelName;   // a model without a collision set measures 0
     int total = 0;
     for (unsigned i = 0; i < collide->solidCount(); ++i) total += callHost<int>(physics_, kPhysicsCollideSize, collide->solids[i]);
+    total += collide->descSize;   // the key values text
     if (size) *size = total;
     return true;
 }

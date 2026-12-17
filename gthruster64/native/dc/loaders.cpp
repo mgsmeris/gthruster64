@@ -35,6 +35,7 @@ struct LoadJob {
     bool withTangents = false;
 
     std::atomic<int> arrivals{0};   // 1: the callback ran, 2: the control is stored too; the second one decodes
+    std::atomic<bool> submitted{false};   // the decode is queued (or has run): `done` is meaningful from here on
     std::atomic<bool> cancelled{false};
     FsControl control = nullptr;
     g64fs::AsyncStatus readStatus = g64fs::AsyncStatus::Failure;
@@ -227,6 +228,7 @@ void MdlCache::readCallback(const g64fs::FileAsyncRequest& request, int, g64fs::
 void MdlCache::startDecode(LoadJob* job) {
     if (core_) core_->Submit(&MdlCache::decodeEntry, job, job->urgent ? G64_FRAME : G64_LOAD, &job->done);
     else decodeEntry(job);
+    job->submitted.store(true, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -237,7 +239,13 @@ void MdlCache::decodeEntry(void* context) {
     MdlCache& cache = *job->cache;
     void* data = nullptr;
     int size = 0;
-    if (!job->cancelled.load() && cache.fs_.result(job->control, &data, &size) == g64fs::AsyncStatus::Ok && data && size > 0) {
+    // The read's callback runs just before the request records its final status: wait out that gap.
+    g64fs::AsyncStatus got = job->cancelled.load() ? g64fs::AsyncStatus::Failure : cache.fs_.result(job->control, &data, &size);
+    if (got == g64fs::AsyncStatus::Pending || got == g64fs::AsyncStatus::InProgress) {
+        cache.fs_.finish(job->control);
+        got = cache.fs_.result(job->control, &data, &size);
+    }
+    if (got == g64fs::AsyncStatus::Ok && data && size > 0) {
         std::vector<uint8_t> storage;
         const uint8_t* bytes = nullptr;
         size_t count = 0;
@@ -322,7 +330,7 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
         if (ok) {
             const Block* header = e.types[static_cast<int>(DataType::StudioHdr)].block.get();
             callHost<void>(studioRender_, kStudioRenderLoadModel, header->bytes.data(), job->result.data(), &block->hardware);
-            ok = block->hardware.numLods > 0;
+            ok = block->hardware.numLods > block->hardware.rootLod + 1;   // the stock cache refuses a model with a single level
         }
         break;
     case DataType::VCollide:
@@ -348,8 +356,10 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
     } else {
         data.state.store(LoadState::Failed, std::memory_order_release);
     }
-    // The hardware mesh is announced whether or not it could be built; the collision set only when it was.
-    if (job->type == DataType::StudioHwData || (job->type == DataType::VCollide && ok)) notify(job->type, handle, true);
+    // The hardware mesh is announced whenever the vertex file loaded, whether or not the mesh could be built; the
+    // collision set only when it was.
+    const bool vertexesLoaded = e.types[static_cast<int>(DataType::Vertexes)].state.load() == LoadState::Ready;
+    if ((job->type == DataType::StudioHwData && vertexesLoaded) || (job->type == DataType::VCollide && ok)) notify(job->type, handle, true);
 }
 
 void MdlCache::freeJob(LoadJob* job) {
@@ -399,10 +409,11 @@ void MdlCache::waitFor(LoadJob* job) {
     ++stats_.waits;
     if (job->control) fs_.finish(job->control);   // the read is done; its callback may still be on its way
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kReadWaitMilliseconds);
-    while (job->arrivals.load() < 2) {
+    while (!job->submitted.load(std::memory_order_acquire)) {
         if (std::chrono::steady_clock::now() > deadline) {
             if (job->arrivals.exchange(2) < 2) {
                 g64fs::report("datacache: no completion for %s\n", job->path.c_str());
+                job->submitted.store(true);
                 job->ok = false;
                 std::lock_guard<std::mutex> lock(completedMutex_);
                 completed_.push_back(job);

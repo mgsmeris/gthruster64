@@ -60,11 +60,12 @@ void* dataSlot() { return reinterpret_cast<void*>(&Slot<Method, DataCache>::call
 
 int g_connected;
 
-void* queryInterface(const char* name) {
+// The MDL and studio objects answer for the two cache interfaces; only the data cache object also serves itself.
+void* queryInterface(const char* name, bool dataCacheObject) {
     if (!name) return nullptr;
     if (!std::strcmp(name, kMdlCacheName)) return &g_mdlCacheObject;
     if (!std::strcmp(name, kStudioDataCacheName)) return &g_studioDataCacheObject;
-    if (!std::strcmp(name, kDataCacheName)) return &g_dataCacheObject;
+    if (dataCacheObject && !std::strcmp(name, kDataCacheName)) return &g_dataCacheObject;
     return nullptr;
 }
 
@@ -82,7 +83,7 @@ void disconnect(void*) {
     if (g_connected > 0 && --g_connected == 0) modelCache().disconnect();
 }
 
-void* queryInterfaceSlot(void*, const char* name) { return queryInterface(name); }
+void* queryInterfaceSlot(void* self, const char* name) { return queryInterface(name, self == &g_dataCacheObject); }
 
 int initDataCache(void*) {
     dataCache().init();
@@ -178,7 +179,7 @@ extern "C" {
 void* cvar = nullptr;
 
 __declspec(dllexport) void* CreateInterface(const char* name, int* returnCode) {
-    void* object = g64dc::queryInterface(name);
+    void* object = g64dc::queryInterface(name, true);
     if (returnCode) *returnCode = object ? g64dc::kInterfaceOk : g64dc::kInterfaceFailed;
     return object;
 }
