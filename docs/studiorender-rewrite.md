@@ -1,0 +1,330 @@
+# A3: our own studiorender.dll
+
+Design for a drop-in replacement of GMod x64's `bin\win64\studiorender.dll` (864,592 bytes). Same file name, same interface
+(`VStudioRender025`, 53 slots), different inside. The code standard is `CODING_STANDARD.md`; it applies to everything below.
+
+Sources: `docs/gmod-studiorender.md` (stock DLL, cited as **SR**), `docs/materialsystem-rewrite.md` (A2, cited as **A2**),
+`docs/gmod-datacache.md` (**DC**), `docs/datacache-rewrite.md` (B2), `docs/fs-rewrite.md` (B1), `core/g64core.h`, `bones.h`,
+`dispshadow.h`, `shadowstat.h`, `docs/scouting-notes.md` (model-build, staged vertex fill), `docs/bone-setup-design.md`, and the SDK headers
+`istudiorender.h`, `studio.h`, `optimize.h`. Labels: **observed** (read from a binary, header or log), **inferred** (reason given),
+**target** (a number we aim for and must measure), **unknown** (section 7).
+
+## 0. Goals and how this design serves them
+
+| Goal | What delivers it |
+|---|---|
+| Model drawing records in parallel per model batch | `DrawModel`/`DrawModelStaticProp` on the game thread only snapshot (3.4) and reserve an ordered slot; jobs record each batch into a sub-stream of A2's command stream (2.3) |
+| Vertex and hardware data laid out for D3D12 buffers | One vertex buffer and one index buffer per (model, LOD, vertex format) instead of one `IMesh` per strip group; base-vertex draws; 16-byte aligned groups (3.3) |
+| GPU skinning where stock skins on the CPU | Stock CPU skin/flex paths (SR 4.4: F9F0/210A0, flex 25990/132E0) are replaced: bone-palette re-striping at load makes every group hardware skinned; flex runs through the hardware-morph feature on the GPU (3.5) |
+| Flex and morph covered | CPU flex-rule evaluation stays (it is small and must match), delta application moves to the GPU; the CPU path remains as a fallback inside the job (3.5) |
+| Game thread never waits on model drawing | No call in 2.4 waits except the four listed direct-path cases; the render thread, not the game thread, waits for an unfinished sub-stream |
+| 2x average FPS and 1%/0.1% lows with A2 and B2 | Evidence for the share model drawing has: 13 Dec 2026 session, game thread 29.9 ms per frame, view render 13.6 ms, static props 5.1 ms (scouting-notes, "The user's own session"). The engine-side caller (`CModelRender`, bone setup, lighting in engine.dll) is outside this DLL, so A3 alone cannot give 2x; its exit test is the A3 scopes (6, phase 7) |
+| No frame over 50 ms after load | Model build (`LoadModel`) leaves the game thread except a budgeted finish step (4.3); no file read, decode or buffer fill in a frame |
+
+Measured stock costs this design removes (observed, 13 Dec 2026, spawn session): hardware build 40 ms average and 151 ms worst per model,
+of which mesh creation 660 ms and material lookup 262 ms per 30 s window; with our staged fill (`meshstage.h`) group fill went from 0.52 to 0.20 ms
+per call. The replacement does the fill once, off the game thread, into the final layout.
+
+## 1. Scope: what we serve and who calls it
+
+### 1.1 Exports and interfaces served
+
+Exports (SR 1.1): `CreateInterface` and the data export `cvar` (8 bytes, the tier1 `ICvar*`). Nothing else.
+
+| Interface string | Object | Slots | Callers |
+|---|---|---|---|
+| `VStudioRender025` | `StudioRenderContext`, one object, single inheritance from `IAppSystem` | 53: 0-4 IAppSystem, 5-46 SDK `IStudioRender`, 47-51 GMod-only, 52 scalar deleting destructor | engine.dll (main), client.dll (47-51 only here), server.dll (holds the pointer; no slot call found), GameUI, vgui2, tools |
+| `G64StudioRender001` | **ours**, section 4.3 | n/a | B2 only (stock never asks for the name) |
+
+Slot-level facts we keep exactly (SR 2): overload order of `SetAmbientLightColors` (slot 16 `const Vector*`, 17 `const Vector4D*`); slots 47
+`SetModelMaterialOverride(IMaterial*)`, 48 `ForcedMaterialOverrideByIndex(idx, IMaterial*, bool)`, 49 `ResetMaterialOverridesByIndex()`,
+50 `SetRenderMeshCount(n)`, 51 `SetRenderMesh(idx, IMesh*, IMaterial*, const VMatrix&)` (names inferred, bodies observed); slot 33 reads the global override
+only while the previous override type is `OVERRIDE_NORMAL`. A static_assert on the vtable size (53) ends the header, as A2 does.
+
+### 1.2 Interfaces we request (SR 5)
+
+`VEngineCvar004`, `VMaterialSystem080` (A2, **required**), `MaterialSystemHardwareConfig012` (A2, **required**), `VStudioDataCache005` (B2, **required**; its only
+call is `CacheVertexData`), `MDLCache004` (B2; slots 10 and 11 from `GetMaterialListFromBodyAndSkin`), `G64MaterialSystem001` (optional: without it A3 runs in direct mode, 2.5).
+Stock also asks for ~25 more names that SR 5 shows are connected but never called (vgui, input, network, p4, sound emitter...). We ask for none of them. Connect returns 0 and logs
+the stock message unless the three required ones answer.
+
+### 1.3 Who calls what (SR 6, refined by phase 1 traces)
+
+- **engine.dll** (`CModelRender`): `LoadModel`(10), `UnloadModel`(11 is called by B2), config and view state (13-23, 27, 28), `DrawModel`(29, x2), `DrawModelStaticProp`(30, x3),
+  decals (31, 34-36), shadows (32, 39, 40), lighting (37, 38), `ComputeModelLod`(41), material lists (44, 45).
+- **client.dll**: 13, 16, 18, 20-23, 27-30, 33, 43 and the GMod slots 47-51 (4/5/1/1/1 sites).
+- **studiorender internals**: nobody else calls the DLL. `DrawModelArray`(46) and slots 5-9, 11, 12 had no call site in the scan; treated as required.
+- The per-slot caller table is **unknown** until phase 1; SR 6 lists minimums only (the scan misses long argument setups).
+
+## 2. Architecture
+
+### 2.1 Files
+
+New directory `gthruster64/native/sr/`; one target `sr.vcxproj` in `native.vcxproj`. Imports only KERNEL32, tier0, vstdlib (as stock); `g64core.dll` is loaded by full path as A2 does.
+
+| Module | Files | Responsibility |
+|---|---|---|
+| Entry | `sr_main.cpp`, `sr_factory.cpp` | `CreateInterface`, `InterfaceReg`, `cvar`, Connect/Init order, `DllMain` (no work) |
+| Layout headers | `gmod/studio_gmod.h`, `gmod/istudiorender_gmod.h` | GMod-layout `studiohdr_t`, `mstudiomodel_t` (0x94), `mstudiomesh_t` (0x74), `mstudioeyeball_t` (0xAC); `static_assert`s on size and `offsetof` |
+| Readers | `mdl_view.h/.cpp` | bounds-checked reads of .mdl, .vvd, .vtx by explicit offset (never by pointer members) |
+| Model build | `model_prepare.cpp`, `model_restrip.cpp`, `model_pack.cpp` | CPU part of `LoadModel`, worker-safe, no front-object calls (3.2, 3.3) |
+| Model publish | `model_finish.cpp`, `model_materials.cpp`, `model_unload.cpp` | materials via A2, geometry creation, `studiohwdata_t` publication, epoch unload |
+| Context | `context.cpp`, `context_block.cpp`, `lighting.cpp` | the 53 slots on the game thread, `ContextBlock` versioning, `ComputeLighting*`, ambient and local lights |
+| Request | `draw_request.cpp`, `lod.cpp` | `DrawModel`/`StaticProp` front half: snapshot, LOD, bind tokens, ordered slot (3.4) |
+| Recording | `draw_record.cpp`, `eyes.cpp`, `flex.cpp`, `decals.cpp`, `shadows.cpp` | job bodies that write a sub-stream |
+| Direct path | `draw_direct.cpp`, `debug_draw.cpp` | immediate recording for the cases in 2.4 |
+| Extension | `ext_interface.cpp`, `cvars.cpp` | `G64StudioRender001`; `studio_queue_mode`, `r_hwmorph`, `r_randomflex` and every other ConVar of SR (census, phase 1) |
+
+Tests: `sr12test.cpp` (layouts, readers, build, record), `sr_stress.cpp` (job order and delays), `sr_corpus.cpp` (all models of the VPKs), built by `build-tests.cmd`.
+
+### 2.2 Ownership and lifetimes
+
+| Object | Owner | Rule |
+|---|---|---|
+| `StudioRenderContext`, `ContextBlock` (immutable copy of ambient cube, lights, modulation, override state, config bits) | game thread | a setter marks the block dirty; the next draw publishes a new block from the frame arena (about 1.2 KB, only when changed). Blocks are freed with their frame |
+| `ModelData` (CPU build result), `GeometryHandle`s, the `studiohwdata_t` | created by a worker (prepare) and the game thread (finish); owned by the `studiohwdata_t` that B2 holds | read-only after publication. `UnloadModel` never frees at once: it queues the object on the epoch list and frees it when A2 reports `completedFrame >= lastUseFrame` and no job holds a pin (2.2.1) |
+| `DrawRequest` and its copies (bones, flex weights, info) | frame arena (A2 `LockRenderData`-style memory) | written by the game thread before the slot is published; read by exactly one job; freed with the frame |
+| Decal lists (`StudioDecalHandle_t`) | game thread owns the handle; per-list state is touched by one job at a time (a ticket counter) | `AddDecal` copies its arguments and orders after earlier draws and decals of the same list (3.6) |
+| Sub-stream chunks | A2's chunk pool | written by one job, read by the render thread, freed with the frame |
+
+2.2.1 **Pins.** `DrawModel` increments `model->framePin` (plain integer, game thread) and puts the model on the frame's pin list; the list is drained when the render
+thread has finished the frame. A job never touches a model that is not on a pin list of a frame that has not completed.
+
+### 2.3 Threads
+
+| Thread | Does | Never does |
+|---|---|---|
+| Game thread | all 53 slots, snapshot, LOD, bind tokens (proxies run here, A2 3.5), ordered-slot reservation, finish step of model build, decal handle bookkeeping | read a file, decode, fill a vertex buffer, skin, flex, wait for a job or the render thread (except 2.4) |
+| Job workers (`g64core`) | `G64_FRAME`: record sub-streams (batches of 16 requests); `G64_LOAD`: model prepare and pack for a visible model; `G64_STREAM`: prefetch builds | touch a front object of A2 other than through the sub-stream writer; call proxies; call shader code; call `IMaterial` virtuals |
+| Render thread (A2) | executes sub-streams at their slot; when a slot is unfinished it calls `Wait(counter, G64_FRAME)`, which runs queued record jobs itself | |
+
+Names: `ProfNameThread` is the core's; our scopes are `sr.request`, `sr.record`, `sr.wait`, `sr.prepare`, `sr.finish`, `sr.morph`.
+
+### 2.4 Synchronisation points
+
+| # | Point | Why | Control |
+|---|---|---|---|
+| T1 | Render thread waits for an unfinished slot | jobs are behind | counted; the thread helps run jobs; expected rare because a frame is published only after its last `DrawModel`, and workers started recording at the first request |
+| T2 | Direct-path calls: `STUDIORENDER_GENERATE_STATS` (0x8000), `ACCURATETIME` (0x10, brackets A2 `Flush(true)` as stock), render-mesh override (`SetRenderMeshCount > 0`, client.dll x1 site), `drawEntities` 2 and 3 (bone and hitbox debug), wireframe | the caller wants results back, or the draw uses a front `IMesh` that only the game thread may touch | recorded on the game thread in order; counted per cause; none is on the normal gameplay path |
+| T3 | Legacy synchronous `LoadModel(hdr, vtx, hwdata)` | the stock contract; datacache stock and tools call it | prepare and finish inline, counted. B2 uses the split API (4.3) and never reaches it |
+| T4 | `UnloadModel` | stock frees at once | never waits: epoch list (2.2) |
+| T5 | `AddDecal`, `DestroyDecalList`, `AddShadow`, `ClearAllShadows` | stock queues them in queued mode | ticketed per list (3.6); no wait |
+
+`ComputeLighting*`, `ComputeModelLod`, `GetNumLODs`, `GetLODSwitchValue`, `GetPerfStats`, `GetMaterialList*`, `GetTriangles` are pure reads on the game thread. `LockFlexWeights` and
+`LockBoneMatrices` return arena memory (A2 `LockRenderData`, SR 2.2 slots 20, 22), no sync. `SetLODSwitchValue` stock brackets with matsys Lock/Unlock (slots 102/103); ours is a plain store
+into the model's switch table (read by jobs only through the request's copied LOD), so it takes no lock.
+
+### 2.5 Modes
+
+`sr_mode` (internal, default 2): 2 = parallel sub-streams; 0 = direct (every draw recorded on the game thread through the A2 front context, the stock shape); this is
+the offline single-thread test mode and the automatic mode when `G64MaterialSystem001` lacks the sub-stream API (stock materialsystem loaded). Mode 0 and 2 share all code below `draw_record.cpp`:
+a job body is the same function the game thread calls inline in mode 0 (the pattern of A2 4.1).
+
+## 3. Data layouts
+
+### 3.1 What must match GMod exactly (callers read it by offset)
+
+| Struct | Rule | Evidence |
+|---|---|---|
+| `StudioRenderConfig_t` 0x38, `DrawModelInfo_t` 0x1F0, `DrawModelResults_t` 0x78 (count at 0x68), `ColorMeshInfo_t` 0x28, `LightDesc_t` 0x58, `model_array_instance_t` 0x30 | identical to the SDK x64 compile | SR 3.1-3.6 |
+| `studiohwdata_t` 0x18, `studioloddata_t` 0x30, `studiomeshdata_t` 0x10, `studiomeshgroup_t` 0x48, `StripHeader_t` 0x1B packed | same sizes and offsets. Engine reads only `m_RootLOD`, `m_NumLODs`, `m_pLODs[].m_SwitchPoint/numMaterials/ppMaterials/pMaterialFlags`, `m_pHWMorphDecalBoneRemap` (inferred from the 12 engine sites; see Q4). We fill the mesh-data subtree with our own pointers in the same fields, and a debug build poisons it (7.3) | SR 3.5 |
+| `.mdl` structs | **GMod keeps the 32-bit on-disk strides**: `mstudiomodel_t` 0x94, `mstudiomesh_t` 0x74, `mstudioeyeball_t` 0xAC, `studiohdr_t::studiohdr2index` at 0x190. `mdl_view` reads every .mdl field by an explicit offset constant with a bounds check; no SDK struct with pointer members is used | SR 3.8 |
+| `StripHeader_t` and the .vtx tree | read from the file by offsets of `optimize.h` (packed, no padding) | SR 3.5 |
+| Mesh group flags | 1 flexed, 2 HW skinned, 4 delta flexed (kept in `studiomeshgroup_t::m_Flags` because B2 and tools read them) | SR 3.5 |
+
+### 3.2 `ModelData`: the CPU build result (worker-owned until published)
+
+One per model, built by `PrepareModel(hdr, vvd, vtx)` from three read-only inputs and no front object:
+
+- `lods[]`: for each LOD from `rootLOD` up, `groups[]` (one per VTX strip group): vertex range, index range, strips (index offset/count, bone map offset/count, flags), the
+  group's `MESHGROUP_*` flags, material slot (mesh index and skin-ref slot), decal bone remap.
+- **Vertices**: the vvd after its fixup table (B2 delivers the flattened array and the tangent block, DC 3.3), re-ordered so every group's vertices are one contiguous run, with the .vtx
+  vertex-to-mesh-vertex index applied once. Canonical form `G64ModelVertex` (48 bytes: float3 position, float3 normal, float4 tangent S, float2 uv, 4 x u8 bone index, 3 x float weight packed to 16-bit unorm on pack) lives only until packing.
+- **Bone partition** (the re-striping that replaces CPU skinning, 3.5): per group, a bone palette of at most `hwMaxBones` (53, from the hardware config; DC/SR 4.1 note `0x34` as the
+  last valid slot) and strips split so each strip uses one palette. Output: per strip a `BoneMap` (palette slot to model bone) and a flag whether it is the identity map.
+- **Flex tables**: per mesh, `mstudioflex_t` ranges flattened to `FlexDelta { u32 vertex; u16 flex; u16 pad; float3 dPos; float3 dNormal; }` sorted by flex, per-vertex first/last entries; `flexrules` kept as the .mdl's own bytes (evaluated by `flex.cpp`).
+- **Eyes, decal geometry sources**: eyeball records (stride 0xAC) and the per-LOD vertex data decals need (positions and bone weights stay in `ModelData`; decals read it).
+- Bytes: positions and normals of one model are kept (decals, ray tests, `GetTriangles` need them); a model with 236,000 vertices (observed in the 13 Dec spawn session) costs
+  about 11 MB in canonical form, so `ModelData` drops the canonical array after pack and keeps a compact 28-byte `DecalVertex` run (position, normal, bones) only for models that receive a decal.
+
+### 3.3 GPU layout (what A2/A1 receive)
+
+`GeometryDesc` per **(model, LOD, vertex format)**:
+
+```
+vertexFormat   VertexFormat_t flags exactly as the material's shader requests (stock formats: 0x41087 / 0x51087 family, compression on, stride 32 observed in play)
+vertexStride   from the format
+vertexData     groups back to back, each group start aligned to 16 bytes
+indexData      u16 indices, each group local to its own vertices (base-vertex addressing), each group start aligned to 4 bytes
+groups[]       { baseVertex, firstIndex, indexCount, vertexCount }
+```
+
+- **One vertex buffer and one index buffer per geometry**, created through the A2 extension (4.1 X5) as a placed resource in A1's default heap, 64 KiB pool aligned. Stock makes one `CMeshDX8` per group
+  and sets `IMesh::SetPrimitiveType` and `Draw(first, count)` per strip; ours draws with `DrawGeometry(handle, baseVertex, firstIndex, indexCount, primitive)`, so one bind of the buffers serves the whole model.
+- **Format per group** = union of the formats of every material the group can use across all skin families (what stock computes in `R_StudioCreateStaticMeshes`). A model whose skins give two different unions gets two geometries; a prop
+  with one material has one. Material formats come from A2 on the game thread in `FinishModel` (4.3), after which packing runs on a worker.
+- **Compressed vertices**: stock refuses *input* vvd with compressed vertices (`ERROR: model verts have been compressed`, SR 3.9); the *GPU* format is compressed by default. Packing writes the compressed
+  form directly (normal and tangent packed in one dword as `CompressedUserData` does, SR scouting) into ordinary memory, never write-combined memory, which is what the `model_staging` patch measured as the fix (0.52 to 0.20 ms per group).
+- **Only LODs from `m_RootLOD`** are built, as stock. `m_NumLODs` and `m_RootLOD` in `studiohwdata_t` are the stock values.
+- Residency: a geometry is created resident (uploaded by A2's service mailbox; A2 X5). A draw of a not-yet-resident geometry is skipped by the render thread (`ready` flag), which cannot happen for published models because
+  B2 publishes the `studiohwdata_t` only after the finish step reports the uploads queued *and* A2 reports them resident (4.3).
+- Not done: mesh shaders, indirect draws, GPU culling. A1 has none of them yet; this layout does not prevent them.
+
+### 3.4 `ContextBlock` and `DrawRequest`
+
+`ContextBlock` (immutable, frame arena): `StudioRenderConfig_t` (0x38), the flag byte (bits: hw morph enabled etc.), eye view target, view origin/right/up/plane normal, ambient cube (6 x Vector4D),
+local lights (count + 4 x `LightDesc_t`), colour and alpha modulation, forced override material and type, the 32 by-index overrides with flags, render-mesh count (always 0 on the parallel path), `studio_queue_mode` and `r_hwmorph` values at frame start.
+Stock copies the whole 0x4C8-byte `StudioRenderContext_t` per queued draw; we copy it once per change.
+
+`DrawRequest` (frame arena, 16-byte aligned): `model*` (pinned), `ctx*`, flags, resolved `lod`, `skin`, `body`, `hitboxSet`, origin, `numBones` + `bones*` (48-byte matrices, a copy unless `IsRenderData`),
+`numFlex` + `flex*`, `flexDelayed*`, `decalList`, `decalTicket`, `binds*`/`numBinds` (one `BindToken` per material slot the selected body/skin will use), `ColorMeshInfo*` (or null), `OrderedSlot*`.
+Only the fields of `DrawModelInfo_t` the job needs are copied (about 120 of its 0x1F0 bytes); `m_pClientEntity` is **not** copied: it is proxy data and only the game thread uses it (4.1 X3).
+
+### 3.5 Skinning and flex without the CPU
+
+| Case (stock path) | Ours |
+|---|---|
+| HW-skinned, not flexed (normal props, players): `12580` -> `11400`, one `LoadBoneMatrix` per bone state change per strip | `SetBonePalette` once per draw (all `numBones` matrices, one copy into the constant ring), then `SetBoneMap` per strip only when the map differs from the previous strip's (3.2 makes most models a single identity map) |
+| Group not flagged HW-skinned, or more bones than the hardware slot count: `F9F0` + `210A0` (scalar CPU skin and light into a dynamic mesh, refused above 0x8000 vertices) | re-striped at prepare (3.2) so the HW path applies. Lighting is the shader's (`VertexLitGeneric` already lights per pixel/vertex from the ambient cube and local lights set by `ContextBlock`). The CPU path stays only for debug draws (T2) |
+| Flexed, hardware morph available (`r_hwmorph`, hwconfig slot 57; stock `13B30`/`12CA0`, `BindMorph`, `GetFlexMesh`) | the stock hardware-morph feature, evaluated on the GPU: the job runs the flex rules (CPU, same code as stock `R_StudioFlexVerts` weight stage), uploads the weight vector, and records `MorphAccumulate(flexTableHandle, weights, targetSlot)`; A2's `CMorphMgr`/`IMorph` serve the bind and A1 runs the accumulate as a compute pass into the morph target the stock shaders already sample. The exact data path (vertex texture or stream-out) is Q9 |
+| Flexed, shader without a morph combo, or morph unavailable (stock `25990`, `132E0`) | CPU flex in the job, only for flexed vertices, same operation order as stock, output into a dynamic mesh in the sub-stream arena (2 passes: base and flexed) |
+| Eyes (`0FFC0`, `24ED0`, `261C0`, `$eyeorigin`, `$irisu`, `$glint`) | job-built dynamic mesh (small), same arithmetic; `_rt_eyeglint` regeneration (`24B30`, `BeginFrame`) stays game-thread (a procedural texture, A2 5.4) |
+| Debug (wireframe, normals, tangent frame, bones, hitboxes) | direct path (T2) |
+
+Bit-exactness: CPU paths keep stock arithmetic and order. GPU morph and GPU-side skin differ in the last float bit; the tolerance is in 5.2.
+
+### 3.6 Decals and shadows
+
+`AddDecal(handle, info, ray, decalMaterial, radius, body, noPokethru, maxLODToDecal)` copies its arguments (ray as 3 vectors, as stock's `CMemberFunctor14`) into a per-list ordered op log;
+the list's ticket counter orders ops against draws: a draw request carries the ticket at call time, and the job applies ops up to that ticket before recording the decal pass (this is the ordering stock's queue gives).
+Decal vertices (`R_StudioAddDecal` equivalent, up to `maxDecalsPerModel`, 255 unique meshes limit and message kept) are built on the job from `DecalVertex` runs and cached per list; a decal pass is a dynamic mesh in the sub-stream.
+`DrawStaticPropDecals`/`DrawStaticPropShadows` (slots 31, 32) take the same route. Projected shadows (`AddShadow`, `ClearAllShadows`, slots 39, 40) keep a per-frame shadow list on the game thread (as stock) and the job records the second
+(flashlight/shadow) pass of each model. The stock error `Cannot call ...AddShadows w/ proxies in queued mode!` is kept for the same input.
+
+## 4. How A3 plugs into A2, B1 and B2
+
+### 4.1 What A3 needs from A2 (the `G64MaterialSystem001` v2 extension; each item is an A2 phase 5 task)
+
+| # | Need | Contract |
+|---|---|---|
+| X1 | `ReserveOrdered(n)` | game thread; returns `n` placeholder commands inserted in order in the open frame buffer; the render thread executes a placeholder after the slot is filled, else T1 |
+| X2 | `OpenSubStream(slot)` / `Close` | any worker; a writer over the same command table as the front context (`Record<Cmd>`), private chunks from a lock-free pool, `Close` is the release store that fills the slot. A sub-stream executes inside a **state scope**: the back context saves and restores matrix stack tops, current material, bone weight count and bone map, colour and alpha modulation, depth/cull state it overrides |
+| X3 | `PrepareBind(IMaterial*, void* proxyData) -> BindToken` | game thread; runs proxies and publishes the `VarBlock` exactly as `Bind` records it (A2 3.5); a sub-stream command `BindToken(token)` binds without touching a front object |
+| X4 | Front-state getters for LOD | `ComputePixelWidthOfSphere(origin, 0.5)` and viewport are answered from the front shadow (A2 4.4); no sync |
+| X5 | `CreateGeometry(desc, blob)` any thread -> handle; `DrawGeometry`; `ReleaseGeometry` | the blob is moved in; creation goes through the render thread's service mailbox (A2 4.3), not the frame buffer; `IsResident(handle)`; release is epoch-deferred. A1 supplies the buffer suballocation |
+| X6 | `SetBonePalette(count, src)`, `SetBoneMap(offset, count)`, `MorphAccumulate(...)`, `DrawDynamicFromChunk` | sub-stream commands; palette copy goes to the constant ring on the render thread |
+| X7 | `CompletedFrame()`, `FrameOfRecording()` | cheap atomics; the epoch rule (A2 3.2) extended to A3's pins |
+| X8 | `AllocFrameData(bytes)` | thread-safe bump allocation in the current buffer (render data, dynamic vertices) |
+
+If X1-X6 are absent (stock materialsystem, or A2 before phase 5) A3 selects mode 0 and everything still renders, in the stock shape.
+
+### 4.2 Calls A3 still makes on the game thread
+
+`FindMaterial` (in `FinishModel` only), `GetRenderContext` pairs (`BeginRender`/`EndRender`) in direct-path calls, `IMaterial` getters for the material-info cache built at publish time
+(translucency, `$treesway`, `$translucent_material`, alpha test, vertex format), `Lock` (never). Material info is read at publish and refreshed on A2's release/restore callbacks, so jobs never ask a material.
+
+### 4.3 The split `LoadModel` (B2 contract) and the stand-in
+
+`G64StudioRender001`:
+
+```
+PrepareModel(const PrepareDesc* {hdr, vvd, vtx, rootLOD, name}, G64Counter* done) -> ModelBuild*   // any thread; submits G64_LOAD jobs; no front objects
+FinishModel(ModelBuild*, studiohwdata_t* out, uint64_t budgetTicks) -> {Pending, Ready, Failed}    // game thread; resolves materials (A2 FindMaterial, PrefetchMaterial already warmed them), fixes formats, queues pack jobs and geometry creation; returns Pending when over budget
+CancelModel(ModelBuild*)                                                                           // drops a build whose handle was flushed
+```
+
+`Ready` means every geometry reports `IsResident`. The stock entry `LoadModel` = Prepare + inline Finish (T3). **Stand-in**: while a model is `Pending` B2 returns null from `GetHardwareData`
+(engine sites tolerate it, scouting 6); A3's `DrawModel` returns early on a null or empty `studiohwdata_t` as stock does (SR 4.1 step 1). The model is therefore invisible for the frames the build takes, a few at most with prefetch.
+We do not draw a placeholder box: it would show geometry the Lua/engine never asked for.
+
+### 4.4 B1 and files
+
+A3 reads no file. B2 hands it memory (SR 5 shows the data cache is the only file path). A3's one filesystem use is none; the shim of phase 1 records that.
+
+## 5. Compatibility risks and the detectors that catch them
+
+### 5.1 The conformance harness
+
+Same shape as A2 7 and `conform/`: a recording proxy at three boundaries, a trace, a replay with a difference report, a self test with mutated fakes.
+
+1. **Caller side**: wrap `VStudioRender025` (53 slots, every argument and return, thread id, frame number); deep-hash `DrawModelInfo_t`, `DrawModelResults_t` after return, bone arrays, flex arrays.
+2. **Downstream side**: wrap A2 (`IMatRenderContext`, `IMesh`) between stock studiorender and stock materialsystem; per `DrawModel`, record the sequence and reduce it to **draw intents**:
+   `{ material name, shader flags, vertex format, number of bone weights, bone palette content hash after remap, index list as (vertex position, normal) world-space hashes, colour/alpha modulation, light set, override material }`. The
+   intent hash is computed by the harness by skinning the drawn triangles on the CPU from the recorded vertex data and bone matrices, so it is independent of how many buffers, base vertices or palette uploads each side used.
+3. **Build side**: wrap `LoadModel`; hash per group the locked vertex bytes (per vertex format) and index arrays, and walk the resulting `studiohwdata_t` field by field.
+
+Traces come from the shim the launcher installs (stock `studiorender_stock.dll` beside it, as A2 7.1), on the same five maps and three servers as A2, plus offline scripted scenes (every model of the VPKs drawn in a grid). Replay against ours with a fake host that has the same files.
+
+### 5.2 What is compared
+
+| Layer | Compared | Tolerance |
+|---|---|---|
+| Interface returns | every non-void return and every out-parameter (`DrawModelResults_t::m_nLODUsed`, `m_flLODMetric`, `GetNumLODs`, `ComputeLighting` outputs, `GetMaterialList*`, `GetPerfStats`) | exact, floats bit-equal for CPU math |
+| Build | per-group vertex and index content, `studiohwdata_t` walk | exact positions/uvs; packed normals within 1 unit of the packed integer |
+| Draw intents per frame | multiset equal per model draw; order of draws equal; per intent, vertex hash after skinning | CPU paths: bit-equal. GPU skin/morph paths: world-space vertex error below 1e-4 of the model radius |
+| Pixels | scripted scenes through A2 over A1 | A2's rule: 1/255 in 99.99 % of pixels, the rest listed by region |
+
+### 5.3 Risks and detectors
+
+| Risk | Detector |
+|---|---|
+| Wrong slot index or count (47-51, the 53-slot vtable, overload order) | `sr12test` layout asserts; trap-stub build logs every slot index; slot coverage matrix from traces: a slot called in a trace but not implemented fails the replay |
+| 32-bit .mdl strides (0x94, 0x74) or a wrong offset in the reader | `sr_corpus`: walk every .mdl in the VPKs with `mdl_view`, assert every offset+count*stride lies inside the file and the sums of mesh vertices equal the .vvd/.vtx counts; the build comparison (5.2) fails on the first model with two meshes if a stride is wrong |
+| Context state the job needs but the snapshot lacks (`SetColorModulation` between calls, lights, override material, `ForcedMaterialOverride` type latch, model matrix state) | two tests: **mutate-after-return** (the harness overwrites the caller's `DrawModelInfo_t`, bones, flex, light arrays and the context immediately after each call; any change in intents is a read-after-return) and **random job order** (`sr_stress` shuffles job start order and delays 0-2 ms; intents must be equal) |
+| Lifetime: `UnloadModel` or B2 eviction while a job or the render thread still reads | pin and epoch (2.2.1); debug build poisons freed `ModelData`/geometry with `0xDD` and every job checks the model's generation tag at start; stress test calls `UnloadModel` on a model drawn in the previous frame |
+| Engine or client reads inside `studiohwdata_t` beyond what we fill | debug build fills the mesh-data subtree with poison pointers; a trace replay that faults names the field; REA scan of engine.dll/client.dll/hlmv for loads at the `studioloddata_t`/`studiomeshgroup_t` offsets (Q4) |
+| Proxy order and entity access (proxies run at record time with `m_pClientEntity`) | proxies run in `PrepareBind` on the game thread in draw order; the trace carries `OnBind` order and the entity id; replay compares |
+| Decal and shadow ordering | decal vertex hashes per list per frame in the trace; ticket test where `AddDecal` and `DrawModel` alternate in 1,000 random sequences against a sequential reference |
+| GMod-only behaviour: global material override (`7EE600`), 32 per-index overrides, render mesh | scenes that call 47-51 in recorded order; Q1 until the semantics are proven; the direct path is the oracle |
+| Cvars missing (`studio_queue_mode`, `r_hwmorph`, `r_randomflex`, the rest of the census) | census diff of registered names against stock (A2 3.10 approach) |
+| GPU flex/skin differs visibly from CPU | pixel compare on a flexed-face scene and a high-bone-count scene; the CPU fallback is selectable per material and is the oracle |
+| `DrawModelResults_t` fields only filled in direct mode | the trace shows which fields the engine reads after a queued stock call; ours fills exactly those on the parallel path (stock queued mode writes `m_nLODUsed` and `m_flLODMetric` only, SR 4.1) |
+| Startup order (`Connect` fails without matsys, hwconfig, data cache; factory order) | init-order test with a fake host, including `Disconnect` then `Connect` again |
+
+Conformance runs offline; no test launches the game.
+
+## 6. Phases
+
+Sizes: new C++ lines (not counting tests) and engineer-weeks for one engineer who knows the code base. A3 starts after A2 phase 4 (mode 0 material system complete) and its parallel phases need A2 phase 5.
+B2 phase 4 and A3 phase 5 are the same integration point.
+
+| # | Phase | Delivers | Offline test that ends it | Size |
+|---|---|---|---|---|
+| 1 | **Recording shim, layouts, census.** Wrapped `VStudioRender025`, downstream A2 proxy with the intent reducer, `gmod/studio_gmod.h`, `mdl_view`, the cvar census, trace corpus from stock, REA of Q1-Q6 | slot tables, layout asserts, traces on 5 maps and 3 servers | self test with mutated fakes (each mutation reported on its own slot); `sr_corpus` walk passes on every VPK model; corpus replays against the shim with 0 differences | 3.5 kLOC, 3 weeks |
+| 2 | **Model build, synchronous.** `model_prepare/restrip/pack`, `model_finish`, materials, `studiohwdata_t`, unload, CPU geometry into A2 static meshes (no merged buffers yet) | `LoadModel`/`UnloadModel` complete, stock-shaped meshes | build comparison (5.2) on every model of the VPKs, all LODs; compare time per model against the 40 ms stock average | 8 kLOC, 6 weeks |
+| 3 | **Direct draw path.** All 53 slots, context, lighting, LOD, `DrawModel`, `StaticProp`, bones/palette, eyes, decals, shadows, flex on CPU, debug draws, slots 47-51 | mode 0 studiorender: complete interface | draw-intent equality on all recorded scenes; sa12test scripted frame pixel-equal; init-order test | 10 kLOC, 8 weeks |
+| 4 | **Parallel recording.** `ContextBlock`, `DrawRequest`, ordered slots, sub-streams, batching, pins and epoch unload, ticketed decals, mode 2 default; needs A2 phase 5 X1-X4, X7, X8 | game thread no longer records strip draws | mode 0 and 2 give identical intents and pixels; mutate-after-return and random-order tests; `sr_stress` 1,000 frames; slow-frame report shows no wait outside T1-T5 | 4 kLOC, 4 weeks |
+| 5 | **Async build handshake.** `G64StudioRender001` Prepare/Finish/Cancel, budgets, stand-in rule, `IsResident` handshake, `PrefetchMaterial` use; with B2 phase 3 | model build leaves the game thread | synthetic spawn scene (200 models in one frame) with fake B1 delays: no frame over 50 ms, models appear in order of readiness, `FinishModel` stays within budget | 3 kLOC, 3 weeks |
+| 6 | **Merged GPU layout and GPU skin/morph.** `GeometryDesc`, base-vertex draws, `SetBonePalette/SetBoneMap`, re-striping, `MorphAccumulate`, CPU fallbacks selectable; needs A2 X5, X6 and A1 compute | stock CPU skin/flex paths unreachable in normal play | vertex-hash intent tolerance (5.2); pixel compare of flexed-face and 150-bone scenes; draw-call count and buffer-bind count per model against stock | 4 kLOC, 4 weeks |
+| 7 | **Bring-up and tuning.** Switch `studiorender_rewrite` (off until the checks pass), batch size and budget tuning, first in-game runs (the user runs the game, we log and fix) | | gate: A3 scopes (`sr.request` per draw, `sr.wait`) in the slow-frame report against stock on the same maps; no frame over 50 ms after load on five maps; 1%/0.1% lows recorded | 2 kLOC, 3 weeks plus in-game rounds |
+
+Total about 35 kLOC and 31 engineer-weeks; phases 2 and 3 can run in parallel after phase 1 (they share `mdl_view` and the layout headers).
+The per-draw game-thread cost target is **3 us or less** (target, stock figure to be taken from the phase 1 shim; estimated, not measured).
+
+## 7. Open questions and how each is resolved
+
+| # | Question | Resolution |
+|---|---|---|
+| Q1 | Semantics of slots 47-51 and global `7EE600` (SR 7.1, 7.12): who clears the global, whether the by-index overrides act per mesh index or per material slot, the roles in slot 51 | Phase 1: client call sites A2EDA, BFE32, BFE77 decompiled with REA; shim trace of arguments over recorded sessions; scenes in the corpus that exercise each |
+| Q2 | Is `GetCallQueue` ever non-null in play and what is `studio_queue_mode`'s default? (A2 says stock queued rendering is off) | Phase 1 trace: callers of `GetCallQueue` and the cvar value in a session; if stock never queues, our parallel mode has no stock behaviour to copy and the direct-mode trace is the oracle |
+| Q3 | Meaning of hwconfig slots 8, 17, 41, 57, 65, 66 (SR 4.5, 7.4); GMod's table has 78 entries | REA of the materialsystem hwconfig vtable bodies (A1's `gmod-vtables.md` section 7 has the table); behaviour pinned by trace of returned values |
+| Q4 | Does engine, client or tools read `studiohwdata_t` below `studioloddata_t` (`m_pMeshData`, groups, `m_pHWMorphDecalBoneRemap`)? | REA scan for loads at those offsets through the pointer returned by `GetHardwareData`; poison-fill replay (5.3) is the backstop |
+| Q5 | `mstudiomesh_t` fields beyond 0x20, `studiohdr_t` beyond 0x190, which pointer members are 32-bit slots (SR 7.2) | REA of `121A0`, `04570`, `250A0`; `sr_corpus` invariants; layout compile with `/d1reportSingleClassLayout` as `sa12/layout.cpp` does |
+| Q6 | Material pick (`045F0`) and the order of `Bind` relative to strips (SR 7.3); `$treesway`, `$frame`, `$AlphaTestReference` handling | REA of `045F0`; downstream trace order; the intent record includes bind order |
+| Q7 | The 7.5 MB `CStudioRender` object: decal pool layout and limits (SR 7.5) | REA of `05260`, `5E500`, `5EA10`; only limits and error strings matter, the layout is private |
+| Q8 | Callers of `DrawStaticPropDecals`, `DrawStaticPropShadows`, `DrawModelArray` (SR 7.10) | traces; if none appears in five maps they are implemented on the direct path only |
+| Q9 | Stock HW morph data path (`13B30`, `12CA0`, `GetFlexMesh`, `BindMorph`): vertex texture, stream-out, or both; which shaders have the morph combo | REA of `12CA0`, `13B30`; A2's `CMorphMgr` slot bodies (A2 3.8); stdshader source for the `MORPHING` combo; corpus of flexed models and the materials they use |
+| Q10 | `GetTriangles` (`27200`) and `GetPerfStats` details, `DrawModelResults_t::m_Materials` (SR 7.9) | REA; trace which callers use them (the `r_drawmodelstatsoverlay` path is a likely one) |
+| Q11 | Bone slots available in A1's constant layout (53?) and root-constant budget | A1 `shaders.h`/`vcs.h` read; sa12test with a 53-bone draw |
+| Q12 | Are `LockFlexWeights`/`LockBoneMatrices` results written by the caller after the call returns, or only before the draw? | Trace: addresses and the interval of writes (the shim page-protects the returned block in an audit mode) |
+| Q13 | Does server.dll use `IStudioRender` (SR 7.11)? | Trace on a listen server; REA of the held pointer's uses |
+| Q14 | A1 compute path for `MorphAccumulate` and its latency | A1 task; until it exists phase 6 ships with the CPU fallback and the GPU path off |
+
+## 8. The three risks that could change the plan
+
+1. **Snapshot completeness and ordering (3.4, 5.3).** The parallel path is correct only if every state the stock draw reads is in `ContextBlock`/`DrawRequest` or in A2's sub-stream scope. One missed state (a modulation, an override latch,
+   a matrix mode) draws a model wrong in a way only some scenes show. Mutate-after-return and random-order tests are the defence; Q1 (slots 47-51) is the part we cannot yet name.
+2. **Lifetime across threads (2.2).** Jobs and the render thread read `ModelData`, bones, geometry and decal lists after the caller's call returned, while B2 evicts and the engine unloads. The epoch rule is simple but covers
+   five owners; a hole is a use-after-free in a worker, found late. Poisoning, generation tags and the unload-while-drawn stress test must exist before phase 4 is accepted.
+3. **GPU skin and morph equivalence (3.5, Q9).** The stock shaders the morph path needs, and A1 compute, are not read yet. If the hardware-morph route cannot be reproduced, flexed faces stay on the CPU fallback (in a job), the 2x goal for
+   servers full of flexed player faces is at risk, and the plan keeps phase 6 limited to bone re-striping.
