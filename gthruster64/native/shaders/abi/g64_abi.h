@@ -103,6 +103,10 @@ G64_STATIC_ASSERT_SIZE(SpriteMaterial, 48);
 #define G64_LMG_TEXTURE_BASE2 3
 #define G64_LMG_TEXTURE_DETAIL 4
 #define G64_LMG_TEXTURE_ENVMAPMASK 5
+#define G64_LMG_TEXTURE_BUMPMAP 6
+#define G64_LMG_TEXTURE_BUMPMAP2 7
+#define G64_LMG_TEXTURE_BUMPMASK 8
+#define G64_LMG_TEXTURE_LIGHTWARP 9
 
 struct LightmappedMaterial
 {
@@ -113,10 +117,13 @@ struct LightmappedMaterial
     float4 detailTintBlend;      // rgb tint, w blend factor
     float4 baseTransform[2];     // texture coordinate transforms, one row of 2x3 per float4
     float4 detailTransform[2];
-    float4 envmapMaskTransform[2];
+    float4 envmapMaskTransform[2];   // the transform of the envmap mask, or of the second normal map of a bump mask
     float4 vertexState;          // x 1 on the vertex shader fast path (no texture transforms)
+    float4 bumpTransform[2];     // the transform of the normal map that bump mask and the second normal map use (the base
+                                 // transform when a detail texture is set)
+    float4 bumpState;            // x $basetexturenoenvmap, y $basetexture2noenvmap
 };
-G64_STATIC_ASSERT_SIZE(LightmappedMaterial, 16 * 13);
+G64_STATIC_ASSERT_SIZE(LightmappedMaterial, 16 * 16);
 
 // ---- UnlitGeneric and VertexLitGeneric (one shader, the stock ones share it too) ----
 #define G64_GENERIC_TEXTURE_BASE 0

@@ -125,7 +125,7 @@ std::array<Vertex, 6> MakeQuad()
         const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
         v[i] = { { c.x, c.y, 0.5f + 0.2f * c.x + 0.1f * c.y }, { nx / len, ny / len, nz / len }, { c.c[0], c.c[1], c.c[2], c.c[3] },
                  { (c.x + 1) * 0.5f, (1 - c.y) * 0.5f }, { (c.x + 1) * 0.5f * 0.9f + 0.05f, (1 - c.y) * 0.5f * 0.9f + 0.05f },
-                 { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0 },
+                 { 0.8f, 0.6f, 0 }, { -0.6f, 0.8f, 0 }, { 0.08f, 0.02f },
                  { baked[0], baked[1], baked[2], 0 }, { baked[0] / 255.0f, baked[1] / 255.0f, baked[2] / 255.0f },
                  { weights[i][0], weights[i][1], 0, 0 }, { 0, 1, 2, 0 }, { 2, 1, 0, 0 } };
     }
@@ -137,6 +137,7 @@ struct Image
     UINT width, height, faces;
     std::vector<uint32_t> pixels;   // RGBA8, faces of width * height
     bool translucent;
+    bool ssbump = false;
 };
 
 uint32_t Pack(int r, int g, int b, int a) { return uint32_t(r) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (uint32_t(a) << 24); }
@@ -157,6 +158,33 @@ Image MakeImage(UINT size, UINT faces, int seed, bool alphaPattern)
     return image;
 }
 
+// A tangent-space normal map: a smooth bump field, encoded the way the engine stores normals.
+Image MakeNormalImage(UINT size, int seed, bool alphaMask)
+{
+    Image image{ size, size, 1, {}, true };
+    for (UINT y = 0; y < size; y++)
+        for (UINT x = 0; x < size; x++)
+        {
+            const float u = 6.28318f * x / size, v = 6.28318f * y / size;
+            float n[3] = { 0.55f * std::sin(u * seed + 0.4f * v), 0.55f * std::cos(v * seed - 0.3f * u), 1.0f };
+            const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            const int a = alphaMask ? int(255 * (0.5f + 0.5f * std::sin(u + v))) : int(255 * x / size);
+            image.pixels.push_back(Pack(int((n[0] / len * 0.5f + 0.5f) * 255 + 0.5f), int((n[1] / len * 0.5f + 0.5f) * 255 + 0.5f),
+                                        int((n[2] / len * 0.5f + 0.5f) * 255 + 0.5f), a));
+        }
+    return image;
+}
+
+// A self-shadowed bump map: the weights of the three lightmaps, not a direction.
+Image MakeSsbumpImage(UINT size, int seed)
+{
+    Image image{ size, size, 1, {}, false };
+    for (UINT y = 0; y < size; y++)
+        for (UINT x = 0; x < size; x++)
+            image.pixels.push_back(Pack(60 + int(150 * x / size), 70 + int(130 * y / size) * seed % 140, 90 + int(100 * (x + y) / (2 * size)), 255));
+    return image;
+}
+
 enum Pool : uint64_t
 {
     PoolNone,
@@ -169,6 +197,13 @@ enum Pool : uint64_t
     PoolEnvmapMask,
     PoolWhite,
     PoolBlack,
+    PoolBump,          // normal map, alpha ramp
+    PoolBump2,
+    PoolBumpMask,      // normal map, alpha is the mask
+    PoolSsbump,        // self-shadowed bump: lightmap weights
+    PoolLightWarp,
+    PoolDetailSsbump,
+    PoolFlatBump,
     PoolCount,
 };
 
@@ -182,6 +217,14 @@ std::vector<Image> MakePool()
     pool[PoolEnvmap] = MakeImage(8, 6, 5, false);
     pool[PoolDetail] = MakeImage(16, 1, 6, false);
     pool[PoolEnvmapMask] = MakeImage(16, 1, 7, false);
+    pool[PoolBump] = MakeNormalImage(32, 1, false);
+    pool[PoolBump2] = MakeNormalImage(32, 2, false);
+    pool[PoolBumpMask] = MakeNormalImage(32, 3, true);
+    pool[PoolSsbump] = MakeSsbumpImage(32, 1);
+    pool[PoolLightWarp] = MakeImage(16, 1, 9, false);
+    pool[PoolDetailSsbump] = MakeSsbumpImage(16, 2);
+    pool[PoolDetailSsbump].ssbump = true;
+    pool[PoolFlatBump] = { 1, 1, 1, { Pack(128, 128, 255, 255) }, false };
     pool[PoolNone] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolWhite] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolBlack] = { 1, 1, 1, { 0xFF000000u }, false };
@@ -682,6 +725,9 @@ void InputElementsFor(uint32_t attributes, std::vector<D3D12_INPUT_ELEMENT_DESC>
     if (attributes & g64::VertexColor) add("COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
     if (attributes & g64::VertexTexCoord0) add("TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv0));
     if (attributes & g64::VertexTexCoord1) add("TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv1));
+    if (attributes & g64::VertexTexCoord2) add("TEXCOORD", 2, DXGI_FORMAT_R32G32_FLOAT, offsetof(Vertex, uv2));
+    if (attributes & g64::VertexTangentS) add("TANGENT", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentS));
+    if (attributes & g64::VertexTangentT) add("BINORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, tangentT));
     if (attributes & g64::VertexStaticLight) add("COLOR", 1, DXGI_FORMAT_R32G32B32_FLOAT, offsetof(Vertex, staticLight));
     if (attributes & g64::VertexBones)
     {
@@ -907,6 +953,7 @@ void SetTexture(g64::MaterialParams& params, const char* name, uint64_t pool, co
     g64::ParamValue& value = params[index];
     value.texture = pool;
     value.textureTranslucent = images[pool].translucent;
+    value.textureSsbump = images[pool].ssbump;
     value.defined = true;
 }
 
@@ -939,8 +986,12 @@ struct LightmappedSpec
     std::string name;
     const char* shader = "LightmappedGeneric";
     uint64_t base = PoolBaseOpaque, base2 = 0, detail = 0, envmap = 0, envmapMask = 0;
+    uint64_t bump = 0, bump2 = 0, bumpMask = 0, lightWarp = 0;
+    bool ssbump = false, normalMapAlphaEnvmapMask = false, baseNoEnvmap = false, base2NoEnvmap = false;
     bool baseAlphaEnvmapMask = false, selfIllum = false, vertexColor = false, alphaTest = false, additive = false;
     int detailMode = 0;
+    float bumpTransform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    float bump2Transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
     float color[3] = { 1, 1, 1 };
     float alpha = 1;
     float alpha2 = 1;
@@ -962,6 +1013,16 @@ g64::MaterialParams LightmappedParams(const g64::IShader& shader, const Lightmap
     if (s.detail) SetTexture(p, "detail", s.detail, images);
     if (s.envmap) SetTexture(p, "envmap", s.envmap, images);
     if (s.envmapMask) SetTexture(p, "envmapmask", s.envmapMask, images);
+    if (s.bump) SetTexture(p, "bumpmap", s.bump, images);
+    if (s.bump2) SetTexture(p, "bumpmap2", s.bump2, images);
+    if (s.bumpMask) SetTexture(p, "bumpmask", s.bumpMask, images);
+    if (s.lightWarp) SetTexture(p, "lightwarptexture", s.lightWarp, images);
+    SetParam(p, "ssbump", { s.ssbump ? 1.0f : 0.0f });
+    SetParam(p, "normalmapalphaenvmapmask", { s.normalMapAlphaEnvmapMask ? 1.0f : 0.0f });
+    SetParam(p, "basetexturenoenvmap", { s.baseNoEnvmap ? 1.0f : 0.0f });
+    SetParam(p, "basetexture2noenvmap", { s.base2NoEnvmap ? 1.0f : 0.0f });
+    if (!IsIdentity(s.bumpTransform)) SetTransform(p, "bumptransform", s.bumpTransform);
+    if (!IsIdentity(s.bump2Transform)) SetTransform(p, "bumptransform2", s.bump2Transform);
     SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
     SetParam(p, "alpha", { s.alpha });
     SetParam(p, "alpha2", { s.alpha2 });
@@ -991,19 +1052,25 @@ std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s, const 
     r.vsFile = "lightmappedgeneric_vs20.fxc";
     r.psFile = "lightmappedgeneric_ps2x.fxc";
     const bool hasEnvmap = s.envmap != 0, hasMask = hasEnvmap && s.envmapMask != 0, hasBase2 = s.base2 != 0, hasDetail = s.detail != 0;
-    const bool vsFast = IsIdentity(s.transform) && IsIdentity(s.maskTransform) && !hasDetail;
+    const bool hasBump = s.bump != 0, hasBump2 = hasBump && s.bump2 != 0, hasWarp = s.lightWarp != 0;
+    const bool hasBumpMask = hasBump && hasBump2 && s.bumpMask != 0 && !s.selfIllum && !hasDetail && !hasBase2 && !s.baseNoEnvmap;
+    const bool hasNormalAlphaMask = s.normalMapAlphaEnvmapMask;
+    const int detailMode = hasDetail ? (s.detailMode == 10 ? (hasBump ? 10 : 11) : s.detailMode) : 0;
+    const bool vsFast = IsIdentity(s.transform) && IsIdentity(s.maskTransform) && IsIdentity(s.bumpTransform) && IsIdentity(s.bump2Transform) && !hasDetail;
     const bool usingContrast = hasEnvmap && s.envmapContrast != 0 && s.envmapContrast != 1 && s.envmapSaturation != 1;
     const bool usingFresnel = hasEnvmap && s.fresnel != 1;
     const bool usingSelfIllumTint = s.selfIllum && (s.selfIllumTint[0] != 1 || s.selfIllumTint[1] != 1 || s.selfIllumTint[2] != 1);
     const bool psFast = !(usingContrast || usingFresnel || usingSelfIllumTint);
-    r.vsDefines = { Flag("ENVMAP_MASK", hasMask), Flag("TANGENTSPACE", hasEnvmap), "BUMPMAP=0", "DIFFUSEBUMPMAP=0", Flag("VERTEXCOLOR", s.vertexColor),
-                    Flag("VERTEXALPHATEXBLENDFACTOR", hasBase2), "RELIEF_MAPPING=0", "SEAMLESS=0", "BUMPMASK=0", "FLASHLIGHT=0",
+    r.vsDefines = { Flag("ENVMAP_MASK", hasMask), Flag("TANGENTSPACE", hasEnvmap), Flag("BUMPMAP", hasBump), Flag("DIFFUSEBUMPMAP", hasBump), Flag("VERTEXCOLOR", s.vertexColor),
+                    Flag("VERTEXALPHATEXBLENDFACTOR", hasBase2 || hasBump2), "RELIEF_MAPPING=0", "SEAMLESS=0", Flag("BUMPMASK", hasBumpMask), "FLASHLIGHT=0",
                     Flag("FASTPATH", vsFast), "DOWATERFOG=0", "LIGHTING_PREVIEW=0" };
-    r.psDefines = { Flag("BASETEXTURE2", hasBase2), Flag("DETAILTEXTURE", hasDetail), "BUMPMAP=0", "BUMPMAP2=0", "BUMPMASK=0", "DIFFUSEBUMPMAP=0",
+    r.psDefines = { Flag("BASETEXTURE2", hasBase2), Flag("DETAILTEXTURE", hasDetail), DefineValue("BUMPMAP", hasBump ? (s.ssbump ? 2 : 1) : 0), Flag("BUMPMAP2", hasBump2),
+                    Flag("BUMPMASK", hasBumpMask), Flag("DIFFUSEBUMPMAP", hasBump),
                     Flag("CUBEMAP", hasEnvmap), Flag("ENVMAPMASK", hasMask), Flag("BASEALPHAENVMAPMASK", s.baseAlphaEnvmapMask),
-                    Flag("SELFILLUM", s.selfIllum), "NORMALMAPALPHAENVMAPMASK=0", "BASETEXTURENOENVMAP=0", "BASETEXTURE2NOENVMAP=0",
-                    "WARPLIGHTING=0", "FANCY_BLENDING=0", "MASKEDBLENDING=0", "RELIEF_MAPPING=0", "SEAMLESS=0", "OUTLINE=0", "SOFTEDGES=0",
-                    "NORMAL_DECODE_MODE=0", "NORMALMASK_DECODE_MODE=0", "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), "FLASHLIGHT=0",
+                    Flag("SELFILLUM", s.selfIllum), Flag("NORMALMAPALPHAENVMAPMASK", hasNormalAlphaMask), Flag("BASETEXTURENOENVMAP", s.baseNoEnvmap),
+                    Flag("BASETEXTURE2NOENVMAP", s.base2NoEnvmap),
+                    Flag("WARPLIGHTING", hasWarp), "FANCY_BLENDING=0", "MASKEDBLENDING=0", "RELIEF_MAPPING=0", "SEAMLESS=0", "OUTLINE=0", "SOFTEDGES=0",
+                    "NORMAL_DECODE_MODE=0", "NORMALMASK_DECODE_MODE=0", "DETAIL_BLEND_MODE=" + std::to_string(detailMode), "FLASHLIGHT=0",
                     Flag("FASTPATH", psFast), Flag("FASTPATHENVMAPCONTRAST", psFast && s.envmapContrast == 1), Flag("WRITEWATERFOGTODESTALPHA", env.waterFogToAlpha),
                     DefineValue("PIXELFOGTYPE", env.fog == Environment::Fog::Height ? 1 : 0), "LIGHTING_PREVIEW=0", Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha),
                     "CONVERT_TO_SRGB=0" };
@@ -1012,10 +1079,19 @@ std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s, const 
     SetRegister(r.vs, 47, s.color[0] * LightmapScale, s.color[1] * LightmapScale, s.color[2] * LightmapScale, s.alpha);
     SetRegister(r.vs, 48, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
     SetRegister(r.vs, 49, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
-    SetRegister(r.vs, 50, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
-    SetRegister(r.vs, 51, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
-    SetRegister(r.vs, 52, s.maskTransform[0], s.maskTransform[1], s.maskTransform[2], s.maskTransform[3]);
-    SetRegister(r.vs, 53, s.maskTransform[4], s.maskTransform[5], s.maskTransform[6], s.maskTransform[7]);
+    if (hasDetail)
+    {
+        SetRegister(r.vs, 50, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
+        SetRegister(r.vs, 51, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
+    }
+    else
+    {
+        SetRegister(r.vs, 50, s.bumpTransform[0], s.bumpTransform[1], s.bumpTransform[2], s.bumpTransform[3]);
+        SetRegister(r.vs, 51, s.bumpTransform[4], s.bumpTransform[5], s.bumpTransform[6], s.bumpTransform[7]);
+    }
+    const float(&maskOrBump2)[8] = (s.envmapMask != 0) ? s.maskTransform : s.bump2Transform;
+    SetRegister(r.vs, 52, maskOrBump2[0], maskOrBump2[1], maskOrBump2[2], maskOrBump2[3]);
+    SetRegister(r.vs, 53, maskOrBump2[4], maskOrBump2[5], maskOrBump2[6], maskOrBump2[7]);
 
     SetRegister(r.ps, 0, s.envmapTint[0], s.envmapTint[1], s.envmapTint[2], 1);
     if (!psFast)
@@ -1037,6 +1113,10 @@ std::vector<ReferencePass> LightmappedReference(const LightmappedSpec& s, const 
     if (hasBase2) r.textures.push_back({ 7, s.base2, true, false });
     if (hasDetail) r.textures.push_back({ 12, s.detail, s.detailMode == 1, false });
     if (hasMask) r.textures.push_back({ 5, s.envmapMask, false, false });
+    if (hasBump) r.textures.push_back({ 4, s.bump, false, false });
+    if (hasBump2) r.textures.push_back({ 5, s.bump2, false, false });
+    if (hasBumpMask) r.textures.push_back({ 8, s.bumpMask, false, false });
+    if (hasWarp) r.textures.push_back({ 6, s.lightWarp, false, false });
 
     r.blend = s.expectBlend;
     r.alphaWrite = s.expectBlend != g64::BlendMode::Alpha && s.expectBlend != g64::BlendMode::AlphaAdd && !s.alphaTest;
@@ -1339,7 +1419,7 @@ bool CheckAbi()
     expect("FrameConstants", sizeof(g64::FrameConstants), 128);
     expect("ObjectConstants", sizeof(g64::ObjectConstants), 96);
     expect("SpriteMaterial", sizeof(g64::SpriteMaterial), 48);
-    expect("LightmappedMaterial", sizeof(g64::LightmappedMaterial), 16 * 13);
+    expect("LightmappedMaterial", sizeof(g64::LightmappedMaterial), 16 * 16);
     expect("GenericMaterial", sizeof(g64::GenericMaterial), 16 * 12);
     return ok;
 }
@@ -1453,6 +1533,48 @@ int main(int argc, char** argv)
             s = {}; s.name = "lmg_additive_fog_black"; s.additive = true; s.expectBlend = BlendMode::Add; s.env.fog = Environment::Fog::Range;
             specs.push_back(s);
             s = {}; s.name = "lmg_hdr_envmap"; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.env.hdr = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump", s.bump = PoolBump;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_envmap", s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_envmap_mask", s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapMask = PoolEnvmapMask; s.envmapContrast = 0.6f; s.envmapSaturation = 0.5f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_normalalpha_mask", s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.normalMapAlphaEnvmapMask = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_basenoenvmap", s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.normalMapAlphaEnvmapMask = true; s.baseNoEnvmap = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_ssbump", s.bump = PoolSsbump; s.ssbump = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_ssbump_envmap", s.bump = PoolSsbump; s.ssbump = true; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_transforms", s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.transform[0] = 2; s.transform[5] = 1.5f; s.transform[3] = 0.1f; s.bumpTransform[0] = 3; s.bumpTransform[5] = 3; s.bumpTransform[7] = 0.25f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_detail", s.bump = PoolBump; s.detail = PoolDetail; s.detailMode = 1; s.detailBlend = 0.5f; s.detailScale = 2; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_detail_ssbump", s.bump = PoolBump; s.detail = PoolDetailSsbump; s.detailMode = 10; s.detailScale = 2;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_detail_ssbump_nobump", s.detail = PoolDetailSsbump; s.detailMode = 10; s.detailScale = 2;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump2_vertex_transition", s.shader = "WorldVertexTransition"; s.base2 = PoolBase2; s.bump = PoolBump; s.bump2 = PoolBump2; s.bumpTransform[0] = 2; s.bump2Transform[5] = 2; s.bump2Transform[7] = 0.2f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump2_only", s.bump = PoolBump; s.bump2 = PoolBump2; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump2_base2_noenvmap", s.shader = "WorldVertexTransition"; s.base2 = PoolBase2; s.bump = PoolBump; s.bump2 = PoolBump2; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.normalMapAlphaEnvmapMask = true; s.base2NoEnvmap = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bumpmask", s.bump = PoolBump; s.bump2 = PoolBump2; s.bumpMask = PoolBumpMask; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.bump2Transform[0] = 2; s.bump2Transform[5] = 2;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_ssbump_bump2", s.bump = PoolSsbump; s.bump2 = PoolSsbump; s.ssbump = true; s.shader = "WorldVertexTransition"; s.base2 = PoolBase2;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_lightwarp", s.lightWarp = PoolLightWarp;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_lightwarp_bump", s.lightWarp = PoolLightWarp; s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_fog_depth_hdr", s.bump = PoolBump; s.envmap = PoolEnvmap; s.envmapContrast = 1.0f; s.env.fog = Environment::Fog::Range; s.env.depthToAlpha = true; s.env.hdr = true;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_selfillum_translucent", s.base = PoolBase; s.bump = PoolBump; s.selfIllum = true; s.selfIllumTint[1] = 0.6f; s.expectBlend = BlendMode::Alpha;
+            specs.push_back(s);
+            s = {}; s.name = "lmg_bump_vertexcolor_alpha", s.bump = PoolBump; s.vertexColor = true; s.alpha = 0.7f; s.expectBlend = BlendMode::Alpha; s.env.fog = Environment::Fog::Height;
             specs.push_back(s);
             for (const LightmappedSpec& spec : specs)
             {

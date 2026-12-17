@@ -26,6 +26,14 @@ float3 SrgbToLinear(float3 encoded)
     return select(encoded <= 0.04045f, encoded / 12.92f, pow((encoded + 0.055f) / 1.055f, 2.4f));
 }
 
+// common_fxc.h bumpBasis: the three directions the lightmaps of a bumped surface were lit from, in tangent space.
+static const float OO_SQRT_3 = 0.57735025882720947f;
+static const float3 bumpBasis[3] = {
+    float3(0.81649661064147949f, 0.0f, OO_SQRT_3),
+    float3(-0.40824833512306213f, 0.70710676908493042f, OO_SQRT_3),
+    float3(-0.40824821591377258f, -0.7071068286895752f, OO_SQRT_3)
+};
+
 // common_fxc.h CalcReflectionVectorUnnormalized: r = 2 (n.v) n - (n.n) v, scaled by n.n so the
 // cubemap lookup does not need the normalisation.
 float3 CalcReflectionVectorUnnormalized(float3 normal, float3 eyeVector)
@@ -105,6 +113,8 @@ float DepthToDestAlpha(float projZ) { return projZ * g_frame.fogColor.w; }
 #define TCOMBINE_MOD2X_SELECT_TWO_PATTERNS 7
 #define TCOMBINE_MULTIPLY 8
 #define TCOMBINE_MASK_BASE_BY_DETAIL_ALPHA 9
+#define TCOMBINE_SSBUMP_BUMP 10
+#define TCOMBINE_SSBUMP_NOBUMP 11
 
 // common_ps_fxc.h TextureCombine. combineMode is a compile-time constant, so only the branch
 // of the mode in use is compiled.
@@ -136,6 +146,8 @@ float4 TextureCombine(float4 baseColor, float4 detailColor, int combineMode, flo
         baseColor = lerp(baseColor, baseColor * detailColor, blendFactor);
     if (combineMode == TCOMBINE_MASK_BASE_BY_DETAIL_ALPHA)
         baseColor.a = lerp(baseColor.a, baseColor.a * detailColor.a, blendFactor);
+    if (combineMode == TCOMBINE_SSBUMP_NOBUMP)
+        baseColor.rgb = baseColor.rgb * dot(detailColor.rgb, 2.0f / 3.0f);
     return baseColor;
 }
 

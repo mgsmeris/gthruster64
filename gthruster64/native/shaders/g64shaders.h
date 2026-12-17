@@ -34,6 +34,7 @@ struct ParamValue
     uint64_t texture = 0;           // g64render's handle; 0 when the material has no such texture
     uint32_t textureFrames = 1;     // animation frames of the texture
     bool textureTranslucent = false;   // the texture has an alpha channel that blends (not an alpha test)
+    bool textureSsbump = false;     // the texture is a self-shadowed bump map (VTF flag SSBUMP)
     bool defined = false;           // the material's VMT sets this variable
 };
 
@@ -87,6 +88,7 @@ struct ShaderConfig
     bool hdrEnabled = false;       // sprites scale their colour by $hdrcolorscale
     bool useSpecular = true;       // mat_specular: off removes environment maps from textured materials
     bool srgbWrite = true;         // the render target is sRGB (the only mode implemented)
+    bool bumpMapping = true;       // mat_bumpmap: off draws materials without their normal maps
 };
 
 enum VertexAttribute : uint32_t
@@ -98,6 +100,9 @@ enum VertexAttribute : uint32_t
     VertexTexCoord1 = 1u << 4,     // float2 TEXCOORD1: the lightmap, or the detail coordinates
     VertexStaticLight = 1u << 5,   // float3 COLOR1: the baked vertex lighting of a model
     VertexBones = 1u << 6,         // float4 BLENDWEIGHT, uint4 BLENDINDICES
+    VertexTangentS = 1u << 7,      // float3 TANGENT
+    VertexTangentT = 1u << 8,      // float3 BINORMAL
+    VertexTexCoord2 = 1u << 9,     // float2 TEXCOORD2: the step between the three lightmaps of a bumped surface
 };
 
 enum class BlendMode : uint8_t
@@ -143,7 +148,7 @@ struct DrawVariant
     bool dynamicLights = false;
 };
 
-constexpr size_t MaxMaterialConstantBytes = 256;
+constexpr size_t MaxMaterialConstantBytes = 512;
 constexpr size_t MaxPasses = 2;
 
 struct PreparedPass
