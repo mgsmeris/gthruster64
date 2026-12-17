@@ -1,8 +1,10 @@
 // The state a draw reads that the caller can change between draws (docs/studiorender-rewrite.md 3.4): colour and alpha
-// modulation and the material overrides of the GMod-only slots 33 and 47-51. The game thread edits a StudioContext;
-// a draw publishes it as an immutable ContextBlock in the frame arena (only when something changed), and jobs read the block.
+// modulation, the material overrides of slots 33 and 47-51, the lighting, the view and the configuration. The game
+// thread edits a StudioContext; a draw publishes it as an immutable ContextBlock in the frame arena (only when something
+// changed), and jobs read the block.
 #pragma once
 #include "a2_api.h"
+#include "gmod/istudiorender_gmod.h"
 
 #include <array>
 #include <cstdint>
@@ -10,9 +12,8 @@
 
 namespace sr {
 
-enum class OverrideType : uint8_t { Normal = 0, BuildShadows = 1, DepthWrite = 2, SsaoDepthWrite = 3 };
-
 // Slots 33, 47, 48 and 49 and the material pick of 0x1800045F0, from the evidence of docs/studiorender-rewrite.md 10.1.
+// The pick reads the context and writes nothing back (checked in 11.4), so a by-index choice never reaches the next mesh.
 struct OverrideState {
     static constexpr int kIndexed = 32;
 
@@ -46,8 +47,7 @@ struct OverrideState {
     }
 
     // The material one mesh draws with: an override, else the model's own. A depth override (types 2 and 3) with no
-    // material draws nothing, which is a null result. Whether stock keeps the by-index choice for the following meshes
-    // of the same draw is not established; it is applied to this mesh only.
+    // material draws nothing, which is a null result.
     void* pick(int textureIndex, void* modelMaterial) const {
         void* chosen = forced;
         OverrideType type = forcedType;
@@ -60,42 +60,52 @@ struct OverrideState {
     }
 };
 
+// Slots 16-18: the ambient cube (six Vector4D, stock keeps them at ctx+0x78) and the local lights (ctx+0xD8).
+struct LightingState {
+    Vec4 ambientCube[kAmbientCubeSides] = {};
+    int32_t lightCount = 0;
+    LightDesc lights[kMaxLocalLights] = {};
+};
+
+// Slots 13 and 19: stock keeps them at ctx+0x3C and ctx+0x48.
+struct ViewState {
+    Vec3 origin = {}, right = {}, up = {}, planeNormal = {};
+    Vec3 eyeTarget = {};
+};
+
 struct ContextBlock {
     float color[3] = {1, 1, 1};
     float alpha = 1;
     OverrideState overrides;
+    LightingState lighting;
+    ViewState view;
+    StudioRenderConfig config = {};
 };
 
 // The game thread's mutable copy. snapshot() returns the block of the current state, allocating a new one only after a change.
 class StudioContext {
 public:
-    void setColorModulation(const float rgb[3]) { color_ = {rgb[0], rgb[1], rgb[2]}; dirty_ = true; }
-    void setAlphaModulation(float alpha) { alpha_ = alpha; dirty_ = true; }
-    OverrideState& editOverrides() { dirty_ = true; return overrides_; }
+    void setColorModulation(const float rgb[3]) { block_.color[0] = rgb[0]; block_.color[1] = rgb[1]; block_.color[2] = rgb[2]; dirty_ = true; }
+    void setAlphaModulation(float alpha) { block_.alpha = alpha; dirty_ = true; }
+    OverrideState& editOverrides() { dirty_ = true; return block_.overrides; }
+    LightingState& editLighting() { dirty_ = true; return block_.lighting; }
+    ViewState& editView() { dirty_ = true; return block_.view; }
+    StudioRenderConfig& editConfig() { dirty_ = true; return block_.config; }
+
+    const ContextBlock& current() const { return block_; }
 
     const ContextBlock* snapshot(RenderFront& front) {
-        if (dirty_ || !published_) {
-            auto* block = new (front.allocFrameData(sizeof(ContextBlock), alignof(ContextBlock))) ContextBlock();
-            block->color[0] = color_[0];
-            block->color[1] = color_[1];
-            block->color[2] = color_[2];
-            block->alpha = alpha_;
-            block->overrides = overrides_;
-            published_ = block;
+        if (dirty_ || !published_ || publishedFrame_ != front.recordingFrame()) {
+            // A block lives in the frame it was made in; a later frame gets a copy.
+            published_ = new (front.allocFrameData(sizeof(ContextBlock), alignof(ContextBlock))) ContextBlock(block_);
             publishedFrame_ = front.recordingFrame();
             dirty_ = false;
-        } else if (publishedFrame_ != front.recordingFrame()) {
-            // A block lives in the frame it was made in; a later frame gets a copy.
-            dirty_ = true;
-            return snapshot(front);
         }
         return published_;
     }
 
 private:
-    std::array<float, 3> color_ = {1, 1, 1};
-    float alpha_ = 1;
-    OverrideState overrides_;
+    ContextBlock block_;
     bool dirty_ = true;
     const ContextBlock* published_ = nullptr;
     uint64_t publishedFrame_ = 0;

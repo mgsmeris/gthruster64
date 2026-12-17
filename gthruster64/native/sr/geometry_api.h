@@ -35,6 +35,7 @@ struct MaterialInfo {
     void* material = nullptr;
     VertexFormat vertexFormat = 0;   // IMaterial::GetVertexFormat
     bool isError = false;            // IMaterial::IsErrorMaterial
+    bool translucent = false;        // IMaterial::IsTranslucent: which pass of STUDIORENDER_DRAW_OPAQUE_ONLY / TRANSLUCENT_ONLY draws it
     bool mouthShader = false;        // $clientShader names MouthShader (stock's pMaterialFlags bit)
     bool usesEnvCubemap = false;     // sets STUDIOHDR_FLAGS_USES_ENV_CUBEMAP (0x2) on the model header
     bool usesFrameBuffer = false;    // ... USES_FB_TEXTURE (0x20)

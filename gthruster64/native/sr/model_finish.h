@@ -9,9 +9,12 @@
 #include "geometry_api.h"
 
 #include <array>
+#include <memory>
 #include <string>
 
 namespace sr {
+
+struct DecalGeometry;
 
 // A range of the LOD's geometry as the draw code sees it (blob-relative, see BlobRange).
 struct HwRange {
@@ -61,6 +64,8 @@ struct HardwareModel {
     std::vector<BonePalette> palettes;          // shared by every LOD's ranges
     std::vector<void*> materials;               // per texture of the .mdl
     std::vector<int32_t> materialFlags;
+    std::vector<uint8_t> materialTranslucent;   // per texture: drawn in the translucent pass
+    std::shared_ptr<const DecalGeometry> decals;   // set when the model gets its first decal list (decals.h)
     GeometryService* service = nullptr;
     // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
     int framePins = 0;

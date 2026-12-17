@@ -1,5 +1,7 @@
 #include "draw_request.h"
 
+#include "eyes.h"
+
 #include <algorithm>
 #include <cstring>
 #include <new>
@@ -22,6 +24,13 @@ const T* copyToArena(RenderFront& front, const T* source, size_t count) {
 
 // Which bone map the sub-stream currently holds: none set yet means the identity.
 constexpr uint32_t kIdentityMap = 0xFFFFFFFFu;
+constexpr int kDecalBoneWeights = 3;           // decal vertices carry up to three bones
+
+// What the sub-stream's bone state is, so a range sets the map and weight count only when they change.
+struct MeshCursor {
+    uint32_t map = kIdentityMap;
+    int weights = -1;
+};
 
 void recordGroupMorph(const DrawRequest& request, const LodGeometry& geometry, const HwGroup& group, uint32_t groupIndex, GeometryHandle handle, SubStream& stream) {
     const FlexWeights weights{{request.flexWeights, static_cast<size_t>(request.numFlexWeights)}, {request.flexDelayedWeights, static_cast<size_t>(request.numFlexWeights)}};
@@ -37,43 +46,45 @@ void recordGroupMorph(const DrawRequest& request, const LodGeometry& geometry, c
     }
 }
 
-}   // namespace
+void setIdentityMap(SubStream& stream, MeshCursor* cursor) {
+    if (cursor->map == kIdentityMap) return;
+    cursor->map = kIdentityMap;
+    stream.setBoneMap(nullptr, 0);
+}
 
-void recordDraw(const DrawRequest& request, SubStream& stream) {
+// The eye's iris projection, before the group that draws the eye (docs 3.5).
+void recordEyeParams(const DrawRequest& request, const HwGroup& group, SubStream& stream) {
+    if (group.eyeball < 0 || request.numBones == 0) return;
+    const MdlEyeball& eyeball = request.model->eyes[static_cast<size_t>(group.eyeball)].record;
+    const BoneMatrix& bone = request.bones[eyeball.bone >= 0 && eyeball.bone < request.numBones ? eyeball.bone : 0];
+    stream.setEyeParams(computeEyeParams(eyeball, bone, request.context->view.eyeTarget, request.context->config));
+}
+
+// The model's meshes, in draw order. In a shadow pass the pass's own material is bound by the caller and the meshes' binds are skipped.
+void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cursor, bool shadowPass) {
     const HardwareModel& model = *request.model;
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(request.lod)];
-
-    const float modulation[4] = {request.context->color[0], request.context->color[1], request.context->color[2], request.context->alpha};
-    stream.setColorModulation(modulation);
     const bool skinned = model.numBones > 1;
-    if (!skinned) {
-        if (request.numBones > 0) stream.setModelMatrix(request.bones[0]);
-        stream.setNumBoneWeights(0);
-    } else {
-        stream.setBonePalette(request.bones, request.numBones);
-    }
-
-    uint32_t currentMap = kIdentityMap;
-    int currentWeights = -1;
     for (int b = 0; b < request.numBinds; ++b) {
         if (!request.binds[b]) continue;
-        stream.bind(request.binds[b]);
+        if (!shadowPass) stream.bind(request.binds[b]);
         const MeshSpan& span = geometry.meshes[request.meshIds[b]];
         for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
             const HwGroup& group = geometry.groups[g];
             const GeometryHandle handle = geometry.geometries[group.geometry];
-            if (request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
+            if (!shadowPass) recordEyeParams(request, group, stream);
+            if (!shadowPass && request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
             for (uint32_t r = 0; r < group.numRanges; ++r) {
                 const HwRange& range = geometry.ranges[group.firstRange + r];
                 if (skinned) {
-                    if (range.weightClass != currentWeights) {
-                        currentWeights = range.weightClass;
-                        stream.setNumBoneWeights(currentWeights);
+                    if (range.weightClass != cursor->weights) {
+                        cursor->weights = range.weightClass;
+                        stream.setNumBoneWeights(cursor->weights);
                     }
                     const BonePalette* palette = range.palette == kNoPalette ? nullptr : &model.palettes[range.palette];
                     const uint32_t wanted = !palette || palette->identity ? kIdentityMap : range.palette;
-                    if (wanted != currentMap) {
-                        currentMap = wanted;
+                    if (wanted != cursor->map) {
+                        cursor->map = wanted;
                         if (wanted == kIdentityMap) stream.setBoneMap(nullptr, 0);
                         else stream.setBoneMap(palette->bones.data(), static_cast<int>(palette->bones.size()));
                     }
@@ -82,6 +93,59 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
             }
         }
     }
+}
+
+// The decals the draw shows, each with the bind prepared for it on the game thread. A decal vertex names palette slots of the draw.
+void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
+    const bool skinned = request.model->numBones > 1;
+    setIdentityMap(stream, cursor);
+    if (skinned && cursor->weights != kDecalBoneWeights) {
+        cursor->weights = kDecalBoneWeights;
+        stream.setNumBoneWeights(kDecalBoneWeights);
+    }
+    for (uint32_t i = request.decalFirst; i < request.decalEnd; ++i) {
+        const BindToken token = request.decalBinds[i - request.decalFirst];
+        if (!token) continue;
+        const AppliedDecal& decal = request.decals->applied(i);
+        if (decal.indices.empty()) continue;
+        stream.bind(token);
+        stream.drawDynamic(decal.vertices.data(), static_cast<uint32_t>(decal.vertices.size()), decal.indices.data(), static_cast<uint32_t>(decal.indices.size()));
+    }
+}
+
+// The model once more for every shadow of the frame, drawn with that shadow's material and projection.
+void recordShadows(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
+    for (int s = 0; s < request.numShadows; ++s) {
+        if (!request.shadowBinds[s]) continue;
+        setIdentityMap(stream, cursor);
+        cursor->weights = -1;
+        stream.setShadow(&request.shadowStates[s]);
+        stream.bind(request.shadowBinds[s]);
+        recordMeshes(request, stream, cursor, true);
+    }
+    if (request.numShadows) stream.setShadow(nullptr);
+}
+
+}   // namespace
+
+void recordDraw(const DrawRequest& request, SubStream& stream) {
+    const HardwareModel& model = *request.model;
+
+    const float modulation[4] = {request.context->color[0], request.context->color[1], request.context->color[2], request.context->alpha};
+    stream.setColorModulation(modulation);
+    stream.setLighting(request.lighting->ambientCube, request.lighting->lightCount, request.lighting->lights);
+    const bool skinned = model.numBones > 1;
+    if (!skinned) {
+        if (request.numBones > 0) stream.setModelMatrix(request.bones[0]);
+        stream.setNumBoneWeights(0);
+    } else {
+        stream.setBonePalette(request.bones, request.numBones);
+    }
+
+    MeshCursor cursor;
+    if (request.passes & kPassModel) recordMeshes(request, stream, &cursor, false);
+    if (request.passes & kPassDecals) recordDecals(request, stream, &cursor);
+    if (request.passes & kPassShadows) recordShadows(request, stream, &cursor);
 }
 
 void RetireList::retire(std::unique_ptr<HardwareModel> model, uint64_t lastUseFrame) {
@@ -110,20 +174,50 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     const ContextBlock* block = context.snapshot(front_);
 
-    // The material of every mesh the body and skin show, in draw order; proxies run here, on the game thread.
+    // The material of every mesh the body and skin show, in draw order; proxies run here, on the game thread. The pass
+    // filters (opaque only, translucent only) skip a mesh by giving it no bind.
     std::vector<BindToken> binds;
     std::vector<uint32_t> meshIds;
-    for (size_t part = 0; part < model->body.bodyParts.size(); ++part) {
-        const ModelSpan* span = model->body.selectModel(part, args.body);
-        if (!span) continue;
-        for (uint32_t mesh = span->firstMesh; mesh < span->firstMesh + span->numMeshes; ++mesh) {
-            if (geometry.meshes[mesh].numGroups == 0) continue;
-            const HwGroup& first = geometry.groups[geometry.meshes[mesh].firstGroup];
-            const int texture = model->body.textureOf(args.skin, first.textureSlot);
-            void* own = static_cast<size_t>(texture) < model->materials.size() ? model->materials[static_cast<size_t>(texture)] : nullptr;
-            void* chosen = block->overrides.pick(texture, own);
-            binds.push_back(chosen ? front_.prepareBind(chosen, args.proxyData) : BindToken{});
-            meshIds.push_back(mesh);
+    if (args.passes & (kPassModel | kPassShadows)) {
+        for (size_t part = 0; part < model->body.bodyParts.size(); ++part) {
+            const ModelSpan* span = model->body.selectModel(part, args.body);
+            if (!span) continue;
+            for (uint32_t mesh = span->firstMesh; mesh < span->firstMesh + span->numMeshes; ++mesh) {
+                if (geometry.meshes[mesh].numGroups == 0) continue;
+                const HwGroup& first = geometry.groups[geometry.meshes[mesh].firstGroup];
+                const int texture = model->body.textureOf(args.skin, first.textureSlot);
+                const bool known = static_cast<size_t>(texture) < model->materials.size();
+                void* own = known ? model->materials[static_cast<size_t>(texture)] : nullptr;
+                void* chosen = block->overrides.pick(texture, own);
+                const bool translucent = known && model->materialTranslucent[static_cast<size_t>(texture)];
+                const bool filtered = ((args.flags & kDrawOpaqueOnly) && translucent) || ((args.flags & kDrawTranslucentOnly) && !translucent);
+                // A shadow pass draws every mesh the model shows, whatever its own material.
+                const bool wanted = (args.passes & kPassShadows) || !filtered;
+                binds.push_back(chosen && wanted ? front_.prepareBind(chosen, args.proxyData) : BindToken{});
+                meshIds.push_back(mesh);
+            }
+        }
+    }
+
+    // Decals: the operations up to the list's length now; each shown one gets its bind here (a decal drawn at a LOD above its limit gets none).
+    DecalList* decalList = (args.passes & kPassDecals) ? args.decals.get() : nullptr;
+    uint32_t decalFirst = 0, decalEnd = 0;
+    std::vector<BindToken> decalBinds;
+    if (decalList) {
+        decalEnd = decalList->ticket();
+        decalFirst = decalList->firstVisible(decalEnd);
+        for (uint32_t i = decalFirst; i < decalEnd; ++i) {
+            const DecalOp& op = decalList->op(i);
+            const bool allowed = op.maxLod == kAddDecalToAllLods || lod <= op.maxLod;
+            decalBinds.push_back(allowed && op.material ? front_.prepareBind(op.material, args.proxyData) : BindToken{});
+        }
+    }
+    std::vector<BindToken> shadowBinds;
+    std::vector<ShadowState> shadowStates;
+    if ((args.passes & kPassShadows) && args.shadows) {
+        for (int s = 0; s < args.numShadows; ++s) {
+            shadowBinds.push_back(args.shadows[s].material ? front_.prepareBind(args.shadows[s].material, args.shadows[s].proxyData) : BindToken{});
+            shadowStates.push_back(args.shadows[s].state);
         }
     }
 
@@ -131,6 +225,8 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->model = model;
     request->context = block;
     request->lod = lod;
+    request->passes = args.passes;
+    request->lighting = args.lighting ? copyToArena(front_, args.lighting, 1) : &block->lighting;
     request->numBones = args.numBones;
     request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));
     request->numFlexWeights = args.flexWeights ? args.numFlexWeights : 0;
@@ -139,11 +235,18 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->numBinds = static_cast<int>(binds.size());
     request->binds = copyToArena(front_, binds.data(), binds.size());
     request->meshIds = copyToArena(front_, meshIds.data(), meshIds.size());
+    request->decals = decalList;
+    request->decalFirst = decalFirst;
+    request->decalEnd = decalEnd;
+    request->decalBinds = copyToArena(front_, decalBinds.data(), decalBinds.size());
+    request->numShadows = static_cast<int>(shadowBinds.size());
+    request->shadowBinds = copyToArena(front_, shadowBinds.data(), shadowBinds.size());
+    request->shadowStates = copyToArena(front_, shadowStates.data(), shadowStates.size());
     request->slot = front_.reserveOrdered();
 
     ++model->framePins;
     model->lastUseFrame = front_.recordingFrame();
-    pins_.push_back({model, front_.recordingFrame()});
+    pins_.push_back({model, front_.recordingFrame(), decalList ? args.decals : nullptr});
     ++draws_;
 
     if (mode_ == Mode::Inline) {

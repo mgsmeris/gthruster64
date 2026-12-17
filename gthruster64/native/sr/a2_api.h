@@ -23,10 +23,41 @@ struct BindToken {
 
 using OrderedSlot = uint64_t;
 
+// A vertex of a mesh a job builds (decals, eyes). Positions and normals are in model space; the bones are slots of the draw's
+// palette and the vertex is skinned on the GPU like the model's own (stock draws decals and eyes through the same bone matrices).
+struct DynamicVertex {
+    float position[3];
+    float normal[3];
+    float texCoord[2];
+    uint8_t bone[3];
+    uint8_t numBones;
+    float weight[3];
+};
+static_assert(sizeof(DynamicVertex) == 48, "the vertex stream A2 uploads for dynamic meshes");
+
+// The values stock writes into the eye material's variables before each eye (`$eyeorigin`, `$irisu`, `$irisv`); they reach
+// the shader as constants of the draw, so no material variable is touched off the game thread.
+struct EyeShaderParams {
+    float origin[3];
+    float irisU[4];
+    float irisV[4];
+};
+
+// The projected-texture state of one shadow or flashlight pass (stock AddShadow's arguments).
+struct ShadowState {
+    void* flashlightState = nullptr;
+    void* depthTexture = nullptr;
+    float worldToTexture[16] = {};
+};
+
 // Commands of one draw. A sub-stream runs inside a state scope: whatever it changes is restored when it ends.
 class SubStream {
 public:
     virtual ~SubStream() = default;
+    virtual void setLighting(const Vec4* ambientCube, int lightCount, const LightDesc* lights) = 0;   // six cube colours, then the local lights
+    virtual void setEyeParams(const EyeShaderParams& params) = 0;
+    virtual void setShadow(const ShadowState* shadow) = 0;                      // null ends the pass
+    virtual void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) = 0;
     virtual void bind(BindToken token) = 0;
     virtual void setColorModulation(const float rgba[4]) = 0;
     virtual void setModelMatrix(const BoneMatrix& matrix) = 0;                 // a model with one bone

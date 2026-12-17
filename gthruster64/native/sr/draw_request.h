@@ -6,6 +6,7 @@
 // its sub-stream with recordDraw(), which reads only the request: no argument of the caller, no front object.
 #pragma once
 #include "context_block.h"
+#include "decals.h"
 #include "flex.h"
 #include "lod.h"
 #include "model_build.h"
@@ -15,6 +16,16 @@
 #include <vector>
 
 namespace sr {
+
+// The parts of a draw: the model, the decals of its list, and the projected-texture (shadow) passes.
+enum DrawPass : uint32_t { kPassModel = 1, kPassDecals = 2, kPassShadows = 4, kPassAll = 7 };
+
+// One AddShadow of the frame: the material that draws the projection and the state it needs.
+struct ShadowCaster {
+    void* material = nullptr;
+    void* proxyData = nullptr;
+    ShadowState state;
+};
 
 // What the caller passes (the parts of DrawModelInfo_t and the DrawModel arguments a draw uses).
 struct DrawArgs {
@@ -28,6 +39,12 @@ struct DrawArgs {
     const float* flexDelayedWeights = nullptr;
     int numFlexWeights = 0;
     void* proxyData = nullptr;        // the client entity; only the game thread uses it
+    int flags = 0;                    // DrawFlag bits: the opaque-only and translucent-only filters
+    uint32_t passes = kPassModel;
+    const LightingState* lighting = nullptr;           // DrawModelInfo's own cube and lights (static props); null uses the context's
+    std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
+    const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
+    int numShadows = 0;
 };
 
 struct DrawResults {
@@ -46,6 +63,14 @@ struct DrawRequest {
     const float* flexDelayedWeights = nullptr;
     const BindToken* binds = nullptr;           // one per mesh with groups, in draw order
     const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
+    uint32_t passes = kPassModel;
+    const LightingState* lighting = nullptr;
+    DecalList* decals = nullptr;                // pinned by the drawer until the frame has been executed
+    uint32_t decalFirst = 0, decalEnd = 0;      // the operations this draw shows: [decalFirst, decalEnd)
+    const BindToken* decalBinds = nullptr;      // one per shown operation
+    const ShadowState* shadowStates = nullptr;  // copies in the frame arena
+    const BindToken* shadowBinds = nullptr;
+    int numShadows = 0;
 };
 
 // Records one draw. Reads only `request`; safe on any thread.
@@ -96,6 +121,7 @@ private:
     struct Pinned {
         HardwareModel* model;
         uint64_t frame;
+        std::shared_ptr<DecalList> decals;      // keeps a destroyed list alive until the frame is done
     };
     std::vector<Pinned> pins_;                  // game thread only
     size_t draws_ = 0;

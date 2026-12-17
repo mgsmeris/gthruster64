@@ -1,0 +1,479 @@
+#include "studio_front.h"
+
+#include "lighting.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <intrin.h>
+#include <thread>
+
+namespace sr {
+
+namespace {
+
+static_assert(sizeof(BoneMatrix) == sizeof(Matrix3x4), "bone matrices are passed as matrix3x4_t arrays");
+
+constexpr char kInterfaceVersion[] = "VStudioRender025";
+constexpr int kInitOk = 1;                                  // InitReturnVal_t::INIT_OK
+constexpr int kDrawEntitiesBones = 2;
+constexpr int kDrawEntitiesHitboxes = 3;
+constexpr int kDrawNoDecals = 0x800;
+constexpr int kDrawShadowPassMask = kDrawShadowDepthTexture | kDrawSsaoDepthTexture;   // stock skips decals and shadows in these passes
+constexpr std::chrono::hours kLegacyLoadTimeout{1};          // LoadModel is synchronous in stock; the wait ends when the build does
+
+// Stock's SetAmbientLightColors(Vector*) stores w = 1.
+constexpr float kAmbientAlpha = 1.0f;
+
+// The six cube directions GetAmbientLightDirections returns (stock's table at 0x1800A83C0).
+const Vec3 kAmbientDirections[kAmbientCubeSides] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+
+const BoneMatrix* asBones(const Matrix3x4* matrices) { return reinterpret_cast<const BoneMatrix*>(matrices); }
+
+bool openHeader(const void* studioHdr, MdlView* view) {
+    const size_t length = static_cast<size_t>(static_cast<const MdlHeader*>(studioHdr)->length);
+    std::string error;
+    return view->open(studioHdr, length, &error);
+}
+
+// The light flags SetLocalLights stores: one bit per non-zero attenuation term (stock 0x180028450).
+uint32_t attenuationFlags(const LightDesc& light) {
+    return (light.attenuation0 != 0.0f ? 1u : 0u) | (light.attenuation1 != 0.0f ? 2u : 0u) | (light.attenuation2 != 0.0f ? 4u : 0u);
+}
+
+LightingState lightingOf(const DrawModelInfo& info) {
+    LightingState state;
+    for (int i = 0; i < kAmbientCubeSides; ++i) state.ambientCube[i] = {info.ambientCube[i].x, info.ambientCube[i].y, info.ambientCube[i].z, kAmbientAlpha};
+    state.lightCount = std::clamp(info.localLightCount, 0, kMaxLocalLights);
+    std::copy_n(info.localLights, state.lightCount, state.lights);
+    return state;
+}
+
+}   // namespace
+
+void StudioRenderFront::attach(const FrontServices& services) {
+    services_ = services;
+    build_.emplace(*services.jobs, *services.materials, *services.geometry);
+    drawer_.emplace(*services.front, *services.jobs, services.mode);
+}
+
+void StudioRenderFront::report(const std::string& message) const {
+    if (services_ && services_->log) services_->log(message);
+}
+
+bool StudioRenderFront::Connect(CreateInterfaceFn factory) {
+    FrontServices services;
+    if (!provider_ || !provider_->connect(factory, &services)) return false;
+    attach(services);
+    return true;
+}
+
+void StudioRenderFront::Disconnect() {
+    drawer_.reset();
+    build_.reset();
+    services_.reset();
+    if (provider_) provider_->disconnect();
+}
+
+void* StudioRenderFront::QueryInterface(const char* interfaceName) {
+    return interfaceName && std::strcmp(interfaceName, kInterfaceVersion) == 0 ? this : nullptr;
+}
+
+int StudioRenderFront::Init() { return kInitOk; }
+void StudioRenderFront::Shutdown() {}
+
+void StudioRenderFront::BeginFrame() {
+    if (drawer_) drawer_->releaseFinishedFrames(&retired_);
+}
+
+void StudioRenderFront::EndFrame() {
+    if (drawer_) drawer_->flush();
+}
+
+void StudioRenderFront::MatStub(MaterialSystem*) {}
+
+void StudioRenderFront::UpdateConfig(const StudioRenderConfig& config) { context_.editConfig() = config; }
+void StudioRenderFront::GetCurrentConfig(StudioRenderConfig& config) { config = context_.current().config; }
+
+bool StudioRenderFront::LoadModel(void* studioHdr, void* vtxData, StudioHardwareData* hardwareData) {
+    if (!attached()) return false;
+    PrepareInputs inputs;
+    if (!services_->files->inputs(studioHdr, vtxData, &inputs)) {
+        report("LoadModel: the model's files are not available");
+        return false;
+    }
+    inputs.options.hardwareBones = services_->hardwareBones;
+    const std::shared_ptr<ModelBuild> build = build_->prepare(inputs);
+
+    // Stock loads synchronously (T3): the build's workers run the heavy part and this call waits for the result.
+    FinishResult finished;
+    std::string error;
+    const auto deadline = std::chrono::steady_clock::now() + kLegacyLoadTimeout;
+    BuildStatus status;
+    do {
+        status = build_->finish(*build, hardwareData, kLegacyLoadTimeout, &finished, &error);
+        if (status == BuildStatus::Pending) std::this_thread::yield();
+    } while (status == BuildStatus::Pending && std::chrono::steady_clock::now() < deadline);
+    if (status != BuildStatus::Ready) {
+        if (status == BuildStatus::Pending) build_->cancel(*build);
+        report("LoadModel failed: " + (error.empty() ? std::string("timed out") : error));
+        return false;
+    }
+    static_cast<MdlHeader*>(studioHdr)->flags |= static_cast<int32_t>(finished.headerFlagsToSet);
+    return true;
+}
+
+void StudioRenderFront::UnloadModel(StudioHardwareData* hardwareData) {
+    if (attached()) drawer_->unload(hardwareData, &retired_);
+}
+
+void StudioRenderFront::RefreshStudioHdr(void*, StudioHardwareData*) {}
+
+void StudioRenderFront::SetEyeViewTarget(const void*, int, const Vec3& worldPosition) { context_.editView().eyeTarget = worldPosition; }
+
+int StudioRenderFront::GetNumAmbientLightSamples() { return kAmbientCubeSides; }
+const Vec3* StudioRenderFront::GetAmbientLightDirections() { return kAmbientDirections; }
+
+void StudioRenderFront::SetAmbientLightColorsVec3(const Vec3* colors) {
+    LightingState& lighting = context_.editLighting();
+    for (int i = 0; i < kAmbientCubeSides; ++i) lighting.ambientCube[i] = {colors[i].x, colors[i].y, colors[i].z, kAmbientAlpha};
+}
+
+void StudioRenderFront::SetAmbientLightColorsVec4(const Vec4* colors) {
+    std::copy_n(colors, kAmbientCubeSides, context_.editLighting().ambientCube);
+}
+
+void StudioRenderFront::SetLocalLights(int numLights, const LightDesc* lights) {
+    LightingState& lighting = context_.editLighting();
+    lighting.lightCount = std::clamp(numLights, 0, kMaxLocalLights);
+    for (int i = 0; i < lighting.lightCount; ++i) {
+        lighting.lights[i] = lights[i];
+        lighting.lights[i].flags = attenuationFlags(lights[i]);
+    }
+}
+
+void StudioRenderFront::SetViewState(const Vec3& origin, const Vec3& right, const Vec3& up, const Vec3& planeNormal) {
+    ViewState& view = context_.editView();
+    view.origin = origin;
+    view.right = right;
+    view.up = up;
+    view.planeNormal = planeNormal;
+}
+
+void StudioRenderFront::LockFlexWeights(int weightCount, float** flexWeights, float** flexDelayedWeights) {
+    const size_t bytes = sizeof(float) * static_cast<size_t>(std::max(weightCount, 0));
+    for (float** target : {flexWeights, flexDelayedWeights}) {
+        *target = static_cast<float*>(services_->front->allocFrameData(bytes ? bytes : sizeof(float), 16));
+        std::memset(*target, 0, bytes ? bytes : sizeof(float));
+    }
+}
+
+void StudioRenderFront::UnlockFlexWeights() {}
+
+Matrix3x4* StudioRenderFront::LockBoneMatrices(int boneCount) {
+    const size_t bytes = sizeof(BoneMatrix) * static_cast<size_t>(std::max(boneCount, 1));
+    return static_cast<Matrix3x4*>(services_->front->allocFrameData(bytes, 16));
+}
+
+void StudioRenderFront::UnlockBoneMatrices() {}
+
+int StudioRenderFront::GetNumLods(const StudioHardwareData& hardwareData) const { return hardwareData.numLods; }
+
+float StudioRenderFront::GetLodSwitchValue(const StudioHardwareData& hardwareData, int lod) const { return hardwareData.lods[lod].switchPoint; }
+
+void StudioRenderFront::SetLodSwitchValue(StudioHardwareData& hardwareData, int lod, float switchValue) { hardwareData.lods[lod].switchPoint = switchValue; }
+
+void StudioRenderFront::SetColorModulation(const float* color) { context_.setColorModulation(color); }
+void StudioRenderFront::SetAlphaModulation(float alpha) { context_.setAlphaModulation(alpha); }
+
+uint32_t StudioRenderFront::passesFor(const DrawModelInfo& info, int flags) const {
+    uint32_t passes = kPassModel;
+    const bool shadowPass = (flags & kDrawShadowPassMask) != 0;
+    if (info.decals && renderMeshCount_ == 0 && !shadowPass && !(flags & (kDrawNoDecals | kDrawTranslucentOnly))) passes |= kPassDecals;
+    if (!shadows_.empty() && !shadowPass && !(flags & kDrawNoShadows)) passes |= kPassShadows;
+    return passes;
+}
+
+DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareData* hardware, const BoneMatrix* bones, int numBones, int flags, uint32_t passes) const {
+    DrawArgs args;
+    args.hardware = hardware;
+    args.lod = info.lod;
+    args.body = info.body;
+    args.skin = info.skin;
+    args.bones = bones;
+    args.numBones = numBones;
+    args.proxyData = info.clientEntity;
+    args.flags = flags;
+    args.passes = passes;
+    if (passes & kPassDecals) args.decals = decalListOf(info.decals);
+    if (passes & kPassShadows) {
+        args.shadows = shadows_.data();
+        args.numShadows = static_cast<int>(shadows_.size());
+    }
+    return args;
+}
+
+std::shared_ptr<DecalList> StudioRenderFront::decalListOf(void* handle) const {
+    const auto found = decalLists_.find(handle);
+    return found == decalLists_.end() ? nullptr : found->second;
+}
+
+bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags) {
+    const StudioRenderConfig& config = context_.current().config;
+    if (renderMeshCount_ > 0) {
+        // Slot 50 and 51: the client's meshes replace the model's own (stock 13FD0); an IMesh is a front object.
+        for (int i = 0; i < renderMeshCount_; ++i) {
+            const RenderMesh& mesh = renderMeshes_[i];
+            services_->direct->drawRenderMesh(mesh.mesh, mesh.material, &mesh.matrix.m[0][0]);
+        }
+        return true;
+    }
+    if (config.drawEntities == kDrawEntitiesBones || config.drawEntities == kDrawEntitiesHitboxes || (flags & kDrawWireframe)) {
+        drawDebugLines(info, bones, flags);
+        return true;
+    }
+    return false;
+}
+
+void StudioRenderFront::drawDebugLines(const DrawModelInfo& info, const BoneMatrix* bones, int flags) {
+    MdlView mdl;
+    if (!openHeader(info.studioHdr, &mdl)) return;
+    const int numBones = mdl.header().numBones;
+    std::vector<DebugLine> lines;
+    const int mode = context_.current().config.drawEntities;
+    if (mode == kDrawEntitiesBones) {
+        buildBoneLines(mdl, bones, numBones, &lines);
+    } else if (mode == kDrawEntitiesHitboxes) {
+        buildHitboxLines(mdl, info.hitboxSet, bones, numBones, &lines);
+    } else if (flags & kDrawWireframe) {
+        HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
+        if (model && ensureDecalGeometry(*model, info.studioHdr)) buildWireframeLines(*model->decals, model->body, info.body, bones, numBones, &lines);
+    }
+    if (!lines.empty()) services_->direct->drawLines(lines.data(), lines.size());
+}
+
+void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo& info, Matrix3x4* boneToWorld, float* flexWeights,
+                                  float* flexDelayedWeights, const Vec3&, int flags) {
+    if (results) *results = DrawModelResults{};
+    StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
+    if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods || !boneToWorld) return;
+    const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
+    const BoneMatrix* bones = asBones(boneToWorld);
+
+    if (drawDirect(info, bones, flags)) return;
+
+    // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own.
+    OverrideState savedOverrides;
+    const bool stats = (flags & kDrawGenerateStats) != 0;
+    if (stats) {
+        savedOverrides = context_.current().overrides;
+        if (void* material = services_->direct->modelStatsMaterial()) {
+            OverrideState& overrides = context_.editOverrides();
+            overrides.forced = material;
+            overrides.forcedType = OverrideType::Normal;
+            overrides.resetByIndex();
+        }
+    }
+    const bool accurateTime = (flags & kDrawAccurateTime) != 0;
+    if (accurateTime) services_->direct->flush();
+    const uint64_t startTicks = accurateTime ? __rdtsc() : 0;
+
+    DrawArgs args = argsFor(info, hardware, bones, header.numBones, flags, passesFor(info, flags));
+    if (flexWeights && !(flags & kDrawNoFlexes)) {
+        args.flexWeights = flexWeights;
+        args.flexDelayedWeights = flexDelayedWeights;
+        args.numFlexWeights = header.numFlexDesc;
+    }
+    DrawResults drawn;
+    drawer_->drawModel(context_, args, &drawn);
+
+    if (accurateTime) {
+        services_->direct->flush();
+        if (results) results->renderTime = __rdtsc() - startTicks;
+    }
+    if (stats) context_.editOverrides() = savedOverrides;
+
+    // Stock writes the LOD it used back into the caller's info and its results.
+    const_cast<DrawModelInfo&>(info).lod = drawn.lodUsed;
+    if (results) {
+        results->lodUsed = drawn.lodUsed;
+        std::memcpy(&results->lodMetricBits, &drawn.lodMetric, sizeof(float));
+    }
+}
+
+void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes) {
+    StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
+    if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods) return;
+    DrawModelInfo& mutableInfo = const_cast<DrawModelInfo&>(info);
+    if (mutableInfo.lod < hardware->rootLod) mutableInfo.lod = hardware->rootLod;
+
+    DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
+    const LightingState lighting = lightingOf(info);
+    args.lighting = &lighting;
+    drawer_->drawModel(context_, args, nullptr);
+}
+
+void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
+    drawStaticProp(info, modelToWorld, flags, passesFor(info, flags));
+}
+
+void StudioRenderFront::DrawStaticPropDecals(const DrawModelInfo& info, const Matrix3x4& modelToWorld) {
+    if (info.decals) drawStaticProp(info, modelToWorld, 0, kPassDecals);
+}
+
+void StudioRenderFront::DrawStaticPropShadows(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
+    if (!shadows_.empty() && !(flags & kDrawNoShadows)) drawStaticProp(info, modelToWorld, flags, kPassShadows);
+}
+
+void StudioRenderFront::DrawModelArray(const DrawModelInfo& info, int arrayCount, ModelArrayInstance* instances, int instanceStride, int flags) {
+    const char* instance = reinterpret_cast<const char*>(instances);
+    for (int i = 0; i < arrayCount; ++i, instance += instanceStride)
+        drawStaticProp(info, reinterpret_cast<const ModelArrayInstance*>(instance)->modelToWorld, flags, kPassModel);
+}
+
+void StudioRenderFront::ForcedMaterialOverride(Material* material, OverrideType type) { context_.editOverrides().forceOverride(material, type); }
+void StudioRenderFront::SetModelMaterialOverride(Material* material) { context_.editOverrides().setGlobal(material); }
+void StudioRenderFront::ForcedMaterialOverrideByIndex(int index, Material* material, bool flag) {
+    context_.editOverrides().setByIndex(index, material, flag ? OverrideType::BuildShadows : OverrideType::Normal);
+}
+void StudioRenderFront::ResetMaterialOverridesByIndex() { context_.editOverrides().resetByIndex(); }
+
+void StudioRenderFront::SetRenderMeshCount(int count) { renderMeshCount_ = std::clamp(count, 0, kMaxRenderMeshes); }
+
+void StudioRenderFront::SetRenderMesh(int index, Mesh* mesh, Material* material, const Matrix4x4& matrix) {
+    RenderMesh& slot = renderMeshes_[std::clamp(index, 0, kMaxRenderMeshes - 1)];
+    slot.mesh = mesh;
+    slot.material = material;
+    slot.matrix = matrix;
+}
+
+DecalHandle StudioRenderFront::CreateDecalList(StudioHardwareData* hardwareData) {
+    HardwareModel* model = hardwareData ? hardwareModelOf(hardwareData) : nullptr;
+    if (!model) return nullptr;
+    auto list = std::make_shared<DecalList>(model, std::max(context_.current().config.maxDecalsPerModel, 0));
+    void* handle = list.get();
+    decalLists_.emplace(handle, std::move(list));
+    return handle;
+}
+
+void StudioRenderFront::DestroyDecalList(DecalHandle handle) { decalLists_.erase(handle); }
+
+bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* studioHdr) {
+    if (model.decals) return true;
+    PrepareInputs inputs;
+    if (!attached() || !services_->files->inputs(studioHdr, nullptr, &inputs)) return false;
+    inputs.options.keepDecalGeometry = true;
+    inputs.options.hardwareBones = services_->hardwareBones;
+    MdlView mdl;
+    VvdView vvd;
+    VtxView vtx;
+    std::string error;
+    ModelData data;
+    if (!mdl.open(inputs.mdl.get(), inputs.mdlSize, &error) || !vvd.open(inputs.vvd.get(), inputs.vvdSize, &error) ||
+        !vtx.open(inputs.vtx.get(), inputs.vtxSize, &error) || !prepareModel(mdl, vvd, vtx, inputs.options, &data, &error)) {
+        report("decals: the model could not be read again: " + error);
+        return false;
+    }
+    model.decals = buildDecalGeometry(data);
+    return true;
+}
+
+void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4* boneToWorld, const void* ray, const Vec3& decalUp,
+                                 Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal) {
+    const std::shared_ptr<DecalList> list = decalListOf(handle);
+    if (!list || !boneToWorld || !ray || !ensureDecalGeometry(*list->model(), studioHdr)) return;
+    // Ray_t keeps its start and delta as two 16-byte aligned vectors at its beginning (the SDK x64 layout).
+    const float* rayVectors = static_cast<const float*>(ray);
+    DecalOp op;
+    op.rayStart = {rayVectors[0], rayVectors[1], rayVectors[2]};
+    op.rayDelta = {rayVectors[4], rayVectors[5], rayVectors[6]};
+    op.up = decalUp;
+    op.material = decalMaterial;
+    op.radius = radius;
+    op.body = body;
+    op.noPokethru = noPokethru;
+    op.maxLod = maxLodToDecal;
+    const BoneMatrix* bones = asBones(boneToWorld);
+    op.bones.assign(bones, bones + list->model()->numBones);
+    list->add(std::move(op));
+}
+
+void StudioRenderFront::ComputeLighting(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point, const Vec3& normal, Vec3& lighting) {
+    lighting = context_.current().config.fullbright ? Vec3{1, 1, 1} : computeLighting(ambient, lightCount, lights, point, normal);
+}
+
+void StudioRenderFront::ComputeLightingConstDirectional(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point, const Vec3& normal,
+                                                        Vec3& lighting, float directionalAmount) {
+    lighting = context_.current().config.fullbright ? Vec3{1, 1, 1} : computeLightingConstDirectional(ambient, lightCount, lights, point, normal, directionalAmount);
+}
+
+void StudioRenderFront::AddShadow(Material* material, ProxyData proxyData, FlashlightState* flashlightState, Matrix4x4* worldToTexture, Texture* flashlightDepthTexture) {
+    ShadowCaster caster;
+    caster.material = material;
+    caster.proxyData = proxyData;
+    caster.state.flashlightState = flashlightState;
+    caster.state.depthTexture = flashlightDepthTexture;
+    if (worldToTexture) std::memcpy(caster.state.worldToTexture, worldToTexture, sizeof caster.state.worldToTexture);
+    shadows_.push_back(caster);
+}
+
+void StudioRenderFront::ClearAllShadows() { shadows_.clear(); }
+
+int StudioRenderFront::ComputeModelLod(StudioHardwareData* hardwareData, float unitSphereSize, float* metric) {
+    return computeModelLod(*hardwareData, unitSphereSize, metric);
+}
+
+void StudioRenderFront::GetPerfStats(DrawModelResults* results, const DrawModelInfo& info, UtlBuffer*) const {
+    *results = DrawModelResults{};
+    StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
+    HardwareModel* model = hardware ? hardwareModelOf(hardware) : nullptr;
+    if (!model || hardware->numLods == 0) return;
+    const int lod = std::clamp(info.lod, hardware->rootLod, hardware->numLods - 1);
+    const LodGeometry& geometry = model->lodGeometry[static_cast<size_t>(lod)];
+    for (const HwGroup& group : geometry.groups) {
+        results->actualTriCount += static_cast<int32_t>(group.triangleCount);
+        results->numBatches += static_cast<int32_t>(group.numRanges);
+    }
+    results->numHardwareBones = model->numBones;
+    results->lodUsed = lod;
+    results->numMaterials = static_cast<int32_t>(model->materials.size());
+}
+
+void StudioRenderFront::GetTriangles(const DrawModelInfo&, Matrix3x4*, GetTrianglesOutput&) {}
+
+int StudioRenderFront::GetMaterialList(void* studioHdr, int count, Material** materials) {
+    MdlView mdl;
+    if (!attached() || !studioHdr || !openHeader(studioHdr, &mdl)) return 0;
+    const int available = std::min(count, mdl.header().numTextures);
+    uint32_t headerFlags = 0;
+    for (int i = 0; i < available; ++i) materials[i] = static_cast<Material*>(resolveMaterial(mdl, *services_->materials, i, &headerFlags).material);
+    return available;
+}
+
+int StudioRenderFront::GetMaterialListFromBodyAndSkin(MdlHandle studio, int skin, int body, int count, Material** materials) {
+    MdlView mdl;
+    if (!attached()) return 0;
+    const void* header = services_->files->studioHeader(studio);
+    if (!header || !openHeader(header, &mdl)) return 0;
+    const int family = skin >= 0 && skin < mdl.header().numSkinFamilies ? skin : 0;
+    const int16_t* row = mdl.skinFamily(family);
+    std::vector<int> textures;
+    for (int part = 0; row && part < mdl.header().numBodyParts; ++part) {
+        const MdlBodyPart* bodyPart = mdl.bodyPart(part);
+        if (!bodyPart || bodyPart->numModels <= 0) continue;
+        const int chosen = (body / (bodyPart->base > 0 ? bodyPart->base : 1)) % bodyPart->numModels;
+        const MdlModel* model = mdl.model(*bodyPart, chosen < 0 ? 0 : chosen);
+        for (int m = 0; model && m < model->numMeshes; ++m) {
+            const MdlMesh* mesh = mdl.mesh(*model, m);
+            if (!mesh || mesh->material < 0 || mesh->material >= mdl.header().numSkinRef) continue;
+            const int texture = row[mesh->material];
+            if (std::find(textures.begin(), textures.end(), texture) == textures.end()) textures.push_back(texture);
+        }
+    }
+    const int available = std::min(count, static_cast<int>(textures.size()));
+    uint32_t headerFlags = 0;
+    for (int i = 0; i < available; ++i) materials[i] = static_cast<Material*>(resolveMaterial(mdl, *services_->materials, textures[static_cast<size_t>(i)], &headerFlags).material);
+    return available;
+}
+
+}   // namespace sr
