@@ -46,8 +46,9 @@ struct FrameConstants
     float4 lightScale;           // x linear, y lightmap, z environment map, w gamma light scale
     float4 viewAxes[3];          // xyz: the world-space direction of the view's x (right), y (up) and z axes; screen-aligned particles expand along them
     float4 viewport;             // xy: viewport size / back buffer size, zw: viewport origin / back buffer size (the stock ViewportTransformScaled)
+    float4 time;                 // x the current time in seconds (the stock CurrentTime): the water scrolls its normal maps with it
 };
-G64_STATIC_ASSERT_SIZE(FrameConstants, 128 + 64);
+G64_STATIC_ASSERT_SIZE(FrameConstants, 128 + 64 + 16);
 
 struct ObjectConstants
 {
@@ -161,6 +162,38 @@ struct SkyMaterial
     float4 baseTransform[2];
 };
 G64_STATIC_ASSERT_SIZE(SkyMaterial, 48);
+
+// ---- Water: the pass with reflection and refraction (water_ps2x.fxc) ----
+#define G64_WATER_TEXTURE_REFRACT 0     // the refraction render target; its alpha is the scene depth
+#define G64_WATER_TEXTURE_BASE 1
+#define G64_WATER_TEXTURE_REFLECT 2
+#define G64_WATER_TEXTURE_LIGHTMAP 3
+#define G64_WATER_TEXTURE_NORMALMAP 4
+
+struct WaterMaterial
+{
+    float4 refractTint;       // rgb linear
+    float4 reflectTint;       // rgb linear
+    float4 fogColor;          // rgb linear
+    float4 scales;            // x $reflectamount, y $refractamount, z $fogstart, w $fogend - $fogstart
+    float4 bumpTransform[2];
+    float4 scroll;            // xy $scroll1, zw $scroll2 (units per second)
+};
+G64_STATIC_ASSERT_SIZE(WaterMaterial, 16 * 7);
+
+// ---- Water: the cheap pass, an environment map blended over the surface (watercheap_ps2x.fxc) ----
+#define G64_WATERCHEAP_TEXTURE_ENVMAP 0   // cube
+#define G64_WATERCHEAP_TEXTURE_NORMALMAP 1
+#define G64_WATERCHEAP_TEXTURE_REFRACT 2
+
+struct WaterCheapMaterial
+{
+    float4 fogColor;          // rgb as the material gives it (gamma); the shader converts it when it works in HDR
+    float4 distanceFade;      // x $cheapwaterstartdistance, y 1 / (end - start), z start / (end - start)
+    float4 reflectTint;       // rgb $reflecttint as given, w $reflectblendfactor
+    float4 scroll;            // xy $scroll1, zw $scroll2
+};
+G64_STATIC_ASSERT_SIZE(WaterCheapMaterial, 16 * 4);
 
 // ---- LightmappedGeneric and WorldVertexTransition ----
 #define G64_LMG_TEXTURE_BASE 0

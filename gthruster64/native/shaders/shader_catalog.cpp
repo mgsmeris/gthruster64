@@ -5,7 +5,7 @@ namespace g64
 {
 std::span<const ProgramInfo> Programs()
 {
-    static const ProgramInfo programs[] = { SpriteProgram, LightmappedProgram, GenericProgram, GenericBumpProgram, GenericSkinProgram, WorldFlashlightProgram, SkyProgram, SpriteCardProgram, WorldTwoTextureProgram };
+    static const ProgramInfo programs[] = { SpriteProgram, LightmappedProgram, GenericProgram, GenericBumpProgram, GenericSkinProgram, WorldFlashlightProgram, SkyProgram, SpriteCardProgram, WorldTwoTextureProgram, WaterProgram, WaterCheapProgram };
     return programs;
 }
 
@@ -44,7 +44,7 @@ const IShader* const* ShaderClasses(size_t& count)
 {
     static const IShader* const shaders[] = {
         &SpriteShaderInstance(), &LightmappedGenericInstance(), &WorldVertexTransitionInstance(),
-        &UnlitGenericInstance(), &VertexLitGenericInstance(), &SkyShaderInstance(), &SpriteCardShaderInstance(), &WorldTwoTextureShaderInstance(),
+        &UnlitGenericInstance(), &VertexLitGenericInstance(), &SkyShaderInstance(), &SpriteCardShaderInstance(), &WorldTwoTextureShaderInstance(), &WaterShaderInstance(),
     };
     count = std::size(shaders);
     return shaders;

@@ -146,7 +146,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant

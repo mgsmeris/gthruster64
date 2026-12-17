@@ -43,6 +43,7 @@ constexpr UINT TargetSize = 64;
 constexpr size_t MaxDraws = 16;
 constexpr float EyePos[3] = { 0.2f, -0.3f, -2.0f };
 constexpr float LightmapScale = 1.5f;
+constexpr float WaterTime = 3.7f;   // the frame's current time, which scrolls the water
 
 void Check(HRESULT hr, const char* what)
 {
@@ -72,6 +73,7 @@ struct Environment
     bool flashlight = false;       // the draw is the flashlight pass of the material
     bool flashlightShadows = false;
     bool flashlightNoLambert = false;
+    bool noSpecular = false;       // mat_specular 0: no environment maps
 };
 
 // The test flashlight, as the stock registers hold it. The matrix registers c24 to c27 each hold the
@@ -245,6 +247,7 @@ enum Pool : uint64_t
     PoolCookie,        // the flashlight's spotlight texture
     PoolShadowDepth,   // r is the depth the flashlight's depth pass stored
     PoolNoise,         // the shadow filter's rotation: r and g are the cosine and sine of an angle
+    PoolNormalizeCube, // the stock signed normalisation cube map (TEXTURE_NORMALIZATION_CUBEMAP_SIGNED), read as SNORM
     PoolCount,
 };
 
@@ -272,6 +275,40 @@ Image MakeRotationNoiseImage(UINT size)
     return image;
 }
 
+// The direction of texel (x, y) of a cube map face, with the face order and orientation of Direct3D.
+void CubeDirection(UINT face, float s, float t, float (&out)[3])
+{
+    switch (face)
+    {
+    case 0: out[0] = 1;  out[1] = -t; out[2] = -s; break;
+    case 1: out[0] = -1; out[1] = -t; out[2] = s;  break;
+    case 2: out[0] = s;  out[1] = 1;  out[2] = t;  break;
+    case 3: out[0] = s;  out[1] = -1; out[2] = -t; break;
+    case 4: out[0] = s;  out[1] = -t; out[2] = 1;  break;
+    default: out[0] = -s; out[1] = -t; out[2] = -1; break;
+    }
+}
+
+// What the stock engine generates for its normalisation cube map: every texel holds its own direction as a unit vector,
+// stored as signed bytes.
+Image MakeNormalizationCube(UINT size)
+{
+    Image image{ size, size, 6, {}, false };
+    for (UINT face = 0; face < 6; face++)
+        for (UINT y = 0; y < size; y++)
+            for (UINT x = 0; x < size; x++)
+            {
+                float d[3];
+                CubeDirection(face, 2.0f * (x + 0.5f) / size - 1.0f, 2.0f * (y + 0.5f) / size - 1.0f, d);
+                const float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                uint32_t texel = 0;
+                for (int c = 0; c < 3; c++)
+                    texel |= uint32_t(uint8_t(int8_t(std::lround(d[c] / length * 127.0f)))) << (8 * c);
+                image.pixels.push_back(texel);
+            }
+    return image;
+}
+
 std::vector<Image> MakePool()
 {
     std::vector<Image> pool(PoolCount);
@@ -293,6 +330,7 @@ std::vector<Image> MakePool()
     pool[PoolCookie] = MakeImage(16, 1, 11, false);
     pool[PoolShadowDepth] = MakeShadowDepthImage(32);
     pool[PoolNoise] = MakeRotationNoiseImage(8);
+    pool[PoolNormalizeCube] = MakeNormalizationCube(32);
     pool[PoolNone] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolWhite] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolBlack] = { 1, 1, 1, { 0xFF000000u }, false };
@@ -455,10 +493,10 @@ public:
     ID3D12DescriptorHeap* RtvHeap() const { return m_rtvHeap.Get(); }
 
     // Writes the SRV of a pool texture (sRGB or linear view; cube or 2D) and the matching sampler.
-    void BindTexture(size_t draw, UINT slot, const GpuTexture& texture, bool srgb, bool cube)
+    void BindTexture(size_t draw, UINT slot, const GpuTexture& texture, bool srgb, bool cube, bool snorm = false)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.Format = snorm ? DXGI_FORMAT_R8G8B8A8_SNORM : srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         if (cube && texture.cube)
         {
@@ -502,6 +540,7 @@ struct TextureUse
     uint64_t pool;
     bool srgb;
     bool cube;
+    bool snorm = false;   // read the bytes as signed (the stock signed normalisation cube map)
 };
 
 D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
@@ -807,7 +846,7 @@ void FillDescriptors(Scene& scene, size_t draw, const std::vector<TextureUse>& u
     for (UINT slot = 0; slot < 16; slot++)
         scene.gpu.BindTexture(draw, slot, scene.textures[PoolWhite], false, false);
     for (const TextureUse& use : uses)
-        scene.gpu.BindTexture(draw, use.slot, scene.textures[use.pool], use.srgb, use.cube);
+        scene.gpu.BindTexture(draw, use.slot, scene.textures[use.pool], use.srgb, use.cube, use.snorm);
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS UploadBytes(Gpu& gpu, const void* data, size_t size)
@@ -896,6 +935,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
     for (int i = 0; i < 3; i++)
         (&frame.viewAxes[i].x)[i] = 1.0f;
     frame.viewport = { 1, 1, 0, 0 };
+    frame.time = { WaterTime, 0, 0, 0 };
     g64::ObjectConstants object{};
     for (int i = 0; i < 4; i++)
         (&object.world.row[i].x)[i] = 1.0f;
@@ -1989,6 +2029,130 @@ std::vector<ReferencePass> SkyReference(const SkySpec& s)
     return { r };
 }
 
+
+// Water: water.cpp. The expensive pass is Water_vs20.fxc with water_ps2x.fxc, the cheap one WaterCheap_vs20.fxc with WaterCheap_ps2x.fxc.
+struct WaterSpec
+{
+    std::string name;
+    bool reflect = false, refract = false, base = false, aboveWater = true, blurry = false;
+    bool forceCheap = false, envmap = false, noFresnel = false;
+    float scroll1[3] = { 0, 0, 0 }, scroll2[3] = { 0, 0, 0 };
+    float reflectAmount = 0.8f, refractAmount = 0.06f, reflectBlend = 0.9f;
+    float refractTint[3] = { 0.9f, 0.8f, 1.0f }, reflectTint[3] = { 0.7f, 0.9f, 0.8f }, fogColor[3] = { 0.1f, 0.4f, 0.5f };
+    float fogStart = 0.25f, fogEnd = 0.7f, cheapStart = 2.0f, cheapEnd = 3.2f;
+    float bumpTransform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    float tolerance = 8;           // the largest difference allowed (the cube map normalisation of the unblended cheap pass needs more)
+    Environment env;
+    // The passes the stock draw code makes: the expensive one, the cheap one over it
+    bool ExpensivePass() const { return !forceCheap && (reflect || refract); }
+    bool CheapPass() const { return !reflect && envmap; }
+};
+
+g64::MaterialParams WaterParams(const g64::IShader& shader, const WaterSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    if (s.refract) SetTexture(p, "refracttexture", PoolBase, images);
+    if (s.reflect) SetTexture(p, "reflecttexture", PoolBaseOpaque, images);
+    if (s.base) SetTexture(p, "basetexture", PoolBase2, images);
+    if (s.envmap) SetTexture(p, "envmap", PoolEnvmap, images);
+    SetTexture(p, "normalmap", PoolBump, images);
+    SetParam(p, "forcecheap", { s.forceCheap ? 1.0f : 0.0f });
+    SetParam(p, "abovewater", { s.aboveWater ? 1.0f : 0.0f });
+    SetParam(p, "blurrefract", { s.blurry ? 1.0f : 0.0f });
+    SetParam(p, "nofresnel", { s.noFresnel ? 1.0f : 0.0f });
+    SetParam(p, "reflectamount", { s.reflectAmount });
+    SetParam(p, "refractamount", { s.refractAmount });
+    SetParam(p, "reflectblendfactor", { s.reflectBlend });
+    SetParam(p, "refracttint", { s.refractTint[0], s.refractTint[1], s.refractTint[2] });
+    SetParam(p, "reflecttint", { s.reflectTint[0], s.reflectTint[1], s.reflectTint[2] });
+    SetParam(p, "fogcolor", { s.fogColor[0], s.fogColor[1], s.fogColor[2] });
+    SetParam(p, "fogstart", { s.fogStart });
+    SetParam(p, "fogend", { s.fogEnd });
+    SetParam(p, "cheapwaterstartdistance", { s.cheapStart });
+    SetParam(p, "cheapwaterenddistance", { s.cheapEnd });
+    SetParam(p, "scroll1", { s.scroll1[0], s.scroll1[1], s.scroll1[2] });
+    SetParam(p, "scroll2", { s.scroll2[0], s.scroll2[1], s.scroll2[2] });
+    if (!IsIdentity(s.bumpTransform)) SetTransform(p, "bumptransform", s.bumpTransform);
+    return p;
+}
+
+// The vertex shader constants both water vertex shaders read: the bump transform (c49, c50) and the scroll offsets (c51).
+void SetWaterVertexConstants(ReferencePass& r, const WaterSpec& s)
+{
+    SetCommonVertexConstants(r.vs);
+    SetRegister(r.vs, 49, s.bumpTransform[0], s.bumpTransform[1], s.bumpTransform[2], s.bumpTransform[3]);
+    SetRegister(r.vs, 50, s.bumpTransform[4], s.bumpTransform[5], s.bumpTransform[6], s.bumpTransform[7]);
+    SetRegister(r.vs, 51, WaterTime * s.scroll1[0], WaterTime * s.scroll1[1], WaterTime * s.scroll2[0], WaterTime * s.scroll2[1]);
+}
+
+ReferencePass WaterExpensiveReference(const WaterSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "Water_vs20.fxc";
+    r.psFile = "water_ps2x.fxc";
+    const bool multi = std::fabs(s.scroll1[0]) > 0.0f && !s.base;
+    r.vsDefines = { Flag("BASETEXTURE", s.base), Flag("MULTITEXTURE", multi), "COMPRESSED_VERTS=0", "DOWATERFOG=0" };
+    r.psDefines = { Flag("BASETEXTURE", s.base), Flag("MULTITEXTURE", multi), Flag("REFLECT", s.reflect), Flag("REFRACT", s.refract),
+                    Flag("ABOVEWATER", s.aboveWater), Flag("BLURRY_REFRACT", s.blurry && s.refract), "NORMAL_DECODE_MODE=0", "CONVERT_TO_SRGB=0",
+                    DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0), Flag("WRITE_DEPTH_TO_DESTALPHA", s.env.depthToAlpha) };
+    SetWaterVertexConstants(r, s);
+    SetRegister(r.ps, 1, Linear(s.refractTint[0]), Linear(s.refractTint[1]), Linear(s.refractTint[2]), 1);
+    SetRegister(r.ps, 4, Linear(s.reflectTint[0]), Linear(s.reflectTint[1]), Linear(s.reflectTint[2]), 1);
+    SetRegister(r.ps, 5, s.reflectAmount, s.reflectAmount, s.refractAmount, s.refractAmount);
+    SetRegister(r.ps, 6, Linear(s.fogColor[0]), Linear(s.fogColor[1]), Linear(s.fogColor[2]), 1);
+    SetRegister(r.ps, 7, s.fogStart, s.fogEnd - s.fogStart, 1, 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, s.env, 8, false);
+    if (s.refract) r.textures.push_back({ 0, PoolBase, true, false });
+    if (s.base)
+    {
+        r.textures.push_back({ 1, PoolBase2, true, false });
+        r.textures.push_back({ 3, PoolLightmap, !s.env.hdr, false });
+    }
+    if (s.reflect) r.textures.push_back({ 2, PoolBaseOpaque, true, false });
+    r.textures.push_back({ 4, PoolBump, false, false });
+    r.alphaWrite = true;
+    return r;
+}
+
+ReferencePass WaterCheapReference(const WaterSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "WaterCheap_vs20.fxc";
+    r.psFile = "WaterCheap_ps2x.fxc";
+    const bool blend = !s.forceCheap, refractAlpha = blend && s.refract;
+    const bool multi = std::fabs(s.scroll1[0]) > 0.0f;
+    r.vsDefines = { Flag("BLEND", refractAlpha), "COMPRESSED_VERTS=0", "DOWATERFOG=0" };
+    r.psDefines = { Flag("MULTITEXTURE", multi), Flag("FRESNEL", !s.noFresnel), Flag("BLEND", blend), Flag("REFRACTALPHA", s.refract),
+                    DefineValue("HDRTYPE", s.env.hdr ? 2 : 0), "NORMAL_DECODE_MODE=0", "CONVERT_TO_SRGB=0", Flag("HDRENABLED", s.env.hdr),
+                    DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0) };
+    SetWaterVertexConstants(r, s);
+    SetRegister(r.ps, 0, s.fogColor[0], s.fogColor[1], s.fogColor[2], 0);
+    const float delta = s.cheapEnd - s.cheapStart;
+    SetRegister(r.ps, 1, s.cheapStart, s.cheapEnd, 1.0f / delta, s.cheapStart / delta);
+    const float tint = s.env.noSpecular ? 0.0f : 1.0f;
+    SetRegister(r.ps, 2, s.reflectTint[0] * tint, s.reflectTint[1] * tint, s.reflectTint[2] * tint, s.reflectBlend);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, s.env, 3, false);
+    r.textures.push_back({ 0, PoolEnvmap, false, true });
+    r.textures.push_back({ 1, PoolBump, false, false });
+    if (blend && s.refract) r.textures.push_back({ 2, PoolBase, false, false });
+    r.textures.push_back({ 6, PoolNormalizeCube, false, true, true });
+    r.blend = blend ? g64::BlendMode::Alpha : g64::BlendMode::None;
+    r.srgbTarget = s.env.hdr;
+    return r;
+}
+
+std::vector<ReferencePass> WaterReference(const WaterSpec& s)
+{
+    std::vector<ReferencePass> passes;
+    if (s.ExpensivePass())
+        passes.push_back(WaterExpensiveReference(s));
+    if (s.CheapPass())
+        passes.push_back(WaterCheapReference(s));
+    return passes;
+}
+
 // ---------------------------------------------------------------------------- comparison
 
 struct Comparison
@@ -2039,13 +2203,14 @@ struct Outcome
 };
 
 Outcome RunComparison(Scene& scene, const std::string& name, const g64::IShader& shader, const g64::MaterialParams& params,
-                      const std::vector<ReferencePass>& reference, g64::BlendMode expectBlend, const Environment& env)
+                      const std::vector<ReferencePass>& reference, g64::BlendMode expectBlend, const Environment& env, int maxDifference)
 {
     Outcome outcome;
     try
     {
         g64::ShaderConfig config{};
         config.hdrEnabled = env.hdr;
+        config.useSpecular = !env.noSpecular;
         g64::DrawVariant variant{};
         variant.skinned = env.skinned;
         variant.dynamicLights = env.dynamicLights > 0;
@@ -2069,7 +2234,7 @@ Outcome RunComparison(Scene& scene, const std::string& name, const g64::IShader&
         char line[160];
         std::snprintf(line, sizeof(line), "worst %d at (%zu,%zu), %zu of %zu samples over 3", c.worst, c.worstIndex % TargetSize, c.worstIndex / TargetSize, c.over, samples);
         outcome.text += line;
-        outcome.ok = outcome.text.find(';') == std::string::npos && c.worst <= 8 && c.over * 500 <= samples;
+        outcome.ok = outcome.text.find(';') == std::string::npos && c.worst <= maxDifference && c.over * 500 <= samples;
         DumpPpm(scene.dump, name + "_ours", ours.pixels);
         DumpPpm(scene.dump, name + "_ref", ref);
     }
@@ -2090,11 +2255,13 @@ bool CheckAbi()
             ok = false;
         }
     };
-    expect("FrameConstants", sizeof(g64::FrameConstants), 128 + 64);
+    expect("FrameConstants", sizeof(g64::FrameConstants), 128 + 64 + 16);
     expect("ObjectConstants", sizeof(g64::ObjectConstants), 96);
     expect("SpriteMaterial", sizeof(g64::SpriteMaterial), 48);
     expect("LightmappedMaterial", sizeof(g64::LightmappedMaterial), 16 * 16);
     expect("GenericMaterial", sizeof(g64::GenericMaterial), 16 * 12);
+    expect("WaterMaterial", sizeof(g64::WaterMaterial), 16 * 7);
+    expect("WaterCheapMaterial", sizeof(g64::WaterCheapMaterial), 16 * 4);
     return ok;
 }
 
@@ -2147,11 +2314,11 @@ int main(int argc, char** argv)
 
         using g64::BlendMode;
         auto run = [&](const std::string& name, const char* shaderName, const g64::MaterialParams& params, const std::vector<ReferencePass>& ref, BlendMode blend,
-                        const Environment& env) {
+                        const Environment& env, int maxDifference = 8) {
             if (!only.empty() && only != name)
                 return;
             const g64::IShader* shader = library->Find(shaderName);
-            const Outcome o = shader ? RunComparison(scene, name, *shader, params, ref, blend, env) : Outcome{ false, "shader not found" };
+            const Outcome o = shader ? RunComparison(scene, name, *shader, params, ref, blend, env, maxDifference) : Outcome{ false, "shader not found" };
             std::printf("%s %s: %s\n", o.ok ? "ok  " : "FAIL", name.c_str(), o.text.c_str());
             failures += o.ok ? 0 : 1;
         };
@@ -2228,6 +2395,37 @@ int main(int argc, char** argv)
             const g64::IShader& blend = *library->Find("WorldTwoTextureBlend");
             for (const WorldTwoTextureSpec& spec : blends)
                 run(spec.name, "WorldTwoTextureBlend", WorldTwoTextureParams(blend, spec, scene.images), WorldTwoTextureReference(spec), spec.expectBlend, spec.env);
+        }
+
+
+        {
+            std::vector<WaterSpec> waters;
+            WaterSpec w;
+            using g64::BlendMode;
+            w.name = "water_refract_reflect"; w.reflect = true; w.refract = true; waters.push_back(w);
+            w = {}; w.name = "water_refract_only_below_surface"; w.refract = true; w.aboveWater = false; w.env.fog = Environment::Fog::Range; waters.push_back(w);
+            w = {}; w.name = "water_blurry_refraction"; w.reflect = true; w.refract = true; w.blurry = true; waters.push_back(w);
+            w = {}; w.name = "water_scrolling_normals"; w.reflect = true; w.refract = true; w.scroll1[0] = 0.05f; w.scroll1[1] = -0.03f; w.scroll2[0] = 0.02f; w.scroll2[1] = 0.04f; waters.push_back(w);
+            w = {}; w.name = "water_base_reflect_lightmap"; w.reflect = true; w.base = true; waters.push_back(w);
+            w = {}; w.name = "water_base_refract_reflect_hdr"; w.reflect = true; w.refract = true; w.base = true; w.env.hdr = true; waters.push_back(w);
+            w = {}; w.name = "water_range_fog_depth_alpha"; w.reflect = true; w.refract = true; w.env.fog = Environment::Fog::Range; w.env.depthToAlpha = true; waters.push_back(w);
+            w = {}; w.name = "water_height_fog_no_fog_factor"; w.reflect = true; w.refract = true; w.env.fog = Environment::Fog::Height; waters.push_back(w);
+            w = {}; w.name = "water_bump_transform_amounts"; w.reflect = true; w.refract = true; w.bumpTransform[0] = 2.5f; w.bumpTransform[5] = 1.5f; w.bumpTransform[7] = 0.2f;
+            w.reflectAmount = 1.2f; w.refractAmount = 0.2f; waters.push_back(w);
+            w = {}; w.name = "water_refract_envmap_blend_fade"; w.refract = true; w.envmap = true; w.env.hdr = true; waters.push_back(w);
+            w = {}; w.name = "water_expensive_over_cheap_scroll_fog"; w.refract = true; w.envmap = true; w.env.hdr = true; w.scroll1[0] = 0.04f; w.scroll2[1] = 0.03f;
+            w.env.fog = Environment::Fog::Range; waters.push_back(w);
+            w = {}; w.name = "water_cheap_blend_no_refraction"; w.envmap = true; w.env.hdr = true; w.noFresnel = true; waters.push_back(w);
+            w = {}; w.name = "water_cheap_blend_no_specular"; w.envmap = true; w.env.hdr = true; w.env.noSpecular = true; waters.push_back(w);
+            // The unblended cheap pass reads the eye vector from the 8 bit normalisation cube map; ours is exact.
+            w = {}; w.name = "water_cheap_only_hdr"; w.envmap = true; w.forceCheap = true; w.env.hdr = true; w.tolerance = 6; waters.push_back(w);
+            w = {}; w.name = "water_cheap_only_ldr_gamma"; w.envmap = true; w.forceCheap = true; w.tolerance = 6; waters.push_back(w);
+            w = {}; w.name = "water_cheap_only_nofresnel_scroll_fog"; w.envmap = true; w.forceCheap = true; w.noFresnel = true; w.scroll1[0] = 0.05f; w.scroll1[1] = 0.02f;
+            w.env.hdr = true; w.env.fog = Environment::Fog::Range; w.tolerance = 6; waters.push_back(w);
+            const g64::IShader& water = *library->Find("Water");
+            for (const WaterSpec& spec : waters)
+                run(spec.name, "Water", WaterParams(water, spec, scene.images), WaterReference(spec),
+                    spec.ExpensivePass() ? BlendMode::None : (spec.forceCheap ? BlendMode::None : BlendMode::Alpha), spec.env, int(spec.tolerance));
         }
 
         {
