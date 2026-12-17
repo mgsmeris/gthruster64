@@ -47,6 +47,7 @@ public:
     void drawMesh(Material& material, int vertexCompression) override;
 
     uint64_t snapshotsTaken() const { return snapshotsTaken_; }
+    uint64_t contextsReleased() const { return contextsReleased_; }
     uint64_t passesDrawn() const { return passesDrawn_; }
 
 private:
@@ -75,6 +76,7 @@ private:
     std::unique_ptr<InitFace> initFace_;
     std::unique_ptr<ActiveGroup> active_;   // the group a shader is currently snapshotting or drawing
     uint64_t snapshotsTaken_ = 0;
+    uint64_t contextsReleased_ = 0;
     uint64_t passesDrawn_ = 0;
 };
 

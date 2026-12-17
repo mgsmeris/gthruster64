@@ -15,7 +15,15 @@
 
 class IShaderShadow;
 class IShaderDynamicAPI;
-class CBasePerMaterialContextData;
+// The base of the per-material draw caches the shader DLLs keep (BaseShader.h). The shader allocates the object in its
+// DrawElements and keeps the pointer in the material's snapshot group; the virtual destructor in slot 0 is how the
+// owner releases it (the deleting destructor frees the memory with the DLL's own allocator).
+class CBasePerMaterialContextData {
+public:
+    uint32_t m_nVarChangeID = 0xFFFFFFFF;
+    bool m_bMaterialVarsChanged = true;   // set when the material's variables change; the shader clears it
+    virtual ~CBasePerMaterialContextData() = default;
+};
 
 namespace g64ms {
 

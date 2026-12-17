@@ -498,6 +498,16 @@ int main(int argc, char** argv) {
         check(rc.unsupportedCalls().size() == 1, "a call that needs a later phase is reported once", rc.unsupportedCalls().empty() ? "" : rc.unsupportedCalls()[0]);
     }
 
+    // 7. the shader's per-material cache is released with the material's render state
+    {
+        const uint64_t releasedBefore = shaders.contextsReleased();
+        for (Scene& entry : scene) entry.material->RefreshPreservingMaterialVars();   // uncaches, then precaches again
+        check(shaders.contextsReleased() > releasedBefore, "uncaching materials releases the shaders' per-material caches (CBasePerMaterialContextData)",
+              std::to_string(shaders.contextsReleased() - releasedBefore) + " released");
+        context.bind(*scene[0].material);
+        check(scene[0].material->shaderReady(), "a material precaches again after its caches were released");
+    }
+
     stack->releaseUnusedHandles();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);
     return g_failures ? 1 : 0;

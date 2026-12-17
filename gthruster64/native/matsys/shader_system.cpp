@@ -169,9 +169,15 @@ void ShaderSystem::initialiseMaterial(Material& material) {
 }
 
 void ShaderSystem::releaseMaterial(Material& material) {
-    // The shader's per-material cache (CBasePerMaterialContextData) is not freed: its release method is not mapped
-    // in GMod's layout yet, so a material that is uncached leaks the few hundred bytes the shader keeps there.
-    (void)material;
+    ShaderRenderState* state = material.renderState();
+    if (!state) return;
+    EntryLock lock(entryLock_);
+    for (SnapshotGroup& group : state->groups) {
+        if (!group.contextData) continue;
+        delete group.contextData;
+        group.contextData = nullptr;
+        ++contextsReleased_;
+    }
 }
 
 void ShaderSystem::buildGroup(Material& material, int modulation) {

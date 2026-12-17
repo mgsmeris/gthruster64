@@ -681,11 +681,20 @@ Code: `gthruster64/native/matsys/` (`gmod/ishader.h`, `shader_dll`, `shader_syst
 
 36 real materials of 7 shaders (LightmappedGeneric, LightmappedReflective, UnlitGeneric, UnlitTwoTexture, VertexLitGeneric, WorldVertexTransition, Sprite) bound and drawn into a 512x512 target: 27 quads, 27 passes expected, 27 draws in sa12, 0 skipped, no validation errors, `Material::IsTranslucent` equals sa12's `IsTranslucent` over every snapshot, textures reach sa12 through `IShaderSystem::BindTexture`. The snapshots carry the states the shaders ask for (blend, depth write, sampler masks, shader names: logged by sa12).
 
-### 12.3 Open
+### 12.3 Round 2: textures, lightmaps, render context
 
-1. Pixel values are not compared against stock: most quads are black (no lightmap, lights or real textures: stand-in textures are 4x4 solids), so the test shows that draws happen with the right states, not that colours are right.
-2. Shaders of materials/dev (full-screen effects: screenspace_general, Sample4x4, ...) fault inside the stock DLL with the stand-in textures (null texture var read); not drawn.
-3. The per-material `CBasePerMaterialContextData` the shader allocates is not released (its release method is not mapped).
-4. `IsVertexLit` is approximated by `$model`; the stock rule was not read (the REA session was switched by another agent during the query).
-5. Proxies (`Bind` runs them in stock), `IMatRenderContext` slots, lightmaps, `IShaderUtil` for sa12 (the test connects sa12 without it), hardware config forwarding, modes and cvars of phase 4 are not done.
-6. `MaterialSystem_Config_t` of the SDK is 128 bytes, GMod's 124: the test passes the SDK struct; the shaders only read fields inside the first 124 bytes (not verified field by field).
+- `StreamingTextureServices` serves `TextureServices` on the texture library. Textures reach sa12 by import: `Sa12ImportTexture` takes the library's `ID3D12Resource`, sa12 never issues barriers for it, the caller writes the linear and sRGB descriptors, and a mip stream-in retargets the handle (`Sa12RetargetTexture`). Samplers come from the VTF flags.
+- `LightmapPages` allocates RGBA8888 pages through sa12; `ShaderUtil` serves `IShaderUtil` for sa12 (lightmap ids bind the current or the white page).
+- The black quads of round 1: pixel shaders multiply by the tone-mapping scale (c30), which sa12's `ResetRenderState` zeroes. `ImmediateContext::bind` now sends it with every bind (`RenderContext::SetToneMappingScaleLinear` sets it).
+- `RenderContext` serves GMod's 199-slot `IMatRenderContext` in the immediate form; calls that need later phases (render target stack, morphs, colour correction, batches, screen-space quads) are reported once and do nothing. `Bind` runs the material's proxies first. Proxies from the .vmt "Proxies" block are not created yet: that needs the game's KeyValues.
+- The shader's per-material cache is deleted through its virtual destructor when a material is uncached or destroyed.
+- Pixel check, honestly: stock `materialsystem.dll` was not run offline and the g64shaders path was not used. The reference is the textures' own average colour (opaque UnlitGeneric, 5 of 5 within 40/255) plus relative lightmap checks (gradient page darker than white, 12 of 12; brighter on the right, 11 of 12). VertexLitGeneric stays black because the test sets no lights.
+
+### 12.4 Open
+
+1. `IsVertexLit` is approximated by `$model`; the stock rule was not found (the REA string search has no hit for the method name and the `$model` string is only used in the error-material setup at 0x1800194f0).
+2. `MaterialSystem_Config_t`: only the size (SDK 128, GMod 124) is checked, not field by field.
+3. Sampler defaults and lightmap page sizes/bump layout are from memory, not REA.
+4. Render-target textures are not importable (no RTV in sa12); `_rt_*` draw as the error stand-in. `DrawClearBufferQuad` is not implemented.
+5. Engine-facing `IMaterialSystem` lightmap slots (AllocateLightmap etc.) and .vmt proxies are not done.
+6. Shaders of materials/dev (full-screen effects) fault inside the stock DLL with stand-in textures; not drawn.

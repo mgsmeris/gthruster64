@@ -91,6 +91,8 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 }
 
 Material::~Material() {
+    if (renderState_)
+        if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     for (const ProxyEntry& entry : proxies_) entry.factory->DeleteProxy(entry.proxy);
 }
 
