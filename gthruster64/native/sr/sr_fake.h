@@ -8,6 +8,7 @@
 #pragma once
 #include "gmod/istudiorender_gmod.h"
 #include "mdl_view.h"
+#include "sr_datacache.h"
 #include "sr_proxy.h"
 
 #include <array>
@@ -52,51 +53,6 @@ struct HostMaterialPool {
     }
 private:
     std::map<std::string, std::unique_ptr<std::array<uint64_t, 2>>> objects_;
-};
-
-// The engine's data cache as the stock DLL sees it: serves the vertex file of a model by header pointer.
-class HostDataCache {
-public:
-    HostDataCache() : object_{vtable().slots, this} {}
-    HostDataCache(const HostDataCache&) = delete;
-    HostDataCache& operator=(const HostDataCache&) = delete;
-
-    void* object() { return &object_; }
-    void add(const void* hdr, const std::vector<uint8_t>* vvd) { files_[hdr] = vvd; }
-    // A factory that answers only "VStudioDataCache005", with `answer` (this object or a proxy of it).
-    static CreateInterfaceFn factoryFor(void* answer) {
-        static void* current;
-        current = answer;
-        return [](const char* name, int* code) -> void* {
-            const bool match = strcmp(name, "VStudioDataCache005") == 0;
-            if (code) *code = match ? 0 : 1;
-            return match ? current : nullptr;
-        };
-    }
-
-private:
-    struct Object { void** vptr; HostDataCache* owner; } object_;
-    std::unordered_map<const void*, const std::vector<uint8_t>*> files_;
-
-    struct Table {
-        void* slots[kDataCacheSlotCount];
-        Table() {
-            slots[0] = (void*)&connect; slots[1] = (void*)&noop; slots[2] = (void*)&query; slots[3] = (void*)&init; slots[4] = (void*)&noop;
-            slots[kDataCacheVerifyHeaders] = (void*)&verify;
-            slots[kDataCacheCacheVertexData] = (void*)&cache;
-        }
-    };
-    static Table& vtable() { static Table table; return table; }
-    static bool connect(void*, CreateInterfaceFn) { return true; }
-    static void noop(void*) {}
-    static void* query(void*, const char*) { return nullptr; }
-    static int init(void*) { return 0; }
-    static bool verify(void*, void*) { return true; }
-    static void* cache(void* self, void* hdr) {
-        auto& files = static_cast<Object*>(self)->owner->files_;
-        const auto found = files.find(hdr);
-        return found == files.end() ? nullptr : const_cast<uint8_t*>(found->second->data());
-    }
 };
 
 class FakeStudioRender final : public IStudioRenderGMod {

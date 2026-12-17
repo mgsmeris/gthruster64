@@ -13,6 +13,7 @@
 // Not replayed: the IAppSystem lifecycle (the harness drives it), GetTriangles (its output holds utility vectors) and the
 // destructor. They are counted as skipped.
 #pragma once
+#include "sr_datacache.h"
 #include "sr_proxy.h"
 
 #include <array>
@@ -40,50 +41,6 @@ struct ReplayResult {
     std::vector<std::string> lines;
 };
 
-namespace replay_detail {
-
-// The VStudioDataCache005 object a candidate is connected to: serves the vertex file recorded for a header.
-class ReplayDataCache {
-public:
-    ReplayDataCache() : object_{vtable().slots, this} {}
-    ReplayDataCache(const ReplayDataCache&) = delete;
-    ReplayDataCache& operator=(const ReplayDataCache&) = delete;
-
-    void* object() { return &object_; }
-    void add(const void* liveHdr, const ModelFiles* files) { byHeader_[liveHdr] = files; }
-    const void* vertexFile(const void* liveHdr) const {
-        const auto found = byHeader_.find(liveHdr);
-        return found != byHeader_.end() && !found->second->vvd.empty() ? found->second->vvd.data() : nullptr;
-    }
-
-private:
-    struct Object {
-        void** vptr;               // COM-style: what a caller sees is a pointer to a vptr
-        ReplayDataCache* owner;
-    } object_;
-    std::unordered_map<const void*, const ModelFiles*> byHeader_;
-
-    struct Table {
-        void* slots[kDataCacheSlotCount];
-        Table() {
-            slots[0] = (void*)&lifecycleTrue;  slots[1] = (void*)&lifecycleVoid;  slots[2] = (void*)&queryNone;
-            slots[3] = (void*)&lifecycleInt;   slots[4] = (void*)&lifecycleVoid;
-            slots[kDataCacheVerifyHeaders] = (void*)&verify;
-            slots[kDataCacheCacheVertexData] = (void*)&cache;
-        }
-    };
-    static Table& vtable() { static Table table; return table; }
-    static ReplayDataCache* from(void* object) { return static_cast<Object*>(object)->owner; }
-    static bool lifecycleTrue(void*, CreateInterfaceFn) { return true; }
-    static void lifecycleVoid(void*) {}
-    static int lifecycleInt(void*) { return 0; }
-    static void* queryNone(void*, const char*) { return nullptr; }
-    static bool verify(void*, void*) { return true; }
-    static void* cache(void* self, void* hdr) { return const_cast<void*>(from(self)->vertexFile(hdr)); }
-};
-
-}   // namespace replay_detail
-
 class Replayer {
 public:
     explicit Replayer(const conform::Trace& trace, const ReplayOptions& options = {}) : trace_(trace), options_(options) { prescan(); }
@@ -110,7 +67,7 @@ private:
     const conform::Rec* current_ = nullptr;
     int currentSlot_ = -1;
 
-    replay_detail::ReplayDataCache cache_;
+    StubDataCache cache_;
     std::unordered_map<int64_t, std::unique_ptr<Files>> models_;             // recorded header -> files
     std::unordered_map<int64_t, int64_t> liveHandles_;                       // recorded handle -> live handle
     std::deque<std::array<uint64_t, 16>> dummies_;                           // stand-ins for host objects
@@ -146,7 +103,7 @@ private:
             if (in.malformed() || noBytes || found == models_.end()) continue;
             found->second->vvd.assign(vvd.begin(), vvd.end());
         }
-        for (auto& [hdr, files] : models_) cache_.add(files->mdl.data(), files.get());
+        for (auto& [hdr, files] : models_) cache_.add(files->mdl.data(), files->vvd.empty() ? nullptr : files->vvd.data());
     }
 
     // --- diff reporting

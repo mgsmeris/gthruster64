@@ -1,0 +1,425 @@
+#include "model_data.h"
+#include "model_restrip.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <map>
+
+namespace sr {
+
+namespace {
+
+constexpr uint32_t kStudioFlexesConverted = 0x00004000;
+constexpr uint32_t kStudioVertAnimFixedPointScale = 0x00200000;
+constexpr float kDefaultVertAnimScale = 1.0f / 4096.0f;
+constexpr uint32_t kVvdVertexBytes = sizeof(VvdVertex);
+constexpr int kBoneIdLimit = 256;
+constexpr int kVertAnimWrinkleType = 1;
+
+std::string format(const char* text, ...) {
+    char buffer[256];
+    va_list arguments;
+    va_start(arguments, text);
+    vsnprintf(buffer, sizeof(buffer), text, arguments);
+    va_end(arguments);
+    return buffer;
+}
+
+// One vertex-animation record of a mesh, before it is attached to the output vertices that use the mesh vertex.
+struct FlexEntry {
+    uint32_t meshVertex;
+    uint16_t flexDesc;
+    uint8_t speed, side;
+    Vec3 position, normal;
+    float wrinkle;
+};
+
+// How the three files' vertex data is addressed: the .vvd's raw array, through the fixup table when there is one.
+class VertexSource {
+public:
+    bool open(const VvdView& vvd, std::string* error) {
+        int64_t count = 0;
+        vertices_ = vvd.vertices(&count);
+        tangents_ = vvd.tangents(&count);
+        rawCount_ = count;
+        if (!vertices_) {
+            *error = "vvd: no vertex block";
+            return false;
+        }
+        const VvdHeader& header = vvd.header();
+        // The LOD 0 order: every fixup run, in table order. Lower LODs index the same array: studiomdl sorts each
+        // mesh's vertices by LOD, so a LOD's vertices are a prefix of the mesh's run (checked on the corpus).
+        for (int i = 0; i < header.numFixups; ++i) {
+            const VvdFixup* fixup = vvd.fixup(i);
+            if (!fixup) {
+                *error = format("vvd: fixup %d does not fit", i);
+                return false;
+            }
+            for (int v = 0; v < fixup->numVertexes; ++v) flat_.push_back(static_cast<uint32_t>(fixup->sourceVertexId + v));
+        }
+        return true;
+    }
+
+    // Raw index of vertex `position` of the LOD 0 order, or -1.
+    int64_t rawIndex(int64_t position) const {
+        if (position < 0) return -1;
+        if (flat_.empty()) return position < rawCount_ ? position : -1;
+        return position < static_cast<int64_t>(flat_.size()) ? flat_[static_cast<size_t>(position)] : -1;
+    }
+    const VvdVertex& vertex(int64_t raw) const { return vertices_[raw]; }
+    Vec4 tangent(int64_t raw) const { return tangents_ ? tangents_[raw] : Vec4{0, 0, 0, 1}; }
+
+private:
+    const VvdVertex* vertices_ = nullptr;
+    const Vec4* tangents_ = nullptr;
+    int64_t rawCount_ = 0;
+    std::vector<uint32_t> flat_;
+};
+
+class ModelBuilder {
+public:
+    ModelBuilder(const MdlView& mdl, const VvdView& vvd, const VtxView& vtx, const BuildOptions& options, ModelData* out)
+        : mdl_(mdl), vvd_(vvd), vtx_(vtx), out_(out), hardwareBones_(std::clamp(options.hardwareBones, kMinHardwareBones, kBoneIdLimit)) {}
+
+    bool run(std::string* error) {
+        error_ = error;
+        const MdlHeader& header = mdl_.header();
+        if (vvd_.header().checksum != header.checksum || vtx_.header().checksum != header.checksum) return fail("the three files do not share a checksum");
+        if (header.numBones < 1 || header.numBones > kBoneIdLimit) return fail(format("%d bones", header.numBones));
+        if (!source_.open(vvd_, error)) return false;
+
+        const int numLods = vtx_.header().numLods;
+        *out_ = ModelData();
+        out_->name = mdl_.name();
+        out_->numBones = header.numBones;
+        out_->numLods = numLods;
+        out_->rootLod = std::min<int>(header.rootLod, numLods - 1);
+        out_->hardwareBones = hardwareBones_;
+        out_->lods.resize(static_cast<size_t>(numLods));
+        rigid_ = header.numBones == 1;
+        flexScale_ = (header.flags & kStudioVertAnimFixedPointScale) ? header.vertAnimFixedPointScale : kDefaultVertAnimScale;
+        flexConverted_ = (header.flags & kStudioFlexesConverted) != 0;
+
+        // Stock takes every LOD's switch point from the first model of the first body part.
+        const VtxBodyPart* firstBodyPart = vtx_.bodyPart(0);
+        const VtxModel* firstModel = firstBodyPart ? vtx_.model(*firstBodyPart, 0) : nullptr;
+        for (int lod = 0; lod < numLods; ++lod) {
+            const VtxModelLod* entry = firstModel ? vtx_.lod(*firstModel, lod) : nullptr;
+            out_->lods[static_cast<size_t>(lod)].switchPoint = entry ? entry->switchPoint : 0.0f;
+        }
+
+        if (!collectFlexes()) return false;
+        for (int lod = out_->rootLod; lod < numLods; ++lod)
+            if (!buildLod(lod)) return false;
+        return true;
+    }
+
+private:
+    bool fail(const std::string& reason) {
+        *error_ = reason;
+        return false;
+    }
+
+    // Meshes are numbered in file order, which is the order the engine's mesh ids follow.
+    template <class Visit>
+    bool forEachMesh(Visit&& visit) {
+        int meshId = 0;
+        for (int b = 0; b < mdl_.header().numBodyParts; ++b) {
+            const MdlBodyPart* bodyPart = mdl_.bodyPart(b);
+            if (!bodyPart) return fail(format("body part %d does not fit", b));
+            for (int m = 0; m < bodyPart->numModels; ++m) {
+                const MdlModel* model = mdl_.model(*bodyPart, m);
+                if (!model) return fail(format("model %d/%d does not fit", b, m));
+                for (int k = 0; k < model->numMeshes; ++k) {
+                    const MdlMesh* mesh = mdl_.mesh(*model, k);
+                    if (!mesh) return fail(format("mesh %d/%d/%d does not fit", b, m, k));
+                    if (!visit(b, m, k, *model, *mesh, meshId++)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool collectFlexes() {
+        out_->numMeshes = 0;
+        flexByMesh_.clear();
+        const bool ok = forEachMesh([&](int, int, int, const MdlModel&, const MdlMesh& mesh, int meshId) {
+            out_->numMeshes = meshId + 1;
+            flexByMesh_.emplace_back();
+            return mesh.numFlexes == 0 || readFlexes(mesh, &flexByMesh_.back());
+        });
+        return ok;
+    }
+
+    bool readFlexes(const MdlMesh& mesh, std::vector<FlexEntry>* entries) {
+        const ByteView& bytes = mdl_.bytes();
+        for (int f = 0; f < mesh.numFlexes; ++f) {
+            const MdlFlex* flex = mdl_.flex(mesh, f);
+            if (!flex) return fail("a flex does not fit");
+            const bool wrinkle = flex->vertAnimType == kVertAnimWrinkleType;
+            const size_t stride = wrinkle ? kMdlVertAnimWrinkleBytes : kMdlVertAnimBytes;
+            const uint8_t* records = bytes.array<uint8_t>(bytes.offsetOf(flex) + flex->vertIndex, int64_t{flex->numVerts} * static_cast<int64_t>(stride));
+            if (!records && flex->numVerts > 0) return fail("flex vertex animations do not fit");
+            for (int i = 0; i < flex->numVerts; ++i) {
+                const uint8_t* record = records + i * stride;
+                const auto word = [&](size_t offset) { return static_cast<uint16_t>(record[offset] | (record[offset + 1] << 8)); };
+                const auto scalar = [&](size_t offset) {
+                    return flexConverted_ ? static_cast<float>(static_cast<int16_t>(word(offset))) * flexScale_ : halfToFloat(word(offset));
+                };
+                FlexEntry entry;
+                entry.meshVertex = word(0);
+                entry.flexDesc = static_cast<uint16_t>(flex->flexDesc);
+                entry.speed = record[2];
+                entry.side = record[3];
+                entry.position = {scalar(4), scalar(6), scalar(8)};
+                entry.normal = {scalar(10), scalar(12), scalar(14)};
+                entry.wrinkle = wrinkle ? scalar(16) : 0.0f;
+                entries->push_back(entry);
+            }
+        }
+        std::stable_sort(entries->begin(), entries->end(), [](const FlexEntry& a, const FlexEntry& b) { return a.meshVertex < b.meshVertex; });
+        return true;
+    }
+
+    bool buildLod(int lod) {
+        LodData& data = out_->lods[static_cast<size_t>(lod)];
+        firstFlexOfGroup_ = 0;
+        return forEachMesh([&](int b, int m, int k, const MdlModel& model, const MdlMesh& mesh, int meshId) {
+            const VtxBodyPart* vtxBodyPart = vtx_.bodyPart(b);
+            const VtxModel* vtxModel = vtxBodyPart ? vtx_.model(*vtxBodyPart, m) : nullptr;
+            const VtxModelLod* vtxLod = vtxModel ? vtx_.lod(*vtxModel, lod) : nullptr;
+            const VtxMesh* vtxMesh = vtxLod ? vtx_.mesh(*vtxLod, k) : nullptr;
+            if (!vtxMesh) return fail(format("LOD %d: mesh %d/%d/%d is missing from the .vtx", lod, b, m, k));
+            if (model.vertexIndex < 0 || model.vertexIndex % kVvdVertexBytes != 0) return fail(format("model %d/%d: vertex index %d", b, m, model.vertexIndex));
+            const int64_t meshBase = model.vertexIndex / kVvdVertexBytes + mesh.vertexOffset;
+            for (int g = 0; g < vtxMesh->numStripGroups; ++g) {
+                const VtxStripGroup* group = vtx_.stripGroup(*vtxMesh, g);
+                if (!group) return fail(format("LOD %d: strip group %d/%d/%d/%d does not fit", lod, b, m, k, g));
+                GroupContext context{&data, &mesh, &flexByMesh_[static_cast<size_t>(meshId)], meshBase, b, m, k, meshId};
+                if (!buildGroup(*group, context)) return false;
+            }
+            return true;
+        });
+    }
+
+    struct GroupContext {
+        LodData* lod;
+        const MdlMesh* mesh;
+        const std::vector<FlexEntry>* flexes;
+        int64_t meshBase;
+        int bodyPart, model, meshInModel, meshId;
+    };
+
+    bool buildGroup(const VtxStripGroup& group, const GroupContext& context) {
+        const VtxVertex* vtxVertices = vtx_.vertices(group);
+        const VtxIndex* vtxIndices = vtx_.indices(group);
+        if ((!vtxVertices && group.numVerts) || (!vtxIndices && group.numIndices)) return fail("a strip group's vertices or indices do not fit");
+
+        // Group vertices, in the .vtx's order, from the .vvd.
+        groupVertices_.resize(static_cast<size_t>(group.numVerts));
+        groupBones_.resize(groupVertices_.size());
+        groupMeshVertex_.resize(groupVertices_.size());
+        for (int i = 0; i < group.numVerts; ++i) {
+            const int64_t raw = source_.rawIndex(context.meshBase + vtxVertices[i].origMeshVertId);
+            if (raw < 0) return fail(format("mesh %d: vertex %u is outside the .vvd", context.meshId, vtxVertices[i].origMeshVertId));
+            const VvdVertex& file = source_.vertex(raw);
+            SourceVertex& vertex = groupVertices_[static_cast<size_t>(i)];
+            vertex = {};
+            vertex.position = file.position;
+            vertex.normal = file.normal;
+            vertex.tangent = source_.tangent(raw);
+            vertex.u = file.u;
+            vertex.v = file.v;
+            vertex.numBones = static_cast<uint8_t>(std::clamp<int>(file.numBones, 1, kMaxBonesPerVertex));
+            VertexBones& bones = groupBones_[static_cast<size_t>(i)];
+            bones.count = vertex.numBones;
+            for (int k = 0; k < vertex.numBones; ++k) {
+                const uint8_t bone = static_cast<uint8_t>(file.bone[k]);
+                if (bone >= out_->numBones) return fail(format("mesh %d: vertex bone %u of %d", context.meshId, bone, out_->numBones));
+                vertex.bone[k] = bone;
+                bones.bone[k] = bone;
+                vertex.weight[k] = file.numBones ? file.weight[k] : 1.0f;
+            }
+            if (!file.numBones) vertex.weight[0] = 1.0f;
+            groupMeshVertex_[static_cast<size_t>(i)] = vtxVertices[i].origMeshVertId;
+        }
+
+        if (!collectTriangles(group, vtxIndices)) return false;
+        const size_t triangleCount = triangles_.size() / 3;
+        out_->sourceTriangles += triangleCount;
+        out_->sourceVertices += static_cast<uint64_t>(group.numVerts);
+
+        PalettePlan plan;
+        if (rigid_) {
+            plan.palettes.emplace_back();
+            plan.trianglePalette.assign(triangleCount, 0);
+            plan.triangleWeightClass.assign(triangleCount, 1);
+        } else {
+            planPalettes(groupBones_.data(), triangles_.data(), triangleCount, out_->numBones, hardwareBones_, &plan);
+        }
+
+        LodData& lod = *context.lod;
+        GroupData data;
+        data.bodyPart = context.bodyPart;
+        data.model = context.model;
+        data.mesh = context.meshInModel;
+        data.meshId = context.meshId;
+        data.textureSlot = context.mesh->material;
+        data.flags = rigid_ ? 0 : kGroupHardwareSkinned;
+        if (context.mesh->numFlexes > 0) data.flags |= kGroupFlexed | kGroupDeltaFlexed;
+        data.firstVertex = static_cast<uint32_t>(lod.vertices.size());
+        data.firstRange = static_cast<uint32_t>(lod.ranges.size());
+        data.triangleCount = static_cast<uint32_t>(triangleCount);
+
+        emitBatches(plan, context, &lod, &data);
+        data.vertexCount = static_cast<uint32_t>(lod.vertices.size()) - data.firstVertex;
+        data.numRanges = static_cast<uint32_t>(lod.ranges.size()) - data.firstRange;
+        out_->builtVertices += data.vertexCount;
+        lod.groups.push_back(data);
+        return true;
+    }
+
+    bool collectTriangles(const VtxStripGroup& group, const VtxIndex* indices) {
+        triangles_.clear();
+        const auto addList = [&](int first, int count) {
+            for (int i = 0; i + 2 < count; i += 3) {
+                triangles_.push_back(indices[first + i].value);
+                triangles_.push_back(indices[first + i + 1].value);
+                triangles_.push_back(indices[first + i + 2].value);
+            }
+        };
+        if (group.numStrips == 0) {
+            addList(0, group.numIndices);
+            return true;
+        }
+        for (int s = 0; s < group.numStrips; ++s) {
+            const VtxStrip* strip = vtx_.strip(group, s);
+            if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group.numIndices)
+                return fail("a strip's indices do not fit its group");
+            if (strip->flags & kStripTriStrip) {
+                for (int i = 0; i + 2 < strip->numIndices; ++i) {
+                    const uint16_t a = indices[strip->indexOffset + i].value, b = indices[strip->indexOffset + i + 1].value, c = indices[strip->indexOffset + i + 2].value;
+                    if (a == b || b == c || a == c) continue;
+                    triangles_.push_back(a);
+                    triangles_.push_back(i & 1 ? c : b);
+                    triangles_.push_back(i & 1 ? b : c);
+                }
+            } else {
+                addList(strip->indexOffset, strip->numIndices);
+            }
+        }
+        return true;
+    }
+
+    uint16_t internPalette(const std::vector<uint16_t>& bones) {
+        const auto found = paletteIds_.find(bones);
+        if (found != paletteIds_.end()) return found->second;
+        BonePalette palette;
+        palette.bones = bones;
+        palette.identity = true;
+        for (size_t i = 0; i < bones.size(); ++i) palette.identity = palette.identity && bones[i] == i;
+        const uint16_t id = static_cast<uint16_t>(out_->palettes.size());
+        out_->palettes.push_back(std::move(palette));
+        paletteIds_.emplace(bones, id);
+        return id;
+    }
+
+    // Lays the group out batch by batch: one vertex run and one index range per palette, in source triangle order.
+    void emitBatches(const PalettePlan& plan, const GroupContext& context, LodData* lod, GroupData* group) {
+        std::vector<std::vector<uint32_t>> trianglesOfPalette(plan.palettes.size());
+        for (uint32_t t = 0; t < plan.trianglePalette.size(); ++t) trianglesOfPalette[plan.trianglePalette[t]].push_back(t);
+
+        std::vector<int32_t> slotOfBone(kBoneIdLimit);
+        for (size_t p = 0; p < plan.palettes.size(); ++p) {
+            if (trianglesOfPalette[p].empty()) continue;
+            const uint16_t paletteId = rigid_ ? kNoPalette : internPalette(plan.palettes[p]);
+            if (!rigid_) {
+                std::fill(slotOfBone.begin(), slotOfBone.end(), -1);
+                for (size_t slot = 0; slot < plan.palettes[p].size(); ++slot) slotOfBone[plan.palettes[p][slot]] = static_cast<int32_t>(slot);
+            }
+            std::fill(remap_.begin(), remap_.end(), -1);
+            remap_.resize(groupVertices_.size(), -1);
+            const uint32_t baseVertex = static_cast<uint32_t>(lod->vertices.size());
+            const uint32_t firstIndex = static_cast<uint32_t>(lod->indices.size());
+
+            uint8_t weightClass = 1;
+            for (const uint32_t t : trianglesOfPalette[p]) {
+                weightClass = std::max(weightClass, plan.triangleWeightClass[t]);
+                for (int corner = 0; corner < 3; ++corner) {
+                    const uint16_t groupVertex = triangles_[size_t{t} * 3 + corner];
+                    int32_t& emitted = remap_[groupVertex];
+                    if (emitted < 0) {
+                        emitted = static_cast<int32_t>(lod->vertices.size() - baseVertex);
+                        lod->vertices.push_back(slotted(groupVertices_[groupVertex], slotOfBone));
+                        attachFlexes(context, groupVertex, static_cast<uint32_t>(lod->vertices.size() - 1) - group->firstVertex, lod);
+                    }
+                    lod->indices.push_back(static_cast<uint16_t>(emitted));
+                }
+            }
+            lod->ranges.push_back({baseVertex, firstIndex, static_cast<uint32_t>(lod->indices.size()) - firstIndex, paletteId, rigid_ ? uint8_t{0} : weightClass});
+        }
+        sortFlexDeltas(lod, group);
+    }
+
+    // The vertex as the palette stores it: bones named by slot. A rigid model's vertices all use matrix 0.
+    SourceVertex slotted(SourceVertex vertex, const std::vector<int32_t>& slotOfBone) const {
+        if (rigid_) {
+            vertex.numBones = 1;
+            vertex.bone[0] = 0;
+            vertex.weight[0] = 1.0f;
+            vertex.weight[1] = vertex.weight[2] = 0.0f;
+            return vertex;
+        }
+        for (int k = 0; k < vertex.numBones; ++k) vertex.bone[k] = static_cast<uint8_t>(slotOfBone[vertex.bone[k]]);
+        return vertex;
+    }
+
+    void attachFlexes(const GroupContext& context, uint16_t groupVertex, uint32_t runVertex, LodData* lod) {
+        if (context.flexes->empty()) return;
+        const uint32_t meshVertex = groupMeshVertex_[groupVertex];
+        const auto first = std::lower_bound(context.flexes->begin(), context.flexes->end(), meshVertex,
+                                            [](const FlexEntry& entry, uint32_t id) { return entry.meshVertex < id; });
+        for (auto entry = first; entry != context.flexes->end() && entry->meshVertex == meshVertex; ++entry)
+            lod->flexDeltas.push_back({runVertex, entry->flexDesc, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
+    }
+
+    void sortFlexDeltas(LodData* lod, GroupData* group) {
+        group->firstFlexDelta = firstFlexOfGroup_;
+        group->numFlexDeltas = static_cast<uint32_t>(lod->flexDeltas.size()) - firstFlexOfGroup_;
+        std::stable_sort(lod->flexDeltas.begin() + group->firstFlexDelta, lod->flexDeltas.end(),
+                         [](const FlexDelta& a, const FlexDelta& b) { return a.flexDesc < b.flexDesc; });
+        firstFlexOfGroup_ = static_cast<uint32_t>(lod->flexDeltas.size());
+    }
+
+    const MdlView& mdl_;
+    const VvdView& vvd_;
+    const VtxView& vtx_;
+    ModelData* out_;
+    const int hardwareBones_;
+    std::string* error_ = nullptr;
+    VertexSource source_;
+    bool rigid_ = false;
+    bool flexConverted_ = false;
+    float flexScale_ = kDefaultVertAnimScale;
+    std::vector<std::vector<FlexEntry>> flexByMesh_;
+    std::map<std::vector<uint16_t>, uint16_t> paletteIds_;
+
+    // Scratch of the group being built.
+    std::vector<SourceVertex> groupVertices_;
+    std::vector<VertexBones> groupBones_;
+    std::vector<uint16_t> groupMeshVertex_;
+    std::vector<uint16_t> triangles_;
+    std::vector<int32_t> remap_;
+    uint32_t firstFlexOfGroup_ = 0;
+};
+
+}   // namespace
+
+bool prepareModel(const MdlView& mdl, const VvdView& vvd, const VtxView& vtx, const BuildOptions& options, ModelData* out, std::string* error) {
+    std::string ignored;
+    ModelBuilder builder(mdl, vvd, vtx, options, out);
+    return builder.run(error ? error : &ignored);
+}
+
+}   // namespace sr

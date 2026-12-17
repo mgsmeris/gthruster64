@@ -441,7 +441,7 @@ Version string: **`VStudioRender025`**, identical in engine.dll (3EFD50), client
 
 ## 7. Unknowns
 
-1. Names and argument types of slots 47-51 are inferred from bodies and from the client call sites (A2EDA, BFE32, BFE77). The exact `IMesh`/`IMaterial` roles of slot 51 are not verified in the Lua-facing code.
+1. (Settled for the DLL side in `docs/studiorender-rewrite.md` 10.1: by-index overrides are keyed by texture index, the flag is the override type, the global is written only by slot 47, Bind is context slot 7.) Names and argument types of slots 47-51 are inferred from bodies and from the client call sites (A2EDA, BFE32, BFE77). The exact `IMesh`/`IMaterial` roles of slot 51 are not verified in the Lua-facing code.
 2. Offsets of `mstudiomesh_t` beyond +0x20 and of `studiohdr_t` beyond `studiohdr2index` (0x190) were not mapped. Only the strides 0x94 and 0x74 and `studiohdr2index` were proven. The pointer-bearing members (`vertexdata`, `virtualModel`, `animblockModel`) are 32-bit slots or padding in GMod x64: not confirmed.
 3. `IMatRenderContext::Bind` and the material binding order inside 045F0 were not traced. The slot used for binding, and whether per-strip `Bind` happens in 121A0 or 12580, is open.
 4. IMaterialSystemHardwareConfig slot names for GMod slots 6, 8, 17, 29, 32, 41, 57, 65, 66 are not resolved (GMod's table has 78 entries; the SDK header has 56).

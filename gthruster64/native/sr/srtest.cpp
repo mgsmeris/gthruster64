@@ -174,8 +174,8 @@ void testShimAndReplay(const sr::PackLibrary& library) {
     // Record the scene through the proxy against the fake stock object.
     fake::HostMaterialPool pool;
     fake::FakeStudioRender stock(&pool);
-    fake::HostDataCache hostCache;
-    for (scene::Model& model : models) hostCache.add(model.mdl.data(), &model.vvd);
+    StubDataCache hostCache;
+    for (scene::Model& model : models) hostCache.add(model.mdl.data(), model.vvd.data());
 
     conform::Writer writer;
     writer.openMemory(kTraceMagic);
@@ -184,7 +184,7 @@ void testShimAndReplay(const sr::PackLibrary& library) {
     DataCacheProxy cacheProxy = makeDataCacheProxy(hostCache.object(), &recorder);
     // The proxy has the vtable shape of the interface; this is how the engine's calls reach it.
     IStudioRenderGMod* facade = reinterpret_cast<IStudioRenderGMod*>(&proxy);
-    check(facade->Connect(fake::HostDataCache::factoryFor(&cacheProxy)), "proxied Connect reaches the stock object");
+    check(facade->Connect(StubDataCache::factoryFor(&cacheProxy)), "proxied Connect reaches the stock object");
     check(facade->Init() == 0, "proxied Init");
 
     scene::Scene scene(facade, &stock, 20260101);
@@ -223,7 +223,7 @@ void testShimAndReplay(const sr::PackLibrary& library) {
         fake::HostMaterialPool freshPool;
         fake::FakeStudioRender candidate(&freshPool, mutations);
         Replayer replayer(trace);
-        candidate.Connect(fake::HostDataCache::factoryFor(replayer.dataCache()));
+        candidate.Connect(StubDataCache::factoryFor(replayer.dataCache()));
         return replayer.run(&candidate);
     };
     const ReplayResult clean = replayAgainst(0);

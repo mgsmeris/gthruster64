@@ -154,9 +154,9 @@ One per model, built by `PrepareModel(hdr, vvd, vtx)` from three read-only input
 ```
 vertexFormat   VertexFormat_t flags exactly as the material's shader requests (stock formats: 0x41087 / 0x51087 family, compression on, stride 32 observed in play)
 vertexStride   from the format
-vertexData     groups back to back, each group start aligned to 16 bytes
-indexData      u16 indices, each group local to its own vertices (base-vertex addressing), each group start aligned to 4 bytes
-groups[]       { baseVertex, firstIndex, indexCount, vertexCount }
+vertexData     groups back to back (no padding between groups: draws use a base vertex, so no start needs an alignment); the vertex part ends padded to 16 bytes
+indexData      u16 indices, each range local to its own vertex run (base-vertex addressing)
+ranges[]       { baseVertex, firstIndex, indexCount, palette, weightClass }, one per bone palette of a group (phase 2, section 10)
 ```
 
 - **One vertex buffer and one index buffer per geometry**, created through the A2 extension (4.1 X5) as a placed resource in A1's default heap, 64 KiB pool aligned. Stock makes one `CMeshDX8` per group
@@ -305,7 +305,7 @@ The per-draw game-thread cost target is **3 us or less** (target, stock figure t
 
 | # | Question | Resolution |
 |---|---|---|
-| Q1 | Semantics of slots 47-51 and global `7EE600` (SR 7.1, 7.12): who clears the global, whether the by-index overrides act per mesh index or per material slot, the roles in slot 51 | Phase 1: client call sites A2EDA, BFE32, BFE77 decompiled with REA; shim trace of arguments over recorded sessions; scenes in the corpus that exercise each |
+| Q1 | Semantics of slots 47-51 and global `7EE600` (SR 7.1, 7.12): who clears the global, whether the by-index overrides act per mesh index or per material slot, the roles in slot 51 | **Settled for studiorender.dll by REA in phase 2 (section 10.1)**: the by-index overrides act per texture index, the flag byte of slot 48 is the override type, nothing but slot 47 writes the global and `47(null)` clears it. The client side (who calls with what, in which order) is still to be read from the trace; the semantics we must implement do not depend on it |
 | Q2 | Is `GetCallQueue` ever non-null in play and what is `studio_queue_mode`'s default? (A2 says stock queued rendering is off) | Phase 1 trace: callers of `GetCallQueue` and the cvar value in a session; if stock never queues, our parallel mode has no stock behaviour to copy and the direct-mode trace is the oracle |
 | Q3 | Meaning of hwconfig slots 8, 17, 41, 57, 65, 66 (SR 4.5, 7.4); GMod's table has 78 entries | REA of the materialsystem hwconfig vtable bodies (A1's `gmod-vtables.md` section 7 has the table); behaviour pinned by trace of returned values |
 | Q4 | Does engine, client or tools read `studiohwdata_t` below `studioloddata_t` (`m_pMeshData`, groups, `m_pHWMorphDecalBoneRemap`)? | REA scan for loads at those offsets through the pointer returned by `GetHardwareData`; poison-fill replay (5.3) is the backstop |
@@ -370,4 +370,61 @@ The string inventory has no other `r_*` or `studio_*` cvar names. The `mat_*_sha
 
 - The downstream recording proxy (wrapped `IMatRenderContext` and `IMesh` feeding the reducer from a live game) is not written; the reducer is tested on synthetic scenes and on geometry rebuilt from real model files. It needs the `MeshDesc_t` offsets above and a thunk table of 236 context slots and 44 mesh slots.
 - The stock trace corpus needs the user to run the game with the shim installed (not done: the game was not launched).
-- Q1 (meaning of slots 47-51 and the global at 0x7EE600), Q2-Q4 (traces, heavy scans) and the confirmation of the `Bind` slot (GMod slot 7, computed from the SDK header minus 2) by disassembly of 0x45F0 / 0x121A0 remain open.
+- Q1 (meaning of slots 47-51 and the global at 0x7EE600) and the confirmation of the `Bind` slot were open here and are settled in section 10.1. Q2-Q4 (traces, heavy scans) remain open.
+
+## 10. Phase 2 results (model data build, merged buffers, restriping, hardware data)
+
+Code: `gthruster64/native/sr/`: `vertex_format.h/.cpp` (VertexFormat_t bits, layouts, the SDK's compressed normal and bone weight codecs), `model_data.h`, `model_prepare.cpp` (worker-safe build from the three files), `model_restrip.h/.cpp` (bone palette assignment), `model_pack.h/.cpp` (one vertex and one index buffer per LOD and format), `geometry_api.h` (what the build needs from A2: `GeometryService` = X5, `MaterialSource` = 4.2), `model_finish.h/.cpp` (materials, formats, geometry creation, `studiohwdata_t`, unload), `sr_fake_geometry.h` (fakes of the two services), `modeltest.cpp`. Built and run by `native/build-sr.cmd` (`obj\modeltest.exe`, after `obj\srtest.exe`). No DLL yet.
+
+### 10.1 Q1 and the Bind slot: evidence
+
+Binary: `bin\win64\studiorender.dll`, sha256 `f9fd6eb4...0d58da` (the REA evidence carries it). Facts marked **[re-verified]** were read again after `open_binary` on this DLL in the same batch (the REA session is shared; an earlier agent was answered from another binary); the others come from evidence whose subject hash is this DLL's. Addresses are VAs (image base 0x180000000); object offsets are from the `CStudioRenderContext` pointer.
+
+- **Global `0x1807EE600`** has five references: the static initialiser and the matching teardown (`0x180002D07`, `0x18008FC80`), slot 33 (`0x180061BB9`), slot 47 (`0x180061D4D`, `0x180061D68`). Only slot 47 writes it after start-up, and only slot 33 and slot 47 read it. **[re-verified]** No other function in this DLL reads it. So it is cleared only by calling slot 47 with null.
+- **Slot 47** (`0x180061D00`) **[re-verified]**: opens the VProf scope `CStudioRenderContext::GMOD_ModelMaterialOverride`, assigns the argument to the global (`CMaterialReference` assign, `0x1800683F0`), and if the byte at `this+0x268` (the previous override type) is 0 calls slot 33 (vtable `+0x108`) with `(global, 0)`.
+- **Slot 33** (`0x180061BB0`) **[re-verified]**: `if (type == 0 && global != null) material = global; type = argument; forced = material;` with `type` at `this+0x268` and `forced` at `this+0x260`. The test uses the type stored *before* this call. While no other override is active the global replaces whatever the engine passes, including null: the engine's "clear" call keeps the global.
+- **Slot 48** `(idx, material, flag)` (`0x180061BE0`, SR 2.3): `idx <= 0x1F`: `material[idx]` at `this+0x270+idx*8`, `flag[idx]` byte at `this+0x370+idx`. **Slot 49** clears both arrays.
+- **Material pick `0x1800045F0`** (called from the group loop `0x1800121A0` at `0x180012308`; also from `0x1800140B5`, `0x18005C475`) reads them: with the context `ctx = *(this+8)`, `forced = ctx+0x250`, `type = ctx+0x258`, and the argument `i` a **texture index of the .mdl** (the caller loads it as `textureIndex = skinRefRow[mesh.material]` and passes `pMaterialFlags[textureIndex]` as the fifth argument): `if (i < 32 && byIndex[i] != null && type == 0) { forced = byIndex[i]; type = flag[i]; }`. So the by-index overrides are keyed by **texture index** (not by mesh index and not by the skin-ref slot), they apply only while no forced override type is active, and the flag byte replaces the override type for that draw (slot 48's `bool` is therefore type 0 or 1, normal or build-shadows). When the result is null and the type is not 2 or 3 the model's own material `ppMaterials[i]` is used.
+- **Bind** is GMod `IMatRenderContext` slot 7: `0x1800045F0` binds with `(*param_2 + 0x38)(param_2, material, proxyData)`, param_2 being the render context `0x1800121A0` was given (SR 4.5: SDK slot 9 minus 2). Observed as the call through offset `+0x38` that ends the material setup in the decompiled `0x1800045F0` (after the `$lightmap` handling).
+- `pMaterialFlags[t]` (`0x180063100`, the material loader called from LoadModel): 1 when the material's `$clientShader` names `MouthShader`, else 0. The same function ORs `0x2` (env cubemap), `0x20` (frame buffer texture) and `0x80` (bump or phong) into `studiohdr_t::flags` and, for header flag `0x200`, loads `models/obsolete/obsolete` instead of the model's textures. The sizes of the arrays are `numtextures` (`hdr+0xCC`). `finishModel` reproduces all of it through `MaterialInfo`.
+- Not read: the client.dll call sites (A2EDA, BFE32, BFE77): which Lua-facing path sets the global, in which order against the by-index calls. The semantics above are all the replacement has to implement; the trace will give the order.
+
+The implementation consequence for phase 3: one `OverrideState { forced, forcedType, global, byIndex[32], flag[32] }` in `ContextBlock`, the three rules above, and the material pick with the texture index. Nothing else of slots 47-51 needs a layout.
+
+### 10.2 What the build does
+
+`prepareModel(mdl, vvd, vtx, options, &ModelData)` reads only the three files and is worker-safe; `finishModel` runs on the game thread (materials), `packGeometry` runs anywhere.
+
+- **Vertices.** The .vvd's LOD 0 order is the raw array through the fixup table (all fixups, in table order). Every LOD indexes it as `model.vertexIndex/48 + mesh.vertexOffset + origMeshVertId`: on all 6256 models with geometry no LOD's vertex id reaches the mesh's per-LOD count (`numLodVertexes[l]`), i.e. a LOD's vertices are a prefix of the mesh's run, so one array serves every LOD. Stock's compaction by `rootLOD` is not needed. Checked: bounding boxes of LOD 1+ lie within those of the root LOD on all models but two authored LOD models (`planks2_lod1`, `wall1b_lod1`), whose LOD 1 is a different mesh.
+- **Restriping.** Stock cuts strips to the 53 constant slots and loads the slots per strip from the .vtx's bone state changes. We discard those and plan again from the vertices' own bones (`model_restrip.cpp`): a model with at most `hardwareBones` bones gets one identity palette (slot = bone; all but 314 of the 6,256 models: one range per group, no map to upload); a larger one gets a first fit by fewest new bones, palettes of at most `hardwareBones` (minimum 9: three vertices of three bones). A palette is a *batch*: its triangles in source order, its own vertex run (a vertex used by two palettes is duplicated), and one range with the largest weight count of its triangles. Palettes are interned per model.
+- **Packing.** One vertex buffer and one index buffer per (LOD, format): the vertices of every group of the LOD with that format back to back, 16-bit indices relative to the range's base vertex, vertex part padded to 16 bytes (section 3.3, per-group alignment dropped: base-vertex draws need none). The format of a group is the union over the skin families of its materials' `GetVertexFormat`, completed (position, normal, 2D coordinate, and for skinned models bone indices with two weights) and reduced to what the packer fills. Layout order is the D3D9 stream order; compressed vertices use the SDK's UBYTE4 normal-and-tangent and SHORT2 weight codecs.
+- **Flex.** Per group a table of `FlexDelta` (vertex of the group's run, flex controller, delta position, delta normal, wrinkle), sorted by flex. The .mdl stores them as float16 (no model of the corpus carries the converted flag); all 3.36 million deltas decode to values below 512.
+- **Hardware data.** `StudioLodData::geometry` (was `meshData`; the engine never reads it, inferred, Q4) points at our `LodGeometry`; `studiohwdata_t::lods` points into the `HardwareModel` that owns it, so `unloadModel(hwdata)` needs nothing else. Materials, flags and switch points are in the stock fields. Geometry release is the service's job (deferred past in-flight frames).
+- Left for later phases: eyeball records, decal vertex runs and the hardware-morph decal bone remap (phase 3, with their consumers); the asynchronous Prepare/Finish split (phase 5) is only a different caller of the same functions.
+
+### 10.3 Test output (`obj\modeltest.exe`, all 6256 models with geometry of the eight packs, 8 threads, about 4 s per pass)
+
+```
+palette size 53: 6256 models, 4.1 s wall
+  20691 groups, 20986 draw ranges (the .vtx has 20995 strips), 12224473 triangles
+  vertices 13726961 source -> 13726961 built (1.000x), 16460 geometries, 512.4 MB vertex data, 70.0 MB index data
+  314 models with a non-identity palette, 3352 palettes, at most 54 in a model; 0 tristrips, 0 odd weight sums, 0 mesh ids out of file order
+  build 0.342 ms per model (single thread), publish 0.098 ms; worst skin error 2.44e-04, worst compressed normal 3.85 deg
+  167 flexed models (0 with converted flex data), 3362264 flex deltas; 2 models whose LOD 1 leaves LOD 0's bounds
+palette size 12: 6256 models, 3.9 s wall
+  20691 groups, 28475 draw ranges (the .vtx has 20995 strips), 12224473 triangles
+  vertices 13726961 source -> 13887261 built (1.012x), 16460 geometries, 519.6 MB vertex data, 70.0 MB index data
+  544 models with a non-identity palette, 10965 palettes, at most 195 in a model; 0 tristrips, 0 odd weight sums, 0 mesh ids out of file order
+all checks hold
+```
+
+- **Every model builds** (0 failures with 53 and with 12 slots; 12 forces the restriping on 544 models instead of 314).
+- **Merged buffers equal the source meshes**: per group, per LOD, the multiset of triangles read back from the uncompressed buffers (position, normal, tangent, coordinates, compared bitwise) equals the triangles read from the .vtx and .vvd by an independent reader.
+- **Skinning**: three random poses per model (random rotations, translations up to 64 units); positions and normals skinned through the buffers' palettes equal the CPU skin of the source vertices; the worst position error is 2.4e-4 units (tolerance 2e-5 times the magnitude plus 64).
+- **Compression**: the compressed layout decodes to the uncompressed one with identical positions, coordinates, bone indices and weights within 1e-3, normals within 3.85 degrees (tolerance 4.5).
+- `finishModel` on a fake material source (six vertex formats, one of them with wrinkle data and three weights) and a fake geometry service: header, switch points, group table and ranges are consistent; `unloadModel` releases every geometry once.
+- The draw count is no higher than stock's: 20,986 ranges against 20,995 strips at 53 slots.
+
+### 10.4 What A2 has to provide (interfaces used, `geometry_api.h`)
+
+`GeometryService::createGeometry(desc, blob&&)` (any thread, returns a handle at once; `desc` holds the vertex layout with element offsets and stride, vertex and index counts and the byte offset of the indices in the blob), `isResident(handle)`, `releaseGeometry(handle)` (epoch-deferred); `MaterialSource::findMaterial(path)` returning the material, `GetVertexFormat`, `IsErrorMaterial`, the `$clientShader` test and the three header-flag facts, all read on the game thread at publish time. This is X5 and 4.2 unchanged; the vertex layout is the D3D9 stream order of `VertexFormat_t`, so A1 builds its input layout from `GeometryDesc::layout`. The draw side (X6: palette copy and per-range map) takes a range's `palette` index and the model's palette table; identity palettes need no map.

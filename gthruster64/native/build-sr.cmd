@@ -1,5 +1,5 @@
 @echo off
-rem Builds the studiorender phase 1 test (obj\srtest.exe) and runs it. Phase 1 makes no DLL: the recording shim, the
+rem Builds the studiorender tests (obj\srtest.exe for phase 1, obj\modeltest.exe for the phase 2 model build) and runs both. Phase 1 makes no DLL: the recording shim, the
 rem model views, the replay and the intent reducer are headers and sources the later phases build on.
 rem Arguments are passed to the test (--game <folder>, --no-corpus, --models <n>).
 setlocal
@@ -10,4 +10,8 @@ if not exist obj\sr mkdir obj\sr
 set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
 cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
 echo built sr
+cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\modeltest.exe /link synchronization.lib || exit /b 1
+echo built modeltest
 obj\srtest.exe %*
+if errorlevel 1 exit /b 1
+obj\modeltest.exe
