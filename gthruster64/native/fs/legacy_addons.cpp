@@ -3,6 +3,8 @@
 // docs/fs-rewrite.md ("Gamemode, LegacyAddons and Language") lists the stock RVA of every slot.
 #include "legacy_addons.h"
 
+#include "game_interface.h"
+
 #include <array>
 #include <string>
 #include <string_view>
@@ -132,6 +134,7 @@ ListContainer* addonList(LegacyAddonsObject* self) { return &self->list; }
 const ListContainer& legacyAddonList() { return g_object.list; }
 
 std::string modDirectory(const FileSystem& files) {
+    if (void* const game = gameInterface()) return callVirtual<const char*>(game, game_slot::GameDirectory);
     std::string paths;
     files.searchPathList(kModPathId, false, paths);
     std::string path = paths.substr(0, paths.find(';'));

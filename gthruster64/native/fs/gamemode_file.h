@@ -12,6 +12,9 @@ namespace g64fs {
 struct GamemodeSetting {
     bool hasName = false;
     std::string name;
+    std::string defaultValue;    // "default", empty when the block has none
+    std::string help;            // "help", empty when the block has none
+    bool replicate = true;       // "replicate": a console variable is sent to the clients unless the block says otherwise
 };
 
 struct GamemodeFile {

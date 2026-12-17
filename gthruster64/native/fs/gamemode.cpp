@@ -1,6 +1,8 @@
 // The gamemode object (Gamemode::FileSystem, stock vtable B0038, 10 slots, object at the stock file system + 0x5D8): the list of the
 // gamemodes under gamemodes/, the current one, and the content folders a gamemode and its bases bring along.
 // docs/fs-rewrite.md ("Gamemode, LegacyAddons and Language") lists the stock RVA of every slot and what is left out.
+#include "console.h"
+#include "game_interface.h"
 #include "gamemode_file.h"
 #include "language.h"
 #include "legacy_addons.h"
@@ -30,6 +32,11 @@ constexpr const char* kThirdPartyPathId = "thirdparty";
 constexpr const char* kModPathId = "MOD";
 constexpr const char* kMainInterfaceName = "VFileSystem022";
 constexpr const char* kDefaultGamemode = "sandbox";
+constexpr const char* kGamemodeVariableName = "gamemode";
+constexpr const char* kGamemodeVariableHelp = "The current gamemode";
+
+// Slot 9 of the object the game's script host slot returns: what Gamemode slot 8 forwards its arguments to.
+constexpr int kScriptHostCallSlot = 9;
 
 // The content folders of a gamemode are mounted at priority 5, the workshop copy as part of the addon layer.
 constexpr int kContentType = 0xb;
@@ -122,9 +129,10 @@ bool isConVarSymbol(unsigned char character) {
     return (index <= kConVarSymbolLast && ((kConVarSymbolMask >> index) & 1) != 0) || (character >= 'a' && character <= 'z') || character == '~';
 }
 
-// The console variables a gamemode asks for in its "settings" block. The stock object registers each valid one with the console
-// (docs/fs-rewrite.md: that needs the console system, which this DLL does not have), so only the refusals are reported here.
-void checkSettings(const GamemodeFile& file, const std::string& gamemode) {
+// The console variables a gamemode asks for in its "settings" block: a block with a usable name that no variable or command
+// of the console has yet becomes a variable with the block's default value and help text.
+void registerSettings(const GamemodeFile& file, const std::string& gamemode) {
+    Console& console = Console::instance();
     for (const GamemodeSetting& setting : file.settings) {
         if (!setting.hasName) {
             Warning("Gamemode '%s' has a convar in 'settings' block without a 'name' key!\n", gamemode.c_str());
@@ -132,8 +140,21 @@ void checkSettings(const GamemodeFile& file, const std::string& gamemode) {
         }
         bool validSymbols = true;
         for (const char character : setting.name) validSymbols = validSymbols && isConVarSymbol(static_cast<unsigned char>(character));
-        if (!validSymbols) Warning("Not registering convar '%s' for gamemode '%s' beacuse it has invalid symbols!\n", setting.name.c_str(), gamemode.c_str());
-        else if (setting.name.size() < kMinimumConVarNameLength) Warning("Not registering convar '%s' for gamemode '%s' beacuse its name is too short!\n", setting.name.c_str(), gamemode.c_str());
+        if (!validSymbols) {
+            Warning("Not registering convar '%s' for gamemode '%s' beacuse it has invalid symbols!\n", setting.name.c_str(), gamemode.c_str());
+            continue;
+        }
+        if (setting.name.size() < kMinimumConVarNameLength) {
+            Warning("Not registering convar '%s' for gamemode '%s' beacuse its name is too short!\n", setting.name.c_str(), gamemode.c_str());
+            continue;
+        }
+        if (console.findVariable(setting.name.c_str())) continue;
+        if (console.findCommand(setting.name.c_str())) {
+            Warning("Not registering convar '%s' for gamemode '%s' because there's a command with that name!\n", setting.name.c_str(), gamemode.c_str());
+            continue;
+        }
+        console.createVariable(setting.name.c_str(), setting.defaultValue.c_str(), setting.replicate ? kGamemodeReplicatedSettingFlags : kGamemodeSettingFlags,
+                               setting.help.c_str());
     }
 }
 
@@ -144,7 +165,7 @@ void parseGamemode(GamemodeObject* self, std::string name) {
     GamemodeFile file;
     const std::string resource = "gamemodes/" + name + "/" + name + ".txt";
     if (!loadGamemodeFile(gameBaseInterface(), resource.c_str(), file)) return;
-    checkSettings(file, name);
+    registerSettings(file, name);
 
     auto* node = new GamemodeNode{};
     GamemodeInfo& info = node->info;
@@ -242,6 +263,31 @@ void scanIfPending(GamemodeObject* self) {
     if (!self->pending.empty()) scanGamemodes(self);
 }
 
+// Slot 8 (8CE0): the call goes through to the game's script host with the same three arguments.
+int64_t callScriptHost(GamemodeObject*, uint64_t first, uint64_t second, uint64_t third) {
+    void* const game = gameInterface();
+    if (!game) return 0;
+    void* const host = callVirtual<void*>(game, game_slot::ScriptHost);
+    return callVirtual<int64_t>(host, kScriptHostCallSlot, first, second, third);
+}
+
+// A change of the "gamemode" console variable (9B00) switches to the gamemode it names; a name that is not in the list puts the old
+// value back.
+void onGamemodeVariableChanged(g64ms::IConVar* variable, const char* previousValue, float) {
+    const char* const value = static_cast<g64ms::ConVar*>(variable)->getString();
+    if (currentGamemode(&g_object)->name == value) return;
+    const GamemodeInfo info = *findGamemode(&g_object, value);
+    if (!info.exists) {
+        Warning("Couldn't change active gamemode - '%s' not found\n", value);
+        variable->SetValue(previousValue);
+        return;
+    }
+    Msg("Changing gamemode to %s (%s)\n", info.title.c_str(), info.name.c_str());
+    setCurrentName(&g_object, info.name);
+    scanGamemodes(&g_object);
+    incrementGeneration();
+}
+
 }   // namespace
 
 void* createGamemodeObject(FileSystem& files, void** table) {
@@ -249,6 +295,7 @@ void* createGamemodeObject(FileSystem& files, void** table) {
     g_object.list.head = newEmptySentinel();
     g_object.list.size = 0;
     g_object.current = kDefaultGamemode;
+    Console::instance().createVariable(kGamemodeVariableName, kDefaultGamemode, 0, kGamemodeVariableHelp, &onGamemodeVariableChanged);
     table[0] = reinterpret_cast<void*>(&setGamemode);
     table[1] = reinterpret_cast<void*>(&restorePrevious);
     table[2] = reinterpret_cast<void*>(&scanGamemodes);
@@ -257,6 +304,7 @@ void* createGamemodeObject(FileSystem& files, void** table) {
     table[5] = reinterpret_cast<void*>(&findGamemode);
     table[6] = reinterpret_cast<void*>(&setCurrentName);
     table[7] = reinterpret_cast<void*>(&gamemodeList);
+    table[8] = reinterpret_cast<void*>(&callScriptHost);
     table[9] = reinterpret_cast<void*>(&scanIfPending);
     g_object.vtable = table;
     return &g_object;

@@ -1,6 +1,7 @@
 // GameDepot::System (stock vtable AFA08, 7 slots): the list of other Source games whose content can be mounted, the choice of which
 // are mounted (cfg/mountdepots.txt) and the mounting itself. The RVAs in the comments are those of the stock filesystem_stdio.dll.
 #include "game_depot_table.h"
+#include "game_interface.h"
 #include "key_values.h"
 #include "steam.h"
 #include "subsystem_objects.h"
@@ -149,10 +150,17 @@ bool mountGame(const Depot& depot, bool fallback) {
     return true;
 }
 
+// The folder that holds sourceengine\content_<game>.vpk: the game says where it is; without a game interface it is the install folder
+// BuildSearchPaths was given.
+std::string contentBaseDirectory(const GameDepotObject* self) {
+    if (void* const game = gameInterface()) return callVirtual<const char*>(game, game_slot::ContentDirectory);
+    return self->baseDirectory;
+}
+
 // 68F0: mounts the game from the content pack that ships with the engine, when the game itself is not available.
 void mountFromEnginePack(GameDepotObject* self, const Depot& depot) {
     DevMsg("Mounting game '%s' as fallback (%s, %i)...\n", depot.title.c_str(), depot.folder.c_str(), static_cast<int>(depot.appId));
-    std::string pack = self->baseDirectory + '\\' + std::string(kSourceEngineFolder) + "\\content_" + depot.folder + ".vpk";
+    std::string pack = contentBaseDirectory(self) + '\\' + std::string(kSourceEngineFolder) + "\\content_" + depot.folder + ".vpk";
     g_files->searchPaths().add(pack, kGamePathId, kMountedTail);
     g_files->searchPaths().add(pack, depot.folder, kMountedTail);
     markRequestOnly(depot.folder);

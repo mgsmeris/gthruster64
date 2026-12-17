@@ -29,6 +29,9 @@ bool loadGamemodeFile(void* baseFileSystem, const char* resourceName, GamemodeFi
             if (const char* const name = setting->GetString("name", nullptr)) {
                 entry.hasName = true;
                 entry.name = name;
+                entry.defaultValue = setting->GetString("default", "");
+                entry.help = setting->GetString("help", "");
+                entry.replicate = setting->GetBool("replicate", true);
             }
             out.settings.push_back(std::move(entry));
         }

@@ -5,7 +5,9 @@
 
 #include "subsystem_objects.h"
 
+#include "console.h"
 #include "file.h"
+#include "game_interface.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -39,6 +41,17 @@ constexpr size_t kMinimumCodeLength = 2;      // shorter codes are not a languag
 constexpr size_t kLineCharacters = 0x1000;     // wide characters the stock line conversion has room for
 constexpr size_t kReadChunk = 16 * 1024;
 
+constexpr const char* kLanguageVariableName = "gmod_language";
+constexpr const char* kEngineLanguageVariableName = "cl_language";
+constexpr const char* kLanguageVariableHelp = "Changes language of Garry's mod";
+constexpr int kLanguageVariableFlags = 0x280;
+constexpr const char* kDefaultEngineLanguage = "english";
+constexpr const char* kLanguageChangedHook = "LanguageChanged";
+
+// The script states that hear about a language change: the menu state (2), then the client state (0).
+constexpr int kMenuScriptState = 2;
+constexpr int kClientScriptState = 0;
+
 // The Steam language names the game launches with, and the codes of the localization folders.
 struct LanguageName {
     const char* name;
@@ -64,8 +77,25 @@ static_assert(sizeof(std::map<std::string, std::wstring>) == 16, "the stock map 
 static_assert(offsetof(LanguageObject, phrases) == 0x08 && offsetof(LanguageObject, code) == 0x18, "stock layout");
 static_assert(offsetof(LanguageObject, reserved38) == 0x38 && offsetof(LanguageObject, reserved58) == 0x58, "stock layout");
 
+// The slots of the script interface (the Lua state) that the LanguageChanged call uses, by their offsets in the stock vtable.
+namespace script_slot {
+constexpr int PushString = 29;      // +0xE8   (text, length 0 = measure it)
+constexpr int Call = 65;            // +0x208  (1 argument)
+constexpr int HookTable = 58;       // +0x1D0  the object whose slot 30 calls a hook of the game
+constexpr int AcquireHandler = 79;  // +0x278  returns the object the hook call is made with
+constexpr int ReleaseHandler = 78;  // +0x270
+}   // namespace script_slot
+namespace handler_slot {
+constexpr int IsValid = 38;         // +0x130
+constexpr int Release = 33;         // +0x108
+}
+namespace hook_table_slot {
+constexpr int CallHook = 30;        // +0xF0   (name, handler)
+}
+
 FileSystem* g_files = nullptr;
 LanguageObject g_object;
+g64ms::ConVar* g_languageVariable = nullptr;
 
 const char* codeForName(const char* name) {
     for (const LanguageName& language : kLanguages)
@@ -176,11 +206,39 @@ void listProperties(std::string_view code, std::vector<std::string>& files) {
     g_files->findClose(handle);
 }
 
-// Slot 0 (A2C0): English is the base that every other language lays over. The stock slot also stores the code in the gmod_language
-// console variable when that holds fewer than two characters, and runs the LanguageChanged hook on a change that is not forced.
+// Tells one script state that the language changed: the hook of the game is called with the new code (A2C0, the two blocks near AD19).
+void callLanguageChangedHook(void* script, const char* code) {
+    void* const handler = callVirtual<void*>(script, script_slot::AcquireHandler);
+    void* const hookTable = callVirtual<void*>(script, script_slot::HookTable);
+    callVirtual<void>(hookTable, hook_table_slot::CallHook, kLanguageChangedHook, handler);
+    if (callVirtual<bool>(handler, handler_slot::IsValid)) {
+        callVirtual<void>(handler, handler_slot::Release);
+        callVirtual<void>(script, script_slot::PushString, code, 0);
+        callVirtual<void>(script, script_slot::Call, 1);
+    }
+    callVirtual<void>(script, script_slot::ReleaseHandler, handler);
+}
+
+void notifyLanguageChanged(const char* code) {
+    void* const game = gameInterface();
+    if (!game || !callVirtual<void*>(game, game_slot::LuaShared)) return;
+    if (void* const menu = callVirtual<void*>(callVirtual<void*>(game, game_slot::LuaShared), lua_shared_slot::GetInterface, kMenuScriptState)) callLanguageChangedHook(menu, code);
+    if (void* const client = callVirtual<void*>(callVirtual<void*>(game, game_slot::LuaShared), lua_shared_slot::GetInterface, kClientScriptState)) callLanguageChangedHook(client, code);
+}
+
+// The console variable holds the language the player chose; the code the game started with is put in it when it holds nothing usable.
+void storeLanguageInVariable(const char* code) {
+    if (std::strlen(g_languageVariable->getString()) < kMinimumCodeLength) setVariableText(*g_languageVariable, code);
+}
+
+void onLanguageVariableChanged(g64ms::IConVar* variable, const char*, float);
+
+// Slot 0 (A2C0): English is the base that every other language lays over. The code is also stored in the gmod_language console
+// variable when that holds fewer than two characters, and a change that is not forced runs the LanguageChanged hook.
 void setLanguage(LanguageObject* self, const char* code, bool force) {
     if (!force && self->code == code) return;
     self->code = code;
+    storeLanguageInVariable(code);
 
     std::vector<std::string> files;
     listProperties(kFallbackCode, files);
@@ -189,6 +247,7 @@ void setLanguage(LanguageObject* self, const char* code, bool force) {
 
     self->phrases.clear();
     for (const std::string& file : files) loadProperties(*self, file);
+    if (!force) notifyLanguageChanged(code);
 }
 
 // Slot 1 (AF80): a Steam language name; an unknown or missing name is English.
@@ -217,10 +276,22 @@ bool localize(LanguageObject* self, const char* key, wchar_t* out, int count) {
     return true;
 }
 
-// Slot 4 (C780): the Source engine name of the current code, for the cl_language console variable. The variable itself is not set
-// here (docs/fs-rewrite.md), so only the message of an unknown code remains.
+// Slot 4 (C780): the Source engine name of the current code goes into cl_language; a code with no name there is reported and the
+// variable gets "english".
 void setEngineLanguage(LanguageObject* self) {
-    if (!nameForCode(self->code)) DevMsg("[Language] Cannot find Source Engine language for '%s'\n", self->code.c_str());
+    const char* name = nameForCode(self->code);
+    if (!name) {
+        DevMsg("[Language] Cannot find Source Engine language for '%s'\n", self->code.c_str());
+        name = kDefaultEngineLanguage;
+    }
+    if (g64ms::ConVar* const variable = Console::instance().referenceVariable(kEngineLanguageVariableName)) setVariableText(*variable, name);
+}
+
+// A change of gmod_language (D630) selects the language it names; a value shorter than two characters reapplies the current one.
+void onLanguageVariableChanged(g64ms::IConVar* variable, const char*, float) {
+    const char* const value = static_cast<g64ms::ConVar*>(variable)->getString();
+    if (std::strlen(value) < kMinimumCodeLength) reapply(&g_object);
+    else setLanguage(&g_object, value, false);
 }
 
 }   // namespace
@@ -229,6 +300,7 @@ void reapplyLanguage() { reapply(&g_object); }
 
 void* createLanguageObject(FileSystem& files, void** table) {
     g_files = &files;
+    g_languageVariable = Console::instance().createVariable(kLanguageVariableName, "", kLanguageVariableFlags, kLanguageVariableHelp, &onLanguageVariableChanged);
     table[0] = reinterpret_cast<void*>(&setLanguage);
     table[1] = reinterpret_cast<void*>(&setLanguageByName);
     table[2] = reinterpret_cast<void*>(&reapply);

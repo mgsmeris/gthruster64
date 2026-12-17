@@ -9,7 +9,9 @@
 #include "abi.h"
 #include "async.h"
 #include "build_search_paths.h"
+#include "console.h"
 #include "file_system.h"
+#include "game_interface.h"
 #include "game_memory.h"
 #include "key_values.h"
 #include "memory_files.h"
@@ -164,8 +166,12 @@ bool baseWriteFile(void*, const char* name, const char* pathId, UtlBuffer* buffe
 // ---------------------------------------------------------------------------------------------
 // VFileSystem022
 
-bool mainConnect(void*, void* /*factory*/) { return true; }
-void mainDisconnect(void*) {}
+// The engine's console is the only interface asked for (the stock Connect is tier1's ConnectTier1Libraries).
+bool mainConnect(void*, void* factory) {
+    Console::instance().connect(reinterpret_cast<g64ms::CreateInterfaceFn>(factory));
+    return true;
+}
+void mainDisconnect(void*) { Console::instance().disconnect(); }
 
 void* mainQueryInterface(void*, const char* name) {
     if (!name) return nullptr;
@@ -176,7 +182,10 @@ void* mainQueryInterface(void*, const char* name) {
 
 constexpr int kInitOk = 1;   // INIT_OK of InitReturnVal_t
 
-int mainInit(void*) { return kInitOk; }
+int mainInit(void*) {
+    Console::instance().registerPending();
+    return kInitOk;
+}
 
 void mainShutdown(void*) { state().async.finishAll(INT_MIN); }
 
@@ -555,8 +564,7 @@ void mainPrintOpenedFiles(void*) {}
 void* g_installedDirtyDiskFunction = nullptr;
 void mainInstallDirtyDiskReportFunc(void*, void* function) { g_installedDirtyDiskFunction = function; }
 
-void* g_global113 = nullptr;
-void mainSetGlobal113(void*, void* value) { g_global113 = value; }
+void mainSetGlobal113(void*, void* game) { setGameInterface(game); }
 
 // Finishes every request, then drops the search paths that belong to the store id. Search paths here carry no store id,
 // so only the first half is done.
@@ -700,6 +708,7 @@ void buildVtables() {
     fillUnimplementedMain(std::make_integer_sequence<int, kMainSlotCount>());
     fillUnimplementedBase(std::make_integer_sequence<int, kBaseSlotCount>());
     initSubsystems(fileSystem());
+    createFileSystemConsoleObjects({[] { state().async.suspend(); }, [] { state().async.resume(); }});
 
     void** main = g_mainVtable;
     setSlot(main, slot::Connect, &mainConnect);
