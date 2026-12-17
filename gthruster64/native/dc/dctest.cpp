@@ -20,6 +20,7 @@ namespace fs = std::filesystem;
 using namespace dctest;
 namespace shim = g64dc::shim;
 namespace mdl = g64dc::mdl;
+namespace dc = g64dc::datacache;
 using g64dc::MdlHandle;
 using g64dc::DeepContext;
 using shim::Mutation;
@@ -121,15 +122,24 @@ void testOurDll(const Options& options) {
     FakeWorld world;
     FakeWorld missing;
     missing.setWithoutStudioRender(true);
-    int fakeCvar = 0;
-    world.setCvar(&fakeCvar);
+    FakeCvar fakeCvar;
+    world.setCvar(fakeCvar.object());
+    missing.setCvar(fakeCvar.object());
     activeWorld() = &missing;
     expect(!conform::vcall<bool>(mdl, appsystem::Connect, reinterpret_cast<void*>(&factoryFunction)), "Connect fails without a studio renderer");
     activeWorld() = &world;
     for (void* object : {dataCache, mdl, studio})
         expect(conform::vcall<bool>(object, appsystem::Connect, reinterpret_cast<void*>(&factoryFunction)), "Connect succeeds with the fakes");
-    expect(*static_cast<void**>(module.symbol("cvar")) == &fakeCvar, "Connect stores the cvar interface in the exported cvar");
+    expect(*static_cast<void**>(module.symbol("cvar")) == fakeCvar.object(), "Connect stores the cvar interface in the exported cvar");
     for (void* object : {dataCache, mdl, studio}) expect(conform::vcall<int>(object, appsystem::Init) == 1, "Init returns INIT_OK");
+    {
+        std::set<std::string> registered;
+        for (const RegisteredCommand& c : registeredCommands()) registered.insert(c.name);
+        expect(registered.size() == 15, "Connect registers 15 console variables with the engine (%zu)", registered.size());
+        for (const char* name : {"mod_load_mesh_async", "mod_load_vcollide_async", "mod_load_anims_async", "datacachesize", "r_rootlod"})
+            expect(registered.count(name) == 1, "the variable %s is registered", name);
+        registeredCommands().clear();
+    }
 
     for (void* object : {dataCache, mdl, studio}) {
         expect(conform::vcall<void*>(object, appsystem::QueryInterface, kMdlCacheName) == mdl, "QueryInterface(MDLCache004)");
@@ -138,21 +148,20 @@ void testOurDll(const Options& options) {
         expect(conform::vcall<void*>(object, appsystem::QueryInterface, "Other001") == nullptr, "QueryInterface of an unknown name is null");
     }
 
-    // Every other slot reports once and returns zero: none faults, none returns data.
-    int calls = 0;
-    int nonZero = 0;
-    for (int slot = 5; slot < kMdlCacheSlotCount; ++slot, ++calls)
-        nonZero += conform::vcall<int64_t>(mdl, slot, 0, 0, 0) != 0;
-    for (int slot = 5; slot < kStudioDataCacheSlotCount; ++slot, ++calls)
-        nonZero += conform::vcall<int64_t>(studio, slot, 0, 0, 0) != 0;
-    for (int slot = 5; slot < kDataCacheSlotCount; ++slot, ++calls)
-        nonZero += conform::vcall<int64_t>(dataCache, slot, 0, 0, 0) != 0;
-    expect(nonZero == 0, "all %d unimplemented slots return zero (%d did not)", calls, nonZero);
-    std::printf("  %d unimplemented slots called\n", calls);
+    // The slots that need no model: the error model's name, no data for the invalid handle, the loading switches
+    // on by default (the stock cache defaults them off).
+    const std::string errorName = conform::vcall<const char*>(mdl, mdl::GetModelName, g64dc::kInvalidMdlHandle);
+    expect(errorName == "models/error.mdl", "the invalid handle's name is the error model's");
+    expect(conform::vcall<void*>(mdl, mdl::GetStudioHdr, g64dc::kInvalidMdlHandle) == nullptr, "no header for the invalid handle");
+    expect(conform::vcall<int>(mdl, mdl::GetRef, g64dc::kInvalidMdlHandle) == 0, "no references on the invalid handle");
+    for (int type : {1, 2, 3, 5}) expect(conform::vcall<bool>(mdl, mdl::GetAsyncLoad, type), "type %d loads asynchronously by default", type);
+    for (int type : {0, 4}) expect(!conform::vcall<bool>(mdl, mdl::GetAsyncLoad, type), "type %d has no asynchronous load", type);
+    expect(conform::vcall<void*>(dataCache, dc::FindSection, "ModelData") != nullptr, "the ModelData section exists after Init");
+    expect(conform::vcall<void*>(dataCache, dc::FindSection, "NoSuchSection") == nullptr, "an unknown section is null");
 
     for (void* object : {studio, mdl, dataCache}) conform::vcall<void>(object, appsystem::Shutdown);
     for (void* object : {studio, mdl, dataCache}) conform::vcall<void>(object, appsystem::Disconnect);
-    expect(*static_cast<void**>(module.symbol("cvar")) == &fakeCvar, "the exported cvar outlives Disconnect (stock only writes it in Connect)");
+    expect(*static_cast<void**>(module.symbol("cvar")) == fakeCvar.object(), "the exported cvar outlives Disconnect (stock only writes it in Connect)");
 }
 
 
@@ -398,6 +407,36 @@ void testStockScene(const Options& options) {
         expect(uncovered == 1, "the scene calls every slot but DataCache SetOptions (%d not called)", uncovered);
     }
 
+    // Our DLL on the same scene. Each pass runs a fresh copy of it (it keeps process-wide state); the settled replay
+    // compares everything but the slots changed on purpose, with notifications per handle.
+    section("our datacache.dll: the stock scene, settled");
+    for (const char* mode : {"synchronous (no job core)", "asynchronous (job core)"}) {
+        _putenv_s("G64_DC_MODE", mode[0] == 's' ? "0" : "");
+        const fs::path copy = options.scratch / ("ours_" + std::to_string(imageCounter) + ".dll");
+        std::error_code error;
+        fs::copy_file(options.ourDll, copy, fs::copy_options::overwrite_existing, error);
+        CacheInstance image;
+        if (error || !image.load(copy.string())) {
+            expect(false, "our datacache.dll did not load: %s", image.error().c_str());
+            continue;
+        }
+        ++imageCounter;
+        shim::Proxies proxies(nullptr, &context);
+        shim::NotifyProxy* notify = proxies.wrapNotify(nullptr);
+        CacheClient client;
+        shim::Replayer replayer(proxies.wrapMdl(image.mdl()), proxies.wrapStudio(image.studio()), proxies.wrapDataCache(image.dataCache()), notify,
+                                {reinterpret_cast<void*>(&factoryFunction), client.object()});
+        replayer.settleAsynchronousLoads();
+        replayer.run(trace);
+        std::printf("  %s: replayed %llu calls, %zu differences\n", mode, static_cast<unsigned long long>(replayer.calls()), replayer.mismatches().size());
+        for (size_t i = 0; i < replayer.mismatches().size() && i < 12; ++i) {
+            const shim::Mismatch& m = replayer.mismatches()[i];
+            std::printf("    DIFF #%llu iface %d slot %d: %s\n", static_cast<unsigned long long>(m.seq), m.iface, m.slot, m.detail.c_str());
+        }
+        expect(replayer.mismatches().empty(), "the stock scene replays on our DLL, %s, with 0 differences", mode);
+    }
+    _putenv_s("G64_DC_MODE", "");
+
     // Self test of the harness: each result-bearing slot is mutated in turn on the replay side; the first
     // difference must be reported on that slot.
     section("self test: mutated results are reported on their own slot");
@@ -430,7 +469,20 @@ void testStockScene(const Options& options) {
 
 }   // namespace
 
+// A crash in a replayed DLL is reported with its module and offset, to find the line in the PDB.
+LONG WINAPI reportCrash(EXCEPTION_POINTERS* info) {
+    HMODULE module = nullptr;
+    char name[MAX_PATH] = {};
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCSTR>(info->ExceptionRecord->ExceptionAddress), &module);
+    GetModuleFileNameA(module, name, MAX_PATH);
+    std::printf("CRASH %08lx at %s + 0x%llx\n", info->ExceptionRecord->ExceptionCode, name,
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress) - reinterpret_cast<uintptr_t>(module)));
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int main(int argc, char** argv) {
+    SetUnhandledExceptionFilter(&reportCrash);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Options options;
     options.scratch = scratchDirectory();
@@ -446,6 +498,7 @@ int main(int argc, char** argv) {
         else if (arg == "--models" && i + 1 < argc) options.models = static_cast<size_t>(std::atoi(argv[++i]));
     }
 
+    LoadLibraryA((exeDir / "gthruster64_core.dll").string().c_str());   // the job core our DLL finds by module name
     testOurDll(options);
     testStockScene(options);
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

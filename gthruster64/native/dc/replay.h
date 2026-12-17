@@ -54,6 +54,12 @@ public:
         notify_->sinkUser = this;
     }
 
+    // Settled replay (docs/datacache-rewrite.md 5.2): the target loads asynchronously. A getter that answers null
+    // where the recording has data is asked again after FinishPendingLoads; the keys of SetAsyncLoad stay on;
+    // notifications are compared in order per handle, not across handles; the slots whose results the rewrite
+    // changes on purpose (GetAsyncLoad, SetAsyncLoad, the data cache's Flush) are not compared.
+    void settleAsynchronousLoads() { settled_ = true; }
+
     void run(const conform::Trace& trace);
 
     const std::vector<Mismatch>& mismatches() const { return mismatches_; }
@@ -93,6 +99,17 @@ private:
     }
 
     void compareNotify(const conform::Rec& rec);
+    void compareSettledNotifications();
+
+    template <int I, int S>
+    static constexpr bool isGetterThatMayPend() {
+        return I == kIfaceMdl && (S == mdl::GetVertexData || S == mdl::GetHardwareData || S == mdl::GetAnimBlock || S == mdl::GetVCollide ||
+                                  S == mdl::GetVCollideScaled || S == mdl::GetVCollideEx || S == mdl::GetVCollideSize);
+    }
+    template <int I, int S>
+    static constexpr bool isChangedOnPurpose() {
+        return (I == kIfaceMdl && (S == mdl::GetAsyncLoad || S == mdl::SetAsyncLoad)) || (I == kIfaceDataCache && S == datacache::Flush);
+    }
     void report(const conform::Rec& rec, std::string detail) {
         mismatches_.push_back({rec.seq, rec.iface(), rec.slot(), std::move(detail)});
     }
@@ -106,6 +123,8 @@ private:
     std::deque<NotifyEvent> events_;
     std::vector<Mismatch> mismatches_;
     uint64_t calls_ = 0;
+    bool settled_ = false;
+    std::map<int, std::vector<std::pair<int, int>>> expectedNotes_;   // handle -> (slot, type) as recorded
     uint64_t perSlot_[8][kMdlCacheSlotCount] = {};
 };
 
@@ -182,16 +201,30 @@ void Replayer::call(const conform::Rec& rec, R (*)(A...)) {
         std::printf(" ) -> scalar %lld ptr %d image %d/%llu text %s\n", static_cast<long long>(expected.scalar), expected.hasPointer && expected.pointerValue != 0,
                     expected.image.present, static_cast<unsigned long long>(expected.image.size), expected.hasText ? expected.text.c_str() : "-");
     }
+    if constexpr (I == kIfaceMdl && S == mdl::SetAsyncLoad) {
+        if (settled_) std::get<1>(args) = true;
+    }
     Shim& target = *targets_[I];
-    Outcome fresh;
-    if constexpr (std::is_void_v<R>) {
-        std::apply([&](A... a) { conform::vcall<void>(target.object(), S, a...); }, args);
-        fresh = std::apply([&](A... a) { return observeOutcome<I, S, int>(target, 0, a...); }, args);
-    } else {
-        const R result = std::apply([&](A... a) { return conform::vcall<R>(target.object(), S, a...); }, args);
-        fresh = std::apply([&](A... a) { return observeOutcome<I, S>(target, result, a...); }, args);
+    const auto invoke = [&]() {
+        if constexpr (std::is_void_v<R>) {
+            std::apply([&](A... a) { conform::vcall<void>(target.object(), S, a...); }, args);
+            return std::apply([&](A... a) { return observeOutcome<I, S, int>(target, 0, a...); }, args);
+        } else {
+            const R result = std::apply([&](A... a) { return conform::vcall<R>(target.object(), S, a...); }, args);
+            return std::apply([&](A... a) { return observeOutcome<I, S>(target, result, a...); }, args);
+        }
+    };
+    Outcome fresh = invoke();
+    if constexpr (isGetterThatMayPend<I, S>()) {
+        if (settled_ && !expected.sameAs(fresh)) {
+            conform::vcall<void>(target.object(), mdl::FinishPendingLoads);
+            fresh = invoke();
+        }
+    }
+    if constexpr (!std::is_void_v<R>) {
         if (expected.hasPointer && expected.pointerValue != 0) pointers_[expected.pointerValue] = fresh.pointerValue;
     }
+    if (settled_ && isChangedOnPurpose<I, S>()) return;
     if (!expected.sameAs(fresh)) {
         std::ostringstream text;
         text << differingPart(expected, fresh) << " differs: recorded scalar " << expected.scalar << " size "
@@ -205,6 +238,11 @@ inline void Replayer::compareNotify(const conform::Rec& rec) {
     conform::RecReader rd(rec);
     const int type = static_cast<int>(rd.nextInt());
     const int handle = static_cast<int>(rd.nextInt());
+    if (g_dumpReplay) std::printf("    notify::%s( %d %d )\n", notifySlotName(rec.slot()), type, handle);
+    if (settled_) {
+        expectedNotes_[handle].push_back({rec.slot(), type});
+        return;
+    }
     if (events_.empty()) {
         report(rec, "notification missing in the replay: type " + std::to_string(type) + " handle " + std::to_string(handle));
         return;
@@ -215,6 +253,26 @@ inline void Replayer::compareNotify(const conform::Rec& rec) {
         report(rec, "notification differs: recorded type " + std::to_string(type) + " handle " + std::to_string(handle) +
                         ", replayed slot " + std::to_string(seen.slot) + " type " + std::to_string(seen.type) + " handle " +
                         std::to_string(seen.handle));
+}
+
+inline void Replayer::compareSettledNotifications() {
+    std::map<int, std::vector<std::pair<int, int>>> seen;
+    for (const NotifyEvent& event : events_) seen[event.handle].push_back({event.slot, event.type});
+    events_.clear();
+    const auto describe = [](const std::vector<std::pair<int, int>>& list) {
+        std::string text;
+        for (const auto& [slot, type] : list) text += std::string(slot == notify::OnDataLoaded ? "L" : "U") + std::to_string(type) + " ";
+        return text;
+    };
+    std::map<int, bool> handles;
+    for (const auto& entry : expectedNotes_) handles[entry.first] = true;
+    for (const auto& entry : seen) handles[entry.first] = true;
+    for (const auto& entry : handles) {
+        if (expectedNotes_[entry.first] != seen[entry.first])
+            mismatches_.push_back({0, kIfaceNotify, 0, "handle " + std::to_string(entry.first) + " notifications: recorded " + describe(expectedNotes_[entry.first]) +
+                                                           ", replayed " + describe(seen[entry.first])});
+    }
+    expectedNotes_.clear();
 }
 
 inline void Replayer::run(const conform::Trace& trace) {
@@ -235,6 +293,10 @@ inline void Replayer::run(const conform::Trace& trace) {
         ++calls_;
         ++perSlot_[iface][slot];
         fn(*this, rec);
+    }
+    if (settled_) {
+        compareSettledNotifications();
+        return;
     }
     for (const NotifyEvent& extra : events_)
         mismatches_.push_back({0, kIfaceNotify, extra.slot,

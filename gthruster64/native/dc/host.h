@@ -172,6 +172,7 @@ inline std::vector<RegisteredCommand>& registeredCommands() {
 }
 
 inline int fakeAllocateDllIdentifier(void*) { return 1; }
+inline void fakeUnregisterConCommands(void*, int) {}
 
 // Slot 33 is FindVar (the stock DLL looks up "developer"); no variable exists.
 inline void* fakeFindVar(void*, const char*) { return nullptr; }
@@ -195,6 +196,7 @@ public:
     FakeCvar() {
         cvar_.set(5, reinterpret_cast<void*>(&fakeAllocateDllIdentifier));
         cvar_.set(6, reinterpret_cast<void*>(&fakeRegisterConCommand));
+        cvar_.set(8, reinterpret_cast<void*>(&fakeUnregisterConCommands));
         cvar_.set(33, reinterpret_cast<void*>(&fakeFindVar));
     }
     void* object() { return cvar_.object(); }

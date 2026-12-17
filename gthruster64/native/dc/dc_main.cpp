@@ -1,20 +1,17 @@
 // The binary face of our datacache.dll: CreateInterface, the `cvar` data export, and the three interface objects
 // with their stock slot counts (VDataCache003 15, MDLCache004 46, VStudioDataCache005 7).
 //
-// Phase 1 implements the IAppSystem slots of each object (Connect, Disconnect, QueryInterface, Init, Shutdown)
-// with the stock contract (docs/gmod-datacache.md 1.3, 2.1, 4). Every other slot reports once and returns 0
-// (null, false, no-op); the data path arrives in phases 2 and 3. The DLL exports no G64TestedBuilds, so the
-// redirect loader refuses to load it in the game.
-//
 // Objects: the stock DLL serves VStudioDataCache005 as the MDLCache object plus 16 with thunks that adjust
-// `this`. We serve three separate objects instead; nothing outside the DLL can tell, because every caller
-// holds the interface pointer it was given and never converts between them.
-#include "gmod/imdlcache_gmod.h"
-#include "../fs/report.h"
+// `this`. We serve three separate objects instead; nothing outside the DLL can tell, because every caller holds
+// the interface pointer it was given and never converts between them (docs/datacache-rewrite.md 9). Every slot
+// forwards to the one MdlCache or DataCache of the process.
+//
+// The DLL exports no G64TestedBuilds, so the redirect loader refuses to load it in the game until the gate of
+// phase 6 passes.
+#include "data_cache.h"
+#include "mdl_cache.h"
 
-#include <atomic>
 #include <cstring>
-#include <utility>
 
 // The stock DLL exports the engine's ICvar pointer (docs 1.4). Connect writes it; other modules read it.
 extern "C" __declspec(dllexport) void* cvar;
@@ -22,137 +19,154 @@ extern "C" __declspec(dllexport) void* cvar;
 namespace g64dc {
 namespace {
 
-using CreateInterfaceFn = void* (*)(const char* name, int* returnCode);
-
 constexpr int kInitOk = 1;           // InitReturnVal_t::INIT_OK
 constexpr int kInterfaceOk = 0;      // IFACE_OK
 constexpr int kInterfaceFailed = 1;  // IFACE_FAILED
-
-// The interfaces connected from the host's factory. Stock connects a long tier list (docs 4); these are the
-// ones its code calls, and the first four are the ones whose absence makes Connect fail.
-struct HostInterfaces {
-    void* cvar = nullptr;
-    void* fileSystem = nullptr;
-    void* materialSystem = nullptr;
-    void* hardwareConfig = nullptr;
-    void* queuedLoader = nullptr;
-    void* studioRender = nullptr;
-    void* physicsCollision = nullptr;
-
-    bool complete() const { return hardwareConfig && physicsCollision && studioRender && materialSystem; }
-};
-
-HostInterfaces g_host;
-
-void* g_mdlCacheObject;
-void* g_studioDataCacheObject;
-void* g_dataCacheObject;
-
-enum class Face { DataCache, MdlCache, StudioDataCache };
-
-const char* slotName(Face face, int slot) {
-    switch (face) {
-    case Face::DataCache: return dataCacheSlotName(slot);
-    case Face::MdlCache: return mdlSlotName(slot);
-    case Face::StudioDataCache: return studioSlotName(slot);
-    }
-    return "?";
-}
-
-const char* faceName(Face face) {
-    switch (face) {
-    case Face::DataCache: return kDataCacheName;
-    case Face::MdlCache: return kMdlCacheName;
-    case Face::StudioDataCache: return kStudioDataCacheName;
-    }
-    return "?";
-}
-
-// ---------------------------------------------------------------------------------------------
-// Slots that are not implemented yet: report the slot once, return zero.
-
-constexpr int kMaxSlots = kMdlCacheSlotCount;
-std::atomic<bool> g_reported[3][kMaxSlots];
-
-template <Face F, int Slot>
-int64_t unimplementedSlot() {
-    if (!g_reported[static_cast<int>(F)][Slot].exchange(true))
-        g64fs::report("datacache: slot %d (%s) of %s is not implemented in this build\n", Slot, slotName(F, Slot), faceName(F));
-    return 0;
-}
-
-template <Face F, int... Slots>
-void fillUnimplemented(void** vtable, std::integer_sequence<int, Slots...>) {
-    ((vtable[Slots] = reinterpret_cast<void*>(&unimplementedSlot<F, Slots>)), ...);
-}
-
-// ---------------------------------------------------------------------------------------------
-// IAppSystem
-
-void* queryInterface(const char* name) {
-    if (!name) return nullptr;
-    if (!std::strcmp(name, kMdlCacheName)) return g_mdlCacheObject;
-    if (!std::strcmp(name, kStudioDataCacheName)) return g_studioDataCacheObject;
-    if (!std::strcmp(name, kDataCacheName)) return g_dataCacheObject;
-    return nullptr;
-}
-
-void* ask(CreateInterfaceFn factory, const char* name) { return factory(name, nullptr); }
-
-bool connect(void*, CreateInterfaceFn factory) {
-    if (!factory) return false;
-    g_host.cvar = ask(factory, "VEngineCvar004");
-    ::cvar = g_host.cvar;
-    g_host.fileSystem = ask(factory, "VFileSystem022");
-    g_host.materialSystem = ask(factory, "VMaterialSystem080");
-    g_host.hardwareConfig = ask(factory, "MaterialSystemHardwareConfig012");
-    g_host.queuedLoader = ask(factory, "QueuedLoaderVersion004");
-    g_host.studioRender = ask(factory, "VStudioRender025");
-    g_host.physicsCollision = ask(factory, "VPhysicsCollision007");
-    return g_host.complete();
-}
-
-void disconnect(void*) { g_host = HostInterfaces(); }
-void* queryInterfaceSlot(void*, const char* name) { return queryInterface(name); }
-int init(void*) { return kInitOk; }
-void shutdown(void*) {}
-
-// ---------------------------------------------------------------------------------------------
-// The vtables
-
-void* g_dataCacheVtable[kDataCacheSlotCount];
-void* g_mdlCacheVtable[kMdlCacheSlotCount];
-void* g_studioDataCacheVtable[kStudioDataCacheSlotCount];
 
 struct InterfaceObject {
     void** vtable;
 };
 
-InterfaceObject g_dataCache = {g_dataCacheVtable};
-InterfaceObject g_mdlCache = {g_mdlCacheVtable};
-InterfaceObject g_studioDataCache = {g_studioDataCacheVtable};
+void* g_dataCacheVtable[kDataCacheSlotCount];
+void* g_mdlCacheVtable[kMdlCacheSlotCount];
+void* g_studioDataCacheVtable[kStudioDataCacheSlotCount];
 
-void setAppSystemSlots(void** vtable) {
+InterfaceObject g_dataCacheObject = {g_dataCacheVtable};
+InterfaceObject g_mdlCacheObject = {g_mdlCacheVtable};
+InterfaceObject g_studioDataCacheObject = {g_studioDataCacheVtable};
+
+// Turns a member function into a vtable entry: the interface object is ignored, the process-wide cache is used.
+template <auto Method, class Owner>
+struct Slot;
+template <class Owner, class R, class... A, R (Owner::*Method)(A...)>
+struct Slot<Method, Owner> {
+    static R call(void*, A... args) { return (instance().*Method)(args...); }
+    static Owner& instance();
+};
+template <class Owner, class R, class... A, R (Owner::*Method)(A...)>
+Owner& Slot<Method, Owner>::instance() {
+    if constexpr (std::is_same_v<Owner, MdlCache>) return modelCache();
+    else return dataCache();
+}
+
+template <auto Method>
+void* mdlSlot() { return reinterpret_cast<void*>(&Slot<Method, MdlCache>::call); }
+template <auto Method>
+void* dataSlot() { return reinterpret_cast<void*>(&Slot<Method, DataCache>::call); }
+
+// ---------------------------------------------------------------------------------------------
+// IAppSystem. The three objects are connected and initialised one after the other; the process-wide cache
+// connects on the first Connect and disconnects on the last Disconnect.
+
+int g_connected;
+
+void* queryInterface(const char* name) {
+    if (!name) return nullptr;
+    if (!std::strcmp(name, kMdlCacheName)) return &g_mdlCacheObject;
+    if (!std::strcmp(name, kStudioDataCacheName)) return &g_studioDataCacheObject;
+    if (!std::strcmp(name, kDataCacheName)) return &g_dataCacheObject;
+    return nullptr;
+}
+
+bool connect(void*, void* factory) {
+    if (!factory) return false;
+    if (g_connected == 0) {
+        ::cvar = reinterpret_cast<MdlCache::FactoryFn>(factory)("VEngineCvar004", nullptr);
+        if (!modelCache().connect(reinterpret_cast<MdlCache::FactoryFn>(factory))) return false;
+    }
+    ++g_connected;
+    return true;
+}
+
+void disconnect(void*) {
+    if (g_connected > 0 && --g_connected == 0) modelCache().disconnect();
+}
+
+void* queryInterfaceSlot(void*, const char* name) { return queryInterface(name); }
+
+int initDataCache(void*) {
+    dataCache().init();
+    return kInitOk;
+}
+int initMdlCache(void*) { return modelCache().init(); }
+int initStudioDataCache(void*) { return kInitOk; }
+
+void shutdownDataCache(void*) { dataCache().shutdown(); }
+void shutdownMdlCache(void*) { modelCache().shutdown(); }
+void shutdownStudioDataCache(void*) {}
+
+void setAppSystemSlots(void** vtable, int (*init)(void*), void (*shutdown)(void*)) {
     vtable[appsystem::Connect] = reinterpret_cast<void*>(&connect);
     vtable[appsystem::Disconnect] = reinterpret_cast<void*>(&disconnect);
     vtable[appsystem::QueryInterface] = reinterpret_cast<void*>(&queryInterfaceSlot);
-    vtable[appsystem::Init] = reinterpret_cast<void*>(&init);
-    vtable[appsystem::Shutdown] = reinterpret_cast<void*>(&shutdown);
+    vtable[appsystem::Init] = reinterpret_cast<void*>(init);
+    vtable[appsystem::Shutdown] = reinterpret_cast<void*>(shutdown);
 }
 
 // The vtables are filled by a static initialiser: a DLL needs them before anyone calls CreateInterface.
 struct VtableBuilder {
     VtableBuilder() {
-        fillUnimplemented<Face::DataCache>(g_dataCacheVtable, std::make_integer_sequence<int, kDataCacheSlotCount>());
-        fillUnimplemented<Face::MdlCache>(g_mdlCacheVtable, std::make_integer_sequence<int, kMdlCacheSlotCount>());
-        fillUnimplemented<Face::StudioDataCache>(g_studioDataCacheVtable,
-                                                 std::make_integer_sequence<int, kStudioDataCacheSlotCount>());
-        setAppSystemSlots(g_dataCacheVtable);
-        setAppSystemSlots(g_mdlCacheVtable);
-        setAppSystemSlots(g_studioDataCacheVtable);
-        g_dataCacheObject = &g_dataCache;
-        g_mdlCacheObject = &g_mdlCache;
-        g_studioDataCacheObject = &g_studioDataCache;
+        setAppSystemSlots(g_dataCacheVtable, &initDataCache, &shutdownDataCache);
+        setAppSystemSlots(g_mdlCacheVtable, &initMdlCache, &shutdownMdlCache);
+        setAppSystemSlots(g_studioDataCacheVtable, &initStudioDataCache, &shutdownStudioDataCache);
+
+        void** m = g_mdlCacheVtable;
+        m[mdl::SetCacheNotify] = mdlSlot<&MdlCache::setCacheNotify>();
+        m[mdl::FindMDL] = mdlSlot<&MdlCache::findMdl>();
+        m[mdl::AddRef] = mdlSlot<&MdlCache::addRef>();
+        m[mdl::Release] = mdlSlot<&MdlCache::release>();
+        m[mdl::GetRef] = mdlSlot<&MdlCache::getRef>();
+        m[mdl::GetStudioHdr] = mdlSlot<&MdlCache::getStudioHdr>();
+        m[mdl::GetHardwareData] = mdlSlot<&MdlCache::getHardwareData>();
+        m[mdl::GetVCollideScaled] = mdlSlot<&MdlCache::getVCollideScaled>();
+        m[mdl::GetVCollide] = mdlSlot<&MdlCache::getVCollide>();
+        m[mdl::GetAnimBlock] = mdlSlot<&MdlCache::getAnimBlock>();
+        m[mdl::GetVirtualModel] = mdlSlot<&MdlCache::getVirtualModel>();
+        m[mdl::GetAutoplayList] = mdlSlot<&MdlCache::getAutoplayList>();
+        m[mdl::GetVertexData] = mdlSlot<&MdlCache::getVertexData>();
+        m[mdl::TouchAllData] = mdlSlot<&MdlCache::touchAllData>();
+        m[mdl::SetUserData] = mdlSlot<&MdlCache::setUserData>();
+        m[mdl::GetUserData] = mdlSlot<&MdlCache::getUserData>();
+        m[mdl::IsErrorModel] = mdlSlot<&MdlCache::isErrorModel>();
+        m[mdl::FlushHandle] = mdlSlot<&MdlCache::flushHandle>();
+        m[mdl::FlushAll] = mdlSlot<&MdlCache::flushAll>();
+        m[mdl::GetModelName] = mdlSlot<&MdlCache::getModelName>();
+        m[mdl::GetVirtualModelFast] = mdlSlot<&MdlCache::getVirtualModelFast>();
+        m[mdl::BeginLock] = mdlSlot<&MdlCache::beginLock>();
+        m[mdl::EndLock] = mdlSlot<&MdlCache::endLock>();
+        m[mdl::GetFrameUnlockCounterPtrOld] = mdlSlot<&MdlCache::getFrameUnlockCounterPtrOld>();
+        m[mdl::FinishPendingLoads] = mdlSlot<&MdlCache::finishPendingLoads>();
+        m[mdl::GetVCollideEx] = mdlSlot<&MdlCache::getVCollideEx>();
+        m[mdl::GetVCollideSize] = mdlSlot<&MdlCache::getVCollideSize>();
+        m[mdl::GetAsyncLoad] = mdlSlot<&MdlCache::getAsyncLoad>();
+        m[mdl::SetAsyncLoad] = mdlSlot<&MdlCache::setAsyncLoad>();
+        m[mdl::BeginMapLoad] = mdlSlot<&MdlCache::beginMapLoad>();
+        m[mdl::EndMapLoad] = mdlSlot<&MdlCache::endMapLoad>();
+        m[mdl::MarkAsLoaded] = mdlSlot<&MdlCache::markAsLoaded>();
+        m[mdl::InitPreloadData] = mdlSlot<&MdlCache::initPreloadData>();
+        m[mdl::ShutdownPreloadData] = mdlSlot<&MdlCache::shutdownPreloadData>();
+        m[mdl::IsDataLoaded] = mdlSlot<&MdlCache::isDataLoaded>();
+        m[mdl::GetFrameUnlockCounterPtr] = mdlSlot<&MdlCache::getFrameUnlockCounterPtr>();
+        m[mdl::LockStudioHdr] = mdlSlot<&MdlCache::lockStudioHdr>();
+        m[mdl::UnlockStudioHdr] = mdlSlot<&MdlCache::unlockStudioHdr>();
+        m[mdl::PreloadModel] = mdlSlot<&MdlCache::preloadModel>();
+        m[mdl::ResetErrorModelStatus] = mdlSlot<&MdlCache::resetErrorModelStatus>();
+        m[mdl::MarkFrame] = mdlSlot<&MdlCache::markFrame>();
+
+        g_studioDataCacheVtable[studio::VerifyHeaders] = mdlSlot<&MdlCache::verifyHeaders>();
+        g_studioDataCacheVtable[studio::CacheVertexData] = mdlSlot<&MdlCache::cacheVertexData>();
+
+        void** d = g_dataCacheVtable;
+        d[datacache::SetSize] = dataSlot<&DataCache::setSize>();
+        d[datacache::SetOptions] = dataSlot<&DataCache::setOptions>();
+        d[datacache::SetSectionLimits] = dataSlot<&DataCache::setSectionLimits>();
+        d[datacache::GetStatus] = dataSlot<&DataCache::getStatus>();
+        d[datacache::AddSection] = dataSlot<&DataCache::addSection>();
+        d[datacache::RemoveSection] = dataSlot<&DataCache::removeSection>();
+        d[datacache::FindSection] = dataSlot<&DataCache::findSection>();
+        d[datacache::Purge] = dataSlot<&DataCache::purge>();
+        d[datacache::Flush] = dataSlot<&DataCache::flush>();
+        d[datacache::OutputReport] = dataSlot<&DataCache::outputReport>();
     }
 } g_vtableBuilder;
 
