@@ -265,6 +265,8 @@ private:
         const int startingByte = static_cast<int>(call.nextInt());
         const bool hadCustomAllocator = call.nextInt() != 0;
         const int flags = static_cast<int>(call.nextInt());
+        const bool growable = call.nextInt() != 0;
+        const int capacity = static_cast<int>(call.nextInt());
         const int putBefore = static_cast<int>(call.nextInt());
         const bool expectedResult = call.nextInt() != 0;
         const int expectedPut = static_cast<int>(call.nextInt());
@@ -273,22 +275,15 @@ private:
             ++result_.skippedOther;
             return false;
         }
-        constexpr size_t kHeadroom = 4096;   // a longer read than recorded must show as a difference, not as a fault
-        const size_t capacity = static_cast<size_t>(putBefore) + expectedData.size() + kHeadroom;
-        std::vector<unsigned char> memory(capacity, 0);
-        UtlBuf buffer = {};
-        buffer.mem = memory.data();
-        buffer.alloc = static_cast<int>(capacity);
-        buffer.grow = kUtlMemoryExternal;
+        // The buffer the caller had: the memory it allocated, growable or fixed as recorded, with the put position it had.
+        UtlBufHost buffer(static_cast<unsigned char>(flags), std::string(static_cast<size_t>(std::max({capacity, putBefore, 0})), '\0'), growable);
         buffer.put = putBefore;
-        buffer.maxPut = kUtlMaxPutUnset;
-        buffer.flags = static_cast<unsigned char>(flags);
         const bool result = vcall<bool>(fsBase_, B_ReadFile, nameNull ? nullptr : name.c_str(), pathNull ? nullptr : path.c_str(),
-                                        &buffer, maxBytes, startingByte, static_cast<void*>(nullptr));
+                                        static_cast<UtlBuf*>(&buffer), maxBytes, startingByte, static_cast<void*>(nullptr));
         expectInt("ret", expectedResult, result);
         expectInt("put", expectedPut, buffer.put);
-        const int produced = std::min(std::max(buffer.put - putBefore, 0), static_cast<int>(capacity) - putBefore);
-        expectBytes("data", dataNull, expectedData, memory.data() + putBefore, static_cast<size_t>(produced));
+        const int produced = std::min(std::max(buffer.put - putBefore, 0), std::max(buffer.alloc - putBefore, 0));
+        expectBytes("data", dataNull, expectedData, buffer.mem + putBefore, static_cast<size_t>(produced));
         return true;
     }
 
@@ -296,20 +291,16 @@ private:
         bool nameNull, pathNull, dataNull;
         const std::string name = call.nextString(&nameNull), path = call.nextString(&pathNull);
         const int flags = static_cast<int>(call.nextInt());
-        std::string content = call.nextBytes(&dataNull);
+        const std::string content = call.nextBytes(&dataNull);
         const bool expectedResult = call.nextInt() != 0;
         if (opts_.skipWrites) {
             ++result_.skippedOther;
             return false;
         }
-        UtlBuf buffer = {};
-        buffer.mem = dataNull ? nullptr : reinterpret_cast<unsigned char*>(&content[0]);
-        buffer.alloc = static_cast<int>(content.size());
-        buffer.grow = kUtlMemoryExternal;
+        UtlBufHost buffer(static_cast<unsigned char>(flags), content, false);
         buffer.put = static_cast<int>(content.size());
-        buffer.maxPut = kUtlMaxPutUnset;
-        buffer.flags = static_cast<unsigned char>(flags);
-        const bool result = vcall<bool>(fsBase_, B_WriteFile, nameNull ? nullptr : name.c_str(), pathNull ? nullptr : path.c_str(), &buffer);
+        const bool result = vcall<bool>(fsBase_, B_WriteFile, nameNull ? nullptr : name.c_str(), pathNull ? nullptr : path.c_str(),
+                                        static_cast<UtlBuf*>(&buffer));
         expectInt("ret", expectedResult, result);
         return true;
     }

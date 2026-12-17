@@ -414,3 +414,5 @@ and `SeekPut` and `AddNullTerminator` call it unconditionally (`call [rcx+0x30]`
 Our DLL calls the put-overflow function with `~newPut` after the read (always, as `SeekPut` does), with 1 to grow for the terminator (as `AddNullTerminator` does),
 and, where the stock DLL grows the memory with `EnsureCapacity`, with the missing byte count: the buffer's own overflow function then grows it with the engine's allocator,
 which this DLL does not share. So it needs the same non-null pointers. A fixed buffer that cannot grow makes ours return false; the stock DLL ends the process there.
+
+The conformance harness now has that buffer: `conform::UtlBufHost` (`conform/fsslots.h`) lays out the 64 bytes with an offset check for every field and installs overflow functions with the SDK's semantics (grow when growable, fail when fixed; the get overflow always fails). ReadFile/WriteFile are recorded on the stock DLL and replayed with 0 differences.
