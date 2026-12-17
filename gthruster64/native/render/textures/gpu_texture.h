@@ -38,7 +38,8 @@ public:
 
     // A shader view of mips firstMip..last. Only those mips need to hold data.
     void writeSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, uint32_t firstMip, bool srgb) const;
-    void writeRtv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, uint32_t mip = 0) const;
+    // The linear view, or the sRGB one where the format has it (draws with sRGB writes enabled).
+    void writeRtv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, uint32_t mip = 0, bool srgb = false) const;
     void writeDsv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination) const;
 
 private:

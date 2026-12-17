@@ -2,8 +2,9 @@
 // binds them by shader API handle like any other texture. sa12 owns the handle and the two descriptors of the
 // texture; the caller owns the resource's contents and writes the views into those descriptors.
 //
-// Imported resources stay in the COMMON state: the graphics queue reads them through implicit promotion and the
-// caller's copy queue writes them, so sa12 never issues a barrier for one.
+// Imported sampled resources stay in the COMMON state: the graphics queue reads them through implicit promotion and the
+// caller's copy queue writes them, so sa12 never issues a barrier for one. Imported render targets start in COMMON and
+// sa12 transitions them as it does its own.
 #pragma once
 #include <d3d12.h>
 
@@ -15,12 +16,23 @@ struct Sa12ImportInfo {
     int imageFormat;         // Valve's ImageFormat number, for the texture's reports
     uint8_t minFilter, magFilter;   // ShaderTexFilterMode_t
     uint8_t wrap[3];                // ShaderTexWrapMode_t
+    // Render targets: a texture that is drawn into gets its views from the caller too, and sa12 transitions its
+    // resource between the target state and the shader-resource state like one of its own render targets.
+    uint8_t target;                 // Sa12TargetKind
+    int srvFormat;                  // DXGI_FORMAT of the linear shader view, which the copy calls read
+    int rtvFormat, rtvSrgbFormat;   // DXGI_FORMAT of the colour views (target == Sa12Colour)
+    int dsvFormat;                  // DXGI_FORMAT of the depth view (target == Sa12Depth)
 };
+
+enum Sa12TargetKind : uint8_t { Sa12Sampled = 0, Sa12Colour = 1, Sa12Depth = 2 };
 
 // Where the caller writes the shader views of an imported texture.
 struct Sa12ImportedViews {
     D3D12_CPU_DESCRIPTOR_HANDLE linear;
     D3D12_CPU_DESCRIPTOR_HANDLE srgb;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvLinear;   // colour targets
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvSrgb;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv;         // depth targets
 };
 
 extern "C" {

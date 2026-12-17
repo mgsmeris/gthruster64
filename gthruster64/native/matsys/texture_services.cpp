@@ -36,6 +36,15 @@ Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTextu
         else if (flags & kTextureFlagAnisotropic) info.minFilter = kFilterAnisotropic;
         else info.minFilter = (flags & kTextureFlagTrilinear) ? kFilterLinearMipLinear : kFilterLinearMipNearest;
     }
+    info.srvFormat = static_cast<int>(gpu.desc().format.view);
+    if (gpu.desc().depthStencil) {
+        info.target = Sa12Depth;
+        info.dsvFormat = static_cast<int>(gpu.desc().depthView);
+    } else if (gpu.desc().renderTarget) {
+        info.target = Sa12Colour;
+        info.rtvFormat = static_cast<int>(gpu.desc().format.view);
+        info.rtvSrgbFormat = static_cast<int>(gpu.desc().format.viewSrgb != DXGI_FORMAT_UNKNOWN ? gpu.desc().format.viewSrgb : gpu.desc().format.view);
+    }
     info.wrap[0] = (flags & g64tex::VtfFlag::ClampS) ? kWrapClamp : kWrapRepeat;
     info.wrap[1] = (flags & g64tex::VtfFlag::ClampT) ? kWrapClamp : kWrapRepeat;
     info.wrap[2] = (flags & g64tex::VtfFlag::ClampU) ? kWrapClamp : kWrapRepeat;
@@ -72,10 +81,24 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
 
     g64tex::TextureView view = source.view(frameIndex);
     if (!view.gpu) view = system_.standIn(g64tex::StandInKind::Texture2D);   // the header is not read yet: its type is unknown
+    return bind(source, frameIndex, view);
+}
 
+ShaderApiTextureHandle StreamingTextureServices::apiDepthHandle(ITexture* texture) {
+    g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+    if (!front || !front->texture().depthTexture()) return 0;
+    g64tex::Texture& source = front->texture();
+    g64tex::TextureView view;
+    view.gpu = source.depthTexture();
+    view.standIn = false;
+    view.version = source.view(0).version;   // changes when a resize recreates the buffers
+    return bind(source, kDepthKey, view);
+}
+
+ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view) {
     auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
     if (textureIsNew) source.addRef();   // keeps the texture alive for as long as sa12 holds handles over its resources
-    auto [entry, isNew] = textureEntry->second.try_emplace(frameIndex);
+    auto [entry, isNew] = textureEntry->second.try_emplace(frameKey);
     Binding& binding = entry->second;
     if (isNew) {
         if (!importView(source, view, binding)) {
@@ -120,6 +143,12 @@ void StreamingTextureServices::writeViews(const g64tex::GpuTexture& gpu, uint32_
     ID3D12Device* device = Sa12Device();
     gpu.writeSrv(device, views.linear, firstMip, false);
     gpu.writeSrv(device, views.srgb, firstMip, true);
+    if (gpu.desc().depthStencil) {
+        gpu.writeDsv(device, views.dsv);
+    } else if (gpu.desc().renderTarget) {
+        gpu.writeRtv(device, views.rtvLinear, 0, false);
+        gpu.writeRtv(device, views.rtvSrgb, 0, true);
+    }
 }
 
 void StreamingTextureServices::releaseUnusedHandles() {

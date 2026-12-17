@@ -31,13 +31,15 @@ struct RenderContextParts {
     TextureServices& textures;
 };
 
-class RenderContext final : public IMatRenderContext {
+class RenderContext final : public IMatRenderContext, public RenderTargetSource {
 public:
     explicit RenderContext(const RenderContextParts& parts);
 
     // Calls the context could not carry out (a feature that needs a later phase), by name, in the order first seen.
     const std::vector<std::string>& unsupportedCalls() const { return unsupportedNames_; }
     int renderDepth() const { return renderDepth_; }
+    // RenderTargetSource: the colour target `id` (0 to 3) of the top of the render target stack.
+    ITexture* renderTarget(int id) const override;
 
     void BeginRender() override;
     void EndRender() override;
@@ -245,6 +247,18 @@ private:
     void applyViewport(int x, int y, int width, int height);
 
     static constexpr int kRenderingParameters = 20;
+    static constexpr int kMaxRenderTargets = 4;
+
+    // One level of the render target stack: what SetRenderTarget and PushRenderTargetAndViewport replace together.
+    struct RenderTargetState {
+        ITexture* colour[kMaxRenderTargets] = {};
+        ITexture* depth = nullptr;   // an explicit depth texture; null takes the colour target's own or the shared buffer
+        int viewport[4] = {};
+    };
+    // Sends the top of the stack to the shader API and applies its viewport.
+    void commitRenderTargets();
+    void pushRenderTarget(ITexture* colour, ITexture* depth, int x, int y, int width, int height);
+    void textureSize(ITexture* texture, int& width, int& height) const;
 
     IShaderAPI& api_;
     IShaderDevice& device_;
@@ -255,8 +269,9 @@ private:
 
     int renderDepth_ = 0;
     ITexture* localCubemap_ = nullptr;
-    ITexture* renderTarget_ = nullptr;
-    int viewport_[4] = {};
+    std::vector<RenderTargetState> targets_;   // never empty: the bottom level is the back buffer
+    static constexpr int kFrameBufferCopies = 4;
+    ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     float depthRange_[2] = {0.0f, 1.0f};
     bool flashlightMode_ = false;
     bool heightClipping_ = false;

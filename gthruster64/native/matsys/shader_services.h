@@ -19,6 +19,8 @@ public:
     virtual ITexture* loadCubeMap(const char* name, int creationFlags) = 0;
     // The shader API handle of one frame and channel of a texture; 0 when it has none.
     virtual ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) = 0;
+    // The handle of a render target's own depth buffer, for the draws that target it; 0 for a texture without one.
+    virtual ShaderApiTextureHandle apiDepthHandle(ITexture* texture) = 0;
 };
 
 class MaterialShaderRuntime {

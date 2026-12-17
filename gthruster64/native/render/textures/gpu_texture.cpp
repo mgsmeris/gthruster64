@@ -51,9 +51,9 @@ void GpuTexture::writeSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE dest
     device->CreateShaderResourceView(resource_.Get(), &view, destination);
 }
 
-void GpuTexture::writeRtv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, uint32_t mip) const {
+void GpuTexture::writeRtv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination, uint32_t mip, bool srgb) const {
     D3D12_RENDER_TARGET_VIEW_DESC view = {};
-    view.Format = desc_.format.view;
+    view.Format = (srgb && desc_.format.viewSrgb != DXGI_FORMAT_UNKNOWN) ? desc_.format.viewSrgb : desc_.format.view;
     view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     view.Texture2D.MipSlice = mip;
     device->CreateRenderTargetView(resource_.Get(), &view, destination);

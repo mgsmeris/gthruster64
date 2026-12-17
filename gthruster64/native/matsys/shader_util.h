@@ -5,9 +5,18 @@
 #include "materialsystem/materialsystem_config.h"
 #include "shaderapi/ishaderutil.h"
 
+#include "clear_buffer_quad.h"
+#include "immediate_context.h"
 #include "lightmaps.h"
 
 namespace g64ms {
+
+// Who knows the render targets of the context that is drawing (IShaderUtil::GetRenderTargetEx).
+class RenderTargetSource {
+public:
+    virtual ~RenderTargetSource() = default;
+    virtual ::ITexture* renderTarget(int id) const = 0;
+};
 
 class ShaderUtil final : public IShaderUtil {
 public:
@@ -34,8 +43,8 @@ public:
     void NoteAnisotropicLevel(int level) override { anisotropicLevel_ = level; }
     bool InEditorMode() const override { return false; }
     ::MorphFormat_t GetBoundMorphFormat() override { return 0; }
-    ::ITexture* GetRenderTargetEx(int) override { return nullptr; }
-    void DrawClearBufferQuad(unsigned char, unsigned char, unsigned char, unsigned char, bool, bool, bool) override;
+    ::ITexture* GetRenderTargetEx(int id) override { return targets_ ? targets_->renderTarget(id) : nullptr; }
+    void DrawClearBufferQuad(unsigned char r, unsigned char g, unsigned char b, unsigned char a, bool clearColour, bool clearAlpha, bool clearDepth) override;
     bool OnDrawMesh(IMesh*, int, int) override { return true; }
     bool OnDrawMesh(IMesh*, CPrimList*, int) override { return true; }
     bool OnSetFlexMesh(IMesh*, IMesh*, int) override { return true; }
@@ -55,6 +64,9 @@ public:
 
     int anisotropicLevel() const { return anisotropicLevel_; }
     void setShaderApi(IShaderAPI* api) { api_ = api; }
+    // The pieces DrawClearBufferQuad and GetRenderTargetEx need; neither is owned.
+    void setClearBufferQuad(ClearBufferQuad* quad, ImmediateContext* context) { clearQuad_ = quad; clearContext_ = context; }
+    void setRenderTargetSource(const RenderTargetSource* source) { targets_ = source; }
     void setFlashlightMode(bool enabled) { flashlightMode_ = enabled; }
     // The cubemap TEXTURE_LOCAL_ENV_CUBEMAP binds: the one the map's env_cubemap entity nearest the surface chose.
     void setLocalCubemap(intptr_t handle) { localCubemap_ = handle; }
@@ -63,6 +75,9 @@ private:
     MaterialSystem_Config_t& config_;
     LightmapPages& lightmaps_;
     IShaderAPI* api_ = nullptr;
+    ClearBufferQuad* clearQuad_ = nullptr;
+    ImmediateContext* clearContext_ = nullptr;
+    const RenderTargetSource* targets_ = nullptr;
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;
     intptr_t localCubemap_ = 0;

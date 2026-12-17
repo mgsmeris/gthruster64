@@ -91,10 +91,9 @@ void ShaderUtil::GetLightmapDimensions(int* width, int* height) {
     *height = lightmaps_.pageHeight();
 }
 
-void ShaderUtil::DrawClearBufferQuad(unsigned char, unsigned char, unsigned char, unsigned char, bool, bool, bool) {
-    static bool reported = false;
-    if (!reported) Warn("ShaderUtil: DrawClearBufferQuad is not implemented; clears that need a quad are skipped\n");
-    reported = true;
+void ShaderUtil::DrawClearBufferQuad(unsigned char r, unsigned char g, unsigned char b, unsigned char a, bool clearColour, bool clearAlpha,
+                                     bool clearDepth) {
+    if (clearQuad_ && clearContext_) clearQuad_->draw(*clearContext_, r, g, b, a, clearColour, clearAlpha, clearDepth);
 }
 
 void ShaderUtil::GetStandardTextureDimensions(int* width, int* height, StandardTextureId_t id) {

@@ -355,7 +355,7 @@ public:
             Claim(l, t);
             for (int face = 0; face < t.faces; face++) for (int mip = 0; mip < t.mips; mip++) if (t.blank[t.Sub(mip, face)]) Zero(l, t, mip, face);
         }
-        if (t.state == s || !t.res || t.imported) return;
+        if (t.state == s || !t.res || (t.imported && !t.renderTarget && !t.depthTarget)) return;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = t.res.Get();
@@ -471,7 +471,26 @@ public:
         srvs.Collect(r->frame->Completed());
         t->srv = srvs.Take(2);
         if (t->srv == ~0u) return 0;
-        views = { srvs.At(t->srv), srvs.At(t->srv + 1) };
+        views = {};
+        views.linear = srvs.At(t->srv);
+        views.srgb = srvs.At(t->srv + 1);
+        t->dx.srv = DXGI_FORMAT(info.srvFormat);
+        if (info.target == Sa12Colour)
+        {
+            t->rtv = rtvs.Take(2);
+            if (t->rtv == ~0u) { srvs.Give(t->srv, 2, r->frame->Pending()); return 0; }
+            t->renderTarget = true;
+            t->dx.rtv = DXGI_FORMAT(info.rtvFormat); t->dx.srgb = DXGI_FORMAT(info.rtvSrgbFormat);
+            views.rtvLinear = rtvs.At(t->rtv); views.rtvSrgb = rtvs.At(t->rtv + 1);
+        }
+        else if (info.target == Sa12Depth)
+        {
+            t->dsv = dsvs.Take();
+            if (t->dsv == ~0u) { srvs.Give(t->srv, 2, r->frame->Pending()); return 0; }
+            t->depthTarget = true;
+            t->dx.dsv = DXGI_FORMAT(info.dsvFormat);
+            views.dsv = dsvs.At(t->dsv);
+        }
         transitions++;
         return Insert(std::move(t));
     }
@@ -484,13 +503,31 @@ public:
         if (fresh == ~0u) return false;
         srvs.Give(t->srv, 2, r->frame->Pending());
         t->srv = fresh;
+        views = {};
+        if (t->renderTarget)
+        {
+            const UINT freshRtv = rtvs.Take(2);
+            if (freshRtv == ~0u) return false;
+            rtvs.Give(t->rtv, 2);
+            t->rtv = freshRtv;
+            views.rtvLinear = rtvs.At(freshRtv); views.rtvSrgb = rtvs.At(freshRtv + 1);
+        }
+        else if (t->depthTarget)
+        {
+            const UINT freshDsv = dsvs.Take();
+            if (freshDsv == ~0u) return false;
+            dsvs.Give(t->dsv);
+            t->dsv = freshDsv;
+            views.dsv = dsvs.At(freshDsv);
+        }
         if (resource != t->res.Get())
         {
             r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
             t->res = resource;
+            t->state = D3D12_RESOURCE_STATE_COMMON;   // a new resource starts there
         }
         t->version++;
-        views = { srvs.At(fresh), srvs.At(fresh + 1) };
+        views.linear = srvs.At(fresh); views.srgb = srvs.At(fresh + 1);
         transitions++;
         return true;
     }

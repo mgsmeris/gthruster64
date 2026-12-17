@@ -55,6 +55,18 @@ void writeQuadVertex(MeshDesc_t& desc, VertexFormat_t format, int corner, float 
     }
 }
 
+// The quad of drawClipSpaceQuad: the same corner order as the pixel-space quad.
+void writeClipVertex(MeshDesc_t& desc, int corner, const uint8_t colour[4]) {
+    float* position = vertexElement(desc.m_pPosition, desc.m_VertexSize_Position, corner);
+    position[0] = (corner & 1) ? 1.0f : -1.0f;
+    position[1] = (corner >> 1) ? 1.0f : -1.0f;
+    position[2] = 1.0f;
+    if (desc.m_pColor) {   // D3DCOLOR order: blue, green, red, alpha
+        uint8_t* packed = vertexElement(desc.m_pColor, desc.m_VertexSize_Color, corner);
+        packed[0] = colour[2]; packed[1] = colour[1]; packed[2] = colour[0]; packed[3] = colour[3];
+    }
+}
+
 }   // namespace
 
 void ImmediateContext::setRenderTarget(intptr_t colorHandle, intptr_t depthHandle) {
@@ -115,6 +127,21 @@ void ImmediateContext::drawQuad(Material& material, float x, float y, float widt
     MeshDesc_t desc;
     mesh->LockMesh(kQuadVertices, kQuadIndices, desc);
     for (int corner = 0; corner < kQuadVertices; ++corner) writeQuadVertex(desc, format, corner, x, y, width, height);
+    for (int i = 0; i < kQuadIndices; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + kQuadTriangles[i]);
+    mesh->UnlockMesh(kQuadVertices, kQuadIndices, desc);
+    mesh->Draw();
+    ++drawCalls_;
+}
+
+void ImmediateContext::drawClipSpaceQuad(Material& material, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    bind(material);
+    if ((material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED) == 0) return;
+    IMesh* mesh = dynamicMesh();
+    mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+    MeshDesc_t desc;
+    mesh->LockMesh(kQuadVertices, kQuadIndices, desc);
+    const uint8_t colour[4] = {r, g, b, a};
+    for (int corner = 0; corner < kQuadVertices; ++corner) writeClipVertex(desc, corner, colour);
     for (int i = 0; i < kQuadIndices; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + kQuadTriangles[i]);
     mesh->UnlockMesh(kQuadVertices, kQuadIndices, desc);
     mesh->Draw();

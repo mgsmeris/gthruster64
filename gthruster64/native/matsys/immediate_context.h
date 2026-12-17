@@ -54,6 +54,10 @@ public:
     // vertex stream the material's format has (white colour, normal +z, texture coordinates 0..1, a tangent frame).
     void drawQuad(Material& material, float x, float y, float width, float height);
 
+    // Binds `material` and draws a quad over the whole render target in clip space (x and y from -1 to 1, z at the far
+    // plane) with one vertex colour: the draw behind DrawClearBufferQuad.
+    void drawClipSpaceQuad(Material& material, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+
     // Reads the bound render target back as RGBA8; waits for the GPU.
     void readPixels(int x, int y, int width, int height, uint8_t* rgba);
 

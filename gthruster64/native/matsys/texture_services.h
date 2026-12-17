@@ -22,6 +22,7 @@ public:
     ITexture* load(const char* name, const char* textureGroup, int creationFlags) override;
     ITexture* loadCubeMap(const char* name, int creationFlags) override;
     ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
+    ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
 
     // Deletes the shader API handles of textures that only this object still references, and drops that reference.
     void releaseUnusedHandles();
@@ -40,7 +41,11 @@ private:
     // The handles of one texture, by animation frame.
     using FrameBindings = std::map<uint32_t, Binding>;
 
+    // The frame key of a render target's separate depth buffer in a texture's bindings.
+    static constexpr uint32_t kDepthKey = 0xFFFFFFFFu;
+
     ITexture* front(g64tex::Texture* texture);
+    ShaderApiTextureHandle bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view);
     void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
     bool retargetView(const g64tex::TextureView& view, Binding& binding);
