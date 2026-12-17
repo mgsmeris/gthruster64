@@ -245,6 +245,18 @@ void CaseFileMissing(const Folders& f)
     redirect::Disarm();
 }
 
+void CaseNoBuildList(const Folders& f)
+{
+    printf("our file without a build list\n");
+    Check(BuildGame(f), "game folder built");
+    Check(gtl::CopyOver(f.fakeStock, gtl::Join(f.ours, Names[2])), "our shaderapidx9.dll has no G64TestedBuilds export");
+    Start(AllSwitches());
+    Check(ArmFor(f), "armed");
+    Check(WhichLoads(Call::LoadExA, StockPath(f, Names[2])) == StockFake, "shaderapidx9.dll stays the game's");
+    Check(LinesWith("has no readable G64TestedBuilds export") == 1, "logged once");
+    redirect::Disarm();
+}
+
 void CaseOriginalMode(const Folders& f)
 {
     printf("original mode\n");
@@ -279,6 +291,7 @@ int wmain()
     CaseOneSwitchOff(f);
     CaseWrongBuild(f);
     CaseFileMissing(f);
+    CaseNoBuildList(f);
     CaseOriginalMode(f);
 
     std::filesystem::remove_all(f.root);
