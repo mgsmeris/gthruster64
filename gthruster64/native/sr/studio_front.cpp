@@ -1,6 +1,7 @@
 #include "studio_front.h"
 
 #include "lighting.h"
+#include "triangles.h"
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +30,10 @@ constexpr float kAmbientAlpha = 1.0f;
 const Vec3 kAmbientDirections[kAmbientCubeSides] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 
 const BoneMatrix* asBones(const Matrix3x4* matrices) { return reinterpret_cast<const BoneMatrix*>(matrices); }
+
+bool openFiles(const PrepareInputs& inputs, MdlView* mdl, VvdView* vvd, VtxView* vtx, std::string* error) {
+    return mdl->open(inputs.mdl.get(), inputs.mdlSize, error) && vvd->open(inputs.vvd.get(), inputs.vvdSize, error) && vtx->open(inputs.vtx.get(), inputs.vtxSize, error);
+}
 
 bool openHeader(const void* studioHdr, MdlView* view) {
     const size_t length = static_cast<size_t>(static_cast<const MdlHeader*>(studioHdr)->length);
@@ -379,12 +384,28 @@ bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* st
     VtxView vtx;
     std::string error;
     ModelData data;
-    if (!mdl.open(inputs.mdl.get(), inputs.mdlSize, &error) || !vvd.open(inputs.vvd.get(), inputs.vvdSize, &error) ||
-        !vtx.open(inputs.vtx.get(), inputs.vtxSize, &error) || !prepareModel(mdl, vvd, vtx, inputs.options, &data, &error)) {
+    if (!openFiles(inputs, &mdl, &vvd, &vtx, &error) || !prepareModel(mdl, vvd, vtx, inputs.options, &data, &error)) {
         report("decals: the model could not be read again: " + error);
         return false;
     }
     model.decals = buildDecalGeometry(data, model, {static_cast<uint32_t>(mdl.header().flags), mdl.header().numFlexDesc});
+    return true;
+}
+
+bool StudioRenderFront::ensureTriangleGeometry(HardwareModel& model, const void* studioHdr) {
+    if (model.triangles) return true;
+    PrepareInputs inputs;
+    if (!attached() || !services_->files->inputs(studioHdr, nullptr, &inputs)) return false;
+    MdlView mdl;
+    VvdView vvd;
+    VtxView vtx;
+    std::string error;
+    auto geometry = std::make_shared<TriangleGeometry>();
+    if (!openFiles(inputs, &mdl, &vvd, &vtx, &error) || !buildTriangleGeometry(mdl, vvd, vtx, geometry.get(), &error)) {
+        report("GetTriangles: the model could not be read: " + error);
+        return false;
+    }
+    model.triangles = std::move(geometry);
     return true;
 }
 
@@ -452,7 +473,18 @@ void StudioRenderFront::GetPerfStats(DrawModelResults* results, const DrawModelI
     results->numMaterials = static_cast<int32_t>(model->materials.size());
 }
 
-void StudioRenderFront::GetTriangles(const DrawModelInfo&, Matrix3x4*, GetTrianglesOutput&) {}
+void StudioRenderFront::GetTriangles(const DrawModelInfo& info, Matrix3x4* boneToWorld, GetTrianglesOutput& out) {
+    if (!triangleMemory_.attach()) return;
+    StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
+    HardwareModel* model = hardware && info.studioHdr && hardware->numLods > 0 ? hardwareModelOf(hardware) : nullptr;
+    MdlView mdl;
+    if (!model || !boneToWorld || !openHeader(info.studioHdr, &mdl) || !ensureTriangleGeometry(*model, info.studioHdr)) {
+        releaseTriangles(&out, triangleMemory_);
+        return;
+    }
+    const TrianglesQuery query = {hardware->rootLod, hardware->numLods, info.lod, info.body, info.skin};
+    if (!getTriangles(mdl, *model, *model->triangles, query, asBones(boneToWorld), triangleMemory_, &out)) report("GetTriangles: the caller's vectors could not be grown");
+}
 
 int StudioRenderFront::GetMaterialList(void* studioHdr, int count, Material** materials) {
     MdlView mdl;

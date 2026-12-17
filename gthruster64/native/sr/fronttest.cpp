@@ -14,6 +14,7 @@
 #include "stock_dll.h"
 #include "studio_cvars.h"
 #include "studio_front.h"
+#include "triangles.h"
 #include "vec_math.h"
 
 #include <algorithm>
@@ -744,6 +745,37 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
     return log;
 }
 
+// Slot 43 through the front: the model is read once, a second call releases the first one's vectors, and the caller can free what it was given.
+void testFrontTriangles(const PackLibrary& library, const std::vector<std::string>& paths) {
+    EngineAllocator memory;
+    if (!memory.attach()) {
+        printf("triangles: tier0.dll is not loaded, the front's GetTriangles is not exercised\n");
+        return;
+    }
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene)) return;
+    const int numBones = reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones;
+    std::vector<BoneMatrix> bones(static_cast<size_t>(numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    auto out = std::make_unique<GetTrianglesOutput>();
+    std::memset(out.get(), 0, sizeof(GetTrianglesOutput));
+    rig.front.GetTriangles(info, reinterpret_cast<Matrix3x4*>(bones.data()), *out);
+    const int firstCount = out->batches.size;
+    size_t triangles = 0;
+    for (int b = 0; b < out->batches.size; ++b) triangles += static_cast<size_t>(static_cast<TrianglesBatch*>(out->batches.memory)[b].indices.size) / 3;
+    rig.front.GetTriangles(info, reinterpret_cast<Matrix3x4*>(bones.data()), *out);
+    printf("triangles: GetTriangles through the front: %d batches, %zu triangles\n", firstCount, triangles);
+    check(firstCount > 0 && triangles > 0, "GetTriangles fills the caller's batches");
+    check(out->batches.size == firstCount, "a second call replaces the first one's batches");
+    releaseTriangles(out.get(), memory);
+    if (out->batches.memory) memory.free(out->batches.memory);
+    rig.front.UnloadModel(&scene.hardware);
+}
+
 void testPasses(const PackLibrary& library, const std::vector<std::string>& paths) {
     size_t decalMeshes = 0, shadowOps = 0, plainDecals = 0, plainShadows = 0;
     const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::None, &plainDecals, &plainShadows);
@@ -878,6 +910,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> candidates;
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
+    testFrontTriangles(library, candidates);
 
     printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");
     return failures ? 1 : 0;

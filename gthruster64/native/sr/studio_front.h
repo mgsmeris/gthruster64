@@ -17,6 +17,7 @@
 #include "draw_request.h"
 #include "gmod/istudiorender_gmod.h"
 #include "studio_cvars.h"
+#include "triangles.h"
 
 #include <deque>
 #include <functional>
@@ -145,6 +146,7 @@ private:
     void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes);
     std::shared_ptr<DecalList> decalListOf(void* handle) const;
     bool ensureDecalGeometry(HardwareModel& model, const void* studioHdr);
+    bool ensureTriangleGeometry(HardwareModel& model, const void* studioHdr);
     void report(const std::string& message) const;
 
     ServiceProvider* provider_;
@@ -158,6 +160,7 @@ private:
     std::vector<ShadowCaster> shadows_;
     std::unordered_map<void*, std::shared_ptr<DecalList>> decalLists_;
     DecalRegistry decals_;
+    EngineAllocator triangleMemory_;
     int renderMeshCount_ = 0;
     RenderMesh renderMeshes_[kMaxRenderMeshes];
 };

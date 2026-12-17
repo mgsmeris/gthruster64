@@ -15,6 +15,7 @@
 namespace sr {
 
 struct DecalGeometry;
+struct TriangleGeometry;
 
 // A range of the LOD's geometry as the draw code sees it (blob-relative, see BlobRange).
 struct HwRange {
@@ -67,6 +68,7 @@ struct HardwareModel {
     std::vector<uint8_t> materialTranslucent;   // per texture: drawn in the translucent pass
     std::vector<uint8_t> materialNoDecal;       // per texture: decals skip meshes that use it
     std::shared_ptr<const DecalGeometry> decals;   // set when the model gets its first decal list (decals.h)
+    std::shared_ptr<const TriangleGeometry> triangles;   // set by the model's first GetTriangles (triangles.h)
     GeometryService* service = nullptr;
     // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
     int framePins = 0;
