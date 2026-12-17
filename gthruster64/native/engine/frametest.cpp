@@ -2,6 +2,8 @@
 //  1. the installed engine.dll, read from disk and never loaded: the site checks accept the known
 //     build and refuse a changed byte; the hook goes into a private copy of the image and comes out
 //     again; the limiter arithmetic matches the engine's instructions;
+//     The same for the sites the render-thread wait (vstdlib.dll, materialsystem.dll) and the bone
+//     passes (client.dll) hook;
 //  2. the loop against a fake engine and a fake scheduler: stage order, the limiter's wait,
 //     Lua entered by one thread at a time (the collector's real handover protocol), the
 //     two-frames-ahead limit, jobs finished within their frame, and shutdown.
@@ -16,8 +18,11 @@
 #include <mutex>
 #include <thread>
 #include <tuple>
+#include <string>
 #include <vector>
 #include "frame.h"
+#include "passjobs.h"
+#include "renderwait.h"
 
 struct lua_State;
 #include "../gcworker.h"
@@ -45,6 +50,8 @@ static unsigned char* MapImage(const wchar_t* path)
         memcpy(image + sec[i].VirtualAddress, file.data() + sec[i].PointerToRawData, min(sec[i].SizeOfRawData, sec[i].Misc.VirtualSize));
     return image;
 }
+
+static void TestRenderWaitSites(unsigned char* engineImage);
 
 static void TestEngineSites()
 {
@@ -85,7 +92,112 @@ static void TestEngineSites()
         Remove();
         Check(!memcmp(image + Frame, original, sizeof original) && CheckSites(image) == nullptr, "Remove restores the original bytes");
     }
+    TestRenderWaitSites(image);
     VirtualFree(image, 0, MEM_RELEASE);
+}
+
+static const wchar_t* const GameBin = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\";
+static std::wstring GamePath(const wchar_t* relative) { return std::wstring(GameBin) + relative; }
+
+// vstdlib.dll's thread pool (a fake object whose vtable is the image's) and materialsystem.dll's EndFrame.
+static void TestRenderWaitSites(unsigned char* engineImage)
+{
+    printf("render wait sites\n");
+    constexpr size_t PoolVtable = 0x37268, YieldWait = 0x89F0, EndFrame = 0x1ACE0, Slot = 11;
+    unsigned char* vstdlib = MapImage(GamePath(L"bin\\win64\\vstdlib.dll").c_str());
+    unsigned char* matsys = MapImage(GamePath(L"bin\\win64\\materialsystem.dll").c_str());
+    Check(vstdlib && matsys, "vstdlib.dll and materialsystem.dll read from disk");
+    if (!vstdlib || !matsys) return;
+    auto vtable = reinterpret_cast<void**>(vstdlib + PoolVtable);
+    vtable[Slot] = vstdlib + YieldWait;          // the file holds the preferred-base address; a loaded module holds this one
+    struct PoolObject { void** vtable; } object{ vtable };
+
+    Check(renderwait::CheckSites(vstdlib, matsys, &object) == nullptr, "the known builds are accepted");
+    for (size_t at : { YieldWait + 1, YieldWait + 0x40, YieldWait + 187 })
+    {
+        vstdlib[at] ^= 0x10;
+        Check(renderwait::CheckSites(vstdlib, matsys, &object) != nullptr, "a changed byte in YieldWait is refused");
+        vstdlib[at] ^= 0x10;
+    }
+    for (size_t at : { EndFrame, EndFrame + 0x300, EndFrame + 0x6FF })
+    {
+        matsys[at] ^= 0x10;
+        Check(renderwait::CheckSites(vstdlib, matsys, &object) != nullptr, "a changed byte in EndFrame is refused");
+        matsys[at] ^= 0x10;
+    }
+    vtable[Slot] = vstdlib + 0x8730;
+    Check(renderwait::CheckSites(vstdlib, matsys, &object) != nullptr, "another function in the slot is refused");
+    vtable[Slot] = vstdlib + YieldWait;
+    PoolObject other{ reinterpret_cast<void**>(vstdlib + 0x37330) };
+    Check(renderwait::CheckSites(vstdlib, matsys, &other) != nullptr, "a pool of another class is refused");
+    Check(renderwait::CheckSites(vstdlib, matsys, nullptr) != nullptr, "no pool is refused");
+
+    // the hook needs the frame loop's window: refused without it, goes in and comes out with it
+    Check(renderwait::Install(vstdlib, matsys, &object, GetCurrentThreadId()) != nullptr, "without the frame loop nothing is hooked");
+    G64Core core{};
+    DWORD old;
+    VirtualProtect(engineImage, 0x1000, PAGE_EXECUTE_READWRITE, &old);
+    const char* why = Install(engineImage, &core, IdleWork{});
+    Check(why == nullptr, why ? why : "the frame loop goes in");
+    if (!why)
+    {
+        Check(renderwait::Install(vstdlib, matsys, &object, GetCurrentThreadId()) == nullptr && vtable[Slot] != vstdlib + YieldWait,
+              "the slot points to the hook");
+        Check(renderwait::Install(vstdlib, matsys, &object, GetCurrentThreadId()) != nullptr, "a second install is refused");
+        renderwait::Remove();
+        Check(vtable[Slot] == vstdlib + YieldWait, "Remove puts the original back");
+        Remove();
+    }
+    VirtualFree(vstdlib, 0, MEM_RELEASE);
+    VirtualFree(matsys, 0, MEM_RELEASE);
+}
+
+static void TestPassSites()
+{
+    printf("client.dll bone pass site\n");
+    constexpr size_t ParallelProcess = 0x1A51B0;
+    unsigned char* client = MapImage(GamePath(L"garrysmod\\bin\\win64\\client.dll").c_str());
+    Check(client != nullptr, "client.dll read from disk");
+    if (!client) return;
+    Check(passjobs::CheckSites(client) == nullptr, "the known build is accepted");
+    for (size_t at : { ParallelProcess, ParallelProcess + 0x100, ParallelProcess + 549 })
+    {
+        client[at] ^= 0x10;
+        Check(passjobs::CheckSites(client) != nullptr, "a changed byte is refused");
+        client[at] ^= 0x10;
+    }
+    DWORD old;
+    VirtualProtect(client, 0x1000, PAGE_EXECUTE_READWRITE, &old);
+    G64Core core{};
+    core.size = sizeof core; core.Workers = [] { return 2; };
+    core.Submit = [](G64JobFn, void*, G64Priority, G64Counter*) {}; core.Wait = [](G64Counter*, G64Priority) {};
+    unsigned char original[5]; memcpy(original, client + ParallelProcess, sizeof original);
+    const char* why = passjobs::Install(client, &core);
+    Check(why == nullptr, why ? why : "the hook goes into the private copy");
+    if (!why)
+    {
+        Check(client[ParallelProcess] == 0xE9, "the function starts with a relative jump");
+        Check(passjobs::Install(client, &core) != nullptr, "a second install is refused");
+        passjobs::Remove();
+        Check(!memcmp(client + ParallelProcess, original, sizeof original) && passjobs::CheckSites(client) == nullptr, "Remove restores the original bytes");
+    }
+    VirtualFree(client, 0, MEM_RELEASE);
+}
+
+static void TestDiagnosticGate()
+{
+    printf("file system diagnostic gate\n");
+    alignas(8) unsigned char convar[0x100] = {};
+    Check(!FileSystemDiagnosticOn(convar), "value 0, no override: off");
+    int one = 1; memcpy(convar + 0x58, &one, 4);
+    Check(FileSystemDiagnosticOn(convar), "value 1: on");
+    memset(convar + 0x58, 0, 4);
+    const unsigned char empty[] = "", text[] = "1";
+    const unsigned char* p = empty; memcpy(convar + 0x78, &p, sizeof p);
+    Check(!FileSystemDiagnosticOn(convar), "an empty override reads the int value");
+    p = text; memcpy(convar + 0x78, &p, sizeof p);
+    Check(FileSystemDiagnosticOn(convar), "a string override counts as on");
+    Check(FileSystemDiagnosticOn(nullptr), "no convar yet counts as on");
 }
 
 static void TestLimiterArithmetic()
@@ -142,7 +254,7 @@ static void Stop() { g_stop = true; for (auto& t : g_threads) t.join(); g_thread
 static const G64Core& Table()
 {
     static G64Core core{};
-    core.size = sizeof core; core.Submit = Submit; core.Wait = Wait;
+    core.size = sizeof core; core.Workers = [] { return 2; }; core.Submit = Submit; core.Wait = Wait;
     return core;
 }
 }
@@ -171,6 +283,11 @@ struct FakeEngine
     uint64_t lastFrame = 0;
     std::atomic<uint64_t> rendered{ 0 };
     uint64_t maxAhead = 0;
+    IdleWindow* idle = nullptr;                  // the render-thread wait goes through it
+    std::atomic<int> passItems{ 0 }, passOverlaps{ 0 }, passBegins{ 0 };
+    int passItemsPerFrame = 0;
+    bool passResultsComplete = true;
+    uint64_t renderWaits = 0;
 };
 
 // The collector's real handover, with a step that checks nobody else is in Lua.
@@ -196,6 +313,24 @@ static bool FakeDue(void* c, float frameTime) { auto e = static_cast<FakeEngine*
 static float FakeNegative(void*) { return 0.01f; }
 static void FakeBegin(void* c, float) { static_cast<FakeEngine*>(c)->events.push_back(FakeEngine::Begin); }
 static void FakeJob(void* c) { Spin(200); static_cast<FakeEngine*>(c)->jobsDone++; }
+// A bone pass: items run on the scheduler's workers and the game thread; the results are read after the join.
+static void FakePassWork(void** item)
+{
+    auto e = static_cast<FakeEngine*>(*item);
+    if (fakelua::g_inStep.load()) e->passOverlaps++;             // a collector step while a pass runs
+    Spin(20);
+    e->passItems++;
+}
+static void FakePassBegin() { fakelua::g_engine->passBegins++; }
+static void FakePass(FakeEngine* e)
+{
+    static std::vector<void*> items;
+    items.assign(e->passItemsPerFrame, e);
+    const int before = e->passItems;
+    static const passjobs::Processor processor{ FakePassWork, FakePassBegin, nullptr };
+    passjobs::RunPass(fakecore::Table(), 2, processor, items.data(), static_cast<uint32_t>(items.size()), 0x7FFFFFFF);
+    e->passResultsComplete &= e->passItems - before == e->passItemsPerFrame;     // joined before the results are read
+}
 static void FakeStages(void* c, uint64_t frame, float)
 {
     auto e = static_cast<FakeEngine*>(c);
@@ -207,6 +342,8 @@ static void FakeStages(void* c, uint64_t frame, float)
     for (int i = 0; i < e->jobsPerFrame; i++) e->jobs->Submit(FakeJob, e);
     Spin(300);
     e->gameInLua--;
+    if (e->passItemsPerFrame) FakePass(e);
+    if (e->idle) { e->renderWaits++; e->idle->Around(2.0, [] { Spin(600); return 0; }); }   // the render thread finishing the previous frame
     if (e->autoRender && frame > 1) { e->rendered = frame - 1; e->pacer->RenderDone(frame - 1); }
 }
 static Stages FakeStagesFor(FakeEngine& e) { return { &e, FakeNow, FakeDue, FakeNegative, FakeBegin, FakeStages }; }
@@ -235,6 +372,7 @@ static void TestLoop()
         IdleWork gc{ gcworker::Offer, gcworker::RunTurn, gcworker::TakeBack };
         IdleWindow idle(core, gc, FakeSleep);
         FrameLoop loop(FakeStagesFor(e), pacer, idle, jobs);
+        e.idle = &idle; e.passItemsPerFrame = 24;            // a bone pass and the render-thread wait in every frame
         Clock clock{ 0, 0, 0, e.target };
         constexpr int Frames = 40;
         bool jobsComplete = true, turnBack = true;
@@ -259,7 +397,11 @@ static void TestLoop()
         Check(ordered && begins == Frames && stages == Frames, "per frame: limiter, begin, stages, in that order");
         Check(jobsComplete && e.jobsDone == Frames * e.jobsPerFrame, "the jobs a frame submitted are done when it ends");
         Check(idle.Waits() > 0 && clock.previous == clock.current, "the limiter waited, and the frame's time moved on");
-        Check(idle.Offers() == idle.Waits() && static_cast<uint64_t>(gcworker::g_offers) == idle.Offers(), "every wait offered the idle work");
+        Check(idle.Offers() == idle.Waits() + e.renderWaits && static_cast<uint64_t>(gcworker::g_offers) == idle.Offers(),
+              "every wait, the limiter's and the render thread's, offered the idle work");
+        Check(e.renderWaits == Frames, "the render-thread wait ran once per frame");
+        Check(e.passItems == Frames * e.passItemsPerFrame && e.passResultsComplete, "every bone pass was done before its results were read");
+        Check(e.passOverlaps == 0 && e.passBegins > 0, "no collector step ran while a pass was running");
         Check(fakelua::g_steps > 0, "and the idle work ran as jobs");
         Check(e.luaOverlaps == 0, "never inside Lua together with the game thread");
         Check(turnBack, "the turn was the game thread's after every wait");
@@ -330,11 +472,70 @@ static void TestLoop()
     fakecore::Stop();
 }
 
+// RunPass on its own: every item once, begin and end around each share, the thread limit, edge counts.
+namespace passtest
+{
+static std::atomic<int> g_begins, g_ends, g_active;
+static std::atomic<int> g_maxActive;
+static std::vector<std::atomic<int>>* g_counts;
+static void Work(void** item)
+{
+    const int now = ++g_active;
+    int seen = g_maxActive.load();
+    while (now > seen && !g_maxActive.compare_exchange_weak(seen, now)) {}
+    (*g_counts)[reinterpret_cast<uintptr_t>(*item)]++;
+    Spin(50);
+    --g_active;
+}
+static void Begin() { g_begins++; }
+static void End() { g_ends++; }
+}
+
+static void TestPassJobs()
+{
+    printf("bone pass jobs\n");
+    fakecore::Start();
+    const G64Core& core = fakecore::Table();
+    constexpr int Items = 200;
+    std::vector<std::atomic<int>> counts(Items);
+    passtest::g_counts = &counts;
+    std::vector<void*> items(Items);
+    for (int i = 0; i < Items; i++) items[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(i));
+    const passjobs::Processor processor{ passtest::Work, passtest::Begin, passtest::End };
+
+    passjobs::RunPass(core, 2, processor, items.data(), Items, 0x7FFFFFFF);
+    bool once = true;
+    for (auto& c : counts) once &= c == 1;
+    Check(once, "every item ran exactly once, and all before RunPass returned");
+    Check(passtest::g_begins == passtest::g_ends && passtest::g_begins >= 1 && passtest::g_begins <= 3,
+          "begin and end ran once per participating thread");
+    Check(passtest::g_maxActive <= 3, "never more threads than the workers and the caller");
+
+    passtest::g_maxActive = 0;
+    for (auto& c : counts) c = 0;
+    passjobs::RunPass(core, 2, processor, items.data(), Items, 0);
+    once = true;
+    for (auto& c : counts) once &= c == 1;
+    Check(once && passtest::g_maxActive <= 1, "a limit of 0 helpers runs the pass on the calling thread alone");
+
+    for (auto& c : counts) c = 0;
+    passjobs::RunPass(core, 0, processor, items.data(), 1, 0x7FFFFFFF);
+    Check(counts[0] == 1, "a single item runs");
+    const int begins = passtest::g_begins;
+    passjobs::RunPass(core, 2, processor, items.data(), 0, 0x7FFFFFFF);
+    Check(passtest::g_begins == begins, "no items: no callbacks");
+    fakecore::Stop();
+}
+
 int main()
 {
     TestEngineSites();
+    TestPassSites();
+    TestDiagnosticGate();
     TestLimiterArithmetic();
     TestLoop();
+    TestPassJobs();
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }
+

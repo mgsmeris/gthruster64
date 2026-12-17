@@ -709,9 +709,69 @@ static void LogEngineFrame()
 {
     if (!g_engineFrameOn) return;
     const engineframe::Stats st = engineframe::ReadStats();
-    Log("engine frame: %llu frames, %llu limiter waits (%llu offered to the collector), game thread held back by the render thread %llu times",
+    Log("engine frame: %llu frames, %llu limiter waits (%llu offered to the collector), game thread held back by the render thread %llu times, %llu frames left to the engine (file system diagnostic on)",
         static_cast<unsigned long long>(st.frames), static_cast<unsigned long long>(st.limiterWaits),
-        static_cast<unsigned long long>(st.idleOffers), static_cast<unsigned long long>(st.renderStalls));
+        static_cast<unsigned long long>(st.idleOffers), static_cast<unsigned long long>(st.renderStalls),
+        static_cast<unsigned long long>(st.engineFrames));
+}
+
+#include "engine/renderwait.h"
+static bool g_renderWaitOn;   // render_wait_idle: the game thread's wait for the render thread runs the idle work (engine/renderwait.h)
+static void InstallRenderWaitOnce()   // game thread, between frames; after InstallEngineFrameOnce
+{
+    static bool tried;
+    if (tried || !g_engineFrameOn || !OptionOn("render_wait_idle")) return;
+    tried = true;
+    auto vstdlib = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vstdlib.dll"));
+    auto matsys = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto poolVar = vstdlib ? reinterpret_cast<void**>(GetProcAddress(reinterpret_cast<HMODULE>(vstdlib), "g_pThreadPool")) : nullptr;
+    void* pool = poolVar ? *poolVar : nullptr;
+    const char* why = renderwait::Install(vstdlib, matsys, pool, GetCurrentThreadId());
+    g_renderWaitOn = !why;
+    if (why) Log("render wait: not installed (%s)", why);
+    else Log("render wait: the collector works while the game thread waits for the render thread");
+}
+static void RemoveRenderWait()   // game thread, before RemoveEngineFrame
+{
+    if (!g_renderWaitOn) return;
+    renderwait::Remove();
+    g_renderWaitOn = false;
+}
+static void LogRenderWait()
+{
+    if (!g_renderWaitOn) return;
+    const renderwait::Stats st = renderwait::ReadStats();
+    Log("render wait: %llu waits for the render thread, %llu offered to the idle work",
+        static_cast<unsigned long long>(st.waits), static_cast<unsigned long long>(st.offers));
+}
+
+#include "engine/passjobs.h"
+static unsigned char* g_passJobsAt;   // client base while installed
+static void InstallPassJobsOnce()   // game thread, between frames: no pass is running
+{
+    static bool tried;
+    if (tried || !OptionOn("pass_jobs")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    const G64Core* core = g_core.load(std::memory_order_acquire);
+    const char* why = passjobs::Install(cl, core);
+    if (why) { Log("pass jobs: not installed (%s)", why); return; }
+    g_passJobsAt = cl;
+    Log("pass jobs: the client's bone passes run as jobs of the shared scheduler");
+}
+static void RemovePassJobs()   // game thread, between frames
+{
+    if (!g_passJobsAt) return;
+    passjobs::Remove();
+    g_passJobsAt = nullptr;
+}
+static void LogPassJobs()
+{
+    if (!g_passJobsAt) return;
+    const passjobs::Stats st = passjobs::ReadStats();
+    if (st.passes) Log("pass jobs: %llu passes, %llu items, %llu jobs submitted",
+                       static_cast<unsigned long long>(st.passes), static_cast<unsigned long long>(st.items), static_cast<unsigned long long>(st.jobs));
 }
 
 static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
@@ -2289,6 +2349,8 @@ static void RunTasks(lua_State* main)
         InstallTraceResultOnce();
         InstallGcWorkerOnce();
         InstallEngineFrameOnce();
+        InstallRenderWaitOnce();
+        InstallPassJobsOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -2298,10 +2360,10 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogIkGuard(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogRenderWait(); LogIkGuard(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { RemoveEngineFrame(); RemoveGcWorker(); }
+    if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {

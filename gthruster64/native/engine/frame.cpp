@@ -1,6 +1,7 @@
 // engine.dll side of the frame loop (frame.h): the byte checks, the hook on CEngine::Frame and the
 // Stages that call the engine's own functions. Layout and addresses: docs/engine-frame.md.
 #include "frame.h"
+#include "patch.h"
 #include <windows.h>
 #include <cstring>
 #include <initializer_list>
@@ -15,29 +16,22 @@ constexpr size_t RvaFrame = 0x22BF70, FrameSize = 0x488;
 constexpr size_t RvaFrameAfterHead = RvaFrame + 5;          // the hook replaces the 5-byte "mov [rsp+20h],rbx"
 constexpr size_t RvaFilterTime = 0x22BC80, RvaEndProfileFrame = 0x232E20, RvaDeviceFrameCall = 0x7D1A0,
                  RvaMarkProfileFrame = 0x232D70, RvaHostState = 0x1DCD80;
-constexpr size_t RvaDedicated = 0x821958, RvaNegativeFrameTime = 0x8ACFF8;
+constexpr size_t RvaDedicated = 0x821958, RvaNegativeFrameTime = 0x8ACFF8, RvaFsDiagnosticGate = 0xD9D048;
 constexpr size_t RvaPlatFloatTime = 0x398CB0, RvaEtwRenderFrameMark = 0x3989D0, RvaProfile = 0x398C58,
                  RvaProfileEnter = 0x398C68, RvaProfileExit = 0x398C60;
 constexpr size_t RvaScopeName = 0x3F1758, RvaScopeGroup = 0x3F1748, RvaSlackFloat = 0x3F1768, RvaThousandFloat = 0x39EA5C;
 constexpr size_t OffClock = 0x18, OffState = 0xC, OffNextState = 0x10, SlotStateChange = 0x48 / 8, OffProfileDepth = 0x100C;
 constexpr uint64_t FrameHash = 0x488F31EDFDBE8547;        // FNV-1a over the Frame function's 488h bytes
 
-struct Prologue { size_t rva; unsigned char bytes[16]; };
-const Prologue Callees[] = {
-    { RvaFilterTime,       { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x80, 0x3D, 0xCB, 0x5C, 0x5F, 0x00, 0x00, 0x48, 0x8B, 0xD9 } },
-    { RvaEndProfileFrame,  { 0x41, 0x56, 0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0x05, 0xA3, 0xA6, 0xB6, 0x00, 0x45, 0x33, 0xF6 } },
-    { RvaDeviceFrameCall,  { 0x8B, 0xD1, 0x48, 0x8B, 0x0D, 0x57, 0x4B, 0x59, 0x00, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x8B } },
-    { RvaMarkProfileFrame, { 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x05, 0xDD, 0x5E, 0x16, 0x00, 0x83, 0xB8, 0x0C, 0x10, 0x00 } },
-    { RvaHostState,        { 0x0F, 0x28, 0xC8, 0x48, 0x8D, 0x0D, 0xC6, 0x33, 0x6D, 0x00, 0xE9, 0xD1, 0xF9, 0xFF, 0xFF, 0xCC } },
+// The functions the loop calls, each proved by all its bytes.
+const enginepatch::FunctionSite Callees[] = {
+    { RvaFilterTime,       740,  0xA24A6932EEAA0CFB },
+    { RvaEndProfileFrame,  1819, 0xFEEFEE39D8F4F201 },
+    { RvaDeviceFrameCall,  25,   0x32E4AA8169C1EE5D },
+    { RvaMarkProfileFrame, 169,  0x376DE771290FD9A3 },
+    { RvaHostState,        15,   0x8389B517228E951D },
 };
 const unsigned char FrameHead[5] = { 0x48, 0x89, 0x5C, 0x24, 0x20 };   // mov [rsp+20h],rbx
-
-uint64_t Fnv1a(const unsigned char* p, size_t n)
-{
-    uint64_t h = 14695981039346656037ull;
-    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
-    return h;
-}
 
 float ReadFloat(const unsigned char* at) { float f; memcpy(&f, at, sizeof f); return f; }
 
@@ -80,6 +74,7 @@ alignas(FrameJobs) unsigned char g_jobsStorage[sizeof(FrameJobs)];
 alignas(IdleWindow) unsigned char g_idleStorage[sizeof(IdleWindow)];
 alignas(FrameLoop) unsigned char g_loopStorage[sizeof(FrameLoop)];
 HANDLE g_timer;
+uint64_t g_engineFrames;                   // frames left to the engine's own function
 
 // The wait on a high-resolution timer, so the sleep ends when asked (Sleep rounds up to the
 // system tick). Falls back to Sleep where the timer is unavailable.
@@ -135,38 +130,10 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
 void EngineFrame(void* engine)
 {
     if (!g_loop || *(g_calls.base + RvaDedicated)) { g_original(engine); return; }
+    const auto gate = *reinterpret_cast<const unsigned char* const*>(g_calls.base + RvaFsDiagnosticGate);
+    if (FileSystemDiagnosticOn(gate)) { g_engineFrames++; g_original(engine); return; }
     g_calls.engine = static_cast<unsigned char*>(engine);
     g_loop->Run(*reinterpret_cast<Clock*>(g_calls.engine + OffClock));
-}
-
-// A block within 2 GB of the module for the jump stub and the trampoline.
-unsigned char* AllocateNear(const unsigned char* module)
-{
-    const uintptr_t home = reinterpret_cast<uintptr_t>(module) & ~uintptr_t(0xFFFF);
-    for (uintptr_t d = 0x10000; d < 0x70000000; d += 0x10000)
-    {
-        void* p = VirtualAlloc(reinterpret_cast<void*>(home - d), 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-        if (p) return static_cast<unsigned char*>(p);
-    }
-    return nullptr;
-}
-
-// jmp [rip+0] followed by the 8-byte target.
-void WriteAbsoluteJump(unsigned char* at, const void* target)
-{
-    static const unsigned char op[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
-    memcpy(at, op, sizeof op);
-    memcpy(at + sizeof op, &target, sizeof target);
-}
-
-bool WriteCode(unsigned char* at, const void* bytes, size_t n)
-{
-    DWORD old;
-    if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old)) return false;
-    memcpy(at, bytes, n);
-    VirtualProtect(at, n, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, n);
-    return true;
 }
 
 template <typename Fn> Fn Resolve(unsigned char* base, size_t rva) { return reinterpret_cast<Fn>(base + rva); }
@@ -177,10 +144,10 @@ const char* CheckSites(const unsigned char* engine)
 {
     if (!engine) return "engine.dll not loaded";
     if (!memcmp(engine + RvaFrame, "\xE9", 1)) return "CEngine::Frame is already hooked";
-    if (memcmp(engine + RvaFrame, FrameHead, sizeof FrameHead) || Fnv1a(engine + RvaFrame, FrameSize) != FrameHash)
+    if (memcmp(engine + RvaFrame, FrameHead, sizeof FrameHead) || enginepatch::Fnv1a(engine + RvaFrame, FrameSize) != FrameHash)
         return "CEngine::Frame differs from the known build";
-    for (const Prologue& p : Callees)
-        if (memcmp(engine + p.rva, p.bytes, sizeof p.bytes)) return "a function CEngine::Frame calls differs from the known build";
+    for (const enginepatch::FunctionSite& f : Callees)
+        if (!enginepatch::MatchesBuild(engine, f)) return "a function CEngine::Frame calls differs from the known build";
     if (ReadFloat(engine + RvaSlackFloat) != LimiterSlackMs || ReadFloat(engine + RvaThousandFloat) != 1000.0f)
         return "the limiter's constants differ from the known build";
     return nullptr;
@@ -192,7 +159,7 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
     if (const char* why = CheckSites(engine)) return why;
     for (size_t slot : { RvaPlatFloatTime, RvaEtwRenderFrameMark, RvaProfile, RvaProfileEnter, RvaProfileExit })
         if (!*reinterpret_cast<void**>(engine + slot)) return "an engine import is not resolved";
-    unsigned char* block = AllocateNear(engine);
+    unsigned char* block = enginepatch::AllocateNear(engine, 64);
     if (!block) return "no memory near engine.dll";
 
     g_core = core;
@@ -218,15 +185,15 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
     // trampoline: the replaced instruction, then back into the function after it
     unsigned char* stub = block;
     unsigned char* trampoline = block + 16;
-    WriteAbsoluteJump(stub, reinterpret_cast<const void*>(&EngineFrame));
+    enginepatch::WriteAbsoluteJump(stub, reinterpret_cast<const void*>(&EngineFrame));
     memcpy(trampoline, FrameHead, sizeof FrameHead);
-    WriteAbsoluteJump(trampoline + sizeof FrameHead, engine + RvaFrameAfterHead);
+    enginepatch::WriteAbsoluteJump(trampoline + sizeof FrameHead, engine + RvaFrameAfterHead);
     g_original = reinterpret_cast<FrameFn>(trampoline);
 
     unsigned char jmp[5] = { 0xE9 };
     const int rel = static_cast<int>(stub - (engine + RvaFrame + sizeof jmp));
     memcpy(jmp + 1, &rel, sizeof rel);
-    if (!WriteCode(engine + RvaFrame, jmp, sizeof jmp)) { g_loop = nullptr; return "could not write the hook"; }
+    if (!enginepatch::WriteCode(engine + RvaFrame, jmp, sizeof jmp)) { g_loop = nullptr; return "could not write the hook"; }
     g_site = engine + RvaFrame;
     return nullptr;
 }
@@ -234,7 +201,7 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
 void Remove()
 {
     if (!g_site) return;
-    WriteCode(g_site, FrameHead, sizeof FrameHead);
+    enginepatch::WriteCode(g_site, FrameHead, sizeof FrameHead);
     g_site = nullptr;
     if (g_loop) g_loop->Shutdown();
     // the stub block stays: a thread may be inside EngineFrame or the trampoline
@@ -242,6 +209,8 @@ void Remove()
 
 Stats ReadStats()
 {
-    return { g_pacer.Started(), g_idle ? g_idle->Waits() : 0, g_idle ? g_idle->Offers() : 0, g_pacer.Stalls() };
+    return { g_pacer.Started(), g_idle ? g_idle->Waits() : 0, g_idle ? g_idle->Offers() : 0, g_pacer.Stalls(), g_engineFrames };
 }
+
+IdleWindow* Idle() { return g_site ? g_idle : nullptr; }
 }

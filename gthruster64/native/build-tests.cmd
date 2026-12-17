@@ -19,7 +19,7 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ launcher\launchertest.cpp /Feobj
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ telemetrytest.cpp /Feobj\telemetrytest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ profilertest.cpp /Feobj\profilertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Icore /Foobj\ core\coretest.cpp /Feobj\coretest.exe || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ engine\frametest.cpp engine\frame.cpp /Feobj\engineframetest.exe synchronization.lib || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ engine\frametest.cpp engine\frame.cpp engine\renderwait.cpp engine\passjobs.cpp /Feobj\engineframetest.exe synchronization.lib || exit /b 1
 cl /nologo /LD /MT /DFAKE_WHICH=1 /Foobj\redirectfake1.obj redirectfake.cpp /Feobj\redirectfake-stock.dll >nul || exit /b 1
 cl /nologo /LD /MT /DFAKE_WHICH=2 /Foobj\redirectfake2.obj redirectfake.cpp /Feobj\redirectfake-ours.dll >nul || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ redirecttest.cpp /Feobj\redirecttest.exe || exit /b 1

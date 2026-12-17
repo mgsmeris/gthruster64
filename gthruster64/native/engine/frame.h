@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include "../core/g64core.h"
 
 namespace engineframe
@@ -103,26 +104,40 @@ struct IdleWork
 
 using SleepFn = void (*)(unsigned ms);
 
-// The limiter's wait. The idle work, when it takes the offer, runs as a frame-priority job during
-// the sleep; the window is closed (taken back and the job finished) before Wait returns.
+// A wait of the game thread with idle work running meanwhile: the limiter's sleep, the wait for
+// the render thread. The idle work, when it takes the offer, runs as a frame-priority job during
+// the wait; the window is closed (taken back and the job finished) before the wait returns.
 class IdleWindow
 {
 public:
     IdleWindow(const G64Core& core, const IdleWork& work, SleepFn sleep) : core_(core), work_(work), sleep_(sleep) {}
 
+    // The limiter's wait: sleep for ms.
     void Wait(unsigned ms)
     {
-        const bool offered = work_.Offer && work_.Offer(ms);
+        Around(ms, [this, ms] { sleep_(ms); return 0; });
+        waits_++;
+    }
+
+    // Runs wait() (anything that blocks the game thread without entering Lua) with the idle work on
+    // the scheduler meanwhile. budgetMs is how long the idle work may run if the wait lasts that
+    // long; a wait of unknown length gets a short one. Returns what wait() returns.
+    template <typename WaitFn>
+    auto Around(double budgetMs, WaitFn&& wait)
+    {
+        const bool offered = work_.Offer && work_.Offer(budgetMs);
         if (offered)
         {
             core_.Submit(&IdleWindow::RunJob, this, G64_FRAME, &done_);
             offers_++;
         }
-        sleep_(ms);
-        waits_++;
-        if (!offered) return;
-        work_.TakeBack();
-        core_.Wait(&done_, G64_FRAME);   // a job that never started runs here and finds the offer gone
+        auto result = wait();
+        if (offered)
+        {
+            work_.TakeBack();
+            core_.Wait(&done_, G64_FRAME);   // a job that never started runs here and finds the offer gone
+        }
+        return result;
     }
 
     uint64_t Waits() const { return waits_; }
@@ -206,7 +221,7 @@ private:
 // Statistics for the 30 s log.
 struct Stats
 {
-    uint64_t frames, limiterWaits, idleOffers, renderStalls;
+    uint64_t frames, limiterWaits, idleOffers, renderStalls, engineFrames;   // engineFrames: left to the engine's own function (a diagnostic is on)
 };
 
 // nullptr when every site is the known build, else why not. engine: the module's base.
@@ -221,4 +236,22 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
 void Remove();
 
 Stats ReadStats();
+
+// The window the limiter uses; other waits of the game thread use it too. Null before Install and after Remove.
+IdleWindow* Idle();
+
+// Step 4 of CEngine::Frame (fs_report_sync_opens, a file system diagnostic) is not reproduced. The
+// engine runs it only when a gate convar (engine.dll rva D9D048, a pointer to a ConVar) is non-zero;
+// then the whole frame is left to the engine's own function. convar: the ConVar object, null when
+// the gate is not initialised yet. A string override on the convar counts as on: its value is not read here.
+inline bool FileSystemDiagnosticOn(const unsigned char* convar)
+{
+    constexpr size_t OffOverride = 0x78, OffInt = 0x58;
+    if (!convar) return true;
+    const unsigned char* text = *reinterpret_cast<const unsigned char* const*>(convar + OffOverride);
+    if (text && *text) return true;
+    int value;
+    memcpy(&value, convar + OffInt, sizeof value);
+    return value != 0;
+}
 }
