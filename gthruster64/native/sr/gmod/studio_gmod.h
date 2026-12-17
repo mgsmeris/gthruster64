@@ -35,6 +35,7 @@ static_assert(offsetof(StudioRenderConfig, flags) == 0x24, "bit field dword");
 enum ConfigFlag : uint32_t {
     kConfigFlex = 1u << 6,        // cleared by STUDIORENDER_DRAW_NO_FLEXES (stock 5BF30)
     kConfigWireframe = 1u << 7,   // set by STUDIORENDER_DRAW_WIREFRAME
+    kConfigZBufferedWireframe = 1u << 10,
 };
 
 enum DrawFlag : int32_t {

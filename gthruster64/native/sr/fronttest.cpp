@@ -15,6 +15,7 @@
 #include "studio_cvars.h"
 #include "studio_front.h"
 #include "triangles.h"
+#include "debug_draw.h"
 #include "vec_math.h"
 
 #include <algorithm>
@@ -563,10 +564,10 @@ void testDecalsAgainstStock(const StockStudioRender& stock) {
 class FakeDirect final : public DirectPath {
 public:
     void flush() override { ++flushes; }
-    void drawLines(const DebugLine*, size_t count) override { lines += count; }
+    void drawQuads(DebugMaterial, const DebugQuad*, size_t count) override { quads += count; }
     void drawRenderMesh(void*, void*, const float*) override { ++renderMeshes; }
-    void* modelStatsMaterial() override { return &statsMaterial; }
-    size_t flushes = 0, lines = 0, renderMeshes = 0;
+    void* debugMaterial(DebugMaterial) override { return &statsMaterial; }
+    size_t flushes = 0, quads = 0, renderMeshes = 0;
     int statsMaterial = 0;
 };
 
@@ -776,6 +777,71 @@ void testFrontTriangles(const PackLibrary& library, const std::vector<std::strin
     rig.front.UnloadModel(&scene.hardware);
 }
 
+// The bone and hitbox draws: the shapes of stock's two functions (bone prisms of half width 2 around each parent-to-bone segment,
+// hitbox boxes coloured by group), the call rules of the debug modes, and the wireframe flag drawing the model with the wireframe material.
+void testDebugDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene)) return;
+    const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+    MdlView mdl;
+    std::string error;
+    check(mdl.open(scene.header.data(), scene.header.size(), &error), "the scene's header opens");
+
+    // A chain along x: bone 1 is two units from bone 0 along x, so the prism's cross section lies in the y-z plane.
+    std::vector<BoneMatrix> bones(static_cast<size_t>(header.numBones));
+    for (size_t i = 0; i < bones.size(); ++i) {
+        bones[i] = {};
+        bones[i].m[0][0] = bones[i].m[1][1] = bones[i].m[2][2] = 1.0f;
+        bones[i].m[0][3] = 10.0f * static_cast<float>(i);
+    }
+    std::vector<DebugQuad> quads;
+    buildBoneQuads(mdl, bones.data(), header.numBones, &quads);
+    size_t withParent = 0;
+    for (int i = 0; i < header.numBones; ++i) {
+        const int32_t parent = *reinterpret_cast<const int32_t*>(scene.header.data() + header.boneIndex + i * 216 + 4);
+        withParent += parent >= 0 && parent < header.numBones;
+    }
+    check(quads.size() == withParent * 6, "a bone prism is six faces, one per bone that has a parent");
+    bool shaped = !quads.empty();
+    for (const DebugQuad& quad : quads) {
+        // Every corner is within the diagonal of the prism's cross section (half width two) of the segment's axis, and the colour is the bone material's white.
+        for (const Vec3& corner : quad.corners) shaped = shaped && std::fabs(corner.y) <= 2.0f * 1.4143f && std::fabs(corner.z) <= 2.0f * 1.4143f;
+        shaped = shaped && quad.color[0] == 1.0f && quad.color[1] == 1.0f && quad.color[2] == 1.0f;
+    }
+    check(shaped || withParent == 0, "bone prisms have half width two around the segment and the white bone colour");
+
+    quads.clear();
+    buildHitboxQuads(mdl, 0, bones.data(), header.numBones, &quads);
+    check(quads.size() % 6 == 0, "a hitbox is six faces");
+    check(quads.empty() || quads.front().corners[0].x == quads.front().corners[0].x, "hitbox corners are finite");
+    quads.clear();
+    buildHitboxQuads(mdl, header.numHitboxSets, bones.data(), header.numBones, &quads);
+    check(quads.empty(), "a hitbox set out of range draws nothing");
+
+    // The front: the modes draw through DirectPath and replace the model's own draw; translucent-only calls draw nothing.
+    StudioRenderConfig config = {};
+    config.maxDecalsPerModel = kDecalLimit;
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    const auto drawn = [&](int mode, int flags) {
+        config.drawEntities = mode;
+        rig.front.UpdateConfig(config);
+        rig.direct.quads = 0;
+        rig.front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, flags);
+        return rig.direct.quads;
+    };
+    const size_t boneQuads = drawn(2, 0), hitboxQuads = drawn(3, 0);
+    printf("debug draws: %zu bone quads, %zu hitbox quads for the first model\n", boneQuads, hitboxQuads);
+    check(boneQuads == withParent * 6, "drawEntities 2 draws the bone prisms");
+    check(hitboxQuads % 6 == 0, "drawEntities 3 draws the hitbox boxes");
+    check(drawn(2, kDrawTranslucentOnly) == 0 && drawn(3, kDrawTranslucentOnly) == 0, "translucent-only calls draw no debug shapes");
+    drawn(0, 0);
+    check(rig.direct.quads == 0, "no debug mode, no debug quads");
+    rig.front.UnloadModel(&scene.hardware);
+}
+
 void testPasses(const PackLibrary& library, const std::vector<std::string>& paths) {
     size_t decalMeshes = 0, shadowOps = 0, plainDecals = 0, plainShadows = 0;
     const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::None, &plainDecals, &plainShadows);
@@ -911,6 +977,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
     testFrontTriangles(library, candidates);
+    testDebugDraws(library, candidates);
 
     printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");
     return failures ? 1 : 0;

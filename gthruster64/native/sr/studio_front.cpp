@@ -229,6 +229,12 @@ std::shared_ptr<DecalList> StudioRenderFront::decalListOf(void* handle) const {
 
 bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags) {
     const StudioRenderConfig& config = context_.current().config;
+    // Stock tests the debug modes before the client's meshes (13FD0): bones draw unless only translucent surfaces were asked for, hitboxes
+    // draw unless only translucent ones were; both end the call either way.
+    if (config.drawEntities == kDrawEntitiesBones || config.drawEntities == kDrawEntitiesHitboxes) {
+        if (!(flags & kDrawTranslucentOnly)) drawDebugShapes(info, bones, config.drawEntities);
+        return true;
+    }
     if (renderMeshCount_ > 0) {
         // Slot 50 and 51: the client's meshes replace the model's own (stock 13FD0); an IMesh is a front object.
         for (int i = 0; i < renderMeshCount_; ++i) {
@@ -237,28 +243,17 @@ bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* 
         }
         return true;
     }
-    if (config.drawEntities == kDrawEntitiesBones || config.drawEntities == kDrawEntitiesHitboxes || (flags & kDrawWireframe)) {
-        drawDebugLines(info, bones, flags);
-        return true;
-    }
     return false;
 }
 
-void StudioRenderFront::drawDebugLines(const DrawModelInfo& info, const BoneMatrix* bones, int flags) {
+void StudioRenderFront::drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode) {
     MdlView mdl;
     if (!openHeader(info.studioHdr, &mdl)) return;
     const int numBones = mdl.header().numBones;
-    std::vector<DebugLine> lines;
-    const int mode = context_.current().config.drawEntities;
-    if (mode == kDrawEntitiesBones) {
-        buildBoneLines(mdl, bones, numBones, &lines);
-    } else if (mode == kDrawEntitiesHitboxes) {
-        buildHitboxLines(mdl, info.hitboxSet, bones, numBones, &lines);
-    } else if (flags & kDrawWireframe) {
-        HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
-        if (model && ensureDecalGeometry(*model, info.studioHdr)) buildWireframeLines(*model->decals, model->body, info.body, bones, numBones, &lines);
-    }
-    if (!lines.empty()) services_->direct->drawLines(lines.data(), lines.size());
+    std::vector<DebugQuad> quads;
+    if (mode == kDrawEntitiesBones) buildBoneQuads(mdl, bones, numBones, &quads);
+    else buildHitboxQuads(mdl, info.hitboxSet, bones, numBones, &quads);
+    if (!quads.empty()) services_->direct->drawQuads(mode == kDrawEntitiesBones ? DebugMaterial::Bones : DebugMaterial::SolidHulls, quads.data(), quads.size());
 }
 
 void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo& info, Matrix3x4* boneToWorld, float* flexWeights,
@@ -271,12 +266,16 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
 
     if (drawDirect(info, bones, flags)) return;
 
-    // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own.
+    // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own, STUDIORENDER_DRAW_WIREFRAME with the
+    // wireframe material (the z-buffered one when the configuration asks for it) unless a material is forced already.
     OverrideState savedOverrides;
     const bool stats = (flags & kDrawGenerateStats) != 0;
-    if (stats) {
+    const bool wireframe = (flags & kDrawWireframe) != 0 && !stats && !context_.current().overrides.forced;
+    if (stats || wireframe) {
         savedOverrides = context_.current().overrides;
-        if (void* material = services_->direct->modelStatsMaterial()) {
+        const uint32_t configFlags = context_.current().config.flags;
+        const DebugMaterial which = stats ? DebugMaterial::ModelStats : (configFlags & kConfigZBufferedWireframe) ? DebugMaterial::WireframeZBuffered : DebugMaterial::Wireframe;
+        if (void* material = services_->direct->debugMaterial(which)) {
             OverrideState& overrides = context_.editOverrides();
             overrides.forced = material;
             overrides.forcedType = OverrideType::Normal;
@@ -300,7 +299,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
         services_->direct->flush();
         if (results) results->renderTime = __rdtsc() - startTicks;
     }
-    if (stats) context_.editOverrides() = savedOverrides;
+    if (stats || wireframe) context_.editOverrides() = savedOverrides;
 
     // Stock writes the LOD it used back into the caller's info and its results.
     const_cast<DrawModelInfo&>(info).lod = drawn.lodUsed;

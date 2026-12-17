@@ -10,9 +10,21 @@
 
 namespace sr {
 
-struct DebugLine {
-    Vec3 from, to;
-    uint32_t colorRgba;
+// The materials of the debug draws, found by name under materials/debug: the statistics overlay, the two wireframes, and the
+// solid shapes of the bone and hitbox draws.
+enum class DebugMaterial {
+    ModelStats,          // debug/modelstats
+    Wireframe,           // debug/debugmrmwireframe
+    WireframeZBuffered,  // debug/debugmrmwireframezbuffer
+    Bones,               // debug/debugmodelbones
+    SolidHulls,          // debug/debugsolidmodelhulls
+};
+
+// A quad of the bone and hitbox draws: four corners in world space in the order the draw emits them (two triangles, 0-1-2 and 0-2-3)
+// and the $color the material takes for it.
+struct DebugQuad {
+    Vec3 corners[4];
+    float color[3];
 };
 
 class DirectPath {
@@ -21,12 +33,13 @@ public:
 
     // Waits until the render thread has executed everything submitted so far (stock brackets STUDIORENDER_DRAW_ACCURATETIME with Flush(true)).
     virtual void flush() = 0;
-    // Lines in world space, drawn depth-tested with the material the implementation chooses (bone and hitbox debug, wireframe).
-    virtual void drawLines(const DebugLine* lines, size_t count) = 0;
+    // Quads in world space with the given debug material, depth-tested as the material says. The implementation sets the material's
+    // $color to each quad's colour before drawing it.
+    virtual void drawQuads(DebugMaterial material, const DebugQuad* quads, size_t count) = 0;
     // Slot 51's draw: the client's IMesh with its material and a 4x4 matrix (row major, stock VMatrix), drawn whole.
     virtual void drawRenderMesh(void* mesh, void* material, const float matrix[16]) = 0;
-    // The material of STUDIORENDER_GENERATE_STATS draws (`debug/modelstats`), or null when it is missing.
-    virtual void* modelStatsMaterial() = 0;
+    // The material of a debug draw, or null when it is missing.
+    virtual void* debugMaterial(DebugMaterial material) = 0;
 };
 
 }   // namespace sr

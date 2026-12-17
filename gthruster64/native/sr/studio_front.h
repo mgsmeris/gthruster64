@@ -142,7 +142,7 @@ private:
     DrawArgs argsFor(const DrawModelInfo& info, StudioHardwareData* hardware, const BoneMatrix* bones, int numBones, int flags, uint32_t passes) const;
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
-    void drawDebugLines(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
+    void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
     void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes);
     std::shared_ptr<DecalList> decalListOf(void* handle) const;
     bool ensureDecalGeometry(HardwareModel& model, const void* studioHdr);
