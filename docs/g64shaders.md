@@ -139,6 +139,29 @@ Ported in round 4:
 - Sky (`Program::Sky`): `$color`, `$basetexturetransform`, depth alpha, no fog, sRGB read unless `textureFloat`. The four
   texel-offset coordinates of the stock vertex shader are zero and never read, so the port has one.
 
+Ported in round 5:
+
+- SpriteCard (`Program::SpriteCard`, `shader_spritecard.cpp`): the shader of every particle system. Orientations 0 to 2, frame blend, maximum luminance
+  frame pick, `$extractgreenalpha`, dual sequences with the three blend modes and the zoom, `$ramptexture`, `$addbasetexture2`, `$addself`,
+  `$addoverblend`, soft particles (`$depthblend`, reading the frame buffer's destination alpha as `StandardTexture::FrameBufferDepth`), size and
+  distance fades. Not ported: `$splinetype` (splinecard_vs20.fxc is not in the SDK, so those materials fall back). The renderer must submit the card
+  vertex format (`VertexParticleCard`, `VertexParticleSecondSequence`: the stock TEXCOORD0 to 7 sizes) and, new in `FrameConstants`, the view's world-space
+  axes (`viewAxes`, which the stock shader gets as the model-view matrix) and the viewport transform. `$depthblend` defaults to 1; the renderer sets it to
+  0 when soft particles are off (`-softparticlesdefaultoff`, `mat_reduceparticles`). Assumption not checked against the DLL: the depth feathering constant
+  is `$depthblendscale` in x only on PC (`SetDepthFeatheringPixelShaderConstant` is not in the SDK). Blend mode `PremultipliedAlpha` (one, 1 - source alpha) is new.
+  The stock MAXLUMFRAMEBLEND2 combo is taken from `$maxlumframeblend1`, as the stock C++ does.
+- WorldTwoTextureBlend (`Program::WorldTwoTexture`, `shader_world_two_texture.cpp`): detail blended over the base by the detail alpha (or the detail alpha
+  mask mode), normal map with diffuse bump lighting, self-illumination, vertex colour, `$albedo`. It ignores `$color`, as the stock one does. Not ported (fallback):
+  seamless mapping, the flashlight, a material with no `$detail` (the stock shader uses a default texture of its own), a normal map without the detail alpha mask
+  or with vertex colour (the stock pixel shader skips those combos).
+- Water, Refract, Eyes and EyeRefract, DecalModulate, Sky_HDR_DX9, wrinkle and stretch maps, and the flashlight of the bump and skin programs were not started;
+  they stay on the fallback. DecalModulate has no `.fxc` in the SDK (section 1), so a port could only be tested against our own reading of it. The SDK's water
+  shader has no flow map (`water.cpp` has `$scroll1` and `$scroll2` only), so there is no flow to port.
+
+Still the fallback after round 5: Sky_HDR_DX9 and the compressed HDR sky, UnlitTwoTexture, Water, Eyes and
+EyeRefract, Refract, DecalModulate, SubRect, the flashlight of the bump and skin programs, and wrinkle
+and stretch maps of the skin program. (Round 4 list, of which SpriteCard and WorldTwoTextureBlend are now ported:)
+
 Still the fallback after round 4: Sky_HDR_DX9 and the compressed HDR sky, SpriteCard, UnlitTwoTexture, Water, Eyes and
 EyeRefract, Refract, DecalModulate, WorldTwoTextureBlend, SubRect, the flashlight of the bump and skin programs, and wrinkle
 and stretch maps of the skin program. The round ended before these were started.
@@ -237,7 +260,10 @@ blend tint, no ambient, skinning with fog / depth alpha / HDR, alpha test); flas
 plain, shadows, translucent with no lambert, detail with fog and shadows, skinned with alpha and depth, alpha test ignoring the
 envmap; `flash_lmg*` and `flash_wvt*`, 8 cases: plain, translucent with shadows, normal map, normal map with shadows and no
 lambert, second base texture with detail, normal map with detail, alpha test, `$alpha`); Sky (`sky_*`, 3 cases: plain, colour with
-transform, depth alpha). All bump and skin cases are bit identical except
+transform, depth alpha); SpriteCard (`card_*`, 19 cases: plain, additive, add-self, add-over-blend, second texture, colour ramp, soft particles, extract green
+alpha, maximum luminance, dual sequence with all blend modes and zoom, orientations 0 to 2, size fade, far fade and maximum size; worst difference 1);
+WorldTwoTextureBlend (`wttb_*`, 10 cases: plain, detail alpha mask, normal map with and without diffuse bump lighting, self-illumination, vertex colour with alpha, alpha test,
+transforms with fog and depth alpha, additive with height fog, HDR lightmap; bit identical). All bump and skin cases are bit identical except
 two bump cases with a worst difference of 1.
 A deliberate 10% error in one reference constant was caught by 5 cases in round 1, so the comparison is sensitive.
 The lightmap offset of the test quad is large enough that the three bumped lightmap samples differ.
