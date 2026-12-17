@@ -12,6 +12,10 @@
 #include "vvd_fixup.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <random>
+#include <thread>
 #include <cstdarg>
 #include <filesystem>
 #include <set>
@@ -324,6 +328,92 @@ void testCvarCensus(const Options& options, StockSetup& stock) {
         expect(names.count(wanted) != 0, "stock registers %s", wanted);
 }
 
+// Concurrent use of our cache: the calling thread is the game thread and runs the full mix (loads, touches, flushes, frames);
+// three reader threads ask for finished data under a lock, the way the render and physics threads do. Every pointer a reader gets
+// back is dereferenced; a flush that frees data while it is locked shows up as a crash or a bad value.
+struct StressResult {
+    long operations = 0;
+    long readerChecks = 0;
+    long badValues = 0;
+    long badByKind[4] = {};   // header, hardware data, collision set, vertex data
+    int handles = 0;
+};
+
+StressResult stressCache(void* mdl, const std::vector<std::string>& names, int operations, unsigned seed) {
+    using namespace g64dc;
+    StressResult result;
+    std::vector<MdlHandle> known;
+    for (const std::string& name : names) {
+        const MdlHandle handle = conform::vcall<MdlHandle>(mdl, mdl::FindMDL, name.c_str());
+        if (handle != kInvalidMdlHandle) known.push_back(handle);
+    }
+    result.handles = static_cast<int>(known.size());
+    if (known.empty()) return result;
+
+    std::atomic<bool> stop{false};
+    std::atomic<long> checks{0}, bad{0}, badKind[4] = {};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 3; ++r) {
+        readers.emplace_back([&, r] {
+            std::mt19937 random(seed * 31 + static_cast<unsigned>(r));
+            while (!stop.load()) {
+                const MdlHandle handle = known[random() % known.size()];
+                conform::vcall<void>(mdl, mdl::LockStudioHdr, handle);
+                if (const void* header = conform::vcall<void*>(mdl, mdl::GetStudioHdr, handle)) {
+                    const ByteView view(header, hdr::Size);
+                    if (view.u32(hdr::Length) < hdr::Size) ++bad, ++badKind[0];
+                    ++checks;
+                }
+                if (const auto* hw = static_cast<const StudioHwDataImage*>(conform::vcall<void*>(mdl, mdl::GetHardwareData, handle))) {
+                    if (hw->numLods < 1 || hw->numLods > 8 || !hw->lods) ++bad, ++badKind[1];
+                    ++checks;
+                }
+                if (const auto* collide = static_cast<const VCollideImage*>(conform::vcall<void*>(mdl, mdl::GetVCollideEx, handle, false, 1.0f))) {
+                    if (collide->solidCount() == 0 || collide->solidCount() > 1024) ++bad, ++badKind[2];
+                    ++checks;
+                }
+                if (const auto* vertexes = static_cast<const uint8_t*>(conform::vcall<void*>(mdl, mdl::GetVertexData, handle))) {
+                    if (vertexes[0] == 0 && vertexes[1] == 0 && vertexes[2] == 0 && vertexes[3] == 0) ++bad, ++badKind[3];
+                    ++checks;
+                }
+                conform::vcall<bool>(mdl, mdl::IsDataLoaded, handle, static_cast<int>(random() % kDataTypeCount));
+                conform::vcall<void>(mdl, mdl::UnlockStudioHdr, handle);
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        });
+    }
+
+    std::mt19937 random(seed);
+    for (int i = 0; i < operations; ++i) {
+        const MdlHandle handle = known[random() % known.size()];
+        const unsigned op = random() % 14;
+        if (g_verbose) std::printf("    op %d: %u on %u\n", i, op, static_cast<unsigned>(handle));
+        switch (op) {
+        case 0: case 1: conform::vcall<void*>(mdl, mdl::GetStudioHdr, handle); break;
+        case 2: case 3: conform::vcall<void>(mdl, mdl::TouchAllData, handle); break;
+        case 4: conform::vcall<void*>(mdl, mdl::GetHardwareData, handle); break;
+        case 5: conform::vcall<void*>(mdl, mdl::GetVCollideEx, handle, true, 1.0f); break;
+        case 6: conform::vcall<void*>(mdl, mdl::GetVertexData, handle); break;
+        case 7: conform::vcall<void*>(mdl, mdl::GetAnimBlock, handle, static_cast<int>(random() % 3)); break;
+        case 8: conform::vcall<void>(mdl, mdl::FlushHandle, handle, static_cast<int>(kFlushAll)); break;
+        case 9: conform::vcall<void>(mdl, mdl::FinishPendingLoads); break;
+        case 10: case 11: conform::vcall<void>(mdl, mdl::MarkFrame); break;
+        case 12: conform::vcall<void>(mdl, mdl::AddRef, handle), conform::vcall<void>(mdl, mdl::Release, handle); break;
+        default:
+            if (random() % 40 == 0) conform::vcall<void>(mdl, mdl::FlushAll, static_cast<int>(kFlushAll));
+            break;
+        }
+        ++result.operations;
+    }
+    stop.store(true);
+    for (std::thread& reader : readers) reader.join();
+    conform::vcall<void>(mdl, mdl::FinishPendingLoads);
+    result.readerChecks = checks.load();
+    result.badValues = bad.load();
+    for (int k = 0; k < 4; ++k) result.badByKind[k] = badKind[k].load();
+    return result;
+}
+
 void testStockScene(const Options& options) {
     section("stock datacache.dll: loaded offline, recorded through the shim, replayed on a second image");
     StockSetup stock;
@@ -436,6 +526,35 @@ void testStockScene(const Options& options) {
             std::printf("    DIFF #%llu iface %d slot %d: %s\n", static_cast<unsigned long long>(m.seq), m.iface, m.slot, m.detail.c_str());
         }
         expect(replayer.mismatches().empty(), "the stock scene replays on our DLL, %s, with 0 differences", mode);
+        if (mode[0] == 'a') {
+            // The replay ended with Shutdown: the stress runs on a fresh image brought up the way the engine does.
+            const fs::path stressCopy = options.scratch / ("stress_" + std::to_string(imageCounter) + ".dll");
+            fs::copy_file(options.ourDll, stressCopy, fs::copy_options::overwrite_existing, error);
+            CacheInstance stress;
+            if (error || !stress.load(stressCopy.string())) {
+                expect(false, "our datacache.dll did not load for the stress test: %s", stress.error().c_str());
+                continue;
+            }
+            ++imageCounter;
+            CacheClient stressClient;
+            void* const objects[] = {stress.dataCache(), stress.mdl(), stress.studio()};
+            bool up = true;
+            for (void* object : objects) up = conform::vcall<bool>(object, appsystem::Connect, reinterpret_cast<void*>(&factoryFunction)) && up;
+            for (void* object : objects) up = conform::vcall<int>(object, appsystem::Init) == 1 && up;
+            expect(up, "the stress image connects and initialises");
+            if (up) {
+                for (unsigned seed : {1u, 2u, 3u}) {
+                    const StressResult result = stressCache(stress.mdl(), names, 4000, seed);
+                    std::printf("  stress seed %u: %ld operations on %d models, %ld reader checks\n", seed, result.operations, result.handles, result.readerChecks);
+                    expect(result.badValues == 0, "stress seed %u: readers saw no bad value (header %ld, hardware %ld, collision %ld, vertex %ld)", seed,
+                           result.badByKind[0], result.badByKind[1], result.badByKind[2], result.badByKind[3]);
+                }
+                conform::vcall<void>(stress.mdl(), mdl::FlushAll, static_cast<int>(kFlushAll));
+                expect(!conform::vcall<bool>(stress.mdl(), mdl::IsDataLoaded, 0, 1), "after FlushAll nothing is loaded");
+            }
+            for (void* object : objects) conform::vcall<void>(object, appsystem::Shutdown);
+            for (void* object : objects) conform::vcall<void>(object, appsystem::Disconnect);
+        }
     }
     _putenv_s("G64_DC_MODE", "");
 

@@ -338,3 +338,33 @@ Stock registers: `lzma_persistent_buffer`, `mod_load_showstall`, `mod_load_fakes
 ### 9.6 Known limits of the phase 1 test
 
 `SetOptions` is the one slot the scene cannot call on stock (9.1). The 35 slots without a result (void slots) are covered by the argument and notification comparison only. The REA session used for the disassembly is shared with other agents; every batch re-opened `datacache.dll` and checked the subject hash because some answers came back from `materialsystem.dll`.
+
+## 10. Phase 2 and 3 record: loaders and async state machines
+
+Code: `gthruster64/native/dc/` (`mdl_cache.*` handles, headers and virtual models; `loaders.cpp` the per-type loads; `virtual_model.*`; `lzma.*`; `cvars.*`; `data_cache.*`; `fs_client.h`). Built by `native/build-dc.cmd`, which also builds the job core and runs `dctest`.
+
+### 10.1 What runs
+
+- Header: read at once with a synchronous read (flag 5), converted to the in-memory layout, then the virtual model is built when the model has includes. The data load notification for type 0 fires inside that call, as in the stock DLL.
+- Vertex, hardware, collision and animation block data: one job per type and handle. The read goes through the main file system object (`AsyncReadMultiple`, then `AsyncGetResult`, `AsyncFinish`, `AsyncAbort`, `AsyncRelease`, `FreeOptimalReadBuffer`). The read callback and the stored control handle are two arrivals; the second one submits the decode (LZMA, validation, vertex file flattening) to the job core. The game thread finishes the job in `pump` (studiorender `LoadModel`, vphysics `VCollideLoad`, notification) within a 1 ms frame budget, 4 ms during a map load. Per handle the hardware data finishes after the vertex data and the collision set after the hardware data, so the notification order is the stock one.
+- Without `gthruster64_core.dll` (or with `G64_DC_MODE=0`) every load runs synchronously on the calling thread.
+- Getters: sync getters wait for their job; async getters answer null while the job is pending. Off the game thread a getter only returns finished data.
+- Cvars: the 15 stock cvars as x64 `ConVar` objects registered through the engine's `ICvar`. The async ones default to 1.
+
+### 10.2 Behaviour taken from the stock DLL by replay (0 differences in both modes)
+
+- `QueryInterface("VDataCache003")` answers only on the data cache object.
+- The hardware data of a model whose vertex file has a single level is null (stock refuses it); the load notification for type 1 fires whenever the vertex file loaded, not when the mesh was built.
+- A model included by another reports its collision set as loaded without loading it.
+- `GetVCollideSize` is true for a model without a collision set (size 0) and false for the error model; the size is the sum of the solids plus the key values text.
+- A missing model is served the error model's header, read from file without taking a handle.
+- `GetAsyncLoad`/`SetAsyncLoad` and `DataCache::Flush`/`GetStatus` are compared by neither side: our async defaults differ on purpose, and the stock accounting ends with negative locked counts (`GetStatus` after the scene: locked bytes 4251884527, locked items 4294966674).
+
+### 10.3 Known limits
+
+- The scaled collision set (Q4): the scale argument is ignored.
+- The `ConVar` vtable order (10 `ConCommandBase` virtuals, then the `SetValue` overloads) follows SDK 2013 and was not checked in the stock DLL.
+- The hardware data refusal rule (`numLods > rootLod + 1`) is the rule that fits all 120 corpus models; it was not read from the stock code.
+- The `include` collision flag is the rule that fits the one included model the scene queries (`male_ss`).
+- A getter that misses on a worker thread returns null (D5).
+- The file system callback fires just before the request records its final status; `decodeEntry` waits for it with `AsyncFinish`.
