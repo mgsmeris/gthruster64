@@ -60,7 +60,7 @@ The tail has 1 to 8 materials per shader (post-processing, debug, VortWarp, Clou
 4. Water, Eyes/EyeRefract, DecalModulate, Refract, WorldTwoTextureBlend.
 5. Wireframe, Cable, Teeth, Modulate, the rest.
 
-Ported now: LightmappedGeneric, WorldVertexTransition, VertexLitGeneric, UnlitGeneric, Sprite (items 1 and 2).
+Ported now: LightmappedGeneric, WorldVertexTransition, VertexLitGeneric (with normal maps and phong), UnlitGeneric, Sprite (items 1 and 2).
 
 ## 2. Design
 
@@ -108,9 +108,8 @@ setup. Nothing is lost relative to today; each port moves a shader from the fall
 Unported features (fall back): blend modulate, seamless mapping, outline and soft edges, masked blending, the
 lightmapped flashlight pass, rare lightmapped mixes the pack leaves out (second normal map with a detail texture, light
 warp with detail / second normal map / second base texture, self-shadowed bump without diffuse bump lighting); for
-VertexLitGeneric: bump maps (separate stock shader `vertexlit_and_unlit_generic_bump`), phong, rim light, specular warp,
-diffuse warp, flashlight pass, depth blend, self-illum fresnel, envmap sphere legacy, cloak, sheen, emissive blend,
-distance alpha, compressed vertex normals (the renderer decompresses); all stock shaders without a class (Sky,
+VertexLitGeneric: the flashlight pass, wrinkle and stretch maps, depth blend, seamless mapping, `selfillum_envmapmask_alpha`,
+envmap sphere legacy, cloak, sheen, emissive blend, distance alpha, compressed vertex normals (the renderer decompresses); all stock shaders without a class (Sky,
 SpriteCard, Water, Eyes, Refract, DecalModulate, WorldTwoTextureBlend, UnlitTwoTexture, SubRect, ...).
 
 Ported in round 2: LightmappedGeneric / WorldVertexTransition normal maps (diffuse bump over three lightmaps, self-shadowed
@@ -118,6 +117,16 @@ bump, second normal map blended by vertex alpha, bump mask, normal map alpha as 
 `$basetexture2noenvmap`, `$bumptransform`, `$bumptransform2`, light warp, `$ssbump` detail modes 10 and 11, `$albedo`
 replacing `$basetexture`, envmap reflecting the bumped normal); fog, depth and water-fog alpha, HDR, skinning, dynamic
 and static vertex lights for all ported shaders, with test cases (round 1 had written them without testing).
+
+Ported in round 3: VertexLitGeneric normal maps and light warp (`vertexlit_and_unlit_generic_bump`: pixel lighting with up to four
+lights and the ambient cube, half lambert, light warp, self-illum with fresnel, normal map alpha as envmap mask, detail blend modes
+0 to 6, blend tint, alpha test, skinning, fog and depth alpha); phong and rim light (`skin_vs20` / `skin_ps20b`: exponent
+constant, map and factor, phong warp, fresnel ranges, boost, constant and albedo tint, base alpha and inverted phong mask,
+diffuse warp, envmap with fresnel, self-illum with fresnel, detail, rim light with exponent, boost and mask). Everything
+below is still the fallback.
+
+Not started: the flashlight pass (needs a per-frame flashlight constant block and a shadow depth sampler in the ABI, and
+the renderer to submit the second pass), Sky, SpriteCard, UnlitTwoTexture, Water and the other tier 3 shaders.
 
 ### 2.4 Assumptions to verify with an sa12 trace
 
@@ -128,6 +137,14 @@ GEQUAL 0.7, cull on), blend types (BT_BLEND src alpha / inv src alpha, BT_BLENDA
 alpha channel blended with the colour factors), translucent materials do not write depth, additive materials fade fog
 to black (`DefaultFog`), and `SetPixelShaderConstantGammaToLinear` / `ModulationToLinear` for the sprite colour and HDR
 scale. The test cannot check these because it compares shader output, not state.
+
+Added in round 3, same kind of assumption: a directional light's position in the pixel lighting is `lightingOrigin - direction *
+10000` (taken from the sa12 `CommitPixelShaderLighting`, not from the SDK); the bump shader ignores the static vertex light
+like the stock pixel shader does; `tex1D` of the stock ps_2_b reads a scalar into both coordinates, so the light warp is
+sampled at (r, r) (real warp textures are one pixel high, so only the first matters). The detail blend mode of the bump and
+skin programs is a material constant, not a shader permutation. The shader pack grew from 782 shaders (4.4 MB) to 2297
+(1826 unique, 18.4 MB), mostly pixel-shader combinations of the two new programs; making `HALFLAMBERT`, `BLENDTINTBYBASEALPHA`
+and `ALPHATEST` constants would cut it if the size matters.
 
 ## 3. Test
 
@@ -154,6 +171,12 @@ alpha mask, `$basetexturenoenvmap`, self-shadowed bump (with envmap, with second
 and self-shadowed modes 10 and 11), WorldVertexTransition with second normal map and `$basetexture2noenvmap`, bump
 mask, light warp (plain and bumped), fog / depth alpha / HDR with bump, bump with self-illum, vertex colour and alpha;
 UnlitGeneric / VertexLitGeneric: all of the above environment variants, 1 to 3 dynamic lights (point, spot,
-directional) with half lambert, static vertex light, skinning with envmap lit and unlit, detail blend modes 2 to 9.
+directional) with half lambert, static vertex light, skinning with envmap lit and unlit, detail blend modes 2 to 9;
+VertexLitGeneric normal maps (`bump_*`, 26 cases: 0 to 4 lights, half lambert, no ambient, envmap, normal map alpha mask,
+self-illum and fresnel, light warp, detail modes 1 to 6, blend tint, alpha test, skinning, fog / depth / HDR / water alpha);
+phong (`skin_*`, 18 cases: exponent constant, map and factor, boost and tint, albedo tint map, fresnel ranges, phong warp,
+diffuse warp, base alpha and inverted masks, envmap fresnel, rim light with and without mask, self-illum fresnel, detail,
+blend tint, no ambient, skinning with fog / depth alpha / HDR, alpha test). All bump and skin cases are bit identical except
+two bump cases with a worst difference of 1.
 A deliberate 10% error in one reference constant was caught by 5 cases in round 1, so the comparison is sensitive.
 The lightmap offset of the test quad is large enough that the three bumped lightmap samples differ.
