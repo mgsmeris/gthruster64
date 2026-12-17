@@ -233,7 +233,11 @@ VertexLitGeneric normal maps (`bump_*`, 26 cases: 0 to 4 lights, half lambert, n
 self-illum and fresnel, light warp, detail modes 1 to 6, blend tint, alpha test, skinning, fog / depth / HDR / water alpha);
 phong (`skin_*`, 18 cases: exponent constant, map and factor, boost and tint, albedo tint map, fresnel ranges, phong warp,
 diffuse warp, base alpha and inverted masks, envmap fresnel, rim light with and without mask, self-illum fresnel, detail,
-blend tint, no ambient, skinning with fog / depth alpha / HDR, alpha test). All bump and skin cases are bit identical except
+blend tint, no ambient, skinning with fog / depth alpha / HDR, alpha test); flashlight (`flash_generic_*`, 6 cases:
+plain, shadows, translucent with no lambert, detail with fog and shadows, skinned with alpha and depth, alpha test ignoring the
+envmap; `flash_lmg*` and `flash_wvt*`, 8 cases: plain, translucent with shadows, normal map, normal map with shadows and no
+lambert, second base texture with detail, normal map with detail, alpha test, `$alpha`); Sky (`sky_*`, 3 cases: plain, colour with
+transform, depth alpha). All bump and skin cases are bit identical except
 two bump cases with a worst difference of 1.
 A deliberate 10% error in one reference constant was caught by 5 cases in round 1, so the comparison is sensitive.
 The lightmap offset of the test quad is large enough that the three bumped lightmap samples differ.
