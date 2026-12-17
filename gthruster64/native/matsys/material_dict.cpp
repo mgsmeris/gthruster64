@@ -107,6 +107,14 @@ Material* MaterialDict::create(std::string_view name, std::unique_ptr<VmtDoc> so
     return add(std::move(material), key);
 }
 
+Material* MaterialDict::findManual(std::string_view name) const {
+    NormalizedName key;
+    if (!NormalizeName(name, key)) return nullptr;
+    key.manual = true;
+    const uint32_t found = names_.find(key);
+    return found == NameTable::kNotFound ? nullptr : slots_[found].get();
+}
+
 Material* MaterialDict::at(MaterialHandle handle) const {
     return handle < slots_.size() ? slots_[handle].get() : nullptr;
 }

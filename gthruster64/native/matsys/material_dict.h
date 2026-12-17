@@ -39,6 +39,8 @@ public:
     // flag, so "!name" in find() reaches it. Replaces nothing: a second material with the same name returns
     // the first.
     Material* create(std::string_view name, std::unique_ptr<VmtDoc> source);
+    // The manual material of this name, or null; nothing is loaded and the missing list is untouched (FindProceduralMaterial).
+    Material* findManual(std::string_view name) const;
 
     Material* errorMaterial() { return error_; }
     // True when a material of this name is in the dictionary; nothing is loaded.

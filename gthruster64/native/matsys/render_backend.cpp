@@ -3,6 +3,7 @@
 #include <thread>
 
 #include "diag.h"
+#include "key_values_bridge.h"
 
 namespace g64ms {
 
@@ -38,6 +39,8 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
         if (!backend->shaders_->loadShaderDll(path, error)) Warn("Could not load a shader DLL: %s\n", error.c_str());
     }
     backend->dict_ = std::make_unique<MaterialDict>(parts.files, backend->shaders_->catalog());
+    static KeyValuesProxyBridge proxyBridge;   // stateless: builds each proxy's tree on demand
+    backend->dict_->proxyHost().setBridge(&proxyBridge);
     backend->immediate_ = std::make_unique<ImmediateContext>(parts.api, parts.device);
     backend->render_ = std::make_unique<RenderContext>(
         RenderContextParts{parts.api, parts.device, *backend->immediate_, parts.lightmaps, parts.util, backend->stack_->services()});

@@ -77,6 +77,14 @@ public:
     void setInt(uint32_t parent, std::string_view key, int32_t value);
     void setFloat(uint32_t parent, std::string_view key, float value);
 
+    // ---- building, for a document made from a KeyValues tree: every call appends one node, duplicate keys included, in the order
+    // the tree has them. `parent` kNone appends a root. Strings are copied into the document.
+    uint32_t appendSection(uint32_t parent, std::string_view key);
+    void appendString(uint32_t parent, std::string_view key, std::string_view value);
+    void appendInt(uint32_t parent, std::string_view key, int32_t value);
+    void appendFloat(uint32_t parent, std::string_view key, float value);
+    void appendUInt64(uint32_t parent, std::string_view key, uint64_t value);
+
     static bool equalsIgnoreCase(std::string_view a, std::string_view b);
 
 private:

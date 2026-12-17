@@ -11,6 +11,7 @@
 
 #include "console.h"
 #include "diag.h"
+#include "key_values_bridge.h"
 
 namespace g64ms {
 
@@ -182,16 +183,37 @@ void MaterialSystem::ReloadFilesInList(IFileList* filesToReload) {
         filesToReload);
 }
 
-IMaterial* MaterialSystem::CreateMaterial(const char* materialName, KeyValues*) {
-    Warn("CreateMaterial(%s): KeyValues materials are not supported yet\n", materialName);
-    return backend_ ? backend_->materials().errorMaterial() : nullptr;
+// Both calls take the tree over, as the stock ones do: the material keeps it (here: reads it into its own document and frees it), and
+// FindProceduralMaterial frees it when the material is already there. A second CreateMaterial of a name returns the first material.
+IMaterial* MaterialSystem::CreateMaterial(const char* materialName, KeyValues* vmtKeyValues) {
+    if (!backend_ || !vmtKeyValues) {
+        DeleteKeyValues(vmtKeyValues);
+        return backend_ ? backend_->materials().errorMaterial() : nullptr;
+    }
+    std::unique_ptr<VmtDoc> source = VmtFromKeyValues(*vmtKeyValues);
+    DeleteKeyValues(vmtKeyValues);
+    Material* material = backend_->materials().create(materialName, std::move(source));
+    if (!material) return backend_->materials().errorMaterial();
+    material->IncrementReferenceCount();
+    return material->GetQueueFriendlyVersion();
 }
 
-IMaterial* MaterialSystem::FindProceduralMaterial(const char* materialName, const char* textureGroupName, KeyValues* vmtKeyValues) {
-    if (IMaterial* existing = FindMaterial(materialName, textureGroupName, false, nullptr)) {
-        if (!existing->IsErrorMaterial()) return existing;
+// Stock: a material of this name among the manual ones is returned as it is (its reference count is not raised); otherwise a new one is
+// made from the tree, also without a count.
+IMaterial* MaterialSystem::FindProceduralMaterial(const char* materialName, const char*, KeyValues* vmtKeyValues) {
+    if (!backend_) {
+        DeleteKeyValues(vmtKeyValues);
+        return nullptr;
     }
-    return CreateMaterial(materialName, vmtKeyValues);
+    if (Material* existing = backend_->materials().findManual(materialName)) {
+        DeleteKeyValues(vmtKeyValues);
+        return existing->GetQueueFriendlyVersion();
+    }
+    if (!vmtKeyValues) return backend_->materials().errorMaterial();
+    std::unique_ptr<VmtDoc> source = VmtFromKeyValues(*vmtKeyValues);
+    DeleteKeyValues(vmtKeyValues);
+    Material* material = backend_->materials().create(materialName, std::move(source));
+    return material ? material->GetQueueFriendlyVersion() : backend_->materials().errorMaterial();
 }
 
 IMaterial* MaterialSystem::FindMaterial(char const* materialName, const char* textureGroupName, bool complain, const char*) {

@@ -410,4 +410,30 @@ void VmtDoc::setFloat(uint32_t parent, std::string_view key, float value) {
     node.text = {};
 }
 
+uint32_t VmtDoc::appendSection(uint32_t parent, std::string_view key) { return newNode(parent, keep(key)); }
+
+void VmtDoc::appendString(uint32_t parent, std::string_view key, std::string_view value) {
+    VmtNode& node = nodes_[newNode(parent, keep(key))];
+    node.type = VmtType::String;
+    node.text = keep(value);
+}
+
+void VmtDoc::appendInt(uint32_t parent, std::string_view key, int32_t value) {
+    VmtNode& node = nodes_[newNode(parent, keep(key))];
+    node.type = VmtType::Int;
+    node.intValue = value;
+}
+
+void VmtDoc::appendFloat(uint32_t parent, std::string_view key, float value) {
+    VmtNode& node = nodes_[newNode(parent, keep(key))];
+    node.type = VmtType::Float;
+    node.floatValue = value;
+}
+
+void VmtDoc::appendUInt64(uint32_t parent, std::string_view key, uint64_t value) {
+    VmtNode& node = nodes_[newNode(parent, keep(key))];
+    node.type = VmtType::UInt64;
+    node.uint64Value = value;
+}
+
 }   // namespace g64ms
