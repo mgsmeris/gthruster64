@@ -106,10 +106,10 @@ the existing sm3hlsl translation. `ShaderEntryLock` is not needed for our shader
 setup. Nothing is lost relative to today; each port moves a shader from the fallback to the native path.
 
 Unported features (fall back): blend modulate, seamless mapping, outline and soft edges, masked blending, the
-lightmapped flashlight pass, rare lightmapped mixes the pack leaves out (second normal map with a detail texture, light
+lightmapped flashlight pass with a second normal map, self-shadowed bump, envmap or light warp, rare lightmapped mixes the pack leaves out (second normal map with a detail texture, light
 warp with detail / second normal map / second base texture, self-shadowed bump without diffuse bump lighting); for
-VertexLitGeneric: the flashlight pass, wrinkle and stretch maps, depth blend, seamless mapping, `selfillum_envmapmask_alpha`,
-envmap sphere legacy, cloak, sheen, emissive blend, distance alpha, compressed vertex normals (the renderer decompresses); all stock shaders without a class (Sky,
+VertexLitGeneric: the flashlight pass of normal-mapped (`bump`) and phong (`skin`) materials, and of materials with a cubemap, self-illum or a flashlight-incompatible feature, wrinkle and stretch maps, depth blend, seamless mapping, `selfillum_envmapmask_alpha`,
+envmap sphere legacy, cloak, sheen, emissive blend, distance alpha, compressed vertex normals (the renderer decompresses); all stock shaders without a class (Sky_HDR_DX9 and the compressed HDR sky, a 16 bit integer HDR sky texture,
 SpriteCard, Water, Eyes, Refract, DecalModulate, WorldTwoTextureBlend, UnlitTwoTexture, SubRect, ...).
 
 Ported in round 2: LightmappedGeneric / WorldVertexTransition normal maps (diffuse bump over three lightmaps, self-shadowed
@@ -125,8 +125,57 @@ constant, map and factor, phong warp, fresnel ranges, boost, constant and albedo
 diffuse warp, envmap with fresnel, self-illum with fresnel, detail, rim light with exponent, boost and mask). Everything
 below is still the fallback.
 
-Not started: the flashlight pass (needs a per-frame flashlight constant block and a shadow depth sampler in the ABI, and
-the renderer to submit the second pass), Sky, SpriteCard, UnlitTwoTexture, Water and the other tier 3 shaders.
+Ported in round 4:
+
+- The combo pack shrank from 18.4 MB (2297 shaders, 1826 unique) to 10.5 MB (1384 shaders, 1057 unique, including the new
+  programs below): `HALFLAMBERT`, `BLENDTINTBYBASEALPHA` and `ALPHATEST` are material constants in the four material
+  programs (`MaterialCommon.alphaParams` z and w, and the blend-tint float of each material), read with a runtime branch.
+  All cases stayed bit identical. Cost to know about: every draw of those programs now runs a shader that contains
+  `clip`, so a GPU may disable early depth rejection for opaque draws. If measurement shows that, the alpha test axis
+  can be restored per program (one axis and one `combo.Set` each).
+- The flashlight pass, section 2.5: VertexLitGeneric / UnlitGeneric's flashlight (lit, no cubemap, no self-illum,
+  no normal map, no phong) through `PrepareFlashlight`, and LightmappedGeneric / WorldVertexTransition (plain, normal map,
+  second base texture, detail) through the `WorldFlashlight` program.
+- Sky (`Program::Sky`): `$color`, `$basetexturetransform`, depth alpha, no fog, sRGB read unless `textureFloat`. The four
+  texel-offset coordinates of the stock vertex shader are zero and never read, so the port has one.
+
+Still the fallback after round 4: Sky_HDR_DX9 and the compressed HDR sky, SpriteCard, UnlitTwoTexture, Water, Eyes and
+EyeRefract, Refract, DecalModulate, WorldTwoTextureBlend, SubRect, the flashlight of the bump and skin programs, and wrinkle
+and stretch maps of the skin program. The round ended before these were started.
+
+### 2.5 What g64render must submit for the flashlight pass
+
+A flashlight pass is a second draw of a material that the flashlight reaches. The stock engine does the same
+(`hasFlashlight` in `DrawPass`).
+
+1. For each material and each flashlight that touches the draw, call `IShader::PrepareFlashlight(params, config, out)`.
+   `false` means the material has no ported flashlight pass: draw the stock shader's flashlight pass through the
+   fallback. On success `out.passes[0]` is drawn after the normal passes of the material, with the usual root
+   parameters 0 to 6 and the pass's constants and textures. `PreparedPass.flashlight` is `true`.
+2. Root parameter 7 is `CBV(b5)`, a `FlashlightConstants` (`abi/g64_abi.h`). Fill it per flashlight, once per frame:
+   - `worldToTexture`: row-major, the transpose of the stock `VMatrix` that `SetFlashlightVertexShaderConstants`
+     uploads with `.Base()` (register k holds output component k, so row i of ours is component i of those registers).
+   - `color`: the flashlight colour times `0.25` in HDR or `2.0` without, times `2.5` if blending is sRGB-correct
+     (`SetFlashLightColorFromState`); `w` is `2.0` for `$flashlightnolambert` materials, else `0`.
+   - `position`, `attenuation` (constant, linear, quadratic, `w` the far plane).
+   - `shadowTweaks`: x the filter size (vertex-lit: `filterSize / shadowMapResolution`; the world pass uses
+     `filterSize / 1024`, as the stock world code does), y the shadow attenuation (times `0.1` for sRGB-correct blending),
+     zw the jitter of `HashShadow2DJitter`.
+   - `screenScale`: back buffer size divided by 32 (the size of the rotation noise map); `state.x` is 1 when the
+     flashlight has shadows.
+3. Texture slots outside the material's own: `t15` the flashlight cookie (sRGB read), `t10` the 32x32 rotation noise
+   (non-sRGB, point), `t12` the shadow depth map (a plain depth shader resource, `r` is the depth, point sampler `s12`,
+   no comparison sampler). The shader does the compare itself, with the stock ATI path (8 taps rotated by the noise map),
+   which is what the test reproduces bit for bit with `FLASHLIGHTDEPTHFILTERMODE=1`. Bind a 1x1 white depth when
+   the flashlight has no shadows (`state.x` is 0, the slot is not read).
+4. The pass state comes ready from `PrepareFlashlight`: additive blend (alpha-add when `$alpha` is not 1 or the base
+   texture is translucent), no depth write, no alpha write, fog to black, depth func EQUAL when the material is alpha
+   tested (`PassState.depthEqual`, with the alpha test off in the shader of those passes).
+5. Vertex-lit: the pass uses the same program as the first pass with the `FLASHLIGHT` combo, so `PlanDraw`
+   needs the same `DrawVariant` (skinned or not); it ignores dynamic and static lights.
+
+Standard texture `StandardTexture::Grey` is the stock `TEXTURE_GREY` that a flashlight pass of a material without a base
+texture binds.
 
 ### 2.4 Assumptions to verify with an sa12 trace
 
@@ -143,8 +192,16 @@ Added in round 3, same kind of assumption: a directional light's position in the
 like the stock pixel shader does; `tex1D` of the stock ps_2_b reads a scalar into both coordinates, so the light warp is
 sampled at (r, r) (real warp textures are one pixel high, so only the first matters). The detail blend mode of the bump and
 skin programs is a material constant, not a shader permutation. The shader pack grew from 782 shaders (4.4 MB) to 2297
-(1826 unique, 18.4 MB), mostly pixel-shader combinations of the two new programs; making `HALFLAMBERT`, `BLENDTINTBYBASEALPHA`
-and `ALPHATEST` constants would cut it if the size matters.
+(1826 unique, 18.4 MB) in round 3; round 4 made `HALFLAMBERT`, `BLENDTINTBYBASEALPHA` and `ALPHATEST` constants (section 2.3).
+
+Added in round 4, same kind of assumption: the additive blend of the flashlight pass (`SetAdditiveBlendingShadowState`:
+alpha-add if alpha-modulated or the base texture is translucent, else add), fog to black with no depth or alpha writes, depth
+func EQUAL for alpha-tested materials, the colour scale and attenuation factors of section 2.5, and `TEXTURE_GREY`
+for materials without a base texture. All taken from memory of `BaseVSShader.cpp`, which the SDK does not have. The pixel
+shader of the stock world flashlight (`flashlight_ps2x.fxc`) is not in the SDK either: the reference of the world flashlight cases
+is a pixel shader written for the test from the stock vertex shader (`lightmappedgeneric_flashlight_vs20.fxc`) and the stock
+`DoFlashlight`, so those cases prove the port against that reading, not against the stock pixel shader. The shadow depth path
+is the stock ATI one (manual compare, no hardware filtering); the NVIDIA hardware PCF path is not ported.
 
 ## 3. Test
 
