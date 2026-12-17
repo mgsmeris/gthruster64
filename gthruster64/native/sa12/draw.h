@@ -3,6 +3,8 @@
 // shaderapi12.cpp after shadow.h, frame.h, shaders.h, dynamic.h and mesh.h.
 #pragma once
 #include <d3d12.h>
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -862,8 +864,9 @@ private:
 public:
     // The rasterizer's depth bias of a snapshot. Direct3D 9 took the bias in depth units and the slope
     // scale as a factor; Direct3D 12 takes the bias in steps of the depth format's smallest value.
-    // The reference sets the decal values from its config (-0.5 slope and -262144 bias are divided
-    // into 1 / value: -2 and -3.8e-6) and the shadow map's from SetShadowDepthBiasFactors.
+    // The reference (ApplyZBias, shaderapidx9 0x1800113a0) sets D3DRS_SLOPESCALEDEPTHBIAS and
+    // D3DRS_DEPTHBIAS to 1 / value of its decal config (-0.5 and -262144: -2 and -3.8e-6) and to the
+    // shadow map's SetShadowDepthBiasFactors values as given. There is no bias clamp in Direct3D 9.
     static void PolygonOffset(const Snapshot& s, DXGI_FORMAT dsf, INT& bias, FLOAT& slope)
     {
         float depthUnits = 0;
@@ -873,9 +876,10 @@ public:
         case SHADER_POLYOFFSET_SHADOW_BIAS: slope = s.shadowSlopeBias; depthUnits = s.shadowDepthBias; break;
         default: return;
         }
-        // 2^bits steps per 1.0; a float depth buffer counts in its 23 mantissa bits
-        float steps = dsf == DXGI_FORMAT_D16_UNORM ? 65536.0f : dsf == DXGI_FORMAT_D32_FLOAT || dsf == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 8388608.0f : 16777216.0f;
-        bias = INT(std::lround(depthUnits * steps));
+        // 2^bits steps per 1.0 on the UNORM buffers this renderer makes (D16 and D24). A float buffer
+        // would count 2^(23 - exponent(z)), which is also 2^24 for depth in [0.5, 1).
+        double steps = double(depthUnits) * (dsf == DXGI_FORMAT_D16_UNORM ? 65536.0 : 16777216.0);
+        bias = INT(std::clamp(std::round(steps), double(INT_MIN), double(INT_MAX)));   // the client's factors are plain cvars
     }
     // The description of a pipeline; d is zeroed by the caller (its bytes are hashed, warmup.h).
     static void Describe(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3D12RootSignature* rootSignature, const Snapshot& s, const Compiled* vs, const Compiled* ps,

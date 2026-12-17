@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <dxgiformat.h>
 #include <algorithm>
+#include <climits>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -231,13 +232,16 @@ int main(int argc, char** argv)
         Sa12PolygonOffset(decal, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
         Check(bias == -64 && slope == -2.0f, "decal on a 24-bit buffer: -2 slope, 1/-262144 of the depth range", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
         Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
-        Check(bias == 8389 && slope == 16.0f, "shadow map defaults (SDK: slope 16, bias 0.0005)", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        Check(bias == 1678 && slope == 2.0f, "shadow map defaults (GMod's cvars: slope 2, bias 0.0001)", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
         Sa12PolygonOffset(shadow, DXGI_FORMAT_D16_UNORM, &bias, &slope);
-        Check(bias == 33, "the same bias on a 16-bit buffer is 256 times fewer steps", std::to_string(bias).c_str());
+        Check(bias == 7, "the same bias on a 16-bit buffer is 256 times fewer steps", std::to_string(bias).c_str());
         api->SetShadowDepthBiasFactors(4.0f, 0.001f);
         Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
         Check(bias == 16777 && slope == 4.0f, "SetShadowDepthBiasFactors reaches the next draw", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
-        api->SetShadowDepthBiasFactors(16.0f, 0.0005f);
+        api->SetShadowDepthBiasFactors(2.0f, -1000.0f);
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == INT_MIN, "a bias past the integer range is clamped", std::to_string(bias).c_str());
+        api->SetShadowDepthBiasFactors(2.0f, 0.0001f);
         api->ClearSnapshots();
     }
 

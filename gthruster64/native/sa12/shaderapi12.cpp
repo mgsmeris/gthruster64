@@ -1423,8 +1423,10 @@ public:
         else if (!e.stencil) { e.stencilFunc = SHADER_STENCILFUNC_ALWAYS; e.stencilPass = e.stencilFail = e.stencilZFail = SHADER_STENCILOP_KEEP; e.stencilRef = 0; e.stencilMask = e.stencilWriteMask = 0xFF; }
     }
     StateSnapshot_t ovDepthPass = -1;
-    // the shadow map bias as the client sets it for each flashlight (IMaterialSystem's defaults until then)
-    float shadowSlopeBias = 16.0f, shadowDepthBias = 0.0005f;
+    // the shadow map bias as the client sets it for each flashlight; until then GMod's defaults of
+    // mat_slopescaledepthbias_shadowmap and mat_depthbias_shadowmap (2 and 0.0001, not the SDK's 16 and 0.0005)
+    static constexpr float DefaultShadowSlopeBias = 2.0f, DefaultShadowDepthBias = 0.0001f;
+    float shadowSlopeBias = DefaultShadowSlopeBias, shadowDepthBias = DefaultShadowDepthBias;
     int shadowBiasLogs = 0;
     void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; ovDepthPass = pass; }
     void OverrideAlphaWriteEnable(bool on, bool w) override { ovAlpha = on; ovAlphaOn = w; }
@@ -1884,8 +1886,12 @@ public:
     void DisableAlphaToCoverage() override { alphaToCoverage = false; }
     void SetShadowDepthBiasFactors(float slopeScale, float depthBias) override
     {
-        if ((slopeScale != shadowSlopeBias || depthBias != shadowDepthBias) && shadowBiasLogs++ < 4)
+        constexpr int MaxShadowBiasLogs = 4;     // Lua's projected textures can change it per light, every frame
+        if (shadowBiasLogs < MaxShadowBiasLogs && (slopeScale != shadowSlopeBias || depthBias != shadowDepthBias))
+        {
+            shadowBiasLogs++;
             Say("shaderapi12: shadow map depth bias: slope scale %g, bias %g", slopeScale, depthBias);
+        }
         shadowSlopeBias = slopeScale; shadowDepthBias = depthBias;
     }
     void ComputeVertexDescription(unsigned char* p, VertexFormat_t f, MeshDesc_t& d) const override { ComputeVertexDesc(p, f, static_cast<VertexDesc_t&>(d)); }
@@ -2577,7 +2583,14 @@ public:
         if (id >= 0 && t.UsesShaders())
             s_shaders.PrefetchSnapshot(s_snapshots.NameOf(t.vs), t.vsStatic, s_snapshots.NameOf(t.ps), t.psStatic,
                                        t.alphaTest && t.alphaFunc != SHADER_ALPHAFUNC_ALWAYS ? uint32_t(t.alphaFunc) + 1 : 0);
-        if (id >= 0 && device->render.source) s_warm.Snapshotted(t);
+        if (id >= 0 && device->render.source)
+        {
+            // warmed as drawn (ApplyDynamicState); the client's current factors belong to the render
+            // thread, so a shadow depth pass is guessed with the defaults
+            Snapshot drawn = t;
+            if (drawn.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { drawn.shadowSlopeBias = DefaultShadowSlopeBias; drawn.shadowDepthBias = DefaultShadowDepthBias; }
+            s_warm.Snapshotted(drawn);
+        }
         return StateSnapshot_t(id < 0 ? 0 : id);
     }
     void ClearSnapshots() override { s_snapshots.Clear(); }
