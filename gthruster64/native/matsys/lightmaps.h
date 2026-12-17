@@ -1,0 +1,50 @@
+// Lightmap pages: the textures the engine's surfaces share for baked lighting, and the page a lightmapped draw
+// samples. A page is an RGBA8888 shader API texture; the engine writes rectangles into it as it packs surfaces
+// (IMaterialSystem::UpdateLightmap), and IShaderUtil::BindStandardTexture binds the current page for the
+// lightmap samplers of LightmappedGeneric and its relatives.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "shaderapi/ishaderapi.h"
+
+namespace g64ms {
+
+class LightmapPages {
+public:
+    static constexpr int kInvalidPage = -1;
+
+    explicit LightmapPages(IShaderAPI& api) : api_(api) {}
+    LightmapPages(const LightmapPages&) = delete;
+    LightmapPages& operator=(const LightmapPages&) = delete;
+    ~LightmapPages();
+
+    // Page size for pages made from now on (the engine asks the same size for every page of a map).
+    void setPageSize(int width, int height);
+    int pageWidth() const { return width_; }
+    int pageHeight() const { return height_; }
+
+    // A new page, black. Returns its id, or kInvalidPage when the shader API cannot make the texture.
+    int allocatePage();
+    // The page of solid white that surfaces without a lightmap read.
+    int whitePage();
+    // Writes a rectangle of RGBA8 texels (rows `rowBytes` apart; 0 for tightly packed) into a page.
+    bool updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes);
+
+    void setCurrentPage(int page) { current_ = page; }
+    int currentPage() const { return current_; }
+    // The shader API handle of a page; 0 for an id that does not exist.
+    intptr_t handle(int page) const;
+    int pageCount() const { return static_cast<int>(pages_.size()); }
+
+private:
+    IShaderAPI& api_;
+    int width_ = 256;
+    int height_ = 256;
+    int current_ = kInvalidPage;
+    int white_ = kInvalidPage;
+    std::vector<intptr_t> pages_;
+};
+
+}   // namespace g64ms

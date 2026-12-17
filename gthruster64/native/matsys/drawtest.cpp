@@ -1,10 +1,13 @@
-// Offline test of phase 4: real materials from the game's VPKs, bound and drawn through ShaderSystem and the
-// immediate context to a D3D12 render target (sa12 on this machine's adapter or WARP), with the stock
-// stdshader_dx9.dll doing the shader work. Nothing is written to the game's folder.
+// Offline test of phase 4: real materials from the game's VPKs with their real textures (the texture library through
+// TextureStack) and a lightmap page, bound and drawn through ShaderSystem and the immediate context to a D3D12
+// render target (sa12 on this machine's adapter or WARP), with the stock stdshader_dx9.dll doing the shader work.
+// The pixels are checked against what the files say. Nothing is written to the game's folder.
 //   drawtest [path to GMod's bin\win64]
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -22,8 +25,11 @@
 
 #include "diag.h"
 #include "immediate_context.h"
+#include "lightmaps.h"
 #include "material_dict.h"
 #include "shader_system.h"
+#include "shader_util.h"
+#include "texture_stack.h"
 #include "vpk.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
@@ -99,65 +105,26 @@ private:
     std::vector<std::shared_ptr<g64fs::VpkArchive>> archives_;
 };
 
-// ---- stand-in for phase 3: every texture name is a 4x4 solid colour made from the name's hash
+// The materials the pixel comparison is made on: opaque unlit materials over textures of the game, whose drawn colour
+// the files themselves predict. They are served as .vmt files under materials/g64test/ on top of the game's files.
+const char* const kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfloor005a", "dev/dev_measuregeneric01", "concrete/forest_road01",
+                                          "concrete/concretefloor_bunker02a", "brick/brickwall003a", "nature/blendsandsand008a", "metal/metalfloor001a"};
 
-// The shaders call ITexture methods while they snapshot (sizes for texel constants, frame count), so a texture
-// object needs the 2013 SDK ITexture vtable: name, sizes and frame count answer, every other slot answers 0.
-const char* fakeName(void*) { return "faketexture"; }
-intptr_t fakeSize(void*) { return 4; }
-intptr_t fakeFrames(void*) { return 1; }
-intptr_t fakeZero(void*) { return 0; }
-
-struct FakeTexture {
-    static constexpr int kSlots = 64;
-    static void** vtable() {
-        static void* slots[kSlots] = {};
-        if (!slots[0]) {
-            for (void*& slot : slots) slot = reinterpret_cast<void*>(&fakeZero);
-            slots[0] = reinterpret_cast<void*>(&fakeName);
-            for (int size : {1, 2, 3, 4, 18, 19}) slots[size] = reinterpret_cast<void*>(&fakeSize);   // mapping, actual and depth sizes
-            slots[5] = reinterpret_cast<void*>(&fakeFrames);
-        }
-        return slots;
-    }
-    void** vt = vtable();
-    intptr_t handle = 0;
-};
-
-class FakeTextures final : public TextureServices {
+class ReferenceVmts final : public VmtFileSource {
 public:
-    explicit FakeTextures(IShaderAPI& api) : api_(api) {}
-    g64ms::ITexture* load(const char* name, const char*, int) override { return find(name, false); }
-    g64ms::ITexture* loadCubeMap(const char* name, int) override { return find(name, true); }
-    ShaderApiTextureHandle apiHandle(g64ms::ITexture* texture, int, int) override {
-        ++lookups;
-        return reinterpret_cast<FakeTexture*>(texture)->handle;
+    explicit ReferenceVmts(VpkFiles& files) : files_(files) {}
+    bool read(std::string_view path, std::vector<char>& bytes) override {
+        constexpr std::string_view kPrefix = "materials/g64test/unlit";
+        if (path.substr(0, kPrefix.size()) != kPrefix) return files_.read(path, bytes);
+        const size_t index = static_cast<size_t>(std::atoi(std::string(path.substr(kPrefix.size())).c_str()));
+        if (index >= std::size(kReferenceTextures)) return false;
+        const std::string text = std::string("\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n}\n";
+        bytes.assign(text.begin(), text.end());
+        return true;
     }
-    size_t count() const { return made_.size(); }
-    uint64_t lookups = 0;
 
 private:
-    g64ms::ITexture* find(const char* name, bool cube) {
-        const std::string key = lower(name) + (cube ? "#cube" : "");
-        auto it = made_.find(key);
-        if (it != made_.end()) return reinterpret_cast<g64ms::ITexture*>(it->second.get());
-        const uint32_t hash = static_cast<uint32_t>(std::hash<std::string>{}(key));
-        uint8_t pixels[4 * 4 * 4];
-        for (int i = 0; i < 16; ++i) {
-            pixels[i * 4 + 0] = static_cast<uint8_t>(64 + (hash & 0x7F));
-            pixels[i * 4 + 1] = static_cast<uint8_t>(64 + ((hash >> 8) & 0x7F));
-            pixels[i * 4 + 2] = static_cast<uint8_t>(64 + ((hash >> 16) & 0x7F));
-            pixels[i * 4 + 3] = 255;
-        }
-        auto texture = std::make_unique<FakeTexture>();
-        texture->handle = api_.CreateTexture(4, 4, 1, IMAGE_FORMAT_RGBA8888, 1, 1, cube ? TEXTURE_CREATE_CUBEMAP : 0, name, "test");
-        api_.ModifyTexture(texture->handle);
-        for (int face = 0; face < (cube ? 6 : 1); ++face)
-            api_.TexImage2D(0, face, IMAGE_FORMAT_RGBA8888, 0, 4, 4, IMAGE_FORMAT_RGBA8888, false, pixels);
-        return reinterpret_cast<g64ms::ITexture*>(made_.emplace(key, std::move(texture)).first->second.get());
-    }
-    IShaderAPI& api_;
-    std::map<std::string, std::unique_ptr<FakeTexture>> made_;
+    VpkFiles& files_;
 };
 
 // ---- the GMod install's own vstdlib answers VEngineCvar004 for the shader DLLs
@@ -174,24 +141,20 @@ bool isSceneShader(const std::string& name) {
     return false;
 }
 
+constexpr int kCells = 8;
+
 struct Scene {
     std::string shader;
     Material* material;
+    std::string baseTexture;   // the $basetexture name as the .vmt gave it
 };
 
 }   // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* e) -> LONG {
-        if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-        HMODULE m = nullptr; char name[260] = "?";
-        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)e->ExceptionRecord->ExceptionAddress, &m);
-        if (m) GetModuleFileNameA(m, name, sizeof name);
-        std::printf("DBG access violation at %p (%s + 0x%llx), address %p\n", e->ExceptionRecord->ExceptionAddress, name, (unsigned long long)((char*)e->ExceptionRecord->ExceptionAddress - (char*)m), (void*)e->ExceptionRecord->ExceptionInformation[1]);
-        return EXCEPTION_CONTINUE_SEARCH;
-    });
-    const std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
+    const bool verbose = argc > 1 && !std::strcmp(argv[1], "--list");
+    const std::string bin = argc > 1 && !verbose ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
     std::string root = bin.substr(0, bin.rfind('\\'));
     root = root.substr(0, root.rfind('\\'));   // ...\GarrysMod
     std::printf("drawtest: materials drawn through the shader binding and sa12 (%s)\n", root.c_str());
@@ -206,7 +169,13 @@ int main(int argc, char** argv) {
     RegisterClassW(&wc);
     HWND window = CreateWindowExW(0, L"drawtest", L"drawtest", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
     auto* manager = static_cast<IShaderDeviceMgr*>(Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
-    check(manager->Connect(nullptr) && manager->Init() == INIT_OK, "device manager connected and initialised");
+    // The material system's IShaderUtil reaches the shader API through the factory it is connected with.
+    static ShaderUtil* utilForFactory = nullptr;
+    check(manager->Connect([](const char* name, int* returnCode) -> void* {
+              if (returnCode) *returnCode = 0;
+              return !std::strcmp(name, SHADER_UTIL_INTERFACE_VERSION) ? static_cast<void*>(utilForFactory) : nullptr;
+          }) && manager->Init() == INIT_OK,
+          "device manager connected (with IShaderUtil) and initialised");
     ShaderDeviceInfo_t mode;
     mode.m_DisplayMode.m_nWidth = 640;
     mode.m_DisplayMode.m_nHeight = 480;
@@ -225,13 +194,25 @@ int main(int argc, char** argv) {
     config.dxSupportLevel = hardware->GetDXSupportLevel();
     std::printf("  dx level %d, MaterialSystem_Config_t is %zu bytes (GMod's: 124)\n", hardware->GetDXSupportLevel(), sizeof config);
     check(sizeof config >= 124, "the SDK's MaterialSystem_Config_t covers GMod's 124 bytes (its 4 extra bytes trail the struct)");
+    LightmapPages lightmaps(*api);
+    ShaderUtil util(config, lightmaps);
+    util.setShaderApi(api);
+    utilForFactory = &util;
 
-    // 2. shader DLLs
+    // 2. textures and shader DLLs
+    std::printf("textures\n");
+    std::vector<std::string> searchPaths = {root + "\\garrysmod"};
+    for (const char* pack : {"garrysmod\\garrysmod_dir.vpk", "garrysmod\\fallbacks_dir.vpk", "sourceengine\\hl2_misc_dir.vpk",
+                             "sourceengine\\hl2_textures_dir.vpk", "sourceengine\\hl2_pak_dir.vpk"})
+        searchPaths.push_back(root + "\\" + pack);
+    std::unique_ptr<TextureStack> stack = TextureStack::create(searchPaths);
+    check(stack != nullptr, "texture library started on sa12's device");
+    if (!stack) return 1;
+
     std::printf("shader DLLs\n");
     HMODULE vstdlib = LoadLibraryExA((bin + "\\vstdlib.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     if (vstdlib) g_vstdlibFactory = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(vstdlib, "CreateInterface"));
-    FakeTextures textures(*api);
-    ShaderSystem shaders(*api, *shadow, textures, hardware, &config, vstdlib ? &cvarFactory : nullptr);
+    ShaderSystem shaders(*api, *shadow, stack->services(), hardware, &config, vstdlib ? &cvarFactory : nullptr);
     std::string error;
     check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + L"\\stdshader_dx9.dll", error), "stdshader_dx9.dll loaded and connected", error);
     check(shaders.catalog().find("UnlitGeneric") && shaders.catalog().find("LightmappedGeneric") && shaders.catalog().find("VertexLitGeneric"),
@@ -245,105 +226,170 @@ int main(int argc, char** argv) {
     std::printf("materials\n");
     VpkFiles files;
     check(files.mount(root + "\\"), "game VPKs mounted");
-    MaterialDict dict(files, shaders.catalog());
+    ReferenceVmts referenceFiles(files);
+    MaterialDict dict(referenceFiles, shaders.catalog());
     dict.setShaderRuntime(&shaders);
     std::vector<std::string> names;
     for (const char* directory : {"materials/dev", "materials/brick", "materials/concrete", "materials/metal", "materials/models/props_c17",
                                   "materials/models/props_junk", "materials/sprites", "materials/effects", "materials/nature", "materials/glass",
-                                  "materials/tile", "materials/wood"})
+                                  "materials/tile", "materials/wood", "materials/vgui", "materials/console", "materials/models/props_combine",
+                                  "materials/models/props_lab", "materials/models/props_debris"})
         files.collect(directory, names.size() + 40, names);
     std::map<std::string, int> perShader;
     std::vector<Scene> scene;
+    for (size_t i = 0; i < std::size(kReferenceTextures); ++i) {
+        Material* material = dict.find("g64test/unlit" + std::to_string(i), "Other textures", false);
+        if (material && !material->IsErrorMaterial() && material->shader()) scene.push_back({material->shaderName(), material, kReferenceTextures[i]});
+    }
+    check(scene.size() == std::size(kReferenceTextures), "the reference materials were made");
     for (const std::string& path : names) {
-        if (scene.size() >= 36) break;
+        if (scene.size() >= kCells * kCells) break;
         const std::string name = path.substr(10, path.size() - 14);   // without "materials/" and ".vmt"
         Material* material = dict.find(name, "Other textures", false);
         if (!material || material->IsErrorMaterial() || !material->shader()) continue;
-        // the full-screen effects of materials/dev need render targets the stand-in textures do not provide
-        if (!isSceneShader(material->shaderName()) || perShader[material->shaderName()]++ >= 4) continue;
-        scene.push_back({material->shaderName(), material});
+        // the full-screen effects of materials/dev need render targets the texture library does not provide yet
+        if (!isSceneShader(material->shaderName()) || perShader[material->shaderName()]++ >= 12) continue;
+        Scene entry{material->shaderName(), material, ""};
+        bool found = false;
+        if (g64ms::IMaterialVar* var = material->FindVar("$basetexture", &found, false); found && var && var->IsDefined() && var->type() == MATERIAL_VAR_TYPE_STRING)
+            entry.baseTexture = var->GetStringValue();
+        scene.push_back(entry);
     }
     std::printf("  %zu materials of %zu shaders found in %zu .vmt files\n", scene.size(), perShader.size(), names.size());
     check(scene.size() >= 8 && perShader.size() >= 3, "a scene of real materials of several shaders");
 
-    // 4. draw
+    // 4. precache every material (this loads their textures), wait for the textures, and make the lightmap page
     std::printf("draws\n");
-    constexpr int kSize = 512, kCells = 8, kCell = kSize / kCells;
+    constexpr int kSize = 512, kCell = kSize / kCells;
     intptr_t colorTarget = api->CreateTexture(kSize, kSize, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "drawtest rt", "test");
     intptr_t depthTarget = api->CreateDepthTexture(IMAGE_FORMAT_NV_DST24, kSize, kSize, "drawtest depth", true);
     check(colorTarget && depthTarget, "render target and depth buffer");
     ImmediateContext context(*api, *device);
     context.setRenderTarget(colorTarget, depthTarget);
     context.setPixelSpaceMatrices(kSize, kSize);
-    context.clear(255, 0, 255, 255, true, kSize, kSize);
+    for (Scene& entry : scene) context.bind(*entry.material);
+    check(stack->settle(60000), "every texture of the scene loaded and published");
 
-    uint64_t drawsBefore = 0, psosBefore = 0, skippedBefore = 0;
+    constexpr int kPageSize = 256;
+    lightmaps.setPageSize(kPageSize, kPageSize);
+    const int rampPage = lightmaps.allocatePage();
+    check(rampPage != LightmapPages::kInvalidPage, "lightmap page allocated");
+    std::vector<uint8_t> ramp(static_cast<size_t>(kPageSize) * kPageSize * 4);
+    for (int y = 0; y < kPageSize; ++y)
+        for (int x = 0; x < kPageSize; ++x) {
+            uint8_t* texel = &ramp[(static_cast<size_t>(y) * kPageSize + x) * 4];
+            texel[0] = texel[1] = texel[2] = static_cast<uint8_t>(32 + x * 223 / (kPageSize - 1));   // dark on the left, bright on the right
+            texel[3] = 255;
+        }
+    check(lightmaps.updateRect(rampPage, 0, 0, kPageSize, kPageSize, ramp.data(), 0), "lightmap page written");
+
+    struct Pass {
+        const char* name;
+        int page;
+        std::vector<uint8_t> pixels;
+    };
+    Pass passes[2] = {{"gradient lightmap", rampPage, {}}, {"white lightmap", LightmapPages::kInvalidPage, {}}};
+    int expectedPasses = 0, translucentMismatch = 0;
+    uint64_t drawsBefore = 0, psosBefore = 0, skippedBefore = 0, drawsAfter = 0, psosAfter = 0, skippedAfter = 0;
     const char* drawError = "";
     Sa12DrawStats(&drawsBefore, &psosBefore, &skippedBefore, &drawError);
-    int expectedPasses = 0, translucentMismatch = 0, noFormat = 0;
-    for (size_t i = 0; i < scene.size(); ++i) {
-        Material& material = *scene[i].material;
-        std::printf("  [%zu] %s (%s)\n", i, material.GetName(), scene[i].shader.c_str());
-        context.bind(material);   // precaches: InitShaderParams, InitShaderInstance, snapshots
-        const ShaderRenderState* state = material.renderState();
-        if (!state) { ++noFormat; continue; }
-        const SnapshotGroup& group = state->groups[0];
-        bool anyTranslucent = false;
-        for (int pass = 0; pass < group.passCount; ++pass) anyTranslucent |= api->IsTranslucent(group.snapshots[pass]);
-        if (anyTranslucent != material.IsTranslucent()) ++translucentMismatch;
-        if (group.passCount == 0 || state->vertexFormat == 0) { ++noFormat; continue; }
-        const float cell = static_cast<float>(kCell);
-        context.drawQuad(material, static_cast<float>(i % kCells) * cell + 2, static_cast<float>(i / kCells) * cell + 2, cell - 4, cell - 4);
-        expectedPasses += group.passCount;
+    for (Pass& pass : passes) {
+        lightmaps.setCurrentPage(pass.page);
+        context.clear(255, 0, 255, 255, true, kSize, kSize);
+        for (size_t i = 0; i < scene.size(); ++i) {
+            Material& material = *scene[i].material;
+            context.bind(material);
+            const ShaderRenderState* state = material.renderState();
+            if (!state) continue;
+            const SnapshotGroup& group = state->groups[0];
+            bool anyTranslucent = false;
+            for (int p = 0; p < group.passCount; ++p) anyTranslucent |= api->IsTranslucent(group.snapshots[p]);
+            if (anyTranslucent != material.IsTranslucent()) ++translucentMismatch;
+            if (group.passCount == 0 || state->vertexFormat == 0) continue;
+            const float cell = static_cast<float>(kCell);
+            context.drawQuad(material, static_cast<float>(i % kCells) * cell + 2, static_cast<float>(i / kCells) * cell + 2, cell - 4, cell - 4);
+            expectedPasses += group.passCount;
+        }
+        pass.pixels.resize(static_cast<size_t>(kSize) * kSize * 4);
+        context.readPixels(0, 0, kSize, kSize, pass.pixels.data());
     }
-    std::vector<uint8_t> pixels(kSize * kSize * 4);
-    context.readPixels(0, 0, kSize, kSize, pixels.data());
-    uint64_t drawsAfter = 0, psosAfter = 0, skippedAfter = 0;
     Sa12DrawStats(&drawsAfter, &psosAfter, &skippedAfter, &drawError);
     char first[300];
     const int validationErrors = Sa12DebugErrors(first, sizeof first);
-
-    std::printf("  %llu quads, %d passes expected, sa12 drew %llu with %llu new pipelines, %llu skipped; %llu snapshots taken, %llu passes through DrawSnapshot, %zu fake textures bound %llu times\n",
+    std::printf("  %llu quads, %d passes expected, sa12 drew %llu with %llu new pipelines, %llu skipped; %llu snapshots taken; %llu texture handles imported, %llu retargeted\n",
                 static_cast<unsigned long long>(context.drawCalls()), expectedPasses, static_cast<unsigned long long>(drawsAfter - drawsBefore),
                 static_cast<unsigned long long>(psosAfter - psosBefore), static_cast<unsigned long long>(skippedAfter - skippedBefore),
-                static_cast<unsigned long long>(shaders.snapshotsTaken()), static_cast<unsigned long long>(shaders.passesDrawn()),
-                textures.count(), static_cast<unsigned long long>(textures.lookups));
-    check(context.drawCalls() >= 4, "materials drew");
+                static_cast<unsigned long long>(shaders.snapshotsTaken()), static_cast<unsigned long long>(stack->imports()),
+                static_cast<unsigned long long>(stack->retargets()));
+    check(context.drawCalls() >= 8, "materials drew");
     check(drawsAfter - drawsBefore == static_cast<uint64_t>(expectedPasses), "sa12 drew exactly one call per pass of each material's snapshots");
-    check(shaders.passesDrawn() == static_cast<uint64_t>(expectedPasses), "ShaderSystem::DrawSnapshot ran once per pass");
     check(skippedAfter == skippedBefore && !*drawError, "no draw was skipped by sa12", drawError);
     check(translucentMismatch == 0, "Material::IsTranslucent agrees with sa12's IsTranslucent over every snapshot", std::to_string(translucentMismatch) + " differ");
     check(validationErrors == 0, "D3D12 validation layer: no errors", validationErrors ? first : "");
-    check(textures.lookups > 0, "textures reached the shader API through IShaderSystem::BindTexture");
+    check(stack->imports() > 0, "textures reached the shader API as imported resources");
 
-    // 5. what the render target holds
-    {
-        size_t other = 0, firstX = 0, firstY = 0;
-        for (size_t px = 0; px < static_cast<size_t>(kSize) * kSize; ++px) {
-            const uint8_t* p = &pixels[px * 4];
-            if (p[0] == 255 && p[1] == 0 && p[2] == 255) continue;
-            if (!other++) { firstX = px % kSize; firstY = px / kSize; }
-        }
-        std::printf("  %zu of %d pixels differ from the clear colour, first at %zu,%zu\n", other, kSize * kSize, firstX, firstY);
-    }
-    std::map<std::string, std::pair<int, int>> drawnPerShader;   // shader -> {quads, quads that changed the clear colour}
-    for (size_t i = 0; i < scene.size(); ++i) {
+    // 5. what the render target holds, against what the files say
+    const auto cellMean = [&](const std::vector<uint8_t>& pixels, size_t index, int firstColumn, int columns, double mean[3]) {
         // Ortho puts y up: grid row 0 is the bottom row of the image
-        const size_t x = (i % kCells) * kCell + kCell / 2, y = (kCells - 1 - i / kCells) * kCell + kCell / 2;
-        const uint8_t* p = &pixels[(y * kSize + x) * 4];
-        const bool changed = !(p[0] == 255 && p[1] == 0 && p[2] == 255);
-        if (i < 8) std::printf("  quad %zu centre %d %d %d %d\n", i, p[0], p[1], p[2], p[3]);
-        auto& entry = drawnPerShader[scene[i].shader];
-        ++entry.first;
-        entry.second += changed;
-    }
-    int totalChanged = 0;
-    for (const auto& [shaderName, counts] : drawnPerShader) {
-        std::printf("  %-22s %d materials, %d changed their pixels\n", shaderName.c_str(), counts.first, counts.second);
-        totalChanged += counts.second;
-    }
-    check(totalChanged >= static_cast<int>(scene.size() / 3), "at least a third of the materials put colour into the render target", std::to_string(totalChanged));
+        const int x0 = static_cast<int>(index % kCells) * kCell + 2, y0 = (kCells - 1 - static_cast<int>(index / kCells)) * kCell + 2;
+        mean[0] = mean[1] = mean[2] = 0;
+        int count = 0;
+        for (int y = y0; y < y0 + kCell - 4; ++y)
+            for (int x = x0 + firstColumn; x < x0 + firstColumn + columns; ++x, ++count)
+                for (int c = 0; c < 3; ++c) mean[c] += pixels[(static_cast<size_t>(y) * kSize + x) * 4 + c];
+        for (int c = 0; c < 3; ++c) mean[c] /= count;
+    };
+    const auto isClear = [](const double mean[3]) { return mean[0] > 254 && mean[1] < 1 && mean[2] > 254; };
+    const auto brightness = [](const double mean[3]) { return (mean[0] + mean[1] + mean[2]) / 3; };
 
+    std::map<std::string, std::array<int, 4>> perShaderResult;   // quads, left the clear colour, black, textured
+    int unlitCompared = 0, unlitAgree = 0, lightmapPairs = 0, lightmapDarker = 0, lightmapRamps = 0, lightmapRampsRising = 0;
+    const int span = kCell - 4;
+    for (size_t i = 0; i < scene.size(); ++i) {
+        double gradient[3], white[3], left[3], right[3];
+        cellMean(passes[0].pixels, i, 0, span, gradient);
+        cellMean(passes[1].pixels, i, 0, span, white);
+        cellMean(passes[0].pixels, i, 0, span / 4, left);
+        cellMean(passes[0].pixels, i, span - span / 4, span / 4, right);
+        auto& result = perShaderResult[scene[i].shader];
+        ++result[0];
+        if (verbose) std::printf("  quad %zu %s (%s) base %s%s: %.0f %.0f %.0f\n", i, scene[i].material->GetName(), scene[i].shader.c_str(), scene[i].baseTexture.c_str(),
+                                 !scene[i].baseTexture.empty() && stack->failed(scene[i].baseTexture.c_str()) ? " [failed to load]" : "", white[0], white[1], white[2]);
+        if (isClear(white)) { ++result[1]; continue; }
+        if (brightness(white) < 3) { ++result[2]; std::printf("  black: %s (%s) base %s\n", scene[i].material->GetName(), scene[i].shader.c_str(), scene[i].baseTexture.c_str()); continue; }
+        ++result[3];
+        if (lower(scene[i].shader) == "unlitgeneric" && !scene[i].baseTexture.empty() && !scene[i].material->IsTranslucent()) {
+            float expected[4];
+            if (stack->averageColour(scene[i].baseTexture.c_str(), expected)) {
+                ++unlitCompared;
+                double worst = 0;
+                for (int c = 0; c < 3; ++c) worst = (std::max)(worst, std::abs(white[c] - expected[c] * 255.0));
+                if (worst <= 40) ++unlitAgree;
+                else std::printf("  unlit differs: %s base %s drawn %.0f %.0f %.0f file %.0f %.0f %.0f\n", scene[i].material->GetName(), scene[i].baseTexture.c_str(),
+                                 white[0], white[1], white[2], expected[0] * 255, expected[1] * 255, expected[2] * 255);
+            }
+        }
+        if (lower(scene[i].shader) == "lightmappedgeneric") {
+            ++lightmapPairs;
+            lightmapDarker += brightness(gradient) < brightness(white);
+            ++lightmapRamps;
+            lightmapRampsRising += brightness(right) > brightness(left) * 1.5;
+        }
+    }
+    int totalTextured = 0;
+    for (const auto& [shaderName, counts] : perShaderResult) {
+        std::printf("  %-22s %d materials: %d left the clear colour unchanged, %d black, %d with colour\n", shaderName.c_str(), counts[0], counts[1], counts[2], counts[3]);
+        totalTextured += counts[3];
+    }
+    check(totalTextured >= static_cast<int>(scene.size() / 2), "at least half of the materials put colour into the render target", std::to_string(totalTextured));
+    check(unlitCompared >= 3 && unlitAgree * 10 >= unlitCompared * 8, "UnlitGeneric quads match their files' average colour (within 40/255)",
+          std::to_string(unlitAgree) + " of " + std::to_string(unlitCompared));
+    check(lightmapPairs >= 3 && lightmapDarker == lightmapPairs, "LightmappedGeneric quads are darker with the gradient page than with white",
+          std::to_string(lightmapDarker) + " of " + std::to_string(lightmapPairs));
+    check(lightmapRamps >= 3 && lightmapRampsRising * 10 >= lightmapRamps * 8, "LightmappedGeneric quads follow the lightmap's gradient (right quarter brighter than left)",
+          std::to_string(lightmapRampsRising) + " of " + std::to_string(lightmapRamps));
+
+    stack->releaseUnusedHandles();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);
     return g_failures ? 1 : 0;
 }

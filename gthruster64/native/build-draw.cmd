@@ -12,8 +12,12 @@ set DEFS=/DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_
 if not exist obj\LzmaDec.obj cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
 rem sa12 is C++17 and is built once per run of this script.
 cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT %DEFS% %SDKINC% /I%SDK%\utils\lzma\C /Foobj\draw\shaderapi12.obj sa12\shaderapi12.cpp || exit /b 1
-set MS=matsys\names.cpp matsys\vmt_parse.cpp matsys\vmt_patch.cpp matsys\diag.cpp matsys\material_var.cpp matsys\material.cpp matsys\material_dict.cpp matsys\shader_dll.cpp matsys\shader_system.cpp matsys\immediate_context.cpp
-set FS=fs\io.cpp fs\vpk.cpp fs\path.cpp
-cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /Imatsys /Ifs /Foobj\draw\ matsys\drawtest.cpp %MS% %FS% obj\draw\shaderapi12.obj obj\LzmaDec.obj /Feobj\drawtest.exe /link user32.lib synchronization.lib || exit /b 1
+set MS=matsys\names.cpp matsys\vmt_parse.cpp matsys\vmt_patch.cpp matsys\diag.cpp matsys\material_var.cpp matsys\material.cpp matsys\material_dict.cpp matsys\shader_dll.cpp matsys\shader_system.cpp matsys\immediate_context.cpp matsys\lightmaps.cpp matsys\shader_util.cpp
+set FS=fs\io.cpp fs\vpk.cpp fs\path.cpp fs\file.cpp fs\file_system.cpp fs\search_paths.cpp fs\report.cpp fs\async.cpp
+rem The texture library and the code that wires it in do not use the SDK headers; they are built with the library's own flags.
+if not exist obj\drawtex mkdir obj\drawtex
+set TEX=render\textures\image_format.cpp render\textures\vtf_file.cpp render\textures\pixel_convert.cpp render\textures\gpu_texture.cpp render\textures\gpu_upload.cpp render\textures\texture.cpp render\textures\texture_special.cpp render\textures\scratch_vtf.cpp render\textures\gmod_texture.cpp matsys\texture_services.cpp matsys\texture_stack.cpp
+cl /nologo /c /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /I. /Imatsys /Ifs /Icore /Foobj\drawtex\ %TEX% core\g64core.cpp || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\draw\ matsys\drawtest.cpp %MS% %FS% obj\draw\shaderapi12.obj obj\LzmaDec.obj obj\drawtex\*.obj /Feobj\drawtest.exe /link user32.lib synchronization.lib d3d12.lib dxgi.lib || exit /b 1
 echo built drawtest
 obj\drawtest.exe %*

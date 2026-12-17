@@ -1,0 +1,66 @@
+// IShaderUtil ("VShaderUtil001"): what the shader API (sa12) asks of the material system. In GMod it is the second
+// base of CMaterialSystem (36 slots, docs/gmod-materialsystem.md); sa12 reaches it through the factory it was
+// connected with, so the layout is forced by it. Not queued: every mesh hook answers "go ahead".
+#pragma once
+#include "materialsystem/materialsystem_config.h"
+#include "shaderapi/ishaderutil.h"
+
+#include "lightmaps.h"
+
+namespace g64ms {
+
+class ShaderUtil final : public IShaderUtil {
+public:
+    ShaderUtil(MaterialSystem_Config_t& config, LightmapPages& lightmaps) : config_(config), lightmaps_(lightmaps) {}
+
+    // IAppSystem
+    bool Connect(CreateInterfaceFn) override { return true; }
+    void Disconnect() override {}
+    void* QueryInterface(const char*) override { return nullptr; }
+    InitReturnVal_t Init() override { return INIT_OK; }
+    void Shutdown() override {}
+
+    MaterialSystem_Config_t& GetConfig() override { return config_; }
+    bool ConvertImageFormat(unsigned char* src, ImageFormat srcFormat, unsigned char* dst, ImageFormat dstFormat, int width, int height,
+                            int srcStride, int dstStride) override;
+    int GetMemRequired(int width, int height, int depth, ImageFormat format, bool mipmap) override;
+    const ImageFormatInfo_t& ImageFormatInfo(ImageFormat format) const override;
+    void BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) override;
+    void GetLightmapDimensions(int* width, int* height) override;
+    void ReleaseShaderObjects() override {}
+    void RestoreShaderObjects(CreateInterfaceFn, int) override {}
+    bool IsInStubMode() override { return false; }
+    bool InFlashlightMode() const override { return false; }
+    void NoteAnisotropicLevel(int level) override { anisotropicLevel_ = level; }
+    bool InEditorMode() const override { return false; }
+    ::MorphFormat_t GetBoundMorphFormat() override { return 0; }
+    ::ITexture* GetRenderTargetEx(int) override { return nullptr; }
+    void DrawClearBufferQuad(unsigned char, unsigned char, unsigned char, unsigned char, bool, bool, bool) override;
+    bool OnDrawMesh(IMesh*, int, int) override { return true; }
+    bool OnDrawMesh(IMesh*, CPrimList*, int) override { return true; }
+    bool OnSetFlexMesh(IMesh*, IMesh*, int) override { return true; }
+    bool OnSetColorMesh(IMesh*, IMesh*, int) override { return true; }
+    bool OnSetPrimitiveType(IMesh*, MaterialPrimitiveType_t) override { return true; }
+    bool OnFlushBufferedPrimitives() override { return true; }
+    void SyncMatrices() override {}
+    void SyncMatrix(MaterialMatrixMode_t) override {}
+    void BindStandardVertexTexture(VertexTextureSampler_t, StandardTextureId_t) override {}
+    void GetStandardTextureDimensions(int* width, int* height, StandardTextureId_t id) override;
+    int MaxHWMorphBatchCount() const override { return 0; }
+    void GetCurrentColorCorrection(ShaderColorCorrectionInfo_t* info) override;
+    void OnThreadEvent(uint32) override {}
+    MaterialThreadMode_t GetThreadMode() override { return MATERIAL_SINGLE_THREADED; }
+    bool IsRenderThreadSafe() override { return true; }
+    void UncacheUnusedMaterials(bool) override {}
+
+    int anisotropicLevel() const { return anisotropicLevel_; }
+    void setShaderApi(IShaderAPI* api) { api_ = api; }
+
+private:
+    MaterialSystem_Config_t& config_;
+    LightmapPages& lightmaps_;
+    IShaderAPI* api_ = nullptr;
+    int anisotropicLevel_ = 1;
+};
+
+}   // namespace g64ms

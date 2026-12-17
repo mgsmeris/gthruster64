@@ -1,0 +1,141 @@
+#include "texture_services.h"
+
+
+namespace g64ms {
+
+namespace {
+
+// ShaderTexFilterMode_t and ShaderTexWrapMode_t as sa12 numbers them.
+constexpr uint8_t kFilterNearest = 0, kFilterLinear = 1, kFilterNearestMipNearest = 2, kFilterLinearMipNearest = 3,
+                  kFilterLinearMipLinear = 5, kFilterAnisotropic = 6;
+constexpr uint8_t kWrapClamp = 0, kWrapRepeat = 1;
+
+constexpr uint32_t kTextureFlagTrilinear = 0x2;
+constexpr uint32_t kTextureFlagAnisotropic = 0x10;
+constexpr const char* kCubeMapGroup = "CubeMap textures";
+
+// The sampler state the game's textures get from their flags (ITextureInternal::SetFilteringAndClampingMode).
+Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTexture& gpu) {
+    const g64tex::TextureProps& props = texture.props();
+    const uint32_t flags = props.flags;
+    const bool mipped = gpu.desc().mips > 1 && !(flags & g64tex::VtfFlag::NoMip);
+
+    Sa12ImportInfo info = {};
+    info.width = static_cast<int>(gpu.desc().width);
+    info.height = static_cast<int>(gpu.desc().height);
+    info.depth = static_cast<int>(gpu.desc().depth);
+    info.mips = static_cast<int>(gpu.desc().mips);
+    info.cube = gpu.desc().cube;
+    info.volume = gpu.desc().depth > 1;
+    info.imageFormat = static_cast<int>(props.format);
+    if (flags & g64tex::VtfFlag::PointSample) {
+        info.minFilter = info.magFilter = mipped ? kFilterNearestMipNearest : kFilterNearest;
+    } else {
+        info.magFilter = kFilterLinear;
+        if (!mipped) info.minFilter = kFilterLinear;
+        else if (flags & kTextureFlagAnisotropic) info.minFilter = kFilterAnisotropic;
+        else info.minFilter = (flags & kTextureFlagTrilinear) ? kFilterLinearMipLinear : kFilterLinearMipNearest;
+    }
+    info.wrap[0] = (flags & g64tex::VtfFlag::ClampS) ? kWrapClamp : kWrapRepeat;
+    info.wrap[1] = (flags & g64tex::VtfFlag::ClampT) ? kWrapClamp : kWrapRepeat;
+    info.wrap[2] = (flags & g64tex::VtfFlag::ClampU) ? kWrapClamp : kWrapRepeat;
+    return info;
+}
+
+}   // namespace
+
+StreamingTextureServices::~StreamingTextureServices() {
+    for (auto& [texture, frames] : bindings_) releaseBindings(*texture, frames);
+}
+
+ITexture* StreamingTextureServices::front(g64tex::Texture* texture) {
+    g64tex::TextureFront* front = g64tex::TextureFront::of(system_, texture);
+    return reinterpret_cast<ITexture*>(static_cast<g64tex::gmod::ITexture*>(front));
+}
+
+ITexture* StreamingTextureServices::load(const char* name, const char* textureGroup, int) {
+    // The creation flags a material asks for (the normal map flag) are properties the file already carries.
+    return front(system_.loadFile(name, textureGroup));
+}
+
+ITexture* StreamingTextureServices::loadCubeMap(const char* name, int) {
+    return front(system_.loadFile(name, kCubeMapGroup));
+}
+
+ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, int frame, int) {
+    g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+    if (!front) return 0;
+    g64tex::Texture& source = front->texture();
+    const uint32_t frames = source.headerReady() ? source.props().frames : 1;
+    const uint32_t frameIndex = frames > 1 && frame > 0 ? static_cast<uint32_t>(frame) % frames : 0;
+    source.markBound(system_.frame());
+
+    g64tex::TextureView view = source.view(frameIndex);
+    if (!view.gpu) view = system_.standIn(g64tex::StandInKind::Texture2D);   // the header is not read yet: its type is unknown
+
+    auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
+    if (textureIsNew) source.addRef();   // keeps the texture alive for as long as sa12 holds handles over its resources
+    auto [entry, isNew] = textureEntry->second.try_emplace(frameIndex);
+    Binding& binding = entry->second;
+    if (isNew) {
+        if (!importView(source, view, binding)) {
+            textureEntry->second.erase(entry);
+            if (textureEntry->second.empty()) {
+                bindings_.erase(textureEntry);
+                system_.release(&source);
+            }
+            return 0;
+        }
+    } else if (binding.gpu != view.gpu || binding.firstMip != view.firstMip || binding.version != view.version) {
+        if (!retargetView(view, binding)) return 0;
+    }
+    return binding.handle;
+}
+
+bool StreamingTextureServices::importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding) {
+    const Sa12ImportInfo info = importInfo(texture, *view.gpu);
+    Sa12ImportedViews views = {};
+    binding.handle = Sa12ImportTexture(view.gpu->resource(), &info, &views);
+    if (!binding.handle) return false;
+    writeViews(*view.gpu, view.firstMip, views);
+    binding.gpu = view.gpu;
+    binding.firstMip = view.firstMip;
+    binding.version = view.version;
+    ++imports_;
+    return true;
+}
+
+bool StreamingTextureServices::retargetView(const g64tex::TextureView& view, Binding& binding) {
+    Sa12ImportedViews views = {};
+    if (!Sa12RetargetTexture(binding.handle, view.gpu->resource(), &views)) return false;
+    writeViews(*view.gpu, view.firstMip, views);
+    binding.gpu = view.gpu;
+    binding.firstMip = view.firstMip;
+    binding.version = view.version;
+    ++retargets_;
+    return true;
+}
+
+void StreamingTextureServices::writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const {
+    ID3D12Device* device = Sa12Device();
+    gpu.writeSrv(device, views.linear, firstMip, false);
+    gpu.writeSrv(device, views.srgb, firstMip, true);
+}
+
+void StreamingTextureServices::releaseUnusedHandles() {
+    for (auto it = bindings_.begin(); it != bindings_.end();) {
+        if (it->first->refCount() > 1) {
+            ++it;
+            continue;
+        }
+        releaseBindings(*it->first, it->second);
+        it = bindings_.erase(it);
+    }
+}
+
+void StreamingTextureServices::releaseBindings(g64tex::Texture& texture, FrameBindings& frames) {
+    for (auto& [frame, binding] : frames) Sa12ReleaseImportedTexture(binding.handle);
+    system_.release(&texture);
+}
+
+}   // namespace g64ms

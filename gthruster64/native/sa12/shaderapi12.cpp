@@ -28,6 +28,7 @@
 #include "shaderapi/IShaderDevice.h"
 #include "shaderapi/ishadershadow.h"
 #include "shaderapi/ishaderutil.h"
+#include "sa12_import.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "materialsystem/materialsystem_config.h"
 #include "IHardwareConfigInternal.h"
@@ -2977,6 +2978,20 @@ extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* sk
     auto& r = sa12::s_dev.render;
     *draws = r.draws; *pipelines = r.psoMade + r.pipelinesReady; *skipped = r.skipped; *lastError = r.lastError.c_str();
 }
+
+// Textures made by the texture library (sa12_import.h).
+extern "C" ID3D12Device* Sa12Device() { return sa12::s_dev.frame.dev.Get(); }
+extern "C" intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views)
+{
+    return sa12::s_dev.tex.Import(resource, *info, *views);
+}
+extern "C" bool Sa12RetargetTexture(intptr_t handle, ID3D12Resource* resource, Sa12ImportedViews* views)
+{
+    if (!sa12::s_dev.tex.Retarget(handle, resource, *views)) return false;
+    sa12::s_api.texVersion++;
+    return true;
+}
+extern "C" void Sa12ReleaseImportedTexture(intptr_t handle) { sa12::s_api.DeleteTexture(handle); }
 
 // The stub counters, for the log and the self-test.
 extern "C" uint64_t Sa12StubCalls() { return sa12::g_stubCalls.load(); }

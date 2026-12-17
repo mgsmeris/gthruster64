@@ -23,7 +23,7 @@ struct Viewport {
 
 class ImmediateContext {
 public:
-    ImmediateContext(IShaderAPI& api, IShaderDevice& device) : api_(api), device_(device) {}
+    ImmediateContext(IShaderAPI& api, IShaderDevice& device);
 
     // Render target (a shader API texture handle; 0 selects the back buffer), viewport, and the matrices of a
     // pixel-space 2D scene: model and view are identity, projection maps (0,0)-(width,height) to the target with y up.

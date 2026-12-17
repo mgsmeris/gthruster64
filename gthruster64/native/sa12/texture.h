@@ -8,6 +8,8 @@
 #include <memory>
 #include <vector>
 
+#include "sa12_import.h"
+
 namespace sa12
 {
 // ---------------------------------------------------------------- formats
@@ -123,6 +125,7 @@ struct Texture
     DxFormat dx;
     int width = 0, height = 0, depth = 1, mips = 1, faces = 1, flags = 0;
     bool cube = false, volume = false, renderTarget = false, depthTarget = false, nullTarget = false;
+    bool imported = false;                   // the resource is the texture library's: kept in COMMON, never transitioned here
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     UINT srv = ~0u, rtv = ~0u, dsv = ~0u;     // descriptors (srv and rtv: linear, + 1: sRGB)
     SamplerState sampler;
@@ -352,7 +355,7 @@ public:
             Claim(l, t);
             for (int face = 0; face < t.faces; face++) for (int mip = 0; mip < t.mips; mip++) if (t.blank[t.Sub(mip, face)]) Zero(l, t, mip, face);
         }
-        if (t.state == s || !t.res) return;
+        if (t.state == s || !t.res || t.imported) return;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = t.res.Get();
@@ -451,6 +454,47 @@ private:
         else { i = list.size(); list.push_back(std::move(t)); }
         return ShaderAPITextureHandle_t(i + 1);
     }
+
+public:
+    // A texture over a resource made elsewhere (sa12_import.h). The descriptors are taken here and filled by the caller.
+    ShaderAPITextureHandle_t Import(ID3D12Resource* resource, const Sa12ImportInfo& info, Sa12ImportedViews& views)
+    {
+        auto t = std::make_unique<Texture>();
+        t->imported = true;
+        t->res = resource;
+        t->state = D3D12_RESOURCE_STATE_COMMON;
+        t->width = info.width; t->height = info.height; t->depth = info.depth; t->mips = info.mips;
+        t->cube = info.cube; t->volume = info.volume; t->faces = info.cube ? 6 : 1;
+        t->format = ImageFormat(info.imageFormat);
+        t->sampler.minFilter = info.minFilter; t->sampler.magFilter = info.magFilter;
+        for (int axis = 0; axis < 3; axis++) t->sampler.wrap[axis] = info.wrap[axis];
+        srvs.Collect(r->frame->Completed());
+        t->srv = srvs.Take(2);
+        if (t->srv == ~0u) return 0;
+        views = { srvs.At(t->srv), srvs.At(t->srv + 1) };
+        transitions++;
+        return Insert(std::move(t));
+    }
+    bool Retarget(ShaderAPITextureHandle_t h, ID3D12Resource* resource, Sa12ImportedViews& views)
+    {
+        Texture* t = Get(h);
+        if (!t || !t->imported) return false;
+        srvs.Collect(r->frame->Completed());
+        const UINT fresh = srvs.Take(2);
+        if (fresh == ~0u) return false;
+        srvs.Give(t->srv, 2, r->frame->Pending());
+        t->srv = fresh;
+        if (resource != t->res.Get())
+        {
+            r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
+            t->res = resource;
+        }
+        t->version++;
+        views = { srvs.At(fresh), srvs.At(fresh + 1) };
+        transitions++;
+        return true;
+    }
+private:
 
     bool Make(Texture& t)
     {

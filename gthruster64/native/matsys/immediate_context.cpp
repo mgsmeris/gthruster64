@@ -7,6 +7,8 @@
 
 namespace g64ms {
 
+ImmediateContext::ImmediateContext(IShaderAPI& api, IShaderDevice& device) : api_(api), device_(device) {}
+
 namespace {
 
 constexpr int kQuadVertices = 4;
@@ -83,6 +85,9 @@ void ImmediateContext::clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool cl
 
 void ImmediateContext::bind(Material& material) {
     material.Precache();
+    // Every pixel shader multiplies its output by the tone mapping scale (constant c30), and the shader API resets its
+    // constants to zero when it resets its render state: without this call every draw is black. 1 is the scale without HDR.
+    api_.SetToneMappingScaleLinear(Vector(1.0f, 1.0f, 1.0f));
     current_ = &material;
     api_.Bind(asApiMaterial(material));
 }
