@@ -15,6 +15,7 @@ struct SubsystemContext {
 #include "fstest_gamemode.inc"
 #include "fstest_language.inc"
 #include "fstest_console.inc"
+#include "fstest_addon_index.inc"
 
 void compareSubsystems(const SubsystemContext& context) {
     compareAddon(context);
@@ -23,4 +24,5 @@ void compareSubsystems(const SubsystemContext& context) {
     compareGamemodeAndLegacy(context);
     compareLanguage(context);
     compareConsole(context);
+    compareAddonIndex(context);
 }
