@@ -122,15 +122,18 @@ void ImmediateContext::drawQuad(Material& material, float x, float y, float widt
     bind(material);
     const VertexFormat_t format = material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
     if (format == 0) return;   // the shader took no snapshot: nothing to draw
-    IMesh* mesh = dynamicMesh();
-    mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+    drawQuadInMesh(*dynamicMesh(), format, x, y, width, height);
+    ++drawCalls_;
+}
+
+void drawQuadInMesh(IMesh& mesh, VertexFormat_t format, float x, float y, float width, float height) {
+    mesh.SetPrimitiveType(MATERIAL_TRIANGLES);
     MeshDesc_t desc;
-    mesh->LockMesh(kQuadVertices, kQuadIndices, desc);
+    mesh.LockMesh(kQuadVertices, kQuadIndices, desc);
     for (int corner = 0; corner < kQuadVertices; ++corner) writeQuadVertex(desc, format, corner, x, y, width, height);
     for (int i = 0; i < kQuadIndices; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + kQuadTriangles[i]);
-    mesh->UnlockMesh(kQuadVertices, kQuadIndices, desc);
-    mesh->Draw();
-    ++drawCalls_;
+    mesh.UnlockMesh(kQuadVertices, kQuadIndices, desc);
+    mesh.Draw();
 }
 
 void ImmediateContext::drawClipSpaceQuad(Material& material, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {

@@ -694,9 +694,9 @@ Code: `gthruster64/native/matsys/` (`gmod/ishader.h`, `shader_dll`, `shader_syst
 
 1. `IsVertexLit` is approximated by `$model`; the stock rule was not found (the REA string search has no hit for the method name and the `$model` string is only used in the error-material setup at 0x1800194f0).
 2. `MaterialSystem_Config_t`: only the size (SDK 128, GMod 124) is checked, not field by field.
-3. Sampler defaults and lightmap page sizes/bump layout are from memory, not REA.
-4. Render-target textures are not importable (no RTV in sa12); `_rt_*` draw as the error stand-in. `DrawClearBufferQuad` is not implemented.
-5. Engine-facing `IMaterialSystem` lightmap slots (AllocateLightmap etc.) and .vmt proxies are not done.
+3. Sampler defaults are from memory, not REA. Lightmap page sizes, the packer and the bump layout were read from the binary (section 14.4).
+4. Render-target textures and `DrawClearBufferQuad` are done in phase 5 (section 14.3); the clear quad's geometry is a guess.
+5. The engine-facing lightmap slots are done as a plain class (section 14.4); the front `IMaterialSystem` object that forwards to it does not exist yet.
 6. Shaders of materials/dev (full-screen effects) fault inside the stock DLL with stand-in textures; not drawn.
 
 ## 13. Phase 7 status: the rest of the surface
@@ -733,7 +733,7 @@ pass (both belong to the render backend and are reached through `MorphHost` / `C
 | 123 | 0x1C910 | `GetErrorMaterialRealTimeVersion()`: the error material's slot 94, or null | loads the error material global and calls vtable +0x2F0 |
 | 124 | 0x1C9C0 | `NoteMissing(const char*)`: insert into the missing tree when absent | the insert half of the lookup in 122 |
 | 125 | 0x1C3B0 | `ClearMissing(bool unloadUnreferenced)`, stock symbol name `GMOD_ClearMissing`: clears the list; with the flag also uncaches unused materials, and with `gmod_unload_test` set removes unreferenced ones first; prints "GMOD_ClearMissing during multicore!" when threaded | the string, the cvar read, the call to slot 66 |
-| 128 | 0x1CA10 | `SetFlag(bool)`: stores a byte at +0x2003030, initial value 1 (constructor at 0x1628B) | a scan of all of .text finds only those two writes and no reader; callers in engine.dll or client.dll were not scanned |
+| 128 | 0x1CA10 | `SetFlag(bool)`: stores a byte at +0x2003030, initial value 1 (constructor at 0x1628B) | written at 0x1CA10 and read when a lightmap allocation begins: it is the page size scale (section 14.4). Earlier note that nothing reads it was wrong |
 
 `mat_proxy` going from non-zero to zero uses slot 125 with `false`, then slots 65 and 67 and the shader-object
 release and restore of the shader utility; `ConsoleHost::proxyModeDisabled` carries that.
@@ -750,3 +750,58 @@ release and restore of the shader utility; `ConsoleHost::proxyModeDisabled` carr
   forwards to slot 65 of an object in the global at 0x2108AB0 whose purpose is not resolved.
 - `Material::HasProxy` and `CallBindProxy` are real now; proxies are built when a material is precached and
   released on `Uncache`. The proxy teardown through `DeleteProxy` was not seen in the stock binary and is assumed.
+
+## 14. Phase 5 status: the queued render context
+
+### 14.1 What exists
+
+| piece | files | role |
+|---|---|---|
+| frame buffers | `frame_buffer.*` | per-frame command arena (16-byte headers `{run, payloadBytes}` and payloads), stable data pages for vertex and index data, a list of retained objects each with its release function |
+| render queue | `render_queue.*` | published buffers in order, the render thread `MatRender`, a lead of at most 2 frames, `runSync` (publishes first, runs a service on the render thread, waits), `drain`, `shutdown`; `threaded=false` runs the same buffers inline at publication |
+| queued context | `queued_context.*`, `queued_mesh.*` | GMod's 199 `IMatRenderContext` slots on the game thread; calls are recorded as `{member pointer of RenderContext, packed arguments}` and replayed on the render thread through the immediate `RenderContext` |
+| variable snapshots | `var_block.*`, `Material::drawParams` | a bind records an immutable copy of the material's variables; shaders on the render thread read the copy |
+| render targets | `render_target_stack.h`, sa12 RTV/DSV import | one stack class on both sides, `_rt_*` textures import with RTV or DSV views |
+| clear quad | `clear_buffer_quad.*` | `DrawClearBufferQuad`: 8 manual materials of the stock shader `BufferClearObeyStencil` |
+| lightmaps | `image_packer.h`, `lightmap_layout.*`, `lightmap_system.*` | `AllocateLightmap` and friends |
+
+Binary compatibility that forces a layout: the 199-slot vtable (client.dll, engine.dll, vguimatsurface.dll call it), `IMesh`, `IVertexBuffer`, `IIndexBuffer` (called by every user of a mesh), and the shader DLLs' `IMaterialVar` array (stdshader_dx9.dll reads the variables through it). Everything between the front and the render thread (the command encoding, the queue, the blocks) is ours.
+
+### 14.2 Rules
+
+- The game thread is at most `maxLead` (2) frames ahead: after publishing frame N it waits only while published, unexecuted frames number more than 2. It never waits otherwise at `endFrame`.
+- A recorded frame keeps what it uses alive: materials (one reference per buffer, `Material::lastQueuedFrame` holds the buffer serial), variable blocks (intrusive count, one reference per buffer plus the material's own), textures (one per buffer through `TextureServices::retain`), static meshes (deleted after the frame that destroys them ran). References are given back on the game thread when it collects finished buffers (`collectCompleted`), so no count is atomic.
+- Proxies run at record time on the game thread. The render thread never touches Lua, proxies or game state.
+- The game thread keeps the matrix stacks (the same `sa12::Transforms` class), the render target and viewport stack, fog, flashlight mode, tone mapping scale, bone count and local cubemap, so getters answer at once and equal what the shader API holds once the frame ran (tested).
+- Calls that return what only the render side knows run on the render thread after everything recorded before them (`runSync`): `ReadPixels`, `ReadPixelsAndStretch`, occlusion query create and result, static and dynamic buffer creation and destruction, selection mode, precaching a material that is not yet ready.
+- A dynamic mesh keeps its vertices on the game side until `Draw`, copies them into the frame's data page and records one `DynamicDraw`; the render thread writes them into sa12's dynamic mesh (adding that mesh's first vertex to the indices) and draws. Static meshes have a twin made on the render thread; locks record an upload of the written range; `SetColorMesh`, `SetFlexMesh`, `SetPrimitiveType`, `Draw` and `Destroy` are recorded.
+- `Material::changeId_` is atomic (shaders write variables from the render thread); `ShaderSystem::drawMesh` and `Material::DrawMesh` read `drawParams()`.
+
+### 14.3 Render targets and the clear quad
+
+`SetRenderTarget(Ex)`, the four `PushRenderTargetAndViewport` overloads, `Pop...`, `GetRenderTarget`, `GetViewport`, `CopyRenderTargetToTexture(Ex)` and `CopyTextureToRenderTargetEx` work for `_rt_*` textures. Depth is the explicit depth texture of a push, else the colour target's own depth (`apiDepthHandle`), else `SHADER_RENDERTARGET_DEPTHBUFFER` (sa12 makes a size-matched shared one). Inferred, not seen in the binary: setting colour target 0 resets the viewport to the target's size.
+
+`DrawClearBufferQuad` draws a clip-space quad (z = 1, one BGRA vertex colour) with `BufferClearObeyStencil` (`$CLEARCOLOR`, `$CLEARALPHA`, `$CLEARDEPTH`, one material per 3-bit combination). The stock quad geometry was not read; the shader and its parameters were.
+
+### 14.4 Lightmaps (read from materialsystem.dll sha256 2f26f006)
+
+- Page size: width `scale << 9`, height `scale << 8` (`scale` is `SetFlag`'s byte, initial 1, copied at `BeginLightmapAllocation`), each limited by the hardware's largest texture.
+- `ImagePacker` (0x418A0 reset, 0x416A0 add): per-column wavefront starting at -1; the span whose highest column is lowest wins; a block must end above `height - 2`; a failure records the smallest failing width and height and rejects later blocks at least that big in both.
+- `AllocateLightmap`: a null material warns; a new material keeps only the last packer and, unless it is the first, gives it a new sort id; its page range starts at the last page; a block that fits no packer starts a new page (new sort id) and widens the range.
+- `AllocateWhiteLightmap`: a new sort id when the material changes; the material is told it needs the white lightmap.
+- `EndLightmapAllocation`: page count = last page + 1, one more sort id, the dynamic page follows the map pages; the last page is trimmed to a power of two of the rows it holds (stock also limits the aspect by a hardware value; not copied). Page ids -3 to -1 are 1 by 1.
+- `UpdateLightmap` with bump images: the image is four blocks side by side (base, three bumps), each `size[0]` wide, 4 floats per texel; each bump channel is scaled by base over the average of the three (0 when the average is 0).
+- Not matched: the stock LDR conversion table and the HDR page format (RGBA16161616F). Pages are RGBA8888; colours above 1 are normalised by their largest channel and gamma-encoded (1/2.2).
+
+### 14.5 Tests
+
+- `queuetest` (`build-queue.cmd`, no GPU): command order across chunks, data block stability, retained objects released once and on the game thread, inline and threaded give the same result, the 2-frame lead holds and is counted, no wait when the render thread keeps up, synchronous calls see everything recorded before them, shutdown with frames in flight, 4000-frame randomised stress with releases and synchronous calls, the packer, the layout.
+- `drawtest` section 6b: the scene of section 12 drawn through the immediate context, the queued context inline and the queued context on the render thread (3 frames each, plus a static mesh created, drawn and destroyed per frame): same number of sa12 draws, identical pixels, `ReadPixels` through the queue equals a direct read, matrices, camera, viewport and fog read from the game thread equal the shader API's after the frame ran.
+
+### 14.6 Open and risks
+
+- sa12 is now driven from the render thread while the texture library (streaming, `releaseUnusedHandles`) runs on its own threads and the game thread. The test exercises the path; the interplay under load is untested.
+- `Uncache` of a material that a queued frame uses is not synchronised.
+- `GetFlexMesh` is reported unsupported; `GetDynamicVertexBuffer` and `GetDynamicIndexBuffer` hand out sa12's buffers, which the game would write while the render thread may read them. Morphs, colour correction, deformations, `DrawScreenSpaceQuad`, `BeginBatch` and friends are unsupported as in the immediate context.
+- A material with a proxy gets a new variable block at every bind (its variables change each time).
+- The front `IMaterialSystem` (BeginFrame/EndFrame/SwapBuffers calling `endFrame` and recording the present) is the next step; `QueuedRenderContext::endFrame` and `queue().recording()` are its hooks.

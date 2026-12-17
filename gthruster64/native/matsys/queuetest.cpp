@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "frame_buffer.h"
+#include "image_packer.h"
+#include "lightmap_layout.h"
 #include "render_queue.h"
 
 using namespace g64ms;
@@ -332,6 +334,99 @@ void testStress() {
     check(releaseCounts[0] == releaseCounts[1], "the same objects were released in both runs");
 }
 
+struct RecordingObserver final : LightmapObserver {
+    struct Range {
+        const void* material;
+        int first, last;
+    };
+    std::vector<Range> ranges;
+    std::vector<const void*> white;
+    int warnings = 0;
+    void pageRange(const void* material, int first, int last) override { ranges.push_back({material, first, last}); }
+    void usesWhiteLightmap(const void* material) override { white.push_back(material); }
+    void warn(const char*, int, int) override { ++warnings; }
+};
+
+void testLightmapPacker() {
+    ImagePacker packer(512, 256, 7);
+    std::vector<uint8_t> grid(512 * 256, 0);
+    std::mt19937 random(99);
+    int placed = 0;
+    bool overlap = false, outside = false, reachedLastRows = false;
+    for (int i = 0; i < 4000; ++i) {
+        const int w = 4 + static_cast<int>(random() % 60), h = 4 + static_cast<int>(random() % 30);
+        int x = 0, y = 0;
+        if (!packer.addBlock(w, h, x, y)) continue;
+        ++placed;
+        if (x < 0 || y < 0 || x + w > 512 || y + h > 256) outside = true;
+        if (y + h > 254) reachedLastRows = true;
+        for (int row = y; row < y + h && row < 256; ++row)
+            for (int column = x; column < x + w && column < 512; ++column) overlap = overlap || grid[static_cast<size_t>(row) * 512 + column]++;
+    }
+    check(placed > 40, "the packer places many blocks on a page");
+    check(!overlap && !outside, "no two blocks overlap and all lie on the page");
+    check(!reachedLastRows, "the last two rows of a page stay free");
+    int x = 0, y = 0;
+    check(!packer.addBlock(513, 4, x, y) && !packer.addBlock(4, 300, x, y), "a block larger than the page is refused");
+    ImagePacker empty(512, 256, 0);
+    check(empty.addBlock(512, 100, x, y) && x == 0 && y == 0, "the first block goes to the top left");
+    check(empty.addBlock(100, 100, x, y) && y == 100, "a second block of the full width goes below");
+}
+
+void testLightmapLayout() {
+    RecordingObserver observer;
+    LightmapLayout layout(observer, 4096, 4096);
+    int materials[3];
+    layout.begin();
+    int offset[2] = {};
+    const int first = layout.allocate(32, 32, offset, &materials[0]);
+    const int again = layout.allocate(32, 32, offset, &materials[0]);
+    const int second = layout.allocate(32, 32, offset, &materials[1]);
+    check(first == again && second == first + 1, "a block of the same material keeps the sort id; a new material starts a new one");
+    check(!observer.ranges.empty() && observer.ranges[0].material == &materials[0] && observer.ranges[0].first == 0 && observer.ranges[0].last == 0,
+          "a material's page range starts at the page it began on");
+
+    int pagesBefore = 0;
+    for (int i = 0; i < 200; ++i) layout.allocate(120, 60, offset, &materials[1]);
+    check(observer.ranges.back().material == &materials[1] && observer.ranges.back().last >= 1, "blocks that fill a page continue on a new one and widen the range");
+    pagesBefore = observer.ranges.back().last;
+    check(layout.allocateWhite(&materials[2]) == layout.allocateWhite(&materials[2]) && observer.white.size() == 2, "the white lightmap has one sort id per material");
+    layout.allocate(8, 8, offset, &materials[0]);   // the sort ids stay in step
+    layout.end();
+    check(layout.pageCount() == pagesBefore + 1, "the page count is the last page plus one");
+    check(layout.sortIdCount() > 3 && layout.sortInfo().size() >= 3, "sort ids and their infos");
+    int w = 0, h = 0;
+    layout.pageSize(0, w, h);
+    check(w == 512 && h == 256, "a map page is 512 by 256 at the start scale");
+    layout.pageSize(-1, w, h);
+    check(w == 1 && h == 1, "the white pages are 1 by 1");
+    layout.pageSize(layout.pageCount() - 1, w, h);
+    check(w == 512 && h <= 256 && (h & (h - 1)) == 0, "the last page is trimmed to a power of two");
+
+    const int size[2] = {16, 16};
+    int dynamicOffset[2];
+    const int page = layout.allocateDynamic(size, dynamicOffset, 1);
+    int next[2];
+    layout.allocateDynamic(size, next, 1);
+    check(page == layout.dynamicPage() && (next[0] != dynamicOffset[0] || next[1] != dynamicOffset[1]), "dynamic blocks of one frame do not overlap");
+    layout.allocateDynamic(size, next, 2);
+    check(next[0] == 0 && next[1] == 0, "a new frame starts the dynamic page again");
+
+    LightmapLayout bigger(observer, 4096, 4096);
+    bigger.setScale(2);
+    bigger.begin();
+    bigger.allocate(8, 8, offset, &materials[0]);
+    bigger.end();
+    bigger.pageSize(0, w, h);
+    check(w == 1024 && h <= 512, "scale 2 gives pages twice the width (1024)");
+    LightmapLayout limited(observer, 256, 256);
+    limited.begin();
+    limited.allocate(8, 8, offset, &materials[0]);
+    limited.end();
+    limited.pageSize(0, w, h);
+    check(w == 256 && h <= 256, "the hardware's largest texture limits the page");
+}
+
 }   // namespace
 
 int main() {
@@ -343,6 +438,8 @@ int main() {
     testSync();
     testShutdownWithFramesInFlight();
     testStress();
+    testLightmapPacker();
+    testLightmapLayout();
     std::printf("queuetest: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

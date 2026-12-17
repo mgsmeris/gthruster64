@@ -51,7 +51,9 @@ struct Call {
 inline void store(Packed<>&) {}
 template <class Head, class... Tail, class Value, class... Values>
 void store(Packed<Head, Tail...>& packed, Value&& value, Values&&... values) {
-    packed.head = std::forward<Value>(value);
+    // Copied as bytes: the packed types are plain data, and some of them (VMatrix) have no assignment operator to link.
+    const Head converted = std::forward<Value>(value);
+    std::memcpy(&packed.head, &converted, sizeof(Head));
     store(packed.tail, std::forward<Values>(values)...);
 }
 
@@ -707,7 +709,12 @@ IMesh* QueuedRenderContext::GetDynamicMesh(bool buffered, IMesh* vertexOverride,
 IMesh* QueuedRenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
     if (autoBind) Bind(autoBind, nullptr);
     if (!currentMaterial_) return nullptr;
-    const VertexFormat_t layout = format ? format : currentMaterial_->GetVertexFormat();
+    // The vertex layout sa12's dynamic mesh takes: the material's format without compression, a bone weight count
+    // that follows the requested format (the immediate context passes no bones).
+    VertexFormat_t layout = format ? format : currentMaterial_->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+    int bones = format != 0 ? NumBoneWeights(format) : 0;
+    layout &= ~VERTEX_BONE_WEIGHT_MASK;
+    if (bones > 0) layout |= VERTEX_BONEWEIGHT(2) | VERTEX_BONE_INDEX;
     dynamicMesh_->beginDynamic(format, layout, vertexOverride, indexOverride);
     dynamicBuffered_ = buffered;
     return dynamicMesh_.get();

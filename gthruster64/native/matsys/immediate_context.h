@@ -23,6 +23,10 @@ struct Viewport {
     int height = 0;
 };
 
+// Fills `mesh` with the quad of ImmediateContext::drawQuad in `format` and draws it; `mesh` is a dynamic or a static mesh
+// of any context.
+void drawQuadInMesh(IMesh& mesh, VertexFormat_t format, float x, float y, float width, float height);
+
 class ImmediateContext {
 public:
     ImmediateContext(IShaderAPI& api, IShaderDevice& device);

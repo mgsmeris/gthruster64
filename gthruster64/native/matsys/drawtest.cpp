@@ -27,6 +27,7 @@
 #include "immediate_context.h"
 #include "lightmaps.h"
 #include "render_context.h"
+#include "queued_context.h"
 #include "material_dict.h"
 #include "shader_system.h"
 #include "shader_util.h"
@@ -168,7 +169,7 @@ int slotOf(F method) {
 // A proxy that counts its binds, as client.dll's proxies change their material's variables on every bind.
 class CountingProxy final : public g64ms::IMaterialProxy {
 public:
-    bool Init(g64ms::IMaterial* material, KeyValues*) override { material_ = material; return true; }
+    bool Init(g64ms::IMaterial* material, g64ms::KeyValues*) override { material_ = material; return true; }
     void OnBind(void* boundObject) override { ++binds; lastObject = boundObject; }
     void Release() override { ++releases; }
     g64ms::IMaterial* GetMaterial() override { return material_; }
@@ -494,8 +495,144 @@ int main(int argc, char** argv) {
         void* data = rc.LockRenderData(64);
         check(data && rc.IsRenderData(data), "LockRenderData hands out memory IsRenderData recognises");
         rc.UnlockRenderData(data);
-        rc.PushRenderTargetAndViewport();
+        rc.BeginBatch(nullptr);
         check(rc.unsupportedCalls().size() == 1, "a call that needs a later phase is reported once", rc.unsupportedCalls().empty() ? "" : rc.unsupportedCalls()[0]);
+    }
+
+    // 6b. the same scene drawn through the immediate context and through the queued context, inline and on the render thread
+    std::printf("queued render context\n");
+    {
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services()});
+        int backWidth = 0, backHeight = 0;
+        device->GetBackBufferDimensions(backWidth, backHeight);
+        lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
+        const auto drawScene = [&](g64ms::IMatRenderContext& ctx) {
+            ctx.ClearColor4ub(255, 0, 255, 255);
+            ctx.ClearBuffers(true, true, false);
+            for (size_t i = 0; i < scene.size(); ++i) {
+                Material& material = *scene[i].material;
+                const ShaderRenderState* state = material.renderState();
+                if (!state || state->groups[0].passCount == 0 || state->vertexFormat == 0) continue;
+                const float cell = static_cast<float>(kCell);
+                ctx.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                drawQuadInMesh(*ctx.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED,
+                               static_cast<float>(i % kCells) * cell + 2, static_cast<float>(i / kCells) * cell + 2, cell - 4, cell - 4);
+            }
+            // a static mesh made, drawn and destroyed in the frame, in the top right corner
+            Material& first = *scene[0].material;
+            const VertexFormat_t format = first.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+            ctx.Bind(static_cast<g64ms::IMaterial*>(&first), nullptr);
+            if (IMesh* mesh = ctx.CreateStaticMesh(format, "drawtest", static_cast<g64ms::IMaterial*>(&first))) {
+                drawQuadInMesh(*mesh, format, kSize - 60.0f, 4.0f, 50.0f, 50.0f);
+                ctx.DestroyStaticMesh(mesh);
+            }
+        };
+
+        uint64_t beforeDraws = 0, beforePsos = 0, beforeSkipped = 0;
+        const auto statsDraws = [&]() {
+            uint64_t draws = 0, psos = 0, skipped = 0;
+            const char* error = "";
+            Sa12DrawStats(&draws, &psos, &skipped, &error);
+            return draws;
+        };
+        (void)beforePsos;
+        (void)beforeSkipped;
+        std::vector<uint8_t> direct(static_cast<size_t>(kSize) * kSize * 4), viaQueue(direct.size()), viaThread(direct.size()), viaSync(direct.size());
+
+        beforeDraws = statsDraws();
+        drawScene(executor);
+        context.readPixels(0, 0, kSize, kSize, direct.data());
+        const uint64_t directDraws = statsDraws() - beforeDraws;
+        std::vector<uint8_t> directAgain(direct.size());
+        drawScene(executor);
+        context.readPixels(0, 0, kSize, kSize, directAgain.data());
+        check(directAgain == direct, "drawing the scene twice through the immediate context gives the same pixels");
+
+        uint64_t inlineDraws = 0, threadedDraws = 0;
+        for (const bool threaded : {false, true}) {
+            g64ms::RenderQueue queue({&executor, 2, threaded});
+            g64ms::QueuedRenderContext queued({queue, executor, stack->services(), backWidth, backHeight});
+            beforeDraws = statsDraws();
+            for (int frame = 0; frame < 3; ++frame) {
+                drawScene(queued);
+                queued.endFrame();
+            }
+            queued.finish();
+            (threaded ? threadedDraws : inlineDraws) = (statsDraws() - beforeDraws) / 3;
+            context.readPixels(0, 0, kSize, kSize, (threaded ? viaThread : viaQueue).data());
+            if (threaded) {
+                queued.ReadPixels(0, 0, kSize, kSize, viaSync.data(), IMAGE_FORMAT_RGBA8888);
+                check(viaSync == viaThread, "ReadPixels through the queued context returns what the immediate context reads");
+            }
+            const g64ms::RenderQueueStats stats = queue.stats();
+            std::printf("  %s: %llu frames, %llu commands, %llu buffers, game thread waited %llu times\n", threaded ? "threaded" : "inline",
+                        static_cast<unsigned long long>(stats.framesExecuted), static_cast<unsigned long long>(stats.commandsExecuted),
+                        static_cast<unsigned long long>(stats.buffersExecuted), static_cast<unsigned long long>(stats.gameWaits));
+            check(stats.framesExecuted == 3, "every queued frame was executed");
+            check(queued.unsupportedCalls().empty(), "the scene needs nothing the queued context cannot do",
+                  queued.unsupportedCalls().empty() ? "" : queued.unsupportedCalls()[0]);
+
+            // getters answer from the game thread's shadow and agree with what the shader API holds after the frames ran
+            queued.MatrixMode(MATERIAL_MODEL);
+            queued.LoadIdentity();
+            queued.Translate(1.0f, 2.0f, 3.0f);
+            queued.Rotate(30.0f, 0.0f, 0.0f, 1.0f);
+            queued.MatrixMode(MATERIAL_VIEW);
+            queued.LoadIdentity();
+            queued.Translate(-5.0f, 6.0f, 7.0f);
+            queued.Viewport(3, 4, 100, 50);
+            queued.FogMode(MATERIAL_FOG_LINEAR);
+            queued.FogColor3f(1.0f, 0.5f, 0.0f);
+            ::VMatrix shadowModel, shadowView, apiModel, apiView;
+            queued.GetMatrix(MATERIAL_MODEL, &shadowModel);
+            queued.GetMatrix(MATERIAL_VIEW, &shadowView);
+            Vector shadowCamera;
+            queued.GetWorldSpaceCameraPosition(&shadowCamera);
+            queued.finish();
+            executor.GetMatrix(MATERIAL_MODEL, &apiModel);
+            executor.GetMatrix(MATERIAL_VIEW, &apiView);
+            Vector apiCamera;
+            executor.GetWorldSpaceCameraPosition(&apiCamera);
+            check(!std::memcmp(shadowModel.Base(), apiModel.Base(), 64) && !std::memcmp(shadowView.Base(), apiView.Base(), 64) &&
+                      shadowCamera == apiCamera,
+                  "matrices and the camera position read from the game thread equal the shader API's after the frame ran");
+            int vx = 0, vy = 0, vw = 0, vh = 0, ax = 0, ay = 0, aw = 0, ah = 0;
+            queued.GetViewport(vx, vy, vw, vh);
+            executor.GetViewport(ax, ay, aw, ah);
+            unsigned char shadowFog[3], apiFog[3];
+            queued.GetFogColor(shadowFog);
+            executor.GetFogColor(apiFog);
+            check(vx == ax && vy == ay && vw == aw && vh == ah && !std::memcmp(shadowFog, apiFog, 3) && queued.GetFogMode() == executor.GetFogMode(),
+                  "viewport and fog read from the game thread equal the executor's");
+            queued.FogMode(MATERIAL_FOG_NONE);
+            queued.finish();
+            // the state the next run draws with
+            context.setViewport({0, 0, kSize, kSize});
+            context.setPixelSpaceMatrices(kSize, kSize);
+        }
+        check(directDraws > 0 && inlineDraws == directDraws && threadedDraws == directDraws, "the queued frames made the same sa12 draw calls as the immediate context",
+              std::to_string(directDraws) + " / " + std::to_string(inlineDraws) + " / " + std::to_string(threadedDraws));
+        size_t differ = 0, differInline = 0, differThreaded = 0;
+        int minX = kSize, minY = kSize, maxX = -1, maxY = -1;
+        for (size_t i = 0; i < direct.size(); ++i) {
+            differInline += direct[i] != viaQueue[i];
+            differThreaded += direct[i] != viaThread[i];
+            differ += direct[i] != viaQueue[i] || direct[i] != viaThread[i];
+            if (direct[i] != viaQueue[i] || direct[i] != viaThread[i]) {
+                const int x = static_cast<int>(i / 4 % kSize), y = static_cast<int>(i / 4 / kSize);
+                minX = (std::min)(minX, x);
+                maxX = (std::max)(maxX, x);
+                minY = (std::min)(minY, y);
+                maxY = (std::max)(maxY, y);
+            }
+        }
+        if (differ) std::printf("  differing bytes: %zu inline, %zu threaded, in x %d..%d y %d..%d\n", differInline, differThreaded, minX, maxX, minY, maxY);
+        check(differ == 0, "the pixels drawn through the queued context, inline and on the render thread, equal the immediate context's", std::to_string(differ) + " bytes differ");
+        size_t drawn = 0;
+        for (size_t i = 0; i < direct.size(); i += 4) drawn += direct[i] != 255 || direct[i + 1] != 0 || direct[i + 2] != 255;
+        check(drawn > 1000, "the compared scene is not empty", std::to_string(drawn) + " pixels differ from the clear colour");
+        const int validation = Sa12DebugErrors(first, sizeof first);
+        check(validation == 0, "D3D12 validation layer: no errors from the queued frames", validation ? first : "");
     }
 
     // 7. the shader's per-material cache is released with the material's render state

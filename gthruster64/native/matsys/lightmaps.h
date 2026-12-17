@@ -27,6 +27,11 @@ public:
 
     // A new page, black. Returns its id, or kInvalidPage when the shader API cannot make the texture.
     int allocatePage();
+    // A new page of its own size (the lightmap layout sizes the last page of a map to what it holds).
+    int allocatePage(int width, int height);
+    // Frees every page, the white one included (a new map).
+    void releaseAll();
+    void pageSize(int page, int& width, int& height) const;
     // The page of solid white that surfaces without a lightmap read.
     int whitePage();
     // Writes a rectangle of RGBA8 texels (rows `rowBytes` apart; 0 for tightly packed) into a page.
@@ -44,7 +49,11 @@ private:
     int height_ = 256;
     int current_ = kInvalidPage;
     int white_ = kInvalidPage;
-    std::vector<intptr_t> pages_;
+    struct Page {
+        intptr_t texture;
+        int width, height;
+    };
+    std::vector<Page> pages_;
 };
 
 }   // namespace g64ms
