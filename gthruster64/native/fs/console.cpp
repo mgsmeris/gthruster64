@@ -51,10 +51,12 @@ constexpr VariableTemplate kAfterAsyncCommands[] = {
     {"filesystem_use_overlapped_io", "1", ""},
     {"loader_spew_info", "0", "0:Off, 1:Timing, 2:Completions, 3:Late Completions, 4:Purges, -1:All "},
     {"loader_spew_info_ex", "0", "(internal)"},
-    {"lzma_persistent_buffer", "0",
-     "If set, attempt to keep a persistent buffer for the LZMA decoder dictionary. This avoids re-allocating a ~16-64meg buffer for each "
-     "operation, at the expensive of keeping extra memory around when it is not in-use."},
 };
+
+// The last variable the stock DLL creates.
+constexpr VariableTemplate kLzmaBuffer = {"lzma_persistent_buffer", "0",
+     "If set, attempt to keep a persistent buffer for the LZMA decoder dictionary. This avoids re-allocating a ~16-64meg buffer for each "
+     "operation, at the expensive of keeping extra memory around when it is not in-use."};
 
 void createVariables(Console& console, const VariableTemplate* first, const VariableTemplate* last) {
     for (const VariableTemplate* at = first; at != last; ++at) console.createVariable(at->name, at->defaultValue, 0, at->help);
@@ -68,6 +70,9 @@ void createFileSystemConsoleObjects(const AsyncCommandHandlers& async) {
     console.createCommand("async_suspend", "", 0, async.suspend);
     console.createCommand("async_resume", "", 0, async.resume);
     createVariables(console, std::begin(kAfterAsyncCommands), std::end(kAfterAsyncCommands));
+    // The stock DLL also registers the variable that tier1's ConVarRef falls back to for a name nothing has: empty name, value "0".
+    console.createVariable("", "0", 0, "");
+    createVariables(console, &kLzmaBuffer, &kLzmaBuffer + 1);
 }
 
 Console& Console::instance() {

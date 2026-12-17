@@ -23,7 +23,7 @@ void compareConsoleRegistration(const SubsystemContext& context) {
         commands += line.rfind("  registered command", 0) == 0;
     }
     printf("  %zu variables and %zu commands registered at Init\n", variables, commands);
-    expectEqual(variables, size_t{17}, "Console: 17 variables are registered at Init");
+    expectEqual(variables, size_t{18}, "Console: 18 variables are registered at Init");
     expectEqual(commands, size_t{2}, "Console: the two async commands are registered at Init");
     expect(context.ours.observer->console.registered("gmod_language") && context.ours.observer->console.registered("gamemode"), "Console: gmod_language and gamemode are registered");
 }
