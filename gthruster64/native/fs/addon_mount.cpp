@@ -28,7 +28,7 @@ constexpr int kMountModeIgnoreMounted = 1;
 constexpr int kMountModeServerDownload = 2;
 constexpr int kScriptHostNotifySlot = 8;
 constexpr int kNotifyMissingFile = 2;
-constexpr int kLuaConflictCallbackSlot = 10;   // of the object slot 10 of the Addon object was given
+constexpr int kLuaConflictCallbackSlot = 10;   // of the object that slot 10 of the Addon object was given
 
 bool startsWith(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;

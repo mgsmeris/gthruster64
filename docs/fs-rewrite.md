@@ -394,3 +394,67 @@ Recovered from the stock `filesystem_stdio.dll` (RVAs of that DLL).
 - **Gamemode slot 8 (8CE0).** Tail call `[df5e8]->[7]()->[9](a, b, c)`, returning 0 without a game object.
 - **Tests.** `fstest_fakes.inc` holds a recording console (ICvar) and a recording game, Lua and script host; `fstest_console.inc` and the extended gamemode and language tests run both DLLs against them and compare the calls and arguments (Init registrations, gamemode settings with replicate, taken names and commands, the language and hook sequence, cl_language, both variable callbacks, slot 8).
 - Gaps: `loader_dump_table` (the queued loader) is not created, the test removes it from the stock log; the names of the script and handler slots in the hook are roles read from the argument patterns; the stock GameDepot slot 0 needs Steam, so the depot content folder is only tested on our DLL.
+
+## Milestone 6: GMA index and usable subscriptions
+
+What this part of milestone 6 decoded and built. RVAs are those of the stock `filesystem_stdio.dll`.
+
+### Correction: slot 25 is not a file index
+
+Milestone 5 listed slot 25 (479C0) as "GMA file index with whitelist". It is `AddSubscriptionFromDetails(this, const SteamUGCDetails_t*)`, the function that turns the details Steam sent for one workshop item into a subscription (slot 9 feeds it every node of the details list). The whitelist is not in the Addon object at all: it is applied by the GMA parser while it reads the file table (5B190, called from the parser at 526A3). Our slot 25 is `addonAddFromDetails` in `addon_details.cpp`; the whitelist is `checkAddonFileName` in `whitelist.cpp`, called by `gma.cpp`.
+
+### Slot 25 (479C0)
+
+1. An older subscribed node with the same id and `flagC8` set is unlinked and deleted.
+2. The kind comes from the tags at details+0x1ffb (4A9F0), tested in this order, case-insensitive: `dupe`, `save`, `demo` (each as `"x,"` anywhere, `",x"` anywhere, or the whole list), then `addon` (only `"addon,"` or `",addon"`), then `servercontent` (only `"servercontent,"` or `",servercontent"`). A list that is exactly `addon` or `servercontent` therefore has no kind. Dupe, save and demo go to 486C0 and end there: a 0x70-byte node in the list at +0x68 (title +0x10, tags +0x30, added-to-list time +0x50, id +0x58, owner +0x60, rank +0x68, a zero byte at +0x69); an earlier node of the same id whose +0x69 byte is set is replaced.
+3. No kind: `Warning("'%s' is missing Addon, ServerContent, Dupe, Demo or Save tag!\n")`, and the item goes on as an addon.
+4. Slot 19 (4B6A0) gives the error text; a non-empty one is logged as `Error! Refusing to load addon '%s' (%llu)! %s!`.
+5. `ISteamUGC::GetItemState` (vtable slot 76). When installed and not "needs update" (`state & 12 == 4`), `GetItemInstallInfo` (slot 77) gives the install time, and a time that differs from `timeUpdated` sets "needs update" (8).
+6. The cache path is `cache/workshop/<id>.gma` when bit 2 (the legacy item) is set, empty otherwise. A subscribed node with `flagC7`, the same cache path and `flagC8` clear makes the new item a duplicate: `Tried to add duplicate file from '%s' (%llu) which is already mounted from '%s' (%llu)`, and nothing is added.
+7. The record for slot 14 is filled with title, cache path, tags (the record's third string, +0x40), the error text, `timeUpdated` (+0x80), id, owner, file handle (details+0x2400), file size (+0x2514), preview handle (+0x2408), added-to-list time, and the flags +0xb4 = needs update, +0xb5 = installed and not legacy (`state & 6 == 4`), +0xb7 = legacy. An empty title becomes `Hidden addon #<id>`; every CR and LF is removed from the title.
+8. A legacy item without an error: its cache file is opened (MOD, then any path), the 32-bit packing time at offset 13 is read, and a difference from `timeUpdated` logs `Legacy addon update available! [%s] (US: %u != THEM: %u)\n[%s]` and sets +0xb4. Slot 30 marks a mount pending.
+9. Slot 14 stores the record.
+
+The first three strings of `SubscriptionRecord` and `SubscribedAddon` are named `name`, `cachePath`, `title` in the code; the stock meaning is title, cache path, tags, then the error text. The names stay because other code uses them. Slot 19 is called with the stock convention for a by-value struct (the object, the address of the string to fill, the address of the details).
+
+### The whitelist (5B190 and the table at d91b0)
+
+The function takes the lower-cased name as the pack stores it (backslashes not yet replaced) and the creation time of the addon, and returns an empty string or the reason:
+
+- `Invalid filename: '<name>': Code point <n>` for a byte below 0x20 (bytes are widened as signed values, so 0x80 and above are not control characters) or one of `: ? " < > |`.
+- Then the 67 patterns of the table, in order (`lua/*.lua` first, `shaders/fxc/*.vcs` last), each matched with a wildcard where `*` is any run of characters including `/` and `?` any one character, byte for byte and case-sensitive. Two patterns carry extra rules: `gamemodes/*/*.txt` and `gamemodes/*/*.fgd` refuse a name with more than two `/`, and `gamemodes/*/content/data/*.txt` and `gamemodes/*/content/maps/*_ttt.txt` are refused when `creationTime - 1` (unsigned) is above 0x65b9715f, which includes a creation time of 0. A refused match goes on to the next pattern.
+- No pattern accepts: `File not on whitelist: <name>`.
+
+### The GMA parser (51F50, 52230, 522FA, 52570, 52601, 52AC0)
+
+Every line is a `Warning` that ends in a line feed. By path: `Not loading addon '<path>' - file doesn't exist`, `- file is empty?`, `- file is too small?` (up to 0x24 bytes), `- addon header invalid`, `- couldn't read required addons!`, `- file size too large (above 4GB)`. By title: `Not loading addon '<title>', failed to parse addon file list!`, `Not loading addon '<title>' - <whitelist reason>`, `Not loading addon '<title>' - <name> is too large! (<size>)` (an entry above 2,000,000,000 bytes; the size is written as `%.1f GB`, `MB`, `KB` or `%llu B` from float arithmetic, largest unit that is at least 1), `Not loading addon '<title>' - Malformed .gma file` (the data would end after the file). Some truncated files fail without a line. Per entry the order is: file number, name, size, crc, lower-casing, **whitelist**, backslashes to slashes, size limit.
+
+`GmaArchive::mount` takes `GmaMountOptions{applyWhitelist, creationTime}` and puts the stock line in `error`; the plain search-path route (`AddSearchPath`) still mounts without the whitelist, as before. A name the pack index cannot hold (empty, or over 259 characters) is no longer a refusal when the addon layer mounts: its bytes stay in the file and the entry is not served. `SearchPaths::add` takes an optional parsed pack, so the addon layer parses once.
+
+### Mount (slot 2, 4CC30) — `mountAddonFile` in `addon_mount.cpp`
+
+The key of an addon is the lower-cased path as given (no absolute-path conversion). A path that starts with `content/4000/` names a workshop item: the digits up to the next `/` are the id and slot 16 finds its file. An addon already mounted is one whose key equals the key, or is a prefix of the path; mode 1 then logs `Addon '%s' is already mounted, ignoring...` and returns true. A refused file logs the parser line, then `Couldn't mount file [<path>]`; a file that parses but cannot be opened logs `... (invalid pack file)`. The `serverDownloaded` flag is set for modes 1 and 2 unless the earlier mount was a server download. The mount serves the pack as a GAME search path and fills the file index; a Lua file that a different workshop id served first is reported (`Addon '%s' (%llu) contains file from %llu: '%s'`, or the call into the object slot 10 was given, when there is one). The fifth argument is the time that goes to the whitelist.
+
+### 4BBB0, the "usable" test of slot 1 — `mountSubscription`
+
+An error text or `flagC5` clear returns at once (true for the latter); a legacy item loses a stale `<cache path>.outdated`; an id that slot 3 says not to mount returns **true** without mounting. A non-legacy item takes its file from slot 16 (`flag = true`); an empty path sets the error `Missing file`, logs `Addon '%s' (%llu) doesn't have a file, nothing to mount...` and calls the script host (game interface slot 7, then its slot 8 with `2, "missing_addon_file", title`). Then: parse (`Failed to parse addon file`, `Couldn't mount addon file '%s' from '%s' (%llu)`), open (`Failed to open addon file`, `Failed to open addon file '%s', not mounting!`), serve, count the `.mdl` files into +0x94 of the node. A subscription without a title (or with id 0) takes the title of the GMA.
+
+Slot 1 (4E9B0) is `UpdateModPath`, then for every subscription without an error: usable (4BBB0 true) and slot 3 true counts as mounted; unusable with `flagC7` and a cache path that starts with `cache/` logs `Removing bad addon <path>` and removes the file. `isUsable` is gone.
+
+### Tests
+
+`fstest_addon_index.inc` (included from `fstest_subsystems.inc`):
+
+- the stock table read from the stock module's memory (d91b0, stride 0x20) equals ours: 67 patterns, same order;
+- the stock function called by address (5B190) on about 1,100 names (every pattern filled several ways, near misses, control characters, high bytes, depth rules) at ten creation times: same text for every pair;
+- packs mounted on our object through slot 2 and judged by the stock function: 22 crafted packs (bad extension, capitals, backslashes, forbidden characters, duplicates, gamemode depth, creation-time rules), seven refusals with their exact lines (empty, too small, bad magic, cut short, 2,000,000,001 bytes, 3 GB, a bad name behind a good one), a missing file, two packs that share a file, and the `.gma` files of the game's `cache/workshop` folder (read only, up to 60);
+- slot 25 and slot 1 on both objects with the same details (an addon, tags in capitals, tags alone, server content, dupe, save, demo, repeated ids, substrings of tags, line breaks, empty title, banned, another game, another file type) and three subscriptions: the lists (all strings and numbers of every node, in both lists) and the logged lines are equal. The stock object asks Steam, so its three Steam imports (`SteamInternal_ContextInit`, `SteamInternal_FindOrCreateUserInterface`, `SteamAPI_GetHSteamUser`) are replaced for the duration by an interface that knows nothing.
+
+The shared `testAddonMountAndStdio` in `fstest.cpp` mounted the test `.vpk` through slot 2; the stock Mount refuses anything that is not a GMA, so it now mounts a whitelisted GMA and checks that the `.vpk` is refused.
+
+### Gaps
+
+- The stock Mount (4CC30) cannot run in the test process (it waits for the Steam client), so its messages and the file index are held to the decoded code; the whitelist function itself and the parser's whitelist verdicts are compared against the stock function.
+- The legacy-file branch of slot 25 (cache file present, packing time compared) and the install-time rule need a Steam state other than "nothing known"; they are implemented from the decoded code and not compared.
+- The stock file index also holds names the pack index cannot (empty, over 259 characters); ours does not serve them.
+- `build-fs.cmd` has to list `whitelist.cpp`, `addon_mount.cpp` and `addon_details.cpp` in `FS_SOURCES`.

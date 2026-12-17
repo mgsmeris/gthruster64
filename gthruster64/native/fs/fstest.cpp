@@ -2019,9 +2019,13 @@ void testAddonMountAndStdio(const Api& api, const Tree& tree) {
     unsigned char result[48] = {};
     expect(tree.pack.size() > 15, "the test path needs the heap layout");
     expect(!mount(addon, std::string(), result, 0, nullptr, 2), "an empty path is not mounted");
-    expect(mount(addon, tree.pack, result, 0, nullptr, 2), "the Addon slot mounts a pack given as std::string");
+    // The Addon slot mounts GMA files only (a map or game pack is no addon), and only the files on the addon whitelist.
+    const std::string addonPath = tree.root + "\\addon_mount_slot.gma";
+    writeFile(addonPath, fixtures::buildGma({{"models/a.mdl", tree.packModel}}));
+    expect(!mount(addon, tree.pack, result, 0, nullptr, 2), "the Addon slot refuses a pack that is not a GMA");
+    expect(mount(addon, addonPath, result, 0, nullptr, 2), "the Addon slot mounts an addon given as std::string");
     expect(api.exists("models/a.mdl", "GAME"), "its files are found");
-    api.callMain<bool>(slot::RemoveSearchPath, tree.pack.c_str(), "GAME");
+    api.callMain<bool>(slot::RemoveSearchPath, addonPath.c_str(), "GAME");
 
     const std::string path = tree.root + "\\m3\\stdio.txt";
     int64_t size = -1;

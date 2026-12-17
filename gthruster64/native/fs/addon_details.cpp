@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include <string>
 
 extern "C" {
@@ -48,22 +49,23 @@ Value fieldAt(const UgcDetails* details, size_t offset) {
 
 const char* tagsOf(const UgcDetails* details) { return reinterpret_cast<const char*>(details) + kTagsOffset; }
 
-bool hasTag(const char* tags, const char* tag) {
-    // A tag matches alone, at the start of the list before a comma, or at its end after one, as strstr and a full compare find it.
-    const size_t length = std::strlen(tag);
-    const std::string list = tags;
-    std::string lowered = list;
+// A tag is in the list when the list holds it in front of a comma or behind one, and the stock code accepts the kinds that name a
+// non-addon item (dupe, save, demo) as the whole list as well. Case does not matter.
+bool hasTag(const char* tags, const char* tag, bool alone) {
+    std::string lowered = tags;
     std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return lowered.find(std::string(tag) + ",") != std::string::npos || lowered.find(std::string(",") + tag) != std::string::npos || (lowered.size() == length && lowered == tag);
+    const std::string name = tag;
+    if (lowered.find(name + ",") != std::string::npos || lowered.find("," + name) != std::string::npos) return true;
+    return alone && lowered == name;
 }
 
 ItemKind classify(const UgcDetails* details) {
     const char* const tags = tagsOf(details);
-    if (hasTag(tags, "dupe")) return ItemKind::Dupe;
-    if (hasTag(tags, "save")) return ItemKind::Save;
-    if (hasTag(tags, "demo")) return ItemKind::Demo;
-    if (hasTag(tags, "addon")) return ItemKind::Addon;
-    if (hasTag(tags, "servercontent")) return ItemKind::ServerContent;
+    if (hasTag(tags, "dupe", true)) return ItemKind::Dupe;
+    if (hasTag(tags, "save", true)) return ItemKind::Save;
+    if (hasTag(tags, "demo", true)) return ItemKind::Demo;
+    if (hasTag(tags, "addon", false)) return ItemKind::Addon;
+    if (hasTag(tags, "servercontent", false)) return ItemKind::ServerContent;
     return ItemKind::Unknown;
 }
 
@@ -143,8 +145,14 @@ void addonAddFromDetails(AddonObject* self, const UgcDetails* details) {
     }
     if (kind == ItemKind::Unknown) Warning("'%s' is missing Addon, ServerContent, Dupe, Demo or Save tag!\n", details->title);
 
-    using CheckDetails = std::string (*)(AddonObject*, UgcDetails);
-    const std::string error = reinterpret_cast<CheckDetails>(self->vtable[addon_call::CheckDetails])(self, *details);
+    // The slot is a member function that returns a string and takes the details by value; the object, the string to fill and the
+    // address of the copy are its three arguments.
+    using CheckDetails = std::string* (*)(AddonObject*, std::string* result, const UgcDetails* copy);
+    alignas(std::string) unsigned char errorStorage[sizeof(std::string)];
+    auto* const result = reinterpret_cast<std::string*>(errorStorage);
+    reinterpret_cast<CheckDetails>(self->vtable[addon_call::CheckDetails])(self, result, details);
+    const std::string error = std::move(*result);
+    std::destroy_at(result);
     if (!error.empty()) Warning("Error! Refusing to load addon '%s' (%llu)! %s!\n", details->title, printedId, error.c_str());
 
     uint32_t state = SteamUgc::instance().itemState(id);
