@@ -1425,6 +1425,7 @@ public:
     StateSnapshot_t ovDepthPass = -1;
     // the shadow map bias as the client sets it for each flashlight (IMaterialSystem's defaults until then)
     float shadowSlopeBias = 16.0f, shadowDepthBias = 0.0005f;
+    int shadowBiasLogs = 0;
     void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; ovDepthPass = pass; }
     void OverrideAlphaWriteEnable(bool on, bool w) override { ovAlpha = on; ovAlphaOn = w; }
     void OverrideColorWriteEnable(bool on, bool w) override { ovColor = on; ovColorOn = w; }
@@ -1881,7 +1882,12 @@ public:
     bool alphaToCoverage = false;
     void EnableAlphaToCoverage() override { alphaToCoverage = true; }
     void DisableAlphaToCoverage() override { alphaToCoverage = false; }
-    void SetShadowDepthBiasFactors(float slopeScale, float depthBias) override { shadowSlopeBias = slopeScale; shadowDepthBias = depthBias; }
+    void SetShadowDepthBiasFactors(float slopeScale, float depthBias) override
+    {
+        if ((slopeScale != shadowSlopeBias || depthBias != shadowDepthBias) && shadowBiasLogs++ < 4)
+            Say("shaderapi12: shadow map depth bias: slope scale %g, bias %g", slopeScale, depthBias);
+        shadowSlopeBias = slopeScale; shadowDepthBias = depthBias;
+    }
     void ComputeVertexDescription(unsigned char* p, VertexFormat_t f, MeshDesc_t& d) const override { ComputeVertexDesc(p, f, static_cast<VertexDesc_t&>(d)); }
     int CompareSnapshots(StateSnapshot_t a, StateSnapshot_t b) override
     {
