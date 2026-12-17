@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "gmod/imaterial.h"
-#include "material_proxy.h"
+#include "material_proxies.h"
 #include "material_var.h"
 #include "render_state.h"
 #include "shader_services.h"
@@ -45,7 +45,7 @@ public:
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
     // Proxies run, in the order added, every time the material is bound. The material gives each back to its factory
     // when it is destroyed. `factory` made the proxy and stays alive for as long as the material does.
-    void addProxy(IMaterialProxy* proxy, IMaterialProxyFactory* factory) { proxies_.push_back({proxy, factory}); }
+    void addProxy(IMaterialProxy* proxy, IMaterialProxyFactory* factory) { proxies_.add(proxy, factory); }
     ~Material();
     bool useFallbackShader(std::string_view shaderName);
     bool shaderReady() const { return renderState_ != nullptr; }
@@ -106,7 +106,7 @@ public:
     const char* GetShaderName() const override { return shaderName_.c_str(); }
     void DeleteIfUnreferenced() override;
     bool IsSpriteCard() override { return false; }
-    void CallBindProxy(void* boundObject) override;
+    void CallBindProxy(void* renderable) override { proxies_.bind(renderable); }
     IMaterial* CheckProxyReplacement(void*) override { return this; }
     void RefreshPreservingMaterialVars() override;
     bool WasReloadedFromWhitelist() override { return false; }
@@ -162,6 +162,7 @@ private:
     bool flag(uint32_t bit) const;
     void setFlags(uint32_t flags);
     bool buildVars();
+    void buildProxies();
     MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
     MaterialVar* findOwnVar(std::string_view name) const;
     void rebuildParamPointers();
@@ -171,16 +172,12 @@ private:
     std::string textureGroup_;
     std::string shaderName_;
     std::unique_ptr<VmtDoc> source_;
+    MaterialProxySet proxies_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     std::string shaderOverride_;
     IShader* shader_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
-    struct ProxyEntry {
-        IMaterialProxy* proxy;
-        IMaterialProxyFactory* factory;
-    };
-    std::vector<ProxyEntry> proxies_;
     int refCount_ = 0;
     int artificialRefs_ = 0;
     int enumerationId_ = 0;

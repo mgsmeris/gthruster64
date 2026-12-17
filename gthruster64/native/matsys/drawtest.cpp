@@ -168,7 +168,7 @@ int slotOf(F method) {
 // A proxy that counts its binds, as client.dll's proxies change their material's variables on every bind.
 class CountingProxy final : public g64ms::IMaterialProxy {
 public:
-    bool Init(g64ms::IMaterial* material, void*) override { material_ = material; return true; }
+    bool Init(g64ms::IMaterial* material, KeyValues*) override { material_ = material; return true; }
     void OnBind(void* boundObject) override { ++binds; lastObject = boundObject; }
     void Release() override { ++releases; }
     g64ms::IMaterial* GetMaterial() override { return material_; }

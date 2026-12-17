@@ -13,7 +13,7 @@
 #include "gmod/imatrendercontext.h"
 #include "immediate_context.h"
 #include "lightmaps.h"
-#include "material_proxy.h"
+#include "material_proxies.h"
 #include "shader_services.h"
 #include "shader_util.h"
 

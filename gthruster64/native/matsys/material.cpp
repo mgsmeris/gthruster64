@@ -93,11 +93,6 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 Material::~Material() {
     if (renderState_)
         if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
-    for (const ProxyEntry& entry : proxies_) entry.factory->DeleteProxy(entry.proxy);
-}
-
-void Material::CallBindProxy(void* boundObject) {
-    for (const ProxyEntry& entry : proxies_) entry.proxy->OnBind(boundObject);
 }
 
 Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
@@ -107,6 +102,7 @@ bool Material::setSource(std::unique_ptr<VmtDoc> source) {
     source_ = std::move(source);
     precachedVars_ = buildVars();
     precached_ = precachedVars_;
+    if (precached_) buildProxies();
     return precachedVars_;
 }
 
@@ -310,9 +306,14 @@ void Material::DeleteIfUnreferenced() {
     if (refCount_ <= 0 && !error_) dict_.destroy(this);
 }
 
+void Material::buildProxies() {
+    if (source_) proxies_.build(dict_.proxyHost(), this, name_, *source_);
+}
+
 void Material::Uncache(bool preserveVars) {
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     renderState_.reset();
+    proxies_.release();
     if (!preserveVars) {
         vars_.clear();
         paramPointers_.clear();
@@ -326,6 +327,7 @@ void Material::Precache() {
     precached_ = precachedVars_;
     if (precached_ && !renderState_)
         if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
+    if (precached_ && proxies_.empty()) buildProxies();
 }
 
 bool Material::IsTranslucent() {

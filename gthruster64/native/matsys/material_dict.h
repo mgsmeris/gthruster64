@@ -48,6 +48,10 @@ public:
 
     // The missing-material list: every distinct name asked for with complain set and not found.
     const std::vector<std::string>& missingNames() const { return missing_; }
+    // IMaterialSystem 122 and 124: ask whether a name is on the list, and put it there. A name above the
+    // engine's length limit is never on the list.
+    bool isMissing(std::string_view name) const;
+    void noteMissingName(std::string_view name);
     void clearMissing();
 
     // Var names are interned: the 16-bit symbol IMaterialVar::GetNameAsSymbol returns.
@@ -57,6 +61,8 @@ public:
     // The shader binding that prepares and draws materials; null in a test that only reads files.
     void setShaderRuntime(MaterialShaderRuntime* runtime) { runtime_ = runtime; }
     MaterialShaderRuntime* shaderRuntime() const { return runtime_; }
+    // The proxy factory client.dll installed and the KeyValues bridge; materials build their proxies from it.
+    MaterialProxyHost& proxyHost() { return proxyHost_; }
     const MaterialConditions& conditions() const { return conditions_; }
     const MaterialDictStats& stats() const { return stats_; }
 
@@ -69,6 +75,7 @@ private:
 
     VmtFileSource& files_;
     const ShaderCatalog& shaders_;
+    MaterialProxyHost proxyHost_;
     MaterialConditions conditions_;
     NameTable names_;
     NameTable missingNames_;

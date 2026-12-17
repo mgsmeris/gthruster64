@@ -125,6 +125,16 @@ void MaterialDict::noteMissing(const NormalizedName& key) {
     }
 }
 
+bool MaterialDict::isMissing(std::string_view name) const {
+    NormalizedName key;
+    return NormalizeName(name, key) && missingNames_.find(key) != NameTable::kNotFound;
+}
+
+void MaterialDict::noteMissingName(std::string_view name) {
+    NormalizedName key;
+    if (NormalizeName(name, key)) noteMissing(key);
+}
+
 void MaterialDict::clearMissing() {
     missing_.clear();
     missingNames_ = NameTable();
