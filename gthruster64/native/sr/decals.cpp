@@ -14,6 +14,7 @@ constexpr float kMinimumAxisLength = 0.001f;
 constexpr float kFacingThreshold = 0.1f;                // a vertex faces the decal when its weighted normal dot the decal normal reaches this
 constexpr size_t kMaxDecalVertices = 0x7FFF;            // stock draws no decal mesh with more indices than this
 constexpr uint32_t kHeaderTranslucentTwoPass = 0x8;     // STUDIOHDR_FLAGS_TRANSLUCENT_TWOPASS
+constexpr double kGlobalLimitFactor = 1.5;               // decals of all models together are limited to this times the per model limit
 
 // Clip codes of a point in the decal's unit square (0x180005D80).
 constexpr uint32_t kOutsideLeft = 1, kOutsideBottom = 2, kOutsideRight = 4, kOutsideTop = 8;
@@ -267,19 +268,34 @@ bool decalVertexInRange(const DecalVertex& vertex, const BoneMatrix* decalToBone
     return std::abs(depth) < radius;
 }
 
-AppliedDecal projectDecal(const DecalGeometry& geometry, const BodyTable& body, const DecalOp& op) {
+bool ProjectedDecal::coversAnything() const {
+    for (const auto& mesh : meshes)
+        if (mesh) return true;
+    return false;
+}
+
+namespace {
+
+// The meshes of the models `body` shows, counted the way stock's limit counts them (0x180004570 and mstudiomodel_t::nummeshes).
+uint32_t meshesShownBy(const BodyTable& body, int bodyValue) {
+    uint32_t count = 0;
+    for (size_t part = 0; part < body.bodyParts.size(); ++part) {
+        const ModelSpan* span = body.selectModel(part, bodyValue);
+        if (span) count += span->numMeshes;
+    }
+    return count;
+}
+
+constexpr uint32_t kMaxUniqueDecalMeshes = 255;   // stock: "Unable to apply decals to model, it has more than 255 unique meshes!"
+
+}   // namespace
+
+AppliedDecal projectDecalOnLod(const DecalGeometry& geometry, const BodyTable& body, int lod, const DecalOp& op, const std::vector<BoneMatrix>& decalToBone) {
     AppliedDecal result;
-    DecalBasis basis;
-    if (!computeDecalBasis(op.rayStart, op.rayDelta, op.up, &basis)) return result;
-
-    std::vector<BoneMatrix> decalToBone;
-    decalToBone.reserve(op.bones.size());
-    for (const BoneMatrix& bone : op.bones) decalToBone.push_back(concatDecalToBone(basis, bone));
-
     const float inverseRadius = op.radius == 0.0f ? 1.0f : 1.0f / op.radius;
     DecalMeshBuilder mesh(&result);
     std::vector<VertexProjection> projections;
-    for (const DecalGroup& group : geometry.groups) {
+    for (const DecalGroup& group : geometry.lods[static_cast<size_t>(lod)].groups) {
         if (!group.receivesDecals || !groupIsShown(group, body, op.body)) continue;
         projections.assign(group.vertices.size(), {});
         for (size_t i = 0; i < group.vertices.size(); ++i) {
@@ -306,103 +322,121 @@ AppliedDecal projectDecal(const DecalGeometry& geometry, const BodyTable& body, 
     return result;
 }
 
+bool projectDecal(const DecalGeometry& geometry, const BodyTable& body, const DecalOp& op, ProjectedDecal* out) {
+    DecalBasis basis;
+    if (!computeDecalBasis(op.rayStart, op.rayDelta, op.up, &basis)) return false;
+
+    // The LODs from the root up to, not including, the one the caller limits the decal to.
+    const int numLods = static_cast<int>(geometry.lods.size());
+    const int endLod = op.maxLod == kAddDecalToAllLods ? numLods : std::min(numLods, op.maxLod);
+    if (endLod > geometry.rootLod && static_cast<uint32_t>(endLod - geometry.rootLod) * meshesShownBy(body, op.body) >= kMaxUniqueDecalMeshes) return false;
+
+    std::vector<BoneMatrix> decalToBone;
+    decalToBone.reserve(static_cast<size_t>(op.numBones));
+    for (int i = 0; i < op.numBones; ++i) decalToBone.push_back(concatDecalToBone(basis, op.bones[i]));
+
+    out->material = op.material;
+    out->firstLod = geometry.rootLod;
+    out->meshes.clear();
+    for (int lod = geometry.rootLod; lod < endLod; ++lod) {
+        AppliedDecal applied = projectDecalOnLod(geometry, body, lod, op, decalToBone);
+        out->meshes.push_back(applied.indices.empty() ? nullptr : std::make_shared<const AppliedDecal>(std::move(applied)));
+    }
+    return true;
+}
+
 std::shared_ptr<const DecalGeometry> buildDecalGeometry(const ModelData& data, const HardwareModel& model, const DecalModelTraits& traits) {
     auto geometry = std::make_shared<DecalGeometry>();
     geometry->clipsTriangles = model.numBones <= 1 && traits.numFlexDescs == 0;
-    if (data.rootLod < 0 || static_cast<size_t>(data.rootLod) >= data.lods.size()) return geometry;
-    const LodData& lod = data.lods[static_cast<size_t>(data.rootLod)];
-    for (const GroupData& group : lod.groups) {
-        DecalGroup built;
-        built.meshId = group.meshId;
-        const size_t texture = static_cast<size_t>(model.body.textureOf(0, group.textureSlot));
-        const bool translucent = texture < model.materialTranslucent.size() && model.materialTranslucent[texture];
-        const bool noDecal = texture < model.materialNoDecal.size() && model.materialNoDecal[texture];
-        built.receivesDecals = group.sourceVertexCount != 0 && !noDecal && !((traits.headerFlags & kHeaderTranslucentTwoPass) && translucent);
-        built.vertices.assign(lod.decalVertices.begin() + group.firstDecalVertex, lod.decalVertices.begin() + group.firstDecalVertex + group.sourceVertexCount);
-        built.indices.assign(lod.decalIndices.begin() + group.firstDecalIndex, lod.decalIndices.begin() + group.firstDecalIndex + size_t{group.triangleCount} * 3);
-        geometry->groups.push_back(std::move(built));
+    geometry->rootLod = std::max(data.rootLod, 0);
+    geometry->lods.resize(static_cast<size_t>(data.numLods));
+    for (int lodIndex = geometry->rootLod; lodIndex < data.numLods; ++lodIndex) {
+        const LodData& lod = data.lods[static_cast<size_t>(lodIndex)];
+        DecalLodGeometry& built = geometry->lods[static_cast<size_t>(lodIndex)];
+        for (const GroupData& group : lod.groups) {
+            DecalGroup decalGroup;
+            decalGroup.meshId = group.meshId;
+            const size_t texture = static_cast<size_t>(model.body.textureOf(0, group.textureSlot));
+            const bool translucent = texture < model.materialTranslucent.size() && model.materialTranslucent[texture];
+            const bool noDecal = texture < model.materialNoDecal.size() && model.materialNoDecal[texture];
+            decalGroup.receivesDecals = group.sourceVertexCount != 0 && !noDecal && !((traits.headerFlags & kHeaderTranslucentTwoPass) && translucent);
+            decalGroup.vertices.assign(lod.decalVertices.begin() + group.firstDecalVertex, lod.decalVertices.begin() + group.firstDecalVertex + group.sourceVertexCount);
+            decalGroup.indices.assign(lod.decalIndices.begin() + group.firstDecalIndex, lod.decalIndices.begin() + group.firstDecalIndex + group.decalIndexCount);
+            built.groups.push_back(std::move(decalGroup));
+        }
     }
     return geometry;
 }
 
-uint32_t DecalList::add(DecalOp&& op) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ops_.push_back(std::move(op));
-    removedFrom_.push_back(kNever);
-    return static_cast<uint32_t>(ops_.size());
-}
-
-uint32_t DecalList::ticket() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return static_cast<uint32_t>(ops_.size());
-}
-
-void DecalList::removeFromNextDraws(uint32_t index) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (index < removedFrom_.size()) removedFrom_[index] = std::min(removedFrom_[index], static_cast<uint32_t>(ops_.size()));
-}
-
-const DecalOp& DecalList::op(uint32_t index) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return ops_[index];
-}
-
-const AppliedDecal& DecalList::applied(uint32_t index) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return results_[index];
-}
-
-bool DecalList::isShown(uint32_t index, uint32_t ticket) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return index < results_.size() && !results_[index].indices.empty() && ticket < removedFrom_[index];
-}
-
-void DecalList::simulate(uint32_t ticket) {
-    std::lock_guard<std::mutex> simulation(simulationMutex_);
-    for (;;) {
-        uint32_t index;
-        const DecalOp* op;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (results_.size() >= ticket) return;
-            index = static_cast<uint32_t>(results_.size());
-            op = &ops_[index];
-            makeRoomFor(index);
+std::shared_ptr<const DecalLodView> DecalList::view(int lod) {
+    LodState& state = lods_[static_cast<size_t>(lod)];
+    if (!state.cachedView) {
+        auto built = std::make_shared<DecalLodView>();
+        for (const LodDecal& decal : state.decals) {
+            built->shown.push_back({decal.material, decal.mesh.get()});
+            built->owners.push_back(decal.mesh);
         }
-        AppliedDecal mesh = model_->decals ? projectDecal(*model_->decals, model_->body, *op) : AppliedDecal{};
-        std::lock_guard<std::mutex> lock(mutex_);
-        results_.push_back(std::move(mesh));
-        if (!results_.back().indices.empty()) {
-            shownOps_.push_back(index);
-            indicesOf(op->material) += static_cast<uint32_t>(results_.back().indices.size());
-        }
+        state.cachedView = std::move(built);
+    }
+    return state.cachedView;
+}
+
+uint64_t DecalList::oldest(int lod) const {
+    const LodState& state = lods_[static_cast<size_t>(lod)];
+    return state.decals.empty() ? 0 : state.decals.front().serial;
+}
+
+uint32_t DecalList::indexCount(int lod, void* material) const {
+    uint32_t total = 0;
+    for (const LodDecal& decal : lods_[static_cast<size_t>(lod)].decals)
+        if (decal.material == material) total += static_cast<uint32_t>(decal.mesh->indices.size());
+    return total;
+}
+
+void DecalList::insert(int lod, uint64_t serial, void* material, std::shared_ptr<const AppliedDecal> mesh) {
+    LodState& state = lods_[static_cast<size_t>(lod)];
+    state.decals.push_back({serial, material, std::move(mesh)});
+    state.cachedView.reset();
+}
+
+void DecalList::remove(uint64_t serial) {
+    for (LodState& state : lods_) {
+        const auto found = std::find_if(state.decals.begin(), state.decals.end(), [serial](const LodDecal& decal) { return decal.serial == serial; });
+        if (found == state.decals.end()) continue;
+        state.decals.erase(found);
+        state.cachedView.reset();
     }
 }
 
-uint32_t& DecalList::indicesOf(void* material) {
-    for (auto& entry : indicesPerMaterial_)
-        if (entry.first == material) return entry.second;
-    indicesPerMaterial_.emplace_back(material, 0u);
-    return indicesPerMaterial_.back().second;
+void DecalRegistry::add(DecalList& list, const DecalOp& op, int maxDecalsPerModel) {
+    const HardwareModel& model = *list.model();
+    ProjectedDecal projected;
+    if (!model.decals || !projectDecal(*model.decals, model.body, op, &projected)) return;
+    const int rootLod = projected.firstLod;
+    const int endLod = rootLod + static_cast<int>(projected.meshes.size());
+
+    // The decals of all models together are limited to 1.5 times the per model limit; the oldest of all goes first.
+    if (!order_.empty() && static_cast<double>(maxDecalsPerModel) * kGlobalLimitFactor <= static_cast<double>(order_.size())) removeDecal(order_.front().list, order_.front().serial);
+    // The model's own limit counts the decals on its root LOD.
+    if (list.count(rootLod) != 0 && list.count(rootLod) >= static_cast<size_t>(std::max(maxDecalsPerModel, 0))) removeDecal(&list, list.oldest(rootLod));
+    // A decal mesh holds at most the index budget: the oldest decals of the LOD go while it is over, from the highest LOD down.
+    for (int lod = endLod - 1; lod >= rootLod; --lod)
+        while (list.indexCount(lod, op.material) > kDecalMeshIndexBudget) removeDecal(&list, list.oldest(lod));
+
+    if (!projected.coversAnything()) return;
+    const uint64_t serial = nextSerial_++;
+    for (int lod = endLod - 1; lod >= rootLod; --lod)
+        if (projected.meshes[static_cast<size_t>(lod - rootLod)]) list.insert(lod, serial, op.material, projected.meshes[static_cast<size_t>(lod - rootLod)]);
+    order_.push_back({&list, serial});
 }
 
-// What stock does before it builds the decal of operation `index` (0x180005260): the decals the limits removed leave, and
-// the oldest ones go while the decal's mesh is over its index budget.
-void DecalList::makeRoomFor(uint32_t index) {
-    const uint32_t firstShown = firstVisible(index + 1);
-    for (auto it = shownOps_.begin(); it != shownOps_.end();) {
-        if (removedFrom_[*it] <= index || *it < firstShown) it = takeOut(it);
-        else ++it;
-    }
-    while (indicesOf(ops_[index].material) > kDecalMeshIndexBudget && !shownOps_.empty()) {
-        removedFrom_[shownOps_.front()] = std::min(removedFrom_[shownOps_.front()], index + 1);
-        takeOut(shownOps_.begin());
-    }
+void DecalRegistry::forget(const DecalList& list) {
+    std::erase_if(order_, [&list](const Entry& entry) { return entry.list == &list; });
 }
 
-std::deque<uint32_t>::iterator DecalList::takeOut(std::deque<uint32_t>::iterator it) {
-    indicesOf(ops_[*it].material) -= static_cast<uint32_t>(results_[*it].indices.size());
-    return shownOps_.erase(it);
+void DecalRegistry::removeDecal(DecalList* list, uint64_t serial) {
+    std::erase_if(order_, [serial](const Entry& entry) { return entry.serial == serial; });
+    list->remove(serial);
 }
 
 }   // namespace sr

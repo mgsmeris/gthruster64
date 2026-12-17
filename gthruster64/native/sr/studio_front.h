@@ -157,12 +157,7 @@ private:
 
     std::vector<ShadowCaster> shadows_;
     std::unordered_map<void*, std::shared_ptr<DecalList>> decalLists_;
-    // The operations of every list in the order they were added, for the limit that spans models.
-    struct ListedDecal {
-        DecalHandle list;
-        uint32_t operation;
-    };
-    std::deque<ListedDecal> allDecals_;
+    DecalRegistry decals_;
     int renderMeshCount_ = 0;
     RenderMesh renderMeshes_[kMaxRenderMeshes];
 };

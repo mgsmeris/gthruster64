@@ -17,7 +17,7 @@ void buildBoneLines(const MdlView& mdl, const BoneMatrix* bones, int numBones, s
 // The edges of every hitbox of set `hitboxSet`, transformed by the bone the box belongs to. A set out of range draws nothing.
 void buildHitboxLines(const MdlView& mdl, int hitboxSet, const BoneMatrix* bones, int numBones, std::vector<DebugLine>* out);
 
-// The three edges of every triangle of the meshes `body` shows, skinned to world.
+// The three edges of every triangle of the root LOD's meshes `body` shows, skinned to world.
 void buildWireframeLines(const DecalGeometry& geometry, const BodyTable& body, int bodyValue, const BoneMatrix* bones, int numBones, std::vector<DebugLine>* out);
 
 }   // namespace sr

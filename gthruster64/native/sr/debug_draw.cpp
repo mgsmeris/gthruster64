@@ -78,7 +78,8 @@ void buildHitboxLines(const MdlView& mdl, int hitboxSet, const BoneMatrix* bones
 
 void buildWireframeLines(const DecalGeometry& geometry, const BodyTable& body, int bodyValue, const BoneMatrix* bones, int numBones, std::vector<DebugLine>* out) {
     std::vector<Vec3> skinned;
-    for (const DecalGroup& group : geometry.groups) {
+    if (geometry.rootLod >= static_cast<int>(geometry.lods.size())) return;
+    for (const DecalGroup& group : geometry.lods[static_cast<size_t>(geometry.rootLod)].groups) {
         bool shown = false;
         for (size_t part = 0; part < body.bodyParts.size() && !shown; ++part) {
             const ModelSpan* span = body.selectModel(part, bodyValue);

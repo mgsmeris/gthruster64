@@ -506,10 +506,10 @@ private:
             uint64_t indices = 0, vertices = 0;
             for (const GroupData& group : lod.groups) {
                 vertices += group.sourceVertexCount;
-                indices += uint64_t{group.triangleCount} * 3;
-                if (group.firstDecalVertex + group.sourceVertexCount > lod.decalVertices.size() || group.firstDecalIndex + group.triangleCount * 3 > lod.decalIndices.size())
+                indices += group.decalIndexCount;
+                if (group.firstDecalVertex + group.sourceVertexCount > lod.decalVertices.size() || group.firstDecalIndex + group.decalIndexCount > lod.decalIndices.size() || group.decalIndexCount % 3 != 0)
                     return extraFailure("decal run outside the arrays");
-                for (uint32_t i = 0; i < group.triangleCount * 3; ++i)
+                for (uint32_t i = 0; i < group.decalIndexCount; ++i)
                     if (lod.decalIndices[group.firstDecalIndex + i] >= group.sourceVertexCount) return extraFailure("decal index outside the group");
             }
             if (vertices != lod.decalVertices.size() || indices != lod.decalIndices.size()) return extraFailure("decal run sizes");

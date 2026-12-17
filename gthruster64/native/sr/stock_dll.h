@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -53,6 +54,35 @@ public:
     Function function(uint64_t address) const {
         return reinterpret_cast<Function>(reinterpret_cast<uint8_t*>(module_) + (address - kPreferredBase));
     }
+
+    // Replaces the first bytes of the function at `address` with a jump to `replacement` for the life of the returned object, so a test
+    // sees the arguments stock passes to a function it calls from the code under test. The replacement must take the same arguments.
+    class Hook {
+    public:
+        Hook(uint8_t* target, void* replacement) : target_(target) {
+            DWORD previous = 0;
+            if (!VirtualProtect(target_, sizeof saved_, PAGE_EXECUTE_READWRITE, &previous)) {
+                target_ = nullptr;
+                return;
+            }
+            std::memcpy(saved_, target_, sizeof saved_);
+            const uint8_t jump[6] = {0xFF, 0x25, 0, 0, 0, 0};   // jmp [rip+0], followed by the 8 byte target
+            std::memcpy(target_, jump, sizeof jump);
+            std::memcpy(target_ + sizeof jump, &replacement, sizeof replacement);
+        }
+        Hook(const Hook&) = delete;
+        Hook& operator=(const Hook&) = delete;
+        ~Hook() {
+            if (target_) std::memcpy(target_, saved_, sizeof saved_);
+        }
+        bool active() const { return target_ != nullptr; }
+
+    private:
+        uint8_t* target_;
+        uint8_t saved_[14] = {};
+    };
+
+    Hook hook(uint64_t address, void* replacement) const { return Hook(reinterpret_cast<uint8_t*>(module_) + (address - kPreferredBase), replacement); }
 
 private:
     static bool fail(std::string* error, const std::string& text) {

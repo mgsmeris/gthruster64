@@ -1,46 +1,47 @@
-// Decals (docs/studiorender-rewrite.md 3.6): AddDecal appends an operation to its list on the game thread; the draw that
-// follows carries the list's length at that moment (its ticket), and the job that records the draw builds the decal meshes
-// of the operations before it and draws those that are still shown. An operation's mesh depends only on that operation and
-// the model, so the lists can be simulated lazily and in order on any worker and still show what a sequential queue shows.
+// Decals (docs/studiorender-rewrite.md 3.6): AddDecal projects a decal onto the model on the game thread, as stock does, and the
+// meshes it makes live in the model's DecalList, one set per LOD. A draw takes the LOD's immutable view of the list at the time
+// of the call, so the jobs that record draws later never see a decal added or removed after their draw.
 //
 // The projection is stock's, read from studiorender.dll:
-//   0x180005260  CStudioRender::AddDecal's body: the decal basis, per mesh the vertex pass and the triangle pass
+//   0x180005260  CStudioRender::AddDecal's body: the decal basis, the vertex pass, the limits, then per LOD the triangle pass
 //   0x180007650  the basis (decal normal, right and up axes) and its concatenation with every bone matrix
 //   0x18000AF40  per vertex: facing test (0x18000ABA0), planar coordinates and depth test (0x18000BD70), scaling
-//   0x180005D80  per triangle: clip codes, trivial reject, clipping test, vertex emission
+//   0x180005A00  the triangles of a mesh's strips (decal_triangles.h), 0x180005D80 per triangle: clip codes, trivial reject,
+//                clipping test, vertex emission
 //   0x1800074E0 / 0x18000A9B0  Sutherland-Hodgman clip of the triangle against the unit square
 //   0x180005020  the clipped polygon as a fan (models with one bone and no flexes only)
-//   0x18000B780 / 0x18000A370  decal removal and the per material mesh the index budget is counted on
+//   0x18000B780 / 0x18000A370  decal removal and the per LOD, per material mesh the index budget is counted on
 // The ray is not traced: the decal is centred on the ray's start and projected along its delta.
-//
-// Where this differs from stock (a decal is built per LOD there, here once on the root LOD's geometry; the per model
-// count and the global 1.5 times count are applied to operations instead of to decals that found geometry) is listed in
-// docs/studiorender-rewrite.md 11.6.
 #pragma once
 #include "a2_api.h"
 #include "gmod/istudiorender_gmod.h"
 #include "model_finish.h"
 
 #include <array>
+#include <cstdint>
 #include <deque>
-#include <limits>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace sr {
 
-// One model's decal-receiving geometry: the root LOD's vertices and triangles in the .vtx's order, per strip group.
+// One strip group of a LOD: its vertices and triangles in the .vtx's order.
 struct DecalGroup {
     int32_t meshId = 0;
     bool receivesDecals = true;              // stock 079B0: no NO_DECAL material, not a translucent mesh of a two pass model, has vertices
     std::vector<DecalVertex> vertices;
-    std::vector<uint16_t> indices;           // group-local triangle list
+    std::vector<uint16_t> indices;           // group-local triangle list, in the order stock reads the strips
 };
 
+struct DecalLodGeometry {
+    std::vector<DecalGroup> groups;
+};
+
+// One model's decal-receiving geometry, per LOD.
 struct DecalGeometry {
     bool clipsTriangles = false;             // one bone, no flexes: triangles that cross the decal's edge are clipped, not drawn whole (0x180005260)
-    std::vector<DecalGroup> groups;
+    int rootLod = 0;
+    std::vector<DecalLodGeometry> lods;      // one per LOD of the model; those below the root have no groups
 };
 
 // What the model header says that decals depend on.
@@ -52,26 +53,34 @@ struct DecalModelTraits {
 // `data` must have been built with BuildOptions::keepDecalGeometry. Material properties come from `model` (filled when published).
 std::shared_ptr<const DecalGeometry> buildDecalGeometry(const ModelData& data, const HardwareModel& model, const DecalModelTraits& traits);
 
-// AddDecal's arguments (slot 36), copied. `rayStart` is the decal's centre and `rayDelta` the direction it is projected along.
+// AddDecal's arguments (slot 36). `rayStart` is the decal's centre and `rayDelta` the direction it is projected along.
+// `bones` is bone to world and is read during the call only.
 struct DecalOp {
     Vec3 rayStart = {}, rayDelta = {}, up = {};
     void* material = nullptr;
     float radius = 0;
     int body = 0;
     bool noPokethru = false;
-    int maxLod = kAddDecalToAllLods;
+    int maxLod = kAddDecalToAllLods;         // the decal goes on the LODs below this one
     float scaleX = 0, scaleY = 0;            // the texture coordinates are divided by these when above zero
-    std::vector<BoneMatrix> bones;           // bone to world at the time of the call
+    const BoneMatrix* bones = nullptr;
+    int numBones = 0;
 };
 
-// The mesh one operation made: empty when nothing of the model faces it.
+// The mesh one decal makes on one LOD: empty when nothing of the model faces it.
 struct AppliedDecal {
     std::vector<DynamicVertex> vertices;
     std::vector<uint16_t> indices;
 };
 
-// The projection, exposed for the tests: the mesh `op` makes on `geometry`.
-AppliedDecal projectDecal(const DecalGeometry& geometry, const BodyTable& body, const DecalOp& op);
+// Stock's per vertex tests, exposed for the tests that compare them with the stock functions.
+struct DecalBasis {
+    BoneMatrix planes;                       // rows: texture u axis, texture v axis, decal normal; the fourth column holds the offsets
+};
+bool computeDecalBasis(const Vec3& start, const Vec3& delta, const Vec3& up, DecalBasis* basis);
+BoneMatrix concatDecalToBone(const DecalBasis& basis, const BoneMatrix& boneToWorld);
+bool decalVertexFacesDecal(const DecalVertex& vertex, const BoneMatrix* decalToBone);
+bool decalVertexInRange(const DecalVertex& vertex, const BoneMatrix* decalToBone, bool noPokethru, float radius, float* u, float* v);
 
 // A vertex of the polygon the clipping works on (stock's 0x2C byte record without its bookkeeping): the model vertex's position and
 // normal, its texture coordinates, the corner of the triangle it came from (-1 for a vertex the clipping made) and its clip code.
@@ -85,57 +94,88 @@ struct DecalClipVertex {
 std::vector<DecalClipVertex> clipDecalTriangle(const std::array<DecalClipVertex, 3>& triangle);
 uint32_t decalClipCode(float u, float v);
 
-// Stock's per vertex tests, exposed for the tests that compare them with the stock functions.
-struct DecalBasis {
-    BoneMatrix planes;                       // rows: texture u axis, texture v axis, decal normal; the fourth column holds the offsets
+// A decal projected onto the LODs it applies to (stock 0x180005260 up to the limits): `meshes[i]` is LOD `firstLod + i`, null where
+// the decal found no triangle of that LOD to cover.
+struct ProjectedDecal {
+    void* material = nullptr;
+    int firstLod = 0;
+    std::vector<std::shared_ptr<const AppliedDecal>> meshes;
+    bool coversAnything() const;
 };
-bool computeDecalBasis(const Vec3& start, const Vec3& delta, const Vec3& up, DecalBasis* basis);
-BoneMatrix concatDecalToBone(const DecalBasis& basis, const BoneMatrix& boneToWorld);
-bool decalVertexFacesDecal(const DecalVertex& vertex, const BoneMatrix* decalToBone);
-bool decalVertexInRange(const DecalVertex& vertex, const BoneMatrix* decalToBone, bool noPokethru, float radius, float* u, float* v);
 
-// Stock's limit of indices one decal mesh (the decals of one material on one LOD) holds before the oldest decals are removed.
+// Stock refuses a decal whose LODs and meshes make 255 or more unique meshes; `projectDecal` returns false for that and for a
+// ray without a usable direction. A decal whose LOD range is empty is accepted and covers nothing.
+bool projectDecal(const DecalGeometry& geometry, const BodyTable& body, const DecalOp& op, ProjectedDecal* out);
+
+// The mesh of one LOD, exposed for the tests.
+AppliedDecal projectDecalOnLod(const DecalGeometry& geometry, const BodyTable& body, int lod, const DecalOp& op, const std::vector<BoneMatrix>& decalToBone);
+
+// Stock's limit of indices the decals of one material on one LOD of one model hold before the oldest decals are removed.
 constexpr uint32_t kDecalMeshIndexBudget = 0x800;
 
+struct ShownDecal {
+    void* material;
+    const AppliedDecal* mesh;
+};
+
+// The decals a draw at one LOD shows, oldest first. Immutable; `owners` keeps the meshes alive.
+struct DecalLodView {
+    std::vector<ShownDecal> shown;
+    std::vector<std::shared_ptr<const AppliedDecal>> owners;
+};
+
+// The decals of one model. Game thread only; draws read the views.
 class DecalList {
 public:
-    DecalList(HardwareModel* model, int maxDecals) : model_(model), maxDecals_(maxDecals) {}
+    explicit DecalList(HardwareModel* model) : model_(model) {}
 
-    // Game thread. Returns the ticket a draw issued now carries.
-    uint32_t add(DecalOp&& op);
-    uint32_t ticket() const;
-    int maxDecals() const { return maxDecals_; }
     HardwareModel* model() const { return model_; }
 
-    // The operations a draw at `ticket` can show: the newest `maxDecals` of the first `ticket`.
-    uint32_t firstVisible(uint32_t ticket) const { return ticket > static_cast<uint32_t>(maxDecals_) ? ticket - static_cast<uint32_t>(maxDecals_) : 0; }
+    // The view a draw at `lod` takes; rebuilt only after the LOD's decals changed.
+    std::shared_ptr<const DecalLodView> view(int lod);
 
-    // Game thread. A later draw no longer shows operation `index` (the global decal limit removed it).
-    void removeFromNextDraws(uint32_t index);
+    // Decals on `lod`, the oldest one's serial (0 when there is none), and the indices of the decals of `material` on that LOD.
+    size_t count(int lod) const { return lods_[static_cast<size_t>(lod)].decals.size(); }
+    uint64_t oldest(int lod) const;
+    uint32_t indexCount(int lod, void* material) const;
 
-    // Any thread. Builds the operations before `ticket` in order (once each) and applies the removals the index budget makes.
-    void simulate(uint32_t ticket);
-    // After simulate(ticket): whether a draw at `ticket` shows operation `index`, and its mesh.
-    bool isShown(uint32_t index, uint32_t ticket) const;
-    const AppliedDecal& applied(uint32_t index) const;
-    const DecalOp& op(uint32_t index) const;
+    void insert(int lod, uint64_t serial, void* material, std::shared_ptr<const AppliedDecal> mesh);
+    // Removes the decal with `serial` from every LOD (stock 0x18000B780).
+    void remove(uint64_t serial);
 
 private:
-    static constexpr uint32_t kNever = std::numeric_limits<uint32_t>::max();
-
-    uint32_t& indicesOf(void* material);
-    void makeRoomFor(uint32_t index);
-    std::deque<uint32_t>::iterator takeOut(std::deque<uint32_t>::iterator it);
+    struct LodDecal {
+        uint64_t serial;
+        void* material;
+        std::shared_ptr<const AppliedDecal> mesh;
+    };
+    struct LodState {
+        std::deque<LodDecal> decals;         // oldest first
+        std::shared_ptr<const DecalLodView> cachedView;
+    };
 
     HardwareModel* model_;
-    const int maxDecals_;
-    mutable std::mutex mutex_;               // the state below; held briefly, never while a decal is projected
-    std::mutex simulationMutex_;             // one worker at a time simulates the list
-    std::deque<DecalOp> ops_;                // elements keep their address while more are appended
-    std::deque<AppliedDecal> results_;       // one per simulated operation
-    std::deque<uint32_t> removedFrom_;       // per operation: the first ticket whose draws no longer show it
-    std::deque<uint32_t> shownOps_;          // simulated operations that made geometry and are still shown, oldest first
-    std::vector<std::pair<void*, uint32_t>> indicesPerMaterial_;   // indices of the shown operations, per decal material
+    std::array<LodState, kMaxLods> lods_;
+};
+
+// Every decal list of a front, and the order their decals were added in for the limit that spans models.
+class DecalRegistry {
+public:
+    // Stock's AddDecal (0x180005260) for `list`: the projection, the global and per model limits (`maxDecalsPerModel` is the
+    // config's), the per LOD index budget, then the decal's meshes on every LOD that has one. The material is `op.material`.
+    void add(DecalList& list, const DecalOp& op, int maxDecalsPerModel);
+    // The list is going away: its decals leave the global order.
+    void forget(const DecalList& list);
+
+private:
+    struct Entry {
+        DecalList* list;
+        uint64_t serial;
+    };
+    void removeDecal(DecalList* list, uint64_t serial);
+
+    std::deque<Entry> order_;                // oldest first
+    uint64_t nextSerial_ = 1;
 };
 
 }   // namespace sr

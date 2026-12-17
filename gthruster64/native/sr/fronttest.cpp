@@ -5,6 +5,7 @@
 //   shadows    shadow passes in the recorded stream
 //   eyes       the eye parameters for a given eyeball
 #include "corpus.h"
+#include "decal_triangles.h"
 #include "eyes.h"
 #include "lighting.h"
 #include "sr_fake_a2.h"
@@ -224,6 +225,192 @@ struct StockDecalVertex {                    // mstudiovertex_t as the stock dec
 static_assert(sizeof(StockDecalVertex) == 0x30, "stock reads vertices with this stride");
 
 bool sameBits(const float* a, const float* b, size_t count) { return std::memcmp(a, b, count * sizeof(float)) == 0; }
+
+// The triangles stock's decal pass reads from strips (0x180005A00): the real function runs on strips built here, with the function it calls
+// for every triangle (0x180005D80) replaced by a recorder, and the recorded triangles are compared with decal_triangles.h.
+struct RecordedTriangle {
+    uint32_t a, b, c;
+};
+std::vector<RecordedTriangle>* recordedTriangles = nullptr;
+
+void __fastcall recordStockTriangle(void*, void*, uint32_t, uint32_t, uint32_t, uint32_t rawA, uint32_t rawB, uint32_t rawC) {
+    recordedTriangles->push_back({rawA, rawB, rawC});
+}
+
+void testDecalStripsAgainstStock(const StockStudioRender& stock) {
+    constexpr uint64_t kStripWalker = 0x180005A00, kTriangleHandler = 0x180005D80;
+    constexpr size_t kStripBytes = 27, kFlagsOffset = 0x12, kGroupBytes = 0x48;
+    constexpr uint8_t kList = 1, kStrip = 2;
+    using StockWalker = void (*)(void*, void*);
+    const StockWalker walk = stock.function<StockWalker>(kStripWalker);
+    const StockStudioRender::Hook hook = stock.hook(kTriangleHandler, reinterpret_cast<void*>(&recordStockTriangle));
+    check(hook.active(), "the stock triangle handler can be replaced in the test process");
+    if (!hook.active()) return;
+
+    std::mt19937 random(23);
+    constexpr int kCases = 3000;
+    size_t differ = 0, triangles = 0, strips = 0;
+    for (int trial = 0; trial < kCases; ++trial) {
+        const int numGroups = 1 + static_cast<int>(random() % 3);
+        std::vector<std::vector<uint8_t>> stripRecords(static_cast<size_t>(numGroups));
+        std::vector<std::vector<VtxIndex>> indexArrays(static_cast<size_t>(numGroups));
+        std::vector<std::vector<uint16_t>> indexWords(static_cast<size_t>(numGroups)), vertexMaps(static_cast<size_t>(numGroups));
+        std::vector<uint8_t> groupRecords(kGroupBytes * static_cast<size_t>(numGroups), 0);
+        std::vector<uint16_t> expected;
+        for (int g = 0; g < numGroups; ++g) {
+            const int numStrips = 1 + static_cast<int>(random() % 4);
+            std::vector<uint16_t>& words = indexWords[static_cast<size_t>(g)];
+            std::vector<uint8_t>& records = stripRecords[static_cast<size_t>(g)];
+            records.assign(kStripBytes * static_cast<size_t>(numStrips), 0);
+            for (int s = 0; s < numStrips; ++s) {
+                const bool isStrip = random() % 2 == 0;
+                const int numIndices = isStrip ? static_cast<int>(random() % 30) : 3 * static_cast<int>(random() % 8);
+                const int32_t offset = static_cast<int32_t>(words.size());
+                for (int i = 0; i < numIndices; ++i) words.push_back(static_cast<uint16_t>(random() % 40));
+                uint8_t* record = records.data() + kStripBytes * static_cast<size_t>(s);
+                std::memcpy(record, &numIndices, 4);
+                std::memcpy(record + 4, &offset, 4);
+                record[kFlagsOffset] = isStrip ? kStrip : kList;
+                std::vector<VtxIndex> asIndices;
+                for (int i = 0; i < numIndices; ++i) asIndices.push_back({words[static_cast<size_t>(offset + i)]});
+                appendDecalStripTriangles(isStrip, asIndices.data(), numIndices, &expected);
+                ++strips;
+            }
+            std::vector<uint16_t>& map = vertexMaps[static_cast<size_t>(g)];
+            for (uint16_t i = 0; i < 40; ++i) map.push_back(static_cast<uint16_t>(i * 3));
+            uint8_t* group = groupRecords.data() + kGroupBytes * static_cast<size_t>(g);
+            const void* pointers[3] = {records.data(), map.data(), words.data()};
+            std::memcpy(group + 8, &numStrips, 4);
+            std::memcpy(group + 0x10, &pointers[0], 8);
+            std::memcpy(group + 0x18, &pointers[1], 8);
+            std::memcpy(group + 0x30, &pointers[2], 8);
+        }
+        struct GroupList {
+            int32_t count;
+            int32_t pad;
+            void* groups;
+        } groupList = {numGroups, 0, groupRecords.data()};
+        std::vector<uint8_t> meshTable(32, 0), context(0x100, 0), self(0x100, 0);
+        void* tablePointer = meshTable.data();
+        void* listPointer = &groupList;
+        std::vector<uint8_t> scratch(0x1000, 0);
+        void* scratchPointer = scratch.data();
+        std::memcpy(context.data() + 0x18, &listPointer, 8);
+        std::memcpy(context.data() + 0x28, &tablePointer, 8);
+        std::memcpy(context.data() + 0x48, &scratchPointer, 8);
+
+        std::vector<RecordedTriangle> recorded;
+        recordedTriangles = &recorded;
+        walk(self.data(), context.data());
+        recordedTriangles = nullptr;
+        triangles += recorded.size();
+        bool same = recorded.size() * 3 == expected.size();
+        for (size_t i = 0; same && i < recorded.size(); ++i) same = recorded[i].a == expected[3 * i] && recorded[i].b == expected[3 * i + 1] && recorded[i].c == expected[3 * i + 2];
+        differ += same ? 0 : 1;
+    }
+    printf("decals: the triangles of %zu strips in %d cases (%zu triangles), %zu cases differ from the stock walk\n", strips, kCases, triangles, differ);
+    check(differ == 0 && triangles > 0, "the triangles of a strip, order and winding included, equal what stock's decal pass reads");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decal lists: per LOD meshes and the limits, on a synthetic model (a quad on every LOD, facing +z)
+
+struct DecalTestModel {
+    HardwareModel model{nullptr};
+    explicit DecalTestModel(int numLods, uint32_t numMeshes = 1) {
+        model.numBones = 1;
+        model.body.bodyParts.push_back({1, 1, 0});
+        model.body.models.push_back({0, numMeshes});
+        auto geometry = std::make_shared<DecalGeometry>();
+        geometry->clipsTriangles = true;
+        geometry->lods.resize(static_cast<size_t>(numLods));
+        for (DecalLodGeometry& lod : geometry->lods) {
+            DecalGroup group;
+            group.meshId = 0;
+            const Vec3 corners[4] = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+            for (const Vec3& corner : corners) {
+                DecalVertex vertex = {};
+                vertex.position = corner;
+                vertex.normal = {0, 0, 1};
+                vertex.numBones = 1;
+                vertex.weight[0] = 1.0f;
+                group.vertices.push_back(vertex);
+            }
+            group.indices = {0, 1, 2, 0, 2, 3};
+            lod.groups.push_back(std::move(group));
+        }
+        model.decals = geometry;
+    }
+};
+
+DecalOp decalOp(const BoneMatrix* bone, bool hits, int maxLod, void* material) {
+    DecalOp op;
+    op.rayStart = {0, 0, 10};
+    op.rayDelta = {0, 0, hits ? -20.0f : 20.0f};
+    op.up = {0, 1, 0};
+    op.material = material;
+    op.radius = 8.0f;
+    op.maxLod = maxLod;
+    op.bones = bone;
+    op.numBones = 1;
+    return op;
+}
+
+void testDecalLists() {
+    BoneMatrix identity = {};
+    identity.m[0][0] = identity.m[1][1] = identity.m[2][2] = 1.0f;
+    int material = 0;
+    const auto shown = [](DecalList& list, int lod) { return list.view(lod)->shown.size(); };
+
+    {
+        DecalTestModel test(3);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 100);
+        const auto before = list.view(0);
+        registry.add(list, decalOp(&identity, true, 2, &material), 100);
+        check(shown(list, 0) == 2 && shown(list, 1) == 2 && shown(list, 2) == 1, "a decal goes on the LODs below its limit, one without a limit on all of them");
+        check(before->shown.size() == 1, "a view taken before an AddDecal does not change");
+        registry.add(list, decalOp(&identity, false, kAddDecalToAllLods, &material), 100);
+        check(shown(list, 0) == 2, "a decal that faces away adds nothing");
+    }
+    {
+        DecalTestModel test(2);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        for (int i = 0; i < 5; ++i) registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 3);
+        check(shown(list, 0) == 3 && shown(list, 1) == 3, "the per model limit keeps the newest decals on every LOD");
+        registry.add(list, decalOp(&identity, false, kAddDecalToAllLods, &material), 3);
+        check(shown(list, 0) == 2, "a decal that finds nothing still removes the oldest one at the limit, as stock does");
+    }
+    {
+        DecalTestModel first(1), second(1);
+        DecalList firstList(&first.model), secondList(&second.model);
+        DecalRegistry registry;
+        for (int i = 0; i < 8; ++i) registry.add(i % 2 ? secondList : firstList, decalOp(&identity, true, kAddDecalToAllLods, &material), 2);
+        check(shown(firstList, 0) + shown(secondList, 0) == 3, "the decals of all models together stay below 1.5 times the per model limit");
+        registry.forget(secondList);
+        for (int i = 0; i < 4; ++i) registry.add(firstList, decalOp(&identity, true, kAddDecalToAllLods, &material), 2);
+        check(shown(firstList, 0) == 2, "a forgotten list's decals do not count against the global order");
+    }
+    {
+        DecalTestModel test(2);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        for (int i = 0; i < 400; ++i) registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 1000);
+        const uint32_t indices = list.indexCount(0, &material);
+        check(indices > kDecalMeshIndexBudget - 6 && indices <= kDecalMeshIndexBudget + 6 && list.indexCount(1, &material) == indices, "a decal mesh is kept near its index budget on every LOD");
+    }
+    {
+        DecalTestModel test(3, 100);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 100);
+        check(shown(list, 0) == 0, "a model whose decal LODs and meshes make 255 meshes takes no decal");
+        registry.add(list, decalOp(&identity, true, 2, &material), 100);
+        check(shown(list, 0) == 1, "limited to two LODs the same model takes it");
+    }
+}
 
 void testDecalsAgainstStock(const StockStudioRender& stock) {
     std::mt19937 random(5);
@@ -673,7 +860,11 @@ int main(int argc, char** argv) {
     const bool stockLoaded = stock.load(gameDirectory, &stockError);
     if (!stockLoaded) printf("stock: not available (%s), the comparisons with the stock functions are skipped\n", stockError.c_str());
     testLighting(stockLoaded ? &stock : nullptr);
-    if (stockLoaded) testDecalsAgainstStock(stock);
+    if (stockLoaded) {
+        testDecalsAgainstStock(stock);
+        testDecalStripsAgainstStock(stock);
+    }
+    testDecalLists();
     testSlots();
     testCvars();
     testEyes(stockLoaded ? &stock : nullptr);

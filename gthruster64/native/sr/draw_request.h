@@ -67,9 +67,8 @@ struct DrawRequest {
     const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
     uint32_t passes = kPassModel;
     const LightingState* lighting = nullptr;
-    DecalList* decals = nullptr;                // pinned by the drawer until the frame has been executed
-    uint32_t decalFirst = 0, decalEnd = 0;      // the operations this draw can show: [decalFirst, decalEnd); the list decides which of them it does
-    const BindToken* decalBinds = nullptr;      // one per shown operation
+    const DecalLodView* decals = nullptr;       // the decals of the drawn LOD at the time of the call; pinned by the drawer until the frame has been executed
+    const BindToken* decalBinds = nullptr;      // one per shown decal
     const ShadowState* shadowStates = nullptr;  // copies in the frame arena
     const BindToken* shadowBinds = nullptr;
     const uint8_t* shadowIsFlashlight = nullptr;  // one per shadow: 1 draws the model's own materials under the flashlight state
@@ -127,7 +126,7 @@ private:
     struct Pinned {
         HardwareModel* model;
         uint64_t frame;
-        std::shared_ptr<DecalList> decals;      // keeps a destroyed list alive until the frame is done
+        std::shared_ptr<const DecalLodView> decals;   // keeps the decals the frame draws alive until it is done
     };
     std::vector<Pinned> pins_;                  // game thread only
     size_t draws_ = 0;

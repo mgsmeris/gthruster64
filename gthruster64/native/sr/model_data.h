@@ -121,7 +121,8 @@ struct GroupData {
     uint32_t firstRange = 0, numRanges = 0;      // in LodData::ranges
     uint32_t firstFlexDelta = 0, numFlexDeltas = 0;   // in LodData::flexDeltas, sorted by flex
     int32_t eyeball = -1;                        // index into ModelData::eyes for the group of an eye mesh, else -1
-    uint32_t firstDecalVertex = 0, firstDecalIndex = 0;   // in LodData::decalVertices / decalIndices (sourceVertexCount and triangleCount * 3 of them); only with keepDecalGeometry
+    uint32_t firstDecalVertex = 0, firstDecalIndex = 0;   // in LodData::decalVertices / decalIndices (sourceVertexCount vertices and decalIndexCount indices); only with keepDecalGeometry
+    uint32_t decalIndexCount = 0;
     uint32_t sourceVertexCount = 0;              // the .vtx group's vertex count: stock's studiomeshgroup_t::m_NumVertices
     uint32_t triangleCount = 0;
 };
@@ -134,7 +135,7 @@ struct LodData {
     std::vector<GroupData> groups;
     std::vector<FlexDelta> flexDeltas;
     std::vector<DecalVertex> decalVertices;
-    std::vector<uint16_t> decalIndices;          // group-local triangle list, the .vtx's order
+    std::vector<uint16_t> decalIndices;          // group-local triangle list in the order stock's decal pass reads the strips (decal_triangles.h)
     // Hardware morphing of decals (stock 60430): model bone -> 1-based slot, -1 for a bone no flexed vertex uses.
     // Slot 0 is reserved. Empty when the LOD has no flexed vertex.
     std::vector<int32_t> decalBoneRemap;

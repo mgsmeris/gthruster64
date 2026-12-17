@@ -19,7 +19,6 @@ constexpr int kInitOk = 1;                                  // InitReturnVal_t::
 constexpr int kDrawEntitiesBones = 2;
 constexpr int kDrawEntitiesHitboxes = 3;
 constexpr int kDrawNoDecals = 0x800;
-constexpr double kGlobalDecalFactor = 1.5;      // decals of all models together are limited to this times the per model limit
 constexpr int kDrawShadowPassMask = kDrawShadowDepthTexture | kDrawSsaoDepthTexture;   // stock skips decals and shadows in these passes
 constexpr std::chrono::hours kLegacyLoadTimeout{1};          // LoadModel is synchronous in stock; the wait ends when the build does
 
@@ -356,15 +355,17 @@ void StudioRenderFront::SetRenderMesh(int index, Mesh* mesh, Material* material,
 DecalHandle StudioRenderFront::CreateDecalList(StudioHardwareData* hardwareData) {
     HardwareModel* model = hardwareData ? hardwareModelOf(hardwareData) : nullptr;
     if (!model) return nullptr;
-    auto list = std::make_shared<DecalList>(model, std::max(context_.current().config.maxDecalsPerModel, 0));
+    auto list = std::make_shared<DecalList>(model);
     void* handle = list.get();
     decalLists_.emplace(handle, std::move(list));
     return handle;
 }
 
 void StudioRenderFront::DestroyDecalList(DecalHandle handle) {
-    std::erase_if(allDecals_, [handle](const ListedDecal& decal) { return decal.list == handle; });
-    decalLists_.erase(handle);
+    const auto found = decalLists_.find(handle);
+    if (found == decalLists_.end()) return;
+    decals_.forget(*found->second);
+    decalLists_.erase(found);
 }
 
 bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* studioHdr) {
@@ -404,17 +405,9 @@ void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4*
     op.maxLod = maxLodToDecal;
     op.scaleX = scaleX;
     op.scaleY = scaleY;
-    const BoneMatrix* bones = asBones(boneToWorld);
-    op.bones.assign(bones, bones + list->model()->numBones);
-
-    // Stock removes the oldest decal of all models when the count reaches 1.5 times the per model limit (0x180005260).
-    const double globalLimit = static_cast<double>(context_.current().config.maxDecalsPerModel) * kGlobalDecalFactor;
-    if (!allDecals_.empty() && globalLimit <= static_cast<double>(allDecals_.size())) {
-        const ListedDecal oldest = allDecals_.front();
-        allDecals_.pop_front();
-        decalListOf(oldest.list)->removeFromNextDraws(oldest.operation);
-    }
-    allDecals_.push_back({handle, list->add(std::move(op)) - 1});
+    op.bones = asBones(boneToWorld);
+    op.numBones = list->model()->numBones;
+    decals_.add(*list, op, context_.current().config.maxDecalsPerModel);
 }
 
 void StudioRenderFront::ComputeLighting(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point, const Vec3& normal, Vec3& lighting) {

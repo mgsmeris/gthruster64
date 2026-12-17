@@ -108,12 +108,10 @@ void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cur
         cursor->weights = kDecalBoneWeights;
         stream.setNumBoneWeights(kDecalBoneWeights);
     }
-    request.decals->simulate(request.decalEnd);
-    for (uint32_t i = request.decalFirst; i < request.decalEnd; ++i) {
-        const BindToken token = request.decalBinds[i - request.decalFirst];
-        if (!token || !request.decals->isShown(i, request.decalEnd)) continue;
-        const AppliedDecal& decal = request.decals->applied(i);
-        stream.bind(token);
+    for (size_t i = 0; i < request.decals->shown.size(); ++i) {
+        if (!request.decalBinds[i]) continue;
+        const AppliedDecal& decal = *request.decals->shown[i].mesh;
+        stream.bind(request.decalBinds[i]);
         stream.drawDynamic(decal.vertices.data(), static_cast<uint32_t>(decal.vertices.size()), decal.indices.data(), static_cast<uint32_t>(decal.indices.size()));
     }
 }
@@ -154,7 +152,7 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
 
     MeshCursor cursor;
     if (request.passes & kPassModel) recordMeshes(request, stream, &cursor, false);
-    if (request.passes & kPassDecals) recordDecals(request, stream, &cursor);
+    if ((request.passes & kPassDecals) && request.decals) recordDecals(request, stream, &cursor);
     if (request.passes & kPassShadows) recordShadows(request, stream, &cursor);
 }
 
@@ -209,18 +207,12 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         }
     }
 
-    // Decals: the operations up to the list's length now; each shown one gets its bind here (a decal drawn at a LOD above its limit gets none).
-    DecalList* decalList = (args.passes & kPassDecals) ? args.decals.get() : nullptr;
-    uint32_t decalFirst = 0, decalEnd = 0;
+    // Decals: the ones the list holds for this LOD now; each gets its bind here.
+    std::shared_ptr<const DecalLodView> decalView;
     std::vector<BindToken> decalBinds;
-    if (decalList) {
-        decalEnd = decalList->ticket();
-        decalFirst = decalList->firstVisible(decalEnd);
-        for (uint32_t i = decalFirst; i < decalEnd; ++i) {
-            const DecalOp& op = decalList->op(i);
-            const bool allowed = op.maxLod == kAddDecalToAllLods || lod <= op.maxLod;
-            decalBinds.push_back(allowed && op.material ? front_.prepareBind(op.material, args.proxyData) : BindToken{});
-        }
+    if ((args.passes & kPassDecals) && args.decals) {
+        decalView = args.decals->view(lod);
+        for (const ShownDecal& decal : decalView->shown) decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, args.proxyData) : BindToken{});
     }
     std::vector<BindToken> shadowBinds;
     std::vector<ShadowState> shadowStates;
@@ -247,9 +239,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->numBinds = static_cast<int>(binds.size());
     request->binds = copyToArena(front_, binds.data(), binds.size());
     request->meshIds = copyToArena(front_, meshIds.data(), meshIds.size());
-    request->decals = decalList;
-    request->decalFirst = decalFirst;
-    request->decalEnd = decalEnd;
+    request->decals = decalView.get();
     request->decalBinds = copyToArena(front_, decalBinds.data(), decalBinds.size());
     request->numShadows = static_cast<int>(shadowBinds.size());
     request->shadowBinds = copyToArena(front_, shadowBinds.data(), shadowBinds.size());
@@ -267,7 +257,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     ++model->framePins;
     model->lastUseFrame = front_.recordingFrame();
-    pins_.push_back({model, front_.recordingFrame(), decalList ? args.decals : nullptr});
+    pins_.push_back({model, front_.recordingFrame(), std::move(decalView)});
     ++draws_;
 
     if (mode_ == Mode::Inline) {

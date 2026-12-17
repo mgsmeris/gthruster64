@@ -1,3 +1,4 @@
+#include "decal_triangles.h"
 #include "model_data.h"
 #include "model_restrip.h"
 
@@ -347,7 +348,7 @@ private:
         data.triangleCount = static_cast<uint32_t>(triangleCount);
         data.sourceVertexCount = static_cast<uint32_t>(group.numVerts);
         data.eyeball = context.mesh->materialType == kMeshMaterialEyes ? eyeOfMesh(context.meshId) : -1;
-        if (keepDecalGeometry_) keepDecalRun(lod, &data);
+        if (keepDecalGeometry_ && !keepDecalRun(group, vtxIndices, &lod, &data)) return false;
 
         emitBatches(plan, context, &lod, &data);
         data.vertexCount = static_cast<uint32_t>(lod.vertices.size()) - data.firstVertex;
@@ -357,10 +358,10 @@ private:
         return true;
     }
 
-    // The group as the decal code reads it: the .vtx's vertices with their model bones, and its triangle list.
-    void keepDecalRun(LodData& lod, GroupData* group) {
-        group->firstDecalVertex = static_cast<uint32_t>(lod.decalVertices.size());
-        group->firstDecalIndex = static_cast<uint32_t>(lod.decalIndices.size());
+    // The group as the decal code reads it: the .vtx's vertices with their model bones, and the triangles stock's decal pass takes from its strips.
+    bool keepDecalRun(const VtxStripGroup& group, const VtxIndex* indices, LodData* lod, GroupData* data) {
+        data->firstDecalVertex = static_cast<uint32_t>(lod->decalVertices.size());
+        data->firstDecalIndex = static_cast<uint32_t>(lod->decalIndices.size());
         for (size_t i = 0; i < groupVertices_.size(); ++i) {
             const SourceVertex& source = groupVertices_[i];
             DecalVertex vertex{source.position, source.normal, {}, source.numBones, {}};
@@ -368,9 +369,16 @@ private:
                 vertex.bone[k] = source.bone[k];
                 vertex.weight[k] = source.weight[k];
             }
-            lod.decalVertices.push_back(vertex);
+            lod->decalVertices.push_back(vertex);
         }
-        lod.decalIndices.insert(lod.decalIndices.end(), triangles_.begin(), triangles_.end());
+        for (int s = 0; s < group.numStrips; ++s) {
+            const VtxStrip* strip = vtx_.strip(group, s);
+            if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group.numIndices)
+                return fail("a strip's indices do not fit its group");
+            appendDecalStripTriangles((strip->flags & kStripTriStrip) != 0, indices + strip->indexOffset, strip->numIndices, &lod->decalIndices);
+        }
+        data->decalIndexCount = static_cast<uint32_t>(lod->decalIndices.size()) - data->firstDecalIndex;
+        return true;
     }
 
     bool collectTriangles(const VtxStripGroup& group, const VtxIndex* indices) {
