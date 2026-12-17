@@ -51,21 +51,13 @@ uint32_t clipCodeOf(float u, float v) {
     return code;
 }
 
-// A vertex of the polygon being clipped (stock's 0x2C byte record, without the bookkeeping fields).
-struct ClipVertex {
-    Vec3 position, normal;
-    float u = 0, v = 0;
-    int source = -1;                         // index into the triangle's three vertices; -1 for a vertex the clipping made
-    uint32_t code = 0;
-};
-
 // 0x18000A9B0: the point of the edge from `from` to `to` where texture coordinate `axis` equals `value`.
-ClipVertex intersect(const ClipVertex& from, const ClipVertex& to, int axis, float value) {
+DecalClipVertex intersect(const DecalClipVertex& from, const DecalClipVertex& to, int axis, float value) {
     const float fromAxis = axis == 0 ? from.u : from.v;
     const float deltaAxis = axis == 0 ? to.u - from.u : to.v - from.v;
     const float t = (value - fromAxis) / deltaAxis;
     const float s = 1.0f - t;
-    ClipVertex out;
+    DecalClipVertex out;
     out.position = {t * to.position.x + s * from.position.x, s * from.position.y + t * to.position.y, s * from.position.z + t * to.position.z};
     // Stock normalises the interpolated position into the normal's slot (not the interpolated normal); kept as it is.
     float normal[3] = {t * to.position.x + s * from.position.x, s * from.position.y + t * to.position.y, s * from.position.z + t * to.position.z};
@@ -78,11 +70,11 @@ ClipVertex intersect(const ClipVertex& from, const ClipVertex& to, int axis, flo
 }
 
 // 0x1800074E0: clips the polygon against one side of the square; `outsideBit` is the code of the side, `axis` the coordinate it is on.
-void clipAgainstSide(std::vector<ClipVertex>* polygon, uint32_t outsideBit, int axis, float value) {
-    std::vector<ClipVertex> result;
+void clipAgainstSide(std::vector<DecalClipVertex>* polygon, uint32_t outsideBit, int axis, float value) {
+    std::vector<DecalClipVertex> result;
     result.reserve(polygon->size() + 1);
-    ClipVertex last = polygon->back();
-    for (const ClipVertex& current : *polygon) {
+    DecalClipVertex last = polygon->back();
+    for (const DecalClipVertex& current : *polygon) {
         const bool lastOutside = (last.code & outsideBit) != 0;
         const bool currentOutside = (current.code & outsideBit) != 0;
         if (!currentOutside) {
@@ -94,20 +86,6 @@ void clipAgainstSide(std::vector<ClipVertex>* polygon, uint32_t outsideBit, int 
         last = current;
     }
     *polygon = std::move(result);
-}
-
-// 0x180005D80 steps: the polygon the triangle leaves inside the unit square; fewer than three vertices when nothing is left.
-std::vector<ClipVertex> clipToUnitSquare(const std::array<ClipVertex, 3>& triangle) {
-    std::vector<ClipVertex> polygon(triangle.begin(), triangle.end());
-    clipAgainstSide(&polygon, kOutsideLeft, 0, 0.0f);
-    if (polygon.size() < 3) return {};
-    clipAgainstSide(&polygon, kOutsideRight, 0, 1.0f);
-    if (polygon.size() < 3) return {};
-    clipAgainstSide(&polygon, kOutsideBottom, 1, 0.0f);
-    if (polygon.size() < 3) return {};
-    clipAgainstSide(&polygon, kOutsideTop, 1, 1.0f);
-    if (polygon.size() < 3) return {};
-    return polygon;
 }
 
 bool groupIsShown(const DecalGroup& group, const BodyTable& body, int bodyValue) {
@@ -151,7 +129,7 @@ public:
     }
 
     // A vertex the clipping made; models that clip have one bone, which every vertex of them uses.
-    uint16_t clippedVertex(const ClipVertex& vertex) {
+    uint16_t clippedVertex(const DecalClipVertex& vertex) {
         DynamicVertex out{};
         out.position[0] = vertex.position.x; out.position[1] = vertex.position.y; out.position[2] = vertex.position.z;
         out.normal[0] = vertex.normal.x; out.normal[1] = vertex.normal.y; out.normal[2] = vertex.normal.z;
@@ -183,17 +161,17 @@ void addTriangle(const DecalGroup& group, const uint16_t corner[3], const std::v
     const bool anyInside = code[0] == 0 || code[1] == 0 || code[2] == 0;
     const bool allInside = code[0] == 0 && code[1] == 0 && code[2] == 0;
     if (clips ? !allInside : !anyInside) {
-        std::array<ClipVertex, 3> triangle;
+        std::array<DecalClipVertex, 3> triangle;
         for (int k = 0; k < 3; ++k) {
             const DecalVertex& source = group.vertices[corner[k]];
             triangle[static_cast<size_t>(k)] = {source.position, source.normal, p[k]->u, p[k]->v, k, code[k]};
         }
-        const std::vector<ClipVertex> polygon = clipToUnitSquare(triangle);
+        const std::vector<DecalClipVertex> polygon = clipDecalTriangle(triangle);
         if (polygon.empty()) return;
         if (clips) {
             // 0x180005020: the clipped polygon as a fan around its first vertex.
             std::vector<uint16_t> ids;
-            for (const ClipVertex& vertex : polygon) ids.push_back(vertex.source >= 0 ? mesh->modelVertex(corner[vertex.source], *p[vertex.source]) : mesh->clippedVertex(vertex));
+            for (const DecalClipVertex& vertex : polygon) ids.push_back(vertex.source >= 0 ? mesh->modelVertex(corner[vertex.source], *p[vertex.source]) : mesh->clippedVertex(vertex));
             for (size_t i = 1; i + 1 < ids.size(); ++i) {
                 mesh->index(ids[0]);
                 mesh->index(ids[i]);
@@ -206,6 +184,21 @@ void addTriangle(const DecalGroup& group, const uint16_t corner[3], const std::v
 }
 
 }   // namespace
+
+std::vector<DecalClipVertex> clipDecalTriangle(const std::array<DecalClipVertex, 3>& triangle) {
+    std::vector<DecalClipVertex> polygon(triangle.begin(), triangle.end());
+    clipAgainstSide(&polygon, kOutsideLeft, 0, 0.0f);
+    if (polygon.size() < 3) return {};
+    clipAgainstSide(&polygon, kOutsideRight, 0, 1.0f);
+    if (polygon.size() < 3) return {};
+    clipAgainstSide(&polygon, kOutsideBottom, 1, 0.0f);
+    if (polygon.size() < 3) return {};
+    clipAgainstSide(&polygon, kOutsideTop, 1, 1.0f);
+    if (polygon.size() < 3) return {};
+    return polygon;
+}
+
+uint32_t decalClipCode(float u, float v) { return clipCodeOf(u, v); }
 
 bool computeDecalBasis(const Vec3& start, const Vec3& delta, const Vec3& up, DecalBasis* basis) {
     float normal[3] = {-delta.x, -delta.y, -delta.z};
@@ -254,7 +247,8 @@ bool decalVertexFacesDecal(const DecalVertex& vertex, const BoneMatrix* decalToB
 // decal's depth (when it is limited), and u and v.
 bool decalVertexInRange(const DecalVertex& vertex, const BoneMatrix* decalToBone, bool noPokethru, float radius, float* u, float* v) {
     const Vec3& p = vertex.position;
-    const auto planeAt = [&](const BoneMatrix& m, int row) { return rowDot(m, row, p) + m.m[row][3]; };
+    // The compiled order: the translation joins the z term before the sum with the x and y terms.
+    const auto planeAt = [&](const BoneMatrix& m, int row) { return (p.y * m.m[row][1] + p.x * m.m[row][0]) + (p.z * m.m[row][2] + m.m[row][3]); };
     float x, y;
     if (vertex.numBones == 1) {
         const BoneMatrix& m = decalToBone[vertex.bone[0]];

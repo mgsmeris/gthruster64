@@ -21,6 +21,7 @@
 #include "gmod/istudiorender_gmod.h"
 #include "model_finish.h"
 
+#include <array>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -71,6 +72,18 @@ struct AppliedDecal {
 
 // The projection, exposed for the tests: the mesh `op` makes on `geometry`.
 AppliedDecal projectDecal(const DecalGeometry& geometry, const BodyTable& body, const DecalOp& op);
+
+// A vertex of the polygon the clipping works on (stock's 0x2C byte record without its bookkeeping): the model vertex's position and
+// normal, its texture coordinates, the corner of the triangle it came from (-1 for a vertex the clipping made) and its clip code.
+struct DecalClipVertex {
+    Vec3 position, normal;
+    float u = 0, v = 0;
+    int source = -1;
+    uint32_t code = 0;
+};
+// The polygon a triangle leaves inside the unit square of the texture coordinates (0x1800074E0 four times); empty when it is less than a triangle.
+std::vector<DecalClipVertex> clipDecalTriangle(const std::array<DecalClipVertex, 3>& triangle);
+uint32_t decalClipCode(float u, float v);
 
 // Stock's per vertex tests, exposed for the tests that compare them with the stock functions.
 struct DecalBasis {

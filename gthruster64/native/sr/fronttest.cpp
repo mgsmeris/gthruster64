@@ -10,7 +10,9 @@
 #include "sr_fake_a2.h"
 #include "sr_fake_geometry.h"
 #include "sr_test_pool.h"
+#include "stock_dll.h"
 #include "studio_front.h"
+#include "vec_math.h"
 
 #include <algorithm>
 #include <cmath>
@@ -145,10 +147,16 @@ V stockLighting(const Vec3* ambient, int count, const LightDesc* lights, const V
     return result;
 }
 
-void testLighting() {
+void testLighting(const StockStudioRender* stock) {
     std::mt19937 random(21);
     auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
-    size_t compared = 0, differ = 0;
+    // The stock slots 37 and 38 themselves (0x180028020, 0x180028390), on a zeroed object with the fullbright flag clear.
+    using StockLighting = void (*)(void*, const Vec3*, int, const LightDesc*, const Vec3*, const Vec3*, Vec3*);
+    using StockConstDirectional = void (*)(void*, const Vec3*, int, const LightDesc*, const Vec3*, const Vec3*, Vec3*, float);
+    std::vector<uint8_t> stockSelf(0x2000, 0);
+    const StockLighting stockLighting37 = stock ? stock->function<StockLighting>(0x180028020) : nullptr;
+    const StockConstDirectional stockLighting38 = stock ? stock->function<StockConstDirectional>(0x180028390) : nullptr;
+    size_t compared = 0, differ = 0, differFromStock = 0;
     for (int trial = 0; trial < 20000; ++trial) {
         Vec3 ambient[6];
         for (Vec3& c : ambient) c = {real(0, 2), real(0, 2), real(0, 2)};
@@ -181,6 +189,17 @@ void testLighting() {
                                   : computeLighting(ambient, count, lights, {p.x, p.y, p.z}, {n.x, n.y, n.z});
         ++compared;
         if (std::memcmp(&expected, &got, sizeof expected) != 0) ++differ;
+        if (stock) {
+            const Vec3 point = {p.x, p.y, p.z}, normal = {n.x, n.y, n.z};
+            Vec3 fromStock = {};
+            if (constant) stockLighting38(stockSelf.data(), ambient, count, lights, &point, &normal, &fromStock, amount);
+            else stockLighting37(stockSelf.data(), ambient, count, lights, &point, &normal, &fromStock);
+            if (std::memcmp(&fromStock, &got, sizeof fromStock) != 0) ++differFromStock;
+        }
+    }
+    if (stock) {
+        printf("lighting: the stock functions called on the same %zu cases: %zu differ\n", compared, differFromStock);
+        check(differFromStock == 0, "ComputeLighting and ComputeLightingConstDirectional equal the stock functions bit for bit");
     }
     printf("lighting: %zu random cases, %zu differ from the stock sequences\n", compared, differ);
     check(differ == 0, "ComputeLighting and ComputeLightingConstDirectional equal the stock arithmetic bit for bit");
@@ -188,6 +207,165 @@ void testLighting() {
     const Vec3 white[6] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
     const Vec3 up = computeLighting(white, 0, nullptr, {0, 0, 0}, {0, 0, 1});
     check(up.x == 1.0f && up.y == 1.0f && up.z == 1.0f, "a unit normal in a white cube gets white");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decals against the stock functions: the per vertex tests and the clipping, called from the loaded stock DLL
+
+struct StockDecalVertex {                    // mstudiovertex_t as the stock decal code reads it
+    float weight[3];
+    uint8_t bone[3];
+    uint8_t numBones;
+    float position[3];
+    float normal[3];
+    float texCoord[2];
+};
+static_assert(sizeof(StockDecalVertex) == 0x30, "stock reads vertices with this stride");
+
+bool sameBits(const float* a, const float* b, size_t count) { return std::memcmp(a, b, count * sizeof(float)) == 0; }
+
+void testDecalsAgainstStock(const StockStudioRender& stock) {
+    std::mt19937 random(5);
+    const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    const auto randomBone = [&] {
+        BoneMatrix bone;
+        for (auto& row : bone.m)
+            for (float& value : row) value = real(-2.0f, 2.0f);
+        return bone;
+    };
+    std::vector<uint8_t> self(0x1000, 0);
+    constexpr size_t kBones = 4;
+    std::vector<uint8_t> header(0x200, 0);
+    *reinterpret_cast<int32_t*>(header.data() + 0x9C) = static_cast<int32_t>(kBones);
+
+    // The decal basis and its concatenation with every bone (0x180007650).
+    using StockBasis = bool (*)(void*, const float*, const float*, const float*);
+    const StockBasis stockBasis = stock.function<StockBasis>(0x180007650);
+    size_t basisDiffer = 0, basisRefused = 0;
+    constexpr int kBasisCases = 4000;
+    for (int trial = 0; trial < kBasisCases; ++trial) {
+        float start[3] = {real(-300, 300), real(-300, 300), real(-300, 300)};
+        float delta[3] = {real(-50, 50), real(-50, 50), real(-50, 50)};
+        float up[3] = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        if (trial % 7 == 0) std::memset(delta, 0, sizeof delta);                      // no direction
+        if (trial % 11 == 0) std::memcpy(up, delta, sizeof up);                        // up along the direction
+        if (trial % 13 == 0) { up[0] = -delta[0]; up[1] = -delta[1]; up[2] = -delta[2]; }
+        std::vector<BoneMatrix> bones(kBones), fromStock(kBones);
+        for (BoneMatrix& bone : bones) bone = randomBone();
+        void** fields = reinterpret_cast<void**>(self.data());
+        fields[0xF0 / 8] = bones.data();
+        fields[0xF8 / 8] = fromStock.data();
+        fields[0x110 / 8] = header.data();
+        const bool stockOk = stockBasis(self.data(), start, delta, up);
+        DecalBasis basis;
+        const bool ourOk = computeDecalBasis({start[0], start[1], start[2]}, {delta[0], delta[1], delta[2]}, {up[0], up[1], up[2]}, &basis);
+        basisRefused += !stockOk;
+        if (stockOk != ourOk) { ++basisDiffer; continue; }
+        if (!ourOk) continue;
+        for (size_t i = 0; i < kBones; ++i) {
+            const BoneMatrix ours = concatDecalToBone(basis, bones[i]);
+            if (std::memcmp(&ours, &fromStock[i], sizeof ours) != 0) { ++basisDiffer; break; }
+        }
+    }
+    printf("decals: basis and decal-to-bone matrices, %d cases (%zu refused by stock): %zu differ from the stock function\n", kBasisCases, basisRefused, basisDiffer);
+    check(basisDiffer == 0 && basisRefused > 0 && basisRefused < kBasisCases / 2, "the decal basis equals stock's, refusals included");
+
+    // Per vertex: facing (0x18000ABA0) and planar coordinates with the depth test (0x18000BD70).
+    using StockFacing = bool (*)(void*, const float*, const StockDecalVertex*);
+    using StockPlanar = bool (*)(void*, const void*, const float*, const StockDecalVertex*, float*);
+    const StockFacing stockFacing = stock.function<StockFacing>(0x18000ABA0);
+    const StockPlanar stockPlanar = stock.function<StockPlanar>(0x18000BD70);
+    std::vector<BoneMatrix> decalToBone(kBones);
+    size_t facingDiffer = 0, planarDiffer = 0, facing = 0, inRange = 0;
+    constexpr int kVertexCases = 40000;
+    for (int trial = 0; trial < kVertexCases; ++trial) {
+        for (BoneMatrix& bone : decalToBone) bone = randomBone();
+        reinterpret_cast<void**>(self.data())[0xF8 / 8] = decalToBone.data();
+        StockDecalVertex vertex = {};
+        DecalVertex ours = {};
+        ours.numBones = vertex.numBones = static_cast<uint8_t>(random() % 4);
+        for (int k = 0; k < 3; ++k) {
+            ours.bone[k] = vertex.bone[k] = static_cast<uint8_t>(random() % kBones);
+            ours.weight[k] = vertex.weight[k] = real(0.0f, 1.0f);
+        }
+        Vec3 position = {real(-60, 60), real(-60, 60), real(-60, 60)}, normal = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        normal = normalized(normal);
+        ours.position = position;
+        ours.normal = normal;
+        std::memcpy(vertex.position, &position, sizeof position);
+        std::memcpy(vertex.normal, &normal, sizeof normal);
+
+        const bool facesStock = stockFacing(self.data(), vertex.normal, &vertex);
+        const bool facesOurs = decalVertexFacesDecal(ours, decalToBone.data());
+        facingDiffer += facesStock != facesOurs;
+        facing += facesStock;
+
+        std::vector<uint8_t> build(0x100, 0);
+        const float radius = real(1.0f, 80.0f);
+        const bool noPokethru = trial & 1;
+        std::memcpy(build.data() + 0x50, &radius, sizeof radius);
+        build[0x75] = noPokethru;
+        float planarStock[2] = {-1.0f, -1.0f};
+        const bool rangeStock = stockPlanar(self.data(), build.data(), vertex.position, &vertex, planarStock);
+        float planarOurs[2];
+        const bool rangeOurs = decalVertexInRange(ours, decalToBone.data(), noPokethru, radius, &planarOurs[0], &planarOurs[1]);
+        planarDiffer += rangeStock != rangeOurs || !sameBits(planarStock, planarOurs, 2);
+        inRange += rangeStock;
+    }
+    printf("decals: %d vertices; facing %zu of them, in range %zu; %zu facing and %zu planar results differ from the stock functions\n", kVertexCases, facing, inRange, facingDiffer, planarDiffer);
+    check(facingDiffer == 0 && facing > 1000, "the vertex facing test equals stock's");
+    check(planarDiffer == 0 && inRange > 1000, "the planar coordinates and the depth test equal stock's");
+
+    // The clipping of a triangle against the unit square (0x1800074E0 with 0x18000A9B0 behind it).
+    using StockClip = void (*)(int32_t*, int, uint32_t, float);
+    const StockClip stockClip = stock.function<StockClip>(0x1800074E0);
+    constexpr uint32_t kSides[4][2] = {{0, 1}, {0, 4}, {1, 2}, {1, 8}};
+    constexpr float kSideValues[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    size_t clipDiffer = 0, clipped = 0;
+    constexpr int kClipCases = 20000;
+    for (int trial = 0; trial < kClipCases; ++trial) {
+        std::array<DecalClipVertex, 3> triangle;
+        alignas(16) std::vector<uint8_t> state(0x400, 0);
+        int32_t* ints = reinterpret_cast<int32_t*>(state.data());
+        for (int k = 0; k < 3; ++k) {
+            DecalClipVertex& vertex = triangle[static_cast<size_t>(k)];
+            vertex.position = {real(-30, 30), real(-30, 30), real(-30, 30)};
+            vertex.normal = normalized(Vec3{real(-1, 1), real(-1, 1), real(-1, 1)});
+            vertex.u = real(-1.0f, 2.0f);
+            vertex.v = real(-1.0f, 2.0f);
+            vertex.source = k;
+            vertex.code = decalClipCode(vertex.u, vertex.v);
+            float* record = reinterpret_cast<float*>(state.data() + 0x44 + k * 0x2C);
+            std::memcpy(record, &vertex.position, 12);
+            std::memcpy(record + 3, &vertex.normal, 12);
+            record[6] = vertex.u;
+            record[7] = vertex.v;
+            ints[0xC1 + k] = static_cast<int32_t>(vertex.code);
+            ints[1 + k] = k;
+        }
+        ints[0] = 3;
+        ints[0x10] = 3;
+        for (const auto& side : kSides) {
+            const int index = static_cast<int>(&side - kSides);
+            stockClip(ints, static_cast<int>(side[0]), side[1], kSideValues[index]);
+            if (ints[0] < 3) break;
+        }
+        const std::vector<DecalClipVertex> polygon = clipDecalTriangle(triangle);
+        const int stockCount = ints[0] < 3 ? 0 : ints[0];
+        clipped += stockCount != 0;
+        bool same = polygon.size() == static_cast<size_t>(stockCount);
+        const int buffer = state[0x3C];
+        for (int i = 0; same && i < stockCount; ++i) {
+            const int vertexIndex = ints[1 + 7 * buffer + i];
+            const float* record = reinterpret_cast<const float*>(state.data() + 0x44 + vertexIndex * 0x2C);
+            const DecalClipVertex& vertex = polygon[static_cast<size_t>(i)];
+            const float expected[8] = {vertex.position.x, vertex.position.y, vertex.position.z, vertex.normal.x, vertex.normal.y, vertex.normal.z, vertex.u, vertex.v};
+            same = sameBits(record, expected, 8) && static_cast<uint32_t>(ints[0xC1 + vertexIndex]) == vertex.code;
+        }
+        clipDiffer += !same;
+    }
+    printf("decals: clipping of %d triangles (%zu leave a polygon): %zu differ from the stock function\n", kClipCases, clipped, clipDiffer);
+    check(clipDiffer == 0 && clipped > 1000, "the clipped polygon (vertices, texture coordinates, normals, clip codes) equals stock's");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -422,7 +600,12 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--game" && i + 1 < argc) gameDirectory = argv[++i];
 
     testStockVtable(gameDirectory);
-    testLighting();
+    StockStudioRender stock;
+    std::string stockError;
+    const bool stockLoaded = stock.load(gameDirectory, &stockError);
+    if (!stockLoaded) printf("stock: not available (%s), the comparisons with the stock functions are skipped\n", stockError.c_str());
+    testLighting(stockLoaded ? &stock : nullptr);
+    if (stockLoaded) testDecalsAgainstStock(stock);
     testSlots();
     testEyes();
 
