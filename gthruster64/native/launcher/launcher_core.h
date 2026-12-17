@@ -648,6 +648,13 @@ inline const std::vector<Dependent>& DependentSwitches()
     };
     return list;
 }
+// Switches for our own engine DLLs (redirect.h): set in the file by someone who has built and
+// installed a replacement, not offered on the Settings screen.
+inline const std::vector<const char*>& FileOnlySwitches()
+{
+    static const std::vector<const char*> list = { "mod_filesystem", "mod_materialsystem", "mod_shaderapi", "mod_studiorender", "mod_datacache" };
+    return list;
+}
 // Switches no longer offered, kept off: the replaced Direct3D 9 to 12 translation layer, and
 // background model loading (async_models), which was never measured in game.
 inline const std::vector<const char*>& RetiredSwitches()

@@ -52,6 +52,7 @@
 #include "d3d9layer.h"
 #include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
+#include "redirect.h"
 static void LogD3d9();
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
@@ -3099,6 +3100,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (HANDLE t = CreateThread(nullptr, 0, ConnectCoreThread, ref, 0, nullptr)) CloseHandle(t);
         TraceLoggingRegister(g_tl);
         if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
+        redirect::Arm(g_dir, OptionOn, Log);
         TelemetryOpen();
         profiler::Open();            // waits until the companion asks for a profile
         if (OptionOn("lua_vm"))

@@ -198,6 +198,7 @@ int main()
         {
             bool ok = offered(o.key);
             for (const char* r : RetiredSwitches()) ok |= o.key == r;
+            for (const char* r : FileOnlySwitches()) ok |= o.key == r;
             for (auto& d : DependentSwitches()) ok |= o.key == d.key && offered(d.parent);
             if (!ok) missing += " " + o.key;
         }
@@ -208,7 +209,7 @@ int main()
             for (auto& o : shipped) if (o.key == f.key) { have = true; defaults &= o.on == f.recommended; }
             if (!have) absent += std::string(" ") + f.key;
         }
-        Check(!shipped.empty() && missing.empty(), "Settings: every shipped switch is offered, retired or depends on an offered one", missing);
+        Check(!shipped.empty() && missing.empty(), "Settings: every shipped switch is offered, retired, file-only or depends on an offered one", missing);
         Check(absent.empty() && defaults, "Settings: every offered switch is in the shipped file, with the recommended value", absent);
         std::wstring f = Join(tmp, L"alloff.txt");
         std::string text; ReadAll(L"launcher\\gthruster-options.txt", text); WriteAll(f, text);

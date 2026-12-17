@@ -52,6 +52,14 @@ shaderapi_warmup=1
 # with shaderapi_d3d12: textures share large blocks of graphics memory instead of each getting its own (faster loading)
 shaderapi_texture_heaps=1
 
+# Our own engine DLLs from gthruster64\bin\win64 in place of the game's (same file names). Each loads only when its switch is 1, the file exists
+# and it lists the SHA-256 of this game's engine.dll, client.dll and the DLL it replaces (an unknown build keeps the game's own)
+mod_filesystem=0
+mod_materialsystem=0
+mod_shaderapi=0
+mod_studiorender=0
+mod_datacache=0
+
 # Diagnostics (cost time, no gain for play)
 diag_jit=0
 diag_file_opens=0
