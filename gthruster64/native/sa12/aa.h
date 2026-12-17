@@ -221,15 +221,15 @@ private:
         if (!make(BackFormat, D3D12_RESOURCE_FLAG_NONE, copy) || !make(EdgeFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, edges) ||
             !make(WeightFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, weights))
             return Fail("edge smoothing: pictures not made");
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
-        const ComPtr<ID3D12Resource>* views[Views] = { &copy, &edges, &weights };
+        ID3D12Resource* const pictures[Views] = { copy.Get(), edges.Get(), weights.Get() };
         const DXGI_FORMAT formats[Views] = { BackFormat, EdgeFormat, WeightFormat };
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
         for (int v = 0; v < Views; v++)
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format = formats[v]; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
-            dev->CreateShaderResourceView(views[v]->Get(), &sd, cpu);
+            dev->CreateShaderResourceView(pictures[v], &sd, cpu);
             cpu.ptr += srvStep;
         }
         dev->CreateRenderTargetView(edges.Get(), nullptr, edgesRtv);

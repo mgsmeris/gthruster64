@@ -2988,7 +2988,13 @@ extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* ou
 }
 // ... the edge smoothing's frames and whether it made its pipelines, smoothing the back buffer at once ...
 extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made) { *passes = sa12::s_dev.render.smoother.passes; *made = sa12::s_dev.render.smoother.Made(); }
-extern "C" bool Sa12SmoothBackBuffer() { sa12::ApiLock lock; return sa12::s_dev.render.SmoothBackBuffer(); }
+extern "C" bool Sa12SmoothBackBuffer()
+{
+    sa12::ApiLock lock;
+    bool done = sa12::s_dev.render.SmoothBackBuffer();
+    if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.smoother.error.c_str());
+    return done;
+}
 // ... what a projection (row-major, 16 floats) says about a draw (0 scene, 1 other, 2 interface) ...
 extern "C" int Sa12ClassifyProjection(const float m[16]) { return int(sa12::ClassifyProjection(reinterpret_cast<const float (*)[4]>(m))); }
 // ... and the shadow map size raised in a ConVar.

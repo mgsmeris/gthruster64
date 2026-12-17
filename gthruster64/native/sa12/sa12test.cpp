@@ -107,6 +107,7 @@ int main(int argc, char** argv)
 {
     if (argc > 1 && !strcmp(argv[1], "warm")) return WarmSession(argc, argv);
     std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
+    setvbuf(stdout, nullptr, _IONBF, 0);      // a crash must not lose the lines before it
     printf("sa12test: native D3D12 shader API\n");
 
     // 1. the export switch, on the installed module mapped without running it

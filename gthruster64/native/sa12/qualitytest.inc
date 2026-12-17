@@ -2,6 +2,8 @@
 // gfx_shadow_res. With every option off nothing of them runs; with one on, its settings apply.
 // Included by sa12test.cpp after heaptest.inc.
 
+#include <d3d12.h>
+
 extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes);
 extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out);
 extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made);
@@ -62,6 +64,10 @@ static void SamplerQualityTests(IShaderAPI* api)
     Sa12SetImageQuality(false, false, false, false);
 
     for (ShaderAPITextureHandle_t h : all) api->DeleteTexture(h);
+    char first[300];
+    int errs = Sa12DebugErrors(first, sizeof first);
+    snprintf(d, sizeof d, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
+    Check(errs == 0, "D3D12 validation layer: no errors with the sampler options", d);
 }
 
 // gfx_shadow_res: the ConVar's value is raised, the string and a larger value left.
