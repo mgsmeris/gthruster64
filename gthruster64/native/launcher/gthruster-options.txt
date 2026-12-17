@@ -51,6 +51,14 @@ shaderapi_depth_only_draws=1
 shaderapi_warmup=1
 # with shaderapi_d3d12: textures share large blocks of graphics memory instead of each getting its own (faster loading)
 shaderapi_texture_heaps=1
+# with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"): 16x anisotropic filtering of textures that have mips
+gfx_aniso=0
+# a finer mip level for those textures (-0.5 with gfx_aniso, -0.25 without)
+gfx_mip_bias=0
+# edges of the scene smoothed (SMAA-style pass over the finished picture, before the interface is drawn)
+gfx_aa=0
+# flashlight and projected texture shadow maps of 2048 pixels (the client's r_flashlightdepthres is raised to it)
+gfx_shadow_res=0
 
 # Diagnostics (cost time, no gain for play)
 diag_jit=0

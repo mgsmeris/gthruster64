@@ -8,6 +8,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "aa.h"
+#include "quality.h"
 
 namespace sa12
 {
@@ -144,6 +146,9 @@ public:
     // uploads both stages' registers); vertex-shader-only passes drawn depth and stencil only
     // textures placed in shared heaps (off: each in memory of its own)
     bool constantReuse = true, depthOnlyDraws = true, textureHeaps = true;
+    // image-quality options (quality.h); with all of them off the renderer draws as the reference does
+    ImageQuality quality;
+    EdgeSmoother smoother;
     // the self-test's check: every draw's constant buffers compared with the register file
     bool verifyConstants = false;
     uint64_t verifyChecked = 0, verifyBad = 0;
@@ -262,7 +267,7 @@ public:
     {
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
-        blitRoot.Reset(); blitPsos.clear();
+        blitRoot.Reset(); blitPsos.clear(); smoother.Release();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
 
@@ -648,6 +653,14 @@ public:
         }
         draws++;
         if (!ps) depthOnly++;
+    }
+
+    // gfx_aa: smooths the back buffer. Its own bindings replace the draw path's.
+    bool SmoothBackBuffer()
+    {
+        bool done = smoother.Apply(*frame, retire);
+        generation = ~0ull;
+        return done;
     }
 
     // A scaled or format-converting copy: one triangle sampling src's rect into dst's rect.

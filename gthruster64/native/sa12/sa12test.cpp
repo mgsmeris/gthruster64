@@ -98,6 +98,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 
 #include "warmtest.inc"
 #include "heaptest.inc"
+#include "qualitytest.inc"
 
 int main(int argc, char** argv)
 {
@@ -756,6 +757,7 @@ int main(int argc, char** argv)
             }
 
             HeapTests(api, dev);
+            ImageQualityTests(api, dev);
 
             // 9. dynamic state: occlusion queries, stencil, user clip planes, command buffers, flex mesh
             printf("state\n");
@@ -794,6 +796,7 @@ int main(int argc, char** argv)
                     api->DestroyOcclusionQueryObject(q);
                     return n;
                 };
+                SmoothingTriggerTests(api, dev, setup, [&] { tri(4); });
                 setup();
                 int whole = counted([&] { tri(4); });
                 snprintf(d, sizeof d, "%d pixels", whole);

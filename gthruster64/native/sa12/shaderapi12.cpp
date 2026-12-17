@@ -354,11 +354,38 @@ class HwConfig;
 static HwConfig* g_hw = nullptr;
 IShaderUtil* Util();
 
-// mat_hdr_level, the engine's ConVar (the reference's GetHDRType reads it). Found once through
-// vstdlib's ICvar, which GMod registers as VEngineCvar004 (the 2013 SDK's version; checked in
-// the shipped vstdlib: slots 12 and 13 are FindVar, through FindCommandBase at 10 and 11).
-// GMod's ConVar keeps the reference's x64 layout (name +0x18, parent +0x38, int value +0x58:
-// qms.h). 2, the ConVar's default, when it cannot be read (offline tests).
+// The engine's ConVars are found through vstdlib's ICvar, which GMod registers as VEngineCvar004
+// (the 2013 SDK's version; checked in the shipped vstdlib: slots 12 and 13 are FindVar, through
+// FindCommandBase at 10 and 11). GMod's ConVar keeps the reference's x64 layout (name +0x18,
+// parent +0x38, int value +0x58: qms.h).
+enum class ConVarLookup { NotLoaded, NoInterface, NotRegistered, Found };
+static ConVarLookup FindConVar(const char* name, void*& var)
+{
+    var = nullptr;
+    HMODULE v = GetModuleHandleW(L"vstdlib.dll");
+    auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
+    if (!create) return ConVarLookup::NotLoaded;
+    void* cvar = nullptr;
+    for (const char* version : { "VEngineCvar004", "VEngineCvar007" })
+        if ((cvar = create(version, nullptr)) != nullptr) break;
+    if (!cvar) return ConVarLookup::NoInterface;
+    using Find = void* (__fastcall*)(void*, const char*);
+    void** vt = *static_cast<void***>(cvar);
+    for (int slot : { 12, 13 })
+    {
+        __try
+        {
+            void* p = reinterpret_cast<Find>(vt[slot])(cvar, name);
+            const char* found = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
+            if (found && !strcmp(found, name)) { var = p; return ConVarLookup::Found; }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return ConVarLookup::NotRegistered;
+}
+
+// mat_hdr_level, the engine's ConVar (the reference's GetHDRType reads it). 2, the ConVar's
+// default, when it cannot be read (offline tests).
 // The shader DLL asks for the HDR type several times per draw (on the render thread), so the
 // lookup must never repeat per call: it is resolved once, and while vstdlib is not loaded it is
 // retried at most once a second.
@@ -374,29 +401,13 @@ static int HdrLevel()
         ULONGLONG now = GetTickCount64();
         if (now >= retryAt.load(std::memory_order_relaxed) && state.compare_exchange_strong(expect, 2))
         {
-            HMODULE v = GetModuleHandleW(L"vstdlib.dll");
-            auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
-            void* cvar = nullptr;
-            for (const char* name : { "VEngineCvar004", "VEngineCvar007" })
-                if (create && (cvar = create(name, nullptr)) != nullptr) break;
-            if (!cvar)
+            ConVarLookup lookup = FindConVar("mat_hdr_level", var);
+            if (lookup == ConVarLookup::NotLoaded || lookup == ConVarLookup::NoInterface)
             {
                 // not loaded yet (or no ICvar at all): try again in a second
                 retryAt.store(now + 1000, std::memory_order_relaxed);
-                state.store(v && create ? 1 : 0, std::memory_order_release);
+                state.store(lookup == ConVarLookup::NoInterface ? 1 : 0, std::memory_order_release);
                 return 2;
-            }
-            using Find = void* (__fastcall*)(void*, const char*);
-            void** vt = *static_cast<void***>(cvar);
-            for (int slot : { 12, 13 })
-            {
-                __try
-                {
-                    void* p = reinterpret_cast<Find>(vt[slot])(cvar, "mat_hdr_level");
-                    const char* nm = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
-                    if (nm && !strcmp(nm, "mat_hdr_level")) { var = p; break; }
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER) {}
             }
             // the ConVar is registered by a DLL that may load after the first call: look again
             // later while it is missing, else never again
@@ -719,6 +730,7 @@ static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
+static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
 static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
@@ -778,6 +790,7 @@ public:
         }
         render.log = Say;
         render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
+        render.quality = g_quality;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
             Say("shaderapi12: %s", why);
@@ -844,6 +857,8 @@ public:
         LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
         struct PresentEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PresentEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.presentTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } presentEnd{ render.prof, pt0 };
         ReportFrameCost();
+        if (render.quality.antiAlias) EndFrameSmoothing();
+        if (render.quality.shadowRes && !shadowMapRaised) RaiseShadowMapSize();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
             static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0, lastDisk = 0, lastPre = 0, lastWaits = 0;
@@ -866,6 +881,39 @@ public:
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
+    }
+    // gfx_aa: the scene is smoothed once a frame, before the first draw of the interface (smoothedScene
+    // is set by ShaderApi::SmoothBeforeInterface). A frame with scene draws and no interface draws
+    // is smoothed here, before it is presented.
+    bool sceneDrawn = false, sceneSmoothed = false;
+    void SmoothScene()
+    {
+        sceneSmoothed = true;
+        if (render.SmoothBackBuffer()) return;
+        Say("shaderapi12: %s; edge smoothing is off", render.smoother.error.c_str());
+        render.quality.antiAlias = false;
+    }
+    void EndFrameSmoothing()
+    {
+        if (sceneDrawn && !sceneSmoothed) SmoothScene();
+        sceneDrawn = sceneSmoothed = false;
+    }
+    // gfx_shadow_res: once the client has registered its flashlight depth ConVar, its size is raised
+    // (quality.h). The client makes its shadow textures again at the new size.
+    bool shadowMapRaised = false;
+    void RaiseShadowMapSize()
+    {
+        static ULONGLONG retryAt = 0;
+        ULONGLONG now = GetTickCount64();
+        if (now < retryAt) return;
+        void* var = nullptr;
+        if (FindConVar("r_flashlightdepthres", var) != ConVarLookup::Found) { retryAt = now + 1000; return; }
+        __try
+        {
+            if (RaiseConVarInt(var, ShadowMapSize)) Say("shaderapi12: flashlight shadow maps raised to %d", ShadowMapSize);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { Say("shaderapi12: r_flashlightdepthres not writable; shadow maps stay as they are"); }
+        shadowMapRaised = true;
     }
     // With it: the pipelines made in the last 10 s, and those a draw had to ask for.
     void ReportWarmup()
@@ -1194,6 +1242,7 @@ public:
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
         LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
         pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
+        if (device->render.quality.antiAlias) SmoothBeforeInterface();
         {
             // targets and texture states as the last pass left them while nothing they come
             // from changed: bindings (texVersion), the list, and every resource state
@@ -1394,6 +1443,20 @@ public:
     {
         if (n >= 0 && n < 16 && !stageBorder[n]) { stageBorder[n] = 1; texVersion++; }
     }
+    // gfx_aa: what this draw is says where the scene ends. Scene draws to the back buffer (perspective
+    // projection) mark it as drawn; the first interface draw after that finds it finished.
+    void SmoothBeforeInterface()
+    {
+        Device& d = *device;
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneSmoothed) return;
+        switch (ClassifyProjection(xf.Top(Transforms::Projection).m))
+        {
+        case DrawKind::Scene: d.sceneDrawn = true; break;
+        case DrawKind::Interface: if (d.sceneDrawn) d.SmoothScene(); break;
+        case DrawKind::Other: break;
+        }
+    }
+    void SamplerSettingsChanged() { texVersion++; }
     // The sampler of a bound texture with the overrides applied.
     D3D12_SAMPLER_DESC StageSampler(int i, const Texture* t) const
     {
@@ -2813,6 +2876,29 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
+// gfx_aniso, gfx_aa, gfx_mip_bias and gfx_shadow_res; applied to the device made next and the current one
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes)
+{
+    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes };
+    sa12::s_dev.render.quality = sa12::g_quality;
+    sa12::s_dev.render.samplerGeneration++;          // each texture makes its sampler again
+    sa12::s_api.SamplerSettingsChanged();
+}
+// The tests' view of the image-quality options: the sampler a texture gets (false: no such texture) ...
+extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out)
+{
+    sa12::Texture* t = sa12::s_dev.tex.Get(h);
+    if (!t) return false;
+    *out = sa12::s_api.StageSampler(0, t);
+    return true;
+}
+// ... the edge smoothing's frames and whether it made its pipelines, smoothing the back buffer at once ...
+extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made) { *passes = sa12::s_dev.render.smoother.passes; *made = sa12::s_dev.render.smoother.Made(); }
+extern "C" bool Sa12SmoothBackBuffer() { sa12::ApiLock lock; return sa12::s_dev.render.SmoothBackBuffer(); }
+// ... what a projection (row-major, 16 floats) says about a draw (0 scene, 1 other, 2 interface) ...
+extern "C" int Sa12ClassifyProjection(const float m[16]) { return int(sa12::ClassifyProjection(reinterpret_cast<const float (*)[4]>(m))); }
+// ... and the shadow map size raised in a ConVar.
+extern "C" bool Sa12RaiseConVar(void* conVar, int size) { return sa12::RaiseConVarInt(conVar, size); }
 // shaderapi_warmup, for the device made next. dir: where its files go (tests), null for the shader cache folder.
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir) { sa12::g_warmup = on; sa12::g_warmupDir = dir ? dir : L""; }
 // The tests' view: the engine state to report (EngineState::State, -1: the engine's own), the map and the wait's cap ...
