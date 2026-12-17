@@ -3,6 +3,9 @@
 // shaderapi12.cpp after shadow.h, frame.h, shaders.h, dynamic.h and mesh.h.
 #pragma once
 #include <d3d12.h>
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -872,6 +875,25 @@ private:
     }
 
 public:
+    // The rasterizer's depth bias of a snapshot. Direct3D 9 took the bias in depth units and the slope
+    // scale as a factor; Direct3D 12 takes the bias in steps of the depth format's smallest value.
+    // The reference (ApplyZBias, shaderapidx9 0x1800113a0) sets D3DRS_SLOPESCALEDEPTHBIAS and
+    // D3DRS_DEPTHBIAS to 1 / value of its decal config (-0.5 and -262144: -2 and -3.8e-6) and to the
+    // shadow map's SetShadowDepthBiasFactors values as given. There is no bias clamp in Direct3D 9.
+    static void PolygonOffset(const Snapshot& s, DXGI_FORMAT dsf, INT& bias, FLOAT& slope)
+    {
+        float depthUnits = 0;
+        switch (s.polyOffset)
+        {
+        case SHADER_POLYOFFSET_DECAL: slope = 1.0f / -0.5f; depthUnits = 1.0f / -262144.0f; break;
+        case SHADER_POLYOFFSET_SHADOW_BIAS: slope = s.shadowSlopeBias; depthUnits = s.shadowDepthBias; break;
+        default: return;
+        }
+        // 2^bits steps per 1.0 on the UNORM buffers this renderer makes (D16 and D24). A float buffer
+        // would count 2^(23 - exponent(z)), which is also 2^24 for depth in [0.5, 1).
+        double steps = double(depthUnits) * (dsf == DXGI_FORMAT_D16_UNORM ? 65536.0 : 16777216.0);
+        bias = INT(std::clamp(std::round(steps), double(INT_MIN), double(INT_MAX)));   // the client's factors are plain cvars
+    }
     // The description of a pipeline; d is zeroed by the caller (its bytes are hashed, warmup.h).
     static void Describe(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3D12RootSignature* rootSignature, const Snapshot& s, const Compiled* vs, const Compiled* ps,
         const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
@@ -894,10 +916,7 @@ public:
         r.CullMode = s.cull ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
         r.FrontCounterClockwise = cullCW ? TRUE : FALSE;
         r.DepthClipEnable = TRUE;
-        // polygon offset, from the reference's config defaults: decals -2 slope and 1/-262144,
-        // shadow maps 16 slope and 0.00008 (in 24-bit depth units, 2^24 per 1.0)
-        if (s.polyOffset == 1) { r.SlopeScaledDepthBias = -2.0f; r.DepthBias = -64; }
-        else if (s.polyOffset == 2) { r.SlopeScaledDepthBias = 16.0f; r.DepthBias = 1342; }
+        PolygonOffset(s, dsf, r.DepthBias, r.SlopeScaledDepthBias);
         auto& ds = d.DepthStencilState;
         // D3DRS_ZENABLE off also stops depth writes (D3D9), as DepthEnable off does here
         ds.DepthEnable = s.zTest ? TRUE : FALSE;

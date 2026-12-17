@@ -23,6 +23,7 @@
 #include <utility>
 #include <intrin.h>
 #include <cstdint>
+#include "core/g64core.h"
 #include "bigalloc.h"
 #include "loadscreen.h"
 #include "readahead.h"
@@ -51,6 +52,7 @@
 #include "d3d9layer.h"
 #include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
+#include "redirect.h"
 static void LogD3d9();
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
@@ -109,11 +111,22 @@ static bool g_profiling;
 static lua_State* g_profL;
 static std::atomic<long long> g_samples{0};
 
-// One line per call, appended atomically: the file is opened with append-only access, which
-// Windows serves at the end of file in one step, so lines from several threads or processes
-// (the game, the tests' child processes) never overwrite each other.
+// The shared core (core/g64core.h, gthruster64_core.dll next to this module): one log written by its
+// own thread, the job scheduler and the frame profiler. Loaded right after this module starts, on a
+// thread of its own (never under the loader lock); until then the log writes each line itself.
+static std::atomic<const G64Core*> g_core{nullptr};
+
+// One line per call. With the core: queued and written by the core's writer thread, so the caller
+// never waits for the disk (about 2 us instead of 180). Without it: appended here, with append-only
+// access, which Windows serves at the end of file in one step, so lines from several threads or
+// processes (the game, the tests' child processes) never overwrite each other.
 static void Log(const char* fmt, ...)
 {
+    if (const G64Core* c = g_core.load(std::memory_order_acquire))
+    {
+        va_list ap; va_start(ap, fmt); c->LogV(fmt, ap); va_end(ap);
+        return;
+    }
     wchar_t path[MAX_PATH];
     swprintf_s(path, L"%sgthruster64-dll.log", g_dir);
     char line[2048];
@@ -715,6 +728,11 @@ extern "C" __declspec(dllexport) int GThruster64SelfTest(lua_State* L, int unpat
     return g_nSites;
 }
 extern "C" __declspec(dllexport) void GThruster64SelfTestReport() { LogGcSummary(g_newVm, g_testL); }
+// Returns once every line logged so far is in the file (tests read the log while the module runs).
+extern "C" __declspec(dllexport) void GThruster64FlushLog()
+{
+    if (const G64Core* c = g_core.load(std::memory_order_acquire)) c->LogFlush();
+}
 
 // ---- game-thread work -------------------------------------------------------------
 
@@ -1128,6 +1146,7 @@ static void VprofReport()
 // usual frame of the moment: in a scene that runs at 20 ms per frame, 20 ms is not a
 // stutter but 50 ms is.
 constexpr double HitchMinMs = 10.0;
+constexpr double SlowFrameMs = 50.0;     // a frame this long logs every thread's stages (the goal: none after load)
 static double g_usualMs;                    // smoothed frame time, stutters excluded
 static bool IsHitch(double ms) { return ms >= HitchMinMs && (g_usualMs <= 0 || ms >= g_usualMs * 2.5); }
 static uint64_t g_siteTicksAtFrame[MaxSites];
@@ -1361,6 +1380,16 @@ static void HitchCheck()
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     bool hitch = !first && IsHitch(ms);
+    if (const G64Core* c = g_core.load(std::memory_order_acquire))
+    {
+        static bool gameThreadNamed = false;
+        if (!gameThreadNamed)
+        {
+            c->ProfNameThread("game");
+            gameThreadNamed = true;
+        }
+        c->ProfFrame(first ? 0.0 : ms, SlowFrameMs);
+    }
     g_frameGcMs = 0;
     if (g_vmSite0 >= 0 && g_tscMs > 0)
     {
@@ -3017,17 +3046,62 @@ static void LogExitCaller()
     Log("process exit, called from:%s", shown ? line : " (no game frames)");
 }
 
+extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name));
+
+// Loads the core from this module's folder and switches the log and the renderer's profiler over to it.
+static void ConnectCore()
+{
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, L"%sgthruster64_core.dll", g_dir);
+    HMODULE m = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    auto get = m ? reinterpret_cast<G64CoreGetFn>(GetProcAddress(m, "G64CoreGet")) : nullptr;
+    const G64Core* c = get ? get() : nullptr;
+    if (!c || c->size < sizeof(G64Core))
+    {
+        Log("core: gthruster64_core.dll %s; the log writes each line itself", m ? "is too old" : "not found");
+        return;
+    }
+    wchar_t log[MAX_PATH];
+    swprintf_s(log, L"%sgthruster64-dll.log", g_dir);
+    if (!c->LogOpen(log))
+    {
+        Log("core: the core could not open the log (error %lu); the log writes each line itself", GetLastError());
+        return;
+    }
+    g_core.store(c, std::memory_order_release);
+    Sa12SetProfiler(c->ProfAdd, c->ProfId, c->ProfNameThread);
+    Log("core: log on its own thread, %d job workers, slow-frame report from %.0f ms", c->Workers(), SlowFrameMs);
+}
+
+// Started from DllMain holding a reference to this module, which it drops as it ends, so an unload
+// cannot take the code away while it runs.
+static DWORD WINAPI ConnectCoreThread(void* self)
+{
+    ConnectCore();
+    FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
+}
+
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
 {
-    if (reason == DLL_PROCESS_DETACH && reserved) { LogExitCaller(); return TRUE; }
+    if (reason == DLL_PROCESS_DETACH && reserved)
+    {
+        // process exit: every other thread is gone; write what the core still holds, then log directly
+        if (const G64Core* c = g_core.exchange(nullptr)) c->LogExitDrain();
+        LogExitCaller();
+        return TRUE;
+    }
     if (reason == DLL_PROCESS_ATTACH)
     {
         g_self = h;
         DisableThreadLibraryCalls(h);
         GetModuleFileNameW(h, g_dir, MAX_PATH);
         if (auto slash = wcsrchr(g_dir, L'\\')) slash[1] = 0;
+        HMODULE ref;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&ConnectCoreThread), &ref))
+            if (HANDLE t = CreateThread(nullptr, 0, ConnectCoreThread, ref, 0, nullptr)) CloseHandle(t);
         TraceLoggingRegister(g_tl);
         if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
+        redirect::Arm(g_dir, OptionOn, Log);
         TelemetryOpen();
         profiler::Open();            // waits until the companion asks for a profile
         if (OptionOn("lua_vm"))

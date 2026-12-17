@@ -49,7 +49,7 @@
 namespace sa12
 {
 // Bump when PipelineUse, the root signature or how a pipeline is described changes.
-constexpr uint32_t WarmFormatVersion = 1;
+constexpr uint32_t WarmFormatVersion = 2;
 
 inline bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>& out)
 {

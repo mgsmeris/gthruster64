@@ -1,0 +1,33 @@
+// Path and name helpers shared by the search paths, the VPK index and the open path.
+#pragma once
+#include <string>
+#include <string_view>
+
+namespace g64fs {
+
+std::string toLowerAscii(std::string_view text);
+void makeLowerAscii(std::string& text);
+
+// True for a name that starts with a drive letter ("c:/...", "C:\...").
+bool isAbsolutePath(std::string_view name);
+
+// The key form of a name relative to a search path: forward slashes, no repeated or leading slashes,
+// no trailing slash, no "./" components. ".." components are kept (the OS resolves them, as for the stock DLL); the case is kept.
+void normalizeRelativeName(std::string_view name, std::string& out);
+
+// A full path in the form the stock DLL returns: backslashes, no trailing slash.
+std::string toOsSeparators(std::string_view path);
+
+// "dir/name" with one separator; an empty dir gives the name alone.
+std::string joinRelative(std::string_view dir, std::string_view name);
+
+// Splits "a/b/c.txt" into "a/b" and "c.txt". A name without a slash has an empty directory.
+void splitDirectoryAndName(std::string_view path, std::string_view& dir, std::string_view& name);
+
+// Case-insensitive match with '*' (any run) and '?' (any one character), as FindFirst wildcards use.
+bool wildcardMatch(std::string_view pattern, std::string_view text);
+
+bool equalsNoCase(std::string_view a, std::string_view b);
+bool endsWithNoCase(std::string_view text, std::string_view suffix);
+
+}   // namespace g64fs

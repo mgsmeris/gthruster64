@@ -1,0 +1,109 @@
+#include "path.h"
+
+#include <cctype>
+
+namespace g64fs {
+namespace {
+
+char lowerAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+}   // namespace
+
+std::string toLowerAscii(std::string_view text) {
+    std::string lowered(text);
+    makeLowerAscii(lowered);
+    return lowered;
+}
+
+void makeLowerAscii(std::string& text) {
+    for (char& c : text) c = lowerAscii(c);
+}
+
+bool isAbsolutePath(std::string_view name) {
+    return name.size() >= 2 && name[1] == ':' && std::isalpha(static_cast<unsigned char>(name[0])) != 0;
+}
+
+void normalizeRelativeName(std::string_view name, std::string& out) {
+    out.clear();
+    out.reserve(name.size());
+    size_t componentStart = 0;   // start of the current component in `out`
+    for (size_t i = 0; i <= name.size(); ++i) {
+        const bool atEnd = i == name.size();
+        const char c = atEnd ? '/' : (name[i] == '\\' ? '/' : name[i]);
+        if (c != '/') {
+            out.push_back(c);
+            continue;
+        }
+        const std::string_view component(out.data() + componentStart, out.size() - componentStart);
+        if (component.empty() || component == ".") {
+            out.resize(componentStart);
+        } else if (!atEnd) {
+            out.push_back('/');
+            componentStart = out.size();
+        }
+    }
+    while (!out.empty() && out.back() == '/') out.pop_back();
+}
+
+std::string toOsSeparators(std::string_view path) {
+    std::string converted(path);
+    for (char& c : converted)
+        if (c == '/') c = '\\';
+    while (!converted.empty() && converted.back() == '\\') converted.pop_back();
+    return converted;
+}
+
+std::string joinRelative(std::string_view dir, std::string_view name) {
+    if (dir.empty()) return std::string(name);
+    std::string joined(dir);
+    joined.push_back('/');
+    joined.append(name);
+    return joined;
+}
+
+void splitDirectoryAndName(std::string_view path, std::string_view& dir, std::string_view& name) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string_view::npos) {
+        dir = {};
+        name = path;
+    } else {
+        dir = path.substr(0, slash);
+        name = path.substr(slash + 1);
+    }
+}
+
+bool wildcardMatch(std::string_view pattern, std::string_view text) {
+    size_t p = 0, t = 0;
+    size_t starPattern = std::string_view::npos, starText = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && pattern[p] == '*') {
+            starPattern = p++;
+            starText = t;
+        } else if (p < pattern.size() && (pattern[p] == '?' || lowerAscii(pattern[p]) == lowerAscii(text[t]))) {
+            ++p;
+            ++t;
+        } else if (starPattern != std::string_view::npos) {
+            p = starPattern + 1;
+            t = ++starText;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
+bool equalsNoCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (lowerAscii(a[i]) != lowerAscii(b[i])) return false;
+    return true;
+}
+
+bool endsWithNoCase(std::string_view text, std::string_view suffix) {
+    return suffix.size() <= text.size() && equalsNoCase(text.substr(text.size() - suffix.size()), suffix);
+}
+
+}   // namespace g64fs

@@ -38,7 +38,7 @@
 #include "shadow.h"
 #include "frame.h"
 #include "shaders.h"
-#include "shaderapidx9/meshbase.h"
+#include "vertexdesc.h"
 #include "dynamic.h"
 #include "mesh.h"
 #include "ff.h"
@@ -65,6 +65,25 @@ namespace sa12
 // ---------------------------------------------------------------- log
 
 static void (*g_log)(const char*) = nullptr;
+// The shared frame profiler (core/g64core.h), set by the module once the core is loaded: render-thread
+// stages per frame, so a slow frame's report shows where the render thread spent it.
+// g_profAdd is published last (release), so a thread that sees it also sees the ids and the namer.
+enum ProfStage { ProfPresent, ProfDrawMesh, ProfCommit, ProfPass, ProfTextures, ProfGpuWait, ProfStages };
+static std::atomic<void (*)(int id, uint64_t ticks)> g_profAdd{ nullptr };
+static void (*g_profName)(const char* name) = nullptr;
+static int g_profIds[ProfStages] = { -1, -1, -1, -1, -1, -1 };
+static inline void Prof(ProfStage stage, uint64_t ticks)
+{
+    const auto add = g_profAdd.load(std::memory_order_acquire);
+    if (!add) return;
+    static thread_local bool named;         // a thread that draws; the core keeps the first name a thread gets
+    if (!named)
+    {
+        named = true;
+        g_profName("render");
+    }
+    add(g_profIds[stage], ticks);
+}
 static CreateInterfaceFn g_stockFactory = nullptr;
 
 static void Say(const char* fmt, ...)
@@ -855,7 +874,17 @@ public:
         g_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         if (!frame.dev) return;
         LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
-        struct PresentEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PresentEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.presentTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } presentEnd{ render.prof, pt0 };
+        struct PresentEnd
+        {
+            Renderer::Prof& p; LARGE_INTEGER t0;
+            ~PresentEnd()
+            {
+                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                p.presentTicks += ticks;
+                Prof(ProfPresent, ticks);
+            }
+        } presentEnd{ render.prof, pt0 };
         ReportFrameCost();
         if (render.quality.antiAlias) EndFrameSmoothing();
         if (render.quality.shadowRes && !shadowMapRaised) RaiseShadowMapSize();
@@ -1175,7 +1204,17 @@ public:
     {
         ApiLock lock;
         LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
-        struct End { Renderer::Prof& p; LARGE_INTEGER t0; ~End() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.drawMeshTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } end{ device->render.prof, t0 };
+        struct End
+        {
+            Renderer::Prof& p; LARGE_INTEGER t0;
+            ~End()
+            {
+                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                p.drawMeshTicks += ticks;
+                Prof(ProfDrawMesh, ticks);
+            }
+        } end{ device->render.prof, t0 };
         if (!material || !device->render.dev) return;
         if (IShaderUtil* u = Util())
             if (reinterpret_cast<const uint8_t*>(&u->GetConfig())[0x4B]) return;   // m_bSuppressRendering
@@ -1191,7 +1230,12 @@ public:
             FogParams(fog);
             xf.Commit(consts, fog, fogZ);
         }
-        { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); device->render.prof.commitTicks += uint64_t(t1.QuadPart - t0.QuadPart); }
+        {
+            LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+            const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+            device->render.prof.commitTicks += ticks;
+            Prof(ProfCommit, ticks);
+        }
         // IMaterialInternal::DrawMesh(VertexCompressionType_t): GMod slot 72 (reference 71)
         using Fn = void(__fastcall*)(IMaterial*, VertexCompressionType_t);
         (*reinterpret_cast<Fn* const*>(material))[72](material, CompressionType(vm->format));
@@ -1204,7 +1248,17 @@ public:
         Renderer::Prof& pf = device->render.prof;
         pf.passes++;
         LARGE_INTEGER p0; QueryPerformanceCounter(&p0);
-        struct PassEnd { Renderer::Prof& p; LARGE_INTEGER t0; ~PassEnd() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.passTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } passEnd{ pf, p0 };
+        struct PassEnd
+        {
+            Renderer::Prof& p; LARGE_INTEGER t0;
+            ~PassEnd()
+            {
+                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
+                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                p.passTicks += ticks;
+                Prof(ProfPass, ticks);
+            }
+        } passEnd{ pf, p0 };
         Frame& f = device->frame;
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
         float fog[4];
@@ -1255,7 +1309,12 @@ public:
             prepGeneration = fr.generation; prepRtVersion = rtVersion; prepTexVersion = texVersion; prepTransitions = T().transitions; prepBack = fr.backTransitions;
         }
         st.tex = &texSet; st.rt = &targets;
-        { LARGE_INTEGER p2; QueryPerformanceCounter(&p2); pf.texTicks += uint64_t(p2.QuadPart - p1.QuadPart); }
+        {
+            LARGE_INTEGER p2; QueryPerformanceCounter(&p2);
+            const uint64_t ticks = uint64_t(p2.QuadPart - p1.QuadPart);
+            pf.texTicks += ticks;
+            Prof(ProfTextures, ticks);
+        }
         if (!(viewportSet && viewport.m_nWidth > 0)) st.viewport = { 0, 0, float(targets.width), float(targets.height), 0, 1 };
         // D9Fixed: half pixel, alpha ref, fog, fog colour
         st.fixed[0] = 1.0f / (std::max)(st.viewport.Width, 1.0f); st.fixed[1] = -1.0f / (std::max)(st.viewport.Height, 1.0f);
@@ -1391,6 +1450,7 @@ public:
         if (depthEquals) { e.zFunc = SHADER_DEPTHFUNC_EQUAL; e.zWrite = 0; }
         if (ovAlpha) e.alphaWrite = ovAlphaOn;
         if (alphaToCoverage && e.alphaTest) e.alphaToCoverage = 1;
+        if (e.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { e.shadowSlopeBias = shadowSlopeBias; e.shadowDepthBias = shadowDepthBias; }
         if (ovColor) e.colorWrite = ovColorOn;
         if (ovBlend)
         {
@@ -1412,6 +1472,11 @@ public:
         else if (!e.stencil) { e.stencilFunc = SHADER_STENCILFUNC_ALWAYS; e.stencilPass = e.stencilFail = e.stencilZFail = SHADER_STENCILOP_KEEP; e.stencilRef = 0; e.stencilMask = e.stencilWriteMask = 0xFF; }
     }
     StateSnapshot_t ovDepthPass = -1;
+    // the shadow map bias as the client sets it for each flashlight; until then GMod's defaults of
+    // mat_slopescaledepthbias_shadowmap and mat_depthbias_shadowmap (2 and 0.0001, not the SDK's 16 and 0.0005)
+    static constexpr float DefaultShadowSlopeBias = 2.0f, DefaultShadowDepthBias = 0.0001f;
+    float shadowSlopeBias = DefaultShadowSlopeBias, shadowDepthBias = DefaultShadowDepthBias;
+    int shadowBiasLogs = 0;
     void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; ovDepthPass = pass; }
     void OverrideAlphaWriteEnable(bool on, bool w) override { ovAlpha = on; ovAlphaOn = w; }
     void OverrideColorWriteEnable(bool on, bool w) override { ovColor = on; ovColorOn = w; }
@@ -1706,12 +1771,12 @@ public:
     void SetFlashlightState(const FlashlightState_t& s, const VMatrix& m) override { SetFlashlightStateEx(s, m, nullptr); }
     void SetFlashlightStateEx(const FlashlightState_t& s, const VMatrix& m, ITexture* d) override
     {
-        memcpy(flashlight, &s, GModFlashlightBytes); flashlightWorldToTexture = m; flashlightDepth = d;
+        memcpy(flashlight, &s, GModFlashlightBytes); memcpy(&flashlightWorldToTexture, &m, sizeof m); flashlightDepth = d;   // VMatrix copy without mathlib
     }
-    const FlashlightState_t& GetFlashlightState(VMatrix& m) const override { m = flashlightWorldToTexture; return *reinterpret_cast<const FlashlightState_t*>(flashlight); }
+    const FlashlightState_t& GetFlashlightState(VMatrix& m) const override { memcpy(&m, &flashlightWorldToTexture, sizeof m); return *reinterpret_cast<const FlashlightState_t*>(flashlight); }
     const FlashlightState_t& GetFlashlightStateEx(VMatrix& m, ITexture** d) const override
     {
-        m = flashlightWorldToTexture; *d = flashlightDepth; return *reinterpret_cast<const FlashlightState_t*>(flashlight);
+        memcpy(&m, &flashlightWorldToTexture, sizeof m); *d = flashlightDepth; return *reinterpret_cast<const FlashlightState_t*>(flashlight);
     }
     bool InFlashlightMode() const override { return flashlightMode; }
 
@@ -1828,7 +1893,9 @@ public:
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         device->frame.SyncPrevious();
         QueryPerformanceCounter(&t1);
-        device->render.prof.syncTicks += uint64_t(t1.QuadPart - t0.QuadPart);
+        const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+        device->render.prof.syncTicks += ticks;
+        Prof(ProfGpuWait, ticks);
     }
     void EndFrame() override {}
     // CShaderAPIDx8::ResetRenderState / InitVertexAndPixelShaders: every shader constant to
@@ -1880,7 +1947,16 @@ public:
     bool alphaToCoverage = false;
     void EnableAlphaToCoverage() override { alphaToCoverage = true; }
     void DisableAlphaToCoverage() override { alphaToCoverage = false; }
-    void SetShadowDepthBiasFactors(float, float) override {}
+    void SetShadowDepthBiasFactors(float slopeScale, float depthBias) override
+    {
+        constexpr int MaxShadowBiasLogs = 4;     // Lua's projected textures can change it per light, every frame
+        if (shadowBiasLogs < MaxShadowBiasLogs && (slopeScale != shadowSlopeBias || depthBias != shadowDepthBias))
+        {
+            shadowBiasLogs++;
+            Say("shaderapi12: shadow map depth bias: slope scale %g, bias %g", slopeScale, depthBias);
+        }
+        shadowSlopeBias = slopeScale; shadowDepthBias = depthBias;
+    }
     void ComputeVertexDescription(unsigned char* p, VertexFormat_t f, MeshDesc_t& d) const override { ComputeVertexDesc(p, f, static_cast<VertexDesc_t&>(d)); }
     int CompareSnapshots(StateSnapshot_t a, StateSnapshot_t b) override
     {
@@ -2570,7 +2646,14 @@ public:
         if (id >= 0 && t.UsesShaders())
             s_shaders.PrefetchSnapshot(s_snapshots.NameOf(t.vs), t.vsStatic, s_snapshots.NameOf(t.ps), t.psStatic,
                                        t.alphaTest && t.alphaFunc != SHADER_ALPHAFUNC_ALWAYS ? uint32_t(t.alphaFunc) + 1 : 0);
-        if (id >= 0 && device->render.source) s_warm.Snapshotted(t);
+        if (id >= 0 && device->render.source)
+        {
+            // warmed as drawn (ApplyDynamicState); the client's current factors belong to the render
+            // thread, so a shadow depth pass is guessed with the defaults
+            Snapshot drawn = t;
+            if (drawn.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { drawn.shadowSlopeBias = DefaultShadowSlopeBias; drawn.shadowDepthBias = DefaultShadowDepthBias; }
+            s_warm.Snapshotted(drawn);
+        }
         return StateSnapshot_t(id < 0 ? 0 : id);
     }
     void ClearSnapshots() override { s_snapshots.Clear(); }
@@ -2770,6 +2853,17 @@ extern "C" void* Sa12CreateInterfaceImpl(const char* name, int* rc)
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc) { return Sa12CreateInterfaceImpl(name, rc); }
 
+// The module hands over the shared profiler: the add function and a scope id per render stage.
+extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name))
+{
+    using namespace sa12;
+    static const char* const names[ProfStages] = { "render: present", "render: draw mesh (material code and ours)", "render: commit state",
+                                                    "render: pass setup", "render: textures", "render: wait for the GPU" };
+    for (int i = 0; i < ProfStages; i++) g_profIds[i] = idOf(names[i]);
+    g_profName = nameThread;
+    g_profAdd.store(add, std::memory_order_release);
+}
+
 // ---- telemetry (telemetry.h): the module reads these at the end of each game frame
 // The renderer's work since the last call: render-thread times, draws, shader and pipeline work.
 extern "C" void Sa12FrameStats(telemetry::Frame& f)
@@ -2951,6 +3045,14 @@ extern "C" void Sa12LoseDevice()
 {
     ComPtr<ID3D12Device5> d;
     if (sa12::s_dev.frame.dev && SUCCEEDED(sa12::s_dev.frame.dev.As(&d))) d->RemoveDevice();
+}
+// The depth bias a draw of this snapshot gets with a depth buffer of this format (tests).
+extern "C" void Sa12PolygonOffset(StateSnapshot_t snapshot, int depthFormat, int* bias, float* slope)
+{
+    sa12::Snapshot eff = sa12::s_snapshots.Get(snapshot);
+    sa12::s_api.ApplyDynamicState(eff);
+    *bias = 0; *slope = 0;
+    sa12::Renderer::PolygonOffset(eff, DXGI_FORMAT(depthFormat), *bias, *slope);
 }
 extern "C" int Sa12LoopCount(int reg) { return sa12::s_api.consts.vsInt[reg][0]; }
 extern "C" uint64_t Sa12ConstantBytes() { return sa12::s_dev.render.prof.cbBytes; }

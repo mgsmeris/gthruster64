@@ -3,7 +3,9 @@
 // dxsupport.cfg reader, and device plus swap chain creation on a hidden window.
 //   sa12test [path to GMod's bin\win64]
 #include <windows.h>
+#include <dxgiformat.h>
 #include <algorithm>
+#include <climits>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +39,7 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
 extern "C" void Sa12TextureHeaps(uint64_t out[7]);
 extern "C" void Sa12RetireFences(uint64_t* newest, uint64_t* pending);
 extern "C" int Sa12LoopCount(int reg);
+extern "C" void Sa12PolygonOffset(StateSnapshot_t snapshot, int depthFormat, int* bias, float* slope);
 extern "C" double Sa12Submits(uint64_t out[5]);
 extern "C" void Sa12LoseDevice();
 extern "C" void Sa12ConstantCheck(bool on, uint64_t* checked, uint64_t* bad, uint64_t* uploads, uint64_t* reused);
@@ -210,6 +213,36 @@ int main(int argc, char** argv)
         char d[120]; snprintf(d, sizeof d, "flags %x, tc0 %d tc1 %d, user %d", VertexFlags(f), TexCoordSize(0, f), TexCoordSize(1, f), UserDataSize(f));
         Check((VertexFlags(f) & (VERTEX_POSITION | VERTEX_NORMAL | VERTEX_COLOR)) == (VERTEX_POSITION | VERTEX_NORMAL | VERTEX_COLOR) && TexCoordSize(0, f) == 4 && TexCoordSize(1, f) == 3 && UserDataSize(f) == 2,
               "ComputeVertexFormat aggregates two passes", d);
+        api->ClearSnapshots();
+    }
+
+    // 3c. depth bias: Direct3D 9 gave it in depth units, Direct3D 12 takes steps of the depth format
+    printf("polygon offset\n");
+    {
+        auto* sh = static_cast<IShaderShadow*>(sa12::Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
+        auto* api = static_cast<IShaderAPI*>(sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+        sh->SetDefaultState();
+        StateSnapshot_t plain = api->TakeSnapshot();
+        sh->EnablePolyOffset(SHADER_POLYOFFSET_DECAL);
+        StateSnapshot_t decal = api->TakeSnapshot();
+        sh->EnablePolyOffset(SHADER_POLYOFFSET_SHADOW_BIAS);
+        StateSnapshot_t shadow = api->TakeSnapshot();
+        int bias; float slope;
+        Sa12PolygonOffset(plain, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == 0 && slope == 0, "no polygon offset: no bias");
+        Sa12PolygonOffset(decal, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == -64 && slope == -2.0f, "decal on a 24-bit buffer: -2 slope, 1/-262144 of the depth range", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == 1678 && slope == 2.0f, "shadow map defaults (GMod's cvars: slope 2, bias 0.0001)", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D16_UNORM, &bias, &slope);
+        Check(bias == 7, "the same bias on a 16-bit buffer is 256 times fewer steps", std::to_string(bias).c_str());
+        api->SetShadowDepthBiasFactors(4.0f, 0.001f);
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == 16777 && slope == 4.0f, "SetShadowDepthBiasFactors reaches the next draw", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+        api->SetShadowDepthBiasFactors(2.0f, -1000.0f);
+        Sa12PolygonOffset(shadow, DXGI_FORMAT_D24_UNORM_S8_UINT, &bias, &slope);
+        Check(bias == INT_MIN, "a bias past the integer range is clamped", std::to_string(bias).c_str());
+        api->SetShadowDepthBiasFactors(2.0f, 0.0001f);
         api->ClearSnapshots();
     }
 
@@ -940,10 +973,35 @@ int main(int argc, char** argv)
                 {
                     alignas(16) uint8_t fl[0x98];
                     for (int i = 0; i < 0x98; i++) fl[i] = uint8_t(i * 7 + 1);
-                    VMatrix m; m.Identity(); VMatrix got; ITexture* dt = nullptr;
+                    VMatrix m; for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) m.m[r][c] = float(r * 4 + c + 1); VMatrix got; ITexture* dt = nullptr;
                     api->SetFlashlightStateEx(*reinterpret_cast<FlashlightState_t*>(fl), m, nullptr);
                     const FlashlightState_t& back = api->GetFlashlightStateEx(got, &dt);
                     Check(memcmp(&back, fl, 0x98) == 0, "FlashlightState_t round trip with GMod's 0x98 bytes");
+                    Check(memcmp(&got, &m, sizeof m) == 0, "flashlight world-to-texture matrix round trip");
+                }
+                // vertex layouts (our ComputeVertexDesc, from GMod's shaderapidx9 0x5A60, gmod-structs.md §1-2)
+                {
+                    alignas(16) static unsigned char vb[256];
+                    auto off = [&](const void* p) { return int(static_cast<const unsigned char*>(p) - vb); };
+                    MeshDesc_t d{};
+                    // position, normal, color, 2D texcoord 0: 12+12+4+8 = 36 bytes, rounded to 48
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x2 | 0x4 | (2ull << 17)), d);
+                    Check(d.m_ActualVertexSize == 48 && off(d.m_pPosition) == 0 && off(d.m_pNormal) == 12 && off(d.m_pColor) == 24 &&
+                          off(d.m_pTexCoord[0]) == 28 && d.m_VertexSize_Position == 48 && d.m_VertexSize_TexCoord[0] == 48 &&
+                          d.m_VertexSize_Specular == 0 && d.m_VertexSize_TexCoord[1] == 0 && d.m_CompressionType == VERTEX_COMPRESSION_NONE,
+                          "vertex layout: position, normal, color, texcoord 0 (48 bytes)");
+                    // compressed, two bone weights with indices, user data 4 (inside the normal): 12+4+4+4+8 = 32
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x2 | 0x80 | 0x400 | (2ull << 11) | (4ull << 14) | (2ull << 17)), d);
+                    Check(d.m_ActualVertexSize == 32 && off(d.m_pBoneWeight) == 12 && off(d.m_pBoneMatrixIndex) == 16 && off(d.m_pNormal) == 20 &&
+                          off(d.m_pTexCoord[0]) == 24 && d.m_VertexSize_UserData == 0 && d.m_NumBoneWeights == 2 &&
+                          d.m_CompressionType == VERTEX_COMPRESSION_ON, "vertex layout: compressed, bones, user data in the normal");
+                    // exact format keeps 28 bytes; wrinkle sits right after the position
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x40 | 0x2 | 0x200), d);
+                    Check(d.m_ActualVertexSize == 28 && off(d.m_pWrinkle) == 12 && off(d.m_pNormal) == 16, "vertex layout: exact format, wrinkle");
+                    // tangents and 3D texcoord 1 after texcoord 0, uncompressed user data 2 last
+                    api->ComputeVertexDescription(vb, VertexFormat_t(0x1 | 0x10 | 0x20 | (2ull << 14) | (2ull << 17) | (3ull << 20)), d);
+                    Check(off(d.m_pTexCoord[1]) == 20 && off(d.m_pTangentS) == 32 && off(d.m_pTangentT) == 44 && off(d.m_pUserData) == 56 &&
+                          d.m_ActualVertexSize == 64, "vertex layout: texcoords, tangents, user data");
                 }
                 // fixed-function materials (DrawFlags, no shaders): the stage setup of the reference
                 {

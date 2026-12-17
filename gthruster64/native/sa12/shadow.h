@@ -39,6 +39,8 @@ struct Snapshot
     uint8_t customStages, diffuseSource, texGenMask, pad4;
     uint8_t texOps[8][2][3];   // per stage: color and alpha op, arg1, arg2
     float overbright[8];
+    // the shadow map's depth bias (IShaderAPI::SetShadowDepthBiasFactors), set when a draw uses SHADER_POLYOFFSET_SHADOW_BIAS
+    float shadowSlopeBias, shadowDepthBias;
     // fixed function as D3D9 ran it (computed at TakeSnapshot, ff.h): per stage the D3DTOP and
     // D3DTA values of colour op, arg1, arg2, alpha op, arg1, arg2, and the texture coordinate
     uint8_t texAlphaMask, ffUsed, ffModulate, pad5;
