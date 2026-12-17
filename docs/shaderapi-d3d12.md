@@ -211,9 +211,64 @@ Offline (sa12test, RTX 3060, each session a process of its own; `SA12_BENCH=1` f
 27 to 112 ms, and then compiles, makes and skips nothing; the pixels are the same as without the
 warm-up. `SA12_WARMUP=1` runs the whole test with it on. Not measured in game yet.
 
+## Image quality (`gfx_aniso`, `gfx_mip_bias`, `gfx_aa`, `gfx_shadow_res`; sa12/quality.h, aa.h)
+
+Four switches, each its own line in `gthruster-options.txt` and its own entry on the launcher's Settings
+screen. They apply only with `shaderapi_d3d12=1`. **With all four off nothing of them runs: the sampler
+descriptions, pipelines, render targets and draws are those of the reference** (sa12test compares the
+samplers byte for byte after switching each on and off again). `Sa12SetImageQuality` passes them from the
+module to the shader API.
+
+**Defaults: all four off.** The measurements this machine can make offline (RTX 3060):
+
+| Option | Measured cost | Default and why |
+|---|---|---|
+| `gfx_aa` | +0.08 to 0.11 ms a frame at 1920x1080 on a worst-case picture (`SA12_BENCH=1`, "edge smoothing cost"): 1% of a 100 fps frame, 2% of a 200 fps one | Off. By the cost rule it would qualify at game frame rates; it stays off until the point where the scene ends (below) is confirmed in game |
+| `gfx_aniso` | not measurable offline: the harness has no draw load that shows it. 16x costs a few percent on texture-bound scenes | Off until measured in game |
+| `gfx_mip_bias` | the same sampling work as without it (one mip finer: more texels read, same taps) | Off until measured in game |
+| `gfx_shadow_res` | four times the depth fill and memory of each shadow map (2048 is 16 MB a map, with a 24-bit depth buffer) | Off |
+
+- **`gfx_aniso`.** A texture gets a 16x anisotropic sampler when it comes from a material: it has mips,
+  is neither a render target, a depth texture, a volume nor a cube map, and its filter is trilinear or
+  anisotropic with linear magnification. Interface and font textures have no mips, so they are left
+  alone, as are point-filtered textures and anything a Lua override or a per-stage point filter sets
+  afterwards (`StageSampler`). The engine's own anisotropy level (`SetAnisotropicLevel`) is not
+  changed, so a texture the engine already filters anisotropically keeps working.
+- **`gfx_mip_bias`.** The same set of textures gets `MipLODBias`: -0.5 with 16x anisotropic filtering
+  (the extra samples along the long axis keep the finer mip from shimmering), -0.25 with plain
+  trilinear filtering. A larger bias aliases fine, high-contrast textures (wires, grates) at a distance.
+- **`gfx_aa`.** SMAA 1x-style morphological anti-aliasing, written in-house from the published
+  description of the family (MLAA, SMAA), with no lookup textures: the coverage area of each edge
+  pattern is computed in the shader. It runs on the finished back buffer, so Source's own
+  post-processing (bloom, tone mapping, depth of field, screen effects through Lua) is already
+  in the picture, and the interface drawn after it stays sharp.
+  - *Passes (aa.h):* a copy of the back buffer; edges by luma with local contrast adaptation (threshold
+    0.1, a pixel's edge must be at least half the strongest around it); weights (16 pixels searched
+    each way, Z, L and U end shapes, the area under the line through the ends); the blend into the back
+    buffer along the stronger axis. Flat pixels are copied exactly. About 0.1 ms at 1080p.
+  - *Where the scene ends.* There is no call that says "the interface starts now", so a draw's projection
+    tells it (`ClassifyProjection`): a perspective projection is the scene; an orthographic one that
+    is not the identity (vgui's and the HUD's pixel-mapped one) is the interface; the identity is a
+    full-screen post-processing pass and counts as neither. The first interface draw to the back
+    buffer after scene draws smooths the picture, once a frame. A frame with scene draws and no
+    interface draw is smoothed just before it is presented. Draws to other render targets (reflections,
+    monitors, `render.RenderView` into a texture) never trigger or receive it.
+  - Not done: temporal filtering, and shapes longer than the 16-pixel search (they get a gentler slope).
+- **`gfx_shadow_res`.** The client asks for the flashlight depth textures through `r_flashlightdepthres`
+  (1024; `clientshadowmgr.cpp`, `InitDepthTextureShadows`) and keeps the size the first texture came out
+  with. A texture the shader API made larger than asked would be filled in its corner only, so the size
+  is raised where the client reads it: once the ConVar exists, the module sets the value to 2048
+  (int and float; the string is untouched, so a saved config keeps the player's setting). The client
+  compares the value every frame and makes its shadow textures again at the new size. A larger value
+  is left as it is. Render target creation in the shader API is unchanged.
+
+In-game checks wanted: `gfx_aa` smooths the 3D view and leaves the HUD, menus and vgui text sharp, with
+and without post-processing effects and with `cam.Start2D` scripts; `gfx_shadow_res` makes the
+flashlight's shadow sharper without a hitch when it switches on; frame times with each option.
+
 ## Tests
 
-- Offline, before any in-game use:
+- Offline, before any in-game use (image quality: sa12/qualitytest.inc, run with sa12test):
   - every interface is created through the factory;
   - vtable slot checks against the installed binaries;
   - a scripted frame through the real interfaces, compared pixel for pixel with the

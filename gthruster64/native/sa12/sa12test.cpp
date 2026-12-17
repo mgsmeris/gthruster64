@@ -831,6 +831,7 @@ int main(int argc, char** argv)
                     return n;
                 };
                 SmoothingTriggerTests(api, dev, setup, [&] { tri(4); });
+                if (getenv("SA12_BENCH")) SmoothingBench(api, dev);
                 setup();
                 int whole = counted([&] { tri(4); });
                 snprintf(d, sizeof d, "%d pixels", whole);

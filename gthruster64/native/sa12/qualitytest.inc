@@ -218,3 +218,51 @@ static void ImageQualityTests(IShaderAPI* api, IShaderDevice* dev)
     ProjectionKindTests();
     SmoothingTests(api, dev);
 }
+
+// SA12_BENCH: what edge smoothing costs on this card, at 1920 x 1080. A picture of slanted black and
+// white stripes (about as many edges as a picture has) is copied to the back buffer for 240 frames,
+// with the pass and without it. Wall time per frame, the card being the limit.
+static void SmoothingBench(IShaderAPI* api, IShaderDevice* dev)
+{
+    printf("image quality: edge smoothing cost on this card (SA12_BENCH)\n");
+    int keepW = 0, keepH = 0; dev->GetBackBufferDimensions(keepW, keepH);
+    auto resize = [&](int w, int h)
+    {
+        ShaderDeviceInfo_t mode;
+        mode.m_DisplayMode.m_nWidth = w; mode.m_DisplayMode.m_nHeight = h; mode.m_bWindowed = true; mode.m_nBackBufferCount = 1;
+        api->ChangeVideoMode(mode);
+        dev->Present();
+    };
+    resize(1920, 1080);
+    int w = 0, h = 0; dev->GetBackBufferDimensions(w, h);
+    std::vector<uint8_t> image(size_t(w) * h * 4, 255);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            uint8_t v = (int(x + 0.3f * y) / 24) & 1 ? 0 : 255;
+            uint8_t* p = &image[(size_t(y) * w + x) * 4]; p[0] = p[1] = p[2] = v;
+        }
+    ShaderAPITextureHandle_t tex = api->CreateTexture(w, h, 1, IMAGE_FORMAT_BGRA8888, 1, 1, 0, "smoothing bench", "test");
+    api->ModifyTexture(tex); api->TexImage2D(0, 0, IMAGE_FORMAT_BGRA8888, 0, w, h, IMAGE_FORMAT_BGRA8888, false, image.data());
+    auto run = [&](bool smooth)
+    {
+        static uint8_t px[4];
+        auto frame = [&] { api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER); api->CopyTextureToRenderTargetEx(0, tex, nullptr, nullptr); if (smooth) Sa12SmoothBackBuffer(); dev->Present(); };
+        for (int i = 0; i < 20; i++) frame();
+        api->ReadPixels(0, 0, 1, 1, px, IMAGE_FORMAT_RGBA8888);
+        LARGE_INTEGER t0, t1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 240; i++) frame();
+        api->ReadPixels(0, 0, 1, 1, px, IMAGE_FORMAT_RGBA8888);
+        QueryPerformanceCounter(&t1);
+        return double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart) / 240.0;
+    };
+    Sa12SetImageQuality(false, true, false, false);
+    for (int pass = 0; pass < 3; pass++)
+    {
+        double off = run(false), on = run(true);
+        printf("    %d x %d: copy only %.3f ms per frame, with the pass %.3f ms: %+.3f ms\n", w, h, off, on, on - off);
+    }
+    Sa12SetImageQuality(false, false, false, false);
+    api->DeleteTexture(tex);
+    resize(keepW, keepH);
+}
