@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -187,6 +188,77 @@ private:
     std::vector<std::pair<void*, size_t>> arena_;
     std::atomic<uint64_t> recording_{1};
     std::atomic<uint64_t> completed_{0};
+};
+
+// The texture service (a2_api.h) over plain memory: textures are records the test can look at, a download runs the regenerator
+// into a BGRA8888 image kept in the record.
+class FakeTextureService final : public TextureService {
+public:
+    struct Texture {
+        std::string name, group;
+        int width = 0, height = 0;
+        uint32_t flags = 0;
+        bool renderTarget = false;
+        TextureFill* fill = nullptr;
+        int references = 1;
+        size_t downloads = 0;
+        std::vector<uint8_t> bits;
+    };
+
+    TextureHandle createRenderTarget(const char* name, int width, int height) override {
+        Texture& texture = add(name, "", width, height);
+        texture.renderTarget = true;
+        return &texture;
+    }
+    TextureHandle createProceduralTexture(const char* name, const char* textureGroup, int width, int height, uint32_t flags) override {
+        Texture& texture = add(name, textureGroup, width, height);
+        texture.flags = flags;
+        texture.bits.assign(static_cast<size_t>(width) * height * 4, 0);
+        return &texture;
+    }
+    void setRegenerator(TextureHandle handle, TextureFill* fill) override { at(handle).fill = fill; }
+    void download(TextureHandle handle) override {
+        Texture& texture = at(handle);
+        ++texture.downloads;
+        if (texture.fill) texture.fill->fill(texture.bits.data(), texture.width, texture.height, texture.width * 4);
+    }
+    TextureHandle findTexture(const char* name) override {
+        const auto found = textures_.find(name);
+        return found == textures_.end() ? nullptr : found->second.get();
+    }
+    int width(TextureHandle handle) override { return at(handle).width; }
+    int height(TextureHandle handle) override { return at(handle).height; }
+    void retain(TextureHandle handle) override { ++at(handle).references; }
+    void release(TextureHandle handle) override { --at(handle).references; }
+
+    // A texture that exists before anything is created, as the material system's own `vgui/black`.
+    Texture& addExisting(const char* name) { return add(name, "", 1, 1); }
+    Texture& at(TextureHandle handle) { return *static_cast<Texture*>(handle); }
+
+private:
+    Texture& add(const char* name, const char* group, int width, int height) {
+        auto texture = std::make_unique<Texture>();
+        texture->name = name;
+        texture->group = group;
+        texture->width = width;
+        texture->height = height;
+        Texture& reference = *texture;
+        textures_[name] = std::move(texture);
+        return reference;
+    }
+    std::map<std::string, std::unique_ptr<Texture>> textures_;
+};
+
+// Decal materials that name a model material: a table from a decal material to the material `$modelmaterial` resolves to.
+class FakeDecalMaterials final : public DecalMaterials {
+public:
+    void* modelMaterialOf(void* decalMaterial) override {
+        ++queries;
+        const auto found = replacements.find(decalMaterial);
+        return found == replacements.end() ? nullptr : found->second;
+    }
+    std::map<void*, void*> replacements;
+    size_t queries = 0;
 };
 
 }   // namespace sr::fake

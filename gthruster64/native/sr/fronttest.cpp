@@ -16,6 +16,7 @@
 #include "studio_front.h"
 #include "triangles.h"
 #include "debug_draw.h"
+#include "eye_glint.h"
 #include "vec_math.h"
 
 #include <algorithm>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <set>
 
 using namespace sr;
 using sr::fake::Op;
@@ -599,6 +601,8 @@ struct FrontRig {
         services.geometry = &geometry;
         services.files = &files;
         services.direct = &direct;
+        services.textures = &textures;
+        services.decalMaterials = &decalMaterials;
         services.mode = mode;
         front.attach(services);
     }
@@ -608,6 +612,8 @@ struct FrontRig {
     fake::FakeGeometryService geometry;
     FakeFiles files;
     FakeDirect direct;
+    fake::FakeTextureService textures;
+    fake::FakeDecalMaterials decalMaterials;
     StudioRenderFront front;
 };
 
@@ -842,6 +848,101 @@ void testDebugDraws(const PackLibrary& library, const std::vector<std::string>& 
     rig.front.UnloadModel(&scene.hardware);
 }
 
+// The `$modelmaterial` substitution of AddDecal: a decal whose material names a model material is drawn with that one.
+void testDecalSubstitution(const PackLibrary& library, const std::vector<std::string>& paths) {
+    int decalMaterial = 0, replacement = 0;
+    const auto boundMaterials = [&](bool substitute) {
+        FrontRig rig(StudioDrawer::Mode::Inline, 1);
+        Scene scene;
+        std::set<uint64_t> bound;
+        if (!loadScene(library, paths, rig, &scene)) return bound;
+        if (substitute) rig.decalMaterials.replacements[&decalMaterial] = &replacement;
+        IStudioRenderGMod& front = rig.front;
+        StudioRenderConfig config = {};
+        config.maxDecalsPerModel = kDecalLimit;
+        front.UpdateConfig(config);
+        const int numBones = reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones;
+        std::vector<BoneMatrix> bones(static_cast<size_t>(numBones));
+        for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+        DecalHandle list = front.CreateDecalList(&scene.hardware);
+        const MdlHeader& mdlHeader = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+        float ray[24] = {};
+        ray[0] = (mdlHeader.hullMin.x + mdlHeader.hullMax.x) * 0.5f;
+        ray[1] = mdlHeader.hullMin.y - 50.0f;
+        ray[2] = (mdlHeader.hullMin.z + mdlHeader.hullMax.z) * 0.5f;
+        ray[5] = mdlHeader.hullMax.y - mdlHeader.hullMin.y + 100.0f;
+        front.AddDecal(list, scene.header.data(), reinterpret_cast<Matrix3x4*>(bones.data()), ray, {0, 0, 1}, reinterpret_cast<Material*>(&decalMaterial), 8.0f, 0, false, 8, 0.0f, 0.0f);
+        DrawModelInfo info = {};
+        info.studioHdr = scene.header.data();
+        info.hardwareData = &scene.hardware;
+        info.decals = list;
+        for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
+        front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+        front.EndFrame();
+        rig.render.presentFrame();
+        rig.render.executeFrames();
+        for (const auto& frame : rig.render.frames)
+            for (const Op& op : frame)
+                if (op.code == OpCode::Bind) bound.insert(op.a);
+        front.DestroyDecalList(list);
+        front.UnloadModel(&scene.hardware);
+        return bound;
+    };
+    const uint64_t original = reinterpret_cast<uint64_t>(&decalMaterial), named = reinterpret_cast<uint64_t>(&replacement);
+    const std::set<uint64_t> plain = boundMaterials(false), substituted = boundMaterials(true);
+    printf("decal material: bound %zu materials without a $modelmaterial, %zu with one\n", plain.size(), substituted.size());
+    check(plain.count(original) == 1 && plain.count(named) == 0, "a decal draws with its own material");
+    check(substituted.count(named) == 1 && substituted.count(original) == 0, "a decal whose material names a $modelmaterial draws with that material");
+}
+
+// The glint's textures are created on the first frame, as stock's BeginFrame does, and let go at Shutdown.
+void testGlintResources() {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    fake::FakeTextureService::Texture& black = rig.textures.addExisting("vgui/black");
+    rig.front.BeginFrame();
+    EyeGlint* glint = rig.front.eyeGlint();
+    check(glint && glint->created(), "BeginFrame creates the eye glint's textures");
+    if (!glint) return;
+    fake::FakeTextureService::Texture& target = rig.textures.at(glint->renderTarget());
+    fake::FakeTextureService::Texture& procedural = rig.textures.at(glint->proceduralTexture());
+    check(target.name == "_rt_eyeglint" && target.renderTarget && target.width == 32 && target.height == 32, "a 32x32 render target named _rt_eyeglint");
+    check(procedural.name == "proc_eyeglint" && procedural.group == "Model textures" && procedural.flags == 0x300 && procedural.width == 32 && procedural.fill, "a 32x32 procedural texture of the model textures group with a regenerator");
+    check(glint->blackTexture() == &black && black.references == 2, "vgui/black is found and referenced");
+    rig.front.BeginFrame();
+    check(rig.front.eyeGlint()->renderTarget() == &target, "the textures are created once");
+
+    // One point light in front of an eye looking down +x, seen from the same side: a glint is drawn.
+    GlintJob job;
+    job.eye.origin = {0, 0, 0};
+    job.eye.forward = {1, 0, 0};
+    job.eye.right = {0, -1, 0};
+    job.eye.up = {0, 0, 1};
+    job.eyeRadius = 0.5f;
+    job.view.origin = {40, 0, 0};
+    job.view.right = {0, -1, 0};
+    job.view.up = {0, 0, 1};
+    job.lightCount = 1;
+    job.lights[0].type = kLightPoint;
+    job.lights[0].color = {1, 1, 1};
+    job.lights[0].position = {30, 5, 5};
+    job.lights[0].attenuation0 = 1.0f;
+    job.lights[0].flags = 1;
+    check(glint->textureFor(job, 4.0f, 10.0f, false) == glint->blackTexture() && procedural.downloads == 0, "an eye smaller than the threshold takes the black texture and nothing is drawn");
+    check(glint->textureFor(job, 4.0f, 10.0f, true) == glint->proceduralTexture() && procedural.downloads == 1, "r_glint_alwaysdraw draws it regardless");
+    check(glint->textureFor(job, 40.0f, 10.0f, false) == glint->proceduralTexture() && procedural.downloads == 2, "a big enough eye is drawn");
+    size_t lit = 0;
+    bool opaque = true;
+    for (size_t i = 0; i < procedural.bits.size(); i += 4) {
+        if (procedural.bits[i] == 0 && procedural.bits[i + 1] == 0 && procedural.bits[i + 2] == 0) continue;
+        ++lit;
+        opaque = opaque && procedural.bits[i + 3] == 0xFF;
+    }
+    check(lit > 0 && opaque, "the glint image has lit pixels with opaque alpha");
+    rig.front.Shutdown();
+    check(!glint->created() && black.references == 1 && procedural.references == 0, "Shutdown lets go of the glint's textures");
+    printf("glint resources: created at BeginFrame, %zu lit pixels in the downloaded image\n", lit);
+}
+
 void testPasses(const PackLibrary& library, const std::vector<std::string>& paths) {
     size_t decalMeshes = 0, shadowOps = 0, plainDecals = 0, plainShadows = 0;
     const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::None, &plainDecals, &plainShadows);
@@ -965,6 +1066,7 @@ int main(int argc, char** argv) {
     testDecalLists();
     testSlots();
     testCvars();
+    testGlintResources();
     testEyes(stockLoaded ? &stock : nullptr);
 
     PackLibrary library;
@@ -976,6 +1078,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> candidates;
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
+    testDecalSubstitution(library, candidates);
     testFrontTriangles(library, candidates);
     testDebugDraws(library, candidates);
 

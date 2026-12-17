@@ -14,6 +14,15 @@
 
 namespace sr {
 
+// What stock keeps in the eye record besides the shader values: the world position of the eye (record +0x38) and the unit
+// vectors of its basis (+0x44 forward, +0x50 right, +0x5C up), with the iris plane scale. The glint uses the first two.
+struct EyeFrame {
+    Vec3 origin, forward, right, up;
+    float scale;
+};
+
+EyeFrame computeEyeFrame(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config);
+
 // `bone` is the eyeball's bone to world matrix; `target` is the point the eyes look at (SetEyeViewTarget).
 EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config);
 

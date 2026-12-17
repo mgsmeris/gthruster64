@@ -16,12 +16,14 @@ cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cp
 echo built asynctest
 cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\decals.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
 echo built drawtest
-cl %SR_FLAGS% sr\fronttest.cpp sr\studio_front.cpp sr\studio_cvars.cpp matsys\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\fronttest.cpp sr\studio_front.cpp sr\studio_cvars.cpp matsys\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
 echo built fronttest
-cl %SR_FLAGS% /LD sr\sr_main.cpp sr\studio_front.cpp sr\studio_cvars.cpp matsys\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Feobj\studiorender_sr.dll /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% /LD sr\sr_main.cpp sr\studio_front.cpp sr\studio_cvars.cpp matsys\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Feobj\studiorender_sr.dll /link synchronization.lib || exit /b 1
 echo built studiorender_sr.dll
 cl %SR_FLAGS% sr\triangletest.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\triangletest.exe /link synchronization.lib || exit /b 1
 echo built triangletest
+cl %SR_FLAGS% sr\eyeglinttest.cpp sr\eye_glint.cpp sr\eyes.cpp sr\lighting.cpp /Feobj\eyeglinttest.exe /link synchronization.lib || exit /b 1
+echo built eyeglinttest
 cl %SR_FLAGS% sr\vertextest.cpp sr\vertex_format.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\vertextest.exe /link synchronization.lib || exit /b 1
 echo built vertextest
 obj\srtest.exe %*
@@ -37,3 +39,5 @@ if errorlevel 1 exit /b 1
 obj\triangletest.exe
 if errorlevel 1 exit /b 1
 obj\vertextest.exe
+if errorlevel 1 exit /b 1
+obj\eyeglinttest.exe

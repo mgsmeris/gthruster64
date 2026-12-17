@@ -15,6 +15,7 @@
 #include "debug_draw.h"
 #include "direct_path.h"
 #include "draw_request.h"
+#include "eye_glint.h"
 #include "gmod/istudiorender_gmod.h"
 #include "studio_cvars.h"
 #include "triangles.h"
@@ -46,6 +47,8 @@ struct FrontServices {
     GeometryService* geometry = nullptr;
     ModelFileSource* files = nullptr;
     DirectPath* direct = nullptr;
+    TextureService* textures = nullptr;             // the eye glint's textures; without it the glint is not created
+    DecalMaterials* decalMaterials = nullptr;       // the `$modelmaterial` substitution; without it decals keep their material
     StudioDrawer::Mode mode = StudioDrawer::Mode::Parallel;
     int hardwareBones = kStockHardwareBones;
     std::function<void(const std::string&)> log;
@@ -73,6 +76,7 @@ public:
     const StudioContext& context() const { return context_; }
     size_t shadowCount() const { return shadows_.size(); }
     size_t retiredModels() const { return retired_.pending(); }
+    EyeGlint* eyeGlint() { return glint_.get(); }
 
     bool Connect(CreateInterfaceFn factory) override;
     void Disconnect() override;
@@ -152,6 +156,7 @@ private:
     ServiceProvider* provider_;
     std::optional<FrontServices> services_;
     StudioCvars cvars_;
+    std::unique_ptr<EyeGlint> glint_;
     std::optional<StudioDrawer> drawer_;
     std::optional<ModelBuildService> build_;
     StudioContext context_;

@@ -61,6 +61,7 @@ void StudioRenderFront::attach(const FrontServices& services) {
     build_.emplace(*services.jobs, *services.materials, *services.geometry);
     drawer_.emplace(*services.front, *services.jobs, services.mode);
     cvars_.registerWith(services.cvar);
+    if (services.textures) glint_ = std::make_unique<EyeGlint>(*services.textures);
 }
 
 void StudioRenderFront::report(const std::string& message) const {
@@ -76,6 +77,7 @@ bool StudioRenderFront::Connect(CreateInterfaceFn factory) {
 
 void StudioRenderFront::Disconnect() {
     cvars_.unregisterAll();
+    glint_.reset();
     drawer_.reset();
     build_.reset();
     services_.reset();
@@ -87,10 +89,13 @@ void* StudioRenderFront::QueryInterface(const char* interfaceName) {
 }
 
 int StudioRenderFront::Init() { return kInitOk; }
-void StudioRenderFront::Shutdown() {}
+void StudioRenderFront::Shutdown() {
+    if (glint_) glint_->destroy();
+}
 
 void StudioRenderFront::BeginFrame() {
     if (!drawer_) return;
+    if (glint_) glint_->create();
     if (services_ && services_->cvar) drawer_->setMode(cvars_.queued() ? StudioDrawer::Mode::Parallel : StudioDrawer::Mode::Inline);
     drawer_->releaseFinishedFrames(&retired_);
 }
@@ -419,6 +424,9 @@ void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4*
     op.rayDelta = {rayVectors[4], rayVectors[5], rayVectors[6]};
     op.up = decalUp;
     op.material = decalMaterial;
+    if (decalMaterial && services_->decalMaterials) {
+        if (void* replacement = services_->decalMaterials->modelMaterialOf(decalMaterial)) op.material = static_cast<Material*>(replacement);
+    }
     op.radius = radius;
     op.body = body;
     op.noPokethru = noPokethru;

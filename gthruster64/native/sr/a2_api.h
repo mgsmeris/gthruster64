@@ -101,4 +101,46 @@ public:
     virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
 };
 
+// A texture of the material system, as the front sees it: opaque, reference counted by the front.
+using TextureHandle = void*;
+
+// Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is
+// always BGRA8888: the front creates its procedural textures in that format.
+class TextureFill {
+public:
+    virtual ~TextureFill() = default;
+    virtual void fill(uint8_t* bits, int width, int height, int pitchBytes) = 0;
+};
+
+// The textures the eye glint uses (stock studiorender.dll 0x180024B30): a render target, a procedural texture with a
+// regenerator, and a lookup. Game thread only.
+class TextureService {
+public:
+    virtual ~TextureService() = default;
+    // A render target of the given size in BGRA8888 (the material system's render target allocation, then CreateNamedRenderTargetTextureEx).
+    virtual TextureHandle createRenderTarget(const char* name, int width, int height) = 0;
+    // A BGRA8888 procedural texture of the given texture group; `flags` are the texture flags of CreateProceduralTexture.
+    virtual TextureHandle createProceduralTexture(const char* name, const char* textureGroup, int width, int height, uint32_t flags) = 0;
+    // The texture's regenerator: `fill` runs for every download. The service does not own it.
+    virtual void setRegenerator(TextureHandle texture, TextureFill* fill) = 0;
+    // Runs the regenerator and uploads the result.
+    virtual void download(TextureHandle texture) = 0;
+    // FindTexture without a complaint; null when there is no such texture.
+    virtual TextureHandle findTexture(const char* name) = 0;
+    virtual int width(TextureHandle texture) = 0;
+    virtual int height(TextureHandle texture) = 0;
+    virtual void retain(TextureHandle texture) = 0;
+    virtual void release(TextureHandle texture) = 0;
+};
+
+// The decal material substitution of AddDecal (stock 0x180005260): a decal material may carry a string variable
+// `$modelmaterial` naming the material the decal is drawn with on models.
+class DecalMaterials {
+public:
+    virtual ~DecalMaterials() = default;
+    // FindVar("$modelmaterial"), then FindMaterial(its string, "Decal textures"). Null when the variable is missing or names no
+    // material, or when the material found is the error material: the decal keeps its own material then.
+    virtual void* modelMaterialOf(void* decalMaterial) = 0;
+};
+
 }   // namespace sr

@@ -19,6 +19,10 @@ enum LightType : int32_t { kLightDisabled = 0, kLightPoint = 1, kLightDirectiona
 // 1 constant attenuation term, 2 linear, 4 quadratic.
 constexpr uint32_t kLightFlagsAttenuationMask = 7;
 
+// The distance falloff of one light for the vector from the point to the light (point, spot) or the light's reversed direction
+// (directional), before it is normalised: the routine stock picks with the attenuation flags (0x1800A8370).
+float localLightFalloff(const LightDesc& light, const Vec3& toLight);
+
 // `ambient` points at the six cube colours in the order +x, -x, +y, -y, +z, -z. `normal` need not be normalised (stock does not).
 // Fullbright is the caller's decision (stock returns white before reaching this).
 Vec3 computeLighting(const Vec3* ambient, int lightCount, const LightDesc* lights, const Vec3& point, const Vec3& normal);

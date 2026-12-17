@@ -54,7 +54,7 @@ void storePlane(const Vec3& axis, float scale, const Vec3& origin, float out[4])
 
 }   // namespace
 
-EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config) {
+EyeFrame computeEyeFrame(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config) {
     const Vec3 shiftedOrigin = {shifted(eyeball.org.x, config.eyeShiftX), shifted(eyeball.org.y, config.eyeShiftY), shifted(eyeball.org.z, config.eyeShiftZ)};
     const Vec3 origin = transformPointLikeStock(shiftedOrigin, bone);
     const Vec3 boneUp = rotateLikeStock(eyeball.up, bone);
@@ -77,12 +77,17 @@ EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bo
     if (0.0f < boneScale) scale = scale * boneScale;
     if (0.0f < scale) scale = 1.0f / scale;
 
+    return {origin, forward, right, up, scale};
+}
+
+EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config) {
+    const EyeFrame frame = computeEyeFrame(eyeball, bone, target, config);
     EyeShaderParams params{};
-    params.origin[0] = origin.x;
-    params.origin[1] = origin.y;
-    params.origin[2] = origin.z;
-    storePlane(right, scale, origin, params.irisU);
-    storePlane(up, scale, origin, params.irisV);
+    params.origin[0] = frame.origin.x;
+    params.origin[1] = frame.origin.y;
+    params.origin[2] = frame.origin.z;
+    storePlane(frame.right, frame.scale, frame.origin, params.irisU);
+    storePlane(frame.up, frame.scale, frame.origin, params.irisV);
     return params;
 }
 

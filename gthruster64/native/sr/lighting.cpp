@@ -133,6 +133,8 @@ Vec3 lightSum(const Vec3* ambient, int lightCount, const LightDesc* lights, cons
 
 }   // namespace
 
+float localLightFalloff(const LightDesc& light, const Vec3& toLight) { return lightFalloff(light, toLight); }
+
 Vec3 computeLighting(const Vec3* ambient, int lightCount, const LightDesc* lights, const Vec3& point, const Vec3& normal) {
     return lightSum(ambient, lightCount, lights, point, normal, LambertSource{&normal, 0.0f});
 }
