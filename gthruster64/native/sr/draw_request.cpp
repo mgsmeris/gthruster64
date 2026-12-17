@@ -103,11 +103,11 @@ void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cur
         cursor->weights = kDecalBoneWeights;
         stream.setNumBoneWeights(kDecalBoneWeights);
     }
+    request.decals->simulate(request.decalEnd);
     for (uint32_t i = request.decalFirst; i < request.decalEnd; ++i) {
         const BindToken token = request.decalBinds[i - request.decalFirst];
-        if (!token) continue;
+        if (!token || !request.decals->isShown(i, request.decalEnd)) continue;
         const AppliedDecal& decal = request.decals->applied(i);
-        if (decal.indices.empty()) continue;
         stream.bind(token);
         stream.drawDynamic(decal.vertices.data(), static_cast<uint32_t>(decal.vertices.size()), decal.indices.data(), static_cast<uint32_t>(decal.indices.size()));
     }

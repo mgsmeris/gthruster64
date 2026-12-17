@@ -66,7 +66,7 @@ struct DrawRequest {
     uint32_t passes = kPassModel;
     const LightingState* lighting = nullptr;
     DecalList* decals = nullptr;                // pinned by the drawer until the frame has been executed
-    uint32_t decalFirst = 0, decalEnd = 0;      // the operations this draw shows: [decalFirst, decalEnd)
+    uint32_t decalFirst = 0, decalEnd = 0;      // the operations this draw can show: [decalFirst, decalEnd); the list decides which of them it does
     const BindToken* decalBinds = nullptr;      // one per shown operation
     const ShadowState* shadowStates = nullptr;  // copies in the frame arena
     const BindToken* shadowBinds = nullptr;

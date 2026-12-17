@@ -17,6 +17,7 @@
 #include "draw_request.h"
 #include "gmod/istudiorender_gmod.h"
 
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -108,7 +109,7 @@ public:
     DecalHandle CreateDecalList(StudioHardwareData* hardwareData) override;
     void DestroyDecalList(DecalHandle handle) override;
     void AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4* boneToWorld, const void* ray, const Vec3& decalUp,
-                  Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal) override;
+                  Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal, float scaleX, float scaleY) override;
     void ComputeLighting(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point, const Vec3& normal, Vec3& lighting) override;
     void ComputeLightingConstDirectional(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point, const Vec3& normal,
                                          Vec3& lighting, float directionalAmount) override;
@@ -153,6 +154,12 @@ private:
 
     std::vector<ShadowCaster> shadows_;
     std::unordered_map<void*, std::shared_ptr<DecalList>> decalLists_;
+    // The operations of every list in the order they were added, for the limit that spans models.
+    struct ListedDecal {
+        DecalHandle list;
+        uint32_t operation;
+    };
+    std::deque<ListedDecal> allDecals_;
     int renderMeshCount_ = 0;
     RenderMesh renderMeshes_[kMaxRenderMeshes];
 };

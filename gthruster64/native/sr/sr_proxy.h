@@ -285,12 +285,12 @@ inline void DestroyDecalList(void* s, DecalHandle list) {
     c.h(list); commit(p, c); callSlot<void>(p->real, S_DestroyDecalList, list);
 }
 inline void AddDecal(void* s, DecalHandle list, void* hdr, Matrix3x4* bones, const void* ray, const Vec3& up, Material* material,
-                     float radius, int body, bool noPokethru, int maxLod) {
+                     float radius, int body, bool noPokethru, int maxLod, float scaleX, float scaleY) {
     StudioProxy* p = self(s); uint64_t q; Rec c = begin(p, S_AddDecal, &q);
     const int boneCount = headerBoneCount(hdr);
     c.h(list).h(hdr).i(boneCount).b(bones, bones ? static_cast<size_t>(boneCount) * kMatrix3x4Bytes : 0)
-     .b(ray, kRayBytes).b(&up, kVec3Bytes).h(material).u(floatBits(radius)).i(body).i(noPokethru).i(maxLod);
-    callSlot<void>(p->real, S_AddDecal, list, hdr, bones, ray, &up, material, radius, body, noPokethru, maxLod); commit(p, c);
+     .b(ray, kRayBytes).b(&up, kVec3Bytes).h(material).u(floatBits(radius)).i(body).i(noPokethru).i(maxLod).u(floatBits(scaleX)).u(floatBits(scaleY));
+    callSlot<void>(p->real, S_AddDecal, list, hdr, bones, ray, &up, material, radius, body, noPokethru, maxLod, scaleX, scaleY); commit(p, c);
 }
 inline void AddShadow(void* s, Material* material, ProxyData proxyData, FlashlightState* flashlight, Matrix4x4* worldToTexture, Texture* depth) {
     StudioProxy* p = self(s); uint64_t q; Rec c = begin(p, S_AddShadow, &q);

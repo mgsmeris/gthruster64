@@ -356,7 +356,7 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
             ray[1] = mdlHeader.hullMin.y - 50.0f;
             ray[2] = (mdlHeader.hullMin.z + mdlHeader.hullMax.z) * 0.5f;
             ray[5] = mdlHeader.hullMax.y - mdlHeader.hullMin.y + 100.0f;
-            front.AddDecal(list, scene.header.data(), reinterpret_cast<Matrix3x4*>(bones.data()), ray, {0, 0, 1}, reinterpret_cast<Material*>(&decalMaterial), 8.0f, 0, false, 8);
+            front.AddDecal(list, scene.header.data(), reinterpret_cast<Matrix3x4*>(bones.data()), ray, {0, 0, 1}, reinterpret_cast<Material*>(&decalMaterial), 8.0f, 0, false, 8, 0.0f, 0.0f);
         }
         front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
     }

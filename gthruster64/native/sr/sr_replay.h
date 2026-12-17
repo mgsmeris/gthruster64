@@ -398,12 +398,14 @@ inline bool Replayer::dispatch(int slot, Reader& in) {
         const int body = static_cast<int>(in.nextInt());
         const bool noPokethru = in.nextInt() != 0;
         const int maxLod = static_cast<int>(in.nextInt());
+        const float scaleX = bitsToFloat(static_cast<uint64_t>(in.nextInt()));      // recorded since the stock signature was read in full; older traces read zero
+        const float scaleY = bitsToFloat(static_cast<uint64_t>(in.nextInt()));
         if ((hdr && !headerFor(hdr)) || noRay || noUp || ray.size() != kRayBytes || up.size() != sizeof(Vec3)) return skipped(false);
         std::vector<uint8_t> boneCopy(bones.begin(), bones.end());
         Vec3 direction;
         memcpy(&direction, up.data(), sizeof direction);
         c.AddDecal(list, const_cast<uint8_t*>(headerFor(hdr)), noBones ? nullptr : reinterpret_cast<Matrix3x4*>(boneCopy.data()), ray.data(),
-                   direction, material, radius, body, noPokethru, maxLod);
+                   direction, material, radius, body, noPokethru, maxLod, scaleX, scaleY);
         return true;
     }
     case S_ComputeLighting: case S_ComputeLightingConstDirectional: return replayLighting(slot, in);

@@ -172,7 +172,7 @@ private:
         const int bones = static_cast<const MdlHeader*>(static_cast<const void*>(model.mdl.data()))->numBones;
         std::vector<float> boneData(static_cast<size_t>(std::max(bones, 1)) * 12, 1.0f);
         iface_.AddDecal(model.decalList, model.mdl.data(), reinterpret_cast<Matrix3x4*>(boneData.data()), ray.data(), vec3(),
-                        pool_.find("decals/blood1"), 8.0f, 0, random_() % 2 != 0, kAddDecalToAllLods);
+                        pool_.find("decals/blood1"), 8.0f, 0, random_() % 2 != 0, kAddDecalToAllLods, 0.0f, 0.0f);
         ran(S_AddDecal);
         Matrix4x4 worldToTexture{};
         worldToTexture.m[0][0] = real01();

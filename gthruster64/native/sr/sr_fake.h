@@ -208,7 +208,7 @@ public:
         return mutated(kMutCreateDecalListNull) ? nullptr : &decalLists_.back();
     }
     void DestroyDecalList(DecalHandle) override { mark(S_DestroyDecalList); }
-    void AddDecal(DecalHandle, void*, Matrix3x4*, const void*, const Vec3& up, Material*, float radius, int, bool, int) override {
+    void AddDecal(DecalHandle, void*, Matrix3x4*, const void*, const Vec3& up, Material*, float radius, int, bool, int, float, float) override {
         mark(S_AddDecal);
         state_ += up.x + radius;
     }

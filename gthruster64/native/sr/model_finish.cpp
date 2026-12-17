@@ -132,8 +132,10 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
     model->materials.resize(infos.size());
     model->materialFlags.resize(infos.size());
     model->materialTranslucent.resize(infos.size());
+    model->materialNoDecal.resize(infos.size());
     for (size_t t = 0; t < infos.size(); ++t) {
         model->materialTranslucent[t] = infos[t].translucent;
+        model->materialNoDecal[t] = infos[t].noDecal;
         model->materials[t] = infos[t].material;
         model->materialFlags[t] = infos[t].mouthShader ? 1 : 0;
     }

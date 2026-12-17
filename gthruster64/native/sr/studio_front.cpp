@@ -19,6 +19,7 @@ constexpr int kInitOk = 1;                                  // InitReturnVal_t::
 constexpr int kDrawEntitiesBones = 2;
 constexpr int kDrawEntitiesHitboxes = 3;
 constexpr int kDrawNoDecals = 0x800;
+constexpr double kGlobalDecalFactor = 1.5;      // decals of all models together are limited to this times the per model limit
 constexpr int kDrawShadowPassMask = kDrawShadowDepthTexture | kDrawSsaoDepthTexture;   // stock skips decals and shadows in these passes
 constexpr std::chrono::hours kLegacyLoadTimeout{1};          // LoadModel is synchronous in stock; the wait ends when the build does
 
@@ -356,7 +357,10 @@ DecalHandle StudioRenderFront::CreateDecalList(StudioHardwareData* hardwareData)
     return handle;
 }
 
-void StudioRenderFront::DestroyDecalList(DecalHandle handle) { decalLists_.erase(handle); }
+void StudioRenderFront::DestroyDecalList(DecalHandle handle) {
+    std::erase_if(allDecals_, [handle](const ListedDecal& decal) { return decal.list == handle; });
+    decalLists_.erase(handle);
+}
 
 bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* studioHdr) {
     if (model.decals) return true;
@@ -374,12 +378,12 @@ bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* st
         report("decals: the model could not be read again: " + error);
         return false;
     }
-    model.decals = buildDecalGeometry(data);
+    model.decals = buildDecalGeometry(data, model, {static_cast<uint32_t>(mdl.header().flags), mdl.header().numFlexDesc});
     return true;
 }
 
 void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4* boneToWorld, const void* ray, const Vec3& decalUp,
-                                 Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal) {
+                                 Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal, float scaleX, float scaleY) {
     const std::shared_ptr<DecalList> list = decalListOf(handle);
     if (!list || !boneToWorld || !ray || !ensureDecalGeometry(*list->model(), studioHdr)) return;
     // Ray_t keeps its start and delta as two 16-byte aligned vectors at its beginning (the SDK x64 layout).
@@ -393,9 +397,19 @@ void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4*
     op.body = body;
     op.noPokethru = noPokethru;
     op.maxLod = maxLodToDecal;
+    op.scaleX = scaleX;
+    op.scaleY = scaleY;
     const BoneMatrix* bones = asBones(boneToWorld);
     op.bones.assign(bones, bones + list->model()->numBones);
-    list->add(std::move(op));
+
+    // Stock removes the oldest decal of all models when the count reaches 1.5 times the per model limit (0x180005260).
+    const double globalLimit = static_cast<double>(context_.current().config.maxDecalsPerModel) * kGlobalDecalFactor;
+    if (!allDecals_.empty() && globalLimit <= static_cast<double>(allDecals_.size())) {
+        const ListedDecal oldest = allDecals_.front();
+        allDecals_.pop_front();
+        decalListOf(oldest.list)->removeFromNextDraws(oldest.operation);
+    }
+    allDecals_.push_back({handle, list->add(std::move(op)) - 1});
 }
 
 void StudioRenderFront::ComputeLighting(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point, const Vec3& normal, Vec3& lighting) {

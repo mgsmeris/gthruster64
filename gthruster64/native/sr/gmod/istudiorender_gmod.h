@@ -75,7 +75,8 @@ public:
     virtual DecalHandle CreateDecalList(StudioHardwareData* hardwareData) = 0;            // 34
     virtual void DestroyDecalList(DecalHandle handle) = 0;                                // 35
     virtual void AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4* boneToWorld, const void* ray, const Vec3& decalUp,
-                          Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal) = 0;  // 36
+                          Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal,
+                          float scaleX, float scaleY) = 0;  // 36
     virtual void ComputeLighting(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point,
                                  const Vec3& normal, Vec3& lighting) = 0;                 // 37
     virtual void ComputeLightingConstDirectional(const Vec3* ambient, int lightCount, LightDesc* lights, const Vec3& point,
