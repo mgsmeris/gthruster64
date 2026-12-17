@@ -9,6 +9,8 @@
 
 #include "gmod/imaterial.h"
 #include "material_var.h"
+#include "render_state.h"
+#include "shader_services.h"
 #include "shader_catalog.h"
 #include "vmt.h"
 
@@ -35,6 +37,14 @@ public:
     void setHandle(uint16_t handle) { handle_ = handle; }
     void markError() { error_ = true; }
     const std::string& nameString() const { return name_; }
+    // ---- shader binding (ShaderSystem reads and fills these)
+    IShader* shader() const { return shader_; }
+    ShaderRenderState* renderState() const { return renderState_.get(); }
+    void setRenderState(std::unique_ptr<ShaderRenderState> state) { renderState_ = std::move(state); }
+    // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
+    bool useFallbackShader(std::string_view shaderName);
+    bool shaderReady() const { return renderState_ != nullptr; }
+    const std::string& shaderName() const { return shaderName_; }
     size_t varCount() const { return vars_.size(); }
     MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
 
@@ -56,10 +66,10 @@ public:
     int GetEnumerationID() const override { return enumerationId_; }
     void GetLowResColorSample(float s, float t, float* color) const override;
     void RecomputeStateSnapshots() override {}
-    bool IsTranslucent() override { return flag(1u << 21); }
+    bool IsTranslucent() override;
     bool IsAlphaTested() override { return flag(1u << 8); }
-    bool IsVertexLit() override { return false; }
-    VertexFormat_t GetVertexFormat() const override { return 0; }
+    bool IsVertexLit() override { return flag(MATERIAL_VAR_MODEL); }
+    VertexFormat_t GetVertexFormat() const override { return renderState_ ? renderState_->vertexFormat : 0; }
     bool HasProxy() const override { return false; }
     bool UsesEnvCubemap() override { return false; }
     bool NeedsTangentSpace() override { return false; }
@@ -112,10 +122,10 @@ public:
     void SetMaxLightmapPageID(int pageId) override { maxLightmapPage_ = pageId; }
     int GetMinLightmapPageID() const override { return minLightmapPage_; }
     int GetMaxLightmapPageID() const override { return maxLightmapPage_; }
-    IShader* GetShader() const override { return nullptr; }
+    IShader* GetShader() const override { return shader_; }
     bool IsPrecachedVars() const override { return precachedVars_; }
-    void DrawMesh(VertexCompressionType_t) override {}
-    VertexFormat_t GetVertexUsage() const override { return 0; }
+    void DrawMesh(VertexCompressionType_t compression) override;
+    VertexFormat_t GetVertexUsage() const override { return GetVertexFormat(); }
     bool PerformDebugTrace() override { return debugTrace_; }
     bool NoDebugOverride() const override { return flag(1u << 1); }
     void ToggleSuppression() override { suppressed_ = !suppressed_; }
@@ -158,6 +168,9 @@ private:
     std::unique_ptr<VmtDoc> source_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
+    std::string shaderOverride_;
+    IShader* shader_ = nullptr;
+    std::unique_ptr<ShaderRenderState> renderState_;
     int refCount_ = 0;
     int artificialRefs_ = 0;
     int enumerationId_ = 0;

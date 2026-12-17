@@ -25,6 +25,7 @@ enum MaterialVarFlags : uint32_t {
     MATERIAL_VAR_DEBUG = 1u << 0,
     MATERIAL_VAR_NO_DEBUG_OVERRIDE = 1u << 1,
     MATERIAL_VAR_NO_DRAW = 1u << 2,
+    MATERIAL_VAR_MODEL = 1u << 11,
     MATERIAL_VAR_NOFOG = 1u << 14,
 };
 

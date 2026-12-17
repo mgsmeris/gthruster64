@@ -1,0 +1,34 @@
+// What the shader binding asks of the other parts of the material system. Phase 3 (textures) implements
+// TextureServices; a test supplies stand-ins. MaterialShaderRuntime is what a Material calls to prepare for and
+// perform a draw, implemented by ShaderSystem.
+#pragma once
+#include <cstdint>
+
+#include "gmod/ishader.h"
+
+namespace g64ms {
+
+class Material;
+
+// Textures by name and the mapping of a texture to its shader API handle.
+class TextureServices {
+public:
+    virtual ~TextureServices() = default;
+    // The texture for a material var's name; never null (a missing file gives the error texture).
+    virtual ITexture* load(const char* name, const char* textureGroup, int creationFlags) = 0;
+    virtual ITexture* loadCubeMap(const char* name, int creationFlags) = 0;
+    // The shader API handle of one frame and channel of a texture; 0 when it has none.
+    virtual ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) = 0;
+};
+
+class MaterialShaderRuntime {
+public:
+    virtual ~MaterialShaderRuntime() = default;
+    // InitShaderParams, InitShaderInstance and the snapshots of modulation group 0. Called after the vars are built.
+    virtual void initialiseMaterial(Material& material) = 0;
+    virtual void releaseMaterial(Material& material) = 0;
+    // IMaterialInternal::DrawMesh: runs the passes of the bound material against the mesh the shader API is drawing.
+    virtual void drawMesh(Material& material, int vertexCompression) = 0;
+};
+
+}   // namespace g64ms

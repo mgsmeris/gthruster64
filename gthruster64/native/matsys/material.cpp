@@ -123,10 +123,14 @@ bool Material::buildVars() {
     vars_.clear();
     paramPointers_.clear();
     shaderName_.clear();
+    shader_ = nullptr;
+    renderState_.reset();
     const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
 
     std::string wanted = "Wireframe";
-    if (root == VmtDoc::kNone) {
+    if (!shaderOverride_.empty()) {
+        wanted = shaderOverride_;
+    } else if (root == VmtDoc::kNone) {
         Warn("Shader not specified in material %s\nUsing wireframe instead...\n", name_.c_str());
     } else {
         wanted = std::string(ResolveShaderAlias(source_->node(root).key));
@@ -144,14 +148,19 @@ bool Material::buildVars() {
         if (!def) return false;
     }
     shaderName_ = def->name;
+    shader_ = def->shader;
 
     for (const char* flagName : kFlagVarNames) {
         auto var = std::make_unique<MaterialVar>(flagName, dict_.varSymbol(flagName, true), nullptr);
         var->SetIntValue(0);
         addVar(std::move(var));
     }
-    for (const ShaderParamDef& param : def->params) {
-        if (findOwnVar(param.name)) continue;
+    // A shader indexes params[] by its own parameter numbers, so a real shader's list (it starts with the four flag
+    // vars) is followed position by position, repeated names included.
+    const bool positional = def->params.size() >= kFlagVarCount && equalsNoCase(def->params[0].name, kFlagVarNames[0]);
+    for (size_t index = positional ? kFlagVarCount : 0; index < def->params.size(); ++index) {
+        const ShaderParamDef& param = def->params[index];
+        if (!positional && findOwnVar(param.name)) continue;
         auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
         if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
         addVar(std::move(var));
@@ -292,6 +301,8 @@ void Material::DeleteIfUnreferenced() {
 }
 
 void Material::Uncache(bool preserveVars) {
+    if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
+    renderState_.reset();
     if (!preserveVars) {
         vars_.clear();
         paramPointers_.clear();
@@ -303,10 +314,29 @@ void Material::Uncache(bool preserveVars) {
 void Material::Precache() {
     if (!precachedVars_) PrecacheVars();
     precached_ = precachedVars_;
+    if (precached_ && !renderState_)
+        if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
+}
+
+bool Material::IsTranslucent() {
+    return renderState_ ? (renderState_->flags & kStateTranslucent) != 0 : flag(1u << 21);
+}
+
+void Material::DrawMesh(VertexCompressionType_t compression) {
+    MaterialShaderRuntime* runtime = dict_.shaderRuntime();
+    if (!runtime || !precachedVars_ || flag(MATERIAL_VAR_NO_DRAW)) return;
+    if (!renderState_) Precache();
+    if (renderState_) runtime->drawMesh(*this, compression);
 }
 
 bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {
     if (!source_) return false;
+    precachedVars_ = buildVars();
+    return precachedVars_;
+}
+
+bool Material::useFallbackShader(std::string_view shaderName) {
+    shaderOverride_ = std::string(shaderName);
     precachedVars_ = buildVars();
     return precachedVars_;
 }

@@ -1,0 +1,61 @@
+// ImmediateContext: the part of the render context that binds a material and draws a mesh through sa12 on the
+// calling thread. It is the executor of phase 4 ("mode 0": no queue); the 236-slot IMatRenderContext of the game is
+// built on these calls in the following step (section 4.4 of docs/materialsystem-rewrite.md).
+//
+// The context speaks sa12's own interfaces (IShaderAPI, IShaderDevice), which sa12 serves in GMod's layout.
+#pragma once
+#include <cstdint>
+
+#include "material.h"
+
+class IShaderAPI;
+class IShaderDevice;
+class IMesh;
+
+namespace g64ms {
+
+struct Viewport {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
+class ImmediateContext {
+public:
+    ImmediateContext(IShaderAPI& api, IShaderDevice& device) : api_(api), device_(device) {}
+
+    // Render target (a shader API texture handle; 0 selects the back buffer), viewport, and the matrices of a
+    // pixel-space 2D scene: model and view are identity, projection maps (0,0)-(width,height) to the target with y up.
+    void setRenderTarget(intptr_t colorHandle, intptr_t depthHandle);
+    void setViewport(const Viewport& viewport);
+    void setPixelSpaceMatrices(int width, int height);
+    // Clears the colour, and depth and stencil, of the bound target; width and height are its size.
+    void clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool clearDepth, int width, int height);
+
+    // IMatRenderContext::Bind. The material is precached (shader init and snapshots) when it is not yet.
+    void bind(Material& material);
+    Material* currentMaterial() const { return current_; }
+
+    // The dynamic mesh for the bound material (GetDynamicMesh) and static meshes.
+    IMesh* dynamicMesh();
+    IMesh* createStaticMesh(VertexFormat_t format, const char* textureGroup);
+    void destroyStaticMesh(IMesh* mesh);
+
+    // Binds `material` and draws an axis-aligned quad of two triangles in the current pixel space, filling every
+    // vertex stream the material's format has (white colour, normal +z, texture coordinates 0..1, a tangent frame).
+    void drawQuad(Material& material, float x, float y, float width, float height);
+
+    // Reads the bound render target back as RGBA8; waits for the GPU.
+    void readPixels(int x, int y, int width, int height, uint8_t* rgba);
+
+    uint64_t drawCalls() const { return drawCalls_; }
+
+private:
+    IShaderAPI& api_;
+    IShaderDevice& device_;
+    Material* current_ = nullptr;
+    uint64_t drawCalls_ = 0;
+};
+
+}   // namespace g64ms

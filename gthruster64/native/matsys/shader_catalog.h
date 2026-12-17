@@ -14,8 +14,11 @@ struct ShaderParamDef {
     std::string defaultValue;    // "" leaves the var undefined, otherwise the value as the shader declares it
 };
 
+class IShader;
+
 struct ShaderDef {
     std::string name;
+    IShader* shader = nullptr;   // the shader object in its DLL; null for a catalog made from data
     std::vector<ShaderParamDef> params;
 };
 

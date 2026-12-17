@@ -663,3 +663,29 @@ Each fact below is marked V when the REA call that produced it was preceded by `
 4. The error material's definition (`Wireframe`, `$color [1 0 1]`) is a stand-in; the stock one was not read.
 5. `$fallbackmaterial`, the undecoded conditional tokens, `SetVecComponentValue`, and `CreateMaterial` on a duplicate name need REA against the stock code.
 6. The `NameTable` is single-thread; worker-thread readers (3.2) need a seqlock or a snapshot.
+
+
+## 12. Phase 4 status (first part): shader binding and the immediate draw path
+
+Code: `gthruster64/native/matsys/` (`gmod/ishader.h`, `shader_dll`, `shader_system`, `render_state.h`, `shader_services.h`, `immediate_context`, `drawtest.cpp`). Build and test: `native/build-draw.cmd` (builds sa12 and our files with the SDK headers, runs `obj\drawtest.exe`).
+
+### 12.1 What exists
+
+- `ShaderDll` loads `stdshader_dx9.dll` (its own folder searched for tier0 and vstdlib), asks `CreateInterface("ShaderDLL004")`, connects it with a factory serving `ShaderSystem002`, `MaterialSystemHardwareConfig012`, `VMaterialSystemConfig002` and forwarding the rest (the test forwards `VEngineCvar004` to the game's own vstdlib). `LoadedShaderCatalog` is the `ShaderCatalog` of the loaded shaders (phase 2's open problem 2); a shader's parameter list is read when the shader is first asked for, because walking the table of some stock shaders (screenspace_general family) faults.
+- `ShaderSystem` serves `IShaderSystem` (7 slots; slot 1 is the two-sampler `BindTexture`, MSVC's reverse overload order, from the bodies at 0x480E0 and 0x48110) and `IShaderInit`. Every call into an `IShader` virtual is made under one SRW lock. The shadow pass (`DrawElements` with the shadow object) runs per modulation group; `TakeSnapshot` stores up to 4 snapshots per group (stock: 0x4B3B0); the dynamic pass calls `BeginPass`, and the shader's `DrawSnapshot` runs `RenderPass(pass, count)`, `InvalidateDelayedShaderConstants`, `BeginPass(next)` (stock: 0x48B00). Groups are indexed by `ComputeModulationFlags` (0..31) and made on first use, group 0 at precache.
+- `Material` holds its `IShader*` and `ShaderRenderState`, reports vertex format and translucency from the snapshots, and `DrawMesh` (slot 72) calls the shader system. `Precache` runs `InitShaderParams`, the fallback chain, `InitShaderInstance`, group 0. A real shader's parameter list is followed position by position (it indexes `params[]` by its own numbers).
+- `ImmediateContext`: render target, matrices of a pixel space (y up), clear, `bind`, dynamic and static meshes, `drawQuad`, `readPixels`, all through sa12's `IShaderAPI`/`IShaderDevice`.
+- Interfaces for the parallel work: `TextureServices` (load by name, cube maps, `ITexture*` to shader API handle) for phase 3; the shader entry points above for `g64shaders` (a DLL that exports `ShaderDLL004` loads through `ShaderSystem::loadShaderDll` as is).
+
+### 12.2 Test result (RTX 3060, validation layer on)
+
+36 real materials of 7 shaders (LightmappedGeneric, LightmappedReflective, UnlitGeneric, UnlitTwoTexture, VertexLitGeneric, WorldVertexTransition, Sprite) bound and drawn into a 512x512 target: 27 quads, 27 passes expected, 27 draws in sa12, 0 skipped, no validation errors, `Material::IsTranslucent` equals sa12's `IsTranslucent` over every snapshot, textures reach sa12 through `IShaderSystem::BindTexture`. The snapshots carry the states the shaders ask for (blend, depth write, sampler masks, shader names: logged by sa12).
+
+### 12.3 Open
+
+1. Pixel values are not compared against stock: most quads are black (no lightmap, lights or real textures: stand-in textures are 4x4 solids), so the test shows that draws happen with the right states, not that colours are right.
+2. Shaders of materials/dev (full-screen effects: screenspace_general, Sample4x4, ...) fault inside the stock DLL with the stand-in textures (null texture var read); not drawn.
+3. The per-material `CBasePerMaterialContextData` the shader allocates is not released (its release method is not mapped).
+4. `IsVertexLit` is approximated by `$model`; the stock rule was not read (the REA session was switched by another agent during the query).
+5. Proxies (`Bind` runs them in stock), `IMatRenderContext` slots, lightmaps, `IShaderUtil` for sa12 (the test connects sa12 without it), hardware config forwarding, modes and cvars of phase 4 are not done.
+6. `MaterialSystem_Config_t` of the SDK is 128 bytes, GMod's 124: the test passes the SDK struct; the shaders only read fields inside the first 124 bytes (not verified field by field).

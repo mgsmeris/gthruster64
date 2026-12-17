@@ -54,6 +54,9 @@ public:
     uint16_t varSymbol(std::string_view name, bool create);
 
     const ShaderCatalog& shaders() const { return shaders_; }
+    // The shader binding that prepares and draws materials; null in a test that only reads files.
+    void setShaderRuntime(MaterialShaderRuntime* runtime) { runtime_ = runtime; }
+    MaterialShaderRuntime* shaderRuntime() const { return runtime_; }
     const MaterialConditions& conditions() const { return conditions_; }
     const MaterialDictStats& stats() const { return stats_; }
 
@@ -73,6 +76,7 @@ private:
     std::vector<MaterialHandle> freeHandles_;
     std::vector<std::string> missing_;
     std::unordered_map<std::string, uint16_t> varSymbols_;
+    MaterialShaderRuntime* runtime_ = nullptr;
     Material* error_ = nullptr;
     size_t live_ = 0;
     MaterialDictStats stats_;
