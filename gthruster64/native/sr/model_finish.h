@@ -76,6 +76,39 @@ struct FinishResult {
     bool resident = false;                       // every geometry reports resident
 };
 
+// The steps finishModel() is made of. The asynchronous build (model_build.h) runs them in pieces: materials on the game
+// thread a few at a time, geometry jobs on workers, publication on the game thread.
+
+// Resolves texture `texture` of the model (game thread) and adds the header flag bits it sets to `*headerFlags`.
+MaterialInfo resolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, uint32_t* headerFlags);
+
+// One vertex buffer of the model: the groups of one LOD that share a vertex format.
+struct GeometryJob {
+    int lod = 0;
+    VertexFormat format = 0;
+    std::vector<uint32_t> groups;        // indices into LodData::groups
+};
+
+// What a geometry job leaves for publication.
+struct GeometryOutput {
+    GeometryHandle handle = kNoGeometry;
+    GeometryBlob blob;                   // bytes moved into the service; groups and ranges kept
+    uint64_t vertexBytes = 0, indexBytes = 0;
+    bool ok = false;
+    std::string error;
+};
+
+// Groups the LODs' groups by the format their materials ask for. Reads only data and `infos` (one per texture), so any thread.
+std::vector<GeometryJob> planGeometry(const MdlView& mdl, const ModelData& data, const std::vector<MaterialInfo>& infos);
+
+// Packs and creates one geometry. Reads `data`, calls the service (any thread), writes only `*output`.
+void runGeometryJob(const ModelData& data, const GeometryJob& job, GeometryService& geometry, GeometryOutput* output);
+
+// Fills `hardwareData` from the finished jobs (`outputs[i]` belongs to `jobs[i]`). `data` is consumed. On failure the
+// geometry of every output is released and nothing is left behind.
+bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<MaterialInfo>& infos, const std::vector<GeometryJob>& jobs,
+                  std::vector<GeometryOutput>&& outputs, GeometryService& geometry, StudioHardwareData* hardwareData, FinishResult* result, std::string* error);
+
 // Creates the geometry of `data` (consumed) and fills `hardwareData`. Returns false with a reason and leaves nothing
 // behind on failure. `mdl` is the model's header file; `data` comes from prepareModel() on the same files.
 bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials, GeometryService& geometry,

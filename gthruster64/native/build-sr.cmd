@@ -12,6 +12,10 @@ cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\io.cpp f
 echo built sr
 cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\modeltest.exe /link synchronization.lib || exit /b 1
 echo built modeltest
+cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp fs\vpk.cpp fs\io.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
+echo built asynctest
 obj\srtest.exe %*
 if errorlevel 1 exit /b 1
 obj\modeltest.exe
+if errorlevel 1 exit /b 1
+obj\asynctest.exe
