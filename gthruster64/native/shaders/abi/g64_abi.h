@@ -195,6 +195,23 @@ struct WaterCheapMaterial
 };
 G64_STATIC_ASSERT_SIZE(WaterCheapMaterial, 16 * 4);
 
+// ---- Refract ----
+#define G64_REFRACT_TEXTURE_NORMALMAP2 1
+#define G64_REFRACT_TEXTURE_SOURCE 2     // the material's $basetexture, or the frame buffer copy
+#define G64_REFRACT_TEXTURE_NORMALMAP 3
+#define G64_REFRACT_TEXTURE_ENVMAP 4     // cube
+#define G64_REFRACT_TEXTURE_TINT 5
+
+struct RefractMaterial
+{
+    float4 refractTint;       // rgb linear
+    float4 envmapTint;        // rgb linear
+    float4 controls;          // x $envmapcontrast, y $envmapsaturation, z $refractamount
+    float4 bumpTransform[2];
+    float4 bumpTransform2[2];
+};
+G64_STATIC_ASSERT_SIZE(RefractMaterial, 16 * 7);
+
 // ---- LightmappedGeneric and WorldVertexTransition ----
 #define G64_LMG_TEXTURE_BASE 0
 #define G64_LMG_TEXTURE_LIGHTMAP 1

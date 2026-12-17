@@ -118,12 +118,14 @@ enum class BlendMode : uint8_t
     Add,              // one, one
     InvAlphaAdd,      // 1 - src alpha, one (second pass of kRenderTransAlphaAdd)
     PremultipliedAlpha,   // one, 1 - src alpha
+    InverseAlpha,         // 1 - src alpha, src alpha (the masked refraction)
 };
 
 enum class FogMode : uint8_t { FogColor, Black };
 
 // FrameBufferDepth: the frame buffer copy whose alpha channel holds the scene depth (the stock TEXTURE_FRAME_BUFFER_FULL_DEPTH).
-enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal, Grey, FrameBufferDepth };
+// FrameBuffer: the copy of the frame buffer that refractive materials sample (the stock TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0).
+enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal, Grey, FrameBufferDepth, FrameBuffer };
 
 struct TextureBinding
 {
@@ -146,7 +148,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11, Refract = 12 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant

@@ -247,6 +247,7 @@ enum Pool : uint64_t
     PoolCookie,        // the flashlight's spotlight texture
     PoolShadowDepth,   // r is the depth the flashlight's depth pass stored
     PoolNoise,         // the shadow filter's rotation: r and g are the cosine and sine of an angle
+    PoolBumpSolid,     // normal map with an opaque alpha channel
     PoolNormalizeCube, // the stock signed normalisation cube map (TEXTURE_NORMALIZATION_CUBEMAP_SIGNED), read as SNORM
     PoolCount,
 };
@@ -331,6 +332,10 @@ std::vector<Image> MakePool()
     pool[PoolShadowDepth] = MakeShadowDepthImage(32);
     pool[PoolNoise] = MakeRotationNoiseImage(8);
     pool[PoolNormalizeCube] = MakeNormalizationCube(32);
+    pool[PoolBumpSolid] = MakeNormalImage(32, 4, false);
+    pool[PoolBumpSolid].translucent = false;
+    for (uint32_t& texel : pool[PoolBumpSolid].pixels)
+        texel |= 0xFF000000u;
     pool[PoolNone] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolWhite] = { 1, 1, 1, { 0xFFFFFFFFu }, false };
     pool[PoolBlack] = { 1, 1, 1, { 0xFF000000u }, false };
@@ -558,6 +563,7 @@ D3D12_BLEND_DESC BlendDesc(g64::BlendMode mode, bool alphaWrite)
     case g64::BlendMode::Add:         rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ONE; break;
     case g64::BlendMode::InvAlphaAdd: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_ONE; break;
     case g64::BlendMode::PremultipliedAlpha: rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA; break;
+    case g64::BlendMode::InverseAlpha: rt.SrcBlend = D3D12_BLEND_INV_SRC_ALPHA; rt.DestBlend = D3D12_BLEND_SRC_ALPHA; break;
     default:                          rt.SrcBlend = D3D12_BLEND_ONE; rt.DestBlend = D3D12_BLEND_ZERO; break;
     }
     // Direct3D 9 blends the alpha channel with the colour factors.
@@ -1006,6 +1012,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
                     case g64::StandardTexture::Lightmap: pool = PoolLightmap; break;
                     case g64::StandardTexture::FlatNormal: pool = PoolFlatBump; break;
                     case g64::StandardTexture::FrameBufferDepth: pool = PoolBase; break;   // its alpha ramp stands in for the scene depth
+                    case g64::StandardTexture::FrameBuffer: pool = PoolBase2; break;
                     default: pool = PoolWhite; break;
                     }
                 }
@@ -2153,6 +2160,81 @@ std::vector<ReferencePass> WaterReference(const WaterSpec& s)
     return passes;
 }
 
+// Refract: refract.cpp and refract_dx9_helper.cpp. Without a $basetexture the stock shader refracts the frame buffer copy.
+struct RefractSpec
+{
+    std::string name;
+    uint64_t normalMap = PoolBumpSolid, base = 0;
+    bool model = false, normal2 = false, blur = false, fade = false, envmap = false, tintTexture = false, masked = false;
+    bool colorModulate = false, additive = false;
+    float amount = 0.08f, tint[3] = { 0.8f, 0.9f, 1.0f }, envmapTint[3] = { 0.9f, 0.7f, 1.0f }, contrast = 0, saturation = 1, alpha = 1;
+    float bumpTransform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    float bumpTransform2[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    g64::BlendMode expectBlend = g64::BlendMode::None;
+    Environment env;
+};
+
+g64::MaterialParams RefractParams(const g64::IShader& shader, const RefractSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, "normalmap", s.normalMap, images);
+    if (s.normal2) SetTexture(p, "normalmap2", PoolBump2, images);
+    if (s.base) SetTexture(p, "basetexture", s.base, images);
+    if (s.envmap) SetTexture(p, "envmap", PoolEnvmap, images);
+    if (s.tintTexture) SetTexture(p, "refracttinttexture", PoolDetail, images);
+    SetParam(p, "model", { s.model ? 1.0f : 0.0f });
+    SetParam(p, "bluramount", { s.blur ? 1.0f : 0.0f });
+    SetParam(p, "fadeoutonsilhouette", { s.fade ? 1.0f : 0.0f });
+    SetParam(p, "masked", { s.masked ? 1.0f : 0.0f });
+    SetParam(p, "vertexcolormodulate", { s.colorModulate ? 1.0f : 0.0f });
+    SetParam(p, "additive", { s.additive ? 1.0f : 0.0f });
+    SetParam(p, "refractamount", { s.amount });
+    SetParam(p, "refracttint", { s.tint[0], s.tint[1], s.tint[2] });
+    SetParam(p, "envmaptint", { s.envmapTint[0], s.envmapTint[1], s.envmapTint[2] });
+    SetParam(p, "envmapcontrast", { s.contrast });
+    SetParam(p, "envmapsaturation", { s.saturation });
+    SetParam(p, "alpha", { s.alpha });
+    if (!IsIdentity(s.bumpTransform)) SetTransform(p, "bumptransform", s.bumpTransform);
+    if (!IsIdentity(s.bumpTransform2)) SetTransform(p, "bumptransform2", s.bumpTransform2);
+    return p;
+}
+
+std::vector<ReferencePass> RefractReference(const RefractSpec& s)
+{
+    ReferencePass r;
+    r.vsFile = "Refract_vs20.fxc";
+    r.psFile = "refract_ps2x.fxc";
+    r.tangentUserData = s.model;
+    r.vsDefines = { Flag("MODEL", s.model), Flag("COLORMODULATE", s.colorModulate), Flag("SKINNING", s.model && s.env.skinned), "COMPRESSED_VERTS=0", "DOWATERFOG=0" };
+    r.psDefines = { Flag("BLUR", s.blur), Flag("FADEOUTONSILHOUETTE", s.fade), Flag("CUBEMAP", s.envmap), Flag("REFRACTTINTTEXTURE", s.tintTexture),
+                    Flag("MASKED", s.masked), Flag("COLORMODULATE", s.colorModulate), Flag("SECONDARY_NORMAL", s.normal2), "NORMAL_DECODE_MODE=0",
+                    "SHADER_SRGB_READ=0", "CONVERT_TO_SRGB=0", DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0),
+                    Flag("WRITE_DEPTH_TO_DESTALPHA", s.env.depthToAlpha) };
+    SetCommonVertexConstants(r.vs);
+    for (int k = 0; k < 2; k++)
+    {
+        SetRegister(r.vs, 49 + k, s.bumpTransform[4 * k], s.bumpTransform[4 * k + 1], s.bumpTransform[4 * k + 2], s.bumpTransform[4 * k + 3]);
+        SetRegister(r.vs, 51 + k, s.bumpTransform2[4 * k], s.bumpTransform2[4 * k + 1], s.bumpTransform2[4 * k + 2], s.bumpTransform2[4 * k + 3]);
+    }
+    SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), 1);
+    SetRegister(r.ps, 1, Linear(s.tint[0]), Linear(s.tint[1]), Linear(s.tint[2]), 1);
+    SetRegister(r.ps, 2, s.contrast, s.contrast, s.contrast, s.contrast);
+    SetRegister(r.ps, 3, s.saturation, s.saturation, s.saturation, s.saturation);
+    SetRegister(r.ps, 5, s.amount, s.amount, 0, 0);
+    SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], 0);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetReferenceFog(r, s.env, 12, BlendIsAdditive(s.expectBlend));
+    r.textures.push_back({ 2, s.base ? s.base : PoolBase2, true, false });
+    r.textures.push_back({ 3, s.normalMap, false, false });
+    if (s.normal2) r.textures.push_back({ 1, PoolBump2, false, false });
+    if (s.envmap) r.textures.push_back({ 4, PoolEnvmap, true, true });
+    if (s.tintTexture) r.textures.push_back({ 5, PoolDetail, true, false });
+    r.blend = s.expectBlend;
+    // The destination alpha is written when neither the normal map, the base texture nor the mask uses the alpha channel.
+    r.alphaWrite = s.normalMap != PoolBump && s.base != PoolBase && !s.masked;
+    return { r };
+}
+
 // ---------------------------------------------------------------------------- comparison
 
 struct Comparison
@@ -2262,6 +2344,7 @@ bool CheckAbi()
     expect("GenericMaterial", sizeof(g64::GenericMaterial), 16 * 12);
     expect("WaterMaterial", sizeof(g64::WaterMaterial), 16 * 7);
     expect("WaterCheapMaterial", sizeof(g64::WaterCheapMaterial), 16 * 4);
+    expect("RefractMaterial", sizeof(g64::RefractMaterial), 16 * 7);
     return ok;
 }
 
@@ -2426,6 +2509,31 @@ int main(int argc, char** argv)
             for (const WaterSpec& spec : waters)
                 run(spec.name, "Water", WaterParams(water, spec, scene.images), WaterReference(spec),
                     spec.ExpensivePass() ? BlendMode::None : (spec.forceCheap ? BlendMode::None : BlendMode::Alpha), spec.env, int(spec.tolerance));
+        }
+
+
+        {
+            std::vector<RefractSpec> refractions;
+            RefractSpec f;
+            using g64::BlendMode;
+            f.name = "refract_plain_solid_normal"; refractions.push_back(f);
+            f = {}; f.name = "refract_translucent_normal_fade_fog"; f.normalMap = PoolBump; f.fade = true; f.expectBlend = BlendMode::Alpha; f.env.fog = Environment::Fog::Range; refractions.push_back(f);
+            f = {}; f.name = "refract_blur_fade_depth_alpha"; f.blur = true; f.fade = true; f.env.depthToAlpha = true; refractions.push_back(f);
+            f = {}; f.name = "refract_envmap_second_normal"; f.normalMap = PoolBump; f.envmap = true; f.normal2 = true; f.contrast = 0.6f; f.saturation = 0.4f;
+            f.bumpTransform[0] = 2; f.bumpTransform2[5] = 1.5f; f.bumpTransform2[7] = 0.1f; refractions.push_back(f);
+            f = {}; f.name = "refract_tint_texture_vertex_modulate"; f.normalMap = PoolBump; f.tintTexture = true; f.colorModulate = true; f.base = PoolBase;
+            f.expectBlend = BlendMode::Alpha; refractions.push_back(f);
+            f = {}; f.name = "refract_masked"; f.masked = true; f.base = PoolBase; f.expectBlend = BlendMode::InverseAlpha; f.env.fog = Environment::Fog::Range; refractions.push_back(f);
+            f = {}; f.name = "refract_model"; f.model = true; f.fade = true; refractions.push_back(f);
+            f = {}; f.name = "refract_model_skinned_envmap"; f.model = true; f.env.skinned = true; f.envmap = true; f.fade = true; f.normal2 = true; refractions.push_back(f);
+            f = {}; f.name = "refract_model_skinned_plain"; f.model = true; f.env.skinned = true; refractions.push_back(f);
+            f = {}; f.name = "refract_model_skinned_fade"; f.model = true; f.env.skinned = true; f.fade = true; refractions.push_back(f);
+            f = {}; f.name = "refract_model_skinned_envmap_only"; f.model = true; f.env.skinned = true; f.envmap = true; refractions.push_back(f);
+            f = {}; f.name = "refract_model_envmap_only"; f.model = true; f.envmap = true; refractions.push_back(f);
+            f = {}; f.name = "refract_additive_height_fog"; f.normalMap = PoolBump; f.additive = true; f.expectBlend = BlendMode::AlphaAdd; f.env.fog = Environment::Fog::Height; refractions.push_back(f);
+            const g64::IShader& refract = *library->Find("Refract");
+            for (const RefractSpec& spec : refractions)
+                run(spec.name, "Refract", RefractParams(refract, spec, scene.images), RefractReference(spec), spec.expectBlend, spec.env);
         }
 
         {
