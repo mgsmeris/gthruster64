@@ -311,6 +311,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const LightingState lighting = lightingOf(info);
     args.lighting = &lighting;
+    args.colorMeshes = info.colorMeshes;
     drawer_->drawModel(context_, args, nullptr);
 }
 

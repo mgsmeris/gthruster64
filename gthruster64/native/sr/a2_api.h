@@ -50,12 +50,26 @@ struct ShadowState {
     float worldToTexture[16] = {};
 };
 
+// The per vertex lighting a static prop carries (stock DrawModelInfo's colour meshes): a second vertex stream, one colour per vertex
+// of the mesh being drawn, from a mesh the engine owns, at `vertexOffsetInBytes` into it (several props share one pooled buffer).
+// A prop with a baked lightmap texture brings it along for the bumped shaders.
+struct ColorStream {
+    void* mesh = nullptr;
+    void* lightmap = nullptr;
+    void* lightmapData = nullptr;
+    int32_t vertexOffsetInBytes = 0;
+    int32_t vertexCount = 0;
+};
+
 // Commands of one draw. A sub-stream runs inside a state scope: whatever it changes is restored when it ends.
 class SubStream {
 public:
     virtual ~SubStream() = default;
     virtual void setLighting(const Vec4* ambientCube, int lightCount, const LightDesc* lights) = 0;   // six cube colours, then the local lights
     virtual void setEyeParams(const EyeShaderParams& params) = 0;
+    // The colour stream for the draws that follow until it is set again; null returns to the lighting of the context. A backend
+    // without per vertex lighting leaves the call out and the prop is lit by its ambient cube alone.
+    virtual void setColorStream(const ColorStream* stream) { (void)stream; }
     virtual void setShadow(const ShadowState* shadow) = 0;                      // null ends the pass
     virtual void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) = 0;
     virtual void bind(BindToken token) = 0;

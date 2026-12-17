@@ -18,7 +18,7 @@
 
 namespace sr::fake {
 
-enum class OpCode : uint8_t { Bind, Color, ModelMatrix, Palette, BoneMap, BoneWeights, Draw, Morph, Lighting, EyeParams, Shadow, Dynamic, EndDraw };
+enum class OpCode : uint8_t { Bind, Color, ModelMatrix, Palette, BoneMap, BoneWeights, Draw, Morph, Lighting, EyeParams, Shadow, Dynamic, ColorStream, EndDraw };
 
 struct Op {
     OpCode code{};
@@ -44,6 +44,9 @@ public:
         push({OpCode::Lighting, hash, 0, static_cast<uint32_t>(lightCount)});
     }
     void setEyeParams(const EyeShaderParams& params) override { push({OpCode::EyeParams, hashBytes(&params, sizeof params)}); }
+    void setColorStream(const ColorStream* stream) override {
+        push({OpCode::ColorStream, stream ? reinterpret_cast<uint64_t>(stream->mesh) : 0, stream ? static_cast<uint64_t>(stream->vertexOffsetInBytes) : 0, stream ? static_cast<uint32_t>(stream->vertexCount) : 0});
+    }
     void setShadow(const ShadowState* shadow) override {
         push({OpCode::Shadow, shadow ? hashBytes(shadow->worldToTexture, sizeof shadow->worldToTexture) : 0, shadow ? reinterpret_cast<uint64_t>(shadow->flashlightState) : 0});
     }

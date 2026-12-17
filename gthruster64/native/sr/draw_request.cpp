@@ -69,6 +69,10 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
         if (!request.binds[b]) continue;
         if (!shadowPass) stream.bind(request.binds[b]);
         const MeshSpan& span = geometry.meshes[request.meshIds[b]];
+        if (request.colorStreams && !shadowPass) {
+            const ColorStream& colors = request.colorStreams[request.meshIds[b]];
+            stream.setColorStream(colors.mesh ? &colors : nullptr);
+        }
         for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
             const HwGroup& group = geometry.groups[g];
             const GeometryHandle handle = geometry.geometries[group.geometry];
@@ -93,6 +97,7 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
             }
         }
     }
+    if (request.colorStreams && !shadowPass) stream.setColorStream(nullptr);
 }
 
 // The decals the draw shows, each with the bind prepared for it on the game thread. A decal vertex names palette slots of the draw.
@@ -242,6 +247,14 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->numShadows = static_cast<int>(shadowBinds.size());
     request->shadowBinds = copyToArena(front_, shadowBinds.data(), shadowBinds.size());
     request->shadowStates = copyToArena(front_, shadowStates.data(), shadowStates.size());
+    if (args.colorMeshes && (args.passes & kPassModel)) {
+        std::vector<ColorStream> colorStreams(geometry.meshes.size());
+        for (size_t mesh = 0; mesh < colorStreams.size(); ++mesh) {
+            const ColorMeshInfo& source = args.colorMeshes[mesh];
+            colorStreams[mesh] = {source.mesh, source.lightmap, source.lightmapData, source.vertexOffsetInBytes, source.vertexCount};
+        }
+        request->colorStreams = copyToArena(front_, colorStreams.data(), colorStreams.size());
+    }
     request->slot = front_.reserveOrdered();
 
     ++model->framePins;

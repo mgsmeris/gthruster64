@@ -365,6 +365,50 @@ int main(int argc, char** argv) {
         check(wrong == 0, "the meshes drawn for a body and skin equal the .mdl's");
     }
 
+    // Static prop colour meshes: each drawn mesh gets the stream of its own index in the LOD, and the draws that follow return to the context's lighting.
+    {
+        fake::FakeRenderFront front;
+        test::ThreadPool pool(1, 0);
+        StudioDrawer drawer(front, pool, StudioDrawer::Mode::Inline);
+        StudioContext context;
+        size_t props = 0, wrong = 0;
+        for (auto& model : models) {
+            HardwareModel* hw = hardwareModelOf(&model->hardware);
+            const size_t numMeshes = hw->lodGeometry[static_cast<size_t>(model->hardware.rootLod)].meshes.size();
+            std::vector<ColorMeshInfo> colors(numMeshes);
+            for (size_t mesh = 0; mesh < numMeshes; ++mesh) {
+                colors[mesh].mesh = reinterpret_cast<void*>(0x1000 + mesh);
+                colors[mesh].vertexOffsetInBytes = static_cast<int32_t>(mesh * 16);
+                colors[mesh].vertexCount = static_cast<int32_t>(mesh + 1);
+            }
+            std::vector<BoneMatrix> bones(static_cast<size_t>(hw->numBones));
+            DrawArgs args;
+            args.hardware = &model->hardware;
+            args.lod = model->hardware.rootLod;
+            args.bones = bones.data();
+            args.numBones = static_cast<int>(bones.size());
+            args.colorMeshes = colors.data();
+            if (!drawer.drawModel(context, args, nullptr)) continue;
+            front.presentFrame();
+            front.executeFrames();
+            ++props;
+            size_t streams = 0, resets = 0;
+            bool ordered = true;
+            uint64_t lastMesh = 0;
+            for (const Op& op : front.frames.back()) {
+                if (op.code != OpCode::ColorStream) continue;
+                if (op.a == 0) { ++resets; continue; }
+                ++streams;
+                ordered = ordered && op.a > lastMesh && op.b == (op.a - 0x1000) * 16 && op.c == op.a - 0x1000 + 1;
+                lastMesh = op.a;
+            }
+            wrong += !(ordered && streams > 0 && resets == 1);
+            drawer.releaseFinishedFrames(nullptr);
+        }
+        printf("colour meshes: %zu static props, %zu with a wrong colour stream sequence\n", props, wrong);
+        check(props > 0 && wrong == 0, "each mesh of a prop draws with its own colour stream, then the stream is released");
+    }
+
     // Modes.
     std::vector<StudioHardwareData> hardware;
     for (auto& model : models) hardware.push_back(model->hardware);

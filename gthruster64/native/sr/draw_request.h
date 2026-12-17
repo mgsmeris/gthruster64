@@ -45,6 +45,7 @@ struct DrawArgs {
     std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
     const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
     int numShadows = 0;
+    const ColorMeshInfo* colorMeshes = nullptr;        // a static prop's per vertex lighting, one entry per mesh of the LOD
 };
 
 struct DrawResults {
@@ -71,6 +72,7 @@ struct DrawRequest {
     const ShadowState* shadowStates = nullptr;  // copies in the frame arena
     const BindToken* shadowBinds = nullptr;
     int numShadows = 0;
+    const ColorStream* colorStreams = nullptr;  // one per mesh of the LOD (copies in the frame arena); null when the draw has none
 };
 
 // Records one draw. Reads only `request`; safe on any thread.
