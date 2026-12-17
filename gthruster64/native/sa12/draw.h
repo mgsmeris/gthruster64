@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <vector>
 #include "aa.h"
+#include "ssao.h"
+#include "tonemap.h"
 #include "quality.h"
 
 namespace sa12
@@ -63,6 +65,10 @@ struct DrawState
 // What a pipeline is made from, in plain bytes (hashed and stored as such, so it is zeroed before
 // it is filled): the pass's state, the dynamic combos and their options, the vertex format,
 // topology, cull mode and target formats.
+// PipelineUse::shadowMask also records, in its top bit, that the shadow compares were filtered
+// (gfx_soft_shadows): the warm-up then makes that shader variant. The samplers use the low 16 bits.
+constexpr uint32_t UseSoftShadows = 1u << 31, UseShadowSamplers = 0xFFFF;
+
 struct PipelineUse
 {
     Snapshot s;                     // as drawn: the snapshot with the overrides, without the stencil and alpha refs
@@ -152,6 +158,9 @@ public:
     // image-quality options (quality.h); with all of them off the renderer draws as the reference does
     ImageQuality quality;
     EdgeSmoother smoother;
+    AmbientOcclusion ssao;
+    Tonemapper tonemapper;
+    SceneProjection sceneProjection;      // of the latest scene draw to the back buffer (ShaderApi::TrackSceneBoundary)
     // the self-test's check: every draw's constant buffers compared with the register file
     bool verifyConstants = false;
     uint64_t verifyChecked = 0, verifyBad = 0;
@@ -270,7 +279,7 @@ public:
     {
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
-        blitRoot.Reset(); blitPsos.clear(); smoother.Release();
+        blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
 
@@ -536,6 +545,7 @@ public:
             {
                 po.alphaFunc = AlphaFunc(s);
                 po.shadowMask = shadowMask = st.tex ? st.tex->depthMask : 0;
+                if (quality.softShadows && shadowMask) { po.softShadows = 1; shadowMask |= UseSoftShadows; }
                 ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
                 if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
             }
@@ -664,6 +674,19 @@ public:
         bool done = smoother.Apply(*frame, retire);
         generation = ~0ull;
         return done;
+    }
+
+    // The passes over the finished scene that are on, in this order: ambient occlusion (from the
+    // depth buffer, so before anything clears it), the HDR curve on the picture occlusion darkened,
+    // and edge smoothing of the result. `hdr`: the map has HDR lighting. Their own bindings replace
+    // the draw path's. A pass that fails stays off; the caller reads its error.
+    void FinishScene(bool hdr)
+    {
+        if (quality.ssao && frame->depthReadable)
+            ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), DXGI_FORMAT_R24_UNORM_X8_TYPELESS, D3D12_RESOURCE_STATE_DEPTH_WRITE });
+        if (quality.hdrTonemap && hdr) tonemapper.Apply(*frame, retire);
+        if (quality.antiAlias) smoother.Apply(*frame, retire);
+        generation = ~0ull;
     }
 
     // A scaled or format-converting copy: one triangle sampling src's rect into dst's rect.

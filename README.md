@@ -154,6 +154,9 @@ The defaults are the recommended settings, and most people never need to change 
 | Sharper distant textures | `gfx_mip_bias` | Off | Needs the DirectX 12 renderer; a finer mip level for world and model textures |
 | Smooth edges | `gfx_aa` | Off | Needs the DirectX 12 renderer; anti-aliasing of the scene, not of the interface |
 | Sharper flashlight shadows | `gfx_shadow_res` | Off | Needs the DirectX 12 renderer; flashlight shadow maps of 2048 pixels |
+| Ambient occlusion | `gfx_ssao` | Off | Needs the DirectX 12 renderer; darker corners and creases from the scene's depth |
+| Soft flashlight shadows | `gfx_soft_shadows` | Off | Needs the DirectX 12 renderer; filtered edges on flashlight and projected texture shadows |
+| Filmic HDR look | `gfx_hdr_tonemap` | Off | Needs the DirectX 12 renderer; a film-style curve on maps with HDR lighting |
 | Lua cleanup on a second thread | `gc_worker` | Off | Experimental; needs `lua_vm` and `gc_pacing` |
 
 The three report settings (`diag_jit`, `diag_file_opens`, `shadow_stats`) only write extra information to the log. Two of them cost performance, so leave them off unless you are investigating something.

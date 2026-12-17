@@ -792,6 +792,7 @@ public:
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
+        frame.wantReadableDepth = g_quality.ssao;
         if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
         {
             Say("shaderapi12: %s", why);
@@ -886,7 +887,7 @@ public:
             }
         } presentEnd{ render.prof, pt0 };
         ReportFrameCost();
-        if (render.quality.antiAlias) EndFrameSmoothing();
+        if (render.quality.ScenePasses()) EndFrameScene();
         if (render.quality.shadowRes && !shadowMapRaised) RaiseShadowMapSize();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
@@ -911,21 +912,22 @@ public:
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
     }
-    // gfx_aa: the scene is smoothed once a frame, before the first draw of the interface (smoothedScene
-    // is set by ShaderApi::SmoothBeforeInterface). A frame with scene draws and no interface draws
-    // is smoothed here, before it is presented.
-    bool sceneDrawn = false, sceneSmoothed = false;
-    void SmoothScene()
+    // The passes over the scene (gfx_ssao, gfx_hdr_tonemap, gfx_aa) run once a frame, before the first draw
+    // of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
+    // and no interface draws gets them here, before it is presented.
+    bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
+    void FinishScene()
     {
-        sceneSmoothed = true;
-        if (render.SmoothBackBuffer()) return;
-        Say("shaderapi12: %s; edge smoothing is off", render.smoother.error.c_str());
-        render.quality.antiAlias = false;
+        sceneFinished = true;
+        render.FinishScene(sceneHdr);
+        if (!render.ssao.Error().empty()) { Say("shaderapi12: %s; ambient occlusion is off", render.ssao.Error().c_str()); render.quality.ssao = false; }
+        if (!render.tonemapper.Error().empty()) { Say("shaderapi12: %s; the HDR curve is off", render.tonemapper.Error().c_str()); render.quality.hdrTonemap = false; }
+        if (!render.smoother.error.empty()) { Say("shaderapi12: %s; edge smoothing is off", render.smoother.error.c_str()); render.quality.antiAlias = false; }
     }
-    void EndFrameSmoothing()
+    void EndFrameScene()
     {
-        if (sceneDrawn && !sceneSmoothed) SmoothScene();
-        sceneDrawn = sceneSmoothed = false;
+        if (sceneDrawn && !sceneFinished) FinishScene();
+        sceneDrawn = sceneFinished = false;
     }
     // gfx_shadow_res: once the client has registered its flashlight depth ConVar, its size is raised
     // (quality.h). The client makes its shadow textures again at the new size.
@@ -1296,7 +1298,7 @@ public:
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
         LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
         pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
-        if (device->render.quality.antiAlias) SmoothBeforeInterface();
+        if (device->render.quality.ScenePasses()) TrackSceneBoundary();
         {
             // targets and texture states as the last pass left them while nothing they come
             // from changed: bindings (texVersion), the list, and every resource state
@@ -1508,16 +1510,23 @@ public:
     {
         if (n >= 0 && n < 16 && !stageBorder[n]) { stageBorder[n] = 1; texVersion++; }
     }
-    // gfx_aa: what this draw is says where the scene ends. Scene draws to the back buffer (perspective
-    // projection) mark it as drawn; the first interface draw after that finds it finished.
-    void SmoothBeforeInterface()
+    // The scene passes: what this draw is says where the scene ends. Scene draws to the back buffer
+    // (perspective projection) mark it as drawn and give the projection the depth buffer is read with;
+    // the first interface draw after that finds the scene finished. The view model is drawn with a
+    // depth range of 0 to 0.1 and its projection is not the scene's, so it does not give one.
+    void TrackSceneBoundary()
     {
         Device& d = *device;
-        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneSmoothed) return;
-        switch (ClassifyProjection(xf.Top(Transforms::Projection).m))
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneFinished) return;
+        const M4& projection = xf.Top(Transforms::Projection);
+        switch (ClassifyProjection(projection.m))
         {
-        case DrawKind::Scene: d.sceneDrawn = true; break;
-        case DrawKind::Interface: if (d.sceneDrawn) d.SmoothScene(); break;
+        case DrawKind::Scene:
+            d.sceneDrawn = true;
+            if (!viewportSet || viewport.m_flMaxZ >= 1.0f) d.render.sceneProjection = SceneProjection::Of(projection.m);
+            d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
+            break;
+        case DrawKind::Interface: if (d.sceneDrawn) d.FinishScene(); break;
         case DrawKind::Other: break;
         }
     }
@@ -2970,10 +2979,13 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
-// gfx_aniso, gfx_aa, gfx_mip_bias and gfx_shadow_res; applied to the device made next and the current one
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes)
+// The image-quality switches (gfx_aniso, gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
+// gfx_hdr_tonemap); applied to the device made next and the current one. The depth buffer is made
+// readable for gfx_ssao when the swap chain's buffers are made, so that switch reaches the buffer at the next mode change.
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap)
 {
-    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes };
+    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap };
+    sa12::s_dev.frame.wantReadableDepth = ssao;
     sa12::s_dev.render.quality = sa12::g_quality;
     sa12::s_dev.render.samplerGeneration++;          // each texture makes its sampler again
     sa12::s_api.SamplerSettingsChanged();
@@ -2993,6 +3005,61 @@ extern "C" bool Sa12SmoothBackBuffer()
     sa12::ApiLock lock;
     bool done = sa12::s_dev.render.SmoothBackBuffer();
     if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.smoother.error.c_str());
+    return done;
+}
+// ... the scene passes' frames and whether the depth buffer can be read by a shader ...
+extern "C" void Sa12SceneEffectStats(uint64_t* occlusionPasses, uint64_t* tonemapPasses, bool* depthReadable, bool* sceneHdr)
+{
+    *occlusionPasses = sa12::s_dev.render.ssao.passes; *tonemapPasses = sa12::s_dev.render.tonemapper.passes;
+    *depthReadable = sa12::s_dev.frame.depthReadable; *sceneHdr = sa12::s_dev.sceneHdr;
+}
+// ... ambient occlusion over the back buffer from a depth the test gives (back buffer sized, depth values
+// of the projection m00, m11, m22, m32, m23; null: the depth of the last call again) ...
+extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float projection[5])
+{
+    static sa12::ComPtr<ID3D12Resource> texture;
+    sa12::ApiLock lock;
+    sa12::Device& d = sa12::s_dev;
+    if (UINT(w) != d.frame.width || UINT(h) != d.frame.height) return false;
+    ID3D12Device* dev = d.frame.dev.Get();
+    ID3D12GraphicsCommandList* l = d.frame.List();
+    if (depth)
+    {
+        D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT }, uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+        D3D12_RESOURCE_DESC td{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, UINT64(w), UINT(h), 1, 1, DXGI_FORMAT_R32_FLOAT, { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE };
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        UINT rows = 0; UINT64 rowBytes = 0, total = 0;
+        dev->GetCopyableFootprints(&td, 0, 1, 0, &footprint, &rows, &rowBytes, &total);
+        D3D12_RESOURCE_DESC bd{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+        sa12::ComPtr<ID3D12Resource> fresh, staging;
+        if (FAILED(dev->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&fresh))) ||
+            FAILED(dev->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))))
+            return false;
+        uint8_t* mapped = nullptr;
+        if (FAILED(staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return false;
+        for (int y = 0; y < h; y++) memcpy(mapped + size_t(y) * footprint.Footprint.RowPitch, depth + size_t(y) * w, size_t(w) * sizeof(float));
+        staging->Unmap(0, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION dst{ fresh.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX }, src{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        dst.SubresourceIndex = 0; src.PlacedFootprint = footprint;
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        sa12::Transition(l, { { fresh.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
+        d.render.retire.Add(std::move(texture), d.frame.Pending()); d.render.retire.Add(std::move(staging), d.frame.Pending());
+        texture = std::move(fresh);
+    }
+    if (!texture) return false;
+    const sa12::SceneProjection view{ projection[0], projection[1], projection[2], projection[3], projection[4] };
+    const bool done = d.render.ssao.Apply(d.frame, d.render.retire, view, { texture.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE });
+    d.render.generation = ~0ull;
+    if (!done) sa12::Say("shaderapi12: %s", d.render.ssao.Error().c_str());
+    return done;
+}
+// ... the HDR curve over the back buffer ...
+extern "C" bool Sa12RunTonemap()
+{
+    sa12::ApiLock lock;
+    const bool done = sa12::s_dev.render.tonemapper.Apply(sa12::s_dev.frame, sa12::s_dev.render.retire);
+    sa12::s_dev.render.generation = ~0ull;
+    if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.tonemapper.Error().c_str());
     return done;
 }
 // ... what a projection (row-major, 16 floats) says about a draw (0 scene, 1 other, 2 interface) ...

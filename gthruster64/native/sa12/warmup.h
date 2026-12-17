@@ -819,7 +819,7 @@ private:
             }
             if (u.s.ps >= 0)
             {
-                po.alphaFunc = Renderer::AlphaFunc(u.s); po.shadowMask = u.shadowMask;
+                po.alphaFunc = Renderer::AlphaFunc(u.s); po.shadowMask = u.shadowMask & UseShadowSamplers; po.softShadows = u.shadowMask >> 31;
                 ps = shaders.Get(r.ps, u.s.psStatic, u.psIndex, true, po, true);
                 if (!ps || ps->code.empty()) { count.failed++; return; }
             }

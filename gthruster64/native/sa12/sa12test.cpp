@@ -102,6 +102,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "warmtest.inc"
 #include "heaptest.inc"
 #include "qualitytest.inc"
+#include "scenefxtest.inc"
 
 int main(int argc, char** argv)
 {
@@ -792,6 +793,7 @@ int main(int argc, char** argv)
 
             HeapTests(api, dev);
             ImageQualityTests(api, dev);
+            SceneEffectTests(api, dev);
 
             // 9. dynamic state: occlusion queries, stencil, user clip planes, command buffers, flex mesh
             printf("state\n");
@@ -831,7 +833,8 @@ int main(int argc, char** argv)
                     return n;
                 };
                 SmoothingTriggerTests(api, dev, setup, [&] { tri(4); });
-                if (getenv("SA12_BENCH")) SmoothingBench(api, dev);
+                SceneEffectTriggerTests(api, dev, setup, [&] { tri(4); });
+                if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); }
                 setup();
                 int whole = counted([&] { tri(4); });
                 snprintf(d, sizeof d, "%d pixels", whole);

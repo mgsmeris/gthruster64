@@ -1,7 +1,8 @@
 // Image-quality options of the D3D12 shader API (gthruster-options.txt: gfx_aniso, gfx_aa,
-// gfx_mip_bias, gfx_shadow_res). With all four off nothing here runs and the renderer draws as
-// the reference does. Included by draw.h; the settings are applied by texture.h (samplers),
-// aa.h (edge smoothing) and shaderapi12.cpp (shadow map size).
+// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap). With all of them off
+// nothing here runs and the renderer draws as the reference does. Included by draw.h; the settings
+// are applied by texture.h (samplers), aa.h, ssao.h and tonemap.h (passes over the finished scene),
+// sm3hlsl.h (shadow filtering) and shaderapi12.cpp (shadow map size).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,12 @@ struct ImageQuality
     bool antiAlias = false;     // gfx_aa: edge smoothing of the scene, before the interface (aa.h)
     bool mipBias = false;       // gfx_mip_bias: a sharper mip choice for material textures
     bool shadowRes = false;     // gfx_shadow_res: larger flashlight and projected texture shadow maps
+    bool ssao = false;          // gfx_ssao: ambient occlusion from the scene's depth (ssao.h)
+    bool softShadows = false;   // gfx_soft_shadows: filtered shadow map compares (sm3hlsl.h)
+    bool hdrTonemap = false;    // gfx_hdr_tonemap: a filmic curve on HDR maps (tonemap.h)
+
+    // Whether a pass runs over the scene before the interface is drawn (shaderapi12.cpp: FinishScene).
+    bool ScenePasses() const { return antiAlias || ssao || hdrTonemap; }
 };
 
 // The anisotropy level of gfx_aniso (the highest Direct3D 12 allows).
