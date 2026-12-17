@@ -2630,7 +2630,21 @@ static void InstallEngineLoad(unsigned char* en, bool (*mainThread)())
     g_afterOnEnd = loadscreen::g_onEnd;
     loadscreen::g_onMap = [](const char* map) { if (g_afterOnMap) g_afterOnMap(map); load::OnMap(map); };
     loadscreen::g_onEnd = [](bool complete) { load::OnEnd(complete); if (g_afterOnEnd) g_afterOnEnd(complete); };
-    Log("engine load: lumps of loose maps are read ahead and unpacked on worker threads");
+    // The material pass, the long steps, the game nodes and the bar's value come from the load layer too.
+    loadscreen::g_skipUncache = load::SearchPathsUnchanged;
+    loadscreen::g_onStepDone = load::OnStep;
+    loadscreen::g_onTick = load::Pump;
+    loadbar::g_bar.onPlan = [](const loadbar::Plan& plan)
+    {
+        std::vector<uint64_t> keys;
+        std::vector<float> ends;
+        for (const loadbar::Mark& m : plan.marks) { keys.push_back(m.key); ends.push_back(m.ms); }
+        load::JourneyPlan(keys.data(), ends.data(), keys.size(), plan.total);
+    };
+    loadbar::g_bar.onStep = load::JourneyReached;
+    loadbar::g_bar.progress = load::JourneyProgress;
+    Log("engine load: lumps of loose maps are read ahead and unpacked on worker threads; model, material and texture files are read ahead; static prop light lists are prepared; "
+        "materials are kept when the search paths did not change; the loading bar follows the load graph");
 }
 
 static void InstallLoadingOnce()
@@ -2699,7 +2713,16 @@ static void InstallLoadingOnce()
 
 static void RemoveLoading()   // at hand-over to a newer instance
 {
-    if (g_engineLoadOn) load::Remove();
+    if (g_engineLoadOn)
+    {
+        loadscreen::g_skipUncache = nullptr;
+        loadscreen::g_onStepDone = nullptr;
+        loadscreen::g_onTick = nullptr;
+        loadbar::g_bar.onPlan = nullptr;
+        loadbar::g_bar.onStep = nullptr;
+        loadbar::g_bar.progress = nullptr;
+        load::Remove();
+    }
     g_engineLoadOn = false;
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();

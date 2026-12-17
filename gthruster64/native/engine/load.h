@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <mutex>
 #include <vector>
 #include "../core/g64core.h"
@@ -20,8 +21,10 @@ namespace load
 // ---- the graph ---------------------------------------------------------------------------------
 
 // Where a node's function runs. Everything that touches a Lua state is a Game node: the game
-// thread is the only thread that may be inside Lua while a load runs.
-enum class Where : uint8_t { Worker, Game };
+// thread is the only thread that may be inside Lua while a load runs. A Signal node has no function:
+// it finishes when Signal() is called for it, once its dependencies have finished (a step of the load
+// that the engine runs itself and reports).
+enum class Where : uint8_t { Worker, Game, Signal };
 
 using NodeId = uint32_t;
 
@@ -42,6 +45,8 @@ public:
 
     // Game thread. Submits every node without a dependency; later nodes follow as theirs finish.
     void Start();
+    // Game thread. Finishes a Signal node: now if its dependencies are done, else when they are.
+    void Signal(NodeId node);
     // Game thread. Runs ready Game nodes until `budgetMs` has passed (at least one when one is
     // ready). True once every node has finished or been skipped.
     bool Pump(double budgetMs);
@@ -58,6 +63,8 @@ public:
     float Progress() const;
     uint32_t Finished() const { return finished_.load(std::memory_order_relaxed); }
     uint32_t Count() const { return static_cast<uint32_t>(nodes_.size()); }
+    // Weight of a node (the unit it was added with).
+    float WeightOf(NodeId node) const { return nodes_[node]->weight; }
 
 private:
     struct Node
@@ -70,6 +77,7 @@ private:
         void* ctx;
         std::vector<NodeId> next;
         std::atomic<uint32_t> waiting{ 0 };   // dependencies not finished yet
+        std::atomic<uint8_t> gate{ 0 };       // Signal nodes: bit 0 dependencies done, bit 1 signalled; the second to arrive runs it
         Graph* graph = nullptr;
         NodeId id = 0;
     };
@@ -92,6 +100,42 @@ private:
     bool started_ = false;
     std::mutex readyLock_;
     std::vector<Node*> readyGame_;
+};
+
+// ---- the load's own steps ----------------------------------------------------------------------
+
+// The steps of a whole load as a chain of Signal nodes on a graph, each weighted by the time it took on the
+// map's last complete load: the progress value is the finished weight over the total. A step the engine
+// reaches finishes its node and every node before it (a step the plan skipped over still counts). Inside the
+// running step the value creeps towards, and never reaches, the end of its weight, so the bar moves while a
+// long step runs. Game thread only.
+class Journey
+{
+public:
+    Journey(const G64Core& core, bool (*onGameThread)(), Graph::Clock clock) : core_(core), onGameThread_(onGameThread), clock_(clock) {}
+
+    // The plan: step i ended `endMs[i]` into the load (ascending), the whole load took `totalMs`.
+    // Replaces the current plan; the value shown never falls because of it.
+    void Plan(const uint64_t* keys, const float* endMs, size_t count, float totalMs);
+    // The step `key` was reached `loadMs` into the load. Keys that are not in the plan are ignored.
+    void Reached(uint64_t key, double loadMs);
+    // The load is over: every step is finished.
+    void Complete(double loadMs);
+    // 0 to 1, only rises.
+    float Progress(double loadMs);
+    bool Planned() const { return graph_ != nullptr; }
+
+private:
+    const G64Core& core_;
+    bool (*onGameThread_)();
+    Graph::Clock clock_;
+    std::unique_ptr<Graph> graph_;
+    std::vector<NodeId> nodes_;                // one per plan step, then the tail
+    std::vector<std::pair<uint64_t, uint32_t>> byKey_;
+    double totalWeight_ = 0;
+    uint32_t next_ = 0;                        // first node not finished
+    double segmentStart_ = 0;                  // load time the running step began
+    float shown_ = 0;
 };
 
 // ---- BSP lumps ---------------------------------------------------------------------------------
@@ -138,8 +182,15 @@ class LumpCache
 public:
     explicit LumpCache(LumpCacheLimits limits = {}) : limits_(limits) {}
 
-    // Forgets everything and starts a map. `source` is handed to `read`.
-    void Begin(void* source, ReadFn read, UnpackFn unpack);
+    // Forgets everything and starts a map. `source` is handed to `read`. The lumps in `pinMask` (bit n =
+    // lump n) stay available through Pinned after the engine has been served them.
+    void Begin(void* source, ReadFn read, UnpackFn unpack, uint64_t pinMask = 0);
+    // Worker: reads a byte range of the file (the game lump's contents, which no lump entry covers).
+    bool ReadRange(uint64_t offset, uint32_t length, uint8_t* dst) const { return read_ && read_(source_, offset, length, dst); }
+    UnpackFn Unpacker() const { return unpack_; }
+    // After the lump's Fetch has finished: its unpacked bytes, or null when it was not kept (not pinned,
+    // skipped or unreadable).
+    std::shared_ptr<const uint8_t[]> Pinned(int lump, uint32_t& size) const;
     // Worker: reads the header. False when it is not a BSP this code knows.
     bool ReadHeader();
     // Worker: reads one lump and unpacks it when it is packed.
@@ -163,7 +214,7 @@ private:
     struct Slot
     {
         std::atomic<uint8_t> state{ Empty };
-        std::unique_ptr<uint8_t[]> data;
+        std::shared_ptr<uint8_t[]> data;
         uint32_t size = 0;
     };
 
@@ -174,6 +225,9 @@ private:
     BspHeader header_{};
     std::atomic<uint8_t> headerState_{ 0 };     // 0 none, 1 failed, 2 valid
     Slot slots_[LumpCount];
+    uint64_t pinMask_ = 0;
+    std::shared_ptr<const uint8_t[]> pinned_[LumpCount];
+    uint32_t pinnedSize_[LumpCount]{};
     std::atomic<uint64_t> held_{ 0 };
     std::atomic<uint32_t> served_{ 0 }, missed_{ 0 }, fetched_{ 0 };
 };
@@ -200,6 +254,13 @@ const int* PrefetchOrder(size_t& count);
 // when it is missing or too old.
 const G64Core* LoadCore(const wchar_t* dir);
 
+// IFileSystem::GetSearchPath (slot 13): returns the length of the list plus one, or 0.
+using GetSearchPathFn = int (*)(void* fs, const char* pathId, bool packs, char* dest, int max);
+// A hash of the search path list of `pathId` with its pack files (the stock output: lower case, a trailing
+// backslash on loose paths, a VPK without "_dir"), in the order the file system searches them. The same
+// list gives the same value; a path added, removed or moved gives another. 0 when it cannot be read.
+uint64_t SearchPathSignature(GetSearchPathFn read, void* fs, const char* pathId);
+
 // Game thread, outside a load. `mapsDir` ends with a backslash. Returns nullptr on success, else why not.
 const char* Install(unsigned char* engine, const G64Core& core, bool (*onGameThread)(), const wchar_t* mapsDir);
 // Game thread, outside a load.
@@ -208,6 +269,16 @@ void Remove();
 void OnMap(const char* mapName);
 // Game thread: the load is over or was abandoned.
 void OnEnd(bool complete);
+// Game thread: a step of the load that began `ms` ago has ended. The long ones are listed in the summary.
+void OnStep(const char* name, double ms);
+// Game thread, from UncacheAllMaterials: true when the file system's search paths are the ones the map
+// load started with, so no file a material resolves to can have changed and the unload can be skipped.
+bool SearchPathsUnchanged();
+// Game thread. The plan of the load (its steps and when each ended last time) and the steps reached; see
+// Journey. JourneyProgress is 0 to 1 and only rises, `loadMs` is the time since the load began without downloads.
+void JourneyPlan(const uint64_t* keys, const float* endMs, size_t count, float totalMs);
+void JourneyReached(uint64_t key, double loadMs);
+float JourneyProgress(double loadMs);
 // Game thread, once per frame during a load: runs the graph's game nodes.
 void Pump();
 // 0 to 1; only rises during a load.

@@ -82,6 +82,9 @@ inline void (*g_onMap)(const char* map);             // the map of the running l
 inline void (*g_onEnd)(bool complete);
 inline void (*g_onBegin)();                        // a load begins (loadprof.h)
 inline void (*g_onStep)(int id);                     // the step with this number begins
+inline void (*g_onStepDone)(const char* name, double ms);   // a step ended after `ms` (engine_load lists the long ones)
+inline void (*g_onTick)();                           // between two items of a load step, at most every 200 ms (engine_load runs its game nodes)
+inline bool (*g_skipUncache)();                      // engine_load: true when UncacheAllMaterials has nothing to undo
 inline bool g_responsive = true;                     // off: measure only
 
 struct Step { double ms; int id; char name[112]; };
@@ -257,6 +260,7 @@ inline void Tick(double now)
     Load& l = g_load;
     if (!g_responsive || g_busy || now < l.nextTick || now - l.lastWindow < IntervalMs || InFrame()) return;
     g_busy = true;
+    if (g_onTick) g_onTick();
     loadbar::Push(now);
     if (Repaint()) l.repaints++;                     // its SwapBuffers notes the window update
     LookAtWindow();
@@ -275,6 +279,7 @@ inline void Mark(const char* name)
     if (!Follow(now)) return;
     Load& l = g_load;
     Keep(l.longest, now - l.lastStep, l.step, l.stepId);
+    if (g_onStepDone) g_onStepDone(l.step, now - l.lastStep);
     loadbar::g_bar.Step(name, now);
     if (g_onStep) g_onStep(-1);                      // the repaint
     Tick(now);
@@ -366,7 +371,13 @@ inline uintptr_t HookCacheUsed(void* ms)
 
 inline uintptr_t HookUncache(void* ms)
 {
-    if (Ours()) Mark("materials: unload all");
+    if (!Ours()) return g_origUncache(ms);
+    if (g_skipUncache && g_skipUncache())
+    {
+        Mark("materials: unload skipped");
+        return 0;
+    }
+    Mark("materials: unload all");
     return g_origUncache(ms);
 }
 

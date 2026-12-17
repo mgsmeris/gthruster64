@@ -9,13 +9,13 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ d3dtest.cpp /Feobj\d3dtest.exe u
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ shadertest.cpp /Feobj\shadertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ shadereq.cpp /Feobj\shadereq.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ d12test.cpp /Feobj\d12test.exe || exit /b 1
-set SDK=..\..\sdk2013
+set SDK=..\..\sdk2013\mp\src
 set SA=/nologo /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /Isa12\gmod /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ sa12\vcstest.cpp obj\LzmaDec.obj /Feobj\vcstest.exe || exit /b 1
 cl %SA% /I%SDK%\utils\lzma\C /Foobj\ sa12\sa12test.cpp sa12\shaderapi12.cpp obj\LzmaDec.obj /Feobj\sa12test.exe user32.lib || exit /b 1
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\ %SDK%\utils\lzma\C\LzmaEnc.c %SDK%\utils\lzma\C\LzFind.c %SDK%\utils\lzma\C\Alloc.c %SDK%\utils\lzma\C\LzmaLib.c >nul || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ engine\loadtest.cpp engine\load.cpp obj\LzmaDec.obj obj\LzmaEnc.obj obj\LzFind.obj obj\Alloc.obj obj\LzmaLib.obj /Feobj\loadtest.exe user32.lib || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ engine\loadtest.cpp engine\load.cpp engine\prefetch.cpp obj\LzmaDec.obj obj\LzmaEnc.obj obj\LzFind.obj obj\Alloc.obj obj\LzmaLib.obj /Feobj\loadtest.exe user32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ allocbench.cpp /Feobj\allocbench.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ launcher\launchertest.cpp /Feobj\launchertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ telemetrytest.cpp /Feobj\telemetrytest.exe || exit /b 1

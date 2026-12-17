@@ -99,30 +99,52 @@ The summary line `engine load: ... N lumps read ahead, M served ...` in `gthrust
 Not covered: a map packed in an addon (the file is not under `maps\`), collision data read by `CM_LoadMap` with its own file system calls (the 0.9 s `LoadDispInfo` step) unless it comes through the same function, and the lumps in the late step `Mod_LoadGameLumpDict`.
 `readahead.h` and `packcache.h` keep warming and unpacking the rest, as today.
 
-### 2.3 One material pass (designed, not coded)
+### 2.3 One material pass (round 2, built)
 
-Skipping `UncacheAllMaterials` makes `CacheUsedMaterials` a cheap pass (a precached material returns at once in `Precache`). It is safe only if nothing that changes what a material file resolves to happened between the two calls, that is, if no content was mounted by the server and its scripts. The gate:
-take a signature of the file system's search path list (`IFileSystem::GetSearchPath` for `GAME` with pack files) when `Map_LoadModel` starts and again when `UncacheAllMaterials` is called. Same signature: skip the uncache, let the cache pass run. Different: run both as today. An unreadable signature always means "run both".
-Why it was not coded: the slot of `GetSearchPath` in `filesystem_stdio` was not read in this pass, and a gate that cannot produce a signature is dead code. The two slots it would swap are the ones `loadscreen.h` already swaps (`HookUncache`, `HookCacheUsed`), so it chains on top of them.
+`UncacheAllMaterials` is skipped when the file system's search paths are the ones the map load started with. `SearchPathSignature` (`load.h`) hashes the output of
+`IFileSystem::GetSearchPath("GAME", true, ...)` (VFileSystem022 slot 13; the stock output is documented in `docs/fs-rewrite.md`: lower case, a trailing backslash on loose paths,
+a VPK without `_dir`, the length plus one returned) in the order the file system searches. It is read in `OnMap`, when the map becomes known (before `Map_LoadModel`), and again
+from `HookUncache` (`loadscreen.h`, through `g_skipUncache`). Same value: the unload is skipped and `CacheUsedMaterials` becomes the cheap pass. A path added, removed or
+moved, or a list that cannot be read, gives the old behaviour (unload and reload everything). The file system object comes from `filesystem_stdio.dll`'s `CreateInterface("VFileSystem022")`.
+Per-material reload ("only what changed") is not built: the material system does not expose which file a material resolved to, so the decision is all or nothing.
+Why it is safe: a material resolves through the search paths only; with the same paths no file a loaded material came from is a different file, and a file that arrived inside an existing
+search path (a download) arrives before `Map_LoadModel` in signon 2. The log line `engine load: search paths unchanged ...` shows which way each load went.
 
-### 2.4 Lighting precache in jobs (designed, not coded)
+### 2.4 Lighting precache in jobs (round 2, built; gain not measured)
 
-The loop in 1 cannot be handed to workers as it is: each iteration appends to the model instance list and may create a light cache entry (shared, keyed by grid cell). The split that keeps the engine's results identical:
-1. Workers compute per static prop, in parallel, what is pure: the lighting origin (`1E15D0`) and the grid cell and visibility row the entry will use (the same reads `lightcache.h` does). Output: an array indexed like the props.
-2. The game thread keeps the loop, in the same order, but the per-prop call finds its inputs ready (the visibility rows decompressed, cells deduplicated) and creates entries without the first-touch cost.
-3. With `lightcache.h` already skipping lights an entry cannot see, what remains of the 5.8 s must be measured before more is built: run the vprof capture (`docs/loading-pipeline.md`, the profile in `loadprof.h`) over the step to see how much is entry creation, vertex lighting (`FUN_180110540`) and the instance list, then decide whether step 1 is worth it. This was not measured in this pass.
+What was checked in engine.dll (RVAs): `1E1490` is the per-entry function (arguments: cache entry, origin, leaf, static prop flag). It decompresses the leaf's visibility row through `189850`, which
+fills one static 0x2000 byte buffer (so the engine's own row call cannot run on workers), runs `1E4D40` (the ambient part) and then `AddStaticLighting` (`1DEA00`, `lightcache.h`). The lighting origin
+function `1E15D0` is not pure arithmetic: it decompresses a row through the same static buffer and calls `LightIntensityAndDirectionInBox`, so it is not run on workers.
+What is pure is the choice of which lights an entry visits: it depends only on the visibility row's bytes and the light array. That is what is prepared:
+1. Nodes `static props` (reads the `sprp` game lump from the file) and `lighting plan` (the map's own planes, nodes, leaves, models, visibility and world light lumps, kept in `LumpCache` after the engine is served them
+   through `Begin(..., pinMask)` / `Pinned`): walks the BSP for each prop's origin leaf and the leaves the lump lists for it, and collects the clusters.
+2. Four `lighting rows` nodes decompress the rows of those clusters (`lightprep::BspView::Row`) and select each row's light list with `lightcache::SelectLights`, the function the entry's own walk now uses.
+3. A `lighting lists published` Game node (run by `Pump`, called from the load screen's tick) builds the lookup keyed by the row's bytes and sets `lightcache::g_prepared`.
+4. `lightcache::Walk` asks `g_prepared` with the row it was given; a hit visits the prepared list, a miss selects as before. A list is used only when the engine's light array has the same cluster, style
+   and type per light as the lump (checked once), so a hit is what the entry would have selected itself. Memory is capped at 96 MB of lists.
+The saving is the cluster loop and bitmap per entry, not the lights' own math: it may be small. The summary line says what happened:
+`engine load: lighting: N entries walked their lights in X ms, H of them from L prepared lists (MB), M rows were not prepared`, and the load's steps over 200 ms are listed as `engine load: step ... ms: ...`, so the first
+in-game run shows how much of the 5.8 s is inside the entries' light walk (X) and how much is elsewhere (model instance creation, `1E4D40`, vertex lighting). Whatever X leaves is the next target.
 
-### 2.5 Lua startup overlap, load screen, progress (designed)
+### 2.5 Lua startup overlap, load screen, progress (round 2: progress built; frames and Lua not)
 
-- **Lua** (8 s on a big server) stays on the game thread as `Game` nodes (one per script file, in the engine's order) so the game thread is free between files: `Pump` runs between them and the window update runs. Asset I/O (lumps, model and texture reads through B1/B2/A2) runs on workers at the same time.
-- **Load screen as normal frames.** Between two `Game` nodes the loop draws the loading screen; this replaces `loadscreen.h`'s tick hooks, which are deleted when the takeover is on by default.
-- **Progress bar** counts finished weight (`Graph::Progress`). `loadbar.h`'s time plan goes away with it.
+- **Progress bar (built).** `load::Journey` is a `Graph` of `Where::Signal` nodes (a node with no function that finishes when the engine's step is reported): one node per step of the map's last complete load,
+  weighted by the time the step took, in a chain, plus one for the tail. `loadbar.h`'s `Bar` hands it the plan (`onPlan`) and each step it reaches (`onStep`) and, when `progress` is set, takes its value from `Journey::Progress`
+  (finished weight over total, plus a creep inside the running step that approaches 90% of the step's weight and never passes it). The value only rises, also across a new plan, and ends at 1 (offline test: 200 random loads). The old
+  time plan stays: it records the steps, saves the lists and is the bar when `engine_load` is off.
+- **Load screen as normal frames (not built).** The engine's load steps are single functions (`Map_LoadModel`, the Lua file runs, the material pass) with no point where our loop could draw a frame between them without
+  owning them. What exists: `loadscreen.h`'s tick runs `load::Pump` (the graph's Game nodes) every 200 ms. Owning the steps needs the engine's loops replaced, which this round does not do.
+- **Lua** stays as designed: Game nodes per script file when the loop is ours.
 
 ### 2.6 What B3 needs from B1, B2 and A2
 
 - **Datacache (B2)**: `Prefetch(modelName)` that starts the `.mdl/.vvd/.vtx/.phy` reads and parses on workers and is a no-op for a loaded model; `IsReady(modelName)`.
 - **Renderer/streaming (A2)**: `PrefetchTexture(path, mipLevel)` and `PrefetchMaterial(path)` returning at once (a job id); a way to read a job's completion for the graph (a `G64Counter`).
-- Until these exist the lump prefetch is the only prefetch; the model, material and texture nodes of the graph are added when their interfaces are there.
+- **Built in round 2 (`prefetch.h`, `prefetch.cpp`):** the names come from the lumps (the static props' model dictionary, the texture data string table lumps 43 and 44, and the textures named inside a material file once it has been read);
+  each file is read through `AsyncReadMultiple` (VFileSystem022 slot 37, `FileAsyncRequest_t` 72 bytes, our own allocator and callback, no control handle) a window of 24 reads at a time, the bytes dropped, so the OS cache is warm.
+  The prefetcher issues the next read from a job when one completes; it never blocks a worker and runs no game thread code. A model asks for `.mdl`, `.vvd`, `.dx90.vtx` and `.phy`. A map's reads are capped at 1.5 GB.
+  `B2PrefetchModel`, `A2PrefetchMaterial` and `A2PrefetchTexture` are asked first for each name; they answer false until a module fills `prefetch::g_datacache` or `prefetch::g_renderer`, and a name they take is not read.
+  The summary line `engine load: prefetch: N files asked for (M not there), X MB read, T textures found in materials, K names taken by the datacache or renderer` is the first check.
 
 ## 3. What is in the tree
 
@@ -131,7 +153,11 @@ The loop in 1 cannot be handed to workers as it is: each iteration appends to th
 | `gthruster64/native/engine/load.h`, `load.cpp` | graph, lump cache, engine layer (`Install`, `OnMap`, `OnEnd`, `Pump`, `Progress`), the LZMA lump unpack, byte checks |
 | `gthruster64/native/engine/loadtest.cpp` | offline tests (`obj\loadtest.exe`) |
 | `gthruster64/native/core/g64core.h` | copy of the core's header (the same bytes the core's author has), so this builds on its own |
-| `gthruster64_dll.cpp` | 28 lines: include, `InstallEngineLoad` chained after `loadscreen::g_onMap/g_onEnd`, removal |
+| `gthruster64/native/engine/lightprep.h` | BSP tree and visibility reading, static prop parsing, prepared light lists |
+| `gthruster64/native/engine/prefetch.h`, `prefetch.cpp` | names from lumps, material text parsing, the windowed prefetcher, the A2 and B2 hooks |
+| `lightcache.h` | `SelectLights`, `ListLights`, `BuildIndex`, `g_prepared`, entry timing |
+| `loadbar.h`, `loadscreen.h` | `onPlan`/`onStep`/`progress` on the bar; `g_skipUncache`, `g_onStepDone`, `g_onTick` |
+| `gthruster64_dll.cpp` | `InstallEngineLoad` chained after `loadscreen::g_onMap/g_onEnd`, sets the hooks above, removal |
 | option `engine_load=0` | experimental, default off until it has been run in game |
 
 Every engine patch checks bytes first (`CheckEngine`: `GetLump`, `Map_LoadModel`, `PrecacheLighting`, both allocator functions) and does nothing, with a log line, on a mismatch.
@@ -143,4 +169,8 @@ Every engine patch checks bytes first (`CheckEngine`: `GetLump`, `Map_LoadModel`
 - Memory: up to 512 MB of lumps held during a load on top of what the engine allocates. Each lump is released when served, and all are released at the end.
 - The core DLL is needed (`gthruster64_core.dll` next to the module). Without it, `engine_load` logs and stays off.
 - The `PrefetchOrder` list includes lumps read by functions not decompiled in this pass (`Mod_LoadFaces` and the others behind a call); lump numbers there are the BSP format's, not read from the code. Unused ones are only wasted reads, shown in the summary.
-- Material reconcile and the lighting split are designed, not built.
+- The material pass trusts that the search path list is the whole input of a material's file; a server that changes content without changing the list (rewriting a file inside an existing path after the map is known) would keep the old material until the next load.
+- The prefetch reads real files with the engine's file system: the first run must show the engine's own load not getting slower (disk contention); the window (24) and the byte cap are the knobs.
+- The `FileAsyncRequest_t` layout and slot 37 are those of the SDK and of `docs/fs-rewrite.md`; a read the file system refuses before queueing is assumed to give no callback.
+- Prepared light lists assume the engine's light array equals the lump's in cluster, style and type; if it does not (`...the engine's lights differ from the lump's`) nothing is used and nothing is lost.
+- The bar value comes from step weights of the last complete load of the map; the first load of a map uses the rough plan as before.

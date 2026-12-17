@@ -18,6 +18,10 @@
 // map without a list uses the newest list of the same kind (server or local), else a rough plan.
 // Downloads move it through a part of what is left. The engine's status texts are passed on.
 //
+// With engine_load on, the bar's value comes from the load graph's weighted progress instead (engine/load.h,
+// Journey): the three functions of Bar below hand it the plan and the steps and ask it for the value. The
+// time plan above stays as the source of the weights and as the bar when the switch is off.
+//
 // Hooks: three slots of CGameUI's vtable, pointer swaps. Outside a load every value is passed on.
 #pragma once
 #include <windows.h>
@@ -98,6 +102,12 @@ struct Bar
     double lastDownload = 0;
     float downRoom = 0, downMost = 0;                // the downloads' part of the bar, and how much of it is used
 
+    // Set by engine_load: the plan was chosen, a step of it was reached (`loadMs` into the load, without
+    // downloads), and the value for the bar from 0 to 1. Without them the time plan below drives the bar.
+    void (*onPlan)(const Plan& plan) = nullptr;
+    void (*onStep)(uint64_t key, double loadMs) = nullptr;
+    float (*progress)(double loadMs) = nullptr;
+
     double PlanTime(double now) const
     {
         double gap = until - at, t = (now - since) / pace;
@@ -108,6 +118,11 @@ struct Bar
     float Advance(double now)
     {
         if (!active || downloading) return shown;
+        if (progress)
+        {
+            shown = (std::max)(shown, (std::min)(Top * progress(now - start - paused), Top));
+            return shown;
+        }
         double left = plan.total - from;
         if (left > 0)
         {
@@ -119,6 +134,7 @@ struct Bar
     void Place(uint32_t i, double now)               // the plan's mark i was passed at `now`
     {
         at = plan.marks[i].ms;
+        if (onStep) onStep(plan.marks[i].key, now - start - paused);
         next = i + 1;
         until = next < plan.marks.size() ? plan.marks[next].ms : plan.total;
         since = now;
@@ -128,6 +144,7 @@ struct Bar
     {
         Advance(now);
         plan = std::move(p);
+        if (onPlan) onPlan(plan);
         at = 0; next = 0; since = now; pace = 1;
         until = plan.marks.empty() ? plan.total : plan.marks[0].ms;
         for (size_t i = seen.size(); i-- > 0;)
