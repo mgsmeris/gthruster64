@@ -163,6 +163,15 @@ struct SkyMaterial
 };
 G64_STATIC_ASSERT_SIZE(SkyMaterial, 48);
 
+// Sky_HDR_DX9 with a compressed texture (method A): the same texture slot as the sky
+struct SkyHdrCompressedMaterial
+{
+    float4 inputScale;      // rgb $color times 8
+    float4 baseTransform[2];
+    float4 textureSizeInfo; // xy the texel offset 0.5 / size - 0.01 / max(width, height), zw the texture's width and height
+};
+G64_STATIC_ASSERT_SIZE(SkyHdrCompressedMaterial, 16 * 4);
+
 // ---- Water: the pass with reflection and refraction (water_ps2x.fxc) ----
 #define G64_WATER_TEXTURE_REFRACT 0     // the refraction render target; its alpha is the scene depth
 #define G64_WATER_TEXTURE_BASE 1

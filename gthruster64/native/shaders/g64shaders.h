@@ -36,6 +36,8 @@ struct ParamValue
     bool textureTranslucent = false;   // the texture has an alpha channel that blends (not an alpha test)
     bool textureFloat = false;      // the texture is a 16 bit float format, which is read without sRGB conversion
     bool textureSsbump = false;     // the texture is a self-shadowed bump map (VTF flag SSBUMP)
+    uint32_t textureWidth = 0;      // the texture's actual size (only Sky_HDR_DX9's compressed texture reads it)
+    uint32_t textureHeight = 0;
     bool defined = false;           // the material's VMT sets this variable
 };
 
@@ -148,7 +150,7 @@ struct PassState
     FogMode fog = FogMode::FogColor;
 };
 
-enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11, Refract = 12, Eyes = 13, EyeRefract = 14 };
+enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11, Refract = 12, Eyes = 13, EyeRefract = 14, SkyHdrCompressed = 15 };
 
 // One draw's choices that do not belong to the material.
 struct DrawVariant

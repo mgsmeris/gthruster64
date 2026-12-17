@@ -1152,6 +1152,8 @@ void SetTexture(g64::MaterialParams& params, const char* name, uint64_t pool, co
     value.texture = pool;
     value.textureTranslucent = images[pool].translucent;
     value.textureSsbump = images[pool].ssbump;
+    value.textureWidth = images[pool].width;
+    value.textureHeight = images[pool].height;
     value.defined = true;
 }
 
@@ -2040,6 +2042,56 @@ std::vector<ReferencePass> SkyReference(const SkySpec& s)
     return { r };
 }
 
+// Sky_HDR_DX9: sky_hdr_dx9.cpp. A compressed texture (method A) takes sky_vs20.fxc with its texel offsets and
+// sky_hdr_compressed_rgbs_ps2x.fxc; a plain HDR texture is the sky of sky_dx9.cpp.
+struct SkyHdrSpec
+{
+    std::string name;
+    bool compressed = false;
+    uint64_t texture = PoolBase;
+    float color[3] = { 1, 1, 1 };
+    float transform[8] = { 1, 0, 0, 0, 0, 1, 0, 0 };
+    Environment env;
+};
+
+g64::MaterialParams SkyHdrParams(const g64::IShader& shader, const SkyHdrSpec& s, const std::vector<Image>& images)
+{
+    g64::MaterialParams p(shader.Params());
+    SetTexture(p, s.compressed ? "hdrcompressedtexture" : "hdrbasetexture", s.texture, images);
+    SetParam(p, "color", { s.color[0], s.color[1], s.color[2] });
+    if (!IsIdentity(s.transform)) SetTransform(p, "basetexturetransform", s.transform);
+    return p;
+}
+
+std::vector<ReferencePass> SkyHdrReference(const SkyHdrSpec& s, const std::vector<Image>& images)
+{
+    if (!s.compressed)
+    {
+        SkySpec plain;
+        plain.color[0] = s.color[0]; plain.color[1] = s.color[1]; plain.color[2] = s.color[2];
+        std::memcpy(plain.transform, s.transform, sizeof(plain.transform));
+        plain.env = s.env;
+        return SkyReference(plain);
+    }
+    ReferencePass r;
+    r.vsFile = "sky_vs20.fxc";
+    r.psFile = "sky_hdr_compressed_rgbs_ps2x.fxc";
+    r.vsDefines = { "DOWATERFOG=0", "COMPRESSED_VERTS=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("WRITE_DEPTH_TO_DESTALPHA", s.env.depthToAlpha) };
+    SetCommonVertexConstants(r.vs);
+    const float width = float(images[s.texture].width), height = float(images[s.texture].height);
+    const float fudge = 0.01f / std::max(width, height);
+    SetRegister(r.vs, 48, 0.5f / width - fudge, 0.5f / height - fudge, width, height);
+    SetRegister(r.vs, 49, s.transform[0], s.transform[1], s.transform[2], s.transform[3]);
+    SetRegister(r.vs, 50, s.transform[4], s.transform[5], s.transform[6], s.transform[7]);
+    SetRegister(r.ps, 0, s.color[0] * 8.0f, s.color[1] * 8.0f, s.color[2] * 8.0f, 1);
+    SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
+    SetRegister(r.ps, 29, 0, 0, 0, DestAlphaDepthScale);
+    r.textures.push_back({ 0, s.texture, false, false });
+    r.alphaWrite = true;
+    return { r };
+}
+
 
 // Water: water.cpp. The expensive pass is Water_vs20.fxc with water_ps2x.fxc, the cheap one WaterCheap_vs20.fxc with WaterCheap_ps2x.fxc.
 struct WaterSpec
@@ -2504,6 +2556,7 @@ bool CheckAbi()
     expect("RefractMaterial", sizeof(g64::RefractMaterial), 16 * 7);
     expect("EyesMaterial", sizeof(g64::EyesMaterial), 16 * 7);
     expect("EyeRefractMaterial", sizeof(g64::EyeRefractMaterial), 16 * 7);
+    expect("SkyHdrCompressedMaterial", sizeof(g64::SkyHdrCompressedMaterial), 16 * 4);
     return ok;
 }
 
@@ -2587,6 +2640,21 @@ int main(int argc, char** argv)
                 const g64::IShader& sky = *library->Find("Sky");
                 for (const SkySpec& k : skies)
                     run(k.name, "Sky", SkyParams(sky, k, scene.images), SkyReference(k), BlendMode::None, k.env);
+            }
+
+            {
+                std::vector<SkyHdrSpec> hdrSkies(4);
+                hdrSkies[0].name = "skyhdr_base_texture"; hdrSkies[0].color[0] = 0.7f; hdrSkies[0].transform[0] = 1.5f;
+                hdrSkies[1].name = "skyhdr_compressed"; hdrSkies[1].compressed = true; hdrSkies[1].texture = PoolBase2;
+                hdrSkies[2].name = "skyhdr_compressed_color_transform_depth"; hdrSkies[2].compressed = true; hdrSkies[2].texture = PoolBase2;
+                hdrSkies[2].color[1] = 0.6f; hdrSkies[2].transform[0] = 1.7f; hdrSkies[2].transform[3] = 0.13f; hdrSkies[2].transform[5] = 0.8f; hdrSkies[2].env.depthToAlpha = true;
+                hdrSkies[3].name = "skyhdr_compressed_translucent_texels"; hdrSkies[3].compressed = true; hdrSkies[3].texture = PoolBase;
+                const g64::IShader& skyHdr = *library->Find("Sky_HDR_DX9");
+                for (SkyHdrSpec& k : hdrSkies)
+                {
+                    k.env.hdr = true;
+                    run(k.name, "Sky_HDR_DX9", SkyHdrParams(skyHdr, k, scene.images), SkyHdrReference(k, scene.images), BlendMode::None, k.env);
+                }
             }
             const g64::IShader& sprite = *library->Find("Sprite");
             for (const SpriteSpec& s : specs)
