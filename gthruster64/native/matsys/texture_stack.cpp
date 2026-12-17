@@ -17,8 +17,9 @@ constexpr uint64_t kUploadRingBytes = 8ull << 20;
 }
 
 struct TextureStack::Impl {
-    g64fs::SearchPaths paths;
-    std::unique_ptr<g64tex::SearchPathOpener> files;
+    g64fs::SearchPaths paths;                          // the search paths of the stack made from directories and packs
+    std::unique_ptr<g64tex::SearchPathOpener> ownFiles;
+    const g64tex::FileOpener* files = nullptr;
     g64tex::GpuUploader uploader;
     std::unique_ptr<g64tex::TextureSystem> system;
     std::unique_ptr<StreamingTextureServices> services;
@@ -37,15 +38,25 @@ TextureStack::~TextureStack() {
 std::unique_ptr<TextureStack> TextureStack::create(const std::vector<std::string>& searchPaths) {
     auto impl = std::make_unique<Impl>();
     for (const std::string& path : searchPaths) impl->paths.add(path, "game", g64fs::AddType::ToTail);
-    impl->files = std::make_unique<g64tex::SearchPathOpener>(impl->paths);
+    impl->ownFiles = std::make_unique<g64tex::SearchPathOpener>(impl->paths);
+    impl->files = impl->ownFiles.get();
+    return start(std::move(impl));
+}
 
+std::unique_ptr<TextureStack> TextureStack::create(const g64tex::FileOpener& files) {
+    auto impl = std::make_unique<Impl>();
+    impl->files = &files;
+    return start(std::move(impl));
+}
+
+std::unique_ptr<TextureStack> TextureStack::start(std::unique_ptr<Impl> impl) {
     ID3D12Device* device = Sa12Device();
     if (!device || !impl->uploader.create(device, kUploadRingBytes)) return nullptr;
     g64tex::TextureSystemConfig config;
     config.core = G64CoreGet();
     config.device = device;
     config.uploader = &impl->uploader;
-    config.files = impl->files.get();
+    config.files = impl->files;
     impl->system = g64tex::TextureSystem::create(config);
     if (!impl->system) return nullptr;
     impl->services = std::make_unique<StreamingTextureServices>(*impl->system);
@@ -53,6 +64,43 @@ std::unique_ptr<TextureStack> TextureStack::create(const std::vector<std::string
 }
 
 TextureServices& TextureStack::services() { return *impl_->services; }
+
+bool TextureStack::isLoaded(const char* name) const { return impl_->system->findLoaded(name) != nullptr; }
+
+ITexture* TextureStack::createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags) {
+    g64tex::Texture* texture = impl_->system->createProcedural(name, group, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+                                                               static_cast<g64tex::ImageFormat>(format), flags);
+    return texture ? impl_->services->wrap(texture) : nullptr;
+}
+
+ITexture* TextureStack::createFromBits(const char* name, const char* group, int width, int height, int mips, int format,
+                                       const uint8_t* bits, size_t bytes, uint32_t flags) {
+    g64tex::Texture* texture = impl_->system->createFromBits(name, group, static_cast<uint32_t>(width), static_cast<uint32_t>(height), mips,
+                                                             static_cast<g64tex::ImageFormat>(format), bits, bytes, flags);
+    return texture ? impl_->services->wrap(texture) : nullptr;
+}
+
+ITexture* TextureStack::createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request) {
+    g64tex::RenderTargetDesc desc;
+    desc.width = request.width;
+    desc.height = request.height;
+    desc.sizeMode = static_cast<g64tex::RenderTargetSize>(request.sizeMode);
+    desc.format = static_cast<g64tex::ImageFormat>(request.format);
+    desc.depth = static_cast<g64tex::RenderTargetDepth>(request.depthMode);
+    desc.textureFlags = request.textureFlags;
+    desc.renderTargetFlags = request.renderTargetFlags;
+    g64tex::Texture* texture = impl_->system->createRenderTarget(name, group, desc);
+    return texture ? impl_->services->wrap(texture) : nullptr;
+}
+
+void TextureStack::onBackBufferResized(int width, int height) { impl_->system->onBackBufferResized(width, height); }
+
+void TextureStack::setPicmip(int picmip) { impl_->system->setPicmip(picmip); }
+
+size_t TextureStack::textureCount() const {
+    const g64tex::TextureStats stats = impl_->system->stats();
+    return static_cast<size_t>(stats.texturesLoaded + stats.texturesFailed);
+}
 
 bool TextureStack::settle(uint32_t timeoutMs) { return impl_->system->waitForIdle(timeoutMs); }
 

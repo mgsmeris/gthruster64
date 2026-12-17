@@ -57,18 +57,18 @@ StreamingTextureServices::~StreamingTextureServices() {
     for (auto& [texture, frames] : bindings_) releaseBindings(*texture, frames);
 }
 
-ITexture* StreamingTextureServices::front(g64tex::Texture* texture) {
+ITexture* StreamingTextureServices::wrap(g64tex::Texture* texture) {
     g64tex::TextureFront* front = g64tex::TextureFront::of(system_, texture);
     return reinterpret_cast<ITexture*>(static_cast<g64tex::gmod::ITexture*>(front));
 }
 
 ITexture* StreamingTextureServices::load(const char* name, const char* textureGroup, int) {
     // The creation flags a material asks for (the normal map flag) are properties the file already carries.
-    return front(system_.loadFile(name, textureGroup));
+    return wrap(system_.loadFile(name, textureGroup));
 }
 
 ITexture* StreamingTextureServices::loadCubeMap(const char* name, int) {
-    return front(system_.loadFile(name, kCubeMapGroup));
+    return wrap(system_.loadFile(name, kCubeMapGroup));
 }
 
 ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, int frame, int) {

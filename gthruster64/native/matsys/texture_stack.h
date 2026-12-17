@@ -7,19 +7,47 @@
 #include <string>
 #include <vector>
 
+#include "render/textures/byte_source.h"
 #include "shader_services.h"
 
 namespace g64ms {
+
+// What the game asks for when it makes a render target (IMaterialSystem::CreateNamedRenderTargetTextureEx and its relatives);
+// the numbers are the game's RenderTargetSizeMode_t, ImageFormat and MaterialRenderTargetDepth_t.
+struct RenderTargetRequest {
+    int width = 0;
+    int height = 0;
+    int sizeMode = 1;
+    int format = 0;
+    int depthMode = 0;
+    uint32_t textureFlags = 0;
+    uint32_t renderTargetFlags = 0;
+};
 
 class TextureStack {
 public:
     // `searchPaths` are directories and "*_dir.vpk" packs in lookup order. Null when the texture system cannot start.
     static std::unique_ptr<TextureStack> create(const std::vector<std::string>& searchPaths);
+    // Reads files through `files`, which must outlive the stack (the game's file system).
+    static std::unique_ptr<TextureStack> create(const g64tex::FileOpener& files);
     ~TextureStack();
     TextureStack(const TextureStack&) = delete;
     TextureStack& operator=(const TextureStack&) = delete;
 
     TextureServices& services();
+
+    // ---- the texture slots of IMaterialSystem. Each result carries one reference for the caller.
+    // True when a texture of this name was loaded or created.
+    bool isLoaded(const char* name) const;
+    ITexture* createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags);
+    ITexture* createFromBits(const char* name, const char* group, int width, int height, int mips, int format, const uint8_t* bits,
+                             size_t bytes, uint32_t flags);
+    ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);
+    // The back buffer changed size: render targets that follow it are made again.
+    void onBackBufferResized(int width, int height);
+    void setPicmip(int picmip);
+    // Number of file textures the library finished loading, including the ones that failed.
+    size_t textureCount() const;
     // Waits until every started load has been uploaded and published; false on timeout.
     bool settle(uint32_t timeoutMs);
     // Starts a new frame of streaming and applies finished uploads.
@@ -35,8 +63,10 @@ public:
     uint64_t imports() const;
     uint64_t retargets() const;
 
-private:
     struct Impl;
+
+private:
+    static std::unique_ptr<TextureStack> start(std::unique_ptr<Impl> impl);
     explicit TextureStack(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };

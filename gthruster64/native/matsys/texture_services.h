@@ -27,6 +27,9 @@ public:
     void retain(ITexture* texture) override;
     void release(ITexture* texture) override;
 
+    // The game's ITexture for a library texture, made on first use; it lives as long as the texture.
+    ITexture* wrap(g64tex::Texture* texture);
+
     // Deletes the shader API handles of textures that only this object still references, and drops that reference.
     void releaseUnusedHandles();
     size_t textureCount() const { return bindings_.size(); }
@@ -47,7 +50,6 @@ private:
     // The frame key of a render target's separate depth buffer in a texture's bindings.
     static constexpr uint32_t kDepthKey = 0xFFFFFFFFu;
 
-    ITexture* front(g64tex::Texture* texture);
     ShaderApiTextureHandle bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view);
     void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
