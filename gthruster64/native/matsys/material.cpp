@@ -1,0 +1,320 @@
+#include "material.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <utility>
+#include <cstring>
+
+#include "diag.h"
+#include "material_dict.h"
+
+namespace g64ms {
+
+namespace {
+
+constexpr size_t kMaxVars = 256;
+constexpr int kPreviewNone = 2;   // MATERIAL_NO_PREVIEW_IMAGE
+constexpr int kFlagVarCount = 4;
+constexpr const char* kFlagVarNames[kFlagVarCount] = {"$flags", "$flags_defined", "$flags2", "$flags_defined2"};
+
+// Index = bit number in MaterialVarFlags_t. The names the stock shader system lists for the flags.
+constexpr const char* kFlagNames[31] = {
+    "$debug", "$no_fullbright", "$no_draw", "$use_in_fillrate_mode", "$vertexcolor", "$vertexalpha", "$selfillum",
+    "$additive", "$alphatest", "$multipass", "$znearer", "$model", "$flat", "$nocull", "$nofog", "$ignorez",
+    "$decal", "$envmapsphere", "$noalphamod", "$envmapcameraspace", "$basealphaenvmapmask", "$translucent",
+    "$normalmapalphaenvmapmask", "$softwareskin", "$opaquetexture", "$envmapmode", "$nodecal", "$halflambert",
+    "$wireframe", "$allowalphatocoverage", "$ignorealphamodulation"};
+
+bool equalsNoCase(std::string_view a, std::string_view b) { return VmtDoc::equalsIgnoreCase(a, b); }
+
+int flagBitOf(std::string_view name) {
+    for (int bit = 0; bit < 31; ++bit)
+        if (equalsNoCase(name, kFlagNames[bit])) return bit;
+    return -1;
+}
+
+int intOfNode(const VmtNode& node) {
+    switch (node.type) {
+        case VmtType::Int: return node.intValue;
+        case VmtType::Float: return static_cast<int>(node.floatValue);
+        case VmtType::String: return std::atoi(std::string(node.text).c_str());
+        default: return 0;
+    }
+}
+
+// The decision FUN_180011e50 makes for the text before '?': true when the key is to be ignored.
+bool conditionRejects(std::string_view condition, const MaterialConditions& cfg) {
+    const bool negate = !condition.empty() && condition[0] == '!';
+    if (negate) condition.remove_prefix(1);
+    bool reject;
+    if (equalsNoCase(condition, "lowfill")) reject = !cfg.lowFill;
+    else if (equalsNoCase(condition, "GPU>=3")) reject = cfg.gpuLevel < 3;
+    else if (equalsNoCase(condition, "GPU>=2")) reject = cfg.gpuLevel < 2;
+    else if (equalsNoCase(condition, "GPU>=1")) reject = cfg.gpuLevel < 1;
+    else if (equalsNoCase(condition, "GPU<2")) reject = cfg.gpuLevel > 1;
+    else if (equalsNoCase(condition, "GPU<3")) reject = cfg.gpuLevel > 2;
+    else if (equalsNoCase(condition, "GPU<1")) reject = cfg.gpuLevel > 0;
+    else reject = true;   // the console and CSM tokens, and the unrecognised ones
+    return negate != reject;
+}
+
+}   // namespace
+
+std::string_view ResolveShaderAlias(std::string_view name) {
+    struct Alias { const char* from; const char* to; };
+    static constexpr Alias aliases[] = {
+        {"zp_lightmappedgeneric", "LightmappedGeneric"}, {"zp_vertexlitgeneric", "VertexLitGeneric"},
+        {"zp_worldvertextransition", "WorldVertexTransition"}, {"zp_water", "Water"}, {"grass", "UnlitGeneric"},
+        {"character", "VertexLitGeneric"}, {"splinerope", "Cable"}, {"black", "UnlitGeneric"},
+        {"SurfaceGGX", "VertexLitGeneric"}, {"WorldGGX", "WorldVertexTransition"},
+        {"VertexBeckman", "VertexLitGeneric"}, {"sdk_unlitgeneric", "UnlitGeneric"},
+        {"sdk_vertexlitgeneric", "VertexLitGeneric"}, {"sdk_vertexlitgeneric_dx9", "VertexLitGeneric"},
+        {"sdk_lightmappedgeneric", "LightmappedGeneric"}, {"sdk_lightmappedgeneric_dx9", "LightmappedGeneric"},
+        {"sdk_water", "Water"}, {"sdk_water_dx90", "Water"}};
+    for (const Alias& alias : aliases)
+        if (equalsNoCase(name, alias.from)) return alias.to;
+    return name;
+}
+
+void MapShaderCatalog::add(ShaderDef def) {
+    std::string key = def.name;
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    byLowerName_[std::move(key)] = std::move(def);
+}
+
+const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
+    std::string key(name);
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const auto it = byLowerName_.find(key);
+    return it == byLowerName_.end() ? nullptr : &it->second;
+}
+
+Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
+    : dict_(dict), name_(std::move(name)), textureGroup_(std::move(textureGroup)), manual_(manual) {}
+
+bool Material::setSource(std::unique_ptr<VmtDoc> source) {
+    source_ = std::move(source);
+    precachedVars_ = buildVars();
+    precached_ = precachedVars_;
+    return precachedVars_;
+}
+
+MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
+    var->setOwner(this);
+    vars_.push_back(std::move(var));
+    return vars_.back().get();
+}
+
+MaterialVar* Material::findOwnVar(std::string_view name) const {
+    const uint16_t symbol = dict_.varSymbol(name, false);
+    if (symbol == kInvalidVarSymbol) return nullptr;
+    for (const auto& var : vars_)
+        if (var->m_nameSymbol == symbol) return var.get();
+    return nullptr;
+}
+
+void Material::rebuildParamPointers() {
+    paramPointers_.clear();
+    for (const auto& var : vars_) paramPointers_.push_back(var.get());
+}
+
+bool Material::buildVars() {
+    vars_.clear();
+    paramPointers_.clear();
+    shaderName_.clear();
+    const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
+
+    std::string wanted = "Wireframe";
+    if (root == VmtDoc::kNone) {
+        Warn("Shader not specified in material %s\nUsing wireframe instead...\n", name_.c_str());
+    } else {
+        wanted = std::string(ResolveShaderAlias(source_->node(root).key));
+    }
+    const ShaderDef* def = dict_.shaders().find(wanted);
+    if (!def) {
+        if (equalsNoCase(wanted, "patch")) {
+            Warn("Error: Patch material \"%s\" encountered an error\n", name_.c_str());
+            wanted = "LightmappedGeneric";
+        } else {
+            Warn("Error: Material \"%s\" uses unknown shader \"%s\"\n", name_.c_str(), wanted.c_str());
+            wanted = "Wireframe";
+        }
+        def = dict_.shaders().find(wanted);
+        if (!def) return false;
+    }
+    shaderName_ = def->name;
+
+    for (const char* flagName : kFlagVarNames) {
+        auto var = std::make_unique<MaterialVar>(flagName, dict_.varSymbol(flagName, true), nullptr);
+        var->SetIntValue(0);
+        addVar(std::move(var));
+    }
+    for (const ShaderParamDef& param : def->params) {
+        if (findOwnVar(param.name)) continue;
+        auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
+        if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
+        addVar(std::move(var));
+    }
+
+    std::vector<uint8_t> definedByFile(kMaxVars, 0);
+    uint32_t flagsSeen = 0;
+    if (root != VmtDoc::kNone) {
+        for (uint32_t child = source_->firstChild(root); child != VmtDoc::kNone; child = source_->next(child)) {
+            const VmtNode& node = source_->node(child);
+            std::string_view key = node.key;
+            const size_t question = key.rfind('?');
+            if (question != std::string_view::npos && question != 0) {
+                if (conditionRejects(key.substr(0, question), dict_.conditions())) continue;
+            }
+            if (question != std::string_view::npos) key.remove_prefix(question + 1);
+
+            const int bit = flagBitOf(key);
+            if (bit >= 0) {
+                const uint32_t mask = 1u << bit;
+                if (flagsSeen & mask) {
+                    Warn("Error! Flag \"%.*s\" is multiply defined in material \"%s\"!\n", static_cast<int>(key.size()),
+                         key.data(), name_.c_str());
+                    continue;
+                }
+                flagsSeen |= mask;
+                const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
+                vars_[0]->SetIntValue(static_cast<int>(intOfNode(node) ? (flags | mask) : (flags & ~mask)));
+                vars_[1]->SetIntValue(vars_[1]->m_intVal | static_cast<int>(mask));
+                continue;
+            }
+
+            std::unique_ptr<MaterialVar> var = MaterialVar::FromVmtNode(*source_, child, nullptr);
+            if (!var) continue;
+            const uint16_t symbol = dict_.varSymbol(var->GetName(), true);
+            var->m_nameSymbol = symbol;
+            size_t index = vars_.size();
+            for (size_t i = 0; i < vars_.size(); ++i)
+                if (vars_[i]->m_nameSymbol == symbol) { index = i; break; }
+            if (index < vars_.size()) {
+                if (index < definedByFile.size() && definedByFile[index]) {
+                    Warn("Error! Variable \"%s\" is multiply defined in material \"%s\"!\n", var->GetName(), name_.c_str());
+                    continue;
+                }
+                if (index < definedByFile.size()) definedByFile[index] = 1;
+                var->setOwner(this);
+                vars_[index] = std::move(var);
+            } else if (vars_.size() >= kMaxVars) {
+                Warn("%s got too many parameters! %zu\n", name_.c_str(), vars_.size() + 1);
+            } else {
+                addVar(std::move(var));
+            }
+        }
+    }
+    rebuildParamPointers();
+    return true;
+}
+
+bool Material::flag(uint32_t bit) const { return !vars_.empty() && (static_cast<uint32_t>(vars_[0]->m_intVal) & bit) != 0; }
+
+void Material::setFlags(uint32_t flags) {
+    if (!vars_.empty()) vars_[0]->SetIntValue(static_cast<int>(flags));
+}
+
+void Material::SetMaterialVarFlag(uint32_t bit, bool on) {
+    if (vars_.empty()) return;
+    const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
+    setFlags(on ? (flags | bit) : (flags & ~bit));
+}
+
+bool Material::GetMaterialVarFlag(uint32_t bit) const { return flag(bit); }
+
+int Material::GetPreviewImageProperties(int* width, int* height, int* imageFormat, bool* isTranslucent) const {
+    *width = 0;
+    *height = 0;
+    *imageFormat = 0;
+    *isTranslucent = false;
+    return kPreviewNone;
+}
+
+int Material::GetPreviewImage(unsigned char*, int, int, int) const { return kPreviewNone; }
+
+void Material::GetMaterialOffset(float* offset) { offset[0] = offset[1] = 0.0f; }
+void Material::GetMaterialScale(float* scale) { scale[0] = scale[1] = 1.0f; }
+void Material::GetLowResColorSample(float, float, float* color) const { color[0] = color[1] = color[2] = 0.0f; }
+
+IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
+    MaterialVar* var = findOwnVar(name);
+    if (found) *found = var != nullptr;
+    if (var) return var;
+    if (complain) Warn("Material %s: can't find var %s\n", name_.c_str(), name);
+    static MaterialVar dummy("", kInvalidVarSymbol, nullptr);
+    return &dummy;
+}
+
+IMaterialVar* Material::FindVarFast(const char* name, unsigned int*) { return findOwnVar(name); }
+
+void Material::ColorModulate(float r, float g, float b) {
+    if (MaterialVar* color = findOwnVar("$color")) color->SetVecValue3(r, g, b);
+}
+
+void Material::GetColorModulation(float* r, float* g, float* b) {
+    const MaterialVar* color = findOwnVar("$color");
+    *r = *g = *b = 1.0f;
+    if (color && color->type() == MATERIAL_VAR_TYPE_VECTOR) {
+        *r = color->m_VecVal[0];
+        *g = color->m_VecVal[1];
+        *b = color->m_VecVal[2];
+    }
+}
+
+void Material::SetShader(const char* shaderName) {
+    const ShaderDef* def = dict_.shaders().find(ResolveShaderAlias(shaderName));
+    if (!def) return;
+    shaderName_ = def->name;
+    for (const ShaderParamDef& param : def->params) {
+        if (findOwnVar(param.name) || vars_.size() >= kMaxVars) continue;
+        auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
+        if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
+        addVar(std::move(var));
+    }
+    rebuildParamPointers();
+    ++changeId_;
+}
+
+void Material::Refresh() {
+    Uncache(false);
+    Precache();
+}
+
+void Material::RefreshPreservingMaterialVars() {
+    Uncache(true);
+    Precache();
+}
+
+void Material::DeleteIfUnreferenced() {
+    if (refCount_ <= 0 && !error_) dict_.destroy(this);
+}
+
+void Material::Uncache(bool preserveVars) {
+    if (!preserveVars) {
+        vars_.clear();
+        paramPointers_.clear();
+        precachedVars_ = false;
+    }
+    precached_ = false;
+}
+
+void Material::Precache() {
+    if (!precachedVars_) PrecacheVars();
+    precached_ = precachedVars_;
+}
+
+bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {
+    if (!source_) return false;
+    precachedVars_ = buildVars();
+    return precachedVars_;
+}
+
+void Material::AddMaterialVar(IMaterialVar* var) {
+    if (vars_.size() >= kMaxVars) return;
+    addVar(std::unique_ptr<MaterialVar>(static_cast<MaterialVar*>(var)));
+    rebuildParamPointers();
+}
+
+}   // namespace g64ms

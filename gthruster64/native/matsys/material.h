@@ -1,0 +1,182 @@
+// Material: the object the game holds as an IMaterial. One class implements the 58 IMaterial slots and the
+// 42 IMaterialInternal slots GMod's CMaterial has (100 in all, no destructor slot); the order is
+// gmod/imaterial.h's. Everything that needs the render backend (textures, state snapshots, proxies, drawing)
+// answers the "not loaded yet" value until the phases that provide it.
+#pragma once
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "gmod/imaterial.h"
+#include "material_var.h"
+#include "shader_catalog.h"
+#include "vmt.h"
+
+namespace g64ms {
+
+class MaterialDict;
+
+// The conditional prefixes of a key ("gpu>=2?$detail") are decided by the machine, not by the file.
+struct MaterialConditions {
+    int gpuLevel = 3;
+    bool lowFill = false;
+};
+
+// The shader names the stock loader rewrites before looking a shader up (RVA 0x1F570, FUN_18000f570).
+std::string_view ResolveShaderAlias(std::string_view name);
+
+class Material final : public IMaterialInternal {
+public:
+    Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual);
+
+    // Takes the final (patch-expanded) document and builds the vars. False when no shader can be found.
+    bool setSource(std::unique_ptr<VmtDoc> source);
+    uint16_t handle() const { return handle_; }
+    void setHandle(uint16_t handle) { handle_ = handle; }
+    void markError() { error_ = true; }
+    const std::string& nameString() const { return name_; }
+    size_t varCount() const { return vars_.size(); }
+    MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
+
+    // ---- IMaterial
+    const char* GetName() const override { return name_.c_str(); }
+    const char* GetTextureGroupName() const override { return textureGroup_.c_str(); }
+    int GetPreviewImageProperties(int* width, int* height, int* imageFormat, bool* isTranslucent) const override;
+    int GetPreviewImage(unsigned char* data, int width, int height, int imageFormat) const override;
+    int GetMappingWidth() override { return 0; }
+    int GetMappingHeight() override { return 0; }
+    int GetNumAnimationFrames() override { return 1; }
+    bool InMaterialPage() override { return false; }
+    void GetMaterialOffset(float* offset) override;
+    void GetMaterialScale(float* scale) override;
+    IMaterial* GetMaterialPage() override { return nullptr; }
+    IMaterialVar* FindVar(const char* name, bool* found, bool complain = true) override;
+    void IncrementReferenceCount() override { ++refCount_; }
+    void DecrementReferenceCount() override { --refCount_; }
+    int GetEnumerationID() const override { return enumerationId_; }
+    void GetLowResColorSample(float s, float t, float* color) const override;
+    void RecomputeStateSnapshots() override {}
+    bool IsTranslucent() override { return flag(1u << 21); }
+    bool IsAlphaTested() override { return flag(1u << 8); }
+    bool IsVertexLit() override { return false; }
+    VertexFormat_t GetVertexFormat() const override { return 0; }
+    bool HasProxy() const override { return false; }
+    bool UsesEnvCubemap() override { return false; }
+    bool NeedsTangentSpace() override { return false; }
+    bool NeedsPowerOfTwoFrameBufferTexture(bool = true) override { return false; }
+    bool NeedsFullFrameBufferTexture(bool = true) override { return false; }
+    bool NeedsSoftwareSkinning() override { return flag(1u << 23); }
+    void AlphaModulate(float alpha) override { alpha_ = alpha; }
+    void ColorModulate(float r, float g, float b) override;
+    void SetMaterialVarFlag(uint32_t flag, bool on) override;
+    bool GetMaterialVarFlag(uint32_t flag) const override;
+    void GetReflectivity(MaterialVec3& reflectivity) override { reflectivity = {0.2f, 0.2f, 0.2f}; }
+    bool GetPropertyFlag(int) override { return false; }
+    bool IsTwoSided() override { return flag(1u << 13); }
+    void SetShader(const char* shaderName) override;
+    int GetNumPasses() override { return 1; }
+    int GetTextureMemoryBytes() override { return 0; }
+    void Refresh() override;
+    bool NeedsLightmapBlendAlpha() override { return false; }
+    bool NeedsSoftwareLighting() override { return false; }
+    int ShaderParamCount() const override { return static_cast<int>(vars_.size()); }
+    IMaterialVar** GetShaderParams() override { return paramPointers_.data(); }
+    bool IsErrorMaterial() const override { return error_; }
+    void SetUseFixedFunctionBakedLighting(bool) override {}
+    float GetAlphaModulation() override { return alpha_; }
+    void GetColorModulation(float* r, float* g, float* b) override;
+    MorphFormat_t GetMorphFormat() const override { return 0; }
+    IMaterialVar* FindVarFast(const char* name, unsigned int* token) override;
+    void SetShaderAndParams(KeyValues*) override {}
+    const char* GetShaderName() const override { return shaderName_.c_str(); }
+    void DeleteIfUnreferenced() override;
+    bool IsSpriteCard() override { return false; }
+    void CallBindProxy(void*) override {}
+    IMaterial* CheckProxyReplacement(void*) override { return this; }
+    void RefreshPreservingMaterialVars() override;
+    bool WasReloadedFromWhitelist() override { return false; }
+    bool IsPrecached() const override { return precached_; }
+    void KeepVarsWhileReferenced() override { keepVars_ = true; }
+
+    // ---- IMaterialInternal
+    int GetReferenceCount() const override { return refCount_; }
+    void SetEnumerationID(int id) override { enumerationId_ = id; }
+    void SetNeedsWhiteLightmap(bool value) override { needsWhiteLightmap_ = value; }
+    bool GetNeedsWhiteLightmap() const override { return needsWhiteLightmap_; }
+    void Uncache(bool preserveVars = false) override;
+    void Precache() override;
+    bool PrecacheVars(KeyValues* keyValues = nullptr, KeyValues* patchKeyValues = nullptr, void* includes = nullptr,
+                      int varFlags = 0) override;
+    void ReloadTextures() override {}
+    void SetMinLightmapPageID(int pageId) override { minLightmapPage_ = pageId; }
+    void SetMaxLightmapPageID(int pageId) override { maxLightmapPage_ = pageId; }
+    int GetMinLightmapPageID() const override { return minLightmapPage_; }
+    int GetMaxLightmapPageID() const override { return maxLightmapPage_; }
+    IShader* GetShader() const override { return nullptr; }
+    bool IsPrecachedVars() const override { return precachedVars_; }
+    void DrawMesh(VertexCompressionType_t) override {}
+    VertexFormat_t GetVertexUsage() const override { return 0; }
+    bool PerformDebugTrace() override { return debugTrace_; }
+    bool NoDebugOverride() const override { return flag(1u << 1); }
+    void ToggleSuppression() override { suppressed_ = !suppressed_; }
+    bool IsSuppressed() const override { return suppressed_; }
+    void ToggleDebugTrace() override { debugTrace_ = !debugTrace_; }
+    bool UseFog() const override { return !flag(1u << 14); }
+    void AddMaterialVar(IMaterialVar* var) override;
+    ShaderRenderState_t* GetRenderState() override { return nullptr; }
+    bool IsManuallyCreated() const override { return manual_; }
+    bool NeedsFixedFunctionFlashlight() const override { return false; }
+    bool IsUsingVertexID() const override { return false; }
+    void MarkAsPreloaded(bool set) override { preloaded_ = set; }
+    bool IsPreloaded() const override { return preloaded_; }
+    void ArtificialAddRef() override { ++artificialRefs_; }
+    void ArtificialRelease() override { --artificialRefs_; }
+    void ReportVarChanged(IMaterialVar*) override { ++changeId_; }
+    uint32_t GetChangeID() const override { return changeId_; }
+    bool IsTranslucentInternal(float alphaModulation) const override { return flag(1u << 21) || alphaModulation < 1.0f; }
+    bool IsRealTimeVersion() const override { return true; }
+    void ClearContextData() override {}
+    IMaterialInternal* GetRealTimeVersion() override { return this; }
+    IMaterialInternal* GetQueueFriendlyVersion() override { return this; }
+    void PrecacheMappingDimensions() override {}
+    void FindRepresentativeTexture() override {}
+    void DecideShouldReloadFromWhitelist(IFileList*) override {}
+    void ReloadFromWhitelistIfMarked() override {}
+
+private:
+    bool flag(uint32_t bit) const;
+    void setFlags(uint32_t flags);
+    bool buildVars();
+    MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
+    MaterialVar* findOwnVar(std::string_view name) const;
+    void rebuildParamPointers();
+
+    MaterialDict& dict_;
+    std::string name_;
+    std::string textureGroup_;
+    std::string shaderName_;
+    std::unique_ptr<VmtDoc> source_;
+    std::vector<std::unique_ptr<MaterialVar>> vars_;
+    std::vector<IMaterialVar*> paramPointers_;
+    int refCount_ = 0;
+    int artificialRefs_ = 0;
+    int enumerationId_ = 0;
+    int minLightmapPage_ = 0;
+    int maxLightmapPage_ = 0;
+    uint32_t changeId_ = 0;
+    float alpha_ = 1.0f;
+    uint16_t handle_ = 0xFFFF;
+    bool manual_;
+    bool error_ = false;
+    bool precached_ = false;
+    bool precachedVars_ = false;
+    bool preloaded_ = false;
+    bool suppressed_ = false;
+    bool debugTrace_ = false;
+    bool needsWhiteLightmap_ = false;
+    bool keepVars_ = false;
+};
+
+static_assert(sizeof(Material) > 0);
+
+}   // namespace g64ms

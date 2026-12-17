@@ -1,0 +1,81 @@
+// The set of materials: name lookup, loading from .vmt files, manual materials, the error material and the
+// list of materials that could not be found. This is what IMaterialSystem's FindMaterialEx, CreateMaterial,
+// FirstMaterial/NextMaterial/InvalidMaterial and the missing-material list slots (122, 124, 125) call.
+#pragma once
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "material.h"
+#include "names.h"
+
+namespace g64ms {
+
+using MaterialHandle = uint16_t;
+constexpr MaterialHandle kInvalidMaterial = 0xFFFF;
+
+struct MaterialDictStats {
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+    uint64_t loads = 0;
+    uint64_t missing = 0;
+};
+
+class MaterialDict {
+public:
+    MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, MaterialConditions conditions = {});
+    ~MaterialDict();
+    MaterialDict(const MaterialDict&) = delete;
+    MaterialDict& operator=(const MaterialDict&) = delete;
+
+    // FindMaterialEx: the cached material, else the .vmt loaded and cached, else the error material (and the
+    // name goes on the missing list when `complain`). Null only when the name is longer than the stock limit.
+    // The reference count is not changed: the caller increments it, as with the stock engine.
+    Material* find(std::string_view name, std::string_view textureGroup, bool complain);
+
+    // CreateMaterial: a manual material from an already built document. The name is looked up with the manual
+    // flag, so "!name" in find() reaches it. Replaces nothing: a second material with the same name returns
+    // the first.
+    Material* create(std::string_view name, std::unique_ptr<VmtDoc> source);
+
+    Material* errorMaterial() { return error_; }
+    Material* at(MaterialHandle handle) const;
+    MaterialHandle first() const;
+    MaterialHandle next(MaterialHandle handle) const;
+    size_t count() const { return live_; }
+
+    // The missing-material list: every distinct name asked for with complain set and not found.
+    const std::vector<std::string>& missingNames() const { return missing_; }
+    void clearMissing();
+
+    // Var names are interned: the 16-bit symbol IMaterialVar::GetNameAsSymbol returns.
+    uint16_t varSymbol(std::string_view name, bool create);
+
+    const ShaderCatalog& shaders() const { return shaders_; }
+    const MaterialConditions& conditions() const { return conditions_; }
+    const MaterialDictStats& stats() const { return stats_; }
+
+    // Frees a material nobody references (IMaterial::DeleteIfUnreferenced).
+    void destroy(Material* material);
+
+private:
+    Material* add(std::unique_ptr<Material> material, const NormalizedName& key);
+    void noteMissing(const NormalizedName& key);
+
+    VmtFileSource& files_;
+    const ShaderCatalog& shaders_;
+    MaterialConditions conditions_;
+    NameTable names_;
+    NameTable missingNames_;
+    std::vector<std::unique_ptr<Material>> slots_;
+    std::vector<MaterialHandle> freeHandles_;
+    std::vector<std::string> missing_;
+    std::unordered_map<std::string, uint16_t> varSymbols_;
+    Material* error_ = nullptr;
+    size_t live_ = 0;
+    MaterialDictStats stats_;
+};
+
+}   // namespace g64ms

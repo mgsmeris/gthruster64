@@ -1,0 +1,400 @@
+#include "material_var.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "diag.h"
+
+namespace g64ms {
+
+namespace {
+
+constexpr int kVecComponents = 4;
+constexpr int kMatrixElements = 16;
+constexpr float kByteToUnit = 0.003921569f;   // the stock constant for "{ r g b }" colours
+constexpr size_t kTextBytes = 512;
+constexpr uint8_t kTypeMask = 0x0F;
+constexpr uint8_t kComponentShift = 4;
+constexpr uint8_t kFakeBit = 0x80;
+constexpr float kPi = 3.14159265358979f;
+
+bool isBlank(char c) { return c == ' ' || c == '\t'; }
+
+VMatrix identityMatrix() {
+    VMatrix m{};
+    for (int i = 0; i < 4; ++i) m.m[i][i] = 1.0f;
+    return m;
+}
+
+VMatrix translation(float x, float y, float z) {
+    VMatrix m = identityMatrix();
+    m.m[0][3] = x;
+    m.m[1][3] = y;
+    m.m[2][3] = z;
+    return m;
+}
+
+VMatrix scaling(float x, float y, float z) {
+    VMatrix m = identityMatrix();
+    m.m[0][0] = x;
+    m.m[1][1] = y;
+    m.m[2][2] = z;
+    return m;
+}
+
+VMatrix rotationZ(float degrees) {
+    const float radians = degrees * (kPi / 180.0f);
+    VMatrix m = identityMatrix();
+    m.m[0][0] = std::cos(radians);
+    m.m[0][1] = -std::sin(radians);
+    m.m[1][0] = std::sin(radians);
+    m.m[1][1] = std::cos(radians);
+    return m;
+}
+
+VMatrix multiply(const VMatrix& a, const VMatrix& b) {
+    VMatrix out{};
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col)
+            for (int k = 0; k < 4; ++k) out.m[row][col] += a.m[row][k] * b.m[k][col];
+    return out;
+}
+
+// " [ 16 numbers ]" and " center cx cy scale sx sy rotate r translate tx ty": the two matrix spellings.
+bool parseMatrix(const char* text, VMatrix& out) {
+    float v[kMatrixElements];
+    int read = sscanf(text, " [ %f %f %f %f  %f %f %f %f  %f %f %f %f  %f %f %f %f ]", &v[0], &v[1], &v[2], &v[3],
+                      &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12], &v[13], &v[14], &v[15]);
+    if (read == kMatrixElements) {
+        std::memcpy(out.m, v, sizeof(out.m));
+        return true;
+    }
+    float center[2], scale[2], rotate, translate[2];
+    read = sscanf(text, " center %f %f scale %f %f rotate %f translate %f %f", &center[0], &center[1], &scale[0],
+                  &scale[1], &rotate, &translate[0], &translate[1]);
+    if (read != 7) return false;
+    VMatrix m = translation(-center[0], -center[1], 0.0f);
+    m = multiply(scaling(scale[0], scale[1], 1.0f), m);
+    m = multiply(rotationZ(rotate), m);
+    m = multiply(translation(center[0] + translate[0], center[1] + translate[1], 0.0f), m);
+    out = m;
+    return true;
+}
+
+}   // namespace
+
+VectorParse ParseVectorValue(const char* text, float out[4], int& count) {
+    count = 0;
+    const char* p = text;
+    while (isBlank(*p)) {
+        ++p;
+        if (*p == '\n' || *p == '\0') return VectorParse::NotAVector;
+    }
+    const char open = *p;
+    if (open != '[' && open != '{') return VectorParse::NotAVector;
+    ++p;
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    for (;;) {
+        while (isBlank(*p)) ++p;
+        if (*p == '\n' || *p == '\0') {
+            if (*p != '}') Warn("Warning in .VMT file: no ']' or '}' found in vector key \"%s\".\n", text);
+            break;
+        }
+        if (*p == ']' || *p == '}') break;
+        char* end = nullptr;
+        const double value = std::strtod(p, &end);
+        if (end == p) {
+            Warn("Error in .VMT file: error parsing vector element \"%s\"\n", text);
+            return VectorParse::Error;
+        }
+        out[count++] = static_cast<float>(value);
+        p = end;
+        if (count == kVecComponents) break;
+    }
+    if (open == '{') {
+        for (int i = 0; i < kVecComponents; ++i) out[i] *= kByteToUnit;
+    }
+    return count > 0 ? VectorParse::Vector : VectorParse::NotAVector;
+}
+
+MaterialVar::MaterialVar(std::string_view name, uint16_t symbol, IMaterialInternal* owner)
+    : name_(name), owner_(owner) {
+    m_nameSymbol = symbol;
+}
+
+MaterialVar::~MaterialVar() { releaseString(); }
+
+std::unique_ptr<MaterialVar> MaterialVar::FromVmtNode(const VmtDoc& doc, uint32_t nodeIndex,
+                                                      IMaterialInternal* owner) {
+    const VmtNode& node = doc.node(nodeIndex);
+    std::string_view key = node.key;
+    const size_t question = key.rfind('?');
+    if (question != std::string_view::npos) key.remove_prefix(question + 1);
+
+    auto var = std::make_unique<MaterialVar>(key, kInvalidVarSymbol, nullptr);
+    switch (node.type) {
+        case VmtType::Int:
+            var->SetIntValue(node.intValue);
+            break;
+        case VmtType::Float:
+            var->SetFloatValue(node.floatValue);
+            break;
+        case VmtType::String: {
+            if (node.text.empty()) return nullptr;
+            const std::string text(node.text);
+            VMatrix matrix;
+            float vec[kVecComponents];
+            int count = 0;
+            if (parseMatrix(text.c_str(), matrix)) {
+                var->SetMatrixValue(matrix);
+            } else {
+                const VectorParse parsed = ParseVectorValue(text.c_str(), vec, count);
+                if (parsed == VectorParse::Error) return nullptr;
+                if (parsed == VectorParse::Vector) var->SetVecValue(vec, count);
+                else var->SetStringValue(text.c_str());
+            }
+            break;
+        }
+        default:
+            return nullptr;
+    }
+    var->setOwner(owner);
+    return var;
+}
+
+void MaterialVar::setType(MaterialVarType type) {
+    m_typeBits = static_cast<uint8_t>((m_typeBits & ~kTypeMask) | type);
+}
+
+void MaterialVar::setVectorComponentsType(int components) {
+    m_typeBits = static_cast<uint8_t>((m_typeBits & kFakeBit) | MATERIAL_VAR_TYPE_VECTOR |
+                                      (components << kComponentShift));
+}
+
+void MaterialVar::releaseString() {
+    delete[] m_pStringVal;
+    m_pStringVal = nullptr;
+}
+
+void MaterialVar::storeString(const char* text) {
+    const size_t length = std::strlen(text);
+    char* copy = new char[length + 1];
+    std::memcpy(copy, text, length + 1);
+    releaseString();
+    m_pStringVal = copy;
+}
+
+void MaterialVar::changed() {
+    if (owner_) owner_->ReportVarChanged(this);
+}
+
+ITexture* MaterialVar::GetTextureValue() { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
+
+void MaterialVar::SetFloatValue(float value) {
+    if (type() == MATERIAL_VAR_TYPE_FLOAT && m_VecVal[0] == value) return;
+    std::fill(m_VecVal, m_VecVal + kVecComponents, value);
+    m_intVal = static_cast<int>(value);
+    setType(MATERIAL_VAR_TYPE_FLOAT);
+    changed();
+}
+
+void MaterialVar::SetIntValue(int value) {
+    if (type() == MATERIAL_VAR_TYPE_INT && m_intVal == value) return;
+    std::fill(m_VecVal, m_VecVal + kVecComponents, static_cast<float>(value));
+    m_intVal = value;
+    setType(MATERIAL_VAR_TYPE_INT);
+    changed();
+}
+
+void MaterialVar::SetStringValue(const char* value) {
+    if (type() == MATERIAL_VAR_TYPE_STRING && m_pStringVal && std::strcmp(m_pStringVal, value) == 0) return;
+    storeString(value);
+    setType(MATERIAL_VAR_TYPE_STRING);
+    m_intVal = std::atoi(value);
+    const float number = static_cast<float>(std::strtod(value, nullptr));
+    std::fill(m_VecVal, m_VecVal + kVecComponents, number);
+    changed();
+}
+
+const char* MaterialVar::GetStringValue() const {
+    thread_local char buffer[kTextBytes];
+    size_t used = 0;
+    const auto append = [&](const char* format, auto value) {
+        if (used < kTextBytes) used += static_cast<size_t>(std::max(0, snprintf(buffer + used, kTextBytes - used, format, value)));
+    };
+    switch (type()) {
+        case MATERIAL_VAR_TYPE_STRING:
+        case MATERIAL_VAR_TYPE_TEXTURE:
+            return m_pStringVal ? m_pStringVal : "";
+        case MATERIAL_VAR_TYPE_FLOAT:
+            snprintf(buffer, kTextBytes, "%f", static_cast<double>(m_VecVal[0]));
+            return buffer;
+        case MATERIAL_VAR_TYPE_INT:
+            snprintf(buffer, kTextBytes, "%d", m_intVal);
+            return buffer;
+        case MATERIAL_VAR_TYPE_VECTOR:
+            append("%s", "[ ");
+            for (int i = 0; i < vectorComponents(); ++i) append("%f ", static_cast<double>(m_VecVal[i]));
+            append("%s", "]");
+            return buffer;
+        case MATERIAL_VAR_TYPE_MATRIX: {
+            append("%s", "[ ");
+            if (matrix_) {
+                for (int row = 0; row < 4; ++row)
+                    for (int col = 0; col < 4; ++col) append("%.3f ", static_cast<double>(matrix_->m[row][col]));
+            }
+            append("%s", "]");
+            return buffer;
+        }
+        case MATERIAL_VAR_TYPE_UNDEFINED:
+            return "<UNDEFINED>";
+        case MATERIAL_VAR_TYPE_MATERIAL:
+            return material_ ? material_->GetName() : "<!m_pMaterialValue>";
+        default:
+            Warn("CMaterialVar::GetStringValue: Unknown material var type\n");
+            return "";
+    }
+}
+
+void MaterialVar::SetFourCCValue(uint32_t type, void* data) {
+    fourccType_ = type;
+    fourccData_ = data;
+    setType(MATERIAL_VAR_TYPE_FOURCC);
+    changed();
+}
+
+void MaterialVar::GetFourCCValue(uint32_t* type, void** data) {
+    const bool valid = this->type() == MATERIAL_VAR_TYPE_FOURCC;
+    *type = valid ? fourccType_ : 0;
+    *data = valid ? fourccData_ : nullptr;
+}
+
+void MaterialVar::SetVecValue4(float x, float y, float z, float w) {
+    const float values[kVecComponents] = {x, y, z, w};
+    SetVecValue(values, kVecComponents);
+}
+
+void MaterialVar::SetVecValue3(float x, float y, float z) {
+    const float values[3] = {x, y, z};
+    SetVecValue(values, 3);
+}
+
+void MaterialVar::SetVecValue2(float x, float y) {
+    const float values[2] = {x, y};
+    SetVecValue(values, 2);
+}
+
+void MaterialVar::SetVecValue(const float* values, int count) {
+    count = std::clamp(count, 0, kVecComponents);
+    float padded[kVecComponents] = {};
+    std::copy(values, values + count, padded);
+    if (type() == MATERIAL_VAR_TYPE_VECTOR && std::equal(padded, padded + kVecComponents, m_VecVal)) return;
+    std::copy(padded, padded + kVecComponents, m_VecVal);
+    setVectorComponentsType(count);
+    m_intVal = static_cast<int>(m_VecVal[0]);
+    changed();
+}
+
+void MaterialVar::GetLinearVecValue(float* values, int count) const {
+    GetVecValueInternalCopy(values, count);
+}
+
+void MaterialVar::GetVecValueInternalCopy(float* values, int count) const {
+    count = std::clamp(count, 0, kVecComponents);
+    std::copy(m_VecVal, m_VecVal + count, values);
+}
+
+void MaterialVar::SetTextureValue(ITexture* texture) {
+    texture_ = texture;
+    setType(MATERIAL_VAR_TYPE_TEXTURE);
+    changed();
+}
+
+IMaterial* MaterialVar::GetMaterialValue() { return type() == MATERIAL_VAR_TYPE_MATERIAL ? material_ : nullptr; }
+
+void MaterialVar::SetMaterialValue(IMaterial* material) {
+    material_ = material;
+    setType(MATERIAL_VAR_TYPE_MATERIAL);
+    changed();
+}
+
+void MaterialVar::SetUndefined() {
+    if (type() == MATERIAL_VAR_TYPE_UNDEFINED) return;
+    setType(MATERIAL_VAR_TYPE_UNDEFINED);
+    changed();
+}
+
+void MaterialVar::SetMatrixValue(const VMatrix& matrix) {
+    if (!matrix_) matrix_ = std::make_unique<VMatrix>();
+    *matrix_ = matrix;
+    setType(MATERIAL_VAR_TYPE_MATRIX);
+    changed();
+}
+
+const VMatrix& MaterialVar::GetMatrixValue() {
+    static const VMatrix identity = identityMatrix();
+    return type() == MATERIAL_VAR_TYPE_MATRIX && matrix_ ? *matrix_ : identity;
+}
+
+bool MaterialVar::MatrixIsIdentity() const {
+    if (type() != MATERIAL_VAR_TYPE_MATRIX || !matrix_) return true;
+    static const VMatrix identity = identityMatrix();
+    return std::memcmp(matrix_->m, identity.m, sizeof(identity.m)) == 0;
+}
+
+void MaterialVar::CopyFrom(IMaterialVar* source) {
+    switch (source->type()) {
+        case MATERIAL_VAR_TYPE_FLOAT: SetFloatValue(source->GetFloatValueInternal()); break;
+        case MATERIAL_VAR_TYPE_STRING: SetStringValue(source->GetStringValue()); break;
+        case MATERIAL_VAR_TYPE_VECTOR: SetVecValue(source->GetVecValueInternal(), source->VectorSizeInternal()); break;
+        case MATERIAL_VAR_TYPE_TEXTURE: SetTextureValue(source->GetTextureValue()); break;
+        case MATERIAL_VAR_TYPE_INT: SetIntValue(source->GetIntValueInternal()); break;
+        case MATERIAL_VAR_TYPE_FOURCC: {
+            uint32_t type = 0;
+            void* data = nullptr;
+            source->GetFourCCValue(&type, &data);
+            SetFourCCValue(type, data);
+            break;
+        }
+        case MATERIAL_VAR_TYPE_UNDEFINED: SetUndefined(); break;
+        case MATERIAL_VAR_TYPE_MATRIX: SetMatrixValue(source->GetMatrixValue()); break;
+        case MATERIAL_VAR_TYPE_MATERIAL: SetMaterialValue(source->GetMaterialValue()); break;
+    }
+}
+
+void MaterialVar::SetValueAutodetectType(const char* value) {
+    char* intEnd = nullptr;
+    char* floatEnd = nullptr;
+    std::strtol(value, &intEnd, 0);
+    const double number = std::strtod(value, &floatEnd);
+    if (intEnd < floatEnd && *floatEnd == '\0') {
+        SetFloatValue(static_cast<float>(number));
+        return;
+    }
+    if (*intEnd == '\0') {
+        SetIntValue(static_cast<int>(std::strtol(value, nullptr, 0)));
+        return;
+    }
+    VMatrix matrix;
+    if (parseMatrix(value, matrix)) {
+        SetMatrixValue(matrix);
+        return;
+    }
+    float vec[kVecComponents];
+    int count = 0;
+    if (ParseVectorValue(value, vec, count) == VectorParse::Vector) SetVecValue(vec, count);
+    else SetStringValue(value);
+}
+
+void MaterialVar::SetVecComponentValue(float value, int component) {
+    if (component < 0 || component >= kVecComponents) return;
+    m_VecVal[component] = value;
+    setVectorComponentsType(std::max(vectorComponents(), component + 1));
+    m_intVal = static_cast<int>(m_VecVal[0]);
+    changed();
+}
+
+}   // namespace g64ms

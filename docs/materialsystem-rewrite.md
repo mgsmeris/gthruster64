@@ -619,3 +619,47 @@ frame-time measurement of the material-system scopes, not average FPS.
    to a process that is already near the address space limit in some servers (x64, so low).
 6. **Scale of the work.** 45 kLOC for a binary of 1.1 MB: the stock DLL contains code (editor materials, the stub, Hammer paths) that a player never runs; section 3.1's list omits it on purpose. If
    the traces show a caller of an omitted path, that path is added to phase 7.
+
+## 11. Phase 2 status: names, VMT, materials without drawing
+
+Code: `gthruster64/native/matsys/` (`names`, `vmt_parse`, `vmt_patch`, `material_var`, `material`, `material_dict`, `diag`, `shader_catalog.h`, `gmod/imaterial*.h`). Build and test: `native/build-matsys.cmd` (runs `obj\matsystest.exe`, 147 checks).
+
+### 11.1 Results
+
+| Exit test | Result |
+|---|---|
+| NameTable lookup (50k names) | 40-70 ns per hit (target under 100 ns); normalise plus lookup about 95 ns; cached FindMaterial by raw name about 60 ns |
+| Parser over every .vmt in the game's VPKs plus 2 loose files (6,528 files) | 2.0 us per file (target under 10 us); one file fails to parse (`tank_glass001_dx60.vmt`: EOF instead of keyname, a truncated stock file) |
+| Full material load (patch expansion, shader, vars) over the same files | 6,525 loaded, 54,300 vars, 16 us per material including file reads from memory; 3 resolve to the error material (`models/boxrocket_chell_head/face_1.0`, `_0.5`, `_0.0`: the stripped extension makes the name not exist, as in stock) |
+| Material-state comparison against stock over 20,000 materials | NOT done: it needs the stock DLL running inside the game (open problem 1) |
+| Q15 comparison against vstdlib KeyValues | NOT done: no x64 tier1/vstdlib; an oracle from `KeyValues.cpp` was not attempted |
+
+The corpus has no patch files (0 of 6,528), so patch expansion is verified by unit cases only (insert, replace, nested sections, two levels, the 10-include limit, invalid and failing includes), not against real files.
+
+### 11.2 Facts from the stock materialsystem.dll (sha256 2f26f006...e788)
+
+Each fact below is marked V when the REA call that produced it was preceded by `open_binary` on materialsystem.dll in the same batch and its output named functions and strings of that DLL (the coordinator's shared-session warning), or U when it was gathered in the earlier part of the work, before that discipline, and not re-run.
+
+- V. `ParseMaterialVars` (0x10940): creates the four int vars `$flags`, `$flags_defined`, `$flags2`, `$flags_defined2` first; more than 256 vars is a fatal Error; a key matching a flag name sets or clears its bit in `$flags` and the same bit in `$flags_defined`, with "Flag is multiply defined" on a repeat; a repeated var gives "Variable is multiply defined"; sections never become vars.
+- V. `CreateMaterialVarFromKeyValue` (0xD700): the name is the part after the last `?`; int and float keys make number vars; a string tries the 16-number matrix form, then `center/scale/rotate/translate`, then a `[ ]` or `{ }` vector (`{ }` divides by 255), then a plain string; an empty string makes no var; a vector element that does not parse warns and makes no var.
+- V. Key conditionals (0x11E50, text before `?`, `!` negates): `lowfill`, `GPU>=1/2/3`, `GPU<1/2/3` are decided by machine state; `gameconsole`, `SonyPS3`, `srgb_gameconsole`, `LowQualityCSM`, `HighQualityCSM` reject the key; four more tokens (strings at 0xAE5E8, 0xAE5EC, 0xAE5F4, 0xAE5F8) test runtime state and were not decoded; our code rejects them as unknown.
+- V. Shader selection (0x1F570): no shader gives "Wireframe"; the alias table (`zp_*`, `sdk_*`, `grass`, `character`, `splinerope`, `black`, `SurfaceGGX`, `WorldGGX`, `VertexBeckman`) is `ResolveShaderAlias`; an unknown shader warns and uses Wireframe, an unknown "patch" uses LightmappedGeneric; `$fallbackmaterial` reloads the file named there (not implemented).
+- V. Flag names exist as strings in the DLL (`$no_fullbright`, `$softwareskin`, `$nodecal`, ...); the order in `material.cpp` is the SDK bit order with the DLL's spellings; the full pointer table at 0xDB660 was not decoded, so the order is U.
+- U. CMaterialVar vtable (RVA 0xB3420, 34 entries) and setter semantics, the autodetect algorithm (0x27DF0), `GetStringValue` formats, the patch expansion algorithm (0xCD60, 0x10380, 0xFCC0), the include path rule (0x6AD40), and that the loader does not enable escape sequences. These came from the first REA pass, which ran while other agents were switching the shared session; patch and escape items were re-run with the correct binary at the time, the setter items were not re-run. `SetVecComponentValue` (0x281B0) is implemented from memory of the SDK, not from the disassembly.
+
+### 11.3 Decisions
+
+- Own abstract interfaces in `matsys/gmod/` with GMod's slot order; `Material` has 100 virtual slots and no destructor slot, `MaterialVar` 31. The test calls slots by number (`MaterialVar` 1-30, `Material` 0-90, 94-95), which pins the order for every slot called.
+- `IMaterialVar`'s inline fields (+0x08 string, +0x10 int, +0x14 vec4, +0x24 type bits, +0x26 symbol) are kept in step by every setter; they are asserted with `static_assert`. The derived-part layout (+0x28 on) is not copied: nothing outside the DLL reads it.
+- `Material` keeps the final patch-expanded document and rebuilds its vars from it on `Precache`/`Uncache`; `PrecacheVars(KeyValues*...)` ignores its arguments (we have no KeyValues).
+- The shader side is a `ShaderCatalog` (name plus parameter names and defaults). The test uses a data table. Loading the real stdshader DLLs to fill it is not done (open problem 2).
+- `CreateMaterial` with an existing manual name returns the existing material (stock behaviour unverified).
+
+### 11.4 Open problems
+
+1. The state comparison against stock needs a recording of stock material state (names, shader, var types and values) from the running game, replayed through `MaterialDict`. Not written.
+2. The null shader host (`GetShader`, `InitShaderParams`, `InitShaderInstance` from the real stdshader DLLs) is not written; default values for shader parameters are therefore test data.
+3. Texture, proxy, state-snapshot slots return "not loaded" values until phases 3-6; `GetMappingWidth/Height` return 0.
+4. The error material's definition (`Wireframe`, `$color [1 0 1]`) is a stand-in; the stock one was not read.
+5. `$fallbackmaterial`, the undecoded conditional tokens, `SetVecComponentValue`, and `CreateMaterial` on a duplicate name need REA against the stock code.
+6. The `NameTable` is single-thread; worker-thread readers (3.2) need a seqlock or a snapshot.
