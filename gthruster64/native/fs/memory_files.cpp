@@ -155,7 +155,6 @@ void FileCaches::addFiles(void* handle, const char** names, int count) {
         request.context = entry;
         request.flags = kAsyncAllocNoFree;
         request.pathId = "GAME";
-        request.specificFile = reinterpret_cast<void*>(0xFFFF);
         if (async_.submit(request, &entry->control) != AsyncStatus::Ok) cache->pending.fetch_sub(1);
     }
 }

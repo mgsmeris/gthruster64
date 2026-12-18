@@ -47,7 +47,7 @@ struct AddonObject {
     char reserved0[0x48 - 0x10];
     ListContainer subscribed;        // +0x48, slot 6
     ListContainer details;           // +0x58, slot 23
-    ListContainer mountedIds;        // +0x68, slot 7
+    ListContainer nonAddonItems;     // +0x68, slot 7: NonAddonItemNode
     void* slot11Value;               // +0x78
     char reserved1[0xb0 - 0x80];
     uint64_t pendingJobs;            // +0xb0: slot 20 reports whether there are none
@@ -55,7 +55,7 @@ struct AddonObject {
     uint8_t mountAvailablePending;   // +0xc0, slots 29 and 30
     char reserved3[0xc8 - 0xc1];
 };
-static_assert(offsetof(AddonObject, subscribed) == 0x48 && offsetof(AddonObject, details) == 0x58 && offsetof(AddonObject, mountedIds) == 0x68 &&
+static_assert(offsetof(AddonObject, subscribed) == 0x48 && offsetof(AddonObject, details) == 0x58 && offsetof(AddonObject, nonAddonItems) == 0x68 &&
                   offsetof(AddonObject, slot11Value) == 0x78 && offsetof(AddonObject, pendingJobs) == 0xb0 && offsetof(AddonObject, mountAvailablePending) == 0xc0 &&
                   sizeof(AddonObject) == 0xc8,
               "the layout the stock callers read");

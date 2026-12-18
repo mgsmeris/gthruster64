@@ -10,7 +10,8 @@ namespace g64fs {
 
 // The slots of the Addon object that the tasks call on it, as the stock tasks do.
 namespace addon_slot {
-constexpr int Clear = 0, UpdateModPath = 1, Unmount = 17, ListSubscribed = 6, AddJob = 22, ScanFloatingAddons = 24, AddToIndex = 25;
+constexpr int Clear = 0, UpdateModPath = 1, SetShouldMount = 4, ListSubscribed = 6, ListNonAddonItems = 7, Unmount = 17, AddJob = 22;
+constexpr int ListDetails = 23, ScanFloatingAddons = 24, AddToIndex = 25;
 constexpr int AddSubscription = 14, AddDetails = 26, FromSteamState = 27, ClearMissingInfoTitles = 28, IsMountPending = 29;
 constexpr int SetMountPending = 30, DetailsDownloaded = 31, DetailsPending = 32, Think = 9, Notifier = 11, IsKnown = 12;
 }   // namespace addon_slot

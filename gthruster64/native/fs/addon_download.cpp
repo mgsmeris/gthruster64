@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +34,7 @@ constexpr size_t kLegacyTrailerSize = 8;               // uncompressed size, the
 constexpr size_t kGmaTimestampOffset = 13;             // "GMAD", version, owner id (8): the time stamp field
 constexpr size_t kLzmaHeaderSize = LZMA_PROPS_SIZE + 8;
 constexpr size_t kExtractChunk = 1 << 20;
+constexpr uint64_t kMaxExtractedSize = UINT32_MAX;     // GmaArchive::mount refuses a pack above 4 GB
 constexpr int kStalledBytesPerWindow = 0x2000;
 constexpr int kStalledWindowsBeforeCancel = 5;
 constexpr auto kStallWindow = std::chrono::seconds(10);
@@ -108,6 +110,8 @@ private:
         if (packed_.size() < kLzmaHeaderSize) return false;
         uint64_t totalSize;
         std::memcpy(&totalSize, packed_.data() + LZMA_PROPS_SIZE, sizeof totalSize);
+        // The size comes from the download; a pack the addon layer would refuse to mount is not written to disk.
+        if (totalSize > kMaxExtractedSize) return false;
         totalSize_ = totalSize;
 
         std::error_code error;
@@ -143,7 +147,7 @@ private:
 
     std::vector<uint8_t> packed_;
     std::string outputPath_;
-    uint64_t totalSize_ = 0;
+    std::atomic<uint64_t> totalSize_{0};   // set by the worker, read by progress()
     std::atomic<uint64_t> written_{0};
     std::atomic<bool> finished_{false};
     std::atomic<bool> succeeded_{false};

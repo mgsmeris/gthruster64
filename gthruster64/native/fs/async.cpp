@@ -13,10 +13,6 @@ namespace {
 
 constexpr size_t kReadBufferAlignment = 4096;
 
-bool isActive(AsyncStatus status) {
-    return status == AsyncStatus::Pending || status == AsyncStatus::InProgress || status == AsyncStatus::Unserviced;
-}
-
 }   // namespace
 
 void* allocateReadBuffer(size_t bytes) { return _aligned_malloc(bytes == 0 ? 1 : bytes, kReadBufferAlignment); }
@@ -216,7 +212,8 @@ AsyncStatus AsyncEngine::prepare(AsyncJob& job, bool& needsRead) {
             if (!job.source_) return AsyncStatus::FileOpen;
             job.sourceOffset_ = source.fileOffset + (offset + job.preloadLength_ - preloadSize);
             job.keepPackMounted_ = location.searchPath;
-        }    } else if (wanted != 0) {
+        }
+    } else if (wanted != 0) {
         if (!job.looseFile_.open(location.osPath.c_str())) return AsyncStatus::FileOpen;
         job.source_ = &job.looseFile_;
         job.sourceOffset_ = offset;
@@ -273,25 +270,26 @@ void AsyncEngine::finishJob(AsyncJob& job, AsyncStatus result) {
     if (result != AsyncStatus::Ok && job.systemBuffer_) job.request_.data = nullptr;
     if (result == AsyncStatus::Ok && (job.request_.flags & kAsyncNullTerminate) && job.buffer_)
         static_cast<char*>(job.buffer_)[job.bytesRead_] = '\0';
+    // The final status is stored before the callback so the callback, and any thread it hands the result to, reads it.
+    // AsyncFinish waiters sleep on finished_ and wake only once the callback has returned, as the stock job does.
+    job.status_.store(result);
     if (job.request_.callback) job.request_.callback(job.request_, job.bytesRead_, result);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         live_.erase(&job);
     }
-    job.status_.store(result);
-    job.status_.notify_all();
+    job.finished_.store(true);
+    job.finished_.notify_all();
     job.release();
 }
 
 AsyncStatus AsyncEngine::finish(AsyncJob* job, bool wait) {
     if (!job) return AsyncStatus::Failure;
-    if (wait && !job->claimed_.exchange(true)) job->engine_.runBlocking(*job);
-    AsyncStatus current = job->status_.load();
-    while (wait && isActive(current)) {
-        job->status_.wait(current);
-        current = job->status_.load();
+    if (wait) {
+        if (!job->claimed_.exchange(true)) job->engine_.runBlocking(*job);
+        job->finished_.wait(false);
     }
-    return current;
+    return job->status_.load();
 }
 
 AsyncStatus AsyncEngine::getResult(AsyncJob* job, void** data, int* size) {

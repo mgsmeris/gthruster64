@@ -93,13 +93,12 @@ bool addonShouldMount(AddonObject* self, uint64_t id) {
 // Slot 4 (4F0C0).
 void addonSetShouldMount(AddonObject* self, uint64_t id, bool mount) { self->state->shouldMount[id] = mount; }
 
-// Slot 12 (4B980): an id of the subscribed list or of the mounted-id list.
+// Slot 12 (4B980): an id of the subscribed list or of the list of items that are not addons.
 bool addonIsKnown(AddonObject* self, uint64_t id) {
     for (ListNode* link = self->subscribed.head->next; isElement(link, self->subscribed); link = link->next)
         if (asNode<SubscribedAddon>(link)->workshopId == id) return true;
-    // Nodes of the second list keep the id 0x48 bytes after their links' payload start; the list is only filled by the workshop jobs.
-    for (ListNode* link = self->mountedIds.head->next; isElement(link, self->mountedIds); link = link->next)
-        if (*reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(link) + 0x58) == id) return true;
+    for (ListNode* link = self->nonAddonItems.head->next; isElement(link, self->nonAddonItems); link = link->next)
+        if (asNode<NonAddonItemNode>(link)->workshopId == id) return true;
     return false;
 }
 
@@ -321,7 +320,7 @@ void addonScanFloatingAddons(AddonObject* self) {
 
 void* addonSubscribedList(AddonObject* self) { return &self->subscribed; }
 void* addonDetailsList(AddonObject* self) { return &self->details; }
-void* addonMountedIdList(AddonObject* self) { return &self->mountedIds; }
+void* addonNonAddonItemList(AddonObject* self) { return &self->nonAddonItems; }
 void addonSetSlot11Value(AddonObject* self, void* value) { self->slot11Value = value; }
 void* addonSlot11Value(AddonObject* self) { return self->slot11Value; }
 bool addonIsIdle(AddonObject* self) { return self->pendingJobs == 0; }
@@ -331,8 +330,8 @@ void addonSetMountAvailablePending(AddonObject* self) { self->mountAvailablePend
 // Slot 26 (4E590): a details block of 0x2638 bytes, kept in the list at +0x58 as the stock list keeps it.
 constexpr size_t kDetailsSize = 0x2638;
 void addonAddDetails(AddonObject* self, const void* details) {
-    char* const node = new char[0x10 + kDetailsSize];
-    std::memcpy(node + 0x10, details, kDetailsSize);
+    char* const node = new char[sizeof(ListNode) + kDetailsSize];
+    std::memcpy(node + sizeof(ListNode), details, kDetailsSize);
     ListNode* const link = reinterpret_cast<ListNode*>(node);
     ListNode* const head = self->details.head;
     link->next = head;
@@ -354,7 +353,7 @@ void* createAddonObject(FileSystem& files, void** table) {
     table[4] = reinterpret_cast<void*>(&addonSetShouldMount);
     table[5] = reinterpret_cast<void*>(&addonSaveNoMountList);
     table[6] = reinterpret_cast<void*>(&addonSubscribedList);
-    table[7] = reinterpret_cast<void*>(&addonMountedIdList);
+    table[7] = reinterpret_cast<void*>(&addonNonAddonItemList);
     table[10] = reinterpret_cast<void*>(&addonSetSlot11Value);
     table[11] = reinterpret_cast<void*>(&addonSlot11Value);
     table[12] = reinterpret_cast<void*>(&addonIsKnown);
@@ -380,7 +379,7 @@ void* createAddonObject(FileSystem& files, void** table) {
     g_addon.state = &g_state;
     g_addon.subscribed = {newEmptySentinel(), 0};
     g_addon.details = {newEmptySentinel(), 0};
-    g_addon.mountedIds = {newEmptySentinel(), 0};
+    g_addon.nonAddonItems = {newEmptySentinel(), 0};
     return &g_addon;
 }
 

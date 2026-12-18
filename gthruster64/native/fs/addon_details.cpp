@@ -88,7 +88,7 @@ void appendNode(ListContainer& list, ListNode* link) {
 
 // 486C0: an item that is no addon. An earlier entry of the same id that carries the mark is replaced.
 void addNonAddonItem(AddonObject* self, const UgcDetails* details, ItemKind kind) {
-    ListContainer& list = self->mountedIds;
+    ListContainer& list = self->nonAddonItems;
     for (ListNode* link = list.head->next; link != list.head; link = link->next) {
         auto* const node = reinterpret_cast<NonAddonItemNode*>(link);
         if (node->workshopId != details->publishedFileId || !node->flag69) continue;

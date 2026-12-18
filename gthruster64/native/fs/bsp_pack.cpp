@@ -205,7 +205,6 @@ bool BspPack::decompress(const Entry& entry, uint64_t position, PackSource& out)
     const uint8_t* stream = properties + LZMA_PROPS_SIZE;
     const size_t streamSize = packed.size() - kZipLzmaHeaderSize - LZMA_PROPS_SIZE;
 
-
     std::shared_ptr<uint8_t[]> unpacked(new uint8_t[entry.size]);
     SizeT outputSize = entry.size;
     SizeT inputSize = streamSize;

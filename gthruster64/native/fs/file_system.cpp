@@ -47,8 +47,6 @@ uint64_t fileSizeOf(const WIN32_FILE_ATTRIBUTE_DATA& data) {
     return (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
 }
 
-
-
 // The lookup key of a relative name: normalized and lower case. Loose paths use it too: the file system
 // ignores case, and the stock DLL returns the full path of a relative name in lower case anyway.
 std::string lookupKey(std::string_view name) {

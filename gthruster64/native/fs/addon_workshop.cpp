@@ -36,7 +36,8 @@ constexpr int kGameIsDedicatedServer = 2;
 constexpr int kGameUgcInterface = 15;
 
 constexpr int kScriptHostRun = 8;
-constexpr uint32_t kInstallFolderCapacity = 260;
+constexpr uint32_t kInstallFolderCapacity = 260;     // slot 16's buffer
+constexpr uint32_t kSteamStateFolderCapacity = 0x400; // slot 27's buffer
 
 FileSystem* g_files = nullptr;
 
@@ -392,20 +393,19 @@ void unlinkNode(ListContainer& list, ListNode* node) {
 
 void onUnsubscribed(void* addon, const PublishedFileEvent& event) {
     if (!isOwnEvent(event)) return;
-    constexpr int kSetShouldMount = 4, kUnmountById = addon_slot::Unmount, kSubscribedList = addon_slot::ListSubscribed, kIdList = 7;
     const uint64_t id = event.publishedFileId;
-    callVirtual<void>(addon, kSetShouldMount, id, true);
+    callVirtual<void>(addon, addon_slot::SetShouldMount, id, true);
 
-    ListContainer& subscribed = *callVirtual<ListContainer*>(addon, kSubscribedList);
+    ListContainer& subscribed = *callVirtual<ListContainer*>(addon, addon_slot::ListSubscribed);
     if (SubscribedAddon* const known = findById(subscribed, id, &SubscribedAddon::workshopId)) {
-        callVirtual<void>(addon, kUnmountById, id, "addon unsubscribed");
+        callVirtual<void>(addon, addon_slot::Unmount, id, "addon unsubscribed");
         if (known->flagC7) workshop::files().removeFile(known->cachePath, "MOD");
         unlinkNode(subscribed, &known->links);
         delete known;
         callVirtual<void>(addon, addon_slot::SetMountPending);
         queue(addon, workshop::makeMountAvailable());
     } else {
-        ListContainer& items = *callVirtual<ListContainer*>(addon, kIdList);
+        ListContainer& items = *callVirtual<ListContainer*>(addon, addon_slot::ListNonAddonItems);
         if (NonAddonItemNode* const item = findById(items, id, &NonAddonItemNode::workshopId)) {
             unlinkNode(items, &item->links);
             delete item;
@@ -428,7 +428,7 @@ void think(void* addon) {
     while ((step = g_queue.runFront()) == JobQueue::Step::Finished) {
     }
     if (step == JobQueue::Step::Running) return;
-    ListContainer& details = *callVirtual<ListContainer*>(addon, 23);
+    ListContainer& details = *callVirtual<ListContainer*>(addon, addon_slot::ListDetails);
     if (details.size == 0 || !g_queue.empty()) return;
 
     int added = 0;
@@ -523,7 +523,7 @@ void addSubscriptionFromSteam(void* addon, uint64_t id) {
     constexpr uint8_t kNoFile = 1, kDupe = 2, kSave = 3, kDemo = 4;
     uint8_t rank = kNoFile;
     if (!(state & ugc_item_state::LegacyItem)) {
-        char folder[0x400] = {};
+        char folder[kSteamStateFolderCapacity] = {};
         uint64_t size = 0;
         uint32_t timestamp = 0;
         if (ugc.itemInstallInfo(id, size, folder, sizeof(folder), timestamp)) {
@@ -545,7 +545,7 @@ void addSubscriptionFromSteam(void* addon, uint64_t id) {
         node->workshopId = id;
         node->rank = rank;
         node->flag69 = 1;
-        ListContainer& items = *callVirtual<ListContainer*>(addon, 7);
+        ListContainer& items = *callVirtual<ListContainer*>(addon, addon_slot::ListNonAddonItems);
         node->links.next = items.head;
         node->links.previous = items.head->previous;
         items.head->previous->next = &node->links;

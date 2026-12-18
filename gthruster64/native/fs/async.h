@@ -51,6 +51,7 @@ private:
     AsyncEngine& engine_;
     std::atomic<int> references_{1};   // held by whoever runs the job until it finishes
     std::atomic<AsyncStatus> status_{AsyncStatus::Pending};
+    std::atomic<bool> finished_{false};   // set once the callback has returned; AsyncFinish waits on it
     // Set by the one thread that runs or aborts the job: a worker, a caller of AsyncFinish that would
     // otherwise wait for a worker, or AsyncAbort on a job that has not started.
     std::atomic<bool> claimed_{false};
