@@ -12,6 +12,12 @@ set SDK=..\..\sdk2013\mp\src
 set SAINC=/Isa12\gmod /Isdkfix /I%SDK%\utils\lzma\C /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
 cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /Zi /Fdobj\shaderapi12.pdb %SAINC% /Foobj\shaderapi12.obj sa12\shaderapi12.cpp >nul || (echo shaderapi12.cpp failed & exit /b 1)
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
+rem the same sa12 code as a drop-in shaderapidx9.dll for the redirect loader (docs/shaderapi-d3d12.md); it ships in gthruster64\bin\win64
+if not exist obj\sa12 mkdir obj\sa12
+cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\sa12\shaderapidx9_c.pdb /Foobj\sa12\ sa12\shaderapidx9_dll.cpp obj\shaderapi12.obj obj\LzmaDec.obj /Feobj\sa12\shaderapidx9.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\sa12\shaderapidx9.pdb user32.lib advapi32.lib >nul || (echo shaderapidx9_dll.cpp failed & exit /b 1)
+if exist ..\dist (if not exist ..\dist\bin\win64 mkdir ..\dist\bin\win64)
+if exist ..\dist copy /y obj\sa12\shaderapidx9.dll ..\dist\bin\win64\ >nul
+if exist ..\dist copy /y obj\sa12\shaderapidx9.pdb ..\dist\bin\win64\ >nul
 rem the shared core (log, jobs, frame profiler): one DLL every part of gThruster64 in the game loads
 cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\g64core_c.pdb /Foobj\ core\g64core.cpp /Feobj\gthruster64_core.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\gthruster64_core.pdb synchronization.lib >nul || (echo g64core.cpp failed & exit /b 1)
 rem a running game keeps the core loaded (it is pinned): rename it aside, as the module below
