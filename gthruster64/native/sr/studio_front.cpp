@@ -96,7 +96,7 @@ void StudioRenderFront::Shutdown() {
 void StudioRenderFront::BeginFrame() {
     if (!drawer_) return;
     if (glint_) glint_->create();
-    if (services_ && services_->cvar) drawer_->setMode(cvars_.queued() ? StudioDrawer::Mode::Parallel : StudioDrawer::Mode::Inline);
+    if (services_ && services_->cvar) drawer_->setMode(cvars_.queued() && services_->front->recordsAsynchronously() ? StudioDrawer::Mode::Parallel : StudioDrawer::Mode::Inline);
     drawer_->releaseFinishedFrames(&retired_);
     inFrame_ = true;
 }

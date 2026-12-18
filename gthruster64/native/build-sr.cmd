@@ -8,6 +8,7 @@ call "%~dp0build-stream.cmd" dll || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\sr mkdir obj\sr
+set SR_GMOD=/Imatsys /Isa12\gmod /Isdkfix /I..\..\sdk2013\mp\src\public /I..\..\sdk2013\mp\src\public\tier0 /I..\..\sdk2013\mp\src\public\tier1 /I..\..\sdk2013\mp\src\common /DNOMINMAX /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64
 set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
 cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
 echo built sr
@@ -19,7 +20,7 @@ cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp
 echo built drawtest
 cl %SR_FLAGS% sr\fronttest.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
 echo built fronttest
-cl %SR_FLAGS% /LD sr\sr_main.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Feobj\studiorender_sr.dll /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% %SR_GMOD% /LD sr\sr_main.cpp sr\stock_services.cpp sr\context_stream.cpp render\core_link.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Feobj\studiorender_sr.dll /link synchronization.lib || exit /b 1
 echo built studiorender_sr.dll
 cl %SR_FLAGS% sr\triangletest.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\triangletest.exe /link synchronization.lib || exit /b 1
 echo built triangletest

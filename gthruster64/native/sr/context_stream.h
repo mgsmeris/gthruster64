@@ -50,7 +50,7 @@ public:
     virtual void uploadGlintImage(TextureHandle texture, const uint8_t* image) = 0;
 };
 
-class ContextStream final : public SubStream {
+class ContextStream : public SubStream {
 public:
     ContextStream(g64ms::IMatRenderContext& context, StreamHost& host);
     ~ContextStream() override;
