@@ -392,6 +392,7 @@ void Material::Uncache(bool preserveVars) {
     renderState_.reset();
     proxies_.release();
     proxiesBuilt_ = false;
+    declaresProxies_ = false;
     if (!preserveVars) {
         releasePublishedVars();
         vars_.clear();

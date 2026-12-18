@@ -377,10 +377,10 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
         bindStandIn(material);
         return;
     }
-    // Without a load job (a synchronous dictionary, or a material uncached since its job) the first bind initialises the material here,
-    // on the game thread, so that the variables copied below are the ones its shader made.
+    // Without a load job (a synchronous dictionary, or a material uncached since its job) the render thread initialises the material
+    // before the variables are copied below, so that they are the ones its shader made.
     if (!material.shaderReady()) {
-        material.Precache();
+        sync([&material](RenderContext&) { material.Precache(); });
         if (material.loadFailed()) {
             bindStandIn(material);
             return;
