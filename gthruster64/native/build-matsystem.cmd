@@ -33,7 +33,10 @@ cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Ima
 echo built materialsystem.dll
 if /i "%1"=="test" set BUILDTEST=1
 if /i "%1"=="testexe" set BUILDTEST=1
-if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp fs\io.cpp fs\vpk.cpp fs\path.cpp /Feobj\matsystemtest.exe /link user32.lib || exit /b 1
+if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp fs\io.cpp fs\vpk.cpp fs\path.cpp %SDK_OBJECTS% /Feobj\matsystemtest.exe /link /LIBPATH:obj\matsystem tier0.lib vstdlib.lib user32.lib || exit /b 1
+rem The test exe imports tier0 and vstdlib like the DLL does; they are the game's.
+if not defined GMOD_BIN set GMOD_BIN=C:\Program Files (x86)\Steam\steamapps\common\GarrysMod\bin\win64
+set PATH=%GMOD_BIN%;%PATH%
 if /i "%1"=="test" (
   obj\matsystemtest.exe 0 || exit /b 1
   obj\matsystemtest.exe 1 || exit /b 1

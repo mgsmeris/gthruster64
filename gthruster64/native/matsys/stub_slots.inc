@@ -8,7 +8,7 @@ void StubSystem::SetThreadMode(MaterialThreadMode_t mode, int serviceThread) {  
 MaterialThreadMode_t StubSystem::GetThreadMode() { return {}; }
 bool StubSystem::IsRenderThreadSafe() { return static_cast<bool>(true); }
 void StubSystem::ExecuteQueued() {  }
-IMaterialSystemHardwareConfig* StubSystem::GetHardwareConfig(const char* version, int* returnCode) { return real_->GetHardwareConfig(version, returnCode); }
+IMaterialSystemHardwareConfig* StubSystem::GetHardwareConfig(const char* version, int* returnCode) { return real_ ? real_->GetHardwareConfig(version, returnCode) : decltype(real_->GetHardwareConfig(version, returnCode)){}; }
 bool StubSystem::UpdateConfig(bool forceUpdate) { return {}; }
 bool StubSystem::OverrideConfig(const MaterialSystem_Config_t& config, bool forceUpdate) { return {}; }
 const MaterialSystem_Config_t& StubSystem::GetCurrentConfigForVideoCard() const { static const MaterialSystem_Config_t defaults; return defaults; }
@@ -59,28 +59,28 @@ void StubSystem::ToggleSuppressMaterial(char const* materialName) {  }
 void StubSystem::ToggleDebugMaterial(char const* materialName) {  }
 bool StubSystem::UsingFastClipping() { return static_cast<bool>(true); }
 int StubSystem::StencilBufferBits() { return {}; }
-void StubSystem::UncacheAllMaterials() { real_->UncacheAllMaterials(); }
-void StubSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) { real_->UncacheUnusedMaterials(recomputeStateSnapshots); }
-void StubSystem::CacheUsedMaterials() { real_->CacheUsedMaterials(); }
+void StubSystem::UncacheAllMaterials() { if (real_) real_->UncacheAllMaterials();  }
+void StubSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) { if (real_) real_->UncacheUnusedMaterials(recomputeStateSnapshots);  }
+void StubSystem::CacheUsedMaterials() { if (real_) real_->CacheUsedMaterials();  }
 void StubSystem::ReloadTextures() {  }
 void StubSystem::ReloadMaterials(const char* subString) {  }
-IMaterial* StubSystem::CreateMaterial(const char* materialName, KeyValues* vmtKeyValues) { return real_->CreateMaterial(materialName, vmtKeyValues); }
-IMaterial* StubSystem::FindMaterial(char const* materialName, const char* textureGroupName, bool complain, const char* complainPrefix) { return real_->FindMaterial(materialName, textureGroupName, complain, complainPrefix); }
-bool StubSystem::IsMaterialLoaded(char const* materialName) { return real_->IsMaterialLoaded(materialName); }
+IMaterial* StubSystem::CreateMaterial(const char* materialName, KeyValues* vmtKeyValues) { return real_ ? real_->CreateMaterial(materialName, vmtKeyValues) : decltype(real_->CreateMaterial(materialName, vmtKeyValues)){}; }
+IMaterial* StubSystem::FindMaterial(char const* materialName, const char* textureGroupName, bool complain, const char* complainPrefix) { return real_ ? real_->FindMaterial(materialName, textureGroupName, complain, complainPrefix) : decltype(real_->FindMaterial(materialName, textureGroupName, complain, complainPrefix)){}; }
+bool StubSystem::IsMaterialLoaded(char const* materialName) { return real_ ? real_->IsMaterialLoaded(materialName) : decltype(real_->IsMaterialLoaded(materialName)){}; }
 MaterialHandle_t StubSystem::FirstMaterial() const { return {}; }
 MaterialHandle_t StubSystem::NextMaterial(MaterialHandle_t handle) const { return {}; }
-MaterialHandle_t StubSystem::InvalidMaterial() const { return real_->InvalidMaterial(); }
-IMaterial* StubSystem::GetMaterial(MaterialHandle_t handle) const { return real_->GetMaterial(handle); }
-int StubSystem::GetNumMaterials() const { return real_->GetNumMaterials(); }
+MaterialHandle_t StubSystem::InvalidMaterial() const { return real_ ? real_->InvalidMaterial() : decltype(real_->InvalidMaterial()){}; }
+IMaterial* StubSystem::GetMaterial(MaterialHandle_t handle) const { return real_ ? real_->GetMaterial(handle) : decltype(real_->GetMaterial(handle)){}; }
+int StubSystem::GetNumMaterials() const { return real_ ? real_->GetNumMaterials() : decltype(real_->GetNumMaterials()){}; }
 void StubSystem::SetAsyncTextureLoadCache(void* fileCache) {  }
-ITexture* StubSystem::FindTexture(char const* textureName, const char* textureGroupName, bool complain, int additionalCreationFlags) { return real_->FindTexture(textureName, textureGroupName, complain, additionalCreationFlags); }
+ITexture* StubSystem::FindTexture(char const* textureName, const char* textureGroupName, bool complain, int additionalCreationFlags) { return real_ ? real_->FindTexture(textureName, textureGroupName, complain, additionalCreationFlags) : decltype(real_->FindTexture(textureName, textureGroupName, complain, additionalCreationFlags)){}; }
 bool StubSystem::IsTextureLoaded(char const* textureName) const { return {}; }
-ITexture* StubSystem::CreateProceduralTexture(const char* textureName, const char* textureGroupName, int width, int height, ImageFormat format, int flags) { return real_->CreateProceduralTexture(textureName, textureGroupName, width, height, format, flags); }
+ITexture* StubSystem::CreateProceduralTexture(const char* textureName, const char* textureGroupName, int width, int height, ImageFormat format, int flags) { return real_ ? real_->CreateProceduralTexture(textureName, textureGroupName, width, height, format, flags) : decltype(real_->CreateProceduralTexture(textureName, textureGroupName, width, height, format, flags)){}; }
 void StubSystem::BeginRenderTargetAllocation() {  }
 void StubSystem::EndRenderTargetAllocation() {  }
-ITexture* StubSystem::CreateRenderTargetTexture(int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth) { return real_->CreateRenderTargetTexture(width, height, sizeMode, format, depth); }
-ITexture* StubSystem::CreateNamedRenderTargetTextureEx(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth, unsigned int textureFlags, unsigned int renderTargetFlags) { return real_->CreateNamedRenderTargetTextureEx(name, width, height, sizeMode, format, depth, textureFlags, renderTargetFlags); }
-ITexture* StubSystem::CreateNamedRenderTargetTexture(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth, bool clampTexCoords, bool autoMipMap) { return real_->CreateNamedRenderTargetTexture(name, width, height, sizeMode, format, depth, clampTexCoords, autoMipMap); }
+ITexture* StubSystem::CreateRenderTargetTexture(int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth) { return real_ ? real_->CreateRenderTargetTexture(width, height, sizeMode, format, depth) : decltype(real_->CreateRenderTargetTexture(width, height, sizeMode, format, depth)){}; }
+ITexture* StubSystem::CreateNamedRenderTargetTextureEx(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth, unsigned int textureFlags, unsigned int renderTargetFlags) { return real_ ? real_->CreateNamedRenderTargetTextureEx(name, width, height, sizeMode, format, depth, textureFlags, renderTargetFlags) : decltype(real_->CreateNamedRenderTargetTextureEx(name, width, height, sizeMode, format, depth, textureFlags, renderTargetFlags)){}; }
+ITexture* StubSystem::CreateNamedRenderTargetTexture(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth, bool clampTexCoords, bool autoMipMap) { return real_ ? real_->CreateNamedRenderTargetTexture(name, width, height, sizeMode, format, depth, clampTexCoords, autoMipMap) : decltype(real_->CreateNamedRenderTargetTexture(name, width, height, sizeMode, format, depth, clampTexCoords, autoMipMap)){}; }
 ITexture* StubSystem::CreateNamedRenderTargetTextureEx2(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depth, unsigned int textureFlags, unsigned int renderTargetFlags) { return {}; }
 void StubSystem::BeginLightmapAllocation() {  }
 void StubSystem::EndLightmapAllocation() {  }
@@ -89,10 +89,10 @@ int StubSystem::AllocateWhiteLightmap(IMaterial* material) { return {}; }
 void StubSystem::UpdateLightmap(int lightmapPageId, int lightmapSize[2], int offsetIntoLightmapPage[2], float* floatImage, float* floatImageBump1, float* floatImageBump2, float* floatImageBump3) {  }
 int StubSystem::GetNumSortIDs() { return static_cast<int>(10); }
 void StubSystem::GetSortInfo(MaterialSystem_SortInfo_t* sortInfoArray) {  }
-void StubSystem::GetLightmapPageSize(int lightmap, int* width, int* height) const { real_->GetLightmapPageSize(lightmap, width, height); }
+void StubSystem::GetLightmapPageSize(int lightmap, int* width, int* height) const { if (real_) real_->GetLightmapPageSize(lightmap, width, height);  }
 void StubSystem::ResetMaterialLightmapPageInfo() {  }
 void StubSystem::ClearBuffers(bool clearColor, bool clearDepth, bool clearStencil) {  }
-IMatRenderContext* StubSystem::GetRenderContext() { return real_->GetRenderContext(); }
+IMatRenderContext* StubSystem::GetRenderContext() { return real_ ? real_->GetRenderContext() : decltype(real_->GetRenderContext()){}; }
 bool StubSystem::SupportsShadowDepthTextures() { return {}; }
 void StubSystem::BeginUpdateLightmaps() {  }
 void StubSystem::EndUpdateLightmaps() {  }
@@ -102,7 +102,7 @@ ImageFormat StubSystem::GetShadowDepthTextureFormat() { return static_cast<Image
 bool StubSystem::SupportsFetch4() { return {}; }
 bool StubSystem::SupportsCSAAMode(int numSamples, int qualityLevel) { return {}; }
 void StubSystem::RemoveModeChangeCallBack(ModeChangeCallbackFunc_t func) {  }
-IMaterial* StubSystem::FindProceduralMaterial(const char* materialName, const char* textureGroupName, KeyValues* vmtKeyValues) { return real_->FindProceduralMaterial(materialName, textureGroupName, vmtKeyValues); }
+IMaterial* StubSystem::FindProceduralMaterial(const char* materialName, const char* textureGroupName, KeyValues* vmtKeyValues) { return real_ ? real_->FindProceduralMaterial(materialName, textureGroupName, vmtKeyValues) : decltype(real_->FindProceduralMaterial(materialName, textureGroupName, vmtKeyValues)){}; }
 ImageFormat StubSystem::GetNullTextureFormat() { return static_cast<ImageFormat>(-1); }
 void StubSystem::AddTextureAlias(const char* alias, const char* realName) {  }
 void StubSystem::RemoveTextureAlias(const char* alias) {  }
@@ -113,7 +113,7 @@ bool StubSystem::IsInFrame() const { return {}; }
 void StubSystem::CompactMemory() {  }
 void StubSystem::ReloadFilesInList(IFileList* filesToReload) {  }
 bool StubSystem::AllowThreading(bool allow, int serviceThread) { return {}; }
-IMaterial* StubSystem::FindMaterialEx(char const* materialName, const char* textureGroupName, int context, bool complain, const char* complainPrefix) { return real_->FindMaterialEx(materialName, textureGroupName, context, complain, complainPrefix); }
+IMaterial* StubSystem::FindMaterialEx(char const* materialName, const char* textureGroupName, int context, bool complain, const char* complainPrefix) { return real_ ? real_->FindMaterialEx(materialName, textureGroupName, context, complain, complainPrefix) : decltype(real_->FindMaterialEx(materialName, textureGroupName, context, complain, complainPrefix)){}; }
 void StubSystem::FlushIfRenderQueueTooLarge() {  }
 bool StubSystem::TextureExistsByName(const char* name) { return {}; }
 bool StubSystem::IsMissing(const char* name) { return {}; }

@@ -78,7 +78,7 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
     if (returnCode) *returnCode = 0;
     if (!std::strcmp(name, kMaterialSystemVersion)) return static_cast<IMaterialSystem*>(this);
     if (!std::strcmp(name, kMaterialSystemStubVersion)) {
-        static StubSystem stub(MaterialSystem::instance());
+        static StubSystem stub;
         return &stub;
     }
     if (!std::strcmp(name, "ShaderDLL004")) {

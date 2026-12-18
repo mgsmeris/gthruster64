@@ -73,7 +73,8 @@ class Slot:
 # What the stock stub (CDummyMaterialSystem, vtable RVA 0xB71B0 of sha256 2f26f006...e788) does in each slot, read from the
 # bodies of the binary. Forwarded slots call the real system (a null check there is dropped: the stub always has one).
 # The slots that return the stock's own dummy objects (a dummy material, texture, hardware config, render context) are
-# forwarded too, because this DLL has no such objects.
+# forwarded too, because this DLL has no such objects. Before SetRealMaterialSystem there is nothing to forward to: the stock stub then
+# answers null for them.
 FORWARDED = {14, 65, 66, 67, 70, 71, 72, 75, 76, 77, 79, 81, 84, 85, 86, 95, 98, 108, 119}
 CONSTANT_RESULT = {12: "true", 63: "true", 93: "10", 104: "-1", 109: "-1", 112: "-1"}
 SPECIAL_BODY = {
@@ -91,7 +92,8 @@ def stub_body(slot):
     if slot.index in SPECIAL_BODY:
         return SPECIAL_BODY[slot.index]
     if slot.index in FORWARDED:
-        return f"{'return ' if slot.returns != 'void' else ''}real_->{slot.name}({slot.arguments()});"
+        call = f"real_->{slot.name}({slot.arguments()})"
+        return f"if (real_) {call}; " if slot.returns == "void" else f"return real_ ? {call} : decltype({call}){{}};"
     if slot.index in CONSTANT_RESULT:
         return f"return static_cast<{slot.returns}>({CONSTANT_RESULT[slot.index]});"
     return "" if slot.returns == "void" else "return {};"

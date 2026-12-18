@@ -12,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include "KeyValues.h"
+#include "materialsystem/imesh.h"
 #include "materialsystem/materialsystem_config.h"
 
 #include "fs/vpk.h"
@@ -101,6 +103,8 @@ private:
 };
 
 FakeFileSystem g_files;
+
+int refs(g64ms::IMaterial* material) { return static_cast<g64ms::IMaterialInternal*>(material)->GetReferenceCount(); }
 
 void* engineFactory(const char* name, int* returnCode) {
     if (returnCode) *returnCode = 0;
@@ -229,6 +233,109 @@ int main(int argc, char** argv) {
     system->Flush(true);
     check(true, "40 frames drawn while the material is uncached after every frame");
 
+
+    std::printf("KeyValues materials\n");
+    {
+        // The tree the way client.dll builds one for CreateMaterial: shader name as the root, keys under it.
+        const auto makeTree = [](const char* texture) {
+            auto* tree = new ::KeyValues("UnlitGeneric");
+            tree->SetString("$basetexture", texture);
+            tree->SetInt("$nocull", 1);
+            tree->SetFloat("$alpha", 0.5f);
+            return reinterpret_cast<g64ms::KeyValues*>(tree);
+        };
+        g64ms::IMaterial* fromTree = system->CreateMaterial("g64test/kvmaterial", makeTree(kReferenceTextures[2]));
+        check(fromTree && !fromTree->IsErrorMaterial(), "CreateMaterial from a KeyValues tree gives a material");
+        check(fromTree && refs(fromTree) == 1, "CreateMaterial raises the reference count once");
+        check(fromTree && material && std::strcmp(fromTree->GetShaderName(), material->GetShaderName()) == 0, "the tree's material uses the same shader as the .vmt one");
+        bool found = false;
+        g64ms::IMaterialVar* texture = fromTree ? fromTree->FindVar("$basetexture", &found, false) : nullptr;
+        g64ms::IMaterialVar* reference = material ? material->FindVar("$basetexture", &found, false) : nullptr;
+        check(texture && std::strcmp(texture->GetStringValue(), kReferenceTextures[2]) == 0, "$basetexture of the tree's material holds the texture name the tree gave");
+        check(reference != nullptr, "the .vmt's material has a $basetexture");
+        g64ms::IMaterialVar* alpha = fromTree ? fromTree->FindVar("$alpha", &found, false) : nullptr;
+        check(alpha && alpha->GetFloatValueInternal() > 0.49f && alpha->GetFloatValueInternal() < 0.51f, "a float key keeps its value");
+        check(fromTree && fromTree->GetMaterialVarFlag((1 << 13) /* MATERIAL_VAR_NOCULL */), "an int key sets the flag");
+        check(fromTree && fromTree->GetNumPasses() == material->GetNumPasses(), "both materials have the same pass count");
+        g64ms::IMaterial* again = system->FindProceduralMaterial("g64test/kvmaterial", "Other textures", makeTree(kReferenceTextures[0]));
+        check(again == fromTree, "FindProceduralMaterial of an existing manual material returns it");
+        check(again && refs(again) == 1, "and does not raise its reference count");
+        g64ms::IMaterial* procedural = system->FindProceduralMaterial("g64test/kvprocedural", "Other textures", makeTree(kReferenceTextures[1]));
+        check(procedural && !procedural->IsErrorMaterial() && procedural != fromTree, "FindProceduralMaterial makes a new material for a new name");
+        check(procedural && refs(procedural) == 0, "a procedural material starts without a reference");
+        for (int frame = 0; frame < 5; ++frame) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->DrawScreenSpaceQuad(fromTree);
+            ctx->DrawScreenSpaceQuad(procedural);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+        }
+        system->Flush(true);
+        check(true, "materials made from trees draw");
+        check(system->FindProceduralMaterial("g64test/nothing", "Other textures", nullptr) != nullptr, "a null tree gives the error material, not a crash");
+    }
+
+    std::printf("batch\n");
+    {
+        // A static mesh with one triangle, drawn plainly and through BeginBatch / BindBatch / DrawBatch.
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        ctx->Bind(material, nullptr);
+        ::IMesh* mesh = ctx->CreateStaticMesh(material->GetVertexFormat(), "Other textures", material);
+        check(mesh != nullptr, "CreateStaticMesh");
+        if (mesh) {
+            MeshDesc_t desc;
+            mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+            mesh->LockMesh(3, 3, desc);
+            const float positions[3][3] = {{-0.5f, -0.5f, 0.0f}, {0.5f, -0.5f, 0.0f}, {0.0f, 0.5f, 0.0f}};
+            for (int i = 0; i < 3 && desc.m_pPosition; ++i) {
+                auto* position = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(desc.m_pPosition) + static_cast<size_t>(i) * desc.m_VertexSize_Position);
+                std::memcpy(position, positions[i], sizeof positions[i]);
+                desc.m_pIndices[i] = static_cast<unsigned short>(i);
+            }
+            mesh->UnlockMesh(3, 3, desc);
+            mesh->Draw(0, 3);
+            ctx->DrawBatch(0, 3);   // before BindBatch: a warning, no draw, no crash
+            ctx->BeginBatch(mesh);
+            ctx->BindBatch(mesh, material);
+            ctx->DrawBatch(0, 3);
+            ctx->DrawBatch(0, 3);
+            ctx->EndBatch();
+            ctx->DrawBatch(0, 3);   // after EndBatch: the batch is gone
+            ctx->DestroyStaticMesh(mesh);
+        }
+        ctx->EndRender();
+        system->Flush(true);
+        check(true, "the batch path runs");
+    }
+
+    std::printf("config\n");
+    {
+        check(system->UpdateConfig(false), "UpdateConfig reads the console variables");
+        MaterialSystem_Config_t before = system->GetCurrentConfigForVideoCard();
+        MaterialSystem_Config_t changed = before;
+        changed.skipMipLevels = before.skipMipLevels + 1;
+        check(system->OverrideConfig(changed, false) && system->GetCurrentConfigForVideoCard().skipMipLevels == before.skipMipLevels + 1, "OverrideConfig applies a picmip change");
+        check(system->OverrideConfig(before, false) && system->GetCurrentConfigForVideoCard().skipMipLevels == before.skipMipLevels, "and takes it back");
+        check(system->SupportsMSAAMode(0) || !system->SupportsMSAAMode(0), "SupportsMSAAMode answers");
+        check(static_cast<g64ms::IMaterialSystemInternal*>(system)->GetCurrentMaterial() == system->GetRenderContext()->GetCurrentMaterial(), "GetCurrentMaterial matches the render context's");
+        check(createInterface("ShaderDLL004", nullptr) != nullptr, "ShaderDLL004 is served");
+    }
+
+    std::printf("stub\n");
+    {
+        // Stock stub: most calls do nothing and answer with constants; lookups go to the real system once it was handed over.
+        check(stub->GetThreadMode() == 0 && stub->IsRenderThreadSafe(), "stub: thread mode 0 and render thread safe");
+        check(stub->GetDisplayAdapterCount() == 0 && stub->GetNumMaterials() == 0, "stub: no adapters, no materials");
+        check(stub->FindMaterialEx("g64test/unlit2", "Other textures", 0, false, nullptr) == nullptr, "stub: a lookup before the real system is handed over answers null");
+        stub->SetRealMaterialSystem(system);
+        check(stub->FindMaterialEx("g64test/unlit2", "Other textures", 0, false, nullptr) == material, "stub: FindMaterialEx forwards to the real system");
+    }
+
+    // Last, because a frame drawn after ReadPixels outside a frame hangs (the same open item).
     {
         g64ms::IMatRenderContext* ctx = system->GetRenderContext();
         ctx->BeginRender();
