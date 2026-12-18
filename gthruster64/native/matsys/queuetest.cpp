@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "frame_buffer.h"
+#include "queued_dynamic_buffers.h"
 #include "image_packer.h"
 #include "lightmap_layout.h"
 #include "render_queue.h"
@@ -429,6 +430,85 @@ void testLightmapLayout() {
 
 }   // namespace
 
+
+// ---- dynamic buffer fronts: the game writes while the render thread is still drawing the previous frame
+
+// A shader API dynamic buffer: it places each lock at its own cursor, which starts away from the front's so the bind translation matters.
+struct FakeVertexTwin final : IVertexBuffer {
+    static constexpr int kCapacity = 256;
+    static constexpr int kStride = 12;   // VERTEX_POSITION
+    std::vector<uint8_t> memory = std::vector<uint8_t>(kCapacity * kStride);
+    int cursor = 5;
+    int locks = 0;
+    int VertexCount() const override { return cursor; }
+    VertexFormat_t GetVertexFormat() const override { return VERTEX_POSITION; }
+    bool IsDynamic() const override { return true; }
+    void BeginCastBuffer(VertexFormat_t) override {}
+    void EndCastBuffer() override {}
+    int GetRoomRemaining() const override { return kCapacity - cursor; }
+    bool Lock(int count, bool, VertexDesc_t& desc) override {
+        if (cursor + count > kCapacity) cursor = 0;
+        ++locks;
+        desc = VertexDesc_t();
+        desc.m_pPosition = reinterpret_cast<float*>(memory.data() + static_cast<size_t>(cursor) * kStride);
+        desc.m_nFirstVertex = cursor;
+        cursor += count;
+        return true;
+    }
+    void Unlock(int, VertexDesc_t&) override {}
+    void Spew(int, const VertexDesc_t&) override {}
+    void ValidateData(int, const VertexDesc_t&) override {}
+};
+
+struct BindProbe {
+    DynamicVertexFront* front;
+    FakeVertexTwin* twin;
+    int offsetInBytes, firstVertex;
+    int expectedFirst;
+    uint8_t expectedByte;
+    std::atomic<int>* wrong;
+};
+
+void runBindProbe(void* executor, const void* payload) {
+    const auto* probe = static_cast<const BindProbe*>(payload);
+    auto* self = static_cast<Executor*>(executor);
+    if (const int delay = self->delayMicroseconds.load(std::memory_order_relaxed)) spin(std::chrono::microseconds(delay));
+    const DynamicVertexFront::Bind bind = probe->front->translate(executor, probe->offsetInBytes, probe->firstVertex);
+    // The bind must point at where the twin holds this frame's data, and the data there must be what the game wrote.
+    const bool placed = bind.buffer == probe->twin && bind.firstVertex == probe->twin->cursor - 4 &&
+                        bind.offsetInBytes == bind.firstVertex * FakeVertexTwin::kStride &&
+                        probe->twin->memory[static_cast<size_t>(bind.firstVertex) * FakeVertexTwin::kStride] == probe->expectedByte;
+    if (!placed) probe->wrong->fetch_add(1);
+}
+
+void testDynamicBuffers() {
+    for (const bool threaded : {false, true}) {
+        Executor executor;
+        executor.delayMicroseconds = 300;
+        RenderQueue queue({&executor, 2, threaded});
+        FakeVertexTwin twin;
+        DynamicVertexFront front(queue, VERTEX_POSITION, twin.GetRoomRemaining(), [&](void*) -> IVertexBuffer* { return &twin; });
+        std::atomic<int> wrong{0};
+        check(front.GetRoomRemaining() == FakeVertexTwin::kCapacity - 5, "the front mirrors the twin's room");
+        for (int frame = 0; frame < 40; ++frame) {
+            VertexDesc_t desc;
+            check(front.Lock(4, true, desc), "a front lock succeeds");
+            const int first = desc.m_nFirstVertex;
+            auto* bytes = reinterpret_cast<uint8_t*>(desc.m_pPosition);
+            std::memset(bytes, 0x10 + frame, 4 * FakeVertexTwin::kStride);
+            front.Unlock(4, desc);
+            // The game reuses its memory at once (the next frame's lock); the render thread must still see this frame's data.
+            std::memset(bytes, 0xEE, 4 * FakeVertexTwin::kStride);
+            *queue.recording().append<BindProbe>(&runBindProbe) = {&front, &twin, first * FakeVertexTwin::kStride, first, 0, static_cast<uint8_t>(0x10 + frame), &wrong};
+            queue.endFrame();
+        }
+        queue.drain();
+        check(wrong.load() == 0, threaded ? "dynamic buffer data and binds are right with the render thread behind" : "dynamic buffer data and binds are right inline");
+        check(twin.locks == 40, "every unlock reached the twin once");
+        queue.shutdown();
+    }
+}
+
 int main() {
     testFrameBuffer();
     testInlineMatchesThreaded();
@@ -438,6 +518,7 @@ int main() {
     testSync();
     testShutdownWithFramesInFlight();
     testStress();
+    testDynamicBuffers();
     testLightmapPacker();
     testLightmapLayout();
     std::printf("queuetest: %d checks, %d failures\n", g_checks, g_failures);
