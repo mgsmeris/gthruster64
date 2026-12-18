@@ -1,6 +1,6 @@
 // Binary trace of calls on an IFileSystem / IBaseFileSystem object.
 //
-// File: 8 bytes magic "GTFSTRC1", then records until end of file.
+// File: 8 bytes magic ("GTFSTRC1" for the filesystem, "GTSRTRC1" for studiorender), then records until end of file.
 // Record: u32 payloadLen, then payload = u64 seq, u32 tid, u16 code, u16 nFields, fields...
 //   code    = slot number | (interface << 8); interface 0 = VFileSystem022 (144 slots),
 //             1 = VBaseFileSystem011 (17 slots).
@@ -32,6 +32,10 @@
 #include <windows.h>
 
 namespace conform {
+
+// Every trace file starts with 8 bytes naming the interface set it records, so a replay refuses a trace of another set.
+constexpr char kFsMagic[] = "GTFSTRC1";
+constexpr size_t kMagicBytes = 8;
 
 enum : uint8_t { TAG_INT = 1, TAG_HANDLE = 2, TAG_STR = 3, TAG_NULL = 4, TAG_BYTES = 5 };
 
@@ -138,19 +142,19 @@ public:
     Writer(const Writer&) = delete;
     Writer& operator=(const Writer&) = delete;
 
-    bool openFile(const char* path) {
+    bool openFile(const char* path, const char* magic = kFsMagic) {
         std::lock_guard<std::mutex> g(m_);
         close_nolock();
         f_ = fopen(path, "wb");
         if (!f_) return false;
-        fwrite("GTFSTRC1", 1, 8, f_);
+        fwrite(magic, 1, kMagicBytes, f_);
         return true;
     }
-    void openMemory() {
+    void openMemory(const char* magic = kFsMagic) {
         std::lock_guard<std::mutex> g(m_);
         close_nolock();
         mem_ = true;
-        buf_ = "GTFSTRC1";
+        buf_.assign(magic, kMagicBytes);
     }
     // Take the sequence number of a call. Call before forwarding.
     uint64_t begin() { return seq_.fetch_add(1, std::memory_order_relaxed); }
@@ -181,10 +185,10 @@ struct Trace {
     bool truncated = false;
     std::string error;
 
-    bool parse(const char* p, size_t n) {
+    bool parse(const char* p, size_t n, const char* magic = kFsMagic) {
         recs.clear(); truncated = false; error.clear();
-        if (n < 8 || memcmp(p, "GTFSTRC1", 8) != 0) { error = "bad magic"; return false; }
-        size_t o = 8;
+        if (n < kMagicBytes || memcmp(p, magic, kMagicBytes) != 0) { error = "bad magic"; return false; }
+        size_t o = kMagicBytes;
         while (o < n) {
             if (n - o < 4) { truncated = true; break; }
             uint32_t len; memcpy(&len, p + o, 4); o += 4;
@@ -195,14 +199,14 @@ struct Trace {
         std::stable_sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) { return a.seq < b.seq; });
         return true;
     }
-    bool loadFile(const char* path) {
+    bool loadFile(const char* path, const char* magic = kFsMagic) {
         FILE* f = fopen(path, "rb");
         if (!f) { error = "cannot open trace"; return false; }
         std::string fileBytes;
         char chunk[65536]; size_t got;
         while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) fileBytes.append(chunk, got);
         fclose(f);
-        return parse(fileBytes.data(), fileBytes.size());
+        return parse(fileBytes.data(), fileBytes.size(), magic);
     }
 private:
     bool parseRec(const char* p, size_t n) {

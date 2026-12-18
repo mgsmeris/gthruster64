@@ -154,9 +154,9 @@ One per model, built by `PrepareModel(hdr, vvd, vtx)` from three read-only input
 ```
 vertexFormat   VertexFormat_t flags exactly as the material's shader requests (stock formats: 0x41087 / 0x51087 family, compression on, stride 32 observed in play)
 vertexStride   from the format
-vertexData     groups back to back, each group start aligned to 16 bytes
-indexData      u16 indices, each group local to its own vertices (base-vertex addressing), each group start aligned to 4 bytes
-groups[]       { baseVertex, firstIndex, indexCount, vertexCount }
+vertexData     groups back to back (no padding between groups: draws use a base vertex, so no start needs an alignment); the vertex part ends padded to 16 bytes
+indexData      u16 indices, each range local to its own vertex run (base-vertex addressing)
+ranges[]       { baseVertex, firstIndex, indexCount, palette, weightClass }, one per bone palette of a group (phase 2, section 10)
 ```
 
 - **One vertex buffer and one index buffer per geometry**, created through the A2 extension (4.1 X5) as a placed resource in A1's default heap, 64 KiB pool aligned. Stock makes one `CMeshDX8` per group
@@ -305,7 +305,7 @@ The per-draw game-thread cost target is **3 us or less** (target, stock figure t
 
 | # | Question | Resolution |
 |---|---|---|
-| Q1 | Semantics of slots 47-51 and global `7EE600` (SR 7.1, 7.12): who clears the global, whether the by-index overrides act per mesh index or per material slot, the roles in slot 51 | Phase 1: client call sites A2EDA, BFE32, BFE77 decompiled with REA; shim trace of arguments over recorded sessions; scenes in the corpus that exercise each |
+| Q1 | Semantics of slots 47-51 and global `7EE600` (SR 7.1, 7.12): who clears the global, whether the by-index overrides act per mesh index or per material slot, the roles in slot 51 | **Settled for studiorender.dll by REA in phase 2 (section 10.1)**: the by-index overrides act per texture index, the flag byte of slot 48 is the override type, nothing but slot 47 writes the global and `47(null)` clears it. The client side (who calls with what, in which order) is still to be read from the trace; the semantics we must implement do not depend on it |
 | Q2 | Is `GetCallQueue` ever non-null in play and what is `studio_queue_mode`'s default? (A2 says stock queued rendering is off) | Phase 1 trace: callers of `GetCallQueue` and the cvar value in a session; if stock never queues, our parallel mode has no stock behaviour to copy and the direct-mode trace is the oracle |
 | Q3 | Meaning of hwconfig slots 8, 17, 41, 57, 65, 66 (SR 4.5, 7.4); GMod's table has 78 entries | REA of the materialsystem hwconfig vtable bodies (A1's `gmod-vtables.md` section 7 has the table); behaviour pinned by trace of returned values |
 | Q4 | Does engine, client or tools read `studiohwdata_t` below `studioloddata_t` (`m_pMeshData`, groups, `m_pHWMorphDecalBoneRemap`)? | REA scan for loads at those offsets through the pointer returned by `GetHardwareData`; poison-fill replay (5.3) is the backstop |
@@ -328,3 +328,210 @@ The per-draw game-thread cost target is **3 us or less** (target, stock figure t
    five owners; a hole is a use-after-free in a worker, found late. Poisoning, generation tags and the unload-while-drawn stress test must exist before phase 4 is accepted.
 3. **GPU skin and morph equivalence (3.5, Q9).** The stock shaders the morph path needs, and A1 compute, are not read yet. If the hardware-morph route cannot be reproduced, flexed faces stay on the CPU fallback (in a job), the 2x goal for
    servers full of flexed player faces is at risk, and the plan keeps phase 6 limited to bone re-striping.
+
+## 9. Phase 1 results (recording shim, layouts, census)
+
+Code: `gthruster64/native/sr/` (`gmod/studio_gmod.h`, `gmod/istudiorender_gmod.h`, `mdl_view`, `corpus`, `sr_trace.h`, `sr_proxy.h`, `sr_replay.h`, `sr_intent.h`, `sr_fake.h`, `sr_scene.h`, `srtest.cpp`), built and run by `native/build-sr.cmd` (`obj\srtest.exe`). No DLL is produced; `G64TestedBuilds` is not exported anywhere.
+
+### 9.1 Layouts proven on real data
+
+The corpus walk reads every `.mdl` under `models/` of the eight mounted packs (`fallbacks`, `garrysmod`, `content_cstrike`, `content_hl2`, `hl2_misc`, `hl2_sound_misc`, `hl2_sound_vo_english`, `hl2_textures`) with its `.vvd` and first of `.dx90.vtx`, `.dx80.vtx`, `.sw.vtx`:
+
+- 6343 `.mdl`, 6256 with geometry, 87 without (animation-only), 0 unreadable, 0 failures. 167 flexed, 167 with eyes, 601 with vvd fixups, 2017 multi-LOD.
+- 21,062 meshes, 20,691 strip groups, 20,995 strips, 13,726,961 vertices, 36,673,419 indices. Versions 44 to 48. 0.2 s on 8 threads.
+- Strides 0x94 (`mstudiomodel_t`), 0x74 (`mstudiomesh_t`), 0xAC (`mstudioeyeball_t`), 0x40 (`mstudiotexture_t`) and the `.vtx` packed sizes hold on all of them; `.vtx` and `.vvd` checksums equal the `.mdl`'s; the meshes' vertex counts add up to the model's; the fixup runs add up to each LOD's vertex count; every index lies inside its strip group; no compressed vvd.
+- `mstudiomesh_t` +0x34 holds the real per-LOD vertex counts (`numLODVertexes`, non-increasing, first equals `numvertices`). The pointer slots (+0x30, model +0x78) hold stale compiler values in the file and are never read.
+- `studiohdr2index` (0x190) with `name2` overrides the 64-byte name (alyx.mdl: "Alyx.mdl"). VTX indices sit at odd byte offsets, so they are read as packed `uint16_t`.
+- Only one loose `.mdl` exists in the install (`gamemodes/terrortown/content/models/ttt/deerstalker.mdl`); Workshop `.gma` content is not scanned (no GMA reader yet).
+- `VertexDesc_t` (240), `IndexDesc_t` (24), `MeshDesc_t` (264) sizes and offsets of the SDK x64 compile are in the phase 1 notes for the downstream proxy: `m_pPosition` 88, `m_pBoneWeight` 96, `m_pBoneMatrixIndex` 104, `m_pNormal` 112, `m_NumBoneWeights` 80, `m_ActualVertexSize` 72, `m_nFirstVertex` 232, index pointer 240, index size 256.
+
+### 9.2 Cvar census of the stock DLL (all `ConVar` constructors in static init)
+
+| name | default | flags | notes |
+|---|---|---|---|
+| `studio_queue_mode` | 1 | 0 | change callback at 0x1800650C0 |
+| `r_hwmorph` | 1 | 0x4000 (cheat) | |
+| `r_randomflex` | 0 | 0x4000 (cheat) | |
+| `r_glint_procedural` | 0 | 0 | |
+| `r_glint_alwaysdraw` | 0 | 0 | |
+
+The string inventory has no other `r_*` or `studio_*` cvar names. The `mat_*_shadowmap` bias cvars the earlier review used belong to the client, not to this DLL.
+
+### 9.3 What the offline tests cover (`srtest.exe`, 121 checks, 0 failures)
+
+- Slot order through the raw vtable of a fake (the destructor is slot 52, GMod-only slots 47-51).
+- The model views on a real model and on 11 mutated copies, each refused.
+- The corpus walk above.
+- A scripted scene (13,344 calls, 60 frames, 14 real models) recorded through the proxy into a trace of 13,360 records, parsed back, truncated, and replayed against a fresh fake: 0 differences, every recorded slot but `GetTriangles` replayed. The same trace replayed against 22 fakes with one mutation each: every mutation is reported on its own slot, and the 20 that cannot change later results on no other slot.
+- The intent reducer: synthetic cases (split draws, corner order, strip against list, changed bone matrix, material or index each give another intent), and on `male_01` (8 draws, 4449 triangles) splitting the draws and permuting the palette slots leave the intent, a changed bone matrix does not.
+- `fstest` (614 checks) and `conformselftest` still pass after the trace container took a magic parameter.
+
+### 9.4 Not done in phase 1
+
+- The downstream recording proxy (wrapped `IMatRenderContext` and `IMesh` feeding the reducer from a live game) is not written; the reducer is tested on synthetic scenes and on geometry rebuilt from real model files. It needs the `MeshDesc_t` offsets above and a thunk table of 236 context slots and 44 mesh slots.
+- The stock trace corpus needs the user to run the game with the shim installed (not done: the game was not launched).
+- Q1 (meaning of slots 47-51 and the global at 0x7EE600) and the confirmation of the `Bind` slot were open here and are settled in section 10.1. Q2-Q4 (traces, heavy scans) remain open.
+
+## 10. Phase 2 results (model data build, merged buffers, restriping, hardware data)
+
+Code: `gthruster64/native/sr/`: `vertex_format.h/.cpp` (VertexFormat_t bits, layouts, the SDK's compressed normal and bone weight codecs), `model_data.h`, `model_prepare.cpp` (worker-safe build from the three files), `model_restrip.h/.cpp` (bone palette assignment), `model_pack.h/.cpp` (one vertex and one index buffer per LOD and format), `geometry_api.h` (what the build needs from A2: `GeometryService` = X5, `MaterialSource` = 4.2), `model_finish.h/.cpp` (materials, formats, geometry creation, `studiohwdata_t`, unload), `sr_fake_geometry.h` (fakes of the two services), `modeltest.cpp`. Built and run by `native/build-sr.cmd` (`obj\modeltest.exe`, after `obj\srtest.exe`). No DLL yet.
+
+### 10.1 Q1 and the Bind slot: evidence
+
+Binary: `bin\win64\studiorender.dll`, sha256 `f9fd6eb4...0d58da` (the REA evidence carries it). Facts marked **[re-verified]** were read again after `open_binary` on this DLL in the same batch (the REA session is shared; an earlier agent was answered from another binary); the others come from evidence whose subject hash is this DLL's. Addresses are VAs (image base 0x180000000); object offsets are from the `CStudioRenderContext` pointer.
+
+- **Global `0x1807EE600`** has five references: the static initialiser and the matching teardown (`0x180002D07`, `0x18008FC80`), slot 33 (`0x180061BB9`), slot 47 (`0x180061D4D`, `0x180061D68`). Only slot 47 writes it after start-up, and only slot 33 and slot 47 read it. **[re-verified]** No other function in this DLL reads it. So it is cleared only by calling slot 47 with null.
+- **Slot 47** (`0x180061D00`) **[re-verified]**: opens the VProf scope `CStudioRenderContext::GMOD_ModelMaterialOverride`, assigns the argument to the global (`CMaterialReference` assign, `0x1800683F0`), and if the byte at `this+0x268` (the previous override type) is 0 calls slot 33 (vtable `+0x108`) with `(global, 0)`.
+- **Slot 33** (`0x180061BB0`) **[re-verified]**: `if (type == 0 && global != null) material = global; type = argument; forced = material;` with `type` at `this+0x268` and `forced` at `this+0x260`. The test uses the type stored *before* this call. While no other override is active the global replaces whatever the engine passes, including null: the engine's "clear" call keeps the global.
+- **Slot 48** `(idx, material, flag)` (`0x180061BE0`, SR 2.3): `idx <= 0x1F`: `material[idx]` at `this+0x270+idx*8`, `flag[idx]` byte at `this+0x370+idx`. **Slot 49** clears both arrays.
+- **Material pick `0x1800045F0`** (called from the group loop `0x1800121A0` at `0x180012308`; also from `0x1800140B5`, `0x18005C475`) reads them: with the context `ctx = *(this+8)`, `forced = ctx+0x250`, `type = ctx+0x258`, and the argument `i` a **texture index of the .mdl** (the caller loads it as `textureIndex = skinRefRow[mesh.material]` and passes `pMaterialFlags[textureIndex]` as the fifth argument): `if (i < 32 && byIndex[i] != null && type == 0) { forced = byIndex[i]; type = flag[i]; }`. So the by-index overrides are keyed by **texture index** (not by mesh index and not by the skin-ref slot), they apply only while no forced override type is active, and the flag byte replaces the override type for that draw (slot 48's `bool` is therefore type 0 or 1, normal or build-shadows). When the result is null and the type is not 2 or 3 the model's own material `ppMaterials[i]` is used.
+- **Bind** is GMod `IMatRenderContext` slot 7: `0x1800045F0` binds with `(*param_2 + 0x38)(param_2, material, proxyData)`, param_2 being the render context `0x1800121A0` was given (SR 4.5: SDK slot 9 minus 2). Observed as the call through offset `+0x38` that ends the material setup in the decompiled `0x1800045F0` (after the `$lightmap` handling).
+- `pMaterialFlags[t]` (`0x180063100`, the material loader called from LoadModel): 1 when the material's `$clientShader` names `MouthShader`, else 0. The same function ORs `0x2` (env cubemap), `0x20` (frame buffer texture) and `0x80` (bump or phong) into `studiohdr_t::flags` and, for header flag `0x200`, loads `models/obsolete/obsolete` instead of the model's textures. The sizes of the arrays are `numtextures` (`hdr+0xCC`). `finishModel` reproduces all of it through `MaterialInfo`.
+- Not read: the client.dll call sites (A2EDA, BFE32, BFE77): which Lua-facing path sets the global, in which order against the by-index calls. The semantics above are all the replacement has to implement; the trace will give the order.
+
+The implementation consequence for phase 3: one `OverrideState { forced, forcedType, global, byIndex[32], flag[32] }` in `ContextBlock`, the three rules above, and the material pick with the texture index. Nothing else of slots 47-51 needs a layout.
+
+### 10.2 What the build does
+
+`prepareModel(mdl, vvd, vtx, options, &ModelData)` reads only the three files and is worker-safe; `finishModel` runs on the game thread (materials), `packGeometry` runs anywhere.
+
+- **Vertices.** The .vvd's LOD 0 order is the raw array through the fixup table (all fixups, in table order). Every LOD indexes it as `model.vertexIndex/48 + mesh.vertexOffset + origMeshVertId`: on all 6256 models with geometry no LOD's vertex id reaches the mesh's per-LOD count (`numLodVertexes[l]`), i.e. a LOD's vertices are a prefix of the mesh's run, so one array serves every LOD. Stock's compaction by `rootLOD` is not needed. Checked: bounding boxes of LOD 1+ lie within those of the root LOD on all models but two authored LOD models (`planks2_lod1`, `wall1b_lod1`), whose LOD 1 is a different mesh.
+- **Restriping.** Stock cuts strips to the 53 constant slots and loads the slots per strip from the .vtx's bone state changes. We discard those and plan again from the vertices' own bones (`model_restrip.cpp`): a model with at most `hardwareBones` bones gets one identity palette (slot = bone; all but 314 of the 6,256 models: one range per group, no map to upload); a larger one gets a first fit by fewest new bones, palettes of at most `hardwareBones` (minimum 9: three vertices of three bones). A palette is a *batch*: its triangles in source order, its own vertex run (a vertex used by two palettes is duplicated), and one range with the largest weight count of its triangles. Palettes are interned per model.
+- **Packing.** One vertex buffer and one index buffer per (LOD, format): the vertices of every group of the LOD with that format back to back, 16-bit indices relative to the range's base vertex, vertex part padded to 16 bytes (section 3.3, per-group alignment dropped: base-vertex draws need none). The format of a group is the union over the skin families of its materials' `GetVertexFormat`, completed (position, normal, 2D coordinate, and for skinned models bone indices with two weights) and reduced to what the packer fills. Layout order is the D3D9 stream order; compressed vertices use the SDK's UBYTE4 normal-and-tangent and SHORT2 weight codecs.
+- **Flex.** Per group a table of `FlexDelta` (vertex of the group's run, flex controller, delta position, delta normal, wrinkle), sorted by flex. The .mdl stores them as float16 (no model of the corpus carries the converted flag); all 3.36 million deltas decode to values below 512.
+- **Hardware data.** `StudioLodData::geometry` (was `meshData`; the engine never reads it, inferred, Q4) points at our `LodGeometry`; `studiohwdata_t::lods` points into the `HardwareModel` that owns it, so `unloadModel(hwdata)` needs nothing else. Materials, flags and switch points are in the stock fields. Geometry release is the service's job (deferred past in-flight frames).
+- Left for later phases: eyeball records, decal vertex runs and the hardware-morph decal bone remap (phase 3, with their consumers); the asynchronous Prepare/Finish split (phase 5) is only a different caller of the same functions.
+
+### 10.3 Test output (`obj\modeltest.exe`, all 6256 models with geometry of the eight packs, 8 threads, about 4 s per pass)
+
+```
+palette size 53: 6256 models, 4.1 s wall
+  20691 groups, 20986 draw ranges (the .vtx has 20995 strips), 12224473 triangles
+  vertices 13726961 source -> 13726961 built (1.000x), 16460 geometries, 512.4 MB vertex data, 70.0 MB index data
+  314 models with a non-identity palette, 3352 palettes, at most 54 in a model; 0 tristrips, 0 odd weight sums, 0 mesh ids out of file order
+  build 0.342 ms per model (single thread), publish 0.098 ms; worst skin error 2.44e-04, worst compressed normal 3.85 deg
+  167 flexed models (0 with converted flex data), 3362264 flex deltas; 2 models whose LOD 1 leaves LOD 0's bounds
+palette size 12: 6256 models, 3.9 s wall
+  20691 groups, 28475 draw ranges (the .vtx has 20995 strips), 12224473 triangles
+  vertices 13726961 source -> 13887261 built (1.012x), 16460 geometries, 519.6 MB vertex data, 70.0 MB index data
+  544 models with a non-identity palette, 10965 palettes, at most 195 in a model; 0 tristrips, 0 odd weight sums, 0 mesh ids out of file order
+all checks hold
+```
+
+- **Every model builds** (0 failures with 53 and with 12 slots; 12 forces the restriping on 544 models instead of 314).
+- **Merged buffers equal the source meshes**: per group, per LOD, the multiset of triangles read back from the uncompressed buffers (position, normal, tangent, coordinates, compared bitwise) equals the triangles read from the .vtx and .vvd by an independent reader.
+- **Skinning**: three random poses per model (random rotations, translations up to 64 units); positions and normals skinned through the buffers' palettes equal the CPU skin of the source vertices; the worst position error is 2.4e-4 units (tolerance 2e-5 times the magnitude plus 64).
+- **Compression**: the compressed layout decodes to the uncompressed one with identical positions, coordinates, bone indices and weights within 1e-3, normals within 3.85 degrees (tolerance 4.5).
+- `finishModel` on a fake material source (six vertex formats, one of them with wrinkle data and three weights) and a fake geometry service: header, switch points, group table and ranges are consistent; `unloadModel` releases every geometry once.
+- The draw count is no higher than stock's: 20,986 ranges against 20,995 strips at 53 slots.
+
+### 10.4 What A2 has to provide (interfaces used, `geometry_api.h`)
+
+`GeometryService::createGeometry(desc, blob&&)` (any thread, returns a handle at once; `desc` holds the vertex layout with element offsets and stride, vertex and index counts and the byte offset of the indices in the blob), `isResident(handle)`, `releaseGeometry(handle)` (epoch-deferred); `MaterialSource::findMaterial(path)` returning the material, `GetVertexFormat`, `IsErrorMaterial`, the `$clientShader` test and the three header-flag facts, all read on the game thread at publish time. This is X5 and 4.2 unchanged; the vertex layout is the D3D9 stream order of `VertexFormat_t`, so A1 builds its input layout from `GeometryDesc::layout`. The draw side (X6: palette copy and per-range map) takes a range's `palette` index and the model's palette table; identity palettes need no map.
+
+## 11. Phase 3 onwards: results of the second round
+
+Code in `gthruster64/native/sr/`: `model_build.h/.cpp` (async handshake), `flex.h/.cpp`, `lod.h/.cpp`, `context_block.h`, `a2_api.h`, `draw_request.h/.cpp`, `sr_fake_a2.h`, `sr_test_pool.h`; tests `asynctest.cpp`, `drawtest.cpp`, extended `modeltest.cpp`. `native/build-sr.cmd` builds and runs `srtest`, `modeltest`, `asynctest`, `drawtest`. Binaries were `open_binary`-ed right before each query; every answer below names the subject it came from (studiorender.dll sha256 `f9fd6eb4...`, engine.dll `f65f5e99...`, client.dll `405619a2...`).
+
+### 11.1 Findings
+
+- **Q4 answered, phase 2's retyping was wrong.** engine.dll `0x180110540` (and through `0x18010B330` the "Static Prop color mesh invalid" check in `0x180110430`) reads `studiohwdata_t` below the LOD level: for each LOD from `m_RootLOD` to `m_NumLODs` it takes `m_pMeshData` (offset 0 of `studioloddata_t`), walks `m_NumStudioMeshes` entries of stride 0x10 (`numGroups`, `groups*`), then the groups at stride 0x48, and **sums `numVertices` at +0x20**. The sum is compared with the vertex count in the static prop's `sp_*.vhv` file; a mismatch removes the prop's lighting. `StudioLodData::meshData` is therefore a real `StudioMeshData*` again, and every group's `numVertices` is the .vtx strip group's own count (`GroupData::sourceVertexCount`), not our re-striped count. `HardwareModel` owns the stock-shaped tree (`stockMeshes`, `stockGroups`; only `numVertices`, `flags`, `numStrips` filled). Not read: the other 10 engine sites that call `GetHardwareData`, and the two client.dll sites (EF8E0, 53AFC0). The poison-fill replay stays the backstop.
+- **`0x63100` (material loader).** There is no vmt created for a missing material. When no cd-texture directory yields a real material the loader looks every directory up **again with complaints on** (`FindMaterial(path, "Model textures", 1, "<model name> : ")`, prefix string bytes `20 3A 20`) and keeps the error material from the first loop. `MaterialSource::reportMissing` does this; the test checks one report per texture and directory.
+- **`0x60430` (hardware-morph decal bone remap).** Per LOD, bones used by *flexed* vertices get 1-based slots in order of first use (slot 0 reserved); the table has `numBones` ints (-1 for unused) and `m_nDecalBoneCount` is the number of slots. If `slots + 1` exceeds the hardware's bone slots (hwconfig slot 29) stock warns "Hardware morphing of decals will be busted!" and goes on (`ModelData::decalBonesOverflow`). The inner helper `0x18005FFA0` was not read: the counting rule above is inferred from the caller; 167 flexed models produce a remap, none overflows.
+- **Q9, stock hardware morph (`0x180013B30` ProcessFlexedMesh_SO, `0x18000C850`, `0x180026140`).** It is a CPU accumulate into a sparse per-vertex table that the morph object uploads. Per flex of the mesh: weights `w` and delayed `wd` of the controller and `pw`, `pwd` of the pair (the flex's own when it has none) go through the flex's ramp (`26140`: identity when target0 = 0 and target1 = 1, else 0 outside (t0, t3), linear up to t1, 1 to t2, linear down); the flex is skipped when all four are within 0.001 of zero. Per vertex animation record: `own = speed/255 * (w - wd) + wd`, `pair = speed/255 * (pw - pwd) + pwd`, `blended = (pair - own) * side/255 + own`, and position and normal deltas (int16 times 1/4096, or the header's scale when flag 0x200000 is set) are added multiplied by `blended`. Meshes of more than 65536 vertices are refused with "Could not process flex ... (> 65536 vertices)". **The converted data is fixed point: stock reads the .mdl's int16 fields after the engine converted them (flag 0x4000); `flex.cpp` reproduces the arithmetic and operation order and takes both encodings.** The GPU accumulate of the design (3.5) is the same sum over `FlexDelta` tables with the weight stage on the CPU; the wrinkle variant (`0x18000CB40`) was not read, its handling in `accumulateFlexes` is inferred.
+- **LOD choice (`0x180060790`)**: read and reproduced exactly (`lod.cpp`): metric 100/size, a negative last switch point marks the shadow LOD and is excluded, first LOD whose *next* switch point exceeds the metric.
+- **Client call sites of slots 47-51 (client.dll).** `0x1800A2EDA` (in `FUN_1800A2CD0`) is the Lua `GetRenderMesh` path: reads the returned table's `Mesh` (IMesh), `Material` and `Matrix`, warns "GetRenderMesh is given Lua Mesh, but not a Material! No mesh override will happen!", then calls slot 50 (`SetRenderMeshCount(1)`) and slot 51 (`SetRenderMesh(0, mesh, material, matrix)`) and points a draw record at the model matrix. `0x1800BFE32` and `0x1800BFE77` are two sites of one Lua function (`render.MaterialOverrideByIndex`): with 3 stack values it calls slot 48 (`index`, material or null, **flag 0**), otherwise slot 49. The flag is therefore always 0 (type Normal) from Lua; `render.MaterialOverride` (slot 47) was not among the three sites. The IMesh in the render-mesh path is a front object, which confirms T2: that draw stays on the direct path.
+- **Triangle order across palettes.** Stock draws strips in the .vtx's order. The first fit of phase 2 reordered triangles across palettes, which breaks alpha-blended meshes. `PaletteOrder::Sequential` (now the default) makes a palette a run of consecutive triangles, like the .vtx's strips. On the corpus at 53 slots it costs nothing (6,535 ranges both ways over the 314 models that need palettes); with only 12 slots (test setting) 22,374 against 15,165. The test compares every group's draw order with the one-palette build's.
+- **Flexes are int16 fixed point in the engine's memory.** The corpus .mdl files are float16; B2 must either convert like the engine does (flag 0x4000 set) or hand us the file as is. The build accepts both.
+
+### 11.2 What was built and how it is tested
+
+| Piece | Evidence (all on the corpus of 6,256 models unless noted) |
+|---|---|
+| Eyeball records (`EyeData`: eyeball record, body part, model, mesh with material type 1), `GroupData::eyeball` | 167 models with eyes, every eyeball has its mesh and its groups name it |
+| Decal geometry (`BuildOptions::keepDecalGeometry`: 40-byte `DecalVertex` per .vtx vertex with model bones, group-local triangle list) | sizes, indices and bones checked on all 13.7 M vertices; kept only on request, a model that gets its first decal is built again (0.4 ms) |
+| `model_build`: `prepare` (worker), `finish` (budgeted, game thread), `cancel`; files shared through `shared_ptr`; geometry jobs on workers; Pending until every geometry reports resident | `asynctest`: 120 models equal the synchronous build, 200-model spawn scene with delayed workers and residency (worst finish work in a frame 1.5 ms for a 2 ms budget, nothing Ready before its files were read), 60 random cancels leave no geometry and release nothing twice, a truncated .vtx fails with a reason |
+| `finishModel` split into `resolveMaterial`, `planGeometry`, `runGeometryJob`, `publishModel` | same data as before (modeltest unchanged) |
+| Body table (`BodyTable`: body parts, model spans, skin rows copied out of the .mdl) | the meshes drawn for random body and skin equal a second reading of the .mdl (480 draws) |
+| `context_block.h`: slots 33, 47, 48, 49 and the material pick, `StudioContext` publishing immutable `ContextBlock`s into the frame arena | truth table in `drawtest` |
+| `a2_api.h` + `draw_request.cpp`: `StudioDrawer::drawModel` (LOD, binds, arena copies, ordered slot, pins), `recordDraw` (only reads the request), batches of 16 into jobs, `RetireList` | inline and parallel (batch 16, 1, 7; delayed workers) execute identical operation logs and the same proxy order; the same when the caller overwrites bones, flex arrays, arguments and the context after each call; 300-frame unload-while-drawn stress: 0 draws of released geometry, 0 retired models left, 0 double releases |
+
+### 11.3 Left (before the third round)
+
+- The 53-slot DLL front (`CreateInterface`, the slot bodies mapping `DrawModelInfo_t` and the engine's calling conventions onto `DrawArgs`), `ComputeLighting*`, ambient and local lights in `ContextBlock`, decal and shadow application (the data is built; the ordered op log of 3.6 is not), eyes (`EyeData` is built, the eye mesh job is not written), debug draws and the direct-path cases of T2, `SetLODSwitchValue`.
+- The recorder emits the weight stage (`morphWeights`) for flexed groups; the A1 compute pass that applies it, and the CPU fallback's dynamic mesh output, are A1/A2 work.
+- Q4: ten engine and two client `GetHardwareData` sites not read. Q2, Q3, Q5-Q8, Q10-Q14 as before. Unchecked: whether stock's material pick keeps a by-index choice for the later meshes of the same draw (pick is applied per mesh here).
+
+### 11.4 Third round: the front, lighting, decals, shadows, eyes, debug draws
+
+Recovered from stock (studiorender.dll, sha256 f9fd6eb4...0d58da, base 0x180000000):
+
+- Slots 37 and 38 (`0x180028020`, `0x180028390`): fullbright (config +0x30) returns white; otherwise the cube is summed as n^2 times the face (x>0 uses face 0 else 1, y: 2/3, z: 4/5) accumulated x, y, z as `n2*c + prev`, then the first four lights only. Per light the pre-pass `0x1800280D0` computes the direction (position minus point for types 1 and 3, minus the direction for type 2), the falloff from the unnormalised delta through the table at `0x1800A8370` indexed by `flags & 7` (0: 1/eps, 1: 1/a0, 2: 1/(d a1 + eps), 3: 1/(d a1 + a0), 4: 1/(d2 a2 + eps), 5: 1/(d2 a2 + a0), 6: 1/((d2 a2 + d a1) + eps), 7: 1/(d2 a2 + (a0 + d a1)); 0 beyond `range`), then normalises with `v * (1 / (sqrt(x2+y2+z2) + 1.1920929e-07))`. Point lights give `max(dot, 0) * falloff` (dot summed y, x, z); directional ones `max(-dot(direction, n), 0) * falloff`; spots test the dot, then the cone cosine against `phiDot`/`thetaDot` and use `ratio` or `pow(ratio, falloff)` in double (CRT `0x18007ABF0`). Contributions are added only when positive, in light order. Slot 38 replaces the lambert dot with `max(amount, 0)` (point, directional) or `amount` under the same `>= 0` test (spot). Dispatch tables: `0x1800ACB50` (built at `0x180001080`) and `0x1800AC340` (`0x180001E84`), masks from `0x1800A8358`. `SetLocalLights` (`0x180028450`) derives `flags` from a0/a1/a2 non-zero.
+- Open question 1: the by-index material pick does not persist across the meshes of one draw (`0x1800045F0` only reads `ctx+0x250/0x258`, never stores). The per-mesh pick is right.
+- `0x18005FFA0`, the decal bone remap helper: per vertex, for each bone, weight non-zero and map entry negative gives the next index. Zero-weight bones are skipped (fixed in `model_prepare.cpp`).
+- `0x18000CB40` and `0x18000C850` (wrinkle and plain flex blend): `blended = ((pair - own) * side) * (1/255) + own`; deltas `raw * scale` first, then times the blend (fixed in `flex.cpp`).
+- Slot table of the stock vtable at `0x1800915F8`; the test reads the installed DLL and compares all 53 entries.
+
+Built (`native/sr`): `studio_front.*` (all 53 slots; `DrawModelInfo` to `DrawArgs`, LOD written back, static props, arrays, overrides, decal lists, shadows, config, modulation, perf stats, material lists), `sr_main.cpp` (`CreateInterface("VStudioRender025")`, exported `cvar`), `lighting.*`, `decals.*` (ordered operation log with tickets, lazily applied meshes), `eyes.*`, `debug_draw.*` (bone, hitbox, wireframe lines), `direct_path.h` (T2 seam), `vec_math.h`, `ContextBlock` with ambient cube, local lights and view state, A2 ops `Lighting`, `EyeParams`, `Shadow`, `Dynamic`.
+
+Tests (`fronttest.exe`): stock vtable 53 of 53; 20000 random lighting cases bit-identical to a literal transliteration of the stock sequences (both slots, flags 0..7, 0..5 lights); front called through the vtable by slot index; six draws each after one `AddDecal` give exactly 1+2+3+4+5+5 decal meshes with a limit of five, equal inline and on workers; shadow passes open and close once per draw, equal inline and on workers; the DLL links.
+
+Honest limits of this round (what the fourth round, 11.6, replaced is struck there):
+
+- The A2 and data-cache provider in `sr_main.cpp` fails `Connect` honestly until those DLLs exist; the front is exercised through `attach` with fakes.
+
+### 11.5 Left (before the fourth round)
+
+- `GetTriangles` (slot 43), static prop colour meshes, the flashlight pass, the eye-glint regenerator, the cvars, the caller survey and the debug shapes: see 11.6 for what was done and what is still open.
+- The A1 compute pass for the weight stage and the CPU fallback's dynamic mesh output are A1/A2 work.
+
+### 11.6 Fourth round: stock decals, eyes, colour meshes, flashlight, cvars, survey
+
+Tests call the stock DLL itself (`stock_dll.h`: the file is found through the game folder, its SHA-256 is checked, the pure functions are called through a fake `this`) and compare every bit.
+
+Decals (read from `0x180005260`, `0x180007650`, `0x18000AF40`, `0x18000ABA0`, `0x18000BD70`, `0x180005D80`, `0x1800074E0`, `0x18000A9B0`, `0x180005020`, `0x1800079B0`, `0x18000B780`; `0x18005E500` is `R_AddVertexToMesh`, the hardware vertex pack, already covered by `vertex_format.cpp`):
+
+- The decal is not ray traced: it is centred on the ray's start and projected orthographically along the delta. Stock `AddDecal` takes two more floats (the scale of the texture coordinates), now in the slot signature, the proxy and the replay.
+- Basis: normal = normalise(-delta); right = normalise(cross(up, normal)), with an odd fallback when that is shorter than 0.001; rows right, normal x right, normal. Decal to bone matrices are `ConcatTransforms` in the compiled SSE order. `VectorNormalize` is `v * (1 / (length + 1.1920929e-07))`.
+- Per vertex: facing test (weighted `n . row2 >= 0.1`), planar coordinates `((m1 y + m0 x) + m2 z) + m3` weighted over the bones, depth test only with `noPokeThru`, texture coordinates `0.5 * x / radius / scale + 0.5`. Per triangle: all three vertices must face the decal, one must be in range, the three clip codes must share no bit; models with more than one bone or with flexes draw the whole original triangle, others are clipped (Sutherland-Hodgman, order u low, u high, v low, v high) and emitted as a fan. The new vertex's normal is the normalised position (a stock bug, kept).
+- Meshes with `NO_DECAL`, translucent meshes of a two pass model and meshes without vertices receive no decals. Eviction: global `1.5 x maxDecals`, per model `maxDecals`, per mesh 0x800 indices; a draw over 0x7FFF indices is skipped.
+- Tests against the stock functions: basis and decal-to-bone matrices (4000 cases, 572 refused by both), facing (40000), planar and depth (40000), clipping (20000): 0 differ. The planar sum order had to be matched to the compiled one (the translation joins the z term first).
+- Superseded by 11.7: the `$modelmaterial` substitution is done, decals are built per LOD, the per model and global limits follow stock, and strips are emitted in stock's order (`(a, c, b)` for even triangles).
+
+Eyes (`0x1800250A0`, called per eyeball; the table of the procedural texture at `0x1800A8310`):
+
+- The shift is `sign(coordinate) * shift + coordinate` per axis with the config's `eyeShiftX/Y/Z`; the scale is `1 / irisScale + eyeSize` in double precision, times `boneScale / sqrt(3)` (`0.5773672`) when positive, then reciprocal; the planes are `-scale * axis` with the offset `0.5 - dot(origin, plane)`. When `bEyeMove` is clear the view direction is the eyeball's own forward vector, negated.
+- 20000 random eyeballs, bones, targets and configs: 0 differ from the stock function.
+- `BeginFrame`'s regenerator (`0x180024B30`) creates the 32x32 render target `_rt_eyeglint` and the procedural texture `proc_eyeglint` (group "Model textures", regenerator `0x180023AA0`, which draws the glint list built by `0x180024610` through `0x180024040`), and loads `vgui/black`. Done in 11.7.
+
+Static prop colour meshes: the engine sums `numVertices` over the groups of every mesh to check the lighting file (`.vhv`) against the model; `model_finish.cpp` keeps the .vtx's counts for that. The colour mesh of mesh `i` of the LOD is now handed to A2 as a `ColorStream` (`setColorStream`, default no-op for a backend without per vertex lighting) before the groups of that mesh and released after the last one; the index is the flat mesh index of the LOD, which is what `CColorMeshData::CreateResource` (engine.dll string at `0x1803CB858`) allocates. Not checked against a running game.
+
+Flashlight (`0x18000DA50`): per shadow entry whose first field is null (`AddShadow` without a material) it sets the flashlight state on the render context (`+0x428`: state copy, matrix copy, depth texture) and draws the model's own materials through `0x1800082E0`. `AddShadow` copies the 0x98 byte flashlight state and the 0x40 byte matrix (`0x18005FC30`). Done in `recordShadows`; tested by counting that the model's meshes are drawn once more.
+
+Cvars: `studio_queue_mode` (default "1", change callback `0x1800650C0`) and `r_hwmorph` (default "1", FCVAR_CHEAT), registered through the verified x64 `ConVar` of `matsys/convar.*` (copied from the material system rewrite branch; the review dedupes). `studio_queue_mode` selects the drawer's mode between frames; `r_hwmorph` is registered and inert (one flex path, the GPU's).
+
+Caller survey: `sr/tools/slot_callers.py <module>` finds the global the module stores `VStudioRender025` in and lists every call through a slot of it, with the containing function from the exception table. engine.dll: slot 29 (DrawModel) in `0x180104450` and `0x1801079A4`; slot 30 in `0x180104B80` and `0x1801063E0`; slots 14 and 15 (ambient light queries) in `0x1801DEE78`, `0x1801E0647`, `0x1801E02C0`, `0x1801E4D40`; slots 35 to 38 in `0x18010392D`, `0x180103C6F`, `0x18010372A`, `0x180103DBE`, `0x1801091B9`; slot 39 (AddShadow) in `0x180150CF2`; slots 44 and 45 in `0x1801169B8`, `0x18011EC10`, `0x1801224C8`, `0x1801EC9F0`. client.dll: slot 43 (GetTriangles) only in `0x1800EFA4A` (inside `0xEF8E0`); slots 47 to 51 in `0x1800B6EC0`, `0x1800BFF30`, `0x1802F4152`, `0x1800BFE49`, `0x1801BBEE6`, `0x1800BFE6D`, `0x1800A2EB9`; slot 33 in `0x1800BFD21`, `0x1800BFD67`; slots 22 and 23 in `0x18053AF2C`, slots 13, 20, 21 and 29 in `0x18053B13A`. Calls made through a copied pointer outside a 40 instruction window are not seen.
+
+Still open: see 11.7 (the items listed here in the fourth round, `GetTriangles`, the debug shapes, the eye-glint regenerator and the `$modelmaterial` substitution, are done there).
+
+### 11.7 Fifth round: decals per LOD, `GetTriangles`, debug draws, vertex packing, eye glint
+
+Every item is compared with the stock function where the function can be called from a test (`stock_dll.h`); where it cannot, the shapes are transcribed from the disassembly and checked by invariants, and the text says so.
+
+Decals as stock applies them (`0x180005260`): a decal is projected on the game thread onto every LOD from the root up to the decal's limit, each (LOD, material) pair has its own mesh, the per model limit counts decals that found geometry on the root LOD, the global limit (1.5 times the per model maximum) and the 0x800 index budget per LOD and material remove the oldest decal on every LOD, and a model that would need 255 meshes takes no decal. Draws take an immutable per-LOD view. Strip triangles use stock's order and winding (even `(a, c, b)`, odd `(a, b, c)`; 14892 strips in 3000 cases, 119681 triangles, 0 differ from the stock walk). The `$modelmaterial` substitution: `FindVar("$modelmaterial")`, then `FindMaterial(name, "Decal textures")`; a material that is not the error material replaces the decal's. It goes through `DecalMaterials` (a2_api.h), fake in `sr_fake_a2.h`; tested by the materials the draw binds.
+
+`GetTriangles` (slot 43, `0x180027200`): the caller's batch, vertex and index vectors are filled with stock's growth rules through tier0's allocator (`UtlMemory_CalcNewAllocationCount`, `0x1800042B0`; the index vector grows one element at a time, so its allocation count follows stock's), mesh-local vertex ids, stock's strip order, and the pose-to-world matrices of the LOD's bones at output +0x20. 402 calls on real models (639 batches, 660699 vertices, 453526 triangles): every field and the vector layouts equal the stock function (`triangletest.cpp`). The geometry is built lazily and cached per hardware model. A model without tangents leaves the tangent zero where stock leaves it uninitialised; unused weight and bone slots are zero where stock leaves them uninitialised.
+
+Debug draws (`0x18000EC00` bones, `0x1800116B0` hitboxes; `0x180013FD0` tests modes 2 and 3 before the client's render meshes): a bone with a parent is a prism of six quads (the perpendicular chosen by stock's sign table, half width 2) drawn position only with `debug/debugmodelbones`; a hitbox is six quads with `debug/debugsolidmodelhulls`, its `$color` chosen by group modulo 8 from the table at `0x1800A80D0`; corners go through stock's `VectorTransform` sum order. The wireframe is the material `debug/debugmrmwireframe` (or the z-buffered variant with config bit 10), not lines. The translucent hull variant has no caller and is not ported. These shapes were transcribed, not executed against stock (stock's functions need a material system and a mesh builder); the tests check the quad counts and extents.
+
+Vertex packing against `R_AddVertexToMesh` (`0x18005E500`): the stock function runs on 314936 vertices of 300 real models and every packed field (position, normal and tangent dword, colour, texture coordinates, compressed weights, the rigid case) equals `packVertex`; 4000000 random vectors through the stock normal and tangent codecs (`0x18000C590`, `0x18000C6E0`) equal ours. Two fixes came out of it: the codec computes the reciprocal of the component sum first and adds the `+192` bias for a normal's y byte in one addition, and bone weights are scaled by one over their sum, a vertex of three or fewer file bones whose sum is off by more than 0.001 refusing its strip group (stock drops the group).
+
+Eye glint (`eye_glint.h`; `eyeglinttest.cpp` calls the stock functions):
+
+- `BeginFrame` creates `_rt_eyeglint` (32x32, BGRA8888, referenced once more), `proc_eyeglint` (group "Model textures", flags `0x300`, regenerator attached) and finds `vgui/black`; `Shutdown` lets go (`0x180027180`). The services are `TextureService` and `TextureFill` in `a2_api.h`; fakes in `sr_fake_a2.h`. Without a `TextureService` the glint is not created.
+- The glint list (`0x180024610`): per local light (at most four) one glint on a sphere of two thirds of the eyeball's radius, at the half vector between the light and the camera, when the light is in front of the eye; a second one on the rim, from the light as seen at the eye's centre, when it is well off the forward axis (cosine below `sqrt(1 - 1/4)`). Local light queries are `0x180028AB0` (the distance falloff routines are the ones `lighting.cpp` already ports; a light of an unknown type leaves the vector as the previous query left it). The eye frame (position at record `+0x38`, forward at `+0x44`) is now returned by `computeEyeFrame`, equal to the stock eye record. 20000 random eyes with random lights and cameras (10462 with glints, 30084 glints): 0 differ.
+- One glint (`0x180024040`): five samples of `exp(-25 d^2)` around the pixel (centre weight 20/9, corners 4/9), added to the pixel in linear light through the mathlib's two gamma tables, an out-of-range float to int conversion giving the darkest entry as `cvttss2si` does. The regenerator (`0x180023AA0`) clears the image and draws the list; this port implements the BGRA8888 case (the only format `proc_eyeglint` is created with), where stock has a generic writer for about thirty formats. 5000 random eyes (2578 with glints): 0 images differ from the stock regenerator.
+- The gamma tables are rebuilt from the texture gamma (default 2.2, `0x180065C10`). Stock builds the first with a vectorised `powf` that is one unit in the last place off for 2 of 256 entries at gamma 2.2 (6 at 1.8); the 1024 integer entries equal. No pixel of the 5000 images changed.
+- Not ported: the default draw path of stock, the render target path (`r_glint_procedural 0` on hardware with a render target, `0x1800261C0`), which draws the same glints through the material system. This front takes the procedural path, the one stock takes with `r_glint_procedural 1`. The per eye decision (`0x180024ED0`: black texture below the pixel-width threshold, `r_glint_alwaysdraw`, `$glint` set on the eye material) is `EyeGlint::textureFor`; calling it from the eye draw is open, because the eye's `$glint` binding is recorded on a worker thread and the download must run on the game thread. `r_glint_alwaysdraw` and `r_glint_procedural` are not registered.
+
+Left: the eye draw's use of `EyeGlint::textureFor`, the render target path, and the build, load and in-game checks of the whole front (nothing here was run in the game).

@@ -1,0 +1,29 @@
+// The eye job (docs/studiorender-rewrite.md 3.5): what stock does per eyeball before it draws the eye mesh, as the values the
+// eye shader reads. The eye geometry itself is an ordinary group of the model (HwGroup::eyeball), skinned like the rest, so
+// the job only computes the iris projection: the eye's world position and the two planes that map a point to the iris
+// texture's coordinates (`$eyeorigin`, `$irisu`, `$irisv`).
+//
+// A transliteration of stock studiorender.dll 0x1800250A0 (the floating point order included; fronttest calls the stock
+// function and compares every bit): the eyeball's origin moved by the configuration's eye shift in the direction of the
+// origin's own sign, the view direction (to the view target, or the eyeball's own forward vector negated when the eye does not
+// follow), a basis from it and the bone's up vector, the eyeball's z offset applied sideways, and a scale from the iris scale,
+// the configured eye size and the bone matrix's own scale.
+#pragma once
+#include "a2_api.h"
+#include "gmod/studio_gmod.h"
+
+namespace sr {
+
+// What stock keeps in the eye record besides the shader values: the world position of the eye (record +0x38) and the unit
+// vectors of its basis (+0x44 forward, +0x50 right, +0x5C up), with the iris plane scale. The glint uses the first two.
+struct EyeFrame {
+    Vec3 origin, forward, right, up;
+    float scale;
+};
+
+EyeFrame computeEyeFrame(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config);
+
+// `bone` is the eyeball's bone to world matrix; `target` is the point the eyes look at (SetEyeViewTarget).
+EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config);
+
+}   // namespace sr

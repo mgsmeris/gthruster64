@@ -1,0 +1,239 @@
+#include "model_finish.h"
+
+#include <map>
+#include <memory>
+
+namespace sr {
+
+namespace {
+
+constexpr uint32_t kHeaderUsesEnvCubemap = 0x00000002;
+constexpr uint32_t kHeaderUsesFrameBuffer = 0x00000020;
+constexpr uint32_t kHeaderUsesBumpmapping = 0x00000080;
+constexpr uint32_t kHeaderObsoleteMaterials = 0x00000200;
+constexpr char kObsoleteMaterial[] = "models/obsolete/obsolete";
+
+std::string joinPath(const char* directory, const char* name) {
+    std::string path = directory;
+    while (!path.empty() && (path.front() == '/' || path.front() == '\\')) path.erase(path.begin());
+    if (!path.empty() && path.back() != '/' && path.back() != '\\') path += '/';
+    while (*name == '/' || *name == '\\') ++name;
+    return path + name;
+}
+
+// Stock walks the model's cd-texture directories and keeps the first real material; when none is, it keeps the last
+// (the error material) and, to get the warning printed, looks every directory up again with complaints on (063100).
+// Material errors do not create a material of their own: the model keeps the error material.
+MaterialInfo resolveTexture(const MdlView& mdl, MaterialSource& source, int texture) {
+    const char* name = mdl.textureName(texture);
+    MaterialInfo info;
+    if (mdl.header().flags & kHeaderObsoleteMaterials) return source.findMaterial(kObsoleteMaterial);
+    if (mdl.header().numCdTextures == 0) return source.findMaterial(name);
+    for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) {
+        info = source.findMaterial(joinPath(mdl.cdTexture(dir), name).c_str());
+        if (!info.isError && info.material) break;
+    }
+    if (info.isError || !info.material) {
+        const std::string prefix = std::string(mdl.name()) + " : ";
+        for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) source.reportMissing(joinPath(mdl.cdTexture(dir), name).c_str(), prefix.c_str());
+    }
+    return info;
+}
+
+bool fail(std::string* error, const char* reason) {
+    if (error) *error = reason;
+    return false;
+}
+
+// The engine sums numVertices over every group of every mesh to check a static prop's lighting file against the model
+// (engine.dll 110540, 10B330), so the count must be the .vtx's, not the larger one of re-striped batches.
+void buildStockTree(const LodGeometry& built, size_t numMeshes, std::vector<StudioMeshData>* meshes, std::vector<StudioMeshGroup>* groups) {
+    groups->assign(built.groups.size(), StudioMeshGroup{});
+    for (size_t g = 0; g < built.groups.size(); ++g) {
+        StudioMeshGroup& stock = (*groups)[g];
+        stock.numStrips = static_cast<int32_t>(built.groups[g].numRanges);
+        stock.flags = built.groups[g].flags;
+        stock.numVertices = static_cast<int32_t>(built.groups[g].sourceVertexCount);
+    }
+    meshes->assign(numMeshes, StudioMeshData{});
+    for (size_t m = 0; m < numMeshes; ++m) {
+        (*meshes)[m].numGroups = static_cast<int32_t>(built.meshes[m].numGroups);
+        (*meshes)[m].groups = built.meshes[m].numGroups ? groups->data() + built.meshes[m].firstGroup : nullptr;
+    }
+}
+
+}   // namespace
+
+HardwareModel* hardwareModelOf(StudioHardwareData* hardwareData) {
+    static_assert(offsetof(HardwareModel, lods) == 0, "unloadModel finds the object from its lods array");
+    return hardwareData && hardwareData->lods ? reinterpret_cast<HardwareModel*>(hardwareData->lods) : nullptr;
+}
+
+void unloadModel(StudioHardwareData* hardwareData) {
+    HardwareModel* model = hardwareModelOf(hardwareData);
+    if (!model) return;
+    delete model;
+    *hardwareData = StudioHardwareData{};
+}
+
+MaterialInfo resolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, uint32_t* headerFlags) {
+    const MaterialInfo info = resolveTexture(mdl, materials, texture);
+    if (info.usesEnvCubemap) *headerFlags |= kHeaderUsesEnvCubemap;
+    if (info.usesFrameBuffer) *headerFlags |= kHeaderUsesFrameBuffer;
+    if (info.usesBumpmap) *headerFlags |= kHeaderUsesBumpmapping;
+    return info;
+}
+
+std::vector<GeometryJob> planGeometry(const MdlView& mdl, const ModelData& data, const std::vector<MaterialInfo>& infos) {
+    const MdlHeader& header = mdl.header();
+    const bool skinned = data.numBones > 1;
+    std::vector<GeometryJob> jobs;
+    for (int lodIndex = data.rootLod; lodIndex < data.numLods; ++lodIndex) {
+        const LodData& lod = data.lods[static_cast<size_t>(lodIndex)];
+        // A group's format is the union of what its material asks for in every skin family, completed.
+        std::map<VertexFormat, std::vector<uint32_t>> byFormat;
+        for (uint32_t g = 0; g < lod.groups.size(); ++g) {
+            VertexFormat requested = 0;
+            for (int family = 0; family < header.numSkinFamilies; ++family) {
+                const int16_t* row = mdl.skinFamily(family);
+                const int texture = row ? row[lod.groups[g].textureSlot] : 0;
+                if (texture >= 0 && texture < header.numTextures) requested |= infos[static_cast<size_t>(texture)].vertexFormat;
+            }
+            byFormat[completeFormat(requested, skinned)].push_back(g);
+        }
+        for (auto& [format, groups] : byFormat) jobs.push_back({lodIndex, format, std::move(groups)});
+    }
+    return jobs;
+}
+
+void runGeometryJob(const ModelData& data, const GeometryJob& job, GeometryService& geometry, GeometryOutput* output) {
+    const LodData& lod = data.lods[static_cast<size_t>(job.lod)];
+    VertexLayout layout;
+    if (!makeVertexLayout(job.format, &layout, &output->error)) return;
+    if (!packGeometry(lod, job.groups, layout, &output->blob)) {
+        output->error = "a LOD is too large to pack";
+        return;
+    }
+    GeometryDesc desc;
+    desc.layout = layout;
+    desc.vertexCount = output->blob.vertexCount;
+    desc.indexCount = output->blob.indexCount;
+    desc.indexOffset = output->blob.indexOffset;
+    output->vertexBytes = output->blob.indexOffset;
+    output->indexBytes = output->blob.bytes.size() - output->blob.indexOffset;
+    output->handle = geometry.createGeometry(desc, std::move(output->blob.bytes));
+    output->ok = true;
+}
+
+bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<MaterialInfo>& infos, const std::vector<GeometryJob>& jobs,
+                  std::vector<GeometryOutput>&& outputs, GeometryService& geometry, StudioHardwareData* hardwareData, FinishResult* result, std::string* error) {
+    const MdlHeader& header = mdl.header();
+    auto model = std::make_unique<HardwareModel>(&geometry);
+    model->materials.resize(infos.size());
+    model->materialFlags.resize(infos.size());
+    model->materialTranslucent.resize(infos.size());
+    model->materialNoDecal.resize(infos.size());
+    for (size_t t = 0; t < infos.size(); ++t) {
+        model->materialTranslucent[t] = infos[t].translucent;
+        model->materialNoDecal[t] = infos[t].noDecal;
+        model->materials[t] = infos[t].material;
+        model->materialFlags[t] = infos[t].mouthShader ? 1 : 0;
+    }
+
+    // Hand every created geometry to the model first, so a failure anywhere below releases them through its destructor.
+    for (size_t j = 0; j < jobs.size(); ++j)
+        if (outputs[j].handle != kNoGeometry) model->lodGeometry[static_cast<size_t>(jobs[j].lod)].geometries.push_back(outputs[j].handle);
+    for (const GeometryOutput& output : outputs)
+        if (!output.ok) return fail(error, output.error.empty() ? "a geometry job failed" : output.error.c_str());
+
+    for (int lodIndex = data.rootLod; lodIndex < data.numLods; ++lodIndex) {
+        const LodData& lod = data.lods[static_cast<size_t>(lodIndex)];
+        LodGeometry& built = model->lodGeometry[static_cast<size_t>(lodIndex)];
+        built.geometries.clear();   // refilled below in job order, which numbers the HwGroup::geometry slots
+        built.groups.resize(lod.groups.size());
+        built.meshes.assign(static_cast<size_t>(data.numMeshes), MeshSpan{});
+        for (uint32_t g = 0; g < lod.groups.size(); ++g) {
+            MeshSpan& span = built.meshes[static_cast<size_t>(lod.groups[g].meshId)];
+            if (span.numGroups == 0) span.firstGroup = g;
+            ++span.numGroups;
+        }
+    }
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        const LodData& lod = data.lods[static_cast<size_t>(jobs[j].lod)];
+        LodGeometry& built = model->lodGeometry[static_cast<size_t>(jobs[j].lod)];
+        const GeometryOutput& output = outputs[j];
+        built.geometries.push_back(output.handle);
+        ++result->geometries;
+        result->vertexBytes += output.vertexBytes;
+        result->indexBytes += output.indexBytes;
+        for (const BlobGroup& placed : output.blob.groups) {
+            const GroupData& source = lod.groups[placed.group];
+            HwGroup& group = built.groups[placed.group];
+            group.geometry = static_cast<uint32_t>(built.geometries.size() - 1);
+            group.firstRange = static_cast<uint32_t>(built.ranges.size());
+            group.numRanges = placed.numRanges;
+            for (uint32_t r = 0; r < placed.numRanges; ++r) {
+                const BlobRange& range = output.blob.ranges[placed.firstRange + r];
+                built.ranges.push_back({range.baseVertex, range.firstIndex, range.indexCount, range.palette, range.weightClass});
+            }
+            group.flags = source.flags;
+            group.textureSlot = source.textureSlot;
+            group.bodyPart = source.bodyPart;
+            group.model = source.model;
+            group.mesh = source.mesh;
+            group.vertexCount = source.vertexCount;
+            group.sourceVertexCount = source.sourceVertexCount;
+            group.eyeball = source.eyeball;
+            group.triangleCount = source.triangleCount;
+            group.firstFlexDelta = source.firstFlexDelta;
+            group.numFlexDeltas = source.numFlexDeltas;
+        }
+    }
+    for (int lodIndex = data.rootLod; lodIndex < data.numLods; ++lodIndex) {
+        LodGeometry& built = model->lodGeometry[static_cast<size_t>(lodIndex)];
+        built.flexDeltas = data.lods[static_cast<size_t>(lodIndex)].flexDeltas;
+        built.decalBoneRemap = data.lods[static_cast<size_t>(lodIndex)].decalBoneRemap;
+        buildStockTree(built, static_cast<size_t>(data.numMeshes), &model->stockMeshes[static_cast<size_t>(lodIndex)], &model->stockGroups[static_cast<size_t>(lodIndex)]);
+    }
+    model->palettes = std::move(data.palettes);
+    model->eyes = std::move(data.eyes);
+    model->body = std::move(data.body);
+    model->numBones = data.numBones;
+    model->flexRecords = std::move(data.flexRecords);
+
+    result->resident = true;
+    for (const LodGeometry& lod : model->lodGeometry)
+        for (const GeometryHandle handle : lod.geometries) result->resident = result->resident && geometry.isResident(handle);
+
+    for (int lodIndex = 0; lodIndex < data.numLods; ++lodIndex) {
+        StudioLodData& stock = model->lods[static_cast<size_t>(lodIndex)];
+        LodGeometry& built = model->lodGeometry[static_cast<size_t>(lodIndex)];
+        stock.hwMorphDecalBoneRemap = built.decalBoneRemap.empty() ? nullptr : built.decalBoneRemap.data();
+        stock.decalBoneCount = data.lods[static_cast<size_t>(lodIndex)].decalBoneCount;
+        stock.meshData = model->stockMeshes[static_cast<size_t>(lodIndex)].data();
+        stock.switchPoint = data.lods[static_cast<size_t>(lodIndex)].switchPoint;
+        stock.numMaterials = header.numTextures;
+        stock.materials = model->materials.empty() ? nullptr : model->materials.data();
+        stock.materialFlags = model->materialFlags.empty() ? nullptr : model->materialFlags.data();
+    }
+    hardwareData->rootLod = data.rootLod;
+    hardwareData->numLods = data.numLods;
+    hardwareData->numStudioMeshes = data.numMeshes;
+    hardwareData->lods = model->lods.data();
+    model.release();
+    return true;
+}
+
+bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials, GeometryService& geometry,
+                 StudioHardwareData* hardwareData, FinishResult* result, std::string* error) {
+    *result = FinishResult();
+    std::vector<MaterialInfo> infos(static_cast<size_t>(mdl.header().numTextures));
+    for (int t = 0; t < mdl.header().numTextures; ++t) infos[static_cast<size_t>(t)] = resolveMaterial(mdl, materials, t, &result->headerFlagsToSet);
+
+    const std::vector<GeometryJob> jobs = planGeometry(mdl, data, infos);
+    std::vector<GeometryOutput> outputs(jobs.size());
+    for (size_t j = 0; j < jobs.size(); ++j) runGeometryJob(data, jobs[j], geometry, &outputs[j]);
+    return publishModel(mdl, std::move(data), infos, jobs, std::move(outputs), geometry, hardwareData, result, error);
+}
+
+}   // namespace sr

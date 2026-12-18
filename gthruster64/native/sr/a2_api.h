@@ -1,0 +1,146 @@
+// What the studiorender draw path needs from the material system's command stream (docs/studiorender-rewrite.md 4.1,
+// X1-X4, X6-X8). A2 provides the real implementation behind `G64MaterialSystem001`; the tests use sr_fake_a2.h.
+//
+// The game thread reserves an ordered slot per draw, in draw order, and prepares the material binds (proxies run there).
+// Any worker later opens the slot as a sub-stream, records commands into it and closes it; the render thread executes the
+// slots in order and waits for an unfinished one.
+#pragma once
+#include "geometry_api.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace sr {
+
+struct BoneMatrix {
+    float m[3][4];
+};
+
+struct BindToken {
+    uint64_t value = 0;              // 0: nothing to bind, the mesh is not drawn
+    explicit operator bool() const { return value != 0; }
+};
+
+using OrderedSlot = uint64_t;
+
+// A vertex of a mesh a job builds (decals, eyes). Positions and normals are in model space; the bones are slots of the draw's
+// palette and the vertex is skinned on the GPU like the model's own (stock draws decals and eyes through the same bone matrices).
+struct DynamicVertex {
+    float position[3];
+    float normal[3];
+    float texCoord[2];
+    uint8_t bone[3];
+    uint8_t numBones;
+    float weight[3];
+};
+static_assert(sizeof(DynamicVertex) == 48, "the vertex stream A2 uploads for dynamic meshes");
+
+// The values stock writes into the eye material's variables before each eye (`$eyeorigin`, `$irisu`, `$irisv`); they reach
+// the shader as constants of the draw, so no material variable is touched off the game thread.
+struct EyeShaderParams {
+    float origin[3];
+    float irisU[4];
+    float irisV[4];
+};
+
+// The projected-texture state of one shadow or flashlight pass (stock AddShadow's arguments).
+// The flashlight state is copied (stock AddShadow copies its 0x98 bytes and the 0x40 byte matrix: the caller's are transient).
+constexpr size_t kFlashlightStateBytes = 0x98;
+struct ShadowState {
+    bool hasFlashlightState = false;
+    uint8_t flashlightState[kFlashlightStateBytes] = {};
+    void* depthTexture = nullptr;
+    float worldToTexture[16] = {};
+};
+
+// The per vertex lighting a static prop carries (stock DrawModelInfo's colour meshes): a second vertex stream, one colour per vertex
+// of the mesh being drawn, from a mesh the engine owns, at `vertexOffsetInBytes` into it (several props share one pooled buffer).
+// A prop with a baked lightmap texture brings it along for the bumped shaders.
+struct ColorStream {
+    void* mesh = nullptr;
+    void* lightmap = nullptr;
+    void* lightmapData = nullptr;
+    int32_t vertexOffsetInBytes = 0;
+    int32_t vertexCount = 0;
+};
+
+// Commands of one draw. A sub-stream runs inside a state scope: whatever it changes is restored when it ends.
+class SubStream {
+public:
+    virtual ~SubStream() = default;
+    virtual void setLighting(const Vec4* ambientCube, int lightCount, const LightDesc* lights) = 0;   // six cube colours, then the local lights
+    virtual void setEyeParams(const EyeShaderParams& params) = 0;
+    // The colour stream for the draws that follow until it is set again; null returns to the lighting of the context. A backend
+    // without per vertex lighting leaves the call out and the prop is lit by its ambient cube alone.
+    virtual void setColorStream(const ColorStream* stream) { (void)stream; }
+    virtual void setShadow(const ShadowState* shadow) = 0;                      // null ends the pass
+    virtual void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) = 0;
+    virtual void bind(BindToken token) = 0;
+    virtual void setColorModulation(const float rgba[4]) = 0;
+    virtual void setModelMatrix(const BoneMatrix& matrix) = 0;                 // a model with one bone
+    virtual void setBonePalette(const BoneMatrix* bones, int count) = 0;       // all bones of the draw, copied
+    virtual void setBoneMap(const uint16_t* slotToBone, int count) = 0;        // palette slot -> bone; count 0 is the identity
+    virtual void setNumBoneWeights(int count) = 0;
+    virtual void drawGeometry(GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount) = 0;
+    // One active flex of a group of the geometry: the weight stage's result for the GPU to accumulate (docs 3.5, flex.h).
+    virtual void morphWeights(GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) = 0;
+};
+
+class RenderFront {
+public:
+    virtual ~RenderFront() = default;
+    // Game thread.
+    virtual OrderedSlot reserveOrdered() = 0;
+    virtual BindToken prepareBind(void* material, void* proxyData) = 0;
+    virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
+    // Any thread.
+    virtual SubStream* openSubStream(OrderedSlot slot) = 0;
+    virtual void closeSubStream(SubStream* stream) = 0;
+    virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;          // valid until the frame has been executed
+    virtual uint64_t recordingFrame() const = 0;                               // the frame draws are being added to
+    virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
+};
+
+// A texture of the material system, as the front sees it: opaque, reference counted by the front.
+using TextureHandle = void*;
+
+// Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is
+// always BGRA8888: the front creates its procedural textures in that format.
+class TextureFill {
+public:
+    virtual ~TextureFill() = default;
+    virtual void fill(uint8_t* bits, int width, int height, int pitchBytes) = 0;
+};
+
+// The textures the eye glint uses (stock studiorender.dll 0x180024B30): a render target, a procedural texture with a
+// regenerator, and a lookup. Game thread only.
+class TextureService {
+public:
+    virtual ~TextureService() = default;
+    // A render target of the given size in BGRA8888 (the material system's render target allocation, then CreateNamedRenderTargetTextureEx).
+    virtual TextureHandle createRenderTarget(const char* name, int width, int height) = 0;
+    // A BGRA8888 procedural texture of the given texture group; `flags` are the texture flags of CreateProceduralTexture.
+    virtual TextureHandle createProceduralTexture(const char* name, const char* textureGroup, int width, int height, uint32_t flags) = 0;
+    // The texture's regenerator: `fill` runs for every download. The service does not own it.
+    virtual void setRegenerator(TextureHandle texture, TextureFill* fill) = 0;
+    // Runs the regenerator and uploads the result.
+    virtual void download(TextureHandle texture) = 0;
+    // FindTexture without a complaint; null when there is no such texture.
+    virtual TextureHandle findTexture(const char* name) = 0;
+    virtual int width(TextureHandle texture) = 0;
+    virtual int height(TextureHandle texture) = 0;
+    virtual void retain(TextureHandle texture) = 0;
+    virtual void release(TextureHandle texture) = 0;
+};
+
+// The decal material substitution of AddDecal (stock 0x180005260): a decal material may carry a string variable
+// `$modelmaterial` naming the material the decal is drawn with on models.
+class DecalMaterials {
+public:
+    virtual ~DecalMaterials() = default;
+    // FindVar("$modelmaterial"), then FindMaterial(its string, "Decal textures"). Null when the variable is missing or names no
+    // material, or when the material found is the error material: the decal keeps its own material then.
+    virtual void* modelMaterialOf(void* decalMaterial) = 0;
+};
+
+}   // namespace sr

@@ -1,0 +1,1087 @@
+// Offline test of the 53-slot front (studio_front.h) and the pieces behind its slots:
+//   layout     the slot order against the vtable of the stock studiorender.dll, and the front called by raw slot index
+//   lighting   slots 37 and 38 against a literal transliteration of the stock instruction sequences, over random inputs
+//   decals     decal operations in the recorded stream: ticket order, limits, the same operations inline and parallel
+//   shadows    shadow passes in the recorded stream
+//   eyes       the eye parameters for a given eyeball
+#include "corpus.h"
+#include "decal_triangles.h"
+#include "eyes.h"
+#include "lighting.h"
+#include "sr_fake_a2.h"
+#include "sr_fake_geometry.h"
+#include "sr_test_pool.h"
+#include "stock_dll.h"
+#include "studio_cvars.h"
+#include "studio_front.h"
+#include "triangles.h"
+#include "debug_draw.h"
+#include "eye_glint.h"
+#include "vec_math.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <set>
+
+using namespace sr;
+using sr::fake::Op;
+using sr::fake::OpCode;
+
+namespace {
+
+int failures = 0;
+int checks = 0;
+
+void check(bool ok, const char* what, const std::string& detail = std::string()) {
+    ++checks;
+    if (ok) return;
+    ++failures;
+    printf("  FAIL %s %s\n", what, detail.c_str());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layout
+
+constexpr size_t kSlots = 53;
+constexpr uint64_t kStockImageBase = 0x180000000ull;
+constexpr uint32_t kStockSlotRva[kSlots] = {
+    0x608b0, 0x610a0, 0x63900, 0x62e80, 0x65060, 0x5fef0, 0x0da40, 0x638e0, 0x65390, 0x62390, 0x63570, 0x650f0, 0x0da40, 0x64e20, 0x62840, 0x62380, 0x64cd0, 0x64c50,
+    0x64ea0, 0x65000, 0x637e0, 0x0da40, 0x63770, 0x0da40, 0x62850, 0x623c0, 0x64e40, 0x64e00, 0x64c40, 0x610f0, 0x617a0, 0x618c0, 0x61ab0, 0x61bb0, 0x60ad0, 0x60ae0,
+    0x5f8d0, 0x28020, 0x28390, 0x5fc30, 0x60340, 0x60820, 0x62860, 0x27200, 0x623e0, 0x62640, 0x61760, 0x61d00, 0x61be0, 0x620a0, 0x61ce0, 0x61c90, 0x5f860};
+constexpr int kDecalLimit = 5;
+constexpr size_t kSlotMatStub = 7, kSlotDrawModel = 29;
+
+std::vector<uint8_t> readFile(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(file), {});
+}
+
+uint64_t readQword(const std::vector<uint8_t>& bytes, size_t offset) {
+    uint64_t value = 0;
+    std::memcpy(&value, bytes.data() + offset, sizeof value);
+    return value;
+}
+
+void testStockVtable(const std::string& gameDirectory) {
+    const std::vector<uint8_t> dll = readFile(gameDirectory + "\\bin\\win64\\studiorender.dll");
+    if (dll.size() < kSlots * 8) {
+        printf("layout: studiorender.dll not found, stock table check skipped\n");
+        return;
+    }
+    // The table is contiguous in the file whatever the section's raw offset: find slot 7, confirm slot 29 and read the rest.
+    const uint64_t first = kStockImageBase + kStockSlotRva[kSlotMatStub];
+    size_t table = 0;
+    bool found = false;
+    for (size_t i = kSlotMatStub * 8; i + (kSlots - kSlotMatStub) * 8 <= dll.size() && !found; i += 8)
+        if (readQword(dll, i) == first && readQword(dll, i + (kSlotDrawModel - kSlotMatStub) * 8) == kStockImageBase + kStockSlotRva[kSlotDrawModel]) {
+            table = i - kSlotMatStub * 8;
+            found = true;
+        }
+    check(found, "the stock vtable of VStudioRender025 is in the DLL");
+    if (!found) return;
+    size_t same = 0;
+    for (size_t slot = 0; slot < kSlots; ++slot) same += readQword(dll, table + slot * 8) == kStockImageBase + kStockSlotRva[slot];
+    check(same == kSlots, "the slot table matches the stock vtable", std::to_string(same) + " of 53");
+    printf("layout: stock vtable at file offset 0x%zx, %zu of %zu slots as listed\n", table, same, kSlots);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lighting: the stock sequences, written out operation by operation.
+
+struct V { float x, y, z; };
+
+float stockFalloff(const LightDesc& light, const V& delta) {
+    constexpr float kEps = 1.1920929e-07f;
+    const float d2 = (delta.x * delta.x + delta.y * delta.y) + delta.z * delta.z;
+    if (light.range != 0.0f && d2 > light.range * light.range) return 0.0f;
+    const float d = std::sqrt(d2);
+    switch (light.flags & 7) {
+    case 0: return 1.0f / kEps;
+    case 1: return 1.0f / light.attenuation0;
+    case 2: return 1.0f / (d * light.attenuation1 + kEps);
+    case 3: return 1.0f / (d * light.attenuation1 + light.attenuation0);
+    case 4: return 1.0f / (d2 * light.attenuation2 + kEps);
+    case 5: return 1.0f / (d2 * light.attenuation2 + light.attenuation0);
+    case 6: return 1.0f / ((d2 * light.attenuation2 + d * light.attenuation1) + kEps);
+    default: return 1.0f / (d2 * light.attenuation2 + (light.attenuation0 + d * light.attenuation1));
+    }
+}
+
+V stockLighting(const Vec3* ambient, int count, const LightDesc* lights, const V& p, const V& n, const float* constAmount) {
+    constexpr float kEps = 1.1920929e-07f;
+    const float nx2 = n.x * n.x, ny2 = n.y * n.y, nz2 = n.z * n.z;
+    const Vec3& cx = n.x > 0 ? ambient[0] : ambient[1];
+    const Vec3& cy = n.y > 0 ? ambient[2] : ambient[3];
+    const Vec3& cz = n.z > 0 ? ambient[4] : ambient[5];
+    V result = {nx2 * cx.x, nx2 * cx.y, nx2 * cx.z};
+    result = {ny2 * cy.x + result.x, ny2 * cy.y + result.y, ny2 * cy.z + result.z};
+    result = {nz2 * cz.x + result.x, nz2 * cz.y + result.y, nz2 * cz.z + result.z};
+    for (int i = 0; i < std::min(count, 4); ++i) {
+        const LightDesc& light = lights[i];
+        if (light.type == 0) continue;
+        V delta = light.type == 2 ? V{-light.direction.x, -light.direction.y, -light.direction.z} : V{light.position.x - p.x, light.position.y - p.y, light.position.z - p.z};
+        const float falloff = stockFalloff(light, delta);
+        const float scale = 1.0f / (std::sqrt((delta.x * delta.x + delta.y * delta.y) + delta.z * delta.z) + kEps);
+        delta = {delta.x * scale, delta.y * scale, delta.z * scale};
+        float strength = 0;
+        if (light.type == 1 || light.type == 3) {
+            const float lambert = (delta.y * n.y + delta.x * n.x) + delta.z * n.z;
+            const float point = constAmount ? *constAmount : lambert;
+            if (light.type == 1) {
+                strength = std::max(point, 0.0f) * falloff;
+            } else if (point >= 0.0f) {
+                const float cosine = -((delta.y * light.direction.y + delta.x * light.direction.x) + delta.z * light.direction.z);
+                float spot;
+                if (cosine <= light.phiDot) spot = 0.0f;
+                else if (cosine >= light.thetaDot) spot = point;
+                else {
+                    const float ratio = (cosine - light.phiDot) / (light.thetaDot - light.phiDot);
+                    spot = light.falloff == 1.0f || light.falloff == 0.0f ? ratio * point : static_cast<float>(std::pow(static_cast<double>(ratio), static_cast<double>(light.falloff)) * static_cast<double>(point));
+                }
+                strength = spot * falloff;
+            }
+        } else {
+            const float lambert = -((light.direction.y * n.y + light.direction.x * n.x) + light.direction.z * n.z);
+            strength = std::max(constAmount ? *constAmount : lambert, 0.0f) * falloff;
+        }
+        if (strength > 0.0f) result = {strength * light.color.x + result.x, strength * light.color.y + result.y, strength * light.color.z + result.z};
+    }
+    return result;
+}
+
+void testLighting(const StockStudioRender* stock) {
+    std::mt19937 random(21);
+    auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    // The stock slots 37 and 38 themselves (0x180028020, 0x180028390), on a zeroed object with the fullbright flag clear.
+    using StockLighting = void (*)(void*, const Vec3*, int, const LightDesc*, const Vec3*, const Vec3*, Vec3*);
+    using StockConstDirectional = void (*)(void*, const Vec3*, int, const LightDesc*, const Vec3*, const Vec3*, Vec3*, float);
+    std::vector<uint8_t> stockSelf(0x2000, 0);
+    const StockLighting stockLighting37 = stock ? stock->function<StockLighting>(0x180028020) : nullptr;
+    const StockConstDirectional stockLighting38 = stock ? stock->function<StockConstDirectional>(0x180028390) : nullptr;
+    size_t compared = 0, differ = 0, differFromStock = 0;
+    for (int trial = 0; trial < 20000; ++trial) {
+        Vec3 ambient[6];
+        for (Vec3& c : ambient) c = {real(0, 2), real(0, 2), real(0, 2)};
+        LightDesc lights[6] = {};
+        const int count = static_cast<int>(random() % 6);
+        for (LightDesc& light : lights) {
+            light.type = static_cast<int>(random() % 4);
+            light.color = {real(0, 3), real(0, 3), real(0, 3)};
+            light.position = {real(-200, 200), real(-200, 200), real(-200, 200)};
+            V d = {real(-1, 1), real(-1, 1), real(-1, 1)};
+            const float length = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z) + 0.01f;
+            light.direction = {d.x / length, d.y / length, d.z / length};
+            light.range = random() % 3 ? 0.0f : real(50, 400);
+            light.falloff = random() % 3 ? static_cast<float>(random() % 2) : real(0.2f, 4);
+            light.attenuation0 = real(0.1f, 2);
+            light.attenuation1 = real(0, 0.05f);
+            light.attenuation2 = real(0, 0.001f);
+            light.phiDot = real(0.1f, 0.6f);
+            light.thetaDot = light.phiDot + real(0.05f, 0.4f);
+            light.flags = random() % 8;
+        }
+        V n = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        const float length = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z) + 0.01f;
+        n = {n.x / length, n.y / length, n.z / length};
+        const V p = {real(-100, 100), real(-100, 100), real(-100, 100)};
+        const float amount = real(-0.5f, 1.5f);
+        const bool constant = trial & 1;
+        const V expected = stockLighting(ambient, count, lights, p, n, constant ? &amount : nullptr);
+        const Vec3 got = constant ? computeLightingConstDirectional(ambient, count, lights, {p.x, p.y, p.z}, {n.x, n.y, n.z}, amount)
+                                  : computeLighting(ambient, count, lights, {p.x, p.y, p.z}, {n.x, n.y, n.z});
+        ++compared;
+        if (std::memcmp(&expected, &got, sizeof expected) != 0) ++differ;
+        if (stock) {
+            const Vec3 point = {p.x, p.y, p.z}, normal = {n.x, n.y, n.z};
+            Vec3 fromStock = {};
+            if (constant) stockLighting38(stockSelf.data(), ambient, count, lights, &point, &normal, &fromStock, amount);
+            else stockLighting37(stockSelf.data(), ambient, count, lights, &point, &normal, &fromStock);
+            if (std::memcmp(&fromStock, &got, sizeof fromStock) != 0) ++differFromStock;
+        }
+    }
+    if (stock) {
+        printf("lighting: the stock functions called on the same %zu cases: %zu differ\n", compared, differFromStock);
+        check(differFromStock == 0, "ComputeLighting and ComputeLightingConstDirectional equal the stock functions bit for bit");
+    }
+    printf("lighting: %zu random cases, %zu differ from the stock sequences\n", compared, differ);
+    check(differ == 0, "ComputeLighting and ComputeLightingConstDirectional equal the stock arithmetic bit for bit");
+
+    const Vec3 white[6] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
+    const Vec3 up = computeLighting(white, 0, nullptr, {0, 0, 0}, {0, 0, 1});
+    check(up.x == 1.0f && up.y == 1.0f && up.z == 1.0f, "a unit normal in a white cube gets white");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decals against the stock functions: the per vertex tests and the clipping, called from the loaded stock DLL
+
+struct StockDecalVertex {                    // mstudiovertex_t as the stock decal code reads it
+    float weight[3];
+    uint8_t bone[3];
+    uint8_t numBones;
+    float position[3];
+    float normal[3];
+    float texCoord[2];
+};
+static_assert(sizeof(StockDecalVertex) == 0x30, "stock reads vertices with this stride");
+
+bool sameBits(const float* a, const float* b, size_t count) { return std::memcmp(a, b, count * sizeof(float)) == 0; }
+
+// The triangles stock's decal pass reads from strips (0x180005A00): the real function runs on strips built here, with the function it calls
+// for every triangle (0x180005D80) replaced by a recorder, and the recorded triangles are compared with decal_triangles.h.
+struct RecordedTriangle {
+    uint32_t a, b, c;
+};
+std::vector<RecordedTriangle>* recordedTriangles = nullptr;
+
+void __fastcall recordStockTriangle(void*, void*, uint32_t, uint32_t, uint32_t, uint32_t rawA, uint32_t rawB, uint32_t rawC) {
+    recordedTriangles->push_back({rawA, rawB, rawC});
+}
+
+void testDecalStripsAgainstStock(const StockStudioRender& stock) {
+    constexpr uint64_t kStripWalker = 0x180005A00, kTriangleHandler = 0x180005D80;
+    constexpr size_t kStripBytes = 27, kFlagsOffset = 0x12, kGroupBytes = 0x48;
+    constexpr uint8_t kList = 1, kStrip = 2;
+    using StockWalker = void (*)(void*, void*);
+    const StockWalker walk = stock.function<StockWalker>(kStripWalker);
+    const StockStudioRender::Hook hook = stock.hook(kTriangleHandler, reinterpret_cast<void*>(&recordStockTriangle));
+    check(hook.active(), "the stock triangle handler can be replaced in the test process");
+    if (!hook.active()) return;
+
+    std::mt19937 random(23);
+    constexpr int kCases = 3000;
+    size_t differ = 0, triangles = 0, strips = 0;
+    for (int trial = 0; trial < kCases; ++trial) {
+        const int numGroups = 1 + static_cast<int>(random() % 3);
+        std::vector<std::vector<uint8_t>> stripRecords(static_cast<size_t>(numGroups));
+        std::vector<std::vector<VtxIndex>> indexArrays(static_cast<size_t>(numGroups));
+        std::vector<std::vector<uint16_t>> indexWords(static_cast<size_t>(numGroups)), vertexMaps(static_cast<size_t>(numGroups));
+        std::vector<uint8_t> groupRecords(kGroupBytes * static_cast<size_t>(numGroups), 0);
+        std::vector<uint16_t> expected;
+        for (int g = 0; g < numGroups; ++g) {
+            const int numStrips = 1 + static_cast<int>(random() % 4);
+            std::vector<uint16_t>& words = indexWords[static_cast<size_t>(g)];
+            std::vector<uint8_t>& records = stripRecords[static_cast<size_t>(g)];
+            records.assign(kStripBytes * static_cast<size_t>(numStrips), 0);
+            for (int s = 0; s < numStrips; ++s) {
+                const bool isStrip = random() % 2 == 0;
+                const int numIndices = isStrip ? static_cast<int>(random() % 30) : 3 * static_cast<int>(random() % 8);
+                const int32_t offset = static_cast<int32_t>(words.size());
+                for (int i = 0; i < numIndices; ++i) words.push_back(static_cast<uint16_t>(random() % 40));
+                uint8_t* record = records.data() + kStripBytes * static_cast<size_t>(s);
+                std::memcpy(record, &numIndices, 4);
+                std::memcpy(record + 4, &offset, 4);
+                record[kFlagsOffset] = isStrip ? kStrip : kList;
+                std::vector<VtxIndex> asIndices;
+                for (int i = 0; i < numIndices; ++i) asIndices.push_back({words[static_cast<size_t>(offset + i)]});
+                appendDecalStripTriangles(isStrip, asIndices.data(), numIndices, &expected);
+                ++strips;
+            }
+            std::vector<uint16_t>& map = vertexMaps[static_cast<size_t>(g)];
+            for (uint16_t i = 0; i < 40; ++i) map.push_back(static_cast<uint16_t>(i * 3));
+            uint8_t* group = groupRecords.data() + kGroupBytes * static_cast<size_t>(g);
+            const void* pointers[3] = {records.data(), map.data(), words.data()};
+            std::memcpy(group + 8, &numStrips, 4);
+            std::memcpy(group + 0x10, &pointers[0], 8);
+            std::memcpy(group + 0x18, &pointers[1], 8);
+            std::memcpy(group + 0x30, &pointers[2], 8);
+        }
+        struct GroupList {
+            int32_t count;
+            int32_t pad;
+            void* groups;
+        } groupList = {numGroups, 0, groupRecords.data()};
+        std::vector<uint8_t> meshTable(32, 0), context(0x100, 0), self(0x100, 0);
+        void* tablePointer = meshTable.data();
+        void* listPointer = &groupList;
+        std::vector<uint8_t> scratch(0x1000, 0);
+        void* scratchPointer = scratch.data();
+        std::memcpy(context.data() + 0x18, &listPointer, 8);
+        std::memcpy(context.data() + 0x28, &tablePointer, 8);
+        std::memcpy(context.data() + 0x48, &scratchPointer, 8);
+
+        std::vector<RecordedTriangle> recorded;
+        recordedTriangles = &recorded;
+        walk(self.data(), context.data());
+        recordedTriangles = nullptr;
+        triangles += recorded.size();
+        bool same = recorded.size() * 3 == expected.size();
+        for (size_t i = 0; same && i < recorded.size(); ++i) same = recorded[i].a == expected[3 * i] && recorded[i].b == expected[3 * i + 1] && recorded[i].c == expected[3 * i + 2];
+        differ += same ? 0 : 1;
+    }
+    printf("decals: the triangles of %zu strips in %d cases (%zu triangles), %zu cases differ from the stock walk\n", strips, kCases, triangles, differ);
+    check(differ == 0 && triangles > 0, "the triangles of a strip, order and winding included, equal what stock's decal pass reads");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decal lists: per LOD meshes and the limits, on a synthetic model (a quad on every LOD, facing +z)
+
+struct DecalTestModel {
+    HardwareModel model{nullptr};
+    explicit DecalTestModel(int numLods, uint32_t numMeshes = 1) {
+        model.numBones = 1;
+        model.body.bodyParts.push_back({1, 1, 0});
+        model.body.models.push_back({0, numMeshes});
+        auto geometry = std::make_shared<DecalGeometry>();
+        geometry->clipsTriangles = true;
+        geometry->lods.resize(static_cast<size_t>(numLods));
+        for (DecalLodGeometry& lod : geometry->lods) {
+            DecalGroup group;
+            group.meshId = 0;
+            const Vec3 corners[4] = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+            for (const Vec3& corner : corners) {
+                DecalVertex vertex = {};
+                vertex.position = corner;
+                vertex.normal = {0, 0, 1};
+                vertex.numBones = 1;
+                vertex.weight[0] = 1.0f;
+                group.vertices.push_back(vertex);
+            }
+            group.indices = {0, 1, 2, 0, 2, 3};
+            lod.groups.push_back(std::move(group));
+        }
+        model.decals = geometry;
+    }
+};
+
+DecalOp decalOp(const BoneMatrix* bone, bool hits, int maxLod, void* material) {
+    DecalOp op;
+    op.rayStart = {0, 0, 10};
+    op.rayDelta = {0, 0, hits ? -20.0f : 20.0f};
+    op.up = {0, 1, 0};
+    op.material = material;
+    op.radius = 8.0f;
+    op.maxLod = maxLod;
+    op.bones = bone;
+    op.numBones = 1;
+    return op;
+}
+
+void testDecalLists() {
+    BoneMatrix identity = {};
+    identity.m[0][0] = identity.m[1][1] = identity.m[2][2] = 1.0f;
+    int material = 0;
+    const auto shown = [](DecalList& list, int lod) { return list.view(lod)->shown.size(); };
+
+    {
+        DecalTestModel test(3);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 100);
+        const auto before = list.view(0);
+        registry.add(list, decalOp(&identity, true, 2, &material), 100);
+        check(shown(list, 0) == 2 && shown(list, 1) == 2 && shown(list, 2) == 1, "a decal goes on the LODs below its limit, one without a limit on all of them");
+        check(before->shown.size() == 1, "a view taken before an AddDecal does not change");
+        registry.add(list, decalOp(&identity, false, kAddDecalToAllLods, &material), 100);
+        check(shown(list, 0) == 2, "a decal that faces away adds nothing");
+    }
+    {
+        DecalTestModel test(2);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        for (int i = 0; i < 5; ++i) registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 3);
+        check(shown(list, 0) == 3 && shown(list, 1) == 3, "the per model limit keeps the newest decals on every LOD");
+        registry.add(list, decalOp(&identity, false, kAddDecalToAllLods, &material), 3);
+        check(shown(list, 0) == 2, "a decal that finds nothing still removes the oldest one at the limit, as stock does");
+    }
+    {
+        DecalTestModel first(1), second(1);
+        DecalList firstList(&first.model), secondList(&second.model);
+        DecalRegistry registry;
+        for (int i = 0; i < 8; ++i) registry.add(i % 2 ? secondList : firstList, decalOp(&identity, true, kAddDecalToAllLods, &material), 2);
+        check(shown(firstList, 0) + shown(secondList, 0) == 3, "the decals of all models together stay below 1.5 times the per model limit");
+        registry.forget(secondList);
+        for (int i = 0; i < 4; ++i) registry.add(firstList, decalOp(&identity, true, kAddDecalToAllLods, &material), 2);
+        check(shown(firstList, 0) == 2, "a forgotten list's decals do not count against the global order");
+    }
+    {
+        DecalTestModel test(2);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        for (int i = 0; i < 400; ++i) registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 1000);
+        const uint32_t indices = list.indexCount(0, &material);
+        check(indices > kDecalMeshIndexBudget - 6 && indices <= kDecalMeshIndexBudget + 6 && list.indexCount(1, &material) == indices, "a decal mesh is kept near its index budget on every LOD");
+    }
+    {
+        DecalTestModel test(3, 100);
+        DecalList list(&test.model);
+        DecalRegistry registry;
+        registry.add(list, decalOp(&identity, true, kAddDecalToAllLods, &material), 100);
+        check(shown(list, 0) == 0, "a model whose decal LODs and meshes make 255 meshes takes no decal");
+        registry.add(list, decalOp(&identity, true, 2, &material), 100);
+        check(shown(list, 0) == 1, "limited to two LODs the same model takes it");
+    }
+}
+
+void testDecalsAgainstStock(const StockStudioRender& stock) {
+    std::mt19937 random(5);
+    const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    const auto randomBone = [&] {
+        BoneMatrix bone;
+        for (auto& row : bone.m)
+            for (float& value : row) value = real(-2.0f, 2.0f);
+        return bone;
+    };
+    std::vector<uint8_t> self(0x1000, 0);
+    constexpr size_t kBones = 4;
+    std::vector<uint8_t> header(0x200, 0);
+    *reinterpret_cast<int32_t*>(header.data() + 0x9C) = static_cast<int32_t>(kBones);
+
+    // The decal basis and its concatenation with every bone (0x180007650).
+    using StockBasis = bool (*)(void*, const float*, const float*, const float*);
+    const StockBasis stockBasis = stock.function<StockBasis>(0x180007650);
+    size_t basisDiffer = 0, basisRefused = 0;
+    constexpr int kBasisCases = 4000;
+    for (int trial = 0; trial < kBasisCases; ++trial) {
+        float start[3] = {real(-300, 300), real(-300, 300), real(-300, 300)};
+        float delta[3] = {real(-50, 50), real(-50, 50), real(-50, 50)};
+        float up[3] = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        if (trial % 7 == 0) std::memset(delta, 0, sizeof delta);                      // no direction
+        if (trial % 11 == 0) std::memcpy(up, delta, sizeof up);                        // up along the direction
+        if (trial % 13 == 0) { up[0] = -delta[0]; up[1] = -delta[1]; up[2] = -delta[2]; }
+        std::vector<BoneMatrix> bones(kBones), fromStock(kBones);
+        for (BoneMatrix& bone : bones) bone = randomBone();
+        void** fields = reinterpret_cast<void**>(self.data());
+        fields[0xF0 / 8] = bones.data();
+        fields[0xF8 / 8] = fromStock.data();
+        fields[0x110 / 8] = header.data();
+        const bool stockOk = stockBasis(self.data(), start, delta, up);
+        DecalBasis basis;
+        const bool ourOk = computeDecalBasis({start[0], start[1], start[2]}, {delta[0], delta[1], delta[2]}, {up[0], up[1], up[2]}, &basis);
+        basisRefused += !stockOk;
+        if (stockOk != ourOk) { ++basisDiffer; continue; }
+        if (!ourOk) continue;
+        for (size_t i = 0; i < kBones; ++i) {
+            const BoneMatrix ours = concatDecalToBone(basis, bones[i]);
+            if (std::memcmp(&ours, &fromStock[i], sizeof ours) != 0) { ++basisDiffer; break; }
+        }
+    }
+    printf("decals: basis and decal-to-bone matrices, %d cases (%zu refused by stock): %zu differ from the stock function\n", kBasisCases, basisRefused, basisDiffer);
+    check(basisDiffer == 0 && basisRefused > 0 && basisRefused < kBasisCases / 2, "the decal basis equals stock's, refusals included");
+
+    // Per vertex: facing (0x18000ABA0) and planar coordinates with the depth test (0x18000BD70).
+    using StockFacing = bool (*)(void*, const float*, const StockDecalVertex*);
+    using StockPlanar = bool (*)(void*, const void*, const float*, const StockDecalVertex*, float*);
+    const StockFacing stockFacing = stock.function<StockFacing>(0x18000ABA0);
+    const StockPlanar stockPlanar = stock.function<StockPlanar>(0x18000BD70);
+    std::vector<BoneMatrix> decalToBone(kBones);
+    size_t facingDiffer = 0, planarDiffer = 0, facing = 0, inRange = 0;
+    constexpr int kVertexCases = 40000;
+    for (int trial = 0; trial < kVertexCases; ++trial) {
+        for (BoneMatrix& bone : decalToBone) bone = randomBone();
+        reinterpret_cast<void**>(self.data())[0xF8 / 8] = decalToBone.data();
+        StockDecalVertex vertex = {};
+        DecalVertex ours = {};
+        ours.numBones = vertex.numBones = static_cast<uint8_t>(random() % 4);
+        for (int k = 0; k < 3; ++k) {
+            ours.bone[k] = vertex.bone[k] = static_cast<uint8_t>(random() % kBones);
+            ours.weight[k] = vertex.weight[k] = real(0.0f, 1.0f);
+        }
+        Vec3 position = {real(-60, 60), real(-60, 60), real(-60, 60)}, normal = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        normal = normalized(normal);
+        ours.position = position;
+        ours.normal = normal;
+        std::memcpy(vertex.position, &position, sizeof position);
+        std::memcpy(vertex.normal, &normal, sizeof normal);
+
+        const bool facesStock = stockFacing(self.data(), vertex.normal, &vertex);
+        const bool facesOurs = decalVertexFacesDecal(ours, decalToBone.data());
+        facingDiffer += facesStock != facesOurs;
+        facing += facesStock;
+
+        std::vector<uint8_t> build(0x100, 0);
+        const float radius = real(1.0f, 80.0f);
+        const bool noPokethru = trial & 1;
+        std::memcpy(build.data() + 0x50, &radius, sizeof radius);
+        build[0x75] = noPokethru;
+        float planarStock[2] = {-1.0f, -1.0f};
+        const bool rangeStock = stockPlanar(self.data(), build.data(), vertex.position, &vertex, planarStock);
+        float planarOurs[2];
+        const bool rangeOurs = decalVertexInRange(ours, decalToBone.data(), noPokethru, radius, &planarOurs[0], &planarOurs[1]);
+        planarDiffer += rangeStock != rangeOurs || !sameBits(planarStock, planarOurs, 2);
+        inRange += rangeStock;
+    }
+    printf("decals: %d vertices; facing %zu of them, in range %zu; %zu facing and %zu planar results differ from the stock functions\n", kVertexCases, facing, inRange, facingDiffer, planarDiffer);
+    check(facingDiffer == 0 && facing > 1000, "the vertex facing test equals stock's");
+    check(planarDiffer == 0 && inRange > 1000, "the planar coordinates and the depth test equal stock's");
+
+    // The clipping of a triangle against the unit square (0x1800074E0 with 0x18000A9B0 behind it).
+    using StockClip = void (*)(int32_t*, int, uint32_t, float);
+    const StockClip stockClip = stock.function<StockClip>(0x1800074E0);
+    constexpr uint32_t kSides[4][2] = {{0, 1}, {0, 4}, {1, 2}, {1, 8}};
+    constexpr float kSideValues[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    size_t clipDiffer = 0, clipped = 0;
+    constexpr int kClipCases = 20000;
+    for (int trial = 0; trial < kClipCases; ++trial) {
+        std::array<DecalClipVertex, 3> triangle;
+        alignas(16) std::vector<uint8_t> state(0x400, 0);
+        int32_t* ints = reinterpret_cast<int32_t*>(state.data());
+        for (int k = 0; k < 3; ++k) {
+            DecalClipVertex& vertex = triangle[static_cast<size_t>(k)];
+            vertex.position = {real(-30, 30), real(-30, 30), real(-30, 30)};
+            vertex.normal = normalized(Vec3{real(-1, 1), real(-1, 1), real(-1, 1)});
+            vertex.u = real(-1.0f, 2.0f);
+            vertex.v = real(-1.0f, 2.0f);
+            vertex.source = k;
+            vertex.code = decalClipCode(vertex.u, vertex.v);
+            float* record = reinterpret_cast<float*>(state.data() + 0x44 + k * 0x2C);
+            std::memcpy(record, &vertex.position, 12);
+            std::memcpy(record + 3, &vertex.normal, 12);
+            record[6] = vertex.u;
+            record[7] = vertex.v;
+            ints[0xC1 + k] = static_cast<int32_t>(vertex.code);
+            ints[1 + k] = k;
+        }
+        ints[0] = 3;
+        ints[0x10] = 3;
+        for (const auto& side : kSides) {
+            const int index = static_cast<int>(&side - kSides);
+            stockClip(ints, static_cast<int>(side[0]), side[1], kSideValues[index]);
+            if (ints[0] < 3) break;
+        }
+        const std::vector<DecalClipVertex> polygon = clipDecalTriangle(triangle);
+        const int stockCount = ints[0] < 3 ? 0 : ints[0];
+        clipped += stockCount != 0;
+        bool same = polygon.size() == static_cast<size_t>(stockCount);
+        const int buffer = state[0x3C];
+        for (int i = 0; same && i < stockCount; ++i) {
+            const int vertexIndex = ints[1 + 7 * buffer + i];
+            const float* record = reinterpret_cast<const float*>(state.data() + 0x44 + vertexIndex * 0x2C);
+            const DecalClipVertex& vertex = polygon[static_cast<size_t>(i)];
+            const float expected[8] = {vertex.position.x, vertex.position.y, vertex.position.z, vertex.normal.x, vertex.normal.y, vertex.normal.z, vertex.u, vertex.v};
+            same = sameBits(record, expected, 8) && static_cast<uint32_t>(ints[0xC1 + vertexIndex]) == vertex.code;
+        }
+        clipDiffer += !same;
+    }
+    printf("decals: clipping of %d triangles (%zu leave a polygon): %zu differ from the stock function\n", kClipCases, clipped, clipDiffer);
+    check(clipDiffer == 0 && clipped > 1000, "the clipped polygon (vertices, texture coordinates, normals, clip codes) equals stock's");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The front over fakes
+
+class FakeDirect final : public DirectPath {
+public:
+    void flush() override { ++flushes; }
+    void drawQuads(DebugMaterial, const DebugQuad*, size_t count) override { quads += count; }
+    void drawRenderMesh(void*, void*, const float*) override { ++renderMeshes; }
+    void* debugMaterial(DebugMaterial) override { return &statsMaterial; }
+    size_t flushes = 0, quads = 0, renderMeshes = 0;
+    int statsMaterial = 0;
+};
+
+class FakeFiles final : public ModelFileSource {
+public:
+    bool inputs(const void* studioHdr, const void*, PrepareInputs* out) override {
+        const auto found = files.find(studioHdr);
+        if (found == files.end()) return false;
+        const ModelFiles& model = *found->second;
+        auto keep = [](const std::vector<uint8_t>& bytes) { return std::shared_ptr<const void>(std::make_shared<std::vector<uint8_t>>(bytes), bytes.data()); };
+        out->mdl = keep(model.mdl);
+        out->vvd = keep(model.vvd);
+        out->vtx = keep(model.vtx);
+        out->mdlSize = model.mdl.size();
+        out->vvdSize = model.vvd.size();
+        out->vtxSize = model.vtx.size();
+        return true;
+    }
+    const void* studioHeader(MdlHandle) override { return nullptr; }
+    std::map<const void*, const ModelFiles*> files;
+};
+
+struct FrontRig {
+    FrontRig(StudioDrawer::Mode mode, unsigned threads) : pool(threads, 0), front(nullptr) {
+        FrontServices services;
+        services.front = &render;
+        services.jobs = &pool;
+        services.materials = &materials;
+        services.geometry = &geometry;
+        services.files = &files;
+        services.direct = &direct;
+        services.textures = &textures;
+        services.decalMaterials = &decalMaterials;
+        services.mode = mode;
+        front.attach(services);
+    }
+    fake::FakeRenderFront render;
+    test::ThreadPool pool;
+    fake::FakeMaterialSource materials;
+    fake::FakeGeometryService geometry;
+    FakeFiles files;
+    FakeDirect direct;
+    fake::FakeTextureService textures;
+    fake::FakeDecalMaterials decalMaterials;
+    StudioRenderFront front;
+};
+
+template <typename Fn>
+Fn slot(IStudioRenderGMod& object, size_t index) {
+    void** table = *reinterpret_cast<void***>(&object);
+    return reinterpret_cast<Fn>(table[index]);
+}
+
+void testSlots() {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    IStudioRenderGMod& front = rig.front;
+    constexpr size_t kGetNumAmbient = 14, kGetAmbientDirections = 15, kSetColor = 27, kSetAlpha = 28;
+    check(slot<int (*)(void*)>(front, kGetNumAmbient)(&front) == 6, "slot 14 returns six ambient samples");
+    const Vec3* directions = slot<const Vec3* (*)(void*)>(front, kGetAmbientDirections)(&front);
+    check(directions[0].x == 1 && directions[1].x == -1 && directions[2].y == 1 && directions[5].z == -1, "slot 15 returns the six cube directions");
+
+    const float color[3] = {0.25f, 0.5f, 0.75f};
+    slot<void (*)(void*, const float*)>(front, kSetColor)(&front, color);
+    slot<void (*)(void*, float)>(front, kSetAlpha)(&front, 0.5f);
+    const ContextBlock& block = rig.front.context().current();
+    check(block.color[0] == 0.25f && block.color[2] == 0.75f && block.alpha == 0.5f, "slots 27 and 28 set the modulation");
+
+    LightDesc lights[6] = {};
+    for (LightDesc& light : lights) { light.attenuation0 = 1; light.attenuation2 = 0.5f; }
+    front.SetLocalLights(6, lights);
+    const LightingState& lighting = rig.front.context().current().lighting;
+    check(lighting.lightCount == 4 && lighting.lights[0].flags == 5, "slot 18 keeps four lights and derives the attenuation flags");
+
+    StudioRenderConfig config = {};
+    config.fullbright = 1;
+    front.UpdateConfig(config);
+    Vec3 ambient[6] = {}, out = {0, 0, 0};
+    front.ComputeLighting(ambient, 0, nullptr, {0, 0, 0}, {0, 0, 1}, out);
+    check(out.x == 1 && out.y == 1 && out.z == 1, "slot 37 returns white while fullbright is set");
+    StudioRenderConfig back = {};
+    front.GetCurrentConfig(back);
+    check(std::memcmp(&back, &config, sizeof config) == 0, "slots 8 and 9 keep the configuration");
+
+    int a = 0, b = 0;
+    front.ForcedMaterialOverrideByIndex(2, reinterpret_cast<Material*>(&a), false);
+    check(rig.front.context().current().overrides.pick(2, &b) == &a, "slot 48 reaches the context");
+    front.ResetMaterialOverridesByIndex();
+    check(rig.front.context().current().overrides.pick(2, &b) == &b, "slot 49 clears it");
+
+    front.SetRenderMeshCount(9);
+    front.SetRenderMesh(7, nullptr, nullptr, Matrix4x4{});
+    check(front.QueryInterface("VStudioRender025") == &front && !front.QueryInterface("VStudioRender024"), "QueryInterface answers the stock version only");
+    printf("slots: called through the vtable by index\n");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Decals, shadows and the passes, on a real model
+
+struct Scene {
+    ModelFiles files;
+    StudioHardwareData hardware{};
+    std::vector<uint8_t> header;
+};
+
+bool loadScene(const PackLibrary& library, const std::vector<std::string>& paths, FrontRig& rig, Scene* scene) {
+    for (const std::string& path : paths) {
+        ModelFiles files;
+        if (!library.loadModel(path, files) || files.vtx.empty() || files.vvd.empty() || files.mdl.size() < sizeof(MdlHeader)) continue;
+        const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(files.mdl.data());
+        if (header.numBones < 1 || header.numBones > 128 || header.numTextures < 1) continue;
+        scene->files = std::move(files);
+        scene->header = scene->files.mdl;
+        rig.files.files[scene->header.data()] = &scene->files;
+        if (rig.front.LoadModel(scene->header.data(), const_cast<uint8_t*>(scene->files.vtx.data()), &scene->hardware)) return true;
+        rig.files.files.erase(scene->header.data());
+    }
+    return false;
+}
+
+using Signature = std::vector<std::pair<OpCode, uint64_t>>;
+
+// The operations without the pointers that differ between rigs (materials, geometry): the code and its counts.
+Signature signatureOf(const std::vector<Op>& log) {
+    Signature signature;
+    for (const Op& op : log) signature.emplace_back(op.code, (static_cast<uint64_t>(op.c) << 32) | op.d);
+    return signature;
+}
+
+enum class ShadowKind { None, Projected, Flashlight };
+
+std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLibrary& library, const std::vector<std::string>& paths, bool decals, ShadowKind shadows, size_t* decalMeshes, size_t* shadowOps) {
+    FrontRig rig(mode, threads);
+    Scene scene;
+    std::vector<Op> log;
+    if (!loadScene(library, paths, rig, &scene)) return log;
+    IStudioRenderGMod& front = rig.front;
+    StudioRenderConfig config = {};
+    config.maxDecalsPerModel = kDecalLimit;
+    front.UpdateConfig(config);
+    const int numBones = reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones;
+    std::vector<BoneMatrix> bones(static_cast<size_t>(numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+
+    DecalHandle list = decals ? front.CreateDecalList(&scene.hardware) : nullptr;
+    int decalMaterial = 0, shadowMaterial = 0, flashlight = 0, depth = 0;
+    if (shadows != ShadowKind::None) {
+        Matrix4x4 worldToTexture = {};
+        front.AddShadow(shadows == ShadowKind::Projected ? reinterpret_cast<Material*>(&shadowMaterial) : nullptr, nullptr, reinterpret_cast<FlashlightState*>(&flashlight), &worldToTexture, reinterpret_cast<Texture*>(&depth));
+    }
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    info.decals = list;
+    for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
+    for (int step = 0; step < 6; ++step) {
+        if (decals) {
+            float ray[24] = {};
+            const MdlHeader& mdlHeader = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+            ray[0] = (mdlHeader.hullMin.x + mdlHeader.hullMax.x) * 0.5f;
+            ray[1] = mdlHeader.hullMin.y - 50.0f;
+            ray[2] = (mdlHeader.hullMin.z + mdlHeader.hullMax.z) * 0.5f;
+            ray[5] = mdlHeader.hullMax.y - mdlHeader.hullMin.y + 100.0f;
+            front.AddDecal(list, scene.header.data(), reinterpret_cast<Matrix3x4*>(bones.data()), ray, {0, 0, 1}, reinterpret_cast<Material*>(&decalMaterial), 8.0f, 0, false, 8, 0.0f, 0.0f);
+        }
+        front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+    }
+    front.EndFrame();
+    rig.render.presentFrame();
+    rig.render.executeFrames();
+    for (const auto& frame : rig.render.frames) log.insert(log.end(), frame.begin(), frame.end());
+    size_t dynamic = 0, shadow = 0;
+    for (const Op& op : log) {
+        dynamic += op.code == OpCode::Dynamic;
+        shadow += op.code == OpCode::Shadow;
+    }
+    if (decalMeshes) *decalMeshes = dynamic;
+    if (shadowOps) *shadowOps = shadow;
+    if (list) front.DestroyDecalList(list);
+    front.UnloadModel(&scene.hardware);
+    return log;
+}
+
+// Slot 43 through the front: the model is read once, a second call releases the first one's vectors, and the caller can free what it was given.
+void testFrontTriangles(const PackLibrary& library, const std::vector<std::string>& paths) {
+    EngineAllocator memory;
+    if (!memory.attach()) {
+        printf("triangles: tier0.dll is not loaded, the front's GetTriangles is not exercised\n");
+        return;
+    }
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene)) return;
+    const int numBones = reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones;
+    std::vector<BoneMatrix> bones(static_cast<size_t>(numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    auto out = std::make_unique<GetTrianglesOutput>();
+    std::memset(out.get(), 0, sizeof(GetTrianglesOutput));
+    rig.front.GetTriangles(info, reinterpret_cast<Matrix3x4*>(bones.data()), *out);
+    const int firstCount = out->batches.size;
+    size_t triangles = 0;
+    for (int b = 0; b < out->batches.size; ++b) triangles += static_cast<size_t>(static_cast<TrianglesBatch*>(out->batches.memory)[b].indices.size) / 3;
+    rig.front.GetTriangles(info, reinterpret_cast<Matrix3x4*>(bones.data()), *out);
+    printf("triangles: GetTriangles through the front: %d batches, %zu triangles\n", firstCount, triangles);
+    check(firstCount > 0 && triangles > 0, "GetTriangles fills the caller's batches");
+    check(out->batches.size == firstCount, "a second call replaces the first one's batches");
+    releaseTriangles(out.get(), memory);
+    if (out->batches.memory) memory.free(out->batches.memory);
+    rig.front.UnloadModel(&scene.hardware);
+}
+
+// The bone and hitbox draws: the shapes of stock's two functions (bone prisms of half width 2 around each parent-to-bone segment,
+// hitbox boxes coloured by group), the call rules of the debug modes, and the wireframe flag drawing the model with the wireframe material.
+void testDebugDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene)) return;
+    const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+    MdlView mdl;
+    std::string error;
+    check(mdl.open(scene.header.data(), scene.header.size(), &error), "the scene's header opens");
+
+    // A chain along x: bone 1 is two units from bone 0 along x, so the prism's cross section lies in the y-z plane.
+    std::vector<BoneMatrix> bones(static_cast<size_t>(header.numBones));
+    for (size_t i = 0; i < bones.size(); ++i) {
+        bones[i] = {};
+        bones[i].m[0][0] = bones[i].m[1][1] = bones[i].m[2][2] = 1.0f;
+        bones[i].m[0][3] = 10.0f * static_cast<float>(i);
+    }
+    std::vector<DebugQuad> quads;
+    buildBoneQuads(mdl, bones.data(), header.numBones, &quads);
+    size_t withParent = 0;
+    for (int i = 0; i < header.numBones; ++i) {
+        const int32_t parent = *reinterpret_cast<const int32_t*>(scene.header.data() + header.boneIndex + i * 216 + 4);
+        withParent += parent >= 0 && parent < header.numBones;
+    }
+    check(quads.size() == withParent * 6, "a bone prism is six faces, one per bone that has a parent");
+    bool shaped = !quads.empty();
+    for (const DebugQuad& quad : quads) {
+        // Every corner is within the diagonal of the prism's cross section (half width two) of the segment's axis, and the colour is the bone material's white.
+        for (const Vec3& corner : quad.corners) shaped = shaped && std::fabs(corner.y) <= 2.0f * 1.4143f && std::fabs(corner.z) <= 2.0f * 1.4143f;
+        shaped = shaped && quad.color[0] == 1.0f && quad.color[1] == 1.0f && quad.color[2] == 1.0f;
+    }
+    check(shaped || withParent == 0, "bone prisms have half width two around the segment and the white bone colour");
+
+    quads.clear();
+    buildHitboxQuads(mdl, 0, bones.data(), header.numBones, &quads);
+    check(quads.size() % 6 == 0, "a hitbox is six faces");
+    check(quads.empty() || quads.front().corners[0].x == quads.front().corners[0].x, "hitbox corners are finite");
+    quads.clear();
+    buildHitboxQuads(mdl, header.numHitboxSets, bones.data(), header.numBones, &quads);
+    check(quads.empty(), "a hitbox set out of range draws nothing");
+
+    // The front: the modes draw through DirectPath and replace the model's own draw; translucent-only calls draw nothing.
+    StudioRenderConfig config = {};
+    config.maxDecalsPerModel = kDecalLimit;
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    const auto drawn = [&](int mode, int flags) {
+        config.drawEntities = mode;
+        rig.front.UpdateConfig(config);
+        rig.direct.quads = 0;
+        rig.front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, flags);
+        return rig.direct.quads;
+    };
+    const size_t boneQuads = drawn(2, 0), hitboxQuads = drawn(3, 0);
+    printf("debug draws: %zu bone quads, %zu hitbox quads for the first model\n", boneQuads, hitboxQuads);
+    check(boneQuads == withParent * 6, "drawEntities 2 draws the bone prisms");
+    check(hitboxQuads % 6 == 0, "drawEntities 3 draws the hitbox boxes");
+    check(drawn(2, kDrawTranslucentOnly) == 0 && drawn(3, kDrawTranslucentOnly) == 0, "translucent-only calls draw no debug shapes");
+    drawn(0, 0);
+    check(rig.direct.quads == 0, "no debug mode, no debug quads");
+    rig.front.UnloadModel(&scene.hardware);
+}
+
+// The `$modelmaterial` substitution of AddDecal: a decal whose material names a model material is drawn with that one.
+void testDecalSubstitution(const PackLibrary& library, const std::vector<std::string>& paths) {
+    int decalMaterial = 0, replacement = 0;
+    const auto boundMaterials = [&](bool substitute) {
+        FrontRig rig(StudioDrawer::Mode::Inline, 1);
+        Scene scene;
+        std::set<uint64_t> bound;
+        if (!loadScene(library, paths, rig, &scene)) return bound;
+        if (substitute) rig.decalMaterials.replacements[&decalMaterial] = &replacement;
+        IStudioRenderGMod& front = rig.front;
+        StudioRenderConfig config = {};
+        config.maxDecalsPerModel = kDecalLimit;
+        front.UpdateConfig(config);
+        const int numBones = reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones;
+        std::vector<BoneMatrix> bones(static_cast<size_t>(numBones));
+        for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+        DecalHandle list = front.CreateDecalList(&scene.hardware);
+        const MdlHeader& mdlHeader = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+        float ray[24] = {};
+        ray[0] = (mdlHeader.hullMin.x + mdlHeader.hullMax.x) * 0.5f;
+        ray[1] = mdlHeader.hullMin.y - 50.0f;
+        ray[2] = (mdlHeader.hullMin.z + mdlHeader.hullMax.z) * 0.5f;
+        ray[5] = mdlHeader.hullMax.y - mdlHeader.hullMin.y + 100.0f;
+        front.AddDecal(list, scene.header.data(), reinterpret_cast<Matrix3x4*>(bones.data()), ray, {0, 0, 1}, reinterpret_cast<Material*>(&decalMaterial), 8.0f, 0, false, 8, 0.0f, 0.0f);
+        DrawModelInfo info = {};
+        info.studioHdr = scene.header.data();
+        info.hardwareData = &scene.hardware;
+        info.decals = list;
+        for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
+        front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+        front.EndFrame();
+        rig.render.presentFrame();
+        rig.render.executeFrames();
+        for (const auto& frame : rig.render.frames)
+            for (const Op& op : frame)
+                if (op.code == OpCode::Bind) bound.insert(op.a);
+        front.DestroyDecalList(list);
+        front.UnloadModel(&scene.hardware);
+        return bound;
+    };
+    const uint64_t original = reinterpret_cast<uint64_t>(&decalMaterial), named = reinterpret_cast<uint64_t>(&replacement);
+    const std::set<uint64_t> plain = boundMaterials(false), substituted = boundMaterials(true);
+    printf("decal material: bound %zu materials without a $modelmaterial, %zu with one\n", plain.size(), substituted.size());
+    check(plain.count(original) == 1 && plain.count(named) == 0, "a decal draws with its own material");
+    check(substituted.count(named) == 1 && substituted.count(original) == 0, "a decal whose material names a $modelmaterial draws with that material");
+}
+
+// The glint's textures are created on the first frame, as stock's BeginFrame does, and let go at Shutdown.
+void testGlintResources() {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    fake::FakeTextureService::Texture& black = rig.textures.addExisting("vgui/black");
+    rig.front.BeginFrame();
+    EyeGlint* glint = rig.front.eyeGlint();
+    check(glint && glint->created(), "BeginFrame creates the eye glint's textures");
+    if (!glint) return;
+    fake::FakeTextureService::Texture& target = rig.textures.at(glint->renderTarget());
+    fake::FakeTextureService::Texture& procedural = rig.textures.at(glint->proceduralTexture());
+    check(target.name == "_rt_eyeglint" && target.renderTarget && target.width == 32 && target.height == 32, "a 32x32 render target named _rt_eyeglint");
+    check(procedural.name == "proc_eyeglint" && procedural.group == "Model textures" && procedural.flags == 0x300 && procedural.width == 32 && procedural.fill, "a 32x32 procedural texture of the model textures group with a regenerator");
+    check(glint->blackTexture() == &black && black.references == 2, "vgui/black is found and referenced");
+    rig.front.BeginFrame();
+    check(rig.front.eyeGlint()->renderTarget() == &target, "the textures are created once");
+
+    // One point light in front of an eye looking down +x, seen from the same side: a glint is drawn.
+    GlintJob job;
+    job.eye.origin = {0, 0, 0};
+    job.eye.forward = {1, 0, 0};
+    job.eye.right = {0, -1, 0};
+    job.eye.up = {0, 0, 1};
+    job.eyeRadius = 0.5f;
+    job.view.origin = {40, 0, 0};
+    job.view.right = {0, -1, 0};
+    job.view.up = {0, 0, 1};
+    job.lightCount = 1;
+    job.lights[0].type = kLightPoint;
+    job.lights[0].color = {1, 1, 1};
+    job.lights[0].position = {30, 5, 5};
+    job.lights[0].attenuation0 = 1.0f;
+    job.lights[0].flags = 1;
+    check(glint->textureFor(job, 4.0f, 10.0f, false) == glint->blackTexture() && procedural.downloads == 0, "an eye smaller than the threshold takes the black texture and nothing is drawn");
+    check(glint->textureFor(job, 4.0f, 10.0f, true) == glint->proceduralTexture() && procedural.downloads == 1, "r_glint_alwaysdraw draws it regardless");
+    check(glint->textureFor(job, 40.0f, 10.0f, false) == glint->proceduralTexture() && procedural.downloads == 2, "a big enough eye is drawn");
+    size_t lit = 0;
+    bool opaque = true;
+    for (size_t i = 0; i < procedural.bits.size(); i += 4) {
+        if (procedural.bits[i] == 0 && procedural.bits[i + 1] == 0 && procedural.bits[i + 2] == 0) continue;
+        ++lit;
+        opaque = opaque && procedural.bits[i + 3] == 0xFF;
+    }
+    check(lit > 0 && opaque, "the glint image has lit pixels with opaque alpha");
+    rig.front.Shutdown();
+    check(!glint->created() && black.references == 1 && procedural.references == 0, "Shutdown lets go of the glint's textures");
+    printf("glint resources: created at BeginFrame, %zu lit pixels in the downloaded image\n", lit);
+}
+
+void testPasses(const PackLibrary& library, const std::vector<std::string>& paths) {
+    size_t decalMeshes = 0, shadowOps = 0, plainDecals = 0, plainShadows = 0;
+    const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::None, &plainDecals, &plainShadows);
+    check(!plain.empty(), "the front loads and draws a model through LoadModel and DrawModel");
+    check(plainDecals == 0 && plainShadows == 0, "no decal or shadow operations without them");
+
+    const std::vector<Op> withDecals = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, true, ShadowKind::None, &decalMeshes, &shadowOps);
+    const std::vector<Op> parallelDecals = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, true, ShadowKind::None, nullptr, nullptr);
+    printf("decals: %zu dynamic meshes over six draws that each follow one AddDecal\n", decalMeshes);
+    check(signatureOf(withDecals) == signatureOf(parallelDecals), "decal operations are the same recorded inline and on workers");
+    // Draw k follows k operations and shows the newest five: 1+2+3+4+5+5 meshes when every operation hits the model.
+    check(decalMeshes > 0 && decalMeshes <= 20, "decals are drawn, never one added after its draw nor more than the limit");
+
+    size_t shadows = 0, shadowDecals = 0;
+    const std::vector<Op> withShadows = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::Projected, &shadowDecals, &shadows);
+    const std::vector<Op> parallelShadows = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, false, ShadowKind::Projected, nullptr, nullptr);
+    printf("shadows: %zu shadow state ops over six draws with one caster\n", shadows);
+    check(shadows == 12, "each draw opens and closes one shadow pass");
+    check(signatureOf(withShadows) == signatureOf(parallelShadows), "shadow passes are the same recorded inline and on workers");
+    check(withShadows.size() > plain.size(), "the shadow pass draws the model again");
+    // A flashlight entry (no material) draws the model's own materials again under the flashlight state.
+    size_t flashlightStates = 0;
+    const std::vector<Op> withFlashlight = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::Flashlight, nullptr, &flashlightStates);
+    const auto countOps = [](const std::vector<Op>& log, OpCode code) { return static_cast<size_t>(std::count_if(log.begin(), log.end(), [code](const Op& op) { return op.code == code; })); };
+    printf("flashlight: %zu state ops, %zu geometry draws against %zu without it\n", flashlightStates, countOps(withFlashlight, OpCode::Draw), countOps(plain, OpCode::Draw));
+    check(flashlightStates == 12 && countOps(withFlashlight, OpCode::Draw) == 2 * countOps(plain, OpCode::Draw), "a flashlight draws every mesh of the model once more with its own materials");
+}
+
+// The eye basis against the stock function (0x1800250A0), which reads the configuration, the view target and the bone array
+// from its owner and writes the shader parameters into an eye record: random eyeballs, bones, targets and configurations.
+// The two variables stock registers: names, defaults, the cheat flag, and the x64 object size engine.dll steps over.
+void testCvars() {
+    StudioCvars cvars;
+    check(cvars.queued() && cvars.hardwareMorph(), "studio_queue_mode and r_hwmorph default to 1");
+    const g64ms::ConVar& queueMode = cvars.queueModeVariable();
+    const g64ms::ConVar& hardwareMorph = cvars.hardwareMorphVariable();
+    check(std::strcmp(queueMode.GetName(), "studio_queue_mode") == 0 && std::strcmp(hardwareMorph.GetName(), "r_hwmorph") == 0, "the variables carry the stock names");
+    check(!queueMode.IsFlagSet(g64ms::FCVAR_CHEAT) && hardwareMorph.IsFlagSet(g64ms::FCVAR_CHEAT), "r_hwmorph is a cheat variable, studio_queue_mode is not");
+    printf("cvars: studio_queue_mode and r_hwmorph registered with the stock defaults and flags\n");
+}
+
+void testEyes(const StockStudioRender* stock) {
+    MdlEyeball plain = {};
+    plain.radius = 0.5f;
+    plain.irisScale = 1.0f;
+    plain.up = {0, 0, 1};
+    plain.forward = {1, 0, 0};
+    BoneMatrix identity = {};
+    identity.m[0][0] = identity.m[1][1] = identity.m[2][2] = 1.0f;
+    StudioRenderConfig plainConfig = {};
+    plainConfig.eyeSize = 1.0f;
+    const EyeShaderParams params = computeEyeParams(plain, identity, {100, 0, 0}, plainConfig);
+    check(std::isfinite(params.irisU[0]) && std::isfinite(params.irisV[3]) && std::isfinite(params.origin[0]), "eye parameters are finite for a plain eyeball");
+    check(std::fabs(params.irisU[1]) > 0.0f || std::fabs(params.irisU[2]) > 0.0f, "the iris plane has an extent across the view direction");
+    if (!stock) return;
+
+    constexpr size_t kOriginOffset = 0x38, kIrisUOffset = 0x08, kIrisVOffset = 0x18, kTargetOffset = 0x3C;
+    using StockEye = void (*)(void*, const void*, void*);
+    const StockEye stockEye = stock->function<StockEye>(0x1800250A0);
+    std::mt19937 random(11);
+    const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    constexpr int kCases = 20000;
+    size_t differ = 0;
+    for (int trial = 0; trial < kCases; ++trial) {
+        MdlEyeball eyeball = {};
+        eyeball.bone = 1;
+        eyeball.org = {real(-4, 4), real(-4, 4), trial % 5 == 0 ? 0.0f : real(-4, 4)};
+        eyeball.zOffset = real(-0.5f, 0.5f);
+        eyeball.irisScale = real(0.3f, 2.0f);
+        eyeball.up = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        eyeball.forward = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        BoneMatrix bones[2];
+        for (BoneMatrix& bone : bones)
+            for (auto& row : bone.m)
+                for (float& value : row) value = real(-2, 2);
+        StudioRenderConfig config = {};
+        config.eyeShiftX = real(-1, 1);
+        config.eyeShiftY = real(-1, 1);
+        config.eyeShiftZ = real(-1, 1);
+        config.eyeSize = real(0, 1.5f);
+        config.flags = trial % 3 == 0 ? 0u : 1u;
+        const Vec3 target = {real(-200, 200), real(-200, 200), real(-200, 200)};
+
+        std::vector<uint8_t> context(0x60, 0);
+        std::memcpy(context.data(), &config, sizeof config);
+        std::memcpy(context.data() + kTargetOffset, &target, sizeof target);
+        std::vector<uint8_t> self(0x100, 0);
+        const void* contextPointer = context.data();
+        const void* bonePointer = bones;
+        std::memcpy(self.data() + 8, &contextPointer, sizeof contextPointer);
+        std::memcpy(self.data() + 0xE8, &bonePointer, sizeof bonePointer);
+        std::vector<uint8_t> record(0x80, 0);
+        stockEye(self.data(), &eyeball, record.data());
+
+        const EyeShaderParams ours = computeEyeParams(eyeball, bones[1], target, config);
+        differ += std::memcmp(record.data() + kOriginOffset, ours.origin, sizeof ours.origin) != 0 ||
+                  std::memcmp(record.data() + kIrisUOffset, ours.irisU, sizeof ours.irisU) != 0 ||
+                  std::memcmp(record.data() + kIrisVOffset, ours.irisV, sizeof ours.irisV) != 0;
+    }
+    printf("eyes: %d random eyeballs, %zu differ from the stock function\n", kCases, differ);
+    check(differ == 0, "the eye origin and iris planes match the stock function bit for bit");
+}
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    std::string gameDirectory = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod";
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--game" && i + 1 < argc) gameDirectory = argv[++i];
+
+    testStockVtable(gameDirectory);
+    StockStudioRender stock;
+    std::string stockError;
+    const bool stockLoaded = stock.load(gameDirectory, &stockError);
+    if (!stockLoaded) printf("stock: not available (%s), the comparisons with the stock functions are skipped\n", stockError.c_str());
+    testLighting(stockLoaded ? &stock : nullptr);
+    if (stockLoaded) {
+        testDecalsAgainstStock(stock);
+        testDecalStripsAgainstStock(stock);
+    }
+    testDecalLists();
+    testSlots();
+    testCvars();
+    testGlintResources();
+    testEyes(stockLoaded ? &stock : nullptr);
+
+    PackLibrary library;
+    if (library.mount(defaultPacks(gameDirectory)) == 0) {
+        printf("FAIL no packs: the game is not installed here\n");
+        return 1;
+    }
+    std::vector<std::string> paths = library.modelPaths();
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
+    testPasses(library, candidates);
+    testDecalSubstitution(library, candidates);
+    testFrontTriangles(library, candidates);
+    testDebugDraws(library, candidates);
+
+    printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");
+    return failures ? 1 : 0;
+}

@@ -1,0 +1,135 @@
+// The front half and the job half of a model draw (docs/studiorender-rewrite.md 2.4, 3.4).
+//
+// StudioDrawer::drawModel() runs on the game thread: it picks the LOD, selects the models of the body and the material
+// of every mesh, runs the bind preparation (proxies), copies what the draw reads into the frame arena, reserves the
+// draw's slot and queues the request into a batch. A batch job (or, in inline mode, the same call) records the draw into
+// its sub-stream with recordDraw(), which reads only the request: no argument of the caller, no front object.
+#pragma once
+#include "context_block.h"
+#include "decals.h"
+#include "flex.h"
+#include "lod.h"
+#include "model_build.h"
+
+#include <atomic>
+#include <memory>
+#include <vector>
+
+namespace sr {
+
+// The parts of a draw: the model, the decals of its list, and the projected-texture (shadow) passes.
+enum DrawPass : uint32_t { kPassModel = 1, kPassDecals = 2, kPassShadows = 4, kPassAll = 7 };
+
+// One AddShadow of the frame: the material that draws the projection and the state it needs. Without a material the entry is
+// a flashlight (stock 0x18000DA50): the model's own materials are drawn again with the flashlight state set.
+struct ShadowCaster {
+    void* material = nullptr;
+    void* proxyData = nullptr;
+    ShadowState state;
+};
+
+// What the caller passes (the parts of DrawModelInfo_t and the DrawModel arguments a draw uses).
+struct DrawArgs {
+    StudioHardwareData* hardware = nullptr;
+    int lod = kLodComputed;
+    int body = 0, skin = 0;
+    float origin[3] = {};
+    const BoneMatrix* bones = nullptr;
+    int numBones = 0;
+    const float* flexWeights = nullptr;
+    const float* flexDelayedWeights = nullptr;
+    int numFlexWeights = 0;
+    void* proxyData = nullptr;        // the client entity; only the game thread uses it
+    int flags = 0;                    // DrawFlag bits: the opaque-only and translucent-only filters
+    uint32_t passes = kPassModel;
+    const LightingState* lighting = nullptr;           // DrawModelInfo's own cube and lights (static props); null uses the context's
+    std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
+    const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
+    int numShadows = 0;
+    const ColorMeshInfo* colorMeshes = nullptr;        // a static prop's per vertex lighting, one entry per mesh of the LOD
+};
+
+struct DrawResults {
+    int lodUsed = 0;
+    float lodMetric = 0;
+};
+
+struct DrawRequest {
+    HardwareModel* model = nullptr;
+    const ContextBlock* context = nullptr;
+    OrderedSlot slot = 0;
+    int lod = 0;
+    int numBones = 0, numBinds = 0, numFlexWeights = 0;
+    const BoneMatrix* bones = nullptr;          // copies in the frame arena
+    const float* flexWeights = nullptr;
+    const float* flexDelayedWeights = nullptr;
+    const BindToken* binds = nullptr;           // one per mesh with groups, in draw order
+    const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
+    uint32_t passes = kPassModel;
+    const LightingState* lighting = nullptr;
+    const DecalLodView* decals = nullptr;       // the decals of the drawn LOD at the time of the call; pinned by the drawer until the frame has been executed
+    const BindToken* decalBinds = nullptr;      // one per shown decal
+    const ShadowState* shadowStates = nullptr;  // copies in the frame arena
+    const BindToken* shadowBinds = nullptr;
+    const uint8_t* shadowIsFlashlight = nullptr;  // one per shadow: 1 draws the model's own materials under the flashlight state
+    int numShadows = 0;
+    const ColorStream* colorStreams = nullptr;  // one per mesh of the LOD (copies in the frame arena); null when the draw has none
+};
+
+// Records one draw. Reads only `request`; safe on any thread.
+void recordDraw(const DrawRequest& request, SubStream& stream);
+
+// Models that were unloaded while frames that draw them may still be recording or executing.
+class RetireList {
+public:
+    void retire(std::unique_ptr<HardwareModel> model, uint64_t lastUseFrame);
+    // Frees what no frame in flight uses; `completedFrame` is the render thread's last finished frame.
+    size_t collect(uint64_t completedFrame);
+    size_t pending() const { return retired_.size(); }
+
+private:
+    struct Entry {
+        std::unique_ptr<HardwareModel> model;
+        uint64_t lastUseFrame;
+    };
+    std::vector<Entry> retired_;
+};
+
+class StudioDrawer {
+public:
+    enum class Mode { Inline, Parallel };
+
+    StudioDrawer(RenderFront& front, JobSystem& jobs, Mode mode, size_t batchSize = 16) : front_(front), jobs_(jobs), mode_(mode), batchSize_(batchSize) {}
+
+    // Game thread. A draw of an empty or unbuilt model returns false and records nothing.
+    bool drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results);
+    // Game thread, between frames: how the draws are recorded from now on (studio_queue_mode). Queues the open batch first.
+    void setMode(Mode mode);
+    // Queues the open batch. Call before the frame is handed to the render thread.
+    void flush();
+    // Game thread, once per frame after the render thread reported `completedFrame()`: releases the pins of finished frames.
+    void releaseFinishedFrames(RetireList* retired);
+
+    // Takes the model out of use: it is freed when no frame still drawing it is in flight.
+    void unload(StudioHardwareData* hardware, RetireList* retired);
+
+    size_t draws() const { return draws_; }
+
+private:
+    void submit(std::vector<DrawRequest*> batch);
+
+    RenderFront& front_;
+    JobSystem& jobs_;
+    Mode mode_;
+    const size_t batchSize_;
+    std::vector<DrawRequest*> open_;
+    struct Pinned {
+        HardwareModel* model;
+        uint64_t frame;
+        std::shared_ptr<const DecalLodView> decals;   // keeps the decals the frame draws alive until it is done
+    };
+    std::vector<Pinned> pins_;                  // game thread only
+    size_t draws_ = 0;
+};
+
+}   // namespace sr
