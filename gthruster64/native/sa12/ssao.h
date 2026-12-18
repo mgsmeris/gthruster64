@@ -18,8 +18,11 @@
 //                 (across, then down);
 //   3. apply:     at full size, the result is raised to Power and the picture multiplied by it, as light
 //                 (the factor is converted from linear to the back buffer's gamma).
-// Pixels of the sky (the depth buffer's far value) and of the view model (it is drawn in the depth
-// range 0 to 0.1, viewrender.cpp) are not darkened and do not occlude their neighbours.
+// Pixels of the sky (the depth buffer's far value) and of the view model are not darkened and do not
+// occlude their neighbours. The view model is drawn into the front of the depth range (viewrender.cpp:
+// DepthRange(0, 0.1)); the caller gives the end of that range as the viewport of those draws set it,
+// 0 when no view model was drawn. A scene surface whose depth falls inside that range (closer than
+// about 1.1 times the near plane) is taken for the view model too.
 #pragma once
 #include <cmath>
 #include <cstdint>
@@ -67,7 +70,7 @@ public:
     // Darkens the back buffer by the occlusion of the scene's depth. The back buffer ends in the
     // render target state. Binds its own descriptor heap, root signature and targets, so the caller
     // must set its own again.
-    bool Apply(Frame& f, Retire& retire, const SceneProjection& proj, const DepthSource& depth)
+    bool Apply(Frame& f, Retire& retire, const SceneProjection& proj, const DepthSource& depth, float viewModelDepth)
     {
         if (!fx.error.empty() || !proj.Valid()) return false;
         if (!fx.Made() && !Create(f.dev.Get())) return false;
@@ -81,7 +84,7 @@ public:
         const bool convert = depth.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         if (convert) Transition(l, { { depth.resource, depth.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
 
-        const Constants values = ConstantsFor(proj, f.height);
+        const Constants values = ConstantsFor(proj, f.height, viewModelDepth);
         fx.Begin(l, srvHeap.Get(), halfWidth, halfHeight);
         const D3D12_RESOURCE_STATES shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         Transition(l, { { ao.Get(), shaderRead, target } });
@@ -117,6 +120,7 @@ private:
         float invTanX, invTanY, depthA, depthB;
         float radius, strength, falloffMul, falloffAdd;
         float pixelsPerUnit, maxRadiusPixels, minRadiusPixels, power;
+        float viewModelDepth;
     };
 
     FullscreenPasses fx;
@@ -133,7 +137,7 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE Table(View v) const { D3D12_GPU_DESCRIPTOR_HANDLE h = srvStart; h.ptr += UINT64(v) * srvStep; return h; }
 
     // A depth value d is m22 / m23 + m32 / w, so the distance in front of the camera is w = m32 / (d - m22 / m23).
-    static Constants ConstantsFor(const SceneProjection& p, UINT h)
+    static Constants ConstantsFor(const SceneProjection& p, UINT h, float viewModelDepth)
     {
         // the weight of a sample falls from 1 to 0 over the outer 60% of the radius
         constexpr float FalloffShare = 0.6f;
@@ -146,6 +150,7 @@ private:
         c.pixelsPerUnit = 0.5f * float(h) * std::fabs(p.yScale);
         c.maxRadiusPixels = MaxRadiusShare * float(h); c.minRadiusPixels = MinRadiusPixels;
         c.power = Power;
+        c.viewModelDepth = viewModelDepth;
         return c;
     }
 
@@ -208,12 +213,12 @@ cbuffer Params : register(b0)
     float radius, strength, falloffMul, falloffAdd;
     float pixelsPerUnit;    // pixels a unit covers at distance 1
     float maxRadiusPixels, minRadiusPixels, power;
+    float viewModelDepth;   // the end of the view model's depth range; 0: no view model this frame
 };
 Texture2D<float> depthTex : register(t0);
 Texture2D<float> aoTex : register(t1);
 
 static const float Pi = 3.14159265;
-static const float ViewModelDepth = 0.1;     // the view model is drawn in the depth range 0 .. 0.1
 static const int Slices = 2, Steps = 6;
 static const float TangentBias = 0.12;       // radians
 static const float MinStepPixels = 1.3;      // the first sample is not on the pixel itself
@@ -229,7 +234,7 @@ float3 ViewPosition(int2 p, out bool ok)
 {
     int2 size = Size();
     float d = depthTex.Load(int3(clamp(p, int2(0, 0), size - 1), 0));
-    ok = d > ViewModelDepth && d < 1.0;
+    ok = d > viewModelDepth && d < 1.0;
     float w = depthB / (d - depthA);
     float2 ndc = float2((p.x + 0.5) / size.x * 2.0 - 1.0, 1.0 - (p.y + 0.5) / size.y * 2.0);
     return float3(ndc * invTan * w, w);

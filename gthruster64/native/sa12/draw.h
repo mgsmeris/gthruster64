@@ -161,6 +161,7 @@ public:
     AmbientOcclusion ssao;
     Tonemapper tonemapper;
     SceneProjection sceneProjection;      // of the latest scene draw to the back buffer (ShaderApi::TrackSceneBoundary)
+    float viewModelDepth = 0.0f;          // the end of the depth range the view model was drawn in this frame; 0: none
     // the self-test's check: every draw's constant buffers compared with the register file
     bool verifyConstants = false;
     uint64_t verifyChecked = 0, verifyBad = 0;
@@ -683,7 +684,7 @@ public:
     void FinishScene(bool hdr)
     {
         if (quality.ssao && frame->depthReadable)
-            ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), DXGI_FORMAT_R24_UNORM_X8_TYPELESS, D3D12_RESOURCE_STATE_DEPTH_WRITE });
+            ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), DXGI_FORMAT_R24_UNORM_X8_TYPELESS, D3D12_RESOURCE_STATE_DEPTH_WRITE }, viewModelDepth);
         if (quality.hdrTonemap && hdr) tonemapper.Apply(*frame, retire);
         if (quality.antiAlias) smoother.Apply(*frame, retire);
         generation = ~0ull;

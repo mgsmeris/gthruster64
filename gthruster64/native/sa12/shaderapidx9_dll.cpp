@@ -24,6 +24,7 @@ extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 extern "C" void Sa12SetDataFolder(const wchar_t* dir);
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap);
 
 // The build lock (redirect.h). Not exported yet: this DLL has not been run in the game, so the
 // redirect loader keeps refusing it ("no readable G64TestedBuilds export"). When it has been
@@ -78,13 +79,15 @@ bool Enabled(const std::vector<gtl::Option>& options, const char* key)
     return false;
 }
 
-// The same four switches the in-game module hands to the shader API.
+// The same switches the in-game module hands to the shader API (gthruster64_dll.cpp, DllMain).
 void ApplyOptions(const std::wstring& folder)
 {
     const std::vector<gtl::Option> options = gtl::ReadOptions(gtl::Join(folder, L"gthruster-options.txt"));
     Sa12SetSwitches(Enabled(options, "shaderapi_constant_reuse"), Enabled(options, "shaderapi_depth_only_draws"),
                     Enabled(options, "shaderapi_texture_heaps"));
     Sa12SetWarmup(Enabled(options, "shaderapi_warmup"), nullptr);
+    Sa12SetImageQuality(Enabled(options, "gfx_aniso"), Enabled(options, "gfx_aa"), Enabled(options, "gfx_mip_bias"), Enabled(options, "gfx_shadow_res"),
+                        Enabled(options, "gfx_ssao"), Enabled(options, "gfx_soft_shadows"), Enabled(options, "gfx_hdr_tonemap"));
 }
 
 std::once_flag g_connected;

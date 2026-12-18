@@ -956,6 +956,7 @@ public:
     {
         if (sceneDrawn && !sceneFinished) FinishScene();
         sceneDrawn = sceneFinished = false;
+        render.viewModelDepth = 0.0f;
     }
     // gfx_shadow_res: once the client has registered its flashlight depth ConVar, its size is raised
     // (quality.h). The client makes its shadow textures again at the new size.
@@ -1541,7 +1542,9 @@ public:
     // The scene passes: what this draw is says where the scene ends. Scene draws to the back buffer
     // (perspective projection) mark it as drawn and give the projection the depth buffer is read with;
     // the first interface draw after that finds the scene finished. The view model is drawn with a
-    // depth range of 0 to 0.1 and its projection is not the scene's, so it does not give one.
+    // compressed depth range (viewrender.cpp: DepthRange(0, 0.1), which reaches the viewport's MaxZ)
+    // and its projection is not the scene's, so it does not give one; the end of its range is kept
+    // for the ambient occlusion, which leaves those depths alone.
     void TrackSceneBoundary()
     {
         Device& d = *device;
@@ -1552,6 +1555,7 @@ public:
         case DrawKind::Scene:
             d.sceneDrawn = true;
             if (!viewportSet || viewport.m_flMaxZ >= 1.0f) d.render.sceneProjection = SceneProjection::Of(projection.m);
+            else d.render.viewModelDepth = (std::max)(d.render.viewModelDepth, viewport.m_flMaxZ);
             d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
             break;
         case DrawKind::Interface: if (d.sceneDrawn) d.FinishScene(); break;
@@ -3112,7 +3116,9 @@ extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float p
     }
     if (!texture) return false;
     const sa12::SceneProjection view{ projection[0], projection[1], projection[2], projection[3], projection[4] };
-    const bool done = d.render.ssao.Apply(d.frame, d.render.retire, view, { texture.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE });
+    constexpr float EngineViewModelDepth = 0.1f;     // viewrender.cpp's DepthRange(0, 0.1)
+    const bool done = d.render.ssao.Apply(d.frame, d.render.retire, view, { texture.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE },
+                                          EngineViewModelDepth);
     d.render.generation = ~0ull;
     if (!done) sa12::Say("shaderapi12: %s", d.render.ssao.Error().c_str());
     return done;
