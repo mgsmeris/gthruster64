@@ -49,18 +49,21 @@ Implemented, with the notes that apply:
 * Game threads call the slots and never wait for anyone else: a lookup reads an immutable snapshot of the search paths, a read goes straight to the
   file, a write goes to the file. The only locks are a mutex held for the length of a pointer copy (the search path snapshot) and a mutex
   around the find-handle table.
-* Async reads run on 4 worker threads (`kWorkerCount` in `async.cpp`) that block on a process-wide I/O completion port. The workers are
-  detached and live for the process, and starting them pins the DLL so an engine `FreeLibrary` cannot unmap code they run; the job
-  queue is a priority heap (higher priority first, then submission order).
+* Async reads are served from `g64stream.dll` (`docs/g64stream.md`): `async.cpp` is an adapter that maps the stock `AsyncRead*` slots to stream requests
+  (one group per file system object, class G64_LOAD, the engine's priority as rank) and keeps the stock status, callback and buffer rules byte for byte. The
+  4 workers, the queue and the completion port live in the stream DLL, which must sit next to `filesystem_stdio.dll` or in the folder above it. The file
+  system also serves the stream its file lookup (`QueryInterface("G64StreamResolver001")`), so the data cache and the renderer can ask the stream for a
+  path directly.
 * The workers are not jobs of the core's scheduler (`core\g64core.h`): they spend their life blocked in `GetQueuedCompletionStatus`,
   and a scheduler worker blocked on I/O is a compute thread lost to the frame. Reports go through `report.cpp` (tier0 `Warning`), not the
   core's log, because this DLL is loaded by the engine before and without the core.
 * One file object belongs to one thread at a time, like a stdio stream; the engine already guarantees that.
 
-### Asynchronous reads: overlapped I/O with a completion port
+### Asynchronous reads: overlapped I/O with a completion port (in g64stream.dll)
 
-Chosen over IoRing because IoRing needs Windows 11 build 22000 and the game still runs on Windows 10; overlapped I/O is the same primitive
-the stock DLL uses, it needs no kernel feature test, and a completion port gives us one place to count in-flight reads.
+The stream's default is overlapped I/O; an IoRing backend exists (Windows 11 only, chosen by the environment variable `G64_STREAM_BACKEND=ioring`) and measured slower on cached files (`docs/g64stream.md`). Overlapped I/O is the same primitive
+the stock DLL uses, it needs no kernel feature test, and a completion port gives us one place to count in-flight reads. The text below describes the
+engine that moved into the stream.
 Every file is opened once with `FILE_FLAG_OVERLAPPED` and associated with the port. A blocking positional read (a normal `Read`) uses an
 event with the low bit of `hEvent` set, which keeps its completion off the port.
 A job is an `OVERLAPPED` subclass, reference counted: one count per control handle (`AsyncAddRef`/`AsyncRelease`), one held by the queue,

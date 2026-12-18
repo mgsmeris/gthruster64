@@ -13,3 +13,7 @@ if /i "%1"=="dll" exit /b 0
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /Foobj\stream\ stream\streamtest.cpp /Feobj\streamtest.exe /link synchronization.lib || exit /b 1
 echo built stream
 obj\streamtest.exe %*
+if errorlevel 1 exit /b 1
+set G64_STREAM_BACKEND=ioring
+echo --- IoRing backend ---
+obj\streamtest.exe %*
