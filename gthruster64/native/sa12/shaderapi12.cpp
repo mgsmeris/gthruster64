@@ -28,6 +28,7 @@
 #include "shaderapi/IShaderDevice.h"
 #include "shaderapi/ishadershadow.h"
 #include "shaderapi/ishaderutil.h"
+#include "sa12_import.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "materialsystem/materialsystem_config.h"
 #include "IHardwareConfigInternal.h"
@@ -743,6 +744,21 @@ static bool g_warmup = false;
 static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
 static Warmup s_warm(s_shaders, s_snapshots);
 
+// With the validation layer on (SA12_DEBUG=1) every message of severity warning or worse goes to the log as it happens.
+static void CALLBACK LogValidationMessage(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR text, void*)
+{
+    // 820: a clear to a colour other than the resource's optimised one (the game clears to any colour)
+    if (severity <= D3D12_MESSAGE_SEVERITY_WARNING && id != D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE)
+        Say("shaderapi12: validation %s %d: %s", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", int(id), text);
+}
+static void ReportValidationMessages(ID3D12Device* device)
+{
+    ComPtr<ID3D12InfoQueue1> queue;
+    DWORD cookie = 0;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))))
+        queue->RegisterMessageCallback(LogValidationMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+}
+
 class Device final : public Stub_IShaderDevice<>
 {
 public:
@@ -773,10 +789,18 @@ public:
             if (auto get = reinterpret_cast<PFN_D3D12_GET_DEBUG_INTERFACE>(GetProcAddress(g_apis.d3d12, "D3D12GetDebugInterface")))
             {
                 ComPtr<ID3D12Debug> debug;
-                if (SUCCEEDED(get(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+                if (SUCCEEDED(get(IID_PPV_ARGS(&debug))))
+                {
+                    debug->EnableDebugLayer();
+                    // SA12_GPUVAL=1: also validate on the GPU (resource states and descriptors as the card reads them)
+                    ComPtr<ID3D12Debug1> debug1;
+                    if (GetEnvironmentVariableA("SA12_GPUVAL", dbg, sizeof dbg) && dbg[0] == '1' && SUCCEEDED(debug.As(&debug1)))
+                        debug1->SetEnableGPUBasedValidation(TRUE);
+                }
             }
         ArmLossReport();
         if (FAILED(g_apis.createDevice(a.dxgi.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)))) { Say("shaderapi12: D3D12CreateDevice failed"); return false; }
+        ReportValidationMessages(d.Get());
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
@@ -1754,13 +1778,47 @@ public:
     }
     bool ShouldWriteDepthToDestAlpha() const override { return hwHdr() != HDR_TYPE_FLOAT; }
     bool InEditorMode() const override { return false; }
-    bool IsHWMorphingEnabled() const override { return false; }
-    MorphFormat_t GetBoundMorphFormat() override { return 0; }
-    void EnableHWMorphing(bool) override {}
-    int GetNumActiveDeformations() const override { return 0; }
-    int GetPackedDeformationInformation(int, float*, int, int, int*) const override { return 0; }
-    void PushDeformation(const DeformationBase_t*) override {}
-    void PopDeformation() override {}
+    bool IsHWMorphingEnabled() const override { return hwMorphing; }
+    MorphFormat_t GetBoundMorphFormat() override { IShaderUtil* u = Util(); return u ? u->GetBoundMorphFormat() : 0; }
+    void EnableHWMorphing(bool enable) override { hwMorphing = enable; }
+
+    // The deformation stack as the stock shader API keeps it: an entry is the type, the number of floats of the payload
+    // and the payload, which is the deformation structure after its type field (a box deformation: four padded vectors).
+    // The shaders read the stack through GetPackedDeformationInformation, oldest entry first.
+    static constexpr int MaxDeformations = 16, MaxDeformationFloats = 16, FloatsPerVector = 4;
+    struct DeformationEntry { int type; int floatCount; float payload[MaxDeformationFloats]; };
+    DeformationEntry deformations[MaxDeformations] = {};
+    int deformationCount = 0;
+    bool hwMorphing = false;
+
+    int GetNumActiveDeformations() const override { return deformationCount; }
+    int GetPackedDeformationInformation(int understoodMask, float* constantsOut, int bufferBytes, int maxDeformations, int* typesOut) const override
+    {
+        if (typesOut) memset(typesOut, 0, size_t(maxDeformations) * sizeof(int));
+        int written = 0;
+        for (int i = 0; i < deformationCount && written < maxDeformations; i++)
+        {
+            const DeformationEntry& e = deformations[i];
+            if (!((understoodMask >> e.type) & 1)) continue;
+            const int padded = (e.floatCount + FloatsPerVector - 1) / FloatsPerVector * FloatsPerVector;
+            if (bufferBytes < padded * int(sizeof(float))) continue;
+            memcpy(constantsOut, e.payload, size_t(e.floatCount) * sizeof(float));
+            constantsOut += padded;
+            bufferBytes -= padded * int(sizeof(float));
+            if (typesOut) typesOut[written] = e.type;
+            written++;
+        }
+        return written;
+    }
+    void PushDeformation(const DeformationBase_t* d) override
+    {
+        if (!d || deformationCount >= MaxDeformations) return;
+        DeformationEntry& e = deformations[deformationCount++];
+        e.type = d->m_eType;
+        e.floatCount = MaxDeformationFloats;   // the one deformation type there is, DEFORMATION_CLAMP_TO_BOX_IN_WORLDSPACE
+        memcpy(e.payload, reinterpret_cast<const uint8_t*>(d) + sizeof(int), sizeof e.payload);
+    }
+    void PopDeformation() override { if (deformationCount > 0) deformationCount--; }
     void MarkUnusedVertexFields(unsigned int, int, bool*) override {}
 
     // ---- the flex mesh: studiorender writes flex deltas into it, then SetFlexMesh on the model's mesh
@@ -1873,7 +1931,16 @@ public:
     void AcquireThreadOwnership() override {}
     void ReleaseThreadOwnership() override {}
     void EnableBuffer2FramesAhead(bool) override {}
-    void SetFlexWeights(int, int, const MorphWeight_t*) override {}
+    // The flex weights the vertex shaders read as constants c1024 and up. The constant buffer holds 256 vectors, so they
+    // are kept here until the shaders that take them from constants are supported (the morph accumulator takes them from a texture).
+    static constexpr int FlexWeightCount = 512, FlexWeightFloats = 4;
+    float flexWeights[FlexWeightCount][4] = {};
+    void SetFlexWeights(int first, int count, const MorphWeight_t* weights) override
+    {
+        if (first < 0 || !weights) return;
+        count = (std::min)(count, FlexWeightCount - first);
+        if (count > 0) memcpy(flexWeights[first], weights, size_t(count) * FlexWeightFloats * sizeof(float));
+    }
     void PrintfVA(char*, va_list) override {}
     void Printf(const char*, ...) override {}
     float Knob(char*, float* v) override { return v ? *v : 0.0f; }
@@ -1910,6 +1977,7 @@ public:
     void SetStandardTextureHandle(StandardTextureId_t id, ShaderAPITextureHandle_t h) override
     {
         if (int(id) < 0 || int(id) >= TEXTURE_MAX_STD_TEXTURES) return;
+        if (stdTex[id] == h) return;
         stdTex[id] = h;
         Say("shaderapi12: standard texture %d registered: handle %llu", int(id), (unsigned long long)h);
     }
@@ -2350,7 +2418,8 @@ public:
         auto* l = f.List();
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_COPY_SOURCE); else f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
-        to.PlacedFootprint.Footprint = { ct ? ct->dx.res : DXGI_FORMAT_B8G8R8A8_UNORM, UINT(w), UINT(h), 1, pitch };
+        // the footprint is in the resource's own format, whoever made the resource (an imported target has it from the texture library)
+        to.PlacedFootprint.Footprint = { from->GetDesc().Format, UINT(w), UINT(h), 1, pitch };
         D3D12_TEXTURE_COPY_LOCATION fromLoc{ from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
         D3D12_BOX box{ UINT(src->x), UINT(src->y), 0, UINT(src->x + w), UINT(src->y + h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &fromLoc, &box);
@@ -2415,7 +2484,7 @@ public:
     }
 
     // ---- matrices
-    void MatrixMode(MaterialMatrixMode_t m) override { xf.mode = int(m) >= 0 && int(m) < Transforms::Modes ? int(m) : Transforms::Model; }
+    void MatrixMode(MaterialMatrixMode_t m) override { xf.SetMode(int(m)); }
     void PushMatrix() override { xf.Push(); }
     void PopMatrix() override { xf.Pop(); }
     void LoadMatrix(float* m) override { xf.Load(m); }
@@ -2424,27 +2493,15 @@ public:
     void LoadIdentity() override { xf.LoadIdentity(); }
     void LoadCameraToWorld() override { xf.LoadCameraToWorld(); }
     void GetMatrix(MaterialMatrixMode_t m, float* dst) override { memcpy(dst, xf.Top(int(m) < Transforms::Modes ? int(m) : Transforms::Model).F(), 64); }
-    void Ortho(double a, double b, double c, double d, double zn, double zf) override
-    {
-        xf.MultLocal(OrthoOffCenterRH(float(a), float(c), float(b), float(d), float(zn), float(zf)));
-    }
-    void PerspectiveX(double fovx, double aspect, double zn, double zf) override
-    {
-        float w = float(2 * zn * tan(fovx * M_PI / 360.0)), h = w / float(aspect);
-        xf.MultLocal(PerspectiveRH(w, h, float(zn), float(zf)));
-    }
+    void Ortho(double a, double b, double c, double d, double zn, double zf) override { xf.Ortho(a, b, c, d, zn, zf); }
+    void PerspectiveX(double fovx, double aspect, double zn, double zf) override { xf.PerspectiveX(fovx, aspect, zn, zf); }
     void PerspectiveOffCenterX(double fovx, double aspect, double zn, double zf, double bottom, double top, double left, double right) override
     {
-        float w = float(2 * zn * tan(fovx * M_PI / 360.0)), h = w / float(aspect);
-        float l = float(-(w / 2.0f) * (1.0f - left) + left * (w / 2.0f));
-        float r = float(-(w / 2.0f) * (1.0f - right) + right * (w / 2.0f));
-        float b = float(-(h / 2.0f) * (1.0f - bottom) + bottom * (h / 2.0f));
-        float t = float(-(h / 2.0f) * (1.0f - top) + top * (h / 2.0f));
-        xf.MultLocal(PerspectiveOffCenterRH(l, r, b, t, float(zn), float(zf)));
+        xf.PerspectiveOffCenterX(fovx, aspect, zn, zf, bottom, top, left, right);
     }
-    void Rotate(float angle, float x, float y, float z) override { xf.MultLocal(RotationAxis(x, y, z, float(M_PI) * angle / 180.0f)); }
-    void Translate(float x, float y, float z) override { xf.MultLocal(Translation(x, y, z)); }
-    void Scale(float x, float y, float z) override { xf.MultLocal(Scaling(x, y, z)); }
+    void Rotate(float angle, float x, float y, float z) override { xf.Rotate(angle, x, y, z); }
+    void Translate(float x, float y, float z) override { xf.Translate(x, y, z); }
+    void Scale(float x, float y, float z) override { xf.Scale(x, y, z); }
     void ScaleXY(float x, float y) override { xf.MultLocal(Scaling(x, y, 1)); }
     void LoadBoneMatrix(int i, const float* m) override
     {
@@ -2977,6 +3034,20 @@ extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* sk
     auto& r = sa12::s_dev.render;
     *draws = r.draws; *pipelines = r.psoMade + r.pipelinesReady; *skipped = r.skipped; *lastError = r.lastError.c_str();
 }
+
+// Textures made by the texture library (sa12_import.h).
+extern "C" ID3D12Device* Sa12Device() { return sa12::s_dev.frame.dev.Get(); }
+extern "C" intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views)
+{
+    return sa12::s_dev.tex.Import(resource, *info, *views);
+}
+extern "C" bool Sa12RetargetTexture(intptr_t handle, ID3D12Resource* resource, Sa12ImportedViews* views)
+{
+    if (!sa12::s_dev.tex.Retarget(handle, resource, *views)) return false;
+    sa12::s_api.texVersion++;
+    return true;
+}
+extern "C" void Sa12ReleaseImportedTexture(intptr_t handle) { sa12::s_api.DeleteTexture(handle); }
 
 // The stub counters, for the log and the self-test.
 extern "C" uint64_t Sa12StubCalls() { return sa12::g_stubCalls.load(); }

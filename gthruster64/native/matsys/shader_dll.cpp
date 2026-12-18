@@ -1,0 +1,78 @@
+#include "shader_dll.h"
+
+#include <windows.h>
+#include <cstdio>
+
+#include <algorithm>
+#include <cctype>
+
+namespace g64ms {
+
+namespace {
+
+constexpr const char* kShaderDllInterface = "ShaderDLL004";
+
+std::string lowerCase(std::string_view text) {
+    std::string out(text);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
+}
+
+}   // namespace
+
+std::unique_ptr<ShaderDll> ShaderDll::load(const std::wstring& path, CreateInterfaceFn factory, std::string& error) {
+    HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+    if (!module) {
+        error = "cannot load the shader DLL, error " + std::to_string(GetLastError());
+        return nullptr;
+    }
+    const auto createInterface = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface"));
+    auto* dll = createInterface ? static_cast<IShaderDllInternal*>(createInterface(kShaderDllInterface, nullptr)) : nullptr;
+    if (!dll) {
+        error = "the module has no ShaderDLL004";
+        FreeLibrary(module);
+        return nullptr;
+    }
+    if (!dll->Connect(factory, true)) {
+        error = "ShaderDLL004::Connect refused the factory";
+        FreeLibrary(module);
+        return nullptr;
+    }
+    return std::unique_ptr<ShaderDll>(new ShaderDll(module, dll));
+}
+
+ShaderDll::~ShaderDll() {
+    dll_->Disconnect(true);
+    FreeLibrary(static_cast<HMODULE>(module_));
+}
+
+void LoadedShaderCatalog::add(const ShaderDll& dll) {
+    for (int i = 0; i < dll.shaderCount(); ++i) {
+        IShader* shader = dll.shader(i);
+        Entry entry;
+        entry.def.name = shader->GetName();
+        entry.def.shader = shader;
+        byLowerName_[lowerCase(entry.def.name)] = std::move(entry);
+    }
+}
+
+// A shader's parameter list is read when the shader is first asked for: a few shaders of the stock DLL (the
+// screenspace_general family) fault when their table is walked, and nothing but the unused shader needs it.
+const ShaderDef* LoadedShaderCatalog::find(std::string_view name) const {
+    const auto it = byLowerName_.find(lowerCase(name));
+    if (it == byLowerName_.end()) return nullptr;
+    Entry& entry = it->second;
+    if (!entry.paramsRead) {
+        const IShader* shader = entry.def.shader;
+        const int paramCount = shader->GetNumParams();
+        entry.def.params.reserve(static_cast<size_t>(paramCount));
+        for (int p = 0; p < paramCount; ++p) {
+            const char* defaultValue = shader->GetParamDefault(p);
+            entry.def.params.push_back({shader->GetParamName(p), defaultValue ? defaultValue : ""});
+        }
+        entry.paramsRead = true;
+    }
+    return &entry.def;
+}
+
+}   // namespace g64ms

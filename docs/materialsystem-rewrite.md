@@ -619,3 +619,233 @@ frame-time measurement of the material-system scopes, not average FPS.
    to a process that is already near the address space limit in some servers (x64, so low).
 6. **Scale of the work.** 45 kLOC for a binary of 1.1 MB: the stock DLL contains code (editor materials, the stub, Hammer paths) that a player never runs; section 3.1's list omits it on purpose. If
    the traces show a caller of an omitted path, that path is added to phase 7.
+
+## 11. Phase 2 status: names, VMT, materials without drawing
+
+Code: `gthruster64/native/matsys/` (`names`, `vmt_parse`, `vmt_patch`, `material_var`, `material`, `material_dict`, `diag`, `shader_catalog.h`, `gmod/imaterial*.h`). Build and test: `native/build-matsys.cmd` (runs `obj\matsystest.exe`, 147 checks).
+
+### 11.1 Results
+
+| Exit test | Result |
+|---|---|
+| NameTable lookup (50k names) | 40-70 ns per hit (target under 100 ns); normalise plus lookup about 95 ns; cached FindMaterial by raw name about 60 ns |
+| Parser over every .vmt in the game's VPKs plus 2 loose files (6,528 files) | 2.0 us per file (target under 10 us); one file fails to parse (`tank_glass001_dx60.vmt`: EOF instead of keyname, a truncated stock file) |
+| Full material load (patch expansion, shader, vars) over the same files | 6,525 loaded, 54,300 vars, 16 us per material including file reads from memory; 3 resolve to the error material (`models/boxrocket_chell_head/face_1.0`, `_0.5`, `_0.0`: the stripped extension makes the name not exist, as in stock) |
+| Material-state comparison against stock over 20,000 materials | NOT done: it needs the stock DLL running inside the game (open problem 1) |
+| Q15 comparison against vstdlib KeyValues | NOT done: no x64 tier1/vstdlib; an oracle from `KeyValues.cpp` was not attempted |
+
+The corpus has no patch files (0 of 6,528), so patch expansion is verified by unit cases only (insert, replace, nested sections, two levels, the 10-include limit, invalid and failing includes), not against real files.
+
+### 11.2 Facts from the stock materialsystem.dll (sha256 2f26f006...e788)
+
+Each fact below is marked V when the REA call that produced it was preceded by `open_binary` on materialsystem.dll in the same batch and its output named functions and strings of that DLL (the coordinator's shared-session warning), or U when it was gathered in the earlier part of the work, before that discipline, and not re-run.
+
+- V. `ParseMaterialVars` (0x10940): creates the four int vars `$flags`, `$flags_defined`, `$flags2`, `$flags_defined2` first; more than 256 vars is a fatal Error; a key matching a flag name sets or clears its bit in `$flags` and the same bit in `$flags_defined`, with "Flag is multiply defined" on a repeat; a repeated var gives "Variable is multiply defined"; sections never become vars.
+- V. `CreateMaterialVarFromKeyValue` (0xD700): the name is the part after the last `?`; int and float keys make number vars; a string tries the 16-number matrix form, then `center/scale/rotate/translate`, then a `[ ]` or `{ }` vector (`{ }` divides by 255), then a plain string; an empty string makes no var; a vector element that does not parse warns and makes no var.
+- V. Key conditionals (0x11E50, text before `?`, `!` negates): `lowfill`, `GPU>=1/2/3`, `GPU<1/2/3` are decided by machine state; `gameconsole`, `SonyPS3`, `srgb_gameconsole`, `LowQualityCSM`, `HighQualityCSM` reject the key; four more tokens (strings at 0xAE5E8, 0xAE5EC, 0xAE5F4, 0xAE5F8) test runtime state and were not decoded; our code rejects them as unknown.
+- V. Shader selection (0x1F570): no shader gives "Wireframe"; the alias table (`zp_*`, `sdk_*`, `grass`, `character`, `splinerope`, `black`, `SurfaceGGX`, `WorldGGX`, `VertexBeckman`) is `ResolveShaderAlias`; an unknown shader warns and uses Wireframe, an unknown "patch" uses LightmappedGeneric; `$fallbackmaterial` reloads the file named there (not implemented).
+- V. Flag names exist as strings in the DLL (`$no_fullbright`, `$softwareskin`, `$nodecal`, ...); the order in `material.cpp` is the SDK bit order with the DLL's spellings; the full pointer table at 0xDB660 was not decoded, so the order is U.
+- U. CMaterialVar vtable (RVA 0xB3420, 34 entries) and setter semantics, the autodetect algorithm (0x27DF0), `GetStringValue` formats, the patch expansion algorithm (0xCD60, 0x10380, 0xFCC0), the include path rule (0x6AD40), and that the loader does not enable escape sequences. These came from the first REA pass, which ran while other agents were switching the shared session; patch and escape items were re-run with the correct binary at the time, the setter items were not re-run. `SetVecComponentValue` (0x281B0) is implemented from memory of the SDK, not from the disassembly.
+
+### 11.3 Decisions
+
+- Own abstract interfaces in `matsys/gmod/` with GMod's slot order; `Material` has 100 virtual slots and no destructor slot, `MaterialVar` 31. The test calls slots by number (`MaterialVar` 1-30, `Material` 0-90, 94-95), which pins the order for every slot called.
+- `IMaterialVar`'s inline fields (+0x08 string, +0x10 int, +0x14 vec4, +0x24 type bits, +0x26 symbol) are kept in step by every setter; they are asserted with `static_assert`. The derived-part layout (+0x28 on) is not copied: nothing outside the DLL reads it.
+- `Material` keeps the final patch-expanded document and rebuilds its vars from it on `Precache`/`Uncache`; `PrecacheVars(KeyValues*...)` ignores its arguments (we have no KeyValues).
+- The shader side is a `ShaderCatalog` (name plus parameter names and defaults). The test uses a data table. Loading the real stdshader DLLs to fill it is not done (open problem 2).
+- `CreateMaterial` with an existing manual name returns the existing material (stock behaviour unverified).
+
+### 11.4 Open problems
+
+1. The state comparison against stock needs a recording of stock material state (names, shader, var types and values) from the running game, replayed through `MaterialDict`. Not written.
+2. The null shader host (`GetShader`, `InitShaderParams`, `InitShaderInstance` from the real stdshader DLLs) is not written; default values for shader parameters are therefore test data.
+3. Texture, proxy, state-snapshot slots return "not loaded" values until phases 3-6; `GetMappingWidth/Height` return 0.
+4. The error material's definition (`Wireframe`, `$color [1 0 1]`) is a stand-in; the stock one was not read.
+5. `$fallbackmaterial`, the undecoded conditional tokens, `SetVecComponentValue`, and `CreateMaterial` on a duplicate name need REA against the stock code.
+6. The `NameTable` is single-thread; worker-thread readers (3.2) need a seqlock or a snapshot.
+
+
+## 12. Phase 4 status (first part): shader binding and the immediate draw path
+
+Code: `gthruster64/native/matsys/` (`gmod/ishader.h`, `shader_dll`, `shader_system`, `render_state.h`, `shader_services.h`, `immediate_context`, `drawtest.cpp`). Build and test: `native/build-draw.cmd` (builds sa12 and our files with the SDK headers, runs `obj\drawtest.exe`).
+
+### 12.1 What exists
+
+- `ShaderDll` loads `stdshader_dx9.dll` (its own folder searched for tier0 and vstdlib), asks `CreateInterface("ShaderDLL004")`, connects it with a factory serving `ShaderSystem002`, `MaterialSystemHardwareConfig012`, `VMaterialSystemConfig002` and forwarding the rest (the test forwards `VEngineCvar004` to the game's own vstdlib). `LoadedShaderCatalog` is the `ShaderCatalog` of the loaded shaders (phase 2's open problem 2); a shader's parameter list is read when the shader is first asked for, because walking the table of some stock shaders (screenspace_general family) faults.
+- `ShaderSystem` serves `IShaderSystem` (7 slots; slot 1 is the two-sampler `BindTexture`, MSVC's reverse overload order, from the bodies at 0x480E0 and 0x48110) and `IShaderInit`. Every call into an `IShader` virtual is made under one SRW lock. The shadow pass (`DrawElements` with the shadow object) runs per modulation group; `TakeSnapshot` stores up to 4 snapshots per group (stock: 0x4B3B0); the dynamic pass calls `BeginPass`, and the shader's `DrawSnapshot` runs `RenderPass(pass, count)`, `InvalidateDelayedShaderConstants`, `BeginPass(next)` (stock: 0x48B00). Groups are indexed by `ComputeModulationFlags` (0..31) and made on first use, group 0 at precache.
+- `Material` holds its `IShader*` and `ShaderRenderState`, reports vertex format and translucency from the snapshots, and `DrawMesh` (slot 72) calls the shader system. `Precache` runs `InitShaderParams`, the fallback chain, `InitShaderInstance`, group 0. A real shader's parameter list is followed position by position (it indexes `params[]` by its own numbers).
+- `ImmediateContext`: render target, matrices of a pixel space (y up), clear, `bind`, dynamic and static meshes, `drawQuad`, `readPixels`, all through sa12's `IShaderAPI`/`IShaderDevice`.
+- Interfaces for the parallel work: `TextureServices` (load by name, cube maps, `ITexture*` to shader API handle) for phase 3; the shader entry points above for `g64shaders` (a DLL that exports `ShaderDLL004` loads through `ShaderSystem::loadShaderDll` as is).
+
+### 12.2 Test result (RTX 3060, validation layer on)
+
+36 real materials of 7 shaders (LightmappedGeneric, LightmappedReflective, UnlitGeneric, UnlitTwoTexture, VertexLitGeneric, WorldVertexTransition, Sprite) bound and drawn into a 512x512 target: 27 quads, 27 passes expected, 27 draws in sa12, 0 skipped, no validation errors, `Material::IsTranslucent` equals sa12's `IsTranslucent` over every snapshot, textures reach sa12 through `IShaderSystem::BindTexture`. The snapshots carry the states the shaders ask for (blend, depth write, sampler masks, shader names: logged by sa12).
+
+### 12.3 Round 2: textures, lightmaps, render context
+
+- `StreamingTextureServices` serves `TextureServices` on the texture library. Textures reach sa12 by import: `Sa12ImportTexture` takes the library's `ID3D12Resource`, sa12 never issues barriers for it, the caller writes the linear and sRGB descriptors, and a mip stream-in retargets the handle (`Sa12RetargetTexture`). Samplers come from the VTF flags.
+- `LightmapPages` allocates RGBA8888 pages through sa12; `ShaderUtil` serves `IShaderUtil` for sa12 (lightmap ids bind the current or the white page).
+- The black quads of round 1: pixel shaders multiply by the tone-mapping scale (c30), which sa12's `ResetRenderState` zeroes. `ImmediateContext::bind` now sends it with every bind (`RenderContext::SetToneMappingScaleLinear` sets it).
+- `RenderContext` serves GMod's 199-slot `IMatRenderContext` in the immediate form; calls that need later phases (render target stack, morphs, colour correction, batches, screen-space quads) are reported once and do nothing. `Bind` runs the material's proxies first. Proxies from the .vmt "Proxies" block are not created yet: that needs the game's KeyValues.
+- The shader's per-material cache is deleted through its virtual destructor when a material is uncached or destroyed.
+- Pixel check, honestly: stock `materialsystem.dll` was not run offline and the g64shaders path was not used. The reference is the textures' own average colour (opaque UnlitGeneric, 5 of 5 within 40/255) plus relative lightmap checks (gradient page darker than white, 12 of 12; brighter on the right, 11 of 12). VertexLitGeneric stays black because the test sets no lights.
+
+### 12.4 Open
+
+1. `IsVertexLit` is approximated by `$model`; the stock rule was not found (the REA string search has no hit for the method name and the `$model` string is only used in the error-material setup at 0x1800194f0).
+2. `MaterialSystem_Config_t`: only the size (SDK 128, GMod 124) is checked, not field by field.
+3. Sampler defaults are from memory, not REA. Lightmap page sizes, the packer and the bump layout were read from the binary (section 14.4).
+4. Render-target textures and `DrawClearBufferQuad` are done in phase 5 (section 14.3); the clear quad's geometry is a guess.
+5. The engine-facing lightmap slots are done as a plain class (section 14.4); the front `IMaterialSystem` object that forwards to it does not exist yet.
+6. Shaders of materials/dev (full-screen effects) fault inside the stock DLL with stand-in textures; not drawn.
+
+## 13. Phase 7 status: the rest of the surface
+
+Sources are in `gthruster64/native/matsys/`; `build-matsys-p7.cmd` builds and runs `p7test.exe` (172 checks, all
+passing; every slot a foreign DLL calls is called through the raw vtable). Stock facts below are from the stock
+materialsystem.dll (sha256 2f26f006...e788), read offline from the file with a disassembler because the shared
+REA session kept switching to other targets.
+
+### 13.1 What exists
+
+| Part | Files | Binary that forces the layout |
+|---|---|---|
+| ICvar (34 slots), ConCommandBase / ConCommand / ConVar with the x64 layout (vptr 0, next 8, registered 0x10, name 0x18, help 0x20, flags 0x28; ConVar: IConVar vptr 0x30, parent 0x38, default 0x40, string 0x48, length 0x50, float 0x54, int 0x58, min 0x5C/0x60, max 0x64/0x68, change callback 0x70, GMod override string 0x78, size 0x80) | `gmod/icvar.h`, `convar.h/.cpp` | engine.dll (it registers, reads and sets them) |
+| The 77 console objects and their change callbacks, the 66-name dxsupport whitelist and its apply function | `console.h/.cpp`, `console_census.inc` (generated from `docs/gmod-materialsystem-cvars.md`) | engine.dll and every cfg/launch-option user |
+| `COLORCORRECTION_VERSION_1`, 29 slots, 64-bit handles | `color_correction.h/.cpp` | client.dll (colorcorrectionmgr) |
+| `CMorphMgr` (17 slots) and `IMorph` (6 slots), data side | `morph.h/.cpp` | studiorender (ours) and the shader API |
+| Proxy factory hookup and per-material proxy sets | `material_proxies.h/.cpp`, `Material`, `MaterialDict::proxyHost` | client.dll (IMaterialProxy, IMaterialProxyFactory) |
+| `MaterialSystem_Config_t` (0x7C bytes, defaults equal to the stock bytes at RVA 0xDB080) | `gmod/material_config.h` | engine.dll and the game DLLs (read by offset) |
+| Slots 55/56 and the GMod-only 120-125, 128 | `system_tail.h/.cpp` | client.dll / server.dll |
+
+Not done here: the `VMaterialSystemStub001` stub (not in the P7 brief), `UpdateConfig` / `OverrideConfig` cvar logic
+(slots 15 and 16: not decoded), the KeyValues bridge implementation (KeyValues is a tier1 type; the integration
+supplies `ProxyKeyValuesBridge`), the drawing side of the morph accumulation pass and of the colour-correction blend
+pass (both belong to the render backend and are reached through `MorphHost` / `ColorCorrectionHost`).
+
+### 13.2 The GMod-only IMaterialSystem slots
+
+| Slot | Stock address | Meaning | Evidence |
+|---|---|---|---|
+| 120 | 0x1C820 | `FlushIfRenderQueueTooLarge()`: when the render context's call queue is over its limit it prints "Render queue too large, flushing! ...", waits for the async job and flushes the context | the string and the context-slot calls in the body |
+| 121 | 0x1CA20 | `TextureExistsByName(const char*)`: the texture dictionary lookup of the texture manager (its slot 35) | forwards to 0x4E570 which compares the dictionary index with 0xFFFF |
+| 122 | 0x1C980 | `IsMissing(const char*)`: lookup in the missing-material tree | body walks the tree at +0x3C0 |
+| 123 | 0x1C910 | `GetErrorMaterialRealTimeVersion()`: the error material's slot 94, or null | loads the error material global and calls vtable +0x2F0 |
+| 124 | 0x1C9C0 | `NoteMissing(const char*)`: insert into the missing tree when absent | the insert half of the lookup in 122 |
+| 125 | 0x1C3B0 | `ClearMissing(bool unloadUnreferenced)`, stock symbol name `GMOD_ClearMissing`: clears the list; with the flag also uncaches unused materials, and with `gmod_unload_test` set removes unreferenced ones first; prints "GMOD_ClearMissing during multicore!" when threaded | the string, the cvar read, the call to slot 66 |
+| 128 | 0x1CA10 | `SetFlag(bool)`: stores a byte at +0x2003030, initial value 1 (constructor at 0x1628B) | written at 0x1CA10 and read when a lightmap allocation begins: it is the page size scale (section 14.4). Earlier note that nothing reads it was wrong |
+
+`mat_proxy` going from non-zero to zero uses slot 125 with `false`, then slots 65 and 67 and the shader-object
+release and restore of the shader utility; `ConsoleHost::proxyModeDisabled` carries that.
+
+### 13.3 Decisions and open points
+
+- MSVC lays the overloads of an interface out in reverse declaration order within the first class that declares
+  them; every interface here is declared as the SDK does and the slot numbers are asserted in `p7test` by raw
+  vtable calls (colour correction `GetLookupWeight(int)` is slot 5, the handle form 6; `IConVar::SetValue` int,
+  float, string are secondary slots 0, 1, 2).
+- The ConVar here does not register itself through a static list; `MaterialConsole::registerAll` registers every
+  object it owns through the engine's ICvar and `unregisterAll` removes them by DLL identifier.
+- Names of CMorphMgr slots 10, 11 and 13 and of IMorph slot 4 are by behaviour only; CMorphMgr slot 0
+  forwards to slot 65 of an object in the global at 0x2108AB0 whose purpose is not resolved.
+- `Material::HasProxy` and `CallBindProxy` are real now; proxies are built when a material is precached and
+  released on `Uncache`. The proxy teardown through `DeleteProxy` was not seen in the stock binary and is assumed.
+
+## 14. Phase 5 status: the queued render context
+
+### 14.1 What exists
+
+| piece | files | role |
+|---|---|---|
+| frame buffers | `frame_buffer.*` | per-frame command arena (16-byte headers `{run, payloadBytes}` and payloads), stable data pages for vertex and index data, a list of retained objects each with its release function |
+| render queue | `render_queue.*` | published buffers in order, the render thread `MatRender`, a lead of at most 2 frames, `runSync` (publishes first, runs a service on the render thread, waits), `drain`, `shutdown`; `threaded=false` runs the same buffers inline at publication |
+| queued context | `queued_context.*`, `queued_mesh.*` | GMod's 199 `IMatRenderContext` slots on the game thread; calls are recorded as `{member pointer of RenderContext, packed arguments}` and replayed on the render thread through the immediate `RenderContext` |
+| variable snapshots | `var_block.*`, `Material::drawParams` | a bind records an immutable copy of the material's variables; shaders on the render thread read the copy |
+| render targets | `render_target_stack.h`, sa12 RTV/DSV import | one stack class on both sides, `_rt_*` textures import with RTV or DSV views |
+| clear quad | `clear_buffer_quad.*` | `DrawClearBufferQuad`: 8 manual materials of the stock shader `BufferClearObeyStencil` |
+| lightmaps | `image_packer.h`, `lightmap_layout.*`, `lightmap_system.*` | `AllocateLightmap` and friends |
+
+Binary compatibility that forces a layout: the 199-slot vtable (client.dll, engine.dll, vguimatsurface.dll call it), `IMesh`, `IVertexBuffer`, `IIndexBuffer` (called by every user of a mesh), and the shader DLLs' `IMaterialVar` array (stdshader_dx9.dll reads the variables through it). Everything between the front and the render thread (the command encoding, the queue, the blocks) is ours.
+
+### 14.2 Rules
+
+- The game thread is at most `maxLead` (2) frames ahead: after publishing frame N it waits only while published, unexecuted frames number more than 2. It never waits otherwise at `endFrame`.
+- A recorded frame keeps what it uses alive: materials (one reference per buffer, `Material::lastQueuedFrame` holds the buffer serial), variable blocks (intrusive count, one reference per buffer plus the material's own), textures (one per buffer through `TextureServices::retain`), static meshes (deleted after the frame that destroys them ran). References are given back on the game thread when it collects finished buffers (`collectCompleted`), so no count is atomic.
+- Proxies run at record time on the game thread. The render thread never touches Lua, proxies or game state.
+- The game thread keeps the matrix stacks (the same `sa12::Transforms` class), the render target and viewport stack, fog, flashlight mode, tone mapping scale, bone count and local cubemap, so getters answer at once and equal what the shader API holds once the frame ran (tested).
+- Calls that return what only the render side knows run on the render thread after everything recorded before them (`runSync`): `ReadPixels`, `ReadPixelsAndStretch`, occlusion query create and result, static and dynamic buffer creation and destruction, selection mode, precaching a material that is not yet ready.
+- A dynamic mesh keeps its vertices on the game side until `Draw`, copies them into the frame's data page and records one `DynamicDraw`; the render thread writes them into sa12's dynamic mesh (adding that mesh's first vertex to the indices) and draws. Static meshes have a twin made on the render thread; locks record an upload of the written range; `SetColorMesh`, `SetFlexMesh`, `SetPrimitiveType`, `Draw` and `Destroy` are recorded.
+- `Material::changeId_` is atomic (shaders write variables from the render thread); `ShaderSystem::drawMesh` and `Material::DrawMesh` read `drawParams()`.
+
+### 14.3 Render targets and the clear quad
+
+`SetRenderTarget(Ex)`, the four `PushRenderTargetAndViewport` overloads, `Pop...`, `GetRenderTarget`, `GetViewport`, `CopyRenderTargetToTexture(Ex)` and `CopyTextureToRenderTargetEx` work for `_rt_*` textures. Depth is the explicit depth texture of a push, else the colour target's own depth (`apiDepthHandle`), else `SHADER_RENDERTARGET_DEPTHBUFFER` (sa12 makes a size-matched shared one). Inferred, not seen in the binary: setting colour target 0 resets the viewport to the target's size.
+
+`DrawClearBufferQuad` draws a clip-space quad (z = 1, one BGRA vertex colour) with `BufferClearObeyStencil` (`$CLEARCOLOR`, `$CLEARALPHA`, `$CLEARDEPTH`, one material per 3-bit combination). The stock quad geometry was not read; the shader and its parameters were.
+
+### 14.4 Lightmaps (read from materialsystem.dll sha256 2f26f006)
+
+- Page size: width `scale << 9`, height `scale << 8` (`scale` is `SetFlag`'s byte, initial 1, copied at `BeginLightmapAllocation`), each limited by the hardware's largest texture.
+- `ImagePacker` (0x418A0 reset, 0x416A0 add): per-column wavefront starting at -1; the span whose highest column is lowest wins; a block must end above `height - 2`; a failure records the smallest failing width and height and rejects later blocks at least that big in both.
+- `AllocateLightmap`: a null material warns; a new material keeps only the last packer and, unless it is the first, gives it a new sort id; its page range starts at the last page; a block that fits no packer starts a new page (new sort id) and widens the range.
+- `AllocateWhiteLightmap`: a new sort id when the material changes; the material is told it needs the white lightmap.
+- `EndLightmapAllocation`: page count = last page + 1, one more sort id, the dynamic page follows the map pages; the last page is trimmed to a power of two of the rows it holds (stock also limits the aspect by a hardware value; not copied). Page ids -3 to -1 are 1 by 1.
+- `UpdateLightmap` with bump images: the image is four blocks side by side (base, three bumps), each `size[0]` wide, 4 floats per texel; each bump channel is scaled by base over the average of the three (0 when the average is 0).
+- Not matched: the stock LDR conversion table and the HDR page format (RGBA16161616F). Pages are RGBA8888; colours above 1 are normalised by their largest channel and gamma-encoded (1/2.2).
+
+### 14.5 Tests
+
+- `queuetest` (`build-queue.cmd`, no GPU): command order across chunks, data block stability, retained objects released once and on the game thread, inline and threaded give the same result, the 2-frame lead holds and is counted, no wait when the render thread keeps up, synchronous calls see everything recorded before them, shutdown with frames in flight, 4000-frame randomised stress with releases and synchronous calls, the packer, the layout.
+- `drawtest` section 6b: the scene of section 12 drawn through the immediate context, the queued context inline and the queued context on the render thread (3 frames each, plus a static mesh created, drawn and destroyed per frame): same number of sa12 draws, identical pixels, `ReadPixels` through the queue equals a direct read, matrices, camera, viewport and fog read from the game thread equal the shader API's after the frame ran.
+
+### 14.6 Open and risks
+
+- sa12 is now driven from the render thread while the texture library (streaming, `releaseUnusedHandles`) runs on its own threads and the game thread. The test exercises the path; the interplay under load is untested.
+- `Uncache` of a material that a queued frame uses is not synchronised.
+- `GetFlexMesh` is reported unsupported; `GetDynamicVertexBuffer` and `GetDynamicIndexBuffer` hand out sa12's buffers, which the game would write while the render thread may read them. Morphs, colour correction, deformations, `DrawScreenSpaceQuad`, `BeginBatch` and friends are unsupported as in the immediate context.
+- A material with a proxy gets a new variable block at every bind (its variables change each time).
+- The front `IMaterialSystem` (BeginFrame/EndFrame/SwapBuffers calling `endFrame` and recording the present) is the next step; `QueuedRenderContext::endFrame` and `queue().recording()` are its hooks.
+
+## 15. Phase 8 status: materialsystem.dll as a drop-in
+
+Delivered in `gthruster64/native/matsys/` (build and test: `build-matsystem.cmd test`, which builds `obj\matsystem\materialsystem.dll` and runs `obj\matsystemtest.exe` in the three render modes).
+
+- `gmod/imaterialsystem.h`: `IMaterialSystem` (slots 0..128), `IMaterialSystemInternal` (129..145) and `IMaterialSystemStub` (129 = SetRealMaterialSystem). The layout is forced by engine.dll, client.dll, studiorender and the shader DLLs, which all call this vtable.
+- `material_system.h`, `material_system.cpp`, `material_system_resources.cpp`: the front object, every slot. The slot declarations (`system_slots.inc`, `system_internal_slots.inc`) and the stub forwarders (`stub_slots.inc`) are generated from the header by `gen_system_slots.py` and committed.
+- `render_backend.*`: what needs the device, made at the first `SetMode`: texture library, shader system (the stock `stdshader_dx9.dll` and `game_shader_generic_garrysmod.dll` beside the DLL, loaded before the first material because the error material needs its shader), material dictionary, immediate and queued contexts, lightmap system. `GetRenderContext` returns the immediate context in mode 0 and the queued one in modes 1 and 2.
+- `dll_main.cpp`: `CreateInterface` serves `VMaterialSystem080`, `VMaterialSystemStub001`, `MaterialSystemHardwareConfig012`, `VMaterialSystemConfig002`, `VEngineCvar004` and what the shader system serves; the data export `cvar`; `G64TestedBuilds` is not exported.
+- Frame bracket: `BeginFrame`, `EndFrame` and `SwapBuffers` are commands of the frame being recorded (`RenderContext::beginFrame`, `endFrame`, `present`); `SwapBuffers` publishes the frame.
+- `Material::Uncache` synchronises with the queue: `SynchronisedRuntime` drains the queue before a material's shader state is released, unless the caller is the render thread.
+- `DrawScreenSpaceQuad` and `DrawScreenSpaceRectangle` are implemented on the render thread from the stock bodies (RVA 0x36230 and 0x72FA0 of sha 2f26f006: clip space corners with the half pixel offset, texel centre UVs, nXDice by nYDice grid).
+- `RenderTargetSource::renderTarget` returns the library's `ITexture`; the one conversion to the SDK's declaration is `sdkTexture` in `shader_util.cpp`.
+- Mode: queued threaded by default; `G64_MATSYS_MODE` 0 or 1 selects the immediate or the inline queue for debugging. Test hooks: `G64_SHADER_DLL_DIR`, `G64_GAME_ROOT`.
+
+Open items:
+
+Done in round 2 (the material system front):
+
+- KeyValues bridge: `key_values_bridge.{h,cpp}` compiles the SDK's tier1 `KeyValues.cpp` into the DLL (build-matsystem.cmd; tier0 and vstdlib come in through import libraries made from `tier0.def` and `vstdlib.def`; every allocation goes to the game's `g_pMemAlloc` through `game_heap.cpp`, so a tree allocated by client.dll is freed by us and the other way round). `CreateMaterial` reads the tree into a `VmtDoc` (`VmtDoc::append*` keep order and duplicate keys), frees it (stock: the material owns it), creates the manual material and raises its reference count once. `FindProceduralMaterial` looks the name up among the manual materials as stock does: found, the tree is freed and the material returned without a count; new, it is created without one. A second `CreateMaterial` of a name returns the first material (stock does not look; it would list two). The proxies of the .vmt "Proxies" block get their KeyValues from `KeyValuesProxyBridge`.
+- Batch path (`BeginBatch`, `BindBatch`, `DrawBatch`, `EndBatch`) in the immediate and the queued context as the stock hardware context (slots 141-144). The queued form keeps the two meshes and makes the dynamic mesh over them at each `DrawBatch`; `QueuedMesh::beginDynamic` keeps its own indices when it is its own index override, as sa12's mesh does.
+- `GetFlexMesh` in the queued context: a game-side dynamic mesh, copied into the shader API's flex mesh on the render thread when `SetFlexMesh` is recorded.
+- Dynamic vertex and index buffers in the queued context are front objects over game-side memory (`queued_dynamic_buffers.{h,cpp}`): `Unlock` copies the written range into the frame buffer and the render thread writes it into the shader API's buffer; binds carry the twin's position. They return null while the shader API has no dynamic buffers (sa12 today, as the stock path the engine does not use). Tested offline in queuetest with a fake twin and a slow render thread.
+- `ShaderDLL004` is served (stock: an empty `CShaderDLL`, zero shaders). `SupportsMSAAMode` asks the shader API. `GetCurrentMaterial` and `GetLocalCubemap` answer from the executor's state on the render thread (or while the inline queue runs) and from the queued context's shadow state elsewhere.
+- `UpdateConfig` builds a configuration from the `mat_*` console variables (`system_config.cpp`) and `OverrideConfig` applies the difference in groups: a different video mode goes through `SetMode`; texture settings reload textures; material settings uncache and recache materials, between a queue drain and the system lock. The field-by-field behaviour of the stock functions (0x250f0, 0x1f090) was decoded only in outline.
+- The stub is generated from the stock bodies (vtable 0xB71B0): no-ops and constants as stock, and it starts without a real system. Slots the stock answers with its own dummy objects (`CreateMaterial`, the hardware config, texture and material lookups, `GetRenderContext`) forward to the real system once `SetRealMaterialSystem` was called and answer null before.
+- matsystemtest builds with the SDK KeyValues and tests a tree built as client.dll builds it against the .vmt material (shader, texture name, flags, pass count, reference counts, drawing), the batch path, config calls, ShaderDLL004 and the stub, in all three modes.
+
+Open items:
+
+- The batch path sends the index data with every `DrawBatch` of the queued context; a reuse of unchanged data would save copies. Its output is not compared pixel by pixel (ReadPixels, below).
+- The stock `UpdateConfig` and `OverrideConfig` bodies are not reproduced field by field; the grouping above is the design.
+- The stub forwards the slots for which the stock returns a dummy object of its own.
+- Morph host: done in `morph_renderer.cpp` over `morph.cpp`, drawn through the render context's mesh path in all three modes and checked against the studiorender CPU flex reference (`matsystemtest`, worst error 0.0033 on 300 vertices and three targets). What the stock code does, from the binary:
+  - `IShaderAPI::SetFlexWeights` (shaderapidx9 0x1e4a0) only fills the vertex shader constants from c1024; the context's `SetFlexWeights` forwards to it and does nothing else. The stock queued context makes slots 93 and 159 no-ops.
+  - The pass is `CMorphMgr` slots 10 to 12. `AccumulateMorph(list, morph, count, weights)` (four arguments; the old three-argument form with a weight set number was wrong) calls `CMorph::RenderMorphWeights` (0x45EF0), which draws one point per active weight (`MORPH_POINTS`, `TexCoord0` the tile position, `TexCoord1` the four floats) into the 64x64 `_rt_MorphWeight` with the `MorphWeight` shader; a weight is active when its target has data and one of its four floats is 0.001 or more. The end of the pass pushes the 512x512 `_rt_MorphAccumulator`, and for every morph in the list draws one rectangle per run of consecutive vertices of each active target into a 256x256 tile with the `MorphAccumulate` shader (`$delta`, `$sidespeed`, `$deltascale`, `$dimensions`), additively. Each rectangle has `TexCoord0` = (u, v, destination x, y) and `TexCoord1.x` = the target id.
+  - `CMorph` slot 3 is `SetMorphFormat` and slot 5 `GetMorphFormat` (the earlier names were wrong); slot 4 hands `SetIntRenderingParameter` 1 to 5 (tile row and column offset, tile size, 2 fields per vertex) to the shaders, 6 to 9 are set per drawn morph (weight tile origin and size).
+  - The delta texture holds two texels per vertex (position and wrinkle, then normal; 16 bit, 0x7FFF is zero, scaled by `floatToFixedScale`), the side and speed texture one texel per vertex pair (bytes). The morph builds both on `Unlock`; their layout (a block per target, columns of 256 vertices) is ours, since only our code and the stock shader read it.
+  - The deformation stack is in shaderapidx9, not the material system: entries of 0x48 bytes, read oldest first by `GetPackedDeformationInformation`. sa12 has the same now; the capacity (16) is a choice.
+  - Not done: the `MorphAccumulate` shader has a second static combo that reads the weights from vertex shader constants (c1024 and up) instead of the weight texture. sa12's constant buffer holds 256 vectors, so that combo cannot run; the shader API keeps the weights `SetFlexWeights` hands it. The test shows the shader code takes the texture combo. The queued context records the pass for the render thread and answers `GetMorphAccumulatorTexCoord` from a list of its own; the stock queued context returns false there, so studiorender with the stock rules never reaches it.
+- `VMaterialSystemStub001` forwards every slot to the real system; the stock stub (`CDummyMaterialSystem`) has no-op bodies.
+- `ReadPixels` of an imported render target hung because `Textures::Import` never set the resource's format (`DXGI_FORMAT_UNKNOWN` as the copy footprint format made the copy invalid, the list failed to close and the device was removed); fixed, `matsystemtest` asserts the pixels in all three modes under the validation layer.
+- Colour correction: `COLORCORRECTION_VERSION_1` is served by `ColorCorrectionService` (lookups as 32 cubed volumes in the four standard texture slots, weights through `ShaderUtil::GetCurrentColorCorrection`). `material_system.cpp` carries one line for it in `interfaceByName`. The stock `ColorCorrection` shader takes its weights from material variables set by the engine, so `matsystemtest` checks the report of the system and that the pass draws and its weights add up; the weight rules are checked against stock by `p7test`.
+- Lightmaps: LDR and bumped LDR conversion, integer and float HDR pages and the last page aspect trim follow stock, checked texel for texel against the stock DLL by `lightmaptest` (`build-lightmap.cmd`).

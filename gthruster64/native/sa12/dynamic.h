@@ -195,6 +195,29 @@ public:
     void LoadIdentity() { Top(mode) = M4::Identity(); Changed(); }
     void Mult(const M4& m) { Top(mode) = Mul(Top(mode), m); Changed(); }          // ID3DXMatrixStack::MultMatrix
     void MultLocal(const M4& m) { Top(mode) = Mul(m, Top(mode)); Changed(); }     // MultMatrixLocal
+    // The matrix calls of the shader API on the current stack (IShaderDynamicAPI::Ortho and the others).
+    void SetMode(int m) { mode = m >= 0 && m < Modes ? m : Model; }
+    void Ortho(double left, double top, double right, double bottom, double zn, double zf)
+    {
+        MultLocal(OrthoOffCenterRH(float(left), float(right), float(top), float(bottom), float(zn), float(zf)));
+    }
+    void PerspectiveX(double fovx, double aspect, double zn, double zf)
+    {
+        float w = float(2 * zn * tan(fovx * 3.14159265358979323846 / 360.0)), h = w / float(aspect);
+        MultLocal(PerspectiveRH(w, h, float(zn), float(zf)));
+    }
+    void PerspectiveOffCenterX(double fovx, double aspect, double zn, double zf, double bottom, double top, double left, double right)
+    {
+        float w = float(2 * zn * tan(fovx * 3.14159265358979323846 / 360.0)), h = w / float(aspect);
+        float l = float(-(w / 2.0f) * (1.0f - left) + left * (w / 2.0f));
+        float r = float(-(w / 2.0f) * (1.0f - right) + right * (w / 2.0f));
+        float b = float(-(h / 2.0f) * (1.0f - bottom) + bottom * (h / 2.0f));
+        float t = float(-(h / 2.0f) * (1.0f - top) + top * (h / 2.0f));
+        MultLocal(PerspectiveOffCenterRH(l, r, b, t, float(zn), float(zf)));
+    }
+    void Rotate(float angle, float x, float y, float z) { MultLocal(RotationAxis(x, y, z, 3.14159265f * angle / 180.0f)); }
+    void Translate(float x, float y, float z) { MultLocal(Translation(x, y, z)); }
+    void Scale(float x, float y, float z) { MultLocal(Scaling(x, y, z)); }
     void LoadCameraToWorld()
     {
         M4 inv;

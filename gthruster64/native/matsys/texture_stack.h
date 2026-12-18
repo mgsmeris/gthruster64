@@ -1,0 +1,74 @@
+// The texture library wired for the material system: the search paths files are read from, the copy-queue uploader,
+// the streaming texture system and the TextureServices over them, all on the device sa12 draws with.
+// The library's headers stay out of this one so that code built on the SDK headers can hold a stack.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "render/textures/byte_source.h"
+#include "shader_services.h"
+
+namespace g64ms {
+
+// What the game asks for when it makes a render target (IMaterialSystem::CreateNamedRenderTargetTextureEx and its relatives);
+// the numbers are the game's RenderTargetSizeMode_t, ImageFormat and MaterialRenderTargetDepth_t.
+struct RenderTargetRequest {
+    int width = 0;
+    int height = 0;
+    int sizeMode = 1;
+    int format = 0;
+    int depthMode = 0;
+    uint32_t textureFlags = 0;
+    uint32_t renderTargetFlags = 0;
+};
+
+class TextureStack {
+public:
+    // `searchPaths` are directories and "*_dir.vpk" packs in lookup order. Null when the texture system cannot start.
+    static std::unique_ptr<TextureStack> create(const std::vector<std::string>& searchPaths);
+    // Reads files through `files`, which must outlive the stack (the game's file system).
+    static std::unique_ptr<TextureStack> create(const g64tex::FileOpener& files);
+    ~TextureStack();
+    TextureStack(const TextureStack&) = delete;
+    TextureStack& operator=(const TextureStack&) = delete;
+
+    TextureServices& services();
+
+    // ---- the texture slots of IMaterialSystem. Each result carries one reference for the caller.
+    // True when a texture of this name was loaded or created.
+    bool isLoaded(const char* name) const;
+    ITexture* createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags);
+    ITexture* createFromBits(const char* name, const char* group, int width, int height, int mips, int format, const uint8_t* bits,
+                             size_t bytes, uint32_t flags);
+    ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);
+    // The back buffer changed size: render targets that follow it are made again.
+    void onBackBufferResized(int width, int height);
+    void setPicmip(int picmip);
+    // Number of file textures the library finished loading, including the ones that failed.
+    size_t textureCount() const;
+    // Waits until every started load has been uploaded and published; false on timeout.
+    bool settle(uint32_t timeoutMs);
+    // Starts a new frame of streaming and applies finished uploads.
+    void beginFrame();
+    void releaseUnusedHandles();
+
+    // The average colour of a file texture's smallest mip, as stored (0..1, sRGB-encoded for colour textures),
+    // read straight from the file. False when the file is missing or cannot be decoded.
+    bool averageColour(const char* name, float rgba[4]) const;
+    // Whether a loaded texture failed to load (it draws as the error stand-in).
+    bool failed(const char* name) const;
+
+    uint64_t imports() const;
+    uint64_t retargets() const;
+
+    struct Impl;
+
+private:
+    static std::unique_ptr<TextureStack> start(std::unique_ptr<Impl> impl);
+    explicit TextureStack(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+}   // namespace g64ms

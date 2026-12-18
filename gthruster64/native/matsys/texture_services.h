@@ -1,0 +1,64 @@
+// TextureServices over the texture library (render/textures): materials get the library's ITexture fronts, and the
+// shader API gets a handle per texture frame, made by importing the library's D3D12 resource into sa12.
+#pragma once
+#include <cstdint>
+#include <map>
+
+#include "render/textures/gmod_texture.h"
+#include "sa12/sa12_import.h"
+#include "shader_services.h"
+
+namespace g64ms {
+
+// One thread uses it at a time: the thread that binds textures (the one drawing).
+class StreamingTextureServices final : public TextureServices {
+public:
+    explicit StreamingTextureServices(g64tex::TextureSystem& system) : system_(system) {}
+    StreamingTextureServices(const StreamingTextureServices&) = delete;
+    StreamingTextureServices& operator=(const StreamingTextureServices&) = delete;
+    ~StreamingTextureServices() override;
+
+    // A missing or broken file gives a texture that draws as the error stand-in (never null).
+    ITexture* load(const char* name, const char* textureGroup, int creationFlags) override;
+    ITexture* loadCubeMap(const char* name, int creationFlags) override;
+    ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
+    ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
+    void actualSize(ITexture* texture, int& width, int& height) override;
+    void retain(ITexture* texture) override;
+    void release(ITexture* texture) override;
+
+    // The game's ITexture for a library texture, made on first use; it lives as long as the texture.
+    ITexture* wrap(g64tex::Texture* texture);
+
+    // Deletes the shader API handles of textures that only this object still references, and drops that reference.
+    void releaseUnusedHandles();
+    size_t textureCount() const { return bindings_.size(); }
+    // Imports and retargets made so far (the second counts streaming steps and stand-in swaps).
+    uint64_t imports() const { return imports_; }
+    uint64_t retargets() const { return retargets_; }
+
+private:
+    struct Binding {
+        intptr_t handle = 0;
+        const g64tex::GpuTexture* gpu = nullptr;
+        uint32_t firstMip = 0;
+        uint32_t version = 0;
+    };
+    // The handles of one texture, by animation frame.
+    using FrameBindings = std::map<uint32_t, Binding>;
+
+    // The frame key of a render target's separate depth buffer in a texture's bindings.
+    static constexpr uint32_t kDepthKey = 0xFFFFFFFFu;
+
+    ShaderApiTextureHandle bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view);
+    void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
+    bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
+    bool retargetView(const g64tex::TextureView& view, Binding& binding);
+    void writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const;
+
+    g64tex::TextureSystem& system_;
+    std::map<g64tex::Texture*, FrameBindings> bindings_;
+    uint64_t imports_ = 0, retargets_ = 0;
+};
+
+}   // namespace g64ms
