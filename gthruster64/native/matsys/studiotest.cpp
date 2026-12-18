@@ -183,6 +183,25 @@ int main(int argc, char** argv) {
         {{-1, 1, 0}, {0, 32}, {16, 16}, {1, 0.5f, 0.25f}},
     };
 
+    // Per-vertex lighting of a static prop: a mesh of vertex colours, one per vertex of the geometry, starting at the group's first vertex.
+    ::IMesh* colorMesh = nullptr;
+    {
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        colorMesh = ctx->CreateStaticMesh(VERTEX_COLOR, "Other textures");
+        MeshDesc_t desc;
+        colorMesh->SetPrimitiveType(MATERIAL_POINTS);
+        colorMesh->LockMesh(geometry.desc.vertexCount, 0, desc);
+        for (uint32_t v = 0; v < geometry.desc.vertexCount && desc.m_pColor; ++v) {
+            unsigned char* color = reinterpret_cast<unsigned char*>(desc.m_pColor) + static_cast<size_t>(v) * desc.m_VertexSize_Color;
+            color[0] = 0; color[1] = 255; color[2] = 0; color[3] = 255;
+        }
+        colorMesh->UnlockMesh(geometry.desc.vertexCount, 0, desc);
+        ctx->EndRender();
+        system->Flush(true);
+    }
+    check(colorMesh != nullptr, "a mesh of vertex colours is made");
+
     const std::vector<Scene> scenes = {
         {"both ranges of a shared geometry",
          [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
@@ -227,25 +246,6 @@ int main(int argc, char** argv) {
          },
          true},
     };
-
-    // Per-vertex lighting of a static prop: a mesh of vertex colours, one per vertex of the geometry, starting at the group's first vertex.
-    ::IMesh* colorMesh = nullptr;
-    {
-        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
-        ctx->BeginRender();
-        colorMesh = ctx->CreateStaticMesh(VERTEX_COLOR, "Other textures");
-        MeshDesc_t desc;
-        colorMesh->SetPrimitiveType(MATERIAL_POINTS);
-        colorMesh->LockMesh(geometry.desc.vertexCount, 0, desc);
-        for (uint32_t v = 0; v < geometry.desc.vertexCount && desc.m_pColor; ++v) {
-            unsigned char* color = reinterpret_cast<unsigned char*>(desc.m_pColor) + static_cast<size_t>(v) * desc.m_VertexSize_Color;
-            color[0] = 0; color[1] = 255; color[2] = 0; color[3] = 255;
-        }
-        colorMesh->UnlockMesh(geometry.desc.vertexCount, 0, desc);
-        ctx->EndRender();
-        system->Flush(true);
-    }
-    check(colorMesh != nullptr, "a mesh of vertex colours is made");
 
     struct Result {
         Image color;
