@@ -33,11 +33,11 @@ const ParamDesc kParams[] = {
     { "selfillumtint", ParamType::Vec3, { 1, 1, 1, 0 } },
     { "selfillummask", ParamType::Texture, {} },
     { "blendtintbybasealpha", ParamType::Bool, {} },
-    { "tintreplacesbasecolor", ParamType::Float, {} },
+    { "blendtintcoloroverbase", ParamType::Float, {} },   // VertexLitGeneric only; the stock UnlitGeneric has no such parameter
     { "alphatestreference", ParamType::Float, {} },
-    { "hdrcolorscale", ParamType::Float, { 1, 0, 0, 0 } },
+    { "hdrcolorscale", ParamType::Float, { 1, 0, 0, 0 } },   // UnlitGeneric only
     { "separatedetailuvs", ParamType::Bool, {} },
-    { "gammacolorread", ParamType::Bool, {} },
+    { "gammacolorread", ParamType::Bool, {} },   // UnlitGeneric only
     { "translucent", ParamType::Bool, {} },
     { "alphatest", ParamType::Bool, {} },
     { "additive", ParamType::Bool, {} },
@@ -72,7 +72,6 @@ const ParamDesc kParams[] = {
     { "phongwarptexture", ParamType::Texture, {} },
     { "phongboost", ParamType::Float, { 1, 0, 0, 0 } },
     { "phongexponenttexture", ParamType::Texture, {} },
-    { "phongexponentfactor", ParamType::Float, {} },
     { "phongfresnelranges", ParamType::Vec3, { 1, 0.5f, 1, 0 } },
     { "basemapalphaphongmask", ParamType::Int, {} },
     { "invertphongmask", ParamType::Bool, {} },
@@ -84,6 +83,17 @@ const ParamDesc kParams[] = {
     { "stretch", ParamType::Texture, {} },
     { "bumpcompress", ParamType::Texture, {} },
     { "bumpstretch", ParamType::Texture, {} },
+    { "linearwrite", ParamType::Int, {} },
+    { "vertexalphatest", ParamType::Int, {} },
+    { "ambientonly", ParamType::Int, {} },
+    { "treesway", ParamType::Int, {} },
+    { "envmaplightscale", ParamType::Float, {} },
+    { "notint", ParamType::Bool, {} },
+    { "allowdiffusemodulation", ParamType::Bool, { 1, 0, 0, 0 } },
+    { "phongdisablehalflambert", ParamType::Bool, {} },
+    { "phongalbedoboost", ParamType::Float, { 1, 0, 0, 0 } },
+    { "envmapfresnelminmaxexp", ParamType::Vec3, { 0, 1, 2, 0 } },
+    { "fleshinteriorenabled", ParamType::Bool, {} },
 };
 static_assert(std::size(kParams) == GenericParamCount);
 
@@ -270,29 +280,32 @@ private:
         if (flashlight)
             MakeFlashlightPass(materialAlphaTest, pass);
 
-        FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, blendTint, m_vertexLit && p[HalfLambert].v[0] != 0, pass);
+        FillConstants(p, config, hasEnvmap, hasDetail, hasSelfIllumMask, vertexAlpha, alphaTest, blendTint, pass);
         BindTextures(p, config, hasBase, hasEnvmap, hasEnvmapMask, hasDetail, detailMode, selfIllumMask, pass);
         return true;
     }
 
     static bool UsesUnportedFeature(const MaterialParams& p)
     {
-        return p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
+        return UsesUnportedStockFeature(p) || p[DiffuseWarp].texture || p[SeamlessBase].v[0] != 0 ||
                p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 || p[DepthBlend].v[0] != 0 ||
                p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[SelfIllumFresnel].v[0] != 0 ||
                p[EnvmapSphere].v[0] != 0 || p[EmissiveBlendEnabled].v[0] != 0 ||
                p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0;
     }
 
-    static void FillConstants(const MaterialParams& p, const ShaderConfig& config, bool hasEnvmap, bool hasDetail,
-                              bool hasSelfIllumMask, bool vertexAlpha, bool alphaTest, bool blendTint, bool halfLambert, PreparedPass& pass)
+    // The stock VertexLitGeneric reads $halflambert and $blendtintcoloroverbase; the stock UnlitGeneric reads $hdrcolorscale
+    // and $gammacolorread instead.
+    void FillConstants(const MaterialParams& p, const ShaderConfig& config, bool hasEnvmap, bool hasDetail,
+                       bool hasSelfIllumMask, bool vertexAlpha, bool alphaTest, bool blendTint, PreparedPass& pass) const
     {
         GenericMaterial& m = InitConstants<GenericMaterial>(pass);
-        FillMaterialCommon(p, config, alphaTest, m.common, pass);
-        m.common.alphaParams.z = halfLambert ? 1.0f : 0.0f;
+        const float colorScale = (config.hdrEnabled && !m_vertexLit) ? p[HdrColorScale].v[0] : 1.0f;
+        FillMaterialCommon(p, colorScale, alphaTest, m.common, pass);
+        m.common.alphaParams.z = (m_vertexLit && p[HalfLambert].v[0] != 0) ? 1.0f : 0.0f;
         m.vertexAlpha.y = blendTint ? 1.0f : 0.0f;
 
-        const float tintReplace = p[TintReplacesBaseColor].v[0];
+        const float tintReplace = m_vertexLit ? p[TintReplacesBaseColor].v[0] : 0.0f;
         if (hasEnvmap)
             m.envmapTintTintReplace = { ModulationToLinear(p[EnvmapTint].v[0]), ModulationToLinear(p[EnvmapTint].v[1]),
                                         ModulationToLinear(p[EnvmapTint].v[2]), tintReplace };
@@ -317,10 +330,10 @@ private:
         std::memcpy(m.detailTransform, rows, sizeof(rows));
     }
 
-    static void BindTextures(const MaterialParams& p, const ShaderConfig& config, bool hasBase, bool hasEnvmap, bool hasEnvmapMask,
-                             bool hasDetail, int detailMode, bool selfIllumMask, PreparedPass& pass)
+    void BindTextures(const MaterialParams& p, const ShaderConfig& config, bool hasBase, bool hasEnvmap, bool hasEnvmapMask,
+                      bool hasDetail, int detailMode, bool selfIllumMask, PreparedPass& pass) const
     {
-        const bool gammaColorRead = p[GammaColorRead].v[0] != 0;
+        const bool gammaColorRead = !m_vertexLit && p[GammaColorRead].v[0] != 0;
         if (hasBase)
             AddTexture(pass, G64_GENERIC_TEXTURE_BASE, p[BaseTexture], uint32_t(p[Frame].v[0]), !gammaColorRead);
         else
@@ -357,11 +370,18 @@ BlendMode EvaluateGenericBlend(const MaterialParams& p, bool hasBase, bool blend
     return EvaluateBlend(translucent, p[Additive].v[0] != 0);
 }
 
-void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, bool alphaTest, MaterialCommon& common, PreparedPass& pass)
+bool UsesUnportedStockFeature(const MaterialParams& p)
 {
-    const float hdrScale = config.hdrEnabled ? p[HdrColorScale].v[0] : 1.0f;
-    common.tint = { ModulationToLinear(p[Color].v[0]) * hdrScale, ModulationToLinear(p[Color].v[1]) * hdrScale,
-                    ModulationToLinear(p[Color].v[2]) * hdrScale, p[Alpha].v[0] };
+    return p[LinearWrite].v[0] != 0 || p[VertexAlphaTest].v[0] != 0 || p[AmbientOnly].v[0] != 0 || p[TreeSway].v[0] != 0 ||
+           p[EnvmapLightScale].v[0] != 0 || p[NoTint].v[0] != 0 || p[AllowDiffuseModulation].v[0] == 0 ||
+           p[PhongDisableHalfLambert].v[0] != 0 || p[PhongAlbedoBoost].v[0] != 1.0f || p[EnvmapFresnelMinMaxExp].defined ||
+           p[FleshInteriorEnabled].v[0] != 0;
+}
+
+void FillMaterialCommon(const MaterialParams& p, float colorScale, bool alphaTest, MaterialCommon& common, PreparedPass& pass)
+{
+    common.tint = { ModulationToLinear(p[Color].v[0]) * colorScale, ModulationToLinear(p[Color].v[1]) * colorScale,
+                    ModulationToLinear(p[Color].v[2]) * colorScale, p[Alpha].v[0] };
     const float reference = p[AlphaTestReference].v[0];
     pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : 0.7f) : 0.0f;
     common.alphaParams.x = pass.alphaTestReference;

@@ -1,5 +1,7 @@
 // DecalModulate: the C++ half of the stock decal shader on the Direct3D 12 types. The Source SDK does not ship it: the
-// parameters and the state below are our reading of how the engine draws it (docs/g64shaders.md section 3.6).
+// parameters and the state below are our reading of how the engine draws it (docs/g64shaders.md section 2.3). The whole
+// pass stays in gamma space, texture read, colours and blend: a modulate texel of 0.5 must leave the target as it is,
+// which twice the destination times the source only does in gamma space.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_support.h"
 
@@ -53,12 +55,12 @@ public:
         state.cullBackFaces = false;
         state.depthWrite = false;
         state.decalDepthBias = true;
+        state.gammaTarget = true;
         state.fog = FogMode::Grey;
 
         DecalModulateMaterial& material = InitConstants<DecalModulateMaterial>(pass);
-        material.common.tint = { ModulationToLinear(params[Color].v[0]), ModulationToLinear(params[Color].v[1]),
-                                 ModulationToLinear(params[Color].v[2]), params[Alpha].v[0] };
-        AddTexture(pass, G64_DECAL_MODULATE_TEXTURE_BASE, params[BaseTexture], uint32_t(params[Frame].v[0]), true);
+        material.common.tint = { params[Color].v[0], params[Color].v[1], params[Color].v[2], params[Alpha].v[0] };
+        AddTexture(pass, G64_DECAL_MODULATE_TEXTURE_BASE, params[BaseTexture], uint32_t(params[Frame].v[0]), false);
         return true;
     }
 

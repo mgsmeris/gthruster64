@@ -4,7 +4,8 @@
 //
 // Not ported (the stock shader draws these): a reflection target without a refraction target unless the material has
 // a base texture (the stock pass reads an unbound sampler there), compressed normal maps (the renderer decodes them
-// to RGB), and the integer HDR scale of the reflection.
+// to RGB), the integer HDR scale of the reflection, and what GMod's stdshader_dx9.dll adds to the SDK's water (flow maps,
+// lightmapped water fog, $forceenvmap, $waterblendfactor: its water_ps20b has 24 times the SDK's static combos).
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_support.h"
 
@@ -17,6 +18,8 @@ enum WaterParam : size_t
     RefractTexture, ReflectTexture, RefractAmount, RefractTint, ReflectAmount, ReflectTint, NormalMap, BumpFrame, BumpTransform,
     CheapWaterStartDistance, CheapWaterEndDistance, Envmap, EnvmapFrame, FogColor, ForceCheap, ForceExpensive, FogStart, FogEnd,
     AboveWater, ReflectBlendFactor, NoFresnel, Scroll1, Scroll2, BlurRefract, BaseTexture, Frame,
+    // GMod's parameters, not ported: a material that changes one is not prepared
+    FlowMap, LightmapWaterFog, ForceEnvmap, WaterBlendFactor,
     // material flags
     NoCull, Translucent, IgnoreZ, Decal,
     WaterParamCount
@@ -49,6 +52,10 @@ const ParamDesc kParams[] = {
     { "blurrefract", ParamType::Bool, {} },
     { "basetexture", ParamType::Texture, {} },
     { "frame", ParamType::Int, {} },
+    { "flowmap", ParamType::Texture, {} },
+    { "lightmapwaterfog", ParamType::Bool, {} },
+    { "forceenvmap", ParamType::Bool, {} },
+    { "waterblendfactor", ParamType::Float, { 1, 0, 0, 0 } },
     { "nocull", ParamType::Bool, {} },
     { "translucent", ParamType::Bool, {} },
     { "ignorez", ParamType::Bool, {} },
@@ -110,7 +117,8 @@ public:
 
     bool Prepare(const MaterialParams& p, const ShaderConfig& config, PreparedMaterial& out) const override
     {
-        if (!config.srgbWrite || p[NormalMap].texture == 0)
+        if (!config.srgbWrite || p[NormalMap].texture == 0 || p[FlowMap].texture != 0 || p[LightmapWaterFog].v[0] != 0 ||
+            p[ForceEnvmap].v[0] != 0 || p[WaterBlendFactor].v[0] != 1.0f)
             return false;
 
         // water.cpp SHADER_DRAW: the expensive pass unless the material forces the cheap one, the cheap pass when

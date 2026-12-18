@@ -61,7 +61,7 @@ bool WantsGenericBump(const MaterialParams& p, const ShaderConfig& config)
 bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out)
 {
     // Not ported.
-    if (p[SeamlessBase].v[0] != 0 || p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 ||
+    if (UsesUnportedStockFeature(p) || p[SeamlessBase].v[0] != 0 || p[SeamlessDetail].v[0] != 0 || p[DistanceAlpha].v[0] != 0 ||
         p[DepthBlend].v[0] != 0 || p[SelfIllumEnvmapMaskAlpha].v[0] != 0 || p[EnvmapSphere].v[0] != 0 ||
         p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
         return false;
@@ -126,7 +126,7 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, boo
         MakeFlashlightPass(materialAlphaTest, pass);
 
     GenericBumpMaterial& m = InitConstants<GenericBumpMaterial>(pass);
-    FillMaterialCommon(p, config, alphaTest, m.common, pass);
+    FillMaterialCommon(p, 1.0f, alphaTest, m.common, pass);   // VertexLitGeneric has no $hdrcolorscale
     const float saturation = p[EnvmapSaturation].v[0];
     m.envmapTintTintReplace = { 1.0f, 1.0f, 1.0f, p[TintReplacesBaseColor].v[0] };
     if (hasEnvmap)
@@ -151,14 +151,10 @@ bool PrepareGenericBump(const MaterialParams& p, const ShaderConfig& config, boo
     const ParamValue& detailSource = p[DetailTextureTransform].defined ? p[DetailTextureTransform] : p[BaseTextureTransform];
     const float detailScale = p[DetailScale].v[0];
     CopyTransform(rows, detailSource, detailScale, detailScale);
-    std::memcpy(m.detailTransform, rows, sizeof(rows));
-    if (hasDetail)
-    {
-        // The stock bump shader has no detail tint.
-    }
+    std::memcpy(m.detailTransform, rows, sizeof(rows));   // the stock bump shader has no detail tint
 
     if (hasBase)
-        AddTexture(pass, G64_BUMP_TEXTURE_BASE, base, uint32_t(p[Frame].v[0]), p[GammaColorRead].v[0] == 0);
+        AddTexture(pass, G64_BUMP_TEXTURE_BASE, base, uint32_t(p[Frame].v[0]), true);
     else
         AddStandardTexture(pass, G64_BUMP_TEXTURE_BASE, StandardTexture::White, true);
     if (hasEnvmap)

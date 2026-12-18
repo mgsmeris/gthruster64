@@ -20,9 +20,14 @@ int main()
                 std::printf("%u %s %c %llu", unsigned(program.program), program.hlslFile,
                             stage == g64::Stage::Vertex ? 'v' : 'p', static_cast<unsigned long long>(stageKey));
                 g64::ComboPacker combo(program.axes, stageKey);
+                unsigned shift = 0;
                 for (size_t i = 0; i < program.axes.size(); i++)
-                    if (mask & (((uint64_t(1) << program.axes[i].bits) - 1) << [&] { unsigned s = 0; for (size_t j = 0; j < i; j++) s += program.axes[j].bits; return s; }()))
+                {
+                    const uint64_t axisMask = ((uint64_t(1) << program.axes[i].bits) - 1) << shift;
+                    if (mask & axisMask)
                         std::printf(" %s=%u", program.axes[i].define, combo.Get(i));
+                    shift += program.axes[i].bits;
+                }
                 std::printf("\n");
             });
         }

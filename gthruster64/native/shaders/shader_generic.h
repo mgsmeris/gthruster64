@@ -20,9 +20,12 @@ enum GenericParam : size_t
     SelfIllumFresnel, RimLight, NormalMapAlphaEnvmapMask, EnvmapSphere, EmissiveBlendEnabled, CloakPassEnabled, SheenPassEnabled,
     BumpFrame, Albedo, SelfIllumFresnelMinMaxExp,
     // the phong shader's parameters
-    PhongExponent, PhongTint, PhongAlbedoTint, PhongWarpTexture, PhongBoost, PhongExponentTexture, PhongExponentFactor,
+    PhongExponent, PhongTint, PhongAlbedoTint, PhongWarpTexture, PhongBoost, PhongExponentTexture,
     PhongFresnelRanges, BaseMapAlphaPhongMask, InvertPhongMask, RimLightExponent, RimLightBoost, RimMask, EnvmapFresnel,
     Wrinkle, Stretch, NormalWrinkle, NormalStretch,
+    // parameters of GMod's stdshader_dx9.dll (and SDK ones) whose effect is not ported: a material that changes one is not prepared
+    LinearWrite, VertexAlphaTest, AmbientOnly, TreeSway, EnvmapLightScale, NoTint, AllowDiffuseModulation, PhongDisableHalfLambert,
+    PhongAlbedoBoost, EnvmapFresnelMinMaxExp, FleshInteriorEnabled,
     GenericParamCount
 };
 }   // namespace generic
@@ -32,8 +35,12 @@ std::span<const ParamDesc> GenericParamTable();
 // CBaseVSShader::EvaluateBlendRequirements with the detail texture of modes 3, 8 and 9.
 BlendMode EvaluateGenericBlend(const MaterialParams& p, bool hasBase, bool blendTint, bool alphaTest, int detailMode);
 
-// The alpha test reference and the colour modulation every program of the shader writes first.
-void FillMaterialCommon(const MaterialParams& p, const ShaderConfig& config, bool alphaTest, MaterialCommon& common, PreparedPass& pass);
+// The parameters of the stock VertexLitGeneric / UnlitGeneric that change the drawing in a way no program here ports.
+bool UsesUnportedStockFeature(const MaterialParams& p);
+
+// The alpha test reference and the colour modulation every program of the shader writes first. `colorScale` is
+// $hdrcolorscale where the stock shader reads it (UnlitGeneric with HDR), else 1.
+void FillMaterialCommon(const MaterialParams& p, float colorScale, bool alphaTest, MaterialCommon& common, PreparedPass& pass);
 
 // CBaseShader::SetAdditiveBlendingShadowState for a flashlight pass: the light adds to the target, weighted by the
 // alpha of the surface when the material or its base texture has one.

@@ -21,6 +21,10 @@ ConstantBuffer<ObjectConstants> g_object : register(b1);
 // common_fxc.h GammaToLinear: the engine's 2.2 power curve, used on vertex colours and static light.
 float3 GammaToLinear(float3 gamma) { return pow(gamma, 2.2f); }
 
+// The stock shaders compile pow to exp(y * log(x)), where Direct3D 9 defines 0 * infinity as 0: a zero
+// exponent gives 1 even for a zero base (DXIL's pow gives NaN there).
+float PowDirect3D9(float x, float y) { return y == 0.0f ? 1.0f : pow(x, y); }
+
 // The exact sRGB decode: the value that an sRGB render target converts back to `encoded`.
 float3 SrgbToLinear(float3 encoded)
 {

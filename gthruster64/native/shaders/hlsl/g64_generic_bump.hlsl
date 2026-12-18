@@ -177,7 +177,7 @@ float4 PSMain(VsOutput i) : SV_Target0
 #if SELFILLUMFRESNEL
     // The fresnel term uses the vertex normal, not the one of the normal map.
     float3 vertexNormal = normalize(i.worldNormal);
-    float fresnel = pow(saturate(dot(vertexNormal, normalize(i.worldVertToEye))), g_material.selfIllumFresnel.z) *
+    float fresnel = PowDirect3D9(saturate(dot(vertexNormal, normalize(i.worldVertToEye))), g_material.selfIllumFresnel.z) *
                         g_material.selfIllumFresnel.x + g_material.selfIllumFresnel.y;
     float3 selfIllumComponent = g_material.selfIllumTintDetailBlend.rgb * albedo * g_material.selfIllumFresnel.w;
     diffuseComponent = lerp(diffuseComponent, selfIllumComponent, baseColor.a * saturate(fresnel));

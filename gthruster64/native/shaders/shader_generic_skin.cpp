@@ -15,7 +15,7 @@ enum SkinAxis : size_t
 {
     // pixel shader
     AxisCubemap, AxisSelfIllum, AxisSelfIllumFresnel, AxisLightWarp, AxisPhongWarp, AxisDetail, AxisRimLight,
-    AxisFastPathNoBump, AxisExponentFactor, AxisFlashlight,
+    AxisFastPathNoBump, AxisFlashlight,
     // vertex and pixel shader
     AxisWrinkleMap,
     // vertex shader
@@ -31,7 +31,6 @@ const ComboAxis kSkinAxes[] = {
     { "DETAILTEXTURE", 1, 2 },
     { "RIMLIGHT", 1, 2 },
     { "FASTPATH_NOBUMP", 1, 2 },
-    { "PHONG_USE_EXPONENT_FACTOR", 1, 2 },
     { "FLASHLIGHT", 1, 3 },
     { "WRINKLEMAP", 1, 3 },
     { "SKINNING", 1, 1 },
@@ -68,7 +67,7 @@ bool WantsGenericSkin(const MaterialParams& p, const ShaderConfig& config)
 
 bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, bool flashlight, PreparedMaterial& out)
 {
-    if (p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
+    if (UsesUnportedStockFeature(p) || p[EmissiveBlendEnabled].v[0] != 0 || p[CloakPassEnabled].v[0] != 0 || p[SheenPassEnabled].v[0] != 0)
         return false;
 
     const bool hasBump = p[BumpMap].texture != 0;
@@ -104,7 +103,6 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, boo
     const bool blendTint = p[BlendTintByBaseAlpha].v[0] != 0 && !selfIllum;
     const bool alphaTest = p[AlphaTest].v[0] != 0;
     const bool baseAlphaPhongMask = p[BaseMapAlphaPhongMask].v[0] != 0;
-    const float exponentFactor = p[PhongExponentFactor].v[0];
 
     // The shader's fast path: no normal map and none of what needs the exponent map.
     const bool fastPath = !hasBump && !hasExponentTexture && !phongTintMap && !hasPhongWarp && !rimLight && !hasDetail &&
@@ -134,7 +132,6 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, boo
     combo.Set(AxisDetail, hasDetail);
     combo.Set(AxisRimLight, rimLight && lit);
     combo.Set(AxisFastPathNoBump, fastPath);
-    combo.Set(AxisExponentFactor, exponentFactor != 0.0f);
     combo.Set(AxisFlashlight, flashlight);
     combo.Set(AxisWrinkleMap, wrinkleMap);
     pass.combo = combo.Key();
@@ -144,10 +141,8 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, boo
         MakeFlashlightPass(alphaTest, pass);
 
     // The skin shader modulates with the plain colour: $hdrcolorscale does not apply.
-    ShaderConfig unscaled = config;
-    unscaled.hdrEnabled = false;
     GenericSkinMaterial& m = InitConstants<GenericSkinMaterial>(pass);
-    FillMaterialCommon(p, unscaled, shaderAlphaTest, m.common, pass);
+    FillMaterialCommon(p, 1.0f, shaderAlphaTest, m.common, pass);
     m.selfIllumTintDetailBlend = { p[SelfIllumTint].v[0], p[SelfIllumTint].v[1], p[SelfIllumTint].v[2], p[DetailBlendFactor].v[0] };
 
     // The envmap tint reaches this shader as the material wrote it, not converted to linear.
@@ -168,12 +163,10 @@ bool PrepareGenericSkin(const MaterialParams& p, const ShaderConfig& config, boo
     const float bias = fresnelMax != 0.0f ? fresnelMin / fresnelMax : 0.0f;
     m.selfIllumFresnel = { 1.0f - bias, bias, fresnelExponent, fresnelMax };
 
-    // A phong exponent factor multiplies the exponent map; otherwise the material's exponent wins when it
-    // is positive, and the map's channel is the exponent when it is not.
+    // The material's exponent wins when it is positive, and the map's channel is the exponent when it is not. GMod's
+    // stdshader_dx9.dll has neither $phongexponentfactor nor the PHONG_USE_EXPONENT_FACTOR combo of the SDK.
     float exponent = -1.0f;
-    if (exponentFactor != 0.0f)
-        exponent = exponentFactor;
-    else if (p[PhongExponent].defined && p[PhongExponent].v[0] > 0.0f)
+    if (p[PhongExponent].defined && p[PhongExponent].v[0] > 0.0f)
         exponent = p[PhongExponent].v[0];
     m.specularExponent = { exponent, float(detailMode), 0.0f, 0.0f };
 

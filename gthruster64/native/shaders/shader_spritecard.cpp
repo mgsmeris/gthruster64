@@ -1,5 +1,6 @@
 // SpriteCard: the C++ half of spritecard.cpp (the Source SDK's stdshaders), on the Direct3D 12 types.
-// The spline card (SPLINETYPE) is not ported: splinecard_vs20.fxc is not in the SDK, so those materials fall back.
+// The spline card (SPLINETYPE) is not ported: splinecard_vs20.fxc is not in the SDK, so those materials fall back. So do
+// orientations 3 and 4 and $aimatcamera, which GMod's stdshader_dx9.dll adds (its spritecard_vs20 has five orientations).
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "shader_support.h"
 
@@ -11,7 +12,7 @@ enum SpriteCardParam : size_t
 {
     BaseTexture, Frame, DepthBlend, DepthBlendScale, Orientation, AddBaseTexture2, OverbrightFactor, DualSequence, SequenceBlendMode,
     MaxLumFrameBlend1, MaxLumFrameBlend2, RampTexture, ZoomAnimateSeq2, ExtractGreenAlpha, AddOverBlend, AddSelf, BlendFrames,
-    MinSize, StartFadeSize, EndFadeSize, MaxSize, SplineType, MaxDistance, FarFadeInterval, Additive,
+    MinSize, StartFadeSize, EndFadeSize, MaxSize, SplineType, MaxDistance, FarFadeInterval, Additive, AimAtCamera,
     SpriteCardParamCount
 };
 
@@ -43,6 +44,7 @@ const ParamDesc kParams[] = {
     { "maxdistance", ParamType::Float, { 100000, 0, 0, 0 } },
     { "farfadeinterval", ParamType::Float, { 400, 0, 0, 0 } },
     { "additive", ParamType::Bool, {} },
+    { "aimatcamera", ParamType::Bool, {} },
 };
 static_assert(std::size(kParams) == SpriteCardParamCount);
 
@@ -66,6 +68,7 @@ bool ValidCombo(const ComboPacker& c)
 }
 
 constexpr float kAlphaTestReference = 0.01f;
+constexpr int MaxOrientation = 2;   // the SDK's three; GMod's 3 and 4 fall back
 
 class SpriteCardShader final : public IShader
 {
@@ -77,7 +80,9 @@ public:
     {
         const bool dual = params[DualSequence].v[0] != 0;
         const int blendMode = dual ? int(params[SequenceBlendMode].v[0]) : 0;
-        if (!config.srgbWrite || !params[BaseTexture].defined || params[SplineType].v[0] != 0 || blendMode < 0 || blendMode > 2)
+        const int orientation = int(params[Orientation].v[0]);
+        if (!config.srgbWrite || !params[BaseTexture].defined || params[SplineType].v[0] != 0 || blendMode < 0 || blendMode > 2 ||
+            orientation < 0 || orientation > MaxOrientation || params[AimAtCamera].v[0] != 0)
             return false;
 
         const bool addBaseTexture2 = params[AddBaseTexture2].v[0] != 0;
@@ -86,7 +91,6 @@ public:
         const bool colorRamp = params[RampTexture].defined;
         const bool depthBlend = params[DepthBlend].v[0] != 0;
         const bool zoom = dual && params[ZoomAnimateSeq2].v[0] > 1.0f;
-        const int orientation = std::clamp(int(params[Orientation].v[0]), 0, 2);
 
         out = PreparedMaterial{};
         out.passCount = 1;

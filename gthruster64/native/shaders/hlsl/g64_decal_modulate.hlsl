@@ -1,7 +1,9 @@
-// DecalModulate: the sprite shader's arithmetic (sprite_vs20.fxc and sprite_ps2x.fxc with the constant colour and the vertex
-// colour) without the light scale, drawn with the modulating blend of the decal passes. The Source SDK ships no source for
-// this shader (docs/g64shaders.md section 3.6), so this follows the way the stock engine draws it: the target times the
-// texture times twice, with fog fading toward grey, the colour that leaves the target as it is.
+// DecalModulate: the gamma-space sprite shader's arithmetic (sprite_vs20.fxc and sprite_ps2x.fxc with SRGB 0, the constant
+// colour and the vertex colour) without the light scale, drawn with the modulating blend of the decal passes into the
+// target's non-sRGB view (PassState.gammaTarget). The Source SDK ships no source for this shader (docs/g64shaders.md
+// section 2.3), so this follows the way the stock engine draws it: the target times the texture times twice, with fog
+// fading toward grey, the colour that leaves the target as it is. Everything is gamma: the texture is read without sRGB
+// conversion and the vertex colour is not linearised.
 //
 // Static combos (compile-time defines): VERTEXCOLOR.
 //========= Copyright Valve Corporation, All rights reserved. ============//
@@ -40,7 +42,7 @@ VsOutput VSMain(VsInput v)
     o.worldPosProjZ = float4(worldPos, projPos.z);
     o.baseUv = v.baseUv;
 #if VERTEXCOLOR
-    o.color = float4(GammaToLinear(v.color.rgb), v.color.a);
+    o.color = v.color;
 #endif
     return o;
 }

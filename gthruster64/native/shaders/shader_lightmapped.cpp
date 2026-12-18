@@ -21,8 +21,9 @@ enum LightmappedParam : size_t
     // material flags
     Translucent, AlphaTest, Additive, NoCull, IgnoreZ, VertexColorFlag, VertexAlphaFlag, SelfIllum, BaseAlphaEnvmapMask,
     NormalMapAlphaEnvmapMask,
-    // parameters of features that are not ported: a material that sets one is not prepared
-    BlendModulateTexture, SeamlessScale, Outline, SoftEdges, MaskedBlending,
+    // parameters of features that are not ported: a material that sets one is not prepared (the last three exist only in
+    // GMod's stdshader_dx9.dll)
+    BlendModulateTexture, SeamlessScale, Outline, SoftEdges, MaskedBlending, EnvmapLightScale, AddBumpMaps, PointSampleMagFilter,
     LightmappedParamCount
 };
 
@@ -80,6 +81,9 @@ const ParamDesc kParams[] = {
     { "outline", ParamType::Bool, {} },
     { "softedges", ParamType::Bool, {} },
     { "maskedblending", ParamType::Int, {} },
+    { "envmaplightscale", ParamType::Float, {} },
+    { "addbumpmaps", ParamType::Bool, {} },
+    { "pointsamplemagfilter", ParamType::Bool, {} },
 };
 static_assert(std::size(kParams) == LightmappedParamCount);
 
@@ -185,7 +189,8 @@ struct LightmappedFeatures
 class LightmappedShader final : public IShader
 {
 public:
-    explicit LightmappedShader(std::string_view name) : m_name(name) {}
+    // The stock WorldVertexTransition has no $alpha2 and no $alphatestreference (its alpha test keeps the default reference).
+    LightmappedShader(std::string_view name, bool worldVertexTransition) : m_name(name), m_worldVertexTransition(worldVertexTransition) {}
 
     std::string_view Name() const override { return m_name; }
     std::span<const ParamDesc> Params() const override { return kParams; }
@@ -289,8 +294,7 @@ public:
 
         WorldFlashlightMaterial& m = InitConstants<WorldFlashlightMaterial>(pass);
         const bool alphaTest = p[AlphaTest].v[0] != 0;
-        const float reference = p[AlphaTestReference].v[0];
-        pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : DefaultAlphaTestReference) : 0.0f;
+        pass.alphaTestReference = alphaTest ? AlphaTestReferenceOf(p) : 0.0f;
         m.common.tint = { 1.0f, 1.0f, 1.0f, p[Alpha].v[0] };
         m.common.alphaParams = { pass.alphaTestReference, 0.0f, 0.0f, alphaTest ? 1.0f : 0.0f };
         m.detailTintBlend = { p[DetailTint].v[0], p[DetailTint].v[1], p[DetailTint].v[2], p[DetailBlendFactor].v[0] };
@@ -320,7 +324,14 @@ private:
     static bool UsesUnportedFeature(const MaterialParams& p)
     {
         return p[BlendModulateTexture].texture || p[SeamlessScale].v[0] != 0 || p[Outline].v[0] != 0 ||
-               p[SoftEdges].v[0] != 0 || p[MaskedBlending].v[0] != 0;
+               p[SoftEdges].v[0] != 0 || p[MaskedBlending].v[0] != 0 || p[EnvmapLightScale].v[0] != 0 ||
+               p[AddBumpMaps].v[0] != 0 || p[PointSampleMagFilter].v[0] != 0;
+    }
+
+    float AlphaTestReferenceOf(const MaterialParams& p) const
+    {
+        const float reference = m_worldVertexTransition ? 0.0f : p[AlphaTestReference].v[0];
+        return reference > 0.0f ? reference : DefaultAlphaTestReference;
     }
 
     // InitParamsLightmappedGeneric_DX9 and the booleans at the top of DrawLightmappedGeneric_DX9_Internal.
@@ -371,14 +382,13 @@ private:
         return (f.diffuseBump && p[Albedo].texture != 0 && p[BaseTexture].texture != 0) ? p[Albedo] : p[BaseTexture];
     }
 
-    static void FillConstants(const MaterialParams& p, const LightmappedFeatures& f, PreparedPass& pass)
+    void FillConstants(const MaterialParams& p, const LightmappedFeatures& f, PreparedPass& pass) const
     {
         LightmappedMaterial& m = InitConstants<LightmappedMaterial>(pass);
         m.common.tint = { p[Color].v[0], p[Color].v[1], p[Color].v[2], p[Alpha].v[0] };
-        const float alpha2 = p[Alpha2].v[0];
+        const float alpha2 = m_worldVertexTransition ? 0.0f : p[Alpha2].v[0];
         m.common.alphaParams.y = p[Alpha].v[0] * (alpha2 > 0.0f ? alpha2 : 1.0f);
-        const float reference = p[AlphaTestReference].v[0];
-        pass.alphaTestReference = f.alphaTest ? (reference > 0.0f ? reference : DefaultAlphaTestReference) : 0.0f;
+        pass.alphaTestReference = f.alphaTest ? AlphaTestReferenceOf(p) : 0.0f;
         m.common.alphaParams.x = pass.alphaTestReference;
         m.common.alphaParams.w = f.alphaTest ? 1.0f : 0.0f;
 
@@ -455,10 +465,11 @@ private:
     }
 
     std::string_view m_name;
+    bool m_worldVertexTransition;
 };
 
-const LightmappedShader kLightmappedGeneric("LightmappedGeneric");
-const LightmappedShader kWorldVertexTransition("WorldVertexTransition");
+const LightmappedShader kLightmappedGeneric("LightmappedGeneric", false);
+const LightmappedShader kWorldVertexTransition("WorldVertexTransition", true);
 }   // namespace
 
 const ProgramInfo LightmappedProgram{ Program::Lightmapped, "hlsl/g64_lightmapped.hlsl", kAxes, IsValidCombo };

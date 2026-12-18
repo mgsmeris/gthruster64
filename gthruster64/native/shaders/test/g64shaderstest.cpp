@@ -990,8 +990,10 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
     lighting.lightState = { uint32_t(env.dynamicLights), env.noAmbient ? 0u : 1u, 0, 0 };
     lighting.lightingOrigin = { LightingOrigin[0], LightingOrigin[1], LightingOrigin[2], 0 };
 
+    // A gamma pass draws into the target's non-sRGB view, as the renderer binds it.
+    const bool srgbView = srgbTarget && !material.passes[0].state.gammaTarget;
     std::vector<ComPtr<ID3D12PipelineState>> pipelines;
-    result.pixels = RenderTo(scene.gpu, srgbTarget, [&](ID3D12GraphicsCommandList* list) {
+    result.pixels = RenderTo(scene.gpu, srgbView, [&](ID3D12GraphicsCommandList* list) {
         for (uint32_t p = 0; p < material.passCount; p++)
         {
             const g64::PreparedPass& pass = material.passes[p];
@@ -1005,7 +1007,7 @@ OurResult DrawOurs(Scene& scene, const g64::IShader& shader, const g64::Material
             }
             std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
             InputElementsFor(plan.vertexAttributes, elements);
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = BasePipeline(root.Get(), pass.state.blend, pass.state.alphaWrite, srgbTarget);
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = BasePipeline(root.Get(), pass.state.blend, pass.state.alphaWrite, srgbView);
             desc.VS = { vs.data(), vs.size() };
             desc.PS = { ps.data(), ps.size() };
             desc.InputLayout = { elements.data(), UINT(elements.size()) };
@@ -1549,7 +1551,7 @@ struct GenericSpec
     bool baseAlphaPhongMask = false, invertPhongMask = false, phongAlbedoTint = false;
     uint64_t phongExponentTexture = 0, phongWarp = 0;
     uint64_t wrinkle = 0, stretch = 0, bumpWrinkle = 0, bumpStretch = 0;   // the skin shader's wrinkle maps
-    float phongExponent = 0, phongExponentFactor = 0, phongBoost = 1, phongTint[3] = { 0, 0, 0 }, fresnelRanges[3] = { 0, 0.5f, 1 };
+    float phongExponent = 0, phongBoost = 1, phongTint[3] = { 0, 0, 0 }, fresnelRanges[3] = { 0, 0.5f, 1 };
     float rimExponent = 4, rimBoost = 1, envmapFresnel = 0;
     int detailMode = 0;
     float color[3] = { 1, 1, 1 };
@@ -1583,7 +1585,6 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     {
         SetParam(p, "phong", { 1.0f });
         if (s.phongExponent != 0) SetParam(p, "phongexponent", { s.phongExponent });
-        if (s.phongExponentFactor != 0) SetParam(p, "phongexponentfactor", { s.phongExponentFactor });
         if (s.phongTintSet) SetParam(p, "phongtint", { s.phongTint[0], s.phongTint[1], s.phongTint[2] });
         if (s.fresnelRangesSet) SetParam(p, "phongfresnelranges", { s.fresnelRanges[0], s.fresnelRanges[1], s.fresnelRanges[2] });
         SetParam(p, "phongboost", { s.phongBoost });
@@ -1604,7 +1605,7 @@ g64::MaterialParams GenericParams(const g64::IShader& shader, const GenericSpec&
     SetParam(p, "envmaptint", { s.envmapTint[0], s.envmapTint[1], s.envmapTint[2] });
     SetParam(p, "envmapcontrast", { s.envmapContrast });
     SetParam(p, "envmapsaturation", { s.envmapSaturation });
-    SetParam(p, "tintreplacesbasecolor", { s.tintReplace });
+    SetParam(p, "blendtintcoloroverbase", { s.tintReplace });
     SetParam(p, "selfillumtint", { s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2] });
     SetParam(p, "detailscale", { s.detailScale });
     SetParam(p, "detailblendfactor", { s.detailBlend });
@@ -1650,8 +1651,9 @@ std::vector<ReferencePass> GenericReference(const GenericSpec& s, const Environm
     SetRegister(r.vs, 52, s.transform[0] * s.detailScale, s.transform[1] * s.detailScale, s.transform[2], s.transform[3] * s.detailScale);
     SetRegister(r.vs, 53, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
 
-    SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), s.tintReplace);
-    const float hdrScale = env.hdr ? s.hdrScale : 1.0f;
+    // $blendtintcoloroverbase is VertexLitGeneric's, $hdrcolorscale UnlitGeneric's.
+    SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), s.vertexLit ? s.tintReplace : 0.0f);
+    const float hdrScale = (env.hdr && !s.vertexLit) ? s.hdrScale : 1.0f;
     SetRegister(r.ps, 1, Linear(s.color[0]) * hdrScale, Linear(s.color[1]) * hdrScale, Linear(s.color[2]) * hdrScale, s.alpha);
     SetRegister(r.ps, 2, s.envmapContrast, s.envmapContrast, s.envmapContrast, 0);
     SetRegister(r.ps, 3, s.envmapSaturation, s.envmapSaturation, s.envmapSaturation, 0);
@@ -1737,8 +1739,7 @@ std::vector<ReferencePass> BumpReference(const GenericSpec& s, const Environment
     SetRegister(r.vs, 53, s.transform[4] * s.detailScale, s.transform[5] * s.detailScale, s.transform[6], s.transform[7] * s.detailScale);
 
     SetRegister(r.ps, 0, Linear(s.envmapTint[0]), Linear(s.envmapTint[1]), Linear(s.envmapTint[2]), s.tintReplace);
-    const float hdrScale = env.hdr ? s.hdrScale : 1.0f;
-    SetRegister(r.ps, 1, Linear(s.color[0]) * hdrScale, Linear(s.color[1]) * hdrScale, Linear(s.color[2]) * hdrScale, s.alpha);
+    SetRegister(r.ps, 1, Linear(s.color[0]), Linear(s.color[1]), Linear(s.color[2]), s.alpha);   // VertexLitGeneric has no $hdrcolorscale
     SetRegister(r.ps, 2, s.envmapContrast, s.envmapContrast, s.envmapContrast, s.envmapContrast);
     SetRegister(r.ps, 3, s.envmapSaturation, s.envmapSaturation, s.envmapSaturation, 0);
     SetRegister(r.ps, 4, s.selfIllumTint[0], s.selfIllumTint[1], s.selfIllumTint[2], s.detailBlend);
@@ -1796,7 +1797,7 @@ std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment
                     "DETAIL_BLEND_MODE=" + std::to_string(hasDetail ? s.detailMode : 0), Flag("DETAILTEXTURE", hasDetail), Flag("RIMLIGHT", s.rimLight && lit),
                     DefineValue("FLASHLIGHTDEPTHFILTERMODE", env.flashlight ? 1 : 0), Flag("FASTPATH_NOBUMP", fastPath), Flag("BLENDTINTBYBASEALPHA", blendTint),
                     Flag("WRITEWATERFOGTODESTALPHA", heightFog && env.waterFogToAlpha), Flag("PIXELFOGTYPE", heightFog), DefineValue("NUM_LIGHTS", env.dynamicLights),
-                    Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha), Flag("FLASHLIGHTSHADOWS", env.flashlight && env.flashlightShadows), Flag("PHONG_USE_EXPONENT_FACTOR", s.phongExponentFactor != 0) };
+                    Flag("WRITE_DEPTH_TO_DESTALPHA", env.depthToAlpha), Flag("FLASHLIGHTSHADOWS", env.flashlight && env.flashlightShadows), "PHONG_USE_EXPONENT_FACTOR=0" };
 
     SetCommonVertexConstants(r.vs);
     SetRegister(r.vs, 3, 0, 1, 0, 0);   // cFlexScale: no position deltas, the wrinkle weight unscaled
@@ -1813,9 +1814,7 @@ std::vector<ReferencePass> SkinReference(const GenericSpec& s, const Environment
     for (int i = 0; i < 6; i++)
         SetRegister(r.ps, 4 + i, env.noAmbient ? 0.0f : AmbientCube[i][0], env.noAmbient ? 0.0f : AmbientCube[i][1], env.noAmbient ? 0.0f : AmbientCube[i][2], 0);
     SetRegister(r.ps, 10, s.envmapFresnel, 0, 0, 0);
-    float exponent = -1.0f;
-    if (s.phongExponentFactor != 0) exponent = s.phongExponentFactor;
-    else if (s.phongExponent > 0) exponent = s.phongExponent;
+    const float exponent = s.phongExponent > 0 ? s.phongExponent : -1.0f;
     SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], exponent);
     SetReferencePixelLights(r.ps, env.dynamicLights);
     // SetReferencePixelLights writes c13 to c18; the skin shader keeps its lights at c20 to c25.
@@ -1955,8 +1954,9 @@ std::vector<ReferencePass> SpriteReference(const SpriteSpec& s)
     }
 }
 
-// DecalModulate has no source in the SDK. Our reading: the sprite shaders with the vertex colour and the constant colour,
-// without the light scale (the test's is 1), blended as destination times source twice, with fog fading toward grey.
+// DecalModulate has no source in the SDK. Our reading: the gamma-space sprite shaders (SRGB 0) with the vertex colour and the
+// constant colour, without the light scale (the test's is 1), blended as destination times source twice into a target without
+// sRGB conversion, with fog fading toward grey.
 struct DecalSpec
 {
     std::string name;
@@ -1984,18 +1984,18 @@ std::vector<ReferencePass> DecalReference(const DecalSpec& s)
     ReferencePass r;
     r.vsFile = "sprite_vs20.fxc";
     r.psFile = "sprite_ps2x.fxc";
-    r.vsDefines = { Flag("VERTEXCOLOR", s.vertexColor), "SRGB=1", "DOWATERFOG=0" };
-    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("VERTEXCOLOR", s.vertexColor), "CONSTANTCOLOR=1", "HDRTYPE=0", "SRGB=1", "SRGB_OUTPUT_ADAPTER=0", "HDRENABLED=0",
+    r.vsDefines = { Flag("VERTEXCOLOR", s.vertexColor), "SRGB=0", "DOWATERFOG=0" };
+    r.psDefines = { "CONVERT_TO_SRGB=0", Flag("VERTEXCOLOR", s.vertexColor), "CONSTANTCOLOR=1", "HDRTYPE=0", "SRGB=0", "SRGB_OUTPUT_ADAPTER=0", "HDRENABLED=0",
                     DefineValue("PIXELFOGTYPE", s.env.fog == Environment::Fog::Height ? 1 : 0) };
     SetCommonVertexConstants(r.vs);
-    SetRegister(r.ps, 0, Linear(s.color[0]), Linear(s.color[1]), Linear(s.color[2]), s.alpha);
+    SetRegister(r.ps, 0, s.color[0], s.color[1], s.color[2], s.alpha);
     SetRegister(r.ps, 1, 1.0f, 0, 0, 0);
     SetRegister(r.ps, 30, 1, LightmapScale, 1, 1);
     SetRegister(r.ps, 11, EyePos[0], EyePos[1], EyePos[2], 0);
     SetReferenceFog(r, s.env, 12, false);
     SetRegister(r.ps, 29, 0.5f, 0.5f, 0.5f, DestAlphaDepthScale);
-    r.textures.push_back({ 0, PoolBase + (unsigned(s.frame) % 2), true, false });
-    r.srgbTarget = true;
+    r.textures.push_back({ 0, PoolBase + (unsigned(s.frame) % 2), false, false });
+    r.srgbTarget = false;
     r.blend = g64::BlendMode::Modulate2x;
     r.alphaWrite = false;
     return { r };
@@ -3108,9 +3108,6 @@ int main(int argc, char** argv)
             s.phongExponentTexture = PoolDetail; s.detailBlend = 0.5f; s.expectBlend = BlendMode::Add; s.env.flashlight = true; s.env.flashlightShadows = true;
             specs.push_back(s);
             s = {}; s.name = "skin_phong_exponent_map"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.env.dynamicLights = 3;
-            specs.push_back(s);
-            s = {}; s.name = "skin_phong_exponent_factor"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponentTexture = PoolDetail; s.phongExponentFactor = 40.0f;
-            s.env.dynamicLights = 2;
             specs.push_back(s);
             s = {}; s.name = "skin_phong_four_lights_boost_tint"; s.vertexLit = true; s.bump = PoolBump; s.phong = true; s.phongExponent = 8.0f; s.phongBoost = 2.5f;
             s.phongTintSet = true; s.phongTint[0] = 1.0f; s.phongTint[1] = 0.5f; s.phongTint[2] = 0.3f; s.env.dynamicLights = 4;

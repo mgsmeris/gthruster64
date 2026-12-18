@@ -12,7 +12,7 @@ namespace
 enum WorldTwoTextureParam : size_t
 {
     BaseTexture, Frame, BaseTextureTransform, Albedo, SelfIllumTint, Detail, DetailFrame, DetailScale, DetailAlphaMaskBase,
-    BumpMap, BumpFrame, NoDiffuseBumpLighting, Alpha, AlphaTestReference, SeamlessScale,
+    BumpMap, BumpFrame, NoDiffuseBumpLighting, Alpha, SeamlessScale,
     // material flags
     Translucent, AlphaTest, Additive, NoCull, IgnoreZ, VertexColorFlag, VertexAlphaFlag, SelfIllum, BaseAlphaEnvmapMask,
     WorldTwoTextureParamCount
@@ -32,7 +32,6 @@ const ParamDesc kParams[] = {
     { "bumpframe", ParamType::Int, {} },
     { "nodiffusebumplighting", ParamType::Bool, {} },
     { "alpha", ParamType::Float, { 1, 0, 0, 0 } },
-    { "alphatestreference", ParamType::Float, {} },
     { "seamless_scale", ParamType::Float, {} },
     { "translucent", ParamType::Bool, {} },
     { "alphatest", ParamType::Bool, {} },
@@ -65,6 +64,7 @@ bool IsValidCombo(const ComboPacker& c)
     return c.Get(AxisDetailAlphaMask) != 0 && c.Get(AxisVertexColor) == 0;
 }
 
+// The stock shader has no $alphatestreference: an alpha-tested material always uses BaseShader's default reference.
 constexpr float DefaultAlphaTestReference = 0.7f;
 
 class WorldTwoTextureShader final : public IShader
@@ -120,8 +120,7 @@ public:
 
         WorldTwoTextureMaterial& m = InitConstants<WorldTwoTextureMaterial>(pass);
         m.common.tint = { 1.0f, 1.0f, 1.0f, p[Alpha].v[0] };
-        const float reference = p[AlphaTestReference].v[0];
-        pass.alphaTestReference = alphaTest ? (reference > 0.0f ? reference : DefaultAlphaTestReference) : 0.0f;
+        pass.alphaTestReference = alphaTest ? DefaultAlphaTestReference : 0.0f;
         m.common.alphaParams.x = pass.alphaTestReference;
         m.common.alphaParams.w = alphaTest ? 1.0f : 0.0f;
         for (int c = 0; c < 3; c++)

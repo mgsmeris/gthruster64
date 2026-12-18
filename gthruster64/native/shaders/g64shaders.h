@@ -151,6 +151,8 @@ struct PassState
     bool depthEqual = false;       // the depth test passes only at equal depth (an alpha-tested flashlight pass)
     bool alphaWrite = false;
     bool decalDepthBias = false;   // the stock decal polygon offset: the surface draws in front of the one it lies on
+    bool gammaTarget = false;      // the pass writes and blends gamma values: bind the target's non-sRGB view (the stock
+                                   // pass turns sRGB writes off, as sa12 does for D3DRS_SRGBWRITEENABLE 0)
     FogMode fog = FogMode::FogColor;
 };
 

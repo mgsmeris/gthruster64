@@ -113,6 +113,13 @@ VertexLitGeneric: the flashlight pass of materials with a cubemap, self-illum or
 envmap sphere legacy, cloak, sheen, emissive blend, distance alpha, compressed vertex normals (the renderer decompresses), morph targets; all stock shaders without a class (a 16 bit integer HDR sky texture,
 UnlitTwoTexture, SubRect, ...). The list of what round 6 ported and did not port is below.
 
+Parameters that GMod's `stdshader_dx9.dll` has and the SDK does not (section 2.6), or SDK ones that were missed: a material that
+changes one falls back. VertexLitGeneric / UnlitGeneric (all three programs): `$linearwrite`, `$vertexalphatest`, `$ambientonly`,
+`$treesway`, `$envmaplightscale`, `$notint`, `$allowdiffusemodulation 0`, `$phongdisablehalflambert`, `$phongalbedoboost` other than 1,
+`$envmapfresnelminmaxexp`, `$fleshinteriorenabled`. LightmappedGeneric / WorldVertexTransition: `$envmaplightscale`, `$addbumpmaps`,
+`$pointsamplemagfilter`. Water: `$flowmap`, `$lightmapwaterfog`, `$forceenvmap`, `$waterblendfactor` other than 1. Refract:
+`$localrefract`. SpriteCard: `$orientation` 3 and 4, `$aimatcamera`.
+
 Ported in round 2: LightmappedGeneric / WorldVertexTransition normal maps (diffuse bump over three lightmaps, self-shadowed
 bump, second normal map blended by vertex alpha, bump mask, normal map alpha as envmap mask, `$basetexturenoenvmap`,
 `$basetexture2noenvmap`, `$bumptransform`, `$bumptransform2`, light warp, `$ssbump` detail modes 10 and 11, `$albedo`
@@ -189,11 +196,15 @@ Ported in round 6 (all in `gthruster64/native/shaders`; every port has cases in 
   ours does the same; the bump shader divides by w. The skin program's wrinkle textures moved to slots 4, 5, 6 and 11 so that slots 10, 12 and 15 stay the
   flashlight's. Round 4's flashlight rules (section 2.5) apply unchanged.
 - DecalModulate (`Program::DecalModulate`, `shader_decal_modulate.cpp`): `$basetexture`, `$frame`, `$color`, `$alpha`, `$vertexcolor`. The SDK has no source for it
-  (it is one of the shaders that exist only in the DLL, section 1), so this is our reading of how the engine draws it, not a port: the sprite shaders' arithmetic
-  (texture times vertex colour times constant colour, sRGB) without the light scale, blend `Modulate2x` (destination colour times source colour, so 0.5 leaves the
-  target alone), fog toward grey 0.5 (`FogMode::Grey`, `drawState.w` 2), no depth write, the decal depth bias, no alpha write, no culling. The 4 cases (`decal_modulate_*`)
-  compare against the stock sprite shaders with those states; they prove the arithmetic and the state we chose, not that GMod's DLL does the same. Check the
-  result in game against a stock decal (blood, scorches) before trusting it; if it differs, only `shader_decal_modulate.cpp` and its HLSL change.
+  (it is one of the shaders that exist only in the DLL, section 1), so this is our reading of how the engine draws it, not a port: the gamma-space sprite shaders'
+  arithmetic (texture read without sRGB conversion, times the raw vertex colour, times the raw constant colour) without the light scale, blend `Modulate2x`
+  (destination colour times source colour, twice) into the target's non-sRGB view (`PassState.gammaTarget`), fog toward grey 0.5 (`FogMode::Grey`, `drawState.w` 2),
+  no depth write, the decal depth bias, no alpha write, no culling. Gamma space is required, not a guess: the modulate texel 0.5 (128) must leave the target as it
+  is, and twice destination times source only does that when neither side is linearised (an sRGB read and blend turn 128 into 0.43 and darken the whole decal
+  quad). The stock DLL draws it with `vertexlit_and_unlit_generic_vs20` (with the `TREESWAY` combo) and `decalmodulate_ps20b` (2 static x 2 dynamic combos), so the
+  stock pixel shader has one static combo more than ours (probably vertex alpha, not verified). The 4 cases (`decal_modulate_*`) compare against the gamma-space
+  stock sprite shaders with those states; they prove the arithmetic and the state we chose, not that GMod's DLL does the same. Check the result in game against
+  a stock decal (blood, scorches) before trusting it; if it differs, only `shader_decal_modulate.cpp` and its HLSL change.
 
 Not started or not finished in round 6: UnlitTwoTexture, SubRect, the 16 bit integer HDR sky, morph targets, and the ones listed under not ported above.
 
@@ -218,6 +229,11 @@ What g64render must follow after round 6 (ABI changes, `abi/g64_abi.h` and `g64s
    `VertexWrinkle` (`1u << 12`): a float at TEXCOORD3.
 8. `PrepareFlashlight` now returns passes of the bump and skin programs: nothing new in the root signature, but `PlanDraw` of those passes needs the draw's
    `DrawVariant` (skinned) as for the first pass. The flashlight pass of the skin program binds its textures at the same fixed slots (t10, t12, t15).
+9. `PassState.gammaTarget` (added in the review of round 6): draw the pass into the colour target's non-sRGB view, so the shader's output and the blend stay
+   in gamma space, as sa12 does for `D3DRS_SRGBWRITEENABLE` 0. Only DecalModulate sets it. A renderer that ignores it draws every modulate decal too dark.
+10. The skin program lost its `PHONG_USE_EXPONENT_FACTOR` axis (GMod's DLL has neither `$phongexponentfactor` nor that combo, section 2.6), so its combo keys
+   changed; the renderer takes them from `Prepare` as before. `$tintreplacesbasecolor` was a name the stock DLL does not have: the parameter is
+   `$blendtintcoloroverbase`, and only VertexLitGeneric reads it.
 
 ### 2.5 What g64render must submit for the flashlight pass
 
@@ -279,6 +295,35 @@ is a pixel shader written for the test from the stock vertex shader (`lightmappe
 `DoFlashlight`, so those cases prove the port against that reading, not against the stock pixel shader. The shadow depth path
 is the stock ATI one (manual compare, no hardware filtering); the NVIDIA hardware PCF path is not ported.
 
+### 2.6 Checked against GMod's stock `stdshader_dx9.dll` (review of round 6)
+
+The parameter tables of the stock DLL are static `ShaderParamInfo_t` arrays in `.data` (name, help, type, default, flags; 48 bytes
+each), read with `pefile` from `bin/win64/stdshader_dx9.dll`; the combo counts come from the headers of the stock `.vcs` files in
+`garrysmod/garrysmod_dir.vpk` (`shaders/fxc/*.vcs`, version 6: total and dynamic combo counts). The SDK counts come from the
+`// STATIC:` and `// DYNAMIC:` lines of the `.fxc` files for ps20b / vs20.
+
+- Every parameter name of our tables exists in the stock table of its shader, or is a material flag or a base shader parameter, except
+  the ones corrected: `$tintreplacesbasecolor` (stock: `$blendtintcoloroverbase`, VertexLitGeneric only) and `$phongexponentfactor` (not in
+  GMod). VertexLitGeneric has no `$hdrcolorscale` and no `$gammacolorread` (UnlitGeneric has both), WorldVertexTransition no `$alpha2` and
+  no `$alphatestreference`, WorldTwoTextureBlend no `$alphatestreference`: ours now ignores those where the stock shader does. Eyes has
+  no `$cloakpassenabled`; ours only falls back when a material sets it, which costs nothing in look.
+- GMod additions (the fallback list of section 2.3): VertexLitGeneric `$phongalbedoboost`, `$phongdisablehalflambert`,
+  `$envmapfresnelminmaxexp` [0 1 2], `$notint`, `$allowdiffusemodulation` 1, `$envmaplightscale`, `$treesway` and its 15 companions (also
+  UnlitGeneric); LightmappedGeneric `$envmaplightscale`, `$addbumpmaps`, `$pointsamplemagfilter`, `$phong` with `$phongexponent2` and the
+  key-light phong set (not examined); Water the CS:GO flow map set, `$lightmapwaterfog`, `$forceenvmap`, `$waterblendfactor`; Refract
+  `$localrefract`, `$localrefractdepth`; SpriteCard `$aimatcamera`, `$orientationmatrix`, `$useinstancing`.
+- Combo counts, stock against SDK (static x dynamic): equal for lightmappedgeneric_ps20b / vs20, vertexlit_and_unlit_generic_ps20b,
+  sprite, spritecard_ps20b, refract, eyes, eye_refract, sky, sky_hdr_compressed_rgbs, worldtwotextureblend. Different:
+  skin_ps20b 86016 x 80 against 43008 x 160 (GMod adds the static `PHONG_HALFLAMBERT`, set from `$phongdisablehalflambert` and on
+  by default: the disassembly of the combo setup reads one parameter's integer as `value == 0` when it is defined and takes 1 otherwise,
+  the parameter index being inferred to be that one, and drops the dynamic `PHONG_USE_EXPONENT_FACTOR`);
+  vertexlit_and_unlit_generic_bump_ps20b 43008 static against 21504 (one more static axis, probably `CUBEMAP_SPHERE_LEGACY`, whose
+  `$envmapsphere` already falls back); vertexlit_and_unlit_generic_vs20 1536 static against 512 (`TREESWAY` 0..2); spritecard_vs20
+  5 dynamic against 3 (orientations 0..4); water_ps20b 3072 static against 128, water_vs20 32 against 4, watercheap_ps20b 384 against 96.
+- Not checked and still assumed: what the extra water and cheap water combos do when their parameters are not set (they could change
+  the default water look; nothing in the parameter defaults says so), and whether GMod's skin shader computes the envmap fresnel
+  from `$envmapfresnelminmaxexp` (materials that set it fall back).
+
 ## 3. Test
 
 `test/g64shaderstest.cpp` draws every case twice on the WARP adapter into a 64x64 target and compares in 8 bit:
@@ -307,7 +352,7 @@ UnlitGeneric / VertexLitGeneric: all of the above environment variants, 1 to 3 d
 directional) with half lambert, static vertex light, skinning with envmap lit and unlit, detail blend modes 2 to 9;
 VertexLitGeneric normal maps (`bump_*`, 26 cases: 0 to 4 lights, half lambert, no ambient, envmap, normal map alpha mask,
 self-illum and fresnel, light warp, detail modes 1 to 6, blend tint, alpha test, skinning, fog / depth / HDR / water alpha);
-phong (`skin_*`, 18 cases: exponent constant, map and factor, boost and tint, albedo tint map, fresnel ranges, phong warp,
+phong (`skin_*`, 17 cases: exponent constant and map, boost and tint, albedo tint map, fresnel ranges, phong warp,
 diffuse warp, base alpha and inverted masks, envmap fresnel, rim light with and without mask, self-illum fresnel, detail,
 blend tint, no ambient, skinning with fog / depth alpha / HDR, alpha test); flashlight (`flash_generic_*`, 6 cases:
 plain, shadows, translucent with no lambert, detail with fog and shadows, skinned with alpha and depth, alpha test ignoring the
@@ -320,6 +365,8 @@ transforms with fog and depth alpha, additive with height fog, HDR lightmap; bit
 two bump cases with a worst difference of 1.
 Round 6 added (all bit identical except the water note above): water (`water_*`, 16 cases), refract (15), eyes (4) and eye refract (6), HDR sky (`skyhdr_*`, 4),
 skin wrinkle (`skin_wrinkle_*`, 3), the flashlight of the bump and skin programs (`bump_flashlight*` and `skin_flashlight*`, 8), DecalModulate (`decal_modulate_*`, 4, against our
-reading, section 2.3). The run has 213 cases, all pass.
+reading, section 2.3). The run had 213 cases, all passing; the review of round 6 removed `skin_phong_exponent_factor` (212 cases) and changed the
+references of `vertexlit_hdr_envmap` and `bump_fog_depth_hdr` (VertexLitGeneric ignores `$hdrcolorscale`) and of `decal_modulate_*` (gamma space). That
+build and run is still to be done; the pack sizes quoted above predate it (the skin pixel shaders halve).
 A deliberate 10% error in one reference constant was caught by 5 cases in round 1, so the comparison is sensitive.
 The lightmap offset of the test quad is large enough that the three bumped lightmap samples differ.

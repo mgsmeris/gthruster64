@@ -5,7 +5,7 @@
 //
 // Static combos (compile-time defines): SKINNING, CUBEMAP, SELFILLUM, SELFILLUMFRESNEL, LIGHTWARPTEXTURE,
 // PHONGWARPTEXTURE, DETAILTEXTURE, RIMLIGHT, FASTPATH_NOBUMP,
-// PHONG_USE_EXPONENT_FACTOR, WRINKLEMAP, FLASHLIGHT (the flashlight alone lights the model, with its own phong highlight). The detail blend mode, $blendtintbybasealpha and the alpha test are material
+// WRINKLEMAP, FLASHLIGHT (the flashlight alone lights the model, with its own phong highlight). The detail blend mode, $blendtintbybasealpha and the alpha test are material
 // constants, which keeps the number of shaders down.
 //========= Copyright Valve Corporation, All rights reserved. ============//
 #include "g64_lighting.hlsli"
@@ -119,10 +119,6 @@ VsOutput VSMain(VsInput v)
     o.tangentSpaceRow2 = float3(worldTangentS.z, worldTangentT.z, worldNormal.z);
     return o;
 }
-
-// The stock shaders compile pow to exp(y * log(x)), where Direct3D 9 defines 0 * infinity as 0: a zero
-// exponent gives 1 even for a zero base.
-float PowDirect3D9(float x, float y) { return y == 0.0f ? 1.0f : pow(x, y); }
 
 // common_vertexlitgeneric_dx9.h Fresnel with ranges, and Fresnel4
 float FresnelRanges(float3 normal, float3 eyeDir, float3 ranges)
@@ -262,11 +258,7 @@ float4 PSMain(VsOutput i) : SV_Target0
 #else
     float4 specularExponentMap = g_specularExponent.Sample(g_specularExponentSampler, i.baseDetailUv.xy);
     rimMask = lerp(1.0f, specularExponentMap.a, g_material.rimControl.x);
-#if PHONG_USE_EXPONENT_FACTOR
-    specularExponent = 1.0f + g_material.specularExponent.x * specularExponentMap.r;
-#else
     specularExponent = g_material.specularExponent.x >= 0.0f ? g_material.specularExponent.x : 1.0f + 149.0f * specularExponentMap.r;
-#endif
     specularTint = lerp(float3(1, 1, 1), baseColor.rgb, specularExponentMap.g);
     specularTint = g_material.specularTintRimExponent.x >= 0.0f ? g_material.specularTintRimExponent.xyz : specularTint;
 #endif
@@ -322,7 +314,7 @@ float4 PSMain(VsOutput i) : SV_Target0
 #if SELFILLUMFRESNEL
         // The fresnel term uses the vertex normal, not the one of the normal map.
         float3 vertexNormal = normalize(float3(i.tangentSpaceRow0.z, i.tangentSpaceRow1.z, i.tangentSpaceRow2.z));
-        float selfIllumFresnel = pow(saturate(dot(vertexNormal, eyeDir)), g_material.selfIllumFresnel.z) * g_material.selfIllumFresnel.x +
+        float selfIllumFresnel = PowDirect3D9(saturate(dot(vertexNormal, eyeDir)), g_material.selfIllumFresnel.z) * g_material.selfIllumFresnel.x +
                                  g_material.selfIllumFresnel.y;
         diffuseComponent = lerp(diffuseComponent, g_material.selfIllumTintDetailBlend.rgb * albedo * g_material.selfIllumFresnel.w,
                                 baseColor.a * saturate(selfIllumFresnel));

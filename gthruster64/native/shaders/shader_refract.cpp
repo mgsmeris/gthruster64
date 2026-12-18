@@ -17,6 +17,7 @@ enum RefractParam : size_t
     RefractAmount, RefractTint, NormalMap, NormalMap2, BumpFrame, BumpFrame2, BumpTransform, BumpTransform2, BlurAmount, FadeOutOnSilhouette,
     Envmap, EnvmapFrame, EnvmapTint, EnvmapContrast, EnvmapSaturation, RefractTintTexture, RefractTintTextureFrame, NoWriteZ, Masked,
     VertexColorModulate, ForceAlphaWrite, BaseTexture, Frame, Alpha,
+    LocalRefract,   // GMod's local refraction, not ported: a material that sets it is not prepared
     // material flags
     AlphaTest, VertexAlphaFlag, Additive, NoCull, IgnoreZ, Model,
     RefractParamCount
@@ -47,6 +48,7 @@ const ParamDesc kParams[] = {
     { "basetexture", ParamType::Texture, {} },
     { "frame", ParamType::Int, {} },
     { "alpha", ParamType::Float, { 1, 0, 0, 0 } },
+    { "localrefract", ParamType::Bool, {} },
     { "alphatest", ParamType::Bool, {} },
     { "vertexalpha", ParamType::Bool, {} },
     { "additive", ParamType::Bool, {} },
@@ -98,7 +100,7 @@ public:
     {
         const bool masked = p[Masked].v[0] != 0;
         const int blur = std::clamp(int(p[BlurAmount].v[0]), 0, MaxBlur);
-        if (!config.srgbWrite || p[NormalMap].texture == 0 || p[AlphaTest].v[0] != 0 || (masked && blur != 0))
+        if (!config.srgbWrite || p[NormalMap].texture == 0 || p[AlphaTest].v[0] != 0 || (masked && blur != 0) || p[LocalRefract].v[0] != 0)
             return false;
 
         const bool envmap = p[Envmap].texture != 0;
