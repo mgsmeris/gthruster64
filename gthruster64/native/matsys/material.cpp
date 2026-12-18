@@ -110,7 +110,7 @@ bool Material::setSource(std::unique_ptr<VmtDoc> source) {
     source_ = std::move(source);
     precachedVars_ = buildVars();
     precached_ = precachedVars_;
-    if (precached_) buildProxies();
+    ensureProxies();
     return precachedVars_;
 }
 
@@ -303,11 +303,13 @@ void Material::SetShader(const char* shaderName) {
 void Material::Refresh() {
     Uncache(false);
     Precache();
+    ensureProxies();
 }
 
 void Material::RefreshPreservingMaterialVars() {
     Uncache(true);
     Precache();
+    ensureProxies();
 }
 
 void Material::DeleteIfUnreferenced() {
@@ -316,12 +318,18 @@ void Material::DeleteIfUnreferenced() {
 
 void Material::buildProxies() {
     if (source_) proxies_.build(dict_.proxyHost(), this, name_, *source_);
+    proxiesBuilt_ = true;
+}
+
+void Material::ensureProxies() {
+    if (precachedVars_ && !proxiesBuilt_) buildProxies();
 }
 
 void Material::Uncache(bool preserveVars) {
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     renderState_.reset();
     proxies_.release();
+    proxiesBuilt_ = false;
     if (!preserveVars) {
         releasePublishedVars();
         vars_.clear();
@@ -336,7 +344,6 @@ void Material::Precache() {
     precached_ = precachedVars_;
     if (precached_ && !renderState_)
         if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
-    if (precached_ && proxies_.empty()) buildProxies();
 }
 
 bool Material::IsTranslucent() {

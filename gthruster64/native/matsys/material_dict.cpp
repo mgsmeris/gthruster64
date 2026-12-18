@@ -14,6 +14,8 @@ constexpr uint16_t kMaxVarSymbols = 0xFFFE;
 constexpr const char kErrorMaterialName[] = "___error";
 constexpr const char kErrorMaterialVmt[] = "\"Wireframe\"\n{\n\t\"$color\" \"[1 0 1]\"\n}\n";
 constexpr const char kErrorGroup[] = "Other";
+// TEXTURE_GROUP_OTHER, the group stock CreateMaterial gives every material it makes (RVA 0x19B83).
+constexpr const char kManualGroup[] = "Other textures";
 
 bool isUncName(std::string_view name) {
     return name.size() >= 2 && name[0] == '/' && name[1] == '/' && !(name.size() >= 3 && name[2] == '/');
@@ -100,11 +102,12 @@ Material* MaterialDict::create(std::string_view name, std::unique_ptr<VmtDoc> so
     NormalizedName key;
     if (!NormalizeName(name, key)) return nullptr;
     key.manual = true;
-    const uint32_t found = names_.find(key);
-    if (found != NameTable::kNotFound) return slots_[found].get();
-    auto material = std::make_unique<Material>(*this, std::string(key.view()), kErrorGroup, true);
+    const bool taken = names_.find(key) != NameTable::kNotFound;
+    auto material = std::make_unique<Material>(*this, std::string(key.view()), kManualGroup, true);
     material->setSource(std::move(source));
-    return add(std::move(material), key);
+    Material* added = add(std::move(material), key);
+    if (added && taken) ++shadowed_;
+    return added;
 }
 
 Material* MaterialDict::findManual(std::string_view name) const {
@@ -164,11 +167,28 @@ uint16_t MaterialDict::varSymbol(std::string_view name, bool create) {
     return symbol;
 }
 
+bool MaterialDict::passNameOn(const NormalizedName& key, MaterialHandle from) {
+    if (shadowed_ == 0) return false;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const Material* other = slots_[i].get();
+        if (i == from || !other || other->IsManuallyCreated() != key.manual || other->nameString() != key.view()) continue;
+        names_.assign(key, static_cast<uint32_t>(i));
+        --shadowed_;
+        return true;
+    }
+    return false;
+}
+
 void MaterialDict::destroy(Material* material) {
     if (!material || material == error_) return;
     const MaterialHandle handle = material->handle();
     if (handle >= slots_.size() || slots_[handle].get() != material) return;
-    names_.erase(keyOf(material->nameString(), material->IsManuallyCreated()));
+    const NormalizedName key = keyOf(material->nameString(), material->IsManuallyCreated());
+    if (names_.find(key) != handle) {
+        if (shadowed_ > 0) --shadowed_;
+    } else if (!passNameOn(key, handle)) {
+        names_.erase(key);
+    }
     slots_[handle].reset();
     freeHandles_.push_back(handle);
     --live_;

@@ -72,6 +72,8 @@ void RenderContext::SetPIXMarker(unsigned long color, const char* name) { api_.S
 void RenderContext::Bind(IMaterial* material, void* proxyData) {
     Material* target = materialOf(material);
     // Proxies change the material's variables for this bind, before the shader reads them in its dynamic pass.
+    target->Precache();
+    target->ensureProxies();
     if (target->HasProxy()) target->CallBindProxy(proxyData);
     immediate_.bind(*target);
 }

@@ -4,6 +4,9 @@
 // five GMod-only slots at the end (docs/gmod-materialsystem.md section 5): 199 slots, 0..198. The class-internal slots of
 // CMatRenderContext after 198 are called only inside the material system and are not part of this interface.
 // The SDK's types are used for everything but IMaterial and ITexture, which are the ones of this folder.
+// The overloads stay in SDK declaration order; MSVC lays each overload group out reversed, as the stock CMatRenderContext
+// vtable (RVA 0xB5190) shows: slot 21 is LoadMatrix(matrix3x4_t), slot 103 the six-argument PushRenderTargetAndViewport
+// and slot 106 the one without arguments. The numbers in the comments are the slots, not the declaration order.
 #pragma once
 #include <cstdarg>
 
@@ -36,14 +39,14 @@ public:
     virtual void MatrixMode( MaterialMatrixMode_t matrixMode) = 0;   // 18
     virtual void PushMatrix( void) = 0;   // 19
     virtual void PopMatrix( void) = 0;   // 20
-    virtual void LoadMatrix( ::VMatrix const& matrix) = 0;   // 21
-    virtual void LoadMatrix( matrix3x4_t const& matrix) = 0;   // 22
-    virtual void MultMatrix( ::VMatrix const& matrix) = 0;   // 23
-    virtual void MultMatrix( matrix3x4_t const& matrix) = 0;   // 24
-    virtual void MultMatrixLocal( ::VMatrix const& matrix) = 0;   // 25
-    virtual void MultMatrixLocal( matrix3x4_t const& matrix) = 0;   // 26
-    virtual void GetMatrix( MaterialMatrixMode_t matrixMode, ::VMatrix *matrix) = 0;   // 27
-    virtual void GetMatrix( MaterialMatrixMode_t matrixMode, matrix3x4_t *matrix) = 0;   // 28
+    virtual void LoadMatrix( ::VMatrix const& matrix) = 0;   // 22
+    virtual void LoadMatrix( matrix3x4_t const& matrix) = 0;   // 21
+    virtual void MultMatrix( ::VMatrix const& matrix) = 0;   // 24
+    virtual void MultMatrix( matrix3x4_t const& matrix) = 0;   // 23
+    virtual void MultMatrixLocal( ::VMatrix const& matrix) = 0;   // 26
+    virtual void MultMatrixLocal( matrix3x4_t const& matrix) = 0;   // 25
+    virtual void GetMatrix( MaterialMatrixMode_t matrixMode, ::VMatrix *matrix) = 0;   // 28
+    virtual void GetMatrix( MaterialMatrixMode_t matrixMode, matrix3x4_t *matrix) = 0;   // 27
     virtual void LoadIdentity( void) = 0;   // 29
     virtual void Ortho( double left, double top, double right, double bottom, double zNear, double zFar) = 0;   // 30
     virtual void PerspectiveX( double fovx, double aspect, double zNear, double zFar) = 0;   // 31
@@ -118,10 +121,10 @@ public:
     virtual void GetWindowSize( int &width, int &height) const = 0;   // 100
     virtual void DrawScreenSpaceRectangle( IMaterial *pMaterial, int destx, int desty, int width, int height, float src_texture_x0, float src_texture_y0, float src_texture_x1, float src_texture_y1, int src_texture_width, int src_texture_height, void *pClientRenderable = nullptr, int nXDice = 1, int nYDice = 1) = 0;   // 101
     virtual void LoadBoneMatrix( int boneIndex, const matrix3x4_t& matrix) = 0;   // 102
-    virtual void PushRenderTargetAndViewport() = 0;   // 103
-    virtual void PushRenderTargetAndViewport( ITexture *pTexture) = 0;   // 104
-    virtual void PushRenderTargetAndViewport( ITexture *pTexture, int nViewX, int nViewY, int nViewW, int nViewH) = 0;   // 105
-    virtual void PushRenderTargetAndViewport( ITexture *pTexture, ITexture *pDepthTexture, int nViewX, int nViewY, int nViewW, int nViewH) = 0;   // 106
+    virtual void PushRenderTargetAndViewport() = 0;   // 106
+    virtual void PushRenderTargetAndViewport( ITexture *pTexture) = 0;   // 105
+    virtual void PushRenderTargetAndViewport( ITexture *pTexture, int nViewX, int nViewY, int nViewW, int nViewH) = 0;   // 104
+    virtual void PushRenderTargetAndViewport( ITexture *pTexture, ITexture *pDepthTexture, int nViewX, int nViewY, int nViewW, int nViewH) = 0;   // 103
     virtual void PopRenderTargetAndViewport( void) = 0;   // 107
     virtual void BindLightmapTexture( ITexture *pLightmapTexture) = 0;   // 108
     virtual void CopyRenderTargetToTextureEx( ITexture *pTexture, int nRenderTargetID, Rect_t *pSrcRect, Rect_t *pDstRect = nullptr) = 0;   // 109

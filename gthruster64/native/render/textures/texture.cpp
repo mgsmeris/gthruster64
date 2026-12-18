@@ -392,6 +392,9 @@ void TextureSystem::stepMip(Texture& texture, int mip) {
     if (before != 0 && before >= config_.frameUploadBudget && !loading_.load(std::memory_order_relaxed)) {
         frameBytes_.fetch_sub(bytes, std::memory_order_relaxed);
         deferredCount_.fetch_add(1);
+        // The deferred step counts as a pending job until it runs again, so sweep() cannot free the texture while
+        // deferred_ still points at it (it may be released and marked dead meanwhile).
+        texture.pendingJobs_.fetch_add(1);
         std::lock_guard<std::mutex> lock(deferredMutex_);
         deferred_.push_back({&texture, mip});
         return;
@@ -412,11 +415,10 @@ void TextureSystem::beginFrame(uint64_t frame) {
         resume.swap(deferred_);
     }
     // The budget lets a few of them through; the rest are deferred again by their own job.
+    // Each carries the pending job count stepMip took when it deferred it; the job's runStep gives it back.
     for (const Deferred& item : resume) {
-        item.texture->pendingJobs_.fetch_add(1);
         item.texture->job_ = {this, item.texture, StepMip, item.mip};
         config_.core->Submit(&TextureSystem::runJob, &item.texture->job_, priorityFor(*item.texture), nullptr);
-        item.texture->pendingJobs_.fetch_sub(1);
     }
     pump();
 }

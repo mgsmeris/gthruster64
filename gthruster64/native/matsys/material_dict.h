@@ -36,8 +36,9 @@ public:
     Material* find(std::string_view name, std::string_view textureGroup, bool complain);
 
     // CreateMaterial: a manual material from an already built document. The name is looked up with the manual
-    // flag, so "!name" in find() reaches it. Replaces nothing: a second material with the same name returns
-    // the first.
+    // flag, so "!name" in find() reaches it. Always a new material, as stock (RVA 0x19B70 constructs one and
+    // inserts it into a tree that keeps duplicates, 0x12FE0): a name already taken stays with the first material,
+    // the new one is reached by its pointer and the material list, and takes the name over when the first goes.
     Material* create(std::string_view name, std::unique_ptr<VmtDoc> source);
     // The manual material of this name, or null; nothing is loaded and the missing list is untouched (FindProceduralMaterial).
     Material* findManual(std::string_view name) const;
@@ -76,6 +77,8 @@ public:
 private:
     Material* add(std::unique_ptr<Material> material, const NormalizedName& key);
     void noteMissing(const NormalizedName& key);
+    // Gives the name `from` holds to a live material of the same name, if `from` shadows one; false when none does.
+    bool passNameOn(const NormalizedName& key, MaterialHandle from);
 
     VmtFileSource& files_;
     const ShaderCatalog& shaders_;
@@ -84,6 +87,8 @@ private:
     NameTable names_;
     NameTable missingNames_;
     std::vector<std::unique_ptr<Material>> slots_;
+    // Live materials whose name is held by another material (a second CreateMaterial of a name).
+    size_t shadowed_ = 0;
     std::vector<MaterialHandle> freeHandles_;
     std::vector<std::string> missing_;
     std::unordered_map<std::string, uint16_t> varSymbols_;

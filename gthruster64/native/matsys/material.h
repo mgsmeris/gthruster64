@@ -48,6 +48,10 @@ public:
     // Proxies run, in the order added, every time the material is bound. The material gives each back to its factory
     // when it is destroyed. `factory` made the proxy and stays alive for as long as the material does.
     void addProxy(IMaterialProxy* proxy, IMaterialProxyFactory* factory) { proxies_.add(proxy, factory); }
+    // Makes the proxies of the .vmt once after the vars are ready; a no-op until the material is uncached again. Game thread
+    // only: the factory and every proxy's Init are client.dll code that may reach Lua, and the game thread iterates the
+    // proxies at each bind. Precache does not make them, since the render thread precaches materials as it draws.
+    void ensureProxies();
     ~Material();
     bool useFallbackShader(std::string_view shaderName);
     bool shaderReady() const { return renderState_ != nullptr; }
@@ -210,6 +214,7 @@ private:
     bool error_ = false;
     bool precached_ = false;
     bool precachedVars_ = false;
+    bool proxiesBuilt_ = false;   // game thread
     bool preloaded_ = false;
     bool suppressed_ = false;
     bool debugTrace_ = false;

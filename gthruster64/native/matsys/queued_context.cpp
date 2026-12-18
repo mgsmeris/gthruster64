@@ -372,7 +372,8 @@ void QueuedRenderContext::SetPIXMarker(unsigned long color, const char* name) {
 
 void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
     if (!material.IsPrecached()) sync([&material](RenderContext&) { material.Precache(); });
-    // Proxies run here, on the game thread, before the variables are copied for this draw.
+    // Proxies are made and run here, on the game thread, before the variables are copied for this draw.
+    material.ensureProxies();
     if (material.HasProxy()) material.CallBindProxy(proxyData);
 
     const uint32_t changeId = material.GetChangeID();

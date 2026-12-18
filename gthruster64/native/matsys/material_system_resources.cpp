@@ -150,8 +150,11 @@ bool MaterialSystem::UsingFastClipping() { return hardware_ && hardware_->UseFas
 int MaterialSystem::StencilBufferBits() { return hardware_ ? hardware_->StencilBufferBits() : 0; }
 
 // ---- materials
+// The calls that uncache, precache or reload materials in bulk first wait for the render queue, as stock Lock() does in queued
+// mode: the render thread reads a material's vars and shader state while it draws the frames in flight.
 
 void MaterialSystem::UncacheAllMaterials() {
+    waitForRenderQueue();
     forEachMaterial([](Material& material, void*) { material.Uncache(false); }, nullptr);
 }
 
@@ -159,6 +162,7 @@ void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
     struct Request {
         bool recompute;
     } request{recomputeStateSnapshots};
+    waitForRenderQueue();
     forEachMaterial(
         [](Material& material, void* context) {
             if (material.GetReferenceCount() <= 0) material.Uncache(static_cast<Request*>(context)->recompute);
@@ -167,6 +171,7 @@ void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
 }
 
 void MaterialSystem::CacheUsedMaterials() {
+    waitForRenderQueue();
     forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.Precache(); }, nullptr);
 }
 
@@ -175,6 +180,7 @@ void MaterialSystem::ReloadTextures() {
 }
 
 void MaterialSystem::ReloadMaterials(const char* subString) {
+    waitForRenderQueue();
     forEachMaterial(
         [](Material& material, void* context) {
             const char* filter = static_cast<const char*>(context);
@@ -185,6 +191,7 @@ void MaterialSystem::ReloadMaterials(const char* subString) {
 
 void MaterialSystem::ReloadFilesInList(IFileList* filesToReload) {
     if (!backend_ || !filesToReload) return;
+    waitForRenderQueue();
     forEachMaterial(
         [](Material& material, void* context) {
             const std::string path = std::string("materials/") + material.GetName() + ".vmt";
@@ -194,7 +201,7 @@ void MaterialSystem::ReloadFilesInList(IFileList* filesToReload) {
 }
 
 // Both calls take the tree over, as the stock ones do: the material keeps it (here: reads it into its own document and frees it), and
-// FindProceduralMaterial frees it when the material is already there. A second CreateMaterial of a name returns the first material.
+// FindProceduralMaterial frees it when the material is already there. A second CreateMaterial of a name makes a second material, as stock.
 IMaterial* MaterialSystem::CreateMaterial(const char* materialName, KeyValues* vmtKeyValues) {
     if (!backend_ || !vmtKeyValues) {
         DeleteKeyValues(vmtKeyValues);

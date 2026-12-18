@@ -378,6 +378,12 @@ void testMaterials() {
     Material* manual = dict.create("MyMaterial", std::move(doc));
     CHECK(manual && manual->IsManuallyCreated() && dict.find("!mymaterial", "x", true) == manual);
     CHECK(dict.find("mymaterial", "x", false) == dict.errorMaterial());      // the manual flag is part of the key
+    auto docAgain = std::make_unique<VmtDoc>();
+    docAgain->parseOwned(std::vector<char>{'"', 'U', 'n', 'l', 'i', 't', 'G', 'e', 'n', 'e', 'r', 'i', 'c', '"', '{', '}'});
+    Material* again = dict.create("MyMaterial", std::move(docAgain));       // stock makes a second material of the name
+    CHECK(again && again != manual && dict.find("!mymaterial", "x", true) == manual);
+    manual->DeleteIfUnreferenced();
+    CHECK(dict.find("!mymaterial", "x", true) == again);                     // the name passes to the one left
 
     size_t walked = 0;
     for (MaterialHandle h = dict.first(); h != kInvalidMaterial; h = dict.next(h)) ++walked;
@@ -449,7 +455,7 @@ struct VpkSource final : VmtFileSource {
         const auto it = loose.find(lower);
         if (it != loose.end()) return readLoose(it->second, bytes);
         for (const auto& archive : archives)
-            if (const g64fs::VpkEntry* entry = archive->find(lower)) return readEntry(*archive, *entry, bytes);
+            if (const g64fs::PackEntryId entry = archive->find(lower); entry != g64fs::kNoPackEntry) return readEntry(*archive, entry, bytes);
         return false;
     }
     static bool readLoose(const std::string& file, std::vector<char>& bytes) {
@@ -462,15 +468,9 @@ struct VpkSource final : VmtFileSource {
         std::fclose(f);
         return got == bytes.size();
     }
-    static bool readEntry(const g64fs::VpkArchive& archive, const g64fs::VpkEntry& entry, std::vector<char>& bytes) {
+    static bool readEntry(const g64fs::Pack& archive, g64fs::PackEntryId entry, std::vector<char>& bytes) {
         bytes.resize(static_cast<size_t>(archive.entrySize(entry)));
-        if (entry.preloadBytes) std::memcpy(bytes.data(), archive.preloadBytes(entry), entry.preloadBytes);
-        if (entry.length) {
-            const g64fs::IoFile* file = archive.dataFile(entry);
-            if (!file) return false;
-            if (file->readAt(archive.dataOffset(entry), bytes.data() + entry.preloadBytes, entry.length) != entry.length) return false;
-        }
-        return true;
+        return g64fs::readEntry(archive, entry, reinterpret_cast<uint8_t*>(bytes.data()));
     }
 };
 
@@ -543,7 +543,7 @@ void testCorpus() {
     for (auto& [archive, vmts] : sets)
         for (const std::string& path : vmts) {
             std::vector<char> bytes;
-            if (const g64fs::VpkEntry* entry = archive->find(path); entry && VpkSource::readEntry(*archive, *entry, bytes)) {
+            if (const g64fs::PackEntryId entry = archive->find(path); entry != g64fs::kNoPackEntry && VpkSource::readEntry(*archive, entry, bytes)) {
                 contents.push_back(std::move(bytes));
                 names.push_back(path);
             }

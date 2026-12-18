@@ -653,7 +653,7 @@ Each fact below is marked V when the REA call that produced it was preceded by `
 - `IMaterialVar`'s inline fields (+0x08 string, +0x10 int, +0x14 vec4, +0x24 type bits, +0x26 symbol) are kept in step by every setter; they are asserted with `static_assert`. The derived-part layout (+0x28 on) is not copied: nothing outside the DLL reads it.
 - `Material` keeps the final patch-expanded document and rebuilds its vars from it on `Precache`/`Uncache`; `PrecacheVars(KeyValues*...)` ignores its arguments (we have no KeyValues).
 - The shader side is a `ShaderCatalog` (name plus parameter names and defaults). The test uses a data table. Loading the real stdshader DLLs to fill it is not done (open problem 2).
-- `CreateMaterial` with an existing manual name returns the existing material (stock behaviour unverified).
+- `CreateMaterial` always makes a new material, as stock does (0x19B70 constructs one, `AddMaterialToMaterialList` 0x12FE0 inserts into a tree that keeps duplicates); a name already taken stays with the first material and passes to the second when the first is freed.
 
 ### 11.4 Open problems
 
@@ -710,7 +710,7 @@ REA session kept switching to other targets.
 
 | Part | Files | Binary that forces the layout |
 |---|---|---|
-| ICvar (34 slots), ConCommandBase / ConCommand / ConVar with the x64 layout (vptr 0, next 8, registered 0x10, name 0x18, help 0x20, flags 0x28; ConVar: IConVar vptr 0x30, parent 0x38, default 0x40, string 0x48, length 0x50, float 0x54, int 0x58, min 0x5C/0x60, max 0x64/0x68, change callback 0x70, GMod override string 0x78, size 0x80) | `gmod/icvar.h`, `convar.h/.cpp` | engine.dll (it registers, reads and sets them) |
+| ICvar (34 slots), ConCommandBase / ConCommand / ConVar with the x64 layout (vptr 0, next 8, registered 0x10, name 0x18, help 0x20, flags 0x28; ConVar: IConVar vptr 0x30, parent 0x38, default 0x40, string 0x48, length 0x50, float 0x54, int 0x58, min 0x5C/0x60, max 0x64/0x68, change callback 0x70, GMod override string 0x78, size 0x80) | `gamesdk/console_interface.h`, `gamesdk/convar.h/.cpp` | engine.dll (it registers, reads and sets them) |
 | The 77 console objects and their change callbacks, the 66-name dxsupport whitelist and its apply function | `console.h/.cpp`, `console_census.inc` (generated from `docs/gmod-materialsystem-cvars.md`) | engine.dll and every cfg/launch-option user |
 | `COLORCORRECTION_VERSION_1`, 29 slots, 64-bit handles | `color_correction.h/.cpp` | client.dll (colorcorrectionmgr) |
 | `CMorphMgr` (17 slots) and `IMorph` (6 slots), data side | `morph.h/.cpp` | studiorender (ours) and the shader API |
@@ -748,8 +748,8 @@ release and restore of the shader utility; `ConsoleHost::proxyModeDisabled` carr
   object it owns through the engine's ICvar and `unregisterAll` removes them by DLL identifier.
 - Names of CMorphMgr slots 10, 11 and 13 and of IMorph slot 4 are by behaviour only; CMorphMgr slot 0
   forwards to slot 65 of an object in the global at 0x2108AB0 whose purpose is not resolved.
-- `Material::HasProxy` and `CallBindProxy` are real now; proxies are built when a material is precached and
-  released on `Uncache`. The proxy teardown through `DeleteProxy` was not seen in the stock binary and is assumed.
+- `Material::HasProxy` and `CallBindProxy` are real now; proxies are built once on the game thread (at creation,
+  at a bind or a refresh, never in `Precache`, which the render thread runs while it draws) and released on `Uncache`. The proxy teardown through `DeleteProxy` was not seen in the stock binary and is assumed.
 
 ## 14. Phase 5 status: the queued render context
 
