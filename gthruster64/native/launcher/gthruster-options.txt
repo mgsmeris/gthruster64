@@ -29,6 +29,16 @@ gc_udata_move=1
 gc_pacing=1
 # gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter (docs/lua-stability-plan.md, step 3)
 gc_worker=0
+# engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook (docs/engine-frame.md)
+engine_frame=0
+# render_wait_idle: with engine_frame=1, the game thread's wait for the render thread (CMaterialSystem::EndFrame) runs the idle work too (docs/engine-frame.md)
+render_wait_idle=0
+# render_queue_idle: with engine_frame=1, the wait when a frame queued too much for the render thread ("Render queue too large, flushing!", materialsystem 1C820) runs the idle work too
+render_queue_idle=0
+# async_server_idle: with engine_frame=1, the wait for the listen server's frame job (_Host_RunFrame, "WaitForAsyncServer") runs the idle work too. The server job may run Lua on its own state meanwhile: check on a listen server first
+async_server_idle=0
+# pass_jobs: the client's bone passes (threaded bones, shadow bones) run as jobs of the shared scheduler instead of the engine's thread pool (docs/engine-frame.md)
+pass_jobs=0
 async_models=0
 # map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
 loading_responsive=1

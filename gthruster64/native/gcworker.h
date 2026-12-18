@@ -38,8 +38,27 @@ inline lua_State* g_L;              // valid while the turn is not Game
 inline uint64_t g_deadline;         // TSC
 inline double g_ticksPerMs;
 inline HANDLE g_wake, g_thread;
+inline bool g_jobMode;             // turns run as scheduler jobs (RunTurn), no thread of our own
 // Game thread only, except the worker's two, which it writes while it has the turn.
 inline uint64_t g_offers, g_missed, g_steps, g_workTicks, g_waitWorst, g_waitTotal;
+
+// One turn of the worker, on whichever thread takes it: the dedicated thread below, or a job of
+// the core scheduler (engineframe, option engine_frame). Returns at once when the state was not
+// offered (the offer was taken back before this ran).
+inline void RunTurn()
+{
+    int want = Offered;
+    if (!g_turn.compare_exchange_strong(want, Worker, std::memory_order_acq_rel)) return;
+    const uint64_t t0 = __rdtsc();
+    bool more = true;
+    while (more && !g_stop.load(std::memory_order_acquire) && __rdtsc() < g_deadline)
+    {
+        more = g_vm.step(g_L) != 0;
+        g_steps++;
+    }
+    g_workTicks += __rdtsc() - t0;
+    g_turn.store(Game, std::memory_order_release);
+}
 
 inline DWORD WINAPI Main(LPVOID)
 {
@@ -47,30 +66,20 @@ inline DWORD WINAPI Main(LPVOID)
     {
         WaitForSingleObject(g_wake, INFINITE);
         if (g_quit.load()) return 0;
-        int want = Offered;
-        if (!g_turn.compare_exchange_strong(want, Worker, std::memory_order_acq_rel)) continue;
-        const uint64_t t0 = __rdtsc();
-        bool more = true;
-        while (more && !g_stop.load(std::memory_order_acquire) && __rdtsc() < g_deadline)
-        {
-            more = g_vm.step(g_L) != 0;
-            g_steps++;
-        }
-        g_workTicks += __rdtsc() - t0;
-        g_turn.store(Game, std::memory_order_release);
+        RunTurn();
     }
 }
 
 // Game thread, outside Lua. ms: how long the wait will last.
 inline bool Offer(double ms)
 {
-    lua_State* L = g_thread ? g_vm.state() : nullptr;
+    lua_State* L = g_thread || g_jobMode ? g_vm.state() : nullptr;
     if (!L || !g_vm.ready(L)) return false;
     g_L = L;
     g_stop.store(false, std::memory_order_relaxed);
     g_deadline = __rdtsc() + static_cast<uint64_t>(ms * g_ticksPerMs);
     g_turn.store(Offered, std::memory_order_release);
-    SetEvent(g_wake);
+    if (g_thread) SetEvent(g_wake);
     g_offers++;
     return true;
 }
@@ -100,9 +109,17 @@ inline bool Start(const Vm& vm, double ticksPerMs)
     return g_thread != nullptr;
 }
 
+// Like Start, but without a thread: the caller runs RunTurn as a job after every Offer that
+// returned true, and waits for that job before the next Offer.
+inline void StartAsJob(const Vm& vm, double ticksPerMs)
+{
+    g_vm = vm; g_ticksPerMs = ticksPerMs; g_jobMode = true;
+}
+
 // Game thread, not between Offer and TakeBack.
 inline void Stop()
 {
+    g_jobMode = false;
     if (!g_thread) return;
     g_quit = true;
     SetEvent(g_wake);
