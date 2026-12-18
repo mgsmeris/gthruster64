@@ -18,12 +18,15 @@
 // vertex and index buffers hand out the shader API's own objects, which the game thread then writes while the render
 // thread may read them; Uncache of a material a queued frame uses is not synchronised.
 #pragma once
+#include <map>
 #include <memory>
+#include <tuple>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "gmod/imatrendercontext.h"
+#include "queued_dynamic_buffers.h"
 #include "render_context.h"
 #include "render_queue.h"
 #include "render_target_stack.h"
@@ -292,6 +295,10 @@ private:
     int backWidth_, backHeight_;
 
     bool dynamicBuffered_ = true;
+    // BeginBatch / BindBatch: the index mesh and the vertex mesh and material the batch was bound with (game thread).
+    IMesh* batchIndices_ = nullptr;
+    IMesh* batchVertices_ = nullptr;
+    bool batchBound_ = false;
     int renderDepth_ = 0;
     ITexture* localCubemap_ = nullptr;
     static constexpr int kFrameBufferCopies = 4;
@@ -311,6 +318,16 @@ private:
     static constexpr int kRenderingParameters = 20;
 
     std::unique_ptr<QueuedMesh> dynamicMesh_;
+    struct DynamicVertexKey {
+        int stream;
+        VertexFormat_t format;
+        bool buffered;
+        bool operator<(const DynamicVertexKey& o) const { return std::tie(stream, format, buffered) < std::tie(o.stream, o.format, o.buffered); }
+    };
+    std::map<DynamicVertexKey, std::unique_ptr<DynamicVertexFront>> dynamicVertexBuffers_;
+    std::map<bool, std::unique_ptr<DynamicIndexFront>> dynamicIndexBuffers_;
+    std::unique_ptr<QueuedMesh> flexMesh_;   // GetFlexMesh: the game fills it here; SetFlexMesh copies it into the shader API's flex mesh
+    VertexFormat_t flexFormat_ = 0;
     std::unordered_set<QueuedMesh*> staticMeshes_;
     std::vector<std::unique_ptr<uint8_t[]>> renderData_;
     std::vector<std::string> unsupportedNames_;

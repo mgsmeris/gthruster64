@@ -446,10 +446,25 @@ void RenderContext::drawBoundScreenSpaceRectangle(int destX, int destY, int widt
     const ImmediateContext::ScreenRect rect{destX, destY, width, height, u0, v0, u1, v1, sourceWidth, sourceHeight, xDice, yDice};
     withIdentityMatrices(api_, [&] { immediate_.drawScreenSpaceRectangle(rect, viewportWidth, viewportHeight); });
 }
-void RenderContext::BeginBatch(IMesh*) { unsupported("BeginBatch"); }
-void RenderContext::BindBatch(IMesh*, IMaterial*) { unsupported("BindBatch"); }
-void RenderContext::DrawBatch(int, int) { unsupported("DrawBatch"); }
-void RenderContext::EndBatch() { unsupported("EndBatch"); }
+// Stock (hardware context slots 141-144): the batch is a dynamic mesh over a vertex mesh and an index mesh, drawn in ranges.
+void RenderContext::BeginBatch(IMesh* indices) { batchIndices_ = indices; }
+
+void RenderContext::BindBatch(IMesh* vertices, IMaterial* autoBind) {
+    batchMesh_ = GetDynamicMesh(false, vertices, batchIndices_, autoBind);
+}
+
+void RenderContext::DrawBatch(int firstIndex, int numIndices) {
+    if (!batchMesh_) {
+        Warn("DrawBatch missing m_pBatchMesh\n");
+        return;
+    }
+    batchMesh_->Draw(firstIndex, numIndices);
+}
+
+void RenderContext::EndBatch() {
+    batchIndices_ = nullptr;
+    batchMesh_ = nullptr;
+}
 ICallQueue* RenderContext::GetCallQueue() { return nullptr; }   // the stock hardware context has none either
 
 // ---- selection mode (picking), occlusion queries, deformations

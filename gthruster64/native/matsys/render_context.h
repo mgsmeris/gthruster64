@@ -283,6 +283,10 @@ private:
     // Sends the top of the render target stack to the shader API and applies its viewport.
     void commitRenderTargets();
 
+    // BeginBatch / BindBatch / DrawBatch: the index mesh, and the mesh BindBatch made from it and the vertex mesh.
+    IMesh* batchIndices_ = nullptr;
+    IMesh* batchMesh_ = nullptr;
+
     IShaderAPI& api_;
     IShaderDevice& device_;
     ImmediateContext& immediate_;

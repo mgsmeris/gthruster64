@@ -160,6 +160,29 @@ void runSideMesh(void* executor, const void* payload) {
     }
 }
 
+// The flex mesh the game filled, written into the shader API's flex mesh and set on `mesh`.
+struct FlexUploadCommand {
+    QueuedMesh* mesh;
+    QueuedMesh* flex;
+    const uint8_t* vertices;
+    int vertexCount;
+    int vertexBytes;
+    int offset;
+};
+void runFlexUpload(void* executor, const void* payload) {
+    const auto* command = static_cast<const FlexUploadCommand*>(payload);
+    IMesh* target = command->mesh->backing();
+    IMesh* real = contextOf(executor).GetFlexMesh();
+    if (!target || !real) return;
+    MeshDesc_t desc;
+    real->LockMesh(command->vertexCount, 0, desc);
+    if (desc.m_pPosition && command->vertexCount > 0) std::memcpy(desc.m_pPosition, command->vertices, static_cast<size_t>(command->vertexCount) * command->vertexBytes);
+    const int first = desc.m_nFirstVertex;
+    real->UnlockMesh(command->vertexCount, 0, desc);
+    command->flex->setBacking(real);
+    target->SetFlexMesh(real, command->offset + first);
+}
+
 struct UploadCommand {
     QueuedMesh* mesh;
     const uint8_t* vertices;
@@ -787,6 +810,15 @@ void QueuedRenderContext::recordColorMesh(QueuedMesh& mesh, IMesh* colorMesh, in
 }
 
 void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int vertexOffset) {
+    if (flexMesh && flexMesh == flexMesh_.get()) {
+        FrameBuffer& buffer = queue_.recording();
+        const size_t bytes = static_cast<size_t>(flexMesh_->pendingVertices()) * flexMesh_->vertexBytes();
+        auto* upload = buffer.append<FlexUploadCommand>(&runFlexUpload);
+        uint8_t* vertices = bytes ? static_cast<uint8_t*>(buffer.allocateData(bytes)) : nullptr;
+        if (vertices) std::memcpy(vertices, flexMesh_->vertexData(), bytes);
+        *upload = {&mesh, flexMesh_.get(), vertices, flexMesh_->pendingVertices(), flexMesh_->vertexBytes(), vertexOffset};
+        return;
+    }
     auto* command = queue_.recording().append<SideMeshCommand>(&runSideMesh);
     auto* ours = reinterpret_cast<QueuedMesh*>(flexMesh);
     *command = {&mesh, staticMeshes_.count(ours) ? ours : nullptr, staticMeshes_.count(ours) ? nullptr : flexMesh, vertexOffset, true};
@@ -805,8 +837,15 @@ void QueuedRenderContext::recordUpload(QueuedMesh& mesh, int firstVertex, int ve
 }
 
 IMesh* QueuedRenderContext::GetFlexMesh() {
-    unsupported("GetFlexMesh");
-    return nullptr;
+    if (!flexMesh_) {
+        sync([this](RenderContext& context) {
+            if (IMesh* real = context.GetFlexMesh()) flexFormat_ = real->GetVertexFormat();
+        });
+        if (!flexFormat_) return nullptr;
+        flexMesh_ = std::make_unique<QueuedMesh>(*this, flexFormat_, true);
+    }
+    flexMesh_->beginDynamic(flexFormat_, flexFormat_, nullptr, nullptr);
+    return flexMesh_.get();
 }
 IVertexBuffer* QueuedRenderContext::CreateStaticVertexBuffer(VertexFormat_t format, int vertexCount, const char* budgetGroup) {
     IVertexBuffer* buffer = nullptr;
@@ -824,20 +863,81 @@ void QueuedRenderContext::DestroyVertexBuffer(IVertexBuffer* buffer) {
 void QueuedRenderContext::DestroyIndexBuffer(IIndexBuffer* buffer) {
     sync([buffer](RenderContext& context) { context.DestroyIndexBuffer(buffer); });
 }
+// The game writes into a front over its own memory (queued_dynamic_buffers.h); null when the shader API has no dynamic buffer to back it.
 IVertexBuffer* QueuedRenderContext::GetDynamicVertexBuffer(int streamId, VertexFormat_t format, bool buffered) {
-    IVertexBuffer* buffer = nullptr;
-    sync([&](RenderContext& context) { buffer = context.GetDynamicVertexBuffer(streamId, format, buffered); });
-    return buffer;
+    const DynamicVertexKey key{streamId, format, buffered};
+    if (auto found = dynamicVertexBuffers_.find(key); found != dynamicVertexBuffers_.end()) return found->second.get();
+    int capacity = 0;
+    sync([&](RenderContext& context) {
+        if (IVertexBuffer* twin = context.GetDynamicVertexBuffer(streamId, format, buffered)) capacity = twin->GetRoomRemaining();
+    });
+    if (capacity <= 0) return nullptr;
+    auto front = std::make_unique<DynamicVertexFront>(queue_, format, capacity, [=](void* executor) { return contextOf(executor).GetDynamicVertexBuffer(streamId, format, buffered); });
+    return dynamicVertexBuffers_.emplace(key, std::move(front)).first->second.get();
 }
+
 IIndexBuffer* QueuedRenderContext::GetDynamicIndexBuffer(MaterialIndexFormat_t format, bool buffered) {
-    IIndexBuffer* buffer = nullptr;
-    sync([&](RenderContext& context) { buffer = context.GetDynamicIndexBuffer(format, buffered); });
-    return buffer;
+    if (auto found = dynamicIndexBuffers_.find(buffered); found != dynamicIndexBuffers_.end()) return found->second.get();
+    int capacity = 0;
+    sync([&](RenderContext& context) {
+        if (IIndexBuffer* twin = context.GetDynamicIndexBuffer(format, buffered)) capacity = twin->GetRoomRemaining();
+    });
+    if (capacity <= 0) return nullptr;
+    auto front = std::make_unique<DynamicIndexFront>(queue_, capacity, [=](void* executor) { return contextOf(executor).GetDynamicIndexBuffer(format, buffered); });
+    return dynamicIndexBuffers_.emplace(buffered, std::move(front)).first->second.get();
 }
+
+struct BindVertexCommand {
+    DynamicVertexFront* front;   // null: `buffer` is the game's own (static) buffer
+    int streamId;
+    IVertexBuffer* buffer;
+    int offsetInBytes, firstVertex, vertexCount;
+    VertexFormat_t format;
+    int repetitions;
+};
+void runBindVertex(void* executor, const void* payload) {
+    const auto* command = static_cast<const BindVertexCommand*>(payload);
+    IVertexBuffer* buffer = command->buffer;
+    int offset = command->offsetInBytes, first = command->firstVertex;
+    if (command->front) {
+        const DynamicVertexFront::Bind bind = command->front->translate(executor, offset, first);
+        buffer = bind.buffer;
+        offset = bind.offsetInBytes;
+        first = bind.firstVertex;
+    }
+    if (buffer) contextOf(executor).BindVertexBuffer(command->streamId, buffer, offset, first, command->vertexCount, command->format, command->repetitions);
+}
+
+struct BindIndexCommand {
+    DynamicIndexFront* front;
+    IIndexBuffer* buffer;
+    int offsetInBytes;
+};
+void runBindIndex(void* executor, const void* payload) {
+    const auto* command = static_cast<const BindIndexCommand*>(payload);
+    IIndexBuffer* buffer = command->buffer;
+    int offset = command->offsetInBytes;
+    if (command->front) {
+        const DynamicIndexFront::Bind bind = command->front->translate(executor, offset);
+        buffer = bind.buffer;
+        offset = bind.offsetInBytes;
+    }
+    if (buffer) contextOf(executor).BindIndexBuffer(buffer, offset);
+}
+
 void QueuedRenderContext::BindVertexBuffer(int streamId, IVertexBuffer* buffer, int offsetInBytes, int firstVertex, int vertexCount, VertexFormat_t format, int repetitions) {
-    record(&RenderContext::BindVertexBuffer, streamId, buffer, offsetInBytes, firstVertex, vertexCount, format, repetitions);
+    DynamicVertexFront* front = nullptr;
+    for (auto& entry : dynamicVertexBuffers_)
+        if (entry.second.get() == buffer) front = entry.second.get();
+    *queue_.recording().append<BindVertexCommand>(&runBindVertex) = {front, streamId, buffer, offsetInBytes, firstVertex, vertexCount, format, repetitions};
 }
-void QueuedRenderContext::BindIndexBuffer(IIndexBuffer* buffer, int offsetInBytes) { record(&RenderContext::BindIndexBuffer, buffer, offsetInBytes); }
+
+void QueuedRenderContext::BindIndexBuffer(IIndexBuffer* buffer, int offsetInBytes) {
+    DynamicIndexFront* front = nullptr;
+    for (auto& entry : dynamicIndexBuffers_)
+        if (entry.second.get() == buffer) front = entry.second.get();
+    *queue_.recording().append<BindIndexCommand>(&runBindIndex) = {front, buffer, offsetInBytes};
+}
 void QueuedRenderContext::Draw(MaterialPrimitiveType_t primitiveType, int firstIndex, int numIndices) {
     record(&RenderContext::Draw, primitiveType, firstIndex, numIndices);
 }
@@ -860,10 +960,30 @@ void QueuedRenderContext::DrawScreenSpaceRectangle(IMaterial* material, int dest
     bindMaterial(*materialOf(material), nullptr);
     record(&RenderContext::drawBoundScreenSpaceRectangle, destx, desty, width, height, srcX0, srcY0, srcX1, srcY1, srcWidth, srcHeight, xDice, yDice);
 }
-void QueuedRenderContext::BeginBatch(IMesh*) { unsupported("BeginBatch"); }
-void QueuedRenderContext::BindBatch(IMesh*, IMaterial*) { unsupported("BindBatch"); }
-void QueuedRenderContext::DrawBatch(int, int) { unsupported("DrawBatch"); }
-void QueuedRenderContext::EndBatch() { unsupported("EndBatch"); }
+// The batch is kept as its two meshes; every DrawBatch makes the dynamic mesh over them again, so a dynamic mesh the game asked for
+// in between does not change what the batch draws. The meshes are the game's static meshes (their twins are drawn) or the dynamic mesh
+// itself for the indices (its recorded indices are sent with each draw).
+void QueuedRenderContext::BeginBatch(IMesh* indices) { batchIndices_ = indices; }
+
+void QueuedRenderContext::BindBatch(IMesh* vertices, IMaterial* autoBind) {
+    batchVertices_ = vertices;
+    batchBound_ = true;
+    if (autoBind) Bind(autoBind, nullptr);
+}
+
+void QueuedRenderContext::DrawBatch(int firstIndex, int numIndices) {
+    if (!batchBound_) {
+        Warn("DrawBatch missing m_pBatchMesh\n");
+        return;
+    }
+    if (IMesh* mesh = GetDynamicMeshEx(0, false, batchVertices_, batchIndices_, nullptr)) mesh->Draw(firstIndex, numIndices);
+}
+
+void QueuedRenderContext::EndBatch() {
+    batchIndices_ = nullptr;
+    batchVertices_ = nullptr;
+    batchBound_ = false;
+}
 ICallQueue* QueuedRenderContext::GetCallQueue() { return nullptr; }
 
 // ---- selection mode, occlusion queries, deformations

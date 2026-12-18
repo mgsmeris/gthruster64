@@ -45,9 +45,16 @@ void QueuedMesh::newBatch() {
 void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, IMesh* vertexOverride, IMesh* indexOverride) {
     requestedFormat_ = requested;
     vertexOverride_ = vertexOverride;
-    indexOverride_ = indexOverride == this ? nullptr : indexOverride;
+    const bool ownIndices = indexOverride == this;
+    indexOverride_ = ownIndices ? nullptr : indexOverride;
     setFormat(vertexOverride ? vertexOverride->GetVertexFormat() : layout);
-    newBatch();
+    if (ownIndices) {
+        // The shader API's mesh keeps its indices when it is its own index override (a batch over indices the game wrote into it).
+        vertexCount_ = 0;
+        drawn_ = false;
+    } else {
+        newBatch();
+    }
 }
 
 // ---- vertices
