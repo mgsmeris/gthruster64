@@ -822,8 +822,22 @@ Delivered in `gthruster64/native/matsys/` (build and test: `build-matsystem.cmd 
 
 Open items:
 
-- `CreateMaterial` and `FindProceduralMaterial` with a `KeyValues` tree return the error material: the KeyValues reader (the game's tier1 layout) is not written.
-- Not done: dynamic vertex and index buffer wrappers safe against the render thread, `GetFlexMesh`, the batch path (`BeginBatch` and the rest), the morph, colour correction and deformation hosts on sa12 (`COLORCORRECTION_VERSION_1` is not served), `ShaderDLL004`, lightmap pixel conversion, HDR pages and last page trim from stock.
-- `VMaterialSystemStub001` forwards every slot to the real system; the stock stub (`CDummyMaterialSystem`) has no-op bodies.
+Done in round 2 (the material system front):
+
+- KeyValues bridge: `key_values_bridge.{h,cpp}` compiles the SDK's tier1 `KeyValues.cpp` into the DLL (build-matsystem.cmd; tier0 and vstdlib come in through import libraries made from `tier0.def` and `vstdlib.def`; every allocation goes to the game's `g_pMemAlloc` through `game_heap.cpp`, so a tree allocated by client.dll is freed by us and the other way round). `CreateMaterial` reads the tree into a `VmtDoc` (`VmtDoc::append*` keep order and duplicate keys), frees it (stock: the material owns it), creates the manual material and raises its reference count once. `FindProceduralMaterial` looks the name up among the manual materials as stock does: found, the tree is freed and the material returned without a count; new, it is created without one. A second `CreateMaterial` of a name returns the first material (stock does not look; it would list two). The proxies of the .vmt "Proxies" block get their KeyValues from `KeyValuesProxyBridge`.
+- Batch path (`BeginBatch`, `BindBatch`, `DrawBatch`, `EndBatch`) in the immediate and the queued context as the stock hardware context (slots 141-144). The queued form keeps the two meshes and makes the dynamic mesh over them at each `DrawBatch`; `QueuedMesh::beginDynamic` keeps its own indices when it is its own index override, as sa12's mesh does.
+- `GetFlexMesh` in the queued context: a game-side dynamic mesh, copied into the shader API's flex mesh on the render thread when `SetFlexMesh` is recorded.
+- Dynamic vertex and index buffers in the queued context are front objects over game-side memory (`queued_dynamic_buffers.{h,cpp}`): `Unlock` copies the written range into the frame buffer and the render thread writes it into the shader API's buffer; binds carry the twin's position. They return null while the shader API has no dynamic buffers (sa12 today, as the stock path the engine does not use). Tested offline in queuetest with a fake twin and a slow render thread.
+- `ShaderDLL004` is served (stock: an empty `CShaderDLL`, zero shaders). `SupportsMSAAMode` asks the shader API. `GetCurrentMaterial` and `GetLocalCubemap` answer from the executor's state on the render thread (or while the inline queue runs) and from the queued context's shadow state elsewhere.
+- `UpdateConfig` builds a configuration from the `mat_*` console variables (`system_config.cpp`) and `OverrideConfig` applies the difference in groups: a different video mode goes through `SetMode`; texture settings reload textures; material settings uncache and recache materials, between a queue drain and the system lock. The field-by-field behaviour of the stock functions (0x250f0, 0x1f090) was decoded only in outline.
+- The stub is generated from the stock bodies (vtable 0xB71B0): no-ops and constants as stock, and it starts without a real system. Slots the stock answers with its own dummy objects (`CreateMaterial`, the hardware config, texture and material lookups, `GetRenderContext`) forward to the real system once `SetRealMaterialSystem` was called and answer null before.
+- matsystemtest builds with the SDK KeyValues and tests a tree built as client.dll builds it against the .vmt material (shader, texture name, flags, pass count, reference counts, drawing), the batch path, config calls, ShaderDLL004 and the stub, in all three modes.
+
+Open items:
+
+- The batch path sends the index data with every `DrawBatch` of the queued context; a reuse of unchanged data would save copies. Its output is not compared pixel by pixel (ReadPixels, below).
+- The stock `UpdateConfig` and `OverrideConfig` bodies are not reproduced field by field; the grouping above is the design.
+- Not done: the morph, colour correction and deformation hosts on sa12 (`COLORCORRECTION_VERSION_1` is not served), lightmap pixel conversion, HDR pages and last page trim from stock.
+- The stub forwards the slots for which the stock returns a dummy object of its own.
 - `ReadPixels` through the DLL returned zeros outside a frame in the load test, and a `ReadPixels` between a draw and `EndFrame` in mode 0 ended in a device hang (`DXGI_ERROR_DEVICE_HUNG`, which sa12 records in `gpu-lost.txt`, making the next run a recording run). Both need looking at in sa12 before screenshots can be trusted.
 - `ShaderUtil::GetCurrentColorCorrection` still reports no correction.

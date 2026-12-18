@@ -495,7 +495,7 @@ int main(int argc, char** argv) {
         void* data = rc.LockRenderData(64);
         check(data && rc.IsRenderData(data), "LockRenderData hands out memory IsRenderData recognises");
         rc.UnlockRenderData(data);
-        rc.BeginBatch(nullptr);
+        rc.BindLightmapTexture(nullptr);   // still outside the immediate context
         check(rc.unsupportedCalls().size() == 1, "a call that needs a later phase is reported once", rc.unsupportedCalls().empty() ? "" : rc.unsupportedCalls()[0]);
     }
 
