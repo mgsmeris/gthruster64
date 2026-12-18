@@ -76,6 +76,12 @@ private:
             bytes.assign(kText.begin(), kText.end());
             return true;
         }
+        constexpr std::string_view kLit = "materials/g64test/lit.vmt";
+        if (path == kLit) {
+            static constexpr std::string_view kText = "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n}\n";
+            bytes.assign(kText.begin(), kText.end());
+            return true;
+        }
         constexpr std::string_view kCorrection = "materials/g64test/cc.vmt";
         if (path == kCorrection) {
             // the stock colour-correction pass over the frame buffer copy (_rt_FullFrameFB) with one lookup; the weights are set per draw

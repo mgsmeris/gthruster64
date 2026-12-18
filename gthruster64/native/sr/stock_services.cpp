@@ -270,9 +270,15 @@ void StockFront::releaseGeometry(GeometryHandle handle) {
 }
 
 void StockFront::drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                              const ColorStream*) {
+                              const ColorStream* colors) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
-    if (::IMesh* mesh = rangeMesh(context, *geometry, baseVertex, firstIndex, indexCount)) mesh->Draw(0, static_cast<int>(indexCount));
+    ::IMesh* mesh = rangeMesh(context, *geometry, baseVertex, firstIndex, indexCount);
+    if (!mesh) return;
+    // The range's mesh starts at the group's first vertex, where the colour stream of the prop starts too.
+    ::IMesh* colorMesh = colors ? static_cast<::IMesh*>(colors->mesh) : nullptr;
+    if (colorMesh) mesh->SetColorMesh(colorMesh, colors->vertexOffsetInBytes);
+    mesh->Draw(0, static_cast<int>(indexCount));
+    if (colorMesh) mesh->SetColorMesh(nullptr, 0);
 }
 
 // ---- materials
@@ -292,15 +298,17 @@ MaterialInfo StockMaterials::findMaterial(const char* path) {
     bool found = false;
     IMaterialVar* clientShader = material->FindVar(kClientShaderVar, &found, false);
     info.mouthShader = found && clientShader && clientShader->IsDefined() && clientShader->GetStringValue() && std::strcmp(clientShader->GetStringValue(), kMouthShader) == 0;
+    // The loader's tests (stock 0x180063100): the environment map, the power of two frame buffer copy, and the bump flag from a defined
+    // `$bumpmap` on a material that needs the tangent space or from a `$phong` that is not zero.
     info.usesEnvCubemap = material->UsesEnvCubemap();
-    info.usesFrameBuffer = material->NeedsFullFrameBufferTexture(false);
+    info.usesFrameBuffer = material->NeedsPowerOfTwoFrameBufferTexture(false);
     found = false;
     IMaterialVar* bump = material->FindVar(kBumpmapVar, &found, false);
-    bool bumped = found && bump && bump->IsDefined();
+    bool bumped = found && bump && bump->IsDefined() && material->NeedsTangentSpace();
     if (!bumped) {
         found = false;
         IMaterialVar* phong = material->FindVar(kPhongVar, &found, false);
-        bumped = found && phong && phong->IsDefined();
+        bumped = found && phong && phong->IsDefined() && phong->GetIntValueInternal() != 0;
     }
     info.usesBumpmap = bumped;
     return info;
@@ -351,9 +359,10 @@ TextureHandle StockTextures::createProceduralTexture(const char* name, const cha
 }
 
 void StockTextures::setRegenerator(TextureHandle texture, TextureFill* fill) {
-    auto& slot = regenerators_[texture];
-    slot = fill ? std::make_unique<Regenerator>(fill) : nullptr;
-    asTexture(texture)->SetTextureRegenerator(slot.get());
+    // The texture drops its old regenerator (and may call it) before the new one replaces it here.
+    std::unique_ptr<Regenerator> next = fill ? std::make_unique<Regenerator>(fill) : nullptr;
+    asTexture(texture)->SetTextureRegenerator(next.get());
+    regenerators_[texture] = std::move(next);
 }
 
 void StockTextures::download(TextureHandle texture) { asTexture(texture)->Download(); }

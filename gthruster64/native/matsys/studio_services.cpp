@@ -9,6 +9,7 @@
 #include "material.h"
 #include "material_dict.h"
 #include "material_var.h"
+#include "queued_mesh.h"
 #include "render_context.h"
 #include "var_block.h"
 #include "vmt.h"
@@ -22,6 +23,7 @@ namespace {
 constexpr char kGlintMaterialName[] = "___glintbuildmaterial";
 constexpr char kGlintMaterialDocument[] = "\"EyeGlint\"\n{\n}\n";
 constexpr char kGeometryBudgetGroup[] = "Model textures";
+constexpr int kColorVertexBytes = 4;   // D3DCOLOR per vertex
 constexpr size_t kFrameDataAlignment = FrameBuffer::kAlignment;
 
 Material* materialOf(void* material) {
@@ -199,11 +201,15 @@ void StudioServices::unbind(IMatRenderContext&) {
 }
 
 void StudioServices::drawGeometry(IMatRenderContext&, sr::GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                                  const sr::ColorStream*) {
+                                  const sr::ColorStream* colors) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
     if (!geometry->mesh) return;
     Sa12SetMeshBaseVertex(geometry->mesh, static_cast<int>(baseVertex));
+    // The colour stream of a prop starts at the group's first vertex; the base vertex moves every stream, so the start is taken back by it.
+    IMesh* colorMesh = colors && colors->mesh ? static_cast<QueuedMesh*>(colors->mesh)->backing() : nullptr;
+    if (colorMesh) geometry->mesh->SetColorMesh(colorMesh, colors->vertexOffsetInBytes - static_cast<int>(baseVertex) * kColorVertexBytes);
     geometry->mesh->Draw(static_cast<int>(firstIndex), static_cast<int>(indexCount));
+    if (colorMesh) geometry->mesh->SetColorMesh(nullptr, 0);
 }
 
 void StudioServices::uploadGlintImage(sr::TextureHandle, const uint8_t*) {

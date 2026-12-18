@@ -213,6 +213,8 @@ void ContextStream::drawGlintTarget(const EyeGlintDraw& glint) {
     bound_ = false;
     auto* target = static_cast<g64ms::ITexture*>(glint.texture);
     context_.PushRenderTargetAndViewport(target);
+    g64ms::IMaterial* const previousMaterial = context_.GetCurrentMaterial();
+    void* const previousProxy = context_.GetCurrentProxy();
     const MaterialHeightClipMode_t heightClip = context_.GetHeightClipMode();
     const int numBones = context_.GetCurrentNumBones();
     const bool clipping = context_.EnableClipping(false);
@@ -250,6 +252,7 @@ void ContextStream::drawGlintTarget(const EyeGlintDraw& glint) {
         context_.PopMatrix();
     }
     context_.PopRenderTargetAndViewport();
+    if (previousMaterial) context_.Bind(previousMaterial, previousProxy);
     context_.SetNumBoneWeights(numBones);
     context_.SetHeightClipMode(heightClip);
     context_.EnableClipping(clipping);

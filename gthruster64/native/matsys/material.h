@@ -119,7 +119,7 @@ public:
     bool NeedsPowerOfTwoFrameBufferTexture(bool = true) override { return false; }
     bool NeedsFullFrameBufferTexture(bool = true) override { return false; }
     bool NeedsSoftwareSkinning() override { return flag(1u << 23); }
-    void AlphaModulate(float alpha) override { alpha_ = alpha; }
+    void AlphaModulate(float alpha) override;
     void ColorModulate(float r, float g, float b) override;
     void SetMaterialVarFlag(uint32_t flag, bool on) override;
     bool GetMaterialVarFlag(uint32_t flag) const override;
@@ -136,7 +136,7 @@ public:
     IMaterialVar** GetShaderParams() override { settle(); return paramPointers_.data(); }
     bool IsErrorMaterial() const override { return error_; }
     void SetUseFixedFunctionBakedLighting(bool) override {}
-    float GetAlphaModulation() override { return alpha_; }
+    float GetAlphaModulation() override;
     void GetColorModulation(float* r, float* g, float* b) override;
     MorphFormat_t GetMorphFormat() const override { return 0; }
     IMaterialVar* FindVarFast(const char* name, unsigned int* token) override;

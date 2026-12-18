@@ -102,6 +102,7 @@ struct Scene {
     // Records the draws of one model; `bind` is the token of the material on the path being run.
     std::function<void(sr::SubStream&, sr::BindToken bind, sr::GeometryHandle geometry)> record;
     bool glint = false;
+    const char* material = "g64test/flat";
 };
 
 void setIdentityMatrices(g64ms::IMatRenderContext& ctx) {
@@ -198,6 +199,21 @@ int main(int argc, char** argv) {
              stream.bind(bind);
              stream.drawGeometry(geometryHandle, kVerticesPerQuad, kIndicesPerQuad, kIndicesPerQuad);
          }},
+        {"colour stream of a static prop",
+         [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
+             const sr::Vec4 cube[6] = {{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}};
+             sr::ColorStream colors;
+             colors.mesh = colorMesh;
+             colors.vertexCount = static_cast<int32_t>(geometry.desc.vertexCount);
+             stream.setModelMatrix(kIdentity);
+             stream.setLighting(cube, 0, nullptr);
+             stream.setColorStream(&colors);
+             stream.bind(bind);
+             stream.drawGeometry(geometryHandle, 0, 0, kIndicesPerQuad);
+             colors.vertexOffsetInBytes = kVerticesPerQuad * 4;
+             stream.drawGeometry(geometryHandle, kVerticesPerQuad, kIndicesPerQuad, kIndicesPerQuad);
+         },
+         false, "g64test/lit"},
         {"eye glint render target",
          [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
              sr::EyeGlintDraw glint;
@@ -211,6 +227,25 @@ int main(int argc, char** argv) {
          },
          true},
     };
+
+    // Per-vertex lighting of a static prop: a mesh of vertex colours, one per vertex of the geometry, starting at the group's first vertex.
+    ::IMesh* colorMesh = nullptr;
+    {
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        colorMesh = ctx->CreateStaticMesh(VERTEX_COLOR, "Other textures");
+        MeshDesc_t desc;
+        colorMesh->SetPrimitiveType(MATERIAL_POINTS);
+        colorMesh->LockMesh(geometry.desc.vertexCount, 0, desc);
+        for (uint32_t v = 0; v < geometry.desc.vertexCount && desc.m_pColor; ++v) {
+            unsigned char* color = reinterpret_cast<unsigned char*>(desc.m_pColor) + static_cast<size_t>(v) * desc.m_VertexSize_Color;
+            color[0] = 0; color[1] = 255; color[2] = 0; color[3] = 255;
+        }
+        colorMesh->UnlockMesh(geometry.desc.vertexCount, 0, desc);
+        ctx->EndRender();
+        system->Flush(true);
+    }
+    check(colorMesh != nullptr, "a mesh of vertex colours is made");
 
     struct Result {
         Image color;
@@ -228,7 +263,8 @@ int main(int argc, char** argv) {
         ctx->ClearColor4ub(kClear[0], kClear[1], kClear[2], kClear[3]);
         ctx->ClearBuffers(true, true, false);
         setIdentityMatrices(*ctx);
-        const sr::BindToken token = through.prepareBind(flat, nullptr);
+        g64ms::IMaterial* sceneMaterial = system->FindMaterial(scene.material, "Other textures", true, nullptr);
+        const sr::BindToken token = through.prepareBind(sceneMaterial, nullptr);
         const sr::OrderedSlot slot = through.reserveOrdered();
         const auto record = [&] {
             if (fromWorker) std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -333,6 +369,9 @@ int main(int argc, char** argv) {
             const Pixel centre = pixelAt(viaServices.glint, kGlintSize, kGlintSize / 2, kGlintSize / 2);
             std::printf("  glint target centre pixel (read as RGBA): %s\n", describe(centre).c_str());
             check(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)[0] == 255, "the eye's own draw after the glint still draws (flat red)");
+        } else if (scene.material != std::string("g64test/flat")) {
+            std::printf("  colour stream quad pixel: %s\n", describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)).c_str());
+            check(stock.color == viaWorker.color, "worker image of the colour stream scene");
         } else if (index == 0) {
             check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)) == "255,0,0", "the first quad is red");
             check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)) == "255,0,0", "the quad reached through a base vertex is red");

@@ -333,6 +333,18 @@ void Material::ColorModulate(float r, float g, float b) {
     if (MaterialVar* color = findOwnVar("$color")) color->SetVecValue3(r, g, b);
 }
 
+void Material::AlphaModulate(float alpha) {
+    settle();
+    alpha_ = alpha;
+    if (MaterialVar* var = findOwnVar("$alpha")) var->SetFloatValue(alpha);
+}
+
+float Material::GetAlphaModulation() {
+    settle();
+    const MaterialVar* var = findOwnVar("$alpha");
+    return var && var->type() != MATERIAL_VAR_TYPE_UNDEFINED ? var->GetFloatValueInternal() : alpha_;
+}
+
 void Material::GetColorModulation(float* r, float* g, float* b) {
     settle();
     const MaterialVar* color = findOwnVar("$color");

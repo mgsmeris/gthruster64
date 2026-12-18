@@ -83,6 +83,15 @@ struct PipelineUse
 };
 static_assert(std::is_trivially_copyable_v<PipelineUse>, "PipelineUse is copied as bytes");
 
+// A vertex stream that starts `offset` bytes into its buffer. The offset is negative for a mesh that is drawn with a base vertex into a
+// shared buffer and whose second stream starts earlier in its own buffer than the base vertex moves it forward.
+inline void OffsetView(D3D12_VERTEX_BUFFER_VIEW& view, int offset)
+{
+    view.BufferLocation = UINT64(INT64(view.BufferLocation) + offset);
+    const INT64 size = INT64(view.SizeInBytes) - offset;
+    view.SizeInBytes = UINT(size < 0 ? 0 : (std::min)(size, INT64(UINT_MAX)));
+}
+
 // A fixed-function shader pair (ff.h).
 struct FfPair { std::unique_ptr<Compiled> vs, ps; };
 
@@ -495,13 +504,13 @@ public:
         bool staticLit = false;
         if (vm->colorMesh && vm->colorMesh->Vertices(vb[1]))
         {
-            vb[1].BufferLocation += UINT64(vm->colorOffset); vb[1].SizeInBytes -= (std::min<UINT>)(vb[1].SizeInBytes, UINT(vm->colorOffset));
+            OffsetView(vb[1], vm->colorOffset);
             staticLit = true;
         }
         else vb[1] = { zeroVa, 256, 0 };
         if (vm->flexMesh && vm->flexMesh->Vertices(vb[2]))
         {
-            vb[2].BufferLocation += UINT64(vm->flexOffset); vb[2].SizeInBytes -= (std::min<UINT>)(vb[2].SizeInBytes, UINT(vm->flexOffset));
+            OffsetView(vb[2], vm->flexOffset);
         }
         else vb[2] = { zeroVa, 256, 0 };
         vb[3] = { zeroVa, 256, 0 };

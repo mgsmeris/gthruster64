@@ -93,7 +93,5 @@ private:
     bool hasColorStream_ = false;
 };
 
-// The most bone matrices of a draw the hardware skinning holds (studio.h MAXSTUDIOBONES for the hardware path).
-constexpr int kMaxHardwareBones = 53;
 
 }   // namespace sr
