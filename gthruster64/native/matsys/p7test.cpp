@@ -586,7 +586,9 @@ struct FakeMorphHost final : MorphHost {
     std::vector<std::string> targets;
     std::string warnings;
     MorphTileConstants last{};
-    int materials = 0, passes = 0, ends = 0, forwarded = 0, destroyedTargets = 0;
+    int materials = 0, passes = 0, ends = 0, forwarded = 0, destroyedTargets = 0, released = 0;
+    int weightDraws = 0, lastDrawPosition = -1;
+    std::vector<int> lastActive;
     bool drawOk = true;
 
     void* createRenderTarget(const char* name, int, int) override {
@@ -604,9 +606,15 @@ struct FakeMorphHost final : MorphHost {
     void destroyMaterials() override { --materials; }
     void forwardUnresolved() override { ++forwarded; }
     void beginPass(MorphList&) override { ++passes; }
-    void endPass(MorphList&) override { ++ends; }
-    bool accumulate(const MorphList&, Morph&, int) override { return drawOk; }
+    bool drawWeights(int position, Morph&, std::span<const MorphWeight>, std::span<const int> active) override {
+        ++weightDraws;
+        lastDrawPosition = position;
+        lastActive.assign(active.begin(), active.end());
+        return drawOk;
+    }
+    void endPass(MorphList&, const MorphActiveTargets&) override { ++ends; }
     void setTileConstants(const MorphTileConstants& constants) override { last = constants; }
+    void releaseMorph(Morph&) override { ++released; }
     void warn(const char* text) override { warnings += text; }
 };
 
@@ -614,7 +622,7 @@ void testMorphs() {
     FakeMorphHost host;
     host.targets.reserve(8);
     MorphManager manager(host);
-    void* mgr = static_cast<IMorphMgr*>(&manager);
+    void* mgr = static_cast<GmodMorphMgr*>(&manager);
 
     raw<void>(mgr, 1);
     CHECK(host.targets.size() == 2 && host.targets[0] == "_rt_MorphAccumulator" && host.targets[1] == "_rt_MorphWeight");
@@ -625,61 +633,107 @@ void testMorphs() {
     CHECK(host.forwarded == 1);
     CHECK(raw<int>(mgr, 9) == 4);
 
-    IMorph* morph = raw<IMorph*>(mgr, 7);
+    GmodMorph* morph = raw<GmodMorph*>(mgr, 7);
     CHECK(morph != nullptr);
     void* m = morph;
+    raw<void, int>(m, 3, kMorphPosition | kMorphNormal | kMorphSpeed | kMorphSide);
+    CHECK(raw<int>(m, 5) == (kMorphPosition | kMorphNormal | kMorphSpeed | kMorphSide));
     raw<void, float>(m, 0, 2.0f);
     MorphVertexInfo v{};
     v.morphTargetId = 3;
-    for (int id : {9, 2, 5}) {
+    v.positionDelta[0] = 1.0f;
+    v.normalDelta[2] = -0.5f;
+    v.speed = 1.0f;
+    v.side = 0.5f;
+    for (int id : {9, 2, 5, 3, 258}) {
         v.vertexId = id;
         raw<void, const MorphVertexInfo&>(m, 1, v);
     }
     raw<void>(m, 2);
-    const auto& targets = static_cast<Morph*>(morph)->targets();
-    CHECK(targets.size() == 1 && targets.at(3).size() == 3);
-    CHECK(targets.at(3)[0].vertexId == 2 && targets.at(3)[1].vertexId == 5 && targets.at(3)[2].vertexId == 9);
-    CHECK(static_cast<Morph*>(morph)->floatToFixedScale() == 2.0f);
-    raw<void, int>(m, 3, 4);
-    CHECK(raw<int>(m, 5) == 4);
+    const Morph& concrete = *static_cast<Morph*>(morph);
+    const auto& targets = concrete.targets();
+    CHECK(targets.size() == 1 && targets.at(3).size() == 5);
+    CHECK(targets.at(3)[0].vertexId == 2 && targets.at(3)[1].vertexId == 3 && targets.at(3)[2].vertexId == 5 && targets.at(3)[4].vertexId == 258);
+    CHECK(concrete.floatToFixedScale() == 2.0f);
 
-    const int expectedBytes = 3 * static_cast<int>(sizeof(MorphVertexInfo)) + 2 * 1024 * 1024 + 16 * 1024;
+    // The texture data: vertices 2, 3, 5, 9 are in column 0, vertex 258 is row 2 of column 1; runs are consecutive rows.
+    const MorphTextures& textures = concrete.textures();
+    CHECK(textures.deltaWidth == 4 && textures.height == 256 && textures.sideSpeedWidth() == 2);
+    CHECK(textures.deltaScale == 16384.0f);
+    CHECK(textures.runs.size() == 4);
+    CHECK(textures.runs[0].firstRow == 2 && textures.runs[0].rowCount == 2 && textures.runs[0].column == 0);
+    CHECK(textures.runs[1].firstRow == 5 && textures.runs[1].rowCount == 1);
+    CHECK(textures.runs[3].column == 1 && textures.runs[3].firstRow == 2);
+    const size_t texel = (static_cast<size_t>(2) * textures.deltaWidth + 0) * 4;
+    CHECK(textures.delta[texel] == 0x7FFF + 2 && textures.delta[texel + 1] == 0x7FFF);
+    CHECK(textures.delta[texel + 4 + 2] == 0x7FFF - 1);
+    CHECK(textures.sideSpeed[(static_cast<size_t>(2) * textures.sideSpeedWidth()) * 4] == 127);
+    CHECK(textures.sideSpeed[(static_cast<size_t>(2) * textures.sideSpeedWidth()) * 4 + 1] == 255);
+    CHECK(concrete.textureBytes() == textures.delta.size() * 2 + textures.sideSpeed.size());
+
+    const int expectedBytes = static_cast<int>(concrete.textureBytes()) + 2 * 1024 * 1024 + 16 * 1024;
     CHECK(manager.hardwareMemoryBytes() == expectedBytes);
+
+    // Weights: a target draws when one of its four floats reaches 0.001; targets without data never do.
+    MorphWeight weights[5] = {};
+    weights[3].pairDelayed = -0.002f;
+    weights[1].current = 1.0f;
+    weights[4].current = 0.0005f;
+    std::vector<int> active;
+    concrete.collectActiveTargets(weights, active);
+    CHECK(active.size() == 1 && active[0] == 3);
 
     MorphList* list = raw<MorphList*>(mgr, 15);
     CHECK(list != nullptr && list->count == 0);
     raw<void, MorphList*>(mgr, 10, list);
     CHECK(host.passes == 1);
-    raw<void, MorphList*, IMorph*, int>(mgr, 12, list, morph, 0);
+    raw<void, MorphList*, GmodMorph*, int, const MorphWeight*>(mgr, 12, list, morph, 5, weights);
     CHECK(list->count == 1 && list->morphs[0] == morph);
+    CHECK(host.weightDraws == 1 && host.lastDrawPosition == 0 && host.lastActive == std::vector<int>{3});
     raw<void, MorphList*>(mgr, 11, list);
     CHECK(host.ends == 1);
 
+    // A morph with nothing active stays out of the list.
+    MorphWeight idle[5] = {};
+    raw<void, MorphList*, GmodMorph*, int, const MorphWeight*>(mgr, 12, list, morph, 5, idle);
+    CHECK(list->count == 1 && host.weightDraws == 1);
+
     // The accumulator tile and the stock texture coordinate formula.
     float uv[2] = {};
-    CHECK(raw<bool, MorphList*, float*, IMorph*, int>(mgr, 14, list, uv, morph, 0));
+    CHECK(raw<bool, MorphList*, float*, GmodMorph*, int>(mgr, 14, list, uv, morph, 0));
     CHECK(std::fabs(uv[0] - 0.5f / 512.0f) < 1e-9f && std::fabs(uv[1] - 0.5f / 512.0f) < 1e-9f);
-    CHECK(raw<bool, MorphList*, float*, IMorph*, int>(mgr, 14, list, uv, morph, 300));
+    CHECK(raw<bool, MorphList*, float*, GmodMorph*, int>(mgr, 14, list, uv, morph, 300));
     CHECK(std::fabs(uv[0] - (2.0f + 0.5f) / 512.0f) < 1e-9f);
     CHECK(std::fabs(uv[1] - ((0.0f - 1.0f) * 256.0f + 300.0f + 0.5f) / 512.0f) < 1e-9f);
     raw<void, const MorphList&>(m, 4, *list);
-    CHECK(host.last.tileWidth == 256 && host.last.tilesPerRow == 2 && host.last.rowOffset == 0);
+    CHECK(host.last.tileWidth == 256 && host.last.fieldCount == 2 && host.last.rowOffset == 0 && host.last.columnOffset == 0);
 
     // A fifth morph is refused with the stock message.
-    std::vector<IMorph*> more;
+    std::vector<GmodMorph*> more;
     for (int i = 0; i < 4; ++i) {
-        more.push_back(raw<IMorph*>(mgr, 7));
-        raw<void, MorphList*, IMorph*, int>(mgr, 12, list, more.back(), 0);
+        more.push_back(raw<GmodMorph*>(mgr, 7));
+        void* extra = more.back();
+        raw<void, int>(extra, 3, kMorphPosition);
+        raw<void, float>(extra, 0, 1.0f);
+        v.vertexId = 0;
+        raw<void, const MorphVertexInfo&>(extra, 1, v);
+        raw<void>(extra, 2);
+        raw<void, MorphList*, GmodMorph*, int, const MorphWeight*>(mgr, 12, list, more.back(), 5, weights);
     }
     CHECK(list->count == 4);
     CHECK(host.warnings == "Attempted to morph too many meshes in a single model!\n");
+    raw<void, const MorphList&>(more[1], 4, *list);
+    CHECK(host.last.rowOffset == 256 && host.last.columnOffset == 0);
+    raw<void, const MorphList&>(more[0], 4, *list);
+    CHECK(host.last.rowOffset == 0 && host.last.columnOffset == 256);
 
     int frameBefore = manager.frame();
     raw<void>(mgr, 13);
     CHECK(manager.frame() == frameBefore + 1);
 
-    raw<void, IMorph*>(mgr, 8, morph);
-    for (IMorph* extra : more) raw<void, IMorph*>(mgr, 8, extra);
+    raw<void, GmodMorph*>(mgr, 8, morph);
+    for (GmodMorph* extra : more) raw<void, GmodMorph*>(mgr, 8, extra);
+    CHECK(host.released == 5);
     CHECK(manager.hardwareMemoryBytes() == 2 * 1024 * 1024 + 16 * 1024);
     raw<void, MorphList*>(mgr, 16, list);
     raw<void>(mgr, 4);

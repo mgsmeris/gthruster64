@@ -494,19 +494,56 @@ int RenderContext::GetNumActiveDeformations() const { return api_.GetNumActiveDe
 
 // ---- morphs and flex weights, colour correction: later phases
 
-IMorph* RenderContext::CreateMorph(MorphFormat_t, const char*) {
-    unsupported("CreateMorph");
-    return nullptr;
+// The context's morphs are the material system's own objects (morph.h) behind the SDK's interface, whose first three slots
+// they share.
+IMorph* RenderContext::CreateMorph(MorphFormat_t format, const char*) {
+    if (!morphs_ || format == 0) {
+        Warn("CreateMorph invalid input\n");
+        return nullptr;
+    }
+    GmodMorph* morph = morphs_->CreateMorph();
+    morph->SetMorphFormat(static_cast<int>(format));
+    return reinterpret_cast<IMorph*>(morph);
 }
-void RenderContext::DestroyMorph(IMorph*) { unsupported("DestroyMorph"); }
-void RenderContext::BindMorph(IMorph*) { unsupported("BindMorph"); }
+
+void RenderContext::DestroyMorph(IMorph* morph) {
+    if (!morphs_ || !morph) return;
+    if (boundMorph_ == morph) BindMorph(nullptr);
+    morphs_->DestroyMorph(reinterpret_cast<GmodMorph*>(morph));
+}
+
+void RenderContext::BindMorph(IMorph* morph) {
+    if (boundMorph_ != morph) api_.FlushBufferedPrimitives();
+    api_.EnableHWMorphing(morph != nullptr);
+    boundMorph_ = morph;
+    GmodMorph* bound = reinterpret_cast<GmodMorph*>(morph);
+    util_.setBoundMorphFormat(bound ? bound->GetMorphFormat() : 0);
+    if (bound) bound->SelectInList(morphList_);
+}
+
 void RenderContext::SetFlexWeights(int firstWeight, int count, const MorphWeight_t* weights) { api_.SetFlexWeights(firstWeight, count, weights); }
-void RenderContext::BeginMorphAccumulation() { unsupported("BeginMorphAccumulation"); }
-void RenderContext::EndMorphAccumulation() { unsupported("EndMorphAccumulation"); }
-void RenderContext::AccumulateMorph(IMorph*, int, const MorphWeight_t*) { unsupported("AccumulateMorph"); }
-bool RenderContext::GetMorphAccumulatorTexCoord(Vector2D*, IMorph*, int) {
-    unsupported("GetMorphAccumulatorTexCoord");
-    return false;
+
+void RenderContext::BeginMorphAccumulation() {
+    if (morphs_) morphs_->BeginAccumulation(&morphList_);
+}
+
+void RenderContext::EndMorphAccumulation() {
+    if (morphs_) morphs_->EndAccumulation(&morphList_);
+}
+
+void RenderContext::AccumulateMorph(IMorph* morph, int count, const MorphWeight_t* weights) {
+    if (!morphs_ || !morph) return;
+    morphs_->AccumulateMorph(&morphList_, reinterpret_cast<GmodMorph*>(morph), count, reinterpret_cast<const MorphWeight*>(weights));
+}
+
+bool RenderContext::GetMorphAccumulatorTexCoord(Vector2D* texCoord, IMorph* morph, int vertex) {
+    float uv[2] = {};
+    if (!morphs_ || !morphs_->GetTexCoord(&morphList_, uv, reinterpret_cast<GmodMorph*>(morph), vertex)) {
+        texCoord->Init(0.0f, 0.0f);
+        return false;
+    }
+    texCoord->Init(uv[0], uv[1]);
+    return true;
 }
 void RenderContext::EnableColorCorrection(bool) { unsupported("EnableColorCorrection"); }
 ColorCorrectionHandle_t RenderContext::AddLookup(const char*) {

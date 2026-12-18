@@ -46,6 +46,8 @@ struct QueuedContextParts {
 
 class QueuedRenderContext final : public IMatRenderContext {
 public:
+    // The hardware morph manager: morph data is made and edited on this thread, the draws run on the render thread.
+    void setMorphs(MorphManager* morphs) { morphs_ = morphs; }
     explicit QueuedRenderContext(const QueuedContextParts& parts);
     ~QueuedRenderContext();
 
@@ -309,6 +311,8 @@ private:
 
     int numBones_ = 0;
     int deformations_ = 0;
+    MorphManager* morphs_ = nullptr;
+    MorphList morphList_{};   // what the render thread's list will hold, kept to answer GetMorphAccumulatorTexCoord here
     MaterialFogMode_t fogMode_ = MATERIAL_FOG_NONE;
     float fogStart_ = 0.0f, fogEnd_ = 0.0f, fogZ_ = 0.0f, fogMaxDensity_ = 1.0f;
     unsigned char fogColour_[3] = {};

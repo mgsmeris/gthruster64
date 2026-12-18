@@ -15,7 +15,9 @@
 #include <vector>
 
 #include "KeyValues.h"
+#include "materialsystem/deformations.h"
 #include "materialsystem/imesh.h"
+#include "materialsystem/imorph.h"
 #include "materialsystem/materialsystem_config.h"
 
 #include "color_correction.h"
@@ -23,6 +25,7 @@
 #include "game_files.h"
 #include "gmod/imaterialsystem.h"
 #include "gmod/imaterialvar.h"
+#include "morph.h"
 
 namespace {
 
@@ -48,6 +51,44 @@ void checkQuad(const Pixel& got, const char* what) {
 std::string lower(std::string text) {
     for (char& c : text) c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
+}
+
+
+// ---- hardware morphs
+
+// A half float as the accumulator target stores it.
+float halfToFloat(uint16_t half) {
+    const int exponent = (half >> 10) & 0x1F;
+    const float fraction = static_cast<float>(half & 0x3FF);
+    const float magnitude = exponent == 0 ? std::ldexp(fraction, -24) : std::ldexp(1.0f + fraction / 1024.0f, exponent - 15);
+    return (half & 0x8000) ? -magnitude : magnitude;
+}
+
+struct MorphTestVertex {
+    int vertex, target;
+    float position[3], normal[3], wrinkle;
+    unsigned char speed, side;
+};
+
+// The studiorender flex reference (sr/flex.cpp accumulateFlexes): a target is active when one of its four weights reaches 0.001, and
+// each vertex gets blended * delta with blended = (pair - own) * side / 255 + own, own = speed * (w - delayed) + delayed.
+struct MorphReference {
+    float position[3] = {}, normal[3] = {}, wrinkle = 0;
+};
+
+void referenceFlex(const MorphTestVertex& v, const g64ms::MorphWeight& w, MorphReference& out) {
+    constexpr float kActive = 0.001f, kByteToUnit = 0.003921569f;
+    const auto negligible = [](float x) { return x > -kActive && x < kActive; };
+    if (negligible(w.current) && negligible(w.delayed) && negligible(w.pair) && negligible(w.pairDelayed)) return;
+    const float speed = static_cast<float>(v.speed) * kByteToUnit;
+    const float own = speed * (w.current - w.delayed) + w.delayed;
+    const float pair = speed * (w.pair - w.pairDelayed) + w.pairDelayed;
+    const float blended = (pair - own) * static_cast<float>(v.side) * kByteToUnit + own;
+    for (int i = 0; i < 3; ++i) {
+        out.position[i] += blended * v.position[i];
+        out.normal[i] += blended * v.normal[i];
+    }
+    out.wrinkle += blended * v.wrinkle;
 }
 
 constexpr const char* kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfloor005a", "dev/dev_measuregeneric01", "concrete/forest_road01"};
@@ -505,11 +546,120 @@ int main(int argc, char** argv) {
             const Pixel lookupOnly = drawPass(0.0f, 1.0f);
             const Pixel both = drawPass(1.0f, 1.0f);
             bool additive = true;
-            for (size_t channel = 0; channel < 3; ++channel) additive = additive && std::abs(both[channel] - (base[channel] + lookupOnly[channel])) <= 2;
+            for (size_t channel = 0; channel < 3; ++channel) additive = additive && std::abs(both[channel] - (std::min)(255, base[channel] + lookupOnly[channel])) <= 2;   // the target saturates
             check(base[0] != 0 || base[1] != 0 || base[2] != 0, "the picture's weight puts colour on the target");
             check(additive, "the weights of the pass add up");
         }
         correction->RemoveLookup(lookup);
+        system->Flush(true);
+    }
+
+
+    std::printf("hardware morphs\n");
+    {
+        constexpr int kMorphFormat = 1 | 2 | 4 | 8 | 16;   // position, normal, wrinkle, speed, side
+        constexpr float kFixedScale = 1000.0f;
+        constexpr int kTargets = 3, kVertices = 300;
+        std::vector<MorphTestVertex> data;
+        unsigned seed = 12345;
+        const auto next = [&seed]() {
+            seed = seed * 1664525u + 1013904223u;
+            return static_cast<float>((seed >> 8) & 0xFFFF) / 65535.0f * 2.0f - 1.0f;
+        };
+        for (int target = 0; target < kTargets; ++target)
+            for (int vertex = 0; vertex < kVertices; ++vertex) {
+                if ((vertex + target) % 7 == 0) continue;   // gaps split the runs
+                MorphTestVertex v{vertex, target, {next() * 4, next() * 4, next() * 4}, {next(), next(), next()}, next(),
+                                  static_cast<unsigned char>((vertex * 37 + target * 11) & 0xFF), static_cast<unsigned char>((vertex * 91 + target * 5) & 0xFF)};
+                data.push_back(v);
+            }
+
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ::IMorph* morph = ctx->CreateMorph(kMorphFormat, "g64test");
+        check(morph != nullptr, "CreateMorph makes a morph");
+        check(ctx->CreateMorph(0, "bad") == nullptr, "CreateMorph refuses format 0");
+        if (morph) {
+            morph->Lock(kFixedScale);
+            for (const MorphTestVertex& v : data) {
+                MorphVertexInfo_t info{};
+                info.m_nVertexId = v.vertex;
+                info.m_nMorphTargetId = v.target;
+                info.m_PositionDelta.Init(v.position[0], v.position[1], v.position[2]);
+                info.m_NormalDelta.Init(v.normal[0], v.normal[1], v.normal[2]);
+                info.m_flWrinkleDelta = v.wrinkle;
+                info.m_flSpeed = static_cast<float>(v.speed) / 255.0f;
+                info.m_flSide = static_cast<float>(v.side) / 255.0f;
+                morph->AddMorph(info);
+            }
+            morph->Unlock();
+
+            g64ms::MorphWeight weights[kTargets] = {{0.8f, 0.3f, 0.5f, 0.1f}, {0.25f, 0.25f, 0.0f, 0.0f}, {0.0f, 0.0005f, 0.0f, 0.0f}};
+            g64ms::ITexture* accumulator = system->FindTexture("_rt_MorphAccumulator", "RenderTargets", false, 0);
+            g64ms::ITexture* weightTexture = system->FindTexture("_rt_MorphWeight", "RenderTargets", false, 0);
+            check(accumulator && weightTexture, "the accumulator and weight targets exist");
+
+            constexpr int kFields = 2, kRows = 256, kColumns = 2;
+            std::vector<unsigned short> pixels(static_cast<size_t>(kFields * kColumns) * kRows * 4, 0);
+            std::vector<MorphReference> expected(kVertices);
+            for (const MorphTestVertex& v : data) referenceFlex(v, weights[v.target], expected[static_cast<size_t>(v.vertex)]);
+            float worst = 0.0f;
+            int bad = 0;
+            const auto compare = [&]() {
+                worst = 0.0f;
+                bad = 0;
+                for (int vertex = 0; vertex < kVertices; ++vertex) {
+                    const int column = vertex / kRows, row = vertex % kRows;
+                    const MorphReference& want = expected[static_cast<size_t>(vertex)];
+                    const auto texel = [&](int field, int channel) {
+                        return halfToFloat(pixels[(static_cast<size_t>(row) * kFields * kColumns + static_cast<size_t>(column * kFields + field)) * 4 + static_cast<size_t>(channel)]);
+                    };
+                    const float wants[7] = {want.position[0], want.position[1], want.position[2], want.wrinkle, want.normal[0], want.normal[1], want.normal[2]};
+                    const float gots[7] = {texel(0, 0), texel(0, 1), texel(0, 2), texel(0, 3), texel(1, 0), texel(1, 1), texel(1, 2)};
+                    for (int k = 0; k < 7; ++k) {
+                        const float error = std::fabs(gots[k] - wants[k]);
+                        worst = (std::max)(worst, error);
+                        if (error > 0.02f + 0.004f * std::fabs(wants[k])) ++bad;
+                    }
+                }
+            };
+            // The pipelines compile and the textures upload in the background; a pass before they are ready draws with stand-ins.
+            // The pass is repeated until it matches.
+            int framesUntilDrawn = 0;
+            for (; framesUntilDrawn < 1000; ++framesUntilDrawn) {
+                system->BeginFrame(0.015f);
+                ctx->BeginRender();
+                ctx->BindMorph(morph);
+                ctx->BeginMorphAccumulation();
+                ctx->AccumulateMorph(morph, kTargets, reinterpret_cast<const MorphWeight_t*>(weights));
+                ctx->EndMorphAccumulation();
+                if (framesUntilDrawn == 0) {
+                    Vector2D coord;
+                    check(ctx->GetMorphAccumulatorTexCoord(&coord, morph, 3) && std::fabs(coord.x - 0.5f / 512.0f) < 1e-6f &&
+                              std::fabs(coord.y - 3.5f / 512.0f) < 1e-6f,
+                          "GetMorphAccumulatorTexCoord gives the vertex's texel centre in the first tile");
+                }
+                ctx->SetRenderTarget(accumulator);
+                ctx->ReadPixels(0, 0, kFields * kColumns, kRows, reinterpret_cast<unsigned char*>(pixels.data()), IMAGE_FORMAT_RGBA16161616F);
+                ctx->SetRenderTarget(nullptr);
+                ctx->BindMorph(nullptr);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                compare();
+                if (bad == 0) break;
+                Sleep(5);
+            }
+            char detail[96];
+            std::snprintf(detail, sizeof detail, "worst error %.5f, %d channels off, after %d frames", worst, bad, framesUntilDrawn);
+            check(bad == 0, "the accumulated vertex deltas match the CPU flex reference", detail);
+            ctx->DestroyMorph(morph);
+        }
+
+        BoxDeformation_t box;
+        ctx->PushDeformation(&box);
+        check(ctx->GetNumActiveDeformations() == 1, "PushDeformation counts");
+        ctx->PopDeformation();
+        check(ctx->GetNumActiveDeformations() == 0, "PopDeformation takes it back");
         system->Flush(true);
     }
 

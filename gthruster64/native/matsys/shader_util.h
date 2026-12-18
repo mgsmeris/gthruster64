@@ -44,7 +44,7 @@ public:
     bool InFlashlightMode() const override { return flashlightMode_; }
     void NoteAnisotropicLevel(int level) override { anisotropicLevel_ = level; }
     bool InEditorMode() const override { return false; }
-    ::MorphFormat_t GetBoundMorphFormat() override { return 0; }
+    ::MorphFormat_t GetBoundMorphFormat() override { return boundMorphFormat_; }
     ::ITexture* GetRenderTargetEx(int id) override;
     void DrawClearBufferQuad(unsigned char r, unsigned char g, unsigned char b, unsigned char a, bool clearColour, bool clearAlpha, bool clearDepth) override;
     bool OnDrawMesh(IMesh*, int, int) override { return true; }
@@ -55,7 +55,7 @@ public:
     bool OnFlushBufferedPrimitives() override { return true; }
     void SyncMatrices() override {}
     void SyncMatrix(MaterialMatrixMode_t) override {}
-    void BindStandardVertexTexture(VertexTextureSampler_t, StandardTextureId_t) override {}
+    void BindStandardVertexTexture(VertexTextureSampler_t sampler, StandardTextureId_t id) override;
     void GetStandardTextureDimensions(int* width, int* height, StandardTextureId_t id) override;
     int MaxHWMorphBatchCount() const override { return 0; }
     void GetCurrentColorCorrection(ShaderColorCorrectionInfo_t* info) override;
@@ -76,6 +76,8 @@ public:
     void setTextures(TextureServices* textures) { textures_ = textures; }
     // The cubemap TEXTURE_LOCAL_ENV_CUBEMAP binds: the one the map's env_cubemap entity nearest the surface chose.
     void setLocalCubemap(intptr_t handle) { localCubemap_ = handle; }
+    // The format of the morph the context bound (0: none); the shader API reports it to the shaders.
+    void setBoundMorphFormat(int format) { boundMorphFormat_ = format; }
 
 private:
     void bindFullFrameTexture(Sampler_t sampler, const char* name);
@@ -91,6 +93,7 @@ private:
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;
     intptr_t localCubemap_ = 0;
+    int boundMorphFormat_ = 0;
 };
 
 }   // namespace g64ms

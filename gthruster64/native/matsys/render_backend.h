@@ -16,6 +16,8 @@
 #include "immediate_context.h"
 #include "lightmap_system.h"
 #include "material_dict.h"
+#include "morph.h"
+#include "morph_renderer.h"
 #include "queued_context.h"
 #include "render_context.h"
 #include "render_queue.h"
@@ -82,6 +84,8 @@ public:
     RenderContext& immediateContext() { return *render_; }
     QueuedRenderContext* queuedContext() { return queued_.get(); }
     RenderQueue* queue() { return queue_.get(); }
+    MorphManager& morphs() { return *morphs_; }
+    MorphRenderer& morphRenderer() { return *morphRenderer_; }
 
 private:
     explicit RenderBackend(const RenderBackendParts& parts);
@@ -99,6 +103,9 @@ private:
     std::unique_ptr<RenderQueue> queue_;
     std::unique_ptr<QueuedRenderContext> queued_;
     std::unique_ptr<SynchronisedRuntime> runtime_;
+    // Last: they release their materials and render targets through the pieces above.
+    std::unique_ptr<MorphRenderer> morphRenderer_;
+    std::unique_ptr<MorphManager> morphs_;
 };
 
 }   // namespace g64ms

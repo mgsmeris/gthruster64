@@ -1778,13 +1778,47 @@ public:
     }
     bool ShouldWriteDepthToDestAlpha() const override { return hwHdr() != HDR_TYPE_FLOAT; }
     bool InEditorMode() const override { return false; }
-    bool IsHWMorphingEnabled() const override { return false; }
-    MorphFormat_t GetBoundMorphFormat() override { return 0; }
-    void EnableHWMorphing(bool) override {}
-    int GetNumActiveDeformations() const override { return 0; }
-    int GetPackedDeformationInformation(int, float*, int, int, int*) const override { return 0; }
-    void PushDeformation(const DeformationBase_t*) override {}
-    void PopDeformation() override {}
+    bool IsHWMorphingEnabled() const override { return hwMorphing; }
+    MorphFormat_t GetBoundMorphFormat() override { IShaderUtil* u = Util(); return u ? u->GetBoundMorphFormat() : 0; }
+    void EnableHWMorphing(bool enable) override { hwMorphing = enable; }
+
+    // The deformation stack as the stock shader API keeps it: an entry is the type, the number of floats of the payload
+    // and the payload, which is the deformation structure after its type field (a box deformation: four padded vectors).
+    // The shaders read the stack through GetPackedDeformationInformation, oldest entry first.
+    static constexpr int MaxDeformations = 16, MaxDeformationFloats = 16, FloatsPerVector = 4;
+    struct DeformationEntry { int type; int floatCount; float payload[MaxDeformationFloats]; };
+    DeformationEntry deformations[MaxDeformations] = {};
+    int deformationCount = 0;
+    bool hwMorphing = false;
+
+    int GetNumActiveDeformations() const override { return deformationCount; }
+    int GetPackedDeformationInformation(int understoodMask, float* constantsOut, int bufferBytes, int maxDeformations, int* typesOut) const override
+    {
+        if (typesOut) memset(typesOut, 0, size_t(maxDeformations) * sizeof(int));
+        int written = 0;
+        for (int i = 0; i < deformationCount && written < maxDeformations; i++)
+        {
+            const DeformationEntry& e = deformations[i];
+            if (!((understoodMask >> e.type) & 1)) continue;
+            const int padded = (e.floatCount + FloatsPerVector - 1) / FloatsPerVector * FloatsPerVector;
+            if (bufferBytes < padded * int(sizeof(float))) continue;
+            memcpy(constantsOut, e.payload, size_t(e.floatCount) * sizeof(float));
+            constantsOut += padded;
+            bufferBytes -= padded * int(sizeof(float));
+            if (typesOut) typesOut[written] = e.type;
+            written++;
+        }
+        return written;
+    }
+    void PushDeformation(const DeformationBase_t* d) override
+    {
+        if (!d || deformationCount >= MaxDeformations) return;
+        DeformationEntry& e = deformations[deformationCount++];
+        e.type = d->m_eType;
+        e.floatCount = MaxDeformationFloats;   // the one deformation type there is, DEFORMATION_CLAMP_TO_BOX_IN_WORLDSPACE
+        memcpy(e.payload, reinterpret_cast<const uint8_t*>(d) + sizeof(int), sizeof e.payload);
+    }
+    void PopDeformation() override { if (deformationCount > 0) deformationCount--; }
     void MarkUnusedVertexFields(unsigned int, int, bool*) override {}
 
     // ---- the flex mesh: studiorender writes flex deltas into it, then SetFlexMesh on the model's mesh
@@ -1897,7 +1931,16 @@ public:
     void AcquireThreadOwnership() override {}
     void ReleaseThreadOwnership() override {}
     void EnableBuffer2FramesAhead(bool) override {}
-    void SetFlexWeights(int, int, const MorphWeight_t*) override {}
+    // The flex weights the vertex shaders read as constants c1024 and up. The constant buffer holds 256 vectors, so they
+    // are kept here until the shaders that take them from constants are supported (the morph accumulator takes them from a texture).
+    static constexpr int FlexWeightCount = 512, FlexWeightFloats = 4;
+    float flexWeights[FlexWeightCount][4] = {};
+    void SetFlexWeights(int first, int count, const MorphWeight_t* weights) override
+    {
+        if (first < 0 || !weights) return;
+        count = (std::min)(count, FlexWeightCount - first);
+        if (count > 0) memcpy(flexWeights[first], weights, size_t(count) * FlexWeightFloats * sizeof(float));
+    }
     void PrintfVA(char*, va_list) override {}
     void Printf(const char*, ...) override {}
     float Knob(char*, float* v) override { return v ? *v : 0.0f; }

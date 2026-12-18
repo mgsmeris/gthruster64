@@ -15,6 +15,15 @@ namespace {
 constexpr const char* kFullFrameName0 = "_rt_FullFrameFB";
 constexpr const char* kFullFrameName1 = "_rt_FullFrameFB1";
 constexpr const char* kRenderTargetGroup = "RenderTargets";
+constexpr const char* kMorphAccumulatorName = "_rt_MorphAccumulator";
+constexpr const char* kMorphWeightName = "_rt_MorphWeight";
+
+// The render target a morph standard texture id stands for, or null for any other id.
+const char* morphTextureName(StandardTextureId_t id) {
+    if (id == TEXTURE_MORPH_ACCUMULATOR) return kMorphAccumulatorName;
+    if (id == TEXTURE_MORPH_WEIGHTS) return kMorphWeightName;
+    return nullptr;
+}
 
 // Pitch of one image row, in bytes, for the formats the shader API converts.
 size_t rowBytes(g64tex::ImageFormat format, int width) {
@@ -92,6 +101,10 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
         bindFullFrameTexture(sampler, id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? kFullFrameName0 : kFullFrameName1);
         return;
     }
+    if (const char* morphName = morphTextureName(id)) {
+        bindFullFrameTexture(sampler, morphName);
+        return;
+    }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     if (!isLightmap) return;   // the constant textures (white, black, grey, flat normal) are made by the shader API itself
     // The *_FULLBRIGHT ids ask for a lit-everywhere page; a surface without a lightmap page reads white too.
@@ -107,6 +120,13 @@ void ShaderUtil::bindFullFrameTexture(Sampler_t sampler, const char* name) {
     if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
 }
 
+void ShaderUtil::BindStandardVertexTexture(VertexTextureSampler_t sampler, StandardTextureId_t id) {
+    const char* name = morphTextureName(id);
+    if (!api_ || !textures_ || !name) return;
+    ITexture* texture = textures_->load(name, kRenderTargetGroup, 0);
+    if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindVertexTexture(sampler, handle);
+}
+
 void ShaderUtil::GetLightmapDimensions(int* width, int* height) {
     *width = lightmaps_.pageWidth();
     *height = lightmaps_.pageHeight();
@@ -118,6 +138,11 @@ void ShaderUtil::DrawClearBufferQuad(unsigned char r, unsigned char g, unsigned 
 }
 
 void ShaderUtil::GetStandardTextureDimensions(int* width, int* height, StandardTextureId_t id) {
+    if (const char* morphName = morphTextureName(id)) {
+        *width = *height = 1;
+        if (textures_) textures_->actualSize(textures_->load(morphName, kRenderTargetGroup, 0), *width, *height);
+        return;
+    }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     *width = isLightmap ? lightmaps_.pageWidth() : 1;
     *height = isLightmap ? lightmaps_.pageHeight() : 1;

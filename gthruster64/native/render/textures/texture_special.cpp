@@ -256,7 +256,7 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
 }
 
 Texture* TextureSystem::createRenderTarget(std::string_view name, std::string_view group, const RenderTargetDesc& desc) {
-    auto texture = std::unique_ptr<Texture>(new Texture(*this, std::string(name), std::string(group), TextureKind::RenderTarget));
+    auto texture = std::unique_ptr<Texture>(new Texture(*this, normalizeName(name), std::string(group), TextureKind::RenderTarget));
     texture->renderTarget_ = desc;
     int width, height;
     ResolveRenderTargetSize(desc, backWidth_, backHeight_, picmip_.load(), width, height);

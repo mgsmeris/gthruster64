@@ -14,6 +14,7 @@
 #include "immediate_context.h"
 #include "lightmaps.h"
 #include "material_proxies.h"
+#include "morph.h"
 #include "render_target_stack.h"
 #include "shader_services.h"
 #include "shader_util.h"
@@ -63,6 +64,8 @@ public:
     IMesh* createStaticMeshRecorded(VertexFormat_t format, const char* textureGroup) { return immediate_.createStaticMesh(format, textureGroup); }
     void destroyStaticMeshRecorded(IMesh* mesh) { immediate_.destroyStaticMesh(mesh); }
     ImmediateContext& immediate() { return immediate_; }
+    // The hardware morph manager the morph slots call; without one CreateMorph fails and the others do nothing.
+    void setMorphs(MorphManager* morphs) { morphs_ = morphs; }
     // RenderTargetSource: the colour target `id` (0 to 3) of the top of the render target stack.
     ITexture* renderTarget(int id) const override;
     void beginFrame();
@@ -310,6 +313,10 @@ private:
     std::vector<std::string> unsupportedNames_;
     std::set<std::string> unsupportedSeen_;
     std::vector<std::unique_ptr<uint8_t[]>> renderData_;
+
+    MorphManager* morphs_ = nullptr;
+    MorphList morphList_{};   // the list BeginMorphAccumulation starts and AccumulateMorph fills
+    const void* boundMorph_ = nullptr;
 };
 
 }   // namespace g64ms

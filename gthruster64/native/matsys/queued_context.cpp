@@ -1,5 +1,7 @@
 #include "queued_context.h"
 
+#include "materialsystem/deformations.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -261,6 +263,23 @@ struct FlexWeightsCommand {
 void runFlexWeights(void* executor, const void* payload) {
     const auto* command = static_cast<const FlexWeightsCommand*>(payload);
     contextOf(executor).SetFlexWeights(command->first, command->count, command->weights);
+}
+
+struct AccumulateMorphCommand {
+    IMorph* morph;
+    int count;
+    const MorphWeight_t* weights;
+};
+void runAccumulateMorph(void* executor, const void* payload) {
+    const auto* command = static_cast<const AccumulateMorphCommand*>(payload);
+    contextOf(executor).AccumulateMorph(command->morph, command->count, command->weights);
+}
+
+struct DeformationCommand {
+    alignas(BoxDeformation_t) uint8_t bytes[sizeof(BoxDeformation_t)];
+};
+void runPushDeformation(void* executor, const void* payload) {
+    contextOf(executor).PushDeformation(reinterpret_cast<const DeformationBase_t*>(static_cast<const DeformationCommand*>(payload)->bytes));
 }
 
 template <class Work>
@@ -1007,21 +1026,34 @@ int QueuedRenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjec
     sync([&](RenderContext& context) { pixels = context.OcclusionQuery_GetNumPixelsRendered(query); });
     return pixels;
 }
-void QueuedRenderContext::PushDeformation(const DeformationBase_t*) {
-    unsupported("PushDeformation");
+void QueuedRenderContext::PushDeformation(const DeformationBase_t* deformation) {
+    if (!deformation) return;
+    auto* command = queue_.recording().append<DeformationCommand>(&runPushDeformation);
+    std::memcpy(command->bytes, deformation, sizeof command->bytes);
     ++deformations_;
 }
-void QueuedRenderContext::PopDeformation() { deformations_ = (std::max)(deformations_ - 1, 0); }
+void QueuedRenderContext::PopDeformation() {
+    if (deformations_ == 0) return;
+    --deformations_;
+    record(&RenderContext::PopDeformation);
+}
 int QueuedRenderContext::GetNumActiveDeformations() const { return deformations_; }
 
-// ---- morphs and colour correction: as in RenderContext
+// ---- morphs: the data is made here, the weights and the draws run on the render thread
 
-IMorph* QueuedRenderContext::CreateMorph(MorphFormat_t, const char*) {
-    unsupported("CreateMorph");
-    return nullptr;
+IMorph* QueuedRenderContext::CreateMorph(MorphFormat_t format, const char*) {
+    if (!morphs_ || format == 0) {
+        Warn("CreateMorph invalid input\n");
+        return nullptr;
+    }
+    GmodMorph* morph = morphs_->CreateMorph();
+    morph->SetMorphFormat(static_cast<int>(format));
+    return reinterpret_cast<IMorph*>(morph);
 }
-void QueuedRenderContext::DestroyMorph(IMorph*) { unsupported("DestroyMorph"); }
-void QueuedRenderContext::BindMorph(IMorph*) { unsupported("BindMorph"); }
+void QueuedRenderContext::DestroyMorph(IMorph* morph) {
+    if (morph) record(&RenderContext::DestroyMorph, morph);   // the render thread may still draw with it
+}
+void QueuedRenderContext::BindMorph(IMorph* morph) { record(&RenderContext::BindMorph, morph); }
 void QueuedRenderContext::SetFlexWeights(int firstWeight, int count, const MorphWeight_t* weights) {
     FrameBuffer& buffer = queue_.recording();
     auto* command = buffer.append<FlexWeightsCommand>(&runFlexWeights);
@@ -1030,12 +1062,32 @@ void QueuedRenderContext::SetFlexWeights(int firstWeight, int count, const Morph
     if (bytes) std::memcpy(copy, weights, bytes);
     *command = {firstWeight, count, copy};
 }
-void QueuedRenderContext::BeginMorphAccumulation() { unsupported("BeginMorphAccumulation"); }
-void QueuedRenderContext::EndMorphAccumulation() { unsupported("EndMorphAccumulation"); }
-void QueuedRenderContext::AccumulateMorph(IMorph*, int, const MorphWeight_t*) { unsupported("AccumulateMorph"); }
-bool QueuedRenderContext::GetMorphAccumulatorTexCoord(Vector2D*, IMorph*, int) {
-    unsupported("GetMorphAccumulatorTexCoord");
-    return false;
+void QueuedRenderContext::BeginMorphAccumulation() {
+    morphList_.count = 0;
+    record(&RenderContext::BeginMorphAccumulation);
+}
+void QueuedRenderContext::EndMorphAccumulation() { record(&RenderContext::EndMorphAccumulation); }
+void QueuedRenderContext::AccumulateMorph(IMorph* morph, int count, const MorphWeight_t* weights) {
+    if (!morph || count < 0) return;
+    const auto* weightSpan = reinterpret_cast<const MorphWeight*>(weights);
+    auto* target = reinterpret_cast<Morph*>(morph);
+    if (MorphManager::wouldJoin(morphList_, *target, std::span<const MorphWeight>(weightSpan, static_cast<size_t>(count))))
+        morphList_.morphs[morphList_.count++] = target;
+    FrameBuffer& buffer = queue_.recording();
+    auto* command = buffer.append<AccumulateMorphCommand>(&runAccumulateMorph);
+    const size_t bytes = static_cast<size_t>(count) * sizeof(MorphWeight_t);
+    auto* copy = static_cast<MorphWeight_t*>(buffer.allocateData(bytes));
+    if (bytes) std::memcpy(copy, weights, bytes);
+    *command = {morph, count, copy};
+}
+bool QueuedRenderContext::GetMorphAccumulatorTexCoord(Vector2D* texCoord, IMorph* morph, int vertex) {
+    float uv[2] = {};
+    if (!morphs_ || !morphs_->GetTexCoord(&morphList_, uv, reinterpret_cast<GmodMorph*>(morph), vertex)) {
+        texCoord->Init(0.0f, 0.0f);
+        return false;
+    }
+    texCoord->Init(uv[0], uv[1]);
+    return true;
 }
 void QueuedRenderContext::EnableColorCorrection(bool) { unsupported("EnableColorCorrection"); }
 ColorCorrectionHandle_t QueuedRenderContext::AddLookup(const char*) {

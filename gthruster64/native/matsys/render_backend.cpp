@@ -22,6 +22,7 @@ RenderBackend::RenderBackend(const RenderBackendParts& parts) : parts_(parts), m
 
 RenderBackend::~RenderBackend() {
     if (queue_) queue_->shutdown();
+    parts_.util.setBoundMorphFormat(0);
     if (dict_) dict_->setShaderRuntime(shaders_.get());   // materials die with the dictionary, after the synchronised runtime
     parts_.util.setColorCorrection(nullptr);
     parts_.util.setTextures(nullptr);
@@ -71,6 +72,13 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
 
     backend->runtime_ = std::make_unique<SynchronisedRuntime>(*backend->shaders_, *backend->queue_);
     backend->dict_->setShaderRuntime(backend->runtime_.get());
+
+    backend->morphRenderer_ = std::make_unique<MorphRenderer>(*backend->render_, *backend->stack_, *backend->dict_);
+    backend->morphs_ = std::make_unique<MorphManager>(*backend->morphRenderer_);
+    backend->morphs_->AllocateTargets();
+    backend->morphs_->AllocateMaterials();
+    backend->render_->setMorphs(backend->morphs_.get());
+    backend->queued_->setMorphs(backend->morphs_.get());
     return backend;
 }
 

@@ -53,7 +53,7 @@ private:
     void dumpMaterials(bool) override { system_.DebugPrintUsedMaterials(nullptr, true); }
     void dumpTextures() override { system_.DebugPrintUsedTextures(); }
     bool hdrEnabled() override { return false; }
-    int hwMorphMemoryBytes() override { return 0; }
+    int hwMorphMemoryBytes() override { return system_.backend() ? system_.backend()->morphs().hardwareMemoryBytes() : 0; }
     void resetTextureLodOverrides() override {}
     void saveTextureLodOverrides() override {}
 
