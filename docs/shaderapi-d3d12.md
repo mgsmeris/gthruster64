@@ -261,9 +261,88 @@ Offline (sa12test, RTX 3060, each session a process of its own; `SA12_BENCH=1` f
 27 to 112 ms, and then compiles, makes and skips nothing; the pixels are the same as without the
 warm-up. `SA12_WARMUP=1` runs the whole test with it on. Not measured in game yet.
 
+## Image quality (`gfx_aniso`, `gfx_mip_bias`, `gfx_aa`, `gfx_shadow_res`; sa12/quality.h, aa.h)
+
+Four switches, each its own line in `gthruster-options.txt` and its own entry on the launcher's Settings
+screen. They apply only with `shaderapi_d3d12=1`. **With all four off nothing of them runs: the sampler
+descriptions, pipelines, render targets and draws are those of the reference** (sa12test compares the
+samplers byte for byte after switching each on and off again). `Sa12SetImageQuality` passes them from the
+module to the shader API.
+
+**Defaults: all four off.** The measurements this machine can make offline (RTX 3060):
+
+| Option | Measured cost | Default and why |
+|---|---|---|
+| `gfx_aa` | +0.08 to 0.11 ms a frame at 1920x1080 on a worst-case picture (`SA12_BENCH=1`, "edge smoothing cost"): 1% of a 100 fps frame, 2% of a 200 fps one | Off. By the cost rule it would qualify at game frame rates; it stays off until the point where the scene ends (below) is confirmed in game |
+| `gfx_aniso` | not measurable offline: the harness has no draw load that shows it. 16x costs a few percent on texture-bound scenes | Off until measured in game |
+| `gfx_mip_bias` | the same sampling work as without it (one mip finer: more texels read, same taps) | Off until measured in game |
+| `gfx_shadow_res` | four times the depth fill and memory of each shadow map (2048 is 16 MB a map, with a 24-bit depth buffer) | Off |
+
+- **`gfx_aniso`.** A texture gets a 16x anisotropic sampler when it comes from a material: it has mips,
+  is neither a render target, a depth texture, a volume nor a cube map, and its filter is trilinear or
+  anisotropic with linear magnification. Interface and font textures have no mips, so they are left
+  alone, as are point-filtered textures and anything a Lua override or a per-stage point filter sets
+  afterwards (`StageSampler`). The engine's own anisotropy level (`SetAnisotropicLevel`) is not
+  changed, so a texture the engine already filters anisotropically keeps working.
+- **`gfx_mip_bias`.** The same set of textures gets `MipLODBias`: -0.5 with 16x anisotropic filtering
+  (the extra samples along the long axis keep the finer mip from shimmering), -0.25 with plain
+  trilinear filtering. A larger bias aliases fine, high-contrast textures (wires, grates) at a distance.
+- **`gfx_aa`.** SMAA 1x-style morphological anti-aliasing, written in-house from the published
+  description of the family (MLAA, SMAA), with no lookup textures: the coverage area of each edge
+  pattern is computed in the shader. It runs on the finished back buffer, so Source's own
+  post-processing (bloom, tone mapping, depth of field, screen effects through Lua) is already
+  in the picture, and the interface drawn after it stays sharp.
+  - *Passes (aa.h):* a copy of the back buffer; edges by luma with local contrast adaptation (threshold
+    0.1, a pixel's edge must be at least half the strongest around it); weights (16 pixels searched
+    each way, Z, L and U end shapes, the area under the line through the ends); the blend into the back
+    buffer along the stronger axis. Flat pixels are copied exactly. About 0.1 ms at 1080p.
+  - *Where the scene ends.* There is no call that says "the interface starts now", so a draw's projection
+    tells it (`ClassifyProjection`): a perspective projection is the scene; an orthographic one that
+    is not the identity (vgui's and the HUD's pixel-mapped one) is the interface; the identity is a
+    full-screen post-processing pass and counts as neither. The first interface draw to the back
+    buffer after scene draws smooths the picture, once a frame. A frame with scene draws and no
+    interface draw is smoothed just before it is presented. Draws to other render targets (reflections,
+    monitors, `render.RenderView` into a texture) never trigger or receive it.
+  - Not done: temporal filtering, and shapes longer than the 16-pixel search (they get a gentler slope).
+- **`gfx_shadow_res`.** The client asks for the flashlight depth textures through `r_flashlightdepthres`
+  (1024; `clientshadowmgr.cpp`, `InitDepthTextureShadows`) and keeps the size the first texture came out
+  with. A texture the shader API made larger than asked would be filled in its corner only, so the size
+  is raised where the client reads it: once the ConVar exists, the module sets the value to 2048
+  (int and float; the string is untouched, so a saved config keeps the player's setting). The client
+  compares the value every frame and makes its shadow textures again at the new size. A larger value
+  is left as it is. Render target creation in the shader API is unchanged.
+
+In-game checks wanted: `gfx_aa` smooths the 3D view and leaves the HUD, menus and vgui text sharp, with
+and without post-processing effects and with `cam.Start2D` scripts; `gfx_shadow_res` makes the
+flashlight's shadow sharper without a hitch when it switches on; frame times with each option.
+
+## Scene effects (`gfx_ssao`, `gfx_soft_shadows`, `gfx_hdr_tonemap`; sa12/ssao.h, tonemap.h, fullscreen.h)
+
+Three switches in `gthruster-options.txt` and on the launcher's Settings screen (Experimental), all default off. With all off, sampler, pipeline, shader and render-target creation is byte-identical to before (the depth buffer stays D24S8; no pass runs; shader text and cache keys are unchanged).
+
+**Where they run.** Ambient occlusion and the HDR curve are passes between the scene and the interface. The scene/interface boundary is the one the edge smoothing pass uses (projection class of the draws): the first interface draw after scene draws to the back buffer calls `Device::FinishScene()`; a frame with a scene and no interface is finished in `Present`. Order: occlusion, HDR curve, edge smoothing. A pass that fails to build or run logs once and turns itself off. `fullscreen.h` holds the shared part (fullscreen-triangle vertex shader, root signature, replace and multiply blend, barriers).
+
+**gfx_ssao.** Ground-truth ambient occlusion (Jimenez et al. 2016), written from the paper: 2 slice directions per pixel, rotated by interleaved gradient noise, 6 steps per side, horizon search, cosine-weighted arc integral. View-space position comes from the depth buffer and the projection of the scene draws; the normal from the depth neighbours (the smaller difference on each axis). Each pixel's sum is divided by the sum of the same slices over an open surface, so flat surfaces give exactly 1 without clamping noise. The occlusion and its two blur passes (depth-aware) run at half size; the last pass reads it back at full size with depth weights and multiplies the back buffer by `pow(visibility, 1.4)` mixed 0.85 (converted to the back buffer's gamma). Sky (depth 1.0) and the view model (drawn in depth range 0 to 0.1) are not darkened and do not occlude. The depth buffer becomes `R24G8_TYPELESS` (SRV `R24_UNORM_X8`) only when the switch is on, at the next creation or mode change.
+Cost at 1920x1080 on the RTX 3060 (`SA12_BENCH=1`): 0.29 to 0.32 ms per frame.
+Limits: the picture is darkened after lighting, so it also darkens lit surfaces (a forward renderer has no separate ambient term); it has the screen's blind spots (nothing off-screen or behind a nearer surface occludes).
+
+**gfx_soft_shadows.** The shadow compare of the flashlight and projected-texture shadow maps (`SampleCmpLevelZero` in the translated shader) becomes 16 Poisson taps of radius 2.5/1024 in map uv, each a hardware bilinear compare, rotated per pixel by interleaved gradient noise from `vPos`. Bias is unchanged. The option is `sm3::Options::softShadows`, bit 61 of the shader cache key; the warm-up replay stores it in the top bit of the recorded shadow mask (no format change).
+Cost (compute test, a 1920x1080 screen where every pixel reads the map): 0.25 ms hardware, 0.38 ms filtered, so +0.13 ms when the whole screen is lit by the flashlight; nothing where no shadow map is read.
+
+**gfx_hdr_tonemap.** Source's HDR here is integer HDR: the shaders multiply by the tonemap scale and write through the gamma table into the 8-bit back buffer, so highlights are already clipped in the shaders. A true tone map would need a float scene target, which the translated shaders' gamma lookup prevents. What is done is a display curve on the finished picture: `ACES(0.5135 x) / ACES(0.5135)` (Narkowicz fit) on 2.2-gamma-decoded values, normalised so black and white stay and middle grey (117) stays. It runs only when the map's HDR type is not none. Cost +0.02 to 0.03 ms (a copy of the back buffer plus one pass).
+
+**gfx_ssr: not done, no switch.** Screen-space reflections need a per-pixel reflectivity and normal; this renderer has neither (forward shading, no G-buffer). Normals from depth are faceted on displacements and props, the scene is already clipped to LDR so there are no bright sources to reflect, and applying it to every pixel would put reflections on matte surfaces. Water already has planar reflection and refraction. Doing SSR properly means a normal and reflectivity target written by the material shaders, which is a change to every shader permutation, not a pass.
+
+**Tests (sa12test).** Off: no pass has run and the depth is the reference format. AO on synthetic depth: a flat wall unchanged (darkest 255), a flat floor within 10 levels, a floor and wall crease darkened (mean 216 against 255), falloff ordering crease < near < far, far surfaces unchanged, sky and view-model columns exactly 255, 0 validation messages. HDR curve: black and white fixed, monotonic, within 1 level of the formula, middle grey kept, alpha kept; not run on a non-HDR map. Soft shadows: translation (off emits the hardware compare, on emits the filter, only bit 61 of the key differs, the filtered shader compiles), and on the card a 1024 map with an occluder edge: lit/shadowed far from the edge, midpoint 0.5, monotonic, penumbra several texels wide (hard compare: one texel). Triggers: depth readable after a mode change, occlusion once per frame at the first interface draw, scene-only frames finished in `Present`.
+
+**Needs an in-game check.**
+- AO: the view model and sky exclusion (assumes depth range 0 to 0.1 for the view model); a wrong projection when a script draws a 3D view with another FOV (the projection is taken from the last full-depth-range scene draw); darkening of lit surfaces and of areas next to props; the half-size occlusion at thin geometry (fences, railings); frame time; that the depth type change takes effect after a mode change or restart.
+- Soft shadows: acne or peter-panning at grazing angles (no receiver-plane bias); whether 2.5 texels of radius is the right softness; noise visible in motion; cost with the flashlight on large surfaces.
+- HDR curve: the look (toe, per-channel hue shift, saturated colours), and that it stays off on non-HDR maps.
+
 ## Tests
 
-- Offline, before any in-game use:
+- Offline, before any in-game use (image quality: sa12/qualitytest.inc, run with sa12test):
   - every interface is created through the factory;
   - vtable slot checks against the installed binaries;
   - a scripted frame through the real interfaces, compared pixel for pixel with the
@@ -289,6 +368,7 @@ warm-up. `SA12_WARMUP=1` runs the whole test with it on. Not measured in game ye
     generated shaders. There is no texture coordinate generation and no D3D9 fixed fog,
     because the reference has neither at DX level 95;
   - multiple render targets (targets 1-3), and the vertex ID stream for POSITION2.
+  - scene effects (offline only, not yet seen in game): ambient occlusion, soft shadow filter, HDR curve; see "Scene effects".
 - Runs in game since December 2026, on public servers too (RTX 3060 only). Black surfaces, z-fighting
   and flat colours were fixed and confirmed in game on 2026-12-16 (0.2.28).
 - Open: a graphics card hang on 2026-12-16 (0.2.28). Faults that can cause one are fixed in 0.2.29;

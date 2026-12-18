@@ -374,11 +374,38 @@ class HwConfig;
 static HwConfig* g_hw = nullptr;
 IShaderUtil* Util();
 
-// mat_hdr_level, the engine's ConVar (the reference's GetHDRType reads it). Found once through
-// vstdlib's ICvar, which GMod registers as VEngineCvar004 (the 2013 SDK's version; checked in
-// the shipped vstdlib: slots 12 and 13 are FindVar, through FindCommandBase at 10 and 11).
-// GMod's ConVar keeps the reference's x64 layout (name +0x18, parent +0x38, int value +0x58:
-// qms.h). 2, the ConVar's default, when it cannot be read (offline tests).
+// The engine's ConVars are found through vstdlib's ICvar, which GMod registers as VEngineCvar004
+// (the 2013 SDK's version; checked in the shipped vstdlib: slots 12 and 13 are FindVar, through
+// FindCommandBase at 10 and 11). GMod's ConVar keeps the reference's x64 layout (name +0x18,
+// parent +0x38, int value +0x58: qms.h).
+enum class ConVarLookup { NotLoaded, NoInterface, NotRegistered, Found };
+static ConVarLookup FindConVar(const char* name, void*& var)
+{
+    var = nullptr;
+    HMODULE v = GetModuleHandleW(L"vstdlib.dll");
+    auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
+    if (!create) return ConVarLookup::NotLoaded;
+    void* cvar = nullptr;
+    for (const char* version : { "VEngineCvar004", "VEngineCvar007" })
+        if ((cvar = create(version, nullptr)) != nullptr) break;
+    if (!cvar) return ConVarLookup::NoInterface;
+    using Find = void* (__fastcall*)(void*, const char*);
+    void** vt = *static_cast<void***>(cvar);
+    for (int slot : { 12, 13 })
+    {
+        __try
+        {
+            void* p = reinterpret_cast<Find>(vt[slot])(cvar, name);
+            const char* found = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
+            if (found && !strcmp(found, name)) { var = p; return ConVarLookup::Found; }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return ConVarLookup::NotRegistered;
+}
+
+// mat_hdr_level, the engine's ConVar (the reference's GetHDRType reads it). 2, the ConVar's
+// default, when it cannot be read (offline tests).
 // The shader DLL asks for the HDR type several times per draw (on the render thread), so the
 // lookup must never repeat per call: it is resolved once, and while vstdlib is not loaded it is
 // retried at most once a second.
@@ -394,29 +421,13 @@ static int HdrLevel()
         ULONGLONG now = GetTickCount64();
         if (now >= retryAt.load(std::memory_order_relaxed) && state.compare_exchange_strong(expect, 2))
         {
-            HMODULE v = GetModuleHandleW(L"vstdlib.dll");
-            auto create = v ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(v, "CreateInterface")) : nullptr;
-            void* cvar = nullptr;
-            for (const char* name : { "VEngineCvar004", "VEngineCvar007" })
-                if (create && (cvar = create(name, nullptr)) != nullptr) break;
-            if (!cvar)
+            ConVarLookup lookup = FindConVar("mat_hdr_level", var);
+            if (lookup == ConVarLookup::NotLoaded || lookup == ConVarLookup::NoInterface)
             {
                 // not loaded yet (or no ICvar at all): try again in a second
                 retryAt.store(now + 1000, std::memory_order_relaxed);
-                state.store(v && create ? 1 : 0, std::memory_order_release);
+                state.store(lookup == ConVarLookup::NoInterface ? 1 : 0, std::memory_order_release);
                 return 2;
-            }
-            using Find = void* (__fastcall*)(void*, const char*);
-            void** vt = *static_cast<void***>(cvar);
-            for (int slot : { 12, 13 })
-            {
-                __try
-                {
-                    void* p = reinterpret_cast<Find>(vt[slot])(cvar, "mat_hdr_level");
-                    const char* nm = p ? *reinterpret_cast<const char**>(static_cast<char*>(p) + 0x18) : nullptr;
-                    if (nm && !strcmp(nm, "mat_hdr_level")) { var = p; break; }
-                }
-                __except (EXCEPTION_EXECUTE_HANDLER) {}
             }
             // the ConVar is registered by a DLL that may load after the first call: look again
             // later while it is missing, else never again
@@ -743,6 +754,7 @@ static std::wstring g_dataFolder;
 static std::wstring DataFolder() { return g_dataFolder.empty() ? ShaderManager::ModuleFolder() : g_dataFolder; }
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
+static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
 static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
@@ -808,6 +820,7 @@ public:
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
+        frame.wantReadableDepth = g_quality.ssao;
         if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
         {
             Say("shaderapi12: %s", why);
@@ -825,6 +838,7 @@ public:
         }
         render.log = Say;
         render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
+        render.quality = g_quality;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
             Say("shaderapi12: %s", why);
@@ -901,6 +915,8 @@ public:
             }
         } presentEnd{ render.prof, pt0 };
         ReportFrameCost();
+        if (render.quality.ScenePasses()) EndFrameScene();
+        if (render.quality.shadowRes && !shadowMapRaised) RaiseShadowMapSize();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
             static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0, lastDisk = 0, lastPre = 0, lastWaits = 0;
@@ -923,6 +939,40 @@ public:
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
+    }
+    // The passes over the scene (gfx_ssao, gfx_hdr_tonemap, gfx_aa) run once a frame, before the first draw
+    // of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
+    // and no interface draws gets them here, before it is presented.
+    bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
+    void FinishScene()
+    {
+        sceneFinished = true;
+        render.FinishScene(sceneHdr);
+        if (!render.ssao.Error().empty()) { Say("shaderapi12: %s; ambient occlusion is off", render.ssao.Error().c_str()); render.quality.ssao = false; }
+        if (!render.tonemapper.Error().empty()) { Say("shaderapi12: %s; the HDR curve is off", render.tonemapper.Error().c_str()); render.quality.hdrTonemap = false; }
+        if (!render.smoother.error.empty()) { Say("shaderapi12: %s; edge smoothing is off", render.smoother.error.c_str()); render.quality.antiAlias = false; }
+    }
+    void EndFrameScene()
+    {
+        if (sceneDrawn && !sceneFinished) FinishScene();
+        sceneDrawn = sceneFinished = false;
+    }
+    // gfx_shadow_res: once the client has registered its flashlight depth ConVar, its size is raised
+    // (quality.h). The client makes its shadow textures again at the new size.
+    bool shadowMapRaised = false;
+    void RaiseShadowMapSize()
+    {
+        static ULONGLONG retryAt = 0;
+        ULONGLONG now = GetTickCount64();
+        if (now < retryAt) return;
+        void* var = nullptr;
+        if (FindConVar("r_flashlightdepthres", var) != ConVarLookup::Found) { retryAt = now + 1000; return; }
+        __try
+        {
+            if (RaiseConVarInt(var, ShadowMapSize)) Say("shaderapi12: flashlight shadow maps raised to %d", ShadowMapSize);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { Say("shaderapi12: r_flashlightdepthres not writable; shadow maps stay as they are"); }
+        shadowMapRaised = true;
     }
     // With it: the pipelines made in the last 10 s, and those a draw had to ask for.
     void ReportWarmup()
@@ -1276,6 +1326,7 @@ public:
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
         LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
         pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
+        if (device->render.quality.ScenePasses()) TrackSceneBoundary();
         {
             // targets and texture states as the last pass left them while nothing they come
             // from changed: bindings (texVersion), the list, and every resource state
@@ -1487,6 +1538,27 @@ public:
     {
         if (n >= 0 && n < 16 && !stageBorder[n]) { stageBorder[n] = 1; texVersion++; }
     }
+    // The scene passes: what this draw is says where the scene ends. Scene draws to the back buffer
+    // (perspective projection) mark it as drawn and give the projection the depth buffer is read with;
+    // the first interface draw after that finds the scene finished. The view model is drawn with a
+    // depth range of 0 to 0.1 and its projection is not the scene's, so it does not give one.
+    void TrackSceneBoundary()
+    {
+        Device& d = *device;
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneFinished) return;
+        const M4& projection = xf.Top(Transforms::Projection);
+        switch (ClassifyProjection(projection.m))
+        {
+        case DrawKind::Scene:
+            d.sceneDrawn = true;
+            if (!viewportSet || viewport.m_flMaxZ >= 1.0f) d.render.sceneProjection = SceneProjection::Of(projection.m);
+            d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
+            break;
+        case DrawKind::Interface: if (d.sceneDrawn) d.FinishScene(); break;
+        case DrawKind::Other: break;
+        }
+    }
+    void SamplerSettingsChanged() { texVersion++; }
     // The sampler of a bound texture with the overrides applied.
     D3D12_SAMPLER_DESC StageSampler(int i, const Texture* t) const
     {
@@ -2971,6 +3043,93 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
+// The image-quality switches (gfx_aniso, gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
+// gfx_hdr_tonemap); applied to the device made next and the current one. The depth buffer is made
+// readable for gfx_ssao when the swap chain's buffers are made, so that switch reaches the buffer at the next mode change.
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap)
+{
+    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap };
+    sa12::s_dev.frame.wantReadableDepth = ssao;
+    sa12::s_dev.render.quality = sa12::g_quality;
+    sa12::s_dev.render.samplerGeneration++;          // each texture makes its sampler again
+    sa12::s_api.SamplerSettingsChanged();
+}
+// The tests' view of the image-quality options: the sampler a texture gets (false: no such texture) ...
+extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out)
+{
+    sa12::Texture* t = sa12::s_dev.tex.Get(h);
+    if (!t) return false;
+    *out = sa12::s_api.StageSampler(0, t);
+    return true;
+}
+// ... the edge smoothing's frames and whether it made its pipelines, smoothing the back buffer at once ...
+extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made) { *passes = sa12::s_dev.render.smoother.passes; *made = sa12::s_dev.render.smoother.Made(); }
+extern "C" bool Sa12SmoothBackBuffer()
+{
+    sa12::ApiLock lock;
+    bool done = sa12::s_dev.render.SmoothBackBuffer();
+    if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.smoother.error.c_str());
+    return done;
+}
+// ... the scene passes' frames and whether the depth buffer can be read by a shader ...
+extern "C" void Sa12SceneEffectStats(uint64_t* occlusionPasses, uint64_t* tonemapPasses, bool* depthReadable, bool* sceneHdr)
+{
+    *occlusionPasses = sa12::s_dev.render.ssao.passes; *tonemapPasses = sa12::s_dev.render.tonemapper.passes;
+    *depthReadable = sa12::s_dev.frame.depthReadable; *sceneHdr = sa12::s_dev.sceneHdr;
+}
+// ... ambient occlusion over the back buffer from a depth the test gives (back buffer sized, depth values
+// of the projection m00, m11, m22, m32, m23; null: the depth of the last call again) ...
+extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float projection[5])
+{
+    static sa12::ComPtr<ID3D12Resource> texture;
+    sa12::ApiLock lock;
+    sa12::Device& d = sa12::s_dev;
+    if (UINT(w) != d.frame.width || UINT(h) != d.frame.height) return false;
+    ID3D12Device* dev = d.frame.dev.Get();
+    ID3D12GraphicsCommandList* l = d.frame.List();
+    if (depth)
+    {
+        D3D12_HEAP_PROPERTIES defaultHeap{ D3D12_HEAP_TYPE_DEFAULT }, uploadHeap{ D3D12_HEAP_TYPE_UPLOAD };
+        D3D12_RESOURCE_DESC td{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, UINT64(w), UINT(h), 1, 1, DXGI_FORMAT_R32_FLOAT, { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE };
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        UINT rows = 0; UINT64 rowBytes = 0, total = 0;
+        dev->GetCopyableFootprints(&td, 0, 1, 0, &footprint, &rows, &rowBytes, &total);
+        D3D12_RESOURCE_DESC bd{ D3D12_RESOURCE_DIMENSION_BUFFER, 0, total, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE };
+        sa12::ComPtr<ID3D12Resource> fresh, staging;
+        if (FAILED(dev->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&fresh))) ||
+            FAILED(dev->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging))))
+            return false;
+        uint8_t* mapped = nullptr;
+        if (FAILED(staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return false;
+        for (int y = 0; y < h; y++) memcpy(mapped + size_t(y) * footprint.Footprint.RowPitch, depth + size_t(y) * w, size_t(w) * sizeof(float));
+        staging->Unmap(0, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION dst{ fresh.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX }, src{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        dst.SubresourceIndex = 0; src.PlacedFootprint = footprint;
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        sa12::Transition(l, { { fresh.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
+        d.render.retire.Add(std::move(texture), d.frame.Pending()); d.render.retire.Add(std::move(staging), d.frame.Pending());
+        texture = std::move(fresh);
+    }
+    if (!texture) return false;
+    const sa12::SceneProjection view{ projection[0], projection[1], projection[2], projection[3], projection[4] };
+    const bool done = d.render.ssao.Apply(d.frame, d.render.retire, view, { texture.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE });
+    d.render.generation = ~0ull;
+    if (!done) sa12::Say("shaderapi12: %s", d.render.ssao.Error().c_str());
+    return done;
+}
+// ... the HDR curve over the back buffer ...
+extern "C" bool Sa12RunTonemap()
+{
+    sa12::ApiLock lock;
+    const bool done = sa12::s_dev.render.tonemapper.Apply(sa12::s_dev.frame, sa12::s_dev.render.retire);
+    sa12::s_dev.render.generation = ~0ull;
+    if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.tonemapper.Error().c_str());
+    return done;
+}
+// ... what a projection (row-major, 16 floats) says about a draw (0 scene, 1 other, 2 interface) ...
+extern "C" int Sa12ClassifyProjection(const float m[16]) { return int(sa12::ClassifyProjection(reinterpret_cast<const float (*)[4]>(m))); }
+// ... and the shadow map size raised in a ConVar.
+extern "C" bool Sa12RaiseConVar(void* conVar, int size) { return sa12::RaiseConVarInt(conVar, size); }
 // shaderapi_warmup, for the device made next. dir: where its files go (tests), null for the shader cache folder.
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir) { sa12::g_warmup = on; sa12::g_warmupDir = dir ? dir : L""; }
 // The tests' view: the engine state to report (EngineState::State, -1: the engine's own), the map and the wait's cap ...

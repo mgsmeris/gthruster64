@@ -28,6 +28,9 @@ public:
     ComPtr<ID3D12Resource> back[Frames], depth;
     UINT width = 0, height = 0;
     bool vsync = false, windowed = true, tearing = false, open = false;
+    // gfx_ssao: the depth buffer is made typeless so that a shader can read it (R24_UNORM_X8_TYPELESS);
+    // depthReadable says whether the one in use is. Off: D24S8, as the reference makes it.
+    bool wantReadableDepth = false, depthReadable = false;
     UINT flags = 0;                      // the swap chain's creation flags (ResizeBuffers keeps them)
     HANDLE latency = nullptr;            // frame latency waitable object: one frame queued at most
     D3D12_RESOURCE_STATES backState = D3D12_RESOURCE_STATE_PRESENT;
@@ -240,8 +243,12 @@ private:
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format; cv.DepthStencil.Depth = 1.0f;
+        if (wantReadableDepth) rd.Format = DXGI_FORMAT_R24G8_TYPELESS;
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depth)))) return "depth buffer not made";
-        dev->CreateDepthStencilView(depth.Get(), nullptr, Dsv());
+        depthReadable = wantReadableDepth;
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+        dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        dev->CreateDepthStencilView(depth.Get(), depthReadable ? &dsvd : nullptr, Dsv());
         return nullptr;
     }
 };

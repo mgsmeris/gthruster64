@@ -36,9 +36,40 @@ struct Options
     uint32_t fog = Fog_None;     // pixel shaders below 3.0
     uint32_t clipMask = 0;       // vertex shaders: enabled user clip planes
     uint32_t shadowMask = 0;     // pixel samplers bound to depth textures (comparison)
+    uint32_t softShadows = 0;    // 1: those compares are filtered over a disc (gfx_soft_shadows); only with a shadowMask
     uint32_t uintInputs = 0;     // vertex inputs v# fed unsigned integers (UBYTE4)
     uint32_t sintInputs = 0;     // vertex inputs v# fed signed integers (SHORT2, SHORT4)
 };
+
+// gfx_soft_shadows: the shadow map compare as the mean of 16 compares over a Poisson disc (the
+// set of the OpenGL tutorials' shadow chapter), rotated by interleaved gradient noise (Jimenez 2014) per
+// pixel so that the 16 taps do not show as bands. Each tap is itself a bilinear compare. The disc's radius
+// is a fixed width in the map: 2.5 texels of a 1024 map, so a larger map keeps the same width in the world.
+inline const char* SoftShadowHlsl()
+{
+    return R"hlsl(
+static const float2 d9disc[16] = {
+    float2(-0.94201624, -0.39906216), float2(0.94558609, -0.76890725), float2(-0.094184101, -0.92938870), float2(0.34495938, 0.29387760),
+    float2(-0.91588581, 0.45771432), float2(-0.81544232, -0.87912464), float2(-0.38277543, 0.27676845), float2(0.97484398, 0.75648379),
+    float2(0.44323325, -0.97511554), float2(0.53742981, -0.47373420), float2(-0.26496911, -0.41893023), float2(0.79197514, 0.19090188),
+    float2(-0.24188840, 0.99706507), float2(-0.81409955, 0.91437590), float2(0.19984126, 0.78641367), float2(0.14383161, -0.14100790) };
+float d9shadow(Texture2D map, SamplerComparisonState cmp, float2 uv, float z)
+{
+    uint w, h;
+    map.GetDimensions(w, h);
+    float2 radius = 2.5 * (w / 1024.0) / float2(w, h);
+    float angle = 6.2831853 * frac(52.9829189 * frac(dot(vPos.xy, float2(0.06711056, 0.00583715))));
+    float2 turn = float2(cos(angle), sin(angle));
+    float sum = 0.0;
+    [unroll] for (int i = 0; i < 16; i++)
+    {
+        float2 o = float2(d9disc[i].x * turn.x - d9disc[i].y * turn.y, d9disc[i].x * turn.y + d9disc[i].y * turn.x);
+        sum += map.SampleCmpLevelZero(cmp, uv + o * radius, z);
+    }
+    return sum * (1.0 / 16.0);
+}
+)hlsl";
+}
 
 struct Input { int reg, usage, index; };   // vertex shader inputs, for the input layout
 
@@ -589,7 +620,8 @@ private:
             if (m_pixel && (m_o.shadowMask >> sn & 1))
             {
                 std::string w = ctl == 1 ? uv + ".w" : "1.0";
-                v = tex + ".SampleCmpLevelZero(cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + uv + ".z / " + w + ").xxxx";
+                if (m_o.softShadows) v = "d9shadow(tex" + std::to_string(sn) + ", cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + uv + ".z / " + w + ").xxxx";
+                else v = tex + ".SampleCmpLevelZero(cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + uv + ".z / " + w + ").xxxx";
             }
             else if (op == TEXLDL || !m_pixel) v = tex + ".SampleLevel(" + smp + ", " + c + ", " + uv + ".w)";
             else if (op == TEXLDD) { if (!need(4)) return false; std::string g = ty == 2 ? ".xy" : ".xyz"; v = tex + ".SampleGrad(" + smp + ", " + c + ", (" + S(2) + ")" + g + ", (" + S(3) + ")" + g + ")"; }
@@ -721,6 +753,7 @@ private:
             for (int i = 0; i < 16; i++) o += "static float4 oT" + std::to_string(i) + " = float4(0, 0, 0, 0);\n";
             for (int i = 0; i < 16; i++) o += "static float4 o" + std::to_string(i) + " = float4(0, 0, 0, 0);\n";
         }
+        if (m_pixel && m_o.softShadows && m_o.shadowMask) o += SoftShadowHlsl();
         o += m_protos;
         o += m_subs;
         o += "void d9main()\n{\n" + m_main + "}\n";
