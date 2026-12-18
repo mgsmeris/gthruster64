@@ -1,8 +1,8 @@
 // Image-quality options of the D3D12 shader API (gthruster-options.txt: gfx_aniso, gfx_aa,
-// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap). With all of them off
+// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap, gfx_reversed_z). With all of them off
 // nothing here runs and the renderer draws as the reference does. Included by draw.h; the settings
 // are applied by texture.h (samplers), aa.h, ssao.h and tonemap.h (passes over the finished scene),
-// sm3hlsl.h (shadow filtering) and shaderapi12.cpp (shadow map size).
+// sm3hlsl.h (shadow filtering), depth.h (depth convention) and shaderapi12.cpp (shadow map size).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +18,7 @@ struct ImageQuality
     bool ssao = false;          // gfx_ssao: ambient occlusion from the scene's depth (ssao.h)
     bool softShadows = false;   // gfx_soft_shadows: filtered shadow map compares (sm3hlsl.h)
     bool hdrTonemap = false;    // gfx_hdr_tonemap: a filmic curve on HDR maps (tonemap.h)
+    bool reversedZ = false;     // gfx_reversed_z: float depth buffers with 1 at the near plane (depth.h); read when the device is made
 
     // Whether a pass runs over the scene before the interface is drawn (shaderapi12.cpp: FinishScene).
     bool ScenePasses() const { return antiAlias || ssao || hdrTonemap; }

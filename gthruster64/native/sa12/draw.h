@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 #include "aa.h"
+#include "depth.h"
 #include "ssao.h"
 #include "tonemap.h"
 #include "quality.h"
@@ -66,8 +67,9 @@ struct DrawState
 // it is filled): the pass's state, the dynamic combos and their options, the vertex format,
 // topology, cull mode and target formats.
 // PipelineUse::shadowMask also records, in its top bit, that the shadow compares were filtered
-// (gfx_soft_shadows): the warm-up then makes that shader variant. The samplers use the low 16 bits.
-constexpr uint32_t UseSoftShadows = 1u << 31, UseShadowSamplers = 0xFFFF;
+// (gfx_soft_shadows) and, in bit 30, that the pixel shader was made for a reversed depth buffer (gfx_reversed_z):
+// the warm-up then makes that shader variant. The samplers use the low 16 bits.
+constexpr uint32_t UseSoftShadows = 1u << 31, UseReversedZ = 1u << 30, UseShadowSamplers = 0xFFFF;
 
 struct PipelineUse
 {
@@ -252,7 +254,7 @@ public:
         sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         sd.MaxLOD = D3D12_FLOAT32_MAX; sd.MaxAnisotropy = 1; sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         defaultSmp = Sampler(sd);
-        sd.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; sd.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        sd.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; sd.ComparisonFunc = ShadowCompare(frame->reversedDepth);
         compareSmp = Sampler(sd);
         // the zero buffer
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
@@ -547,8 +549,16 @@ public:
                 po.alphaFunc = AlphaFunc(s);
                 po.shadowMask = shadowMask = st.tex ? st.tex->depthMask : 0;
                 if (quality.softShadows && shadowMask) { po.softShadows = 1; shadowMask |= UseSoftShadows; }
+                const bool reversed = frame->reversedDepth;
+                if (reversed && shadowMask) { po.reversedZ = 1; shadowMask |= UseReversedZ; }
                 ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
                 if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
+                if (reversed && !po.reversedZ && ps->info.writesDepth)       // a shader that writes its own depth writes it reversed
+                {
+                    po.reversedZ = 1; shadowMask |= UseReversedZ;
+                    ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
+                    if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
+                }
             }
         }
 
@@ -560,7 +570,7 @@ public:
         DXGI_FORMAT rtf[4] = { st.rt ? (srgbTarget ? st.rt->rtvSrgbFormat : st.rt->rtvFormat) : DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
         int nrt = rtf[0] != DXGI_FORMAT_UNKNOWN ? 1 : 0;
         if (nrt && st.rt) for (int k = 0; k < st.rt->extraCount; k++) rtf[nrt++] = st.rt->extraFormat[k];
-        DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : DXGI_FORMAT_D24_UNORM_S8_UINT;
+        DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : frame->DepthFormat();
         uint64_t key = PipelineKey(st.snapHash, vs, ps, L->hash, tt, st.cullCW, rtf, nrt, dsf);
         auto use = [&]
         {
@@ -684,7 +694,7 @@ public:
     void FinishScene(bool hdr)
     {
         if (quality.ssao && frame->depthReadable)
-            ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), DXGI_FORMAT_R24_UNORM_X8_TYPELESS, D3D12_RESOURCE_STATE_DEPTH_WRITE }, viewModelDepth);
+            ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), frame->DepthReadFormat(), D3D12_RESOURCE_STATE_DEPTH_WRITE }, viewModelDepth, frame->reversedDepth);
         if (quality.hdrTonemap && hdr) tonemapper.Apply(*frame, retire);
         if (quality.antiAlias) smoother.Apply(*frame, retire);
         generation = ~0ull;
@@ -854,12 +864,13 @@ private:
         }
     }
 
-    static D3D12_COMPARISON_FUNC Cmp(int f)      // ShaderDepthFunc_t / ShaderStencilFunc_t order
+    // ShaderDepthFunc_t order; the compare of a reversed buffer (depth.h) is the mirror of the stock one
+    static D3D12_COMPARISON_FUNC Cmp(int f, bool reversed)
     {
         static const D3D12_COMPARISON_FUNC depth[] = { D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_EQUAL,
             D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_NOT_EQUAL,
             D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_COMPARISON_FUNC_ALWAYS };
-        return depth[f & 7];
+        return reversed ? ReversedCompare(depth[f & 7]) : depth[f & 7];
     }
     static D3D12_COMPARISON_FUNC StencilCmp(int f)
     {
@@ -913,9 +924,11 @@ public:
         case SHADER_POLYOFFSET_SHADOW_BIAS: slope = s.shadowSlopeBias; depthUnits = s.shadowDepthBias; break;
         default: return;
         }
-        // 2^bits steps per 1.0 on the UNORM buffers this renderer makes (D16 and D24). A float buffer
-        // would count 2^(23 - exponent(z)), which is also 2^24 for depth in [0.5, 1).
+        // 2^bits steps per 1.0 on the UNORM buffers (D16 and D24). A float buffer counts 2^(23 - exponent(z)):
+        // 2^24 for depth in [0.5, 1) and finer toward 0, so a reversed buffer's bias shrinks with the distance.
         double steps = double(depthUnits) * (dsf == DXGI_FORMAT_D16_UNORM ? 65536.0 : 16777216.0);
+        // a reversed buffer (depth.h) counts a nearer surface as a larger value: the bias pushes the other way
+        if (IsReversedDepth(dsf)) { steps = -steps; slope = -slope; }
         bias = INT(std::clamp(std::round(steps), double(INT_MIN), double(INT_MAX)));   // the client's factors are plain cvars
     }
     // The description of a pipeline; d is zeroed by the caller (its bytes are hashed, warmup.h).
@@ -945,7 +958,7 @@ public:
         // D3DRS_ZENABLE off also stops depth writes (D3D9), as DepthEnable off does here
         ds.DepthEnable = s.zTest ? TRUE : FALSE;
         ds.DepthWriteMask = s.zTest && s.zWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-        ds.DepthFunc = s.zTest ? Cmp(s.zFunc) : D3D12_COMPARISON_FUNC_ALWAYS;
+        ds.DepthFunc = s.zTest ? Cmp(s.zFunc, IsReversedDepth(dsf)) : D3D12_COMPARISON_FUNC_ALWAYS;
         ds.StencilEnable = s.stencil ? TRUE : FALSE;
         ds.StencilReadMask = UINT8(s.stencilMask); ds.StencilWriteMask = UINT8(s.stencilWriteMask);
         ds.FrontFace = { StencilOp(s.stencilFail), StencilOp(s.stencilZFail), StencilOp(s.stencilPass), StencilCmp(s.stencilFunc) };

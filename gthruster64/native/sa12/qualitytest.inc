@@ -4,14 +4,15 @@
 
 #include <d3d12.h>
 
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap);
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SceneEffectStats(uint64_t* occlusionPasses, uint64_t* tonemapPasses, bool* depthReadable, bool* sceneHdr);
 extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float projection[5]);
 extern "C" bool Sa12RunTonemap();
 
-static void SetQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao = false, bool softShadows = false, bool hdrTonemap = false)
+static void SetQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao = false, bool softShadows = false, bool hdrTonemap = false,
+                       bool reversedZ = false)
 {
-    Sa12SetImageQuality(aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap);
+    Sa12SetImageQuality(aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ);
 }
 extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out);
 extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made);

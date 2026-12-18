@@ -257,9 +257,10 @@ public:
     {
         // alpha func 4 bits, fog 3, clip planes 6, shadow samplers 16, unsigned and signed vertex inputs 16 each,
         // filtered shadows 1 (bit 61; a shader without shadow samplers never has it, so the keys of every
-        // shader made without gfx_soft_shadows are what they were)
+        // shader made without gfx_soft_shadows are what they were), reversed depth 1 (bit 62, likewise only on shaders
+        // that compare against a shadow map or write depth)
         return uint64_t(o.alphaFunc & 15) | (uint64_t(o.fog & 7) << 4) | (uint64_t(o.clipMask & 63) << 7) | (uint64_t(o.shadowMask & 0xFFFF) << 13)
-             | (uint64_t(o.uintInputs & 0xFFFF) << 29) | (uint64_t(o.sintInputs & 0xFFFF) << 45) | (uint64_t(o.softShadows & 1) << 61);
+             | (uint64_t(o.uintInputs & 0xFFFF) << 29) | (uint64_t(o.sintInputs & 0xFFFF) << 45) | (uint64_t(o.softShadows & 1) << 61) | (uint64_t(o.reversedZ & 1) << 62);
     }
 
     // HLSL made here (fixed-function emulation) to SM5, with the given reflection info.

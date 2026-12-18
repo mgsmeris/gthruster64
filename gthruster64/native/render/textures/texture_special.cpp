@@ -34,9 +34,16 @@ bool planRenderTargetColor(ImageFormat requested, GpuFormat& plan, ImageFormat& 
     }
 }
 
-GpuFormat depthPlan(ImageFormat requested, DXGI_FORMAT& depthView) {
+GpuFormat depthPlan(ImageFormat requested, bool reversed, DXGI_FORMAT& depthView) {
     GpuFormat plan;
     const bool sixteen = requested == ImageFormat::NvDst16 || requested == ImageFormat::AtiDst16;
+    if (reversed) {   // the float formats the renderer reverses its depth in: a plain float for 16 bits, a float with stencil for 24
+        plan.resource = sixteen ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32G8X24_TYPELESS;
+        plan.view = sixteen ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        plan.bytes = sixteen ? 4 : 8;
+        depthView = sixteen ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        return plan;
+    }
     plan.resource = sixteen ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
     plan.view = sixteen ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
     plan.bytes = sixteen ? 2 : 4;
@@ -222,7 +229,7 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
         GpuTextureDesc depth;
         depth.width = static_cast<uint32_t>(width);
         depth.height = static_cast<uint32_t>(height);
-        depth.format = depthPlan(desc.format, depth.depthView);
+        depth.format = depthPlan(desc.format, config_.reversedDepth, depth.depthView);
         depth.depthStencil = true;
         std::unique_ptr<GpuTexture> gpu = GpuTexture::create(config_.device, depth);
         props.format = desc.format;
@@ -247,7 +254,7 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
         GpuTextureDesc depth;
         depth.width = static_cast<uint32_t>(width);
         depth.height = static_cast<uint32_t>(height);
-        depth.format = depthPlan(ImageFormat::NvDst24, depth.depthView);
+        depth.format = depthPlan(ImageFormat::NvDst24, config_.reversedDepth, depth.depthView);
         depth.depthStencil = true;
         texture.depth_ = GpuTexture::create(config_.device, depth);
         if (!texture.depth_) return false;

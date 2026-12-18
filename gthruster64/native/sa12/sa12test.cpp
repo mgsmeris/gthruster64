@@ -22,6 +22,7 @@
 #include "IHardwareConfigInternal.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imesh.h"
+#include "depth.h"
 #include "mathlib/lightdesc.h"
 #include "shaderapi/commandbuffer.h"
 #include "pixelwriter.h"
@@ -103,6 +104,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "heaptest.inc"
 #include "qualitytest.inc"
 #include "scenefxtest.inc"
+#include "reversedztest.inc"
 
 int main(int argc, char** argv)
 {
@@ -1647,6 +1649,7 @@ int main(int argc, char** argv)
                         { IMAGE_FORMAT_DXT1, "DXT1", 8, 1, { 0x10, 0x84, 0x10, 0x84 }, { 132, 130, 132 }, { 59, 57, 59 } },
                         { IMAGE_FORMAT_UV88, "UV88", 2, 0, { 0x40, 0x20 }, { 128, 64, 255 }, { 128, 64, 255 } },
                         { IMAGE_FORMAT_R32F, "R32F", 4, 0, { 0, 0, 0x80, 0x3E }, { 64, 255, 255 }, { 64, 255, 255 } },
+                        { IMAGE_FORMAT_ATI1N, "ATI1N", 8, 1, { 0x80, 0x80 }, { 128, 0, 0 }, { 128, 0, 0 } },
                         { IMAGE_FORMAT_ATI2N, "ATI2N", 16, 1, { 0x40, 0x40, 0, 0, 0, 0, 0, 0, 0xC0, 0xC0 }, { 192, 64, 255 }, { 192, 64, 255 } },
                     };
                     for (auto& t : formats)
@@ -1685,6 +1688,9 @@ int main(int argc, char** argv)
                     errs3 = Sa12DebugErrors(first, sizeof first);
                     Check(errs3 == 0, "D3D12 validation layer: no errors with the texture formats", errs3 ? first : "");
                 }
+
+                // the last of the draws: the device is made again in the other depth convention and as it was
+                reversedz::ReversedZTests(api, dev, shadow, mat, w);
             }
         }
         DestroyWindow(w);
