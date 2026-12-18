@@ -26,6 +26,7 @@
 #include "core/g64core.h"
 #include "bigalloc.h"
 #include "loadscreen.h"
+#include "engine/load.h"
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
@@ -2747,6 +2748,44 @@ static void LogLookupCache()
 // The summary after each load is written with either switch on.
 static bool g_loadOn, g_readAheadOn, g_packCacheOn;
 
+// engine_load (engine/load.h, docs/engine-load.md): the BSP lumps of a map read ahead on the core's workers and answered from memory.
+static bool g_engineLoadOn;
+static void (*g_afterOnMap)(const char*);
+static void (*g_afterOnEnd)(bool);
+
+static void InstallEngineLoad(unsigned char* en, bool (*mainThread)())
+{
+    if (!OptionOn("engine_load")) return;
+    const G64Core* core = load::LoadCore(g_dir);
+    wchar_t maps[MAX_PATH];
+    wcscpy_s(maps, g_dir);                                           // the game's maps folder, from this module's folder
+    if (auto p = wcsrchr(maps, L'\\')) *p = 0;
+    if (auto p = wcsrchr(maps, L'\\')) p[1] = 0;
+    wcscat_s(maps, L"garrysmod\\maps\\");
+    const char* why = core ? load::Install(en, *core, mainThread, maps) : "gthruster64_core.dll is missing or too old";
+    if (why) { Log("engine load: not installed: %s", why); return; }
+    g_engineLoadOn = true;
+    g_afterOnMap = loadscreen::g_onMap;
+    g_afterOnEnd = loadscreen::g_onEnd;
+    loadscreen::g_onMap = [](const char* map) { if (g_afterOnMap) g_afterOnMap(map); load::OnMap(map); };
+    loadscreen::g_onEnd = [](bool complete) { load::OnEnd(complete); if (g_afterOnEnd) g_afterOnEnd(complete); };
+    // The material pass, the long steps, the game nodes and the bar's value come from the load layer too.
+    loadscreen::g_skipUncache = load::SearchPathsUnchanged;
+    loadscreen::g_onStepDone = load::OnStep;
+    loadscreen::g_onTick = load::Pump;
+    loadbar::g_bar.onPlan = [](const loadbar::Plan& plan)
+    {
+        std::vector<uint64_t> keys;
+        std::vector<float> ends;
+        for (const loadbar::Mark& m : plan.marks) { keys.push_back(m.key); ends.push_back(m.ms); }
+        load::JourneyPlan(keys.data(), ends.data(), keys.size(), plan.total);
+    };
+    loadbar::g_bar.onStep = load::JourneyReached;
+    loadbar::g_bar.progress = load::JourneyProgress;
+    Log("engine load: lumps of loose maps are read ahead and unpacked on worker threads; model, material and texture files are read ahead; static prop light lists are prepared; "
+        "materials are kept when the search paths did not change; the loading bar follows the load graph");
+}
+
 static void InstallLoadingOnce()
 {
     static bool tried;
@@ -2806,12 +2845,24 @@ static void InstallLoadingOnce()
         return;
     }
     g_loadOn = true;
+    InstallEngineLoad(en, mainThread);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
     Log("loading: window kept alive %s, read-ahead %s", responsive ? "on" : "off", g_readAheadOn ? "on" : "off");
 }
 
 static void RemoveLoading()   // at hand-over to a newer instance
 {
+    if (g_engineLoadOn)
+    {
+        loadscreen::g_skipUncache = nullptr;
+        loadscreen::g_onStepDone = nullptr;
+        loadscreen::g_onTick = nullptr;
+        loadbar::g_bar.onPlan = nullptr;
+        loadbar::g_bar.onStep = nullptr;
+        loadbar::g_bar.progress = nullptr;
+        load::Remove();
+    }
+    g_engineLoadOn = false;
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();
     if (g_packCacheOn) packcache::Remove();

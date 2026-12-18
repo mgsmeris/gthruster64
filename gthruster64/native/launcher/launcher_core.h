@@ -628,6 +628,7 @@ inline const std::vector<Feature>& Features()
         { "trace_results", L"Faster trace results", L"util.Trace* result tables filled directly", Group::Recommended, true },
         { "fast_profiler", L"Lighter stutter report", L"the engine's profiler records at less cost", Group::Recommended, true },
         { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
+        { "engine_load", L"Our own map load", L"map files read ahead and unpacked on worker threads; not tested in game", Group::Experimental, false },
         { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
         { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
         { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },

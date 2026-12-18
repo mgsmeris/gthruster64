@@ -1,5 +1,5 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe and obj\redirecttest.exe.
+rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\loadtest.exe and obj\redirecttest.exe.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
@@ -14,6 +14,8 @@ set SA=/nologo /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /D
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ sa12\vcstest.cpp obj\LzmaDec.obj /Feobj\vcstest.exe || exit /b 1
 cl %SA% /I%SDK%\utils\lzma\C /Foobj\ sa12\sa12test.cpp sa12\shaderapi12.cpp obj\LzmaDec.obj /Feobj\sa12test.exe user32.lib || exit /b 1
+cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\ %SDK%\utils\lzma\C\LzmaEnc.c %SDK%\utils\lzma\C\LzFind.c %SDK%\utils\lzma\C\Alloc.c %SDK%\utils\lzma\C\LzmaLib.c >nul || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /I%SDK%\utils\lzma\C /Foobj\ engine\loadtest.cpp engine\load.cpp engine\prefetch.cpp obj\LzmaDec.obj obj\LzmaEnc.obj obj\LzFind.obj obj\Alloc.obj obj\LzmaLib.obj /Feobj\loadtest.exe user32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ allocbench.cpp /Feobj\allocbench.exe || exit /b 1
 cl %SA% /Foobj\ sa12\sa12dlltest.cpp /Feobj\sa12dlltest.exe user32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ launcher\launchertest.cpp /Feobj\launchertest.exe || exit /b 1
