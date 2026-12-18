@@ -61,7 +61,10 @@ MdlCache& modelCache() {
 
 bool MdlCache::connect(FactoryFn factory) {
     if (!factory) return false;
-    fs_.attach(factory("VFileSystem022", nullptr));
+    if (!stream_.attach(factory("VFileSystem022", nullptr))) {
+        g64fs::report("datacache: the file system is not ours (no G64StreamResolver001) or g64stream.dll is missing\n");
+        return false;
+    }
     studioRender_ = factory("VStudioRender025", nullptr);
     physics_ = factory("VPhysicsCollision007", nullptr);
     hardwareConfig_ = factory("MaterialSystemHardwareConfig012", nullptr);
@@ -73,7 +76,7 @@ bool MdlCache::connect(FactoryFn factory) {
 
 void MdlCache::disconnect() {
     cvars().unregisterAll();
-    fs_.attach(nullptr);
+    stream_.detach();
     studioRender_ = physics_ = hardwareConfig_ = nullptr;
     studioExt_ = nullptr;
     materialExt_ = nullptr;
@@ -180,19 +183,15 @@ void* MdlCache::getStudioHdr(MdlHandle handle) {
 void MdlCache::loadHeader(MdlHandle handle, Entry& e) {
     const double started = nowMilliseconds();
     TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
-    FsControl control = nullptr;
-    void* data = nullptr;
-    int size = 0;
-    bool read = fs_.read(e.name.c_str(), 0, 0, true, 0, nullptr, nullptr, &control) >= g64fs::AsyncStatus::Ok && control &&
-                fs_.result(control, &data, &size) == g64fs::AsyncStatus::Ok && data && size > 0;
     std::vector<uint8_t> image;
     HeaderError error = HeaderError::Truncated;
-    if (read) {
-        error = buildStudioHeaderImage(static_cast<const uint8_t*>(data), static_cast<size_t>(size), handle, image);
-        if (error == HeaderError::NotAStudioFile) g64fs::report("Model %s not a .MDL format file!\n", e.name.c_str());
+    {
+        const BlockingRead file(stream_, e.name.c_str(), 0, 0);
+        if (file.ok() && file.size() > 0) {
+            error = buildStudioHeaderImage(file.data(), file.size(), handle, image);
+            if (error == HeaderError::NotAStudioFile) g64fs::report("Model %s not a .MDL format file!\n", e.name.c_str());
+        }
     }
-    if (data) fs_.freeBuffer(data);
-    if (control) fs_.release(control);
     // A header the warm list reads ahead of the engine is not a stall of the game thread's own request (D1).
     if (error == HeaderError::None && publishHeader(handle, e, std::move(image))) {
         if (!requestOverridesPriority_) recordSyncPoint(stats_.d1, nowMilliseconds() - started);
@@ -213,14 +212,8 @@ void MdlCache::loadHeader(MdlHandle handle, Entry& e) {
 void MdlCache::useErrorModel(MdlHandle handle, Entry& e) {
     TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
     if (errorFile_.empty()) {
-        FsControl control = nullptr;
-        void* data = nullptr;
-        int size = 0;
-        if (fs_.read(kErrorModelName, 0, 0, true, 0, nullptr, nullptr, &control) >= g64fs::AsyncStatus::Ok && control &&
-            fs_.result(control, &data, &size) == g64fs::AsyncStatus::Ok && data && size > 0)
-            errorFile_.assign(static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
-        if (data) fs_.freeBuffer(data);
-        if (control) fs_.release(control);
+        const BlockingRead file(stream_, kErrorModelName, 0, 0);
+        if (file.ok() && file.size() > 0) errorFile_.assign(file.data(), file.data() + file.size());
     }
     std::vector<uint8_t> image;
     if (errorFile_.empty() || buildStudioHeaderImage(errorFile_.data(), errorFile_.size(), handle, image) != HeaderError::None) {
@@ -240,8 +233,7 @@ bool MdlCache::publishHeader(MdlHandle handle, Entry& e, std::vector<uint8_t>&& 
     const int animBlockTable = view.i32(hdr::AnimBlockIndex);
     const bool tableFits = animBlocks > 0 && animBlockTable >= 0 &&
                            view.contains(static_cast<size_t>(animBlockTable), static_cast<size_t>(animBlocks) * stride::AnimBlock);
-    e.animBlockCount = tableFits ? animBlocks : 0;
-    e.animBlocks = std::make_unique<TypeData[]>(static_cast<size_t>(e.animBlockCount));
+    publishAnimTable(e, tableFits ? animBlocks : 0);
     block->accountedBytes = block->bytes.size();
     account(DataType::StudioHdr, static_cast<int64_t>(block->accountedBytes));
     const void* pointer = block->bytes.data();
@@ -360,13 +352,34 @@ size_t MdlCache::bytesInUse(DataType section) const {
 }
 
 void MdlCache::retire(std::unique_ptr<Block> block) {
-    if (block) retired_.push_back({std::move(block), frame_.load(std::memory_order_relaxed)});
+    if (block) retired_.push_back({std::move(block), nullptr, nullptr, frame_.load(std::memory_order_relaxed)});
 }
 
+// A header-lock (LockStudioHdr) is held by an entity for as long as it lives and protects only the header, which is
+// never evicted: only the BeginLock brackets, which cover the short spans in which a caller uses the pointers of
+// other data, hold back the release of retired blocks.
 void MdlCache::drainRetired(bool all) {
     if (!all && lockDepth_.load() != 0) return;
-    const auto expired = [&](const Retired& r) { return all || frame_.load(std::memory_order_relaxed) - r.frame >= kRetireFrames; };
+    const int frame = frame_.load(std::memory_order_relaxed);
+    const auto expired = [&](const Retired& r) {
+        if (all) return true;
+        return frame - r.frame >= kRetireFrames && (!r.tableReaders || r.tableReaders->load() == 0);
+    };
     retired_.erase(std::remove_if(retired_.begin(), retired_.end(), expired), retired_.end());
+}
+
+// The table of a model's animation blocks is published when its header is, and withdrawn when the header goes: a thread
+// that read the pointer just before keeps a valid table until the readers of the entry are gone (drainRetired).
+void MdlCache::publishAnimTable(Entry& e, int blockCount) {
+    retireAnimTable(e);
+    e.animTableOwner = std::make_unique<AnimTable>(blockCount);
+    e.animTable.store(e.animTableOwner.get());
+}
+
+void MdlCache::retireAnimTable(Entry& e) {
+    if (!e.animTableOwner) return;
+    e.animTable.store(nullptr);
+    retired_.push_back({nullptr, std::move(e.animTableOwner), &e.animReaders, frame_.load(std::memory_order_relaxed)});
 }
 
 void MdlCache::unloadType(MdlHandle handle, Entry& e, DataType type, bool notifyUnload) {
@@ -401,7 +414,7 @@ void MdlCache::unloadType(MdlHandle handle, Entry& e, DataType type, bool notify
 }
 
 void MdlCache::unloadAnimBlock(Entry& e, int index) {
-    TypeData& block = e.animBlocks[static_cast<size_t>(index)];
+    TypeData& block = e.animTableOwner->slots[static_cast<size_t>(index)];
     cancelJob(block);
     if (block.state.load() == LoadState::Ready) {
         account(DataType::AnimBlock, -static_cast<int64_t>(block.block->accountedBytes));
@@ -421,17 +434,16 @@ void MdlCache::flushHandle(MdlHandle handle, int flags) {
     if (mask & kFlushVCollide) unloadType(handle, *e, DataType::VCollide, true);
     if (mask & kFlushVertexes) unloadType(handle, *e, DataType::Vertexes, false);
     if (mask & kFlushAnimBlock)
-        for (int i = 0; i < e->animBlockCount; ++i) unloadAnimBlock(*e, i);
+        for (int i = 0; i < animBlockCount(*e); ++i) unloadAnimBlock(*e, i);
     if (mask & kFlushVirtualModel) unloadType(handle, *e, DataType::VirtualModel, false);
     if (mask & kFlushAutoplay) e->localAutoplay.clear();
     if (mask & kFlushStudioHdr) {
         // A mesh still being made reads the header, and the animation blocks live in a table sized by it.
         cancelJob(e->types[static_cast<int>(DataType::StudioHwData)]);
-        for (int i = 0; i < e->animBlockCount; ++i) unloadAnimBlock(*e, i);
+        for (int i = 0; i < animBlockCount(*e); ++i) unloadAnimBlock(*e, i);
         unloadType(handle, *e, DataType::VirtualModel, false);
         unloadType(handle, *e, DataType::StudioHdr, false);
-        e->animBlocks.reset();
-        e->animBlockCount = 0;
+        retireAnimTable(*e);
     }
     if (loadsInFlight) recordSyncPoint(stats_.d6, nowMilliseconds() - started);
 }
@@ -473,16 +485,15 @@ void MdlCache::destroyEntries() {
 void MdlCache::beginLock() { lockDepth_.fetch_add(1); }
 
 void MdlCache::endLock() {
-    lockDepth_.fetch_sub(1);
+    const bool released = lockDepth_.fetch_sub(1) == 1;
     ++frameCounter_[0];
+    // The frame's eviction found a lock held; the end of the last lock is the first moment it can go ahead.
+    if (released && evictionDeferred_ && onGameThread()) enforceBudget();
 }
 
 void* MdlCache::lockStudioHdr(MdlHandle handle) {
     void* header = getStudioHdr(handle);
-    if (header) {
-        entry(handle)->headerLocks.fetch_add(1);
-        lockDepth_.fetch_add(1);
-    }
+    if (header) entry(handle)->headerLocks.fetch_add(1);
     return header;
 }
 
@@ -493,7 +504,6 @@ void MdlCache::unlockStudioHdr(MdlHandle handle) {
     int locks = e->headerLocks.load();
     while (locks > 0 && !e->headerLocks.compare_exchange_weak(locks, locks - 1)) {
     }
-    if (locks > 0) lockDepth_.fetch_sub(1);
 }
 
 int* MdlCache::getFrameUnlockCounterPtr(int type) {

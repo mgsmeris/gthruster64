@@ -1,10 +1,8 @@
-// Read-only files opened for overlapped I/O, and the completion port every one of them reports to.
-//
-// Why overlapped I/O with a completion port and not IoRing: IoRing needs Windows 11 build 22000, and the
-// game supports Windows 10. Its advantage is batched submission; the loads we replace issue many small
-// requests from one thread, which the worker pool of async.cpp already spreads over several outstanding
-// reads. Overlapped reads work on every supported system and are the same API the stock DLL uses.
+// Read-only files for the packs and the file objects. They are g64stream files: the file system's blocking reads
+// and its asynchronous ones go through the same handle, and g64stream.dll owns the I/O (docs/g64stream.md).
 #pragma once
+#include "../stream/g64stream.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -18,25 +16,25 @@
 
 namespace g64fs {
 
-// The process-wide completion port. Created on first use; serviced by the async engine.
-HANDLE completionPort();
+// The table of g64stream.dll, loaded on first use; null (reported once) when the DLL is not next to this one.
+const G64Stream* streamApi();
 
 class IoFile {
 public:
     IoFile() = default;
     IoFile(const IoFile&) = delete;
     IoFile& operator=(const IoFile&) = delete;
-    IoFile(IoFile&& other) noexcept : handle_(other.handle_), size_(other.size_) { other.handle_ = INVALID_HANDLE_VALUE; }
+    IoFile(IoFile&& other) noexcept : file_(other.file_), size_(other.size_) { other.file_ = nullptr; }
     IoFile& operator=(IoFile&& other) noexcept;
     ~IoFile() { close(); }
 
-    // Opens `path` for reading, shared with other readers and writers, and attaches it to the completion port.
-    // Returns false when the file does not exist or is a directory.
+    // Opens `path` for reading, shared with other readers and writers. Returns false when the file does not exist,
+    // is a directory, or the stream DLL is missing.
     bool open(const char* path);
     void close();
 
-    bool isOpen() const { return handle_ != INVALID_HANDLE_VALUE; }
-    HANDLE native() const { return handle_; }
+    bool isOpen() const { return file_ != nullptr; }
+    G64StreamFile* stream() const { return file_; }
     uint64_t size() const { return size_; }
 
     // Blocking positional read; safe from several threads at once. Returns the bytes read, which is
@@ -44,7 +42,7 @@ public:
     size_t readAt(uint64_t offset, void* destination, size_t length) const;
 
 private:
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    G64StreamFile* file_ = nullptr;
     uint64_t size_ = 0;
 };
 

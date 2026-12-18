@@ -1,7 +1,7 @@
 @echo off
 rem Builds our datacache.dll (obj\dc\datacache.dll), the job core it loads (obj\gthruster64_core.dll) and the test
-rem (obj\dctest.exe), then runs the test. The test loads the game's datacache.dll and filesystem_stdio.dll from its
-rem bin\win64 folder (read only).
+rem (obj\dctest.exe), then runs the test. The test loads the game's datacache.dll (read only) and our filesystem_stdio.dll, which
+rem serves both caches and reads through g64stream.dll.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
@@ -9,7 +9,8 @@ if not exist obj mkdir obj
 if not exist obj\dc mkdir obj\dc
 set DC_SOURCES=dc\dc_main.cpp dc\mdl_cache.cpp dc\loaders.cpp dc\collision.cpp dc\scaled_collide.cpp dc\warm_list.cpp dc\material_names.cpp dc\budget.cpp dc\ext_interface.cpp dc\data_cache.cpp dc\cvars.cpp gamesdk\convar.cpp dc\virtual_model.cpp dc\lzma.cpp dc\studio_convert.cpp dc\vvd_fixup.cpp fs\report.cpp
 set DC_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS
-cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\g64core_c.pdb /Foobj\ core\g64core.cpp /Feobj\gthruster64_core.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\gthruster64_core.pdb synchronization.lib >nul || (echo g64core.cpp failed & exit /b 1)
+call "%~dp0build-stream.cmd" dll || exit /b 1
+call "%~dp0build-fs.cmd" dll || exit /b 1
 cl %DC_FLAGS% /LD /Zi /Fdobj\dc\datacache.pdb /Foobj\dc\ %DC_SOURCES% /Feobj\dc\datacache.dll /link /DEBUG /OPT:REF /OPT:ICF || exit /b 1
 cl %DC_FLAGS% /Iconform /Idc /Ifs /Foobj\dc\ dc\dctest.cpp dc\slots.cpp dc\studio_convert.cpp dc\vvd_fixup.cpp dc\lzma.cpp dc\virtual_model.cpp dc\material_names.cpp dc\warm_list.cpp fs\report.cpp /Feobj\dctest.exe || exit /b 1
 echo built dc

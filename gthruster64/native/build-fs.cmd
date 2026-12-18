@@ -1,6 +1,6 @@
 @echo off
 rem Builds our filesystem_stdio.dll (obj\fs\filesystem_stdio.dll) and its test (obj\fstest.exe), then runs the test.
-rem The conformance part of the test replays calls recorded on the stock DLL; it needs the conformance objects
+rem With the argument "dll" only the DLL is built (build-dc.cmd needs it). The conformance part of the test replays calls recorded on the stock DLL; it needs the conformance objects
 rem from build-conform.cmd and the game's bin\win64 folder (see GMOD_BIN below).
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
@@ -14,12 +14,15 @@ set FS_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARN
 set SDK=..\..\sdk2013\mp\src
 set SDK_INCLUDES=/I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common
 call "%~dp0build-gamesdk.cmd" || exit /b 1
+rem The file system reads through g64stream.dll (and the job core it hands decode stages to), found at obj\.
+call "%~dp0build-stream.cmd" dll || exit /b 1
 if not exist obj\fs\sdk mkdir obj\fs\sdk
 cl /nologo /O2 /EHsc /std:c++20 /W0 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS %SDK_INCLUDES% /c /Foobj\fs\sdk\ fs\key_values.cpp fs\gamemode_file.cpp || exit /b 1
 set SDK_OBJECTS=%GAMESDK_OBJECTS% obj\fs\sdk\key_values.obj obj\fs\sdk\gamemode_file.obj
 rem The LZMA decoder (public domain, from the SDK tree) decodes the compressed entries of a map pack.
 cl /nologo /O2 /MT /DNDEBUG /c /Foobj\fs\ %LZMA%\LzmaDec.c || exit /b 1
 cl %FS_FLAGS% /LD /Zi /Fdobj\fs\filesystem_stdio.pdb /Foobj\fs\ %FS_SOURCES% obj\fs\LzmaDec.obj %SDK_OBJECTS% /Feobj\fs\filesystem_stdio.dll /link /DEBUG /OPT:REF /OPT:ICF /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib synchronization.lib shell32.lib || exit /b 1
+if /i "%1"=="dll" exit /b 0
 rem The encoder is used by the tests only, to generate compressed map pack entries.
 cl /nologo /O2 /MT /DNDEBUG /D_7ZIP_ST /c /Foobj\fs\ %LZMA%\LzmaEnc.c %LZMA%\LzFind.c || exit /b 1
 cl %FS_FLAGS% /Iconform /Ifs /Foobj\fs\ fs\fstest.cpp gamesdk\game_memory.cpp obj\conform_thunks.obj obj\fs\LzmaDec.obj obj\fs\LzmaEnc.obj obj\fs\LzFind.obj /Feobj\fstest.exe || exit /b 1

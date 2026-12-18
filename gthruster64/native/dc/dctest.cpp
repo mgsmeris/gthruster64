@@ -124,8 +124,13 @@ void testOurDll(const Options& options) {
     if (!dataCache || !mdl || !studio) return;
 
     // Connect needs the four interfaces the stock DLL needs, and fails without any of them.
+    FileSystemHost files;
+    expect(files.load(options.ourFs), "our filesystem_stdio.dll loads: %s", options.ourFs.c_str());
+    files.mountGameContent();
     FakeWorld world;
     FakeWorld missing;
+    world.setFileSystem(files.object());
+    missing.setFileSystem(files.object());
     missing.setWithoutStudioRender(true);
     FakeCvar fakeCvar;
     world.setCvar(fakeCvar.object());
@@ -186,7 +191,7 @@ struct StockSetup {
     bool open(const Options& options) {
         activeWorld() = &world;
         world.setCvar(nullptr);
-        if (!files.load(std::string(kGameDir) + "\\bin\\win64\\filesystem_stdio.dll")) return false;
+        if (!files.load(options.ourFs)) return false;   // our file system: the data cache reads through its stream resolver
         files.mountGameContent();
         world.setFileSystem(files.object());
         const std::string pathA = stockCopy(options, 1);
@@ -1094,6 +1099,7 @@ int main(int argc, char** argv) {
     }
 
     LoadLibraryA((exeDir / "gthruster64_core.dll").string().c_str());   // the job core our DLL finds by module name
+    LoadLibraryA((exeDir / "g64stream.dll").string().c_str());          // the stream every copy of our DLLs shares
     testOurDll(options);
     testStockScene(options);
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

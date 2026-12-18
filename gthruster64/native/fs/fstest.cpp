@@ -2380,6 +2380,9 @@ int main(int argc, char** argv) {
     const fs::path freshDll = fs::path(tree.root) / "fresh" / "filesystem_stdio.dll";
     fs::create_directories(freshDll.parent_path());
     fs::copy_file(fs::absolute(ourDll), freshDll, fs::copy_options::overwrite_existing);
+    // The copy reads through its own g64stream.dll, found next to it.
+    fs::copy_file(fs::absolute(ourDll).parent_path().parent_path() / "g64stream.dll", freshDll.parent_path() / "g64stream.dll",
+                  fs::copy_options::overwrite_existing);
     Module fresh;
     if (!loadModule(freshDll.string(), stockDirectory, fresh)) {
         fprintf(stderr, "cannot load the second instance: %s\n", fresh.error.c_str());

@@ -17,7 +17,7 @@
 // Threads: the interface slots other than the getters are for the game thread only.
 #pragma once
 #include "cvars.h"
-#include "fs_client.h"
+#include "stream_client.h"
 #include "gmod/g64_ext.h"
 #include "gmod/imdlcache_gmod.h"
 #include "gmod/studio_gmod.h"
@@ -69,6 +69,15 @@ struct TypeData {
     LoadJob* job = nullptr;                        // the load in flight (game thread only)
 };
 
+// The animation blocks of one model, a slot per block of its studio header. The table is replaced as a whole when the
+// header is flushed and read again: a thread that fetched it (readers on bone threads) keeps a valid table until the
+// retired one is freed, which waits for every reader that was inside it.
+struct AnimTable {
+    explicit AnimTable(int blockCount) : count(blockCount), slots(std::make_unique<TypeData[]>(static_cast<size_t>(blockCount))) {}
+    const int count;
+    std::unique_ptr<TypeData[]> slots;
+};
+
 struct Entry {
     std::string name;
     uint16_t refs = 0;
@@ -76,12 +85,13 @@ struct Entry {
     bool errorModel = false;
     bool prefetched = false;                       // created by the warm list, not yet asked for by the engine
     TypeData types[kDataTypeCount];
-    std::unique_ptr<TypeData[]> animBlocks;        // sized when the header is published
-    int animBlockCount = 0;
+    std::unique_ptr<AnimTable> animTableOwner;     // the table below, owned by the game thread; null while the header is flushed
+    std::atomic<const AnimTable*> animTable{nullptr};   // what any thread reads; set when the header is published, cleared when it is flushed
+    std::atomic<int> animReaders{0};               // threads inside nimTable; a retired table is freed only at zero
     std::vector<uint16_t> localAutoplay;           // autoplay list of a model with no virtual model
     std::vector<MdlHandle> borrowers;              // models whose collision set points into this one's
     std::unique_ptr<ScaledCollideSet> scaled;      // collision sets made for scales other than 1
-    std::atomic<int> headerLocks{0};               // LockStudioHdr calls that found a header and are not yet unlocked
+    std::atomic<int> headerLocks{0};               // LockStudioHdr calls that found a header and are not yet unlocked (headers are never evicted)
     // The stock entry's error flag: set for a model standing in for a missing one and for the error model itself.
     bool isErrorEntry() const { return errorModel || name == "models/error.mdl"; }
 };
@@ -167,6 +177,9 @@ private:
     void notify(DataType type, MdlHandle handle, bool loaded);
     void unloadType(MdlHandle handle, Entry& e, DataType type, bool notifyUnload);
     void unloadAnimBlock(Entry& e, int index);
+    void publishAnimTable(Entry& e, int blockCount);
+    void retireAnimTable(Entry& e);
+    int animBlockCount(const Entry& e) const { return e.animTableOwner ? e.animTableOwner->count : 0; }
     void retire(std::unique_ptr<Block> block);
     void drainRetired(bool all);
     void destroyEntries();
@@ -177,8 +190,8 @@ private:
     const void* getData(MdlHandle handle, DataType type, int blockIndex, bool wait);
     void requestData(MdlHandle handle, Entry& e, DataType type, int blockIndex);
     TypeData& typeData(Entry& e, DataType type, int blockIndex) const;
+    const void* readyAnimBlock(Entry& e, int blockIndex) const;
     bool asyncFor(DataType type) const;
-    void startDecode(LoadJob* job);
     void waitFor(LoadJob* job);
     void pump(bool block);
     bool finishJob(LoadJob* job, double deadlineMs);
@@ -205,8 +218,7 @@ private:
     const VCollideImage* scaledCollision(Entry& e, const VCollideImage& loaded, float scale);
     void unloadCollision(MdlHandle handle, Entry& e, bool notifyUnload);
 
-    static void readCallback(const g64fs::FileAsyncRequest& request, int bytesRead, g64fs::AsyncStatus status);
-    static void decodeEntry(void* context);
+    static void decodeEntry(G64StreamRequest* request, void* context);
 
     template <class R, class... A>
     R callHost(void* object, int slot, A... args) const {
@@ -215,7 +227,7 @@ private:
     }
 
     // interfaces of other modules
-    FsClient fs_;
+    StreamClient stream_;
     void* studioRender_ = nullptr;
     ext::IG64StudioRender* studioExt_ = nullptr;      // G64StudioRender001, when the renderer is ours
     ext::IG64MaterialSystem* materialExt_ = nullptr;  // G64MaterialSystem001, when the material system is ours
@@ -247,10 +259,13 @@ private:
     // lifetime
     struct Retired {
         std::unique_ptr<Block> block;
+        std::unique_ptr<AnimTable> table;              // a flushed header's animation table
+        const std::atomic<int>* tableReaders = nullptr;   // its entry's reader count
         int frame;
     };
     std::vector<Retired> retired_;
-    std::atomic<int> lockDepth_{0};
+    std::atomic<int> lockDepth_{0};                       // BeginLock calls not yet matched by EndLock (header locks are not counted)
+    bool evictionDeferred_ = false;                       // over budget while a lock was held: EndLock tries again (game thread)
     int frameCounter_[kDataTypeCount + 1] = {};
     std::atomic<int> frame_{0};
     std::atomic<int64_t> sectionBytes_[3] = {};           // ModelData, ModelMesh, AnimBlock
