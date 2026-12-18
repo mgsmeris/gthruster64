@@ -636,6 +636,7 @@ inline const std::vector<Feature>& Features()
         { "gfx_ssao", L"Ambient occlusion", L"darker corners and creases from the scene's depth; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_soft_shadows", L"Soft flashlight shadows", L"filtered edges on flashlight and projected texture shadows; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_hdr_tonemap", L"Filmic HDR look", L"a film-style curve on HDR maps instead of Source's tone scale; needs the DirectX 12 renderer", Group::Experimental, false },
+        { "gfx_reversed_z", L"Less flicker on distant surfaces", L"float depth buffers with the near plane at 1, so overlapping surfaces far away stop fighting; needs the DirectX 12 renderer", Group::Experimental, false },
         { "engine_frame", L"Our own frame loop", L"the frame limiter's wait does useful work; not tested in game", Group::Experimental, false },
         { "pass_jobs", L"Bone passes on shared workers", L"threaded bone setup runs on our job workers; not tested in game", Group::Experimental, false },
         { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },

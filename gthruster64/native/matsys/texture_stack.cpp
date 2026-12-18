@@ -55,6 +55,7 @@ std::unique_ptr<TextureStack> TextureStack::start(std::unique_ptr<Impl> impl) {
     g64tex::TextureSystemConfig config;
     config.core = G64CoreGet();
     config.device = device;
+    config.reversedDepth = Sa12ReversedDepth();
     config.uploader = &impl->uploader;
     config.files = impl->files;
     impl->system = g64tex::TextureSystem::create(config);

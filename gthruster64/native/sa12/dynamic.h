@@ -226,8 +226,19 @@ public:
         Top(mode) = inv; Changed();
     }
 
-    // The projection the shaders get (an oblique near plane when fast clip is on).
+    // The projection the game set, with the oblique near plane when fast clip is on: what the fog, the soft particle depth and
+    // the shaders that read the clip depth work from.
     const M4& Projection_() const { return fastClip ? fastClipProjection : Top(Projection); }
+
+    // gfx_reversed_z (depth.h): the projection the vertex position goes through. Clip depth z becomes w - z, so the near plane
+    // lands on 1 and the far plane on 0; the game's matrices and the depth rows the shaders use (VsViewProjRow3) stay as set.
+    bool reversedZ = false;
+    M4 ShaderProjection() const
+    {
+        M4 p = Projection_();
+        if (reversedZ) for (auto& row : p.m) row[2] = row[3] - row[2];
+        return p;
+    }
 
     void Camera()
     {
@@ -270,8 +281,9 @@ public:
     }
 
     // The per-draw transforms into the vertex shader constants (CommitVertexShaderTransforms).
-    void Commit(Constants& c, const float fogParams[4], float fogZ)
+    void Commit(Constants& c, const float fogParams[4], float fogZ, bool reversed)
     {
+        if (reversed != reversedZ) { reversedZ = reversed; changed[Projection] = true; }
         bool view = changed[View], proj = changed[Projection], model = changed[Model] && bones < 1;
         if (view)
         {
@@ -281,7 +293,7 @@ public:
         }
         if (view || proj)
         {
-            M4 t = Transpose(Mul(Top(View), Projection_()));
+            M4 t = Transpose(Mul(Top(View), ShaderProjection()));
             c.SetVs(VsViewProj, t.F(), 4);
             M4 n = Transpose(Mul(Top(View), Top(Projection)));
             c.SetVs(VsViewProjRow3, n.F() + 8, 1);
@@ -289,7 +301,7 @@ public:
         if (view || model || proj)
         {
             M4 mv = Mul(Top(Model), Top(View));
-            M4 t = Transpose(Mul(mv, Projection_()));
+            M4 t = Transpose(Mul(mv, ShaderProjection()));
             c.SetVs(VsModelViewProj, t.F(), 4);
             M4 n = Transpose(Mul(mv, Top(Projection)));
             c.SetVs(VsModelViewProjRow3, n.F() + 8, 1);

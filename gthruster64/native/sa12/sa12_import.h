@@ -38,6 +38,8 @@ struct Sa12ImportedViews {
 extern "C" {
 // The device sa12 draws with; the texture library must create its resources on it.
 ID3D12Device* Sa12Device();
+// Whether the renderer's depth buffers are reversed floats (gfx_reversed_z); the texture library then makes its depth targets as floats.
+bool Sa12ReversedDepth();
 // Makes a shader API texture over `resource` and returns its handle (0 on failure). `views` receives the descriptors to fill.
 intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views);
 // Points an imported texture at new contents: a new resource, or a changed set of resident mips. The old

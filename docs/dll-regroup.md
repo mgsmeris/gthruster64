@@ -44,7 +44,7 @@ The VPK reader of the textures and the material tests moved to the generalised p
    instead of through `IFileSystem`. The engine-load prefetcher (`engine/prefetch.*`) becomes a client too.
 3. **`stdshader_dx9.dll` front** over `g64shaders.dll`: the shader DLL interface with the stock shader names whose
    ported programs come from the pack; the fallback list in `g64shaders.md` stays on the stock shaders until ported.
-   The renderer must honour `PassState::gammaTarget` (DecalModulate) first.
+   The renderer must honour `PassState::gammaTarget` (DecalModulate) first: sa12 does not take `PreparedPass` yet, and the place is the colour view choice in `Renderer::Draw` (`srgbWrite` 0 for a gamma target; see `g64shaders.md` round 6, item 9).
 4. **Studiorender in the renderer.** Once (1) exists, the drawer records into the renderer's command stream directly
    instead of the A2 sub-stream API (`sr/a2_api.h`); the eye glint (`SubStream::setGlint`) needs that ordered
    command path (`studiorender-rewrite.md`).

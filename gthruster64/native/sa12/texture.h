@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include "depth.h"
 #include "sa12_import.h"
 
 namespace sa12
@@ -42,7 +43,7 @@ inline DxFormat FormatOf(ImageFormat f)
     case IMAGE_FORMAT_ATI2N: // reads (second block, first block, 1, 1)
         set(DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 16, 4);
         d.swizzle = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1); break;
-    case IMAGE_FORMAT_ATI1N: set(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 8, 4); break;
+    case IMAGE_FORMAT_ATI1N: set(DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, 8, 4); break;   // reads (r, 0, 0, 1): BC4's own mapping
     case IMAGE_FORMAT_I8:    // D3D9 L8 reads (l, l, l, 1)
         set(DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8_UNORM, 1);
         d.swizzle = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1); break;
@@ -378,7 +379,7 @@ public:
         bool magLinear = s.magFilter != SHADER_TEXFILTERMODE_NEAREST;
         if (s.minFilter == SHADER_TEXFILTERMODE_ANISOTROPIC && anisotropy > 1) { d.Filter = D3D12_FILTER_ANISOTROPIC; d.MaxAnisotropy = UINT(anisotropy); }
         else d.Filter = D3D12_ENCODE_BASIC_FILTER(minLinear ? 1 : 0, magLinear ? 1 : 0, mipLinear ? 1 : 0, 0);
-        if (comparison) { d.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; d.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL; }
+        if (comparison) { d.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; d.ComparisonFunc = ShadowCompare(r && r->frame->reversedDepth); }
         else d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         if (!d.MaxAnisotropy) d.MaxAnisotropy = 1;
         static const D3D12_TEXTURE_ADDRESS_MODE wrap[] = { D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_BORDER };
@@ -553,9 +554,20 @@ public:
     }
 private:
 
+    // A depth texture in the reversed convention (depth.h): the float format of the same kind, whose depth plane reads as a float.
+    static void ReverseDepthFormats(DxFormat& d)
+    {
+        d.dsv = ReversedDepthFormat(d.dsv);
+        d.res = d.dsv == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32G8X24_TYPELESS;
+        d.srv = DepthReadFormat(d.dsv);
+        d.bytes = d.dsv == DXGI_FORMAT_D32_FLOAT ? 4 : 8;
+    }
+
     bool Make(Texture& t)
     {
         if (t.dx.res == DXGI_FORMAT_UNKNOWN) return false;
+        const bool reversed = t.depthTarget && r->frame->reversedDepth && t.dx.dsv != DXGI_FORMAT_UNKNOWN;
+        if (reversed) ReverseDepthFormats(t.dx);
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = t.volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         int bw = t.dx.block;
@@ -570,7 +582,7 @@ private:
         if (t.depthTarget)
         {
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL; rd.MipLevels = 1; t.mips = 1;
-            cv.Format = t.dx.dsv; cv.DepthStencil.Depth = 1.0f; pcv = &cv; init = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            cv.Format = t.dx.dsv; cv.DepthStencil.Depth = ToBufferDepth(StockFarDepth, reversed); pcv = &cv; init = D3D12_RESOURCE_STATE_DEPTH_WRITE;
         }
         else if (t.renderTarget && t.dx.rtv != DXGI_FORMAT_UNKNOWN)
         {

@@ -81,7 +81,8 @@ inline const Format g_formats[] = {
     D12_F(D3DFMT_DXT3, BC2_TYPELESS, BC2_UNORM, BC2_UNORM_SRGB, UNKNOWN, UNKNOWN, UNKNOWN, 16, true, false, false, Cv_None, 16, MapRGBA),
     D12_F(D3DFMT_DXT4, BC3_TYPELESS, BC3_UNORM, BC3_UNORM_SRGB, UNKNOWN, UNKNOWN, UNKNOWN, 16, true, false, false, Cv_None, 16, MapRGBA),
     D12_F(D3DFMT_DXT5, BC3_TYPELESS, BC3_UNORM, BC3_UNORM_SRGB, UNKNOWN, UNKNOWN, UNKNOWN, 16, true, false, false, Cv_None, 16, MapRGBA),
-    D12_F(Fmt_ATI1, BC4_UNORM, BC4_UNORM, BC4_UNORM, UNKNOWN, UNKNOWN, UNKNOWN, 8, true, false, false, Cv_None, 8, Map(0, 0, 0, 0)),
+    // ATI1N reads (r, 0, 0, 1): BC4's own mapping, which sa12's texture.h uses too
+    D12_F(Fmt_ATI1, BC4_UNORM, BC4_UNORM, BC4_UNORM, UNKNOWN, UNKNOWN, UNKNOWN, 8, true, false, false, Cv_None, 8, MapRGBA),
     // ATI2 keeps Y in its first block and X in its second; Direct3D 9 reads it as (second, first, 1, 1)
     D12_F(Fmt_ATI2, BC5_UNORM, BC5_UNORM, BC5_UNORM, UNKNOWN, UNKNOWN, UNKNOWN, 16, true, false, false, Cv_None, 16, Map(1, 0, C1, C1)),
     // depth (the shader view of a depth texture gives depth in red; INTZ in every channel)

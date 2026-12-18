@@ -12,6 +12,7 @@ struct TextureSystemConfig {
     uint64_t frameUploadBudget = 16ull << 20;    // bytes of mips started per frame
     uint32_t tailMaxDimension = 32;              // the first load covers every mip up to this size
     int picmip = 0;
+    bool reversedDepth = false;                  // depth buffers are floats with 1 at the near plane (the renderer's convention, sa12/depth.h)
 };
 
 struct TextureStats {

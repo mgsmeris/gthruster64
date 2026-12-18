@@ -5,6 +5,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include "depth.h"
 
 namespace sa12
 {
@@ -31,6 +32,9 @@ public:
     // gfx_ssao: the depth buffer is made typeless so that a shader can read it (R24_UNORM_X8_TYPELESS);
     // depthReadable says whether the one in use is. Off: D24S8, as the reference makes it.
     bool wantReadableDepth = false, depthReadable = false;
+    // gfx_reversed_z (depth.h): the depth buffer is a float with 1 at the near plane. Set before Create; the
+    // buffer keeps it for the life of the device, as every pipeline and projection made after it does.
+    bool reversedDepth = false;
     UINT flags = 0;                      // the swap chain's creation flags (ResizeBuffers keeps them)
     HANDLE latency = nullptr;            // frame latency waitable object: one frame queued at most
     D3D12_RESOURCE_STATES backState = D3D12_RESOURCE_STATE_PRESENT;
@@ -92,6 +96,9 @@ public:
         return h;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    DXGI_FORMAT DepthFormat() const { return reversedDepth ? ReversedDepthFormat(DXGI_FORMAT_D24_UNORM_S8_UINT) : DXGI_FORMAT_D24_UNORM_S8_UINT; }
+    // the depth plane as a shader reads it, when the buffer is readable
+    DXGI_FORMAT DepthReadFormat() const { return sa12::DepthReadFormat(DepthFormat()); }
     ID3D12Resource* Back() const { return back[swap->GetCurrentBackBufferIndex()].Get(); }
 
     // The list for this frame, opened on first use, with the back buffer as the render target.
@@ -110,6 +117,7 @@ public:
         return list.Get();
     }
 
+    // z is the stock depth to clear to (1: everything far)
     void Clear(bool color, bool depthBuf, bool stencil, const float rgba[4], float z, UINT8 s)
     {
         auto* l = List();
@@ -117,7 +125,7 @@ public:
         D3D12_CLEAR_FLAGS f = D3D12_CLEAR_FLAGS(0);
         if (depthBuf) f |= D3D12_CLEAR_FLAG_DEPTH;
         if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
-        if (f) l->ClearDepthStencilView(Dsv(), f, z, s, 0, nullptr);
+        if (f) l->ClearDepthStencilView(Dsv(), f, ToBufferDepth(z, reversedDepth), s, 0, nullptr);
     }
 
     // Ends the frame: present, then wait until the slot about to be reused is free and the
@@ -240,14 +248,15 @@ private:
         backState = D3D12_RESOURCE_STATE_PRESENT; backTransitions++;
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{};
+        const DXGI_FORMAT dsvFormat = DepthFormat();
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format; cv.DepthStencil.Depth = 1.0f;
-        if (wantReadableDepth) rd.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        rd.Format = dsvFormat; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format; cv.DepthStencil.Depth = ToBufferDepth(StockFarDepth, reversedDepth);
+        if (wantReadableDepth) rd.Format = reversedDepth ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
         if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depth)))) return "depth buffer not made";
         depthReadable = wantReadableDepth;
         D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-        dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        dsvd.Format = dsvFormat; dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         dev->CreateDepthStencilView(depth.Get(), depthReadable ? &dsvd : nullptr, Dsv());
         return nullptr;
     }

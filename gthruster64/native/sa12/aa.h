@@ -15,15 +15,12 @@
 //   3. blend:   each pixel mixes with its neighbours by the weights, along the stronger axis.
 // The pixels of flat areas have no edge and are copied as they are.
 #pragma once
-#include <windows.h>
 #include <d3d12.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cstdint>
-#include <cstring>
-#include <initializer_list>
 #include <string>
 #include "frame.h"
+#include "fullscreen.h"
 #include "mesh.h"
 
 namespace sa12
@@ -47,39 +44,32 @@ class EdgeSmoother
 {
 public:
     uint64_t passes = 0;                 // frames smoothed
-    std::string error;                   // why the pass is not available
-    bool Made() const { return pipelines; }
+    const std::string& Error() const { return fx.error; }     // why the pass is not available
+    bool Made() const { return fx.Made(); }
 
     // Smooths the current back buffer. The list is the frame's; the back buffer ends in the render
     // target state with its contents replaced by the smoothed picture. Binds its own descriptor
     // heap, root signature and targets, so the caller must set its own again.
     bool Apply(Frame& f, Retire& retire)
     {
-        if (!error.empty()) return false;
-        if (!pipelines && !Create(f.dev.Get())) return false;
+        if (!fx.error.empty()) return false;
+        if (!fx.Made() && !Create(f.dev.Get())) return false;
         if (width != f.width || height != f.height)
             if (!MakeTargets(f, retire)) return false;
         ID3D12GraphicsCommandList* l = f.List();
         f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(l, { { copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST } });
+        const D3D12_RESOURCE_STATES shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        Transition(l, { { copy.Get(), shaderRead, D3D12_RESOURCE_STATE_COPY_DEST } });
         l->CopyResource(copy.Get(), f.Back());
-        Barrier(l, { { copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE },
-                     { edges, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET } });
-        ID3D12DescriptorHeap* heaps[] = { srvHeap.Get() };
-        l->SetDescriptorHeaps(1, heaps);
-        l->SetGraphicsRootSignature(root.Get());
-        D3D12_VIEWPORT vp{ 0, 0, float(width), float(height), 0, 1 };
-        D3D12_RECT sc{ 0, 0, LONG(width), LONG(height) };
-        l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc);
-        l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        Transition(l, { { copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, shaderRead }, { edges.Get(), shaderRead, target } });
+        fx.Begin(l, srvHeap.Get(), width, height);
 
-        Pass(l, Edges, edgesRtv, Table(Color), Table(Color));
-        Barrier(l, { { edges, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE },
-                     { weights, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET } });
-        Pass(l, Weights, weightsRtv, Table(EdgesView), Table(EdgesView));
-        Barrier(l, { { weights, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
-        f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
-        Pass(l, Blend, f.Rtv(), Table(Color), Table(WeightsView));
+        fx.Draw(l, Edges, edgesRtv, Table(Color), Table(Color), nullptr);
+        Transition(l, { { edges.Get(), target, shaderRead }, { weights.Get(), shaderRead, target } });
+        fx.Draw(l, Weights, weightsRtv, Table(EdgesView), Table(EdgesView), nullptr);
+        Transition(l, { { weights.Get(), target, shaderRead } });
+        f.BackTo(target);
+        fx.Draw(l, Blend, f.Rtv(), Table(Color), Table(WeightsView), nullptr);
         passes++;
         return true;
     }
@@ -87,9 +77,8 @@ public:
     // Before the device's objects are released.
     void Release()
     {
-        pipelines = false;
-        for (auto& p : pso) p.Reset();
-        root.Reset(); srvHeap.Reset(); rtvHeap.Reset();
+        fx.Release();
+        srvHeap.Reset(); rtvHeap.Reset();
         copy.Reset(); edges.Reset(); weights.Reset();
         width = height = 0;
     }
@@ -98,8 +87,7 @@ private:
     enum PassKind { Edges, Weights, Blend, Passes };
     enum View { Color, EdgesView, WeightsView, Views };
 
-    ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso[Passes];
+    FullscreenPasses fx;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
     // The back buffer's copy and the two intermediate pictures, all in the shader resource state
     // between frames. Their views are rewritten only when the size changes, which the swap
@@ -109,99 +97,28 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE srvStart{};
     UINT srvStep = 0;
     UINT width = 0, height = 0;
-    bool pipelines = false;
 
     static constexpr DXGI_FORMAT BackFormat = DXGI_FORMAT_B8G8R8A8_UNORM, EdgeFormat = DXGI_FORMAT_R8G8_UNORM, WeightFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    struct Transition { const ComPtr<ID3D12Resource>& res; D3D12_RESOURCE_STATES before, after; };
-    static void Barrier(ID3D12GraphicsCommandList* l, std::initializer_list<Transition> list)
-    {
-        D3D12_RESOURCE_BARRIER b[3]{};
-        UINT n = 0;
-        for (const Transition& t : list)
-        {
-            b[n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b[n].Transition = { t.res.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, t.before, t.after };
-            n++;
-        }
-        l->ResourceBarrier(n, b);
-    }
     D3D12_GPU_DESCRIPTOR_HANDLE Table(View v) const { D3D12_GPU_DESCRIPTOR_HANDLE h = srvStart; h.ptr += UINT64(v) * srvStep; return h; }
-    // t0 and t1 of the pass: both are bound, and a pass reads only the one its code names.
-    void Pass(ID3D12GraphicsCommandList* l, PassKind kind, D3D12_CPU_DESCRIPTOR_HANDLE target, D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1)
-    {
-        l->SetPipelineState(pso[kind].Get());
-        l->OMSetRenderTargets(1, &target, FALSE, nullptr);
-        l->SetGraphicsRootDescriptorTable(0, t0);
-        l->SetGraphicsRootDescriptorTable(1, t1);
-        l->DrawInstanced(3, 1, 0, 0);
-    }
-
-    bool Fail(const char* why) { error = why; return false; }
-
     // The shaders, root signature and pipelines, made on the first frame that smooths.
     bool Create(ID3D12Device* dev)
     {
-        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
-        HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-        auto compile = compiler ? reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
-        auto serialize = d3d12 ? reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
-        if (!compile || !serialize) return Fail("edge smoothing: no shader compiler");
-
-        D3D12_DESCRIPTOR_RANGE ranges[2]{ { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0 } };
-        D3D12_ROOT_PARAMETER rp[2]{};
-        for (int i = 0; i < 2; i++)
-        {
-            rp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            rp[i].DescriptorTable = { 1, &ranges[i] };
-            rp[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        }
-        D3D12_ROOT_SIGNATURE_DESC rd{ 2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
-        ComPtr<ID3DBlob> blob, errors;
-        if (FAILED(serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-            FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
-            return Fail("edge smoothing: root signature not made");
-
-        ComPtr<ID3DBlob> vs;
-        if (!Compile(compile, "vs", "vs_5_0", vs)) return false;
-        static const char* const entry[Passes] = { "psEdges", "psWeights", "psBlend" };
-        static const DXGI_FORMAT format[Passes] = { EdgeFormat, WeightFormat, BackFormat };
-        for (int i = 0; i < Passes; i++)
-        {
-            ComPtr<ID3DBlob> ps;
-            if (!Compile(compile, entry[i], "ps_5_0", ps)) return false;
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
-            pd.pRootSignature = root.Get();
-            pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() }; pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
-            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-            pd.SampleMask = ~0u;
-            pd.RasterizerState = { D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE };
-            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            pd.NumRenderTargets = 1; pd.RTVFormats[0] = format[i]; pd.SampleDesc.Count = 1;
-            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso[i])))) return Fail("edge smoothing: pipeline not made");
-        }
-
+        std::string source = FullscreenVertexShader();
+        source += Source();
+        if (!fx.Init(dev, source.c_str(), 0, "edge smoothing") ||
+            !fx.AddPass(dev, Edges, "psEdges", EdgeFormat, PassBlend::Replace) ||
+            !fx.AddPass(dev, Weights, "psWeights", WeightFormat, PassBlend::Replace) ||
+            !fx.AddPass(dev, Blend, "psBlend", BackFormat, PassBlend::Replace))
+            return false;
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Views, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
-        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return Fail("edge smoothing: descriptor heap not made");
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return fx.Fail("descriptor heap not made");
         hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)))) return Fail("edge smoothing: descriptor heap not made");
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)))) return fx.Fail("descriptor heap not made");
         srvStart = srvHeap->GetGPUDescriptorHandleForHeapStart();
         srvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         edgesRtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
         weightsRtv = edgesRtv; weightsRtv.ptr += dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        pipelines = true;
-        return true;
-    }
-
-    bool Compile(pD3DCompile compile, const char* entry, const char* target, ComPtr<ID3DBlob>& out)
-    {
-        ComPtr<ID3DBlob> errors;
-        const char* code = Source();
-        if (FAILED(compile(code, strlen(code), "edge smoothing", nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &errors)))
-        {
-            error = std::string("edge smoothing: ") + entry + ": " + (errors ? static_cast<const char*>(errors->GetBufferPointer()) : "not compiled");
-            return false;
-        }
         return true;
     }
 
@@ -220,7 +137,7 @@ private:
         };
         if (!make(BackFormat, D3D12_RESOURCE_FLAG_NONE, copy) || !make(EdgeFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, edges) ||
             !make(WeightFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, weights))
-            return Fail("edge smoothing: pictures not made");
+            return fx.Fail("pictures not made");
         ID3D12Resource* const pictures[Views] = { copy.Get(), edges.Get(), weights.Get() };
         const DXGI_FORMAT formats[Views] = { BackFormat, EdgeFormat, WeightFormat };
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -246,12 +163,6 @@ Texture2D<float4> t1 : register(t1);
 
 static const float Threshold = 0.1;
 static const int MaxSearch = 16;
-
-void vs(uint id : SV_VertexID, out float4 p : SV_Position)
-{
-    float2 t = float2((id << 1) & 2, id & 2);
-    p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-}
 
 int2 Size() { uint w, h; t0.GetDimensions(w, h); return int2(w, h); }
 float4 Load(Texture2D<float4> t, int2 p) { return t.Load(int3(clamp(p, int2(0, 0), Size() - 1), 0)); }

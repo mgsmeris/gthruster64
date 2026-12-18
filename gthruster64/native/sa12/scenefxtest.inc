@@ -269,11 +269,12 @@ static void SoftShadowTranslationTests()
     // ps_3_0: dcl_texcoord0 v0; dcl_2d s0; texld r0, v0, s0; mov oC0, r0
     const uint32_t code[] = { 0xFFFF0300, 0x0200001F, 0x80000005, 0x900F0000, 0x0200001F, 0x90000000, 0xA00F0800,
                               0x03000042, 0x800F0000, 0x90E40000, 0xA0E40800, 0x02000001, 0x800F0800, 0x80E40000, 0x0000FFFF };
-    auto translate = [&](uint32_t shadowMask, uint32_t soft, std::string& hlsl)
+    auto translate = [&](uint32_t shadowMask, uint32_t soft, std::string& hlsl, uint32_t reversed = 0, const uint32_t* tokens = nullptr, size_t count = 0)
     {
-        sm3::Options o; o.shadowMask = shadowMask; o.softShadows = soft;
+        if (!tokens) { tokens = code; count = sizeof code / 4; }
+        sm3::Options o; o.shadowMask = shadowMask; o.softShadows = soft; o.reversedZ = reversed;
         sm3::Info info; std::string err;
-        const bool ok = sm3::Translate(code, sizeof code / 4, o, hlsl, info, err);
+        const bool ok = sm3::Translate(tokens, count, o, hlsl, info, err);
         if (!ok) printf("    translate: %s\n", err.c_str());
         return ok;
     };
@@ -302,16 +303,37 @@ static void SoftShadowTranslationTests()
     sm3::Options off, on; on.shadowMask = off.shadowMask = 1; on.softShadows = 1;
     const uint64_t keyOff = sa12::ShaderManager::OptionsKey(off), keyOn = sa12::ShaderManager::OptionsKey(on);
     Check((keyOff >> 61) == 0 && keyOn == (keyOff | (1ull << 61)), "the cache key differs by one bit, and a shader made without the option keeps its key", "");
+
+    // gfx_reversed_z: the reference of the compare is 1 minus the depth the shader computed, and a written depth is written reversed
+    std::string reversedCompare, reversedSoft, reversedNoMap;
+    const bool reversedOk = translate(1, 0, reversedCompare, 1) && translate(1, 1, reversedSoft, 1) && translate(0, 0, reversedNoMap, 1);
+    Check(reversedOk, "the test shader translates for a reversed depth buffer", "");
+    Check(compare.find("(1.0 - ") == std::string::npos && soft.find("(1.0 - ") == std::string::npos, "reversed depth off: the compare reference is the shader's depth", "");
+    Check(reversedCompare.find("SampleCmpLevelZero(cmp0") != std::string::npos && reversedCompare.find("(1.0 - ") != std::string::npos,
+          "reversed depth on: the hardware compare's reference is 1 - z / w", "");
+    Check(reversedSoft.find("d9shadow(tex0, cmp0") != std::string::npos && reversedSoft.find("(1.0 - ") != std::string::npos, "reversed depth on: the filtered compare takes the same reference", "");
+    Check(reversedNoMap == plain, "reversed depth on, without a depth texture on the sampler: the shader is the same text");
+    // ps_3_0: dcl_texcoord0 v0; mov oDepth, v0.x; mov oC0, v0
+    const uint32_t depthCode[] = { 0xFFFF0300, 0x0200001F, 0x80000005, 0x900F0000, 0x02000001, 0x90010800, 0x90000000, 0x02000001, 0x800F0800, 0x90E40000, 0x0000FFFF };
+    std::string depthStock, depthReversed;
+    const bool depthOk = translate(0, 0, depthStock, 0, depthCode, sizeof depthCode / 4) && translate(0, 0, depthReversed, 1, depthCode, sizeof depthCode / 4);
+    Check(depthOk, "a pixel shader that writes depth translates", "");
+    Check(depthStock.find("o.oDepth = oDepth;") != std::string::npos && depthReversed.find("o.oDepth = 1.0 - oDepth;") != std::string::npos,
+          "a written depth is stock when reversed depth is off and 1 minus it when on", "");
+    sm3::Options reversedOn = on; reversedOn.reversedZ = 1;
+    Check(sa12::ShaderManager::OptionsKey(reversedOn) == (keyOn | (1ull << 62)) && (sa12::ShaderManager::OptionsKey(reversedOn) & ~(1ull << 62)) == keyOn,
+          "the cache key of a reversed shader differs by bit 62 only", "");
 }
 
 // gfx_soft_shadows on the card: the compare of the translated function against a hard-edged occluder, run in
 // a compute shader of its own. The map is 1024 x 1024 with the occluder (depth 0.3) on its left half and
 // nothing (1.0) on its right; the receiver is at depth 0.5. Sixty-four points, half a texel apart, cross the edge;
-// each is the mean of sixteen rows (the filter's rotation changes per pixel).
-static void SoftShadowFilterTests()
+// each is the mean of sixteen rows (the filter's rotation changes per pixel). reversed: the same scene in the
+// reversed convention (gfx_reversed_z): the map holds 1 minus those depths and the compare is GREATER_EQUAL.
+static void SoftShadowFilterTests(bool reversed)
 {
     using Microsoft::WRL::ComPtr;
-    printf("scene effects: soft shadow filter on the card\n");
+    printf("scene effects: soft shadow filter on the card%s\n", reversed ? ", reversed depth" : "");
     char d[300];
     HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
     HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
@@ -349,7 +371,7 @@ void main(uint3 id : SV_DispatchThreadID)
     D3D12_ROOT_PARAMETER params[2]{};
     for (int i = 0; i < 2; i++) { params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; params[i].DescriptorTable = { 1, &ranges[i] }; }
     D3D12_STATIC_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT; sampler.ComparisonFunc = sa12::ShadowCompare(reversed);
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; sampler.MaxLOD = D3D12_FLOAT32_MAX;
     D3D12_ROOT_SIGNATURE_DESC rootDesc{ 2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE };
     ComPtr<ID3DBlob> rootBlob, rootErrors;
@@ -386,7 +408,7 @@ void main(uint3 id : SV_DispatchThreadID)
     for (UINT y = 0; y < size; y++)
     {
         float* row = reinterpret_cast<float*>(mapped + size_t(y) * footprint.Footprint.RowPitch);
-        for (UINT x = 0; x < size; x++) row[x] = x < size / 2 ? 0.3f : 1.0f;
+        for (UINT x = 0; x < size; x++) row[x] = sa12::ToBufferDepth(x < size / 2 ? 0.3f : 1.0f, reversed);
     }
     upload->Unmap(0, nullptr);
 
@@ -458,7 +480,7 @@ void main(uint3 id : SV_DispatchThreadID)
     Check(softDecreasing == 0, "the penumbra is monotonic from shadow to light (within the rotation's noise)", d);
     Check(fabsf(values[32][0] - 0.5f) < 0.1f, "the middle of the penumbra is half lit, where the edge is", d);
 
-    if (!getenv("SA12_BENCH")) return;
+    if (!getenv("SA12_BENCH") || reversed) return;
     // SA12_BENCH: the compare over a 1920 x 1080 screen of pixels that all read the shadow map, as one hardware
     // compare against sixteen filtered ones (the cost of the worst case: every pixel of the screen inside the flashlight)
     for (int soft = 0; soft < 2; soft++)
@@ -514,7 +536,8 @@ static void SceneEffectTests(IShaderAPI* api, IShaderDevice* dev)
     OcclusionTests(api, dev);
     TonemapTests(api, dev);
     SoftShadowTranslationTests();
-    SoftShadowFilterTests();
+    SoftShadowFilterTests(false);
+    SoftShadowFilterTests(true);
 }
 
 // SA12_BENCH: what each scene effect costs on this card, at 1920 x 1080. The effect runs on a back buffer of
