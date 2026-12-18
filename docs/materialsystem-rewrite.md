@@ -243,8 +243,11 @@ slot 56) and from `client.dll` and GMod's own `.dll` factories; we create proxie
 
 1. look up the shader by name in the table built from `ShaderDll::GetShader` of each loaded shader DLL (the fallback chain of
    `GetFallbackShader`, `wireframe` for `mat_wireframe`, the stock `SHADER_FALLBACK` rules of the dx level);
-2. create vars from the parameter table, apply defaults (`GetParamDefault` strings parsed per type), apply parsed values;
-3. `InitShaderParams(params, name)`; then `IShaderInit`-driven `InitShaderInstance(params, shaderInit, name, textureGroup)` which
+2. create vars from the parameter table, undefined, and apply the parsed values (stock `ParseMaterialVars` makes every parameter the
+   file does not set an undefined var, RVA 0x10DCC; the `GetParamDefault` strings are help text for the tools and are never applied);
+3. `InitShaderParams(params, name)`, then what stock `CShaderSystem::InitShaderParameters` does after it (RVA 0x49430): `$color` and
+   `$alpha` default to 1, and every parameter still undefined gets its type's plain value (0, identity, white for a colour) except
+   textures and strings, which stay undefined; then `IShaderInit`-driven `InitShaderInstance(params, shaderInit, name, textureGroup)` which
    calls our `LoadTexture`, `LoadBumpMap`, `LoadCubeMap`, `LoadTexture(…, frame)`: these look up the texture table and start
    streaming (6), never read a file;
 4. shader-DLL load order: `stdshader_dx%d` by the DX level of A1's hardware config (95 reports as stock does), then
@@ -868,7 +871,7 @@ The first use of a material did all of its work on the thread that asked: the `.
 |---|---|---|
 | existence probe of the `.vmt` | game thread (read) | game thread (directory lookup) |
 | read, parse, `buildVars` | game thread | scheduler worker |
-| `InitShaderParams`, fallbacks, `InitShaderInstance`, snapshots of group 0 | render thread, at the first draw | scheduler worker, under the shader system's entry lock |
+| `InitShaderParams`, fallbacks, `InitShaderInstance`, snapshots of group 0 | render thread, at the first draw | scheduler worker, under the shader system's entry lock one step at a time (16.6) |
 | texture lookups (`TextureServices::load`) | game or render thread | scheduler worker (`TextureFront::of` publishes its front with a compare and swap) |
 | proxies (`ensureProxies`, `OnBind`) | game thread | game thread, when the material is ready (they can reach Lua; only one thread is inside a Lua state) |
 | `VarBlock::capture` | game thread | game thread, only for a ready material |
@@ -896,13 +899,24 @@ The record-time decision is made on the game thread by `shaderReady()`. A mesh r
 
 The test asserts that no `.vmt` read and no shader initialisation ran on the game thread or the render thread during the first frame, that no thread took a job over, that every material was bound as the stand-in and drew nothing in that frame, that sa12 made the same draw calls and the final pixels are byte-identical to the synchronous path, and that six threads asking for the same materials initialise each once; the validation layer reports no errors.
 
-### 16.6 Risks
+### 16.6 The entry lock during an initialisation
 
-- The shader system's entry lock is held for a whole initialisation; the texture header waits inside `InitShaderInstance` hold it too, so a draw on the render thread (`ShaderSystem::drawMesh`) can wait behind a slow initialisation.
+`ShaderSystem::initialiseMaterial` holds the shader entry lock for one step at a time: `InitShaderParams` with the defaults and the fallback chain; `InitShaderInstance`; the shadow pass of group 0 with the translucency and frame buffer queries. Between the first two it starts every texture the material names for a texture parameter and waits for their headers without the lock (`readTextureHeaders`), so the header waits inside `InitShaderInstance` and the shadow pass (`IsTranslucent`, the format) find them read and a draw on the render thread (`drawMesh`) waits at most for one shader call of another thread's material. The material gets its render state complete, in the last step. Each step sets and clears the shader's statics itself, so another thread's call may run between them.
+
+### 16.7 The threaded-mode tint (resolved)
+
+`matsystemtest` drew its flat red material (`$basetexture vgui/white`, `$color [1 0 0]`) as 255,17,14 (corner 255,78,61), whichever thread initialised it; it showed up in the threaded mode first because streaming started the material's textures earlier. Not shared state: the material drew an environment map, an environment map mask and a detail texture it never asked for. The D3D12 constants of the draw were equal in passing and failing runs; the bound textures were `shadertest/shadertest_env`, `shadertest/shadertest_envmask` and `shadertest/detail`, the strings `stdshader_dx9.dll` declares as the defaults of `$envmap`, `$envmapmask` and `$detail`. `Material::buildVars` gave every parameter the file left out its `GetParamDefault` string, so the vars were defined and `InitShaderInstance` loaded them. The reflection varies with the view direction, hence the gradient. Runs passed only while those textures were still the black stand-ins: the test stopped at the first red frame.
+
+Stock (`materialsystem.dll`): `ParseMaterialVars` ends by making each missing parameter `IMaterialVar::Create(material, GetParamName(i))` (RVA 0x10DCC; the var's type is set to undefined at 0x2616F) and never calls `GetParamDefault`; `CShaderSystem::InitShaderParameters` (0x49430) runs `InitShaderParams` and then gives undefined parameters their type's value through a 13-way switch (table at 0x49610) that leaves textures and strings alone. Both are what the material system does now: the catalog keeps each parameter's type (`GetParamType`) instead of its default string. The catalog's lazy read of a shader's parameter list is under a lock, since load jobs on several threads can ask for the same shader first.
+
+`matsystemtest` covers it in every mode: four threads find and initialise 64 flat materials while frames are drawn, and each must draw exactly its colour (0 or 255 per channel) and keep `$envmap`, `$envmapmask`, `$detail` and `$albedo` undefined. With the defaults put back, 56 of 64 are wrong after 1000 frames and the flat material fails in mode 0 as well.
+
+### 16.8 Risks
+
+- `readTextureHeaders` starts the textures of every defined texture parameter after `InitShaderParams`; a shader that leaves one defined and does not load it costs a header read of a texture nobody holds.
 - A material prefetched by name gets the texture group "Other textures"; the group the game uses may differ, and the first `FindMaterial` of the real group finds the prefetched one.
 - Blocking queries on a fresh material (`GetVertexFormat`, `GetMaterialVarFlag`, `IsTranslucent`, `FindVar`) wait for the job, as the synchronous path did the work; the game thread pays only what it asks for.
 - `DrawMesh` keeps a fallback initialisation on the render thread for a material that was never bound through a queued context.
 - A file that fails to read or parse leaves a material with no variables that draws nothing.
 - A zero-byte `.vmt` counts as missing at the probe.
 - `UncacheUnusedMaterials` may drop a prefetched material nobody referenced yet.
-- Open: `matsystemtest` in the threaded render mode draws the flat test material with a stray green and blue tint when the material is initialised on a thread other than the render thread while the render thread runs (game thread, worker). It does not happen when the render thread initialises it, nor in the inline mode. The shared state behind it is not found (not the snapshot table, the shadow state, the shader prefetch or a delay after init). `streamtest` does not show it because its textures and pipelines are warm.

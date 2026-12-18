@@ -18,11 +18,14 @@ public:
     // from any thread (material load jobs make them while the shader initialises); the other calls come from the thread that draws or records.
     virtual ITexture* load(const char* name, const char* textureGroup, int creationFlags) = 0;
     virtual ITexture* loadCubeMap(const char* name, int creationFlags) = 0;
+    // Blocks until the texture's header (size, format, flags) is read; any thread.
+    virtual void awaitHeader(ITexture* texture) = 0;
     // The shader API handle of one frame and channel of a texture; 0 when it has none.
     virtual ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) = 0;
     // The size in texels of the texture's storage (a render target's size after the picmip and size mode).
     virtual void actualSize(ITexture* texture, int& width, int& height) = 0;
-    // A reference on a texture that a recorded draw depends on, taken and given back on the game thread.
+    // A reference on a texture, taken and given back by the thread that depends on it (the game thread for a recorded draw,
+    // a material load job while it initialises the shader). release also gives back a reference load or loadCubeMap took.
     virtual void retain(ITexture* texture) = 0;
     virtual void release(ITexture* texture) = 0;
     // The handle of a render target's own depth buffer, for the draws that target it; 0 for a texture without one.

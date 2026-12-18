@@ -318,8 +318,9 @@ MapShaderCatalog makeCatalog() {
     for (const char* name : {"LightmappedGeneric", "UnlitGeneric", "VertexLitGeneric", "Wireframe"}) {
         ShaderDef def;
         def.name = name;
-        def.params = {{"$flags", ""}, {"$flags_defined", ""}, {"$flags2", ""}, {"$flags_defined2", ""},
-                      {"$color", "[1 1 1]"}, {"$alpha", "1.0"}, {"$basetexture", ""}, {"$detail", ""}};
+        constexpr ShaderParamType kInteger = ShaderParamType::Integer;
+        def.params = {{"$flags", kInteger}, {"$flags_defined", kInteger}, {"$flags2", kInteger}, {"$flags_defined2", kInteger},
+                      {"$color", ShaderParamType::Color}, {"$alpha", ShaderParamType::Float}, {"$basetexture"}, {"$detail"}};
         catalog.add(std::move(def));
     }
     return catalog;
@@ -347,8 +348,8 @@ void testMaterials() {
     IMaterialVar* alpha = wall->FindVar("$ALPHA", &found);
     CHECK(found && alpha->type() == MATERIAL_VAR_TYPE_FLOAT && alpha->m_VecVal[0] == 0.5f);
     CHECK(wall->FindVar("$basetexture", &found)->type() == MATERIAL_VAR_TYPE_STRING && found);
-    CHECK(wall->FindVar("$color", &found)->type() == MATERIAL_VAR_TYPE_VECTOR && found);
-    CHECK(!wall->FindVar("$detail", &found)->IsDefined() && found);          // rejected by gpu>=9, default undefined
+    CHECK(!wall->FindVar("$color", &found)->IsDefined() && found);           // not in the file: undefined until the shader initialises
+    CHECK(!wall->FindVar("$detail", &found)->IsDefined() && found);          // rejected by gpu>=9, so undefined
     CHECK(wall->FindVar("$basetexture2", &found)->IsDefined() && found);     // accepted by gpu>=1, a var of its own
     CHECK(wall->FindVar("$extra", &found)->m_intVal == 4 && found);
     wall->FindVar("$nonexistent", &found, false);
@@ -492,7 +493,8 @@ struct AnyShaderCatalog final : ShaderCatalog {
         if (it == made.end()) {
             ShaderDef def;
             def.name = std::string(name);
-            def.params = {{"$flags", ""}, {"$flags_defined", ""}, {"$flags2", ""}, {"$flags_defined2", ""}, {"$basetexture", ""}};
+            constexpr ShaderParamType kInteger = ShaderParamType::Integer;
+            def.params = {{"$flags", kInteger}, {"$flags_defined", kInteger}, {"$flags2", kInteger}, {"$flags_defined2", kInteger}, {"$basetexture"}};
             it = made.emplace(key, std::move(def)).first;
         }
         return &it->second;

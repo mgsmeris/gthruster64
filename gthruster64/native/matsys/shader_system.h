@@ -6,8 +6,9 @@
 //    sa12's BeginPass / RenderPass.
 //
 // Every call into an IShader virtual is made with the entry lock held (the shaders keep their working state in
-// statics). The lock is not recursive: the entry points are initialiseMaterial and drawMesh, and nothing below
-// them takes it again.
+// statics). The lock is not recursive: the entry points are initialiseMaterial, releaseMaterial and drawMesh, and
+// nothing below them takes it again. initialiseMaterial runs on any thread (the material load jobs) while the render
+// thread draws: it holds the lock for one step at a time and reads the material's texture headers without it.
 #pragma once
 #include <windows.h>
 
@@ -55,8 +56,10 @@ private:
     class InitFace;
     struct ActiveGroup;
 
+    const ShaderDef* initialiseParams(Material& material);
+    std::vector<ITexture*> readTextureHeaders(const ShaderDef& def, Material& material);
     // The shadow pass of one modulation group: fills its snapshots.
-    void buildGroup(Material& material, int modulation, IMaterialVar** params);
+    void buildGroup(IShader& shader, ShaderRenderState& state, int modulation, IMaterialVar** params);
     void takeSnapshot();
     void drawSnapshot(bool makeActualDrawCall);
     ShaderApiTextureHandle textureHandle(ITexture* texture, int frame, int channel);

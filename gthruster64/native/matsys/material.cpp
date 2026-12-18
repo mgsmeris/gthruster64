@@ -219,14 +219,13 @@ bool Material::buildVars() {
         addVar(std::move(var));
     }
     // A shader indexes params[] by its own parameter numbers, so a real shader's list (it starts with the four flag
-    // vars) is followed position by position, repeated names included.
+    // vars) is followed position by position, repeated names included. A parameter the file does not set stays
+    // undefined (stock ParseMaterialVars, RVA 0x10DCC); the shader system gives it its type's value after InitShaderParams.
     const bool positional = def->params.size() >= kFlagVarCount && equalsNoCase(def->params[0].name, kFlagVarNames[0]);
     for (size_t index = positional ? kFlagVarCount : 0; index < def->params.size(); ++index) {
         const ShaderParamDef& param = def->params[index];
         if (!positional && findOwnVar(param.name)) continue;
-        auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
-        if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
-        addVar(std::move(var));
+        addVar(std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr));
     }
 
     std::vector<uint8_t> definedByFile(kMaxVars, 0);
@@ -352,9 +351,7 @@ void Material::SetShader(const char* shaderName) {
     shaderName_ = def->name;
     for (const ShaderParamDef& param : def->params) {
         if (findOwnVar(param.name) || vars_.size() >= kMaxVars) continue;
-        auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
-        if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
-        addVar(std::move(var));
+        addVar(std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr));
     }
     rebuildParamPointers();
     changeId_.fetch_add(1, std::memory_order_relaxed);
