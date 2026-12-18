@@ -294,3 +294,98 @@ Total about 22 kLOC and 23 engineer-weeks; phases 2 and 3 are sequential, 5 can 
    the files we hold; a rare file shape is the residual risk.
 3. **First-use bursts that cannot be made async (D1, D2).** A server that spawns dozens of never-seen models in one frame pays one header read and one collision wait per model, bounded per call but not per frame. The warm list helps only for models seen in the last load; the frame budget cannot defer a call the engine needs the result of.
    If the phase 4 trace shows such frames above 50 ms, the plan adds a header prefetch from the server's precache string table at signon, which needs an engine-side hook outside this DLL.
+
+## 9. Phase 1 record: decisions and evidence
+
+Code: `gthruster64/native/dc/`, built and tested by `build-dc.cmd` (`obj\dc\datacache.dll`, `obj\dctest.exe`). The DLL serves `MDLCache004`, `VStudioDataCache005` and `VDataCache003` as three separate objects (the stock DLL puts the studio and client interfaces at fixed offsets inside the MDLCache object; no caller depends on that), implements the IAppSystem slots, and reports every other slot once and returns 0. It has no `G64TestedBuilds` export, so the loader refuses it in the game.
+
+### 9.1 Stock DLL offline (decision: yes, it loads)
+
+The stock `datacache.dll` loads in a test process with `SetDllDirectoryA(bin\win64)` and `LOAD_WITH_ALTERED_SEARCH_PATH`. It needs fakes of `MaterialSystemHardwareConfig012` (slot 32 returns the DX level), `VPhysicsCollision007`, `VStudioRender025` and `VMaterialSystem080` (slots 44-47, called at Connect), a real `filesystem_stdio.dll` as `VFileSystem022` with the game's VPKs mounted as GAME, and a fake `QueuedLoaderVersion004` (slots 19 and 20, because stock PreloadModel does not null-check it). Connect order matters: only the `VDataCache003` object (RVA 5C000) is the primary app system and connects the tier libraries; `MDLCache004` and `VStudioDataCache005` must be connected after it. A copy of the DLL under another file name is a separate image with its own state; every replay and recording in the test runs on a fresh copy because a mutated result (a wrong handle) corrupts the image it ran on.
+
+Stock behaviour found: `VDataCache003::SetOptions` (slot 6) loops over its sections without testing the index and runs off the list as soon as a section exists; the engine never calls it, so the scene does not either and our slot 6 is the only slot with no stock trace (see 9.6).
+
+### 9.2 Layouts (Q1, Q2)
+
+`gmod/studio_gmod.h` holds every offset and stride the engine reads, taken from the SDK and checked against the stock validator (`FUN_180015c50`). Checked against the stock DLL's memory on 119 real models (versions 44 to 48 from the GMod and HL2 VPKs): the header image the stock loader hands out is byte for byte what `buildStudioHeaderImage` (studio_convert.cpp) makes from the file:
+
+- padding to 4 bytes and a 0x100 byte `studiohdr2_t` appended when `studiohdr2index` is 0 (default max eye deflection bits 0x3F5DB22D at +12), `length` grown by the same amount;
+- `localToGlobal` of every flex controller set to -1;
+- the SDK's version conversion to 48 (sections cleared below 46, zero frame fields cleared below 47);
+- delta flexes converted from 16 bit floats to fixed point shorts (scale `1/4096`, or `flVertAnimFixedPointScale` when flag 0x200000 is set) when the file lacks `STUDIOHDR_FLAGS_FLEXES_CONVERTED`, then that flag set. These are the 12 byte runs at stride 16 that the first empirical comparison showed in older and flexed models: `mstudiovertanim_t`, 16 bytes, deltas at +4;
+- the model handle stored as a 64 bit value at `studiohdr2index + 0x20`.
+
+The flattened vertex data (`GetVertexData`) of 118 models equals `flattenVertexFile` (vvd_fixup.cpp: header, vertexes of the root LOD and below by fixup table, tangents after them when the DX level is above 79). Two stock images of the same model differ in no header byte, so the deep hasher needs no header masks yet; `deriveHeaderMasks` recomputes them on every run and the first process-address field (the virtual model pointer, offset 344, once built) will show up there. `virtualmodel_t` is 0x110 bytes with eight 0x20 byte vectors at 0x10..0xF0 (group entries 0xE8 bytes); `deep::virtualModel` hashes it element by element.
+
+### 9.3 Recording shim and replay
+
+`shim.h` wraps the three interfaces (and the engine's notify sink) with typed forwarders generated from one signature table (`SlotSig`), records every call into the conform trace container (interface numbers 4 MDLCache, 5 VStudioDataCache, 6 VDataCache, 7 notify) with deep observations of every returned pointer (header bytes, vertex data, hardware data with its LOD table, vcollide with a fake-solid hasher, virtual model, anim blocks, autoplay list, status and limits outputs). `replay.h` decodes the same table, maps recorded pointers to live ones and compares. The scene (`scenario.h`) runs the life cycle, every getter of 120 models (including the error model and a missing one), the data cache calls, the flushes and shutdown.
+
+Results: 5048 calls recorded on a fresh stock image, replayed on another fresh stock image through the shim with 0 differences (4559 calls plus the notifications compared in order). Self test: each of the 32 result-bearing slots the scene calls is mutated in turn (bool negated, integer +1, string replaced, a byte or field of the observed image changed in a private copy) and the harness reports the first difference on that slot every time; the other 35 slots have no result to mutate.
+
+### 9.4 Cvar census (fake ICvar)
+
+Stock registers: `lzma_persistent_buffer`, `mod_load_showstall`, `mod_load_fakestall` (flag 0x4000), `mod_lock_mdls_on_load`, `mod_trace_load`, `mod_load_vcollide_async`, `mod_load_anims_async`, `mod_load_mesh_async` (flag 2), `mod_test_verts_not_available`, `mod_test_mesh_not_available`, `mod_test_not_available` (0x4000), `mod_forcedata` (2), `r_rootlod` (0x80), `datacachesize`, `mem_force_flush` (0x4000), `developer`, plus one entry with an empty name. It looks up one variable with `FindVar` (ICvar slot 33). Our build registers none of them yet.
+
+### 9.5 Answers to the open questions
+
+- **Q1** header fixups: 9.2. **Q2** virtual model: 9.2.
+- **Q4** scaled vcollide: a per-entry list of scaled copies (vtable, refcount, scale, `vcollide_t`); the physics call that scales a solid (`FUN_180013bd0`) is not identified, the corpus calls scale 1.0 only; phase 3 must identify the physics slot before it implements the scaled path.
+- **Q6** after Init the stock `GetStatus` reports limits max 64 MiB, unlimited items, 0 bytes in use; `FindSection` knows `ModelData`, `ModelMesh` and `AnimBlock` (not a vcollide section). `datacachesize` exists as a cvar.
+- **Q9** PreloadModel: with a queued loader whose `IsDynamic` is false it returns false; with `IsDynamic` true and `IsBatching` true it queues missing types (models, vtx, vvd, phy) as jobs; with `IsDynamic` true and `IsBatching` false it logs "Late preload" and returns false.
+- **Q3, Q5** not resolved in phase 1. Q5 (is `VCollideLoad` safe off the game thread): default stays "game thread, budgeted" until a vphysics disassembly says otherwise.
+
+### 9.6 Known limits of the phase 1 test
+
+`SetOptions` is the one slot the scene cannot call on stock (9.1). The 35 slots without a result (void slots) are covered by the argument and notification comparison only. The REA session used for the disassembly is shared with other agents; every batch re-opened `datacache.dll` and checked the subject hash because some answers came back from `materialsystem.dll`.
+
+## 10. Phase 2 and 3 record: loaders and async state machines
+
+Code: `gthruster64/native/dc/` (`mdl_cache.*` handles, headers and virtual models; `loaders.cpp` the per-type loads; `virtual_model.*`; `lzma.*`; `cvars.*`; `data_cache.*`; `fs_client.h`). Built by `native/build-dc.cmd`, which also builds the job core and runs `dctest`.
+
+### 10.1 What runs
+
+- Header: read at once with a synchronous read (flag 5), converted to the in-memory layout, then the virtual model is built when the model has includes. The data load notification for type 0 fires inside that call, as in the stock DLL.
+- Vertex, hardware, collision and animation block data: one job per type and handle. The read goes through the main file system object (`AsyncReadMultiple`, then `AsyncGetResult`, `AsyncFinish`, `AsyncAbort`, `AsyncRelease`, `FreeOptimalReadBuffer`). The read callback and the stored control handle are two arrivals; the second one submits the decode (LZMA, validation, vertex file flattening) to the job core. The game thread finishes the job in `pump` (studiorender `LoadModel`, vphysics `VCollideLoad`, notification) within a 1 ms frame budget, 4 ms during a map load. Per handle the hardware data finishes after the vertex data and the collision set after the hardware data, so the notification order is the stock one.
+- Without `gthruster64_core.dll` (or with `G64_DC_MODE=0`) every load runs synchronously on the calling thread.
+- Getters: sync getters wait for their job; async getters answer null while the job is pending. Off the game thread a getter only returns finished data.
+- Cvars: the 15 stock cvars as x64 `ConVar` objects registered through the engine's `ICvar`. The async ones default to 1.
+
+### 10.2 Behaviour taken from the stock DLL by replay (0 differences in both modes)
+
+- `QueryInterface("VDataCache003")` answers only on the data cache object.
+- The hardware data of a model whose vertex file has a single level is null (stock refuses it); the load notification for type 1 fires whenever the vertex file loaded, not when the mesh was built.
+- A model included by another reports its collision set as loaded without loading it.
+- `GetVCollideSize` is true for a model without a collision set (size 0) and false for the error model; the size is the sum of the solids plus the key values text.
+- A missing model is served the error model's header, read from file without taking a handle.
+- `GetAsyncLoad`/`SetAsyncLoad` and `DataCache::Flush`/`GetStatus` are compared by neither side: our async defaults differ on purpose, and the stock accounting ends with negative locked counts (`GetStatus` after the scene: locked bytes 4251884527, locked items 4294966674).
+
+### 10.3 Known limits
+
+- A getter that misses on a worker thread returns null (D5).
+- The file system callback fires just before the request records its final status; `decodeEntry` waits for it with `AsyncFinish`.
+- A flush does not abort a pending read: the stock file system never calls back for an aborted read, so the job could not be freed. The read completes, the decode is skipped and the job is freed with the others (`AsyncAbort` stays unused).
+- No corpus model shares an included model's collision set (stock flag 0x20), so that path (`collision.cpp`, `publishBorrowedCollision`) follows the decompile of `UnserializeVCollide` and is not exercised against stock.
+- `DataCache::Flush` and `Purge` do not yet drive the budget; only the per-frame `enforceBudget` evicts.
+- `ConVar` code (`matsys/convar.*`, `matsys/gmod/icvar.h`) was copied from the matsys branch; the merge keeps one copy.
+
+## 10.4 Phases 4 and 5 and the open risks of phase 2: record
+
+Code: `convar` objects (`cvars.*` on `matsys/convar.*`), `collision.cpp`, `scaled_collide.*`, `material_names.*`, `warm_list.*`, `budget.cpp`, `ext_interface.*`, `load_job.h`, `gmod/g64_ext.h`. `dctest` (393 checks, 0 failures; replay 5159 calls and the rule scenes 4994 calls, 0 differences on a second stock image, our DLL synchronous and asynchronous).
+
+**ConVar layout.** Our 15 variables are `g64ms::ConVar` objects (0x80 bytes, vtable of 18 slots, `IConVar` sub-object with 5 slots at +0x30). `testConVarLayout` loads the stock DLL against a fake `ICvar` that keeps the registered objects, and compares per variable: both vtable slot counts, parent pointer, flags, name, default and current string, int and float value, has-min/max, the change callback, `IsCommand`/`IsFlagSet`/`GetName`/`GetFlags`, the state after `SetValue(int)`, `SetValue(float)` and `SetValue(string)` through the sub-object, and `SetOverrideString` at +0x78. Differences found and fixed: `mod_forcedata` defaults to 1; `datacachesize` defaults to 64 (min 32, max 512) and has a change callback (stock RVA 6420, which sets the cache size when the megabyte count changed); the x64 setters print a whole number with `%d` and anything else with `%f` (the SDK always prints `%f`). The three async switches keep their default of 1 on purpose and are exempt from the default comparison.
+
+**Hardware data refusal (read from `FUN_b5e0`, `f000`, `d380`).** The rule `numLods > rootLod + 1` was an artifact: the fake renderer's `LoadModel` returned void, so the result byte was garbage. Stock refuses (null getter, entry flag 8) a model with no body parts (`hdr+0xE8` is 0, no file read), without vertex data, with a `.vtx` of another version or checksum, when `IStudioRender::LoadModel` returns false, and when the loaded data has no studio meshes. `settle` follows this and unloads a mesh it then rejects. `scene::rules` runs every corpus model with a renderer that refuses odd checksums (51 of 119 refused): 0 differences against stock in both modes.
+
+**Collision sharing (read from `UnserializeVCollide`, stock 14e90).** The error model is never loaded. Otherwise the model walks its virtual model's groups 1..n-1: for each included model whose set is not loaded it loads that set first, and the first included set with solids is borrowed by the model (flag 0x20, its own `.phy` is not read). A set that was tried counts as loaded (flag 2) even with 0 solids; a borrowed set does not. `collision.cpp` runs this as a job with no file that advances as the included models settle; a flush of the lender takes its borrowers' sets with it. `GetVCollideSize` loads nothing, is false (size 0) for a set that is not loaded and adds the scaled copies (stock `dbd9`).
+
+**Scaled collision (Q4).** `GetVCollideEx` with a scale above 0 and not 1 returns a per-scale copy of the set built the way stock `13bd0` does: query model of each solid, every triangle's vertices times the scale, `ConvexFromVerts` per convex, `ConvertConvexToCollide`. The copy is a 0x30 byte `CStudioVCollide` allocated with tier0's allocator (found as `g_pMemAlloc` in `tier0.dll`), kept until the model's set is unloaded, then released through `VCollideUnload`. The scene calls scales 2, 0.5, 2 again, 0 and -3: 0 differences against stock including the solid hashes of the rebuilt solids.
+
+**Phase 4, the hand-off.** With `G64StudioRender001` from the factory, the hardware mesh is built in two steps: `PrepareModel` on the game thread once the `.vtx` is decoded and the vertex file is ready, `FinishModel` every pump within the frame budget (`Pending` leaves the getter at null), `CancelModel` when the data is flushed or evicted. With `G64MaterialSystem001`, `PrefetchMaterial` is called for every material name of a header when it is published (`materialNames`: texture names joined with the cd texture paths; `oildrum001` yields `models/props_c17/oildrum001`, which resolves to a `.vmt` on disk). `G64DataCache001` is served by `CreateInterface`: `Prefetch`, `GetStats` (sync points D1 to D6, loaded and pending per type, bytes per section, evictions, prefetch and build counters), `SetIdleCallback`, `WaitIdle`, `SetMapName`, `SetWarmListDirectory`. Tests: with fake extensions the hardware getter answers null while a build is pending and the same models have a mesh after `FinishPendingLoads` as without the extension; a build that never finishes is cancelled by the flush (counts equal); a failed build leaves null.
+
+**Stand-in policy.** Decided: no placeholder. A pending type answers null, as in the stock asynchronous mode; the callers that dereference are the ones traced in section 8, and the sync getters wait. A placeholder box would need the renderer to draw something it cannot know to be wrong and would be hash-visible to every caller.
+
+**Budget (3.6).** The accounted bytes of the hardware data (the `.vtx` size stands for the renderer's footprint) and animation blocks are held to `datacachesize` (default 64 MB, `VDataCache003::SetSize`). Once per frame the least recently used blocks go: never while a lock is held, never when used in this or the previous frame, a vertex file only when its mesh is gone, never headers or collision sets. Evicted data is loaded again by the next getter. Test: a 64 KB cache over 40 models evicts nothing under a lock, 78 blocks after it, and the models answer as before when asked again.
+
+**Phase 5, the warm list.** Between `BeginMapLoad` and `EndMapLoad` the names the engine asks `FindMDL` for (included models too) are recorded in order and written to `gthruster64\modeluse\<map>.gmu` (text, header line `G64MODELUSE 1`, one name per line; newest 20 lists kept; directory beside the game folder unless `SetWarmListDirectory` says otherwise, map from `SetMapName` because the engine passes none). At the next `BeginMapLoad` of that map the names are queued and read ahead at `G64_STREAM` priority inside the pump's budget. Test: first load 50 models (30 asked directly, 20 included), second load reads 50 ahead, the engine's own header requests wait for 0 reads (D1 0 against 50), 50 requested, 30 used.
+
