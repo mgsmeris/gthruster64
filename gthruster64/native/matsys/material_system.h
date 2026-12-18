@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "game_files.h"
-#include "gmod/icvar.h"
+#include "../gamesdk/console_interface.h"
 #include "gmod/imaterialsystem.h"
 #include "lightmaps.h"
 #include "render_backend.h"
@@ -17,6 +17,9 @@
 #include "system_tail.h"
 
 namespace g64ms {
+
+// The console types (ConVar, ICvar and the rest) are shared with the other DLLs we build.
+using namespace g64sdk;
 
 class SystemConsole;
 

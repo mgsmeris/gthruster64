@@ -52,7 +52,7 @@ struct FrontServices {
     StudioDrawer::Mode mode = StudioDrawer::Mode::Parallel;
     int hardwareBones = kStockHardwareBones;
     std::function<void(const std::string&)> log;
-    g64ms::ICvar* cvar = nullptr;     // the engine console: the studio variables are registered with it on attach
+    g64sdk::ICvar* cvar = nullptr;     // the engine console: the studio variables are registered with it on attach
 };
 
 // Obtains the services from the factory the engine hands to Connect (A2's G64MaterialSystem001, B2's data cache).

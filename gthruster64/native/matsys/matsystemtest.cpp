@@ -159,15 +159,10 @@ private:
             return true;
         }
         for (const auto& archive : archives_) {
-            const g64fs::VpkEntry* entry = archive->find(path);
-            if (!entry) continue;
-            bytes.resize(static_cast<size_t>(archive->entrySize(*entry)));
-            if (entry->preloadBytes) std::memcpy(bytes.data(), archive->preloadBytes(*entry), entry->preloadBytes);
-            if (entry->length) {
-                const g64fs::IoFile* data = archive->dataFile(*entry);
-                if (!data || data->readAt(archive->dataOffset(*entry), bytes.data() + entry->preloadBytes, entry->length) != entry->length) return false;
-            }
-            return true;
+            const g64fs::PackEntryId entry = archive->find(path);
+            if (entry == g64fs::kNoPackEntry) continue;
+            bytes.resize(static_cast<size_t>(archive->entrySize(entry)));
+            return g64fs::readEntry(*archive, entry, reinterpret_cast<uint8_t*>(bytes.data()));
         }
         return false;
     }

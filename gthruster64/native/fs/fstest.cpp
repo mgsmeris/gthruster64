@@ -13,7 +13,7 @@
 // Exit code 0: everything passed.
 #include "abi.h"
 #include "fixtures.h"
-#include "game_memory.h"
+#include "../gamesdk/game_memory.h"
 #include "fsreplay.h"
 #include "memory_files.h"
 #include "fstrace.h"
@@ -395,7 +395,7 @@ struct TestBuffer {
         if (self->allocationCount >= needed) return true;
         if (self->growSize < 0) return false;
         const int capacity = std::max(needed, self->allocationCount * 2);
-        auto* grown = static_cast<unsigned char*>(reallocateGameMemory(self->memory, static_cast<size_t>(capacity)));
+        auto* grown = static_cast<unsigned char*>(g64sdk::reallocateGameMemory(self->memory, static_cast<size_t>(capacity)));
         if (!grown) return false;
         self->memory = grown;
         self->allocationCount = capacity;
@@ -422,7 +422,7 @@ struct TestBuffer {
         buffer.getOverflow = &overflow;
     }
     ~TestBuffer() {
-        if (external.empty()) freeGameMemory(buffer.memory);
+        if (external.empty()) g64sdk::freeGameMemory(buffer.memory);
     }
     TestBuffer(const TestBuffer&) = delete;
     TestBuffer& operator=(const TestBuffer&) = delete;
@@ -701,19 +701,19 @@ void testBufferTransfers(const Api& api, const Tree& tree) {
     static std::vector<void*> allocations;
     AllocFunc allocator = [](const char* name, unsigned bytes) -> void* {
         allocatedFor.push_back(std::string(name) + ":" + std::to_string(bytes));
-        allocations.push_back(allocateGameMemory(bytes + 1));
+        allocations.push_back(g64sdk::allocateGameMemory(bytes + 1));
         return allocations.back();
     };
     TestBuffer custom(0);
     expect(readFileInto(api, "bin.dat", "GAME", custom.buffer, 0, 0, allocator), "ReadFile with an allocator");
     expect(allocatedFor.size() == 1 && allocatedFor[0] == "bin.dat:1000", "the allocator got the name and the size");
     expect(custom.buffer.memory == allocations.back() && custom.buffer.growSize < 0 && custom.buffer.put == 1000, "the buffer adopts that memory");
-    freeGameMemory(allocations.back());
+    g64sdk::freeGameMemory(allocations.back());
     custom.buffer.memory = nullptr;
 
     TestBuffer out(0);
     const std::string payload = patternBytes(777, 9);
-    out.buffer.memory = static_cast<unsigned char*>(allocateGameMemory(payload.size()));
+    out.buffer.memory = static_cast<unsigned char*>(g64sdk::allocateGameMemory(payload.size()));
     std::memcpy(out.buffer.memory, payload.data(), payload.size());
     out.buffer.allocationCount = static_cast<int>(payload.size());
     out.buffer.put = static_cast<int>(payload.size());
@@ -1730,7 +1730,7 @@ void testFileManagement(const Api& api, const Tree& tree) {
     void* data = nullptr;
     int bytes = api.callMain<int>(slot::ReadFileEx, "a.txt", "SMALL", &data, true, false, 0, 0, nullptr);
     expect(bytes > 0 && data && static_cast<char*>(data)[bytes] == '\0' && api.sizeOf("a.txt", "SMALL") == static_cast<unsigned>(bytes), "ReadFileEx reads the file and terminates it");
-    freeGameMemory(data);
+    g64sdk::freeGameMemory(data);
     data = nullptr;
     bytes = api.callMain<int>(slot::ReadFileEx, "bin.dat", "SMALL", &data, false, true, 100, 10, nullptr);
     expect(bytes == 100 && data && std::memcmp(data, patternBytes(1000, 1).data() + 10, 100) == 0, "with a limit, a start and an optimal buffer");
@@ -1742,7 +1742,7 @@ void testFileManagement(const Api& api, const Tree& tree) {
     void* handle = api.callMain<void*>(slot::OpenEx, "a.txt", "rb", 0u, "SMALL", &resolved);
     expect(handle != nullptr && resolved && fs::path(resolved).filename() == "a.txt" && fs::exists(resolved), "OpenEx reports the full path it opened");
     api.close(handle);
-    freeGameMemory(resolved);
+    g64sdk::freeGameMemory(resolved);
     resolved = reinterpret_cast<char*>(1);
     expect(api.callMain<void*>(slot::OpenEx, "missing.txt", "rb", 0u, "SMALL", &resolved) == nullptr && resolved == nullptr, "OpenEx of a missing file gives no name");
 

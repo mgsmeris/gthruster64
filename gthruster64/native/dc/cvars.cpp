@@ -15,20 +15,20 @@ struct Definition {
     float min = 0.0f;
     bool hasMax = false;
     float max = 0.0f;
-    g64ms::FnChangeCallback onChange = nullptr;
+    g64sdk::FnChangeCallback onChange = nullptr;
 };
 
 constexpr int kBytesPerMegabyte = 1 << 20;
 
 // The stock variable's callback: a new size in megabytes becomes the data cache's size in bytes.
-void onDataCacheSizeChanged(g64ms::IConVar*, const char*, float oldValue) {
+void onDataCacheSizeChanged(g64sdk::IConVar*, const char*, float oldValue) {
     const int megabytes = cvars().getInt(Cvar::DataCacheSize);
     if (megabytes != static_cast<int>(oldValue)) dataCache().setSize(megabytes * kBytesPerMegabyte);
 }
 
 constexpr int kFlagDevelopmentOnly = 1 << 1;
-constexpr int kFlagCheat = g64ms::FCVAR_CHEAT;
-constexpr int kFlagArchive = g64ms::FCVAR_ARCHIVE;
+constexpr int kFlagCheat = g64sdk::FCVAR_CHEAT;
+constexpr int kFlagArchive = g64sdk::FCVAR_ARCHIVE;
 
 // Defaults: the three loading switches are on (the stock DLL defaults them to 0, reading synchronously).
 const Definition kDefinitions[] = {
@@ -60,7 +60,7 @@ CvarSet& cvars() {
 void CvarSet::createAll() {
     if (!vars_.empty()) return;
     for (const Definition& definition : kDefinitions) {
-        g64ms::ConVar::Spec spec;
+        g64sdk::ConVar::Spec spec;
         spec.name = definition.name;
         spec.defaultValue = definition.defaultValue;
         spec.flags = definition.flags;
@@ -70,34 +70,34 @@ void CvarSet::createAll() {
         spec.hasMax = definition.hasMax;
         spec.max = definition.max;
         spec.changeCallback = definition.onChange;
-        vars_.push_back(std::make_unique<g64ms::ConVar>(spec));
+        vars_.push_back(std::make_unique<g64sdk::ConVar>(spec));
         if (definition.cvarIndex >= 0) byIndex_[definition.cvarIndex] = vars_.back().get();
     }
 }
 
 void CvarSet::registerAll(void* cvarInterface) {
     createAll();
-    interface_ = static_cast<g64ms::ICvar*>(cvarInterface);
-    g64ms::ConVar::setCvar(interface_);
+    interface_ = static_cast<g64sdk::ICvar*>(cvarInterface);
+    g64sdk::ConVar::setCvar(interface_);
     if (!interface_) return;
     dllIdentifier_ = interface_->AllocateDLLIdentifier();
-    g64ms::ConCommandBase::setDllIdentifier(dllIdentifier_);
+    g64sdk::ConCommandBase::setDllIdentifier(dllIdentifier_);
     for (const auto& var : vars_) interface_->RegisterConCommand(var.get());
 }
 
 void CvarSet::unregisterAll() {
     if (interface_) interface_->UnregisterConCommands(dllIdentifier_);
     interface_ = nullptr;
-    g64ms::ConVar::setCvar(nullptr);
+    g64sdk::ConVar::setCvar(nullptr);
 }
 
 int CvarSet::getInt(Cvar which) const {
-    const g64ms::ConVar* var = byIndex_[static_cast<int>(which)];
+    const g64sdk::ConVar* var = byIndex_[static_cast<int>(which)];
     return var ? var->effectiveInt() : 0;
 }
 
 void CvarSet::setInt(Cvar which, int value) {
-    if (g64ms::ConVar* var = byIndex_[static_cast<int>(which)]) var->SetValue(value);
+    if (g64sdk::ConVar* var = byIndex_[static_cast<int>(which)]) var->SetValue(value);
 }
 
 }   // namespace g64dc

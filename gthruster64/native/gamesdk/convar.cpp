@@ -6,7 +6,9 @@
 #include <cstring>
 #include <string>
 
-namespace g64ms {
+#include <xmmintrin.h>
+
+namespace g64sdk {
 
 // The sizes and offsets engine.dll depends on. The stock constructors store to exactly these.
 struct ConVarLayoutCheck {
@@ -108,12 +110,20 @@ bool ConVar::ClampValue(float& value) {
     return false;
 }
 
+// The engine's float to int conversion (cvttss2si): values outside the int range and NaN give INT_MIN. A plain cast
+// of such a value is undefined behaviour.
+static int truncateToInt(float value) {
+    return _mm_cvtt_ss2si(_mm_set_ss(value));
+}
+
 // The text the engine stores for a number it computed (a clamped string, a float): a whole number prints as an integer,
-// anything else with "%f". Read from the x64 engine's setters; the SDK always prints "%f".
+// anything else with "%f". Read from the x64 setters (datacache.dll 1BE15-1BE94: floor through a 64-bit truncation, which
+// leaves values past 2^63 and NaN as they are, so those print with "%d" too); the SDK always prints "%f".
 static void formatNumber(char* text, size_t size, float value) {
-    constexpr double kBeyondInteger = 9.2e18;   // past this a double has no fraction; the engine prints the saturated integer
+    constexpr double kBeyondInt64 = 9223372036854775808.0;   // 2^63: cvttsd2si saturates, the engine keeps the value as its floor
     const double wide = value;
-    if (std::fabs(wide) >= kBeyondInteger || wide == std::floor(wide)) std::snprintf(text, size, "%d", static_cast<int>(value));
+    const bool whole = std::isnan(wide) || std::fabs(wide) >= kBeyondInt64 || wide == std::floor(wide);
+    if (whole) std::snprintf(text, size, "%d", truncateToInt(value));
     else std::snprintf(text, size, "%f", wide);
 }
 
@@ -137,7 +147,7 @@ void ConVar::InternalSetValue(const char* value) {
         text = clamped;
     }
     floatValue_ = newValue;
-    intValue_ = static_cast<int>(newValue);
+    intValue_ = truncateToInt(newValue);
     if (!(flags_ & FCVAR_NEVER_AS_STRING)) ChangeStringValue(text, oldValue);
 }
 
@@ -148,7 +158,7 @@ void ConVar::InternalSetFloatValue(float value) {
     ClampValue(value);
     const float oldValue = floatValue_;
     floatValue_ = value;
-    intValue_ = static_cast<int>(value);
+    intValue_ = truncateToInt(value);
     if (flags_ & FCVAR_NEVER_AS_STRING) return;
     char text[kNumberTextBytes];
     formatNumber(text, sizeof(text), floatValue_);
@@ -160,7 +170,7 @@ void ConVar::InternalSetIntValue(int value) {
     G64_QUEUE_IF_NOT_ALLOWED(value)
 
     float asFloat = static_cast<float>(value);
-    if (ClampValue(asFloat)) value = static_cast<int>(asFloat);
+    if (ClampValue(asFloat)) value = truncateToInt(asFloat);
     const float oldValue = floatValue_;
     floatValue_ = asFloat;
     intValue_ = value;
@@ -192,4 +202,4 @@ void ConVar::ChangeStringValue(const char* newValue, float oldFloatValue) {
     if (cvar_) cvar_->CallGlobalChangeCallbacks(this, oldString.c_str(), oldFloatValue);
 }
 
-}   // namespace g64ms
+}   // namespace g64sdk

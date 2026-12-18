@@ -8,10 +8,10 @@
 #include "tier1/convar.h"
 
 // The SDK header declares the delete helper that the engine's memory override provides.
-void __global_delete(void* block, size_t) { g64fs::freeGameMemory(block); }
+void __global_delete(void* block, size_t) { g64sdk::freeGameMemory(block); }
 
-// A ConVarRef is only used by KeyValues' developer-level dump helper. The filesystem takes no part in the engine's console
-// variable system, so the reference never resolves.
+// A ConVarRef is only used by KeyValues' developer-level dump helper. The DLLs built on these sources register their own
+// console variables and never look one up by reference, so the reference never resolves.
 ConVarRef::ConVarRef(const char*) : m_pConVar(nullptr), m_pConVarState(nullptr) {}
 bool ConVarRef::IsValid() const { return m_pConVar != nullptr; }
 
@@ -32,7 +32,7 @@ void lockFastMutex(volatile uint32* ownerId, int* depth, uint32 threadId, unsign
 
 }   // namespace
 
-extern "C" void g64fs_fastMutexLock(CThreadFastMutex* mutex, uint32 threadId, unsigned spinSleepTime) {
+extern "C" void g64sdk_fastMutexLock(CThreadFastMutex* mutex, uint32 threadId, unsigned spinSleepTime) {
     struct Members {   // the layout of CThreadFastMutex in the SDK header
         volatile uint32 ownerId;
         int depth;
@@ -43,7 +43,7 @@ extern "C" void g64fs_fastMutexLock(CThreadFastMutex* mutex, uint32 threadId, un
 
 extern "C" {
 // The import-table slot the compiled SDK code calls through.
-extern void (*const g64fs_fastMutexLockImport)(CThreadFastMutex*, uint32, unsigned);
-void (*const g64fs_fastMutexLockImport)(CThreadFastMutex*, uint32, unsigned) = &g64fs_fastMutexLock;
+extern void (*const g64sdk_fastMutexLockImport)(CThreadFastMutex*, uint32, unsigned);
+void (*const g64sdk_fastMutexLockImport)(CThreadFastMutex*, uint32, unsigned) = &g64sdk_fastMutexLock;
 }
-#pragma comment(linker, "/alternatename:__imp_?Lock@CThreadFastMutex@@AECAXII@Z=g64fs_fastMutexLockImport")
+#pragma comment(linker, "/alternatename:__imp_?Lock@CThreadFastMutex@@AECAXII@Z=g64sdk_fastMutexLockImport")

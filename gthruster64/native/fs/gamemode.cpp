@@ -273,9 +273,9 @@ int64_t callScriptHost(GamemodeObject*, uint64_t first, uint64_t second, uint64_
 
 // A change of the "gamemode" console variable (9B00) switches to the gamemode it names; a name that is not in the list puts the old
 // value back.
-void onGamemodeVariableChanged(g64ms::IConVar* variable, const char* previousValue, float) {
+void onGamemodeVariableChanged(g64sdk::IConVar* variable, const char* previousValue, float) {
     // The stock handler reads the variable through a reference by name (a lookup in the console), not through the variable it is given.
-    const g64ms::ConVar* const reference = Console::instance().referenceVariable(kGamemodeVariableName);
+    const g64sdk::ConVar* const reference = Console::instance().referenceVariable(kGamemodeVariableName);
     if (!reference) return;
     const char* const value = reference->getString();
     if (currentGamemode(&g_object)->name == value) return;

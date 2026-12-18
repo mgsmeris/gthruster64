@@ -13,9 +13,12 @@
 #include <string_view>
 #include <vector>
 
-#include "convar.h"
+#include "../gamesdk/convar.h"
 
 namespace g64ms {
+
+// The console types (ConVar, ICvar and the rest) are shared with the other DLLs we build.
+using namespace g64sdk;
 
 class ConsoleHost {
 public:

@@ -360,7 +360,7 @@ int vtableSlotCount(void* const* vtable, const CodeRange& code) {
     return count;
 }
 
-// Read-only views of a ConVar object by the offsets the engine uses (matsys/convar.h).
+// Read-only views of a ConVar object by the offsets the engine uses (gamesdk/convar.h).
 struct RawConVar {
     const uint8_t* bytes;
     template <class T>

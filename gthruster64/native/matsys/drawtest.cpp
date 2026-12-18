@@ -79,15 +79,10 @@ public:
     bool read(std::string_view path, std::vector<char>& bytes) override {
         const std::string key = lower(std::string(path));
         for (const auto& archive : archives_) {
-            const g64fs::VpkEntry* entry = archive->find(key);
-            if (!entry) continue;
-            bytes.resize(static_cast<size_t>(archive->entrySize(*entry)));
-            if (entry->preloadBytes) std::memcpy(bytes.data(), archive->preloadBytes(*entry), entry->preloadBytes);
-            if (entry->length) {
-                const g64fs::IoFile* file = archive->dataFile(*entry);
-                if (!file || file->readAt(archive->dataOffset(*entry), bytes.data() + entry->preloadBytes, entry->length) != entry->length) return false;
-            }
-            return true;
+            const g64fs::PackEntryId entry = archive->find(key);
+            if (entry == g64fs::kNoPackEntry) continue;
+            bytes.resize(static_cast<size_t>(archive->entrySize(entry)));
+            return g64fs::readEntry(*archive, entry, reinterpret_cast<uint8_t*>(bytes.data()));
         }
         return false;
     }

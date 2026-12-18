@@ -12,7 +12,7 @@
 #include "console.h"
 #include "file_system.h"
 #include "game_interface.h"
-#include "game_memory.h"
+#include "../gamesdk/game_memory.h"
 #include "key_values.h"
 #include "memory_files.h"
 #include "name_table.h"
@@ -168,7 +168,7 @@ bool baseWriteFile(void*, const char* name, const char* pathId, UtlBuffer* buffe
 
 // The engine's console is the only interface asked for (the stock Connect is tier1's ConnectTier1Libraries).
 bool mainConnect(void*, void* factory) {
-    Console::instance().connect(reinterpret_cast<g64ms::CreateInterfaceFn>(factory));
+    Console::instance().connect(reinterpret_cast<g64sdk::CreateInterfaceFn>(factory));
     return true;
 }
 void mainDisconnect(void*) { Console::instance().disconnect(); }
@@ -268,7 +268,7 @@ void* mainOpenEx(void*, const char* name, const char* options, unsigned /*flags*
     *resolvedName = nullptr;
     std::string resolved;
     std::unique_ptr<FileObject> file = fileSystem().openResolved(name, options, pathId, resolved);
-    if (file && !resolved.empty()) *resolvedName = duplicateToGameMemory(resolved.c_str(), resolved.size());
+    if (file && !resolved.empty()) *resolvedName = g64sdk::duplicateToGameMemory(resolved.c_str(), resolved.size());
     return file.release();
 }
 
@@ -477,7 +477,7 @@ int mainReadFileEx(void*, const char* name, const char* pathId, void** buffer, b
     if (!*buffer) {
         if (alloc) *buffer = alloc(name, static_cast<unsigned>(capacity));
         else if (optimalAlloc) *buffer = allocateReadBuffer(static_cast<size_t>(capacity));
-        else *buffer = allocateGameMemory(static_cast<size_t>(capacity));
+        else *buffer = g64sdk::allocateGameMemory(static_cast<size_t>(capacity));
         if (!*buffer) return 0;
     }
     if (startingByte) file->seek(startingByte, SeekOrigin::Head);
@@ -580,7 +580,7 @@ int mainAsyncWrite(void*, const char* name, const void* source, int bytes, bool 
     if (control) *control = nullptr;
     if (!name) return static_cast<int>(AsyncStatus::Failure);
     const AsyncStatus status = state().async.submitWrite(name, source, bytes, append, control);
-    if (freeMemory && source) freeGameMemory(const_cast<void*>(source));
+    if (freeMemory && source) g64sdk::freeGameMemory(const_cast<void*>(source));
     return static_cast<int>(status);
 }
 

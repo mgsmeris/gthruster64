@@ -8,18 +8,18 @@ constexpr char kQueueModeName[] = "studio_queue_mode";
 constexpr char kHardwareMorphName[] = "r_hwmorph";
 constexpr char kDefaultOn[] = "1";
 
-g64ms::ConVar::Spec queueModeSpec() {
-    g64ms::ConVar::Spec spec{};
+g64sdk::ConVar::Spec queueModeSpec() {
+    g64sdk::ConVar::Spec spec{};
     spec.name = kQueueModeName;
     spec.defaultValue = kDefaultOn;
     return spec;
 }
 
-g64ms::ConVar::Spec hardwareMorphSpec() {
-    g64ms::ConVar::Spec spec{};
+g64sdk::ConVar::Spec hardwareMorphSpec() {
+    g64sdk::ConVar::Spec spec{};
     spec.name = kHardwareMorphName;
     spec.defaultValue = kDefaultOn;
-    spec.flags = g64ms::FCVAR_CHEAT;
+    spec.flags = g64sdk::FCVAR_CHEAT;
     return spec;
 }
 
@@ -27,11 +27,11 @@ g64ms::ConVar::Spec hardwareMorphSpec() {
 
 StudioCvars::StudioCvars() : queueMode_(queueModeSpec()), hardwareMorph_(hardwareMorphSpec()) {}
 
-void StudioCvars::registerWith(g64ms::ICvar* cvar) {
+void StudioCvars::registerWith(g64sdk::ICvar* cvar) {
     if (cvar_ || !cvar) return;
     cvar_ = cvar;
-    g64ms::ConVar::setCvar(cvar);
-    g64ms::ConCommandBase::setDllIdentifier(cvar->AllocateDLLIdentifier());
+    g64sdk::ConVar::setCvar(cvar);
+    g64sdk::ConCommandBase::setDllIdentifier(cvar->AllocateDLLIdentifier());
     cvar->RegisterConCommand(&queueMode_);
     cvar->RegisterConCommand(&hardwareMorph_);
 }

@@ -95,7 +95,7 @@ constexpr int CallHook = 30;        // +0xF0   (name, handler)
 
 FileSystem* g_files = nullptr;
 LanguageObject g_object;
-g64ms::ConVar* g_languageVariable = nullptr;
+g64sdk::ConVar* g_languageVariable = nullptr;
 
 const char* codeForName(const char* name) {
     for (const LanguageName& language : kLanguages)
@@ -231,7 +231,7 @@ void storeLanguageInVariable(const char* code) {
     if (std::strlen(g_languageVariable->getString()) < kMinimumCodeLength) setVariableText(*g_languageVariable, code);
 }
 
-void onLanguageVariableChanged(g64ms::IConVar* variable, const char*, float);
+void onLanguageVariableChanged(g64sdk::IConVar* variable, const char*, float);
 
 // Slot 0 (A2C0): English is the base that every other language lays over. The code is also stored in the gmod_language console
 // variable when that holds fewer than two characters, and a change that is not forced runs the LanguageChanged hook.
@@ -284,12 +284,12 @@ void setEngineLanguage(LanguageObject* self) {
         DevMsg("[Language] Cannot find Source Engine language for '%s'\n", self->code.c_str());
         name = kDefaultEngineLanguage;
     }
-    if (g64ms::ConVar* const variable = Console::instance().referenceVariable(kEngineLanguageVariableName)) setVariableText(*variable, name);
+    if (g64sdk::ConVar* const variable = Console::instance().referenceVariable(kEngineLanguageVariableName)) setVariableText(*variable, name);
 }
 
 // A change of gmod_language (D630) selects the language it names; a value shorter than two characters reapplies the current one.
-void onLanguageVariableChanged(g64ms::IConVar* variable, const char*, float) {
-    const char* const value = static_cast<g64ms::ConVar*>(variable)->getString();
+void onLanguageVariableChanged(g64sdk::IConVar* variable, const char*, float) {
+    const char* const value = static_cast<g64sdk::ConVar*>(variable)->getString();
     if (std::strlen(value) < kMinimumCodeLength) reapply(&g_object);
     else setLanguage(&g_object, value, false);
 }

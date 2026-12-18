@@ -6,6 +6,7 @@
 #include "io.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -118,5 +119,14 @@ private:
     PackKind kind_;
     std::string path_;
 };
+
+// Copies the whole of entry `id` to `destination`, which holds pack.entrySize(id) bytes (tools and tests that want a file in memory).
+inline bool readEntry(const Pack& pack, PackEntryId id, uint8_t* destination) {
+    PackSource source;
+    if (!pack.openEntry(id, source)) return false;
+    if (source.preloadLength) std::memcpy(destination, source.preload, source.preloadLength);
+    const size_t rest = static_cast<size_t>(source.size - source.preloadLength);
+    return !rest || (source.file && source.file->readAt(source.fileOffset, destination + source.preloadLength, rest) == rest);
+}
 
 }   // namespace g64fs

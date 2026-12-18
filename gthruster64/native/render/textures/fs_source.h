@@ -7,36 +7,34 @@
 
 namespace g64tex {
 
-// A file inside a pack: the preload bytes first, then the data in the pack's chunk file.
+// A file inside a pack (VPK, GMA or a map's zip): the bytes in memory first, then the rest in the pack's file.
 class PackFileSource final : public ByteSource {
 public:
-    PackFileSource(std::shared_ptr<g64fs::VpkArchive> pack, const g64fs::VpkEntry& entry) : pack_(std::move(pack)), entry_(entry) {}
+    PackFileSource(std::shared_ptr<g64fs::Pack> pack, g64fs::PackSource source) : pack_(std::move(pack)), source_(std::move(source)) {}
 
-    uint64_t size() const override { return pack_->entrySize(entry_); }
+    uint64_t size() const override { return source_.size; }
 
     size_t readAt(uint64_t offset, void* destination, size_t length) const override {
-        const uint64_t total = size();
-        if (offset >= total) return 0;
-        length = static_cast<size_t>(std::min<uint64_t>(length, total - offset));
+        if (offset >= source_.size) return 0;
+        length = static_cast<size_t>(std::min<uint64_t>(length, source_.size - offset));
         auto* out = static_cast<uint8_t*>(destination);
         size_t done = 0;
-        if (offset < entry_.preloadBytes) {
-            const size_t count = static_cast<size_t>(std::min<uint64_t>(length, entry_.preloadBytes - offset));
-            std::memcpy(out, pack_->preloadBytes(entry_) + offset, count);
+        if (offset < source_.preloadLength) {
+            const size_t count = static_cast<size_t>(std::min<uint64_t>(length, source_.preloadLength - offset));
+            std::memcpy(out, source_.preload + offset, count);
             done = count;
         }
         if (done < length) {
-            const g64fs::IoFile* chunk = pack_->dataFile(entry_);
-            if (!chunk) return done;
-            const uint64_t inData = offset + done - entry_.preloadBytes;
-            done += chunk->readAt(pack_->dataOffset(entry_) + inData, out + done, length - done);
+            if (!source_.file) return done;
+            const uint64_t inFile = offset + done - source_.preloadLength;
+            done += source_.file->readAt(source_.fileOffset + inFile, out + done, length - done);
         }
         return done;
     }
 
 private:
-    std::shared_ptr<g64fs::VpkArchive> pack_;
-    g64fs::VpkEntry entry_;
+    std::shared_ptr<g64fs::Pack> pack_;   // keeps the pack's files open
+    g64fs::PackSource source_;
 };
 
 class LooseFileSource final : public ByteSource {
@@ -60,8 +58,11 @@ public:
         const auto set = paths_.snapshot();
         for (const g64fs::SearchPathPtr& entry : set->paths) {
             if (entry->isPack()) {
-                if (const g64fs::VpkEntry* found = entry->pack->find(lower)) return std::make_unique<PackFileSource>(entry->pack, *found);
-                continue;
+                const g64fs::PackEntryId found = entry->pack->find(lower);
+                if (found == g64fs::kNoPackEntry) continue;
+                g64fs::PackSource source;
+                if (!entry->pack->openEntry(found, source)) return nullptr;
+                return std::make_unique<PackFileSource>(entry->pack, std::move(source));
             }
             g64fs::IoFile file;
             if (file.open(g64fs::toOsSeparators(g64fs::joinRelative(entry->root, relative)).c_str()))

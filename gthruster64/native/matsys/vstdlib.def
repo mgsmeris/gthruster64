@@ -1,4 +1,0 @@
-; The one vstdlib.dll function the KeyValues class compiled into this DLL needs: the symbol table of key names.
-LIBRARY vstdlib.dll
-EXPORTS
-KeyValuesSystem

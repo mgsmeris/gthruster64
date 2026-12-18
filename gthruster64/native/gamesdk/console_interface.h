@@ -10,7 +10,7 @@
 #pragma once
 #include <cstdint>
 
-namespace g64ms {
+namespace g64sdk {
 
 using CVarDLLIdentifier = int;
 using CreateInterfaceFn = void* (*)(const char* name, int* returnCode);
@@ -112,4 +112,4 @@ public:
     virtual int ProcessQueuedMaterialThreadConVarSets() = 0;                     // 33
 };
 
-}   // namespace g64ms
+}   // namespace g64sdk

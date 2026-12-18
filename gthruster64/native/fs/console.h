@@ -2,7 +2,7 @@
 // Like the stock DLL, it connects to the console in VFileSystem022::Connect, creates its objects up front and registers them with the
 // engine in Init (the tier1 ConVar_Register); objects created after that register at once.
 #pragma once
-#include "convar.h"
+#include "../gamesdk/convar.h"
 
 #include <deque>
 #include <memory>
@@ -22,36 +22,36 @@ public:
     static Console& instance();
 
     // Asks the factory for the engine's console (tier1 ConnectTier1Libraries). Nothing is replaced when one is connected already.
-    void connect(g64ms::CreateInterfaceFn factory);
+    void connect(g64sdk::CreateInterfaceFn factory);
     void disconnect();
 
     // ConVar_Register: takes a DLL identifier from the console and registers everything created so far, newest first.
     void registerPending();
 
     // ICvar::FindVar and ICvar::FindCommand; null without a console.
-    g64ms::ConVar* findVariable(const char* name) const;
-    g64ms::ConCommand* findCommand(const char* name) const;
+    g64sdk::ConVar* findVariable(const char* name) const;
+    g64sdk::ConCommand* findCommand(const char* name) const;
 
     // A ConVarRef: the variable named `name`, or null (the stock reference warns when there is none: every time with a console,
     // once without one).
-    g64ms::ConVar* referenceVariable(const char* name);
+    g64sdk::ConVar* referenceVariable(const char* name);
 
     // The text of the strings is copied; the object lives until the process ends, as a tier1 static does.
-    g64ms::ConVar* createVariable(const char* name, const char* defaultValue, int flags, const char* help, g64ms::FnChangeCallback onChange = nullptr);
-    g64ms::ConCommand* createCommand(const char* name, const char* help, int flags, void (*run)());
+    g64sdk::ConVar* createVariable(const char* name, const char* defaultValue, int flags, const char* help, g64sdk::FnChangeCallback onChange = nullptr);
+    g64sdk::ConCommand* createCommand(const char* name, const char* help, int flags, void (*run)());
 
 private:
     Console() = default;
 
     const char* keep(const char* text);
-    void add(std::unique_ptr<g64ms::ConCommandBase> object);
+    void add(std::unique_ptr<g64sdk::ConCommandBase> object);
 
-    g64ms::ICvar* cvar_ = nullptr;
+    g64sdk::ICvar* cvar_ = nullptr;
     bool registered_ = false;
     bool warnOnceWithoutConsole_ = true;
     std::deque<std::string> strings_;
-    std::vector<std::unique_ptr<g64ms::ConCommandBase>> objects_;
-    std::vector<g64ms::ConCommandBase*> pending_;
+    std::vector<std::unique_ptr<g64sdk::ConCommandBase>> objects_;
+    std::vector<g64sdk::ConCommandBase*> pending_;
 };
 
 // What the console commands of the file system do.
@@ -65,6 +65,6 @@ struct AsyncCommandHandlers {
 void createFileSystemConsoleObjects(const AsyncCommandHandlers& async);
 
 // Sets a console variable through the IConVar interface of the variable object, as the stock code does through a ConVarRef.
-void setVariableText(g64ms::ConVar& variable, const char* text);
+void setVariableText(g64sdk::ConVar& variable, const char* text);
 
 }   // namespace g64fs

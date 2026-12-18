@@ -977,10 +977,10 @@ void testPasses(const PackLibrary& library, const std::vector<std::string>& path
 void testCvars() {
     StudioCvars cvars;
     check(cvars.queued() && cvars.hardwareMorph(), "studio_queue_mode and r_hwmorph default to 1");
-    const g64ms::ConVar& queueMode = cvars.queueModeVariable();
-    const g64ms::ConVar& hardwareMorph = cvars.hardwareMorphVariable();
+    const g64sdk::ConVar& queueMode = cvars.queueModeVariable();
+    const g64sdk::ConVar& hardwareMorph = cvars.hardwareMorphVariable();
     check(std::strcmp(queueMode.GetName(), "studio_queue_mode") == 0 && std::strcmp(hardwareMorph.GetName(), "r_hwmorph") == 0, "the variables carry the stock names");
-    check(!queueMode.IsFlagSet(g64ms::FCVAR_CHEAT) && hardwareMorph.IsFlagSet(g64ms::FCVAR_CHEAT), "r_hwmorph is a cheat variable, studio_queue_mode is not");
+    check(!queueMode.IsFlagSet(g64sdk::FCVAR_CHEAT) && hardwareMorph.IsFlagSet(g64sdk::FCVAR_CHEAT), "r_hwmorph is a cheat variable, studio_queue_mode is not");
     printf("cvars: studio_queue_mode and r_hwmorph registered with the stock defaults and flags\n");
 }
 

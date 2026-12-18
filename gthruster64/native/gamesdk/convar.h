@@ -15,9 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "gmod/icvar.h"
+#include "console_interface.h"
 
-namespace g64ms {
+namespace g64sdk {
 
 class ConCommandBase {
 public:
@@ -141,4 +141,4 @@ private:
     friend struct ConVarLayoutCheck;
 };
 
-}   // namespace g64ms
+}   // namespace g64sdk

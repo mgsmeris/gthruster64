@@ -4,7 +4,7 @@
 // Callers (client.dll, Lua's CreateMaterial) hand over trees they built with their own copy of tier1's KeyValues, and proxies from
 // the .vmt "Proxies" block read a tree we build. Both sides must agree on the object layout (0x40 bytes), the symbol table behind the
 // key names (vstdlib's KeyValuesSystem) and the allocator, so this file is built with the SDK's own KeyValues.cpp and routes every
-// allocation to the game's heap (game_heap.cpp, build-matsystem.cmd). The stock DLL embeds the same class; fs-rewrite.md records the
+// allocation to the game's heap (gamesdk/game_heap.cpp, build-gamesdk.cmd). The stock DLL embeds the same class; fs-rewrite.md records the
 // layout check against it.
 #pragma once
 #include <memory>

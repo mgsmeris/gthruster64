@@ -10,19 +10,19 @@ namespace g64fs {
 namespace {
 
 // A console command whose handler is a plain function.
-class FunctionCommand final : public g64ms::ICommandCallback {
+class FunctionCommand final : public g64sdk::ICommandCallback {
 public:
     explicit FunctionCommand(void (*run)()) : run_(run) {}
-    void CommandCallback(const g64ms::CCommandLayout&) override { run_(); }
+    void CommandCallback(const g64sdk::CCommandLayout&) override { run_(); }
 
 private:
     void (*run_)();
 };
 
 // A command object that owns its handler.
-class OwnedCommand final : public g64ms::ConCommand {
+class OwnedCommand final : public g64sdk::ConCommand {
 public:
-    OwnedCommand(const char* name, const char* help, int flags, void (*run)()) : g64ms::ConCommand(name, &handler_, help, flags), handler_(run) {}
+    OwnedCommand(const char* name, const char* help, int flags, void (*run)()) : g64sdk::ConCommand(name, &handler_, help, flags), handler_(run) {}
 
 private:
     FunctionCommand handler_;
@@ -80,33 +80,33 @@ Console& Console::instance() {
     return *console;
 }
 
-void Console::connect(g64ms::CreateInterfaceFn factory) {
+void Console::connect(g64sdk::CreateInterfaceFn factory) {
     if (!factory || cvar_) return;
-    cvar_ = static_cast<g64ms::ICvar*>(factory(kConsoleInterfaceName, nullptr));
-    g64ms::ConVar::setCvar(cvar_);
+    cvar_ = static_cast<g64sdk::ICvar*>(factory(kConsoleInterfaceName, nullptr));
+    g64sdk::ConVar::setCvar(cvar_);
 }
 
 void Console::disconnect() {
     cvar_ = nullptr;
     registered_ = false;
-    g64ms::ConVar::setCvar(nullptr);
+    g64sdk::ConVar::setCvar(nullptr);
 }
 
 void Console::registerPending() {
     if (!cvar_ || registered_) return;
     registered_ = true;
-    g64ms::ConCommandBase::setDllIdentifier(cvar_->AllocateDLLIdentifier());
+    g64sdk::ConCommandBase::setDllIdentifier(cvar_->AllocateDLLIdentifier());
     for (auto at = pending_.rbegin(); at != pending_.rend(); ++at) cvar_->RegisterConCommand(*at);
     pending_.clear();
     cvar_->ProcessQueuedMaterialThreadConVarSets();
 }
 
-g64ms::ConVar* Console::findVariable(const char* name) const { return cvar_ ? cvar_->FindVar(name) : nullptr; }
+g64sdk::ConVar* Console::findVariable(const char* name) const { return cvar_ ? cvar_->FindVar(name) : nullptr; }
 
-g64ms::ConCommand* Console::findCommand(const char* name) const { return cvar_ ? cvar_->FindCommand(name) : nullptr; }
+g64sdk::ConCommand* Console::findCommand(const char* name) const { return cvar_ ? cvar_->FindCommand(name) : nullptr; }
 
-g64ms::ConVar* Console::referenceVariable(const char* name) {
-    g64ms::ConVar* const variable = findVariable(name);
+g64sdk::ConVar* Console::referenceVariable(const char* name) {
+    g64sdk::ConVar* const variable = findVariable(name);
     if (variable) return variable;
     if (cvar_ || warnOnceWithoutConsole_) Warning("ConVarRef %s doesn't point to an existing ConVar\n", name);
     warnOnceWithoutConsole_ = false;
@@ -118,33 +118,33 @@ const char* Console::keep(const char* text) {
     return strings_.back().c_str();
 }
 
-void Console::add(std::unique_ptr<g64ms::ConCommandBase> object) {
-    g64ms::ConCommandBase* const base = object.get();
+void Console::add(std::unique_ptr<g64sdk::ConCommandBase> object) {
+    g64sdk::ConCommandBase* const base = object.get();
     objects_.push_back(std::move(object));
     if (registered_) cvar_->RegisterConCommand(base);
     else pending_.push_back(base);
 }
 
-g64ms::ConVar* Console::createVariable(const char* name, const char* defaultValue, int flags, const char* help, g64ms::FnChangeCallback onChange) {
-    g64ms::ConVar::Spec spec;
+g64sdk::ConVar* Console::createVariable(const char* name, const char* defaultValue, int flags, const char* help, g64sdk::FnChangeCallback onChange) {
+    g64sdk::ConVar::Spec spec;
     spec.name = keep(name);
     spec.defaultValue = keep(defaultValue);
     spec.flags = flags;
     spec.help = keep(help);
     spec.changeCallback = onChange;
-    auto variable = std::make_unique<g64ms::ConVar>(spec);
-    g64ms::ConVar* const result = variable.get();
+    auto variable = std::make_unique<g64sdk::ConVar>(spec);
+    g64sdk::ConVar* const result = variable.get();
     add(std::move(variable));
     return result;
 }
 
-g64ms::ConCommand* Console::createCommand(const char* name, const char* help, int flags, void (*run)()) {
+g64sdk::ConCommand* Console::createCommand(const char* name, const char* help, int flags, void (*run)()) {
     auto command = std::make_unique<OwnedCommand>(keep(name), keep(help), flags, run);
-    g64ms::ConCommand* const result = command.get();
+    g64sdk::ConCommand* const result = command.get();
     add(std::move(command));
     return result;
 }
 
-void setVariableText(g64ms::ConVar& variable, const char* text) { static_cast<g64ms::IConVar&>(variable).SetValue(text); }
+void setVariableText(g64sdk::ConVar& variable, const char* text) { static_cast<g64sdk::IConVar&>(variable).SetValue(text); }
 
 }   // namespace g64fs

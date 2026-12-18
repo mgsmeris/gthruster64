@@ -12,7 +12,6 @@
 namespace sr {
 
 using g64fs::VpkArchive;
-using g64fs::VpkEntry;
 
 struct PackLibrary::Impl {
     std::vector<std::shared_ptr<VpkArchive>> archives;
@@ -20,12 +19,9 @@ struct PackLibrary::Impl {
 
 namespace {
 
-bool readEntry(const VpkArchive& archive, const VpkEntry& entry, std::vector<uint8_t>& out) {
+bool readEntry(const VpkArchive& archive, g64fs::PackEntryId entry, std::vector<uint8_t>& out) {
     out.resize(archive.entrySize(entry));
-    std::copy_n(archive.preloadBytes(entry), entry.preloadBytes, out.begin());
-    if (entry.length == 0) return true;
-    const g64fs::IoFile* file = archive.dataFile(entry);
-    return file && file->readAt(archive.dataOffset(entry), out.data() + entry.preloadBytes, entry.length) == entry.length;
+    return g64fs::readEntry(archive, entry, out.data());
 }
 
 void collectModels(const VpkArchive& archive, const std::string& directory, std::vector<std::string>& out) {
@@ -68,7 +64,7 @@ std::vector<std::string> PackLibrary::modelPaths() const {
 
 bool PackLibrary::read(const std::string& path, std::vector<uint8_t>& out) const {
     for (const auto& archive : impl_->archives) {
-        if (const VpkEntry* entry = archive->find(path)) return readEntry(*archive, *entry, out);
+        if (const g64fs::PackEntryId entry = archive->find(path); entry != g64fs::kNoPackEntry) return readEntry(*archive, entry, out);
     }
     return false;
 }
