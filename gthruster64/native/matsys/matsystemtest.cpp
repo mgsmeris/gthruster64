@@ -241,6 +241,7 @@ int main(int argc, char** argv) {
     check(createInterface != nullptr, "CreateInterface is exported");
     check(GetProcAddress(dll, "cvar") != nullptr, "the data export cvar exists");
     check(GetProcAddress(dll, "G64TestedBuilds") == nullptr, "G64TestedBuilds is not exported");
+    check(GetProcAddress(dll, "G64CoreGet") == nullptr, "the front carries no copy of the core");
     if (!createInterface) return 1;
 
     auto* system = static_cast<g64ms::IMaterialSystem*>(createInterface("VMaterialSystem080", nullptr));
@@ -249,8 +250,14 @@ int main(int argc, char** argv) {
           "VMaterialSystem080, VMaterialSystemStub001, MaterialSystemHardwareConfig012 and VMaterialSystemConfig002 are served");
     check(createInterface("NoSuchInterface", nullptr) == nullptr, "an unknown name gives null");
     if (!system) return 1;
-    const int systemSlots = measureVtable(dll, system);
-    const int stubSlots = measureVtable(dll, stub);
+    // The front only forwards: the objects and their vtables are g64render.dll's, which the first request loaded.
+    const HMODULE renderDll = GetModuleHandleA("g64render.dll");
+    check(renderDll != nullptr, "the front loaded g64render.dll");
+    check(renderDll && GetProcAddress(renderDll, "G64CoreGet") == nullptr && GetModuleHandleA("gthruster64_core.dll") != nullptr,
+          "the renderer uses gthruster64_core.dll and carries no scheduler of its own");
+    if (!renderDll) return 1;
+    const int systemSlots = measureVtable(renderDll, system);
+    const int stubSlots = measureVtable(renderDll, stub);
     check(systemSlots == g64ms::kMaterialSystemSlotCount + g64ms::kMaterialSystemInternalSlotCount, "the material system has 146 slots (129 + 17 internal)",
           std::to_string(systemSlots));
     check(stubSlots == g64ms::kMaterialSystemSlotCount + 1, "the stub has 130 slots", std::to_string(stubSlots));

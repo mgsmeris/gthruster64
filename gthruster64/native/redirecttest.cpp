@@ -1,7 +1,8 @@
 // Offline test of redirect.h (build-tests.cmd, run: obj\redirecttest.exe). A game folder is
 // built in the temp folder: stand-ins for engine.dll, client.dll and the five stock DLLs in
 // bin\win64, and our copies (a different stand-in with a build list) in gthruster64\bin\win64.
-// Each case arms the redirect and loads a stock DLL through all four LoadLibrary functions.
+// Each case arms the redirect and loads a stock DLL through all four LoadLibrary functions. The
+// DLLs our replacements need beside them (g64stream.dll, g64render.dll) are plain stand-ins here.
 #include <windows.h>
 #include <cstdarg>
 #include <cstdio>
@@ -16,6 +17,7 @@ namespace
 constexpr int StockFake = 1;
 constexpr int OurFake = 2;
 const wchar_t* const Names[] = { L"filesystem_stdio.dll", L"materialsystem.dll", L"shaderapidx9.dll", L"studiorender.dll", L"datacache.dll" };
+const wchar_t* const Support[] = { L"g64stream.dll", L"g64render.dll" };
 const char* const Keys[] = { "mod_filesystem", "mod_materialsystem", "mod_shaderapi", "mod_studiorender", "mod_datacache" };
 constexpr char Placeholder[] = "G64-BUILD-LIST-PLACEHOLDER";
 constexpr size_t PlaceholderArray = 1024;
@@ -77,7 +79,7 @@ std::string BuildList(const Folders& f, const wchar_t* name)
     return list;
 }
 
-// A fresh game folder; the replacement of any name in `without` is left out.
+// A fresh game folder; the replacement or support DLL of any name in `without` is left out.
 bool BuildGame(const Folders& f, const std::set<std::wstring>& without = {})
 {
     gtl::MakeDirs(f.stock);
@@ -98,6 +100,12 @@ bool BuildGame(const Folders& f, const std::set<std::wstring>& without = {})
         DeleteFileW(ours.c_str());
         if (without.count(name)) continue;
         ok &= gtl::CopyOver(f.fakeOurs, ours) && PatchBuildList(ours, BuildList(f, name));
+    }
+    for (const wchar_t* name : Support)
+    {
+        const std::wstring support = gtl::Join(f.ours, name);
+        DeleteFileW(support.c_str());
+        if (!without.count(name)) ok &= gtl::CopyOver(f.fakeStock, support);
     }
     return ok;
 }
@@ -257,6 +265,44 @@ void CaseNoBuildList(const Folders& f)
     redirect::Disarm();
 }
 
+void CaseDependencies(const Folders& f)
+{
+    printf("a module without what it depends on\n");
+    Check(BuildGame(f), "game folder built");
+    std::set<std::string> on = AllSwitches();
+    on.erase("mod_filesystem");
+    Start(on);
+    Check(ArmFor(f), "armed");
+    Check(AllLoad(f, StockFake, { Names[1], Names[2], Names[3] }), "datacache.dll stays the game's when mod_filesystem is 0, and so does filesystem_stdio.dll");
+    Check(AllLoad(f, OurFake, { Names[0], Names[4] }), "the material system, the shader API and studiorender are ours");
+    Check(LinesWith("datacache.dll needs our filesystem_stdio.dll: mod_filesystem is 0") == 1, "the reason is logged once");
+    redirect::Disarm();
+
+    Check(BuildGame(f, { L"g64stream.dll" }), "game folder built without g64stream.dll");
+    Start(AllSwitches());
+    Check(ArmFor(f), "armed");
+    Check(AllLoad(f, StockFake, { Names[2] }), "without g64stream.dll the file system, the material system, studiorender and the data cache stay the game's");
+    Check(AllLoad(f, OurFake, { Names[0], Names[1], Names[3], Names[4] }), "the shader API, which does not read through it, is ours");
+    Check(LinesWith("g64stream.dll, which filesystem_stdio.dll needs beside it") == 1, "the missing file is logged for the file system");
+    Check(LinesWith("g64stream.dll, which datacache.dll needs beside it") == 1, "and for the data cache");
+    redirect::Disarm();
+
+    Check(BuildGame(f, { L"g64render.dll" }), "game folder built without g64render.dll");
+    Start(AllSwitches());
+    Check(ArmFor(f), "armed");
+    Check(AllLoad(f, StockFake, { Names[0], Names[4] }), "without g64render.dll the material system, the shader API and studiorender stay the game's");
+    Check(AllLoad(f, OurFake, { Names[1], Names[2], Names[3] }), "the file system and the data cache are ours");
+    Check(LinesWith("g64render.dll, which") == 3, "logged once per module that needs it");
+    redirect::Disarm();
+
+    Check(BuildGame(f, { Names[0] }), "game folder built without our filesystem_stdio.dll");
+    Start(AllSwitches());
+    Check(ArmFor(f), "armed");
+    Check(WhichLoads(Call::LoadW, StockPath(f, Names[4])) == StockFake, "datacache.dll stays the game's when our file system file is missing");
+    Check(LinesWith("datacache.dll needs our filesystem_stdio.dll: file missing") == 1, "with the reason");
+    redirect::Disarm();
+}
+
 void CaseOriginalMode(const Folders& f)
 {
     printf("original mode\n");
@@ -292,6 +338,7 @@ int wmain()
     CaseWrongBuild(f);
     CaseFileMissing(f);
     CaseNoBuildList(f);
+    CaseDependencies(f);
     CaseOriginalMode(f);
 
     std::filesystem::remove_all(f.root);

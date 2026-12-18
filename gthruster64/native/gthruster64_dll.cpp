@@ -54,6 +54,7 @@
 #include "d3d9layer.h"
 #include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
+#include "render/render_link.h"
 #include "redirect.h"
 static void LogD3d9();
 
@@ -3236,6 +3237,12 @@ static void LogExitCaller()
 
 extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name));
 
+// The profiler of the renderer (g64render.dll) is the core's, once both are there.
+static void ConnectRenderProfiler(const G64Core* c)
+{
+    if (GetModuleHandleW(L"g64render.dll")) Sa12SetProfiler(c->ProfAdd, c->ProfId, c->ProfNameThread);
+}
+
 // Loads the core from this module's folder and switches the log and the renderer's profiler over to it.
 static void ConnectCore()
 {
@@ -3257,8 +3264,22 @@ static void ConnectCore()
         return;
     }
     g_core.store(c, std::memory_order_release);
-    Sa12SetProfiler(c->ProfAdd, c->ProfId, c->ProfNameThread);
+    ConnectRenderProfiler(c);
     Log("core: log on its own thread, %d job workers, slow-frame report from %.0f ms", c->Workers(), SlowFrameMs);
+}
+
+// The first request for the shader API (sa12_hook.h): loads g64render.dll and hands it the log, the profiler and the switches.
+// Not in DllMain, which would load a DLL under the loader lock.
+static const char* PrepareRenderer()
+{
+    if (!g64render::LoadRenderDll()) return "g64render.dll was not found beside the module";
+    sa12::Sa12SetLog([](const char* line) { Log("%s", line); }, [](const char* name, int* rc) -> void* { return sa12::g_stock ? sa12::g_stock(name, rc) : nullptr; });
+    if (const G64Core* c = g_core.load(std::memory_order_acquire)) ConnectRenderProfiler(c);
+    Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"), OptionOn("shaderapi_texture_heaps"));
+    Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
+    Sa12SetImageQuality(OptionOn("gfx_aniso"), OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
+                        OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"), OptionOn("gfx_reversed_z"));
+    return nullptr;
 }
 
 // Started from DllMain holding a reference to this module, which it drops as it ends, so an unload
@@ -3303,11 +3324,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         }
         if (OptionOn("shaderapi_d3d12"))
         {
-            // the material system gets the native D3D12 shader API (sa12/); shaderapidx9 if no D3D12 device can be made
-            Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"), OptionOn("shaderapi_texture_heaps"));
-            Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
-            Sa12SetImageQuality(OptionOn("gfx_aniso"), OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
-                                OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"), OptionOn("gfx_reversed_z"));
+            // the material system gets the native D3D12 shader API (sa12/, in g64render.dll); shaderapidx9 if no D3D12 device can be made
+            sa12::g_prepare = &PrepareRenderer;
             char why[200];
             HMODULE pinned;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))

@@ -3,6 +3,7 @@ rem Builds and runs the material streaming test: the first frame of real materia
 rem the stock stdshader_dx9.dll and sa12 to a D3D12 render target (obj\materialstreamtest.exe). Needs sdk2013 beside the repository.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0build-stream.cmd" dll || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\matstream mkdir obj\matstream

@@ -6,7 +6,11 @@
 // is changed to our file, if all of this holds:
 //   - the module's switch is on in gthruster-options.txt (mod_filesystem, mod_materialsystem,
 //     mod_shaderapi, mod_studiorender, mod_datacache; all 0 by default),
-//   - our file exists,
+//   - our file exists, and so do the files it needs beside it (g64stream.dll for the file system and
+//     the data cache, g64render.dll for the material system, the shader API and studiorender),
+//   - the replacement it depends on is redirected too: our data cache reads through the file
+//     system's G64StreamResolver001, so mod_datacache without mod_filesystem loads the game's own
+//     files for both (the reason is logged),
 //   - the build lock: our file exports G64TestedBuilds, a NUL-terminated char array (data, not a
 //     function), listing the SHA-256 of the game's engine.dll, client.dll and of the stock DLL it
 //     replaces ("<sha256> <path from the game folder>" per line). Any file not listed refuses
@@ -53,17 +57,21 @@ using LogFn = void (*)(const char* format, ...);
 
 namespace detail
 {
+inline constexpr size_t MaxNeededFiles = 2;
+
 struct Dll
 {
     const wchar_t* file;
-    const char* key;      // the switch in gthruster-options.txt
+    const char* key;                                       // the switch in gthruster-options.txt
+    const wchar_t* needsModule;                            // another replacement that must be redirected too, or nullptr
+    const wchar_t* needsFiles[MaxNeededFiles];             // DLLs of ours that must sit beside this one
 };
 inline constexpr Dll Replacements[] = {
-    { L"filesystem_stdio.dll", "mod_filesystem" },
-    { L"materialsystem.dll", "mod_materialsystem" },
-    { L"shaderapidx9.dll", "mod_shaderapi" },
-    { L"studiorender.dll", "mod_studiorender" },
-    { L"datacache.dll", "mod_datacache" },
+    { L"filesystem_stdio.dll", "mod_filesystem", nullptr, { L"g64stream.dll" } },
+    { L"materialsystem.dll", "mod_materialsystem", nullptr, { L"g64render.dll", L"g64stream.dll" } },
+    { L"shaderapidx9.dll", "mod_shaderapi", nullptr, { L"g64render.dll" } },
+    { L"studiorender.dll", "mod_studiorender", nullptr, { L"g64render.dll", L"g64stream.dll" } },
+    { L"datacache.dll", "mod_datacache", L"filesystem_stdio.dll", { L"g64stream.dll" } },
 };
 inline constexpr size_t Count = std::size(Replacements);
 inline constexpr size_t NoMatch = Count;
@@ -231,11 +239,28 @@ inline std::string BuildUnknown(size_t i, const std::string& list)
 
 // ---- the decision -----------------------------------------------------------------------
 
-// Why this DLL is not redirected; empty when it is.
+inline size_t IndexOf(const wchar_t* file)
+{
+    for (size_t i = 0; i < Count; i++)
+        if (!_wcsicmp(file, Replacements[i].file)) return i;
+    return NoMatch;
+}
+
+// Why this DLL is not redirected; empty when it is. A replacement is refused when one it depends
+// on is: the pair then loads the game's own files, which agree with each other.
 inline std::string Refusal(size_t i)
 {
-    if (!g_isOn(Replacements[i].key)) return std::string(Replacements[i].key) + " is 0";
+    const Dll& dll = Replacements[i];
+    if (!g_isOn(dll.key)) return std::string(dll.key) + " is 0";
     if (!gtl::Exists(g_ours[i])) return "file missing: " + gtl::Narrow(g_ours[i]);
+    for (const wchar_t* needed : dll.needsFiles)
+        if (needed && !gtl::Exists(gtl::Join(gtl::DirOf(g_ours[i]), needed)))
+            return "file missing: " + gtl::Narrow(gtl::Join(gtl::DirOf(g_ours[i]), needed)) + ", which " + gtl::Narrow(dll.file) + " needs beside it";
+    if (dll.needsModule)
+    {
+        const std::string why = Refusal(IndexOf(dll.needsModule));
+        if (!why.empty()) return gtl::Narrow(dll.file) + " needs our " + gtl::Narrow(dll.needsModule) + ": " + why;
+    }
     std::string list;
     if (!ReadBuildList(g_ours[i], list)) return "build unknown: " + gtl::Narrow(g_ours[i]) + " has no readable " + ExportName + " export";
     return BuildUnknown(i, list);

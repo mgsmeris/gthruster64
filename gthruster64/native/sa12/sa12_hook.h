@@ -17,13 +17,16 @@ namespace sa12
 {
 using CreateInterfaceFn = void* (*)(const char* name, int* rc);
 
-// From shaderapi12.cpp: our factory (nullptr for names it does not serve), the device probe,
-// and the log sink the module sets.
+// From shaderapi12.cpp (in the game it is g64render.dll's, loaded by the module): our factory (nullptr
+// for names it does not serve), the device probe and the log sink.
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
 extern "C" bool Sa12Probe(char* why, size_t n);
 extern "C" void Sa12SetLog(void (*log)(const char* line), CreateInterfaceFn stock);
 
 inline CreateInterfaceFn g_stock = nullptr;     // shaderapidx9's own CreateInterface
+// Runs once before the first request is served (never from DllMain: the module loads g64render.dll in it and hands
+// over its log and switches). Returns why this shader API cannot serve, or nullptr. Not set: nothing to prepare.
+inline const char* (*g_prepare)() = nullptr;
 inline DWORD* g_exportSlot = nullptr;
 inline DWORD g_exportRva = 0;
 inline void (*g_report)(bool ok, const char* why) = nullptr;
@@ -36,7 +39,8 @@ inline void* Factory(const char* name, int* rc)
     if (!g_mode)
     {
         char why[256] = "";
-        g_mode = Sa12Probe(why, sizeof why) ? 1 : 2;
+        if (const char* unavailable = g_prepare ? g_prepare() : nullptr) snprintf(why, sizeof why, "%s", unavailable);
+        g_mode = !why[0] && Sa12Probe(why, sizeof why) ? 1 : 2;
         if (g_report) g_report(g_mode == 1, why);
     }
     if (g_mode == 1)
@@ -158,7 +162,6 @@ inline bool Arm(void (*report)(bool ok, const char* why), void (*log)(const char
     g_report = report;
     g_log = log;
     if (GetModuleHandleW(L"shaderapidx9.dll")) { snprintf(why, n, "shaderapidx9.dll is loaded already"); return false; }
-    Sa12SetLog(log, [](const char* nm, int* rc) -> void* { return g_stock ? g_stock(nm, rc) : nullptr; });
     using DllNotify = VOID(CALLBACK*)(ULONG, const DllLoaded*, void*);
     using Register = LONG(NTAPI*)(ULONG, DllNotify, void*, void**);
     auto reg = reinterpret_cast<Register>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification"));

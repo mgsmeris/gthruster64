@@ -701,6 +701,61 @@ inline std::vector<Option> SettingsToSave(const std::vector<Option>& screen)
     return out;
 }
 
+// ---------------------------------------------------------------- installing a release
+
+// The DLLs of the release that other DLLs load by their full path, relative to the install folder. They sit in
+// bin\win64 beside the replacements that need them (redirect.h), are in the manifest like every shipped file, and so are
+// checked and repaired with it.
+inline const std::vector<std::wstring>& SharedDlls()
+{
+    static const std::vector<std::wstring> list = { L"gthruster64_core.dll", L"bin\\win64\\g64stream.dll", L"bin\\win64\\g64render.dll" };
+    return list;
+}
+
+// Adds the options a release introduces to the user's file, keeping the user's choices.
+inline void MergeOptions(const std::wstring& fromPackage, const std::wstring& user);
+
+// Copies a verified release folder into `target`: shipped files, their pristine copies, the manifest and metadata. The
+// user's options and launcher.cfg are kept (new options added). `running` is the launcher's own file: it is renamed aside
+// before it is replaced (allowed while it runs) and deleted at the next start.
+inline bool InstallFiles(const std::wstring& package, const std::wstring& target, const std::wstring& running, std::wstring& why)
+{
+    auto files = ReadManifest(Join(package, L"manifest.txt"));
+    if (files.empty()) { why = L"the release has no manifest.txt"; return false; }
+    for (auto& e : files)
+        if (Sha256File(Join(package, e.path)) != e.sha) { why = L"the release's " + e.path + L" does not match its manifest"; return false; }
+    for (auto& e : files)
+    {
+        std::wstring to = Join(target, e.path);
+        if (!_wcsicmp(to.c_str(), running.c_str()))
+        {
+            DeleteFileW((to + L".old").c_str());
+            MoveFileExW(to.c_str(), (to + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (!CopyOver(Join(package, e.path), to) || !CopyOver(Join(package, e.path), Join(Join(target, L"pristine"), e.path)))
+        { why = L"could not write " + to; return false; }
+    }
+    for (const wchar_t* f : { L"manifest.txt", L"tested-builds.txt", L"version.txt" })
+        if (Exists(Join(package, f)) && !CopyOver(Join(package, f), Join(target, f))) { why = std::wstring(L"could not write ") + f; return false; }
+    if (Exists(Join(package, L"launcher.cfg")) && !Exists(Join(target, L"launcher.cfg"))) CopyOver(Join(package, L"launcher.cfg"), Join(target, L"launcher.cfg"));
+    if (Exists(Join(package, L"gthruster-options.txt"))) MergeOptions(Join(package, L"gthruster-options.txt"), Join(target, L"gthruster-options.txt"));
+    return true;
+}
+
+inline void MergeOptions(const std::wstring& fromPackage, const std::wstring& user)
+{
+    if (!Exists(user)) { CopyOver(fromPackage, user); return; }
+    auto mine = ReadOptions(user);
+    bool added = false;
+    for (auto& o : ReadOptions(fromPackage))
+    {
+        bool have = false;
+        for (auto& m : mine) have |= m.key == o.key;
+        if (!have) { mine.push_back(o); added = true; }
+    }
+    if (added) WriteOptions(user, mine);
+}
+
 // ---------------------------------------------------------------- the overlay (gthruster64.exe)
 
 // launcher.cfg overlay=0 turns the overlay off; a file without the key means on.

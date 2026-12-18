@@ -1,5 +1,6 @@
-// shaderapidx9.dll, our drop-in: the native D3D12 shader API (shaderapi12.cpp) as a replacement for
-// the game's own shaderapidx9.dll (docs/shaderapi-d3d12.md).
+// shaderapidx9.dll, our drop-in: a thin front with the game's file name and its one export. The native D3D12 shader API
+// (shaderapi12.cpp) is in g64render.dll beside it, which this file loads on the first request (docs/shaderapi-d3d12.md,
+// docs/dll-regroup.md).
 //
 // The redirect loader (redirect.h) hands materialsystem.dll this file from
 // <GarrysMod>\gthruster64\bin\win64\ when mod_shaderapi is 1 and the build list below allows it.
@@ -17,6 +18,7 @@
 
 #include "../core/g64core.h"
 #include "../launcher/launcher_core.h"
+#include "../render/render_link.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
 extern "C" void Sa12SetLog(void (*log)(const char* line), void* (*stock)(const char* name, int* rc));
@@ -106,6 +108,11 @@ void Connect()
 
 extern "C" __declspec(dllexport) void* CreateInterface(const char* name, int* rc)
 {
+    if (!g64render::LoadRenderDll())
+    {
+        if (rc) *rc = 1;
+        return nullptr;
+    }
     std::call_once(g_connected, Connect);
     return Sa12CreateInterface(name, rc);
 }
