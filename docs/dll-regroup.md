@@ -85,8 +85,7 @@ without `g64shaders.h` (C++20).
    connect still returns false. That implementation records into the renderer's command stream, and the eye glint render
    target path (`SubStream::setGlint`, `TextureService::drawsGlintTarget`: clear colour, quads of `buildGlintVertices`
    with `___glintbuildmaterial` under identity matrices, restore target and viewport; stock `0x1800261C0`/`0x180024ED0`)
-   is part of it. The stock function pushes `_rt_eyeglint` (material system slots `0x38` set render target, `0x90`/`0x98`/`0xe8`
-   matrix mode, push and load identity, `0x440` and `0x2b8` state saved and restored), draws the dynamic mesh and pops.
+   is part of it.
 
 Each step keeps the stock names and slot layouts where a closed GMod binary calls us, ships behind its `mod_*`
 switch, and exports no `G64TestedBuilds` until the in-game tests of that module have passed.
