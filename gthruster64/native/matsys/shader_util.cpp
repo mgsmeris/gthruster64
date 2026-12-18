@@ -12,6 +12,10 @@ namespace g64ms {
 
 namespace {
 
+constexpr const char* kFullFrameName0 = "_rt_FullFrameFB";
+constexpr const char* kFullFrameName1 = "_rt_FullFrameFB1";
+constexpr const char* kRenderTargetGroup = "RenderTargets";
+
 // Pitch of one image row, in bytes, for the formats the shader API converts.
 size_t rowBytes(g64tex::ImageFormat format, int width) {
     return static_cast<size_t>(g64tex::ImageBytes(format, static_cast<uint32_t>(width), 1, 1));
@@ -84,6 +88,10 @@ const ImageFormatInfo_t& ShaderUtil::ImageFormatInfo(ImageFormat format) const {
 
 void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) {
     if (!api_) return;
+    if (id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 || id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_1) {
+        bindFullFrameTexture(sampler, id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? kFullFrameName0 : kFullFrameName1);
+        return;
+    }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     if (!isLightmap) return;   // the constant textures (white, black, grey, flat normal) are made by the shader API itself
     // The *_FULLBRIGHT ids ask for a lit-everywhere page; a surface without a lightmap page reads white too.
@@ -91,6 +99,12 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
     int page = fullbright ? LightmapPages::kInvalidPage : lightmaps_.currentPage();
     if (page == LightmapPages::kInvalidPage) page = lightmaps_.whitePage();
     if (const intptr_t handle = lightmaps_.handle(page)) api_->BindTexture(sampler, handle);
+}
+
+void ShaderUtil::bindFullFrameTexture(Sampler_t sampler, const char* name) {
+    if (!textures_) return;
+    ITexture* texture = textures_->load(name, kRenderTargetGroup, 0);
+    if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
 }
 
 void ShaderUtil::GetLightmapDimensions(int* width, int* height) {

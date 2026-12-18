@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,9 +16,11 @@
 
 #include "materialsystem/materialsystem_config.h"
 
+#include "color_correction.h"
 #include "fs/vpk.h"
 #include "game_files.h"
 #include "gmod/imaterialsystem.h"
+#include "gmod/imaterialvar.h"
 
 namespace {
 
@@ -94,6 +97,13 @@ private:
         if (path == kFlat) {
             // opaque red wherever it is drawn: white texture times the red colour, no lighting
             static constexpr std::string_view kText = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n\t\"$color\" \"[1 0 0]\"\n}\n";
+            bytes.assign(kText.begin(), kText.end());
+            return true;
+        }
+        constexpr std::string_view kCorrection = "materials/g64test/cc.vmt";
+        if (path == kCorrection) {
+            // the stock colour-correction pass over the frame buffer copy (_rt_FullFrameFB) with one lookup; the weights are set per draw
+            static constexpr std::string_view kText = "\"ColorCorrection\"\n{\n\t\"$use_fb_texture\" 1\n\t\"$num_lookups\" 1\n\t\"$weight_default\" 0\n\t\"$weight0\" 0\n}\n";
             bytes.assign(kText.begin(), kText.end());
             return true;
         }
@@ -323,6 +333,78 @@ int main(int argc, char** argv) {
         system->SwapBuffers();
     }
     system->Flush(true);
+
+    std::printf("colour correction\n");
+    auto* correction = static_cast<g64ms::IColorCorrectionSystem*>(createInterface("COLORCORRECTION_VERSION_1", nullptr));
+    check(correction != nullptr, "COLORCORRECTION_VERSION_1 is served");
+    if (correction) {
+        // The system's tables, weights and report through the served interface (the facade over the shader API host).
+        constexpr g64ms::RGBX5551 kSource{31, 0, 0, 0};
+        constexpr g64ms::Color24 kMapped{10, 200, 60};
+        const g64ms::ColorCorrectionHandle lookup = correction->AddLookup("g64test");
+        correction->LockLookup(lookup);
+        correction->SetLookup(lookup, kSource, kMapped);
+        correction->UnlockLookup(lookup);
+        const g64ms::Color24 entry = correction->GetLookup(lookup, kSource);
+        check(entry.r == kMapped.r && entry.g == kMapped.g && entry.b == kMapped.b, "a table entry reads back");
+        correction->ResetLookupWeights();   // a weight can only be raised until the next reset
+        correction->SetLookupWeight(lookup, 0.25f);
+        g64ms::ShaderColorCorrectionInfo info{};
+        correction->GetCurrentColorCorrection(&info);
+        char report[96];
+        std::snprintf(report, sizeof report, "enabled %d count %d weights %g %g default %g", info.enabled, info.lookupCount, info.lookupWeights[0], info.lookupWeights[1], info.defaultWeight);
+        check(info.enabled && info.lookupCount == 1 && info.lookupWeights[0] == 0.25f && info.defaultWeight == 0.75f, "the report carries the weights", report);
+        correction->EnableColorCorrection(false);
+        correction->GetCurrentColorCorrection(&info);
+        check(!info.enabled, "colour correction can be switched off");
+        correction->EnableColorCorrection(true);
+
+        // The stock pass over the frame copy draws and the lookup volume is in its slot; an all-zero weight set adds nothing.
+        g64ms::ITexture* frame = system->CreateNamedRenderTargetTextureEx("_rt_FullFrameFB", 256, 256, RT_SIZE_NO_CHANGE, IMAGE_FORMAT_RGBA8888);
+        check(frame != nullptr, "the full frame target is created");
+        g64ms::IMaterial* pass = system->FindMaterial("g64test/cc", "Other textures", true, nullptr);
+        check(pass && !pass->IsErrorMaterial(), "the colour-correction material is found");
+        if (pass) {
+            const auto setVar = [&](const char* name, float value) {
+                bool found = false;
+                g64ms::IMaterialVar* var = pass->FindVar(name, &found, false);
+                if (found && var) var->SetFloatValue(value);
+                else ++g_failures;
+            };
+            const auto drawPass = [&](float defaultWeight, float lookupWeight) {
+                setVar("$weight_default", defaultWeight);
+                setVar("$weight0", lookupWeight);
+                system->BeginFrame(0.015f);
+                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                ctx->BeginRender();
+                ctx->SetRenderTarget(frame);
+                ctx->Viewport(0, 0, 256, 256);
+                ctx->ClearBuffers(true, true, false);
+                ctx->DrawScreenSpaceQuad(flat);
+                ctx->SetRenderTarget(nullptr);
+                ctx->Viewport(0, 0, 640, 480);
+                ctx->ClearColor4ub(0, 0, 0, 255);
+                ctx->ClearBuffers(true, true, false);
+                ctx->DrawScreenSpaceQuad(pass);
+                const Pixel pixel = readPixel(ctx, 320, 240);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                return pixel;
+            };
+            const Pixel none = drawPass(0.0f, 0.0f);
+            checkPixel({none[0], none[1], none[2], 0}, {0, 0, 0, 0}, "the pass with every weight at 0 draws nothing");
+            const Pixel base = drawPass(1.0f, 0.0f);
+            const Pixel lookupOnly = drawPass(0.0f, 1.0f);
+            const Pixel both = drawPass(1.0f, 1.0f);
+            bool additive = true;
+            for (size_t channel = 0; channel < 3; ++channel) additive = additive && std::abs(both[channel] - (base[channel] + lookupOnly[channel])) <= 2;
+            check(base[0] != 0 || base[1] != 0 || base[2] != 0, "the picture's weight puts colour on the target");
+            check(additive, "the weights of the pass add up");
+        }
+        correction->RemoveLookup(lookup);
+        system->Flush(true);
+    }
 
     std::printf("slots\n");
     check(system->GetNumSortIDs() >= 0 && system->ShaderFlagCount() == 30, "ShaderFlagCount is 30");

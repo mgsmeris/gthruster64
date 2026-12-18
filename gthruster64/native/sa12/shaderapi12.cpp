@@ -1934,6 +1934,7 @@ public:
     void SetStandardTextureHandle(StandardTextureId_t id, ShaderAPITextureHandle_t h) override
     {
         if (int(id) < 0 || int(id) >= TEXTURE_MAX_STD_TEXTURES) return;
+        if (stdTex[id] == h) return;
         stdTex[id] = h;
         Say("shaderapi12: standard texture %d registered: handle %llu", int(id), (unsigned long long)h);
     }

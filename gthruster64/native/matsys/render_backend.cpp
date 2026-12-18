@@ -23,6 +23,7 @@ RenderBackend::~RenderBackend() {
     if (queue_) queue_->shutdown();
     if (dict_) dict_->setShaderRuntime(shaders_.get());   // materials die with the dictionary, after the synchronised runtime
     parts_.util.setColorCorrection(nullptr);
+    parts_.util.setTextures(nullptr);
     parts_.util.setRenderTargetSource(nullptr);
     parts_.util.setClearBufferQuad(nullptr, nullptr);
 }
@@ -47,6 +48,7 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
 
     backend->colorCorrection_ = std::make_unique<ColorCorrectionService>(parts.api, parts.files);
     parts.util.setColorCorrection(&backend->colorCorrection_->front());
+    parts.util.setTextures(&backend->stack_->services());
 
     parts.lightmaps.setMonitorGamma(parts.config.m_fMonitorGamma);
     parts.util.setShaderApi(&parts.api);

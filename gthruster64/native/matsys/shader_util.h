@@ -9,6 +9,7 @@
 #include "color_correction.h"
 #include "immediate_context.h"
 #include "lightmaps.h"
+#include "shader_services.h"
 
 namespace g64ms {
 
@@ -71,10 +72,14 @@ public:
     void setFlashlightMode(bool enabled) { flashlightMode_ = enabled; }
     // Where the colour-correction pass reads its weights from; null reports no correction.
     void setColorCorrection(IColorCorrectionSystem* system) { colorCorrection_ = system; }
+    // Where the frame-buffer standard textures (the render targets the engine copies the frame into) are found by name.
+    void setTextures(TextureServices* textures) { textures_ = textures; }
     // The cubemap TEXTURE_LOCAL_ENV_CUBEMAP binds: the one the map's env_cubemap entity nearest the surface chose.
     void setLocalCubemap(intptr_t handle) { localCubemap_ = handle; }
 
 private:
+    void bindFullFrameTexture(Sampler_t sampler, const char* name);
+
     MaterialSystem_Config_t& config_;
     LightmapPages& lightmaps_;
     IShaderAPI* api_ = nullptr;
@@ -82,6 +87,7 @@ private:
     ImmediateContext* clearContext_ = nullptr;
     const RenderTargetSource* targets_ = nullptr;
     IColorCorrectionSystem* colorCorrection_ = nullptr;
+    TextureServices* textures_ = nullptr;
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;
     intptr_t localCubemap_ = 0;
