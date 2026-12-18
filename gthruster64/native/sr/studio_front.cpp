@@ -287,8 +287,12 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
             overrides.resetByIndex();
         }
     }
+    // The render thread waits for every reserved slot in order: the batch still open must be queued before waiting for it.
     const bool accurateTime = (flags & kDrawAccurateTime) != 0;
-    if (accurateTime) services_->direct->flush();
+    if (accurateTime) {
+        drawer_->flush();
+        services_->direct->flush();
+    }
     const uint64_t startTicks = accurateTime ? __rdtsc() : 0;
 
     DrawArgs args = argsFor(info, hardware, bones, header.numBones, flags, passesFor(info, flags));
@@ -301,6 +305,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     drawer_->drawModel(context_, args, &drawn);
 
     if (accurateTime) {
+        drawer_->flush();
         services_->direct->flush();
         if (results) results->renderTime = __rdtsc() - startTicks;
     }
