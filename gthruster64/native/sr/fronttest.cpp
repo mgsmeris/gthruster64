@@ -20,12 +20,15 @@
 #include "vec_math.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <random>
 #include <set>
+#include <thread>
 
 using namespace sr;
 using sr::fake::Op;
@@ -674,7 +677,8 @@ struct Scene {
     std::vector<uint8_t> header;
 };
 
-bool loadScene(const PackLibrary& library, const std::vector<std::string>& paths, FrontRig& rig, Scene* scene) {
+// Loads the first model of paths the front builds and ccept takes (every model by default).
+bool loadScene(const PackLibrary& library, const std::vector<std::string>& paths, FrontRig& rig, Scene* scene, const std::function<bool(const HardwareModel&)>& accept = nullptr) {
     for (const std::string& path : paths) {
         ModelFiles files;
         if (!library.loadModel(path, files) || files.vtx.empty() || files.vvd.empty() || files.mdl.size() < sizeof(MdlHeader)) continue;
@@ -683,7 +687,10 @@ bool loadScene(const PackLibrary& library, const std::vector<std::string>& paths
         scene->files = std::move(files);
         scene->header = scene->files.mdl;
         rig.files.files[scene->header.data()] = &scene->files;
-        if (rig.front.LoadModel(scene->header.data(), const_cast<uint8_t*>(scene->files.vtx.data()), &scene->hardware)) return true;
+        if (rig.front.LoadModel(scene->header.data(), const_cast<uint8_t*>(scene->files.vtx.data()), &scene->hardware)) {
+            if (!accept || accept(*hardwareModelOf(&scene->hardware))) return true;
+            rig.front.UnloadModel(&scene->hardware);
+        }
         rig.files.files.erase(scene->header.data());
     }
     return false;
@@ -927,22 +934,277 @@ void testGlintResources() {
     job.lights[0].position = {30, 5, 5};
     job.lights[0].attenuation0 = 1.0f;
     job.lights[0].flags = 1;
-    check(glint->textureFor(job, 4.0f, 10.0f, false) == glint->blackTexture() && procedural.downloads == 0, "an eye smaller than the threshold takes the black texture and nothing is drawn");
-    check(glint->textureFor(job, 4.0f, 10.0f, true) == glint->proceduralTexture() && procedural.downloads == 1, "r_glint_alwaysdraw draws it regardless");
-    check(glint->textureFor(job, 40.0f, 10.0f, false) == glint->proceduralTexture() && procedural.downloads == 2, "a big enough eye is drawn");
+    // The eye's size on the screen decides (the fake front reports 4000 / (1 + distance of the eye)).
+    GlintJob tinyEye = job;
+    tinyEye.eye.origin = {1000, 0, 0};
+    const GlintOptions options = {false, true, 10.0f};
+    GlintOptions always = options;
+    always.alwaysDraw = true;
+    const EyeGlintDraw hidden = glint->prepare(tinyEye, rig.render, options);
+    check(hidden.texture == glint->blackTexture() && !hidden.image && !hidden.vertices, "an eye smaller than the threshold takes the black texture and nothing is made");
+    const EyeGlintDraw forced = glint->prepare(tinyEye, rig.render, always);
+    check(forced.texture == glint->proceduralTexture() && forced.image, "r_glint_alwaysdraw makes the glint regardless");
+    const EyeGlintDraw shown = glint->prepare(job, rig.render, options);
+    check(shown.texture == glint->proceduralTexture() && shown.image && !shown.vertices, "a big enough eye with r_glint_procedural set gets the procedural image");
+    check(procedural.downloads == 0, "the image reaches the texture through the stream, not through a download");
     size_t lit = 0;
     bool opaque = true;
-    for (size_t i = 0; i < procedural.bits.size(); i += 4) {
-        if (procedural.bits[i] == 0 && procedural.bits[i + 1] == 0 && procedural.bits[i + 2] == 0) continue;
+    for (size_t i = 0; i < kGlintImageBytes; i += 4) {
+        if (shown.image[i] == 0 && shown.image[i + 1] == 0 && shown.image[i + 2] == 0) continue;
         ++lit;
-        opaque = opaque && procedural.bits[i + 3] == 0xFF;
+        opaque = opaque && shown.image[i + 3] == 0xFF;
     }
     check(lit > 0 && opaque, "the glint image has lit pixels with opaque alpha");
-    rig.front.Shutdown();
+
+    // Without r_glint_procedural the quads are drawn into the render target when the backend can; a glint-less eye is black then.
+    GlintOptions drawsTarget = options;
+    drawsTarget.procedural = false;
+    check(glint->prepare(job, rig.render, drawsTarget).texture == glint->proceduralTexture(), "a backend that cannot draw into a target keeps the procedural image");
+    rig.textures.glintTarget = true;
+    const EyeGlintDraw quads = glint->prepare(job, rig.render, drawsTarget);
+    check(quads.texture == glint->renderTarget() && quads.vertices && !quads.image && quads.quadCount > 0, "the render target path hands the quads of the glints");
+    GlintJob dark = job;
+    dark.lightCount = 0;
+    const EyeGlintDraw none = glint->prepare(dark, rig.render, drawsTarget);
+    check(none.texture == glint->blackTexture() && !none.vertices, "a render target with no glint to draw gives the black texture");
+    rig.textures.glintTarget = false;
+    check(glint->prepare(dark, rig.render, options).texture == glint->proceduralTexture(), "the procedural path draws an empty image for it");    rig.front.Shutdown();
     check(!glint->created() && black.references == 1 && procedural.references == 0, "Shutdown lets go of the glint's textures");
-    printf("glint resources: created at BeginFrame, %zu lit pixels in the downloaded image\n", lit);
+    printf("glint resources: created at BeginFrame, %zu lit pixels in the image\n", lit);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The eye glint in the stream: made on the game thread for every eye of a draw, in the place of the eye's draw
+
+// A model of the corpus that draws two eyes: groups of the first LOD that name an eyeball.
+bool drawsTwoEyes(const HardwareModel& model) {
+    if (model.eyes.size() < 2 || model.lodGeometry[0].groups.empty()) return false;
+    size_t eyeGroups = 0;
+    for (const HwGroup& group : model.lodGeometry[0].groups) eyeGroups += group.eyeball >= 0;
+    return eyeGroups >= 2;
+}
+
+struct EyeScenario {
+    float pixelWidthThreshold = 0.0f;
+    bool alwaysDraw = false;
+    bool procedural = false;
+    bool targetHardware = false;
+};
+
+// What the recorded stream says of the glints, without the pointers that differ between rigs.
+struct GlintRecord {
+    enum Role { Black, Procedural, Target, Other } role = Other;
+    uint64_t content = 0;
+    uint32_t quads = 0;
+    bool operator==(const GlintRecord& other) const { return role == other.role && content == other.content && quads == other.quads; }
+};
+
+struct EyeDrawResult {
+    bool loaded = false;
+    size_t eyeParams = 0, draws = 0;
+    bool glintFollowsEveryEye = true;
+    std::vector<GlintRecord> glints;
+};
+
+EyeDrawResult drawEyes(StudioDrawer::Mode mode, unsigned threads, const EyeScenario& scenario, const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(mode, threads);
+    rig.textures.glintTarget = scenario.targetHardware;
+    rig.textures.addExisting("vgui/black");
+    EyeDrawResult result;
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene, drawsTwoEyes)) return result;
+    result.loaded = true;
+    IStudioRenderGMod& front = rig.front;
+    const_cast<g64sdk::ConVar&>(rig.front.cvars().glintAlwaysDrawVariable()).SetValue(scenario.alwaysDraw ? 1 : 0);
+    const_cast<g64sdk::ConVar&>(rig.front.cvars().glintProceduralVariable()).SetValue(scenario.procedural ? 1 : 0);
+
+    front.BeginFrame();
+    StudioRenderConfig config = {};
+    config.eyeGlintPixelWidthLodThreshold = scenario.pixelWidthThreshold;
+    config.flags = 1;
+    front.UpdateConfig(config);
+    front.SetViewState({150, 0, 70}, {0, -1, 0}, {0, 0, 1}, {1, 0, 0});
+    front.SetEyeViewTarget(nullptr, 0, {150, 0, 70});
+    const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+    std::vector<BoneMatrix> bones(static_cast<size_t>(header.numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
+    for (int draw = 0; draw < 3; ++draw) {
+        LightDesc light = {};
+        light.type = kLightPoint;
+        light.color = {1, 1, 1};
+        light.position = {80.0f, 30.0f * static_cast<float>(draw - 1), 90.0f};
+        light.attenuation0 = 1.0f;
+        front.SetLocalLights(1, &light);
+        front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+        ++result.draws;
+    }
+    front.EndFrame();
+    rig.render.presentFrame();
+    rig.render.executeFrames();
+    EyeGlint& glint = *rig.front.eyeGlint();
+    for (const auto& frame : rig.render.frames) {
+        for (size_t i = 0; i < frame.size(); ++i) {
+            if (frame[i].code != OpCode::EyeParams) continue;
+            ++result.eyeParams;
+            const bool next = i + 1 < frame.size() && frame[i + 1].code == OpCode::Glint;
+            result.glintFollowsEveryEye = result.glintFollowsEveryEye && next;
+            if (!next) continue;
+            const Op& op = frame[i + 1];
+            GlintRecord record;
+            record.role = op.a == reinterpret_cast<uint64_t>(glint.blackTexture())        ? GlintRecord::Black
+                          : op.a == reinterpret_cast<uint64_t>(glint.proceduralTexture()) ? GlintRecord::Procedural
+                          : op.a == reinterpret_cast<uint64_t>(glint.renderTarget())      ? GlintRecord::Target
+                                                                                          : GlintRecord::Other;
+            record.content = op.b;
+            record.quads = op.c;
+            result.glints.push_back(record);
+        }
+    }
+    front.UnloadModel(&scene.hardware);
+    return result;
+}
+
+void testEyeGlintDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
+    EyeScenario plain;
+    const EyeDrawResult inlined = drawEyes(StudioDrawer::Mode::Inline, 1, plain, library, paths);
+    if (!inlined.loaded) {
+        printf("eye glint draws: no model with two eyes among the %zu candidates, the stream checks are skipped\n", paths.size());
+        return;
+    }
+    const EyeDrawResult parallel = drawEyes(StudioDrawer::Mode::Parallel, 3, plain, library, paths);
+    size_t lit = 0;
+    for (const GlintRecord& glint : inlined.glints) lit += glint.role == GlintRecord::Procedural && glint.content != fake::hashBytes(std::vector<uint8_t>(kGlintImageBytes).data(), kGlintImageBytes);
+    printf("eye glints: %zu eyes over %zu draws, %zu with a lit image\n", inlined.eyeParams, inlined.draws, lit);
+    check(inlined.eyeParams >= 2 * inlined.draws && inlined.glints.size() == inlined.eyeParams && inlined.glintFollowsEveryEye, "every eye of a draw is followed by its glint in the stream");
+    check(std::all_of(inlined.glints.begin(), inlined.glints.end(), [](const GlintRecord& g) { return g.role == GlintRecord::Procedural; }), "without a render target path the glint is the procedural texture");
+    check(lit > 0, "the glint images carry lit pixels");
+    check(parallel.glints == inlined.glints, "the glints recorded on workers equal those recorded inline");
+
+    EyeScenario tiny;
+    tiny.pixelWidthThreshold = 1.0e9f;
+    const EyeDrawResult hidden = drawEyes(StudioDrawer::Mode::Inline, 1, tiny, library, paths);
+    check(!hidden.glints.empty() && std::all_of(hidden.glints.begin(), hidden.glints.end(), [](const GlintRecord& g) { return g.role == GlintRecord::Black && g.quads == 0; }), "eyes smaller than the threshold are bound the black texture");
+    tiny.alwaysDraw = true;
+    const EyeDrawResult always = drawEyes(StudioDrawer::Mode::Inline, 1, tiny, library, paths);
+    check(always.glints == inlined.glints, "r_glint_alwaysdraw draws every eye's glint as a big eye's");
+
+    EyeScenario target;
+    target.targetHardware = true;
+    const EyeDrawResult onTarget = drawEyes(StudioDrawer::Mode::Inline, 1, target, library, paths);
+    const size_t quads = std::count_if(onTarget.glints.begin(), onTarget.glints.end(), [](const GlintRecord& g) { return g.role == GlintRecord::Target && g.quads > 0; });
+    const size_t blackOnes = std::count_if(onTarget.glints.begin(), onTarget.glints.end(), [](const GlintRecord& g) { return g.role == GlintRecord::Black; });
+    check(quads > 0 && quads + blackOnes == onTarget.glints.size(), "with a render target path the glints are quads in the target, or black when there is nothing to draw");
+    target.procedural = true;
+    check(drawEyes(StudioDrawer::Mode::Inline, 1, target, library, paths).glints == inlined.glints, "r_glint_procedural keeps the procedural texture on that hardware");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A model unloaded while its decal list lives on, and while frames that draw it are in flight
+
+void testUnloadDuringDecals(const PackLibrary& library, const std::vector<std::string>& paths) {
+    constexpr int kRounds = 24;
+    size_t unloadedLists = 0, staleAdds = 0, freedDraws = 0, notFreed = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        FrontRig rig(StudioDrawer::Mode::Parallel, 3);
+        Scene scene;
+        if (!loadScene(library, paths, rig, &scene)) continue;
+        rig.render.geometryIsLive = [&rig](GeometryHandle handle) { return rig.geometry.isResident(handle); };
+        IStudioRenderGMod& front = rig.front;
+        StudioRenderConfig config = {};
+        config.maxDecalsPerModel = kDecalLimit;
+        front.UpdateConfig(config);
+        const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+        std::vector<BoneMatrix> bones(static_cast<size_t>(header.numBones));
+        for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+        float ray[24] = {};
+        ray[0] = (header.hullMin.x + header.hullMax.x) * 0.5f;
+        ray[1] = header.hullMin.y - 50.0f;
+        ray[2] = (header.hullMin.z + header.hullMax.z) * 0.5f;
+        ray[5] = header.hullMax.y - header.hullMin.y + 100.0f;
+        int decalMaterial = 0;
+        const auto addDecal = [&](DecalHandle list) {
+            front.AddDecal(list, scene.header.data(), reinterpret_cast<Matrix3x4*>(bones.data()), ray, {0, 0, 1}, reinterpret_cast<Material*>(&decalMaterial), 8.0f, 0, false, 8, 0.0f, 0.0f);
+        };
+
+        front.BeginFrame();
+        DecalHandle list = front.CreateDecalList(&scene.hardware);
+        DrawModelInfo info = {};
+        info.studioHdr = scene.header.data();
+        info.hardwareData = &scene.hardware;
+        info.decals = list;
+        for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
+        for (int draw = 0; draw < 4; ++draw) {
+            addDecal(list);
+            front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+        }
+        check(rig.front.decalListLoaded(list), "a decal list knows its model while it is loaded");
+
+        // The model goes at a different point of the frame's life in each round: with the draws still queued, handed to the
+        // render side, or executed; the engine's list outlives it and is used again before it is destroyed.
+        const int phase = round % 4;
+        if (phase == 0) front.UnloadModel(&scene.hardware);
+        front.EndFrame();
+        rig.render.presentFrame();
+        if (phase == 1) front.UnloadModel(&scene.hardware);
+        rig.render.executeFrames();
+        if (phase == 2) front.UnloadModel(&scene.hardware);
+        if (phase == 3) {
+            front.UnloadModel(&scene.hardware);
+            front.DestroyDecalList(list);
+        }
+        const size_t decalOpsBefore = rig.render.frames.size();
+        for (int draw = 0; draw < 3; ++draw) {
+            front.BeginFrame();
+            if (phase != 3) {
+                addDecal(list);
+                ++staleAdds;
+            }
+            front.EndFrame();
+            rig.render.presentFrame();
+            rig.render.executeFrames();
+        }
+        unloadedLists += phase != 3 && !rig.front.decalListLoaded(list);
+        notFreed += rig.front.retiredModels() != 0;
+        freedDraws += rig.render.drawsOfFreedGeometry;
+        check(rig.render.frames.size() == decalOpsBefore + 3, "the frames after the unload run");
+        if (phase != 3) front.DestroyDecalList(list);
+    }
+    printf("unload during decals: %d rounds, %zu lists left behind by their model, %zu adds to them ignored, %zu draws of freed geometry, %zu models never freed\n", kRounds, unloadedLists, staleAdds, freedDraws, notFreed);
+    check(staleAdds > 0 && unloadedLists * 4 >= staleAdds * 1 && freedDraws == 0 && notFreed == 0, "a list whose model was unloaded refuses decals, and no frame draws freed geometry");
+}
+
+// Draws made outside BeginFrame and EndFrame (a model panel, a tool) are queued when they are made, not at some later frame's end.
+void testDrawsOutsideFrame(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Parallel, 2);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene)) return;
+    IStudioRenderGMod& front = rig.front;
+    const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+    std::vector<BoneMatrix> bones(static_cast<size_t>(header.numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
+    front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+    front.DrawModelStaticProp(info, Matrix3x4{}, 0);
+    rig.render.presentFrame();
+    // The render side waits for a slot nobody fills when the draws stayed in the open batch: give it a moment, then fill it by hand.
+    std::atomic<bool> executed{false};
+    std::thread render([&] { rig.render.executeFrames(); executed = true; });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!executed && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool queued = executed;
+    if (!queued) front.EndFrame();
+    render.join();
+    check(queued, "draws outside a frame are queued at once, without an EndFrame");
+    printf("draws outside a frame: %s\n", queued ? "queued by the call" : "left in the open batch");
+    front.UnloadModel(&scene.hardware);
+}
 void testPasses(const PackLibrary& library, const std::vector<std::string>& paths) {
     size_t decalMeshes = 0, shadowOps = 0, plainDecals = 0, plainShadows = 0;
     const std::vector<Op> plain = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::None, &plainDecals, &plainShadows);
@@ -1078,6 +1340,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> candidates;
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
+    testEyeGlintDraws(library, library.modelPaths());
+    testUnloadDuringDecals(library, candidates);
+    testDrawsOutsideFrame(library, candidates);
     testDecalSubstitution(library, candidates);
     testFrontTriangles(library, candidates);
     testDebugDraws(library, candidates);

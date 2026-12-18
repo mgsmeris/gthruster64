@@ -19,7 +19,7 @@
 
 namespace sr::fake {
 
-enum class OpCode : uint8_t { Bind, Color, ModelMatrix, Palette, BoneMap, BoneWeights, Draw, Morph, Lighting, EyeParams, Shadow, Dynamic, ColorStream, EndDraw };
+enum class OpCode : uint8_t { Bind, Color, ModelMatrix, Palette, BoneMap, BoneWeights, Draw, Morph, Lighting, EyeParams, Shadow, Dynamic, ColorStream, Glint, EndDraw };
 
 struct Op {
     OpCode code{};
@@ -45,6 +45,12 @@ public:
         push({OpCode::Lighting, hash, 0, static_cast<uint32_t>(lightCount)});
     }
     void setEyeParams(const EyeShaderParams& params) override { push({OpCode::EyeParams, hashBytes(&params, sizeof params)}); }
+    // The texture, a hash of what is made for it (the image or the quads), the quad count and which of the two it is: 1 image, 2 quads, 0 neither.
+    void setGlint(const EyeGlintDraw& glint) override {
+        const uint32_t kind = glint.image ? 1u : (glint.vertices ? 2u : 0u);
+        const uint64_t content = glint.image ? hashBytes(glint.image, kGlintImageBytes) : (glint.vertices ? hashBytes(glint.vertices, sizeof(GlintVertex) * kGlintVerticesPerQuad * glint.quadCount) : 0);
+        push({OpCode::Glint, reinterpret_cast<uint64_t>(glint.texture), content, glint.quadCount, kind});
+    }
     void setColorStream(const ColorStream* stream) override {
         push({OpCode::ColorStream, stream ? reinterpret_cast<uint64_t>(stream->mesh) : 0, stream ? static_cast<uint64_t>(stream->vertexOffsetInBytes) : 0, stream ? static_cast<uint32_t>(stream->vertexCount) : 0});
     }
@@ -217,6 +223,7 @@ public:
         return &texture;
     }
     void setRegenerator(TextureHandle handle, TextureFill* fill) override { at(handle).fill = fill; }
+    bool drawsGlintTarget() const override { return glintTarget; }
     void download(TextureHandle handle) override {
         Texture& texture = at(handle);
         ++texture.downloads;
@@ -230,6 +237,8 @@ public:
     int height(TextureHandle handle) override { return at(handle).height; }
     void retain(TextureHandle handle) override { ++at(handle).references; }
     void release(TextureHandle handle) override { --at(handle).references; }
+
+    bool glintTarget = false;                 // what drawsGlintTarget() answers
 
     // A texture that exists before anything is created, as the material system's own `vgui/black`.
     Texture& addExisting(const char* name) { return add(name, "", 1, 1); }

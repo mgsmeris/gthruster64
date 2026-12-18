@@ -52,12 +52,17 @@ void setIdentityMap(SubStream& stream, MeshCursor* cursor) {
     stream.setBoneMap(nullptr, 0);
 }
 
-// The eye's iris projection, before the group that draws the eye (docs 3.5).
+// The bone matrix an eyeball follows: its own bone, or the first when the file names none the draw has.
+const BoneMatrix& eyeBone(const DrawRequest& request, const MdlEyeball& eyeball) {
+    return request.bones[eyeball.bone >= 0 && eyeball.bone < request.numBones ? eyeball.bone : 0];
+}
+
+// The eye's iris projection and glint, before the group that draws the eye (docs 3.5).
 void recordEyeParams(const DrawRequest& request, const HwGroup& group, SubStream& stream) {
     if (group.eyeball < 0 || request.numBones == 0) return;
     const MdlEyeball& eyeball = request.model->eyes[static_cast<size_t>(group.eyeball)].record;
-    const BoneMatrix& bone = request.bones[eyeball.bone >= 0 && eyeball.bone < request.numBones ? eyeball.bone : 0];
-    stream.setEyeParams(computeEyeParams(eyeball, bone, request.context->view.eyeTarget, request.context->config));
+    stream.setEyeParams(computeEyeParams(eyeball, eyeBone(request, eyeball), request.context->view.eyeTarget, request.context->config));
+    if (request.eyeGlints && request.eyeGlints[group.eyeball].texture) stream.setGlint(request.eyeGlints[group.eyeball]);
 }
 
 // The model's meshes, in draw order. In a shadow pass the pass's own material is bound by the caller and the meshes' binds are skipped.
@@ -253,6 +258,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         }
         request->colorStreams = copyToArena(front_, colorStreams.data(), colorStreams.size());
     }
+    prepareEyeGlints(args, request);
     request->slot = front_.reserveOrdered();
 
     ++model->framePins;
@@ -269,6 +275,41 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         if (open_.size() >= batchSize_) flush();
     }
     return true;
+}
+
+// Stock makes the glint of an eye when it draws the eye (0x180024ED0, called from the mesh loop 0x1800101C0), on the game
+// thread, and the draw that follows reads it at once. The draws are recorded later and on other threads, so the glint of every
+// eye the draw shows is made here and the stream carries it to the place of the eye's draw.
+void StudioDrawer::prepareEyeGlints(const DrawArgs& args, DrawRequest* request) {
+    const HardwareModel& model = *request->model;
+    if (!args.eyeGlint || model.eyes.empty() || request->numBones == 0 || (request->context->config.flags & kConfigWireframe)) return;
+    const bool flashlight = std::any_of(request->shadowIsFlashlight, request->shadowIsFlashlight + request->numShadows, [](uint8_t is) { return is != 0; });
+    if (!(request->passes & kPassModel) && !flashlight) return;
+
+    const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(request->lod)];
+    EyeGlintDraw* glints = nullptr;
+    for (int b = 0; b < request->numBinds; ++b) {
+        if (!request->binds[b]) continue;
+        const MeshSpan& span = geometry.meshes[request->meshIds[b]];
+        for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
+            const int eye = geometry.groups[g].eyeball;
+            if (eye < 0) continue;
+            if (!glints) {
+                glints = arenaArray<EyeGlintDraw>(front_, model.eyes.size());
+                std::uninitialized_fill_n(glints, model.eyes.size(), EyeGlintDraw{});
+            }
+            if (glints[eye].texture) continue;
+            const MdlEyeball& eyeball = model.eyes[static_cast<size_t>(eye)].record;
+            GlintJob job;
+            job.eye = computeEyeFrame(eyeball, eyeBone(*request, eyeball), request->context->view.eyeTarget, request->context->config);
+            job.eyeRadius = eyeball.radius;
+            job.view = request->context->view;
+            job.lightCount = request->lighting->lightCount;
+            std::copy_n(request->lighting->lights, job.lightCount, job.lights);
+            glints[eye] = args.eyeGlint->prepare(job, front_, args.glintOptions);
+        }
+    }
+    request->eyeGlints = glints;
 }
 
 void StudioDrawer::setMode(Mode mode) {

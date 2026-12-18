@@ -4,6 +4,7 @@
 #include "vec_math.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -22,6 +23,9 @@ constexpr double kChannelMax = 255.0;
 constexpr float kTableScale = 1023.0f;
 constexpr int kTableLast = 1023;
 constexpr float kIntRange = 2147483648.0f;
+constexpr int kIndefiniteInt = INT_MIN;                         // what cvttss2si answers for a value it cannot convert
+constexpr float kQuadBefore = 2.0f, kQuadAfter = 1.0f;       // the quad spans the pixels from two before to one after the glint's whole pixel
+constexpr float kClipEdge = 0.984375f;                       // one minus half a pixel of the 32 pixel target
 
 constexpr double kGlintRadiusRatio = 0.6666666666666666;        // the glint sits on a sphere of two thirds of the eye's radius
 constexpr float kHalf = 0.5f;
@@ -91,6 +95,14 @@ int linearToChannel(const GlintGamma& gamma, float linear) {
     int index = 0;
     if (scaled > -kIntRange && scaled < kIntRange) index = std::clamp(static_cast<int>(scaled), 0, kTableLast);
     return gamma.fromLinear[index];
+}
+
+// cvttss2si and the double precision floor stock's quad code makes of it: an out of range value or a NaN gives the indefinite integer.
+int truncatedInt(float value) { return value > -kIntRange && value < kIntRange ? static_cast<int>(value) : kIndefiniteInt; }
+
+int flooredInt(float value) {
+    const double wide = value;
+    return wide >= -kIntRange && wide < kIntRange ? static_cast<int>(std::floor(wide)) : kIndefiniteInt;
 }
 
 // A falloff sample: exp(-25 d^2) inside the unit distance, zero outside.
@@ -195,6 +207,40 @@ void renderGlints(const GlintSurface& surface, const GlintGamma& gamma, const Gl
     for (int i = 0; i < count; ++i) drawGlint(surface, gamma, dots[i].x, dots[i].y, dots[i].color);
 }
 
+void buildGlintVertices(const GlintDot* dots, int count, int targetWidth, int targetHeight, GlintVertex* out) {
+    const float width = static_cast<float>(targetWidth), height = static_cast<float>(targetHeight);
+    const float inverseWidth = 1.0f / width, inverseHeight = 1.0f / height;
+    // Clip space of a pixel column or row boundary; rows run downwards.
+    const auto clipX = [&](int pixel) { return static_cast<float>(pixel * 2) * inverseWidth - kClipEdge; };
+    const auto clipY = [&](int pixel) { return static_cast<float>(-pixel * 2) * inverseHeight + kClipEdge; };
+    for (int i = 0; i < count; ++i) {
+        const GlintDot& dot = dots[i];
+        const float centerX = (dot.x + kHalf) * width;
+        const float centerY = (dot.y + kHalf) * height;
+        const float wholeX = static_cast<float>(flooredInt(centerX));
+        const float wholeY = static_cast<float>(flooredInt(centerY));
+        const int left = truncatedInt(wholeX - kQuadBefore), right = truncatedInt(wholeX + kQuadAfter);
+        const int top = truncatedInt(wholeY - kQuadBefore), bottom = truncatedInt(wholeY + kQuadAfter);
+        const float lowX = clipX(left), highX = clipX(right);
+        const float lowY = clipY(top), highY = clipY(bottom);
+
+        const float cornerX[kGlintVerticesPerQuad] = {static_cast<float>(left), static_cast<float>(right), static_cast<float>(right), static_cast<float>(left)};
+        const float cornerY[kGlintVerticesPerQuad] = {static_cast<float>(top), static_cast<float>(top), static_cast<float>(bottom), static_cast<float>(bottom)};
+        const float clip[kGlintVerticesPerQuad][2] = {{lowX, lowY}, {highX, lowY}, {highX, highY}, {lowX, highY}};
+        for (int corner = 0; corner < kGlintVerticesPerQuad; ++corner) {
+            GlintVertex& vertex = out[i * kGlintVerticesPerQuad + corner];
+            vertex.position[0] = clip[corner][0];
+            vertex.position[1] = clip[corner][1];
+            vertex.position[2] = 0.0f;
+            vertex.corner[0] = cornerX[corner];
+            vertex.corner[1] = cornerY[corner];
+            vertex.center[0] = centerX;
+            vertex.center[1] = centerY;
+            std::memcpy(vertex.color, dot.color, sizeof vertex.color);
+        }
+    }
+}
+
 EyeGlint::EyeGlint(TextureService& textures, float textureGamma) : textures_(textures) { buildGlintGamma(textureGamma, &gamma_); }
 
 void EyeGlint::create() {
@@ -223,12 +269,33 @@ void EyeGlint::destroy() {
     }
 }
 
-TextureHandle EyeGlint::textureFor(const GlintJob& job, float pixelWidth, float pixelWidthThreshold, bool alwaysDraw) {
-    if (black_ && !alwaysDraw && pixelWidth < pixelWidthThreshold) return black_;
-    if (!procedural_) return black_;
+EyeGlintDraw EyeGlint::prepare(const GlintJob& job, RenderFront& front, const GlintOptions& options) {
+    if (black_ && !options.alwaysDraw) {
+        // The comparison is stock's, so that a pixel width that is not a number takes the black texture.
+        const float pixelWidth = front.pixelWidthOfSphere(&job.eye.origin.x, job.eyeRadius);
+        if (!(pixelWidth >= options.pixelWidthThreshold)) return {black_};
+    }
     job_ = job;
-    textures_.download(procedural_);
-    return procedural_;
+    if (!options.procedural && renderTarget_ && textures_.drawsGlintTarget()) return prepareTarget(job, front);
+    return prepareImage(job, front);
+}
+
+EyeGlintDraw EyeGlint::prepareTarget(const GlintJob& job, RenderFront& front) {
+    GlintDot dots[kMaxGlints];
+    const int count = buildGlintList(job.eye, job.eyeRadius, job.view, job.lights, job.lightCount, dots, kMaxGlints);
+    if (count == 0) return {black_};
+    auto* vertices = static_cast<GlintVertex*>(front.allocFrameData(sizeof(GlintVertex) * kGlintVerticesPerQuad * static_cast<size_t>(count), alignof(GlintVertex)));
+    buildGlintVertices(dots, count, textures_.width(renderTarget_), textures_.height(renderTarget_), vertices);
+    return {renderTarget_, nullptr, vertices, static_cast<uint32_t>(count)};
+}
+
+EyeGlintDraw EyeGlint::prepareImage(const GlintJob& job, RenderFront& front) {
+    if (!procedural_) return {black_};
+    auto* image = static_cast<uint8_t*>(front.allocFrameData(kGlintImageBytes, alignof(uint32_t)));
+    GlintDot dots[kMaxGlints];
+    const int count = buildGlintList(job.eye, job.eyeRadius, job.view, job.lights, job.lightCount, dots, kMaxGlints);
+    renderGlints({image, kGlintTextureSize, kGlintTextureSize, kGlintTextureSize * kBytesPerPixel}, gamma_, dots, count);
+    return {procedural_, image};
 }
 
 void EyeGlint::fill(uint8_t* bits, int width, int height, int pitchBytes) {

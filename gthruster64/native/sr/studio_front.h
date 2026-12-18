@@ -76,7 +76,10 @@ public:
     const StudioContext& context() const { return context_; }
     size_t shadowCount() const { return shadows_.size(); }
     size_t retiredModels() const { return retired_.pending(); }
+    // Whether the model of a decal list is still loaded (false for a list whose model was unloaded, or for a handle that is not one).
+    bool decalListLoaded(DecalHandle handle) const { const auto list = decalListOf(handle); return list && list->model(); }
     EyeGlint* eyeGlint() { return glint_.get(); }
+    StudioCvars& cvars() { return cvars_; }
 
     bool Connect(CreateInterfaceFn factory) override;
     void Disconnect() override;
@@ -152,6 +155,7 @@ private:
     bool ensureDecalGeometry(HardwareModel& model, const void* studioHdr);
     bool ensureTriangleGeometry(HardwareModel& model, const void* studioHdr);
     void report(const std::string& message) const;
+    void flushUnframedDraws();
 
     ServiceProvider* provider_;
     std::optional<FrontServices> services_;
@@ -161,6 +165,7 @@ private:
     std::optional<ModelBuildService> build_;
     StudioContext context_;
     RetireList retired_;
+    bool inFrame_ = false;                      // between BeginFrame and EndFrame
 
     std::vector<ShadowCaster> shadows_;
     std::unordered_map<void*, std::shared_ptr<DecalList>> decalLists_;

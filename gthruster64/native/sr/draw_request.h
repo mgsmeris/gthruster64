@@ -7,6 +7,7 @@
 #pragma once
 #include "context_block.h"
 #include "decals.h"
+#include "eye_glint.h"
 #include "flex.h"
 #include "lod.h"
 #include "model_build.h"
@@ -47,6 +48,8 @@ struct DrawArgs {
     const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
     int numShadows = 0;
     const ColorMeshInfo* colorMeshes = nullptr;        // a static prop's per vertex lighting, one entry per mesh of the LOD
+    EyeGlint* eyeGlint = nullptr;                      // makes the $glint of the eyes the draw shows; without it they are drawn without one
+    GlintOptions glintOptions;
 };
 
 struct DrawResults {
@@ -74,6 +77,7 @@ struct DrawRequest {
     const uint8_t* shadowIsFlashlight = nullptr;  // one per shadow: 1 draws the model's own materials under the flashlight state
     int numShadows = 0;
     const ColorStream* colorStreams = nullptr;  // one per mesh of the LOD (copies in the frame arena); null when the draw has none
+    const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye is drawn
 };
 
 // Records one draw. Reads only `request`; safe on any thread.
@@ -116,6 +120,7 @@ public:
     size_t draws() const { return draws_; }
 
 private:
+    void prepareEyeGlints(const DrawArgs& args, DrawRequest* request);
     void submit(std::vector<DrawRequest*> batch);
 
     RenderFront& front_;

@@ -73,6 +73,9 @@ struct HardwareModel {
     // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
     int framePins = 0;
     uint64_t lastUseFrame = 0;
+    // Held until the model is unloaded or freed. What keeps a pointer to the model past its unload (a decal list) holds this weakly
+    // and asks it before every use.
+    std::shared_ptr<const void> loaded = std::make_shared<const char>();
 
     explicit HardwareModel(GeometryService* geometryService) : service(geometryService) {}
     HardwareModel(const HardwareModel&) = delete;

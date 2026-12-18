@@ -337,7 +337,7 @@ static void gc_traverse_thread(global_State *g, lua_State *th)
   }
   gc_markobj(g, tabref(th->env));
 #if LUAJIT_GMOD
-  if (gmod_gcoff_busy) {  /* Allocates; the atomic phase does it anyway. */
+  if (g->gmod_gcoffbusy) {  /* Allocates; the atomic phase does it anyway. */
     gc_traverse_frames(g, th);
     return;
   }
@@ -957,8 +957,8 @@ static int gc_step_paced(lua_State *L)
 }
 
 /* -- Steps from a worker thread (gmod_gcoff_*, lj_gmodapi.h) -- */
-
-int gmod_gcoff_busy = 0;  /* The worker is in a step. One worker, one state. */
+/* g->gmod_gcoffbusy is set while the worker steps this state. It belongs to the
+** state: the client's and the server's collectors run on different threads. */
 
 /* Is there work for the worker: marking or sweeping, not their ends? */
 static int gcoff_haswork(global_State *g)
@@ -1003,7 +1003,7 @@ LUA_API int gmod_gcoff_step(lua_State *L)
   global_State *g = G(L);
   size_t done = 0;
   GCSize before = g->gc.total, freed;
-  gmod_gcoff_busy = 1;
+  g->gmod_gcoffbusy = 1;
   while (done < 4096 && gcoff_haswork(g)) {
     size_t cost;
     if (g->gc.state == GCSsweep) {
@@ -1027,7 +1027,7 @@ LUA_API int gmod_gcoff_step(lua_State *L)
   freed = before - g->gc.total;
   g->gmod_gclast -= freed < g->gmod_gclast ? freed : g->gmod_gclast;
   g->gc.threshold -= freed < g->gc.threshold ? freed : g->gc.threshold;
-  gmod_gcoff_busy = 0;
+  g->gmod_gcoffbusy = 0;
   return gcoff_haswork(g);
 }
 

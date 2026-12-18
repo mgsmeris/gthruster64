@@ -3,12 +3,15 @@
 // (0x180023AA0) drawing into a BGRA8888 image through a fake VTF texture, pixel for pixel. The lights, the eyes and the camera
 // are random; stock gets the structures the engine would hand it.
 #include "eye_glint.h"
+#include "sr_fake_a2.h"
 #include "stock_dll.h"
 #include "vec_math.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -239,6 +242,313 @@ void testRegenerator(const StockStudioRender& stock) {
     check(differ == 0 && lit > 500, "the glint images match the stock regenerator pixel for pixel");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The stock eye's use of the glint (0x180024ED0, called by the mesh loop with the eye record, the `$glint` variable and the
+// camera's right, up and origin): which texture `$glint` is set to, and what the texture holds when it is set. The material system
+// is a set of fakes behind the globals of the DLL: the render context, the hardware configuration, the two console variables,
+// the procedural texture (whose Download runs stock's own regenerator on a fake VTF) and a dynamic mesh that keeps the quads the
+// render target path writes. Our side is EyeGlint::prepare on the same eye, lights and camera.
+
+constexpr uint64_t kStockGlintForEye = 0x180024ED0;
+constexpr uint64_t kGlobalMaterialSystem = 0x1807F8928, kGlobalHardwareConfig = 0x1807F8940, kGlobalProceduralTexture = 0x1800AC220;
+constexpr uint64_t kGlobalProceduralCvar = 0x1800AC268, kGlobalAlwaysDrawCvar = 0x1800AC2E8, kRegeneratorObject = 0x1800A8310;
+constexpr size_t kRenderTargetOffset = 0x978, kBlackOffset = 0x980, kMaterialOffset = 0x988;
+constexpr size_t kCvarValueOffset = 0x58, kCvarStringOffset = 0x78, kConfigThresholdOffset = 0x10;
+constexpr size_t kContextSlots = 176, kMeshSlots = 32;
+
+struct FakeObject {
+    const void* const* vtable;
+};
+
+// What the fakes record of one call of the stock function.
+struct StockRun {
+    float pixelWidth = 0.0f;
+    int dxLevel = 98;
+    void* bound = nullptr;                   // the texture handed to `$glint`
+    int bindings = 0;
+    int downloads = 0;
+    std::vector<uint8_t> image;              // the pixels the procedural texture held when it was downloaded
+    // The dynamic mesh of the render target path.
+    int vertexCount = 0, indexCount = 0, draws = 0;
+    std::vector<float> position, corner, center, color;
+    std::vector<uint16_t> indices;
+    int lockedVertices = 0, lockedIndices = 0;
+    const StockStudioRender* stock = nullptr;
+    void* proceduralRegenerator = nullptr;
+} run;
+
+void* __fastcall stubZero(void*) { return nullptr; }
+float __fastcall fakePixelWidth(void*, const void*, float) { return run.pixelWidth; }
+int __fastcall fakeDxLevel(void*) { return run.dxLevel; }
+void* __fastcall fakeBind(void*, void* texture) {
+    run.bound = texture;
+    ++run.bindings;
+    return nullptr;
+}
+int __fastcall fakeActualSize(void*) { return kGlintTextureSize; }
+
+void __fastcall fakeDownload(void*, void*, int) {
+    using StockRegenerate = void (*)(void*, void*, void*, void*);
+    FakeVtf image;
+    image.vtable = fakeVtfTable();
+    run.stock->function<StockRegenerate>(0x180023AA0)(run.proceduralRegenerator, nullptr, &image, nullptr);
+    run.image = image.bits;
+    ++run.downloads;
+}
+
+// A mesh with room for what the render target path writes: positions, three texture coordinate sets and the indices. The strides
+// are the ones the stock code advances its cursors by; MeshDesc_t of the SDK x64 compile (docs/studiorender-rewrite.md 9.1).
+constexpr size_t kDescBytes = 0x108;                                      // sizeof(MeshDesc_t): the builder's own members follow
+constexpr size_t kDescPositionStride = 0, kDescNormalStride = 12, kDescColorStride = 16, kDescTexStride = 24;
+constexpr size_t kDescPositionPointer = 0x58, kDescNormalPointer = 0x70, kDescColorPointer = 0x78, kDescTexPointer = 0x88;
+constexpr size_t kDescIndexPointer = 0xF0, kDescIndexSize = 0x100;
+std::vector<float> meshPosition, meshNormal, meshTex[8];
+std::vector<uint32_t> meshColor;
+std::vector<uint16_t> meshIndices;
+
+void* __fastcall meshLock(void*, int vertices, int indices, uint8_t* desc) {
+    run.lockedVertices = vertices;
+    run.lockedIndices = indices;
+    std::memset(desc, 0, kDescBytes);
+    const auto setInt = [&](size_t offset, int value) { std::memcpy(desc + offset, &value, sizeof value); };
+    const auto setPointer = [&](size_t offset, void* pointer) { std::memcpy(desc + offset, &pointer, sizeof pointer); };
+    const size_t count = static_cast<size_t>(vertices);
+    meshPosition.assign(count * 3, 0.0f);
+    meshNormal.assign(count * 3, 0.0f);
+    meshColor.assign(count, 0u);
+    meshIndices.assign(static_cast<size_t>(indices), 0);
+    setInt(kDescPositionStride, 12);
+    setInt(kDescNormalStride, 12);
+    setInt(kDescColorStride, 4);
+    setPointer(kDescPositionPointer, meshPosition.data());
+    setPointer(kDescNormalPointer, meshNormal.data());
+    setPointer(kDescColorPointer, meshColor.data());
+    for (size_t set = 0; set < 8; ++set) {
+        const size_t floats = set == 2 ? 3 : 2;
+        meshTex[set].assign(count * floats, 0.0f);
+        setInt(kDescTexStride + 4 * set, static_cast<int>(4 * floats));
+        setPointer(kDescTexPointer + 8 * set, meshTex[set].data());
+    }
+    setPointer(kDescIndexPointer, meshIndices.data());
+    desc[kDescIndexSize] = 1;
+    return nullptr;
+}
+
+void* __fastcall meshUnlock(void*, int vertices, int indices, void*) {
+    run.vertexCount = vertices;
+    run.indexCount = indices;
+    run.position.assign(meshPosition.begin(), meshPosition.begin() + vertices * 3);
+    run.corner.assign(meshTex[0].begin(), meshTex[0].begin() + vertices * 2);
+    run.center.assign(meshTex[1].begin(), meshTex[1].begin() + vertices * 2);
+    run.color.assign(meshTex[2].begin(), meshTex[2].begin() + vertices * 3);
+    run.indices.assign(meshIndices.begin(), meshIndices.begin() + indices);
+    return nullptr;
+}
+
+void* __fastcall meshDraw(void*, int, int) {
+    ++run.draws;
+    return nullptr;
+}
+
+struct StockMaterialFakes {
+    const void* contextTable[kContextSlots];
+    const void* systemTable[128];
+    const void* hardwareTable[64];
+    const void* variableTable[32];
+    const void* textureTable[32];
+    const void* proceduralTable[32];
+    const void* meshTable[kMeshSlots];
+    const void* meshSecondTable[kMeshSlots];
+    FakeObject context{contextTable}, system{systemTable}, hardware{hardwareTable}, variable{variableTable};
+    FakeObject target{textureTable}, black{textureTable}, procedural{proceduralTable};
+    struct Mesh {
+        const void* const* vtable;
+        const void* const* second;                           // the object's second base, whose vtable the stock code calls at +8
+    } mesh{meshTable, meshSecondTable};
+    uint8_t cvarProcedural[0x100] = {}, cvarAlwaysDraw[0x100] = {};
+    int material = 0;
+
+    StockMaterialFakes() {
+        for (const void*& slot : contextTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : systemTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : hardwareTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : variableTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : textureTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : proceduralTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : meshTable) slot = reinterpret_cast<const void*>(&stubZero);
+        for (const void*& slot : meshSecondTable) slot = reinterpret_cast<const void*>(&stubZero);
+        contextTable[75] = reinterpret_cast<const void*>(&fakePixelWidth);           // ComputePixelWidthOfSphere (+0x258)
+        hardwareTable[32] = reinterpret_cast<const void*>(&fakeDxLevel);               // GetDXSupportLevel (+0x100)
+        variableTable[14] = reinterpret_cast<const void*>(&fakeBind);                  // SetTextureValue (+0x70)
+        textureTable[3] = reinterpret_cast<const void*>(&fakeActualSize);              // GetActualWidth (+0x18)
+        textureTable[4] = reinterpret_cast<const void*>(&fakeActualSize);              // GetActualHeight (+0x20)
+        proceduralTable[13] = reinterpret_cast<const void*>(&fakeDownload);            // Download (+0x68)
+        meshTable[18] = reinterpret_cast<const void*>(&meshLock);                      // LockMesh (+0x90)
+        meshTable[21] = reinterpret_cast<const void*>(&meshUnlock);                    // UnlockMesh (+0xA8)
+        meshTable[13] = reinterpret_cast<const void*>(&meshDraw);                      // Draw (+0x68)
+        meshTable[11] = reinterpret_cast<const void*>(&stubZero);                      // SetPrimitiveType (+0x58)
+    }
+};
+
+StockMaterialFakes* currentFakes = nullptr;
+void* __fastcall fakeRenderContext(void*) { return &currentFakes->context; }
+void* __fastcall fakeDynamicMesh(void*) { return &currentFakes->mesh; }
+
+// Points the DLL's globals at the fakes for the life of the object.
+class StockGlintEnvironment {
+public:
+    StockGlintEnvironment(const StockStudioRender& stock, StockMaterialFakes* fakes) : stock_(stock), fakes_(fakes) {
+        currentFakes = fakes;
+        fakes->contextTable[54] = reinterpret_cast<const void*>(&fakeDynamicMesh);     // GetDynamicMesh (+0x1B0)
+        fakes->systemTable[98] = reinterpret_cast<const void*>(&fakeRenderContext);    // GetRenderContext (+0x310)
+        run.stock = &stock;
+        run.proceduralRegenerator = stock.function<void*>(kRegeneratorObject);
+        swap(kGlobalMaterialSystem, &fakes->system);
+        swap(kGlobalHardwareConfig, &fakes->hardware);
+        swap(kGlobalProceduralTexture, &fakes->procedural);
+        swap(kGlobalProceduralCvar, fakes->cvarProcedural);
+        swap(kGlobalAlwaysDrawCvar, fakes->cvarAlwaysDraw);
+    }
+    ~StockGlintEnvironment() {
+        for (size_t i = saved_.size(); i-- > 0;) *stock_.function<void**>(saved_[i].first) = saved_[i].second;
+        currentFakes = nullptr;
+    }
+    StockGlintEnvironment(const StockGlintEnvironment&) = delete;
+    StockGlintEnvironment& operator=(const StockGlintEnvironment&) = delete;
+
+private:
+    void swap(uint64_t address, void* replacement) {
+        void** variable = stock_.function<void**>(address);
+        saved_.emplace_back(address, *variable);
+        *variable = replacement;
+    }
+    const StockStudioRender& stock_;
+    StockMaterialFakes* fakes_;
+    std::vector<std::pair<uint64_t, void*>> saved_;
+};
+
+void setCvar(uint8_t* parent, int value) {
+    std::memset(parent, 0, 0x100);
+    std::memcpy(parent + kCvarValueOffset, &value, sizeof value);
+}
+
+// A front that only answers the eye's pixel width and hands out memory.
+class GlintTestFront final : public RenderFront {
+public:
+    OrderedSlot reserveOrdered() override { return 0; }
+    BindToken prepareBind(void*, void*) override { return {}; }
+    float pixelWidthOfSphere(const float*, float) override { return run.pixelWidth; }
+    SubStream* openSubStream(OrderedSlot) override { return nullptr; }
+    void closeSubStream(SubStream*) override {}
+    void* allocFrameData(size_t bytes, size_t alignment) override {
+        memory_.emplace_back(std::make_unique<uint8_t[]>(bytes + alignment));
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(memory_.back().get());
+        return reinterpret_cast<void*>((raw + alignment - 1) & ~(alignment - 1));
+    }
+    uint64_t recordingFrame() const override { return 1; }
+    uint64_t completedFrame() const override { return 0; }
+    void release() { memory_.clear(); }
+
+private:
+    std::vector<std::unique_ptr<uint8_t[]>> memory_;
+};
+
+enum class Bound { Nothing, Black, Procedural, Target };
+
+void testStockEyeGlint(const StockStudioRender& stock) {
+    using StockGlint = void (*)(void*, void*, void*, const void*, const void*, const void*);
+    const StockGlint stockGlint = stock.function<StockGlint>(kStockGlintForEye);
+
+    auto fakes = std::make_unique<StockMaterialFakes>();
+    StockGlintEnvironment environment(stock, fakes.get());
+    fake::FakeTextureService textures;
+    textures.addExisting("vgui/black");
+    EyeGlint glint(textures);
+    glint.create();
+    GlintTestFront front;
+
+    Random random;
+    constexpr int kCases = 6000;
+    size_t kinds[4] = {}, imageDiffer = 0, kindDiffer = 0, quadDiffer = 0, bindingsWrong = 0, targets = 0, procedurals = 0;
+    for (int trial = 0; trial < kCases; ++trial) {
+        StockEyeCase c = makeCase(random, stock);
+        const bool alwaysDraw = random.integer(4) == 0;
+        const bool procedural = random.integer(3) == 0;
+        const bool targetHardware = random.integer(5) != 0;
+        c.config.eyeGlintPixelWidthLodThreshold = random.real(1.0f, 60.0f);
+        std::memcpy(c.context.data(), &c.config, sizeof c.config);
+        run = {};
+        run.stock = &stock;
+        run.proceduralRegenerator = stock.function<void*>(kRegeneratorObject);
+        run.pixelWidth = random.integer(40) == 0 ? std::numeric_limits<float>::quiet_NaN() : random.real(0.0f, 80.0f);
+        run.dxLevel = targetHardware ? 98 : 80;
+        setCvar(fakes->cvarAlwaysDraw, alwaysDraw ? 1 : 0);
+        setCvar(fakes->cvarProcedural, procedural ? 1 : 0);
+        void* const targetObject = &fakes->target;
+        void* const blackObject = &fakes->black;
+        const uint64_t materialObject = reinterpret_cast<uint64_t>(&fakes->material);
+        std::memcpy(c.render.data() + kRenderTargetOffset, &targetObject, sizeof targetObject);
+        std::memcpy(c.render.data() + kBlackOffset, &blackObject, sizeof blackObject);
+        std::memcpy(c.render.data() + kMaterialOffset, &materialObject, sizeof materialObject);
+
+        stockGlint(c.render.data(), c.record.data(), &fakes->variable, c.right, c.up, c.origin);
+
+        Bound stockBound = Bound::Nothing;
+        if (run.bound == blackObject) stockBound = Bound::Black;
+        else if (run.bound == &fakes->procedural) stockBound = Bound::Procedural;
+        else if (run.bound == targetObject) stockBound = Bound::Target;
+        ++kinds[static_cast<int>(stockBound)];
+        bindingsWrong += run.bindings != 1;
+
+        const EyeFrame frame = computeEyeFrame(c.eyeball, c.bones[1], c.target, c.config);
+        GlintJob job;
+        job.eye = frame;
+        job.eyeRadius = c.eyeball.radius;
+        job.view = c.view;
+        job.lightCount = c.lightCount;
+        std::memcpy(job.lights, c.lights, sizeof(LightDesc) * static_cast<size_t>(c.lightCount));
+        textures.glintTarget = targetHardware;
+        const EyeGlintDraw ours = glint.prepare(job, front, {alwaysDraw, procedural, c.config.eyeGlintPixelWidthLodThreshold});
+
+        Bound ourBound = Bound::Nothing;
+        if (ours.texture == glint.blackTexture()) ourBound = Bound::Black;
+        else if (ours.texture == glint.proceduralTexture()) ourBound = Bound::Procedural;
+        else if (ours.texture == glint.renderTarget()) ourBound = Bound::Target;
+        if (ourBound != stockBound) {
+            ++kindDiffer;
+            continue;
+        }
+        if (stockBound == Bound::Procedural) {
+            ++procedurals;
+            imageDiffer += run.downloads != 1 || !ours.image || ours.vertices || std::memcmp(ours.image, run.image.data(), kGlintImageBytes) != 0;
+        } else if (stockBound == Bound::Target) {
+            ++targets;
+            bool same = run.downloads == 0 && run.draws == 1 && ours.vertices && !ours.image && run.vertexCount == static_cast<int>(ours.quadCount) * kGlintVerticesPerQuad &&
+                        run.indexCount == static_cast<int>(ours.quadCount) * kGlintIndicesPerQuad;
+            for (int v = 0; same && v < run.vertexCount; ++v) {
+                const GlintVertex& ourVertex = ours.vertices[v];
+                same = std::memcmp(&run.position[static_cast<size_t>(v) * 3], ourVertex.position, sizeof ourVertex.position) == 0 &&
+                       std::memcmp(&run.corner[static_cast<size_t>(v) * 2], ourVertex.corner, sizeof ourVertex.corner) == 0 &&
+                       std::memcmp(&run.center[static_cast<size_t>(v) * 2], ourVertex.center, sizeof ourVertex.center) == 0 &&
+                       std::memcmp(&run.color[static_cast<size_t>(v) * 3], ourVertex.color, sizeof ourVertex.color) == 0;
+            }
+            static const uint16_t kQuadIndices[kGlintIndicesPerQuad] = {0, 1, 2, 0, 2, 3};
+            for (int i = 0; same && i < run.indexCount; ++i)
+                same = run.indices[static_cast<size_t>(i)] == kQuadIndices[i % kGlintIndicesPerQuad] + kGlintVerticesPerQuad * (i / kGlintIndicesPerQuad);
+            quadDiffer += !same;
+        } else {
+            quadDiffer += run.downloads != 0 || run.draws != 0 || ours.image || ours.vertices;
+        }
+        front.release();
+    }
+    printf("glint binding: %d random eyes against stock 0x180024ED0: bound black %zu, procedural %zu, render target %zu, nothing %zu; %zu bound another texture, %zu procedural images differ, %zu render target quads differ, %zu bound not exactly once\n",
+           kCases, kinds[1], kinds[2], kinds[3], kinds[0], kindDiffer, imageDiffer, quadDiffer, bindingsWrong);
+    check(kinds[1] > 300 && kinds[2] > 300 && kinds[3] > 300, "the random eyes reach the black, the procedural and the render target branches");
+    check(kinds[0] == 0 && bindingsWrong == 0, "stock binds exactly one texture to `$glint` per eye");
+    check(kindDiffer == 0, "the texture `$glint` gets (black, procedural or render target) equals stock's for every eye");
+    check(imageDiffer == 0 && procedurals > 300, "the procedural image downloaded for an eye equals stock's");
+    check(quadDiffer == 0 && targets > 300, "the render target quads (positions, corners, centres, colours, indices) equal stock's");
+}
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -254,6 +564,7 @@ int main(int argc, char** argv) {
     testGamma(stock);
     testList(stock);
     testRegenerator(stock);
+    testStockEyeGlint(stock);
     printf(failures ? "%d glint checks failed\n" : "all glint checks hold\n", failures);
     return failures ? 1 : 0;
 }

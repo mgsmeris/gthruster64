@@ -98,10 +98,18 @@ void StudioRenderFront::BeginFrame() {
     if (glint_) glint_->create();
     if (services_ && services_->cvar) drawer_->setMode(cvars_.queued() ? StudioDrawer::Mode::Parallel : StudioDrawer::Mode::Inline);
     drawer_->releaseFinishedFrames(&retired_);
+    inFrame_ = true;
 }
 
 void StudioRenderFront::EndFrame() {
     if (drawer_) drawer_->flush();
+    inFrame_ = false;
+}
+
+// Stock draws at the call. A draw outside BeginFrame and EndFrame (a model panel, a tool) has no EndFrame behind it to queue its batch,
+// and later draws of the frame in progress must find it queued before them.
+void StudioRenderFront::flushUnframedDraws() {
+    if (!inFrame_) drawer_->flush();
 }
 
 void StudioRenderFront::MatStub(MaterialSystem*) {}
@@ -220,6 +228,8 @@ DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareDat
     args.flags = flags;
     args.passes = passes;
     if (passes & kPassDecals) args.decals = decalListOf(info.decals);
+    args.eyeGlint = glint_.get();
+    args.glintOptions = {cvars_.glintAlwaysDraw(), cvars_.glintProcedural(), context_.current().config.eyeGlintPixelWidthLodThreshold};
     if (passes & kPassShadows) {
         args.shadows = shadows_.data();
         args.numShadows = static_cast<int>(shadows_.size());
@@ -303,6 +313,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     }
     DrawResults drawn;
     drawer_->drawModel(context_, args, &drawn);
+    flushUnframedDraws();
 
     if (accurateTime) {
         drawer_->flush();
@@ -330,6 +341,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     args.lighting = &lighting;
     args.colorMeshes = info.colorMeshes;
     drawer_->drawModel(context_, args, nullptr);
+    flushUnframedDraws();
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
@@ -421,7 +433,8 @@ bool StudioRenderFront::ensureTriangleGeometry(HardwareModel& model, const void*
 void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4* boneToWorld, const void* ray, const Vec3& decalUp,
                                  Material* decalMaterial, float radius, int body, bool noPokethru, int maxLodToDecal, float scaleX, float scaleY) {
     const std::shared_ptr<DecalList> list = decalListOf(handle);
-    if (!list || !boneToWorld || !ray || !ensureDecalGeometry(*list->model(), studioHdr)) return;
+    HardwareModel* model = list ? list->model() : nullptr;   // gone when the model was unloaded under the list
+    if (!model || !boneToWorld || !ray || !ensureDecalGeometry(*model, studioHdr)) return;
     // Ray_t keeps its start and delta as two 16-byte aligned vectors at its beginning (the SDK x64 layout).
     const float* rayVectors = static_cast<const float*>(ray);
     DecalOp op;
@@ -439,7 +452,7 @@ void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4*
     op.scaleX = scaleX;
     op.scaleY = scaleY;
     op.bones = asBones(boneToWorld);
-    op.numBones = list->model()->numBones;
+    op.numBones = model->numBones;
     decals_.add(*list, op, context_.current().config.maxDecalsPerModel);
 }
 

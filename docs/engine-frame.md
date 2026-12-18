@@ -292,9 +292,8 @@ Both are calls of the same pool slot 0x58 (`YieldWait(CJob**, 1, true, -1)`), so
   1. that the server job never enters the client state (on a listen server both DLLs live in one process; no such path was found, none was ruled out);
   2. the inline pool jobs of section 5: here the job the game thread waits for is the server frame itself, and while it is still queued
      `YieldWait` can run the whole server frame on the game thread;
-  3. one process-wide variable of our LuaJIT build is shared by the two states: `gmod_gcoff_busy` (lj_gc.c) is set by the collector while it
-     steps the client state and read by `gc_traverse_thread` of any state, so the server's own collector skips `lj_state_shrinkstack` meanwhile.
-     Harmless in effect, but a data race between the two threads; it should become a field of the global state.
+  3. (done) the collector's busy flag, `gmod_gcoffbusy`, is a field of each global state, so the server's collector never sees the
+     client's; `gcassert` runs two states collecting at once for it.
   So it has its own switch, `async_server_idle`, default 0, apart from `render_queue_idle` and `render_wait_idle`; the first check is a listen server
   with Lua on both sides.
 

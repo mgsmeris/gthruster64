@@ -688,6 +688,7 @@ typedef struct global_State {
   uint8_t gmod_udunsorted;	/* The walk's list is not newest first. */
   uint8_t gmod_udmark;	/* Marking from what is to be finalized (atomic). */
   uint8_t gmod_swplain;	/* GCSsweep: the cursor is on gmod_udplain. */
+  uint8_t gmod_gcoffbusy;	/* The worker is inside gmod_gcoff_step of this state. */
   GCRef gmod_udplain;	/* Userdata that cannot need a finalizer. */
   uint64_t gmod_udseq;	/* Userdata made so far. */
   uint64_t gmod_udmoved, gmod_udback;	/* Kept off the walk; put on it by a search. */

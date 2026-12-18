@@ -14,7 +14,7 @@ cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cp
 echo built modeltest
 cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
 echo built asynctest
-cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\decals.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\eye_glint.cpp sr\lighting.cpp sr\decals.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
 echo built drawtest
 cl %SR_FLAGS% sr\fronttest.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
 echo built fronttest

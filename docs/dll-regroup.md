@@ -46,7 +46,7 @@ The VPK reader of the textures and the material tests moved to the generalised p
    ported programs come from the pack; the fallback list in `g64shaders.md` stays on the stock shaders until ported.
    The renderer must honour `PassState::gammaTarget` (DecalModulate) first.
 4. **Studiorender in the renderer.** Once (1) exists, the drawer records into the renderer's command stream directly
-   instead of the A2 sub-stream API (`sr/a2_api.h`); the eye glint (`EyeGlint::textureFor`) needs that ordered
+   instead of the A2 sub-stream API (`sr/a2_api.h`); the eye glint (`SubStream::setGlint`) needs that ordered
    command path (`studiorender-rewrite.md`).
 
 5. **One core.** `materialsystem.dll` and the texture test compile `core/g64core.cpp` into themselves (the material
