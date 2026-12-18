@@ -5,6 +5,10 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace conform {
 
@@ -92,25 +96,88 @@ inline R vcall(void* obj, int slot, A... a) {
     return reinterpret_cast<F>((*reinterpret_cast<void***>(obj))[slot])(obj, a...);
 }
 
-// Layout of the SDK's CUtlBuffer on x64 (tier1/utlbuffer.h, utlmemory.h, byteswap.h). The covered slots
-// ReadFile/WriteFile receive a reference to one; we only touch the fields below, so the contents
-// can be recorded and rebuilt without linking tier0. Not verified against GMod's own build of the class
-// (static_assert only checks our reading of the SDK).
+// CUtlBuffer as GMod x64 lays it out, 64 bytes (docs/gmod-filesystem.md, section 6; checked in the stock disassembly).
+// The covered slots ReadFile/WriteFile receive a reference to one. We touch only the fields below, so the contents can
+// be recorded and rebuilt without linking tier0. The stock code calls both overflow functions unconditionally, so a
+// buffer handed to it needs real ones: UtlBufHost below provides them.
 struct UtlBuf {
-    unsigned char* mem;     // CUtlMemory::m_pMemory
-    int  alloc;             // m_nAllocationCount
-    int  grow;              // m_nGrowSize (-1 = external memory, never grown)
-    int  get, put;
-    unsigned char error, flags, reserved, pad0;
-    int  tab, maxPut, offset;
-    void* getFn[1];         // member function pointers (8 bytes each on single inheritance)
-    void* putFn[1];
-    unsigned int byteswap;
-    unsigned int pad1;
+    // CUtlBuffer's overflow member functions are non-virtual, which MSVC stores as the plain code address and
+    // calls with the buffer as `this`. `size` is the number of bytes wanted at the put position, or a
+    // negative value from SeekPut, which announces its target as -newPut - 1.
+    using OverflowFunc = bool (*)(UtlBuf* self, int size);
+
+    enum Flags : unsigned char { kText = 0x1, kExternalGrowable = 0x2, kContainsCrlf = 0x4, kReadOnly = 0x8 };
+    enum Errors : unsigned char { kPutOverflow = 0x1, kGetOverflow = 0x2 };
+
+    unsigned char* mem;          // +0x00 CUtlMemory::m_pMemory
+    int alloc;                   // +0x08 m_nAllocationCount
+    int grow;                    // +0x0C m_nGrowSize (negative: external memory, not grown by the memory object)
+    int get;                     // +0x10
+    int put;                     // +0x14
+    unsigned char error;         // +0x18
+    unsigned char flags;         // +0x19
+    unsigned char reserved[2];   // +0x1A
+    int tab;                     // +0x1C
+    int maxPut;                  // +0x20, kUtlMaxPutUnset until the first put
+    int offset;                  // +0x24
+    OverflowFunc getOverflow;    // +0x28
+    OverflowFunc putOverflow;    // +0x30
+    unsigned int byteswap;       // +0x38 CByteswap
+    unsigned int padding;        // +0x3C
+
     int tellMaxPut() const { return put > maxPut ? put : maxPut; }
+    bool isGrowable() const { return grow >= 0 || (flags & kExternalGrowable) != 0; }
 };
-static_assert(sizeof(UtlBuf) == 64, "UtlBuf size");
-static_assert(offsetof(UtlBuf, get) == 16 && offsetof(UtlBuf, flags) == 25 && offsetof(UtlBuf, tab) == 28 &&
-              offsetof(UtlBuf, getFn) == 40, "UtlBuf layout");
+static_assert(sizeof(UtlBuf) == 64, "CUtlBuffer size");
+static_assert(offsetof(UtlBuf, mem) == 0x00 && offsetof(UtlBuf, alloc) == 0x08 && offsetof(UtlBuf, grow) == 0x0C &&
+              offsetof(UtlBuf, get) == 0x10 && offsetof(UtlBuf, put) == 0x14 && offsetof(UtlBuf, error) == 0x18 &&
+              offsetof(UtlBuf, flags) == 0x19 && offsetof(UtlBuf, tab) == 0x1C && offsetof(UtlBuf, maxPut) == 0x20 &&
+              offsetof(UtlBuf, offset) == 0x24 && offsetof(UtlBuf, getOverflow) == 0x28 &&
+              offsetof(UtlBuf, putOverflow) == 0x30 && offsetof(UtlBuf, byteswap) == 0x38, "CUtlBuffer layout");
+
+// A buffer over memory the harness owns, with the overflow functions of the SDK's CUtlBuffer (tier1/utlbuffer.cpp):
+// putting past the end grows a growable buffer and fails on a fixed one; the get overflow always fails.
+// Growing moves the contents into storage owned here; a block the called code allocated for itself
+// (the stock DLL's EnsureCapacity does) is left to that code, so the harness never frees what it did not allocate.
+// The object must outlive the calls that use it and is not copied: the DLL under test holds its address.
+class UtlBufHost : public UtlBuf {
+public:
+    // `contents` are the first bytes of the buffer; put and get stay at 0 for the caller to set.
+    UtlBufHost(unsigned char bufferFlags, std::string_view contents, bool growable)
+        : UtlBuf{}, storage_(contents.begin(), contents.end()) {
+        mem = storage_.data();
+        alloc = static_cast<int>(storage_.size());
+        grow = kUtlMemoryExternal;
+        maxPut = kUtlMaxPutUnset;
+        flags = static_cast<unsigned char>(bufferFlags | (growable ? kExternalGrowable : 0));
+        getOverflow = &getOverflowFail;
+        putOverflow = &growForPut;
+    }
+    UtlBufHost(const UtlBufHost&) = delete;
+    UtlBufHost& operator=(const UtlBufHost&) = delete;
+
+private:
+    static bool getOverflowFail(UtlBuf*, int) { return false; }
+
+    // CUtlBuffer::PutOverflow: room for `size` bytes at the put position.
+    static bool growForPut(UtlBuf* self, int size) {
+        if (!self->isGrowable()) return false;
+        const int64_t needed = static_cast<int64_t>(self->put) - self->offset + size;
+        if (self->alloc >= needed) return true;
+        int64_t capacity = self->alloc > 0 ? self->alloc : 1;
+        while (capacity < needed) capacity *= 2;
+        if (capacity > INT32_MAX) return false;
+        auto& host = *static_cast<UtlBufHost*>(self);
+        std::vector<unsigned char> grown(static_cast<size_t>(capacity));
+        if (self->mem && self->alloc > 0) std::memcpy(grown.data(), self->mem, static_cast<size_t>(self->alloc));
+        host.storage_ = std::move(grown);
+        self->mem = host.storage_.data();
+        self->alloc = static_cast<int>(capacity);
+        self->grow = 0;   // the memory is no longer external
+        return true;
+    }
+
+    std::vector<unsigned char> storage_;
+};
 
 } // namespace conform

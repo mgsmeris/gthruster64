@@ -7,8 +7,8 @@
 // 2. The interface shape: 144 + 17 slots, the not-yet-implemented ones fail loudly and identifiably.
 // 3. Conformance: one scenario is recorded against the stock DLL with the conformance harness
 //    (conform/fstrace.h), replayed against ours (conform/fsreplay.h) and must show no difference.
-//    ReadFile and WriteFile are compared directly instead, in the second half of testConformance: the stock DLL
-//    calls CUtlBuffer's overflow function, which the harness' buffer does not provide.
+//    ReadFile and WriteFile are part of it, with the harness' buffer (conform::UtlBufHost); the second half of
+//    testConformance also compares them directly, which shows the buffer fields the replay does not look at.
 //
 // Exit code 0: everything passed.
 #include "abi.h"
@@ -1025,6 +1025,25 @@ void runScenario(const Api& api, const Tree& tree) {
     }
     api.sizeOf("conform_text.txt", "WRITE");
 
+    // CUtlBuffer calls: growable and fixed buffers, a text buffer, a missing file, and files written from buffers.
+    for (const char* name : {"bin.dat", "crlf.txt", "a.txt", "empty.txt", "missing.txt", "models/a.mdl"}) {
+        conform::UtlBufHost growing(0, {}, true);
+        api.callBase<bool>(baseslot::ReadFile, name, "GAME", static_cast<conform::UtlBuf*>(&growing), 0, 0, AllocFunc{});
+        conform::UtlBufHost text(conform::UtlBuf::kText, std::string(5, 'x'), true);
+        text.put = 5;
+        api.callBase<bool>(baseslot::ReadFile, name, "GAME", static_cast<conform::UtlBuf*>(&text), 10, 3, AllocFunc{});
+        conform::UtlBufHost fixed(0, std::string(8192, '\0'), false);
+        api.callBase<bool>(baseslot::ReadFile, name, "GAME", static_cast<conform::UtlBuf*>(&fixed), 0, 0, AllocFunc{});
+    }
+    conform::UtlBufHost binaryOut(0, std::string_view("abc\0def\xff", 7), false);
+    binaryOut.put = binaryOut.alloc;
+    api.callBase<bool>(baseslot::WriteFile, "conform_buffer.bin", "WRITE", static_cast<conform::UtlBuf*>(&binaryOut));
+    conform::UtlBufHost textOut(conform::UtlBuf::kText, "x\ny\n", false);
+    textOut.put = textOut.alloc;
+    api.callBase<bool>(baseslot::WriteFile, "conform_buffer.txt", "WRITE", static_cast<conform::UtlBuf*>(&textOut));
+    conform::UtlBufHost readBack(0, {}, true);
+    api.callBase<bool>(baseslot::ReadFile, "conform_buffer.bin", "WRITE", static_cast<conform::UtlBuf*>(&readBack), 0, 0, AllocFunc{});
+
     api.callMain<bool>(slot::RemoveSearchPath, tree.second.c_str(), "GAME");
     api.callMain<bool>(slot::RemoveSearchPath, tree.second.c_str(), "GAME");
     api.exists("only2.txt", "GAME");
@@ -1075,7 +1094,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
     }
 
     // The scenario's own output files must not exist when the same scenario runs again on our DLL.
-    for (const char* produced : {"conform_out.bin", "conform_text.txt"}) fs::remove(fs::path(tree.writeDir) / produced);
+    for (const char* produced : {"conform_out.bin", "conform_text.txt", "conform_buffer.bin", "conform_buffer.txt"}) fs::remove(fs::path(tree.writeDir) / produced);
 
     conform::Trace trace;
     if (!trace.loadFile(tracePath.c_str())) {

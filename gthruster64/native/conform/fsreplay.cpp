@@ -3,7 +3,7 @@
 //
 //   conformtest --dll <filesystem_stdio.dll> --trace <file.gtrace> [--max-diffs N] [--skip-writes] [--init]
 //   conformtest --dll <filesystem_stdio.dll> --probe       (what can be initialised outside the game)
-//   conformtest --dll <filesystem_stdio.dll> --record <file.gtrace>   (record a read-only smoke scenario through the proxy)
+//   conformtest --dll <filesystem_stdio.dll> --record <file.gtrace>   (record a smoke scenario through the proxy; writes two small files to a folder in %TEMP%)
 //   conformtest --dump <file.gtrace>                       (list the records)
 //
 // Exit code: 0 = no differences, 1 = differences, 2 = could not run.
@@ -11,6 +11,7 @@
 #include "fsreplay.h"
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -36,6 +37,7 @@ void* nullFactory(const char*, int* rc) { if (rc) *rc = 1; return nullptr; }
 void doConnect(SehCtx* c) { c->ret = vcall<bool>(c->a, M_Connect, (void*)&nullFactory); }
 void doInit(SehCtx* c) { c->ret = (int)vcall<int>(c->a, M_Init); }
 constexpr int kAddToTail = 1;   // SearchPathAdd_t PATH_ADD_TO_TAIL
+constexpr const char* kScratchPathId = "CONFORM_SCRATCH";   // where the recorded scenario writes its files
 void doAddSearchPath(SehCtx* c) { vcall<void>(c->a, M_AddSearchPath, (const char*)c->b, (const char*)c->c, kAddToTail); }
 void doFileExists(SehCtx* c) { c->ret = vcall<bool>(c->a, B_FileExists, (const char*)c->b, (const char*)c->c); }
 void doRelativePathToFullPath(SehCtx* c) {
@@ -122,13 +124,56 @@ int cmdProbe(const std::string& dll) {
     return 0;
 }
 
-// Read-only calls on the DLL's own directory, so the trace can be recorded on any machine that has the DLL.
-// ReadFile / WriteFile are left out: the stock DLL faults on a CUtlBuffer laid out as in the SDK (see the report).
-void runSmokeScenario(void* fsMain, void* fsBase, const std::string& searchDir, const std::string& probeFile) {
+// ReadFile and WriteFile through CUtlBuffers the stock code can call the overflow functions of (UtlBufHost).
+// A fixed buffer that is too small is left out: the stock DLL ends the process there.
+void runBufferScenario(void* fsBase, const std::string& probeFile) {
+    constexpr int kUnlimited = 0;
+    constexpr int kProbeBytes = 4096;   // the first bytes of the DLL; its whole size would fill the trace
+    constexpr int kPayloadBytes = 100;
+    constexpr unsigned char kBinary = 0;
+    const auto readInto = [&](UtlBufHost& buffer, const char* name, const char* pathId, int maxBytes, int startingByte) {
+        vcall<bool>(fsBase, B_ReadFile, name, pathId, static_cast<UtlBuf*>(&buffer), maxBytes, startingByte, static_cast<void*>(nullptr));
+    };
+    const auto writeFrom = [&](UtlBufHost& buffer, const char* name) {
+        vcall<bool>(fsBase, B_WriteFile, name, kScratchPathId, static_cast<UtlBuf*>(&buffer));
+    };
+
+    UtlBufHost growing(kBinary, {}, true);
+    readInto(growing, probeFile.c_str(), "MOD", kProbeBytes, 0);
+    UtlBufHost windowed(kBinary, {}, true);
+    readInto(windowed, probeFile.c_str(), "MOD", 300, 16);
+    UtlBufHost appending(kBinary, std::string(8, 'x'), true);
+    appending.put = 8;
+    readInto(appending, probeFile.c_str(), "MOD", kProbeBytes, 0);
+    UtlBufHost text(UtlBuf::kText, {}, true);
+    readInto(text, probeFile.c_str(), "MOD", 200, 0);
+    UtlBufHost fixed(kBinary, std::string(kProbeBytes, '\0'), false);
+    readInto(fixed, probeFile.c_str(), "MOD", kPayloadBytes, 0);
+    UtlBufHost missing(kBinary, {}, true);
+    readInto(missing, "no_such_file.bin", "MOD", kUnlimited, 0);
+
+    std::string payload(kPayloadBytes, '\0');
+    for (int i = 0; i < kPayloadBytes; ++i) payload[static_cast<size_t>(i)] = static_cast<char>(i * 7 + 3);
+    UtlBufHost binaryOut(kBinary, payload, false);
+    binaryOut.put = kPayloadBytes;
+    writeFrom(binaryOut, "conform_write.bin");
+    UtlBufHost textOut(UtlBuf::kText, "first line\nsecond line\n", false);
+    textOut.put = static_cast<int>(textOut.alloc);
+    writeFrom(textOut, "conform_write.txt");
+    UtlBufHost binaryBack(kBinary, {}, true);
+    readInto(binaryBack, "conform_write.bin", kScratchPathId, kUnlimited, 0);
+    UtlBufHost textBack(UtlBuf::kText, {}, true);
+    readInto(textBack, "conform_write.txt", kScratchPathId, kUnlimited, 0);
+}
+
+// Read-only calls on the DLL's own directory, so the trace can be recorded on any machine that has the DLL,
+// then the buffer calls, which write two small files to `scratchDir`.
+void runSmokeScenario(void* fsMain, void* fsBase, const std::string& searchDir, const std::string& probeFile, const std::string& scratchDir) {
     constexpr int kPathBufferChars = 1024;
     constexpr int kReadBytes = 64;
     constexpr int kSeekFromStart = 0;
     vcall<void>(fsMain, M_AddSearchPath, searchDir.c_str(), "MOD", kAddToTail);
+    vcall<void>(fsMain, M_AddSearchPath, scratchDir.c_str(), kScratchPathId, kAddToTail);
     vcall<bool>(fsBase, B_FileExists, probeFile.c_str(), "MOD");
     vcall<bool>(fsBase, B_FileExists, "no_such_file.bin", "MOD");
     vcall<unsigned>(fsBase, B_SizeName, probeFile.c_str(), "MOD");
@@ -154,6 +199,7 @@ void runSmokeScenario(void* fsMain, void* fsBase, const std::string& searchDir, 
          entry = vcall<const char*>(fsMain, M_FindNext, findHandle))
         vcall<bool>(fsMain, M_FindIsDirectory, findHandle);
     vcall<void>(fsMain, M_FindClose, findHandle);
+    runBufferScenario(fsBase, probeFile);
     vcall<bool>(fsMain, M_IsSteam);
 }
 
@@ -162,10 +208,15 @@ int cmdRecord(const std::string& dll, const char* tracePath) {
     if (!loadTarget(dll, target)) { fprintf(stderr, "target: %s\n", target.err.c_str()); return 2; }
     SehCtx init{}; init.a = target.fsMain;
     if (sehRun(doConnect, &init) || sehRun(doInit, &init)) { fprintf(stderr, "Connect/Init raised an exception\n"); return 2; }
+    // The replay adds the same path, so it must exist and stay.
+    const std::filesystem::path scratchDir = std::filesystem::temp_directory_path() / "gthruster64_conform";
+    std::error_code created;
+    std::filesystem::create_directories(scratchDir, created);
+    if (created) { fprintf(stderr, "cannot create %s\n", scratchDir.string().c_str()); return 2; }
     Writer writer;
     if (!writer.openFile(tracePath)) { fprintf(stderr, "cannot write %s\n", tracePath); return 2; }
     const auto proxy = createProxy(target.fsMain, target.fsBase, &writer);
-    runSmokeScenario(proxy->mainIface(), proxy->baseIface(), dirOf(dll), fileOf(dll));
+    runSmokeScenario(proxy->mainIface(), proxy->baseIface(), dirOf(dll), fileOf(dll), scratchDir.string());
     writer.close();
     printf("recorded %llu calls to %s\n", static_cast<unsigned long long>(writer.count()), tracePath);
     return 0;

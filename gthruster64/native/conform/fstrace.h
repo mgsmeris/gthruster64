@@ -103,12 +103,15 @@ inline bool FileExists(void* self, const char* name, const char* pid) {
 typedef void* (*FSAllocFunc)(const char*, unsigned);
 inline bool ReadFile(void* self, const char* name, const char* path, UtlBuf* buf, int nMax, int nStart, FSAllocFunc alloc) {
     Proxy* p = fromBase(self); uint64_t q = p->w->begin();
-    int putBefore = buf->put;
+    const int putBefore = buf->put;
+    const unsigned char flagsBefore = buf->flags;
+    const bool growable = buf->isGrowable();
+    const int capacityBefore = buf->alloc;
     bool r = vcall<bool>(p->realBase, B_ReadFile, name, path, buf, nMax, nStart, alloc);
     int putAfter = buf->put;
     int n = (buf->mem && putAfter > putBefore) ? putAfter - putBefore : 0;
     Rec c(q, CODE_BASE | B_ReadFile);
-    c.s(name).s(path).i(nMax).i(nStart).i(alloc != nullptr).i(buf->flags).i(putBefore).i(r).i(putAfter)
+    c.s(name).s(path).i(nMax).i(nStart).i(alloc != nullptr).i(flagsBefore).i(growable).i(capacityBefore).i(putBefore).i(r).i(putAfter)
      .b(buf->mem ? buf->mem + putBefore : nullptr, n);
     p->w->commit(c);
     return r;

@@ -106,10 +106,12 @@ static bool f_ReadFile(void* s, const char* name, const char*, UtlBuf* b, int nM
     Fake* f = FB(s); auto it = f->files.find(name);
     if (it == f->files.end()) return false;
     int n = (int)it->second.size() - nStart; if (n < 0) n = 0; if (nMax > 0 && n > nMax) n = nMax;
-    if (!b->mem || b->alloc - b->put < n) return false;
+    // like the stock DLL, the room is made through the buffer's own overflow function
+    if (b->alloc - b->put < n && (!b->putOverflow(b, n) || b->alloc - b->put < n)) { b->error |= UtlBuf::kPutOverflow; return false; }
     memcpy(b->mem + b->put, it->second.data() + nStart, n);
     if (f->m(X_ReadFile) && n > 0) b->mem[b->put] ^= 0x40;
     b->put += n;
+    if (b->put > b->maxPut) b->maxPut = b->put;
     return true;
 }
 static bool f_WriteFile(void* s, const char* name, const char*, UtlBuf* b) {
@@ -307,16 +309,30 @@ static std::string scenario(Iface fs) {
     vcall<void>(M, M_FindClose, fh);
     e = vcall<const char*>(M, M_FindFirst, "empty/*", &fh); logf(L, "findfirst-none %s", S(e));
 
-    // CUtlBuffer paths
-    unsigned char mem[256]; memset(mem, 0, sizeof mem);
-    UtlBuf ub; memset(&ub, 0, sizeof ub); ub.mem = mem; ub.alloc = 256; ub.grow = -1; ub.maxPut = -1;
-    bool ok = vcall<bool>(B, B_ReadFile, "cfg/a.txt", "GAME", &ub, 0, 0, (void*)nullptr);
-    logf(L, "readfile %d put %d %s", ok, ub.put, hexs(mem, ub.put).c_str());
-    UtlBuf ub2; memset(&ub2, 0, sizeof ub2); ub2.mem = mem + 100; ub2.alloc = 100; ub2.grow = -1; ub2.maxPut = -1;
-    ok = vcall<bool>(B, B_ReadFile, "cfg/a.txt", "GAME", &ub2, 5, 3, (void*)nullptr); logf(L, "readfile-part %d put %d", ok, ub2.put);
-    UtlBuf wb; memset(&wb, 0, sizeof wb); wb.mem = (unsigned char*)"written by test"; wb.alloc = 15; wb.grow = -1; wb.put = 15; wb.maxPut = -1; wb.flags = 1;
-    logf(L, "writefile %d", vcall<bool>(B, B_WriteFile, "out/wf.txt", "GAME", &wb));
+    // CUtlBuffer paths: a growable buffer that starts empty, one that has bytes already, a fixed one that fits and one that does not
+    auto readInto = [&](const char* label, UtlBufHost& buffer, const char* file, int nMax, int nStart) {
+        const bool ok = vcall<bool>(B, B_ReadFile, file, "GAME", static_cast<UtlBuf*>(&buffer), nMax, nStart, (void*)nullptr);
+        logf(L, "%s %d put %d maxput %d error %d %s", label, ok, buffer.put, buffer.maxPut, buffer.error, hexs(buffer.mem, buffer.put).c_str());
+    };
+    UtlBufHost growing(0, {}, true);
+    readInto("readfile-grow", growing, "cfg/a.txt", 0, 0);
+    UtlBufHost filled(UtlBuf::kText, std::string(8, 'x'), true);
+    filled.put = 8;
+    readInto("readfile-append", filled, "maps/test.bsp", 300, 10);
+    UtlBufHost fixed(0, std::string(256, '\0'), false);
+    readInto("readfile-fixed", fixed, "cfg/a.txt", 0, 0);
+    UtlBufHost part(0, std::string(100, '\0'), false);
+    readInto("readfile-part", part, "cfg/a.txt", 5, 3);
+    UtlBufHost tooSmall(0, std::string(10, '\0'), false);
+    readInto("readfile-toosmall", tooSmall, "maps/test.bsp", 0, 0);
+    UtlBufHost missing(0, {}, true);
+    readInto("readfile-missing", missing, "nope.txt", 0, 0);
+    UtlBufHost wb(UtlBuf::kText, "written by test", false);
+    wb.put = 15;
+    logf(L, "writefile %d", vcall<bool>(B, B_WriteFile, "out/wf.txt", "GAME", static_cast<UtlBuf*>(&wb)));
     logf(L, "size-wf %u", vcall<unsigned>(B, B_SizeName, "out/wf.txt", "GAME"));
+    UtlBufHost back(0, {}, true);
+    readInto("readfile-back", back, "out/wf.txt", 0, 0);
     void* pb = nullptr;
     int rn = vcall<int>(M, M_ReadFileEx, "cfg/b.txt", "GAME", &pb, true, false, 0, 0, (void*)nullptr);
     logf(L, "readfileex %d %s", rn, pb ? hexs(pb, rn + 1).c_str() : "(null)"); free(pb);
@@ -374,9 +390,11 @@ int main() {
         Fake* g2 = makeFake(0);
         ReplayOpts o; o.skipWrites = true;
         ReplayResult r2 = replay(t, &g2->vptrMain, &g2->vptrBase, o);
-        // the skipped write leaves out/w.txt and out/wf.txt absent, so the two later Size(name) calls on them differ by design
-        CHECK(r2.diffs == 2 && r2.skippedOther > 0, "skip-writes replay: %zu differences, %zu skipped", r2.diffs, r2.skippedOther);
-        for (const std::string& line : r2.lines) CHECK(line.find("Size(name)") != std::string::npos, "unexpected difference: %s", line.c_str());
+        // the skipped writes leave out/w.txt and out/wf.txt absent, so the two later Size(name) calls on them and the
+        // ReadFile of out/wf.txt (ret, put and data) differ by design
+        CHECK(r2.diffs == 5 && r2.skippedOther > 0, "skip-writes replay: %zu differences, %zu skipped", r2.diffs, r2.skippedOther);
+        for (const std::string& line : r2.lines)
+            CHECK(line.find("Size(name)") != std::string::npos || line.find("ReadFile") != std::string::npos, "unexpected difference: %s", line.c_str());
         CHECK(g2->files.count("out/w.txt") == 0, "skip-writes still wrote");
     }
     // 3a. deliberately wrong fake (all mutations)
