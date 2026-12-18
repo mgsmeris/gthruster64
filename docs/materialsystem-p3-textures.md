@@ -26,7 +26,7 @@ Everything else is our own design.
 
 - The thumbnail is read and kept CPU-side (for `GetLowResColorSample` and `GetResourceData`) but not uploaded to the GPU. The mips of at most 32 pixels follow the header in one ranged read instead.
 - `P8` is refused (a VTF carries no palette). `IMAGE_FORMAT_DEFAULT` (-2) in `IVTFTexture::Init` is taken as RGBA32323232F (inferred).
-- `ATI2N` is read as (second block, first block, 1, 1), as `sa12` does; `d12fmt.h` used the identity mapping. The two must be reconciled by whoever owns `sa12`.
+- `ATI2N` is read as (second block, first block, 1, 1), as `sa12` does; `d12fmt.h` reads it the same way. `ATI1N` reads (r, 0, 0, 1) in `sa12` (BC4's own mapping, tested against the Direct3D 9 expectation in sa12test) and now in `d12fmt.h` too; it was (r, r, r, r) there, which is not what Direct3D 9 gives (unverified against the stock driver: the Direct3D 10 and Mesa Nine / DXVK behaviour is taken).
 - `Unserialize`, `Serialize`, `GenerateSpheremap`, `GenerateHemisphereMap`, `FixCubemapFaceOrientation`, `PostProcess`, `MatchCubeMapBorders` are not implemented (tool-only; they log once and leave the texture unchanged). `ITexture::SaveToFile` and `ForceLODOverride` log and do nothing.
 - Cubemap face count rule: 6 faces, or 7 when the version is below 7.5 and `firstFrame != 0xFFFF`. On the installed game (30 cubemaps) the file size fits exactly the faces this rule gives in every case.
 
