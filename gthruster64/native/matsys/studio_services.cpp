@@ -235,7 +235,9 @@ void StudioServices::createGeometryOnRenderThread(void* executor, void* argument
     auto* geometry = static_cast<Geometry*>(argument);
     RenderContext& context = *static_cast<RenderContext*>(executor);
     const sr::GeometryDesc& desc = geometry->desc;
-    IMesh* mesh = context.createStaticMeshRecorded(static_cast<VertexFormat_t>(desc.layout.format), kGeometryBudgetGroup);
+    // The packed blob has the vertex size its format gives; without the exact-format flag the shader API rounds a vertex over 16 bytes up to 16.
+    const VertexFormat_t format = static_cast<VertexFormat_t>(desc.layout.format) | VERTEX_FORMAT_USE_EXACT_FORMAT;
+    IMesh* mesh = context.createStaticMeshRecorded(format, kGeometryBudgetGroup);
     mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
     MeshDesc_t locked;
     mesh->LockMesh(static_cast<int>(desc.vertexCount), static_cast<int>(desc.indexCount), locked);
