@@ -110,11 +110,12 @@ void removeLineBreaks(std::string& text) {
 }
 
 // For a legacy item: its file is opened and the packing time in its header compared with the time Steam reports.
-void checkLegacyFile(AddonObject* self, SubscriptionRecord& record, uint32_t steamTime) {
+// True when the cached file was found; a missing file leaves the mount state alone, as in the stock code.
+bool checkLegacyFile(AddonObject* self, SubscriptionRecord& record, uint32_t steamTime) {
     FileSystem& files = *self->state->files;
     std::unique_ptr<FileObject> file = files.open(record.cachePath.c_str(), "rb", kModPathId);
     if (!file) file = files.open(record.cachePath.c_str(), "rb", nullptr);
-    if (!file) return;
+    if (!file) return false;
     record.flagB5 = 1;
     uint32_t packedAt = 0;
     file->seek(kGmaTimestampOffset, SeekOrigin::Head);
@@ -123,6 +124,7 @@ void checkLegacyFile(AddonObject* self, SubscriptionRecord& record, uint32_t ste
         Msg("Legacy addon update available! [%s] (US: %u != THEM: %u)\n[%s]\n", record.name.c_str(), packedAt, steamTime, record.cachePath.c_str());
         record.flagB4 = 1;
     }
+    return true;
 }
 
 }   // namespace
@@ -196,8 +198,7 @@ void addonAddFromDetails(AddonObject* self, const UgcDetails* details) {
     removeLineBreaks(record.name);
 
     if (legacy && record.error.empty()) {
-        checkLegacyFile(self, record, details->timeUpdated);
-        reinterpret_cast<void (*)(AddonObject*)>(self->vtable[addon_call::SetMountPending])(self);
+        if (checkLegacyFile(self, record, details->timeUpdated)) reinterpret_cast<void (*)(AddonObject*)>(self->vtable[addon_call::SetMountPending])(self);
     }
     reinterpret_cast<void (*)(AddonObject*, const SubscriptionRecord*)>(self->vtable[addon_call::AddSubscription])(self, &record);
 }

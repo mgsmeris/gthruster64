@@ -4,6 +4,7 @@
 // docs/fs-rewrite.md ("Addon subsystem") lists the stock RVA of every slot and what is left out.
 #include "addon_state.h"
 #include "addon_workshop.h"
+#include "game_interface.h"
 #include "subsystem_objects.h"
 
 #include "key_values.h"
@@ -159,10 +160,15 @@ void addonClearAgain(AddonObject* self) { addonClear(self); }
 
 // Slot 1 (4E9B0, with 4F8B0 for the path): the mod path of the workshop files, then a pass over the subscriptions.
 void updateModPath(AddonState& state) {
-    std::string modPaths;
-    state.files->searchPathList("MOD", false, modPaths);
-    const size_t end = modPaths.find(';');
-    std::string path = modPaths.substr(0, end);
+    // The stock code takes the game folder from the game interface; the first MOD path stands in until the engine has handed it over.
+    std::string path;
+    if (void* const game = gameInterface()) {
+        if (const char* const folder = callVirtual<const char*>(game, game_slot::GameDirectory)) path = folder;
+    } else {
+        std::string modPaths;
+        state.files->searchPathList("MOD", false, modPaths);
+        path = modPaths.substr(0, modPaths.find(';'));
+    }
     while (!path.empty() && (path.back() == '\\' || path.back() == '/')) path.pop_back();
     path += kModWorkshopFolder;
     for (char& character : path)

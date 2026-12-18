@@ -19,10 +19,10 @@ struct SubsystemContext {
 
 void compareSubsystems(const SubsystemContext& context) {
     compareAddon(context);
-    compareAddonSteam(context);
     compareGameDepot(context);
     compareGamemodeAndLegacy(context);
     compareLanguage(context);
     compareConsole(context);
     compareAddonIndex(context);
+    compareAddonSteam(context);   // last: it replaces the Steam exports and changes the lists of both Addon objects
 }

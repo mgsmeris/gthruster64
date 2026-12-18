@@ -173,9 +173,11 @@ bool mountSubscription(AddonObject* self, SubscribedAddon& addon) {
     if (path.empty()) {
         addon.error = "Missing file";
         Warning("Addon '%s' (%llu) doesn't have a file, nothing to mount...\n", addon.name.c_str(), id);
+        // The stock code asks the game for the script host twice: once to see that there is one, once to call it.
         if (void* const game = gameInterface())
-            if (void* const script = callVirtual<void*>(game, game_slot::ScriptHost))
-                callVirtual<void>(script, kScriptHostNotifySlot, kNotifyMissingFile, "missing_addon_file", addon.name.c_str());
+            if (callVirtual<void*>(game, game_slot::ScriptHost))
+                if (void* const script = callVirtual<void*>(game, game_slot::ScriptHost))
+                    callVirtual<void>(script, kScriptHostNotifySlot, "missing_addon_file", kNotifyMissingFile, addon.name.c_str());
         return false;
     }
 

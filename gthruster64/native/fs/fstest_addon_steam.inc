@@ -461,6 +461,21 @@ void compareAddonSteam(const SubsystemContext& context) {
     }
 
     world.subscribed = {};
+
+    // Leave both objects as a fresh start: nothing mounted, no subscriptions, no details, nothing pending, and the paths of this section
+    // gone. The nodes of the lists are not freed (they belong to the DLL that made them).
+    for (size_t index = 0; index < 2; ++index) {
+        views[index]->call<void>(0);
+        for (const size_t offset : {size_t{0x48}, size_t{0x58}, size_t{0x68}}) {
+            char* const list = reinterpret_cast<char*>(views[index]->object) + offset;
+            char** const head = *reinterpret_cast<char***>(list);
+            head[0] = head[1] = reinterpret_cast<char*>(head);
+            reinterpret_cast<size_t*>(list)[1] = 0;
+        }
+        reinterpret_cast<char*>(views[index]->object)[0xc0] = 0;
+        apis[index]->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "MOD");
+        apis[index]->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "GAME");
+    }
     fs::remove_all(folder, error);
     steamWorld() = nullptr;
 }
