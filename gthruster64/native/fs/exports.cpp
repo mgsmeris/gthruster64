@@ -177,6 +177,7 @@ void* mainQueryInterface(void*, const char* name) {
     if (!name) return nullptr;
     if (equalsNoCase(name, kMainInterfaceName)) return &g_object;
     if (equalsNoCase(name, kBaseInterfaceName)) return &g_object.baseVtable;
+    if (equalsNoCase(name, kStreamResolverName)) return const_cast<G64StreamResolver*>(state().async.resolver());
     return nullptr;
 }
 
@@ -869,7 +870,7 @@ void reportUnknownInterface(const char* name) {
     static std::unordered_set<std::string> reported;
     std::lock_guard<std::mutex> lock(mutex);
     if (reported.insert(name ? name : "").second)
-        report("filesystem: CreateInterface(%s): this build serves only %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName);
+        report("filesystem: CreateInterface(%s): this build serves only %s, %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName, kStreamResolverName);
 }
 
 }   // namespace

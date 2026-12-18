@@ -1,89 +1,49 @@
 #include "io.h"
 
-#include <algorithm>
+#include "report.h"
+#include "../stream/g64stream_client.h"
+
+#include <mutex>
 
 namespace g64fs {
-namespace {
 
-constexpr DWORD kMaxSingleRead = 1u << 30;   // one ReadFile never asks for more than 1 GiB
-
-class ThreadEvent {
-public:
-    ThreadEvent() : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
-    ThreadEvent(const ThreadEvent&) = delete;
-    ThreadEvent& operator=(const ThreadEvent&) = delete;
-    ~ThreadEvent() { CloseHandle(event_); }
-    HANDLE get() const { return event_; }
-
-private:
-    HANDLE event_;
-};
-
-// The low bit of OVERLAPPED::hEvent keeps the completion off the port: a blocking read on a handle
-// that is attached to the port must not wake an async worker.
-HANDLE eventForBlockingRead() {
-    thread_local const ThreadEvent event;
-    return reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(event.get()) | 1);
-}
-
-}   // namespace
-
-HANDLE completionPort() {
-    static const HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0);
-    return port;
+const G64Stream* streamApi() {
+    static const G64Stream* const api = [] {
+        const G64Stream* loaded = G64StreamLoad(reinterpret_cast<const void*>(&streamApi));
+        if (!loaded) report("filesystem: g64stream.dll is not next to this DLL, no file can be read\n");
+        return loaded;
+    }();
+    return api;
 }
 
 IoFile& IoFile::operator=(IoFile&& other) noexcept {
     if (this != &other) {
         close();
-        handle_ = other.handle_;
+        file_ = other.file_;
         size_ = other.size_;
-        other.handle_ = INVALID_HANDLE_VALUE;
+        other.file_ = nullptr;
     }
     return *this;
 }
 
 bool IoFile::open(const char* path) {
     close();
-    const HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                    OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    // A null port would make CreateIoCompletionPort create a new one for this file, whose completions no worker sees.
-    const HANDLE port = completionPort();
-    LARGE_INTEGER fileSize;
-    if (!port || !GetFileSizeEx(file, &fileSize) || CreateIoCompletionPort(file, port, 0, 0) != port) {
-        CloseHandle(file);
-        return false;
-    }
-    handle_ = file;
-    size_ = static_cast<uint64_t>(fileSize.QuadPart);
+    const G64Stream* const api = streamApi();
+    if (!api) return false;
+    file_ = api->OpenFile(path);
+    if (!file_) return false;
+    size_ = api->FileSize(file_);
     return true;
 }
 
 void IoFile::close() {
-    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-    handle_ = INVALID_HANDLE_VALUE;
+    if (file_) streamApi()->ReleaseFile(file_);
+    file_ = nullptr;
     size_ = 0;
 }
 
 size_t IoFile::readAt(uint64_t offset, void* destination, size_t length) const {
-    auto* bytes = static_cast<unsigned char*>(destination);
-    size_t done = 0;
-    while (done < length) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(length - done, kMaxSingleRead));
-        OVERLAPPED overlapped = {};
-        const uint64_t position = offset + done;
-        overlapped.Offset = static_cast<DWORD>(position);
-        overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
-        overlapped.hEvent = eventForBlockingRead();
-        DWORD transferred = 0;
-        const bool started = ReadFile(handle_, bytes + done, chunk, nullptr, &overlapped) != FALSE;
-        if (!started && GetLastError() != ERROR_IO_PENDING) break;
-        if (!GetOverlappedResult(handle_, &overlapped, &transferred, TRUE)) break;
-        if (transferred == 0) break;
-        done += transferred;
-    }
-    return done;
+    return streamApi()->ReadAt(file_, offset, destination, length);
 }
 
 }   // namespace g64fs

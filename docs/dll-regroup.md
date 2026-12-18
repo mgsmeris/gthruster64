@@ -37,7 +37,7 @@ The VPK reader of the textures and the material tests moved to the generalised p
    studiorender drawer behind one exported C interface in `g64render.dll`. `materialsystem.dll`, `shaderapidx9.dll`
    and `studiorender.dll` then keep only their vtables (the slot layouts GMod's closed binaries call) and forward.
    The in-module intercept goes away when `mod_shaderapi` becomes the default.
-2. **`g64stream.dll`.** The file system's async reads (`fs/async.*`, one completion port), the data cache's load jobs
+2. **`g64stream.dll`** (done: `docs/g64stream.md`; the file system serves `AsyncRead*` from it, the data cache submits to it directly; the renderer and `engine/prefetch.*` are still to move). Before: the file system's async reads (`fs/async.*`, one completion port), the data cache's load jobs
    and the texture streaming each run their own pipeline on the core's scheduler. Move the async request queue and
    its completion thread into `g64stream.dll` with priorities per client (model, texture, map lump), so
    `filesystem_stdio.dll` serves `AsyncRead*` from it and the data cache and the renderer submit to it directly
