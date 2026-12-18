@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "KeyValues.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "materialsystem/imesh.h"
@@ -17,6 +18,8 @@ namespace {
 using g64ms::IMaterial;
 using g64ms::IMaterialVar;
 
+constexpr char kGlintMaterialName[] = "___glintbuildmaterial";
+constexpr char kGlintShader[] = "EyeGlint";
 constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
 constexpr char kModelTextureGroup[] = "Model textures";
 constexpr char kDecalTextureGroup[] = "Decal textures";
@@ -88,6 +91,7 @@ StockFront::StockFront(g64ms::IMaterialSystem& system) : system_(system), gameTh
 
 StockFront::~StockFront() {
     for (Prepared* prepared : pendingBinds_) delete prepared;
+    if (glint_) glint_->DecrementReferenceCount();
 }
 
 OrderedSlot StockFront::reserveOrdered() {
@@ -191,8 +195,10 @@ void StockFront::unbind(g64ms::IMatRenderContext&) {
 
 g64ms::IMaterial* StockFront::glintMaterial() {
     if (glint_) return glint_;
-    glint_ = system_.FindMaterial("___glintbuildmaterial", kModelTextureGroup, false, nullptr);
-    return glint_ && !glint_->IsErrorMaterial() ? glint_ : nullptr;
+    // Stock builds it the same way: a tree with the shader's name as the root and no keys.
+    auto* tree = new ::KeyValues(kGlintShader);
+    glint_ = system_.CreateMaterial(kGlintMaterialName, reinterpret_cast<g64ms::KeyValues*>(tree));
+    return glint_;
 }
 
 void StockFront::uploadGlintImage(TextureHandle texture, const uint8_t* image) {
@@ -354,7 +360,7 @@ void StockTextures::download(TextureHandle texture) { asTexture(texture)->Downlo
 
 TextureHandle StockTextures::findTexture(const char* name) {
     g64ms::ITexture* texture = system_.FindTexture(name, nullptr, false);
-    return texture;
+    return texture && !asTexture(texture)->IsError() ? texture : nullptr;
 }
 
 bool StockTextures::drawsGlintTarget() const {

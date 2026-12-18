@@ -79,13 +79,35 @@ without `g64shaders.h` (C++20).
    ported programs come from the pack; the fallback list in `g64shaders.md` stays on the stock shaders until ported.
    Nothing in sa12 consumes `PreparedPass` yet: the draw that takes a pass builds its snapshot with `ApplyPassState`,
    binds the program, constants and textures of the pass, and is the next piece.
-4. **Studiorender in the renderer.** There is no renderer-side implementation of the A2 services (`RenderFront`,
-   `SubStream`, `GeometryService`, `MaterialSource`, `TextureService`, `DirectPath`, `DecalMaterials` in `sr/a2_api.h`,
-   `sr/geometry_api.h`, `sr/direct_path.h`) beyond the test fake (`sr/sr_fake_a2.h`); `sr_main.cpp`'s extension
-   connect still returns false. That implementation records into the renderer's command stream, and the eye glint render
-   target path (`SubStream::setGlint`, `TextureService::drawsGlintTarget`: clear colour, quads of `buildGlintVertices`
-   with `___glintbuildmaterial` under identity matrices, restore target and viewport; stock `0x1800261C0`/`0x180024ED0`)
-   is part of it.
+4. **Studiorender in the renderer** (the services are written and tested offline; the model files and the in-game run are open).
+   - `matsys/studio_services.*` is the renderer's part of the A2 services, served as `G64StudioServices001`
+     (`sr/a2_connect.h`) by the queued modes of the material system (not in the immediate mode, which has no render
+     queue). A draw is one slot of the recorded frame buffer: `reserveOrdered` appends a command that waits for the slot,
+     `prepareBind` runs the proxies and snapshots the variables on the game thread
+     (`QueuedRenderContext::prepareBind`), a worker records the draw into the slot with `StreamRecording`
+     (`sr/stream_record.h`), and the render thread replays it through `sr::ContextStream` (`sr/context_stream.*`), which
+     issues the calls the stock studiorender makes on the render context, with the variables of the draw (colour
+     modulation, eye constants, `$glint`) overridden in copies. Geometry is created on the render thread
+     (`RenderQueue::post`) from the blob, with the exact-format flag so the vertex size is the packer's, and drawn
+     with a base vertex (`Sa12SetMeshBaseVertex`). `ComputePixelWidthOfSphere` and `ComputePixelDiameterOfSphere` are
+     implemented from the transform shadow (`matsys/pixel_size.h`, stock `0x180035190`: the width is twice the diameter).
+   - The eye glint render target is `ContextStream::drawGlintTarget`: `PushRenderTargetAndViewport`, clear colour,
+     `___glintbuildmaterial` (shader `EyeGlint`) under identity model, view and projection matrices, restore.
+   - `sr/stock_services.*` is the stock-interface path over any material system: `StockFront` carries every draw out at
+     the call on the game thread (`recordsAsynchronously()` is false, so the drawer records inline), and the material,
+     texture, decal and debug-draw services are the stock interfaces. `sr_main.cpp` connects the material system's own
+     services when `QueryInterface("G64StudioServices001")` answers and the stock-interface path when it does not.
+   - `matsys/studiotest.cpp` (run by `build-matsystem.cmd test`, modes 1 and 2): the same scenes through both fronts give
+     equal images byte for byte, including a model range reached through a base vertex, colour modulation, a slot filled
+     from a worker thread, and the glint render target.
+   - Open: `sr_main.cpp`'s connect still returns false because there is no `ModelFileSource` (the model files from the
+     data cache, B2). Not done in the renderer: colour streams (static prop vertex lighting) and GPU flex accumulation
+     (`morphWeights`), which the renderer's host leaves out (a prop is lit by its ambient cube, a model is drawn
+     unflexed); the procedural glint image upload from the render thread (the texture library is game-thread only, so the
+     renderer's host logs it once and the render target glint, the path used at DX level 90 and up, is the one that works);
+     the previous material is not rebound after a glint draw (the next bind sets it). The conditions of
+     `MaterialInfo::usesEnvCubemap`, `usesFrameBuffer` and `usesBumpmap` in the stock-interface path are
+     `UsesEnvCubemap()`, `NeedsFullFrameBufferTexture(false)` and a defined `$bumpmap` or `$phong`, not checked against `0x180063100`.
 
 Each step keeps the stock names and slot layouts where a closed GMod binary calls us, ships behind its `mod_*`
 switch, and exports no `G64TestedBuilds` until the in-game tests of that module have passed.

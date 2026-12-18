@@ -25,7 +25,7 @@
 #include "test_files.h"
 
 #include "../sr/a2_connect.h"
-#include "../sr/context_stream.h"
+#include "../sr/stock_parts.h"
 #include "../sr/vertex_format.h"
 
 namespace {
@@ -94,67 +94,6 @@ TestGeometry makeGeometry(g64ms::IMaterial* material) {
     std::memcpy(g.blob.data() + g.desc.indexOffset, g.indices.data(), g.indices.size() * sizeof(uint16_t));
     return g;
 }
-
-// The stock-interface path's host: binds with the material's own calls and puts what it changed back, draws static meshes it builds
-// from the geometry the same way the services do (vertices once, the indices of the range moved by the base vertex).
-class StockHost final : public sr::StreamHost {
-public:
-    StockHost(g64ms::IMaterialSystem& system, const TestGeometry& geometry) : system_(system), geometry_(geometry) {
-        auto* tree = new ::KeyValues("EyeGlint");
-        glint_ = system.CreateMaterial("___glintbuildmaterial_stock", reinterpret_cast<g64ms::KeyValues*>(tree));
-    }
-
-    void bind(g64ms::IMatRenderContext& context, sr::BindToken token, const sr::DrawConstants& constants) override {
-        auto* material = reinterpret_cast<g64ms::IMaterial*>(token.value);
-        if (constants.modulated()) {
-            material->ColorModulate(constants.color[0], constants.color[1], constants.color[2]);
-            material->AlphaModulate(constants.color[3]);
-            modulated_ = material;
-        }
-        bound_ = material;
-        context.Bind(material, nullptr);
-    }
-    void unbind(g64ms::IMatRenderContext&) override {
-        if (modulated_) {
-            modulated_->ColorModulate(1.0f, 0.0f, 0.0f);    // the test material's own $color
-            modulated_->AlphaModulate(1.0f);
-        }
-        modulated_ = nullptr;
-    }
-    void drawGeometry(g64ms::IMatRenderContext& context, sr::GeometryHandle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                      const sr::ColorStream*) override {
-        const uint64_t key = (static_cast<uint64_t>(baseVertex) << 40) ^ (static_cast<uint64_t>(firstIndex) << 20) ^ indexCount;
-        ::IMesh*& mesh = meshes_[key];
-        if (!mesh) {
-            mesh = context.CreateStaticMesh(bound_->GetVertexFormat(), "Other textures", bound_);
-            MeshDesc_t desc;
-            mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
-            mesh->LockMesh(static_cast<int>(geometry_.desc.vertexCount), static_cast<int>(indexCount), desc);
-            for (uint32_t v = 0; v < geometry_.desc.vertexCount && desc.m_pPosition; ++v) {
-                auto* position = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(desc.m_pPosition) + static_cast<size_t>(v) * desc.m_VertexSize_Position);
-                std::memcpy(position, &geometry_.positions[v * 3], sizeof(float) * 3);
-            }
-            for (uint32_t i = 0; i < indexCount; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(geometry_.indices[firstIndex + i] + baseVertex);
-            mesh->UnlockMesh(static_cast<int>(geometry_.desc.vertexCount), static_cast<int>(indexCount), desc);
-        }
-        mesh->Draw(0, static_cast<int>(indexCount));
-    }
-    g64ms::IMaterial* glintMaterial() override { return glint_; }
-    void uploadGlintImage(sr::TextureHandle, const uint8_t*) override {}
-
-    void destroyMeshes(g64ms::IMatRenderContext& context) {
-        for (auto& entry : meshes_) context.DestroyStaticMesh(entry.second);
-        meshes_.clear();
-    }
-
-private:
-    g64ms::IMaterialSystem& system_;
-    const TestGeometry& geometry_;
-    g64ms::IMaterial* glint_ = nullptr;
-    g64ms::IMaterial* bound_ = nullptr;
-    g64ms::IMaterial* modulated_ = nullptr;
-    std::map<uint64_t, ::IMesh*> meshes_;
-};
 
 constexpr sr::BoneMatrix kIdentity = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
 
@@ -231,7 +170,9 @@ int main(int argc, char** argv) {
     const TestGeometry geometry = makeGeometry(flat);
     const sr::GeometryHandle handle = geometryService.createGeometry(geometry.desc, std::vector<uint8_t>(geometry.blob));
     check(handle != sr::kNoGeometry, "createGeometry returns a handle");
-    StockHost stockHost(*system, geometry);
+    sr::StockFront stockFront(*system);
+    const sr::GeometryHandle stockHandle = stockFront.createGeometry(geometry.desc, std::vector<uint8_t>(geometry.blob));
+    check(stockFront.isResident(stockHandle) && !stockFront.recordsAsynchronously(), "the stock-interface front builds its geometry on the game thread and records inline");
 
     // One glint quad over the whole target; the glint shader decides what it leaves of the colour.
     const sr::GlintVertex glintQuad[sr::kGlintVerticesPerQuad] = {
@@ -275,8 +216,9 @@ int main(int argc, char** argv) {
         Image color;
         Image glint;
     };
-    // `services` true records into slots (the second scene from another thread); false carries the draws out at once.
-    const auto run = [&](const Scene& scene, bool throughServices, bool fromWorker) {
+    // The draws of a scene through one front: the ordered slot, its sub-stream opened and closed on this thread or, for a front that records
+    // asynchronously, on a worker that takes its time.
+    const auto run = [&](const Scene& scene, sr::RenderFront& through, sr::GeometryHandle geometryHandle, bool fromWorker) {
         Result result;
         system->BeginFrame(0.015f);
         g64ms::IMatRenderContext* ctx = system->GetRenderContext();
@@ -286,27 +228,18 @@ int main(int argc, char** argv) {
         ctx->ClearColor4ub(kClear[0], kClear[1], kClear[2], kClear[3]);
         ctx->ClearBuffers(true, true, false);
         setIdentityMatrices(*ctx);
-        if (throughServices) {
-            const sr::BindToken token = front.prepareBind(flat, nullptr);
-            const sr::OrderedSlot slot = front.reserveOrdered();
-            const auto record = [&] {
-                if (fromWorker) std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                sr::SubStream* stream = front.openSubStream(slot);
-                scene.record(*stream, token, handle);
-                front.closeSubStream(stream);
-            };
-            std::thread worker;
-            if (fromWorker) worker = std::thread(record); else record();
-            result.color = readTarget(*ctx, kTargetSize);
-            if (worker.joinable()) worker.join();
-        } else {
-            {
-                sr::ContextStream stream(*ctx, stockHost);
-                scene.record(stream, sr::BindToken{reinterpret_cast<uint64_t>(flat)}, handle);
-            }
-            stockHost.destroyMeshes(*ctx);
-            result.color = readTarget(*ctx, kTargetSize);
-        }
+        const sr::BindToken token = through.prepareBind(flat, nullptr);
+        const sr::OrderedSlot slot = through.reserveOrdered();
+        const auto record = [&] {
+            if (fromWorker) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            sr::SubStream* stream = through.openSubStream(slot);
+            scene.record(*stream, token, geometryHandle);
+            through.closeSubStream(stream);
+        };
+        std::thread worker;
+        if (fromWorker) worker = std::thread(record); else record();
+        result.color = readTarget(*ctx, kTargetSize);
+        if (worker.joinable()) worker.join();
         if (scene.glint) {
             ctx->SetRenderTarget(glintTarget);
             ctx->Viewport(0, 0, kGlintSize, kGlintSize);
@@ -326,7 +259,7 @@ int main(int argc, char** argv) {
         g64ms::IMatRenderContext* ctx = system->GetRenderContext();
         ctx->BeginRender();
         ctx->DrawScreenSpaceQuad(flat);
-        ctx->DrawScreenSpaceQuad(stockHost.glintMaterial());
+        ctx->DrawScreenSpaceQuad(system->FindMaterial("___glintbuildmaterial", "Other textures", false, nullptr));
         ctx->EndRender();
         system->EndFrame();
         system->SwapBuffers();
@@ -382,9 +315,9 @@ int main(int argc, char** argv) {
     for (size_t index = 0; index < scenes.size(); ++index) {
         const Scene& scene = scenes[index];
         std::printf("scene: %s\n", scene.name);
-        const Result stock = run(scene, false, false);
-        const Result viaServices = run(scene, true, false);
-        const Result viaWorker = run(scene, true, true);
+        const Result stock = run(scene, stockFront, stockHandle, false);
+        const Result viaServices = run(scene, front, handle, false);
+        const Result viaWorker = run(scene, front, handle, true);
         check(stock.color == viaServices.color, "the services' image equals the stock-interface image, byte for byte");
         check(stock.color == viaWorker.color, "a slot filled from a worker thread gives the same image");
         if (scene.glint) {
@@ -410,6 +343,46 @@ int main(int argc, char** argv) {
             check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)) == describe(pixelAt(stock.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)),
                   "the modulated quad has the stock path's colour");
         }
+    }
+
+    std::printf("stock-interface services\n");
+    {
+        sr::StockMaterials materials(*system);
+        const sr::MaterialInfo info = materials.findMaterial("g64test/flat");
+        check(info.material == flat && !info.isError && info.vertexFormat != 0 && !info.translucent && !info.mouthShader, "findMaterial describes the flat material");
+        check(materials.findMaterial("g64test/does_not_exist").isError, "a missing material is reported as the error material");
+        check(materials.modelMaterialOf(flat) == nullptr, "a material without $modelmaterial keeps its own");
+
+        sr::StockTextures textures(*system);
+        check(textures.drawsGlintTarget(), "the glint is drawn into a render target at DX level 90 and up");
+        sr::TextureHandle glintTexture = textures.createRenderTarget("_rt_studiotest_service", sr::kGlintTextureSize, sr::kGlintTextureSize);
+        check(glintTexture && textures.width(glintTexture) == sr::kGlintTextureSize && textures.height(glintTexture) == sr::kGlintTextureSize, "createRenderTarget makes a 32x32 target");
+        check(textures.findTexture("_rt_studiotest_service") == glintTexture, "findTexture finds it by name");
+        check(textures.findTexture("vgui/black") != nullptr, "findTexture finds the black texture the glint falls back to");
+        struct Fill final : sr::TextureFill {
+            void fill(uint8_t* bits, int width, int height, int pitchBytes) override {
+                ++calls;
+                size = width * height;
+                for (int row = 0; row < height; ++row) std::memset(bits + static_cast<size_t>(row) * pitchBytes, 0x80, static_cast<size_t>(width) * 4);
+            }
+            int calls = 0;
+            int size = 0;
+        } fill;
+        sr::TextureHandle procedural = textures.createProceduralTexture("_rt_studiotest_proc", "Model textures", sr::kGlintTextureSize, sr::kGlintTextureSize, 0x300);
+        check(procedural != nullptr, "createProceduralTexture");
+        if (procedural) {
+            textures.setRegenerator(procedural, &fill);
+            textures.download(procedural);
+            system->Flush(true);
+            check(fill.calls >= 1 && fill.size == sr::kGlintTextureSize * sr::kGlintTextureSize, "download runs the regenerator with the texture's size", std::to_string(fill.calls));
+            textures.setRegenerator(procedural, nullptr);
+        }
+        textures.retain(glintTexture);
+        textures.release(glintTexture);
+
+        sr::StockDirectPath direct(*system);
+        direct.debugMaterial(sr::DebugMaterial::Bones);
+        direct.flush();
     }
 
     std::printf("front\n");
@@ -438,6 +411,7 @@ int main(int argc, char** argv) {
     }
 
     geometryService.releaseGeometry(handle);
+    stockFront.releaseGeometry(stockHandle);
     system->Flush(true);
     std::printf(g_failures ? "studiotest: %d FAILURES\n" : "studiotest: PASSED (0 failures)\n", g_failures);
     return g_failures ? 1 : 0;
