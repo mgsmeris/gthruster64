@@ -10,6 +10,7 @@
 
 #include "console.h"
 #include "diag.h"
+#include "game_layout.h"
 #include "stub_system.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
@@ -55,15 +56,6 @@ void* initFactory(const char* name, int* returnCode) {
         if (void* found = s_initCvarFactory(name, returnCode)) return found;
     }
     return s_initFileSystemFactory ? s_initFileSystemFactory(name, returnCode) : nullptr;
-}
-
-std::filesystem::path moduleDirectory() {
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&moduleDirectory), &self);
-    wchar_t path[MAX_PATH];
-    const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
-    return std::filesystem::path(std::wstring(path, length)).parent_path();
 }
 
 }   // namespace
@@ -166,7 +158,7 @@ InitReturnVal_t MaterialSystem::Init() {
     const InitReturnVal_t status = deviceMgr_->Init();
     if (status != INIT_OK) return status;
     const char* rootOverride = std::getenv(kGameRootVariable);
-    const std::filesystem::path root = rootOverride ? std::filesystem::path(rootOverride) : moduleDirectory().parent_path().parent_path();
+    const std::filesystem::path root = rootOverride ? std::filesystem::path(rootOverride) : gameRoot(currentGameLayoutInputs());
     Sa12SetGameRoot(root.c_str());
     initialised_ = true;
     registerConsole();
@@ -208,7 +200,7 @@ void MaterialSystem::ModShutdown() { modInitialised_ = false; }
 std::vector<std::wstring> MaterialSystem::shaderDllPaths() const {
     std::vector<std::wstring> paths;
     const char* override = std::getenv(kShaderDirectoryVariable);
-    const std::filesystem::path directory = override ? std::filesystem::path(override) : moduleDirectory();
+    const std::filesystem::path directory = override ? std::filesystem::path(override) : findShaderDirectory(currentGameLayoutInputs(), kStdShaderDll, [](const std::filesystem::path& file) { return std::filesystem::exists(file); });
     for (const char* name : {kStdShaderDll, kGameShaderDll}) {
         const std::filesystem::path path = directory / name;
         if (std::filesystem::exists(path)) paths.push_back(path.wstring());
