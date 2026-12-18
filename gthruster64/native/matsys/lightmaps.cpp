@@ -31,7 +31,9 @@ void LightmapPages::setPageSize(int width, int height) {
 int LightmapPages::allocatePage() { return allocatePage(width_, height_); }
 
 int LightmapPages::allocatePage(int width, int height) {
-    const intptr_t handle = api_.CreateTexture(width, height, 1, IMAGE_FORMAT_RGBA8888, 1, 1, 0, "lightmap page", "Lightmaps");
+    const ImageFormat imageFormat = format_ == LightmapFormat::Ldr ? IMAGE_FORMAT_RGBA8888
+                                    : format_ == LightmapFormat::HdrInteger ? IMAGE_FORMAT_RGBA16161616 : IMAGE_FORMAT_RGBA16161616F;
+    const intptr_t handle = api_.CreateTexture(width, height, 1, imageFormat, 1, 1, 0, "lightmap page", "Lightmaps");
     if (!handle) return kInvalidPage;
     pages_.push_back({handle, width, height});
     return static_cast<int>(pages_.size()) - 1;
@@ -41,7 +43,14 @@ int LightmapPages::whitePage() {
     if (white_ != kInvalidPage) return white_;
     const int page = allocatePage();
     if (page == kInvalidPage) return page;
-    const std::vector<uint8_t> white(static_cast<size_t>(width_) * height_ * 4, 0xFF);
+    // Every LDR byte full; with HDR pages a light value of 1.
+    const size_t texelBytes = LightmapTexelBytes(format_);
+    std::vector<uint8_t> white(static_cast<size_t>(width_) * height_ * texelBytes, 0xFF);
+    if (format_ != LightmapFormat::Ldr) {
+        const float fullBrightness[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        encoder_.encode(format_, fullBrightness, white.data());
+    }
+    for (size_t texel = 1; texel < static_cast<size_t>(width_) * height_; ++texel) std::memcpy(white.data() + texel * texelBytes, white.data(), texelBytes);
     if (!updateRect(page, 0, 0, width_, height_, white.data(), 0)) return kInvalidPage;
     white_ = page;
     return white_;
@@ -53,7 +62,9 @@ bool LightmapPages::updateRect(int page, int x, int y, int width, int height, co
     pageSize(page, pageWidth, pageHeight);
     if (!texture || x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > pageWidth || y + height > pageHeight) return false;
     api_.ModifyTexture(texture);
-    api_.TexSubImage2D(0, 0, x, y, 0, width, height, IMAGE_FORMAT_RGBA8888, static_cast<int>(rowBytes), false, const_cast<uint8_t*>(rgba));
+    const ImageFormat imageFormat = format_ == LightmapFormat::Ldr ? IMAGE_FORMAT_RGBA8888
+                                    : format_ == LightmapFormat::HdrInteger ? IMAGE_FORMAT_RGBA16161616 : IMAGE_FORMAT_RGBA16161616F;
+    api_.TexSubImage2D(0, 0, x, y, 0, width, height, imageFormat, static_cast<int>(rowBytes), false, const_cast<uint8_t*>(rgba));
     return true;
 }
 

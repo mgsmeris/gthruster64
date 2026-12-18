@@ -12,6 +12,8 @@
 #pragma once
 #include <vector>
 
+#include "materialsystem/imaterialsystemhardwareconfig.h"
+
 #include "lightmap_layout.h"
 #include "lightmaps.h"
 
@@ -21,8 +23,8 @@ class IMaterial;
 
 class LightmapSystem final : private LightmapObserver {
 public:
-    // `maxTextureWidth` and `maxTextureHeight` are the hardware configuration's.
-    LightmapSystem(LightmapPages& pages, int maxTextureWidth, int maxTextureHeight);
+    // The hardware configuration gives the largest texture, its aspect limit and the HDR type the pages are made for.
+    LightmapSystem(LightmapPages& pages, const IMaterialSystemHardwareConfig& hardware);
 
     // IMaterialSystem::SetFlag's byte: the page size scale.
     void setPageScale(int scale) { layout_.setScale(scale); }
@@ -55,6 +57,7 @@ private:
     void warn(const char* message, int width, int height) override;
 
     LightmapPages& pages_;
+    const IMaterialSystemHardwareConfig& hardware_;
     LightmapLayout layout_;
     int updates_ = 0;
 };

@@ -1,5 +1,6 @@
 #include "shader_util.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <vector>
@@ -10,6 +11,10 @@
 namespace g64ms {
 
 namespace {
+
+constexpr const char* kFullFrameName0 = "_rt_FullFrameFB";
+constexpr const char* kFullFrameName1 = "_rt_FullFrameFB1";
+constexpr const char* kRenderTargetGroup = "RenderTargets";
 
 // Pitch of one image row, in bytes, for the formats the shader API converts.
 size_t rowBytes(g64tex::ImageFormat format, int width) {
@@ -83,6 +88,10 @@ const ImageFormatInfo_t& ShaderUtil::ImageFormatInfo(ImageFormat format) const {
 
 void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) {
     if (!api_) return;
+    if (id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 || id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_1) {
+        bindFullFrameTexture(sampler, id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? kFullFrameName0 : kFullFrameName1);
+        return;
+    }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     if (!isLightmap) return;   // the constant textures (white, black, grey, flat normal) are made by the shader API itself
     // The *_FULLBRIGHT ids ask for a lit-everywhere page; a surface without a lightmap page reads white too.
@@ -90,6 +99,12 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
     int page = fullbright ? LightmapPages::kInvalidPage : lightmaps_.currentPage();
     if (page == LightmapPages::kInvalidPage) page = lightmaps_.whitePage();
     if (const intptr_t handle = lightmaps_.handle(page)) api_->BindTexture(sampler, handle);
+}
+
+void ShaderUtil::bindFullFrameTexture(Sampler_t sampler, const char* name) {
+    if (!textures_) return;
+    ITexture* texture = textures_->load(name, kRenderTargetGroup, 0);
+    if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
 }
 
 void ShaderUtil::GetLightmapDimensions(int* width, int* height) {
@@ -110,6 +125,13 @@ void ShaderUtil::GetStandardTextureDimensions(int* width, int* height, StandardT
 
 void ShaderUtil::GetCurrentColorCorrection(ShaderColorCorrectionInfo_t* info) {
     std::memset(info, 0, sizeof *info);
+    if (!colorCorrection_) return;
+    ShaderColorCorrectionInfo current{};
+    colorCorrection_->GetCurrentColorCorrection(&current);
+    info->m_bIsEnabled = current.enabled;
+    info->m_nLookupCount = current.lookupCount;
+    info->m_flDefaultWeight = current.defaultWeight;
+    std::copy(std::begin(current.lookupWeights), std::end(current.lookupWeights), info->m_pLookupWeights);
 }
 
 }   // namespace g64ms

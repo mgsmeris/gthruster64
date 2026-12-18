@@ -3,7 +3,9 @@
 // Usage: matsystemtest <mode> [bin dir]   mode 0 immediate, 1 queued inline, 2 queued threaded (the DLL reads it from the environment).
 #include <windows.h>
 
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,9 +18,11 @@
 #include "materialsystem/imesh.h"
 #include "materialsystem/materialsystem_config.h"
 
+#include "color_correction.h"
 #include "fs/vpk.h"
 #include "game_files.h"
 #include "gmod/imaterialsystem.h"
+#include "gmod/imaterialvar.h"
 
 namespace {
 
@@ -26,6 +30,19 @@ int g_failures = 0;
 void check(bool ok, const char* what, const std::string& detail = {}) {
     std::printf("  %s: %s%s%s\n", ok ? "ok  " : "FAIL", what, detail.empty() ? "" : " - ", detail.c_str());
     if (!ok) ++g_failures;
+}
+
+using Pixel = std::array<unsigned char, 4>;
+
+void checkPixel(const Pixel& got, const Pixel& want, const char* what) {
+    char detail[64];
+    std::snprintf(detail, sizeof detail, "%d,%d,%d,%d (want %d,%d,%d,%d)", got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+    check(got == want, what, detail);
+}
+
+// The flat material is opaque red; the alpha the unlit shader leaves in the target is not part of the check.
+void checkQuad(const Pixel& got, const char* what) {
+    checkPixel({got[0], got[1], got[2], 0}, {255, 0, 0, 0}, what);
 }
 
 std::string lower(std::string text) {
@@ -78,6 +95,20 @@ private:
         size_t position = 0;
     };
     bool load(const std::string& path, std::vector<char>& bytes) {
+        constexpr std::string_view kFlat = "materials/g64test/flat.vmt";
+        if (path == kFlat) {
+            // opaque red wherever it is drawn: white texture times the red colour, no lighting
+            static constexpr std::string_view kText = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n\t\"$color\" \"[1 0 0]\"\n}\n";
+            bytes.assign(kText.begin(), kText.end());
+            return true;
+        }
+        constexpr std::string_view kCorrection = "materials/g64test/cc.vmt";
+        if (path == kCorrection) {
+            // the stock colour-correction pass over the frame buffer copy (_rt_FullFrameFB) with one lookup; the weights are set per draw
+            static constexpr std::string_view kText = "\"ColorCorrection\"\n{\n\t\"$use_fb_texture\" 1\n\t\"$num_lookups\" 1\n\t\"$weight_default\" 0\n\t\"$weight0\" 0\n}\n";
+            bytes.assign(kText.begin(), kText.end());
+            return true;
+        }
         constexpr std::string_view kPrefix = "materials/g64test/unlit";
         if (path.compare(0, kPrefix.size(), kPrefix) == 0) {
             const size_t index = static_cast<size_t>(std::atoi(path.c_str() + kPrefix.size()));
@@ -143,6 +174,9 @@ int main(int argc, char** argv) {
     root += "\\";
     std::printf("matsystemtest: materialsystem.dll in mode %s\n", mode.c_str());
     SetEnvironmentVariableA("G64_MATSYS_MODE", mode.c_str());
+    // the D3D12 validation layer runs under the test, with GPU-based validation unless the caller set it; its messages go to stderr
+    if (!GetEnvironmentVariableA("SA12_DEBUG", nullptr, 0)) SetEnvironmentVariableA("SA12_DEBUG", "1");
+    if (!GetEnvironmentVariableA("SA12_GPUVAL", nullptr, 0)) SetEnvironmentVariableA("SA12_GPUVAL", "1");
     SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");   // draw with every shader, not around the ones still compiling
     SetEnvironmentVariableA("G64_SHADER_DLL_DIR", bin.c_str());
     SetEnvironmentVariableA("G64_GAME_ROOT", root.substr(0, root.size() - 1).c_str());
@@ -200,7 +234,6 @@ int main(int argc, char** argv) {
     check(system->GetRenderContext() != nullptr, "GetRenderContext");
 
     constexpr int kFrames = 40;
-    unsigned char lastPixel[4] = {0, 0, 0, 0};
     for (int frame = 0; frame < kFrames; ++frame) {
         system->BeginFrame(0.015f);
         g64ms::IMatRenderContext* ctx = system->GetRenderContext();
@@ -336,17 +369,149 @@ int main(int argc, char** argv) {
     }
 
     // Last, because a frame drawn after ReadPixels outside a frame hangs (the same open item).
+    std::printf("pixels read back\n");
+    g64ms::IMaterial* flat = system->FindMaterial("g64test/flat", "Other textures", true, nullptr);
+    check(flat && !flat->IsErrorMaterial(), "the flat red material is found");
+    const auto readPixel = [&](g64ms::IMatRenderContext* ctx, int x, int y) {
+        Pixel pixel{};
+        ctx->ReadPixels(x, y, 1, 1, pixel.data(), IMAGE_FORMAT_RGBA8888);
+        return pixel;
+    };
+    // The white texture streams in; until it is resident the quad draws with the grey stand-in.
+    int framesUntilResident = 0;
+    for (; framesUntilResident < 1000; ++framesUntilResident) {
+        system->BeginFrame(0.015f);
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        ctx->SetRenderTarget(target);
+        ctx->Viewport(0, 0, 256, 256);
+        ctx->ClearBuffers(true, true, false);
+        ctx->DrawScreenSpaceQuad(flat);
+        const Pixel pixel = readPixel(ctx, 128, 128);
+        ctx->SetRenderTarget(nullptr);
+        ctx->EndRender();
+        system->EndFrame();
+        system->SwapBuffers();
+        if (pixel[0] == 255 && pixel[1] == 0) break;
+        Sleep(5);
+    }
+    check(framesUntilResident < 1000, "the flat material's texture became resident", std::to_string(framesUntilResident) + " frames");
+    // Inside a frame, between the commands: the clear colour, then the quad over it, then (frame ended) the same again.
+    {
+        system->BeginFrame(0.015f);
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        ctx->SetRenderTarget(target);
+        ctx->Viewport(0, 0, 256, 256);
+        ctx->ClearColor4ub(10, 20, 30, 255);
+        ctx->ClearBuffers(true, true, false);
+        checkPixel(readPixel(ctx, 128, 128), {10, 20, 30, 255}, "ReadPixels right after the clear returns the clear colour");
+        ctx->DrawScreenSpaceQuad(flat);
+        checkQuad(readPixel(ctx, 128, 128), "ReadPixels between the draw and EndFrame returns the quad colour");
+        checkQuad(readPixel(ctx, 0, 255), "the quad covers the corner of the target");
+        ctx->ClearBuffers(true, true, false);
+        checkPixel(readPixel(ctx, 5, 5), {10, 20, 30, 255}, "a second clear after reads");
+        ctx->DrawScreenSpaceQuad(flat);
+        ctx->SetRenderTarget(nullptr);
+        ctx->EndRender();
+        system->EndFrame();
+        system->SwapBuffers();
+    }
+    system->Flush(true);
     {
         g64ms::IMatRenderContext* ctx = system->GetRenderContext();
         ctx->BeginRender();
         ctx->SetRenderTarget(target);
-        ctx->ReadPixels(128, 128, 1, 1, lastPixel, IMAGE_FORMAT_RGBA8888);
+        checkQuad(readPixel(ctx, 128, 128), "ReadPixels after EndFrame and SwapBuffers returns the last drawn colour");
         ctx->SetRenderTarget(nullptr);
         ctx->EndRender();
     }
-    // ReadPixels outside a frame is not yet reliable through the DLL (open item in docs/materialsystem-rewrite.md section 15), so the value
-    // is reported and not asserted.
-    std::printf("  note: render target pixel %d,%d,%d,%d (clear colour 10,20,30,255)\n", lastPixel[0], lastPixel[1], lastPixel[2], lastPixel[3]);
+    // The back buffer: cleared to a colour inside a frame, read before the present.
+    {
+        system->BeginFrame(0.015f);
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        ctx->Viewport(0, 0, 640, 480);
+        ctx->ClearColor4ub(40, 50, 60, 255);
+        ctx->ClearBuffers(true, true, false);
+        checkPixel(readPixel(ctx, 320, 240), {40, 50, 60, 255}, "the back buffer reads as the clear colour");
+        ctx->EndRender();
+        system->EndFrame();
+        system->SwapBuffers();
+    }
+    system->Flush(true);
+
+    std::printf("colour correction\n");
+    auto* correction = static_cast<g64ms::IColorCorrectionSystem*>(createInterface("COLORCORRECTION_VERSION_1", nullptr));
+    check(correction != nullptr, "COLORCORRECTION_VERSION_1 is served");
+    if (correction) {
+        // The system's tables, weights and report through the served interface (the facade over the shader API host).
+        constexpr g64ms::RGBX5551 kSource{31, 0, 0, 0};
+        constexpr g64ms::Color24 kMapped{10, 200, 60};
+        const g64ms::ColorCorrectionHandle lookup = correction->AddLookup("g64test");
+        correction->LockLookup(lookup);
+        correction->SetLookup(lookup, kSource, kMapped);
+        correction->UnlockLookup(lookup);
+        const g64ms::Color24 entry = correction->GetLookup(lookup, kSource);
+        check(entry.r == kMapped.r && entry.g == kMapped.g && entry.b == kMapped.b, "a table entry reads back");
+        correction->ResetLookupWeights();   // a weight can only be raised until the next reset
+        correction->SetLookupWeight(lookup, 0.25f);
+        g64ms::ShaderColorCorrectionInfo info{};
+        correction->GetCurrentColorCorrection(&info);
+        char report[96];
+        std::snprintf(report, sizeof report, "enabled %d count %d weights %g %g default %g", info.enabled, info.lookupCount, info.lookupWeights[0], info.lookupWeights[1], info.defaultWeight);
+        check(info.enabled && info.lookupCount == 1 && info.lookupWeights[0] == 0.25f && info.defaultWeight == 0.75f, "the report carries the weights", report);
+        correction->EnableColorCorrection(false);
+        correction->GetCurrentColorCorrection(&info);
+        check(!info.enabled, "colour correction can be switched off");
+        correction->EnableColorCorrection(true);
+
+        // The stock pass over the frame copy draws and the lookup volume is in its slot; an all-zero weight set adds nothing.
+        g64ms::ITexture* frame = system->CreateNamedRenderTargetTextureEx("_rt_FullFrameFB", 256, 256, RT_SIZE_NO_CHANGE, IMAGE_FORMAT_RGBA8888);
+        check(frame != nullptr, "the full frame target is created");
+        g64ms::IMaterial* pass = system->FindMaterial("g64test/cc", "Other textures", true, nullptr);
+        check(pass && !pass->IsErrorMaterial(), "the colour-correction material is found");
+        if (pass) {
+            const auto setVar = [&](const char* name, float value) {
+                bool found = false;
+                g64ms::IMaterialVar* var = pass->FindVar(name, &found, false);
+                if (found && var) var->SetFloatValue(value);
+                else ++g_failures;
+            };
+            const auto drawPass = [&](float defaultWeight, float lookupWeight) {
+                setVar("$weight_default", defaultWeight);
+                setVar("$weight0", lookupWeight);
+                system->BeginFrame(0.015f);
+                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                ctx->BeginRender();
+                ctx->SetRenderTarget(frame);
+                ctx->Viewport(0, 0, 256, 256);
+                ctx->ClearBuffers(true, true, false);
+                ctx->DrawScreenSpaceQuad(flat);
+                ctx->SetRenderTarget(nullptr);
+                ctx->Viewport(0, 0, 640, 480);
+                ctx->ClearColor4ub(0, 0, 0, 255);
+                ctx->ClearBuffers(true, true, false);
+                ctx->DrawScreenSpaceQuad(pass);
+                const Pixel pixel = readPixel(ctx, 320, 240);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                return pixel;
+            };
+            const Pixel none = drawPass(0.0f, 0.0f);
+            checkPixel({none[0], none[1], none[2], 0}, {0, 0, 0, 0}, "the pass with every weight at 0 draws nothing");
+            const Pixel base = drawPass(1.0f, 0.0f);
+            const Pixel lookupOnly = drawPass(0.0f, 1.0f);
+            const Pixel both = drawPass(1.0f, 1.0f);
+            bool additive = true;
+            for (size_t channel = 0; channel < 3; ++channel) additive = additive && std::abs(both[channel] - (base[channel] + lookupOnly[channel])) <= 2;
+            check(base[0] != 0 || base[1] != 0 || base[2] != 0, "the picture's weight puts colour on the target");
+            check(additive, "the weights of the pass add up");
+        }
+        correction->RemoveLookup(lookup);
+        system->Flush(true);
+    }
 
     std::printf("slots\n");
     check(system->GetNumSortIDs() >= 0 && system->ShaderFlagCount() == 30, "ShaderFlagCount is 30");

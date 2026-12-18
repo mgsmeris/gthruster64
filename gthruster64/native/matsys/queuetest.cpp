@@ -376,7 +376,7 @@ void testLightmapPacker() {
 
 void testLightmapLayout() {
     RecordingObserver observer;
-    LightmapLayout layout(observer, 4096, 4096);
+    LightmapLayout layout(observer, 4096, 4096, 16384);
     int materials[3];
     layout.begin();
     int offset[2] = {};
@@ -413,14 +413,14 @@ void testLightmapLayout() {
     layout.allocateDynamic(size, next, 2);
     check(next[0] == 0 && next[1] == 0, "a new frame starts the dynamic page again");
 
-    LightmapLayout bigger(observer, 4096, 4096);
+    LightmapLayout bigger(observer, 4096, 4096, 16384);
     bigger.setScale(2);
     bigger.begin();
     bigger.allocate(8, 8, offset, &materials[0]);
     bigger.end();
     bigger.pageSize(0, w, h);
     check(w == 1024 && h <= 512, "scale 2 gives pages twice the width (1024)");
-    LightmapLayout limited(observer, 256, 256);
+    LightmapLayout limited(observer, 256, 256, 16384);
     limited.begin();
     limited.allocate(8, 8, offset, &materials[0]);
     limited.end();

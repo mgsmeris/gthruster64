@@ -76,9 +76,14 @@ void LightmapLayout::end() {
     pageCount_ = lastPage_ + 1;
     ++sortIdCount_;
     pageSizes_.assign(static_cast<size_t>(pageCount_) + 1, {pageWidth_, pageHeight_});
-    // The last page only needs the rows its blocks reach.
+    // The last page only needs the rows its blocks reach (a power of two), and is not flatter than the hardware allows
+    // (stock 0x180041820: height = width / maxAspect when width / height exceeds it).
     const int usedHeight = packers_.empty() ? pageHeight_ : packers_.back().usedHeight();
-    if (usedHeight > 0) pageSizes_[static_cast<size_t>(pageCount_) - 1].second = std::min(roundUpToPowerOfTwo(usedHeight), pageHeight_);
+    if (usedHeight > 0) {
+        int height = roundUpToPowerOfTwo(usedHeight);
+        if (maxAspect_ > 0 && pageWidth_ / height > maxAspect_) height = pageWidth_ / maxAspect_;
+        pageSizes_[static_cast<size_t>(pageCount_) - 1].second = height;
+    }
     dynamic_.reset(pageWidth_, pageHeight_, 0);
     dynamicFrame_ = -1;
     packers_.clear();

@@ -10,31 +10,16 @@ namespace g64ms {
 
 namespace {
 
-constexpr float kLightmapGamma = 1.0f / 2.2f;
-
 IMaterialInternal* materialOf(const void* material) {
     return static_cast<IMaterialInternal*>(static_cast<IMaterial*>(const_cast<void*>(material)));
 }
 
-uint8_t encode(float value) {
-    return static_cast<uint8_t>(std::pow(std::clamp(value, 0.0f, 1.0f), kLightmapGamma) * 255.0f + 0.5f);
-}
-
-// One texel: a colour above 1 keeps its hue (scaled by its largest channel), as an LDR lightmap cannot hold more.
-void writeTexel(uint8_t* destination, const float* source) {
-    float scale = 1.0f;
-    const float largest = (std::max)({source[0], source[1], source[2]});
-    if (largest > 1.0f) scale = 1.0f / largest;
-    destination[0] = encode(source[0] * scale);
-    destination[1] = encode(source[1] * scale);
-    destination[2] = encode(source[2] * scale);
-    destination[3] = 255;
-}
-
 }   // namespace
 
-LightmapSystem::LightmapSystem(LightmapPages& pages, int maxTextureWidth, int maxTextureHeight)
-    : pages_(pages), layout_(*this, maxTextureWidth, maxTextureHeight) {}
+LightmapSystem::LightmapSystem(LightmapPages& pages, const IMaterialSystemHardwareConfig& hardware)
+    : pages_(pages),
+      hardware_(hardware),
+      layout_(*this, hardware.MaxTextureWidth(), hardware.MaxTextureHeight(), hardware.MaxTextureAspectRatio()) {}
 
 void LightmapSystem::pageRange(const void* material, int firstPage, int lastPage) {
     materialOf(material)->SetMinLightmapPageID(firstPage);
@@ -56,6 +41,9 @@ int LightmapSystem::allocate(int width, int height, int offset[2], IMaterial* ma
 int LightmapSystem::allocateWhite(IMaterial* material) { return layout_.allocateWhite(material); }
 
 void LightmapSystem::endAllocation() {
+    // stock 0x28DB0: RGBA8888 without HDR, RGBA16161616 with integer HDR, RGBA16161616F with float HDR
+    const HDRType_t hdr = hardware_.GetHDRType();
+    pages_.setFormat(hdr == HDR_TYPE_FLOAT ? LightmapFormat::HdrFloat : hdr == HDR_TYPE_INTEGER ? LightmapFormat::HdrInteger : LightmapFormat::Ldr);
     layout_.end();
     for (int page = 0; page <= layout_.pageCount(); ++page) {   // the map's pages, then the dynamic page
         int width = 0, height = 0;
@@ -85,25 +73,12 @@ bool LightmapSystem::update(int page, const int size[2], const int offset[2], co
     if (width <= 0 || height <= 0 || !image) return false;
     const bool bumped = bump1 && bump2 && bump3;
     const int images = bumped ? 4 : 1;
-    std::vector<uint8_t> block(static_cast<size_t>(width) * images * height * 4);
-    const size_t rowBytes = static_cast<size_t>(width) * images * 4;
-    for (int y = 0; y < height; ++y) {
-        uint8_t* row = block.data() + static_cast<size_t>(y) * rowBytes;
-        for (int x = 0; x < width; ++x) {
-            const size_t texel = (static_cast<size_t>(y) * width + x) * 4;
-            writeTexel(row + static_cast<size_t>(x) * 4, image + texel);
-            if (!bumped) continue;
-            const float* bumps[3] = {bump1 + texel, bump2 + texel, bump3 + texel};
-            float scaled[3][3];
-            for (int channel = 0; channel < 3; ++channel) {
-                const float average = (bumps[0][channel] + bumps[1][channel] + bumps[2][channel]) * (1.0f / 3.0f);
-                const float ratio = average != 0.0f ? image[texel + channel] / average : 0.0f;
-                for (int direction = 0; direction < 3; ++direction) scaled[direction][channel] = bumps[direction][channel] * ratio;
-            }
-            for (int direction = 0; direction < 3; ++direction)
-                writeTexel(row + (static_cast<size_t>(width) * (direction + 1) + x) * 4, scaled[direction]);
-        }
-    }
+    const LightmapFormat format = pages_.format();
+    const LightmapEncoder& encoder = pages_.encoder();
+    const size_t texelBytes = LightmapTexelBytes(format);
+    const size_t rowBytes = static_cast<size_t>(width) * images * texelBytes;
+    std::vector<uint8_t> block(rowBytes * height);
+    encoder.encodeBlock(format, width, height, image, bump1, bump2, bump3, block.data(), rowBytes);
     ++updates_;
     return pages_.updateRect(page, offset[0], offset[1], width * images, height, block.data(), rowBytes);
 }

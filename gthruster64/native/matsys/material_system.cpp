@@ -24,6 +24,7 @@ constexpr const char* kFileSystemVersion = "VFileSystem022";
 constexpr const char* kBaseFileSystemVersion = "VBaseFileSystem011";
 constexpr const char* kCvarVersions[] = {"VEngineCvar007", "VEngineCvar004"};
 constexpr const char* kHardwareConfigVersion = "MaterialSystemHardwareConfig012";
+constexpr const char* kColorCorrectionVersion = "COLORCORRECTION_VERSION_1";
 constexpr const char* kStdShaderDll = "stdshader_dx9.dll";
 constexpr const char* kGameShaderDll = "game_shader_generic_garrysmod.dll";
 constexpr const char* kModeVariable = "G64_MATSYS_MODE";
@@ -89,6 +90,7 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
     if (!std::strcmp(name, "VMaterialSystemConfig002")) return &config_;
     for (const char* version : kCvarVersions)
         if (!std::strcmp(name, version)) return cvar_;
+    if (backend_ && !std::strcmp(name, kColorCorrectionVersion)) return &backend_->colorCorrection();
     if (backend_) {
         if (void* served = backend_->shaders().factory()(name, returnCode)) return served;
     }

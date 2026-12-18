@@ -744,6 +744,21 @@ static bool g_warmup = false;
 static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
 static Warmup s_warm(s_shaders, s_snapshots);
 
+// With the validation layer on (SA12_DEBUG=1) every message of severity warning or worse goes to the log as it happens.
+static void CALLBACK LogValidationMessage(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id, LPCSTR text, void*)
+{
+    // 820: a clear to a colour other than the resource's optimised one (the game clears to any colour)
+    if (severity <= D3D12_MESSAGE_SEVERITY_WARNING && id != D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE)
+        Say("shaderapi12: validation %s %d: %s", severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error" : "warning", int(id), text);
+}
+static void ReportValidationMessages(ID3D12Device* device)
+{
+    ComPtr<ID3D12InfoQueue1> queue;
+    DWORD cookie = 0;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))))
+        queue->RegisterMessageCallback(LogValidationMessage, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+}
+
 class Device final : public Stub_IShaderDevice<>
 {
 public:
@@ -774,10 +789,18 @@ public:
             if (auto get = reinterpret_cast<PFN_D3D12_GET_DEBUG_INTERFACE>(GetProcAddress(g_apis.d3d12, "D3D12GetDebugInterface")))
             {
                 ComPtr<ID3D12Debug> debug;
-                if (SUCCEEDED(get(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+                if (SUCCEEDED(get(IID_PPV_ARGS(&debug))))
+                {
+                    debug->EnableDebugLayer();
+                    // SA12_GPUVAL=1: also validate on the GPU (resource states and descriptors as the card reads them)
+                    ComPtr<ID3D12Debug1> debug1;
+                    if (GetEnvironmentVariableA("SA12_GPUVAL", dbg, sizeof dbg) && dbg[0] == '1' && SUCCEEDED(debug.As(&debug1)))
+                        debug1->SetEnableGPUBasedValidation(TRUE);
+                }
             }
         ArmLossReport();
         if (FAILED(g_apis.createDevice(a.dxgi.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)))) { Say("shaderapi12: D3D12CreateDevice failed"); return false; }
+        ReportValidationMessages(d.Get());
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
@@ -1911,6 +1934,7 @@ public:
     void SetStandardTextureHandle(StandardTextureId_t id, ShaderAPITextureHandle_t h) override
     {
         if (int(id) < 0 || int(id) >= TEXTURE_MAX_STD_TEXTURES) return;
+        if (stdTex[id] == h) return;
         stdTex[id] = h;
         Say("shaderapi12: standard texture %d registered: handle %llu", int(id), (unsigned long long)h);
     }
@@ -2351,7 +2375,8 @@ public:
         auto* l = f.List();
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_COPY_SOURCE); else f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
-        to.PlacedFootprint.Footprint = { ct ? ct->dx.res : DXGI_FORMAT_B8G8R8A8_UNORM, UINT(w), UINT(h), 1, pitch };
+        // the footprint is in the resource's own format, whoever made the resource (an imported target has it from the texture library)
+        to.PlacedFootprint.Footprint = { from->GetDesc().Format, UINT(w), UINT(h), 1, pitch };
         D3D12_TEXTURE_COPY_LOCATION fromLoc{ from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
         D3D12_BOX box{ UINT(src->x), UINT(src->y), 0, UINT(src->x + w), UINT(src->y + h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &fromLoc, &box);
