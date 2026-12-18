@@ -371,7 +371,22 @@ void QueuedRenderContext::SetPIXMarker(unsigned long color, const char* name) {
 // ---- binding
 
 void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
-    if (!material.IsPrecached()) sync([&material](RenderContext&) { material.Precache(); });
+    lastProxyData_ = proxyData;
+    material.requestLoad(G64_LOAD);
+    if (material.loadPending()) {
+        bindStandIn(material);
+        return;
+    }
+    // Without a load job (a synchronous dictionary, or a material uncached since its job) the first bind initialises the material here,
+    // on the game thread, so that the variables copied below are the ones its shader made.
+    if (!material.shaderReady()) {
+        material.Precache();
+        if (material.loadFailed()) {
+            bindStandIn(material);
+            return;
+        }
+    }
+    currentHidden_ = false;
     // Proxies are made and run here, on the game thread, before the variables are copied for this draw.
     material.ensureProxies();
     if (material.HasProxy()) material.CallBindProxy(proxyData);
@@ -399,6 +414,14 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
     command->material = &material;
     command->block = block;
     currentMaterial_ = &material;
+}
+
+// The material is still loading: draws are skipped until a bind finds it ready (docs/materialsystem-rewrite.md section 16.3).
+// The game still sees it as the bound material, and its proxies do not run for this bind.
+void QueuedRenderContext::bindStandIn(Material& material) {
+    currentMaterial_ = &material;
+    currentHidden_ = true;
+    record(&RenderContext::bindHidden);
 }
 
 void QueuedRenderContext::Bind(IMaterial* material, void* proxyData) {
@@ -755,6 +778,12 @@ IMesh* QueuedRenderContext::GetDynamicMesh(bool buffered, IMesh* vertexOverride,
 IMesh* QueuedRenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
     if (autoBind) Bind(autoBind, nullptr);
     if (!currentMaterial_) return nullptr;
+    // A mesh in the bound material's own format needs the format, which a loading material only has when its load has ended: the
+    // game thread waits for it (as it did for the shader's first snapshots) and the bind is made again with the real material.
+    if (currentHidden_ && format == 0) {
+        currentMaterial_->Precache();
+        bindMaterial(*currentMaterial_, lastProxyData_);
+    }
     // The vertex layout sa12's dynamic mesh takes: the material's format without compression, a bone weight count
     // that follows the requested format (the immediate context passes no bones).
     VertexFormat_t layout = format ? format : currentMaterial_->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
@@ -771,6 +800,7 @@ void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCo
         drawDynamic(mesh, firstIndex, indexCount);
         return;
     }
+    if (currentHidden_) return;
     auto* command = queue_.recording().append<MeshCommand>(&runDrawStatic);
     command->mesh = &mesh;
     command->first = firstIndex;
@@ -779,7 +809,7 @@ void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCo
 
 void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount) {
     mesh.drawn();
-    if (!currentMaterial_) return;
+    if (!currentMaterial_ || currentHidden_) return;
     FrameBuffer& buffer = queue_.recording();
     auto* command = buffer.append<DynamicCommand>(&runDynamic);
     DynamicDraw& draw = command->draw;
@@ -959,6 +989,7 @@ void QueuedRenderContext::BindIndexBuffer(IIndexBuffer* buffer, int offsetInByte
     *queue_.recording().append<BindIndexCommand>(&runBindIndex) = {front, buffer, offsetInBytes};
 }
 void QueuedRenderContext::Draw(MaterialPrimitiveType_t primitiveType, int firstIndex, int numIndices) {
+    if (currentHidden_) return;
     record(&RenderContext::Draw, primitiveType, firstIndex, numIndices);
 }
 void QueuedRenderContext::GetMaxToRender(IMesh* mesh, bool, int* maxVertices, int* maxIndices) {
@@ -971,6 +1002,7 @@ int QueuedRenderContext::GetMaxIndicesToRender() { return kMaxDrawIndices; }
 void QueuedRenderContext::DrawScreenSpaceQuad(IMaterial* material) {
     if (!material) return;
     bindMaterial(*materialOf(material), nullptr);
+    if (currentHidden_) return;
     record(&RenderContext::drawBoundScreenSpaceQuad);
 }
 
@@ -978,6 +1010,7 @@ void QueuedRenderContext::DrawScreenSpaceRectangle(IMaterial* material, int dest
                                                    float srcY1, int srcWidth, int srcHeight, void*, int xDice, int yDice) {
     if (!material) return;
     bindMaterial(*materialOf(material), nullptr);
+    if (currentHidden_) return;
     record(&RenderContext::drawBoundScreenSpaceRectangle, destx, desty, width, height, srcX0, srcY0, srcX1, srcY1, srcWidth, srcHeight, xDice, yDice);
 }
 // The batch is kept as its two meshes; every DrawBatch makes the dynamic mesh over them again, so a dynamic mesh the game asked for

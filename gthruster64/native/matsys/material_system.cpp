@@ -86,6 +86,7 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
         static EmptyShaderDll shaderDll;
         return &shaderDll;
     }
+    if (!std::strcmp(name, kMaterialExtensionName)) return static_cast<IG64MaterialSystem*>(&prefetch_);
     if (!std::strcmp(name, kHardwareConfigVersion)) return Sa12CreateInterface(name, returnCode);
     if (!std::strcmp(name, "VMaterialSystemConfig002")) return &config_;
     for (const char* version : kCvarVersions)
@@ -149,6 +150,7 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
 }
 
 void MaterialSystem::Disconnect() {
+    prefetch_.detach();
     backend_.reset();
     tail_.reset();
     if (deviceMgr_ && connected_) deviceMgr_->Disconnect();
@@ -172,6 +174,7 @@ InitReturnVal_t MaterialSystem::Init() {
 }
 
 void MaterialSystem::Shutdown() {
+    prefetch_.detach();
     backend_.reset();
     tail_.reset();
     if (deviceMgr_ && initialised_) deviceMgr_->Shutdown();
@@ -261,6 +264,7 @@ bool MaterialSystem::createBackend(void* window) {
     RenderBackendParts parts{*api_, *device_, *shadow_, *hardware_, config_, *util_, *lightmaps_, *files_, appFactory_, renderMode(), shaderDllPaths()};
     backend_ = RenderBackend::create(parts);
     if (!backend_) return false;
+    prefetch_.attach(*backend_);
     tail_ = std::make_unique<SystemTail>(backend_->materials(), static_cast<SystemTailHost&>(*this));
     if (pendingProxyFactory_) tail_->setProxyFactory(pendingProxyFactory_);
     return true;

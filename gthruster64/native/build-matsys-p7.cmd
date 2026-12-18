@@ -6,7 +6,7 @@ call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\matsys-p7 mkdir obj\matsys-p7
-set MS_SOURCES=matsys\names.cpp matsys\vmt_parse.cpp matsys\vmt_patch.cpp matsys\diag.cpp matsys\material_var.cpp matsys\material.cpp matsys\material_dict.cpp matsys\material_proxies.cpp matsys\var_block.cpp
+set MS_SOURCES=matsys\names.cpp matsys\vmt_parse.cpp matsys\vmt_patch.cpp matsys\diag.cpp matsys\material_var.cpp matsys\material.cpp matsys\material_dict.cpp matsys\material_loader.cpp matsys\material_proxies.cpp matsys\var_block.cpp
 set P7_SOURCES=gamesdk\convar.cpp matsys\console.cpp matsys\color_correction.cpp matsys\morph.cpp matsys\system_tail.cpp
 set FS_SOURCES=fs\io.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp
 set MS_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS

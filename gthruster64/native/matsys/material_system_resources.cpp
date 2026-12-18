@@ -170,8 +170,11 @@ void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
         &request);
 }
 
+// Every material in use is complete when this returns. The load jobs are queued for all of them first, so that they run side by side
+// on the workers, and then each is waited for.
 void MaterialSystem::CacheUsedMaterials() {
     waitForRenderQueue();
+    forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.requestLoad(G64_FRAME); }, nullptr);
     forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.Precache(); }, nullptr);
 }
 

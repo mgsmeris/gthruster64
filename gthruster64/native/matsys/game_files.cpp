@@ -43,6 +43,11 @@ bool GameFiles::read(std::string_view path, std::vector<char>& bytes) {
     return file->readAt(0, bytes.data(), bytes.size()) == bytes.size();
 }
 
+bool GameFiles::exists(std::string_view path) {
+    const std::string name(path);
+    return fileSystem_.SizeByName(name.c_str(), kPathId) > 0;
+}
+
 std::unique_ptr<g64tex::ByteSource> GameFiles::open(std::string_view name) const {
     const std::string path(name);
     void* handle = fileSystem_.Open(path.c_str(), "rb", kPathId);

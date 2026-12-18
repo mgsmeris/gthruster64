@@ -14,7 +14,8 @@ class Material;
 class TextureServices {
 public:
     virtual ~TextureServices() = default;
-    // The texture for a material var's name; never null (a missing file gives the error texture).
+    // The texture for a material var's name; never null (a missing file gives the error texture). load and loadCubeMap may be called
+    // from any thread (material load jobs make them while the shader initialises); the other calls come from the thread that draws or records.
     virtual ITexture* load(const char* name, const char* textureGroup, int creationFlags) = 0;
     virtual ITexture* loadCubeMap(const char* name, int creationFlags) = 0;
     // The shader API handle of one frame and channel of a texture; 0 when it has none.

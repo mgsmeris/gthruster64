@@ -86,6 +86,10 @@ bool IsValidIncludePath(std::string_view path) {
     return path.find_first_of(":\r\n\t?|><\"") == std::string_view::npos;
 }
 
+std::string VmtPathOf(std::string_view name, bool uncName) {
+    return uncName ? std::string(name) + ".vmt" : "materials/" + std::string(name) + ".vmt";
+}
+
 void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const VmtParseOptions& options,
              VmtLoadResult& result) {
     result.status = VmtLoadStatus::Ok;
@@ -93,7 +97,7 @@ void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const Vm
     result.patchLevels = 0;
     result.hitPatchLimit = false;
 
-    std::string path = uncName ? std::string(name) + ".vmt" : "materials/" + std::string(name) + ".vmt";
+    const std::string path = VmtPathOf(name, uncName);
     std::vector<char> bytes;
     if (!files.read(path, bytes)) {
         result.status = VmtLoadStatus::FileNotFound;

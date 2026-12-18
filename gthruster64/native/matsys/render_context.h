@@ -31,6 +31,7 @@ struct RenderContextParts {
     LightmapPages& lightmaps;
     ShaderUtil& util;
     TextureServices& textures;
+    Material* hiddenMaterial = nullptr;   // bound for the draws of a material that is still loading (queued contexts)
 };
 
 // One draw of the dynamic mesh as the game thread recorded it: the vertices and indices the caller wrote, to be written
@@ -59,6 +60,8 @@ public:
     // names, minus what the game thread already did when it recorded them (proxies, variable snapshots).
     // Binds `material` for drawing with the variable copies `params` (null: the material's own variables).
     void bindRecorded(Material& material, IMaterialVar** params);
+    // Binds the material whose draws are skipped: the game bound one that was still loading.
+    void bindHidden() { if (hidden_) immediate_.bind(*hidden_); }
     void drawDynamic(const DynamicDraw& draw);
     // Draws a mesh made by createStaticMeshRecorded, or the part of it given.
     IMesh* createStaticMeshRecorded(VertexFormat_t format, const char* textureGroup) { return immediate_.createStaticMesh(format, textureGroup); }
@@ -296,6 +299,7 @@ private:
     LightmapPages& lightmaps_;
     ShaderUtil& util_;
     TextureServices& textures_;
+    Material* hidden_;
 
     int renderDepth_ = 0;
     ITexture* localCubemap_ = nullptr;
