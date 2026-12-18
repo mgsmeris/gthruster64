@@ -105,6 +105,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "qualitytest.inc"
 #include "scenefxtest.inc"
 #include "reversedztest.inc"
+#include "passstatetest.inc"
 
 int main(int argc, char** argv)
 {
@@ -112,6 +113,7 @@ int main(int argc, char** argv)
     std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
     setvbuf(stdout, nullptr, _IONBF, 0);      // a crash must not lose the lines before it
     printf("sa12test: native D3D12 shader API\n");
+    passstate::PassStateTests();
 
     // 1. the export switch, on the installed module mapped without running it
     {
