@@ -629,6 +629,7 @@ inline const std::vector<Feature>& Features()
         { "fast_profiler", L"Lighter stutter report", L"the engine's profiler records at less cost", Group::Recommended, true },
         { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
         { "engine_load", L"Our own map load", L"map files read ahead and unpacked on worker threads; not tested in game", Group::Experimental, false },
+        { "load_frames", L"Loading screen as normal frames", L"drawn every 50 to 100 ms through the whole load, window messages taken; not tested in game", Group::Experimental, false },
         { "gfx_aniso", L"Sharper textures at a slant", L"16x anisotropic filtering of world and model textures; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_mip_bias", L"Sharper distant textures", L"a finer mip level is chosen for world and model textures; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_aa", L"Smooth edges", L"anti-aliasing of the scene before the interface; needs the DirectX 12 renderer", Group::Experimental, false },

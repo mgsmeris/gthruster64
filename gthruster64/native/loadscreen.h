@@ -7,7 +7,7 @@
 // was not looked at for 5 seconds "not responding".
 //
 // Tick() runs between two items of such a step, at most every 200 ms. It draws the loading
-// screen once and asks for the next window message without taking it. It is called
+// screen once and asks for the next window message without taking it (load_frames: see below). It is called
 //   - where the engine logs a load step (its import of tier0 COM_TimestampedLog),
 //   - before a Lua file starts (CLuaInterface::FindAndRunScript, vtable slot 97),
 //   - before the next material in CMaterialSystem::CacheUsedMaterials (the material's
@@ -16,6 +16,11 @@
 //     that loop loads the map's materials. Its first call on a material is vtable slot 21, which is
 //     hooked only while a load runs, and only for the call made at 11E8B2.
 // All are pointer swaps in an import table or a vtable; no code is changed.
+//
+// With load_frames (g_frames) the same points draw a frame about every 50 to 100 ms instead of every
+// 200 ms or later (engine/loadframes.h: the Pacer), the engine's string table repaints come every 50 ms,
+// the window's paint, system menu and caption messages are dispatched, and the calls of engine/loadsites.h
+// are points as well (TickPoint), so the three loops that ran seconds without one have them.
 //
 // The browser of the loading page (html_chromium.dll) runs on its own threads and the page's panel
 // takes the newest picture when it is painted (menusystem D260), so a repaint is all it needs.
@@ -39,6 +44,7 @@
 #include <cstdio>
 #include <cstring>
 #include "loadbar.h"
+#include "engine/loadframes.h"
 
 #pragma comment(lib, "user32.lib")
 
@@ -71,7 +77,7 @@ inline const unsigned char SurfaceCallCode[] = { 0x48, 0x8B, 0xCF, 0x48, 0x8B, 0
 inline const unsigned char TableWaitCode[] = { 0xF2, 0x0F, 0x10, 0x3D, 0x50, 0xC7, 0x31, 0x00 };                          // movsd xmm7, [3B8748]
 inline const unsigned char TwoSidedCode[] = { 0x80, 0x79, 0x33, 0x00, 0x0F, 0x97, 0xC0, 0xC3 };
 
-constexpr double IntervalMs = 200.0, StockTableWait = 0.08;
+constexpr double StockTableWait = 0.08, SparseTableWait = 0.2, FrameTableWait = 0.05;
 
 inline unsigned char* g_engine;
 inline void* g_loopReturn;
@@ -86,12 +92,13 @@ inline void (*g_onStepDone)(const char* name, double ms);   // a step ended afte
 inline void (*g_onTick)();                           // between two items of a load step, at most every 200 ms (engine_load runs its game nodes)
 inline bool (*g_skipUncache)();                      // engine_load: true when UncacheAllMaterials has nothing to undo
 inline bool g_responsive = true;                     // off: measure only
+inline bool g_frames;                                // load_frames: a frame about every 50 to 100 ms, the window's messages taken (Install reads it)
 
 struct Step { double ms; int id; char name[112]; };
 struct Load
 {
     bool active;
-    double start, lastStep, lastWindow, nextTick;
+    double start, lastStep, lastWindow;
     char step[112];                                  // what runs since lastStep
     char map[64];
     Step longest[5];
@@ -103,7 +110,6 @@ struct Load
 };
 inline void (*g_onSteps)(const Step (&longest)[5]);  // the load is over
 inline Load g_load;
-inline bool g_busy;                                  // game thread: inside Tick
 
 inline double NowMs()
 {
@@ -160,6 +166,21 @@ inline void LookAtWindow()
     PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
 }
 
+inline bool CanDraw() { return !InFrame(); }
+
+// The work of a frame before the repaint: the load graph's game nodes, and the bar's value for the dialog.
+inline void RunLoadSteps()
+{
+    if (g_onTick) g_onTick();
+    loadbar::Push(NowMs());
+}
+
+inline void PumpMessages() { loadframes::PumpWindowMessages(g_frames); }
+
+// The frames of a load. A frame's own window update is noted by HookSwap; anything that reaches a
+// point while a frame runs (the messages it dispatches, the engine code it calls) is refused.
+inline loadframes::Pacer g_pacer{ { NowMs, CanDraw, RunLoadSteps, Repaint, PumpMessages }, loadframes::SparseConfig };
+
 inline void Keep(Step (&top)[5], double ms, const char* name, int id)
 {
     if (ms <= top[4].ms) return;
@@ -193,7 +214,7 @@ inline void Begin(double now)
     l = {};
     l.active = true;
     l.start = l.lastStep = l.lastWindow = now;
-    l.nextTick = now + IntervalMs;
+    g_pacer.Begin(now);
     strcpy_s(l.step, "load start");
     GetProcessIoCounters(GetCurrentProcess(), &l.io);
     if (g_onStep) g_onStep(0);
@@ -222,6 +243,12 @@ inline void Finish(double now, bool complete)
               l.reloads, l.reloadMs / 1000, static_cast<unsigned long long>(io.ReadOperationCount - l.io.ReadOperationCount),
               (io.ReadTransferCount - l.io.ReadTransferCount) / 1048576.0);
         for (int i = 0; i < 5 && l.longest[i].ms > 0; i++) g_log("load: longest step %d: %.0f ms, %s", i + 1, l.longest[i].ms, l.longest[i].name);
+        if (g_frames)
+        {
+            const loadframes::Stats& f = g_pacer.GetStats();
+            g_log("load frames: %u frames, %u due frames the engine could not draw, %u points reached from inside a frame refused, %.0f ms in frames (%.1f%% of the load)",
+                  f.frames, f.notDrawn, f.refused, f.frameMs, 100 * f.frameMs / (now - l.start));
+        }
     }
     if (g_onSteps) g_onSteps(l.longest);
     if (g_onEnd) g_onEnd(complete);
@@ -258,23 +285,16 @@ inline bool Follow(double now)
 inline void Tick(double now)
 {
     Load& l = g_load;
-    if (!g_responsive || g_busy || now < l.nextTick || now - l.lastWindow < IntervalMs || InFrame()) return;
-    g_busy = true;
-    if (g_onTick) g_onTick();
-    loadbar::Push(now);
-    if (Repaint()) l.repaints++;                     // its SwapBuffers notes the window update
-    LookAtWindow();
-    g_busy = false;
-    double end = NowMs(), cost = end - now;
-    l.repaintMs += cost;
-    double wait = cost * 20 > IntervalMs ? cost * 20 : IntervalMs;                  // never more than about 5% of the load
-    l.nextTick = end + (wait < 1000 ? wait : 1000);
+    if (!g_responsive || now - l.lastWindow < g_pacer.GetConfig().minWaitMs) return;   // the engine drew a moment ago
+    const double spent = g_pacer.GetStats().frameMs;
+    if (g_pacer.Point()) l.repaints++;               // its SwapBuffers notes the window update
+    l.repaintMs += g_pacer.GetStats().frameMs - spent;
 }
 
 // A new step starts now.
 inline void Mark(const char* name)
 {
-    if (g_busy) return;
+    if (g_pacer.InFrame()) return;
     double now = NowMs();
     if (!Follow(now)) return;
     Load& l = g_load;
@@ -299,6 +319,14 @@ inline PtrFn g_origPrecache, g_origCacheUsed, g_origUncache;
 inline FindFn g_origFind;
 
 inline bool Ours() { return g_engine && (g_load.active || Loading()) && g_mainThread && g_mainThread(); }
+
+// Game thread, from a point inside a long step: a hooked call, or a call site of engine/loadsites.h.
+inline void TickPoint()
+{
+    if (!Ours()) return;
+    double now = NowMs();
+    if (Follow(now)) Tick(now);
+}
 
 inline void HookLog(const char* fmt, ...)
 {
@@ -332,28 +360,20 @@ inline void HookSwap(void* ms)
     Follow(now);
     if (!g_load.active) return;
     EndGap(now);
-    if (g_busy) return;
+    if (g_pacer.InFrame()) return;
     loadbar::Push(now);                              // shown by the next frame
     g_load.stockUpdates++;
 }
 
 inline uintptr_t HookPrecache(void* material)
 {
-    if (_ReturnAddress() == g_loopReturn && Ours())
-    {
-        double now = NowMs();
-        if (Follow(now)) Tick(now);
-    }
+    if (_ReturnAddress() == g_loopReturn) TickPoint();
     return g_origPrecache(material);
 }
 
 inline bool HookTwoSided(void* material)
 {
-    if (_ReturnAddress() == g_engine + RvaSurfaceReturn && Ours())
-    {
-        double now = NowMs();
-        if (Follow(now)) Tick(now);
-    }
+    if (_ReturnAddress() == g_engine + RvaSurfaceReturn) TickPoint();
     return g_origTwoSided(material);
 }
 
@@ -478,7 +498,8 @@ inline const char* Install(unsigned char* en, unsigned char* ms, unsigned char* 
     for (int i = 0; i < 6; i++) { g_slots[i] = slots[i]; *slots[i].orig = slots[i].stock; }
     for (const Slot& s : slots)
         if (!Swap(s.at, s.hook)) { Remove(); return "could not write a pointer"; }
-    if (g_responsive) SetTableWait(IntervalMs / 1000);
+    g_pacer.Reconfigure(g_frames ? loadframes::FrameConfig : loadframes::SparseConfig);
+    if (g_responsive) SetTableWait(g_frames ? FrameTableWait : SparseTableWait);
     g_on = true;
     return nullptr;
 }
