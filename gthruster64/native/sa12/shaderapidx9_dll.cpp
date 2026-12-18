@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "../core/g64core.h"
 #include "../launcher/launcher_core.h"
@@ -22,6 +23,7 @@ extern "C" void Sa12SetLog(void (*log)(const char* line), void* (*stock)(const c
 extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name));
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
+extern "C" void Sa12SetDataFolder(const wchar_t* dir);
 
 // The build lock (redirect.h). Not exported yet: this DLL has not been run in the game, so the
 // redirect loader keeps refusing it ("no readable G64TestedBuilds export"). When it has been
@@ -92,6 +94,7 @@ void Connect()
     const std::wstring folder = ProductFolder();
     ConnectCore(folder);
     Sa12SetLog(LogLine, nullptr);
+    Sa12SetDataFolder(folder.c_str());      // gthruster64\shadercache, the cache the in-module path fills
     ApplyOptions(folder);
     LogLine("shaderapidx9: gThruster64 D3D12 shader API loaded as the game's shader API module");
 }

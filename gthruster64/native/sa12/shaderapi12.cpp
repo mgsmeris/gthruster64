@@ -737,6 +737,10 @@ static ShaderManager s_shaders;
 static void* ShaderFactory(const char* name, int* rc);     // what DeviceMgr::SetMode returns
 static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
+// The folder of shadercache\ and gpu-lost.txt (Sa12SetDataFolder); empty: the folder of the module
+// this code is linked into, which is <GarrysMod>\gthruster64\ for gthruster64-ingame.dll.
+static std::wstring g_dataFolder;
+static std::wstring DataFolder() { return g_dataFolder.empty() ? ShaderManager::ModuleFolder() : g_dataFolder; }
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
@@ -813,7 +817,7 @@ public:
         if (!s_shaders.Opened())
         {
             s_shaders.log = Say;
-            s_shaders.SetCacheDir(ShaderManager::ModuleFolder() + L"\\shadercache");
+            s_shaders.SetCacheDir(DataFolder() + L"\\shadercache");
             // combos compile in the background; SA12_SYNC_SHADERS=1 (offline tests): at first draw
             char sync[4] = {};
             s_shaders.async = !(GetEnvironmentVariableA("SA12_SYNC_SHADERS", sync, sizeof sync) && sync[0] == '1');
@@ -2702,7 +2706,7 @@ static DebugTextures s_dbg;
 // ---- a lost graphics device
 // The report of what the card was doing costs some speed, so it is only collected in the sessions
 // after a loss: the loss leaves a file beside the shader cache.
-static std::wstring LossFile() { return ShaderManager::ModuleFolder() + L"\\gpu-lost.txt"; }
+static std::wstring LossFile() { return DataFolder() + L"\\gpu-lost.txt"; }
 static void ArmLossReport()
 {
     if (GetFileAttributesW(LossFile().c_str()) == INVALID_FILE_ATTRIBUTES) return;
@@ -2957,6 +2961,9 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
 
 // Where the game's shaders are (offline tests run outside the game folder).
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
+// The folder of the shader cache and the lost-device marker, before the first device is made: the
+// drop-in shaderapidx9.dll (in gthruster64\bin\win64\) shares the one gthruster64-ingame.dll uses.
+extern "C" void Sa12SetDataFolder(const wchar_t* dir) { sa12::g_dataFolder = dir ? dir : L""; }
 // shaderapi_constant_reuse, shaderapi_depth_only_draws and shaderapi_texture_heaps; applied to the device made next and the current one
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps)
 {

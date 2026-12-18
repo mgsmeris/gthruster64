@@ -28,6 +28,7 @@ inline DWORD* g_exportSlot = nullptr;
 inline DWORD g_exportRva = 0;
 inline void (*g_report)(bool ok, const char* why) = nullptr;
 inline void* g_cookie = nullptr;
+inline void (*g_log)(const char* line) = nullptr;
 inline int g_mode = 0;                          // 0 undecided, 1 ours, 2 stock
 
 inline void* Factory(const char* name, int* rc)
@@ -103,6 +104,28 @@ inline const char* PatchExport(HMODULE m)
     __except (EXCEPTION_EXECUTE_HANDLER) { return "shaderapidx9.dll headers unreadable"; }
 }
 
+// True when the mapped shaderapidx9.dll is our drop-in (sa12/shaderapidx9_dll.cpp), which the
+// redirect loader (redirect.h, mod_shaderapi) loads only when it exports a G64TestedBuilds list;
+// the game's own file has none. The drop-in serves the D3D12 shader API itself, so the switch
+// leaves it alone: two copies of this shader API in one process would each make a device and
+// share the shader cache folder.
+inline bool IsDropIn(HMODULE m)
+{
+    auto base = reinterpret_cast<const unsigned char*>(m);
+    __try
+    {
+        auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dir.VirtualAddress) return false;
+        auto ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+        auto names = reinterpret_cast<const DWORD*>(base + ex->AddressOfNames);
+        for (DWORD i = 0; i < ex->NumberOfNames; i++)
+            if (!strcmp(reinterpret_cast<const char*>(base + names[i]), "G64TestedBuilds")) return true;
+        return false;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 // Puts the export back (factories already handed out stay valid: the stub is never freed).
 inline void Disarm()
 {
@@ -119,6 +142,11 @@ inline VOID CALLBACK OnDllLoaded(ULONG reason, const DllLoaded* d, void*)
     constexpr wchar_t name[] = L"shaderapidx9.dll";
     if (reason != 1 || g_exportSlot || !d || !d->baseName) return;
     if (d->baseName->Length != sizeof name - sizeof(wchar_t) || _wcsnicmp(d->baseName->Buffer, name, _countof(name) - 1)) return;
+    if (IsDropIn(static_cast<HMODULE>(d->base)))
+    {
+        if (g_log) g_log("shaderapi_d3d12: stands aside, shaderapidx9.dll is gThruster64's drop-in (mod_shaderapi) and serves the D3D12 shader API");
+        return;
+    }
     const char* why = PatchExport(static_cast<HMODULE>(d->base));
     if (g_report) g_report(!why, why ? why : "shaderapidx9.dll mapped: its factory now goes to the D3D12 shader API");
 }
@@ -128,6 +156,7 @@ inline VOID CALLBACK OnDllLoaded(ULONG reason, const DllLoaded* d, void*)
 inline bool Arm(void (*report)(bool ok, const char* why), void (*log)(const char*), char* why, size_t n)
 {
     g_report = report;
+    g_log = log;
     if (GetModuleHandleW(L"shaderapidx9.dll")) { snprintf(why, n, "shaderapidx9.dll is loaded already"); return false; }
     Sa12SetLog(log, [](const char* nm, int* rc) -> void* { return g_stock ? g_stock(nm, rc) : nullptr; });
     using DllNotify = VOID(CALLBACK*)(ULONG, const DllLoaded*, void*);

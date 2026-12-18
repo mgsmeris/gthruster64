@@ -39,14 +39,19 @@ repair place and check it like any other file). The redirect loader (`redirect.h
 place of the game's file when `mod_shaderapi=1` and its build list allows it. Nothing intercepts
 a factory then: materialsystem gets our `CreateInterface` from the file it loaded.
 
-- **Exports.** The stock file exports `CreateInterface` and a data symbol `cvar`; ours exports
-  `CreateInterface` only.
+- **Exports.** The stock file exports `CreateInterface` and a data symbol `cvar` (tier1's
+  `g_pCVar`); ours exports `CreateInterface` only. No game binary imports `cvar`: the import
+  tables of every DLL and exe in `bin\win64\`, `garrysmod\bin\win64\` and the game folder
+  (`engine`, `materialsystem`, `studiorender`, `launcher`, `stdshader_dx9`, `client` among them)
+  name no `shaderapidx9.dll` at all, delay-loads included. The module is only reached through
+  `GetProcAddress(..., "CreateInterface")`.
 - **Interfaces served** (the version strings in the stock file; `VShaderUtil001`,
   `VEngineCvar004`, `VFileSystem022` and the others found there are interfaces it asks for):
   `ShaderDeviceMgr001`, `MaterialSystemHardwareConfig012`, `ShaderApi030`, `ShaderDevice001`,
   `ShaderShadow010`, `DebugTextureInfo001` and `VBAllocTracker001`. Every other name returns
   null with `IFACE_FAILED`, as the stock factory does.
-- **Core.** On the first `CreateInterface` call (never in `DllMain`) the DLL loads
+- **Core.** On the first `CreateInterface` call (never in `DllMain`; materialsystem calls it after
+  `Sys_LoadModule` has returned, outside the loader lock) the DLL loads
   `gthruster64_core.dll` by full path from the gthruster64 folder, two levels above itself, opens
   `gthruster64-dll.log` through it (the first user names the file) and hands the profiler to the
   shader API. It reads the four `shaderapi_*` switches from `gthruster-options.txt` there.
@@ -57,16 +62,23 @@ a factory then: materialsystem gets our `CreateInterface` from the file it loade
   game's `engine.dll`, `client.dll` and stock `shaderapidx9.dll`.
 - **The in-module path stays.** `shaderapi_d3d12` and the factory intercept work as before and
   share the same object file; the intercept goes in the commit that makes `mod_shaderapi` the
-  default.
+  default. The two never both serve: when the `shaderapidx9.dll` that is mapped exports
+  `G64TestedBuilds` (only our drop-in does, and the redirect loads no file without it), the
+  intercept leaves its export alone and logs that it stands aside (`sa12::IsDropIn`). Two copies
+  would each make a D3D12 device and write the same cache files.
+- **Shader cache.** Both paths use `<GarrysMod>\gthruster64\shadercache` and
+  `gthruster64\gpu-lost.txt`: the drop-in names the gthruster64 folder with `Sa12SetDataFolder`
+  before any device is made. The files come from the same `shaderapi12.obj`, so their format is
+  the same, and switching between the paths keeps a warm cache.
 - **Not moved yet.** The telemetry and profiler hooks the in-game module reads
   (`Sa12FrameStats`, `Sa12LiveState`, `Sa12PresentThread`, `Sa12SetShaderEvents`) are not
-  reachable from a separate DLL; the shader cache lives in `bin\win64\shadercache` beside the DLL
-  instead of beside the module.
+  reachable from a separate DLL.
 - **Test.** `sa12dlltest` copies the DLL and the core into a folder with the game's layout, loads
   it with `LoadLibrary`, checks the export list and that no build list is exported, asks for
   each interface by name (the header's last slot against GMod's slot count, every vtable entry
-  inside the DLL), makes a device and swap chain on a hidden window, and reads the log the DLL
-  wrote through the core.
+  inside the DLL), makes a device and swap chain on a hidden window, checks the shader cache is
+  `gthruster64\shadercache`, and reads the log the DLL wrote through the core. The scratch folder
+  (`%TEMP%\sa12dlltest`) is emptied at the start of each run.
 
 ### dxsupport.cfg and KeyValues
 

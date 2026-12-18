@@ -133,6 +133,13 @@ int main(int argc, char** argv)
             Check(sa12::g_mode == 1, "this machine gets the D3D12 shader API");
             Check(mgr == sa12::Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr) && rc == 0, "the switch serves our device manager");
             sa12::Disarm();
+            // a redirected drop-in carries a build list (redirectfake-ours.dll stands in for it): the switch leaves it alone
+            char exe[MAX_PATH];
+            std::string obj(exe, GetModuleFileNameA(nullptr, exe, MAX_PATH));
+            obj.resize(obj.rfind('\\'));
+            HMODULE ours = LoadLibraryExA((obj + "\\redirectfake-ours.dll").c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+            Check(ours && sa12::IsDropIn(ours) && !sa12::IsDropIn(m), "a module with G64TestedBuilds is the drop-in, the game's file is not");
+            if (ours) FreeLibrary(ours);
         }
     }
 

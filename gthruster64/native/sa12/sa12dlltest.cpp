@@ -1,10 +1,12 @@
 // The drop-in shaderapidx9.dll (sa12/shaderapidx9_dll.cpp), loaded as the game would load it:
 // by LoadLibrary, from <game>\gthruster64\bin\win64\, with the core in <game>\gthruster64\.
 //   sa12dlltest [path to shaderapidx9.dll] [path to gthruster64_core.dll]
-// The files are copied into a scratch folder with the game's layout first.
+// The files are copied into a scratch folder with the game's layout first. The DLL stays loaded
+// until the test exits, so the folder is emptied at the start of the next run.
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -109,12 +111,14 @@ int main(int argc, char** argv)
     // the game's layout: <scratch>\gthruster64\bin\win64\shaderapidx9.dll, the core and the options one folder above bin
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
-    const std::wstring product = gtl::Join(gtl::Join(temp, L"sa12dlltest"), L"gthruster64");
+    const std::wstring scratch = gtl::Join(temp, L"sa12dlltest");
+    std::error_code ignored;
+    std::filesystem::remove_all(scratch, ignored);     // the last run's files, shader cache included
+    const std::wstring product = gtl::Join(scratch, L"gthruster64");
     const std::wstring binDir = gtl::Join(gtl::Join(product, L"bin"), L"win64");
     gtl::MakeDirs(binDir);
     const std::wstring dll = gtl::Join(binDir, L"shaderapidx9.dll");
     const std::wstring log = gtl::Join(product, L"gthruster64-dll.log");
-    DeleteFileW(log.c_str());
     gtl::WriteAll(gtl::Join(product, L"gthruster-options.txt"), "shaderapi_constant_reuse=1\nshaderapi_depth_only_draws=1\nshaderapi_texture_heaps=1\nshaderapi_warmup=0\n");
     Check(CopyTo(dllSource, dll), "shaderapidx9.dll copied to gthruster64\\bin\\win64");
     Check(CopyTo(coreSource, gtl::Join(product, L"gthruster64_core.dll")), "gthruster64_core.dll copied to gthruster64");
@@ -185,6 +189,8 @@ int main(int argc, char** argv)
         CreateInterfaceFn factory = mgr->SetMode(window, 0, mode);
         Check(factory != nullptr, "SetMode made the device and swap chain");
         if (factory) Check(factory(SHADERAPI_INTERFACE_VERSION, nullptr) == api, "SetMode's factory gives the shader API");
+        Check(gtl::DirExists(gtl::Join(product, L"shadercache")) && !gtl::DirExists(gtl::Join(binDir, L"shadercache")),
+              "the shader cache is gthruster64\\shadercache, the in-module path's folder");
         auto* hardware = static_cast<IMaterialSystemHardwareConfig*>(create(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
         Check(hardware->GetDXSupportLevel() >= 90 && hardware->SupportsShaderModel_3_0(), "hardware config after SetMode");
         DestroyWindow(window);
