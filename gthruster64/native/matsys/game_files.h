@@ -34,6 +34,8 @@ public:
 
     // VmtFileSource: the whole file.
     bool read(std::string_view path, std::vector<char>& bytes) override;
+    // The file system's size query: no handle is opened. An empty file counts as absent (a material file is never empty).
+    bool exists(std::string_view path) override;
     // FileOpener: a file whose ranges can be read from several threads.
     std::unique_ptr<g64tex::ByteSource> open(std::string_view name) const override;
 

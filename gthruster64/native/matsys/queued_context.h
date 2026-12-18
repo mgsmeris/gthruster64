@@ -281,6 +281,7 @@ private:
     void keepTexture(ITexture* texture);
     const char* copyString(const char* text);
     void bindMaterial(Material& material, void* proxyData);
+    void bindStandIn(Material& material);
     void drawMesh(QueuedMesh& mesh, int firstIndex, int indexCount);
     void drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount);
     void recordPrimitive(QueuedMesh& mesh, MaterialPrimitiveType_t type);
@@ -306,6 +307,8 @@ private:
     static constexpr int kFrameBufferCopies = 4;
     ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     Material* currentMaterial_ = nullptr;
+    bool currentHidden_ = false;   // the bound material is still loading: its draws are not recorded
+    void* lastProxyData_ = nullptr;
     uint64_t lastKeptSerial_ = ~0ull;
     ITexture* lastKeptTexture_ = nullptr;
 

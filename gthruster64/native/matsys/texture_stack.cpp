@@ -68,6 +68,10 @@ TextureServices& TextureStack::services() { return *impl_->services; }
 
 bool TextureStack::isLoaded(const char* name) const { return impl_->system->findLoaded(name) != nullptr; }
 
+void TextureStack::prefetch(const char* name, const char* group) {
+    impl_->system->release(impl_->system->loadFile(name, group));
+}
+
 ITexture* TextureStack::createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags) {
     g64tex::Texture* texture = impl_->system->createProcedural(name, group, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
                                                                static_cast<g64tex::ImageFormat>(format), flags);

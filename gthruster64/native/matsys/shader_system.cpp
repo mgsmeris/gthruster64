@@ -16,6 +16,41 @@ constexpr const char* kShaderSystemInterface = "ShaderSystem002";
 constexpr const char* kHardwareConfigInterface = "MaterialSystemHardwareConfig012";
 constexpr const char* kSystemConfigInterface = "VMaterialSystemConfig002";
 constexpr int kNoSampler = -1;
+constexpr const char* kLocalCubemapName = "env_cubemap";   // the map's local cubemap, bound by the shader at draw time
+
+// The standard parameters every CBaseShader declares first (ShaderMaterialVars_t).
+constexpr size_t kColorParam = 4;
+constexpr size_t kAlphaParam = 5;
+
+constexpr VMatrix kIdentityMatrix = {{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
+
+// What stock CShaderSystem::InitShaderParameters does after the shader's InitShaderParams (RVA 0x49430): $color and
+// $alpha default to opaque white, and every parameter still undefined gets the plain value of its type. Textures and
+// strings stay undefined, so a shader loads only what the material names.
+void applyParamDefaults(const ShaderDef& def, IMaterialVar** params) {
+    if (!params[kColorParam]->IsDefined()) params[kColorParam]->SetVecValue3(1.0f, 1.0f, 1.0f);
+    if (!params[kAlphaParam]->IsDefined()) params[kAlphaParam]->SetFloatValue(1.0f);
+    for (size_t index = def.params.size(); index-- > 0;) {
+        IMaterialVar* var = params[index];
+        if (var->IsDefined()) continue;
+        switch (def.params[index].type) {
+        case ShaderParamType::Integer:
+        case ShaderParamType::Bool: var->SetIntValue(0); break;
+        case ShaderParamType::Color: var->SetVecValue3(1.0f, 1.0f, 1.0f); break;
+        case ShaderParamType::Vec2: var->SetVecValue2(0.0f, 0.0f); break;
+        case ShaderParamType::Vec3: var->SetVecValue3(0.0f, 0.0f, 0.0f); break;
+        case ShaderParamType::Vec4: var->SetVecValue4(0.0f, 0.0f, 0.0f, 0.0f); break;
+        case ShaderParamType::Float: var->SetFloatValue(0.0f); break;
+        case ShaderParamType::FourCC: var->SetFourCCValue(0, nullptr); break;
+        case ShaderParamType::Matrix:
+        case ShaderParamType::Matrix4x2: var->SetMatrixValue(kIdentityMatrix); break;
+        case ShaderParamType::Material: var->SetMaterialValue(nullptr); break;
+        case ShaderParamType::Texture:
+        case ShaderParamType::EnvMap:
+        case ShaderParamType::String: break;
+        }
+    }
+}
 
 struct EntryLock {
     explicit EntryLock(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
@@ -94,7 +129,7 @@ public:
     void LoadCubeMap(IMaterialVar**, IMaterialVar* textureVar, int additionalCreationFlags) override {
         if (!textureVar || !textureVar->IsDefined() || textureVar->type() == MATERIAL_VAR_TYPE_TEXTURE) return;
         const char* name = textureVar->GetStringValue();
-        if (!_stricmp(name, "env_cubemap")) return;   // the map's local cubemap, bound by the shader at draw time
+        if (!_stricmp(name, kLocalCubemapName)) return;
         textureVar->SetTextureValue(owner_.textures_.loadCubeMap(name, additionalCreationFlags));
     }
 
@@ -136,36 +171,73 @@ ShaderApiTextureHandle ShaderSystem::textureHandle(ITexture* texture, int frame,
     return texture ? textures_.apiHandle(texture, frame, channel) : 0;
 }
 
+// Three holds of the entry lock with the texture headers read between them, so that a draw on the render thread waits
+// at most for one shader call of another thread's material, never for its file reads. The render state is handed to the
+// material complete, in the last hold: a draw never sees one half built.
 void ShaderSystem::initialiseMaterial(Material& material) {
-    EntryLock lock(entryLock_);
-    constexpr int kMaxFallbackDepth = 4;
-    IShader* shader = material.shader();
-    for (int depth = 0; shader; ++depth) {
-        IMaterialVar** params = material.GetShaderParams();
-        shader->InitShaderParams(params, material.GetName());
-        const char* fallback = depth < kMaxFallbackDepth ? shader->GetFallbackShader(params) : nullptr;
-        const ShaderDef* fallbackDef = fallback && *fallback ? catalog_.find(fallback) : nullptr;
-        if (!fallbackDef || fallbackDef->shader == shader || !material.useFallbackShader(fallbackDef->name)) break;
-        shader = material.shader();
-    }
-
     auto state = std::make_unique<ShaderRenderState>();
-    material.setRenderState(std::move(state));
-    if (!shader) return;
-    shader->InitShaderInstance(material.GetShaderParams(), initFace_.get(), material.GetName(), material.GetTextureGroupName());
-    buildGroup(material, 0, material.GetShaderParams());
-    ShaderRenderState& built = *material.renderState();
-    const SnapshotGroup& base = built.groups[0];
+    const ShaderDef* def = initialiseParams(material);
+    if (!def) {
+        material.setRenderState(std::move(state));
+        return;
+    }
+    IShader* shader = def->shader;
     IMaterialVar** params = material.GetShaderParams();
+
+    const std::vector<ITexture*> headersRead = readTextureHeaders(*def, material);
+    {
+        EntryLock lock(entryLock_);
+        shader->InitShaderInstance(params, initFace_.get(), material.GetName(), material.GetTextureGroupName());
+    }
+    for (ITexture* texture : headersRead) textures_.release(texture);   // the shader's own loads hold the ones it uses
+
+    EntryLock lock(entryLock_);
+    buildGroup(*shader, *state, 0, params);
+    const SnapshotGroup& base = state->groups[0];
     for (int pass = 0; pass < base.passCount; ++pass)
-        if (api_.IsTranslucent(base.snapshots[pass])) built.flags |= kStateTranslucent;
-    if (shader->NeedsFullFrameBufferTexture(params, false)) built.flags |= kStateNeedsFullFrameBuffer;
-    if (shader->NeedsPowerOfTwoFrameBufferTexture(params, false)) built.flags |= kStateNeedsPowerOfTwoFrameBuffer;
+        if (api_.IsTranslucent(base.snapshots[pass])) state->flags |= kStateTranslucent;
+    if (shader->NeedsFullFrameBufferTexture(params, false)) state->flags |= kStateNeedsFullFrameBuffer;
+    if (shader->NeedsPowerOfTwoFrameBufferTexture(params, false)) state->flags |= kStateNeedsPowerOfTwoFrameBuffer;
     if (base.passCount > 0) {
         StateSnapshot_t ids[kMaxPassesPerGroup];
         for (int pass = 0; pass < base.passCount; ++pass) ids[pass] = base.snapshots[pass];
-        built.vertexFormat = api_.ComputeVertexFormat(base.passCount, ids);
+        state->vertexFormat = api_.ComputeVertexFormat(base.passCount, ids);
     }
+    material.setRenderState(std::move(state));
+}
+
+// InitShaderParams, the stock defaults and the fallback chain, in one hold of the entry lock. The shader the chain ends
+// at, or null for a material without one.
+const ShaderDef* ShaderSystem::initialiseParams(Material& material) {
+    constexpr int kMaxFallbackDepth = 4;
+    EntryLock lock(entryLock_);
+    const ShaderDef* def = material.shader() ? catalog_.find(material.shaderName()) : nullptr;
+    for (int depth = 0; def; ++depth) {
+        IMaterialVar** params = material.GetShaderParams();
+        def->shader->InitShaderParams(params, material.GetName());
+        applyParamDefaults(*def, params);
+        const char* fallback = depth < kMaxFallbackDepth ? def->shader->GetFallbackShader(params) : nullptr;
+        const ShaderDef* fallbackDef = fallback && *fallback ? catalog_.find(fallback) : nullptr;
+        if (!fallbackDef || fallbackDef == def || !material.useFallbackShader(fallbackDef->name)) break;
+        def = fallbackDef;
+    }
+    return def;
+}
+
+// Starts every texture the material names for a texture parameter and waits for the headers, without the entry lock.
+// InitShaderInstance then finds them read (the library keys textures by name) and the shadow pass's questions about them
+// (translucency, format) do not wait. The references taken are the caller's to give back.
+std::vector<ITexture*> ShaderSystem::readTextureHeaders(const ShaderDef& def, Material& material) {
+    std::vector<ITexture*> textures;
+    IMaterialVar** params = material.GetShaderParams();
+    for (size_t index = 0; index < def.params.size(); ++index) {
+        const IMaterialVar* var = params[index];
+        if (def.params[index].type != ShaderParamType::Texture || var->type() != MATERIAL_VAR_TYPE_STRING) continue;
+        const char* name = var->GetStringValue();
+        if (_stricmp(name, kLocalCubemapName)) textures.push_back(textures_.load(name, material.GetTextureGroupName(), 0));
+    }
+    for (ITexture* texture : textures) textures_.awaitHeader(texture);   // every read is started before the first wait
+    return textures;
 }
 
 void ShaderSystem::releaseMaterial(Material& material) {
@@ -180,14 +252,14 @@ void ShaderSystem::releaseMaterial(Material& material) {
     }
 }
 
-void ShaderSystem::buildGroup(Material& material, int modulation, IMaterialVar** params) {
-    SnapshotGroup& group = material.renderState()->groups[modulation];
+void ShaderSystem::buildGroup(IShader& shader, ShaderRenderState& state, int modulation, IMaterialVar** params) {
+    SnapshotGroup& group = state.groups[modulation];
     group = SnapshotGroup{};
     group.built = true;
     ActiveGroup saved = *active_;
     *active_ = {&group, 0, true};
     shadow_.SetDefaultState();
-    material.shader()->DrawElements(params, modulation, &shadow_, nullptr, 0, &group.contextData);
+    shader.DrawElements(params, modulation, &shadow_, nullptr, 0, &group.contextData);
     group.passCount = static_cast<uint8_t>(active_->pass);
     *active_ = saved;
 }
@@ -227,7 +299,7 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     if (!state || !shader) return;
     IMaterialVar** params = material.drawParams();
     const int modulation = shader->ComputeModulationFlags(params, &api_) & (kModulationGroupCount - 1);
-    if (!state->groups[modulation].built) buildGroup(material, modulation, params);
+    if (!state->groups[modulation].built) buildGroup(*shader, *state, modulation, params);
     SnapshotGroup& group = state->groups[modulation];
     if (group.passCount == 0) return;
 

@@ -14,6 +14,8 @@ constexpr uint16_t kMaxVarSymbols = 0xFFFE;
 constexpr const char kErrorMaterialName[] = "___error";
 constexpr const char kErrorMaterialVmt[] = "\"Wireframe\"\n{\n\t\"$color\" \"[1 0 1]\"\n}\n";
 constexpr const char kErrorGroup[] = "Other";
+constexpr const char kHiddenMaterialName[] = "___hidden";
+constexpr const char kHiddenMaterialVmt[] = "\"Wireframe\"\n{\n\t\"$no_draw\" \"1\"\n}\n";
 // TEXTURE_GROUP_OTHER, the group stock CreateMaterial gives every material it makes (RVA 0x19B83).
 constexpr const char kManualGroup[] = "Other textures";
 
@@ -33,7 +35,13 @@ NormalizedName keyOf(const std::string& name, bool manual) {
 }   // namespace
 
 MaterialDict::MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, MaterialConditions conditions)
-    : files_(files), shaders_(shaders), conditions_(conditions) {
+    : files_(files), shaders_(shaders), conditions_(conditions), loader_(std::make_unique<MaterialLoader>(nullptr)) {
+    hidden_ = std::make_unique<Material>(*this, kHiddenMaterialName, kErrorGroup, true);
+    auto hiddenDoc = std::make_unique<VmtDoc>();
+    hiddenDoc->parseOwned(std::vector<char>(kHiddenMaterialVmt, kHiddenMaterialVmt + sizeof(kHiddenMaterialVmt) - 1));
+    hidden_->setSource(std::move(hiddenDoc));
+    hidden_->IncrementReferenceCount();
+
     auto error = std::make_unique<Material>(*this, kErrorMaterialName, kErrorGroup, true);
     error->markError();
     auto doc = std::make_unique<VmtDoc>();
@@ -45,6 +53,21 @@ MaterialDict::MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, M
 }
 
 MaterialDict::~MaterialDict() = default;
+
+void MaterialDict::enableStreaming(const G64Core* core) { loader_ = std::make_unique<MaterialLoader>(core); }
+
+void MaterialDict::setShaderRuntime(MaterialShaderRuntime* runtime) {
+    runtime_ = runtime;
+    // The stand-in is bound by the render thread in the middle of a frame: its shader state is made here.
+    if (runtime) hidden_->Precache();
+}
+
+std::unique_ptr<VmtDoc> MaterialDict::readDocument(std::string_view name) {
+    VmtLoadResult loaded;
+    LoadVmt(files_, name, isUncName(name), {}, loaded);
+    if (loaded.status == VmtLoadStatus::FileNotFound) return nullptr;
+    return std::make_unique<VmtDoc>(std::move(loaded.vmt));
+}
 
 Material* MaterialDict::add(std::unique_ptr<Material> material, const NormalizedName& key) {
     MaterialHandle handle;
@@ -66,31 +89,50 @@ Material* MaterialDict::add(std::unique_ptr<Material> material, const Normalized
 
 bool MaterialDict::isLoaded(std::string_view name) const {
     NormalizedName key;
-    return NormalizeName(name, key) && names_.find(key) != NameTable::kNotFound;
+    if (!NormalizeName(name, key)) return false;
+    std::lock_guard lock(mutex_);
+    return names_.find(key) != NameTable::kNotFound;
 }
 
-Material* MaterialDict::find(std::string_view name, std::string_view textureGroup, bool complain) {
-    ++stats_.lookups;
+Material* MaterialDict::find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
+    return findOrLoad(name, textureGroup, complain, priority);
+}
+
+bool MaterialDict::prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority) {
+    if (!streaming()) return false;
+    const Material* material = findOrLoad(name, textureGroup, false, priority);
+    return material && material != error_;
+}
+
+Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
     NormalizedName key;
     if (!NormalizeName(name, key)) return nullptr;
-    const uint32_t found = names_.find(key);
-    if (found != NameTable::kNotFound) {
-        ++stats_.hits;
-        return slots_[found].get();
+    {
+        std::lock_guard lock(mutex_);
+        ++stats_.lookups;
+        const uint32_t found = names_.find(key);
+        if (found != NameTable::kNotFound) {
+            ++stats_.hits;
+            return slots_[found].get();
+        }
+        if (key.manual) {
+            if (complain) noteMissing(key);
+            return error_;
+        }
     }
-    if (key.manual) {
-        if (complain) noteMissing(key);
-        return error_;
-    }
+    return streaming() ? loadStreaming(key, textureGroup, complain, priority) : loadSynchronously(key, textureGroup, complain);
+}
 
+Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain) {
     VmtLoadResult loaded;
     LoadVmt(files_, key.view(), isUncName(key.view()), {}, loaded);
-    if (loaded.status == VmtLoadStatus::FileNotFound) {
-        if (complain) noteMissing(key);
-        return error_;
+    std::unique_ptr<Material> material;
+    if (loaded.status != VmtLoadStatus::FileNotFound) {
+        material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
+        if (!material->setSource(std::make_unique<VmtDoc>(std::move(loaded.vmt)))) material.reset();
     }
-    auto material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
-    if (!material->setSource(std::make_unique<VmtDoc>(std::move(loaded.vmt)))) {
+    std::lock_guard lock(mutex_);
+    if (!material) {
         if (complain) noteMissing(key);
         return error_;
     }
@@ -98,15 +140,37 @@ Material* MaterialDict::find(std::string_view name, std::string_view textureGrou
     return add(std::move(material), key);
 }
 
+Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority) {
+    if (!files_.exists(VmtPathOf(key.view(), isUncName(key.view())))) {
+        std::lock_guard lock(mutex_);
+        if (complain) noteMissing(key);
+        return error_;
+    }
+    auto material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
+    material->markUnread();
+    std::lock_guard lock(mutex_);
+    if (const uint32_t raced = names_.find(key); raced != NameTable::kNotFound) {
+        ++stats_.hits;
+        return slots_[raced].get();
+    }
+    ++stats_.loads;
+    // The job is queued under the lock: once the material is in the tables another thread may destroy it.
+    Material* added = add(std::move(material), key);
+    if (added) added->requestLoad(priority);
+    return added;
+}
+
 Material* MaterialDict::create(std::string_view name, std::unique_ptr<VmtDoc> source) {
     NormalizedName key;
     if (!NormalizeName(name, key)) return nullptr;
     key.manual = true;
-    const bool taken = names_.find(key) != NameTable::kNotFound;
     auto material = std::make_unique<Material>(*this, std::string(key.view()), kManualGroup, true);
     material->setSource(std::move(source));
+    std::lock_guard lock(mutex_);
+    const bool taken = names_.find(key) != NameTable::kNotFound;
     Material* added = add(std::move(material), key);
     if (added && taken) ++shadowed_;
+    if (added) added->requestLoad(G64_LOAD);
     return added;
 }
 
@@ -114,21 +178,25 @@ Material* MaterialDict::findManual(std::string_view name) const {
     NormalizedName key;
     if (!NormalizeName(name, key)) return nullptr;
     key.manual = true;
+    std::lock_guard lock(mutex_);
     const uint32_t found = names_.find(key);
     return found == NameTable::kNotFound ? nullptr : slots_[found].get();
 }
 
 Material* MaterialDict::at(MaterialHandle handle) const {
+    std::lock_guard lock(mutex_);
     return handle < slots_.size() ? slots_[handle].get() : nullptr;
 }
 
 MaterialHandle MaterialDict::first() const {
+    std::lock_guard lock(mutex_);
     for (size_t i = 0; i < slots_.size(); ++i)
         if (slots_[i]) return static_cast<MaterialHandle>(i);
     return kInvalidMaterial;
 }
 
 MaterialHandle MaterialDict::next(MaterialHandle handle) const {
+    std::lock_guard lock(mutex_);
     for (size_t i = static_cast<size_t>(handle) + 1; i < slots_.size(); ++i)
         if (slots_[i]) return static_cast<MaterialHandle>(i);
     return kInvalidMaterial;
@@ -143,15 +211,20 @@ void MaterialDict::noteMissing(const NormalizedName& key) {
 
 bool MaterialDict::isMissing(std::string_view name) const {
     NormalizedName key;
-    return NormalizeName(name, key) && missingNames_.find(key) != NameTable::kNotFound;
+    if (!NormalizeName(name, key)) return false;
+    std::lock_guard lock(mutex_);
+    return missingNames_.find(key) != NameTable::kNotFound;
 }
 
 void MaterialDict::noteMissingName(std::string_view name) {
     NormalizedName key;
-    if (NormalizeName(name, key)) noteMissing(key);
+    if (!NormalizeName(name, key)) return;
+    std::lock_guard lock(mutex_);
+    noteMissing(key);
 }
 
 void MaterialDict::clearMissing() {
+    std::lock_guard lock(mutex_);
     missing_.clear();
     missingNames_ = NameTable();
 }
@@ -159,9 +232,15 @@ void MaterialDict::clearMissing() {
 uint16_t MaterialDict::varSymbol(std::string_view name, bool create) {
     std::string lower(name);
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const auto it = varSymbols_.find(lower);
-    if (it != varSymbols_.end()) return it->second;
-    if (!create || varSymbols_.size() >= kMaxVarSymbols) return kInvalidVarSymbol;
+    {
+        std::shared_lock lookup(varSymbolMutex_);
+        const auto it = varSymbols_.find(lower);
+        if (it != varSymbols_.end()) return it->second;
+    }
+    if (!create) return kInvalidVarSymbol;
+    std::unique_lock insertion(varSymbolMutex_);
+    if (const auto it = varSymbols_.find(lower); it != varSymbols_.end()) return it->second;   // another thread was first
+    if (varSymbols_.size() >= kMaxVarSymbols) return kInvalidVarSymbol;
     const uint16_t symbol = static_cast<uint16_t>(varSymbols_.size());
     varSymbols_.emplace(std::move(lower), symbol);
     return symbol;
@@ -181,6 +260,8 @@ bool MaterialDict::passNameOn(const NormalizedName& key, MaterialHandle from) {
 
 void MaterialDict::destroy(Material* material) {
     if (!material || material == error_) return;
+    std::unique_ptr<Material> doomed;   // dies after the lock: its destructor waits for a running load job and for the render queue
+    std::lock_guard lock(mutex_);
     const MaterialHandle handle = material->handle();
     if (handle >= slots_.size() || slots_[handle].get() != material) return;
     const NormalizedName key = keyOf(material->nameString(), material->IsManuallyCreated());
@@ -189,7 +270,7 @@ void MaterialDict::destroy(Material* material) {
     } else if (!passNameOn(key, handle)) {
         names_.erase(key);
     }
-    slots_[handle].reset();
+    doomed = std::move(slots_[handle]);
     freeHandles_.push_back(handle);
     --live_;
 }

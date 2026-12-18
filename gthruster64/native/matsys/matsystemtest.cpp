@@ -93,6 +93,11 @@ void referenceFlex(const MorphTestVertex& v, const g64ms::MorphWeight& w, MorphR
 
 constexpr const char* kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfloor005a", "dev/dev_measuregeneric01", "concrete/forest_road01"};
 
+// g64test/tint0 .. tint63: flat unlit materials, white texture times a colour whose channels are bits 0-2 of the number, so each
+// draws exactly 0 or 255 per channel.
+constexpr int kTintCount = 64;
+constexpr bool tintChannel(int tint, int channel) { return ((tint >> channel) & 1) != 0; }
+
 // The engine's file system as the material system sees it: the game's packs, plus a few generated materials.
 class FakeFileSystem final : public g64ms::BaseFileSystemSlots {
 public:
@@ -148,6 +153,16 @@ private:
             // the stock colour-correction pass over the frame buffer copy (_rt_FullFrameFB) with one lookup; the weights are set per draw
             static constexpr std::string_view kText = "\"ColorCorrection\"\n{\n\t\"$use_fb_texture\" 1\n\t\"$num_lookups\" 1\n\t\"$weight_default\" 0\n\t\"$weight0\" 0\n}\n";
             bytes.assign(kText.begin(), kText.end());
+            return true;
+        }
+        constexpr std::string_view kTintPrefix = "materials/g64test/tint";
+        if (path.compare(0, kTintPrefix.size(), kTintPrefix) == 0) {
+            const int tint = std::atoi(path.c_str() + kTintPrefix.size());
+            if (tint < 0 || tint >= kTintCount) return false;
+            char text[128];
+            const int length = std::snprintf(text, sizeof text, "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n\t\"$color\" \"[%d %d %d]\"\n}\n",
+                                             tintChannel(tint, 0), tintChannel(tint, 1), tintChannel(tint, 2));
+            bytes.assign(text, text + length);
             return true;
         }
         constexpr std::string_view kPrefix = "materials/g64test/unlit";
@@ -403,6 +418,99 @@ int main(int argc, char** argv) {
         stub->SetRealMaterialSystem(system);
         check(stub->FindMaterialEx("g64test/unlit2", "Other textures", 0, false, nullptr) == material, "stub: FindMaterialEx forwards to the real system");
     }
+
+    // Materials first used by other threads while frames are drawn (docs/materialsystem-rewrite.md section 16): in the threaded mode
+    // their shaders are initialised by load jobs and by the asking threads while the render thread draws. Each must draw exactly its
+    // colour, and the shader parameters its file leaves out must stay undefined, as stock leaves them.
+    std::printf("materials initialised while frames are drawn\n");
+    {
+        constexpr int kAskingThreads = 4;
+        constexpr int kTargetSize = 256;
+        constexpr int kCellSize = 32;
+        constexpr int kCellsPerRow = kTargetSize / kCellSize;
+        constexpr int kMaxFrames = 1000;
+        g64ms::IMaterial* busy = system->FindMaterial("g64test/unlit2", "Other textures", true, nullptr);
+        std::vector<g64ms::IMaterial*> tints(kTintCount, nullptr);
+        std::atomic<int> nextTint{0};
+        std::atomic<int> threadsDone{0};
+        std::atomic<bool> drawing{false};
+        std::vector<std::thread> asking;
+        for (int t = 0; t < kAskingThreads; ++t) {
+            asking.emplace_back([&] {
+                while (!drawing.load()) std::this_thread::yield();
+                for (int tint; (tint = nextTint.fetch_add(1)) < kTintCount;) {
+                    const std::string name = "g64test/tint" + std::to_string(tint);
+                    tints[tint] = system->FindMaterial(name.c_str(), "Other textures", true, nullptr);
+                    tints[tint]->GetVertexFormat();   // initialises it on this thread unless a load job already does
+                }
+                threadsDone.fetch_add(1);
+            });
+        }
+        int busyFrames = 0;
+        for (; threadsDone.load() < kAskingThreads || busyFrames < 2; ++busyFrames) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, kTargetSize, kTargetSize);
+            for (int quad = 0; quad < 16; ++quad) ctx->DrawScreenSpaceQuad(busy);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            drawing.store(true);
+        }
+        for (std::thread& thread : asking) thread.join();
+
+        int undefinedKept = 0;
+        for (g64ms::IMaterial* tint : tints) {
+            bool found = false;
+            bool clean = tint && !tint->IsErrorMaterial() && tint->FindVar("$color", &found)->IsDefined();
+            for (const char* unset : {"$envmap", "$envmapmask", "$detail", "$albedo"})
+                clean = clean && !tint->FindVar(unset, &found)->IsDefined() && found;
+            undefinedKept += clean;
+        }
+        check(undefinedKept == kTintCount, "the parameters a material file leaves out stay undefined",
+              std::to_string(undefinedKept) + " of " + std::to_string(kTintCount) + " materials");
+
+        // The white texture may still be streaming in: frames are drawn until every cell is exact or the frames run out.
+        std::vector<unsigned char> pixels(static_cast<size_t>(kTargetSize) * kTargetSize * 4);
+        int wrongCells = kTintCount;
+        int frames = 0;
+        for (; frames < kMaxFrames && wrongCells > 0; ++frames) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, kTargetSize, kTargetSize);
+            ctx->ClearColor4ub(10, 20, 30, 255);
+            ctx->ClearBuffers(true, true, false);
+            for (int tint = 0; tint < kTintCount; ++tint) {
+                const int x = tint % kCellsPerRow * kCellSize, y = tint / kCellsPerRow * kCellSize;
+                ctx->DrawScreenSpaceRectangle(tints[tint], x, y, kCellSize, kCellSize, 0.0f, 0.0f, kCellSize - 1.0f, kCellSize - 1.0f, kCellSize, kCellSize);
+            }
+            ctx->ReadPixels(0, 0, kTargetSize, kTargetSize, pixels.data(), IMAGE_FORMAT_RGBA8888);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            wrongCells = 0;
+            for (int tint = 0; tint < kTintCount; ++tint) {
+                const int centre = (tint / kCellsPerRow * kCellSize + kCellSize / 2) * kTargetSize + tint % kCellsPerRow * kCellSize + kCellSize / 2;
+                const unsigned char* got = &pixels[static_cast<size_t>(centre) * 4];
+                for (int channel = 0; channel < 3; ++channel)
+                    if (got[channel] != (tintChannel(tint, channel) ? 255 : 0)) {
+                        ++wrongCells;
+                        break;
+                    }
+            }
+            if (wrongCells > 0) Sleep(5);
+        }
+        check(wrongCells == 0, "every material initialised while frames were drawn draws exactly its colour",
+              std::to_string(wrongCells) + " of " + std::to_string(kTintCount) + " wrong after " + std::to_string(frames) + " frames, " +
+                  std::to_string(busyFrames) + " frames drawn during the initialisation");
+    }
+    system->Flush(true);
 
     // Last, because a frame drawn after ReadPixels outside a frame hangs (the same open item).
     std::printf("pixels read back\n");

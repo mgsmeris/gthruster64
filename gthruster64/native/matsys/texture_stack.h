@@ -39,6 +39,8 @@ public:
     // ---- the texture slots of IMaterialSystem. Each result carries one reference for the caller.
     // True when a texture of this name was loaded or created.
     bool isLoaded(const char* name) const;
+    // Starts loading a file texture nobody holds yet (any thread). The texture stays loaded for the game's own lookup.
+    void prefetch(const char* name, const char* group);
     ITexture* createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags);
     ITexture* createFromBits(const char* name, const char* group, int width, int height, int mips, int format, const uint8_t* bits,
                              size_t bytes, uint32_t flags);

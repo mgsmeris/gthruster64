@@ -57,19 +57,19 @@ void LoadedShaderCatalog::add(const ShaderDll& dll) {
 }
 
 // A shader's parameter list is read when the shader is first asked for: a few shaders of the stock DLL (the
-// screenspace_general family) fault when their table is walked, and nothing but the unused shader needs it.
+// screenspace_general family) fault when their table is walked, and nothing but the unused shader needs it. Two load
+// jobs can ask for the same shader first, so the read is under a lock; the list is never changed afterwards.
 const ShaderDef* LoadedShaderCatalog::find(std::string_view name) const {
     const auto it = byLowerName_.find(lowerCase(name));
     if (it == byLowerName_.end()) return nullptr;
     Entry& entry = it->second;
+    std::lock_guard<std::mutex> lock(paramsLock_);
     if (!entry.paramsRead) {
         const IShader* shader = entry.def.shader;
         const int paramCount = shader->GetNumParams();
         entry.def.params.reserve(static_cast<size_t>(paramCount));
-        for (int p = 0; p < paramCount; ++p) {
-            const char* defaultValue = shader->GetParamDefault(p);
-            entry.def.params.push_back({shader->GetParamName(p), defaultValue ? defaultValue : ""});
-        }
+        for (int p = 0; p < paramCount; ++p)
+            entry.def.params.push_back({shader->GetParamName(p), static_cast<ShaderParamType>(shader->GetParamType(p))});
         entry.paramsRead = true;
     }
     return &entry.def;

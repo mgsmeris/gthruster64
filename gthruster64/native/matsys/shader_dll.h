@@ -4,6 +4,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -33,7 +34,8 @@ private:
 };
 
 // The shaders of the DLLs added so far; a shader of a later DLL replaces one of the same name (the game's own DLL
-// is loaded after the standard one and overrides it).
+// is loaded after the standard one and overrides it). add runs before any material is made; find is then called by the
+// material load jobs of every thread.
 class LoadedShaderCatalog final : public ShaderCatalog {
 public:
     void add(const ShaderDll& dll);
@@ -45,9 +47,10 @@ public:
 private:
     struct Entry {
         ShaderDef def;
-        bool paramsRead = false;
+        bool paramsRead = false;   // under paramsLock_
     };
     mutable std::map<std::string, Entry> byLowerName_;
+    mutable std::mutex paramsLock_;   // the lazy read of a shader's parameter list
 };
 
 }   // namespace g64ms

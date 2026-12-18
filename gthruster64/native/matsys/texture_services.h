@@ -10,7 +10,8 @@
 
 namespace g64ms {
 
-// One thread uses it at a time: the thread that binds textures (the one drawing).
+// load, loadCubeMap, awaitHeader, retain and release may be called from any thread. The rest is used by one thread at a time:
+// the thread that binds textures.
 class StreamingTextureServices final : public TextureServices {
 public:
     explicit StreamingTextureServices(g64tex::TextureSystem& system) : system_(system) {}
@@ -21,6 +22,7 @@ public:
     // A missing or broken file gives a texture that draws as the error stand-in (never null).
     ITexture* load(const char* name, const char* textureGroup, int creationFlags) override;
     ITexture* loadCubeMap(const char* name, int creationFlags) override;
+    void awaitHeader(ITexture* texture) override;
     ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
     ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
     void actualSize(ITexture* texture, int& width, int& height) override;

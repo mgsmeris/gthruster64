@@ -12,6 +12,7 @@
 #include "../gamesdk/console_interface.h"
 #include "gmod/imaterialsystem.h"
 #include "lightmaps.h"
+#include "prefetch_service.h"
 #include "render_backend.h"
 #include "shader_util.h"
 #include "system_tail.h"
@@ -113,6 +114,7 @@ private:
     std::unique_ptr<ShaderUtil> util_;
     std::unique_ptr<GameFiles> files_;
     std::unique_ptr<RenderBackend> backend_;
+    PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
     std::unique_ptr<SystemTail> tail_;
     std::unique_ptr<SystemConsole> console_;
 };

@@ -6,8 +6,9 @@
 // are thrown away: what the read leaves is the operating system's cache, warm when the engine asks for
 // the same file. The engine's own reads are never changed, answered or delayed.
 //
-// The datacache (B2) and the renderer (A2) will take a name instead of the file read, through the two
-// interface structs below; until those modules exist the functions that ask them answer false.
+// The datacache (B2) and the renderer (A2) take a name instead of the file read, through the two interface structs
+// below; the functions that ask them answer false until a module fills them. ConnectRenderer fills the renderer's from
+// our material system's G64MaterialSystem001, when that is the material system the game loaded.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -37,6 +38,11 @@ struct RendererInterface
 };
 inline DatacacheInterface g_datacache;
 inline RendererInterface g_renderer;
+
+// Finds G64MaterialSystem001 in the loaded materialsystem.dll and fills g_renderer from it (names go to the material system's
+// load jobs and the texture library). False, with g_renderer left empty, when the loaded material system is not ours. Call it
+// before each prefetch: the material system can be reloaded between maps.
+bool ConnectRenderer();
 
 inline bool B2PrefetchModel(const char* mdlPath) { return g_datacache.prefetchModel && g_datacache.prefetchModel(mdlPath); }
 inline bool A2PrefetchMaterial(const char* vmtPath) { return g_renderer.prefetchMaterial && g_renderer.prefetchMaterial(vmtPath); }

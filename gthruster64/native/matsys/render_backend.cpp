@@ -5,6 +5,8 @@
 #include "diag.h"
 #include "key_values_bridge.h"
 
+extern "C" const G64Core* G64CoreGet();
+
 namespace g64ms {
 
 namespace {
@@ -42,11 +44,14 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
         if (!backend->shaders_->loadShaderDll(path, error)) Warn("Could not load a shader DLL: %s\n", error.c_str());
     }
     backend->dict_ = std::make_unique<MaterialDict>(parts.files, backend->shaders_->catalog());
+    // The immediate mode is the reference: it loads on the calling thread. The queued modes stream.
+    if (parts.mode != RenderMode::Immediate) backend->dict_->enableStreaming(G64CoreGet());
     static KeyValuesProxyBridge proxyBridge;   // stateless: builds each proxy's tree on demand
     backend->dict_->proxyHost().setBridge(&proxyBridge);
     backend->immediate_ = std::make_unique<ImmediateContext>(parts.api, parts.device);
     backend->render_ = std::make_unique<RenderContext>(
-        RenderContextParts{parts.api, parts.device, *backend->immediate_, parts.lightmaps, parts.util, backend->stack_->services()});
+        RenderContextParts{parts.api, parts.device, *backend->immediate_, parts.lightmaps, parts.util, backend->stack_->services(),
+                           &backend->dict_->hiddenMaterial()});
     backend->clearQuad_ = std::make_unique<ClearBufferQuad>(*backend->dict_);
     backend->lightmapSystem_ = std::make_unique<LightmapSystem>(parts.lightmaps, parts.hardware);
 

@@ -1,7 +1,11 @@
 // Model, material and texture prefetch from a map's lumps: see prefetch.h.
 #include "prefetch.h"
+#include <windows.h>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <string_view>
+#include "../matsys/g64_material_ext.h"
 
 namespace prefetch
 {
@@ -20,6 +24,37 @@ std::string Normalised(const char* s, size_t n)
         else c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return out;
+}
+
+// "materials/brick/wall.vmt" -> "brick/wall": what FindMaterial and FindTexture take.
+bool GameName(const char* path, const char* extension, std::string& name)
+{
+    constexpr std::string_view Root = "materials/";
+    std::string_view text(path);
+    if (text.substr(0, Root.size()) != Root) return false;
+    text.remove_prefix(Root.size());
+    const size_t extensionBytes = std::strlen(extension);
+    if (text.size() <= extensionBytes || text.compare(text.size() - extensionBytes, extensionBytes, extension) != 0) return false;
+    name.assign(text.substr(0, text.size() - extensionBytes));
+    return true;
+}
+
+g64ms::IG64MaterialSystem* g_materialSystem = nullptr;
+
+bool PrefetchMaterialThunk(const char* vmtPath)
+{
+    std::string name;
+    if (!g_materialSystem || !GameName(vmtPath, ".vmt", name)) return false;
+    g_materialSystem->PrefetchMaterial(name.c_str(), G64_LOAD);   // the player is waiting for the map
+    return true;
+}
+
+bool PrefetchTextureThunk(const char* vtfPath, int)
+{
+    std::string name;
+    if (!g_materialSystem || !GameName(vtfPath, ".vtf", name)) return false;
+    g_materialSystem->PrefetchTexture(name.c_str(), G64_LOAD);
+    return true;
 }
 
 bool EndsWith(const std::string& s, const char* suffix)
@@ -67,6 +102,23 @@ bool NextToken(const char*& p, const char* end, std::string& token)
     return true;
 }
 }   // namespace
+
+bool ConnectRenderer()
+{
+    g_materialSystem = nullptr;
+    const HMODULE module = GetModuleHandleW(L"materialsystem.dll");
+    const auto create = module ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(module, "CreateInterface")) : nullptr;
+    if (create) g_materialSystem = static_cast<g64ms::IG64MaterialSystem*>(create(g64ms::kMaterialExtensionName, nullptr));
+    if (!g_materialSystem)
+    {
+        // Another module's hooks stay; ours are taken back.
+        if (g_renderer.prefetchMaterial == &PrefetchMaterialThunk) g_renderer = {};
+        return false;
+    }
+    g_renderer.prefetchMaterial = &PrefetchMaterialThunk;
+    g_renderer.prefetchTexture = &PrefetchTextureThunk;
+    return true;
+}
 
 std::vector<std::string> ModelBases(const uint8_t* d, uint32_t size)
 {

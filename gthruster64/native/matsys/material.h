@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "gmod/imaterial.h"
+#include "material_loader.h"
 #include "material_proxies.h"
 #include "material_var.h"
 #include "render_state.h"
@@ -36,6 +37,25 @@ public:
 
     // Takes the final (patch-expanded) document and builds the vars. False when no shader can be found.
     bool setSource(std::unique_ptr<VmtDoc> source);
+
+    // ---- streaming (material_loader.h, docs/materialsystem-rewrite.md section 16)
+    // A material the dictionary makes for a file in streaming mode starts unread: its load job reads and parses the .vmt, builds the
+    // variables and initialises the shader. While the job is queued or running, every call below and every IMaterial call that reads
+    // or changes what the job writes waits for it (a job nobody has started runs on the calling thread). loadPending, shaderReady,
+    // requestLoad and the identity getters never wait.
+    void markUnread() { unread_ = true; }
+    // Game thread. Queues the load job unless one is pending or the material is complete. Does nothing without a shader runtime to
+    // initialise the shader with, unless the file is still to be read.
+    void requestLoad(G64Priority priority);
+    bool loadPending() const {
+        const LoadPhase phase = ticket_->phase.load(std::memory_order_acquire);
+        return phase == LoadPhase::Queued || phase == LoadPhase::Running;
+    }
+    // The job is finished (or never needed) and the shader state is built: the material can be drawn.
+    bool shaderReady() const { return !loadPending() && renderState_ != nullptr; }
+    // The file could not be read by the load job: the material has no vars and draws nothing.
+    bool loadFailed() const { return failed_; }
+    void awaitLoad() const;
     uint16_t handle() const { return handle_; }
     void setHandle(uint16_t handle) { handle_ = handle; }
     void markError() { error_ = true; }
@@ -54,7 +74,6 @@ public:
     void ensureProxies();
     ~Material();
     bool useFallbackShader(std::string_view shaderName);
-    bool shaderReady() const { return renderState_ != nullptr; }
     const std::string& shaderName() const { return shaderName_; }
     // ---- the queued draw path (render_queue.h): the vars a draw reads, and what the recording side remembers
     // The params a shader reads while drawing: the snapshot the bound command carries, else the live vars.
@@ -69,7 +88,7 @@ public:
     // Takes the caller's reference on `block` and gives back the one held for the block before.
     void publishVars(VarBlock* block, uint32_t changeId);
     void releasePublishedVars() { publishVars(nullptr, 0); }
-    size_t varCount() const { return vars_.size(); }
+    size_t varCount() const { settle(); return vars_.size(); }
     MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
 
     // ---- IMaterial
@@ -93,8 +112,8 @@ public:
     bool IsTranslucent() override;
     bool IsAlphaTested() override { return flag(1u << 8); }
     bool IsVertexLit() override { return flag(MATERIAL_VAR_MODEL); }
-    VertexFormat_t GetVertexFormat() const override { return renderState_ ? renderState_->vertexFormat : 0; }
-    bool HasProxy() const override { return !proxies_.empty(); }
+    VertexFormat_t GetVertexFormat() const override;
+    bool HasProxy() const override;
     bool UsesEnvCubemap() override { return false; }
     bool NeedsTangentSpace() override { return false; }
     bool NeedsPowerOfTwoFrameBufferTexture(bool = true) override { return false; }
@@ -113,8 +132,8 @@ public:
     void Refresh() override;
     bool NeedsLightmapBlendAlpha() override { return false; }
     bool NeedsSoftwareLighting() override { return false; }
-    int ShaderParamCount() const override { return static_cast<int>(vars_.size()); }
-    IMaterialVar** GetShaderParams() override { return paramPointers_.data(); }
+    int ShaderParamCount() const override { settle(); return static_cast<int>(vars_.size()); }
+    IMaterialVar** GetShaderParams() override { settle(); return paramPointers_.data(); }
     bool IsErrorMaterial() const override { return error_; }
     void SetUseFixedFunctionBakedLighting(bool) override {}
     float GetAlphaModulation() override { return alpha_; }
@@ -122,14 +141,17 @@ public:
     MorphFormat_t GetMorphFormat() const override { return 0; }
     IMaterialVar* FindVarFast(const char* name, unsigned int* token) override;
     void SetShaderAndParams(KeyValues*) override {}
-    const char* GetShaderName() const override { return shaderName_.c_str(); }
+    const char* GetShaderName() const override { settle(); return shaderName_.c_str(); }
     void DeleteIfUnreferenced() override;
     bool IsSpriteCard() override { return false; }
-    void CallBindProxy(void* renderable) override { proxies_.bind(renderable); }
+    void CallBindProxy(void* renderable) override {
+        ensureProxies();
+        proxies_.bind(renderable);
+    }
     IMaterial* CheckProxyReplacement(void*) override { return this; }
     void RefreshPreservingMaterialVars() override;
     bool WasReloadedFromWhitelist() override { return false; }
-    bool IsPrecached() const override { return precached_; }
+    bool IsPrecached() const override { settle(); return precached_; }
     void KeepVarsWhileReferenced() override { keepVars_ = true; }
 
     // ---- IMaterialInternal
@@ -147,7 +169,7 @@ public:
     int GetMinLightmapPageID() const override { return minLightmapPage_; }
     int GetMaxLightmapPageID() const override { return maxLightmapPage_; }
     IShader* GetShader() const override { return shader_; }
-    bool IsPrecachedVars() const override { return precachedVars_; }
+    bool IsPrecachedVars() const override { settle(); return precachedVars_; }
     void DrawMesh(VertexCompressionType_t compression) override;
     VertexFormat_t GetVertexUsage() const override { return GetVertexFormat(); }
     bool PerformDebugTrace() override { return debugTrace_; }
@@ -178,6 +200,13 @@ public:
     void ReloadFromWhitelistIfMarked() override {}
 
 private:
+    // Waits for the load job when one is pending. The job's own thread is never made to wait for itself.
+    void settle() const {
+        if (loadPending()) awaitLoad();
+    }
+    // The load job's body (any thread, once at a time): reads the file when it is unread, builds the vars, initialises the shader.
+    void load();
+    static void loadEntry(void* material) { static_cast<Material*>(material)->load(); }
     bool flag(uint32_t bit) const;
     void setFlags(uint32_t flags);
     bool buildVars();
@@ -187,6 +216,7 @@ private:
     void rebuildParamPointers();
 
     MaterialDict& dict_;
+    const std::shared_ptr<LoadTicket> ticket_;   // the load job; Idle for as long as nothing was requested
     std::string name_;
     std::string textureGroup_;
     std::string shaderName_;
@@ -212,6 +242,9 @@ private:
     uint16_t handle_ = 0xFFFF;
     bool manual_;
     bool error_ = false;
+    bool unread_ = false;           // made for a file nobody has read yet (the load job reads it)
+    bool failed_ = false;           // the file named by an unread material could not be read
+    bool declaresProxies_ = false;  // the .vmt has a "Proxies" block (HasProxy answers before the proxies are made)
     bool precached_ = false;
     bool precachedVars_ = false;
     bool proxiesBuilt_ = false;   // game thread

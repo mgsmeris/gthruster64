@@ -452,7 +452,7 @@ void TextureSystem::sweep() {
             i++;
             continue;
         }
-        if (texture.front_) texture.front_->textureDestroyed();
+        if (Texture::Front* front = texture.front()) front->textureDestroyed();
         byName_.erase(texture.name_);
         textures_[i] = std::move(textures_.back());
         textures_.pop_back();
@@ -501,7 +501,7 @@ TextureSystem::~TextureSystem() {
     config_.uploader->waitIdle();
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& texture : textures_)
-        if (texture->front_) texture->front_->textureDestroyed();
+        if (Texture::Front* front = texture->front()) front->textureDestroyed();
 }
 
 }   // namespace g64tex

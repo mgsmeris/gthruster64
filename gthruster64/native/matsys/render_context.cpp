@@ -33,6 +33,7 @@ RenderContext::RenderContext(const RenderContextParts& parts)
       lightmaps_(parts.lightmaps),
       util_(parts.util),
       textures_(parts.textures),
+      hidden_(parts.hiddenMaterial),
       targets_(textures_, 0, 0) {
     int width = 0, height = 0;
     device_.GetBackBufferDimensions(width, height);
