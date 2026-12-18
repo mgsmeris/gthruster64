@@ -577,6 +577,104 @@ StressResult stressCache(void* mdl, const std::vector<std::string>& names, int o
     return result;
 }
 
+// Two properties of the cache's bookkeeping, checked on a live image under threads:
+//  - animation blocks are fetched on other threads while the game thread flushes the header they belong to and loads it again
+//    (the table of blocks is replaced each time; a reader that holds the old one must still find valid memory);
+//  - eviction runs when the cache is over its budget although entities hold header locks, and a hardware mesh waits for the end
+//    of a BeginLock bracket instead of being freed under it.
+void testRaceAndEviction(void* mdlObject, void* dataCacheObject, g64dc::ext::IG64DataCache* extension, const std::vector<std::string>& names) {
+    using namespace g64dc;
+    section("animation block fetches against header flushes; eviction under header locks");
+    std::vector<MdlHandle> all, withBlocks;
+    for (const std::string& name : names) {
+        const MdlHandle handle = conform::vcall<MdlHandle>(mdlObject, mdl::FindMDL, name.c_str());
+        if (handle == kInvalidMdlHandle) continue;
+        all.push_back(handle);
+        const void* header = conform::vcall<void*>(mdlObject, mdl::GetStudioHdr, handle);
+        if (header && ByteView(header, hdr::Size).i32(hdr::NumAnimBlocks) > 0) withBlocks.push_back(handle);
+    }
+    std::printf("  %zu models, %zu with animation blocks\n", all.size(), withBlocks.size());
+    expect(!withBlocks.empty(), "the corpus has models with animation blocks");
+
+    if (!withBlocks.empty()) {
+        std::atomic<bool> stop{false};
+        std::atomic<long> fetched{0}, found{0};
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 4; ++w) {
+            workers.emplace_back([&, w] {
+                std::mt19937 random(static_cast<unsigned>(w) + 77u);
+                while (!stop.load()) {
+                    const MdlHandle handle = withBlocks[random() % withBlocks.size()];
+                    const auto* block = static_cast<const volatile uint8_t*>(conform::vcall<void*>(mdlObject, mdl::GetAnimBlock, handle, static_cast<int>(random() % 4)));
+                    ++fetched;
+                    if (block) {
+                        uint8_t sink = 0;
+                        for (int i = 0; i < 16; ++i) sink = static_cast<uint8_t>(sink + block[i]);   // dereferenced: a freed block shows up here
+                        ++found;
+                    }
+                }
+            });
+        }
+        std::mt19937 random(5);
+        for (int round = 0; round < 3000; ++round) {
+            const MdlHandle handle = withBlocks[random() % withBlocks.size()];
+            conform::vcall<void*>(mdlObject, mdl::GetStudioHdr, handle);
+            conform::vcall<void*>(mdlObject, mdl::GetAnimBlock, handle, static_cast<int>(random() % 4));
+            conform::vcall<void>(mdlObject, mdl::FinishPendingLoads);   // the blocks become ready for the threads before the next flush
+            if (round % 4 == 3) conform::vcall<void>(mdlObject, mdl::FlushHandle, handle, static_cast<int>(kFlushAll));
+            if (round % 3 == 0) conform::vcall<void>(mdlObject, mdl::MarkFrame);
+        }
+        stop.store(true);
+        for (std::thread& worker : workers) worker.join();
+        conform::vcall<void>(mdlObject, mdl::FinishPendingLoads);
+        std::printf("  %ld animation block fetches on 4 threads, %ld returned data\n", fetched.load(), found.load());
+        expect(found.load() > 0, "the threads got animation block data while the headers were flushed and read again");
+    }
+
+    // Eviction: a budget far below what the models need, headers locked the way entities lock them.
+    conform::vcall<void>(mdlObject, mdl::FlushAll, static_cast<int>(kFlushAll));
+    conform::vcall<void>(dataCacheObject, dc::SetSize, 1 << 20);
+    std::vector<MdlHandle> locked;
+    for (size_t i = 0; i < all.size() && locked.size() < 24; ++i) {
+        if (conform::vcall<void*>(mdlObject, mdl::LockStudioHdr, all[i])) locked.push_back(all[i]);
+    }
+    expect(!locked.empty(), "header locks are held (%zu)", locked.size());
+    for (const MdlHandle handle : all) {
+        conform::vcall<void>(mdlObject, mdl::TouchAllData, handle);
+        conform::vcall<void>(mdlObject, mdl::MarkFrame);
+    }
+    conform::vcall<void>(mdlObject, mdl::FinishPendingLoads);
+    ext::DcStats before = {};
+    extension->GetStats(&before);
+    for (int frame = 0; frame < 8; ++frame) conform::vcall<void>(mdlObject, mdl::MarkFrame);
+    ext::DcStats after = {};
+    extension->GetStats(&after);
+    std::printf("  with %zu header locks held: evictions %llu -> %llu, mesh %llu bytes, animation blocks %llu bytes (budget 1 MiB)\n", locked.size(),
+                static_cast<unsigned long long>(before.evictions), static_cast<unsigned long long>(after.evictions),
+                static_cast<unsigned long long>(after.bytesModelMesh), static_cast<unsigned long long>(after.bytesAnimBlock));
+    expect(after.evictions > 0, "eviction ran with header locks held");
+    expect(after.bytesModelMesh + after.bytesAnimBlock <= (1u << 20), "eviction brought the cache within its budget (%llu bytes)", static_cast<unsigned long long>(after.bytesModelMesh + after.bytesAnimBlock));
+
+    // Inside a bracket the hardware meshes stay; the end of the bracket evicts.
+    for (const MdlHandle handle : all) conform::vcall<void>(mdlObject, mdl::TouchAllData, handle);
+    conform::vcall<void>(mdlObject, mdl::FinishPendingLoads);
+    conform::vcall<void>(mdlObject, mdl::BeginLock);
+    ext::DcStats inside0 = {};
+    extension->GetStats(&inside0);
+    for (int frame = 0; frame < 8; ++frame) conform::vcall<void>(mdlObject, mdl::MarkFrame);
+    ext::DcStats inside1 = {};
+    extension->GetStats(&inside1);
+    conform::vcall<void>(mdlObject, mdl::EndLock);
+    ext::DcStats ended = {};
+    extension->GetStats(&ended);
+    std::printf("  bracket: mesh %llu bytes inside, %llu after EndLock\n", static_cast<unsigned long long>(inside1.bytesModelMesh),
+                static_cast<unsigned long long>(ended.bytesModelMesh));
+    expect(inside1.bytesModelMesh >= inside0.bytesModelMesh, "no hardware mesh was freed inside a BeginLock bracket");
+    expect(ended.bytesModelMesh <= inside1.bytesModelMesh, "the end of the bracket does not grow the cache");
+
+    for (const MdlHandle handle : locked) conform::vcall<void>(mdlObject, mdl::UnlockStudioHdr, handle);
+    conform::vcall<void>(dataCacheObject, dc::SetSize, 64 << 20);
+}
 // Scenes that ask the stock DLL one question each, recorded on a stock image and replayed on a second one and on ours
 // in both modes. The renderer refuses the models whose checksum is odd, so the rule for refused hardware data is
 // exercised; the collision scene meets every model both before and after the models it includes.
@@ -1025,6 +1123,7 @@ void testStockScene(const Options& options) {
                     expect(result.badValues == 0, "stress seed %u: readers saw no bad value (header %ld, hardware %ld, collision %ld, vertex %ld)", seed,
                            result.badByKind[0], result.badByKind[1], result.badByKind[2], result.badByKind[3]);
                 }
+                testRaceAndEviction(stress.mdl(), stress.dataCache(), static_cast<g64dc::ext::IG64DataCache*>(stress.module().interfaceNamed(g64dc::ext::kDataCacheName)), names);
                 conform::vcall<void>(stress.mdl(), mdl::FlushAll, static_cast<int>(kFlushAll));
                 expect(!conform::vcall<bool>(stress.mdl(), mdl::IsDataLoaded, 0, 1), "after FlushAll nothing is loaded");
             }
