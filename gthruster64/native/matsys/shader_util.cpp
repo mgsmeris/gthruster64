@@ -1,5 +1,6 @@
 #include "shader_util.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iterator>
 #include <vector>
@@ -110,6 +111,13 @@ void ShaderUtil::GetStandardTextureDimensions(int* width, int* height, StandardT
 
 void ShaderUtil::GetCurrentColorCorrection(ShaderColorCorrectionInfo_t* info) {
     std::memset(info, 0, sizeof *info);
+    if (!colorCorrection_) return;
+    ShaderColorCorrectionInfo current{};
+    colorCorrection_->GetCurrentColorCorrection(&current);
+    info->m_bIsEnabled = current.enabled;
+    info->m_nLookupCount = current.lookupCount;
+    info->m_flDefaultWeight = current.defaultWeight;
+    std::copy(std::begin(current.lookupWeights), std::end(current.lookupWeights), info->m_pLookupWeights);
 }
 
 }   // namespace g64ms

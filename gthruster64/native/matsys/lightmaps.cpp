@@ -43,11 +43,13 @@ int LightmapPages::whitePage() {
     if (white_ != kInvalidPage) return white_;
     const int page = allocatePage();
     if (page == kInvalidPage) return page;
-    // Full brightness is a light value of 1 (half of the LDR page's range: the shaders double it).
-    const float fullBrightness[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    // Every LDR byte full; with HDR pages a light value of 1.
     const size_t texelBytes = LightmapTexelBytes(format_);
-    std::vector<uint8_t> white(static_cast<size_t>(width_) * height_ * texelBytes);
-    encoder_.encode(format_, fullBrightness, white.data());
+    std::vector<uint8_t> white(static_cast<size_t>(width_) * height_ * texelBytes, 0xFF);
+    if (format_ != LightmapFormat::Ldr) {
+        const float fullBrightness[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        encoder_.encode(format_, fullBrightness, white.data());
+    }
     for (size_t texel = 1; texel < static_cast<size_t>(width_) * height_; ++texel) std::memcpy(white.data() + texel * texelBytes, white.data(), texelBytes);
     if (!updateRect(page, 0, 0, width_, height_, white.data(), 0)) return kInvalidPage;
     white_ = page;
