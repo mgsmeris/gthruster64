@@ -4,7 +4,7 @@
 #pragma once
 #include "abi.h"
 #include "io.h"
-#include "vpk.h"
+#include "pack.h"
 
 #include <cstdint>
 #include <memory>
@@ -39,8 +39,7 @@ private:
 class FileReader final : public FileObject {
 public:
     static std::unique_ptr<FileReader> openLoose(const std::string& osPath, std::string name, bool text);
-    static std::unique_ptr<FileReader> openPackEntry(std::shared_ptr<const VpkArchive> pack, const VpkEntry& entry,
-                                                    std::string name, bool text);
+    static std::unique_ptr<FileReader> openPackEntry(std::shared_ptr<const Pack> pack, PackEntryId entry, std::string name, bool text);
 
     int read(void* destination, int size) override;
     int write(const void*, int) override { return 0; }
@@ -63,8 +62,11 @@ private:
     int readByte();
 
     bool text_;
+    bool clampSeekToSize_ = false;           // a seek past the end of a map pack file stops at the end
+    bool dropCarriageReturns_ = false;       // ReadLine in text mode skips every CR of a map pack file, though Read keeps them
     IoFile ownedFile_;                       // loose files
-    std::shared_ptr<const VpkArchive> pack_;   // keeps the pack alive for pack entries
+    std::shared_ptr<const Pack> pack_;   // keeps the pack alive for pack entries
+    std::shared_ptr<const void> entryMemory_;   // owns the preload bytes of an entry that is not in the pack itself
     const IoFile* file_ = nullptr;           // where the bytes after the preload come from
     uint64_t fileBase_ = 0;                  // position of the first of those bytes in file_
     const uint8_t* preload_ = nullptr;

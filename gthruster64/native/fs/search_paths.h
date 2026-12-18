@@ -3,7 +3,7 @@
 // never sees a half-changed list.
 #pragma once
 #include "abi.h"
-#include "vpk.h"
+#include "pack.h"
 
 #include <memory>
 #include <mutex>
@@ -14,10 +14,14 @@
 namespace g64fs {
 
 struct SearchPath {
-    std::string root;                  // absolute directory, or the pack's directory file
+    std::string root;                  // absolute directory, or the pack file
     std::string pathId;                // lower case; empty when added without one
-    std::shared_ptr<VpkArchive> pack;  // null for a loose directory
+    std::shared_ptr<Pack> pack;        // null for a loose directory
+    int priority = 1;                  // the store id of the stock node: the list is ordered by it (see AddType)
+    bool addonFallback = false;        // the stock node's flag for the addon layer
     bool isPack() const { return pack != nullptr; }
+    // The zip inside a map: the only pack the PATH_IS_PACKFILE filters treat as a pack (a VPK is not one for them).
+    bool isMapPack() const { return pack && pack->kind() == PackKind::MapPack; }
 };
 using SearchPathPtr = std::shared_ptr<const SearchPath>;
 
@@ -30,12 +34,21 @@ class SearchPaths {
 public:
     SearchPaths();
 
-    // Adds a directory, or a pack when `path` ends in ".vpk". A path already present under the same ID is ignored.
-    void add(std::string_view path, std::string_view pathId, AddType where);
+    // Adds a directory, or a pack when `path` ends in ".vpk", ".gma" or ".bsp". A path already present under the same ID is ignored.
+    // A map has one pack at a time, as for the stock DLL: mounting a map removes the pack of the previous one.
+    // An entry already present under the same ID is removed and added again, as the stock DLL does.
+    // `mounted` is the pack the caller has parsed already; without it a pack path is parsed here.
+    void add(std::string_view path, std::string_view pathId, int addType, std::shared_ptr<Pack> mounted = nullptr);
+    void add(std::string_view path, std::string_view pathId, AddType where, std::shared_ptr<Pack> mounted = nullptr) {
+        add(path, pathId, static_cast<int>(where), std::move(mounted));
+    }
+    // Removes the entries whose priority is `storeId >> 1` (the argument of RemoveSearchPathsByStoreId).
+    void removeStoreId(int storeId);
     // Removes the entries equal to `path` with the given ID (any ID when `pathId` is null). True if one was removed.
     bool remove(std::string_view path, const char* pathId);
     void removeAll();
     void removePathId(std::string_view pathId);
+    void removeMapPacks();
     void markRequestOnly(std::string_view pathId, bool requestOnly);
 
     std::shared_ptr<const SearchPathSet> snapshot() const;

@@ -1,0 +1,140 @@
+#include "whitelist.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace g64fs {
+namespace {
+
+// The files an addon may contain, in the order the stock DLL tests them. A name has to match one of them.
+constexpr std::string_view kAllowedFiles[] = {
+    "lua/*.lua",
+    "scenes/*.vcd",
+    "particles/*.pcf",
+    "resource/fonts/*.ttf",
+    "scripts/vehicles/*.txt",
+    "resource/localization/*/*.properties",
+    "maps/*.bsp",
+    "maps/*.lmp",
+    "maps/*.nav",
+    "maps/*.ain",
+    "maps/*.png",
+    "sound/*.wav",
+    "sound/*.mp3",
+    "sound/*.ogg",
+    "materials/*.vmt",
+    "materials/*.vtf",
+    "materials/*.png",
+    "materials/*.jpg",
+    "materials/*.jpeg",
+    "materials/colorcorrection/*.raw",
+    "models/*.mdl",
+    "models/*.vtx",
+    "models/*.phy",
+    "models/*.ani",
+    "models/*.vvd",
+    "gamemodes/*/*.txt",
+    "gamemodes/*/*.fgd",
+    "gamemodes/*/content/maps/*_ttt.txt",
+    "gamemodes/*/content/data/*.txt",
+    "gamemodes/*/logo.png",
+    "gamemodes/*/icon24.png",
+    "gamemodes/*/gamemode/*.lua",
+    "gamemodes/*/entities/effects/*.lua",
+    "gamemodes/*/entities/weapons/*.lua",
+    "gamemodes/*/entities/entities/*.lua",
+    "gamemodes/*/backgrounds/*.png",
+    "gamemodes/*/backgrounds/*.jpg",
+    "gamemodes/*/backgrounds/*.jpeg",
+    "gamemodes/*/content/models/*.mdl",
+    "gamemodes/*/content/models/*.vtx",
+    "gamemodes/*/content/models/*.phy",
+    "gamemodes/*/content/models/*.ani",
+    "gamemodes/*/content/models/*.vvd",
+    "gamemodes/*/content/materials/*.vmt",
+    "gamemodes/*/content/materials/*.vtf",
+    "gamemodes/*/content/materials/*.png",
+    "gamemodes/*/content/materials/*.jpg",
+    "gamemodes/*/content/materials/*.jpeg",
+    "gamemodes/*/content/materials/colorcorrection/*.raw",
+    "gamemodes/*/content/scenes/*.vcd",
+    "gamemodes/*/content/particles/*.pcf",
+    "gamemodes/*/content/resource/fonts/*.ttf",
+    "gamemodes/*/content/scripts/vehicles/*.txt",
+    "gamemodes/*/content/resource/localization/*/*.properties",
+    "gamemodes/*/content/maps/*.bsp",
+    "gamemodes/*/content/maps/*.nav",
+    "gamemodes/*/content/maps/*.ain",
+    "gamemodes/*/content/maps/thumb/*.png",
+    "gamemodes/*/content/sound/*.wav",
+    "gamemodes/*/content/sound/*.mp3",
+    "gamemodes/*/content/sound/*.ogg",
+    "data_static/*.txt",
+    "data_static/*.dat",
+    "data_static/*.json",
+    "data_static/*.xml",
+    "data_static/*.csv",
+    "shaders/fxc/*.vcs",
+};
+
+constexpr std::string_view kForbiddenCharacters = ":?\"<>|";
+
+// The two patterns that match one directory level only, and the two that only addons made before the cut-off may use.
+constexpr std::string_view kGamemodeTextFile = "gamemodes/*/*.txt";
+constexpr std::string_view kGamemodeMapFile = "gamemodes/*/*.fgd";
+constexpr std::string_view kLegacyDataFile = "gamemodes/*/content/data/*.txt";
+constexpr std::string_view kLegacyTttMapFile = "gamemodes/*/content/maps/*_ttt.txt";
+constexpr size_t kMostSlashesInShallowFile = 2;
+constexpr uint64_t kLegacyCutOff = 0x65b9715f;   // 2024-01-30: later addons (and addons without a time) may not use the two legacy patterns
+
+// '*' matches any run of characters, '?' any single one, everything else itself. Both sides are compared byte by byte.
+bool wildcardMatches(const char* pattern, const char* text) {
+    const char* backtrackPattern = nullptr;
+    const char* backtrackText = nullptr;
+    while (*text) {
+        if (*pattern == '*') {
+            ++pattern;
+            if (!*pattern) return true;
+            backtrackPattern = pattern;
+            backtrackText = text + 1;
+        } else if (*pattern == *text || *pattern == '?') {
+            ++pattern;
+            ++text;
+        } else if (backtrackPattern) {
+            pattern = backtrackPattern;
+            text = backtrackText++;
+        } else {
+            return false;
+        }
+    }
+    while (*pattern == '*') ++pattern;
+    return *pattern == '\0';
+}
+
+bool allowedByPattern(std::string_view pattern, const std::string& name, uint64_t creationTime) {
+    if (!wildcardMatches(std::string(pattern).c_str(), name.c_str())) return false;
+    if (pattern == kGamemodeTextFile || pattern == kGamemodeMapFile) {
+        const auto slashes = static_cast<size_t>(std::count(name.begin(), name.end(), '/'));
+        if (slashes > kMostSlashesInShallowFile) return false;
+    }
+    if ((pattern == kLegacyDataFile || pattern == kLegacyTttMapFile) && creationTime - 1 > kLegacyCutOff) return false;
+    return true;
+}
+
+}   // namespace
+
+std::string checkAddonFileName(std::string_view name, uint64_t creationTime) {
+    for (const char character : name) {
+        // The stock check widens every byte as a signed value: bytes of 0x80 and above are no control characters.
+        const auto codePoint = static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(character)));
+        if (codePoint < 0x20 || kForbiddenCharacters.find(character) != std::string_view::npos)
+            return "Invalid filename: '" + std::string(name) + "': Code point " + std::to_string(codePoint);
+    }
+    const std::string text(name);
+    for (const std::string_view pattern : kAllowedFiles)
+        if (allowedByPattern(pattern, text, creationTime)) return {};
+    return "File not on whitelist: " + text;
+}
+
+}   // namespace g64fs

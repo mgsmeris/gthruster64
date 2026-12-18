@@ -11,6 +11,7 @@ namespace g64fs {
 namespace {
 
 constexpr const char* kDefaultWritePathId = "default_write_path";
+constexpr const char* kGamePathId = "GAME";
 
 struct OpenMode {
     bool valid = false;
@@ -45,6 +46,8 @@ bool queryAttributes(const std::string& osPath, WIN32_FILE_ATTRIBUTE_DATA& data)
 uint64_t fileSizeOf(const WIN32_FILE_ATTRIBUTE_DATA& data) {
     return (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
 }
+
+
 
 // The lookup key of a relative name: normalized and lower case. Loose paths use it too: the file system
 // ignores case, and the stock DLL returns the full path of a relative name in lower case anyway.
@@ -118,24 +121,27 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
         out = Location{};
         out.osPath = std::move(osPath);
         out.size = fileSizeOf(attributes);
+        out.modified = fileTimeOf(attributes);
         return true;
     }
 
     // The stock DLL does not count a VPK as a pack here: it is not culled by FILTER_CULLPACK and its
-    // files are PATH_IS_NORMAL. FILTER_CULLNONPACK skips it too, as long as no zip or map pack is mounted.
-    if (filter == kFilterCullNonPack) return false;
+    // files are PATH_IS_NORMAL. FILTER_CULLNONPACK skips it too. Only the zip of a map counts as a pack.
     const std::string key = lookupKey(name);
     if (key.empty()) return false;
     std::string osPath;
     const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
     for (const SearchPathPtr& entry : set->paths) {
         if (!SearchPaths::takesPart(*set, *entry, pathId)) continue;
+        if ((filter == kFilterCullPack && entry->isMapPack()) || (filter == kFilterCullNonPack && !entry->isMapPack())) continue;
         if (entry->isPack()) {
-            if (const VpkEntry* found = entry->pack->find(key)) {
+            const PackEntryId found = entry->pack->find(key);
+            if (found != kNoPackEntry) {
                 out = Location{};
                 out.searchPath = entry;
-                out.entry = found;
-                out.size = entry->pack->entrySize(*found);
+                out.packEntry = found;
+                out.size = entry->pack->entrySize(found);
+                out.type = entry->isMapPack() ? kPathMapPackFile : kPathNormal;
                 return true;
             }
         } else {
@@ -145,6 +151,7 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
                 out.searchPath = entry;
                 out.osPath = std::move(osPath);
                 out.size = fileSizeOf(attributes);
+                out.modified = fileTimeOf(attributes);
                 return true;
             }
         }
@@ -169,7 +176,8 @@ bool FileSystem::locateDirectory(std::string_view name, const char* pathId, std:
         // The empty name is the root of the search path itself.
         if (key.empty()) return true;
         if (entry->isPack()) {
-            if (entry->pack->isDirectory(key)) return true;
+            // The stock DLL does not know the directories of a map pack.
+            if (entry->pack->kind() != PackKind::MapPack && entry->pack->isDirectory(key)) return true;
         } else {
             composeLoosePath(entry->root, key, osPath);
             if (queryAttributes(osPath, attributes) && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -181,11 +189,11 @@ bool FileSystem::locateDirectory(std::string_view name, const char* pathId, std:
     return false;
 }
 
-std::string FileSystem::writePathFor(std::string_view name, const char* pathId) const {
+std::string FileSystem::writeTargetFor(std::string_view name, const char* pathId) const {
     if (isAbsolutePath(name)) return toOsSeparators(name);
     std::string relative;
     normalizeRelativeName(name, relative);
-    if (relative.empty()) return std::string();
+    if (relative.empty() || escapesDirectory(relative)) return std::string();
     const std::string requestedId = toLowerAscii(pathId ? pathId : kDefaultWritePathId);
     const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
     const SearchPath* firstLoose = nullptr;
@@ -200,20 +208,52 @@ std::string FileSystem::writePathFor(std::string_view name, const char* pathId) 
 }
 
 std::unique_ptr<FileObject> FileSystem::openAt(const Location& location, std::string name, bool text) const {
-    if (location.entry) return FileReader::openPackEntry(location.searchPath->pack, *location.entry, std::move(name), text);
+    if (location.isPackFile()) return FileReader::openPackEntry(location.searchPath->pack, location.packEntry, std::move(name), text);
     return FileReader::openLoose(location.osPath, std::move(name), text);
+}
+
+std::optional<int> FileSystem::memoryFileLength(std::string_view name, const char* pathId) const {
+    if (memoryFiles_.empty() || (pathId && !equalsNoCase(pathId, kGamePathId))) return std::nullopt;
+    MemoryFileBacking* const backing = memoryFiles_.acquire(fixUpPath(name));
+    if (!backing) return std::nullopt;
+    const int length = backing->length;
+    releaseBacking(backing);
+    return length;
 }
 
 std::unique_ptr<FileObject> FileSystem::open(const char* name, const char* mode, const char* pathId) const {
     const OpenMode parsed = parseOpenMode(mode);
     if (!name || !parsed.valid) return nullptr;
+    std::string prefixedId;
+    bool hasPrefix = false;
+    const std::string_view bare = splitPathIdPrefix(name, prefixedId, hasPrefix);
+    if (name[0] == '/' && name[1] == '/') pathId = hasPrefix ? prefixedId.c_str() : nullptr;
+
     if (parsed.write) {
-        const std::string osPath = writePathFor(name, pathId);
+        const std::string osPath = writeTargetFor(bare, pathId);
         if (osPath.empty()) return nullptr;
-        return FileWriter::open(osPath, name, parsed.append ? WriteMode::Append : WriteMode::Truncate, parsed.text);
+        return FileWriter::open(osPath, std::string(bare), parsed.append ? WriteMode::Append : WriteMode::Truncate, parsed.text);
+    }
+    if (!memoryFiles_.empty() && (!pathId || equalsNoCase(pathId, kGamePathId))) {
+        if (MemoryFileBacking* const backing = memoryFiles_.acquire(fixUpPath(bare))) {
+            if (backing->length >= 0) return std::make_unique<MemoryFileReader>(std::string(bare), backing);
+            releaseBacking(backing);   // a file known not to exist: no search
+            return nullptr;
+        }
     }
     Location location;
-    if (!locateFile(name, pathId, kFilterNone, location)) return nullptr;
+    if (!locateFile(bare, pathId, kFilterNone, location)) return nullptr;
+    return openAt(location, std::string(bare), parsed.text);
+}
+
+std::unique_ptr<FileObject> FileSystem::openResolved(const char* name, const char* mode, const char* pathId, std::string& resolvedPath) const {
+    resolvedPath.clear();
+    const OpenMode parsed = parseOpenMode(mode);
+    if (!name || !parsed.valid) return nullptr;
+    if (parsed.write) return open(name, mode, pathId);
+    Location location;
+    PathType type;
+    if (!locateFile(name, pathId, kFilterNone, location) || !relativeToFullPath(name, pathId, kFilterNone, resolvedPath, type)) return nullptr;
     return openAt(location, name, parsed.text);
 }
 
@@ -232,8 +272,13 @@ bool FileSystem::relativeToFullPath(std::string_view name, const char* pathId, P
     type = kPathNormal;
     Location location;
     if (locateFile(name, pathId, filter, location)) {
-        if (location.entry) {
-            fullPath = packDisplayPath(location.searchPath->root) + '\\' + toOsSeparators(location.searchPath->pack->entryPath(*location.entry));
+        type = location.type;
+        if (location.isPackFile()) {
+            const SearchPath& source = *location.searchPath;
+            const std::string packPath = source.pack->kind() == PackKind::Vpk ? packDisplayPath(source.root) : source.root;
+            fullPath = packPath + '\\' + toOsSeparators(source.pack->entryPath(location.packEntry));
+            // A map pack file has its whole path in lower case, like a loose file.
+            if (source.isMapPack()) fullPath = toLowerAscii(fullPath);
             return true;
         }
         fullPath = std::move(location.osPath);

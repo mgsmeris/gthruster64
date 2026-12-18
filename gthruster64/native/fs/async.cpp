@@ -45,13 +45,42 @@ AsyncStatus AsyncEngine::submit(const FileAsyncRequest& request, AsyncJob** cont
         report("filesystem: an async request with FSASYNC_FLAGS_FREEDATAPTR and a caller buffer is not supported (%s)\n", request.fileName);
         return AsyncStatus::Failure;
     }
+    return enqueue(new AsyncJob(*this, request), control);
+}
 
+AsyncStatus AsyncEngine::submitWrite(std::string target, const void* source, int bytes, bool append, AsyncJob** control) {
+    if (control) *control = nullptr;
+    if (target.empty() || bytes < 0 || (bytes > 0 && !source)) return AsyncStatus::Failure;
+    FileAsyncRequest request = {};
+    request.fileName = target.c_str();
     AsyncJob* job = new AsyncJob(*this, request);
+    job->write_ = std::make_unique<WriteTask>();
+    job->write_->target = std::move(target);
+    job->write_->append = append;
+    if (bytes > 0) job->write_->bytes.assign(static_cast<const uint8_t*>(source), static_cast<const uint8_t*>(source) + bytes);
+    return enqueue(job, control);
+}
+
+AsyncStatus AsyncEngine::submitAppendFile(std::string target, std::string source, AsyncJob** control) {
+    if (control) *control = nullptr;
+    if (target.empty() || source.empty()) return AsyncStatus::Failure;
+    FileAsyncRequest request = {};
+    request.fileName = target.c_str();
+    AsyncJob* job = new AsyncJob(*this, request);
+    job->write_ = std::make_unique<WriteTask>();
+    job->write_->target = std::move(target);
+    job->write_->appendFrom = std::move(source);
+    job->write_->append = true;
+    job->write_->fromFile = true;
+    return enqueue(job, control);
+}
+
+AsyncStatus AsyncEngine::enqueue(AsyncJob* job, AsyncJob** control) {
     if (control) {
         job->addRef();
         *control = job;
     }
-    const bool synchronous = (request.flags & kAsyncSync) != 0;
+    const bool synchronous = (job->request_.flags & kAsyncSync) != 0;
     if (synchronous) job->claimed_.store(true);
     else job->addRef();   // the queue's reference
     {
@@ -103,7 +132,7 @@ void AsyncEngine::startNext() {
     AsyncJob* job;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (queue_.empty()) return;
+        if (queue_.empty() || suspended_) return;   // resume() posts a token for every job that waited
         std::pop_heap(queue_.begin(), queue_.end(), &AsyncEngine::runsLater);
         job = queue_.back();
         queue_.pop_back();
@@ -113,6 +142,10 @@ void AsyncEngine::startNext() {
 }
 
 void AsyncEngine::startRead(AsyncJob& job) {
+    if (job.write_) {
+        job.status_.store(AsyncStatus::InProgress);
+        return finishJob(job, performWrite(job));
+    }
     bool needsRead = false;
     const AsyncStatus prepared = prepare(job, needsRead);
     if (prepared != AsyncStatus::Ok) return finishJob(job, prepared);
@@ -171,19 +204,19 @@ AsyncStatus AsyncEngine::prepare(AsyncJob& job, bool& needsRead) {
     if (!job.buffer_) return AsyncStatus::NoMemory;
     job.request_.data = job.buffer_;
 
-    if (location.entry) {
-        const VpkArchive& pack = *location.searchPath->pack;
-        const uint64_t preloadSize = location.entry->preloadBytes;
+    if (location.isPackFile()) {
+        PackSource source;
+        if (!location.searchPath->pack->openEntry(location.packEntry, source)) return AsyncStatus::FileOpen;
+        const uint64_t preloadSize = source.preloadLength;
         job.preloadLength_ = offset < preloadSize ? static_cast<size_t>(std::min<uint64_t>(wanted, preloadSize - offset)) : 0;
-        if (job.preloadLength_) std::memcpy(job.buffer_, pack.preloadBytes(*location.entry) + offset, job.preloadLength_);
+        if (job.preloadLength_) std::memcpy(job.buffer_, source.preload + offset, job.preloadLength_);
         job.sourceLength_ = wanted - job.preloadLength_;
         if (job.sourceLength_) {
-            job.source_ = pack.dataFile(*location.entry);
+            job.source_ = source.file;
             if (!job.source_) return AsyncStatus::FileOpen;
-            job.sourceOffset_ = pack.dataOffset(*location.entry) + (offset + job.preloadLength_ - preloadSize);
+            job.sourceOffset_ = source.fileOffset + (offset + job.preloadLength_ - preloadSize);
             job.keepPackMounted_ = location.searchPath;
-        }
-    } else if (wanted != 0) {
+        }    } else if (wanted != 0) {
         if (!job.looseFile_.open(location.osPath.c_str())) return AsyncStatus::FileOpen;
         job.source_ = &job.looseFile_;
         job.sourceOffset_ = offset;
@@ -194,6 +227,12 @@ AsyncStatus AsyncEngine::prepare(AsyncJob& job, bool& needsRead) {
 }
 
 AsyncStatus AsyncEngine::runBlocking(AsyncJob& job) {
+    if (job.write_) {
+        job.status_.store(AsyncStatus::InProgress);
+        const AsyncStatus written = performWrite(job);
+        finishJob(job, written);
+        return written;
+    }
     bool needsRead = false;
     AsyncStatus result = prepare(job, needsRead);
     job.status_.store(AsyncStatus::InProgress);
@@ -207,7 +246,31 @@ AsyncStatus AsyncEngine::runBlocking(AsyncJob& job) {
     return result;
 }
 
+AsyncStatus AsyncEngine::performWrite(AsyncJob& job) {
+    const WriteTask& task = *job.write_;
+    const std::string osPath = fileSystem_.writeTargetFor(task.target, nullptr);
+    if (osPath.empty()) return AsyncStatus::FileOpen;
+    std::vector<uint8_t> fromFile;
+    const std::vector<uint8_t>* bytes = &task.bytes;
+    if (task.fromFile) {
+        const std::unique_ptr<FileObject> source = fileSystem_.open(task.appendFrom.c_str(), "rb", nullptr);
+        if (!source) return AsyncStatus::FileOpen;
+        fromFile.resize(source->size());
+        const int got = fromFile.empty() ? 0 : source->read(fromFile.data(), static_cast<int>(fromFile.size()));
+        if (got != static_cast<int>(fromFile.size())) return AsyncStatus::Reading;
+        bytes = &fromFile;
+    }
+    const std::unique_ptr<FileWriter> file = FileWriter::open(osPath, task.target, task.append ? WriteMode::Append : WriteMode::Truncate, false);
+    if (!file) return AsyncStatus::FileOpen;
+    const int size = static_cast<int>(bytes->size());
+    if (size > 0 && file->write(bytes->data(), size) != size) return AsyncStatus::Failure;
+    job.bytesRead_ = size;
+    return AsyncStatus::Ok;
+}
+
 void AsyncEngine::finishJob(AsyncJob& job, AsyncStatus result) {
+    // The buffer of a failed read stays with the job and is freed with it, so the callback must not see it.
+    if (result != AsyncStatus::Ok && job.systemBuffer_) job.request_.data = nullptr;
     if (result == AsyncStatus::Ok && (job.request_.flags & kAsyncNullTerminate) && job.buffer_)
         static_cast<char*>(job.buffer_)[job.bytesRead_] = '\0';
     if (job.request_.callback) job.request_.callback(job.request_, job.bytesRead_, result);
@@ -256,6 +319,45 @@ AsyncStatus AsyncEngine::abort(AsyncJob* job) {
 
 AsyncStatus AsyncEngine::status(AsyncJob* job) {
     return job ? job->status_.load() : AsyncStatus::Failure;
+}
+
+void AsyncEngine::setPriority(AsyncJob* job, int priority) {
+    if (!job) return;
+    AsyncEngine& engine = job->engine_;
+    std::lock_guard<std::mutex> lock(engine.mutex_);
+    job->request_.priority = priority;
+    std::make_heap(engine.queue_.begin(), engine.queue_.end(), &AsyncEngine::runsLater);
+}
+
+void AsyncEngine::abortAll() {
+    std::vector<AsyncJob*> pending;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (AsyncJob* job : live_) {
+            job->addRef();
+            pending.push_back(job);
+        }
+    }
+    for (AsyncJob* job : pending) {
+        abort(job);
+        finish(job, true);
+        job->release();
+    }
+}
+
+void AsyncEngine::suspend() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    suspended_ = true;
+}
+
+void AsyncEngine::resume() {
+    size_t waiting;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        suspended_ = false;
+        waiting = queue_.size();
+    }
+    for (size_t i = 0; i < waiting; ++i) PostQueuedCompletionStatus(completionPort(), 0, reinterpret_cast<ULONG_PTR>(this), nullptr);
 }
 
 void AsyncEngine::finishAll(int priority) {
