@@ -1599,7 +1599,7 @@ static bool TestLoadScreen()
         void*& dev = *reinterpret_cast<void**>(ms + 0x20F5548), *&cvar = *reinterpret_cast<void**>(ms + 0xE5918);
         void* keepDev = dev, *keepCvar = cvar;
         dev = &api; cvar = zero;
-        ls::g_load.nextTick = 0; ls::g_load.lastWindow -= 1000;
+        ls::g_pacer.Begin(0); ls::g_load.lastWindow -= 1000;
         int before = g_frames;
         reinterpret_cast<ls::PtrFn>(matVt[0x1F8 / 8])(&mat);
         expect(g_frames == before && g_precached == 1, "no repaint when a material is loaded from anywhere else");
@@ -1621,7 +1621,7 @@ static bool TestLoadScreen()
         put(info, 0x50, static_cast<void*>(&mat));
         put(shared, 0xD8, 3); put(shared, 0xA8, 1); put(shared, 0xE8, static_cast<void*>(surf)); put(shared, 0xB0, static_cast<void*>(info));
         put(model, 0x60, static_cast<void*>(shared)); put(model, 0x6C, 3);
-        ls::g_load.nextTick = 0; ls::g_load.lastWindow -= 1000;
+        ls::g_pacer.Begin(0); ls::g_load.lastWindow -= 1000;
         int before = g_frames;
         reinterpret_cast<ls::PtrFn>(en + 0x11E810)(model);
         expect(g_frames == before + 1, "the engine's loop over the map's surfaces repaints between two of them");

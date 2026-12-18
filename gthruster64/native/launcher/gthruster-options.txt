@@ -29,6 +29,8 @@ gc_udata_move=1
 gc_pacing=1
 # engine_load: the map load as a graph on worker threads (docs/engine-load.md); the BSP lumps are read and unpacked ahead and answered from memory. Not tested in game
 engine_load=0
+# load_frames: with loading_responsive=1, the loading screen is drawn as normal frames (about every 50 to 100 ms), the window's messages are taken, and the long loops of the map load (static props, collision displacements, cubemaps) draw between their items (docs/engine-load.md 2.5). Not tested in game
+load_frames=0
 # gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter (docs/lua-stability-plan.md, step 3)
 gc_worker=0
 # engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook (docs/engine-frame.md)

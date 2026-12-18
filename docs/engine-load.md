@@ -23,6 +23,27 @@ on a server (22.5 s load; 5.8 s `PrecacheLighting`, 3.0 s `Mod_LoadLighting`, 2.
 A listen server runs `SV_SpawnServer(%s)` (engine 1687A3 inside it, read: it logs, calls
 `StaticPropMgr()->LevelShutdown()`, `Host_FreeToLowMark`, the map load, then "SV_SpawnServer -- Finished") before the same client steps.
 
+### The join end to end, and where the load screen can draw (read from the files on disk, 18 Dec 2026)
+
+`CClientState::SetSignonState` (engine B2950, 370h bytes) logs "start %i", jumps through a table of seven 32-bit RVAs at engine B2CA4 (state 0 B29B8,
+1 B29CE, 2 B2A52, 3 B2AB9, 4 B2AC8, 5 B2B69, 6 B2BD7), then logs "end %i". Most states first call the engine VGui object's slot 0xD0 (the progress number
+the bar ignores, see `loadbar.h`). State 4 calls the client's `LevelInitPreEntity` (client vtable slot 5, call at B2B2E, logged as "LevelInitPreEntity: start/end").
+The stages after the network message, with what was measured on `rp_paralake_city_v6` (16 Dec 2026, 23 s, `gthruster64-dll.log`) and what makes a frame possible inside each:
+
+| Stage | Time | Point of the load screen inside it |
+|---|---|---|
+| Server info, string tables (engine 9BFA0 repaints between entries), downloads | not timed | the engine's own repaint, every `TableWait` (engine 3B8748: 0.2 s, 0.05 s with `load_frames`) |
+| Model precache, 3661 models | not timed | one engine log line per model ("Load of %s") |
+| `Map_LoadModel` (11D600): about 30 `Mod_Load*` steps | each under 600 ms, except `Mod_LoadLighting` (3.0 s with the engine reading and unpacking the lump itself; the lump cache answers it from memory) and the two below | one log line per step; inside a step none |
+| `CollisionBSPData_LoadDispInfo`, the function at 18D970 (called at 18D4A3), one collision tree per displacement (call at 18DEB8 to 183EB0) | 0.9 s | call site `collision displacements` |
+| `Mod_LoadCubemapSamples` (11F0B0): FindTexture (material system slot 0x278) per sample, calls at 11F281 and 11F324 | 0.6 to 1.0 s | call sites `cubemap texture` |
+| `RecomputeSurfaceFlags` (vtable slot 0x98 of the loader, loop at 11E810) | 1.2 s | `CMaterial` slot 21 per surface (`loadscreen.h`) |
+| `CStaticPropMgr::PrecacheLighting` (224CA0): first loop 224D50 (per prop, through the object at 611D08), then the second loop 224ED0, per prop from the last: `MDLCache` (the object at engine DBD258, `MDLCache004`, slot 0xD0 `BeginLock` at 224EDD), the prop's lighting handle through the object at 4D8078 (call at 224F48), `EndLock` (slot 0xD8 at 224F56) | 5.8 to 6.4 s, the longest gap of every load before this work | call site `static prop lighting`, in front of `BeginLock` |
+| Client Lua start, client.dll 7E839 (0x390 bytes, no direct caller: reached through the Lua interface): `VERSION`, `VERSIONSTR`, `BRANCH`, `SERVER`, `CLIENT`, then `includes/init.lua` (call at 7EA0A), `derma/init.lua`, the `Startup` hook, the folders `autorun`, `autorun/client`, `postprocess`, `vgui`, `matproxy` through the folder loop (7E0C0, 59Ah bytes, call at 7E489), `skins/default.lua`. Every file goes through lua_shared vtable 8D8C8 slot 97 (`FindAndRunScript`, 98F0; client call slot `[+308h]`) | 594 files, 0.6 s | `FindAndRunScript` hook, before and after each file; the frame is drawn on the game thread between files, the Lua state is not touched |
+| Materials: client.dll 7DE10 (12h bytes: `call F5A80; jmp 9B690`, reached from a console command through the vtable at client 66CDA8, entry 9D290) reloads all materials | 2.2 to 2.6 s | `Precache` (slot 63) per material, `UncacheAllMaterials` skipped when the search paths are unchanged (2.3) |
+| The Lua hooks that run after the material reload (the step the log names "after the material load") | 0.6 to 0.7 s in every load of that day | none: one or a few Lua calls |
+| "Map Load Complete", client info, signon data, connected | | log lines |
+
 ### `Map_LoadModel` (engine 11D600, read)
 
 One function on the game thread, `this` = the model loader, argument 2 = the world model. The engine logs
@@ -135,8 +156,30 @@ in-game run shows how much of the 5.8 s is inside the entries' light walk (X) an
   weighted by the time the step took, in a chain, plus one for the tail. `loadbar.h`'s `Bar` hands it the plan (`onPlan`) and each step it reaches (`onStep`) and, when `progress` is set, takes its value from `Journey::Progress`
   (finished weight over total, plus a creep inside the running step that approaches 90% of the step's weight and never passes it). The value only rises, also across a new plan, and ends at 1 (offline test: 200 random loads). The old
   time plan stays: it records the steps, saves the lists and is the bar when `engine_load` is off.
-- **Load screen as normal frames (not built).** The engine's load steps are single functions (`Map_LoadModel`, the Lua file runs, the material pass) with no point where our loop could draw a frame between them without
-  owning them. What exists: `loadscreen.h`'s tick runs `load::Pump` (the graph's Game nodes) every 200 ms. Owning the steps needs the engine's loops replaced, which this round does not do.
+- **Load screen as normal frames (built, switch `load_frames`, default 0; needs `loading_responsive`).** Written, tested offline, not run in game.
+  - **The Pacer** (`engine/loadframes.h`) is called at every point of the load (the points of the table above). When a frame is due it runs, in this order, the load graph's Game nodes
+    (`load::Pump`, the Lua rule below), the engine's own loading repaint (`loadscreen.h` `Repaint`: the same call list as the engine's `V_RenderVGuiOnly` less the panel `Simulate` and the video
+    configuration check) and the window's messages. After a frame that cost `c` the next is due after `clamp(c * (1 - share) / share, 40 ms, 60 ms)` with `share` 0.5, so a load spends at most half of
+    its time drawing, and the gap between two window updates is that wait plus the frame plus the item the loop was in when the frame became due: under 100 ms while the items between two points are
+    under about 30 ms and a frame costs under about 24 ms (the 16 Dec log measured 8 ms a frame: 41 added frames cost 340 ms; one measurement of the browser's picture was 30 ms). Without the switch the
+    same code runs with the old policy (200 ms or more, 1/21 of the time).
+  - **Call sites** (`engine/loadsites.h`, `engine/ticksite.h`, `engine/ticksite.asm`) put a point in front of each item of the three loops that had none: `static prop lighting` (224EDD, a virtual call
+    `call [rax+0D0h]`, before `BeginLock`: no lock is held), `collision displacements` (18DEB8, `call 183EB0`) and `cubemap texture` (11F281 and 11F324, `call [rax+278h]`). The call is replaced
+    by a call (plus a nop for the 6-byte virtual form) to a 24-byte stub near engine.dll that runs `TickSiteEntry`: it saves the argument registers (rcx, rdx, r8, r9, rax, xmm0 to 5), calls the tick on the
+    game thread, restores them and jumps to the original target with the stack exactly as the engine left it (stack arguments included). A site is patched only when the hash of the whole function around it
+    matches the known build (none of the four functions has a base relocation inside), outside a load, and `Revert` writes the original bytes back (not while a load runs; the stubs stay allocated). Offline,
+    the stub is run with a fake engine function: five arguments (two xmm, one on the stack), a virtual call through a vtable, 1000 calls with varying arguments, then the revert.
+  - **Window messages** (`PumpWindowMessages`): an unfiltered `PeekMessage` (the call Windows counts as "responding", and which delivers messages sent by other threads), then `PM_REMOVE` and
+    `DispatchMessage` for WM_PAINT and WM_CLOSE, the caption's mouse messages (move, size by dragging) and WM_SYSCOMMAND, 32 per range at most. Keys, characters, the mouse inside the window, raw input and
+    WM_QUIT are never taken: the engine's window procedure (230D50) only stores those, and its own loop after the load gets them as before.
+  - **No re-entrancy**: the Pacer refuses every point while it is inside a frame, and the frame covers the graph step, the repaint and the pump. A message the pump dispatches whose window procedure leads
+    back to a hooked point (the engine's log, a Lua file) is refused the same way; `loadscreen.h` uses the Pacer's state where it had its own flag.
+  - **Lua**: nothing in a frame enters a Lua state. The graph's Lua work stays in Game nodes that only `Pump` runs; a frame at the loader's own hook (`FindAndRunScript`, before and after each file, the
+    hook that already exists) runs on the game thread that is already the one thread allowed in Lua. No Lua code is added or changed.
+  - **Cancel and disconnect**: `Cancel` skips the nodes that have not begun, the Pacer holds no state of the load, and `loadscreen` stops calling it when the load is over; a disconnect at a random frame
+    drains the graph (tests: 30 loads, cancelled from the game thread and from another).
+  - **Not covered, by design**: one long Lua call (the 0.6 to 0.7 s of hooks after the material reload; a single large Lua file), and any item of the loops above that is itself long. The first run's
+    summary names them: `load finished ... longest time without a window update N ms (step)`.
 - **Lua** stays as designed: Game nodes per script file when the loop is ours.
 
 ### 2.6 What B3 needs from B1, B2 and A2
@@ -161,7 +204,10 @@ in-game run shows how much of the 5.8 s is inside the entries' light walk (X) an
 | `lightcache.h` | `SelectLights`, `ListLights`, `BuildIndex`, `g_prepared`, entry timing |
 | `loadbar.h`, `loadscreen.h` | `onPlan`/`onStep`/`progress` on the bar; `g_skipUncache`, `g_onStepDone`, `g_onTick` |
 | `gthruster64_dll.cpp` | `InstallEngineLoad` chained after `loadscreen::g_onMap/g_onEnd`, sets the hooks above, removal |
+| `gthruster64/native/engine/loadframes.h` | the Pacer (when a frame is due, no frame inside a frame) and the window message pump |
+| `gthruster64/native/engine/ticksite.h`, `ticksite.asm`, `loadsites.h` | the tick in front of an engine call, and the table of the four call sites with their function hashes |
 | option `engine_load=0` | experimental, default off until it has been run in game |
+| option `load_frames=0` | the load screen as frames (2.5); with `loading_responsive=1`; default off until it has been run in game |
 
 Every engine patch checks bytes first (`CheckEngine`: `GetLump`, `Map_LoadModel`, `PrecacheLighting`, both allocator functions) and does nothing, with a log line, on a mismatch.
 
@@ -182,3 +228,20 @@ Every engine patch checks bytes first (`CheckEngine`: `GetLump`, `Map_LoadModel`
 - The `FileAsyncRequest_t` layout and slot 37 are those of the SDK and of `docs/fs-rewrite.md`; a read the file system refuses before queueing is assumed to give no callback.
 - Prepared light lists assume the engine's light array equals the lump's in cluster, style and type; if it does not (`...the engine's lights differ from the lump's`) nothing is used and nothing is lost.
 - The bar value comes from step weights of the last complete load of the map; the first load of a map uses the rough plan as before.
+- `load_frames` writes 5 or 6 bytes in four places of engine.dll (outside a load, after a hash of each whole function). A tick draws a frame inside engine code that was never meant to be interrupted: the lighting loop between two props
+  (no lock held), a displacement's collision tree before it is built, a cubemap's texture lookup. What the frame touches is the VGui repaint, which the module already runs in the middle of Lua and material loops; `PrecacheLighting`
+  runs inside the memory allocator's enter/leave pair when the convar at engine 7E2A28 is set (its default is not known to be zero): if that pair counts allocations, the frame's allocations are counted in it.
+- The repaint inside a long loop costs what the loading page costs; with a page that makes every frame 30 to 40 ms the load takes up to half as long again. The knobs are `FrameConfig` (`share`, the waits).
+- The pump dispatches the caption's mouse messages: dragging the title bar of the game window during a load blocks the load for as long as the mouse is held (Windows' own move loop), as a normal frame would.
+- A hand-over to a newer module instance while a load runs leaves the four calls patched (the bytes are not rewritten under a running load); they point into the old module, which stays loaded, and do nothing once its hooks are gone.
+- The simulated join's steps that the log does not time are filled in to the total, with their longest item assumed to be 30 ms; the real longest items are not known. The result that matters is the in-game one.
+
+## 5. First in-game checks (`load_frames=1`, `engine_load=1`, `loading_responsive=1`)
+
+1. `gthruster64-dll.log` after the first server join: `load frames: the long loops ...` at start-up (a refusal names the site that differs), then per load `load frames: static prop lighting: N points reached` and the other three
+   (zero means the site did not run: the load was a stock one or the loop is not the one read), and `load frames: N frames, ... ms in frames (X% of the load)`.
+2. `load finished ... longest time without a window update N ms (step)`: under 100 ms outside the step named `after the material load` is the goal; 0.6 to 0.7 s there is expected. A larger gap names the step to open next.
+3. The loading page and the bar move through PrecacheLighting (before: frozen for 6 s) and the bar's value rises through it.
+4. The window can be moved and minimised during the load without Windows marking it "not responding"; keys pressed during the load do not act until it ends.
+5. The map loads to the same result: the static props' lighting and the cubemaps look as without the switch (the tick changes no argument, but the first run is the proof).
+6. A disconnect (Escape or the console `disconnect`) in the middle of PrecacheLighting returns to the menu without a crash.

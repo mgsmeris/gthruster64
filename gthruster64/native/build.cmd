@@ -5,6 +5,7 @@ call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 cd /d "%~dp0"
 if not exist obj mkdir obj
 ml64 /nologo /c /Foobj\thunk.obj thunk.asm >nul || exit /b 1
+ml64 /nologo /c /Foobj\ticksite.obj engine\ticksite.asm >nul || exit /b 1
 rem the new VM (lua_vm=1): LuaJIT 2.1 from build-luajit.cmd, linked in
 if not exist obj\luajit\src\lua51.lib (echo run build-luajit.cmd first & exit /b 1)
 rem the native D3D12 shader API (sa12): its own unit, compiled against the reference interface headers
@@ -25,7 +26,7 @@ if exist ..\dist\gthruster64_core.dll (copy /y obj\gthruster64_core.dll ..\dist\
 if exist ..\dist copy /y obj\gthruster64_core.dll ..\dist\ >nul
 if exist ..\bin\Release\net10.0-windows copy /y obj\gthruster64_core.dll ..\bin\Release\net10.0-windows\ >nul
 rem symbols (gthruster64-ingame.pdb) so CPU captures name the module's functions; the code is unchanged (/OPT:REF,ICF as without /DEBUG)
-cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\gthruster64_c.pdb /I%SDK%\utils\lzma\C /Foobj\ gthruster64_dll.cpp newvm.cpp engine\load.cpp engine\prefetch.cpp engine\frame.cpp engine\renderwait.cpp engine\passjobs.cpp obj\thunk.obj obj\shaderapi12.obj obj\LzmaDec.obj obj\luajit\src\lua51.lib /Feobj\gthruster64-ingame.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\gthruster64-ingame.pdb advapi32.lib user32.lib synchronization.lib || exit /b 1
+cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\gthruster64_c.pdb /I%SDK%\utils\lzma\C /Foobj\ gthruster64_dll.cpp newvm.cpp engine\load.cpp engine\prefetch.cpp engine\frame.cpp engine\renderwait.cpp engine\passjobs.cpp obj\thunk.obj obj\ticksite.obj obj\shaderapi12.obj obj\LzmaDec.obj obj\luajit\src\lua51.lib /Feobj\gthruster64-ingame.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\gthruster64-ingame.pdb advapi32.lib user32.lib synchronization.lib || exit /b 1
 rem a game that loaded the module directly keeps it locked: rename it aside (allowed while loaded)
 if exist ..\dist\gthruster64-ingame.dll (copy /y obj\gthruster64-ingame.dll ..\dist\ >nul 2>&1 || move /y ..\dist\gthruster64-ingame.dll ..\dist\gthruster64-ingame-locked.dll >nul)
 if exist ..\dist copy /y obj\gthruster64-ingame.dll ..\dist\ >nul

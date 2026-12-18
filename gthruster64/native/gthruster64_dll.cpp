@@ -27,6 +27,7 @@
 #include "bigalloc.h"
 #include "loadscreen.h"
 #include "engine/load.h"
+#include "engine/loadsites.h"
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
@@ -2753,6 +2754,21 @@ static bool g_loadOn, g_readAheadOn, g_packCacheOn;
 
 // engine_load (engine/load.h, docs/engine-load.md): the BSP lumps of a map read ahead on the core's workers and answered from memory.
 static bool g_engineLoadOn;
+
+// load_frames (engine/loadframes.h, docs/engine-load.md 2.5): the loops of the engine that ran seconds with no point of the load
+// screen get one per item, by a tick in front of the call each makes (engine/ticksite.h).
+static ticksite::Patches g_loadSites;
+static void LoadSiteTick(ticksite::Site* site)
+{
+    site->reached++;
+    loadscreen::TickPoint();
+}
+static void InstallLoadFrames(unsigned char* en)
+{
+    if (en[loadscreen::RvaLoading]) { Log("load frames: the calls of the long loops are not patched under a running load"); return; }
+    const char* why = g_loadSites.Apply(en, loadsites::Sites, loadsites::SiteCount, LoadSiteTick);
+    Log("load frames: %s%s", why ? "the calls of the long loops stay as they are: " : "a frame is drawn in front of each item of the long loops (static props, displacements, cubemaps)", why ? why : "");
+}
 static void (*g_afterOnMap)(const char*);
 static void (*g_afterOnEnd)(bool);
 
@@ -2814,6 +2830,7 @@ static void InstallLoadingOnce()
     if (!mainThread) { Log("loading: not installed: tier0 ThreadInMainThread not found"); return; }
     loadscreen::g_log = Log;
     loadscreen::g_responsive = responsive;
+    loadscreen::g_frames = responsive && OptionOn("load_frames");
     loadbar::g_log = Log;                                            // the bar by the time of the map's last load (loadbar.h)
     swprintf_s(loadbar::g_dir, L"%sloadbar\\", g_dir);
     loadprof::g_log = Log;                                           // what each long step ran (loadprof.h)
@@ -2824,6 +2841,12 @@ static void InstallLoadingOnce()
         loadprof::Step s[loadprof::Steps]{};
         for (int i = 0; i < 5; i++) { s[i].ms = top[i].ms; s[i].id = top[i].id; strncpy_s(s[i].name, top[i].name, _TRUNCATE); }
         loadprof::End(s);
+        static uint32_t counted[ticksite::MaxSites];
+        for (size_t i = 0; i < g_loadSites.Count(); i++)
+        {
+            Log("load frames: %s: %u points reached", g_loadSites.Spec(i).name, g_loadSites.Reached(i) - counted[i]);
+            counted[i] = g_loadSites.Reached(i);
+        }
     };
     if (ahead)
     {
@@ -2848,9 +2871,10 @@ static void InstallLoadingOnce()
         return;
     }
     g_loadOn = true;
+    if (loadscreen::g_frames) InstallLoadFrames(en);
     InstallEngineLoad(en, mainThread);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
-    Log("loading: window kept alive %s, read-ahead %s", responsive ? "on" : "off", g_readAheadOn ? "on" : "off");
+    Log("loading: window kept alive %s%s, read-ahead %s", responsive ? "on" : "off", loadscreen::g_frames ? " (frames 40 to 60 ms apart)" : "", g_readAheadOn ? "on" : "off");
 }
 
 static void RemoveLoading()   // at hand-over to a newer instance
@@ -2866,6 +2890,7 @@ static void RemoveLoading()   // at hand-over to a newer instance
         load::Remove();
     }
     g_engineLoadOn = false;
+    if (g_loadSites.Count() && !loadscreen::Loading()) g_loadSites.Revert();   // under a running load the patched calls stay, and do nothing once the hooks are gone
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();
     if (g_packCacheOn) packcache::Remove();
