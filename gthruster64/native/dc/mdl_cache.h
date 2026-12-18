@@ -80,9 +80,10 @@ struct Entry {
     int animBlockCount = 0;
     std::vector<uint16_t> localAutoplay;           // autoplay list of a model with no virtual model
     std::vector<MdlHandle> borrowers;              // models whose collision set points into this one's
-    std::unique_ptr<ScaledCollideSet> scaled;
+    std::unique_ptr<ScaledCollideSet> scaled;      // collision sets made for scales other than 1
+    std::atomic<int> headerLocks{0};               // LockStudioHdr calls that found a header and are not yet unlocked
     // The stock entry's error flag: set for a model standing in for a missing one and for the error model itself.
-    bool isErrorEntry() const { return errorModel || name == "models/error.mdl"; }      // collision sets made for scales other than 1
+    bool isErrorEntry() const { return errorModel || name == "models/error.mdl"; }
 };
 
 class MdlCache {
@@ -156,8 +157,6 @@ public:
     int enforceBudget();
 
 private:
-    friend struct LoadJobAccess;
-
     // entries and names (mdl_cache.cpp)
     Entry* entry(MdlHandle handle) const;
     int dxSupportLevel() const;
@@ -188,6 +187,7 @@ private:
     void account(DataType type, int64_t delta);
     bool onGameThread() const { return std::this_thread::get_id() == gameThread_; }
     void cancelJob(TypeData& data);
+    void cancelBuild(LoadJob* job);
     void freeJob(LoadJob* job);
     void finishAllPending();
     void requestEverything(MdlHandle handle);
@@ -256,7 +256,6 @@ private:
     std::atomic<int64_t> sectionBytes_[3] = {};           // ModelData, ModelMesh, AnimBlock
     std::thread::id gameThread_;
     bool mapLoading_ = false;
-    bool shuttingDown_ = false;
     void (*idleCallback_)(void*) = nullptr;
     void* idleContext_ = nullptr;
 

@@ -267,8 +267,9 @@ inline std::vector<RegisteredCommand>& registeredCommands() {
 inline int fakeAllocateDllIdentifier(void*) { return 1; }
 inline void fakeUnregisterConCommands(void*, int) {}
 
-// Slot 33 is FindVar (the stock DLL looks up "developer"); no variable exists.
-inline void* fakeFindVar(void*, const char*) { return nullptr; }
+// Slot 33 is ProcessQueuedMaterialThreadConVarSets: the stock DLL's ConVar_Register (1C790) calls it last
+// (call [rax+0x108] at 1C833); nothing is queued here.
+inline void fakeProcessQueuedConVarSets(void*) {}
 
 // Slot 20 CallGlobalChangeCallbacks and slot 28 IsMaterialThreadSetAllowed: what a ConVar calls when the console changes it.
 inline void fakeCallGlobalChangeCallbacks(void*, void*, const char*, float) {}
@@ -297,7 +298,7 @@ public:
         cvar_.set(8, reinterpret_cast<void*>(&fakeUnregisterConCommands));
         cvar_.set(20, reinterpret_cast<void*>(&fakeCallGlobalChangeCallbacks));
         cvar_.set(28, reinterpret_cast<void*>(&fakeIsMaterialThreadSetAllowed));
-        cvar_.set(33, reinterpret_cast<void*>(&fakeFindVar));
+        cvar_.set(33, reinterpret_cast<void*>(&fakeProcessQueuedConVarSets));
     }
     void* object() { return cvar_.object(); }
 

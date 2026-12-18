@@ -88,10 +88,10 @@ int MdlCache::init() {
 }
 
 void MdlCache::shutdown() {
-    shuttingDown_ = true;
     finishAllPending();
+    // A job still here has a read that never completed; a build it started reads blocks that are about to go.
+    for (LoadJob* job : active_) cancelBuild(job);
     destroyEntries();
-    shuttingDown_ = false;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -236,7 +236,11 @@ bool MdlCache::publishHeader(MdlHandle handle, Entry& e, std::vector<uint8_t>&& 
     auto block = std::make_unique<Block>();
     block->bytes = std::move(image);
     const ByteView view(block->bytes.data(), block->bytes.size());
-    e.animBlockCount = std::max(view.i32(hdr::NumAnimBlocks), 0);
+    const int animBlocks = view.i32(hdr::NumAnimBlocks);
+    const int animBlockTable = view.i32(hdr::AnimBlockIndex);
+    const bool tableFits = animBlocks > 0 && animBlockTable >= 0 &&
+                           view.contains(static_cast<size_t>(animBlockTable), static_cast<size_t>(animBlocks) * stride::AnimBlock);
+    e.animBlockCount = tableFits ? animBlocks : 0;
     e.animBlocks = std::make_unique<TypeData[]>(static_cast<size_t>(e.animBlockCount));
     block->accountedBytes = block->bytes.size();
     account(DataType::StudioHdr, static_cast<int64_t>(block->accountedBytes));
@@ -421,6 +425,9 @@ void MdlCache::flushHandle(MdlHandle handle, int flags) {
     if (mask & kFlushVirtualModel) unloadType(handle, *e, DataType::VirtualModel, false);
     if (mask & kFlushAutoplay) e->localAutoplay.clear();
     if (mask & kFlushStudioHdr) {
+        // A mesh still being made reads the header, and the animation blocks live in a table sized by it.
+        cancelJob(e->types[static_cast<int>(DataType::StudioHwData)]);
+        for (int i = 0; i < e->animBlockCount; ++i) unloadAnimBlock(*e, i);
         unloadType(handle, *e, DataType::VirtualModel, false);
         unloadType(handle, *e, DataType::StudioHdr, false);
         e->animBlocks.reset();
@@ -472,12 +479,21 @@ void MdlCache::endLock() {
 
 void* MdlCache::lockStudioHdr(MdlHandle handle) {
     void* header = getStudioHdr(handle);
-    if (header) lockDepth_.fetch_add(1);
+    if (header) {
+        entry(handle)->headerLocks.fetch_add(1);
+        lockDepth_.fetch_add(1);
+    }
     return header;
 }
 
+// Only a lock that was taken is given back: callers unlock unconditionally, also after a lock that found no header.
 void MdlCache::unlockStudioHdr(MdlHandle handle) {
-    if (entry(handle)) lockDepth_.fetch_sub(1);
+    Entry* e = entry(handle);
+    if (!e) return;
+    int locks = e->headerLocks.load();
+    while (locks > 0 && !e->headerLocks.compare_exchange_weak(locks, locks - 1)) {
+    }
+    if (locks > 0) lockDepth_.fetch_sub(1);
 }
 
 int* MdlCache::getFrameUnlockCounterPtr(int type) {

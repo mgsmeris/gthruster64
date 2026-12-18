@@ -64,7 +64,12 @@ public:
     // A name stored as an offset relative to its own entry.
     const char* entryText(size_t entryOffset, size_t field) const { return text(static_cast<int64_t>(entryOffset) + i32(entryOffset + field)); }
 
-    int count(size_t field) const { return std::max(i32(field), 0); }
+    // The entry count of a table, or 0 when the table does not lie inside the image (the header comes from disk).
+    int count(size_t countField, size_t indexField, size_t stride) const {
+        const int32_t entries = i32(countField), start = i32(indexField);
+        if (entries <= 0 || start < 0 || static_cast<size_t>(start) > size_) return 0;
+        return static_cast<size_t>(entries) <= (size_ - static_cast<size_t>(start)) / stride ? entries : 0;
+    }
 
 private:
     uint8_t* data_ = nullptr;
@@ -101,6 +106,7 @@ struct VirtualModel::Merge {
     std::unordered_map<std::string, int> seqByName, animByName;
     const IncludeResolver* resolve = nullptr;
     std::vector<MdlHandle> includeHandles;
+    std::vector<MdlHandle> mergePath;   // the root and the includes being merged into it, outermost first
 
     void appendModels(int group);
     void appendSequences(int group);
@@ -129,7 +135,7 @@ struct VirtualModel::Merge {
 
 void VirtualModel::Merge::appendSequences(int group) {
     const Header& h = header(group);
-    const int localCount = h.count(hdr::NumLocalSeq);
+    const int localCount = h.count(hdr::NumLocalSeq, hdr::LocalSeqIndex, stride::LocalSeq);
     const int numCheck = static_cast<int>(seq.size());
     std::vector<int32_t>& master = masters(group, &Group::masterSeq);
     master.assign(static_cast<size_t>(localCount), 0);
@@ -152,7 +158,7 @@ void VirtualModel::Merge::appendSequences(int group) {
 
 void VirtualModel::Merge::appendAnimations(int group) {
     const Header& h = header(group);
-    const int localCount = h.count(hdr::NumLocalAnim);
+    const int localCount = h.count(hdr::NumLocalAnim, hdr::LocalAnimIndex, stride::LocalAnim);
     const int numCheck = static_cast<int>(anim.size());
     std::vector<int32_t>& master = masters(group, &Group::masterAnim);
     master.assign(static_cast<size_t>(localCount), 0);
@@ -172,8 +178,8 @@ void VirtualModel::Merge::appendAnimations(int group) {
 void VirtualModel::Merge::appendBoneMap(int group) {
     const Header& base = header(0);
     const Header& h = header(group);
-    const int baseBones = base.count(hdr::NumBones);
-    const int bones = h.count(hdr::NumBones);
+    const int baseBones = base.count(hdr::NumBones, hdr::BoneIndex, stride::Bone);
+    const int bones = h.count(hdr::NumBones, hdr::BoneIndex, stride::Bone);
     Group& g = groups[static_cast<size_t>(group)];
     g.boneMap.assign(static_cast<size_t>(baseBones), 0);
     g.masterBone.assign(static_cast<size_t>(bones), 0);
@@ -202,7 +208,7 @@ void VirtualModel::Merge::appendBoneMap(int group) {
 void VirtualModel::Merge::appendAttachments(int group) {
     const Header& h = header(group);
     Header& base = groups[0].header;
-    const int localCount = h.count(hdr::NumLocalAttachments);
+    const int localCount = h.count(hdr::NumLocalAttachments, hdr::LocalAttachmentIndex, stride::Attachment);
     const int numCheck = static_cast<int>(attachment.size());
     Group& g = groups[static_cast<size_t>(group)];
     g.masterAttachment.assign(static_cast<size_t>(localCount), 0);
@@ -233,7 +239,9 @@ void VirtualModel::Merge::appendAttachments(int group) {
             // that sets them does not get its master index.
             const size_t bone = base.at(hdr::BoneIndex, n, stride::Bone);
             if ((base.u32(bone + entry::BoneFlags) & kBoneUsedByAttachment) == 0) {
-                while (n != -1) {
+                // The parent chain comes from disk: it is followed at most once per bone, so a loop in it ends.
+                const int baseBones = base.count(hdr::NumBones, hdr::BoneIndex, stride::Bone);
+                for (int steps = 0; n >= 0 && steps < baseBones; ++steps) {
                     const size_t current = base.at(hdr::BoneIndex, n, stride::Bone);
                     base.setU32(current + entry::BoneFlags, base.u32(current + entry::BoneFlags) | kBoneUsedByAttachment);
                     if (linearBones) {
@@ -251,7 +259,7 @@ void VirtualModel::Merge::appendAttachments(int group) {
 
 void VirtualModel::Merge::appendPoseParameters(int group) {
     Header& h = groups[static_cast<size_t>(group)].header;
-    const int localCount = h.count(hdr::NumLocalPoseParams);
+    const int localCount = h.count(hdr::NumLocalPoseParams, hdr::LocalPoseParamIndex, stride::PoseParam);
     const int numCheck = static_cast<int>(pose.size());
     std::vector<int32_t>& master = masters(group, &Group::masterPose);
     master.assign(static_cast<size_t>(localCount), 0);
@@ -284,7 +292,7 @@ void VirtualModel::Merge::appendPoseParameters(int group) {
 
 void VirtualModel::Merge::appendNodes(int group) {
     const Header& h = header(group);
-    const int localCount = h.count(hdr::NumLocalNodes);
+    const int localCount = h.count(hdr::NumLocalNodes, hdr::LocalNodeNameIndex, sizeof(int32_t));
     const int numCheck = static_cast<int>(node.size());
     const auto nodeName = [](const Header& header, int index) {
         return header.text(header.i32(static_cast<size_t>(header.i32(hdr::LocalNodeNameIndex)) + 4u * static_cast<size_t>(index)));
@@ -306,7 +314,7 @@ void VirtualModel::Merge::appendNodes(int group) {
 
 void VirtualModel::Merge::appendIkLocks(int group) {
     Header& h = groups[static_cast<size_t>(group)].header;
-    const int localCount = h.count(hdr::NumIkAutoplayLocks);
+    const int localCount = h.count(hdr::NumIkAutoplayLocks, hdr::IkAutoplayLockIndex, stride::IkAutoplayLock);
     const int numCheck = static_cast<int>(ikLock.size());
     for (int j = 0; j < localCount; ++j) {
         const int32_t chain = h.i32(h.at(hdr::IkAutoplayLockIndex, j, stride::IkAutoplayLock) + entry::IkLockChain);
@@ -321,8 +329,8 @@ void VirtualModel::Merge::appendIkLocks(int group) {
 
     // Copy the knee directions the root leaves unset from the included model.
     Header& base = groups[0].header;
-    const int chains = base.count(hdr::NumIkChains);
-    if (chains != h.count(hdr::NumIkChains)) return;
+    const int chains = base.count(hdr::NumIkChains, hdr::IkChainIndex, stride::IkChain);
+    if (chains != h.count(hdr::NumIkChains, hdr::IkChainIndex, stride::IkChain)) return;
     const auto kneeDir = [](const Header& header, int chain) -> size_t {
         const size_t chainEntry = header.at(hdr::IkChainIndex, chain, stride::IkChain);
         return chainEntry + static_cast<size_t>(header.i32(chainEntry + entry::IkChainLinkIndex)) + entry::IkLinkKneeDir;
@@ -351,7 +359,7 @@ void VirtualModel::Merge::appendModels(int group) {
     // Resolve every include of this header first (each resolution takes a reference), then merge them in order.
     std::vector<IncludedModel> valid;
     const Header h = header(group);
-    for (int j = 0; j < h.count(hdr::NumIncludeModels); ++j) {
+    for (int j = 0; j < h.count(hdr::NumIncludeModels, hdr::IncludeModelIndex, stride::IncludeModel); ++j) {
         const size_t include = h.at(hdr::IncludeModelIndex, j, stride::IncludeModel);
         const IncludedModel resolved = (*resolve)(h.entryText(include, entry::IncludeModelName));
         if (resolved.header == nullptr) continue;
@@ -359,12 +367,17 @@ void VirtualModel::Merge::appendModels(int group) {
         valid.push_back(resolved);
     }
     for (const IncludedModel& include : valid) {
+        // A model that includes itself, directly or through its includes, would be merged without end (the SDK
+        // recurses until the stack is gone). Its reference stays taken; references only count.
+        if (std::find(mergePath.begin(), mergePath.end(), include.handle) != mergePath.end()) continue;
         const int child = static_cast<int>(groups.size());
         groups.emplace_back();
         groups.back().handle = include.handle;
         groups.back().header = Header(include.header, include.headerSize);
         includeHandles.push_back(include.handle);
+        mergePath.push_back(include.handle);
         appendModels(child);
+        mergePath.pop_back();
     }
 }
 
@@ -392,6 +405,7 @@ std::unique_ptr<VirtualModel> VirtualModel::build(MdlHandle rootHandle, uint8_t*
     merge.groups.emplace_back();
     merge.groups[0].handle = rootHandle;
     merge.groups[0].header = Header(rootHeader, rootSize);
+    merge.mergePath.push_back(rootHandle);
     merge.appendModels(0);
 
     // The autoplay list is the one of the whole merged model: the merged sequences with the flag, by merged index.
@@ -441,9 +455,10 @@ std::vector<uint16_t> localAutoplaySequences(const uint8_t* header, size_t size)
     std::vector<uint16_t> list;
     const ByteView view(header, size);
     const int count = view.i32(hdr::NumLocalSeq);
+    const size_t table = static_cast<size_t>(view.i32(hdr::LocalSeqIndex));
+    if (count <= 0 || !view.contains(table, static_cast<size_t>(count) * stride::LocalSeq)) return list;
     for (int i = 0; i < count; ++i) {
-        const size_t desc = static_cast<size_t>(view.i32(hdr::LocalSeqIndex)) + static_cast<size_t>(i) * stride::LocalSeq;
-        if (view.u32(desc + entry::SeqFlags) & kSeqAutoplay) list.push_back(static_cast<uint16_t>(i));
+        if (view.u32(table + static_cast<size_t>(i) * stride::LocalSeq + entry::SeqFlags) & kSeqAutoplay) list.push_back(static_cast<uint16_t>(i));
     }
     return list;
 }

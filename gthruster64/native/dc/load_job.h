@@ -29,8 +29,8 @@ struct LoadJob {
     std::atomic<int> arrivals{0};   // 1: the callback ran, 2: the control is stored too; the second one decodes
     std::atomic<bool> submitted{false};   // the decode is queued (or has run): `done` is meaningful from here on
     std::atomic<bool> cancelled{false};
+    bool abandoned = false;   // given up while the read never called back: the file system may still call into it
     FsControl control = nullptr;
-    g64fs::AsyncStatus readStatus = g64fs::AsyncStatus::Failure;
     G64Counter done = {};
 
     std::vector<uint8_t> result;

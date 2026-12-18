@@ -194,7 +194,7 @@ bad stream yields `LZMA Decompression failed (%i)` and the sticky failed flag as
 ### 4.1 B1 (`filesystem_stdio.dll`)
 
 Slots used (DC 3.6): main 37 `AsyncReadMultiple`, 49 `AsyncFinish`, 50 `AsyncGetResult`, 51 `AsyncAbort`, 55 `AsyncRelease`, 85/86 `Alloc/FreeOptimalReadBuffer`, 102-106 and 111 (file cache, preload list), secondary 6 `Size`, 10 `FileExists`, 14 `ReadFile`. B1 implements all of these today except 102-106 and 111 (fs-rewrite "Slots not implemented yet"): **B2 phase 3 needs them or does not use them**. We do not use the file cache slots (their stock job is the loader queue binding); the warm list replaces them.
-What we add: a **completion callback** on every request (`FileAsyncRequest_t.pfnCallback`; B1 runs it on the completing thread before the final status, fs-rewrite "Asynchronous reads"), `priority` from the job class (B1's heap runs higher priority first), ranged reads for anim blocks (`nOffset/nBytes`), `AsyncAbort` for cancelled or flushed entries.
+What we add: a **completion callback** on every request (`FileAsyncRequest_t.pfnCallback`; B1 runs it on the completing thread after storing the final status, the stock DLL before it, fs-rewrite "Asynchronous reads"), `priority` from the job class (B1's heap runs higher priority first), ranged reads for anim blocks (`nOffset/nBytes`), `AsyncAbort` for cancelled or flushed entries.
 We never poll `AsyncGetResult` in the pump (stock polls); a callback that lands marks the entry and submits the decode job. Flags stay 1 (ALLOCNOFREE) / 5 so the semantics of B1's tests hold. Read errors end the type in `Failed` with the B1 status in the log line.
 B1's workers are not jobs of the scheduler (fs-rewrite "Threads"), so a model burst competes with decode only for cores, never for scheduler slots.
 
@@ -363,15 +363,15 @@ Code: `gthruster64/native/dc/` (`mdl_cache.*` handles, headers and virtual model
 ### 10.3 Known limits
 
 - A getter that misses on a worker thread returns null (D5).
-- The file system callback fires just before the request records its final status; `decodeEntry` waits for it with `AsyncFinish`.
+- The stock file system's callback fires just before the request records its final status (ours stores the status first); `decodeEntry` waits for it with `AsyncFinish`, so either file system works.
 - A flush does not abort a pending read: the stock file system never calls back for an aborted read, so the job could not be freed. The read completes, the decode is skipped and the job is freed with the others (`AsyncAbort` stays unused).
 - No corpus model shares an included model's collision set (stock flag 0x20), so that path (`collision.cpp`, `publishBorrowedCollision`) follows the decompile of `UnserializeVCollide` and is not exercised against stock.
 - `DataCache::Flush` and `Purge` do not yet drive the budget; only the per-frame `enforceBudget` evicts.
-- `ConVar` code (`matsys/convar.*`, `matsys/gmod/icvar.h`) was copied from the matsys branch; the merge keeps one copy.
+- `ConVar` code: one copy shared by every DLL we build, `gamesdk/convar.*` and `gamesdk/console_interface.h` (the x64 ICvar).
 
 ## 10.4 Phases 4 and 5 and the open risks of phase 2: record
 
-Code: `convar` objects (`cvars.*` on `matsys/convar.*`), `collision.cpp`, `scaled_collide.*`, `material_names.*`, `warm_list.*`, `budget.cpp`, `ext_interface.*`, `load_job.h`, `gmod/g64_ext.h`. `dctest` (393 checks, 0 failures; replay 5159 calls and the rule scenes 4994 calls, 0 differences on a second stock image, our DLL synchronous and asynchronous).
+Code: `convar` objects (`cvars.*` on `gamesdk/convar.*`), `collision.cpp`, `scaled_collide.*`, `material_names.*`, `warm_list.*`, `budget.cpp`, `ext_interface.*`, `load_job.h`, `gmod/g64_ext.h`. `dctest` (393 checks, 0 failures; replay 5159 calls and the rule scenes 4994 calls, 0 differences on a second stock image, our DLL synchronous and asynchronous).
 
 **ConVar layout.** Our 15 variables are `g64ms::ConVar` objects (0x80 bytes, vtable of 18 slots, `IConVar` sub-object with 5 slots at +0x30). `testConVarLayout` loads the stock DLL against a fake `ICvar` that keeps the registered objects, and compares per variable: both vtable slot counts, parent pointer, flags, name, default and current string, int and float value, has-min/max, the change callback, `IsCommand`/`IsFlagSet`/`GetName`/`GetFlags`, the state after `SetValue(int)`, `SetValue(float)` and `SetValue(string)` through the sub-object, and `SetOverrideString` at +0x78. Differences found and fixed: `mod_forcedata` defaults to 1; `datacachesize` defaults to 64 (min 32, max 512) and has a change callback (stock RVA 6420, which sets the cache size when the megabyte count changed); the x64 setters print a whole number with `%d` and anything else with `%f` (the SDK always prints `%f`). The three async switches keep their default of 1 on purpose and are exempt from the default comparison.
 

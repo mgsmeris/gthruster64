@@ -176,11 +176,13 @@ void MdlCache::requestData(MdlHandle handle, Entry& e, DataType type, int blockI
         const size_t table = static_cast<size_t>(view.i32(hdr::AnimBlockIndex)) + static_cast<size_t>(blockIndex) * stride::AnimBlock;
         const int start = view.i32(table + field::AnimBlockDataStart), end = view.i32(table + field::AnimBlockDataEnd);
         const int nameOffset = view.i32(hdr::AnimBlockNameIndex);
-        if (start < 0 || end <= start || nameOffset <= 0 || !view.contains(static_cast<size_t>(nameOffset), 1)) {
+        const char* name = reinterpret_cast<const char*>(view.data()) + nameOffset;
+        const size_t nameRoom = nameOffset > 0 && view.contains(static_cast<size_t>(nameOffset), 1) ? view.size() - static_cast<size_t>(nameOffset) : 0;
+        if (start < 0 || end <= start || nameRoom == 0 || strnlen(name, nameRoom) == nameRoom) {   // the name must end inside the header
             data.state.store(LoadState::Failed);
             return;
         }
-        job->path = reinterpret_cast<const char*>(view.data()) + nameOffset;
+        job->path = name;
         job->offset = start;
         job->bytes = end - start;
         break;
@@ -199,6 +201,7 @@ void MdlCache::requestData(MdlHandle handle, Entry& e, DataType type, int blockI
     if (!raw->control) {   // the request was not accepted: no callback will come
         raw->ok = false;
         raw->arrivals.store(2);
+        raw->submitted.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lock(completedMutex_);
         completed_.push_back(raw);
         return;
@@ -206,16 +209,17 @@ void MdlCache::requestData(MdlHandle handle, Entry& e, DataType type, int blockI
     if (raw->arrivals.fetch_add(1) == 1) startDecode(raw);
 }
 
-void MdlCache::readCallback(const g64fs::FileAsyncRequest& request, int, g64fs::AsyncStatus status) {
+void MdlCache::readCallback(const g64fs::FileAsyncRequest& request, int, g64fs::AsyncStatus) {
     LoadJob* job = static_cast<LoadJob*>(request.context);
-    job->readStatus = status;
     if (job->arrivals.fetch_add(1) == 1) job->cache->startDecode(job);
 }
 
+// Nothing touches the job after the decode is handed over: once it has run, the game thread may free the job.
+// A waiter that sees `submitted` before Submit counted the decode in `done` finds the job still Reading and waits again.
 void MdlCache::startDecode(LoadJob* job) {
+    job->submitted.store(true, std::memory_order_release);
     if (core_) core_->Submit(&MdlCache::decodeEntry, job, job->priority, &job->done);
     else decodeEntry(job);
-    job->submitted.store(true, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -226,13 +230,15 @@ void MdlCache::decodeEntry(void* context) {
     MdlCache& cache = *job->cache;
     void* data = nullptr;
     int size = 0;
-    // The read's callback runs just before the request records its final status: wait out that gap.
-    g64fs::AsyncStatus got = job->cancelled.load() ? g64fs::AsyncStatus::Failure : cache.fs_.result(job->control, &data, &size);
+    // The stock file system runs the read's callback just before it records the final status (ours records it first):
+    // wait out that gap. The result is
+    // taken for a cancelled job too: the buffer is ours to free (kAsyncAllocNoFree).
+    g64fs::AsyncStatus got = cache.fs_.result(job->control, &data, &size);
     if (got == g64fs::AsyncStatus::Pending || got == g64fs::AsyncStatus::InProgress) {
         cache.fs_.finish(job->control);
         got = cache.fs_.result(job->control, &data, &size);
     }
-    if (got == g64fs::AsyncStatus::Ok && data && size > 0) {
+    if (!job->cancelled.load() && got == g64fs::AsyncStatus::Ok && data && size > 0) {
         std::vector<uint8_t> storage;
         const uint8_t* bytes = nullptr;
         size_t count = 0;
@@ -285,9 +291,9 @@ bool MdlCache::canFinish(const Entry& e, DataType type) const {
 }
 
 bool MdlCache::finishJob(LoadJob* job, double deadlineMs) {
-    Entry* e = entry(job->handle);
-    const bool blockGone = job->type == DataType::AnimBlock && job->blockIndex >= e->animBlockCount;   // its header was flushed
-    if (blockGone || job->cancelled.load() || typeData(*e, job->type, job->blockIndex).job != job) {
+    Entry* e = entry(job->handle);   // null once the entries are destroyed at shutdown
+    const bool blockGone = e && job->type == DataType::AnimBlock && job->blockIndex >= e->animBlockCount;   // its header was flushed
+    if (!e || blockGone || job->cancelled.load() || typeData(*e, job->type, job->blockIndex).job != job) {
         freeJob(job);
         return true;
     }
@@ -398,18 +404,22 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
     if ((job->type == DataType::StudioHwData && vertexesLoaded) || (job->type == DataType::VCollide && ok)) notify(job->type, handle, true);
 }
 
+// A build that was not finished: the renderer ends its jobs before their inputs (header, vertex file) go.
+void MdlCache::cancelBuild(LoadJob* job) {
+    if (!job->build) return;
+    studioExt_->CancelModel(job->build);
+    job->build = nullptr;
+    --stats_.buildsPending;
+    ++stats_.buildsCancelled;
+}
+
 void MdlCache::freeJob(LoadJob* job) {
-    if (job->build) {   // a build that was not finished: the renderer ends its jobs before the inputs go
-        studioExt_->CancelModel(job->build);
-        job->build = nullptr;
-        --stats_.buildsPending;
-        ++stats_.buildsCancelled;
-    }
+    cancelBuild(job);
     if (!job->cancelled.load()) ++stats_.finished;
     if (core_ && !job->chain) core_->Wait(&job->done, G64_FRAME);   // the worker may still be leaving decodeEntry
     if (job->control) fs_.release(job->control);
     active_.erase(std::remove(active_.begin(), active_.end(), job), active_.end());
-    delete job;
+    if (!job->abandoned) delete job;   // an abandoned job stays allocated for the callback that may still come
 }
 
 void MdlCache::cancelJob(TypeData& data) {
@@ -420,12 +430,7 @@ void MdlCache::cancelJob(TypeData& data) {
     // A mesh build reads the vertex file and the header: it ends now. A file read is not aborted: the stock file
     // system never calls back for an aborted read, and the job must live until it does. The read completes, the
     // decode is skipped, and the job is freed with the others.
-    if (job->build) {
-        studioExt_->CancelModel(job->build);
-        job->build = nullptr;
-        --stats_.buildsPending;
-        ++stats_.buildsCancelled;
-    }
+    cancelBuild(job);
     data.job = nullptr;
     data.state.store(LoadState::Absent);
 }
@@ -473,6 +478,7 @@ void MdlCache::waitFor(LoadJob* job) {
             if (job->arrivals.exchange(2) < 2) {
                 g64fs::report("datacache: no completion for %s\n", job->path.c_str());
                 job->submitted.store(true);
+                job->abandoned = true;
                 job->ok = false;
                 std::lock_guard<std::mutex> lock(completedMutex_);
                 completed_.push_back(job);

@@ -38,6 +38,7 @@ VertexFileError flattenVertexFile(const uint8_t* file, size_t fileSize, int32_t 
                       fixups <= (fileSize - fixupStart) / stride::VertexFixup;
     if (!fits) return VertexFileError::Truncated;
     const size_t sourceVertexes = (fileSize - vertexStart) / stride::Vertex;
+    if (vertexes > sourceVertexes) return VertexFileError::Truncated;   // the root LOD names more vertexes than the file holds
     const size_t sourceTangents = withTangents && tangentStart >= vertexStart && tangentStart <= fileSize
                                       ? (fileSize - tangentStart) / stride::Tangent : 0;
 

@@ -9,7 +9,7 @@ namespace {
 
 // mstudioanimdesc_t fields touched by the version conversion (studio.h, 100 bytes).
 namespace animdesc {
-constexpr size_t NumFrames = 16, SectionFrames = 84, ZeroFrameSpan = 88, ZeroFrameIndex = 92, Size = 100;
+constexpr size_t NumFrames = 16, AnimBlock = 52, SectionFrames = 84, ZeroFrameSpan = 88, ZeroFrameIndex = 92, Size = 100;
 }
 
 void put32(std::vector<uint8_t>& image, size_t offset, int32_t value) {
@@ -36,7 +36,7 @@ void convertVersion(std::vector<uint8_t>& image) {
             // old .ani files that used sections are not compatible: zero the animation, disable fetching
             std::memset(image.data() + animAt(i) + animdesc::NumFrames, 0, animdesc::Size - animdesc::NumFrames);
             put32(image, animAt(i) + animdesc::NumFrames, 1);
-            put32(image, animAt(i) + 52, -1);   // animblock
+            put32(image, animAt(i) + animdesc::AnimBlock, -1);
         }
     }
     if (version < 47) {
@@ -149,11 +149,13 @@ HeaderError buildStudioHeaderImage(const uint8_t* file, size_t fileSize, MdlHand
     convertVersion(image);
     put32(image, hdr::Flags, get32(image, hdr::Flags) | static_cast<int32_t>(kFlagFlexesConverted));
 
-    const size_t hdr2Base = static_cast<size_t>(get32(image, hdr::Studiohdr2Index));
-    if (hdr2Base + hdr2::CacheHandle + sizeof(uint64_t) <= image.size()) {
-        const uint64_t value = handle;
-        std::memcpy(image.data() + hdr2Base + hdr2::CacheHandle, &value, sizeof value);
-    }
+    // Every reader of the image (the cache's own VStudioDataCache005 slots, the renderer, the engine) follows
+    // studiohdr2index without a bound: a header whose studiohdr2 does not lie inside the file is refused.
+    const int32_t hdr2Base = get32(image, hdr::Studiohdr2Index);
+    if (hdr2Base < static_cast<int32_t>(hdr::Size) || !ByteView(image.data(), image.size()).contains(static_cast<size_t>(hdr2Base), hdr2::CacheHandle + sizeof(uint64_t)))
+        return HeaderError::Truncated;
+    const uint64_t value = handle;
+    std::memcpy(image.data() + hdr2Base + hdr2::CacheHandle, &value, sizeof value);
     return HeaderError::None;
 }
 

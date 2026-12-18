@@ -55,7 +55,7 @@ int MdlCache::enforceBudget() {
         Entry* e = entry(victim.handle);
         if (victim.type == DataType::AnimBlock) unloadAnimBlock(*e, victim.blockIndex);
         else unloadType(victim.handle, *e, victim.type, true);
-        if (victim.type != DataType::Vertexes) remaining -= std::min(remaining, victim.bytes);
+        remaining -= std::min(remaining, victim.bytes);   // vertex files are ModelMesh bytes too
         ++evicted;
         ++stats_.evictions;
     }
