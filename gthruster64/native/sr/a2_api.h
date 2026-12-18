@@ -124,14 +124,18 @@ public:
 class RenderFront {
 public:
     virtual ~RenderFront() = default;
+    // Whether a draw's sub-stream may be recorded later and on another thread. A front that executes a stream where it records it (the stock
+    // material system's context) says false, and the drawer records every draw inline, in order, on the game thread.
+    virtual bool recordsAsynchronously() const { return true; }
     // Game thread.
     virtual OrderedSlot reserveOrdered() = 0;
     virtual BindToken prepareBind(void* material, void* proxyData) = 0;
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
+    // Game thread: memory valid until the frame has been executed.
+    virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;
     // Any thread.
     virtual SubStream* openSubStream(OrderedSlot slot) = 0;
     virtual void closeSubStream(SubStream* stream) = 0;
-    virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;          // valid until the frame has been executed
     virtual uint64_t recordingFrame() const = 0;                               // the frame draws are being added to
     virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
 };

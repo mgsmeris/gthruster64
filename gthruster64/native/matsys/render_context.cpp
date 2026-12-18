@@ -10,6 +10,7 @@
 #include "mathlib/vmatrix.h"
 
 #include "diag.h"
+#include "pixel_size.h"
 #include "material.h"
 
 namespace g64ms {
@@ -295,13 +296,14 @@ void RenderContext::Translate(float x, float y, float z) { api_.Translate(x, y, 
 void RenderContext::Scale(float x, float y, float z) { api_.Scale(x, y, z); }
 void RenderContext::GetWorldSpaceCameraPosition(Vector* position) { api_.GetWorldSpaceCameraPosition(&position->x); }
 void RenderContext::GetWorldSpaceCameraVectors(Vector*, Vector*, Vector*) { unsupported("GetWorldSpaceCameraVectors"); }
-float RenderContext::ComputePixelWidthOfSphere(const Vector&, float) {
-    unsupported("ComputePixelWidthOfSphere");
-    return 0.0f;
-}
-float RenderContext::ComputePixelDiameterOfSphere(const Vector&, float) {
-    unsupported("ComputePixelDiameterOfSphere");
-    return 0.0f;
+float RenderContext::ComputePixelWidthOfSphere(const Vector& origin, float radius) { return ComputePixelDiameterOfSphere(origin, radius) * 2.0f; }
+float RenderContext::ComputePixelDiameterOfSphere(const Vector& origin, float radius) {
+    ::VMatrix view, projection;
+    GetMatrix(MATERIAL_VIEW, &view);
+    GetMatrix(MATERIAL_PROJECTION, &projection);
+    int x, y, width, height;
+    GetViewport(x, y, width, height);
+    return pixelDiameterOfSphere(view, projection, height, origin, radius);
 }
 
 // ---- fog

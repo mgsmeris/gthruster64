@@ -1,0 +1,264 @@
+#include "studio_services.h"
+
+#include <cstring>
+#include <string_view>
+
+#include "mathlib/vector.h"
+
+#include "diag.h"
+#include "material.h"
+#include "material_dict.h"
+#include "material_var.h"
+#include "render_context.h"
+#include "var_block.h"
+#include "vmt.h"
+
+extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
+
+namespace g64ms {
+
+namespace {
+
+constexpr char kGlintMaterialName[] = "___glintbuildmaterial";
+constexpr char kGlintMaterialDocument[] = "\"EyeGlint\"\n{\n}\n";
+constexpr char kGeometryBudgetGroup[] = "Model textures";
+constexpr size_t kFrameDataAlignment = FrameBuffer::kAlignment;
+
+Material* materialOf(void* material) {
+    return static_cast<Material*>(static_cast<IMaterialInternal*>(static_cast<IMaterial*>(material)));
+}
+
+// The variable of `name` in `vars`, case insensitive, or -1.
+int findVar(IMaterialVar* const* vars, size_t count, const char* name) {
+    for (size_t i = 0; i < count; ++i) {
+        if (_stricmp(vars[i]->GetName(), name) == 0) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+}   // namespace
+
+// A draw: its commands, waiting for the render thread, and what they refer to.
+class StudioServices::SlotStream final : public sr::StreamRecording {
+public:
+    Slot* slot = nullptr;
+};
+
+struct StudioServices::Slot {
+    Slot() { commands.slot = this; }
+    SlotStream commands;
+    std::vector<BindRecord*> binds;
+    std::atomic<bool> filled{false};
+};
+
+struct StudioServices::Geometry {
+    sr::GeometryDesc desc;
+    std::vector<uint8_t> blob;
+    IMesh* mesh = nullptr;                 // render thread; null when it could not be made
+    std::atomic<bool> resident{false};
+};
+
+StudioServices::StudioServices() = default;
+StudioServices::~StudioServices() = default;
+
+void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, RenderContext&, MaterialDict& materials) {
+    queue_ = &queue;
+    context_ = &context;
+    auto document = std::make_unique<VmtDoc>();
+    document->parseOwned(std::vector<char>(std::begin(kGlintMaterialDocument), std::end(kGlintMaterialDocument) - 1));
+    glintMaterial_ = materials.create(kGlintMaterialName, std::move(document));
+    if (glintMaterial_) {
+        glintMaterial_->IncrementReferenceCount();
+        glintMaterial_->ensureProxies();
+    }
+}
+
+void StudioServices::detach() {
+    for (BindRecord* record : pendingBinds_) {
+        record->material->DecrementReferenceCount();
+        record->block->release();
+        delete record;
+    }
+    pendingBinds_.clear();
+    if (glintMaterial_) glintMaterial_->DecrementReferenceCount();
+    glintMaterial_ = nullptr;
+    queue_ = nullptr;
+    context_ = nullptr;
+}
+
+// ---- RenderFront
+
+sr::OrderedSlot StudioServices::reserveOrdered() {
+    auto* slot = new Slot;
+    slot->binds = std::move(pendingBinds_);
+    pendingBinds_.clear();
+    FrameBuffer& buffer = queue_->recording();
+    auto* command = buffer.append<SlotCommand>(&runSlot);
+    command->services = this;
+    command->slot = slot;
+    buffer.retain(slot, &releaseSlot);
+    return reinterpret_cast<sr::OrderedSlot>(slot);
+}
+
+sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
+    Material& target = *materialOf(material);
+    QueuedRenderContext::PreparedBind prepared;
+    if (!context_->prepareBind(target, proxyData, &prepared)) return {};
+    target.IncrementReferenceCount();
+    prepared.block->addRef();
+    auto* record = new BindRecord{&target, prepared.block};
+    pendingBinds_.push_back(record);
+    return {reinterpret_cast<uint64_t>(record)};
+}
+
+float StudioServices::pixelWidthOfSphere(const float origin[3], float radius) {
+    return context_->ComputePixelWidthOfSphere(Vector(origin[0], origin[1], origin[2]), radius);
+}
+
+void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {
+    return alignment <= kFrameDataAlignment ? queue_->recording().allocateData(bytes) : nullptr;
+}
+
+sr::SubStream* StudioServices::openSubStream(sr::OrderedSlot slot) {
+    return &reinterpret_cast<Slot*>(slot)->commands;
+}
+
+void StudioServices::closeSubStream(sr::SubStream* stream) {
+    Slot& slot = *static_cast<SlotStream*>(stream)->slot;
+    slot.filled.store(true, std::memory_order_release);
+    slot.filled.notify_all();
+}
+
+// ---- the render thread
+
+void StudioServices::runSlot(void* executor, const void* payload) {
+    const auto* command = static_cast<const SlotCommand*>(payload);
+    Slot& slot = *command->slot;
+    slot.filled.wait(false, std::memory_order_acquire);
+    RenderContext& context = *static_cast<RenderContext*>(executor);
+    StudioServices& services = *command->services;
+    {
+        sr::ContextStream stream(context, services);
+        slot.commands.replay(stream);
+    }
+    services.boundRecord_ = nullptr;
+}
+
+void StudioServices::releaseSlot(void* object) {
+    auto* slot = static_cast<Slot*>(object);
+    for (BindRecord* record : slot->binds) {
+        record->material->DecrementReferenceCount();
+        record->block->release();
+        delete record;
+    }
+    delete slot;
+}
+
+void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const sr::DrawConstants& constants) {
+    auto& renderContext = static_cast<RenderContext&>(context);
+    auto* record = reinterpret_cast<BindRecord*>(token.value);
+    boundRecord_ = record;
+    IMaterialVar** params = record->block->params();
+    const size_t count = record->block->size();
+    if (constants.isDefault()) {
+        renderContext.bindRecorded(*record->material, params);
+        return;
+    }
+
+    overrideVars_.clear();
+    overrideParams_.assign(params, params + count);
+    const auto overrideVar = [&](const char* name) -> MaterialVar* {
+        const int index = findVar(params, count, name);
+        if (index < 0) return nullptr;
+        auto copy = std::make_unique<MaterialVar>(params[index]->GetName(), params[index]->GetNameAsSymbol(), nullptr);
+        copy->CopyFrom(params[index]);
+        overrideParams_[static_cast<size_t>(index)] = copy.get();
+        overrideVars_.push_back(std::move(copy));
+        return overrideVars_.back().get();
+    };
+    if (constants.modulated()) {
+        if (MaterialVar* color = overrideVar("$color")) color->SetVecValue3(constants.color[0], constants.color[1], constants.color[2]);
+        if (MaterialVar* alpha = overrideVar("$alpha")) alpha->SetFloatValue(constants.color[3]);
+    }
+    if (constants.hasEye) {
+        if (MaterialVar* origin = overrideVar("$eyeorigin")) origin->SetVecValue3(constants.eye.origin[0], constants.eye.origin[1], constants.eye.origin[2]);
+        if (MaterialVar* irisU = overrideVar("$irisu")) irisU->SetVecValue4(constants.eye.irisU[0], constants.eye.irisU[1], constants.eye.irisU[2], constants.eye.irisU[3]);
+        if (MaterialVar* irisV = overrideVar("$irisv")) irisV->SetVecValue4(constants.eye.irisV[0], constants.eye.irisV[1], constants.eye.irisV[2], constants.eye.irisV[3]);
+    }
+    if (constants.glint) {
+        if (MaterialVar* glint = overrideVar("$glint")) glint->SetTextureValue(static_cast<ITexture*>(constants.glint));
+    }
+    renderContext.bindRecorded(*record->material, overrideParams_.data());
+}
+
+void StudioServices::unbind(IMatRenderContext&) {
+    // The copies a bind overrode go out of use; the material reads the shared snapshot again.
+    if (boundRecord_) boundRecord_->material->setRenderParams(boundRecord_->block->params());
+    boundRecord_ = nullptr;
+    overrideVars_.clear();
+}
+
+void StudioServices::drawGeometry(IMatRenderContext&, sr::GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
+                                  const sr::ColorStream*) {
+    auto* geometry = reinterpret_cast<Geometry*>(handle);
+    if (!geometry->mesh) return;
+    Sa12SetMeshBaseVertex(geometry->mesh, static_cast<int>(baseVertex));
+    geometry->mesh->Draw(static_cast<int>(firstIndex), static_cast<int>(indexCount));
+}
+
+void StudioServices::uploadGlintImage(sr::TextureHandle, const uint8_t*) {
+    // The texture library makes procedural textures on the game thread; only the render target glint runs on the render thread.
+    if (glintImageReported_) return;
+    glintImageReported_ = true;
+    Warn("studio services: the procedural eye glint (r_glint_procedural 1) is not drawn over the render thread; the eye keeps its last glint\n");
+}
+
+// ---- GeometryService
+
+sr::GeometryHandle StudioServices::createGeometry(const sr::GeometryDesc& desc, std::vector<uint8_t>&& blob) {
+    auto* geometry = new Geometry;
+    geometry->desc = desc;
+    geometry->blob = std::move(blob);
+    queue_->post(&createGeometryOnRenderThread, geometry);
+    return reinterpret_cast<sr::GeometryHandle>(geometry);
+}
+
+bool StudioServices::isResident(sr::GeometryHandle handle) const {
+    return reinterpret_cast<const Geometry*>(handle)->resident.load(std::memory_order_acquire);
+}
+
+void StudioServices::releaseGeometry(sr::GeometryHandle handle) {
+    queue_->post(&destroyGeometryOnRenderThread, reinterpret_cast<Geometry*>(handle));
+}
+
+void StudioServices::createGeometryOnRenderThread(void* executor, void* argument) {
+    auto* geometry = static_cast<Geometry*>(argument);
+    RenderContext& context = *static_cast<RenderContext*>(executor);
+    const sr::GeometryDesc& desc = geometry->desc;
+    IMesh* mesh = context.createStaticMeshRecorded(static_cast<VertexFormat_t>(desc.layout.format), kGeometryBudgetGroup);
+    mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+    MeshDesc_t locked;
+    mesh->LockMesh(static_cast<int>(desc.vertexCount), static_cast<int>(desc.indexCount), locked);
+    const size_t vertexBytes = static_cast<size_t>(desc.vertexCount) * desc.layout.stride;
+    if (static_cast<uint32_t>(locked.m_ActualVertexSize) == desc.layout.stride && locked.m_pPosition && locked.m_pIndices) {
+        std::memcpy(locked.m_pPosition, geometry->blob.data(), vertexBytes);
+        std::memcpy(locked.m_pIndices, geometry->blob.data() + desc.indexOffset, static_cast<size_t>(desc.indexCount) * sizeof(uint16_t));
+        mesh->UnlockMesh(static_cast<int>(desc.vertexCount), static_cast<int>(desc.indexCount), locked);
+        geometry->mesh = mesh;
+    } else {
+        Warn("studio services: a geometry of format %llx has %u bytes per vertex but the shader API lays it out in %d; it is not drawn\n",
+             static_cast<unsigned long long>(desc.layout.format), desc.layout.stride, locked.m_ActualVertexSize);
+        mesh->UnlockMesh(0, 0, locked);
+        context.destroyStaticMeshRecorded(mesh);
+    }
+    geometry->blob = {};
+    geometry->resident.store(true, std::memory_order_release);
+}
+
+void StudioServices::destroyGeometryOnRenderThread(void* executor, void* argument) {
+    auto* geometry = static_cast<Geometry*>(argument);
+    if (geometry->mesh) static_cast<RenderContext*>(executor)->destroyStaticMeshRecorded(geometry->mesh);
+    delete geometry;
+}
+
+}   // namespace g64ms

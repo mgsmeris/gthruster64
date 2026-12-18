@@ -671,7 +671,7 @@ public:
         for (int i = 0; i < n; i++)
         {
             if (lists[i].m_NumIndices <= 0) continue;
-            if (indexed) l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0, 0);
+            if (indexed) l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), INT(mesh->baseVertex), 0);
             else l->DrawInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0);
             prims++;
         }

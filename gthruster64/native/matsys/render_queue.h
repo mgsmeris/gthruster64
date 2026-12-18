@@ -66,6 +66,9 @@ public:
     void drain();
     // Publishes, then has the render thread run `fn(executor, argument)` after all earlier commands, and waits for it.
     void runSync(ServiceFn fn, void* argument);
+    // Has the render thread run `fn(executor, argument)` between buffers, after the jobs published before it; does not wait. Any thread.
+    // On a queue without a thread the job runs the next time the game thread publishes or waits.
+    void post(ServiceFn fn, void* argument);
     // Releases the retained objects of the buffers the render thread finished. Called by endFrame and drain; callable
     // by itself to release early.
     void collectCompleted();

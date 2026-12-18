@@ -13,6 +13,7 @@
 #include "mathlib/vmatrix.h"
 
 #include "diag.h"
+#include "pixel_size.h"
 #include "material.h"
 #include "queued_mesh.h"
 #include "var_block.h"
@@ -370,23 +371,15 @@ void QueuedRenderContext::SetPIXMarker(unsigned long color, const char* name) {
 
 // ---- binding
 
-void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
-    lastProxyData_ = proxyData;
+bool QueuedRenderContext::prepareBind(Material& material, void* proxyData, PreparedBind* prepared) {
     material.requestLoad(G64_LOAD);
-    if (material.loadPending()) {
-        bindStandIn(material);
-        return;
-    }
+    if (material.loadPending()) return false;
     // Without a load job (a synchronous dictionary, or a material uncached since its job) the render thread initialises the material
     // before the variables are copied below, so that they are the ones its shader made.
     if (!material.shaderReady()) {
         sync([&material](RenderContext&) { material.Precache(); });
-        if (material.loadFailed()) {
-            bindStandIn(material);
-            return;
-        }
+        if (material.loadFailed()) return false;
     }
-    currentHidden_ = false;
     // Proxies are made and run here, on the game thread, before the variables are copied for this draw.
     material.ensureProxies();
     if (material.HasProxy()) material.CallBindProxy(proxyData);
@@ -397,6 +390,20 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
         block = VarBlock::capture(material, textures_);
         material.publishVars(block, changeId);
     }
+    prepared->material = &material;
+    prepared->block = block;
+    return true;
+}
+
+void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
+    lastProxyData_ = proxyData;
+    PreparedBind prepared;
+    if (!prepareBind(material, proxyData, &prepared)) {
+        bindStandIn(material);
+        return;
+    }
+    currentHidden_ = false;
+    VarBlock* block = prepared.block;
 
     FrameBuffer& buffer = queue_.recording();
     const uint64_t serial = queue_.bufferSerial();
@@ -711,13 +718,14 @@ void QueuedRenderContext::Scale(float x, float y, float z) {
 }
 void QueuedRenderContext::GetWorldSpaceCameraPosition(Vector* position) { std::memcpy(&position->x, transforms_.camera, 12); }
 void QueuedRenderContext::GetWorldSpaceCameraVectors(Vector*, Vector*, Vector*) { unsupported("GetWorldSpaceCameraVectors"); }
-float QueuedRenderContext::ComputePixelWidthOfSphere(const Vector&, float) {
-    unsupported("ComputePixelWidthOfSphere");
-    return 0.0f;
-}
-float QueuedRenderContext::ComputePixelDiameterOfSphere(const Vector&, float) {
-    unsupported("ComputePixelDiameterOfSphere");
-    return 0.0f;
+float QueuedRenderContext::ComputePixelWidthOfSphere(const Vector& origin, float radius) { return ComputePixelDiameterOfSphere(origin, radius) * 2.0f; }
+float QueuedRenderContext::ComputePixelDiameterOfSphere(const Vector& origin, float radius) {
+    ::VMatrix view, projection;
+    GetMatrix(MATERIAL_VIEW, &view);
+    GetMatrix(MATERIAL_PROJECTION, &projection);
+    int x, y, width, height;
+    GetViewport(x, y, width, height);
+    return pixelDiameterOfSphere(view, projection, height, origin, radius);
 }
 
 // ---- lights, flashlight, tone mapping

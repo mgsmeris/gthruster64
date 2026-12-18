@@ -79,6 +79,7 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
         return &shaderDll;
     }
     if (!std::strcmp(name, kMaterialExtensionName)) return static_cast<IG64MaterialSystem*>(&prefetch_);
+    if (!std::strcmp(name, sr::kStudioServicesName) && renderMode() != RenderMode::Immediate) return studio_.serviceSet();
     if (!std::strcmp(name, kHardwareConfigVersion)) return Sa12CreateInterface(name, returnCode);
     if (!std::strcmp(name, "VMaterialSystemConfig002")) return &config_;
     for (const char* version : kCvarVersions)
@@ -143,6 +144,7 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
 
 void MaterialSystem::Disconnect() {
     prefetch_.detach();
+    studio_.detach();
     backend_.reset();
     tail_.reset();
     if (deviceMgr_ && connected_) deviceMgr_->Disconnect();
@@ -167,6 +169,7 @@ InitReturnVal_t MaterialSystem::Init() {
 
 void MaterialSystem::Shutdown() {
     prefetch_.detach();
+    studio_.detach();
     backend_.reset();
     tail_.reset();
     if (deviceMgr_ && initialised_) deviceMgr_->Shutdown();
@@ -257,6 +260,7 @@ bool MaterialSystem::createBackend(void* window) {
     backend_ = RenderBackend::create(parts);
     if (!backend_) return false;
     prefetch_.attach(*backend_);
+    if (QueuedRenderContext* queued = backend_->queuedContext()) studio_.attach(*backend_->queue(), *queued, backend_->immediateContext(), backend_->materials());
     tail_ = std::make_unique<SystemTail>(backend_->materials(), static_cast<SystemTailHost&>(*this));
     if (pendingProxyFactory_) tail_->setProxyFactory(pendingProxyFactory_);
     return true;

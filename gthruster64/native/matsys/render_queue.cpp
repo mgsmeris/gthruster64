@@ -141,6 +141,19 @@ void RenderQueue::runSync(ServiceFn fn, void* argument) {
     collectCompleted();
 }
 
+void RenderQueue::post(ServiceFn fn, void* argument) {
+    Job job;
+    job.service = fn;
+    job.argument = argument;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        jobs_.push_back(std::move(job));
+        ++jobsPublished_;
+    }
+    if (threaded()) jobsAdded_.notify_one();
+    else if (std::this_thread::get_id() == executorThread_) executePending();
+}
+
 void RenderQueue::runJob(Job& job) {
     struct InlineScope {
         bool& flag;

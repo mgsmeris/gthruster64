@@ -15,6 +15,7 @@
 #include "prefetch_service.h"
 #include "render_backend.h"
 #include "shader_util.h"
+#include "studio_services.h"
 #include "system_tail.h"
 
 namespace g64ms {
@@ -115,6 +116,7 @@ private:
     std::unique_ptr<GameFiles> files_;
     std::unique_ptr<RenderBackend> backend_;
     PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
+    StudioServices studio_;      // G64StudioServices001: the renderer's part of studiorender's draw path, served in the modes with a render queue
     std::unique_ptr<SystemTail> tail_;
     std::unique_ptr<SystemConsole> console_;
 };
