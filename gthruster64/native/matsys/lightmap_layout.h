@@ -39,8 +39,9 @@ public:
     static constexpr int kWhiteBumpPage = -2;
     static constexpr int kUserDefinedPage = -3;
 
-    LightmapLayout(LightmapObserver& observer, int maxTextureWidth, int maxTextureHeight)
-        : observer_(observer), maxWidth_(maxTextureWidth), maxHeight_(maxTextureHeight) {}
+    // `maxTextureAspectRatio` is the hardware configuration's: the last page is never flatter than that.
+    LightmapLayout(LightmapObserver& observer, int maxTextureWidth, int maxTextureHeight, int maxTextureAspectRatio)
+        : observer_(observer), maxWidth_(maxTextureWidth), maxHeight_(maxTextureHeight), maxAspect_(maxTextureAspectRatio) {}
 
     // The page size scale (GMod's SetFlag byte); applies to the next allocation.
     void setScale(int scale) { scale_ = scale < 1 ? 1 : scale; }
@@ -66,7 +67,7 @@ private:
     void newSortId(const void* material, int page);
 
     LightmapObserver& observer_;
-    int maxWidth_, maxHeight_;
+    int maxWidth_, maxHeight_, maxAspect_;
     int scale_ = 1;
     int pageWidth_ = 512, pageHeight_ = 256;
 

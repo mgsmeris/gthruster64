@@ -42,8 +42,9 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
     backend->render_ = std::make_unique<RenderContext>(
         RenderContextParts{parts.api, parts.device, *backend->immediate_, parts.lightmaps, parts.util, backend->stack_->services()});
     backend->clearQuad_ = std::make_unique<ClearBufferQuad>(*backend->dict_);
-    backend->lightmapSystem_ = std::make_unique<LightmapSystem>(parts.lightmaps, parts.hardware.MaxTextureWidth(), parts.hardware.MaxTextureHeight());
+    backend->lightmapSystem_ = std::make_unique<LightmapSystem>(parts.lightmaps, parts.hardware);
 
+    parts.lightmaps.setMonitorGamma(parts.config.m_fMonitorGamma);
     parts.util.setShaderApi(&parts.api);
     parts.util.setClearBufferQuad(backend->clearQuad_.get(), backend->immediate_.get());
     parts.util.setRenderTargetSource(backend->render_.get());

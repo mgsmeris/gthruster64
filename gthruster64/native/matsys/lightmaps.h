@@ -1,5 +1,6 @@
 // Lightmap pages: the textures the engine's surfaces share for baked lighting, and the page a lightmapped draw
-// samples. A page is an RGBA8888 shader API texture; the engine writes rectangles into it as it packs surfaces
+// samples. A page is a shader API texture (RGBA8888, or 16 bits per channel with HDR: lightmap_convert.h); the engine writes
+// rectangles into it as it packs surfaces
 // (IMaterialSystem::UpdateLightmap), and IShaderUtil::BindStandardTexture binds the current page for the
 // lightmap samplers of LightmappedGeneric and its relatives.
 #pragma once
@@ -8,6 +9,8 @@
 #include <vector>
 
 #include "shaderapi/ishaderapi.h"
+
+#include "lightmap_convert.h"
 
 namespace g64ms {
 
@@ -34,7 +37,13 @@ public:
     void pageSize(int page, int& width, int& height) const;
     // The page of solid white that surfaces without a lightmap read.
     int whitePage();
-    // Writes a rectangle of RGBA8 texels (rows `rowBytes` apart; 0 for tightly packed) into a page.
+    // The format of the pages made from now on and the table their texels are converted with.
+    void setFormat(LightmapFormat format) { format_ = format; }
+    LightmapFormat format() const { return format_; }
+    void setMonitorGamma(float gamma) { encoder_ = LightmapEncoder(gamma); }
+    const LightmapEncoder& encoder() const { return encoder_; }
+
+    // Writes a rectangle of texels in the page format (rows `rowBytes` apart; 0 for tightly packed) into a page.
     bool updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes);
 
     void setCurrentPage(int page) { current_ = page; }
@@ -49,6 +58,8 @@ private:
     int height_ = 256;
     int current_ = kInvalidPage;
     int white_ = kInvalidPage;
+    LightmapFormat format_ = LightmapFormat::Ldr;
+    LightmapEncoder encoder_;
     struct Page {
         intptr_t texture;
         int width, height;

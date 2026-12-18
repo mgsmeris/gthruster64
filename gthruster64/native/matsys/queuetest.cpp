@@ -375,7 +375,7 @@ void testLightmapPacker() {
 
 void testLightmapLayout() {
     RecordingObserver observer;
-    LightmapLayout layout(observer, 4096, 4096);
+    LightmapLayout layout(observer, 4096, 4096, 16384);
     int materials[3];
     layout.begin();
     int offset[2] = {};
