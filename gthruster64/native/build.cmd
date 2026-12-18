@@ -7,7 +7,7 @@ if not exist obj mkdir obj
 ml64 /nologo /c /Foobj\thunk.obj thunk.asm >nul || exit /b 1
 ml64 /nologo /c /Foobj\ticksite.obj engine\ticksite.asm >nul || exit /b 1
 rem the new VM (lua_vm=1): LuaJIT 2.1 from build-luajit.cmd, linked in
-if not exist obj\luajit\src\lua51.lib (echo run build-luajit.cmd first & exit /b 1)
+call "%~dp0build-luajit.cmd" || exit /b 1
 rem g64render.dll: the one D3D12 renderer (sa12, the texture library, the material system), loaded by the front DLLs and by the module below
 set SDK=..\..\sdk2013\mp\src
 call "%~dp0build-render.cmd" || (echo build-render.cmd failed & exit /b 1)

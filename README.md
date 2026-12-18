@@ -642,7 +642,7 @@ Run these from the repository root, in this order. The output folders are create
    dotnet build gthruster64\gthruster64.csproj -c Release
    ```
 
-2. Build LuaJIT. This is needed once, and again after a change in `third_party\luajit`:
+2. Build LuaJIT. `build.cmd`, `build-vmdiff.cmd` and `build-jitcov.cmd` call this themselves; it builds again only when the files of `third_party\luajit` differ from those of its last build:
 
    ```powershell
    .\gthruster64\native\build-luajit.cmd
