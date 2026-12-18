@@ -49,5 +49,9 @@ The VPK reader of the textures and the material tests moved to the generalised p
    instead of the A2 sub-stream API (`sr/a2_api.h`); the eye glint (`EyeGlint::textureFor`) needs that ordered
    command path (`studiorender-rewrite.md`).
 
+5. **One core.** `materialsystem.dll` and the texture test compile `core/g64core.cpp` into themselves (the material
+   system even exports `G64CoreGet`), so in the game it would run a second job scheduler beside `gthruster64_core.dll`.
+   Load the core by full path as the drop-in `shaderapidx9.dll` does (`sa12/shaderapidx9_dll.cpp`, `ConnectCore`).
+
 Each step keeps the stock names and slot layouts where a closed GMod binary calls us, ships behind its `mod_*`
 switch, and exports no `G64TestedBuilds` until the in-game tests of that module have passed.
