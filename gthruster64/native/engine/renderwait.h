@@ -11,6 +11,13 @@
 // other idle work run while the game thread would otherwise sit. Every other call of the slot goes
 // straight to the original. The idle work only takes the offer when the Lua state is outside Lua
 // (gcworker::Offer), which also covers a flush that a Lua draw call causes.
+//
+// Not proved: that the wait itself never enters the client's Lua state. While the awaited job is not
+// done, YieldWait (vstdlib 87B0, 8844 to 89AF) pops queued pool jobs and runs them on the waiting thread
+// unless the pool's "own threads only" flag (+1B8h) is set; a job that reaches the client state from the
+// game thread would run while the collector steps it. A lua_pcall into the client state takes the turn
+// back first (gcworker::Reclaim, from PcallPre); a raw Lua API call by such a job is not covered. That is
+// why every place is behind its own switch, off by default.
 #pragma once
 #include <windows.h>
 #include <cstdint>

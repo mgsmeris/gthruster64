@@ -645,10 +645,12 @@ static std::atomic<bool> g_unpatched{false};
 // state: the Lua state to report on (default: the client state).
 #include "gcworker.h"
 static bool g_gcWorkerOn;   // gc_worker: the collector also works while the frame limiter sleeps (gcworker.h)
-static void InstallGcWorkerOnce()   // game thread, between frames; after PatchGcSites
+static bool g_engineFrameOn;   // engine_frame: our own CEngine::Frame (engine/frame.h, docs/engine-frame.md)
+static void InstallGcWorkerOnce()   // game thread, between frames; after InstallEngineFrameOnce
 {
     static bool tried;
-    if (tried || !OptionOn("gc_worker") || OptionOn("engine_frame")) return;   // engine_frame runs the collector as a job itself
+    // engine_frame runs the collector as a job itself; when it could not be installed the sleep hook stands in
+    if (tried || !OptionOn("gc_worker") || g_engineFrameOn) return;
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
@@ -679,7 +681,6 @@ static void LogGcWorker(const NvGc& st)
 }
 
 #include "engine/frame.h"
-static bool g_engineFrameOn;   // engine_frame: our own CEngine::Frame (engine/frame.h, docs/engine-frame.md)
 static void InstallEngineFrameOnce()   // game thread, between frames; after PatchGcSites
 {
     static bool tried;
@@ -2357,8 +2358,8 @@ static void RunTasks(lua_State* main)
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
-        InstallGcWorkerOnce();
         InstallEngineFrameOnce();
+        InstallGcWorkerOnce();
         InstallRenderWaitOnce();
         InstallPassJobsOnce();
         ConsoleBanner();
@@ -2423,6 +2424,7 @@ extern "C" void PcallPre(lua_State* L)
     auto g = *reinterpret_cast<uint8_t**>(reinterpret_cast<char*>(L) + 0x10);
     if (g_newVm)
     {
+        if (g_gcJobOn) gcworker::Reclaim();   // a pool job run inside a hooked wait enters the state: the collector's turn ends first
         if (g_gcWorkerOn || g_gcJobOn) NewVmGcOffSet(L);   // lua_close takes it back
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
         if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSampleVm(L); busy = false; }

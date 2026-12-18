@@ -144,17 +144,28 @@ void Prefetcher::AddModels(std::vector<std::string> bases)
     for (auto& p : bases) items_.push_back({ Kind::Model, std::move(p) });
 }
 
-void Prefetcher::Start() { Schedule(); }
-
-void Prefetcher::Schedule()
+void Prefetcher::Start()
 {
+    bool pump;
     {
         std::lock_guard<std::mutex> guard(lock_);
-        if (cancelled_.load(std::memory_order_relaxed) || jobs_ >= 2) return;
-        jobs_++;
+        pump = ReservePump();
     }
-    core_.Submit(&Prefetcher::PumpJob, this, G64_STREAM, &submitted_);
+    if (pump) SubmitPump();
 }
+
+// With the lock held. A reserved pump counts in jobs_ from here, so WaitIdle cannot report idle (and the
+// owner free this object) between the reservation and the job's run.
+bool Prefetcher::ReservePump()
+{
+    if (cancelled_.load(std::memory_order_relaxed) || jobs_ >= MaxPumpJobs) return false;
+    jobs_++;
+    return true;
+}
+
+// No counter: the core would write it after the job returns, when the owner may already have freed this
+// object. WaitIdle's jobs_ is the wait.
+void Prefetcher::SubmitPump() { core_.Submit(&Prefetcher::PumpJob, this, G64_STREAM, nullptr); }
 
 bool Prefetcher::Next(Item& item)
 {
@@ -238,7 +249,7 @@ void Prefetcher::Completed(Request& request, const uint8_t* data, int size, bool
 {
     std::vector<std::string> textures;
     if (ok && request.kind == Kind::Material && data && size > 0) TextureNamesFromVmt(reinterpret_cast<const char*>(data), static_cast<size_t>(size), textures);
-    bool more;
+    bool pump;
     {
         std::lock_guard<std::mutex> guard(lock_);
         if (ok) stats_.bytes += static_cast<uint32_t>((std::max)(size, 0));
@@ -250,10 +261,10 @@ void Prefetcher::Completed(Request& request, const uint8_t* data, int size, bool
                 stats_.textures++;
             }
         inFlight_--;
-        more = !cancelled_.load(std::memory_order_relaxed) && (!items_.empty() || !found_.empty());
-        if (!more) idle_.notify_all();
+        pump = (!items_.empty() || !found_.empty()) && ReservePump();
+        if (!pump) idle_.notify_all();
     }
-    if (more) Schedule();
+    if (pump) SubmitPump();
 }
 
 bool Prefetcher::WaitIdle(uint32_t ms)

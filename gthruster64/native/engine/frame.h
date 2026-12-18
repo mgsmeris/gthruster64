@@ -122,12 +122,15 @@ public:
     // Runs wait() (anything that blocks the game thread without entering Lua) with the idle work on
     // the scheduler meanwhile. budgetMs is how long the idle work may run if the wait lasts that
     // long; a wait of unknown length gets a short one. Returns what wait() returns.
+    // A wait inside an open window offers nothing more: the thread pool's YieldWait runs queued pool
+    // jobs on the waiting thread, and such a job may reach another hooked wait.
     template <typename WaitFn>
     auto Around(double budgetMs, WaitFn&& wait)
     {
-        const bool offered = work_.Offer && work_.Offer(budgetMs);
+        const bool offered = !open_ && work_.Offer && work_.Offer(budgetMs);
         if (offered)
         {
+            open_ = true;
             core_.Submit(&IdleWindow::RunJob, this, G64_FRAME, &done_);
             offers_++;
         }
@@ -136,6 +139,7 @@ public:
         {
             work_.TakeBack();
             core_.Wait(&done_, G64_FRAME);   // a job that never started runs here and finds the offer gone
+            open_ = false;
         }
         return result;
     }
@@ -150,6 +154,7 @@ private:
     IdleWork work_;
     SleepFn sleep_;
     G64Counter done_{};
+    bool open_ = false;                 // between an accepted Offer and the end of its TakeBack (game thread only)
     uint64_t waits_ = 0, offers_ = 0;
 };
 

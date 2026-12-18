@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 #include "LzmaDec.h"
 #include "lightprep.h"
@@ -236,25 +237,42 @@ void LumpCache::Fetch(int lump)
     const LumpInfo& info = header_.lumps[lump];
     if (!info.fileLength) return;
 
+    // Both lengths come from the file: the packed one is capped as well as the unpacked one.
     const bool packed = info.uncompressedLength != 0;
     const uint32_t size = packed ? info.uncompressedLength : info.fileLength;
-    if (size > limits_.lumpBytes || held_.load(std::memory_order_relaxed) + size > limits_.totalBytes)
+    if (size > limits_.lumpBytes || info.fileLength > limits_.lumpBytes || held_.load(std::memory_order_relaxed) + size > limits_.totalBytes)
     {
         slot.state.store(Skipped, std::memory_order_release);
         return;
     }
 
-    auto raw = std::make_shared<uint8_t[]>(info.fileLength);
-    if (!read_(source_, info.fileOffset, info.fileLength, raw.get())) return;
-    if (packed)
+    try
     {
-        auto data = std::make_shared<uint8_t[]>(size);
-        if (!unpack_(raw.get(), info.fileLength, data.get(), size)) return;
-        slot.data = std::move(data);
+        auto raw = std::make_shared<uint8_t[]>(info.fileLength);
+        if (!read_(source_, info.fileOffset, info.fileLength, raw.get())) return;
+        uint32_t magic = 0;
+        if (info.fileLength >= sizeof magic) memcpy(&magic, raw.get(), sizeof magic);
+        if (packed)
+        {
+            auto data = std::make_shared<uint8_t[]>(size);
+            if (!unpack_(raw.get(), info.fileLength, data.get(), size)) return;
+            slot.data = std::move(data);
+        }
+        else if (magic == LzmaIdent)
+        {
+            // The engine unpacks by the data's own "LZMA", whatever the table says: its bytes are not the file's here.
+            slot.state.store(Skipped, std::memory_order_release);
+            return;
+        }
+        else
+        {
+            slot.data = std::move(raw);
+        }
     }
-    else
+    catch (const std::bad_alloc&)
     {
-        slot.data = std::move(raw);
+        slot.state.store(Skipped, std::memory_order_release);   // a read ahead is optional: the engine reads this lump itself
+        return;
     }
     slot.size = size;
     if (pinMask_ >> lump & 1) { pinned_[lump] = slot.data; pinnedSize_[lump] = size; }
@@ -321,6 +339,10 @@ void LumpCache::Clear()
 
 namespace
 {
+// The lump read and the lump helper's destructor (which frees what the read hands out) by all their bytes:
+// the hook answers in the shape the one fills and the other frees.
+constexpr size_t GetLumpSize = 0x23B, RvaLumpHelperFree = 0x118B90, LumpHelperFreeSize = 0x3C;
+constexpr uint64_t GetLumpHash = 0x3A38297D7B5C4887, LumpHelperFreeHash = 0xBD498E54C66B6CCF;
 // Prologues of the engine functions this patches or calls, as in engine.dll of the December 2026 build.
 const unsigned char GetLumpCode[] = { 0x40, 0x53, 0x56, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0xF2, 0x48, 0x8B, 0xD9, 0x83, 0xFE, 0x3F };
 const unsigned char MapLoadModelCode[] = { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55, 0x41, 0x54 };
@@ -350,6 +372,13 @@ bool Matches(const unsigned char* at, const unsigned char* expected, size_t n)
     return true;
 }
 
+uint64_t Fnv1a(const unsigned char* p, size_t n)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
 using GetLumpFn = LumpResult* (*)(LumpResult*, uint32_t);
 
 struct State
@@ -376,7 +405,7 @@ struct State
     // This map's jobs.
     std::shared_ptr<const uint8_t[]> staticProps;   // the 'sprp' game lump, unpacked
     uint32_t staticPropsSize = 0;
-    std::unique_ptr<lightprep::Prepared> prepared;  // kept until the next map: the entries may still ask for lists
+    std::unique_ptr<lightprep::Prepared> prepared;  // the lists and the lumps they read; freed when the load ends
     std::unique_ptr<prefetch::Prefetcher> prefetcher;
 
     // The steps of the load that took long, for the summary.
@@ -428,7 +457,7 @@ bool ReadBspRange(void* source, uint64_t offset, uint32_t length, uint8_t* dst)
     return ok;
 }
 
-void* ByteSize(size_t n) { return reinterpret_cast<void* (*)(size_t)>(S().engine + RvaAlloc)(n); }
+void* EngineAlloc(size_t n) { return reinterpret_cast<void* (*)(size_t)>(S().engine + RvaAlloc)(n); }
 }   // namespace
 
 bool UnpackLzmaLump(const uint8_t* src, uint32_t srcSize, uint8_t* dst, uint32_t dstSize)
@@ -451,7 +480,9 @@ bool UnpackLzmaLump(const uint8_t* src, uint32_t srcSize, uint8_t* dst, uint32_t
 const char* CheckEngine(const unsigned char* image)
 {
     if (!image) return "engine.dll is not loaded";
-    if (!Matches(image + RvaGetLump, GetLumpCode, sizeof GetLumpCode)) return "the lump read differs from the known build (or is already patched)";
+    if (!Matches(image + RvaGetLump, GetLumpCode, sizeof GetLumpCode) || Fnv1a(image + RvaGetLump, GetLumpSize) != GetLumpHash)
+        return "the lump read differs from the known build (or is already patched)";
+    if (Fnv1a(image + RvaLumpHelperFree, LumpHelperFreeSize) != LumpHelperFreeHash) return "the lump helper's free differs from the known build";
     if (!Matches(image + RvaMapLoadModel, MapLoadModelCode, sizeof MapLoadModelCode)) return "Map_LoadModel differs from the known build";
     if (!Matches(image + RvaPrecacheLighting, PrecacheLightingCode, sizeof PrecacheLightingCode)) return "PrecacheLighting differs from the known build";
     if (!Matches(image + RvaAlloc, AllocCode, sizeof AllocCode) || !Matches(image + RvaFree, FreeCode, sizeof FreeCode))
@@ -483,9 +514,15 @@ LumpResult* HookGetLump(LumpResult* out, uint32_t lump)
     State& s = S();
     if (s.mapActive && lump < LumpCount && s.onGameThread())
     {
+        // The engine read its header from the file it opened (engine 11B276, 40Ch bytes): the whole header,
+        // the map revision included, must be the one the prefetch read, so a map of the same name elsewhere
+        // in the search paths (a download, an addon) is never answered from ours.
+        const auto& engineHeader = *reinterpret_cast<const BspHeader*>(s.engine + RvaBspHeader);
         const auto fileOverride = *reinterpret_cast<const uint64_t*>(s.engine + RvaLumpOverride + lump * LumpOverrideStride);
-        const auto& engineLump = *reinterpret_cast<const LumpInfo*>(s.engine + RvaLumpTable + lump * LumpTableStride);
-        if (!fileOverride && engineLump.fileLength && s.cache.Serve(*out, static_cast<int>(lump), engineLump, ByteSize)) return out;
+        const LumpInfo& engineLump = engineHeader.lumps[lump];
+        if (!fileOverride && engineLump.fileLength && s.cache.HeaderValid() && !memcmp(&engineHeader, &s.cache.Header(), sizeof engineHeader) &&
+            s.cache.Serve(*out, static_cast<int>(lump), engineLump, EngineAlloc))
+            return out;
     }
     return s.original(out, lump);
 }
@@ -721,6 +758,7 @@ const char* Install(unsigned char* engine, const G64Core& core, bool (*onGameThr
     State& s = S();
     if (s.patched) return "already installed";
     if (const char* why = CheckEngine(engine)) return why;
+    if (engine[RvaLoading]) return "a load is running: the lump read is not patched under it";
     s.engine = engine;
     s.core = &core;
     s.onGameThread = onGameThread;
@@ -737,7 +775,7 @@ void Remove()
 {
     State& s = S();
     if (!s.patched) return;
-    OnEnd(false);
+    if (s.onGameThread()) OnEnd(false);
     DWORD old;
     unsigned char* entry = s.engine + RvaGetLump;
     if (VirtualProtect(entry, DisplacedBytes, PAGE_EXECUTE_READWRITE, &old))
@@ -881,6 +919,11 @@ void OnEnd(bool complete)
     }
     s.graph.reset();
     s.cache.Clear();
+    // Nothing asks for the lists any more (g_prepared is null and is read on the game thread only): the lists and
+    // the pinned lumps they keep go now, not with the next map.
+    s.prepared.reset();
+    s.staticProps.reset();
+    s.staticPropsSize = 0;
 }
 
 void Pump()

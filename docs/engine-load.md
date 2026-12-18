@@ -92,7 +92,10 @@ reads its bytes at the lump's offset (a handle per job, `FILE_FLAG_SEQUENTIAL_SC
 property bytes), and keeps it. A lump over 256 MB, or one that would take the cache past 512 MB, is skipped.
 
 The engine's `GetLump` (prologue patched with a 5 byte jump to a stub; the displaced `push rbx; push rsi; push r14` are three whole instructions) asks `LumpCache::Serve` first. It answers only when:
-the lump is `Ready`; the engine's own table entry for it (offset, length, version, fourCC) is identical to what the prefetch read from the file; the lump has no override file; it runs on the game thread. Then it copies the bytes into an engine-allocator
+the lump is `Ready`; the engine's whole BSP header (`dheader_t` at engine 7E5CA0, which it reads from the file it opened at 11B276; the lump table at +8 is 7E5CA8; `mapRevision` at 7E60A8)
+is byte for byte the header the prefetch read, so a map of the same name that the search paths resolve elsewhere (a download, an addon) is never answered from `garrysmod\maps`; the lump has no
+override file; it runs on the game thread. A lump whose table says plain (fourCC 0) but whose data starts with `LZMA` is not kept: the engine decides by the data's magic (2B9F60) and would unpack it.
+Packed and unpacked lengths are both capped (they come from the file); an allocation failure in a read-ahead job skips the lump. Then it copies the bytes into an engine-allocator
 buffer, fills `out` in the shape of step 3 above, and frees the cache's copy (each lump is single use, so the footprint is at most what has not been asked for yet). In every other case the engine's own function runs, so a miss costs nothing but the wasted read.
 The summary line `engine load: ... N lumps read ahead, M served ...` in `gthruster64-dll.log` shows which of the prefetched lumps the engine used; the ones not served are the next to take out of `PrefetchOrder`.
 
@@ -165,8 +168,13 @@ Every engine patch checks bytes first (`CheckEngine`: `GetLump`, `Map_LoadModel`
 ## 4. Risks
 
 - The lump hook returns data that did not come through the engine's own read: the guards above (table equality, no override, single use) are the whole argument for it being the same bytes; it has not been run in game. The first run should compare a map's `Mod_LoadFaces` results with the switch off and on.
-- `GetLump` is patched while no load runs (installed at startup, from the module's own thread): if a load was running at that moment the 5 byte write races with the call. The install path in `gthruster64_dll.cpp` runs when the engine is first up, before any map.
-- Memory: up to 512 MB of lumps held during a load on top of what the engine allocates. Each lump is released when served, and all are released at the end.
+- `GetLump` is patched while no load runs (installed at startup, from the module's own thread). `Install` refuses while the engine's loading flag (7E22B4) is up, so a `+map` start
+  that is already loading keeps the stock read for that session instead of racing the 5 byte write.
+- Checks: `GetLump` (118740, 23Bh bytes) and the lump helper's destructor that frees what it hands out (118B90, 3Ch bytes: `+20h` with the engine free 1EA210, `+10h` with the file system's slot 2B0h)
+  are proved by hashes of all their bytes; `Map_LoadModel`, `PrecacheLighting` and the two allocator thunks by their prologues.
+- `Remove` from another thread (the hand-over to a newer instance) only restores the 5 bytes and leaves the load's state alone, since the game thread may be inside it; on the game thread it ends the load first.
+- Memory: up to 512 MB of lumps held during a load on top of what the engine allocates. Each lump is released when served, and all are released at the end of the load, the
+  pinned lumps and the prepared light lists included (they were kept until the next map before; nothing asks for them once `g_prepared` is cleared).
 - The core DLL is needed (`gthruster64_core.dll` next to the module). Without it, `engine_load` logs and stays off.
 - The `PrefetchOrder` list includes lumps read by functions not decompiled in this pass (`Mod_LoadFaces` and the others behind a call); lump numbers there are the BSP format's, not read from the code. Unused ones are only wasted reads, shown in the summary.
 - The material pass trusts that the search path list is the whole input of a material's file; a server that changes content without changing the list (rewriting a file inside an existing path after the map is known) would keep the old material until the next load.

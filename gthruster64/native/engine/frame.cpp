@@ -75,10 +75,11 @@ EngineCalls g_calls;
 FrameFn g_original;                        // trampoline: the frame as the engine ships it
 unsigned char* g_site;                     // where the hook sits, null when not installed
 const G64Core* g_core;
-Pacer g_pacer;
+Pacer* g_pacer;
 FrameJobs* g_jobs;
 IdleWindow* g_idle;
 FrameLoop* g_loop;
+alignas(Pacer) unsigned char g_pacerStorage[sizeof(Pacer)];
 alignas(FrameJobs) unsigned char g_jobsStorage[sizeof(FrameJobs)];
 alignas(IdleWindow) unsigned char g_idleStorage[sizeof(IdleWindow)];
 alignas(FrameLoop) unsigned char g_loopStorage[sizeof(FrameLoop)];
@@ -132,7 +133,7 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
             reinterpret_cast<StateChangeFn>((*reinterpret_cast<void***>(c.engine))[SlotStateChange])(c.engine, next == 2 ? 1 : 2);
     }
     if (c.inProfiledScope) c.profileExit(c.profile);
-    g_pacer.RenderDone(frame - 1);
+    g_pacer->RenderDone(frame - 1);
 }
 
 // The hook's target, for every call of CEngine::Frame. The dedicated server keeps its own limiter.
@@ -190,9 +191,10 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
 
     if (!g_timer) g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     const Stages stages{ nullptr, StagesNow, StagesFrameDue, StagesNegativeFrameTime, StagesBeginFrame, StagesRunStages };
+    g_pacer = new (g_pacerStorage) Pacer();      // a fresh one: Remove closed the last
     g_jobs = new (g_jobsStorage) FrameJobs(*core);
     g_idle = new (g_idleStorage) IdleWindow(*core, idle, SleepMs);
-    g_loop = new (g_loopStorage) FrameLoop(stages, g_pacer, *g_idle, *g_jobs);
+    g_loop = new (g_loopStorage) FrameLoop(stages, *g_pacer, *g_idle, *g_jobs);
 
     // trampoline: the replaced instruction, then back into the function after it
     unsigned char* stub = block;
@@ -205,7 +207,12 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
     unsigned char jmp[5] = { 0xE9 };
     const int rel = static_cast<int>(stub - (engine + RvaFrame + sizeof jmp));
     memcpy(jmp + 1, &rel, sizeof rel);
-    if (!enginepatch::WriteCode(engine + RvaFrame, jmp, sizeof jmp)) { g_loop = nullptr; return "could not write the hook"; }
+    if (!enginepatch::WriteCode(engine + RvaFrame, jmp, sizeof jmp))
+    {
+        g_loop = nullptr;
+        VirtualFree(block, 0, MEM_RELEASE);     // nothing jumps to it yet
+        return "could not write the hook";
+    }
     g_site = engine + RvaFrame;
     return nullptr;
 }
@@ -221,7 +228,8 @@ void Remove()
 
 Stats ReadStats()
 {
-    return { g_pacer.Started(), g_idle ? g_idle->Waits() : 0, g_idle ? g_idle->Offers() : 0, g_pacer.Stalls(), g_engineFrames };
+    if (!g_pacer) return { 0, 0, 0, 0, g_engineFrames };
+    return { g_pacer->Started(), g_idle->Waits(), g_idle->Offers(), g_pacer->Stalls(), g_engineFrames };
 }
 
 IdleWindow* Idle() { return g_site ? g_idle : nullptr; }

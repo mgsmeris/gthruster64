@@ -71,7 +71,7 @@ struct FakeCore
                 queue.pop_front();
             }
             job.fn(job.ctx);
-            InterlockedDecrement(&job.done->pending);
+            if (job.done) InterlockedDecrement(&job.done->pending);
         }
     }
 };
@@ -80,7 +80,7 @@ FakeCore* g_fake;
 
 void FakeSubmit(G64JobFn fn, void* ctx, G64Priority, G64Counter* done)
 {
-    InterlockedIncrement(&done->pending);
+    if (done) InterlockedIncrement(&done->pending);   // as the core: a job may have no counter
     { std::lock_guard<std::mutex> l(g_fake->lock); g_fake->queue.push_back({ fn, ctx, done }); }
     g_fake->wake.notify_one();
 }
@@ -268,6 +268,7 @@ void TestLumpCache()
     append(3, plain, 0);
     append(8, packed, 5000);
     append(12, std::vector<uint8_t>(300 << 10, 1), 0);     // over the one lump limit set below
+    append(9, { 'L', 'Z', 'M', 'A', 0, 0, 0, 0 }, 0);       // the table says plain, the data says packed: the engine would unpack it
     memcpy(bsp.bytes.data(), &header, sizeof header);
 
     load::LumpCacheLimits limits;
@@ -275,8 +276,8 @@ void TestLumpCache()
     load::LumpCache cache(limits);
     cache.Begin(&bsp, FakeRead, FakeUnpack);
     Check(cache.ReadHeader(), "the header of a BSP is read");
-    for (int lump : { 3, 8, 12, 20 }) cache.Fetch(lump);
-    Check(cache.Fetched() == 2, "two lumps held; an empty and an oversized lump are not");
+    for (int lump : { 3, 8, 9, 12, 20 }) cache.Fetch(lump);
+    Check(cache.Fetched() == 2, "two lumps held; an empty, an oversized and a plain one that starts with LZMA are not");
 
     load::LumpResult out;
     memset(&out, 0xCC, sizeof out);
@@ -1012,6 +1013,7 @@ void TestRealMapNames(const char* mapsDir)
 
 int main(int argc, char** argv)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0);   // a crashing case still shows the cases before it
     g_gameThread = std::this_thread::get_id();
     TestOrderAndThreads();
     TestCancel();

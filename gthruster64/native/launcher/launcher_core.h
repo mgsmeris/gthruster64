@@ -636,6 +636,8 @@ inline const std::vector<Feature>& Features()
         { "gfx_ssao", L"Ambient occlusion", L"darker corners and creases from the scene's depth; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_soft_shadows", L"Soft flashlight shadows", L"filtered edges on flashlight and projected texture shadows; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_hdr_tonemap", L"Filmic HDR look", L"a film-style curve on HDR maps instead of Source's tone scale; needs the DirectX 12 renderer", Group::Experimental, false },
+        { "engine_frame", L"Our own frame loop", L"the frame limiter's wait does useful work; not tested in game", Group::Experimental, false },
+        { "pass_jobs", L"Bone passes on shared workers", L"threaded bone setup runs on our job workers; not tested in game", Group::Experimental, false },
         { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
         { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
         { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },
@@ -653,6 +655,7 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "lua_pairs_order", "lua_vm" },
         { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
+        { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
     };
     return list;
 }

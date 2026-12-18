@@ -237,8 +237,12 @@ private:
 // engine.dll of the December 2026 build; every address is checked against the bytes first.
 constexpr size_t RvaGetLump = 0x118740, RvaMapLoadModel = 0x11D600, RvaPrecacheLighting = 0x224CA0;
 constexpr size_t RvaAlloc = 0x1EA1F0, RvaFree = 0x1EA210;
-constexpr size_t RvaLumpTable = 0x7E5CA8, RvaLumpOverride = 0x7E63E0, RvaLoading = 0x7E22B4;
+// The BSP header the engine read from the map file it opened (dheader_t, 40Ch bytes; ident compared at 11B4CC,
+// mapRevision read at 11B580); its lump table at +8 is what the lump read uses. RvaLoading: the engine's
+// loading flag (a byte, loadscreen.h).
+constexpr size_t RvaBspHeader = 0x7E5CA0, RvaLumpTable = 0x7E5CA8, RvaLumpOverride = 0x7E63E0, RvaLoading = 0x7E22B4;
 constexpr size_t LumpTableStride = sizeof(LumpInfo), LumpOverrideStride = 0x20;
+static_assert(RvaLumpTable == RvaBspHeader + offsetof(BspHeader, lumps), "the lump table is the header's");
 
 // Unpacks a Source LZMA lump (an UnpackFn).
 bool UnpackLzmaLump(const uint8_t* src, uint32_t srcSize, uint8_t* dst, uint32_t dstSize);
@@ -261,9 +265,11 @@ using GetSearchPathFn = int (*)(void* fs, const char* pathId, bool packs, char* 
 // list gives the same value; a path added, removed or moved gives another. 0 when it cannot be read.
 uint64_t SearchPathSignature(GetSearchPathFn read, void* fs, const char* pathId);
 
-// Game thread, outside a load. `mapsDir` ends with a backslash. Returns nullptr on success, else why not.
+// Outside a load (refused while the engine's loading flag is up). `mapsDir` ends with a backslash. Returns
+// nullptr on success, else why not.
 const char* Install(unsigned char* engine, const G64Core& core, bool (*onGameThread)(), const wchar_t* mapsDir);
-// Game thread, outside a load.
+// Restores the lump read. On the game thread the running load's state is freed as well; from another thread
+// (the hand-over to a newer instance) it is left alone, since the game thread may be inside it.
 void Remove();
 // Game thread: the map of the running load is known.
 void OnMap(const char* mapName);

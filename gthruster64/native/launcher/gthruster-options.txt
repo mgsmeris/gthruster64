@@ -33,11 +33,11 @@ engine_load=0
 gc_worker=0
 # engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook (docs/engine-frame.md)
 engine_frame=0
-# render_wait_idle: with engine_frame=1, the game thread's wait for the render thread (CMaterialSystem::EndFrame) runs the idle work too (docs/engine-frame.md)
+# render_wait_idle: with engine_frame=1, the game thread's wait for the render thread (CMaterialSystem::EndFrame) runs the idle work too. Off by default: that wait can run queued pool jobs on the game thread (docs/engine-frame.md, section 5)
 render_wait_idle=0
-# render_queue_idle: with engine_frame=1, the wait when a frame queued too much for the render thread ("Render queue too large, flushing!", materialsystem 1C820) runs the idle work too
+# render_queue_idle: with engine_frame=1, the wait when a frame queued too much for the render thread ("Render queue too large, flushing!", materialsystem 1C820) runs the idle work too. Off by default for the same reason as render_wait_idle
 render_queue_idle=0
-# async_server_idle: with engine_frame=1, the wait for the listen server's frame job (_Host_RunFrame, "WaitForAsyncServer") runs the idle work too. The server job may run Lua on its own state meanwhile: check on a listen server first
+# async_server_idle: with engine_frame=1, the wait for the listen server's frame job (_Host_RunFrame, "WaitForAsyncServer") runs the idle work too. Not proved Lua-safe, keep 0: the collector steps only the client state, but the engine's wait can run the server frame and other queued pool jobs on the game thread meanwhile, and nothing proves those never touch the client state (docs/engine-frame.md, section 12)
 async_server_idle=0
 # pass_jobs: the client's bone passes (threaded bones, shadow bones) run as jobs of the shared scheduler instead of the engine's thread pool (docs/engine-frame.md)
 pass_jobs=0

@@ -104,13 +104,16 @@ private:
     struct Item { Kind kind; std::string path; };
     struct Request { Prefetcher* owner; Kind kind; std::string path; };
 
+    static constexpr uint32_t MaxPumpJobs = 2;
+
     static void PumpJob(void* self) { static_cast<Prefetcher*>(self)->Pump(); }
     static void Finished(void* request, const uint8_t* data, int size, bool ok);
     void Pump();
     bool Next(Item& item);
     void Issue(Kind kind, const std::string& path);
     void Completed(Request& request, const uint8_t* data, int size, bool ok);
-    void Schedule();
+    bool ReservePump();
+    void SubmitPump();
 
     const G64Core& core_;
     void* files_;
@@ -123,6 +126,5 @@ private:
     uint32_t inFlight_ = 0, jobs_ = 0;
     Stats stats_;
     std::atomic<bool> cancelled_{ false };
-    G64Counter submitted_{ 0 };
 };
 }

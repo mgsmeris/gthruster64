@@ -19,8 +19,13 @@ const enginepatch::FunctionSite ShadowWorker = { 0x223400, 55, 0xB3F99DE4D2ABA8C
 constexpr size_t CallSites[] = { 0x1A762B, 0x21C210, 0x21C282 };                          // every caller of ParallelProcess
 
 // The model cache's frame lock is a record per thread, taken from four the section made when it was built
-// (datacache.dll CDataCacheSection constructor, 5468 to 5594). A fifth thread inside BeginLock sleeps 1 ms
-// and tries again until another ends its lock, so a pass uses four threads at most, the caller among them.
+// (datacache.dll CDataCacheSection constructor, 5468 to 5594, "cmp esi,4"); the four are shared by every
+// thread of the process. A thread with no record that enters BeginFrameLocking (6200) finds the list empty,
+// ThreadSleep(1)s and tries again (62B8) until another thread ends its lock; nothing fails. The game thread
+// already holds a record during the threaded pass (client 208A18 locks, 208B61 calls ThreadedBoneSetup,
+// 208C87 unlocks), so its begin only counts. A pass therefore submits at most three helper jobs (RunPass),
+// and passes run one at a time on the game thread: four records at most come from a pass, the caller's
+// among them. A record another thread holds (the render thread, say) can still make one helper wait.
 constexpr int MaxParticipants = 4;
 
 struct Pass
@@ -99,7 +104,11 @@ const char* Install(unsigned char* client, const G64Core* core)
     unsigned char jmp[5] = { 0xE9 };
     const int rel = static_cast<int>(stub - (site + sizeof jmp));
     memcpy(jmp + 1, &rel, sizeof rel);
-    if (!enginepatch::WriteCode(site, jmp, sizeof jmp)) return "could not write the hook";
+    if (!enginepatch::WriteCode(site, jmp, sizeof jmp))
+    {
+        VirtualFree(stub, 0, MEM_RELEASE);      // nothing jumps to it yet
+        return "could not write the hook";
+    }
     g_site = site;
     return nullptr;
 }

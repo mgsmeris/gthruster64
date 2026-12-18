@@ -98,6 +98,15 @@ inline void TakeBack()
     if (t > g_waitWorst) g_waitWorst = t;
 }
 
+// The thread about to enter the offered state (a lua_pcall into it), inside a wait that offered it:
+// the turn comes back before Lua runs. The engine's wait for a pool job can run queued pool jobs on
+// the game thread (engine/renderwait.h). Nothing happens when the state is the game thread's; the
+// wait's own TakeBack afterwards then finds it so.
+inline void Reclaim()
+{
+    if (g_turn.load(std::memory_order_acquire) != Game) TakeBack();
+}
+
 inline bool Start(const Vm& vm, double ticksPerMs)
 {
     if (g_thread) return true;

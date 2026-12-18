@@ -40,11 +40,12 @@ int PlaceOf(const unsigned char* caller)
 
 __declspec(noinline) int YieldWaitHook(void* pool, void** jobs, int count, bool waitAll, unsigned timeout)
 {
+    // Other threads go straight through without reading the frame loop's state, which the game thread owns.
+    if (GetCurrentThreadId() != g_gameThread) return g_original(pool, jobs, count, waitAll, timeout);
     const auto caller = static_cast<const unsigned char*>(_ReturnAddress());
     engineframe::IdleWindow* window = engineframe::Idle();
     const int place = window ? PlaceOf(caller) : -1;
-    if (place < 0 || GetCurrentThreadId() != g_gameThread)
-        return g_original(pool, jobs, count, waitAll, timeout);
+    if (place < 0) return g_original(pool, jobs, count, waitAll, timeout);
     g_waitsAt[place]++;
     const uint64_t before = window->Offers();
     const int result = window->Around(WaitBudgetMs, [&] { return g_original(pool, jobs, count, waitAll, timeout); });

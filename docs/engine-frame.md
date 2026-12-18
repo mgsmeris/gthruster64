@@ -114,9 +114,10 @@ Not done, and why:
 ### Switch and checks
 
 `engine_frame` in `gthruster-options.txt`, default 0. `CheckSites` compares the first 5 bytes and an FNV-1a hash of all 488h bytes
-of CEngine::Frame (`488F31EDFDBE8547`), 16 bytes at the start of each of the five engine functions the loop calls, and two
-constants in the data (2.25 and 1000.0). Any difference skips the patch and logs why. `Remove` restores the 5 bytes; the stub block
-stays allocated, a thread may still be in it.
+of CEngine::Frame (`488F31EDFDBE8547`), the whole-function hashes of every engine function the loop calls or sits above (sections 8
+and 14), the two constants in the data (2.25 and 1000.0) and the gate convar's name. Any difference skips the patch and logs why. `Remove`
+restores the 5 bytes; the stub block stays allocated, a thread may still be in it. `Install` builds a new pacer each time, so a hook
+put back after a `Remove` (whose `Close` ends the old pacer for good) runs frames again.
 
 ## 3. Tests (`engineframetest.exe`)
 
@@ -133,8 +134,10 @@ then frame times against `engine_frame=0` and the `engine frame:` statistics lin
 
 ## 4. Risks
 
-- The loop replaces the engine's function: any behaviour of step 4 (`fs_report_sync_opens`) is lost, and a change in a function the
-  loop calls (the checks cover their first 16 bytes) would not be seen.
+- The loop replaces the engine's function. Step 4 (`fs_report_sync_opens`) is not lost: with its gate on the frame goes to the engine's
+  own function (section 8). The functions the loop calls are proved by hashes of all their bytes (sections 8 and 14).
+- `Remove` is reached from the task runner inside a Lua call, so in practice during a host frame of our loop, not between frames: the
+  hook is restored, the pacer closed, and the frame in progress still ends normally (its stages, then the job join).
 - The VProf scope names passed to `EnterScope` are the engine's own string pointers (3F1758, 3F1748), because the profiler compares
   names by address.
 - `Remove` runs on the game thread between frames; the module must not be unloaded while a frame is inside our code.
@@ -155,6 +158,17 @@ Mapped with REA (each query batch after `open_binary` on its target). Sites, all
 | engine.dll 101DC0 | the render frame (the screen update): VCR text, then the client's frame calls, ends in a tail call of slot 0x130 of the material system object, which follows slot 0x128 called with the frame time = `IMaterialSystem::BeginFrame(float)` / `EndFrame()` | decompiled; the order of the two virtuals in imaterialsystem.h |
 
 So the wait is the last thing the render frame does: the game thread waits for the render thread to finish frame N-1 before it hands over frame N.
+
+The wait is not only a wait (vstdlib 87B0, read in this review): it calls `ThreadWaitForEvents` with a zero timeout and, on each timeout,
+unless the pool's "execute on pool threads only" byte (`this+1B8h`) is set, pops a job from the pool's three priority queues (`this+A0h`,
+stepping -40h) and runs it on the calling thread (`CJob::Execute`, A610). So while the game thread sits in any hooked wait it can run any
+queued pool job of the engine. Two consequences, both handled or flagged:
+- such a job could reach another hooked wait: `IdleWindow::Around` offers nothing inside an open window (`open_`);
+- such a job could enter the client's Lua state from the game thread while the collector steps it. A `lua_pcall` into the client state
+  calls `gcworker::Reclaim` from `PcallPre` first, which takes the turn back (waiting at most one collector step) before Lua runs. A job
+  that uses the Lua API without a `lua_pcall` is not covered. No pool job that does either is known; stock pool jobs run on pool threads
+  concurrently with the game thread's Lua, so one that touched the client state would already race in the stock game, except a job that
+  first asks `ThreadInMainThread`. This is why `render_wait_idle`, `render_queue_idle` and `async_server_idle` stay off by default.
 The hook replaces vtable slot 0x58 of the pool (a data write, no code patched) with a function that acts only for a call whose return address
 is inside EndFrame, on the game thread; any other caller goes straight to the original. In EndFrame the wait runs inside `IdleWindow::Around`
 with a 4 ms budget: the collector (or any `IdleWork`) runs as a job, `TakeBack` ends it right after the wait, and the loop is back in its own
@@ -270,9 +284,19 @@ Both are calls of the same pool slot 0x58 (`YieldWait(CJob**, 1, true, -1)`), so
   overlaps the game thread's Lua.
 - `engine.dll` 1CC720 (`_Host_RunFrame`, 3715 bytes), scope "WaitForAsyncServer" (string 3E45F8, opened at 1CD296): `if (a mode flag) 1C6F80(job) else
   { if job status is not final: YieldWait(job) }` (call at 1CD30A), then the job is released. Only a listen server with the async server job reaches it.
-  **Not proved safe**: the server job runs the server's Lua state on a pool thread while the game thread waits, and the collector would step the
-  client's state meanwhile. Two states are two heaps, but `__gc` finalizers of userdata reach engine objects that the server thread uses. So it
-  has its own switch, `async_server_idle`, apart from `render_queue_idle` and `render_wait_idle`; the first check is a listen server with Lua on both sides.
+  **Not proved safe** (reviewed again in round 4). What holds: the collector only ever steps the client's main state. `gcworker::Offer` takes the
+  state from `gmod_gcoff_getstate`, which only `PcallPre` sets, and only for `g_L`, the client state (`L != main` returns before it);
+  `gmod_gcoff_ready` also requires `L == mainthread(g)`. So the server's state, which the server job runs on its pool thread, is never offered,
+  and the collector never steps a state the server thread is inside. The collector's step (`gmod_gcoff_step`) marks and sweeps only: no
+  finalizer, no Lua code, no engine object (finalizers are the `GCSfinalize` phase, which `gcoff_haswork` never takes). What is not proved:
+  1. that the server job never enters the client state (on a listen server both DLLs live in one process; no such path was found, none was ruled out);
+  2. the inline pool jobs of section 5: here the job the game thread waits for is the server frame itself, and while it is still queued
+     `YieldWait` can run the whole server frame on the game thread;
+  3. one process-wide variable of our LuaJIT build is shared by the two states: `gmod_gcoff_busy` (lj_gc.c) is set by the collector while it
+     steps the client state and read by `gc_traverse_thread` of any state, so the server's own collector skips `lj_state_shrinkstack` meanwhile.
+     Harmless in effect, but a data race between the two threads; it should become a field of the global state.
+  So it has its own switch, `async_server_idle`, default 0, apart from `render_queue_idle` and `render_wait_idle`; the first check is a listen server
+  with Lua on both sides.
 
 All three places check the functions by hash (1ACE0 and 1C820 in materialsystem, 1CC720 in engine, and now also vstdlib 87B0, the wait that slot 0x58 calls).
 
@@ -318,8 +342,11 @@ The question is what the engine's own pool threads have that our scheduler's thr
    They call `BeginFrameLocking` / `EndFrameLocking` (slot 15 and 18, 6200 and 6AA0) of two `CDataCacheSection`s (model and mesh). That is the per-thread setup the engine's pool threads do:
    a **thread-local record** (`CThreadLocalBase::Get/Set` at section+18h, the record's count at +10h) taken from a lock-free free list. Works on any thread: `Get` returns null on a thread that never set it and the
    record is taken from the list; a nested call on the same thread only counts. `EndFrameLocking` (last end) unlocks what that thread frame-locked, under the section's mutex (a `CThreadFastMutex` keyed by thread id), and returns the record.
-   **The list has four records** (constructor, datacache.dll 5468 to 5594: `cmp esi,4` loop); a fifth thread inside `BeginFrameLocking` finds the list empty and `ThreadSleep(1)`s until another thread ends. The engine's own
-   loop has this limit too. Repair 1: **a pass uses four threads at most, the caller among them** (it was 32 helpers).
+   **The list has four records** (constructor, datacache.dll 5468 to 5594: `cmp esi,4` loop); a fifth thread inside `BeginFrameLocking` finds the list empty and `ThreadSleep(1)`s until another thread ends
+   (6200: the free list at section+70h, the sleep and retry at 62B8). The records are per section and shared by every thread of the process. The engine's own
+   loop has this limit too, and overruns it: stock `ParallelProcess` asks for min(items - 1, limit, pool threads) helpers. Repair 1: **a pass uses four threads at most, the caller among them** (it was 32 helpers);
+   `RunPass` enforces it by submitting at most three helper jobs, and passes run one at a time on the game thread. The game thread already holds a record during the threaded pass
+   (client 208A18 `BeginLock`, 208B61 `ThreadedBoneSetup`, 208C87 `EndLock`), so its own begin only counts. A record held by any other thread still makes one helper wait in 1 ms steps; the game thread then waits for it in the join.
 4. **The order of the engine's loop** (19BB00, 118 bytes): `if (cursor < end) { begin(); while ((item = claim()) < end) work(item); end(); }`. Ours claimed an item and then called begin, so a thread held in
    begin (a record wait, 1 ms and more) sat on an item that the others could not take. Repair 2: begin first, then claim. Test: no item runs on a thread before its begin.
 5. **What the engine's pool threads do themselves** (vstdlib.dll `CJobThread` vtable 37348, Run = AC70 to B0AA, read in full): wait on the thread's events, take a job, `CJob::Execute` (A610: lock, `DoExecute`, set the event). No FPU or MXCSR setup, no
@@ -349,5 +376,6 @@ steps in the pass (the record wait in `BeginFrameLocking`).
 - `BeginFrameLocking` also runs on the render thread or other threads in the stock engine when they take the lock (not seen in the code read); with them holding records, a pass of four threads could
   wait 1 ms. Counted, not proved: `pass jobs:` time per pass in the log would show it.
 - The shadow passes take no frame lock on any thread; the entities' model data are held by the cache's own reference counts, as in the stock engine.
-- `async_server_idle` is the only place where the idle work (Lua, the collector) may run while another thread is in Lua; the switch is separate for that reason.
+- `async_server_idle` is the only place where the collector steps the client state while another thread (the server job) runs Lua in its own state;
+  section 12 lists what is not proved. The switch is separate and off for that reason.
 - The call-site and function hashes prove the known build only; any other client.dll skips `pass_jobs` and logs why.
