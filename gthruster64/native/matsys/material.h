@@ -56,12 +56,16 @@ public:
     // The file could not be read by the load job: the material has no vars and draws nothing.
     bool loadFailed() const { return failed_; }
     void awaitLoad() const;
+    // Takes back a queued load job, or waits for a running one (teardown: the job uses the dictionary and the runtime).
+    void cancelLoad() { dict_.loader().cancel(*ticket_); }
     uint16_t handle() const { return handle_; }
     void setHandle(uint16_t handle) { handle_ = handle; }
     void markError() { error_ = true; }
     const std::string& nameString() const { return name_; }
     // ---- shader binding (ShaderSystem reads and fills these)
-    IShader* shader() const { return shader_; }
+    IShader* shader() const { return shaderDef_ ? shaderDef_->shader : nullptr; }
+    // The shader the vars were built for: its parameter list is the layout of GetShaderParams (SetShader renames only).
+    const ShaderDef* shaderDef() const { return shaderDef_; }
     ShaderRenderState* renderState() const { return renderState_.get(); }
     void setRenderState(std::unique_ptr<ShaderRenderState> state) { renderState_ = std::move(state); }
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
@@ -168,7 +172,7 @@ public:
     void SetMaxLightmapPageID(int pageId) override { maxLightmapPage_ = pageId; }
     int GetMinLightmapPageID() const override { return minLightmapPage_; }
     int GetMaxLightmapPageID() const override { return maxLightmapPage_; }
-    IShader* GetShader() const override { return shader_; }
+    IShader* GetShader() const override { return shader(); }
     bool IsPrecachedVars() const override { settle(); return precachedVars_; }
     void DrawMesh(VertexCompressionType_t compression) override;
     VertexFormat_t GetVertexUsage() const override { return GetVertexFormat(); }
@@ -225,7 +229,7 @@ private:
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     std::string shaderOverride_;
-    IShader* shader_ = nullptr;
+    const ShaderDef* shaderDef_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
     IMaterialVar** renderParams_ = nullptr;   // render thread only
     uint64_t lastQueuedFrame_ = ~0ull;

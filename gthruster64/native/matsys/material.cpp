@@ -139,7 +139,9 @@ void Material::requestLoad(G64Priority priority) {
     MaterialLoader& loader = dict_.loader();
     if (!loader.threaded() || loadPending() || failed_) return;
     if (!unread_ && (renderState_ || !dict_.shaderRuntime() || (!precachedVars_ && !source_))) return;
-    loader.schedule(ticket_, priority);
+    // Never in the frame class: a texture header wait helps with frame jobs, also while its thread holds the shader entry lock,
+    // which a material job takes again (the lock is not recursive). A thread that needs the material runs its job itself.
+    loader.schedule(ticket_, std::max(priority, G64_LOAD));
 }
 
 void Material::load() {
@@ -183,7 +185,7 @@ bool Material::buildVars() {
     vars_.clear();
     paramPointers_.clear();
     shaderName_.clear();
-    shader_ = nullptr;
+    shaderDef_ = nullptr;
     renderState_.reset();
     const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
     declaresProxies_ = false;
@@ -211,7 +213,7 @@ bool Material::buildVars() {
         if (!def) return false;
     }
     shaderName_ = def->name;
-    shader_ = def->shader;
+    shaderDef_ = def;
 
     for (const char* flagName : kFlagVarNames) {
         auto var = std::make_unique<MaterialVar>(flagName, dict_.varSymbol(flagName, true), nullptr);
@@ -401,8 +403,8 @@ void Material::Uncache(bool preserveVars) {
     renderState_.reset();
     proxies_.release();
     proxiesBuilt_ = false;
-    declaresProxies_ = false;
     if (!preserveVars) {
+        declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
         releasePublishedVars();
         vars_.clear();
         paramPointers_.clear();

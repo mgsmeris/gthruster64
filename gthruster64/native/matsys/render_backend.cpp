@@ -25,7 +25,10 @@ RenderBackend::RenderBackend(const RenderBackendParts& parts) : parts_(parts), m
 RenderBackend::~RenderBackend() {
     if (queue_) queue_->shutdown();
     parts_.util.setBoundMorphFormat(0);
-    if (dict_) dict_->setShaderRuntime(shaders_.get());   // materials die with the dictionary, after the synchronised runtime
+    if (dict_) {
+        dict_->cancelLoads();   // a running load job holds the synchronised runtime, which goes before the dictionary
+        dict_->setShaderRuntime(shaders_.get());   // materials die with the dictionary, after the synchronised runtime
+    }
     parts_.util.setColorCorrection(nullptr);
     parts_.util.setTextures(nullptr);
     parts_.util.setRenderTargetSource(nullptr);

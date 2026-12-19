@@ -94,7 +94,8 @@ LoaderStats MaterialLoader::stats() const {
     result.ranByScheduler = ranByScheduler_.load(std::memory_order_relaxed);
     result.ranByWaiter = ranByWaiter_.load(std::memory_order_relaxed);
     result.cancelled = cancelled_.load(std::memory_order_relaxed);
-    result.jobMilliseconds = static_cast<double>(jobNanoseconds_.load(std::memory_order_relaxed)) / 1e6;
+    constexpr double kNanosecondsPerMillisecond = 1e6;
+    result.jobMilliseconds = static_cast<double>(jobNanoseconds_.load(std::memory_order_relaxed)) / kNanosecondsPerMillisecond;
     return result;
 }
 

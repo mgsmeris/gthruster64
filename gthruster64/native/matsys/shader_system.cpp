@@ -211,7 +211,8 @@ void ShaderSystem::initialiseMaterial(Material& material) {
 const ShaderDef* ShaderSystem::initialiseParams(Material& material) {
     constexpr int kMaxFallbackDepth = 4;
     EntryLock lock(entryLock_);
-    const ShaderDef* def = material.shader() ? catalog_.find(material.shaderName()) : nullptr;
+    // By the shader the vars were built for, not shaderName(): SetShader renames without laying the vars out again.
+    const ShaderDef* def = material.shaderDef() ? catalog_.find(material.shaderDef()->name) : nullptr;
     for (int depth = 0; def; ++depth) {
         IMaterialVar** params = material.GetShaderParams();
         def->shader->InitShaderParams(params, material.GetName());

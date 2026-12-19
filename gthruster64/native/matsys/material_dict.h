@@ -87,6 +87,9 @@ public:
     const ShaderCatalog& shaders() const { return shaders_; }
     // The shader binding that prepares and draws materials; null in a test that only reads files.
     void setShaderRuntime(MaterialShaderRuntime* runtime);
+    // Takes back every queued load job and waits for the running ones. Teardown: before the runtime is swapped or the
+    // dictionary's members go, since a job reads both.
+    void cancelLoads();
     MaterialShaderRuntime* shaderRuntime() const { return runtime_; }
     // The proxy factory client.dll installed and the KeyValues bridge; materials build their proxies from it.
     MaterialProxyHost& proxyHost() { return proxyHost_; }

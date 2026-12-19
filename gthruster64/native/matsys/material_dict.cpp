@@ -52,7 +52,19 @@ MaterialDict::MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, M
     add(std::move(error), keyOf(kErrorMaterialName, true));
 }
 
-MaterialDict::~MaterialDict() = default;
+MaterialDict::~MaterialDict() { cancelLoads(); }
+
+void MaterialDict::cancelLoads() {
+    std::vector<Material*> materials;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        materials.reserve(slots_.size());
+        for (const std::unique_ptr<Material>& slot : slots_)
+            if (slot) materials.push_back(slot.get());
+    }
+    // Outside the lock: a running job takes it to find the materials its file names.
+    for (Material* material : materials) material->cancelLoad();
+}
 
 void MaterialDict::enableStreaming(const G64Core* core) { loader_ = std::make_unique<MaterialLoader>(core); }
 

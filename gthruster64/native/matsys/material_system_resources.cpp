@@ -155,7 +155,12 @@ int MaterialSystem::StencilBufferBits() { return hardware_ ? hardware_->StencilB
 
 void MaterialSystem::UncacheAllMaterials() {
     waitForRenderQueue();
-    forEachMaterial([](Material& material, void*) { material.Uncache(false); }, nullptr);
+    forEachMaterial(
+        [](Material& material, void*) {
+            material.cancelLoad();
+            material.Uncache(false);
+        },
+        nullptr);
 }
 
 void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
@@ -165,7 +170,9 @@ void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
     waitForRenderQueue();
     forEachMaterial(
         [](Material& material, void* context) {
-            if (material.GetReferenceCount() <= 0) material.Uncache(static_cast<Request*>(context)->recompute);
+            if (material.GetReferenceCount() > 0) return;
+            material.cancelLoad();   // a prefetch nobody used is taken back, not run here only to be dropped
+            material.Uncache(static_cast<Request*>(context)->recompute);
         },
         &request);
 }
@@ -174,7 +181,7 @@ void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
 // on the workers, and then each is waited for.
 void MaterialSystem::CacheUsedMaterials() {
     waitForRenderQueue();
-    forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.requestLoad(G64_FRAME); }, nullptr);
+    forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.requestLoad(G64_LOAD); }, nullptr);
     forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.Precache(); }, nullptr);
 }
 

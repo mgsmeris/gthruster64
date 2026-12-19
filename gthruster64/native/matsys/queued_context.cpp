@@ -386,7 +386,10 @@ void QueuedRenderContext::SetPIXMarker(unsigned long color, const char* name) {
 
 bool QueuedRenderContext::prepareBind(Material& material, void* proxyData, PreparedBind* prepared) {
     material.requestLoad(G64_LOAD);
-    if (material.loadPending()) return false;
+    // A material from CreateMaterial is often drawn once, into a render target in the frame that made it, and stock draws it:
+    // its load (only the shader's initialisation: the .vmt came parsed) is finished here instead of standing in.
+    if (material.IsManuallyCreated()) material.awaitLoad();
+    if (material.loadPending() || material.loadFailed()) return false;   // a failed file stays failed: no render-thread sync each bind
     // Without a load job (a synchronous dictionary, or a material uncached since its job) the render thread initialises the material
     // before the variables are copied below, so that they are the ones its shader made.
     if (!material.shaderReady()) {
