@@ -6,7 +6,7 @@ rem Skipped when the objects are newer than the native tree (uptodate.cmd).
 rem The SDK's C allocation calls are renamed to game_heap.cpp's so that every block comes from the game's allocator.
 cd /d "%~dp0"
 if not exist obj\gamesdk mkdir obj\gamesdk
-set SDK=..\..\sdk2013\mp\src
+set SDK=..\sdk2013\mp\src
 set GAMESDK_OBJECTS=obj\gamesdk\KeyValues.obj obj\gamesdk\utlbuffer.obj obj\gamesdk\strtools.obj obj\gamesdk\strtools_unicode.obj obj\gamesdk\characterset.obj obj\gamesdk\generichash.obj obj\gamesdk\sdk_support.obj obj\gamesdk\game_heap.obj obj\gamesdk\game_memory.obj
 call "%~dp0uptodate.cmd" %GAMESDK_OBJECTS% obj\gamesdk\tier0.lib obj\gamesdk\vstdlib.lib && exit /b 0
 lib /nologo /machine:x64 /def:gamesdk\tier0.def /out:obj\gamesdk\tier0.lib || exit /b 1

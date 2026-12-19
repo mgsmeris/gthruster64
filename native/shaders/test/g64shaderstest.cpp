@@ -2649,7 +2649,7 @@ int main(int argc, char** argv)
     char exePath[MAX_PATH];
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
     const std::string exeDir = Directory(exePath);
-    g_sdkDir = exeDir + "\\..\\..\\..\\..\\sdk2013\\mp\\src\\materialsystem\\stdshaders";
+    g_sdkDir = exeDir + "\\..\\..\\..\\sdk2013\\mp\\src\\materialsystem\\stdshaders";
     std::string dump, only;
     for (int i = 1; i + 1 < argc; i += 2)
     {

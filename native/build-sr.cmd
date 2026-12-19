@@ -9,7 +9,7 @@ if not defined GAMESDK_OBJECTS call "%~dp0build-gamesdk.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\sr mkdir obj\sr
-set SR_GMOD=/Imatsys /Isa12\gmod /Isdkfix /I..\..\sdk2013\mp\src\public /I..\..\sdk2013\mp\src\public\tier0 /I..\..\sdk2013\mp\src\public\tier1 /I..\..\sdk2013\mp\src\common /DNOMINMAX /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64
+set SR_GMOD=/Imatsys /Isa12\gmod /Isdkfix /I..\sdk2013\mp\src\public /I..\sdk2013\mp\src\public\tier0 /I..\sdk2013\mp\src\public\tier1 /I..\sdk2013\mp\src\common /DNOMINMAX /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64
 set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
 call "%~dp0gen-tested-builds.cmd" || exit /b 1
 call "%~dp0uptodate.cmd" obj\sr\studiorender.dll && goto sr_dll_built

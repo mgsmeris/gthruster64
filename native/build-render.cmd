@@ -9,7 +9,7 @@ cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\render mkdir obj\render
 if not exist obj\render\tex mkdir obj\render\tex
-set RENDER_SDK=..\..\sdk2013\mp\src
+set RENDER_SDK=..\sdk2013\mp\src
 set RENDER_SDKINC=/Isa12\gmod /Isdkfix /I%RENDER_SDK%\utils\lzma\C /I%RENDER_SDK%\public /I%RENDER_SDK%\public\tier0 /I%RENDER_SDK%\public\tier1 /I%RENDER_SDK%\common /I%RENDER_SDK%\materialsystem
 set RENDER_DEFS=/DNDEBUG /DNOMINMAX /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS
 if not exist obj\LzmaDec.obj cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %RENDER_SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1

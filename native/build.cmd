@@ -9,7 +9,7 @@ ml64 /nologo /c /Foobj\ticksite.obj engine\ticksite.asm >nul || exit /b 1
 rem the new VM (lua_vm=1): LuaJIT 2.1 from build-luajit.cmd, linked in
 call "%~dp0build-luajit.cmd" || exit /b 1
 rem g64render.dll: the one D3D12 renderer (sa12, the texture library, the material system), loaded by the front DLLs and by the module below
-set SDK=..\..\sdk2013\mp\src
+set SDK=..\sdk2013\mp\src
 call "%~dp0build-render.cmd" || (echo build-render.cmd failed & exit /b 1)
 rem the drop-in shaderapidx9.dll for the redirect loader (docs/shaderapi-d3d12.md): a front over g64render.dll; it ships in gthruster64\bin\win64
 if not exist obj\sa12 mkdir obj\sa12

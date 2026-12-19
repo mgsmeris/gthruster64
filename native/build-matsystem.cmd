@@ -10,7 +10,7 @@ if not exist obj\matsystem mkdir obj\matsystem
 if not exist obj\matsystem\test mkdir obj\matsystem\test
 rem build.cmd has just built g64render.dll and sets G64_RENDER_BUILT.
 if not defined G64_RENDER_BUILT call "%~dp0build-render.cmd" || exit /b 1
-set SDK=..\..\sdk2013\mp\src
+set SDK=..\sdk2013\mp\src
 set SDKINC=/Isa12\gmod /Isdkfix /I%SDK%\utils\lzma\C /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
 set DEFS=/DNDEBUG /DNOMINMAX /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS
 call "%~dp0gen-tested-builds.cmd" || exit /b 1

@@ -22,6 +22,11 @@
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 
+  <!-- The project sits at the repository root: the native code, LuaJIT and the SDK are not part of it. -->
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);native/**;third_party/**;gthruster64/**;sdk2013/**;docs/**;dist/**;release/**;captures/**</DefaultItemExcludes>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Iced" Version="1.22.0" />
     <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="4.0.2" />

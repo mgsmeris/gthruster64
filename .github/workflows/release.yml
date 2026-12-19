@@ -1,15 +1,16 @@
-# Builds gThruster64 for every push to main that changes the program, and publishes the result as a GitHub release.
-# The release holds the same files as a local package (gthruster64/native/package.cmd), without symbols or other
-# debug files. Its version is the base in gthruster64/release-version.txt and the number of commits, e.g. 0.2.351,
+# Builds gThruster64 for every push to main that changes more than the README, and publishes the result as a GitHub release.
+# The release holds the same files as a local package (native/package.cmd), without symbols or other
+# debug files. Its version is the base in release-version.txt and the number of commits, e.g. 0.2.351,
 # so every release is newer than the one before and the launcher's updater offers it.
 name: Release
 
 on:
   push:
     branches: [main]
-    paths:
-      - 'gthruster64/**'
-      - '.github/workflows/release.yml'
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - '.gitignore'
   workflow_dispatch:
 
 permissions:
@@ -56,25 +57,25 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $base = (Get-Content gthruster64/release-version.txt -Raw).Trim()
+          $base = (Get-Content release-version.txt -Raw).Trim()
           $version = "$base.$(git rev-list --count HEAD)"
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "version $version"
 
       - name: Build
         shell: cmd
-        run: call gthruster64\native\build.cmd
+        run: call native\build.cmd
 
       - name: Package without debug files
         shell: cmd
-        run: call gthruster64\native\package.cmd ${{ steps.version.outputs.version }} release
+        run: call native\package.cmd ${{ steps.version.outputs.version }} release
 
       - name: Check the package for debug files
         shell: pwsh
         run: |
-          $zip = "gthruster64/release/gthruster64-${{ steps.version.outputs.version }}.zip"
+          $zip = "release/gthruster64-${{ steps.version.outputs.version }}.zip"
           if (-not (Test-Path $zip)) { throw "no $zip" }
-          $debug = tar -tf $zip | Where-Object { $_ -match '\.(pdb|ilk|exp|lib|map|obj|iobj|ipdb)$' }
+          $debug = & "$env:SystemRoot\System32\tar.exe" -tf $zip | Where-Object { $_ -match '\.(pdb|ilk|exp|lib|map|obj|iobj|ipdb)$' }
           if ($debug) { throw "debug files in the package: $($debug -join ', ')" }
 
       - name: Publish the release
@@ -83,5 +84,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = '${{ steps.version.outputs.version }}'
+          gh release view "v$version" *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "release v$version exists already"; exit 0 }
           $notes = "Built from $env:GITHUB_SHA.`n`n" + (git log -1 --format=%B)
-          gh release create "v$version" "gthruster64/release/gthruster64-$version.zip" --title "gThruster64 $version" --notes $notes --target $env:GITHUB_SHA
+          gh release create "v$version" "release/gthruster64-$version.zip" --title "gThruster64 $version" --notes $notes --target $env:GITHUB_SHA
