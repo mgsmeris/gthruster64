@@ -11,9 +11,11 @@
 //    changes Lua code: servers see the Lua environment exactly as without it.
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <TraceLoggingProvider.h>
 #include <array>
 #include <atomic>
+#include <memory>
 #include <cstdio>
 #include <cstdarg>
 #include <string>
@@ -718,6 +720,18 @@ static void LogEngineFrame()
         static_cast<unsigned long long>(st.idleOffers), static_cast<unsigned long long>(st.renderStalls),
         static_cast<unsigned long long>(st.engineFrames));
 }
+// A game DLL as the game loaded it, or null when it is not loaded or is our replacement (gthruster64\bin\win64, mod_* switches):
+// the fixes that patch a stock DLL at its known offsets leave our own DLLs alone, whose layout is not the stock one.
+static unsigned char* StockModule(const wchar_t* name)
+{
+    HMODULE module = GetModuleHandleW(name);
+    if (!module) return nullptr;
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (!length || length >= MAX_PATH || !_wcsnicmp(path, g_dir, wcslen(g_dir))) return nullptr;
+    return reinterpret_cast<unsigned char*>(module);
+}
+
 
 #include "engine/renderwait.h"
 static bool g_renderWaitOn;   // render_wait_idle, render_queue_idle, async_server_idle: the game thread's waits for a pool job run the idle work (engine/renderwait.h)
@@ -730,7 +744,7 @@ static void InstallRenderWaitOnce()   // game thread, between frames; after Inst
     if (!sites) return;
     tried = true;
     auto vstdlib = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vstdlib.dll"));
-    auto matsys = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto matsys = StockModule(L"materialsystem.dll");
     auto poolVar = vstdlib ? reinterpret_cast<void**>(GetProcAddress(reinterpret_cast<HMODULE>(vstdlib), "g_pThreadPool")) : nullptr;
     void* pool = poolVar ? *poolVar : nullptr;
     auto engine = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
@@ -1323,7 +1337,7 @@ static bool OptionOn(const char* key);
 static void InstallOpenLog()   // game thread, before the timing sites are patched
 {
     if (g_openSlot || !OptionOn("diag_file_opens")) return;
-    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    auto fs = StockModule(L"filesystem_stdio.dll");
     if (!fs) return;
     auto slot = reinterpret_cast<void**>(fs + 0xB3C80);
     DWORD old;
@@ -1480,6 +1494,15 @@ static void TelemetryFrame(double gameMs)
     g_tm->header.frameCount = seq + 1;
 }
 
+// While its window is not in front the engine limits the frame rate on purpose (fps_max_nofocus, 50 ms frames where this was seen):
+// slow, and no hitch.
+static bool GameWindowInFront()
+{
+    DWORD owner = 0;
+    const HWND front = GetForegroundWindow();
+    return front && GetWindowThreadProcessId(front, &owner) && owner == GetCurrentProcessId();
+}
+
 static void HitchCheck()
 {
     if (!g_vp.prof || !g_vpStarted) return;
@@ -1500,7 +1523,8 @@ static void HitchCheck()
             c->ProfNameThread("game");
             gameThreadNamed = true;
         }
-        c->ProfFrame(first ? 0.0 : ms, SlowFrameMs);
+        const bool report = !first && (ms < SlowFrameMs || GameWindowInFront());
+        c->ProfFrame(report ? ms : 0.0, SlowFrameMs);   // unreported frames still empty the scopes
     }
     g_frameGcMs = 0;
     if (g_vmSite0 >= 0 && g_tscMs > 0)
@@ -1602,7 +1626,7 @@ static void ApplyModelAsync()
         return;
     }
     if (!OptionOn("async_models")) return;
-    auto dc = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"datacache.dll"));
+    auto dc = StockModule(L"datacache.dll");
     auto create = dc ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(dc), "CreateInterface")) : nullptr;
     void* cache = create ? create("MDLCache004", nullptr) : nullptr;
     if (!cache) { g_modelAsyncFailed = true; Log("async models: model cache interface not found"); return; }
@@ -1631,7 +1655,7 @@ static void TexStreamFrame();
 
 static const char* InstallTexStream()
 {
-    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto ms = StockModule(L"materialsystem.dll");
     if (!ms) return "materialsystem.dll not loaded";
     unsigned char* call = ms + 0x3EFAA;
     int rel; memcpy(&rel, call + 1, 4);
@@ -1679,7 +1703,7 @@ static bool g_meshStageOn;
 
 static const char* InstallMeshStage()
 {
-    auto sr = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"studiorender.dll"));
+    auto sr = StockModule(L"studiorender.dll");
     if (!sr) return "studiorender.dll not loaded";
     for (CallPatch& c : g_meshPatches)
         if (memcmp(sr + c.rva, c.bytes, 6)) return "studiorender differs from the known build (or is already patched)";
@@ -1763,7 +1787,7 @@ static void LogMeshStage()
 // Render thread gates (qms.h): logged at start and whenever one of them changes.
 static void LogQms()   // game thread
 {
-    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto ms = StockModule(L"materialsystem.dll");
     static void* sys;
     if (ms && !sys)
         if (auto create = reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(ms), "CreateInterface")))
@@ -1790,7 +1814,7 @@ static void InstallRenderThreadOnce()   // game thread, between frames
     static bool tried;
     if (tried || !OptionOn("render_thread")) return;
     tried = true;
-    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto ms = StockModule(L"materialsystem.dll");
     const char* why = ms ? qms::CheckSite(ms) : "materialsystem.dll not loaded";
     if (!why && !qms::WriteSite(ms, qms::GateNew)) why = "could not unprotect the code";
     if (why) { Log("render thread: not installed (%s)", why); return; }
@@ -2104,7 +2128,7 @@ static void InstallMatCacheOnce()   // game thread, between frames: no lookup is
     static bool tried;
     if (tried || !OptionOn("material_cache")) return;
     tried = true;
-    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto ms = StockModule(L"materialsystem.dll");
     const char* why = ms ? matcache::CheckSite(ms) : "materialsystem.dll not loaded";
     unsigned char* mem = why ? nullptr : AllocNear(ms, 48);
     if (!why && !mem) why = "no memory near the module";
@@ -2150,6 +2174,13 @@ static void LogShadowStat()
     double ms = t * 1000.0 / f.QuadPart, maxMs = mt * 1000.0 / f.QuadPart;
     Log("shadows: %llu draws (%llu with work), %.2f ms total, %.3f ms per draw, worst %.2f ms; %.1f decals and %.1f sort orders per busy draw, most decals %llu",
         c, busy, ms, ms / c, maxMs, busy ? double(d) / busy : 0.0, busy ? double(l) / busy : 0.0, md);
+    static uint64_t seenSteps, seenFragments, seenVertices;
+    const uint64_t allSteps = dispshadow::g_decals.load(), allFragments = dispshadow::g_fragments.load(), allVertices = dispshadow::g_vertices.load();
+    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices;
+    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices;
+    if (steps)
+        Log("displacement shadows: %llu decals (%.1f per busy draw), %.1f fragments and %.1f vertices per decal", steps, busy ? double(steps) / busy : 0.0,
+            double(fragments) / steps, double(vertices) / steps);
 }
 
 // The ConVar UpdateNewEffects (client 298FC0) reads at 299298 to choose serial or parallel
@@ -2698,7 +2729,7 @@ static bool g_lookupOn;
 
 static const char* InstallLookupCache()
 {
-    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    auto fs = StockModule(L"filesystem_stdio.dll");
     if (!fs) return "filesystem_stdio.dll not loaded";
     for (auto& s : g_lookupSlots)
         if (*reinterpret_cast<void**>(fs + s.slotRva) != fs + s.targetRva) return "file system differs from the known build (or is already hooked)";
@@ -2729,7 +2760,7 @@ static const char* InstallLookupCache()
 static void RemoveLookupCache()   // at hand-over to a newer instance
 {
     if (!g_lookupOn) return;
-    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    auto fs = StockModule(L"filesystem_stdio.dll");
     DWORD old;
     if (!fs || !VirtualProtect(fs + 0xB37E8, 0x460, PAGE_READWRITE, &old)) return;
     for (auto& s : g_lookupSlots)
@@ -2814,12 +2845,17 @@ static void InstallLoadingOnce()
                bar = OptionOn("loading_bar");
     if (tried || (!responsive && !ahead && !packs && !bar)) return;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
-    auto ms = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"materialsystem.dll"));
+    auto ms = StockModule(L"materialsystem.dll");
     auto lua = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"lua_shared.dll"));
-    auto fs = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"filesystem_stdio.dll"));
+    auto fs = StockModule(L"filesystem_stdio.dll");
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
-    if (!en || !ms || !lua || !fs || !t0) return;                    // not started up yet: asked again
+    if (!en || !lua || !t0 || !GetModuleHandleW(L"materialsystem.dll") || !GetModuleHandleW(L"filesystem_stdio.dll")) return;   // not started up yet: asked again
     tried = true;
+    if (!ms || !fs)   // these fixes patch the game's own DLLs at their known offsets; ours take their place
+    {
+        Log("loading: not installed: the %s in use is our own", !ms && !fs ? "material system and file system" : !ms ? "material system" : "file system");
+        return;
+    }
     if (packs)                                                       // a map's compressed files unpacked ahead and kept (packcache.h)
     {
         packcache::g_log = Log;
@@ -2967,9 +3003,12 @@ R"(  |___/)",
     // has a client Lua state, so at the menu they show ON while still to come; a failure
     // to apply them turns them off here and is logged.
     struct Row { bool active; const char* name; const char* what; };
+    // Our materialsystem.dll draws through g64render.dll, which is Direct3D 12 only; the game's own draws with Direct3D 12
+    // when the shader API under it is ours.
+    const bool ourMaterialSystem = GetModuleHandleW(L"materialsystem.dll") && !StockModule(L"materialsystem.dll");
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
-        { g_sa12On,               "DirectX 12 renderer",     "native D3D12 shader API (experimental)" },
+        { g_sa12On || ourMaterialSystem, "DirectX 12 renderer", "the game draws with Direct3D 12" },
         { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread" },
         { g_poolGrown || (OptionOn("worker_pool") && !g_poolFailed), "worker pool",             "more job threads for the cores you have" },
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
@@ -3060,6 +3099,24 @@ static void PatchVideoLabels()
         done++;
     }
     Log("video labels: %d of 3 show Direct3D 12", done);
+}
+// Rewrites the labels once, on a thread of its own (it waits for GameUI.dll). Two renderers can ask: the D3D12 shader
+// API inside GMod's material system, or our materialsystem.dll, with which shaderapidx9.dll is never loaded.
+static std::atomic<bool> g_videoLabelsStarted{ false };
+static void StartVideoLabels()
+{
+    if (!g_videoLabelsStarted.exchange(true)) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
+}
+// Our materialsystem.dll always draws with Direct3D 12. It is known to be ours only once it is loaded, which is before
+// GameUI.dll: this thread waits for GameUI and then looks.
+static void StartVideoLabelsForOurMaterialSystem()
+{
+    CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD
+        {
+            for (int i = 0; i < 1200 && !GetModuleHandleW(L"GameUI.dll"); i++) Sleep(100);
+            if (GetModuleHandleW(L"materialsystem.dll") && !StockModule(L"materialsystem.dll")) StartVideoLabels();
+            return 0;
+        }, nullptr, 0, nullptr));
 }
 // Puts the original strings back. Not run on a module hand-over: the D3D12 renderer stays (the
 // module that armed it is pinned), so its labels stay; switching shaderapi_d3d12 off means no patch.
@@ -3247,6 +3304,390 @@ static void LogExitCaller()
     Log("process exit, called from:%s", shown ? line : " (no game frames)");
 }
 
+// ---- Hang report ------------------------------------------------------------------------
+// When the game's window stops answering messages, or no frame ends (once frames have begun), for 15 s, every thread's call stack goes to the log as module+offset,
+// twice (15 s and 45 s into the hang): a stack that moved between the two is busy, one that did not is waiting. Each thread
+// is suspended only while its registers and the top of its stack are copied; the copy is unwound once the thread runs again.
+// The unwinder's function lookup takes the loader's function table locks, and a stopped thread may hold them (it may be
+// inside LoadLibrary), so nothing is looked up, allocated or logged while a thread is stopped.
+struct HangStack
+{
+    DWORD thread = 0;
+    int count = 0;
+    DWORD64 rip[24] = {};
+};
+
+struct StackCopy
+{
+    static constexpr size_t MaxWords = 32 * 1024;   // 256 KB from the stack pointer up: far more than the frames a report keeps
+    CONTEXT context;
+    DWORD64 base;     // the address words[0] was read from
+    size_t count;     // words copied
+    DWORD64 words[MaxWords];
+};
+
+// Threads inside a guarded unwind: a fault there is expected and caught, so the fault logger leaves it alone.
+static std::atomic<DWORD> g_unwinders[4];
+
+static int EnterUnwind()
+{
+    const DWORD id = GetCurrentThreadId();
+    for (int i = 0; i < int(std::size(g_unwinders)); i++)
+    {
+        DWORD none = 0;
+        if (g_unwinders[i].compare_exchange_strong(none, id)) return i;
+    }
+    return -1;
+}
+
+static void LeaveUnwind(int slot)
+{
+    if (slot >= 0) g_unwinders[slot].store(0);
+}
+
+static bool InUnwind()
+{
+    const DWORD id = GetCurrentThreadId();
+    for (const std::atomic<DWORD>& unwinder : g_unwinders)
+        if (unwinder.load() == id) return true;
+    return false;
+}
+
+// The return addresses from `ctx` outwards, innermost first, reading stack memory only from `low` up to `high`. A frame that
+// lies outside them ends the walk; so does a fault while a frame is read (one that reaches past `high`), which is caught here.
+static int UnwindWithin(CONTEXT& ctx, DWORD64 low, DWORD64 high, DWORD64* out, int capacity)
+{
+    int count = 0;
+    const int slot = EnterUnwind();
+    __try
+    {
+        while (count < capacity && ctx.Rip)
+        {
+            out[count++] = ctx.Rip;
+            if (ctx.Rsp < low || ctx.Rsp + 8 > high) break;
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
+            if (!fn)
+            {
+                ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);   // a leaf: the return address is on top of the stack
+                ctx.Rsp += 8;
+            }
+            else
+            {
+                void* handlerData = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx, &handlerData, &establisher, nullptr);
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    LeaveUnwind(slot);
+    return count;
+}
+
+// The committed, readable memory around `address`, as the range a stack walk may read. False when there is none.
+static bool ReadableRange(DWORD64 address, DWORD64& low, DWORD64& high)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        return false;
+    low = reinterpret_cast<DWORD64>(mbi.BaseAddress);
+    high = low + mbi.RegionSize;
+    return true;
+}
+
+// For a thread that is suspended: its registers and its stack from the stack pointer up. The committed part of a stack ends
+// at the stack's base, so the region the stack pointer is in is what there is to copy.
+static bool CopySuspendedStack(HANDLE thread, StackCopy& copy)
+{
+    copy.count = 0;
+    copy.context.ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(thread, &copy.context)) return false;
+    const DWORD64 top = copy.context.Rsp & ~DWORD64(7);
+    DWORD64 low = 0, high = 0;
+    if (!ReadableRange(top, low, high)) return false;
+    copy.base = top;
+    copy.count = (std::min)(size_t((high - top) / 8), StackCopy::MaxWords);
+    memcpy(copy.words, reinterpret_cast<const void*>(top), copy.count * 8);
+    return true;
+}
+
+// Unwinds a copy made by CopySuspendedStack. Every value in the copy that points into the copied part of the stack is moved
+// to point into the copy (saved stack and frame pointers), and so are the registers, so the walk reads the copy and never the
+// thread's stack, which is in use again.
+static int UnwindStackCopy(StackCopy& copy, DWORD64* out, int capacity)
+{
+    const DWORD64 first = copy.base, last = copy.base + copy.count * 8;
+    const DWORD64 mine = reinterpret_cast<DWORD64>(copy.words);
+    auto moved = [&](DWORD64 value) { return value >= first && value < last ? value - first + mine : value; };
+    for (size_t i = 0; i < copy.count; i++) copy.words[i] = moved(copy.words[i]);
+    CONTEXT& ctx = copy.context;
+    for (DWORD64* reg : { &ctx.Rsp, &ctx.Rbp, &ctx.Rbx, &ctx.Rsi, &ctx.Rdi, &ctx.R12, &ctx.R13, &ctx.R14, &ctx.R15 }) *reg = moved(*reg);
+    return UnwindWithin(ctx, mine, mine + copy.count * 8, out, capacity);
+}
+
+// Suspends `thread` for the copy only, then unwinds the copy.
+static int SampleThreadStack(HANDLE thread, StackCopy& copy, DWORD64* out, int capacity)
+{
+    if (SuspendThread(thread) == DWORD(-1)) return 0;
+    const bool copied = CopySuspendedStack(thread, copy);
+    ResumeThread(thread);
+    return copied ? UnwindStackCopy(copy, out, capacity) : 0;
+}
+
+static void LogAllThreadStacks(const char* when)
+{
+    std::vector<DWORD> ids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{ sizeof te };
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+        if (te.th32OwnerProcessID == GetCurrentProcessId() && te.th32ThreadID != GetCurrentThreadId()) ids.push_back(te.th32ThreadID);
+    CloseHandle(snap);
+    std::vector<HangStack> stacks(ids.size());
+    const auto copy = std::make_unique<StackCopy>();
+    for (size_t i = 0; i < ids.size(); i++)
+    {
+        stacks[i].thread = ids[i];
+        HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, ids[i]);
+        if (!t) continue;
+        stacks[i].count = SampleThreadStack(t, *copy, stacks[i].rip, int(std::size(stacks[i].rip)));
+        CloseHandle(t);
+    }
+    Log("hang: %s; %zu threads:", when, stacks.size());
+    for (const HangStack& s : stacks)
+    {
+        char line[2048];
+        size_t used = 0;
+        for (int f = 0; f < s.count; f++)
+        {
+            HMODULE m = nullptr;
+            char name[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(s.rip[f]), &m) && m)
+                GetModuleFileNameA(m, name, MAX_PATH);
+            const int w = m ? snprintf(line + used, sizeof line - used, " %s+%llX", PathTail(name), static_cast<unsigned long long>(s.rip[f] - reinterpret_cast<DWORD64>(m)))
+                            : snprintf(line + used, sizeof line - used, " %llX", static_cast<unsigned long long>(s.rip[f]));
+            if (w <= 0 || size_t(w) >= sizeof line - used) break;
+            used += size_t(w);
+        }
+        line[used] = 0;
+        char label[128] = "";
+        if (HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, s.thread))
+        {
+            PWSTR description = nullptr;
+            if (SUCCEEDED(GetThreadDescription(t, &description)) && description)
+            {
+                if (*description) snprintf(label, sizeof label, " \"%ls\"", description);
+                LocalFree(description);
+            }
+            CloseHandle(t);
+        }
+        Log("hang: thread %lu%s:%s", s.thread, label, s.count ? line : " (no stack)");
+    }
+}
+
+// The place of an address as module+offset, or the bare address outside every module.
+static void DescribeAddress(DWORD64 address, char* out, size_t size)
+{
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(address), &m) && m)
+    {
+        GetModuleFileNameA(m, name, MAX_PATH);
+        snprintf(out, size, "%s+%llX", PathTail(name), static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(m)));
+    }
+    else snprintf(out, size, "%llX", static_cast<unsigned long long>(address));
+}
+
+// ---- Slow frame report ----------------------------------------------------------------------
+// A frame of the game thread that lasts over 200 ms is sampled every few milliseconds from then on; when it ends after
+// 500 ms or more, the log gets the places that were on the game thread's stack in the most samples (counted once per
+// sample, so a caller counts every sample spent below it) and the most frequent whole stacks. The first 12 slow frames.
+static void LogSlowFrame(uint64_t frame, ULONGLONG ms, const std::vector<HangStack>& samples)
+{
+    std::unordered_map<DWORD64, int> inclusive;
+    std::unordered_map<std::string, int> whole;
+    for (const HangStack& s : samples)
+    {
+        std::vector<DWORD64> seen;
+        std::string key(reinterpret_cast<const char*>(s.rip), size_t((std::min)(s.count, 14)) * sizeof(DWORD64));
+        whole[key]++;
+        for (int f = 0; f < s.count; f++)
+        {
+            if (std::find(seen.begin(), seen.end(), s.rip[f]) != seen.end()) continue;
+            seen.push_back(s.rip[f]);
+            inclusive[s.rip[f]]++;
+        }
+    }
+    Log("slow frame %llu: %llu ms, %zu samples of the game thread; places by samples:", static_cast<unsigned long long>(frame),
+        static_cast<unsigned long long>(ms), samples.size());
+    std::vector<std::pair<int, DWORD64>> places;
+    for (const auto& [address, count] : inclusive) places.push_back({ count, address });
+    std::sort(places.begin(), places.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < places.size() && i < 40; i++)
+    {
+        char where[MAX_PATH + 32];
+        DescribeAddress(places[i].second, where, sizeof where);
+        Log("slow frame %llu:   %5.1f%% %s", static_cast<unsigned long long>(frame), 100.0 * places[i].first / samples.size(), where);
+    }
+    std::vector<std::pair<int, const std::string*>> stacks;
+    for (const auto& [key, count] : whole) stacks.push_back({ count, &key });
+    std::sort(stacks.begin(), stacks.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < stacks.size() && i < 4; i++)
+    {
+        char line[2048];
+        size_t used = 0;
+        const auto* rips = reinterpret_cast<const DWORD64*>(stacks[i].second->data());
+        for (size_t f = 0; f < stacks[i].second->size() / sizeof(DWORD64); f++)
+        {
+            char where[MAX_PATH + 32];
+            DescribeAddress(rips[f], where, sizeof where);
+            const int w = snprintf(line + used, sizeof line - used, " %s", where);
+            if (w <= 0 || size_t(w) >= sizeof line - used) break;
+            used += size_t(w);
+        }
+        line[used] = 0;
+        Log("slow frame %llu: stack in %d samples:%s", static_cast<unsigned long long>(frame), stacks[i].first, line);
+    }
+}
+
+static DWORD WINAPI SlowFrameWatch(LPVOID)
+{
+    // A frame is looked at every 50 ms until it has run 200 ms; from then on its stack is sampled every 4 ms.
+    constexpr DWORD WatchMs = 50, SampleMs = 4;
+    constexpr ULONGLONG SlowAfterMs = 200, ReportFromMs = 500;
+    uint64_t lastFrames = 0;
+    ULONGLONG frameStart = GetTickCount64();
+    std::vector<HangStack> samples;
+    const auto copy = std::make_unique<StackCopy>();
+    int logged = 0;
+    HANDLE thread = nullptr;
+    DWORD threadId = 0;
+    bool sampling = false;
+    while (logged < 12)
+    {
+        Sleep(sampling ? SampleMs : WatchMs);
+        const uint64_t frames = engineframe::ReadStats().frames;
+        const ULONGLONG now = GetTickCount64();
+        if (frames != lastFrames)
+        {
+            if (lastFrames != 0 && now - frameStart >= ReportFromMs && !samples.empty()) { LogSlowFrame(lastFrames, now - frameStart, samples); logged++; }
+            samples.clear();
+            lastFrames = frames;
+            frameStart = now;
+            sampling = false;
+            continue;
+        }
+        sampling = frames != 0 && now - frameStart >= SlowAfterMs;
+        if (!sampling) continue;
+        const DWORD id = engineframe::FrameThreadId();
+        if (!id) continue;
+        if (id != threadId)
+        {
+            if (thread) CloseHandle(thread);
+            thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+            threadId = thread ? id : 0;
+            if (!thread) continue;
+        }
+        if (samples.size() >= 4000) continue;
+        HangStack sample;
+        sample.thread = id;
+        sample.count = SampleThreadStack(thread, *copy, sample.rip, int(std::size(sample.rip)));
+        if (sample.count) samples.push_back(sample);
+    }
+    if (thread) CloseHandle(thread);
+    return 0;
+}
+
+static HWND GameWindow()
+{
+    struct Find { DWORD pid; HWND found; } find{ GetCurrentProcessId(), nullptr };
+    EnumWindows([](HWND w, LPARAM p) -> BOOL {
+        auto* f = reinterpret_cast<Find*>(p);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        char cls[32];
+        if (pid != f->pid || !GetClassNameA(w, cls, sizeof cls) || strcmp(cls, "Valve001") != 0) return TRUE;
+        f->found = w;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&find));
+    return find.found;
+}
+
+static DWORD WINAPI HangWatch(LPVOID)
+{
+    ULONGLONG hungSince = 0;
+    uint64_t lastFrames = 0;
+    int reports = 0;
+    for (;;)
+    {
+        Sleep(1000);
+        // The frame count is read the way the 30 s summary reads it: a plain 64-bit load, torn-free on x64.
+        const uint64_t frames = engineframe::ReadStats().frames;
+        const bool framesStopped = frames != 0 && frames == lastFrames;
+        lastFrames = frames;
+        HWND w = GameWindow();
+        const bool windowHung = w && IsHungAppWindow(w);
+        if (!framesStopped && !windowHung) { hungSince = 0; reports = 0; continue; }
+        const ULONGLONG now = GetTickCount64();
+        if (!hungSince) hungSince = now;
+        const ULONGLONG hung = now - hungSince;
+        if ((reports == 0 && hung >= 15000) || (reports == 1 && hung >= 45000))
+        {
+            char when[160];
+            snprintf(when, sizeof when, "%s s with %s%s%s, at frame %llu", reports == 0 ? "15" : "45", framesStopped ? "no frame ended" : "",
+                     framesStopped && windowHung ? " and " : "", windowHung ? "the window not answering" : "", static_cast<unsigned long long>(frames));
+            LogAllThreadStacks(when);
+            reports++;
+        }
+    }
+}
+
+// First-chance hardware faults (access violation, stack overrun, illegal instruction, divide by zero), the first 16 of the
+// process, as module+offset with the log flushed: a fault the game's own handler turns into a silent exit still names its
+// place. Language exceptions (C++, LuaJIT's error unwinding) are not faults and are not looked at.
+static LONG CALLBACK LogFault(EXCEPTION_POINTERS* info)
+{
+    static std::atomic<int> logged{ 0 };
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    const bool fault = code == EXCEPTION_ACCESS_VIOLATION || code == 0xC0000409 /* stack buffer overrun */ || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+                       code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374 /* heap corruption */;
+    if (!fault || InUnwind() || logged.fetch_add(1) >= 16) return EXCEPTION_CONTINUE_SEARCH;
+    void* at = info->ExceptionRecord->ExceptionAddress;
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(at), &m) && m)
+        GetModuleFileNameA(m, name, MAX_PATH);
+    const ULONG_PTR* p = info->ExceptionRecord->ExceptionInformation;
+    Log("fault 0x%08lX at %s+%llX (access %llu at %llX), thread %lu", code, PathTail(name),
+        static_cast<unsigned long long>(static_cast<uint8_t*>(at) - reinterpret_cast<uint8_t*>(m)),
+        static_cast<unsigned long long>(info->ExceptionRecord->NumberParameters > 0 ? p[0] : 0),
+        static_cast<unsigned long long>(info->ExceptionRecord->NumberParameters > 1 ? p[1] : 0), GetCurrentThreadId());
+    // the callers, unwound from the fault's context with the x64 unwind tables; a stack pointer that leads nowhere readable
+    // gives none
+    constexpr int Callers = 12;
+    CONTEXT ctx = *info->ContextRecord;
+    DWORD64 rips[Callers + 1];   // the fault's own address first
+    DWORD64 low = 0, high = 0;
+    const int frames = ReadableRange(ctx.Rsp, low, high) ? UnwindWithin(ctx, low, high, rips, int(std::size(rips))) : 0;
+    char line[1024];
+    size_t used = 0;
+    for (int frame = 1; frame < frames; frame++)
+    {
+        HMODULE caller = nullptr;
+        char callerName[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(rips[frame]), &caller) && caller)
+            GetModuleFileNameA(caller, callerName, MAX_PATH);
+        const int w = snprintf(line + used, sizeof line - used, " %s+%llX", PathTail(callerName),
+                               static_cast<unsigned long long>(rips[frame] - reinterpret_cast<DWORD64>(caller)));
+        if (w <= 0 || size_t(w) >= sizeof line - used) break;
+        used += size_t(w);
+    }
+    if (used) Log("fault callers:%s", line);
+    if (const G64Core* c = g_core.load()) c->LogFlush();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name));
 
 // The profiler of the renderer (g64render.dll) is the core's, once both are there.
@@ -3323,6 +3764,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&ConnectCoreThread), &ref))
             if (HANDLE t = CreateThread(nullptr, 0, ConnectCoreThread, ref, 0, nullptr)) CloseHandle(t);
         TraceLoggingRegister(g_tl);
+        AddVectoredExceptionHandler(1, LogFault);
         if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
         redirect::Arm(g_dir, OptionOn, Log);
         TelemetryOpen();
@@ -3336,6 +3778,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (!OptionOn("jit_coverage")) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
             if (!OptionOn("lua_pairs_order")) { NewVmPairsOrder(false); Log("lua_vm: pairs() order changes with every start (lua_pairs_order=0)"); }
         }
+        if (OptionOn("mod_materialsystem")) StartVideoLabelsForOurMaterialSystem();
         if (OptionOn("shaderapi_d3d12"))
         {
             // the material system gets the native D3D12 shader API (sa12/, in g64render.dll); shaderapidx9 if no D3D12 device can be made
@@ -3354,8 +3797,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
                     if (serving && g_tm) g_tm->header.renderer = telemetry::RendererD3D12;
                     if (serving) profiler::SetRenderThreadSource(Sa12PresentThread);
                     Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
-                    static std::atomic<bool> labels{ false };
-                    if (ok && !labels.exchange(true)) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));
+                    if (ok) StartVideoLabels();
                 }, [](const char* line) { Log("%s", line); }, why, sizeof why))
                 Log("shaderapi_d3d12: %s", why);
             else Log("shaderapi_d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
@@ -3386,6 +3828,12 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             else Log("d3d9 layer: not possible in this game: %s (start it with: gthruster64 launch)", why);
         }
         CloseHandle(CreateThread(nullptr, 0, Main, nullptr, 0, nullptr));
+        HMODULE pinnedSelf;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&HangWatch), &pinnedSelf))
+        {
+            CloseHandle(CreateThread(nullptr, 0, HangWatch, nullptr, 0, nullptr));
+            CloseHandle(CreateThread(nullptr, 0, SlowFrameWatch, nullptr, 0, nullptr));
+        }
     }
     return TRUE;
 }

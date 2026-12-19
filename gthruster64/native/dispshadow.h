@@ -23,6 +23,7 @@
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -42,6 +43,15 @@ inline const uint16_t StrideOff[12] = { 0x158, 0x164, 0x168, 0x170, 0x174, 0x178
 constexpr int NPtr = 11;   // pos, normal, colour, texcoord 0-7
 
 inline unsigned char* g_engine;
+
+// What the step was given since the game started: decals, their fragments, vertices. The game thread is the only writer, so
+// each is a plain load and store; the shadow report (gthruster64_dll.cpp) reads them and takes differences.
+inline std::atomic<uint64_t> g_decals{0}, g_fragments{0}, g_vertices{0};
+
+inline void Count(std::atomic<uint64_t>& total, uint64_t more)
+{
+    total.store(total.load(std::memory_order_relaxed) + more, std::memory_order_relaxed);
+}
 
 template <class T> inline T& At(void* p, size_t off) { return *reinterpret_cast<T*>(static_cast<char*>(p) + off); }
 
@@ -68,6 +78,7 @@ inline int Fast(char* mb, uint16_t decal, int first)
     int icur = At<int>(mb, MbIndexCur), imax = At<int>(mb, MbIndexMax);
     bool wroteIndex = false;
     intptr_t written = 0;
+    uint64_t fragments = 0;
 
     const __m128 zero = _mm_setzero_ps(), lim = _mm_set_ss(*reinterpret_cast<const float*>(en + Rva255));
     // Texture coordinates: s * size + origin for both axes in one packed multiply and add
@@ -91,8 +102,24 @@ inline int Fast(char* mb, uint16_t decal, int first)
     };
 
     char* frags = *reinterpret_cast<char**>(en + RvaFragments);
+    // Each fragment's vertices are an allocation of their own, so the walk misses the cache about once per fragment
+    // (110 fragments per decal measured, docs/known-issues.md). A second cursor runs Ahead fragments in front and asks
+    // for their vertices early; it reads only fragment records the walk reads anyway.
+    constexpr int Ahead = 6;
+    uint16_t ahead = frag;
+    const auto fetchAhead = [&]
+    {
+        if (ahead == 0xFFFF) return;
+        char* record = frags + size_t(ahead) * 0x18;
+        const char* vertices = At<char*>(record, 8);
+        _mm_prefetch(vertices, _MM_HINT_T0);
+        _mm_prefetch(vertices + 64, _MM_HINT_T0);
+        ahead = At<uint16_t>(record, 0x12);
+    };
+    for (int i = 0; i < Ahead; i++) fetchAhead();
     do
     {
+        fetchAhead();
         char* fr = frags + size_t(frag) * 0x18;
         const char* v = At<char*>(fr, 8);
         const int n = At<int>(fr, 0);
@@ -108,6 +135,7 @@ inline int Fast(char* mb, uint16_t decal, int first)
         vertex(v);
         vertex(v + 0x18);
         written += (n > 2 ? n - 2 : 0) + 2;
+        fragments++;
         first += n;
         frags = *reinterpret_cast<char**>(en + RvaFragments);
         frag = At<uint16_t>(frags + size_t(frag) * 0x18, 0x12);
@@ -125,6 +153,9 @@ inline int Fast(char* mb, uint16_t decal, int first)
     if (vcur > At<int>(mb, MbVertCount)) At<int>(mb, MbVertCount) = vcur;
     At<int>(mb, MbIndexCur) = icur;
     if (wroteIndex) At<int>(mb, MbIndexMax) = imax;
+    Count(g_decals, 1);
+    Count(g_fragments, fragments);
+    Count(g_vertices, static_cast<uint64_t>(written));
     return first;
 }
 

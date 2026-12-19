@@ -619,15 +619,14 @@ inline const std::vector<Feature>& Features()
         { "engine_frame", { "pass_jobs" }, L"New frame loop", L"work done during the frame limit; untested", Group::Engine, false },
 
         { "lookup_cache", { "loading_readahead", "pack_cache" }, L"File caching", L"maps you played load from memory", Group::Files, true },
-        { "mod_filesystem", {}, L"Replace filesystem_stdio.dll", L"our file system with background reads; untested", Group::Files, false },
-        { "mod_datacache", {}, L"Replace datacache.dll", L"needs the file system above; untested", Group::Files, false },
+        { "mod_filesystem", {}, L"Use our filesystem_stdio.dll", L"our file system with background reads; untested", Group::Files, false },
+        { "mod_datacache", {}, L"Use our datacache.dll", L"needs the file system above; untested", Group::Files, false },
 
         { "render_thread", {}, L"Render thread", L"draw calls run on their own thread", Group::Materials, true },
         { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
-        { "mod_materialsystem", {}, L"Replace materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
+        { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
 
-        { "shaderapi_d3d12", {}, L"DirectX 12", L"replaces DirectX 9; unfinished, may not start", Group::Renderer, false },
-        { "mod_shaderapi", {}, L"Replace shaderapidx9.dll", L"DirectX 12 as its own DLL; untested", Group::Renderer, false },
+        { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
         { "gfx_aniso", { "gfx_mip_bias" }, L"Sharper textures", L"16x anisotropic filtering and finer mip levels", Group::Renderer, false },
         { "gfx_aa", {}, L"Anti-aliasing", L"smooth edges, the HUD stays sharp", Group::Renderer, false },
         { "gfx_shadow_res", { "gfx_soft_shadows" }, L"Better flashlight shadows", L"2048-pixel shadow maps with soft edges", Group::Renderer, false },
@@ -637,7 +636,7 @@ inline const std::vector<Feature>& Features()
 
         { "model_staging", {}, L"Faster model building", L"less stutter when models spawn", Group::Models, true },
         { "gfx_gpu_flex", {}, L"Face animation on the GPU", L"flex on the graphics card; needs DirectX 12", Group::Models, false },
-        { "mod_studiorender", {}, L"Replace studiorender.dll", L"our model renderer; needs DirectX 12; untested", Group::Models, false },
+        { "mod_studiorender", {}, L"Use our studiorender.dll", L"our model renderer; needs DirectX 12; untested", Group::Models, false },
 
         { "threaded_bones", {}, L"Threaded animation", L"bone setup on worker threads", Group::Game, true },
         { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },

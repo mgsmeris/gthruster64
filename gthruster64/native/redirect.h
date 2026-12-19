@@ -22,16 +22,15 @@
 // file on another thread can never be handed a module that was mapped without its imports, as it
 // could with LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES).
 //
-// How the loader is hooked: the export tables of kernelbase.dll and kernel32.dll are pointed at
-// small stubs for LoadLibraryA/W and LoadLibraryExA/W. The loader reads an export table when it
-// binds a module's imports, so every module that loads afterwards (launcher.dll, engine.dll,
-// materialsystem.dll, filesystem_stdio.dll, which are the ones that load engine DLLs) calls the
-// hook, and so does GetProcAddress. Code in memory is not patched, so there is no trampoline to
-// build and no prologue to relocate, and disarming writes the old RVAs back. Imports bound before
-// the module armed (gmod_win64.exe's own) are not covered; the exe loads none of these DLLs.
-// Both modules are patched because kernel32's exports are real stubs on current Windows, not
-// forwarders to kernelbase; a forwarder is left alone, and arming checks that every name, looked
-// up in either module, ends at a hook.
+// How the loader is hooked: kernelbase's LoadLibraryExW is where LoadLibraryA, LoadLibraryW and
+// LoadLibraryExA end, under kernel32's names too (those are jumps into kernelbase). Its first
+// instructions are replaced by a jump to the hook, in this process only, and the hook reaches the
+// function itself through a copy of those instructions. Arming checks that a load by each of the
+// eight names arrives at the hook, and refuses when the function starts with code it cannot move.
+// The export tables are left alone: GetProcAddress must keep giving the addresses every process
+// has. A program that starts a thread at LoadLibraryW in another process (the usual way to load a
+// DLL into a child; it happens to the helper processes of the game's HTML menu) would otherwise
+// send the child to code that exists only here.
 //
 // A decision hashes the game files (cached by size and write time) on the thread that asked for
 // the load. The Source engine loads these DLLs from ordinary code, not from a DllMain; if one
@@ -43,6 +42,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -87,12 +87,6 @@ inline constexpr DWORD NotLoadedAsCode = DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBR
 
 enum class Verdict : int { Undecided, Redirect, Refused };
 
-struct Originals
-{
-    decltype(&LoadLibraryExA) loadExA;
-    decltype(&LoadLibraryExW) loadExW;
-};
-
 inline std::atomic<bool> g_armed;
 inline std::atomic<Verdict> g_verdict[Count];
 inline std::wstring g_gameDir;
@@ -100,7 +94,9 @@ inline std::wstring g_hashCache;
 inline std::wstring g_ours[Count];     // full path of each replacement
 inline SwitchFn g_isOn;
 inline LogFn g_log;
-inline Originals g_orig;
+inline decltype(&LoadLibraryExW) g_original;   // LoadLibraryExW without the hook
+inline std::atomic<DWORD> g_probeThread;        // the thread whose loads Arm is counting, 0 when none
+inline int g_probeHits;                         // touched by that thread only
 
 // ---- which request is ours --------------------------------------------------------------
 
@@ -310,147 +306,218 @@ inline void LoadFailed(const wchar_t* request, DWORD error)
         g_log("redirect: %ls refused: %s did not load (error %lu), the game's own file is used", Replacements[i].file, gtl::Narrow(g_ours[i]).c_str(), error);
 }
 
-// ---- the hooks --------------------------------------------------------------------------
+// ---- the hook ---------------------------------------------------------------------------
 
 inline HMODULE WINAPI HookLoadExW(LPCWSTR name, HANDLE file, DWORD flags)
 {
+    if (g_probeThread.load(std::memory_order_relaxed) == GetCurrentThreadId())
+    {
+        g_probeHits++;
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return nullptr;
+    }
     if (const std::wstring* ours = name ? OurFileFor(name, flags) : nullptr)
     {
-        if (HMODULE m = g_orig.loadExW(ours->c_str(), file, flags)) return m;
+        if (HMODULE m = g_original(ours->c_str(), file, flags)) return m;
         LoadFailed(name, GetLastError());
     }
-    return g_orig.loadExW(name, file, flags);
+    return g_original(name, file, flags);
 }
 
-inline HMODULE WINAPI HookLoadW(LPCWSTR name)
+// ---- patching LoadLibraryExW ------------------------------------------------------------
+
+inline constexpr uint8_t JumpIndirect[] = { 0xFF, 0x25, 0, 0, 0, 0 };   // jmp [rip+0]: the address follows
+inline constexpr size_t JumpSize = sizeof JumpIndirect + sizeof(void*);
+inline constexpr uint8_t NearJump = 0xE9;                               // jmp rel32
+inline constexpr size_t NearJumpSize = 1 + sizeof(int32_t);
+inline constexpr uintptr_t NearJumpReach = 0x7FFF0000;
+inline constexpr size_t LongestMovable = 12;   // REX, opcode, ModRM, SIB, 32-bit displacement, 32-bit number
+
+// The block holds the jump to the hook, then the function's first instructions and a jump to the
+// rest of it.
+inline constexpr size_t BlockSize = 64;
+static_assert(JumpSize + (NearJumpSize - 1 + LongestMovable) + JumpSize <= BlockSize);
+
+struct Patch
 {
-    return HookLoadExW(name, nullptr, 0);
-}
-
-// A name that does not fit a path, or does not convert, is not one of ours.
-inline HMODULE LoadAnsi(LPCSTR name, HANDLE file, DWORD flags)
-{
-    wchar_t wide[MAX_PATH];
-    if (name && MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name, -1, wide, MAX_PATH))
-        if (const std::wstring* ours = OurFileFor(wide, flags))
-        {
-            if (HMODULE m = g_orig.loadExW(ours->c_str(), file, flags)) return m;
-            LoadFailed(wide, GetLastError());
-        }
-    return g_orig.loadExA(name, file, flags);
-}
-
-inline HMODULE WINAPI HookLoadExA(LPCSTR name, HANDLE file, DWORD flags) { return LoadAnsi(name, file, flags); }
-inline HMODULE WINAPI HookLoadA(LPCSTR name) { return LoadAnsi(name, nullptr, 0); }
-
-// ---- patching the loader's export tables ------------------------------------------------
-
-struct Hook { const char* name; void* hook; };
-inline const Hook Hooks[] = {
-    { "LoadLibraryA", reinterpret_cast<void*>(&HookLoadA) },
-    { "LoadLibraryW", reinterpret_cast<void*>(&HookLoadW) },
-    { "LoadLibraryExA", reinterpret_cast<void*>(&HookLoadExA) },
-    { "LoadLibraryExW", reinterpret_cast<void*>(&HookLoadExW) },
+    uint8_t* function;    // kernelbase's LoadLibraryExW; null while it is not patched
+    uint64_t oldStart;    // its first eight bytes
+    uint64_t newStart;    // the same with the jump in front
 };
-inline constexpr size_t HookCount = std::size(Hooks);
+inline Patch g_patch;
 
-// A stub is "jmp [rip+0]" followed by the hook's address, in a 16-byte slot.
-inline constexpr uint8_t StubJump[] = { 0xFF, 0x25, 0, 0, 0, 0 };
-inline constexpr size_t StubSize = 16;
-inline constexpr size_t StubBlockSize = StubSize * HookCount;
-static_assert(sizeof StubJump + sizeof(void*) <= StubSize);
+// The length of the instruction at `code` when it is of a kind functions begin with and runs the
+// same from any address; 0 for everything else.
+inline size_t MovableInstruction(const uint8_t* code)
+{
+    size_t at = 0;
+    if ((code[at] & 0xF0) == 0x40) at++;                // REX
+    const uint8_t opcode = code[at++];
+    if (opcode >= 0x50 && opcode <= 0x57) return at;    // push a register
+    size_t number;
+    switch (opcode)
+    {
+    case 0x89: case 0x8B:    // mov
+    case 0x31: case 0x33:    // xor
+    case 0x85:               // test
+        number = 0;
+        break;
+    case 0x83: number = 1; break;                  // sub and its group with an 8-bit number
+    case 0x81: number = sizeof(int32_t); break;    // and with a 32-bit one
+    default: return 0;
+    }
+    const uint8_t modrm = code[at++];
+    const uint8_t mod = modrm >> 6, rm = modrm & 7;
+    if (mod != 3)
+    {
+        if (rm == 4)
+        {
+            if (mod == 0 && (code[at] & 7) == 5) at += sizeof(int32_t);    // SIB with no base register: an address follows
+            at++;
+        }
+        else if (mod == 0 && rm == 5) return 0;    // relative to the instruction's own address
+        if (mod == 1) at += 1;
+        else if (mod == 2) at += sizeof(int32_t);
+    }
+    return at + number;
+}
 
-struct ExportPatch { DWORD* slot; DWORD oldRva; };
-inline ExportPatch g_patches[2 * HookCount];   // each hook in kernelbase and kernel32
-inline size_t g_patchCount;
+inline uint8_t* AppendJump(uint8_t* at, const void* target)
+{
+    memcpy(at, JumpIndirect, sizeof JumpIndirect);
+    memcpy(at + sizeof JumpIndirect, &target, sizeof target);
+    return at + JumpSize;
+}
 
-// An export RVA is an unsigned 32-bit offset from the module base, so the stubs must lie less
-// than 4 GB above it. One block per module, never freed: a thread may be inside a stub when the
-// redirect is disarmed, and a module that bound its imports while armed keeps calling it.
-inline uint8_t* StubsNear(const uint8_t* base, DWORD imageSize)
+// A near jump reaches 2 GB, so the block lies that close above the function. Never freed: a thread
+// may be inside it when the redirect is disarmed.
+inline uint8_t* BlockNear(const uint8_t* function)
 {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     const uintptr_t step = si.dwAllocationGranularity;
-    const uintptr_t lowest = (reinterpret_cast<uintptr_t>(base) + imageSize + step - 1) & ~(step - 1);
-    const uintptr_t highest = reinterpret_cast<uintptr_t>(base) + MAXDWORD - StubBlockSize;
-    for (uintptr_t at = lowest; at <= highest; at += step)
+    const uintptr_t highest = reinterpret_cast<uintptr_t>(function) + NearJumpReach;
+    uintptr_t at = (reinterpret_cast<uintptr_t>(function) + step) & ~(step - 1);
+    while (at < highest)
     {
-        auto stubs = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(at), StubBlockSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        if (!stubs) continue;
-        for (size_t i = 0; i < HookCount; i++)
-        {
-            memcpy(stubs + i * StubSize, StubJump, sizeof StubJump);
-            memcpy(stubs + i * StubSize + sizeof StubJump, &Hooks[i].hook, sizeof(void*));
-        }
-        DWORD old;
-        if (!VirtualProtect(stubs, StubBlockSize, PAGE_EXECUTE_READ, &old))
-        {
-            VirtualFree(stubs, 0, MEM_RELEASE);
-            return nullptr;
-        }
-        FlushInstructionCache(GetCurrentProcess(), stubs, StubBlockSize);
-        return stubs;
+        MEMORY_BASIC_INFORMATION region;
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &region, sizeof region)) return nullptr;
+        if (region.State == MEM_FREE)
+            if (void* block = VirtualAlloc(reinterpret_cast<void*>(at), BlockSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+                return static_cast<uint8_t*>(block);
+        at = (reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize + step - 1) & ~(step - 1);
     }
     return nullptr;
 }
 
-// An aligned 32-bit store: a thread binding imports at the same time reads the old or the new RVA.
-inline bool WriteSlot(DWORD* slot, DWORD rva)
+// One aligned 64-bit store: a thread entering the function at that moment runs the old start or
+// the new one.
+inline bool WriteStart(uint8_t* function, uint64_t start)
 {
     DWORD old;
-    if (!VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) return false;
-    *slot = rva;
-    VirtualProtect(slot, sizeof *slot, old, &old);
+    if (!VirtualProtect(function, sizeof start, PAGE_EXECUTE_READWRITE, &old)) return false;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(function), LONG64(start));
+    VirtualProtect(function, sizeof start, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), function, sizeof start);
     return true;
 }
 
-// Points the four exports of one module at its stubs; a forwarder is left alone.
-inline bool PatchModule(HMODULE module)
+// Puts the jump to the hook at the start of `function` and sets g_original. False when the
+// function starts with an instruction MovableInstruction does not know, or no memory is to be had
+// near it; nothing is changed then.
+inline bool PatchLoadLibrary(uint8_t* function)
 {
-    auto base = reinterpret_cast<uint8_t*>(module);
-    uint8_t* stubs = StubsNear(base, Headers(base)->OptionalHeader.SizeOfImage);
-    if (!stubs) return false;
-    for (size_t i = 0; i < HookCount; i++)
+    // WriteStart needs the alignment; every function of a Windows DLL has it.
+    if (reinterpret_cast<uintptr_t>(function) % sizeof(uint64_t)) return false;
+    uint8_t* const block = BlockNear(function);
+    if (!block) return false;
+    uint8_t* const original = AppendJump(block, &HookLoadExW);
+    if (function[0] == NearJump)
     {
-        // The table is in the module's own mapped image; it is written through WriteSlot.
-        auto slot = const_cast<DWORD*>(ExportSlot(base, Hooks[i].name));
-        if (!slot) return false;
-        const DWORD old = *slot;
-        if (IsForwarder(base, old)) continue;
-        if (!WriteSlot(slot, DWORD(stubs + i * StubSize - base))) return false;
-        g_patches[g_patchCount++] = { slot, old };
+        // Another program's hook is there already: the copy is its jump, to the same place.
+        int32_t distance;
+        memcpy(&distance, function + 1, sizeof distance);
+        AppendJump(original, function + NearJumpSize + distance);
     }
-    return true;
-}
-
-inline bool JumpsTo(FARPROC code, const void* hook)
-{
-    auto bytes = reinterpret_cast<const uint8_t*>(code);
-    void* target;
-    memcpy(&target, bytes + sizeof StubJump, sizeof target);
-    return !memcmp(bytes, StubJump, sizeof StubJump) && target == hook;
-}
-
-// Every name, looked up in either module (forwarders followed), ends at its hook.
-inline bool AllExportsHooked(HMODULE kernelbase, HMODULE kernel32)
-{
-    for (const Hook& h : Hooks)
-        for (HMODULE m : { kernelbase, kernel32 })
+    else
+    {
+        size_t moved = 0;
+        while (moved < NearJumpSize)
         {
-            FARPROC code = GetProcAddress(m, h.name);
-            if (!code || !JumpsTo(code, h.hook)) return false;
+            const size_t length = MovableInstruction(function + moved);
+            if (!length)
+            {
+                VirtualFree(block, 0, MEM_RELEASE);
+                return false;
+            }
+            moved += length;
         }
+        memcpy(original, function, moved);
+        AppendJump(original + moved, function + moved);
+    }
+    DWORD old;
+    if (!VirtualProtect(block, BlockSize, PAGE_EXECUTE_READ, &old))
+    {
+        VirtualFree(block, 0, MEM_RELEASE);
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), block, BlockSize);
+
+    uint8_t start[sizeof(uint64_t)];
+    memcpy(start, function, sizeof start);
+    const int32_t distance = int32_t(block - (function + NearJumpSize));
+    start[0] = NearJump;
+    memcpy(start + 1, &distance, sizeof distance);
+    Patch patch = { function };
+    memcpy(&patch.oldStart, function, sizeof patch.oldStart);
+    memcpy(&patch.newStart, start, sizeof patch.newStart);
+
+    // The hook can run as soon as the start is written, so its way to the function is set first.
+    g_original = reinterpret_cast<decltype(g_original)>(original);
+    if (!WriteStart(function, patch.newStart))
+    {
+        VirtualFree(block, 0, MEM_RELEASE);
+        return false;
+    }
+    g_patch = patch;
     return true;
 }
 
+// Puts the function's start back. When another program has changed it since, the jump stays and
+// the hook, disarmed, passes every load through.
 inline void Restore()
 {
-    while (g_patchCount)
+    if (!g_patch.function) return;
+    uint64_t now;
+    memcpy(&now, g_patch.function, sizeof now);
+    if (now == g_patch.newStart) WriteStart(g_patch.function, g_patch.oldStart);
+    g_patch = {};
+}
+
+// A load by each LoadLibrary name of kernelbase and of kernel32 arrives at the hook. A name that
+// did not would search the DLL path for the probe's name and find nothing.
+inline bool EveryNameReachesHook(HMODULE kernelbase, HMODULE kernel32)
+{
+    constexpr char probeA[] = "g64-redirect-probe.dll";
+    constexpr wchar_t probeW[] = L"g64-redirect-probe.dll";
+    int expected = 0;
+    g_probeHits = 0;
+    g_probeThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    for (HMODULE module : { kernelbase, kernel32 })
     {
-        const ExportPatch& p = g_patches[--g_patchCount];
-        WriteSlot(p.slot, p.oldRva);
+        const auto loadA = reinterpret_cast<decltype(&LoadLibraryA)>(GetProcAddress(module, "LoadLibraryA"));
+        const auto loadW = reinterpret_cast<decltype(&LoadLibraryW)>(GetProcAddress(module, "LoadLibraryW"));
+        const auto loadExA = reinterpret_cast<decltype(&LoadLibraryExA)>(GetProcAddress(module, "LoadLibraryExA"));
+        const auto loadExW = reinterpret_cast<decltype(&LoadLibraryExW)>(GetProcAddress(module, "LoadLibraryExW"));
+        if (!loadA || !loadW || !loadExA || !loadExW) break;
+        loadA(probeA);
+        loadW(probeW);
+        loadExA(probeA, nullptr, 0);
+        loadExW(probeW, nullptr, 0);
+        expected += 4;
     }
+    g_probeThread.store(0, std::memory_order_relaxed);
+    return expected == 8 && g_probeHits == expected;
 }
 }   // namespace detail
 
@@ -459,8 +526,8 @@ inline void Restore()
 // Turns the redirect on. moduleDir is the folder of gthruster64-ingame.dll with a trailing
 // slash (<GarrysMod>\gthruster64\); the game folder is its parent. isOn answers the switches,
 // log writes one line. Nothing is hooked when every mod_* switch is 0 or in original mode.
-// The module holding the hooks is pinned, as the export tables point into it for the rest of
-// the process. Returns true when the hooks are in place.
+// The module holding the hook is pinned, as LoadLibraryExW jumps into it for the rest of the
+// process. Returns true when the hook is in place.
 inline bool Arm(const wchar_t* moduleDir, SwitchFn isOn, LogFn log)
 {
     using namespace detail;
@@ -503,12 +570,18 @@ inline bool Arm(const wchar_t* moduleDir, SwitchFn isOn, LogFn log)
     }
 
     HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll"), kernel32 = GetModuleHandleW(L"kernel32.dll");
-    g_orig = { reinterpret_cast<decltype(g_orig.loadExA)>(GetProcAddress(kernelbase, "LoadLibraryExA")),
-               reinterpret_cast<decltype(g_orig.loadExW)>(GetProcAddress(kernelbase, "LoadLibraryExW")) };
-    if (!g_orig.loadExA || !g_orig.loadExW || !PatchModule(kernelbase) || !PatchModule(kernel32) || !AllExportsHooked(kernelbase, kernel32))
+    const auto function = reinterpret_cast<uint8_t*>(GetProcAddress(kernelbase, "LoadLibraryExW"));
+    if (!function || !PatchLoadLibrary(function))
+    {
+        char start[3 * 16 + 1] = "not found";
+        for (size_t i = 0; function && i < 16; i++) snprintf(start + 3 * i, 4, "%02X ", function[i]);
+        log("redirect: LoadLibraryExW could not be hooked (it starts with %s), not armed", start);
+        return false;
+    }
+    if (!EveryNameReachesHook(kernelbase, kernel32))
     {
         Restore();
-        log("redirect: the loader's export tables could not be changed, not armed");
+        log("redirect: a LoadLibrary name does not end in LoadLibraryExW on this Windows, not armed");
         return false;
     }
     g_armed.store(true, std::memory_order_release);
@@ -516,7 +589,7 @@ inline bool Arm(const wchar_t* moduleDir, SwitchFn isOn, LogFn log)
     return true;
 }
 
-// Puts the export tables back. A load already inside a hook finishes normally.
+// Takes the hook out. A load already inside it finishes normally.
 inline void Disarm()
 {
     using namespace detail;

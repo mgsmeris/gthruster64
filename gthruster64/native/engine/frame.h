@@ -241,6 +241,8 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
 void Remove();
 
 Stats ReadStats();
+// The Windows id of the thread that runs CEngine::Frame (the game thread), 0 before the first frame. Any thread.
+unsigned long FrameThreadId();
 
 // The window the limiter uses; other waits of the game thread use it too. Null before Install and after Remove.
 IdleWindow* Idle();

@@ -3,6 +3,7 @@
 #include "frame.h"
 #include "patch.h"
 #include <windows.h>
+#include <atomic>
 #include <cstring>
 #include <initializer_list>
 #include <new>
@@ -85,6 +86,7 @@ alignas(IdleWindow) unsigned char g_idleStorage[sizeof(IdleWindow)];
 alignas(FrameLoop) unsigned char g_loopStorage[sizeof(FrameLoop)];
 HANDLE g_timer;
 uint64_t g_engineFrames;                   // frames left to the engine's own function
+std::atomic<unsigned long> g_frameThread;  // the Windows id of the thread that runs CEngine::Frame
 
 // The wait on a high-resolution timer, so the sleep ends when asked (Sleep rounds up to the
 // system tick). Falls back to Sleep where the timer is unavailable.
@@ -139,6 +141,7 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
 // The hook's target, for every call of CEngine::Frame. The dedicated server keeps its own limiter.
 void EngineFrame(void* engine)
 {
+    g_frameThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
     if (!g_loop || *(g_calls.base + RvaDedicated)) { g_original(engine); return; }
     const auto gate = *reinterpret_cast<const unsigned char* const*>(g_calls.base + RvaFsDiagnosticGate);
     if (FileSystemDiagnosticOn(gate)) { g_engineFrames++; g_original(engine); return; }
@@ -225,6 +228,8 @@ void Remove()
     if (g_loop) g_loop->Shutdown();
     // the stub block stays: a thread may be inside EngineFrame or the trampoline
 }
+
+unsigned long FrameThreadId() { return g_frameThread.load(std::memory_order_relaxed); }
 
 Stats ReadStats()
 {

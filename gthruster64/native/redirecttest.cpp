@@ -181,7 +181,7 @@ void CaseRedirect(const Folders& f)
     Check(BuildGame(f), "game folder built");
     Start(AllSwitches());
     Check(ArmFor(f), "armed");
-    Check(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW") != before, "kernel32 export points at the hook");
+    Check(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW") == before, "kernel32's LoadLibraryW is the address every process has");
     Check(AllLoad(f, OurFake), "all five DLLs: our file through LoadLibraryW/A and LoadLibraryExW/A, from the game's path");
     SetDllDirectoryW(f.stock.c_str());
     int bare = 0;
@@ -194,7 +194,6 @@ void CaseRedirect(const Folders& f)
     Check(WhichLoads(Call::LoadExW, gtl::Join(f.ours, Names[1])) == OurFake, "our own path loads as itself");
 
     redirect::Disarm();
-    Check(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW") == before, "disarm puts the export back");
     Check(AllLoad(f, StockFake), "after disarm every DLL loads from the game folder");
 }
 
