@@ -53,13 +53,29 @@ private:
     void dumpMaterials(bool) override { system_.DebugPrintUsedMaterials(nullptr, true); }
     void dumpTextures() override { system_.DebugPrintUsedTextures(); }
     bool hdrEnabled() override { return false; }
-    int hwMorphMemoryBytes() override { return system_.backend() ? system_.backend()->morphs().hardwareMemoryBytes() : 0; }
+    int hwMorphMemoryBytes() override { return system_.live() ? system_.live()->morphs().hardwareMemoryBytes() : 0; }
     void resetTextureLodOverrides() override {}
     void saveTextureLodOverrides() override {}
 
     MaterialSystem& system_;
     MaterialConsole console_;
 };
+
+// Stock 0x180025700: every "ConVar.<name>" entry the device manager recommends for the dx level goes into that console variable. A
+// value given on the command line stays unless `forceAll`.
+void MaterialSystem::applyRecommendedSettings(bool forceAll) {
+    if (!console_ || !deviceMgr_) return;
+    KeyValues* tree = NewKeyValues("config");
+    if (GetRecommendedConfigurationInfo(config_.dxSupportLevel, tree)) {
+        const std::vector<KeyValueText> values = TextValues(*tree);
+        std::vector<DxSupportEntry> entries;
+        entries.reserve(values.size());
+        for (const KeyValueText& value : values) entries.push_back({value.key, value.value});
+        console_->console().applyDxSupport(entries, forceAll);
+        Note("ModInit: %zu recommended settings for dx level %d read", entries.size(), config_.dxSupportLevel);
+    }
+    DeleteKeyValues(tree);
+}
 
 int MaterialSystem::consoleInt(const char* name, int fallback) const {
     const ConVar* var = console_ ? console_->console().find(name) : nullptr;
@@ -71,14 +87,35 @@ float MaterialSystem::consoleFloat(const char* name, float fallback) const {
     return var ? var->getFloat() : fallback;
 }
 
+ToneMapSettings MaterialSystem::toneMapSettings() const {
+    const ToneMapSettings defaults;
+    return {consoleFloat("mat_hdr_manual_tonemap_rate", defaults.rate), consoleInt("mat_tonemap_algorithm", defaults.algorithm),
+            consoleFloat("mat_accelerate_adjust_exposure_down", defaults.accelerateDown)};
+}
+
+void MaterialSystem::setConsole(const char* name, int value) {
+    if (ConVar* var = console_ ? console_->console().find(name) : nullptr) var->SetValue(value);
+}
+
+void MaterialSystem::setConsole(const char* name, float value) {
+    if (ConVar* var = console_ ? console_->console().find(name) : nullptr) var->SetValue(value);
+}
+
 MaterialSystem::MaterialSystem() = default;
 MaterialSystem::~MaterialSystem() = default;   // here, where SystemConsole is complete
 
 void MaterialSystem::registerConsole() {
-    if (!cvar_ || console_) return;
-    ConVar::setCvar(cvar_);
-    console_ = std::make_unique<SystemConsole>(*this);
-    console_->console().registerAll(cvar_);
+    if (!cvar_) return;
+    if (!console_) {
+        ConVar::setCvar(cvar_);
+        console_ = std::make_unique<SystemConsole>(*this);
+    }
+    console_->console().registerAll(cvar_);   // again after a Disconnect took them out
+}
+
+// As stock, whose console variables leave with Disconnect: a DLL unloaded after this one walks the console's list.
+void MaterialSystem::unregisterConsole() {
+    if (console_) console_->console().unregisterAll();
 }
 
 std::string MaterialSystem::resolveAlias(const char* name) const {
@@ -141,11 +178,11 @@ void MaterialSystem::DebugPrintUsedMaterials(const char* searchSubString, bool v
 }
 
 void MaterialSystem::DebugPrintUsedTextures() {
-    if (backend_) Warn("%zu textures\n", backend_->textures().textureCount());
+    if (live()) Warn("%zu textures\n", live()->textures().textureCount());
 }
 
-void MaterialSystem::ToggleSuppressMaterial(char const*) {}
-void MaterialSystem::ToggleDebugMaterial(char const*) {}
+void MaterialSystem::ToggleSuppressMaterial(char const*) { G64_UNIMPLEMENTED(); }
+void MaterialSystem::ToggleDebugMaterial(char const*) { G64_UNIMPLEMENTED(); }
 bool MaterialSystem::UsingFastClipping() { return hardware_ && hardware_->UseFastClipping(); }
 int MaterialSystem::StencilBufferBits() { return hardware_ ? hardware_->StencilBufferBits() : 0; }
 
@@ -186,7 +223,7 @@ void MaterialSystem::CacheUsedMaterials() {
 }
 
 void MaterialSystem::ReloadTextures() {
-    if (backend_) backend_->textures().releaseUnusedHandles();
+    if (live()) live()->textures().releaseUnusedHandles();
 }
 
 void MaterialSystem::ReloadMaterials(const char* subString) {
@@ -263,19 +300,26 @@ int MaterialSystem::GetNumMaterials() const { return backend_ ? static_cast<int>
 void MaterialSystem::SetAsyncTextureLoadCache(void*) {}
 
 ITexture* MaterialSystem::FindTexture(char const* textureName, const char* textureGroupName, bool, int additionalCreationFlags) {
-    if (!backend_) return nullptr;
-    return backend_->textures().services().load(resolveAlias(textureName).c_str(), textureGroupName ? textureGroupName : "",
+    if (!live()) {
+        Warn("Texture %s asked for before the device exists\n", textureName ? textureName : "");
+        return nullptr;
+    }
+    return live()->textures().services().load(resolveAlias(textureName).c_str(), textureGroupName ? textureGroupName : "",
                                                 additionalCreationFlags);
 }
 
-bool MaterialSystem::IsTextureLoaded(char const* textureName) const { return backend_ && backend_->textures().isLoaded(resolveAlias(textureName).c_str()); }
+bool MaterialSystem::IsTextureLoaded(char const* textureName) const { return live() && live()->textures().isLoaded(resolveAlias(textureName).c_str()); }
 bool MaterialSystem::TextureExistsByName(const char* name) { return tail_ && tail_->textureExistsByName(name); }
 
 ITexture* MaterialSystem::CreateProceduralTexture(const char* textureName, const char* textureGroupName, int width, int height, ImageFormat format,
                                                   int flags) {
-    return backend_ ? backend_->textures().createProcedural(textureName, textureGroupName ? textureGroupName : kProceduralGroup, width, height,
-                                                                  format, static_cast<uint32_t>(flags))
-                    : nullptr;
+    ITexture* texture = live() ? live()->textures().createProcedural(textureName, textureGroupName ? textureGroupName : kProceduralGroup, width,
+                                                                     height, format, static_cast<uint32_t>(flags))
+                               : nullptr;
+    if (!texture)
+        Warn("Procedural texture %s (%dx%d, format %d) not made%s\n", textureName ? textureName : "", width, height, static_cast<int>(format),
+             live() ? "" : ": no device yet");
+    return texture;
 }
 
 ITexture* MaterialSystem::CreateTextureFromBits(int width, int height, int mips, ImageFormat format, int srcBufferSize, byte* srcBits) {
@@ -284,7 +328,7 @@ ITexture* MaterialSystem::CreateTextureFromBits(int width, int height, int mips,
 
 ITexture* MaterialSystem::CreateNamedTextureFromBitsEx(const char* name, const char* textureGroupName, int width, int height, int mips, ImageFormat format,
                                                        int srcBufferSize, byte* srcBits, int flags) {
-    return backend_ ? backend_->textures().createFromBits(name, textureGroupName ? textureGroupName : kProceduralGroup, width, height, mips, format,
+    return live() ? live()->textures().createFromBits(name, textureGroupName ? textureGroupName : kProceduralGroup, width, height, mips, format,
                                                           srcBits, static_cast<size_t>(srcBufferSize), static_cast<uint32_t>(flags))
                     : nullptr;
 }
@@ -300,7 +344,7 @@ ITexture* MaterialSystem::CreateRenderTargetTexture(int width, int height, Rende
 
 ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format,
                                                            MaterialRenderTargetDepth_t depth, unsigned int textureFlags, unsigned int renderTargetFlags) {
-    if (!backend_) return nullptr;
+    if (!live()) return nullptr;
     RenderTargetRequest request;
     request.width = width;
     request.height = height;
@@ -309,7 +353,7 @@ ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx(const char* name, int
     request.depthMode = depth;
     request.textureFlags = textureFlags;
     request.renderTargetFlags = renderTargetFlags;
-    return backend_->textures().createRenderTarget(name, kRenderTargetGroup, request);
+    return live()->textures().createRenderTarget(name, kRenderTargetGroup, request);
 }
 
 ITexture* MaterialSystem::CreateNamedRenderTargetTexture(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format,
@@ -326,17 +370,32 @@ ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx2(const char* name, in
 
 void MaterialSystem::AddTextureAlias(const char* alias, const char* realName) { textureAliases_[lowered(alias)] = realName; }
 void MaterialSystem::RemoveTextureAlias(const char* alias) { textureAliases_.erase(lowered(alias)); }
-void MaterialSystem::SetExcludedTextures(const char*) {}
-void MaterialSystem::UpdateExcludedTextures() {}
+void MaterialSystem::SetExcludedTextures(const char*) { G64_UNIMPLEMENTED(); }
+void MaterialSystem::UpdateExcludedTextures() { G64_UNIMPLEMENTED(); }
 bool MaterialSystem::SupportsShadowDepthTextures() { return api_ && api_->SupportsShadowDepthTextures(); }
 ImageFormat MaterialSystem::GetShadowDepthTextureFormat() { return api_ ? api_->GetShadowDepthTextureFormat() : IMAGE_FORMAT_UNKNOWN; }
 bool MaterialSystem::SupportsFetch4() { return hardware_ && hardware_->SupportsFetch4(); }
-bool MaterialSystem::SupportsCSAAMode(int, int) { return false; }
+bool MaterialSystem::SupportsCSAAMode(int numSamples, int qualityLevel) { return api_ && api_->SupportsCSAAMode(numSamples, qualityLevel); }
 ImageFormat MaterialSystem::GetNullTextureFormat() { return api_ ? api_->GetNullTextureFormat() : IMAGE_FORMAT_UNKNOWN; }
 
 // ---- lightmaps
 
-void MaterialSystem::BeginLightmapAllocation() { if (backend_) backend_->lightmapSystem().beginAllocation(); }
+// As stock (0x29080): after the pages and the layout start over, every material's lightmap page range and white-lightmap mark are
+// reset (0x2e5e0) and every material is numbered in dictionary order (0x2d140). The engine sorts the world's surfaces by that
+// number before it allocates, so the surfaces of one material come together. With every material at 0 the sort kept them
+// apart and each change of material started a sort id of its own: 25067 on rp_paralake_city_v6 against stock's 2943.
+void MaterialSystem::BeginLightmapAllocation() {
+    if (!backend_) return;
+    backend_->lightmapSystem().beginAllocation();
+    constexpr int kNoPageYet = 9999;
+    int enumerationId = 0;
+    forEachMaterial([](Material& material, void* context) {
+        material.SetMinLightmapPageID(kNoPageYet);
+        material.SetMaxLightmapPageID(-kNoPageYet);
+        material.SetNeedsWhiteLightmap(false);
+        material.SetEnumerationID((*static_cast<int*>(context))++);
+    }, &enumerationId);
+}
 void MaterialSystem::EndLightmapAllocation() { if (backend_) backend_->lightmapSystem().endAllocation(); }
 
 int MaterialSystem::AllocateLightmap(int width, int height, int offsetIntoLightmapPage[2], IMaterial* material) {
@@ -391,10 +450,10 @@ void MaterialSystem::SetFlag(bool value) { if (tail_) tail_->setFlag(value); }
 // Stock: the current thread's render context answers. On the executor that is the immediate context; anywhere else, in a queued mode,
 // it is the queued context's shadow of what the recorded commands will have set.
 IMaterial* MaterialSystem::GetCurrentMaterial() {
-    if (!backend_) return nullptr;
-    if (backend_->mode() == RenderMode::Immediate || (backend_->queue() && backend_->queue()->onExecutor())) return backend_->immediateContext().GetCurrentMaterial();
-    QueuedRenderContext* queued = backend_->queuedContext();
-    return queued ? queued->GetCurrentMaterial() : backend_->immediateContext().GetCurrentMaterial();
+    if (!live()) return nullptr;
+    if (live()->mode() == RenderMode::Immediate || (live()->queue() && live()->queue()->onExecutor())) return live()->immediateContext().GetCurrentMaterial();
+    QueuedRenderContext* queued = live()->queuedContext();
+    return queued ? queued->GetCurrentMaterial() : live()->immediateContext().GetCurrentMaterial();
 }
 
 int MaterialSystem::GetLightmapPage() { return lightmaps_ ? lightmaps_->currentPage() : LightmapPages::kInvalidPage; }
@@ -412,10 +471,10 @@ int MaterialSystem::GetLightmapHeight(int lightmap) const {
 }
 
 ITexture* MaterialSystem::GetLocalCubemap() {
-    if (!backend_) return nullptr;
-    if (backend_->mode() == RenderMode::Immediate || (backend_->queue() && backend_->queue()->onExecutor())) return backend_->immediateContext().GetLocalCubemap();
-    QueuedRenderContext* queued = backend_->queuedContext();
-    return queued ? queued->GetLocalCubemap() : backend_->immediateContext().GetLocalCubemap();
+    if (!live()) return nullptr;
+    if (live()->mode() == RenderMode::Immediate || (live()->queue() && live()->queue()->onExecutor())) return live()->immediateContext().GetLocalCubemap();
+    QueuedRenderContext* queued = live()->queuedContext();
+    return queued ? queued->GetLocalCubemap() : live()->immediateContext().GetLocalCubemap();
 }
 void MaterialSystem::ForceDepthFuncEquals(bool enable) { if (api_) api_->ForceDepthFuncEquals(enable); }
 MaterialHeightClipMode_t MaterialSystem::GetHeightClipMode() { return heightClip_; }
@@ -426,8 +485,8 @@ bool MaterialSystem::InFlashlightMode() const { return util_ && util_->InFlashli
 bool MaterialSystem::CanUseEditorMaterials() const { return editorMaterials_; }
 const char* MaterialSystem::GetForcedTextureLoadPathID() { return nullptr; }
 ICallQueue* MaterialSystem::GetRenderCallQueue() { return nullptr; }
-void MaterialSystem::UnbindMaterial(IMaterial*) {}
-unsigned long MaterialSystem::GetRenderThreadId() const { return backend_ && backend_->queue() ? backend_->queue()->nativeThreadId() : 0; }
-bool MaterialSystem::DetermineProxyReplacements(IMaterialInternal*, KeyValues*, KeyValues*) { return false; }
+void MaterialSystem::UnbindMaterial(IMaterial*) { G64_UNIMPLEMENTED(); }
+unsigned long MaterialSystem::GetRenderThreadId() const { return live() && live()->queue() ? live()->queue()->nativeThreadId() : 0; }
+bool MaterialSystem::DetermineProxyReplacements(IMaterialInternal*, KeyValues*, KeyValues*) { G64_UNIMPLEMENTED(); return false; }
 
 }   // namespace g64ms

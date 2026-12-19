@@ -1,6 +1,7 @@
 #include "material_var.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,17 @@ constexpr uint8_t kTypeMask = 0x0F;
 constexpr uint8_t kComponentShift = 4;
 constexpr uint8_t kFakeBit = 0x80;
 constexpr float kPi = 3.14159265358979f;
+
+constexpr int kMaxTextureWarnings = 10;
+
+std::atomic<TextureFallbacks*> g_textureFallbacks{nullptr};
+std::atomic<int> g_invalidTextureWarnings{0};
+std::atomic<int> g_notATextureWarnings{0};
+
+// Counts a warning against the limit; false once the limit is reached.
+bool underWarningLimit(std::atomic<int>& count) {
+    return count.load(std::memory_order_relaxed) < kMaxTextureWarnings && count.fetch_add(1, std::memory_order_relaxed) < kMaxTextureWarnings;
+}
 
 bool isBlank(char c) { return c == ' ' || c == '\t'; }
 
@@ -191,7 +203,26 @@ void MaterialVar::changed() {
     if (owner_) owner_->ReportVarChanged(this);
 }
 
-ITexture* MaterialVar::GetTextureValue() { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
+void SetTextureFallbacks(TextureFallbacks* fallbacks) { g_textureFallbacks.store(fallbacks, std::memory_order_release); }
+
+// Stock (CMaterialVar slot 0, 0x26ED0) completes the owning material before it reads the value, so a caller that asks for a
+// texture straight after finding the var gets the loaded texture: the particle system reads its sprite sheet this way. A var that
+// names the environment cubemap answers with the context's local cubemap, and one with no texture with the error texture; stock
+// says so on the console, ten times at most for each case.
+ITexture* MaterialVar::GetTextureValue() {
+    if (owner_) owner_->Precache();
+    TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
+    if (!fallbacks) return storedTexture();
+    if (type() == MATERIAL_VAR_TYPE_TEXTURE) {
+        ITexture* texture = texture_ == kLocalCubemapTexture ? fallbacks->localCubemap() : texture_;
+        if (texture) return texture;
+        if (underWarningLimit(g_invalidTextureWarnings)) Warn("Invalid texture value in CMaterialVar::GetTextureValue\n");
+    } else if (underWarningLimit(g_notATextureWarnings)) {
+        Warn("Requesting texture value from var \"%s\" which is not a texture value (material: %s)\n", GetName(),
+             owner_ ? owner_->GetName() : "NULL material");
+    }
+    return fallbacks->errorTexture();
+}
 
 void MaterialVar::SetFloatValue(float value) {
     if (type() == MATERIAL_VAR_TYPE_FLOAT && m_VecVal[0] == value) return;
@@ -308,9 +339,28 @@ void MaterialVar::GetVecValueInternalCopy(float* values, int count) const {
 }
 
 void MaterialVar::SetTextureValue(ITexture* texture) {
+    if (type() == MATERIAL_VAR_TYPE_TEXTURE && texture_ == texture) return;
     texture_ = texture;
     setType(MATERIAL_VAR_TYPE_TEXTURE);
     changed();
+}
+
+void MaterialVar::assignValue(const MaterialVar& source) {
+    m_intVal = source.m_intVal;
+    std::copy(source.m_VecVal, source.m_VecVal + kVecComponents, m_VecVal);
+    m_typeBits = source.m_typeBits;
+    texture_ = source.texture_;
+    material_ = source.material_;
+    fourccType_ = source.fourccType_;
+    fourccData_ = source.fourccData_;
+    if (!source.m_pStringVal) releaseString();
+    else if (!m_pStringVal || std::strcmp(m_pStringVal, source.m_pStringVal) != 0) storeString(source.m_pStringVal);
+    if (!source.matrix_) {
+        matrix_.reset();
+    } else {
+        if (!matrix_) matrix_ = std::make_unique<VMatrix>();
+        *matrix_ = *source.matrix_;
+    }
 }
 
 IMaterial* MaterialVar::GetMaterialValue() { return type() == MATERIAL_VAR_TYPE_MATERIAL ? material_ : nullptr; }
@@ -328,6 +378,7 @@ void MaterialVar::SetUndefined() {
 }
 
 void MaterialVar::SetMatrixValue(const VMatrix& matrix) {
+    if (type() == MATERIAL_VAR_TYPE_MATRIX && matrix_ && std::memcmp(matrix_.get(), &matrix, sizeof matrix) == 0) return;
     if (!matrix_) matrix_ = std::make_unique<VMatrix>();
     *matrix_ = matrix;
     setType(MATERIAL_VAR_TYPE_MATRIX);
@@ -350,7 +401,8 @@ void MaterialVar::CopyFrom(IMaterialVar* source) {
         case MATERIAL_VAR_TYPE_FLOAT: SetFloatValue(source->GetFloatValueInternal()); break;
         case MATERIAL_VAR_TYPE_STRING: SetStringValue(source->GetStringValue()); break;
         case MATERIAL_VAR_TYPE_VECTOR: SetVecValue(source->GetVecValueInternal(), source->VectorSizeInternal()); break;
-        case MATERIAL_VAR_TYPE_TEXTURE: SetTextureValue(source->GetTextureValue()); break;
+        // Every var of this DLL is a MaterialVar. The stored value is copied, so a var that names the environment cubemap stays one.
+        case MATERIAL_VAR_TYPE_TEXTURE: SetTextureValue(static_cast<MaterialVar*>(source)->storedTexture()); break;
         case MATERIAL_VAR_TYPE_INT: SetIntValue(source->GetIntValueInternal()); break;
         case MATERIAL_VAR_TYPE_FOURCC: {
             uint32_t type = 0;

@@ -35,13 +35,12 @@ RenderBackend::~RenderBackend() {
     parts_.util.setClearBufferQuad(nullptr, nullptr);
 }
 
+// The part without the device: the shader DLLs, the material dictionary and the lightmap pages. The engine's app systems
+// (vguimatsurface's Init) make materials before the video mode is set, which the stock DLL allows; they stay data until
+// the device is attached, when the runtime that initialises their shaders is set.
 std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& parts) {
     std::unique_ptr<RenderBackend> backend(new RenderBackend(parts));
-    backend->stack_ = TextureStack::create(parts.files);
-    if (!backend->stack_) return nullptr;
-
-    backend->shaders_ = std::make_unique<ShaderSystem>(parts.api, parts.shadow, backend->stack_->services(), &parts.hardware, &parts.config,
-                                                       parts.appFactory);
+    backend->shaders_ = std::make_unique<ShaderSystem>(parts.api, parts.shadow, nullptr, &parts.hardware, &parts.config, parts.appFactory);
     for (const std::wstring& path : parts.shaderDlls) {
         std::string error;
         if (!backend->shaders_->loadShaderDll(path, error)) Warn("Could not load a shader DLL: %s\n", error.c_str());
@@ -51,55 +50,73 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
     if (parts.mode != RenderMode::Immediate) backend->dict_->enableStreaming(G64CoreGet());
     static KeyValuesProxyBridge proxyBridge;   // stateless: builds each proxy's tree on demand
     backend->dict_->proxyHost().setBridge(&proxyBridge);
-    backend->immediate_ = std::make_unique<ImmediateContext>(parts.api, parts.device);
-    backend->render_ = std::make_unique<RenderContext>(
-        RenderContextParts{parts.api, parts.device, *backend->immediate_, parts.lightmaps, parts.util, backend->stack_->services(),
-                           &backend->dict_->hiddenMaterial()});
     backend->clearQuad_ = std::make_unique<ClearBufferQuad>(*backend->dict_);
     backend->lightmapSystem_ = std::make_unique<LightmapSystem>(parts.lightmaps, parts.hardware);
-
-    parts.util.setTextures(&backend->stack_->services());
-
     parts.lightmaps.setMonitorGamma(parts.config.m_fMonitorGamma);
     parts.util.setShaderApi(&parts.api);
-    parts.util.setClearBufferQuad(backend->clearQuad_.get(), backend->immediate_.get());
-    parts.util.setRenderTargetSource(backend->render_.get());
-
-    RenderQueueConfig queueConfig;
-    queueConfig.executor = backend->render_.get();
-    queueConfig.maxLead = kQueueLead;
-    queueConfig.threaded = backend->mode_ == RenderMode::QueuedThreaded;
-    backend->queue_ = std::make_unique<RenderQueue>(queueConfig);
-
-    int width = 0, height = 0;
-    parts.device.GetBackBufferDimensions(width, height);
-    backend->queued_ = std::make_unique<QueuedRenderContext>(
-        QueuedContextParts{*backend->queue_, *backend->render_, backend->stack_->services(), width, height});
-
-    backend->runtime_ = std::make_unique<SynchronisedRuntime>(*backend->shaders_, *backend->queue_);
-    backend->dict_->setShaderRuntime(backend->runtime_.get());
-
-    backend->morphRenderer_ = std::make_unique<MorphRenderer>(*backend->render_, *backend->stack_, *backend->dict_);
-    backend->morphs_ = std::make_unique<MorphManager>(*backend->morphRenderer_);
-    backend->morphs_->AllocateTargets();
-    backend->morphs_->AllocateMaterials();
-    backend->render_->setMorphs(backend->morphs_.get());
-    backend->queued_->setMorphs(backend->morphs_.get());
     return backend;
 }
 
-void RenderBackend::beginFrame() {
+// The part that needs the device, once SetMode has made it: the texture stack, the contexts, the render queue and the morph
+// targets. Then the shader runtime, from which on materials initialise their shaders.
+bool RenderBackend::attachDevice() {
+    if (hasDevice()) return true;
+    const RenderBackendParts& parts = parts_;
+    stack_ = TextureStack::create(parts.files);
+    if (!stack_) return false;
+    shaders_->setTextures(&stack_->services());
+    shaders_->setLocalCubemapSource(&parts.util);
+    immediate_ = std::make_unique<ImmediateContext>(parts.api, parts.device);
+    queries_ = std::make_unique<OcclusionQueries>(parts.api);
+    toneMapping_ = std::make_unique<ToneMapping>(parts.hardware, parts.toneMapSettings);
+    // The tone mapping belongs to the context the game calls: this one only in immediate mode.
+    render_ = std::make_unique<RenderContext>(RenderContextParts{parts.api, parts.device, *immediate_, parts.lightmaps, parts.util,
+                                                                 stack_->services(), *queries_, &dict_->hiddenMaterial(),
+                                                                 mode_ == RenderMode::Immediate ? toneMapping_.get() : nullptr,
+                                                                 &parts.hardware});
+
+    parts.util.setTextures(&stack_->services());
+    parts.util.setClearBufferQuad(clearQuad_.get(), immediate_.get());
+    parts.util.setRenderTargetSource(render_.get());
+
+    RenderQueueConfig queueConfig;
+    queueConfig.executor = render_.get();
+    queueConfig.maxLead = kQueueLead;
+    queueConfig.threaded = mode_ == RenderMode::QueuedThreaded;
+    queue_ = std::make_unique<RenderQueue>(queueConfig);
+
+    int width = 0, height = 0;
+    parts.device.GetBackBufferDimensions(width, height);
+    queued_ = std::make_unique<QueuedRenderContext>(QueuedContextParts{*queue_, *render_, stack_->services(), *queries_, *toneMapping_, width, height});
+
+    runtime_ = std::make_unique<SynchronisedRuntime>(*shaders_, *queue_);
+    dict_->setShaderRuntime(runtime_.get());
+
+    morphRenderer_ = std::make_unique<MorphRenderer>(*render_, *stack_, *dict_);
+    morphs_ = std::make_unique<MorphManager>(*morphRenderer_);
+    morphs_->AllocateTargets();
+    morphs_->AllocateMaterials();
+    render_->setMorphs(morphs_.get());
+    queued_->setMorphs(morphs_.get());
+    return true;
+}
+
+void RenderBackend::beginFrame(float frameTime) {
+    if (!hasDevice()) return;
+    toneMapping_->setFrameTime(frameTime);
     stack_->beginFrame();
     if (mode_ == RenderMode::Immediate) render_->beginFrame();
     else queued_->recordBeginFrame();
 }
 
 void RenderBackend::endFrame() {
+    if (!hasDevice()) return;
     if (mode_ == RenderMode::Immediate) render_->endFrame();
     else queued_->recordEndFrame();
 }
 
 void RenderBackend::swapBuffers() {
+    if (!hasDevice()) return;
     if (mode_ == RenderMode::Immediate) {
         render_->present();
         return;
@@ -109,11 +126,20 @@ void RenderBackend::swapBuffers() {
 }
 
 void RenderBackend::flush() {
+    if (!hasDevice()) return;
     if (mode_ != RenderMode::Immediate) queued_->flush();
 }
 
 void RenderBackend::drain() {
+    if (!hasDevice()) return;
     if (mode_ != RenderMode::Immediate) queued_->finish();
+}
+
+void RenderBackend::backBufferResized(int width, int height) {
+    drain();   // the engine's mode change callbacks may have recorded since the caller's drain
+    stack_->onBackBufferResized(width, height);
+    render_->backBufferResized(width, height);
+    queued_->backBufferResized(width, height);
 }
 
 }   // namespace g64ms

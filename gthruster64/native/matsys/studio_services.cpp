@@ -65,8 +65,17 @@ struct StudioServices::Geometry {
 StudioServices::StudioServices() = default;
 StudioServices::~StudioServices() = default;
 
+void StudioServices::setPendingFlush(void (*flush)(void* context), void* context) {
+    pendingFlush_ = flush;
+    pendingFlushContext_ = context;
+}
+
 void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, RenderContext&, MaterialDict& materials) {
     queue_ = &queue;
+    queue.setBeforeWait([](void* self) {
+        auto& services = *static_cast<StudioServices*>(self);
+        if (services.pendingFlush_) services.pendingFlush_(services.pendingFlushContext_);
+    }, this);
     context_ = &context;
     auto document = std::make_unique<VmtDoc>();
     document->parseOwned(std::vector<char>(std::begin(kGlintMaterialDocument), std::end(kGlintMaterialDocument) - 1));
@@ -86,6 +95,7 @@ void StudioServices::detach() {
     pendingBinds_.clear();
     if (glintMaterial_) glintMaterial_->DecrementReferenceCount();
     glintMaterial_ = nullptr;
+    if (queue_) queue_->setBeforeWait(nullptr, nullptr);
     queue_ = nullptr;
     context_ = nullptr;
 }
@@ -239,9 +249,13 @@ void StudioServices::uploadGlintImage(sr::TextureHandle, const uint8_t*) {
 
 // ---- GeometryService
 
+// The studio renderer outlives the renderer at exit: the game unloads its DLL, without Disconnect, after the material system has shut
+// down, and the models it still holds are released from its static destructors. With no queue there is no device either. A geometry
+// made then never becomes resident, and one released then is only its record: its mesh and morphs went with the device.
 sr::GeometryHandle StudioServices::createGeometry(const sr::GeometryDesc& desc, std::vector<uint8_t>&& blob) {
     auto* geometry = new Geometry;
     geometry->desc = desc;
+    if (!queue_) return reinterpret_cast<sr::GeometryHandle>(geometry);
     geometry->blob = std::move(blob);
     queue_->post(&createGeometryOnRenderThread, geometry);
     return reinterpret_cast<sr::GeometryHandle>(geometry);
@@ -252,7 +266,12 @@ bool StudioServices::isResident(sr::GeometryHandle handle) const {
 }
 
 void StudioServices::releaseGeometry(sr::GeometryHandle handle) {
-    queue_->post(&destroyGeometryOnRenderThread, reinterpret_cast<Geometry*>(handle));
+    auto* geometry = reinterpret_cast<Geometry*>(handle);
+    if (!queue_) {
+        delete geometry;
+        return;
+    }
+    queue_->post(&destroyGeometryOnRenderThread, geometry);
 }
 
 void StudioServices::createGeometryOnRenderThread(void* executor, void* argument) {

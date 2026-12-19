@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -212,6 +213,40 @@ int main(int argc, char** argv) {
     sr::RenderFront& front = *services->front;
     sr::GeometryService& geometryService = *services->geometry;
     check(front.recordsAsynchronously(), "the renderer's front records asynchronously");
+
+    // A slot reserved but not yet filled when the game thread makes a synchronous call (the static-prop map load: a model
+    // batch still open, then a call that waits for the render thread, such as ReadPixels): the queue must have the drawer fill it first, or the render thread
+    // waits for the slot while the game thread waits for the render thread.
+    {
+        struct Pending {
+            sr::RenderFront* front;
+            sr::OrderedSlot slot;
+            int flushes;
+        } pending{&front, front.reserveOrdered(), 0};
+        front.setPendingFlush([](void* context) {
+            auto& p = *static_cast<Pending*>(context);
+            ++p.flushes;
+            if (!p.slot) return;
+            p.front->closeSubStream(p.front->openSubStream(p.slot));
+            p.slot = {};
+        }, &pending);
+        std::atomic<bool> done{false};
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        std::thread watchdog([&] {
+            for (int i = 0; i < 200 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!done.load()) {
+                std::printf("  FAIL: a synchronous call with an unfilled studio slot hangs\n");
+                std::fflush(stdout);
+                ExitProcess(1);
+            }
+        });
+        unsigned char pixel[4] = {};
+        ctx->ReadPixels(0, 0, 1, 1, pixel, IMAGE_FORMAT_RGBA8888);
+        done = true;
+        watchdog.join();
+        front.setPendingFlush(nullptr, nullptr);
+        check(pending.flushes >= 1 && !pending.slot, "a synchronous call has the drawer fill its open slots before it waits");
+    }
 
     g64ms::IMaterial* flat = system->FindMaterial("g64test/flat", "Other textures", true, nullptr);
     check(flat && !flat->IsErrorMaterial(), "the flat test material loads");

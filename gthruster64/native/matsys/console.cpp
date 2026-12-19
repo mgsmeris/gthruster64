@@ -120,6 +120,7 @@ void MaterialConsole::registerOne(ConCommandBase* object) {
 
 bool MaterialConsole::registerAll(ICvar* cvar) {
     if (!cvar) return false;
+    if (registered_) return true;
     cvar_ = cvar;
     active_ = this;
     ConVar::setCvar(cvar);

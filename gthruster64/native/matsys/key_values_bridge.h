@@ -8,6 +8,8 @@
 // layout check against it.
 #pragma once
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "material_proxies.h"
 #include "vmt.h"
@@ -22,6 +24,16 @@ std::unique_ptr<VmtDoc> VmtFromKeyValues(KeyValues& root);
 // Frees a tree the caller handed over: the material system owns it from the call on (stock: CMaterial keeps it, and
 // FindProceduralMaterial deletes it when the material exists).
 void DeleteKeyValues(KeyValues* tree);
+
+// A new, empty tree for an interface that fills one in (GetRecommendedConfigurationInfo). Freed with DeleteKeyValues.
+KeyValues* NewKeyValues(const char* name);
+
+// The direct values of a tree as text, in order; sections are left out.
+struct KeyValueText {
+    std::string key;
+    std::string value;
+};
+std::vector<KeyValueText> TextValues(KeyValues& tree);
 
 // Builds and frees the tree a proxy's Init reads from a node of a document.
 class KeyValuesProxyBridge final : public ProxyKeyValuesBridge {

@@ -12,6 +12,25 @@
 
 namespace g64ms {
 
+// The texture value a material's $envmap "env_cubemap" holds (stock materialsystem.dll 0x49FE0): not a texture; binding it
+// binds the context's local cubemap. Nothing may reference count or read it.
+inline ITexture* const kLocalCubemapTexture = reinterpret_cast<ITexture*>(intptr_t{-1});
+
+// The textures IMaterialVar::GetTextureValue answers with when the var holds none of its own (stock 0x180026ED0): the local cubemap
+// for a var that names the environment cubemap, the error texture for anything else. The shader DLL and the client use the result
+// without a check. Both are called on whichever thread reads the value.
+class TextureFallbacks {
+public:
+    virtual ITexture* localCubemap() = 0;
+    virtual ITexture* errorTexture() = 0;
+
+protected:
+    ~TextureFallbacks() = default;
+};
+// The material system gives them once its device exists and takes them away (null) before the device goes, with no other thread
+// drawing at either moment. Without them GetTextureValue returns the stored value.
+void SetTextureFallbacks(TextureFallbacks* fallbacks);
+
 // What a value written in a .vmt looks like when it is a vector: "[ 1 2 3 ]", "{ 255 0 0 }" (divided by 255).
 enum class VectorParse : uint8_t { Vector, NotAVector, Error };
 VectorParse ParseVectorValue(const char* text, float out[4], int& count);
@@ -30,8 +49,14 @@ public:
     static std::unique_ptr<MaterialVar> FromVmtNode(const VmtDoc& doc, uint32_t node, IMaterialInternal* owner);
 
     void setOwner(IMaterialInternal* owner) { owner_ = owner; }
+    // Takes the whole value of `source` (type, numbers, string, texture, material, matrix, FourCC) and reports no change: for a
+    // copy without an owner. The string and matrix storage this var already has is reused.
+    void assignValue(const MaterialVar& source);
 
     ITexture* GetTextureValue() override;
+    // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
+    // kLocalCubemapTexture for "env_cubemap".
+    ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
     const char* GetName() const override { return name_.c_str(); }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }
     void SetFloatValue(float value) override;

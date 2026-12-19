@@ -25,18 +25,28 @@ class IShaderShadow;
 
 namespace g64ms {
 
+class ShaderUtil;
+
 class ShaderSystem final : public MaterialShaderRuntime {
 public:
     // `hardwareConfig` and `systemConfig` are the objects the shader DLLs receive for MaterialSystemHardwareConfig012
     // and VMaterialSystemConfig002; `parentFactory` answers everything else they ask for (VEngineCvar004), may be null.
-    ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServices& textures, void* hardwareConfig,
+    // `textures` may be null until the device exists (setTextures): the shader DLLs load and the materials are made before it;
+    // a shader is first initialised, and so a texture first loaded, once the runtime is set, after the device.
+    ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServices* textures, void* hardwareConfig,
                  void* systemConfig, CreateInterfaceFn parentFactory);
     ~ShaderSystem();
     ShaderSystem(const ShaderSystem&) = delete;
     ShaderSystem& operator=(const ShaderSystem&) = delete;
+    void setTextures(TextureServices* textures) { textures_ = textures; }
+    // Where the context's local cubemap (BindLocalCubemap) is read when a material's $envmap is env_cubemap.
+    void setLocalCubemapSource(const ShaderUtil* util) { localCubemapSource_ = util; }
 
     // The factory handed to shader DLLs. One ShaderSystem per process serves it.
     CreateInterfaceFn factory() const;
+    // The factory's own names only, without the parent: what the material system serves to the app systems, whose factory
+    // is that parent (a name nobody serves would go round between the two).
+    void* ownInterface(const char* name) const;
 
     // Loads a shader DLL and adds its shaders to the catalog. False with `error` set on failure.
     bool loadShaderDll(const std::wstring& path, std::string& error);
@@ -67,7 +77,8 @@ private:
 
     IShaderAPI& api_;
     IShaderShadow& shadow_;
-    TextureServices& textures_;
+    TextureServices* textures_;
+    const ShaderUtil* localCubemapSource_ = nullptr;
     void* hardwareConfig_;
     void* systemConfig_;
     CreateInterfaceFn parentFactory_;

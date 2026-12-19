@@ -41,6 +41,8 @@ struct QueuedContextParts {
     RenderQueue& queue;
     RenderContext& executor;       // what the queue's executor pointer is
     TextureServices& textures;
+    OcclusionQueries& queries;
+    ToneMapping& toneMapping;
     int backBufferWidth = 0;
     int backBufferHeight = 0;
 };
@@ -59,6 +61,13 @@ public:
     void flush() { queue_.publishPartial(); }
     // Waits until the render thread executed everything recorded.
     void finish() { queue_.drain(); }
+    // The back buffer has a new size: GetWindowSize answers with it and the render target stack starts again from it. Between
+    // frames, on the game thread.
+    void backBufferResized(int width, int height) {
+        backWidth_ = width;
+        backHeight_ = height;
+        targets_.reset(width, height);
+    }
 
     // The frame bracket of IMaterialSystem (BeginFrame, EndFrame, SwapBuffers) as commands of the frame being recorded.
     void recordBeginFrame();
@@ -302,6 +311,8 @@ private:
     RenderQueue& queue_;
     RenderContext& executor_;
     TextureServices& textures_;
+    OcclusionQueries& queries_;
+    ToneMapping& toneMapping_;
 
     sa12::Transforms transforms_;
     RenderTargetStack targets_;
@@ -331,7 +342,7 @@ private:
     unsigned char fogColour_[3] = {};
     bool flashlightMode_ = false;
     int heightClipMode_ = 0;
-    Vector toneMappingScale_ = Vector(1.0f, 1.0f, 1.0f);
+    bool clippingEnabled_ = true;
     static constexpr int kRenderingParameters = 20;
 
     std::unique_ptr<QueuedMesh> dynamicMesh_;

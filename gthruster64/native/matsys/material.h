@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "diag.h"
 #include "gmod/imaterial.h"
 #include "material_loader.h"
 #include "material_proxies.h"
@@ -17,10 +18,15 @@
 #include "shader_catalog.h"
 #include "vmt.h"
 
+namespace g64tex::gmod {
+class ITexture;
+}
+
 namespace g64ms {
 
 class MaterialDict;
 class VarBlock;
+class VarBlockPool;
 
 // The conditional prefixes of a key ("gpu>=2?$detail") are decided by the machine, not by the file.
 struct MaterialConditions {
@@ -92,6 +98,8 @@ public:
     // Takes the caller's reference on `block` and gives back the one held for the block before.
     void publishVars(VarBlock* block, uint32_t changeId);
     void releasePublishedVars() { publishVars(nullptr, 0); }
+    // The pool the material's blocks are reused from (var_block.h), made on first use. Game thread.
+    const std::shared_ptr<VarBlockPool>& blockPool();
     size_t varCount() const { settle(); return vars_.size(); }
     MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
 
@@ -100,54 +108,57 @@ public:
     const char* GetTextureGroupName() const override { return textureGroup_.c_str(); }
     int GetPreviewImageProperties(int* width, int* height, int* imageFormat, bool* isTranslucent) const override;
     int GetPreviewImage(unsigned char* data, int width, int height, int imageFormat) const override;
-    int GetMappingWidth() override { return 0; }
-    int GetMappingHeight() override { return 0; }
-    int GetNumAnimationFrames() override { return 1; }
+    int GetMappingWidth() override { return mappingSize(false); }
+    int GetMappingHeight() override { return mappingSize(true); }
+    int GetNumAnimationFrames() override;
     bool InMaterialPage() override { return false; }
     void GetMaterialOffset(float* offset) override;
     void GetMaterialScale(float* scale) override;
     IMaterial* GetMaterialPage() override { return nullptr; }
     IMaterialVar* FindVar(const char* name, bool* found, bool complain = true) override;
+    // The mapping size of the representative texture, as stock: $basetexture, else the first texture parameter; 64 without one.
+    // vguimatsurface sizes its texture regions by it.
+    int mappingSize(bool height);
     void IncrementReferenceCount() override { ++refCount_; }
     void DecrementReferenceCount() override { --refCount_; }
     int GetEnumerationID() const override { return enumerationId_; }
     void GetLowResColorSample(float s, float t, float* color) const override;
-    void RecomputeStateSnapshots() override {}
+    void RecomputeStateSnapshots() override { G64_UNIMPLEMENTED(); }
     bool IsTranslucent() override;
     bool IsAlphaTested() override { return flag(1u << 8); }
-    bool IsVertexLit() override { return flag(MATERIAL_VAR_MODEL); }
+    bool IsVertexLit() override;
     VertexFormat_t GetVertexFormat() const override;
     bool HasProxy() const override;
-    bool UsesEnvCubemap() override { return false; }
-    bool NeedsTangentSpace() override { return false; }
-    bool NeedsPowerOfTwoFrameBufferTexture(bool = true) override { return false; }
-    bool NeedsFullFrameBufferTexture(bool = true) override { return false; }
+    bool UsesEnvCubemap() override;
+    bool NeedsTangentSpace() override;
+    bool NeedsPowerOfTwoFrameBufferTexture(bool checkThisFrame = true) override;
+    bool NeedsFullFrameBufferTexture(bool checkThisFrame = true) override;
     bool NeedsSoftwareSkinning() override { return flag(1u << 23); }
     void AlphaModulate(float alpha) override;
     void ColorModulate(float r, float g, float b) override;
     void SetMaterialVarFlag(uint32_t flag, bool on) override;
     bool GetMaterialVarFlag(uint32_t flag) const override;
     void GetReflectivity(MaterialVec3& reflectivity) override { reflectivity = {0.2f, 0.2f, 0.2f}; }
-    bool GetPropertyFlag(int) override { return false; }
+    bool GetPropertyFlag(int type) override;
     bool IsTwoSided() override { return flag(1u << 13); }
     void SetShader(const char* shaderName) override;
     int GetNumPasses() override { return 1; }
-    int GetTextureMemoryBytes() override { return 0; }
+    int GetTextureMemoryBytes() override { G64_UNIMPLEMENTED(); return 0; }
     void Refresh() override;
-    bool NeedsLightmapBlendAlpha() override { return false; }
-    bool NeedsSoftwareLighting() override { return false; }
+    bool NeedsLightmapBlendAlpha() override;
+    bool NeedsSoftwareLighting() override;
     int ShaderParamCount() const override { settle(); return static_cast<int>(vars_.size()); }
     IMaterialVar** GetShaderParams() override { settle(); return paramPointers_.data(); }
     bool IsErrorMaterial() const override { return error_; }
-    void SetUseFixedFunctionBakedLighting(bool) override {}
+    void SetUseFixedFunctionBakedLighting(bool) override { G64_UNIMPLEMENTED(); }
     float GetAlphaModulation() override;
     void GetColorModulation(float* r, float* g, float* b) override;
-    MorphFormat_t GetMorphFormat() const override { return 0; }
+    MorphFormat_t GetMorphFormat() const override { G64_UNIMPLEMENTED(); return 0; }
     IMaterialVar* FindVarFast(const char* name, unsigned int* token) override;
-    void SetShaderAndParams(KeyValues*) override {}
+    void SetShaderAndParams(KeyValues*) override { G64_UNIMPLEMENTED(); }
     const char* GetShaderName() const override { settle(); return shaderName_.c_str(); }
     void DeleteIfUnreferenced() override;
-    bool IsSpriteCard() override { return false; }
+    bool IsSpriteCard() override;
     void CallBindProxy(void* renderable) override {
         ensureProxies();
         proxies_.bind(renderable);
@@ -167,7 +178,7 @@ public:
     void Precache() override;
     bool PrecacheVars(KeyValues* keyValues = nullptr, KeyValues* patchKeyValues = nullptr, void* includes = nullptr,
                       int varFlags = 0) override;
-    void ReloadTextures() override {}
+    void ReloadTextures() override { G64_UNIMPLEMENTED(); }
     void SetMinLightmapPageID(int pageId) override { minLightmapPage_ = pageId; }
     void SetMaxLightmapPageID(int pageId) override { maxLightmapPage_ = pageId; }
     int GetMinLightmapPageID() const override { return minLightmapPage_; }
@@ -186,7 +197,7 @@ public:
     ShaderRenderState_t* GetRenderState() override { return nullptr; }
     bool IsManuallyCreated() const override { return manual_; }
     bool NeedsFixedFunctionFlashlight() const override { return false; }
-    bool IsUsingVertexID() const override { return false; }
+    bool IsUsingVertexID() const override;
     void MarkAsPreloaded(bool set) override { preloaded_ = set; }
     bool IsPreloaded() const override { return preloaded_; }
     void ArtificialAddRef() override { ++artificialRefs_; }
@@ -212,12 +223,17 @@ private:
     void load();
     static void loadEntry(void* material) { static_cast<Material*>(material)->load(); }
     bool flag(uint32_t bit) const;
+    // A bit of $flags2 (the third shader parameter): what the shader's InitParams decided about the material.
+    bool flag2(uint32_t bit) const;
+    // The texture the material is sized and animated by: $basetexture, else its first texture. Null without one.
+    g64tex::gmod::ITexture* representativeTexture();
     void setFlags(uint32_t flags);
     bool buildVars();
     void buildProxies();
     MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
     MaterialVar* findOwnVar(std::string_view name) const;
     void rebuildParamPointers();
+    void closeBlockPool();
 
     MaterialDict& dict_;
     const std::shared_ptr<LoadTicket> ticket_;   // the load job; Idle for as long as nothing was requested
@@ -235,6 +251,7 @@ private:
     uint64_t lastQueuedFrame_ = ~0ull;
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
     uint32_t publishedChangeId_ = 0;
+    std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes
     int refCount_ = 0;
     int artificialRefs_ = 0;
     int enumerationId_ = 0;

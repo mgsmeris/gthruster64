@@ -74,6 +74,10 @@ public:
     void collectCompleted();
     // Executes what is published, stops the render thread and releases everything. Safe to call twice.
     void shutdown();
+    // Game thread: `fn(context)` runs at the start of drain, runSync and endFrame, before anything is published for the wait.
+    // A recorder that hands commands to the render thread later than it reserves their place (the studio drawer's slots)
+    // completes them here, or the render thread would wait for them while the game thread waits for the render thread.
+    void setBeforeWait(void (*fn)(void* context), void* context) { beforeWait_ = fn; beforeWaitContext_ = context; }
 
     // Counts the buffers published so far: an object the game thread keeps alive for a buffer is stamped with it, so one
     // keepalive per buffer is enough however often the buffer uses the object.
@@ -129,6 +133,8 @@ private:
     std::thread thread_;
     bool shutDown_ = false;
     bool inlineExecuting_ = false;          // game thread, inline mode: a job is running
+    void (*beforeWait_)(void*) = nullptr;   // game thread
+    void* beforeWaitContext_ = nullptr;
 };
 
 }   // namespace g64ms

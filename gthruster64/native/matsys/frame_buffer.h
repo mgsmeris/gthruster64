@@ -44,7 +44,7 @@ public:
         return static_cast<Payload*>(append(run, static_cast<uint32_t>(sizeof(Payload))));
     }
 
-    // A block that stays at the same address until the buffer is recycled. Blocks over a page get a page of their own.
+    // A block that stays at the same address until the buffer is recycled, uninitialised. Blocks over a page get a page of their own.
     void* allocateData(size_t bytes);
 
     // Keeps `object` for the caller until the buffer is recycled; `release` is then called once, on the game thread.

@@ -203,6 +203,41 @@ int main(int argc, char** argv) {
     }
     system->Flush(true);
     check(true, "40 frames of BeginFrame, draw, EndFrame, SwapBuffers");
+
+    std::printf("occlusion queries\n");
+    {
+        // As stock's COcclusionQueryMgr: a read never waits and answers the last result back, -1 before the first one.
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        OcclusionQueryObjectHandle_t query = ctx->CreateOcclusionQueryObject();
+        check(query != nullptr, "CreateOcclusionQueryObject gives a handle");
+        check(ctx->OcclusionQuery_GetNumPixelsRendered(query) == -1, "a query never issued reads -1");
+        int pixels = -1;
+        for (int frame = 0; frame < 12; ++frame) {
+            system->BeginFrame(0.015f);
+            ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, 64, 32);
+            ctx->BeginOcclusionQueryDrawing(query);
+            ctx->DrawScreenSpaceQuad(material);
+            ctx->EndOcclusionQueryDrawing(query);
+            pixels = ctx->OcclusionQuery_GetNumPixelsRendered(query);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+        }
+        system->Flush(true);
+        check(pixels == 64 * 32, "a few frames later the query reads the pixels of its quad", std::to_string(pixels));
+        ctx = system->GetRenderContext();
+        ctx->ResetOcclusionQueryObject(query);
+        // The reset runs where the context executes; ReadPixels waits for the render thread to get there.
+        unsigned char pixel[4] = {};
+        ctx->ReadPixels(0, 0, 1, 1, pixel, IMAGE_FORMAT_RGBA8888);
+        check(ctx->OcclusionQuery_GetNumPixelsRendered(query) == -1, "ResetOcclusionQueryObject forgets the result");
+        ctx->DestroyOcclusionQueryObject(query);
+        system->Flush(true);
+    }
     std::printf("uncache while frames are queued\n");
     // The render thread may still be drawing a frame with a material when the game thread drops the material's shader state.
     for (int frame = 0; frame < kFrames; ++frame) {
@@ -300,14 +335,39 @@ int main(int argc, char** argv) {
 
     std::printf("config\n");
     {
-        check(system->UpdateConfig(false), "UpdateConfig reads the console variables");
+        system->UpdateConfig(false);
+        // The engine asks every frame (engine.dll 1147A0) and redownloads all lightmaps on true: an unchanged configuration says false.
+        check(!system->UpdateConfig(false), "UpdateConfig with nothing changed asks for no lightmap redownload");
+        check(!system->UpdateConfig(true), "nor when forced with nothing changed (stock 0x1f090 compares first)");
         MaterialSystem_Config_t before = system->GetCurrentConfigForVideoCard();
         MaterialSystem_Config_t changed = before;
         changed.skipMipLevels = before.skipMipLevels + 1;
-        check(system->OverrideConfig(changed, false) && system->GetCurrentConfigForVideoCard().skipMipLevels == before.skipMipLevels + 1, "OverrideConfig applies a picmip change");
-        check(system->OverrideConfig(before, false) && system->GetCurrentConfigForVideoCard().skipMipLevels == before.skipMipLevels, "and takes it back");
+        check(!system->OverrideConfig(changed, false) && system->GetCurrentConfigForVideoCard().skipMipLevels == before.skipMipLevels + 1, "OverrideConfig applies a picmip change without a lightmap redownload");
+        check(system->OverrideConfig(before, true) && system->GetCurrentConfigForVideoCard().skipMipLevels == before.skipMipLevels, "and a forced change takes it back and asks for one");
+        changed = before;
+        changed.bAllowCheats = !before.bAllowCheats;
+        check(system->OverrideConfig(changed, false), "a change of bAllowCheats asks for a lightmap redownload");
+        system->OverrideConfig(before, false);
         check(system->SupportsMSAAMode(0) || !system->SupportsMSAAMode(0), "SupportsMSAAMode answers");
+        check(!system->SupportsCSAAMode(8, 2), "SupportsCSAAMode is the shader API's answer: none");
+        {
+            DEVMODEW desktop{};
+            desktop.dmSize = sizeof desktop;
+            EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &desktop);
+            MaterialVideoMode_t displayMode{};
+            system->GetDisplayMode(displayMode);
+            check(displayMode.m_Width == int(desktop.dmPelsWidth) && displayMode.m_Height == int(desktop.dmPelsHeight),
+                  "GetDisplayMode is the desktop's mode, not the game's size (the engine clamps the saved size to it at start)");
+        }
         check(static_cast<g64ms::IMaterialSystemInternal*>(system)->GetCurrentMaterial() == system->GetRenderContext()->GetCurrentMaterial(), "GetCurrentMaterial matches the render context's");
+        {
+            g64ms::IMaterial* first = system->FindMaterial("g64test/unlit2", "Other textures", true, nullptr);
+            g64ms::IMaterial* second = system->FindMaterial("g64test/flat", "Other textures", true, nullptr);
+            system->BeginLightmapAllocation();
+            check(first->GetEnumerationID() != second->GetEnumerationID(),
+                  "BeginLightmapAllocation numbers the materials (the engine sorts the world's surfaces by the number)");
+            system->EndLightmapAllocation();
+        }
         check(createInterface("ShaderDLL004", nullptr) != nullptr, "ShaderDLL004 is served");
     }
 
@@ -640,9 +700,16 @@ int main(int argc, char** argv) {
                 ctx->AccumulateMorph(morph, kTargets, reinterpret_cast<const MorphWeight_t*>(weights));
                 ctx->EndMorphAccumulation();
                 if (framesUntilDrawn == 0) {
+                    // The accumulator is an offscreen target, which the stock size rule halves until it fits the back buffer,
+                    // so the texel size comes from the texture.
                     Vector2D coord;
-                    check(ctx->GetMorphAccumulatorTexCoord(&coord, morph, 3) && std::fabs(coord.x - 0.5f / 512.0f) < 1e-6f &&
-                              std::fabs(coord.y - 3.5f / 512.0f) < 1e-6f,
+                    int accumulatorWidth = 0, accumulatorHeight = 0;
+                    ctx->SetRenderTarget(accumulator);
+                    ctx->GetRenderTargetDimensions(accumulatorWidth, accumulatorHeight);
+                    ctx->SetRenderTarget(nullptr);
+                    check(accumulatorWidth > 0 && accumulatorHeight > 0 && ctx->GetMorphAccumulatorTexCoord(&coord, morph, 3) &&
+                              std::fabs(coord.x - 0.5f / static_cast<float>(accumulatorWidth)) < 1e-6f &&
+                              std::fabs(coord.y - 3.5f / static_cast<float>(accumulatorHeight)) < 1e-6f,
                           "GetMorphAccumulatorTexCoord gives the vertex's texel centre in the first tile");
                 }
                 ctx->SetRenderTarget(accumulator);

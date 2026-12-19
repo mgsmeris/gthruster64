@@ -6,7 +6,11 @@
 // A block is made when the material's variables changed since the last block, shared by every bind of that
 // material until they change again, and kept alive by the material and by every buffer that uses it. It is created,
 // counted and destroyed on the game thread; the render thread only reads (and its shaders write) the copies.
+//
+// A material with a proxy changes at nearly every bind, so its blocks are reused: a block whose last reference is given
+// back waits in the material's pool, and the next capture only copies the values into it.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -17,18 +21,40 @@
 namespace g64ms {
 
 class Material;
+class VarBlock;
+
+// The spare blocks of one material. take and give are the game thread's. The material closes its pool when its list of variables
+// changes or it is destroyed, which a load job may do while blocks of the old list are still in recorded frames: close only stops
+// the pool from keeping blocks, and those given back afterwards delete themselves. The spare ones go with the pool, which lives
+// until the material and every block in use have let go of it.
+class VarBlockPool {
+public:
+    static constexpr size_t kMaxSpare = 32;
+
+    VarBlockPool() = default;
+    ~VarBlockPool();
+    VarBlockPool(const VarBlockPool&) = delete;
+    VarBlockPool& operator=(const VarBlockPool&) = delete;
+
+    VarBlock* take();
+    // False when the pool is closed or full: the block is not kept.
+    bool give(VarBlock* block);
+    void close() { closed_.store(true, std::memory_order_relaxed); }   // any thread
+
+private:
+    std::vector<VarBlock*> spare_;
+    std::atomic<bool> closed_{false};
+};
 
 class VarBlock {
 public:
-    // Copies every variable of `material`. The block holds a reference on each texture a variable names and gives
-    // it back through `textures` when it is destroyed.
+    // Copies every variable of `material`, into a spare block of its pool when there is one. The block holds a reference on
+    // each texture a variable names and gives it back through `textures` with its last reference.
     // The result holds one reference, which the caller owns.
-    static VarBlock* capture(const Material& material, TextureServices& textures);
+    static VarBlock* capture(Material& material, TextureServices& textures);
 
     void addRef() { ++references_; }
-    void release() {
-        if (--references_ == 0) delete this;
-    }
+    void release();
     // The serial of the last render buffer that took a reference for its use of this block.
     uint64_t lastBuffer = ~0ull;
     VarBlock(const VarBlock&) = delete;
@@ -39,12 +65,16 @@ public:
     size_t size() const { return vars_.size(); }
 
 private:
+    friend class VarBlockPool;
+
     explicit VarBlock(TextureServices& textures) : textures_(textures) {}
     ~VarBlock();
+    void dropTextures();
 
     int references_ = 1;
 
     TextureServices& textures_;
+    std::shared_ptr<VarBlockPool> home_;   // where the block waits after its last reference; null once it is there
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> pointers_;
     std::vector<ITexture*> heldTextures_;

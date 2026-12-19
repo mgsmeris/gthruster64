@@ -10,14 +10,18 @@
 #include <string>
 #include <vector>
 
+#include "materialsystem/imaterialsystemhardwareconfig.h"
+
 #include "gmod/imatrendercontext.h"
 #include "immediate_context.h"
 #include "lightmaps.h"
 #include "material_proxies.h"
 #include "morph.h"
+#include "occlusion_queries.h"
 #include "render_target_stack.h"
 #include "shader_services.h"
 #include "shader_util.h"
+#include "tone_mapping.h"
 
 class IShaderAPI;
 class IShaderDevice;
@@ -31,7 +35,13 @@ struct RenderContextParts {
     LightmapPages& lightmaps;
     ShaderUtil& util;
     TextureServices& textures;
+    OcclusionQueries& queries;
     Material* hiddenMaterial = nullptr;   // bound for the draws of a material that is still loading (queued contexts)
+    // The game's tone mapping state when this context is the one the game calls (immediate mode); null when the queued
+    // context is, and this one only executes what it recorded.
+    ToneMapping* toneMapping = nullptr;
+    // Decides how clip planes reach the shader API (user clip planes or the oblique projection); null takes user clip planes.
+    IMaterialSystemHardwareConfig* hardware = nullptr;
 };
 
 // One draw of the dynamic mesh as the game thread recorded it: the vertices and indices the caller wrote, to be written
@@ -52,10 +62,13 @@ struct DynamicDraw {
 class RenderContext final : public IMatRenderContext, public RenderTargetSource {
 public:
     explicit RenderContext(const RenderContextParts& parts);
+    ~RenderContext();
 
     // Calls the context could not carry out (a feature that needs a later phase), by name, in the order first seen.
     const std::vector<std::string>& unsupportedCalls() const { return unsupportedNames_; }
     int renderDepth() const { return renderDepth_; }
+    // The back buffer has a new size: the render target stack starts again from it. Between frames.
+    void backBufferResized(int width, int height) { targets_.reset(width, height); }
     // What the render thread runs for the queued context (queued_context.cpp): the same work as the calls with these
     // names, minus what the game thread already did when it recorded them (proxies, variable snapshots).
     // Binds `material` for drawing with the variable copies `params` (null: the material's own variables).
@@ -74,6 +87,10 @@ public:
     void beginFrame();
     void endFrame();
     void present();
+    // The queued context's halves of CreateOcclusionQueryObject and OcclusionQuery_GetNumPixelsRendered: the shader API
+    // queries of a handle the game thread made, and the take-in of results that are back (OcclusionQueries).
+    void makeOcclusionQueries(OcclusionQueryObjectHandle_t query) { queries_.makeQueries(query); }
+    void pollOcclusionQuery(OcclusionQueryObjectHandle_t query) { queries_.poll(query); }
     // The draws of DrawScreenSpaceQuad and DrawScreenSpaceRectangle with the material bound already (the queued context binds
     // with its variable snapshot first).
     void drawBoundScreenSpaceQuad();
@@ -289,6 +306,19 @@ private:
     // Sends the top of the render target stack to the shader API and applies its viewport.
     void commitRenderTargets();
 
+    // The planes the game pushed plus the height clip plane, in push order, as stock keeps them (CMatRenderContext +0x2B0).
+    // Every change applies the whole list again (stock slot 231).
+    struct ClipPlane {
+        float plane[4];
+        bool heightClip;
+    };
+    void updateHeightClipPlane();
+    void applyClipPlanes();
+    std::vector<ClipPlane> clipPlanes_;
+    bool clippingEnabled_ = true;
+    float heightClipZ_ = 0.0f;
+    IMaterialSystemHardwareConfig* hardware_;
+
     // BeginBatch / BindBatch / DrawBatch: the index mesh, and the mesh BindBatch made from it and the vertex mesh.
     IMesh* batchIndices_ = nullptr;
     IMesh* batchMesh_ = nullptr;
@@ -299,10 +329,19 @@ private:
     LightmapPages& lightmaps_;
     ShaderUtil& util_;
     TextureServices& textures_;
+    OcclusionQueries& queries_;
     Material* hidden_;
+    ToneMapping* toneMapping_;
 
     int renderDepth_ = 0;
     ITexture* localCubemap_ = nullptr;
+    // The loading screen the device may draw on its own while the game thread is busy (EnableNonInteractiveMode): the picture
+    // it shows for each mode, and the animated texture it draws over it with its place on the screen. One reference each.
+    void holdTexture(ITexture*& held, ITexture* texture);
+    ITexture* nonInteractiveBuffers_[MATERIAL_NON_INTERACTIVE_MODE_COUNT] = {};
+    ITexture* pacifier_ = nullptr;
+    float pacifierX_ = 0.0f, pacifierY_ = 0.0f, pacifierSize_ = 0.0f;
+    MaterialNonInteractiveMode_t nonInteractiveMode_ = MATERIAL_NON_INTERACTIVE_MODE_NONE;
     RenderTargetStack targets_;
     static constexpr int kFrameBufferCopies = 4;
     ITexture* frameBufferCopies_[kFrameBufferCopies] = {};

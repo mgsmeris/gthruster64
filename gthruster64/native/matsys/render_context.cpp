@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 
 #include "materialsystem/imesh.h"
 #include "shaderapi/ishaderapi.h"
 #include "shaderapi/IShaderDevice.h"
 #include "mathlib/vmatrix.h"
 
+#include "render/textures/gmod_interfaces.h"
+
 #include "diag.h"
+#include "matrix_layout.h"
 #include "pixel_size.h"
 #include "material.h"
 
@@ -25,7 +29,33 @@ Material* materialOf(IMaterial* material) {
     return static_cast<Material*>(static_cast<IMaterialInternal*>(material));
 }
 
+constexpr int kBaseTextureParam = 6;   // $basetexture in every shader's parameter list (BASETEXTURE)
+constexpr int kMaxPacifierFrames = 64;   // the size of ShaderNonInteractiveInfo_t::m_pPacifierTextures
+
+g64tex::gmod::ITexture* libraryTexture(ITexture* texture) { return reinterpret_cast<g64tex::gmod::ITexture*>(texture); }
+
+int compareTextureNames(ITexture* first, ITexture* second) {
+    return _stricmp(first ? libraryTexture(first)->GetName() : "", second ? libraryTexture(second)->GetName() : "");
+}
+
+template <class Value>
+int orderOf(const Value& first, const Value& second) {
+    return std::less<Value>()(second, first) ? 1 : (std::less<Value>()(first, second) ? -1 : 0);
+}
+
 }   // namespace
+
+RenderContext::~RenderContext() {
+    holdTexture(pacifier_, nullptr);
+    for (ITexture*& buffer : nonInteractiveBuffers_) holdTexture(buffer, nullptr);
+}
+
+void RenderContext::holdTexture(ITexture*& held, ITexture* texture) {
+    if (held == texture) return;
+    if (texture) textures_.retain(texture);
+    if (held) textures_.release(held);
+    held = texture;
+}
 
 RenderContext::RenderContext(const RenderContextParts& parts)
     : api_(parts.api),
@@ -34,7 +64,10 @@ RenderContext::RenderContext(const RenderContextParts& parts)
       lightmaps_(parts.lightmaps),
       util_(parts.util),
       textures_(parts.textures),
+      queries_(parts.queries),
       hidden_(parts.hiddenMaterial),
+      toneMapping_(parts.toneMapping),
+      hardware_(parts.hardware),
       targets_(textures_, 0, 0) {
     int width = 0, height = 0;
     device_.GetBackBufferDimensions(width, height);
@@ -111,10 +144,43 @@ void RenderContext::BindLightmapPage(int lightmapPageId) { lightmaps_.setCurrent
 void RenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
 IMaterial* RenderContext::GetCurrentMaterial() { return immediate_.currentMaterial(); }
 int RenderContext::GetCurrentNumBones() const { return api_.GetCurrentNumBones(); }
-void* RenderContext::GetCurrentProxy() { return nullptr; }
+void* RenderContext::GetCurrentProxy() { G64_UNIMPLEMENTED(); return nullptr; }
 void RenderContext::SetNumBoneWeights(int numBones) { api_.SetNumBoneWeights(numBones); }
 void RenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { api_.LoadBoneMatrix(boneIndex, matrix.Base()); }
-int RenderContext::CompareMaterialCombos(IMaterial*, IMaterial*, int, int) { return 0; }
+
+// The order the engine sorts the world's materials by when it builds the map's meshes, so that surfaces drawn with the same
+// state follow each other (stock 0x180034F70): pass count, vertex format, snapshots, base texture, lightmap page, and the
+// material itself last. Reads only what a precached material keeps, so the queued context answers with it on the game thread.
+int RenderContext::CompareMaterialCombos(IMaterial* material1, IMaterial* material2, int lightMapID1, int lightMapID2) {
+    Material* first = materialOf(material1);
+    Material* second = materialOf(material2);
+    const VertexFormat_t format1 = first->GetVertexFormat();   // precaches: the snapshots exist after it
+    const VertexFormat_t format2 = second->GetVertexFormat();
+    const ShaderRenderState* state1 = first->renderState();
+    const ShaderRenderState* state2 = second->renderState();
+    const int passes1 = state1 ? state1->groups[0].passCount : 0;
+    const int passes2 = state2 ? state2->groups[0].passCount : 0;
+    if (passes1 != passes2) return passes2 - passes1;
+    if (passes1 > 1 && format1 != format2) return orderOf(format1, format2);
+    for (int pass = 0; pass < passes1; ++pass) {
+        const SnapshotId snapshot1 = state1->groups[0].snapshots[pass];
+        const SnapshotId snapshot2 = state2->groups[0].snapshots[pass];
+        if (snapshot1 == snapshot2) continue;
+        if (const int order = api_.CompareSnapshots(snapshot1, snapshot2)) return order;
+    }
+    if (format1 != format2) return orderOf(format1, format2);
+
+    IMaterialVar* base1 = first->ShaderParamCount() > kBaseTextureParam ? first->GetShaderParams()[kBaseTextureParam] : nullptr;
+    IMaterialVar* base2 = second->ShaderParamCount() > kBaseTextureParam ? second->GetShaderParams()[kBaseTextureParam] : nullptr;
+    const int type1 = base1 ? base1->type() : -1;
+    const int type2 = base2 ? base2->type() : -1;
+    if (type1 == MATERIAL_VAR_TYPE_TEXTURE || type2 == MATERIAL_VAR_TYPE_TEXTURE) {
+        if (type1 != type2) return type2 - type1;
+        if (const int order = compareTextureNames(base1->GetTextureValue(), base2->GetTextureValue())) return order;
+    }
+    if (lightMapID1 != lightMapID2) return lightMapID1 - lightMapID2;
+    return orderOf(first, second);
+}
 
 // ---- render targets and viewport
 
@@ -235,18 +301,88 @@ void RenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, i
 void RenderContext::SetScissorRect(int left, int top, int right, int bottom, bool enableScissor) {
     api_.SetScissorRect(left, top, right, bottom, enableScissor);
 }
+// ---- clip planes (stock CMatRenderContext slots 39, 40, 125, 126, 136, 230, 231)
+
+// Stock 0x36DB0: returns the state before the call.
 bool RenderContext::EnableClipping(bool enable) {
-    api_.EnableFastClip(enable);
-    return true;
+    if (enable == clippingEnabled_) return enable;
+    clippingEnabled_ = enable;
+    applyClipPlanes();
+    return !enable;
 }
 void RenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
+    if (heightClipMode_ == mode) return;
     heightClipMode_ = mode;
-    api_.SetHeightClipMode(mode);
+    updateHeightClipPlane();
 }
 MaterialHeightClipMode_t RenderContext::GetHeightClipMode() { return static_cast<MaterialHeightClipMode_t>(heightClipMode_); }
-void RenderContext::SetHeightClipZ(float z) { api_.SetHeightClipZ(z); }
-void RenderContext::PushCustomClipPlane(const float* plane) { api_.SetFastClipPlane(plane); }
-void RenderContext::PopCustomClipPlane() { api_.EnableFastClip(false); }
+void RenderContext::SetHeightClipZ(float z) {
+    if (heightClipZ_ == z) return;
+    heightClipZ_ = z;
+    updateHeightClipPlane();
+}
+void RenderContext::PushCustomClipPlane(const float* plane) {
+    clipPlanes_.push_back(ClipPlane{{plane[0], plane[1], plane[2], plane[3]}, false});
+    applyClipPlanes();
+}
+// Stock 0x39570: takes the endmost plane that is not the height clip plane.
+void RenderContext::PopCustomClipPlane() {
+    for (size_t index = clipPlanes_.size(); index-- > 0;) {
+        if (clipPlanes_[index].heightClip) continue;
+        clipPlanes_.erase(clipPlanes_.begin() + static_cast<std::ptrdiff_t>(index));
+        applyClipPlanes();
+        return;
+    }
+}
+
+// Stock 0x3B140: the height clip mode is one more plane in the list, replaced in place while the mode is on.
+void RenderContext::updateHeightClipPlane() {
+    size_t existing = clipPlanes_.size();
+    for (size_t index = clipPlanes_.size(); index-- > 0;) {
+        if (!clipPlanes_[index].heightClip) continue;
+        existing = index;
+        break;
+    }
+    const bool found = existing != clipPlanes_.size();
+    if (heightClipMode_ == MATERIAL_HEIGHTCLIPMODE_DISABLE) {
+        if (found) clipPlanes_.erase(clipPlanes_.begin() + static_cast<std::ptrdiff_t>(existing));
+    } else {
+        const bool above = heightClipMode_ == MATERIAL_HEIGHTCLIPMODE_RENDER_ABOVE_HEIGHT;
+        const ClipPlane plane{{0.0f, 0.0f, above ? 1.0f : -1.0f, above ? heightClipZ_ : -heightClipZ_}, true};
+        if (found) clipPlanes_[existing] = plane;
+        else clipPlanes_.push_back(plane);
+    }
+    applyClipPlanes();
+}
+
+// Stock 0x33CD0. With user clip planes the last planes that fit are set and the rest switched off; only hardware that asks
+// for fast clipping gets the oblique projection, and only while there is a plane.
+void RenderContext::applyClipPlanes() {
+    constexpr int kUserClipPlanes = 6;
+    const int maxPlanes = hardware_ ? hardware_->MaxUserClipPlanes() : kUserClipPlanes;
+    const int count = clippingEnabled_ ? static_cast<int>(clipPlanes_.size()) : 0;
+    if (maxPlanes >= 1 && !(hardware_ && hardware_->UseFastClipping())) {
+        const int used = count < maxPlanes ? count : maxPlanes;
+        const int first = count - used;
+        for (int index = 0; index < used; ++index) {
+            api_.SetClipPlane(index, clipPlanes_[static_cast<size_t>(first + index)].plane);
+            api_.EnableClipPlane(index, true);
+        }
+        float unused[4];
+        std::memset(unused, 0xFF, sizeof(unused));   // stock's value for a plane that is off
+        for (int index = used; index < maxPlanes; ++index) {
+            api_.EnableClipPlane(index, false);
+            api_.SetClipPlane(index, unused);
+        }
+        return;
+    }
+    if (count > 0) {
+        api_.EnableFastClip(true);
+        api_.SetFastClipPlane(clipPlanes_[static_cast<size_t>(count - 1)].plane);
+    } else {
+        api_.EnableFastClip(false);
+    }
+}
 void RenderContext::EnableUserClipTransformOverride(bool enable) { api_.EnableUserClipTransformOverride(enable); }
 void RenderContext::UserClipTransform(const ::VMatrix& worldToView) { api_.UserClipTransform(worldToView); }
 
@@ -270,16 +406,34 @@ void RenderContext::PerformFullScreenStencilOperation() { api_.PerformFullScreen
 void RenderContext::MatrixMode(MaterialMatrixMode_t mode) { api_.MatrixMode(mode); }
 void RenderContext::PushMatrix() { api_.PushMatrix(); }
 void RenderContext::PopMatrix() { api_.PopMatrix(); }
-void RenderContext::LoadMatrix(const ::VMatrix& matrix) { api_.LoadMatrix(const_cast<float*>(matrix.Base())); }
+// Every matrix is transposed on its way to and from the shader API (matrix_layout.h). The products then match too:
+// VMatrix's m * top is Direct3D's top' * m' (MultMatrix) and top * m is m' * top' (MultMatrixLocal).
+void RenderContext::LoadMatrix(const ::VMatrix& matrix) {
+    float api[16];
+    transposeMatrix(matrix.Base(), api);
+    api_.LoadMatrix(api);
+}
 void RenderContext::LoadMatrix(const matrix3x4_t& matrix) { LoadMatrix(::VMatrix(matrix)); }
-void RenderContext::MultMatrix(const ::VMatrix& matrix) { api_.MultMatrix(const_cast<float*>(matrix.Base())); }
+void RenderContext::MultMatrix(const ::VMatrix& matrix) {
+    float api[16];
+    transposeMatrix(matrix.Base(), api);
+    api_.MultMatrix(api);
+}
 void RenderContext::MultMatrix(const matrix3x4_t& matrix) { MultMatrix(::VMatrix(matrix)); }
-void RenderContext::MultMatrixLocal(const ::VMatrix& matrix) { api_.MultMatrixLocal(const_cast<float*>(matrix.Base())); }
+void RenderContext::MultMatrixLocal(const ::VMatrix& matrix) {
+    float api[16];
+    transposeMatrix(matrix.Base(), api);
+    api_.MultMatrixLocal(api);
+}
 void RenderContext::MultMatrixLocal(const matrix3x4_t& matrix) { MultMatrixLocal(::VMatrix(matrix)); }
-void RenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) { api_.GetMatrix(mode, matrix->Base()); }
+void RenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) {
+    float api[16];
+    api_.GetMatrix(mode, api);
+    transposeMatrix(api, matrix->Base());
+}
 void RenderContext::GetMatrix(MaterialMatrixMode_t mode, matrix3x4_t* matrix) {
     ::VMatrix full;
-    api_.GetMatrix(mode, full.Base());
+    GetMatrix(mode, &full);
     std::copy_n(full.Base(), 12, matrix->Base());
 }
 void RenderContext::LoadIdentity() { api_.LoadIdentity(); }
@@ -351,11 +505,23 @@ void RenderContext::SetShadowDepthBiasFactors(float slopeScaleDepthBias, float d
 void RenderContext::SetToneMappingScaleLinear(const Vector& scale) {
     immediate_.setToneMappingScale(scale);
     api_.SetToneMappingScaleLinear(scale);
+    if (toneMapping_) toneMapping_->noteSent(scale);
 }
-Vector RenderContext::GetToneMappingScaleLinear() { return immediate_.toneMappingScale(); }
-void RenderContext::ResetToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
-void RenderContext::SetGoalToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
-void RenderContext::TurnOnToneMapping() {}
+// The rest of the tone mapping is the game thread's (ToneMapping); this context has it only in immediate mode, and the
+// queued context answers these calls otherwise.
+Vector RenderContext::GetToneMappingScaleLinear() {
+    return toneMapping_ ? toneMapping_->lastSent() : immediate_.toneMappingScale();
+}
+void RenderContext::ResetToneMappingScale(float monoScale) {
+    SetToneMappingScaleLinear(toneMapping_ ? toneMapping_->reset(monoScale) : Vector(monoScale, monoScale, monoScale));
+}
+void RenderContext::SetGoalToneMappingScale(float monoScale) {
+    if (toneMapping_) toneMapping_->setGoal(monoScale);
+}
+void RenderContext::TurnOnToneMapping() {
+    Vector scale;
+    if (toneMapping_ && toneMapping_->advance(scale)) SetToneMappingScaleLinear(scale);
+}
 void RenderContext::SetFloatRenderingParameter(int index, float value) {
     if (index >= 0 && index < kRenderingParameters) floatParameters_[index] = value;
     api_.SetFloatRenderingParameter(index, value);
@@ -432,9 +598,9 @@ void RenderContext::DrawScreenSpaceQuad(IMaterial* material) {
 }
 
 void RenderContext::DrawScreenSpaceRectangle(IMaterial* material, int destx, int desty, int width, int height, float srcX0, float srcY0, float srcX1,
-                                             float srcY1, int srcWidth, int srcHeight, void*, int xDice, int yDice) {
+                                             float srcY1, int srcWidth, int srcHeight, void* clientRenderable, int xDice, int yDice) {
     if (!material) return;
-    Bind(material, nullptr);
+    Bind(material, clientRenderable);
     drawBoundScreenSpaceRectangle(destx, desty, width, height, srcX0, srcY0, srcX1, srcY1, srcWidth, srcHeight, xDice, yDice);
 }
 
@@ -480,18 +646,20 @@ void RenderContext::ClearSelectionNames() { api_.ClearSelectionNames(); }
 void RenderContext::LoadSelectionName(int name) { api_.LoadSelectionName(name); }
 void RenderContext::PushSelectionName(int name) { api_.PushSelectionName(name); }
 void RenderContext::PopSelectionName() { api_.PopSelectionName(); }
-// The game's handle and the shader API's are both opaque pointers to the same query object.
-static ShaderAPIOcclusionQuery_t queryOf(OcclusionQueryObjectHandle_t handle) { return reinterpret_cast<ShaderAPIOcclusionQuery_t>(handle); }
-
+// The game's handles are OcclusionQueries objects, each a ring of shader API queries (stock's COcclusionQueryMgr).
 OcclusionQueryObjectHandle_t RenderContext::CreateOcclusionQueryObject() {
-    return reinterpret_cast<OcclusionQueryObjectHandle_t>(api_.CreateOcclusionQueryObject());
+    const OcclusionQueryObjectHandle_t query = queries_.create();
+    queries_.makeQueries(query);
+    return query;
 }
-void RenderContext::DestroyOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { api_.DestroyOcclusionQueryObject(queryOf(query)); }
-void RenderContext::ResetOcclusionQueryObject(OcclusionQueryObjectHandle_t) {}
-void RenderContext::BeginOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { api_.BeginOcclusionQueryDrawing(queryOf(query)); }
-void RenderContext::EndOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { api_.EndOcclusionQueryDrawing(queryOf(query)); }
+void RenderContext::DestroyOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { queries_.destroy(query); }
+void RenderContext::ResetOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { queries_.reset(query); }
+void RenderContext::BeginOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { queries_.begin(query); }
+void RenderContext::EndOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { queries_.end(query); }
+// Stock's immediate context takes in what is back and answers the last result (0x47DE0 with its poll); it never waits.
 int RenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjectHandle_t query) {
-    return api_.OcclusionQuery_GetNumPixelsRendered(queryOf(query));
+    queries_.poll(query);
+    return queries_.lastResult(query);
 }
 void RenderContext::PushDeformation(const DeformationBase_t* deformation) { api_.PushDeformation(deformation); }
 void RenderContext::PopDeformation() { api_.PopDeformation(); }
@@ -550,18 +718,51 @@ bool RenderContext::GetMorphAccumulatorTexCoord(Vector2D* texCoord, IMorph* morp
     texCoord->Init(uv[0], uv[1]);
     return true;
 }
-void RenderContext::EnableColorCorrection(bool) { unsupported("EnableColorCorrection"); }
-ColorCorrectionHandle_t RenderContext::AddLookup(const char*) {
-    unsupported("AddLookup");
-    return 0;   // INVALID_COLOR_CORRECTION_HANDLE
+
+// ---- colour correction
+//
+// Stock slots 169 to 177 jump straight into the colour-correction system (COLORCORRECTION_VERSION_1) with the caller's arguments:
+// the client's color_correction entities add their lookups and set the weights through the context, and the game draws
+// dev/engine_post only while a weight is not zero.
+
+namespace {
+
+// The context's handle is 32 bits in the interface header and the system's 64; "no correction" is all ones in both.
+ColorCorrectionHandle lookupHandle(ColorCorrectionHandle_t handle) {
+    return handle == static_cast<ColorCorrectionHandle_t>(kIdentityLookup) ? kIdentityLookup : static_cast<ColorCorrectionHandle>(handle);
 }
-bool RenderContext::RemoveLookup(ColorCorrectionHandle_t) { return false; }
-void RenderContext::LockLookup(ColorCorrectionHandle_t) {}
-void RenderContext::LoadLookup(ColorCorrectionHandle_t, const char*) {}
-void RenderContext::UnlockLookup(ColorCorrectionHandle_t) {}
-void RenderContext::SetLookupWeight(ColorCorrectionHandle_t, float) {}
-void RenderContext::ResetLookupWeights() {}
-void RenderContext::SetResetable(ColorCorrectionHandle_t, bool) {}
+
+}   // namespace
+
+void RenderContext::EnableColorCorrection(bool enable) {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->EnableColorCorrection(enable);
+}
+ColorCorrectionHandle_t RenderContext::AddLookup(const char* name) {
+    IColorCorrectionSystem* system = util_.colorCorrection();
+    return system ? static_cast<ColorCorrectionHandle_t>(system->AddLookup(name)) : 0;   // 0: no lookup was made
+}
+bool RenderContext::RemoveLookup(ColorCorrectionHandle_t handle) {
+    IColorCorrectionSystem* system = util_.colorCorrection();
+    return system && system->RemoveLookup(lookupHandle(handle));
+}
+void RenderContext::LockLookup(ColorCorrectionHandle_t handle) {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->LockLookup(lookupHandle(handle));
+}
+void RenderContext::LoadLookup(ColorCorrectionHandle_t handle, const char* name) {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->LoadLookup(lookupHandle(handle), name);
+}
+void RenderContext::UnlockLookup(ColorCorrectionHandle_t handle) {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->UnlockLookup(lookupHandle(handle));
+}
+void RenderContext::SetLookupWeight(ColorCorrectionHandle_t handle, float weight) {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->SetLookupWeight(lookupHandle(handle), weight);
+}
+void RenderContext::ResetLookupWeights() {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->ResetLookupWeights();
+}
+void RenderContext::SetResetable(ColorCorrectionHandle_t handle, bool resetable) {
+    if (IColorCorrectionSystem* system = util_.colorCorrection()) system->SetResetable(lookupHandle(handle), resetable);
+}
 
 // ---- calls the stock hardware context ignores, and render data
 
@@ -572,10 +773,39 @@ void RenderContext::Unused6() {}
 void RenderContext::Unused7() {}
 void RenderContext::Unused8() {}
 void RenderContext::SetFullScreenDepthTextureValidityFlag(bool) {}
-void RenderContext::SetNonInteractivePacifierTexture(ITexture*, float, float, float) {}
-void RenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture*, MaterialNonInteractiveMode_t) {}
-void RenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t) {}
-void RenderContext::RefreshFrontBufferNonInteractive() {}
+
+// Stock 0x18003A710, 0x18003A770, 0x180036E20 and 0x180039F20: the context keeps the textures, and hands their shader API
+// handles to the device when the mode is switched on. What is drawn with them is the device's business.
+void RenderContext::SetNonInteractivePacifierTexture(ITexture* texture, float normalizedX, float normalizedY, float normalizedSize) {
+    holdTexture(pacifier_, texture);
+    pacifierX_ = normalizedX;
+    pacifierY_ = normalizedY;
+    pacifierSize_ = normalizedSize;
+}
+
+void RenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture* texture, MaterialNonInteractiveMode_t mode) {
+    if (mode < 0 || mode >= MATERIAL_NON_INTERACTIVE_MODE_COUNT) return;
+    holdTexture(nonInteractiveBuffers_[mode], texture);
+}
+
+void RenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t mode) {
+    if (mode < MATERIAL_NON_INTERACTIVE_MODE_NONE || mode >= MATERIAL_NON_INTERACTIVE_MODE_COUNT) return;
+    nonInteractiveMode_ = mode;
+    if (mode == MATERIAL_NON_INTERACTIVE_MODE_NONE) {
+        device_.EnableNonInteractiveMode(mode, nullptr);
+        return;
+    }
+    ShaderNonInteractiveInfo_t info{};
+    if (ITexture* buffer = nonInteractiveBuffers_[mode]) info.m_hTempFullscreenTexture = textures_.apiHandle(buffer, 0, 0);
+    if (pacifier_) info.m_nPacifierCount = (std::min)(libraryTexture(pacifier_)->GetNumAnimationFrames(), kMaxPacifierFrames);
+    for (int frame = 0; frame < info.m_nPacifierCount; ++frame) info.m_pPacifierTextures[frame] = textures_.apiHandle(pacifier_, frame, 0);
+    info.m_flNormalizedX = pacifierX_;
+    info.m_flNormalizedY = pacifierY_;
+    info.m_flNormalizedSize = pacifierSize_;
+    device_.EnableNonInteractiveMode(mode, &info);
+}
+
+void RenderContext::RefreshFrontBufferNonInteractive() { device_.RefreshFrontBufferNonInteractive(); }
 void* RenderContext::LockRenderData(int sizeInBytes) {
     renderData_.push_back(std::make_unique<uint8_t[]>(static_cast<size_t>(sizeInBytes)));
     return renderData_.back().get();

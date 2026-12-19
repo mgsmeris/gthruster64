@@ -72,10 +72,12 @@ public:
     void setFlashlightMode(bool enabled) { flashlightMode_ = enabled; }
     // Where the colour-correction pass reads its weights from; null reports no correction.
     void setColorCorrection(IColorCorrectionSystem* system) { colorCorrection_ = system; }
+    IColorCorrectionSystem* colorCorrection() const { return colorCorrection_; }
     // Where the frame-buffer standard textures (the render targets the engine copies the frame into) are found by name.
     void setTextures(TextureServices* textures) { textures_ = textures; }
     // The cubemap TEXTURE_LOCAL_ENV_CUBEMAP binds: the one the map's env_cubemap entity nearest the surface chose.
     void setLocalCubemap(intptr_t handle) { localCubemap_ = handle; }
+    intptr_t localCubemap() const { return localCubemap_; }
     // The format of the morph the context bound (0: none); the shader API reports it to the shaders.
     void setBoundMorphFormat(int format) { boundMorphFormat_ = format; }
 

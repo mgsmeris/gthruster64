@@ -56,6 +56,17 @@ void DeleteKeyValues(KeyValues* tree) {
     if (tree) reinterpret_cast<SdkKeyValues*>(tree)->deleteThis();
 }
 
+KeyValues* NewKeyValues(const char* name) { return reinterpret_cast<KeyValues*>(new SdkKeyValues(name)); }
+
+std::vector<KeyValueText> TextValues(KeyValues& tree) {
+    std::vector<KeyValueText> values;
+    for (SdkKeyValues* key = reinterpret_cast<SdkKeyValues&>(tree).GetFirstSubKey(); key; key = key->GetNextKey()) {
+        if (key->GetDataType() == SdkKeyValues::TYPE_NONE) continue;
+        values.push_back({key->GetName(), key->GetString()});
+    }
+    return values;
+}
+
 KeyValues* KeyValuesProxyBridge::build(const VmtDoc& doc, uint32_t node) { return reinterpret_cast<KeyValues*>(buildKey(doc, node)); }
 
 void KeyValuesProxyBridge::release(KeyValues* keyValues) { DeleteKeyValues(keyValues); }

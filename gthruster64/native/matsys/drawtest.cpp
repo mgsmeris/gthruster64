@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
     std::printf("shader DLLs\n");
     HMODULE vstdlib = LoadLibraryExA((bin + "\\vstdlib.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     if (vstdlib) g_vstdlibFactory = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(vstdlib, "CreateInterface"));
-    ShaderSystem shaders(*api, *shadow, stack->services(), hardware, &config, vstdlib ? &cvarFactory : nullptr);
+    ShaderSystem shaders(*api, *shadow, &stack->services(), hardware, &config, vstdlib ? &cvarFactory : nullptr);
     std::string error;
     check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + L"\\stdshader_dx9.dll", error), "stdshader_dx9.dll loaded and connected", error);
     check(shaders.catalog().find("UnlitGeneric") && shaders.catalog().find("LightmappedGeneric") && shaders.catalog().find("VertexLitGeneric"),

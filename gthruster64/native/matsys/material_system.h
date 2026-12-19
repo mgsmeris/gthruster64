@@ -12,6 +12,7 @@
 #include "../gamesdk/console_interface.h"
 #include "gmod/imaterialsystem.h"
 #include "lightmaps.h"
+#include "material_var.h"
 #include "prefetch_service.h"
 #include "render_backend.h"
 #include "shader_util.h"
@@ -28,7 +29,10 @@ class SystemConsole;
 // Sets the data export "cvar" of the DLL.
 void PublishCvar(ICvar* cvar);
 
-class MaterialSystem final : public IMaterialSystemInternal, private SystemTailHost {
+class MaterialSystem final : public IMaterialSystemInternal,
+                             private SystemTailHost,
+                             private ToneMapSettingsSource,
+                             private TextureFallbacks {
 public:
     static MaterialSystem& instance();
 
@@ -39,7 +43,8 @@ public:
     void* interfaceByName(const char* name, int* returnCode);
 
     CreateInterfaceFn appFactory() const { return appFactory_; }
-    RenderBackend* backend() { return backend_.get(); }
+    // The backend once the device is attached (SetMode): what draws, the textures and the render queue need it.
+    RenderBackend* live() const { return backend_ && backend_->hasDevice() ? backend_.get() : nullptr; }
     ShaderUtil* shaderUtil() { return util_.get(); }
 
     bool Connect(CreateInterfaceFn factory) override;
@@ -65,14 +70,30 @@ private:
     void uncacheUnusedMaterials() override { UncacheUnusedMaterials(false); }
     void message(const char* text) override;
 
+    // ToneMapSettingsSource
+    ToneMapSettings toneMapSettings() const override;
+
+    // TextureFallbacks
+    ITexture* localCubemap() override { return GetLocalCubemap(); }
+    ITexture* errorTexture() override { return errorTexture_; }
+
     void registerConsole();
-    bool createBackend(void* window);
+    void unregisterConsole();
+    bool createBackend(void* window, const MaterialSystem_Config_t& config);   // the device, then createAssets and the device's part of the backend
+    void applyVideoMode();              // the mode config_ asks for, on the device that exists
+    bool createAssets();                // the backend without the device: shader DLLs, materials, lightmaps
+    void destroyBackend();              // everything createBackend and createAssets made
     std::vector<std::wstring> shaderDllPaths() const;
     // Reads the console variables into a configuration, as UpdateConfig does (system_config.cpp).
     MaterialSystem_Config_t configFromConsole() const;
+    void writeConfigToConsole(const MaterialSystem_Config_t& config);
+    // The hardware's recommended settings for the current DirectX level, written to the console variables as stock ModInit does.
+    void applyRecommendedSettings(bool forceAll);
     // The current value of a material system console variable; `fallback` before the console exists.
     int consoleInt(const char* name, int fallback) const;
     float consoleFloat(const char* name, float fallback) const;
+    void setConsole(const char* name, int value);     // a console variable of this DLL; a name it does not have is ignored
+    void setConsole(const char* name, float value);
     ShaderDeviceInfo_t deviceInfo(const MaterialSystem_Config_t& config) const;
     RenderMode renderMode() const;
     void forEachMaterial(void (*action)(Material&, void*), void* context);
@@ -92,6 +113,10 @@ private:
     bool initialised_ = false;
     bool modInitialised_ = false;
     bool inFrame_ = false;
+    // A new video mode waits for the next SwapBuffers, as the stock device applies one at its next Present: the engine's mode change
+    // callbacks reach the client DLL, which is not loaded yet when the engine first changes the mode at start-up.
+    bool videoModePending_ = false;
+    bool deviceWindowed_ = true;   // the window mode the device was last given
     bool inStubMode_ = false;
     bool editorMaterials_ = false;
     bool threadingAllowed_ = true;
@@ -118,6 +143,7 @@ private:
     // backend) exists, as the stock DLL's static object allows.
     std::unique_ptr<ColorCorrectionService> colorCorrection_;
     std::unique_ptr<RenderBackend> backend_;
+    ITexture* errorTexture_ = nullptr;   // the texture named "error", one reference held while the device exists
     PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
     StudioServices studio_;      // G64StudioServices001: the renderer's part of studiorender's draw path, served in the modes with a render queue
     std::unique_ptr<SystemTail> tail_;

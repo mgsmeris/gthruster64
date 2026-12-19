@@ -13,6 +13,7 @@
 #include "mathlib/vmatrix.h"
 
 #include "diag.h"
+#include "matrix_layout.h"
 #include "pixel_size.h"
 #include "material.h"
 #include "queued_mesh.h"
@@ -309,6 +310,8 @@ QueuedRenderContext::QueuedRenderContext(const QueuedContextParts& parts)
     : queue_(parts.queue),
       executor_(parts.executor),
       textures_(parts.textures),
+      queries_(parts.queries),
+      toneMapping_(parts.toneMapping),
       targets_(parts.textures, parts.backBufferWidth, parts.backBufferHeight),
       backWidth_(parts.backBufferWidth),
       backHeight_(parts.backBufferHeight),
@@ -460,13 +463,16 @@ ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_; }
 void QueuedRenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
 IMaterial* QueuedRenderContext::GetCurrentMaterial() { return currentMaterial_; }
 int QueuedRenderContext::GetCurrentNumBones() const { return numBones_; }
-void* QueuedRenderContext::GetCurrentProxy() { return nullptr; }
+void* QueuedRenderContext::GetCurrentProxy() { G64_UNIMPLEMENTED(); return nullptr; }
 void QueuedRenderContext::SetNumBoneWeights(int numBones) {
     numBones_ = numBones;
     record(&RenderContext::SetNumBoneWeights, numBones);
 }
 void QueuedRenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { record(&RenderContext::LoadBoneMatrix, boneIndex, matrix); }
-int QueuedRenderContext::CompareMaterialCombos(IMaterial*, IMaterial*, int, int) { return 0; }
+// Answered here, on the game thread: the comparison reads only what a precached material keeps (render_context.cpp).
+int QueuedRenderContext::CompareMaterialCombos(IMaterial* material1, IMaterial* material2, int lightMapID1, int lightMapID2) {
+    return executor_.CompareMaterialCombos(material1, material2, lightMapID1, lightMapID2);
+}
 
 // ---- render targets and viewport
 
@@ -597,9 +603,12 @@ void QueuedRenderContext::OverrideTextureFilter(bool minFilter, int filter) { re
 void QueuedRenderContext::OverrideBlend(bool enable, bool separate, int source, int destination, int operation) { record(&RenderContext::OverrideBlend, enable, separate, source, destination, operation); }
 void QueuedRenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, int destination, int operation) { record(&RenderContext::OverrideBlendAlpha, enable, separate, source, destination, operation); }
 
+// Stock 0x36DB0: returns the state before the call.
 bool QueuedRenderContext::EnableClipping(bool enable) {
+    if (enable == clippingEnabled_) return enable;
+    clippingEnabled_ = enable;
     record(&RenderContext::EnableClipping, enable);
-    return true;
+    return !enable;
 }
 void QueuedRenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
     heightClipMode_ = mode;
@@ -667,45 +676,45 @@ void QueuedRenderContext::LoadIdentity() {
     transforms_.LoadIdentity();
     record(&RenderContext::LoadIdentity);
 }
+// transforms_ is the render thread's shader API stack as it will be, in Direct3D's layout: the game's VMatrix transposed
+// (RenderContext::LoadMatrix).
+static sa12::M4 apiMatrix(const ::VMatrix& matrix) {
+    sa12::M4 m;
+    transposeMatrix(matrix.Base(), m.F());
+    return m;
+}
 void QueuedRenderContext::LoadMatrix(const ::VMatrix& matrix) {
-    transforms_.Load(matrix.Base());
+    transforms_.Load(apiMatrix(matrix).F());
     record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::LoadMatrix), matrix);
 }
 void QueuedRenderContext::LoadMatrix(const matrix3x4_t& matrix) {
-    transforms_.Load(::VMatrix(matrix).Base());
+    transforms_.Load(apiMatrix(::VMatrix(matrix)).F());
     record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::LoadMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrix(const ::VMatrix& matrix) {
-    sa12::M4 a;
-    std::memcpy(a.F(), matrix.Base(), 64);
-    transforms_.Mult(a);
+    transforms_.Mult(apiMatrix(matrix));
     record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrix(const matrix3x4_t& matrix) {
-    sa12::M4 a;
-    std::memcpy(a.F(), ::VMatrix(matrix).Base(), 64);
-    transforms_.Mult(a);
+    transforms_.Mult(apiMatrix(::VMatrix(matrix)));
     record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrixLocal(const ::VMatrix& matrix) {
-    sa12::M4 a;
-    std::memcpy(a.F(), matrix.Base(), 64);
-    transforms_.MultLocal(a);
+    transforms_.MultLocal(apiMatrix(matrix));
     record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrixLocal), matrix);
 }
 void QueuedRenderContext::MultMatrixLocal(const matrix3x4_t& matrix) {
-    sa12::M4 a;
-    std::memcpy(a.F(), ::VMatrix(matrix).Base(), 64);
-    transforms_.MultLocal(a);
+    transforms_.MultLocal(apiMatrix(::VMatrix(matrix)));
     record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrixLocal), matrix);
 }
 void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) {
     const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
-    std::memcpy(matrix->Base(), transforms_.Top(index).F(), 64);
+    transposeMatrix(transforms_.Top(index).F(), matrix->Base());
 }
 void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, matrix3x4_t* matrix) {
-    const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
-    std::copy_n(transforms_.Top(index).F(), 12, matrix->Base());
+    ::VMatrix full;
+    GetMatrix(mode, &full);
+    std::copy_n(full.Base(), 12, matrix->Base());
 }
 void QueuedRenderContext::Ortho(double left, double top, double right, double bottom, double zNear, double zFar) {
     transforms_.Ortho(left, top, right, bottom, zNear, zFar);
@@ -764,14 +773,19 @@ void QueuedRenderContext::SetFlashlightStateEx(const FlashlightState_t& state, c
     keepTexture(depthTexture);
     record(&RenderContext::SetFlashlightStateEx, state, worldToTexture, depthTexture);
 }
+// The tone mapping state is the game thread's (ToneMapping, as stock's CMatRenderContextBase keeps it in the queued
+// context); only the scale it arrives at goes to the render thread.
 void QueuedRenderContext::SetToneMappingScaleLinear(const Vector& scale) {
-    toneMappingScale_ = scale;
+    toneMapping_.noteSent(scale);
     record(&RenderContext::SetToneMappingScaleLinear, scale);
 }
-Vector QueuedRenderContext::GetToneMappingScaleLinear() { return toneMappingScale_; }
-void QueuedRenderContext::ResetToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
-void QueuedRenderContext::SetGoalToneMappingScale(float monoScale) { SetToneMappingScaleLinear(Vector(monoScale, monoScale, monoScale)); }
-void QueuedRenderContext::TurnOnToneMapping() {}
+Vector QueuedRenderContext::GetToneMappingScaleLinear() { return toneMapping_.lastSent(); }
+void QueuedRenderContext::ResetToneMappingScale(float monoScale) { SetToneMappingScaleLinear(toneMapping_.reset(monoScale)); }
+void QueuedRenderContext::SetGoalToneMappingScale(float monoScale) { toneMapping_.setGoal(monoScale); }
+void QueuedRenderContext::TurnOnToneMapping() {
+    Vector scale;
+    if (toneMapping_.advance(scale)) SetToneMappingScaleLinear(scale);
+}
 
 // ---- meshes, buffers and drawing
 
@@ -1031,9 +1045,11 @@ void QueuedRenderContext::DrawScreenSpaceQuad(IMaterial* material) {
 }
 
 void QueuedRenderContext::DrawScreenSpaceRectangle(IMaterial* material, int destx, int desty, int width, int height, float srcX0, float srcY0, float srcX1,
-                                                   float srcY1, int srcWidth, int srcHeight, void*, int xDice, int yDice) {
+                                                   float srcY1, int srcWidth, int srcHeight, void* clientRenderable, int xDice, int yDice) {
     if (!material) return;
-    bindMaterial(*materialOf(material), nullptr);
+    // The client hands its world entity here for the proxies of the material: dev/engine_post gets its UV transform, its bloom and
+    // its colour correction from one, and a proxy of an entity does nothing when it is given none.
+    bindMaterial(*materialOf(material), clientRenderable);
     if (currentHidden_) return;
     record(&RenderContext::drawBoundScreenSpaceRectangle, destx, desty, width, height, srcX0, srcY0, srcX1, srcY1, srcWidth, srcHeight, xDice, yDice);
 }
@@ -1073,16 +1089,19 @@ int QueuedRenderContext::SelectionMode(bool selectionMode) {
 void QueuedRenderContext::SelectionBuffer(unsigned int* buffer, int size) {
     sync([=](RenderContext& context) { context.SelectionBuffer(buffer, size); });
 }
+// As stock's queued context: the handle is made here and its shader API queries on the render thread; a result read
+// answers the last one that came back and has the render thread take in newer ones. Neither waits for the render thread.
 OcclusionQueryObjectHandle_t QueuedRenderContext::CreateOcclusionQueryObject() {
-    OcclusionQueryObjectHandle_t handle = nullptr;
-    sync([&](RenderContext& context) { handle = context.CreateOcclusionQueryObject(); });
-    return handle;
+    const OcclusionQueryObjectHandle_t query = queries_.create();
+    record(&RenderContext::makeOcclusionQueries, query);
+    return query;
 }
-void QueuedRenderContext::ResetOcclusionQueryObject(OcclusionQueryObjectHandle_t) {}
+void QueuedRenderContext::ResetOcclusionQueryObject(OcclusionQueryObjectHandle_t query) {
+    record(&RenderContext::ResetOcclusionQueryObject, query);
+}
 int QueuedRenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjectHandle_t query) {
-    int pixels = 0;
-    sync([&](RenderContext& context) { pixels = context.OcclusionQuery_GetNumPixelsRendered(query); });
-    return pixels;
+    record(&RenderContext::pollOcclusionQuery, query);
+    return queries_.lastResult(query);
 }
 void QueuedRenderContext::PushDeformation(const DeformationBase_t* deformation) {
     if (!deformation) return;
@@ -1147,18 +1166,36 @@ bool QueuedRenderContext::GetMorphAccumulatorTexCoord(Vector2D* texCoord, IMorph
     texCoord->Init(uv[0], uv[1]);
     return true;
 }
-void QueuedRenderContext::EnableColorCorrection(bool) { unsupported("EnableColorCorrection"); }
-ColorCorrectionHandle_t QueuedRenderContext::AddLookup(const char*) {
-    unsupported("AddLookup");
-    return 0;
+
+// ---- colour correction
+//
+// Making and filling a lookup answers the caller and touches the device, so it runs at once on the render thread (the game does it
+// when a color_correction entity appears, not per frame). The weights are part of the frame: they are recorded, so the pass that
+// reads them sees the reset and the weights of its own frame.
+
+void QueuedRenderContext::EnableColorCorrection(bool enable) { record(&RenderContext::EnableColorCorrection, enable); }
+ColorCorrectionHandle_t QueuedRenderContext::AddLookup(const char* name) {
+    ColorCorrectionHandle_t handle = 0;
+    sync([&handle, name](RenderContext& context) { handle = context.AddLookup(name); });
+    return handle;
 }
-bool QueuedRenderContext::RemoveLookup(ColorCorrectionHandle_t) { return false; }
-void QueuedRenderContext::LockLookup(ColorCorrectionHandle_t) {}
-void QueuedRenderContext::LoadLookup(ColorCorrectionHandle_t, const char*) {}
-void QueuedRenderContext::UnlockLookup(ColorCorrectionHandle_t) {}
-void QueuedRenderContext::SetLookupWeight(ColorCorrectionHandle_t, float) {}
-void QueuedRenderContext::ResetLookupWeights() {}
-void QueuedRenderContext::SetResetable(ColorCorrectionHandle_t, bool) {}
+bool QueuedRenderContext::RemoveLookup(ColorCorrectionHandle_t handle) {
+    bool removed = false;
+    sync([&removed, handle](RenderContext& context) { removed = context.RemoveLookup(handle); });
+    return removed;
+}
+void QueuedRenderContext::LockLookup(ColorCorrectionHandle_t handle) {
+    sync([handle](RenderContext& context) { context.LockLookup(handle); });
+}
+void QueuedRenderContext::LoadLookup(ColorCorrectionHandle_t handle, const char* name) {
+    sync([handle, name](RenderContext& context) { context.LoadLookup(handle, name); });
+}
+void QueuedRenderContext::UnlockLookup(ColorCorrectionHandle_t handle) {
+    sync([handle](RenderContext& context) { context.UnlockLookup(handle); });
+}
+void QueuedRenderContext::SetLookupWeight(ColorCorrectionHandle_t handle, float weight) { record(&RenderContext::SetLookupWeight, handle, weight); }
+void QueuedRenderContext::ResetLookupWeights() { record(&RenderContext::ResetLookupWeights); }
+void QueuedRenderContext::SetResetable(ColorCorrectionHandle_t handle, bool resetable) { record(&RenderContext::SetResetable, handle, resetable); }
 
 // ---- calls the stock hardware context ignores, and render data
 
@@ -1170,10 +1207,16 @@ void QueuedRenderContext::Unused7() {}
 void QueuedRenderContext::Unused8() {}
 void QueuedRenderContext::Unidentified195() { unsupported("IMatRenderContext slot 195"); }
 void QueuedRenderContext::SetFullScreenDepthTextureValidityFlag(bool) {}
-void QueuedRenderContext::SetNonInteractivePacifierTexture(ITexture*, float, float, float) {}
-void QueuedRenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture*, MaterialNonInteractiveMode_t) {}
-void QueuedRenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t) {}
-void QueuedRenderContext::RefreshFrontBufferNonInteractive() {}
+void QueuedRenderContext::SetNonInteractivePacifierTexture(ITexture* texture, float normalizedX, float normalizedY, float normalizedSize) {
+    keepTexture(texture);
+    record(&RenderContext::SetNonInteractivePacifierTexture, texture, normalizedX, normalizedY, normalizedSize);
+}
+void QueuedRenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture* texture, MaterialNonInteractiveMode_t mode) {
+    keepTexture(texture);
+    record(&RenderContext::SetNonInteractiveTempFullscreenBuffer, texture, mode);
+}
+void QueuedRenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t mode) { record(&RenderContext::EnableNonInteractiveMode, mode); }
+void QueuedRenderContext::RefreshFrontBufferNonInteractive() { record(&RenderContext::RefreshFrontBufferNonInteractive); }
 void* QueuedRenderContext::LockRenderData(int sizeInBytes) {
     renderData_.push_back(std::make_unique<uint8_t[]>(static_cast<size_t>(sizeInBytes)));
     return renderData_.back().get();

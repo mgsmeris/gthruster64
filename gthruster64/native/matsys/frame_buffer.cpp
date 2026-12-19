@@ -23,7 +23,7 @@ FrameBuffer::Chunk& FrameBuffer::chunkWithRoom(size_t bytes) {
     if (!commandChunks_.empty() && commandChunks_.back().capacity - commandChunks_.back().used >= bytes) return commandChunks_.back();
     Chunk chunk;
     chunk.capacity = kCommandChunkBytes;
-    chunk.memory = std::make_unique<std::byte[]>(chunk.capacity + kAlignment);
+    chunk.memory = std::make_unique_for_overwrite<std::byte[]>(chunk.capacity + kAlignment);   // every record is written before it is read
     commandChunks_.push_back(std::move(chunk));
     return commandChunks_.back();
 }
@@ -51,7 +51,7 @@ void* FrameBuffer::allocateData(size_t bytes) {
     }
     Chunk page;
     page.capacity = std::max(kDataPageBytes, rounded);
-    page.memory = std::make_unique<std::byte[]>(page.capacity + kAlignment);
+    page.memory = std::make_unique_for_overwrite<std::byte[]>(page.capacity + kAlignment);   // the caller fills its block
     page.used = rounded;
     void* block = alignedStart(page.memory.get());
     // A page for one big block is not offered to later blocks: it goes in front of the partly used page.

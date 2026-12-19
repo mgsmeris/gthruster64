@@ -7,6 +7,7 @@
 // Everything the draw refers to stays alive until the slot is released, on the game thread, after its frame was executed.
 #pragma once
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -42,8 +43,10 @@ public:
     void* allocFrameData(size_t bytes, size_t alignment) override;
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;
-    uint64_t recordingFrame() const override { return queue_->frameNumber(); }
-    uint64_t completedFrame() const override { return queue_->framesExecuted(); }
+    // With no renderer no frame is in flight: everything recorded has completed.
+    uint64_t recordingFrame() const override { return queue_ ? queue_->frameNumber() : 0; }
+    uint64_t completedFrame() const override { return queue_ ? queue_->framesExecuted() : UINT64_MAX; }
+    void setPendingFlush(void (*flush)(void* context), void* context) override;
 
     // sr::GeometryService
     sr::GeometryHandle createGeometry(const sr::GeometryDesc& desc, std::vector<uint8_t>&& blob) override;
@@ -77,6 +80,8 @@ private:
     void uploadGlintImage(sr::TextureHandle texture, const uint8_t* image) override;
 
     RenderQueue* queue_ = nullptr;
+    void (*pendingFlush_)(void*) = nullptr;   // the drawer's, called before the queue waits (sr::RenderFront::setPendingFlush)
+    void* pendingFlushContext_ = nullptr;
     QueuedRenderContext* context_ = nullptr;
     sr::StudioServiceSet set_{this, this};
     Material* glintMaterial_ = nullptr;

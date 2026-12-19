@@ -93,6 +93,7 @@ void RenderQueue::waitForJobs(uint64_t jobCount) {
 }
 
 void RenderQueue::endFrame() {
+    if (beforeWait_) beforeWait_(beforeWaitContext_);
     publish(true);
     if (!threaded()) {
         collectCompleted();
@@ -113,6 +114,7 @@ void RenderQueue::endFrame() {
 }
 
 void RenderQueue::drain() {
+    if (beforeWait_) beforeWait_(beforeWaitContext_);
     publishPartial();
     uint64_t target;
     {
@@ -125,6 +127,7 @@ void RenderQueue::drain() {
 
 void RenderQueue::runSync(ServiceFn fn, void* argument) {
     assert(std::this_thread::get_id() != executorThread_ || !threaded());
+    if (beforeWait_) beforeWait_(beforeWaitContext_);
     publishPartial();
     Job job;
     job.service = fn;

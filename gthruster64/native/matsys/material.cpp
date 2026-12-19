@@ -7,7 +7,9 @@
 #include <cstring>
 
 #include "diag.h"
+#include "gmod/ishader.h"
 #include "material_dict.h"
+#include "render/textures/gmod_texture.h"
 #include "var_block.h"
 
 namespace g64ms {
@@ -105,6 +107,7 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 Material::~Material() {
     dict_.loader().cancel(*ticket_);
     releasePublishedVars();
+    closeBlockPool();
     if (renderState_)
         if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
 }
@@ -113,6 +116,18 @@ void Material::publishVars(VarBlock* block, uint32_t changeId) {
     if (publishedVars_) publishedVars_->release();
     publishedVars_ = block;
     publishedChangeId_ = changeId;
+}
+
+const std::shared_ptr<VarBlockPool>& Material::blockPool() {
+    if (!blockPool_) blockPool_ = std::make_shared<VarBlockPool>();
+    return blockPool_;
+}
+
+// A block of the old list of variables must not be filled for the new one.
+void Material::closeBlockPool() {
+    if (!blockPool_) return;
+    blockPool_->close();
+    blockPool_.reset();
 }
 
 Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
@@ -166,6 +181,7 @@ void Material::load() {
 
 MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
     var->setOwner(this);
+    closeBlockPool();
     vars_.push_back(std::move(var));
     return vars_.back().get();
 }
@@ -184,6 +200,7 @@ void Material::rebuildParamPointers() {
 }
 
 bool Material::buildVars() {
+    closeBlockPool();
     vars_.clear();
     paramPointers_.clear();
     shaderName_.clear();
@@ -288,6 +305,66 @@ bool Material::buildVars() {
 bool Material::flag(uint32_t bit) const {
     settle();
     return !vars_.empty() && (static_cast<uint32_t>(vars_[0]->m_intVal) & bit) != 0;
+}
+
+bool Material::flag2(uint32_t bit) const {
+    constexpr size_t kFlags2 = 2;
+    settle();
+    return vars_.size() > kFlags2 && (static_cast<uint32_t>(vars_[kFlags2]->m_intVal) & bit) != 0;
+}
+
+// ---- what the shader decided about the material. Stock's accessors (CMaterial vtable 0xADF68, the slot in brackets) all
+// complete the material first (Precache, slot 63) and then read $flags2; the engine builds the map's surfaces, lightmaps and
+// tangents from the answers, and the particle system picks its vertex layout from IsSpriteCard.
+
+bool Material::IsVertexLit() {   // [19] 0x101B0
+    Precache();
+    return renderState_ && flag2(MATERIAL_VAR2_LIGHTING_VERTEX_LIT);
+}
+bool Material::UsesEnvCubemap() {   // [22] 0x12520
+    Precache();
+    return shader() && flag2(MATERIAL_VAR2_USES_ENV_CUBEMAP);
+}
+bool Material::NeedsTangentSpace() {   // [23] 0x106E0
+    Precache();
+    return shader() && flag2(MATERIAL_VAR2_NEEDS_TANGENT_SPACES);
+}
+bool Material::NeedsPowerOfTwoFrameBufferTexture(bool checkThisFrame) {   // [24] 0x10600: the shader answers (its slot 11)
+    Precache();
+    IShader* instance = shader();
+    return instance && !paramPointers_.empty() && instance->NeedsPowerOfTwoFrameBufferTexture(paramPointers_.data(), checkThisFrame);
+}
+bool Material::NeedsFullFrameBufferTexture(bool checkThisFrame) {   // [25] 0x10550: the shader's slot 12
+    Precache();
+    IShader* instance = shader();
+    return instance && !paramPointers_.empty() && instance->NeedsFullFrameBufferTexture(paramPointers_.data(), checkThisFrame);
+}
+bool Material::GetPropertyFlag(int type) {   // [32] 0xEEA0
+    constexpr int kNeedsLightmap = 0;          // MATERIAL_PROPERTY_NEEDS_LIGHTMAP
+    constexpr int kNeedsBumpedLightmaps = 3;   // MATERIAL_PROPERTY_NEEDS_BUMPED_LIGHTMAPS
+    Precache();
+    if (!renderState_) return false;
+    if (type == kNeedsLightmap) return flag2(MATERIAL_VAR2_LIGHTING_LIGHTMAP);
+    if (type == kNeedsBumpedLightmaps) return flag2(MATERIAL_VAR2_LIGHTING_BUMPED_LIGHTMAP);
+    return false;
+}
+bool Material::NeedsLightmapBlendAlpha() {   // [38] 0x105B0
+    Precache();
+    return flag2(MATERIAL_VAR2_BLEND_WITH_LIGHTMAP_ALPHA);
+}
+bool Material::NeedsSoftwareLighting() {   // [39] 0x10660
+    Precache();
+    return shader() && flag2(MATERIAL_VAR2_NEEDS_SOFTWARE_LIGHTING);
+}
+bool Material::IsSpriteCard() {   // [51] 0xFFD0
+    Precache();
+    return renderState_ && flag2(MATERIAL_VAR2_IS_SPRITECARD);
+}
+bool Material::IsUsingVertexID() const { return flag2(MATERIAL_VAR2_USES_VERTEXID); }   // [84] 0x10170: no Precache
+int Material::GetNumAnimationFrames() {   // [6] 0xE870: the representative texture's frames
+    Precache();
+    g64tex::gmod::ITexture* texture = representativeTexture();
+    return texture ? texture->GetNumAnimationFrames() : 1;
 }
 
 void Material::setFlags(uint32_t flags) {
@@ -408,6 +485,7 @@ void Material::Uncache(bool preserveVars) {
     if (!preserveVars) {
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
         releasePublishedVars();
+        closeBlockPool();
         vars_.clear();
         paramPointers_.clear();
         precachedVars_ = false;
@@ -415,9 +493,34 @@ void Material::Uncache(bool preserveVars) {
     precached_ = false;
 }
 
+// A call from inside this material's own load (the shader reading a texture it has just loaded) finds the load under way,
+// as stock's does (its precached bit is set before the shader runs).
 void Material::Precache() {
     settle();
+    if (t_loading == this) return;
     load();
+}
+
+g64tex::gmod::ITexture* Material::representativeTexture() {
+    MaterialVar* representative = findOwnVar("$basetexture");
+    if (!representative || !representative->storedTexture() || representative->storedTexture() == kLocalCubemapTexture) {
+        representative = nullptr;
+        for (const std::unique_ptr<MaterialVar>& var : vars_) {
+            if (!var->storedTexture() || var->storedTexture() == kLocalCubemapTexture) continue;
+            representative = var.get();
+            break;
+        }
+    }
+    // The materials' textures are the texture library's fronts (texture_services.h).
+    return representative ? reinterpret_cast<g64tex::gmod::ITexture*>(representative->storedTexture()) : nullptr;
+}
+
+int Material::mappingSize(bool height) {
+    constexpr int kNoTextureSize = 64;
+    Precache();
+    g64tex::gmod::ITexture* texture = representativeTexture();
+    if (!texture) return kNoTextureSize;
+    return height ? texture->GetMappingHeight() : texture->GetMappingWidth();
 }
 
 VertexFormat_t Material::GetVertexFormat() const {

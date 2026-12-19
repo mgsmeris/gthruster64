@@ -7,6 +7,7 @@
 #include "shaderapi/ishadershadow.h"
 
 #include "diag.h"
+#include "shader_util.h"
 
 namespace g64ms {
 
@@ -17,10 +18,19 @@ constexpr const char* kHardwareConfigInterface = "MaterialSystemHardwareConfig01
 constexpr const char* kSystemConfigInterface = "VMaterialSystemConfig002";
 constexpr int kNoSampler = -1;
 constexpr const char* kLocalCubemapName = "env_cubemap";   // the map's local cubemap, bound by the shader at draw time
+constexpr int kFlagsParam = 0;                             // $flags
+constexpr int kFlags2Param = 2;                            // $flags2; the shaders' standard parameter order (shaderlib BaseShader.h)
 
 // The standard parameters every CBaseShader declares first (ShaderMaterialVars_t).
 constexpr size_t kColorParam = 4;
 constexpr size_t kAlphaParam = 5;
+// The modulation combination bits a shader is drawn with (IShader::ComputeModulationFlags).
+constexpr int kModulationColor = 1;
+constexpr int kModulationAlpha = 2;
+constexpr int kModulationFlashlight = 4;
+constexpr int kModulationBakedLighting = 8;
+constexpr int kModulationEditor = 16;
+constexpr int kCombinationFlags2 = MATERIAL_VAR2_USE_FLASHLIGHT | MATERIAL_VAR2_USE_FIXED_FUNCTION_BAKED_LIGHTING | MATERIAL_VAR2_USE_EDITOR;
 
 constexpr VMatrix kIdentityMatrix = {{{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};
 
@@ -71,12 +81,16 @@ struct FactoryTarget {
 };
 FactoryTarget g_factoryTarget;
 
+void* serveOwnInterface(const char* name) {
+    if (!_stricmp(name, kShaderSystemInterface)) return g_factoryTarget.shaderSystem;
+    if (!_stricmp(name, kHardwareConfigInterface)) return g_factoryTarget.hardwareConfig;
+    if (!_stricmp(name, kSystemConfigInterface)) return g_factoryTarget.systemConfig;
+    return nullptr;
+}
+
 void* serveInterface(const char* name, int* returnCode) {
-    void* found = nullptr;
-    if (!_stricmp(name, kShaderSystemInterface)) found = g_factoryTarget.shaderSystem;
-    else if (!_stricmp(name, kHardwareConfigInterface)) found = g_factoryTarget.hardwareConfig;
-    else if (!_stricmp(name, kSystemConfigInterface)) found = g_factoryTarget.systemConfig;
-    else if (g_factoryTarget.parent) return g_factoryTarget.parent(name, returnCode);
+    void* const found = serveOwnInterface(name);
+    if (!found && g_factoryTarget.parent) return g_factoryTarget.parent(name, returnCode);
     if (returnCode) *returnCode = found ? 0 : 1;
     return found;
 }
@@ -121,16 +135,22 @@ public:
 
     void LoadTexture(IMaterialVar* textureVar, const char* textureGroup, int additionalCreationFlags) override {
         if (!textureVar || !textureVar->IsDefined() || textureVar->type() == MATERIAL_VAR_TYPE_TEXTURE) return;
-        textureVar->SetTextureValue(owner_.textures_.load(textureVar->GetStringValue(), textureGroup, additionalCreationFlags));
+        textureVar->SetTextureValue(owner_.textures_->load(textureVar->GetStringValue(), textureGroup, additionalCreationFlags));
     }
     void LoadBumpMap(IMaterialVar* textureVar, const char* textureGroup) override {
         LoadTexture(textureVar, textureGroup, kNormalMapFlag);
     }
-    void LoadCubeMap(IMaterialVar**, IMaterialVar* textureVar, int additionalCreationFlags) override {
+    void LoadCubeMap(IMaterialVar** params, IMaterialVar* textureVar, int additionalCreationFlags) override {
         if (!textureVar || !textureVar->IsDefined() || textureVar->type() == MATERIAL_VAR_TYPE_TEXTURE) return;
         const char* name = textureVar->GetStringValue();
-        if (!_stricmp(name, kLocalCubemapName)) return;
-        textureVar->SetTextureValue(owner_.textures_.loadCubeMap(name, additionalCreationFlags));
+        if (!_stricmp(name, kLocalCubemapName)) {
+            // Stock (materialsystem.dll 0x49FE0): the marker texture, bound as the context's local cubemap, and the flag the
+            // engine reads to know the material wants one.
+            textureVar->SetTextureValue(kLocalCubemapTexture);
+            if (IMaterialVar* flags2 = params ? params[kFlags2Param] : nullptr) flags2->SetIntValue(flags2->GetIntValueInternal() | MATERIAL_VAR2_USES_ENV_CUBEMAP);
+            return;
+        }
+        textureVar->SetTextureValue(owner_.textures_->loadCubeMap(name, additionalCreationFlags));
     }
 
 private:
@@ -138,7 +158,7 @@ private:
     ShaderSystem& owner_;
 };
 
-ShaderSystem::ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServices& textures, void* hardwareConfig,
+ShaderSystem::ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServices* textures, void* hardwareConfig,
                            void* systemConfig, CreateInterfaceFn parentFactory)
     : api_(api),
       shadow_(shadow),
@@ -158,6 +178,7 @@ ShaderSystem::~ShaderSystem() {
 }
 
 CreateInterfaceFn ShaderSystem::factory() const { return &serveInterface; }
+void* ShaderSystem::ownInterface(const char* name) const { return serveOwnInterface(name); }
 
 bool ShaderSystem::loadShaderDll(const std::wstring& path, std::string& error) {
     std::unique_ptr<ShaderDll> dll = ShaderDll::load(path, factory(), error);
@@ -168,7 +189,8 @@ bool ShaderSystem::loadShaderDll(const std::wstring& path, std::string& error) {
 }
 
 ShaderApiTextureHandle ShaderSystem::textureHandle(ITexture* texture, int frame, int channel) {
-    return texture ? textures_.apiHandle(texture, frame, channel) : 0;
+    if (texture == kLocalCubemapTexture) return localCubemapSource_ ? localCubemapSource_->localCubemap() : 0;
+    return texture ? textures_->apiHandle(texture, frame, channel) : 0;
 }
 
 // Three holds of the entry lock with the texture headers read between them, so that a draw on the render thread waits
@@ -189,7 +211,7 @@ void ShaderSystem::initialiseMaterial(Material& material) {
         EntryLock lock(entryLock_);
         shader->InitShaderInstance(params, initFace_.get(), material.GetName(), material.GetTextureGroupName());
     }
-    for (ITexture* texture : headersRead) textures_.release(texture);   // the shader's own loads hold the ones it uses
+    for (ITexture* texture : headersRead) textures_->release(texture);   // the shader's own loads hold the ones it uses
 
     EntryLock lock(entryLock_);
     buildGroup(*shader, *state, 0, params);
@@ -198,11 +220,15 @@ void ShaderSystem::initialiseMaterial(Material& material) {
         if (api_.IsTranslucent(base.snapshots[pass])) state->flags |= kStateTranslucent;
     if (shader->NeedsFullFrameBufferTexture(params, false)) state->flags |= kStateNeedsFullFrameBuffer;
     if (shader->NeedsPowerOfTwoFrameBufferTexture(params, false)) state->flags |= kStateNeedsPowerOfTwoFrameBuffer;
-    if (base.passCount > 0) {
-        StateSnapshot_t ids[kMaxPassesPerGroup];
-        for (int pass = 0; pass < base.passCount; ++pass) ids[pass] = base.snapshots[pass];
-        state->vertexFormat = api_.ComputeVertexFormat(base.passCount, ids);
-    }
+    // As stock (0x48370): the vertex format covers the plain combination and the flashlight one, whose pass needs the normal
+    // and tangents. With the plain one alone a bumped world material had neither, so the world's meshes came in more formats
+    // than stock's and the flashlight pass read vertices without them.
+    buildGroup(*shader, *state, kModulationFlashlight, params);
+    StateSnapshot_t ids[2 * kMaxPassesPerGroup];
+    int count = 0;
+    for (const SnapshotGroup* group : {&base, static_cast<const SnapshotGroup*>(&state->groups[kModulationFlashlight])})
+        for (int pass = 0; pass < group->passCount; ++pass) ids[count++] = group->snapshots[pass];
+    if (count > 0) state->vertexFormat = api_.ComputeVertexFormat(count, ids);
     material.setRenderState(std::move(state));
 }
 
@@ -235,9 +261,9 @@ std::vector<ITexture*> ShaderSystem::readTextureHeaders(const ShaderDef& def, Ma
         const IMaterialVar* var = params[index];
         if (def.params[index].type != ShaderParamType::Texture || var->type() != MATERIAL_VAR_TYPE_STRING) continue;
         const char* name = var->GetStringValue();
-        if (_stricmp(name, kLocalCubemapName)) textures.push_back(textures_.load(name, material.GetTextureGroupName(), 0));
+        if (_stricmp(name, kLocalCubemapName)) textures.push_back(textures_->load(name, material.GetTextureGroupName(), 0));
     }
-    for (ITexture* texture : textures) textures_.awaitHeader(texture);   // every read is started before the first wait
+    for (ITexture* texture : textures) textures_->awaitHeader(texture);   // every read is started before the first wait
     return textures;
 }
 
@@ -257,12 +283,39 @@ void ShaderSystem::buildGroup(IShader& shader, ShaderRenderState& state, int mod
     SnapshotGroup& group = state.groups[modulation];
     group = SnapshotGroup{};
     group.built = true;
+    // A flashlight combination has no passes while mat_supportflashlight is 0 (stock 0x49790).
+    if ((modulation & kModulationFlashlight) && !static_cast<const MaterialSystem_Config_t*>(systemConfig_)->m_bSupportFlashlight) return;
+
+    // The shader reads the combination off the material while it snapshots, so it is set there first, as stock does
+    // (0x49790 to 0x49866): $color and $alpha at 0.5 for colour and alpha modulation, else 1, and the flashlight,
+    // baked-lighting and editor bits of $flags2. Afterwards $color and $alpha go back, and of $flags2 only those bits:
+    // what the shader itself sets there stays.
+    IMaterialVar* color = params[kColorParam];
+    IMaterialVar* alpha = params[kAlphaParam];
+    IMaterialVar* flags2 = params[kFlags2Param];
+    float savedColor[3];
+    color->GetVecValueInternalCopy(savedColor, 3);
+    const float savedAlpha = alpha->GetFloatValueInternal();
+    const int savedFlags2 = flags2->GetIntValueInternal();
+    const float colorValue = (modulation & kModulationColor) ? 0.5f : 1.0f;
+    color->SetVecValue3(colorValue, colorValue, colorValue);
+    alpha->SetFloatValue((modulation & kModulationAlpha) ? 0.5f : 1.0f);
+    int combination = savedFlags2 & ~kCombinationFlags2;
+    if (modulation & kModulationFlashlight) combination |= MATERIAL_VAR2_USE_FLASHLIGHT;
+    if (modulation & kModulationBakedLighting) combination |= MATERIAL_VAR2_USE_FIXED_FUNCTION_BAKED_LIGHTING;
+    if (modulation & kModulationEditor) combination |= MATERIAL_VAR2_USE_EDITOR;
+    flags2->SetIntValue(combination);
+
     ActiveGroup saved = *active_;
     *active_ = {&group, 0, true};
     shadow_.SetDefaultState();
     shader.DrawElements(params, modulation, &shadow_, nullptr, 0, &group.contextData);
     group.passCount = static_cast<uint8_t>(active_->pass);
     *active_ = saved;
+
+    color->SetVecValue(savedColor, 3);
+    alpha->SetFloatValue(savedAlpha);
+    flags2->SetIntValue((flags2->GetIntValueInternal() & ~kCombinationFlags2) | (savedFlags2 & kCombinationFlags2));
 }
 
 void ShaderSystem::takeSnapshot() {
@@ -303,6 +356,13 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     if (!state->groups[modulation].built) buildGroup(*shader, *state, modulation, params);
     SnapshotGroup& group = state->groups[modulation];
     if (group.passCount == 0) return;
+
+    // Stock CShaderSystem::DrawElements (0x180048660): the bone matrices go to the vertex shader here and nowhere else, for a model
+    // material, or for one that skins in hardware while bones are set.
+    if ((params[kFlagsParam]->GetIntValueInternal() & MATERIAL_VAR_MODEL) ||
+        ((params[kFlags2Param]->GetIntValueInternal() & MATERIAL_VAR2_SUPPORTS_HW_SKINNING) && api_.GetCurrentNumBones() > 0)) {
+        api_.SetSkinningMatrices();
+    }
 
     *active_ = {&group, 0, false};
     api_.SetDefaultState();

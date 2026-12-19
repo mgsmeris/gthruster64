@@ -29,11 +29,18 @@ bool materialsDiffer(const MaterialSystem_Config_t& a, const MaterialSystem_Conf
            a.nFullbright != b.nFullbright || a.m_bSupportFlashlight != b.m_bSupportFlashlight || a.bShowNormalMap != b.bShowNormalMap;
 }
 
-// A different back buffer: the size, the window mode, multisampling and sync need the device to be set up again.
-bool videoModeDiffers(const MaterialSystem_Config_t& a, const MaterialSystem_Config_t& b) {
-    return a.m_VideoMode.m_Width != b.m_VideoMode.m_Width || a.m_VideoMode.m_Height != b.m_VideoMode.m_Height ||
-           a.m_VideoMode.m_RefreshRate != b.m_VideoMode.m_RefreshRate || a.Windowed() != b.Windowed() || a.WaitForVSync() != b.WaitForVSync() ||
-           a.m_nAASamples != b.m_nAASamples || a.m_nAAQuality != b.m_nAAQuality || a.Stencil() != b.Stencil();
+// A different back buffer, by the stock test (OverrideConfig, 0x1fc1d to 0x1fd45): the size, the refresh rate, multisampling, the
+// window mode, the stencil buffer and flag bit 16; the sync only in full screen, where Direct3D 9 needs a device reset for it. A change
+// the stock DLL does not count must not count here either: the engine's mode change callbacks reach the client DLL, and the engine
+// changes the sync from the console while that DLL is still starting.
+bool videoModeDiffers(const MaterialSystem_Config_t& previous, const MaterialSystem_Config_t& next) {
+    constexpr unsigned kFlagBit16 = 1u << 16;
+    constexpr unsigned kModeFlags = MATSYS_VIDCFG_FLAGS_WINDOWED | MATSYS_VIDCFG_FLAGS_STENCIL | kFlagBit16;
+    const unsigned changedFlags = static_cast<unsigned>(previous.m_Flags) ^ static_cast<unsigned>(next.m_Flags);
+    return previous.m_VideoMode.m_Width != next.m_VideoMode.m_Width || previous.m_VideoMode.m_Height != next.m_VideoMode.m_Height ||
+           previous.m_VideoMode.m_RefreshRate != next.m_VideoMode.m_RefreshRate || previous.m_nAASamples != next.m_nAASamples ||
+           previous.m_nAAQuality != next.m_nAAQuality || (changedFlags & kModeFlags) != 0 ||
+           (!next.Windowed() && (changedFlags & MATSYS_VIDCFG_FLAGS_NO_WAIT_FOR_VSYNC) != 0);
 }
 
 }   // namespace
@@ -48,7 +55,7 @@ MaterialSystem_Config_t MaterialSystem::configFromConsole() const {
     config.SetFlag(MATSYS_VIDCFG_FLAGS_DISABLE_BUMPMAP, consoleInt("mat_bumpmap", 1) == 0);
     config.SetFlag(MATSYS_VIDCFG_FLAGS_REDUCE_FILLRATE, consoleInt("mat_reducefillrate", 0) != 0);
 
-    config.m_nAASamples = (std::max)(1, consoleInt("mat_antialias", 0));
+    config.m_nAASamples = consoleInt("mat_antialias", 0);
     config.m_nAAQuality = consoleInt("mat_aaquality", 0);
     config.m_nForceAnisotropicLevel = (std::max)(1, consoleInt("mat_forceaniso", 1));
     config.skipMipLevels = consoleInt("mat_picmip", 0);
@@ -86,31 +93,93 @@ MaterialSystem_Config_t MaterialSystem::configFromConsole() const {
     return config;
 }
 
+// The reverse of configFromConsole, as the stock WriteConfigIntoConVars (0x25380) that SetMode calls: the engine's configuration goes into
+// the console variables, so that the next UpdateConfig reads the same configuration back and changes nothing.
+void MaterialSystem::writeConfigToConsole(const MaterialSystem_Config_t& config) {
+    const auto set = [this](const char* name, auto value) { setConsole(name, value); };
+    set("mat_vsync", static_cast<int>(config.WaitForVSync()));
+    set("mat_trilinear", static_cast<int>(config.ForceTrilinear()));
+    set("mat_specular", static_cast<int>(config.UseSpecular()));
+    set("mat_bumpmap", static_cast<int>(config.UseBumpmapping()));
+    set("mat_reducefillrate", static_cast<int>(config.ReduceFillrate()));
+    set("mat_forceaniso", config.m_nForceAnisotropicLevel);
+    // The level in effect, which is the hardware's: a lower one asked for in `config` is not applied (docs/known-issues.md).
+    set("mat_dxlevel", config_.dxSupportLevel);
+    set("mat_picmip", config.skipMipLevels);
+    set("mat_forcehardwaresync", static_cast<int>(config.ForceHWSync()));
+    set("mat_slopescaledepthbias_normal", config.m_SlopeScaleDepthBias_Normal);
+    set("mat_depthbias_normal", config.m_DepthBias_Normal);
+    set("mat_slopescaledepthbias_decal", config.m_SlopeScaleDepthBias_Decal);
+    set("mat_depthbias_decal", config.m_DepthBias_Decal);
+    set("mat_slopescaledepthbias_shadowmap", config.m_SlopeScaleDepthBias_ShadowMap);
+    set("mat_depthbias_shadowmap", config.m_DepthBias_ShadowMap);
+    set("mat_monitorgamma", config.m_fMonitorGamma);
+    set("mat_monitorgamma_tv_range_min", config.m_fGammaTVRangeMin);
+    set("mat_monitorgamma_tv_range_max", config.m_fGammaTVRangeMax);
+    set("mat_monitorgamma_tv_exp", config.m_fGammaTVExponent);
+    set("mat_monitorgamma_tv_enabled", static_cast<int>(config.m_bGammaTVEnabled));
+    set("mat_antialias", config.m_nAASamples);
+    set("mat_aaquality", config.m_nAAQuality);
+    set("mat_diffuse", static_cast<int>(config.bShowDiffuse));
+    set("mat_normalmaps", static_cast<int>(config.bShowNormalMap));
+    set("mat_showlowresimage", static_cast<int>(config.bShowLowResImage));
+    set("mat_measurefillrate", static_cast<int>(config.bMeasureFillRate));
+    set("mat_fillrate", static_cast<int>(config.bVisualizeFillRate));
+    set("mat_filterlightmaps", static_cast<int>(config.bFilterLightmaps));
+    set("mat_filtertextures", static_cast<int>(config.bFilterTextures));
+    set("mat_mipmaptextures", static_cast<int>(config.bMipMapTextures));
+    set("mat_showmiplevels", static_cast<int>(config.nShowMipLevels));
+    set("mat_reversedepth", static_cast<int>(config.bReverseDepth));
+    set("mat_bufferprimitives", static_cast<int>(config.bBufferPrimitives));
+    set("mat_drawflat", static_cast<int>(config.bDrawFlat));
+    set("mat_softwarelighting", static_cast<int>(config.bSoftwareLighting));
+    set("mat_proxy", static_cast<int>(config.proxiesTestMode));
+    set("mat_compressedtextures", static_cast<int>(config.bCompressedTextures));
+    set("mat_fastspecular", static_cast<int>(config.bShowSpecular));
+    set("mat_fullbright", static_cast<int>(config.nFullbright));
+    set("mat_fastnobump", static_cast<int>(config.m_bFastNoBump));
+    set("mat_motion_blur_enabled", static_cast<int>(config.m_bMotionBlur));
+    set("mat_supportflashlight", static_cast<int>(config.m_bSupportFlashlight));
+}
+
 bool MaterialSystem::UpdateConfig(bool forceUpdate) {
-    if (!backend_) return false;
+    if (!live()) return false;
     return OverrideConfig(configFromConsole(), forceUpdate);
 }
 
-bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& config, bool forceUpdate) {
-    if (!forceUpdate && std::memcmp(&config, &config_, sizeof config) == 0) return true;
+bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bool forceUpdate) {
+    // A configuration with no level set (a registry entry of 0) means the hardware's own.
+    MaterialSystem_Config_t config = requested;
+    if (config.dxSupportLevel <= 0 && hardware_) config.dxSupportLevel = hardware_->GetMaxDXSupportLevel();
+    // The result tells the engine to redownload every lightmap (engine.dll 1147A0, asked every frame by 154600 through
+    // UpdateConfig). Stock (0x1f090) returns false for an unchanged configuration, forced or not, and true only for a forced
+    // change or a change of bAllowCheats; anything else here would rebuild the map's lightmaps every frame.
+    if (std::memcmp(&config, &config_, sizeof config) == 0) return false;
     const MaterialSystem_Config_t previous = config_;
-    const bool newVideoMode = backend_ && videoModeDiffers(previous, config);
-    if (newVideoMode) {
-        SetMode(nullptr, config);   // stores the configuration, sets the device up again and calls the mode change callbacks
-        return backend_ != nullptr;
-    }
     config_ = config;
-    if (!backend_) return true;
+    const bool redownloadLightmaps = forceUpdate || previous.bAllowCheats != config.bAllowCheats;
+    if (!live()) return redownloadLightmaps;
+    if (videoModeDiffers(previous, config)) {
+        Note("new video mode: %dx%d at %d Hz, flags %X, multisampling %d/%d (was %dx%d at %d Hz, flags %X, multisampling %d/%d)",
+             config.m_VideoMode.m_Width, config.m_VideoMode.m_Height, config.m_VideoMode.m_RefreshRate, config.m_Flags, config.m_nAASamples,
+             config.m_nAAQuality, previous.m_VideoMode.m_Width, previous.m_VideoMode.m_Height, previous.m_VideoMode.m_RefreshRate,
+             previous.m_Flags, previous.m_nAASamples, previous.m_nAAQuality);
+        videoModePending_ = true;   // applied at the next SwapBuffers (applyVideoMode)
+    } else if (previous.WaitForVSync() != config.WaitForVSync()) {
+        // In a window the stock device keeps its sync until the next mode change. Ours changes it with no reset: the device takes the
+        // new setting at its next Present, and the back buffer stays as it is.
+        api_->ChangeVideoMode(deviceInfo(config));
+    }
 
     const bool reloadTextures = forceUpdate || texturesDiffer(previous, config);
     const bool rebuildMaterials = forceUpdate || materialsDiffer(previous, config);
-    if (!reloadTextures && !rebuildMaterials) return true;
+    if (!reloadTextures && !rebuildMaterials) return redownloadLightmaps;
 
     // The recorded frames read textures and material state, so they finish before either changes.
-    backend_->drain();
+    live()->drain();
     const MaterialLock_t lock = Lock();
     if (reloadTextures) {
-        backend_->textures().setPicmip(config.skipMipLevels);
+        live()->textures().setPicmip(config.skipMipLevels);
         ReloadTextures();
     }
     if (rebuildMaterials) {
@@ -118,7 +187,7 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& config, bool 
         CacheUsedMaterials();
     }
     Unlock(lock);
-    return true;
+    return redownloadLightmaps;
 }
 
 }   // namespace g64ms

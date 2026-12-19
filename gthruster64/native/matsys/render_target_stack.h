@@ -27,7 +27,7 @@ public:
 
     RenderTargetStack(TextureServices& textures, int backWidth, int backHeight) : textures_(textures) { reset(backWidth, backHeight); }
 
-    // The back buffer changed size: the bottom level follows, an upper level keeps its own.
+    // The back buffer changed size: the stack starts again with the one level that names it.
     void reset(int backWidth, int backHeight) {
         backWidth_ = backWidth;
         backHeight_ = backHeight;

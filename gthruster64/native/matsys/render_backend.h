@@ -18,12 +18,14 @@
 #include "material_dict.h"
 #include "morph.h"
 #include "morph_renderer.h"
+#include "occlusion_queries.h"
 #include "queued_context.h"
 #include "render_context.h"
 #include "render_queue.h"
 #include "shader_system.h"
 #include "shader_util.h"
 #include "texture_stack.h"
+#include "tone_mapping.h"
 
 namespace g64ms {
 
@@ -43,6 +45,7 @@ struct RenderBackendParts {
     CreateInterfaceFn appFactory;
     RenderMode mode;
     std::vector<std::wstring> shaderDlls;   // loaded before the first material is made: the error material needs its shader
+    const ToneMapSettingsSource* toneMapSettings = nullptr;   // null: the console variables' defaults
 };
 
 // Drops the shader state of a material only when no queued frame can still draw with it.
@@ -60,8 +63,11 @@ private:
 
 class RenderBackend {
 public:
-    // Null when the texture library could not start on the device.
+    // Without the device: shader DLLs, materials and lightmaps. attachDevice adds the rest once the device exists; it is false
+    // when the texture library could not start on the device. The accessors marked "device" need hasDevice().
     static std::unique_ptr<RenderBackend> create(const RenderBackendParts& parts);
+    bool attachDevice();
+    bool hasDevice() const { return runtime_ != nullptr; }
     ~RenderBackend();
     RenderBackend(const RenderBackend&) = delete;
     RenderBackend& operator=(const RenderBackend&) = delete;
@@ -69,22 +75,26 @@ public:
     RenderMode mode() const { return mode_; }
     IMatRenderContext& context() { return mode_ == RenderMode::Immediate ? static_cast<IMatRenderContext&>(*render_) : *queued_; }
 
-    void beginFrame();
+    // CMaterialSystem::BeginFrame: `frameTime` is the frame's length in seconds, which paces the tone mapping.
+    void beginFrame(float frameTime);
     void endFrame();
     void swapBuffers();
     void flush();
     void drain();   // everything recorded so far has run
+    // The device's back buffer has a new size: the render targets sized by it are made again, and both contexts answer with it
+    // and start from it. Between frames; what is recorded is drawn first.
+    void backBufferResized(int width, int height);   // device
 
     const RenderBackendParts& parts() const { return parts_; }
-    TextureStack& textures() { return *stack_; }
+    TextureStack& textures() { return *stack_; }   // device
     ShaderSystem& shaders() { return *shaders_; }
     MaterialDict& materials() { return *dict_; }
     LightmapSystem& lightmapSystem() { return *lightmapSystem_; }
-    RenderContext& immediateContext() { return *render_; }
+    RenderContext& immediateContext() { return *render_; }   // device
     QueuedRenderContext* queuedContext() { return queued_.get(); }
     RenderQueue* queue() { return queue_.get(); }
-    MorphManager& morphs() { return *morphs_; }
-    MorphRenderer& morphRenderer() { return *morphRenderer_; }
+    MorphManager& morphs() { return *morphs_; }   // device
+    MorphRenderer& morphRenderer() { return *morphRenderer_; }   // device
 
 private:
     explicit RenderBackend(const RenderBackendParts& parts);
@@ -95,6 +105,9 @@ private:
     std::unique_ptr<ShaderSystem> shaders_;
     std::unique_ptr<MaterialDict> dict_;
     std::unique_ptr<ImmediateContext> immediate_;
+    // Before the contexts and the queue, which use them up to their last recorded command.
+    std::unique_ptr<OcclusionQueries> queries_;
+    std::unique_ptr<ToneMapping> toneMapping_;
     std::unique_ptr<RenderContext> render_;
     std::unique_ptr<ClearBufferQuad> clearQuad_;
     std::unique_ptr<LightmapSystem> lightmapSystem_;

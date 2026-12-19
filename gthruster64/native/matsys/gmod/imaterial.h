@@ -29,6 +29,23 @@ enum MaterialVarFlags : uint32_t {
     MATERIAL_VAR_NOFOG = 1u << 14,
 };
 
+// The bits of $flags2 this DLL reads or sets (MaterialVarFlags2_t; names and values are stock's).
+enum MaterialVarFlags2 : uint32_t {
+    MATERIAL_VAR2_LIGHTING_VERTEX_LIT = 1u << 1,
+    MATERIAL_VAR2_LIGHTING_LIGHTMAP = 1u << 2,
+    MATERIAL_VAR2_LIGHTING_BUMPED_LIGHTMAP = 1u << 3,
+    MATERIAL_VAR2_USES_ENV_CUBEMAP = 1u << 5,
+    MATERIAL_VAR2_NEEDS_TANGENT_SPACES = 1u << 6,
+    MATERIAL_VAR2_NEEDS_SOFTWARE_LIGHTING = 1u << 7,
+    MATERIAL_VAR2_BLEND_WITH_LIGHTMAP_ALPHA = 1u << 8,
+    MATERIAL_VAR2_USE_FLASHLIGHT = 1u << 10,
+    MATERIAL_VAR2_USE_FIXED_FUNCTION_BAKED_LIGHTING = 1u << 11,
+    MATERIAL_VAR2_USE_EDITOR = 1u << 13,
+    MATERIAL_VAR2_IS_SPRITECARD = 1u << 16,
+    MATERIAL_VAR2_USES_VERTEXID = 1u << 17,
+    MATERIAL_VAR2_SUPPORTS_HW_SKINNING = 1u << 18,
+};
+
 class IMaterial {
 public:
     virtual const char* GetName() const = 0;                                                 // 0
