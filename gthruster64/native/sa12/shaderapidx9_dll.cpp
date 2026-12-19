@@ -22,13 +22,9 @@
 #include "../render/render_link.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
+extern "C" bool Sa12ApplyProductOptions();
 extern "C" void Sa12SetLog(void (*log)(const char* line), void* (*stock)(const char* name, int* rc));
 extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name));
-extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
-extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
-extern "C" void Sa12SetDataFolder(const wchar_t* dir);
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
-extern "C" void Sa12SetGpuFlex(bool on);
 
 namespace
 {
@@ -74,18 +70,6 @@ bool Enabled(const std::vector<gtl::Option>& options, const char* key)
 }
 
 // The same switches the in-game module hands to the shader API (gthruster64_dll.cpp, DllMain).
-void ApplyOptions(const std::wstring& folder)
-{
-    const std::vector<gtl::Option> options = gtl::ReadOptions(gtl::Join(folder, L"gthruster-options.txt"));
-    Sa12SetSwitches(Enabled(options, "shaderapi_constant_reuse"), Enabled(options, "shaderapi_depth_only_draws"),
-                    Enabled(options, "shaderapi_texture_heaps"));
-    Sa12SetWarmup(Enabled(options, "shaderapi_warmup"), nullptr);
-    Sa12SetImageQuality(Enabled(options, "gfx_aniso"), Enabled(options, "gfx_aa"), Enabled(options, "gfx_mip_bias"), Enabled(options, "gfx_shadow_res"),
-                        Enabled(options, "gfx_ssao"), Enabled(options, "gfx_soft_shadows"), Enabled(options, "gfx_hdr_tonemap"),
-                        Enabled(options, "gfx_reversed_z"));
-    Sa12SetGpuFlex(Enabled(options, "gfx_gpu_flex") || Enabled(options, "mod_studiorender"));
-}
-
 std::once_flag g_connected;
 
 void Connect()
@@ -93,8 +77,7 @@ void Connect()
     const std::wstring folder = ProductFolder();
     ConnectCore(folder);
     Sa12SetLog(LogLine, nullptr);
-    Sa12SetDataFolder(folder.c_str());      // gthruster64\shadercache, the cache the in-module path fills
-    ApplyOptions(folder);
+    Sa12ApplyProductOptions();      // the gfx_*, shaderapi_* and gpu flex switches, the same call our material system makes
     LogLine("shaderapidx9: gThruster64 D3D12 shader API loaded as the game's shader API module");
 }
 }   // namespace

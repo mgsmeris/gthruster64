@@ -173,7 +173,7 @@ Texture* TextureSystem::loadFile(std::string_view name, std::string_view group) 
     std::lock_guard<std::mutex> lock(mutex_);
     if (const auto found = byName_.find(key); found != byName_.end()) {
         Texture* existing = found->second;
-        existing->dead_.store(false);
+        if (existing->dead_.exchange(false)) deadCount_.fetch_sub(1, std::memory_order_relaxed);
         existing->addRef();
         return existing;
     }
@@ -440,6 +440,8 @@ void TextureSystem::pump() {
 }
 
 void TextureSystem::sweep() {
+    // Nearly every frame has nothing to remove, and the list is thousands of textures long.
+    if (deadCount_.load(std::memory_order_relaxed) == 0) return;
     const uint64_t now = frame_.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < textures_.size();) {
@@ -453,6 +455,7 @@ void TextureSystem::sweep() {
             continue;
         }
         if (Texture::Front* front = texture.front()) front->textureDestroyed();
+        deadCount_.fetch_sub(1, std::memory_order_relaxed);
         byName_.erase(texture.name_);
         textures_[i] = std::move(textures_.back());
         textures_.pop_back();
@@ -467,7 +470,7 @@ void TextureSystem::release(Texture* texture) {
 void TextureSystem::removeIfUnreferenced(Texture* texture) {
     if (texture->refCount() > 0 || texture->dead_.load()) return;
     texture->deadFrame_ = frame_.load(std::memory_order_relaxed);
-    texture->dead_.store(true);
+    if (!texture->dead_.exchange(true)) deadCount_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool TextureSystem::waitForIdle(uint32_t timeoutMs) {

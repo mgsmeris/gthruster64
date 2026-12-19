@@ -8,6 +8,7 @@ EXPORTS
     Sa12ClassifyProjection
     Sa12ConstantBytes
     Sa12ConstantCheck
+    Sa12ApplyProductOptions
     Sa12CreateInterface
     Sa12DebugErrors
     Sa12DepthConvention

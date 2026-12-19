@@ -177,6 +177,8 @@ public:
     M4 fastClipProjection = M4::Identity();
     float camera[4] = { 0, 0, 0.01f, 1 };
     int bones = 0;                       // SetNumBoneWeights
+    int lastBonesSent = 0;               // matrices of the last SetSkinningMatrices, for the draw trace
+    bool modelOwed = false;              // the model matrix changed and the model constants of a draw without bones are not written yet
     float boneMatrices[53][12] = {};
     int maxBoneLoaded = 0;
 
@@ -253,7 +255,8 @@ public:
     // CommitFastClipPlane: the clip plane into the projection's third column.
     void CommitFastClip(const M4& userClipTransform)
     {
-        if (!fastClipDirty || !fastClip) return;
+        // The oblique projection is made from the view and the projection, so it follows them (called before Commit clears `changed`).
+        if (!fastClip || !(fastClipDirty || changed[View] || changed[Projection])) return;
         fastClipDirty = false;
         fastClipProjection = M4::Identity();
         M4 viewToProj = Top(Projection);
@@ -284,7 +287,10 @@ public:
     void Commit(Constants& c, const float fogParams[4], float fogZ, bool reversed)
     {
         if (reversed != reversedZ) { reversedZ = reversed; changed[Projection] = true; }
-        bool view = changed[View], proj = changed[Projection], model = changed[Model] && bones < 1;
+        // A draw with bones takes the model matrix with its palette (CommitBones) and does not read the model-view-projection,
+        // so a model matrix that changed meanwhile stays owed to the next draw without bones.
+        modelOwed = modelOwed || changed[Model];
+        bool view = changed[View], proj = changed[Projection], model = modelOwed && bones < 1;
         if (view)
         {
             float cam[4] = { camera[0], camera[1], camera[2], fogZ };
@@ -310,6 +316,7 @@ public:
         {
             M4 t = Transpose(Top(Model));
             c.SetVs(VsModel, t.F(), 3);
+            modelOwed = false;
         }
         changed[Model] = changed[View] = changed[Projection] = false;
     }
@@ -322,7 +329,9 @@ public:
         int n = maxBoneLoaded + 1;
         if (n < 1) n = 1;
         if (n > 53) n = 53;
+        lastBonesSent = n;
         maxBoneLoaded = 0;
+        modelOwed = modelOwed || changed[Model];   // the palette has the model matrix now; the model-view-projection does not
         changed[Model] = false;
         c.SetVs(VsModel, boneMatrices[0], n * 3);
     }

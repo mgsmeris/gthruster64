@@ -7,6 +7,7 @@
 //
 // Interface methods that are not implemented yet are counted stubs (sa12_stubs.h, generated):
 // each logs its name once when reached.
+#include <unordered_map>
 #include <windows.h>
 #include <intrin.h>
 #include <d3d12.h>
@@ -95,6 +96,45 @@ static void Say(const char* fmt, ...)
 }
 
 static std::atomic<uint8_t> g_stubSeen[StubCount];
+
+// ---- One-frame draw trace (diagnostic) -------------------------------------------------------
+// A file named trace-frame in the gthruster64 folder (beside bin\win64, which holds this module) asks for it: Present looks
+// every 30 frames, deletes the file, and the next whole frame logs each draw (material, shaders, state, target, viewport, the
+// textures of samplers 0-7), 4000 lines at most. Present and the draws run on the same thread; the state is atomic anyway.
+enum TraceState { TraceIdle, TraceArmed, TraceOn };
+static std::atomic<int> g_traceFrame{ TraceIdle };
+static int g_traceLines = 0;
+static std::unordered_map<uint64_t, int> g_traceConstantDumps;   // draws whose constants a trace has written, per shader pair
+static constexpr int TraceMaxLines = 4000;
+
+static std::wstring TraceRequestPath()
+{
+    HMODULE self = nullptr;
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&TraceRequestPath), &self) || !GetModuleFileNameW(self, path, MAX_PATH))
+        return {};
+    std::wstring dir = path;
+    for (int up = 0; up < 3; up++) dir.resize(dir.find_last_of(L"\\/"));   // module, win64, bin
+    return dir + L"\\trace-frame";
+}
+
+static void TraceHdrState();     // after the hardware config
+
+static void TraceFrameTick()
+{
+    static unsigned presents = 0;
+    static const std::wstring request = TraceRequestPath();
+    switch (g_traceFrame.load(std::memory_order_relaxed))
+    {
+    case TraceOn: g_traceFrame.store(TraceIdle, std::memory_order_relaxed); Say("trace: frame ends, %d draws", g_traceLines); return;
+    case TraceArmed: g_traceFrame.store(TraceOn, std::memory_order_relaxed); g_traceLines = 0; g_traceConstantDumps.clear(); Say("trace: frame begins"); TraceHdrState(); return;
+    default: break;
+    }
+    if (++presents % 30 || request.empty() || GetFileAttributesW(request.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    DeleteFileW(request.c_str());
+    g_traceFrame.store(TraceArmed, std::memory_order_relaxed);
+}
 
 // LOCK_SHADERAPI: with the queued material system (mat_queue_mode 2) draws come from the render
 // thread while texture uploads and snapshots can come from the main thread; every entry point
@@ -908,6 +948,7 @@ public:
         ApiLock lock;      // the render thread presents while the main thread may upload
         g_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         if (!frame.dev) return;
+        TraceFrameTick();
         LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
         struct PresentEnd
         {
@@ -1361,7 +1402,9 @@ public:
         ApplyFogColor(eff);
         st.fixed[12] = fixedFog[0]; st.fixed[13] = fixedFog[1]; st.fixed[14] = fixedFog[2]; st.fixed[15] = 1;
         device->render.unbound = 0;
+        const uint64_t skippedBefore = device->render.skipped;
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
+        if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn) TraceDraw(eff, st, cur.count ? cur.prims[0].m_NumIndices : 0, device->render.skipped != skippedBefore);
         if (device->render.unbound) ReportUnbound(eff, device->render.unbound);
     }
     // Diagnostics: a shader that reads a sampler without a texture of its type draws black there.
@@ -1433,6 +1476,86 @@ public:
     }
     static bool HwFogLinear();
     static bool HwFogAlwaysLinear();
+
+    // The draw trace's line for one draw (TraceFrameTick).
+    void TraceDraw(const Snapshot& e, const DrawState& st, int indices, bool skippedDraw)
+    {
+        if (g_traceLines >= TraceMaxLines) return;
+        g_traceLines++;
+        auto describe = [&](ShaderAPITextureHandle_t h, char* out, size_t size)
+        {
+            if (!h) { snprintf(out, size, "-"); return; }
+            if (h == SHADER_RENDERTARGET_BACKBUFFER) { snprintf(out, size, "backbuffer"); return; }
+            const char* standard = "";
+            for (int i = 0; i < TEXTURE_MAX_STD_TEXTURES; i++) if (stdTex[i] == h) { standard = i == TEXTURE_WHITE ? "[white]" : i == TEXTURE_BLACK ? "[black]" : "[std]"; break; }
+            Texture* t = T().Get(h);
+            snprintf(out, size, "%s%s %dx%d f%d", standard, t ? (t->name.empty() ? "(unnamed)" : t->name.c_str()) : "?", t ? t->width : 0, t ? t->height : 0, t ? int(t->format) : -1);
+        };
+        char target[160], samplers[1400];
+        describe(rtColor, target, sizeof target);
+        size_t used = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            if (!(e.texEnabled >> i & 1) && !bound[i]) continue;
+            char one[170];
+            describe(bound[i], one, sizeof one);
+            const int w = snprintf(samplers + used, sizeof samplers - used, " s%d=%s", i, one);
+            if (w <= 0 || size_t(w) >= sizeof samplers - used) break;
+            used += size_t(w);
+        }
+        samplers[used] = 0;
+        const char* name = material ? material->GetName() : nullptr;
+        char depthTarget[160];
+        describe(rtDepth, depthTarget, sizeof depthTarget);
+        const M4 mvp = Mul(Mul(xf.Top(Transforms::Model), xf.Top(Transforms::View)), xf.ShaderProjection());
+        const M4& proj = xf.Top(Transforms::Projection);
+        Say("trace %d: %s | vs %s %d ps %s %d | blend %d %d>%d z %d/%d func %d srgb %d cw %d aw %d at %d/%d ref %d a2c %d | rt %s | depth %s dsv %d fmt %d | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f | %d idx%s |%s",
+            g_traceLines, name ? name : "?", s_snapshots.NameOf(e.vs), st.vsIndex, s_snapshots.NameOf(e.ps), st.psIndex, e.blend, e.src, e.dst,
+            e.zTest, e.zWrite, int(e.zFunc), e.srgbWrite, e.colorWrite, e.alphaWrite, e.alphaTest, e.alphaFunc, e.alphaRef, e.alphaToCoverage, target, depthTarget, targets.dsv.ptr ? 1 : 0, int(targets.dsvFormat),
+            st.viewport.TopLeftX, st.viewport.TopLeftY, st.viewport.Width, st.viewport.Height, st.viewport.MinDepth, st.viewport.MaxDepth, indices,
+            skippedDraw ? " SKIPPED" : "", samplers);
+        Say("trace %d mvp: %g %g %g %g / %g %g %g %g / %g %g %g %g / %g %g %g %g | proj %g %g %g %g / %g %g %g %g / %g %g %g %g / %g %g %g %g",
+            g_traceLines, mvp.m[0][0], mvp.m[0][1], mvp.m[0][2], mvp.m[0][3], mvp.m[1][0], mvp.m[1][1], mvp.m[1][2], mvp.m[1][3],
+            mvp.m[2][0], mvp.m[2][1], mvp.m[2][2], mvp.m[2][3], mvp.m[3][0], mvp.m[3][1], mvp.m[3][2], mvp.m[3][3],
+            proj.m[0][0], proj.m[0][1], proj.m[0][2], proj.m[0][3], proj.m[1][0], proj.m[1][1], proj.m[1][2], proj.m[1][3],
+            proj.m[2][0], proj.m[2][1], proj.m[2][2], proj.m[2][3], proj.m[3][0], proj.m[3][1], proj.m[3][2], proj.m[3][3]);
+        // a skinned draw: the bone state and the first matrices of the palette as the shader has them
+        if (Mesh* vm = cur.mesh ? (cur.mesh->vertexOverride ? cur.mesh->vertexOverride : cur.mesh) : nullptr; vm && (xf.bones > 0 || (vm->format & VERTEX_BONE_INDEX)))
+        {
+            Say("trace %d bones: weights %d, %d sent | format %llx stride %d vertices %d base %d", g_traceLines, xf.bones, xf.lastBonesSent,
+                static_cast<unsigned long long>(vm->format), vm->stride, vm->vertexCount, vm->baseVertex);
+            for (int b = 0; b < 4 && b < xf.lastBonesSent; b++)
+            {
+                const float (*m)[4] = &consts.vs[VsModel + 3 * b];
+                Say("trace %d bone %d: %g %g %g %g / %g %g %g %g / %g %g %g %g", g_traceLines, b, m[0][0], m[0][1], m[0][2], m[0][3], m[1][0], m[1][1], m[1][2], m[1][3],
+                    m[2][0], m[2][1], m[2][2], m[2][3]);
+            }
+        }
+        // the constants of the first two draws of each shader pair: vertex c0-c3 and c21-c47 (ambient cube, lights), pixel c0-c31
+        int& dumps = g_traceConstantDumps[(uint64_t(uint32_t(e.vs)) << 32) ^ uint32_t(e.ps) ^ (uint64_t(st.vsIndex & 0xffff) << 16) ^ uint64_t(st.psIndex)];
+        if (dumps < 2)
+        {
+            dumps++;
+            // eight registers a line: the log keeps 512 characters of each
+            auto dump = [&](const char* what, const float (*c)[4], int first, int end)
+            {
+                for (int start = first; start < end; start += 8)
+                {
+                    char line[1024];
+                    size_t used = 0;
+                    for (int r = start; r < end && r < start + 8; r++)
+                        used += size_t(snprintf(line + used, sizeof line - used, " c%d=%g,%g,%g,%g", r, c[r][0], c[r][1], c[r][2], c[r][3]));
+                    line[used] = 0;
+                    Say("trace %d %s:%s", g_traceLines, what, line);
+                }
+            };
+            dump("vs", consts.vs, 0, 4);
+            dump("vs light", consts.vs, 21, 48);
+            dump("ps", consts.ps, 0, 32);
+            Say("trace %d bools vs %08x ps %08x ints vs0 %d,%d,%d,%d", g_traceLines, consts.vsBool, consts.psBool, consts.vsInt[0][0], consts.vsInt[0][1],
+                consts.vsInt[0][2], consts.vsInt[0][3]);
+        }
+    }
 
     // Diagnostics: each snapshot's first draw, once (shaders, states, what sampler 0 holds)
     std::vector<uint8_t> snapReported = std::vector<uint8_t>(0x8000);
@@ -1696,6 +1819,11 @@ public:
     {
         if (i < 0 || i >= 4) return;
         lights[i] = d;
+        if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn && g_traceLines < TraceMaxLines)
+        {
+            g_traceLines++;
+            Say("trace %d light %d: type %d colour %g,%g,%g", g_traceLines, i, int(d.m_Type), d.m_Color.x, d.m_Color.y, d.m_Color.z);
+        }
         lightOn[i] = d.m_Type == MATERIAL_LIGHT_POINT || d.m_Type == MATERIAL_LIGHT_DIRECTIONAL || d.m_Type == MATERIAL_LIGHT_SPOT;
         lightsDirty = true;
     }
@@ -1707,7 +1835,18 @@ public:
     const LightDesc_t& GetLight(int i) const override { return lights[i >= 0 && i < 4 ? i : 0]; }
     void SetLightingOrigin(Vector v) override { lightingOrigin = v; }
     void SetAmbientLight(float, float, float) override {}
-    void SetAmbientLightCube(Vector4D cube[6]) override { memcpy(ambientCube, cube, sizeof ambientCube); ambientDirty = true; }
+    void SetAmbientLightCube(Vector4D cube[6]) override
+    {
+        memcpy(ambientCube, cube, sizeof ambientCube); ambientDirty = true;
+        if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn && g_traceLines < TraceMaxLines)
+        {
+            g_traceLines++;
+            Say("trace %d cube: %g,%g,%g %g,%g,%g %g,%g,%g %g,%g,%g %g,%g,%g %g,%g,%g", g_traceLines, ambientCube[0][0], ambientCube[0][1], ambientCube[0][2],
+                ambientCube[1][0], ambientCube[1][1], ambientCube[1][2], ambientCube[2][0], ambientCube[2][1], ambientCube[2][2], ambientCube[3][0],
+                ambientCube[3][1], ambientCube[3][2], ambientCube[4][0], ambientCube[4][1], ambientCube[4][2], ambientCube[5][0], ambientCube[5][1],
+                ambientCube[5][2]);
+        }
+    }
     bool ambientDirty = true;
     void SetVertexShaderStateAmbientLightCube() override
     {
@@ -2729,6 +2868,13 @@ public:
         if (depth) f |= D3D12_CLEAR_FLAG_DEPTH;
         if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
         if (f && targets.dsv.ptr) l->ClearDepthStencilView(targets.dsv, f, ToBufferDepth(StockFarDepth, IsReversedDepth(targets.dsvFormat)), 0, 1, &rc);
+        if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn && g_traceLines < TraceMaxLines)
+        {
+            g_traceLines++;
+            Say("trace %d clear: colour %d depth %d stencil %d | rtv %d dsv %d fmt %d | rect %ld,%ld-%ld,%ld | colour %.2f %.2f %.2f %.2f",
+                g_traceLines, color, depth, stencil, targets.rtv.ptr ? 1 : 0, targets.dsv.ptr ? 1 : 0, int(targets.dsvFormat), rc.left, rc.top, rc.right,
+                rc.bottom, clear[0], clear[1], clear[2], clear[3]);
+        }
     }
 
     // snapshots (shadow state)
@@ -2793,6 +2939,11 @@ public:
 static VbTracker s_vbTracker;
 
 static HwConfig s_hw;
+static void TraceHdrState()
+{
+    Say("trace hdr: enabled %d, mat_hdr_level %d, type %d, hardware type %d, dx level %d", s_hw.GetHDREnabled() ? 1 : 0, HdrLevel(), int(s_hw.GetHDRType()),
+        int(s_hw.GetHardwareHDRType()), s_hw.GetDXSupportLevel());
+}
 HDRType_t ShaderApi::hwHdr() const { return s_hw.GetHDRType(); }
 // Never destroyed: at process exit the other threads are gone and the Steam overlay, which hooks
 // the swap chain, is already shut down; releasing the device then crashed on closing the game.
@@ -3009,6 +3160,14 @@ extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pi
 }
 // The thread that presents (the material system's render thread when rendering is queued): the
 // module's profiler samples it.
+// Applies the mode ChangeVideoMode left pending now, on the caller's thread, where Present would apply it after its next frame. The caller
+// has no frame recording on another thread (the material system drains its queue first).
+extern "C" void Sa12ApplyVideoMode()
+{
+    sa12::ApiLock lock;
+    if (sa12::s_dev.frame.dev && sa12::s_dev.pendingMode) sa12::s_dev.ApplyModeChange();
+}
+
 extern "C" DWORD Sa12PresentThread() { return sa12::g_presentTid.load(std::memory_order_relaxed); }
 // Each shader compiled, loaded from the disk cache or prefetched, to the module's telemetry.
 extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, const char*)) { sa12::s_shaders.event = sink; }

@@ -546,6 +546,11 @@ public:
             r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
             t->res = resource;
             t->state = D3D12_RESOURCE_STATE_COMMON;   // a new resource starts there
+            // A render target recreated for a new back buffer has another size: the copies into it, the viewport of a draw
+            // into it and the texture's reports all read the size from here.
+            const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+            t->width = int(desc.Width); t->height = int(desc.Height); t->mips = int(desc.MipLevels);
+            if (t->volume) t->depth = int(desc.DepthOrArraySize);
         }
         t->version++;
         views.linear = srvs.At(fresh); views.srgb = srvs.At(fresh + 1);

@@ -102,6 +102,7 @@ private:
 
     TextureSystemConfig config_;
     std::atomic<uint64_t> frame_{0};
+    std::atomic<uint32_t> deadCount_{0};   // textures marked dead and not yet removed: the sweep runs only while there are any
     std::atomic<bool> loading_{false};
     std::atomic<int> picmip_{0};
     int backWidth_ = 1920, backHeight_ = 1080;

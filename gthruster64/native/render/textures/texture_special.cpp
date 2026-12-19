@@ -59,21 +59,26 @@ uint32_t roundDownToPowerOfTwo(uint32_t value) {
 
 }   // namespace
 
+// The rules of the stock function (materialsystem.dll 0x3BC20), which handles the modes Default to ReplayScreenshot and leaves the
+// size alone for every other one, LiteralPicmip included. The two full-frame modes round to a power of two only on hardware without
+// other sizes, which Direct3D 12 hardware is not. ReplayScreenshot takes its size from the replay system's quality setting there;
+// the game has no replay system, so the size asked for is rounded down instead.
 void ResolveRenderTargetSize(const RenderTargetDesc& desc, int backWidth, int backHeight, int picmip, int& width, int& height) {
-    width = std::max(desc.width, 1);
-    height = std::max(desc.height, 1);
+    width = desc.width;
+    height = desc.height;
+    const auto halve = [&] {
+        width >>= 1;
+        height >>= 1;
+    };
     switch (desc.sizeMode) {
-        case RenderTargetSize::Default:   // fits the frame buffer
-            width = std::min(width, backWidth);
-            height = std::min(height, backHeight);
+        case RenderTargetSize::Default:   // halved as a whole until it fits the frame buffer
+            while (width > backWidth) halve();
+            while (height > backHeight) halve();
             break;
-        case RenderTargetSize::Picmip:
-            width = std::min(width, backWidth) >> picmip;
-            height = std::min(height, backHeight) >> picmip;
-            break;
-        case RenderTargetSize::LiteralPicmip:
-            width >>= picmip;
-            height >>= picmip;
+        case RenderTargetSize::Picmip:   // the picmip first, then each side on its own
+            for (int level = picmip; level > 0; --level) halve();
+            while (width > backWidth) width >>= 1;
+            while (height > backHeight) height >>= 1;
             break;
         case RenderTargetSize::Hdr:
             width = backWidth / 4;
@@ -84,13 +89,16 @@ void ResolveRenderTargetSize(const RenderTargetDesc& desc, int backWidth, int ba
             width = backWidth;
             height = backHeight;
             break;
+        case RenderTargetSize::Offscreen:
+            while (width > backWidth || height > backHeight) halve();
+            break;
         case RenderTargetSize::ReplayScreenshot:
-            width = static_cast<int>(roundDownToPowerOfTwo(static_cast<uint32_t>(width)));
-            height = static_cast<int>(roundDownToPowerOfTwo(static_cast<uint32_t>(height)));
+            width = static_cast<int>(roundDownToPowerOfTwo(static_cast<uint32_t>(std::max(width, 1))));
+            height = static_cast<int>(roundDownToPowerOfTwo(static_cast<uint32_t>(std::max(height, 1))));
             break;
         case RenderTargetSize::NoChange:
-        case RenderTargetSize::Offscreen:
         case RenderTargetSize::Literal:
+        case RenderTargetSize::LiteralPicmip:
             break;
     }
     width = std::max(width, 1);

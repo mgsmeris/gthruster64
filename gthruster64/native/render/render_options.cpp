@@ -1,0 +1,52 @@
+// The renderer's switches from the product's options file, for every way the renderer is started: the shaderapidx9 front
+// (GMod's material system on our renderer) and our material system both call Sa12ApplyProductOptions before the device is made.
+// With no options file (the offline tests) nothing changes, so a test keeps the switches it set itself.
+#include <windows.h>
+#include <string>
+#include <vector>
+
+#include "../launcher/launcher_core.h"
+
+extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
+extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
+extern "C" void Sa12SetDataFolder(const wchar_t* dir);
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
+extern "C" void Sa12SetGpuFlex(bool on);
+
+namespace {
+
+bool enabled(const std::vector<gtl::Option>& options, const char* key) {
+    for (const gtl::Option& option : options)
+        if (option.key == key) return option.on;
+    return false;
+}
+
+// <GarrysMod>\gthruster64\ : this module is <GarrysMod>\gthruster64\bin\win64\g64render.dll.
+std::wstring productFolder() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&productFolder),
+                       &self);
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
+    return gtl::DirOf(gtl::DirOf(gtl::DirOf(std::wstring(path, length))));
+}
+
+}  // namespace
+
+// Returns false when there is no options file and nothing was set.
+extern "C" bool Sa12ApplyProductOptions() {
+    const std::wstring folder = productFolder();
+    const std::wstring file = gtl::Join(folder, L"gthruster-options.txt");
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const std::vector<gtl::Option> options = gtl::ReadOptions(file);
+    Sa12SetDataFolder(folder.c_str());      // gthruster64\shadercache, shared by both ways the renderer runs
+    Sa12SetSwitches(enabled(options, "shaderapi_constant_reuse"), enabled(options, "shaderapi_depth_only_draws"),
+                    enabled(options, "shaderapi_texture_heaps"));
+    Sa12SetWarmup(enabled(options, "shaderapi_warmup"), nullptr);
+    Sa12SetImageQuality(enabled(options, "gfx_aniso"), enabled(options, "gfx_aa"), enabled(options, "gfx_mip_bias"), enabled(options, "gfx_shadow_res"),
+                        enabled(options, "gfx_ssao"), enabled(options, "gfx_soft_shadows"), enabled(options, "gfx_hdr_tonemap"),
+                        enabled(options, "gfx_reversed_z"));
+    // our studio renderer has no CPU flex: with it the model shaders always take their shader model 3.0 paths
+    Sa12SetGpuFlex(enabled(options, "gfx_gpu_flex") || enabled(options, "mod_studiorender"));
+    return true;
+}

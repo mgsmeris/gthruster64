@@ -1367,7 +1367,17 @@ void testProceduralAndRenderTargets(Gpu& gpu) {
     desc.sizeMode = RenderTargetSize::Default;
     desc.width = desc.height = 4096;
     Texture* clamped = system.createRenderTarget("_rt_Big", "RenderTargets", desc);
-    check(clamped && clamped->props().actualWidth == 1280 && clamped->props().actualHeight == 720, "a default-size target is limited to the back buffer");
+    check(clamped && clamped->props().actualWidth == 512 && clamped->props().actualHeight == 512,
+          "a default-size target of 4096x4096 is %ux%u on a 1280x720 back buffer (stock halves it as a whole: 512x512)",
+          clamped ? clamped->props().actualWidth : 0, clamped ? clamped->props().actualHeight : 0);
+    desc.sizeMode = RenderTargetSize::Offscreen;
+    desc.width = 2048;
+    desc.height = 512;
+    Texture* offscreen = system.createRenderTarget("_rt_Off", "RenderTargets", desc);
+    check(offscreen && offscreen->props().actualWidth == 1024 && offscreen->props().actualHeight == 256, "an offscreen target is halved as a whole until both sides fit");
+    desc.sizeMode = RenderTargetSize::Hdr;
+    Texture* quarter = system.createRenderTarget("_rt_Quarter", "RenderTargets", desc);
+    check(quarter && quarter->props().actualWidth == 320 && quarter->props().actualHeight == 180, "an HDR target is a quarter of the back buffer each way");
     desc.sizeMode = RenderTargetSize::Literal;
     desc.width = desc.height = 256;
     desc.depth = RenderTargetDepth::Only;
