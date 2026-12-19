@@ -80,7 +80,6 @@ public:
     ShaderSystem& shaders() { return *shaders_; }
     MaterialDict& materials() { return *dict_; }
     LightmapSystem& lightmapSystem() { return *lightmapSystem_; }
-    IColorCorrectionSystem& colorCorrection() { return colorCorrection_->front(); }
     RenderContext& immediateContext() { return *render_; }
     QueuedRenderContext* queuedContext() { return queued_.get(); }
     RenderQueue* queue() { return queue_.get(); }
@@ -99,7 +98,6 @@ private:
     std::unique_ptr<RenderContext> render_;
     std::unique_ptr<ClearBufferQuad> clearQuad_;
     std::unique_ptr<LightmapSystem> lightmapSystem_;
-    std::unique_ptr<ColorCorrectionService> colorCorrection_;
     std::unique_ptr<RenderQueue> queue_;
     std::unique_ptr<QueuedRenderContext> queued_;
     std::unique_ptr<SynchronisedRuntime> runtime_;

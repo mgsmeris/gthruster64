@@ -490,6 +490,8 @@ int main(int argc, char** argv) {
     std::printf("colour correction\n");
     auto* correction = static_cast<g64ms::IColorCorrectionSystem*>(createInterface("COLORCORRECTION_VERSION_1", nullptr));
     check(correction != nullptr, "COLORCORRECTION_VERSION_1 is served");
+    check(createInterface("DebugTextureInfo001", nullptr) != nullptr, "DebugTextureInfo001 is served (the engine stops without it)");
+    check(createInterface("VBAllocTracker001", nullptr) != nullptr, "VBAllocTracker001 is served");
     if (correction) {
         // The system's tables, weights and report through the served interface (the facade over the shader API host).
         constexpr g64ms::RGBX5551 kSource{31, 0, 0, 0};

@@ -114,6 +114,9 @@ private:
     std::unique_ptr<LightmapPages> lightmaps_;
     std::unique_ptr<ShaderUtil> util_;
     std::unique_ptr<GameFiles> files_;
+    // COLORCORRECTION_VERSION_1, from Connect, after the files it reads: the engine and client.dll look it up before the video mode (and so the
+    // backend) exists, as the stock DLL's static object allows.
+    std::unique_ptr<ColorCorrectionService> colorCorrection_;
     std::unique_ptr<RenderBackend> backend_;
     PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
     StudioServices studio_;      // G64StudioServices001: the renderer's part of studiorender's draw path, served in the modes with a render queue

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -80,13 +81,27 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
     }
     if (!std::strcmp(name, kMaterialExtensionName)) return static_cast<IG64MaterialSystem*>(&prefetch_);
     if (!std::strcmp(name, sr::kStudioServicesName) && renderMode() != RenderMode::Immediate) return studio_.serviceSet();
-    if (!std::strcmp(name, kHardwareConfigVersion)) return Sa12CreateInterface(name, returnCode);
+    // The shader API's interfaces that the engine, client.dll, studiorender and vguimatsurface ask the material system for
+    // (docs/gmod-materialsystem.md 9); the engine stops with "Could not get the debug texture info interface!" without the first.
+    if (!std::strcmp(name, kHardwareConfigVersion) || !std::strcmp(name, "DebugTextureInfo001") || !std::strcmp(name, "VBAllocTracker001"))
+        return Sa12CreateInterface(name, returnCode);
     if (!std::strcmp(name, "VMaterialSystemConfig002")) return &config_;
     for (const char* version : kCvarVersions)
         if (!std::strcmp(name, version)) return cvar_;
-    if (backend_ && !std::strcmp(name, kColorCorrectionVersion)) return &backend_->colorCorrection();
+    if (colorCorrection_ && !std::strcmp(name, kColorCorrectionVersion)) return &colorCorrection_->front();
     if (backend_) {
         if (void* served = backend_->shaders().factory()(name, returnCode)) return served;
+    }
+    // A name stock serves (or a GMod DLL expects) that we do not: logged once each, so the next missing interface shows in the log
+    // and not only as the engine's error box.
+    {
+        static std::mutex seenLock;
+        static std::vector<std::string> seen;
+        std::lock_guard<std::mutex> hold(seenLock);
+        if (std::find(seen.begin(), seen.end(), name) == seen.end()) {
+            seen.emplace_back(name);
+            Warn("materialsystem: %s asked for, not served\n", name);
+        }
     }
     if (returnCode) *returnCode = 1;
     return nullptr;
@@ -137,6 +152,8 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
     lightmaps_ = std::make_unique<LightmapPages>(*api_);
     util_ = std::make_unique<ShaderUtil>(config_, *lightmaps_);
     util_->setShaderApi(api_);
+    colorCorrection_ = std::make_unique<ColorCorrectionService>(*api_, *files_);
+    util_->setColorCorrection(&colorCorrection_->front());
     tail_.reset();
     connected_ = deviceMgr_->Connect(&deviceManagerFactory);
     return connected_;
@@ -149,6 +166,7 @@ void MaterialSystem::Disconnect() {
     tail_.reset();
     if (deviceMgr_ && connected_) deviceMgr_->Disconnect();
     connected_ = false;
+    colorCorrection_.reset();
     util_.reset();
     lightmaps_.reset();
     files_.reset();

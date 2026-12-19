@@ -177,8 +177,17 @@ int main()
         Check(retiredOff == int(RetiredSwitches().size()), "Settings: saving switches the old translation layer off");
         bool recOk = true;
         for (auto& o : RecommendedStates())
-            for (auto& f : Features()) if (o.key == f.key) recOk &= o.on == (f.group == Group::Recommended);
-        Check(recOk, "Use recommended: the verified switches on, experimental and diagnostics off");
+            for (auto& f : Features()) if (o.key == f.key) recOk &= o.on == f.recommended;
+        Check(recOk && RecommendedStates().size() == Features().size(), "Use recommended: the verified switches on, untested ones and reports off");
+        // a checkbox with several switches: on only when all are on; Save writes every one of them
+        auto partial = FeatureStates({ { "light_cache", true }, { "light_styles", true } });
+        auto full = FeatureStates({ { "light_cache", true }, { "light_styles", true }, { "disp_shadows", true } });
+        bool partialOff = true, fullOn = false;
+        for (auto& o : partial) if (o.key == "light_cache") partialOff = !o.on;
+        for (auto& o : full) if (o.key == "light_cache") fullOn = o.on;
+        int lightingSaved = 0;
+        for (auto& o : SettingsToSave(full)) lightingSaved += (o.key == "light_cache" || o.key == "light_styles" || o.key == "disp_shadows") && o.on;
+        Check(partialOff && fullOn && lightingSaved == 3, "Settings: a combined checkbox shows on only with all its switches, and saves all of them");
         std::wstring f = Join(tmp, L"opts2.txt");
         WriteAll(f, "lua_vm=1\nrender_d3d12=1\nshaderapi_d3d12=1\n");
         WriteOptions(f, SettingsToSave(RecommendedStates()));
@@ -192,7 +201,7 @@ int main()
     // retired, or works only under a switch that is. Saving all off leaves nothing on by itself.
     {
         auto shipped = ReadOptions(L"launcher\\gthruster-options.txt");
-        auto offered = [](const std::string& k) { for (auto& f : Features()) if (k == f.key) return true; return false; };
+        auto offered = [](const std::string& k) { for (auto& f : Features()) if (Offers(f, k)) return true; return false; };
         std::string missing, left, absent;
         for (auto& o : shipped)
         {
@@ -205,8 +214,14 @@ int main()
         for (auto& f : Features())
         {
             bool have = false;
-            for (auto& o : shipped) if (o.key == f.key) { have = true; defaults &= o.on == f.recommended; }
-            if (!have) absent += std::string(" ") + f.key;
+            std::vector<const char*> keys{ f.key };
+            keys.insert(keys.end(), f.also.begin(), f.also.end());
+            for (const char* k : keys)
+            {
+                have = false;
+                for (auto& o : shipped) if (o.key == k) { have = true; defaults &= o.on == f.recommended; }
+                if (!have) absent += std::string(" ") + k;
+            }
         }
         Check(!shipped.empty() && missing.empty(), "Settings: every shipped switch is offered, retired or depends on an offered one", missing);
         Check(absent.empty() && defaults, "Settings: every offered switch is in the shipped file, with the recommended value", absent);

@@ -58,8 +58,6 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
     backend->clearQuad_ = std::make_unique<ClearBufferQuad>(*backend->dict_);
     backend->lightmapSystem_ = std::make_unique<LightmapSystem>(parts.lightmaps, parts.hardware);
 
-    backend->colorCorrection_ = std::make_unique<ColorCorrectionService>(parts.api, parts.files);
-    parts.util.setColorCorrection(&backend->colorCorrection_->front());
     parts.util.setTextures(&backend->stack_->services());
 
     parts.lightmaps.setMonitorGamma(parts.config.m_fMonitorGamma);

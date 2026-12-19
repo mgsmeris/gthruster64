@@ -352,10 +352,16 @@ static const wchar_t* GroupTitle(Group g)
 {
     switch (g)
     {
-    case Group::Recommended: return L"Recommended: keep these on";
-    case Group::Experimental: return L"Experimental: leave off unless you are testing them";
-    default: return L"Diagnostics: leave off (they only write reports)";
+    case Group::Lua: return L"Lua (lua_shared.dll)";
+    case Group::Engine: return L"Engine (engine.dll)";
+    case Group::Files: return L"Files (filesystem_stdio.dll, datacache.dll)";
+    case Group::Materials: return L"Materials and textures (materialsystem.dll)";
+    case Group::Renderer: return L"DirectX 12 (shaderapidx9.dll)";
+    case Group::Models: return L"Models (studiorender.dll)";
+    case Group::Game: return L"Game (client.dll, vphysics.dll)";
+    case Group::Reports: return L"Log reports";
     }
+    return L"";
 }
 
 // Places the controls for the current state: the countdown screen, the update question, or Settings.
@@ -366,8 +372,8 @@ static void Layout()
     int y = 108, columns = 1;
     if (s)
     {
-        // Rows closer together where the list would not fit on the screen; still too tall, the groups after the
-        // recommended one go to a second column on the right.
+        // Rows closer together where the list would not fit on the screen; still too tall, the groups from the middle of the
+        // list on go to a second column on the right.
         RECT area{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
         const int screen = area.bottom - area.top;
         const int rows = int(Features().size()) + 1, rest = 108 + 30 * (int(u.headers.size()) + 1) + 10 + 44 + 40;
@@ -379,9 +385,9 @@ static void Layout()
         {
             if (i == 0 || Features()[i].group != Features()[i - 1].group)
             {
-                if (columns == 2 && i && Features()[i - 1].group == Group::Recommended)
+                if (columns == 2 && x == 0 && i >= Features().size() / 2)
                 {
-                    // the overlay switch closes the left column, under the recommended group
+                    // the overlay switch closes the left column
                     y += 8;
                     SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
                     y += 22;
@@ -537,9 +543,9 @@ static int ShowLauncher(const std::wstring& statusLine)
         u.checks.push_back(Control(L"BUTTON", f.name, BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOption + int(i)));
         u.notes.push_back(Control(L"STATIC", f.what, 0, 0, 0, 10, 10, 0));
     }
-    u.overlayHeader = Control(L"STATIC", L"Profiler", 0, 0, 0, 10, 10, 0, u.bold);
-    u.overlay = Control(L"BUTTON", L"Profiler: overlay and benchmarks", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOverlay);
-    u.overlayNote = Control(L"STATIC", L"F10 in game records a benchmark with a full profile report", 0, 0, 0, 10, 10, 0);
+    u.overlayHeader = Control(L"STATIC", L"Overlay", 0, 0, 0, 10, 10, 0, u.bold);
+    u.overlay = Control(L"BUTTON", L"Overlay and benchmarks", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IdOverlay);
+    u.overlayNote = Control(L"STATIC", L"F10 records a benchmark with a profile", 0, 0, 0, 10, 10, 0);
     u.overlayOn = OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")));
     SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
     ShowStates(u.states);

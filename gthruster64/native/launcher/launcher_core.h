@@ -600,58 +600,59 @@ inline bool WriteOptions(const std::wstring& file, const std::vector<Option>& op
 }
 // ---------------------------------------------------------------- the Settings screen's switches
 
-enum class Group { Recommended, Experimental, Diagnostics };
-struct Feature { const char* key; const wchar_t* name; const wchar_t* what; Group group; bool recommended; };
+// The groups follow the part of the game a switch changes, by its DLL.
+enum class Group { Lua, Engine, Files, Materials, Renderer, Models, Game, Reports };
+// One checkbox. `key` and `also` are the switches it sets together: it shows on when all of them are on in the file.
+struct Feature { const char* key; std::vector<const char*> also; const wchar_t* name; const wchar_t* what; Group group; bool recommended; };
 inline const std::vector<Feature>& Features()
 {
     static const std::vector<Feature> list = {
-        { "lua_vm", L"Newer Lua engine", L"GMod's Lua runs on LuaJIT 2.1 (faster scripts)", Group::Recommended, true },
-        { "render_thread", L"Render thread", L"draw calls run on their own thread", Group::Recommended, true },
-        { "worker_pool", L"More worker threads", L"engine jobs use more of your CPU cores", Group::Recommended, true },
-        { "threaded_bones", L"Threaded animation", L"bone setup on worker threads", Group::Recommended, true },
-        { "lookup_cache", L"File lookup cache", L"missing-file checks answered from memory", Group::Recommended, true },
-        { "large_block_allocator", L"Faster big allocations", L"large memory blocks reused, not reallocated", Group::Recommended, true },
-        { "texture_lowres", L"Textures load low-res first", L"less stutter when new textures appear", Group::Recommended, true },
-        { "model_staging", L"Faster model building", L"less stutter when models spawn", Group::Recommended, true },
-        { "loading_responsive", L"Responsive loading", L"the loading screen keeps moving", Group::Recommended, true },
-        { "loading_readahead", L"Faster repeat loading", L"files of maps you loaded before are read ahead", Group::Recommended, true },
-        { "loading_bar", L"Steady loading bar", L"the bar follows the time a map took last time", Group::Recommended, true },
-        { "pack_cache", L"Faster map files", L"a map's compressed textures are unpacked ahead", Group::Recommended, true },
-        { "image_resize", L"Faster picture loading", L"less stutter when scripts load PNG or JPG files", Group::Recommended, true },
-        { "ik_lock_check", L"Animation crash fix", L"player models broken by a server's addon", Group::Recommended, true },
-        { "light_cache", L"Faster static lighting", L"lights out of view are skipped", Group::Recommended, true },
-        { "light_styles", L"Faster light styles", L"only lights with a style are visited", Group::Recommended, true },
-        { "disp_shadows", L"Faster terrain shadows", L"shadow step on displacements rewritten", Group::Recommended, true },
-        { "physics_isqrt", L"Faster physics maths", L"inverse square root, same results", Group::Recommended, true },
-        { "material_cache", L"Faster material lookup", L"known material names skip the string work", Group::Recommended, true },
-        { "ents_getall", L"Faster ents.GetAll", L"entity table built directly", Group::Recommended, true },
-        { "trace_results", L"Faster trace results", L"util.Trace* result tables filled directly", Group::Recommended, true },
-        { "fast_profiler", L"Lighter stutter report", L"the engine's profiler records at less cost", Group::Recommended, true },
-        { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
-        { "engine_load", L"Our own map load", L"map files read ahead and unpacked on worker threads; not tested in game", Group::Experimental, false },
-        { "load_frames", L"Loading screen as normal frames", L"drawn every 50 to 100 ms through the whole load, window messages taken; not tested in game", Group::Experimental, false },
-        { "gfx_aniso", L"Sharper textures at a slant", L"16x anisotropic filtering of world and model textures; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_mip_bias", L"Sharper distant textures", L"a finer mip level is chosen for world and model textures; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_aa", L"Smooth edges", L"anti-aliasing of the scene before the interface; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_shadow_res", L"Sharper flashlight shadows", L"flashlight and projected texture shadow maps of 2048 pixels; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_ssao", L"Ambient occlusion", L"darker corners and creases from the scene's depth; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_soft_shadows", L"Soft flashlight shadows", L"filtered edges on flashlight and projected texture shadows; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_hdr_tonemap", L"Filmic HDR look", L"a film-style curve on HDR maps instead of Source's tone scale; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_reversed_z", L"Less flicker on distant surfaces", L"float depth buffers with the near plane at 1, so overlapping surfaces far away stop fighting; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "gfx_gpu_flex", L"Flex on the graphics card", L"model shaders on their shader model 3.0 paths, with facial and body flex on the graphics card; needs the DirectX 12 renderer", Group::Experimental, false },
-        { "engine_frame", L"Our own frame loop", L"the frame limiter's wait does useful work; not tested in game", Group::Experimental, false },
-        { "pass_jobs", L"Bone passes on shared workers", L"threaded bone setup runs on our job workers; not tested in game", Group::Experimental, false },
-        { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
-        { "mod_studiorender", L"Our model renderer", L"gThruster64's studiorender.dll draws models; needs the DirectX 12 renderer; not tested in game", Group::Experimental, false },
-        { "mod_materialsystem", L"Our material system", L"gThruster64's materialsystem.dll, with materials streamed in; not tested in game", Group::Experimental, false },
-        { "mod_shaderapi", L"Our shader API as a DLL", L"gThruster64's shaderapidx9.dll in place of the DirectX 12 renderer's hook; not tested in game", Group::Experimental, false },
-        { "mod_filesystem", L"Our file system", L"gThruster64's filesystem_stdio.dll, reads on background threads; not tested in game", Group::Experimental, false },
-        { "mod_datacache", L"Our model cache", L"gThruster64's datacache.dll, models loaded on background threads; needs our file system; not tested in game", Group::Experimental, false },
-        { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
-        { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },
-        { "shadow_stats", L"Shadow report", L"shadow counts in the log", Group::Diagnostics, false },
+        { "lua_vm", {}, L"LuaJIT 2.1", L"runs Lua scripts on a newer LuaJIT", Group::Lua, true },
+        { "ents_getall", { "trace_results" }, L"Faster ents.GetAll and traces", L"builds their result tables directly", Group::Lua, true },
+        { "gc_worker", {}, L"Lua garbage collection thread", L"second thread, needs LuaJIT 2.1; untested", Group::Lua, false },
+
+        { "worker_pool", {}, L"More worker threads", L"engine jobs use all CPU cores", Group::Engine, true },
+        { "large_block_allocator", {}, L"Reuse large memory blocks", L"fewer slow allocations", Group::Engine, true },
+        { "fast_profiler", {}, L"Lighter engine profiler", L"the stutter report costs less time", Group::Engine, true },
+        { "loading_responsive", { "loading_bar" }, L"Responsive loading screen", L"window responds, bar shows real progress", Group::Engine, true },
+        { "engine_load", { "load_frames" }, L"New map loading", L"map files read on worker threads; untested", Group::Engine, false },
+        { "engine_frame", { "pass_jobs" }, L"New frame loop", L"work done during the frame limit; untested", Group::Engine, false },
+
+        { "lookup_cache", { "loading_readahead", "pack_cache" }, L"File caching", L"maps you played load from memory", Group::Files, true },
+        { "mod_filesystem", {}, L"Replace filesystem_stdio.dll", L"our file system with background reads; untested", Group::Files, false },
+        { "mod_datacache", {}, L"Replace datacache.dll", L"needs the file system above; untested", Group::Files, false },
+
+        { "render_thread", {}, L"Render thread", L"draw calls run on their own thread", Group::Materials, true },
+        { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
+        { "mod_materialsystem", {}, L"Replace materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
+
+        { "shaderapi_d3d12", {}, L"DirectX 12", L"replaces DirectX 9; unfinished, may not start", Group::Renderer, false },
+        { "mod_shaderapi", {}, L"Replace shaderapidx9.dll", L"DirectX 12 as its own DLL; untested", Group::Renderer, false },
+        { "gfx_aniso", { "gfx_mip_bias" }, L"Sharper textures", L"16x anisotropic filtering and finer mip levels", Group::Renderer, false },
+        { "gfx_aa", {}, L"Anti-aliasing", L"smooth edges, the HUD stays sharp", Group::Renderer, false },
+        { "gfx_shadow_res", { "gfx_soft_shadows" }, L"Better flashlight shadows", L"2048-pixel shadow maps with soft edges", Group::Renderer, false },
+        { "gfx_ssao", {}, L"Ambient occlusion", L"darker corners and creases", Group::Renderer, false },
+        { "gfx_hdr_tonemap", {}, L"Film-style HDR", L"a film tone curve on HDR maps", Group::Renderer, false },
+        { "gfx_reversed_z", {}, L"Less flicker far away", L"stops distant surfaces fighting", Group::Renderer, false },
+
+        { "model_staging", {}, L"Faster model building", L"less stutter when models spawn", Group::Models, true },
+        { "gfx_gpu_flex", {}, L"Face animation on the GPU", L"flex on the graphics card; needs DirectX 12", Group::Models, false },
+        { "mod_studiorender", {}, L"Replace studiorender.dll", L"our model renderer; needs DirectX 12; untested", Group::Models, false },
+
+        { "threaded_bones", {}, L"Threaded animation", L"bone setup on worker threads", Group::Game, true },
+        { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },
+        { "physics_isqrt", {}, L"Faster physics math", L"same results, less time", Group::Game, true },
+        { "ik_lock_check", {}, L"Player model crash fix", L"for models a server's addon broke", Group::Game, true },
+
+        { "diag_jit", { "diag_file_opens", "shadow_stats" }, L"Extra log reports", L"JIT, file and shadow statistics; slows the game", Group::Reports, false },
     };
     return list;
+}
+inline bool Offers(const Feature& f, const std::string& key)
+{
+    if (key == f.key) return true;
+    for (const char* k : f.also) if (key == k) return true;
+    return false;
 }
 // Switches that only change how another switch's feature works and do nothing while that one
 // is off. Set in the file, not on the Settings screen.
@@ -674,14 +675,16 @@ inline const std::vector<const char*>& RetiredSwitches()
     static const std::vector<const char*> list = { "render_d3d12", "render_d3d12_thread", "render_d3d12_lists", "d3d9_census", "async_models" };
     return list;
 }
-// The file's switches for the Settings screen, in its order; a switch not in the file is off.
+// The Settings screen's checkboxes from the file, in its order: on when all of a checkbox's switches are on; a switch not in
+// the file is off.
 inline std::vector<Option> FeatureStates(const std::vector<Option>& file)
 {
     std::vector<Option> out;
     for (auto& f : Features())
     {
-        bool on = false;
-        for (auto& o : file) if (o.key == f.key) on = o.on;
+        auto isOn = [&](const char* key) { bool on = false; for (auto& o : file) if (o.key == key) on = o.on; return on; };
+        bool on = isOn(f.key);
+        for (const char* k : f.also) on = on && isOn(k);
         out.push_back({ f.key, on });
     }
     return out;
@@ -692,10 +695,15 @@ inline std::vector<Option> RecommendedStates()
     for (auto& f : Features()) out.push_back({ f.key, f.recommended });
     return out;
 }
-// What Save writes: the screen's switches, and the retired ones off.
+// What Save writes: every switch of each checkbox, and the retired ones off.
 inline std::vector<Option> SettingsToSave(const std::vector<Option>& screen)
 {
-    std::vector<Option> out = screen;
+    std::vector<Option> out;
+    for (size_t i = 0; i < screen.size() && i < Features().size(); i++)
+    {
+        out.push_back({ Features()[i].key, screen[i].on });
+        for (const char* k : Features()[i].also) out.push_back({ k, screen[i].on });
+    }
     for (const char* k : RetiredSwitches()) out.push_back({ k, false });
     return out;
 }
