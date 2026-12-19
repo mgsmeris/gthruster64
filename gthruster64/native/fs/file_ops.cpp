@@ -18,22 +18,6 @@ int64_t unixSecondsOf(uint64_t fileTime) {
     return static_cast<int64_t>(fileTime / 10000000ULL) - kSecondsBetween1601And1970;
 }
 
-// The path ID a call works with: a "//id/" prefix of the name wins over the argument.
-struct PathIdChoice {
-    std::string_view name;
-    std::string storage;
-    const char* pathId;
-};
-
-PathIdChoice choosePathId(std::string_view name, const char* pathId) {
-    PathIdChoice choice;
-    bool hasPrefix = false;
-    choice.name = splitPathIdPrefix(name, choice.storage, hasPrefix);
-    const bool prefixed = name.size() >= 2 && name[0] == '/' && name[1] == '/';
-    choice.pathId = prefixed ? (hasPrefix ? choice.storage.c_str() : nullptr) : pathId;
-    return choice;
-}
-
 bool attributesOf(const std::string& osPath, DWORD& attributes) {
     attributes = GetFileAttributesA(osPath.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES;
@@ -64,7 +48,7 @@ std::string packPathForListing(const SearchPath& entry) {
 
 bool FileSystem::removeFile(std::string_view name, const char* pathId) const {
     const PathIdChoice choice = choosePathId(name, pathId);
-    const std::string target = writeTargetFor(choice.name, choice.pathId);
+    const std::string target = writeTargetFor(choice.name, choice.pathId());
     DWORD attributes;
     if (target.empty() || !attributesOf(target, attributes)) return false;
     return ((attributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(target.c_str()) : DeleteFileA(target.c_str())) != FALSE;
@@ -76,8 +60,8 @@ bool FileSystem::renameFile(std::string_view from, std::string_view to, const ch
     std::string sourcePath;
     PathType type;
     if (isAbsolutePath(source.name)) sourcePath = toOsSeparators(source.name);
-    else if (escapesDirectory(source.name) || !relativeToFullPath(source.name, source.pathId, kFilterNone, sourcePath, type)) return false;
-    const std::string target = writeTargetFor(destination.name, destination.pathId);
+    else if (escapesDirectory(source.name) || !relativeToFullPath(source.name, source.pathId(), kFilterNone, sourcePath, type)) return false;
+    const std::string target = writeTargetFor(destination.name, destination.pathId());
     if (target.empty()) return false;
     const size_t lastSeparator = target.find_last_of('\\');
     if (lastSeparator != std::string::npos) makeDirectories(target.substr(0, lastSeparator));
@@ -86,7 +70,7 @@ bool FileSystem::renameFile(std::string_view from, std::string_view to, const ch
 
 void FileSystem::createDirHierarchy(std::string_view path, const char* pathId) const {
     const PathIdChoice choice = choosePathId(path, pathId);
-    const std::string target = writeTargetFor(fixUpPath(choice.name), choice.pathId);
+    const std::string target = writeTargetFor(fixUpPath(choice.name), choice.pathId());
     if (!target.empty()) makeDirectories(target);
 }
 
@@ -112,7 +96,7 @@ bool FileSystem::fileTime(std::string_view name, const char* pathId, int64_t& se
 bool FileSystem::isFileWritable(std::string_view name, const char* pathId) const {
     const PathIdChoice choice = choosePathId(name, pathId);
     Location location;
-    if (!locateFile(choice.name, choice.pathId, kFilterNone, location) || location.osPath.empty()) return false;
+    if (!locateFile(choice.name, choice.pathId(), kFilterNone, location) || location.osPath.empty()) return false;
     DWORD attributes;
     return attributesOf(location.osPath, attributes) && !(attributes & FILE_ATTRIBUTE_READONLY);
 }
@@ -121,7 +105,7 @@ bool FileSystem::setFileWritable(std::string_view name, bool writable, const cha
     const PathIdChoice choice = choosePathId(name, pathId);
     Location location;
     DWORD attributes;
-    if (!locateFile(choice.name, choice.pathId, kFilterNone, location) || location.osPath.empty() || !attributesOf(location.osPath, attributes)) return false;
+    if (!locateFile(choice.name, choice.pathId(), kFilterNone, location) || location.osPath.empty() || !attributesOf(location.osPath, attributes)) return false;
     attributes = writable ? (attributes & ~FILE_ATTRIBUTE_READONLY) : (attributes | FILE_ATTRIBUTE_READONLY);
     return SetFileAttributesA(location.osPath.c_str(), attributes) != FALSE;
 }
@@ -177,10 +161,25 @@ HMODULE FileSystem::loadModule(const char* name, const char* pathId) const {
     const PathIdChoice choice = choosePathId(name, pathId ? pathId : kExecutablePathId);
     const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
     for (const SearchPathPtr& entry : set->paths) {
-        if (entry->isPack() || !SearchPaths::takesPart(*set, *entry, choice.pathId)) continue;
+        if (entry->isPack() || !SearchPaths::takesPart(*set, *entry, choice.pathId())) continue;
         if (const HMODULE module = load(entry->root + '\\' + std::string(choice.name))) return module;
     }
-    return load(std::string(choice.name));
+    // Then as the stock Sys_LoadModule (filesystem_stdio 661F0): a relative name from the current directory's bin\win64 (the
+    // game's root, where html_chromium.dll and the other engine DLLs sit; the engine asks for them with "GAMEBIN", which lists
+    // only garrysmod\bin\win64), or from the current directory itself when the name or the directory already says "bin".
+    const std::string moduleName(choice.name);
+    if (!isAbsolutePath(moduleName)) {
+        char current[MAX_PATH];
+        const DWORD length = GetCurrentDirectoryA(MAX_PATH, current);
+        if (length && length < MAX_PATH) {
+            std::string directory(current, length);
+            if (!directory.empty() && (directory.back() == '\\' || directory.back() == '/')) directory.pop_back();
+            const bool endsInBin = directory.size() >= 3 && equalsNoCase(std::string_view(directory).substr(directory.size() - 3), "bin");
+            const bool namesBin = moduleName.find("bin/") != std::string::npos;
+            if (const HMODULE module = load(directory + (namesBin || endsInBin ? "\\" : "\\bin\\win64\\") + moduleName)) return module;
+        }
+    }
+    return load(moduleName);
 }
 
 }   // namespace g64fs

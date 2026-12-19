@@ -112,6 +112,9 @@ void attachExternalMemory(UtlBuffer& buffer, void* memory, int size, unsigned ch
 }   // namespace
 
 bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilter filter, Location& out) const {
+    const PathIdChoice choice = choosePathId(name, pathId);
+    name = choice.name;
+    pathId = choice.pathId();
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (isAbsolutePath(name)) {
         std::string osPath = toOsSeparators(name);
@@ -158,6 +161,9 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
 }
 
 bool FileSystem::locateDirectory(std::string_view name, const char* pathId, std::string* looseOsPath) const {
+    const PathIdChoice choice = choosePathId(name, pathId);
+    name = choice.name;
+    pathId = choice.pathId();
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (isAbsolutePath(name)) {
         std::string osPath = toOsSeparators(name);
@@ -222,10 +228,9 @@ std::optional<int> FileSystem::memoryFileLength(std::string_view name, const cha
 std::unique_ptr<FileObject> FileSystem::open(const char* name, const char* mode, const char* pathId) const {
     const OpenMode parsed = parseOpenMode(mode);
     if (!name || !parsed.valid) return nullptr;
-    std::string prefixedId;
-    bool hasPrefix = false;
-    const std::string_view bare = splitPathIdPrefix(name, prefixedId, hasPrefix);
-    if (name[0] == '/' && name[1] == '/') pathId = hasPrefix ? prefixedId.c_str() : nullptr;
+    const PathIdChoice choice = choosePathId(name, pathId);
+    const std::string_view bare = choice.name;
+    pathId = choice.pathId();
 
     if (parsed.write) {
         const std::string osPath = writeTargetFor(bare, pathId);

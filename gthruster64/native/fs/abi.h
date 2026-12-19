@@ -16,6 +16,7 @@ constexpr int kBaseSlotCount = 17;    // VBaseFileSystem011 (2.4)
 
 constexpr const char* kMainInterfaceName = "VFileSystem022";
 constexpr const char* kBaseInterfaceName = "VBaseFileSystem011";
+constexpr const char* kQueuedLoaderName = "QueuedLoaderVersion004";   // queued_loader.h
 // Ours: the G64StreamResolver of this file system (stream/g64stream.h), for the modules that read through g64stream.dll.
 constexpr const char* kStreamResolverName = "G64StreamResolver001";
 

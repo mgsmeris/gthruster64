@@ -17,6 +17,7 @@
 #include "memory_files.h"
 #include "name_table.h"
 #include "path.h"
+#include "queued_loader.h"
 #include "report.h"
 #include "slots.h"
 #include "stdio_layer.h"
@@ -179,6 +180,7 @@ void* mainQueryInterface(void*, const char* name) {
     if (equalsNoCase(name, kMainInterfaceName)) return &g_object;
     if (equalsNoCase(name, kBaseInterfaceName)) return &g_object.baseVtable;
     if (equalsNoCase(name, kStreamResolverName)) return const_cast<G64StreamResolver*>(state().async.resolver());
+    if (equalsNoCase(name, kQueuedLoaderName)) return queuedLoaderInterface(state().fileSystem);
     return nullptr;
 }
 
@@ -193,8 +195,47 @@ void mainShutdown(void*) { state().async.finishAll(INT_MIN); }
 
 bool mainIsSteam(void*) { return false; }
 
+// A map that is not a file on disk, such as one in a workshop addon, cannot be mounted where it is. The stock DLL then
+// copies it out through the GAME paths to MOD's cache/map_pack.bsp and mounts the copy (filesystem_stdio 122D1). Returns
+// the path to mount: the copy, or empty when the map could not be read or written.
+std::string extractMapPack(const char* path) {
+    constexpr const char* kMapPackCopy = "cache/map_pack.bsp";
+    constexpr int kChunk = 4096;
+    FileSystem& files = fileSystem();
+    // Any map added drops the previous map pack (search_paths.cpp), and it may be mounted from the copy this overwrites.
+    files.searchPaths().removeMapPacks();
+    const std::unique_ptr<FileObject> source = files.open(path, "rb", "GAME");
+    if (!source) {
+        report("Couldn't open bsp %s for embedded pack file check\n", path);
+        return {};
+    }
+    files.createDirHierarchy("cache", "MOD");
+    const std::string target = files.writeTargetFor(kMapPackCopy, "MOD");
+    const std::unique_ptr<FileObject> copy = target.empty() ? nullptr : files.open(target.c_str(), "wb", nullptr);
+    if (!copy) {
+        report("Couldn't write cache/map_pack.bsp to mount embedded content!\n");
+        return {};
+    }
+    report("Extracting BSP to cache/map_pack.bsp in order to mount BSP embedded content...\n");
+    std::vector<char> chunk(kChunk);
+    for (int read; (read = source->read(chunk.data(), kChunk)) > 0;) {
+        if (copy->write(chunk.data(), read) != read) {
+            report("Couldn't write cache/map_pack.bsp to mount embedded content!\n");
+            return {};
+        }
+    }
+    return target;
+}
+
 void mainAddSearchPath(void*, const char* path, const char* pathId, int addType) {
-    if (path) fileSystem().searchPaths().add(path, pathId ? pathId : "", addType);
+    if (!path) return;
+    if (endsWithNoCase(path, ".bsp") && GetFileAttributesA(makeAbsolutePath(path).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const std::string copy = extractMapPack(path);
+        if (copy.empty()) return;
+        fileSystem().searchPaths().add(copy, pathId ? pathId : "", addType);
+        return;
+    }
+    fileSystem().searchPaths().add(path, pathId ? pathId : "", addType);
 }
 
 bool mainRemoveSearchPath(void*, const char* path, const char* pathId) {
@@ -323,8 +364,14 @@ int mainAsyncGetResult(void*, AsyncJob* job, void** data, int* size) {
 
 int mainAsyncAbort(void*, AsyncJob* job) { return static_cast<int>(AsyncEngine::abort(job)); }
 int mainAsyncStatus(void*, AsyncJob* job) { return static_cast<int>(AsyncEngine::status(job)); }
-void mainAsyncAddRef(void*, AsyncJob* job) { job->addRef(); }
-void mainAsyncRelease(void*, AsyncJob* job) { job->release(); }
+// A null control does nothing, as in the stock slots: the engine releases a sound's control again once it is loaded,
+// after it has set its copy to null (engine BlockingGetDataPointer).
+void mainAsyncAddRef(void*, AsyncJob* job) {
+    if (job) job->addRef();
+}
+void mainAsyncRelease(void*, AsyncJob* job) {
+    if (job) job->release();
+}
 
 // The stock DLL counts changes of the search paths in a plain integer and hands it out as it is.
 std::atomic<int> g_generation{0};
@@ -871,7 +918,8 @@ void reportUnknownInterface(const char* name) {
     static std::unordered_set<std::string> reported;
     std::lock_guard<std::mutex> lock(mutex);
     if (reported.insert(name ? name : "").second)
-        report("filesystem: CreateInterface(%s): this build serves only %s, %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName, kStreamResolverName);
+        report("filesystem: CreateInterface(%s): this build serves only %s, %s, %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName,
+               kQueuedLoaderName, kStreamResolverName);
 }
 
 }   // namespace

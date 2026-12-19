@@ -786,6 +786,15 @@ void testAsync(const Api& api, const Tree& tree) {
     api.callMain<void>(slot::FreeOptimalReadBuffer, data);
     api.callMain<void>(slot::AsyncRelease, control);
 
+    // The engine releases a loaded sound's control a second time as null; every handle slot takes null as stock does.
+    api.callMain<void>(slot::AsyncRelease, static_cast<void*>(nullptr));
+    api.callMain<void>(slot::AsyncAddRef, static_cast<void*>(nullptr));
+    expectEqual(api.callMain<int>(slot::AsyncFinish, static_cast<void*>(nullptr), true), -5, "AsyncFinish of null fails");
+    expectEqual(api.callMain<int>(slot::AsyncStatus, static_cast<void*>(nullptr)), -5, "AsyncStatus of null fails");
+    expectEqual(api.callMain<int>(slot::AsyncAbort, static_cast<void*>(nullptr)), -5, "AsyncAbort of null fails");
+    expectEqual(api.callMain<int>(slot::AsyncGetResult, static_cast<void*>(nullptr), &data, &size), -5, "AsyncGetResult of null fails");
+    expect(!data && size == 0, "AsyncGetResult of null clears its outputs");
+
     request = makeRequest("models/a.mdl", kAsyncAllocNoFree | kAsyncSync | kAsyncNullTerminate);
     control = nullptr;
     expectEqual(asyncRead(api, request, &control), kOk, "synchronous request (flag 5 plus terminator) finishes at once");
@@ -1066,6 +1075,26 @@ void testGma(const Api& api, const Tree& tree) {
         expect(!mountsAndServes(api, tree, "bad" + std::to_string(index++) + ".gma", malformed.bytes, "f.txt"), std::string("an addon with ") + malformed.what + " is not mounted");
     expect(mountsAndServes(api, tree, "good.gma", good, "f.txt"), "the same addon, well formed, mounts");
     expect(!api.exists("f.txt", "BADPACK"), "and leaves nothing behind once removed");
+}
+
+// A map in a workshop addon is no file on disk: it is copied out to MOD's cache/map_pack.bsp and the copy is mounted, as in
+// the stock DLL.
+void testMapInAddon(const Api& api, const Tree& tree) {
+    section("map pack of a map inside an addon");
+    const std::string bsp = fixtures::buildBsp(fixtures::buildZip({{"materials/fromaddon/x.vmt", "packed in the map", fixtures::ZipMethod::Stored}}));
+    const std::string gmaPath = tree.root + "\\mapaddon.gma";
+    writeFile(gmaPath, fixtures::buildGma({{"maps/g64_addon_map.bsp", bsp}}));
+    api.addSearchPath(gmaPath, "GAME");
+    api.addSearchPath(tree.writeDir, "MOD");
+    api.addSearchPath("maps/g64_addon_map.bsp", "GAME", AddType::ToHead);
+    expectText(api.readAll("materials/fromaddon/x.vmt", "GAME"), "packed in the map", "a file packed in a map that is inside an addon");
+    const fs::path copy = fs::path(tree.writeDir) / "cache" / "map_pack.bsp";
+    expect(fs::exists(copy) && fs::file_size(copy) == bsp.size(), "the map was copied to cache/map_pack.bsp under MOD");
+    api.addSearchPath("maps/g64_no_such_map.bsp", "GAME", AddType::ToHead);
+    expect(!api.exists("materials/fromaddon/x.vmt", "GAME"), "a map that cannot be found drops the previous map pack");
+    api.callMain<bool>(slot::RemoveSearchPath, gmaPath.c_str(), "GAME");
+    api.callMain<bool>(slot::RemoveSearchPath, tree.writeDir.c_str(), "MOD");
+    fs::remove_all(fs::path(tree.writeDir) / "cache");
 }
 
 void testMapPack(const Api& api, const Tree& tree) {
@@ -1662,11 +1691,16 @@ void testFileManagement(const Api& api, const Tree& tree) {
     expect(!fs::exists(tree.root + "\\escape"), "a name that steps out of the write path creates nothing");
     api.callMain<void>(slot::CreateDirHierarchy, "//M3/viaid/x", nullptr);
     expect(fs::is_directory(dir + "\\viaid\\x"), "a //id/ prefix names the path ID");
+    expect(api.callMain<bool>(slot::IsDirectory, "//M3/one/two", nullptr), "IsDirectory takes the prefix");
+    expect(!api.callMain<bool>(slot::IsDirectory, "//NOSUCHID/one/two", "M3"), "and the prefix wins over the path ID passed");
 
     void* file = api.open("one/f.txt", "wb", "M3");
     expect(file != nullptr, "write a file");
     api.write("hello", 5, file);
     api.close(file);
+    // The engine asks for its configuration files this way ("//MOD/cfg/config.cfg" with no path ID).
+    expect(api.exists("//M3/one/f.txt", nullptr) && api.sizeOf("//M3/one/f.txt", nullptr) == 5, "FileExists and Size take the prefix");
+    expect(api.exists("//*/one/f.txt", "M3") && !api.exists("//NOSUCHID/one/f.txt", "M3"), "\"*\" names no path ID, and the prefix wins over the one passed");
     expect(api.callMain<bool>(slot::RenameFile, "one/f.txt", "one/two/g.txt", "M3"), "RenameFile");
     expect(!fs::exists(dir + "\\one\\f.txt") && fs::exists(dir + "\\one\\two\\g.txt"), "the file moved");
     expect(api.callMain<bool>(slot::RenameFile, "one/two/g.txt", "fresh/deep/h.txt", "M3") && fs::exists(dir + "\\fresh\\deep\\h.txt"),
@@ -2362,6 +2396,7 @@ int main(int argc, char** argv) {
         testWrites(api, tree);
         testPack(api, tree);
         testGma(api, tree);
+        testMapInAddon(api, tree);
         testMapPack(api, tree);
         testSmallSlots(api, tree);
         testFind(api, tree);

@@ -88,6 +88,14 @@ std::string_view splitPathIdPrefix(std::string_view name, std::string& pathId, b
     return name.substr(end);
 }
 
+PathIdChoice choosePathId(std::string_view name, const char* pathId) {
+    PathIdChoice choice;
+    choice.callerId = pathId;
+    choice.prefixed = name.size() >= 2 && name[0] == '/' && name[1] == '/';
+    choice.name = splitPathIdPrefix(name, choice.prefixId, choice.named);
+    return choice;
+}
+
 bool escapesDirectory(std::string_view relativeName) {
     size_t start = 0;
     while (start <= relativeName.size()) {

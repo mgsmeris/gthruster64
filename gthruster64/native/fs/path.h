@@ -32,6 +32,19 @@ bool wildcardMatch(std::string_view pattern, std::string_view text);
 // true when the prefix named one.
 std::string_view splitPathIdPrefix(std::string_view name, std::string& pathId, bool& hasPathId);
 
+// The name and the path ID a call works with: a "//id/" prefix of the name wins over the ID the caller passed, as it does in
+// every call of the stock DLL that walks the search paths or opens a file.
+struct PathIdChoice {
+    std::string_view name;     // without the prefix; a view into the name given
+    std::string prefixId;
+    const char* callerId = nullptr;
+    bool prefixed = false;     // the name began with "//"
+    bool named = false;        // and the prefix named an ID, not "*"
+
+    const char* pathId() const { return prefixed ? (named ? prefixId.c_str() : nullptr) : callerId; }
+};
+PathIdChoice choosePathId(std::string_view name, const char* pathId);
+
 // True when a relative name has a ".." component, which would step out of the directory it is joined to.
 bool escapesDirectory(std::string_view relativeName);
 
