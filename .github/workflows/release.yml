@@ -1,0 +1,87 @@
+# Builds gThruster64 for every push to main that changes the program, and publishes the result as a GitHub release.
+# The release holds the same files as a local package (gthruster64/native/package.cmd), without symbols or other
+# debug files. Its version is the base in gthruster64/release-version.txt and the number of commits, e.g. 0.2.351,
+# so every release is newer than the one before and the launcher's updater offers it.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'gthruster64/**'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out (whole history, for the version number)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # sdk2013 is not in the repository: the public Source SDK 2013, at its last version with the mp/ and sp/ trees
+      - name: Fetch the Source SDK 2013
+        shell: pwsh
+        run: |
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/ValveSoftware/source-sdk-2013.git sdk2013
+          Push-Location sdk2013
+          $probe = 'mp/src/public/tier0/platform.h'
+          git cat-file -e "HEAD:$probe" 2>$null
+          if ($LASTEXITCODE -eq 0) { $commit = git rev-parse HEAD } else { $commit = git rev-parse "$(git rev-list -n 1 HEAD -- $probe)^" }
+          git checkout --quiet $commit
+          if ($LASTEXITCODE -ne 0) { throw "SDK checkout failed" }
+          Write-Host "Source SDK 2013 at $commit"
+          Pop-Location
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up the C++ compiler
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $base = (Get-Content gthruster64/release-version.txt -Raw).Trim()
+          $version = "$base.$(git rev-list --count HEAD)"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "version $version"
+
+      - name: Build
+        shell: cmd
+        run: call gthruster64\native\build.cmd
+
+      - name: Package without debug files
+        shell: cmd
+        run: call gthruster64\native\package.cmd ${{ steps.version.outputs.version }} release
+
+      - name: Check the package for debug files
+        shell: pwsh
+        run: |
+          $zip = "gthruster64/release/gthruster64-${{ steps.version.outputs.version }}.zip"
+          if (-not (Test-Path $zip)) { throw "no $zip" }
+          $debug = tar -tf $zip | Where-Object { $_ -match '\.(pdb|ilk|exp|lib|map|obj|iobj|ipdb)$' }
+          if ($debug) { throw "debug files in the package: $($debug -join ', ')" }
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $notes = "Built from $env:GITHUB_SHA.`n`n" + (git log -1 --format=%B)
+          gh release create "v$version" "gthruster64/release/gthruster64-$version.zip" --title "gThruster64 $version" --notes $notes --target $env:GITHUB_SHA

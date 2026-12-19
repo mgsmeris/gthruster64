@@ -1,0 +1,7 @@
+    "f65f5e99a05677b83fa80ded5e6426614ab158f66b5f6a04875467e93df52a1d bin\\win64\\engine.dll\n"
+    "405619a25797b2b79c88d707b90b71e92f8974889b7ab5b2aa1129db250dff66 garrysmod\\bin\\win64\\client.dll\n"
+    "18d53be8edaab3f11c2d7de4e5ea9bfd000d6693b3505d4711c6fd397d741efb bin\\win64\\filesystem_stdio.dll\n"
+    "2f26f00671e6706a85d1fc9ebf96c3c2c8e6ba80d8e3ccae5ba48781e4e6e788 bin\\win64\\materialsystem.dll\n"
+    "81d05be4dba509ad9686a279b59509326ab9efb837792961b75d8557bbcef373 bin\\win64\\shaderapidx9.dll\n"
+    "f9fd6eb4792ca28a48bfca97ce3a30b01e1a2df07fc81d4507bd14f61b0d58da bin\\win64\\studiorender.dll\n"
+    "1beacf16104b5d867085eba5b2611a382fdc18078c319770baf192fa4814a112 bin\\win64\\datacache.dll\n"
