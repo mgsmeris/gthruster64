@@ -33,6 +33,10 @@ public:
         return resolver_ != nullptr;
     }
     void detach() { api_ = nullptr; resolver_ = nullptr; }
+    // Cancels this client's requests and waits until each has finished (Decode and Done included).
+    void cancelAll() {
+        if (api_) api_->CancelAll(this);
+    }
     bool attached() const { return resolver_ != nullptr; }
     const G64Stream& api() const { return *api_; }
 

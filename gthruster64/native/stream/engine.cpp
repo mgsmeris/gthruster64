@@ -405,7 +405,10 @@ int Engine::prepare(Request& request, bool& needsRead) {
     request.readLength_ = wanted - request.preloadLength_;
     if (request.readLength_) {
         if (source.file) {
-            request.readFile_ = reinterpret_cast<const File*>(source.file);
+            // A reference of the request's own: Cancel reads the handle until the request is destroyed, after ReleaseSource.
+            request.ownedFile_ = reinterpret_cast<File*>(source.file);
+            addRefFile(request.ownedFile_);
+            request.readFile_ = request.ownedFile_;
         } else {
             if (!source.osPath) return G64_STREAM_NOT_FOUND;
             request.ownedFile_ = openFile(source.osPath);
@@ -459,9 +462,12 @@ void Engine::finish(Request& request, int result, bool inlineDecode) {
     }
     G64Counter* const counter = acquireCounter();
     request.decodeCounter_.store(counter);
+    // The decode job can run and drop the last reference before Submit returns; this thread holds none of its own.
+    request.addRef();
     core_->Submit(&Engine::decodeJob, &request, request.decodeCls_, counter);
     request.readEnded_.store(true);
     request.readEnded_.notify_all();
+    request.release();
 }
 
 void Engine::decodeJob(void* context) {
@@ -475,10 +481,6 @@ void Engine::afterDecode(Request& request) {
     if (request.hasSource_) {
         request.resolver_->ReleaseSource(request.resolver_->ctx, request.source_.keepAlive);
         request.hasSource_ = false;
-    }
-    if (request.ownedFile_) {
-        releaseFile(request.ownedFile_);
-        request.ownedFile_ = nullptr;
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -531,7 +533,9 @@ void Engine::cancel(Request& request) {
 }
 
 void Engine::setPriority(Request& request, G64Priority cls, int rank) {
+    if (cls < G64_FRAME || cls >= G64_PRIORITIES) return;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (request.claimed_.load()) return;   // a started request keeps going in its class (recordStart reads it unlocked)
     request.cls_ = cls;
     request.rank_ = rank;
     std::make_heap(queue_.begin(), queue_.end(), &Engine::runsLater);

@@ -70,7 +70,7 @@ cache flushed, which this test does not do).
 
 ## 5. Limits
 
-* Cancelling a read on the ring backend only sets a flag: the read finishes, its result is dropped and the request ends ABORTED.
+* Cancelling a read on the ring backend only sets a flag: the read runs to its end and the request ends with its result (OK when the read succeeded); a caller's `dest` is written until then.
 * A request is at most 2 GiB less one.
 * `Wait` takes a request no worker has started and runs it on the calling thread, so a waiter can run before queued requests of the same rank.
 * `filesystem_stdio.dll` needs `g64stream.dll` next to it or in the folder above; without it no file I/O works (the DLL says so once).

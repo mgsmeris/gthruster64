@@ -93,7 +93,7 @@ private:
     // Set while the request runs.
     G64StreamSource source_ = {};
     bool hasSource_ = false;
-    File* ownedFile_ = nullptr;                 // opened from source_.osPath
+    File* ownedFile_ = nullptr;                 // the file read, opened from source_.osPath or a reference to source_.file; released with the request
     const File* readFile_ = nullptr;
     uint64_t readOffset_ = 0;
     size_t readLength_ = 0;

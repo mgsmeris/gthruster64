@@ -92,6 +92,8 @@ int MdlCache::init() {
 
 void MdlCache::shutdown() {
     finishAllPending();
+    // Reads that outlived the wait must not decode into the entries destroyed below, nor call into a detached stream.
+    stream_.cancelAll();
     // A job still here has a read that never completed; a build it started reads blocks that are about to go.
     for (LoadJob* job : active_) cancelBuild(job);
     destroyEntries();
@@ -488,7 +490,7 @@ void MdlCache::endLock() {
     const bool released = lockDepth_.fetch_sub(1) == 1;
     ++frameCounter_[0];
     // The frame's eviction found a lock held; the end of the last lock is the first moment it can go ahead.
-    if (released && evictionDeferred_ && onGameThread()) enforceBudget();
+    if (released && onGameThread() && evictionDeferred_) enforceBudget();
 }
 
 void* MdlCache::lockStudioHdr(MdlHandle handle) {

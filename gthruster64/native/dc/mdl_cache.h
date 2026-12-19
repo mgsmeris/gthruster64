@@ -87,7 +87,7 @@ struct Entry {
     TypeData types[kDataTypeCount];
     std::unique_ptr<AnimTable> animTableOwner;     // the table below, owned by the game thread; null while the header is flushed
     std::atomic<const AnimTable*> animTable{nullptr};   // what any thread reads; set when the header is published, cleared when it is flushed
-    std::atomic<int> animReaders{0};               // threads inside nimTable; a retired table is freed only at zero
+    std::atomic<int> animReaders{0};               // threads inside animTable; a retired table is freed only at zero
     std::vector<uint16_t> localAutoplay;           // autoplay list of a model with no virtual model
     std::vector<MdlHandle> borrowers;              // models whose collision set points into this one's
     std::unique_ptr<ScaledCollideSet> scaled;      // collision sets made for scales other than 1

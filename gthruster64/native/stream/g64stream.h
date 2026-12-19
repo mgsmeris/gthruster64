@@ -156,7 +156,8 @@ struct G64Stream
     // thread. While it waits for a decode job, the caller runs queued core jobs of class `help` or more urgent.
     int (*Wait)(G64StreamRequest* request, G64Priority help);
     // A queued request finishes at once as ABORTED (Done and Decode run on the calling thread); a running read is cancelled.
-    // The reading of a request may still finish with OK if it was first.
+    // The reading of a request may still finish with OK if it was first. Cancel does not wait: a caller's `dest` must stay
+    // valid until Wait returns or Done has run.
     void (*Cancel)(G64StreamRequest* request);
     // Moves a request that has not started; one that runs keeps going.
     void (*SetPriority)(G64StreamRequest* request, G64Priority cls, int rank);

@@ -16,6 +16,7 @@ namespace {
 
 constexpr UINT32 kSubmissionQueueSize = 256;
 constexpr UINT32 kCompletionQueueSize = 512;
+constexpr DWORD kSubmitRetryMs = 1;
 
 struct RingApi {
     decltype(&QueryIoRingCapabilities) queryCapabilities;
@@ -60,6 +61,7 @@ struct RingBackend::Impl {
     std::mutex mutex;
     std::vector<PendingRead> pending;   // guarded by mutex
     UINT32 inFlight = 0;                // the ring thread only
+    bool submitFailed = false;          // the ring thread only: built reads wait in the submission queue for a retry
 
     // Packs the result of a read the way the workers expect it (kRingKeyFlag, HRESULT in the low bits).
     void post(OVERLAPPED* tag, HRESULT result, ULONG_PTR bytes) {
@@ -88,10 +90,11 @@ void RingBackend::Impl::submitPending() {
         if (FAILED(result)) post(read.tag, result, 0);
         else ++built;
     }
-    if (built == 0) return;
-    UINT32 submitted = 0;
-    api.submit(ring, 0, 0, &submitted);
     inFlight += built;
+    if (built == 0 && !submitFailed) return;
+    // Built entries stay in the submission queue when the submission fails, so they go in with the next attempt.
+    UINT32 submitted = 0;
+    submitFailed = FAILED(api.submit(ring, 0, 0, &submitted));
 }
 
 void RingBackend::Impl::reapCompletions() {
@@ -108,8 +111,8 @@ void RingBackend::Impl::run() {
     for (;;) {
         submitPending();
         reapCompletions();
-        // Reads that wait for room are retried when a completion frees some.
-        WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        // Reads that wait for room are retried when a completion frees some; a failed submission after a short pause.
+        WaitForMultipleObjects(2, events, FALSE, submitFailed ? kSubmitRetryMs : INFINITE);
     }
 }
 
@@ -127,6 +130,8 @@ std::unique_ptr<RingBackend> RingBackend::create(HANDLE port) {
     impl->completionEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     impl->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!impl->completionEvent || !impl->wakeEvent || FAILED(impl->api.setCompletionEvent(impl->ring, impl->completionEvent))) {
+        if (impl->completionEvent) CloseHandle(impl->completionEvent);
+        if (impl->wakeEvent) CloseHandle(impl->wakeEvent);
         impl->api.close(impl->ring);
         return nullptr;
     }

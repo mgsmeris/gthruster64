@@ -107,15 +107,19 @@ AsyncStatus AsyncEngine::submit(const FileAsyncRequest& request, AsyncJob** cont
         job->addRef();
         *control = job;
     }
+    // Held across the submission: a synchronous read, or a worker that finishes first, drops the stream's reference in onDone.
+    job->addRef();
     const int started = api->SubmitRead(&desc, &job->stream_);
-    if (!job->stream_) {   // refused: nothing will call back
+    const bool refused = job->stream_ == nullptr;   // nothing will call back
+    if (refused) {
         if (control) {
             *control = nullptr;
             job->release();
         }
         job->release();
-        return AsyncStatus::Failure;
     }
+    job->release();
+    if (refused) return AsyncStatus::Failure;
     return synchronous ? fromStream(started) : AsyncStatus::Ok;
 }
 
@@ -164,16 +168,18 @@ AsyncStatus AsyncEngine::submitJob(AsyncJob* job, AsyncJob** control) {
         job->addRef();
         *control = job;
     }
+    job->addRef();   // held across the submission, as in submit
     api->SubmitTask(&desc, &job->stream_);
-    if (!job->stream_) {
+    const bool refused = job->stream_ == nullptr;
+    if (refused) {
         if (control) {
             *control = nullptr;
             job->release();
         }
         job->release();
-        return AsyncStatus::Failure;
     }
-    return AsyncStatus::Ok;
+    job->release();
+    return refused ? AsyncStatus::Failure : AsyncStatus::Ok;
 }
 
 // ---------------------------------------------------------------------------------------------
