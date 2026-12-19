@@ -18,9 +18,6 @@ namespace {
 
 constexpr int64_t kVvdVertexBytes = sizeof(VvdVertex);
 constexpr size_t kAllocSlot = 1, kReallocSlot = 3, kFreeSlot = 5;
-constexpr uint32_t kHeaderStaticProp = 0x10;                   // STUDIOHDR_FLAGS_STATIC_PROP: only the first bone is posed
-constexpr uint32_t kBoneUsedByVertexLod0 = 0x400;              // BONE_USED_BY_VERTEX_LOD0; one bit per LOD above it
-constexpr int64_t kBoneStride = 216, kBonePoseToBoneOffset = 0x60, kBoneFlagsOffset = 0xA0;   // mstudiobone_t
 constexpr int kLastLodOfHeader = -2;                           // DrawModelInfo::m_Lod: the model's last LOD
 
 // CUtlMemory's growth for `requestedCount` items (UtlMemory_CalcNewAllocationCount, stock 0x1800042B0): a vector that has nothing gets
@@ -68,34 +65,6 @@ void clearBatches(UtlVectorLayout* batches, const EngineAllocator& memory) {
         purgeVector(&elements[i].vertices, memory);
     }
     batches->size = 0;
-}
-
-// The pose-to-world matrices of the bones the LOD's vertices use (stock 0x1800043F0): the bone's world matrix times its pose-to-bone.
-BoneMatrix concatTransforms(const BoneMatrix& a, const BoneMatrix& b) {
-    BoneMatrix out;
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 4; ++c) out.m[r][c] = ((a.m[r][2] * b.m[2][c] + a.m[r][1] * b.m[1][c]) + a.m[r][0] * b.m[0][c]) + (c == 3 ? a.m[r][3] : 0.0f);
-    return out;
-}
-
-void computePoseToWorld(const MdlView& mdl, uint32_t boneMask, const BoneMatrix* boneToWorld, BoneMatrix* poseToWorld) {
-    const MdlHeader& header = mdl.header();
-    if (header.flags & kHeaderStaticProp) {
-        poseToWorld[0] = boneToWorld[0];
-        return;
-    }
-    const int count = std::min(header.numBones, kMaxStudioBones);
-    for (int bone = 0; bone < count; ++bone) {
-        const int64_t record = int64_t{header.boneIndex} + int64_t{bone} * kBoneStride;
-        const uint8_t* flags = mdl.bytes().array<uint8_t>(record + kBoneFlagsOffset, sizeof(int32_t));
-        const uint8_t* poseToBone = mdl.bytes().array<uint8_t>(record + kBonePoseToBoneOffset, sizeof(BoneMatrix));
-        int32_t boneFlags;
-        BoneMatrix matrix;
-        if (!flags || !poseToBone) return;
-        std::memcpy(&boneFlags, flags, sizeof boneFlags);
-        std::memcpy(&matrix, poseToBone, sizeof matrix);
-        if (static_cast<uint32_t>(boneFlags) & boneMask) poseToWorld[bone] = concatTransforms(boneToWorld[bone], matrix);
-    }
 }
 
 }   // namespace
@@ -196,12 +165,12 @@ bool buildTriangleGeometry(const MdlView& mdl, const VvdView& vvd, const VtxView
 
 void releaseTriangles(GetTrianglesOutput* out, const EngineAllocator& memory) { clearBatches(&out->batches, memory); }
 
-bool getTriangles(const MdlView& mdl, const HardwareModel& model, const TriangleGeometry& geometry, const TrianglesQuery& query,
+bool getTriangles(const HardwareModel& model, const TriangleGeometry& geometry, const TrianglesQuery& query,
                   const BoneMatrix* boneToWorld, const EngineAllocator& memory, GetTrianglesOutput* out) {
     clearBatches(&out->batches, memory);
     if (query.numLods <= 0) return true;
     const int lod = trianglesLod(query);
-    computePoseToWorld(mdl, kBoneUsedByVertexLod0 << lod, boneToWorld, out->poseToWorld);
+    computePoseToWorld(model.bonePoses, kBoneUsedByVertexLod0 << lod, boneToWorld, out->poseToWorld);
 
     for (size_t part = 0; part < model.body.bodyParts.size(); ++part) {
         const ModelSpan* span = model.body.selectModel(part, query.body);

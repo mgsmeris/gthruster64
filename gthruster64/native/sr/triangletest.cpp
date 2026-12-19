@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
         HardwareModel model(nullptr);
         model.body = data.body;
         model.numBones = data.numBones;
+        model.bonePoses = data.bonePoses;
         StockHardware hardware;
         if (!buildStockHardware(mdl, vtx, &hardware)) {
             ++skipped;
@@ -245,7 +246,7 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> self(0x200, 0);
             stockGetTriangles(self.data(), &info, bones.data(), stockOut.get());
             const TrianglesQuery query = {hardware.data.rootLod, hardware.data.numLods, info.lod, info.body, info.skin};
-            getTriangles(mdl, model, geometry, query, bones.data(), memory, ourOut.get());
+            getTriangles(model, geometry, query, bones.data(), memory, ourOut.get());
 
             ++compared;
             if (!sameVector(stockOut->batches, ourOut->batches)) {

@@ -63,7 +63,8 @@ struct DrawRequest {
     OrderedSlot slot = 0;
     int lod = 0;
     int numBones = 0, numBinds = 0, numFlexWeights = 0;
-    const BoneMatrix* bones = nullptr;          // copies in the frame arena
+    const BoneMatrix* bones = nullptr;          // bone to world; copies in the frame arena
+    const BoneMatrix* poseToWorld = nullptr;    // what moves the vertices (bone_pose.h); `bones` itself for a static prop
     const float* flexWeights = nullptr;
     const float* flexDelayedWeights = nullptr;
     const BindToken* binds = nullptr;           // one per mesh with groups, in draw order
@@ -76,7 +77,7 @@ struct DrawRequest {
     const BindToken* shadowBinds = nullptr;
     const uint8_t* shadowIsFlashlight = nullptr;  // one per shadow: 1 draws the model's own materials under the flashlight state
     int numShadows = 0;
-    const ColorStream* colorStreams = nullptr;  // one per mesh of the LOD (copies in the frame arena); null when the draw has none
+    const ColorStream* colorStreams = nullptr;  // one per group of the LOD (copies in the frame arena); null when the draw has none
     const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye is drawn
 };
 

@@ -6,6 +6,7 @@
 // its run of the model's vertex array and the indices are the .vtx's, mapped through each strip group's vertex table to mesh-local
 // vertex ids, strips and lists in the order decal_triangles.h describes.
 #pragma once
+#include "bone_pose.h"
 #include "a2_api.h"
 #include "mdl_view.h"
 #include "model_finish.h"
@@ -47,8 +48,6 @@ struct TrianglesBatch {
     UtlVectorLayout indices;        // of int32_t, three per triangle: mesh-local vertex ids
 };
 static_assert(sizeof(TrianglesBatch) == 0x48 && offsetof(TrianglesBatch, indices) == 0x28, "GetTriangles_MaterialBatch_t as stock indexes it (stride 0x48)");
-
-constexpr int kMaxStudioBones = 256;   // stock's bone loops stop at 0x100
 
 // GetTriangles_Output_t.
 struct GetTrianglesOutput {
@@ -101,7 +100,7 @@ void releaseTriangles(GetTrianglesOutput* out, const EngineAllocator& memory);
 
 // Fills `*out` for `model`; `boneToWorld` is the caller's bone to world array. Everything `*out` held is released first. Returns false
 // when the caller's vectors could not be grown (they then hold what was built).
-bool getTriangles(const MdlView& mdl, const HardwareModel& model, const TriangleGeometry& geometry, const TrianglesQuery& query,
+bool getTriangles(const HardwareModel& model, const TriangleGeometry& geometry, const TrianglesQuery& query,
                   const BoneMatrix* boneToWorld, const EngineAllocator& memory, GetTrianglesOutput* out);
 
 }   // namespace sr

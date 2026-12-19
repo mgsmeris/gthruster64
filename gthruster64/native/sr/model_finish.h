@@ -6,6 +6,7 @@
 // StudioLodData::geometry points at a LodGeometry, and `lods` points into the HardwareModel that owns it, which is how
 // unloadModel() finds its object again from nothing but the studiohwdata_t.
 #pragma once
+#include "bone_pose.h"
 #include "geometry_api.h"
 
 #include <array>
@@ -32,6 +33,8 @@ struct HwGroup {
     int32_t bodyPart = 0, model = 0, mesh = 0;
     uint32_t vertexCount = 0, triangleCount = 0;
     uint32_t sourceVertexCount = 0;  // see GroupData
+    uint32_t firstMeshVertex = 0;    // see GroupData
+    int32_t colorMeshId = 0;         // the group's entry in the engine's colour meshes of a static prop (stock numbering, buildStockTree)
     int32_t eyeball = -1;            // index into HardwareModel::eyes
     uint32_t firstFlexDelta = 0, numFlexDeltas = 0;
 };
@@ -47,6 +50,7 @@ struct LodGeometry {
     std::vector<HwRange> ranges;
     std::vector<MeshSpan> meshes;
     std::vector<FlexDelta> flexDeltas;
+    std::vector<uint16_t> meshVertexMap;        // StudioMeshGroup::groupIndexToMeshIndex points here (see LodData)
     std::vector<int32_t> decalBoneRemap;        // StudioLodData::hwMorphDecalBoneRemap points here
 };
 
@@ -63,6 +67,7 @@ struct HardwareModel {
     int numBones = 0;
     std::vector<FlexRecord> flexRecords;
     std::vector<BonePalette> palettes;          // shared by every LOD's ranges
+    std::vector<BonePose> bonePoses;            // per bone of the file; empty for a static prop (bone_pose.h)
     std::vector<void*> materials;               // per texture of the .mdl
     std::vector<int32_t> materialFlags;
     std::vector<uint8_t> materialTranslucent;   // per texture: drawn in the translucent pass

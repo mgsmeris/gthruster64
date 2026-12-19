@@ -48,14 +48,21 @@ bool fail(std::string* error, const char* reason) {
 }
 
 // The engine sums numVertices over every group of every mesh to check a static prop's lighting file against the model
-// (engine.dll 110540, 10B330), so the count must be the .vtx's, not the larger one of re-striped batches.
-void buildStockTree(const LodGeometry& built, size_t numMeshes, std::vector<StudioMeshData>* meshes, std::vector<StudioMeshGroup>* groups) {
+// (engine.dll 110540, 10B330), so the count must be the .vtx's, not the larger one of re-striped batches. It then lights the
+// prop per .vtx vertex through groupIndexToMeshIndex into the colour mesh colorMeshId names (10EFE0). Stock numbers the colour
+// meshes with one counter per model, over the LODs from the root, their meshes and their groups (studiorender 63570, 648E2):
+// `nextColorMesh` carries it from LOD to LOD, and the draw finds a group's colour mesh by the same number.
+void buildStockTree(LodGeometry& built, size_t numMeshes, int32_t* nextColorMesh, std::vector<StudioMeshData>* meshes, std::vector<StudioMeshGroup>* groups) {
     groups->assign(built.groups.size(), StudioMeshGroup{});
     for (size_t g = 0; g < built.groups.size(); ++g) {
+        HwGroup& group = built.groups[g];
         StudioMeshGroup& stock = (*groups)[g];
-        stock.numStrips = static_cast<int32_t>(built.groups[g].numRanges);
-        stock.flags = built.groups[g].flags;
-        stock.numVertices = static_cast<int32_t>(built.groups[g].sourceVertexCount);
+        stock.numStrips = static_cast<int32_t>(group.numRanges);
+        stock.flags = group.flags;
+        stock.numVertices = static_cast<int32_t>(group.sourceVertexCount);
+        if (group.sourceVertexCount) stock.groupIndexToMeshIndex = built.meshVertexMap.data() + group.firstMeshVertex;
+        group.colorMeshId = (*nextColorMesh)++;
+        stock.colorMeshId = static_cast<int16_t>(group.colorMeshId);
     }
     meshes->assign(numMeshes, StudioMeshData{});
     for (size_t m = 0; m < numMeshes; ++m) {
@@ -228,22 +235,26 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
             group.mesh = source.mesh;
             group.vertexCount = source.vertexCount;
             group.sourceVertexCount = source.sourceVertexCount;
+            group.firstMeshVertex = source.firstMeshVertex;
             group.eyeball = source.eyeball;
             group.triangleCount = source.triangleCount;
             group.firstFlexDelta = source.firstFlexDelta;
             group.numFlexDeltas = source.numFlexDeltas;
         }
     }
+    int32_t nextColorMesh = 0;
     for (int lodIndex = data.rootLod; lodIndex < data.numLods; ++lodIndex) {
         LodGeometry& built = model->lodGeometry[static_cast<size_t>(lodIndex)];
         built.flexDeltas = data.lods[static_cast<size_t>(lodIndex)].flexDeltas;
+        built.meshVertexMap = data.lods[static_cast<size_t>(lodIndex)].meshVertexMap;
         built.decalBoneRemap = data.lods[static_cast<size_t>(lodIndex)].decalBoneRemap;
-        buildStockTree(built, static_cast<size_t>(data.numMeshes), &model->stockMeshes[static_cast<size_t>(lodIndex)], &model->stockGroups[static_cast<size_t>(lodIndex)]);
+        buildStockTree(built, static_cast<size_t>(data.numMeshes), &nextColorMesh, &model->stockMeshes[static_cast<size_t>(lodIndex)], &model->stockGroups[static_cast<size_t>(lodIndex)]);
     }
     model->palettes = std::move(data.palettes);
     model->eyes = std::move(data.eyes);
     model->body = std::move(data.body);
     model->numBones = data.numBones;
+    model->bonePoses = std::move(data.bonePoses);
     model->flexRecords = std::move(data.flexRecords);
 
     result->resident = true;

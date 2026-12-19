@@ -51,6 +51,7 @@ public:
         *out_ = ModelData();
         out_->name = mdl_.name();
         out_->numBones = header.numBones;
+        out_->bonePoses = readBonePoses(mdl_);
         out_->numLods = numLods;
         out_->rootLod = std::min<int>(header.rootLod, numLods - 1);
         out_->hardwareBones = hardwareBones_;
@@ -314,6 +315,11 @@ private:
         data.firstRange = static_cast<uint32_t>(lod.ranges.size());
         data.triangleCount = static_cast<uint32_t>(triangleCount);
         data.sourceVertexCount = static_cast<uint32_t>(group.numVerts);
+        data.firstMeshVertex = static_cast<uint32_t>(lod.meshVertexMap.size());
+        if (!groupMeshVertex_.empty()) {
+            lod.meshVertexMap.insert(lod.meshVertexMap.end(), groupMeshVertex_.begin(), groupMeshVertex_.end());
+            lod.meshVertexMap.insert(lod.meshVertexMap.end(), kMeshVertexMapPadding, groupMeshVertex_.back());
+        }
         data.eyeball = context.mesh->materialType == kMeshMaterialEyes ? eyeOfMesh(context.meshId) : -1;
         if (keepDecalGeometry_ && !keepDecalRun(group, vtxIndices, &lod, &data)) return false;
 

@@ -592,6 +592,7 @@ public:
         return true;
     }
     const void* studioHeader(MdlHandle) override { return nullptr; }
+    StudioHardwareData* hardwareData(MdlHandle) override { return nullptr; }
     std::map<const void*, const ModelFiles*> files;
 };
 
@@ -900,6 +901,16 @@ void testDecalSubstitution(const PackLibrary& library, const std::vector<std::st
     printf("decal material: bound %zu materials without a $modelmaterial, %zu with one\n", plain.size(), substituted.size());
     check(plain.count(original) == 1 && plain.count(named) == 0, "a decal draws with its own material");
     check(substituted.count(named) == 1 && substituted.count(original) == 0, "a decal whose material names a $modelmaterial draws with that material");
+}
+
+// The engine locks flex weights without a delayed array for a model with no delayed flexes (engine.dll 0x1079EA).
+void testFlexWeightsWithoutDelayed() {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    rig.front.BeginFrame();
+    float* weights = nullptr;
+    rig.front.LockFlexWeights(4, &weights, nullptr);
+    check(weights != nullptr && weights[0] == 0.0f && weights[3] == 0.0f, "LockFlexWeights with no delayed array gives zeroed weights");
+    rig.front.UnlockFlexWeights();
 }
 
 // The glint's textures are created on the first frame, as stock's BeginFrame does, and let go at Shutdown.
@@ -1328,6 +1339,7 @@ int main(int argc, char** argv) {
     testDecalLists();
     testSlots();
     testCvars();
+    testFlexWeightsWithoutDelayed();
     testGlintResources();
     testEyes(stockLoaded ? &stock : nullptr);
 

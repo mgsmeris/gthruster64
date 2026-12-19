@@ -374,12 +374,14 @@ int main(int argc, char** argv) {
         size_t props = 0, wrong = 0;
         for (auto& model : models) {
             HardwareModel* hw = hardwareModelOf(&model->hardware);
-            const size_t numMeshes = hw->lodGeometry[static_cast<size_t>(model->hardware.rootLod)].meshes.size();
-            std::vector<ColorMeshInfo> colors(numMeshes);
-            for (size_t mesh = 0; mesh < numMeshes; ++mesh) {
-                colors[mesh].mesh = reinterpret_cast<void*>(0x1000 + mesh);
-                colors[mesh].vertexOffsetInBytes = static_cast<int32_t>(mesh * 16);
-                colors[mesh].vertexCount = static_cast<int32_t>(mesh + 1);
+            // The engine's array: one colour mesh per group of every LOD from the root, in the order the groups are numbered.
+            size_t numColorMeshes = 0;
+            for (int lod = model->hardware.rootLod; lod < model->hardware.numLods; ++lod) numColorMeshes += hw->lodGeometry[static_cast<size_t>(lod)].groups.size();
+            std::vector<ColorMeshInfo> colors(numColorMeshes);
+            for (size_t id = 0; id < numColorMeshes; ++id) {
+                colors[id].mesh = reinterpret_cast<void*>(0x1000 + id);
+                colors[id].vertexOffsetInBytes = static_cast<int32_t>(id * 16);
+                colors[id].vertexCount = static_cast<int32_t>(id + 1);
             }
             std::vector<BoneMatrix> bones(static_cast<size_t>(hw->numBones));
             DrawArgs args;
@@ -399,14 +401,15 @@ int main(int argc, char** argv) {
                 if (op.code != OpCode::ColorStream) continue;
                 if (op.a == 0) { ++resets; continue; }
                 ++streams;
-                ordered = ordered && op.a > lastMesh && op.b == (op.a - 0x1000) * 16 && op.c == op.a - 0x1000 + 1;
+                // The root LOD's groups are numbered first, so its draw sees colour meshes 0 to its group count, each once and in order.
+                ordered = ordered && (streams == 1 ? op.a == 0x1000 : op.a > lastMesh) && op.b == (op.a - 0x1000) * 16 && op.c == op.a - 0x1000 + 1;
                 lastMesh = op.a;
             }
             wrong += !(ordered && streams > 0 && resets == 1);
             drawer.releaseFinishedFrames(nullptr);
         }
         printf("colour meshes: %zu static props, %zu with a wrong colour stream sequence\n", props, wrong);
-        check(props > 0 && wrong == 0, "each mesh of a prop draws with its own colour stream, then the stream is released");
+        check(props > 0 && wrong == 0, "each group of a prop draws with the colour mesh its number names, then the stream is released");
     }
 
     // Modes.

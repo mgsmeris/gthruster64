@@ -172,7 +172,8 @@ void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const 
             VarBackup backup;
             backup.var = var;
             backup.isTexture = true;
-            backup.texture = var->GetTextureValue();
+            // A var that is no texture yet answers GetTextureValue with the error texture; null puts it back as it was.
+            backup.texture = var->type() == g64ms::MATERIAL_VAR_TYPE_TEXTURE ? var->GetTextureValue() : nullptr;
             saved_->vars.push_back(backup);
             var->SetTextureValue(static_cast<g64ms::ITexture*>(constants.glint));
         }

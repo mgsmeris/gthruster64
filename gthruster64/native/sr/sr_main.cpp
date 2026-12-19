@@ -20,6 +20,8 @@ namespace {
 constexpr char kInterfaceVersion[] = "VStudioRender025";
 constexpr char kCvarInterface[] = "VEngineCvar004";
 constexpr char kMaterialSystemInterface[] = "VMaterialSystem080";
+constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
+constexpr int kSupportsColorOnSecondStreamSlot = 41;     // IMaterialSystemHardwareConfig, counting the DEFCONFIGMETHOD slots
 constexpr int kInterfaceOk = 0;
 constexpr int kInterfaceFailed = 1;
 
@@ -58,6 +60,14 @@ bool ExtensionServiceProvider::connect(sr::CreateInterfaceFn factory, sr::FrontS
     services->decalMaterials = materialSystem_->decalMaterials;
     services->textures = materialSystem_->textures;
     services->direct = materialSystem_->direct;
+    // Stock asks the hardware config on every model draw (studiorender.dll 0x14121) and drops the colour meshes when the
+    // device cannot take colour on a second vertex stream.
+    if (void* hardware = factory(kHardwareConfigInterface, nullptr)) {
+        services->colorMeshesUsed = [hardware] {
+            using SupportsColorOnSecondStream = bool (*)(void*);
+            return (*static_cast<SupportsColorOnSecondStream**>(hardware))[kSupportsColorOnSecondStreamSlot](hardware);
+        };
+    }
     services->mode = materialSystem_->front->recordsAsynchronously() ? sr::StudioDrawer::Mode::Parallel : sr::StudioDrawer::Mode::Inline;
     return true;
 }

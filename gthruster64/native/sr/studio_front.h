@@ -23,6 +23,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -38,6 +39,8 @@ public:
     virtual bool inputs(const void* studioHdr, const void* optimizedData, PrepareInputs* out) = 0;
     // IMDLCache::GetStudioHdr.
     virtual const void* studioHeader(MdlHandle handle) = 0;
+    // IMDLCache::GetHardwareData: null while the model has no hardware data (not loaded, or its build is pending).
+    virtual StudioHardwareData* hardwareData(MdlHandle handle) = 0;
 };
 
 struct FrontServices {
@@ -53,6 +56,9 @@ struct FrontServices {
     int hardwareBones = kStockHardwareBones;
     std::function<void(const std::string&)> log;
     g64sdk::ICvar* cvar = nullptr;     // the engine console: the studio variables are registered with it on attach
+    // Whether a static prop's colour meshes (its baked vertex lighting) are drawn: stock uses them only while the hardware config
+    // reports colour on a second stream (studiorender.dll 0x14121). Unset: they are drawn.
+    std::function<bool()> colorMeshesUsed;
 };
 
 // Obtains the services from the factory the engine hands to Connect (A2's G64MaterialSystem001, B2's data cache).
@@ -162,6 +168,7 @@ private:
     StudioCvars cvars_;
     std::unique_ptr<EyeGlint> glint_;
     std::optional<StudioDrawer> drawer_;
+    std::thread::id gameThread_;   // set by attach
     std::optional<ModelBuildService> build_;
     StudioContext context_;
     RetireList retired_;

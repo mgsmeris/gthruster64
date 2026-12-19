@@ -5,16 +5,13 @@
 // Any worker later opens the slot as a sub-stream, records commands into it and closes it; the render thread executes the
 // slots in order and waits for an unfinished one.
 #pragma once
+#include "bone_matrix.h"
 #include "geometry_api.h"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace sr {
-
-struct BoneMatrix {
-    float m[3][4];
-};
 
 struct BindToken {
     uint64_t value = 0;              // 0: nothing to bind, the mesh is not drawn
@@ -138,6 +135,10 @@ public:
     virtual void closeSubStream(SubStream* stream) = 0;
     virtual uint64_t recordingFrame() const = 0;                               // the frame draws are being added to
     virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
+    // Game thread. The render thread waits for each reserved slot in order, so a slot reserved but not yet handed to the
+    // recording jobs must be handed over before anything waits for the render thread. The front calls `flush(context)` on
+    // the game thread before every such wait (a synchronous call, a drain, the frame pacing); null stops it.
+    virtual void setPendingFlush(void (*flush)(void* context), void* context) { (void)flush; (void)context; }
 };
 
 // Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is

@@ -10,6 +10,7 @@ constexpr char kStudioDataCacheInterface[] = "VStudioDataCache005";
 constexpr char kMdlCacheInterface[] = "MDLCache004";
 constexpr int kStudioDataCacheCacheVertexData = 6;
 constexpr int kMdlCacheGetStudioHdr = 10;
+constexpr int kMdlCacheGetHardwareData = 11;
 
 // A virtual call on an engine object, slot `index` of its vtable, by the platform's member call convention.
 template <class Result, class... Arguments>
@@ -52,6 +53,10 @@ bool EngineModelFiles::inputs(const void* studioHdr, const void* optimizedData, 
 
 const void* EngineModelFiles::studioHeader(MdlHandle handle) {
     return callSlot<const void*>(mdlCache_, kMdlCacheGetStudioHdr, handle);
+}
+
+StudioHardwareData* EngineModelFiles::hardwareData(MdlHandle handle) {
+    return callSlot<StudioHardwareData*>(mdlCache_, kMdlCacheGetHardwareData, handle);
 }
 
 }   // namespace sr

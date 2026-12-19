@@ -51,20 +51,18 @@ uint32_t attenuationFlags(const LightDesc& light) {
     return (light.attenuation0 != 0.0f ? 1u : 0u) | (light.attenuation1 != 0.0f ? 2u : 0u) | (light.attenuation2 != 0.0f ? 4u : 0u);
 }
 
-LightingState lightingOf(const DrawModelInfo& info) {
-    LightingState state;
-    for (int i = 0; i < kAmbientCubeSides; ++i) state.ambientCube[i] = {info.ambientCube[i].x, info.ambientCube[i].y, info.ambientCube[i].z, kAmbientAlpha};
-    state.lightCount = std::clamp(info.localLightCount, 0, kMaxLocalLights);
-    std::copy_n(info.localLights, state.lightCount, state.lights);
-    return state;
-}
-
 }   // namespace
 
 void StudioRenderFront::attach(const FrontServices& services) {
     services_ = services;
     build_.emplace(*services.jobs, *services.materials, *services.geometry);
     drawer_.emplace(*services.front, *services.jobs, services.mode);
+    // Connect runs on the game thread, the only thread that adds to the drawer's open batch.
+    gameThread_ = std::this_thread::get_id();
+    services.front->setPendingFlush([](void* self) {
+        auto& front = *static_cast<StudioRenderFront*>(self);
+        if (front.drawer_ && std::this_thread::get_id() == front.gameThread_) front.drawer_->flush();
+    }, this);
     cvars_.registerWith(services.cvar);
     if (services.textures) glint_ = std::make_unique<EyeGlint>(*services.textures);
 }
@@ -83,6 +81,7 @@ bool StudioRenderFront::Connect(CreateInterfaceFn factory) {
 void StudioRenderFront::Disconnect() {
     cvars_.unregisterAll();
     glint_.reset();
+    if (services_ && services_->front) services_->front->setPendingFlush(nullptr, nullptr);
     drawer_.reset();
     build_.reset();
     services_.reset();
@@ -191,9 +190,11 @@ void StudioRenderFront::SetViewState(const Vec3& origin, const Vec3& right, cons
     view.planeNormal = planeNormal;
 }
 
+// The engine passes no delayed array when the model has no delayed flexes (engine.dll 0x1079EA).
 void StudioRenderFront::LockFlexWeights(int weightCount, float** flexWeights, float** flexDelayedWeights) {
     const size_t bytes = sizeof(float) * static_cast<size_t>(std::max(weightCount, 0));
     for (float** target : {flexWeights, flexDelayedWeights}) {
+        if (!target) continue;
         *target = static_cast<float*>(services_->front->allocFrameData(bytes ? bytes : sizeof(float), 16));
         std::memset(*target, 0, bytes ? bytes : sizeof(float));
     }
@@ -345,10 +346,10 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawModelInfo& mutableInfo = const_cast<DrawModelInfo&>(info);
     if (mutableInfo.lod < hardware->rootLod) mutableInfo.lod = hardware->rootLod;
 
+    // Lit from the context (SetAmbientLightColors, SetLocalLights), as DrawModel: stock passes the context to its static
+    // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
-    const LightingState lighting = lightingOf(info);
-    args.lighting = &lighting;
-    args.colorMeshes = info.colorMeshes;
+    args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     drawer_->drawModel(context_, args, nullptr);
     flushUnframedDraws();
 }
@@ -460,7 +461,11 @@ void StudioRenderFront::AddDecal(DecalHandle handle, void* studioHdr, Matrix3x4*
     op.maxLod = maxLodToDecal;
     op.scaleX = scaleX;
     op.scaleY = scaleY;
-    op.bones = asBones(boneToWorld);
+    // Stock converts every bone to pose-to-world first (0x1800052EA): the decal is projected onto the vertices as they are stored.
+    std::vector<BoneMatrix> posed(asBones(boneToWorld), asBones(boneToWorld) + model->numBones);
+    const size_t posedCount = (std::min)(model->bonePoses.size(), posed.size());
+    computePoseToWorld({model->bonePoses.data(), posedCount}, kBoneUsedByAnything, asBones(boneToWorld), posed.data());
+    op.bones = posed.data();
     op.numBones = model->numBones;
     decals_.add(*list, op, context_.current().config.maxDecalsPerModel);
 }
@@ -517,7 +522,7 @@ void StudioRenderFront::GetTriangles(const DrawModelInfo& info, Matrix3x4* boneT
         return;
     }
     const TrianglesQuery query = {hardware->rootLod, hardware->numLods, info.lod, info.body, info.skin};
-    if (!getTriangles(mdl, *model, *model->triangles, query, asBones(boneToWorld), triangleMemory_, &out)) report("GetTriangles: the caller's vectors could not be grown");
+    if (!getTriangles(*model, *model->triangles, query, asBones(boneToWorld), triangleMemory_, &out)) report("GetTriangles: the caller's vectors could not be grown");
 }
 
 int StudioRenderFront::GetMaterialList(void* studioHdr, int count, Material** materials) {
@@ -529,14 +534,21 @@ int StudioRenderFront::GetMaterialList(void* studioHdr, int count, Material** ma
     return available;
 }
 
+// Stock 0x180062640: the materials come from the loaded model's own table (IMDLCache::GetHardwareData), never from a search by name.
+// The engine asks once per entity and frame for every model with a material proxy, so nothing here searches the material system.
+// The data cache loads a model's hardware data again when it was evicted, as stock's does. A model without hardware data answers 0.
+// Each material is listed once; the list stops at `count`.
 int StudioRenderFront::GetMaterialListFromBodyAndSkin(MdlHandle studio, int skin, int body, int count, Material** materials) {
     MdlView mdl;
-    if (!attached()) return 0;
+    if (!attached() || count <= 0 || !materials) return 0;
+    StudioHardwareData* hardware = services_->files->hardwareData(studio);
+    const HardwareModel* loaded = hardware ? hardwareModelOf(hardware) : nullptr;
+    if (!loaded) return 0;
     const void* header = services_->files->studioHeader(studio);
     if (!header || !openHeader(header, &mdl)) return 0;
     const int family = skin >= 0 && skin < mdl.header().numSkinFamilies ? skin : 0;
     const int16_t* row = mdl.skinFamily(family);
-    std::vector<int> textures;
+    int listed = 0;
     for (int part = 0; row && part < mdl.header().numBodyParts; ++part) {
         const MdlBodyPart* bodyPart = mdl.bodyPart(part);
         if (!bodyPart || bodyPart->numModels <= 0) continue;
@@ -546,13 +558,14 @@ int StudioRenderFront::GetMaterialListFromBodyAndSkin(MdlHandle studio, int skin
             const MdlMesh* mesh = mdl.mesh(*model, m);
             if (!mesh || mesh->material < 0 || mesh->material >= mdl.header().numSkinRef) continue;
             const int texture = row[mesh->material];
-            if (std::find(textures.begin(), textures.end(), texture) == textures.end()) textures.push_back(texture);
+            if (texture < 0 || static_cast<size_t>(texture) >= loaded->materials.size()) continue;
+            Material* material = static_cast<Material*>(loaded->materials[static_cast<size_t>(texture)]);
+            if (std::find(materials, materials + listed, material) != materials + listed) continue;
+            materials[listed++] = material;
+            if (listed == count) return listed;
         }
     }
-    const int available = std::min(count, static_cast<int>(textures.size()));
-    uint32_t headerFlags = 0;
-    for (int i = 0; i < available; ++i) materials[i] = static_cast<Material*>(resolveMaterial(mdl, *services_->materials, textures[static_cast<size_t>(i)], &headerFlags).material);
-    return available;
+    return listed;
 }
 
 }   // namespace sr

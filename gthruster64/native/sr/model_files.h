@@ -15,6 +15,7 @@ public:
 
     bool inputs(const void* studioHdr, const void* optimizedData, PrepareInputs* out) override;
     const void* studioHeader(MdlHandle handle) override;
+    StudioHardwareData* hardwareData(MdlHandle handle) override;
 
 private:
     EngineModelFiles(void* studioDataCache, void* mdlCache) : studioDataCache_(studioDataCache), mdlCache_(mdlCache) {}

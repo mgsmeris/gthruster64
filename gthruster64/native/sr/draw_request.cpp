@@ -22,6 +22,17 @@ const T* copyToArena(RenderFront& front, const T* source, size_t count) {
     return copy;
 }
 
+// The matrices the draw's vertices are moved by. Stock DrawModel converts the bones the LOD's vertices use and leaves the others as an
+// earlier draw set them; here those keep the engine's matrix.
+const BoneMatrix* posedBones(RenderFront& front, const HardwareModel& model, const BoneMatrix* boneToWorld, int numBones, int lod) {
+    if (model.bonePoses.empty() || numBones <= 0) return boneToWorld;
+    BoneMatrix* posed = arenaArray<BoneMatrix>(front, static_cast<size_t>(numBones));
+    std::memcpy(posed, boneToWorld, sizeof(BoneMatrix) * static_cast<size_t>(numBones));
+    const size_t count = (std::min)(model.bonePoses.size(), static_cast<size_t>(numBones));
+    computePoseToWorld({model.bonePoses.data(), count}, kBoneUsedByVertexLod0 << lod, boneToWorld, posed);
+    return posed;
+}
+
 // Which bone map the sub-stream currently holds: none set yet means the identity.
 constexpr uint32_t kIdentityMap = 0xFFFFFFFFu;
 constexpr int kDecalBoneWeights = 3;           // decal vertices carry up to three bones
@@ -74,13 +85,13 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
         if (!request.binds[b]) continue;
         if (!shadowPass) stream.bind(request.binds[b]);
         const MeshSpan& span = geometry.meshes[request.meshIds[b]];
-        if (request.colorStreams && !shadowPass) {
-            const ColorStream& colors = request.colorStreams[request.meshIds[b]];
-            stream.setColorStream(colors.mesh ? &colors : nullptr);
-        }
         for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
             const HwGroup& group = geometry.groups[g];
             const GeometryHandle handle = geometry.geometries[group.geometry];
+            if (request.colorStreams && !shadowPass) {
+                const ColorStream& colors = request.colorStreams[g];
+                stream.setColorStream(colors.mesh ? &colors : nullptr);
+            }
             if (!shadowPass) recordEyeParams(request, group, stream);
             // Also in the depth passes: the stream keeps only the last group's weights, which would flex that group alone.
             if (request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
@@ -150,10 +161,10 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
     stream.setLighting(request.lighting->ambientCube, request.lighting->lightCount, request.lighting->lights);
     const bool skinned = model.numBones > 1;
     if (!skinned) {
-        if (request.numBones > 0) stream.setModelMatrix(request.bones[0]);
+        if (request.numBones > 0) stream.setModelMatrix(request.poseToWorld[0]);
         stream.setNumBoneWeights(0);
     } else {
-        stream.setBonePalette(request.bones, request.numBones);
+        stream.setBonePalette(request.poseToWorld, request.numBones);
     }
 
     MeshCursor cursor;
@@ -239,6 +250,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->lighting = args.lighting ? copyToArena(front_, args.lighting, 1) : &block->lighting;
     request->numBones = args.numBones;
     request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));
+    request->poseToWorld = posedBones(front_, *model, request->bones, args.numBones, lod);
     request->numFlexWeights = args.flexWeights ? args.numFlexWeights : 0;
     request->flexWeights = args.flexWeights ? copyToArena(front_, args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
     request->flexDelayedWeights = args.flexWeights ? copyToArena(front_, args.flexDelayedWeights ? args.flexDelayedWeights : args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
@@ -252,10 +264,11 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->shadowStates = copyToArena(front_, shadowStates.data(), shadowStates.size());
     request->shadowIsFlashlight = copyToArena(front_, shadowIsFlashlight.data(), shadowIsFlashlight.size());
     if (args.colorMeshes && (args.passes & kPassModel)) {
-        std::vector<ColorStream> colorStreams(geometry.meshes.size());
-        for (size_t mesh = 0; mesh < colorStreams.size(); ++mesh) {
-            const ColorMeshInfo& source = args.colorMeshes[mesh];
-            colorStreams[mesh] = {source.mesh, source.lightmap, source.lightmapData, source.vertexOffsetInBytes, source.vertexCount};
+        // One per group of the LOD: the engine's array holds a colour mesh per group of every LOD, numbered as buildStockTree does.
+        std::vector<ColorStream> colorStreams(geometry.groups.size());
+        for (size_t g = 0; g < colorStreams.size(); ++g) {
+            const ColorMeshInfo& source = args.colorMeshes[geometry.groups[g].colorMeshId];
+            colorStreams[g] = {source.mesh, source.lightmap, source.lightmapData, source.vertexOffsetInBytes, source.vertexCount};
         }
         request->colorStreams = copyToArena(front_, colorStreams.data(), colorStreams.size());
     }

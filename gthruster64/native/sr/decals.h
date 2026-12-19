@@ -54,7 +54,7 @@ struct DecalModelTraits {
 std::shared_ptr<const DecalGeometry> buildDecalGeometry(const ModelData& data, const HardwareModel& model, const DecalModelTraits& traits);
 
 // AddDecal's arguments (slot 36). `rayStart` is the decal's centre and `rayDelta` the direction it is projected along.
-// `bones` is bone to world and is read during the call only.
+// `bones` is pose to world (bone_pose.h) and is read during the call only.
 struct DecalOp {
     Vec3 rayStart = {}, rayDelta = {}, up = {};
     void* material = nullptr;

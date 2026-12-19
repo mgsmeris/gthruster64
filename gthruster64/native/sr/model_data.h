@@ -11,6 +11,7 @@
 // with the palette bound first. Vertices carry their palette slot, not the model bone: the restriping that stock
 // leaves to the VTX strips' bone state changes is done once here, for the palette size of the hardware.
 #pragma once
+#include "bone_pose.h"
 #include "mdl_view.h"
 #include "model_restrip.h"
 #include "vertex_format.h"
@@ -112,6 +113,9 @@ struct BodyTable {
     }
 };
 
+// Entries stock adds after a group's vertex map, each a copy of the last (studiorender 648AA).
+constexpr uint32_t kMeshVertexMapPadding = 4;
+
 struct GroupData {
     int32_t bodyPart = 0, model = 0, mesh = 0;   // where the group lives in the .mdl
     int32_t meshId = 0;                          // index of the mesh among all meshes of the model (studiohwdata mesh slot)
@@ -124,6 +128,7 @@ struct GroupData {
     uint32_t firstDecalVertex = 0, firstDecalIndex = 0;   // in LodData::decalVertices / decalIndices (sourceVertexCount vertices and decalIndexCount indices); only with keepDecalGeometry
     uint32_t decalIndexCount = 0;
     uint32_t sourceVertexCount = 0;              // the .vtx group's vertex count: stock's studiomeshgroup_t::m_NumVertices
+    uint32_t firstMeshVertex = 0;                // in LodData::meshVertexMap: sourceVertexCount entries plus the padding
     uint32_t triangleCount = 0;
 };
 
@@ -134,6 +139,9 @@ struct LodData {
     std::vector<DrawRange> ranges;
     std::vector<GroupData> groups;
     std::vector<FlexDelta> flexDeltas;
+    // Per group, the mesh vertex of each .vtx vertex (origMeshVertId), then kMeshVertexMapPadding copies of the last one, as
+    // stock's studiomeshgroup_t::m_pGroupIndexToMeshIndex. The engine lights static props through it (engine.dll 10EFE0).
+    std::vector<uint16_t> meshVertexMap;
     std::vector<DecalVertex> decalVertices;
     std::vector<uint16_t> decalIndices;          // group-local triangle list in the order stock's decal pass reads the strips (decal_triangles.h)
     // Hardware morphing of decals (stock 60430): model bone -> 1-based slot, -1 for a bone no flexed vertex uses.
@@ -150,6 +158,7 @@ struct ModelData {
     int numMeshes = 0;
     int hardwareBones = kStockHardwareBones;
     std::vector<BonePalette> palettes;
+    std::vector<BonePose> bonePoses;             // per bone of the file; empty for a static prop
     std::vector<LodData> lods;
     std::vector<EyeData> eyes;
     BodyTable body;

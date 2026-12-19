@@ -822,6 +822,48 @@ private:
         }
     }
 
+
+    // What the engine reads to light a static prop (engine.dll 10EFE0): per group of every LOD from the root, the .vtx's
+    // origMeshVertId of each vertex plus 4 copies of the last, and colour mesh numbers that count up over LODs, meshes and groups.
+    bool checkStaticPropTree(const StudioHardwareData& hardware, std::string* problem) {
+        int32_t expectedColorMesh = 0;
+        for (int l = hardware.rootLod; l < hardware.numLods; ++l) {
+            const StudioLodData& lod = hardware.lods[l];
+            int flatMesh = 0;
+            for (int b = 0; b < m_.mdl.header().numBodyParts; ++b) {
+                const MdlBodyPart* bodyPart = m_.mdl.bodyPart(b);
+                const VtxBodyPart* vtxBodyPart = m_.vtx.bodyPart(b);
+                for (int m = 0; bodyPart && vtxBodyPart && m < bodyPart->numModels; ++m) {
+                    const MdlModel* model = m_.mdl.model(*bodyPart, m);
+                    const VtxModel* vtxModel = m_.vtx.model(*vtxBodyPart, m);
+                    const VtxModelLod* vtxLod = vtxModel ? m_.vtx.lod(*vtxModel, l) : nullptr;
+                    for (int k = 0; model && k < model->numMeshes; ++k, ++flatMesh) {
+                        if (flatMesh >= hardware.numStudioMeshes) return *problem = "more meshes than the tree", false;
+                        const StudioMeshData& mesh = lod.meshData[flatMesh];
+                        const VtxMesh* vtxMesh = vtxLod ? m_.vtx.mesh(*vtxLod, k) : nullptr;
+                        // A refused group (weights that do not sum to one) has no entry; compare only when every .vtx group has one.
+                        const bool complete = vtxMesh && vtxMesh->numStripGroups == mesh.numGroups;
+                        for (int g = 0; g < mesh.numGroups; ++g) {
+                            const StudioMeshGroup& group = mesh.groups[g];
+                            if (group.colorMeshId != expectedColorMesh++) return *problem = "colour mesh numbering", false;
+                            if (group.numVertices == 0) continue;
+                            if (!group.groupIndexToMeshIndex) return *problem = "group vertex map missing", false;
+                            if (!complete) continue;
+                            const VtxStripGroup* vtxGroup = m_.vtx.stripGroup(*vtxMesh, g);
+                            const VtxVertex* vertices = vtxGroup ? m_.vtx.vertices(*vtxGroup) : nullptr;
+                            if (!vertices || vtxGroup->numVerts != group.numVertices) return *problem = "group vertex count", false;
+                            for (int v = 0; v < group.numVertices; ++v)
+                                if (group.groupIndexToMeshIndex[v] != vertices[v].origMeshVertId) return *problem = "group vertex map", false;
+                            for (uint32_t p = 0; p < kMeshVertexMapPadding; ++p)
+                                if (group.groupIndexToMeshIndex[group.numVertices + p] != vertices[group.numVertices - 1].origMeshVertId)
+                                    return *problem = "group vertex map padding", false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
     void checkPublish() {
         fake::FakeGeometryService geometry;
         fake::FakeMaterialSource materials;
@@ -842,7 +884,8 @@ private:
         t_->indexBytes += result.indexBytes;
 
         std::string problem;
-        if (hardware.rootLod != data_.rootLod || hardware.numLods != data_.numLods || hardware.numStudioMeshes != data_.numMeshes) problem = "hardware data header";
+        if (!checkStaticPropTree(hardware, &problem)) {
+        } else if (hardware.rootLod != data_.rootLod || hardware.numLods != data_.numLods || hardware.numStudioMeshes != data_.numMeshes) problem = "hardware data header";
         else if (!result.resident || geometry.live() != result.geometries) problem = "geometry count or residency";
         else {
             for (int l = 0; l < hardware.numLods && problem.empty(); ++l) {
