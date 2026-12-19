@@ -29,6 +29,11 @@ constexpr float kAmbientAlpha = 1.0f;
 // The six cube directions GetAmbientLightDirections returns (stock's table at 0x1800A83C0).
 const Vec3 kAmbientDirections[kAmbientCubeSides] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
 
+// The .vtx a rebuild of `model` reads: the copy LoadModel kept, or null for a model without one.
+const void* optimizedDataOf(const HardwareModel& model) {
+    return model.optimizedData.empty() ? nullptr : model.optimizedData.data();
+}
+
 const BoneMatrix* asBones(const Matrix3x4* matrices) { return reinterpret_cast<const BoneMatrix*>(matrices); }
 
 bool openFiles(const PrepareInputs& inputs, MdlView* mdl, VvdView* vvd, VtxView* vtx, std::string* error) {
@@ -142,6 +147,10 @@ bool StudioRenderFront::LoadModel(void* studioHdr, void* vtxData, StudioHardware
         return false;
     }
     static_cast<MdlHeader*>(studioHdr)->flags |= static_cast<int32_t>(finished.headerFlagsToSet);
+    if (HardwareModel* model = hardwareModelOf(hardwareData)) {
+        const auto* vtx = static_cast<const uint8_t*>(inputs.vtx.get());
+        model->optimizedData.assign(vtx, vtx + inputs.vtxSize);
+    }
     return true;
 }
 
@@ -397,7 +406,7 @@ void StudioRenderFront::DestroyDecalList(DecalHandle handle) {
 bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* studioHdr) {
     if (model.decals) return true;
     PrepareInputs inputs;
-    if (!attached() || !services_->files->inputs(studioHdr, nullptr, &inputs)) return false;
+    if (!attached() || !services_->files->inputs(studioHdr, optimizedDataOf(model), &inputs)) return false;
     inputs.options.keepDecalGeometry = true;
     inputs.options.hardwareBones = services_->hardwareBones;
     MdlView mdl;
@@ -416,7 +425,7 @@ bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* st
 bool StudioRenderFront::ensureTriangleGeometry(HardwareModel& model, const void* studioHdr) {
     if (model.triangles) return true;
     PrepareInputs inputs;
-    if (!attached() || !services_->files->inputs(studioHdr, nullptr, &inputs)) return false;
+    if (!attached() || !services_->files->inputs(studioHdr, optimizedDataOf(model), &inputs)) return false;
     MdlView mdl;
     VvdView vvd;
     VtxView vtx;

@@ -677,7 +677,7 @@ struct Scene {
     std::vector<uint8_t> header;
 };
 
-// Loads the first model of paths the front builds and ccept takes (every model by default).
+// Loads the first model of paths the front builds and accept takes (every model by default).
 bool loadScene(const PackLibrary& library, const std::vector<std::string>& paths, FrontRig& rig, Scene* scene, const std::function<bool(const HardwareModel&)>& accept = nullptr) {
     for (const std::string& path : paths) {
         ModelFiles files;

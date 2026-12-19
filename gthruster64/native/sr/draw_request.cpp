@@ -82,7 +82,8 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
             const HwGroup& group = geometry.groups[g];
             const GeometryHandle handle = geometry.geometries[group.geometry];
             if (!shadowPass) recordEyeParams(request, group, stream);
-            if (!shadowPass && request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
+            // Also in the depth passes: the stream keeps only the last group's weights, which would flex that group alone.
+            if (request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
             for (uint32_t r = 0; r < group.numRanges; ++r) {
                 const HwRange& range = geometry.ranges[group.firstRange + r];
                 if (skinned) {

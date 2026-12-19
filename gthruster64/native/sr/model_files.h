@@ -1,11 +1,10 @@
 // Where the model build finds the files of a model: the engine's own data cache (stock or ours, they answer the same interfaces). The header
 // of a model is what the engine hands LoadModel; its vertex file is what VStudioDataCache005::CacheVertexData returns for it, and its
-// .vtx is the memory LoadModel was given. The model's memory belongs to the data cache, which keeps it until it has cancelled or finished
-// the build that reads it (docs/datacache-rewrite.md 4.3).
+// .vtx is the memory LoadModel was given, valid only during that call with the stock data cache (a later rebuild passes the copy its
+// HardwareModel keeps). The header and vertex file belong to the data cache, which keeps them until it has cancelled or finished
+// the build that reads them (docs/datacache-rewrite.md 4.3).
 #pragma once
 #include "studio_front.h"
-
-#include <unordered_map>
 
 namespace sr {
 
@@ -22,7 +21,6 @@ private:
 
     void* studioDataCache_;
     void* mdlCache_;
-    std::unordered_map<const void*, const void*> vtxOf_;     // the .vtx of each header LoadModel saw, for the builds that have none (decals)
 };
 
 }   // namespace sr

@@ -33,10 +33,7 @@ std::unique_ptr<EngineModelFiles> EngineModelFiles::connect(CreateInterfaceFn fa
 }
 
 bool EngineModelFiles::inputs(const void* studioHdr, const void* optimizedData, PrepareInputs* out) {
-    if (!studioHdr) return false;
-    if (optimizedData) vtxOf_[studioHdr] = optimizedData;
-    else if (const auto known = vtxOf_.find(studioHdr); known != vtxOf_.end()) optimizedData = known->second;
-    if (!optimizedData) return false;
+    if (!studioHdr || !optimizedData) return false;
 
     const void* vertexFile = callSlot<const void*>(studioDataCache_, kStudioDataCacheCacheVertexData, studioHdr);
     if (!vertexFile) return false;

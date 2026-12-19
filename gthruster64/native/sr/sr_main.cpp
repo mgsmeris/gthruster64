@@ -48,6 +48,9 @@ bool ExtensionServiceProvider::connect(sr::CreateInterfaceFn factory, sr::FrontS
     if (!files_) return false;
     services->jobs = jobs_.get();
     services->files = files_.get();
+    // The studio variables (studio_queue_mode, r_hwmorph, the glint pair) are registered with the engine's console, as stock does.
+    services->cvar = static_cast<g64sdk::ICvar*>(::cvar);
+    services->log = [core](const std::string& message) { core->Log("studiorender: %s", message.c_str()); };
     services->front = materialSystem_->front;
     services->geometry = materialSystem_->geometry;
     services->materials = materialSystem_->materials;

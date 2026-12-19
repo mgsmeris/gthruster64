@@ -69,6 +69,9 @@ struct HardwareModel {
     std::vector<uint8_t> materialNoDecal;       // per texture: decals skip meshes that use it
     std::shared_ptr<const DecalGeometry> decals;   // set when the model gets its first decal list (decals.h)
     std::shared_ptr<const TriangleGeometry> triangles;   // set by the model's first GetTriangles (triangles.h)
+    // A copy of the .vtx LoadModel was given, which the decal and triangle builds read again later: the stock data cache
+    // frees its own as soon as LoadModel returns (datacache.dll 0x18000B84E, after the decompression of an LZMA .vtx).
+    std::vector<uint8_t> optimizedData;
     GeometryService* service = nullptr;
     // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
     int framePins = 0;
