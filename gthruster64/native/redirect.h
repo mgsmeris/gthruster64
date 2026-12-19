@@ -246,6 +246,8 @@ inline size_t IndexOf(const wchar_t* file)
     return NoMatch;
 }
 
+inline Verdict Decide(size_t i);
+
 // Why this DLL is not redirected; empty when it is. A replacement is refused when one it depends
 // on is: the pair then loads the game's own files, which agree with each other.
 inline std::string Refusal(size_t i)
@@ -258,8 +260,17 @@ inline std::string Refusal(size_t i)
             return "file missing: " + gtl::Narrow(gtl::Join(gtl::DirOf(g_ours[i]), needed)) + ", which " + gtl::Narrow(dll.file) + " needs beside it";
     if (dll.needsModule)
     {
-        const std::string why = Refusal(IndexOf(dll.needsModule));
-        if (!why.empty()) return gtl::Narrow(dll.file) + " needs our " + gtl::Narrow(dll.needsModule) + ": " + why;
+        // The dependency's verdict, not only its switches and files: it may have been refused when its load failed
+        // (LoadFailed), or the game's own may have been loaded before the redirect was armed.
+        const size_t needed = IndexOf(dll.needsModule);
+        Verdict verdict = g_verdict[needed].load(std::memory_order_acquire);
+        if (verdict == Verdict::Undecided) verdict = Decide(needed);
+        if (verdict != Verdict::Redirect)
+        {
+            std::string why = Refusal(needed);
+            if (why.empty()) why = "it was refused when it loaded";
+            return gtl::Narrow(dll.file) + " needs our " + gtl::Narrow(dll.needsModule) + ": " + why;
+        }
     }
     std::string list;
     if (!ReadBuildList(g_ours[i], list)) return "build unknown: " + gtl::Narrow(g_ours[i]) + " has no readable " + ExportName + " export";
@@ -480,6 +491,15 @@ inline bool Arm(const wchar_t* moduleDir, SwitchFn isOn, LogFn log)
     {
         g_ours[i] = gtl::Join(gtl::Join(folder, L"bin\\win64"), Replacements[i].file);
         g_verdict[i] = Verdict::Undecided;
+        // Already in the process: that copy stays, and what depends on this replacement must see which one it is.
+        if (HMODULE loaded = GetModuleHandleW(Replacements[i].file))
+        {
+            wchar_t path[MAX_PATH];
+            const DWORD length = GetModuleFileNameW(loaded, path, MAX_PATH);
+            const bool ours = length > 0 && length < MAX_PATH && !_wcsicmp(path, g_ours[i].c_str());
+            g_verdict[i] = ours ? Verdict::Redirect : Verdict::Refused;
+            if (!ours) log("redirect: %ls refused: the game's own was loaded before the redirect was armed", Replacements[i].file);
+        }
     }
 
     HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll"), kernel32 = GetModuleHandleW(L"kernel32.dll");

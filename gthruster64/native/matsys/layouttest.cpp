@@ -44,7 +44,14 @@ int main() {
     GameLayoutInputs redirected{redirectedBin, gameBin, gameBin};
     expect(sameFolder(gameRoot(redirected), game), "redirected game root");
     expect(sameFolder(findShaderDirectory(redirected, "stdshader_dx9.dll", exists), gameBin), "redirected shader folder falls back to engine.dll's");
-    expect(shaderDirectories(redirected).size() == 2, "the engine and process folders are one candidate");
+    expect(shaderDirectories(redirected).size() == 4, "the engine and process folders are one candidate, then the mod's two bin folders");
+
+    // The game's own shader DLL is in the mod's bin\win64, as stock finds it on GAMEBIN, in both layouts.
+    const fs::path modBin = game / "garrysmod" / "bin" / "win64";
+    fs::create_directories(modBin);
+    std::ofstream(modBin / "game_shader_generic_garrysmod.dll").put('x');
+    expect(sameFolder(findShaderDirectory(dropIn, "game_shader_generic_garrysmod.dll", exists), modBin), "drop-in game shader folder");
+    expect(sameFolder(findShaderDirectory(redirected, "game_shader_generic_garrysmod.dll", exists), modBin), "redirected game shader folder");
 
     // Redirected, engine.dll not seen yet: the process folder is the game's bin\win64.
     GameLayoutInputs processOnly{redirectedBin, {}, gameBin};

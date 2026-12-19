@@ -8,6 +8,9 @@ namespace g64ms {
 
 namespace {
 
+// The mod's folder in the game folder; its bin\win64 (then bin) holds the game's own shader DLL, which stock finds on GAMEBIN.
+constexpr wchar_t kModDirectory[] = L"garrysmod";
+
 std::filesystem::path directoryOfModule(HMODULE module) {
     wchar_t path[MAX_PATH];
     const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
@@ -49,7 +52,9 @@ std::filesystem::path gameRoot(const GameLayoutInputs& inputs) {
 
 std::vector<std::filesystem::path> shaderDirectories(const GameLayoutInputs& inputs) {
     std::vector<std::filesystem::path> directories;
-    for (const std::filesystem::path* candidate : {&inputs.moduleDirectory, &inputs.engineDirectory, &inputs.processDirectory}) {
+    const std::filesystem::path modBin = gameRoot(inputs) / kModDirectory / "bin";
+    const std::filesystem::path modBinWin64 = modBin / "win64";
+    for (const std::filesystem::path* candidate : {&inputs.moduleDirectory, &inputs.engineDirectory, &inputs.processDirectory, &modBinWin64, &modBin}) {
         if (candidate->empty()) continue;
         if (std::find(directories.begin(), directories.end(), *candidate) == directories.end()) directories.push_back(*candidate);
     }

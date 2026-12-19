@@ -203,10 +203,13 @@ void MaterialSystem::ModShutdown() { modInitialised_ = false; }
 std::vector<std::wstring> MaterialSystem::shaderDllPaths() const {
     std::vector<std::wstring> paths;
     const char* override = std::getenv(kShaderDirectoryVariable);
-    const std::filesystem::path directory = override ? std::filesystem::path(override) : findShaderDirectory(currentGameLayoutInputs(), kStdShaderDll, [](const std::filesystem::path& file) { return std::filesystem::exists(file); });
+    const GameLayoutInputs layout = currentGameLayoutInputs();
+    const auto exists = [](const std::filesystem::path& file) { return std::filesystem::exists(file); };
+    // Each DLL in its own folder: stdshader_dx9 sits in the game's bin\win64, the game's shaders in garrysmod\bin\win64.
     for (const char* name : {kStdShaderDll, kGameShaderDll}) {
-        const std::filesystem::path path = directory / name;
-        if (std::filesystem::exists(path)) paths.push_back(path.wstring());
+        const std::filesystem::path path = (override ? std::filesystem::path(override) : findShaderDirectory(layout, name, exists)) / name;
+        if (exists(path)) paths.push_back(path.wstring());
+        else Warn("Shader DLL %s was not found\n", name);
     }
     return paths;
 }

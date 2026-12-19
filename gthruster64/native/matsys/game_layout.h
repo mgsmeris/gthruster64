@@ -20,7 +20,8 @@ GameLayoutInputs currentGameLayoutInputs();
 // The game folder (the parent of bin\win64): the folder of engine.dll, else of the process when it is a bin\win64 one, else of this module.
 std::filesystem::path gameRoot(const GameLayoutInputs& inputs);
 
-// The folders that may hold the stock shader DLLs, in the order they are tried: this module's, engine.dll's, the process's.
+// The folders that may hold the stock shader DLLs, in the order they are tried: this module's, engine.dll's, the process's,
+// then the mod's garrysmod\bin\win64 and garrysmod\bin (game_shader_generic_garrysmod.dll, which stock finds on GAMEBIN).
 std::vector<std::filesystem::path> shaderDirectories(const GameLayoutInputs& inputs);
 
 // The first of shaderDirectories() for which `exists(directory / fileName)` holds; the module's folder when none does.
