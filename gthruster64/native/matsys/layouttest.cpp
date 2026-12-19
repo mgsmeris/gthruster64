@@ -26,7 +26,7 @@ bool sameFolder(const fs::path& a, const fs::path& b) { return a.lexically_norma
 }   // namespace
 
 int main() {
-    const fs::path game = fs::temp_directory_path() / "g64_layout_test" / "GarrysMod";
+    const fs::path game = fs::temp_directory_path() / "g64_layout_test" / "game";
     const fs::path gameBin = game / "bin" / "win64";
     const fs::path redirectedBin = game / "gthruster64" / "bin" / "win64";
     fs::remove_all(game.parent_path());
