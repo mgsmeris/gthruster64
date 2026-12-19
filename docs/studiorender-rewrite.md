@@ -331,7 +331,7 @@ The per-draw game-thread cost target is **3 us or less** (target, stock figure t
 
 ## 9. Phase 1 results (recording shim, layouts, census)
 
-Code: `gthruster64/native/sr/` (`gmod/studio_gmod.h`, `gmod/istudiorender_gmod.h`, `mdl_view`, `corpus`, `sr_trace.h`, `sr_proxy.h`, `sr_replay.h`, `sr_intent.h`, `sr_fake.h`, `sr_scene.h`, `srtest.cpp`), built and run by `native/build-sr.cmd` (`obj\srtest.exe`). No DLL is produced; `G64TestedBuilds` is not exported anywhere.
+Code: `gthruster64/native/sr/` (`gmod/studio_gmod.h`, `gmod/istudiorender_gmod.h`, `mdl_view`, `corpus`, `sr_trace.h`, `sr_proxy.h`, `sr_replay.h`, `sr_intent.h`, `sr_fake.h`, `sr_scene.h`, `srtest.cpp`), built and run by `native/build-sr.cmd` (`obj\srtest.exe`). The same script builds `obj\sr\studiorender.dll`, which exports `G64TestedBuilds` (`native\tested_builds.h`), which lists the game build this computer built and tested against (`dll-regroup.md`, "Build lock").
 
 ### 9.1 Layouts proven on real data
 

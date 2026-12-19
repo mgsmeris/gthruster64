@@ -18,6 +18,7 @@
 
 #include "../core/g64core.h"
 #include "../launcher/launcher_core.h"
+#include "../tested_builds.h"
 #include "../render/render_link.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
@@ -28,16 +29,6 @@ extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 extern "C" void Sa12SetDataFolder(const wchar_t* dir);
 extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SetGpuFlex(bool on);
-
-// The build lock (redirect.h). Not exported yet: this DLL has not been run in the game, so the
-// redirect loader keeps refusing it ("no readable G64TestedBuilds export"). When it has been
-// tested, the package step writes the line below with the SHA-256 of the game's engine.dll,
-// client.dll and stock shaderapidx9.dll, one "<sha256> <path from the game folder>" per line:
-//
-// extern "C" __declspec(dllexport) const char G64TestedBuilds[] =
-//     "<sha256> bin\\win64\\engine.dll\n"
-//     "<sha256> garrysmod\\bin\\win64\\client.dll\n"
-//     "<sha256> bin\\win64\\shaderapidx9.dll\n";
 
 namespace
 {

@@ -1466,11 +1466,11 @@ static void TelemetryFrame(double gameMs)
         // the D3D12 shader API's figures for this frame and its live shader state
         Sa12FrameStats(r);
         int compiling = 0, queued = 0, shaders = 0, pipelines = 0;
-        char now[96];
-        Sa12LiveState(&compiling, &queued, &shaders, &pipelines, now, sizeof now);
+        char compilingNow[96];
+        Sa12LiveState(&compiling, &queued, &shaders, &pipelines, compilingNow, sizeof compilingNow);
         g_tm->header.shadersCompiling = compiling; g_tm->header.shadersQueued = queued;
         g_tm->header.shadersTotal = shaders; g_tm->header.pipelinesTotal = pipelines;
-        memcpy(const_cast<char*>(g_tm->header.compilingNow), now, sizeof now);
+        memcpy(const_cast<char*>(g_tm->header.compilingNow), compilingNow, sizeof compilingNow);
     }
     last = now;
     r.seq = -1;

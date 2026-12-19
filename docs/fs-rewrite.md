@@ -3,7 +3,7 @@
 `native\fs\` builds `obj\fs\filesystem_stdio.dll`, written from scratch against the contract documented in
 `gmod-filesystem.md`. It serves `VFileSystem022` and `VBaseFileSystem011` from one two-vtable object like the stock DLL (144 and 17 slots).
 Build and test with `native\build-fs.cmd`; it builds the DLL and `obj\fstest.exe` and runs the test.
-The DLL exports no `G64TestedBuilds`, so the redirect loader (`native\redirect.h`) refuses to load it in the game until it is complete.
+The DLL exports `G64TestedBuilds` (`native\tested_builds.h`), which lists the game build this computer built and tested against (`dll-regroup.md`, "Build lock"); the redirect loader (`native\redirect.h`) serves it when `mod_filesystem` is on.
 
 Milestone 2 adds GMA addon packs, BSP map packs (zip in lump 40, stored and LZMA entries), and a handful of small slots (see "Milestone 2" below).
 

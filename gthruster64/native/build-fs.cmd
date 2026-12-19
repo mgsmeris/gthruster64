@@ -3,7 +3,7 @@ rem Builds our filesystem_stdio.dll (obj\fs\filesystem_stdio.dll) and its test (
 rem With the argument "dll" only the DLL is built (build-dc.cmd needs it). The conformance part of the test replays calls recorded on the stock DLL; it needs the conformance objects
 rem from build-conform.cmd and the game's bin\win64 folder (see GMOD_BIN below).
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+if not defined VCINSTALLDIR call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\fs mkdir obj\fs
@@ -21,6 +21,7 @@ cl /nologo /O2 /EHsc /std:c++20 /W0 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS %SDK_
 set SDK_OBJECTS=%GAMESDK_OBJECTS% obj\fs\sdk\key_values.obj obj\fs\sdk\gamemode_file.obj
 rem The LZMA decoder (public domain, from the SDK tree) decodes the compressed entries of a map pack.
 cl /nologo /O2 /MT /DNDEBUG /c /Foobj\fs\ %LZMA%\LzmaDec.c || exit /b 1
+call "%~dp0gen-tested-builds.cmd" || exit /b 1
 cl %FS_FLAGS% /LD /Zi /Fdobj\fs\filesystem_stdio.pdb /Foobj\fs\ %FS_SOURCES% obj\fs\LzmaDec.obj %SDK_OBJECTS% /Feobj\fs\filesystem_stdio.dll /link /DEBUG /OPT:REF /OPT:ICF /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib synchronization.lib shell32.lib || exit /b 1
 if /i "%1"=="dll" exit /b 0
 rem The encoder is used by the tests only, to generate compressed map pack entries.

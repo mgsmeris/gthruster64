@@ -137,8 +137,9 @@ int main(int argc, char** argv)
     Check(module != nullptr, "LoadLibrary");
     if (!module) return 1;
     const std::vector<std::string> exports = ExportNames(module);
-    Check(exports.size() == 1 && exports[0] == "CreateInterface", "the only export is CreateInterface");
-    Check(!GetProcAddress(module, "G64TestedBuilds"), "no G64TestedBuilds export: the redirect loader keeps refusing this file");
+    Check(exports.size() == 2 && exports[0] == "CreateInterface" && exports[1] == "G64TestedBuilds", "the exports are CreateInterface and G64TestedBuilds");
+    const auto* tested = reinterpret_cast<const char*>(GetProcAddress(module, "G64TestedBuilds"));
+    Check(tested && strstr(tested, " bin\\win64\\shaderapidx9.dll\n"), "G64TestedBuilds lists the stock shaderapidx9.dll");
     auto create = reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(module, "CreateInterface"));
     Check(create != nullptr, "CreateInterface found");
     if (!create) return 1;

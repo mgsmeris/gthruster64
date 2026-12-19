@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "../render/render_link.h"
+#include "../tested_builds.h"
 
 // The shader DLLs and vguimatsurface read the ICvar pointer from this data export; g64render writes it.
 extern "C" void* g_exportedCvar = nullptr;

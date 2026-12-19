@@ -17,6 +17,7 @@
 #include <random>
 #include <thread>
 #include <cstdarg>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -110,7 +111,8 @@ void testOurDll(const Options& options) {
     }
     expect(module.symbol("CreateInterface") != nullptr, "exports CreateInterface");
     expect(module.symbol("cvar") != nullptr, "exports the data symbol cvar");
-    expect(module.symbol("G64TestedBuilds") == nullptr, "does not export G64TestedBuilds (the redirect loader refuses it)");
+    const auto* tested = static_cast<const char*>(module.symbol("G64TestedBuilds"));
+    expect(tested && std::strstr(tested, " bin\\win64\\datacache.dll\n"), "G64TestedBuilds lists the stock datacache.dll");
 
     int code = -1;
     void* dataCache = module.interfaceNamed(kDataCacheName);

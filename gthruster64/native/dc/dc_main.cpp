@@ -6,11 +6,11 @@
 // the interface pointer it was given and never converts between them (docs/datacache-rewrite.md 9). Every slot
 // forwards to the one MdlCache or DataCache of the process.
 //
-// The DLL exports no G64TestedBuilds, so the redirect loader refuses to load it in the game until the gate of
-// phase 6 passes.
+// G64TestedBuilds (tested_builds.h) lets the redirect loader serve it in the game when mod_datacache is on.
 #include "data_cache.h"
 #include "mdl_cache.h"
 #include "ext_interface.h"
+#include "../tested_builds.h"
 
 #include <cstring>
 

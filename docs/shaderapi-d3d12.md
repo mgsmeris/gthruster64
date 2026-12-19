@@ -56,11 +56,9 @@ a factory then: materialsystem gets our `CreateInterface` from the file it loade
   `gthruster64-dll.log` through it (the first user names the file) and hands the profiler to the
   shader API. It reads the four `shaderapi_*` switches and the eight `gfx_*` switches from
   `gthruster-options.txt` there, as the in-game module does.
-- **Build lock: not exported yet.** The loader refuses a file with no readable
-  `G64TestedBuilds` export ("build unknown ... has no readable G64TestedBuilds export"). This
-  DLL has not been run in the game, so the export is only a commented-out line in
-  `shaderapidx9_dll.cpp`. The commit that has it tested adds the line with the SHA-256 of the
-  game's `engine.dll`, `client.dll` and stock `shaderapidx9.dll`.
+- **Build lock.** The DLL exports `G64TestedBuilds` from `tested_builds.h`: the SHA-256 of the
+  game files of the computer that built it (`dll-regroup.md`, "Build lock"). The loader refuses
+  the file when the game's `engine.dll`, `client.dll` or stock `shaderapidx9.dll` is not listed.
 - **The in-module path stays.** `shaderapi_d3d12` and the factory intercept work as before and
   share the same object file; the intercept goes in the commit that makes `mod_shaderapi` the
   default. The two never both serve: when the `shaderapidx9.dll` that is mapped exports

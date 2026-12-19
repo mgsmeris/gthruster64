@@ -21,6 +21,7 @@
 #include "slots.h"
 #include "stdio_layer.h"
 #include "subsystems.h"
+#include "../tested_builds.h"
 
 #include <windows.h>
 #include <shellapi.h>

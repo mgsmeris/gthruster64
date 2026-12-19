@@ -130,4 +130,11 @@ without `g64shaders.h` (C++20).
      `$bumpmap` or `$phong`, not checked against `0x180063100`.
 
 Each step keeps the stock names and slot layouts where a closed GMod binary calls us, ships behind its `mod_*`
-switch, and exports no `G64TestedBuilds` until the in-game tests of that module have passed.
+switch (default 0), and exports `G64TestedBuilds` (`native\tested_builds.h`), which lists the game build this computer built and tested against.
+
+**Build lock.** `native\gen-tested-builds.cmd` hashes the game's `engine.dll`, `client.dll` and the five stock DLLs we
+replace into `obj\tested_builds.inc`; every build script that links a replacement runs it first, and `tested_builds.h`
+turns it into the export. One list serves all five DLLs: the redirect loader checks only the three lines that concern the
+DLL it decides on. A GMod update changes the hashes, so the shipped DLLs are refused and the game's own load until a build
+on the updated game. `build.cmd` builds all five and copies them to `dist\bin\win64`; `package.cmd` ships them in the
+release's `bin\win64` and its manifest.

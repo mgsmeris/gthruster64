@@ -13,6 +13,8 @@ set SDK=..\..\sdk2013\mp\src
 call "%~dp0build-render.cmd" || (echo build-render.cmd failed & exit /b 1)
 rem the drop-in shaderapidx9.dll for the redirect loader (docs/shaderapi-d3d12.md): a front over g64render.dll; it ships in gthruster64\bin\win64
 if not exist obj\sa12 mkdir obj\sa12
+rem the build lock of every replacement DLL (tested_builds.h): this computer's game files
+call "%~dp0gen-tested-builds.cmd" || exit /b 1
 cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\sa12\shaderapidx9_c.pdb /Foobj\sa12\ sa12\shaderapidx9_dll.cpp render\render_link.cpp /Feobj\sa12\shaderapidx9.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\sa12\shaderapidx9.pdb obj\g64render.lib delayimp.lib /DELAYLOAD:g64render.dll user32.lib advapi32.lib >nul || (echo shaderapidx9_dll.cpp failed & exit /b 1)
 if exist ..\dist (if not exist ..\dist\bin\win64 mkdir ..\dist\bin\win64)
 if exist ..\dist copy /y obj\sa12\shaderapidx9.dll ..\dist\bin\win64\ >nul
@@ -35,4 +37,12 @@ if exist ..\bin\Release\net10.0-windows (copy /y obj\gthruster64-ingame.dll ..\b
 rem the launcher Steam starts through Garry's Mod's launch option (docs/distribution.md)
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)
 if exist ..\dist copy /y obj\gthruster64-launcher.exe ..\dist\ >nul
+rem the other replacement DLLs (redirect.h): filesystem_stdio, datacache, studiorender and the materialsystem front
+call "%~dp0build-fs.cmd" dll || (echo build-fs.cmd failed & exit /b 1)
+call "%~dp0build-dc.cmd" dll || (echo build-dc.cmd failed & exit /b 1)
+call "%~dp0build-sr.cmd" dll || (echo build-sr.cmd failed & exit /b 1)
+set G64_RENDER_BUILT=1
+call "%~dp0build-matsystem.cmd" || (echo build-matsystem.cmd failed & exit /b 1)
+if exist ..\dist for %%f in (obj\fs\filesystem_stdio obj\dc\datacache obj\sr\studiorender) do (copy /y %%f.dll ..\dist\bin\win64\ >nul & copy /y %%f.pdb ..\dist\bin\win64\ >nul)
+if exist ..\dist copy /y obj\matsystem\materialsystem.dll ..\dist\bin\win64\ >nul
 echo built obj\gthruster64-ingame.dll

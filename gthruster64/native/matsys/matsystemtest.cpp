@@ -134,7 +134,8 @@ int main(int argc, char** argv) {
     const auto createInterface = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(dll, "CreateInterface"));
     check(createInterface != nullptr, "CreateInterface is exported");
     check(GetProcAddress(dll, "cvar") != nullptr, "the data export cvar exists");
-    check(GetProcAddress(dll, "G64TestedBuilds") == nullptr, "G64TestedBuilds is not exported");
+    const auto* tested = reinterpret_cast<const char*>(GetProcAddress(dll, "G64TestedBuilds"));
+    check(tested && std::strstr(tested, " bin\\win64\\materialsystem.dll\n"), "G64TestedBuilds lists the stock materialsystem.dll");
     check(GetProcAddress(dll, "G64CoreGet") == nullptr, "the front carries no copy of the core");
     if (!createInterface) return 1;
 

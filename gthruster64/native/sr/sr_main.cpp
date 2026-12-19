@@ -6,6 +6,7 @@
 #include "core_jobs.h"
 #include "model_files.h"
 #include "stock_services.h"
+#include "../tested_builds.h"
 
 #include <cstring>
 #include <memory>

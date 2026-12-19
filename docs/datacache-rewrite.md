@@ -297,7 +297,7 @@ Total about 22 kLOC and 23 engineer-weeks; phases 2 and 3 are sequential, 5 can 
 
 ## 9. Phase 1 record: decisions and evidence
 
-Code: `gthruster64/native/dc/`, built and tested by `build-dc.cmd` (`obj\dc\datacache.dll`, `obj\dctest.exe`). The DLL serves `MDLCache004`, `VStudioDataCache005` and `VDataCache003` as three separate objects (the stock DLL puts the studio and client interfaces at fixed offsets inside the MDLCache object; no caller depends on that), implements the IAppSystem slots, and reports every other slot once and returns 0. It has no `G64TestedBuilds` export, so the loader refuses it in the game.
+Code: `gthruster64/native/dc/`, built and tested by `build-dc.cmd` (`obj\dc\datacache.dll`, `obj\dctest.exe`). The DLL serves `MDLCache004`, `VStudioDataCache005` and `VDataCache003` as three separate objects (the stock DLL puts the studio and client interfaces at fixed offsets inside the MDLCache object; no caller depends on that), implements the IAppSystem slots, and reports every other slot once and returns 0. It exports `G64TestedBuilds` (`native\tested_builds.h`), which lists the game build this computer built and tested against (`dll-regroup.md`, "Build lock"); the loader serves it when `mod_datacache` and `mod_filesystem` are on.
 
 ### 9.1 Stock DLL offline (decision: yes, it loads)
 
