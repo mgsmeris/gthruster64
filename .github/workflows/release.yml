@@ -1,7 +1,6 @@
-# Builds gThruster64 for every push to main that changes more than the README, and publishes the result as a GitHub release.
-# The release holds the same files as a local package (native/package.cmd), without symbols or other
-# debug files. Its version is the base in release-version.txt and the number of commits, e.g. 0.2.351,
-# so every release is newer than the one before and the launcher's updater offers it.
+# Publishes a GitHub release when a push to main raises the version in release-version.txt. The release holds the
+# same files as a local package (native/package.cmd), without symbols or other debug files, under the same version
+# the local builds use. A push that leaves the version as it is stops after the version step: that release exists.
 name: Release
 
 on:
@@ -24,15 +23,29 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - name: Check out (whole history, for the version number)
+      - name: Check out
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
+      - name: Version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content release-version.txt -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "release-version.txt must hold a version like 0.2.79, not '$version'" }
+          gh release view "v$version" *> $null
+          $exists = $LASTEXITCODE -eq 0
+          $global:LASTEXITCODE = 0
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($exists) { Write-Host "v$version is released already: nothing to build" } else { Write-Host "building v$version" }
 
       # sdk2013 is not in the repository: the Source SDK 2013 Community Edition, pinned to the commit the local
       # builds use. It is Valve's SDK with the fixes newer compilers need (Valve's own mp/ tree does not compile
       # with them, for example tier1's UtlSortVector.h).
       - name: Fetch the Source SDK 2013
+        if: steps.version.outputs.exists != 'true'
         shell: pwsh
         run: |
           $commit = 'de3c38e'
@@ -42,33 +55,29 @@ jobs:
           Write-Host "Source SDK 2013 Community Edition at $commit"
 
       - name: Set up .NET
+        if: steps.version.outputs.exists != 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
       - name: Set up the C++ compiler
+        if: steps.version.outputs.exists != 'true'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Version
-        id: version
-        shell: pwsh
-        run: |
-          $base = (Get-Content release-version.txt -Raw).Trim()
-          $version = "$base.$(git rev-list --count HEAD)"
-          "version=$version" >> $env:GITHUB_OUTPUT
-          Write-Host "version $version"
-
       - name: Build
+        if: steps.version.outputs.exists != 'true'
         shell: cmd
         run: call native\build.cmd
 
       - name: Package without debug files
+        if: steps.version.outputs.exists != 'true'
         shell: cmd
-        run: call native\package.cmd ${{ steps.version.outputs.version }} release
+        run: call native\package.cmd release
 
       - name: Check the package for debug files
+        if: steps.version.outputs.exists != 'true'
         shell: pwsh
         run: |
           $zip = "release/gthruster64-${{ steps.version.outputs.version }}.zip"
@@ -77,12 +86,11 @@ jobs:
           if ($debug) { throw "debug files in the package: $($debug -join ', ')" }
 
       - name: Publish the release
+        if: steps.version.outputs.exists != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = '${{ steps.version.outputs.version }}'
-          gh release view "v$version" *> $null
-          if ($LASTEXITCODE -eq 0) { Write-Host "release v$version exists already"; exit 0 }
           $notes = "Built from $env:GITHUB_SHA.`n`n" + (git log -1 --format=%B)
           gh release create "v$version" "release/gthruster64-$version.zip" --title "gThruster64 $version" --notes $notes --target $env:GITHUB_SHA

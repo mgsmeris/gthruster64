@@ -756,30 +756,30 @@ Run these from the repository root, in this order. The output folders are create
    .\native\build.cmd
    ```
 
-4. Create a release package in `release\`:
+4. Create a release package in `release\`. Its version is the one in [release-version.txt](release-version.txt):
 
    ```powershell
-   .\native\package.cmd 0.0.0-dev
+   .\native\package.cmd
    ```
 
-   With `release` after the version, the package has no `.pdb` files, which is what the GitHub releases contain:
+   With `release`, the package has no `.pdb` files, which is what the GitHub releases contain:
 
    ```powershell
-   .\native\package.cmd 0.0.0-dev release
+   .\native\package.cmd release
    ```
 
 `package.cmd` records the game installed on your PC as the tested build, which is what turns the features on for that version, and keeps a copy in [tested-builds/](native/tested-builds/). Commit that copy with the change, because the GitHub build uses it. Only package a build for other people after the tests and an in-game check have passed.
 
 ### Releases on GitHub
 
-[.github/workflows/release.yml](.github/workflows/release.yml) runs for every push to `main` that changes anything besides the README, the license or `.gitignore`:
+[.github/workflows/release.yml](.github/workflows/release.yml) runs for every push to `main` that changes anything besides the README, the license or `.gitignore`. It first reads the version in [release-version.txt](release-version.txt). If that version is released already, it stops there. Otherwise:
 
-1. It fetches the public Source SDK 2013 into `sdk2013\`, at the last version with the `mp\` folder.
-2. It runs `build.cmd`, then `package.cmd <version> release`.
+1. It fetches the Source SDK 2013 Community Edition into `sdk2013\`, at the same commit as above.
+2. It runs `build.cmd`, then `package.cmd release`.
 3. It fails if the zip contains any `.pdb`, `.ilk`, `.exp`, `.lib`, `.map` or object file.
 4. It publishes the zip as a release tagged `v<version>`.
 
-The version is the base in [release-version.txt](release-version.txt) followed by the number of commits, for example `0.2.351`. Every release is therefore newer than the last, and the launcher's updater offers it. Raise the base to start a new series.
+Local builds and GitHub releases use the same version, the full number in `release-version.txt`, for example `0.2.79`. To publish a release, raise that number in the commit that should become the release. Commits that leave it as it is are not released.
 
 The build lock of a GitHub release is the one in [tested-builds/](native/tested-builds/), so it is only as current as the last package made next to the game.
 
@@ -807,7 +807,7 @@ native/                    in-game module, one header per feature, and its tests
   engine/                  engine frame and map load takeovers
   tested-builds/           the build lock used where the game is not installed
 third_party/luajit/        LuaJIT 2.1 with the Garry's Mod changes
-release-version.txt        the first two parts of the release version
+release-version.txt        the version of local builds and GitHub releases
 ```
 
 ### Dependencies

@@ -3,12 +3,17 @@ rem Builds the release: ..\release\gthruster64\ (the files the installer copies)
 rem ..\release\gthruster64-<version>.zip. Run build.cmd first. The tested game build recorded
 rem is this computer's Garry's Mod: record it only after the tests passed on it.
 rem dotnet publish needs the win-x64 runtime packs (NuGet downloads them on first use).
-rem   package.cmd <version>            the symbols (.pdb) go in, for crash reports and CPU captures on this computer
-rem   package.cmd <version> release    no symbols or other debug files: the release published on GitHub
+rem The version is the one in ..\release-version.txt, the same for local and GitHub builds.
+rem   package.cmd            the symbols (.pdb) go in, for crash reports and CPU captures on this computer
+rem   package.cmd release    no symbols or other debug files: the release published on GitHub
 setlocal
-if "%~1"=="" (echo usage: package.cmd ^<version^> [release] & exit /b 1)
 set G64_PDB=1
-if /i "%~2"=="release" set G64_PDB=0
+if /i "%~1"=="release" set G64_PDB=0
+if not "%~1"=="" if /i not "%~1"=="release" (echo usage: package.cmd [release] & exit /b 1)
+set VERSION=
+set /p VERSION=<"%~dp0..\release-version.txt"
+for /f "tokens=* delims= " %%v in ("%VERSION%") do set VERSION=%%v
+echo %VERSION%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul || (echo release-version.txt must hold a version like 0.2.79 & exit /b 1)
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
@@ -49,12 +54,12 @@ copy /y obj\publish\gthruster64.exe %OUT%\ >nul || exit /b 1
 copy /y launcher\uninstall.cmd %OUT%\ >nul || exit /b 1
 copy /y launcher\gthruster-options.txt %OUT%\ >nul || exit /b 1
 copy /y launcher\launcher.cfg %OUT%\ >nul || exit /b 1
-> %OUT%\version.txt echo %~1
+> %OUT%\version.txt echo %VERSION%
 rem the game build this release was tested with: this computer's, kept in tested-builds\tested-builds.txt (tracked) for a
 rem computer without the game, such as the GitHub build, which ships the list of the last package made next to the game
 if not defined GMOD_DIR set "GMOD_DIR=C:\Program Files (x86)\Steam\steamapps\common\GarrysMod"
 if exist "%GMOD_DIR%\bin\win64\engine.dll" (
-  %OUT%\gthruster64-launcher.exe --record-build %~1 "%GMOD_DIR%" || (echo could not hash the game binaries & exit /b 1)
+  %OUT%\gthruster64-launcher.exe --record-build %VERSION% "%GMOD_DIR%" || (echo could not hash the game binaries & exit /b 1)
   copy /y %OUT%\tested-builds.txt tested-builds\tested-builds.txt >nul || exit /b 1
 ) else (
   copy /y tested-builds\tested-builds.txt %OUT%\ >nul || (echo no game folder and no tested-builds\tested-builds.txt & exit /b 1)
@@ -64,6 +69,6 @@ del %OUT%\launcher.log 2>nul
 rem manifest: the shipped files the launcher checks and repairs (options and launcher.cfg are the user's)
 powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); $files=@('gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64-ingame.pdb','gthruster64_core.dll','gthruster64_core.pdb','gthruster64.exe','uninstall.cmd','bin\win64\shaderapidx9.dll','bin\win64\shaderapidx9.pdb','bin\win64\g64render.dll','bin\win64\g64render.pdb','bin\win64\g64stream.dll','bin\win64\g64stream.pdb','bin\win64\filesystem_stdio.dll','bin\win64\filesystem_stdio.pdb','bin\win64\datacache.dll','bin\win64\datacache.pdb','bin\win64\studiorender.dll','bin\win64\studiorender.pdb','bin\win64\materialsystem.dll'); if ('%G64_PDB%' -ne '1') { $files=$files | Where-Object { $_ -notlike '*.pdb' } }; foreach($f in $files){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
 pushd ..\release
-tar -a -cf gthruster64-%~1.zip gthruster64 || (popd & exit /b 1)
+tar -a -cf gthruster64-%VERSION%.zip gthruster64 || (popd & exit /b 1)
 popd
-echo packaged ..\release\gthruster64-%~1.zip
+echo packaged ..\release\gthruster64-%VERSION%.zip
