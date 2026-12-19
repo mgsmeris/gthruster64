@@ -459,7 +459,7 @@ Code in `gthruster64/native/sr/`: `model_build.h/.cpp` (async handshake), `flex.
 ### 11.3 Left (before the third round)
 
 - The 53-slot DLL front (`CreateInterface`, the slot bodies mapping `DrawModelInfo_t` and the engine's calling conventions onto `DrawArgs`), `ComputeLighting*`, ambient and local lights in `ContextBlock`, decal and shadow application (the data is built; the ordered op log of 3.6 is not), eyes (`EyeData` is built, the eye mesh job is not written), debug draws and the direct-path cases of T2, `SetLODSwitchValue`.
-- The recorder emits the weight stage (`morphWeights`) for flexed groups; the A1 compute pass that applies it, and the CPU fallback's dynamic mesh output, are A1/A2 work.
+- The recorder emits the weight stage (`morphWeights`) for flexed groups. The GPU side is not an A1 compute pass: it is the material system's hardware morph (Q9, 11.5), the same one the stock shaders sample. The CPU fallback's dynamic mesh output is not written.
 - Q4: ten engine and two client `GetHardwareData` sites not read. Q2, Q3, Q5-Q8, Q10-Q14 as before. Unchecked: whether stock's material pick keeps a by-index choice for the later meshes of the same draw (pick is applied per mesh here).
 
 ### 11.4 Third round: the front, lighting, decals, shadows, eyes, debug draws
@@ -537,3 +537,17 @@ Eye glint (`eye_glint.h`; `eyeglinttest.cpp` calls the stock functions):
 - Decal lists no longer hold a raw model: `HardwareModel::loaded` is released on unload and a list keeps a `weak_ptr` to it, so `AddDecal` on a list whose model was unloaded does nothing. Draws outside BeginFrame/EndFrame are queued at once (`flushUnframedDraws`), not at the next EndFrame.
 
 Left: the build, load and in-game checks of the whole front (nothing here was run in the game).
+
+### 11.5 GPU flex (Q9 answered, built and tested)
+
+Stock's hardware morph is the path used: `IMorph` objects hold the flex vertices, an accumulation pass draws one point per active weight into `_rt_MorphWeight` and one rectangle per run of a target's vertices into the 256 by 256 tile of the morph in `_rt_MorphAccumulator`, and the vertex shader (`vertexlit_and_unlit_generic` vs 3.0, combo `MORPHING`) reads the tile by vertex id from a vertex texture. The material system implements it (`matsys/morph.*`, `morph_renderer.*`) and the shaders ask for it through `IsHWMorphingEnabled()`, taking the vs 3.0 path only when the hardware config says `HasFastVertexTextures()`, which the renderer now does.
+
+Data path (`GeometryDesc`, `sr/context_stream.*`):
+- `model_finish.cpp` builds, for each group with flex deltas, one `RangeMorph` per range of the group: the group's `FlexDelta` entries split by the range their vertex lies in (a range reaches from its base vertex to the next range's), with the flex's own scale applied, the vertex number counted from the range's base vertex, the target set to the model's flex record index, `speed` and `side` as stored, and a fixed-point scale of 32000 over the largest absolute delta so the 16-bit encoding is used to its range.
+- `ContextStream::morphWeights` keeps the active flexes of the group being drawn (the recorder emits them before the group's ranges); each `drawGeometry` hands them on as a `FlexDraw` and the host picks the morph of the range (base vertex and group must match; any other range is drawn unflexed).
+- Both hosts then run the same three calls (`bindRangeMorph`): `BeginMorphAccumulation`, `AccumulateMorph` (one `MorphWeight_t` per target, the targets without an active flex zero, so the pass draws only the active ones), `EndMorphAccumulation`, then `BindMorph` for the draw and `BindMorph(nullptr)` after it. The weights are the weight stage's (current, delayed, pair, pair delayed), so the shader's blend is `accumulateFlexes`' blend.
+- Vertex ids: the renderer draws a geometry shared by many ranges with each stream offset by the base vertex, and sets the mesh's vertex id base to the range's base vertex for a flexed draw, so the id is the vertex within the range as in the morph. The stock-interface path makes one mesh per range, whose vertex numbers start at 0.
+
+Test (`matsys/studiotest.cpp`, scene "a range moved by its flex", modes 1 and 2): one target on the four vertices of the second quad, weights 0.8, 0.3, 0.5, 0.1 from two controllers, speed 128, side 64. Through the renderer's services and through the stock interfaces the quad's pixel columns at mid height are 123 to 199; `accumulateFlexes` moves the vertices by -0.2441, which puts the edges at 122.4 and 199.2. Both within 1.5 pixels is the check. With the draw's `BaseVertexLocation` the old way and fast vertex textures off the quad stayed at 154 to 230 (unflexed).
+
+Not covered: decals on flexed models (`hwMorphDecalBoneRemap`), a flexed group whose range has more than 65536 vertices (the morph tile holds 65536), the wrinkle channel (built, not compared), a CPU fallback for materials without a morph combo (their draw is unflexed), and a real flexed .mdl through the renderer (the scene is synthetic; `drawtest` records the weights of the corpus models but nothing draws them).

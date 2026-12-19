@@ -97,17 +97,34 @@ without `g64shaders.h` (C++20).
      the call on the game thread (`recordsAsynchronously()` is false, so the drawer records inline), and the material,
      texture, decal and debug-draw services are the stock interfaces. `sr_main.cpp` connects the material system's own
      services when `QueryInterface("G64StudioServices001")` answers and the stock-interface path when it does not.
-   - `matsys/studiotest.cpp` (run by `build-matsystem.cmd test`, modes 1 and 2): the same scenes through both fronts give
-     equal images byte for byte, including a model range reached through a base vertex, colour modulation, a slot filled
-     from a worker thread, and the glint render target.
-   - Open: `sr_main.cpp`'s connect still returns false because there is no `ModelFileSource` (the model files from the
-     data cache, B2). Not done in the renderer: colour streams (static prop vertex lighting) and GPU flex accumulation
-     (`morphWeights`), which the renderer's host leaves out (a prop is lit by its ambient cube, a model is drawn
-     unflexed); the procedural glint image upload from the render thread (the texture library is game-thread only, so the
-     renderer's host logs it once and the render target glint, the path used at DX level 90 and up, is the one that works);
-     the previous material is not rebound after a glint draw (the next bind sets it). The conditions of
-     `MaterialInfo::usesEnvCubemap`, `usesFrameBuffer` and `usesBumpmap` in the stock-interface path are
-     `UsesEnvCubemap()`, `NeedsFullFrameBufferTexture(false)` and a defined `$bumpmap` or `$phong`, not checked against `0x180063100`.
+   - `matsys/studiotest.cpp` (run by `build-matsystem.cmd test`, modes 1 and 2; compiled and green): the same scenes through both
+     fronts give equal images byte for byte, including a model range reached through a base vertex, colour modulation, a slot
+     filled from a worker thread, the glint render target, a static prop's colour stream and a flexed range. The colour stream
+     scene also checks absolute pixels (the first range shows its vertices' green, the second, which starts 16 bytes into the
+     stream, shows red, the clear colour stays between them), and the flexed range's first and last pixel column are compared
+     with where `sr::accumulateFlexes` moves its vertices.
+   - Vertex streams: the base vertex is applied per stream and the draw's `BaseVertexLocation` stays 0 (`sa12/draw.h`): the
+     position stream starts `base * stride` into its buffer, the colour and flex streams at `offset + base * stride` (their
+     offset is the stock one, for the vertex base + index) and the vertex id stream at `(base - vertexIdBase) * 4`. No view
+     starts before its resource (`OffsetView` refuses a negative offset and the stream is left out); the debug layer reports 0
+     errors in all the tests.
+   - Colour streams and GPU flex are in both hosts. A flexed range has a `GeometryDesc::morphs` entry (`sr/geometry_api.h`
+     `RangeMorph`: its flex vertices with the flex's scale applied, the target count, the fixed-point scale). Each host makes
+     one morph per entry (`createRangeMorph`: `CreateMorph`, `Lock`, `AddMorph`, `Unlock`; the renderer's on the render thread
+     with the geometry, the stock interface's on the game thread at the first flexed draw) and at each draw of a flexed range
+     `bindRangeMorph` accumulates the active weights (`BeginMorphAccumulation`, `AccumulateMorph`, `EndMorphAccumulation`,
+     `BindMorph`) and the draw runs with the morph bound. The renderer's mesh numbers the vertex ids from the range's base
+     vertex (`Sa12SetMeshVertexIdBase`), the stock interface's range mesh does by itself. The stock shaders take their morph
+     combos only with fast vertex textures, so the hardware config now reports them (`HasFastVertexTextures`), which also
+     moves every shader that has a vs 3.0 variant (vertexlit, unlit, bump) to its vs/ps 3.0 version. `queued_context.cpp`'s
+     mesh upload wrote vertices to the position pointer, which a colour-only mesh does not have; it writes to the first element.
+   - Open: the in-game run. `sr/model_files.*` (the model files from the engine's data cache, `sr_main.cpp`'s connect) is now
+     compiled in `build-sr.cmd` but has never run in the game. The procedural glint image upload from the render
+     thread (the texture library is game-thread only, so the renderer's host logs it once and the render target glint, the path
+     used at DX level 90 and up, is the one that works). The flex of decals (`hwMorphDecalBoneRemap`) and ranges of more than 65535
+     vertices in a flexed group are not covered. The conditions of `MaterialInfo::usesEnvCubemap`, `usesFrameBuffer` and
+     `usesBumpmap` in the stock-interface path are `UsesEnvCubemap()`, `NeedsFullFrameBufferTexture(false)` and a defined
+     `$bumpmap` or `$phong`, not checked against `0x180063100`.
 
 Each step keeps the stock names and slot layouts where a closed GMod binary calls us, ships behind its `mod_*`
 switch, and exports no `G64TestedBuilds` until the in-game tests of that module have passed.
