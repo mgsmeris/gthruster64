@@ -4,7 +4,7 @@ rem API (sa12), the texture library, the material system and the code behind it,
 rem The thin fronts (materialsystem.dll, shaderapidx9.dll, studiorender.dll) and the in-game module load it by its full path (render\render_link.cpp).
 rem It uses the shared core (gthruster64_core.dll, built by build-stream.cmd) and the SDK code of build-gamesdk.cmd. Needs sdk2013 beside the repository.
 rem Called by build.cmd, build-matsystem.cmd and build-tests.cmd; it sets no local environment, so GAMESDK_OBJECTS stays set for the caller.
-if not defined VCINSTALLDIR call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\render mkdir obj\render
@@ -15,6 +15,7 @@ set RENDER_DEFS=/DNDEBUG /DNOMINMAX /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILE
 if not exist obj\LzmaDec.obj cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %RENDER_SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
 call "%~dp0build-stream.cmd" dll || exit /b 1
 if not defined GAMESDK_OBJECTS call "%~dp0build-gamesdk.cmd" || exit /b 1
+call "%~dp0uptodate.cmd" obj\g64render.dll && (echo g64render.dll is up to date& exit /b 0)
 rem sa12 is C++17.
 cl /nologo /c /O2 /EHsc /std:c++17 /W3 /wd4267 /MT %RENDER_DEFS% %RENDER_SDKINC% /Zi /Fdobj\render\sa12.pdb /Foobj\render\shaderapi12.obj sa12\shaderapi12.cpp || exit /b 1
 set RENDER_TEX=render\textures\image_format.cpp render\textures\vtf_file.cpp render\textures\pixel_convert.cpp render\textures\gpu_texture.cpp render\textures\gpu_upload.cpp render\textures\texture.cpp render\textures\texture_special.cpp render\textures\scratch_vtf.cpp render\textures\gmod_texture.cpp matsys\texture_services.cpp matsys\texture_stack.cpp matsys\game_files.cpp render\core_link.cpp

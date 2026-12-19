@@ -3,7 +3,7 @@ rem Builds materialsystem.dll (obj\matsystem\materialsystem.dll): the thin front
 rem (build-render.cmd, built first). Needs sdk2013 beside the repository. With "test" it also builds and runs obj\matsystemtest.exe in the three render
 rem modes; "testexe" only builds it. The test loads the front, which loads obj\g64render.dll from its parent folder.
 setlocal
-if not defined VCINSTALLDIR call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\matsystem mkdir obj\matsystem
@@ -14,8 +14,10 @@ set SDK=..\..\sdk2013\mp\src
 set SDKINC=/Isa12\gmod /Isdkfix /I%SDK%\utils\lzma\C /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
 set DEFS=/DNDEBUG /DNOMINMAX /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /D_CRT_SECURE_NO_WARNINGS
 call "%~dp0gen-tested-builds.cmd" || exit /b 1
+call "%~dp0uptodate.cmd" obj\matsystem\materialsystem.dll && goto front_built
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Foobj\matsystem\ /LD matsys\front_main.cpp render\render_link.cpp /Feobj\matsystem\materialsystem.dll /link /OPT:REF /OPT:ICF obj\g64render.lib delayimp.lib /DELAYLOAD:g64render.dll || exit /b 1
 echo built materialsystem.dll
+:front_built
 if /i "%1"=="test" set BUILDTEST=1
 if /i "%1"=="testexe" set BUILDTEST=1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp fs\io.cpp fs\report.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp %GAMESDK_OBJECTS% /Feobj\matsystemtest.exe /link /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib user32.lib || exit /b 1

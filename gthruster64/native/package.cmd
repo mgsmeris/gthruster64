@@ -6,7 +6,7 @@ rem dotnet publish needs the win-x64 runtime packs (NuGet downloads them on firs
 rem   package.cmd <version>
 setlocal
 if "%~1"=="" (echo usage: package.cmd ^<version^> & exit /b 1)
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)

@@ -3,7 +3,7 @@ rem Builds obj\gcassert.exe: the collector stress tests on a VM with LuaJIT's as
 rem (obj\luajit-assert\src\lua51.lib). Slow; not part of the module.
 setlocal
 set NoDefaultCurrentDirectoryInExePath=
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if exist obj\luajit-assert rmdir /s /q obj\luajit-assert
 xcopy /e /i /q ..\third_party\luajit obj\luajit-assert >nul || exit /b 1

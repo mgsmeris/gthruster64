@@ -1,7 +1,7 @@
 @echo off
 rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\loadtest.exe and obj\redirecttest.exe.
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ selftest.cpp /Feobj\selftest.exe || exit /b 1

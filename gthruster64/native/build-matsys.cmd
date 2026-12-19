@@ -2,7 +2,7 @@
 rem Builds the material system's name table, .vmt parser, material and material-var code and runs their tests
 rem (obj\matsystest.exe). The corpus part of the test reads .vmt files from the game's VPKs; it never writes.
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 call "%~dp0build-stream.cmd" dll || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj

@@ -15,7 +15,7 @@ if exist obj\luajit\src\lua51.lib fc obj\luajit-sources.txt obj\luajit\sources.t
     echo obj\luajit\src\lua51.lib is up to date
     exit /b 0
 )
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 if exist obj\luajit rmdir /s /q obj\luajit
 xcopy /e /i /q ..\third_party\luajit obj\luajit >nul || exit /b 1
 copy /y luajit-msvcbuild.bat obj\luajit\src\msvcbuild.bat >nul || exit /b 1

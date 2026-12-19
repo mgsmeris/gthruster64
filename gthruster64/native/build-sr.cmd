@@ -3,7 +3,7 @@ rem Builds the studiorender tests (srtest, modeltest, asynctest, drawtest, front
 rem It also builds our studiorender.dll (obj\sr\studiorender.dll); with the argument "dll" only that (build.cmd).
 rem Other arguments are passed to the test (--game <folder>, --no-corpus, --models <n>).
 setlocal
-if not defined VCINSTALLDIR call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 call "%~dp0build-stream.cmd" dll || exit /b 1
 if not defined GAMESDK_OBJECTS call "%~dp0build-gamesdk.cmd" || exit /b 1
 cd /d "%~dp0"
@@ -12,8 +12,10 @@ if not exist obj\sr mkdir obj\sr
 set SR_GMOD=/Imatsys /Isa12\gmod /Isdkfix /I..\..\sdk2013\mp\src\public /I..\..\sdk2013\mp\src\public\tier0 /I..\..\sdk2013\mp\src\public\tier1 /I..\..\sdk2013\mp\src\common /DNOMINMAX /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64
 set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
 call "%~dp0gen-tested-builds.cmd" || exit /b 1
+call "%~dp0uptodate.cmd" obj\sr\studiorender.dll && goto sr_dll_built
 cl %SR_FLAGS% %SR_GMOD% /LD sr\sr_main.cpp sr\model_files.cpp sr\stock_services.cpp sr\context_stream.cpp render\core_link.cpp %GAMESDK_OBJECTS% sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Zi /Fdobj\sr\studiorender_c.pdb /Feobj\sr\studiorender.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\sr\studiorender.pdb /LIBPATH:obj\gamesdk synchronization.lib tier0.lib vstdlib.lib || exit /b 1
 echo built studiorender.dll
+:sr_dll_built
 if /i "%1"=="dll" exit /b 0
 cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
 echo built sr

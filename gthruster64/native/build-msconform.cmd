@@ -4,7 +4,7 @@ rem   obj\ms\materialsystem.dll  the shim (loads materialsystem_stock.dll or G64
 rem   obj\ms\fakems.dll          a fake material system DLL for the test
 rem   obj\ms\msconform.exe       the self test and the trace dump
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj\ms\shim mkdir obj\ms\shim
 if not exist obj\ms\conf mkdir obj\ms\conf

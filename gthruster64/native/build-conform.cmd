@@ -1,7 +1,7 @@
 @echo off
 rem Builds the conformance harness: obj\conformtest.exe (replay against a DLL) and obj\conformselftest.exe (harness self test), then runs the self test.
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 ml64 /nologo /c /Foobj\conform_thunks.obj conform\thunks.asm || exit /b 1

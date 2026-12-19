@@ -2,7 +2,7 @@
 rem Builds the material system's console, colour correction, morph, proxy, config and system-tail code and runs
 rem their tests (obj\p7test.exe). Pass the census file as the first argument to override its default location.
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcenv.cmd" || exit /b 1
 call "%~dp0build-stream.cmd" dll || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
