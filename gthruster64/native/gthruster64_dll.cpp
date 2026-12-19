@@ -3292,6 +3292,7 @@ static const char* PrepareRenderer()
     Sa12SetImageQuality(OptionOn("gfx_aniso"), OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
                         OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"), OptionOn("gfx_reversed_z"));
     Sa12SetGpuFlex(OptionOn("gfx_gpu_flex") || OptionOn("mod_studiorender"));   // our studiorender flexes on the GPU only
+    Sa12SetShaderEvents([](uint32_t kind, float ms, int st, int dyn, const char* file) { GtTelemetryEvent(kind, ms, st, dyn, file); });
     return nullptr;
 }
 
@@ -3345,10 +3346,13 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
                 Log("shaderapi_d3d12: not armed (could not pin the module)");
             else if (sa12::Arm([](bool ok, const char* w)
                 {
-                    g_sa12On = ok;
-                    if (ok && g_tm) g_tm->header.renderer = telemetry::RendererD3D12;
-                    if (ok) profiler::SetRenderThreadSource(Sa12PresentThread);
-                    if (ok) Sa12SetShaderEvents([](uint32_t kind, float ms, int st, int dyn, const char* file) { GtTelemetryEvent(kind, ms, st, dyn, file); });
+                    // Called first from the loader notification of shaderapidx9.dll (the export is patched, g64render.dll is not
+                    // loaded yet and must not be: that is the loader lock), then from the first interface request, after
+                    // PrepareRenderer loaded it. Only the second turns the renderer's telemetry on.
+                    const bool serving = ok && GetModuleHandleW(L"g64render.dll") != nullptr;
+                    g_sa12On = serving;
+                    if (serving && g_tm) g_tm->header.renderer = telemetry::RendererD3D12;
+                    if (serving) profiler::SetRenderThreadSource(Sa12PresentThread);
                     Log("shaderapi_d3d12: %s%s", ok ? "" : "failed: ", w);
                     static std::atomic<bool> labels{ false };
                     if (ok && !labels.exchange(true)) CloseHandle(CreateThread(nullptr, 0, [](LPVOID) -> DWORD { PatchVideoLabels(); return 0; }, nullptr, 0, nullptr));

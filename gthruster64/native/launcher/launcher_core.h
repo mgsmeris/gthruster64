@@ -642,6 +642,11 @@ inline const std::vector<Feature>& Features()
         { "engine_frame", L"Our own frame loop", L"the frame limiter's wait does useful work; not tested in game", Group::Experimental, false },
         { "pass_jobs", L"Bone passes on shared workers", L"threaded bone setup runs on our job workers; not tested in game", Group::Experimental, false },
         { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
+        { "mod_studiorender", L"Our model renderer", L"gThruster64's studiorender.dll draws models; needs the DirectX 12 renderer; not tested in game", Group::Experimental, false },
+        { "mod_materialsystem", L"Our material system", L"gThruster64's materialsystem.dll, with materials streamed in; not tested in game", Group::Experimental, false },
+        { "mod_shaderapi", L"Our shader API as a DLL", L"gThruster64's shaderapidx9.dll in place of the DirectX 12 renderer's hook; not tested in game", Group::Experimental, false },
+        { "mod_filesystem", L"Our file system", L"gThruster64's filesystem_stdio.dll, reads on background threads; not tested in game", Group::Experimental, false },
+        { "mod_datacache", L"Our model cache", L"gThruster64's datacache.dll, models loaded on background threads; needs our file system; not tested in game", Group::Experimental, false },
         { "diag_jit", L"JIT report", L"Lua JIT statistics in the log; costs time", Group::Diagnostics, false },
         { "diag_file_opens", L"File open report", L"every file the game opens, in the log; costs time", Group::Diagnostics, false },
         { "shadow_stats", L"Shadow report", L"shadow counts in the log", Group::Diagnostics, false },
@@ -660,13 +665,6 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
     };
-    return list;
-}
-// Switches for our own engine DLLs (redirect.h): set in the file by someone who has built and
-// installed a replacement, not offered on the Settings screen.
-inline const std::vector<const char*>& FileOnlySwitches()
-{
-    static const std::vector<const char*> list = { "mod_filesystem", "mod_materialsystem", "mod_shaderapi", "mod_studiorender", "mod_datacache" };
     return list;
 }
 // Switches no longer offered, kept off: the replaced Direct3D 9 to 12 translation layer, and

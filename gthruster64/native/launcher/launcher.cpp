@@ -363,33 +363,53 @@ static void Layout()
 {
     Ui& u = g_ui;
     bool s = u.settingsOpen, a = u.asking;
-    int y = 108;
+    int y = 108, columns = 1;
     if (s)
     {
-        // rows closer together where the list would not fit on the screen
+        // Rows closer together where the list would not fit on the screen; still too tall, the groups after the
+        // recommended one go to a second column on the right.
         RECT area{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+        const int screen = area.bottom - area.top;
         const int rows = int(Features().size()) + 1, rest = 108 + 30 * (int(u.headers.size()) + 1) + 10 + 44 + 40;
-        const int pitch = rows * 24 + rest <= area.bottom - area.top ? 24 : 20;
+        const int pitch = rows * 24 + rest <= screen ? 24 : 20;
+        columns = rows * pitch + rest <= screen ? 1 : 2;
         size_t row = 0, header = 0;
+        int x = 0, bottom = y;
         for (size_t i = 0; i < Features().size(); i++)
         {
             if (i == 0 || Features()[i].group != Features()[i - 1].group)
             {
-                y += i ? 8 : 0;
-                SetWindowPos(u.headers[header++], nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
+                if (columns == 2 && i && Features()[i - 1].group == Group::Recommended)
+                {
+                    // the overlay switch closes the left column, under the recommended group
+                    y += 8;
+                    SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
+                    y += 22;
+                    SetWindowPos(u.overlay, nullptr, 24, y, 230, 22, SWP_NOZORDER);
+                    SetWindowPos(u.overlayNote, nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
+                    bottom = y + 24;
+                    x = Width;
+                    y = 108;
+                }
+                else y += i ? 8 : 0;
+                SetWindowPos(u.headers[header++], nullptr, x + 16, y, Width - 32, 20, SWP_NOZORDER);
                 y += 22;
             }
-            SetWindowPos(u.checks[row], nullptr, 24, y, 230, pitch - 2, SWP_NOZORDER);
-            SetWindowPos(u.notes[row], nullptr, 260, y + 3, Width - 276, pitch - 4, SWP_NOZORDER);
+            SetWindowPos(u.checks[row], nullptr, x + 24, y, 230, pitch - 2, SWP_NOZORDER);
+            SetWindowPos(u.notes[row], nullptr, x + 260, y + 3, Width - 276, pitch - 4, SWP_NOZORDER);
             row++;
             y += pitch;
         }
-        y += 8;
-        SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
-        y += 22;
-        SetWindowPos(u.overlay, nullptr, 24, y, 230, 22, SWP_NOZORDER);
-        SetWindowPos(u.overlayNote, nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
-        y += 24 + 10;
+        if (columns == 1)
+        {
+            y += 8;
+            SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
+            y += 22;
+            SetWindowPos(u.overlay, nullptr, 24, y, 230, 22, SWP_NOZORDER);
+            SetWindowPos(u.overlayNote, nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
+            y += 24;
+        }
+        y = (y > bottom ? y : bottom) + 10;
     }
     for (HWND h : { u.overlay, u.overlayNote, u.overlayHeader }) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
     for (HWND h : u.checks) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
@@ -402,18 +422,21 @@ static void Layout()
     for (HWND h : { u.settings, u.later, u.cancel }) SetWindowPos(h, nullptr, 176, y, 150, 28, SWP_NOZORDER);
     SetWindowPos(u.without, nullptr, 336, y, 200, 28, SWP_NOZORDER);
     SetWindowPos(u.defaults, nullptr, 336, y, 150, 28, SWP_NOZORDER);
-    RECT r{ 0, 0, Width, y + 44 };
+    RECT r{ 0, 0, Width * columns, y + 44 };
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST);
     SetWindowPos(u.wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 }
 
-// Settings is much taller than the countdown: moves the window up where it would run off the screen.
+// Settings is much taller than the countdown, and on a small screen twice as wide: moves the window up and left
+// where it would run off the screen.
 static void KeepOnScreen()
 {
     RECT area{}, r{};
-    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0) || !GetWindowRect(g_ui.wnd, &r) || r.bottom <= area.bottom) return;
-    LONG top = area.bottom - (r.bottom - r.top);
-    SetWindowPos(g_ui.wnd, nullptr, r.left, top > area.top ? top : area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0) || !GetWindowRect(g_ui.wnd, &r)) return;
+    if (r.bottom <= area.bottom && r.right <= area.right) return;
+    LONG top = r.bottom <= area.bottom ? r.top : area.bottom - (r.bottom - r.top);
+    LONG left = r.right <= area.right ? r.left : area.right - (r.right - r.left);
+    SetWindowPos(g_ui.wnd, nullptr, left > area.left ? left : area.left, top > area.top ? top : area.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
 static void ShowStates(const std::vector<Option>& st)
