@@ -84,6 +84,17 @@ constexpr int SetSize = 5, SetOptions = 6, SetSectionLimits = 7, GetStatus = 8, 
 constexpr int FindSection = 11, Purge = 12, Flush = 13, OutputReport = 14;
 }
 
+// IDataCacheSection as its callers see it: a destructor, then the SDK's order (docs/gmod-datacache.md 2.5). The stock
+// class has 34 slots; the last three are its own and nothing outside the DLL calls them.
+namespace cachesection {
+constexpr int GetSharedCache = 1, GetName = 2, SetLimits = 3, SetOptions = 4, GetStatus = 5, EnsureCapacity = 6;
+constexpr int Add = 7, Find = 8, Remove = 9, IsPresent = 10, Lock = 11, Unlock = 12, Get = 13, GetNoTouch = 14;
+constexpr int BeginFrameLocking = 15, IsFrameLocking = 16, FrameLock = 17, EndFrameLocking = 18;
+constexpr int GetFrameUnlockCounterPtr = 19, GetLockCount = 20, BreakLock = 21, Touch = 22, Age = 23;
+constexpr int Flush = 24, Purge = 25, OutputReport = 26, UpdateSize = 27, LockMutex = 28, UnlockMutex = 29, AddEx = 30;
+constexpr int SlotCount = 34;
+}   // namespace cachesection
+
 namespace notify {
 constexpr int OnDataLoaded = 0, OnDataUnloaded = 1;
 }

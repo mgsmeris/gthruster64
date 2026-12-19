@@ -100,6 +100,97 @@ std::vector<std::string> corpusModels(size_t count) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A section another module adds. The engine keeps every loaded sound in one, so what is added has to come back.
+
+// The section's client: records what it is told (notification type, client ID) and releases the item unless `refuse`.
+struct TestCacheClient {
+    struct Notification {
+        int type;
+        const char* sectionName;
+        uintptr_t clientId;
+        const void* itemData;
+        unsigned itemSize;
+    };
+    static bool handle(TestCacheClient* self, const Notification* notification) {
+        self->told.emplace_back(notification->type, notification->clientId);
+        return !self->refuse;
+    }
+    static bool itemName(TestCacheClient*, uintptr_t, const void*, char*, unsigned) { return false; }
+
+    void** vtable = table;   // first: the object's address is what the cache calls through
+    void* table[2] = {reinterpret_cast<void*>(&handle), reinterpret_cast<void*>(&itemName)};
+    std::vector<std::pair<int, uintptr_t>> told;
+    bool refuse = false;
+};
+
+void testCacheSection(void* dataCache) {
+    section("our datacache.dll: a section another module adds");
+    namespace cs = g64dc::cachesection;
+    using Told = std::pair<int, uintptr_t>;
+    constexpr int kFlushed = 2, kRemoved = 3;                            // DataCacheNotificationType_t
+    constexpr int kRemoveOk = 0, kRemoveNotFound = 1, kRemoveLocked = 2;   // DataCacheRemoveResult_t
+    constexpr uintptr_t kWideId = 0x100000001;   // the engine passes object addresses: 64 bits have to survive
+
+    TestCacheClient client;
+    void* clientObject = &client;
+    const g64dc::DataCacheLimits limits = {1000u, UINT_MAX, 0u, 0u};
+    void* added = conform::vcall<void*>(dataCache, dc::AddSection, clientObject, "G64Test", &limits, false);
+    expect(added && conform::vcall<void*>(dataCache, dc::FindSection, "G64Test") == added, "AddSection returns the section FindSection finds");
+    if (!added) return;
+    expect(conform::vcall<void*>(added, cs::GetSharedCache) == dataCache, "the section names the data cache as its shared cache");
+    expect(std::string(conform::vcall<const char*>(added, cs::GetName)) == "G64Test", "the section has its name");
+
+    static const char firstBytes[] = "first", secondBytes[] = "second", thirdBytes[] = "third";
+    const void* first = firstBytes;
+    const void* second = secondBytes;
+    const void* third = thirdBytes;
+    uintptr_t h1 = 0, h2 = 0, h3 = 0;
+    expect(conform::vcall<bool>(added, cs::AddEx, kWideId, first, 400u, 0u, &h1) && h1 != 0, "AddEx adds an item");
+    expect(conform::vcall<void*>(added, cs::Get, h1, false) == first, "Get returns the item's data");
+    expect(conform::vcall<uintptr_t>(added, cs::Find, kWideId) == h1, "Find returns the handle of a 64-bit client ID");
+    expect(conform::vcall<uintptr_t>(added, cs::Find, uintptr_t{1}) == 0, "Find does not match on the low half of a client ID");
+    expect(conform::vcall<void*>(added, cs::Lock, h1) == first && conform::vcall<int>(added, cs::GetLockCount, h1) == 1, "Lock returns the data and counts");
+    expect(conform::vcall<int>(added, cs::Remove, h1, nullptr, nullptr, false) == kRemoveLocked, "a locked item is not removed");
+    expect(conform::vcall<bool>(added, cs::Add, uintptr_t{2}, second, 400u, &h2) && h2 != 0 && h2 != h1, "Add adds a second item");
+
+    // 800 of the section's 1000 bytes are held. A third item needs the oldest unlocked one to go: the second, the first is locked.
+    expect(conform::vcall<bool>(added, cs::Add, uintptr_t{3}, third, 400u, &h3), "a third item is added over the section's limit");
+    expect(client.told == std::vector<Told>{{kFlushed, 2}}, "the oldest unlocked item was discarded and its client told (%zu told)", client.told.size());
+    expect(!conform::vcall<bool>(added, cs::IsPresent, h2) && conform::vcall<void*>(added, cs::Get, h2, false) == nullptr, "a discarded item's handle resolves to nothing");
+    expect(conform::vcall<bool>(added, cs::IsPresent, h1) && conform::vcall<void*>(added, cs::GetNoTouch, h3, false) == third, "the locked item and the new one are there");
+    g64dc::DataCacheStatus status = {};
+    conform::vcall<void>(added, cs::GetStatus, &status, static_cast<g64dc::DataCacheLimits*>(nullptr));
+    expect(status.items == 2 && status.bytes == 800 && status.itemsLocked == 1 && status.bytesLocked == 400,
+           "the status counts two items, one locked (%u items, %u bytes, %u locked)", status.items, status.bytes, status.itemsLocked);
+    const int* unlockCounter = conform::vcall<int*>(added, cs::GetFrameUnlockCounterPtr);
+    const int unlocksBefore = *unlockCounter;
+    expect(conform::vcall<int>(added, cs::Unlock, h1) == 0 && *unlockCounter == unlocksBefore + 1, "Unlock returns the locks left and counts the unlock");
+
+    expect(conform::vcall<void*>(added, cs::FrameLock, h1) == nullptr && !conform::vcall<bool>(added, cs::IsFrameLocking), "FrameLock outside frame locking returns nothing");
+    expect(conform::vcall<int>(added, cs::BeginFrameLocking) == 1 && conform::vcall<bool>(added, cs::IsFrameLocking), "BeginFrameLocking starts frame locking");
+    expect(conform::vcall<void*>(added, cs::Get, h1, true) == first && conform::vcall<void*>(added, cs::FrameLock, h1) == first, "a frame-locking Get and FrameLock return the data");
+    expect(conform::vcall<int>(added, cs::GetLockCount, h1) == 1, "an item frame-locked twice is locked once");
+    expect(conform::vcall<int>(added, cs::EndFrameLocking) == 0 && conform::vcall<int>(added, cs::GetLockCount, h1) == 0, "EndFrameLocking releases the frame locks");
+
+    client.told.clear();
+    client.refuse = true;
+    expect(conform::vcall<unsigned>(added, cs::Flush, true, true) == 0 && client.told.size() == 2 && conform::vcall<bool>(added, cs::IsPresent, h1),
+           "an item its client does not release stays in the cache");
+    client.refuse = false;
+    client.told.clear();
+    const void* data = nullptr;
+    unsigned size = 0;
+    expect(conform::vcall<int>(added, cs::Remove, h1, &data, &size, true) == kRemoveOk && data == first && size == 400, "Remove hands back the item's data and size");
+    expect(client.told == std::vector<Told>{{kRemoved, kWideId}}, "Remove tells the client when asked to");
+    expect(conform::vcall<int>(added, cs::Remove, h1, nullptr, nullptr, false) == kRemoveNotFound, "a removed item is not found again");
+
+    client.told.clear();
+    conform::vcall<void>(dataCache, dc::RemoveSection, "G64Test", false);
+    expect(client.told == std::vector<Told>{{kFlushed, 3}}, "RemoveSection flushes what the section still holds");
+    expect(conform::vcall<void*>(dataCache, dc::FindSection, "G64Test") == nullptr, "the removed section is gone");
+}
+
+// ---------------------------------------------------------------------------------------------
 // Our DLL: the interface objects and their IAppSystem slots.
 
 void testOurDll(const Options& options) {
@@ -172,6 +263,7 @@ void testOurDll(const Options& options) {
     for (int type : {0, 4}) expect(!conform::vcall<bool>(mdl, mdl::GetAsyncLoad, type), "type %d has no asynchronous load", type);
     expect(conform::vcall<void*>(dataCache, dc::FindSection, "ModelData") != nullptr, "the ModelData section exists after Init");
     expect(conform::vcall<void*>(dataCache, dc::FindSection, "NoSuchSection") == nullptr, "an unknown section is null");
+    testCacheSection(dataCache);
 
     for (void* object : {studio, mdl, dataCache}) conform::vcall<void>(object, appsystem::Shutdown);
     for (void* object : {studio, mdl, dataCache}) conform::vcall<void>(object, appsystem::Disconnect);

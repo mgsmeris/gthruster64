@@ -174,6 +174,9 @@ struct VtableBuilder {
 } g_vtableBuilder;
 
 }   // namespace
+
+void* dataCacheInterface() { return &g_dataCacheObject; }
+
 }   // namespace g64dc
 
 extern "C" {

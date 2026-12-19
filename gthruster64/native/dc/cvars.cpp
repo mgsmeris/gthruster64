@@ -33,7 +33,7 @@ constexpr int kFlagArchive = g64sdk::FCVAR_ARCHIVE;
 // Defaults: the three loading switches are on (the stock DLL defaults them to 0, reading synchronously).
 const Definition kDefinitions[] = {
     {"lzma_persistent_buffer", "0", 0, "Keep the LZMA output buffer between decompressions", -1},
-    {"mod_load_showstall", "0", 0, "Print a line when a model load stalls the game thread", -1},
+    {"mod_load_showstall", "0", 0, "1 - show hitches , 2 - show stalls", -1},
     {"mod_load_fakestall", "0", kFlagCheat, "Delay each model load by this many milliseconds", -1},
     {"mod_lock_mdls_on_load", "0", 0, "", -1},
     {"mod_trace_load", "0", 0, "", -1},
