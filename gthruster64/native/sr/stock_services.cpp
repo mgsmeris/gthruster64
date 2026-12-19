@@ -84,6 +84,7 @@ struct StockFront::Geometry {
         ::IMesh* mesh;
     };
     std::vector<Range> ranges;
+    std::vector<::IMorph*> morphs;   // one per GeometryDesc::morphs entry, made at its first flexed draw; null before and where it could not be made
     std::atomic<bool> resident{false};
 };
 
@@ -239,6 +240,9 @@ void StockFront::releaseGeometry(GeometryHandle handle) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
     g64ms::IMatRenderContext* context = system_.GetRenderContext();
     for (const Geometry::Range& range : geometry->ranges) context->DestroyStaticMesh(range.mesh);
+    for (::IMorph* morph : geometry->morphs) {
+        if (morph) context->DestroyMorph(morph);
+    }
     delete geometry;
 }
 
@@ -270,15 +274,30 @@ void StockFront::releaseGeometry(GeometryHandle handle) {
 }
 
 void StockFront::drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                              const ColorStream* colors) {
+                              const ColorStream* colors, const FlexDraw* flex) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
     ::IMesh* mesh = rangeMesh(context, *geometry, baseVertex, firstIndex, indexCount);
     if (!mesh) return;
+    // A flexed range: its mesh holds the range's vertices from the first, so the vertex ids the shader reads are the morph's own.
+    bool morphBound = false;
+    if (flex) {
+        const std::vector<RangeMorph>& ranges = geometry->desc.morphs;
+        geometry->morphs.resize(ranges.size(), nullptr);
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (ranges[i].baseVertex != baseVertex || ranges[i].group != flex->group) continue;
+            if (!geometry->morphs[i]) geometry->morphs[i] = createRangeMorph(context, ranges[i]);
+            if (!geometry->morphs[i]) break;
+            bindRangeMorph(context, geometry->morphs[i], ranges[i], flex->weights);
+            morphBound = true;
+            break;
+        }
+    }
     // The range's mesh starts at the group's first vertex, where the colour stream of the prop starts too.
     ::IMesh* colorMesh = colors ? static_cast<::IMesh*>(colors->mesh) : nullptr;
     if (colorMesh) mesh->SetColorMesh(colorMesh, colors->vertexOffsetInBytes);
     mesh->Draw(0, static_cast<int>(indexCount));
     if (colorMesh) mesh->SetColorMesh(nullptr, 0);
+    if (morphBound) unbindRangeMorph(context);
 }
 
 // ---- materials

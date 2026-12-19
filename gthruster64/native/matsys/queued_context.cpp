@@ -193,6 +193,19 @@ struct UploadCommand {
     int firstVertex, vertexCount, firstIndex, indexCount, stride;
     bool modify;
 };
+// The start of the first locked vertex: the lowest address of any element of it. A mesh of colours alone has no position.
+void* firstVertexOf(const VertexDesc_t& desc) {
+    const void* elements[] = {desc.m_pPosition, desc.m_pBoneWeight, desc.m_pBoneMatrixIndex, desc.m_pNormal, desc.m_pColor, desc.m_pSpecular,
+                              desc.m_pTexCoord[0], desc.m_pTexCoord[1], desc.m_pTexCoord[2], desc.m_pTexCoord[3],
+                              desc.m_pTexCoord[4], desc.m_pTexCoord[5], desc.m_pTexCoord[6], desc.m_pTexCoord[7],
+                              desc.m_pTangentS, desc.m_pTangentT, desc.m_pUserData};
+    const void* first = nullptr;
+    for (const void* element : elements) {
+        if (element && (!first || element < first)) first = element;
+    }
+    return const_cast<void*>(first);
+}
+
 void runUpload(void* executor, const void* payload) {
     const auto* command = static_cast<const UploadCommand*>(payload);
     IMesh* mesh = command->mesh->backing();
@@ -201,8 +214,8 @@ void runUpload(void* executor, const void* payload) {
     const bool whole = !command->modify && command->firstVertex == 0 && command->firstIndex == 0;
     if (whole) mesh->LockMesh(command->vertexCount, command->indexCount, desc);
     else mesh->ModifyBeginEx(false, command->firstVertex, command->vertexCount, command->firstIndex, command->indexCount, desc);
-    if (command->vertexCount > 0 && desc.m_pPosition)
-        std::memcpy(desc.m_pPosition, command->vertices, static_cast<size_t>(command->vertexCount) * command->stride);
+    if (void* vertex = firstVertexOf(desc); vertex && command->vertexCount > 0)
+        std::memcpy(vertex, command->vertices, static_cast<size_t>(command->vertexCount) * command->stride);
     if (command->indexCount > 0 && desc.m_pIndices)
         std::memcpy(desc.m_pIndices, command->indices, static_cast<size_t>(command->indexCount) * sizeof(uint16_t));
     if (whole) mesh->UnlockMesh(command->vertexCount, command->indexCount, desc);

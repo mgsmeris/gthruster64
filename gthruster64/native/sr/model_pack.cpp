@@ -36,6 +36,7 @@ bool packGeometry(const LodData& lod, std::span<const uint32_t> groups, const Ve
         const GroupData& group = lod.groups[index];
         BlobGroup entry;
         entry.group = index;
+        entry.firstVertex = vertexBase;
         entry.firstRange = static_cast<uint32_t>(blob->ranges.size());
         entry.numRanges = group.numRanges;
 

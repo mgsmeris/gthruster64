@@ -5,6 +5,7 @@
 
 #include "materialsystem/imaterialsystem.h"
 #include "materialsystem/imesh.h"
+#include "materialsystem/imorph.h"
 #include "mathlib/vmatrix.h"
 
 namespace sr {
@@ -20,6 +21,8 @@ static_assert(sizeof(float) * 16 == sizeof(VMatrix));
 constexpr MaterialMatrixMode_t kGlintMatrixModes[] = {MATERIAL_MODEL, MATERIAL_VIEW, MATERIAL_PROJECTION};
 constexpr int kGlintVertexTexCoords = 3;
 constexpr int kQuadTriangleCorners[kGlintIndicesPerQuad] = {0, 1, 2, 0, 2, 3};
+
+constexpr float kByteToUnit = 0.003921569f;   // the speed and side bytes, as the weight stage reads them (flex.cpp)
 
 template <class Element>
 Element* vertexElement(Element* first, int strideInBytes, int vertex) {
@@ -55,6 +58,43 @@ void writeDynamicVertex(const MeshDesc_t& desc, int vertex, const DynamicVertex&
 }
 
 }   // namespace
+
+IMorph* createRangeMorph(g64ms::IMatRenderContext& context, const RangeMorph& data) {
+    const MorphFormat_t format = MORPH_POSITION | MORPH_NORMAL | MORPH_SPEED | MORPH_SIDE | (data.wrinkle ? MORPH_WRINKLE : 0);
+    IMorph* morph = context.CreateMorph(format, "g64flex");
+    if (!morph) return nullptr;
+    morph->Lock(data.fixedScale);
+    for (const FlexVertex& vertex : data.vertices) {
+        MorphVertexInfo_t info{};
+        info.m_nVertexId = static_cast<int>(vertex.vertex);
+        info.m_nMorphTargetId = vertex.target;
+        info.m_PositionDelta.Init(vertex.position[0], vertex.position[1], vertex.position[2]);
+        info.m_NormalDelta.Init(vertex.normal[0], vertex.normal[1], vertex.normal[2]);
+        info.m_flWrinkleDelta = vertex.wrinkle;
+        info.m_flSpeed = static_cast<float>(vertex.speed) * kByteToUnit;
+        info.m_flSide = static_cast<float>(vertex.side) * kByteToUnit;
+        morph->AddMorph(info);
+    }
+    morph->Unlock();
+    return morph;
+}
+
+void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights) {
+    // One weight per target, the targets that no active flex names zero; the pass draws only the targets that have a weight.
+    thread_local std::vector<MorphWeight_t> all;
+    all.assign(data.targetCount, MorphWeight_t{});
+    for (const FlexWeight& weight : weights) {
+        if (weight.record >= data.targetCount) continue;
+        static_assert(sizeof(MorphWeight_t) == sizeof(weight.values));
+        std::memcpy(&all[weight.record], weight.values, sizeof weight.values);
+    }
+    context.BeginMorphAccumulation();
+    context.AccumulateMorph(morph, static_cast<int>(all.size()), all.data());
+    context.EndMorphAccumulation();
+    context.BindMorph(morph);
+}
+
+void unbindRangeMorph(g64ms::IMatRenderContext& context) { context.BindMorph(nullptr); }
 
 ContextStream::ContextStream(g64ms::IMatRenderContext& context, StreamHost& host) : context_(context), host_(host) {}
 
@@ -175,13 +215,18 @@ void ContextStream::drawGeometry(GeometryHandle geometry, uint32_t baseVertex, u
     if (!token_) return;
     applyBinding();
     loadBones();
-    host_.drawGeometry(context_, geometry, baseVertex, firstIndex, indexCount, hasColorStream_ ? &colorStream_ : nullptr);
+    const FlexDraw flex{flexGroup_, flexWeights_};
+    const bool flexed = geometry == flexGeometry_ && !flexWeights_.empty();
+    host_.drawGeometry(context_, geometry, baseVertex, firstIndex, indexCount, hasColorStream_ ? &colorStream_ : nullptr, flexed ? &flex : nullptr);
 }
 
 void ContextStream::morphWeights(GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) {
-    if (!token_) return;
-    applyBinding();
-    host_.morphWeights(context_, geometry, group, weights, record);
+    if (geometry != flexGeometry_ || group != flexGroup_) flexWeights_.clear();
+    flexGeometry_ = geometry;
+    flexGroup_ = group;
+    FlexWeight weight{record, {}};
+    std::memcpy(weight.values, weights, sizeof weight.values);
+    flexWeights_.push_back(weight);
 }
 
 void ContextStream::applyBinding() {

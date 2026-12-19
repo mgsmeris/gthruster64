@@ -47,7 +47,7 @@ private:
     void bind(g64ms::IMatRenderContext& context, BindToken token, const DrawConstants& constants) override;
     void unbind(g64ms::IMatRenderContext& context) override;
     void drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                      const ColorStream* colors) override;
+                      const ColorStream* colors, const FlexDraw* flex) override;
     g64ms::IMaterial* glintMaterial() override;
     void uploadGlintImage(TextureHandle texture, const uint8_t* image) override;
 

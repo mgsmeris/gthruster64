@@ -7,6 +7,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include "test_files.h"
 
 #include "../sr/a2_connect.h"
+#include "../sr/flex.h"
 #include "../sr/stock_parts.h"
 #include "../sr/vertex_format.h"
 
@@ -61,6 +63,36 @@ std::string describe(const Pixel& p) {
     return text;
 }
 
+// The flex of the test geometry: one target on the vertices of the second quad, a shift to the left. Its weights come from two controllers.
+constexpr uint32_t kFlexedGroup = 0;
+constexpr uint16_t kFlexTarget = 1;
+constexpr float kFlexShift = -0.5f;
+constexpr uint8_t kFlexSpeed = 128, kFlexSide = 64;
+const float kControllerWeights[2] = {0.8f, 0.5f};
+const float kControllerDelayed[2] = {0.3f, 0.1f};
+
+sr::FlexRecord flexRecord() {
+    sr::FlexRecord record;
+    record.flexDesc = 0;
+    record.target[0] = 0.0f; record.target[1] = 1.0f;   // the controller weight as it is
+    record.flexPair = 1;
+    return record;
+}
+
+std::vector<sr::FlexDelta> flexDeltas() {
+    std::vector<sr::FlexDelta> deltas;
+    for (uint32_t v = 0; v < static_cast<uint32_t>(kVerticesPerQuad); ++v) {
+        sr::FlexDelta delta{};
+        delta.vertex = v;
+        delta.record = kFlexTarget;
+        delta.speed = kFlexSpeed;
+        delta.side = kFlexSide;
+        delta.position.x = kFlexShift;
+        deltas.push_back(delta);
+    }
+    return deltas;
+}
+
 // Two quads in one geometry: the vertices of the second are reached through a base vertex of four, the way the model packer addresses the
 // groups of a shared buffer. Positions are clip space, so the matrices stay the identity.
 struct TestGeometry {
@@ -87,6 +119,15 @@ TestGeometry makeGeometry(g64ms::IMaterial* material) {
     g.desc.vertexCount = static_cast<uint32_t>(g.positions.size() / 3);
     g.desc.indexCount = static_cast<uint32_t>(g.indices.size());
     g.desc.indexOffset = static_cast<size_t>(g.desc.vertexCount) * g.layout.stride;
+    sr::RangeMorph morph;
+    morph.group = kFlexedGroup;
+    morph.baseVertex = kVerticesPerQuad;
+    morph.targetCount = kFlexTarget + 1;
+    morph.fixedScale = 32000.0f / std::fabs(kFlexShift);
+    for (const sr::FlexDelta& delta : flexDeltas()) {
+        morph.vertices.push_back({delta.vertex, delta.record, delta.speed, delta.side, {delta.position.x, delta.position.y, delta.position.z}, {}, 0.0f});
+    }
+    g.desc.morphs.push_back(std::move(morph));
     g.blob.assign(g.desc.indexOffset + g.indices.size() * sizeof(uint16_t), 0);
     for (uint32_t v = 0; v < g.desc.vertexCount; ++v) {
         std::memcpy(g.blob.data() + static_cast<size_t>(v) * g.layout.stride + static_cast<size_t>(g.layout.position), &g.positions[v * 3], sizeof(float) * 3);
@@ -103,7 +144,11 @@ struct Scene {
     std::function<void(sr::SubStream&, sr::BindToken bind, sr::GeometryHandle geometry)> record;
     bool glint = false;
     const char* material = "g64test/flat";
+    int probeX = -1;        // a pixel of the row at mid height that the scene colours, once its material, shaders and morph are ready; -1: no wait
+    bool flexed = false;    // the scene draws the second quad through the morph of its range
 };
+
+
 
 void setIdentityMatrices(g64ms::IMatRenderContext& ctx) {
     for (const MaterialMatrixMode_t mode : {MATERIAL_MODEL, MATERIAL_VIEW, MATERIAL_PROJECTION}) {
@@ -194,7 +239,9 @@ int main(int argc, char** argv) {
         colorMesh->LockMesh(geometry.desc.vertexCount, 0, desc);
         for (uint32_t v = 0; v < geometry.desc.vertexCount && desc.m_pColor; ++v) {
             unsigned char* color = reinterpret_cast<unsigned char*>(desc.m_pColor) + static_cast<size_t>(v) * desc.m_VertexSize_Color;
-            color[0] = 0; color[1] = 255; color[2] = 0; color[3] = 255;
+            // BGRA: the first quad's vertices are green, the second's red
+            const bool secondQuad = v >= static_cast<uint32_t>(kVerticesPerQuad);
+            color[0] = 0; color[1] = secondQuad ? 0 : 255; color[2] = secondQuad ? 255 : 0; color[3] = 255;
         }
         colorMesh->UnlockMesh(geometry.desc.vertexCount, 0, desc);
         ctx->EndRender();
@@ -220,7 +267,8 @@ int main(int argc, char** argv) {
          }},
         {"colour stream of a static prop",
          [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
-             const sr::Vec4 cube[6] = {{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}};
+             // no ambient light: what the quads show comes from the colour stream alone
+             const sr::Vec4 cube[6] = {};
              sr::ColorStream colors;
              colors.mesh = colorMesh;
              colors.vertexCount = static_cast<int32_t>(geometry.desc.vertexCount);
@@ -230,9 +278,21 @@ int main(int argc, char** argv) {
              stream.bind(bind);
              stream.drawGeometry(geometryHandle, 0, 0, kIndicesPerQuad);
              colors.vertexOffsetInBytes = kVerticesPerQuad * 4;
+             stream.setColorStream(&colors);
              stream.drawGeometry(geometryHandle, kVerticesPerQuad, kIndicesPerQuad, kIndicesPerQuad);
          },
-         false, "g64test/lit"},
+         false, "g64test/lit", kTargetSize / 4},
+        {"a range moved by its flex",
+         [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
+             const std::vector<sr::FlexRecord> records = {sr::FlexRecord{}, flexRecord()};
+             const sr::FlexActivation activation = sr::activateFlex(records[kFlexTarget], {{kControllerWeights}, {kControllerDelayed}});
+             const float values[4] = {activation.weight, activation.delayedWeight, activation.pairWeight, activation.pairDelayedWeight};
+             stream.setModelMatrix(kIdentity);
+             stream.bind(bind);
+             stream.morphWeights(geometryHandle, kFlexedGroup, values, kFlexTarget);
+             stream.drawGeometry(geometryHandle, kVerticesPerQuad, kIndicesPerQuad, kIndicesPerQuad);
+         },
+         false, "g64test/flat", kTargetSize / 2, true},
         {"eye glint render target",
          [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
              sr::EyeGlintDraw glint;
@@ -351,6 +411,15 @@ int main(int argc, char** argv) {
     for (size_t index = 0; index < scenes.size(); ++index) {
         const Scene& scene = scenes[index];
         std::printf("scene: %s\n", scene.name);
+        // A scene's own material loads on a job and a draw with a material still loading is skipped: draw until each path shows something.
+        if (scene.probeX >= 0) {
+            for (const bool viaStock : {true, false}) {
+                for (int attempt = 0; attempt < 40; ++attempt) {
+                    const Result warm = viaStock ? run(scene, stockFront, stockHandle, false) : run(scene, front, handle, false);
+                    if (pixelAt(warm.color, kTargetSize, scene.probeX, kTargetSize / 2) != Pixel{kClear[0], kClear[1], kClear[2], kClear[3]}) break;
+                }
+            }
+        }
         const Result stock = run(scene, stockFront, stockHandle, false);
         const Result viaServices = run(scene, front, handle, false);
         const Result viaWorker = run(scene, front, handle, true);
@@ -369,9 +438,43 @@ int main(int argc, char** argv) {
             const Pixel centre = pixelAt(viaServices.glint, kGlintSize, kGlintSize / 2, kGlintSize / 2);
             std::printf("  glint target centre pixel (read as RGBA): %s\n", describe(centre).c_str());
             check(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)[0] == 255, "the eye's own draw after the glint still draws (flat red)");
+        } else if (scene.flexed) {
+            // The CPU flex of the weight stage (sr::accumulateFlexes) says where the second quad's vertices go; the rendered row must start and end there.
+            const std::vector<sr::FlexRecord> records = {sr::FlexRecord{}, flexRecord()};
+            const std::vector<sr::FlexDelta> deltas = flexDeltas();
+            std::vector<sr::MorphDelta> reference(kVerticesPerQuad);
+            sr::accumulateFlexes(deltas, records, {{kControllerWeights}, {kControllerDelayed}}, reference);
+            const float left = (kQuadCenters[1] + reference[0].position.x - kQuadHalfWidth + 1.0f) * 0.5f * kTargetSize;
+            const float right = (kQuadCenters[1] + reference[0].position.x + kQuadHalfWidth + 1.0f) * 0.5f * kTargetSize;
+            for (const auto& [what, image] : {std::pair<const char*, const Image&>{"services", viaServices.color}, {"stock-interface", stock.color}}) {
+                int first = -1, last = -1;
+                for (int x = 0; x < kTargetSize; ++x) {
+                    if (describe(pixelAt(image, kTargetSize, x, kTargetSize / 2)) != "255,0,0") continue;
+                    if (first < 0) first = x;
+                    last = x;
+                }
+                char detail[160];
+                std::snprintf(detail, sizeof detail, "%s: red from %d to %d, the CPU flex gives %.1f to %.1f (shift %.4f)", what, first, last, left, right, reference[0].position.x);
+                check(first >= 0 && std::fabs(first - left) <= 1.5f && std::fabs(last + 1 - right) <= 1.5f, "the flexed quad is where the CPU flex puts it", detail);
+            }
+            check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)) == "10,20,30", "the first range, not drawn, stays clear");
         } else if (scene.material != std::string("g64test/flat")) {
-            std::printf("  colour stream quad pixel: %s\n", describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)).c_str());
+            for (const int x : {kTargetSize / 4, kTargetSize * 3 / 4}) {
+                std::printf("  colour stream quad pixel at %d: services %s, stock %s\n", x, describe(pixelAt(viaServices.color, kTargetSize, x, kTargetSize / 2)).c_str(),
+                            describe(pixelAt(stock.color, kTargetSize, x, kTargetSize / 2)).c_str());
+            }
             check(stock.color == viaWorker.color, "worker image of the colour stream scene");
+            // With no light the quads show the colour stream alone: green from its first vertices, red from the vertices the second range starts at.
+            const struct { const char* what; int x; Pixel expected; } quads[] = {
+                {"the first range shows the first vertex colours (green)", kTargetSize / 4, {0, 255, 0, 255}},
+                {"the second range starts at its own vertex colours (red)", kTargetSize * 3 / 4, {255, 0, 0, 255}},
+            };
+            for (const auto& quad : quads) {
+                const Pixel pixel = pixelAt(viaServices.color, kTargetSize, quad.x, kTargetSize / 2);
+                check(pixel[0] == quad.expected[0] && pixel[1] == quad.expected[1] && pixel[2] == quad.expected[2], quad.what, describe(pixel));
+                check(pixelAt(stock.color, kTargetSize, quad.x, kTargetSize / 2) == pixel, "the stock-interface pixel is the same", describe(pixel));
+            }
+            check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 2, kTargetSize / 2)) == "10,20,30", "between the quads the clear colour stays");
         } else if (index == 0) {
             check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)) == "255,0,0", "the first quad is red");
             check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)) == "255,0,0", "the quad reached through a base vertex is red");

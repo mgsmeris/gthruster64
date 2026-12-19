@@ -23,6 +23,7 @@ struct BlobRange {
 
 struct BlobGroup {
     uint32_t group = 0;                  // index into LodData::groups
+    uint32_t firstVertex = 0;            // the group's first vertex in the blob
     uint32_t firstRange = 0, numRanges = 0;   // in GeometryBlob::ranges
 };
 

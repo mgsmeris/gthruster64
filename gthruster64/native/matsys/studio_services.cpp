@@ -15,6 +15,7 @@
 #include "vmt.h"
 
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
+extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase);
 
 namespace g64ms {
 
@@ -57,6 +58,7 @@ struct StudioServices::Geometry {
     sr::GeometryDesc desc;
     std::vector<uint8_t> blob;
     IMesh* mesh = nullptr;                 // render thread; null when it could not be made
+    std::vector<IMorph*> morphs;           // render thread; one per sr::GeometryDesc::morphs entry, null where it could not be made
     std::atomic<bool> resident{false};
 };
 
@@ -200,16 +202,32 @@ void StudioServices::unbind(IMatRenderContext&) {
     overrideVars_.clear();
 }
 
-void StudioServices::drawGeometry(IMatRenderContext&, sr::GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                                  const sr::ColorStream* colors) {
+void StudioServices::drawGeometry(IMatRenderContext& context, sr::GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
+                                  const sr::ColorStream* colors, const sr::FlexDraw* flex) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
     if (!geometry->mesh) return;
     Sa12SetMeshBaseVertex(geometry->mesh, static_cast<int>(baseVertex));
+    // A flexed range: its morph takes the weights and the draw reads its vertices from the range's first vertex on.
+    bool morphBound = false;
+    if (flex) {
+        const std::vector<sr::RangeMorph>& ranges = geometry->desc.morphs;
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            if (ranges[i].baseVertex != baseVertex || ranges[i].group != flex->group || !geometry->morphs[i]) continue;
+            sr::bindRangeMorph(context, geometry->morphs[i], ranges[i], flex->weights);
+            Sa12SetMeshVertexIdBase(geometry->mesh, static_cast<int>(baseVertex));
+            morphBound = true;
+            break;
+        }
+    }
     // The colour stream of a prop starts at the group's first vertex; the base vertex moves every stream, so the start is taken back by it.
     IMesh* colorMesh = colors && colors->mesh ? static_cast<QueuedMesh*>(colors->mesh)->backing() : nullptr;
     if (colorMesh) geometry->mesh->SetColorMesh(colorMesh, colors->vertexOffsetInBytes - static_cast<int>(baseVertex) * kColorVertexBytes);
     geometry->mesh->Draw(static_cast<int>(firstIndex), static_cast<int>(indexCount));
     if (colorMesh) geometry->mesh->SetColorMesh(nullptr, 0);
+    if (morphBound) {
+        sr::unbindRangeMorph(context);
+        Sa12SetMeshVertexIdBase(geometry->mesh, 0);
+    }
 }
 
 void StudioServices::uploadGlintImage(sr::TextureHandle, const uint8_t*) {
@@ -253,6 +271,7 @@ void StudioServices::createGeometryOnRenderThread(void* executor, void* argument
         std::memcpy(locked.m_pIndices, geometry->blob.data() + desc.indexOffset, static_cast<size_t>(desc.indexCount) * sizeof(uint16_t));
         mesh->UnlockMesh(static_cast<int>(desc.vertexCount), static_cast<int>(desc.indexCount), locked);
         geometry->mesh = mesh;
+        for (const sr::RangeMorph& range : desc.morphs) geometry->morphs.push_back(sr::createRangeMorph(context, range));
     } else {
         Warn("studio services: a geometry of format %llx has %u bytes per vertex but the shader API lays it out in %d; it is not drawn\n",
              static_cast<unsigned long long>(desc.layout.format), desc.layout.stride, locked.m_ActualVertexSize);
@@ -265,7 +284,11 @@ void StudioServices::createGeometryOnRenderThread(void* executor, void* argument
 
 void StudioServices::destroyGeometryOnRenderThread(void* executor, void* argument) {
     auto* geometry = static_cast<Geometry*>(argument);
-    if (geometry->mesh) static_cast<RenderContext*>(executor)->destroyStaticMeshRecorded(geometry->mesh);
+    auto& context = *static_cast<RenderContext*>(executor);
+    for (IMorph* morph : geometry->morphs) {
+        if (morph) context.DestroyMorph(morph);
+    }
+    if (geometry->mesh) context.destroyStaticMeshRecorded(geometry->mesh);
     delete geometry;
 }
 

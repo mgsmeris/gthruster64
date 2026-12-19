@@ -16,10 +16,31 @@ namespace sr {
 using GeometryHandle = uint64_t;
 constexpr GeometryHandle kNoGeometry = 0;
 
+// One vertex of a flex target: what the target adds to the vertex at full weight (the flex's own scale is already applied).
+struct FlexVertex {
+    uint32_t vertex;                 // counted from the first vertex of the range the morph belongs to
+    uint16_t target;                 // the model's flex record: the index into the weights a draw hands over
+    uint8_t speed, side;             // 0 to 255 as the model stores them
+    float position[3], normal[3];
+    float wrinkle;
+};
+
+// The flex data of one range of a geometry, for the GPU to accumulate: the vertices of the range that some flex of its group moves. A range
+// is drawn with the base vertex `baseVertex`, and its vertex ids (the ids the morph's vertices carry) count from there.
+struct RangeMorph {
+    uint32_t group = 0;              // the group's index in its LOD, the number the draw's flex weights name
+    uint32_t baseVertex = 0;
+    uint32_t targetCount = 0;        // the highest target plus one
+    bool wrinkle = false;            // some target carries a wrinkle delta
+    float fixedScale = 1.0f;         // the morph's float-to-fixed scale: the largest delta stays inside the 16-bit range
+    std::vector<FlexVertex> vertices;
+};
+
 struct GeometryDesc {
     VertexLayout layout;
     uint32_t vertexCount = 0, indexCount = 0;
     size_t indexOffset = 0;          // byte offset of the 16-bit indices in the blob
+    std::vector<RangeMorph> morphs;  // the ranges of flexed groups
 };
 
 class GeometryService {

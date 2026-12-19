@@ -83,13 +83,14 @@ struct PipelineUse
 };
 static_assert(std::is_trivially_copyable_v<PipelineUse>, "PipelineUse is copied as bytes");
 
-// A vertex stream that starts `offset` bytes into its buffer. The offset is negative for a mesh that is drawn with a base vertex into a
-// shared buffer and whose second stream starts earlier in its own buffer than the base vertex moves it forward.
-inline void OffsetView(D3D12_VERTEX_BUFFER_VIEW& view, int offset)
+// Moves the start of a vertex stream `offset` bytes into its buffer. A view never starts outside its resource (D3D12 does not allow it), so an
+// offset below zero or past the end is refused and the stream is left as it was.
+inline bool OffsetView(D3D12_VERTEX_BUFFER_VIEW& view, INT64 offset)
 {
-    view.BufferLocation = UINT64(INT64(view.BufferLocation) + offset);
-    const INT64 size = INT64(view.SizeInBytes) - offset;
-    view.SizeInBytes = UINT(size < 0 ? 0 : (std::min)(size, INT64(UINT_MAX)));
+    if (offset < 0 || offset > INT64(view.SizeInBytes)) return false;
+    view.BufferLocation += UINT64(offset);
+    view.SizeInBytes -= UINT(offset);
+    return true;
 }
 
 // A fixed-function shader pair (ff.h).
@@ -501,20 +502,17 @@ public:
         if (!mesh->Views(vb[0], ib)) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
         Mesh* vm = mesh->vertexOverride ? mesh->vertexOverride : mesh;
         // streams 1 (static lighting colours) and 2 (flex deltas); 3 feeds inputs the mesh lacks
+        // The base vertex is applied to each stream's own view and never to the draw (BaseVertexLocation stays 0): a stream's offset, as the
+        // stock interface counts it, is for the vertex base + index, so its view starts at offset + base * stride, which lies inside its buffer.
+        const INT64 base = mesh->baseVertex;
+        if (!OffsetView(vb[0], base * INT64(vb[0].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
         bool staticLit = false;
-        if (vm->colorMesh && vm->colorMesh->Vertices(vb[1]))
-        {
-            OffsetView(vb[1], vm->colorOffset);
-            staticLit = true;
-        }
+        if (vm->colorMesh && vm->colorMesh->Vertices(vb[1]) && OffsetView(vb[1], vm->colorOffset + base * INT64(vb[1].StrideInBytes))) staticLit = true;
         else vb[1] = { zeroVa, 256, 0 };
-        if (vm->flexMesh && vm->flexMesh->Vertices(vb[2]))
-        {
-            OffsetView(vb[2], vm->flexOffset);
-        }
-        else vb[2] = { zeroVa, 256, 0 };
+        if (!(vm->flexMesh && vm->flexMesh->Vertices(vb[2]) && OffsetView(vb[2], vm->flexOffset + base * INT64(vb[2].StrideInBytes)))) vb[2] = { zeroVa, 256, 0 };
         vb[3] = { zeroVa, 256, 0 };
         vb[4] = vertexIdView;
+        if (!OffsetView(vb[4], (base - mesh->vertexIdBase) * INT64(vb[4].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
 
         // shaders and input layout
         const Compiled *vs = nullptr, *ps = nullptr;
@@ -680,7 +678,7 @@ public:
         for (int i = 0; i < n; i++)
         {
             if (lists[i].m_NumIndices <= 0) continue;
-            if (indexed) l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), INT(mesh->baseVertex), 0);
+            if (indexed) l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0, 0);
             else l->DrawInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0);
             prims++;
         }

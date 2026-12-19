@@ -535,7 +535,7 @@ public:
     int NeedsShaderSRGBConversion() const override { return 0; }
     bool UsesSRGBCorrectBlending() const override { return true; }
     bool SupportsShaderModel_3_0() const override { return true; }
-    bool HasFastVertexTextures() const override { return false; }
+    bool HasFastVertexTextures() const override { return true; }
     int MaxHWMorphBatchCount() const override { return 0; }
     bool ActuallySupportsPixelShaders_2_b() const override { return true; }
     bool SupportsHDRMode(HDRType_t t) const override { return t == HDR_TYPE_NONE || t == HDR_TYPE_FLOAT || t == HDR_TYPE_INTEGER; }
@@ -3057,6 +3057,7 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
 
 // Where the game's shaders are (offline tests run outside the game folder).
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex) { static_cast<sa12::Mesh*>(mesh)->baseVertex = baseVertex; }
+extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase) { static_cast<sa12::Mesh*>(mesh)->vertexIdBase = vertexIdBase; }
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
 // The folder of the shader cache and the lost-device marker, before the first device is made: the
 // drop-in shaderapidx9.dll (in gthruster64\bin\win64\) shares the one gthruster64-ingame.dll uses.

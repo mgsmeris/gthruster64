@@ -11,6 +11,7 @@
 #pragma once
 #include "a2_api.h"
 
+#include <span>
 #include <vector>
 
 #include "gmod/imatrendercontext.h"
@@ -30,6 +31,26 @@ struct DrawConstants {
     bool isDefault() const { return !modulated() && !hasEye && !glint; }
 };
 
+// One active flex of a group: the weights the weight stage made of it (flex.h), for the model's flex record `record`.
+struct FlexWeight {
+    uint32_t record;
+    float values[4];
+};
+
+// The flexes a draw of a group applies. The host finds the morph of the range being drawn and accumulates the weights into it; a range of
+// another group, or one without a morph, is drawn unflexed.
+struct FlexDraw {
+    uint32_t group;
+    std::span<const FlexWeight> weights;
+};
+
+// The flex pass both hosts run over a context's morph interface (stock studiorender's hardware morph path): a morph made from the range's
+// flex vertices once, then for each draw the weights are accumulated into it and it is bound; the draws that follow are flexed until it is
+// unbound. The morph's vertex ids count from the range's base vertex.
+IMorph* createRangeMorph(g64ms::IMatRenderContext& context, const RangeMorph& data);
+void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights);
+void unbindRangeMorph(g64ms::IMatRenderContext& context);
+
 class StreamHost {
 public:
     virtual ~StreamHost() = default;
@@ -37,13 +58,9 @@ public:
     virtual void bind(g64ms::IMatRenderContext& context, BindToken token, const DrawConstants& constants) = 0;
     // Ends the draws of the bind: the stock host puts the variables it changed back.
     virtual void unbind(g64ms::IMatRenderContext& context) { (void)context; }
-    // One range of a geometry; `colors` is the colour stream set for the draw, or null.
+    // One range of a geometry; `colors` is the colour stream set for the draw, or null, `flex` the flexes of the group the draw is in, or null.
     virtual void drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
-                              const ColorStream* colors) = 0;
-    // The flex weights of a group (the GPU accumulation of the weight stage). A host without it draws the group unflexed.
-    virtual void morphWeights(g64ms::IMatRenderContext& context, GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) {
-        (void)context; (void)geometry; (void)group; (void)weights; (void)record;
-    }
+                              const ColorStream* colors, const FlexDraw* flex) = 0;
     // `___glintbuildmaterial`, the material the render target glint is drawn with; null when it cannot be made.
     virtual g64ms::IMaterial* glintMaterial() = 0;
     // Writes the 32x32 BGRA image of an eye's glint into a procedural texture. Where this runs is the host's rule.
@@ -91,6 +108,10 @@ private:
     bool weightsSet_ = false;
     ColorStream colorStream_;
     bool hasColorStream_ = false;
+    // The flexes recorded for the group being drawn: the draws that follow, until another group's weights come, carry them.
+    GeometryHandle flexGeometry_ = kNoGeometry;
+    uint32_t flexGroup_ = 0;
+    std::vector<FlexWeight> flexWeights_;
 };
 
 
