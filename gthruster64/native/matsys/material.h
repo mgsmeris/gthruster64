@@ -57,7 +57,7 @@ public:
     bool loadFailed() const { return failed_; }
     void awaitLoad() const;
     // Takes back a queued load job, or waits for a running one (teardown: the job uses the dictionary and the runtime).
-    void cancelLoad() { dict_.loader().cancel(*ticket_); }
+    void cancelLoad();
     uint16_t handle() const { return handle_; }
     void setHandle(uint16_t handle) { handle_ = handle; }
     void markError() { error_ = true; }

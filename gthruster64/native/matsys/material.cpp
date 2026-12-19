@@ -135,6 +135,8 @@ void Material::awaitLoad() const {
     if (t_loading != this) dict_.loader().await(*ticket_);
 }
 
+void Material::cancelLoad() { dict_.loader().cancel(*ticket_); }
+
 void Material::requestLoad(G64Priority priority) {
     MaterialLoader& loader = dict_.loader();
     if (!loader.threaded() || loadPending() || failed_) return;
