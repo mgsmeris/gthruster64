@@ -8,8 +8,8 @@ rem msvcbuild runs its helper tools from the current folder
 set NoDefaultCurrentDirectoryInExePath=
 cd /d "%~dp0"
 if not exist obj mkdir obj
-rem the sources: a SHA-256 and the path of every file of third_party\luajit, and of our msvcbuild.bat
-powershell -NoProfile -Command "$root = (Resolve-Path ..\third_party\luajit).Path; $list = foreach ($f in Get-ChildItem $root -Recurse -File | Sort-Object FullName) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash + ' ' + $f.FullName.Substring($root.Length) }; $list += (Get-FileHash -Algorithm SHA256 luajit-msvcbuild.bat).Hash + ' luajit-msvcbuild.bat'; [IO.File]::WriteAllLines('obj\luajit-sources.txt', $list)" || exit /b 1
+rem the sources: a SHA-256 and the path of every file of third_party\luajit, of our msvcbuild.bat and of this file (its build arguments)
+powershell -NoProfile -Command "$root = (Resolve-Path ..\third_party\luajit).Path; $list = foreach ($f in Get-ChildItem $root -Recurse -File | Sort-Object FullName) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash + ' ' + $f.FullName.Substring($root.Length) }; $list += (Get-FileHash -Algorithm SHA256 luajit-msvcbuild.bat).Hash + ' luajit-msvcbuild.bat'; $list += (Get-FileHash -Algorithm SHA256 build-luajit.cmd).Hash + ' build-luajit.cmd'; [IO.File]::WriteAllLines('obj\luajit-sources.txt', $list)" || exit /b 1
 if exist obj\luajit\src\lua51.lib fc obj\luajit-sources.txt obj\luajit\sources.txt >nul 2>&1 && (
     del obj\luajit-sources.txt
     echo obj\luajit\src\lua51.lib is up to date
