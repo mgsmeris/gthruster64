@@ -446,6 +446,8 @@ static int HdrLevel()
 
 // ---------------------------------------------------------------- hardware config
 
+static std::atomic<bool> g_gpuFlex{false};   // gfx_gpu_flex (Sa12SetGpuFlex)
+
 // What the D3D12 device can do, on Source's scale. Shader model 3.0 paths, 4096 vertex
 // constants' worth of headroom reported as the reference's maximum for SM3, floating-point HDR.
 class HwConfig final : public Stub_IHardwareConfigInternal<Stub_IMaterialSystemHardwareConfig<IHardwareConfigInternal>>
@@ -535,7 +537,10 @@ public:
     int NeedsShaderSRGBConversion() const override { return 0; }
     bool UsesSRGBCorrectBlending() const override { return true; }
     bool SupportsShaderModel_3_0() const override { return true; }
-    bool HasFastVertexTextures() const override { return true; }
+    // Stock answers false on every card (CHardwareConfig slot 65 is a shared `return false`), so stock shaders take their
+    // vs20/ps20b paths and flex on the CPU. gfx_gpu_flex (and our studiorender, which has no CPU flex) turns on the
+    // vs30/ps30 paths with their hardware morph.
+    bool HasFastVertexTextures() const override { return g_gpuFlex.load(std::memory_order_relaxed); }
     int MaxHWMorphBatchCount() const override { return 0; }
     bool ActuallySupportsPixelShaders_2_b() const override { return true; }
     bool SupportsHDRMode(HDRType_t t) const override { return t == HDR_TYPE_NONE || t == HDR_TYPE_FLOAT || t == HDR_TYPE_INTEGER; }
@@ -2876,6 +2881,7 @@ CreateInterfaceFn DeviceMgr::SetMode(void* hwnd, int n, const ShaderDeviceInfo_t
     // changes mode (CShaderDeviceDx8::ResizeWindow). The engine's callback reaches the client
     // DLL, which is not loaded at the first SetMode (it crashed in engine.dll on a null g_ClientDLL).
     if (!s_dev.Create(static_cast<HWND>(hwnd), n, adapters[n], mode)) return nullptr;
+    s_api.ForgetDevice();   // also when the engine calls the device manager directly, not through ShaderApi::SetMode
     return ShaderFactory;
 }
 
@@ -2897,7 +2903,6 @@ bool ShaderApi::SetMode(void* hwnd, int adapter, const ShaderDeviceInfo_t& info)
     m.m_nDXLevel = level >= 95 ? 95 : 90;
     bool ok = s_mgr.SetMode(hwnd, adapter, m) != nullptr;
     if (ok) s_hw.dxLevel = m.m_nDXLevel;          // the hardware config takes the chosen level (SetupHardwareCaps)
-    if (ok) ForgetDevice();
     Say("shaderapi12: SetMode %dx%d, DX level %d, %s: %s", m.m_DisplayMode.m_nWidth, m.m_DisplayMode.m_nHeight, m.m_nDXLevel,
         m.m_bWindowed ? "windowed" : "fullscreen", ok ? "device ready" : "failed");
     return ok;
@@ -3055,9 +3060,12 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
     return errors;
 }
 
-// Where the game's shaders are (offline tests run outside the game folder).
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex) { static_cast<sa12::Mesh*>(mesh)->baseVertex = baseVertex; }
 extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase) { static_cast<sa12::Mesh*>(mesh)->vertexIdBase = vertexIdBase; }
+// gfx_gpu_flex: whether the hardware config reports fast vertex textures (see HasFastVertexTextures). Set before the
+// material system first asks, which it does when it loads its shaders.
+extern "C" void Sa12SetGpuFlex(bool on) { sa12::g_gpuFlex.store(on, std::memory_order_relaxed); }
+// Where the game's shaders are (offline tests run outside the game folder).
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
 // The folder of the shader cache and the lost-device marker, before the first device is made: the
 // drop-in shaderapidx9.dll (in gthruster64\bin\win64\) shares the one gthruster64-ingame.dll uses.

@@ -81,6 +81,9 @@ gfx_soft_shadows=0
 gfx_hdr_tonemap=0
 # 32-bit float depth buffers with the near plane at 1 and the far plane at 0: coplanar and distant surfaces (decals, overlays, props on the ground) stop z-fighting
 gfx_reversed_z=0
+# model shaders on their shader model 3.0 paths, with face and body flex on the graphics card (stock reports no fast vertex
+# textures and flexes on the CPU); always on with mod_studiorender, which has no CPU flex
+gfx_gpu_flex=0
 
 # Our own engine DLLs from gthruster64\bin\win64 in place of the game's (same file names). Each loads only when its switch is 1, the file exists
 # and it lists the SHA-256 of this game's engine.dll, client.dll and the DLL it replaces (an unknown build keeps the game's own)

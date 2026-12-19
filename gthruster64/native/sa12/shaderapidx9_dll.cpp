@@ -27,6 +27,7 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 extern "C" void Sa12SetDataFolder(const wchar_t* dir);
 extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
+extern "C" void Sa12SetGpuFlex(bool on);
 
 // The build lock (redirect.h). Not exported yet: this DLL has not been run in the game, so the
 // redirect loader keeps refusing it ("no readable G64TestedBuilds export"). When it has been
@@ -91,6 +92,7 @@ void ApplyOptions(const std::wstring& folder)
     Sa12SetImageQuality(Enabled(options, "gfx_aniso"), Enabled(options, "gfx_aa"), Enabled(options, "gfx_mip_bias"), Enabled(options, "gfx_shadow_res"),
                         Enabled(options, "gfx_ssao"), Enabled(options, "gfx_soft_shadows"), Enabled(options, "gfx_hdr_tonemap"),
                         Enabled(options, "gfx_reversed_z"));
+    Sa12SetGpuFlex(Enabled(options, "gfx_gpu_flex") || Enabled(options, "mod_studiorender"));
 }
 
 std::once_flag g_connected;

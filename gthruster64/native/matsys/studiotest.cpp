@@ -185,6 +185,13 @@ int main(int argc, char** argv) {
     if (!dll) return std::printf("materialsystem.dll does not load\n"), 1;
     const auto createInterface = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(dll, "CreateInterface"));
     auto* system = static_cast<g64ms::IMaterialSystem*>(createInterface("VMaterialSystem080", nullptr));
+    // The shaders' morph combos need fast vertex textures, which the renderer reports only with gfx_gpu_flex (the game
+    // turns it on with mod_studiorender).
+    using SetGpuFlexFn = void (*)(bool);
+    const HMODULE renderer = GetModuleHandleA("g64render.dll");
+    const auto setGpuFlex = renderer ? reinterpret_cast<SetGpuFlexFn>(GetProcAddress(renderer, "Sa12SetGpuFlex")) : nullptr;
+    if (!setGpuFlex) return std::printf("g64render.dll has no Sa12SetGpuFlex\n"), 1;
+    setGpuFlex(true);
     if (!system || !system->Connect(&engineFactory) || static_cast<::IAppSystem*>(system)->Init() != INIT_OK) return std::printf("no material system\n"), 1;
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;

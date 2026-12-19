@@ -36,6 +36,7 @@ EXPORTS
     Sa12SceneEffectStats
     Sa12SetDataFolder
     Sa12SetGameRoot
+    Sa12SetGpuFlex
     Sa12SetImageQuality
     Sa12SetLog
     Sa12SetProfiler

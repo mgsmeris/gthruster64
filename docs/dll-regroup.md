@@ -115,8 +115,11 @@ without `g64shaders.h` (C++20).
      `bindRangeMorph` accumulates the active weights (`BeginMorphAccumulation`, `AccumulateMorph`, `EndMorphAccumulation`,
      `BindMorph`) and the draw runs with the morph bound. The renderer's mesh numbers the vertex ids from the range's base
      vertex (`Sa12SetMeshVertexIdBase`), the stock interface's range mesh does by itself. The stock shaders take their morph
-     combos only with fast vertex textures, so the hardware config now reports them (`HasFastVertexTextures`), which also
-     moves every shader that has a vs 3.0 variant (vertexlit, unlit, bump) to its vs/ps 3.0 version. `queued_context.cpp`'s
+     combos only with fast vertex textures, so the hardware config reports them (`HasFastVertexTextures`) when
+     `gfx_gpu_flex` or `mod_studiorender` is 1 (`Sa12SetGpuFlex`), which also moves every shader that has a vs 3.0 variant
+     (vertexlit, unlit, bump) to its vs/ps 3.0 version. Stock answers false on every card (`CHardwareConfig` slot 65 is a
+     shared `xor al, al; ret` at RVA 0x41B0 of shaderapidx9.dll 2026.09.16), so with both switches at 0 the shaders keep
+     their vs20/ps20b paths and the stock studiorender flexes on the CPU. `queued_context.cpp`'s
      mesh upload wrote vertices to the position pointer, which a colour-only mesh does not have; it writes to the first element.
    - Open: the in-game run. `sr/model_files.*` (the model files from the engine's data cache, `sr_main.cpp`'s connect) is now
      compiled in `build-sr.cmd` but has never run in the game. The procedural glint image upload from the render
