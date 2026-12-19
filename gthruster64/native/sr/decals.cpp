@@ -409,9 +409,9 @@ void DecalList::remove(uint64_t serial) {
 }
 
 void DecalRegistry::add(DecalList& list, const DecalOp& op, int maxDecalsPerModel) {
-    const HardwareModel& model = *list.model();
+    const HardwareModel* model = list.model();
     ProjectedDecal projected;
-    if (!model.decals || !projectDecal(*model.decals, model.body, op, &projected)) return;
+    if (!model || !model->decals || !projectDecal(*model->decals, model->body, op, &projected)) return;
     const int rootLod = projected.firstLod;
     const int endLod = rootLod + static_cast<int>(projected.meshes.size());
 

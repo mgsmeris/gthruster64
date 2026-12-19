@@ -3,6 +3,7 @@ rem Builds the texture library's test (obj\texturetest.exe) from render\textures
 rem Run it with "obj\texturetest.exe" afterwards; pass --asan to this script to build with AddressSanitizer into obj\texturetest-asan.exe.
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0build-stream.cmd" dll || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\tex mkdir obj\tex

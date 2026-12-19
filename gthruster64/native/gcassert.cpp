@@ -13,5 +13,5 @@
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    return gcstab::AssertTests() + gcworkertest::Test(60000) ? 1 : 0;
+    return gcstab::AssertTests() + gcworkertest::Test(60000) + gcworkertest::TwoStates(100) ? 1 : 0;
 }

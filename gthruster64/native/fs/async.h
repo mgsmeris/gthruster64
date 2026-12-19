@@ -1,6 +1,7 @@
-// Asynchronous reads: the AsyncReadMultiple family. A request is resolved and issued by a small pool of
-// worker threads, reads run as overlapped I/O, and the completions come back on the same pool, which
-// calls the request's callback. One engine serves the whole process (the completion port is global).
+// Asynchronous reads: the AsyncReadMultiple family, served on top of g64stream.dll. A request becomes a stream read
+// that names its file through this file system's resolver (search paths, packs, preload data); the stream queues it
+// by priority, reads it and calls back, and the callback of the caller runs on the stream's completion thread.
+// Writes run as stream tasks.
 //
 // Status values and the request flags keep the stock semantics: flag 1 (alloc, caller frees) and
 // flag 5 (the same, finished before AsyncReadMultiple returns) are what the model loader sends.
@@ -11,16 +12,15 @@
 
 #include <atomic>
 #include <cstdint>
-#include <mutex>
-#include <string>
 #include <memory>
-#include <unordered_set>
+#include <string>
 #include <vector>
 
 namespace g64fs {
 
 // Buffers handed out for AllocOptimalReadBuffer and for async reads that allocate. The alignment suits
-// unbuffered reads on 4K-sector disks.
+// unbuffered reads on 4K-sector disks. They come from g64stream.dll, which frees them too, so a buffer can cross
+// the DLLs of ours that share the stream.
 void* allocateReadBuffer(size_t bytes);
 void freeReadBuffer(void* buffer);
 
@@ -37,7 +37,7 @@ struct WriteTask {
 };
 
 // One request. Handed to the caller as FSAsyncControl_t; the caller releases it with AsyncRelease.
-class AsyncJob : public OVERLAPPED {
+class AsyncJob {
 public:
     AsyncJob(AsyncEngine& engine, const FileAsyncRequest& request);
     ~AsyncJob();
@@ -49,35 +49,20 @@ private:
     friend class AsyncEngine;
 
     AsyncEngine& engine_;
-    std::atomic<int> references_{1};   // held by whoever runs the job until it finishes
-    std::atomic<AsyncStatus> status_{AsyncStatus::Pending};
-    std::atomic<bool> finished_{false};   // set once the callback has returned; AsyncFinish waits on it
-    // Set by the one thread that runs or aborts the job: a worker, a caller of AsyncFinish that would
-    // otherwise wait for a worker, or AsyncAbort on a job that has not started.
-    std::atomic<bool> claimed_{false};
-    std::atomic<bool> abortRequested_{false};
-    FileAsyncRequest request_;         // the caller's request with its strings and data pointer replaced by ours
+    std::atomic<int> references_{1};   // held by the stream until the caller's callback has returned
+    G64StreamRequest* stream_ = nullptr;
+    FileAsyncRequest request_;         // the caller's request with its strings replaced by ours
     std::string fileName_;
     std::string pathId_;
     bool hasPathId_;
-    std::unique_ptr<WriteTask> write_;   // set for a write: the job writes instead of reading
-    uint64_t sequence_ = 0;
-
-    // Set while the request runs. source_ is published by the store of InProgress to status_.
-    SearchPathPtr keepPackMounted_;
-    IoFile looseFile_;
-    const IoFile* source_ = nullptr;
-    uint64_t sourceOffset_ = 0;
-    size_t sourceLength_ = 0;          // bytes to read from source_, after the part served from preload
-    size_t preloadLength_ = 0;         // bytes already copied from the pack's preload data
+    std::unique_ptr<WriteTask> write_;   // set for a write: the job writes instead of reads
     void* buffer_ = nullptr;
     bool systemBuffer_ = false;        // allocated by allocateReadBuffer; freed with the job unless the caller keeps it
-    int bytesRead_ = 0;
 };
 
 class AsyncEngine {
 public:
-    explicit AsyncEngine(const FileSystem& fileSystem) : fileSystem_(fileSystem) {}
+    explicit AsyncEngine(const FileSystem& fileSystem);
 
     // Queues the request, or runs it before returning when it carries the sync flag. `control`, when not null,
     // receives the job; the caller then owes one release(). Returns Ok when queued, else the error of a request
@@ -92,7 +77,7 @@ public:
     static void setPriority(AsyncJob* job, int priority);
     // Aborts every job that has not finished, and waits for them.
     void abortAll();
-    // While suspended, workers start no queued job; jobs already reading finish.
+    // While suspended, no queued job starts; jobs already reading finish.
     void suspend();
     void resume();
 
@@ -105,34 +90,23 @@ public:
     // Finishes every job whose priority is at least `priority`, as finish(job, true) does for one.
     void finishAll(int priority);
 
+    // The lookup the stream calls for a request by name; other modules of ours (the data cache) read through it too.
+    const G64StreamResolver* resolver() const { return &resolver_; }
+
 private:
     friend class AsyncJob;
 
-    static constexpr int kWorkerCount = 4;
+    static bool resolve(void* context, const char* path, const char* pathId, bool existsOnly, G64StreamSource* out);
+    static void releaseSource(void* context, void* keepAlive);
+    static void* allocateFor(void* context, uint64_t bytes);
+    static void onDone(G64StreamRequest* request, void* context);
+    static int runWrite(void* context, uint64_t* bytes);
 
-    // Workers take two kinds of packets from the completion port: a finished read (an OVERLAPPED, completion
-    // key 0) and a "start the next queued job" token (no OVERLAPPED, the engine's address as the key).
-    static bool runsLater(const AsyncJob* a, const AsyncJob* b);
-    static void startWorkers();
-    static void workerLoop();
-    static void completeRead(AsyncJob& job, DWORD bytes, DWORD error);
-    void startNext();
-    void startRead(AsyncJob& job);
-
-    // Resolves the request, allocates its buffer and copies what the pack keeps in memory. Ok with
-    // `needsRead` false means the job is complete; an error status means it failed.
-    AsyncStatus prepare(AsyncJob& job, bool& needsRead);
-    AsyncStatus runBlocking(AsyncJob& job);
-    AsyncStatus performWrite(AsyncJob& job);
-    AsyncStatus enqueue(AsyncJob* job, AsyncJob** control);
-    void finishJob(AsyncJob& job, AsyncStatus result);
+    AsyncStatus submitJob(AsyncJob* job, AsyncJob** control);
+    AsyncStatus performWrite(AsyncJob& job, uint64_t& bytesWritten);
 
     const FileSystem& fileSystem_;
-    std::mutex mutex_;                         // guards queue_, live_ and nextSequence_
-    std::vector<AsyncJob*> queue_;             // a heap, highest priority first; holds a reference to each job
-    std::unordered_set<AsyncJob*> live_;
-    uint64_t nextSequence_ = 0;
-    bool suspended_ = false;                   // guarded by mutex_
+    G64StreamResolver resolver_;
 };
 
 }   // namespace g64fs

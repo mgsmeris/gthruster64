@@ -18,6 +18,9 @@
 #include "load.h"
 #include "lightprep.h"
 #include "prefetch.h"
+#include "loadframes.h"
+#include "loadsites.h"
+#include "../loadscreen.h"
 #include "LzmaLib.h"
 
 namespace
@@ -1009,6 +1012,760 @@ void TestRealMapNames(const char* mapsDir)
     Check(namesOk, "real maps: model and material names come out as paths");
     Check(issuedOk, "real maps: the prefetcher asks for exactly the materials, and the four files of each model");
 }
+
+// ---- the load screen as frames --------------------------------------------------------------------
+
+// The pacer's policy on a virtual clock: the wait after a frame follows its cost.
+double g_virtualNow;
+double g_frameCost = 8;
+std::vector<double> g_swaps;                 // virtual time of every window update
+int g_stepOfSwap = 0;                        // the step running at the update (index into the run's steps)
+std::vector<int> g_swapSteps;
+
+double VirtualNow() { return g_virtualNow; }
+bool VirtualCanDraw() { return true; }
+bool VirtualDraw()
+{
+    g_virtualNow += g_frameCost;
+    g_swaps.push_back(g_virtualNow);
+    g_swapSteps.push_back(g_stepOfSwap);
+    return true;
+}
+void VirtualPump() { g_virtualNow += 0.2; }
+const loadframes::Env VirtualEnv{ VirtualNow, VirtualCanDraw, nullptr, VirtualDraw, VirtualPump };
+
+void TestPacerPolicy()
+{
+    using loadframes::Pacer;
+    // After a frame of `cost` ms, when is the next one due? Probe by moving the clock.
+    auto nextDueAfter = [](const loadframes::Config& config, double cost)
+    {
+        g_virtualNow = 0;
+        g_frameCost = cost;
+        g_swaps.clear();
+        g_swapSteps.clear();
+        Pacer pacer(VirtualEnv, config);
+        pacer.Begin(0);
+        g_virtualNow = config.minWaitMs;           // first frame is due now
+        pacer.Point();
+        const double end = g_virtualNow;
+        for (double t = end; t < end + 5000; t += 0.5)
+        {
+            g_virtualNow = t;
+            const size_t before = g_swaps.size();
+            pacer.Point();
+            if (g_swaps.size() != before) return t - end;
+        }
+        return -1.0;
+    };
+    bool sparseOk = true;
+    sparseOk &= std::fabs(nextDueAfter(loadframes::SparseConfig, 8) - 200) < 1;
+    sparseOk &= std::fabs(nextDueAfter(loadframes::SparseConfig, 30) - 600) < 5;
+    sparseOk &= std::fabs(nextDueAfter(loadframes::SparseConfig, 100) - 1000) < 1;
+    Check(sparseOk, "the sparse policy waits 200 ms, 20 times a frame's cost, at most 1 s (what the load screen did before)");
+    bool framesOk = true;
+    framesOk &= std::fabs(nextDueAfter(loadframes::FrameConfig, 8) - 40) < 1;
+    framesOk &= std::fabs(nextDueAfter(loadframes::FrameConfig, 30) - 40) < 1;
+    framesOk &= std::fabs(nextDueAfter(loadframes::FrameConfig, 45) - 45) < 1;
+    framesOk &= std::fabs(nextDueAfter(loadframes::FrameConfig, 100) - 60) < 1;
+    Check(framesOk, "the frame policy waits 40 ms, the frame's own cost when that is more, at most 60 ms");
+
+    // A frame the renderer cannot take is tried again at the next point, not skipped.
+    static bool canDraw;
+    canDraw = false;
+    loadframes::Env env = VirtualEnv;
+    env.canDraw = [] { return canDraw; };
+    g_virtualNow = 1000;
+    g_swaps.clear();
+    Pacer pacer(env, loadframes::FrameConfig);
+    pacer.Begin(0);
+    pacer.Point();
+    const bool notYet = g_swaps.empty();
+    canDraw = true;
+    pacer.Point();
+    Check(notYet && g_swaps.size() == 1, "inside a material system frame a due frame waits for the next point");
+}
+
+// A step of the simulated join: what it costs, how long an item is between two points of the load, and which
+// points exist in it.
+enum class Points
+{
+    Hooked,        // the module's own points reach the loop at every item (log lines, Lua files, materials, surfaces)
+    CallSites,     // only the call sites of engine/loadsites.h (load_frames)
+    None,          // one item the module cannot split
+};
+struct SimStep
+{
+    const char* name;
+    double totalMs;
+    double itemMs;          // mean cost of an item
+    double maxItemMs;       // longest item
+    Points points;
+    bool engineRepaints;    // the engine draws by itself every table wait (the string tables)
+};
+
+// The join of 16 Dec 2026, rp_paralake_city_v6 on a server, 23 s (gthruster64-dll.log of that day): PrecacheLighting 5.8 s,
+// materials 2.2 s, displacements 0.9 s, cubemaps 0.6 s, 594 Lua files in 0.6 s, 3661 models, 6 material reloads. Steps the log
+// does not time (the many small Mod_Load steps, the string tables) are filled in to the total; their longest item is an
+// assumption, 30 ms (the log lists no step between 0.6 s and the small ones). "Lua hooks" is the time after the material reload up to the
+// next log line (0.6 to 0.7 s in every load of that day): Lua running the gamemode's and addons' hooks in single calls.
+const SimStep JoinSteps[] = {
+    { "signon: server info, string tables, downloads",       3600, 4,    30,   Points::Hooked, true },
+    { "model precache (3661 models)",                         4200, 1.1,  30,   Points::Hooked, false },
+    { "Map_LoadModel: about 30 Mod_Load steps",               1500, 25,   30,   Points::Hooked, false },
+    { "CollisionBSPData_LoadDispInfo",                         920, 0.4,  3,    Points::CallSites, false },
+    { "Mod_LoadCubemapSamples",                                650, 3,    20,   Points::CallSites, false },
+    { "RecomputeSurfaceFlags",                                1200, 0.5,  25,   Points::Hooked, false },
+    { "CStaticPropMgr::PrecacheLighting",                     5800, 1.9,  30,   Points::CallSites, false },
+    { "materials: load all in use",                           2300, 0.6,  30,   Points::Hooked, false },
+    { "client Lua (594 files)",                                600, 1.0,  30,   Points::Hooked, false },
+    { "Lua hooks after the material load",                     700, 700,  700,  Points::None, false },
+};
+constexpr int LuaHooksStep = 9;
+
+struct SimResult
+{
+    double totalMs = 0, frameMs = 0, longestGap = 0, longestGapOutsideLuaHooks = 0, tableGapMs = 0;
+    int longestGapStep = 0;
+    uint32_t frames = 0;
+    std::vector<float> progress;      // the load graph's value at every frame
+    bool progressRises = true;
+};
+
+SimResult RunJoin(const loadframes::Config& config, bool callSites, double frameCost, double tableWaitMs, bool withProgress)
+{
+    g_virtualNow = 0;
+    g_frameCost = frameCost;
+    g_swaps.clear();
+    g_swapSteps.clear();
+    loadframes::Pacer pacer(VirtualEnv, config);
+    pacer.Begin(0);
+
+    FakeCore fake(1);
+    g_fake = &fake;
+    G64Core core = MakeCore();
+    load::Journey journey(core, IsGameThread, Clock);
+    std::vector<uint64_t> keys;
+    std::vector<float> ends;
+    float planned = 0;
+    for (const SimStep& s : JoinSteps) { planned += static_cast<float>(s.totalMs); keys.push_back(keys.size() + 1); ends.push_back(planned); }
+    if (withProgress) journey.Plan(keys.data(), ends.data(), keys.size(), planned);
+
+    std::mt19937 rng(42);
+    std::lognormal_distribution<double> spread(0.0, 0.7);
+    SimResult result;
+    float lastProgress = 0;
+    double lastEngineRepaint = 0;
+    auto note = [&]
+    {
+        if (!withProgress) return;
+        const float p = journey.Progress(g_virtualNow);
+        result.progress.push_back(p);
+        if (p < lastProgress) result.progressRises = false;
+        lastProgress = p;
+    };
+    int stepIndex = 0;
+    for (const SimStep& step : JoinSteps)
+    {
+        g_stepOfSwap = stepIndex;
+        const bool point = step.points == Points::Hooked || (step.points == Points::CallSites && callSites);
+        std::vector<double> items;
+        double sum = 0;
+        for (double left = step.totalMs; left > 0;)
+        {
+            double cost = (std::min)(step.itemMs * spread(rng), step.maxItemMs);
+            if (cost <= 0) cost = 0.01;
+            cost = (std::min)(cost, left);
+            items.push_back(cost);
+            left -= cost;
+            sum += cost;
+        }
+        for (double cost : items)
+        {
+            g_virtualNow += cost;
+            if (step.engineRepaints && g_virtualNow - lastEngineRepaint >= tableWaitMs)
+            {
+                g_virtualNow += frameCost;                   // the engine's own repaint between string table entries
+                g_swaps.push_back(g_virtualNow);
+                g_swapSteps.push_back(stepIndex);
+                lastEngineRepaint = g_virtualNow;
+            }
+            if (point && pacer.Point()) note();
+        }
+        if (pacer.Point()) note();                           // the log line that begins the next step
+        if (withProgress) journey.Reached(keys[stepIndex], g_virtualNow);
+        stepIndex++;
+    }
+    pacer.Point();
+    if (withProgress) journey.Complete(g_virtualNow);
+    note();
+    result.totalMs = g_virtualNow;
+    result.frames = pacer.GetStats().frames;
+    result.frameMs = pacer.GetStats().frameMs;
+
+    double previous = 0;
+    for (size_t i = 0; i < g_swaps.size(); i++)
+    {
+        const double gap = g_swaps[i] - previous;
+        previous = g_swaps[i];
+        if (gap > result.longestGap) { result.longestGap = gap; result.longestGapStep = g_swapSteps[i]; }
+        if (g_swapSteps[i] != LuaHooksStep && gap > result.longestGapOutsideLuaHooks) result.longestGapOutsideLuaHooks = gap;
+    }
+    const double tail = g_virtualNow - previous;
+    if (tail > result.longestGap) { result.longestGap = tail; result.longestGapStep = static_cast<int>(std::size(JoinSteps)) - 1; }
+    return result;
+}
+
+void TestJoinFrameGaps()
+{
+    const SimResult stock = RunJoin(loadframes::SparseConfig, false, 8, 200, false);
+    const SimResult framesOnly = RunJoin(loadframes::FrameConfig, false, 8, 50, false);
+    const SimResult withSites = RunJoin(loadframes::FrameConfig, true, 8, 50, true);
+    printf("      longest time between window updates over the simulated 23 s join (frame cost 8 ms):\n");
+    printf("        points as before (every 200 ms):          %6.0f ms in \"%s\", %u frames\n", stock.longestGap, JoinSteps[stock.longestGapStep].name, stock.frames);
+    printf("        every 40 ms, existing points only:        %6.0f ms in \"%s\"\n", framesOnly.longestGap, JoinSteps[framesOnly.longestGapStep].name);
+    printf("        every 40 ms, with the call sites:         %6.0f ms in \"%s\"; outside the Lua hooks %.0f ms, %u frames, %.1f%% of the load in frames\n",
+           withSites.longestGap, JoinSteps[withSites.longestGapStep].name, withSites.longestGapOutsideLuaHooks, withSites.frames, 100 * withSites.frameMs / withSites.totalMs);
+    Check(stock.longestGap > 5000 && std::strstr(JoinSteps[stock.longestGapStep].name, "PrecacheLighting"), "the simulation reproduces the load log: the longest time without a window update is PrecacheLighting, over 5 s");
+    Check(framesOnly.longestGap > 5000, "frames every 40 ms at the existing points alone still leave PrecacheLighting without one");
+    Check(withSites.longestGapOutsideLuaHooks < 100, "with the call sites, no gap between two window updates reaches 100 ms outside the single Lua calls after the material reload");
+    Check(withSites.longestGapStep == LuaHooksStep && withSites.longestGap > 600 && withSites.longestGap < 800,
+          "what stays: the 0.7 s of Lua hooks after the material reload is one step of Lua calls, the longest gap that is left");
+    Check(withSites.frames > 300 && withSites.frameMs / withSites.totalMs < 0.30, "the frames take under 30% of a load whose frame costs 8 ms");
+
+    bool underHundred = true;
+    for (double cost : { 4.0, 8.0, 16.0, 24.0 })
+    {
+        const SimResult r = RunJoin(loadframes::FrameConfig, true, cost, 50, false);
+        underHundred &= r.longestGapOutsideLuaHooks < 100;
+    }
+    Check(underHundred, "the same holds for frames that cost 4, 8, 16 and 24 ms (the browser's picture raised it to 30 ms in one measurement)");
+    const SimResult heavy = RunJoin(loadframes::FrameConfig, true, 40, 50, false);
+    printf("        frame cost 40 ms (all of the browser's picture): %.0f ms outside the Lua hooks, %.1f%% of the load in frames\n",
+           heavy.longestGapOutsideLuaHooks, 100 * heavy.frameMs / heavy.totalMs);
+    Check(heavy.longestGapOutsideLuaHooks < 150 && heavy.frameMs / heavy.totalMs < 0.55, "a frame of 40 ms is held to half of the load and a gap under 150 ms");
+
+    const SimResult same = RunJoin(loadframes::FrameConfig, true, 8, 50, true);
+    Check(same.longestGap == withSites.longestGap && same.frames == withSites.frames, "the simulation is deterministic");
+    bool grew = withSites.progressRises && withSites.progress.size() >= 300 && withSites.progress.back() == 1.0f;
+    Check(grew, "the bar's value from the load's steps never falls over the 300 or more frames of the join and ends at 1");
+    int distinct = 0;
+    for (size_t i = 1; i < withSites.progress.size(); i++) distinct += withSites.progress[i] > withSites.progress[i - 1];
+    Check(distinct > 100, "the value moves from frame to frame inside the long steps, not only at their ends");
+}
+
+// ---- no frame inside a frame ----------------------------------------------------------------------
+
+struct WindowCounts
+{
+    int close = 0, system = 0, caption = 0, paint = 0, keys = 0, mouse = 0, refusedNested = 0, depth = 0, maxDepth = 0;
+};
+WindowCounts g_window;
+loadframes::Pacer* g_windowPacer;
+
+LRESULT CALLBACK CountingProc(HWND wnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    auto nested = [&]
+    {
+        g_window.depth++;
+        g_window.maxDepth = (std::max)(g_window.maxDepth, g_window.depth);
+        if (g_windowPacer && !g_windowPacer->Point()) g_window.refusedNested++;   // the engine's window procedure leads to a point of the load
+        g_window.depth--;
+    };
+    switch (msg)
+    {
+    case WM_CLOSE: g_window.close++; nested(); return 0;
+    case WM_SYSCOMMAND: g_window.system++; nested(); return 0;
+    case WM_NCMOUSEMOVE: g_window.caption++; nested(); return 0;
+    case WM_PAINT: { g_window.paint++; nested(); PAINTSTRUCT ps; BeginPaint(wnd, &ps); EndPaint(wnd, &ps); return 0; }
+    case WM_KEYDOWN: case WM_CHAR: g_window.keys++; return 0;
+    case WM_MOUSEMOVE: g_window.mouse++; return 0;
+    }
+    return DefWindowProcW(wnd, msg, wParam, lParam);
+}
+
+HWND MakeWindow(const wchar_t* className)
+{
+    WNDCLASSW c{};
+    c.lpfnWndProc = CountingProc;
+    c.lpszClassName = className;
+    c.hInstance = GetModuleHandleW(nullptr);
+    RegisterClassW(&c);
+    return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, className, L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, c.hInstance, nullptr);
+}
+
+void DrainQueue()
+{
+    MSG m;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {}
+}
+
+bool g_dispatch = true;
+int g_drawn;
+bool CountingDraw() { g_drawn++; return true; }
+void WindowPump() { loadframes::PumpWindowMessages(g_dispatch); }
+
+void TestPumpAndReentrancy()
+{
+    DrainQueue();
+    HWND wnd = MakeWindow(L"gtFramesA");
+    g_window = {};
+    g_drawn = 0;
+    loadframes::Env env{ NowMs, [] { return true; }, nullptr, CountingDraw, WindowPump };
+    loadframes::Pacer pacer(env, loadframes::Config{ 0, 0, 0.5 });
+    g_windowPacer = &pacer;
+    pacer.Begin(NowMs());
+    g_dispatch = true;
+    PostMessageW(wnd, WM_CLOSE, 0, 0);
+    PostMessageW(wnd, WM_SYSCOMMAND, SC_MOUSEMENU, 0);
+    PostMessageW(wnd, WM_NCMOUSEMOVE, HTCAPTION, 0);
+    PostMessageW(wnd, WM_KEYDOWN, 'A', 0);
+    PostMessageW(wnd, WM_CHAR, 'a', 0);
+    PostMessageW(wnd, WM_MOUSEMOVE, 0, 0);
+    PostQuitMessage(7);
+    InvalidateRect(wnd, nullptr, FALSE);
+    ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    const bool drawn = pacer.Point();
+    g_windowPacer = nullptr;
+    Check(drawn && g_drawn == 1, "one frame is drawn for a point whose pump dispatches several messages");
+    Check(g_window.close == 1 && g_window.system == 1 && g_window.caption == 1, "the pump dispatches close, system menu and caption messages");
+    Check(g_window.keys == 0 && g_window.mouse == 0, "keys and the mouse inside the window stay in the queue for the engine's loop");
+    MSG m;
+    Check(PeekMessageW(&m, wnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && PeekMessageW(&m, wnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) &&
+              PeekMessageW(&m, wnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE),
+          "the keys, the character and the mouse move are still waiting");
+    bool quitWaits = false;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) quitWaits |= m.message == WM_QUIT && m.wParam == 7;   // after the keys: WM_QUIT comes last
+    Check(quitWaits, "the quit request is not taken either");
+    Check(g_window.refusedNested == g_window.close + g_window.system + g_window.caption + g_window.paint && g_window.maxDepth == 1 &&
+              pacer.GetStats().refused == static_cast<uint32_t>(g_window.refusedNested) && pacer.GetStats().frames == 1,
+          "a point reached from a message the pump dispatched is refused: no frame inside a frame");
+    Check(!pacer.InFrame(), "the pacer is free again after the frame");
+
+    // With dispatch off the queue is only looked at.
+    g_window = {};
+    PostMessageW(wnd, WM_CLOSE, 0, 0);
+    g_dispatch = false;
+    pacer.Begin(NowMs());
+    pacer.Point();
+    Check(g_window.close == 0 && PeekMessageW(&m, wnd, WM_CLOSE, WM_CLOSE, PM_NOREMOVE), "without dispatch the close request is left alone");
+    DestroyWindow(wnd);
+    DrainQueue();
+    UnregisterClassW(L"gtFramesA", GetModuleHandleW(nullptr));
+}
+
+// A thread with a window that is never asked for its messages is "not responding" after 5 s; with the pump called
+// between frames it is not. Both run side by side so the test takes one wait.
+struct HungProbe
+{
+    std::atomic<HWND> wnd{ nullptr };
+    std::atomic<bool> stop{ false };
+    bool pumping = false;
+    const wchar_t* name = L"";
+};
+
+void HungWindowThread(HungProbe* p)
+{
+    HWND wnd = MakeWindow(p->name);
+    ShowWindow(wnd, SW_SHOWNOACTIVATE);
+    MSG m;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    p->wnd = wnd;
+    while (!p->stop)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));     // a frame of a long load: the thread is busy between points
+        if (p->pumping) loadframes::PumpWindowMessages(true);
+    }
+    DestroyWindow(wnd);
+    UnregisterClassW(p->name, GetModuleHandleW(nullptr));
+}
+
+void TestNotResponding()
+{
+    HungProbe silent, pumped;
+    silent.name = L"gtFramesSilent";
+    pumped.name = L"gtFramesPumped";
+    pumped.pumping = true;
+    std::thread a(HungWindowThread, &silent), b(HungWindowThread, &pumped);
+    bool silentHung = false, pumpedHung = false;
+    for (int i = 0; i < 70; i++)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (silent.wnd && IsHungAppWindow(silent.wnd)) silentHung = true;
+        if (pumped.wnd && IsHungAppWindow(pumped.wnd)) pumpedHung = true;
+    }
+    silent.stop = pumped.stop = true;
+    a.join();
+    b.join();
+    Check(silentHung, "a window whose thread never looks at its queue is marked \"not responding\" within 7 s (the test can tell)");
+    Check(!pumpedHung, "a thread that pumps every 90 ms is never marked \"not responding\" over 7 s");
+}
+
+// ---- the Lua rule, cancel and disconnect ----------------------------------------------------------
+
+struct LuaState
+{
+    std::atomic<int> inside{ 0 };
+    std::atomic<int> most{ 0 };
+    std::atomic<bool> otherThread{ false };
+    void Enter()
+    {
+        if (!IsGameThread()) otherThread = true;
+        const int now = ++inside;
+        int seen = most.load();
+        while (now > seen && !most.compare_exchange_weak(seen, now)) {}
+    }
+    void Leave() { --inside; }
+};
+LuaState g_lua;
+std::atomic<int> g_luaFiles{ 0 }, g_workerJobs{ 0 };
+std::atomic<int> g_framesInLua{ 0 };
+
+void WorkerJob(void*) { std::this_thread::sleep_for(std::chrono::microseconds(300)); g_workerJobs++; }
+void LuaFileNode(void*)
+{
+    g_lua.Enter();
+    std::this_thread::sleep_for(std::chrono::microseconds(400));
+    g_luaFiles++;
+    g_lua.Leave();
+}
+
+load::Graph* g_frameGraph;
+std::atomic<int> g_framesDrawn{ 0 }, g_framesOffThread{ 0 };
+void PumpFrameGraph() { g_frameGraph->Pump(1.0); }
+bool RecordingDraw()
+{
+    if (!IsGameThread()) g_framesOffThread++;
+    if (g_lua.inside.load()) g_framesInLua++;
+    g_framesDrawn++;
+    return true;
+}
+const loadframes::Env GraphEnv{ NowMs, [] { return true; }, PumpFrameGraph, RecordingDraw, nullptr };
+const loadframes::Config EveryPoint{ 0, 0, 0.5 };
+
+void ResetLuaCounters()
+{
+    g_lua.inside = 0;
+    g_lua.most = 0;
+    g_lua.otherThread = false;
+    g_luaFiles = g_workerJobs = g_framesInLua = g_framesDrawn = g_framesOffThread = 0;
+}
+
+void TestLuaRule()
+{
+    ResetLuaCounters();
+    FakeCore fake(4);
+    g_fake = &fake;
+    G64Core core = MakeCore();
+    load::Graph graph(core, IsGameThread, Clock);
+    g_frameGraph = &graph;
+    constexpr int Files = 40;
+    std::vector<load::NodeId> reads, files;
+    for (int i = 0; i < Files; i++) reads.push_back(graph.Add("file read", load::Where::Worker, 1, WorkerJob, nullptr));
+    for (int i = 0; i < Files; i++)
+    {
+        files.push_back(graph.Add("Lua file", load::Where::Game, 1, LuaFileNode, nullptr));
+        graph.After(files[i], reads[i]);
+        if (i) graph.After(files[i], files[i - 1]);
+    }
+    loadframes::Pacer pacer(GraphEnv, EveryPoint);
+    pacer.Begin(NowMs());
+    graph.Start();
+    const double giveUp = NowMs() + 10000;
+    while (!graph.Done() && NowMs() < giveUp)
+    {
+        pacer.Point();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    graph.Drain();
+    Check(graph.Done() && g_luaFiles == Files && g_workerJobs == Files, "the frames' steps run the whole graph: every file read on workers, every Lua file on the game thread");
+    Check(g_lua.most == 1 && !g_lua.otherThread, "never two threads in Lua, and no worker enters it (40 files read on 4 workers while frames are drawn)");
+    Check(g_framesOffThread == 0 && g_framesDrawn > 10 && g_framesInLua == 0, "every frame is on the game thread, and none starts while a Lua file of the graph runs");
+
+    // The hook between Lua files of the engine's own loader: a point reached by the game thread while it is inside Lua.
+    ResetLuaCounters();
+    loadframes::Pacer hooked(loadframes::Env{ NowMs, [] { return true; }, nullptr, RecordingDraw, nullptr }, EveryPoint);
+    hooked.Begin(NowMs());
+    std::atomic<bool> stop{ false };
+    std::thread background([&]
+    {
+        while (!stop)
+        {
+            WorkerJob(nullptr);                            // worker threads of the load keep running
+        }
+    });
+    for (int i = 0; i < 60; i++)
+    {
+        g_lua.Enter();                                     // FindAndRunScript, then include() of a file inside it
+        hooked.Point();
+        g_lua.Leave();
+        hooked.Point();                                    // between two files
+    }
+    stop = true;
+    background.join();
+    Check(g_framesDrawn >= 100 && g_framesInLua >= 50 && g_framesOffThread == 0 && g_lua.most == 1 && !g_lua.otherThread,
+          "frames at the points of the loader's own hook (inside Lua on the game thread, and between files) stay on that one thread");
+}
+
+void TestCancelDuringFrames()
+{
+    std::mt19937 rng(5);
+    bool clean = true, noHang = true, valueKept = true;
+    for (int trial = 0; trial < 30; trial++)
+    {
+        ResetLuaCounters();
+        FakeCore fake(3);
+        g_fake = &fake;
+        G64Core core = MakeCore();
+        load::Graph graph(core, IsGameThread, Clock);
+        g_frameGraph = &graph;
+        std::vector<load::NodeId> nodes;
+        for (int i = 0; i < 50; i++)
+        {
+            const bool lua = i % 3 == 0;
+            nodes.push_back(graph.Add("node", lua ? load::Where::Game : load::Where::Worker, 1, lua ? LuaFileNode : WorkerJob, nullptr));
+            if (i && rng() % 2) graph.After(nodes[i], nodes[rng() % i]);
+        }
+        loadframes::Pacer pacer(GraphEnv, EveryPoint);
+        pacer.Begin(NowMs());
+        graph.Start();
+        const int cancelAt = static_cast<int>(rng() % 40);
+        int iteration = 0;
+        bool disconnected = false;
+        float before = 0;
+        const double giveUp = NowMs() + 5000;
+        while (!graph.Done())
+        {
+            if (NowMs() > giveUp) { noHang = false; break; }
+            pacer.Point();
+            if (!disconnected && iteration++ == cancelAt)
+            {
+                before = graph.Progress();
+                if (trial % 2) graph.Cancel();                                     // the game thread's own disconnect
+                else std::thread([&graph] { graph.Cancel(); }).join();            // the network thread's
+                disconnected = true;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        graph.Drain();
+        clean &= graph.Done() && !pacer.InFrame() && g_lua.inside == 0 && g_lua.most <= 1 && !g_lua.otherThread && g_framesOffThread == 0;
+        valueKept &= graph.Progress() >= before && graph.Progress() <= 1.0f;
+        pacer.Point();                                                              // a stray point after the end still works
+        clean &= !pacer.InFrame();
+    }
+    Check(noHang, "a disconnect at a random frame (30 loads, from the game thread and from another thread) lets the graph drain: no hang");
+    Check(clean, "after a disconnect no job is running, the pacer is free, no thread is in Lua, every frame was on the game thread");
+    Check(valueKept, "the progress value does not fall or pass 1 on a disconnect");
+}
+
+// ---- the call sites: a tick in front of a call, nothing else changed ---------------------------------
+
+int g_siteTicks;
+double g_siteClobber;
+void SiteTick(ticksite::Site* site)
+{
+    site->reached++;
+    g_siteTicks++;
+    volatile double a = 1, b = 2, c = 3, d = 4, e = 5, f = 6;     // the tick may use every volatile register
+    for (int i = 0; i < 50; i++) { a = a * b + c; b = b * d - e; c = c + f / (a + 1.5); d = d + e * f; e = e - 0.25; f = f * 1.01; }
+    g_siteClobber = a + b + c + d + e + f;
+    char buffer[512];
+    memset(buffer, 0x5A, sizeof buffer);
+}
+
+// Machine code of a small fake engine, checked with a disassembler:
+//   Target: rax = a + b + stack argument + int(xmm2) + 100 * int(xmm3)
+//   Direct: copies the stack argument and calls Target (the call is the site)
+//   Virtual: mov rax, [rcx]; call [rax+0D0h] (the site); VirtualTarget: rax = rcx + 1234h
+const unsigned char TargetCode[] = { 0x48, 0x8D, 0x04, 0x11, 0x48, 0x03, 0x44, 0x24, 0x28, 0xF2, 0x4C, 0x0F, 0x2C, 0xD2, 0x4C, 0x01, 0xD0,
+                                     0xF2, 0x4C, 0x0F, 0x2C, 0xD3, 0x4D, 0x6B, 0xD2, 0x64, 0x4C, 0x01, 0xD0, 0xC3 };
+const unsigned char DirectCode[] = { 0x48, 0x83, 0xEC, 0x38, 0x4C, 0x8B, 0x54, 0x24, 0x60, 0x4C, 0x89, 0x54, 0x24, 0x20, 0xE8, 0, 0, 0, 0,
+                                     0x48, 0x83, 0xC4, 0x38, 0xC3 };
+const unsigned char VirtualCode[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0xD0, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+const unsigned char VirtualTargetCode[] = { 0x48, 0x8D, 0x81, 0x34, 0x12, 0x00, 0x00, 0xC3 };
+constexpr size_t TargetRva = 0x100, VirtualTargetRva = 0x200, VirtualRva = 0x300, DirectRva = 0x400;
+constexpr size_t VirtualSite = VirtualRva + 7, DirectSite = DirectRva + 14;
+
+using DirectFn = long long (*)(long long, long long, double, double, long long);
+using VirtualFn = long long (*)(void*);
+
+void TestTickSites()
+{
+    unsigned char* module = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!module) { Check(false, "memory for the fake module"); return; }
+    memcpy(module + TargetRva, TargetCode, sizeof TargetCode);
+    memcpy(module + VirtualTargetRva, VirtualTargetCode, sizeof VirtualTargetCode);
+    memcpy(module + VirtualRva, VirtualCode, sizeof VirtualCode);
+    memcpy(module + DirectRva, DirectCode, sizeof DirectCode);
+    const int32_t rel = static_cast<int32_t>(TargetRva) - static_cast<int32_t>(DirectSite + 5);
+    memcpy(module + DirectSite + 1, &rel, sizeof rel);
+    void* vtable[0x100 / 8]{};
+    vtable[0xD0 / 8] = module + VirtualTargetRva;
+    void* objectBody = vtable;
+    void* object = &objectBody;                      // an object whose first word is its vtable
+
+    const ticksite::CallSite sites[2] = {
+        { "virtual", VirtualSite, ticksite::Kind::VirtualCall, 0xD0, 0, { VirtualRva, sizeof VirtualCode, enginepatch::Fnv1a(module + VirtualRva, sizeof VirtualCode) } },
+        { "direct", DirectSite, ticksite::Kind::Call, 0, TargetRva, { DirectRva, sizeof DirectCode, enginepatch::Fnv1a(module + DirectRva, sizeof DirectCode) } },
+    };
+    auto direct = reinterpret_cast<DirectFn>(module + DirectRva);
+    auto virt = reinterpret_cast<VirtualFn>(module + VirtualRva);
+    const long long wantDirect = 3 + 4 + 10 + 1 + 200, wantVirtual = reinterpret_cast<long long>(object) + 0x1234;
+    Check(direct(3, 4, 1.5, 2.5, 10) == wantDirect && virt(object) == wantVirtual && g_siteTicks == 0, "the fake engine functions work before they are patched");
+    Check(!ticksite::CheckSite(module, sites[0]) && !ticksite::CheckSite(module, sites[1]), "both call shapes are recognised");
+
+    unsigned char before[0x500];
+    memcpy(before, module, sizeof before);
+    ticksite::CallSite wrongHash = sites[0];
+    wrongHash.function.hash ^= 1;
+    ticksite::CallSite wrongShape = sites[0];
+    wrongShape.kind = ticksite::Kind::Call;
+    wrongShape.targetRva = VirtualTargetRva;
+    ticksite::Patches refused;
+    Check(refused.Apply(module, &wrongHash, 1, SiteTick) && refused.Apply(module, &wrongShape, 1, SiteTick) && !memcmp(before, module, sizeof before) && !refused.Count(),
+          "a site whose function hash or shape differs is refused and nothing is written");
+
+    ticksite::Patches patches;
+    const char* why = patches.Apply(module, sites, 2, SiteTick);
+    Check(!why && patches.Count() == 2 && patches.Apply(module, sites, 2, SiteTick), "the sites are patched once");
+    Check(module[VirtualSite] == 0xE8 && module[VirtualSite + 5] == 0x90 && module[DirectSite] == 0xE8, "the virtual call becomes a call and a nop, the direct call keeps its opcode");
+    const long long gotDirect = direct(3, 4, 1.5, 2.5, 10), gotVirtual = virt(object);
+    Check(gotDirect == wantDirect, "a patched direct call passes both integer registers, both xmm arguments and the stack argument, and returns the same");
+    Check(gotVirtual == wantVirtual, "a patched virtual call reaches the same function through the same vtable slot with the same object");
+    Check(g_siteTicks == 2 && patches.Reached(0) == 1 && patches.Reached(1) == 1, "each call ran its tick once, in front of the call");
+    bool repeat = true;
+    for (int i = 0; i < 1000; i++) repeat &= direct(i, 2 * i, i * 0.5, 3.5, i + 7) == i + 2 * i + i + 7 + static_cast<long long>(i * 0.5) + 300 && virt(object) == wantVirtual;
+    Check(repeat && g_siteTicks == 2002, "a thousand calls with different arguments give the same results as the engine's code");
+
+    patches.Revert();
+    Check(!memcmp(before, module, sizeof before) && !patches.Count(), "reverting puts back every original byte");
+    const int ticks = g_siteTicks;
+    Check(direct(3, 4, 1.5, 2.5, 10) == wantDirect && virt(object) == wantVirtual && g_siteTicks == ticks, "after the revert the calls run without a tick");
+    VirtualFree(module, 0, MEM_RELEASE);
+}
+
+// ---- the real binaries: sites ---------------------------------------------------------------------
+
+// Applies the base relocations so the vtables of a module read from disk hold addresses of the copy.
+void Relocate(std::vector<uint8_t>& image)
+{
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image.data());
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image.data() + dos->e_lfanew);
+    const int64_t delta = reinterpret_cast<int64_t>(image.data()) - static_cast<int64_t>(nt->OptionalHeader.ImageBase);
+    const IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    for (DWORD at = 0; at + sizeof(IMAGE_BASE_RELOCATION) <= dir.Size;)
+    {
+        auto block = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(image.data() + dir.VirtualAddress + at);
+        if (block->SizeOfBlock < sizeof *block) break;
+        auto entry = reinterpret_cast<const uint16_t*>(block + 1);
+        for (DWORD i = 0; i < (block->SizeOfBlock - sizeof *block) / 2; i++)
+            if ((entry[i] >> 12) == IMAGE_REL_BASED_DIR64)
+                *reinterpret_cast<int64_t*>(image.data() + block->VirtualAddress + (entry[i] & 0xFFF)) += delta;
+        at += block->SizeOfBlock;
+    }
+}
+
+std::vector<uint8_t> LoadRelocated(const std::string& path)
+{
+    auto file = ReadFileBytes(path.c_str());
+    if (file.empty()) return file;
+    auto image = MapImage(file);
+    Relocate(image);
+    return image;
+}
+
+bool ContainsRva(const enginepatch::FunctionSite& f, size_t rva) { return rva >= f.rva && rva < f.rva + f.size; }
+
+void TestRealSites(const std::string& binDir, const std::string& gameBinDir)
+{
+    auto engine = LoadRelocated(binDir + "engine.dll");
+    auto materials = LoadRelocated(binDir + "materialsystem.dll");
+    auto luaShared = LoadRelocated(gameBinDir + "lua_shared.dll");
+    auto client = LoadRelocated(gameBinDir + "client.dll");
+    if (engine.empty() || materials.empty() || luaShared.empty() || client.empty()) { printf("skip  the game's modules were not found in %s\n", binDir.c_str()); return; }
+
+    // the call sites of the long loops
+    bool sitesOk = true, inside = true, distinct = true;
+    for (const auto& site : loadsites::Sites)
+    {
+        const char* why = ticksite::CheckSite(engine.data(), site);
+        if (why) printf("      %s: %s\n", site.name, why);
+        sitesOk &= !why;
+        inside &= ContainsRva(site.function, site.rva);
+    }
+    for (size_t i = 0; i < loadsites::SiteCount; i++)
+        for (size_t j = i + 1; j < loadsites::SiteCount; j++) distinct &= loadsites::Sites[i].rva != loadsites::Sites[j].rva;
+    Check(sitesOk, "the call sites of the long loops match engine.dll on disk (whole function hashes, call shapes)");
+    Check(inside && distinct, "each call is inside the function that was hashed, and the sites differ");
+    bool refused = true;
+    for (size_t i = 0; i < loadsites::SiteCount; i++)
+    {
+        auto changed = engine;
+        changed[loadsites::Sites[i].function.rva + loadsites::Sites[i].function.size / 2] ^= 4;
+        refused &= ticksite::CheckSite(changed.data(), loadsites::Sites[i]) != nullptr;
+    }
+    Check(refused, "a changed byte anywhere in one of those functions refuses its site");
+
+    // the stub of every site fits in the code the patch replaces: the call was 5 or 6 bytes and the next instruction starts after it
+    bool lengths = true;
+    for (const auto& site : loadsites::Sites)
+    {
+        unsigned char patched[6];
+        const size_t n = ticksite::PatchedCall(site, engine.data() + site.rva, engine.data() + site.rva + 0x1000, patched);
+        lengths &= n == (site.kind == ticksite::Kind::Call ? 5u : 6u) && patched[0] == 0xE8;
+    }
+    Check(lengths, "a patched call replaces exactly the bytes of the engine's call (5 for a direct call, 6 for a virtual one)");
+
+    // the engine's other load points, as before, now against the files on disk
+    unsigned char* en = engine.data();
+    void* stockLog = *reinterpret_cast<void**>(en + loadscreen::RvaLogSlot);
+    const char* why = loadscreen::Check(en, materials.data(), luaShared.data(), stockLog);
+    if (why) printf("      load screen: %s\n", why);
+    Check(!why, "the load screen's hook points (step log, repaint, material loops, Lua loader) match engine.dll, materialsystem.dll and lua_shared.dll on disk");
+    auto brokenEngine = engine;
+    brokenEngine[loadscreen::RvaRenderVGuiOnly + 5] ^= 1;
+    Check(loadscreen::Check(brokenEngine.data(), materials.data(), luaShared.data(), stockLog) != nullptr, "a changed repaint function is refused");
+    auto brokenLua = luaShared;
+    reinterpret_cast<uint64_t*>(brokenLua.data() + loadscreen::RvaLuaVt)[97] ^= 0x10;
+    Check(loadscreen::Check(en, materials.data(), brokenLua.data(), stockLog) != nullptr, "a lua_shared whose loader slot points elsewhere is refused");
+
+    // the functions of the join that the map in docs/engine-load.md names (read only; nothing patches them)
+    const enginepatch::FunctionSite join[] = {
+        { 0xB2950, 0x370, 0x526d5022aa6be26eull },       // CClientState::SetSignonState
+        { 0x11D600, 0xF2B, 0x999ddb295a8911b4ull },      // Map_LoadModel
+        { 0x118740, 0xE6, 0xb8cf6b26ac9d9a1cull },       // the lump read
+        { 0x224CA0, 0x329, 0x0191264dd0e9e712ull },      // CStaticPropMgr::PrecacheLighting
+    };
+    bool joinOk = true;
+    for (const auto& f : join) joinOk &= enginepatch::MatchesBuild(engine.data(), f);
+    Check(joinOk, "engine.dll: SetSignonState, Map_LoadModel, the lump read and PrecacheLighting are the functions the join map describes");
+    // The signon jump table: states 0 to 6 at B2CA4, 4 = prespawn (LevelInitPreEntity), 5 = spawn
+    const int32_t* table = reinterpret_cast<const int32_t*>(en + 0xB2CA4);
+    Check(table[2] == 0xB2A52 && table[4] == 0xB2AC8 && table[5] == 0xB2B69 && table[6] == 0xB2BD7, "engine.dll: the signon state table sends 2, 4, 5 and 6 to the code the map names");
+
+    // client.dll: the Lua startup and the per-file loops, and the material reload
+    const unsigned char* cl = client.data();
+    const enginepatch::FunctionSite clientFns[] = {
+        { 0x7E839, 0x390, 0x3137593dbddc2d8aull },       // the Lua startup: includes/init.lua, derma, autorun, postprocess, vgui, matproxy, skins
+        { 0x7E0C0, 0x59A, 0x3447a9ac02e267c3ull },       // run every file of a folder
+        { 0x7DE10, 0x12, 0x5e1e56da4940fd3full },        // reload all materials (called from a console command at 9D290)
+    };
+    bool clientOk = true;
+    for (const auto& f : clientFns) clientOk &= enginepatch::MatchesBuild(cl, f);
+    Check(clientOk, "client.dll: the Lua startup, the folder loop and the material reload are the functions the join map describes");
+    auto callSlot = [&](size_t rva, bool rex, int32_t slot)
+    {
+        const unsigned char* at = cl + rva;
+        int32_t disp;
+        memcpy(&disp, at + (rex ? 3 : 2), 4);
+        return (rex ? at[0] == 0x41 : true) && at[rex ? 1 : 0] == 0xFF && disp == slot;
+    };
+    Check(callSlot(0x7EA0A, false, 0x308) && callSlot(0x7E489, true, 0x308) && enginepatch::CallsFunction(cl, 0x7DE14, 0xF5A80),
+          "client.dll: the startup and the folder loop run files through the Lua interface's slot 97 (the one the module hooks); the reload calls F5A80");
+    Check(reinterpret_cast<const unsigned char* const*>(luaShared.data() + loadscreen::RvaLuaVt)[97] == luaShared.data() + loadscreen::RvaFindAndRun &&
+              enginepatch::MatchesBuild(luaShared.data(), { 0x98F0, 0x5BB, 0xd76e7c2649c75d02ull }),
+          "lua_shared.dll: slot 97 is FindAndRunScript, the function every file of the Lua startup goes through");
+}
 }   // namespace
 
 int main(int argc, char** argv)
@@ -1026,7 +1783,17 @@ int main(int argc, char** argv)
     TestLightPrepSynthetic();
     TestVmtParse();
     TestPrefetcher();
-    TestRealEngine(argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll");
+    TestPacerPolicy();
+    TestJoinFrameGaps();
+    TestPumpAndReentrancy();
+    TestLuaRule();
+    TestCancelDuringFrames();
+    TestTickSites();
+    TestNotResponding();
+    const std::string enginePath = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll";
+    const std::string binDir = enginePath.substr(0, enginePath.find_last_of("\\/") + 1);
+    TestRealSites(binDir, binDir + "..\\..\\garrysmod\\bin\\win64\\");
+    TestRealEngine(enginePath.c_str());
     TestRealLzma(argc > 2 ? argv[2] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\");
     TestRealMapNames(argc > 2 ? argv[2] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\");
     printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);

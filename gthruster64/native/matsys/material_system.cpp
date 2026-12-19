@@ -10,6 +10,7 @@
 
 #include "console.h"
 #include "diag.h"
+#include "game_layout.h"
 #include "stub_system.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
@@ -57,15 +58,6 @@ void* initFactory(const char* name, int* returnCode) {
     return s_initFileSystemFactory ? s_initFileSystemFactory(name, returnCode) : nullptr;
 }
 
-std::filesystem::path moduleDirectory() {
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&moduleDirectory), &self);
-    wchar_t path[MAX_PATH];
-    const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
-    return std::filesystem::path(std::wstring(path, length)).parent_path();
-}
-
 }   // namespace
 
 MaterialSystem& MaterialSystem::instance() {
@@ -86,6 +78,8 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
         static EmptyShaderDll shaderDll;
         return &shaderDll;
     }
+    if (!std::strcmp(name, kMaterialExtensionName)) return static_cast<IG64MaterialSystem*>(&prefetch_);
+    if (!std::strcmp(name, sr::kStudioServicesName) && renderMode() != RenderMode::Immediate) return studio_.serviceSet();
     if (!std::strcmp(name, kHardwareConfigVersion)) return Sa12CreateInterface(name, returnCode);
     if (!std::strcmp(name, "VMaterialSystemConfig002")) return &config_;
     for (const char* version : kCvarVersions)
@@ -149,6 +143,8 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
 }
 
 void MaterialSystem::Disconnect() {
+    prefetch_.detach();
+    studio_.detach();
     backend_.reset();
     tail_.reset();
     if (deviceMgr_ && connected_) deviceMgr_->Disconnect();
@@ -164,7 +160,7 @@ InitReturnVal_t MaterialSystem::Init() {
     const InitReturnVal_t status = deviceMgr_->Init();
     if (status != INIT_OK) return status;
     const char* rootOverride = std::getenv(kGameRootVariable);
-    const std::filesystem::path root = rootOverride ? std::filesystem::path(rootOverride) : moduleDirectory().parent_path().parent_path();
+    const std::filesystem::path root = rootOverride ? std::filesystem::path(rootOverride) : gameRoot(currentGameLayoutInputs());
     Sa12SetGameRoot(root.c_str());
     initialised_ = true;
     registerConsole();
@@ -172,6 +168,8 @@ InitReturnVal_t MaterialSystem::Init() {
 }
 
 void MaterialSystem::Shutdown() {
+    prefetch_.detach();
+    studio_.detach();
     backend_.reset();
     tail_.reset();
     if (deviceMgr_ && initialised_) deviceMgr_->Shutdown();
@@ -205,7 +203,7 @@ void MaterialSystem::ModShutdown() { modInitialised_ = false; }
 std::vector<std::wstring> MaterialSystem::shaderDllPaths() const {
     std::vector<std::wstring> paths;
     const char* override = std::getenv(kShaderDirectoryVariable);
-    const std::filesystem::path directory = override ? std::filesystem::path(override) : moduleDirectory();
+    const std::filesystem::path directory = override ? std::filesystem::path(override) : findShaderDirectory(currentGameLayoutInputs(), kStdShaderDll, [](const std::filesystem::path& file) { return std::filesystem::exists(file); });
     for (const char* name : {kStdShaderDll, kGameShaderDll}) {
         const std::filesystem::path path = directory / name;
         if (std::filesystem::exists(path)) paths.push_back(path.wstring());
@@ -261,6 +259,8 @@ bool MaterialSystem::createBackend(void* window) {
     RenderBackendParts parts{*api_, *device_, *shadow_, *hardware_, config_, *util_, *lightmaps_, *files_, appFactory_, renderMode(), shaderDllPaths()};
     backend_ = RenderBackend::create(parts);
     if (!backend_) return false;
+    prefetch_.attach(*backend_);
+    if (QueuedRenderContext* queued = backend_->queuedContext()) studio_.attach(*backend_->queue(), *queued, backend_->immediateContext(), backend_->materials());
     tail_ = std::make_unique<SystemTail>(backend_->materials(), static_cast<SystemTailHost&>(*this));
     if (pendingProxyFactory_) tail_->setProxyFactory(pendingProxyFactory_);
     return true;

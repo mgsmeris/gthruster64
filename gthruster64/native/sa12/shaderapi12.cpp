@@ -535,7 +535,7 @@ public:
     int NeedsShaderSRGBConversion() const override { return 0; }
     bool UsesSRGBCorrectBlending() const override { return true; }
     bool SupportsShaderModel_3_0() const override { return true; }
-    bool HasFastVertexTextures() const override { return false; }
+    bool HasFastVertexTextures() const override { return true; }
     int MaxHWMorphBatchCount() const override { return 0; }
     bool ActuallySupportsPixelShaders_2_b() const override { return true; }
     bool SupportsHDRMode(HDRType_t t) const override { return t == HDR_TYPE_NONE || t == HDR_TYPE_FLOAT || t == HDR_TYPE_INTEGER; }
@@ -821,6 +821,7 @@ public:
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
         frame.wantReadableDepth = g_quality.ssao;
+        frame.reversedDepth = g_quality.reversedZ;
         if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
         {
             Say("shaderapi12: %s", why);
@@ -950,7 +951,7 @@ public:
         render.FinishScene(sceneHdr);
         if (!render.ssao.Error().empty()) { Say("shaderapi12: %s; ambient occlusion is off", render.ssao.Error().c_str()); render.quality.ssao = false; }
         if (!render.tonemapper.Error().empty()) { Say("shaderapi12: %s; the HDR curve is off", render.tonemapper.Error().c_str()); render.quality.hdrTonemap = false; }
-        if (!render.smoother.error.empty()) { Say("shaderapi12: %s; edge smoothing is off", render.smoother.error.c_str()); render.quality.antiAlias = false; }
+        if (!render.smoother.Error().empty()) { Say("shaderapi12: %s; edge smoothing is off", render.smoother.Error().c_str()); render.quality.antiAlias = false; }
     }
     void EndFrameScene()
     {
@@ -1259,7 +1260,7 @@ public:
         {
             float fog[4];
             FogParams(fog);
-            xf.Commit(consts, fog, fogZ);
+            xf.Commit(consts, fog, fogZ, device->frame.reversedDepth);
         }
         {
             LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
@@ -1294,7 +1295,7 @@ public:
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
         float fog[4];
         FogParams(fog);
-        xf.Commit(consts, fog, fogZ);
+        xf.Commit(consts, fog, fogZ, device->frame.reversedDepth);
         if (vertexLit) CommitVertexLighting();
         {
             // VERTEX_SHADER_FLEXSCALE: 1 when stream 2 holds flex deltas (as SetVertexStreamState does)
@@ -1347,6 +1348,7 @@ public:
             Prof(ProfTextures, ticks);
         }
         if (!(viewportSet && viewport.m_nWidth > 0)) st.viewport = { 0, 0, float(targets.width), float(targets.height), 0, 1 };
+        if (f.reversedDepth) st.viewport = clearingDepth ? FarDepthViewport(st.viewport) : ReversedViewport(st.viewport);
         // D9Fixed: half pixel, alpha ref, fog, fog colour
         st.fixed[0] = 1.0f / (std::max)(st.viewport.Width, 1.0f); st.fixed[1] = -1.0f / (std::max)(st.viewport.Height, 1.0f);
         st.fixed[4] = st.snap->alphaRef / 255.0f;
@@ -1447,7 +1449,7 @@ public:
     float ffVs[ff::VsConsts][4] = {}, ffPs[ff::PsConsts][4] = {};
     void FixedFunctionConstants(DrawState& st)
     {
-        M4 mvp = Transpose(Mul(Mul(xf.Top(Transforms::Model), xf.Top(Transforms::View)), xf.Projection_()));
+        M4 mvp = Transpose(Mul(Mul(xf.Top(Transforms::Model), xf.Top(Transforms::View)), xf.ShaderProjection()));
         memcpy(ffVs[0], mvp.F(), 64);
         st.ffXform = 0;
         for (int i = 0; i < 8; i++)
@@ -1609,15 +1611,22 @@ public:
         D3D12_RECT rc{ LONG(x0), LONG(y0), LONG(x1), LONG(y1) };
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-        device->frame.List()->ClearDepthStencilView(targets.dsv, D3D12_CLEAR_FLAG_STENCIL, 1.0f, UINT8(value), 1, &rc);
+        device->frame.List()->ClearDepthStencilView(targets.dsv, D3D12_CLEAR_FLAG_STENCIL, StockFarDepth, UINT8(value), 1, &rc);   // the depth value is not cleared
     }
     // the material system draws a quad that obeys the stencil state (as the reference does)
     void ClearBuffersObeyStencil(bool color, bool depth) override { ClearBuffersObeyStencilEx(color, color, depth); }
     void ClearBuffersObeyStencilEx(bool color, bool alpha, bool depth) override
     {
         if (!color && !alpha && !depth) return;
-        if (IShaderUtil* u = Util()) { uint32_t saved = clipEnabled; clipEnabled = 0; u->DrawClearBufferQuad(clear[0] * 255, clear[1] * 255, clear[2] * 255, clear[3] * 255, color, alpha, depth); clipEnabled = saved; }
+        if (IShaderUtil* u = Util())
+        {
+            // the quad is in clip space at the far plane; a reversed buffer (depth.h) gets the far value from its viewport's depth range
+            uint32_t saved = clipEnabled; clipEnabled = 0; clearingDepth = depth;
+            u->DrawClearBufferQuad(clear[0] * 255, clear[1] * 255, clear[2] * 255, clear[3] * 255, color, alpha, depth);
+            clipEnabled = saved; clearingDepth = false;
+        }
     }
+    bool clearingDepth = false;      // ClearBuffersObeyStencilEx is drawing its quad over the depth buffer
     void PerformFullScreenStencilOperation() override
     {
         if (IShaderUtil* u = Util()) { uint32_t saved = clipEnabled; clipEnabled = 0; u->DrawClearBufferQuad(0, 0, 0, 0, false, false, false); clipEnabled = saved; }
@@ -1644,7 +1653,7 @@ public:
     }
     void CommitClipPlanes(DrawState& st)
     {
-        M4 inv, m = Mul(clipOverride ? clipTransform : xf.Top(Transforms::View), xf.Projection_());
+        M4 inv, m = Mul(clipOverride ? clipTransform : xf.Top(Transforms::View), xf.ShaderProjection());
         if (!Inverse(m, inv)) { st.clipMask = 0; return; }
         M4 it = Transpose(inv);
         for (int i = 0; i < 6; i++)
@@ -2388,6 +2397,16 @@ public:
     ComPtr<ID3D12DescriptorHeap> backSrgbHeap;
     struct BackSrgb { ID3D12Resource* res = nullptr; UINT w = 0, h = 0; ID3D12Device* dev = nullptr; };
     BackSrgb backSrgb[8];
+    // A device made again: the targets, textures and views the API kept belonged to the one that was (a new device can sit at its address).
+    void ForgetDevice()
+    {
+        prepGeneration = ~0ull; texVersion++; rtVersion++;
+        rtColor = SHADER_RENDERTARGET_BACKBUFFER; rtDepth = SHADER_RENDERTARGET_DEPTHBUFFER;
+        for (auto& e : rtExtra) e = 0;
+        backSrgbHeap.Reset();
+        for (auto& b : backSrgb) b = {};
+        depthBySize.clear();
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE BackBufferSrgbRtv(Frame& f)
     {
         ID3D12Resource* bb = f.Back();
@@ -2454,7 +2473,7 @@ public:
             targets.dsv = T().dsvs.At(dt->dsv); targets.dsvFormat = dt->dx.dsv;
         }
         else if (rtDepth == SHADER_RENDERTARGET_NONE || (rtDepth > 0 && !dt)) { targets.dsv = {}; targets.dsvFormat = DXGI_FORMAT_UNKNOWN; }
-        else if (targets.width == f.width && targets.height == f.height) { targets.dsv = f.Dsv(); targets.dsvFormat = DXGI_FORMAT_D24_UNORM_S8_UINT; }
+        else if (targets.width == f.width && targets.height == f.height) { targets.dsv = f.Dsv(); targets.dsvFormat = f.DepthFormat(); }
         else
         {
             // the shared depth buffer, at this target's size
@@ -2704,7 +2723,7 @@ public:
         D3D12_CLEAR_FLAGS f = D3D12_CLEAR_FLAGS(0);
         if (depth) f |= D3D12_CLEAR_FLAG_DEPTH;
         if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
-        if (f && targets.dsv.ptr) l->ClearDepthStencilView(targets.dsv, f, 1.0f, 0, 1, &rc);
+        if (f && targets.dsv.ptr) l->ClearDepthStencilView(targets.dsv, f, ToBufferDepth(StockFarDepth, IsReversedDepth(targets.dsvFormat)), 0, 1, &rc);
     }
 
     // snapshots (shadow state)
@@ -2878,6 +2897,7 @@ bool ShaderApi::SetMode(void* hwnd, int adapter, const ShaderDeviceInfo_t& info)
     m.m_nDXLevel = level >= 95 ? 95 : 90;
     bool ok = s_mgr.SetMode(hwnd, adapter, m) != nullptr;
     if (ok) s_hw.dxLevel = m.m_nDXLevel;          // the hardware config takes the chosen level (SetupHardwareCaps)
+    if (ok) ForgetDevice();
     Say("shaderapi12: SetMode %dx%d, DX level %d, %s: %s", m.m_DisplayMode.m_nWidth, m.m_DisplayMode.m_nHeight, m.m_nDXLevel,
         m.m_bWindowed ? "windowed" : "fullscreen", ok ? "device ready" : "failed");
     return ok;
@@ -3036,6 +3056,8 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
 }
 
 // Where the game's shaders are (offline tests run outside the game folder).
+extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex) { static_cast<sa12::Mesh*>(mesh)->baseVertex = baseVertex; }
+extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase) { static_cast<sa12::Mesh*>(mesh)->vertexIdBase = vertexIdBase; }
 extern "C" void Sa12SetGameRoot(const wchar_t* root) { sa12::g_gameRoot = root ? root : L""; }
 // The folder of the shader cache and the lost-device marker, before the first device is made: the
 // drop-in shaderapidx9.dll (in gthruster64\bin\win64\) shares the one gthruster64-ingame.dll uses.
@@ -3048,11 +3070,12 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
 // The image-quality switches (gfx_aniso, gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
-// gfx_hdr_tonemap); applied to the device made next and the current one. The depth buffer is made
+// gfx_hdr_tonemap, gfx_reversed_z); applied to the device made next and the current one. The depth buffer is made
 // readable for gfx_ssao when the swap chain's buffers are made, so that switch reaches the buffer at the next mode change.
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap)
+// gfx_reversed_z is the depth convention of every buffer, pipeline and projection of a device, so it is read when the device is made.
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ)
 {
-    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap };
+    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
     sa12::s_dev.frame.wantReadableDepth = ssao;
     sa12::s_dev.render.quality = sa12::g_quality;
     sa12::s_dev.render.samplerGeneration++;          // each texture makes its sampler again
@@ -3072,7 +3095,7 @@ extern "C" bool Sa12SmoothBackBuffer()
 {
     sa12::ApiLock lock;
     bool done = sa12::s_dev.render.SmoothBackBuffer();
-    if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.smoother.error.c_str());
+    if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.smoother.Error().c_str());
     return done;
 }
 // ... the scene passes' frames and whether the depth buffer can be read by a shader ...
@@ -3081,8 +3104,8 @@ extern "C" void Sa12SceneEffectStats(uint64_t* occlusionPasses, uint64_t* tonema
     *occlusionPasses = sa12::s_dev.render.ssao.passes; *tonemapPasses = sa12::s_dev.render.tonemapper.passes;
     *depthReadable = sa12::s_dev.frame.depthReadable; *sceneHdr = sa12::s_dev.sceneHdr;
 }
-// ... ambient occlusion over the back buffer from a depth the test gives (back buffer sized, depth values
-// of the projection m00, m11, m22, m32, m23; null: the depth of the last call again) ...
+// ... ambient occlusion over the back buffer from a depth the test gives (back buffer sized, stock depth values
+// of the projection m00, m11, m22, m32, m23, which a reversed device gets as 1 minus them; null: the depth of the last call again) ...
 extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float projection[5])
 {
     static sa12::ComPtr<ID3D12Resource> texture;
@@ -3105,7 +3128,11 @@ extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float p
             return false;
         uint8_t* mapped = nullptr;
         if (FAILED(staging->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return false;
-        for (int y = 0; y < h; y++) memcpy(mapped + size_t(y) * footprint.Footprint.RowPitch, depth + size_t(y) * w, size_t(w) * sizeof(float));
+        for (int y = 0; y < h; y++)
+        {
+            float* row = reinterpret_cast<float*>(mapped + size_t(y) * footprint.Footprint.RowPitch);
+            for (int x = 0; x < w; x++) row[x] = sa12::ToBufferDepth(depth[size_t(y) * w + x], d.frame.reversedDepth);   // the test gives stock depths
+        }
         staging->Unmap(0, nullptr);
         D3D12_TEXTURE_COPY_LOCATION dst{ fresh.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX }, src{ staging.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
         dst.SubresourceIndex = 0; src.PlacedFootprint = footprint;
@@ -3118,7 +3145,7 @@ extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float p
     const sa12::SceneProjection view{ projection[0], projection[1], projection[2], projection[3], projection[4] };
     constexpr float EngineViewModelDepth = 0.1f;     // viewrender.cpp's DepthRange(0, 0.1)
     const bool done = d.render.ssao.Apply(d.frame, d.render.retire, view, { texture.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE },
-                                          EngineViewModelDepth);
+                                          EngineViewModelDepth, d.frame.reversedDepth);
     d.render.generation = ~0ull;
     if (!done) sa12::Say("shaderapi12: %s", d.render.ssao.Error().c_str());
     return done;
@@ -3197,6 +3224,24 @@ extern "C" void Sa12PolygonOffset(StateSnapshot_t snapshot, int depthFormat, int
     *bias = 0; *slope = 0;
     sa12::Renderer::PolygonOffset(eff, DXGI_FORMAT(depthFormat), *bias, *slope);
 }
+// The depth convention of the device and the depth state of a pipeline made from a snapshot for a depth buffer of this format
+// (D3D12_COMPARISON_FUNC, bias, slope): the format of the frame's depth buffer and whether its values are reversed.
+extern "C" void Sa12DepthConvention(bool* reversed, int* frameDepthFormat)
+{
+    *reversed = sa12::s_dev.frame.reversedDepth;
+    *frameDepthFormat = sa12::s_dev.frame.depth ? int(sa12::s_dev.frame.depth->GetDesc().Format) : 0;
+}
+extern "C" void Sa12DepthState(StateSnapshot_t snapshot, int depthFormat, int* depthFunc, bool* depthEnable, int* bias, float* slope)
+{
+    sa12::Snapshot eff = sa12::s_snapshots.Get(snapshot);
+    sa12::s_api.ApplyDynamicState(eff);
+    sa12::Compiled vs;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+    const DXGI_FORMAT rtf[1] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+    sa12::Renderer::Describe(d, nullptr, eff, &vs, nullptr, nullptr, 0, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, false, rtf, 1, DXGI_FORMAT(depthFormat));
+    *depthFunc = int(d.DepthStencilState.DepthFunc); *depthEnable = d.DepthStencilState.DepthEnable != FALSE;
+    *bias = d.RasterizerState.DepthBias; *slope = d.RasterizerState.SlopeScaledDepthBias;
+}
 extern "C" int Sa12LoopCount(int reg) { return sa12::s_api.consts.vsInt[reg][0]; }
 extern "C" uint64_t Sa12ConstantBytes() { return sa12::s_dev.render.prof.cbBytes; }
 // Draw counters, for the log and the tests.
@@ -3209,6 +3254,7 @@ extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* sk
 
 // Textures made by the texture library (sa12_import.h).
 extern "C" ID3D12Device* Sa12Device() { return sa12::s_dev.frame.dev.Get(); }
+extern "C" bool Sa12ReversedDepth() { return sa12::s_dev.frame.reversedDepth; }
 extern "C" intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views)
 {
     return sa12::s_dev.tex.Import(resource, *info, *views);

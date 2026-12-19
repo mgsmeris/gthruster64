@@ -800,7 +800,7 @@ MapShaderCatalog makeCatalog() {
     for (const char* name : {"UnlitGeneric", "Wireframe"}) {
         ShaderDef def;
         def.name = name;
-        def.params = {{"$basetexture", ""}};
+        def.params = {{"$basetexture"}};
         catalog.add(std::move(def));
     }
     return catalog;

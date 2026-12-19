@@ -4,6 +4,8 @@
 // vmdiff.cpp and by gcassert.cpp (the same on a VM with LuaJIT's assertions), after gcstab.h.
 #pragma once
 #include "gcworker.h"
+#include <atomic>
+#include <thread>
 
 namespace gcworkertest
 {
@@ -97,6 +99,72 @@ static Result Run(int calls, bool worker)
     if (gmod_gcoff_getstate()) r.out += " (lua_close left the state with the worker)";
     gmod_set_gcpace(0, 0);
     return r;
+}
+
+// Two states collect at once, as the client's and the server's do. The worker's flag that tells
+// gc_traverse_thread not to shrink stacks (it allocates) must belong to the state it steps: the
+// server state here keeps a coroutine with a large stack and must shrink it in every collection,
+// while another thread steps the other state without a break. One flag for both states skipped
+// the shrinking whenever the steps of the other state were running.
+static const char g_serverProgram[] =
+    "local function deep(n) if n == 0 then return 0 end return 1 + deep(n - 1) end\n"
+    "function make() local co = coroutine.create(function() deep(8000) coroutine.yield() end) coroutine.resume(co) return co end\n"
+    "function settled() local co = make() for i = 1, 12 do collectgarbage() end local n = collectgarbage('count') co = nil return n end\n";
+
+static const char g_clientProgram[] =
+    "local keep = {}\n"
+    "function churn(n) for i = 1, n do keep[i % 512 + 1] = {i, {i}, 'c' .. i} end end\n";
+
+static int TwoStates(int trials)
+{
+    printf("two states collecting at once, %d collections:\n", trials);
+    gmod_set_gcpace(1, 1.0 / gcstab::Ms(1));
+    lua_State* client = luaL_newstate();
+    lua_State* server = luaL_newstate();
+    luaL_openlibs(client);
+    luaL_openlibs(server);
+    int bad = luaL_dostring(client, g_clientProgram) | luaL_dostring(server, g_serverProgram);
+    auto settledKb = [&]
+    {
+        lua_getglobal(server, "settled");
+        if (lua_pcall(server, 0, 1, 0)) { printf("  FAIL: %s\n", lua_tostring(server, -1)); return -1.0; }
+        const double kb = lua_tonumber(server, -1);
+        lua_pop(server, 1);
+        return kb;
+    };
+    // the same program alone: the count of what is left once the stack is shrunk, after enough runs for the traces of the program to be compiled, so that it is steady
+    for (int i = 0; i < 40; i++) settledKb();
+    const double alone = settledKb();
+    std::atomic<bool> stop{ false };
+    std::atomic<uint64_t> steps{ 0 };
+    std::thread stepper([&]
+    {
+        while (!stop.load(std::memory_order_relaxed))
+        {
+            lua_getglobal(client, "churn");
+            lua_pushinteger(client, 4000);
+            lua_pcall(client, 1, 0, 0);
+            for (int i = 0; i < 40; i++) { gmod_gcoff_step(client); steps.fetch_add(1, std::memory_order_relaxed); }
+        }
+    });
+    int unshrunk = 0;
+    double worst = 0;
+    for (int i = 0; i < trials && alone > 0; i++)
+    {
+        const double excess = settledKb() - alone;
+        if (excess > worst) worst = excess;
+        if (excess > 1.0) unshrunk++;
+    }
+    stop = true;
+    stepper.join();
+    lua_close(client);
+    lua_close(server);
+    gmod_set_gcpace(0, 0);
+    char line[200];
+    sprintf_s(line, "%llu worker steps of the other state, %d of %d collections left the stack unshrunk (%.1f KB alone, worst excess %.1f KB)", steps.load(), unshrunk, trials, alone, worst);
+    const bool ok = bad == 0 && alone > 0 && unshrunk == 0 && steps > 100;
+    printf("  %s: %s\n", ok ? "ok" : "FAIL", line);
+    return ok ? 0 : 1;
 }
 
 static int Test(int calls)

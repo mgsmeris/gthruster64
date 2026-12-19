@@ -27,6 +27,13 @@
 using namespace gtl;
 
 static std::wstring g_root;          // the launcher's folder
+
+static std::wstring SelfPath()
+{
+    std::wstring self(MAX_PATH, L'\0');
+    self.resize(GetModuleFileNameW(nullptr, self.data(), MAX_PATH));
+    return self;
+}
 static FILE* g_log = nullptr;
 static const wchar_t* const kLauncher = L"gthruster64-launcher.exe";
 static const wchar_t* const kModule = L"gthruster64-ingame.dll";
@@ -291,50 +298,6 @@ static Release LatestRelease()
     return rel;
 }
 
-// Adds the options a release introduces to the user's file, keeping the user's choices.
-static void MergeOptions(const std::wstring& fromPackage, const std::wstring& user)
-{
-    if (!Exists(user)) { CopyOver(fromPackage, user); return; }
-    auto mine = ReadOptions(user);
-    bool added = false;
-    for (auto& o : ReadOptions(fromPackage))
-    {
-        bool have = false;
-        for (auto& m : mine) have |= m.key == o.key;
-        if (!have) { mine.push_back(o); added = true; }
-    }
-    if (added) WriteOptions(user, mine);
-}
-
-// Copies a verified release folder into `target`: shipped files, their pristine copies, the
-// manifest and metadata. The user's options and launcher.cfg are kept (new options added).
-static bool InstallFiles(const std::wstring& package, const std::wstring& target, std::wstring& why)
-{
-    auto files = ReadManifest(Join(package, L"manifest.txt"));
-    if (files.empty()) { why = L"the release has no manifest.txt"; return false; }
-    for (auto& e : files)
-        if (Sha256File(Join(package, e.path)) != e.sha) { why = L"the release's " + e.path + L" does not match its manifest"; return false; }
-    std::wstring self(MAX_PATH, L'\0');
-    self.resize(GetModuleFileNameW(nullptr, self.data(), MAX_PATH));
-    for (auto& e : files)
-    {
-        std::wstring to = Join(target, e.path);
-        if (!_wcsicmp(to.c_str(), self.c_str()))
-        {
-            // the running launcher: renamed aside (allowed while it runs), replaced, deleted next start
-            DeleteFileW((to + L".old").c_str());
-            MoveFileExW(to.c_str(), (to + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
-        }
-        if (!CopyOver(Join(package, e.path), to) || !CopyOver(Join(package, e.path), Join(Join(target, L"pristine"), e.path)))
-        { why = L"could not write " + to; return false; }
-    }
-    for (const wchar_t* f : { L"manifest.txt", L"tested-builds.txt", L"version.txt" })
-        if (Exists(Join(package, f)) && !CopyOver(Join(package, f), Join(target, f))) { why = std::wstring(L"could not write ") + f; return false; }
-    if (Exists(Join(package, L"launcher.cfg")) && !Exists(Join(target, L"launcher.cfg"))) CopyOver(Join(package, L"launcher.cfg"), Join(target, L"launcher.cfg"));
-    if (Exists(Join(package, L"gthruster-options.txt"))) MergeOptions(Join(package, L"gthruster-options.txt"), Join(target, L"gthruster-options.txt"));
-    return true;
-}
-
 // Downloads and installs a release the user agreed to. The release zip is unpacked with
 // Windows' own tar.exe and checked against its manifest before anything is replaced.
 static bool ApplyUpdate(const Release& rel, std::wstring& why)
@@ -353,7 +316,7 @@ static bool ApplyUpdate(const Release& rel, std::wstring& why)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     if (code != 0) { why = L"the release zip could not be unpacked"; return false; }
     std::wstring package = Exists(Join(out, L"manifest.txt")) ? out : Join(out, L"gthruster64");
-    return InstallFiles(package, g_root, why);
+    return InstallFiles(package, g_root, SelfPath(), why);
 }
 
 // ---------------------------------------------------------------- window
@@ -583,7 +546,7 @@ static int Install()
     if (game.empty()) { MessageBoxW(nullptr, L"Garry's Mod was not found in the Steam library folders.", kTitle, MB_ICONERROR); return 2; }
     std::wstring target = Join(game, L"gthruster64");
     std::wstring why;
-    if (!InstallFiles(g_root, target, why)) { MessageBoxW(nullptr, (L"Install failed: " + why).c_str(), kTitle, MB_ICONERROR); return 2; }
+    if (!InstallFiles(g_root, target, SelfPath(), why)) { MessageBoxW(nullptr, (L"Install failed: " + why).c_str(), kTitle, MB_ICONERROR); return 2; }
     std::wstring launcher = Join(target, kLauncher);
     std::wstring line = L"\"" + launcher + L"\" %command%";
     std::wstring msg = L"gThruster64 is installed in\n" + target + L"\n\nSteam starts it through Garry's Mod's launch option:\n" + line +
@@ -656,9 +619,17 @@ static int Launch(const std::vector<std::wstring>& argv)
     else if (!integrity.repaired.empty()) status = std::to_wstring(integrity.repaired.size()) + L" file(s) were restored. ";
     status += safe ? L"Garry's Mod was updated since this release was tested: safe mode (features off)."
                    : L"Game build " + Widen(build.build) + L": tested.";
-    bool moduleOk = Exists(Join(g_root, kModule));
-    for (auto& f : integrity.broken) moduleOk &= _wcsicmp(f.c_str(), kModule) != 0;
-    if (!moduleOk) status = L"The module is missing or damaged: Garry's Mod starts without gThruster64. Reinstall it.";
+    // The module and the DLLs it and our replacements load by full path: with one of them damaged beyond repair the game
+    // starts without gThruster64, as the module is not trusted to find the others.
+    std::vector<std::wstring> needed = SharedDlls();
+    needed.push_back(kModule);
+    bool moduleOk = true;
+    for (const std::wstring& file : needed)
+    {
+        moduleOk &= Exists(Join(g_root, file));
+        for (auto& f : integrity.broken) moduleOk &= _wcsicmp(f.c_str(), file.c_str()) != 0;
+    }
+    if (!moduleOk) status = L"The module or a DLL it loads is missing or damaged: Garry's Mod starts without gThruster64. Reinstall it.";
 
     // GT64_LAUNCH=on or off: started by "gthruster64 stress" for a benchmark pass, with or
     // without gThruster64, so both modes take this same path; no window and no overlay
@@ -733,9 +704,7 @@ static int Launch(const std::vector<std::wstring>& argv)
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 {
-    std::wstring self(MAX_PATH, L'\0');
-    self.resize(GetModuleFileNameW(nullptr, self.data(), MAX_PATH));
-    g_root = DirOf(self);
+    g_root = DirOf(SelfPath());
     auto argv = SplitArgs(GetCommandLineW());
     int r;
     // double-clicked in an unpacked release (not inside Garry's Mod's folder): install
@@ -745,7 +714,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     {
         // files only, into <game folder>\gthruster64 (tests and manual installs; no launch option)
         std::wstring why;
-        r = InstallFiles(g_root, Join(argv[2], L"gthruster64"), why) ? 0 : 2;
+        r = InstallFiles(g_root, Join(argv[2], L"gthruster64"), SelfPath(), why) ? 0 : 2;
         if (r) Log("install-to failed: %s", Narrow(why).c_str());
     }
     else if (argv.size() > 1 && argv[1] == L"--uninstall") r = Uninstall();

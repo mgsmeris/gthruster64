@@ -407,6 +407,7 @@ int wmain(int argc, wchar_t** argv)
     diff += gcport::Test(g_stock);
     diff += gcstab::Test(g_stock);
     diff += gcworkertest::Test(200000);
+    diff += gcworkertest::TwoStates(200);
     // last: it redirects the stock exports, which the cases above call
     diff += vmslots::Test(g_stock, verbose);
     diff += EarlyTest();

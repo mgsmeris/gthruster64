@@ -3,12 +3,15 @@
 // FirstMaterial/NextMaterial/InvalidMaterial and the missing-material list slots (122, 124, 125) call.
 #pragma once
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "material.h"
+#include "material_loader.h"
 #include "names.h"
 
 namespace g64ms {
@@ -23,6 +26,9 @@ struct MaterialDictStats {
     uint64_t missing = 0;
 };
 
+// Thread safety: the dictionary's tables are guarded by one mutex, so any thread may look materials up and create them (the
+// prefetch entry does); materials are destroyed, enumerated and uncached by the game thread. The variable-name table has its own
+// lock because the load jobs intern names while they build variables.
 class MaterialDict {
 public:
     MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, MaterialConditions conditions = {});
@@ -30,10 +36,26 @@ public:
     MaterialDict(const MaterialDict&) = delete;
     MaterialDict& operator=(const MaterialDict&) = delete;
 
+    // Switches to streaming: a material found by name is made at once, unread, and its load job (read, parse, variables, shader
+    // initialisation) runs on the core's workers. Before this call, and in every test without a core, find does that work itself.
+    // Call it before the first material is made and before the shader runtime is set.
+    void enableStreaming(const G64Core* core);
+    bool streaming() const { return loader_->threaded(); }
+    MaterialLoader& loader() { return *loader_; }
+
     // FindMaterialEx: the cached material, else the .vmt loaded and cached, else the error material (and the
     // name goes on the missing list when `complain`). Null only when the name is longer than the stock limit.
-    // The reference count is not changed: the caller increments it, as with the stock engine.
-    Material* find(std::string_view name, std::string_view textureGroup, bool complain);
+    // The reference count is not changed: the caller increments it, as with the stock engine. When streaming, a file that
+    // exists gives a material whose load job is queued with `priority`; one that is not there is the error material at once.
+    Material* find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority = G64_LOAD);
+    // Warms a material for a later find: any thread. False when the file does not exist or the name is not usable.
+    bool prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority);
+
+    // Reads and expands the .vmt of a material the dictionary made unread (the load job's first step). Null when it cannot be read.
+    std::unique_ptr<VmtDoc> readDocument(std::string_view name);
+
+    // The material draws are recorded against while a material's load job has not ended: its draws are skipped.
+    Material& hiddenMaterial() { return *hidden_; }
 
     // CreateMaterial: a manual material from an already built document. The name is looked up with the manual
     // flag, so "!name" in find() reaches it. Always a new material, as stock (RVA 0x19B70 constructs one and
@@ -64,7 +86,7 @@ public:
 
     const ShaderCatalog& shaders() const { return shaders_; }
     // The shader binding that prepares and draws materials; null in a test that only reads files.
-    void setShaderRuntime(MaterialShaderRuntime* runtime) { runtime_ = runtime; }
+    void setShaderRuntime(MaterialShaderRuntime* runtime);
     MaterialShaderRuntime* shaderRuntime() const { return runtime_; }
     // The proxy factory client.dll installed and the KeyValues bridge; materials build their proxies from it.
     MaterialProxyHost& proxyHost() { return proxyHost_; }
@@ -80,17 +102,25 @@ private:
     // Gives the name `from` holds to a live material of the same name, if `from` shadows one; false when none does.
     bool passNameOn(const NormalizedName& key, MaterialHandle from);
 
+    Material* findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority);
+    Material* loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain);
+    Material* loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority);
+
     VmtFileSource& files_;
     const ShaderCatalog& shaders_;
     MaterialProxyHost proxyHost_;
     MaterialConditions conditions_;
+    std::unique_ptr<MaterialLoader> loader_;   // before the materials: it outlives them
+    mutable std::mutex mutex_;                 // names_, missingNames_, slots_, freeHandles_, missing_, live_, shadowed_, stats_
     NameTable names_;
     NameTable missingNames_;
     std::vector<std::unique_ptr<Material>> slots_;
+    std::unique_ptr<Material> hidden_;
     // Live materials whose name is held by another material (a second CreateMaterial of a name).
     size_t shadowed_ = 0;
     std::vector<MaterialHandle> freeHandles_;
     std::vector<std::string> missing_;
+    std::shared_mutex varSymbolMutex_;
     std::unordered_map<std::string, uint16_t> varSymbols_;
     MaterialShaderRuntime* runtime_ = nullptr;
     Material* error_ = nullptr;

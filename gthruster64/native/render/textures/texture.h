@@ -129,8 +129,13 @@ public:
         virtual ~Front() = default;
         virtual void textureDestroyed() = 0;
     };
-    void setFront(Front* front) { front_ = front; }
-    Front* front() const { return front_; }
+    // Installs the wrapper when the texture has none yet (any thread: material load jobs and the game thread wrap the same texture).
+    // False, with nothing changed, when another thread was first.
+    bool adoptFront(Front* front) {
+        Front* none = nullptr;
+        return front_.compare_exchange_strong(none, front, std::memory_order_acq_rel);
+    }
+    Front* front() const { return front_.load(std::memory_order_acquire); }
 
     // Exchanges everything but the name, group and wrapper with `other`. False while either has
     // streaming work in flight.
@@ -189,7 +194,7 @@ private:
     std::atomic<bool> dead_{false};         // removed from the system: jobs stop, the sweep deletes it
     uint64_t deadFrame_ = 0;
     Job job_;
-    Front* front_ = nullptr;
+    std::atomic<Front*> front_{nullptr};
 };
 
 }   // namespace g64tex

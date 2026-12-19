@@ -27,6 +27,7 @@
 #include "bigalloc.h"
 #include "loadscreen.h"
 #include "engine/load.h"
+#include "engine/loadsites.h"
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
@@ -53,6 +54,7 @@
 #include "d3d9layer.h"
 #include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
+#include "render/render_link.h"
 #include "redirect.h"
 static void LogD3d9();
 
@@ -1419,7 +1421,7 @@ extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, cons
 extern "C" DWORD Sa12PresentThread();
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap);
+extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
@@ -2753,6 +2755,21 @@ static bool g_loadOn, g_readAheadOn, g_packCacheOn;
 
 // engine_load (engine/load.h, docs/engine-load.md): the BSP lumps of a map read ahead on the core's workers and answered from memory.
 static bool g_engineLoadOn;
+
+// load_frames (engine/loadframes.h, docs/engine-load.md 2.5): the loops of the engine that ran seconds with no point of the load
+// screen get one per item, by a tick in front of the call each makes (engine/ticksite.h).
+static ticksite::Patches g_loadSites;
+static void LoadSiteTick(ticksite::Site* site)
+{
+    site->reached++;
+    loadscreen::TickPoint();
+}
+static void InstallLoadFrames(unsigned char* en)
+{
+    if (en[loadscreen::RvaLoading]) { Log("load frames: the calls of the long loops are not patched under a running load"); return; }
+    const char* why = g_loadSites.Apply(en, loadsites::Sites, loadsites::SiteCount, LoadSiteTick);
+    Log("load frames: %s%s", why ? "the calls of the long loops stay as they are: " : "a frame is drawn in front of each item of the long loops (static props, displacements, cubemaps)", why ? why : "");
+}
 static void (*g_afterOnMap)(const char*);
 static void (*g_afterOnEnd)(bool);
 
@@ -2814,6 +2831,7 @@ static void InstallLoadingOnce()
     if (!mainThread) { Log("loading: not installed: tier0 ThreadInMainThread not found"); return; }
     loadscreen::g_log = Log;
     loadscreen::g_responsive = responsive;
+    loadscreen::g_frames = responsive && OptionOn("load_frames");
     loadbar::g_log = Log;                                            // the bar by the time of the map's last load (loadbar.h)
     swprintf_s(loadbar::g_dir, L"%sloadbar\\", g_dir);
     loadprof::g_log = Log;                                           // what each long step ran (loadprof.h)
@@ -2824,6 +2842,12 @@ static void InstallLoadingOnce()
         loadprof::Step s[loadprof::Steps]{};
         for (int i = 0; i < 5; i++) { s[i].ms = top[i].ms; s[i].id = top[i].id; strncpy_s(s[i].name, top[i].name, _TRUNCATE); }
         loadprof::End(s);
+        static uint32_t counted[ticksite::MaxSites];
+        for (size_t i = 0; i < g_loadSites.Count(); i++)
+        {
+            Log("load frames: %s: %u points reached", g_loadSites.Spec(i).name, g_loadSites.Reached(i) - counted[i]);
+            counted[i] = g_loadSites.Reached(i);
+        }
     };
     if (ahead)
     {
@@ -2848,9 +2872,10 @@ static void InstallLoadingOnce()
         return;
     }
     g_loadOn = true;
+    if (loadscreen::g_frames) InstallLoadFrames(en);
     InstallEngineLoad(en, mainThread);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
-    Log("loading: window kept alive %s, read-ahead %s", responsive ? "on" : "off", g_readAheadOn ? "on" : "off");
+    Log("loading: window kept alive %s%s, read-ahead %s", responsive ? "on" : "off", loadscreen::g_frames ? " (frames 40 to 60 ms apart)" : "", g_readAheadOn ? "on" : "off");
 }
 
 static void RemoveLoading()   // at hand-over to a newer instance
@@ -2866,6 +2891,7 @@ static void RemoveLoading()   // at hand-over to a newer instance
         load::Remove();
     }
     g_engineLoadOn = false;
+    if (g_loadSites.Count() && !loadscreen::Loading()) g_loadSites.Revert();   // under a running load the patched calls stay, and do nothing once the hooks are gone
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();
     if (g_packCacheOn) packcache::Remove();
@@ -3211,6 +3237,12 @@ static void LogExitCaller()
 
 extern "C" void Sa12SetProfiler(void (*add)(int id, uint64_t ticks), int (*idOf)(const char* name), void (*nameThread)(const char* name));
 
+// The profiler of the renderer (g64render.dll) is the core's, once both are there.
+static void ConnectRenderProfiler(const G64Core* c)
+{
+    if (GetModuleHandleW(L"g64render.dll")) Sa12SetProfiler(c->ProfAdd, c->ProfId, c->ProfNameThread);
+}
+
 // Loads the core from this module's folder and switches the log and the renderer's profiler over to it.
 static void ConnectCore()
 {
@@ -3232,8 +3264,22 @@ static void ConnectCore()
         return;
     }
     g_core.store(c, std::memory_order_release);
-    Sa12SetProfiler(c->ProfAdd, c->ProfId, c->ProfNameThread);
+    ConnectRenderProfiler(c);
     Log("core: log on its own thread, %d job workers, slow-frame report from %.0f ms", c->Workers(), SlowFrameMs);
+}
+
+// The first request for the shader API (sa12_hook.h): loads g64render.dll and hands it the log, the profiler and the switches.
+// Not in DllMain, which would load a DLL under the loader lock.
+static const char* PrepareRenderer()
+{
+    if (!g64render::LoadRenderDll()) return "g64render.dll was not found beside the module";
+    sa12::Sa12SetLog([](const char* line) { Log("%s", line); }, [](const char* name, int* rc) -> void* { return sa12::g_stock ? sa12::g_stock(name, rc) : nullptr; });
+    if (const G64Core* c = g_core.load(std::memory_order_acquire)) ConnectRenderProfiler(c);
+    Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"), OptionOn("shaderapi_texture_heaps"));
+    Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
+    Sa12SetImageQuality(OptionOn("gfx_aniso"), OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
+                        OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"), OptionOn("gfx_reversed_z"));
+    return nullptr;
 }
 
 // Started from DllMain holding a reference to this module, which it drops as it ends, so an unload
@@ -3278,11 +3324,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         }
         if (OptionOn("shaderapi_d3d12"))
         {
-            // the material system gets the native D3D12 shader API (sa12/); shaderapidx9 if no D3D12 device can be made
-            Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"), OptionOn("shaderapi_texture_heaps"));
-            Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
-            Sa12SetImageQuality(OptionOn("gfx_aniso"), OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
-                                OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"));
+            // the material system gets the native D3D12 shader API (sa12/, in g64render.dll); shaderapidx9 if no D3D12 device can be made
+            sa12::g_prepare = &PrepareRenderer;
             char why[200];
             HMODULE pinned;
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))

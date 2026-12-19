@@ -14,8 +14,9 @@ constexpr uint32_t kAlphaFlags = VtfFlag::OneBitAlpha | VtfFlag::EightBitAlpha;
 TextureFront* TextureFront::of(TextureSystem& system, Texture* texture) {
     if (auto* existing = static_cast<TextureFront*>(texture->front())) return existing;
     auto* front = new TextureFront(system, texture);
-    texture->setFront(front);
-    return front;
+    if (texture->adoptFront(front)) return front;
+    delete front;   // another thread wrapped the texture first
+    return static_cast<TextureFront*>(texture->front());
 }
 
 TextureFront::~TextureFront() {

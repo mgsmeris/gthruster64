@@ -14,6 +14,17 @@ namespace g64ms {
 
 namespace {
 
+// The material whose load job the current thread is inside: its calls into itself must not wait for the job they belong to.
+thread_local const Material* t_loading = nullptr;
+
+struct LoadingScope {
+    explicit LoadingScope(const Material* material) : previous(t_loading) { t_loading = material; }
+    ~LoadingScope() { t_loading = previous; }
+    LoadingScope(const LoadingScope&) = delete;
+    LoadingScope& operator=(const LoadingScope&) = delete;
+    const Material* previous;
+};
+
 constexpr size_t kMaxVars = 256;
 constexpr int kPreviewNone = 2;   // MATERIAL_NO_PREVIEW_IMAGE
 constexpr int kFlagVarCount = 4;
@@ -92,6 +103,7 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 }
 
 Material::~Material() {
+    dict_.loader().cancel(*ticket_);
     releasePublishedVars();
     if (renderState_)
         if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
@@ -104,14 +116,48 @@ void Material::publishVars(VarBlock* block, uint32_t changeId) {
 }
 
 Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
-    : dict_(dict), name_(std::move(name)), textureGroup_(std::move(textureGroup)), manual_(manual) {}
+    : dict_(dict),
+      ticket_(std::make_shared<LoadTicket>(&Material::loadEntry, this)),
+      name_(std::move(name)),
+      textureGroup_(std::move(textureGroup)),
+      manual_(manual) {}
 
 bool Material::setSource(std::unique_ptr<VmtDoc> source) {
     source_ = std::move(source);
     precachedVars_ = buildVars();
     precached_ = precachedVars_;
-    ensureProxies();
+    // With streaming the proxies are made by the game thread once the load job has ended (ensureProxies at the first bind).
+    if (!dict_.streaming()) ensureProxies();
     return precachedVars_;
+}
+
+void Material::awaitLoad() const {
+    if (t_loading != this) dict_.loader().await(*ticket_);
+}
+
+void Material::requestLoad(G64Priority priority) {
+    MaterialLoader& loader = dict_.loader();
+    if (!loader.threaded() || loadPending() || failed_) return;
+    if (!unread_ && (renderState_ || !dict_.shaderRuntime() || (!precachedVars_ && !source_))) return;
+    loader.schedule(ticket_, priority);
+}
+
+void Material::load() {
+    const LoadingScope scope(this);
+    if (unread_) {
+        unread_ = false;
+        std::unique_ptr<VmtDoc> document = dict_.readDocument(name_);
+        if (!document) {
+            failed_ = true;
+            return;
+        }
+        setSource(std::move(document));
+    } else if (source_ && !precachedVars_) {
+        PrecacheVars();
+    }
+    precached_ = precachedVars_;
+    if (!precachedVars_ || renderState_) return;
+    if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
 }
 
 MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
@@ -140,6 +186,9 @@ bool Material::buildVars() {
     shader_ = nullptr;
     renderState_.reset();
     const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
+    declaresProxies_ = false;
+    if (root != VmtDoc::kNone)
+        if (const uint32_t proxies = source_->find(root, "Proxies"); proxies != VmtDoc::kNone) declaresProxies_ = source_->firstChild(proxies) != VmtDoc::kNone;
 
     std::string wanted = "Wireframe";
     if (!shaderOverride_.empty()) {
@@ -170,14 +219,13 @@ bool Material::buildVars() {
         addVar(std::move(var));
     }
     // A shader indexes params[] by its own parameter numbers, so a real shader's list (it starts with the four flag
-    // vars) is followed position by position, repeated names included.
+    // vars) is followed position by position, repeated names included. A parameter the file does not set stays
+    // undefined (stock ParseMaterialVars, RVA 0x10DCC); the shader system gives it its type's value after InitShaderParams.
     const bool positional = def->params.size() >= kFlagVarCount && equalsNoCase(def->params[0].name, kFlagVarNames[0]);
     for (size_t index = positional ? kFlagVarCount : 0; index < def->params.size(); ++index) {
         const ShaderParamDef& param = def->params[index];
         if (!positional && findOwnVar(param.name)) continue;
-        auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
-        if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
-        addVar(std::move(var));
+        addVar(std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr));
     }
 
     std::vector<uint8_t> definedByFile(kMaxVars, 0);
@@ -233,13 +281,17 @@ bool Material::buildVars() {
     return true;
 }
 
-bool Material::flag(uint32_t bit) const { return !vars_.empty() && (static_cast<uint32_t>(vars_[0]->m_intVal) & bit) != 0; }
+bool Material::flag(uint32_t bit) const {
+    settle();
+    return !vars_.empty() && (static_cast<uint32_t>(vars_[0]->m_intVal) & bit) != 0;
+}
 
 void Material::setFlags(uint32_t flags) {
     if (!vars_.empty()) vars_[0]->SetIntValue(static_cast<int>(flags));
 }
 
 void Material::SetMaterialVarFlag(uint32_t bit, bool on) {
+    settle();
     if (vars_.empty()) return;
     const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
     setFlags(on ? (flags | bit) : (flags & ~bit));
@@ -262,6 +314,7 @@ void Material::GetMaterialScale(float* scale) { scale[0] = scale[1] = 1.0f; }
 void Material::GetLowResColorSample(float, float, float* color) const { color[0] = color[1] = color[2] = 0.0f; }
 
 IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
+    settle();
     MaterialVar* var = findOwnVar(name);
     if (found) *found = var != nullptr;
     if (var) return var;
@@ -270,13 +323,30 @@ IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
     return &dummy;
 }
 
-IMaterialVar* Material::FindVarFast(const char* name, unsigned int*) { return findOwnVar(name); }
+IMaterialVar* Material::FindVarFast(const char* name, unsigned int*) {
+    settle();
+    return findOwnVar(name);
+}
 
 void Material::ColorModulate(float r, float g, float b) {
+    settle();
     if (MaterialVar* color = findOwnVar("$color")) color->SetVecValue3(r, g, b);
 }
 
+void Material::AlphaModulate(float alpha) {
+    settle();
+    alpha_ = alpha;
+    if (MaterialVar* var = findOwnVar("$alpha")) var->SetFloatValue(alpha);
+}
+
+float Material::GetAlphaModulation() {
+    settle();
+    const MaterialVar* var = findOwnVar("$alpha");
+    return var && var->type() != MATERIAL_VAR_TYPE_UNDEFINED ? var->GetFloatValueInternal() : alpha_;
+}
+
 void Material::GetColorModulation(float* r, float* g, float* b) {
+    settle();
     const MaterialVar* color = findOwnVar("$color");
     *r = *g = *b = 1.0f;
     if (color && color->type() == MATERIAL_VAR_TYPE_VECTOR) {
@@ -287,14 +357,13 @@ void Material::GetColorModulation(float* r, float* g, float* b) {
 }
 
 void Material::SetShader(const char* shaderName) {
+    settle();
     const ShaderDef* def = dict_.shaders().find(ResolveShaderAlias(shaderName));
     if (!def) return;
     shaderName_ = def->name;
     for (const ShaderParamDef& param : def->params) {
         if (findOwnVar(param.name) || vars_.size() >= kMaxVars) continue;
-        auto var = std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr);
-        if (!param.defaultValue.empty()) var->SetValueAutodetectType(param.defaultValue.c_str());
-        addVar(std::move(var));
+        addVar(std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr));
     }
     rebuildParamPointers();
     changeId_.fetch_add(1, std::memory_order_relaxed);
@@ -322,14 +391,17 @@ void Material::buildProxies() {
 }
 
 void Material::ensureProxies() {
+    settle();
     if (precachedVars_ && !proxiesBuilt_) buildProxies();
 }
 
 void Material::Uncache(bool preserveVars) {
+    settle();
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     renderState_.reset();
     proxies_.release();
     proxiesBuilt_ = false;
+    declaresProxies_ = false;
     if (!preserveVars) {
         releasePublishedVars();
         vars_.clear();
@@ -340,13 +412,23 @@ void Material::Uncache(bool preserveVars) {
 }
 
 void Material::Precache() {
-    if (!precachedVars_) PrecacheVars();
-    precached_ = precachedVars_;
-    if (precached_ && !renderState_)
-        if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
+    settle();
+    load();
+}
+
+VertexFormat_t Material::GetVertexFormat() const {
+    // The format comes out of the shader's snapshots, so a material that has none yet gets them now, as stock does.
+    const_cast<Material*>(this)->Precache();
+    return renderState_ ? renderState_->vertexFormat : 0;
+}
+
+bool Material::HasProxy() const {
+    settle();
+    return !proxies_.empty() || declaresProxies_;
 }
 
 bool Material::IsTranslucent() {
+    settle();
     return renderState_ ? (renderState_->flags & kStateTranslucent) != 0 : flag(1u << 21);
 }
 
@@ -359,6 +441,7 @@ void Material::DrawMesh(VertexCompressionType_t compression) {
 }
 
 bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {
+    settle();
     if (!source_) return false;
     precachedVars_ = buildVars();
     return precachedVars_;
@@ -371,6 +454,7 @@ bool Material::useFallbackShader(std::string_view shaderName) {
 }
 
 void Material::AddMaterialVar(IMaterialVar* var) {
+    settle();
     if (vars_.size() >= kMaxVars) return;
     addVar(std::unique_ptr<MaterialVar>(static_cast<MaterialVar*>(var)));
     rebuildParamPointers();

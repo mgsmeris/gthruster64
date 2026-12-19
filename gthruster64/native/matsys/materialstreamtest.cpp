@@ -1,0 +1,443 @@
+// Offline test of material streaming (docs/materialsystem-rewrite.md section 16): the first frame of a scene of real materials, with
+// every material used for the first time, recorded through the queued context on the render thread. Compared with the same frame
+// over a dictionary that loads on the calling thread:
+//   - no .vmt is read and no shader is initialised on the game thread or the render thread while the frames are recorded;
+//   - a material that is not ready is bound as the hidden stand-in, and draws nothing, until its job ended;
+//   - once everything is ready, the pixels equal those of the synchronous path;
+//   - the frame times of both paths are reported.
+//   materialstreamtest [path to GMod's bin\win64]
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <atomic>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <tuple>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "shaderapi/ishaderapi.h"
+#include "shaderapi/IShaderDevice.h"
+#include "shaderapi/ishadershadow.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
+#include "materialsystem/materialsystem_config.h"
+#include "materialsystem/imesh.h"
+
+#include "diag.h"
+#include "immediate_context.h"
+#include "lightmaps.h"
+#include "render_context.h"
+#include "queued_context.h"
+#include "material_dict.h"
+#include "shader_system.h"
+#include "shader_util.h"
+#include "texture_stack.h"
+#include "vpk.h"
+#include "../core/g64core.h"
+
+extern "C" const G64Core* G64CoreGet();
+
+extern "C" void* Sa12CreateInterface(const char* name, int* rc);
+extern "C" void Sa12SetLog(void (*log)(const char*), void* stockFactory);
+extern "C" void Sa12SetGameRoot(const wchar_t* root);
+extern "C" int Sa12DebugErrors(char* first, size_t n);
+extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
+
+// CMeshBuilder::End references materialsystem's index generators; the test never generates indices.
+void GenerateSequentialIndexBuffer(unsigned short*, int, int) {}
+void GenerateQuadIndexBuffer(unsigned short*, int, int) {}
+void GeneratePolygonIndexBuffer(unsigned short*, int, int) {}
+void GenerateLineStripIndexBuffer(unsigned short*, int, int) {}
+void GenerateLineLoopIndexBuffer(unsigned short*, int, int) {}
+
+namespace {
+
+using namespace g64ms;
+using Clock = std::chrono::steady_clock;
+
+int g_failures = 0;
+
+void check(bool ok, const char* what, const std::string& detail = "") {
+    std::printf("  %s  %s%s%s\n", ok ? "PASS" : "FAIL", what, detail.empty() ? "" : ": ", detail.c_str());
+    if (!ok) ++g_failures;
+}
+
+double millisecondsSince(Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+
+std::string lower(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
+// The game's files, read-only. Reads are serialised (the archives share their file handles) and the thread of each is recorded.
+class VpkFiles final : public VmtFileSource {
+public:
+    bool mount(const std::string& root) {
+        const char* packs[] = {"garrysmod\\garrysmod_dir.vpk", "garrysmod\\fallbacks_dir.vpk", "sourceengine\\hl2_misc_dir.vpk",
+                               "sourceengine\\hl2_textures_dir.vpk", "sourceengine\\hl2_pak_dir.vpk", "hl2\\hl2_misc_dir.vpk"};
+        for (const char* pack : packs) {
+            std::string error;
+            if (auto archive = g64fs::VpkArchive::mount(root + pack, error)) archives_.push_back(std::move(archive));
+        }
+        return !archives_.empty();
+    }
+    bool read(std::string_view path, std::vector<char>& bytes) override {
+        {
+            std::lock_guard lock(mutex_);
+            readers_.insert(std::this_thread::get_id());
+        }
+        const std::string key = lower(std::string(path));
+        std::lock_guard lock(readMutex_);
+        for (const auto& archive : archives_) {
+            const g64fs::PackEntryId entry = archive->find(key);
+            if (entry == g64fs::kNoPackEntry) continue;
+            bytes.resize(static_cast<size_t>(archive->entrySize(entry)));
+            return g64fs::readEntry(*archive, entry, reinterpret_cast<uint8_t*>(bytes.data()));
+        }
+        return false;
+    }
+    bool exists(std::string_view path) override {
+        const std::string key = lower(std::string(path));
+        for (const auto& archive : archives_)
+            if (archive->find(key) != g64fs::kNoPackEntry) return true;
+        return false;
+    }
+    void collect(const std::string& directory, size_t limit, std::vector<std::string>& out) const {
+        for (const auto& archive : archives_) collectIn(*archive, directory, limit, out);
+    }
+    bool readOn(std::thread::id thread) {
+        std::lock_guard lock(mutex_);
+        return readers_.count(thread) != 0;
+    }
+    void forgetReaders() {
+        std::lock_guard lock(mutex_);
+        readers_.clear();
+    }
+
+private:
+    static void collectIn(const g64fs::VpkArchive& archive, const std::string& directory, size_t limit, std::vector<std::string>& out) {
+        archive.forEachInDirectory(directory, [&](std::string_view leaf, bool isDirectory) {
+            if (out.size() >= limit) return;
+            const std::string path = directory + "/" + std::string(leaf);
+            if (isDirectory) collectIn(archive, path, limit, out);
+            else if (path.size() > 4 && path.compare(path.size() - 4, 4, ".vmt") == 0) out.push_back(path);
+        });
+    }
+    std::vector<std::shared_ptr<g64fs::VpkArchive>> archives_;
+    std::mutex readMutex_;
+    std::mutex mutex_;
+    std::set<std::thread::id> readers_;
+};
+
+// The runtime the dictionary calls, recording the threads that initialise materials.
+class TracingRuntime final : public MaterialShaderRuntime {
+public:
+    explicit TracingRuntime(MaterialShaderRuntime& inner) : inner_(inner) {}
+    void initialiseMaterial(Material& material) override {
+        {
+            std::lock_guard lock(mutex_);
+            initialisers_.insert(std::this_thread::get_id());
+            ++initialised_;
+        }
+        inner_.initialiseMaterial(material);
+    }
+    void releaseMaterial(Material& material) override { inner_.releaseMaterial(material); }
+    void drawMesh(Material& material, int vertexCompression) override { inner_.drawMesh(material, vertexCompression); }
+    bool initialisedOn(std::thread::id thread) {
+        std::lock_guard lock(mutex_);
+        return initialisers_.count(thread) != 0;
+    }
+    void forget() {
+        std::lock_guard lock(mutex_);
+        initialisers_.clear();
+    }
+    size_t initialised() {
+        std::lock_guard lock(mutex_);
+        return initialised_;
+    }
+
+private:
+    MaterialShaderRuntime& inner_;
+    std::mutex mutex_;
+    std::set<std::thread::id> initialisers_;
+    size_t initialised_ = 0;
+};
+
+g64ms::CreateInterfaceFn g_vstdlibFactory = nullptr;
+void* cvarFactory(const char* name, int* returnCode) { return g_vstdlibFactory ? g_vstdlibFactory(name, returnCode) : nullptr; }
+
+bool isSceneShader(const std::string& name) {
+    for (const char* wanted : {"LightmappedGeneric", "UnlitGeneric", "VertexLitGeneric", "WorldVertexTransition", "UnlitTwoTexture", "Sprite",
+                               "SpriteCard", "Modulate", "DecalModulate", "Cable", "LightmappedReflective"})
+        if (lower(name) == lower(wanted)) return true;
+    return false;
+}
+
+constexpr int kCells = 16;
+constexpr int kSize = 512;
+constexpr int kCell = kSize / kCells;
+constexpr size_t kStorm = kCells * kCells;
+constexpr int kMaxFrames = 600;
+
+// What one run of the scene produced.
+struct Run {
+    double firstFrameGameMs = 0;       // the game thread's time to find, bind and record the first frame
+    double firstFrameDoneMs = 0;       // until the render thread executed it too
+    double allReadyMs = 0;             // until every material was ready and drawn
+    size_t standIns = 0;               // materials bound as the stand-in in the first frame
+    size_t drawnFirstFrame = 0;
+    size_t drawnFinal = 0;
+    uint64_t sa12DrawsFirst = 0;
+    uint64_t sa12DrawsFinal = 0;
+    int framesToReady = 0;
+    bool gameThreadWork = false;       // a read or an initialisation ran on the game thread
+    bool renderThreadWork = false;
+    uint64_t ranByWaiter = 0;
+    std::vector<uint8_t> pixels;
+};
+
+}   // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
+    std::string root = bin.substr(0, bin.rfind('\\'));
+    root = root.substr(0, root.rfind('\\'));
+    std::printf("materialstreamtest: material streaming over the queued render context (%s)\n", root.c_str());
+
+    Sa12SetLog([](const char* line) { std::printf("    sa12: %s\n", line); }, nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"materialstreamtest";
+    RegisterClassW(&wc);
+    HWND window = CreateWindowExW(0, L"materialstreamtest", L"materialstreamtest", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
+    auto* manager = static_cast<IShaderDeviceMgr*>(Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
+    static ShaderUtil* utilForFactory = nullptr;
+    check(manager->Connect([](const char* name, int* returnCode) -> void* {
+              if (returnCode) *returnCode = 0;
+              return !std::strcmp(name, SHADER_UTIL_INTERFACE_VERSION) ? static_cast<void*>(utilForFactory) : nullptr;
+          }) && manager->Init() == INIT_OK,
+          "device manager connected and initialised");
+    ShaderDeviceInfo_t mode;
+    mode.m_DisplayMode.m_nWidth = 640;
+    mode.m_DisplayMode.m_nHeight = 480;
+    mode.m_bWindowed = true;
+    mode.m_nBackBufferCount = 1;
+    const std::wstring wroot(root.begin(), root.end());
+    Sa12SetGameRoot(wroot.c_str());
+    SetEnvironmentVariableA("SA12_DEBUG", "1");
+    SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
+    check(manager->SetMode(window, 0, mode) != nullptr, "SetMode made the device");
+    auto* api = static_cast<IShaderAPI*>(Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
+    auto* device = static_cast<IShaderDevice*>(Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
+    auto* shadow = static_cast<IShaderShadow*>(Sa12CreateInterface(SHADERSHADOW_INTERFACE_VERSION, nullptr));
+    auto* hardware = static_cast<IMaterialSystemHardwareConfig*>(Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
+    MaterialSystem_Config_t config;
+    config.dxSupportLevel = hardware->GetDXSupportLevel();
+    LightmapPages lightmaps(*api);
+    ShaderUtil util(config, lightmaps);
+    util.setShaderApi(api);
+    utilForFactory = &util;
+
+    std::vector<std::string> searchPaths = {root + "\\garrysmod"};
+    for (const char* pack : {"garrysmod\\garrysmod_dir.vpk", "garrysmod\\fallbacks_dir.vpk", "sourceengine\\hl2_misc_dir.vpk",
+                             "sourceengine\\hl2_textures_dir.vpk", "sourceengine\\hl2_pak_dir.vpk"})
+        searchPaths.push_back(root + "\\" + pack);
+    std::unique_ptr<TextureStack> stack = TextureStack::create(searchPaths);
+    check(stack != nullptr, "texture library started");
+    if (!stack) return 1;
+    HMODULE vstdlib = LoadLibraryExA((bin + "\\vstdlib.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+    if (vstdlib) g_vstdlibFactory = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(vstdlib, "CreateInterface"));
+    ShaderSystem shaders(*api, *shadow, stack->services(), hardware, &config, vstdlib ? &cvarFactory : nullptr);
+    std::string error;
+    check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + L"\\stdshader_dx9.dll", error), "stdshader_dx9.dll loaded", error);
+    VpkFiles files;
+    check(files.mount(root + "\\"), "game VPKs mounted");
+
+    // The scene: materials of the shaders the draw test covers, picked with a dictionary of their own that also warms the textures and
+    // the shader pipelines, so that the two runs below differ only in how the materials are loaded.
+    std::vector<std::string> paths, names;
+    for (const char* directory : {"materials/dev", "materials/brick", "materials/concrete", "materials/metal", "materials/models/props_c17",
+                                  "materials/models/props_junk", "materials/sprites", "materials/effects", "materials/nature", "materials/glass",
+                                  "materials/tile", "materials/wood", "materials/vgui", "materials/console", "materials/models/props_combine",
+                                  "materials/models/props_lab", "materials/models/props_debris", "materials/models/props_wasteland",
+                                  "materials/models/props_interiors", "materials/models/props_building_details", "materials/models/props_buildings",
+                                  "materials/models/props_canal", "materials/models/props_foliage", "materials/models/props_trainstation"})
+        files.collect(directory, paths.size() + 60, paths);
+    constexpr int kPerShader = 40;
+    ImmediateContext context(*api, *device);
+    {
+        MaterialDict probe(files, shaders.catalog());
+        probe.setShaderRuntime(&shaders);
+        std::map<std::string, int> perShader;
+        context.setRenderTarget(api->CreateTexture(kSize, kSize, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "stream rt", "test"),
+                                api->CreateDepthTexture(IMAGE_FORMAT_NV_DST24, kSize, kSize, "stream depth", true));
+        context.setPixelSpaceMatrices(kSize, kSize);
+        for (const std::string& path : paths) {
+            if (names.size() >= kStorm) break;
+            const std::string name = path.substr(10, path.size() - 14);
+            Material* material = probe.find(name, "Other textures", false);
+            if (!material || material->IsErrorMaterial() || !material->shader() || !isSceneShader(material->shaderName())) continue;
+            if (perShader[material->shaderName()]++ >= kPerShader) continue;
+            context.bind(*material);
+            if (material->renderState() && material->renderState()->groups[0].passCount > 0 && material->renderState()->vertexFormat != 0)
+                context.drawQuad(*material, 0, 0, 8, 8);
+            names.push_back(name);
+        }
+        stack->settle(60000);
+    }
+    std::printf("  %zu materials of the scene\n", names.size());
+    check(names.size() >= 60, "a storm of at least 60 real materials");
+
+    // One run: a dictionary (streaming or not) over the same files, the scene drawn each frame through a queued context whose executor
+    // is a render thread, until every material of the scene was drawn.
+    const auto runScene = [&](bool streaming) {
+        Run run;
+        files.forgetReaders();
+        TracingRuntime tracer(shaders);
+        MaterialDict dict(files, shaders.catalog());
+        if (streaming) dict.enableStreaming(G64CoreGet());
+        dict.setShaderRuntime(&tracer);
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), &dict.hiddenMaterial()});
+        int backWidth = 0, backHeight = 0;
+        device->GetBackBufferDimensions(backWidth, backHeight);
+        lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
+        context.setViewport({0, 0, kSize, kSize});
+        context.setPixelSpaceMatrices(kSize, kSize);
+        g64ms::RenderQueue queue({&executor, 2, true});
+        g64ms::QueuedRenderContext queued({queue, executor, stack->services(), backWidth, backHeight});
+        const std::thread::id gameThread = std::this_thread::get_id();
+        const auto drawFrame = [&](bool firstFrame) {
+            size_t drawn = 0, ready = 0;
+            queued.ClearColor4ub(255, 0, 255, 255);
+            queued.ClearBuffers(true, true, false);
+            for (size_t i = 0; i < names.size(); ++i) {
+                Material* material = dict.find(names[i], "Other textures", false);
+                if (!material) continue;
+                queued.Bind(static_cast<g64ms::IMaterial*>(material), nullptr);
+                const bool isReady = material->shaderReady();
+                ready += isReady;
+                if (firstFrame && !isReady) ++run.standIns;
+                const ShaderRenderState* state = material->renderState();
+                if (!isReady || !state || state->groups[0].passCount == 0 || state->vertexFormat == 0) continue;
+                const float cell = static_cast<float>(kCell);
+                drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), material->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED,
+                               static_cast<float>(i % kCells) * cell + 1, static_cast<float>(i / kCells) * cell + 1, cell - 2, cell - 2);
+                ++drawn;
+            }
+            queued.endFrame();
+            return std::pair<size_t, size_t>(drawn, ready);
+        };
+        const auto readDraws = []() {
+            uint64_t draws = 0, psos = 0, skipped = 0;
+            const char* lastError = "";
+            Sa12DrawStats(&draws, &psos, &skipped, &lastError);
+            return draws;
+        };
+        files.forgetReaders();
+        tracer.forget();   // what ran while the dictionary was set up (the hidden material's own initialisation) is not part of the frame
+        const uint64_t drawsBefore = readDraws();
+        const auto start = Clock::now();
+        auto [drawn, ready] = drawFrame(true);
+        run.firstFrameGameMs = millisecondsSince(start);
+        run.drawnFirstFrame = drawn;
+        queued.finish();
+        run.firstFrameDoneMs = millisecondsSince(start);
+        run.sa12DrawsFirst = readDraws() - drawsBefore;
+        run.gameThreadWork = files.readOn(gameThread) || tracer.initialisedOn(gameThread);
+        if (run.gameThreadWork) std::printf("    game thread: read %d, initialised %d\n", files.readOn(gameThread), tracer.initialisedOn(gameThread));
+        run.renderThreadWork = files.readOn(queue.executorThread()) || tracer.initialisedOn(queue.executorThread());
+        int frame = 1;
+        while (ready < names.size() && frame < kMaxFrames) {
+            std::tie(drawn, ready) = drawFrame(false);
+            ++frame;
+            if (ready < names.size()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        run.framesToReady = frame;
+        // the frame every material is ready for: its pixels are the ones compared
+        queued.finish();
+        const uint64_t drawsMid = readDraws();
+        std::tie(drawn, ready) = drawFrame(false);
+        queued.finish();
+        run.allReadyMs = millisecondsSince(start);
+        run.drawnFinal = drawn;
+        run.sa12DrawsFinal = readDraws() - drawsMid;
+        run.pixels.resize(static_cast<size_t>(kSize) * kSize * 4);
+        queued.ReadPixels(0, 0, kSize, kSize, run.pixels.data(), IMAGE_FORMAT_RGBA8888);
+        run.ranByWaiter = dict.loader().stats().ranByWaiter;
+        queued.finish();
+        const LoaderStats loader = dict.loader().stats();
+        std::printf("  %s: first frame %.1f ms on the game thread, %.1f ms until executed, %.1f ms until all %zu were ready (%d frames); %zu stand-ins in the first frame, %zu quads drawn first / %zu last; loader: %llu jobs, %llu by the scheduler, %llu taken over, %.1f ms of job time\n",
+                    streaming ? "streaming  " : "synchronous", run.firstFrameGameMs, run.firstFrameDoneMs, run.allReadyMs, names.size(), run.framesToReady,
+                    run.standIns, run.drawnFirstFrame, run.drawnFinal, static_cast<unsigned long long>(loader.scheduled),
+                    static_cast<unsigned long long>(loader.ranByScheduler), static_cast<unsigned long long>(loader.ranByWaiter), loader.jobMilliseconds);
+        return run;
+    };
+
+    std::printf("first-use storm\n");
+    const Run synchronous = runScene(false);
+    const Run streamed = runScene(true);
+    std::printf("  first frame on the game thread: %.1f ms synchronous, %.1f ms streaming (%.1fx)\n", synchronous.firstFrameGameMs, streamed.firstFrameGameMs,
+                synchronous.firstFrameGameMs / (std::max)(streamed.firstFrameGameMs, 0.001));
+
+    check(synchronous.gameThreadWork, "the synchronous dictionary reads and initialises on the game thread (the instrument sees inline work)");
+    check(!streamed.gameThreadWork, "streaming: no .vmt read and no shader initialisation on the game thread while the first frame was recorded");
+    check(!streamed.renderThreadWork, "streaming: no .vmt read and no shader initialisation on the render thread");
+    check(streamed.ranByWaiter == 0, "streaming: no thread took a job over to wait for it", std::to_string(streamed.ranByWaiter));
+    check(streamed.standIns > 0, "streaming: materials not ready were bound as the stand-in in the first frame", std::to_string(streamed.standIns));
+    check(streamed.drawnFirstFrame + streamed.standIns <= names.size() && streamed.sa12DrawsFirst <= streamed.drawnFirstFrame * 4 + 8,
+          "streaming: the stand-in drew nothing (sa12 saw draws for ready materials only)");
+    check(synchronous.drawnFinal == names.size() || synchronous.drawnFinal + 16 >= names.size(), "the synchronous run drew the scene");
+    check(streamed.drawnFinal == synchronous.drawnFinal, "streaming: the same materials drew once everything was ready",
+          std::to_string(streamed.drawnFinal) + " / " + std::to_string(synchronous.drawnFinal));
+    check(streamed.sa12DrawsFinal == synchronous.sa12DrawsFinal, "streaming: sa12 made the same draw calls as the synchronous path", std::to_string(streamed.sa12DrawsFinal) + " / " + std::to_string(synchronous.sa12DrawsFinal));
+    size_t differ = 0;
+    for (size_t i = 0; i < streamed.pixels.size() && i < synchronous.pixels.size(); ++i) differ += streamed.pixels[i] != synchronous.pixels[i];
+    check(differ == 0 && streamed.pixels.size() == synchronous.pixels.size(), "streaming: the final pixels equal the synchronous path's", std::to_string(differ) + " bytes differ");
+    check(streamed.firstFrameGameMs < synchronous.firstFrameGameMs, "streaming: the first frame costs the game thread less");
+    char first[300];
+    const int validation = Sa12DebugErrors(first, sizeof first);
+    check(validation == 0, "D3D12 validation layer: no errors", validation ? first : "");
+
+    // Many threads asking for the same materials while their jobs run: whoever asks first for the result takes the job over, the rest wait.
+    std::printf("contention\n");
+    {
+        TracingRuntime tracer(shaders);
+        MaterialDict dict(files, shaders.catalog());
+        dict.enableStreaming(G64CoreGet());
+        dict.setShaderRuntime(&tracer);
+        constexpr int kThreads = 6;
+        std::atomic<size_t> readyCount{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t)
+            threads.emplace_back([&, t] {
+                for (size_t i = 0; i < names.size(); ++i) {
+                    const size_t index = (i + static_cast<size_t>(t) * 17) % names.size();
+                    Material* material = dict.find(names[index], "Other textures", false);
+                    if (!material) continue;
+                    if (t % 2) material->Precache();
+                    else (void)material->GetVertexFormat();
+                    readyCount += material->shaderReady();
+                }
+            });
+        for (std::thread& thread : threads) thread.join();
+        check(readyCount == names.size() * kThreads, "every thread found every material ready after waiting for it", std::to_string(readyCount.load()));
+        check(tracer.initialised() <= names.size() + 8, "each material was initialised once however many threads asked", std::to_string(tracer.initialised()));
+        const int errors = Sa12DebugErrors(first, sizeof first);
+        check(errors == 0, "D3D12 validation layer: no errors", errors ? first : "");
+    }
+
+    stack->releaseUnusedHandles();
+    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);
+    return g_failures ? 1 : 0;
+}

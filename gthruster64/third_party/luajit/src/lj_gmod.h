@@ -156,7 +156,6 @@ extern int gmod_pairsorder;
 
 extern int gmod_gcpace;
 extern lua_State *gmod_gcoff_L;
-extern int gmod_gcoff_busy;	/* lj_gc.c */
 #define gmod_pace_on(g) \
   (gmod_gcpace && (g)->gmod_gccycles && (g)->gc.pause == LUAI_GCPAUSE && \
    (g)->gc.stepmul == LUAI_GCMUL)

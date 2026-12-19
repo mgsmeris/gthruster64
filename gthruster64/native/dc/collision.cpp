@@ -37,8 +37,6 @@ void MdlCache::requestCollision(MdlHandle handle, Entry& e) {
     job->chain = true;
     job->includes = std::move(includes);
     job->ok = true;
-    job->arrivals.store(2);
-    job->submitted.store(true);
     LoadJob* raw = job.release();
     ++stats_.jobsSubmitted;
     active_.push_back(raw);

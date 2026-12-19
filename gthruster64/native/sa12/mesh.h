@@ -254,6 +254,12 @@ public:
     Mesh* vertexOverride = nullptr;
     Mesh* indexOverride = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS batchV = 0, batchI = 0;   // uploaded this batch
+    // The vertex of the buffer index 0 of a draw refers to: a model's groups share one buffer and each range of them counts its indices from its own first vertex
+    // (Sa12SetMeshBaseVertex; the studio draws set it before each range).
+    int baseVertex = 0;
+    // The vertex the shader's vertex id counts from (Sa12SetMeshVertexIdBase): a flexed range has its morph's vertices numbered from its own first vertex.
+    // 0 keeps the ids absolute in the buffer, as the other draws read them.
+    int vertexIdBase = 0;
     // extra streams
     Mesh* colorMesh = nullptr; int colorOffset = 0;
     Mesh* flexMesh = nullptr; int flexOffset = 0;

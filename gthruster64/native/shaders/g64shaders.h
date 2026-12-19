@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 #include "abi/g64_abi.h"
+#include "pass_state.h"
 
 namespace g64
 {
@@ -113,21 +114,6 @@ enum VertexAttribute : uint32_t
     VertexWrinkle = 1u << 12,      // float TEXCOORD3: the flexed wrinkle weight (the stock flex stream's w times the model's wrinkle flex scale)
 };
 
-enum class BlendMode : uint8_t
-{
-    None,
-    Alpha,            // src alpha, 1 - src alpha
-    AlphaAdd,         // src alpha, one
-    Add,              // one, one
-    InvAlphaAdd,      // 1 - src alpha, one (second pass of kRenderTransAlphaAdd)
-    PremultipliedAlpha,   // one, 1 - src alpha
-    InverseAlpha,         // 1 - src alpha, src alpha (the masked refraction)
-    Modulate2x,           // destination colour, source colour: twice the product, so that 0.5 leaves the target as it is (decals)
-};
-
-// Grey fades toward 0.5, the colour that leaves a Modulate2x target unchanged.
-enum class FogMode : uint8_t { FogColor, Black, Grey };
-
 // FrameBufferDepth: the frame buffer copy whose alpha channel holds the scene depth (the stock TEXTURE_FRAME_BUFFER_FULL_DEPTH).
 // FrameBuffer: the copy of the frame buffer that refractive materials sample (the stock TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0).
 enum class StandardTexture : uint8_t { None, White, Black, Lightmap, FlatNormal, Grey, FrameBufferDepth, FrameBuffer };
@@ -140,20 +126,6 @@ struct TextureBinding
     uint32_t frame = 0;
     bool cube = false;
     bool srgbRead = false;
-};
-
-struct PassState
-{
-    BlendMode blend = BlendMode::None;
-    bool cullBackFaces = true;
-    bool depthTest = true;
-    bool depthWrite = true;
-    bool depthEqual = false;       // the depth test passes only at equal depth (an alpha-tested flashlight pass)
-    bool alphaWrite = false;
-    bool decalDepthBias = false;   // the stock decal polygon offset: the surface draws in front of the one it lies on
-    bool gammaTarget = false;      // the pass writes and blends gamma values: bind the target's non-sRGB view (the stock
-                                   // pass turns sRGB writes off, as sa12 does for D3DRS_SRGBWRITEENABLE 0)
-    FogMode fog = FogMode::FogColor;
 };
 
 enum class Program : uint32_t { Sprite = 1, Lightmapped = 2, Generic = 3, GenericBump = 4, GenericSkin = 5, WorldFlashlight = 6, Sky = 7, SpriteCard = 8, WorldTwoTexture = 9, Water = 10, WaterCheap = 11, Refract = 12, Eyes = 13, EyeRefract = 14, SkyHdrCompressed = 15, DecalModulate = 16 };

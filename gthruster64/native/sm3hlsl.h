@@ -37,6 +37,7 @@ struct Options
     uint32_t clipMask = 0;       // vertex shaders: enabled user clip planes
     uint32_t shadowMask = 0;     // pixel samplers bound to depth textures (comparison)
     uint32_t softShadows = 0;    // 1: those compares are filtered over a disc (gfx_soft_shadows); only with a shadowMask
+    uint32_t reversedZ = 0;      // 1: the depth buffer is reversed (gfx_reversed_z, sa12/depth.h): shadow compares and a written depth are 1 minus the stock value
     uint32_t uintInputs = 0;     // vertex inputs v# fed unsigned integers (UBYTE4)
     uint32_t sintInputs = 0;     // vertex inputs v# fed signed integers (SHORT2, SHORT4)
 };
@@ -620,8 +621,9 @@ private:
             if (m_pixel && (m_o.shadowMask >> sn & 1))
             {
                 std::string w = ctl == 1 ? uv + ".w" : "1.0";
-                if (m_o.softShadows) v = "d9shadow(tex" + std::to_string(sn) + ", cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + uv + ".z / " + w + ").xxxx";
-                else v = tex + ".SampleCmpLevelZero(cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + uv + ".z / " + w + ").xxxx";
+                const std::string z = (m_o.reversedZ ? "(1.0 - " + uv + ".z / " + w + ")" : uv + ".z / " + w);
+                if (m_o.softShadows) v = "d9shadow(tex" + std::to_string(sn) + ", cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + z + ").xxxx";
+                else v = tex + ".SampleCmpLevelZero(cmp" + std::to_string(sn) + ", " + uv + ".xy / " + w + ", " + z + ").xxxx";
             }
             else if (op == TEXLDL || !m_pixel) v = tex + ".SampleLevel(" + smp + ", " + c + ", " + uv + ".w)";
             else if (op == TEXLDD) { if (!need(4)) return false; std::string g = ty == 2 ? ".xy" : ".xyz"; v = tex + ".SampleGrad(" + smp + ", " + c + ", (" + S(2) + ")" + g + ", (" + S(3) + ")" + g + ")"; }
@@ -853,7 +855,7 @@ private:
         }
         o += "    D9Out o;\n";
         for (int k = 0; k < 4; k++) if (cols >> k & 1) o += "    o.oC" + std::to_string(k) + " = oC" + std::to_string(k) + ";\n";
-        if (m_depthOut) o += "    o.oDepth = oDepth;\n";
+        if (m_depthOut) o += m_o.reversedZ ? "    o.oDepth = 1.0 - oDepth;\n" : "    o.oDepth = oDepth;\n";
         o += "    return o;\n}\n";
     }
 };

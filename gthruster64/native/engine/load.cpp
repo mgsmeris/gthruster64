@@ -728,6 +728,7 @@ void RunPrefetch(void*)
     uint32_t dataSize = 0, tableSize = 0;
     const auto data = s.cache.Pinned(43, dataSize);
     const auto table = s.cache.Pinned(44, tableSize);
+    prefetch::ConnectRenderer();
     auto prefetcher = std::make_unique<prefetch::Prefetcher>(*s.core, s.fs, ReadAsync);
     if (data && table) prefetcher->AddMaterials(prefetch::MaterialPaths(data.get(), dataSize, table.get(), tableSize));
     if (s.staticProps) prefetcher->AddModels(prefetch::ModelBases(s.staticProps.get(), s.staticPropsSize));

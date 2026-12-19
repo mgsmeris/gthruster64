@@ -127,9 +127,10 @@ struct DecalLodView {
 // The decals of one model. Game thread only; draws read the views.
 class DecalList {
 public:
-    explicit DecalList(HardwareModel* model) : model_(model) {}
+    explicit DecalList(HardwareModel* model) : model_(model), loaded_(model->loaded) {}
 
-    HardwareModel* model() const { return model_; }
+    // The model the list belongs to; null once the model is unloaded, however long the engine keeps the list.
+    HardwareModel* model() const { return loaded_.expired() ? nullptr : model_; }
 
     // The view a draw at `lod` takes; rebuilt only after the LOD's decals changed.
     std::shared_ptr<const DecalLodView> view(int lod);
@@ -155,6 +156,7 @@ private:
     };
 
     HardwareModel* model_;
+    std::weak_ptr<const void> loaded_;
     std::array<LodState, kMaxLods> lods_;
 };
 

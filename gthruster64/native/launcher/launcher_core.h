@@ -629,6 +629,7 @@ inline const std::vector<Feature>& Features()
         { "fast_profiler", L"Lighter stutter report", L"the engine's profiler records at less cost", Group::Recommended, true },
         { "shaderapi_d3d12", L"DirectX 12 renderer", L"native D3D12; not finished, may not start", Group::Experimental, false },
         { "engine_load", L"Our own map load", L"map files read ahead and unpacked on worker threads; not tested in game", Group::Experimental, false },
+        { "load_frames", L"Loading screen as normal frames", L"drawn every 50 to 100 ms through the whole load, window messages taken; not tested in game", Group::Experimental, false },
         { "gfx_aniso", L"Sharper textures at a slant", L"16x anisotropic filtering of world and model textures; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_mip_bias", L"Sharper distant textures", L"a finer mip level is chosen for world and model textures; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_aa", L"Smooth edges", L"anti-aliasing of the scene before the interface; needs the DirectX 12 renderer", Group::Experimental, false },
@@ -636,6 +637,7 @@ inline const std::vector<Feature>& Features()
         { "gfx_ssao", L"Ambient occlusion", L"darker corners and creases from the scene's depth; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_soft_shadows", L"Soft flashlight shadows", L"filtered edges on flashlight and projected texture shadows; needs the DirectX 12 renderer", Group::Experimental, false },
         { "gfx_hdr_tonemap", L"Filmic HDR look", L"a film-style curve on HDR maps instead of Source's tone scale; needs the DirectX 12 renderer", Group::Experimental, false },
+        { "gfx_reversed_z", L"Less flicker on distant surfaces", L"float depth buffers with the near plane at 1, so overlapping surfaces far away stop fighting; needs the DirectX 12 renderer", Group::Experimental, false },
         { "engine_frame", L"Our own frame loop", L"the frame limiter's wait does useful work; not tested in game", Group::Experimental, false },
         { "pass_jobs", L"Bone passes on shared workers", L"threaded bone setup runs on our job workers; not tested in game", Group::Experimental, false },
         { "gc_worker", L"Lua cleanup on a second thread", L"needs the newer Lua engine; not tested in game", Group::Experimental, false },
@@ -697,6 +699,61 @@ inline std::vector<Option> SettingsToSave(const std::vector<Option>& screen)
     std::vector<Option> out = screen;
     for (const char* k : RetiredSwitches()) out.push_back({ k, false });
     return out;
+}
+
+// ---------------------------------------------------------------- installing a release
+
+// The DLLs of the release that other DLLs load by their full path, relative to the install folder. They sit in
+// bin\win64 beside the replacements that need them (redirect.h), are in the manifest like every shipped file, and so are
+// checked and repaired with it.
+inline const std::vector<std::wstring>& SharedDlls()
+{
+    static const std::vector<std::wstring> list = { L"gthruster64_core.dll", L"bin\\win64\\g64stream.dll", L"bin\\win64\\g64render.dll" };
+    return list;
+}
+
+// Adds the options a release introduces to the user's file, keeping the user's choices.
+inline void MergeOptions(const std::wstring& fromPackage, const std::wstring& user);
+
+// Copies a verified release folder into `target`: shipped files, their pristine copies, the manifest and metadata. The
+// user's options and launcher.cfg are kept (new options added). `running` is the launcher's own file: it is renamed aside
+// before it is replaced (allowed while it runs) and deleted at the next start.
+inline bool InstallFiles(const std::wstring& package, const std::wstring& target, const std::wstring& running, std::wstring& why)
+{
+    auto files = ReadManifest(Join(package, L"manifest.txt"));
+    if (files.empty()) { why = L"the release has no manifest.txt"; return false; }
+    for (auto& e : files)
+        if (Sha256File(Join(package, e.path)) != e.sha) { why = L"the release's " + e.path + L" does not match its manifest"; return false; }
+    for (auto& e : files)
+    {
+        std::wstring to = Join(target, e.path);
+        if (!_wcsicmp(to.c_str(), running.c_str()))
+        {
+            DeleteFileW((to + L".old").c_str());
+            MoveFileExW(to.c_str(), (to + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (!CopyOver(Join(package, e.path), to) || !CopyOver(Join(package, e.path), Join(Join(target, L"pristine"), e.path)))
+        { why = L"could not write " + to; return false; }
+    }
+    for (const wchar_t* f : { L"manifest.txt", L"tested-builds.txt", L"version.txt" })
+        if (Exists(Join(package, f)) && !CopyOver(Join(package, f), Join(target, f))) { why = std::wstring(L"could not write ") + f; return false; }
+    if (Exists(Join(package, L"launcher.cfg")) && !Exists(Join(target, L"launcher.cfg"))) CopyOver(Join(package, L"launcher.cfg"), Join(target, L"launcher.cfg"));
+    if (Exists(Join(package, L"gthruster-options.txt"))) MergeOptions(Join(package, L"gthruster-options.txt"), Join(target, L"gthruster-options.txt"));
+    return true;
+}
+
+inline void MergeOptions(const std::wstring& fromPackage, const std::wstring& user)
+{
+    if (!Exists(user)) { CopyOver(fromPackage, user); return; }
+    auto mine = ReadOptions(user);
+    bool added = false;
+    for (auto& o : ReadOptions(fromPackage))
+    {
+        bool have = false;
+        for (auto& m : mine) have |= m.key == o.key;
+        if (!have) { mine.push_back(o); added = true; }
+    }
+    if (added) WriteOptions(user, mine);
 }
 
 // ---------------------------------------------------------------- the overlay (gthruster64.exe)

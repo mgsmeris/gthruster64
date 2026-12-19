@@ -241,6 +241,31 @@ int main()
               "overlay: the companion command line", Narrow(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321)));
     }
 
+    // ---- a release with the shared DLLs: --install-to puts g64stream.dll and g64render.dll into gthruster64\bin\win64, the
+    // integrity check knows them, and a damaged one comes back from the pristine folder
+    {
+        std::wstring release = Join(tmp, L"release"), game = Join(tmp, L"installed-game");
+        std::vector<std::wstring> files = { L"gthruster64-launcher.exe", L"gthruster64-ingame.dll", L"bin\\win64\\shaderapidx9.dll" };
+        for (const std::wstring& dll : SharedDlls()) files.push_back(dll);
+        for (auto& f : files) WriteAll(Join(release, f), "content of " + Narrow(f));
+        WriteAll(Join(release, L"manifest.txt"), ManifestText(MakeManifest(release, files)));
+        WriteAll(Join(release, L"gthruster-options.txt"), "mod_filesystem=0\n");
+        std::wstring target = Join(game, L"gthruster64"), why;
+        Check(InstallFiles(release, target, Join(target, L"gthruster64-launcher.exe"), why), "install: a release with its manifest installs", Narrow(why));
+        bool present = true;
+        for (const wchar_t* f : { L"bin\\win64\\g64stream.dll", L"bin\\win64\\g64render.dll", L"gthruster64_core.dll" })
+            present &= Exists(Join(target, f)) && Exists(Join(Join(target, L"pristine"), f));
+        Check(present, "install: g64stream.dll and g64render.dll land in bin\\win64 (and the core beside the module), each with a pristine copy");
+        Check(CheckAndRepair(target).ok == int(files.size()), "install: the integrity check covers every shared DLL");
+        WriteAll(Join(target, L"bin\\win64\\g64render.dll"), "changed by Steam's verify");
+        DeleteFileW(Join(target, L"bin\\win64\\g64stream.dll").c_str());
+        auto repaired = CheckAndRepair(target);
+        Check(repaired.repaired.size() == 2 && repaired.broken.empty() && Exists(Join(target, L"bin\\win64\\g64stream.dll")),
+              "install: a damaged and a missing shared DLL are restored from pristine");
+        WriteAll(Join(release, L"bin\\win64\\g64render.dll"), "tampered");
+        Check(!InstallFiles(release, Join(game, L"second"), L"", why), "install: a file that does not match the manifest refuses the whole release");
+    }
+
     RemoveTree(tmp);
     printf(g_fail ? "launchertest: FAIL (%d)\n" : "launchertest: PASS\n", g_fail);
     return g_fail ? 1 : 0;

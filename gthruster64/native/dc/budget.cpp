@@ -1,8 +1,14 @@
 // The budget of the model cache (docs/datacache-rewrite.md 3.6). The vertex files, hardware meshes and animation
 // blocks are the data that can be read again; once their accounted bytes pass the data cache's size, the ones
 // used longest ago are dropped. Never dropped: headers and collision sets (the engine keeps pointers into them for as
-// long as a model lives), anything touched in this or the previous frame, anything while a lock is held, and a vertex
-// file whose hardware mesh is still resident.
+// long as a model lives), anything touched in this or the previous frame, and a vertex file whose hardware mesh is
+// still resident.
+//
+// Locks. The engine holds a header lock (LockStudioHdr) for as long as an entity lives, so those cannot gate eviction: they
+// protect the header, which is never dropped. The BeginLock brackets cover the short spans in which a caller works with
+// the pointers it was given. Inside one, vertex files and animation blocks are still dropped (their bytes go to the
+// retired list and are freed after the last bracket has ended, at least two frames on), but a hardware mesh, which the
+// renderer frees at once, waits; when that leaves the cache over its budget the end of the last bracket evicts.
 #include "data_cache.h"
 #include "mdl_cache.h"
 
@@ -25,10 +31,12 @@ struct Candidate {
 }   // namespace
 
 int MdlCache::enforceBudget() {
-    if (!onGameThread() || lockDepth_.load() != 0) return 0;
+    if (!onGameThread()) return 0;
     const size_t limit = dataCache().maxBytes();
     const size_t used = bytesInUse(DataType::StudioHwData) + bytesInUse(DataType::AnimBlock);
+    evictionDeferred_ = false;
     if (used <= limit) return 0;
+    const bool bracketed = lockDepth_.load() != 0;
 
     const int frame = frame_.load(std::memory_order_relaxed);
     std::vector<Candidate> candidates;
@@ -42,9 +50,9 @@ int MdlCache::enforceBudget() {
         Entry* e = entry(handle);
         if (!e) continue;
         const bool meshResident = e->types[static_cast<int>(DataType::StudioHwData)].state.load() != LoadState::Absent;
-        consider(handle, DataType::StudioHwData, 0, e->types[static_cast<int>(DataType::StudioHwData)]);
+        if (!bracketed) consider(handle, DataType::StudioHwData, 0, e->types[static_cast<int>(DataType::StudioHwData)]);
         if (!meshResident) consider(handle, DataType::Vertexes, 0, e->types[static_cast<int>(DataType::Vertexes)]);
-        for (int block = 0; block < e->animBlockCount; ++block) consider(handle, DataType::AnimBlock, block, e->animBlocks[static_cast<size_t>(block)]);
+        for (int block = 0; block < animBlockCount(*e); ++block) consider(handle, DataType::AnimBlock, block, e->animTableOwner->slots[static_cast<size_t>(block)]);
     }
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.lastUse < b.lastUse; });
 
@@ -59,6 +67,7 @@ int MdlCache::enforceBudget() {
         ++evicted;
         ++stats_.evictions;
     }
+    evictionDeferred_ = bracketed && remaining > limit;
     return evicted;
 }
 

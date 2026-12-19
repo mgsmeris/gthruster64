@@ -35,6 +35,7 @@
 namespace g64ms {
 
 class QueuedMesh;
+class VarBlock;
 
 struct QueuedContextParts {
     RenderQueue& queue;
@@ -66,6 +67,15 @@ public:
 
     const std::vector<std::string>& unsupportedCalls() const { return unsupportedNames_; }
     RenderQueue& queue() { return queue_; }
+
+    // What a bind makes ready for a draw the render thread runs later: the material and the copy of its variables the draw reads.
+    struct PreparedBind {
+        Material* material = nullptr;
+        VarBlock* block = nullptr;
+    };
+    // Game thread. Runs what Bind runs before it records anything (the load, the proxies, the snapshot of the variables) and hands the
+    // result to the caller, who takes its own references on both objects. False when the material is not ready: its draws are skipped.
+    bool prepareBind(Material& material, void* proxyData, PreparedBind* prepared);
 
     void BeginRender() override;
     void EndRender() override;
@@ -281,6 +291,7 @@ private:
     void keepTexture(ITexture* texture);
     const char* copyString(const char* text);
     void bindMaterial(Material& material, void* proxyData);
+    void bindStandIn(Material& material);
     void drawMesh(QueuedMesh& mesh, int firstIndex, int indexCount);
     void drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount);
     void recordPrimitive(QueuedMesh& mesh, MaterialPrimitiveType_t type);
@@ -306,6 +317,8 @@ private:
     static constexpr int kFrameBufferCopies = 4;
     ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     Material* currentMaterial_ = nullptr;
+    bool currentHidden_ = false;   // the bound material is still loading: its draws are not recorded
+    void* lastProxyData_ = nullptr;
     uint64_t lastKeptSerial_ = ~0ull;
     ITexture* lastKeptTexture_ = nullptr;
 

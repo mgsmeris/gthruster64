@@ -157,6 +157,7 @@ The defaults are the recommended settings, and most people never need to change 
 | Ambient occlusion | `gfx_ssao` | Off | Needs the DirectX 12 renderer; darker corners and creases from the scene's depth |
 | Soft flashlight shadows | `gfx_soft_shadows` | Off | Needs the DirectX 12 renderer; filtered edges on flashlight and projected texture shadows |
 | Filmic HDR look | `gfx_hdr_tonemap` | Off | Needs the DirectX 12 renderer; a film-style curve on maps with HDR lighting |
+| Less flicker on distant surfaces | `gfx_reversed_z` | Off | Needs the DirectX 12 renderer; float depth buffers with the near plane at 1, so decals and overlapping surfaces far away stop z-fighting |
 | Lua cleanup on a second thread | `gc_worker` | Off | Experimental; needs `lua_vm` and `gc_pacing` |
 
 The three report settings (`diag_jit`, `diag_file_opens`, `shadow_stats`) only write extra information to the log. Two of them cost performance, so leave them off unless you are investigating something.

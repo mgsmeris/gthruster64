@@ -70,7 +70,9 @@ public:
     // Darkens the back buffer by the occlusion of the scene's depth. The back buffer ends in the
     // render target state. Binds its own descriptor heap, root signature and targets, so the caller
     // must set its own again.
-    bool Apply(Frame& f, Retire& retire, const SceneProjection& proj, const DepthSource& depth, float viewModelDepth)
+    // viewModelDepth is in the stock convention (the end of the game's depth range); reversed: the buffer is a
+    // reversed one (depth.h) and its values are 1 minus the stock ones.
+    bool Apply(Frame& f, Retire& retire, const SceneProjection& proj, const DepthSource& depth, float viewModelDepth, bool reversed)
     {
         if (!fx.error.empty() || !proj.Valid()) return false;
         if (!fx.Made() && !Create(f.dev.Get())) return false;
@@ -84,7 +86,7 @@ public:
         const bool convert = depth.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         if (convert) Transition(l, { { depth.resource, depth.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
 
-        const Constants values = ConstantsFor(proj, f.height, viewModelDepth);
+        const Constants values = ConstantsFor(proj, f.height, viewModelDepth, reversed);
         fx.Begin(l, srvHeap.Get(), halfWidth, halfHeight);
         const D3D12_RESOURCE_STATES shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         Transition(l, { { ao.Get(), shaderRead, target } });
@@ -121,6 +123,7 @@ private:
         float radius, strength, falloffMul, falloffAdd;
         float pixelsPerUnit, maxRadiusPixels, minRadiusPixels, power;
         float viewModelDepth;
+        float depthSign, depthBase;     // a stock depth is depthBase + depthSign * the value in the buffer
     };
 
     FullscreenPasses fx;
@@ -137,7 +140,7 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE Table(View v) const { D3D12_GPU_DESCRIPTOR_HANDLE h = srvStart; h.ptr += UINT64(v) * srvStep; return h; }
 
     // A depth value d is m22 / m23 + m32 / w, so the distance in front of the camera is w = m32 / (d - m22 / m23).
-    static Constants ConstantsFor(const SceneProjection& p, UINT h, float viewModelDepth)
+    static Constants ConstantsFor(const SceneProjection& p, UINT h, float viewModelDepth, bool reversed)
     {
         // the weight of a sample falls from 1 to 0 over the outer 60% of the radius
         constexpr float FalloffShare = 0.6f;
@@ -151,6 +154,7 @@ private:
         c.maxRadiusPixels = MaxRadiusShare * float(h); c.minRadiusPixels = MinRadiusPixels;
         c.power = Power;
         c.viewModelDepth = viewModelDepth;
+        c.depthSign = reversed ? -1.0f : 1.0f; c.depthBase = reversed ? 1.0f : 0.0f;
         return c;
     }
 
@@ -209,11 +213,12 @@ private:
 cbuffer Params : register(b0)
 {
     float2 invTan;          // 1 / m00, 1 / m11: a pixel's direction from its place on the screen
-    float depthA, depthB;   // the distance in front of the camera is depthB / (depth - depthA)
+    float depthA, depthB;   // the distance in front of the camera is depthB / (stock depth - depthA)
     float radius, strength, falloffMul, falloffAdd;
     float pixelsPerUnit;    // pixels a unit covers at distance 1
     float maxRadiusPixels, minRadiusPixels, power;
     float viewModelDepth;   // the end of the view model's depth range; 0: no view model this frame
+    float depthSign, depthBase;     // stock depth = depthBase + depthSign * buffer value (reversed buffer: 1 - value)
 };
 Texture2D<float> depthTex : register(t0);
 Texture2D<float> aoTex : register(t1);
@@ -233,9 +238,11 @@ int2 OcclusionSize() { uint w, h; aoTex.GetDimensions(w, h); return int2(w, h); 
 float3 ViewPosition(int2 p, out bool ok)
 {
     int2 size = Size();
-    float d = depthTex.Load(int3(clamp(p, int2(0, 0), size - 1), 0));
+    float raw = depthTex.Load(int3(clamp(p, int2(0, 0), size - 1), 0));
+    float d = depthBase + depthSign * raw;
     ok = d > viewModelDepth && d < 1.0;
-    float w = depthB / (d - depthA);
+    // not through d: 1 - raw rounds away the far distances a reversed buffer keeps
+    float w = depthB / (depthSign * raw + (depthBase - depthA));
     float2 ndc = float2((p.x + 0.5) / size.x * 2.0 - 1.0, 1.0 - (p.y + 0.5) / size.y * 2.0);
     return float3(ndc * invTan * w, w);
 }

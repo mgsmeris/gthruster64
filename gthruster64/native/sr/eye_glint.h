@@ -4,7 +4,9 @@
 // texture's gamma) and the BGRA8888 case of the regenerator 0x180023AA0. The tests call the stock functions and compare.
 //
 // The stock render-target path (r_glint_procedural 0, hardware that can draw to a target: 0x1800261C0) draws the same glints
-// through the material system; this front always takes the procedural path, the one stock takes with r_glint_procedural 1.
+// through the material system: a quad per glint into the render target, which the EyeGlint shader turns into the falloff. The
+// quads are built here (buildGlintVertices); the backend draws them. The decision between the two paths, the black texture for
+// a small eye and the binding of `$glint` are those of 0x180024ED0 (EyeGlint::prepare).
 #pragma once
 #include "a2_api.h"
 #include "context_block.h"
@@ -16,8 +18,7 @@
 
 namespace sr {
 
-constexpr int kGlintTextureSize = 32;
-constexpr int kMaxGlints = 16;                           // the regenerator's list capacity
+constexpr int kMaxGlints = 16;                          // the regenerator's list capacity
 constexpr uint32_t kGlintTextureFlags = 0x300;           // the flags stock creates the procedural texture with (no mips, clamped)
 constexpr float kDefaultTextureGamma = 2.2f;
 
@@ -52,6 +53,11 @@ void drawGlint(const GlintSurface& surface, const GlintGamma& gamma, float x, fl
 // The regenerator's body: the image cleared, then every glint drawn in list order.
 void renderGlints(const GlintSurface& surface, const GlintGamma& gamma, const GlintDot* dots, int count);
 
+// The corners of the quads of the render target path for `count` glints (stock 0x1800261C0): four vertices per glint, written to
+// `out`, in a target of `targetWidth` by `targetHeight` pixels. The quad covers the pixels from two before to one after the
+// glint's centre; its corners are in the target's clip space, shifted half a pixel as the D3D9 pixel grid asks for.
+void buildGlintVertices(const GlintDot* dots, int count, int targetWidth, int targetHeight, GlintVertex* out);
+
 // What stock keeps in the regenerator object between the draw of an eye and the download: the eye, the camera and the lights.
 struct GlintJob {
     EyeFrame eye;
@@ -59,6 +65,13 @@ struct GlintJob {
     ViewState view;
     LightDesc lights[kMaxLocalLights] = {};
     int lightCount = 0;
+};
+
+// What decides an eye's glint besides the eye: the two console variables and the configuration (stock 0x180024ED0).
+struct GlintOptions {
+    bool alwaysDraw = false;                 // r_glint_alwaysdraw: no black texture for a small eye
+    bool procedural = false;                 // r_glint_procedural: the procedural texture even where a render target would do
+    float pixelWidthThreshold = 0.0f;        // StudioRenderConfig::eyeGlintPixelWidthLodThreshold
 };
 
 // The glint resources and their regenerator. Game thread only.
@@ -78,13 +91,20 @@ public:
     TextureHandle proceduralTexture() const { return procedural_; }
     TextureHandle blackTexture() const { return black_; }
 
-    // The texture `$glint` takes for an eye (stock 0x180024ED0, procedural branch): the black texture when the eye is smaller
-    // on screen than the configured threshold (unless `alwaysDraw`), else the procedural texture refilled for this eye.
-    TextureHandle textureFor(const GlintJob& job, float pixelWidth, float pixelWidthThreshold, bool alwaysDraw);
+    // What `$glint` is for one eye (stock 0x180024ED0), made on the game thread while the draw is prepared; the stream replays it
+    // in the draw's place. An eye smaller on screen than the threshold (unless `alwaysDraw`) gets the black texture. Otherwise
+    // the render target path draws the glints as quads when the backend can (and `procedural` is clear); a render target with
+    // no glint to draw gives the black texture. Else the procedural texture takes the 32x32 image. The image or the quads are
+    // in `front`'s frame data, valid until the frame has been executed.
+    EyeGlintDraw prepare(const GlintJob& job, RenderFront& front, const GlintOptions& options);
 
+    // Stock's regenerator, run when the material system rebuilds the procedural texture itself: draws the last eye's glints.
     void fill(uint8_t* bits, int width, int height, int pitchBytes) override;
 
 private:
+    EyeGlintDraw prepareTarget(const GlintJob& job, RenderFront& front);
+    EyeGlintDraw prepareImage(const GlintJob& job, RenderFront& front);
+
     TextureService& textures_;
     GlintGamma gamma_;
     TextureHandle renderTarget_ = nullptr;

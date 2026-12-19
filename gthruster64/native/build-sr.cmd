@@ -4,27 +4,30 @@ rem model views, the replay and the intent reducer are headers and sources the l
 rem Arguments are passed to the test (--game <folder>, --no-corpus, --models <n>).
 setlocal
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0build-stream.cmd" dll || exit /b 1
+if not defined GAMESDK_OBJECTS call "%~dp0build-gamesdk.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\sr mkdir obj\sr
+set SR_GMOD=/Imatsys /Isa12\gmod /Isdkfix /I..\..\sdk2013\mp\src\public /I..\..\sdk2013\mp\src\public\tier0 /I..\..\sdk2013\mp\src\public\tier1 /I..\..\sdk2013\mp\src\common /DNOMINMAX /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64
 set SR_FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I. /Isr /Ifs /Foobj\sr\
-cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\srtest.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\srtest.exe /link synchronization.lib || exit /b 1
 echo built sr
-cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\modeltest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\modeltest.exe /link synchronization.lib || exit /b 1
 echo built modeltest
-cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\asynctest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
 echo built asynctest
-cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\decals.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\eye_glint.cpp sr\lighting.cpp sr\decals.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
 echo built drawtest
-cl %SR_FLAGS% sr\fronttest.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\fronttest.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
 echo built fronttest
-cl %SR_FLAGS% /LD sr\sr_main.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Feobj\studiorender_sr.dll /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% %SR_GMOD% /LD sr\sr_main.cpp sr\model_files.cpp sr\stock_services.cpp sr\context_stream.cpp render\core_link.cpp %GAMESDK_OBJECTS% sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp /Feobj\studiorender_sr.dll /link /LIBPATH:obj\gamesdk synchronization.lib tier0.lib vstdlib.lib || exit /b 1
 echo built studiorender_sr.dll
-cl %SR_FLAGS% sr\triangletest.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\triangletest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\triangletest.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\triangletest.exe /link synchronization.lib || exit /b 1
 echo built triangletest
 cl %SR_FLAGS% sr\eyeglinttest.cpp sr\eye_glint.cpp sr\eyes.cpp sr\lighting.cpp /Feobj\eyeglinttest.exe /link synchronization.lib || exit /b 1
 echo built eyeglinttest
-cl %SR_FLAGS% sr\vertextest.cpp sr\vertex_format.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\path.cpp /Feobj\vertextest.exe /link synchronization.lib || exit /b 1
+cl %SR_FLAGS% sr\vertextest.cpp sr\vertex_format.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\vertextest.exe /link synchronization.lib || exit /b 1
 echo built vertextest
 obj\srtest.exe %*
 if errorlevel 1 exit /b 1

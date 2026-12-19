@@ -1,5 +1,7 @@
 #include "model_finish.h"
 
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
 
@@ -62,6 +64,48 @@ void buildStockTree(const LodGeometry& built, size_t numMeshes, std::vector<Stud
     }
 }
 
+// The largest value the 16-bit fixed-point deltas of a morph hold, with a margin for the rounding of the encoding.
+constexpr float kMorphFixedRange = 32000.0f;
+
+// The flex vertices of one group, split by the range each lies in. A range reaches the vertices from its base vertex up to the next range's.
+void addRangeMorphs(const LodData& lod, const std::vector<FlexRecord>& records, const BlobGroup& placed, const GeometryBlob& blob, std::vector<RangeMorph>* morphs) {
+    const GroupData& source = lod.groups[placed.group];
+    if (!source.numFlexDeltas || !placed.numRanges) return;
+    std::vector<uint32_t> bases;
+    for (uint32_t r = 0; r < placed.numRanges; ++r) bases.push_back(blob.ranges[placed.firstRange + r].baseVertex);
+    std::sort(bases.begin(), bases.end());
+    bases.erase(std::unique(bases.begin(), bases.end()), bases.end());
+    const size_t first = morphs->size();
+    for (const uint32_t base : bases) {
+        RangeMorph morph;
+        morph.group = placed.group;
+        morph.baseVertex = base;
+        morphs->push_back(std::move(morph));
+    }
+    std::vector<float> largest(bases.size(), 0.0f);
+    for (uint32_t d = 0; d < source.numFlexDeltas; ++d) {
+        const FlexDelta& delta = lod.flexDeltas[source.firstFlexDelta + d];
+        const FlexRecord& flex = records[delta.record];
+        const uint32_t vertex = placed.firstVertex + delta.vertex;
+        const auto above = std::upper_bound(bases.begin(), bases.end(), vertex);
+        const size_t slot = above == bases.begin() ? 0 : static_cast<size_t>(above - bases.begin()) - 1;
+        RangeMorph& morph = (*morphs)[first + slot];
+        FlexVertex out{vertex >= morph.baseVertex ? vertex - morph.baseVertex : 0u, delta.record, delta.speed, delta.side,
+                       {delta.position.x * flex.scale, delta.position.y * flex.scale, delta.position.z * flex.scale},
+                       {delta.normal.x * flex.scale, delta.normal.y * flex.scale, delta.normal.z * flex.scale}, flex.wrinkle ? delta.wrinkle * flex.scale : 0.0f};
+        for (const float value : {out.position[0], out.position[1], out.position[2], out.normal[0], out.normal[1], out.normal[2], out.wrinkle})
+            largest[slot] = std::max(largest[slot], std::fabs(value));
+        morph.wrinkle = morph.wrinkle || flex.wrinkle;
+        morph.targetCount = std::max<uint32_t>(morph.targetCount, delta.record + 1u);
+        morph.vertices.push_back(out);
+    }
+    for (size_t slot = 0; slot < bases.size(); ++slot) {
+        if (largest[slot] > 0.0f) (*morphs)[first + slot].fixedScale = kMorphFixedRange / largest[slot];
+    }
+    // A range no flexed vertex falls in has no morph.
+    morphs->erase(std::remove_if(morphs->begin() + static_cast<std::ptrdiff_t>(first), morphs->end(), [](const RangeMorph& morph) { return morph.vertices.empty(); }), morphs->end());
+}
+
 }   // namespace
 
 HardwareModel* hardwareModelOf(StudioHardwareData* hardwareData) {
@@ -119,6 +163,7 @@ void runGeometryJob(const ModelData& data, const GeometryJob& job, GeometryServi
     desc.vertexCount = output->blob.vertexCount;
     desc.indexCount = output->blob.indexCount;
     desc.indexOffset = output->blob.indexOffset;
+    for (const BlobGroup& placed : output->blob.groups) addRangeMorphs(lod, data.flexRecords, placed, output->blob, &desc.morphs);
     output->vertexBytes = output->blob.indexOffset;
     output->indexBytes = output->blob.bytes.size() - output->blob.indexOffset;
     output->handle = geometry.createGeometry(desc, std::move(output->blob.bytes));

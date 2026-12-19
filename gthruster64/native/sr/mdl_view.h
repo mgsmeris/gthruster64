@@ -19,7 +19,7 @@ class ByteView {
 public:
     // Used by the recording shim on engine memory whose size it does not know: the walkers only touch what
     // the file's own offsets reach.
-    static constexpr size_t kUnbounded = std::numeric_limits<size_t>::max() / 2;
+    static constexpr size_t kUnbounded = (std::numeric_limits<size_t>::max)() / 2;
 
     ByteView() = default;
     ByteView(const void* data, size_t size) : data_(static_cast<const uint8_t*>(data)), size_(size) {}

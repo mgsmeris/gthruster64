@@ -231,6 +231,11 @@ What g64render must follow after round 6 (ABI changes, `abi/g64_abi.h` and `g64s
    `DrawVariant` (skinned) as for the first pass. The flashlight pass of the skin program binds its textures at the same fixed slots (t10, t12, t15).
 9. `PassState.gammaTarget` (added in the review of round 6): draw the pass into the colour target's non-sRGB view, so the shader's output and the blend stay
    in gamma space, as sa12 does for `D3DRS_SRGBWRITEENABLE` 0. Only DecalModulate sets it. A renderer that ignores it draws every modulate decal too dark.
+   sa12 does not consume `PreparedPass` yet (nothing in `sa12/` includes `g64shaders.h`; it draws the stock shaders' snapshots), so there is nothing to honour until the
+   renderer takes passes. Where it goes then: `Renderer::Draw` picks the colour view in `draw.h` (`srgbTarget = s.srgbWrite && st.rt->rtvSrgb.ptr`, the pipeline's
+   `rtf[0]` and the `OMSetRenderTargets` view); a pass with `gammaTarget` is a snapshot with `srgbWrite` 0, which takes the target's `rtv` / `rtvFormat` (the linear
+   view) and leaves the blend in gamma space. `decalDepthBias` is `Snapshot::polyOffset = SHADER_POLYOFFSET_DECAL`, which `Renderer::PolygonOffset` turns into the
+   bias of the buffer's depth convention (reversed, `gfx_reversed_z`, included).
 10. The skin program lost its `PHONG_USE_EXPONENT_FACTOR` axis (GMod's DLL has neither `$phongexponentfactor` nor that combo, section 2.6), so its combo keys
    changed; the renderer takes them from `Prepare` as before. `$tintreplacesbasecolor` was a name the stock DLL does not have: the parameter is
    `$blendtintcoloroverbase`, and only VertexLitGeneric reads it.

@@ -113,6 +113,11 @@ class VmtFileSource {
 public:
     virtual ~VmtFileSource() = default;
     virtual bool read(std::string_view path, std::vector<char>& bytes) = 0;
+    // Whether the file is there. The default reads it; a source that can ask its directories without reading answers faster.
+    virtual bool exists(std::string_view path) {
+        std::vector<char> bytes;
+        return read(path, bytes);
+    }
 };
 
 enum class VmtLoadStatus : uint8_t {
@@ -132,6 +137,9 @@ struct VmtLoadResult {
 // The stock "VMT patch include path" test (FUN_18006ad40 in the 2026-12 binary): non-empty, not rooted, and
 // none of  \\  :  ..  CR LF TAB  ?  |  >  <  "
 bool IsValidIncludePath(std::string_view path);
+
+// The path LoadVmt reads for a material name: "materials/<name>.vmt", or "<name>.vmt" for a name that starts with "//" (a UNC path).
+std::string VmtPathOf(std::string_view name, bool uncName);
 
 // Reads "materials/<name>.vmt" and expands "patch" files the way the stock engine does: the insert and replace
 // sections of every level are merged into one pair (inner levels over outer ones), up to 10 includes are

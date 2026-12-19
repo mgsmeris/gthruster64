@@ -1,0 +1,92 @@
+// The renderer's part of the A2 services studiorender.dll records its draws through (sr/a2_api.h, docs/studiorender-rewrite.md 4.1):
+// the ordered slots, the bind tokens, the frame data, and the geometry the draws use.
+//
+// A draw is one slot. The game thread reserves it in the frame buffer being recorded (a command that waits for the slot to be filled),
+// prepares the material binds the draw needs (proxies run there), and a worker later records the draw's commands into the slot. The render
+// thread reaches the slot in order, waits for it if it is not filled, and replays the commands on the render context (sr/context_stream.h).
+// Everything the draw refers to stays alive until the slot is released, on the game thread, after its frame was executed.
+#pragma once
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "../sr/a2_connect.h"
+#include "../sr/context_stream.h"
+#include "../sr/stream_record.h"
+
+#include "queued_context.h"
+
+namespace g64ms {
+
+class MaterialDict;
+
+class StudioServices final : public sr::RenderFront, public sr::GeometryService, private sr::StreamHost {
+public:
+    StudioServices();
+    ~StudioServices();
+    StudioServices(const StudioServices&) = delete;
+    StudioServices& operator=(const StudioServices&) = delete;
+
+    // The renderer has a render thread and the objects below exist: draws can be recorded into slots. Game thread.
+    void attach(RenderQueue& queue, QueuedRenderContext& context, RenderContext& executor, MaterialDict& materials);
+    void detach();
+
+    // What the material system serves under sr::kStudioServicesName.
+    sr::StudioServiceSet* serviceSet() { return &set_; }
+
+    // sr::RenderFront
+    sr::OrderedSlot reserveOrdered() override;
+    sr::BindToken prepareBind(void* material, void* proxyData) override;
+    float pixelWidthOfSphere(const float origin[3], float radius) override;
+    void* allocFrameData(size_t bytes, size_t alignment) override;
+    sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
+    void closeSubStream(sr::SubStream* stream) override;
+    uint64_t recordingFrame() const override { return queue_->frameNumber(); }
+    uint64_t completedFrame() const override { return queue_->framesExecuted(); }
+
+    // sr::GeometryService
+    sr::GeometryHandle createGeometry(const sr::GeometryDesc& desc, std::vector<uint8_t>&& blob) override;
+    bool isResident(sr::GeometryHandle handle) const override;
+    void releaseGeometry(sr::GeometryHandle handle) override;
+
+private:
+    struct BindRecord {
+        Material* material;
+        VarBlock* block;
+    };
+    struct Slot;
+    class SlotStream;
+    struct Geometry;
+    struct SlotCommand {
+        StudioServices* services;
+        Slot* slot;
+    };
+
+    static void runSlot(void* executor, const void* payload);
+    static void releaseSlot(void* object);
+    static void createGeometryOnRenderThread(void* executor, void* argument);
+    static void destroyGeometryOnRenderThread(void* executor, void* argument);
+
+    // sr::StreamHost, on the render thread
+    void bind(IMatRenderContext& context, sr::BindToken token, const sr::DrawConstants& constants) override;
+    void unbind(IMatRenderContext& context) override;
+    void drawGeometry(IMatRenderContext& context, sr::GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
+                      const sr::ColorStream* colors, const sr::FlexDraw* flex) override;
+    IMaterial* glintMaterial() override { return glintMaterial_; }
+    void uploadGlintImage(sr::TextureHandle texture, const uint8_t* image) override;
+
+    RenderQueue* queue_ = nullptr;
+    QueuedRenderContext* context_ = nullptr;
+    sr::StudioServiceSet set_{this, this};
+    Material* glintMaterial_ = nullptr;
+    std::vector<BindRecord*> pendingBinds_;     // game thread: prepared since the last slot was reserved
+
+    // The variables a draw overrides, as copies for one bind; render thread.
+    std::vector<std::unique_ptr<class MaterialVar>> overrideVars_;
+    std::vector<IMaterialVar*> overrideParams_;
+    BindRecord* boundRecord_ = nullptr;
+    bool glintImageReported_ = false;
+};
+
+}   // namespace g64ms

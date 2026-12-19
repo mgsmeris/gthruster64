@@ -1,7 +1,7 @@
 // The drop-in shaderapidx9.dll (sa12/shaderapidx9_dll.cpp), loaded as the game would load it:
 // by LoadLibrary, from <game>\gthruster64\bin\win64\, with the core in <game>\gthruster64\.
-//   sa12dlltest [path to shaderapidx9.dll] [path to gthruster64_core.dll]
-// The files are copied into a scratch folder with the game's layout first. The DLL stays loaded
+//   sa12dlltest [path to shaderapidx9.dll] [path to gthruster64_core.dll] [path to g64render.dll]
+// The drop-in is a front: the renderer is g64render.dll, which sits beside it. The files are copied into a scratch folder with the game's layout first. The DLL stays loaded
 // until the test exits, so the folder is emptied at the start of the next run.
 #include <windows.h>
 #include <cstdio>
@@ -107,6 +107,13 @@ int main(int argc, char** argv)
     const std::wstring obj = gtl::DirOf(exe);
     const std::wstring dllSource = argc > 1 ? Widen(argv[1]) : gtl::Join(obj, L"sa12\\shaderapidx9.dll");
     const std::wstring coreSource = argc > 2 ? Widen(argv[2]) : gtl::Join(obj, L"gthruster64_core.dll");
+    const std::wstring renderSource = argc > 3 ? Widen(argv[3]) : gtl::Join(obj, L"g64render.dll");
+
+    // g64render.dll imports tier0 and vstdlib, which the game has loaded; here they come from the game's folder.
+    wchar_t gmodBin[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"GMOD_BIN", gmodBin, MAX_PATH))
+        wcscpy_s(gmodBin, L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    SetDllDirectoryW(gmodBin);
 
     // the game's layout: <scratch>\gthruster64\bin\win64\shaderapidx9.dll, the core and the options one folder above bin
     wchar_t temp[MAX_PATH];
@@ -122,6 +129,7 @@ int main(int argc, char** argv)
     gtl::WriteAll(gtl::Join(product, L"gthruster-options.txt"), "shaderapi_constant_reuse=1\nshaderapi_depth_only_draws=1\nshaderapi_texture_heaps=1\nshaderapi_warmup=0\n");
     Check(CopyTo(dllSource, dll), "shaderapidx9.dll copied to gthruster64\\bin\\win64");
     Check(CopyTo(coreSource, gtl::Join(product, L"gthruster64_core.dll")), "gthruster64_core.dll copied to gthruster64");
+    Check(CopyTo(renderSource, gtl::Join(binDir, L"g64render.dll")), "g64render.dll copied to gthruster64\\bin\\win64");
 
     // 1. the file: loads by name, exports exactly CreateInterface, has no build list yet
     printf("module\n");
@@ -135,8 +143,13 @@ int main(int argc, char** argv)
     Check(create != nullptr, "CreateInterface found");
     if (!create) return 1;
 
-    // 2. the interfaces, by name, with GMod's slot counts
+    // 2. the interfaces, by name, with GMod's slot counts. The objects are the renderer's: the first request loaded g64render.dll from
+    // beside the front, and every vtable entry is code of it.
     printf("interfaces\n");
+    void* first = create(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr);
+    const HMODULE renderer = GetModuleHandleW(L"g64render.dll");
+    Check(first != nullptr && renderer != nullptr, "the first request loaded g64render.dll");
+    if (!renderer) return 1;
     const Served served[] = {
         { SHADER_DEVICE_MGR_INTERFACE_VERSION, 15, Slot(&IShaderDeviceMgr::RemoveModeChangeCallback) },
         { MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, 74, Slot(&IHardwareConfigInternal::GetHWSpecificShaderDLLName) },
@@ -153,7 +166,7 @@ int main(int argc, char** argv)
         void* object = create(s.name, &rc);
         char detail[100];
         snprintf(detail, sizeof detail, "header's last slot %d, GMod has %d slots", s.last, s.slots);
-        Check(object && rc == IFACE_OK && s.last == s.slots - 1 && AllSlotsInModule(object, s.slots, module), s.name, detail);
+        Check(object && rc == IFACE_OK && s.last == s.slots - 1 && AllSlotsInModule(object, s.slots, renderer), s.name, detail);
         Check(create(s.name, nullptr) == object, "  asked again, the same object");
         if (!strcmp(s.name, SHADERAPI_INTERFACE_VERSION)) api = object;
     }

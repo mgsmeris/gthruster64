@@ -43,6 +43,39 @@ struct EyeShaderParams {
     float irisV[4];
 };
 
+// A texture of the material system, as the front sees it: opaque, reference counted by the front.
+using TextureHandle = void*;
+
+constexpr int kGlintTextureSize = 32;                    // the glint texture and render target are this many pixels square
+constexpr int kGlintImageBytes = kGlintTextureSize * kGlintTextureSize * 4;
+
+// A corner of a glint quad of the render target path (stock 0x1800261C0 writes these streams of the dynamic mesh: position,
+// texture coordinate 0 the corner in pixels, texture coordinate 1 the glint's centre in pixels, texture coordinate 2 its colour).
+struct GlintVertex {
+    float position[3];
+    float corner[2];
+    float center[2];
+    float color[3];
+};
+static_assert(sizeof(GlintVertex) == 0x28, "the vertex stream A2 uploads for the glint quads");
+
+constexpr int kGlintVerticesPerQuad = 4;
+constexpr int kGlintIndicesPerQuad = 6;
+
+// What `$glint` is for one eye. `texture` is bound as the eye material's `$glint` for the draws that follow. Before that, in the
+// order of the draws, the backend makes the texture's content for this eye (stock does it at the eye's draw, on the game thread):
+//   `image` set     the texture is a procedural one; it is filled with these kGlintImageBytes of BGRA8888 pixels (the 32x32 image)
+//   `vertices` set  the texture is a render target; its colour is cleared, then the quads (four vertices each, two triangles 0 1 2
+//                   and 0 2 3, clip space positions with identity matrices) are drawn into it with the glint material
+//                   `___glintbuildmaterial` (shader "EyeGlint"), and the previous target and viewport are restored afterwards
+//   neither         the texture is bound as it is (the black texture of an eye too small to matter)
+struct EyeGlintDraw {
+    TextureHandle texture = nullptr;
+    const uint8_t* image = nullptr;
+    const GlintVertex* vertices = nullptr;
+    uint32_t quadCount = 0;
+};
+
 // The projected-texture state of one shadow or flashlight pass (stock AddShadow's arguments).
 // The flashlight state is copied (stock AddShadow copies its 0x98 bytes and the 0x40 byte matrix: the caller's are transient).
 constexpr size_t kFlashlightStateBytes = 0x98;
@@ -70,6 +103,8 @@ public:
     virtual ~SubStream() = default;
     virtual void setLighting(const Vec4* ambientCube, int lightCount, const LightDesc* lights) = 0;   // six cube colours, then the local lights
     virtual void setEyeParams(const EyeShaderParams& params) = 0;
+    // `$glint` of the eye drawn next. A backend without the glint leaves the call out and the eye is drawn without one.
+    virtual void setGlint(const EyeGlintDraw& glint) { (void)glint; }
     // The colour stream for the draws that follow until it is set again; null returns to the lighting of the context. A backend
     // without per vertex lighting leaves the call out and the prop is lit by its ambient cube alone.
     virtual void setColorStream(const ColorStream* stream) { (void)stream; }
@@ -89,20 +124,21 @@ public:
 class RenderFront {
 public:
     virtual ~RenderFront() = default;
+    // Whether a draw's sub-stream may be recorded later and on another thread. A front that executes a stream where it records it (the stock
+    // material system's context) says false, and the drawer records every draw inline, in order, on the game thread.
+    virtual bool recordsAsynchronously() const { return true; }
     // Game thread.
     virtual OrderedSlot reserveOrdered() = 0;
     virtual BindToken prepareBind(void* material, void* proxyData) = 0;
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
+    // Game thread: memory valid until the frame has been executed.
+    virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;
     // Any thread.
     virtual SubStream* openSubStream(OrderedSlot slot) = 0;
     virtual void closeSubStream(SubStream* stream) = 0;
-    virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;          // valid until the frame has been executed
     virtual uint64_t recordingFrame() const = 0;                               // the frame draws are being added to
     virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
 };
-
-// A texture of the material system, as the front sees it: opaque, reference counted by the front.
-using TextureHandle = void*;
 
 // Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is
 // always BGRA8888: the front creates its procedural textures in that format.
@@ -127,6 +163,9 @@ public:
     virtual void download(TextureHandle texture) = 0;
     // FindTexture without a complaint; null when there is no such texture.
     virtual TextureHandle findTexture(const char* name) = 0;
+    // Whether the stream draws a glint into a render target (EyeGlintDraw::vertices): stock's test is a DirectX support level of
+    // 90 or more. Without it the glint is always the procedural texture.
+    virtual bool drawsGlintTarget() const { return false; }
     virtual int width(TextureHandle texture) = 0;
     virtual int height(TextureHandle texture) = 0;
     virtual void retain(TextureHandle texture) = 0;

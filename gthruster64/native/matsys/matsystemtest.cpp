@@ -26,6 +26,7 @@
 #include "gmod/imaterialsystem.h"
 #include "gmod/imaterialvar.h"
 #include "morph.h"
+#include "test_files.h"
 
 namespace {
 
@@ -48,10 +49,6 @@ void checkQuad(const Pixel& got, const char* what) {
     checkPixel({got[0], got[1], got[2], 0}, {255, 0, 0, 0}, what);
 }
 
-std::string lower(std::string text) {
-    for (char& c : text) c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return text;
-}
 
 
 // ---- hardware morphs
@@ -89,94 +86,6 @@ void referenceFlex(const MorphTestVertex& v, const g64ms::MorphWeight& w, MorphR
         out.normal[i] += blended * v.normal[i];
     }
     out.wrinkle += blended * v.wrinkle;
-}
-
-constexpr const char* kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfloor005a", "dev/dev_measuregeneric01", "concrete/forest_road01"};
-
-// The engine's file system as the material system sees it: the game's packs, plus a few generated materials.
-class FakeFileSystem final : public g64ms::BaseFileSystemSlots {
-public:
-    bool mount(const std::string& root) {
-        for (const char* pack : {"garrysmod\\garrysmod_dir.vpk", "garrysmod\\fallbacks_dir.vpk", "sourceengine\\hl2_misc_dir.vpk",
-                                 "sourceengine\\hl2_textures_dir.vpk", "sourceengine\\hl2_pak_dir.vpk"}) {
-            std::string error;
-            if (auto archive = g64fs::VpkArchive::mount(root + pack, error)) archives_.push_back(std::move(archive));
-        }
-        return !archives_.empty();
-    }
-    int Read(void* output, int size, void* file) override {
-        File& f = *static_cast<File*>(file);
-        const size_t count = (std::min)(static_cast<size_t>(size), f.bytes.size() - f.position);
-        std::memcpy(output, f.bytes.data() + f.position, count);
-        f.position += count;
-        return static_cast<int>(count);
-    }
-    int Write(const void*, int, void*) override { return 0; }
-    void* Open(const char* fileName, const char*, const char*) override {
-        auto file = std::make_unique<File>();
-        if (!load(lower(fileName), file->bytes)) return nullptr;
-        return file.release();
-    }
-    void Close(void* file) override { delete static_cast<File*>(file); }
-    void Seek(void* file, int position, int seekType) override {
-        File& f = *static_cast<File*>(file);
-        const long long base = seekType == 0 ? 0 : seekType == 1 ? static_cast<long long>(f.position) : static_cast<long long>(f.bytes.size());
-        f.position = static_cast<size_t>((std::max)(0LL, (std::min)(base + position, static_cast<long long>(f.bytes.size()))));
-    }
-    unsigned int Tell(void* file) override { return static_cast<unsigned int>(static_cast<File*>(file)->position); }
-    unsigned int SizeByName(const char* fileName, const char*) override {
-        std::vector<char> bytes;
-        return load(lower(fileName), bytes) ? static_cast<unsigned int>(bytes.size()) : 0;
-    }
-    unsigned int SizeByHandle(void* file) override { return static_cast<unsigned int>(static_cast<File*>(file)->bytes.size()); }
-
-private:
-    struct File {
-        std::vector<char> bytes;
-        size_t position = 0;
-    };
-    bool load(const std::string& path, std::vector<char>& bytes) {
-        constexpr std::string_view kFlat = "materials/g64test/flat.vmt";
-        if (path == kFlat) {
-            // opaque red wherever it is drawn: white texture times the red colour, no lighting
-            static constexpr std::string_view kText = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n\t\"$color\" \"[1 0 0]\"\n}\n";
-            bytes.assign(kText.begin(), kText.end());
-            return true;
-        }
-        constexpr std::string_view kCorrection = "materials/g64test/cc.vmt";
-        if (path == kCorrection) {
-            // the stock colour-correction pass over the frame buffer copy (_rt_FullFrameFB) with one lookup; the weights are set per draw
-            static constexpr std::string_view kText = "\"ColorCorrection\"\n{\n\t\"$use_fb_texture\" 1\n\t\"$num_lookups\" 1\n\t\"$weight_default\" 0\n\t\"$weight0\" 0\n}\n";
-            bytes.assign(kText.begin(), kText.end());
-            return true;
-        }
-        constexpr std::string_view kPrefix = "materials/g64test/unlit";
-        if (path.compare(0, kPrefix.size(), kPrefix) == 0) {
-            const size_t index = static_cast<size_t>(std::atoi(path.c_str() + kPrefix.size()));
-            if (index >= std::size(kReferenceTextures)) return false;
-            const std::string text = std::string("\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n}\n";
-            bytes.assign(text.begin(), text.end());
-            return true;
-        }
-        for (const auto& archive : archives_) {
-            const g64fs::PackEntryId entry = archive->find(path);
-            if (entry == g64fs::kNoPackEntry) continue;
-            bytes.resize(static_cast<size_t>(archive->entrySize(entry)));
-            return g64fs::readEntry(*archive, entry, reinterpret_cast<uint8_t*>(bytes.data()));
-        }
-        return false;
-    }
-    std::vector<std::shared_ptr<g64fs::VpkArchive>> archives_;
-};
-
-FakeFileSystem g_files;
-
-int refs(g64ms::IMaterial* material) { return static_cast<g64ms::IMaterialInternal*>(material)->GetReferenceCount(); }
-
-void* engineFactory(const char* name, int* returnCode) {
-    if (returnCode) *returnCode = 0;
-    if (!std::strcmp(name, "VFileSystem022") || !std::strcmp(name, "VBaseFileSystem011")) return static_cast<g64ms::BaseFileSystemSlots*>(&g_files);
-    return nullptr;
 }
 
 // Consecutive vtable entries that point into an executable section of `module`.
@@ -226,6 +135,7 @@ int main(int argc, char** argv) {
     check(createInterface != nullptr, "CreateInterface is exported");
     check(GetProcAddress(dll, "cvar") != nullptr, "the data export cvar exists");
     check(GetProcAddress(dll, "G64TestedBuilds") == nullptr, "G64TestedBuilds is not exported");
+    check(GetProcAddress(dll, "G64CoreGet") == nullptr, "the front carries no copy of the core");
     if (!createInterface) return 1;
 
     auto* system = static_cast<g64ms::IMaterialSystem*>(createInterface("VMaterialSystem080", nullptr));
@@ -234,8 +144,14 @@ int main(int argc, char** argv) {
           "VMaterialSystem080, VMaterialSystemStub001, MaterialSystemHardwareConfig012 and VMaterialSystemConfig002 are served");
     check(createInterface("NoSuchInterface", nullptr) == nullptr, "an unknown name gives null");
     if (!system) return 1;
-    const int systemSlots = measureVtable(dll, system);
-    const int stubSlots = measureVtable(dll, stub);
+    // The front only forwards: the objects and their vtables are g64render.dll's, which the first request loaded.
+    const HMODULE renderDll = GetModuleHandleA("g64render.dll");
+    check(renderDll != nullptr, "the front loaded g64render.dll");
+    check(renderDll && GetProcAddress(renderDll, "G64CoreGet") == nullptr && GetModuleHandleA("gthruster64_core.dll") != nullptr,
+          "the renderer uses gthruster64_core.dll and carries no scheduler of its own");
+    if (!renderDll) return 1;
+    const int systemSlots = measureVtable(renderDll, system);
+    const int stubSlots = measureVtable(renderDll, stub);
     check(systemSlots == g64ms::kMaterialSystemSlotCount + g64ms::kMaterialSystemInternalSlotCount, "the material system has 146 slots (129 + 17 internal)",
           std::to_string(systemSlots));
     check(stubSlots == g64ms::kMaterialSystemSlotCount + 1, "the stub has 130 slots", std::to_string(stubSlots));
@@ -403,6 +319,99 @@ int main(int argc, char** argv) {
         stub->SetRealMaterialSystem(system);
         check(stub->FindMaterialEx("g64test/unlit2", "Other textures", 0, false, nullptr) == material, "stub: FindMaterialEx forwards to the real system");
     }
+
+    // Materials first used by other threads while frames are drawn (docs/materialsystem-rewrite.md section 16): in the threaded mode
+    // their shaders are initialised by load jobs and by the asking threads while the render thread draws. Each must draw exactly its
+    // colour, and the shader parameters its file leaves out must stay undefined, as stock leaves them.
+    std::printf("materials initialised while frames are drawn\n");
+    {
+        constexpr int kAskingThreads = 4;
+        constexpr int kTargetSize = 256;
+        constexpr int kCellSize = 32;
+        constexpr int kCellsPerRow = kTargetSize / kCellSize;
+        constexpr int kMaxFrames = 1000;
+        g64ms::IMaterial* busy = system->FindMaterial("g64test/unlit2", "Other textures", true, nullptr);
+        std::vector<g64ms::IMaterial*> tints(kTintCount, nullptr);
+        std::atomic<int> nextTint{0};
+        std::atomic<int> threadsDone{0};
+        std::atomic<bool> drawing{false};
+        std::vector<std::thread> asking;
+        for (int t = 0; t < kAskingThreads; ++t) {
+            asking.emplace_back([&] {
+                while (!drawing.load()) std::this_thread::yield();
+                for (int tint; (tint = nextTint.fetch_add(1)) < kTintCount;) {
+                    const std::string name = "g64test/tint" + std::to_string(tint);
+                    tints[tint] = system->FindMaterial(name.c_str(), "Other textures", true, nullptr);
+                    tints[tint]->GetVertexFormat();   // initialises it on this thread unless a load job already does
+                }
+                threadsDone.fetch_add(1);
+            });
+        }
+        int busyFrames = 0;
+        for (; threadsDone.load() < kAskingThreads || busyFrames < 2; ++busyFrames) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, kTargetSize, kTargetSize);
+            for (int quad = 0; quad < 16; ++quad) ctx->DrawScreenSpaceQuad(busy);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            drawing.store(true);
+        }
+        for (std::thread& thread : asking) thread.join();
+
+        int undefinedKept = 0;
+        for (g64ms::IMaterial* tint : tints) {
+            bool found = false;
+            bool clean = tint && !tint->IsErrorMaterial() && tint->FindVar("$color", &found)->IsDefined();
+            for (const char* unset : {"$envmap", "$envmapmask", "$detail", "$albedo"})
+                clean = clean && !tint->FindVar(unset, &found)->IsDefined() && found;
+            undefinedKept += clean;
+        }
+        check(undefinedKept == kTintCount, "the parameters a material file leaves out stay undefined",
+              std::to_string(undefinedKept) + " of " + std::to_string(kTintCount) + " materials");
+
+        // The white texture may still be streaming in: frames are drawn until every cell is exact or the frames run out.
+        std::vector<unsigned char> pixels(static_cast<size_t>(kTargetSize) * kTargetSize * 4);
+        int wrongCells = kTintCount;
+        int frames = 0;
+        for (; frames < kMaxFrames && wrongCells > 0; ++frames) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, kTargetSize, kTargetSize);
+            ctx->ClearColor4ub(10, 20, 30, 255);
+            ctx->ClearBuffers(true, true, false);
+            for (int tint = 0; tint < kTintCount; ++tint) {
+                const int x = tint % kCellsPerRow * kCellSize, y = tint / kCellsPerRow * kCellSize;
+                ctx->DrawScreenSpaceRectangle(tints[tint], x, y, kCellSize, kCellSize, 0.0f, 0.0f, kCellSize - 1.0f, kCellSize - 1.0f, kCellSize, kCellSize);
+            }
+            ctx->ReadPixels(0, 0, kTargetSize, kTargetSize, pixels.data(), IMAGE_FORMAT_RGBA8888);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            wrongCells = 0;
+            for (int tint = 0; tint < kTintCount; ++tint) {
+                const int centre = (tint / kCellsPerRow * kCellSize + kCellSize / 2) * kTargetSize + tint % kCellsPerRow * kCellSize + kCellSize / 2;
+                const unsigned char* got = &pixels[static_cast<size_t>(centre) * 4];
+                for (int channel = 0; channel < 3; ++channel)
+                    if (got[channel] != (tintChannel(tint, channel) ? 255 : 0)) {
+                        ++wrongCells;
+                        break;
+                    }
+            }
+            if (wrongCells > 0) Sleep(5);
+        }
+        check(wrongCells == 0, "every material initialised while frames were drawn draws exactly its colour",
+              std::to_string(wrongCells) + " of " + std::to_string(kTintCount) + " wrong after " + std::to_string(frames) + " frames, " +
+                  std::to_string(busyFrames) + " frames drawn during the initialisation");
+    }
+    system->Flush(true);
 
     // Last, because a frame drawn after ReadPixels outside a frame hangs (the same open item).
     std::printf("pixels read back\n");
