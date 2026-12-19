@@ -706,13 +706,23 @@ This section is for developers. Players only need the [installation](#installati
 - Visual Studio with the C++ desktop workload. The scripts look for Visual Studio 18 Community first and otherwise take the newest installed Visual Studio with the C++ tools (found with `vswhere`).
 - A Windows SDK with the Direct3D 12 headers.
 - The .NET 10 SDK, and internet access for the first build: it downloads the NuGet packages, and `package.cmd` also downloads the .NET runtime files for `win-x64`.
-- Valve's public [Source SDK 2013](https://github.com/ValveSoftware/source-sdk-2013) in `sdk2013\` at the repository root. See [Source SDK](#source-sdk).
+- The [Source SDK 2013 Community Edition](https://github.com/Nbc66/source-sdk-2013-ce) in `sdk2013\` at the repository root. See [Source SDK](#source-sdk).
 - Garry's Mod, installed through Steam, for the tests and for updating the build lock. A build without it uses the build lock kept in [tested-builds/](native/tested-builds/).
 - Python 3, only for regenerating generated files and extracting the shader corpus.
 
 ### Source SDK
 
-`sdk2013\` is not part of this repository and is never committed. Put the public Source SDK 2013 there, at its last version that still has the `mp\` and `sp\` folders (Valve moved everything to `src\` in 2025). The build reads `sdk2013\mp\src`:
+`sdk2013\` is not part of this repository and is never committed. Clone the [Source SDK 2013 Community Edition](https://github.com/Nbc66/source-sdk-2013-ce) there, at commit `de3c38e`:
+
+```powershell
+git clone https://github.com/Nbc66/source-sdk-2013-ce.git sdk2013
+```
+
+```powershell
+git -C sdk2013 checkout de3c38e
+```
+
+It is Valve's Source SDK 2013 with the fixes that current Visual Studio versions need; Valve's own repository does not compile with them. The build reads `sdk2013\mp\src`:
 
 | Path in `sdk2013\mp\src` | Used for |
 |---|---|

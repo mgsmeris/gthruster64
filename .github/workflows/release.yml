@@ -29,19 +29,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      # sdk2013 is not in the repository: the public Source SDK 2013, at its last version with the mp/ and sp/ trees
+      # sdk2013 is not in the repository: the Source SDK 2013 Community Edition, pinned to the commit the local
+      # builds use. It is Valve's SDK with the fixes newer compilers need (Valve's own mp/ tree does not compile
+      # with them, for example tier1's UtlSortVector.h).
       - name: Fetch the Source SDK 2013
         shell: pwsh
         run: |
-          git clone --quiet --filter=blob:none --no-checkout https://github.com/ValveSoftware/source-sdk-2013.git sdk2013
-          Push-Location sdk2013
-          $probe = 'mp/src/public/tier0/platform.h'
-          git cat-file -e "HEAD:$probe" 2>$null
-          if ($LASTEXITCODE -eq 0) { $commit = git rev-parse HEAD } else { $commit = git rev-parse "$(git rev-list -n 1 HEAD -- $probe)^" }
-          git checkout --quiet $commit
+          $commit = 'de3c38e'
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/Nbc66/source-sdk-2013-ce.git sdk2013
+          git -C sdk2013 checkout --quiet $commit
           if ($LASTEXITCODE -ne 0) { throw "SDK checkout failed" }
-          Write-Host "Source SDK 2013 at $commit"
-          Pop-Location
+          Write-Host "Source SDK 2013 Community Edition at $commit"
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
