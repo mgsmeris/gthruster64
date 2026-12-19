@@ -184,6 +184,8 @@ This closes the class of the 15 Dec crash (a virtual model built from the game's
 reported through those three sections so `datacachesize` (default and units: Q6), `SetSize`, `GetStatus` and `OutputReport` read the same numbers. Eviction is LRU per section by last-use frame; never data locked, never data used in the current or previous frame; hardware data eviction calls A3 `UnloadModel` (deferred by A3's own pins).
 A flush of a type goes through `OnDataUnloaded` before the free. A model loaded and then evicted is requested again by the next getter (state back to `Absent`), which with B1's cache is a hit.
 
+**Added sections.** A section another module adds is a real cache (`CacheItems`, `data_cache.cpp`): the engine keeps its loaded sounds in one (DC 2.5). All added sections share one table, one least-recently-used list and one lock; the stock rules for limits, locks, frame locks and the client's notification are kept. They are held to `datacachesize` on their own, apart from the model data.
+
 ### 3.7 LZMA
 
 One decoder in `lzma.cpp` (the public-domain LZMA algorithm, written to the standard, bounds-checked on both buffers), container `lzma_header_t {id 'LZMA', actualSize, lzmaSize, properties[5]}` as in `public/tier1/lzmaDecoder.h`. Output size comes from `actualSize` and must be below a cap (the file's own length bound); a

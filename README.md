@@ -2,7 +2,7 @@
 
 gthruster64 is a performance modification for the 64-bit Windows version of Garry's Mod. It aims for steadier frame times first (fewer stutters, better 1% lows) and a higher average frame rate second.
 
-It is native C++ code that loads into the game when it starts. It adds no Lua scripts, needs no console commands, and replaces none of the game's own files.
+It is native C++ code. One part loads into the game when it starts and speeds up the engine from inside. The other part is our own version of five of the engine's DLLs (file system, data cache, material system, shader API and model renderer), with a Direct3D 12 renderer behind them. You can switch each of those on separately. It adds no Lua scripts and needs no console commands. It never changes a file in the game's own folders: our DLLs live in `GarrysMod\gthruster64\bin\win64`, and the game only loads them from there when you turn them on.
 
 > [!IMPORTANT]
 > gthruster64 changes the game's code in memory while it runs. Neither Valve nor Facepunch has reviewed or approved it. Read [Anti-cheat and multiplayer](#anti-cheat-and-multiplayer) before you join a server with it.
@@ -22,7 +22,7 @@ This document has two parts:
 | [Using it](#using-it) | [Memory](#memory) |
 | [Settings](#settings) | [Textures, models and loading](#textures-models-and-loading) |
 | [Measuring your own game](#measuring-your-own-game) | [CPU rewrites of hot functions](#cpu-rewrites-of-hot-functions) |
-| [Updating and uninstalling](#updating-and-uninstalling) | [Rendering and Direct3D 12](#rendering-and-direct3d-12) |
+| [Updating and uninstalling](#updating-and-uninstalling) | [Our own engine DLLs](#our-own-engine-dlls), [rendering and Direct3D 12](#rendering-and-direct3d-12) |
 | [Troubleshooting](#troubleshooting) | [Profiling and diagnostics](#profiling-and-diagnostics) |
 | [Questions](#questions) | [Building](#building), [testing](#testing) and [contributing](#contributing) |
 
@@ -44,6 +44,7 @@ gthruster64 makes that thread's work cheaper, or moves it to other CPU cores.
 | A stutter when new textures appear, and long loads | Every texture loaded at full size up front | Loads large textures smaller first and sharpens those you see |
 | CPU cores sitting idle | The engine limits itself to 3 worker threads | Adds workers and turns on the engine's render thread |
 | "Not responding" while joining a server | The game ignores its window during long loading steps | Keeps the window and loading screen alive |
+| A long freeze, or a crash, when you change the resolution or window mode | Direct3D 9 has to reset the graphics device and the game rebuilds everything on it | With the Direct3D 12 renderer on, only the picture buffers are resized. The game keeps running |
 
 ## What to expect
 
@@ -71,7 +72,7 @@ It cannot help much when:
 | Operating system | 64-bit Windows. Developed on Windows 11; other versions are untested |
 | Game | Garry's Mod from Steam, with the 64-bit game (`gmod_win64.exe`) in its folder |
 | Disk space | About 150 MB, including the spare copies used for repairs |
-| For the optional DirectX 12 renderer | A graphics card and driver with Direct3D 12. Tested on an NVIDIA RTX 3060 only |
+| For the optional DirectX 12 renderer and our engine DLLs | A graphics card and driver with Direct3D 12. Tested on an NVIDIA RTX 3060 only |
 
 Each release is tied to the exact game version it was tested with. After a Garry's Mod update, gthruster64 starts in [safe mode](#after-a-garrys-mod-update) until a matching release is available.
 
@@ -91,7 +92,7 @@ gthruster64 gives no gameplay advantage, and it does not try to hide. If you don
 
 1. Download `gthruster64-<version>.zip` from the repository's **Releases** page and unpack it anywhere outside the Garry's Mod folder.
 
-   *No release has been published yet. Until then you can [build the package yourself](#building).*
+   GitHub builds a new release by itself for every change to the program that reaches the main branch, so the newest one is always the current code. Releases contain no debug symbols. You can also [build the package yourself](#building).
 2. Close Steam completely (**Steam > Exit**). Steam overwrites its settings when it exits, so the installer can only change them while it is closed.
 3. Run `gthruster64-launcher.exe`. It finds Garry's Mod and copies its files to `GarrysMod\gthruster64`.
 4. Choose **Yes** when it asks to set the launch option.
@@ -123,44 +124,42 @@ Closing the window also starts the normal game. If you do nothing, the game star
 
 The defaults are the recommended settings, and most people never need to change them. Use the **Settings** button, or edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on and `0` is off. Changes apply the next time the game starts.
 
-"Checked in game" means the part has been verified in the running game. The others have passed offline tests, but their effect in game has not been measured yet.
+The Settings screen has 30 checkboxes, grouped by the part of the game they change. Some checkboxes set several keys in the file at once; those keys are listed together. "Tested in game" means the part has been checked in the running game. The others have passed offline tests only.
 
-| Setting | Key | Default | Checked in game |
-|---|---|---|---|
-| Newer Lua engine | `lua_vm` | On | Yes |
-| Render thread | `render_thread` | On | Yes |
-| More worker threads | `worker_pool` | On | Yes |
-| Threaded animation | `threaded_bones` | On | Yes |
-| File lookup cache | `lookup_cache` | On | Yes |
-| Faster big allocations | `large_block_allocator` | On | Yes |
-| Textures load low-res first | `texture_lowres` | On | Yes |
-| Faster model building | `model_staging` | On | Yes |
-| Faster static lighting | `light_cache` | On | Yes |
-| Faster light styles | `light_styles` | On | Not yet |
-| Faster terrain shadows | `disp_shadows` | On | Not yet |
-| Faster physics maths | `physics_isqrt` | On | Not yet |
-| Faster material lookup | `material_cache` | On | Not yet |
-| Faster ents.GetAll | `ents_getall` | On | Not yet |
-| Faster trace results | `trace_results` | On | Not yet |
-| Lighter stutter report | `fast_profiler` | On | Not yet |
-| Responsive loading | `loading_responsive` | On | Not yet |
-| Faster repeat loading | `loading_readahead` | On | Not yet |
-| Even loading bar | `loading_bar` | On | Not yet |
-| Faster map files | `pack_cache` | On | Not yet |
-| Faster picture loading | `image_resize` | On | Not yet |
-| Animation crash fix | `ik_lock_check` | On | Not yet |
-| DirectX 12 renderer | `shaderapi_d3d12` | Off | Experimental, with open bugs |
-| Sharper textures at a slant | `gfx_aniso` | Off | Needs the DirectX 12 renderer; 16x anisotropic filtering of world and model textures |
-| Sharper distant textures | `gfx_mip_bias` | Off | Needs the DirectX 12 renderer; a finer mip level for world and model textures |
-| Smooth edges | `gfx_aa` | Off | Needs the DirectX 12 renderer; anti-aliasing of the scene, not of the interface |
-| Sharper flashlight shadows | `gfx_shadow_res` | Off | Needs the DirectX 12 renderer; flashlight shadow maps of 2048 pixels |
-| Ambient occlusion | `gfx_ssao` | Off | Needs the DirectX 12 renderer; darker corners and creases from the scene's depth |
-| Soft flashlight shadows | `gfx_soft_shadows` | Off | Needs the DirectX 12 renderer; filtered edges on flashlight and projected texture shadows |
-| Filmic HDR look | `gfx_hdr_tonemap` | Off | Needs the DirectX 12 renderer; a film-style curve on maps with HDR lighting |
-| Less flicker on distant surfaces | `gfx_reversed_z` | Off | Needs the DirectX 12 renderer; float depth buffers with the near plane at 1, so decals and overlapping surfaces far away stop z-fighting |
-| Lua cleanup on a second thread | `gc_worker` | Off | Experimental; needs `lua_vm` and `gc_pacing` |
+| Group | Checkbox | Keys | Default | Tested in game |
+|---|---|---|---|---|
+| Lua | LuaJIT 2.1 | `lua_vm` | On | Yes |
+| | Faster ents.GetAll and traces | `ents_getall`, `trace_results` | On | Not yet |
+| | Lua garbage collection thread | `gc_worker` | Off | Not yet |
+| Engine | More worker threads | `worker_pool` | On | Yes |
+| | Reuse large memory blocks | `large_block_allocator` | On | Yes |
+| | Lighter engine profiler | `fast_profiler` | On | Not yet |
+| | Responsive loading screen | `loading_responsive`, `loading_bar` | On | Not yet |
+| | New map loading | `engine_load`, `load_frames` | Off | Not yet |
+| | New frame loop | `engine_frame`, `pass_jobs` | Off | Not yet |
+| Files | File caching | `lookup_cache`, `loading_readahead`, `pack_cache` | On | Partly: `lookup_cache` yes |
+| | Use our filesystem_stdio.dll | `mod_filesystem` | Off | Yes, with the other DLLs |
+| | Use our datacache.dll | `mod_datacache` | Off | Yes, with the other DLLs |
+| Materials | Render thread | `render_thread` | On | Yes |
+| | Faster textures and materials | `texture_lowres`, `material_cache`, `image_resize` | On | Partly: `texture_lowres` yes |
+| | Use our materialsystem.dll | `mod_materialsystem` | Off | Yes, with the other DLLs |
+| Renderer | DirectX 12 | `shaderapi_d3d12`, `mod_shaderapi` | Off | Yes, unfinished |
+| | Sharper textures | `gfx_aniso`, `gfx_mip_bias` | Off | Not yet |
+| | Anti-aliasing | `gfx_aa` | Off | Not yet |
+| | Better flashlight shadows | `gfx_shadow_res`, `gfx_soft_shadows` | Off | Not yet |
+| | Ambient occlusion | `gfx_ssao` | Off | Not yet |
+| | Film-style HDR | `gfx_hdr_tonemap` | Off | Not yet |
+| | Less flicker far away | `gfx_reversed_z` | Off | Not yet |
+| Models | Faster model building | `model_staging` | On | Yes |
+| | Face animation on the GPU | `gfx_gpu_flex` | Off | Yes, with our studiorender.dll |
+| | Use our studiorender.dll | `mod_studiorender` | Off | Yes, with the other DLLs |
+| Game | Threaded animation | `threaded_bones` | On | Yes |
+| | Faster lighting | `light_cache`, `light_styles`, `disp_shadows` | On | Partly: `light_cache` yes |
+| | Faster physics math | `physics_isqrt` | On | Not yet |
+| | Player model crash fix | `ik_lock_check` | On | Not yet |
+| Reports | Extra log reports | `diag_jit`, `diag_file_opens`, `shadow_stats` | Off | Only write to the log, and slow the game |
 
-The three report settings (`diag_jit`, `diag_file_opens`, `shadow_stats`) only write extra information to the log. Two of them cost performance, so leave them off unless you are investigating something.
+The five "Use our ... .dll" switches and DirectX 12 are what we test together: with all of them on, the game runs on our engine DLLs and our Direct3D 12 renderer. That combination is unfinished. Each DLL is also refused when the game was updated, see [after a Garry's Mod update](#after-a-garrys-mod-update).
 
 <details>
 <summary><b>Advanced switches that are only in the file</b></summary>
@@ -177,6 +176,7 @@ These refine another setting and do nothing while that setting is off.
 | `shaderapi_depth_only_draws` | `shaderapi_d3d12` | 1 | Draws depth-only passes without a pixel shader |
 | `shaderapi_warmup` | `shaderapi_d3d12` | 1 | Prepares pipelines while a map loads |
 | `shaderapi_texture_heaps` | `shaderapi_d3d12` | 1 | Textures share large blocks of graphics memory (faster loading) |
+| `render_wait_idle`, `render_queue_idle`, `async_server_idle` | `engine_frame` | 0 | Let more of the game thread's waits do idle work. Off, because those waits can run other queued jobs |
 
 `async_models`, `d3d9_census` and the `render_d3d12*` keys are retired. The Settings screen always saves them as off.
 
@@ -225,6 +225,8 @@ When you compare runs, look at the 1% lows and the stutter count as well as the 
 
 If the game's files differ from the version a release was tested with, gthruster64 starts in **safe mode**: every feature is off and the game runs normally. The launcher window tells you when this happens. Install a newer gthruster64 release to turn the features back on.
 
+Our engine DLLs have a second check of their own. Each one carries the SHA-256 of the game's `engine.dll`, `client.dll` and the DLL it stands in for. If any of them differs, the game loads its own DLL and the log says why.
+
 ## Troubleshooting
 
 | Problem | Try this |
@@ -233,7 +235,7 @@ If the game's files differ from the version a release was tested with, gthruster
 | "Safe mode (features off)" | Garry's Mod was updated. Wait for a matching release |
 | "The module is missing or damaged" | Antivirus software may have removed it. Restore the file or reinstall |
 | The game crashes | Use **Start without gThruster64** to see whether the crash still happens. If it doesn't, turn features off in **Settings** until you find the one responsible |
-| It crashes or looks wrong with DirectX 12 on | Turn off **DirectX 12 renderer**. It is unfinished |
+| It crashes or looks wrong with DirectX 12 or one of our DLLs on | Turn off **DirectX 12** and the five **Use our ... .dll** boxes. They are unfinished |
 | The overlay is not visible | Use windowed or borderless mode, and press F6 |
 | Textures look soft for a moment | That is **Textures load low-res first**. Turn it off if it bothers you |
 
@@ -247,7 +249,7 @@ Read them before posting. They can contain folder paths with your Windows user n
 ## Questions
 
 **Does Steam's "Verify integrity of game files" remove it?**
-No. Verifying repairs the game's own files, and gthruster64 does not replace any of them.
+No. Verifying repairs the game's own files, and gthruster64 never changes those. Its own DLLs are in `GarrysMod\gthruster64\bin\win64`, which Steam does not check.
 
 **Do my addons still work?**
 They should: the newer Lua engine is tested against the original for matching behaviour. One known difference is that `pairs()` can visit text keys in a different order each time the game starts. Lua never guaranteed an order, but an addon may rely on it by accident. If an addon misbehaves, turn off `lua_vm` and please report it.
@@ -255,8 +257,11 @@ They should: the newer Lua engine is tested against the original for matching be
 **Will it help if I host a server?**
 It has only been developed for the game client, including single player and listen servers. Dedicated servers are not supported.
 
-**Should I turn on DirectX 12?**
-Not for normal play. In the sessions measured so far, the game thread set the frame rate rather than the renderer, so a faster renderer would not raise the average. It also still has bugs.
+**Should I turn on DirectX 12 and the engine DLLs?**
+Not for normal play yet. They run `rp_paralake_city_v6` correctly on the development PC, but they still have open bugs, see [docs/known-issues.md](docs/known-issues.md). At one fixed spot on that map, with all of them on, a frame took 7.3 ms at 640x480 and 8.3 ms at 2560x1440 (about 120 FPS). The same spot with the stock game has not been measured in the same session, so there is no fair comparison yet.
+
+**What is planned?**
+[docs/todo.md](docs/todo.md) lists the work that is asked for and not started: more graphics settings in the game's own video page (including MSAA, SMAA, DLAA and FSR), HDR output for HDR monitors, and unlimited render distance.
 
 ---
 
@@ -268,12 +273,16 @@ Addresses such as `engine+22BF70` are RVAs (offsets from the module's load addre
 
 ## Architecture
 
-gthruster64 consists of three programs:
+gthruster64 consists of these programs and DLLs:
 
 | Component | Language | Role | Source |
 |---|---|---|---|
 | `gthruster64-launcher.exe` | C++20, Win32 | Installs, checks files, starts the game, updates | [native/launcher/](gthruster64/native/launcher/) |
-| `gthruster64-ingame.dll` | C++20, C++17, MASM | Every optimization, plus in-game measurement | [native/](gthruster64/native/) |
+| `gthruster64-ingame.dll` | C++20, C++17, MASM | The patches inside the game, the redirect loader, in-game measurement | [native/](gthruster64/native/) |
+| `gthruster64_core.dll` | C++20 | Shared by the others: job scheduler, log writer on its own thread, frame profiler | [native/core/](gthruster64/native/core/) |
+| `g64render.dll` | C++20 | The Direct3D 12 renderer: shader API, material system, textures, model drawing | [native/sa12/](gthruster64/native/sa12/), [native/matsys/](gthruster64/native/matsys/), [native/render/](gthruster64/native/render/), [native/sr/](gthruster64/native/sr/) |
+| `g64stream.dll` | C++20 | Background file reads and decoding for the file system and the data cache | [native/stream/](gthruster64/native/stream/) |
+| `materialsystem.dll`, `shaderapidx9.dll`, `studiorender.dll`, `datacache.dll`, `filesystem_stdio.dll` | C++20 | Our versions of the engine DLLs, under the game's own names. The first three are thin fronts over `g64render.dll` | [native/matsys/](gthruster64/native/matsys/), [native/sa12/](gthruster64/native/sa12/), [native/sr/](gthruster64/native/sr/), [native/dc/](gthruster64/native/dc/), [native/fs/](gthruster64/native/fs/) |
 | `gthruster64.exe` | C#, .NET 10 | Overlay, benchmarks, reports, development tools | [gthruster64/](gthruster64/) |
 
 ```mermaid
@@ -306,7 +315,7 @@ The Source engine is split into DLLs that find each other through versioned inte
 | `engine.dll` | Light cache, displacement shadows, the load-step log, the frame limiter |
 | `materialsystem.dll` | Queued rendering, material lookup, texture loading |
 | `studiorender.dll` | Vertex buffer fills during model builds |
-| `shaderapidx9.dll` | Its factory, for the Direct3D 12 renderer |
+| `shaderapidx9.dll` | Its factory, for the Direct3D 12 renderer (only without our own DLLs) |
 | `filesystem_stdio.dll` | File lookups, reads, and unpacking of map files |
 | `tier0.dll`, `vstdlib.dll`, `vphysics.dll` | Allocator, job pool, inverse square root |
 
@@ -323,6 +332,8 @@ One session on a listen server (13 December 2026) averaged 29.9 ms per frame on 
 | Physics | 1.8 |
 
 This shapes the whole project: shrink the work on that thread, or move it elsewhere when it is provably safe to do so. [docs/engine-study.md](docs/engine-study.md) has the full analysis.
+
+Patching one function at a time only goes so far, because the engine's design stays the same underneath. That is why the newer work replaces whole engine DLLs, see [Our own engine DLLs](#our-own-engine-dlls).
 
 ## Getting into the process
 
@@ -528,9 +539,50 @@ More detail: [docs/loading-pipeline.md](docs/loading-pipeline.md).
 
 The results have to be the same, not merely close. The inverse square root is compared with the shipped function for every positive 32-bit float. The lighting code makes the same engine calls in the same order. Where a rewrite meets a case it does not cover, it calls the original function.
 
+## Our own engine DLLs
+
+**In short:** five of the engine's DLLs have our own versions, written from what Garry's Mod's binaries do. The game loads them instead of its own when their switches are on. Everything is off by default.
+
+### How the game finds them
+
+The game loads its engine DLLs by name. [redirect.h](gthruster64/native/redirect.h) patches `LoadLibraryExW` in `kernelbase.dll` before the game loads any of them, and changes a request for one of the five names into our file in `GarrysMod\gthruster64\bin\win64`, if all of this holds:
+
+- its `mod_*` switch is on;
+- our file exists, and so do the DLLs it needs beside it (`g64render.dll`, `g64stream.dll`);
+- the DLL it depends on is redirected too (our data cache reads through our file system);
+- the DLL's build lock lists the game's current `engine.dll`, `client.dll` and the DLL it replaces.
+
+Otherwise the game gets its own file and the log says which condition failed. The build lock is an export, `G64TestedBuilds`, a list of SHA-256 hashes made at build time from the game the DLL was tested on ([tested_builds.h](gthruster64/native/tested_builds.h)). A copy of that list is kept in [tested-builds/](gthruster64/native/tested-builds/), so a computer without the game, like the GitHub build, makes the same DLLs.
+
+### Where the layouts come from
+
+A DLL that the game's closed binaries call has to present exactly the interfaces they expect: the same vtable slots, the same structure offsets. Those are taken from the game's own DLLs by disassembly, not from the public SDK, which differs in many places. The findings are written down per DLL: [gmod-materialsystem.md](docs/gmod-materialsystem.md), [gmod-studiorender.md](docs/gmod-studiorender.md), [gmod-datacache.md](docs/gmod-datacache.md), [gmod-filesystem.md](docs/gmod-filesystem.md), and [gmod-vtables.md](gthruster64/native/sa12/gmod-vtables.md) for the shader API. Between our own DLLs the interfaces are ours and are designed for Direct3D 12.
+
+When our DLL behaves differently from the stock one, the fix is found by reading what the stock DLL does at that point, and the comment in our code names the address. A few examples from the latest fixes:
+
+| Symptom | What the stock DLL does | Where it is now |
+|---|---|---|
+| Every start at 640x480, and that size saved again | `GetDisplayMode` returns the desktop's mode (materialsystem 0x1CF10). The engine limits the saved window size to it at start (engine 0x1131D3). Ours returned the game's own size | [material_system.cpp](gthruster64/native/matsys/material_system.cpp) |
+| 25,067 world sort groups where stock has 2,943 | `BeginLightmapAllocation` numbers every material (0x2D140). The engine sorts world surfaces by that number before it packs lightmaps | [material_system_resources.cpp](gthruster64/native/matsys/material_system_resources.cpp) |
+| World meshes in six vertex formats where stock has five, and "Too many vertex format changes" | A material's vertex format covers its flashlight passes too (0x48370), and the flashlight passes are recorded with the flashlight flag set (0x49790) | [shader_system.cpp](gthruster64/native/matsys/shader_system.cpp) |
+| A crash when the game quits | The studio renderer is unloaded after the material system shut down, so its last calls must not need the render queue, and console variables leave at `Disconnect` | [studio_services.cpp](gthruster64/native/matsys/studio_services.cpp), [material_system.cpp](gthruster64/native/matsys/material_system.cpp) |
+| The picture squeezed into a corner after a resolution change | Render targets take their new size from the new resource, with stock's size rules (0x3BC20) | [texture.h](gthruster64/native/sa12/texture.h), [texture_special.cpp](gthruster64/native/render/textures/texture_special.cpp) |
+
+### What each one does differently
+
+| DLL | Main changes | Design |
+|---|---|---|
+| `materialsystem.dll` | Materials and textures load on worker threads. The game thread records each frame into a queue, and our render thread plays it on Direct3D 12. Name lookups use a hash table | [materialsystem-rewrite.md](docs/materialsystem-rewrite.md) |
+| `shaderapidx9.dll` | Direct3D 12 instead of Direct3D 9, see the next section | [shaderapi-d3d12.md](docs/shaderapi-d3d12.md) |
+| `studiorender.dll` | Models drawn from our own buffers; skinning and face flex on the graphics card | [studiorender-rewrite.md](docs/studiorender-rewrite.md) |
+| `datacache.dll` | Model, collision and animation data read through our file system in the background | [datacache-rewrite.md](docs/datacache-rewrite.md) |
+| `filesystem_stdio.dll` | Reads on background threads, archives and map files indexed once per mount | [fs-rewrite.md](docs/fs-rewrite.md) |
+
+The renderer is the one Direct3D 12 renderer: the material system, the shader API and the model renderer are fronts that hand their calls to `g64render.dll`. Physics (`vphysics.dll`) is not replaced; the study for that is kept in [gmod-vphysics.md](docs/gmod-vphysics.md) for later.
+
 ## Rendering and Direct3D 12
 
-**In short:** an experimental renderer replaces the engine's Direct3D 9 backend at its own interface boundary, with no Direct3D 9 underneath. It is off by default.
+**In short:** a renderer replaces the engine's Direct3D 9 backend at its own interface boundary, with no Direct3D 9 underneath. It is off by default and unfinished.
 
 ### Where it plugs in
 
@@ -568,9 +620,39 @@ Much of the translation is about making Direct3D 9's implicit rules explicit: th
 
 Compiling on first use would cause stutter, so [warmup.h](gthruster64/native/sa12/warmup.h) records which pipelines each map used. On the next visit it creates them on worker threads during the load and waits for them for at most 4 seconds. An `ID3D12PipelineLibrary` keeps them between sessions.
 
+### Changing video settings while playing
+
+**In short:** with the Direct3D 12 renderer and the replacement material system on, a new resolution or window mode takes effect within a frame or two. Nothing is unloaded.
+
+In the stock game, applying a new resolution resets the Direct3D 9 device. A reset is only allowed after every render target, dynamic buffer and other device-owned resource has been released, and all of them are created again afterwards. The engine reloads materials and lightmaps around it. On a large map that is the freeze you see after pressing Apply, and a reset that fails ends the game.
+
+Direct3D 12 has no device reset. The device, the textures, the meshes, the compiled shaders and the pipeline states are independent of the window's size, so they stay as they are. A mode change does this instead:
+
+1. The engine hands the new configuration to the material system ([system_config.cpp](gthruster64/native/matsys/system_config.cpp), `OverrideConfig`). It is compared with the old one field by field, using the same test as the stock DLL, to decide what the change touches.
+2. If the size, refresh rate or window mode changed, the change is noted and applied at the end of the current frame, so no frame is drawn half in the old size ([material_system.cpp](gthruster64/native/matsys/material_system.cpp), `applyVideoMode`).
+3. The render thread finishes the frames it still has. The engine's mode-change callbacks run, which lets the HUD and menus lay themselves out again.
+4. The swap chain's buffers are resized ([frame.h](gthruster64/native/sa12/frame.h)).
+5. Render targets whose size depends on the screen, such as the frame copy used for refraction and the depth buffer, are created again in the new size. Their size rules are the stock ones. Targets with a fixed size are not touched.
+
+Only step 5 creates anything, and it creates a handful of empty textures.
+
+| Setting you change | What is redone |
+|---|---|
+| Resolution, windowed or full screen, borderless | Swap chain buffers and screen-sized render targets |
+| Vertical sync | Nothing. The next frame is presented with the new setting |
+| Texture detail, filtering mode | Textures are reloaded at the new detail level |
+| Shader detail, specular, bump mapping, HDR on or off | Materials pick their shader variants again |
+| Anything else on the video page | Nothing in the renderer |
+
+The last two groups still take time on a large map, because that work is real: other texture data, or other shader variants, are needed. They no longer drag a device reset along with them, and a change that touches neither group skips both.
+
+Measured on the development PC on `rp_paralake_city_v6`, going from 1920x1440 to 2560x1440 while standing in the map: two slow frames of 147 ms and 74 ms, then normal frame times. The stock game's time for the same change has not been measured.
+
+The size you pick is saved by the game as before, in its own registry settings, and used at the next start.
+
 ### Status
 
-The renderer runs in game and has open bugs, including grey materials and a graphics device loss whose suspected cause has been fixed but not confirmed. [docs/known-issues.md](docs/known-issues.md) has the current state, and [docs/shaderapi-d3d12.md](docs/shaderapi-d3d12.md) has the design.
+With every module on, the renderer draws `rp_paralake_city_v6` correctly on the development PC, including models, the HUD, menus, colour correction and resolution changes while playing. It still has open bugs; [docs/known-issues.md](docs/known-issues.md) has the current state, and [docs/shaderapi-d3d12.md](docs/shaderapi-d3d12.md) has the design.
 
 An earlier approach implemented the Direct3D 9 API on top of Direct3D 12 ([d3d9on12.h](gthruster64/native/d3d9on12.h)). It is retired, but its shader translator is still in use. [docs/d3d12-backend.md](docs/d3d12-backend.md) describes it.
 
@@ -585,6 +667,8 @@ An earlier approach implemented the Direct3D 9 API on top of Direct3D 12 ([d3d9o
 | Hitch report | Frames of at least 10 ms and 2.5 times the usual length, with the engine stages that caused them |
 | VProf summary | Source's own profiler scopes, logged every 30 seconds. With `fast_profiler`, [vprofrec.h](gthruster64/native/vprofrec.h) records them instead of `tier0` |
 | Load profile ([loadprof.h](gthruster64/native/loadprof.h)) | What ran during the five longest steps of a load |
+| Slow-frame report ([core/](gthruster64/native/core/)) | Every frame of 50 ms or more, with the time of each recorded scope per thread. Frames the engine slows down on purpose while its window is not in front are left out |
+| Stack samples of slow frames | For the first slow frames, the game thread's stacks sampled from outside, with the most frequent places |
 | ETW capture | System-wide trace with context switches; needs administrator rights |
 
 The sampler suspends a thread, copies its registers and part of its stack, and resumes it before unwinding. Nothing that could take a lock runs while the thread is suspended, because that thread might be holding the same lock.
@@ -608,27 +692,24 @@ This section is for developers. Players only need the [installation](#installati
 
 ### Prerequisites
 
-- Visual Studio 18 Community with the C++ desktop workload. The scripts expect it in `C:\Program Files\Microsoft Visual Studio\18\Community`.
+- Visual Studio with the C++ desktop workload. The scripts look for Visual Studio 18 Community first and otherwise take the newest installed Visual Studio with the C++ tools (found with `vswhere`).
 - A Windows SDK with the Direct3D 12 headers.
 - The .NET 10 SDK, and internet access for the first build: it downloads the NuGet packages, and `package.cmd` also downloads the .NET runtime files for `win-x64`.
-- Garry's Mod, installed through Steam. The tests load its DLLs, and `package.cmd` records their hashes.
-- Source engine headers in `sdk2013\` at the repository root. **You have to supply these yourself, and Valve's public SDK does not contain all of them.** See [Source engine headers](#source-engine-headers).
+- Valve's public [Source SDK 2013](https://github.com/ValveSoftware/source-sdk-2013) in `sdk2013\` at the repository root. See [Source SDK](#source-sdk).
+- Garry's Mod, installed through Steam, for the tests and for updating the build lock. A build without it uses the build lock kept in [tested-builds/](gthruster64/native/tested-builds/).
 - Python 3, only for regenerating generated files and extracting the shader corpus.
 
-### Source engine headers
+### Source SDK
 
-`sdk2013\` is not part of this repository and must never be committed. `build.cmd` and `build-tests.cmd` stop with an error without it. They use these parts:
+`sdk2013\` is not part of this repository and is never committed. Put the public Source SDK 2013 there, at its last version that still has the `mp\` and `sp\` folders (Valve moved everything to `src\` in 2025). The build reads `sdk2013\mp\src`:
 
-| Path in `sdk2013\` | Used for |
+| Path in `sdk2013\mp\src` | Used for |
 |---|---|
-| `public\` | Interface headers for the Direct3D 12 renderer |
-| `utils\lzma\C\` | The LZMA decoder: `LzmaDec.c` and the headers it includes |
-| `materialsystem\IHardwareConfigInternal.h` | An interface the renderer implements |
-| `materialsystem\shaderapidx9\meshbase.h` | The vertex layout function `ComputeVertexDesc`, used by the renderer's meshes |
+| `public\`, `common\` | Interface headers |
+| `tier1\` | `KeyValues` and the string helpers it needs, compiled into our DLLs |
+| `utils\lzma\C\` | The LZMA decoder |
 
-The folder layout is that of the `src` folder in Valve's public [Source SDK 2013](https://github.com/ValveSoftware/source-sdk-2013). That repository has `public\` and `utils\lzma\C\`, but **not the two `materialsystem\` headers** (checked in December 2026). This project does not supply them either, so a clone and the public SDK are not enough to build the module.
-
-The build has only been tested with the development tree, which is not the public SDK. Whether the public versions of the other headers compile and match the game has not been tested. Where Garry's Mod's interfaces are known to differ, the corrected headers in [sa12/gmod/](gthruster64/native/sa12/gmod/) are used first.
+Where Garry's Mod's interfaces differ from the SDK's, our corrected headers in [sa12/gmod/](gthruster64/native/sa12/gmod/) and [matsys/gmod/](gthruster64/native/matsys/gmod/) are used instead. The GitHub build fetches the SDK the same way, see [Releases on GitHub](#releases-on-github).
 
 The C# tool, LuaJIT and `vmdiff` build without `sdk2013\`.
 
@@ -648,7 +729,7 @@ Run these from the repository root, in this order. The output folders are create
    .\gthruster64\native\build-luajit.cmd
    ```
 
-3. Build the module and the launcher:
+3. Build everything: the module, the launcher, the core, the renderer and the five engine DLLs. Unchanged outputs are skipped, so a second run takes seconds:
 
    ```powershell
    .\gthruster64\native\build.cmd
@@ -660,19 +741,49 @@ Run these from the repository root, in this order. The output folders are create
    .\gthruster64\native\package.cmd 0.0.0-dev
    ```
 
-`package.cmd` records the game installed on your PC as the tested build, which is what turns the features on for that version. Only package a build for other people after the tests and an in-game check have passed.
+   With `release` after the version, the package has no `.pdb` files, which is what the GitHub releases contain:
+
+   ```powershell
+   .\gthruster64\native\package.cmd 0.0.0-dev release
+   ```
+
+`package.cmd` records the game installed on your PC as the tested build, which is what turns the features on for that version, and keeps a copy in [tested-builds/](gthruster64/native/tested-builds/). Commit that copy with the change, because the GitHub build uses it. Only package a build for other people after the tests and an in-game check have passed.
+
+### Releases on GitHub
+
+[.github/workflows/release.yml](.github/workflows/release.yml) runs for every push to `main` that changes `gthruster64\` or the workflow itself:
+
+1. It fetches the public Source SDK 2013 into `sdk2013\`, at the last version with the `mp\` folder.
+2. It runs `build.cmd`, then `package.cmd <version> release`.
+3. It fails if the zip contains any `.pdb`, `.ilk`, `.exp`, `.lib`, `.map` or object file.
+4. It publishes the zip as a release tagged `v<version>`.
+
+The version is the base in [release-version.txt](gthruster64/release-version.txt) followed by the number of commits, for example `0.2.351`. Every release is therefore newer than the last, and the launcher's updater offers it. Raise the base to start a new series.
+
+The build lock of a GitHub release is the one in [tested-builds/](gthruster64/native/tested-builds/), so it is only as current as the last package made next to the game.
 
 The repository has no Visual Studio solution. [gthruster64.csproj](gthruster64/gthruster64.csproj) opens in Visual Studio on its own; the native code is built with the scripts above.
 
 ### Repository layout
 
 ```text
-docs/                        design notes, measurements, known issues
+.github/workflows/           the release build
+docs/                        design notes, measurements, known issues, planned work (todo.md)
 gthruster64/                 C# tool: overlay, benchmarks, reports, reverse engineering
   native/                    in-game module, one header per feature, and its tests
     gthruster64_dll.cpp      entry point, options, installation, logging
+    redirect.h               the redirect loader for our engine DLLs
+    core/                    gthruster64_core.dll: jobs, log, frame profiler
     launcher/                launcher, installer, default options
     sa12/                    Direct3D 12 shader API
+    matsys/                  material system
+    render/                  texture library and renderer options
+    sr/                      model renderer (studiorender)
+    dc/                      data cache
+    fs/                      file system
+    stream/                  g64stream.dll, background reads and decoding
+    engine/                  engine frame and map load takeovers
+    tested-builds/           the build lock used where the game is not installed
   stress/                    Lua scenario for the scripted benchmark
   third_party/luajit/        LuaJIT 2.1 with the Garry's Mod changes
 ```
@@ -682,7 +793,8 @@ gthruster64/                 C# tool: overlay, benchmarks, reports, reverse engi
 | Dependency | Used for | How it is included |
 |---|---|---|
 | [LuaJIT 2.1](https://luajit.org/) | The replacement Lua VM | Vendored, pinned in [luajit.commit](gthruster64/third_party/luajit.commit), linked statically |
-| LZMA SDK decoder | Reading `.vcs` shader files | Not included; compiled from `sdk2013\` |
+| LZMA SDK decoder | Reading `.vcs` shader files and compressed map files | Not included; compiled from `sdk2013\` |
+| Source SDK 2013 `tier1` | `KeyValues` and string helpers in our engine DLLs | Not included; compiled from `sdk2013\` under the SDK license |
 | Iced | x86 disassembly in the C# tool | NuGet |
 | Microsoft TraceEvent | Reading ETW traces | NuGet |
 
@@ -714,6 +826,15 @@ The programs end up in `gthruster64\native\obj`:
 | `telemetrytest` | Path of `gthruster64-ingame.dll` | Shared memory layout |
 | `profilertest` | None | The sampler |
 | `d3dtest`, `d12test` | None | The retired Direct3D 9 layer |
+
+The engine DLLs have their own tests, built and run by their scripts:
+
+| Script | Programs | Checks |
+|---|---|---|
+| `build-matsystem.cmd test` | `matsystemtest`, `studiotest`, `layouttest` | The material system through the game's own interfaces: loading, frames, render targets, video modes, lightmaps; models; vtable layouts against the game's DLLs |
+| `build-sr.cmd` | `srtest`, `modeltest`, `drawtest`, `vertextest`, `triangletest`, `eyeglinttest`, `asynctest`, `fronttest` | The model renderer: model data, drawing, vertex layouts, triangle queries, eye glints, background loading, the DLL front |
+| `build-textures.cmd` | `texturetest` | The texture library: formats, sizes, render target rules |
+| `build-fs.cmd`, `build-dc.cmd` | `fstest`, `dctest` | The file system and the data cache |
 
 `build-jitcov.cmd` and `build-gcassert.cmd` build two more, for JIT coverage and for collector stress tests with LuaJIT's assertions on.
 

@@ -100,7 +100,7 @@ E351/E38A/E3C3 and 135D2/135F8/1361E, 3 sections `ModelData`, `ModelMesh`, `Anim
 Sections returned by AddSection are `CDataCacheSection` (vtable 46910, 34 slots) or `CDataCacheSectionFastFind` (46A28, 34 slots); the interface
 `IDataCacheSection` (vtable 467A0, 31 slots, a type-info/vtable stub where slots 1-30 are the same stub 2039C = pure-virtual trap, slot 0 5B60) is the abstract base.
 `CDataCacheSection` slot 19 (7400, returns `this+8`) is the frame-unlock counter that `CMDLCache` slot 28 forwards to (see 2.2). The section
-interface is not served by `CreateInterface`; a replacement only needs it if clients other than CMDLCache add sections (see unknown 9).
+interface is not served by `CreateInterface`. A replacement needs it: the engine adds a section for its loaded sounds (2.5).
 
 ### 2.2 IMDLCache: `MDLCache004`, CMDLCache vtable 47238 (46 slots)
 
@@ -175,6 +175,67 @@ Matches the SDK header (`VerifyHeaders`, `CacheVertexData`). Studiorender is the
 ### 2.4 IDataCacheClient at object +24, vtable 473F0 (2 slots, observed)
 
 0 `HandleCacheNotification` E1D0 (releases the cached block through FS `FreeOptimalReadBuffer` +0x2B0 at E2C2), 1 `GetItemName` D490.
+
+### 2.5 IDataCacheSection: `CDataCacheSection` vtable 46910 (34 slots, observed)
+
+**Who uses it (observed).** `engine.dll`'s sound cache keeps every loaded wave in a section: 571A0 calls slot 6 with the wave's size plus
+0x88, then slot 30 with the wave object's address as the client ID (a 64-bit value in `rdx`), and reads an 8-byte handle back. With a
+section whose slots return 0, the next `GetDataPointer` fails: `CAudioSourceMemWave (%s): GetDataPointer() failed.` and no menu sound.
+
+**Layout.** Slot 0 is a destructor; slots 1-30 are the SDK's `IDataCacheSection` in header order. Slots 31-33 are the class's own
+(31 and 33 are `ret`, 32 is the client-ID search that slot 8 calls); nothing outside the DLL calls them.
+
+| Slot | SDK name | RVA | Observed |
+|---|---|---|---|
+| 1 | GetSharedCache | 76C0 | returns `[this+0x58]` |
+| 2 | GetName | 7420 | `this+0x60` |
+| 3 | SetLimits | A240 | copies 16 bytes to `this+0x34` |
+| 4 | SetOptions | A2A0 | `[this+0x50] = edx` |
+| 5 | GetStatus | 7720 | status from `this+0x1C` (24 bytes), limits from `this+0x34` |
+| 6 | EnsureCapacity | 6BC0 | below |
+| 7 | Add | 5B90 | slot 30 with flags 0 |
+| 8 | Find | 6CF0 | counts the request at +0x2C, a hit at +0x30 |
+| 9 | Remove | 99E0 | below |
+| 10 | IsPresent | 7F50 | |
+| 11 | Lock | 8110 | first lock adds the size to the locked counts; returns the item's data |
+| 12 | Unlock | A510 | below |
+| 13 | Get | 7080 | with the frame-lock flag while frame locking: slot 17; else the data, and the item becomes the most recent |
+| 14 | GetNoTouch | 75A0 | as 13 without the reordering |
+| 15 | BeginFrameLocking | 6200 | per thread (TLS record at `this+0x18`): depth plus one, returns it |
+| 16 | IsFrameLocking | 7EC0 | the thread has a record |
+| 17 | FrameLock | 6F90 | no record: null. Else the item is locked once per record (slot 11) and its data returned |
+| 18 | EndFrameLocking | 6AA0 | depth 1: slot 12 for every item of the record, record freed, returns 0; else depth minus one |
+| 19 | GetFrameUnlockCounterPtr | 7400 | `this+8` |
+| 20 | GetLockCount | 7410 | |
+| 21 | BreakLock | 6300 | |
+| 22 | Touch | A410 | returns 1 |
+| 23 | Age | 5ED0 | returns 1 |
+| 24 | Flush(unlockedOnly, notify) | 6E20 | discards the unlocked items, then the locked ones unless `unlockedOnly`; type 2 with `notify`, else 0; returns the bytes |
+| 25 | Purge(bytes) | 9810 | discards this section's unlocked items oldest first, type 2, until `bytes` are freed; returns the bytes |
+| 26 | OutputReport | 9690 | |
+| 27 | UpdateSize | A680 | |
+| 28 | LockMutex | 8260 | the mutex at `[this+0x80]`, shared with the data cache |
+| 29 | UnlockMutex | A650 | |
+| 30 | AddEx | 5BC0 | below |
+
+**AddEx(clientId, data, size, flags, handle\*)** (5BC0). With option bit 3 a client ID already present prints `Duplicate add to data
+cache` and the add goes on. Slot 6 with `size`. The item is `{data, size (32 bits), clientId (64 bits), section}`. `*handle` gets 8 bytes.
+With flag bit 0 the item is locked (slot 11). Slot 17 is called for every add, so a thread that is frame locking holds what it adds.
+Always returns 1.
+
+**Remove(handle, data\*\*, size\*, notify)** (99E0). Handle 0: 1 (not found). Locked: 2. Else the data and size are written when
+asked for, the item is discarded with type 3 when `notify`, else type 0, and 0 is returned.
+
+**Unlock(handle)** (A510). Returns the locks left. At zero: the locked counts drop, the counter at `this+8` goes up and slot 6 is called
+with 0 bytes, which brings the cache back within its limits.
+
+**EnsureCapacity(bytes, items)** (6BC0). Only when one of the section's limits is set: over `maxBytes`, slot 25 with the excess;
+at or over `maxItems`, the oldest unlocked items of the section are discarded with type 2. Then the shared list makes room for
+`bytes` within the data cache's size (1D310), which discards with type 1.
+
+**Discard** (6640, 6750). Type 0: no call to the client. Type 1 becomes 2 while the data cache is flushing (`[cache+0xC0]`). The client
+(`[this+0x48]`, slot 0) gets `{type, section name, clientId, data, size}` at offsets 0, 8, 16, 24, 32; when it returns false the item
+stays. A discarded item that was locked raises the counter at `this+8`.
 
 ---
 
@@ -328,7 +389,7 @@ String scan (observed): `MDLCache004` and `VDataCache003` appear in 37 modules o
 6. Whether any caller passes a non-1.0 `scale` through slot 12 and slot 30's float (the engine's single call at 123D96 was not decoded for its argument).
 7. server.dll's real use of MDLCache (no direct slot calls found by the taint pass; the pass follows only direct global-to-call chains and misses loads through member pointers). Same caveat for client.dll: the slot lists in section 5 are minimums.
 8. How ProcessPendingAsync (10DC0, 10DE7 chunk) orders fakestall/`mod_load_fakestall` and `mod_load_showstall` output; not decoded.
-9. Whether any module other than CMDLCache calls `IDataCache::AddSection` (a client would need `IDataCacheSection`, vtable 467A0/46910; slot names beyond the observed `GetFrameUnlockCounterPtr` are not mapped).
+9. Answered: the engine adds a section for its sounds (2.5). Which other modules add one is not searched.
 10. Behaviour under a game update: every RVA and field offset above is for sha256 `1beacf16...a112` only.
 11. Thread safety contract of `CMDLCache` entry points (a `CThreadFastMutex` guards the pending-load map; `ThreadInMainThread` guards ProcessPendingAsync; the rest unexamined).
 12. `CDataCache::QueryInterface` (99C0) uses `CreateInterface` for every name, so it also answers `MDLCache004`/`VStudioDataCache005` when asked on the data cache object; whether anything relies on this is unknown.
