@@ -1317,8 +1317,14 @@ void TestPumpAndReentrancy()
     pacer.Begin(NowMs());
     g_dispatch = true;
     PostMessageW(wnd, WM_CLOSE, 0, 0);
-    PostMessageW(wnd, WM_SYSCOMMAND, SC_MOUSEMENU, 0);
+    PostMessageW(wnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
     PostMessageW(wnd, WM_NCMOUSEMOVE, HTCAPTION, 0);
+    // DefWindowProc's modal loops (a caption drag, the system menu) would hold the load: neither reaches the window
+    // procedure, and a release over the close button becomes SC_CLOSE.
+    PostMessageW(wnd, WM_SYSCOMMAND, SC_MOVE, 0);
+    PostMessageW(wnd, WM_SYSCOMMAND, SC_MOUSEMENU, 0);
+    PostMessageW(wnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+    PostMessageW(wnd, WM_NCLBUTTONUP, HTCLOSE, 0);
     PostMessageW(wnd, WM_KEYDOWN, 'A', 0);
     PostMessageW(wnd, WM_CHAR, 'a', 0);
     PostMessageW(wnd, WM_MOUSEMOVE, 0, 0);
@@ -1328,7 +1334,8 @@ void TestPumpAndReentrancy()
     const bool drawn = pacer.Point();
     g_windowPacer = nullptr;
     Check(drawn && g_drawn == 1, "one frame is drawn for a point whose pump dispatches several messages");
-    Check(g_window.close == 1 && g_window.system == 1 && g_window.caption == 1, "the pump dispatches close, system menu and caption messages");
+    Check(g_window.close == 1 && g_window.system == 2 && g_window.caption == 1,
+          "the pump dispatches close, non-modal system commands (the close button's among them) and caption moves, never a modal loop");
     Check(g_window.keys == 0 && g_window.mouse == 0, "keys and the mouse inside the window stay in the queue for the engine's loop");
     MSG m;
     Check(PeekMessageW(&m, wnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && PeekMessageW(&m, wnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) &&

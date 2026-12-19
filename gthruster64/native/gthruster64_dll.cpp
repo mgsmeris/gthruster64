@@ -2892,7 +2892,18 @@ static void RemoveLoading()   // at hand-over to a newer instance
         load::Remove();
     }
     g_engineLoadOn = false;
-    if (g_loadSites.Count() && !loadscreen::Loading()) g_loadSites.Revert();   // under a running load the patched calls stay, and do nothing once the hooks are gone
+    if (g_loadSites.Count()) {
+        if (!loadscreen::Loading()) {
+            g_loadSites.Revert();
+        } else {
+            // Under a running load the patched calls stay and do nothing once the hooks are gone (TickPoint): they still
+            // reach LoadSiteTick, so this module stays loaded for the rest of the process.
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&LoadSiteTick), &self);
+            Log("load frames: the calls of the long loops stay patched under the running load; the module is pinned");
+        }
+    }
     if (g_loadOn) loadscreen::Remove();
     if (g_readAheadOn) readahead::Remove();
     if (g_packCacheOn) packcache::Remove();

@@ -78,7 +78,7 @@ with `out+0x10` null, is the same shape step 3 produces.
 
 Per static prop (`0x100` bytes each, array at manager+0x38, count at +0x48):
 1. A first loop (before the log "PrecacheLighting - start"): per prop, a call through the object at 180611D08 (vtable slot 0 with the prop's model
-   data, or slot 2 with its leaf list), which registers the prop's leaves. The whole function is wrapped in an enter/leave pair (the memory allocator object's slots 0x2B8 and 0x2C0, when a convar at 1807E2A28 is not zero).
+   data, or slot 2 with its leaf list), which registers the prop's leaves. The whole function is wrapped in an enter/leave pair (IFileSystem::BeginMapAccess and EndMapAccess, slots 0x2B8 and 0x2C0 of g_pFileSystem at 1808AA9C0, when `r_proplightingfromdisk` is not zero: the ConVar at 1807E29F0, whose parent pointer 1807E2A28 is read, default 1).
 2. The loop after "start", counting down from the last prop: `DAT_180DBD258` slot 0xD0 (lock) and 0xD8 (unlock) around each prop; per prop whose lighting
    handle (+0x3A in its record) is still -1, the lighting origin is computed by 1E15D0 from the prop's bounds (pure arithmetic) and passed to
    `FUN_180103500` through the object at 1804D8078 slot 3. That function creates a model instance (0x148-byte record in the instance list, so
@@ -174,7 +174,7 @@ in-game run shows how much of the 5.8 s is inside the entries' light walk (X) an
     WM_QUIT are never taken: the engine's window procedure (230D50) only stores those, and its own loop after the load gets them as before.
   - **No re-entrancy**: the Pacer refuses every point while it is inside a frame, and the frame covers the graph step, the repaint and the pump. A message the pump dispatches whose window procedure leads
     back to a hooked point (the engine's log, a Lua file) is refused the same way; `loadscreen.h` uses the Pacer's state where it had its own flag.
-  - **Lua**: nothing in a frame enters a Lua state. The graph's Lua work stays in Game nodes that only `Pump` runs; a frame at the loader's own hook (`FindAndRunScript`, before and after each file, the
+  - **Lua**: a frame adds no Lua of its own, but its VGui paint runs the Paint functions of the menu state's panels, as the engine's own loading repaint does, on the game thread. The graph's Lua work stays in Game nodes that only `Pump` runs; a frame at the loader's own hook (`FindAndRunScript`, before and after each file, the
     hook that already exists) runs on the game thread that is already the one thread allowed in Lua. No Lua code is added or changed.
   - **Cancel and disconnect**: `Cancel` skips the nodes that have not begun, the Pacer holds no state of the load, and `loadscreen` stops calling it when the load is over; a disconnect at a random frame
     drains the graph (tests: 30 loads, cancelled from the game thread and from another).
@@ -230,10 +230,10 @@ Every engine patch checks bytes first (`CheckEngine`: `GetLump`, `Map_LoadModel`
 - The bar value comes from step weights of the last complete load of the map; the first load of a map uses the rough plan as before.
 - `load_frames` writes 5 or 6 bytes in four places of engine.dll (outside a load, after a hash of each whole function). A tick draws a frame inside engine code that was never meant to be interrupted: the lighting loop between two props
   (no lock held), a displacement's collision tree before it is built, a cubemap's texture lookup. What the frame touches is the VGui repaint, which the module already runs in the middle of Lua and material loops; `PrecacheLighting`
-  runs inside the memory allocator's enter/leave pair when the convar at engine 7E2A28 is set (its default is not known to be zero): if that pair counts allocations, the frame's allocations are counted in it.
+  runs inside IFileSystem::BeginMapAccess/EndMapAccess when `r_proplightingfromdisk` is set (default 1, so in every load). The pair only keeps the map pack's handle open (a count and an AddRef; filesystem_stdio takes and releases the pack's mutex within each call), so a frame inside it holds no lock and reads the map pack through the open handle. No lightmap allocation (BeginLightmapAllocation/EndLightmapAllocation, engine E8620) is in flight at a tick site.
 - The repaint inside a long loop costs what the loading page costs; with a page that makes every frame 30 to 40 ms the load takes up to half as long again. The knobs are `FrameConfig` (`share`, the waits).
-- The pump dispatches the caption's mouse messages: dragging the title bar of the game window during a load blocks the load for as long as the mouse is held (Windows' own move loop), as a normal frame would.
-- A hand-over to a newer module instance while a load runs leaves the four calls patched (the bytes are not rewritten under a running load); they point into the old module, which stays loaded, and do nothing once its hooks are gone.
+- The pump never starts DefWindowProc's modal loops: a caption button press, SC_MOVE, SC_SIZE and the menus are taken from the queue without dispatch, and a release over the close or minimise button is posted as SC_CLOSE or SC_MINIMIZE. The window cannot be dragged during a load (stock's ghost window could be, without the game thread); it no longer stops the load.
+- A hand-over to a newer module instance while a load runs leaves the four calls patched (the bytes are not rewritten under a running load); they point into the old module, which pins itself, and do nothing once its hooks are gone (`TickPoint` checks `g_on`). The new instance finds the calls patched and leaves them: load frames stay off in that process until a restart.
 - The simulated join's steps that the log does not time are filled in to the total, with their longest item assumed to be 30 ms; the real longest items are not known. The result that matters is the in-game one.
 
 ## 5. First in-game checks (`load_frames=1`, `engine_load=1`, `loading_responsive=1`)

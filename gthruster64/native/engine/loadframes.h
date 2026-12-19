@@ -101,27 +101,61 @@ private:
 // A range of window messages the pump takes and dispatches.
 struct MessageRange { UINT first, last; };
 
-// What the pump dispatches: the messages that keep a window usable (painting, the system menu and
-// the caption's mouse messages, which start moving and sizing, close). Keys, the mouse inside the window,
-// raw input and WM_QUIT stay in the queue for the engine's own loop after the load; the engine's window
-// procedure only stores those events anyway.
-inline constexpr MessageRange DispatchedMessages[] = {
+// What the pump takes: the messages that keep a window usable (painting, activation, close) and the caption's mouse
+// messages. Keys, the mouse inside the window, raw input and WM_QUIT stay in the queue for the engine's own loop after the
+// load; the engine's window procedure only stores those events anyway.
+inline constexpr MessageRange TakenMessages[] = {
     { WM_PAINT, WM_CLOSE },
     { WM_NCMOUSEMOVE, WM_NCXBUTTONDBLCLK },
     { WM_SYSCOMMAND, WM_SYSCOMMAND },
 };
 constexpr int MessagesPerRange = 32;
 
+// A system command that DefWindowProc runs as a modal loop (moving, sizing, the menus): the load would stop for as long as
+// the mouse or the menu is held. Stock never takes its messages during a load, so its window goes ghosted and the ghost is
+// moved without the game thread.
+constexpr WPARAM SystemCommandMask = 0xFFF0;   // WM_SYSCOMMAND: the low four bits are the system's own
+
+inline bool IsModalSystemCommand(WPARAM command)
+{
+    switch (command & SystemCommandMask)
+    {
+    case SC_MOVE: case SC_SIZE: case SC_KEYMENU: case SC_MOUSEMENU: return true;
+    default: return false;
+    }
+}
+
+// One message taken from the queue. A caption button press is what starts DefWindowProc's modal loops, so it is not
+// dispatched; the release over the close or minimise button is turned into its (non-modal) system command instead.
+inline void HandleTakenMessage(const MSG& msg)
+{
+    switch (msg.message)
+    {
+    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK: case WM_NCRBUTTONDOWN: case WM_NCRBUTTONDBLCLK:
+    case WM_NCMBUTTONDOWN: case WM_NCMBUTTONDBLCLK: case WM_NCXBUTTONDOWN: case WM_NCXBUTTONDBLCLK:
+    case WM_NCRBUTTONUP: case WM_NCMBUTTONUP: case WM_NCXBUTTONUP:
+        return;
+    case WM_NCLBUTTONUP:
+        if (msg.wParam == HTCLOSE) PostMessageW(msg.hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+        else if (msg.wParam == HTMINBUTTON) PostMessageW(msg.hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        return;
+    case WM_SYSCOMMAND:
+        if (IsModalSystemCommand(msg.wParam)) return;
+        break;
+    }
+    DispatchMessageW(&msg);
+}
+
 // Looks at the thread's queue the way Windows counts as "responding" (a peek without a filter; messages
-// sent by other threads are delivered by it), then, when `dispatch` is set, takes and dispatches the
-// window management messages above. The caller keeps the Pacer's InFrame set around the call.
+// sent by other threads are delivered by it), then, when `dispatch` is set, takes the messages above and
+// dispatches those that cannot hold the thread. The caller keeps the Pacer's InFrame set around the call.
 inline void PumpWindowMessages(bool dispatch)
 {
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
     if (!dispatch) return;
-    for (const MessageRange& range : DispatchedMessages)
+    for (const MessageRange& range : TakenMessages)
         for (int n = 0; n < MessagesPerRange && PeekMessageW(&msg, nullptr, range.first, range.last, PM_REMOVE); n++)
-            DispatchMessageW(&msg);
+            HandleTakenMessage(msg);
 }
 }

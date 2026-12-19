@@ -39,6 +39,7 @@
 #pragma once
 #include <windows.h>
 #include <intrin.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -318,12 +319,16 @@ inline SwapFn g_origSwap;
 inline PtrFn g_origPrecache, g_origCacheUsed, g_origUncache;
 inline FindFn g_origFind;
 
+// Between Install and Remove. Written by the module's thread, read by the game thread.
+inline std::atomic<bool> g_on{false};
+
 inline bool Ours() { return g_engine && (g_load.active || Loading()) && g_mainThread && g_mainThread(); }
 
-// Game thread, from a point inside a long step: a hooked call, or a call site of engine/loadsites.h.
+// Game thread, from a point inside a long step: a hooked call, or a call site of engine/loadsites.h. A call site stays patched
+// when this instance is removed under a running load (a hand-over): it must then do nothing, as the hooks no longer run.
 inline void TickPoint()
 {
-    if (!Ours()) return;
+    if (!g_on.load(std::memory_order_acquire) || !Ours()) return;
     double now = NowMs();
     if (Follow(now)) Tick(now);
 }
@@ -419,7 +424,6 @@ inline uintptr_t HookFind(void* lua, const char* file, uintptr_t run, uintptr_t 
 
 struct Slot { void** at; void* stock; void* hook; void** orig; };
 inline Slot g_slots[6];
-inline bool g_on;
 
 // nullptr when every pointer and every function the repaint calls is the known build.
 inline const char* Check(unsigned char* en, unsigned char* ms, unsigned char* lua, void* stockLog)
