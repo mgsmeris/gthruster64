@@ -104,6 +104,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "heaptest.inc"
 #include "qualitytest.inc"
 #include "scenefxtest.inc"
+#include "hdrtest.inc"
 #include "reversedztest.inc"
 #include "passstatetest.inc"
 
@@ -805,6 +806,7 @@ int main(int argc, char** argv)
             HeapTests(api, dev);
             ImageQualityTests(api, dev);
             SceneEffectTests(api, dev);
+            hdrtest::HdrOutputTests(api, dev);
 
             // 9. dynamic state: occlusion queries, stencil, user clip planes, command buffers, flex mesh
             printf("state\n");
@@ -845,6 +847,7 @@ int main(int argc, char** argv)
                 };
                 SmoothingTriggerTests(api, dev, setup, [&] { tri(4); });
                 SceneEffectTriggerTests(api, dev, setup, [&] { tri(4); });
+                hdrtest::HdrSceneTriggerTests(api, dev, setup, [&] { tri(4); });
                 if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); }
                 setup();
                 int whole = counted([&] { tri(4); });

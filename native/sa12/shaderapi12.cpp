@@ -962,7 +962,7 @@ public:
             }
         } presentEnd{ render.prof, pt0 };
         ReportFrameCost();
-        if (render.quality.ScenePasses()) EndFrameScene();
+        if (TracksScene()) EndFrameScene();
         if (render.quality.shadowRes && !shadowMapRaised) RaiseShadowMapSize();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
@@ -982,6 +982,7 @@ public:
             }
         }
         HRESULT hr = frame.Present();
+        if (!frame.hdr.report.empty()) { Say("shaderapi12: %s", frame.hdr.report.c_str()); frame.hdr.report.clear(); }
         render.BeginFrame();
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
@@ -989,12 +990,14 @@ public:
     }
     // The passes over the scene (gfx_ssao, gfx_hdr_tonemap, gfx_aa) run once a frame, before the first draw
     // of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
-    // and no interface draws gets them here, before it is presented.
+    // and no interface draws gets them here, before it is presented. HDR output copies the finished scene there.
     bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
+    bool TracksScene() const { return render.quality.ScenePasses() || frame.hdr.Active(); }
     void FinishScene()
     {
         sceneFinished = true;
         render.FinishScene(sceneHdr);
+        frame.CaptureScene();
         if (!render.ssao.Error().empty()) { Say("shaderapi12: %s; ambient occlusion is off", render.ssao.Error().c_str()); render.quality.ssao = false; }
         if (!render.tonemapper.Error().empty()) { Say("shaderapi12: %s; the HDR curve is off", render.tonemapper.Error().c_str()); render.quality.hdrTonemap = false; }
         if (!render.smoother.Error().empty()) { Say("shaderapi12: %s; edge smoothing is off", render.smoother.Error().c_str()); render.quality.antiAlias = false; }
@@ -1374,7 +1377,7 @@ public:
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
         LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
         pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
-        if (device->render.quality.ScenePasses()) TrackSceneBoundary();
+        if (device->TracksScene()) TrackSceneBoundary();
         {
             // targets and texture states as the last pass left them while nothing they come
             // from changed: bindings (texVersion), the list, and every resource state
@@ -2537,10 +2540,12 @@ public:
         rtVersion++;
     }
     // sRGB render target views of the swap chain's buffers (a flip-model buffer is UNORM; an
-    // _SRGB view of it is allowed). Kept per buffer, made again after a resize or a new device.
+    // _SRGB view of it is allowed) or of the HDR output's typeless canvas. Kept per buffer, made again
+    // when the buffers are (Frame::buffersMade: a new buffer can sit at an old one's address) or for a new device.
     ComPtr<ID3D12DescriptorHeap> backSrgbHeap;
     struct BackSrgb { ID3D12Resource* res = nullptr; UINT w = 0, h = 0; ID3D12Device* dev = nullptr; };
     BackSrgb backSrgb[8];
+    uint64_t backSrgbBuffers = 0;
     // A device made again: the targets, textures and views the API kept belonged to the one that was (a new device can sit at its address).
     void ForgetDevice()
     {
@@ -2564,6 +2569,11 @@ public:
             D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
             if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&backSrgbHeap)))) return {};
             backSrgb[0].dev = dev;
+        }
+        if (backSrgbBuffers != f.buffersMade)
+        {
+            for (auto& b : backSrgb) b.res = nullptr;
+            backSrgbBuffers = f.buffersMade;
         }
         int slot = -1;
         for (int i = 0; i < 8 && slot < 0; i++) if (backSrgb[i].res == bb && backSrgb[i].w == f.width && backSrgb[i].h == f.height) slot = i;
@@ -2661,8 +2671,9 @@ public:
         auto* l = f.List();
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_COPY_SOURCE); else f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
-        // the footprint is in the resource's own format, whoever made the resource (an imported target has it from the texture library)
-        to.PlacedFootprint.Footprint = { from->GetDesc().Format, UINT(w), UINT(h), 1, pitch };
+        // the footprint is in the resource's own format, whoever made the resource (an imported target has it from the texture library);
+        // the back buffer's is typed, as the HDR output's canvas is not
+        to.PlacedFootprint.Footprint = { ct ? from->GetDesc().Format : Frame::SdrFormat, UINT(w), UINT(h), 1, pitch };
         D3D12_TEXTURE_COPY_LOCATION fromLoc{ from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
         D3D12_BOX box{ UINT(src->x), UINT(src->y), 0, UINT(src->x + w), UINT(src->y + h), 1 };
         l->CopyTextureRegion(&to, 0, 0, 0, &fromLoc, &box);
@@ -3248,6 +3259,14 @@ extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bo
     sa12::s_dev.render.samplerGeneration++;          // each texture makes its sampler again
     sa12::s_api.SamplerSettingsChanged();
 }
+// HDR output (gfx_hdr_output; hdr_output.h), also for the settings screen. Supported: Windows has HDR on for the monitor
+// the game's window is on (read once a device exists, and again when the window moves or the displays change). Enabled:
+// the output is HDR10 now. The switch and the interface's brightness (paper white, 80 to 1000 nits, 200 by default) take
+// effect at the next frame; the switch costs one frame's wait and a ResizeBuffers.
+extern "C" bool Sa12HdrSupported() { return sa12::s_dev.frame.hdr.supported.load(); }
+extern "C" bool Sa12HdrEnabled() { return sa12::s_dev.frame.hdr.active.load(); }
+extern "C" void Sa12SetHdr(bool on) { sa12::s_dev.frame.hdr.wanted.store(on); }
+extern "C" void Sa12SetHdrPaperWhite(float nits) { sa12::s_dev.frame.hdr.SetPaperWhite(nits); }
 // The tests' view of the image-quality options: the sampler a texture gets (false: no such texture) ...
 extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out)
 {
@@ -3325,6 +3344,69 @@ extern "C" bool Sa12RunTonemap()
     sa12::s_dev.render.generation = ~0ull;
     if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.tonemapper.Error().c_str());
     return done;
+}
+// ... the HDR output (hdr_output.h): a monitor to take in place of the real one (kind -1: the real one again, 0: one
+// without Windows HDR, 1: one with it and that peak luminance) ...
+extern "C" void Sa12HdrTestDisplay(int kind, float peakNits)
+{
+    sa12::ApiLock lock;
+    sa12::hdr::Display d;
+    d.hdr = kind == 1; d.peakNits = peakNits; d.fullFrameNits = peakNits; d.minNits = 0.05f;
+    sa12::s_dev.frame.hdr.SetTestDisplay(kind < 0 ? nullptr : &d);
+}
+// ... the swap chain's format and colour space, and the scenes copied for the output pass ...
+extern "C" void Sa12HdrState(DXGI_FORMAT* swapFormat, DXGI_COLOR_SPACE_TYPE* colourSpace, uint64_t* scenesCaptured)
+{
+    sa12::ApiLock lock;
+    const sa12::Frame& f = sa12::s_dev.frame;
+    DXGI_SWAP_CHAIN_DESC1 sd{};
+    *swapFormat = f.swap && SUCCEEDED(f.swap->GetDesc1(&sd)) ? sd.Format : DXGI_FORMAT_UNKNOWN;
+    *colourSpace = f.hdr.colourSpace; *scenesCaptured = f.hdr.scenesCaptured;
+}
+// ... the back buffer copied as the finished scene ...
+extern "C" bool Sa12HdrCaptureScene()
+{
+    sa12::ApiLock lock;
+    if (!sa12::s_dev.frame.hdr.Active()) return false;
+    sa12::s_dev.frame.CaptureScene();
+    return true;
+}
+// ... and the output pass run into a texture of the swap chain's format, its pixels read back (back buffer sized).
+extern "C" bool Sa12HdrCompose(uint32_t* pixels)
+{
+    sa12::ApiLock lock;
+    sa12::Device& d = sa12::s_dev;
+    sa12::Frame& f = d.frame;
+    if (!f.hdr.Active()) return false;
+    ID3D12Device* dev = f.dev.Get();
+    D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC rd{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, f.width, f.height, 1, 1, sa12::HdrOutput::SwapFormat, { 1, 0 },
+                            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+    sa12::ComPtr<ID3D12Resource> target;
+    sa12::ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&target))) ||
+        FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap))))
+        return false;
+    dev->CreateRenderTargetView(target.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+    const UINT pitch = UINT(sa12::Stream::Align(uint64_t(f.width) * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+    sa12::ComPtr<ID3D12Resource> readback = d.render.Readback(uint64_t(pitch) * f.height);
+    if (!readback) return false;
+    ID3D12GraphicsCommandList* l = f.List();
+    f.BackTo(sa12::HdrOutput::CanvasIdleState);
+    f.hdr.Compose(l, target.Get(), rtvHeap->GetCPUDescriptorHandleForHeapStart());
+    sa12::Transition(l, { { target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE } });
+    D3D12_TEXTURE_COPY_LOCATION to{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT }, from{ target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    to.PlacedFootprint.Footprint = { sa12::HdrOutput::SwapFormat, f.width, f.height, 1, pitch };
+    l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    d.render.generation = ~0ull;
+    f.Flush(sa12::Frame::ForReadPixels);
+    uint8_t* mapped = nullptr;
+    D3D12_RANGE all{ 0, SIZE_T(pitch) * f.height };
+    if (FAILED(readback->Map(0, &all, reinterpret_cast<void**>(&mapped)))) return false;
+    for (UINT y = 0; y < f.height; y++) memcpy(pixels + size_t(y) * f.width, mapped + size_t(y) * pitch, size_t(f.width) * 4);
+    readback->Unmap(0, nullptr);
+    return true;
 }
 // ... what a projection (row-major, 16 floats) says about a draw (0 scene, 1 other, 2 interface) ...
 extern "C" int Sa12ClassifyProjection(const float m[16]) { return int(sa12::ClassifyProjection(reinterpret_cast<const float (*)[4]>(m))); }
