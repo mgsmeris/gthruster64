@@ -48,6 +48,10 @@ constexpr size_t RvaKvNew = 0x600C0, RvaKvCtor = 0x5FF60, RvaKvGetInt = 0x60860,
 constexpr size_t ComboBytes = 0x548, LabelBytes = 0x230, KeyValuesBytes = 0x40;
 constexpr size_t VtAddItem = 0x900, VtActivateItem = 0x950, VtSetDefaultColor = 0x870, VtSetArmedColor = 0x878;
 constexpr size_t FieldUseChanges = 0x2EF, FieldAaCombo = 0x308, FieldMenuItemUserData = 0x2D8;
+// Panel: the offset from its pin corner (int16 x at +D8, y at +DA; Panel::GetPinOffset 6FEA0 reads them), set from the resource
+// file's xpos and ypos. EditablePanel::OnSizeChanged (9A5A0) puts every child back at its pin offset when the dialog's size
+// changes, so a control placed in code keeps its place only with the offset set to it.
+constexpr size_t RvaGetPinOffset = 0x6FEA0, FieldPinX = 0xD8, FieldPinY = 0xDA;
 
 // The first bytes of each function the hooks replace or call, as the known build has them.
 struct Code { size_t rva; unsigned char bytes[12]; };
@@ -64,6 +68,7 @@ inline const Code KnownCode[] = {
     { RvaKvCtor, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48 } },
     { RvaKvGetInt, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x41, 0x8B, 0xD8, 0x45, 0x33, 0xC0 } },
     { RvaKvDelete, { 0x48, 0x85, 0xC9, 0x74, 0x25, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B } },
+    { RvaGetPinOffset, { 0x0F, 0xBF, 0x81, 0xD8, 0x00, 0x00, 0x00, 0x89, 0x02, 0x0F, 0xBF, 0x81 } },
     { RvaOperatorNew, { 0x48, 0x8B, 0x05, 0x31, 0x40, 0x10, 0x00, 0x48, 0x8B, 0xD1, 0x48, 0x8B } },
 };
 
@@ -136,7 +141,7 @@ struct Page {
     int switchItemIds[kSwitchCount][2] = {};
     // Controls below the stock rows: their y in the resource file's layout, kept so that a layout that is applied again
     // (a new scheme) moves them from where it put them.
-    struct Moved { void* vpanel; int stockY; };
+    struct Moved { void* panel; int stockY; };
     std::vector<Moved> moved;
     void* dialogVPanel = nullptr;
     int stockTall = 0, extraTall = 0;
@@ -165,6 +170,14 @@ template <class F> F PanelCall(size_t slot) { return reinterpret_cast<F>((*stati
 inline void* VPanel(void* panel) { return Virtual<void* (*)(void*)>(panel, 0)(panel); }
 inline void GetPos(void* panel, int& x, int& y) { PanelCall<void (*)(void*, void*, int&, int&)>(IpGetPos)(g_state.ipanel, VPanel(panel), x, y); }
 inline void SetPos(void* vpanel, int x, int y) { PanelCall<void (*)(void*, void*, int, int)>(IpSetPos)(g_state.ipanel, vpanel, x, y); }
+// Moves a child of the dialog and makes the place its pin offset, so that a later size change of the dialog keeps it there.
+inline void Place(void* panel, int x, int y)
+{
+    SetPos(VPanel(panel), x, y);
+    auto* bytes = static_cast<unsigned char*>(panel);
+    *reinterpret_cast<int16_t*>(bytes + FieldPinX) = static_cast<int16_t>(x);
+    *reinterpret_cast<int16_t*>(bytes + FieldPinY) = static_cast<int16_t>(y);
+}
 inline void GetSize(void* vpanel, int& wide, int& tall) { PanelCall<void (*)(void*, void*, int&, int&)>(IpGetSize)(g_state.ipanel, vpanel, wide, tall); }
 inline void SetSize(void* vpanel, int wide, int tall) { PanelCall<void (*)(void*, void*, int, int)>(IpSetSize)(g_state.ipanel, vpanel, wide, tall); }
 inline void SetVisible(void* panel, bool visible) { PanelCall<void (*)(void*, void*, bool)>(IpSetVisible)(g_state.ipanel, VPanel(panel), visible); }
@@ -232,14 +245,15 @@ inline std::vector<AaChoice> AaChoices()
 inline void Layout(Page& page)
 {
     SetVisible(page.stockAaCombo, false);
-    for (const Page::Moved& control : page.moved) {
-        int x = 0, y = 0;
-        PanelCall<void (*)(void*, void*, int&, int&)>(IpGetPos)(g_state.ipanel, control.vpanel, x, y);
-        SetPos(control.vpanel, x, control.stockY + page.extraTall);
-    }
+    // The size first: a size change puts the dialog's children back at their pin offsets, which the moves below then match.
     int wide = 0, tall = 0;
     GetSize(page.dialogVPanel, wide, tall);
     if (tall < page.stockTall + page.extraTall) SetSize(page.dialogVPanel, wide, page.stockTall + page.extraTall);
+    for (const Page::Moved& control : page.moved) {
+        int x = 0, y = 0;
+        GetPos(control.panel, x, y);
+        Place(control.panel, x, control.stockY + page.extraTall);
+    }
 }
 
 // Builds the page's additions once per dialog. False when the stock layout is not the known one (the page stays stock).
@@ -285,7 +299,7 @@ inline bool Extend(void* dialog)
     GetPos(stockAa, aaX, aaY);
     page.aaCombo = NewCombo(dialog, kAaComboName);
     if (!page.aaCombo) return false;
-    SetPos(VPanel(page.aaCombo), aaX, aaY);
+    Place(page.aaCombo, aaX, aaY);
     SetSize(VPanel(page.aaCombo), comboWide, comboTall);
     page.stockAaCombo = stockAa;
     page.aaChoices = AaChoices();
@@ -301,10 +315,10 @@ inline bool Extend(void* dialog)
     char name[48];
     const auto place = [&](void* combo, const char* labelName, const char* text) {
         const Cell& at = cells[cell++];
-        SetPos(VPanel(combo), at.x, at.comboY);
+        Place(combo, at.x, at.comboY);
         SetSize(VPanel(combo), comboWide, comboTall);
         if (void* label = NewLabel(dialog, labelName, text)) {
-            SetPos(VPanel(label), at.x, at.comboY - labelAbove);
+            Place(label, at.x, at.comboY - labelAbove);
             SetSize(VPanel(label), labelWide, comboTall);
         }
     };
@@ -335,7 +349,7 @@ inline bool Extend(void* dialog)
         if (!control) continue;
         int x = 0, controlY = 0;
         GetPos(control, x, controlY);
-        page.moved.push_back({ VPanel(control), controlY });
+        page.moved.push_back({ control, controlY });
     }
     Layout(page);
     if (g_state.log)
