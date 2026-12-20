@@ -1,4 +1,4 @@
-﻿// gthruster64-ingame.dll - in-process half of gthruster64, loaded into gmod_win64.exe.
+// gthruster64-ingame.dll - in-process half of gthruster64, loaded into gmod_win64.exe.
 //
 // 1. Finds the client Lua state through lua_shared's ILuaShared interface.
 // 2. Runs its work on the game thread from a detour at lua_pcall's entry (never through
@@ -43,6 +43,7 @@
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "lightcache.h"
+#include "propambient.h"
 #include "lightstyles.h"
 #include "physsqrt.h"
 #include "matcache.h"
@@ -2031,6 +2032,37 @@ static void RemoveLightStyles()
     g_lightStylesAt = nullptr;
 }
 
+// Static prop ambient lighting (propambient.h): the sample rays of each light cache entry traced on pool threads while
+// a map loads, same results.
+static unsigned char* g_propAmbientAt;   // engine base while installed
+
+static void InstallPropAmbientOnce()   // game thread, between frames: no light cache entry is being built
+{
+    static bool tried;
+    if (tried || !OptionOn("prop_lighting_threads")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? propambient::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, propambient::StubSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !propambient::HookSite(en, mem)) why = "could not unprotect the ambient sampling";
+    if (why) { Log("prop lighting threads: not installed (%s)", why); return; }
+    g_propAmbientAt = en;
+    Log("prop lighting threads: ambient sample rays of static props traced on %d pool threads while a map loads (same results)", propambient::Helpers());
+}
+
+static void RemovePropAmbient()
+{
+    if (!g_propAmbientAt) return;
+    propambient::Unhook(g_propAmbientAt);
+    g_propAmbientAt = nullptr;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    Log("prop lighting threads: %llu entries, %llu rays on pool threads, %llu traced by the engine during a batch, %.0f ms in batches",
+        static_cast<unsigned long long>(propambient::g_batches.load()), static_cast<unsigned long long>(propambient::g_pooledRays.load()),
+        static_cast<unsigned long long>(propambient::g_missedRays.load()), double(propambient::g_batchTicks.load()) * 1e3 / double(frequency.QuadPart));
+}
+
 // ents.GetAll (entsgetall.h): the entity walk with the entity push inline, same table out.
 static unsigned char* g_entsGetAllAt;   // client base while installed
 
@@ -2401,6 +2433,7 @@ static void RunTasks(lua_State* main)
         InstallDispShadowOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
@@ -2422,7 +2455,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2459,6 +2492,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallDispShadowOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();

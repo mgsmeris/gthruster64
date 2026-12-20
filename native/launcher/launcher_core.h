@@ -617,6 +617,7 @@ inline const std::vector<Feature>& Features()
         { "loading_responsive", { "loading_bar" }, L"Responsive loading screen", L"window responds, bar shows real progress", Group::Engine, true },
         { "engine_load", { "load_frames" }, L"New map loading", L"map files read on worker threads; untested", Group::Engine, false },
         { "engine_frame", { "pass_jobs" }, L"New frame loop", L"work done during the frame limit; untested", Group::Engine, false },
+        { "prop_lighting_threads", {}, L"Faster prop lighting on load", L"static prop lighting on all cores; untested", Group::Engine, false },
 
         { "lookup_cache", { "loading_readahead", "pack_cache" }, L"File caching", L"maps you played load from memory", Group::Files, true },
         { "mod_filesystem", {}, L"Use our filesystem_stdio.dll", L"our file system with background reads; untested", Group::Files, false },
