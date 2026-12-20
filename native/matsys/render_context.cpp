@@ -495,10 +495,11 @@ bool RenderContext::GetFlashlightMode() const { return flashlightMode_; }
 void RenderContext::SetFlashlightState(const FlashlightState_t& state, const ::VMatrix& worldToTexture) {
     api_.SetFlashlightState(state, worldToTexture);
 }
-void RenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const ::VMatrix& worldToTexture, ITexture*) {
-    // The flashlight's depth texture is a render target of the texture library, which the shader API cannot sample yet.
-    api_.SetFlashlightState(state, worldToTexture);
-    unsupported("SetFlashlightStateEx depth texture");
+// The shader API keeps the depth texture with the state; the flashlight pass reads it back through GetFlashlightStateEx
+// and binds it with the material system's BindTexture, which resolves it to the shader API's depth target. The texture is
+// the shader DLLs' ITexture seen through GMod's header, as the state's spotlight texture is.
+void RenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const ::VMatrix& worldToTexture, ITexture* depthTexture) {
+    api_.SetFlashlightStateEx(state, worldToTexture, reinterpret_cast<::ITexture*>(depthTexture));
 }
 void RenderContext::setFlashlightState(const GModFlashlightState& state, const ::VMatrix& worldToTexture, ITexture* depthTexture) {
     const auto& whole = *reinterpret_cast<const FlashlightState_t*>(state.bytes);

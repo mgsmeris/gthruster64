@@ -24,7 +24,9 @@ struct Sa12ImportInfo {
     int dsvFormat;                  // DXGI_FORMAT of the depth view (target == Sa12Depth)
 };
 
-enum Sa12TargetKind : uint8_t { Sa12Sampled = 0, Sa12Colour = 1, Sa12Depth = 2 };
+// Sa12NullColour: a colour target of the null format, which has no memory. The import takes no resource and gives no
+// views; a draw into it writes only its depth buffer, over the width and height given.
+enum Sa12TargetKind : uint8_t { Sa12Sampled = 0, Sa12Colour = 1, Sa12Depth = 2, Sa12NullColour = 3 };
 
 // Where the caller writes the shader views of an imported texture.
 struct Sa12ImportedViews {
@@ -41,6 +43,7 @@ ID3D12Device* Sa12Device();
 // Whether the renderer's depth buffers are reversed floats (gfx_reversed_z); the texture library then makes its depth targets as floats.
 bool Sa12ReversedDepth();
 // Makes a shader API texture over `resource` and returns its handle (0 on failure). `views` receives the descriptors to fill.
+// `resource` is null for a null colour target, which has no descriptors.
 intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views);
 // Points an imported texture at new contents: a new resource, or a changed set of resident mips. The old
 // descriptors stay valid until the GPU has passed the frames that used them; `views` receives new ones to fill.

@@ -68,6 +68,13 @@ inline bool IsBlockCompressed(ImageFormat format) {
     return info && info->blockSize > 1;
 }
 
+// The depth formats a render target can take. A render target of one is a depth buffer whatever depth it asks for, as
+// stock shaderapidx9's CreateD3DTexture (0x18002BBAF) makes these D3DUSAGE_DEPTHSTENCIL: the client's flashlight shadow
+// maps (_rt_ShadowDepthTexture_N) are such targets with MATERIAL_RT_DEPTH_NONE.
+inline bool IsDepthFormat(ImageFormat format) {
+    return format >= ImageFormat::NvDst16 && format <= ImageFormat::AtiDst24;
+}
+
 // Bytes of one image of `format`. Block formats round each side up to whole blocks, as Valve's
 // GetMemRequired does. The result fits 64 bits for every size up to kMaxDimension cubed.
 uint64_t ImageBytes(ImageFormat format, uint32_t width, uint32_t height, uint32_t depth);
