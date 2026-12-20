@@ -608,6 +608,16 @@ void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexC
     api.BeginPass(group.snapshots[0]);
     shader->DrawElements(params, modulation, nullptr, &api, vertexCompression, &context);
     slot.active = {};
+    // A hazard in the draw may have handed the shader what it could not make (a texture handle of 0, a sampler left unset), and a
+    // cache built from that would keep it in the slot's later runs: a new one is thrown away, a rebuilt one is built again next time.
+    if (drawRunStopped() && context) {
+        if (context != before) {
+            delete context;
+            context = before;
+        } else {
+            context->m_bMaterialVarsChanged = true;
+        }
+    }
     if (context != before) {
         std::lock_guard<std::mutex> contextsLock(slot.contextsLock);
         slot.contexts[&group] = DrawSlot::Context{context, changeId};

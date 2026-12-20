@@ -108,7 +108,7 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     g64tex::Texture& source = front->texture();
     const uint32_t frames = source.headerReady() ? source.props().frames : 1;
     const uint32_t frameIndex = frames > 1 && frame > 0 ? static_cast<uint32_t>(frame) % frames : 0;
-    source.markBound(system_.frame());
+    if (source.markBound(system_.frame())) boundMarks_.fetch_add(1, std::memory_order_relaxed);
 
     g64tex::TextureView view = source.view(frameIndex);
     if (!view.gpu && isNullTarget(source)) return bindNullTarget(source, view.version);

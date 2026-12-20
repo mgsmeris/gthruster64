@@ -33,6 +33,7 @@
 #include "parallel_draws.h"
 #include "shader_system.h"
 #include "shader_util.h"
+#include "texture_services.h"
 #include "texture_stack.h"
 #include "tone_mapping.h"
 #include "vpk.h"
@@ -713,7 +714,117 @@ int main(int argc, char** argv) {
             check(drawn > 10000, "the compared scene is not empty", std::to_string(drawn) + " pixels drawn");
             const int validation = Sa12DebugErrors(first, sizeof first);
             check(validation == 0, "D3D12 validation layer: no errors from the workers' lists", validation ? first : "");
+
+            // 6d. runs dropped in the middle of a slice every other frame (a material at an alpha it was never drawn with, a vertex
+            // format no pipeline was made for) and kept in the others, between draws the render thread makes alone before and after
+            // them. The workers go first, so that their runs meet the new states; then the render thread alone draws the same frames.
+            // Pixels, draw calls and the textures marked bound for streaming must be the same, and neither a dropped run nor a kept
+            // one may leave anything behind that shows in the frames after it.
+            std::printf("parallel runs dropped mid-slice\n");
+            auto& streaming = static_cast<StreamingTextureServices&>(stack->services());
+            constexpr int kMixedFrames = 6, kMixedGrid = 20;
+            const float mixedCell = static_cast<float>(kSize) / kMixedGrid;
+            const auto mixedQuad = [&](g64ms::IMatRenderContext& ctx, int i, size_t materialOffset) {
+                Material& material = *drawable[(static_cast<size_t>(i) + materialOffset) % drawable.size()];
+                ctx.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                drawQuadInMesh(*ctx.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED,
+                               static_cast<float>(i % kMixedGrid) * mixedCell + 1, static_cast<float>(i / kMixedGrid) * mixedCell + 1,
+                               mixedCell - 2, mixedCell - 2);
+            };
+            // A material drawn with an alpha it was never drawn with: a modulation group whose snapshots are not taken yet.
+            const auto fadedQuad = [&](g64ms::IMatRenderContext& ctx, int i, Material& material) {
+                material.AlphaModulate(0.5f);
+                ctx.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                material.AlphaModulate(1.0f);
+                drawQuadInMesh(*ctx.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED,
+                               static_cast<float>(i % kMixedGrid) * mixedCell + 3, static_cast<float>(i / kMixedGrid) * mixedCell + 3,
+                               mixedCell - 6, mixedCell - 6);
+            };
+            // A dynamic mesh with streams the material's format lacks: an input layout and pipeline not made yet.
+            const auto widerQuad = [&](g64ms::IMatRenderContext& ctx, int i, VertexFormat_t extra) {
+                Material& material = *drawable[static_cast<size_t>(i) % drawable.size()];
+                const VertexFormat_t format = (material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED) | extra;
+                ctx.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                drawQuadInMesh(*ctx.GetDynamicMeshEx(format, true, nullptr, nullptr, nullptr), format,
+                               static_cast<float>(i % kMixedGrid) * mixedCell + 3, static_cast<float>(i / kMixedGrid) * mixedCell + 3,
+                               mixedCell - 6, mixedCell - 6);
+            };
+            // A static mesh made, filled and drawn in the frame.
+            const auto staticQuad = [&](g64ms::IMatRenderContext& ctx, int i) {
+                Material& material = *drawable[static_cast<size_t>(i) % drawable.size()];
+                const VertexFormat_t format = material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                ctx.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                if (IMesh* mesh = ctx.CreateStaticMesh(format, "drawtest", static_cast<g64ms::IMaterial*>(&material))) {
+                    drawQuadInMesh(*mesh, format, static_cast<float>(i % kMixedGrid) * mixedCell + 3,
+                                   static_cast<float>(i / kMixedGrid) * mixedCell + 3, mixedCell - 6, mixedCell - 6);
+                    ctx.DestroyStaticMesh(mesh);
+                }
+            };
+            const VertexFormat_t widerFormats[] = {VERTEX_SPECULAR, VERTEX_COLOR | VERTEX_SPECULAR, VERTEX_SPECULAR | VERTEX_TANGENT_S | VERTEX_TANGENT_T};
+            const auto drawMixed = [&](g64ms::IMatRenderContext& ctx, int frame) {
+                ctx.ClearColor4ub(255, 0, 255, 255);
+                ctx.ClearBuffers(true, true, false);
+                for (int i = 0; i < 20; ++i) mixedQuad(ctx, i, 5);   // too few for a run: the render thread's
+                ctx.PushRenderTargetAndViewport();
+                ctx.PopRenderTargetAndViewport();
+                for (int i = 20; i < kMixedGrid * kMixedGrid - 40; ++i) {
+                    mixedQuad(ctx, i, static_cast<size_t>(frame));
+                    if (frame % 2 == 0 && i == 150) fadedQuad(ctx, i, *drawable[static_cast<size_t>(frame / 2) % drawable.size()]);
+                    if (frame % 2 == 0 && i == 230) widerQuad(ctx, i, widerFormats[frame / 2 % 3]);
+                }
+                ctx.PushRenderTargetAndViewport();
+                ctx.PopRenderTargetAndViewport();
+                for (int i = kMixedGrid * kMixedGrid - 40; i < kMixedGrid * kMixedGrid; ++i) mixedQuad(ctx, i, 11);
+                staticQuad(ctx, kMixedGrid * kMixedGrid - 1);
+            };
+            struct Mixed {
+                std::vector<std::vector<uint8_t>> frames;
+                uint64_t draws = 0, boundMarks = 0;
+            };
+            const auto renderMixed = [&](g64ms::BufferExecutor* executorOfRuns) {
+                Mixed out;
+                context.setRenderTarget(0, 0);   // the queued context's target stack starts at the back buffer
+                context.setViewport({0, 0, kSize, kSize});
+                g64ms::RenderQueue queue({&executor, 2, true, executorOfRuns});
+                g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                for (int frame = 0; frame < kMixedFrames; ++frame) {
+                    stack->beginFrame();
+                    const uint64_t draws = statsDraws(), marks = streaming.boundMarks();
+                    drawMixed(queued, frame);
+                    queued.endFrame();
+                    queued.finish();
+                    out.draws += statsDraws() - draws;
+                    out.boundMarks += streaming.boundMarks() - marks;
+                    out.frames.emplace_back(static_cast<size_t>(kSize) * kSize * 4);
+                    context.readPixels(0, 0, kSize, kSize, out.frames.back().data());
+                }
+                return out;
+            };
+            const ParallelDraws::Totals beforeMixed = parallel->totals();
+            const Mixed mixedWorkers = renderMixed(parallel.get());
+            const Mixed mixedAlone = renderMixed(nullptr);
+            const ParallelDraws::Totals afterMixed = parallel->totals();
+            const uint64_t mixedRuns = afterMixed.runs - beforeMixed.runs, mixedDropped = afterMixed.dropped - beforeMixed.dropped;
+            std::printf("  %llu runs kept, %llu dropped%s%s\n", static_cast<unsigned long long>(mixedRuns), static_cast<unsigned long long>(mixedDropped),
+                        afterMixed.lastHazard ? ", last hazard: " : "", afterMixed.lastHazard ? afterMixed.lastHazard : "");
+            check(mixedDropped >= 3 && mixedRuns >= 3, "runs were dropped and kept in turn", std::to_string(mixedRuns) + " kept, " + std::to_string(mixedDropped) + " dropped");
+            std::string mixedDiffer;
+            for (int frame = 0; frame < kMixedFrames; ++frame) {
+                size_t bytes = 0;
+                for (size_t i = 0; i < mixedAlone.frames[static_cast<size_t>(frame)].size(); ++i)
+                    bytes += mixedAlone.frames[static_cast<size_t>(frame)][i] != mixedWorkers.frames[static_cast<size_t>(frame)][i];
+                if (bytes) mixedDiffer += "frame " + std::to_string(frame) + ": " + std::to_string(bytes) + " bytes; ";
+            }
+            check(mixedDiffer.empty(), "every frame with runs dropped and kept equals the render thread's alone", mixedDiffer);
+            check(mixedWorkers.draws == mixedAlone.draws, "the same sa12 draw calls with dropped runs as alone",
+                  std::to_string(mixedAlone.draws) + " / " + std::to_string(mixedWorkers.draws));
+            check(mixedWorkers.boundMarks == mixedAlone.boundMarks && mixedAlone.boundMarks > 0,
+                  "the textures marked bound for streaming are the same with workers as alone",
+                  std::to_string(mixedAlone.boundMarks) + " / " + std::to_string(mixedWorkers.boundMarks));
+            const int mixedValidation = Sa12DebugErrors(first, sizeof first);
+            check(mixedValidation == 0, "D3D12 validation layer: no errors with runs dropped", mixedValidation ? first : "");
             parallel.reset();
+            context.setRenderTarget(colorTarget, depthTarget);
         }
         lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
         context.setViewport({0, 0, kSize, kSize});

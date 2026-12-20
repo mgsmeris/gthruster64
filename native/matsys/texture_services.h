@@ -1,6 +1,7 @@
 // TextureServices over the texture library (render/textures): materials get the library's ITexture fronts, and the
 // shader API gets a handle per texture frame, made by importing the library's D3D12 resource into sa12.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <map>
 
@@ -38,6 +39,8 @@ public:
     // Imports and retargets made so far (the second counts streaming steps and stand-in swaps).
     uint64_t imports() const { return imports_; }
     uint64_t retargets() const { return retargets_; }
+    // Textures marked bound for the streaming, once per texture and frame: the same whichever thread drew.
+    uint64_t boundMarks() const { return boundMarks_.load(std::memory_order_relaxed); }
 
 private:
     struct Binding {
@@ -86,6 +89,7 @@ private:
     CachedBinding bindingCache_[kCachedBindings];
     uint64_t bindingGeneration_ = 1;
     uint64_t imports_ = 0, retargets_ = 0;
+    std::atomic<uint64_t> boundMarks_{0};   // counted on the draw workers too
 };
 
 }   // namespace g64ms

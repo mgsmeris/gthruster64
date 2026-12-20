@@ -2573,6 +2573,16 @@ public:
     Targets targets;
     std::vector<std::pair<uint64_t, ShaderAPITextureHandle_t>> depthBySize;   // depth buffers for targets of other sizes
 
+    // A kept run: this API takes the state the last slice's worker ended with, which is what the render thread would hold had it drawn
+    // the run (the replay leaves out what the draws set: bound textures, sampler overrides, constants, shader indices). What it had
+    // prepared and uploaded was for the worker's list and constant buffers, so the next draw prepares and uploads again.
+    void AdoptRunEnd(const ShaderApi& last)
+    {
+        *this = last;
+        prepGeneration = ~0ull; readyTransitions = ~0ull; readyRtVersion = ~0ull;
+        texVersion++; rtVersion++;
+        device->render.cbEpoch = ~0ull;
+    }
     // A parallel run starts (Sa12RunBegin): its draws find the targets set up on the frame's list, and every texture left in a state
     // no draw reads it in is made readable there, the targets drawn into excepted. The workers then only check texture states.
     void PrepareRun()
@@ -3755,6 +3765,7 @@ extern "C" bool Sa12RunEnd(Sa12Recorder* const* recorders, int count, bool keep)
             lists[i] = r.list.Get();
         }
         s_dev.frame.SubmitWith(lists, UINT(count));
+        s_api.AdoptRunEnd(recorders[count - 1]->api);
     }
     else
     {

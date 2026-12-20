@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
+#include <string>
 
 #include "../sa12/sa12_parallel.h"
 #include "diag.h"
@@ -18,7 +20,7 @@
 namespace g64ms {
 
 namespace {
-constexpr uint16_t kRetryAfterBuffers = 30;   // a dropped run waits this many buffers before it is tried again
+constexpr int kMaxDropsInARow = 6;   // the wait after a drop doubles up to 31 buffers
 }
 
 // One worker: its recorder (sa12's API, renderer and command lists), the material system's context over it, and its thread.
@@ -165,14 +167,19 @@ void ParallelDraws::execute(const FrameBuffer& buffer, void* executor) {
         }
         bool kept = false;
         if (draws >= minRun && executor == &parts_.context) {
-            if (ordinal >= backoff_.size()) backoff_.resize(ordinal + 1, 0);
-            uint16_t& backoff = backoff_[ordinal++];
-            if (backoff > 0) {
-                --backoff;
+            if (ordinal >= backoff_.size()) backoff_.resize(ordinal + 1);
+            Backoff& backoff = backoff_[ordinal++];
+            if (backoff.wait > 0) {
+                --backoff.wait;
             } else {
                 const RunResult result = runParallel(i, end, draws);
                 kept = result == RunResult::Kept;
-                if (result == RunResult::Dropped) backoff = kRetryAfterBuffers;
+                if (kept) {
+                    backoff.drops = 0;
+                } else if (result == RunResult::Dropped) {
+                    backoff.drops = static_cast<uint8_t>((std::min)(backoff.drops + 1, kMaxDropsInARow));
+                    backoff.wait = static_cast<uint16_t>((1u << (backoff.drops - 1)) - 1);
+                }
             }
         }
         if (kept) {
@@ -261,8 +268,19 @@ ParallelDraws::RunResult ParallelDraws::runParallel(size_t begin, size_t end, ui
     ++totals_.dropped;
     ++window_.dropped;
     totals_.lastHazard = hazard;
-    if (!window_.firstHazard) window_.firstHazard = hazard;
+    countHazard(hazard);
     return RunResult::Dropped;
+}
+
+void ParallelDraws::countHazard(const char* why) {
+    for (Window::Reason& reason : window_.reasons) {
+        if (!reason.why) reason.why = why;
+        if (reason.why == why || !std::strcmp(reason.why, why)) {
+            ++reason.count;
+            return;
+        }
+    }
+    ++window_.otherReasons;
 }
 
 void ParallelDraws::tally(uint64_t workerDraws, uint64_t renderThreadDraws) {
@@ -274,10 +292,17 @@ void ParallelDraws::tally(uint64_t workerDraws, uint64_t renderThreadDraws) {
     const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     if (w.since == 0) w.since = now;
     if (now - w.since < 10) return;
-    Note("parallel draws in the last %lld s: %llu on %d workers, %llu on the render thread; %llu runs, %llu dropped%s%s%s",
+    std::string reasons;
+    for (const Window::Reason& reason : w.reasons) {
+        if (!reason.why) break;
+        reasons += (reasons.empty() ? " (" : ", ") + std::string(reason.why) + ": " + std::to_string(reason.count);
+    }
+    if (w.otherReasons) reasons += ", other: " + std::to_string(w.otherReasons);
+    if (!reasons.empty()) reasons += ")";
+    Note("parallel draws in the last %lld s: %llu on %d workers, %llu on the render thread; %llu runs, %llu dropped%s",
          static_cast<long long>(now - w.since), static_cast<unsigned long long>(w.workerDraws), workers(),
          static_cast<unsigned long long>(w.renderThreadDraws), static_cast<unsigned long long>(w.runs), static_cast<unsigned long long>(w.dropped),
-         w.firstHazard ? " (first: " : "", w.firstHazard ? w.firstHazard : "", w.firstHazard ? ")" : "");
+         reasons.c_str());
     w = Window{};
     w.since = now;
 }

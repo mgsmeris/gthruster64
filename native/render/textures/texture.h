@@ -94,8 +94,8 @@ public:
 
     // Safe from any thread at any time.
     TextureView view(uint32_t frame = 0) const;
-    // Records that a draw of this frame binds the texture: it is then loaded ahead of unbound ones.
-    void markBound(uint64_t frame) { lastBoundFrame_.store(frame, std::memory_order_relaxed); }
+    // Records that a draw of this frame binds the texture: it is then loaded ahead of unbound ones. True for the frame's first.
+    bool markBound(uint64_t frame) { return lastBoundFrame_.exchange(frame, std::memory_order_relaxed) != frame; }
 
     // The thumbnail, bilinear as the game's samples it: color receives r, g, b in 0..1.
     // A texture without a thumbnail answers yellow (255, 255, 0), as the game's does.

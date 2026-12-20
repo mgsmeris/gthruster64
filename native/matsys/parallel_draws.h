@@ -95,7 +95,13 @@ private:
     std::unique_ptr<SavedState> saved_;
     std::vector<CommandRef> commands_;      // the buffer being executed; read by the workers during a run
     std::vector<int> weights_;
-    std::vector<uint16_t> backoff_;         // by run ordinal in a buffer: buffers left before a dropped run is tried again
+    // By run ordinal in a buffer. A dropped run is tried again at the next buffer (the render thread has made what it lacked by
+    // drawing it), then after waits that double while it keeps being dropped; a kept run starts over.
+    struct Backoff {
+        uint16_t wait = 0;      // buffers left before the run is tried again
+        uint8_t drops = 0;      // dropped in a row
+    };
+    std::vector<Backoff> backoff_;
     std::atomic<bool> abort_{false};
     std::atomic<bool> stopping_{false};
     DrawRunThread replayThread_{0, &abort_, nullptr};
@@ -103,8 +109,15 @@ private:
     struct Window {
         int64_t since = 0;
         uint64_t workerDraws = 0, renderThreadDraws = 0, runs = 0, dropped = 0;
-        const char* firstHazard = nullptr;
+        // The hazards that dropped runs, by reason, in the order first seen.
+        static constexpr int kReasons = 6;
+        struct Reason {
+            const char* why = nullptr;
+            uint64_t count = 0;
+        } reasons[kReasons];
+        uint64_t otherReasons = 0;
     } window_;
+    void countHazard(const char* why);
 };
 
 }   // namespace g64ms
