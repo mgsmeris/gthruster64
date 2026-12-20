@@ -1122,6 +1122,28 @@ void testStreaming(Gpu& gpu) {
         Tally tally;
         verifyTexture(gpu, *texture, expectFromSynthetic(file, spec), tally, "picmip 2");
         std::printf("  picmip 2: %ux%u of %ux%u, %llu mips verified\n", p.actualWidth, p.actualHeight, p.mappingWidth, p.mappingHeight, static_cast<unsigned long long>(tally.mips));
+
+        // Back to picmip 0 in game: the texture keeps drawing its picmip 2 contents until the full one is read and put in place.
+        rig.system->setPicmip(0);
+        check(texture->props().actualWidth == 128 && !texture->view().standIn, "after setPicmip the old contents still draw");
+        uint64_t frame = 1000;
+        for (; frame < 6000 && !rig.system->replacementsReady(); frame++) {
+            rig.system->beginFrame(frame);
+            Sleep(1);
+        }
+        check(rig.system->replacementsReady(), "the replacement read at picmip 0 finished");
+        check(texture->props().actualWidth == 128, "the texture changes only when the replacement is applied");
+        rig.system->applyReplacements();
+        const TextureProps& full = texture->props();
+        check(full.baseMip == 0 && full.actualWidth == 512 && texture->state() == TextureState::Full, "picmip 0 again: base %u, actual %u",
+              full.baseMip, full.actualWidth);
+        Tally fullTally;
+        verifyTexture(gpu, *texture, expectFromSynthetic(file, spec), fullTally, "picmip 0 again");
+        check(!rig.system->replacementsReady(), "nothing left to apply");
+        rig.system->setPicmip(0);
+        check(!rig.system->replacementsReady(), "the same picmip again reads nothing");
+        std::printf("  picmip 2 to 0 in game: %ux%u after %llu frames, %llu mips verified\n", full.actualWidth, full.actualHeight,
+                    static_cast<unsigned long long>(frame - 1000), static_cast<unsigned long long>(fullTally.mips));
     }
 }
 

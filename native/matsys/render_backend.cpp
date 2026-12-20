@@ -119,10 +119,15 @@ void RenderBackend::swapBuffers() {
     if (!hasDevice()) return;
     if (mode_ == RenderMode::Immediate) {
         render_->present();
-        return;
+    } else {
+        queued_->recordPresent();
+        queued_->endFrame();
     }
-    queued_->recordPresent();
-    queued_->endFrame();
+    // Textures read again for a new texture detail go in together, once all are ready: one wait for the render thread in all.
+    if (stack_->replacementsReady()) {
+        drain();
+        stack_->applyReplacements();
+    }
 }
 
 void RenderBackend::flush() {

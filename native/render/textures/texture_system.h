@@ -49,7 +49,14 @@ public:
     // Applies finished uploads and frees dead textures. Cheap when idle.
     void pump();
     void setLoading(bool loading) { loading_.store(loading, std::memory_order_relaxed); }
-    void setPicmip(int picmip) { picmip_.store(picmip, std::memory_order_relaxed); }
+    // A new texture detail. Every loaded file texture whose first mip it changes is read again into a replacement, in the
+    // background, while the texture keeps drawing what it holds; applyReplacements puts them in place.
+    void setPicmip(int picmip);
+    // True when replacements were started and every one of them has finished streaming (game thread).
+    bool replacementsReady() const;
+    // Swaps each finished replacement into the texture it was read for. No thread may read the textures meanwhile: the caller
+    // runs it with the render thread idle. The old contents are freed once the GPU frames that may draw with them are done.
+    void applyReplacements();
     // Waits until no chain is running and every upload has been applied (tests, shutdown).
     bool waitForIdle(uint32_t timeoutMs);
 
@@ -78,6 +85,17 @@ private:
         Texture* texture;
         int mip;
     };
+    // A file texture read again at the current picmip, for the texture of the same name (setPicmip).
+    struct Replacement {
+        Texture* target;
+        std::unique_ptr<Texture> contents;
+    };
+    // Contents no texture shows any more: the old contents after a swap, or a replacement overtaken by a newer picmip. Freed
+    // once no job works on them and the frames that may still draw with them are done.
+    struct Retired {
+        std::unique_ptr<Texture> contents;
+        uint64_t frame;
+    };
 
     explicit TextureSystem(const TextureSystemConfig& config) : config_(config) {}
     bool createStandIns();
@@ -98,6 +116,7 @@ private:
     bool createFileResources(Texture& texture);
     bool createRenderTargetResources(Texture& texture, int width, int height);
     void sweep();
+    void freeRetired();
     void log(const char* format, ...) const;
 
     TextureSystemConfig config_;
@@ -116,6 +135,9 @@ private:
     std::mutex deferredMutex_;
     std::vector<Deferred> deferred_;
     std::atomic<uint64_t> frameBytes_{0};
+
+    std::vector<Replacement> replacements_;   // game thread
+    std::vector<Retired> retired_;            // game thread
 
     std::atomic<uint32_t> activeChains_{0};
     std::atomic<uint64_t> loaded_{0}, failed_{0}, mipsUploaded_{0}, bytesUploaded_{0}, deferredCount_{0};

@@ -3,6 +3,7 @@
 #include "pixel_convert.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -15,6 +16,7 @@ constexpr uint32_t kBlockSize = 4;
 constexpr int kBoundGraceFrames = 3;        // a texture bound this recently is "wanted"
 constexpr size_t kKeepBufferBytes = 16u << 20;   // a worker's read buffer larger than this is dropped after use
 constexpr int kFileMipsFloorForBlocks = 4;
+constexpr std::chrono::microseconds kRetireTimePerFrame{1500};   // game thread time a frame spends freeing retired contents
 
 std::vector<uint8_t>& readBuffer() {
     thread_local std::vector<uint8_t> buffer;
@@ -440,6 +442,7 @@ void TextureSystem::pump() {
         }
     }
     sweep();
+    if (!retired_.empty()) freeRetired();
 }
 
 void TextureSystem::sweep() {
@@ -458,6 +461,12 @@ void TextureSystem::sweep() {
             continue;
         }
         if (Texture::Front* front = texture.front()) front->textureDestroyed();
+        for (size_t r = 0; r < replacements_.size(); r++) {
+            if (replacements_[r].target != &texture) continue;
+            retired_.push_back({std::move(replacements_[r].contents), now});
+            replacements_.erase(replacements_.begin() + static_cast<ptrdiff_t>(r));
+            break;
+        }
         deadCount_.fetch_sub(1, std::memory_order_relaxed);
         byName_.erase(texture.name_);
         textures_[i] = std::move(textures_.back());
@@ -474,6 +483,81 @@ void TextureSystem::removeIfUnreferenced(Texture* texture) {
     if (texture->refCount() > 0 || texture->dead_.load()) return;
     texture->deadFrame_ = frame_.load(std::memory_order_relaxed);
     if (!texture->dead_.exchange(true)) deadCount_.fetch_add(1, std::memory_order_relaxed);
+}
+
+// ============================================================ a new picmip
+
+void TextureSystem::setPicmip(int picmip) {
+    if (picmip_.exchange(picmip, std::memory_order_relaxed) == picmip) return;
+    std::vector<Texture*> stale;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const std::unique_ptr<Texture>& texture : textures_) {
+            if (texture->kind_ != TextureKind::File || !texture->headerReady() || texture->dead_.load()) continue;
+            if (texture->state() == TextureState::Failed) continue;
+            if (chooseBaseMip(texture->info_) != texture->props_.baseMip) stale.push_back(texture.get());
+        }
+    }
+    // A replacement read for an earlier picmip is overtaken: it may still be streaming, so it waits among the retired.
+    const uint64_t now = frame_.load(std::memory_order_relaxed);
+    for (Replacement& replacement : replacements_) retired_.push_back({std::move(replacement.contents), now});
+    replacements_.clear();
+    for (Texture* target : stale) {
+        auto contents = std::unique_ptr<Texture>(new Texture(*this, target->name_, target->group_, TextureKind::File));
+        contents->lastBoundFrame_.store(target->lastBoundFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        startChain(*contents);
+        replacements_.push_back({target, std::move(contents)});
+    }
+    if (!stale.empty()) log("textures: picmip %d, %zu loaded textures are read again at the new detail", picmip, stale.size());
+}
+
+bool TextureSystem::replacementsReady() const {
+    if (replacements_.empty()) return false;
+    for (const Replacement& replacement : replacements_) {
+        const Texture& contents = *replacement.contents;
+        if (contents.pendingJobs_.load() != 0 || contents.pendingPublications_.load() != 0) return false;
+        // The header job ends the chain of a failed file; any other chain ends with the base mip published.
+        if (contents.state() != TextureState::Failed && contents.state() != TextureState::Full) return false;
+    }
+    return true;
+}
+
+void TextureSystem::applyReplacements() {
+    const uint64_t now = frame_.load(std::memory_order_relaxed);
+    std::vector<Replacement> waiting;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (Replacement& replacement : replacements_) {
+            Texture& target = *replacement.target;
+            // A texture still streaming its own mips takes its replacement at a later call; a removed one never does.
+            const bool targetBusy = target.pendingJobs_.load() != 0 || target.pendingPublications_.load() != 0;
+            if (targetBusy && !target.dead_.load()) {
+                waiting.push_back(std::move(replacement));
+                continue;
+            }
+            if (!target.dead_.load() && replacement.contents->state() == TextureState::Full) target.swapContents(*replacement.contents);
+            retired_.push_back({std::move(replacement.contents), now});
+        }
+    }
+    replacements_ = std::move(waiting);
+}
+
+// Releasing a GPU resource costs a fraction of a millisecond, and a new picmip retires every loaded texture at once: the frees are
+// spread over the frames.
+void TextureSystem::freeRetired() {
+    const uint64_t now = frame_.load(std::memory_order_relaxed);
+    const auto deadline = std::chrono::steady_clock::now() + kRetireTimePerFrame;
+    for (size_t i = 0; i < retired_.size() && std::chrono::steady_clock::now() < deadline;) {
+        const Texture& contents = *retired_[i].contents;
+        const bool idle = contents.pendingJobs_.load() == 0 && contents.pendingPublications_.load() == 0;
+        // Draws recorded up to kBoundGraceFrames ago may still be executing on the GPU with the old contents.
+        if (!idle || now < retired_[i].frame + kBoundGraceFrames) {
+            i++;
+            continue;
+        }
+        retired_[i] = std::move(retired_.back());
+        retired_.pop_back();
+    }
 }
 
 bool TextureSystem::waitForIdle(uint32_t timeoutMs) {
