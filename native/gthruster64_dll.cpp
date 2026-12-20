@@ -1964,6 +1964,7 @@ static void RemoveShadowStat()   // game thread, between frames
 
 // Displacement shadow vertices (dispshadow.h): the per-decal step rewritten, same bytes out.
 static unsigned char* g_dispShadowAt;   // engine base while installed
+static bool g_dispShadowCacheOn;        // the fragment allocation is hooked and the vertex cache in use
 
 static void InstallDispShadowOnce()   // game thread, between frames: no shadow list is being built
 {
@@ -1978,6 +1979,15 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     if (why) { Log("displacement shadows: not rewritten (%s)", why); return; }
     g_dispShadowAt = en;
     Log("displacement shadows: vertex step rewritten (same output, builder kept in registers)");
+
+    if (!OptionOn("disp_shadow_cache")) return;
+    why = dispshadow::CheckCacheSite(en);
+    mem = why ? nullptr : AllocNear(en, dispshadow::CacheStubSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !dispshadow::HookCache(en, mem)) why = "could not unprotect the shadow fragment allocation";
+    if (why) { Log("displacement shadows: vertices not cached (%s)", why); return; }
+    g_dispShadowCacheOn = true;
+    Log("displacement shadows: finished vertices kept per decal until its fragments or shadow change");
 }
 
 static unsigned char* g_lightCacheAt;   // engine base while installed
@@ -2159,6 +2169,8 @@ static void LogMatCache()   // any thread: reads counters only
 static void RemoveDispShadow()
 {
     if (!g_dispShadowAt) return;
+    if (g_dispShadowCacheOn) dispshadow::UnhookCache(g_dispShadowAt);
+    g_dispShadowCacheOn = false;
     dispshadow::Unhook(g_dispShadowAt);
     g_dispShadowAt = nullptr;
 }
@@ -2174,13 +2186,14 @@ static void LogShadowStat()
     double ms = t * 1000.0 / f.QuadPart, maxMs = mt * 1000.0 / f.QuadPart;
     Log("shadows: %llu draws (%llu with work), %.2f ms total, %.3f ms per draw, worst %.2f ms; %.1f decals and %.1f sort orders per busy draw, most decals %llu",
         c, busy, ms, ms / c, maxMs, busy ? double(d) / busy : 0.0, busy ? double(l) / busy : 0.0, md);
-    static uint64_t seenSteps, seenFragments, seenVertices;
+    static uint64_t seenSteps, seenFragments, seenVertices, seenCached;
     const uint64_t allSteps = dispshadow::g_decals.load(), allFragments = dispshadow::g_fragments.load(), allVertices = dispshadow::g_vertices.load();
-    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices;
-    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices;
+    const uint64_t allCached = dispshadow::g_cachedDecals.load();
+    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices, cached = allCached - seenCached;
+    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices; seenCached = allCached;
     if (steps)
-        Log("displacement shadows: %llu decals (%.1f per busy draw), %.1f fragments and %.1f vertices per decal", steps, busy ? double(steps) / busy : 0.0,
-            double(fragments) / steps, double(vertices) / steps);
+        Log("displacement shadows: %llu decals (%.1f per busy draw, %.1f%% from the vertex cache), %.1f fragments and %.1f vertices per decal", steps,
+            busy ? double(steps) / busy : 0.0, 100.0 * double(cached) / steps, double(fragments) / steps, double(vertices) / steps);
 }
 
 // The ConVar UpdateNewEffects (client 298FC0) reads at 299298 to choose serial or parallel

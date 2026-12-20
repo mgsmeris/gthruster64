@@ -1242,6 +1242,76 @@ static bool TestDispShadow()
         }
     expect(same == cases, "every byte written and every builder field match the engine's own step");
 
+    // The vertex cache: a decal is seen, then cached on its second unchanged draw, then copied out. Every draw must match
+    // the engine's step, also after the shadow manager's 8 floats change.
+    const auto matchesEngine = [&](uint16_t decal, int first)
+    {
+        reset(); const int r1 = orig(mb, decal, first);
+        memcpy(wantArena, arena, sizeof arena); memcpy(wantMb, mb, sizeof mb);
+        reset(); const int r2 = dispshadow::Fast(reinterpret_cast<char*>(mb), decal, first);
+        return r1 == r2 && !memcmp(wantArena, arena, sizeof arena) && !memcmp(wantMb, mb, sizeof mb);
+    };
+    dispshadow::g_cache.clear();
+    dispshadow::g_cacheOn = true;
+    const uint64_t cachedBefore = dispshadow::g_cachedDecals.load();
+    int cacheSame = 0, cacheCases = 0;
+    for (int draw = 0; draw < 4; draw++)
+        for (uint16_t decal : { uint16_t(1), uint16_t(2), uint16_t(3) })
+            for (int first : { 0, 40, 65530 }) { cacheCases++; cacheSame += matchesEngine(decal, first); }
+    expect(cacheSame == cacheCases, "every draw through the cache writes what the engine's step writes");
+    expect(dispshadow::g_cachedDecals.load() - cachedBefore == 2 * (4 * 3 - 1), "decals 1 and 2 come from the cache from their second draw on");
+    const float savedO4 = fakedisp::g_o[4];
+    fakedisp::g_o[4] = 12.5f;
+    const uint64_t cachedMid = dispshadow::g_cachedDecals.load();
+    expect(matchesEngine(1, 0) && dispshadow::g_cachedDecals.load() == cachedMid, "a changed fade is not answered from the cache");
+    fakedisp::g_o[4] = savedO4;
+    dispshadow::g_cacheOn = false;
+    dispshadow::g_cache.clear();
+
+    // The generation stub on the engine's own fragment allocation (D8140) and free (D8670), with the engine's real fragment
+    // pool: fragments rebuilt into the same handle with other vertices must not be answered from the cache.
+    unsigned char* cacheStub = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !cacheStub && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        cacheStub = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(!dispshadow::CheckCacheSite(en), "the fragment allocation is the known build");
+    expect(cacheStub && dispshadow::HookCache(en, cacheStub), "generation stub goes in");
+    expect(dispshadow::CheckCacheSite(en) != nullptr, "the allocation is not hooked twice");
+    {
+        using AllocFragment = char* (*)(void*, uint16_t, int);
+        using FreeFragments = void (*)(void*, uint16_t);
+        const auto alloc = reinterpret_cast<AllocFragment>(en + dispshadow::RvaFragmentAlloc);
+        const auto freeAll = reinterpret_cast<FreeFragments>(en + 0xD8670);
+        memcpy(en + dispshadow::RvaFragments, &saved[2], 8);   // the engine's own pool
+        uint16_t* head = reinterpret_cast<uint16_t*>(decals + 2 * 0x1C + 0x16);
+        const uint16_t oldHead = *head;
+        *head = 0xFFFF;
+        const uint32_t gen0 = dispshadow::g_fragmentGeneration[2];
+        char* fr = alloc(nullptr, 2, 3);
+        memcpy(*reinterpret_cast<char**>(fr + 8), verts, 3 * 0x18);
+        const uint16_t firstHandle = *head;
+        expect(dispshadow::g_fragmentGeneration[2] == gen0 + 1, "the allocation counts a generation for its decal");
+        dispshadow::g_cacheOn = true;
+        int abaSame = 0;
+        for (int draw = 0; draw < 3; draw++) abaSame += matchesEngine(2, 7);
+        freeAll(nullptr, 2);
+        expect(*head == 0xFFFF, "the engine's free leaves the decal without fragments");
+        fr = alloc(nullptr, 2, 3);
+        memcpy(*reinterpret_cast<char**>(fr + 8), verts + 20 * 6, 3 * 0x18);
+        expect(*head == firstHandle, "the rebuilt fragment reuses the freed handle (the case a handle key cannot see)");
+        const uint64_t cachedNow = dispshadow::g_cachedDecals.load();
+        abaSame += matchesEngine(2, 7);
+        expect(dispshadow::g_cachedDecals.load() == cachedNow, "the rebuilt decal is generated, not copied");
+        for (int draw = 0; draw < 2; draw++) abaSame += matchesEngine(2, 7);
+        expect(abaSame == 6, "every draw before and after the rebuild matches the engine's step");
+        freeAll(nullptr, 2);
+        *head = oldHead;
+        memcpy(&saved[2], en + dispshadow::RvaFragments, 8);   // the pool grew: its new memory is what the engine frees at exit
+        memcpy(en + dispshadow::RvaFragments, &fake[2], 8);
+    }
+    expect(dispshadow::UnhookCache(en) && !dispshadow::CheckCacheSite(en), "removal restores the allocation's bytes");
+    expect(!dispshadow::g_cacheOn && dispshadow::g_cache.empty(), "removal turns the cache off and frees it");
+    if (cacheStub) VirtualFree(cacheStub, 0, MEM_RELEASE);
+
     // Speed on the 12-vertex fragment chain, the shape that dominates in the skybox.
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
     static unsigned char mb0[sizeof mb];
@@ -1258,8 +1328,85 @@ static bool TestDispShadow()
     reset(); dispshadow::Fast(reinterpret_cast<char*>(mb), 2, 40);
     expect(!memcmp(wantArena, arena, sizeof arena), "a call through the engine's entry runs the rewrite");
     expect(dispshadow::Unhook(en) && !dispshadow::CheckSite(en), "removal restores the original bytes");
+
+    // A skybox frame as shadow_stats measured it (202 decals, 22,000 fragments, 66,700 vertices): 200 decals of 110
+    // three-vertex fragments, each fragment's vertices an allocation of its own between other allocations, drawn into one
+    // interleaved 36-byte vertex. Timed with warm caches and with the caches flushed before every frame, as after the rest
+    // of a frame; the whole frame written through the cache must equal the engine's.
+    constexpr int SkyDecals = 200, SkyFragments = 110, SkyFragmentsAll = SkyDecals * SkyFragments, SkyVertices = SkyFragmentsAll * 3, Stride = 36;
+    std::vector<char> skyDecals(size_t(SkyDecals) * 0x1C), skyFrags(size_t(SkyFragmentsAll) * 0x18);
+    std::vector<void*> allocations;
+    uint32_t seed = 12345;
+    const auto random = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    for (int f = 0; f < SkyFragmentsAll; f++)
+    {
+        allocations.push_back(malloc(64 + random() % 448));   // what the heap holds between the fragments
+        auto* fv = static_cast<float*>(malloc(3 * 0x18));
+        allocations.push_back(fv);
+        for (int i = 0; i < 18; i++) fv[i] = float(random() % 100000) * 0.01f - 300.0f;
+        char* rec = skyFrags.data() + size_t(f) * 0x18;
+        *reinterpret_cast<int*>(rec) = 3;
+        *reinterpret_cast<float**>(rec + 8) = fv;
+        *reinterpret_cast<uint16_t*>(rec + 0x12) = (f % SkyFragments == SkyFragments - 1) ? uint16_t(0xFFFF) : uint16_t(f + 1);
+    }
+    for (int d = 0; d < SkyDecals; d++)
+    {
+        *reinterpret_cast<uint16_t*>(skyDecals.data() + d * 0x1C + 0x14) = uint16_t(d);
+        *reinterpret_cast<uint16_t*>(skyDecals.data() + d * 0x1C + 0x16) = uint16_t(d * SkyFragments);
+    }
+    void* skyFake[2] = { skyDecals.data(), skyFrags.data() };
+    memcpy(en + dispshadow::RvaDecals, &skyFake[0], 8); memcpy(en + dispshadow::RvaFragments, &skyFake[1], 8);
+    std::vector<unsigned char> skyVb(size_t(SkyVertices) * Stride + 64), skyIb(size_t(SkyVertices) * 2 + 64), flush(64u << 20);
+    alignas(16) static unsigned char skyMb[0x300];
+    const auto skyReset = [&]
+    {
+        memset(skyMb, 0, sizeof skyMb);
+        const int offsets[11] = { 0, 12, 24, 28, 0, 0, 0, 0, 0, 0, 0 };
+        for (int k = 0; k < 11; k++)
+        {
+            *reinterpret_cast<unsigned char**>(skyMb + dispshadow::PtrOff[k]) = skyVb.data() + offsets[k];
+            *reinterpret_cast<int*>(skyMb + dispshadow::StrideOff[k]) = k < 4 ? Stride : 0;
+        }
+        *reinterpret_cast<unsigned char**>(skyMb + dispshadow::MbIndexPtr) = skyIb.data();
+        skyMb[dispshadow::MbIndexStride] = 1;
+    };
+    const auto skyFrame = [&](Step fn) { skyReset(); int first = 0; for (int d = 0; d < SkyDecals; d++) first = fn(skyMb, uint16_t(d), first) & 0x7FFF; };
+    const auto fastStep = [](void* m, uint16_t d, int s) { return dispshadow::Fast(static_cast<char*>(m), d, s); };
+    const auto skyTime = [&](Step fn, bool cold)
+    {
+        constexpr int Frames = 40;
+        double total = 0;
+        for (int i = 0; i < Frames; i++)
+        {
+            if (cold) for (size_t at = 0; at < flush.size(); at += 64) flush[at]++;
+            QueryPerformanceCounter(&a); skyFrame(fn); QueryPerformanceCounter(&b);
+            total += double(b.QuadPart - a.QuadPart);
+        }
+        return total * 1000.0 / f.QuadPart / Frames;
+    };
+    skyFrame(orig);
+    const std::vector<unsigned char> wantVb = skyVb, wantIb = skyIb;
+    dispshadow::g_cache.clear();
+    dispshadow::g_cacheOn = true;
+    int framesSame = 0;
+    for (int frame = 0; frame < 3; frame++)
+    {
+        std::fill(skyVb.begin(), skyVb.end(), 0); std::fill(skyIb.begin(), skyIb.end(), 0);
+        skyFrame(fastStep);
+        framesSame += skyVb == wantVb && skyIb == wantIb;
+    }
+    expect(framesSame == 3, "a whole skybox frame through the cache equals the engine's (seen, cached, copied)");
+    const double skyCachedWarm = skyTime(fastStep, false), skyCachedCold = skyTime(fastStep, true);
+    dispshadow::g_cacheOn = false;
+    dispshadow::g_cache.clear();
+    const double skyOrigWarm = skyTime(orig, false), skyOrigCold = skyTime(orig, true);
+    const double skyFastWarm = skyTime(fastStep, false), skyFastCold = skyTime(fastStep, true);
+    for (void* p : allocations) free(p);
+
     for (int k = 0; k < 3; k++) memcpy(en + g[k], &saved[k], 8);
     printf("displacement shadows: %s (%d/%d cases identical; %.0f ns -> %.0f ns per decal)\n", bad ? "FAILED" : "engine step and rewrite write the same bytes", same, cases, tOrig, tFast);
+    printf("  skybox frame (200 decals, 22,000 fragments, 66,000 vertices), ms warm / cold: engine %.3f / %.3f, rewrite %.3f / %.3f, cached %.3f / %.3f\n",
+           skyOrigWarm, skyOrigCold, skyFastWarm, skyFastCold, skyCachedWarm, skyCachedCold);
     return bad == 0;
 }
 
@@ -3405,6 +3552,7 @@ int wmain(int argc, wchar_t** argv)
     if (!GetAll(lua)) return 2;
     if (argc == 3 && !wcscmp(argv[2], L"--vprof")) return TestVprofRec() ? 0 : 1;
     if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
+    if (argc == 3 && !wcscmp(argv[2], L"--dispshadow")) return TestDispShadow() ? 0 : 1;  // the displacement shadow step and its cache alone
 
     bool vprofOk = TestVprofRec();   // before the module is loaded: it switches the profiler on
 
