@@ -386,7 +386,7 @@ public:
         d.AddressU = wrap[s.wrap[0] < 3 ? s.wrap[0] : 1]; d.AddressV = wrap[s.wrap[1] < 3 ? s.wrap[1] : 1]; d.AddressW = wrap[s.wrap[2] < 3 ? s.wrap[2] : 1];
         if (s.border) d.BorderColor[0] = d.BorderColor[1] = d.BorderColor[2] = d.BorderColor[3] = 1.0f;
         d.MaxLOD = noMips ? 0.0f : D3D12_FLOAT32_MAX;
-        if (t && !comparison && r && (r->quality.aniso || r->quality.mipBias) && SharpensWithQuality(*t)) ApplyQuality(d);
+        if (t && !comparison && r && r->quality.mipBias && SharpensWithQuality(*t)) ApplyQuality(d);
         return d;
     }
 
@@ -400,12 +400,10 @@ private:
         const bool mipFilter = t.sampler.minFilter == SHADER_TEXFILTERMODE_LINEAR_MIPMAP_LINEAR || t.sampler.minFilter == SHADER_TEXFILTERMODE_ANISOTROPIC;
         return mipFilter && t.sampler.magFilter != SHADER_TEXFILTERMODE_NEAREST;
     }
-    // gfx_aniso and gfx_mip_bias on a sampler of such a texture.
+    // gfx_mip_bias on a sampler of such a texture; anisotropic filtering is the game's Filtering Mode (the material's filter).
     void ApplyQuality(D3D12_SAMPLER_DESC& d) const
     {
-        const ImageQuality& q = r->quality;
-        if (q.aniso) { d.Filter = D3D12_FILTER_ANISOTROPIC; d.MaxAnisotropy = ForcedAnisotropy; }
-        if (q.mipBias) d.MipLODBias = d.Filter == D3D12_FILTER_ANISOTROPIC ? MipBiasAnisotropic : MipBiasTrilinear;
+        d.MipLODBias = d.Filter == D3D12_FILTER_ANISOTROPIC ? MipBiasAnisotropic : MipBiasTrilinear;
     }
 
     // The first use of a texture in a shared heap: its memory was another texture's. It is in the

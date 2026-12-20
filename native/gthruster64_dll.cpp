@@ -1441,7 +1441,7 @@ extern "C" void Sa12SetShaderEvents(void (*sink)(uint32_t, float, int, int, cons
 extern "C" DWORD Sa12PresentThread();
 extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool textureHeaps);
 extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
+extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SetGpuFlex(bool on);
 extern "C" void Sa12SetHdr(bool on);
 static std::atomic<bool> g_sa12On;
@@ -4020,7 +4020,7 @@ static const char* PrepareRenderer()
     if (const G64Core* c = g_core.load(std::memory_order_acquire)) ConnectRenderProfiler(c);
     Sa12SetSwitches(OptionOn("shaderapi_constant_reuse"), OptionOn("shaderapi_depth_only_draws"), OptionOn("shaderapi_texture_heaps"));
     Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
-    Sa12SetImageQuality(OptionOn("gfx_aniso"), OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
+    Sa12SetImageQuality(OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
                         OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"), OptionOn("gfx_reversed_z"));
     Sa12SetHdr(OptionOn("gfx_hdr_output"));
     Sa12SetGpuFlex(OptionOn("gfx_gpu_flex") || OptionOn("mod_studiorender"));   // our studiorender flexes on the GPU only

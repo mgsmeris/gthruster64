@@ -1,4 +1,4 @@
-// Image-quality options of the D3D12 shader API (gthruster-options.txt: gfx_aniso, gfx_aa,
+// Image-quality options of the D3D12 shader API (gthruster-options.txt: gfx_aa,
 // gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap, gfx_reversed_z; the
 // anti-aliasing method also from the game's settings through Sa12SetAaMethod). With all of them off
 // nothing here runs and the renderer draws as the reference does. Included by draw.h; the settings
@@ -48,7 +48,6 @@ inline bool IsTemporal(AaMethod m) { return m == AaMethod::Taa || m == AaMethod:
 
 struct ImageQuality
 {
-    bool aniso = false;         // gfx_aniso: material textures with mips are filtered anisotropically
     AaMethod aa = AaMethod::None;   // anti-aliasing of the scene, before the interface (gfx_aa: SMAA)
     bool mipBias = false;       // gfx_mip_bias: a sharper mip choice for material textures
     bool shadowRes = false;     // gfx_shadow_res: larger flashlight and projected texture shadow maps
@@ -63,8 +62,6 @@ struct ImageQuality
     bool ReadsDepth() const { return ssao || IsTemporal(aa); }
 };
 
-// The anisotropy level of gfx_aniso (the highest Direct3D 12 allows).
-constexpr uint32_t ForcedAnisotropy = 16;
 // gfx_mip_bias, in mip levels. A negative bias samples a larger mip and gains sharpness at the cost
 // of aliasing on fine, high-contrast textures. Anisotropic filtering takes more samples along the
 // long axis, which keeps the finer mip from shimmering, so it can bear more bias than trilinear.

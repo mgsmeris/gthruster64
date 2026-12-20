@@ -5,7 +5,7 @@
 //   - The anti-aliasing list shows the renderer's methods (Sa12AaMethod*), each on a background coloured by its cost: green
 //     light, yellow moderate, orange noticeable, red heavy. The stock list stays on the page, hidden, at "None": the stock
 //     code still writes mat_antialias from it, and the renderer's method is set through its own call.
-//   - New rows below the stock ones: HDR output (only when the screen supports it), 16x anisotropic filtering, finer mip
+//   - New rows below the stock ones: HDR output (only when the screen supports it), finer mip
 //     levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
 //     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
 //   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
@@ -111,7 +111,6 @@ struct SwitchRow {
 };
 // In the order they are laid out, after HDR output.
 inline const SwitchRow kSwitchRows[] = {
-    { "gfx_aniso", "Anisotropic 16x", "#gameui_disabled", "#gameui_enabled" },
     { "gfx_mip_bias", "Finer mip levels", "#gameui_disabled", "#gameui_enabled" },
     { "gfx_ssao", "Ambient occlusion", "#gameui_disabled", "#gameui_enabled" },
     { "gfx_soft_shadows", "Soft shadow edges", "#gameui_disabled", "#gameui_enabled" },
@@ -417,7 +416,7 @@ inline void ApplyPage(Page& page)
     };
     // Reversed depth is read when the device is made: the running value goes back, the new one waits in the file.
     if (graphics.setImageQuality)
-        graphics.setImageQuality(on("gfx_aniso"), aaOn, on("gfx_mip_bias"), on("gfx_shadow_res"), on("gfx_ssao"), on("gfx_soft_shadows"),
+        graphics.setImageQuality(aaOn, on("gfx_mip_bias"), on("gfx_shadow_res"), on("gfx_ssao"), on("gfx_soft_shadows"),
                                  on("gfx_hdr_tonemap"), g_state.reversedDepthRunning);
     // After the switches: a change of gfx_aa there picks SMAA or none, which the method chosen here replaces.
     if (aaMethod >= 0) graphics.setAaMethod(aaMethod);

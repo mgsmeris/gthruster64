@@ -223,7 +223,7 @@ static void SceneEffectTriggerTests(IShaderAPI* api, IShaderDevice* dev, Setup s
     auto sceneView = [&] { api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->PerspectiveX(75, 800.0 / 600, 7, 28378); api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity(); };
 
     // the depth buffer becomes readable at the next mode change after the switch is on, and typed again after it is off
-    SetQuality(false, false, false, false, true, false, true);
+    SetQuality(false, false, false, true, false, true);
     ResizeBackBuffer(api, dev, 1024, 768);
     stats();
     const uint64_t start = occlusion, startTone = tonemap;
@@ -247,7 +247,7 @@ static void SceneEffectTriggerTests(IShaderAPI* api, IShaderDevice* dev, Setup s
     Check(hdr || tonemap == startTone, "gfx_hdr_tonemap on a map without HDR lighting changes nothing", d);
 
     // everything off again and a mode change: the depth buffer is typed as the reference makes it, no pass runs
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     ResizeBackBuffer(api, dev, keepW, keepH);
     stats();
     const uint64_t offStart = occlusion;

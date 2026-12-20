@@ -1,18 +1,18 @@
-// Tests of the image-quality options (quality.h, aa.h): gfx_aniso, gfx_aa, gfx_mip_bias,
+// Tests of the image-quality options (quality.h, aa.h): gfx_aa, gfx_mip_bias,
 // gfx_shadow_res. With every option off nothing of them runs; with one on, its settings apply.
 // Included by sa12test.cpp after heaptest.inc.
 
 #include <d3d12.h>
 
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
+extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SceneEffectStats(uint64_t* occlusionPasses, uint64_t* tonemapPasses, bool* depthReadable, bool* sceneHdr);
 extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float projection[5]);
 extern "C" bool Sa12RunTonemap();
 
-static void SetQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao = false, bool softShadows = false, bool hdrTonemap = false,
+static void SetQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao = false, bool softShadows = false, bool hdrTonemap = false,
                        bool reversedZ = false)
 {
-    Sa12SetImageQuality(aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ);
+    Sa12SetImageQuality(antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ);
 }
 extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out);
 extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made);
@@ -37,40 +37,35 @@ static void SamplerQualityTests(IShaderAPI* api)
     const char* names[] = { "world", "interface", "point filtered", "render target", "cube map" };
 
     // 1. all off: the filters of the reference (trilinear for mips, bilinear without), no bias
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     D3D12_SAMPLER_DESC off[5];
     for (int i = 0; i < 5; i++) Sa12SamplerOf(all[i], &off[i]);
     snprintf(d, sizeof d, "filter %d, anisotropy %u, bias %.2f", int(off[0].Filter), off[0].MaxAnisotropy, off[0].MipLODBias);
     Check(off[0].Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR && off[0].MaxAnisotropy == 1 && off[0].MipLODBias == 0.0f, "all off: a mipped texture gets the reference's trilinear sampler", d);
     Check(off[1].Filter == D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT && off[1].MipLODBias == 0.0f && off[1].MaxLOD == 0.0f, "all off: a texture without mips is bilinear");
 
-    // 2. every combination of the two sampler options, then all off again: no residue
-    struct { bool aniso, bias; } combos[] = { { true, false }, { false, true }, { true, true } };
-    for (auto& c : combos)
+    // 2. the finer mip choice on a trilinear texture, then all off again: no residue
     {
-        SetQuality(c.aniso, false, c.bias, false);
+        SetQuality(false, true, false);
         D3D12_SAMPLER_DESC on[5];
         for (int i = 0; i < 5; i++) Sa12SamplerOf(all[i], &on[i]);
-        bool filter = c.aniso ? on[0].Filter == D3D12_FILTER_ANISOTROPIC && on[0].MaxAnisotropy == 16 : on[0].Filter == off[0].Filter && on[0].MaxAnisotropy == 1;
-        const float want = !c.bias ? 0.0f : c.aniso ? -0.5f : -0.25f;
         snprintf(d, sizeof d, "filter %d, anisotropy %u, bias %.2f", int(on[0].Filter), on[0].MaxAnisotropy, on[0].MipLODBias);
-        Check(filter && on[0].MipLODBias == want, c.aniso ? (c.bias ? "gfx_aniso + gfx_mip_bias: 16x anisotropic, -0.5 bias" : "gfx_aniso: 16x anisotropic, no bias")
-                                                          : "gfx_mip_bias alone: trilinear with a -0.25 bias", d);
+        Check(on[0].Filter == off[0].Filter && on[0].MaxAnisotropy == 1 && on[0].MipLODBias == -0.25f, "gfx_mip_bias: trilinear with a -0.25 bias", d);
         bool others = true;
         for (int i = 1; i < 5; i++) others &= SamePixels(on[i], off[i]);
         Check(others, "interface, point-filtered, render target and cube textures keep their samplers", others ? "" : names[1]);
     }
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     bool same = true;
     for (int i = 0; i < 5; i++) { D3D12_SAMPLER_DESC now; Sa12SamplerOf(all[i], &now); same &= SamePixels(now, off[i]); }
     Check(same, "all off again: every sampler is as it was (byte for byte)");
 
     // the options that are not about samplers change none
-    SetQuality(false, true, false, true);
+    SetQuality(true, false, true);
     same = true;
     for (int i = 0; i < 5; i++) { D3D12_SAMPLER_DESC now; Sa12SamplerOf(all[i], &now); same &= SamePixels(now, off[i]); }
     Check(same, "gfx_aa and gfx_shadow_res leave every sampler alone");
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
 
     for (ShaderAPITextureHandle_t h : all) api->DeleteTexture(h);
     char first[300];
@@ -145,7 +140,7 @@ static void SmoothingTests(IShaderAPI* api, IShaderDevice* dev)
     uint64_t passes0 = 0, passes1 = 0; bool made = false;
     Sa12SmoothingStats(&passes0, &made);
     Check(passes0 == 0 && !made, "gfx_aa off: no pass has run and none of its pipelines exist", "");
-    SetQuality(false, true, false, false);
+    SetQuality(true, false, false);
     bool done = Sa12SmoothBackBuffer();
     api->ReadPixels(0, 0, w, h, after.data(), IMAGE_FORMAT_RGBA8888);
     Sa12SmoothingStats(&passes1, &made);
@@ -182,7 +177,7 @@ static void SmoothingTests(IShaderAPI* api, IShaderDevice* dev)
     Sa12SmoothingStats(&passes1, &made);
     Check(done && passes1 == 2, "the pass runs again on the next call", "");
 
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     api->DeleteTexture(tex);
 }
 
@@ -201,11 +196,11 @@ static void SmoothingTriggerTests(IShaderAPI* api, IShaderDevice* dev, Setup set
     dev->Present();
     uint64_t start = count();
 
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     setup(); sceneView(); draw(); setup(); draw(); dev->Present();
     Check(count() == start, "gfx_aa off: a scene and an interface draw smooth nothing", "");
 
-    SetQuality(false, true, false, false);
+    SetQuality(true, false, false);
     setup(); draw(); draw(); dev->Present();
     Check(count() == start, "a frame of interface draws only is not smoothed", "");
     setup(); sceneView(); draw(); screenPass(); draw();
@@ -217,7 +212,7 @@ static void SmoothingTriggerTests(IShaderAPI* api, IShaderDevice* dev, Setup set
     dev->Present();
     setup(); sceneView(); draw(); dev->Present();
     Check(count() == start + 2, "a frame with a scene and no interface is smoothed when it is presented");
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
 }
 
 static void ImageQualityTests(IShaderAPI* api, IShaderDevice* dev)
@@ -265,13 +260,13 @@ static void SmoothingBench(IShaderAPI* api, IShaderDevice* dev)
         QueryPerformanceCounter(&t1);
         return double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart) / 240.0;
     };
-    SetQuality(false, true, false, false);
+    SetQuality(true, false, false);
     for (int pass = 0; pass < 3; pass++)
     {
         double off = run(false), on = run(true);
         printf("    %d x %d: copy only %.3f ms per frame, with the pass %.3f ms: %+.3f ms\n", w, h, off, on, on - off);
     }
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     api->DeleteTexture(tex);
     resize(keepW, keepH);
 }

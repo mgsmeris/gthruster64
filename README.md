@@ -145,7 +145,7 @@ The Settings screen has 31 checkboxes, grouped by the part of the game they chan
 | | Use our materialsystem.dll | `mod_materialsystem` | Off | Yes, with the other DLLs |
 | | Faster text drawing | `vgui_glyph_lookup` | Off | Not yet |
 | Renderer | DirectX 12 | `shaderapi_d3d12`, `mod_shaderapi` | Off | Yes, unfinished |
-| | Sharper textures | `gfx_aniso`, `gfx_mip_bias` | Off | Not yet |
+| | Finer mip levels | `gfx_mip_bias` | Off | Not yet |
 | | Anti-aliasing | `gfx_aa` | Off | Not yet |
 | | Better flashlight shadows | `gfx_shadow_res`, `gfx_soft_shadows` | Off | Not yet |
 | | Ambient occlusion | `gfx_ssao` | Off | Not yet |

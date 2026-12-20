@@ -75,9 +75,8 @@ shaderapi_depth_only_draws=1
 shaderapi_warmup=1
 # with shaderapi_d3d12: textures share large blocks of graphics memory instead of each getting its own (faster loading)
 shaderapi_texture_heaps=1
-# with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"): 16x anisotropic filtering of textures that have mips
-gfx_aniso=0
-# a finer mip level for those textures (-0.5 with gfx_aniso, -0.25 without)
+# with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"); anisotropic filtering is the game's own
+# Filtering Mode setting. A finer mip level for textures that have mips (-0.5 where they are filtered anisotropically, -0.25 otherwise)
 gfx_mip_bias=0
 # edges of the scene smoothed (SMAA-style pass over the finished picture, before the interface is drawn)
 gfx_aa=0

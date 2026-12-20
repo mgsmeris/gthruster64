@@ -14,7 +14,10 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdint>
+#include <atomic>
 #include <string>
+#include <thread>
+#include <wrl/client.h>
 #include <vector>
 
 // What the module is given for a frame. Every texture is the back buffer's size. The inputs are in the
@@ -63,42 +66,61 @@ class DlaaRuntime
 public:
     // When a device is made: the module from `folder` (the renderer module's own; loaded once per process)
     // started on it.
-    void Start(const std::wstring& folder, ID3D12Device* device, const std::wstring& dataFolder, void (*log)(const char*))
+    void Start(const std::wstring& folder, ID3D12Device* d, ID3D12CommandQueue* q, const std::wstring& dataFolder, void (*log)(const char*))
     {
         if (!loadTried) Load(folder);
         refused = false;
+        device = d; queue = q;
         started = module && module->start(device, dataFolder.c_str(), log);
     }
     bool Available() const { return started && !refused; }
 
-    // The frame's result into frame.output; false when the module cannot run (it is not offered again on
-    // this device). `pending` is the fence of the frame being recorded.
-    bool Evaluate(const G64DlaaFrame& frame, uint64_t pending)
+    // Whether an instance for this size and depth convention is ready. Making one takes NGX tens of milliseconds
+    // (it loads and prepares its network), so it is made on a thread of its own with its own command list, and
+    // false is returned (the caller draws the frame another way) until that list has run on the GPU.
+    bool Ready(uint32_t w, uint32_t h, uint32_t reversed, uint64_t pending)
     {
         if (!Available()) return false;
-        if (feature && (frame.width != width || frame.height != height || frame.reversedDepth != reversedDepth)) Retire(pending);
-        if (!feature)
+        if (building)
         {
-            feature = module->create(&frame);
+            if (!built.load(std::memory_order_acquire)) return false;
+            builder.join();
+            building = false;
             if (!feature) { refused = true; return false; }
-            width = frame.width; height = frame.height; reversedDepth = frame.reversedDepth;
         }
+        if (feature && w == width && h == height && reversed == reversedDepth) return true;
+        Retire(pending);
+        width = w; height = h; reversedDepth = reversed;
+        built.store(false, std::memory_order_relaxed);
+        building = true;
+        builder = std::thread([this] { Build(); });
+        return false;
+    }
+
+    // The frame's result into frame.output, with the instance Ready made; false when the module refused it (it
+    // is not offered again on this device).
+    bool Evaluate(const G64DlaaFrame& frame)
+    {
+        if (!feature || building) return false;
         if (module->evaluate(feature, &frame)) return true;
         refused = true;
         return false;
     }
 
     // The instance is released once the frames up to `fence` are done with it (another method is chosen,
-    // or the pictures are made again at another size).
+    // or the pictures are made again at another size). One still being made is kept and used or retired later.
     void Retire(uint64_t fence)
     {
-        if (feature) retired.push_back({ feature, fence });
-        feature = nullptr;
+        if (feature && !building) retired.push_back({ feature, fence });
+        if (!building) feature = nullptr;
     }
 
-    // Once a frame: the instances the GPU has finished with (up to the frame `completed`) are released.
+    // Once a frame: the instances the GPU has finished with (up to the frame `completed`) are released. Not while
+    // one is being made: NGX is called from one thread at a time.
     void Collect(uint64_t completed)
     {
+        if (building && built.load(std::memory_order_acquire)) { builder.join(); building = false; }   // kept as the current instance
+        if (building) return;
         size_t done = 0;
         while (done < retired.size() && retired[done].fence <= completed) module->release(retired[done++].feature);
         retired.erase(retired.begin(), retired.begin() + done);
@@ -108,6 +130,7 @@ public:
     void Release()
     {
         if (!started) return;
+        if (building) { builder.join(); building = false; }
         Collect(UINT64_MAX);
         if (feature) module->release(feature);
         feature = nullptr;
@@ -123,6 +146,43 @@ private:
     G64DlaaFeature* feature = nullptr;
     uint32_t width = 0, height = 0, reversedDepth = 0;  // what `feature` was made for
     std::vector<RetiredFeature> retired;                // in the order of their fences
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    std::thread builder;
+    bool building = false;                              // the render thread's view: `builder` runs or is to be joined
+    std::atomic<bool> built{ false };                   // set by `builder` once its work ran on the GPU
+
+    // On `builder`: the instance's creation recorded into a list of its own, run on the device's queue and waited
+    // for. `feature` stays null when anything fails.
+    void Build()
+    {
+        using Microsoft::WRL::ComPtr;
+        G64DlaaFeature* made = nullptr;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Fence> fence;
+        HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (done && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+            SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) &&
+            SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        {
+            G64DlaaFrame frame{};
+            frame.list = list.Get();
+            frame.width = width; frame.height = height; frame.reversedDepth = reversedDepth;
+            made = module->create(&frame);
+            if (SUCCEEDED(list->Close()))
+            {
+                ID3D12CommandList* lists[] = { list.Get() };
+                queue->ExecuteCommandLists(1, lists);
+                if (SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, done))) WaitForSingleObject(done, INFINITE);
+                else { if (made) module->release(made); made = nullptr; }
+            }
+            else if (made) { module->release(made); made = nullptr; }
+        }
+        if (done) CloseHandle(done);
+        feature = made;
+        built.store(true, std::memory_order_release);
+    }
 
     void Load(const std::wstring& folder)
     {

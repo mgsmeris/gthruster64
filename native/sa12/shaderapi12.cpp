@@ -905,7 +905,7 @@ public:
         // the anti-aliasing method: the one chosen (gfx_aa, Sa12SetAaMethod), or the game's own multisampling setting
         // (mat_antialias) when that asks for samples
         sampleCounts = SupportedSampleCounts(frame.dev.Get(), frame.DepthFormat());
-        render.taa.dlaa.Start(ShaderManager::ModuleFolder(), frame.dev.Get(), DataFolder(), [](const char* line) { Say("shaderapi12: %s", line); });
+        render.taa.dlaa.Start(ShaderManager::ModuleFolder(), frame.dev.Get(), frame.queue.Get(), DataFolder(), [](const char* line) { Say("shaderapi12: %s", line); });
         aaRequest = NoAaRequest;
         stockSamples = m.m_nAASamples;
         render.quality.aa = AaMethod::None;
@@ -3452,13 +3452,13 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
 }
-// The image-quality switches (gfx_aniso, gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
+// The image-quality switches (gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
 // gfx_hdr_tonemap, gfx_reversed_z); applied to the device made next and the current one. The depth buffer is made
 // readable for gfx_ssao when the swap chain's buffers are made, so that switch reaches the buffer at the next mode change.
 // gfx_reversed_z is the depth convention of every buffer, pipeline and projection of a device, so it is read when the device is made.
 // gfx_aa chooses SMAA (on) or no anti-aliasing (off) when its value changes, from the next frame on; a method chosen
 // through Sa12SetAaMethod stays while gfx_aa keeps its value.
-extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ)
+extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ)
 {
     using sa12::AaMethod;
     sa12::ApiLock lock;
@@ -3468,7 +3468,7 @@ extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bo
     const AaMethod chosen = aaChanged ? (antiAlias ? AaMethod::Smaa : AaMethod::None) : sa12::g_quality.aa;
     sa12::Device& d = sa12::s_dev;
     const AaMethod current = d.render.quality.aa;
-    sa12::g_quality = { aniso, chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
+    sa12::g_quality = { chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
     // a temporal method keeps reading the depth buffer while it runs
     d.frame.wantReadableDepth = sa12::g_quality.ReadsDepth() || sa12::IsTemporal(current);
     d.render.quality = sa12::g_quality;

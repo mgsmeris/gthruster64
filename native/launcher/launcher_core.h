@@ -660,7 +660,6 @@ inline const std::vector<Feature>& Features()
 
         { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
         // One checkbox per switch: the game's Advanced video options set them one by one too.
-        { "gfx_aniso", {}, L"Sharper textures", L"16x anisotropic filtering", Group::Renderer, false },
         { "gfx_mip_bias", {}, L"Finer mip levels", L"more texture detail at a distance", Group::Renderer, false },
         { "gfx_aa", {}, L"Anti-aliasing", L"smooth edges, the HUD stays sharp", Group::Renderer, false },
         { "gfx_shadow_res", {}, L"Better flashlight shadows", L"2048-pixel shadow maps", Group::Renderer, false },

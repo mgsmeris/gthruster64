@@ -126,6 +126,8 @@ public:
         if (!dlaa.Available()) { dlaaError = "DLAA: the module is not available"; return false; }
         if (!Prepare(f, retire)) return false;
         if (!dlaaOut && !MakeDlaaTargets(f)) return false;
+        // until the module's instance is made (on a thread of its own), the frame gets TAA from the same inputs
+        if (!dlaa.Ready(width, height, f.reversedDepth ? 1u : 0u, f.Pending())) return dlaa.Available() ? Apply(f, retire, view) : false;
         Constants c{};
         const bool continues = Reproject(view, f.reversedDepth, c);
         if (!continues) resets++;
@@ -142,7 +144,7 @@ public:
         Transition(l, { { motion.Get(), target, anyShaderRead }, { copy.Get(), shaderRead, anyShaderRead } });
         G64DlaaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Get(), dlaaOut.Get(), width, height,
                             view.jitter.pixelX, view.jitter.pixelY, continues ? 0u : 1u, f.reversedDepth ? 1u : 0u };
-        const bool ran = dlaa.Evaluate(frame, f.Pending());
+        const bool ran = dlaa.Evaluate(frame);
         Transition(l, { { dlaaOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, shaderRead }, { f.depth.Get(), anyShaderRead, D3D12_RESOURCE_STATE_DEPTH_WRITE },
                         { motion.Get(), anyShaderRead, shaderRead }, { copy.Get(), anyShaderRead, shaderRead } });
         Remember(view);

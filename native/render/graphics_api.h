@@ -27,7 +27,7 @@ struct RendererGraphics {
     bool (*hdrSupported)() = nullptr;
     bool (*hdrEnabled)() = nullptr;
     void (*setHdr)(bool) = nullptr;
-    void (*setImageQuality)(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap,
+    void (*setImageQuality)(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap,
                             bool reversedZ) = nullptr;
 
     bool hasAaMethods() const { return aaMethodCount && aaMethodName && aaMethodCost && aaMethodAvailable && setAaMethod && getAaMethod; }

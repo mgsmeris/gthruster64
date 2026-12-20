@@ -135,9 +135,9 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
 
     // gfx_aa keeps today's meaning: off is no method, on is SMAA
     {
-        SetQuality(false, true, false, false); dev->Present();
+        SetQuality(true, false, false); dev->Present();
         const int on = Sa12GetAaMethod();
-        SetQuality(false, false, false, false); dev->Present();
+        SetQuality(false, false, false); dev->Present();
         const int off = Sa12GetAaMethod();
         snprintf(d, sizeof d, "gfx_aa on: %d, off: %d", on, off);
         Check(on == Smaa && off == None, "gfx_aa on is SMAA and off is none, as before", d);

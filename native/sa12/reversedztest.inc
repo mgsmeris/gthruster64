@@ -310,7 +310,7 @@ inline void ReversedZTests(IShaderAPI* api, IShaderDevice* dev, IShaderShadow* s
     const Measured stock = DrawScene(api, dev, mat, snaps);
     CheckMeasured(stock, false, "gfx_reversed_z off");
 
-    SetQuality(false, false, false, false, false, false, false, true);
+    SetQuality(false, false, false, false, false, false, true);
     Check(api->SetMode(window, 0, mode), "the device is made again with gfx_reversed_z on", "");
     Sa12DepthConvention(&isReversed, &format);
     snprintf(d, sizeof d, "depth buffer format %d", format);
@@ -333,7 +333,7 @@ inline void ReversedZTests(IShaderAPI* api, IShaderDevice* dev, IShaderShadow* s
     snprintf(d, sizeof d, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
     Check(errs == 0, "D3D12 validation layer: no errors with reversed depth", d);
 
-    SetQuality(false, false, false, false);
+    SetQuality(false, false, false);
     Check(api->SetMode(window, 0, mode), "the device is made again as it was", "");
     Sa12DepthConvention(&isReversed, &format);
     Check(!isReversed && format == DXGI_FORMAT_D24_UNORM_S8_UINT, "off again: the depth buffer is the reference's again", "");
