@@ -598,6 +598,36 @@ inline bool WriteOptions(const std::wstring& file, const std::vector<Option>& op
     for (auto& o : opts) if (!done.count(o.key)) out += o.key + "=" + (o.on ? "1" : "0") + "\n";
     return WriteAll(file, out);
 }
+// A value line, "key=text" with more than one character of text, which ReadOptions and WriteOptions leave alone. Empty when
+// the file has none; the last line counts.
+inline std::string ReadOptionValue(const std::wstring& file, const std::string& key)
+{
+    std::string text, value;
+    if (!ReadAll(file, text)) return value;
+    for (auto& l : Lines(text))
+        if (l[0] != '#' && l.size() > key.size() + 2 && l.compare(0, key.size(), key) == 0 && l[key.size()] == '=') value = l.substr(key.size() + 1);
+    return value;
+}
+// Sets a value line: rewrites the key's value lines in place, or appends one.
+inline bool WriteOptionValue(const std::wstring& file, const std::string& key, const std::string& value)
+{
+    std::string text, out;
+    ReadAll(file, text);
+    bool written = false;
+    for (auto& l : Lines(text))
+    {
+        if (l[0] != '#' && l.size() > key.size() + 2 && l.compare(0, key.size(), key) == 0 && l[key.size()] == '=')
+        {
+            if (!written) out += key + "=" + value + "\n";
+            written = true;
+            continue;
+        }
+        out += l + "\n";
+    }
+    if (!written) out += key + "=" + value + "\n";
+    return WriteAll(file, out);
+}
+
 // ---------------------------------------------------------------- the Settings screen's switches
 
 // The groups follow the part of the game a switch changes, by its DLL.
@@ -627,9 +657,12 @@ inline const std::vector<Feature>& Features()
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
 
         { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
-        { "gfx_aniso", { "gfx_mip_bias" }, L"Sharper textures", L"16x anisotropic filtering and finer mip levels", Group::Renderer, false },
+        // One checkbox per switch: the game's Advanced video options set them one by one too.
+        { "gfx_aniso", {}, L"Sharper textures", L"16x anisotropic filtering", Group::Renderer, false },
+        { "gfx_mip_bias", {}, L"Finer mip levels", L"more texture detail at a distance", Group::Renderer, false },
         { "gfx_aa", {}, L"Anti-aliasing", L"smooth edges, the HUD stays sharp", Group::Renderer, false },
-        { "gfx_shadow_res", { "gfx_soft_shadows" }, L"Better flashlight shadows", L"2048-pixel shadow maps with soft edges", Group::Renderer, false },
+        { "gfx_shadow_res", {}, L"Better flashlight shadows", L"2048-pixel shadow maps", Group::Renderer, false },
+        { "gfx_soft_shadows", {}, L"Soft shadow edges", L"filtered flashlight shadow edges", Group::Renderer, false },
         { "gfx_ssao", {}, L"Ambient occlusion", L"darker corners and creases", Group::Renderer, false },
         { "gfx_hdr_tonemap", {}, L"Film-style HDR", L"a film tone curve on HDR maps", Group::Renderer, false },
         { "gfx_reversed_z", {}, L"Less flicker far away", L"stops distant surfaces fighting", Group::Renderer, false },
@@ -663,6 +696,7 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "lua_pairs_order", "lua_vm" },
         { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
+        { "gfx_hdr_output", "shaderapi_d3d12" },   // set by the game's Advanced video options, which offer it when the screen can
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
     };
     return list;

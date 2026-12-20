@@ -1,0 +1,515 @@
+// The game's Advanced video options (GameUI.dll's COptionsSubVideoAdvancedDlg) with our renderer's choices, when the game draws
+// through it (g64render.dll). With the stock renderer nothing here is installed and the page is exactly stock.
+//
+// What changes on the page:
+//   - The anti-aliasing list shows the renderer's methods (Sa12AaMethod*), each on a background coloured by its cost: green
+//     light, yellow moderate, orange noticeable, red heavy. The stock list stays on the page, hidden, at "None": the stock
+//     code still writes mat_antialias from it, and the renderer's method is set through its own call.
+//   - New rows below the stock ones: HDR output (only when the screen supports it), 16x anisotropic filtering, finer mip
+//     levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
+//     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
+//   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
+//     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output and the gfx_ switches.
+//
+// GameUI.dll (x64, image size 203000h, time stamp 6B11EB83), its statically linked vgui_controls:
+//   COptionsSubVideoAdvancedDlg vtable 138E20: slot 0x778 Activate (1A390; the base Activate, then OnResetData unless the
+//   dialog holds unapplied changes), 0x8D0 ApplyChanges (1A410; returns at once unless byte +2EF, set by OK, is set; writes
+//   every setting as "<convar> <value>" through IVEngineClient::ClientCmd_Unrestricted), 0x8D8 OnResetData (1BA30; reads the
+//   convars into the lists). Fields: +308 the anti-aliasing ComboBox, the other lists from +2F8 to +360.
+//   vgui: ComboBox ctor 928E0 (this, parent, name, lines, allowEdit, most-derived flag), 548h bytes; its menu at +4E8; AddItem
+//   vtable 0x900 (text, KeyValues* copied); ActivateItem 0x950; GetActiveItemUserData 934B0. Label ctor 82DF0 (this, parent,
+//   name, text, most-derived flag), 230h bytes. Panel::FindChildByName 6E010. operator new 263E0. KeyValues operator new
+//   600C0, ctor (name, key, int) 5FF60, GetInt 60860, deleteThis 63F50. MenuItem vtable 160B38: slot 88 ApplySchemeSettings
+//   (BBC30), which sets the scheme's Menu colours through Button::SetDefaultColor (vtable 0x870) and SetArmedColor (0x878);
+//   its user data at +2D8. IPanel (vgui2.dll VGUI_Panel009) has the virtual destructor first, so its slots are the public
+//   header's plus one (FindChildByName calls GetChildCount at 0x88, GetChild at 0x90, GetPanel at 0x1B8).
+#pragma once
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "launcher/launcher_core.h"
+#include "render/graphics_api.h"
+
+namespace gameui_video {
+
+// ---- GameUI.dll
+constexpr DWORD kImageSize = 0x203000, kTimeStamp = 0x6B11EB83;
+constexpr size_t RvaDialogVt = 0x138E20, RvaActivate = 0x1A390, RvaApplyChanges = 0x1A410, RvaResetData = 0x1BA30;
+constexpr size_t SlotActivate = 0x778 / 8, SlotApplyChanges = 0x8D0 / 8, SlotResetData = 0x8D8 / 8;
+constexpr size_t RvaMenuItemVt = 0x160B38, RvaMenuItemScheme = 0xBBC30, SlotMenuItemScheme = 88;
+constexpr size_t RvaOperatorNew = 0x263E0, RvaComboCtor = 0x928E0, RvaLabelCtor = 0x82DF0, RvaFindChild = 0x6E010, RvaActiveUserData = 0x934B0;
+constexpr size_t RvaKvNew = 0x600C0, RvaKvCtor = 0x5FF60, RvaKvGetInt = 0x60860, RvaKvDelete = 0x63F50;
+constexpr size_t ComboBytes = 0x548, LabelBytes = 0x230, KeyValuesBytes = 0x40;
+constexpr size_t VtAddItem = 0x900, VtActivateItem = 0x950, VtSetDefaultColor = 0x870, VtSetArmedColor = 0x878;
+constexpr size_t FieldUseChanges = 0x2EF, FieldAaCombo = 0x308, FieldMenuItemUserData = 0x2D8;
+
+// The first bytes of each function the hooks replace or call, as the known build has them.
+struct Code { size_t rva; unsigned char bytes[12]; };
+inline const Code KnownCode[] = {
+    { RvaActivate, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0xF2, 0x1F } },
+    { RvaApplyChanges, { 0x48, 0x8B, 0xC4, 0x48, 0x89, 0x78, 0x18, 0x55, 0x48, 0x8D, 0x68, 0xC8 } },
+    { RvaResetData, { 0x48, 0x8B, 0xC4, 0x55, 0x53, 0x41, 0x56, 0x48, 0x8D, 0xA8, 0xF8, 0xFE } },
+    { RvaMenuItemScheme, { 0x40, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30 } },
+    { RvaComboCtor, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89 } },
+    { RvaLabelCtor, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89 } },
+    { RvaFindChild, { 0x40, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83 } },
+    { RvaActiveUserData, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x89 } },
+    { RvaKvNew, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xFF, 0x15, 0x29 } },
+    { RvaKvCtor, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48 } },
+    { RvaKvGetInt, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x41, 0x8B, 0xD8, 0x45, 0x33, 0xC0 } },
+    { RvaKvDelete, { 0x48, 0x85, 0xC9, 0x74, 0x25, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B } },
+    { RvaOperatorNew, { 0x48, 0x8B, 0x05, 0x31, 0x40, 0x10, 0x00, 0x48, 0x8B, 0xD1, 0x48, 0x8B } },
+};
+
+// ---- IPanel slots (vgui2.dll)
+constexpr size_t IpSetPos = 2, IpGetPos = 3, IpSetSize = 4, IpGetSize = 5, IpSetVisible = 14;
+
+// ---- the page
+constexpr const char* kAaComboName = "G64AntialiasingMode";
+constexpr const char* kItemKey = "g64item";
+constexpr int kListLines = 12;
+constexpr int kLabelGap = 4;                           // between a new label and the next column
+constexpr uint32_t kItemTextColour = 0xFFEBEBEB;       // Color(235, 235, 235): the menu's text, readable on every cost colour
+// Background of a menu item by cost (Color as the vgui code passes it: r | g << 8 | b << 16 | a << 24), and when armed.
+constexpr uint32_t kCostColour[4] = { 0xFF286E28, 0xFF1E7882, 0xFF195596, 0xFF23238C };
+constexpr uint32_t kCostArmedColour[4] = { 0xFF3C963C, 0xFF2DA0AF, 0xFF2873C3, 0xFF3737B9 };
+constexpr int kNoCost = -1;
+
+using ComboCtorFn = void* (*)(void* self, void* parent, const char* name, int lines, bool allowEdit, int mostDerived);
+using LabelCtorFn = void* (*)(void* self, void* parent, const char* name, const char* text, int mostDerived);
+using AllocFn = void* (*)(size_t bytes);
+using KvCtorFn = void* (*)(void* self, const char* name, const char* key, int value);
+using KvGetIntFn = int (*)(void* keyValues, const char* key, int fallback);
+using KvDeleteFn = void (*)(void* keyValues);
+using FindChildFn = void* (*)(void* panel, const char* name, bool recurse);
+using ActiveUserDataFn = void* (*)(void* combo);
+using DialogFn = void (*)(void* dialog);
+using SchemeFn = void (*)(void* panel, void* scheme);
+
+// A menu item's user data: the choice it stands for and, for the anti-aliasing list, its cost (kNoCost: no colour).
+constexpr int PackItem(int choice, int cost) { return choice | ((cost + 1) << 8); }
+constexpr int ItemChoice(int packed) { return packed & 0xFF; }
+constexpr int ItemCost(int packed) { return (packed >> 8) - 1; }
+
+// One extra row: an options-file switch with two choices.
+struct SwitchRow {
+    const char* key;
+    const char* label;
+    const char* off;
+    const char* on;
+};
+// In the order they are laid out, after HDR output.
+inline const SwitchRow kSwitchRows[] = {
+    { "gfx_aniso", "Anisotropic 16x", "#gameui_disabled", "#gameui_enabled" },
+    { "gfx_mip_bias", "Finer mip levels", "#gameui_disabled", "#gameui_enabled" },
+    { "gfx_ssao", "Ambient occlusion", "#gameui_disabled", "#gameui_enabled" },
+    { "gfx_soft_shadows", "Soft shadow edges", "#gameui_disabled", "#gameui_enabled" },
+    { "gfx_shadow_res", "Flashlight shadows", "Default", "2048 pixels" },
+    { "gfx_hdr_tonemap", "Filmic HDR curve", "#gameui_disabled", "#gameui_enabled" },
+    { "gfx_reversed_z", "Reversed depth (restart)", "#gameui_disabled", "#gameui_enabled" },
+};
+constexpr size_t kSwitchCount = sizeof kSwitchRows / sizeof kSwitchRows[0];
+
+// A choice of the anti-aliasing list: a renderer method, or (renderer without the method calls) gfx_aa off or on.
+struct AaChoice {
+    std::string name;
+    int method;   // the renderer's index, or -1 for the switch alone
+    bool on;      // gfx_aa
+    int cost;
+};
+
+struct Page {
+    void* dialog = nullptr;     // the dialog extended, checked by its anti-aliasing list being found in it again
+    void* stockAaCombo = nullptr;
+    void* aaCombo = nullptr;
+    void* hdrCombo = nullptr;
+    void* switchCombos[kSwitchCount] = {};
+    std::vector<AaChoice> aaChoices;
+    std::vector<int> aaItemIds;
+    int hdrItemIds[2] = {};
+    int switchItemIds[kSwitchCount][2] = {};
+    // Controls below the stock rows: their y in the resource file's layout, kept so that a layout that is applied again
+    // (a new scheme) moves them from where it put them.
+    struct Moved { void* vpanel; int stockY; };
+    std::vector<Moved> moved;
+    void* dialogVPanel = nullptr;
+    int stockTall = 0, extraTall = 0;
+};
+
+struct State {
+    unsigned char* ui = nullptr;
+    void* ipanel = nullptr;
+    g64gfx::RendererGraphics graphics;
+    std::wstring optionsFile;
+    bool reversedDepthRunning = false;   // as the device was made: the running value passed back on every quality change
+    void (*log)(const char* format, ...) = nullptr;
+    DialogFn origActivate = nullptr, origApplyChanges = nullptr, origResetData = nullptr;
+    SchemeFn origMenuItemScheme = nullptr;
+    Page page;
+    void* refusedDialog = nullptr;       // a dialog whose layout was not the known one: not looked at again
+    struct Slot { void** at; void* stock; void* hook; };
+    Slot slots[4] = {};
+};
+inline State g_state;
+
+template <class F> F At(size_t rva) { return reinterpret_cast<F>(g_state.ui + rva); }
+template <class F> F Virtual(void* object, size_t offset) { return reinterpret_cast<F>((*static_cast<void***>(object))[offset / 8]); }
+template <class F> F PanelCall(size_t slot) { return reinterpret_cast<F>((*static_cast<void***>(g_state.ipanel))[slot]); }
+
+inline void* VPanel(void* panel) { return Virtual<void* (*)(void*)>(panel, 0)(panel); }
+inline void GetPos(void* panel, int& x, int& y) { PanelCall<void (*)(void*, void*, int&, int&)>(IpGetPos)(g_state.ipanel, VPanel(panel), x, y); }
+inline void SetPos(void* vpanel, int x, int y) { PanelCall<void (*)(void*, void*, int, int)>(IpSetPos)(g_state.ipanel, vpanel, x, y); }
+inline void GetSize(void* vpanel, int& wide, int& tall) { PanelCall<void (*)(void*, void*, int&, int&)>(IpGetSize)(g_state.ipanel, vpanel, wide, tall); }
+inline void SetSize(void* vpanel, int wide, int tall) { PanelCall<void (*)(void*, void*, int, int)>(IpSetSize)(g_state.ipanel, vpanel, wide, tall); }
+inline void SetVisible(void* panel, bool visible) { PanelCall<void (*)(void*, void*, bool)>(IpSetVisible)(g_state.ipanel, VPanel(panel), visible); }
+inline void* FindChild(void* panel, const char* name) { return At<FindChildFn>(RvaFindChild)(panel, name, false); }
+
+// Adds an item whose user data carries `packed`; the list copies the data.
+inline int AddItem(void* combo, const char* text, int packed)
+{
+    void* data = At<AllocFn>(RvaKvNew)(KeyValuesBytes);
+    if (!data) return -1;
+    At<KvCtorFn>(RvaKvCtor)(data, "data", kItemKey, packed);
+    const int id = Virtual<int (*)(void*, const char*, void*)>(combo, VtAddItem)(combo, text, data);
+    At<KvDeleteFn>(RvaKvDelete)(data);
+    return id;
+}
+inline void ActivateItem(void* combo, int id) { Virtual<void (*)(void*, int)>(combo, VtActivateItem)(combo, id); }
+// The choice of the combo's active item, or -1.
+inline int ActiveChoice(void* combo)
+{
+    void* data = At<ActiveUserDataFn>(RvaActiveUserData)(combo);
+    const int packed = data ? At<KvGetIntFn>(RvaKvGetInt)(data, kItemKey, -1) : -1;
+    return packed < 0 ? -1 : ItemChoice(packed);
+}
+
+inline void* NewCombo(void* dialog, const char* name)
+{
+    void* memory = At<AllocFn>(RvaOperatorNew)(ComboBytes);
+    return memory ? At<ComboCtorFn>(RvaComboCtor)(memory, dialog, name, kListLines, false, 1) : nullptr;
+}
+inline void* NewLabel(void* dialog, const char* name, const char* text)
+{
+    void* memory = At<AllocFn>(RvaOperatorNew)(LabelBytes);
+    return memory ? At<LabelCtorFn>(RvaLabelCtor)(memory, dialog, name, text, 1) : nullptr;
+}
+
+inline bool OptionOn(const std::vector<gtl::Option>& options, const char* key)
+{
+    for (const gtl::Option& option : options)
+        if (option.key == key) return option.on;
+    return false;
+}
+
+inline std::vector<AaChoice> AaChoices()
+{
+    std::vector<AaChoice> choices;
+    const g64gfx::RendererGraphics& graphics = g_state.graphics;
+    if (graphics.hasAaMethods()) {
+        const int count = graphics.aaMethodCount();
+        for (int method = 0; method < count && choices.size() < 0xFF; ++method) {
+            const char* name = graphics.aaMethodName(method);
+            if (!name || !graphics.aaMethodAvailable(method)) continue;
+            const int cost = graphics.aaMethodCost(method);
+            choices.push_back({ name, method, _stricmp(name, g64gfx::kAaNone) != 0, cost < 0 ? 0 : (cost > 3 ? 3 : cost) });
+        }
+        if (!choices.empty()) return choices;
+    }
+    // A renderer without the method calls has the edge smoothing pass of gfx_aa alone.
+    choices.push_back({ g64gfx::kAaNone, -1, false, static_cast<int>(g64gfx::AaCost::Light) });
+    choices.push_back({ g64gfx::kAaDefault, -1, true, static_cast<int>(g64gfx::AaCost::Light) });
+    return choices;
+}
+
+// Puts the new rows and the moved controls where they belong. Run at every Activate and reset: a scheme change applies the
+// resource file's layout again.
+inline void Layout(Page& page)
+{
+    SetVisible(page.stockAaCombo, false);
+    for (const Page::Moved& control : page.moved) {
+        int x = 0, y = 0;
+        PanelCall<void (*)(void*, void*, int&, int&)>(IpGetPos)(g_state.ipanel, control.vpanel, x, y);
+        SetPos(control.vpanel, x, control.stockY + page.extraTall);
+    }
+    int wide = 0, tall = 0;
+    GetSize(page.dialogVPanel, wide, tall);
+    if (tall < page.stockTall + page.extraTall) SetSize(page.dialogVPanel, wide, page.stockTall + page.extraTall);
+}
+
+// Builds the page's additions once per dialog. False when the stock layout is not the known one (the page stays stock).
+inline bool Extend(void* dialog)
+{
+    Page& page = g_state.page;
+    void* stockAa = *reinterpret_cast<void**>(static_cast<unsigned char*>(dialog) + FieldAaCombo);
+    void* modelDetail = FindChild(dialog, "ModelDetail");
+    void* textureDetail = FindChild(dialog, "TextureDetail");
+    void* shaderDetail = FindChild(dialog, "ShaderDetail");
+    void* motionBlur = FindChild(dialog, "MotionBlur");
+    void* hdr = FindChild(dialog, "HDR");
+    void* modelLabel = FindChild(dialog, "Label3");
+    void* divider = FindChild(dialog, "Divider1");
+    if (!stockAa || !modelDetail || !textureDetail || !shaderDetail || !motionBlur || !hdr || !modelLabel || !divider) {
+        if (g_state.log) g_state.log("video options: the Advanced dialog's layout is not the known one; left stock");
+        return false;
+    }
+    page = Page{};
+    page.dialog = dialog;
+    page.dialogVPanel = VPanel(dialog);
+    int stockWide = 0;
+    GetSize(page.dialogVPanel, stockWide, page.stockTall);
+
+    // The grid of the stock page: three columns, a row every `pitch`, the label `labelAbove` over its list.
+    int column[3] = {}, y = 0, comboY = 0, labelY = 0, hdrY = 0, motionY = 0;
+    GetPos(modelDetail, column[0], comboY);
+    GetPos(textureDetail, column[1], y);
+    GetPos(shaderDetail, column[2], y);
+    GetPos(modelLabel, y, labelY);
+    GetPos(hdr, y, hdrY);
+    GetPos(motionBlur, y, motionY);
+    int comboWide = 0, comboTall = 0;
+    GetSize(VPanel(modelDetail), comboWide, comboTall);
+    const int labelAbove = comboY - labelY, pitch = hdrY - motionY, labelWide = column[1] - column[0] - kLabelGap;
+    if (labelAbove <= 0 || pitch <= comboTall) {
+        if (g_state.log) g_state.log("video options: the Advanced dialog's grid is not the known one; left stock");
+        return false;
+    }
+
+    // Our anti-aliasing list over the stock one, which stays hidden at "None".
+    int aaX = 0, aaY = 0;
+    GetPos(stockAa, aaX, aaY);
+    page.aaCombo = NewCombo(dialog, kAaComboName);
+    if (!page.aaCombo) return false;
+    SetPos(VPanel(page.aaCombo), aaX, aaY);
+    SetSize(VPanel(page.aaCombo), comboWide, comboTall);
+    page.stockAaCombo = stockAa;
+    page.aaChoices = AaChoices();
+    for (size_t i = 0; i < page.aaChoices.size(); i++)
+        page.aaItemIds.push_back(AddItem(page.aaCombo, page.aaChoices[i].name.c_str(), PackItem(static_cast<int>(i), page.aaChoices[i].cost)));
+
+    // The new rows: the two free cells beside the stock HDR list, then full rows under it.
+    struct Cell { int x, comboY; };
+    std::vector<Cell> cells = { { column[1], hdrY }, { column[2], hdrY } };
+    for (int row = 1; cells.size() < kSwitchCount + 1; row++)
+        for (int c = 0; c < 3; c++) cells.push_back({ column[c], hdrY + row * pitch });
+    size_t cell = 0;
+    char name[48];
+    const auto place = [&](void* combo, const char* labelName, const char* text) {
+        const Cell& at = cells[cell++];
+        SetPos(VPanel(combo), at.x, at.comboY);
+        SetSize(VPanel(combo), comboWide, comboTall);
+        if (void* label = NewLabel(dialog, labelName, text)) {
+            SetPos(VPanel(label), at.x, at.comboY - labelAbove);
+            SetSize(VPanel(label), labelWide, comboTall);
+        }
+    };
+    const g64gfx::RendererGraphics& graphics = g_state.graphics;
+    if (graphics.hasHdrOutput() && graphics.hdrSupported()) {
+        page.hdrCombo = NewCombo(dialog, "G64HdrOutput");
+        if (page.hdrCombo) {
+            place(page.hdrCombo, "G64HdrOutputLabel", "HDR output");
+            page.hdrItemIds[0] = AddItem(page.hdrCombo, "#gameui_disabled", PackItem(0, kNoCost));
+            page.hdrItemIds[1] = AddItem(page.hdrCombo, "#gameui_enabled", PackItem(1, kNoCost));
+        }
+    }
+    for (size_t i = 0; i < kSwitchCount; i++) {
+        snprintf(name, sizeof name, "G64Switch%zu", i);
+        void* combo = NewCombo(dialog, name);
+        if (!combo) continue;
+        page.switchCombos[i] = combo;
+        snprintf(name, sizeof name, "G64Switch%zuLabel", i);
+        place(combo, name, kSwitchRows[i].label);
+        page.switchItemIds[i][0] = AddItem(combo, kSwitchRows[i].off, PackItem(0, kNoCost));
+        page.switchItemIds[i][1] = AddItem(combo, kSwitchRows[i].on, PackItem(1, kNoCost));
+    }
+
+    // Everything at or under the stock divider moves down by the rows added under the HDR row.
+    page.extraTall = cells[cell - 1].comboY - hdrY;
+    for (const char* below : { "Divider1", "Label2", "dxinstalledlabel", "Label1", "dxlabel", "D3D9ExLabel", "D3D9Ex", "Label11", "Button1", "Button2" }) {
+        void* control = FindChild(dialog, below);
+        if (!control) continue;
+        int x = 0, controlY = 0;
+        GetPos(control, x, controlY);
+        page.moved.push_back({ VPanel(control), controlY });
+    }
+    Layout(page);
+    if (g_state.log)
+        g_state.log("video options: Advanced dialog extended (%zu anti-aliasing methods, HDR output %s, %zu switches)", page.aaChoices.size(),
+                    page.hdrCombo ? "offered" : "not supported", kSwitchCount);
+    return true;
+}
+
+// True when `dialog` is the dialog extended (a new dialog at the address of a deleted one does not hold our list).
+inline bool Extended(void* dialog)
+{
+    const Page& page = g_state.page;
+    return page.dialog == dialog && page.aaCombo && FindChild(dialog, kAaComboName) == page.aaCombo;
+}
+
+// Shows what the renderer and the options file hold.
+inline void ShowCurrent(Page& page)
+{
+    const std::vector<gtl::Option> options = gtl::ReadOptions(g_state.optionsFile);
+    const g64gfx::RendererGraphics& graphics = g_state.graphics;
+    int current = -1;
+    const int running = graphics.hasAaMethods() ? graphics.getAaMethod() : -1;
+    const bool aaOn = OptionOn(options, "gfx_aa");
+    for (size_t i = 0; i < page.aaChoices.size() && current < 0; i++) {
+        const AaChoice& choice = page.aaChoices[i];
+        if (choice.method >= 0 ? choice.method == running : choice.on == aaOn) current = static_cast<int>(i);
+    }
+    if (current >= 0) ActivateItem(page.aaCombo, page.aaItemIds[current]);
+    if (page.hdrCombo) ActivateItem(page.hdrCombo, page.hdrItemIds[graphics.hdrEnabled() ? 1 : 0]);
+    for (size_t i = 0; i < kSwitchCount; i++)
+        if (page.switchCombos[i]) ActivateItem(page.switchCombos[i], page.switchItemIds[i][OptionOn(options, kSwitchRows[i].key) ? 1 : 0]);
+}
+
+// Applies the page's choices and writes them to the options file.
+inline void ApplyPage(Page& page)
+{
+    const g64gfx::RendererGraphics& graphics = g_state.graphics;
+    std::vector<gtl::Option> options = gtl::ReadOptions(g_state.optionsFile);
+    std::vector<gtl::Option> written;
+    bool switches[kSwitchCount] = {};
+    for (size_t i = 0; i < kSwitchCount; i++) {
+        const int choice = page.switchCombos[i] ? ActiveChoice(page.switchCombos[i]) : -1;
+        switches[i] = choice < 0 ? OptionOn(options, kSwitchRows[i].key) : choice == 1;
+        written.push_back({ kSwitchRows[i].key, switches[i] });
+    }
+    const int aaIndex = ActiveChoice(page.aaCombo);
+    bool aaOn = OptionOn(options, "gfx_aa");
+    if (aaIndex >= 0 && aaIndex < static_cast<int>(page.aaChoices.size())) {
+        const AaChoice& choice = page.aaChoices[aaIndex];
+        aaOn = choice.on;
+        if (choice.method >= 0) {
+            graphics.setAaMethod(choice.method);
+            gtl::WriteOptionValue(g_state.optionsFile, "gfx_aa_method", choice.name);
+        }
+    }
+    written.push_back({ "gfx_aa", aaOn });
+    if (page.hdrCombo) {
+        const bool hdr = ActiveChoice(page.hdrCombo) == 1;
+        graphics.setHdr(hdr);
+        written.push_back({ "gfx_hdr_output", hdr });
+    }
+    const auto on = [&](const char* key) {
+        for (size_t i = 0; i < kSwitchCount; i++)
+            if (!strcmp(kSwitchRows[i].key, key)) return switches[i];
+        return false;
+    };
+    // Reversed depth is read when the device is made: the running value goes back, the new one waits in the file.
+    if (graphics.setImageQuality)
+        graphics.setImageQuality(on("gfx_aniso"), aaOn, on("gfx_mip_bias"), on("gfx_shadow_res"), on("gfx_ssao"), on("gfx_soft_shadows"),
+                                 on("gfx_hdr_tonemap"), g_state.reversedDepthRunning);
+    gtl::WriteOptions(g_state.optionsFile, written);
+}
+
+// ---- the hooks (game thread: vgui calls them)
+inline void HookActivate(void* dialog)
+{
+    if (Extended(dialog)) Layout(g_state.page);
+    else if (g_state.refusedDialog != dialog && !Extend(dialog)) g_state.refusedDialog = dialog;
+    g_state.origActivate(dialog);
+}
+
+inline void HookResetData(void* dialog)
+{
+    g_state.origResetData(dialog);
+    if (!Extended(dialog)) return;
+    Layout(g_state.page);
+    ShowCurrent(g_state.page);
+}
+
+inline void HookApplyChanges(void* dialog)
+{
+    const bool confirmed = static_cast<unsigned char*>(dialog)[FieldUseChanges] != 0;
+    if (confirmed && Extended(dialog)) {
+        ApplyPage(g_state.page);
+        // The hidden stock list writes mat_antialias: none, as the renderer's own method smooths the edges.
+        ActivateItem(*reinterpret_cast<void**>(static_cast<unsigned char*>(dialog) + FieldAaCombo), 0);
+    }
+    g_state.origApplyChanges(dialog);
+}
+
+// Colours the anti-aliasing list's items by cost, after the scheme has given every menu item its colours.
+inline void HookMenuItemScheme(void* item, void* scheme)
+{
+    g_state.origMenuItemScheme(item, scheme);
+    void* data = *reinterpret_cast<void**>(static_cast<unsigned char*>(item) + FieldMenuItemUserData);
+    if (!data) return;
+    const int packed = At<KvGetIntFn>(RvaKvGetInt)(data, kItemKey, -1);
+    const int cost = packed < 0 ? kNoCost : ItemCost(packed);
+    if (cost < 0 || cost > 3) return;
+    Virtual<void (*)(void*, uint32_t, uint32_t)>(item, VtSetDefaultColor)(item, kItemTextColour, kCostColour[cost]);
+    Virtual<void (*)(void*, uint32_t, uint32_t)>(item, VtSetArmedColor)(item, kItemTextColour, kCostArmedColour[cost]);
+}
+
+// ---- installing
+inline bool Swap(void** at, void* value)
+{
+    DWORD old;
+    if (!VirtualProtect(at, sizeof *at, PAGE_READWRITE, &old)) return false;
+    InterlockedExchangePointer(at, value);
+    VirtualProtect(at, sizeof *at, old, &old);
+    return true;
+}
+
+// nullptr when GameUI.dll is the known build and none of the slots is changed.
+inline const char* Check(unsigned char* ui)
+{
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(ui);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ui + dos->e_lfanew);
+    if (nt->OptionalHeader.SizeOfImage != kImageSize || nt->FileHeader.TimeDateStamp != kTimeStamp) return "GameUI.dll is not the known build";
+    for (const Code& code : KnownCode)
+        if (memcmp(ui + code.rva, code.bytes, sizeof code.bytes)) return "a GameUI.dll function differs from the known build";
+    auto dialogVt = reinterpret_cast<unsigned char**>(ui + RvaDialogVt);
+    if (dialogVt[SlotActivate] != ui + RvaActivate || dialogVt[SlotApplyChanges] != ui + RvaApplyChanges || dialogVt[SlotResetData] != ui + RvaResetData)
+        return "the Advanced video dialog's functions differ from the known build (or are already hooked)";
+    if (reinterpret_cast<unsigned char**>(ui + RvaMenuItemVt)[SlotMenuItemScheme] != ui + RvaMenuItemScheme)
+        return "the menu item's functions differ from the known build (or are already hooked)";
+    return nullptr;
+}
+
+inline void Remove()
+{
+    for (State::Slot& slot : g_state.slots)
+        if (slot.at && *slot.at == slot.hook) Swap(slot.at, slot.stock);
+}
+
+// Any thread, once GameUI.dll and the renderer are loaded. `renderer` is g64render.dll; `optionsFile` the product's options.
+inline const char* Install(HMODULE gameUi, HMODULE renderer, const std::wstring& optionsFile, void (*log)(const char* format, ...))
+{
+    auto ui = reinterpret_cast<unsigned char*>(gameUi);
+    if (!ui || !renderer) return "GameUI.dll or g64render.dll is not loaded";
+    if (const char* why = Check(ui)) return why;
+    HMODULE vgui = GetModuleHandleW(L"vgui2.dll");
+    auto create = vgui ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(vgui, "CreateInterface")) : nullptr;
+    void* ipanel = create ? create("VGUI_Panel009", nullptr) : nullptr;
+    if (!ipanel) return "vgui2.dll has no VGUI_Panel009";
+    State& s = g_state;
+    s.ui = ui;
+    s.ipanel = ipanel;
+    s.graphics = g64gfx::ResolveRendererGraphics(renderer);
+    s.optionsFile = optionsFile;
+    s.reversedDepthRunning = OptionOn(gtl::ReadOptions(optionsFile), "gfx_reversed_z");
+    s.log = log;
+    s.origActivate = At<DialogFn>(RvaActivate);
+    s.origApplyChanges = At<DialogFn>(RvaApplyChanges);
+    s.origResetData = At<DialogFn>(RvaResetData);
+    s.origMenuItemScheme = At<SchemeFn>(RvaMenuItemScheme);
+    auto dialogVt = reinterpret_cast<void**>(ui + RvaDialogVt);
+    s.slots[0] = { dialogVt + SlotActivate, ui + RvaActivate, reinterpret_cast<void*>(&HookActivate) };
+    s.slots[1] = { dialogVt + SlotApplyChanges, ui + RvaApplyChanges, reinterpret_cast<void*>(&HookApplyChanges) };
+    s.slots[2] = { dialogVt + SlotResetData, ui + RvaResetData, reinterpret_cast<void*>(&HookResetData) };
+    s.slots[3] = { reinterpret_cast<void**>(ui + RvaMenuItemVt) + SlotMenuItemScheme, ui + RvaMenuItemScheme, reinterpret_cast<void*>(&HookMenuItemScheme) };
+    for (const State::Slot& slot : s.slots)
+        if (!Swap(slot.at, slot.hook)) { Remove(); return "could not write a pointer"; }
+    return nullptr;
+}
+
+}   // namespace gameui_video

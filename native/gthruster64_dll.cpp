@@ -28,6 +28,7 @@
 #include "core/g64core.h"
 #include "bigalloc.h"
 #include "loadscreen.h"
+#include "gameui_video.h"
 #include "engine/load.h"
 #include "engine/loadsites.h"
 #include "readahead.h"
@@ -3099,6 +3100,11 @@ static void PatchVideoLabels()
         done++;
     }
     Log("video labels: %d of 3 show Direct3D 12", done);
+    // The Advanced video options get the renderer's anti-aliasing methods and image quality switches (gameui_video.h).
+    wchar_t options[MAX_PATH];
+    swprintf_s(options, L"%sgthruster-options.txt", g_dir);
+    if (const char* why = gameui_video::Install(ui, GetModuleHandleW(L"g64render.dll"), options, Log)) Log("video options: stock (%s)", why);
+    else Log("video options: the Advanced dialog offers the renderer's settings");
 }
 // Rewrites the labels once, on a thread of its own (it waits for GameUI.dll). Two renderers can ask: the D3D12 shader
 // API inside GMod's material system, or our materialsystem.dll, with which shaderapidx9.dll is never loaded.
