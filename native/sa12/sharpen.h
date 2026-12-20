@@ -35,11 +35,12 @@ public:
     const std::string& Error() const { return fx.error; }
 
     // Sharpens the current back buffer, which ends in the render target state. Binds its own descriptor heap,
-    // root signature and targets, so the caller must set its own again.
+    // root signature and targets, so the caller must set its own again. False with Error() empty: the pass is still
+    // being made (PassMaker) and the frame goes without.
     bool Apply(Frame& f, Retire& retire)
     {
-        if (!fx.error.empty()) return false;
-        if (!fx.Made() && !Create(f.dev.Get())) return false;
+        if (!maker.Ready(f.dev.Get(), fx, MakePasses)) return false;
+        if (!srvHeap && !MakeHeap(f.dev.Get())) return false;
         if (width != f.width || height != f.height)
             if (!MakeCopy(f, retire)) return false;
         ID3D12GraphicsCommandList* l = f.List();
@@ -59,7 +60,7 @@ public:
 
     void Release()
     {
-        fx.Release();
+        maker.Release(); fx.Release();
         srvHeap.Reset(); copy.Reset();
         width = height = 0;
     }
@@ -69,11 +70,12 @@ private:
     static constexpr DXGI_FORMAT BackFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 
     FullscreenPasses fx;
+    PassMaker maker;
     ComPtr<ID3D12DescriptorHeap> srvHeap;
     ComPtr<ID3D12Resource> copy;        // the back buffer's copy, in the shader resource state between frames
     UINT width = 0, height = 0;
 
-    bool Create(ID3D12Device* dev)
+    static bool MakePasses(ID3D12Device* dev, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
         source += R"hlsl(
@@ -99,7 +101,10 @@ float4 psSharpen(float4 pos : SV_Position) : SV_Target
     return float4(saturate(sharpened), centre.a);
 }
 )hlsl";
-        if (!fx.Init(dev, source.c_str(), 1, "sharpening") || !fx.AddPass(dev, Sharpen, "psSharpen", BackFormat, PassBlend::Replace)) return false;
+        return fx.Init(dev, source.c_str(), 1, "sharpening") && fx.AddPass(dev, Sharpen, "psSharpen", BackFormat, PassBlend::Replace);
+    }
+    bool MakeHeap(ID3D12Device* dev)
+    {
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return fx.Fail("descriptor heap not made");
         return true;

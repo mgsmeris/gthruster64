@@ -1,8 +1,9 @@
 """Extracts every Direct3D 9 shader GMod ships, for the shader translator's tests.
 
-Reads the game's VPK archives (and loose files) for shaders/fxc/*.vcs, unpacks each VCS
+Reads the game's VPK archives (and loose files) for shaders/*/*.vcs, unpacks each VCS
 (versions 5 and 6: static combo records, then blocks that are raw, bzip2 or LZMA, each a
-run of {combo id, size, bytecode}) and writes every distinct bytecode once:
+run of {combo id, size, bytecode}; version 4, the shader model 1 files in shaders/psh and
+shaders/vsh: an {offset, size} entry per combo) and writes every distinct bytecode once:
 
     <out>/<sha1>.bin           the shader token stream as CreateVertexShader/PixelShader get it
     <out>/index.txt            sha1  kind  version  file  combos-using-it
@@ -79,6 +80,16 @@ def lzma_valve(buf):
 def vcs_shaders(blob):
     """Yields (combo id, bytecode) of every combo in a VCS file."""
     ver, total, dyn, flags, centroid, nstatic, crc = struct.unpack_from('<iiiIIII', blob, 0)
+    if ver == 4:
+        # shaders/psh and shaders/vsh (shader model 1): a {offset, size} entry per combo, offset -1
+        # for a skipped one; the field at 24 is the size of a diff reference, which none ship
+        if nstatic:
+            raise ValueError('VCS version 4 with a diff reference')
+        for cid in range(total):
+            off, size = struct.unpack_from('<ii', blob, 28 + 8 * cid)
+            if off >= 0 and size > 0:
+                yield cid // dyn, cid, blob[off:off + size]
+        return
     if ver not in (5, 6):
         raise ValueError('VCS version %d' % ver)
     recs = [struct.unpack_from('<II', blob, 28 + 8 * i) for i in range(nstatic)]

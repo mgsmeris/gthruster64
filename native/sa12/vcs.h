@@ -3,6 +3,10 @@
 // static combo a run of blocks, each LZMA-compressed (Valve's header) or stored, holding
 // {dynamic combo id, size, bytecode} entries. Format from the reference loader
 // (materialsystem/shaderapidx9/vertexshaderdx8.cpp, public/materialsystem/shader_vcs_version.h).
+// Version 4 (the assembled shader model 1 files in shaders/psh and shaders/vsh): the same header
+// with a diff reference size where the static combo count is, then an {offset, size} entry per
+// combo (offset -1: skipped) and the bytecode. Stock reads a diff reference of that size first;
+// no shipped file has one, so a file with one is refused.
 #pragma once
 #include <cstdint>
 #include <cstdlib>
@@ -29,7 +33,14 @@ public:
         data = std::move(bytes);
         if (data.size() < sizeof h) return Fail("shorter than the header");
         memcpy(&h, data.data(), sizeof h);
-        if (h.version < 5 || h.version > 6) return Fail("not a version 5 or 6 file");
+        if (h.version < 4 || h.version > 6) return Fail("not a version 4, 5 or 6 file");
+        if (h.version == 4)
+        {
+            if (h.numStatic) return Fail("version 4 file with a diff reference");
+            if (h.dynamicCombos <= 0 || h.totalCombos <= 0) return Fail("no combos");
+            if (sizeof h + size_t(h.totalCombos) * 8 > data.size()) return Fail("combo entries past the end");
+            return true;
+        }
         if (h.dynamicCombos <= 0 || !h.numStatic) return Fail("no combos");
         size_t p = sizeof h;
         if (p + size_t(h.numStatic) * 8 > data.size()) return Fail("records past the end");
@@ -57,6 +68,7 @@ public:
     bool Combos(uint32_t staticIndex, std::vector<std::vector<uint8_t>>& out)
     {
         out.assign(size_t(h.dynamicCombos), {});
+        if (h.version == 4) return CombosV4(staticIndex, out);
         uint32_t id = staticIndex / uint32_t(h.dynamicCombos);
         int a = Search(alias.data(), alias.size(), id);
         if (a >= 0) id = alias[size_t(a)].offset;   // the combo it is the same as
@@ -98,6 +110,21 @@ private:
     std::vector<Record> recs, alias;
 
     bool Fail(const char* why) { error = why; return false; }
+
+    // Version 4: the entries of combos staticIndex .. staticIndex + dynamicCombos - 1.
+    bool CombosV4(uint32_t staticIndex, std::vector<std::vector<uint8_t>>& out)
+    {
+        if (uint64_t(staticIndex) + uint64_t(h.dynamicCombos) > uint64_t(h.totalCombos)) return Fail("static combo not in the file");
+        for (size_t d = 0; d < out.size(); d++)
+        {
+            int32_t entry[2];   // offset, size
+            memcpy(entry, &data[sizeof h + (size_t(staticIndex) + d) * 8], sizeof entry);
+            if (entry[0] < 0 || entry[1] <= 0) continue;
+            if (size_t(entry[0]) + size_t(entry[1]) > data.size()) return Fail("bytecode past the end");
+            out[d].assign(&data[size_t(entry[0])], &data[size_t(entry[0])] + entry[1]);
+        }
+        return true;
+    }
 
     // The reference's binary search over records sorted by id.
     static int Search(const Record* r, size_t n, uint32_t id)

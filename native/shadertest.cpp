@@ -2,12 +2,13 @@
 //
 // Every shader of the corpus (shadercorpus.py: the bytecode GMod ships) is translated to
 // HLSL and compiled with the system d3dcompiler_47.dll to vs_5_0 / ps_5_0, on all cores.
+// ps 1.x shaders are compiled with each texture type on every stage.
 // Failures are grouped by reason, with one example each.
 //
 //   shadertest <corpus folder> [step]     step N: every Nth shader (default 1: all)
 //   shadertest <corpus folder> --show <sha1> [alpha] [fog] [shadowmask]
 //
-// Exit code 0 when every shader of models 2.0-3.0 translates and compiles.
+// Exit code 0 when every shader (models 1.1-3.0) translates and compiles.
 #include <windows.h>
 #include <d3dcompiler.h>
 #include <atomic>
@@ -111,7 +112,7 @@ int main(int argc, char** argv)
     }
     if (all.empty()) { printf("FAIL: empty corpus\n"); return 1; }
 
-    std::atomic<size_t> next{ 0 }, ok{ 0 }, skipped{ 0 };
+    std::atomic<size_t> next{ 0 }, ok{ 0 };
     std::mutex mu;
     std::map<std::string, std::pair<int, std::string>> fails;   // reason -> count, example
     std::map<std::string, std::pair<int, int>> byModel;         // model -> ok, total
@@ -124,15 +125,25 @@ int main(int argc, char** argv)
             if (i >= all.size()) return;
             const Entry& e = all[i];
             std::string model = e.kind + e.ver;
-            if (e.ver[0] == '1') { skipped++; continue; }   // shader model 1: not used by GMod's DX9 path
             std::vector<uint32_t> code;
             std::string why = ReadFileAll(dir + "/" + e.sha + ".bin", code) ? One(code, o) : "unreadable";
+            if (why.empty() && e.kind == "ps" && e.ver[0] == '1')
+            {
+                // ps 1.x take the texture type from the bound texture: every stage a cube, then a volume
+                sm3::Options typed = o;
+                for (uint32_t type : { uint32_t(sm3::Sm1TextureCube), uint32_t(sm3::Sm1TextureVolume) })
+                {
+                    typed.sm1Textures = 0;
+                    for (int s = 0; s < sm3::Sm1Stages; s++) typed.sm1Textures |= sm3::Sm1TextureBits(s, type);
+                    if (why.empty()) why = One(code, typed);
+                }
+            }
             std::lock_guard<std::mutex> g(mu);
             auto& m = byModel[model];
             m.second++;
             if (why.empty()) { ok++; m.first++; }
             else { auto& f = fails[why]; if (!f.first++) f.second = e.sha + " (" + e.file + ")"; }
-            size_t done = ok + skipped;
+            size_t done = ok;
             for (auto& [k, v] : fails) done += v.first;
             if (done % 5000 == 0) printf("  %zu / %zu\n", done, all.size());
         }
@@ -144,9 +155,8 @@ int main(int argc, char** argv)
     for (auto& t : th) t.join();
     double secs = (GetTickCount64() - t0) / 1000.0;
 
-    size_t failed = all.size() - ok - skipped;
-    printf("shader translator: %zu of %zu shaders compile (%zu failed, %zu shader model 1 skipped), %.0f s\n",
-           ok.load(), all.size() - skipped, failed, skipped.load(), secs);
+    size_t failed = all.size() - ok;
+    printf("shader translator: %zu of %zu shaders compile (%zu failed), %.0f s\n", ok.load(), all.size(), failed, secs);
     for (auto& [m, v] : byModel) printf("  %-6s %d / %d\n", m.c_str(), v.first, v.second);
     std::vector<std::pair<int, std::string>> order;
     for (auto& [k, v] : fails) order.push_back({ v.first, k });

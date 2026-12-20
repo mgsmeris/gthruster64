@@ -428,7 +428,7 @@ int main(int argc, char** argv)
             b.Prefetch("screenspaceeffect_vs20", 0, false, o);
             until = GetTickCount64() + 120000;
             while (!b.Idle() && GetTickCount64() < until) Sleep(5);
-            int n = b.DynamicCount("screenspaceeffect_vs20", 0), ready = 0, exist = 0;
+            int n = b.DynamicCount("screenspaceeffect_vs20", false, 0), ready = 0, exist = 0;
             for (int i = 0; i < n; i++) { int k = b.Ready("screenspaceeffect_vs20", 0, i, false, o); if (k >= 0) exist++; if (k == 1) ready++; }
             snprintf(d, sizeof d, "%d of %d combos ready, %llu prefetched", ready, exist, (unsigned long long)b.prefetched.load());
             Check(exist > 0 && ready == exist && b.prefetched == uint64_t(exist), "Prefetch makes a static combo's combos in the background", d);
@@ -500,7 +500,7 @@ int main(int argc, char** argv)
             sm3::Options vo{}, po{};
             const char* files[2] = { "lightmappedgeneric_vs20", "lightmappedgeneric_ps20b" };
             for (int k = 0; k < 2; k++)
-                for (int i = 0, n = sm->DynamicCount(files[k], 0); i < n; i++)
+                for (int i = 0, n = sm->DynamicCount(files[k], k == 1, 0); i < n; i++)
                 {
                     int r = sm->Ready(files[k], 0, i, k == 1, k ? po : vo);
                     if (r >= 0) exist++;
@@ -1360,7 +1360,7 @@ int main(int argc, char** argv)
                     std::vector<StateSnapshot_t> snaps; std::vector<std::string> names;
                     for (const Pass& q : passes)
                     {
-                        if (!sm2->Has(q.vs) || (q.ps && !sm2->Has(q.ps))) { printf("  (not in this game: %s)\n", q.vs); continue; }
+                        if (!sm2->Has(q.vs, false) || (q.ps && !sm2->Has(q.ps, true))) { printf("  (not in this game: %s)\n", q.vs); continue; }
                         shadow->SetDefaultState();
                         if (!q.ps) { shadow->EnableColorWrites(false); shadow->EnableAlphaWrites(false); }
                         shadow->SetVertexShader(q.vs, q.vsStatic);

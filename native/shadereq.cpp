@@ -5,12 +5,16 @@
 // from the translation. Both get the same vertex data, interpolants, constants (float, int,
 // bool) and textures (2D and volume bilinear, so a last-bit coordinate difference cannot flip a texel;
 // cubes point sampled, as D3D11/12 filter across cube faces and D3D9 does not). The vertex shaders that feed them
-// are themselves D3D9 bytecode (vs_2_0 for ps 2.x, vs_3_0 for ps 3.0) going through the
+// are themselves D3D9 bytecode (vs_2_0 for ps 1.x and 2.x, vs_3_0 for ps 3.0) going through the
 // translator for the Direct3D 11 side, so vertex translation is checked too.
 //
 // A shader matches when at least 99% of its pixels agree within 1e-3 (relative above 1),
 // NaN against NaN counting as equal. Disagreements are listed with their worst pixel.
-// One-feature cases (interpolants, colours, constants, 2D and cube textures, maths) run first.
+// One-feature cases (interpolants, colours, constants, 2D and cube textures, maths) run first,
+// then hand-assembled shader model 1 cases for what the corpus lacks (co-issue, result scales,
+// the texture addressing ops, bem, vs 1.1 address register and expp/logp). Every ps 1.x
+// shader of the corpus also runs with constants in [-2, 2], past the range ps 1.x clamps to;
+// stages its texm3x3tex/spec/vspec sample are cubes.
 //
 //   shadereq <corpus folder> [count] [--signed]   count: how many pixel shaders (default 2000)
 //   shadereq <corpus folder> --one <sha1>          one shader, with the D3D11 debug layer
@@ -141,7 +145,7 @@ static bool Setup(Fixture& f, HWND wnd, std::string& why)
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.ByteWidth = 256 * 16 + 256 + 16; f.d11->CreateBuffer(&bd, nullptr, &f.cbVs);
     bd.ByteWidth = 224 * 16 + 256 + 16; f.d11->CreateBuffer(&bd, nullptr, &f.cbPs);
-    bd.ByteWidth = 10 * 16; f.d11->CreateBuffer(&bd, nullptr, &f.cbFixed);
+    bd.ByteWidth = 16 * 16; f.d11->CreateBuffer(&bd, nullptr, &f.cbFixed);
     D3D11_SAMPLER_DESC smd{}; smd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT; smd.AddressU = smd.AddressV = smd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP; smd.MaxLOD = D3D11_FLOAT32_MAX;
     f.d11->CreateSamplerState(&smd, &f.smp);
     smd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
@@ -177,11 +181,16 @@ static bool Close(float a, float b)
     return d <= 1e-3f * m;
 }
 
-static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k, const std::vector<Tex>& texs)
+// The bump environment matrix of every stage, (m00, m01, m10, m11): D3D9 texture stage states, D9Fixed's dx_bumpenv.
+static const float BumpEnv[4] = { 0.06f, -0.03f, 0.04f, 0.05f };
+
+// vs: a vertex shader to draw with instead of the fixture's (D3D9 tokens, input: one float4 position).
+static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k, const std::vector<Tex>& texs,
+                  const sm3::Options& options = {}, const std::vector<uint32_t>* vs = nullptr)
 {
     Result r;
     std::string hlsl, err; sm3::Info info;
-    if (!sm3::Translate(code.data(), code.size(), {}, hlsl, info, err)) { r.why = "translate: " + err; return r; }
+    if (!sm3::Translate(code.data(), code.size(), options, hlsl, info, err)) { r.why = "translate: " + err; return r; }
     auto bc = Compile(hlsl, "ps_5_0", &err);
     if (bc.empty()) { r.why = "compile: " + err.substr(0, err.find('\n')); return r; }
     int v = info.major >= 3 ? 1 : 0;
@@ -189,6 +198,24 @@ static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k
     if (FAILED(f.d9->CreatePixelShader(reinterpret_cast<const DWORD*>(code.data()), &ps9))) { r.why = "Direct3D 9 refused the shader"; return r; }
     ID3D11PixelShader* ps11 = nullptr;
     f.d11->CreatePixelShader(bc.data(), bc.size(), nullptr, &ps11);
+    IDirect3DVertexShader9* vs9 = f.vs9[v];
+    ID3D11VertexShader* vs11 = f.vs11[v];
+    ID3D11InputLayout* il = f.il[v];
+    if (vs)
+    {
+        std::string vh; sm3::Info vi;
+        if (!sm3::Translate(vs->data(), vs->size(), {}, vh, vi, err)) { r.why = "translate vertex shader: " + err; ps9->Release(); ps11->Release(); return r; }
+        auto vbc = Compile(vh, "vs_5_0", &err);
+        if (vbc.empty() || FAILED(f.d9->CreateVertexShader(reinterpret_cast<const DWORD*>(vs->data()), &vs9)))
+        {
+            r.why = vbc.empty() ? "compile vertex shader: " + err.substr(0, err.find('\n')) : "Direct3D 9 refused the vertex shader";
+            ps9->Release(); ps11->Release();
+            return r;
+        }
+        f.d11->CreateVertexShader(vbc.data(), vbc.size(), nullptr, &vs11);
+        D3D11_INPUT_ELEMENT_DESC ie{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+        f.d11->CreateInputLayout(&ie, 1, vbc.data(), vbc.size(), &il);
+    }
 
     // textures
     std::vector<IDirect3DBaseTexture9*> t9(16, nullptr);
@@ -244,7 +271,7 @@ static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k
     f.d9->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE); f.d9->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     f.d9->SetRenderState(D3DRS_FOGENABLE, FALSE); f.d9->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
     f.d9->SetVertexDeclaration(f.decl9); f.d9->SetStreamSource(0, f.vb9, 0, 16);
-    f.d9->SetVertexShader(f.vs9[v]); f.d9->SetPixelShader(ps9);
+    f.d9->SetVertexShader(vs9); f.d9->SetPixelShader(ps9);
     f.d9->SetVertexShaderConstantF(0, &k.vs[0][0], 256);
     f.d9->SetPixelShaderConstantF(0, &k.ps[0][0], 224);
     f.d9->SetPixelShaderConstantI(0, &k.ints[0][0], 16);
@@ -257,6 +284,11 @@ static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k
         f.d9->SetSamplerState(s, D3DSAMP_MINFILTER, ft); f.d9->SetSamplerState(s, D3DSAMP_MAGFILTER, ft); f.d9->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
         for (auto a : { D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_ADDRESSW }) f.d9->SetSamplerState(s, a, D3DTADDRESS_WRAP);
         f.d9->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
+        if (s < 8)
+        {
+            const D3DTEXTURESTAGESTATETYPE bump[4] = { D3DTSS_BUMPENVMAT00, D3DTSS_BUMPENVMAT01, D3DTSS_BUMPENVMAT10, D3DTSS_BUMPENVMAT11 };
+            for (int e = 0; e < 4; e++) { DWORD bits; memcpy(&bits, &BumpEnv[e], 4); f.d9->SetTextureStageState(DWORD(s), bump[e], bits); }
+        }
     }
     f.d9->DrawPrimitive(D3DPT_TRIANGLELIST, 0, 2);
     f.d9->EndScene();
@@ -268,7 +300,8 @@ static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k
     struct { int ci[16][4]; uint32_t cb; uint32_t pad[3]; float c[224][4]; } cps{};
     memcpy(cps.c, k.ps, sizeof k.ps); memcpy(cps.ci, k.ints, sizeof k.ints);
     for (int i = 0; i < 16; i++) if (k.bools[i]) cps.cb |= 1u << i;
-    float fixed[10][4] = { { 1.0f / W, -1.0f / W, 0, 0 } };   // dx_halfpixel: +1/width, -1/height
+    float fixed[16][4] = { { 1.0f / W, -1.0f / W, 0, 0 } };   // dx_halfpixel: +1/width, -1/height
+    for (int s = 0; s < 6; s++) memcpy(fixed[10 + s], BumpEnv, sizeof BumpEnv);   // dx_bumpenv
     f.ctx->UpdateSubresource(f.cbVs, 0, nullptr, &cvs, 0, 0);
     f.ctx->UpdateSubresource(f.cbPs, 0, nullptr, &cps, 0, 0);
     f.ctx->UpdateSubresource(f.cbFixed, 0, nullptr, fixed, 0, 0);
@@ -276,9 +309,9 @@ static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k
     f.ctx->ClearRenderTargetView(f.rtv, clear);
     f.ctx->OMSetRenderTargets(1, &f.rtv, nullptr);
     D3D11_VIEWPORT vp{ 0, 0, W, W, 0, 1 }; f.ctx->RSSetViewports(1, &vp);
-    f.ctx->IASetInputLayout(f.il[v]); f.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    f.ctx->IASetInputLayout(il); f.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     UINT stride = 16, off = 0; f.ctx->IASetVertexBuffers(0, 1, &f.vb11, &stride, &off);
-    f.ctx->VSSetShader(f.vs11[v], nullptr, 0); f.ctx->PSSetShader(ps11, nullptr, 0);
+    f.ctx->VSSetShader(vs11, nullptr, 0); f.ctx->PSSetShader(ps11, nullptr, 0);
     ID3D11Buffer* vcb[3] = { f.cbVs, nullptr, f.cbFixed }; f.ctx->VSSetConstantBuffers(0, 3, vcb);
     ID3D11Buffer* pcb[3] = { nullptr, f.cbPs, f.cbFixed }; f.ctx->PSSetConstantBuffers(0, 3, pcb);
     f.ctx->PSSetShaderResources(0, 16, t11.data());
@@ -307,6 +340,7 @@ static Result Run(Fixture& f, const std::vector<uint32_t>& code, const Consts& k
     for (auto t : t9) if (t) t->Release();
     for (auto t : t11) if (t) t->Release();
     ps9->Release(); ps11->Release();
+    if (vs) { vs9->Release(); vs11->Release(); il->Release(); }
     f.d9->SetPixelShader(nullptr);
     r.ran = true;
     return r;
@@ -366,6 +400,106 @@ static int Probe(Fixture& f, const std::vector<uint32_t>& code, const Consts& k,
     return 0;
 }
 
+// ---- shader model 1
+
+// Options of a ps 1.x shader: the stages its texm3x3tex/spec/vspec sample are cubes (as the
+// game binds them, environment maps), the rest 2D. Model 1 tokens carry no length: instruction
+// tokens have bit 31 clear, operand tokens set, so only def's four literals need skipping.
+static sm3::Options Sm1Options(const std::vector<uint32_t>& code)
+{
+    sm3::Options o;
+    if (code.empty() || (code[0] & 0xFFFFFF00) != 0xFFFF0100) return o;
+    for (size_t i = 1; i < code.size() && code[i] != 0x0000FFFF; i++)
+    {
+        const uint32_t t = code[i], op = t & 0xFFFF;
+        if (op == 0xFFFE) { i += (t >> 16) & 0x7FFF; continue; }
+        if (t & 0x80000000) continue;
+        if (op == 81) { i += 5; continue; }   // def
+        if ((op == 74 || op == 76 || op == 77) && i + 1 < code.size()) o.sm1Textures |= sm3::Sm1TextureBits(int(code[i + 1] & 7), sm3::Sm1TextureCube);
+    }
+    return o;
+}
+
+static uint32_t Dst(uint32_t type, uint32_t num, uint32_t mask = 0xF, uint32_t shift = 0, bool sat = false)
+{
+    return 0x80000000 | (type & 7) << 28 | (type >> 3 & 3) << 11 | mask << 16 | (sat ? 1u << 20 : 0) | shift << 24 | num;
+}
+static uint32_t Src(uint32_t type, uint32_t num, uint32_t swz = 0xE4, uint32_t mod = 0)
+{
+    return 0x80000000 | (type & 7) << 28 | (type >> 3 & 3) << 11 | mod << 24 | swz << 16 | num;
+}
+static uint32_t Lit(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+
+struct Sm1Case { std::string name; std::vector<uint32_t> ps, vs; };
+
+// Hand-assembled cases for what the corpus does not cover. r = 0, v = 1, c = 2, t = 3 (ps) / a0 (vs).
+static std::vector<Sm1Case> Sm1Cases()
+{
+    enum : uint32_t { R = 0, V = 1, C = 2, T = 3, ROut = 4, AttrOut = 5, TexOut = 6 };
+    enum : uint32_t { Mov = 1, Add = 2, Mad = 4, Mul = 5, Dp3 = 8, Expp = 78, Logp = 79, Cnd = 80, Def = 81, Dcl = 31,
+                      TexCoord = 64, Tex = 66, TexBem = 67, Reg2Ar = 69, M3x2Pad = 71, M3x2Tex = 72, M3x3Pad = 73, M3x3Spec = 76,
+                      Dp3Tex = 83, M3x3 = 86, Bem = 89, Phase = 0xFFFD, End = 0xFFFF };
+    const uint32_t Coissue = 1u << 30, Alpha = 0xFF, Blue = 0xAA, Bx2 = 4, Neg = 1, Dw = 10, Xyw = 0xF4;
+    const uint32_t ps11 = 0xFFFF0101, ps12 = 0xFFFF0102, ps14 = 0xFFFF0104;
+    std::vector<Sm1Case> c;
+    c.push_back({ "co-issue reads before the pair writes", { ps11,
+        Mov, Dst(R, 0), Src(C, 1),
+        Mul, Dst(R, 0, 7), Src(C, 2), Src(C, 3),
+        Coissue | Add, Dst(R, 0, 8), Src(R, 0, Blue), Src(C, 4), End } });
+    c.push_back({ "cnd, _x4, _d2, _bx2, negate", { ps11,
+        Tex, Dst(T, 0),
+        Mul, Dst(R, 1, 0xF, 2), Src(T, 0), Src(C, 1),
+        Mov, Dst(R, 0), Src(T, 0),
+        Cnd, Dst(R, 1), Src(R, 0, Alpha), Src(R, 1), Src(T, 0, 0xE4, Neg),
+        Add, Dst(R, 0, 0xF, 15), Src(R, 1), Src(T, 0, 0xE4, Bx2), End } });
+    c.push_back({ "texcoord saturates, def clamps", { ps11,
+        Def, Dst(C, 6), Lit(1.75f), Lit(-1.5f), Lit(0.5f), Lit(0.25f),
+        TexCoord, Dst(T, 1),
+        Mad, Dst(R, 0), Src(T, 1), Src(C, 6), Src(C, 6), End } });
+    c.push_back({ "texbem", { ps11, Tex, Dst(T, 0), TexBem, Dst(T, 1), Src(T, 0), Mov, Dst(R, 0), Src(T, 1), End } });
+    c.push_back({ "texreg2ar", { ps11, Tex, Dst(T, 0), Reg2Ar, Dst(T, 1), Src(T, 0), Mov, Dst(R, 0), Src(T, 1), End } });
+    c.push_back({ "texm3x2pad, texm3x2tex", { ps11,
+        Tex, Dst(T, 0), M3x2Pad, Dst(T, 1), Src(T, 0, 0xE4, Bx2), M3x2Tex, Dst(T, 2), Src(T, 0, 0xE4, Bx2), Mov, Dst(R, 0), Src(T, 2), End } });
+    c.push_back({ "texm3x3spec (cube)", { ps11,
+        Tex, Dst(T, 0), M3x3Pad, Dst(T, 1), Src(T, 0, 0xE4, Bx2), M3x3Pad, Dst(T, 2), Src(T, 0, 0xE4, Bx2),
+        M3x3Spec, Dst(T, 3), Src(T, 0, 0xE4, Bx2), Src(C, 5), Mov, Dst(R, 0), Src(T, 3), End } });
+    c.push_back({ "texm3x3, texdp3tex (ps 1.2)", { ps12,
+        Tex, Dst(T, 0), M3x3Pad, Dst(T, 1), Src(T, 0), M3x3Pad, Dst(T, 2), Src(T, 0), M3x3, Dst(T, 3), Src(T, 0),
+        Mul, Dst(R, 0), Src(T, 3), Src(C, 1), Mov, Dst(R, 0, 8), Src(T, 3, Blue), End } });
+    c.push_back({ "texdp3tex (ps 1.2)", { ps12, Tex, Dst(T, 0), Dp3Tex, Dst(T, 1), Src(T, 0), Mov, Dst(R, 0), Src(T, 1), End } });
+    c.push_back({ "ps 1.4 texcrd, texld _dw, bem, phase, dependent texld, _x8", { ps14,
+        TexCoord, Dst(R, 0, 7), Src(T, 0),
+        Tex, Dst(R, 1), Src(T, 1, Xyw, Dw),
+        Bem, Dst(R, 0, 3), Src(R, 0), Src(R, 1),
+        Phase,
+        Tex, Dst(R, 0), Src(R, 0),
+        Mul, Dst(R, 2, 7, 3), Src(R, 1), Src(C, 3),
+        Mad, Dst(R, 0, 7, 0, true), Src(R, 0), Src(V, 0), Src(R, 2),
+        Mov, Dst(R, 0, 8), Src(C, 3), End } });
+    c.push_back({ "ps 1.4 dp3, cnd per component, _x2 source", { ps14,
+        Tex, Dst(R, 3), Src(T, 2),
+        Dp3, Dst(R, 1), Src(R, 3, 0xE4, Bx2), Src(C, 2),
+        Cnd, Dst(R, 0), Src(R, 3), Src(R, 1), Src(R, 3, 0xE4, 7), End } });
+    // vs 1.1 into a ps 1.4 that outputs a quarter of its first texture coordinate set (texcrd does not clamp)
+    const std::vector<uint32_t> showT0 = { ps14, TexCoord, Dst(R, 0, 7), Src(T, 0), Mov, Dst(R, 0, 7, 14), Src(R, 0), Mov, Dst(R, 0, 8), Src(C, 3), End };
+    const uint32_t vs11 = 0xFFFE0101, dclPosition = 0x80000000;
+    c.push_back({ "vs 1.1 mov a0 floors, c[a0.x + n]", showT0, { vs11,
+        Dcl, dclPosition, Dst(V, 0),
+        Mad, Dst(R, 0, 1), Src(V, 0, 0x00), Src(C, 0, 0x00), Src(C, 0, 0x55),   // r0.x = x * c0.x + c0.y
+        Mov, Dst(T, 0, 1), Src(R, 0, 0x00),                                      // a0.x = floor(r0.x)
+        Mov, Dst(ROut, 0), Src(V, 0),
+        Mov, Dst(TexOut, 0), Src(C, 2) | 1u << 13, End } });                    // oT0 = c[a0.x + 2]
+    c.push_back({ "vs 1.1 expp, logp", showT0, { vs11,
+        Dcl, dclPosition, Dst(V, 0),
+        Add, Dst(R, 0), Src(V, 0), Src(C, 1),
+        Expp, Dst(R, 1), Src(R, 0, 0x00),
+        Logp, Dst(R, 2), Src(R, 0, 0x55),
+        Mul, Dst(R, 1), Src(R, 1), Src(C, 3),
+        Mad, Dst(TexOut, 0), Src(R, 2), Src(C, 3), Src(R, 1),
+        Mov, Dst(ROut, 0), Src(V, 0), End } });
+    return c;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { printf("usage: shadereq <corpus folder> [count]\n"); return 2; }
@@ -382,7 +516,7 @@ int main(int argc, char** argv)
     Fixture f; std::string why;
     if (!Setup(f, wnd, why)) { printf("FAIL: %s\n", why.c_str()); return 1; }
 
-    std::vector<std::pair<std::string, std::string>> ps;   // sha, file
+    std::vector<std::pair<std::string, std::string>> ps, ps1;   // sha, file: models 2-3 (sampled), model 1 (all)
     {
         std::ifstream idx(dir + "/index.txt");
         std::string line;
@@ -390,14 +524,15 @@ int main(int argc, char** argv)
         {
             std::istringstream ls(line); std::string sha, kind, ver, file;
             ls >> sha >> kind >> ver >> file;
-            if (kind == "ps" && ver[0] != '1' && (only.empty() || sha == only)) ps.push_back({ sha, file });
+            if (kind == "ps" && (only.empty() || sha == only)) (ver[0] == '1' ? ps1 : ps).push_back({ sha, file });
         }
     }
-    if (ps.empty()) { printf("FAIL: no pixel shaders in the corpus\n"); return 1; }
+    if (ps.empty() && ps1.empty()) { printf("FAIL: no pixel shaders in the corpus\n"); return 1; }
     size_t step = std::max<size_t>(1, ps.size() / std::max(1, count));
 
     Consts k{};
     for (auto& r : k.vs) for (auto& x : r) x = RandF(0.25f, 2.0f);
+    k.vs[0][0] = 1.0f; k.vs[0][1] = 2.0f;   // the vs 1.1 address case: a0.x = floor(x + 2), 0..3 over the quad
     // Constants 0.05..1 by default, as materials use. --signed: -1..1, a stress run where log/pow of
     // negatives make NaN; there the D3D9 driver's own optimiser decides some pixels, so it passes at 98%.
     bool sign = argc > 3 && !strcmp(argv[3], "--signed");
@@ -490,19 +625,34 @@ int main(int argc, char** argv)
             }
             report.push_back(line);
         }
-    for (size_t i = 0; i < ps.size() && ran + notRun < count; i += step)
+    auto record = [&](const std::string& name, const Result& r)
     {
-        std::ifstream fi(dir + "/" + ps[i].first + ".bin", std::ios::binary);
+        if (!r.ran) { notRun++; report.push_back("  not run  " + name + ": " + r.why); return; }
+        ran++;
+        if (r.bad <= W * W / 100) { match++; return; }
+        char b[400];
+        snprintf(b, sizeof b, "  differs  %s: %zu pixels; worst at %d,%d: d3d9 (%g %g %g %g) translated (%g %g %g %g)",
+                 name.c_str(), r.bad, r.x, r.y, r.a[0], r.a[1], r.a[2], r.a[3], r.b[0], r.b[1], r.b[2], r.b[3]);
+        report.push_back(b);
+    };
+    auto load = [&](const std::string& sha)
+    {
+        std::ifstream fi(dir + "/" + sha + ".bin", std::ios::binary);
         std::string s((std::istreambuf_iterator<char>(fi)), {});
         std::vector<uint32_t> code((s.size() + 3) / 4); memcpy(code.data(), s.data(), s.size());
-        Result r = Run(f, code, k, texs);
-        if (!r.ran) { notRun++; report.push_back("  not run  " + ps[i].first + " " + ps[i].second + ": " + r.why); continue; }
-        ran++;
-        if (r.bad <= W * W / 100) { match++; continue; }
-        char b[400];
-        snprintf(b, sizeof b, "  differs  %s %s: %zu pixels; worst at %d,%d: d3d9 (%g %g %g %g) translated (%g %g %g %g)",
-                 ps[i].first.c_str(), ps[i].second.c_str(), r.bad, r.x, r.y, r.a[0], r.a[1], r.a[2], r.a[3], r.b[0], r.b[1], r.b[2], r.b[3]);
-        report.push_back(b);
+        return code;
+    };
+    if (only.empty())
+        for (const Sm1Case& c : Sm1Cases()) record("sm1 " + c.name, Run(f, c.ps, k, texs, Sm1Options(c.ps), c.vs.empty() ? nullptr : &c.vs));
+    for (size_t i = 0; i < ps.size() && ran + notRun < count; i += step) record(ps[i].first + " " + ps[i].second, Run(f, load(ps[i].first), k, texs));
+    // every ps 1.x shader, with the corpus constants and again with constants past the [-1, 1] ps 1.x clamps to
+    Consts wide = k;
+    for (auto& r : wide.ps) for (auto& x : r) x = RandF(-2.0f, 2.0f);
+    for (auto& [sha, file] : ps1)
+    {
+        std::vector<uint32_t> code = load(sha);
+        record(sha + " " + file, Run(f, code, k, texs, Sm1Options(code)));
+        record(sha + " " + file + " (constants -2..2)", Run(f, code, wide, texs, Sm1Options(code)));
     }
     for (size_t i = 0; i < report.size() && i < 40; i++) printf("%s\n", report[i].c_str());
     printf("shader equivalence: %d of %d pixel shaders draw the same as Direct3D 9 (%d not run)\n", match, ran, notRun);

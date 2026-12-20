@@ -175,6 +175,32 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     };
     const std::vector<float> cover = Coverage(scene, w, h, 0);
 
+    // A method chosen, and frames of the scene until `passes` (the method's pass count) says its pass ran; the first frame
+    // is drawn with the old method, whose Present takes the new one. What it needs (passes, targets, a readable depth
+    // buffer, the scene's pipelines for a sample count) is made on worker threads while the frames go on without it, a
+    // Sleep between them letting the workers get on: none of the frames may hold the game.
+    constexpr double SwitchFrameMs = 5.0;
+    auto switchTo = [&](Method m, auto passes)
+    {
+        LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq);
+        double longest = 0;
+        auto timedFrame = [&]
+        {
+            QueryPerformanceCounter(&t0);
+            frame(scene, 0, nullptr);
+            QueryPerformanceCounter(&t1);
+            longest = (std::max)(longest, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart));
+            Sleep(1);
+        };
+        Sa12SetAaMethod(m);
+        timedFrame();
+        const uint64_t start = passes();
+        int frames = 1;
+        while (passes() == start && frames < 2000) { timedFrame(); frames++; }
+        snprintf(d, sizeof d, "%s: its pass ran after %d frames, the longest %.2f ms", Sa12AaMethodName(m), frames, longest);
+        Check(passes() != start && longest < SwitchFrameMs, "the switch to the method holds no frame", d);
+    };
+
     // no method: the reference for the error
     Sa12SetAaMethod(None); dev->Present();
     frame(scene, 0, &pixels);
@@ -188,25 +214,9 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     {
         const char* name = Sa12AaMethodName(m);
         if (!Sa12AaMethodAvailable(m)) { printf("    %s: not available on this card\n", name); continue; }
-        Sa12SetAaMethod(m); dev->Present();
+        switchTo(m, [] { return ReadStats().resolves; });
         snprintf(d, sizeof d, "%s: method %d, IsAAEnabled %d", name, Sa12GetAaMethod(), int(dev->IsAAEnabled()));
-        Check(Sa12GetAaMethod() == m && dev->IsAAEnabled(), "the multisampled method is taken at the next frame", d);
-        // its targets are made on a worker; the frames meanwhile are drawn without, and none of them waits
-        {
-            LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq);
-            double longest = 0;
-            int waited = 0;
-            for (const uint64_t start = ReadStats().resolves; ReadStats().resolves == start && waited < 500; waited++)
-            {
-                QueryPerformanceCounter(&t0);
-                dev->Present();
-                QueryPerformanceCounter(&t1);
-                longest = (std::max)(longest, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart));
-                Sleep(2);
-            }
-            snprintf(d, sizeof d, "%s: in use after %d frames, the longest %.1f ms", name, waited, longest);
-            Check(waited < 500 && longest < 30.0, "the switch to multisampling holds no frame", d);
-        }
+        Check(Sa12GetAaMethod() == m && dev->IsAAEnabled(), "the multisampled method is taken", d);
         const Stats before = ReadStats();
         beginScene();
         drawSquare(scene, sceneProjection, 0);
@@ -259,7 +269,8 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     auto temporalTests = [&](Method m, TemporalLimits limits)
     {
         const char* name = Sa12AaMethodName(m);
-        Sa12SetAaMethod(m); dev->Present();
+        const Stats chosen = ReadStats();
+        switchTo(m, [] { return ReadStats().temporal; });
         const Stats before = ReadStats();
         constexpr int Frames = 40;
         for (int i = 0; i < Frames; i++) frame(scene, 0, i == Frames - 1 ? &pixels : nullptr);
@@ -267,8 +278,8 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         const EdgeError e = Compare(pixels, cover, w, 0, int(sceneRight), limits.stillTolerance);
         const int soft = SoftPixels(pixels, w, h, int(sceneRight));
         snprintf(d, sizeof d, "%s: mean error %.3f (none %.3f), %d wrong inside, %d wrong outside; %llu passes, %llu started over", name, e.mean, none.mean, e.wrongInside,
-                 e.wrongOutside, (unsigned long long)(after.temporal - before.temporal), (unsigned long long)(after.resets - before.resets));
-        Check(after.temporal - before.temporal == Frames && after.resets - before.resets == 1, "the temporal method runs once a frame and starts over only at its first", d);
+                 e.wrongOutside, (unsigned long long)(after.temporal - before.temporal), (unsigned long long)(after.resets - chosen.resets));
+        Check(after.temporal - before.temporal == Frames && after.resets - chosen.resets == 1, "the temporal method runs once a frame and starts over only at its first", d);
         Check(e.mean < none.mean * 0.6 && e.wrongInside <= e.edgePixels / 50 && e.wrongOutside <= e.edgePixels / 50, "a still scene converges to the coverage", d);
         snprintf(d, sizeof d, "%s: %d soft interface pixels", name, soft);
         Check(soft == 0, "the interface is neither jittered nor accumulated", d);
@@ -306,6 +317,10 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
               "with a moving camera the reprojected history keeps the edges smooth", d);
         Sa12SetAaMethod(None); dev->Present();
     };
+    // edge smoothing: its passes too are made on a worker
+    switchTo(Smaa, [] { uint64_t passes = 0; bool made = false; Sa12SmoothingStats(&passes, &made); return passes; });
+    Sa12SetAaMethod(None); dev->Present();
+
     temporalTests(Taa, { 0, 1 });
     // DLAA (measured on an RTX card): pixels next to the edges are off by up to 31 levels, a few by more than 16;
     // the square's old place fades over 23, 8, 4 and 2 or 3 levels in the four frames after it jumps, and 1 or 2 after six
@@ -320,7 +335,7 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
             for (int x = 0; x < w; x++) { uint8_t* p = &image[(size_t(y) * w + x) * 4]; p[0] = p[1] = p[2] = uint8_t(x < 200 ? grey(x) : 0); p[3] = 255; }
         ShaderAPITextureHandle_t ramp = api->CreateTexture(w, h, 1, IMAGE_FORMAT_BGRA8888, 1, 1, 0, "sharpening ramp", "test");
         api->ModifyTexture(ramp); api->TexImage2D(0, 0, IMAGE_FORMAT_BGRA8888, 0, w, h, IMAGE_FORMAT_BGRA8888, false, image.data());
-        Sa12SetAaMethod(Sharpen); dev->Present();
+        switchTo(Sharpen, [] { return ReadStats().sharpened; });
         const Stats before = ReadStats();
         beginScene();
         api->CopyTextureToRenderTargetEx(0, ramp, nullptr, nullptr);

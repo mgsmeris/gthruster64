@@ -170,7 +170,7 @@ public:
     // Before the device's objects are released (the GPU is idle).
     void Release()
     {
-        fx.Release(); dlaa.Release();
+        maker.Release(); fx.Release(); dlaa.Release();
         copy.Reset(); motion.Reset(); dlaaOut.Reset(); for (auto& h : history) h.Reset();
         srvHeap.Reset(); rtvHeap.Reset();
         width = height = 0;
@@ -196,6 +196,7 @@ private:
     static_assert(sizeof(Constants) == 20 * sizeof(float), "the cbuffer is 20 values");
 
     FullscreenPasses fx;
+    PassMaker maker;
     std::string error, dlaaError;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
     // The scene's copy, the two history pictures (read one, write the other) and, for DLAA, the motion and the
@@ -215,16 +216,17 @@ private:
 
     bool Fail(const char* why) { error = std::string("temporal anti-aliasing: ") + why; return false; }
 
-    // The passes, the pictures at the back buffer's size and this frame's view of the depth buffer.
+    // The passes, the pictures at the back buffer's size and this frame's view of the depth buffer. False with Error()
+    // empty: the passes are still being made (PassMaker) or the depth buffer made readable (Frame::RemakeDepth), and the
+    // frame goes without.
     bool Prepare(Frame& f, Retire& retire)
     {
-        if (!Error().empty()) return false;
-        if (!f.depthReadable) return Fail("the depth buffer is not readable");
-        if (!fx.Made() && !Create(f.dev.Get())) return false;
+        if (!error.empty() || !maker.Ready(f.dev.Get(), fx, MakePasses) || !f.depthReadable) return false;
+        if (!rtvHeap && !MakeRtvHeap(f.dev.Get())) return false;
         if (width != f.width || height != f.height)
             if (!MakeTargets(f, retire)) return false;
-        // the depth buffer is the same between mode changes and remade only while the GPU is idle, so the view
-        // the frames in flight read is the one written here
+        // the depth buffer changes only when it is made readable, while no frame in flight runs these passes, and on a
+        // mode change, after the GPU was waited for: the view the frames in flight read is the one written here
         D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = f.DepthReadFormat(); sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
@@ -265,15 +267,18 @@ private:
         historyValid = true;
     }
 
-    bool Create(ID3D12Device* dev)
+    // The resolve, output and motion passes (on the worker): DLAA's motion is made with TAA's.
+    static bool MakePasses(ID3D12Device* dev, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
         source += Source();
-        if (!fx.Init(dev, source.c_str(), sizeof(Constants) / sizeof(float), "temporal anti-aliasing", 3) ||
-            !fx.AddPass(dev, Resolve, "psResolve", HistoryFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, Output, "psOutput", SceneFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, Motion, "psMotion", MotionFormat, PassBlend::Replace))
-            return false;
+        return fx.Init(dev, source.c_str(), sizeof(Constants) / sizeof(float), "temporal anti-aliasing", 3) &&
+               fx.AddPass(dev, Resolve, "psResolve", HistoryFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, Output, "psOutput", SceneFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, Motion, "psMotion", MotionFormat, PassBlend::Replace);
+    }
+    bool MakeRtvHeap(ID3D12Device* dev)
+    {
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Rtvs, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)))) return Fail("descriptor heap not made");
         srvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

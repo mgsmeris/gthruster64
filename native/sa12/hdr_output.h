@@ -85,11 +85,27 @@ public:
         return want && display.hdr && !refused;
     }
 
-    // Before the swap chain's buffers are made in SwapFormat: the output pipeline and a canvas of w x h. The GPU must be
-    // idle (the old canvas is released at once).
+    // Whether the output pass is made, which happens on a worker (PassMaker): the output stays SDR until it is, so the
+    // switch holds no frame for it. False and refused when it cannot be made.
+    bool PassReady()
+    {
+        if (maker.Ready(dev.Get(), fx, MakePass)) return true;
+        if (!fx.error.empty()) Refuse(fx.error.c_str());
+        return false;
+    }
+    // The pass now, waiting for the worker (a device made with HDR on, whose first frame is HDR).
+    bool PassReadyNow()
+    {
+        if (maker.ReadyNow(dev.Get(), fx, MakePass)) return true;
+        return Refuse(fx.error.c_str());
+    }
+
+    // Before the swap chain's buffers are made in SwapFormat, once PassReady: the heaps and a canvas of w x h. The GPU
+    // must be idle (the old canvas is released at once).
     bool Prepare(UINT w, UINT h)
     {
-        if (!fx.Made() && !MakePipeline()) return Refuse(fx.error.c_str());
+        if (!fx.Made()) return Refuse("the output pass is not made");
+        if (!srvHeap && !MakeHeaps()) return Refuse(fx.error.c_str());
         canvas.Reset(); scene.Reset();
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, CanvasFormat, { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -189,7 +205,7 @@ public:
     // Before the device's objects are released (its swap chain goes with them); the settings and the display stay.
     void Release()
     {
-        fx.Release();
+        maker.Release(); fx.Release();
         canvas.Reset(); scene.Reset(); srvHeap.Reset(); rtvHeap.Reset(); factory.Reset(); dev.Reset();
         on = false; active.store(false);
         colourSpace = Sdr;
@@ -209,6 +225,7 @@ private:
     bool testing = false, on = false, refused = false, lastWanted = false, captured = false;
 
     FullscreenPasses fx;
+    PassMaker maker;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
     ComPtr<ID3D12Resource> canvas, scene;
     UINT width = 0, height = 0, srvSize = 0;
@@ -303,12 +320,14 @@ private:
         swap4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof m, &m);
     }
 
-    bool MakePipeline()
+    static bool MakePass(ID3D12Device* device, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
         source += ShaderSource();
-        if (!fx.Init(dev.Get(), source.c_str(), sizeof(hdr::ComposeConstants) / 4, "HDR output") || !fx.AddPass(dev.Get(), 0, "psCompose", SwapFormat, PassBlend::Replace))
-            return false;
+        return fx.Init(device, source.c_str(), sizeof(hdr::ComposeConstants) / 4, "HDR output") && fx.AddPass(device, 0, "psCompose", SwapFormat, PassBlend::Replace);
+    }
+    bool MakeHeaps()
+    {
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Views, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return fx.Fail("descriptor heap not made");
         hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };

@@ -30,6 +30,15 @@ struct TextureSet
     D3D12_GPU_DESCRIPTOR_HANDLE smp[20] = {};
     uint8_t type[20] = {};                      // 2 = 2D, 3 = cube, 4 = volume
     uint32_t depthMask = 0;                     // pixel samplers bound to depth textures (comparison)
+
+    // What a ps 1.x shader takes from the bound textures (sm3::Options::sm1Textures).
+    uint32_t Sm1Textures() const
+    {
+        uint32_t bits = 0;
+        for (int i = 0; i < sm3::Sm1Stages; i++)
+            if (type[i] == 3 || type[i] == 4) bits |= sm3::Sm1TextureBits(i, type[i] == 3 ? sm3::Sm1TextureCube : sm3::Sm1TextureVolume);
+        return bits;
+    }
 };
 // The render targets of a draw.
 struct Targets
@@ -54,7 +63,7 @@ struct DrawState
     const Snapshot* snap = nullptr;
     int vsIndex = 0, psIndex = 0;
     Constants* c = nullptr;
-    float fixed[16 * 4] = {};        // D9Fixed: halfpixel, alpharef, fog, fogcolor, clip[6]
+    float fixed[16 * 4] = {};        // D9Fixed: halfpixel, alpharef, fog, fogcolor, clip[6], bumpenv[6]
     D3D12_VIEWPORT viewport{};
     D3D12_RECT scissor{};
     bool scissorOn = false;
@@ -72,8 +81,9 @@ struct DrawState
 // topology, cull mode and target formats.
 // PipelineUse::shadowMask also records, in its top bit, that the shadow compares were filtered
 // (gfx_soft_shadows) and, in bit 30, that the pixel shader was made for a reversed depth buffer (gfx_reversed_z):
-// the warm-up then makes that shader variant. The samplers use the low 16 bits.
-constexpr uint32_t UseSoftShadows = 1u << 31, UseReversedZ = 1u << 30, UseShadowSamplers = 0xFFFF;
+// the warm-up then makes that shader variant. The samplers use the low 16 bits; bits 16-27 hold a ps 1.x
+// shader's texture types (sm3::Options::sm1Textures).
+constexpr uint32_t UseSoftShadows = 1u << 31, UseReversedZ = 1u << 30, UseShadowSamplers = 0xFFFF, UseSm1TexturesShift = 16;
 
 struct PipelineUse
 {
@@ -114,6 +124,10 @@ struct PipelineSource
     virtual Answer Find(uint64_t key, const PipelineUse& use, double maxWaitMs, ComPtr<ID3D12PipelineState>& out) = 0;
     virtual void Used(const PipelineUse& use) = 0;
     virtual std::shared_ptr<FfPair> FixedFunction(uint64_t key, const Snapshot& s, const ff::Variant& v) = 0;
+    // The scene's multisampling goes from `from` to `to` samples per pixel: the pipelines this session drew into targets
+    // of the back buffer's formats (colour B8G8R8A8, depth `depthFormat`) at `from` samples are made for `to` samples.
+    // Asked once a frame until it returns true: all of them are made (or could not be).
+    virtual bool PrepareSamples(UINT from, UINT to, DXGI_FORMAT depthFormat) = 0;
 };
 
 class Renderer
@@ -575,8 +589,10 @@ public:
                 if (quality.softShadows && shadowMask) { po.softShadows = 1; shadowMask |= UseSoftShadows; }
                 const bool reversed = frame->reversedDepth;
                 if (reversed && shadowMask) { po.reversedZ = 1; shadowMask |= UseReversedZ; }
+                po.sm1Textures = st.tex ? st.tex->Sm1Textures() : 0;   // the shader manager drops them for later models
                 ps = Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, po);
                 if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
+                if (ps->info.major == 1) shadowMask |= po.sm1Textures << UseSm1TexturesShift;
                 if (reversed && !po.reversedZ && ps->info.writesDepth)       // a shader that writes its own depth writes it reversed
                 {
                     po.reversedZ = 1; shadowMask |= UseReversedZ;

@@ -1,9 +1,10 @@
 // Shader manager of the D3D12 shader API. The shader DLLs name a shader file and a static combo
 // index in the shadow state, and a dynamic combo index per draw. Each .vcs file is found as the
-// game finds it (loose files in garrysmod\, then garrysmod's VPK, then hl2's), a static combo is
-// decoded on first use, and each dynamic combo is turned into Shader Model 5 on first draw: the
-// SM2/SM3 bytecode goes through the converter (sm3hlsl.h), which compiles the whole shipped
-// corpus, and the result is kept for the session.
+// game finds it (loose files in garrysmod\, then garrysmod's VPK, then hl2's; in each, as stock
+// looks, shaders\psh\ or shaders\vsh\ first, where stdshader_dx8's shader model 1 files are,
+// then shaders\fxc\), a static combo is decoded on first use, and each dynamic combo is turned
+// into Shader Model 5 on first draw: the SM1-SM3 bytecode goes through the converter
+// (sm3hlsl.h), which compiles the whole shipped corpus, and the result is kept for the session.
 //
 // Compiling one combo takes tens of milliseconds, so:
 //  - every compiled combo is written to a disk cache (SetCacheDir), one file per combo, keyed by
@@ -87,7 +88,7 @@ public:
     // root: the GarrysMod folder
     void Open(const std::wstring& root)
     {
-        loose = root + L"\\garrysmod\\shaders\\fxc\\";
+        loose = root + L"\\garrysmod\\shaders\\";
         const wchar_t* paks[] = { L"\\garrysmod\\garrysmod_dir.vpk", L"\\sourceengine\\hl2_misc_dir.vpk" };
         for (auto* p : paks)
         {
@@ -135,10 +136,11 @@ public:
     // Bytecode of a dynamic combo, converted with the given options; nullptr when the file or
     // combo is missing, Pending() while it compiles in the background (async only).
     // wait: made on this thread whatever async says (the warm-up's workers).
-    const Compiled* Get(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& o, bool wait = false)
+    const Compiled* Get(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& options, bool wait = false)
     {
-        Static* s = Find(file, staticIndex);
+        Static* s = Find(file, pixel, staticIndex);
         if (!s || dynamicIndex < 0 || size_t(dynamicIndex) >= s->sm3.size() || s->sm3[size_t(dynamicIndex)].empty()) return nullptr;
+        const sm3::Options o = ForBytecode(options, s->sm3[size_t(dynamicIndex)]);
         Job j{ s, file, staticIndex, dynamicIndex, pixel, o, false };
         std::unique_lock<std::mutex> g(lock);
         Slot& slot = s->variants[{ dynamicIndex, OptionsKey(o) }];
@@ -181,10 +183,11 @@ public:
 
     // 1 when the combo is in memory or in the disk cache, 0 when not (yet), -1 when the file or
     // combo does not exist. Never compiles.
-    int Ready(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& o)
+    int Ready(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& options)
     {
-        Static* s = Find(file, staticIndex);
+        Static* s = Find(file, pixel, staticIndex);
         if (!s || dynamicIndex < 0 || size_t(dynamicIndex) >= s->sm3.size() || s->sm3[size_t(dynamicIndex)].empty()) return -1;
+        const sm3::Options o = ForBytecode(options, s->sm3[size_t(dynamicIndex)]);
         {
             std::lock_guard<std::mutex> g(lock);
             auto it = s->variants.find({ dynamicIndex, OptionsKey(o) });
@@ -192,9 +195,9 @@ public:
         }
         return OnDisk(Key(s->sm3[size_t(dynamicIndex)], pixel, OptionsKey(o))) ? 1 : 0;
     }
-    int DynamicCount(const std::string& file, int staticIndex)
+    int DynamicCount(const std::string& file, bool pixel, int staticIndex)
     {
-        Static* s = Find(file, staticIndex);
+        Static* s = Find(file, pixel, staticIndex);
         return s ? int(s->sm3.size()) : 0;
     }
 
@@ -251,16 +254,27 @@ public:
         workers.clear();
     }
 
-    bool Has(const std::string& file) { std::lock_guard<std::mutex> g(lock); return File(file) != nullptr; }
+    bool Has(const std::string& file, bool pixel) { std::lock_guard<std::mutex> g(lock); return File(file, pixel) != nullptr; }
 
     static uint64_t OptionsKey(const sm3::Options& o)
     {
         // alpha func 4 bits, fog 3, clip planes 6, shadow samplers 16, unsigned and signed vertex inputs 16 each,
         // filtered shadows 1 (bit 61; a shader without shadow samplers never has it, so the keys of every
         // shader made without gfx_soft_shadows are what they were), reversed depth 1 (bit 62, likewise only on shaders
-        // that compare against a shadow map or write depth)
+        // that compare against a shadow map or write depth). The ps 1.x texture types share the unsigned
+        // inputs' bits: those are vertex shader options, the types pixel shader ones (ForBytecode clears
+        // them for every other shader, so no other key changes).
         return uint64_t(o.alphaFunc & 15) | (uint64_t(o.fog & 7) << 4) | (uint64_t(o.clipMask & 63) << 7) | (uint64_t(o.shadowMask & 0xFFFF) << 13)
-             | (uint64_t(o.uintInputs & 0xFFFF) << 29) | (uint64_t(o.sintInputs & 0xFFFF) << 45) | (uint64_t(o.softShadows & 1) << 61) | (uint64_t(o.reversedZ & 1) << 62);
+             | (uint64_t((o.uintInputs | o.sm1Textures) & 0xFFFF) << 29) | (uint64_t(o.sintInputs & 0xFFFF) << 45)
+             | (uint64_t(o.softShadows & 1) << 61) | (uint64_t(o.reversedZ & 1) << 62);
+    }
+    // The options as they matter to this bytecode: the ps 1.x texture types only to a ps 1.x shader.
+    static sm3::Options ForBytecode(sm3::Options o, const std::vector<uint8_t>& bytecode)
+    {
+        uint32_t version = 0;
+        if (bytecode.size() >= 4) memcpy(&version, bytecode.data(), 4);
+        if ((version & 0xFFFFFF00) != 0xFFFF0100) o.sm1Textures = 0;
+        return o;
     }
 
     // HLSL made here (fixed-function emulation) to SM5, with the given reflection info.
@@ -288,9 +302,9 @@ public:
     // The disk cache file of a combo.
     std::wstring CacheFile(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& o)
     {
-        Static* s = Find(file, staticIndex);
+        Static* s = Find(file, pixel, staticIndex);
         if (!s || cacheDir.empty() || dynamicIndex < 0 || size_t(dynamicIndex) >= s->sm3.size()) return {};
-        return PathOf(Key(s->sm3[size_t(dynamicIndex)], pixel, OptionsKey(o)));
+        return PathOf(Key(s->sm3[size_t(dynamicIndex)], pixel, OptionsKey(ForBytecode(o, s->sm3[size_t(dynamicIndex)]))));
     }
 
 private:
@@ -407,7 +421,7 @@ private:
     // A prefetched static combo: decoded here, its combos queued.
     void Expand(const Job& j)
     {
-        Static* s = Find(j.file, j.st);
+        Static* s = Find(j.file, j.pixel, j.st);
         if (!s) return;
         std::lock_guard<std::mutex> g(lock);
         uint64_t ok = OptionsKey(j.o);
@@ -422,43 +436,50 @@ private:
         work.notify_all();
     }
 
-    FileEntry* File(const std::string& name)
+    // A shader file, looked up once per name and stage (a vertex and a pixel shader file may share a name in psh\ and vsh\).
+    FileEntry* File(const std::string& name, bool pixel)
     {
-        auto it = files.find(name);
+        const std::string key = (pixel ? "p:" : "v:") + name;
+        auto it = files.find(key);
         if (it != files.end()) return it->second.missing ? nullptr : &it->second;
-        FileEntry& f = files[name];
+        FileEntry& f = files[key];
         std::vector<uint8_t> bytes;
-        if (!Read(name + ".vcs", bytes)) { f.missing = true; if (log) log("shaderapi12: shader file %s.vcs not found", name.c_str()); return nullptr; }
+        if (!Read(name + ".vcs", pixel, bytes)) { f.missing = true; if (log) log("shaderapi12: shader file %s.vcs not found", name.c_str()); return nullptr; }
         f.vcs = std::make_unique<Vcs>();
         if (!f.vcs->Load(std::move(bytes))) { f.missing = true; if (log) log("shaderapi12: %s.vcs: %s", name.c_str(), f.vcs->error); return nullptr; }
         return &f;
     }
 
-    bool Read(const std::string& file, std::vector<uint8_t>& out)
+    // As stock: shaders/psh (pixel) or shaders/vsh (vertex) first, then shaders/fxc, each in every place the game reads.
+    bool Read(const std::string& file, bool pixel, std::vector<uint8_t>& out)
     {
-        std::wstring w(file.begin(), file.end());
-        FILE* fp = nullptr;
-        if (!_wfopen_s(&fp, (loose + w).c_str(), L"rb") && fp)
+        for (const char* folder : { pixel ? "psh/" : "vsh/", "fxc/" })
         {
-            fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
-            out.resize(size_t(n > 0 ? n : 0));
-            bool ok = n > 0 && fread(out.data(), 1, out.size(), fp) == out.size();
-            fclose(fp);
-            if (ok) return true;
+            const std::string path = folder + file;
+            std::wstring w(path.begin(), path.end());
+            FILE* fp = nullptr;
+            if (!_wfopen_s(&fp, (loose + w).c_str(), L"rb") && fp)
+            {
+                fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+                out.resize(size_t(n > 0 ? n : 0));
+                bool ok = n > 0 && fread(out.data(), 1, out.size(), fp) == out.size();
+                fclose(fp);
+                if (ok) return true;
+            }
+            for (auto& v : vpks)
+                if (const auto* e = v->Find("shaders/" + path)) return v->Read(*e, out);
         }
-        for (auto& v : vpks)
-            if (const auto* e = v->Find("shaders/fxc/" + file)) return v->Read(*e, out);
         return false;
     }
 
     // A static combo, decoded on first use outside the manager lock (under its file's).
-    Static* Find(const std::string& name, int staticIndex)
+    Static* Find(const std::string& name, bool pixel, int staticIndex)
     {
         FileEntry* f;
         Static* s;
         {
             std::lock_guard<std::mutex> g(lock);
-            f = File(name);
+            f = File(name, pixel);
             if (!f) return nullptr;
             auto& p = f->statics[staticIndex];
             if (!p) p = std::make_unique<Static>();

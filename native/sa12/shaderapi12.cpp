@@ -1039,6 +1039,7 @@ public:
     uint32_t sampleCounts = 1;                  // the multisampling the device can draw the scene with (SupportedSampleCounts)
     int stockSamples = 0;                       // the game's own setting (mat_antialias) at the last mode set
     uint64_t temporalFrames = 0;                // frames of a temporal method: the phase of the jitter
+    UINT samplesBefore = 1;                     // the scene's samples per pixel before the last method change
 
     bool AaAvailable(AaMethod m) const
     {
@@ -1068,32 +1069,39 @@ public:
         default: return none;
         }
     }
-    // Another method, between frames (Present, or the device being made). Its resources are made on its first frame;
-    // the old method's go once the frames in flight are done with them. A method that reads depth (TAA, DLAA) needs
-    // the depth buffer readable: when it is not yet, it is made again, which waits for the GPU once.
+    // Another method, between frames (Present, or the device being made). Its resources are made on worker threads from
+    // its first frame, which goes without it until they are there; the old method's go once the frames in flight are
+    // done with them. A method that reads depth (TAA, DLAA) needs the depth buffer readable: when it is not yet, a
+    // readable one is made beside it and put in at the start of a later frame (Frame::RemakeDepth).
     void UseAaMethod(AaMethod m)
     {
         if (!AaAvailable(m)) { Say("shaderapi12: anti-aliasing method %d is not available on this device; it stays %s", int(m), InfoOf(render.quality.aa).name); return; }
         const AaMethod old = render.quality.aa;
         if (m == old) return;
         const uint64_t fence = frame.Pending();
+        samplesBefore = render.msaa.Samples();        // 1 when the frames were not multisampled
         if (IsMultisampled(old)) render.msaa.ReleaseTargets(render.retire, fence);
         if (IsTemporal(old)) render.taa.ReleaseTargets(render.retire, fence);
         if (m == AaMethod::Dlaa) render.taa.ClearDlaaError();
         render.quality.aa = m;
         // a buffer no method reads any more stays readable until the next mode change makes it as the reference does
         frame.wantReadableDepth = render.quality.ReadsDepth();
-        if (frame.wantReadableDepth && !frame.depthReadable)
-            if (const char* why = frame.RemakeDepth()) DeviceLost(why, E_OUTOFMEMORY);
+        if (frame.wantReadableDepth && !frame.depthReadable) frame.RemakeDepth();
         Say("shaderapi12: anti-aliasing: %s", InfoOf(m).name);
     }
-    // The start of a frame: the multisampled targets become the back buffer's once they are made, or this frame's jitter is picked.
+    // The start of a frame: a depth buffer made readable is put in; the multisampled targets become the back buffer's
+    // once they and the scene's pipelines for their sample count are made, or this frame's jitter is picked.
     void StartAaFrame()
     {
+        ComPtr<ID3D12Resource> oldDepth;
+        if (const char* why = frame.TakeDepth(oldDepth)) DeviceLost(why, E_OUTOFMEMORY);
+        if (oldDepth) render.retire.Add(std::move(oldDepth), frame.Pending());
         render.sceneView.valid = false;
         render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, frame.width, frame.height) : Jitter{};
         if (!IsMultisampled(render.quality.aa)) return;
-        if (render.msaa.Begin(frame, render.retire, InfoOf(render.quality.aa).samples)) { render.sceneTargetsVersion++; return; }
+        const UINT samples = InfoOf(render.quality.aa).samples;
+        const bool pipelinesReady = render.msaa.Ready(frame, samples) || !render.source || render.source->PrepareSamples(samplesBefore, samples, frame.DepthFormat());
+        if (render.msaa.Begin(frame, render.retire, samples, pipelinesReady)) { render.sceneTargetsVersion++; return; }
         if (render.msaa.Error().empty()) return;      // the targets are being made: this frame is drawn without
         Say("shaderapi12: %s; anti-aliasing (%s) is off", render.msaa.Error().c_str(), InfoOf(render.quality.aa).name);
         UseAaMethod(AaMethod::None);
@@ -1507,6 +1515,7 @@ public:
         st.fixed[8] = fogStart; st.fixed[9] = fogEnd; st.fixed[10] = fogEnd != fogStart ? 1.0f / (fogEnd - fogStart) : 1.0f; st.fixed[11] = fogMax;
         ApplyFogColor(eff);
         st.fixed[12] = fixedFog[0]; st.fixed[13] = fixedFog[1]; st.fixed[14] = fixedFog[2]; st.fixed[15] = 1;
+        memcpy(&st.fixed[40], bumpEnv, sizeof bumpEnv);
         device->render.unbound = 0;
         const uint64_t skippedBefore = device->render.skipped;
         device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
@@ -2220,7 +2229,13 @@ public:
     void Color4ubv(unsigned char const* c) override { Tf(c[0], c[1], c[2], c[3]); }
     void SetTextureTransformDimension(TextureStage_t, int, bool) override {}
     void DisableTextureTransform(TextureStage_t) override {}
-    void SetBumpEnvMatrix(TextureStage_t, float, float, float, float) override {}
+    // D3DTSS_BUMPENVMAT00-11 of a stage: read by the ps 1.x texbem and bem (D9Fixed's dx_bumpenv)
+    float bumpEnv[sm3::Sm1Stages][4] = {};
+    void SetBumpEnvMatrix(TextureStage_t stage, float m00, float m01, float m10, float m11) override
+    {
+        if (stage < 0 || stage >= sm3::Sm1Stages) return;
+        bumpEnv[stage][0] = m00; bumpEnv[stage][1] = m01; bumpEnv[stage][2] = m10; bumpEnv[stage][3] = m11;
+    }
     void ShadeMode(ShaderShadeMode_t) override {}
     int SelectionMode(bool) override { return 0; }
     void SelectionBuffer(unsigned int*, int) override {}
@@ -3493,6 +3508,7 @@ extern "C" void Sa12SmoothingStats(uint64_t* passes, bool* made) { *passes = sa1
 extern "C" bool Sa12SmoothBackBuffer()
 {
     sa12::ApiLock lock;
+    sa12::s_dev.render.smoother.MakePassesNow(sa12::s_dev.frame.dev.Get());
     bool done = sa12::s_dev.render.SmoothBackBuffer();
     if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.smoother.Error().c_str());
     return done;
@@ -3543,6 +3559,7 @@ extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float p
     if (!texture) return false;
     const sa12::SceneProjection view{ projection[0], projection[1], projection[2], projection[3], projection[4] };
     constexpr float EngineViewModelDepth = 0.1f;     // viewrender.cpp's DepthRange(0, 0.1)
+    d.render.ssao.MakePassesNow(dev);
     const bool done = d.render.ssao.Apply(d.frame, d.render.retire, view, { texture.Get(), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE },
                                           EngineViewModelDepth, d.frame.reversedDepth);
     d.render.generation = ~0ull;
@@ -3553,6 +3570,7 @@ extern "C" bool Sa12RunOcclusion(const float* depth, int w, int h, const float p
 extern "C" bool Sa12RunTonemap()
 {
     sa12::ApiLock lock;
+    sa12::s_dev.render.tonemapper.MakePassesNow(sa12::s_dev.frame.dev.Get());
     const bool done = sa12::s_dev.render.tonemapper.Apply(sa12::s_dev.frame, sa12::s_dev.render.retire);
     sa12::s_dev.render.generation = ~0ull;
     if (!done) sa12::Say("shaderapi12: %s", sa12::s_dev.render.tonemapper.Error().c_str());

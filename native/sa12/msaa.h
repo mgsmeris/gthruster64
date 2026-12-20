@@ -13,9 +13,10 @@
 // reference, and a full-size one drawn with the shared depth buffer gets the frame's own (single
 // sampled) buffer, which holds the scene's depth only after the resolve.
 //
-// Everything a sample count needs (the targets, and the depth resolve's pipeline on first use) is made
-// on a worker thread: the driver finishes a pipeline only when it is first bound, which takes tens of
-// milliseconds, and the frames drawn meanwhile go on without multisampling.
+// Everything a sample count needs (the targets, the depth resolve's pipeline on first use, and through
+// the warm-up the scene's pipelines for the count) is made on worker threads: the driver finishes a
+// pipeline only when it is first bound, which takes tens of milliseconds, and the frames drawn meanwhile
+// go on without multisampling.
 //
 // Included by draw.h.
 #pragma once
@@ -60,10 +61,14 @@ public:
     bool Active() const { return active; }
     UINT Samples() const { return targets.samples; }
 
+    // Whether the frames draw with targets of `count` samples already (Begin then needs nothing new).
+    bool Ready(const Frame& f, UINT count) const { return error.empty() && fx.Made() && targets.Fits(f, count); }
+
     // At the start of a frame: true when the frame's back buffer draws go to targets of `count` samples. The
-    // targets for another count or back buffer size are made on a worker; until they are, the frames are
+    // targets for another count or back buffer size are made on a worker; until they are, and until
+    // pipelinesReady (the scene's pipelines for the count, made on the warm-up's workers), the frames are
     // drawn without multisampling (false, Error() empty). False with Error() set: they cannot be made.
-    bool Begin(Frame& f, Retire& retire, UINT count)
+    bool Begin(Frame& f, Retire& retire, UINT count, bool pipelinesReady)
     {
         active = false;
         if (!error.empty()) return false;
@@ -77,7 +82,7 @@ public:
             Prepare(f, count);
             return false;
         }
-        if (preparing.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        if (!pipelinesReady || preparing.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
         Prepared made = preparing.get();
         if (!made.error.empty())
         {
