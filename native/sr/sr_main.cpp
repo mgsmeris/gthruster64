@@ -6,6 +6,7 @@
 #include "core_jobs.h"
 #include "model_files.h"
 #include "stock_services.h"
+#include "../launcher/launcher_core.h"
 #include "../tested_builds.h"
 
 #include <cstring>
@@ -41,6 +42,19 @@ private:
     std::unique_ptr<sr::EngineModelFiles> files_;
 };
 
+// A switch of the product's options file, <GarrysMod>\gthruster64\gthruster-options.txt; this DLL is
+// <GarrysMod>\gthruster64\bin\win64\studiorender.dll. Off when the file or the line is missing.
+bool productOptionOn(const char* key) {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&productOptionOn), &self);
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
+    const std::wstring file = gtl::Join(gtl::DirOf(gtl::DirOf(gtl::DirOf(std::wstring(path, length)))), L"gthruster-options.txt");
+    for (const gtl::Option& option : gtl::ReadOptions(file))
+        if (option.key == key) return option.on;
+    return false;
+}
+
 bool ExtensionServiceProvider::connect(sr::CreateInterfaceFn factory, sr::FrontServices* services) {
     ::cvar = factory(kCvarInterface, nullptr);
     const G64Core* core = G64CoreGet();
@@ -68,6 +82,7 @@ bool ExtensionServiceProvider::connect(sr::CreateInterfaceFn factory, sr::FrontS
             return (*static_cast<SupportsColorOnSecondStream**>(hardware))[kSupportsColorOnSecondStreamSlot](hardware);
         };
     }
+    services->farView = productOptionOn("gfx_unlimited_distance");
     services->mode = materialSystem_->front->recordsAsynchronously() ? sr::StudioDrawer::Mode::Parallel : sr::StudioDrawer::Mode::Inline;
     return true;
 }

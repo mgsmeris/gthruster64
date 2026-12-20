@@ -642,6 +642,7 @@ inline const std::vector<Feature>& Features()
         { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },
         { "physics_isqrt", {}, L"Faster physics math", L"same results, less time", Group::Game, true },
         { "ik_lock_check", {}, L"Player model crash fix", L"for models a server's addon broke", Group::Game, true },
+        { "gfx_unlimited_distance", {}, L"Unlimited view distance", L"no far clipping, props and entities never fade out", Group::Game, false },
 
         { "diag_jit", { "diag_file_opens", "shadow_stats" }, L"Extra log reports", L"JIT, file and shadow statistics; slows the game", Group::Reports, false },
     };

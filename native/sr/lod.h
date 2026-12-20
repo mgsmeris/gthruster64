@@ -11,4 +11,19 @@ int computeModelLod(const StudioHardwareData& hardware, float unitSphereSize, fl
 // The LOD a draw uses for a request value: kLodShadow, kLodComputed, or a number clamped to [rootLod, numLods - 1].
 int resolveDrawLod(const StudioHardwareData& hardware, int requested, float unitSphereSize, float* metric);
 
+// gfx_unlimited_distance (docs/far-view.md): how a far static prop is drawn. `unitSphereSize` is the same measure as above: twice the
+// pixel height of one unit at the prop's origin, so the metric 100 / size is 50 where one unit covers one pixel.
+//
+// The LOD: up to the metric kFarLodStart (a unit two pixels high) the switch points decide as stock does; beyond, the metric they are
+// compared with grows linearly to twice its value at 2 * kFarLodStart and stays doubled, so a prop already small on screen takes its
+// lower LODs at up to half the distance. Never a LOD below the one the caller asked for, never the shadow LOD; a request of
+// kLodShadow or kLodComputed is returned as it is.
+constexpr float kFarLodStart = 25.0f;
+int farModelLod(const StudioHardwareData& hardware, int requested, float unitSphereSize);
+
+// Whether a model whose bounding sphere has `radius` units about the point `unitSphereSize` was measured at covers less than one pixel.
+// The render context measures a sphere by two points a radius above and below its centre along the view's up vector, both at the
+// centre's view depth, so the measured height is linear in the radius: radius * unitSphereSize pixels.
+bool coversLessThanOnePixel(float unitSphereSize, float radius);
+
 }   // namespace sr
