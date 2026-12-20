@@ -21,4 +21,13 @@ int resolveDrawLod(const StudioHardwareData& hardware, int requested, float unit
     return std::clamp(requested, hardware.rootLod, std::max(hardware.numLods - 1, hardware.rootLod));
 }
 
+int farModelLod(const StudioHardwareData& hardware, int requested, float unitSphereSize) {
+    if (requested < 0 || unitSphereSize <= 0.0f) return requested;   // the shadow LOD and a computed one stay the caller's
+    const float metric = 100.0f / unitSphereSize;
+    const float scale = std::clamp(metric / kFarLodStart, 1.0f, 2.0f);
+    return std::max(requested, computeModelLod(hardware, unitSphereSize / scale, nullptr));
+}
+
+bool coversLessThanOnePixel(float unitSphereSize, float radius) { return radius * unitSphereSize < 1.0f; }
+
 }   // namespace sr

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <intrin.h>
 #include <thread>
@@ -35,6 +36,25 @@ const void* optimizedDataOf(const HardwareModel& model) {
 }
 
 const BoneMatrix* asBones(const Matrix3x4* matrices) { return reinterpret_cast<const BoneMatrix*>(matrices); }
+
+// The radius of the sphere about the model's origin that holds its render box: the view box, or the hull for a model without one.
+float boundingRadius(const MdlHeader& header) {
+    const bool viewBox = std::memcmp(&header.viewBbMin, &header.viewBbMax, sizeof(Vec3)) != 0;
+    const Vec3& low = viewBox ? header.viewBbMin : header.hullMin;
+    const Vec3& high = viewBox ? header.viewBbMax : header.hullMax;
+    const float x = std::max(std::fabs(low.x), std::fabs(high.x));
+    const float y = std::max(std::fabs(low.y), std::fabs(high.y));
+    const float z = std::max(std::fabs(low.z), std::fabs(high.z));
+    return std::sqrt(x * x + y * y + z * z);
+}
+
+// The largest scale a model-to-world matrix applies along a model axis: the length of its longest column.
+float largestScale(const Matrix3x4& m) {
+    float largest = 0.0f;
+    for (int column = 0; column < 3; ++column)
+        largest = std::max(largest, m[0][column] * m[0][column] + m[1][column] * m[1][column] + m[2][column] * m[2][column]);
+    return std::sqrt(largest);
+}
 
 bool openFiles(const PrepareInputs& inputs, MdlView* mdl, VvdView* vvd, VtxView* vtx, std::string* error) {
     return mdl->open(inputs.mdl.get(), inputs.mdlSize, error) && vvd->open(inputs.vvd.get(), inputs.vvdSize, error) && vtx->open(inputs.vtx.get(), inputs.vtxSize, error);
@@ -282,7 +302,7 @@ void StudioRenderFront::drawDebugShapes(const DrawModelInfo& info, const BoneMat
 }
 
 void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo& info, Matrix3x4* boneToWorld, float* flexWeights,
-                                  float* flexDelayedWeights, const Vec3&, int flags) {
+                                  float* flexDelayedWeights, const Vec3& modelOrigin, int flags) {
     if (results) *results = DrawModelResults{};
     StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
     if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods || !boneToWorld) return;
@@ -316,6 +336,10 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     const uint64_t startTicks = accurateTime ? __rdtsc() : 0;
 
     DrawArgs args = argsFor(info, hardware, bones, header.numBones, flags, passesFor(info, flags));
+    // A LOD of kLodComputed is chosen from the size of the model at this point, as stock does.
+    args.origin[0] = modelOrigin.x;
+    args.origin[1] = modelOrigin.y;
+    args.origin[2] = modelOrigin.z;
     if (flexWeights && !(flags & kDrawNoFlexes)) {
         args.flexWeights = flexWeights;
         args.flexDelayedWeights = flexDelayedWeights;
@@ -349,9 +373,21 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // Lit from the context (SetAmbientLightColors, SetLocalLights), as DrawModel: stock passes the context to its static
     // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
+    if (services_->farView && !placeFarProp(info, modelToWorld, &args.lod)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     drawer_->drawModel(context_, args, nullptr);
     flushUnframedDraws();
+}
+
+// gfx_unlimited_distance: false for a prop that covers less than a pixel in the current view; otherwise `*lod` is raised to the
+// far LOD (lod.h). The model, its decals and its shadows all come here with the same prop and view, so they agree on both.
+bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int* lod) const {
+    const float origin[3] = {modelToWorld[0][3], modelToWorld[1][3], modelToWorld[2][3]};
+    const float unitSphereSize = services_->front->pixelWidthOfSphere(origin, 0.5f);
+    const float radius = boundingRadius(*static_cast<const MdlHeader*>(info.studioHdr)) * largestScale(modelToWorld);
+    if (coversLessThanOnePixel(unitSphereSize, radius)) return false;
+    *lod = farModelLod(*static_cast<const StudioHardwareData*>(info.hardwareData), *lod, unitSphereSize);
+    return true;
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {

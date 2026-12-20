@@ -41,6 +41,7 @@
 #include "jobpool.h"
 #include "bones.h"
 #include "ikguard.h"
+#include "farview.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
@@ -1982,6 +1983,46 @@ static void LogModelRefresh()
     refreshed = r; errors = e; visited = v; dropped = d; own = o;
 }
 
+// Unlimited view distance (farview.h): no far plane but the map's extent, no static prop or entity fade by distance.
+static unsigned char* g_farViewAt;   // client base while written
+static unsigned g_farViewParts;
+static bool OptionOn(const char* key);
+
+static void InstallFarViewOnce()   // game thread, between frames: no view is being set up
+{
+    static bool tried;
+    if (tried || !OptionOn("gfx_unlimited_distance")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    if (const char* why = farview::CheckClient(cl)) { Log("unlimited distance: not installed (%s)", why); return; }
+    unsigned parts = farview::AllParts;
+    auto en = reinterpret_cast<const unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (const char* why = en ? farview::CheckEngine(en) : "engine.dll not loaded")
+    {
+        parts &= ~farview::StaticPropFade;
+        Log("unlimited distance: static props keep their fade (%s)", why);
+    }
+    g_farViewAt = cl;
+    g_farViewParts = parts;
+    if (!farview::Apply(cl, parts))
+    {
+        farview::Remove(cl, parts);
+        g_farViewAt = nullptr;
+        Log("unlimited distance: not installed (could not unprotect client.dll's code)");
+        return;
+    }
+    Log("unlimited distance: on (far plane %.0f units%s, entities without distance fade)", farview::FarZ,
+        (parts & farview::StaticPropFade) ? ", static props without distance fade" : "");
+}
+
+static void RemoveFarView()   // game thread, between frames
+{
+    if (!g_farViewAt) return;
+    farview::Remove(g_farViewAt, g_farViewParts);
+    g_farViewAt = nullptr;
+}
+
 // Shadow drawing counters (shadowstat.h): calls, queued decals and time of RenderShadows.
 static unsigned char* g_shadowAt;   // engine base while installed
 static bool OptionOn(const char* key);
@@ -2498,6 +2539,7 @@ static void RunTasks(lua_State* main)
         InstallRenderThreadOnce();
         InstallBonesOnce();
         InstallIkGuardOnce();
+        InstallFarViewOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
@@ -2527,6 +2569,7 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2559,6 +2602,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallRenderThreadOnce();
         InstallBonesOnce();
         InstallIkGuardOnce();
+        InstallFarViewOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallModelRefreshOnce();

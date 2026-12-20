@@ -59,6 +59,8 @@ struct FrontServices {
     // Whether a static prop's colour meshes (its baked vertex lighting) are drawn: stock uses them only while the hardware config
     // reports colour on a second stream (studiorender.dll 0x14121). Unset: they are drawn.
     std::function<bool()> colorMeshesUsed;
+    // gfx_unlimited_distance (lod.h): static props far away take lower LODs, and those covering less than a pixel are not drawn.
+    bool farView = false;
 };
 
 // Obtains the services from the factory the engine hands to Connect (A2's G64MaterialSystem001, B2's data cache).
@@ -157,6 +159,7 @@ private:
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
     void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
     void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes);
+    bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int* lod) const;
     std::shared_ptr<DecalList> decalListOf(void* handle) const;
     bool ensureDecalGeometry(HardwareModel& model, const void* studioHdr);
     bool ensureTriangleGeometry(HardwareModel& model, const void* studioHdr);
