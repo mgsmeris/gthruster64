@@ -85,7 +85,7 @@ static inline void Prof(ProfStage stage, uint64_t ticks)
         named = true;
         g_profName("render");
     }
-    add(g_profIds[stage], ticks);
+    add(g_profIds[stage], ProfToQpc(ticks));   // the core counts in QueryPerformanceCounter ticks
 }
 static CreateInterfaceFn g_stockFactory = nullptr;
 
@@ -966,14 +966,13 @@ public:
         g_presentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
         if (!frame.dev) return;
         TraceFrameTick();
-        LARGE_INTEGER pt0; QueryPerformanceCounter(&pt0);
+        const uint64_t pt0 = ProfNow();
         struct PresentEnd
         {
-            Renderer::Prof& p; LARGE_INTEGER t0;
+            Renderer::Prof& p; uint64_t t0;
             ~PresentEnd()
             {
-                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
-                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                const uint64_t ticks = ProfNow() - t0;
                 p.presentTicks += ticks;
                 Prof(ProfPresent, ticks);
             }
@@ -1164,12 +1163,19 @@ public:
         p.texTicks -= lastProf.texTicks; p.meshCalls -= lastProf.meshCalls; p.passes -= lastProf.passes;
         lastProf = now10;
         uint64_t f = frames ? frames : 1;
-        LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-        auto ms = [&](uint64_t t) { return double(t) * 1000.0 / double(fq.QuadPart) / double(f); };
+        const double tickRate = ProfFrequency();
+        auto ms = [&](uint64_t t) { return double(t) * 1000.0 / tickRate / double(f); };
+        // the GPU's time per frame it finished in the window (frame.h's timestamps)
+        static uint64_t lastGpuTicks = 0, lastGpuFrames = 0;
+        const uint64_t gpuTicks = frame.gpuTicks.load(std::memory_order_relaxed), gpuFrames = frame.gpuFrames.load(std::memory_order_acquire);
+        char gpu[48] = ", GPU not timed";
+        if (gpuFrames > lastGpuFrames && frame.gpuFrequency)
+            snprintf(gpu, sizeof gpu, ", GPU %.2f ms", double(gpuTicks - lastGpuTicks) * 1000.0 / double(frame.gpuFrequency) / double(gpuFrames - lastGpuFrames));
+        lastGpuTicks = gpuTicks; lastGpuFrames = gpuFrames;
         if (!first)
-            Say("shaderapi12: per frame over %llu frames: material draws %.2f ms (recording %.2f ms), pipelines made %.2f ms (%llu new), present %.2f ms, sync wait %.2f ms; %llu draws, %llu skipped, %.0f KB constants",
+            Say("shaderapi12: per frame over %llu frames: material draws %.2f ms (recording %.2f ms), pipelines made %.2f ms (%llu new), present %.2f ms, sync wait %.2f ms%s; %llu draws, %llu skipped, %.0f KB constants",
                 (unsigned long long)frames, ms(p.drawMeshTicks), ms(p.recordTicks), ms(p.psoTicks), (unsigned long long)(render.psoMade - lastPsos),
-                ms(p.presentTicks), ms(p.syncTicks), (unsigned long long)((render.draws - lastDraws) / f), (unsigned long long)((render.skipped - lastSkipped) / f),
+                ms(p.presentTicks), ms(p.syncTicks), gpu, (unsigned long long)((render.draws - lastDraws) / f), (unsigned long long)((render.skipped - lastSkipped) / f),
                 double(p.cbBytes) / 1024.0 / double(f));
         // the material draw split: material code (the shader DLL and the material system between
         // our calls) is what is left of the draws after our own stages
@@ -1207,6 +1213,7 @@ public:
         static uint64_t lastSubmits[Frame::Causes] = {}, lastWait = 0;
         uint64_t s[Frame::Causes], any = 0;
         for (int k = 0; k < Frame::Causes; k++) { s[k] = frame.submits[k] - lastSubmits[k]; any += s[k]; lastSubmits[k] = frame.submits[k]; }
+        LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);   // submitWaitTicks are QueryPerformanceCounter ticks (frame.h)
         if (!first && any)
             Say("shaderapi12: submits within frames: %llu for ReadPixels, %llu for texture locks, %llu for uploads, %llu for mode changes, %llu for occlusion queries (no wait); %.1f ms waited in %llu frames",
                 (unsigned long long)s[Frame::ForReadPixels], (unsigned long long)s[Frame::ForTextureLock], (unsigned long long)s[Frame::ForUploads], (unsigned long long)s[Frame::ForMode],
@@ -1392,14 +1399,14 @@ public:
     void DrawMesh(const DrawCall& d)
     {
         ApiLock lock;
-        LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
+        const uint64_t t0 = ProfNow();
         struct End
         {
-            Renderer::Prof& p; LARGE_INTEGER t0;
+            Renderer::Prof& p; uint64_t t0;
             ~End()
             {
-                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
-                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                const uint64_t t1 = ProfNow();
+                const uint64_t ticks = (t1 - t0);
                 p.drawMeshTicks += ticks;
                 Prof(ProfDrawMesh, ticks);
             }
@@ -1421,8 +1428,8 @@ public:
             xf.Commit(consts, fog, fogZ, device->frame.reversedDepth);
         }
         {
-            LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
-            const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+            const uint64_t t1 = ProfNow();
+            const uint64_t ticks = (t1 - t0);
             device->render.prof.commitTicks += ticks;
             Prof(ProfCommit, ticks);
         }
@@ -1437,14 +1444,14 @@ public:
         if (!cur.mesh) return;
         Renderer::Prof& pf = device->render.prof;
         pf.passes++;
-        LARGE_INTEGER p0; QueryPerformanceCounter(&p0);
+        const uint64_t p0 = ProfNow();
         struct PassEnd
         {
-            Renderer::Prof& p; LARGE_INTEGER t0;
+            Renderer::Prof& p; uint64_t t0;
             ~PassEnd()
             {
-                LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
-                const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+                const uint64_t t1 = ProfNow();
+                const uint64_t ticks = (t1 - t0);
                 p.passTicks += ticks;
                 Prof(ProfPass, ticks);
             }
@@ -1485,8 +1492,8 @@ public:
         else st.viewport = { 0, 0, float(f.width), float(f.height), 0, 1 };
         st.scissor = scissor; st.scissorOn = scissorOn;
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
-        LARGE_INTEGER p1; QueryPerformanceCounter(&p1);
-        pf.prepTicks += uint64_t(p1.QuadPart - p0.QuadPart);
+        const uint64_t p1 = ProfNow();
+        pf.prepTicks += (p1 - p0);
         if (device->TracksScene()) TrackSceneBoundary();
         {
             // targets and texture states as the last pass left them while nothing they come
@@ -1502,8 +1509,8 @@ public:
         }
         st.tex = &texSet; st.rt = &targets;
         {
-            LARGE_INTEGER p2; QueryPerformanceCounter(&p2);
-            const uint64_t ticks = uint64_t(p2.QuadPart - p1.QuadPart);
+            const uint64_t p2 = ProfNow();
+            const uint64_t ticks = (p2 - p1);
             pf.texTicks += ticks;
             Prof(ProfTextures, ticks);
         }
@@ -2255,10 +2262,9 @@ public:
     void ForceHardwareSync() override
     {
         if (!device->frame.dev) return;
-        LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+        const uint64_t t0 = ProfNow();
         device->frame.SyncPrevious();
-        QueryPerformanceCounter(&t1);
-        const uint64_t ticks = uint64_t(t1.QuadPart - t0.QuadPart);
+        const uint64_t ticks = ProfNow() - t0;
         device->render.prof.syncTicks += ticks;
         Prof(ProfGpuWait, ticks);
     }
@@ -3302,8 +3308,8 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f)
     static uint64_t lastDraws = 0, lastSkipped = 0, lastWaits = 0, lastCompiled = 0, lastCompileMs = 0, lastDisk = 0, lastPsos = 0;
     Renderer& r = s_dev.render;
     Renderer::Prof p = r.prof;
-    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-    auto ms = [&](uint64_t now, uint64_t before) { return float(double(now - before) * 1000.0 / double(fq.QuadPart)); };
+    const double tickRate = ProfFrequency();
+    auto ms = [&](uint64_t now, uint64_t before) { return float(double(now - before) * 1000.0 / tickRate); };
     f.drawMs = ms(p.drawMeshTicks, last.drawMeshTicks);
     f.recordMs = ms(p.recordTicks, last.recordTicks);
     f.presentMs = ms(p.presentTicks, last.presentTicks);
@@ -3311,6 +3317,15 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f)
     f.pipelineMs = ms(p.psoTicks, last.psoTicks);
     f.constantKB = uint32_t((p.cbBytes - last.cbBytes) / 1024);
     last = p;
+    {
+        // the GPU frames finished since the last call; their average (usually one frame)
+        static uint64_t lastGpuTicks = 0, lastGpuFrames = 0;
+        Frame& fr = s_dev.frame;
+        const uint64_t frames = fr.gpuFrames.load(std::memory_order_acquire), ticks = fr.gpuTicks.load(std::memory_order_relaxed);
+        if (frames > lastGpuFrames && fr.gpuFrequency)
+            f.gpuMs = float(double(ticks - lastGpuTicks) * 1000.0 / double(fr.gpuFrequency) / double(frames - lastGpuFrames));
+        lastGpuTicks = ticks; lastGpuFrames = frames;
+    }
     uint64_t draws = r.draws, skipped = r.skipped, waits = r.shaderWaits + r.pipelineWaits, compiled = s_shaders.compiled, compileMs = s_shaders.compileMs,
              disk = s_shaders.diskHits, psos = r.psoMade + s_warm.count.urgent;     // those a draw needed first
     f.draws = uint32_t(draws - lastDraws); f.skipped = uint32_t(skipped - lastSkipped); f.waitingShaders = uint32_t(waits - lastWaits);
@@ -3319,10 +3334,19 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f)
     lastDraws = draws; lastSkipped = skipped; lastWaits = waits; lastCompiled = compiled; lastCompileMs = compileMs; lastDisk = disk; lastPsos = psos;
 }
 // The draw path's cumulative stage ticks (tests): drawMesh, commit, pass, prep, tex, record, passes
+// Nanoseconds the drawing thread has waited in total for the GPU and the swap chain (not busy).
+extern "C" uint64_t Sa12IdleNanoseconds()
+{
+    const uint64_t ticks = sa12::s_dev.frame.idleTicks.load(std::memory_order_relaxed);
+    return uint64_t(double(ticks) * 1e9 / sa12::ProfFrequency());
+}
+
 extern "C" void Sa12DrawSplit(uint64_t out[7])
 {
     const sa12::Renderer::Prof& p = sa12::s_dev.render.prof;
-    out[0] = p.drawMeshTicks; out[1] = p.commitTicks; out[2] = p.passTicks; out[3] = p.prepTicks; out[4] = p.texTicks; out[5] = p.recordTicks; out[6] = p.passes;
+    using sa12::ProfToQpc;
+    out[0] = ProfToQpc(p.drawMeshTicks); out[1] = ProfToQpc(p.commitTicks); out[2] = ProfToQpc(p.passTicks); out[3] = ProfToQpc(p.prepTicks);
+    out[4] = ProfToQpc(p.texTicks); out[5] = ProfToQpc(p.recordTicks); out[6] = p.passes;   // in QueryPerformanceCounter ticks
 }
 // Live shader state for the overlay: compiling now, queued, combos made, pipelines, and a file being compiled.
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize)

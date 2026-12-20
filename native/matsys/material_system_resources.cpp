@@ -102,7 +102,9 @@ void MaterialSystem::setConsole(const char* name, float value) {
 }
 
 MaterialSystem::MaterialSystem() = default;
-MaterialSystem::~MaterialSystem() = default;   // here, where SystemConsole is complete
+// Here, where SystemConsole is complete. The backend goes first: the frames its queue still holds release their model-draw slots
+// into studio_, which is declared after it and so would be destroyed before it.
+MaterialSystem::~MaterialSystem() { destroyBackend(); }
 
 void MaterialSystem::registerConsole() {
     if (!cvar_) return;

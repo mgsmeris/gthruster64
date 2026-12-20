@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 #include "aa.h"
+#include "proftime.h"
 #include "depth.h"
 #include "msaa.h"
 #include "sharpen.h"
@@ -215,7 +216,7 @@ public:
             "pixel shader combo missing", "no pixel shader, colour writes or alpha test on", "pipeline not made", "mesh has no buffers" };
         return r >= 0 && r < SkipReasons ? n[r] : "?";
     }
-    // render-thread timing (QueryPerformanceCounter ticks), reported every 10 s by Present
+    // render-thread timing (ProfNow ticks, proftime.h), reported every 10 s by Present
     // cumulative counters; the draw path's stages are timed once per draw call or pass (not per
     // vertex): commit is DrawMesh's transform/fog commit before the material runs, prep the pass
     // state (transforms, snapshot, clip planes), tex the targets and texture tables, record the
@@ -523,8 +524,8 @@ public:
     // list's; pipelines, layouts and shaders come from caches keyed by 64-bit hashes.
     void Draw(Mesh* mesh, const CPrimList* lists, int n, const DrawState& st, ShaderManager& shaders, const SnapshotTable& names)
     {
-        LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
-        struct End { Prof& p; LARGE_INTEGER t0; ~End() { LARGE_INTEGER t1; QueryPerformanceCounter(&t1); p.recordTicks += uint64_t(t1.QuadPart - t0.QuadPart); } } end{ prof, t0 };
+        const uint64_t t0 = ProfNow();
+        struct End { Prof& p; uint64_t t0; ~End() { p.recordTicks += ProfNow() - t0; } } end{ prof, t0 };
         const Snapshot& s = *st.snap;
         bool fixedFunction = !s.UsesShaders();
         if (fixedFunction && !s.ffUsed) { Skip(SkipNoShaders, names, s, st.vsIndex, st.psIndex); return; }
@@ -634,9 +635,10 @@ public:
             {
                 if (pipelineWaitedMs >= PipelineAskMs && !pipelineWaitUnlimited) { pipelineWaits++; return; }
                 LARGE_INTEGER w0, w1, fq; QueryPerformanceCounter(&w0); QueryPerformanceFrequency(&fq);
+                const uint64_t s0 = ProfNow();
                 a = source->Find(key, use(), pipelineWaitUnlimited ? 1e9 : (std::max)(PipelineBudgetMs - pipelineWaitedMs, 0.0), made);
                 QueryPerformanceCounter(&w1);
-                prof.psoTicks += uint64_t(w1.QuadPart - w0.QuadPart);
+                prof.psoTicks += ProfNow() - s0;
                 pipelineWaitedMs += double(w1.QuadPart - w0.QuadPart) * 1000.0 / double(fq.QuadPart);
                 if (a == PipelineSource::Pending) { pipelineWaits++; return; }
                 if (a == PipelineSource::Ready) pipelinesReady++;
@@ -1051,10 +1053,9 @@ private:
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         Describe(d, root.Get(), s, vs, ps, il, nil, tt, cullCW, rtf, nrt, dsf, samples);
         ComPtr<ID3D12PipelineState> p;
-        LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+        const uint64_t t0 = ProfNow();
         HRESULT hr = dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));
-        QueryPerformanceCounter(&t1);
-        prof.psoTicks += uint64_t(t1.QuadPart - t0.QuadPart);
+        prof.psoTicks += ProfNow() - t0;
         if (FAILED(hr))
         {
             char b[96];

@@ -21,6 +21,7 @@ QueuedMesh::QueuedMesh(QueuedRenderContext& owner, VertexFormat_t format, bool d
 }
 
 void QueuedMesh::setFormat(VertexFormat_t format) {
+    ++dataVersion_;
     format_ = format;
     stride_ = 0;
     if (format) {
@@ -37,12 +38,14 @@ int QueuedMesh::maxVertices() const {
 int QueuedMesh::GetRoomRemaining() const { return dynamic_ ? maxVertices() - vertexCount_ : 0; }
 
 void QueuedMesh::newBatch() {
+    ++dataVersion_;
     vertexCount_ = 0;
     indexCount_ = 0;
     drawn_ = false;
 }
 
 void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, IMesh* vertexOverride, IMesh* indexOverride) {
+    ++dataVersion_;
     requestedFormat_ = requested;
     vertexOverride_ = vertexOverride;
     const bool ownIndices = indexOverride == this;
@@ -60,6 +63,7 @@ void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, I
 // ---- vertices
 
 bool QueuedMesh::Lock(int vertexCount, bool append, VertexDesc_t& desc) {
+    ++dataVersion_;
     if (vertexCount <= 0 || !stride_) {
         sa12::ComputeVertexDesc(nullptr, 0, desc);
         desc.m_nFirstVertex = 0;
@@ -90,6 +94,7 @@ void QueuedMesh::Unlock(int vertexCount, VertexDesc_t&) {
 // ---- indices
 
 uint16_t* QueuedMesh::indexLock(int count, int first, IndexDesc_t& desc) {
+    ++dataVersion_;
     if (count <= 0) {
         desc.m_pIndices = scratchIndices();
         desc.m_nIndexSize = 0;
@@ -171,6 +176,7 @@ void QueuedMesh::ModifyBegin(int firstVertex, int vertexCount, int firstIndex, i
 }
 
 void QueuedMesh::ModifyBeginEx(bool readOnly, int firstVertex, int vertexCount, int firstIndex, int indexCount, MeshDesc_t& desc) {
+    ++dataVersion_;
     if (stride_ && vertexCount > 0 && static_cast<size_t>(firstVertex + vertexCount) * stride_ <= vertices_.size()) {
         sa12::ComputeVertexDesc(vertices_.data() + static_cast<size_t>(firstVertex) * stride_, format_, desc);
         lockFirstVertex_ = firstVertex;

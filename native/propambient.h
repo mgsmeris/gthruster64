@@ -351,6 +351,8 @@ inline bool HookSite(unsigned char* engine, unsigned char* stubs)
 inline bool BeginLoad()
 {
     unsigned char* engine = g_engine;
+    // a site another module rewrote since (EndLoad left its bytes alone) is not written over: the load runs unbatched
+    if (memcmp(engine + RvaLeafMark, LeafMark, sizeof LeafMark) != 0 || memcmp(engine + RvaRayCall, RayCall, sizeof RayCall) != 0) return false;
     if (!Write(engine + RvaLeafMark, g_leafCode, sizeof g_leafCode)) return false;
     if (Write(engine + RvaRayCall, g_rayCallCode, sizeof g_rayCallCode))
     {

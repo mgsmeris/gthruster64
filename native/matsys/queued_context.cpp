@@ -3,8 +3,10 @@
 #include "materialsystem/deformations.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <type_traits>
 #include <utility>
 
@@ -855,7 +857,64 @@ void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCo
     command->count = indexCount;
 }
 
+namespace {
+// The lowest and highest vertex `count` indices name; SSE2 has signed 16-bit min/max only, so the sign bit is flipped around them.
+void indexBounds(const uint16_t* in, int count, uint16_t& low, uint16_t& high) {
+    const __m128i flip = _mm_set1_epi16(static_cast<short>(0x8000));
+    __m128i lo = _mm_set1_epi16(0x7FFF), hi = _mm_set1_epi16(static_cast<short>(0x8000));
+    int i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const __m128i v = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i)), flip);
+        lo = _mm_min_epi16(lo, v);
+        hi = _mm_max_epi16(hi, v);
+    }
+    alignas(16) int16_t los[8], his[8];
+    _mm_store_si128(reinterpret_cast<__m128i*>(los), lo);
+    _mm_store_si128(reinterpret_cast<__m128i*>(his), hi);
+    int l = 0xFFFF, h = 0;
+    for (int k = 0; k < 8; ++k) {
+        l = (std::min)(l, static_cast<int>(static_cast<uint16_t>(los[k] ^ 0x8000)));
+        h = (std::max)(h, static_cast<int>(static_cast<uint16_t>(his[k] ^ 0x8000)));
+    }
+    for (; i < count; ++i) {
+        l = (std::min)(l, static_cast<int>(in[i]));
+        h = (std::max)(h, static_cast<int>(in[i]));
+    }
+    low = static_cast<uint16_t>(l);
+    high = static_cast<uint16_t>(h);
+}
+
+void copyRebased(uint16_t* out, const uint16_t* in, int count, uint16_t base) {
+    if (base == 0) {
+        std::memcpy(out, in, static_cast<size_t>(count) * sizeof(uint16_t));
+        return;
+    }
+    const __m128i sub = _mm_set1_epi16(static_cast<short>(base));
+    int i = 0;
+    for (; i + 8 <= count; i += 8)
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_sub_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i)), sub));
+    for (; i < count; ++i) out[i] = static_cast<uint16_t>(in[i] - base);
+}
+}   // namespace
+
+void QueuedRenderContext::tallyDynamic(bool again, int indices, size_t vertexBytes) {
+    DynamicTally& t = dynamicTally_;
+    ++t.draws;
+    t.again += again ? 1 : 0;
+    t.indices += static_cast<uint64_t>(indices);
+    t.vertexBytes += vertexBytes;
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (t.since == 0) t.since = now;
+    if (now - t.since < 10) return;
+    Note("dynamic draws in the last %lld s: %llu (%llu sent a drawn mesh's data again), %.1f M indices, %.1f MB vertices sent",
+         static_cast<long long>(now - t.since), static_cast<unsigned long long>(t.draws), static_cast<unsigned long long>(t.again),
+         double(t.indices) / 1e6, double(t.vertexBytes) / 1e6);
+    t = DynamicTally{};
+    t.since = now;
+}
+
 void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount) {
+    const bool again = mesh.isDrawn();
     mesh.drawn();
     if (!currentMaterial_ || currentHidden_) return;
     FrameBuffer& buffer = queue_.recording();
@@ -871,10 +930,53 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     command->vertexOverride = nullptr;
     command->indexOverride = nullptr;
 
+    // The same data in the same recording buffer: the render thread draws the range from what it uploaded for the last draw.
+    const uint64_t serial = queue_.bufferSerial();
+    QueuedMesh::Sent& sent = mesh.sent;
+    const bool repeat = sent.serial == serial && sent.version == mesh.dataVersion();
+
+    // A range of a mesh's own indices: the engine appends batch after batch to one dynamic mesh and draws each new batch's range,
+    // so only that range and the vertices it names are sent (sending the whole mesh each time made the copies grow with the square
+    // of the batches: 13 M indices a frame over a city). The indices are rebased on the first vertex sent and drawn from 0.
+    const int pendingIndices = mesh.pendingIndices();
+    if (!repeat && !mesh.indexOverride() && firstIndex >= 0 && indexCount > 0 && firstIndex + indexCount <= pendingIndices &&
+        draw.primitive != MATERIAL_POINTS && (firstIndex > 0 || indexCount < pendingIndices)) {
+        const uint16_t* source = mesh.indexData() + firstIndex;
+        uint16_t low = 0, high = 0;
+        IMesh* vertexOverride = mesh.vertexOverride();
+        const bool ownVertices = !vertexOverride && mesh.pendingVertices() > 0;
+        if (ownVertices) indexBounds(source, indexCount, low, high);
+        if (!ownVertices || high < mesh.pendingVertices()) {
+            if (vertexOverride) {
+                auto* ours = reinterpret_cast<QueuedMesh*>(vertexOverride);
+                if (staticMeshes_.count(ours)) command->vertexOverride = ours;
+                else draw.vertexOverride = vertexOverride;
+            } else if (ownVertices) {
+                const int vertexCount = high - low + 1;
+                const size_t bytes = static_cast<size_t>(vertexCount) * mesh.vertexBytes();
+                auto* vertices = static_cast<uint8_t*>(buffer.allocateData(bytes));
+                std::memcpy(vertices, mesh.vertexData() + static_cast<size_t>(low) * mesh.vertexBytes(), bytes);
+                draw.vertices = vertices;
+                draw.vertexCount = vertexCount;
+            }
+            auto* indices = static_cast<uint16_t*>(buffer.allocateData(static_cast<size_t>(indexCount) * sizeof(uint16_t)));
+            copyRebased(indices, source, indexCount, ownVertices ? low : 0);
+            draw.indices = indices;
+            draw.indexCount = indexCount;
+            draw.firstIndex = 0;
+            sent.serial = ~0ull;   // the copy holds one range: a later draw of this data sends its own
+            tallyDynamic(false, indexCount, static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
+            return;
+        }
+    }
+
     if (IMesh* override = mesh.vertexOverride()) {
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
         if (staticMeshes_.count(ours)) command->vertexOverride = ours;
         else draw.vertexOverride = override;
+    } else if (repeat) {
+        draw.vertices = sent.vertices;
+        draw.vertexCount = sent.vertexCount;
     } else if (mesh.pendingVertices() > 0) {
         const size_t bytes = static_cast<size_t>(mesh.pendingVertices()) * mesh.vertexBytes();
         auto* vertices = static_cast<uint8_t*>(buffer.allocateData(bytes));
@@ -886,6 +988,9 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
         if (staticMeshes_.count(ours)) command->indexOverride = ours;
         else draw.indexOverride = override;
+    } else if (repeat) {
+        draw.indices = sent.indices;
+        draw.indexCount = sent.indexCount;
     } else if (mesh.pendingIndices() > 0) {
         const size_t bytes = static_cast<size_t>(mesh.pendingIndices()) * sizeof(uint16_t);
         auto* indices = static_cast<uint16_t*>(buffer.allocateData(bytes));
@@ -893,6 +998,9 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
         draw.indices = indices;
         draw.indexCount = mesh.pendingIndices();
     }
+    draw.repeat = repeat;
+    if (!repeat) sent = {serial, mesh.dataVersion(), draw.vertices, draw.indices, draw.vertexCount, draw.indexCount};
+    tallyDynamic(again && !repeat, repeat ? 0 : draw.indexCount, repeat ? 0 : static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
 }
 
 void QueuedRenderContext::recordPrimitive(QueuedMesh& mesh, MaterialPrimitiveType_t type) {

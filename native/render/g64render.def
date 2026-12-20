@@ -3,6 +3,7 @@
 LIBRARY g64render
 EXPORTS
     G64RenderCreateInterface
+    G64RenderQueueState
     G64RenderSetCvarSlot
     Sa12AaMethodAvailable
     Sa12AaMethodCost

@@ -351,7 +351,10 @@ sealed class OverlayForm : Form
             double draw = last1.Average(f => f.DrawMs), rec = last1.Average(f => f.RecordMs), present = last1.Average(f => f.PresentMs),
                 gpu = last1.Average(f => f.GpuWaitMs), frameMs = last1.Average(f => f.FrameMs);
             g.DrawString("render thread", fontSmall, dim, pad, y2);
-            var dr = $"{last1.Average(f => (double)f.Draws):N0} draws" + (last1.Sum(f => (long)f.Skipped) > 0 ? $" · {last1.Average(f => (double)f.Skipped):0} skipped" : "");
+            var gpuTimed = last1.Where(f => f.GpuMs > 0).ToList();
+            var dr = $"{last1.Average(f => (double)f.Draws):N0} draws" + (last1.Sum(f => (long)f.Skipped) > 0 ? $" · {last1.Average(f => (double)f.Skipped):0} skipped" : "") +
+                (gpuTimed.Count > 0 ? $" · GPU {gpuTimed.Average(f => f.GpuMs):0.0} ms" : "") +
+                (last1.Any(f => f.RenderBusyMs > 0) ? $" · busy {last1.Average(f => f.RenderBusyMs):0.0} ms" : "");
             g.DrawString(dr, fontSmall, main, W - pad - g.MeasureString(dr, fontSmall).Width, y2);
             var parts = new[] { (DrawColor, "draw", Math.Max(0, draw - rec)), (RecordColor, "record", rec), (PresentColor, "present", present), (GpuWaitColor, "GPU wait", gpu) };
             float x = pad, barW = W - pad * 2;

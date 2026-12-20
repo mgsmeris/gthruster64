@@ -10,6 +10,7 @@
 // A material with a proxy changes at nearly every bind, so its blocks are reused: a block whose last reference is given
 // back waits in the material's pool, and the next capture only copies the values into it.
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -23,13 +24,19 @@ namespace g64ms {
 class Material;
 class VarBlock;
 
-// The spare blocks of one material. take and give are the game thread's. The material closes its pool when its list of variables
+// The spare blocks of one material. take and give are the game thread's. A material whose proxies change a variable on every draw
+// captures one block per draw, and up to three frames of them are in flight: the pool keeps as many spares as were out at once
+// (at least kMinSpare, at most kMaxSpare), so a busy view reuses its blocks instead of building and freeing them every frame.
+// Every kTrimEvery blocks given back, half the spares that stayed unused since the last look are freed and the peak lowered by
+// as many, so a quieter view gives the memory back.
+// The material closes its pool when its list of variables
 // changes or it is destroyed, which a load job may do while blocks of the old list are still in recorded frames: close only stops
 // the pool from keeping blocks, and those given back afterwards delete themselves. The spare ones go with the pool, which lives
 // until the material and every block in use have let go of it.
 class VarBlockPool {
 public:
-    static constexpr size_t kMaxSpare = 32;
+    static constexpr size_t kMinSpare = 32;
+    static constexpr size_t kMaxSpare = 4096;
 
     VarBlockPool() = default;
     ~VarBlockPool();
@@ -37,12 +44,22 @@ public:
     VarBlockPool& operator=(const VarBlockPool&) = delete;
 
     VarBlock* take();
-    // False when the pool is closed or full: the block is not kept.
+    // A block made for this pool because it had no spare.
+    void noteMade() { peakOut_ = (std::max)(peakOut_, ++out_); }
+    // A block of this pool deleted instead of kept.
+    void noteDeleted() { --out_; }
+    // False when the pool is closed or full: the block is not kept (the caller deletes it).
     bool give(VarBlock* block);
     void close() { closed_.store(true, std::memory_order_relaxed); }   // any thread
 
 private:
     std::vector<VarBlock*> spare_;
+    void trim();
+    static constexpr size_t kTrimEvery = 4096;   // blocks given back between looks at spares nobody took
+    size_t out_ = 0;       // blocks of this pool alive outside spare_
+    size_t peakOut_ = 0;   // the most that were alive outside spare_ at once, lowered again by trim
+    size_t lowSpare_ = 0;  // the fewest spares since the last trim: that many were never needed
+    size_t gives_ = 0;
     std::atomic<bool> closed_{false};
 };
 

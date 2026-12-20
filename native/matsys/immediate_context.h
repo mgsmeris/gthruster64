@@ -83,6 +83,8 @@ public:
     void readPixels(int x, int y, int width, int height, uint8_t* rgba);
 
     uint64_t drawCalls() const { return drawCalls_; }
+    // Moves every time the dynamic mesh is handed out: a holder whose count is still current knows nobody locked it since.
+    uint64_t dynamicFetches() const { return dynamicFetches_; }
 
 private:
     IShaderAPI& api_;
@@ -91,6 +93,7 @@ private:
     Material* bound_ = nullptr;
     Vector toneMappingScale_ = Vector(1.0f, 1.0f, 1.0f);
     uint64_t drawCalls_ = 0;
+    uint64_t dynamicFetches_ = 0;
 };
 
 }   // namespace g64ms

@@ -86,6 +86,17 @@ private:
     sr::StudioServiceSet set_{this, this};
     Material* glintMaterial_ = nullptr;
     std::vector<BindRecord*> pendingBinds_;     // game thread: prepared since the last slot was reserved
+    // Game thread: records and bind lists of slots the render thread has run, for the next draws (a busy view prepares thousands
+    // of binds a frame; reusing them keeps those allocations off the game thread).
+    std::vector<BindRecord*> spareRecords_;
+public:
+    // Nanoseconds the render thread has waited in total for the game thread to fill a model slot (idle, not busy).
+    static uint64_t slotWaitNanoseconds() { return s_slotWaitNanoseconds.load(std::memory_order_relaxed); }
+private:
+    static std::atomic<uint64_t> s_slotWaitNanoseconds;
+    std::vector<std::vector<BindRecord*>> spareBindLists_;
+    BindRecord* takeRecord(Material* material, VarBlock* block);
+    void giveBack(Slot& slot);
 
     // The variables a draw overrides, as copies for one bind; render thread.
     std::vector<std::unique_ptr<class MaterialVar>> overrideVars_;

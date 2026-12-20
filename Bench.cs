@@ -51,7 +51,7 @@ static class Bench
         ("gpu_wait_ms", f => f.GpuWaitMs), ("shader_ms", f => f.ShaderMs), ("pipeline_ms", f => f.PipelineMs),
         ("draws", f => f.Draws), ("skipped", f => f.Skipped), ("waiting_shaders", f => f.WaitingShaders),
         ("shaders_compiled", f => f.ShadersCompiled), ("shaders_from_cache", f => f.ShadersFromCache),
-        ("pipelines_made", f => f.PipelinesMade), ("constant_kb", f => f.ConstantKB), ("gc_ms", f => f.GcMs),
+        ("pipelines_made", f => f.PipelinesMade), ("constant_kb", f => f.ConstantKB), ("gc_ms", f => f.GcMs), ("gpu_ms", f => f.GpuMs), ("render_busy_ms", f => f.RenderBusyMs),
     };
 
     static readonly JsonSerializerOptions Json = new()

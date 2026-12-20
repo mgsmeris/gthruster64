@@ -330,6 +330,9 @@ private:
     Material* currentMaterial_ = nullptr;
     bool currentHidden_ = false;   // the bound material is still loading: its draws are not recorded
     void* lastProxyData_ = nullptr;
+    // What dynamic draws sent the render thread, noted every 10 s: draws, those that sent a mesh's data again, indices, vertex bytes.
+    struct DynamicTally { uint64_t draws = 0, again = 0, indices = 0, vertexBytes = 0; int64_t since = 0; } dynamicTally_;
+    void tallyDynamic(bool again, int indices, size_t vertexBytes);
     uint64_t lastKeptSerial_ = ~0ull;
     ITexture* lastKeptTexture_ = nullptr;
 

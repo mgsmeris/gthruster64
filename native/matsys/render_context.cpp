@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <functional>
 
 #include "materialsystem/imesh.h"
@@ -127,7 +128,30 @@ void RenderContext::bindRecorded(Material& material, IMaterialVar** params, Mate
     immediate_.bind(material, bound);
 }
 
+namespace {
+// The recorded indices into the mesh's (write-combined upload) memory, rebased on the vertices the lock placed: a copy when they
+// start at 0, the usual case with a vertex override, and eight at a time otherwise.
+void copyIndices(unsigned short* out, const uint16_t* in, int count, unsigned short firstVertex) {
+    if (firstVertex == 0) {
+        std::memcpy(out, in, static_cast<size_t>(count) * sizeof(uint16_t));
+        return;
+    }
+    const __m128i add = _mm_set1_epi16(static_cast<short>(firstVertex));
+    int i = 0;
+    for (; i + 8 <= count; i += 8)
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_add_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i)), add));
+    for (; i < count; ++i) out[i] = static_cast<unsigned short>(in[i] + firstVertex);
+}
+}   // namespace
+
 void RenderContext::drawDynamic(const DynamicDraw& draw) {
+    const LastDynamic& last = lastDynamic_;
+    if (draw.repeat && last.mesh && last.fetch == immediate_.dynamicFetches() && last.vertices == draw.vertices && last.indices == draw.indices &&
+        last.vertexOverride == draw.vertexOverride && last.indexOverride == draw.indexOverride && last.format == draw.format) {
+        last.mesh->SetPrimitiveType(draw.primitive);
+        last.mesh->Draw(draw.firstIndex, draw.indexDrawCount);
+        return;
+    }
     IMesh* mesh = draw.format ? immediate_.dynamicMeshWithFormat(draw.format, draw.buffered, draw.vertexOverride, draw.indexOverride)
                               : immediate_.dynamicMesh(draw.buffered, draw.vertexOverride, draw.indexOverride);
     if (!mesh) return;
@@ -136,11 +160,10 @@ void RenderContext::drawDynamic(const DynamicDraw& draw) {
     mesh->LockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);
     if (!draw.vertexOverride && draw.vertexCount > 0 && desc.m_pPosition)
         std::memcpy(desc.m_pPosition, draw.vertices, static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
-    if (!draw.indexOverride && draw.indexCount > 0 && desc.m_pIndices) {
-        const unsigned short firstVertex = static_cast<unsigned short>(desc.m_nFirstVertex);
-        for (int i = 0; i < draw.indexCount; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(draw.indices[i] + firstVertex);
-    }
+    if (!draw.indexOverride && draw.indexCount > 0 && desc.m_pIndices)
+        copyIndices(desc.m_pIndices, draw.indices, draw.indexCount, static_cast<unsigned short>(desc.m_nFirstVertex));
     mesh->UnlockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);
+    lastDynamic_ = {mesh, draw.vertices, draw.indices, draw.vertexOverride, draw.indexOverride, draw.format, immediate_.dynamicFetches()};
     mesh->Draw(draw.firstIndex, draw.indexDrawCount);
 }
 

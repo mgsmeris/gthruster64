@@ -10,7 +10,7 @@ namespace GThruster64;
 static class Tm
 {
     public const uint Magic = 0x34365447;      // "GT64"
-    public const uint Version = 1;
+    public const uint Version = 2;
     public const int FrameCapacity = 8192;
     public const int EventCapacity = 2048;
 
@@ -55,6 +55,8 @@ struct TmFrame
     public float FrameMs, GameMs, RenderWaitMs, DrawMs, RecordMs, PresentMs, GpuWaitMs, ShaderMs, PipelineMs;
     public uint Draws, Skipped, WaitingShaders, ShadersCompiled, ShadersFromCache, PipelinesMade, ConstantKB;
     public float GcMs;   // Lua collector time in the frame (the native field was padding before 0.2.24: 0 from older modules)
+    public float GpuMs;  // GPU busy time of the latest finished frame, D3D12 (padding before 0.2.80: 0 from older modules)
+    public float RenderBusyMs;   // our material system: the render thread's busy time since the last frame
 }
 
 /// <summary>telemetry::Event.</summary>

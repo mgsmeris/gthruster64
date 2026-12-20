@@ -1,5 +1,6 @@
 #include "studio_services.h"
 
+#include <chrono>
 #include <cstring>
 #include <string_view>
 
@@ -48,7 +49,8 @@ public:
 };
 
 struct StudioServices::Slot {
-    Slot() { commands.slot = this; }
+    explicit Slot(StudioServices& owner) : owner(owner) { commands.slot = this; }
+    StudioServices& owner;
     SlotStream commands;
     std::vector<BindRecord*> binds;
     std::atomic<bool> filled{false};
@@ -62,8 +64,32 @@ struct StudioServices::Geometry {
     std::atomic<bool> resident{false};
 };
 
+std::atomic<uint64_t> StudioServices::s_slotWaitNanoseconds{0};
+
 StudioServices::StudioServices() = default;
-StudioServices::~StudioServices() = default;
+StudioServices::~StudioServices() {
+    for (BindRecord* record : spareRecords_) delete record;
+}
+
+StudioServices::BindRecord* StudioServices::takeRecord(Material* material, VarBlock* block) {
+    if (spareRecords_.empty()) return new BindRecord{material, block};
+    BindRecord* record = spareRecords_.back();
+    spareRecords_.pop_back();
+    *record = BindRecord{material, block};
+    return record;
+}
+
+// The spares are capped near what one busy frame uses; a slot over the cap frees what it held.
+void StudioServices::giveBack(Slot& slot) {
+    constexpr size_t kMaxSpareRecords = 16384;
+    constexpr size_t kMaxSpareLists = 4096;
+    for (BindRecord* record : slot.binds) {
+        if (spareRecords_.size() < kMaxSpareRecords) spareRecords_.push_back(record);
+        else delete record;
+    }
+    slot.binds.clear();
+    if (slot.binds.capacity() != 0 && spareBindLists_.size() < kMaxSpareLists) spareBindLists_.push_back(std::move(slot.binds));
+}
 
 void StudioServices::setPendingFlush(void (*flush)(void* context), void* context) {
     pendingFlush_ = flush;
@@ -103,9 +129,13 @@ void StudioServices::detach() {
 // ---- RenderFront
 
 sr::OrderedSlot StudioServices::reserveOrdered() {
-    auto* slot = new Slot;
+    auto* slot = new Slot(*this);
     slot->binds = std::move(pendingBinds_);
     pendingBinds_.clear();
+    if (!spareBindLists_.empty()) {
+        pendingBinds_ = std::move(spareBindLists_.back());
+        spareBindLists_.pop_back();
+    }
     FrameBuffer& buffer = queue_->recording();
     auto* command = buffer.append<SlotCommand>(&runSlot);
     command->services = this;
@@ -121,7 +151,7 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
     Material& target = *prepared.material;
     target.IncrementReferenceCount();
     prepared.block->addRef();
-    auto* record = new BindRecord{&target, prepared.block};
+    BindRecord* record = takeRecord(&target, prepared.block);
     pendingBinds_.push_back(record);
     return {reinterpret_cast<uint64_t>(record)};
 }
@@ -149,7 +179,12 @@ void StudioServices::closeSubStream(sr::SubStream* stream) {
 void StudioServices::runSlot(void* executor, const void* payload) {
     const auto* command = static_cast<const SlotCommand*>(payload);
     Slot& slot = *command->slot;
-    slot.filled.wait(false, std::memory_order_acquire);
+    if (!slot.filled.load(std::memory_order_acquire)) {
+        const auto start = std::chrono::steady_clock::now();
+        slot.filled.wait(false, std::memory_order_acquire);
+        s_slotWaitNanoseconds.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+                                        std::memory_order_relaxed);
+    }
     RenderContext& context = *static_cast<RenderContext*>(executor);
     StudioServices& services = *command->services;
     {
@@ -164,8 +199,8 @@ void StudioServices::releaseSlot(void* object) {
     for (BindRecord* record : slot->binds) {
         record->material->DecrementReferenceCount();
         record->block->release();
-        delete record;
     }
+    slot->owner.giveBack(*slot);
     delete slot;
 }
 

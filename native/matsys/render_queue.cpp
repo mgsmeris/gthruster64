@@ -39,6 +39,7 @@ RenderQueueStats RenderQueue::stats() const {
     result.framesExecuted = executedFrames_.load(std::memory_order_acquire);
     result.buffersExecuted = executedBuffers_.load(std::memory_order_relaxed);
     result.commandsExecuted = executedCommands_.load(std::memory_order_relaxed);
+    result.executeNanoseconds = executeNanoseconds_.load(std::memory_order_relaxed);
     return result;
 }
 
@@ -166,6 +167,7 @@ void RenderQueue::runJob(Job& job) {
     } scope(inlineExecuting_, !threaded());
     uint64_t commands = 0;
     bool endsFrame = false;
+    const auto start = std::chrono::steady_clock::now();
     if (job.buffer) {
         job.buffer->execute(executor_);
         commands = job.buffer->commandCount();
@@ -173,6 +175,7 @@ void RenderQueue::runJob(Job& job) {
     } else {
         job.service(executor_, job.argument);
     }
+    executeNanoseconds_.fetch_add(nanosecondsSince(start), std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(mutex_);
     if (job.buffer) {
         executedBuffers_.fetch_add(1, std::memory_order_relaxed);

@@ -3,6 +3,7 @@
 // fronts only carry the stock file names and exports (docs/dll-regroup.md).
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include "../core/g64core.h"
 #include "../matsys/diag.h"
 #include "../matsys/material_system.h"
+#include "../matsys/render_backend.h"
 
 extern "C" const G64Core* G64CoreGet();   // core_link.cpp
 
@@ -76,8 +78,32 @@ void PublishCvar(ICvar* cvar) {
 // The front hands over the address of its exported `cvar` variable before the first interface request.
 extern "C" void G64RenderSetCvarSlot(void** slot) { g_cvarSlot = slot; }
 
+static std::atomic<bool> g_served{ false };   // a front asked for an interface: the material system here is the game's
+
 extern "C" void* G64RenderCreateInterface(const char* name, int* returnCode) {
     static std::once_flag diagnostics;
     std::call_once(diagnostics, connectDiagnostics);
+    g_served.store(true, std::memory_order_release);
     return g64ms::MaterialSystem::instance().interfaceByName(name, returnCode);
+}
+
+// For the module's telemetry, game thread, once per frame: whether this material system draws the game (its device is up),
+// the game thread's total wait for the render thread (pacing, drains, synchronous calls) and its number, the render thread's
+// total busy time (executing what the game thread recorded), and the render
+// thread's id (0 while the queue runs inline).
+extern "C" uint64_t Sa12IdleNanoseconds();
+
+extern "C" bool G64RenderQueueState(uint64_t* waitNanoseconds, uint64_t* waits, uint64_t* executeNanoseconds, unsigned long* renderThreadId) {
+    if (!g_served.load(std::memory_order_acquire)) return false;
+    g64ms::RenderBackend* live = g64ms::MaterialSystem::instance().live();
+    g64ms::RenderQueue* queue = live ? live->queue() : nullptr;
+    if (!queue) return false;
+    const g64ms::RenderQueueStats s = queue->stats();
+    *waitNanoseconds = s.waitNanoseconds;
+    *waits = s.gameWaits;
+    // Busy: time in jobs less the waits inside them (for model slots the game thread fills, for the GPU and the swap chain).
+    const uint64_t idle = g64ms::StudioServices::slotWaitNanoseconds() + Sa12IdleNanoseconds();
+    *executeNanoseconds = s.executeNanoseconds > idle ? s.executeNanoseconds - idle : 0;
+    *renderThreadId = queue->nativeThreadId();
+    return true;
 }

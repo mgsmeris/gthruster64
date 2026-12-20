@@ -220,10 +220,12 @@ void ImmediateContext::bind(Material& material, Material* bound) {
 }
 
 IMesh* ImmediateContext::dynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride) {
+    ++dynamicFetches_;
     return current_ ? api_.GetDynamicMesh(asApiMaterial(*current_), 0, buffered, vertexOverride, indexOverride) : nullptr;
 }
 
 IMesh* ImmediateContext::dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride) {
+    ++dynamicFetches_;
     return current_ ? api_.GetDynamicMeshEx(asApiMaterial(*current_), format, 0, buffered, vertexOverride, indexOverride) : nullptr;
 }
 

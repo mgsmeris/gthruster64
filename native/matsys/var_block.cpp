@@ -8,13 +8,33 @@ VarBlock* VarBlockPool::take() {
     if (spare_.empty()) return nullptr;
     VarBlock* block = spare_.back();
     spare_.pop_back();
+    ++out_;
+    lowSpare_ = (std::min)(lowSpare_, spare_.size());
     return block;
 }
 
 bool VarBlockPool::give(VarBlock* block) {
-    if (closed_.load(std::memory_order_relaxed) || spare_.size() >= kMaxSpare) return false;
+    const size_t keep = std::clamp(peakOut_, kMinSpare, kMaxSpare);
+    if (closed_.load(std::memory_order_relaxed) || spare_.size() >= keep) {
+        --out_;
+        return false;
+    }
+    --out_;
     spare_.push_back(block);
+    if (++gives_ >= kTrimEvery) trim();
     return true;
+}
+
+void VarBlockPool::trim() {
+    gives_ = 0;
+    const size_t unused = (std::min)(lowSpare_, spare_.size());
+    const size_t excess = unused > kMinSpare ? (unused - kMinSpare) / 2 : 0;
+    for (size_t i = 0; i < excess; ++i) {
+        delete spare_.back();
+        spare_.pop_back();
+    }
+    peakOut_ = peakOut_ > excess ? peakOut_ - excess : 0;
+    lowSpare_ = spare_.size();
 }
 
 VarBlockPool::~VarBlockPool() {
@@ -26,10 +46,12 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures) {
     const size_t count = material.varCount();
     VarBlock* block = pool->take();
     if (block && block->vars_.size() != count) {
+        pool->noteDeleted();
         delete block;
         block = nullptr;
     }
     if (!block) {
+        pool->noteMade();
         block = new VarBlock(textures);
         block->vars_.reserve(count);
         block->pointers_.reserve(count);

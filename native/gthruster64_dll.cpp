@@ -1448,6 +1448,51 @@ static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
 extern "C" void GtTelemetrySetRenderStats(RenderStatsFn f) { g_renderStats = f; }
+// Our material system (g64render.dll serving the game, mod_materialsystem): its render queue's figures. The renderer is
+// looked up by name, not called through the delay-load import, so a game without it never loads it.
+using QueueStateFn = bool (*)(uint64_t* waitNanoseconds, uint64_t* waits, uint64_t* executeNanoseconds, unsigned long* renderThreadId);
+static QueueStateFn g_queueState;
+static std::atomic<DWORD> g_queueRenderTid{ 0 };
+static DWORD QueueRenderThread() { return g_queueRenderTid.load(std::memory_order_relaxed); }
+// The figures of this frame: the game thread's wait for the render thread since the last frame. On the first frame it is
+// seen, the renderer's telemetry and the profile of the render thread are turned on (the shader API's own arming callback
+// only runs where the stock material system loads shaderapidx9.dll).
+static telemetry::Frame g_lastFrame;   // the frame TelemetryFrame finished last: the hitch report's renderer line
+static bool OurQueueFrame(telemetry::Frame& r)
+{
+    static int lookups = 0;
+    if (!g_queueState && lookups < 600 && (++lookups % 60) == 1)
+        if (HMODULE m = GetModuleHandleW(L"g64render.dll"))
+            g_queueState = reinterpret_cast<QueueStateFn>(GetProcAddress(m, "G64RenderQueueState"));
+    if (!g_queueState) return false;
+    uint64_t waitNs = 0, waits = 0, busyNs = 0;
+    unsigned long tid = 0;
+    if (!g_queueState(&waitNs, &waits, &busyNs, &tid)) return false;
+    static uint64_t lastWaitNs = 0, lastBusyNs = 0;
+    static bool seen = false;
+    if (!seen)
+    {
+        seen = true;
+        lastWaitNs = waitNs;
+        lastBusyNs = busyNs;
+        g_sa12On = true;
+        g_tm->header.renderer = telemetry::RendererD3D12;
+        Log("telemetry: our material system draws the game: renderer figures and the wait for the render thread on");
+    }
+    // the render thread stores its id once it runs: asked again until it is there
+    if (tid && !g_queueRenderTid.load(std::memory_order_relaxed))
+    {
+        g_queueRenderTid = tid;
+        profiler::SetRenderThreadSource(QueueRenderThread);
+        TelemetryFlags(telemetry::FlagRenderThread, true);
+        Log("telemetry: the profile samples the render thread (%lu) too", tid);
+    }
+    r.renderWaitMs = float(double(waitNs - lastWaitNs) / 1e6);
+    r.renderBusyMs = float(double(busyNs - lastBusyNs) / 1e6);
+    lastWaitNs = waitNs;
+    lastBusyNs = busyNs;
+    return true;
+}
 static void* FindVpNode(void* node, const char* name, int depth)
 {
     if (!node || depth > 14) return nullptr;
@@ -1475,12 +1520,13 @@ static void TelemetryFrame(double gameMs)
     r.gameMs = float(gameMs);
     r.gcMs = float(g_frameGcMs);
     static int searches = 0;
-    if (!g_vpEndframe && searches < 600 && (++searches % 60) == 1)
+    const bool ourQueue = OurQueueFrame(r);
+    if (!ourQueue && !g_vpEndframe && searches < 600 && (++searches % 60) == 1)
     {
         g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
         if (g_vpEndframe && g_vpRec) vprofrec::Watch(g_vpEndframe);
     }
-    if (g_vpEndframe) r.renderWaitMs = float(g_vp.prev(g_vpEndframe));
+    if (!ourQueue && g_vpEndframe) r.renderWaitMs = float(g_vp.prev(g_vpEndframe));
     if (RenderStatsFn rs = g_renderStats.load()) rs(r);
     if (g_sa12On)
     {
@@ -1495,6 +1541,7 @@ static void TelemetryFrame(double gameMs)
     }
     last = now;
     r.seq = -1;
+    g_lastFrame = r;
     f = r;
     MemoryBarrier();
     f.seq = seq;
@@ -1570,6 +1617,14 @@ static void HitchCheck()
             g_hitchLogged++;
             Log("hitch: %.1f ms frame (frame %d); stages >= %.1f ms:", ms, frame, (std::max)(1.0, ms * 0.03));
             HitchWalkGuarded(g_vp.root(g_vp.prof), (std::max)(1.0, ms * 0.03));
+            if (g_sa12On && g_tm)
+            {
+                // the render thread and the GPU in this frame: the engine's scopes do not see them
+                const telemetry::Frame& t = g_lastFrame;
+                Log("hitch   [renderer] game thread waited for the render thread %.1f ms; render thread busy %.1f ms: draws %.1f ms (recording %.1f), "
+                    "present %.1f ms, GPU wait %.1f ms, pipelines made %.1f ms (%u); GPU busy %.1f ms (a frame two or three back); %u draws",
+                    t.renderWaitMs, t.renderBusyMs, t.drawMs, t.recordMs, t.presentMs, t.gpuWaitMs, t.pipelineMs, t.pipelinesMade, t.gpuMs, t.draws);
+            }
             for (int i = 0; i < g_nSites; i++)
             {
                 double siteMs = (g_sites[i].ticks.load() - g_siteTicksAtFrame[i]) / g_tscMs;
@@ -3007,7 +3062,12 @@ static void InstallEngineLoad(unsigned char* en, bool (*mainThread)())
     g_engineLoadOn = true;
     g_afterOnMap = loadscreen::g_onMap;
     g_afterOnEnd = loadscreen::g_onEnd;
-    loadscreen::g_onMap = [](const char* map) { if (g_afterOnMap) g_afterOnMap(map); load::OnMap(map); };
+    loadscreen::g_onMap = [](const char* map)
+    {
+        if (g_tm && map) strncpy_s(const_cast<char*>(g_tm->header.map), sizeof g_tm->header.map, map, _TRUNCATE);   // the overlay's and the benchmark's map
+        if (g_afterOnMap) g_afterOnMap(map);
+        load::OnMap(map);
+    };
     loadscreen::g_onEnd = [](bool complete) { load::OnEnd(complete); if (g_afterOnEnd) g_afterOnEnd(complete); };
     // The material pass, the long steps, the game nodes and the bar's value come from the load layer too.
     loadscreen::g_skipUncache = load::SearchPathsUnchanged;

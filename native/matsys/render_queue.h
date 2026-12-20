@@ -43,6 +43,7 @@ struct RenderQueueStats {
     uint64_t gameWaits = 0;          // times the game thread had to wait (pacing, drain or a synchronous call)
     uint64_t pacingWaits = 0;        // the part of gameWaits caused by the frame lead
     uint64_t waitNanoseconds = 0;
+    uint64_t executeNanoseconds = 0; // the executor's time in jobs (the render thread's busy time)
     uint64_t maxLeadSeen = 0;        // the largest number of published, unexecuted frames at any publication
 };
 
@@ -128,6 +129,7 @@ private:
     std::atomic<uint64_t> executedFrames_{0};
     std::atomic<uint64_t> executedBuffers_{0};
     std::atomic<uint64_t> executedCommands_{0};
+    std::atomic<uint64_t> executeNanoseconds_{0};
     std::thread::id executorThread_;
     std::atomic<unsigned long> nativeThreadId_{0};
     std::thread thread_;

@@ -65,6 +65,7 @@ struct DynamicDraw {
     IMesh* vertexOverride = nullptr;
     IMesh* indexOverride = nullptr;
     int firstIndex = -1, indexDrawCount = 0;
+    bool repeat = false;                 // the data of the last dynamic draw again (same pointers): only a new index range
 };
 
 class RenderContext final : public IMatRenderContext, public RenderTargetSource {
@@ -337,6 +338,16 @@ private:
     IShaderAPI& api_;
     IShaderDevice& device_;
     ImmediateContext& immediate_;
+    // The last dynamic draw's upload: a repeat of the same data draws its new range from it without locking again.
+    struct LastDynamic {
+        IMesh* mesh = nullptr;
+        const uint8_t* vertices = nullptr;
+        const uint16_t* indices = nullptr;
+        IMesh* vertexOverride = nullptr;
+        IMesh* indexOverride = nullptr;
+        VertexFormat_t format = 0;
+        uint64_t fetch = 0;
+    } lastDynamic_;
     LightmapPages& lightmaps_;
     ShaderUtil& util_;
     TextureServices& textures_;

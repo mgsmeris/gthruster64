@@ -4,6 +4,8 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <atomic>
+#include "proftime.h"
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -53,6 +55,14 @@ public:
     HdrOutput hdr;
     static constexpr DXGI_FORMAT SdrFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
     uint64_t buffersMade = 0;           // bumps whenever the buffers Back gives are made again
+    // GPU time of a frame: every list the frame submits gets a timestamp where it starts and one where it ends, and the
+    // spans are added up once the GPU is past the frame. The time the GPU sat idle between two submits of a frame (the
+    // render thread still recording) is not in it, so a CPU-bound frame does not look GPU-bound. Render thread writes,
+    // any thread reads the totals.
+    // ProfNow ticks the thread spent waiting for the GPU (frame fences) and the swap chain (frame latency)
+    std::atomic<uint64_t> idleTicks{0};
+    std::atomic<uint64_t> gpuTicks{ 0 }, gpuFrames{ 0 };
+    uint64_t gpuFrequency = 0;          // timestamp ticks per second; 0: no GPU timing
 
     const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync, bool isWindowed)
     {
@@ -84,6 +94,7 @@ public:
         dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap));
         rtvSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         hdr.Attach(dev.Get(), factory, wnd);
+        MakeGpuTimer();
         if (const char* why = BackBufferViews(w, h)) return why;
         if (const char* why = DepthBuffer(w, h)) return why;
         return UpdateOutput(true);      // HDR from the first frame when it is on
@@ -95,6 +106,7 @@ public:
         if (remaking.valid()) remaking.wait();
         remaking = {};
         hdr.Release();
+        stampHeap.Reset(); stampReadback.Reset(); gpuFrequency = 0;
         for (auto& b : back) b.Reset();
         depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
@@ -123,6 +135,11 @@ public:
         D3D12_VIEWPORT vp{ 0, 0, float(width), float(height), 0, 1 };
         D3D12_RECT sc{ 0, 0, LONG(width), LONG(height) };
         list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc);
+        if (gpuFrequency && pairs[slot] < StampPairs)
+        {
+            list->EndQuery(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * StampPairs + pairs[slot]) * 2);
+            pairOpen = true;
+        }
         return list.Get();
     }
 
@@ -150,6 +167,14 @@ public:
             hdr.NewFrame();
         }
         else ToState(D3D12_RESOURCE_STATE_PRESENT);
+        CloseStampPair();
+        if (pairs[slot])
+        {
+            list->ResolveQueryData(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * StampPairs * 2, pairs[slot] * 2, stampReadback.Get(),
+                UINT64(slot) * StampPairs * 16);
+            resolved[slot] = pairs[slot];
+        }
+        pairs[slot] = 0;
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
@@ -159,8 +184,14 @@ public:
         frameFence[slot] = fenceValue;
         slot = (slot + 1) % Frames;
         Wait(frameFence[slot]);
+        ReadGpuTime(slot);              // the GPU is past the frame this slot held
         alloc[slot]->Reset();
-        if (latency) WaitForSingleObjectEx(latency, 1000, TRUE);
+        if (latency)
+        {
+            const uint64_t t0 = ProfNow();
+            WaitForSingleObjectEx(latency, 1000, TRUE);
+            idleTicks.fetch_add(ProfNow() - t0, std::memory_order_relaxed);
+        }
         presents++;
         if (const char* why = UpdateOutput(false)) hdr.Note(why);
         return hr;
@@ -189,6 +220,7 @@ public:
     void Submit(Cause why)
     {
         if (!open) return;
+        CloseStampPair();
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
@@ -285,16 +317,80 @@ public:
     void Drain()
     {
         if (!fence) return;
-        if (open) { list->Close(); open = false; }
+        if (open) { list->Close(); open = false; pairOpen = false; pairs[slot] = 0; }   // dropped: its stamps never run
         Idle();
     }
 
 private:
+    ComPtr<ID3D12QueryHeap> stampHeap;
+    static constexpr UINT StampPairs = 16;    // submits of one frame that are timed; later ones in the frame are not
+    ComPtr<ID3D12Resource> stampReadback;     // StampPairs start and end timestamps per slot
+    UINT pairs[Frames] = {};                  // pairs closed in the slot's frame so far (recording)
+    UINT resolved[Frames] = {};               // pairs the slot's finished frame resolved, to be read
+    bool pairOpen = false;                    // the open list has its start stamp
+
+    // The open list ends here (submit or present): its end stamp.
+    void CloseStampPair()
+    {
+        if (!pairOpen) return;
+        list->EndQuery(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * StampPairs + pairs[slot]) * 2 + 1);
+        pairs[slot]++;
+        pairOpen = false;
+    }
+
+    void MakeGpuTimer()
+    {
+        for (UINT s = 0; s < Frames; s++) pairs[s] = resolved[s] = 0;   // a new heap: nothing of an earlier device's frames
+        pairOpen = false;
+        UINT64 f = 0;
+        if (FAILED(queue->GetTimestampFrequency(&f)) || !f) return;
+        D3D12_QUERY_HEAP_DESC qd{ D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Frames * StampPairs * 2, 0 };
+        if (FAILED(dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&stampHeap)))) return;
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = Frames * StampPairs * 16; rd.Height = 1; rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&stampReadback))))
+        {
+            stampHeap.Reset();
+            return;
+        }
+        gpuFrequency = f;
+    }
+    // The slot's frame has finished on the GPU (its fence was waited for): its two timestamps are final.
+    void ReadGpuTime(UINT s)
+    {
+        const UINT n = resolved[s];
+        if (!n) return;
+        resolved[s] = 0;
+        if (dev->GetDeviceRemovedReason() != S_OK) return;   // the fence wait returned at once: nothing was resolved
+        const D3D12_RANGE range{ SIZE_T(s) * StampPairs * 16, SIZE_T(s) * StampPairs * 16 + SIZE_T(n) * 16 };
+        void* p = nullptr;
+        if (FAILED(stampReadback->Map(0, &range, &p))) return;
+        const uint64_t* t = reinterpret_cast<const uint64_t*>(static_cast<const char*>(p) + range.Begin);
+        uint64_t busy = 0;
+        bool sane = true;
+        for (UINT i = 0; i < n; i++)
+        {
+            if (t[i * 2 + 1] < t[i * 2]) { sane = false; break; }
+            busy += t[i * 2 + 1] - t[i * 2];
+        }
+        const D3D12_RANGE none{ 0, 0 };
+        stampReadback->Unmap(0, &none);
+        if (sane && busy < gpuFrequency)      // a frame of a second or more of GPU work is a bad read, not a frame
+        {
+            gpuTicks.fetch_add(busy, std::memory_order_relaxed);
+            gpuFrames.fetch_add(1, std::memory_order_release);
+        }
+    }
+
     void Wait(uint64_t v)
     {
         if (fence->GetCompletedValue() >= v) return;
         fence->SetEventOnCompletion(v, event);
+        const uint64_t t0 = ProfNow();
         WaitForSingleObject(event, INFINITE);
+        idleTicks.fetch_add(ProfNow() - t0, std::memory_order_relaxed);
     }
     void ToState(D3D12_RESOURCE_STATES s)
     {

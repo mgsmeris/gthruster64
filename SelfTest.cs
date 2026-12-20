@@ -33,7 +33,7 @@ static class SelfTest
         int pid = 900000000 + Environment.ProcessId % 1000000;
 
         // ---- layout: the same sizes and offsets as telemetry.h (MSVC x64)
-        Check(sizeof(TmHeader) == 280 && sizeof(TmFrame) == 88 && sizeof(TmEvent) == 128 && Tm.BlockSize == 983320,
+        Check(sizeof(TmHeader) == 280 && sizeof(TmFrame) == 96 && sizeof(TmEvent) == 128 && Tm.BlockSize == 1048856,
             "struct sizes match telemetry.h", $"header {sizeof(TmHeader)}, frame {sizeof(TmFrame)}, event {sizeof(TmEvent)}, block {Tm.BlockSize}");
         Check(Marshal.OffsetOf<TmHeader>("QpcFrequency") == 16 && Marshal.OffsetOf<TmHeader>("Renderer") == 24 &&
               Marshal.OffsetOf<TmHeader>("ModuleVersion") == 40 && Marshal.OffsetOf<TmHeader>("GameBuild") == 56 &&

@@ -42,6 +42,17 @@ public:
     // The data was sent: a dynamic mesh may start a new batch.
     void drawn() { drawn_ = true; }
     bool isDrawn() const { return drawn_; }
+    // Moves on every lock, format and batch change: data sent with the same version is the same data.
+    uint32_t dataVersion() const { return dataVersion_; }
+    // The context's: where this mesh's data was last copied for the render thread (in the recording buffer `serial`). The game
+    // draws one filled mesh in many index ranges (the world's surfaces by material); those draws reuse the copy.
+    struct Sent {
+        uint64_t serial = ~0ull;
+        uint32_t version = 0;
+        const uint8_t* vertices = nullptr;
+        const uint16_t* indices = nullptr;
+        int vertexCount = 0, indexCount = 0;
+    } sent;
 
     // ---- IVertexBuffer
     int VertexCount() const override { return vertexCount_; }
@@ -104,6 +115,7 @@ private:
     int lockFirstVertex_ = 0, lockFirstIndex_ = 0;
     bool lockedVertices_ = false, lockedIndices_ = false;
     bool drawn_ = true;
+    uint32_t dataVersion_ = 0;
     IMesh* vertexOverride_ = nullptr;
     IMesh* indexOverride_ = nullptr;
     struct Modify {

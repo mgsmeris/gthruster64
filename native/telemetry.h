@@ -19,7 +19,7 @@
 namespace telemetry
 {
 constexpr uint32_t Magic = 0x34365447;        // "GT64"
-constexpr uint32_t Version = 1;
+constexpr uint32_t Version = 2;
 constexpr uint32_t FrameCapacity = 8192;      // about 1-2 minutes of frames
 constexpr uint32_t EventCapacity = 2048;
 
@@ -50,6 +50,10 @@ struct Frame
     uint32_t pipelinesMade;     // new pipeline states
     uint32_t constantKB;        // constant data uploaded
     float gcMs;                 // Lua collector steps and full collections in this frame (LuaJIT 2.1 VM; every Lua state on the game thread)
+    float gpuMs;                // D3D12: the GPU's time for the latest frame it finished (two or three frames back), first list start
+                                // to last list end, idle gaps between its submits left out; 0 when unknown. Was padding before 0.2.80: 0 from older modules
+    float renderBusyMs;         // our material system: the render thread's busy time since the last frame (executing commands);
+                                // 0 on the stock material system
 };
 
 enum EventKind : uint32_t
@@ -94,6 +98,8 @@ struct Header
     volatile int32_t pipelinesTotal;
     char compilingNow[96];               // a shader being compiled now, for the overlay
 };
+
+static_assert(sizeof(Frame) == 96 && sizeof(Event) == 128 && sizeof(Header) == 280, "the C# mirror (Telemetry.cs, SelfTest.cs) has these sizes");
 
 struct Block
 {

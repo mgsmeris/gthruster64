@@ -443,6 +443,7 @@ void MaterialVar::SetValueAutodetectType(const char* value) {
 
 void MaterialVar::SetVecComponentValue(float value, int component) {
     if (component < 0 || component >= kVecComponents) return;
+    if (type() == MATERIAL_VAR_TYPE_VECTOR && component < vectorComponents() && m_VecVal[component] == value) return;
     m_VecVal[component] = value;
     setVectorComponentsType(std::max(vectorComponents(), component + 1));
     m_intVal = static_cast<int>(m_VecVal[0]);
