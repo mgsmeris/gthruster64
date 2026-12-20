@@ -233,7 +233,7 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
     texture.frames_.clear();
     texture.depth_.reset();
 
-    if (desc.depth == RenderTargetDepth::Only) {   // the texture is itself a depth buffer
+    if (desc.depth == RenderTargetDepth::Only || IsDepthFormat(desc.format)) {   // the texture is itself a depth buffer
         GpuTextureDesc depth;
         depth.width = static_cast<uint32_t>(width);
         depth.height = static_cast<uint32_t>(height);

@@ -489,10 +489,18 @@ public:
         t->dx.res = own.res; t->dx.bytes = own.bytes; t->dx.block = own.block;
         t->sampler.minFilter = info.minFilter; t->sampler.magFilter = info.magFilter;
         for (int axis = 0; axis < 3; axis++) t->sampler.wrap[axis] = info.wrap[axis];
+        views = {};
+        if (info.target == Sa12NullColour)
+        {
+            // No resource and no views, like a null-format target made here: a draw into it writes only its depth buffer
+            // and takes its viewport from the size given.
+            t->renderTarget = true; t->nullTarget = true;
+            transitions++;
+            return Insert(std::move(t));
+        }
         srvs.Collect(r->frame->Completed());
         t->srv = srvs.Take(2);
         if (t->srv == ~0u) return 0;
-        views = {};
         views.linear = srvs.At(t->srv);
         views.srgb = srvs.At(t->srv + 1);
         t->dx.srv = DXGI_FORMAT(info.srvFormat);
@@ -518,7 +526,7 @@ public:
     bool Retarget(ShaderAPITextureHandle_t h, ID3D12Resource* resource, Sa12ImportedViews& views)
     {
         Texture* t = Get(h);
-        if (!t || !t->imported) return false;
+        if (!t || !t->imported || t->nullTarget) return false;   // a null target has nothing to point anew: it is imported again
         srvs.Collect(r->frame->Completed());
         const UINT fresh = srvs.Take(2);
         if (fresh == ~0u) return false;

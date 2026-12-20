@@ -84,8 +84,47 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     source.markBound(system_.frame());
 
     g64tex::TextureView view = source.view(frameIndex);
+    if (!view.gpu && isNullTarget(source)) return bindNullTarget(source, view.version);
     if (!view.gpu) view = system_.standIn(g64tex::StandInKind::Texture2D);   // the header is not read yet: its type is unknown
     return bind(source, frameIndex, view);
+}
+
+bool StreamingTextureServices::isNullTarget(const g64tex::Texture& texture) {
+    return texture.headerReady() && (texture.props().flags & g64tex::VtfFlag::RenderTarget) && texture.props().format == g64tex::ImageFormat::NvNull;
+}
+
+// The client's flashlight shadow maps are drawn with _rt_ShadowDummy, a null-format target of the shadow map's size, as
+// the colour target. A stand-in in its place made sa12 clip every draw and clear to the stand-in's 4x4 pixels. A resize
+// changes the view's version and imports the target again at the new size.
+ShaderApiTextureHandle StreamingTextureServices::bindNullTarget(g64tex::Texture& source, uint32_t version) {
+    auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
+    if (textureIsNew) source.addRef();
+    Binding& binding = textureEntry->second[0];
+    if (binding.handle && binding.target == Sa12NullColour && binding.version == version) return binding.handle;
+    if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
+    binding = Binding{};
+
+    Sa12ImportInfo info = {};
+    info.width = static_cast<int>(source.props().actualWidth);
+    info.height = static_cast<int>(source.props().actualHeight);
+    info.depth = 1;
+    info.mips = 1;
+    info.imageFormat = static_cast<int>(g64tex::ImageFormat::NvNull);
+    info.target = Sa12NullColour;
+    Sa12ImportedViews views = {};
+    binding.handle = Sa12ImportTexture(nullptr, &info, &views);
+    if (!binding.handle) {
+        textureEntry->second.erase(0);
+        if (textureEntry->second.empty()) {
+            bindings_.erase(textureEntry);
+            system_.release(&source);
+        }
+        return 0;
+    }
+    binding.version = version;
+    binding.target = Sa12NullColour;
+    ++imports_;
+    return binding.handle;
 }
 
 void StreamingTextureServices::actualSize(ITexture* texture, int& width, int& height) {

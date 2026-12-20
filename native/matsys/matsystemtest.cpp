@@ -173,6 +173,7 @@ int main(int argc, char** argv) {
     config.m_VideoMode.m_Width = 640;
     config.m_VideoMode.m_Height = 480;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
+    config.m_bShadowDepthTexture = true;   // as the engine's copy holds it after the first UpdateConfig read r_flashlightdepthtexture
     check(system->SetMode(window, config), "SetMode creates the device and the render backend");
     system->ModInit();
     check(system->ShaderCount() > 0, "ModInit loaded the stock shader DLL", std::to_string(system->ShaderCount()) + " shaders");
@@ -236,6 +237,44 @@ int main(int argc, char** argv) {
         unsigned char pixel[4] = {};
         ctx->ReadPixels(0, 0, 1, 1, pixel, IMAGE_FORMAT_RGBA8888);
         check(ctx->OcclusionQuery_GetNumPixelsRendered(query) == -1, "ResetOcclusionQueryObject forgets the result");
+        ctx->DestroyOcclusionQueryObject(query);
+        system->Flush(true);
+    }
+    std::printf("flashlight shadow map\n");
+    {
+        // As the client's CClientShadowMgr::InitDepthTextureShadows: a null-format dummy as the colour target and a depth-format
+        // target as the depth buffer, both without a depth buffer of their own. A draw covers the whole map: the occlusion query
+        // counts every pixel of it (a dummy that sa12 took for a 4x4 stand-in clipped the draw to 16).
+        auto* gameConfig = static_cast<const MaterialSystem_Config_t*>(createInterface("VMaterialSystemConfig002", nullptr));
+        system->UpdateConfig(false);
+        check(gameConfig && gameConfig->m_bShadowDepthTexture, "SetMode writes ShadowDepthTexture to r_flashlightdepthtexture and UpdateConfig reads it back");
+        constexpr int kMapSize = 256;   // fits the 640x480 back buffer, which an offscreen target may not exceed
+        g64ms::ITexture* dummy = system->CreateNamedRenderTargetTextureEx("_rt_ShadowDummy", kMapSize, kMapSize, RT_SIZE_OFFSCREEN,
+                                                                          system->GetNullTextureFormat(), MATERIAL_RT_DEPTH_NONE);
+        g64ms::ITexture* depthMap = system->CreateNamedRenderTargetTextureEx("_rt_ShadowDepthTexture_0", kMapSize, kMapSize, RT_SIZE_OFFSCREEN,
+                                                                             system->GetShadowDepthTextureFormat(), MATERIAL_RT_DEPTH_NONE);
+        check(dummy && depthMap, "the shadow dummy and the shadow depth map are made");
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        OcclusionQueryObjectHandle_t query = ctx->CreateOcclusionQueryObject();
+        int pixels = -1;
+        for (int frame = 0; dummy && depthMap && frame < 12; ++frame) {
+            system->BeginFrame(0.015f);
+            ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->PushRenderTargetAndViewport(dummy, depthMap, 0, 0, kMapSize, kMapSize);
+            ctx->ClearBuffers(false, true, false);
+            ctx->BeginOcclusionQueryDrawing(query);
+            ctx->DrawScreenSpaceQuad(material);
+            ctx->EndOcclusionQueryDrawing(query);
+            pixels = ctx->OcclusionQuery_GetNumPixelsRendered(query);
+            ctx->PopRenderTargetAndViewport();
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+        }
+        system->Flush(true);
+        check(pixels == kMapSize * kMapSize, "a draw into the shadow depth map covers all of it", std::to_string(pixels));
+        ctx = system->GetRenderContext();
         ctx->DestroyOcclusionQueryObject(query);
         system->Flush(true);
     }

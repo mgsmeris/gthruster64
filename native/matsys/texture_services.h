@@ -56,6 +56,9 @@ private:
     static constexpr uint32_t kDepthKey = 0xFFFFFFFFu;
 
     ShaderApiTextureHandle bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view);
+    // A render target of the null format: it has no GPU resource, and sa12 gets a target of its size without one.
+    static bool isNullTarget(const g64tex::Texture& texture);
+    ShaderApiTextureHandle bindNullTarget(g64tex::Texture& source, uint32_t version);
     void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
     bool retargetView(const g64tex::TextureView& view, Binding& binding);

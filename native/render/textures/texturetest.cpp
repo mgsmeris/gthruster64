@@ -1399,6 +1399,18 @@ void testProceduralAndRenderTargets(Gpu& gpu) {
     desc.format = ImageFormat::NvDst24;
     Texture* depthOnly = system.createRenderTarget("_rt_Depth", "RenderTargets", desc);
     check(depthOnly && depthOnly->view().gpu && depthOnly->view().gpu->desc().depthStencil, "depth-only target");
+    // The client's flashlight shadow maps: a depth format with MATERIAL_RT_DEPTH_NONE is a depth buffer, as stock makes it.
+    for (ImageFormat f : {ImageFormat::NvDst16, ImageFormat::NvDst24, ImageFormat::NvIntz, ImageFormat::AtiDst24}) {
+        desc.depth = RenderTargetDepth::None;
+        desc.format = f;
+        char name[40];
+        std::snprintf(name, sizeof name, "_rt_ShadowDepthTexture_%d", static_cast<int>(f));
+        Texture* shadow = system.createRenderTarget(name, "RenderTargets", desc);
+        const GpuTexture* buffer = shadow ? shadow->view().gpu : nullptr;
+        check(buffer && buffer->desc().depthStencil && !buffer->desc().renderTarget && !shadow->depthTexture() && shadow->props().format == f &&
+                  (shadow->props().flags & VtfFlag::DepthRenderTarget),
+              "a target of depth format %d without a depth buffer is itself a depth buffer", static_cast<int>(f));
+    }
     int formatsOk = 0, formatsTried = 0;
     for (ImageFormat f : {ImageFormat::Rgba8888, ImageFormat::Bgra8888, ImageFormat::Rgba16161616F, ImageFormat::Rgba16161616, ImageFormat::R32F, ImageFormat::Rgba32323232F,
                           ImageFormat::A8, ImageFormat::I8, ImageFormat::Rgb323232F, ImageFormat::Dxt1, ImageFormat::NvNull}) {

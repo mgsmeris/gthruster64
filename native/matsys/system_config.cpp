@@ -90,6 +90,8 @@ MaterialSystem_Config_t MaterialSystem::configFromConsole() const {
     config.m_fGammaTVExponent = consoleFloat("mat_monitorgamma_tv_exp", 2.5f);
     config.m_bGammaTVEnabled = consoleInt("mat_monitorgamma_tv_enabled", 0) != 0;
     config.m_bMotionBlur = consoleInt("mat_motion_blur_enabled", 0) != 0;
+    // Stock 0x2140B: the shaders bind a flashlight's shadow depth map only while this is set (g_pConfig->ShadowDepthTexture()).
+    config.m_bShadowDepthTexture = consoleInt("r_flashlightdepthtexture", 1) != 0;
     config.m_bSupportFlashlight = consoleInt("mat_supportflashlight", 1) != 0;
     return config;
 }
@@ -140,6 +142,7 @@ void MaterialSystem::writeConfigToConsole(const MaterialSystem_Config_t& config)
     set("mat_fullbright", static_cast<int>(config.nFullbright));
     set("mat_fastnobump", static_cast<int>(config.m_bFastNoBump));
     set("mat_motion_blur_enabled", static_cast<int>(config.m_bMotionBlur));
+    set("r_flashlightdepthtexture", static_cast<int>(config.m_bShadowDepthTexture));
     set("mat_supportflashlight", static_cast<int>(config.m_bSupportFlashlight));
 }
 
