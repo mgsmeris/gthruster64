@@ -3859,7 +3859,7 @@ static LONG CALLBACK LogFault(EXCEPTION_POINTERS* info)
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     const bool fault = code == EXCEPTION_ACCESS_VIOLATION || code == 0xC0000409 /* stack buffer overrun */ || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
                        code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374 /* heap corruption */;
-    if (!fault || InUnwind() || logged.fetch_add(1) >= 16) return EXCEPTION_CONTINUE_SEARCH;
+    if (!fault || InUnwind() || profiler::detail::t_guardedRead || logged.fetch_add(1) >= 16) return EXCEPTION_CONTINUE_SEARCH;
     void* at = info->ExceptionRecord->ExceptionAddress;
     HMODULE m = nullptr;
     char name[MAX_PATH] = "?";

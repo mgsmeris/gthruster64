@@ -178,20 +178,32 @@ inline void Rebase(CONTEXT& c, uint64_t lo, uint64_t hi, int64_t delta)
     DWORD64* regs[] = { &c.Rbx, &c.Rbp, &c.Rsi, &c.Rdi, &c.R12, &c.R13, &c.R14, &c.R15 };
     for (DWORD64* r : regs) if (*r >= lo && *r < hi) *r = DWORD64(int64_t(*r) + delta);
 }
+// Set on a thread while it reads memory that may fault on purpose (a guarded unwind or load), so a fault logger can pass over
+// faults this code catches itself.
+// (__try allows no object with a destructor in its function, so the flag is set and cleared by hand.)
+inline thread_local bool t_guardedRead = false;
 inline bool VirtualUnwindGuarded(DWORD64 imageBase, CONTEXT& ctx, PRUNTIME_FUNCTION fe)
 {
+    bool done = false;
+    t_guardedRead = true;
     __try
     {
         void* handlerData = nullptr; DWORD64 establisher = 0;
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fe, &ctx, &handlerData, &establisher, nullptr);
-        return true;
+        done = true;
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { done = false; }
+    t_guardedRead = false;
+    return done;
 }
 inline bool LoadU64Guarded(const uint64_t* p, uint64_t& v)
 {
-    __try { v = *p; return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    bool done = false;
+    t_guardedRead = true;
+    __try { v = *p; done = true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { done = false; }
+    t_guardedRead = false;
+    return done;
 }
 inline bool InImage(uint64_t pc)
 {
