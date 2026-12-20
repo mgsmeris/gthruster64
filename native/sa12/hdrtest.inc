@@ -17,6 +17,23 @@ extern "C" bool Sa12HdrCompose(uint32_t* pixels);
 
 namespace hdrtest
 {
+// Frames until HDR output is on or off as asked: the output pass is made on a worker before the switch, and the frames
+// meanwhile stay SDR (the Sleep between them lets the worker get on). The longest frame in ms, or -1 when it never
+// switched.
+static double PresentUntilHdr(IShaderDevice* dev, bool on)
+{
+    LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq);
+    double longest = 0;
+    for (int frames = 0; frames < 2000; frames++)
+    {
+        QueryPerformanceCounter(&t0); dev->Present(); QueryPerformanceCounter(&t1);
+        longest = (std::max)(longest, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart));
+        if (Sa12HdrEnabled() == on) return longest;
+        Sleep(1);
+    }
+    return -1.0;
+}
+
 // SMPTE ST 2084, the inverse EOTF, from the constants as the standard gives them.
 static double St2084(double nits)
 {
@@ -230,14 +247,13 @@ static void HdrOutputTests(IShaderAPI* api, IShaderDevice* dev)
     // a monitor with Windows HDR, 1000 nits
     const float peak = 1000.0f;
     Sa12HdrTestDisplay(1, peak);
-    LARGE_INTEGER t0, t1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
-    dev->Present();
-    QueryPerformanceCounter(&t1);
-    const double firstSwitch = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart);
+    const double firstSwitch = PresentUntilHdr(dev, true);
     s = State();
-    snprintf(d, sizeof d, "swap chain format %d, colour space %d; the frame that switched took %.1f ms (the pass compiled in it)", int(s.format), int(s.space), firstSwitch);
+    snprintf(d, sizeof d, "swap chain format %d, colour space %d; the longest frame of the switch %.1f ms (the pass made on a worker)", int(s.format), int(s.space), firstSwitch);
     Check(Sa12HdrSupported() && Sa12HdrEnabled() && IsHdr10(s), "a monitor with Windows HDR: the swap chain is R10G10B10A2 in HDR10", d);
     if (!Sa12HdrEnabled()) { Sa12SetHdr(false); Sa12HdrTestDisplay(-1, 0.0f); dev->Present(); return; }
+    Check(firstSwitch < 20.0, "the first switch to HDR holds no frame for the output pass", d);
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceFrequency(&fq);
 
     ComposeTests(api, dev, peak);
 
@@ -287,7 +303,7 @@ static void HdrSceneTriggerTests(IShaderAPI* api, IShaderDevice* dev, Setup setu
     auto sceneView = [&] { api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->PerspectiveX(75, 800.0 / 600, 7, 28378); api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity(); };
     Sa12HdrTestDisplay(1, 1000.0f);
     Sa12SetHdr(true);
-    dev->Present();
+    PresentUntilHdr(dev, true);
     if (!Sa12HdrEnabled()) { Check(false, "HDR output on for the draw path"); Sa12SetHdr(false); Sa12HdrTestDisplay(-1, 0.0f); dev->Present(); return; }
     const uint64_t start = State().captured;
     setup(); draw(); draw(); dev->Present();

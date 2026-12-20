@@ -1,6 +1,6 @@
-// Direct3D 9 shader bytecode (vs/ps 2.0, 2.x, 3.0) to HLSL for Shader Model 5, stage 2 of
-// the D3D12 backend (docs/d3d12-backend.md). The result compiles with D3DCompile to
-// vs_5_0 / ps_5_0.
+// Direct3D 9 shader bytecode (vs 1.1, ps 1.1-1.4, vs/ps 2.0, 2.x, 3.0) to HLSL for Shader
+// Model 5, stage 2 of the D3D12 backend (docs/d3d12-backend.md). The result compiles with
+// D3DCompile to vs_5_0 / ps_5_0.
 //
 // Layout of the result, shared by every shader so that any vertex shader links with any
 // pixel shader:
@@ -19,6 +19,21 @@
 //   - rsq, log, pow work on |x|; nrm of a zero vector is 0;
 //   - alpha test, fog (ps < 3) and user clip planes are variants (Options);
 //   - depth textures sampled with comparison (shadow mapping) are a variant per sampler.
+//
+// Shader model 1 (the stdshader_dx8 shaders), as Direct3D 9 runs it on current hardware
+// (measured with a ps 1.x probe against the system device):
+//   - model 1 tokens carry no instruction length: it comes from the opcode (OperandCount);
+//   - vs 1.1: relative addressing has no address token (always a0.x); mov to a0 floors;
+//     expp/logp give their four-component partial-precision results;
+//   - ps 1.1-1.3: t# are texture registers, written by the texture addressing ops from the
+//     texture coordinates (tc#) of their stage; ps 1.4: t# are the coordinates themselves,
+//     texld/texcrd write r#, and the phase marker changes nothing for a valid shader;
+//   - ps 1.x constants (set or def) read clamped to [-1, 1]; temporaries are not clamped; the
+//     result r0 is clamped to [0, 1]; texcoord saturates, texcrd does not;
+//   - instruction modifiers _x2/_x4/_x8/_d2/_d4/_d8 scale before _sat;
+//   - a co-issued pair (rgb and alpha halves) reads its sources before either half writes;
+//   - samplers have no declaration: the texture type per stage is a variant (Options::sm1Textures);
+//   - texbem/bem read the stage's bump environment matrix from D9Fixed (dx_bumpenv).
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -40,7 +55,12 @@ struct Options
     uint32_t reversedZ = 0;      // 1: the depth buffer is reversed (gfx_reversed_z, sa12/depth.h): shadow compares and a written depth are 1 minus the stock value
     uint32_t uintInputs = 0;     // vertex inputs v# fed unsigned integers (UBYTE4)
     uint32_t sintInputs = 0;     // vertex inputs v# fed signed integers (SHORT2, SHORT4)
+    uint32_t sm1Textures = 0;    // ps 1.x: texture type of stages 0-5, 2 bits each (Sm1Texture); ignored by later models
 };
+
+// Options::sm1Textures: what Direct3D 9 took from the texture bound to the stage.
+enum : uint32_t { Sm1Texture2D = 0, Sm1TextureCube = 1, Sm1TextureVolume = 2, Sm1Stages = 6 };
+constexpr uint32_t Sm1TextureBits(int stage, uint32_t type) { return type << (2 * stage); }
 
 // gfx_soft_shadows: the shadow map compare as the mean of 16 compares over a Poisson disc (the
 // set of the OpenGL tutorials' shadow chapter), rotated by interleaved gradient noise (Jimenez 2014) per
@@ -100,7 +120,9 @@ enum Op
     NOP = 0, MOV, ADD, SUB, MAD, MUL, RCP, RSQ, DP3, DP4, MIN, MAX, SLT, SGE, EXP, LOG, LIT, DST, LRP, FRC,
     M4x4, M4x3, M3x4, M3x3, M3x2, CALL, CALLNZ, LOOP_, RET, ENDLOOP, LABEL_, DCL, POW, CRS, SGN, ABS, NRM,
     SINCOS, REP, ENDREP, IF, IFC, ELSE, ENDIF, BREAK, BREAKC, MOVA, DEFB, DEFI,
-    TEXCOORD = 64, TEXKILL, TEX, EXPP = 78, LOGP, CND, DEF, CMP = 88, BEM, DP2ADD, DSX, DSY, TEXLDD, SETP,
+    TEXCOORD = 64, TEXKILL, TEX, TEXBEM, TEXBEML, TEXREG2AR, TEXREG2GB, TEXM3x2PAD, TEXM3x2TEX, TEXM3x3PAD,
+    TEXM3x3TEX, TEXM3x3DIFF, TEXM3x3SPEC, TEXM3x3VSPEC, EXPP, LOGP, CND, DEF, TEXREG2RGB, TEXDP3TEX,
+    TEXM3x2DEPTH, TEXDP3, TEXM3x3, TEXDEPTH, CMP, BEM, DP2ADD, DSX, DSY, TEXLDD, SETP,
     TEXLDL, BREAKP, PHASE = 0xFFFD, COMMENT = 0xFFFE, END = 0xFFFF
 };
 // D3DDECLUSAGE names, as semantics of vertex inputs
@@ -118,6 +140,7 @@ struct Param
     uint32_t mask() const { return (tok >> 16) & 0xF; }
     bool sat() const { return (tok >> 20) & 1; }
     bool centroid() const { return (tok >> 22) & 1; }
+    uint32_t shift() const { return (tok >> 24) & 0xF; }   // ps 1.x result scale, a signed power of two
 };
 }
 
@@ -134,8 +157,15 @@ public:
         m_pixel = (ver >> 16) == 0xFFFF;
         if (!m_pixel && (ver >> 16) != 0xFFFE) return Fail(err, "no version token");
         m_major = int((ver >> 8) & 0xFF); m_minor = int(ver & 0xFF);
-        if (m_major < 2 || m_major > 3) return Fail(err, "shader model " + std::to_string(m_major) + "." + std::to_string(m_minor) + " not supported");
+        const bool known = m_major == 1 ? (m_pixel ? m_minor >= 1 && m_minor <= 4 : m_minor <= 1) : m_major == 2 || m_major == 3;
+        if (!known) return Fail(err, "shader model " + std::to_string(m_major) + "." + std::to_string(m_minor) + " not supported");
         info.pixel = m_pixel; info.major = m_major; info.minor = m_minor;
+        if (Ps1())
+            for (int s = 0; s < Sm1Stages; s++)
+            {
+                const uint32_t type = (m_o.sm1Textures >> (2 * s)) & 3;
+                m_samplerType[s] = uint8_t(type == Sm1TextureCube ? 3 : type == Sm1TextureVolume ? 4 : 2);
+            }
 
         // pass 1: declarations, definitions, what is used
         if (!Scan(err)) return false;
@@ -149,10 +179,16 @@ public:
             uint32_t op = t & 0xFFFF;
             if (op == END) break;
             if (op == COMMENT) { p += 1 + ((t >> 16) & 0x7FFF); continue; }
-            uint32_t len = (t >> 24) & 0xF;
-            if (p + 1 + len > m_n) return Fail(err, "instruction runs past the end");
-            if (!Emit(t, m_code + p + 1, len, err)) return false;
-            p += 1 + len;
+            const int len = OperandCount(t);
+            if (len < 0) return Fail(err, "opcode " + std::to_string(op) + " not supported");
+            if (p + 1 + size_t(len) > m_n) return Fail(err, "instruction runs past the end");
+            // ps 1.x co-issue: the instruction before a co-issued one and the co-issued one
+            // itself compute into temporaries; both write once the pair has read its sources
+            const bool coissued = Ps1() && (t >> 30 & 1);
+            m_deferWrites = coissued || (Ps1() && NextIsCoissued(p + 1 + size_t(len)));
+            if (!Emit(t, m_code + p + 1, uint32_t(len), err)) return false;
+            if (coissued) FlushDeferredWrites();
+            p += 1 + size_t(len);
         }
         if (m_inSub) CloseSub();
         Assemble(out);
@@ -191,8 +227,53 @@ private:
     bool m_inSub = false;
     int m_depth = 1, m_loops = 0;
     std::vector<std::string> m_loopStep;
+    // ps 1.x
+    bool m_deferWrites = false;               // inside a co-issued pair
+    std::vector<std::string> m_deferred;      // the pair's writes, made once both halves have read
+    int m_coTemps = 0;
+    int m_padRow = 0;                         // texm3x3pad rows seen since the last texm3x3 op
+    bool m_bumpEnv = false;                   // texbem/bem read dx_bumpenv
 
     static bool Fail(std::string& err, const std::string& why) { err = why; return false; }
+
+    bool Ps1() const { return m_pixel && m_major == 1; }
+    // ps 1.1-1.3: t# are the texture registers the addressing ops write (ps 1.4: the coordinates)
+    bool TextureRegisters() const { return Ps1() && m_minor < 4; }
+
+    // Operand tokens after an instruction token; -1 for an opcode the model does not have.
+    // Models 2 and 3 store the count in the token. Model 1 does not, and has no relative
+    // addressing tokens, so the count follows from the opcode.
+    int OperandCount(uint32_t t) const
+    {
+        using namespace detail;
+        if (m_major >= 2) return int((t >> 24) & 0xF);
+        switch (t & 0xFFFF)
+        {
+        case NOP: case PHASE: return 0;
+        case TEXKILL: case TEXDEPTH: return 1;
+        case TEXCOORD: case TEX: return m_pixel && m_minor >= 4 ? 2 : 1;   // ps 1.4 names the source register
+        case MOV: case RCP: case RSQ: case EXP: case LOG: case LIT: case FRC: case EXPP: case LOGP: case DCL:
+        case TEXBEM: case TEXBEML: case TEXREG2AR: case TEXREG2GB: case TEXREG2RGB: case TEXM3x2PAD: case TEXM3x2TEX:
+        case TEXM3x3PAD: case TEXM3x3TEX: case TEXM3x3VSPEC: case TEXDP3TEX: case TEXM3x2DEPTH: case TEXDP3: case TEXM3x3:
+            return 2;
+        case ADD: case SUB: case MUL: case DP3: case DP4: case MIN: case MAX: case SLT: case SGE: case DST:
+        case M4x4: case M4x3: case M3x4: case M3x3: case M3x2: case TEXM3x3SPEC: case BEM:
+            return 3;
+        case MAD: case LRP: case CND: case CMP: return 4;
+        case DEF: return 5;
+        default: return -1;
+        }
+    }
+    bool NextIsCoissued(size_t p) const
+    {
+        while (p < m_n && (m_code[p] & 0xFFFF) == detail::COMMENT) p += 1 + ((m_code[p] >> 16) & 0x7FFF);
+        return p < m_n && (m_code[p] & 0xFFFF) != detail::END && (m_code[p] >> 30 & 1);
+    }
+    void FlushDeferredWrites()
+    {
+        for (const std::string& w : m_deferred) Line(w);
+        m_deferred.clear();
+    }
 
     void Line(const std::string& s) { m_body->append(size_t(m_depth) * 4, ' '); *m_body += s; *m_body += '\n'; }
 
@@ -202,7 +283,8 @@ private:
         if (t >= end) return p;
         p.tok = *t++;
         bool relBit = (p.tok >> 13) & 1;
-        if (relBit && t < end && (src || m_major >= 3)) { p.hasRel = true; p.rel = *t++; }
+        // model 2 sources and model 3 destinations name the address register in a token of their own
+        if (relBit && t < end && (src ? m_major >= 2 : m_major >= 3)) { p.hasRel = true; p.rel = *t++; }
         else if (relBit) { p.hasRel = true; p.rel = 0x30000000 /* a0 */; }
         return p;
     }
@@ -216,10 +298,12 @@ private:
             uint32_t t = m_code[p], op = t & 0xFFFF;
             if (op == END) break;
             if (op == COMMENT) { p += 1 + ((t >> 16) & 0x7FFF); continue; }
-            uint32_t len = (t >> 24) & 0xF;
+            const int len = OperandCount(t);
+            if (len < 0) return Fail(err, "opcode " + std::to_string(op) + " not supported");
             const uint32_t* a = m_code + p + 1;
             const uint32_t* e = a + len;
             if (e > m_code + m_n) return Fail(err, "instruction runs past the end");
+            if (Ps1() && len > 0) ScanTextureOp(op, a[0]);
             if (op == DCL)
             {
                 uint32_t u = a[0];
@@ -238,6 +322,7 @@ private:
                 if (op == DEF && n < 256)
                 {
                     float f[4]; memcpy(f, a + 1, 16);
+                    if (Ps1()) for (float& x : f) x = x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x;   // ps 1.x constant range
                     snprintf(b, sizeof b, "static const float4 cd%d = float4(%s, %s, %s, %s);\n", n, Flt(f[0]).c_str(), Flt(f[1]).c_str(), Flt(f[2]).c_str(), Flt(f[3]).c_str());
                     m_defF[n] = true;
                 }
@@ -262,14 +347,36 @@ private:
                     Param r; r.tok = *q;
                     if (!(r.tok & 0x80000000)) continue;   // parameter tokens have bit 31 set
                     Touch(r.type(), r.num());
-                    if ((r.tok >> 13) & 1) { if (q + 1 < e && (q[1] & 0x80000000)) { Param x; x.tok = q[1]; Touch(x.type(), x.num()); q++; } else m_a0 = true; }
+                    if (!((r.tok >> 13) & 1)) continue;
+                    if (m_major >= 2 && q + 1 < e && (q[1] & 0x80000000)) { Param x; x.tok = q[1]; Touch(x.type(), x.num()); q++; }
+                    else m_a0 = true;
                 }
             }
-            p += 1 + len;
+            p += 1 + size_t(len);
         }
+        if (Ps1()) { m_temps |= 1; m_colorOut |= 1; }   // r0 is the result
         for (int i = 0; i < 32; i++)
             if (!m_pixel && m_in[i].usage >= 0) m_inputs.push_back({ i, m_in[i].usage, m_in[i].index });
         return true;
+    }
+
+    // ps 1.x has no sampler declarations: an op that samples uses the stage its destination
+    // register names. The depth ops write depth.
+    void ScanTextureOp(uint32_t op, uint32_t dst)
+    {
+        using namespace detail;
+        const int stage = int(dst & 0x7FF);
+        switch (op)
+        {
+        case TEX: case TEXBEM: case TEXREG2AR: case TEXREG2GB: case TEXREG2RGB: case TEXM3x2TEX: case TEXM3x3TEX:
+        case TEXM3x3SPEC: case TEXM3x3VSPEC: case TEXDP3TEX:
+            if (stage < Sm1Stages) m_samplerUsed |= 1u << stage;
+            if (op == TEXBEM) m_bumpEnv = true;
+            break;
+        case BEM: m_bumpEnv = true; break;
+        case TEXM3x2DEPTH: case TEXDEPTH: m_depthOut = true; break;
+        default: break;
+        }
     }
 
     void Touch(int ty, int n)
@@ -328,7 +435,7 @@ private:
             if (n + 1 > m_constF) m_constF = n + 1;
             snprintf(b, sizeof b, "c[%d]", n); return b;
         case 3:
-            if (m_pixel) { snprintf(b, sizeof b, "t%d", n); return b; }
+            if (m_pixel) { snprintf(b, sizeof b, Ps1() && !TextureRegisters() ? "tc%d" : "t%d", n); return b; }
             return "a0";
         case R_RASTOUT: return n == 0 ? "oPos" : n == 1 ? "oFog" : "oPts";
         case R_ATTROUT: snprintf(b, sizeof b, "oD%d", n); return b;
@@ -370,6 +477,7 @@ private:
         std::string e = RegName(p, offset, false);
         int ty = p.type();
         if (ty == R_CONSTINT || ty == 3 && !m_pixel || ty == R_LOOP) e = "float4(" + e + ")";
+        if (ty == R_CONST && Ps1() && !(p.num() < 256 && m_defF[p.num()])) e = "clamp(" + e + ", -1.0, 1.0)";   // def'd ones are clamped in Scan
         if (ty == R_MISCTYPE && p.num() == 1) e = "vFace.xxxx";
         else if (ty == R_DEPTHOUT || ty == R_RASTOUT && p.num() != 0) e = "(" + e + ").xxxx";
         else e += Swz(p.swz());
@@ -430,7 +538,14 @@ private:
         using namespace detail;
         int ty = d.type();
         std::string name = RegName(d, 0, true);
-        std::string val = d.sat() ? "saturate(" + v + ")" : v;
+        std::string val = v;
+        if (Ps1() && d.shift())
+        {
+            // _x2 _x4 _x8 (1-3), _d8 _d4 _d2 (13-15)
+            static const char* const scale[16] = { "", "2.0", "4.0", "8.0", "", "", "", "", "", "", "", "", "", "0.125", "0.25", "0.5" };
+            val = "(" + val + " * " + scale[d.shift()] + ")";
+        }
+        if (d.sat()) val = "saturate(" + val + ")";
         bool scalar = ty == R_DEPTHOUT || ty == R_RASTOUT && d.num() != 0;
         if (scalar)
         {
@@ -438,10 +553,10 @@ private:
             else Line(name + " = " + pred + ".x ? (" + val + ").x : " + name + ";");
             return;
         }
-        if (ty == 3 && !m_pixel)   // a0: mova rounds to nearest
+        if (ty == 3 && !m_pixel)   // a0: mova rounds to nearest; vs 1.1's mov floors
         {
             std::string m = MaskStr(d.mask());
-            Line("a0" + m + " = int4(round(" + val + "))" + m + ";");
+            Line("a0" + m + " = int4(" + (m_major < 2 ? "floor(" : "round(") + val + "))" + m + ";");
             return;
         }
         if (ty == R_PREDICATE)
@@ -451,6 +566,13 @@ private:
             return;
         }
         std::string m = MaskStr(d.mask());
+        if (m_deferWrites)
+        {
+            const std::string temp = "co" + std::to_string(m_coTemps++);
+            Line("float4 " + temp + " = " + val + ";");
+            m_deferred.push_back(name + m + " = " + temp + m + ";");
+            return;
+        }
         if (pred.empty()) Line(name + m + " = (" + val + ")" + m + ";");
         else Line(name + m + " = " + pred + m + " ? (" + val + ")" + m + " : " + name + m + ";");
     }
@@ -540,13 +662,23 @@ private:
         case CALLNZ: { Param l = rd(true), b = rd(true); Line("if (" + Bool(b) + ") sub" + std::to_string(l.num()) + "();"); return true; }
         case TEXKILL:
         {
+            // ps 1.1-1.3 test the coordinates of the named stage, ps 1.4 the register
             Param d = rd(false);
-            std::string r = RegName(d, 0, false);
+            std::string r = TextureRegisters() && d.type() == 3 ? "tc" + std::to_string(d.num()) : RegName(d, 0, false);
             Line("if (any(" + r + (m_major >= 2 ? "" : ".xyz") + " < 0.0)) discard;");
             return true;
         }
         default: break;
         }
+        if (Ps1())
+            switch (op)
+            {
+            case TEXCOORD: case TEX: case TEXBEM: case TEXBEML: case TEXREG2AR: case TEXREG2GB: case TEXREG2RGB:
+            case TEXM3x2PAD: case TEXM3x2TEX: case TEXM3x2DEPTH: case TEXM3x3PAD: case TEXM3x3TEX: case TEXM3x3DIFF:
+            case TEXM3x3SPEC: case TEXM3x3VSPEC: case TEXM3x3: case TEXDP3: case TEXDP3TEX: case TEXDEPTH:
+                return EmitTextureOp(op, q, e, err);
+            default: break;
+            }
         Param d = rd(false);
         std::string pred;
         if (predicated)
@@ -576,8 +708,23 @@ private:
         case MAX: if (!need(2)) return false; Write(d, "max(" + S(0) + ", " + S(1) + ")", pred); return true;
         case SLT: if (!need(2)) return false; Write(d, "d9lt(" + S(0) + ", " + S(1) + ")", pred); return true;
         case SGE: if (!need(2)) return false; Write(d, "d9ge(" + S(0) + ", " + S(1) + ")", pred); return true;
-        case EXP: case EXPP: m_inf = true; if (!need(1)) return false; Write(d, "d9exp(" + SS(0) + ").xxxx", pred); return true;
-        case LOG: case LOGP: m_inf = true; if (!need(1)) return false; Write(d, "d9log(" + SS(0) + ").xxxx", pred); return true;
+        case EXPP: case LOGP:
+            m_inf = true;
+            if (!need(1)) return false;
+            if (m_major < 2) Write(d, std::string(op == EXPP ? "d9expp(" : "d9logp(") + SS(0) + ")", pred);   // vs 1.1: all four components
+            else Write(d, std::string(op == EXPP ? "d9exp(" : "d9log(") + SS(0) + ").xxxx", pred);
+            return true;
+        case EXP: m_inf = true; if (!need(1)) return false; Write(d, "d9exp(" + SS(0) + ").xxxx", pred); return true;
+        case LOG: m_inf = true; if (!need(1)) return false; Write(d, "d9log(" + SS(0) + ").xxxx", pred); return true;
+        case CND: if (!need(3)) return false; Write(d, "(" + S(0) + " > 0.5 ? " + S(1) + " : " + S(2) + ")", pred); return true;
+        case BEM:
+        {
+            // ps 1.4: dst.rg = src0.rg + the bump matrix of the destination's stage times src1.rg
+            if (!need(2)) return false;
+            const std::string m = "dx_bumpenv[" + std::to_string(d.num()) + "]";
+            Write(d, "float4((" + S(0) + ").xy + " + m + ".xy * (" + S(1) + ").x + " + m + ".zw * (" + S(1) + ").y, 0.0, 0.0)", pred);
+            return true;
+        }
         case LIT: if (!need(1)) return false; Write(d, "d9lit(" + S(0) + ")", pred); return true;
         case DST: if (!need(2)) return false; Write(d, "float4(1.0, (" + S(0) + ").y * (" + S(1) + ").y, (" + S(0) + ").z, (" + S(1) + ").w)", pred); return true;
         case LRP: if (!need(3)) return false; Write(d, "(d9mul(" + S(0) + ", " + S(1) + " - " + S(2) + ") + " + S(2) + ")", pred); return true;
@@ -640,6 +787,88 @@ private:
         }
     }
 
+    // A ps 1.x sample of a stage: its texture type decides how many coordinates count.
+    std::string Sample1(int stage, const std::string& coords) const
+    {
+        const std::string n = std::to_string(stage);
+        return "tex" + n + ".Sample(smp" + n + ", (" + coords + ")" + (m_samplerType[stage] == 2 ? ".xy" : ".xyz") + ")";
+    }
+
+    // ps 1.x texture addressing. In ps 1.1-1.3 the destination t(m) names the stage sampled and
+    // the coordinates tc(m) used; the matrix ops' pads keep their dot products in d9pad.
+    bool EmitTextureOp(uint32_t op, const uint32_t* q, const uint32_t* e, std::string& err)
+    {
+        using namespace detail;
+        Param d = Read(q, e, false);
+        const int m = d.num();
+        if (m >= Sm1Stages) return Fail(err, "texture op on register " + std::to_string(m));
+        const std::string tc = "tc" + std::to_string(m);
+        Param s0, s1;
+        bool has0 = q < e, has1 = false;
+        if (has0) s0 = Read(q, e, true);
+        if (q < e) { s1 = Read(q, e, true); has1 = true; }
+        const std::string src = has0 ? "(" + Src(s0) + ")" : std::string();
+        auto dotTc = [&] { return "dot(" + tc + ".xyz, " + src + ".xyz)"; };
+        const bool needsSource = op != TEXCOORD && op != TEX && op != TEXDEPTH;
+        if (needsSource && !has0) return Fail(err, "texture op " + std::to_string(op) + " without a source");
+        switch (op)
+        {
+        case TEXCOORD:   // ps 1.1-1.3 texcoord saturates; ps 1.4 texcrd copies
+            Write(d, TextureRegisters() ? "saturate(" + tc + ")" : src);
+            return true;
+        case TEX:        // ps 1.1-1.3 tex t(m); ps 1.4 texld r(m), source
+            if (!TextureRegisters() && !has0) return Fail(err, "texld without a source");
+            Write(d, Sample1(m, TextureRegisters() ? tc : src));
+            return true;
+        case TEXBEM:
+        {
+            const std::string b = "dx_bumpenv[" + std::to_string(m) + "]";
+            Write(d, Sample1(m, "float4(" + tc + ".xy + " + b + ".xy * " + src + ".x + " + b + ".zw * " + src + ".y, 0.0, 0.0)"));
+            return true;
+        }
+        case TEXREG2AR: Write(d, Sample1(m, "float4(" + src + ".w, " + src + ".x, 0.0, 0.0)")); return true;
+        case TEXREG2GB: Write(d, Sample1(m, "float4(" + src + ".y, " + src + ".z, 0.0, 0.0)")); return true;
+        case TEXREG2RGB: Write(d, Sample1(m, src)); return true;
+        case TEXDP3: Write(d, dotTc() + ".xxxx"); return true;
+        case TEXDP3TEX: Write(d, Sample1(m, "float4(" + dotTc() + ", 0.0, 0.0, 0.0)")); return true;
+        case TEXM3x2PAD: Line("d9pad.x = " + dotTc() + ";"); return true;
+        case TEXM3x3PAD: Line(std::string(m_padRow++ ? "d9pad.y = " : "d9pad.x = ") + dotTc() + ";"); return true;
+        case TEXM3x2TEX: Write(d, Sample1(m, "float4(d9pad.x, " + dotTc() + ", 0.0, 0.0)")); return true;
+        case TEXM3x2DEPTH:   // depth = z / w of the two rows, 1 where w is 0
+            Line("d9pad.y = " + dotTc() + ";");
+            Line("oDepth = d9pad.y == 0.0 ? 1.0 : d9pad.x / d9pad.y;");
+            return true;
+        case TEXM3x3TEX: case TEXM3x3SPEC: case TEXM3x3VSPEC: case TEXM3x3:
+        {
+            m_padRow = 0;
+            Line("d9pad.z = " + dotTc() + ";");
+            if (op == TEXM3x3) { Write(d, "float4(d9pad, 1.0)"); return true; }
+            if (op == TEXM3x3TEX) { Write(d, Sample1(m, "d9pad")); return true; }
+            std::string eye;
+            if (op == TEXM3x3SPEC)
+            {
+                if (!has1) return Fail(err, "texm3x3spec without an eye vector");
+                eye = "(" + Src(s1) + ").xyz";
+            }
+            else
+            {
+                if (m < 2) return Fail(err, "texm3x3vspec on register " + std::to_string(m));
+                eye = "float3(tc" + std::to_string(m - 2) + ".w, tc" + std::to_string(m - 1) + ".w, " + tc + ".w)";
+            }
+            Write(d, Sample1(m, "d9reflect(d9pad, " + eye + ")"));
+            return true;
+        }
+        case TEXDEPTH:   // ps 1.4 texdepth r5: depth = r5.r / r5.g, 1 where g is 0
+        {
+            const std::string r = RegName(d, 0, false);
+            Line("oDepth = " + r + ".y == 0.0 ? 1.0 : " + r + ".x / " + r + ".y;");
+            return true;
+        }
+        default:         // texbeml (its luminance terms are texture stage states the game never sets), texm3x3diff (reserved)
+            return Fail(err, "texture op " + std::to_string(op) + " not supported");
+        }
+    }
+
     // Link slot of a vs3 output / ps3 input declaration.
     static std::string Slot(int usage, int index)
     {
@@ -665,7 +894,10 @@ private:
         o += std::to_string(m_major) + "_" + std::to_string(m_minor) + "\n";
         if (m_pixel) o += "cbuffer D9Ps : register(b1) { int4 ci[16]; uint cb; float4 c[224]; }\n";
         else o += "cbuffer D9Vs : register(b0) { int4 ci[16]; uint cb; float4 c[256]; }\n";
-        o += "cbuffer D9Fixed : register(b2) { float4 dx_halfpixel; float4 dx_alpharef; float4 dx_fog; float4 dx_fogcolor; float4 dx_clip[6]; }\n";
+        // dx_bumpenv: (m00, m01, m10, m11) of stages 0-5, only declared where read so that the text,
+        // and with it the disk cache key, of every other shader stays as it was
+        o += "cbuffer D9Fixed : register(b2) { float4 dx_halfpixel; float4 dx_alpharef; float4 dx_fog; float4 dx_fogcolor; float4 dx_clip[6];";
+        o += m_bumpEnv ? " float4 dx_bumpenv[6]; }\n" : " }\n";
         // The vertex position is "precise": d9mul has two forms (below), and without it the compiler
         // fuses the plain one's multiply and add into one rounding. Two shaders with the same
         // position instructions then gave a vertex two depths, and their passes z-fought.
@@ -712,6 +944,12 @@ private:
         o += "float d9dp3(float4 a, float4 b) { float4 m = d9mul(a, b); return m.x + m.y + m.z; }\n";
         o += "float d9dp4(float4 a, float4 b) { float4 m = d9mul(a, b); return m.x + m.y + m.z + m.w; }\n";
         o += "float4 d9nrm(float4 v) { return d9mul(v, rsqrt(d9dp3(v, v)).xxxx); }\n";
+        if (m_major < 2 && !m_pixel)
+        {
+            o += "float4 d9expp(float x) { float f = floor(x); return float4(exp2(f), x - f, exp2(x), 1.0); }\n";
+            o += "float4 d9logp(float x) { float l = log2(abs(x)); float e = floor(l); return float4(e, abs(x) * exp2(-e), l, 1.0); }\n";
+        }
+        if (Ps1()) o += "float3 d9reflect(float3 n, float3 e) { return 2.0 * n * dot(n, e) / dot(n, n) - e; }\n";
         // samplers
         for (int i = 0; i < 16; i++)
         {
@@ -739,7 +977,13 @@ private:
         o += "static int4 a0 = int4(0, 0, 0, 0);\nstatic int aL = 0;\nstatic bool4 p0 = bool4(false, false, false, false);\n";
         if (m_pixel)
         {
-            for (int i = 0; i < 16; i++) if (m_tin >> i & 1) o += "static float4 t" + std::to_string(i) + ";\n";
+            if (Ps1())
+            {
+                for (int i = 0; i < Sm1Stages; i++) o += "static float4 tc" + std::to_string(i) + ";\n";
+                if (TextureRegisters()) for (int i = 0; i < 4; i++) if (m_tin >> i & 1) o += "static float4 t" + std::to_string(i) + " = float4(0, 0, 0, 0);\n";
+                o += "static float3 d9pad = float3(0, 0, 0);\n";
+            }
+            else for (int i = 0; i < 16; i++) if (m_tin >> i & 1) o += "static float4 t" + std::to_string(i) + ";\n";
             if (m_major < 3) { for (int i = 0; i < 2; i++) o += "static float4 vc" + std::to_string(i) + ";\n"; }
             else { for (int i = 0; i < 32; i++) if (m_in[i].usage >= 0 || (m_cin >> i & 1)) o += "static float4 v" + std::to_string(i) + " = float4(0, 0, 0, 0);\n"; }
             o += "static float4 vin[12];\n";
@@ -820,7 +1064,12 @@ private:
         o += "};\nD9Out main(D9Link i";
         if (m_vFace) o += ", bool face : SV_IsFrontFace";
         o += ")\n{\n";
-        if (m_major < 3)
+        if (Ps1())
+        {
+            for (int k = 0; k < Sm1Stages; k++) o += "    tc" + std::to_string(k) + " = i.t" + std::to_string(k) + ";\n";
+            o += "    vc0 = saturate(i.c0);\n    vc1 = saturate(i.c1);\n";
+        }
+        else if (m_major < 3)
         {
             for (int k = 0; k < 16; k++) if (m_tin >> k & 1) o += "    t" + std::to_string(k) + " = i.t" + std::to_string(k) + ";\n";
             o += "    vc0 = saturate(i.c0);\n    vc1 = saturate(i.c1);\n";
@@ -838,6 +1087,7 @@ private:
         o += "    vPos = float4(i.pos.xy - 0.5, 0.0, 0.0);\n";
         if (m_vFace) o += "    vFace = face ? 1.0 : -1.0;\n";
         o += "    d9main();\n";
+        if (Ps1()) o += "    oC0 = saturate(r0);\n";
         uint32_t af = m_o.alphaFunc;
         if (af == 1) o += "    discard;\n";
         else if (af >= 2 && af <= 7)

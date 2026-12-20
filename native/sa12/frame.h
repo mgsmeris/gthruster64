@@ -4,7 +4,9 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include "depth.h"
 #include "hdr_output.h"
 
@@ -84,12 +86,14 @@ public:
         hdr.Attach(dev.Get(), factory, wnd);
         if (const char* why = BackBufferViews(w, h)) return why;
         if (const char* why = DepthBuffer(w, h)) return why;
-        return UpdateOutput();          // HDR from the first frame when it is on
+        return UpdateOutput(true);      // HDR from the first frame when it is on
     }
 
     void Destroy()
     {
         Drain();
+        if (remaking.valid()) remaking.wait();
+        remaking = {};
         hdr.Release();
         for (auto& b : back) b.Reset();
         depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
@@ -158,7 +162,7 @@ public:
         alloc[slot]->Reset();
         if (latency) WaitForSingleObjectEx(latency, 1000, TRUE);
         presents++;
-        if (const char* why = UpdateOutput()) hdr.Note(why);
+        if (const char* why = UpdateOutput(false)) hdr.Note(why);
         return hr;
     }
 
@@ -220,11 +224,14 @@ public:
     }
 
     // The switch, the monitor or its HDR mode changed (HdrOutput::Update): the GPU is waited for and the swap chain's
-    // buffers are made again in the format of the output. One frame's wait and a ResizeBuffers; the device stays.
-    const char* UpdateOutput()
+    // buffers are made again in the format of the output. One frame's wait and a ResizeBuffers; the device stays. The
+    // output pass is made on a worker first, the frames staying SDR meanwhile; waitForPass: it is made here (the device
+    // is being made, and its first frame is HDR).
+    const char* UpdateOutput(bool waitForPass)
     {
         const bool hdrOn = hdr.Update(presents, swap.Get());
         if (hdrOn == hdr.Active()) return nullptr;
+        if (hdrOn && !(waitForPass ? hdr.PassReadyNow() : hdr.PassReady())) return nullptr;
         Idle();
         for (auto& b : back) b.Reset();
         return SwapBuffers(width, height, hdrOn);
@@ -232,14 +239,37 @@ public:
 
     void BackTo(D3D12_RESOURCE_STATES s) { ToState(s); }
 
-    // The depth buffer made again as wantReadableDepth now asks (an anti-aliasing method that reads it was
-    // chosen), between frames. The GPU is waited for, as for a mode change: the old buffer and its view are
-    // in the frames in flight. Its contents are not kept; a frame clears its depth before the scene.
-    const char* RemakeDepth()
+    // The depth buffer made again as wantReadableDepth now asks (an anti-aliasing method that reads it was chosen),
+    // without waiting for the GPU: the new buffer is made on a worker while the frames go on with the old one, and
+    // TakeDepth puts it in at the start of a frame. Its contents are not kept; a frame clears its depth before the scene.
+    void RemakeDepth()
     {
-        Idle();
-        depth.Reset();
-        return MakeDepth();
+        if (remaking.valid()) return;       // the buffer being made is checked against wantReadableDepth when it is taken
+        const DepthRequest r = Request(wantReadableDepth);
+        remaking = std::async(std::launch::async, [device = dev, r]
+        {
+            RemadeDepth made{ nullptr, r };
+            if (FAILED(CreateDepth(device.Get(), r, made.resource))) made.resource.Reset();
+            return made;
+        });
+    }
+    // At the start of a frame, before anything of it is recorded: the buffer RemakeDepth made, once it is there. `old`
+    // takes the buffer it replaces, which the frames in flight may still draw to (the caller retires it); the depth view
+    // is a CPU descriptor, read when a list sets it, so it is rewritten at once. A buffer made for another size or
+    // setting than the one asked for now is dropped. Returns why the buffer could not be made.
+    const char* TakeDepth(ComPtr<ID3D12Resource>& old)
+    {
+        if (!remaking.valid() || remaking.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+        RemadeDepth made = remaking.get();
+        if (!made.resource) return "depth buffer not made";
+        const DepthRequest now = Request(wantReadableDepth);
+        if (depthReadable == wantReadableDepth || made.request.width != now.width || made.request.height != now.height ||
+            made.request.readable != now.readable || made.request.reversed != now.reversed)
+            return nullptr;
+        old = std::move(depth);
+        depth = std::move(made.resource);
+        WriteDepthView(made.request.readable);
+        return nullptr;
     }
 
     // Waits until the GPU has finished everything recorded. What is recorded is submitted first: its
@@ -311,21 +341,35 @@ private:
         buffersMade++;
         return nullptr;
     }
-    const char* DepthBuffer(UINT, UINT) { return MakeDepth(); }   // at the buffers' size (width, height)
-    const char* MakeDepth()
+    // What a depth buffer is made from, copied for the worker of RemakeDepth.
+    struct DepthRequest { UINT width, height; DXGI_FORMAT dsvFormat; bool readable, reversed; };
+    struct RemadeDepth { ComPtr<ID3D12Resource> resource; DepthRequest request; };
+    std::future<RemadeDepth> remaking;
+
+    DepthRequest Request(bool readable) const { return { width, height, DepthFormat(), readable, reversedDepth }; }
+    // Readable: typeless, so that a shader can view its depth plane.
+    static HRESULT CreateDepth(ID3D12Device* d, const DepthRequest& r, ComPtr<ID3D12Resource>& out)
     {
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{};
-        const DXGI_FORMAT dsvFormat = DepthFormat();
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = width; rd.Height = height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.Format = dsvFormat; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format; cv.DepthStencil.Depth = ToBufferDepth(StockFarDepth, reversedDepth);
-        if (wantReadableDepth) rd.Format = reversedDepth ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depth)))) return "depth buffer not made";
-        depthReadable = wantReadableDepth;
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = r.width; rd.Height = r.height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = r.dsvFormat; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv{}; cv.Format = r.dsvFormat; cv.DepthStencil.Depth = ToBufferDepth(StockFarDepth, r.reversed);
+        if (r.readable) rd.Format = r.reversed ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+        return d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&out));
+    }
+    void WriteDepthView(bool readable)
+    {
+        depthReadable = readable;
         D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-        dsvd.Format = dsvFormat; dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        dev->CreateDepthStencilView(depth.Get(), depthReadable ? &dsvd : nullptr, Dsv());
+        dsvd.Format = DepthFormat(); dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        dev->CreateDepthStencilView(depth.Get(), readable ? &dsvd : nullptr, Dsv());
+    }
+    const char* DepthBuffer(UINT, UINT) { return MakeDepth(); }   // at the buffers' size (width, height)
+    const char* MakeDepth()
+    {
+        if (FAILED(CreateDepth(dev.Get(), Request(wantReadableDepth), depth))) return "depth buffer not made";
+        WriteDepthView(wantReadableDepth);
         return nullptr;
     }
 };

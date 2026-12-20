@@ -64,7 +64,7 @@ static int WarmSession(int argc, char** argv)
     int tc[1] = { 2 };
     // pixel shaders that exist, with eight alpha tests each (an alpha test is a shader variant)
     std::vector<int> statics;
-    for (int s = 0; s < 4000 && int(statics.size()) < (count + 31) / 32; s++) if (sm->DynamicCount("vertexlit_and_unlit_generic_ps30", s) > 0) statics.push_back(s);
+    for (int s = 0; s < 4000 && int(statics.size()) < (count + 31) / 32; s++) if (sm->DynamicCount("vertexlit_and_unlit_generic_ps30", true, s) > 0) statics.push_back(s);
     for (int i = 0; i < count && !statics.empty(); i++)
     {
         static const ShaderBlendFactor_t src[4] = { SHADER_BLEND_ONE, SHADER_BLEND_SRC_ALPHA, SHADER_BLEND_DST_COLOR, SHADER_BLEND_ONE_MINUS_DST_COLOR };

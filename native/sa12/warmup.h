@@ -12,6 +12,8 @@
 //    same static combos count most). The full set of dynamic combos of a shader runs into the
 //    thousands; the drawn ones are a handful;
 //  - pipelines recorded on other maps, last and at low priority.
+// And when the scene's multisampling changes (PrepareSamples), the scene pipelines of this session for
+// the new sample count, before the switch is made.
 //
 // Pipelines are kept between sessions in an ID3D12PipelineLibrary, one file per adapter, driver
 // version, TranslatorVersion and WarmFormatVersion (they are the file's name and its header). The
@@ -348,6 +350,7 @@ public:
         {
             std::lock_guard<std::mutex> g(m);
             stop = false; libraryOpen = opening = inGame = held = false;
+            samplesFrom = samplesTo = 0; samplesBatch.clear();
             epoch++;
             SetMap("");
         }
@@ -470,6 +473,38 @@ public:
         recordDirty = true;
         if (first && use.s.UsesShaders()) Learn(r);
     }
+    bool PrepareSamples(UINT from, UINT to, DXGI_FORMAT depthFormat) override
+    {
+        std::lock_guard<std::mutex> g(m);
+        if (stop) return true;
+        if (from != samplesFrom || to != samplesTo)
+        {
+            samplesFrom = from; samplesTo = to;
+            samplesBatch.clear();
+            std::vector<PipelineUse> uses;
+            for (auto& e : records)
+            {
+                const Record& r = *e.second;
+                const PipelineUse& u = r.use;
+                const auto colour = DXGI_FORMAT(u.rtf[0]);
+                if (r.last == session && r.sessions && TargetSamples(u.targets) == from && TargetCount(u.targets) == 1 && DXGI_FORMAT(u.dsf) == depthFormat &&
+                    (colour == DXGI_FORMAT_B8G8R8A8_UNORM || colour == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
+                    uses.push_back(u);
+            }
+            for (PipelineUse& u : uses)          // added after the walk: FindOrAdd may grow the map
+            {
+                u.targets = PackTargets(TargetCount(u.targets), to);
+                Record* r = FindOrAdd(u);
+                Enqueue(r, Recorded);
+                samplesBatch.push_back(r);
+            }
+            if (log) log("shaderapi12: warm-up: %zu scene pipelines made for %u samples ahead of the switch from %u", uses.size(), to, from);
+            work.notify_all();
+        }
+        for (const Record* r : samplesBatch)
+            if (r->state != Done) return false;
+        return true;
+    }
     std::shared_ptr<FfPair> FixedFunction(uint64_t key, const Snapshot& s, const ff::Variant& v) override
     {
         std::shared_ptr<FfEntry> e;
@@ -525,6 +560,9 @@ private:
     std::vector<std::string> maps;
     uint16_t map = 0;
     uint32_t session = 1;
+    // PrepareSamples: the switch asked for and the pipelines it waits for
+    UINT samplesFrom = 0, samplesTo = 0;
+    std::vector<Record*> samplesBatch;
     bool recordRead = false, recordDirty = false;
     bool libraryOpen = false, opening = false, inGame = false, held = false;
     std::atomic<bool> stop{ false }, boost{ false };
@@ -820,6 +858,7 @@ private:
             if (u.s.ps >= 0)
             {
                 po.alphaFunc = Renderer::AlphaFunc(u.s); po.shadowMask = u.shadowMask & UseShadowSamplers; po.softShadows = u.shadowMask >> 31; po.reversedZ = u.shadowMask >> 30 & 1;
+                po.sm1Textures = u.shadowMask >> UseSm1TexturesShift & 0xFFF;
                 ps = shaders.Get(r.ps, u.s.psStatic, u.psIndex, true, po, true);
                 if (!ps || ps->code.empty()) { count.failed++; return; }
             }

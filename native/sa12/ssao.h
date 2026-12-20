@@ -71,11 +71,12 @@ public:
     // render target state. Binds its own descriptor heap, root signature and targets, so the caller
     // must set its own again.
     // viewModelDepth is in the stock convention (the end of the game's depth range); reversed: the buffer is a
-    // reversed one (depth.h) and its values are 1 minus the stock ones.
+    // reversed one (depth.h) and its values are 1 minus the stock ones. False with Error() empty and a valid projection:
+    // the passes are still being made (PassMaker) and the frame goes without.
     bool Apply(Frame& f, Retire& retire, const SceneProjection& proj, const DepthSource& depth, float viewModelDepth, bool reversed)
     {
-        if (!fx.error.empty() || !proj.Valid()) return false;
-        if (!fx.Made() && !Create(f.dev.Get())) return false;
+        if (!proj.Valid() || !maker.Ready(f.dev.Get(), fx, MakePasses)) return false;
+        if (!srvHeap && !MakeHeaps(f.dev.Get())) return false;
         if (width != f.width || height != f.height)
             if (!MakeTargets(f, retire)) return false;
         ID3D12GraphicsCommandList* l = f.List();
@@ -104,10 +105,13 @@ public:
         return true;
     }
 
+    // The passes now, waiting for the worker (the tests' on-demand occlusion).
+    bool MakePassesNow(ID3D12Device* dev) { return maker.ReadyNow(dev, fx, MakePasses); }
+
     // Before the device's objects are released.
     void Release()
     {
-        fx.Release();
+        maker.Release(); fx.Release();
         srvHeap.Reset(); rtvHeap.Reset(); ao.Reset(); blurred.Reset();
         width = height = halfWidth = halfHeight = 0;
     }
@@ -127,6 +131,7 @@ private:
     };
 
     FullscreenPasses fx;
+    PassMaker maker;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
     // the two single-channel pictures, in the shader resource state between frames
     ComPtr<ID3D12Resource> ao, blurred;
@@ -158,16 +163,18 @@ private:
         return c;
     }
 
-    bool Create(ID3D12Device* dev)
+    static bool MakePasses(ID3D12Device* dev, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
         source += Source();
-        if (!fx.Init(dev, source.c_str(), sizeof(Constants) / 4, "ambient occlusion") ||
-            !fx.AddPass(dev, Occlusion, "psOcclusion", OcclusionFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, BlurAcross, "psBlurAcross", OcclusionFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, BlurDown, "psBlurDown", OcclusionFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, Multiply, "psApply", BackFormat, PassBlend::Multiply))
-            return false;
+        return fx.Init(dev, source.c_str(), sizeof(Constants) / 4, "ambient occlusion") &&
+               fx.AddPass(dev, Occlusion, "psOcclusion", OcclusionFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, BlurAcross, "psBlurAcross", OcclusionFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, BlurDown, "psBlurDown", OcclusionFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, Multiply, "psApply", BackFormat, PassBlend::Multiply);
+    }
+    bool MakeHeaps(ID3D12Device* dev)
+    {
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Views, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return fx.Fail("descriptor heap not made");
         hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };

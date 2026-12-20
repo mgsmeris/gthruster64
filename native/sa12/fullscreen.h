@@ -1,14 +1,17 @@
 // Full-screen passes of the scene effects (ssao.h, tonemap.h, aa.h, msaa.h, taa.h, sharpen.h): one
 // triangle that covers the target, pixel shaders compiled from one HLSL source per effect, and a
 // root signature of two or three single-view shader resource tables (t0, t1, t2), a block of root
-// constants and a bilinear clamping sampler (s0). Included by those headers.
+// constants and a bilinear clamping sampler (s0), made on a worker thread (PassMaker). Included by
+// those headers and hdr_output.h.
 #pragma once
 #include <windows.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <string>
 
@@ -215,6 +218,63 @@ private:
     ComPtr<ID3DBlob> vs;
     ComPtr<ID3D12PipelineState> pso[MaxPasses];
     UINT constants = 0, tables = 2;
+};
+
+// Full-screen passes made on a worker thread. Compiling the HLSL and making the pipelines takes tens of milliseconds,
+// and a driver finishes a pipeline only when it is first bound (FinishPipelines, on the worker as well): on the thread
+// that records the frames, the first frame of an effect would wait for all of it. Until the worker is done, the frames
+// go on without the effect.
+class PassMaker
+{
+public:
+    // Fills `fx` (Init, AddPass); false with fx.error set when the passes cannot be made.
+    using Make = bool (*)(ID3D12Device* dev, FullscreenPasses& fx);
+
+    // True once `fx` holds the passes `make` describes. The first call starts the worker; until it is done the calls
+    // return false with fx.error empty. False with fx.error set: they cannot be made.
+    bool Ready(ID3D12Device* dev, FullscreenPasses& fx, Make make)
+    {
+        if (fx.Made()) return true;
+        if (!fx.error.empty()) return false;
+        if (!making.valid())
+        {
+            making = std::async(std::launch::async, [device = ComPtr<ID3D12Device>(dev), make]
+            {
+                FullscreenPasses made;
+                if (make(device.Get(), made)) made.FinishPipelines(device.Get());
+                return made;
+            });
+            return false;
+        }
+        if (making.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        Take(fx);
+        return fx.Made();
+    }
+    // As Ready, waiting for the worker: for a caller that runs a pass on demand and cannot skip it (the tests).
+    bool ReadyNow(ID3D12Device* dev, FullscreenPasses& fx, Make make)
+    {
+        if (Ready(dev, fx, make)) return true;
+        if (!making.valid()) return false;
+        making.wait();
+        Take(fx);
+        return fx.Made();
+    }
+    // Before the device's objects are released: a worker still making passes on it is waited for, its passes dropped.
+    void Release()
+    {
+        if (making.valid()) making.wait();
+        making = {};
+    }
+
+private:
+    std::future<FullscreenPasses> making;
+
+    void Take(FullscreenPasses& fx)
+    {
+        FullscreenPasses made = making.get();
+        if (made.error.empty()) fx = std::move(made);
+        else fx.error = made.error;
+    }
 };
 
 // The vertex shader every pass of the scene effects shares: the three vertices of a triangle that

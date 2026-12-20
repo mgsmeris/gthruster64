@@ -49,11 +49,12 @@ public:
 
     // Smooths the current back buffer. The list is the frame's; the back buffer ends in the render
     // target state with its contents replaced by the smoothed picture. Binds its own descriptor
-    // heap, root signature and targets, so the caller must set its own again.
+    // heap, root signature and targets, so the caller must set its own again. False with Error()
+    // empty: the passes are still being made (PassMaker) and the frame goes without.
     bool Apply(Frame& f, Retire& retire)
     {
-        if (!fx.error.empty()) return false;
-        if (!fx.Made() && !Create(f.dev.Get())) return false;
+        if (!maker.Ready(f.dev.Get(), fx, MakePasses)) return false;
+        if (!srvHeap && !MakeHeaps(f.dev.Get())) return false;
         if (width != f.width || height != f.height)
             if (!MakeTargets(f, retire)) return false;
         ID3D12GraphicsCommandList* l = f.List();
@@ -74,10 +75,13 @@ public:
         return true;
     }
 
+    // The passes now, waiting for the worker (the tests' on-demand smoothing).
+    bool MakePassesNow(ID3D12Device* dev) { return maker.ReadyNow(dev, fx, MakePasses); }
+
     // Before the device's objects are released.
     void Release()
     {
-        fx.Release();
+        maker.Release(); fx.Release();
         srvHeap.Reset(); rtvHeap.Reset();
         copy.Reset(); edges.Reset(); weights.Reset();
         width = height = 0;
@@ -88,6 +92,7 @@ private:
     enum View { Color, EdgesView, WeightsView, Views };
 
     FullscreenPasses fx;
+    PassMaker maker;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
     // The back buffer's copy and the two intermediate pictures, all in the shader resource state
     // between frames. Their views are rewritten only when the size changes, which the swap
@@ -101,16 +106,18 @@ private:
     static constexpr DXGI_FORMAT BackFormat = DXGI_FORMAT_B8G8R8A8_UNORM, EdgeFormat = DXGI_FORMAT_R8G8_UNORM, WeightFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     D3D12_GPU_DESCRIPTOR_HANDLE Table(View v) const { D3D12_GPU_DESCRIPTOR_HANDLE h = srvStart; h.ptr += UINT64(v) * srvStep; return h; }
-    // The shaders, root signature and pipelines, made on the first frame that smooths.
-    bool Create(ID3D12Device* dev)
+    // The shaders, root signature and pipelines (on the worker), asked for by the first frame that smooths.
+    static bool MakePasses(ID3D12Device* dev, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
         source += Source();
-        if (!fx.Init(dev, source.c_str(), 0, "edge smoothing") ||
-            !fx.AddPass(dev, Edges, "psEdges", EdgeFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, Weights, "psWeights", WeightFormat, PassBlend::Replace) ||
-            !fx.AddPass(dev, Blend, "psBlend", BackFormat, PassBlend::Replace))
-            return false;
+        return fx.Init(dev, source.c_str(), 0, "edge smoothing") &&
+               fx.AddPass(dev, Edges, "psEdges", EdgeFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, Weights, "psWeights", WeightFormat, PassBlend::Replace) &&
+               fx.AddPass(dev, Blend, "psBlend", BackFormat, PassBlend::Replace);
+    }
+    bool MakeHeaps(ID3D12Device* dev)
+    {
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Views, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return fx.Fail("descriptor heap not made");
         hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
