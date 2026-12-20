@@ -45,6 +45,9 @@ private:
         const g64tex::GpuTexture* gpu = nullptr;
         uint32_t firstMip = 0;
         uint32_t version = 0;
+        // What sa12 made the handle for (Sa12ImportInfo): a retarget keeps them, so a change of either imports anew.
+        uint8_t target = 0;
+        int srvFormat = 0, rtvFormat = 0, rtvSrgbFormat = 0, dsvFormat = 0;
     };
     // The handles of one texture, by animation frame.
     using FrameBindings = std::map<uint32_t, Binding>;

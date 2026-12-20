@@ -1364,6 +1364,21 @@ void testProceduralAndRenderTargets(Gpu& gpu) {
     system.onBackBufferResized(1280, 720);
     check(full && full->props().actualWidth == 1280 && full->props().actualHeight == 720 && full->view().version != versionBefore, "the target followed the back buffer");
     check(rt && rt->props().actualWidth == 1024, "a literal target changed with the back buffer");
+    // a target asked for by name before it is made (stock's _rt_FullScreen at start): the early texture becomes the target
+    {
+        Texture* early = system.loadFile("_rt_Early", "RenderTargets");
+        early->waitForHeader();
+        system.waitForIdle(5000);   // the failed chain's last step ends after the header is marked ready
+        const bool failedFirst = early->state() == TextureState::Failed;
+        desc.sizeMode = RenderTargetSize::Literal;
+        desc.width = desc.height = 64;
+        desc.depth = RenderTargetDepth::None;
+        Texture* made = system.createRenderTarget("_RT_EARLY", "RenderTargets", desc);
+        check(failedFirst && made == early && early->isRenderTarget() && early->props().actualWidth == 64 && early->view().gpu &&
+                  system.findLoaded("_rt_early") == early,
+              "a render target named before it is made: the texture already handed out becomes the target");
+        desc.depth = RenderTargetDepth::Shared;
+    }
     desc.sizeMode = RenderTargetSize::Default;
     desc.width = desc.height = 4096;
     Texture* clamped = system.createRenderTarget("_rt_Big", "RenderTargets", desc);

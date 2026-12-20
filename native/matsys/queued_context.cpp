@@ -13,6 +13,7 @@
 #include "mathlib/vmatrix.h"
 
 #include "diag.h"
+#include "draw_limits.h"
 #include "matrix_layout.h"
 #include "pixel_size.h"
 #include "material.h"
@@ -22,9 +23,6 @@
 namespace g64ms {
 
 namespace {
-
-constexpr int kMaxDrawVertices = 32768;
-constexpr int kMaxDrawIndices = 32768;
 
 unsigned char colourByte(float channel) {
     return static_cast<unsigned char>(std::clamp(channel, 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -1035,7 +1033,7 @@ void QueuedRenderContext::GetMaxToRender(IMesh* mesh, bool, int* maxVertices, in
     *maxVertices = ours == dynamicMesh_.get() ? (std::max)(ours->GetRoomRemaining(), 0) : kMaxDrawVertices;
     *maxIndices = kMaxDrawIndices;
 }
-int QueuedRenderContext::GetMaxVerticesToRender(IMaterial*) { return kMaxDrawVertices; }
+int QueuedRenderContext::GetMaxVerticesToRender(IMaterial* material) { return MaxVerticesToRender(material); }
 int QueuedRenderContext::GetMaxIndicesToRender() { return kMaxDrawIndices; }
 void QueuedRenderContext::DrawScreenSpaceQuad(IMaterial* material) {
     if (!material) return;

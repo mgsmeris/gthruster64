@@ -170,6 +170,7 @@ ShaderSystem::ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServic
       initFace_(std::make_unique<InitFace>(*this)),
       active_(std::make_unique<ActiveGroup>()) {
     g_factoryTarget = {systemFace_.get(), hardwareConfig_, systemConfig_, parentFactory_};
+    if (systemConfig_) supportFlashlight_.store(static_cast<const MaterialSystem_Config_t*>(systemConfig_)->m_bSupportFlashlight);
 }
 
 ShaderSystem::~ShaderSystem() {
@@ -284,12 +285,16 @@ void ShaderSystem::buildGroup(IShader& shader, ShaderRenderState& state, int mod
     group = SnapshotGroup{};
     group.built = true;
     // A flashlight combination has no passes while mat_supportflashlight is 0 (stock 0x49790).
-    if ((modulation & kModulationFlashlight) && !static_cast<const MaterialSystem_Config_t*>(systemConfig_)->m_bSupportFlashlight) return;
+    if ((modulation & kModulationFlashlight) && !supportFlashlight_.load(std::memory_order_relaxed)) return;
 
     // The shader reads the combination off the material while it snapshots, so it is set there first, as stock does
     // (0x49790 to 0x49866): $color and $alpha at 0.5 for colour and alpha modulation, else 1, and the flashlight,
     // baked-lighting and editor bits of $flags2. Afterwards $color and $alpha go back, and of $flags2 only those bits:
-    // what the shader itself sets there stays.
+    // what the shader itself sets there stays. On the normal path nobody sees the values in between: at initialisation `params`
+    // are the material's own variables, inside its load job, and every game-thread access to the material (FindVar,
+    // GetShaderParams, the flag reads, a bind and its proxies) waits for that job first; a group built late in drawMesh uses the
+    // render thread's copy. Not covered: Material::DrawMesh initialising a material that lost its state while frames were in
+    // flight (a Refresh), which runs on the render thread outside a load job.
     IMaterialVar* color = params[kColorParam];
     IMaterialVar* alpha = params[kAlphaParam];
     IMaterialVar* flags2 = params[kFlags2Param];

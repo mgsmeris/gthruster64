@@ -277,9 +277,22 @@ Texture* TextureSystem::createRenderTarget(std::string_view name, std::string_vi
     ResolveRenderTargetSize(desc, backWidth_, backHeight_, picmip_.load(), width, height);
     if (!createRenderTargetResources(*texture, width, height)) return nullptr;
     texture->headerReady_.store(true, std::memory_order_release);
-    Texture* raw = adopt(std::move(texture));
-    raw->publish(0);
-    return raw;
+    texture->publish(0);
+    // A material can name the target before the game makes it (_rt_FullScreen at start): it then holds a file texture of
+    // that name that failed to load. That texture takes the target's contents, so what already holds it draws the target
+    // (its shader API handles are imported anew: StreamingTextureServices::bind). The lock keeps the sweep from it meanwhile.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = byName_.find(texture->name_);
+        Texture* early = found == byName_.end() ? nullptr : found->second;
+        if (early && early->kind_ == TextureKind::File && early->state() == TextureState::Failed && early->swapContents(*texture)) {
+            if (early->dead_.exchange(false)) deadCount_.fetch_sub(1, std::memory_order_relaxed);
+            early->addRef();
+            failed_.fetch_sub(1, std::memory_order_relaxed);
+            return early;
+        }
+    }
+    return adopt(std::move(texture));
 }
 
 void TextureSystem::onBackBufferResized(int width, int height) {

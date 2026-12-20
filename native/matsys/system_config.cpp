@@ -9,6 +9,7 @@
 #include "console.h"
 #include "diag.h"
 #include "material_system.h"
+#include "render_backend.h"
 
 namespace g64ms {
 
@@ -157,6 +158,7 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
     if (std::memcmp(&config, &config_, sizeof config) == 0) return false;
     const MaterialSystem_Config_t previous = config_;
     config_ = config;
+    if (backend_) backend_->shaders().setFlashlightSupport(config_.m_bSupportFlashlight);
     const bool redownloadLightmaps = forceUpdate || previous.bAllowCheats != config.bAllowCheats;
     if (!live()) return redownloadLightmaps;
     if (videoModeDiffers(previous, config)) {

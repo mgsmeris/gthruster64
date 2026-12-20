@@ -128,7 +128,18 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
             return 0;
         }
     } else if (binding.gpu != view.gpu || binding.firstMip != view.firstMip || binding.version != view.version) {
-        if (!retargetView(view, binding)) return 0;
+        // A texture can change kind under its handle: a failed lookup by name becomes the render target of that name when the game
+        // makes it (TextureSystem::createRenderTarget). sa12 makes target views only for a handle imported as a target, and keeps a
+        // handle's formats on a retarget, so such a change gets a new handle.
+        const Sa12ImportInfo info = importInfo(source, *view.gpu);
+        if (!binding.handle || info.target != binding.target || info.srvFormat != binding.srvFormat || info.rtvFormat != binding.rtvFormat ||
+            info.rtvSrgbFormat != binding.rtvSrgbFormat || info.dsvFormat != binding.dsvFormat) {
+            if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
+            binding.handle = 0;
+            if (!importView(source, view, binding)) return 0;
+        } else if (!retargetView(view, binding)) {
+            return 0;
+        }
     }
     return binding.handle;
 }
@@ -142,6 +153,11 @@ bool StreamingTextureServices::importView(g64tex::Texture& texture, const g64tex
     binding.gpu = view.gpu;
     binding.firstMip = view.firstMip;
     binding.version = view.version;
+    binding.target = info.target;
+    binding.srvFormat = info.srvFormat;
+    binding.rtvFormat = info.rtvFormat;
+    binding.rtvSrgbFormat = info.rtvSrgbFormat;
+    binding.dsvFormat = info.dsvFormat;
     ++imports_;
     return true;
 }
@@ -181,7 +197,8 @@ void StreamingTextureServices::releaseUnusedHandles() {
 }
 
 void StreamingTextureServices::releaseBindings(g64tex::Texture& texture, FrameBindings& frames) {
-    for (auto& [frame, binding] : frames) Sa12ReleaseImportedTexture(binding.handle);
+    for (auto& [frame, binding] : frames)
+        if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
     system_.release(&texture);
 }
 

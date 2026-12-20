@@ -28,6 +28,7 @@
 #include "core/g64core.h"
 #include "bigalloc.h"
 #include "loadscreen.h"
+#include "matsys/g64_material_ext.h"
 #include "engine/load.h"
 #include "engine/loadsites.h"
 #include "readahead.h"
@@ -1514,7 +1515,10 @@ static void HitchCheck()
     if (g_gcPacing) NewVmGcFrame();
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
-    bool hitch = !first && IsHitch(ms);
+    // While the window is in the background the engine slows its frames on purpose (fps_max_nofocus): those long frames are
+    // neither slow-frame reports nor hitches.
+    const bool inFront = GameWindowInFront();
+    const bool hitch = !first && IsHitch(ms) && (ms < SlowFrameMs || inFront);
     if (const G64Core* c = g_core.load(std::memory_order_acquire))
     {
         static bool gameThreadNamed = false;
@@ -1523,7 +1527,7 @@ static void HitchCheck()
             c->ProfNameThread("game");
             gameThreadNamed = true;
         }
-        const bool report = !first && (ms < SlowFrameMs || GameWindowInFront());
+        const bool report = !first && (ms < SlowFrameMs || inFront);
         c->ProfFrame(report ? ms : 0.0, SlowFrameMs);   // unreported frames still empty the scopes
     }
     g_frameGcMs = 0;
@@ -2838,6 +2842,37 @@ static void InstallEngineLoad(unsigned char* en, bool (*mainThread)())
         "materials are kept when the search paths did not change; the loading bar follows the load graph");
 }
 
+// Our materialsystem.dll, for the loading screen's hooks: its IMaterialSystem, the vtable of its material class (taken from its first
+// material) and its load point. False until it has a material.
+struct OwnMaterialSystem
+{
+    void* materials = nullptr;
+    void** materialVtable = nullptr;
+    void (*setLoadPoint)(void (*point)()) = nullptr;
+};
+static g64ms::IG64MaterialSystem* g_ownMaterialExt = nullptr;
+static void SetOwnLoadPoint(void (*point)()) { if (g_ownMaterialExt) g_ownMaterialExt->SetLoadPoint(point); }
+
+static bool FindOwnMaterialSystem(OwnMaterialSystem& own)
+{
+    const HMODULE module = GetModuleHandleW(L"materialsystem.dll");
+    const auto create = module ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(module, "CreateInterface")) : nullptr;
+    if (!create) return false;
+    void* const materials = create("VMaterialSystem080", nullptr);
+    auto* const ext = static_cast<g64ms::IG64MaterialSystem*>(create(g64ms::kMaterialExtensionName, nullptr));
+    if (!materials || !ext) return false;
+    // IMaterialSystem slots 73 FirstMaterial, 75 InvalidMaterial, 76 GetMaterial
+    const unsigned short first = loadscreen::Virt<unsigned short (*)(void*)>(materials, 73 * 8)(materials);
+    if (first == loadscreen::Virt<unsigned short (*)(void*)>(materials, 75 * 8)(materials)) return false;
+    void* const material = loadscreen::Virt<void* (*)(void*, unsigned short)>(materials, 76 * 8)(materials, first);
+    if (!material) return false;
+    g_ownMaterialExt = ext;
+    own.materials = materials;
+    own.materialVtable = *static_cast<void***>(material);
+    own.setLoadPoint = &SetOwnLoadPoint;
+    return true;
+}
+
 static void InstallLoadingOnce()
 {
     static bool tried;
@@ -2850,13 +2885,14 @@ static void InstallLoadingOnce()
     auto fs = StockModule(L"filesystem_stdio.dll");
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
     if (!en || !lua || !t0 || !GetModuleHandleW(L"materialsystem.dll") || !GetModuleHandleW(L"filesystem_stdio.dll")) return;   // not started up yet: asked again
+    // With our own material system the loading screen hooks its vtables (loadscreen::InstallOwn): it needs a material to find the
+    // material class's vtable, so it waits for the first one.
+    OwnMaterialSystem own{};
+    if (!ms && !FindOwnMaterialSystem(own)) return;   // asked again
     tried = true;
-    if (!ms || !fs)   // these fixes patch the game's own DLLs at their known offsets; ours take their place
-    {
-        Log("loading: not installed: the %s in use is our own", !ms && !fs ? "material system and file system" : !ms ? "material system" : "file system");
-        return;
-    }
-    if (packs)                                                       // a map's compressed files unpacked ahead and kept (packcache.h)
+    // The pack cache and the read-ahead patch the stock file system at its known offsets; ours reads ahead on its own.
+    if (!fs && (packs || ahead)) Log("loading: pack cache and read-ahead not installed: the file system in use is our own");
+    if (packs && fs)                                                 // a map's compressed files unpacked ahead and kept (packcache.h)
     {
         packcache::g_log = Log;
         const char* why = packcache::Install(fs);
@@ -2886,7 +2922,7 @@ static void InstallLoadingOnce()
             counted[i] = g_loadSites.Reached(i);
         }
     };
-    if (ahead)
+    if (ahead && fs)
     {
         readahead::g_log = Log;
         swprintf_s(readahead::g_dir, L"%sreadahead\\", g_dir);
@@ -2902,7 +2938,9 @@ static void InstallLoadingOnce()
             loadscreen::g_onEnd = readahead::End;
         }
     }
-    if (const char* why = loadscreen::Install(en, ms, lua, reinterpret_cast<void*>(GetProcAddress(t0, "COM_TimestampedLog")), mainThread))
+    void* const stockLog = reinterpret_cast<void*>(GetProcAddress(t0, "COM_TimestampedLog"));
+    if (const char* why = ms ? loadscreen::Install(en, ms, lua, stockLog, mainThread)
+                             : loadscreen::InstallOwn(en, own.materials, own.materialVtable, lua, stockLog, mainThread, own.setLoadPoint))
     {
         Log("loading: not installed: %s", why);
         if (g_readAheadOn) { readahead::Remove(); g_readAheadOn = false; }
@@ -2912,7 +2950,8 @@ static void InstallLoadingOnce()
     if (loadscreen::g_frames) InstallLoadFrames(en);
     InstallEngineLoad(en, mainThread);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
-    Log("loading: window kept alive %s%s, read-ahead %s", responsive ? "on" : "off", loadscreen::g_frames ? " (frames 40 to 60 ms apart)" : "", g_readAheadOn ? "on" : "off");
+    Log("loading: window kept alive %s%s, read-ahead %s%s", responsive ? "on" : "off", loadscreen::g_frames ? " (frames 40 to 60 ms apart)" : "",
+        g_readAheadOn ? "on" : "off", ms ? "" : " (our material system)");
 }
 
 static void RemoveLoading()   // at hand-over to a newer instance

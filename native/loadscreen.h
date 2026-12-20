@@ -17,6 +17,10 @@
 //     hooked only while a load runs, and only for the call made at 11E8B2.
 // All are pointer swaps in an import table or a vtable; no code is changed.
 //
+// With our own materialsystem.dll (InstallOwn) the same slots are swapped in its vtables, which have the stock layout; the
+// materials' loop point is our material system's own callback (G64MaterialSystem001 SetLoadPoint), as our CacheUsedMaterials
+// does not call Precache through the vtable.
+//
 // With load_frames (g_frames) the same points draw a frame about every 50 to 100 ms instead of every
 // 200 ms or later (engine/loadframes.h: the Pacer), the engine's string table repaints come every 50 ms,
 // the window's paint, system menu and caption messages are dispatched, and the calls of engine/loadsites.h
@@ -82,7 +86,8 @@ constexpr double StockTableWait = 0.08, SparseTableWait = 0.2, FrameTableWait = 
 
 inline unsigned char* g_engine;
 inline void* g_loopReturn;
-inline void** g_twoSidedSlot;                        // CMaterial vtable slot 21
+inline void** g_twoSidedSlot;                        // CMaterial vtable slot 21 (HasProxy in our material system)
+inline void (*g_setLoadPoint)(void (*point)());      // our material system's load point, null with the stock one
 inline bool (*g_mainThread)();
 inline void (*g_log)(const char* fmt, ...);
 inline void (*g_onMap)(const char* map);             // the map of the running load is known
@@ -426,15 +431,26 @@ struct Slot { void** at; void* stock; void* hook; void** orig; };
 inline Slot g_slots[6];
 
 // nullptr when every pointer and every function the repaint calls is the known build.
-inline const char* Check(unsigned char* en, unsigned char* ms, unsigned char* lua, void* stockLog)
+// nullptr when the engine's and lua_shared's pointers and the functions the repaint calls are the known build.
+inline const char* CheckEngine(unsigned char* en, unsigned char* lua, void* stockLog)
 {
-    if (!en || !ms || !lua || !stockLog) return "a module is missing";
+    if (!en || !lua || !stockLog) return "a module is missing";
     if (memcmp(en + RvaRenderVGuiOnly, RenderVGuiOnlyCode, sizeof RenderVGuiOnlyCode) || memcmp(en + RvaNoSwap, NoSwapCode, sizeof NoSwapCode) ||
         memcmp(en + RvaEngineVGui, EngineVGuiCode, sizeof EngineVGuiCode) || memcmp(en + RvaLevelNameFn, LevelNameCode, sizeof LevelNameCode))
         return "engine.dll differs from the known build";
     if (memcmp(en + RvaSurfaceReturn - sizeof SurfaceCallCode, SurfaceCallCode, sizeof SurfaceCallCode) ||
         memcmp(en + RvaTableWaitRead, TableWaitCode, sizeof TableWaitCode) || memcmp(en + RvaTableWait, &StockTableWait, 8))
         return "the engine's loading loops differ from the known build (or are already changed)";
+    if (reinterpret_cast<unsigned char**>(lua + RvaLuaVt)[97] != lua + RvaFindAndRun) return "lua_shared.dll differs from the known build (or is already hooked)";
+    if (*reinterpret_cast<void**>(en + RvaLogSlot) != stockLog) return "the engine's log import differs from the known build (or is already hooked)";
+    return nullptr;
+}
+
+// CheckEngine, and the stock materialsystem.dll is the known build.
+inline const char* Check(unsigned char* en, unsigned char* ms, unsigned char* lua, void* stockLog)
+{
+    if (!ms) return "a module is missing";
+    if (const char* why = CheckEngine(en, lua, stockLog)) return why;
     if (memcmp(ms + RvaTwoSided, TwoSidedCode, sizeof TwoSidedCode) || reinterpret_cast<unsigned char**>(ms + RvaMaterialVt)[0xA8 / 8] != ms + RvaTwoSided)
         return "the material functions differ from the known build (or are already hooked)";
     if (memcmp(ms + RvaInFrame, InFrameCode, sizeof InFrameCode) || memcmp(ms + RvaPrecacheReturn - sizeof LoopCallCode, LoopCallCode, sizeof LoopCallCode))
@@ -444,8 +460,6 @@ inline const char* Check(unsigned char* en, unsigned char* ms, unsigned char* lu
     if (vt[0x140 / 8] != ms + RvaSwap || vt[0x218 / 8] != ms + RvaCacheUsed || vt[0x208 / 8] != ms + RvaUncache ||
         reinterpret_cast<unsigned char**>(ms + RvaMaterialVt)[0x1F8 / 8] != ms + RvaPrecache)
         return "material system functions differ from the known build (or are already hooked)";
-    if (reinterpret_cast<unsigned char**>(lua + RvaLuaVt)[97] != lua + RvaFindAndRun) return "lua_shared.dll differs from the known build (or is already hooked)";
-    if (*reinterpret_cast<void**>(en + RvaLogSlot) != stockLog) return "the engine's log import differs from the known build (or is already hooked)";
     return nullptr;
 }
 
@@ -472,6 +486,7 @@ inline void Remove()
 {
     loadbar::Remove();
     WatchSurfaces(false);
+    if (g_setLoadPoint) g_setLoadPoint(nullptr);
     if (g_engine && En<double>(RvaTableWait) != StockTableWait) SetTableWait(StockTableWait);
     for (Slot& s : g_slots)
         if (s.at && *s.at == s.hook) Swap(s.at, s.stock);
@@ -502,6 +517,48 @@ inline const char* Install(unsigned char* en, unsigned char* ms, unsigned char* 
     for (int i = 0; i < 6; i++) { g_slots[i] = slots[i]; *slots[i].orig = slots[i].stock; }
     for (const Slot& s : slots)
         if (!Swap(s.at, s.hook)) { Remove(); return "could not write a pointer"; }
+    g_pacer.Reconfigure(g_frames ? loadframes::FrameConfig : loadframes::SparseConfig);
+    if (g_responsive) SetTableWait(g_frames ? FrameTableWait : SparseTableWait);
+    g_on = true;
+    return nullptr;
+}
+// With our own materialsystem.dll: `materials` is its IMaterialSystem, `materialVtable` the vtable of its material class and
+// `setLoadPoint` its G64MaterialSystem001 SetLoadPoint. Its vtables have the stock layout, so the same slots are swapped; the
+// pointers they held are the originals. Precache is not hooked: our CacheUsedMaterials reaches the load point itself.
+inline const char* InstallOwn(unsigned char* en, void* materials, void** materialVtable, unsigned char* lua, void* stockLog,
+                              bool (*mainThread)(), void (*setLoadPoint)(void (*point)()))
+{
+    if (!materials || !materialVtable || !setLoadPoint) return "our material system did not answer";
+    if (const char* why = CheckEngine(en, lua, stockLog)) return why;
+    auto vt = *static_cast<void***>(materials);
+    void** swapSlot = vt + 0x140 / 8;
+    void** cacheUsedSlot = vt + 0x218 / 8;
+    void** uncacheSlot = vt + 0x208 / 8;
+    void** surfaceSlot = materialVtable + 0xA8 / 8;
+    if (*swapSlot == reinterpret_cast<void*>(&HookSwap) || *cacheUsedSlot == reinterpret_cast<void*>(&HookCacheUsed) ||
+        *uncacheSlot == reinterpret_cast<void*>(&HookUncache) || *surfaceSlot == reinterpret_cast<void*>(&HookTwoSided))
+        return "our material system is already hooked";
+    const Slot slots[6] = {
+        { reinterpret_cast<void**>(en + RvaLogSlot), stockLog, reinterpret_cast<void*>(&HookLog), reinterpret_cast<void**>(&g_origLog) },
+        { swapSlot, *swapSlot, reinterpret_cast<void*>(&HookSwap), reinterpret_cast<void**>(&g_origSwap) },
+        { cacheUsedSlot, *cacheUsedSlot, reinterpret_cast<void*>(&HookCacheUsed), reinterpret_cast<void**>(&g_origCacheUsed) },
+        { uncacheSlot, *uncacheSlot, reinterpret_cast<void*>(&HookUncache), reinterpret_cast<void**>(&g_origUncache) },
+        { reinterpret_cast<void**>(lua + RvaLuaVt) + 97, lua + RvaFindAndRun, reinterpret_cast<void*>(&HookFind), reinterpret_cast<void**>(&g_origFind) },
+        {},
+    };
+    g_engine = en;
+    g_loopReturn = nullptr;
+    g_mainThread = mainThread;
+    g_origTwoSided = reinterpret_cast<bool (*)(void*)>(*surfaceSlot);
+    g_twoSidedSlot = surfaceSlot;
+    loadbar::g_engine = en;
+    loadbar::g_mainThread = mainThread;
+    loadbar::g_now = NowMs;
+    for (int i = 0; i < 6; i++) { g_slots[i] = slots[i]; if (slots[i].orig) *slots[i].orig = slots[i].stock; }
+    for (const Slot& s : slots)
+        if (s.at && !Swap(s.at, s.hook)) { Remove(); return "could not write a pointer"; }
+    g_setLoadPoint = setLoadPoint;
+    setLoadPoint(&TickPoint);
     g_pacer.Reconfigure(g_frames ? loadframes::FrameConfig : loadframes::SparseConfig);
     if (g_responsive) SetTableWait(g_frames ? FrameTableWait : SparseTableWait);
     g_on = true;

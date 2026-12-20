@@ -232,7 +232,10 @@ void TextureSystem::runStep(Texture& texture, Step step, int mip) {
 }
 
 void TextureSystem::failTexture(Texture& texture, const char* reason) {
-    log("textures: %s failed: %s", texture.name_.c_str(), reason);
+    if (texture.name_.rfind("_rt_", 0) == 0)
+        log("textures: %s asked for before the render target is made; it becomes the target when the game makes it", texture.name_.c_str());
+    else
+        log("textures: %s failed: %s", texture.name_.c_str(), reason);
     texture.state_.store(TextureState::Failed, std::memory_order_release);
     texture.headerReady_.store(true, std::memory_order_release);
     texture.source_.reset();

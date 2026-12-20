@@ -13,6 +13,7 @@
 #include "render/textures/gmod_interfaces.h"
 
 #include "diag.h"
+#include "draw_limits.h"
 #include "matrix_layout.h"
 #include "pixel_size.h"
 #include "material.h"
@@ -572,8 +573,8 @@ void RenderContext::Draw(MaterialPrimitiveType_t primitiveType, int firstIndex, 
 void RenderContext::GetMaxToRender(IMesh* mesh, bool maxUntilFlush, int* maxVertices, int* maxIndices) {
     api_.GetMaxToRender(mesh, maxUntilFlush, maxVertices, maxIndices);
 }
-int RenderContext::GetMaxVerticesToRender(IMaterial*) { return 32768; }
-int RenderContext::GetMaxIndicesToRender() { return 32768; }
+int RenderContext::GetMaxVerticesToRender(IMaterial* material) { return MaxVerticesToRender(material); }
+int RenderContext::GetMaxIndicesToRender() { return kMaxDrawIndices; }
 namespace {
 // Screen space draws run with the view and projection matrices at identity and put the caller's matrices back.
 template <class Draw>

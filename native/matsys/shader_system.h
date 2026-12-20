@@ -12,6 +12,7 @@
 #pragma once
 #include <windows.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +40,9 @@ public:
     ShaderSystem(const ShaderSystem&) = delete;
     ShaderSystem& operator=(const ShaderSystem&) = delete;
     void setTextures(TextureServices* textures) { textures_ = textures; }
+    // mat_supportflashlight as the game thread last applied it. Groups are built on the render thread too (drawMesh): their
+    // flashlight test reads this copy, not the configuration the game thread writes (the shaders still read that one, as stock's do).
+    void setFlashlightSupport(bool on) { supportFlashlight_.store(on, std::memory_order_relaxed); }
     // Where the context's local cubemap (BindLocalCubemap) is read when a material's $envmap is env_cubemap.
     void setLocalCubemapSource(const ShaderUtil* util) { localCubemapSource_ = util; }
 
@@ -82,6 +86,7 @@ private:
     void* hardwareConfig_;
     void* systemConfig_;
     CreateInterfaceFn parentFactory_;
+    std::atomic<bool> supportFlashlight_{true};
 
     SRWLOCK entryLock_ = SRWLOCK_INIT;
     LoadedShaderCatalog catalog_;

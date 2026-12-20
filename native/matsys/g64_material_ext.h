@@ -17,6 +17,9 @@ public:
     virtual void PrefetchMaterial(const char* name, G64Priority priority) = 0;
     // Any thread, returns at once. `name` is what FindTexture takes, without "materials/" and ".vtf".
     virtual void PrefetchTexture(const char* name, G64Priority priority) = 0;
+    // `point` (null: none) is called on the game thread between two materials of CacheUsedMaterials, the long material load of a
+    // map: the in-game module draws the loading screen there (loadscreen.h). It must not run while the call is in progress.
+    virtual void SetLoadPoint(void (*point)()) = 0;
 
 protected:
     ~IG64MaterialSystem() = default;

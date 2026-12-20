@@ -219,7 +219,15 @@ void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
 void MaterialSystem::CacheUsedMaterials() {
     waitForRenderQueue();
     forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.requestLoad(G64_LOAD); }, nullptr);
-    forEachMaterial([](Material& material, void*) { if (material.GetReferenceCount() > 0) material.Precache(); }, nullptr);
+    // Each Precache can wait for its load job: the loading screen is drawn between two of them (SetLoadPoint). From the first such
+    // frame on, frames are in flight for the rest of the loop; queued draws bind only loaded materials, which Precache leaves alone.
+    forEachMaterial(
+        [](Material& material, void* context) {
+            if (material.GetReferenceCount() <= 0) return;
+            material.Precache();
+            static_cast<const PrefetchService*>(context)->reachLoadPoint();
+        },
+        &prefetch_);
 }
 
 void MaterialSystem::ReloadTextures() {

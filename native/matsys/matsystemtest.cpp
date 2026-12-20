@@ -3,6 +3,7 @@
 // Usage: matsystemtest <mode> [bin dir]   mode 0 immediate, 1 queued inline, 2 queued threaded (the DLL reads it from the environment).
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -364,8 +365,17 @@ int main(int argc, char** argv) {
             g64ms::IMaterial* first = system->FindMaterial("g64test/unlit2", "Other textures", true, nullptr);
             g64ms::IMaterial* second = system->FindMaterial("g64test/flat", "Other textures", true, nullptr);
             system->BeginLightmapAllocation();
-            check(first->GetEnumerationID() != second->GetEnumerationID(),
-                  "BeginLightmapAllocation numbers the materials (the engine sorts the world's surfaces by the number)");
+            // Stock numbers every material 0, 1, 2 ... in dictionary order: each number once, all below the material count.
+            const int count = system->GetNumMaterials();
+            std::vector<bool> seen(static_cast<size_t>((std::max)(count, 0)), false);
+            bool distinct = count >= 2;
+            for (auto handle = system->FirstMaterial(); handle != system->InvalidMaterial(); handle = system->NextMaterial(handle)) {
+                const int id = system->GetMaterial(handle)->GetEnumerationID();
+                if (id < 0 || id >= count || seen[static_cast<size_t>(id)]) distinct = false;
+                else seen[static_cast<size_t>(id)] = true;
+            }
+            check(distinct && first->GetEnumerationID() != second->GetEnumerationID(),
+                  "BeginLightmapAllocation numbers every material once, below the material count (the engine sorts the world's surfaces by the number)");
             system->EndLightmapAllocation();
         }
         check(createInterface("ShaderDLL004", nullptr) != nullptr, "ShaderDLL004 is served");

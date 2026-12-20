@@ -32,7 +32,10 @@ constexpr int kFlagArchive = g64sdk::FCVAR_ARCHIVE;
 
 // Defaults: the three loading switches are on (the stock DLL defaults them to 0, reading synchronously).
 const Definition kDefinitions[] = {
-    {"lzma_persistent_buffer", "0", 0, "Keep the LZMA output buffer between decompressions", -1},
+    {"lzma_persistent_buffer", "0", 0,
+     // the help text of the stock DLLs word for word: the console reports a variable whose DLLs give it different ones
+     "If set, attempt to keep a persistent buffer for the LZMA decoder dictionary. This avoids re-allocating a ~16-64meg buffer "
+     "for each operation, at the expensive of keeping extra memory around when it is not in-use.", -1},
     {"mod_load_showstall", "0", 0, "1 - show hitches , 2 - show stalls", -1},
     {"mod_load_fakestall", "0", kFlagCheat, "Delay each model load by this many milliseconds", -1},
     {"mod_lock_mdls_on_load", "0", 0, "", -1},

@@ -402,6 +402,7 @@ struct Adapter
     ComPtr<IDXGIAdapter1> dxgi;
     DXGI_ADAPTER_DESC1 desc{};
     std::vector<DXGI_MODE_DESC> modes;
+    std::wstring outputName;   // the GDI name of the adapter's first monitor (\\.\DISPLAY1); empty without one
     int dxLevel = 95, maxDxLevel = 95;
     LARGE_INTEGER driver{};
 };
@@ -637,6 +638,8 @@ public:
             ComPtr<IDXGIOutput> out;
             if (SUCCEEDED(a->EnumOutputs(0, &out)))
             {
+                DXGI_OUTPUT_DESC outDesc{};
+                if (SUCCEEDED(out->GetDesc(&outDesc))) ad.outputName = outDesc.DeviceName;
                 UINT n = 0;
                 out->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &n, nullptr);
                 ad.modes.resize(n);
@@ -757,11 +760,14 @@ public:
         info->m_nWidth = int(m.Width); info->m_nHeight = int(m.Height); info->m_Format = IMAGE_FORMAT_BGRX8888;
         info->m_nRefreshRateNumerator = int(m.RefreshRate.Numerator); info->m_nRefreshRateDenominator = 1;
     }
-    void GetCurrentModeInfo(ShaderDisplayMode_t* info, int) const override
+    // The mode the adapter's monitor shows now; the primary monitor's for an adapter without one (as D3D9's
+    // GetAdapterDisplayMode, which answers per adapter).
+    void GetCurrentModeInfo(ShaderDisplayMode_t* info, int n) const override
     {
         if (!info) return;
+        const wchar_t* device = n >= 0 && n < int(adapters.size()) && !adapters[n].outputName.empty() ? adapters[n].outputName.c_str() : nullptr;
         DEVMODEW dm{}; dm.dmSize = sizeof dm;
-        EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm);
+        if (!EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &dm) && device) EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm);
         info->m_nWidth = int(dm.dmPelsWidth); info->m_nHeight = int(dm.dmPelsHeight); info->m_Format = IMAGE_FORMAT_BGRX8888;
         info->m_nRefreshRateNumerator = int(dm.dmDisplayFrequency); info->m_nRefreshRateDenominator = 1;
     }

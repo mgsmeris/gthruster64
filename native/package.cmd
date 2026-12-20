@@ -63,6 +63,8 @@ if exist "%GMOD_DIR%\bin\win64\engine.dll" (
   copy /y %OUT%\tested-builds.txt tested-builds\tested-builds.txt >nul || exit /b 1
 ) else (
   copy /y tested-builds\tested-builds.txt %OUT%\ >nul || (echo no game folder and no tested-builds\tested-builds.txt & exit /b 1)
+  rem the DLLs were built against tested-builds\tested_builds.inc: the launcher's list must name the same game build
+  powershell -NoProfile -Command "$inc = Get-Content tested-builds\tested_builds.inc -Raw; $txt = Get-Content tested-builds\tested-builds.txt; $bad = foreach ($f in 'bin\win64\engine.dll','garrysmod\bin\win64\client.dll') { $h = ($txt | Where-Object { $_ -match ('^[0-9a-f]{64} ' + [regex]::Escape($f) + '$') } | Select-Object -Last 1) -replace ' .*$',''; if (-not $h -or -not $inc.Contains($h)) { $f } }; if ($bad) { Write-Host ('tested-builds.txt and tested_builds.inc name different game builds (' + ($bad -join ', ') + '): package once next to the game and commit both'); exit 1 }" || exit /b 1
 )
 del %OUT%\gamehash-cache.txt 2>nul
 del %OUT%\launcher.log 2>nul

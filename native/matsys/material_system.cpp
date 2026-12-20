@@ -352,6 +352,7 @@ bool MaterialSystem::SetMode(void* hwnd, const MaterialSystem_Config_t& config) 
         return true;
     }
     config_ = kept;
+    if (backend_) backend_->shaders().setFlashlightSupport(config_.m_bSupportFlashlight);
     int width = 0, height = 0;
     device_->GetBackBufferDimensions(width, height);
     live()->backBufferResized(width, height);

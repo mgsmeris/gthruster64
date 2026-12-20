@@ -1,5 +1,6 @@
 // The serving side of G64MaterialSystem001 (g64_material_ext.h): warms materials and textures through the backend for callers on any thread.
 #pragma once
+#include <atomic>
 #include <mutex>
 
 #include "g64_material_ext.h"
@@ -15,10 +16,17 @@ public:
 
     void PrefetchMaterial(const char* name, G64Priority priority) override;
     void PrefetchTexture(const char* name, G64Priority priority) override;
+    void SetLoadPoint(void (*point)()) override { loadPoint_.store(point, std::memory_order_release); }
+
+    // Game thread, between two items of a long load step.
+    void reachLoadPoint() const {
+        if (void (*point)() = loadPoint_.load(std::memory_order_acquire)) point();
+    }
 
 private:
     std::mutex mutex_;
     RenderBackend* backend_ = nullptr;
+    std::atomic<void (*)()> loadPoint_{nullptr};
 };
 
 }   // namespace g64ms
