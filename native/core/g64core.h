@@ -54,6 +54,16 @@ struct G64Core
     // Writes every queued line without taking the writer's lock. Only for process exit, when every
     // other thread is gone (DLL_PROCESS_DETACH with a non-null reserved).
     void (*LogExitDrain)();
+
+    // ---- patches in effect: what the in-game module has actually installed in the game's own DLLs, for a
+    // replacement DLL whose behaviour must follow it (an option switched on whose patch was refused is not set).
+    void (*SetPatchState)(uint32_t bit, bool installed);
+    uint32_t (*PatchState)();                            // the G64Patch bits set now; any thread
+};
+
+enum G64Patch : uint32_t
+{
+    G64_PATCH_FAR_VIEW = 1u,    // client.dll's far plane and distance fades are rewritten (farview.h)
 };
 
 // Users find it with GetProcAddress(core, "G64CoreGet").

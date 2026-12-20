@@ -11,7 +11,9 @@
 // The rays are independent. This runs them on pool threads before the engine's own function, which then runs as
 // it is (through a trampoline) and gets each ray's result from the batch instead of tracing it: its call of
 // R_LightVec at 1E0602 goes to Serve, which answers a call only when the start and end are bitwise the ones the
-// batch traced, in order, and calls R_LightVec itself otherwise. Reflectivity (a material call), the sky light and
+// batch traced, in order, and calls R_LightVec itself otherwise. 1E04C0 passes its own origin argument as the start
+// (1E05E2 mov rcx, r14; r14 is the origin from entry) and builds the end on its stack, so the start pointer is the
+// one Ambient was given and the end is compared by value. Reflectivity (a material call), the sky light and
 // the cube arithmetic stay the engine's own, on the calling thread.
 //
 // What R_LightVec touches besides its own stack, read from the code (RVAs):
@@ -32,7 +34,9 @@
 //    IMaterialSystem::GetNumSortIDs and GetLightmapPageSize (slots 0x2E8, 0x2F8), which read the lightmap layout
 //    that is fixed while a map loads (stock and our material system alike).
 // The batch is used only while the loading screen is up (engine byte 7E22B4): no frame runs then, and the engine
-// is blocked in PrecacheLighting. Outside a load every call takes the engine's own path.
+// is blocked in PrecacheLighting. Outside a load every call takes the engine's own path. Only the entry jump stays
+// in all session; the leaf step and the ray call site are written when a load's first batch is about to run
+// (BeginLoad) and put back by the first frame after the load (EndLoad), so traces in game run the engine's code.
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
@@ -41,6 +45,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+
+#include "engine/patch.h"
 
 namespace propambient
 {
@@ -211,10 +217,13 @@ inline bool BatchAllowed(unsigned char* en)
     return At<unsigned char>(en, RvaLoading) != 0 && !t_batch && count > 1 && count <= MaxRays && Helpers() > 0 && !TraceDebugOn(en);
 }
 
+inline bool g_loadSites;   // the leaf step and the ray call are rewritten (game thread only)
+inline bool BeginLoad();
+
 inline void Ambient(const float* origin, float* cube)
 {
     unsigned char* en = g_engine;
-    if (!BatchAllowed(en))
+    if (!BatchAllowed(en) || (!g_loadSites && !BeginLoad()))
     {
         g_orig(origin, cube);
         return;
@@ -294,7 +303,9 @@ inline int Rel32(const unsigned char* from, size_t instructionLength, const unsi
 // trampoline into the engine's own 1E04C0 (its first 11 bytes, then a jump to the rest).
 constexpr size_t StubAmbient = 0, StubServe = 16, StubLeaf = 32, StubTrampoline = 48, StubSize = 80;
 
-inline bool Unhook(unsigned char* engine);
+// The bytes HookSite computed for each site; what Unhook and EndLoad expect to find there before writing the
+// engine's bytes back.
+inline unsigned char g_entryCode[5], g_rayCallCode[sizeof RayCall], g_leafCode[LeafMarkLen];
 
 inline bool HookSite(unsigned char* engine, unsigned char* stubs)
 {
@@ -310,38 +321,69 @@ inline bool HookSite(unsigned char* engine, unsigned char* stubs)
     g_orig = reinterpret_cast<AmbientFn>(stubs + StubTrampoline);
 
     // The leaf step: list the displacement unless the trace's list has its surface already; no mark.
-    unsigned char leaf[LeafMarkLen] = {
+    const unsigned char leaf[LeafMarkLen] = {
         0x48, 0x8D, 0x8B, 0x88, 0x00, 0x00, 0x00,               // lea rcx, [rbx+88h]
         0x48, 0x8D, 0x94, 0x24, 0x90, 0x00, 0x00, 0x00,         // lea rdx, [rsp+90h]
         0x4C, 0x8B, 0xC0,                                       // mov r8, rax
         0xE8, 0, 0, 0, 0,                                       // call AddDisplacementOnce (through the stub)
         0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,         // 8-byte nop
         0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00 };                   // 6-byte nop
+    memcpy(g_leafCode, leaf, sizeof leaf);
     const int leafRel = Rel32(engine + RvaLeafMark + 18, 5, stubs + StubLeaf);
-    memcpy(leaf + 19, &leafRel, 4);
+    memcpy(g_leafCode + 19, &leafRel, 4);
 
-    unsigned char rayCall[5] = { 0xE8 };
+    g_rayCallCode[0] = 0xE8;
     const int rayRel = Rel32(engine + RvaRayCall, 5, stubs + StubServe);
-    memcpy(rayCall + 1, &rayRel, 4);
+    memcpy(g_rayCallCode + 1, &rayRel, 4);
 
-    unsigned char entry[5] = { 0xE9 };
+    g_entryCode[0] = 0xE9;
     const int entryRel = Rel32(engine + RvaAmbient, 5, stubs + StubAmbient);
-    memcpy(entry + 1, &entryRel, 4);
+    memcpy(g_entryCode + 1, &entryRel, 4);
 
-    // The leaf step and the call site first: on their own they change nothing the engine can see.
-    if (Write(engine + RvaLeafMark, leaf, sizeof leaf) && Write(engine + RvaRayCall, rayCall, sizeof rayCall) &&
-        Write(engine + RvaAmbient, entry, sizeof entry))
+    // Only the entry goes in now: on its own it changes nothing (Ambient hands every call outside a load to the
+    // engine's own function). The leaf step and the call site are written per load (BeginLoad, EndLoad).
+    return Write(engine + RvaAmbient, g_entryCode, sizeof g_entryCode);
+}
+
+// The leaf step and the ray call site, written when the first batch of a load is about to run. Called on the
+// game thread inside PrecacheLighting: no other thread traces then (the pool threads only run batches, and the
+// next batch starts after this returns). False, with nothing written, when a page could not be unprotected.
+inline bool BeginLoad()
+{
+    unsigned char* engine = g_engine;
+    if (!Write(engine + RvaLeafMark, g_leafCode, sizeof g_leafCode)) return false;
+    if (Write(engine + RvaRayCall, g_rayCallCode, sizeof g_rayCallCode))
+    {
+        g_loadSites = true;
         return true;
-    Unhook(engine);         // nothing stays rewritten when the install fails
+    }
+    Write(engine + RvaLeafMark, LeafMark, sizeof LeafMark);
     return false;
 }
 
-// Every site back to the engine's bytes (a site that was not rewritten is written with what it holds).
-inline bool Unhook(unsigned char* engine)
+// The leaf step and the call site back to the engine's bytes once the load is over (game thread, between frames),
+// so the traces the engine makes in game (the shadow projection, the light cache of moving entities) run its own
+// mark check again. nullptr when both are restored; a site that no longer holds our bytes is left as it is.
+inline const char* EndLoad()
 {
-    const bool entry = Write(engine + RvaAmbient, AmbientEntry, 5);
-    const bool rayCall = Write(engine + RvaRayCall, RayCall, sizeof RayCall);
-    const bool leaf = Write(engine + RvaLeafMark, LeafMark, sizeof LeafMark);
-    return entry && rayCall && leaf;
+    if (!g_loadSites) return nullptr;
+    using namespace enginepatch;
+    unsigned char* engine = g_engine;
+    g_loadSites = false;
+    const char* ray = RestoreWhy(RestoreCode(engine + RvaRayCall, g_rayCallCode, RayCall, sizeof RayCall),
+                                 "the ambient sampling's ray call was rewritten by another module since");
+    const char* leaf = RestoreWhy(RestoreCode(engine + RvaLeafMark, g_leafCode, LeafMark, sizeof LeafMark),
+                                  "R_LightVec's leaf step was rewritten by another module since");
+    return ray ? ray : leaf;
+}
+
+// Every site back to the engine's bytes; nullptr when all are restored, else the first reason one was not.
+inline const char* Unhook(unsigned char* engine)
+{
+    g_engine = engine;
+    const char* load = EndLoad();
+    const char* entry = enginepatch::RestoreWhy(enginepatch::RestoreCode(engine + RvaAmbient, g_entryCode, AmbientEntry, sizeof g_entryCode),
+                                                "the ambient sampling's entry was rewritten by another module since");
+    return entry ? entry : load;
 }
 }

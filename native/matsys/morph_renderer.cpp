@@ -159,6 +159,7 @@ void MorphRenderer::setTileConstants(const MorphTileConstants& constants) {
 
 void MorphRenderer::saveState() {
     saved_.material = context_.immediate().currentMaterial();
+    saved_.bound = context_.immediate().boundMaterial();
     saved_.numBones = context_.GetCurrentNumBones();
     saved_.flashlight = context_.GetFlashlightMode();
     saved_.heightClip = context_.GetHeightClipMode();
@@ -169,7 +170,7 @@ void MorphRenderer::saveState() {
 }
 
 void MorphRenderer::restoreState() {
-    if (saved_.material) context_.immediate().bind(*saved_.material);
+    if (saved_.material) context_.immediate().bind(*saved_.material, saved_.bound);
     context_.SetNumBoneWeights(saved_.numBones);
     context_.SetHeightClipMode(saved_.heightClip);
     context_.EnableClipping(saved_.clipping);

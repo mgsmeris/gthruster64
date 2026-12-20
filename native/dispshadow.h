@@ -38,6 +38,8 @@
 #include <cstring>
 #include <vector>
 
+#include "engine/patch.h"
+
 namespace dispshadow
 {
 constexpr size_t RvaStep = 0xD8980;
@@ -353,18 +355,26 @@ inline void WriteAbsoluteJump(unsigned char* at, const void* target)
     memcpy(at + 6, &target, 8);
 }
 
+inline unsigned char *g_stepStub, *g_cacheStub;   // where the entry jumps lead while installed
+
 // Jump stub in mem (16 bytes, within 2 GB of engine), then the entry jump.
 inline bool HookSite(unsigned char* engine, unsigned char* mem)
 {
     g_engine = engine;
     WriteAbsoluteJump(mem, reinterpret_cast<void*>(&Fast));
     FlushInstructionCache(GetCurrentProcess(), mem, 14);
-    unsigned char jmp[5] = { 0xE9 };
-    int rel = static_cast<int>(mem - (engine + RvaStep + 5)); memcpy(jmp + 1, &rel, 4);
-    return Write(engine + RvaStep, jmp, 5);
+    g_stepStub = mem;
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaStep, mem);
+    return Write(engine + RvaStep, jmp.bytes, sizeof jmp.bytes);
 }
 
-inline bool Unhook(unsigned char* engine) { return Write(engine + RvaStep, StepCode, 5); }
+// nullptr when the step's entry is the engine's again, else why not (a jump that is no longer ours is left).
+inline const char* Unhook(unsigned char* engine)
+{
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaStep, g_stepStub);
+    return enginepatch::RestoreWhy(enginepatch::RestoreCode(engine + RvaStep, jmp.bytes, StepCode, sizeof jmp.bytes),
+                                   "the step's entry was rewritten by another module since");
+}
 
 // The generation stub in mem (CacheStubSize bytes, within 2 GB of engine). Only rax and r10 are
 // used: volatile, and not arguments of the allocation (rcx, dx, r8d).
@@ -380,20 +390,22 @@ inline bool HookCache(unsigned char* engine, unsigned char* mem)
     memcpy(at, FragmentAllocCode, FragmentAllocMoved); at += FragmentAllocMoved;
     WriteAbsoluteJump(at, engine + RvaFragmentAlloc + FragmentAllocMoved);
     FlushInstructionCache(GetCurrentProcess(), mem, CacheStubSize);
-    unsigned char jmp[5] = { 0xE9 };
-    int rel = static_cast<int>(mem - (engine + RvaFragmentAlloc + 5)); memcpy(jmp + 1, &rel, 4);
-    if (!Write(engine + RvaFragmentAlloc, jmp, 5)) return false;
+    g_cacheStub = mem;
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaFragmentAlloc, mem);
+    if (!Write(engine + RvaFragmentAlloc, jmp.bytes, sizeof jmp.bytes)) return false;
     g_cacheOn = true;
     return true;
 }
 
 // The cache goes off before the allocation stops counting: an entry checked against generations
-// that no longer move could be stale.
-inline bool UnhookCache(unsigned char* engine)
+// that no longer move could be stale. nullptr when the allocation's entry is the engine's again.
+inline const char* UnhookCache(unsigned char* engine)
 {
     g_cacheOn = false;
     g_cache.clear();
     g_cache.shrink_to_fit();
-    return Write(engine + RvaFragmentAlloc, FragmentAllocCode, FragmentAllocMoved);
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaFragmentAlloc, g_cacheStub);
+    return enginepatch::RestoreWhy(enginepatch::RestoreCode(engine + RvaFragmentAlloc, jmp.bytes, FragmentAllocCode, FragmentAllocMoved),
+                                   "the fragment allocation's entry was rewritten by another module since");
 }
 }

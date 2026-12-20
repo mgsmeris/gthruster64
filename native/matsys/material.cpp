@@ -356,17 +356,22 @@ void Material::buildSubRect(uint32_t root) {
 
     // Stock stops the game here with Error(). The error material keeps every forwarded call valid instead. A page naming the
     // sub-rectangle itself would forward each call back to it without end.
-    Material* page = namesPage && !equalsNoCase(pageName, name_) ? dict_.find(pageName, kPageTextureGroup, true) : nullptr;
+    // This runs on a load job: the page is referenced inside the dictionary's lookup, so the game thread cannot free it between
+    // the lookup and the reference.
+    Material* page = namesPage && !equalsNoCase(pageName, name_) ? dict_.findReferenced(pageName, kPageTextureGroup, true) : nullptr;
     // A page that is a sub-rectangle itself could lead back here the same way through a longer chain.
     if (page && page->subRectPage()) {
         Warn("Subrect material '%s' names another subrect material as its page\n", name_.c_str());
-        page = dict_.errorMaterial();
+        page->DecrementReferenceCount();
+        page = nullptr;
+    } else if (!page) {
+        Warn("Fatal: Subrect material '%s' is missing $material parameter!\n", name_.c_str());
     }
     if (!page) {
-        Warn("Fatal: Subrect material '%s' is missing $material parameter!\n", name_.c_str());
         page = dict_.errorMaterial();
+        page->IncrementReferenceCount();
     }
-    setPage(page);
+    adoptPage(page);
 
     const float pageWidth = static_cast<float>(page->GetMappingWidth());
     const float pageHeight = static_cast<float>(page->GetMappingHeight());
@@ -376,9 +381,8 @@ void Material::buildSubRect(uint32_t root) {
     pageScale_[1] = (rectSize_[1] - 2.0f * kPageInsetTexels) / pageHeight;
 }
 
-void Material::setPage(Material* page) {
-    if (page == page_) return;
-    page->IncrementReferenceCount();
+// Takes over a reference the caller holds on `page`, and lets the old page's go.
+void Material::adoptPage(Material* page) {
     if (page_) page_->DecrementReferenceCount();
     page_ = page;
 }

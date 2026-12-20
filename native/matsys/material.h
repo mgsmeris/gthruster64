@@ -241,7 +241,7 @@ private:
     // The vars and the rectangle of a sub-rectangle .vmt, and its page (stock CMaterialSubRect::SetupMaterialVars, 0x15650,
     // and the mapping at the end of PrecacheVars, 0x15A5D).
     void buildSubRect(uint32_t root);
-    void setPage(Material* page);
+    void adoptPage(Material* page);
     void buildProxies();
     MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
     MaterialVar* findOwnVar(std::string_view name) const;

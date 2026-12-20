@@ -33,6 +33,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "engine/patch.h"
+
 namespace glyphlookup
 {
 constexpr size_t RvaAbc = 0x98B20, RvaAbcEnd = 0x98E5A, RvaAbcLess = 0x98AF0;
@@ -220,11 +222,12 @@ inline void JumpIndirect(unsigned char* at, const void* target)   // jmp [rip]; 
 
 inline bool JumpFrom(unsigned char* site, const unsigned char* stub)
 {
-    unsigned char jmp[5] = { 0xE9 };
-    const int32_t rel = static_cast<int32_t>(stub - (site + 5));
-    memcpy(jmp + 1, &rel, 4);
-    return Write(site, jmp, sizeof jmp);
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, site, stub);
+    return Write(site, jmp.bytes, sizeof jmp.bytes);
 }
+
+constexpr size_t AbcStub = 24, GlyphStub = 40;   // in the stub block, after the trampoline
+inline unsigned char* g_stubs;                   // the stub block while installed
 
 // In mem (64 bytes, executable, within 2 GB of the module): the trampoline of GetCharABCWidths and a jump stub for
 // each fast path; then both entries jump to their stubs.
@@ -241,21 +244,30 @@ inline bool HookSite(unsigned char* module, unsigned char* mem)
     unsigned char* trampoline = mem;                    // the moved bytes, then on at 98B25
     memcpy(trampoline, AbcEntry, sizeof AbcEntry);
     JumpIndirect(trampoline + sizeof AbcEntry, module + RvaAbc + sizeof AbcEntry);
-    unsigned char* abcStub = mem + 24;
-    unsigned char* glyphStub = mem + 40;
+    unsigned char* abcStub = mem + AbcStub;
+    unsigned char* glyphStub = mem + GlyphStub;
     JumpIndirect(abcStub, reinterpret_cast<const void*>(&FastAbc));
     JumpIndirect(glyphStub, reinterpret_cast<const void*>(&FastGlyph));
     FlushInstructionCache(GetCurrentProcess(), mem, 64);
     g_abc = reinterpret_cast<AbcFn>(trampoline);
+    g_stubs = mem;
     if (!JumpFrom(module + RvaAbc, abcStub)) return false;
     if (JumpFrom(module + RvaGlyphEntry, glyphStub)) return true;
     Write(module + RvaAbc, AbcEntry, sizeof AbcEntry);     // nothing stays rewritten when the install fails
     return false;
 }
 
-inline bool Unhook(unsigned char* module)
+// nullptr when both entries are the module's again, else why not. An entry that no longer holds our jump is left
+// as it is; the other is still restored.
+inline const char* Unhook(unsigned char* module)
 {
-    const bool glyphs = Write(module + RvaGlyphEntry, GlyphEntry, 5);
-    return Write(module + RvaAbc, AbcEntry, sizeof AbcEntry) && glyphs;
+    using namespace enginepatch;
+    const Rel32Instruction glyphJump = Rel32(0xE9, module + RvaGlyphEntry, g_stubs + GlyphStub);
+    const Rel32Instruction abcJump = Rel32(0xE9, module + RvaAbc, g_stubs + AbcStub);
+    const char* glyphs = RestoreWhy(RestoreCode(module + RvaGlyphEntry, glyphJump.bytes, GlyphEntry, sizeof glyphJump.bytes),
+                                    "GetTextureForChar's entry was rewritten by another module since");
+    const char* widths = RestoreWhy(RestoreCode(module + RvaAbc, abcJump.bytes, AbcEntry, sizeof AbcEntry),
+                                    "GetCharABCWidths' entry was rewritten by another module since");
+    return glyphs ? glyphs : widths;
 }
 }

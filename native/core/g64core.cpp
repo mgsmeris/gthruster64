@@ -303,12 +303,23 @@ void ProfFrame(double frameMs, double slowMs)
     Log("%s", line);
 }
 
+std::atomic<uint32_t> g_patchState{0};
+
+void SetPatchState(uint32_t bit, bool installed)
+{
+    if (installed) g_patchState.fetch_or(bit, std::memory_order_release);
+    else g_patchState.fetch_and(~bit, std::memory_order_release);
+}
+
+uint32_t PatchState() { return g_patchState.load(std::memory_order_acquire); }
+
 const G64Core g_core = {
     sizeof(G64Core),
     LogOpen, Log, LogV, LogFlush,
     Workers, Submit, Wait,
     ProfId, ProfAdd, ProfNameThread, ProfFrame,
     LogExitDrain,
+    SetPatchState, PatchState,
 };
 }  // namespace
 

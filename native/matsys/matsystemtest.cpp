@@ -497,6 +497,16 @@ int main(int argc, char** argv) {
         }
         system->Flush(true);
         check(true, "a sub-rectangle draws with its page");
+        {
+            // Stock's Bind keeps the material's GetRealTimeVersion, which a sub-rectangle answers with itself (0xEF70).
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->Bind(shot, nullptr);
+            check(ctx->GetCurrentMaterial() == shot, "GetCurrentMaterial after binding a sub-rectangle is the sub-rectangle, not its page");
+            check(static_cast<g64ms::IMaterialSystemInternal*>(system)->GetCurrentMaterial() == shot, "and the material system's answers the same");
+            ctx->EndRender();
+            system->Flush(true);
+        }
     }
 
     std::printf("batch\n");

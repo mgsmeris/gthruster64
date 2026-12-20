@@ -51,7 +51,8 @@ public:
     void setPicmip(int picmip);
     // True when the textures read again for a new picmip are all ready to take their place.
     bool replacementsReady() const;
-    // Puts them in place. Only with the render thread idle: it reads the textures while it draws.
+    // Puts them in place. Only with the render thread idle and the material load jobs paused (MaterialLoader::pause): both read
+    // the textures' properties.
     void applyReplacements();
     // Number of file textures the library finished loading, including the ones that failed.
     size_t textureCount() const;

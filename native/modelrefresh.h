@@ -33,6 +33,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "engine/patch.h"
+
 namespace modelrefresh
 {
 // engine.dll
@@ -278,17 +280,24 @@ inline bool Write(unsigned char* at, const void* bytes, size_t n)
     return true;
 }
 
+inline unsigned char* g_stub;   // where the entry jump leads while installed
+
 // Jump stub in mem (16 bytes, within 2 GB of engine), then the entry jump.
 inline bool HookSite(unsigned char* engine, unsigned char* mem)
 {
     g_engine = engine;
-    mem[0] = 0xFF; mem[1] = 0x25; memset(mem + 2, 0, 4);
-    void* fn = reinterpret_cast<void*>(&Refresh); memcpy(mem + 6, &fn, 8);
-    FlushInstructionCache(GetCurrentProcess(), mem, 14);
-    unsigned char jmp[5] = { 0xE9 };
-    const int rel = static_cast<int>(mem - (engine + RvaRefresh + 5)); memcpy(jmp + 1, &rel, 4);
-    return Write(engine + RvaRefresh, jmp, 5);
+    enginepatch::WriteAbsoluteJump(mem, reinterpret_cast<const void*>(&Refresh));
+    FlushInstructionCache(GetCurrentProcess(), mem, enginepatch::AbsoluteJumpSize);
+    g_stub = mem;
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaRefresh, mem);
+    return Write(engine + RvaRefresh, jmp.bytes, sizeof jmp.bytes);
 }
 
-inline bool Unhook(unsigned char* engine) { return Write(engine + RvaRefresh, RefreshCode, 5); }
+// nullptr when the entry is the engine's again, else why not (a jump that is no longer ours is left).
+inline const char* Unhook(unsigned char* engine)
+{
+    const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaRefresh, g_stub);
+    return enginepatch::RestoreWhy(enginepatch::RestoreCode(engine + RvaRefresh, jmp.bytes, RefreshCode, sizeof jmp.bytes),
+                                   "the model refresh's entry was rewritten by another module since");
+}
 }

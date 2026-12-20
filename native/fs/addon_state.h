@@ -73,6 +73,21 @@ constexpr int CheckDetails = 19;
 constexpr int SetMountPending = 30;
 }   // namespace addon_call
 
+// The IDs a mounted addon's files are served under. The stock addon layer answers for the game's workshop folder
+// (Addon[UpdateModPath], 4F8B0: "<game>\workshop\"), and that folder is the search path of GAME, workshop and thirdparty
+// (build_search_paths.cpp). The client's font scan depends on it: client 689F0 lists resource/fonts/*.ttf under "workshop" and
+// loads only the GAME fonts that list does not hold, so a font inside an addon is loaded from its extracted copy alone.
+inline constexpr const char* kAddonPathIds[] = {"GAME", "workshop", "thirdparty"};
+
+// Serves a mounted addon's pack ahead of everything else under each of kAddonPathIds, and takes it away again.
+void servePack(AddonState& state, const MountedAddon& addon);
+void unservePack(AddonState& state, const MountedAddon& addon);
+
+// 51630, after every successful mount: an addon's fonts (resource/fonts/*.ttf, gamemodes/*/content/resource/fonts/*.ttf, 52C70)
+// are copied to cache/workshop/<path> of MOD, as Windows can only load a font from a file of its own. A copy of the same size is
+// left alone.
+void extractAddonFonts(AddonState& state, const MountedAddon& addon);
+
 // Slot 2 (4CC30). `creationTime` is the time of the addon's last change, which the whitelist needs (see checkAddonFileName).
 bool mountAddonFile(AddonObject* self, const std::string& path, MountResult* result, uint64_t workshopId, uint64_t creationTime, int mode);
 

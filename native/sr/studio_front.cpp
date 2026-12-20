@@ -373,7 +373,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // Lit from the context (SetAmbientLightColors, SetLocalLights), as DrawModel: stock passes the context to its static
     // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
-    if (services_->farView && !placeFarProp(info, modelToWorld, &args.lod)) return;
+    if (services_->farView && services_->farView() && !placeFarProp(info, modelToWorld, &args.lod)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     drawer_->drawModel(context_, args, nullptr);
     flushUnframedDraws();

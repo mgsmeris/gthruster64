@@ -15,4 +15,8 @@ std::string checkAddonFileName(std::string_view name, uint64_t creationTime);
 // mounted). `name` is the entry's name as stored, in any case and with either slash.
 bool isAllowedMapPackFile(std::string_view name);
 
+// Stock 52C70: a font an addon serves that the mount copies to disk (resource/fonts/*.ttf, gamemodes/*/content/resource/fonts/*.ttf),
+// never a name that holds "..". `name` is the pack's normalised name.
+bool isAddonFontFile(std::string_view name);
+
 }   // namespace g64fs

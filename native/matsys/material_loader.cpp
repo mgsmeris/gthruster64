@@ -5,11 +5,34 @@
 
 namespace g64ms {
 
+namespace {
+// Jobs this thread is inside: a job that needs another material runs that one's job within its own (await), and only the
+// outermost takes the gate, since a shared lock taken again while pause() waits would never be granted.
+thread_local int t_jobDepth = 0;
+
+// The gate is taken before a job is claimed, never after: a thread that waits at the gate holds no Running ticket, so a job
+// awaiting that ticket (and so holding up the pause) cannot be left waiting for it.
+class GateEntry {
+public:
+    explicit GateEntry(std::shared_mutex& gate) {
+        if (t_jobDepth == 0) lock_ = std::shared_lock<std::shared_mutex>(gate);
+        ++t_jobDepth;
+    }
+    ~GateEntry() { --t_jobDepth; }
+    GateEntry(const GateEntry&) = delete;
+    GateEntry& operator=(const GateEntry&) = delete;
+
+private:
+    std::shared_lock<std::shared_mutex> lock_;
+};
+}   // namespace
+
 // What the scheduler holds for a queued job. The ticket keeps the job's target valid to look at (the material cancels its ticket
 // before it dies); the loader is only used after the job has been claimed, and a claimed job keeps the material and so the
 // dictionary and this loader alive.
 struct MaterialLoader::QueuedJob {
     std::shared_ptr<LoadTicket> ticket;
+    std::shared_ptr<std::shared_mutex> gate;   // the loader's, kept for a job that runs after its material and loader are gone
     MaterialLoader* loader;
 };
 
@@ -40,6 +63,9 @@ void MaterialLoader::run(LoadTicket& ticket) {
 
 void MaterialLoader::runQueuedJob(void* context) {
     const std::unique_ptr<QueuedJob> job(static_cast<QueuedJob*>(context));
+    // A ticket another thread took or cancelled is left alone without waiting at the gate.
+    if (job->ticket->phase.load(std::memory_order_acquire) != LoadPhase::Queued) return;
+    const GateEntry entered(*job->gate);
     if (!claim(*job->ticket)) return;
     job->loader->ranByScheduler_.fetch_add(1, std::memory_order_relaxed);
     job->loader->run(*job->ticket);
@@ -49,12 +75,13 @@ void MaterialLoader::schedule(const std::shared_ptr<LoadTicket>& ticket, G64Prio
     scheduled_.fetch_add(1, std::memory_order_relaxed);
     ticket->phase.store(LoadPhase::Queued, std::memory_order_release);
     if (!core_) {
+        const GateEntry entered(*gate_);
         claim(*ticket);
         ranByWaiter_.fetch_add(1, std::memory_order_relaxed);
         run(*ticket);
         return;
     }
-    core_->Submit(&MaterialLoader::runQueuedJob, new QueuedJob{ticket, this}, priority, nullptr);
+    core_->Submit(&MaterialLoader::runQueuedJob, new QueuedJob{ticket, gate_, this}, priority, nullptr);
 }
 
 void MaterialLoader::waitForEnd(LoadTicket& ticket) {
@@ -69,6 +96,7 @@ void MaterialLoader::await(LoadTicket& ticket) {
     for (;;) {
         const LoadPhase phase = ticket.phase.load(std::memory_order_acquire);
         if (phase == LoadPhase::Queued) {
+            const GateEntry entered(*gate_);
             if (!claim(ticket)) continue;
             ranByWaiter_.fetch_add(1, std::memory_order_relaxed);
             run(ticket);

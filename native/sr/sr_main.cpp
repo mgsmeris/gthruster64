@@ -9,6 +9,7 @@
 #include "../launcher/launcher_core.h"
 #include "../tested_builds.h"
 
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -82,7 +83,10 @@ bool ExtensionServiceProvider::connect(sr::CreateInterfaceFn factory, sr::FrontS
             return (*static_cast<SupportsColorOnSecondStream**>(hardware))[kSupportsColorOnSecondStreamSlot](hardware);
         };
     }
-    services->farView = productOptionOn("gfx_unlimited_distance");
+    // The far LODs only make sense without the far plane and the distance fades, so they follow the patch gthruster64.dll
+    // reports installed, not the option alone.
+    if (productOptionOn("gfx_unlimited_distance") && core->size >= offsetof(G64Core, PatchState) + sizeof core->PatchState)
+        services->farView = [core] { return (core->PatchState() & G64_PATCH_FAR_VIEW) != 0; };
     services->mode = materialSystem_->front->recordsAsynchronously() ? sr::StudioDrawer::Mode::Parallel : sr::StudioDrawer::Mode::Inline;
     return true;
 }

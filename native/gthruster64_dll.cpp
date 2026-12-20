@@ -1969,7 +1969,7 @@ static void InstallModelRefreshOnce()   // game thread, between frames: no mount
 static void RemoveModelRefresh()   // game thread, between frames
 {
     if (!g_modelRefreshAt) return;
-    modelrefresh::Unhook(g_modelRefreshAt);
+    if (const char* why = modelrefresh::Unhook(g_modelRefreshAt)) Log("model refresh: left in place (%s)", why);
     g_modelRefreshAt = nullptr;
 }
 
@@ -1990,6 +1990,12 @@ static unsigned char* g_farViewAt;   // client base while written
 static unsigned g_farViewParts;
 static bool OptionOn(const char* key);
 
+// Tells the replacement studiorender that the far plane is gone, so its far-prop LODs apply (sr_main.cpp).
+static void SetFarViewState(bool installed)
+{
+    const G64Core* core = g_core.load(std::memory_order_acquire);
+    if (core && core->size >= offsetof(G64Core, SetPatchState) + sizeof core->SetPatchState) core->SetPatchState(G64_PATCH_FAR_VIEW, installed);
+}
 static void InstallFarViewOnce()   // game thread, between frames: no view is being set up
 {
     static bool tried;
@@ -2014,6 +2020,7 @@ static void InstallFarViewOnce()   // game thread, between frames: no view is be
         Log("unlimited distance: not installed (could not unprotect client.dll's code)");
         return;
     }
+    SetFarViewState(true);
     Log("unlimited distance: on (far plane %.0f units%s, entities without distance fade)", farview::FarZ,
         (parts & farview::StaticPropFade) ? ", static props without distance fade" : "");
 }
@@ -2021,6 +2028,7 @@ static void InstallFarViewOnce()   // game thread, between frames: no view is be
 static void RemoveFarView()   // game thread, between frames
 {
     if (!g_farViewAt) return;
+    SetFarViewState(false);
     farview::Remove(g_farViewAt, g_farViewParts);
     g_farViewAt = nullptr;
 }
@@ -2099,7 +2107,7 @@ static void InstallGlyphLookupOnce()   // game thread, between frames: no text i
 static void RemoveGlyphLookup()
 {
     if (!g_glyphLookupAt) return;
-    glyphlookup::Unhook(g_glyphLookupAt);
+    if (const char* why = glyphlookup::Unhook(g_glyphLookupAt)) Log("glyph lookups: not all restored (%s)", why);
     g_glyphLookupAt = nullptr;
 }
 
@@ -2163,16 +2171,30 @@ static void InstallPropAmbientOnce()   // game thread, between frames: no light 
     Log("prop lighting threads: ambient sample rays of static props traced on %d pool threads while a map loads (same results)", propambient::Helpers());
 }
 
+static void LogPropAmbient()
+{
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    Log("prop lighting threads: %llu entries, %llu rays on pool threads, %llu traced by the engine during a batch, %.0f ms in batches (since the game started)",
+        static_cast<unsigned long long>(propambient::g_batches.load()), static_cast<unsigned long long>(propambient::g_pooledRays.load()),
+        static_cast<unsigned long long>(propambient::g_missedRays.load()), double(propambient::g_batchTicks.load()) * 1e3 / double(frequency.QuadPart));
+}
+
 static void RemovePropAmbient()
 {
     if (!g_propAmbientAt) return;
-    propambient::Unhook(g_propAmbientAt);
+    if (const char* why = propambient::Unhook(g_propAmbientAt)) Log("prop lighting threads: not all restored (%s)", why);
     g_propAmbientAt = nullptr;
-    LARGE_INTEGER frequency;
-    QueryPerformanceFrequency(&frequency);
-    Log("prop lighting threads: %llu entries, %llu rays on pool threads, %llu traced by the engine during a batch, %.0f ms in batches",
-        static_cast<unsigned long long>(propambient::g_batches.load()), static_cast<unsigned long long>(propambient::g_pooledRays.load()),
-        static_cast<unsigned long long>(propambient::g_missedRays.load()), double(propambient::g_batchTicks.load()) * 1e3 / double(frequency.QuadPart));
+    LogPropAmbient();
+}
+
+// The first Lua call after a load (game thread, between frames): the leaf step and ray call written for the load's
+// batches go back to the engine's code.
+static void EndPropAmbientLoad()
+{
+    if (!g_propAmbientAt || !propambient::g_loadSites || propambient::At<unsigned char>(g_propAmbientAt, propambient::RvaLoading)) return;
+    if (const char* why = propambient::EndLoad()) Log("prop lighting threads: load sites left in place (%s)", why);
+    LogPropAmbient();
 }
 
 // ents.GetAll (entsgetall.h): the entity walk with the entity push inline, same table out.
@@ -2313,9 +2335,10 @@ static void LogMatCache()   // any thread: reads counters only
 static void RemoveDispShadow()
 {
     if (!g_dispShadowAt) return;
-    if (g_dispShadowCacheOn) dispshadow::UnhookCache(g_dispShadowAt);
+    if (g_dispShadowCacheOn)
+        if (const char* why = dispshadow::UnhookCache(g_dispShadowAt)) Log("displacement shadows: fragment allocation left in place (%s)", why);
     g_dispShadowCacheOn = false;
-    dispshadow::Unhook(g_dispShadowAt);
+    if (const char* why = dispshadow::Unhook(g_dispShadowAt)) Log("displacement shadows: step left in place (%s)", why);
     g_dispShadowAt = nullptr;
 }
 
@@ -2626,7 +2649,7 @@ extern "C" void PcallPre(lua_State* L)
         if (g_gcJobOn) gcworker::Reclaim();   // a pool job run inside a hooked wait enters the state: the collector's turn ends first
         if (g_gcWorkerOn || g_gcJobOn) NewVmGcOffSet(L);   // lua_close takes it back
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
-        if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSampleVm(L); busy = false; }
+        if (!busy) { busy = true; HitchCheck(); EndPropAmbientLoad(); TryGrowPool(); JitSampleVm(L); busy = false; }
         if (!g_tasks.load()) return;
         busy = true; RunTasks(main); g_taskRuns++; busy = false;
         return;
@@ -2649,7 +2672,7 @@ extern "C" void PcallPre(lua_State* L)
         return;
     }
     busySince = 0;
-    if (!busy) { busy = true; HitchCheck(); TryGrowPool(); JitSample(g); busy = false; }
+    if (!busy) { busy = true; HitchCheck(); EndPropAmbientLoad(); TryGrowPool(); JitSample(g); busy = false; }
     static ULONGLONG lastRelink = 0;
     ULONGLONG now = GetTickCount64();
     bool relink = g_relinkOn && now - lastRelink >= 100;

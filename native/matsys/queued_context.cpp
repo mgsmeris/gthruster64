@@ -91,12 +91,13 @@ void releaseBlock(void* object) { static_cast<VarBlock*>(object)->release(); }
 void deleteMesh(void* object) { delete static_cast<QueuedMesh*>(object); }
 
 struct BindCommand {
-    Material* material;
+    Material* material;   // drawn with
+    Material* bound;      // as the game bound it: a sub-rectangle, whose page is `material`
     VarBlock* block;
 };
 void runBind(void* executor, const void* payload) {
     const auto* command = static_cast<const BindCommand*>(payload);
-    contextOf(executor).bindRecorded(*command->material, command->block->params());
+    contextOf(executor).bindRecorded(*command->material, command->block->params(), command->bound);
 }
 
 struct DynamicCommand {
@@ -427,10 +428,12 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
     Material& drawn = *prepared.material;
     FrameBuffer& buffer = queue_.recording();
     const uint64_t serial = queue_.bufferSerial();
-    if (drawn.lastQueuedFrame() != serial) {
-        drawn.IncrementReferenceCount();
-        buffer.retain(&drawn, &releaseMaterial);
-        drawn.setLastQueuedFrame(serial);
+    // Both are kept alive until the render thread has run the frame: it reports the bound one from GetCurrentMaterial.
+    for (Material* kept : {&drawn, &material}) {
+        if (kept->lastQueuedFrame() == serial) continue;
+        kept->IncrementReferenceCount();
+        buffer.retain(kept, &releaseMaterial);
+        kept->setLastQueuedFrame(serial);
     }
     if (block->lastBuffer != serial) {
         block->addRef();
@@ -439,6 +442,7 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
     }
     auto* command = buffer.append<BindCommand>(&runBind);
     command->material = &drawn;
+    command->bound = &material;
     command->block = block;
     currentMaterial_ = &material;
 }

@@ -157,6 +157,44 @@ void compareAddon(const SubsystemContext& context) {
     ours.call<void>(17, uint64_t{424242}, "test");
     expectText(context.oursApi.readAll(probe, "GAME"), lua, "Addon: an unmount by id leaves the other mount alone");
 
+    // Fonts (stock 51630 and client 689F0). The client lists resource/fonts/*.ttf under "workshop" and loads only the GAME fonts
+    // missing from that list, then the copies under cache/workshop/resource/fonts: an addon's font must be listed under
+    // "workshop" and copied out, or Windows is asked to load a font from inside the pack. The copies go to a scratch MOD path
+    // put ahead of the game folder's, so nothing is written to the game folder.
+    {
+        const fs::path writeRoot = folder / "mod";
+        fs::create_directories(writeRoot);
+        context.oursApi.addSearchPath(writeRoot.string(), "MOD", AddType::ToHead);
+        const std::string font(1500, 'f'), gamemodeFont = "gamemode font";
+        const fs::path fontPack = folder / "fonts.gma";
+        writeFile(fontPack, fixtures::buildGma({{"resource/fonts/g64addonfont.ttf", font},
+                                                {"gamemodes/g64gm/content/resource/fonts/g64gmfont.ttf", gamemodeFont},
+                                                {"materials/g64fonts/a.vmt", "x"}}));
+        expect(mount(ours, fontPack.string(), nullptr, 0, 2), "Addon: a pack with fonts mounts");
+        const auto listed = [&](const char* pathId) {
+            const std::vector<std::string> names = context.oursApi.list("resource/fonts/*.ttf", pathId);
+            return std::find(names.begin(), names.end(), "g64addonfont.ttf") != names.end();
+        };
+        expect(listed("workshop") && listed("GAME"), "Addon: the font is listed under workshop as under GAME, so the client skips it");
+        const fs::path copy = writeRoot / "cache" / "workshop" / "resource" / "fonts" / "g64addonfont.ttf";
+        const fs::path gamemodeCopy = writeRoot / "cache" / "workshop" / "resource" / "fonts" / "g64gmfont.ttf";
+        expect(fs::exists(copy) && fs::file_size(copy) == font.size(), "Addon: the font is copied to cache/workshop/resource/fonts");
+        expect(fs::exists(gamemodeCopy) && fs::file_size(gamemodeCopy) == gamemodeFont.size(),
+               "Addon: a gamemode's font is copied without its gamemodes/<name>/content/ part");
+        expect(!fs::exists(writeRoot / "cache" / "workshop" / "materials"), "Addon: a file that is no font stays in the pack");
+        const std::string local = context.oursApi.fullPath("cache/workshop/resource/fonts/g64addonfont.ttf", "MOD");
+        expect(local.find("g64addonfont.ttf") != std::string::npos && local.find(".gma") == std::string::npos,
+               "Addon: the copy's local path is a loose file Windows can load");
+        // A copy of the same size is left alone: a second mount writes nothing.
+        std::error_code noTime;
+        const auto stamp = fs::last_write_time(copy, noTime);
+        expect(mount(ours, fontPack.string(), nullptr, 0, 2) && !noTime && fs::last_write_time(copy, noTime) == stamp,
+               "Addon: a copy of the same size is not written again");
+        ours.call<bool>(0);
+        expect(!listed("workshop"), "Addon: unmounting takes the font out of the workshop list too");
+        context.oursApi.callMain<bool>(slot::RemoveSearchPath, writeRoot.string().c_str(), "MOD");
+    }
+
     // Slot 0 forgets every mounted addon.
     ours.call<bool>(0);
     expect(!context.oursApi.exists(probe, "GAME"), "Addon: slot 0 unmounts the addons");

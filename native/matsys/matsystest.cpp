@@ -2,6 +2,7 @@
 // MaterialVar, Material and the dictionary. Checks run in one process and print a summary; the exit code is the
 // number of failed checks. The corpus part reads the game's VPKs and loose materials (read only).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -9,10 +10,12 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "diag.h"
 #include "material_dict.h"
+#include "material_loader.h"
 #include "material_var.h"
 #include "names.h"
 #include "vmt.h"
@@ -119,7 +122,7 @@ void testNames() {
 
 struct MemSource final : VmtFileSource {
     std::map<std::string, std::string> files;
-    int reads = 0;
+    std::atomic<int> reads{0};   // a test reads from two threads
     bool read(std::string_view path, std::vector<char>& bytes) override {
         ++reads;
         const auto it = files.find(std::string(path));
@@ -400,6 +403,34 @@ void testMaterials() {
     Material* reloaded = dict.find("brick/wall", "x", true);
     CHECK(reloaded && !reloaded->IsErrorMaterial() && files.reads >= 3);
 
+    // findReferenced takes the reference inside the lookup, and destroy checks the count again under the same lock: a material a
+    // load job referenced is never freed under it. One thread references and lets go, the other deletes unreferenced materials;
+    // every reference handed out must be to a live material of the name asked for.
+    {
+        CHECK(dict.findReferenced("brick/wall", "x", true) == reloaded && reloaded->GetReferenceCount() == 1);
+        reloaded->DeleteIfUnreferenced();
+        CHECK(dict.find("brick/wall", "x", true) == reloaded);
+        reloaded->DecrementReferenceCount();
+        CHECK(dict.findReferenced("no/such/thing", "x", false) == dict.errorMaterial());
+        dict.errorMaterial()->DecrementReferenceCount();
+
+        files.files["materials/race/page.vmt"] = "\"UnlitGeneric\" { \"$alpha\" 1 }";
+        std::atomic<bool> stop{false};
+        std::atomic<int> wrong{0};
+        std::thread deleter([&] {
+            while (!stop.load(std::memory_order_relaxed))
+                if (Material* page = dict.find("race/page", "x", false); page != dict.errorMaterial()) page->DeleteIfUnreferenced();
+        });
+        for (int i = 0; i < 20000; ++i) {
+            Material* page = dict.findReferenced("race/page", "x", false);
+            if (!page || std::strcmp(page->GetName(), "race/page") != 0 || page->GetReferenceCount() < 1) wrong.fetch_add(1);
+            if (page) page->DecrementReferenceCount();
+        }
+        stop = true;
+        deleter.join();
+        CHECK(wrong.load() == 0);
+    }
+
     reloaded->Uncache(false);
     CHECK(!reloaded->IsPrecached() && reloaded->varCount() == 0);
     reloaded->Precache();
@@ -608,6 +639,74 @@ void testCorpus() {
     CHECK(loaded > 0 && dict.stats().loads == dict.count() - 1);
 }
 
+// ------------------------------------------------------------------------------------------------ loader pause
+
+// A scheduler for the loader: every job on a thread of its own, so that jobs run while the test thread holds the pause.
+void submitOnThread(G64JobFn function, void* context, G64Priority, G64Counter*) { std::thread(function, context).detach(); }
+
+// MaterialLoader::pause, as the picmip swap holds it: it returns only once running jobs have left their function, jobs that
+// start while it is held wait at the gate, and a job that runs another inside its own (await) is not stopped by the gate it holds.
+void testLoaderPause() {
+    G64Core core{};
+    core.size = sizeof core;
+    core.Submit = &submitOnThread;
+    MaterialLoader loader(&core);
+    struct Probe {
+        std::atomic<int> entered{0}, left{0};
+        MaterialLoader* loader = nullptr;
+        std::shared_ptr<LoadTicket> inner;
+    };
+    Probe slow, late, outer, nested;
+    const auto waitFor = [](const std::atomic<int>& flag) {
+        for (int i = 0; i < 5000 && !flag.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return flag.load() != 0;
+    };
+    const LoadTicket::Function slowJob = [](void* target) {
+        auto* probe = static_cast<Probe*>(target);
+        probe->entered.store(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        probe->left.store(1);
+    };
+    const LoadTicket::Function mark = [](void* target) {
+        auto* probe = static_cast<Probe*>(target);
+        probe->entered.store(1);
+        probe->left.store(1);
+    };
+    const auto slowTicket = std::make_shared<LoadTicket>(slowJob, &slow);
+    loader.schedule(slowTicket, G64_LOAD);
+    CHECK(waitFor(slow.entered));
+    const auto lateTicket = std::make_shared<LoadTicket>(mark, &late);
+    {
+        const auto paused = loader.pause();
+        CHECK(slow.left.load() == 1);   // the running job left its function before pause returned
+        loader.schedule(lateTicket, G64_LOAD);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        CHECK(late.entered.load() == 0);   // a job started meanwhile waits at the gate
+    }
+    CHECK(waitFor(late.left));   // and runs once the pause ends
+
+    // A job awaiting another material's queued job runs it inside its own; a pause waiting meanwhile must not block that.
+    outer.loader = &loader;
+    outer.inner = std::make_shared<LoadTicket>(mark, &nested);
+    const LoadTicket::Function awaiting = [](void* target) {
+        auto* probe = static_cast<Probe*>(target);
+        probe->entered.store(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));   // the pause below waits by now
+        probe->inner->phase.store(LoadPhase::Queued);
+        probe->loader->await(*probe->inner);
+        probe->left.store(1);
+    };
+    const auto outerTicket = std::make_shared<LoadTicket>(awaiting, &outer);
+    loader.schedule(outerTicket, G64_LOAD);
+    CHECK(waitFor(outer.entered));
+    { const auto paused = loader.pause(); }
+    CHECK(outer.left.load() == 1 && nested.left.load() == 1);
+    loader.await(*slowTicket);
+    loader.await(*lateTicket);
+    loader.await(*outerTicket);
+    std::printf("loader pause: checked\n");
+}
+
 }   // namespace
 
 int main() {
@@ -616,6 +715,7 @@ int main() {
     testParser();
     testVars();
     testMaterials();
+    testLoaderPause();
     testCorpus();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed;

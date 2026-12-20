@@ -158,6 +158,12 @@ bool SameAsFile(const unsigned char* loaded, size_t rva, size_t n)
     return read && !memcmp(buf.data(), loaded + rva, n);
 }
 
+bool LoadSitesOriginal()
+{
+    return !memcmp(g_en + propambient::RvaRayCall, propambient::RayCall, sizeof propambient::RayCall) &&
+           !memcmp(g_en + propambient::RvaLeafMark, propambient::LeafMark, sizeof propambient::LeafMark);
+}
+
 bool PatchSitesOriginal()
 {
     return !memcmp(g_en + propambient::RvaAmbient, propambient::AmbientEntry, sizeof propambient::AmbientEntry) &&
@@ -221,7 +227,7 @@ void TestLeaf()
     Check(want.size() == 5, "the engine's leaf step lists each displacement once");
 
     unsigned char* stubs = AllocNear(g_en, propambient::StubSize);
-    Check(stubs && propambient::HookSite(g_en, stubs), "hook goes in");
+    Check(stubs && propambient::HookSite(g_en, stubs) && propambient::BeginLoad(), "hook and load sites go in");
     resetMarks();
     counter = 42;
     const std::vector<void*> got = RunLeaves(leaves);
@@ -229,7 +235,7 @@ void TestLeaf()
     bool marksKept = true;
     for (auto& s : g_dispSurfaces) marksKept &= *reinterpret_cast<int*>(s + 0x24) == 41;
     Check(marksKept, "the patched leaf step leaves the surface marks alone");
-    Check(propambient::Unhook(g_en), "removal");
+    Check(!propambient::Unhook(g_en), "removal");
 }
 
 // ---- the ambient sampling -------------------------------------------------------------------------------------------
@@ -284,6 +290,7 @@ void TestAmbient()
     g_threads.clear();
     const std::vector<Cube> outside = RunAmbient(origins);
     Check(SameCubes(outside, want) && counter == wantCounter && g_threads.size() == 1, "outside a load the engine's own path runs, same cubes");
+    Check(!propambient::g_loadSites && LoadSitesOriginal(), "outside a load the leaf step and the ray call are the engine's");
 
     loading = 1;
     counter = 1000;
@@ -297,6 +304,8 @@ void TestAmbient()
     Check(counter == wantCounter, "the trace counter ends where the serial calls leave it");
     Check(propambient::g_missedRays == 0, "every ray of the engine's loop was answered from the batch");
     Check(g_threads.size() > 1, "rays ran on more than one thread");
+    Check(propambient::g_loadSites && !LoadSitesOriginal(), "the load wrote the leaf step and the ray call");
+    Check(!propambient::EndLoad() && LoadSitesOriginal() && !PatchSitesOriginal(), "the load's end restores them, the entry stays");
     std::printf("  %zu origins x %d rays: engine %.1f ms, batched %.1f ms on %zu threads (%.1fx)\n", origins.size(), samples,
                 Seconds(t0, t1) * 1e3, Seconds(t2, t3) * 1e3, g_threads.size(), Seconds(t0, t1) / Seconds(t2, t3));
 
@@ -309,7 +318,22 @@ void TestAmbient()
     Check(!propambient::BatchAllowed(en), "no batch while the light-trace debug convar is on");
     loading = 0;
 
-    Check(propambient::Unhook(en) && PatchSitesOriginal(), "removal restores the original bytes");
+    // A second load writes the sites again and gives the same cubes.
+    *reinterpret_cast<int*>(debugCvar + 0x58) = 0;
+    loading = 1;
+    counter = 1000;
+    const uint64_t batchesBefore = propambient::g_batches.load();
+    Check(SameCubes(RunAmbient(origins), want), "a second load gives the same cubes");
+    Check(propambient::g_loadSites && propambient::g_batches.load() > batchesBefore, "a second load writes the sites and batches again");
+    loading = 0;
+    Check(!propambient::Unhook(en) && PatchSitesOriginal(), "removal restores the original bytes");
+
+    // An entry another module rewrote after us is left as it is.
+    Check(propambient::HookSite(en, stubs), "hook goes in again");
+    const unsigned char foreign[5] = { 0xE9, 0x11, 0x22, 0x33, 0x44 };
+    propambient::Write(en + propambient::RvaAmbient, foreign, sizeof foreign);
+    Check(propambient::Unhook(en) != nullptr && !memcmp(en + propambient::RvaAmbient, foreign, sizeof foreign), "a foreign jump at the entry is left and reported");
+    propambient::Write(en + propambient::RvaAmbient, propambient::AmbientEntry, 5);
 }
 }
 

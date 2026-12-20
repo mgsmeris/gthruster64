@@ -35,6 +35,7 @@ private:
     struct Gpu;
     struct SavedState {
         Material* material = nullptr;
+        Material* bound = nullptr;   // as the game bound it (a sub-rectangle of material)
         int numBones = 0;
         bool flashlight = false;
         MaterialHeightClipMode_t heightClip = MATERIAL_HEIGHTCLIPMODE_DISABLE;

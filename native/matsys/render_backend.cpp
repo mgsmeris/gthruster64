@@ -124,8 +124,11 @@ void RenderBackend::swapBuffers() {
         queued_->endFrame();
     }
     // Textures read again for a new texture detail go in together, once all are ready: one wait for the render thread in all.
+    // The swap changes a texture's size, mips, flags and frames at once. The render thread reads them while it draws, and so does a
+    // material load job while its shader initialises (any worker thread): both are stopped for it.
     if (stack_->replacementsReady()) {
         drain();
+        const auto loadsPaused = dict_->loader().pause();
         stack_->applyReplacements();
     }
 }

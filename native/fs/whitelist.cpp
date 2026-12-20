@@ -188,4 +188,10 @@ bool isAllowedMapPackFile(std::string_view name) {
     return false;
 }
 
+bool isAddonFontFile(std::string_view name) {
+    if (name.find("..") != std::string_view::npos) return false;
+    const std::string text(name);
+    return wildcardMatches("resource/fonts/*.ttf", text.c_str()) || wildcardMatches("gamemodes/*/content/resource/fonts/*.ttf", text.c_str());
+}
+
 }   // namespace g64fs
