@@ -115,9 +115,10 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
 }
 
 sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
-    Material& target = *materialOf(material);
     QueuedRenderContext::PreparedBind prepared;
-    if (!context_->prepareBind(target, proxyData, &prepared)) return {};
+    if (!context_->prepareBind(*materialOf(material), proxyData, &prepared)) return {};
+    // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
+    Material& target = *prepared.material;
     target.IncrementReferenceCount();
     prepared.block->addRef();
     auto* record = new BindRecord{&target, prepared.block};

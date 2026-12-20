@@ -25,8 +25,12 @@ enum MaterialVarFlags : uint32_t {
     MATERIAL_VAR_DEBUG = 1u << 0,
     MATERIAL_VAR_NO_DEBUG_OVERRIDE = 1u << 1,
     MATERIAL_VAR_NO_DRAW = 1u << 2,
+    MATERIAL_VAR_ALPHATEST = 1u << 8,
     MATERIAL_VAR_MODEL = 1u << 11,
+    MATERIAL_VAR_NOCULL = 1u << 13,
     MATERIAL_VAR_NOFOG = 1u << 14,
+    MATERIAL_VAR_TRANSLUCENT = 1u << 21,
+    MATERIAL_VAR_NEEDS_SOFTWARE_SKINNING = 1u << 23,
 };
 
 // The bits of $flags2 this DLL reads or sets (MaterialVarFlags2_t; names and values are stock's).

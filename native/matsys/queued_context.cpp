@@ -393,6 +393,8 @@ bool QueuedRenderContext::prepareBind(Material& material, void* proxyData, Prepa
     // its load (only the shader's initialisation: the .vmt came parsed) is finished here instead of standing in.
     if (material.IsManuallyCreated()) material.awaitLoad();
     if (material.loadPending() || material.loadFailed()) return false;   // a failed file stays failed: no render-thread sync each bind
+    // A sub-rectangle draws with its page (stock's forwards every drawing call to it): the page is what is loaded and captured.
+    if (Material* page = material.subRectPage()) return prepareBind(*page, proxyData, prepared);
     // Without a load job (a synchronous dictionary, or a material uncached since its job) the render thread initialises the material
     // before the variables are copied below, so that they are the ones its shader made.
     if (!material.shaderReady()) {
@@ -424,12 +426,13 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
     currentHidden_ = false;
     VarBlock* block = prepared.block;
 
+    Material& drawn = *prepared.material;
     FrameBuffer& buffer = queue_.recording();
     const uint64_t serial = queue_.bufferSerial();
-    if (material.lastQueuedFrame() != serial) {
-        material.IncrementReferenceCount();
-        buffer.retain(&material, &releaseMaterial);
-        material.setLastQueuedFrame(serial);
+    if (drawn.lastQueuedFrame() != serial) {
+        drawn.IncrementReferenceCount();
+        buffer.retain(&drawn, &releaseMaterial);
+        drawn.setLastQueuedFrame(serial);
     }
     if (block->lastBuffer != serial) {
         block->addRef();
@@ -437,7 +440,7 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
         block->lastBuffer = serial;
     }
     auto* command = buffer.append<BindCommand>(&runBind);
-    command->material = &material;
+    command->material = &drawn;
     command->block = block;
     currentMaterial_ = &material;
 }

@@ -25,6 +25,7 @@
 #include "game_files.h"
 #include "gmod/imaterialsystem.h"
 #include "gmod/imaterialvar.h"
+#include "gmod/ishader.h"
 #include "morph.h"
 #include "test_files.h"
 
@@ -297,6 +298,93 @@ int main(int argc, char** argv) {
         system->Flush(true);
         check(true, "materials made from trees draw");
         check(system->FindProceduralMaterial("g64test/nothing", "Other textures", nullptr) != nullptr, "a null tree gives the error material, not a crash");
+    }
+
+    std::printf("shader DLLs of every dx level\n");
+    {
+        // Stock loads stdshader_dbg, then stdshader_dx6 up to the hardware's level, then the game's DLLs; Eyeball is only in dx6.
+        std::vector<g64ms::IShader*> shaders(static_cast<size_t>(system->ShaderCount()));
+        system->GetShaders(0, static_cast<int>(shaders.size()), shaders.data());
+        const auto has = [&](const char* name) {
+            for (g64ms::IShader* shader : shaders)
+                if (shader && _stricmp(shader->GetName(), name) == 0) return true;
+            return false;
+        };
+        check(has("Eyeball") && has("LightmappedTwoTexture"), "stdshader_dx6's shaders are loaded", std::to_string(shaders.size()) + " shaders");
+        check(has("VertexLitGeneric_DX8") && has("VertexLitGeneric_DX7"), "stdshader_dx7 and dx8's shaders are loaded");
+        check(has("VertexLitGeneric") && has("DebugLuxels"), "stdshader_dx9's and stdshader_dbg's shaders are still there");
+        g64ms::IMaterial* pupil = system->FindMaterial("models/humans/male/pupil_r", "Model textures", true, nullptr);
+        check(pupil && !pupil->IsErrorMaterial(), "an Eyeball material loads");
+        // Eyeball's GetFallbackShader (stdshader_dx6 0x5C40) names Wireframe at every level; the fallback is taken when the
+        // material is precached, as stock's InitializeShader does.
+        if (pupil) static_cast<g64ms::IMaterialInternal*>(pupil)->Precache();
+        check(pupil && _strnicmp(pupil->GetShaderName(), "Wireframe", 9) == 0, "Eyeball falls back to Wireframe, as stock", pupil ? pupil->GetShaderName() : "");
+    }
+
+    std::printf("sub-rectangle materials\n");
+    {
+        struct SubRectCase {
+            const char* name;
+            const char* page;
+            float position[2];
+            float size[2];
+        };
+        // The files are in sourceengine\hl2_misc_dir.vpk.
+        const SubRectCase cases[] = {
+            {"decals/concrete/shot1_subrect", "decals/decals_mod2x", {0.0f, 0.0f}, {64.0f, 64.0f}},
+            {"effects/blood_drop", "particle/particle_composite", {0.0f, 64.0f}, {64.0f, 64.0f}},
+        };
+        const auto equalish = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+        for (const SubRectCase& test : cases) {
+            std::printf("  %s\n", test.name);
+            g64ms::IMaterial* rect = system->FindMaterial(test.name, "Decal textures", true, nullptr);
+            check(rect && !rect->IsErrorMaterial(), "FindMaterial gives the sub-rectangle");
+            if (!rect) continue;
+            check(rect->InMaterialPage(), "InMaterialPage");
+            g64ms::IMaterial* page = rect->GetMaterialPage();
+            check(page && _stricmp(page->GetName(), test.page) == 0, "GetMaterialPage is the $Material", page ? page->GetName() : "null");
+            check(std::strcmp(rect->GetName(), test.name) == 0, "the sub-rectangle keeps its own name");
+            check(rect->GetMappingWidth() == static_cast<int>(test.size[0]) && rect->GetMappingHeight() == static_cast<int>(test.size[1]),
+                  "the mapping size is $Size", std::to_string(rect->GetMappingWidth()) + "x" + std::to_string(rect->GetMappingHeight()));
+            if (!page) continue;
+            const float pageWidth = static_cast<float>(page->GetMappingWidth());
+            const float pageHeight = static_cast<float>(page->GetMappingHeight());
+            float offset[2] = {}, scale[2] = {};
+            rect->GetMaterialOffset(offset);
+            rect->GetMaterialScale(scale);
+            char detail[160];
+            std::snprintf(detail, sizeof detail, "page %gx%g, offset %g %g, scale %g %g", pageWidth, pageHeight, offset[0], offset[1], scale[0], scale[1]);
+            check(equalish(offset[0], (test.position[0] + 1.0f) / pageWidth) && equalish(offset[1], (test.position[1] + 1.0f) / pageHeight),
+                  "the offset is ($Pos + 1) over the page size", detail);
+            check(equalish(scale[0], (test.size[0] - 2.0f) / pageWidth) && equalish(scale[1], (test.size[1] - 2.0f) / pageHeight),
+                  "the scale is ($Size - 2) over the page size", detail);
+            check(std::strcmp(rect->GetShaderName(), page->GetShaderName()) == 0, "the shader is the page's", rect->GetShaderName());
+            bool found = false;
+            g64ms::IMaterialVar* material = rect->FindVar("$material", &found, false);
+            check(found && _stricmp(material->GetStringValue(), test.page) == 0, "the file's keys are the sub-rectangle's own vars");
+        }
+        g64ms::IMaterial* shot = system->FindMaterial("decals/concrete/shot1_subrect", "Decal textures", true, nullptr);
+        bool found = false;
+        g64ms::IMaterialVar* decalScale = shot->FindVar("$decalscale", &found, false);
+        check(found && equalish(decalScale->GetFloatValueInternal(), 0.1f), "$decalscale as the engine reads it for the decal's size");
+        g64ms::IMaterialVar* modelMaterial = shot->FindVar("$modelmaterial", &found, false);
+        check(found && _stricmp(modelMaterial->GetStringValue(), "decals/concrete/shot1") == 0, "$modelmaterial");
+        const int pageRefs = refs(shot->GetMaterialPage());
+        check(pageRefs >= 1, "the sub-rectangle holds a reference on its page", std::to_string(pageRefs));
+        for (int frame = 0; frame < 5; ++frame) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, 64, 64);
+            ctx->DrawScreenSpaceQuad(shot);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+        }
+        system->Flush(true);
+        check(true, "a sub-rectangle draws with its page");
     }
 
     std::printf("batch\n");
