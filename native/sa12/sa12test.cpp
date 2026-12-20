@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include "sa12_hook.h"
 #include "shaders.h"
+#include "normalization_cube.h"
 
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
@@ -88,6 +89,7 @@ template <class F> static int Slot(F f)
     return -1;
 }
 static int g_badLog = 0;
+static std::string g_standardTextureLog;    // the shader API's reports of the standard textures it bound
 // CMeshBuilder::End references materialsystem's index generators; the test never generates indices
 void GenerateSequentialIndexBuffer(unsigned short*, int, int) {}
 void GenerateQuadIndexBuffer(unsigned short*, int, int) {}
@@ -120,7 +122,12 @@ int main(int argc, char** argv)
     // 1. the export switch, on the installed module mapped without running it
     {
         printf("export switch (%s\\shaderapidx9.dll)\n", bin.c_str());
-        sa12::Sa12SetLog([](const char* l) { printf("    log: %s\n", l); if (strstr(l, "unknown command") || strstr(l, "not implemented")) g_badLog++; }, nullptr);
+        sa12::Sa12SetLog([](const char* l)
+        {
+            printf("    log: %s\n", l);
+            if (strstr(l, "unknown command") || strstr(l, "not implemented")) g_badLog++;
+            if (strstr(l, "standard texture")) g_standardTextureLog.append(l).append("\n");
+        }, nullptr);
         HMODULE m = LoadLibraryExA((bin + "\\shaderapidx9.dll").c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
         Check(m != nullptr, "shaderapidx9.dll mapped");
         if (m)
@@ -1010,6 +1017,46 @@ int main(int argc, char** argv)
                     const FlashlightState_t& back = api->GetFlashlightStateEx(got, &dt);
                     Check(memcmp(&back, fl, 0x98) == 0, "FlashlightState_t round trip with GMod's 0x98 bytes");
                     Check(memcmp(&got, &m, sizeof m) == 0, "flashlight world-to-texture matrix round trip");
+                }
+                // The normalisation cube maps (stock materialsystem.dll makes "normalize" and "normalizesigned"): every texel a
+                // unit vector whose cube lookup, by Direct3D's face selection, lands on that same texel. Bound by id, the shader
+                // API makes them when the material system binds nothing (flashlight_ps20b reads one on sampler 2).
+                {
+                    const int size = sa12::NormalizationCubeSize;
+                    std::vector<uint8_t> face(size_t(size) * size * 4);
+                    int wrong[2] = {};
+                    for (int isSigned = 0; isSigned < 2; isSigned++)
+                        for (int f = 0; f < 6; f++)
+                        {
+                            sa12::FillNormalizationCubeFace(f, size, isSigned != 0, face.data());
+                            for (int y = 0; y < size; y++)
+                                for (int x = 0; x < size; x++)
+                                {
+                                    const uint8_t* t = &face[(size_t(y) * size + x) * 4];
+                                    float r[3];
+                                    for (int c = 0; c < 3; c++)
+                                        r[c] = isSigned ? int8_t(t[c]) / 127.0f : t[2 - c] / 255.0f * 2.0f - 1.0f;
+                                    const float length = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                                    const float ax = fabsf(r[0]), ay = fabsf(r[1]), az = fabsf(r[2]);
+                                    int lf; float sc, tc, ma;
+                                    if (ax >= ay && ax >= az) { ma = ax; lf = r[0] > 0 ? 0 : 1; sc = r[0] > 0 ? -r[2] : r[2]; tc = -r[1]; }
+                                    else if (ay >= az) { ma = ay; lf = r[1] > 0 ? 2 : 3; sc = r[0]; tc = r[1] > 0 ? r[2] : -r[2]; }
+                                    else { ma = az; lf = r[2] > 0 ? 4 : 5; sc = r[2] > 0 ? r[0] : -r[0]; tc = -r[1]; }
+                                    const int lx = int((sc / ma + 1.0f) * 0.5f * size), ly = int((tc / ma + 1.0f) * 0.5f * size);
+                                    const bool alphaOk = isSigned ? t[3] == 0 : t[3] == 255;
+                                    if (fabsf(length - 1.0f) > 0.02f || lf != f || lx != x || ly != y || !alphaOk) wrong[isSigned]++;
+                                }
+                        }
+                    char nd[96]; snprintf(nd, sizeof nd, "%d unsigned and %d signed texels off", wrong[0], wrong[1]);
+                    Check(wrong[0] == 0 && wrong[1] == 0, "normalisation cube maps: each texel is the unit direction it is looked up by", nd);
+                    g_standardTextureLog.clear();
+                    api->BindStandardTexture(SHADER_SAMPLER2, TEXTURE_NORMALIZATION_CUBEMAP);
+                    api->BindStandardTexture(SHADER_SAMPLER5, TEXTURE_NORMALIZATION_CUBEMAP_SIGNED);
+                    api->BindTexture(SHADER_SAMPLER2, 0);
+                    api->BindTexture(SHADER_SAMPLER5, 0);
+                    Check(g_standardTextureLog.find("bound [gthruster64 normalize] 32x32") != std::string::npos
+                              && g_standardTextureLog.find("bound [gthruster64 normalizesigned] 32x32") != std::string::npos,
+                          "TEXTURE_NORMALIZATION_CUBEMAP and _SIGNED bind 32x32 cube maps", g_standardTextureLog.c_str());
                 }
                 // vertex layouts (our ComputeVertexDesc, from GMod's shaderapidx9 0x5A60, gmod-structs.md §1-2)
                 {

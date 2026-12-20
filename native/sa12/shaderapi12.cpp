@@ -46,6 +46,7 @@
 #include "ff.h"
 #include "draw.h"
 #include "warmup.h"
+#include "normalization_cube.h"
 #include "vtf/vtf.h"
 #include "pixelwriter.h"
 #include "texture.h"
@@ -2337,13 +2338,15 @@ public:
     }
     // CShaderAPIDx8::BindStandardTexture, used by the shaders' calls and their command buffers:
     // the handle the material system registered; else the material system's own binding
-    // (lightmaps, frame buffer copies); and for the constant textures, if neither gives a
-    // texture, one made here with the material system's texel values. Each id's route is logged once.
+    // (lightmaps, frame buffer copies); and for the constant textures and the normalisation cube
+    // maps, if neither gives a texture, one made here with the material system's texel values.
+    // Each id's route is logged once.
     ShaderAPITextureHandle_t ownStd[TEXTURE_MAX_STD_TEXTURES] = {};
     uint8_t stdLogged[TEXTURE_MAX_STD_TEXTURES] = {};
     ShaderAPITextureHandle_t OwnStandardTexture(StandardTextureId_t id)
     {
         if (ownStd[id]) return ownStd[id];
+        if (id == TEXTURE_NORMALIZATION_CUBEMAP || id == TEXTURE_NORMALIZATION_CUBEMAP_SIGNED) return ownStd[id] = MakeNormalizationCube(id == TEXTURE_NORMALIZATION_CUBEMAP_SIGNED);
         unsigned char t[4] = { 0, 0, 0, 255 };     // B, G, R, A
         ImageFormat f = IMAGE_FORMAT_BGRA8888;
         switch (id)
@@ -2363,6 +2366,26 @@ public:
         TexImage2D(0, 0, f, 0, 1, 1, f, false, t);
         modify = keep;
         return ownStd[id] = h;
+    }
+    // Stock's "normalize" (BGRX8888) or "normalizesigned" (UVWQ8888): 32x32, one level, every texel its own direction.
+    ShaderAPITextureHandle_t MakeNormalizationCube(bool isSigned)
+    {
+        if (!device->tex.dev) return 0;
+        const ImageFormat f = isSigned ? IMAGE_FORMAT_UVWQ8888 : IMAGE_FORMAT_BGRX8888;
+        const int size = NormalizationCubeSize;
+        ShaderAPITextureHandle_t h = T().Create(size, size, 1, f, 1, TEXTURE_CREATE_CUBEMAP,
+                                                isSigned ? "[gthruster64 normalizesigned]" : "[gthruster64 normalize]");
+        if (!h) return 0;
+        std::vector<uint8_t> face(size_t(size) * size * 4);
+        ShaderAPITextureHandle_t keep = modify;
+        modify = h;
+        for (int i = 0; i < 6; i++)
+        {
+            FillNormalizationCubeFace(i, size, isSigned, face.data());
+            TexImage2D(0, i, f, 0, size, size, f, false, face.data());
+        }
+        modify = keep;
+        return h;
     }
     void BindStd(Sampler_t s, StandardTextureId_t id)
     {

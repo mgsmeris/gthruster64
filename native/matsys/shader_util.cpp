@@ -18,10 +18,20 @@ constexpr const char* kRenderTargetGroup = "RenderTargets";
 constexpr const char* kMorphAccumulatorName = "_rt_MorphAccumulator";
 constexpr const char* kMorphWeightName = "_rt_MorphWeight";
 
+constexpr const char* kOtherGroup = "Other textures";
+
 // The render target a morph standard texture id stands for, or null for any other id.
 const char* morphTextureName(StandardTextureId_t id) {
     if (id == TEXTURE_MORPH_ACCUMULATOR) return kMorphAccumulatorName;
     if (id == TEXTURE_MORPH_WEIGHTS) return kMorphWeightName;
+    return nullptr;
+}
+
+// The game file a standard texture id stands for, or null for any other id. Stock's texture manager loads these two in
+// its standard texture set up (materialsystem.dll 0x18004EE29 and 0x18004EE67, "Other textures").
+const char* standardTextureFile(StandardTextureId_t id) {
+    if (id == TEXTURE_SHADOW_NOISE_2D) return "engine/NormalizedRandomDirections2D";
+    if (id == TEXTURE_IDENTITY_LIGHTWARP) return "dev/IdentityLightWarp";
     return nullptr;
 }
 
@@ -98,15 +108,20 @@ const ImageFormatInfo_t& ShaderUtil::ImageFormatInfo(ImageFormat format) const {
 void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) {
     if (!api_) return;
     if (id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 || id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_1) {
-        bindFullFrameTexture(sampler, id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? kFullFrameName0 : kFullFrameName1);
+        bindNamedTexture(sampler, id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? kFullFrameName0 : kFullFrameName1, kRenderTargetGroup);
         return;
     }
     if (const char* morphName = morphTextureName(id)) {
-        bindFullFrameTexture(sampler, morphName);
+        bindNamedTexture(sampler, morphName, kRenderTargetGroup);
         return;
     }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
-    if (!isLightmap) return;   // the constant textures (white, black, grey, flat normal) are made by the shader API itself
+    if (const char* fileName = standardTextureFile(id)) {
+        bindNamedTexture(sampler, fileName, kOtherGroup);
+        return;
+    }
+    // The constant textures (white, black, grey, flat normal) and the normalisation cube maps are made by the shader API itself.
+    if (!isLightmap) return;
     // The *_FULLBRIGHT ids ask for a lit-everywhere page; a surface without a lightmap page reads white too.
     const bool fullbright = id == TEXTURE_LIGHTMAP_FULLBRIGHT || id == TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     int page = fullbright ? LightmapPages::kInvalidPage : lightmaps_.currentPage();
@@ -114,9 +129,9 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
     if (const intptr_t handle = lightmaps_.handle(page)) api_->BindTexture(sampler, handle);
 }
 
-void ShaderUtil::bindFullFrameTexture(Sampler_t sampler, const char* name) {
+void ShaderUtil::bindNamedTexture(Sampler_t sampler, const char* name, const char* group) {
     if (!textures_) return;
-    ITexture* texture = textures_->load(name, kRenderTargetGroup, 0);
+    ITexture* texture = textures_->load(name, group, 0);
     if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
 }
 

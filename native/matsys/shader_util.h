@@ -82,7 +82,8 @@ public:
     void setBoundMorphFormat(int format) { boundMorphFormat_ = format; }
 
 private:
-    void bindFullFrameTexture(Sampler_t sampler, const char* name);
+    // Binds the texture of that name (a render target, or a game file loaded on first use).
+    void bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
 
     MaterialSystem_Config_t& config_;
     LightmapPages& lightmaps_;
