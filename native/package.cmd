@@ -50,6 +50,16 @@ for %%f in (obj\fs\filesystem_stdio obj\dc\datacache obj\sr\studiorender) do (
   if %G64_PDB%==1 copy /y %%f.pdb %OUT%\bin\win64\ >nul || exit /b 1
 )
 copy /y obj\matsystem\materialsystem.dll %OUT%\bin\win64\ >nul || exit /b 1
+rem DLAA: g64dlaa.dll with NVIDIA's nvngx_dlss.dll and NVIDIA's DLSS license beside them, when the build had NVIDIA's DLSS SDK
+rem (build-dlaa.cmd; the GitHub build has not, and its release offers no DLAA)
+set G64_DLAA=0
+if exist obj\g64dlaa.dll if exist ..\third_party\nvidia-dlss\LICENSE.txt set G64_DLAA=1
+if %G64_DLAA%==1 (
+  copy /y obj\g64dlaa.dll %OUT%\bin\win64\ >nul || exit /b 1
+  if %G64_PDB%==1 copy /y obj\g64dlaa.pdb %OUT%\bin\win64\ >nul || exit /b 1
+  copy /y obj\nvngx_dlss.dll %OUT%\bin\win64\ >nul || exit /b 1
+  copy /y ..\third_party\nvidia-dlss\LICENSE.txt %OUT%\bin\win64\nvngx_dlss-license.txt >nul || exit /b 1
+)
 copy /y obj\publish\gthruster64.exe %OUT%\ >nul || exit /b 1
 copy /y launcher\uninstall.cmd %OUT%\ >nul || exit /b 1
 copy /y launcher\gthruster-options.txt %OUT%\ >nul || exit /b 1
@@ -69,7 +79,7 @@ if exist "%GMOD_DIR%\bin\win64\engine.dll" (
 del %OUT%\gamehash-cache.txt 2>nul
 del %OUT%\launcher.log 2>nul
 rem manifest: the shipped files the launcher checks and repairs (options and launcher.cfg are the user's)
-powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); $files=@('gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64-ingame.pdb','gthruster64_core.dll','gthruster64_core.pdb','gthruster64.exe','uninstall.cmd','bin\win64\shaderapidx9.dll','bin\win64\shaderapidx9.pdb','bin\win64\g64render.dll','bin\win64\g64render.pdb','bin\win64\g64stream.dll','bin\win64\g64stream.pdb','bin\win64\filesystem_stdio.dll','bin\win64\filesystem_stdio.pdb','bin\win64\datacache.dll','bin\win64\datacache.pdb','bin\win64\studiorender.dll','bin\win64\studiorender.pdb','bin\win64\materialsystem.dll'); if ('%G64_PDB%' -ne '1') { $files=$files | Where-Object { $_ -notlike '*.pdb' } }; foreach($f in $files){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
+powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); $files=@('gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64-ingame.pdb','gthruster64_core.dll','gthruster64_core.pdb','gthruster64.exe','uninstall.cmd','bin\win64\shaderapidx9.dll','bin\win64\shaderapidx9.pdb','bin\win64\g64render.dll','bin\win64\g64render.pdb','bin\win64\g64stream.dll','bin\win64\g64stream.pdb','bin\win64\filesystem_stdio.dll','bin\win64\filesystem_stdio.pdb','bin\win64\datacache.dll','bin\win64\datacache.pdb','bin\win64\studiorender.dll','bin\win64\studiorender.pdb','bin\win64\materialsystem.dll'); if ('%G64_DLAA%' -eq '1') { $files+=@('bin\win64\g64dlaa.dll','bin\win64\g64dlaa.pdb','bin\win64\nvngx_dlss.dll','bin\win64\nvngx_dlss-license.txt') }; if ('%G64_PDB%' -ne '1') { $files=$files | Where-Object { $_ -notlike '*.pdb' } }; foreach($f in $files){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
 pushd ..\release
 tar -a -cf gthruster64-%VERSION%.zip gthruster64 || (popd & exit /b 1)
 popd

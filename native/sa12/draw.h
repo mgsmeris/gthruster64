@@ -316,6 +316,7 @@ public:
     {
         upload.Begin(frame->slot);
         retire.Collect(frame->Completed());
+        taa.dlaa.Collect(frame->Completed());
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
         pipelineWaitWorstMs = (std::max)(pipelineWaitWorstMs, pipelineWaitedMs);

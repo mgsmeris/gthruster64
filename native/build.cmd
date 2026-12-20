@@ -25,6 +25,9 @@ if exist ..\dist copy /y obj\g64render.dll ..\dist\bin\win64\ >nul
 if exist ..\dist copy /y obj\g64render.pdb ..\dist\bin\win64\ >nul
 if exist ..\dist copy /y obj\g64stream.dll ..\dist\bin\win64\ >nul
 if exist ..\dist copy /y obj\g64stream.pdb ..\dist\bin\win64\ >nul
+rem g64dlaa.dll (DLAA) beside the renderer, with NVIDIA's nvngx_dlss.dll: only where NVIDIA's DLSS SDK is in third_party
+call "%~dp0build-dlaa.cmd" || (echo build-dlaa.cmd failed & exit /b 1)
+if exist ..\dist if exist obj\g64dlaa.dll for %%f in (obj\g64dlaa.dll obj\g64dlaa.pdb obj\nvngx_dlss.dll) do copy /y %%f ..\dist\bin\win64\ >nul
 rem a running game keeps the core loaded (it is pinned): rename it aside, as the module below
 if exist ..\dist\gthruster64_core.dll (copy /y obj\gthruster64_core.dll ..\dist\ >nul 2>&1 || move /y ..\dist\gthruster64_core.dll ..\dist\gthruster64_core-locked.dll >nul)
 if exist ..\dist copy /y obj\gthruster64_core.dll ..\dist\ >nul
