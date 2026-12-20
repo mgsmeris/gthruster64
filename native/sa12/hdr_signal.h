@@ -89,10 +89,11 @@ struct Display
     bool hdr = false;                   // Windows has HDR on for it: its colour space is HDR10
     float minNits = 0.0f, peakNits = 0.0f, fullFrameNits = 0.0f;
     float primaries[4][2] = {};         // red, green, blue and the white point (CIE 1931 xy)
+    float sdrWhiteNits = 0.0f;          // Windows' "SDR content brightness" for it; 0 when unknown
 
     bool operator==(const Display& o) const
     {
-        return hdr == o.hdr && minNits == o.minNits && peakNits == o.peakNits && fullFrameNits == o.fullFrameNits &&
+        return hdr == o.hdr && minNits == o.minNits && peakNits == o.peakNits && fullFrameNits == o.fullFrameNits && sdrWhiteNits == o.sdrWhiteNits &&
                memcmp(primaries, o.primaries, sizeof primaries) == 0;
     }
     bool operator!=(const Display& o) const { return !(*this == o); }

@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 #include "fullscreen.h"
 #include "hdr_signal.h"
 
@@ -49,14 +50,25 @@ public:
     // are read from any thread. Everything else is the render thread's.
     std::atomic<bool> wanted{ false }, supported{ false }, active{ false };
     std::atomic<float> paperWhite{ hdr::DefaultPaperWhite };
+    std::atomic<bool> paperWhiteSet{ false };
 
     uint64_t scenesCaptured = 0;
     DXGI_COLOR_SPACE_TYPE colourSpace = Sdr;
     std::string report;                 // what changed since the shader API last logged it
 
+    // An explicit interface brightness; until one is set the output follows Windows' SDR white level for the monitor, as
+    // the desktop does, so the game's white is the desktop's white.
     void SetPaperWhite(float nits)
     {
-        if (std::isfinite(nits)) paperWhite.store(std::clamp(nits, hdr::MinPaperWhite, hdr::MaxPaperWhite));
+        if (!std::isfinite(nits)) return;
+        paperWhite.store(std::clamp(nits, hdr::MinPaperWhite, hdr::MaxPaperWhite));
+        paperWhiteSet.store(true);
+    }
+    float PaperWhite() const
+    {
+        if (!paperWhiteSet.load(std::memory_order_relaxed) && display.sdrWhiteNits > 0.0f)
+            return std::clamp(display.sdrWhiteNits, hdr::MinPaperWhite, hdr::MaxPaperWhite);
+        return paperWhite.load(std::memory_order_relaxed);
     }
 
     bool Active() const { return on; }
@@ -140,7 +152,7 @@ public:
         SetMetadata(swap);
         on = true; active.store(true);
         char line[200];
-        snprintf(line, sizeof line, "HDR output on: HDR10, peak %.0f nits, interface at %.0f nits", display.peakNits, paperWhite.load());
+        snprintf(line, sizeof line, "HDR output on: HDR10, peak %.0f nits, interface at %.0f nits", display.peakNits, PaperWhite());
         Note(line);
         return true;
     }
@@ -174,7 +186,7 @@ public:
     {
         Transition(l, { { target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET } });
         fx.Begin(l, srvHeap.Get(), width, height);
-        const hdr::ComposeConstants c{ paperWhite.load(std::memory_order_relaxed), display.peakNits, captured ? 1.0f : 0.0f };
+        const hdr::ComposeConstants c{ PaperWhite(), display.peakNits, captured ? 1.0f : 0.0f };
         fx.Draw(l, 0, rtv, SrvGpu(CanvasView), SrvGpu(SceneView), &c);
         Transition(l, { { target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT } });
     }
@@ -221,6 +233,9 @@ private:
     HWND wnd = nullptr;
     RECT windowRect{};
     uint64_t nextCheck = 0;
+    wchar_t deviceName[32] = {};        // the GDI name of the monitor that shows the window
+    uint32_t whiteChecks = 0;
+    static constexpr uint32_t WhiteCheckEvery = 4;   // display checks between reads of the SDR white level (about 2 s)
     hdr::Display display, testDisplay;
     bool testing = false, on = false, refused = false, lastWanted = false, captured = false;
 
@@ -248,14 +263,17 @@ private:
     {
         hdr::Display now = display;
         if (testing) now = testDisplay;
-        else if (!FindDisplay(now)) return false;
+        else if (FindDisplay(now)) now.sdrWhiteNits = SdrWhiteNits(deviceName);
+        else if (deviceName[0] && ++whiteChecks % WhiteCheckEvery == 0) now.sdrWhiteNits = SdrWhiteNits(deviceName);   // the slider moves no window
+        else return false;
         if (now == display) return false;
+        const bool onlyWhite = now.hdr == display.hdr && now.peakNits == display.peakNits && now.minNits == display.minNits;
         display = now;
         supported.store(display.hdr);
-        refused = false;
-        char line[200];
-        snprintf(line, sizeof line, "display: Windows HDR %s, %.0f to %.0f nits (%.0f full frame)", display.hdr ? "on" : "off",
-                 display.minNits, display.peakNits, display.fullFrameNits);
+        if (!onlyWhite) refused = false;
+        char line[240];
+        snprintf(line, sizeof line, "display: Windows HDR %s, %.0f to %.0f nits (%.0f full frame), SDR white %.0f nits", display.hdr ? "on" : "off",
+                 display.minNits, display.peakNits, display.fullFrameNits, display.sdrWhiteNits);
         Note(line);
         return true;
     }
@@ -283,10 +301,43 @@ private:
                 RECT overlap{};
                 if (!IntersectRect(&overlap, &r, &desc.DesktopCoordinates)) continue;
                 const long area = (overlap.right - overlap.left) * (overlap.bottom - overlap.top);
-                if (area > best) { best = area; out = hdr::DescribeDisplay(desc); }
+                if (area > best)
+                {
+                    best = area;
+                    out = hdr::DescribeDisplay(desc);
+                    wcsncpy_s(deviceName, desc.DeviceName, _TRUNCATE);
+                }
             }
         }
         return best > 0;
+    }
+
+    // Windows' SDR white level of the monitor with this GDI name (\\.\DISPLAYn), in nits: the level is in thousandths of
+    // 80 nits (DISPLAYCONFIG_SDR_WHITE_LEVEL). 0 when the monitor is not found or Windows does not say.
+    static float SdrWhiteNits(const wchar_t* gdiName)
+    {
+        UINT32 pathCount = 0, modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || !pathCount) return 0.0f;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return 0.0f;
+        for (UINT32 i = 0; i < pathCount; i++)
+        {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+            source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = sizeof source;
+            source.header.adapterId = paths[i].sourceInfo.adapterId;
+            source.header.id = paths[i].sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, gdiName) != 0) continue;
+            DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+            white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            white.header.size = sizeof white;
+            white.header.adapterId = paths[i].targetInfo.adapterId;
+            white.header.id = paths[i].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS || white.SDRWhiteLevel == 0) return 0.0f;
+            return float(white.SDRWhiteLevel) * 80.0f / 1000.0f;
+        }
+        return 0.0f;
     }
 
     bool MakeFactory()
