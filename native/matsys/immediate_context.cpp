@@ -209,12 +209,13 @@ void ImmediateContext::clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool cl
     api_.ClearBuffers(true, clearDepth, clearDepth, width, height);
 }
 
-void ImmediateContext::bind(Material& material) {
+void ImmediateContext::bind(Material& material, Material* bound) {
     material.Precache();
     // Every pixel shader multiplies its output by the tone mapping scale (constant c30), and the shader API resets its
     // constants to zero when it resets its render state: without this call every draw is black. 1 is the scale without HDR.
     api_.SetToneMappingScaleLinear(toneMappingScale_);
     current_ = &material;
+    bound_ = bound ? bound : &material;
     api_.Bind(asApiMaterial(material));
 }
 

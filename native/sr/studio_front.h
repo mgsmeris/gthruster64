@@ -60,7 +60,9 @@ struct FrontServices {
     // reports colour on a second stream (studiorender.dll 0x14121). Unset: they are drawn.
     std::function<bool()> colorMeshesUsed;
     // gfx_unlimited_distance (lod.h): static props far away take lower LODs, and those covering less than a pixel are not drawn.
-    bool farView = false;
+    // Asked per draw, since it follows client.dll's far-view patch, which goes in only once client.dll is loaded and is refused
+    // on an unknown build. Unset: off.
+    std::function<bool()> farView;
 };
 
 // Obtains the services from the factory the engine hands to Connect (A2's G64MaterialSystem001, B2's data cache).

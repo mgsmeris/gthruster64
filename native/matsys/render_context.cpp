@@ -119,12 +119,12 @@ void RenderContext::Bind(IMaterial* material, void* proxyData) {
     target->Precache();
     target->ensureProxies();
     if (target->HasProxy()) target->CallBindProxy(proxyData);
-    immediate_.bind(*target);
+    immediate_.bind(*target, materialOf(material));
 }
 
-void RenderContext::bindRecorded(Material& material, IMaterialVar** params) {
+void RenderContext::bindRecorded(Material& material, IMaterialVar** params, Material* bound) {
     material.setRenderParams(params);
-    immediate_.bind(material);
+    immediate_.bind(material, bound);
 }
 
 void RenderContext::drawDynamic(const DynamicDraw& draw) {
@@ -151,7 +151,7 @@ void RenderContext::BindLocalCubemap(ITexture* texture) {
 ITexture* RenderContext::GetLocalCubemap() { return localCubemap_; }
 void RenderContext::BindLightmapPage(int lightmapPageId) { lightmaps_.setCurrentPage(lightmapPageId); }
 void RenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
-IMaterial* RenderContext::GetCurrentMaterial() { return immediate_.currentMaterial(); }
+IMaterial* RenderContext::GetCurrentMaterial() { return immediate_.boundMaterial(); }
 int RenderContext::GetCurrentNumBones() const { return api_.GetCurrentNumBones(); }
 void* RenderContext::GetCurrentProxy() { G64_UNIMPLEMENTED(); return nullptr; }
 void RenderContext::SetNumBoneWeights(int numBones) { api_.SetNumBoneWeights(numBones); }

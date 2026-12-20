@@ -112,16 +112,26 @@ bool MaterialDict::isLoaded(std::string_view name) const {
 }
 
 Material* MaterialDict::find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
-    return findOrLoad(name, textureGroup, complain, priority);
+    return findOrLoad(name, textureGroup, complain, priority, false);
+}
+
+Material* MaterialDict::findReferenced(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
+    return findOrLoad(name, textureGroup, complain, priority, true);
+}
+
+// Under the lock: destroy() checks the count under the same lock, so a material referenced here cannot be freed in between.
+Material* MaterialDict::handOut(Material* material, bool reference) {
+    if (material && reference) material->IncrementReferenceCount();
+    return material;
 }
 
 bool MaterialDict::prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority) {
     if (!streaming()) return false;
-    const Material* material = findOrLoad(name, textureGroup, false, priority);
+    const Material* material = findOrLoad(name, textureGroup, false, priority, false);
     return material && material != error_;
 }
 
-Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
+Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference) {
     NormalizedName key;
     if (!NormalizeName(name, key)) return nullptr;
     {
@@ -130,17 +140,17 @@ Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textu
         const uint32_t found = names_.find(key);
         if (found != NameTable::kNotFound) {
             ++stats_.hits;
-            return slots_[found].get();
+            return handOut(slots_[found].get(), reference);
         }
         if (key.manual) {
             if (complain) noteMissing(key);
-            return error_;
+            return handOut(error_, reference);
         }
     }
-    return streaming() ? loadStreaming(key, textureGroup, complain, priority) : loadSynchronously(key, textureGroup, complain);
+    return streaming() ? loadStreaming(key, textureGroup, complain, priority, reference) : loadSynchronously(key, textureGroup, complain, reference);
 }
 
-Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain) {
+Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference) {
     VmtLoadResult loaded;
     LoadVmt(files_, key.view(), isUncName(key.view()), {}, loaded);
     std::unique_ptr<Material> material;
@@ -151,30 +161,30 @@ Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string
     std::lock_guard lock(mutex_);
     if (!material) {
         if (complain) noteMissing(key);
-        return error_;
+        return handOut(error_, reference);
     }
     ++stats_.loads;
-    return add(std::move(material), key);
+    return handOut(add(std::move(material), key), reference);
 }
 
-Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority) {
+Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference) {
     if (!files_.exists(VmtPathOf(key.view(), isUncName(key.view())))) {
         std::lock_guard lock(mutex_);
         if (complain) noteMissing(key);
-        return error_;
+        return handOut(error_, reference);
     }
     auto material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
     material->markUnread();
     std::lock_guard lock(mutex_);
     if (const uint32_t raced = names_.find(key); raced != NameTable::kNotFound) {
         ++stats_.hits;
-        return slots_[raced].get();
+        return handOut(slots_[raced].get(), reference);
     }
     ++stats_.loads;
     // The job is queued under the lock: once the material is in the tables another thread may destroy it.
     Material* added = add(std::move(material), key);
     if (added) added->requestLoad(priority);
-    return added;
+    return handOut(added, reference);
 }
 
 Material* MaterialDict::create(std::string_view name, std::unique_ptr<VmtDoc> source) {
@@ -281,6 +291,8 @@ void MaterialDict::destroy(Material* material) {
     std::lock_guard lock(mutex_);
     const MaterialHandle handle = material->handle();
     if (handle >= slots_.size() || slots_[handle].get() != material) return;
+    // Checked again under the lock: findReferenced, on a load job, may have taken a reference since the caller looked.
+    if (material->GetReferenceCount() > 0) return;
     const NormalizedName key = keyOf(material->nameString(), material->IsManuallyCreated());
     if (names_.find(key) != handle) {
         if (shadowed_ > 0) --shadowed_;

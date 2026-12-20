@@ -47,6 +47,36 @@ inline bool WriteCode(void* at, const void* bytes, size_t n)
     return true;
 }
 
+// The 5-byte "jmp rel32" (E9) or "call rel32" (E8) at `site` that reaches `target`.
+struct Rel32Instruction
+{
+    unsigned char bytes[5];
+};
+inline Rel32Instruction Rel32(unsigned char opcode, const unsigned char* site, const void* target)
+{
+    Rel32Instruction out = { { opcode } };
+    const int32_t rel = static_cast<int32_t>(static_cast<const unsigned char*>(target) - (site + 5));
+    memcpy(out.bytes + 1, &rel, sizeof rel);
+    return out;
+}
+
+// Undoing one write: the original bytes go back only while the site still holds what we wrote. Another
+// module (an overlay, a second injector) may have hooked the same entry since; writing over its jump would
+// break it, so such a site is left as it is and reported.
+enum class Restore { Done, NotOurs, Unprotect };
+
+inline Restore RestoreCode(unsigned char* at, const void* ours, const void* original, size_t n)
+{
+    if (memcmp(at, ours, n)) return Restore::NotOurs;
+    return WriteCode(at, original, n) ? Restore::Done : Restore::Unprotect;
+}
+
+// nullptr when every site was restored, else why not (the first failure; later sites are still tried).
+inline const char* RestoreWhy(Restore r, const char* what)
+{
+    return r == Restore::NotOurs ? what : r == Restore::Unprotect ? "a code page could not be unprotected" : nullptr;
+}
+
 // jmp [rip+0] followed by the 8-byte target: 14 bytes.
 constexpr size_t AbsoluteJumpSize = 14;
 inline void WriteAbsoluteJump(unsigned char* at, const void* target)

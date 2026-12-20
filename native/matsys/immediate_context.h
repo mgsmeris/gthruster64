@@ -40,8 +40,13 @@ public:
     void clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool clearDepth, int width, int height);
 
     // IMatRenderContext::Bind. The material is precached (shader init and snapshots) when it is not yet.
-    void bind(Material& material);
+    // `bound` is the material the game bound when that is not the one drawn with (a sub-rectangle draws with its page).
+    void bind(Material& material, Material* bound = nullptr);
+    // The material draws and meshes use.
     Material* currentMaterial() const { return current_; }
+    // What GetCurrentMaterial answers: the material as the game bound it. Stock's Bind keeps the bound material's
+    // GetRealTimeVersion, which a sub-rectangle answers with itself (CMaterialSubRect slot 94, materialsystem 0xEF70).
+    Material* boundMaterial() const { return bound_; }
 
     // The scale every pixel shader multiplies its output by; 1 without HDR. Sent with every bind.
     void setToneMappingScale(const Vector& scale) { toneMappingScale_ = scale; }
@@ -83,6 +88,7 @@ private:
     IShaderAPI& api_;
     IShaderDevice& device_;
     Material* current_ = nullptr;
+    Material* bound_ = nullptr;
     Vector toneMappingScale_ = Vector(1.0f, 1.0f, 1.0f);
     uint64_t drawCalls_ = 0;
 };

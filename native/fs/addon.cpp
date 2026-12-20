@@ -130,7 +130,7 @@ void addonSaveNoMountList(AddonObject* self) {
 // Mounting
 
 void unmountPack(AddonState& state, const MountedAddon& addon) {
-    state.files->searchPaths().remove(addon.diskPath, kAddonPathId);
+    unservePack(state, addon);
     forgetAddonFiles(state, addon);
 }
 

@@ -1308,7 +1308,7 @@ static bool TestDispShadow()
         memcpy(&saved[2], en + dispshadow::RvaFragments, 8);   // the pool grew: its new memory is what the engine frees at exit
         memcpy(en + dispshadow::RvaFragments, &fake[2], 8);
     }
-    expect(dispshadow::UnhookCache(en) && !dispshadow::CheckCacheSite(en), "removal restores the allocation's bytes");
+    expect(!dispshadow::UnhookCache(en) && !dispshadow::CheckCacheSite(en), "removal restores the allocation's bytes");
     expect(!dispshadow::g_cacheOn && dispshadow::g_cache.empty(), "removal turns the cache off and frees it");
     if (cacheStub) VirtualFree(cacheStub, 0, MEM_RELEASE);
 
@@ -1327,7 +1327,13 @@ static bool TestDispShadow()
     reset(); orig(mb, 2, 40); memcpy(wantArena, arena, sizeof arena);
     reset(); dispshadow::Fast(reinterpret_cast<char*>(mb), 2, 40);
     expect(!memcmp(wantArena, arena, sizeof arena), "a call through the engine's entry runs the rewrite");
-    expect(dispshadow::Unhook(en) && !dispshadow::CheckSite(en), "removal restores the original bytes");
+    expect(!dispshadow::Unhook(en) && !dispshadow::CheckSite(en), "removal restores the original bytes");
+    // An entry another module hooked after us is left to it, and the removal says so.
+    expect(dispshadow::HookSite(en, mem), "hook goes in again");
+    const unsigned char foreign[5] = { 0xE9, 0x10, 0x20, 0x30, 0x40 };
+    dispshadow::Write(en + dispshadow::RvaStep, foreign, sizeof foreign);
+    expect(dispshadow::Unhook(en) != nullptr && !memcmp(en + dispshadow::RvaStep, foreign, sizeof foreign), "a foreign jump at the entry is left and reported");
+    dispshadow::Write(en + dispshadow::RvaStep, dispshadow::StepCode, sizeof foreign);
 
     // A skybox frame as shadow_stats measured it (202 decals, 22,000 fragments, 66,700 vertices): 200 decals of 110
     // three-vertex fragments, each fragment's vertices an allocation of its own between other allocations, drawn into one
@@ -1555,7 +1561,7 @@ static bool TestModelRefresh()
     expect(mem && modelrefresh::HookSite(en, mem) && modelrefresh::CheckSite(en), "hook goes in once");
     const std::string hooked = run(stock, "models/ok.mdl");
     expect(hooked == run(&modelrefresh::Refresh, "models/ok.mdl"), "a call through the engine's entry runs the rewrite");
-    expect(modelrefresh::Unhook(en) && !modelrefresh::CheckSite(en), "removal restores the original bytes");
+    expect(!modelrefresh::Unhook(en) && !modelrefresh::CheckSite(en), "removal restores the original bytes");
     for (int k = 0; k < 3; k++) memcpy(en + globals[k], &saved[k], 8);
 
     // The narrowed walk on synthetic entities. Virtual models: one including the error model (group 1), one not.
@@ -1871,7 +1877,7 @@ static bool TestGlyphLookup()
     glyphlookup::g_glyphs = reinterpret_cast<glyphlookup::GlyphsFn>(mod + glyphlookup::RvaGlyphs);
     expect(handOn, "glyphs not cached, not rendered or of a bitmap font go to GetTextureForChars");
 
-    expect(glyphlookup::Unhook(mod) && !glyphlookup::CheckSite(mod), "removal restores the original bytes");
+    expect(!glyphlookup::Unhook(mod) && !glyphlookup::CheckSite(mod), "removal restores the original bytes");
     runGlyphs(glyphNew);
     expect(glyphNew == glyphStock, "the restored function gives the same results");
     memcpy(manager, savedManager, sizeof savedManager);

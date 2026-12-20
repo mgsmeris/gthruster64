@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 
 #include "../core/g64core.h"
 
@@ -60,6 +61,11 @@ public:
     // Takes back a job nobody has started, so that it never runs; waits for one that is running.
     void cancel(LoadTicket& ticket);
 
+    // Holds every load job out of its function for as long as the lock is kept: returns once the running ones have ended, and
+    // jobs that start meanwhile wait. For a change load jobs must not see half made: the texture library swapping a texture's
+    // contents for a new picmip, whose properties a job reads while it initialises a material's shader. Never from inside a job.
+    [[nodiscard]] std::unique_lock<std::shared_mutex> pause() { return std::unique_lock<std::shared_mutex>(*gate_); }
+
     LoaderStats stats() const;
 
 private:
@@ -76,6 +82,8 @@ private:
     std::atomic<uint64_t> scheduled_{0}, ranByScheduler_{0}, ranByWaiter_{0}, cancelled_{0};
     std::atomic<uint64_t> jobNanoseconds_{0};
     std::atomic<uint32_t> running_{0};   // jobs between their claim and the end of run(); the last thing run() touches
+    // Held shared by a thread from before it claims a job to the end of its outermost job, exclusively by pause().
+    const std::shared_ptr<std::shared_mutex> gate_ = std::make_shared<std::shared_mutex>();
 };
 
 }   // namespace g64ms

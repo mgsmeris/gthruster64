@@ -55,7 +55,8 @@ public:
     // True when replacements were started and every one of them has finished streaming (game thread).
     bool replacementsReady() const;
     // Swaps each finished replacement into the texture it was read for. No thread may read the textures meanwhile: the caller
-    // runs it with the render thread idle. The old contents are freed once the GPU frames that may draw with them are done.
+    // runs it with the render thread idle and the material system's load jobs paused. The old contents are freed once the GPU
+    // frames that may draw with them are done.
     void applyReplacements();
     // Waits until no chain is running and every upload has been applied (tests, shutdown).
     bool waitForIdle(uint32_t timeoutMs);

@@ -8,6 +8,7 @@ Warning
 Error
 DevMsg
 ?DevMsg@@YAXPEBDZZ
+?DevWarning@@YAXPEBDZZ
 COM_TimestampedLog
 Plat_localtime
 ThreadGetCurrentId

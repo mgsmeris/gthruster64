@@ -213,6 +213,49 @@ void testLighting(const StockStudioRender* stock) {
     printf("lighting: %zu random cases, %zu differ from the stock sequences\n", compared, differ);
     check(differ == 0, "ComputeLighting and ComputeLightingConstDirectional equal the stock arithmetic bit for bit");
 
+    // The cost per vertex of a static prop's baked lighting (engine 108F10 calls slot 37 once per vertex while a map loads):
+    // four point lights with all three attenuation terms, as the light cache hands them over.
+    {
+        LightDesc lights[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            lights[i].type = kLightPoint;
+            lights[i].color = {real(0, 3), real(0, 3), real(0, 3)};
+            lights[i].position = {real(-200, 200), real(-200, 200), real(-200, 200)};
+            lights[i].attenuation0 = 1.0f;
+            lights[i].attenuation1 = 0.01f;
+            lights[i].attenuation2 = 0.0001f;
+            lights[i].flags = 7;
+        }
+        Vec3 ambient[6];
+        for (Vec3& c : ambient) c = {real(0, 2), real(0, 2), real(0, 2)};
+        constexpr int kVertices = 1 << 20;
+        std::vector<Vec3> points(kVertices), normals(kVertices);
+        for (int i = 0; i < kVertices; ++i) {
+            points[i] = {real(-100, 100), real(-100, 100), real(-100, 100)};
+            V n = {real(-1, 1), real(-1, 1), real(-1, 1)};
+            const float length = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z) + 0.01f;
+            normals[i] = {n.x / length, n.y / length, n.z / length};
+        }
+        const auto timePerVertex = [&](auto&& light) {
+            float sink = 0;
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < kVertices; ++i) sink += light(points[i], normals[i]).x;
+            const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / kVertices;
+            return sink == -1.0f ? 0.0 : ns;
+        };
+        const double ours = timePerVertex([&](const Vec3& p, const Vec3& n) { return computeLighting(ambient, 4, lights, p, n); });
+        if (stock) {
+            const double fromStock = timePerVertex([&](const Vec3& p, const Vec3& n) {
+                Vec3 out;
+                stockLighting37(stockSelf.data(), ambient, 4, lights, &p, &n, &out);
+                return out;
+            });
+            printf("lighting: per vertex with four point lights: %.1f ns, stock %.1f ns\n", ours, fromStock);
+        } else {
+            printf("lighting: per vertex with four point lights: %.1f ns\n", ours);
+        }
+    }
+
     const Vec3 white[6] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};
     const Vec3 up = computeLighting(white, 0, nullptr, {0, 0, 0}, {0, 0, 1});
     check(up.x == 1.0f && up.y == 1.0f && up.z == 1.0f, "a unit normal in a white cube gets white");

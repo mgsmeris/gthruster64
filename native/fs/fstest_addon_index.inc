@@ -163,6 +163,36 @@ void compareWhitelist(const SubsystemContext& context) {
     expect(allowed > 100 && allowed < checked, "Whitelist: the probe set holds allowed and refused names");
 }
 
+// The map pack whitelist (stock 0x17930, a member that never reads its object). The parser (0x2038A-0x203D3) hands it every
+// central directory entry, directories included, with slashes turned to backslashes, and prints "BSP embedded file failed
+// whitelist check" for each refusal: a map whose zip lists its folders gets one line per folder from stock too, so ours must
+// refuse and allow exactly the same names, folder entries among them.
+constexpr size_t kStockMapPackWhitelistRva = 0x17930;
+
+void compareMapPackWhitelist(const SubsystemContext& context) {
+    section("Map pack whitelist compared with the stock function");
+    using Function = bool (*)(void* fileSystem, const char* name);
+    const auto stock = reinterpret_cast<Function>(reinterpret_cast<char*>(context.stock.handle) + kStockMapPackWhitelistRva);
+    std::vector<std::string> names = {"materials\\", "materials\\models\\", "maps\\", "sound\\", "models\\", "scripts\\", "resource\\",
+                                      "maps\\graphs\\", "materials\\maps\\rp_x\\", "\\", "a\\", "lua\\", "materials", "MATERIALS\\",
+                                      "materials\\a.vmt", "materials\\a.vtf", "materials\\maps\\rp_x\\c0_0_0.vmt", "models\\a.mdl",
+                                      "sound\\a.wav", "a.txt", "a.vmt", "lua\\a.lua", "maps\\a.nav", "maps\\graphs\\a.ain", "a b.vmt",
+                                      "materials\\a:b.vmt", "particles\\a.pcf", "resource\\a.res", "scripts\\a.txt"};
+    size_t differences = 0, folders = 0, foldersAllowed = 0;
+    for (const std::string& name : names) {
+        const bool fromStock = stock(nullptr, name.c_str());
+        const bool fromOurs = g64fs::isAllowedMapPackFile(name);
+        if (!name.empty() && name.back() == '\\') {
+            ++folders;
+            foldersAllowed += fromStock;
+        }
+        if (fromStock != fromOurs && ++differences <= 10)
+            printf("    '%s': stock %s, ours %s\n", name.c_str(), fromStock ? "allowed" : "refused", fromOurs ? "allowed" : "refused");
+    }
+    printf("  %zu folder entries, %zu allowed by stock\n", folders, foldersAllowed);
+    expectEqual(differences, size_t{0}, "Map pack whitelist: " + std::to_string(names.size()) + " names, folders among them, give the stock verdict");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Packs mounted through slot 2
 
@@ -376,6 +406,31 @@ void compareMounts(const SubsystemContext& context, const AddonObjectView& ours)
         expect(mountOn(ours, paths[0], 1700000000).mounted, "Index: the first pack mounts a second time");
         expect(context.oursApi.exists("materials/pack0/texture5.vmt", "GAME") && context.oursApi.exists("materials/pack299/texture5.vmt", "GAME"),
                "Index: its files and the other packs' files are served");
+        // Known issue 5: the stock DLL took about 5.5 ms for each of about 20 first opens into a pack mounted at run time. Here the
+        // file table was indexed at the mount and the pack's handle stays open, so a first open is a lookup and one read.
+        {
+            const std::string fresh = (folder / "fresh.gma").string();
+            std::vector<fixtures::GmaFile> files;
+            for (int f = 0; f < kFiles; ++f) files.push_back({"models/fresh/part" + std::to_string(f) + ".vtx", std::string(4096, 'v')});
+            writeFile(fresh, fixtures::buildGma(files));
+            expect(mountOn(ours, fresh, 1700000000).mounted, "Index: a pack mounted at run time over 300 others mounts");
+            double worstMs = 0, totalMs = 0;
+            bool allRead = true;
+            for (int f = 0; f < kSample; ++f) {
+                const std::string name = "models/fresh/part" + std::to_string(f * 37) + ".vtx";
+                QueryPerformanceCounter(&start);
+                const std::string bytes = context.oursApi.readAll(name.c_str(), "GAME");
+                QueryPerformanceCounter(&end);
+                const double ms = static_cast<double>(end.QuadPart - start.QuadPart) * 1e3 / static_cast<double>(frequency.QuadPart);
+                worstMs = std::max(worstMs, ms);
+                totalMs += ms;
+                allRead &= bytes == std::string(4096, 'v');
+            }
+            expect(allRead, "Index: first opens into the new pack read its files");
+            expect(worstMs < 1.0, "Index: no first open into a pack mounted at run time takes a millisecond");
+            printf("  first open and read of %d files of a pack mounted at run time: %.3f ms each on average, %.3f ms the slowest\n", kSample,
+                   totalMs / kSample, worstMs);
+        }
         QueryPerformanceCounter(&start);
         ours.call<bool>(0);
         QueryPerformanceCounter(&end);
@@ -626,6 +681,7 @@ void compareAddonIndex(const SubsystemContext& context) {
     const AddonObjectView stock{context.stockApi.callMain<void**>(slot::GetAddonSystem)};
     const AddonObjectView ours{context.oursApi.callMain<void**>(slot::GetAddonSystem)};
     addon_index::compareWhitelist(context);
+    addon_index::compareMapPackWhitelist(context);
     addon_index::compareMounts(context, ours);
     addon_index::compareDetails(context, stock, ours);
 }

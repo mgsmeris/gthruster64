@@ -6,6 +6,7 @@
 #include "game_interface.h"
 #include "gma.h"
 #include "path.h"
+#include "whitelist.h"
 
 #include <cstdlib>
 #include <string_view>
@@ -14,12 +15,16 @@ extern "C" {
 __declspec(dllimport) void Msg(const char* format, ...);
 __declspec(dllimport) void Warning(const char* format, ...);
 }
+__declspec(dllimport) void DevWarning(const char* format, ...);
 
 namespace g64fs {
 namespace {
 
-constexpr const char* kAddonPathId = "GAME";
 constexpr const char* kModPathId = "MOD";
+constexpr const char* kWorkshopPathId = "workshop";
+constexpr std::string_view kFontCacheFolder = "cache/workshop/";
+constexpr std::string_view kGamemodesPrefix = "gamemodes/";
+constexpr std::string_view kGamemodeContent = "/content/";
 constexpr std::string_view kWorkshopContentPrefix = "content/4000/";   // a relative path that names a workshop item
 constexpr std::string_view kOutdatedSuffix = ".outdated";
 constexpr std::string_view kLuaSuffix = ".lua";
@@ -93,13 +98,13 @@ template <class ReportConflict>
 void serve(AddonState& state, const MountedAddon& addon, MountResult* result, ReportConflict&& reportConflict) {
     for (auto at = state.mounted.begin(); at != state.mounted.end(); ++at)
         if (at->key == addon.key) {
-            state.files->searchPaths().remove(at->diskPath, kAddonPathId);
+            unservePack(state, *at);
             forgetAddonFiles(state, *at);
             state.mounted.erase(at);
             break;
         }
     const Pack& pack = *addon.pack;
-    state.files->searchPaths().add(addon.diskPath, kAddonPathId, AddType::ToHead, addon.pack);
+    servePack(state, addon);
     for (PackEntryId id = 0; id < pack.index().fileCount(); ++id) {
         const std::string name(pack.entryPath(id));
         if (result) result->push_back(name);
@@ -111,7 +116,59 @@ void serve(AddonState& state, const MountedAddon& addon, MountResult* result, Re
     state.mounted.push_back(addon);
 }
 
+// Where 51630 copies a font: under cache/workshop/, with a gamemode's "gamemodes/<name>/content/" taken off the front.
+std::string fontCopyPath(std::string_view name) {
+    std::string_view rest = name;
+    if (startsWith(name, kGamemodesPrefix)) {
+        const size_t slash = name.find('/', kGamemodesPrefix.size());
+        if (slash != std::string_view::npos && name.compare(slash, kGamemodeContent.size(), kGamemodeContent) == 0)
+            rest = name.substr(slash + kGamemodeContent.size());
+    }
+    return std::string(kFontCacheFolder) + std::string(rest);
+}
+
+// The size IBaseFileSystem::Size reports: zero for a file that is not there.
+uint64_t sizeOf(const FileSystem& files, const std::string& name, const char* pathId) {
+    Location location;
+    return files.locateFile(name, pathId, kFilterNone, location) ? location.size : 0;
+}
+
 }   // namespace
+
+void servePack(AddonState& state, const MountedAddon& addon) {
+    for (const char* pathId : kAddonPathIds) state.files->searchPaths().add(addon.diskPath, pathId, AddType::ToHead, addon.pack);
+}
+
+void unservePack(AddonState& state, const MountedAddon& addon) {
+    for (const char* pathId : kAddonPathIds) state.files->searchPaths().remove(addon.diskPath, pathId);
+}
+
+void extractAddonFonts(AddonState& state, const MountedAddon& addon) {
+    FileSystem& files = *state.files;
+    for (PackEntryId id = 0; id < addon.pack->index().fileCount(); ++id) {
+        const std::string name(addon.pack->entryPath(id));
+        if (!isAddonFontFile(name)) continue;
+        const std::string target = fontCopyPath(name);
+        // The stock code compares the sizes as the 32-bit values Size returns.
+        if (static_cast<uint32_t>(sizeOf(files, name, kWorkshopPathId)) == static_cast<uint32_t>(sizeOf(files, target, kModPathId))) continue;
+        std::string bytes;
+        bool read = false;
+        if (const std::unique_ptr<FileObject> source = files.open(name.c_str(), "rb", kWorkshopPathId)) {
+            bytes.resize(source->size());
+            read = bytes.empty() || source->read(bytes.data(), static_cast<int>(bytes.size())) == static_cast<int>(bytes.size());
+        }
+        if (!read) {
+            DevWarning("Couldn't read '%s' - what's up with that?\n", name.c_str());
+            continue;
+        }
+        files.createDirHierarchy(target.substr(0, target.rfind('/')), kModPathId);
+        bool written = false;
+        if (const std::unique_ptr<FileObject> copy = files.open(target.c_str(), "wb", kModPathId))
+            written = bytes.empty() || copy->write(bytes.data(), static_cast<int>(bytes.size())) == static_cast<int>(bytes.size());
+        if (written) Msg("Extracted '%s' from workshop addon\n", name.c_str());
+        else DevWarning("Couldn't write '%s' - already in use?\n", target.c_str());
+    }
+}
 
 // Only the addon's own file names can be indexed under its key, so those are the only ones looked up: the whole index is not
 // walked for every mount and unmount.
@@ -158,6 +215,7 @@ bool mountAddonFile(AddonObject* self, const std::string& pathArgument, MountRes
         Warning("Addon '%s' (%llu) contains file from %llu: '%s'\n", pack->title().c_str(), static_cast<unsigned long long>(workshopId),
                 static_cast<unsigned long long>(otherId), name.c_str());
     });
+    extractAddonFonts(state, state.mounted.back());
     return true;
 }
 
@@ -212,6 +270,7 @@ bool mountSubscription(AddonObject* self, SubscribedAddon& addon) {
     });
     for (PackEntryId entry = 0; entry < pack->index().fileCount(); ++entry)
         if (endsWith(pack->entryPath(entry), kModelSuffix)) ++addon.reserved94;
+    extractAddonFonts(state, state.mounted.back());
     return true;
 }
 

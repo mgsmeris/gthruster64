@@ -48,6 +48,10 @@ public:
     // The reference count is not changed: the caller increments it, as with the stock engine. When streaming, a file that
     // exists gives a material whose load job is queued with `priority`; one that is not there is the error material at once.
     Material* find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority = G64_LOAD);
+    // find, with a reference taken before the lock is let go: for a caller on another thread than the one that frees materials
+    // (a load job naming a sub-rectangle's page), where a plain find could hand out a material destroy() frees before the caller
+    // references it. The caller owns the reference. Null only where find gives null.
+    Material* findReferenced(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority = G64_LOAD);
     // Warms a material for a later find: any thread. False when the file does not exist or the name is not usable.
     bool prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority);
 
@@ -96,7 +100,7 @@ public:
     const MaterialConditions& conditions() const { return conditions_; }
     const MaterialDictStats& stats() const { return stats_; }
 
-    // Frees a material nobody references (IMaterial::DeleteIfUnreferenced).
+    // Frees a material nobody references (IMaterial::DeleteIfUnreferenced); one referenced by the time the lock is held stays.
     void destroy(Material* material);
 
 private:
@@ -105,9 +109,11 @@ private:
     // Gives the name `from` holds to a live material of the same name, if `from` shadows one; false when none does.
     bool passNameOn(const NormalizedName& key, MaterialHandle from);
 
-    Material* findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority);
-    Material* loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain);
-    Material* loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority);
+    Material* findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference);
+    Material* loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference);
+    Material* loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference);
+    // The material as found, referenced when asked; called with mutex_ held.
+    static Material* handOut(Material* material, bool reference);
 
     VmtFileSource& files_;
     const ShaderCatalog& shaders_;
