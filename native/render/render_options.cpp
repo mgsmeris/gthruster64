@@ -12,6 +12,7 @@ extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 extern "C" void Sa12SetDataFolder(const wchar_t* dir);
 extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SetGpuFlex(bool on);
+extern "C" void Sa12SetHdr(bool on);
 
 namespace {
 
@@ -46,6 +47,7 @@ extern "C" bool Sa12ApplyProductOptions() {
     Sa12SetImageQuality(enabled(options, "gfx_aniso"), enabled(options, "gfx_aa"), enabled(options, "gfx_mip_bias"), enabled(options, "gfx_shadow_res"),
                         enabled(options, "gfx_ssao"), enabled(options, "gfx_soft_shadows"), enabled(options, "gfx_hdr_tonemap"),
                         enabled(options, "gfx_reversed_z"));
+    Sa12SetHdr(enabled(options, "gfx_hdr_output"));     // used only where Windows has HDR on for the game's monitor
     // our studio renderer has no CPU flex: with it the model shaders always take their shader model 3.0 paths
     Sa12SetGpuFlex(enabled(options, "gfx_gpu_flex") || enabled(options, "mod_studiorender"));
     return true;

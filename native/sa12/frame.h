@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include "depth.h"
+#include "hdr_output.h"
 
 namespace sa12
 {
@@ -45,6 +46,11 @@ public:
     // in them (a submit for a query does not wait). Logged every 10 s.
     enum Cause { ForQuery, ForReadPixels, ForTextureLock, ForUploads, ForMode, Causes };
     uint64_t submits[Causes] = {}, submitWaitTicks = 0;
+    // gfx_hdr_output (hdr_output.h): while it is active the game draws into its canvas, which Back and Rtv then give,
+    // and the swap chain's buffers only take the output pass.
+    HdrOutput hdr;
+    static constexpr DXGI_FORMAT SdrFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    uint64_t buffersMade = 0;           // bumps whenever the buffers Back gives are made again
 
     const char* Create(ID3D12Device* d, IDXGIFactory6* factory, HWND wnd, UINT w, UINT h, bool waitVsync, bool isWindowed)
     {
@@ -55,7 +61,7 @@ public:
         factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof allow);
         tearing = allow != FALSE;
         DXGI_SWAP_CHAIN_DESC1 sd{};
-        sd.Width = w; sd.Height = h; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+        sd.Width = w; sd.Height = h; sd.Format = SdrFormat; sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = Frames;
         flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
         sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.Flags = flags;
@@ -75,12 +81,16 @@ public:
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; hd.NumDescriptors = 1;
         dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap));
         rtvSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        return Views(w, h);
+        hdr.Attach(dev.Get(), factory, wnd);
+        if (const char* why = BackBufferViews(w, h)) return why;
+        if (const char* why = DepthBuffer(w, h)) return why;
+        return UpdateOutput();          // HDR from the first frame when it is on
     }
 
     void Destroy()
     {
         Drain();
+        hdr.Release();
         for (auto& b : back) b.Reset();
         depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
@@ -89,17 +99,12 @@ public:
         open = false;
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const
-    {
-        D3D12_CPU_DESCRIPTOR_HANDLE h = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-        h.ptr += SIZE_T(swap->GetCurrentBackBufferIndex()) * rtvSize;
-        return h;
-    }
+    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return hdr.Active() ? hdr.CanvasRtv() : SwapRtv(); }
     D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
     DXGI_FORMAT DepthFormat() const { return reversedDepth ? ReversedDepthFormat(DXGI_FORMAT_D24_UNORM_S8_UINT) : DXGI_FORMAT_D24_UNORM_S8_UINT; }
     // the depth plane as a shader reads it, when the buffer is readable
     DXGI_FORMAT DepthReadFormat() const { return sa12::DepthReadFormat(DepthFormat()); }
-    ID3D12Resource* Back() const { return back[swap->GetCurrentBackBufferIndex()].Get(); }
+    ID3D12Resource* Back() const { return hdr.Active() ? hdr.Canvas() : back[swap->GetCurrentBackBufferIndex()].Get(); }
 
     // The list for this frame, opened on first use, with the back buffer as the render target.
     ID3D12GraphicsCommandList* List()
@@ -134,7 +139,13 @@ public:
     HRESULT Present()
     {
         List();
-        ToState(D3D12_RESOURCE_STATE_PRESENT);
+        if (hdr.Active())
+        {
+            ToState(HdrOutput::CanvasIdleState);
+            hdr.Compose(list.Get(), back[swap->GetCurrentBackBufferIndex()].Get(), SwapRtv());
+            hdr.NewFrame();
+        }
+        else ToState(D3D12_RESOURCE_STATE_PRESENT);
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
@@ -147,7 +158,18 @@ public:
         alloc[slot]->Reset();
         if (latency) WaitForSingleObjectEx(latency, 1000, TRUE);
         presents++;
+        if (const char* why = UpdateOutput()) hdr.Note(why);
         return hr;
+    }
+
+    // HDR output: the finished scene, before the interface is drawn over it. Nothing without HDR output.
+    void CaptureScene()
+    {
+        if (!hdr.Active()) return;
+        List();
+        ToState(D3D12_RESOURCE_STATE_COPY_SOURCE);
+        hdr.CaptureScene(list.Get());
+        ToState(D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
 
     // ForceHardwareSync: waits until the GPU has finished the frame before the one just
@@ -193,8 +215,19 @@ public:
         Idle();
         for (auto& b : back) b.Reset();
         depth.Reset();
-        if (FAILED(swap->ResizeBuffers(Frames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, flags))) return "ResizeBuffers failed";
-        return Views(w, h);
+        if (const char* why = SwapBuffers(w, h, hdr.Active())) return why;
+        return DepthBuffer(w, h);
+    }
+
+    // The switch, the monitor or its HDR mode changed (HdrOutput::Update): the GPU is waited for and the swap chain's
+    // buffers are made again in the format of the output. One frame's wait and a ResizeBuffers; the device stays.
+    const char* UpdateOutput()
+    {
+        const bool hdrOn = hdr.Update(presents, swap.Get());
+        if (hdrOn == hdr.Active()) return nullptr;
+        Idle();
+        for (auto& b : back) b.Reset();
+        return SwapBuffers(width, height, hdrOn);
     }
 
     void BackTo(D3D12_RESOURCE_STATES s) { ToState(s); }
@@ -235,7 +268,26 @@ private:
         backState = s;
         backTransitions++;
     }
-    const char* Views(UINT w, UINT h)
+    D3D12_CPU_DESCRIPTOR_HANDLE SwapRtv() const
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += SIZE_T(swap->GetCurrentBackBufferIndex()) * rtvSize;
+        return h;
+    }
+    // The swap chain's buffers at w x h, in HDR10 when `hdrOn` and everything it needs was made, in the SDR format
+    // otherwise. The GPU is idle and the old buffers are released.
+    const char* SwapBuffers(UINT w, UINT h, bool hdrOn)
+    {
+        if (hdrOn && hdr.Prepare(w, h))
+        {
+            if (FAILED(swap->ResizeBuffers(Frames, w, h, HdrOutput::SwapFormat, flags))) hdr.Refuse("ResizeBuffers to the HDR10 format failed");
+            else if (hdr.Enable(swap.Get())) return BackBufferViews(w, h);
+        }
+        hdr.Disable(swap.Get());
+        if (FAILED(swap->ResizeBuffers(Frames, w, h, SdrFormat, flags))) return "ResizeBuffers failed";
+        return BackBufferViews(w, h);
+    }
+    const char* BackBufferViews(UINT w, UINT h)
     {
         width = w; height = h;
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -245,7 +297,12 @@ private:
             dev->CreateRenderTargetView(back[i].Get(), nullptr, rtv);
             rtv.ptr += rtvSize;
         }
-        backState = D3D12_RESOURCE_STATE_PRESENT; backTransitions++;
+        backState = hdr.Active() ? HdrOutput::CanvasIdleState : D3D12_RESOURCE_STATE_PRESENT; backTransitions++;
+        buffersMade++;
+        return nullptr;
+    }
+    const char* DepthBuffer(UINT w, UINT h)
+    {
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{};
         const DXGI_FORMAT dsvFormat = DepthFormat();

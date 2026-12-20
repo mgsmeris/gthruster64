@@ -151,6 +151,7 @@ The Settings screen has 31 checkboxes, grouped by the part of the game they chan
 | | Ambient occlusion | `gfx_ssao` | Off | Not yet |
 | | Film-style HDR | `gfx_hdr_tonemap` | Off | Not yet |
 | | Less flicker far away | `gfx_reversed_z` | Off | Not yet |
+| | HDR output | `gfx_hdr_output` | Off | Not yet |
 | Models | Faster model building | `model_staging` | On | Yes |
 | | Face animation on the GPU | `gfx_gpu_flex` | Off | Yes, with our studiorender.dll |
 | | Use our studiorender.dll | `mod_studiorender` | Off | Yes, with the other DLLs |

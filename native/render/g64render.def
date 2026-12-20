@@ -19,6 +19,12 @@ EXPORTS
     Sa12EngineMethods
     Sa12FrameStats
     Sa12Hash
+    Sa12HdrCaptureScene
+    Sa12HdrCompose
+    Sa12HdrEnabled
+    Sa12HdrState
+    Sa12HdrSupported
+    Sa12HdrTestDisplay
     Sa12ImportTexture
     Sa12LiveState
     Sa12LoopCount
@@ -38,6 +44,8 @@ EXPORTS
     Sa12SetDataFolder
     Sa12SetGameRoot
     Sa12SetGpuFlex
+    Sa12SetHdr
+    Sa12SetHdrPaperWhite
     Sa12SetImageQuality
     Sa12SetLog
     Sa12SetProfiler

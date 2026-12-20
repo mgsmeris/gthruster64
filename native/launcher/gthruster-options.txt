@@ -95,6 +95,9 @@ gfx_reversed_z=0
 # static props or entities by distance (the map's fog and visibility stay); with mod_studiorender far static props take lower
 # LODs and those under a pixel are skipped (docs/far-view.md)
 gfx_unlimited_distance=0
+# HDR10 output on a monitor Windows has HDR on for: the scene's highlights expanded to the monitor's peak, the interface at 200 nits;
+# SDR output elsewhere
+gfx_hdr_output=0
 # model shaders on their shader model 3.0 paths, with face and body flex on the graphics card (stock reports no fast vertex
 # textures and flexes on the CPU); always on with mod_studiorender, which has no CPU flex
 gfx_gpu_flex=0

@@ -635,6 +635,7 @@ inline const std::vector<Feature>& Features()
         { "gfx_ssao", {}, L"Ambient occlusion", L"darker corners and creases", Group::Renderer, false },
         { "gfx_hdr_tonemap", {}, L"Film-style HDR", L"a film tone curve on HDR maps", Group::Renderer, false },
         { "gfx_reversed_z", {}, L"Less flicker far away", L"stops distant surfaces fighting", Group::Renderer, false },
+        { "gfx_hdr_output", {}, L"HDR output", L"for HDR monitors with Windows HDR on", Group::Renderer, false },
 
         { "model_staging", {}, L"Faster model building", L"less stutter when models spawn", Group::Models, true },
         { "gfx_gpu_flex", {}, L"Face animation on the GPU", L"flex on the graphics card; needs DirectX 12", Group::Models, false },
