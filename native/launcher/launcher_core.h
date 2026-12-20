@@ -598,14 +598,13 @@ inline bool WriteOptions(const std::wstring& file, const std::vector<Option>& op
     for (auto& o : opts) if (!done.count(o.key)) out += o.key + "=" + (o.on ? "1" : "0") + "\n";
     return WriteAll(file, out);
 }
-// A value line, "key=text" with more than one character of text, which ReadOptions and WriteOptions leave alone. Empty when
-// the file has none; the last line counts.
+// A value line, "key=text" with at least one character of text. Empty when the file has none; the last line counts.
 inline std::string ReadOptionValue(const std::wstring& file, const std::string& key)
 {
     std::string text, value;
     if (!ReadAll(file, text)) return value;
     for (auto& l : Lines(text))
-        if (l[0] != '#' && l.size() > key.size() + 2 && l.compare(0, key.size(), key) == 0 && l[key.size()] == '=') value = l.substr(key.size() + 1);
+        if (l[0] != '#' && l.size() > key.size() + 1 && l.compare(0, key.size(), key) == 0 && l[key.size()] == '=') value = l.substr(key.size() + 1);
     return value;
 }
 // Sets a value line: rewrites the key's value lines in place, or appends one.
@@ -616,7 +615,7 @@ inline bool WriteOptionValue(const std::wstring& file, const std::string& key, c
     bool written = false;
     for (auto& l : Lines(text))
     {
-        if (l[0] != '#' && l.size() > key.size() + 2 && l.compare(0, key.size(), key) == 0 && l[key.size()] == '=')
+        if (l[0] != '#' && l.size() > key.size() + 1 && l.compare(0, key.size(), key) == 0 && l[key.size()] == '=')
         {
             if (!written) out += key + "=" + value + "\n";
             written = true;

@@ -311,10 +311,20 @@ int MdlCache::getAutoplayList(MdlHandle handle, uint16_t** list) {
         if (list) *list = const_cast<uint16_t*>(model.autoplay());
         return model.autoplayCount();
     }
-    const Block& header = *e->types[static_cast<int>(DataType::StudioHdr)].block;
-    e->localAutoplay = localAutoplaySequences(header.bytes.data(), header.bytes.size());
-    if (list) *list = e->localAutoplay.data();
-    return static_cast<int>(e->localAutoplay.size());
+    const std::vector<uint16_t>* local = e->localAutoplay.load(std::memory_order_acquire);
+    if (!local) {
+        std::lock_guard<std::mutex> lock(e->autoplayLock);
+        local = e->localAutoplay.load(std::memory_order_relaxed);
+        if (!local) {
+            const Block& header = *e->types[static_cast<int>(DataType::StudioHdr)].block;
+            auto made = std::make_unique<const std::vector<uint16_t>>(localAutoplaySequences(header.bytes.data(), header.bytes.size()));
+            local = made.get();
+            e->autoplayLists.push_back(std::move(made));
+            e->localAutoplay.store(local, std::memory_order_release);
+        }
+    }
+    if (list) *list = const_cast<uint16_t*>(local->data());
+    return static_cast<int>(local->size());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,7 +448,10 @@ void MdlCache::flushHandle(MdlHandle handle, int flags) {
     if (mask & kFlushAnimBlock)
         for (int i = 0; i < animBlockCount(*e); ++i) unloadAnimBlock(*e, i);
     if (mask & kFlushVirtualModel) unloadType(handle, *e, DataType::VirtualModel, false);
-    if (mask & kFlushAutoplay) e->localAutoplay.clear();
+    if (mask & kFlushAutoplay) {
+        std::lock_guard<std::mutex> lock(e->autoplayLock);
+        e->localAutoplay.store(nullptr, std::memory_order_release);
+    }
     if (mask & kFlushStudioHdr) {
         // A mesh still being made reads the header, and the animation blocks live in a table sized by it.
         cancelJob(e->types[static_cast<int>(DataType::StudioHwData)]);

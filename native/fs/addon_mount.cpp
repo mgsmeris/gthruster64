@@ -137,10 +137,12 @@ uint64_t sizeOf(const FileSystem& files, const std::string& name, const char* pa
 
 void servePack(AddonState& state, const MountedAddon& addon) {
     for (const char* pathId : kAddonPathIds) state.files->searchPaths().add(addon.diskPath, pathId, AddType::ToHead, addon.pack);
+    if (!addon.title.empty()) state.files->searchPaths().add(addon.diskPath, addon.title.c_str(), AddType::ToTail, addon.pack);
 }
 
 void unservePack(AddonState& state, const MountedAddon& addon) {
     for (const char* pathId : kAddonPathIds) state.files->searchPaths().remove(addon.diskPath, pathId);
+    if (!addon.title.empty()) state.files->searchPaths().remove(addon.diskPath, addon.title.c_str());
 }
 
 void extractAddonFonts(AddonState& state, const MountedAddon& addon) {
@@ -211,7 +213,7 @@ bool mountAddonFile(AddonObject* self, const std::string& pathArgument, MountRes
     }
 
     const bool downloadedByServer = !earlierMountWasLocal && (mode == kMountModeIgnoreMounted || mode == kMountModeServerDownload);
-    serve(state, MountedAddon{path, diskPath, key, workshopId, downloadedByServer, pack}, result, [&](uint64_t otherId, const std::string& name) {
+    serve(state, MountedAddon{path, diskPath, key, workshopId, downloadedByServer, pack, pack->title()}, result, [&](uint64_t otherId, const std::string& name) {
         Warning("Addon '%s' (%llu) contains file from %llu: '%s'\n", pack->title().c_str(), static_cast<unsigned long long>(workshopId),
                 static_cast<unsigned long long>(otherId), name.c_str());
     });
@@ -261,7 +263,7 @@ bool mountSubscription(AddonObject* self, SubscribedAddon& addon) {
         return false;
     }
 
-    serve(state, MountedAddon{path, diskPath, toLowerAscii(path), addon.workshopId, false, pack}, nullptr, [&](uint64_t otherId, const std::string& name) {
+    serve(state, MountedAddon{path, diskPath, toLowerAscii(path), addon.workshopId, false, pack, addon.name}, nullptr, [&](uint64_t otherId, const std::string& name) {
         if (void* const listener = callAddonSlot<void*>(self, addon_call::Slot11Value)) {
             callVirtual<void>(listener, kLuaConflictCallbackSlot, addon.workshopId, otherId, name.c_str());
             return;

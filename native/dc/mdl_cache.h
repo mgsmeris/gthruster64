@@ -88,7 +88,12 @@ struct Entry {
     std::unique_ptr<AnimTable> animTableOwner;     // the table below, owned by the game thread; null while the header is flushed
     std::atomic<const AnimTable*> animTable{nullptr};   // what any thread reads; set when the header is published, cleared when it is flushed
     std::atomic<int> animReaders{0};               // threads inside animTable; a retired table is freed only at zero
-    std::vector<uint16_t> localAutoplay;           // autoplay list of a model with no virtual model
+    // Autoplay list of a model with no virtual model. Bone setup asks for it from worker threads, many at once for one model, so it is
+    // made once under autoplayLock and only read after; a flush unpublishes it, and every list made stays owned here, since a caller
+    // may still hold the pointer it was given.
+    std::atomic<const std::vector<uint16_t>*> localAutoplay{nullptr};
+    std::vector<std::unique_ptr<const std::vector<uint16_t>>> autoplayLists;
+    std::mutex autoplayLock;
     std::vector<MdlHandle> borrowers;              // models whose collision set points into this one's
     std::unique_ptr<ScaledCollideSet> scaled;      // collision sets made for scales other than 1
     std::atomic<int> headerLocks{0};               // LockStudioHdr calls that found a header and are not yet unlocked (headers are never evicted)

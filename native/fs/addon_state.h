@@ -24,6 +24,8 @@ struct MountedAddon {
     uint64_t workshopId = 0;
     bool serverDownloaded = false;
     std::shared_ptr<Pack> pack;   // the files it serves, and so the only names forgetting it has to look up
+    std::string title;           // the title engine.GetAddons reports: the pack is also served under it as a path ID, which the
+                                 // spawn menu's addon browser searches (file.Find("models/*", addon.title))
 };
 
 // Who serves a file name. Stock keeps one entry per name; a later addon takes the name over, and a Lua file served by two

@@ -160,8 +160,8 @@ int main()
         WriteOptions(f, o);
         std::string t; ReadAll(f, t);
         Check(t == "# comment\nlua_vm=1\nrender_thread=1\nlevel=3x\n", "switches rewritten, comments and values kept", t);
-        Check(ReadOptionValue(f, "level") == "3x" && ReadOptionValue(f, "lua_vm").empty() && ReadOptionValue(f, "absent").empty(),
-              "a value line is read by its key; a switch line is no value");
+        Check(ReadOptionValue(f, "level") == "3x" && ReadOptionValue(f, "lua_vm") == "1" && ReadOptionValue(f, "absent").empty(),
+              "a value line is read by its key, a switch line too");
         WriteOptionValue(f, "level", "SMAA");
         WriteOptionValue(f, "gfx_aa_method", "MSAA 4x");
         WriteOptions(f, { { "lua_vm", false } });
