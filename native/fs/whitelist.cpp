@@ -1,6 +1,7 @@
 #include "whitelist.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <string>
 
@@ -78,6 +79,40 @@ constexpr std::string_view kAllowedFiles[] = {
     "shaders/fxc/*.vcs",
 };
 
+// The files the pack embedded in a map may contain, in the order the stock DLL tests them (the table of 26 strings at 0xD7160, made
+// by the initializer at 0x10B0). A map's pack may not carry Lua, fonts or particle manifests, unlike an addon.
+constexpr std::string_view kAllowedMapPackFiles[] = {
+    "models/*.mdl",
+    "models/*.vtx",
+    "models/*.phy",
+    "models/*.ani",
+    "models/*.vvd",
+    "particles/*.pcf",
+    "materials/*.vmt",
+    "materials/*.vtf",
+    "materials/*.raw",
+    "maps/graphs/*.ain",
+    "maps/*.txt",
+    "maps/*.nav",
+    "maps/*.lmp",
+    "sound/*.ogg",
+    "sound/*.wav",
+    "sound/*.mp3",
+    "scripts/soundscapes_*.txt",
+    "scripts/vehicles/*.txt",
+    "resource/overviews/*.txt",
+    "scripts/vscripts/*.nut",
+    "data_static/*.txt",
+    "data_static/*.dat",
+    "data_static/*.json",
+    "data_static/*.xml",
+    "data_static/*.csv",
+    "shaders/fxc/*.vcs",
+};
+// Two kinds of file a map's pack may also hold, in its root only (no slash in the name): the vertex lighting and the per-prop
+// lighting files the map compiler writes.
+constexpr std::string_view kRootMapPackExtensions[] = {".vhv", ".ppl"};
+
 constexpr std::string_view kForbiddenCharacters = ":?\"<>|";
 
 // The two patterns that match one directory level only, and the two that only addons made before the cut-off may use.
@@ -135,6 +170,22 @@ std::string checkAddonFileName(std::string_view name, uint64_t creationTime) {
     for (const std::string_view pattern : kAllowedFiles)
         if (allowedByPattern(pattern, text, creationTime)) return {};
     return "File not on whitelist: " + text;
+}
+
+// Stock 0x17930: the name lower-cased with slashes for backslashes, refused when it holds a forbidden character, then matched.
+bool isAllowedMapPackFile(std::string_view name) {
+    std::string text(name);
+    for (char& character : text) {
+        character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        if (character == '\\') character = '/';
+    }
+    if (text.find_first_of(kForbiddenCharacters) != std::string::npos) return false;
+    for (const std::string_view pattern : kAllowedMapPackFiles)
+        if (wildcardMatches(std::string(pattern).c_str(), text.c_str())) return true;
+    if (text.find('/') != std::string::npos) return false;
+    for (const std::string_view extension : kRootMapPackExtensions)
+        if (text.ends_with(extension)) return true;
+    return false;
 }
 
 }   // namespace g64fs

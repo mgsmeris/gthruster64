@@ -1,4 +1,4 @@
-﻿// fstest.exe: tests our filesystem_stdio.dll through its exported interface, the way the game calls it.
+// fstest.exe: tests our filesystem_stdio.dll through its exported interface, the way the game calls it.
 //
 //   fstest [--dll <our filesystem_stdio.dll>] [--stock-dir <GarrysMod\bin\win64>] [--keep]
 //
@@ -1017,6 +1017,12 @@ void testGma(const Api& api, const Tree& tree) {
     api.addSearchPath(gmaPath, "GAME", AddType::ToHead);
     expectText(api.readAll("a.txt", "GAME"), "from the addon", "an addon added to the head wins over loose files");
     expectText(api.readAll("sub/deep.txt", "GAME"), "from the addon", "also in a directory that exists loose");
+    // The stock path query asks its addon layer only after the first loose path lacks the file: the custom font loader passes
+    // the answer to AddFontResourceEx, which needs a file on disk.
+    std::string looseA = api.fullPath("a.txt", "GAME");
+    expect(looseA.size() > 6 && looseA.compare(looseA.size() - 6, 6, "\\a.txt") == 0 && looseA.find(".gma") == std::string::npos,
+           "the full path of a file an addon shadows is the loose copy's: " + looseA);
+    expectText(api.fullPath("lua/autorun/test.lua", "GAME"), gmaPath + "\\lua\\autorun\\test.lua", "a file only the addon holds keeps the addon's path");
     api.callMain<bool>(slot::RemoveSearchPath, gmaPath.c_str(), "GAME");
     expectText(api.readAll("a.txt", "GAME"), "hello\nworld\n", "the loose file again once it is removed");
 
@@ -1209,10 +1215,47 @@ void testMapPack(const Api& api, const Tree& tree) {
     api.callMain<bool>(slot::RemoveSearchPath, brokenPath.c_str(), "GAME");
 
     // A claim of a huge uncompressed size must not allocate it.
-    const std::string lzmaZip = fixtures::buildZip({{"big.bin", "abc", fixtures::ZipMethod::LzmaZip}});
+    const std::string lzmaZip = fixtures::buildZip({{"models/big.mdl", "abc", fixtures::ZipMethod::LzmaZip}, {"maps/next.nav", "n", fixtures::ZipMethod::Stored}});
     const std::string hugeClaim = patched(lzmaZip, firstCentralRecord(lzmaZip) + 24 + 3, 0x7F);   // top byte of the uncompressed size
-    expect(!mountsAndServes(api, tree, "maps\\huge.bsp", fixtures::buildBsp(hugeClaim), "big.bin"), "an entry that claims over 256 MiB is refused");
+    expect(!mountsAndServes(api, tree, "maps\\huge.bsp", fixtures::buildBsp(hugeClaim), "models/big.mdl"), "an entry that claims over 256 MiB is refused");
+    expect(mountsAndServes(api, tree, "maps\\huge.bsp", fixtures::buildBsp(hugeClaim), "maps/next.nav"), "and only that entry, as stock skips an entry of funny length");
     expect(mountsAndServes(api, tree, "maps\\fine.bsp", fixtures::buildBsp(zip), "maps/test.nav"), "the same map, well formed, mounts");
+
+    // Only the files on the stock map pack whitelist (filesystem_stdio 0x17930) are mounted; the rest are left out with a warning.
+    const struct {
+        const char* name;
+        bool allowed;
+    } whitelistCases[] = {
+        {"custom/particles_manifest.txt", false},
+        {"particles/particles_manifest.txt", false},
+        {"lua/autorun/client/x.lua", false},
+        {"resource/fonts/x.ttf", false},
+        {"materials/x/y.png", false},
+        {"maps/a:b.txt", false},
+        {"models/", false},
+        {"sub/lighting.vhv", false},
+        {"particles/fire.pcf", true},
+        {"Materials\\Upper\\Case.VMT", true},
+        {"maps/graphs/a.ain", true},
+        {"maps/deep/x.txt", true},
+        {"scripts/soundscapes_city.txt", true},
+        {"resource/overviews/city.txt", true},
+        {"data_static/a/b.json", true},
+        {"shaders/fxc/x.vcs", true},
+        {"lighting.vhv", true},
+        {"props.ppl", true},
+    };
+    std::vector<fixtures::ZipEntry> whitelistEntries;
+    for (const auto& entry : whitelistCases) whitelistEntries.push_back({entry.name, "x", fixtures::ZipMethod::Stored});
+    const std::string whitelistPath = tree.root + "\\maps\\whitelist.bsp";
+    writeFile(whitelistPath, fixtures::buildBsp(fixtures::buildZip(whitelistEntries)));
+    api.addSearchPath(whitelistPath, "WHITELIST");
+    for (const auto& entry : whitelistCases) {
+        std::string probe = entry.name;
+        std::replace(probe.begin(), probe.end(), '\\', '/');
+        expect(api.exists(probe.c_str(), "WHITELIST") == entry.allowed, std::string(entry.name) + (entry.allowed ? " is mounted" : " is left out"));
+    }
+    api.callMain<void>(slot::RemoveSearchPaths, "WHITELIST");
 }
 
 // The slots that are small: the current directory, immediate availability, the generation counter, AddVPKFile, and the

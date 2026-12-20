@@ -2,6 +2,8 @@
 
 #include "bytes.h"
 #include "path.h"
+#include "report.h"
+#include "whitelist.h"
 
 extern "C" {
 #include "LzmaDec.h"
@@ -164,15 +166,20 @@ bool BspPack::parseZip(uint64_t lumpOffset, uint64_t lumpLength, std::string& er
         for (uint16_t c = 0; c < nameLength; ++c) name[c] = static_cast<char>(reader.read<uint8_t>());
         reader.skip(size_t{extraLength} + commentLength);
 
-        if (name.back() == '/' || name.back() == '\\') continue;   // a directory entry
         if (compressedSize == kZip64Marker || size == kZip64Marker || (method != kMethodStored && method != kMethodLzma)) {
             error = "Incompatible pack file detected!";
             return false;
         }
+        // Stock (0x203C8) names the entry with backslashes in both warnings, and skips the entry, not the pack.
+        std::replace(name.begin(), name.end(), '/', '\\');
+        if (!isAllowedMapPackFile(name)) {
+            report("BSP embedded file failed whitelist check - '%s'\n", name.c_str());
+            continue;
+        }
         const bool lzma = method == kMethodLzma;
         if ((!lzma && compressedSize != size) || size > kMaxDecompressedSize || uint64_t{localHeaderOffset} + kLocalHeaderSize + compressedSize > recordOffset) {
-            error = "pack file entry '" + name + "' has funny length";
-            return false;
+            report("BSP embedded file '%s' has funny length\n", name.c_str());
+            continue;
         }
         std::string key;
         normalizeRelativeName(name, key);
