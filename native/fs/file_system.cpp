@@ -160,6 +160,40 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
     return false;
 }
 
+bool FileSystem::locateAheadOfAddons(std::string_view name, const char* pathId, PathFilter filter, Location& out) const {
+    const PathIdChoice choice = choosePathId(name, pathId);
+    pathId = choice.pathId();
+    const std::string key = lookupKey(choice.name);
+    if (key.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    std::string osPath;
+    const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
+    for (const SearchPathPtr& entry : set->paths) {
+        if (!SearchPaths::takesPart(*set, *entry, pathId)) continue;
+        if ((filter == kFilterCullPack && entry->isMapPack()) || (filter == kFilterCullNonPack && !entry->isMapPack())) continue;
+        if (entry->isPack()) {
+            if (entry->pack->kind() == PackKind::Gma) continue;
+            const PackEntryId found = entry->pack->find(key);
+            if (found == kNoPackEntry) continue;
+            out = Location{};
+            out.searchPath = entry;
+            out.packEntry = found;
+            out.size = entry->pack->entrySize(found);
+            out.type = entry->isMapPack() ? kPathMapPackFile : kPathNormal;
+            return true;
+        }
+        composeLoosePath(entry->root, key, osPath);
+        if (!queryAttributes(osPath, attributes) || (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        out = Location{};
+        out.searchPath = entry;
+        out.osPath = std::move(osPath);
+        out.size = fileSizeOf(attributes);
+        out.modified = fileTimeOf(attributes);
+        return true;
+    }
+    return false;
+}
+
 bool FileSystem::locateDirectory(std::string_view name, const char* pathId, std::string* looseOsPath) const {
     const PathIdChoice choice = choosePathId(name, pathId);
     name = choice.name;
@@ -275,6 +309,12 @@ bool FileSystem::relativeToFullPath(std::string_view name, const char* pathId, P
     type = kPathNormal;
     Location location;
     if (locateFile(name, pathId, filter, location)) {
+        // Stock RelativePathToFullPath (21B80) asks its addon layer (4EB30) only after the loose search of a path fails: a font or
+        // other file an addon shadows resolves to the copy on disk, which AddFontResourceEx and the other path users can open.
+        if (location.isPackFile() && location.searchPath->pack->kind() == PackKind::Gma) {
+            Location ahead;
+            if (locateAheadOfAddons(name, pathId, filter, ahead)) location = std::move(ahead);
+        }
         type = location.type;
         if (location.isPackFile()) {
             const SearchPath& source = *location.searchPath;

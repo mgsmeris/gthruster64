@@ -2,9 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
-#include <utility>
 #include <cstring>
+#include <utility>
 
 #include "diag.h"
 #include "gmod/ishader.h"
@@ -40,7 +41,20 @@ constexpr const char* kFlagNames[31] = {
     "$normalmapalphaenvmapmask", "$softwareskin", "$opaquetexture", "$envmapmode", "$nodecal", "$halflambert",
     "$wireframe", "$allowalphatocoverage", "$ignorealphamodulation"};
 
+// The shader name that makes a .vmt a sub-rectangle (stock compares it, ignoring case, at 0x1BC0B before any shader lookup).
+constexpr std::string_view kSubRectShader = "subrect";
+// The group stock looks a sub-rectangle's page up in (0x157C7).
+constexpr const char* kPageTextureGroup = "Decal textures";
+// Stock insets the rectangle by one texel on each side when it turns it into page coordinates (the 1.0 and 2.0 at 0xADB34
+// and 0xAF670), so that bilinear filtering never reaches the neighbouring image of the atlas.
+constexpr float kPageInsetTexels = 1.0f;
+
 bool equalsNoCase(std::string_view a, std::string_view b) { return VmtDoc::equalsIgnoreCase(a, b); }
+
+// "$Pos" and "$Size" are read as stock does, sscanf("%f %f"): a missing second number leaves that coordinate as it was.
+void readFloatPair(std::string_view text, float* pair) {
+    std::sscanf(std::string(text).c_str(), "%f %f", &pair[0], &pair[1]);
+}
 
 int flagBitOf(std::string_view name) {
     for (int bit = 0; bit < 31; ++bit)
@@ -106,6 +120,7 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 
 Material::~Material() {
     dict_.loader().cancel(*ticket_);
+    if (page_) page_->DecrementReferenceCount();
     releasePublishedVars();
     closeBlockPool();
     if (renderState_)
@@ -155,7 +170,8 @@ void Material::cancelLoad() { dict_.loader().cancel(*ticket_); }
 void Material::requestLoad(G64Priority priority) {
     MaterialLoader& loader = dict_.loader();
     if (!loader.threaded() || loadPending() || failed_) return;
-    if (!unread_ && (renderState_ || !dict_.shaderRuntime() || (!precachedVars_ && !source_))) return;
+    // A sub-rectangle has no shader of its own: once read it is complete.
+    if (!unread_ && (renderState_ || page_ || !dict_.shaderRuntime() || (!precachedVars_ && !source_))) return;
     // Never in the frame class: a texture header wait helps with frame jobs, also while its thread holds the shader entry lock,
     // which a material job takes again (the lock is not recursive). A thread that needs the material runs its job itself.
     loader.schedule(ticket_, std::max(priority, G64_LOAD));
@@ -175,7 +191,7 @@ void Material::load() {
         PrecacheVars();
     }
     precached_ = precachedVars_;
-    if (!precachedVars_ || renderState_) return;
+    if (!precachedVars_ || renderState_ || page_) return;
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
 }
 
@@ -210,6 +226,17 @@ bool Material::buildVars() {
     declaresProxies_ = false;
     if (root != VmtDoc::kNone)
         if (const uint32_t proxies = source_->find(root, "Proxies"); proxies != VmtDoc::kNone) declaresProxies_ = source_->firstChild(proxies) != VmtDoc::kNone;
+
+    // Only the file loader makes sub-rectangles; a material made from a tree keeps the shader lookup (and its unknown-shader error).
+    if (root != VmtDoc::kNone && !manual_ && shaderOverride_.empty() && equalsNoCase(source_->node(root).key, kSubRectShader)) {
+        buildSubRect(root);
+        rebuildParamPointers();
+        return true;
+    }
+    if (page_) {
+        page_->DecrementReferenceCount();
+        page_ = nullptr;
+    }
 
     std::string wanted = "Wireframe";
     if (!shaderOverride_.empty()) {
@@ -302,6 +329,52 @@ bool Material::buildVars() {
     return true;
 }
 
+// Every key becomes one of the material's own vars ($Pos, $Size and $Material included), as stock's loop at 0x15700 does.
+void Material::buildSubRect(uint32_t root) {
+    float position[2] = {0.0f, 0.0f};
+    rectSize_[0] = rectSize_[1] = 0.0f;
+    std::string_view pageName;
+    bool namesPage = false;
+    for (uint32_t child = source_->firstChild(root); child != VmtDoc::kNone; child = source_->next(child)) {
+        const VmtNode& node = source_->node(child);
+        if (equalsNoCase(node.key, "$Pos")) {
+            readFloatPair(node.text, position);
+        } else if (equalsNoCase(node.key, "$Size")) {
+            readFloatPair(node.text, rectSize_);
+        } else if (equalsNoCase(node.key, "$Material")) {
+            pageName = node.text;
+            namesPage = true;
+        }
+        std::unique_ptr<MaterialVar> var = MaterialVar::FromVmtNode(*source_, child, nullptr);
+        if (!var) continue;
+        var->m_nameSymbol = dict_.varSymbol(var->GetName(), true);
+        addVar(std::move(var));
+    }
+
+    // Stock stops the game here with Error(). The error material keeps every forwarded call valid instead. A page naming the
+    // sub-rectangle itself would forward each call back to it without end.
+    Material* page = namesPage && !equalsNoCase(pageName, name_) ? dict_.find(pageName, kPageTextureGroup, true) : nullptr;
+    if (!page) {
+        Warn("Fatal: Subrect material '%s' is missing $material parameter!\n", name_.c_str());
+        page = dict_.errorMaterial();
+    }
+    setPage(page);
+
+    const float pageWidth = static_cast<float>(page->GetMappingWidth());
+    const float pageHeight = static_cast<float>(page->GetMappingHeight());
+    pageOffset_[0] = (position[0] + kPageInsetTexels) / pageWidth;
+    pageOffset_[1] = (position[1] + kPageInsetTexels) / pageHeight;
+    pageScale_[0] = (rectSize_[0] - 2.0f * kPageInsetTexels) / pageWidth;
+    pageScale_[1] = (rectSize_[1] - 2.0f * kPageInsetTexels) / pageHeight;
+}
+
+void Material::setPage(Material* page) {
+    if (page == page_) return;
+    page->IncrementReferenceCount();
+    if (page_) page_->DecrementReferenceCount();
+    page_ = page;
+}
+
 bool Material::flag(uint32_t bit) const {
     settle();
     return !vars_.empty() && (static_cast<uint32_t>(vars_[0]->m_intVal) & bit) != 0;
@@ -318,23 +391,28 @@ bool Material::flag2(uint32_t bit) const {
 // tangents from the answers, and the particle system picks its vertex layout from IsSpriteCard.
 
 bool Material::IsVertexLit() {   // [19] 0x101B0
+    if (Material* page = subRectPage()) return page->IsVertexLit();
     Precache();
     return renderState_ && flag2(MATERIAL_VAR2_LIGHTING_VERTEX_LIT);
 }
 bool Material::UsesEnvCubemap() {   // [22] 0x12520
+    if (Material* page = subRectPage()) return page->UsesEnvCubemap();
     Precache();
     return shader() && flag2(MATERIAL_VAR2_USES_ENV_CUBEMAP);
 }
 bool Material::NeedsTangentSpace() {   // [23] 0x106E0
+    if (Material* page = subRectPage()) return page->NeedsTangentSpace();
     Precache();
     return shader() && flag2(MATERIAL_VAR2_NEEDS_TANGENT_SPACES);
 }
 bool Material::NeedsPowerOfTwoFrameBufferTexture(bool checkThisFrame) {   // [24] 0x10600: the shader answers (its slot 11)
+    if (Material* page = subRectPage()) return page->NeedsPowerOfTwoFrameBufferTexture(checkThisFrame);
     Precache();
     IShader* instance = shader();
     return instance && !paramPointers_.empty() && instance->NeedsPowerOfTwoFrameBufferTexture(paramPointers_.data(), checkThisFrame);
 }
 bool Material::NeedsFullFrameBufferTexture(bool checkThisFrame) {   // [25] 0x10550: the shader's slot 12
+    if (Material* page = subRectPage()) return page->NeedsFullFrameBufferTexture(checkThisFrame);
     Precache();
     IShader* instance = shader();
     return instance && !paramPointers_.empty() && instance->NeedsFullFrameBufferTexture(paramPointers_.data(), checkThisFrame);
@@ -342,6 +420,7 @@ bool Material::NeedsFullFrameBufferTexture(bool checkThisFrame) {   // [25] 0x10
 bool Material::GetPropertyFlag(int type) {   // [32] 0xEEA0
     constexpr int kNeedsLightmap = 0;          // MATERIAL_PROPERTY_NEEDS_LIGHTMAP
     constexpr int kNeedsBumpedLightmaps = 3;   // MATERIAL_PROPERTY_NEEDS_BUMPED_LIGHTMAPS
+    if (Material* page = subRectPage()) return page->GetPropertyFlag(type);
     Precache();
     if (!renderState_) return false;
     if (type == kNeedsLightmap) return flag2(MATERIAL_VAR2_LIGHTING_LIGHTMAP);
@@ -349,19 +428,26 @@ bool Material::GetPropertyFlag(int type) {   // [32] 0xEEA0
     return false;
 }
 bool Material::NeedsLightmapBlendAlpha() {   // [38] 0x105B0
+    if (Material* page = subRectPage()) return page->NeedsLightmapBlendAlpha();
     Precache();
     return flag2(MATERIAL_VAR2_BLEND_WITH_LIGHTMAP_ALPHA);
 }
 bool Material::NeedsSoftwareLighting() {   // [39] 0x10660
+    if (Material* page = subRectPage()) return page->NeedsSoftwareLighting();
     Precache();
     return shader() && flag2(MATERIAL_VAR2_NEEDS_SOFTWARE_LIGHTING);
 }
 bool Material::IsSpriteCard() {   // [51] 0xFFD0
+    if (Material* page = subRectPage()) return page->IsSpriteCard();
     Precache();
     return renderState_ && flag2(MATERIAL_VAR2_IS_SPRITECARD);
 }
-bool Material::IsUsingVertexID() const { return flag2(MATERIAL_VAR2_USES_VERTEXID); }   // [84] 0x10170: no Precache
+bool Material::IsUsingVertexID() const {   // [84] 0x10170: no Precache
+    if (Material* page = subRectPage()) return page->IsUsingVertexID();
+    return flag2(MATERIAL_VAR2_USES_VERTEXID);
+}
 int Material::GetNumAnimationFrames() {   // [6] 0xE870: the representative texture's frames
+    if (Material* page = subRectPage()) return page->GetNumAnimationFrames();
     Precache();
     g64tex::gmod::ITexture* texture = representativeTexture();
     return texture ? texture->GetNumAnimationFrames() : 1;
@@ -372,15 +458,19 @@ void Material::setFlags(uint32_t flags) {
 }
 
 void Material::SetMaterialVarFlag(uint32_t bit, bool on) {
-    settle();
+    if (Material* page = subRectPage()) return page->SetMaterialVarFlag(bit, on);
     if (vars_.empty()) return;
     const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
     setFlags(on ? (flags | bit) : (flags & ~bit));
 }
 
-bool Material::GetMaterialVarFlag(uint32_t bit) const { return flag(bit); }
+bool Material::GetMaterialVarFlag(uint32_t bit) const {
+    if (Material* page = subRectPage()) return page->GetMaterialVarFlag(bit);
+    return flag(bit);
+}
 
 int Material::GetPreviewImageProperties(int* width, int* height, int* imageFormat, bool* isTranslucent) const {
+    if (Material* page = subRectPage()) return page->GetPreviewImageProperties(width, height, imageFormat, isTranslucent);
     *width = 0;
     *height = 0;
     *imageFormat = 0;
@@ -388,46 +478,74 @@ int Material::GetPreviewImageProperties(int* width, int* height, int* imageForma
     return kPreviewNone;
 }
 
-int Material::GetPreviewImage(unsigned char*, int, int, int) const { return kPreviewNone; }
+int Material::GetPreviewImage(unsigned char* data, int width, int height, int imageFormat) const {
+    if (Material* page = subRectPage()) return page->GetPreviewImage(data, width, height, imageFormat);
+    return kPreviewNone;
+}
 
-void Material::GetMaterialOffset(float* offset) { offset[0] = offset[1] = 0.0f; }
-void Material::GetMaterialScale(float* scale) { scale[0] = scale[1] = 1.0f; }
-void Material::GetLowResColorSample(float, float, float* color) const { color[0] = color[1] = color[2] = 0.0f; }
-
-IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
+void Material::GetMaterialOffset(float* offset) {
     settle();
+    offset[0] = pageOffset_[0];
+    offset[1] = pageOffset_[1];
+}
+
+void Material::GetMaterialScale(float* scale) {
+    settle();
+    scale[0] = pageScale_[0];
+    scale[1] = pageScale_[1];
+}
+
+void Material::GetLowResColorSample(float s, float t, float* color) const {
+    if (Material* page = subRectPage()) return page->GetLowResColorSample(s, t, color);
+    color[0] = color[1] = color[2] = 0.0f;
+}
+
+// A sub-rectangle answers with its page's var first and its own second (stock 0x15330); the complaint is its own.
+IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
+    if (Material* page = subRectPage()) {
+        bool inPage = false;
+        IMaterialVar* pageVar = page->FindVar(name, &inPage, false);
+        if (inPage) {
+            if (found) *found = true;
+            return pageVar;
+        }
+    }
     MaterialVar* var = findOwnVar(name);
     if (found) *found = var != nullptr;
     if (var) return var;
-    if (complain) Warn("Material %s: can't find var %s\n", name_.c_str(), name);
+    if (complain) {
+        if (page_) Warn("No such variable \"%s\" for material \"%s\"\n", name, name_.c_str());
+        else Warn("Material %s: can't find var %s\n", name_.c_str(), name);
+    }
     static MaterialVar dummy("", kInvalidVarSymbol, nullptr);
     return &dummy;
 }
 
-IMaterialVar* Material::FindVarFast(const char* name, unsigned int*) {
-    settle();
+IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
+    if (Material* page = subRectPage())
+        if (IMaterialVar* pageVar = page->FindVarFast(name, token)) return pageVar;
     return findOwnVar(name);
 }
 
 void Material::ColorModulate(float r, float g, float b) {
-    settle();
+    if (Material* page = subRectPage()) return page->ColorModulate(r, g, b);
     if (MaterialVar* color = findOwnVar("$color")) color->SetVecValue3(r, g, b);
 }
 
 void Material::AlphaModulate(float alpha) {
-    settle();
+    if (Material* page = subRectPage()) return page->AlphaModulate(alpha);
     alpha_ = alpha;
     if (MaterialVar* var = findOwnVar("$alpha")) var->SetFloatValue(alpha);
 }
 
 float Material::GetAlphaModulation() {
-    settle();
+    if (Material* page = subRectPage()) return page->GetAlphaModulation();
     const MaterialVar* var = findOwnVar("$alpha");
     return var && var->type() != MATERIAL_VAR_TYPE_UNDEFINED ? var->GetFloatValueInternal() : alpha_;
 }
 
 void Material::GetColorModulation(float* r, float* g, float* b) {
-    settle();
+    if (Material* page = subRectPage()) return page->GetColorModulation(r, g, b);
     const MaterialVar* color = findOwnVar("$color");
     *r = *g = *b = 1.0f;
     if (color && color->type() == MATERIAL_VAR_TYPE_VECTOR) {
@@ -438,7 +556,7 @@ void Material::GetColorModulation(float* r, float* g, float* b) {
 }
 
 void Material::SetShader(const char* shaderName) {
-    settle();
+    if (Material* page = subRectPage()) return page->SetShader(shaderName);
     const ShaderDef* def = dict_.shaders().find(ResolveShaderAlias(shaderName));
     if (!def) return;
     shaderName_ = def->name;
@@ -451,12 +569,14 @@ void Material::SetShader(const char* shaderName) {
 }
 
 void Material::Refresh() {
+    if (Material* page = subRectPage()) return page->Refresh();
     Uncache(false);
     Precache();
     ensureProxies();
 }
 
 void Material::RefreshPreservingMaterialVars() {
+    if (Material* page = subRectPage()) return page->RefreshPreservingMaterialVars();
     Uncache(true);
     Precache();
     ensureProxies();
@@ -478,6 +598,11 @@ void Material::ensureProxies() {
 
 void Material::Uncache(bool preserveVars) {
     settle();
+    // Stock's sub-rectangle only clears its precached bit (0x15C00): it keeps its vars and its page.
+    if (page_) {
+        precached_ = false;
+        return;
+    }
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     renderState_.reset();
     proxies_.release();
@@ -518,28 +643,32 @@ g64tex::gmod::ITexture* Material::representativeTexture() {
 int Material::mappingSize(bool height) {
     constexpr int kNoTextureSize = 64;
     Precache();
+    if (page_) return static_cast<int>(rectSize_[height ? 1 : 0]);   // stock truncates the float (cvttss2si)
     g64tex::gmod::ITexture* texture = representativeTexture();
     if (!texture) return kNoTextureSize;
     return height ? texture->GetMappingHeight() : texture->GetMappingWidth();
 }
 
 VertexFormat_t Material::GetVertexFormat() const {
+    if (Material* page = subRectPage()) return page->GetVertexFormat();
     // The format comes out of the shader's snapshots, so a material that has none yet gets them now, as stock does.
     const_cast<Material*>(this)->Precache();
     return renderState_ ? renderState_->vertexFormat : 0;
 }
 
 bool Material::HasProxy() const {
-    settle();
+    if (Material* page = subRectPage()) return page->HasProxy();
     return !proxies_.empty() || declaresProxies_;
 }
 
 bool Material::IsTranslucent() {
-    settle();
-    return renderState_ ? (renderState_->flags & kStateTranslucent) != 0 : flag(1u << 21);
+    if (Material* page = subRectPage()) return page->IsTranslucent();
+    return renderState_ ? (renderState_->flags & kStateTranslucent) != 0 : flag(MATERIAL_VAR_TRANSLUCENT);
 }
 
 void Material::DrawMesh(VertexCompressionType_t compression) {
+    // The render thread draws only what a bind found loaded: page_ is read without waiting.
+    if (page_) return page_->DrawMesh(compression);
     MaterialShaderRuntime* runtime = dict_.shaderRuntime();
     if (!runtime || !precachedVars_) return;
     if (const IMaterialVar* const* params = drawParams(); params[0] && (params[0]->GetIntValueInternal() & MATERIAL_VAR_NO_DRAW)) return;
@@ -565,6 +694,145 @@ void Material::AddMaterialVar(IMaterialVar* var) {
     if (vars_.size() >= kMaxVars) return;
     addVar(std::unique_ptr<MaterialVar>(static_cast<MaterialVar*>(var)));
     rebuildParamPointers();
+}
+
+// ---- the rest of the calls a sub-rectangle hands to its page. The ones the render thread makes read page_ without waiting:
+// it only draws materials a bind found loaded.
+
+void Material::RecomputeStateSnapshots() {
+    if (Material* page = subRectPage()) return page->RecomputeStateSnapshots();
+    G64_UNIMPLEMENTED();
+}
+bool Material::IsAlphaTested() {
+    if (Material* page = subRectPage()) return page->IsAlphaTested();
+    return flag(MATERIAL_VAR_ALPHATEST);
+}
+bool Material::NeedsSoftwareSkinning() {
+    if (Material* page = subRectPage()) return page->NeedsSoftwareSkinning();
+    return flag(MATERIAL_VAR_NEEDS_SOFTWARE_SKINNING);
+}
+void Material::GetReflectivity(MaterialVec3& reflectivity) {
+    if (Material* page = subRectPage()) return page->GetReflectivity(reflectivity);
+    reflectivity = {0.2f, 0.2f, 0.2f};
+}
+bool Material::IsTwoSided() {
+    if (Material* page = subRectPage()) return page->IsTwoSided();
+    return flag(MATERIAL_VAR_NOCULL);
+}
+int Material::GetNumPasses() {
+    if (Material* page = subRectPage()) return page->GetNumPasses();
+    return 1;
+}
+int Material::GetTextureMemoryBytes() {
+    if (Material* page = subRectPage()) return page->GetTextureMemoryBytes();
+    G64_UNIMPLEMENTED();
+    return 0;
+}
+int Material::ShaderParamCount() const {
+    if (Material* page = subRectPage()) return page->ShaderParamCount();
+    return static_cast<int>(vars_.size());
+}
+IMaterialVar** Material::GetShaderParams() {
+    if (Material* page = subRectPage()) return page->GetShaderParams();
+    return paramPointers_.data();
+}
+void Material::SetUseFixedFunctionBakedLighting(bool enable) {
+    if (Material* page = subRectPage()) return page->SetUseFixedFunctionBakedLighting(enable);
+    G64_UNIMPLEMENTED();
+}
+MorphFormat_t Material::GetMorphFormat() const {
+    if (Material* page = subRectPage()) return page->GetMorphFormat();
+    G64_UNIMPLEMENTED();
+    return 0;
+}
+const char* Material::GetShaderName() const {
+    if (Material* page = subRectPage()) return page->GetShaderName();
+    return shaderName_.c_str();
+}
+void Material::CallBindProxy(void* renderable) {
+    if (Material* page = subRectPage()) return page->CallBindProxy(renderable);
+    ensureProxies();
+    proxies_.bind(renderable);
+}
+IMaterial* Material::CheckProxyReplacement(void* renderable) {
+    if (Material* page = subRectPage()) return page->CheckProxyReplacement(renderable);
+    return this;
+}
+bool Material::WasReloadedFromWhitelist() {
+    if (Material* page = subRectPage()) return page->WasReloadedFromWhitelist();
+    return false;
+}
+void Material::SetNeedsWhiteLightmap(bool value) {
+    if (Material* page = subRectPage()) return page->SetNeedsWhiteLightmap(value);
+    needsWhiteLightmap_ = value;
+}
+bool Material::GetNeedsWhiteLightmap() const {
+    if (Material* page = subRectPage()) return page->GetNeedsWhiteLightmap();
+    return needsWhiteLightmap_;
+}
+void Material::ReloadTextures() {
+    if (Material* page = subRectPage()) return page->ReloadTextures();
+    G64_UNIMPLEMENTED();
+}
+IShader* Material::GetShader() const {
+    if (page_) return page_->GetShader();
+    return shader();
+}
+bool Material::PerformDebugTrace() {
+    if (page_) return page_->PerformDebugTrace();
+    return debugTrace_;
+}
+bool Material::NoDebugOverride() const {
+    if (page_) return page_->NoDebugOverride();
+    return flag(MATERIAL_VAR_NO_DEBUG_OVERRIDE);
+}
+void Material::ToggleSuppression() {
+    if (Material* page = subRectPage()) return page->ToggleSuppression();
+    suppressed_ = !suppressed_;
+}
+bool Material::IsSuppressed() const {
+    if (page_) return page_->IsSuppressed();
+    return suppressed_;
+}
+void Material::ToggleDebugTrace() {
+    if (Material* page = subRectPage()) return page->ToggleDebugTrace();
+    debugTrace_ = !debugTrace_;
+}
+bool Material::UseFog() const {
+    if (page_) return page_->UseFog();
+    return !flag(MATERIAL_VAR_NOFOG);
+}
+ShaderRenderState_t* Material::GetRenderState() {
+    if (page_) return page_->GetRenderState();
+    return nullptr;
+}
+bool Material::NeedsFixedFunctionFlashlight() const {
+    if (page_) return page_->NeedsFixedFunctionFlashlight();
+    return false;
+}
+void Material::ReportVarChanged(IMaterialVar* var) {
+    if (page_) return page_->ReportVarChanged(var);
+    changeId_.fetch_add(1, std::memory_order_relaxed);
+}
+uint32_t Material::GetChangeID() const {
+    if (page_) return page_->GetChangeID();
+    return changeId_.load(std::memory_order_relaxed);
+}
+bool Material::IsTranslucentInternal(float alphaModulation) const {
+    if (page_) return page_->IsTranslucentInternal(alphaModulation);
+    return flag(MATERIAL_VAR_TRANSLUCENT) || alphaModulation < 1.0f;
+}
+void Material::PrecacheMappingDimensions() {
+    if (Material* page = subRectPage()) page->PrecacheMappingDimensions();
+}
+void Material::FindRepresentativeTexture() {
+    if (Material* page = subRectPage()) page->FindRepresentativeTexture();
+}
+void Material::DecideShouldReloadFromWhitelist(IFileList* filesToReload) {
+    if (Material* page = subRectPage()) page->DecideShouldReloadFromWhitelist(filesToReload);
+}
+void Material::ReloadFromWhitelistIfMarked() {
+    if (Material* page = subRectPage()) page->ReloadFromWhitelistIfMarked();
 }
 
 }   // namespace g64ms

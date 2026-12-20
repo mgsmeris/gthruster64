@@ -52,7 +52,12 @@ MaterialDict::MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, M
     add(std::move(error), keyOf(kErrorMaterialName, true));
 }
 
-MaterialDict::~MaterialDict() { cancelLoads(); }
+MaterialDict::~MaterialDict() {
+    cancelLoads();
+    // The slots die in index order, so a sub-rectangle may outlive its page: no material touches another from here on.
+    for (const std::unique_ptr<Material>& slot : slots_)
+        if (slot) slot->forgetPage();
+}
 
 void MaterialDict::cancelLoads() {
     std::vector<Material*> materials;

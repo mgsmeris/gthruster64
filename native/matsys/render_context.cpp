@@ -30,6 +30,14 @@ Material* materialOf(IMaterial* material) {
     return static_cast<Material*>(static_cast<IMaterialInternal*>(material));
 }
 
+// The material a bind draws with: a sub-rectangle's page, as stock's sub-rectangle hands every drawing call to it.
+Material* drawnMaterial(IMaterial* material) {
+    Material* target = materialOf(material);
+    target->Precache();
+    Material* page = target->subRectPage();
+    return page ? page : target;
+}
+
 constexpr int kBaseTextureParam = 6;   // $basetexture in every shader's parameter list (BASETEXTURE)
 constexpr int kMaxPacifierFrames = 64;   // the size of ShaderNonInteractiveInfo_t::m_pPacifierTextures
 
@@ -106,7 +114,7 @@ void RenderContext::SetPIXMarker(unsigned long color, const char* name) { api_.S
 // ---- binding
 
 void RenderContext::Bind(IMaterial* material, void* proxyData) {
-    Material* target = materialOf(material);
+    Material* target = drawnMaterial(material);
     // Proxies change the material's variables for this bind, before the shader reads them in its dynamic pass.
     target->Precache();
     target->ensureProxies();
@@ -153,8 +161,8 @@ void RenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { a
 // state follow each other (stock 0x180034F70): pass count, vertex format, snapshots, base texture, lightmap page, and the
 // material itself last. Reads only what a precached material keeps, so the queued context answers with it on the game thread.
 int RenderContext::CompareMaterialCombos(IMaterial* material1, IMaterial* material2, int lightMapID1, int lightMapID2) {
-    Material* first = materialOf(material1);
-    Material* second = materialOf(material2);
+    Material* first = drawnMaterial(material1);
+    Material* second = drawnMaterial(material2);
     const VertexFormat_t format1 = first->GetVertexFormat();   // precaches: the snapshots exist after it
     const VertexFormat_t format2 = second->GetVertexFormat();
     const ShaderRenderState* state1 = first->renderState();

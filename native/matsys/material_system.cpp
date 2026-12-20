@@ -3,9 +3,11 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <string>
 
 #include "shaderapi/ishadershadow.h"
 
@@ -30,7 +32,12 @@ constexpr const char* kCvarVersions[] = {"VEngineCvar007", "VEngineCvar004"};
 constexpr const char* kHardwareConfigVersion = "MaterialSystemHardwareConfig012";
 constexpr const char* kColorCorrectionVersion = "COLORCORRECTION_VERSION_1";
 constexpr const char* kDebugShaderDll = "stdshader_dbg.dll";   // the debug views' shaders (DebugLuxels, ...), loaded first as in the stock DLL
-constexpr const char* kStdShaderDll = "stdshader_dx9.dll";
+// One DLL per dx level from the lowest up to the hardware's, as stock's CShaderSystem::Init (0x490C0) and ModInit (0x4A283) load
+// them: stdshader_dx6 holds shaders the later DLLs dropped (Eyeball, Decal, ...), game_shader_dx<n> are the mod's (GMod ships none).
+constexpr const char* kStdShaderDllFormat = "stdshader_dx%d.dll";
+constexpr const char* kGameLevelShaderDllFormat = "game_shader_dx%d.dll";
+constexpr int kLowestShaderDllLevel = 6;
+constexpr int kDxLevelsPerShaderDll = 10;   // dx level 95 loads up to stdshader_dx9
 constexpr const char* kErrorTextureName = "error";
 constexpr const char* kErrorTextureGroup = "Other textures";   // TEXTURE_GROUP_OTHER
 constexpr const char* kGameShaderDll = "game_shader_generic_garrysmod.dll";
@@ -250,12 +257,23 @@ std::vector<std::wstring> MaterialSystem::shaderDllPaths() const {
     const GameLayoutInputs layout = currentGameLayoutInputs();
     const auto exists = [](const std::filesystem::path& file) { return std::filesystem::exists(file); };
     // Each DLL in its own folder: the stdshader DLLs sit in the game's bin\win64, the game's shaders in garrysmod\bin\win64.
-    // A shader of a later DLL replaces one of the same name in an earlier DLL.
-    for (const char* name : {kDebugShaderDll, kStdShaderDll, kGameShaderDll}) {
-        const std::filesystem::path path = (override ? std::filesystem::path(override) : findShaderDirectory(layout, name, exists)) / name;
+    // A shader of a later DLL replaces one of the same name in an earlier DLL (stock's FindShader, 0x48DA0, searches the last first).
+    // Stock skips a missing level DLL silently; of the game's own DLL it says it could not load it.
+    const auto add = [&](const std::string& name, bool required) {
+        const std::filesystem::path path = (override ? std::filesystem::path(override) : findShaderDirectory(layout, name.c_str(), exists)) / name;
         if (exists(path)) paths.push_back(path.wstring());
-        else Warn("Shader DLL %s was not found\n", name);
-    }
+        else if (required) Warn("Couldn't load shader dll: %s\n", name.c_str());
+    };
+    const auto levelDll = [](const char* format, int level) {
+        char name[MAX_PATH];
+        std::snprintf(name, sizeof name, format, level);
+        return std::string(name);
+    };
+    const int highestLevel = (hardware_ ? hardware_->GetDXSupportLevel() : config_.dxSupportLevel) / kDxLevelsPerShaderDll;
+    add(kDebugShaderDll, true);
+    for (int level = kLowestShaderDllLevel; level <= highestLevel; ++level) add(levelDll(kStdShaderDllFormat, level), true);
+    for (int level = kLowestShaderDllLevel; level <= highestLevel; ++level) add(levelDll(kGameLevelShaderDllFormat, level), false);
+    add(kGameShaderDll, true);
     return paths;
 }
 
