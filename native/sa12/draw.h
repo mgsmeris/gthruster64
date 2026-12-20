@@ -593,7 +593,7 @@ public:
         if (fixedFunction && !s.ffUsed) { Skip(SkipNoShaders, names, s, st.vsIndex, st.psIndex); return; }
         D3D12_VERTEX_BUFFER_VIEW vb[5]{};
         D3D12_INDEX_BUFFER_VIEW ib{};
-        if (!mesh->Views(vb[0], ib)) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
+        if (!mesh->Views(vb[0], ib)) { if (!Stopped()) Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
         Mesh* vm = mesh->vertexOverride ? mesh->vertexOverride : mesh;
         // streams 1 (static lighting colours) and 2 (flex deltas); 3 feeds inputs the mesh lacks
         // The base vertex is applied to each stream's own view and never to the draw (BaseVertexLocation stays 0): a stream's offset, as the
@@ -605,6 +605,7 @@ public:
         if (colorMesh && colorMesh->Vertices(vb[1]) && OffsetView(vb[1], vm->DrawColorOffset() + base * INT64(vb[1].StrideInBytes))) staticLit = true;
         else vb[1] = { zeroVa, 256, 0 };
         if (!(vm->flexMesh && vm->flexMesh->Vertices(vb[2]) && OffsetView(vb[2], vm->flexOffset + base * INT64(vb[2].StrideInBytes)))) vb[2] = { zeroVa, 256, 0 };
+        if (Stopped()) return;   // a colour or flex mesh not on the GPU yet: the run is dropped
         vb[3] = { zeroVa, 256, 0 };
         vb[4] = vertexIdView;
         if (!OffsetView(vb[4], (base - mesh->DrawVertexIdBase()) * INT64(vb[4].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }

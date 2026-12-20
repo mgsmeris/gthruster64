@@ -453,7 +453,11 @@ public:
         Mesh* vm = vertexOverride ? vertexOverride : this;
         Mesh* im = indexOverride ? indexOverride : this;
         if (!vm->Vertices(v)) return false;
-        if (!im->Indices(i)) i = D3D12_INDEX_BUFFER_VIEW{};
+        if (!im->Indices(i))
+        {
+            if (InRun() && t_run->hazard) return false;   // indices not on the GPU yet: the run is dropped
+            i = D3D12_INDEX_BUFFER_VIEW{};
+        }
         return true;
     }
     bool Vertices(D3D12_VERTEX_BUFFER_VIEW& v)
@@ -467,7 +471,7 @@ public:
             v = { batchV, UINT(vertexCount * stride), UINT(stride) };
             return true;
         }
-        Sync();
+        if (!Sync()) return false;
         v = { gpuV.res->GetGPUVirtualAddress(), UINT(gpuV.size), UINT(stride) };
         return true;
     }
@@ -487,17 +491,19 @@ public:
             i = { batchI, UINT(indexCount * 2), DXGI_FORMAT_R16_UINT };
             return true;
         }
-        Sync();
+        if (!Sync()) return false;
         i = { gpuI.res->GetGPUVirtualAddress(), UINT(gpuI.size), DXGI_FORMAT_R16_UINT };
         return true;
     }
     // Static data written since the last draw goes to the GPU.
-    void Sync()
+    // False in a parallel run when the mesh has data not yet on the GPU (a mesh filled since it was last drawn, often one never
+    // drawn and so with no buffer yet): uploading is the render thread's, so the run is dropped and the draw must not go on.
+    bool Sync()
     {
         if (InRun())
         {
-            if ((dirtyV && !vtx.empty()) || (dirtyI && !idx.empty())) RunHazard("a static mesh written");
-            return;
+            if ((dirtyV && !vtx.empty()) || (dirtyI && !idx.empty())) return RunHazard("a static mesh written"), false;
+            return true;
         }
         if (dirtyV && !vtx.empty())
         {
@@ -514,6 +520,7 @@ public:
             if (dirtyI1 > dirtyI0) UploadToBuffer(gpuI, dirtyI0, idx.data() + dirtyI0, dirtyI1 - dirtyI0);
             dirtyI = false; dirtyI0 = ~0u; dirtyI1 = 0;
         }
+        return true;
     }
 
     static ID3D12Device* s_dev;
