@@ -101,6 +101,8 @@ ITexture* TextureStack::createRenderTarget(const char* name, const char* group, 
 void TextureStack::onBackBufferResized(int width, int height) { impl_->system->onBackBufferResized(width, height); }
 
 void TextureStack::setPicmip(int picmip) { impl_->system->setPicmip(picmip); }
+bool TextureStack::replacementsReady() const { return impl_->system->replacementsReady(); }
+void TextureStack::applyReplacements() { impl_->system->applyReplacements(); }
 
 size_t TextureStack::textureCount() const {
     const g64tex::TextureStats stats = impl_->system->stats();

@@ -3,6 +3,7 @@
 // Usage: matsystemtest <mode> [bin dir]   mode 0 immediate, 1 queued inline, 2 queued threaded (the DLL reads it from the environment).
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -26,6 +27,7 @@
 #include "gmod/imaterialsystem.h"
 #include "gmod/imaterialvar.h"
 #include "morph.h"
+#include "render/textures/gmod_interfaces.h"
 #include "test_files.h"
 
 namespace {
@@ -106,6 +108,71 @@ int measureVtable(HMODULE module, void* object) {
     while (isCode(reinterpret_cast<uintptr_t>(table[count]))) ++count;
     return count;
 }
+
+// ---- settings changed in game
+
+// The longest a settings change may hold the game thread, beyond what a frame costs anyway.
+constexpr double kChangeBudgetMs = 50.0;
+
+double nowMs() {
+    static const double ticksPerMs = [] {
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        return static_cast<double>(frequency.QuadPart) / 1000.0;
+    }();
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return static_cast<double>(counter.QuadPart) / ticksPerMs;
+}
+
+// Wall and floor materials of the HL2 packs, so that a change works on a set of the size a map holds.
+std::vector<std::string> gameWallMaterials() {
+    std::vector<std::string> names;
+    for (const char* pattern : {"brick/brickwall%03d%c", "brick/brickfloor%03d%c", "concrete/concretewall%03d%c", "concrete/concretefloor%03d%c",
+                                "concrete/concreteceiling%03d%c", "metal/metalwall%03d%c", "metal/metalfloor%03d%c", "metal/metaldoor%03d%c",
+                                "wood/woodwall%03d%c", "wood/woodfloor%03d%c", "plaster/plasterwall%03d%c", "tile/tilefloor%03d%c", "tile/tilewall%03d%c",
+                                "stone/stonewall%03d%c", "stone/stonefloor%03d%c", "nature/rockwall%03d%c"})
+        for (int number = 1; number <= 99; ++number)
+            for (char letter = 'a'; letter <= 'f'; ++letter) {
+                char name[64];
+                std::snprintf(name, sizeof name, pattern, number, letter);
+                if (g_files.SizeByName(("materials/" + std::string(name) + ".vmt").c_str(), nullptr)) names.push_back(name);
+            }
+    return names;
+}
+
+// The width the material's base texture has on the GPU now; 0 without one.
+int baseTextureWidth(g64ms::IMaterial* material) {
+    bool found = false;
+    g64ms::IMaterialVar* var = material->FindVar("$basetexture", &found, false);
+    if (!found || var->type() != g64ms::MATERIAL_VAR_TYPE_TEXTURE || !var->GetTextureValue()) return 0;
+    return reinterpret_cast<g64tex::gmod::ITexture*>(var->GetTextureValue())->GetActualWidth();
+}
+
+struct SettingChange {
+    const char* what;
+    void (*change)(MaterialSystem_Config_t& config);
+};
+
+void toggle(MaterialSystem_Config_t& config, unsigned flag) { config.SetFlag(flag, (config.m_Flags & flag) == 0); }
+
+// What the Video and Advanced video options pages change, as the engine hands it to OverrideConfig. Each is applied and then taken back.
+const SettingChange kSettingChanges[] = {
+    {"texture detail (mat_picmip +2)", [](MaterialSystem_Config_t& c) { c.skipMipLevels += 2; }},
+    {"filtering mode (mat_forceaniso 16)", [](MaterialSystem_Config_t& c) { c.m_nForceAnisotropicLevel = 16; }},
+    {"filtering mode (mat_trilinear)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_FORCE_TRILINEAR); }},
+    {"HDR (mat_hdr_level)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_ENABLE_HDR); }},
+    {"shader detail (mat_reducefillrate)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_REDUCE_FILLRATE); }},
+    {"specularity (mat_specular)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_DISABLE_SPECULAR); }},
+    {"bump mapping (mat_bumpmap)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_DISABLE_BUMPMAP); }},
+    {"antialiasing (mat_antialias 4)", [](MaterialSystem_Config_t& c) { c.m_nAASamples = 4; }},
+    {"wait for vertical sync (mat_vsync)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_NO_WAIT_FOR_VSYNC); }},
+    {"motion blur (mat_motion_blur_enabled)", [](MaterialSystem_Config_t& c) { c.m_bMotionBlur = !c.m_bMotionBlur; }},
+    {"resolution (640x480 to 800x600)", [](MaterialSystem_Config_t& c) {
+         c.m_VideoMode.m_Width = 800;
+         c.m_VideoMode.m_Height = 600;
+     }},
+};
 
 }   // namespace
 
@@ -369,6 +436,110 @@ int main(int argc, char** argv) {
             system->EndLightmapAllocation();
         }
         check(createInterface("ShaderDLL004", nullptr) != nullptr, "ShaderDLL004 is served");
+    }
+
+    // Each setting of the video options pages as the engine applies it: OverrideConfig on the game thread, then the frames after it (a new
+    // video mode is applied in SwapBuffers, rebuilt materials and textures finish in the background). Neither the call nor any of the
+    // frames after it may hold the game thread longer than kChangeBudgetMs beyond what a frame costs anyway.
+    std::printf("settings changed in game\n");
+    {
+        std::vector<g64ms::IMaterial*> walls;
+        for (const std::string& name : gameWallMaterials()) {
+            g64ms::IMaterial* wall = system->FindMaterial(name.c_str(), "World textures", true, nullptr);
+            if (!wall || wall->IsErrorMaterial()) continue;
+            wall->IncrementReferenceCount();
+            walls.push_back(wall);
+        }
+        double started = nowMs();
+        system->CacheUsedMaterials();
+        check(walls.size() >= 200, "the material set: wall materials of the game's packs",
+              std::to_string(walls.size()) + " materials, made in " + std::to_string(static_cast<int>(nowMs() - started)) + " ms");
+
+        const auto drawFrame = [&] {
+            const double frameStart = nowMs();
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, 256, 256);
+            ctx->ClearColor4ub(10, 20, 30, 255);
+            ctx->ClearBuffers(true, true, false);
+            ctx->DrawScreenSpaceQuad(material);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            return nowMs() - frameStart;
+        };
+        // The textures stream in; the frame cost is measured once they are resident.
+        for (started = nowMs(); nowMs() - started < 3000.0;) drawFrame();
+        std::vector<double> frames;
+        for (int frame = 0; frame < 30; ++frame) frames.push_back(drawFrame());
+        std::sort(frames.begin(), frames.end());
+        const double frameMs = frames[frames.size() / 2];
+
+        g64ms::IMaterial* sample = nullptr;
+        for (g64ms::IMaterial* wall : walls)
+            if (baseTextureWidth(wall) >= 256) {
+                sample = wall;
+                break;
+            }
+        const int sampleWidth = sample ? baseTextureWidth(sample) : 0;
+        // Frames are drawn until the sample's texture is `width` texels wide (the textures read again for a new texture detail are
+        // in place), for five seconds at most.
+        struct RestreamWait {
+            int width;
+            double elapsedMs;
+            double worstFrameMs;
+        };
+        const auto waitForWidth = [&](int width) {
+            RestreamWait wait{baseTextureWidth(sample), 0.0, 0.0};
+            const double waitStart = nowMs();
+            while (wait.width != width && nowMs() - waitStart < 5000.0) {
+                wait.worstFrameMs = (std::max)(wait.worstFrameMs, drawFrame());
+                wait.width = baseTextureWidth(sample);
+            }
+            wait.elapsedMs = nowMs() - waitStart;
+            return wait;
+        };
+
+        constexpr int kFramesAfterChange = 5;
+        const auto timeChange = [&](const MaterialSystem_Config_t& next, double& callMs, double& worstFrameMs) {
+            const double callStart = nowMs();
+            system->OverrideConfig(next, false);
+            callMs = nowMs() - callStart;
+            worstFrameMs = 0.0;
+            for (int frame = 0; frame < kFramesAfterChange; ++frame) worstFrameMs = (std::max)(worstFrameMs, drawFrame());
+        };
+        std::printf("  %-40s %10s %12s %10s %12s   (a frame costs %.1f ms)\n", "setting", "call ms", "frame ms", "back ms", "frame ms", frameMs);
+        for (const SettingChange& setting : kSettingChanges) {
+            const MaterialSystem_Config_t before = system->GetCurrentConfigForVideoCard();
+            MaterialSystem_Config_t changed = before;
+            setting.change(changed);
+            double callMs, frameAfterMs, backMs, frameBackMs;
+            timeChange(changed, callMs, frameAfterMs);
+            if (sample && changed.skipMipLevels != before.skipMipLevels) {
+                // The resident textures follow the new texture detail in the background.
+                const RestreamWait wait = waitForWidth(sampleWidth >> 2);
+                check(wait.width == sampleWidth >> 2, "the loaded textures are streamed again at the new texture detail",
+                      std::to_string(sampleWidth) + " to " + std::to_string(wait.width) + " texels wide in " + std::to_string(static_cast<int>(wait.elapsedMs)) +
+                          " ms, the worst frame meanwhile " + std::to_string(static_cast<int>(wait.worstFrameMs)) + " ms");
+                check(wait.worstFrameMs - frameMs <= kChangeBudgetMs, "and the frame that puts them in place stays within the budget");
+            }
+            timeChange(before, backMs, frameBackMs);
+            std::printf("  %-40s %10.1f %12.1f %10.1f %12.1f\n", setting.what, callMs, frameAfterMs, backMs, frameBackMs);
+            const double worst = (std::max)((std::max)(callMs, backMs), (std::max)(frameAfterMs, frameBackMs) - frameMs);
+            check(worst <= kChangeBudgetMs, setting.what, "holds the game thread " + std::to_string(static_cast<int>(worst)) + " ms at most");
+        }
+        if (sample) {
+            const RestreamWait wait = waitForWidth(sampleWidth);
+            check(wait.width == sampleWidth, "and back at full detail when it is taken back",
+                  std::to_string(wait.width) + " texels wide in " + std::to_string(static_cast<int>(wait.elapsedMs)) + " ms, the worst frame meanwhile " +
+                      std::to_string(static_cast<int>(wait.worstFrameMs)) + " ms");
+            check(wait.worstFrameMs - frameMs <= kChangeBudgetMs, "and the frame that puts them back stays within the budget");
+        }
+        for (g64ms::IMaterial* wall : walls) wall->DecrementReferenceCount();
+        system->Flush(true);
     }
 
     std::printf("stub\n");

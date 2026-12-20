@@ -47,7 +47,12 @@ public:
     ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);
     // The back buffer changed size: render targets that follow it are made again.
     void onBackBufferResized(int width, int height);
+    // A new texture detail: the loaded textures it changes are read again in the background (TextureSystem::setPicmip).
     void setPicmip(int picmip);
+    // True when the textures read again for a new picmip are all ready to take their place.
+    bool replacementsReady() const;
+    // Puts them in place. Only with the render thread idle: it reads the textures while it draws.
+    void applyReplacements();
     // Number of file textures the library finished loading, including the ones that failed.
     size_t textureCount() const;
     // Waits until every started load has been uploaded and published; false on timeout.
