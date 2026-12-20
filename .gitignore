@@ -30,3 +30,4 @@ native/native.vcxproj
 
 # Left behind by an IDE that still has the old project path open
 gthruster64/
+third_party/nvidia-dlss/
