@@ -43,6 +43,7 @@
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
+#include "glyphlookup.h"
 #include "lightcache.h"
 #include "propambient.h"
 #include "lightstyles.h"
@@ -2030,6 +2031,31 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     Log("displacement shadows: finished vertices kept per decal until its fragments or shadow change");
 }
 
+// Glyph lookups (glyphlookup.h): cached character widths and glyphs answered without the stock per-character tree searches.
+static unsigned char* g_glyphLookupAt;   // vguimatsurface base while installed
+
+static void InstallGlyphLookupOnce()   // game thread, between frames: no text is being drawn
+{
+    static bool tried;
+    if (tried || !OptionOn("vgui_glyph_lookup")) return;
+    tried = true;
+    auto surface = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vguimatsurface.dll"));
+    const char* why = surface ? glyphlookup::CheckSite(surface) : "vguimatsurface.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(surface, 64);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !glyphlookup::HookSite(surface, mem)) why = "could not unprotect the glyph lookup entries";
+    if (why) { Log("glyph lookups: not rewritten (%s)", why); return; }
+    g_glyphLookupAt = surface;
+    Log("glyph lookups: cached character widths and glyphs answered inline (same trees, same results)");
+}
+
+static void RemoveGlyphLookup()
+{
+    if (!g_glyphLookupAt) return;
+    glyphlookup::Unhook(g_glyphLookupAt);
+    g_glyphLookupAt = nullptr;
+}
+
 static unsigned char* g_lightCacheAt;   // engine base while installed
 
 static void InstallLightCacheOnce()   // game thread, between frames: no light cache entry is being built
@@ -2471,6 +2497,7 @@ static void RunTasks(lua_State* main)
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
+        InstallGlyphLookupOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallPropAmbientOnce();
@@ -2495,7 +2522,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2531,6 +2558,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
+        InstallGlyphLookupOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallPropAmbientOnce();
@@ -3103,6 +3131,7 @@ R"(  |___/)",
         { g_ikGuardAt != nullptr, "IK lock check",           "bad IK data of a model cannot crash bone setup" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_modelRefreshAt != nullptr, "model refresh", "addon mounts reload only the entities that need it" },
+        { g_glyphLookupAt != nullptr, "glyph lookups", "cached text characters answered inline" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },

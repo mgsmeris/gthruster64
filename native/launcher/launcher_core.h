@@ -626,6 +626,7 @@ inline const std::vector<Feature>& Features()
         { "render_thread", {}, L"Render thread", L"draw calls run on their own thread", Group::Materials, true },
         { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
+        { "vgui_glyph_lookup", {}, L"Faster text drawing", L"font cache searches inline; untested", Group::Materials, false },
 
         { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
         { "gfx_aniso", { "gfx_mip_bias" }, L"Sharper textures", L"16x anisotropic filtering and finer mip levels", Group::Renderer, false },

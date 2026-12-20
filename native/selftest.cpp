@@ -1627,6 +1627,259 @@ static bool TestModelRefresh()
     return bad == 0;
 }
 
+#include "glyphlookup.h"
+#include <algorithm>
+#include <random>
+// Glyph lookups: the installed vguimatsurface.dll is loaded and its own text functions run on
+// fake fonts and caches, before and after the rewrite: CWin32Font::GetCharABCWidths (98B20) for
+// every cached character, also through the trampoline, and GetTextureForChar (DEC0) for every
+// cached glyph in all three draw types, with the font manager's amalgam table pointed at fake
+// fonts (one of them additive). Outputs must match. Misses, which go on to GDI and the material
+// system, are checked on the walks alone against the stock loop rebuilt from the module's own
+// less functions and node accessors (also with a less function that is not the stock one), and
+// the cases the fast path hands on (a glyph not rendered yet, a character not cached, a bitmap
+// font) against a recording stand-in for GetTextureForChars. Characters are looked up in a
+// shuffled order, as text asks for them. Then the time per character before and after.
+namespace fakeglyph
+{
+constexpr size_t AbcTree = 0x40, CacheTree = 0xC00, CachePages = 0xC28;
+constexpr int AbcChars = 200, Glyphs = 3000, Fonts = 3;
+
+// A CUtlRBTree<T, unsigned short> laid out as the module reads it, balanced by construction (the searches do not
+// read the colours). `fill(node, i)` writes the element of the i-th key in order.
+template <class Fill>
+static void BuildTree(char* tree, void* less, std::vector<char>& nodes, size_t nodeSize, int count, Fill fill)
+{
+    nodes.assign(size_t(count) * nodeSize, 0);
+    auto link = [&](int i, size_t at) -> uint16_t& { return *reinterpret_cast<uint16_t*>(nodes.data() + size_t(i) * nodeSize + at); };
+    auto build = [&](auto& self, int lo, int hi, int parent) -> uint16_t {
+        if (lo > hi) return 0xFFFF;
+        const int mid = (lo + hi) / 2;
+        fill(nodes.data() + size_t(mid) * nodeSize, mid);
+        link(mid, 4) = static_cast<uint16_t>(parent);
+        link(mid, 0) = self(self, lo, mid - 1, mid);
+        link(mid, 2) = self(self, mid + 1, hi, mid);
+        return static_cast<uint16_t>(mid);
+    };
+    *reinterpret_cast<void**>(tree + glyphlookup::TreeLess) = less;
+    *reinterpret_cast<char**>(tree + glyphlookup::TreeNodes) = nodes.data();
+    *reinterpret_cast<int*>(tree + 0x10) = count;                                         // nodes allocated
+    *reinterpret_cast<uint16_t*>(tree + glyphlookup::TreeRoot) = build(build, 0, count - 1, 0xFFFF);
+    *reinterpret_cast<uint16_t*>(tree + 0x1A) = static_cast<uint16_t>(count);
+    *reinterpret_cast<uint16_t*>(tree + 0x1C) = 0xFFFF;                                  // no free node
+    *reinterpret_cast<uint16_t*>(tree + 0x1E) = static_cast<uint16_t>(count - 1);       // last allocated
+}
+
+struct FakeFont { void** vtable; int flags; };
+static int Flags(const FakeFont* font) { return font->flags; }
+static void* g_fontVt[16];
+static int g_handedOn;
+static bool HandOn(char*, int, int, const wchar_t*, int*, float**, int) { g_handedOn++; return false; }
+}
+
+static bool TestGlyphLookup()
+{
+    using namespace fakeglyph;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: glyph lookups: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto mod = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\vguimatsurface.dll"));
+    SetDllDirectoryW(nullptr);
+    expect(mod != nullptr, "installed vguimatsurface.dll loads");
+    if (!mod) { printf("glyph lookups: FAILED\n"); return false; }
+    const char* why = glyphlookup::CheckSite(mod);
+    expect(!why, why ? why : "");
+    if (why) { printf("glyph lookups: FAILED\n"); return false; }
+    glyphlookup::g_abcLess = reinterpret_cast<glyphlookup::LessFn>(mod + glyphlookup::RvaAbcLess);
+    glyphlookup::g_glyphLess = reinterpret_cast<glyphlookup::LessFn>(mod + glyphlookup::RvaGlyphLess);
+    std::mt19937 rng(18);
+
+    // Width cache: characters spread over the BMP, each with its own a, b, c.
+    std::vector<uint16_t> chars;
+    while (chars.size() < AbcChars)
+    {
+        uint16_t ch = static_cast<uint16_t>(rng() % 0xFFFE);
+        if (std::find(chars.begin(), chars.end(), ch) == chars.end()) chars.push_back(ch);
+    }
+    std::sort(chars.begin(), chars.end());
+    alignas(16) static char font[0x100];
+    std::vector<char> abcNodes;
+    BuildTree(font + AbcTree, mod + glyphlookup::RvaAbcLess, abcNodes, glyphlookup::AbcNodeSize, AbcChars, [&](char* node, int i) {
+        *reinterpret_cast<uint16_t*>(node + 8) = chars[i];
+        *reinterpret_cast<int16_t*>(node + 0xA) = static_cast<int16_t>(i * 3 - 250);   // b
+        node[0xC] = static_cast<char>(i - 100);                                       // a
+        node[0xD] = static_cast<char>(50 - i);                                        // c
+    });
+
+    // Glyph cache: (font, character) pairs over three fonts, each with a page and texture coordinates.
+    struct GlyphKey { uint32_t font; uint16_t ch; };
+    std::vector<GlyphKey> glyphs;
+    for (int f = 1; f <= Fonts; f++)
+        for (int i = 0; i < Glyphs / Fonts; i++) glyphs.push_back({ uint32_t(f), static_cast<uint16_t>(32 + i * 7) });
+    static char cache[0x1000];
+    std::vector<char> glyphNodes;
+    BuildTree(cache + CacheTree, mod + glyphlookup::RvaGlyphLess, glyphNodes, glyphlookup::GlyphNodeSize, Glyphs, [&](char* node, int i) {
+        *reinterpret_cast<uint32_t*>(node + 8) = glyphs[i].font;
+        *reinterpret_cast<uint16_t*>(node + 0xC) = glyphs[i].ch;
+        *reinterpret_cast<int*>(node + 0x10) = i % 16;                                // page
+        float* uv = reinterpret_cast<float*>(node + 0x14);
+        uv[0] = i * 0.001f; uv[1] = 0.5f; uv[2] = uv[0] + 0.01f; uv[3] = 0.75f;
+    });
+    static int16_t pages[16 * 8];
+    for (int i = 0; i < 16 * 8; i++) pages[i] = static_cast<int16_t>(1000 + i);
+    *reinterpret_cast<int16_t**>(cache + CachePages) = pages;
+
+    // The font manager's amalgams: font handles 1-3, each one range over the whole BMP to a fake font of its own; font 2
+    // is additive (flag 100h), none is a bitmap font (flag 800h).
+    g_fontVt[0x50 / 8] = reinterpret_cast<void*>(&Flags);
+    struct Range { int min, max; FakeFont* font; };
+    static FakeFont fakeFonts[Fonts + 1];
+    static Range ranges[Fonts + 1];
+    static char amalgams[(Fonts + 1) * 0x48];
+    for (int f = 0; f <= Fonts; f++)
+    {
+        fakeFonts[f] = { g_fontVt, f == 2 ? 0x100 : 0 };
+        ranges[f] = { 0, 0xFFFF, &fakeFonts[f] };
+        *reinterpret_cast<Range**>(amalgams + f * 0x48) = &ranges[f];
+        *reinterpret_cast<int*>(amalgams + f * 0x48 + 0x10) = 1;
+    }
+    char* manager = reinterpret_cast<char* (*)()>(mod + 0x974A0)();
+    char savedManager[0x18];
+    memcpy(savedManager, manager, sizeof savedManager);
+    *reinterpret_cast<char**>(manager) = amalgams;
+    *reinterpret_cast<int*>(manager + 0x10) = Fonts + 1;
+
+    using AbcFn = void (*)(void*, int, int*, int*, int*);
+    using GlyphFn = bool (*)(void*, int, int, wchar_t, int*, float**);
+    const auto abc = reinterpret_cast<AbcFn>(mod + 0x98B20);
+    const auto glyph = reinterpret_cast<GlyphFn>(mod + 0xDEC0);
+    std::vector<uint16_t> charOrder = chars;
+    std::vector<GlyphKey> glyphOrder = glyphs;
+    std::shuffle(charOrder.begin(), charOrder.end(), rng);
+    std::shuffle(glyphOrder.begin(), glyphOrder.end(), rng);
+    auto runAbc = [&](std::vector<int>& out) {
+        out.clear();
+        for (uint16_t ch : charOrder) { int a = 7, b = 7, c = 7; abc(font, ch, &a, &b, &c); out.insert(out.end(), { a, b, c }); }
+    };
+    auto runGlyphs = [&](std::vector<intptr_t>& out) {
+        out.clear();
+        for (int type = 0; type <= 2; type++)
+            for (const GlyphKey& k : glyphOrder)
+            {
+                int id = -1; float* uv = nullptr;
+                const bool ok = glyph(cache, int(k.font), type, static_cast<wchar_t>(k.ch), &id, &uv);
+                out.insert(out.end(), { intptr_t(ok), intptr_t(id), reinterpret_cast<intptr_t>(uv) });
+            }
+    };
+    std::vector<int> abcStock, abcNew;
+    std::vector<intptr_t> glyphStock, glyphNew;
+    runAbc(abcStock);
+    runGlyphs(glyphStock);
+
+    // The walks alone, hits and misses, against the stock loop built from the module's less functions and node accessors.
+    using Links = const uint16_t* (*)(const char* tree, uint16_t index);
+    auto stockFind = [](const char* tree, const void* key, size_t nodeSize, Links links) {
+        const auto less = *reinterpret_cast<const glyphlookup::LessFn*>(tree);
+        uint16_t i = *reinterpret_cast<const uint16_t*>(tree + glyphlookup::TreeRoot);
+        while (i != 0xFFFF)
+        {
+            const char* element = *reinterpret_cast<char* const*>(tree + 8) + size_t(i) * nodeSize + 8;
+            if (less(key, element)) i = links(tree, i)[0];
+            else if (less(element, key)) i = links(tree, i)[1];
+            else break;
+        }
+        return i;
+    };
+    const auto abcLinks = reinterpret_cast<Links>(mod + 0x99770), glyphLinks = reinterpret_cast<Links>(mod + 0xF340);
+    int walks = 0, walksSame = 0, misses = 0;
+    for (int k = 0; k < 0x10000; k += 3)
+    {
+        const uint32_t key[2] = { uint32_t(k), 0 };
+        const uint16_t want = stockFind(font + AbcTree, key, glyphlookup::AbcNodeSize, abcLinks);
+        walks++; walksSame += glyphlookup::FindAbc(key, font + AbcTree) == want; misses += want == 0xFFFF;
+    }
+    for (uint32_t f = 0; f <= Fonts + 1; f++)
+        for (int ch = 0; ch < 0x5400; ch += 5)
+        {
+            const uint32_t key[2] = { f, uint32_t(ch) };
+            const uint16_t want = stockFind(cache + CacheTree, key, glyphlookup::GlyphNodeSize, glyphLinks);
+            walks++; walksSame += glyphlookup::FindGlyph(key, cache + CacheTree) == want; misses += want == 0xFFFF;
+        }
+    // Another less function (characters in falling order) takes the generic walk.
+    static char reversed[0x40];
+    std::vector<char> reversedNodes;
+    const glyphlookup::LessFn falling = [](const void* a, const void* b) {
+        return *static_cast<const uint16_t*>(a) > *static_cast<const uint16_t*>(b);
+    };
+    BuildTree(reversed, reinterpret_cast<void*>(falling), reversedNodes, glyphlookup::AbcNodeSize, AbcChars,
+              [&](char* node, int i) { *reinterpret_cast<uint16_t*>(node + 8) = chars[AbcChars - 1 - i]; });
+    for (int k = 0; k < 0x10000; k += 7)
+    {
+        const uint32_t key[2] = { uint32_t(k), 0 };
+        walks++; walksSame += glyphlookup::FindAbc(key, reversed) == stockFind(reversed, key, glyphlookup::AbcNodeSize, abcLinks);
+    }
+    expect(walksSame == walks && misses > 0, "the walks find the same node as the stock loop, and none where it finds none");
+
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    auto perCall = [&](auto run, auto& out, size_t calls) {
+        constexpr int Rounds = 200;
+        QueryPerformanceCounter(&a);
+        for (int r = 0; r < Rounds; r++) run(out);
+        QueryPerformanceCounter(&b);
+        return double(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / (double(Rounds) * calls);
+    };
+    const double abcBefore = perCall(runAbc, abcNew, chars.size()), glyphBefore = perCall(runGlyphs, glyphNew, 3 * glyphs.size());
+
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(mod) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(mod); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem && glyphlookup::HookSite(mod, mem), "the width loop and the glyph entry are rewritten");
+    expect(glyphlookup::CheckSite(mod) != nullptr, "a rewritten module is not rewritten again");
+    runAbc(abcNew);
+    runGlyphs(glyphNew);
+    expect(abcNew == abcStock, "every character's a, b and c are the stock function's");
+    expect(glyphNew == glyphStock, "every glyph's result, texture id and coordinates pointer are the stock function's, in all draw types");
+    bool trampolineSame = true;
+    for (size_t i = 0; i < charOrder.size(); i++)
+    {
+        int a = 7, b = 7, c = 7;
+        glyphlookup::g_abc(font, charOrder[i], &a, &b, &c);
+        trampolineSame &= a == abcStock[3 * i] && b == abcStock[3 * i + 1] && c == abcStock[3 * i + 2];
+    }
+    expect(trampolineSame, "the stock GetCharABCWidths runs through the trampoline");
+    const double abcAfter = perCall(runAbc, abcNew, chars.size()), glyphAfter = perCall(runGlyphs, glyphNew, 3 * glyphs.size());
+
+    // What the fast path hands to GetTextureForChars, seen through a stand-in that counts.
+    glyphlookup::g_glyphs = &HandOn;
+    auto handedOn = [&](int fontHandle, wchar_t ch) {
+        int id = -1; float* uv = nullptr;
+        const int before = g_handedOn;
+        glyph(cache, fontHandle, 1, ch, &id, &uv);
+        return g_handedOn == before + 1;
+    };
+    float* firstUv = reinterpret_cast<float*>(glyphNodes.data() + 0x14);
+    const float kept[2] = { firstUv[2], firstUv[3] };
+    bool handOn = !handedOn(int(glyphs[1].font), wchar_t(glyphs[1].ch));            // a rendered glyph is answered
+    handOn &= handedOn(1, wchar_t(31));                                             // not cached
+    firstUv[2] = 0.0f; firstUv[3] = std::numeric_limits<float>::quiet_NaN();
+    handOn &= handedOn(int(glyphs[0].font), wchar_t(glyphs[0].ch));                 // not rendered yet
+    firstUv[2] = kept[0]; firstUv[3] = kept[1];
+    fakeFonts[3].flags = 0x800;
+    handOn &= handedOn(3, wchar_t(glyphs.back().ch));                               // a bitmap font
+    fakeFonts[3].flags = 0;
+    glyphlookup::g_glyphs = reinterpret_cast<glyphlookup::GlyphsFn>(mod + glyphlookup::RvaGlyphs);
+    expect(handOn, "glyphs not cached, not rendered or of a bitmap font go to GetTextureForChars");
+
+    expect(glyphlookup::Unhook(mod) && !glyphlookup::CheckSite(mod), "removal restores the original bytes");
+    runGlyphs(glyphNew);
+    expect(glyphNew == glyphStock, "the restored function gives the same results");
+    memcpy(manager, savedManager, sizeof savedManager);
+    printf("glyph lookups: %s (%d chars, %d glyphs, %d/%d walks match; width %.0f -> %.0f ns, glyph %.0f -> %.0f ns per character)\n",
+           bad ? "FAILED" : "same results as the stock code", AbcChars, Glyphs, walksSame, walks, abcBefore, abcAfter, glyphBefore, glyphAfter);
+    return bad == 0;
+}
+
 #include "loadscreen.h"
 #include "loadprof.h"
 #include "readahead.h"
@@ -3771,6 +4024,7 @@ int wmain(int argc, wchar_t** argv)
     if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
     if (argc == 3 && !wcscmp(argv[2], L"--dispshadow")) return TestDispShadow() ? 0 : 1;  // the displacement shadow step and its cache alone
     if (argc == 3 && !wcscmp(argv[2], L"--modelrefresh")) return TestModelRefresh() ? 0 : 1;
+    if (argc == 3 && !wcscmp(argv[2], L"--glyphs")) return TestGlyphLookup() ? 0 : 1;    // the glyph search rewrite alone
 
     bool vprofOk = TestVprofRec();   // before the module is loaded: it switches the profiler on
 
@@ -3860,7 +4114,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones() & TestIkGuard() & TestModelRefresh();
-    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
+    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestGlyphLookup() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
     bool loadOk = TestLoadScreen() & TestLoadBar() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();

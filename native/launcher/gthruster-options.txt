@@ -21,6 +21,9 @@ disp_shadows=1
 # disp_shadow_cache: with disp_shadows=1, the finished vertices of a displacement shadow are kept until its fragments or shadow change (static shadows, most in the 3D skybox, are copied instead of rebuilt each frame); tested offline
 disp_shadow_cache=0
 material_cache=1
+# vgui_glyph_lookup: text drawing finds each character's width and glyph in the font caches with an inline tree search
+# (vguimatsurface.dll, same results). Tested offline only
+vgui_glyph_lookup=0
 # jit_coverage: with lua_vm=1, more GMod Lua compiled (docs/luajit-swap.md, "JIT coverage"); tested offline
 jit_coverage=1
 # lua_pairs_order: with lua_vm=1, pairs() gives string keys in the order of the game's own Lua VM, the same in every start (docs/luajit-swap.md, "The order of pairs()")
