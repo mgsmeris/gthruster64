@@ -145,13 +145,15 @@ void ContextStream::setShadow(const ShadowState* shadow) {
         return;
     }
     if (!shadow->hasFlashlightState) return;
-    FlashlightState_t state;
-    // GMod's state is the SDK's with fields appended; the material system reads the SDK's part.
+    // GMod's state is the SDK's with fields appended, and the material system and the shader API take all of it: the whole
+    // buffer is passed, not an SDK-sized copy.
     static_assert(sizeof(FlashlightState_t) <= kFlashlightStateBytes);
-    std::memcpy(&state, shadow->flashlightState, sizeof state);
+    alignas(16) unsigned char state[kFlashlightStateBytes];
+    std::memcpy(state, shadow->flashlightState, sizeof state);
     VMatrix worldToTexture;
     std::memcpy(&worldToTexture, shadow->worldToTexture, sizeof shadow->worldToTexture);
-    context_.SetFlashlightStateEx(state, worldToTexture, static_cast<g64ms::ITexture*>(shadow->depthTexture));
+    context_.SetFlashlightStateEx(*reinterpret_cast<const FlashlightState_t*>(state), worldToTexture,
+                                  static_cast<g64ms::ITexture*>(shadow->depthTexture));
     context_.SetFlashlightMode(true);
     flashlightOn_ = true;
 }

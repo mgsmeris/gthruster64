@@ -762,14 +762,19 @@ void QueuedRenderContext::SetFlashlightMode(bool enable) {
     record(&RenderContext::SetFlashlightMode, enable);
 }
 bool QueuedRenderContext::GetFlashlightMode() const { return flashlightMode_; }
+// The state is GMod's 0x98 bytes (GModFlashlightState), copied whole: the SDK type is 0x88, and the shader API reads all of it.
 void QueuedRenderContext::SetFlashlightState(const FlashlightState_t& state, const ::VMatrix& worldToTexture) {
     keepTexture(reinterpret_cast<ITexture*>(state.m_pSpotlightTexture));
-    record(&RenderContext::SetFlashlightState, state, worldToTexture);
+    GModFlashlightState whole;
+    std::memcpy(whole.bytes, &state, sizeof whole.bytes);
+    record(&RenderContext::setFlashlightState, whole, worldToTexture, static_cast<ITexture*>(nullptr));
 }
 void QueuedRenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const ::VMatrix& worldToTexture, ITexture* depthTexture) {
     keepTexture(reinterpret_cast<ITexture*>(state.m_pSpotlightTexture));
     keepTexture(depthTexture);
-    record(&RenderContext::SetFlashlightStateEx, state, worldToTexture, depthTexture);
+    GModFlashlightState whole;
+    std::memcpy(whole.bytes, &state, sizeof whole.bytes);
+    record(&RenderContext::setFlashlightState, whole, worldToTexture, depthTexture);
 }
 // The tone mapping state is the game thread's (ToneMapping, as stock's CMatRenderContextBase keeps it in the queued
 // context); only the scale it arrives at goes to the render thread.

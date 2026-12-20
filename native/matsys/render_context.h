@@ -28,6 +28,14 @@ class IShaderDevice;
 
 namespace g64ms {
 
+// GMod's FlashlightState_t: the SDK's 0x88 bytes with orthographic bounds and flags appended. The engine passes objects of
+// this size and the shader API keeps and returns all of it, so a copy of the state carries every byte, not sizeof(FlashlightState_t).
+struct GModFlashlightState {
+    static constexpr size_t kBytes = 0x98;
+    alignas(16) unsigned char bytes[kBytes];
+};
+static_assert(sizeof(FlashlightState_t) <= GModFlashlightState::kBytes, "FlashlightState_t");
+
 struct RenderContextParts {
     IShaderAPI& api;
     IShaderDevice& device;
@@ -180,6 +188,8 @@ public:
     int OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjectHandle_t) override;
     void SetFlashlightMode(bool bEnable) override;
     void SetFlashlightState(const FlashlightState_t &state, const ::VMatrix &worldToTexture) override;
+    // The queued context's copy of either flashlight state call (GModFlashlightState).
+    void setFlashlightState(const GModFlashlightState &state, const ::VMatrix &worldToTexture, ITexture *depthTexture);
     MaterialHeightClipMode_t GetHeightClipMode() override;
     float ComputePixelDiameterOfSphere(const Vector& vecAbsOrigin, float flRadius) override;
     void EnableUserClipTransformOverride(bool bEnable) override;

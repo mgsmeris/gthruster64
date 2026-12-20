@@ -500,6 +500,11 @@ void RenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const :
     api_.SetFlashlightState(state, worldToTexture);
     unsupported("SetFlashlightStateEx depth texture");
 }
+void RenderContext::setFlashlightState(const GModFlashlightState& state, const ::VMatrix& worldToTexture, ITexture* depthTexture) {
+    const auto& whole = *reinterpret_cast<const FlashlightState_t*>(state.bytes);
+    if (depthTexture) SetFlashlightStateEx(whole, worldToTexture, depthTexture);
+    else SetFlashlightState(whole, worldToTexture);
+}
 void RenderContext::SetShadowDepthBiasFactors(float slopeScaleDepthBias, float depthBias) {
     api_.SetShadowDepthBiasFactors(slopeScaleDepthBias, depthBias);
 }

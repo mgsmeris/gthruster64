@@ -1967,7 +1967,6 @@ public:
     alignas(16) uint8_t flashlight[GModFlashlightBytes] = {};
     VMatrix flashlightWorldToTexture;
     ITexture* flashlightDepth = nullptr;
-    bool flashlightMode = false;
     void SetFlashlightState(const FlashlightState_t& s, const VMatrix& m) override { SetFlashlightStateEx(s, m, nullptr); }
     void SetFlashlightStateEx(const FlashlightState_t& s, const VMatrix& m, ITexture* d) override
     {
@@ -1978,7 +1977,10 @@ public:
     {
         memcpy(&m, &flashlightWorldToTexture, sizeof m); *d = flashlightDepth; return *reinterpret_cast<const FlashlightState_t*>(flashlight);
     }
-    bool InFlashlightMode() const override { return flashlightMode; }
+    // The material system's flashlight pass flag (IMatRenderContext::SetFlashlightMode), asked of its shader util as stock does.
+    // The shaders read it while drawing (CBaseShader::UsingFlashlight): false there runs a flashlight pass's dynamic state as a
+    // plain lit pass, which the pass's additive blend then adds over every model in view.
+    bool InFlashlightMode() const override { IShaderUtil* u = Util(); return u && u->InFlashlightMode(); }
 
     // ---- rendering parameters, tone mapping, depth feathering
     int intParms[MAX_INT_RENDER_PARMS] = {};
