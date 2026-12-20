@@ -127,6 +127,23 @@ public:
         return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso[index]))) || Fail("pipeline not made");
     }
 
+    // The pipelines made so far bound once on a list that is never run: a driver may finish compiling a pipeline only
+    // when it is first bound, which takes tens of milliseconds. A caller that makes the passes off the thread that
+    // records the frames calls this there, so the first frame that uses them does not wait.
+    bool FinishPipelines(ID3D12Device* dev)
+    {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))))
+            return Fail("command list not made");
+        list->SetGraphicsRootSignature(root.Get());
+        for (const auto& p : pso)
+            if (p) list->SetPipelineState(p.Get());
+        list->Close();
+        return true;
+    }
+
     // Sets the heap, the root signature, the viewport and the topology for the passes that follow.
     void Begin(ID3D12GraphicsCommandList* l, ID3D12DescriptorHeap* srvHeap, UINT width, UINT height) const
     {

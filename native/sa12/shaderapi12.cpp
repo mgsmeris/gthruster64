@@ -1022,7 +1022,7 @@ public:
         if (const std::string& why = AaError(render.quality.aa); !why.empty())
         {
             Say("shaderapi12: %s; anti-aliasing (%s) is off", why.c_str(), InfoOf(render.quality.aa).name);
-            render.quality.aa = AaMethod::None;
+            UseAaMethod(AaMethod::None);        // its pictures go with it
         }
     }
     void EndFrameScene()
@@ -1087,15 +1087,16 @@ public:
             if (const char* why = frame.RemakeDepth()) DeviceLost(why, E_OUTOFMEMORY);
         Say("shaderapi12: anti-aliasing: %s", InfoOf(m).name);
     }
-    // The start of a frame: the multisampled targets become the back buffer's, or this frame's jitter is picked.
+    // The start of a frame: the multisampled targets become the back buffer's once they are made, or this frame's jitter is picked.
     void StartAaFrame()
     {
         render.sceneView.valid = false;
         render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, frame.width, frame.height) : Jitter{};
         if (!IsMultisampled(render.quality.aa)) return;
         if (render.msaa.Begin(frame, render.retire, InfoOf(render.quality.aa).samples)) { render.sceneTargetsVersion++; return; }
+        if (render.msaa.Error().empty()) return;      // the targets are being made: this frame is drawn without
         Say("shaderapi12: %s; anti-aliasing (%s) is off", render.msaa.Error().c_str(), InfoOf(render.quality.aa).name);
-        render.quality.aa = AaMethod::None;
+        UseAaMethod(AaMethod::None);
     }
     // The game's own multisampling setting (mat_antialias, through the mode): followed when it changes, so that a
     // method chosen in our settings stays while the game sets other modes.

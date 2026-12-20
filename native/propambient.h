@@ -294,6 +294,8 @@ inline int Rel32(const unsigned char* from, size_t instructionLength, const unsi
 // trampoline into the engine's own 1E04C0 (its first 11 bytes, then a jump to the rest).
 constexpr size_t StubAmbient = 0, StubServe = 16, StubLeaf = 32, StubTrampoline = 48, StubSize = 80;
 
+inline bool Unhook(unsigned char* engine);
+
 inline bool HookSite(unsigned char* engine, unsigned char* stubs)
 {
     g_engine = engine;
@@ -327,13 +329,19 @@ inline bool HookSite(unsigned char* engine, unsigned char* stubs)
     memcpy(entry + 1, &entryRel, 4);
 
     // The leaf step and the call site first: on their own they change nothing the engine can see.
-    return Write(engine + RvaLeafMark, leaf, sizeof leaf) && Write(engine + RvaRayCall, rayCall, sizeof rayCall) &&
-           Write(engine + RvaAmbient, entry, sizeof entry);
+    if (Write(engine + RvaLeafMark, leaf, sizeof leaf) && Write(engine + RvaRayCall, rayCall, sizeof rayCall) &&
+        Write(engine + RvaAmbient, entry, sizeof entry))
+        return true;
+    Unhook(engine);         // nothing stays rewritten when the install fails
+    return false;
 }
 
+// Every site back to the engine's bytes (a site that was not rewritten is written with what it holds).
 inline bool Unhook(unsigned char* engine)
 {
-    return Write(engine + RvaAmbient, AmbientEntry, 5) && Write(engine + RvaRayCall, RayCall, sizeof RayCall) &&
-           Write(engine + RvaLeafMark, LeafMark, sizeof LeafMark);
+    const bool entry = Write(engine + RvaAmbient, AmbientEntry, 5);
+    const bool rayCall = Write(engine + RvaRayCall, RayCall, sizeof RayCall);
+    const bool leaf = Write(engine + RvaLeafMark, LeafMark, sizeof LeafMark);
+    return entry && rayCall && leaf;
 }
 }

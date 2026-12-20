@@ -2,6 +2,8 @@
 // base of CMaterialSystem (36 slots, docs/gmod-materialsystem.md); sa12 reaches it through the factory it was
 // connected with, so the layout is forced by it. Not queued: every mesh hook answers "go ahead".
 #pragma once
+#include <atomic>
+
 #include "materialsystem/materialsystem_config.h"
 #include "shaderapi/ishaderutil.h"
 
@@ -84,6 +86,8 @@ public:
 private:
     // Binds the texture of that name (a render target, or a game file loaded on first use).
     void bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
+    // The game file of a standard texture id, held in `slot` once loaded.
+    ITexture* fileTexture(std::atomic<ITexture*>& slot, const char* fileName);
 
     MaterialSystem_Config_t& config_;
     LightmapPages& lightmaps_;
@@ -93,6 +97,7 @@ private:
     const RenderTargetSource* targets_ = nullptr;
     IColorCorrectionSystem* colorCorrection_ = nullptr;
     TextureServices* textures_ = nullptr;
+    std::atomic<ITexture*> shadowNoise_{nullptr}, identityLightwarp_{nullptr};   // TEXTURE_SHADOW_NOISE_2D, TEXTURE_IDENTITY_LIGHTWARP
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;
     intptr_t localCubemap_ = 0;

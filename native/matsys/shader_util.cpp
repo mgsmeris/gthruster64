@@ -117,7 +117,8 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
     }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     if (const char* fileName = standardTextureFile(id)) {
-        bindNamedTexture(sampler, fileName, kOtherGroup);
+        if (ITexture* texture = fileTexture(id == TEXTURE_SHADOW_NOISE_2D ? shadowNoise_ : identityLightwarp_, fileName))
+            if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
         return;
     }
     // The constant textures (white, black, grey, flat normal) and the normalisation cube maps are made by the shader API itself.
@@ -133,6 +134,19 @@ void ShaderUtil::bindNamedTexture(Sampler_t sampler, const char* name, const cha
     if (!textures_) return;
     ITexture* texture = textures_->load(name, group, 0);
     if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
+}
+
+// Loaded on the first bind and kept with one reference: these are bound for every flashlight draw, and a load per bind would
+// take the texture library's lock and a reference each time. Two threads binding first both load; one keeps its reference.
+ITexture* ShaderUtil::fileTexture(std::atomic<ITexture*>& slot, const char* fileName) {
+    if (ITexture* known = slot.load(std::memory_order_acquire)) return known;
+    if (!textures_) return nullptr;
+    ITexture* loaded = textures_->load(fileName, kOtherGroup, 0);
+    if (!loaded) return nullptr;
+    ITexture* first = nullptr;
+    if (slot.compare_exchange_strong(first, loaded, std::memory_order_acq_rel)) return loaded;
+    textures_->release(loaded);
+    return first;
 }
 
 void ShaderUtil::BindStandardVertexTexture(VertexTextureSampler_t sampler, StandardTextureId_t id) {

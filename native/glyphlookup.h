@@ -247,7 +247,10 @@ inline bool HookSite(unsigned char* module, unsigned char* mem)
     JumpIndirect(glyphStub, reinterpret_cast<const void*>(&FastGlyph));
     FlushInstructionCache(GetCurrentProcess(), mem, 64);
     g_abc = reinterpret_cast<AbcFn>(trampoline);
-    return JumpFrom(module + RvaAbc, abcStub) && JumpFrom(module + RvaGlyphEntry, glyphStub);
+    if (!JumpFrom(module + RvaAbc, abcStub)) return false;
+    if (JumpFrom(module + RvaGlyphEntry, glyphStub)) return true;
+    Write(module + RvaAbc, AbcEntry, sizeof AbcEntry);     // nothing stays rewritten when the install fails
+    return false;
 }
 
 inline bool Unhook(unsigned char* module)

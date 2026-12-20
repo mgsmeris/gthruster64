@@ -83,8 +83,6 @@ gfx_mip_bias=0
 gfx_aa=0
 # the anti-aliasing method gfx_aa uses, by the name the game's Advanced video options list it under (gfx_aa_method=SMAA, TAA, ...);
 # written by that page, SMAA when absent
-# on screens that support it, HDR output of the scene (set from the game's Advanced video options)
-gfx_hdr_output=0
 # flashlight and projected texture shadow maps of 2048 pixels (the client's r_flashlightdepthres is raised to it)
 gfx_shadow_res=0
 # ambient occlusion of the scene from its depth (darker corners and creases; GTAO), before the interface is drawn

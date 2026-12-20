@@ -66,12 +66,13 @@ inline RendererGraphics ResolveRendererGraphics(HMODULE renderer) {
     return api;
 }
 
-// The method the options file asks for: gfx_aa off is "None", on is gfx_aa_method or the default. -1 when the renderer has no
-// such method (the method stays as the renderer chose).
+// The method the options file asks for: gfx_aa off is "None", on is gfx_aa_method or the default (also when the file names
+// "None", written while gfx_aa was off). -1 when the renderer has no such method (the method stays as the renderer chose).
 inline int ChosenAaMethod(const RendererGraphics& api, bool aaOn, const std::string& methodName) {
-    if (!aaOn) return api.findAaMethod(kAaNone);
+    const int none = api.findAaMethod(kAaNone);
+    if (!aaOn) return none;
     const int named = methodName.empty() ? -1 : api.findAaMethod(methodName.c_str());
-    return named >= 0 ? named : api.findAaMethod(kAaDefault);
+    return named >= 0 && named != none ? named : api.findAaMethod(kAaDefault);
 }
 
 }   // namespace g64gfx

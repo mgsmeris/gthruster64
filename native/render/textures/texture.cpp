@@ -511,15 +511,20 @@ void TextureSystem::setPicmip(int picmip) {
     if (!stale.empty()) log("textures: picmip %d, %zu loaded textures are read again at the new detail", picmip, stale.size());
 }
 
+// Every replacement is read, and at least one target can take its own now: applyReplacements (which waits for the render
+// thread) is not asked for while every target that is left still streams.
 bool TextureSystem::replacementsReady() const {
     if (replacements_.empty()) return false;
+    bool anyTargetIdle = false;
     for (const Replacement& replacement : replacements_) {
         const Texture& contents = *replacement.contents;
         if (contents.pendingJobs_.load() != 0 || contents.pendingPublications_.load() != 0) return false;
         // The header job ends the chain of a failed file; any other chain ends with the base mip published.
         if (contents.state() != TextureState::Failed && contents.state() != TextureState::Full) return false;
+        const Texture& target = *replacement.target;
+        anyTargetIdle = anyTargetIdle || target.dead_.load() || (target.pendingJobs_.load() == 0 && target.pendingPublications_.load() == 0);
     }
-    return true;
+    return anyTargetIdle;
 }
 
 void TextureSystem::applyReplacements() {
@@ -535,7 +540,11 @@ void TextureSystem::applyReplacements() {
                 waiting.push_back(std::move(replacement));
                 continue;
             }
-            if (!target.dead_.load() && replacement.contents->state() == TextureState::Full) target.swapContents(*replacement.contents);
+            // A stream job of the target that started since the check refuses the swap: it is tried again at a later call.
+            if (!target.dead_.load() && replacement.contents->state() == TextureState::Full && !target.swapContents(*replacement.contents)) {
+                waiting.push_back(std::move(replacement));
+                continue;
+            }
             retired_.push_back({std::move(replacement.contents), now});
         }
     }

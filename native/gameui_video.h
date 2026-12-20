@@ -383,13 +383,12 @@ inline void ApplyPage(Page& page)
     }
     const int aaIndex = ActiveChoice(page.aaCombo);
     bool aaOn = OptionOn(options, "gfx_aa");
+    int aaMethod = -1;
     if (aaIndex >= 0 && aaIndex < static_cast<int>(page.aaChoices.size())) {
         const AaChoice& choice = page.aaChoices[aaIndex];
         aaOn = choice.on;
-        if (choice.method >= 0) {
-            graphics.setAaMethod(choice.method);
-            gtl::WriteOptionValue(g_state.optionsFile, "gfx_aa_method", choice.name);
-        }
+        aaMethod = choice.method;
+        if (choice.method >= 0) gtl::WriteOptionValue(g_state.optionsFile, "gfx_aa_method", choice.name);
     }
     written.push_back({ "gfx_aa", aaOn });
     if (page.hdrCombo) {
@@ -406,6 +405,8 @@ inline void ApplyPage(Page& page)
     if (graphics.setImageQuality)
         graphics.setImageQuality(on("gfx_aniso"), aaOn, on("gfx_mip_bias"), on("gfx_shadow_res"), on("gfx_ssao"), on("gfx_soft_shadows"),
                                  on("gfx_hdr_tonemap"), g_state.reversedDepthRunning);
+    // After the switches: a change of gfx_aa there picks SMAA or none, which the method chosen here replaces.
+    if (aaMethod >= 0) graphics.setAaMethod(aaMethod);
     gtl::WriteOptions(g_state.optionsFile, written);
 }
 

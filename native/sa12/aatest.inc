@@ -191,6 +191,22 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         Sa12SetAaMethod(m); dev->Present();
         snprintf(d, sizeof d, "%s: method %d, IsAAEnabled %d", name, Sa12GetAaMethod(), int(dev->IsAAEnabled()));
         Check(Sa12GetAaMethod() == m && dev->IsAAEnabled(), "the multisampled method is taken at the next frame", d);
+        // its targets are made on a worker; the frames meanwhile are drawn without, and none of them waits
+        {
+            LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq);
+            double longest = 0;
+            int waited = 0;
+            for (const uint64_t start = ReadStats().resolves; ReadStats().resolves == start && waited < 500; waited++)
+            {
+                QueryPerformanceCounter(&t0);
+                dev->Present();
+                QueryPerformanceCounter(&t1);
+                longest = (std::max)(longest, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart));
+                Sleep(2);
+            }
+            snprintf(d, sizeof d, "%s: in use after %d frames, the longest %.1f ms", name, waited, longest);
+            Check(waited < 500 && longest < 30.0, "the switch to multisampling holds no frame", d);
+        }
         const Stats before = ReadStats();
         beginScene();
         drawSquare(scene, sceneProjection, 0);

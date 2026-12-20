@@ -13,11 +13,17 @@
 // reference, and a full-size one drawn with the shared depth buffer gets the frame's own (single
 // sampled) buffer, which holds the scene's depth only after the resolve.
 //
+// Everything a sample count needs (the targets, and the depth resolve's pipeline on first use) is made
+// on a worker thread: the driver finishes a pipeline only when it is first bound, which takes tens of
+// milliseconds, and the frames drawn meanwhile go on without multisampling.
+//
 // Included by draw.h.
 #pragma once
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <string>
 #include "depth.h"
 #include "frame.h"
@@ -50,86 +56,155 @@ class SceneMultisampling
 {
 public:
     uint64_t resolves = 0;              // colour resolves into the back buffer (the tests' view)
-    const std::string& Error() const { return error.empty() ? fx.error : error; }
+    const std::string& Error() const { return error; }
     bool Active() const { return active; }
-    UINT Samples() const { return samples; }
+    UINT Samples() const { return targets.samples; }
 
-    // At the start of a frame: the frame's back buffer draws go to targets of `count` samples (made when the
-    // count or the back buffer's size changed). False, and the frame is drawn as without, when they cannot be made.
+    // At the start of a frame: true when the frame's back buffer draws go to targets of `count` samples. The
+    // targets for another count or back buffer size are made on a worker; until they are, the frames are
+    // drawn without multisampling (false, Error() empty). False with Error() set: they cannot be made.
     bool Begin(Frame& f, Retire& retire, UINT count)
     {
         active = false;
         if (!error.empty()) return false;
-        if (count != samples || f.width != width || f.height != height)
-            if (!MakeTargets(f, retire, count)) return false;
+        if (fx.Made() && targets.Fits(f, count))
+        {
+            active = true;
+            return true;
+        }
+        if (!preparing.valid())
+        {
+            Prepare(f, count);
+            return false;
+        }
+        if (preparing.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        Prepared made = preparing.get();
+        if (!made.error.empty())
+        {
+            error = "multisampling: " + made.error;
+            return false;
+        }
+        if (made.fx.Made()) fx = std::move(made.fx);
+        if (!made.targets.Fits(f, count))
+        {
+            Prepare(f, count);          // the size or the count changed while the worker made them; they were never used
+            return false;
+        }
+        ReleaseTargets(retire, f.Pending());
+        targets = std::move(made.targets);
         active = true;
         return true;
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return rtvStart; }
-    D3D12_CPU_DESCRIPTOR_HANDLE SrgbRtv() const { D3D12_CPU_DESCRIPTOR_HANDLE h = rtvStart; h.ptr += rtvStep; return h; }
-    D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return targets.rtvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE SrgbRtv() const { D3D12_CPU_DESCRIPTOR_HANDLE h = Rtv(); h.ptr += targets.rtvStep; return h; }
+    D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return targets.dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
 
     // The scene drawn so far into the back buffer, which ends in the render target state; the targets stay active.
     void ResolveColor(Frame& f)
     {
         ID3D12GraphicsCommandList* l = f.List();
-        Transition(l, { { color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE } });
+        ID3D12Resource* color = targets.color.Get();
+        Transition(l, { { color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE } });
         f.BackTo(D3D12_RESOURCE_STATE_RESOLVE_DEST);
-        l->ResolveSubresource(f.Back(), 0, color.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
-        Transition(l, { { color.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET } });
+        l->ResolveSubresource(f.Back(), 0, color, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        Transition(l, { { color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET } });
         f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
         resolves++;
     }
 
     // The end of the scene: the colour into the back buffer and the depth into the frame's depth buffer. The
     // frame's back buffer draws go to the back buffer from here on. Binds its own descriptor heap, root
-    // signature and targets, so the caller must set its own again. False: the depth was not resolved (Error()).
-    bool Finish(Frame& f)
+    // signature and targets, so the caller must set its own again.
+    void Finish(Frame& f)
     {
         active = false;
         ResolveColor(f);
-        if (!fx.error.empty()) return false;
-        if (!fx.Made() && !Create(f)) return false;
         ID3D12GraphicsCommandList* l = f.List();
-        Transition(l, { { depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
-        fx.Begin(l, srvHeap.Get(), width, height);
+        ID3D12Resource* depth = targets.depth.Get();
+        ID3D12DescriptorHeap* samplesHeap = targets.srvHeap.Get();
+        Transition(l, { { depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
+        fx.Begin(l, samplesHeap, targets.width, targets.height);
         const float nearer = f.reversedDepth ? -1.0f : 1.0f;      // a nearer surface has the smaller value in the stock convention
-        const D3D12_GPU_DESCRIPTOR_HANDLE views[2] = { srvHeap->GetGPUDescriptorHandleForHeapStart(), srvHeap->GetGPUDescriptorHandleForHeapStart() };
+        const D3D12_GPU_DESCRIPTOR_HANDLE views[2] = { samplesHeap->GetGPUDescriptorHandleForHeapStart(), samplesHeap->GetGPUDescriptorHandleForHeapStart() };
         fx.DrawDepth(l, ResolveDepth, f.Dsv(), views, &nearer);
-        Transition(l, { { depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE } });
-        return true;
+        Transition(l, { { depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE } });
     }
 
-    // Another method was chosen: the targets go once the frames in flight are done with them.
+    // Another method was chosen: the targets go once the frames in flight are done with them. Targets a worker is
+    // still making are taken (and dropped, if they no longer fit) by the next Begin.
     void ReleaseTargets(Retire& retire, uint64_t fence)
     {
-        retire.Add(std::move(color), fence); retire.Add(std::move(depth), fence); retire.Add(std::move(srvHeap), fence);
-        width = height = 0; samples = 1; active = false;
+        retire.Add(std::move(targets.color), fence); retire.Add(std::move(targets.depth), fence);
+        retire.Add(std::move(targets.srvHeap), fence); retire.Add(std::move(targets.rtvHeap), fence); retire.Add(std::move(targets.dsvHeap), fence);
+        targets = {};
+        active = false;
     }
 
-    // Before the device's objects are released.
+    // Before the device's objects are released: a worker still making targets on it is waited for.
     void Release()
     {
+        if (preparing.valid()) preparing.wait();
+        preparing = {};
         fx.Release();
-        color.Reset(); depth.Reset(); srvHeap.Reset(); rtvHeap.Reset(); dsvHeap.Reset();
-        width = height = 0; samples = 1; active = false; error.clear();
+        targets = {};
+        active = false; error.clear();
     }
 
 private:
     enum Pass { ResolveDepth };
 
+    // The targets of one sample count and size, with descriptor heaps of their own. Between frames the colour target
+    // is in the render target state and the depth buffer in the depth write state.
+    struct Targets
+    {
+        ComPtr<ID3D12Resource> color, depth;
+        ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap, dsvHeap;     // the depth buffer's samples; the colour target as UNORM and sRGB; its depth view
+        UINT rtvStep = 0;
+        UINT width = 0, height = 0, samples = 1;
+        bool Fits(const Frame& f, UINT count) const { return color && samples == count && width == f.width && height == f.height; }
+    };
+    // What the worker hands back; fx only when the pass was not made yet.
+    struct Prepared
+    {
+        FullscreenPasses fx;
+        Targets targets;
+        std::string error;
+    };
+    // What the worker needs of the frame, copied: the frame goes on drawing meanwhile.
+    struct Request
+    {
+        ComPtr<ID3D12Device> dev;
+        UINT width, height, samples;
+        DXGI_FORMAT depthFormat, depthTypeless, depthReadFormat;
+        float farDepth;
+        bool makePass;
+    };
+
     FullscreenPasses fx;
-    std::string error;                  // the targets could not be made
-    // Between frames the colour target is in the render target state and the depth buffer in the depth write state.
-    ComPtr<ID3D12Resource> color, depth;
-    ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap, dsvHeap;     // the depth buffer's samples; the colour target as UNORM and sRGB; its depth view
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvStart{};
-    UINT rtvStep = 0;
-    UINT width = 0, height = 0, samples = 1;
+    Targets targets;
+    std::future<Prepared> preparing;
+    std::string error;                  // the targets or the pass could not be made
     bool active = false;
 
-    bool Create(Frame& f)
+    void Prepare(const Frame& f, UINT count)
+    {
+        Request r{ f.dev, f.width, f.height, count, f.DepthFormat(),
+                   f.reversedDepth ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS, f.DepthReadFormat(),
+                   ToBufferDepth(StockFarDepth, f.reversedDepth), !fx.Made() };
+        preparing = std::async(std::launch::async, [r = std::move(r)] { return Make(r); });
+    }
+
+    static Prepared Make(const Request& r)
+    {
+        Prepared p;
+        if (r.makePass && !CreatePass(r, p.fx)) p.error = p.fx.error;
+        else if (!MakeTargets(r, p.targets)) p.error = "targets not made";
+        return p;
+    }
+
+    // The depth resolve's pipeline, bound once on a list that is never run so that the driver finishes it here.
+    static bool CreatePass(const Request& r, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
         source += R"hlsl(
@@ -151,56 +226,47 @@ float psResolveDepth(float4 pos : SV_Position) : SV_Depth
     return d;
 }
 )hlsl";
-        return fx.Init(f.dev.Get(), source.c_str(), 1, "multisample resolve") && fx.AddDepthPass(f.dev.Get(), ResolveDepth, "psResolveDepth", f.DepthFormat());
+        return fx.Init(r.dev.Get(), source.c_str(), 1, "multisample resolve") && fx.AddDepthPass(r.dev.Get(), ResolveDepth, "psResolveDepth", r.depthFormat) &&
+               fx.FinishPipelines(r.dev.Get());
     }
 
     // The colour target (typeless, so that it has an sRGB view as the swap chain's buffers do) and the depth buffer
-    // (typeless, so that the resolve reads its samples). The old ones and the view of the old depth go to the retire list.
-    bool MakeTargets(Frame& f, Retire& retire, UINT count)
+    // (typeless, so that the resolve reads its samples), with their views.
+    static bool MakeTargets(const Request& r, Targets& t)
     {
-        ID3D12Device* dev = f.dev.Get();
-        ReleaseTargets(retire, f.Pending());
-        if (!rtvHeap)
-        {
-            D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-            if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)))) return Fail("descriptor heap not made");
-            hd = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
-            if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap)))) return Fail("descriptor heap not made");
-            rtvStart = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-            rtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        }
-        D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
-        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return Fail("descriptor heap not made");
+        ID3D12Device* dev = r.dev.Get();
+        D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&t.rtvHeap)))) return false;
+        hd = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&t.dsvHeap)))) return false;
+        hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&t.srvHeap)))) return false;
+        t.rtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
-        const DXGI_FORMAT depthFormat = f.DepthFormat();
-        const DXGI_FORMAT depthTypeless = f.reversedDepth ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
-        D3D12_RESOURCE_DESC rd{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, f.width, f.height, 1, 1, DXGI_FORMAT_B8G8R8A8_TYPELESS, { count, 0 },
+        D3D12_RESOURCE_DESC rd{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, r.width, r.height, 1, 1, DXGI_FORMAT_B8G8R8A8_TYPELESS, { r.samples, 0 },
                                 D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&color))))
-            return Fail("colour target not made");
-        rd.Format = depthTypeless; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        D3D12_CLEAR_VALUE cv{}; cv.Format = depthFormat; cv.DepthStencil.Depth = ToBufferDepth(StockFarDepth, f.reversedDepth);
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depth))))
-        {
-            color.Reset();
-            return Fail("depth buffer not made");
-        }
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&t.color))))
+            return false;
+        rd.Format = r.depthTypeless; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv{}; cv.Format = r.depthFormat; cv.DepthStencil.Depth = r.farDepth;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&t.depth))))
+            return false;
 
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = t.rtvHeap->GetCPUDescriptorHandleForHeapStart();
         D3D12_RENDER_TARGET_VIEW_DESC rv{};
         rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
-        rv.Format = DXGI_FORMAT_B8G8R8A8_UNORM; dev->CreateRenderTargetView(color.Get(), &rv, Rtv());
-        rv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; dev->CreateRenderTargetView(color.Get(), &rv, SrgbRtv());
+        rv.Format = DXGI_FORMAT_B8G8R8A8_UNORM; dev->CreateRenderTargetView(t.color.Get(), &rv, rtv);
+        rtv.ptr += t.rtvStep;
+        rv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; dev->CreateRenderTargetView(t.color.Get(), &rv, rtv);
         D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
-        dv.Format = depthFormat; dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
-        dev->CreateDepthStencilView(depth.Get(), &dv, Dsv());
+        dv.Format = r.depthFormat; dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        dev->CreateDepthStencilView(t.depth.Get(), &dv, t.dsvHeap->GetCPUDescriptorHandleForHeapStart());
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-        sv.Format = f.DepthReadFormat(); sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        dev->CreateShaderResourceView(depth.Get(), &sv, srvHeap->GetCPUDescriptorHandleForHeapStart());
-        width = f.width; height = f.height; samples = count;
+        sv.Format = r.depthReadFormat; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        dev->CreateShaderResourceView(t.depth.Get(), &sv, t.srvHeap->GetCPUDescriptorHandleForHeapStart());
+        t.width = r.width; t.height = r.height; t.samples = r.samples;
         return true;
     }
-
-    bool Fail(const char* why) { error = std::string("multisampling: ") + why; return false; }
 };
 }  // namespace sa12

@@ -236,6 +236,9 @@ bool Material::buildVars() {
     if (page_) {
         page_->DecrementReferenceCount();
         page_ = nullptr;
+        pageOffset_[0] = pageOffset_[1] = 0.0f;
+        pageScale_[0] = pageScale_[1] = 1.0f;
+        rectSize_[0] = rectSize_[1] = 0.0f;
     }
 
     std::string wanted = "Wireframe";
@@ -354,6 +357,11 @@ void Material::buildSubRect(uint32_t root) {
     // Stock stops the game here with Error(). The error material keeps every forwarded call valid instead. A page naming the
     // sub-rectangle itself would forward each call back to it without end.
     Material* page = namesPage && !equalsNoCase(pageName, name_) ? dict_.find(pageName, kPageTextureGroup, true) : nullptr;
+    // A page that is a sub-rectangle itself could lead back here the same way through a longer chain.
+    if (page && page->subRectPage()) {
+        Warn("Subrect material '%s' names another subrect material as its page\n", name_.c_str());
+        page = dict_.errorMaterial();
+    }
     if (!page) {
         Warn("Fatal: Subrect material '%s' is missing $material parameter!\n", name_.c_str());
         page = dict_.errorMaterial();
