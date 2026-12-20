@@ -82,6 +82,7 @@ private:
     void unbind(IMatRenderContext& context) override;
     void drawGeometry(IMatRenderContext& context, sr::GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
                       const sr::ColorStream* colors, const sr::FlexDraw* flex) override;
+    void groupDraws(bool on) override;
     IMaterial* glintMaterial() override { return glintMaterial_; }
     void uploadGlintImage(sr::TextureHandle texture, const uint8_t* image) override;
 

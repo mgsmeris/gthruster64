@@ -4,6 +4,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace g64ms {
 
@@ -20,6 +21,15 @@ struct DrawRunThread {
     // The worker's own context: what the shaders ask of "the current context" (the local cubemap, the bound material) is its
     // state, not the game thread's. Null on the replaying render thread, which is the executor.
     RenderContext* context = nullptr;
+    // What a worker's draws did that must count only if its run is kept (a dropped run is drawn again on the render thread, which
+    // does it then): ParallelDraws applies them in slice order when the run is kept and drops them otherwise.
+    struct Deferred {
+        void (*apply)(void* owner, void* item, uint64_t value);
+        void* owner;
+        void* item;
+        uint64_t value;
+    };
+    std::vector<Deferred> deferred;
 };
 
 inline thread_local DrawRunThread* t_drawRun = nullptr;

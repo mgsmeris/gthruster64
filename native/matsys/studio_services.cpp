@@ -17,6 +17,7 @@
 
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
 extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase);
+extern "C" void Sa12GroupDraws(bool on);
 
 namespace g64ms {
 
@@ -300,6 +301,9 @@ void StudioServices::drawGeometry(IMatRenderContext& context, sr::GeometryHandle
         Sa12SetMeshVertexIdBase(geometry->mesh, 0);
     }
 }
+
+// The shader API holds a static prop's draws back while the next props' may join them as one instanced draw (shaderapi_instanced_props).
+void StudioServices::groupDraws(bool on) { Sa12GroupDraws(on); }
 
 void StudioServices::uploadGlintImage(sr::TextureHandle, const uint8_t*) {
     // The texture library makes procedural textures on the game thread; only the render target glint runs on the render thread.

@@ -123,11 +123,25 @@ public:
     DXGI_FORMAT DepthReadFormat() const { return sa12::DepthReadFormat(DepthFormat()); }
     ID3D12Resource* Back() const { return hdr.Active() ? hdr.Canvas() : back[swap->GetCurrentBackBufferIndex()].Get(); }
 
+    // Draws the renderer holds back to draw grouped (instanced props, draw.h): whatever goes on the list next comes after them, so
+    // they are recorded first. keepHeld: the draw being prepared may join them, and its own preparation leaves them held.
+    void (*releaseHeld)(void* owner) = nullptr;
+    void* heldOwner = nullptr;
+    bool keepHeld = false;
+    void ReleaseHeld()
+    {
+        if (!releaseHeld || keepHeld) return;
+        void (*release)(void*) = releaseHeld;
+        releaseHeld = nullptr;          // what they record goes on the list through List() again
+        release(heldOwner);
+    }
+
     // The list for this frame, opened on first use, with the back buffer as the render target.
     ID3D12GraphicsCommandList* List()
     {
         // a parallel run records into its threads' own lists; the frame's stays as the run found it
         if (InRun()) { RunHazard("the frame's command list"); return t_run->DiscardList(); }
+        ReleaseHeld();
         if (open) return list.Get();
         list->Reset(alloc[slot].Get(), nullptr);
         open = true;
@@ -223,6 +237,7 @@ public:
     void Submit(Cause why)
     {
         if (InRun()) { RunHazard("a submit"); return; }
+        ReleaseHeld();
         if (!open) return;
         CloseStampPair();
         list->Close(); open = false;
@@ -236,6 +251,7 @@ public:
     {
         ID3D12CommandList* all[1 + MaxRunLists];
         UINT n = 0;
+        ReleaseHeld();
         if (open)
         {
             CloseStampPair();

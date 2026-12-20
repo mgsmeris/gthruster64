@@ -21,6 +21,7 @@
 #include "tonemap.h"
 #include "quality.h"
 #include "parallel.h"
+#include "instancing.h"
 
 namespace sa12
 {
@@ -76,6 +77,27 @@ struct DrawState
     uint32_t clipMask = 0;           // user clip planes on (their clip-space planes in fixed[16..39])
     TextureSet* tex = nullptr;
     Targets* rt = nullptr;
+};
+
+// Everything one draw binds, resolved (Renderer::Draw): recorded at once, or held to be drawn grouped (instanced props).
+struct DrawBindings
+{
+    ID3D12PipelineState* pso = nullptr;
+    bool setsTargets = false;                    // false: the draw keeps the list's targets (no API targets were given)
+    uint64_t targetKey = 0;                      // Targets::key, the sRGB view in the top bit
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv[4]{}, dsv{}; // dsv ptr 0: none
+    UINT rtvCount = 0;
+    D3D12_VIEWPORT viewport{};
+    D3D12_RECT scissor{};
+    bool stencil = false;
+    UINT stencilRef = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS cb[3]{};           // b0 vertex registers, b1 pixel registers, b2 D9Fixed
+    uint32_t samplers = 0;                       // the sampler registers the shaders declare: bits 0-15 pixel, 16-19 vertex
+    D3D12_GPU_DESCRIPTOR_HANDLE srv[20]{}, smp[20]{};
+    D3D12_VERTEX_BUFFER_VIEW vb[5]{};
+    D3D12_INDEX_BUFFER_VIEW ib{};
+    bool indexed = false;
+    D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 };
 
 // What a pipeline is made from, in plain bytes (hashed and stored as such, so it is zeroed before
@@ -182,7 +204,8 @@ public:
     // A stage's last constant buffer: registers c0 .. c[regs-1] as the register file holds them
     // (and ci/cb when ints is set). A draw reuses it while the registers its shader reads are
     // unchanged; registers written since then shrink regs to the first of them.
-    struct StageCb { D3D12_GPU_VIRTUAL_ADDRESS va = 0; uint8_t* cpu = nullptr; int regs = 0; bool ints = false; };
+    // block: the start of the upload block the buffer lies in (the instanced variant reads the registers there).
+    struct StageCb { D3D12_GPU_VIRTUAL_ADDRESS va = 0, block = 0; uint8_t* cpu = nullptr; int regs = 0; bool ints = false; };
     StageCb vsB, psB;
     D3D12_GPU_VIRTUAL_ADDRESS fixedCb = 0, boundCb[3] = {};
     float lastFixed[64] = {};
@@ -191,6 +214,13 @@ public:
     // uploads both stages' registers); vertex-shader-only passes drawn depth and stencil only
     // textures placed in shared heaps (off: each in memory of its own)
     bool constantReuse = true, depthOnlyDraws = true, textureHeaps = true;
+    // ---- instanced props (instancing.h, docs/instanced-props.md)
+    bool instancing = false;                     // shaderapi_instanced_props
+    bool grouping = false;                       // the draws now coming are static props' model passes (Sa12GroupDraws)
+    ComPtr<ID3D12RootSignature> instancedRoot;   // the draw path's parameters, then the instanced variant's root views
+    InstancedPipelines instancedPipelines;       // the home renderer's
+    bool instancedRootBound = false;             // the root signature the list has (valid while generation matches)
+    uint64_t heldIn = 0, instancedOut = 0, instancesDrawn = 0;   // draws held for grouping; instanced draws made, the instances they drew
     // image-quality options (quality.h); with all of them off the renderer draws as the reference does
     ImageQuality quality;
     EdgeSmoother smoother;
@@ -244,21 +274,16 @@ public:
     }
     std::string lastError;
 
-    const char* Init(Frame& f, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize)
+    // The draw path's root parameters: b0 (vertex), b1 (pixel), b2 (both); then one single-descriptor table per sampler register:
+    // pixel t0-15 at 3, pixel s0-15 at 19, vertex t0-3 at 35, vertex s0-3 at 39. Binding a texture or sampler points its table
+    // at that object's own descriptor. Fills rp[0, DrawRootParams); `ranges` backs the tables.
+    static constexpr int DrawRootTables = 40;
+    static void DrawRootParameters(D3D12_ROOT_PARAMETER* rp, D3D12_DESCRIPTOR_RANGE (&ranges)[DrawRootTables])
     {
-        frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
-        upload.dev = dev;
-        heaps.Init(dev); retire.heaps = &heaps;
-        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
-        // root: b0 (vertex), b1 (pixel), b2 (both); then one single-descriptor table per sampler
-        // register: pixel t0-15 at 3, pixel s0-15 at 19, vertex t0-3 at 35, vertex s0-3 at 39.
-        // Binding a texture or sampler points its table at that object's own descriptor.
-        D3D12_DESCRIPTOR_RANGE ranges[40];
-        D3D12_ROOT_PARAMETER rp[43]{};
         for (int i = 0; i < 3; i++) { rp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[i].Descriptor.ShaderRegister = UINT(i); }
         rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < DrawRootTables; i++)
         {
             bool vertex = i >= 32, sampler = vertex ? (i - 32) >= 4 : i >= 16;
             UINT reg = UINT(vertex ? (i - 32) % 4 : i % 16);
@@ -267,11 +292,55 @@ public:
             rp[3 + i].DescriptorTable = { 1, &ranges[i] };
             rp[3 + i].ShaderVisibility = vertex ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
         }
-        D3D12_ROOT_SIGNATURE_DESC rd{ 43, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+    }
+    // shaderapi_instanced_props. Its root signature is made the first time it is turned on; if that fails it stays off.
+    void SetInstancing(bool on)
+    {
+        if (on && !instancedRoot && !MakeInstancedRoot())
+        {
+            if (log) log("shaderapi12: instanced props off: their root signature could not be made");
+            on = false;
+        }
+        if (!on) DropHeld();
+        instancing = on;
+    }
+
+    // The instanced variant's root signature: the draw path's parameters, then its register blocks, instance table and colours as root views.
+    bool MakeInstancedRoot()
+    {
+        D3D12_DESCRIPTOR_RANGE ranges[DrawRootTables];
+        D3D12_ROOT_PARAMETER rp[InstancedRootParams]{};
+        DrawRootParameters(rp, ranges);
+        const struct { UINT param, reg; D3D12_SHADER_VISIBILITY seen; } views[] = {
+            { RootVsBlock, sm3::InstancedVsBlock, D3D12_SHADER_VISIBILITY_VERTEX }, { RootTable, sm3::InstancedTable, D3D12_SHADER_VISIBILITY_ALL },
+            { RootPsBlock, sm3::InstancedPsBlock, D3D12_SHADER_VISIBILITY_PIXEL }, { RootColors, sm3::InstancedColors, D3D12_SHADER_VISIBILITY_VERTEX } };
+        for (const auto& v : views)
+        {
+            rp[v.param].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+            rp[v.param].Descriptor.ShaderRegister = v.reg;
+            rp[v.param].ShaderVisibility = v.seen;
+        }
+        D3D12_ROOT_SIGNATURE_DESC rd{ InstancedRootParams, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+        ComPtr<ID3DBlob> b, e;
+        return dev && serializeRoot && SUCCEEDED(serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &b, &e))
+            && SUCCEEDED(dev->CreateRootSignature(0, b->GetBufferPointer(), b->GetBufferSize(), IID_PPV_ARGS(&instancedRoot)));
+    }
+
+    const char* Init(Frame& f, PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize)
+    {
+        frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
+        upload.dev = dev;
+        heaps.Init(dev); retire.heaps = &heaps;
+        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
+        D3D12_DESCRIPTOR_RANGE ranges[DrawRootTables];
+        D3D12_ROOT_PARAMETER rp[DrawRootParams]{};
+        DrawRootParameters(rp, ranges);
+        D3D12_ROOT_SIGNATURE_DESC rd{ DrawRootParams, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
         ComPtr<ID3DBlob> b, e;
         if (!serialize || FAILED(serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &b, &e)) ||
             FAILED(dev->CreateRootSignature(0, b->GetBufferPointer(), b->GetBufferSize(), IID_PPV_ARGS(&root))))
             return "root signature not made";
+        SetInstancing(instancing);
         // descriptor heaps
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SrvPool + SrvPoolSize, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)))) return "SRV heap not made";
@@ -320,6 +389,8 @@ public:
 
     void Destroy()
     {
+        DropHeld();
+        instancedPipelines.Clear(); instancedPsoCache.clear(); instancedRoot.Reset();
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
@@ -384,12 +455,12 @@ public:
     {
         home = &h;
         frame = h.frame; dev = h.dev; upload.dev = h.dev;
-        root = h.root; zero = h.zero; zeroVa = h.zeroVa;
+        root = h.root; instancedRoot = h.instancedRoot; zero = h.zero; zeroVa = h.zeroVa;
         srvHeap = h.srvHeap; smpHeap = h.smpHeap; srvSize = h.srvSize; smpSize = h.smpSize;
         memcpy(nullSrv, h.nullSrv, sizeof nullSrv);
         defaultSmp = h.defaultSmp; compareSmp = h.compareSmp; samplerGeneration = h.samplerGeneration;
         vertexIdView = h.vertexIdView;
-        constantReuse = h.constantReuse; depthOnlyDraws = h.depthOnlyDraws; textureHeaps = h.textureHeaps;
+        constantReuse = h.constantReuse; depthOnlyDraws = h.depthOnlyDraws; textureHeaps = h.textureHeaps; instancing = h.instancing;
         verifyConstants = h.verifyConstants; pipelineWaitUnlimited = h.pipelineWaitUnlimited;
         quality = h.quality; log = h.log;
     }
@@ -399,12 +470,15 @@ public:
         runList = l;
         runGeneration++;
         uploadEpoch++;
+        grouping = false;
+        DropHeld();
     }
     // The counters of a kept run go to the home renderer's (the frame report and telemetry read those).
     void MergeCountsInto(Renderer& h)
     {
         h.draws += draws; h.prims += prims; h.skipped += skipped; h.depthOnly += depthOnly;
         h.cbReused += cbReused; h.cbUploads += cbUploads; h.shaderWaits += shaderWaits;
+        h.heldIn += heldIn; h.instancedOut += instancedOut; h.instancesDrawn += instancesDrawn;
         for (int r = 0; r < SkipReasons; r++) h.skippedBy[r] += skippedBy[r];
         h.prof.cbBytes += prof.cbBytes; h.prof.meshCalls += prof.meshCalls; h.prof.passes += prof.passes;
         ClearCounts();
@@ -412,6 +486,7 @@ public:
     void ClearCounts()
     {
         draws = prims = skipped = depthOnly = cbReused = cbUploads = shaderWaits = 0;
+        heldIn = instancedOut = instancesDrawn = 0;
         memset(skippedBy, 0, sizeof skippedBy);
         prof = Prof{};
     }
@@ -469,8 +544,11 @@ public:
         auto* l = frame->List();
         Transition(l, dst, D3D12_RESOURCE_STATE_COPY_DEST);
         l->CopyBufferRegion(dst.res.Get(), offset, a.block, a.offset, bytes);
-        Transition(l, dst, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        Transition(l, dst, MeshRestingState);
     }
+    // A mesh buffer between copies: read as vertices and indices, and by the instanced variant's vertex shader (its colour stream).
+    static constexpr D3D12_RESOURCE_STATES MeshRestingState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER
+                                                           | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     static void Transition(ID3D12GraphicsCommandList* l, GpuBuffer& b, D3D12_RESOURCE_STATES s)
     {
         if (b.state == s) return;
@@ -601,9 +679,14 @@ public:
         const INT64 base = mesh->DrawBaseVertex();
         if (!OffsetView(vb[0], base * INT64(vb[0].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
         bool staticLit = false;
+        D3D12_GPU_VIRTUAL_ADDRESS colorBuffer = 0;      // where the colour stream's buffer starts (the instanced variant reads it there)
         Mesh* colorMesh = vm->DrawColorMesh();
-        if (colorMesh && colorMesh->Vertices(vb[1]) && OffsetView(vb[1], vm->DrawColorOffset() + base * INT64(vb[1].StrideInBytes))) staticLit = true;
-        else vb[1] = { zeroVa, 256, 0 };
+        if (colorMesh && colorMesh->Vertices(vb[1]))
+        {
+            colorBuffer = vb[1].BufferLocation;
+            staticLit = OffsetView(vb[1], vm->DrawColorOffset() + base * INT64(vb[1].StrideInBytes));
+        }
+        if (!staticLit) vb[1] = { zeroVa, 256, 0 };
         if (!(vm->flexMesh && vm->flexMesh->Vertices(vb[2]) && OffsetView(vb[2], vm->flexOffset + base * INT64(vb[2].StrideInBytes)))) vb[2] = { zeroVa, 256, 0 };
         if (Stopped()) return;   // a colour or flex mesh not on the GPU yet: the run is dropped
         vb[3] = { zeroVa, 256, 0 };
@@ -614,6 +697,7 @@ public:
         const Compiled *vs = nullptr, *ps = nullptr;
         const Layout* L = nullptr;
         ff::Variant v{};
+        sm3::Options vo{}, po{};
         uint32_t shadowMask = 0;
         if (fixedFunction)
         {
@@ -629,7 +713,6 @@ public:
         }
         else
         {
-            sm3::Options vo{}, po{};
             vo.clipMask = st.clipMask;
             vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
             if (!vs || vs->code.empty()) { Skip(SkipVsMissing, names, s, st.vsIndex, st.psIndex); return; }
@@ -723,50 +806,38 @@ public:
                 at->second.epoch = e; source->Used(use());
             }
 
-        // bindings
-        auto* l = RecordList();
-        if (generation != ListGeneration())
+        // what the draw binds
+        DrawBindings b;
+        b.pso = pso;
+        if (st.rt)
         {
-            generation = ListGeneration();
-            l->SetGraphicsRootSignature(root.Get());
-            ID3D12DescriptorHeap* h[2] = { srvHeap.Get(), smpHeap.Get() };
-            l->SetDescriptorHeaps(2, h);
-            lastPso = nullptr; targetKey = ~0ull; lastRef = ~0u; lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-            memset(boundSrv, 0, sizeof boundSrv); memset(boundSmp, 0, sizeof boundSmp);
-            memset(&lastVp, 0, sizeof lastVp); memset(&lastSc, 0, sizeof lastSc);
-            memset(lastVb, 0, sizeof lastVb); memset(&lastIb, 0, sizeof lastIb); memset(boundCb, 0, sizeof boundCb);
+            // sRGB writes: the material's shadow state picks the sRGB view of the colour target
+            b.setsTargets = true;
+            b.targetKey = st.rt->key ^ (srgbTarget ? 1ull << 63 : 0);
+            b.rtvCount = st.rt->rtv.ptr ? 1u + UINT(st.rt->extraCount) : 0u;
+            b.rtv[0] = srgbTarget ? st.rt->rtvSrgb : st.rt->rtv;
+            for (int k = 0; k < 3; k++) b.rtv[1 + k] = st.rt->extra[k];
+            b.dsv = st.rt->dsv;
         }
-        // sRGB writes: the material's shadow state picks the sRGB view of the colour target
-        bool srgb = s.srgbWrite && st.rt && st.rt->rtvSrgb.ptr;
-        if (st.rt && (st.rt->key ^ (srgb ? 1ull << 63 : 0)) != targetKey)
-        {
-            targetKey = st.rt->key ^ (srgb ? 1ull << 63 : 0);
-            D3D12_CPU_DESCRIPTOR_HANDLE h[4] = { srgb ? st.rt->rtvSrgb : st.rt->rtv, st.rt->extra[0], st.rt->extra[1], st.rt->extra[2] };
-            UINT n = st.rt->rtv.ptr ? 1u + UINT(st.rt->extraCount) : 0u;
-            l->OMSetRenderTargets(n, n ? h : nullptr, FALSE, st.rt->dsv.ptr ? &st.rt->dsv : nullptr);
-        }
-        if (pso != lastPso) { l->SetPipelineState(pso); lastPso = pso; }
-        if (memcmp(&st.viewport, &lastVp, sizeof lastVp)) { l->RSSetViewports(1, &st.viewport); lastVp = st.viewport; }
+        b.viewport = st.viewport;
         UINT tw = st.rt && st.rt->width ? st.rt->width : frame->width, th = st.rt && st.rt->height ? st.rt->height : frame->height;
-        D3D12_RECT sc = st.scissorOn ? st.scissor : D3D12_RECT{ 0, 0, LONG(tw), LONG(th) };
-        if (memcmp(&sc, &lastSc, sizeof sc)) { l->RSSetScissorRects(1, &sc); lastSc = sc; }
-        if (s.stencil && s.stencilRef != lastRef) { l->OMSetStencilRef(s.stencilRef); lastRef = s.stencilRef; }
+        b.scissor = st.scissorOn ? st.scissor : D3D12_RECT{ 0, 0, LONG(tw), LONG(th) };
+        b.stencil = s.stencil != 0; b.stencilRef = s.stencilRef;
         // constants (c starts at byte 272; ci and cb come first), uploaded when they changed
         Constants& c = *st.c;
         if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; fixedCb = 0; vsB = StageCb{}; psB = StageCb{}; }
-        D3D12_GPU_VIRTUAL_ADDRESS vsCb, psCb;
         if (fixedFunction)
         {
             // the generated shaders' own constants
             static const int noInts[16][4] = {};
-            vsCb = ConstantBuffer(noInts, 0, st.ffVs, ff::VsConsts, true, nullptr);
-            psCb = ConstantBuffer(noInts, 0, st.ffPs, ff::PsConsts, true, nullptr);
+            b.cb[0] = ConstantBuffer(noInts, 0, st.ffVs, ff::VsConsts, true, nullptr);
+            b.cb[1] = ConstantBuffer(noInts, 0, st.ffPs, ff::PsConsts, true, nullptr);
         }
         else
         {
-            vsCb = StageConstants(vsB, vs->info.constF, vs->info.constIB, c.vsLo, c.vsHi, c.vsIntDirty, c.vsInt, c.vsBool, c.vs);
-            psCb = ps ? StageConstants(psB, ps->info.constF, ps->info.constIB, c.psLo, c.psHi, c.psIntDirty, c.psInt, c.psBool, c.ps)
-                      : (psB.va ? psB.va : StageConstants(psB, 1, false, c.psLo, c.psHi, c.psIntDirty, c.psInt, c.psBool, c.ps));
+            b.cb[0] = StageConstants(vsB, vs->info.constF, vs->info.constIB, c.vsLo, c.vsHi, c.vsIntDirty, c.vsInt, c.vsBool, c.vs);
+            b.cb[1] = ps ? StageConstants(psB, ps->info.constF, ps->info.constIB, c.psLo, c.psHi, c.psIntDirty, c.psInt, c.psBool, c.ps)
+                         : (psB.va ? psB.va : StageConstants(psB, 1, false, c.psLo, c.psHi, c.psIntDirty, c.psInt, c.psBool, c.ps));
             if (verifyConstants)
             {
                 VerifyStage(vsB, vs->info, c.vsInt, c.vsBool, c.vs);
@@ -774,25 +845,301 @@ public:
             }
         }
         if (!fixedCb || memcmp(st.fixed, lastFixed, sizeof lastFixed)) { fixedCb = Temp(st.fixed, sizeof st.fixed, 256).va; memcpy(lastFixed, st.fixed, sizeof lastFixed); }
-        if (boundCb[0] != vsCb) { l->SetGraphicsRootConstantBufferView(0, vsCb); boundCb[0] = vsCb; }
-        if (boundCb[1] != psCb) { l->SetGraphicsRootConstantBufferView(1, psCb); boundCb[1] = psCb; }
-        if (boundCb[2] != fixedCb) { l->SetGraphicsRootConstantBufferView(2, fixedCb); boundCb[2] = fixedCb; }
+        b.cb[2] = fixedCb;
         static const sm3::Info noPixelShader{};
-        BindTextures(l, st.tex, ps ? ps->info : noPixelShader, vs->info);
-        if (memcmp(vb, lastVb, sizeof lastVb)) { l->IASetVertexBuffers(0, 5, vb); memcpy(lastVb, vb, sizeof lastVb); }
-        if (topo != lastTopo) { l->IASetPrimitiveTopology(topo); lastTopo = topo; }
-        bool indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
-        if (indexed && memcmp(&ib, &lastIb, sizeof ib)) { l->IASetIndexBuffer(&ib); lastIb = ib; }
-        for (int i = 0; i < n; i++)
+        ResolveTextures(b, st.tex, ps ? ps->info : noPixelShader, vs->info);
+        memcpy(b.vb, vb, sizeof b.vb);
+        b.ib = ib; b.topo = topo;
+        b.indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
+
+        // a static prop's model pass: held, to be drawn with the others of its group as one instanced draw
+        if (grouping && instancing && !fixedFunction && ps && st.rt && n > 0 && b.indexed && topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST && Groupable(s)
+            && ColorsReadable(*L, staticLit, vb[1]))
         {
-            if (lists[i].m_NumIndices <= 0) continue;
-            if (indexed) l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0, 0);
-            else l->DrawInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0);
-            prims++;
+            sm3::Options ivo = vo, ipo = po;
+            ivo.instanced = ipo.instanced = 1;
+            const bool waiting = shaderPending;      // a variant still compiling is no wait: the draw is made alone meanwhile
+            const Compiled* ivs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, ivo);
+            const Compiled* ips = ivs && !ivs->code.empty() ? Shader(shaders, names, s.ps, s.psStatic, st.psIndex, true, ipo) : nullptr;
+            shaderPending = waiting;
+            if (ips && !ips->code.empty())
+            {
+                const uint64_t instancedKey = Mix(Mix(Mix(key, ivs->id), ips->id), InstancedKeySalt);
+                if (ID3D12PipelineState* ip = InstancedPipeline(instancedKey, s, ivs, ips, *L, tt, st.cullCW, rtf, nrt, dsf, samples))
+                {
+                    Hold(b, ip, instancedKey, staticLit ? colorBuffer : 0, lists, n);
+                    return;
+                }
+            }
         }
+        ReleaseHeld();
+        Record(b, lists, n);
         draws++;
         if (!ps) depthOnly++;
     }
+
+    // ---- instanced props (docs/instanced-props.md)
+    // A static prop's model pass is held while the draws after it may join its group; they are recorded, grouped, before anything
+    // else goes on the list (Frame::ReleaseHeld, the next draw that is not held, the end of a parallel run's slice).
+    // The held draws are opaque and depth tested: drawn in another order they give the same picture, but for coplanar faces of two
+    // props, which z-fight either way.
+    static bool Groupable(const Snapshot& s)
+    {
+        return s.zTest && s.zWrite && (s.zFunc == SHADER_DEPTHFUNC_NEARER || s.zFunc == SHADER_DEPTHFUNC_NEAREROREQUAL) && !s.blend && s.colorWrite
+            && !s.stencil && !s.alphaToCoverage && s.polyOffset == SHADER_POLYOFFSET_DISABLE && s.fill != SHADER_POLYMODE_LINE && s.fill != SHADER_POLYMODE_POINT;
+    }
+    // The instanced vertex shader reads COLOR1 itself: from the static lighting colours (stream 1, four bytes a vertex) or as the
+    // zero stream's 0. A COLOR1 the mesh itself carries (its specular colour) it cannot read.
+    static bool ColorsReadable(const Layout& L, bool staticLit, const D3D12_VERTEX_BUFFER_VIEW& colors)
+    {
+        for (int i = 0; i < L.nil; i++)
+        {
+            const D3D12_INPUT_ELEMENT_DESC& e = L.il[i];
+            if (e.SemanticIndex != UINT(sm3::StaticColorIndex) || strcmp(e.SemanticName, "COLOR")) continue;
+            if (e.InputSlot == ZeroSlot) return true;
+            return e.InputSlot == StaticColorSlot && (!staticLit || colors.StrideInBytes == ColorVertexBytes);
+        }
+        return true;
+    }
+    // Records what is held. Each group's draws whose registers lie in the same two upload blocks are one instanced draw; a draw
+    // alone is recorded as it would have been. Groups go in the order they began, each group's draws in the order they came.
+    void ReleaseHeld()
+    {
+        if (held.empty()) return;
+        if (home == this && frame->heldOwner == this) frame->releaseHeld = nullptr;
+        heldGroups.clear(); heldGroupOf.clear();
+        for (uint32_t i = 0; i < uint32_t(held.size()); i++)
+        {
+            held[i].next = NoNextHeld;
+            auto [at, added] = heldGroupOf.try_emplace(held[i].group, uint32_t(heldGroups.size()));
+            // the key is a hash: a draw that does not really match its group's first starts a group of its own
+            if (!added && !SameGroup(held[heldGroups[at->second].first], held[i])) { at->second = uint32_t(heldGroups.size()); added = true; }
+            if (added) { heldGroups.push_back({ i, i }); continue; }
+            HeldGroup& g = heldGroups[at->second];
+            held[g.last].next = i;
+            g.last = i;
+        }
+        for (const HeldGroup& g : heldGroups)
+            for (uint32_t i = g.first; i != NoNextHeld;)
+            {
+                const HeldDraw& lead = held[i];
+                instanceScratch.clear();
+                uint32_t j = i;
+                for (; j != NoNextHeld && held[j].vsBlock == lead.vsBlock && held[j].psBlock == lead.psBlock; j = held[j].next)
+                {
+                    const HeldDraw& d = held[j];
+                    instanceScratch.push_back({ uint32_t(d.b.cb[0] - d.vsBlock), uint32_t(d.b.cb[1] - d.psBlock), d.colorOffset, 0 });
+                }
+                const CPrimList* prims = heldPrims.data() + lead.firstPrim;
+                if (instanceScratch.size() == 1) Record(lead.b, prims, int(lead.primCount));
+                else RecordInstanced(lead, prims, int(lead.primCount));
+                draws++;
+                i = j;
+            }
+        held.clear(); heldPrims.clear();
+    }
+    // What is held goes unrecorded (a dropped run, the device going).
+    void DropHeld()
+    {
+        if (home == this && frame && frame->heldOwner == this) frame->releaseHeld = nullptr;
+        held.clear(); heldPrims.clear();
+    }
+    static void ReleaseHeldOf(void* renderer) { static_cast<Renderer*>(renderer)->ReleaseHeld(); }
+
+private:
+    // vertex streams (VertexSpec, BuildLayout): 1 the static lighting colours, 3 zeros for inputs the mesh lacks
+    static constexpr UINT StaticColorSlot = 1, ZeroSlot = 3, ColorVertexBytes = 4;
+    static constexpr uint64_t InstancedKeySalt = 0x1A5CE5ull;
+    static constexpr uint32_t NoNextHeld = ~0u;
+    struct HeldDraw
+    {
+        DrawBindings b;
+        uint32_t firstPrim = 0, primCount = 0;      // its index ranges, in heldPrims
+        uint64_t group = 0;                         // the draws of a group differ only in their registers and colour offset
+        ID3D12PipelineState* instancedPso = nullptr;
+        D3D12_GPU_VIRTUAL_ADDRESS vsBlock = 0, psBlock = 0;   // the upload blocks of b.cb[0] and b.cb[1]
+        D3D12_GPU_VIRTUAL_ADDRESS colors = 0;       // the colour stream's buffer; 0 without one
+        uint32_t colorOffset = sm3::InstancedNoColors;
+        uint32_t next = NoNextHeld;                 // the next draw of its group (ReleaseHeld)
+    };
+    struct HeldGroup { uint32_t first, last; };
+    std::vector<HeldDraw> held;
+    std::vector<CPrimList> heldPrims;
+    std::vector<HeldGroup> heldGroups;
+    std::unordered_map<uint64_t, uint32_t> heldGroupOf;
+    std::vector<InstanceEntry> instanceScratch;
+    std::unordered_map<uint64_t, ID3D12PipelineState*> instancedPsoCache;   // null: the pipeline could not be made
+    uint64_t instancedPsoEpoch = 0;
+
+    void Hold(const DrawBindings& b, ID3D12PipelineState* instancedPso, uint64_t instancedKey, D3D12_GPU_VIRTUAL_ADDRESS colors,
+              const CPrimList* lists, int n)
+    {
+        HeldDraw h;
+        h.b = b;
+        h.firstPrim = uint32_t(heldPrims.size()); h.primCount = uint32_t(n);
+        heldPrims.insert(heldPrims.end(), lists, lists + n);
+        h.instancedPso = instancedPso;
+        h.vsBlock = vsB.block; h.psBlock = psB.block;
+        h.colors = colors;
+        if (colors) h.colorOffset = uint32_t(b.vb[1].BufferLocation - colors);
+        h.group = GroupKey(b, instancedKey, colors, lists, n);
+        if (held.empty() && home == this) { frame->releaseHeld = &Renderer::ReleaseHeldOf; frame->heldOwner = this; }
+        held.push_back(h);
+        heldIn++;
+    }
+    // Whether two held draws bind the same but their register blocks (cb[0], cb[1]) and where their colours start (vb[1]'s address).
+    bool SameGroup(const HeldDraw& a, const HeldDraw& c) const
+    {
+        const DrawBindings &x = a.b, &y = c.b;
+        const auto same = [](const auto& l, const auto& r) { return memcmp(&l, &r, sizeof l) == 0; };
+        if (a.instancedPso != c.instancedPso || a.colors != c.colors || a.primCount != c.primCount || x.pso != y.pso || x.setsTargets != y.setsTargets
+            || x.targetKey != y.targetKey || !same(x.rtv, y.rtv) || x.dsv.ptr != y.dsv.ptr || x.rtvCount != y.rtvCount || !same(x.viewport, y.viewport)
+            || !same(x.scissor, y.scissor) || x.stencil != y.stencil || x.stencilRef != y.stencilRef || x.cb[2] != y.cb[2] || x.samplers != y.samplers
+            || !same(x.srv, y.srv) || !same(x.smp, y.smp) || !same(x.vb[0], y.vb[0]) || !same(x.vb[2], y.vb[2]) || !same(x.vb[3], y.vb[3])
+            || !same(x.vb[4], y.vb[4]) || x.vb[1].StrideInBytes != y.vb[1].StrideInBytes || !same(x.ib, y.ib) || x.indexed != y.indexed || x.topo != y.topo)
+            return false;
+        for (uint32_t k = 0; k < a.primCount; k++)
+        {
+            const CPrimList &p = heldPrims[a.firstPrim + k], &q = heldPrims[c.firstPrim + k];
+            if (p.m_FirstIndex != q.m_FirstIndex || p.m_NumIndices != q.m_NumIndices) return false;
+        }
+        return true;
+    }
+    // What a group's draws share: everything they bind but their register blocks and where their colours start.
+    static uint64_t GroupKey(const DrawBindings& b, uint64_t instancedKey, D3D12_GPU_VIRTUAL_ADDRESS colors, const CPrimList* lists, int n)
+    {
+        uint64_t h = Mix(Mix(instancedKey, b.targetKey), Mix(b.cb[2], b.samplers));
+        h = Mix(h, HashBytes(&b.viewport, sizeof b.viewport));
+        h = Mix(h, HashBytes(&b.scissor, sizeof b.scissor));
+        for (int i = 0; i < 20; i++)
+            if (b.samplers >> i & 1) h = Mix(Mix(h, b.srv[i].ptr), b.smp[i].ptr);
+        h = Mix(h, HashBytes(&b.vb[0], sizeof b.vb[0]));
+        h = Mix(h, HashBytes(&b.vb[2], 3 * sizeof b.vb[2]));
+        h = Mix(h, Mix(colors, b.vb[1].StrideInBytes));
+        h = Mix(h, HashBytes(&b.ib, sizeof b.ib));
+        for (int i = 0; i < n; i++) h = Mix(h, uint64_t(uint32_t(lists[i].m_FirstIndex)) << 32 | uint32_t(lists[i].m_NumIndices));
+        return h;
+    }
+    // The pipeline of an instanced variant pair; null until the home renderer's thread has made it (offline tests: made at once).
+    ID3D12PipelineState* InstancedPipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps, const Layout& L,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf, UINT samples)
+    {
+        InstancedPipelines& made = home->instancedPipelines;
+        if (const uint64_t e = made.Epoch(); e != instancedPsoEpoch) { instancedPsoCache.clear(); instancedPsoEpoch = e; }
+        if (auto it = instancedPsoCache.find(key); it != instancedPsoCache.end()) return it->second;
+        ID3D12PipelineState* p = nullptr;
+        InstancedPipelines::State state = made.Find(key, p);
+        if (state == InstancedPipelines::State::Unknown)
+        {
+            InstancedPipelines::Job job;
+            job.key = key;
+            Describe(job.desc, instancedRoot.Get(), s, vs, ps, L.il, L.nil, tt, cullCW, rtf, nrt, dsf, samples);
+            job.vs = vs->code; job.ps = ps->code;
+            std::copy(L.il, L.il + L.nil, job.layout);
+            job.root = instancedRoot;
+            made.Request(dev, std::move(job), pipelineWaitUnlimited);
+            state = made.Find(key, p);
+        }
+        if (state == InstancedPipelines::State::Ready || state == InstancedPipelines::State::Failed) instancedPsoCache.emplace(key, p);
+        return p;
+    }
+
+    // The list's root signature: the draw path's or the instanced variant's. Another one leaves every root argument unset.
+    void BindRoot(ID3D12GraphicsCommandList* l, bool instanced)
+    {
+        ID3D12RootSignature* want = instanced ? instancedRoot.Get() : root.Get();
+        if (generation != ListGeneration())
+        {
+            generation = ListGeneration();
+            l->SetGraphicsRootSignature(want);
+            ID3D12DescriptorHeap* h[2] = { srvHeap.Get(), smpHeap.Get() };
+            l->SetDescriptorHeaps(2, h);
+            lastPso = nullptr; targetKey = ~0ull; lastRef = ~0u; lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+            memset(&lastVp, 0, sizeof lastVp); memset(&lastSc, 0, sizeof lastSc);
+            memset(lastVb, 0, sizeof lastVb); memset(&lastIb, 0, sizeof lastIb);
+        }
+        else if (instancedRootBound == instanced) return;
+        else l->SetGraphicsRootSignature(want);
+        instancedRootBound = instanced;
+        memset(boundSrv, 0, sizeof boundSrv); memset(boundSmp, 0, sizeof boundSmp); memset(boundCb, 0, sizeof boundCb);
+    }
+    // Every binding of a draw but the root signature, each set only when it differs from the list's.
+    void BindDraw(ID3D12GraphicsCommandList* l, const DrawBindings& b, ID3D12PipelineState* pso)
+    {
+        if (b.setsTargets && b.targetKey != targetKey)
+        {
+            targetKey = b.targetKey;
+            l->OMSetRenderTargets(b.rtvCount, b.rtvCount ? b.rtv : nullptr, FALSE, b.dsv.ptr ? &b.dsv : nullptr);
+        }
+        if (pso != lastPso) { l->SetPipelineState(pso); lastPso = pso; }
+        if (memcmp(&b.viewport, &lastVp, sizeof lastVp)) { l->RSSetViewports(1, &b.viewport); lastVp = b.viewport; }
+        if (memcmp(&b.scissor, &lastSc, sizeof lastSc)) { l->RSSetScissorRects(1, &b.scissor); lastSc = b.scissor; }
+        if (b.stencil && b.stencilRef != lastRef) { l->OMSetStencilRef(b.stencilRef); lastRef = b.stencilRef; }
+        for (UINT k = 0; k < 3; k++)
+            if (boundCb[k] != b.cb[k]) { l->SetGraphicsRootConstantBufferView(k, b.cb[k]); boundCb[k] = b.cb[k]; }
+        for (int i = 0; i < 20; i++)
+        {
+            if (!(b.samplers >> i & 1)) continue;
+            UINT srvParam = i < 16 ? 3 + UINT(i) : 35 + UINT(i - 16), smpParam = i < 16 ? 19 + UINT(i) : 39 + UINT(i - 16);
+            if (boundSrv[i].ptr != b.srv[i].ptr) { l->SetGraphicsRootDescriptorTable(srvParam, b.srv[i]); boundSrv[i] = b.srv[i]; }
+            if (boundSmp[i].ptr != b.smp[i].ptr) { l->SetGraphicsRootDescriptorTable(smpParam, b.smp[i]); boundSmp[i] = b.smp[i]; }
+        }
+        if (memcmp(b.vb, lastVb, sizeof lastVb)) { l->IASetVertexBuffers(0, 5, b.vb); memcpy(lastVb, b.vb, sizeof lastVb); }
+        if (b.topo != lastTopo) { l->IASetPrimitiveTopology(b.topo); lastTopo = b.topo; }
+        if (b.indexed && memcmp(&b.ib, &lastIb, sizeof b.ib)) { l->IASetIndexBuffer(&b.ib); lastIb = b.ib; }
+    }
+    void Record(const DrawBindings& b, const CPrimList* lists, int n)
+    {
+        auto* l = RecordList();
+        BindRoot(l, false);
+        BindDraw(l, b, b.pso);
+        for (int i = 0; i < n; i++)
+        {
+            if (lists[i].m_NumIndices <= 0) continue;
+            if (b.indexed) l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0, 0);
+            else l->DrawInstanced(UINT(lists[i].m_NumIndices), 1, UINT(lists[i].m_FirstIndex), 0);
+            prims++;
+        }
+    }
+    // The instances in instanceScratch, drawn with `lead`'s bindings through the instanced variant.
+    void RecordInstanced(const HeldDraw& lead, const CPrimList* lists, int n)
+    {
+        const UINT instances = UINT(instanceScratch.size());
+        const Alloc table = Temp(instanceScratch.data(), sizeof(InstanceEntry) * instances, sizeof(InstanceEntry));
+        auto* l = RecordList();
+        BindRoot(l, true);
+        BindDraw(l, lead.b, lead.instancedPso);
+        l->SetGraphicsRootShaderResourceView(RootVsBlock, lead.vsBlock);
+        l->SetGraphicsRootShaderResourceView(RootTable, table.va);
+        l->SetGraphicsRootShaderResourceView(RootPsBlock, lead.psBlock);
+        l->SetGraphicsRootShaderResourceView(RootColors, lead.colors ? lead.colors : zeroVa);
+        for (int i = 0; i < n; i++)
+        {
+            if (lists[i].m_NumIndices <= 0) continue;
+            l->DrawIndexedInstanced(UINT(lists[i].m_NumIndices), instances, UINT(lists[i].m_FirstIndex), 0, 0);
+            prims++;
+        }
+        instancedOut++;
+        instancesDrawn += instances;
+    }
+    // Each sampler register the shaders declare points at its texture's view and its sampler state, or at a null view of the
+    // declared type and the default sampler.
+    void ResolveTextures(DrawBindings& b, const TextureSet* t, const sm3::Info& psi, const sm3::Info& vsi)
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            int type = i < 16 ? psi.samplerType[i] : vsi.samplerType[i - 16];
+            if (!type) continue;
+            b.samplers |= 1u << i;
+            int want = type >= 2 && type <= 4 ? type : 2;
+            bool has = t && t->srv[i].ptr && t->type[i] == want;
+            if (!has) unbound |= 1u << i;
+            b.srv[i] = has ? t->srv[i] : nullSrv[want];
+            b.smp[i] = has ? t->smp[i] : (i < 16 && t && (t->depthMask >> i & 1)) ? compareSmp : defaultSmp;
+        }
+    }
+
+public:
 
     // gfx_aa: smooths the back buffer. Its own bindings replace the draw path's.
     bool SmoothBackBuffer()
@@ -936,7 +1283,8 @@ private:
     }
 
     // A constant buffer: ci and cb (when the shader reads them), then c0 .. c[constF-1].
-    D3D12_GPU_VIRTUAL_ADDRESS ConstantBuffer(const int (*ci)[4], uint32_t cb, const float (*cf)[4], int constF, bool ints, uint8_t** cpu)
+    D3D12_GPU_VIRTUAL_ADDRESS ConstantBuffer(const int (*ci)[4], uint32_t cb, const float (*cf)[4], int constF, bool ints, uint8_t** cpu,
+                                             D3D12_GPU_VIRTUAL_ADDRESS* block = nullptr)
     {
         int n = constF > 0 ? constF : 1;
         uint64_t bytes = 272 + 16ull * uint64_t(n);
@@ -951,6 +1299,7 @@ private:
         prof.cbBytes += (ints ? 272 : 0) + 16ull * uint64_t(n);
         cbUploads++;
         if (cpu) *cpu = a.cpu;
+        if (block) *block = a.va - a.offset;
         return a.va;
     }
 
@@ -970,7 +1319,7 @@ private:
             return b.va;
         }
         bool ints = readsInts || !constantReuse;
-        b.va = ConstantBuffer(ci, cb, cf, need, ints, &b.cpu);
+        b.va = ConstantBuffer(ci, cb, cf, need, ints, &b.cpu, &b.block);
         b.regs = need; b.ints = ints;
         lo = Constants::VsFloat; hi = 0; intDirty = false;
         return b.va;
@@ -982,25 +1331,6 @@ private:
         bool ok = b.cpu && b.regs >= need && !memcmp(b.cpu + 272, cf, size_t(16 * need));
         if (ok && info.constIB) ok = b.ints && !memcmp(b.cpu, ci, 256) && !memcmp(b.cpu + 256, &cb, 4);
         if (!ok) verifyBad++;
-    }
-
-    // Each sampler register the shaders declare points at its texture's view and its sampler
-    // state, or at a null view of the declared type and the default sampler.
-    void BindTextures(ID3D12GraphicsCommandList* l, const TextureSet* t, const sm3::Info& psi, const sm3::Info& vsi)
-    {
-        for (int i = 0; i < 20; i++)
-        {
-            int type = i < 16 ? psi.samplerType[i] : vsi.samplerType[i - 16];
-            if (!type) continue;
-            int want = type >= 2 && type <= 4 ? type : 2;
-            bool has = t && t->srv[i].ptr && t->type[i] == want;
-            if (!has) unbound |= 1u << i;
-            D3D12_GPU_DESCRIPTOR_HANDLE srv = has ? t->srv[i] : nullSrv[want];
-            D3D12_GPU_DESCRIPTOR_HANDLE smp = has ? t->smp[i] : (i < 16 && t && (t->depthMask >> i & 1)) ? compareSmp : defaultSmp;
-            UINT srvParam = i < 16 ? 3 + UINT(i) : 35 + UINT(i - 16), smpParam = i < 16 ? 19 + UINT(i) : 39 + UINT(i - 16);
-            if (boundSrv[i].ptr != srv.ptr) { l->SetGraphicsRootDescriptorTable(srvParam, srv); boundSrv[i] = srv; }
-            if (boundSmp[i].ptr != smp.ptr) { l->SetGraphicsRootDescriptorTable(smpParam, smp); boundSmp[i] = smp; }
-        }
     }
 
     // ShaderDepthFunc_t order; the compare of a reversed buffer (depth.h) is the mirror of the stock one

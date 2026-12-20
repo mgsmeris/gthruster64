@@ -66,6 +66,8 @@ private:
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
     bool retargetView(const g64tex::TextureView& view, Binding& binding);
     void writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const;
+    // Marks `texture` bound in `frame` for the streaming (DrawRunThread::Deferred on a worker).
+    static void markBound(void* services, void* texture, uint64_t frame);
 
     // The binding of (texture, frame key), through the cache in front of the two maps; null when there is none yet.
     Binding* cachedBinding(g64tex::Texture* texture, uint32_t frameKey);
@@ -89,7 +91,7 @@ private:
     CachedBinding bindingCache_[kCachedBindings];
     uint64_t bindingGeneration_ = 1;
     uint64_t imports_ = 0, retargets_ = 0;
-    std::atomic<uint64_t> boundMarks_{0};   // counted on the draw workers too
+    std::atomic<uint64_t> boundMarks_{0};   // a worker's marks count when its run is kept (markBound)
 };
 
 }   // namespace g64ms

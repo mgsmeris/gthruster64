@@ -99,6 +99,7 @@ void unbindRangeMorph(g64ms::IMatRenderContext& context) { context.BindMorph(nul
 ContextStream::ContextStream(g64ms::IMatRenderContext& context, StreamHost& host) : context_(context), host_(host) {}
 
 ContextStream::~ContextStream() {
+    if (groupable_) host_.groupDraws(false);
     if (bound_) host_.unbind(context_);
     if (flashlightOn_) context_.SetFlashlightMode(false);
     if (weightsSet_) context_.SetNumBoneWeights(0);
@@ -136,6 +137,12 @@ void ContextStream::setGlint(const EyeGlintDraw& glint) {
 void ContextStream::setColorStream(const ColorStream* stream) {
     hasColorStream_ = stream != nullptr;
     if (stream) colorStream_ = *stream;
+}
+
+void ContextStream::setGroupable(bool on) {
+    if (on == groupable_) return;
+    groupable_ = on;
+    host_.groupDraws(on);
 }
 
 void ContextStream::setShadow(const ShadowState* shadow) {

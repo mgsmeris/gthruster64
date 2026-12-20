@@ -56,7 +56,16 @@ struct Options
     uint32_t uintInputs = 0;     // vertex inputs v# fed unsigned integers (UBYTE4)
     uint32_t sintInputs = 0;     // vertex inputs v# fed signed integers (SHORT2, SHORT4)
     uint32_t sm1Textures = 0;    // ps 1.x: texture type of stages 0-5, 2 bits each (Sm1Texture); ignored by later models
+    uint32_t instanced = 0;      // 1: an instanced props variant (InstancedHlsl): the registers come per instance
 };
+
+// Registers of the instanced props variant (sa12/instancing.h). Each instance's float, integer and bool registers are the constant
+// buffer its own draw would have bound, laid out as D9Vs/D9Ps, read from upload memory; the instance table gives every instance its
+// offsets into the vertex and pixel blocks and into the static lighting colours. The shader's colour input COLOR1 (a prop's
+// per vertex lighting, stream 1) is read there, at the vertex's index.
+enum : int { InstancedVsBlock = 16, InstancedTable = 17, InstancedPsBlock = 18, InstancedColors = 19 };
+constexpr uint32_t InstancedNoColors = 0xFFFFFFFFu;     // the instance has no colour stream: COLOR1 reads 0, as the zero stream gives
+constexpr int StaticColorUsage = 10, StaticColorIndex = 1;   // COLOR1
 
 // Options::sm1Textures: what Direct3D 9 took from the texture bound to the stage.
 enum : uint32_t { Sm1Texture2D = 0, Sm1TextureCube = 1, Sm1TextureVolume = 2, Sm1Stages = 6 };
@@ -430,10 +439,10 @@ private:
             }
             snprintf(b, sizeof b, "v%d", n); return b;
         case R_CONST:
-            if (p.hasRel) { m_constF = m_pixel ? 224 : 256; snprintf(b, sizeof b, "c[%s + %d]", RelIndex(p).c_str(), n); return b; }
+            if (p.hasRel) { m_constF = m_pixel ? 224 : 256; snprintf(b, sizeof b, m_o.instanced ? "d9cr(%s + %d)" : "c[%s + %d]", RelIndex(p).c_str(), n); return b; }
             if (n < 256 && m_defF[n]) { snprintf(b, sizeof b, "cd%d", n); return b; }
             if (n + 1 > m_constF) m_constF = n + 1;
-            snprintf(b, sizeof b, "c[%d]", n); return b;
+            snprintf(b, sizeof b, m_o.instanced ? "d9c(%d)" : "c[%d]", n); return b;
         case 3:
             if (m_pixel) { snprintf(b, sizeof b, Ps1() && !TextureRegisters() ? "tc%d" : "t%d", n); return b; }
             return "a0";
@@ -445,7 +454,7 @@ private:
         case R_CONSTINT:
             if (n < 16 && m_defI[n]) { snprintf(b, sizeof b, "cid%d", n); return b; }
             m_constIB = true;
-            snprintf(b, sizeof b, "ci[%d]", n); return b;
+            snprintf(b, sizeof b, m_o.instanced ? "d9ci(%d)" : "ci[%d]", n); return b;
         case R_COLOROUT: snprintf(b, sizeof b, "oC%d", n); return b;
         case R_DEPTHOUT: return "oDepth";
         case R_LOOP: return "aL";
@@ -514,7 +523,7 @@ private:
         {
             if (n < 16 && m_defB[n]) return "cbd" + std::to_string(n);
             m_constIB = true;
-            return "((cb >> " + std::to_string(n) + ") & 1)";
+            return std::string(m_o.instanced ? "((d9cb() >> " : "((cb >> ") + std::to_string(n) + ") & 1)";
         }
         if (p.type() == R_PREDICATE)
         {
@@ -892,7 +901,8 @@ private:
         std::string& o = out;
         o += m_pixel ? "// translated from ps_" : "// translated from vs_";
         o += std::to_string(m_major) + "_" + std::to_string(m_minor) + "\n";
-        if (m_pixel) o += "cbuffer D9Ps : register(b1) { int4 ci[16]; uint cb; float4 c[224]; }\n";
+        if (m_o.instanced) o += InstancedRegisters();
+        else if (m_pixel) o += "cbuffer D9Ps : register(b1) { int4 ci[16]; uint cb; float4 c[224]; }\n";
         else o += "cbuffer D9Vs : register(b0) { int4 ci[16]; uint cb; float4 c[256]; }\n";
         // dx_bumpenv: (m00, m01, m10, m11) of stages 0-5, only declared where read so that the text,
         // and with it the disk cache key, of every other shader stays as it was
@@ -906,6 +916,7 @@ private:
         o += "    " + std::string(Centroid("c0") ? "centroid " : "") + "float4 c0 : COLOR0;\n";
         o += "    " + std::string(Centroid("c1") ? "centroid " : "") + "float4 c1 : COLOR1;\n";
         o += "    float4 fog : FOG0;\n";
+        if (m_o.instanced) o += "    nointerpolation uint d9inst : D9INSTANCE;\n";   // before the clip distances, which only the vertex shader declares
         if (!m_pixel && m_o.clipMask)
         {
             o += "    float4 clip0 : SV_ClipDistance0;\n";
@@ -1006,6 +1017,38 @@ private:
         if (m_pixel) AssemblePs(o); else AssembleVs(o);
     }
 
+    // The instanced variant's registers: functions in place of D9Vs/D9Ps, read from the instance's block. A relative read outside the
+    // stage's registers gives 0, as a constant buffer read past its end does.
+    std::string InstancedRegisters() const
+    {
+        const int block = m_pixel ? InstancedPsBlock : InstancedVsBlock;
+        std::string o = "ByteAddressBuffer d9blk : register(t" + std::to_string(block) + ");\n";
+        o += "StructuredBuffer<uint4> d9tab : register(t" + std::to_string(InstancedTable) + ");\n";
+        o += "static uint d9base = 0;\n";
+        o += "float4 d9c(int n) { return asfloat(d9blk.Load4(d9base + 272u + 16u * uint(n))); }\n";
+        o += "float4 d9cr(int n) { return uint(n) < " + std::string(m_pixel ? "224u" : "256u") + " ? d9c(n) : float4(0.0, 0.0, 0.0, 0.0); }\n";
+        o += "int4 d9ci(int n) { return asint(d9blk.Load4(d9base + 16u * uint(n))); }\n";
+        o += "uint d9cb() { return d9blk.Load(d9base + 256u); }\n";
+        if (m_pixel) return o;
+        // B8G8R8A8_UNORM as the input assembler converts it: each byte to the float nearest byte / 255, from a table of exact bits
+        o += "ByteAddressBuffer d9col : register(t" + std::to_string(InstancedColors) + ");\n";
+        o += "static const uint d9unorm[256] = {";
+        for (int i = 0; i < 256; i++)
+        {
+            const float f = float(i) / 255.0f;
+            uint32_t bits;
+            memcpy(&bits, &f, sizeof bits);
+            char b[16];
+            snprintf(b, sizeof b, "%s0x%08Xu", i ? ", " : " ", unsigned(bits));
+            o += b;
+        }
+        o += " };\n";
+        o += "float4 d9color(uint offset, uint vertex)\n{\n    if (offset == " + std::to_string(InstancedNoColors) + "u) return float4(0.0, 0.0, 0.0, 0.0);\n";
+        o += "    uint x = d9col.Load(offset + 4u * vertex);\n";
+        o += "    return asfloat(uint4(d9unorm[(x >> 16) & 255u], d9unorm[(x >> 8) & 255u], d9unorm[x & 255u], d9unorm[x >> 24]));\n}\n";
+        return o;
+    }
+
     bool Centroid(const std::string& slot) const
     {
         if (!m_pixel) return false;
@@ -1019,16 +1062,25 @@ private:
 
     void AssembleVs(std::string& o)
     {
+        const auto fromColors = [this](const Input& in) { return m_o.instanced && in.usage == StaticColorUsage && in.index == StaticColorIndex; };
         o += "struct D9In\n{\n";
         for (auto& in : m_inputs)
         {
+            if (fromColors(in)) continue;
             bool u = m_o.uintInputs >> in.reg & 1, si = m_o.sintInputs >> in.reg & 1;
             o += std::string("    ") + (si ? "int4" : u ? "uint4" : "float4") + " v" + std::to_string(in.reg) + " : " + detail::Usage[in.usage < 14 ? in.usage : 5] + std::to_string(in.index) + ";\n";
         }
-        if (m_inputs.empty()) o += "    uint vid : SV_VertexID;\n";
+        if (m_inputs.empty() || m_o.instanced) o += "    uint vid : SV_VertexID;\n";
+        if (m_o.instanced) o += "    uint d9iid : SV_InstanceID;\n";
         o += "};\nD9Link main(D9In i)\n{\n";
-        for (auto& in : m_inputs) o += "    v" + std::to_string(in.reg) + " = float4(i.v" + std::to_string(in.reg) + ");\n";
+        if (m_o.instanced) o += "    uint4 d9e = d9tab[i.d9iid];\n    d9base = d9e.x;\n";
+        for (auto& in : m_inputs)
+        {
+            const std::string v = "v" + std::to_string(in.reg);
+            o += fromColors(in) ? "    " + v + " = d9color(d9e.z, i.vid);\n" : "    " + v + " = float4(i." + v + ");\n";
+        }
         o += "    d9main();\n    D9Link o = (D9Link)0;\n";
+        if (m_o.instanced) o += "    o.d9inst = i.d9iid;\n";
         if (m_major >= 3)
         {
             for (int i = 0; i < 16; i++)
@@ -1084,6 +1136,7 @@ private:
                 if (k < 12) o += "    vin[" + std::to_string(k) + "] = v" + std::to_string(k) + ";\n";
             }
         }
+        if (m_o.instanced) o += "    d9base = d9tab[i.d9inst].y;\n";
         o += "    vPos = float4(i.pos.xy - 0.5, 0.0, 0.0);\n";
         if (m_vFace) o += "    vFace = face ? 1.0 : -1.0;\n";
         o += "    d9main();\n";

@@ -105,6 +105,9 @@ public:
     // The colour stream for the draws that follow until it is set again; null returns to the lighting of the context. A backend
     // without per vertex lighting leaves the call out and the prop is lit by its ambient cube alone.
     virtual void setColorStream(const ColorStream* stream) { (void)stream; }
+    // The draws that follow, until it is set off, are a static prop's model pass: opaque draws a backend may draw grouped with other
+    // props' (instanced props). A backend that draws each draw as it comes leaves the call out.
+    virtual void setGroupable(bool on) { (void)on; }
     virtual void setShadow(const ShadowState* shadow) = 0;                      // null ends the pass
     virtual void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) = 0;
     virtual void bind(BindToken token) = 0;

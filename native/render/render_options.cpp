@@ -14,6 +14,7 @@ extern "C" void Sa12SetDataFolder(const wchar_t* dir);
 extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SetGpuFlex(bool on);
 extern "C" void Sa12SetHdr(bool on);
+extern "C" void Sa12SetInstancing(bool on);
 
 namespace {
 
@@ -49,6 +50,7 @@ extern "C" bool Sa12ApplyProductOptions() {
     Sa12SetSwitches(enabled(options, "shaderapi_constant_reuse"), enabled(options, "shaderapi_depth_only_draws"),
                     enabled(options, "shaderapi_texture_heaps"));
     Sa12SetWarmup(enabled(options, "shaderapi_warmup"), nullptr);
+    Sa12SetInstancing(enabled(options, "shaderapi_instanced_props"));
     Sa12SetImageQuality(enabled(options, "gfx_aa"), enabled(options, "gfx_mip_bias"), enabled(options, "gfx_shadow_res"),
                         enabled(options, "gfx_ssao"), enabled(options, "gfx_soft_shadows"), enabled(options, "gfx_hdr_tonemap"),
                         enabled(options, "gfx_reversed_z"));

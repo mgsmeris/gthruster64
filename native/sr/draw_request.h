@@ -43,6 +43,7 @@ struct DrawArgs {
     void* proxyData = nullptr;        // the client entity; only the game thread uses it
     int flags = 0;                    // DrawFlag bits: the opaque-only and translucent-only filters
     uint32_t passes = kPassModel;
+    bool groupable = false;                            // a static prop: its model pass may be drawn grouped with other props' (setGroupable)
     const LightingState* lighting = nullptr;           // DrawModelInfo's own cube and lights (static props); null uses the context's
     std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
     const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
@@ -70,6 +71,7 @@ struct DrawRequest {
     const BindToken* binds = nullptr;           // one per mesh with groups, in draw order
     const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
     uint32_t passes = kPassModel;
+    bool groupable = false;
     const LightingState* lighting = nullptr;
     const DecalLodView* decals = nullptr;       // the decals of the drawn LOD at the time of the call; pinned by the drawer until the frame has been executed
     const BindToken* decalBinds = nullptr;      // one per shown decal

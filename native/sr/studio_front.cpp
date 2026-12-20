@@ -375,6 +375,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     if (services_->farView && services_->farView() && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
+    args.groupable = true;
     drawer_->drawModel(context_, args, nullptr);
     flushUnframedDraws();
 }

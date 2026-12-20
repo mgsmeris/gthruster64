@@ -61,6 +61,8 @@ public:
     // One range of a geometry; `colors` is the colour stream set for the draw, or null, `flex` the flexes of the group the draw is in, or null.
     virtual void drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
                               const ColorStream* colors, const FlexDraw* flex) = 0;
+    // The draws that follow are a static prop's model pass (SubStream::setGroupable), until it is called with false.
+    virtual void groupDraws(bool on) { (void)on; }
     // `___glintbuildmaterial`, the material the render target glint is drawn with; null when it cannot be made.
     virtual g64ms::IMaterial* glintMaterial() = 0;
     // Writes the 32x32 BGRA image of an eye's glint into a procedural texture. Where this runs is the host's rule.
@@ -78,6 +80,7 @@ public:
     void setEyeParams(const EyeShaderParams& params) override;
     void setGlint(const EyeGlintDraw& glint) override;
     void setColorStream(const ColorStream* stream) override;
+    void setGroupable(bool on) override;
     void setShadow(const ShadowState* shadow) override;
     void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) override;
     void bind(BindToken token) override;
@@ -108,6 +111,7 @@ private:
     bool weightsSet_ = false;
     ColorStream colorStream_;
     bool hasColorStream_ = false;
+    bool groupable_ = false;
     // The flexes recorded for the group being drawn: the draws that follow, until another group's weights come, carry them.
     GeometryHandle flexGeometry_ = kNoGeometry;
     uint32_t flexGroup_ = 0;

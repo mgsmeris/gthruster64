@@ -28,6 +28,7 @@
 #include "lightmaps.h"
 #include "render_context.h"
 #include "queued_context.h"
+#include "queued_mesh.h"
 #include "material_dict.h"
 #include "occlusion_queries.h"
 #include "parallel_draws.h"
@@ -43,6 +44,9 @@ extern "C" void Sa12SetLog(void (*log)(const char*), void* stockFactory);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
+extern "C" void Sa12SetInstancing(bool on);
+extern "C" void Sa12GroupDraws(bool on);
+extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances);
 
 // CMeshBuilder::End references materialsystem's index generators; the test never generates indices.
 void GenerateSequentialIndexBuffer(unsigned short*, int, int) {}
@@ -107,7 +111,8 @@ private:
 };
 
 // The materials the pixel comparison is made on: opaque unlit materials over textures of the game, whose drawn colour
-// the files themselves predict. They are served as .vmt files under materials/g64test/ on top of the game's files.
+// the files themselves predict. They are served as .vmt files under materials/g64test/ on top of the game's files, with the
+// model materials of the instanced props test (g64test/prop#: VertexLitGeneric over the first of those textures).
 const char* const kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfloor005a", "dev/dev_measuregeneric01", "concrete/forest_road01",
                                           "concrete/concretefloor_bunker02a", "brick/brickwall003a", "nature/blendsandsand008a", "metal/metalfloor001a"};
 
@@ -115,11 +120,13 @@ class ReferenceVmts final : public VmtFileSource {
 public:
     explicit ReferenceVmts(VpkFiles& files) : files_(files) {}
     bool read(std::string_view path, std::vector<char>& bytes) override {
-        constexpr std::string_view kPrefix = "materials/g64test/unlit";
-        if (path.substr(0, kPrefix.size()) != kPrefix) return files_.read(path, bytes);
-        const size_t index = static_cast<size_t>(std::atoi(std::string(path.substr(kPrefix.size())).c_str()));
+        constexpr std::string_view kPrefix = "materials/g64test/unlit", kPropPrefix = "materials/g64test/prop";
+        const bool prop = path.substr(0, kPropPrefix.size()) == kPropPrefix;
+        if (!prop && path.substr(0, kPrefix.size()) != kPrefix) return files_.read(path, bytes);
+        const size_t index = static_cast<size_t>(std::atoi(std::string(path.substr(prop ? kPropPrefix.size() : kPrefix.size())).c_str()));
         if (index >= std::size(kReferenceTextures)) return false;
-        const std::string text = std::string("\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n}\n";
+        const std::string text = prop ? std::string("\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n\t\"$model\" \"1\"\n}\n"
+                                      : std::string("\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n}\n";
         bytes.assign(text.begin(), text.end());
         return true;
     }
@@ -823,6 +830,175 @@ int main(int argc, char** argv) {
                   std::to_string(mixedAlone.boundMarks) + " / " + std::to_string(mixedWorkers.boundMarks));
             const int mixedValidation = Sa12DebugErrors(first, sizeof first);
             check(mixedValidation == 0, "D3D12 validation layer: no errors with runs dropped", mixedValidation ? first : "");
+
+            // 6e. instanced props (docs/instanced-props.md): a quad mesh of each of three model materials drawn many times, each with
+            // its own model matrix, ambient cube and place in a shared colour mesh (or none), marked as static props' model passes and
+            // given their colours the way the studio services do. Grouped, they must give the pixels they give drawn one by one, on the
+            // render thread alone and on the workers, with far fewer draw calls.
+            std::printf("instanced props\n");
+            constexpr int kPropMaterials = 3, kPropGrid = 12, kProps = kPropGrid * kPropGrid, kPropFrames = 3, kWarmFrames = 1, kQuadCorners = 4, kColorBytes = 4;
+            std::vector<Material*> propMaterials;
+            for (int i = 0; i < kPropMaterials; ++i) {
+                Material* material = dict.find("g64test/prop" + std::to_string(i), "Model textures", false);
+                if (!material || material->IsErrorMaterial() || !material->shader()) continue;
+                context.bind(*material);
+                propMaterials.push_back(material);
+            }
+            check(propMaterials.size() == kPropMaterials && stack->settle(60000), "VertexLitGeneric model materials made and their textures loaded");
+            struct GroupMark {
+                bool on;
+            };
+            struct ColorMark {
+                QueuedMesh* mesh;
+                QueuedMesh* colors;
+                int offset;
+            };
+            // Sa12GroupDraws as the studio services call it around a prop's model pass, on the thread that draws it
+            const auto markGroup = [](g64ms::RenderQueue& queue, bool on) {
+                auto* command = queue.recording().append<GroupMark>([](void*, const void* payload) { Sa12GroupDraws(static_cast<const GroupMark*>(payload)->on); });
+                command->on = on;
+                queue.recording().markLast(CommandKind::State);
+            };
+            // a prop's colour stream as the studio services set it: on the static mesh's twin, from the thread that draws
+            const auto setColors = [](g64ms::RenderQueue& queue, QueuedMesh* mesh, QueuedMesh* colors, int offset) {
+                auto* command = queue.recording().append<ColorMark>([](void*, const void* payload) {
+                    const auto* mark = static_cast<const ColorMark*>(payload);
+                    mark->mesh->backing()->SetColorMesh(mark->colors ? mark->colors->backing() : nullptr, mark->offset);
+                });
+                *command = {mesh, colors, offset};
+                queue.recording().markLast(CommandKind::State);
+            };
+            struct PropFrames {
+                std::vector<uint8_t> pixels;
+                uint64_t draws = 0, held = 0, instancedDraws = 0, instances = 0;
+                ParallelDraws::Totals runs;   // over the counted frames
+            };
+            const auto instancingStats = [](uint64_t (&out)[3]) { Sa12InstancingStats(&out[0], &out[1], &out[2]); };
+            const auto renderProps = [&](g64ms::BufferExecutor* runs, bool instanced) {
+                PropFrames out;
+                Sa12SetInstancing(instanced);
+                context.setRenderTarget(0, 0);
+                context.setViewport({0, 0, kSize, kSize});
+                g64ms::RenderQueue queue({&executor, 2, true, runs});
+                g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                std::vector<QueuedMesh*> meshes;
+                for (Material* material : propMaterials) {
+                    const VertexFormat_t format = material->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                    IMesh* mesh = queued.CreateStaticMesh(format, "drawtest", static_cast<g64ms::IMaterial*>(material));
+                    fillQuadMesh(*mesh, format, -0.5f, -0.5f, 1.0f, 1.0f);
+                    meshes.push_back(static_cast<QueuedMesh*>(mesh));
+                }
+                auto* colors = static_cast<QueuedMesh*>(queued.CreateStaticMesh(VERTEX_COLOR, "drawtest", nullptr));
+                MeshDesc_t desc;
+                colors->LockMesh(kProps * kQuadCorners, 0, desc);
+                for (int v = 0; v < kProps * kQuadCorners; ++v) {
+                    uint8_t* colour = desc.m_pColor + static_cast<size_t>(v) * static_cast<size_t>(desc.m_VertexSize_Color);
+                    colour[0] = static_cast<uint8_t>(v * 37);
+                    colour[1] = static_cast<uint8_t>(255 - v * 11);
+                    colour[2] = static_cast<uint8_t>(64 + v * 5);
+                    colour[3] = 255;
+                }
+                colors->UnlockMesh(kProps * kQuadCorners, 0, desc);
+                const float cell = static_cast<float>(kSize) / kPropGrid;
+                // the first frame uploads the meshes (no run keeps a static mesh write) and asks for the instanced shaders and
+                // pipelines; the frames after it are counted
+                uint64_t drawsBefore = 0, before[3] = {}, after[3];
+                for (int frame = 0; frame < kPropFrames; ++frame) {
+                    if (frame == kWarmFrames) {
+                        // a frame's last props stay held until something else goes on the list (here the read back; in the game
+                        // the present), so the counts are taken after one
+                        uint8_t pixel[4];
+                        queued.finish();
+                        context.readPixels(0, 0, 1, 1, pixel);
+                        drawsBefore = statsDraws();
+                        instancingStats(before);
+                        if (runs) out.runs = parallel->totals();
+                    }
+                    queued.ClearColor4ub(255, 0, 255, 255);
+                    queued.ClearBuffers(true, true, false);
+                    queued.MatrixMode(MATERIAL_PROJECTION);
+                    queued.LoadIdentity();
+                    queued.Ortho(0, 0, kSize, kSize, -1, 1);
+                    queued.MatrixMode(MATERIAL_VIEW);
+                    queued.LoadIdentity();
+                    queued.DisableAllLocalLights();
+                    queued.SetNumBoneWeights(0);
+                    for (int i = 0; i < kProps; ++i) {
+                        // the materials interleaved, every other pair of props with its own four colours of the shared mesh
+                        const size_t m = static_cast<size_t>(i % kPropMaterials);
+                        const bool coloured = i / kPropMaterials % 2 == 0;
+                        queued.Bind(static_cast<g64ms::IMaterial*>(propMaterials[m]), nullptr);
+                        Vector4D cube[6];
+                        for (int side = 0; side < 6; ++side)
+                            cube[side].Init(0.2f + 0.08f * static_cast<float>((i * 7 + side) % 10), 0.3f + 0.06f * static_cast<float>(i * 3 % 11),
+                                            0.25f + 0.07f * static_cast<float>((i + side * 5) % 9), 1.0f);
+                        queued.SetAmbientLightCube(cube);
+                        queued.MatrixMode(MATERIAL_MODEL);
+                        queued.LoadIdentity();
+                        queued.Translate((static_cast<float>(i % kPropGrid) + 0.5f) * cell, (static_cast<float>(i / kPropGrid) + 0.5f) * cell, 0.0f);
+                        queued.Rotate(static_cast<float>(i * 23 % 90), 0.0f, 0.0f, 1.0f);
+                        const float size = cell * (0.45f + 0.05f * static_cast<float>(i % 5));
+                        queued.Scale(size, size, 1.0f);
+                        markGroup(queue, true);
+                        if (coloured) setColors(queue, meshes[m], colors, i * kQuadCorners * kColorBytes);
+                        static_cast<IMesh*>(meshes[m])->Draw();
+                        if (coloured) setColors(queue, meshes[m], nullptr, 0);
+                        markGroup(queue, false);
+                    }
+                    queued.endFrame();
+                }
+                queued.finish();
+                out.pixels.resize(static_cast<size_t>(kSize) * kSize * 4);
+                context.readPixels(0, 0, kSize, kSize, out.pixels.data());
+                instancingStats(after);
+                if (runs) {
+                    const ParallelDraws::Totals now = parallel->totals();
+                    out.runs = {now.workerDraws - out.runs.workerDraws, now.renderThreadDraws - out.runs.renderThreadDraws, now.runs - out.runs.runs,
+                                now.dropped - out.runs.dropped, now.lastHazard};
+                }
+                out.draws = statsDraws() - drawsBefore;
+                out.held = after[0] - before[0];
+                out.instancedDraws = after[1] - before[1];
+                out.instances = after[2] - before[2];
+                for (QueuedMesh* mesh : meshes) queued.DestroyStaticMesh(mesh);
+                queued.DestroyStaticMesh(colors);
+                queued.finish();
+                return out;
+            };
+            const PropFrames oneByOne = renderProps(nullptr, false);
+            const PropFrames grouped = renderProps(nullptr, true);
+            const PropFrames groupedOnWorkers = renderProps(parallel.get(), true);
+            const ParallelDraws::Totals& workerRuns = groupedOnWorkers.runs;
+            Sa12SetInstancing(false);
+            std::printf("  %d props of %d materials, %d counted frames: %llu sa12 draws one by one; grouped %llu draws (%llu instanced, %llu instances, %llu props held) "
+                        "on the render thread, %llu draws (%llu instanced, %llu instances) with workers (%llu runs kept, %llu dropped)%s%s\n",
+                        kProps, kPropMaterials, kPropFrames - kWarmFrames, static_cast<unsigned long long>(oneByOne.draws), static_cast<unsigned long long>(grouped.draws),
+                        static_cast<unsigned long long>(grouped.instancedDraws), static_cast<unsigned long long>(grouped.instances),
+                        static_cast<unsigned long long>(grouped.held), static_cast<unsigned long long>(groupedOnWorkers.draws),
+                        static_cast<unsigned long long>(groupedOnWorkers.instancedDraws), static_cast<unsigned long long>(groupedOnWorkers.instances),
+                        static_cast<unsigned long long>(workerRuns.runs), static_cast<unsigned long long>(workerRuns.dropped),
+                        workerRuns.dropped && workerRuns.lastHazard ? ", last hazard: " : "", workerRuns.dropped && workerRuns.lastHazard ? workerRuns.lastHazard : "");
+            const uint64_t propDraws = static_cast<uint64_t>(kProps) * (kPropFrames - kWarmFrames);
+            check(oneByOne.draws == propDraws && oneByOne.held == 0, "instancing off: one draw per prop, none held", std::to_string(oneByOne.draws));
+            check(grouped.held == propDraws && grouped.instances == propDraws, "instancing on: every prop held and drawn as an instance",
+                  std::to_string(grouped.held) + " held, " + std::to_string(grouped.instances) + " instances");
+            check(grouped.draws * 10 <= oneByOne.draws, "grouped draws are a tenth of the props' or fewer", std::to_string(grouped.draws));
+            // each worker groups its own slice of the props: up to a draw per group per worker
+            check(workerRuns.runs > 0 && workerRuns.dropped == 0 && groupedOnWorkers.held == propDraws && groupedOnWorkers.draws * 5 <= oneByOne.draws,
+                  "the workers recorded the props' runs and drew them grouped", std::to_string(groupedOnWorkers.draws) + " draws");
+            size_t groupedDiffer = 0, workersDiffer = 0, propPixels = 0;
+            for (size_t i = 0; i < oneByOne.pixels.size(); ++i) {
+                groupedDiffer += oneByOne.pixels[i] != grouped.pixels[i];
+                workersDiffer += oneByOne.pixels[i] != groupedOnWorkers.pixels[i];
+            }
+            for (size_t i = 0; i < oneByOne.pixels.size(); i += 4)
+                propPixels += oneByOne.pixels[i] != 255 || oneByOne.pixels[i + 1] != 0 || oneByOne.pixels[i + 2] != 255;
+            check(groupedDiffer == 0, "the grouped props' pixels equal those drawn one by one", std::to_string(groupedDiffer) + " bytes differ");
+            check(workersDiffer == 0, "the props grouped on the workers equal those drawn one by one", std::to_string(workersDiffer) + " bytes differ");
+            check(propPixels > 10000, "the compared props are drawn", std::to_string(propPixels) + " pixels");
+            const int propValidation = Sa12DebugErrors(first, sizeof first);
+            check(propValidation == 0, "D3D12 validation layer: no errors from the grouped props", propValidation ? first : "");
+
             parallel.reset();
             context.setRenderTarget(colorTarget, depthTarget);
         }

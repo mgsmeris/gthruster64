@@ -168,7 +168,13 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
     }
 
     MeshCursor cursor;
-    if (request.passes & kPassModel) recordMeshes(request, stream, &cursor, false);
+    if (request.passes & kPassModel) {
+        // a rigid static prop's model pass, and nothing else of it, may be drawn grouped with other props'
+        const bool groupable = request.groupable && !skinned;
+        if (groupable) stream.setGroupable(true);
+        recordMeshes(request, stream, &cursor, false);
+        if (groupable) stream.setGroupable(false);
+    }
     if ((request.passes & kPassDecals) && request.decals) recordDecals(request, stream, &cursor);
     if (request.passes & kPassShadows) recordShadows(request, stream, &cursor);
 }
@@ -247,6 +253,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->context = block;
     request->lod = lod;
     request->passes = args.passes;
+    request->groupable = args.groupable;
     request->lighting = args.lighting ? copyToArena(front_, args.lighting, 1) : &block->lighting;
     request->numBones = args.numBones;
     request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));

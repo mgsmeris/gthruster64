@@ -817,6 +817,7 @@ static std::wstring g_dataFolder;
 static std::wstring DataFolder() { return g_dataFolder.empty() ? ShaderManager::ModuleFolder() : g_dataFolder; }
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
+static bool g_instancing = false;         // shaderapi_instanced_props (docs/instanced-props.md)
 static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
@@ -902,6 +903,7 @@ public:
         }
         render.log = Say;
         render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
+        render.instancing = g_instancing;
         render.quality = g_quality;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
@@ -1005,6 +1007,7 @@ public:
                         (unsigned long long)n, (unsigned long long)s_shaders.failed.load(), s_shaders.QueueLength());
                 lastN = n; lastMs = ms; lastDisk = disk; lastPre = pre; lastWaits = waits;
                 if (render.source) ReportWarmup();
+                if (render.instancing) ReportInstancing();
             }
         }
         HRESULT hr = frame.Present();
@@ -1143,6 +1146,18 @@ public:
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { Say("shaderapi12: r_flashlightdepthres not writable; shadow maps stay as they are"); }
         shadowMapRaised = true;
+    }
+    // shaderapi_instanced_props, every 10 s: the static-prop draws held for grouping, the instanced draws made of them with their
+    // instances, and the held draws recorded alone (no other of their group came, or their registers lay in another upload block).
+    void ReportInstancing()
+    {
+        static uint64_t lastIn = 0, lastOut = 0, lastInstances = 0;
+        const uint64_t in = render.heldIn, out = render.instancedOut, instances = render.instancesDrawn;
+        if (in != lastIn)
+            Say("shaderapi12: instanced props in the last 10 s: %llu static-prop draws in, %llu instanced draws out with %llu instances, %llu drawn alone; %llu instanced pipelines failed",
+                (unsigned long long)(in - lastIn), (unsigned long long)(out - lastOut), (unsigned long long)(instances - lastInstances),
+                (unsigned long long)((in - lastIn) - (instances - lastInstances)), (unsigned long long)render.instancedPipelines.Failed());
+        lastIn = in; lastOut = out; lastInstances = instances;
     }
     // With it: the pipelines made in the last 10 s, and those a draw had to ask for.
     void ReportWarmup()
@@ -1537,11 +1552,18 @@ public:
             // targets and texture states as the last pass left them while nothing they come
             // from changed: bindings (texVersion), the list, and every resource state
             Frame& fr = device->frame;
+            // a pass that may join the static-prop draws held for grouping (draw.h) prepares with them still held, while its targets
+            // stay; any other pass has them recorded first
+            Renderer& home = device->render;
+            const bool mayJoin = home.grouping && home.instancing && eff.UsesShaders() && Renderer::Groupable(eff);
+            if (!mayJoin) home.ReleaseHeld();
+            fr.keepHeld = mayJoin;
             fr.List();
             bool sameTargets = prepGeneration == fr.generation && prepRtVersion == rtVersion && prepTransitions == T().transitions
                                && prepBack == fr.backTransitions && prepSceneTargets == device->render.sceneTargetsVersion;
-            if (!sameTargets) UpdateTargets();
+            if (!sameTargets) { fr.keepHeld = false; UpdateTargets(); }
             PrepareTextures(*st.snap, !sameTargets || prepTexVersion != texVersion);
+            fr.keepHeld = false;
             prepGeneration = fr.generation; prepRtVersion = rtVersion; prepTexVersion = texVersion; prepTransitions = T().transitions; prepBack = fr.backTransitions;
             prepSceneTargets = device->render.sceneTargetsVersion;
         }
@@ -2142,8 +2164,9 @@ public:
         s->m_bAmbientLight = AmbientOn();
         s->m_nNumLights = numLights;
         // GMod's LightState_t has the two bools in the other order: byte 5 is static vertex
-        // lighting (shaderapidx9 writes HasColorMesh there), which the sdk header calls texel
-        s->m_bStaticLightTexel = cur.mesh && cur.mesh->colorMesh != nullptr;
+        // lighting (shaderapidx9 writes HasColorMesh there), which the sdk header calls texel. A parallel run's worker keeps the
+        // mesh's colour stream as its own (Mesh::RunStreams).
+        s->m_bStaticLightTexel = cur.mesh && cur.mesh->DrawColorMesh() != nullptr;
         s->m_bStaticLightVertex = false;
     }
     int GetCurrentLightCombo() const override { return 0; }     // DX8 only
@@ -3724,6 +3747,10 @@ extern "C" void Sa12RecorderEnter(Sa12Recorder* recorder)
 extern "C" const char* Sa12RecorderLeave(Sa12Recorder* recorder)
 {
     Recorder& r = *recorder;
+    // the slice's held static-prop draws go on its list, unless the run is dropped anyway
+    if (r.run.hazard) r.render.DropHeld();
+    else r.render.ReleaseHeld();
+    r.render.grouping = false;
     sa12::t_run = nullptr;
     r.render.runList = nullptr;
     if (FAILED(r.list->Close()) && !r.run.hazard) r.run.hazard = "the worker's list did not close";
@@ -3789,6 +3816,33 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
     sa12::g_textureHeaps = sa12::s_dev.render.textureHeaps = textureHeaps;
     sa12::g_constantReuse = constantReuse; sa12::g_depthOnlyDraws = depthOnlyDraws;
     sa12::s_dev.render.constantReuse = constantReuse; sa12::s_dev.render.depthOnlyDraws = depthOnlyDraws;
+}
+// shaderapi_instanced_props (docs/instanced-props.md): static props drawn instanced; applied to the device made next and the current one.
+extern "C" void Sa12SetInstancing(bool on)
+{
+    sa12::ApiLock lock;
+    sa12::g_instancing = on;
+    // a device made already makes the instanced root signature now; one made later does in Renderer::Init
+    if (sa12::s_dev.render.dev) sa12::s_dev.render.SetInstancing(on);
+    else sa12::s_dev.render.instancing = on;
+}
+// The draws that follow are static props' model passes (sr's draw requests, through the studio services), which may be drawn
+// grouped; off after each prop's. Called on the thread that draws them: a parallel run's worker marks its own renderer.
+extern "C" void Sa12GroupDraws(bool on)
+{
+    using namespace sa12;
+    if (InRun())
+    {
+        if (t_run->render) t_run->render->grouping = on;    // the replaying render thread draws nothing
+        return;
+    }
+    s_dev.render.grouping = on;
+}
+// Instanced props so far: static-prop draws held for grouping, the instanced draws made of them and the instances those drew.
+extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances)
+{
+    const sa12::Renderer& r = sa12::s_dev.render;
+    *held = r.heldIn; *instancedDraws = r.instancedOut; *instances = r.instancesDrawn;
 }
 // The image-quality switches (gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
 // gfx_hdr_tonemap, gfx_reversed_z); applied to the device made next and the current one. The depth buffer is made

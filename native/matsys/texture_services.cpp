@@ -108,12 +108,19 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     g64tex::Texture& source = front->texture();
     const uint32_t frames = source.headerReady() ? source.props().frames : 1;
     const uint32_t frameIndex = frames > 1 && frame > 0 ? static_cast<uint32_t>(frame) % frames : 0;
-    if (source.markBound(system_.frame())) boundMarks_.fetch_add(1, std::memory_order_relaxed);
+    // a worker's binds count once its run is kept: a dropped run's slice may have gone past what the render thread then draws
+    if (t_drawRun && t_drawRun->context) t_drawRun->deferred.push_back({&StreamingTextureServices::markBound, this, &source, system_.frame()});
+    else markBound(this, &source, system_.frame());
 
     g64tex::TextureView view = source.view(frameIndex);
     if (!view.gpu && isNullTarget(source)) return bindNullTarget(source, view.version);
     if (!view.gpu) view = system_.standIn(g64tex::StandInKind::Texture2D);   // the header is not read yet: its type is unknown
     return bind(source, frameIndex, view);
+}
+
+void StreamingTextureServices::markBound(void* services, void* texture, uint64_t frame) {
+    if (static_cast<g64tex::Texture*>(texture)->markBound(frame))
+        static_cast<StreamingTextureServices*>(services)->boundMarks_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool StreamingTextureServices::isNullTarget(const g64tex::Texture& texture) {

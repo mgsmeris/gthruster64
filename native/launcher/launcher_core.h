@@ -698,6 +698,7 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "lua_pairs_order", "lua_vm" }, { "disp_shadow_cache", "disp_shadows" },
         { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
+        { "shaderapi_instanced_props", "shaderapi_d3d12" },
         { "gfx_hdr_output", "shaderapi_d3d12" },   // set by the game's Advanced video options, which offer it when the screen can
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
     };

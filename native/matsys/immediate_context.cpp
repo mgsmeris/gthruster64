@@ -15,6 +15,7 @@ ImmediateContext::ImmediateContext(IShaderAPI& api, IShaderDevice& device) : api
 namespace {
 
 constexpr int kQuadVertices = 4;
+constexpr int kBoneIndices = 4;   // a vertex's bone matrix indices
 constexpr int kQuadIndices = 6;
 constexpr unsigned short kQuadTriangles[kQuadIndices] = {0, 2, 1, 1, 2, 3};
 
@@ -243,13 +244,19 @@ void ImmediateContext::drawQuad(Material& material, float x, float y, float widt
     ++drawCalls_;
 }
 
-void drawQuadInMesh(IMesh& mesh, VertexFormat_t format, float x, float y, float width, float height) {
+void fillQuadMesh(IMesh& mesh, VertexFormat_t format, float x, float y, float width, float height) {
     mesh.SetPrimitiveType(MATERIAL_TRIANGLES);
     MeshDesc_t desc;
     mesh.LockMesh(kQuadVertices, kQuadIndices, desc);
+    if (desc.m_pBoneWeight) for (int corner = 0; corner < kQuadVertices; ++corner) memset(vertexElement(desc.m_pBoneWeight, desc.m_VertexSize_BoneWeight, corner), 0, sizeof(float) * desc.m_NumBoneWeights);
+    if (desc.m_pBoneMatrixIndex) for (int corner = 0; corner < kQuadVertices; ++corner) memset(vertexElement(desc.m_pBoneMatrixIndex, desc.m_VertexSize_BoneMatrixIndex, corner), 0, sizeof *desc.m_pBoneMatrixIndex * kBoneIndices);
     for (int corner = 0; corner < kQuadVertices; ++corner) writeQuadVertex(desc, format, corner, x, y, width, height);
     for (int i = 0; i < kQuadIndices; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + kQuadTriangles[i]);
     mesh.UnlockMesh(kQuadVertices, kQuadIndices, desc);
+}
+
+void drawQuadInMesh(IMesh& mesh, VertexFormat_t format, float x, float y, float width, float height) {
+    fillQuadMesh(mesh, format, x, y, width, height);
     mesh.Draw();
 }
 

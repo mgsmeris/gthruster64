@@ -112,6 +112,7 @@ void ParallelDraws::workerMain(Kit& kit) {
         seen = kit.go.load(std::memory_order_acquire);
         if (stopping_.load(std::memory_order_acquire)) return;
         kit.thread.hazard = nullptr;
+        kit.thread.deferred.clear();
         t_drawRun = &kit.thread;
         Sa12RecorderEnter(kit.recorder);
         for (size_t i = kit.begin; i < kit.end && !abort_.load(std::memory_order_relaxed); ++i)
@@ -255,6 +256,8 @@ ParallelDraws::RunResult ParallelDraws::runParallel(size_t begin, size_t end, ui
     const bool keep = !abort_.load(std::memory_order_acquire);
     if (Sa12RunEnd(recorders.data(), n, keep)) {
         primary.forgetDynamicUpload();
+        for (int k = 0; k < n; ++k)
+            for (const DrawRunThread::Deferred& d : kits_[static_cast<size_t>(k)]->thread.deferred) d.apply(d.owner, d.item, d.value);
         ++totals_.runs;
         ++window_.runs;
         return RunResult::Kept;

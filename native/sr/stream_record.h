@@ -32,6 +32,10 @@ public:
         put(stream != nullptr);
         if (stream) put(*stream);
     }
+    void setGroupable(bool on) override {
+        begin(Op::Groupable);
+        put(on);
+    }
     void setShadow(const ShadowState* shadow) override {
         begin(Op::Shadow);
         put(shadow != nullptr);
@@ -89,7 +93,7 @@ public:
 
     enum class Op : uint8_t {
         Lighting, EyeParams, Glint, ColorStream, Shadow, DrawDynamic, Bind, ColorModulation, ModelMatrix, BonePalette, BoneMap,
-        NumBoneWeights, DrawGeometry, MorphWeights,
+        NumBoneWeights, DrawGeometry, MorphWeights, Groupable,
     };
 
 private:
@@ -162,6 +166,7 @@ void StreamRecording::replay(SubStream& target) const {
             target.setColorStream(present ? &stream : nullptr);
             break;
         }
+        case Op::Groupable: target.setGroupable(in.get<bool>()); break;
         case Op::Shadow: {
             const bool present = in.get<bool>();
             ShadowState shadow;
