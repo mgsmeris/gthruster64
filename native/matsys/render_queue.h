@@ -29,10 +29,18 @@ namespace g64ms {
 // Work the render thread runs between buffers on the game thread's behalf; the game thread waits for it.
 using ServiceFn = void (*)(void* executor, void* argument);
 
+// Runs a buffer's commands in its place (parallel_draws.h); the commands' executor is the queue's.
+class BufferExecutor {
+public:
+    virtual ~BufferExecutor() = default;
+    virtual void execute(const FrameBuffer& buffer, void* executor) = 0;
+};
+
 struct RenderQueueConfig {
     void* executor = nullptr;
     int maxLead = 2;          // published, unexecuted frames the game thread may be ahead by
     bool threaded = true;     // false: execute inline at publication
+    BufferExecutor* bufferExecutor = nullptr;   // null: the buffer runs its commands itself
 };
 
 struct RenderQueueStats {
@@ -110,6 +118,7 @@ private:
     void waitForJobs(uint64_t jobCount);         // until `jobCount` jobs have finished
 
     void* executor_;
+    BufferExecutor* bufferExecutor_;
     int maxLead_;
 
     std::unique_ptr<FrameBuffer> recording_;

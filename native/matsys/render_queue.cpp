@@ -24,7 +24,7 @@ uint64_t nanosecondsSince(std::chrono::steady_clock::time_point start) {
 }   // namespace
 
 RenderQueue::RenderQueue(const RenderQueueConfig& config)
-    : executor_(config.executor), maxLead_(std::max(config.maxLead, 1)), recording_(std::make_unique<FrameBuffer>()) {
+    : executor_(config.executor), bufferExecutor_(config.bufferExecutor), maxLead_(std::max(config.maxLead, 1)), recording_(std::make_unique<FrameBuffer>()) {
     executorThread_ = std::this_thread::get_id();
     if (config.threaded) {
         thread_ = std::thread(&RenderQueue::renderThreadMain, this);
@@ -169,7 +169,8 @@ void RenderQueue::runJob(Job& job) {
     bool endsFrame = false;
     const auto start = std::chrono::steady_clock::now();
     if (job.buffer) {
-        job.buffer->execute(executor_);
+        if (bufferExecutor_) bufferExecutor_->execute(*job.buffer, executor_);
+        else job.buffer->execute(executor_);
         commands = job.buffer->commandCount();
         endsFrame = job.buffer->endsFrame();
     } else {

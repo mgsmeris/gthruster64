@@ -123,6 +123,27 @@ void RenderContext::Bind(IMaterial* material, void* proxyData) {
     immediate_.bind(*target, materialOf(material));
 }
 
+// Everything a state or draw command reads of the context itself; the shader API's state is copied by the shader API.
+void RenderContext::copyDrawState(const RenderContext& from) {
+    immediate_.copyDrawState(from.immediate_);
+    clipPlanes_ = from.clipPlanes_;
+    clippingEnabled_ = from.clippingEnabled_;
+    heightClipZ_ = from.heightClipZ_;
+    heightClipping_ = from.heightClipping_;
+    heightClipMode_ = from.heightClipMode_;
+    renderDepth_ = from.renderDepth_;
+    localCubemap_ = from.localCubemap_;
+    std::copy_n(from.depthRange_, 2, depthRange_);
+    flashlightMode_ = from.flashlightMode_;
+    fogMaxDensity_ = from.fogMaxDensity_;
+    std::copy_n(from.floatParameters_, kRenderingParameters, floatParameters_);
+    std::copy_n(from.intParameters_, kRenderingParameters, intParameters_);
+    std::copy_n(from.vectorParameters_, kRenderingParameters, vectorParameters_);
+    morphs_ = from.morphs_;
+    boundMorph_ = from.boundMorph_;
+    lastDynamic_ = {};
+}
+
 void RenderContext::bindRecorded(Material& material, IMaterialVar** params, Material* bound) {
     material.setRenderParams(params);
     immediate_.bind(material, bound);

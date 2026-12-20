@@ -34,7 +34,7 @@ void* FrameBuffer::append(CommandFn run, uint32_t payloadBytes) {
     Chunk& chunk = chunkWithRoom(total);
     std::byte* record = alignedStart(chunk.memory.get()) + chunk.used;
     chunk.used += total;
-    new (record) CommandHeader{run, payloadBytes, 0};
+    last_ = new (record) CommandHeader{run, payloadBytes, static_cast<uint32_t>(CommandKind::Serial)};
     ++commandCount_;
     commandBytes_ += total;
     return record + sizeof(CommandHeader);
@@ -72,6 +72,20 @@ void FrameBuffer::execute(void* executor) const {
     }
 }
 
+void FrameBuffer::collect(std::vector<CommandRef>& out) const {
+    out.clear();
+    out.reserve(commandCount_);
+    for (const Chunk& chunk : commandChunks_) {
+        const std::byte* cursor = alignedStart(chunk.memory.get());
+        const std::byte* end = cursor + chunk.used;
+        while (cursor < end) {
+            const auto* header = reinterpret_cast<const CommandHeader*>(cursor);
+            out.push_back({header->run, cursor + sizeof(CommandHeader), static_cast<CommandKind>(header->reserved)});
+            cursor += sizeof(CommandHeader) + alignUp(header->payloadBytes);
+        }
+    }
+}
+
 void FrameBuffer::recycle() {
     for (const Retained& entry : retained_) entry.release(entry.object);
     retained_.clear();
@@ -87,6 +101,7 @@ void FrameBuffer::recycle() {
     trim(dataPages_);
     commandCount_ = commandBytes_ = dataBytes_ = 0;
     endsFrame_ = false;
+    last_ = nullptr;
 }
 
 }   // namespace g64ms

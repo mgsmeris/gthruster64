@@ -15,7 +15,7 @@ void LightmapPages::releaseAll() {
     for (const Page& page : pages_) api_.DeleteTexture(page.texture);
     pages_.clear();
     white_ = kInvalidPage;
-    current_ = kInvalidPage;
+    for (int& page : current_) page = kInvalidPage;
 }
 
 void LightmapPages::pageSize(int page, int& width, int& height) const {

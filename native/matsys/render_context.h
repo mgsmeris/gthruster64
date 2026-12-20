@@ -92,6 +92,10 @@ public:
     ImmediateContext& immediate() { return immediate_; }
     // The hardware morph manager the morph slots call; without one CreateMorph fails and the others do nothing.
     void setMorphs(MorphManager* morphs) { morphs_ = morphs; }
+    // A parallel draw run (parallel_draws.h): a worker's context starts its slice with the draw state `from` has there; the
+    // render thread's context forgets the dynamic upload it did not make (a worker drew it).
+    void copyDrawState(const RenderContext& from);
+    void forgetDynamicUpload() { lastDynamic_ = {}; }
     // RenderTargetSource: the colour target `id` (0 to 3) of the top of the render target stack.
     ITexture* renderTarget(int id) const override;
     void beginFrame();

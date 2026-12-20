@@ -29,9 +29,12 @@
 #include "render_context.h"
 #include "queued_context.h"
 #include "material_dict.h"
+#include "occlusion_queries.h"
+#include "parallel_draws.h"
 #include "shader_system.h"
 #include "shader_util.h"
 #include "texture_stack.h"
+#include "tone_mapping.h"
 #include "vpk.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
@@ -433,7 +436,8 @@ int main(int argc, char** argv) {
     // 6. the render context: GMod's 199-slot vtable, binds with proxies, state forwarded to the shader API
     std::printf("render context\n");
     {
-        RenderContext rc({*api, *device, context, lightmaps, util, stack->services()});
+        OcclusionQueries rcQueries(*api);
+        RenderContext rc({*api, *device, context, lightmaps, util, stack->services(), rcQueries});
         struct Anchor { const char* name; int found; int expected; };
         using Ctx = g64ms::IMatRenderContext;
         const Anchor anchors[] = {
@@ -497,7 +501,9 @@ int main(int argc, char** argv) {
     // 6b. the same scene drawn through the immediate context and through the queued context, inline and on the render thread
     std::printf("queued render context\n");
     {
-        RenderContext executor({*api, *device, context, lightmaps, util, stack->services()});
+        OcclusionQueries queries(*api);
+        ToneMapping toneMapping(*hardware, nullptr);
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), queries});
         int backWidth = 0, backHeight = 0;
         device->GetBackBufferDimensions(backWidth, backHeight);
         lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
@@ -546,7 +552,7 @@ int main(int argc, char** argv) {
         uint64_t inlineDraws = 0, threadedDraws = 0;
         for (const bool threaded : {false, true}) {
             g64ms::RenderQueue queue({&executor, 2, threaded});
-            g64ms::QueuedRenderContext queued({queue, executor, stack->services(), backWidth, backHeight});
+            g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
             beforeDraws = statsDraws();
             for (int frame = 0; frame < 3; ++frame) {
                 drawScene(queued);
@@ -628,6 +634,90 @@ int main(int argc, char** argv) {
         check(drawn > 1000, "the compared scene is not empty", std::to_string(drawn) + " pixels differ from the clear colour");
         const int validation = Sa12DebugErrors(first, sizeof first);
         check(validation == 0, "D3D12 validation layer: no errors from the queued frames", validation ? first : "");
+    }
+
+    // 6c. a scene of many draws through the queued context, its runs recorded on worker threads with copies of the shader DLL
+    // (docs/parallel-draw-recording.md): the pixels and sa12's draw count equal those of the render thread alone
+    std::printf("parallel draw recording\n");
+    {
+        OcclusionQueries queries(*api);
+        ToneMapping toneMapping(*hardware, nullptr);
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), queries});
+        int backWidth = 0, backHeight = 0;
+        device->GetBackBufferDimensions(backWidth, backHeight);
+        lightmaps.setCurrentPage(rampPage);
+        std::vector<Material*> drawable;
+        for (Scene& entry : scene) {
+            const ShaderRenderState* state = entry.material->renderState();
+            if (state && state->groups[0].passCount > 0 && state->vertexFormat != 0) drawable.push_back(entry.material);
+        }
+        constexpr int kGrid = 24;   // 576 quads a frame, each a bind and a draw
+        const auto drawMany = [&](g64ms::IMatRenderContext& ctx) {
+            ctx.ClearColor4ub(255, 0, 255, 255);
+            ctx.ClearBuffers(true, true, false);
+            const float cell = static_cast<float>(kSize) / kGrid;
+            for (int i = 0; i < kGrid * kGrid; ++i) {
+                Material& material = *drawable[static_cast<size_t>(i) % drawable.size()];
+                ctx.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                drawQuadInMesh(*ctx.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED,
+                               static_cast<float>(i % kGrid) * cell + 1, static_cast<float>(i / kGrid) * cell + 1, cell - 2, cell - 2);
+            }
+        };
+        const auto statsDraws = [] {
+            uint64_t draws = 0, psos = 0, skipped = 0;
+            const char* error = "";
+            Sa12DrawStats(&draws, &psos, &skipped, &error);
+            return draws;
+        };
+        const auto render = [&](g64ms::BufferExecutor* parallel, std::vector<uint8_t>& pixels) {
+            g64ms::RenderQueue queue({&executor, 2, true, parallel});
+            g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+            const uint64_t before = statsDraws();
+            for (int frame = 0; frame < 3; ++frame) {
+                drawMany(queued);
+                queued.endFrame();
+            }
+            queued.finish();
+            pixels.resize(static_cast<size_t>(kSize) * kSize * 4);
+            context.readPixels(0, 0, kSize, kSize, pixels.data());
+            return statsDraws() - before;
+        };
+        check(drawable.size() >= 4, "materials to draw many times");
+
+        // The render thread alone first: it makes the pipelines, samplers and texture bindings the workers then only read.
+        std::vector<uint8_t> alone, withWorkers;
+        const uint64_t aloneDraws = render(nullptr, alone);
+        wchar_t exePath[MAX_PATH];
+        const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring copies(exePath, exeLength);
+        copies = copies.substr(0, copies.find_last_of(L'\\')) + L"\\shadercopies";
+        std::unique_ptr<ParallelDraws> parallel = ParallelDraws::create(ParallelDrawsParts{
+            *api, *device, lightmaps, util, config, stack->services(), queries, nullptr, hardware, shaders, nullptr, executor, copies, 3, 40});
+        check(parallel != nullptr && parallel->workers() == 3, "three draw workers with their own copies of stdshader_dx9.dll");
+        if (parallel) {
+            const uint64_t parallelDraws = render(parallel.get(), withWorkers);
+            const ParallelDraws::Totals totals = parallel->totals();
+            std::printf("  %llu draws on the workers, %llu on the render thread, %llu runs, %llu dropped%s%s\n",
+                        static_cast<unsigned long long>(totals.workerDraws), static_cast<unsigned long long>(totals.renderThreadDraws),
+                        static_cast<unsigned long long>(totals.runs), static_cast<unsigned long long>(totals.dropped),
+                        totals.lastHazard ? ", last hazard: " : "", totals.lastHazard ? totals.lastHazard : "");
+            check(totals.runs >= 3 && totals.dropped == 0 && totals.workerDraws >= 3u * kGrid * kGrid, "every frame's run was recorded on the workers",
+                  totals.lastHazard ? totals.lastHazard : "");
+            check(parallelDraws == aloneDraws, "the workers made the same sa12 draw calls as the render thread alone",
+                  std::to_string(aloneDraws) + " / " + std::to_string(parallelDraws));
+            size_t differ = 0;
+            for (size_t i = 0; i < alone.size(); ++i) differ += alone[i] != withWorkers[i];
+            check(differ == 0, "the pixels recorded by 3 workers equal the render thread's alone", std::to_string(differ) + " bytes differ");
+            size_t drawn = 0;
+            for (size_t i = 0; i < alone.size(); i += 4) drawn += alone[i] != 255 || alone[i + 1] != 0 || alone[i + 2] != 255;
+            check(drawn > 10000, "the compared scene is not empty", std::to_string(drawn) + " pixels drawn");
+            const int validation = Sa12DebugErrors(first, sizeof first);
+            check(validation == 0, "D3D12 validation layer: no errors from the workers' lists", validation ? first : "");
+            parallel.reset();
+        }
+        lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
+        context.setViewport({0, 0, kSize, kSize});
+        context.setPixelSpaceMatrices(kSize, kSize);
     }
 
     // 7. the shader's per-material cache is released with the material's render state

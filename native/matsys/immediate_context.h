@@ -51,6 +51,12 @@ public:
     // The scale every pixel shader multiplies its output by; 1 without HDR. Sent with every bind.
     void setToneMappingScale(const Vector& scale) { toneMappingScale_ = scale; }
     const Vector& toneMappingScale() const { return toneMappingScale_; }
+    // A parallel draw run's worker context starts with the render thread's bound material and scale (parallel_draws.h).
+    void copyDrawState(const ImmediateContext& from) {
+        current_ = from.current_;
+        bound_ = from.bound_;
+        toneMappingScale_ = from.toneMappingScale_;
+    }
 
     // The dynamic mesh for the bound material (GetDynamicMesh) and static meshes.
     // The dynamic mesh for the bound material, with the caller's own vertex or index buffers when given.

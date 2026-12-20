@@ -27,6 +27,7 @@ struct SnapshotGroup {
     uint8_t passCount = 0;
     std::array<SnapshotId, kMaxPassesPerGroup> snapshots{};
     CBasePerMaterialContextData* contextData = nullptr;   // the shader's per-material draw cache
+    uint32_t contextChangeId = 0;                          // the material's change id contextData was last drawn with
 };
 
 struct ShaderRenderState {

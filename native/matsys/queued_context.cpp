@@ -341,6 +341,13 @@ void QueuedRenderContext::record(Result (RenderContext::*function)(Parameters...
     store(call->arguments, std::forward<Arguments>(arguments)...);
 }
 
+// A call that only changes the executing context's draw state: a parallel draw run may run it (frame_buffer.h).
+template <class Result, class... Parameters, class... Arguments>
+void QueuedRenderContext::recordState(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments) {
+    record(function, std::forward<Arguments>(arguments)...);
+    queue_.recording().markLast(CommandKind::State);
+}
+
 template <class Work>
 void QueuedRenderContext::sync(Work&& work) {
     using Stored = std::remove_reference_t<Work>;
@@ -443,6 +450,7 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
         block->lastBuffer = serial;
     }
     auto* command = buffer.append<BindCommand>(&runBind);
+    buffer.markLast(CommandKind::State);
     command->material = &drawn;
     command->bound = &material;
     command->block = block;
@@ -454,7 +462,7 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
 void QueuedRenderContext::bindStandIn(Material& material) {
     currentMaterial_ = &material;
     currentHidden_ = true;
-    record(&RenderContext::bindHidden);
+    recordState(&RenderContext::bindHidden);
 }
 
 void QueuedRenderContext::Bind(IMaterial* material, void* proxyData) {
@@ -464,7 +472,7 @@ void QueuedRenderContext::Bind(IMaterial* material, void* proxyData) {
 void QueuedRenderContext::BindLocalCubemap(ITexture* texture) {
     localCubemap_ = texture;
     keepTexture(texture);
-    record(&RenderContext::BindLocalCubemap, texture);
+    recordState(&RenderContext::BindLocalCubemap, texture);
 }
 ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_; }
 void QueuedRenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
@@ -473,9 +481,9 @@ int QueuedRenderContext::GetCurrentNumBones() const { return numBones_; }
 void* QueuedRenderContext::GetCurrentProxy() { G64_UNIMPLEMENTED(); return nullptr; }
 void QueuedRenderContext::SetNumBoneWeights(int numBones) {
     numBones_ = numBones;
-    record(&RenderContext::SetNumBoneWeights, numBones);
+    recordState(&RenderContext::SetNumBoneWeights, numBones);
 }
-void QueuedRenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { record(&RenderContext::LoadBoneMatrix, boneIndex, matrix); }
+void QueuedRenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { recordState(&RenderContext::LoadBoneMatrix, boneIndex, matrix); }
 // Answered here, on the game thread: the comparison reads only what a precached material keeps (render_context.cpp).
 int QueuedRenderContext::CompareMaterialCombos(IMaterial* material1, IMaterial* material2, int lightMapID1, int lightMapID2) {
     return executor_.CompareMaterialCombos(material1, material2, lightMapID1, lightMapID2);
@@ -565,90 +573,91 @@ void QueuedRenderContext::ReadPixelsAndStretch(Rect_t* srcRect, Rect_t* dstRect,
 
 
 void QueuedRenderContext::Flush(bool flushHardware) { record(&RenderContext::Flush, flushHardware); }
-void QueuedRenderContext::BindLightmapPage(int lightmapPageID) { record(&RenderContext::BindLightmapPage, lightmapPageID); }
+void QueuedRenderContext::BindLightmapPage(int lightmapPageID) { recordState(&RenderContext::BindLightmapPage, lightmapPageID); }
 void QueuedRenderContext::DepthRange(float zNear, float zFar) { record(&RenderContext::DepthRange, zNear, zFar); }
 void QueuedRenderContext::ClearBuffers(bool bClearColor, bool bClearDepth, bool bClearStencil) { record(&RenderContext::ClearBuffers, bClearColor, bClearDepth, bClearStencil); }
-void QueuedRenderContext::SetAmbientLight(float r, float g, float b) { record(&RenderContext::SetAmbientLight, r, g, b); }
-void QueuedRenderContext::SetLight(int lightNum, const LightDesc_t& desc) { record(&RenderContext::SetLight, lightNum, desc); }
-void QueuedRenderContext::CullMode(MaterialCullMode_t cullMode) { record(&RenderContext::CullMode, cullMode); }
-void QueuedRenderContext::SetHeightClipZ(float z) { record(&RenderContext::SetHeightClipZ, z); }
+void QueuedRenderContext::SetAmbientLight(float r, float g, float b) { recordState(&RenderContext::SetAmbientLight, r, g, b); }
+void QueuedRenderContext::SetLight(int lightNum, const LightDesc_t& desc) { recordState(&RenderContext::SetLight, lightNum, desc); }
+void QueuedRenderContext::CullMode(MaterialCullMode_t cullMode) { recordState(&RenderContext::CullMode, cullMode); }
+void QueuedRenderContext::SetHeightClipZ(float z) { recordState(&RenderContext::SetHeightClipZ, z); }
 void QueuedRenderContext::ClearSelectionNames() { record(&RenderContext::ClearSelectionNames); }
 void QueuedRenderContext::LoadSelectionName(int name) { record(&RenderContext::LoadSelectionName, name); }
 void QueuedRenderContext::PushSelectionName(int name) { record(&RenderContext::PushSelectionName, name); }
 void QueuedRenderContext::PopSelectionName() { record(&RenderContext::PopSelectionName); }
 void QueuedRenderContext::ClearColor3ub(unsigned char r, unsigned char g, unsigned char b) { record(&RenderContext::ClearColor3ub, r, g, b); }
 void QueuedRenderContext::ClearColor4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a) { record(&RenderContext::ClearColor4ub, r, g, b, a); }
-void QueuedRenderContext::OverrideDepthEnable(bool bEnable, bool bDepthEnable) { record(&RenderContext::OverrideDepthEnable, bEnable, bDepthEnable); }
+void QueuedRenderContext::OverrideDepthEnable(bool bEnable, bool bDepthEnable) { recordState(&RenderContext::OverrideDepthEnable, bEnable, bDepthEnable); }
 void QueuedRenderContext::DestroyOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { record(&RenderContext::DestroyOcclusionQueryObject, query); }
 void QueuedRenderContext::BeginOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { record(&RenderContext::BeginOcclusionQueryDrawing, query); }
 void QueuedRenderContext::EndOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { record(&RenderContext::EndOcclusionQueryDrawing, query); }
-void QueuedRenderContext::EnableUserClipTransformOverride(bool bEnable) { record(&RenderContext::EnableUserClipTransformOverride, bEnable); }
-void QueuedRenderContext::UserClipTransform(const ::VMatrix &worldToView) { record(&RenderContext::UserClipTransform, worldToView); }
-void QueuedRenderContext::SetFloatRenderingParameter(int parm_number, float value) { record(&RenderContext::SetFloatRenderingParameter, parm_number, value); }
-void QueuedRenderContext::SetIntRenderingParameter(int parm_number, int value) { record(&RenderContext::SetIntRenderingParameter, parm_number, value); }
-void QueuedRenderContext::SetVectorRenderingParameter(int parm_number, Vector const &value) { record(&RenderContext::SetVectorRenderingParameter, parm_number, value); }
-void QueuedRenderContext::SetStencilEnable(bool onoff) { record(&RenderContext::SetStencilEnable, onoff); }
-void QueuedRenderContext::SetStencilFailOperation(StencilOperation_t op) { record(&RenderContext::SetStencilFailOperation, op); }
-void QueuedRenderContext::SetStencilZFailOperation(StencilOperation_t op) { record(&RenderContext::SetStencilZFailOperation, op); }
-void QueuedRenderContext::SetStencilPassOperation(StencilOperation_t op) { record(&RenderContext::SetStencilPassOperation, op); }
-void QueuedRenderContext::SetStencilCompareFunction(StencilComparisonFunction_t cmpfn) { record(&RenderContext::SetStencilCompareFunction, cmpfn); }
-void QueuedRenderContext::SetStencilReferenceValue(int ref) { record(&RenderContext::SetStencilReferenceValue, ref); }
-void QueuedRenderContext::SetStencilTestMask(uint32 msk) { record(&RenderContext::SetStencilTestMask, msk); }
-void QueuedRenderContext::SetStencilWriteMask(uint32 msk) { record(&RenderContext::SetStencilWriteMask, msk); }
+void QueuedRenderContext::EnableUserClipTransformOverride(bool bEnable) { recordState(&RenderContext::EnableUserClipTransformOverride, bEnable); }
+void QueuedRenderContext::UserClipTransform(const ::VMatrix &worldToView) { recordState(&RenderContext::UserClipTransform, worldToView); }
+void QueuedRenderContext::SetFloatRenderingParameter(int parm_number, float value) { recordState(&RenderContext::SetFloatRenderingParameter, parm_number, value); }
+void QueuedRenderContext::SetIntRenderingParameter(int parm_number, int value) { recordState(&RenderContext::SetIntRenderingParameter, parm_number, value); }
+void QueuedRenderContext::SetVectorRenderingParameter(int parm_number, Vector const &value) { recordState(&RenderContext::SetVectorRenderingParameter, parm_number, value); }
+void QueuedRenderContext::SetStencilEnable(bool onoff) { recordState(&RenderContext::SetStencilEnable, onoff); }
+void QueuedRenderContext::SetStencilFailOperation(StencilOperation_t op) { recordState(&RenderContext::SetStencilFailOperation, op); }
+void QueuedRenderContext::SetStencilZFailOperation(StencilOperation_t op) { recordState(&RenderContext::SetStencilZFailOperation, op); }
+void QueuedRenderContext::SetStencilPassOperation(StencilOperation_t op) { recordState(&RenderContext::SetStencilPassOperation, op); }
+void QueuedRenderContext::SetStencilCompareFunction(StencilComparisonFunction_t cmpfn) { recordState(&RenderContext::SetStencilCompareFunction, cmpfn); }
+void QueuedRenderContext::SetStencilReferenceValue(int ref) { recordState(&RenderContext::SetStencilReferenceValue, ref); }
+void QueuedRenderContext::SetStencilTestMask(uint32 msk) { recordState(&RenderContext::SetStencilTestMask, msk); }
+void QueuedRenderContext::SetStencilWriteMask(uint32 msk) { recordState(&RenderContext::SetStencilWriteMask, msk); }
 void QueuedRenderContext::ClearStencilBufferRectangle(int xmin, int ymin, int xmax, int ymax,int value) { record(&RenderContext::ClearStencilBufferRectangle, xmin, ymin, xmax, ymax, value); }
-void QueuedRenderContext::PopCustomClipPlane() { record(&RenderContext::PopCustomClipPlane); }
-void QueuedRenderContext::DisableAllLocalLights() { record(&RenderContext::DisableAllLocalLights); }
+void QueuedRenderContext::PopCustomClipPlane() { recordState(&RenderContext::PopCustomClipPlane); }
+void QueuedRenderContext::DisableAllLocalLights() { recordState(&RenderContext::DisableAllLocalLights); }
 void QueuedRenderContext::ClearBuffersObeyStencil(bool bClearColor, bool bClearDepth) { record(&RenderContext::ClearBuffersObeyStencil, bClearColor, bClearDepth); }
-void QueuedRenderContext::SetShadowDepthBiasFactors(float fSlopeScaleDepthBias, float fDepthBias) { record(&RenderContext::SetShadowDepthBiasFactors, fSlopeScaleDepthBias, fDepthBias); }
+void QueuedRenderContext::SetShadowDepthBiasFactors(float fSlopeScaleDepthBias, float fDepthBias) { recordState(&RenderContext::SetShadowDepthBiasFactors, fSlopeScaleDepthBias, fDepthBias); }
 void QueuedRenderContext::PerformFullScreenStencilOperation() { record(&RenderContext::PerformFullScreenStencilOperation); }
-void QueuedRenderContext::SetLightingOrigin(Vector vLightingOrigin) { record(&RenderContext::SetLightingOrigin, vLightingOrigin); }
+void QueuedRenderContext::SetLightingOrigin(Vector vLightingOrigin) { recordState(&RenderContext::SetLightingOrigin, vLightingOrigin); }
 void QueuedRenderContext::SetScissorRect(const int nLeft, const int nTop, const int nRight, const int nBottom, const bool bEnableScissor) { record(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor); }
-void QueuedRenderContext::OverrideAlphaWriteEnable(bool bEnable, bool bAlphaWriteEnable) { record(&RenderContext::OverrideAlphaWriteEnable, bEnable, bAlphaWriteEnable); }
-void QueuedRenderContext::OverrideColorWriteEnable(bool bOverrideEnable, bool bColorWriteEnable) { record(&RenderContext::OverrideColorWriteEnable, bOverrideEnable, bColorWriteEnable); }
+void QueuedRenderContext::OverrideAlphaWriteEnable(bool bEnable, bool bAlphaWriteEnable) { recordState(&RenderContext::OverrideAlphaWriteEnable, bEnable, bAlphaWriteEnable); }
+void QueuedRenderContext::OverrideColorWriteEnable(bool bOverrideEnable, bool bColorWriteEnable) { recordState(&RenderContext::OverrideColorWriteEnable, bOverrideEnable, bColorWriteEnable); }
 void QueuedRenderContext::ClearBuffersObeyStencilEx(bool bClearColor, bool bClearAlpha, bool bClearDepth) { record(&RenderContext::ClearBuffersObeyStencilEx, bClearColor, bClearAlpha, bClearDepth); }
-void QueuedRenderContext::OverrideTextureFilter(bool minFilter, int filter) { record(&RenderContext::OverrideTextureFilter, minFilter, filter); }
-void QueuedRenderContext::OverrideBlend(bool enable, bool separate, int source, int destination, int operation) { record(&RenderContext::OverrideBlend, enable, separate, source, destination, operation); }
-void QueuedRenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, int destination, int operation) { record(&RenderContext::OverrideBlendAlpha, enable, separate, source, destination, operation); }
+void QueuedRenderContext::OverrideTextureFilter(bool minFilter, int filter) { recordState(&RenderContext::OverrideTextureFilter, minFilter, filter); }
+void QueuedRenderContext::OverrideBlend(bool enable, bool separate, int source, int destination, int operation) { recordState(&RenderContext::OverrideBlend, enable, separate, source, destination, operation); }
+void QueuedRenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, int destination, int operation) { recordState(&RenderContext::OverrideBlendAlpha, enable, separate, source, destination, operation); }
 
 // Stock 0x36DB0: returns the state before the call.
 bool QueuedRenderContext::EnableClipping(bool enable) {
     if (enable == clippingEnabled_) return enable;
     clippingEnabled_ = enable;
-    record(&RenderContext::EnableClipping, enable);
+    recordState(&RenderContext::EnableClipping, enable);
     return !enable;
 }
 void QueuedRenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
     heightClipMode_ = mode;
-    record(&RenderContext::SetHeightClipMode, mode);
+    recordState(&RenderContext::SetHeightClipMode, mode);
 }
 MaterialHeightClipMode_t QueuedRenderContext::GetHeightClipMode() { return static_cast<MaterialHeightClipMode_t>(heightClipMode_); }
 void QueuedRenderContext::PushCustomClipPlane(const float* plane) {
     auto* command = queue_.recording().append<ClipPlaneCommand>(&runClipPlane);
+    queue_.recording().markLast(CommandKind::State);
     std::memcpy(command->plane, plane, sizeof(command->plane));
 }
 
 void QueuedRenderContext::FogMode(MaterialFogMode_t mode) {
     fogMode_ = mode;
-    record(&RenderContext::FogMode, mode);
+    recordState(&RenderContext::FogMode, mode);
 }
 MaterialFogMode_t QueuedRenderContext::GetFogMode() { return fogMode_; }
 void QueuedRenderContext::FogStart(float start) {
     fogStart_ = start;
-    record(&RenderContext::FogStart, start);
+    recordState(&RenderContext::FogStart, start);
 }
 void QueuedRenderContext::FogEnd(float end) {
     fogEnd_ = end;
-    record(&RenderContext::FogEnd, end);
+    recordState(&RenderContext::FogEnd, end);
 }
 void QueuedRenderContext::SetFogZ(float fogZ) {
     fogZ_ = fogZ;
-    record(&RenderContext::SetFogZ, fogZ);
+    recordState(&RenderContext::SetFogZ, fogZ);
 }
 void QueuedRenderContext::FogColor3ub(unsigned char r, unsigned char g, unsigned char b) {
     fogColour_[0] = r;
     fogColour_[1] = g;
     fogColour_[2] = b;
-    record(&RenderContext::FogColor3ub, r, g, b);
+    recordState(&RenderContext::FogColor3ub, r, g, b);
 }
 void QueuedRenderContext::FogColor3f(float r, float g, float b) { FogColor3ub(colourByte(r), colourByte(g), colourByte(b)); }
 void QueuedRenderContext::FogColor3fv(const float* rgb) { FogColor3f(rgb[0], rgb[1], rgb[2]); }
@@ -661,7 +670,7 @@ void QueuedRenderContext::GetFogDistances(float* start, float* end, float* fogZ)
 }
 void QueuedRenderContext::FogMaxDensity(float maxDensity) {
     fogMaxDensity_ = maxDensity;
-    record(&RenderContext::FogMaxDensity, maxDensity);
+    recordState(&RenderContext::FogMaxDensity, maxDensity);
 }
 float QueuedRenderContext::GetFogMaxDensity() { return fogMaxDensity_; }
 
@@ -669,19 +678,19 @@ float QueuedRenderContext::GetFogMaxDensity() { return fogMaxDensity_; }
 
 void QueuedRenderContext::MatrixMode(MaterialMatrixMode_t mode) {
     transforms_.SetMode(static_cast<int>(mode));
-    record(&RenderContext::MatrixMode, mode);
+    recordState(&RenderContext::MatrixMode, mode);
 }
 void QueuedRenderContext::PushMatrix() {
     transforms_.Push();
-    record(&RenderContext::PushMatrix);
+    recordState(&RenderContext::PushMatrix);
 }
 void QueuedRenderContext::PopMatrix() {
     transforms_.Pop();
-    record(&RenderContext::PopMatrix);
+    recordState(&RenderContext::PopMatrix);
 }
 void QueuedRenderContext::LoadIdentity() {
     transforms_.LoadIdentity();
-    record(&RenderContext::LoadIdentity);
+    recordState(&RenderContext::LoadIdentity);
 }
 // transforms_ is the render thread's shader API stack as it will be, in Direct3D's layout: the game's VMatrix transposed
 // (RenderContext::LoadMatrix).
@@ -692,27 +701,27 @@ static sa12::M4 apiMatrix(const ::VMatrix& matrix) {
 }
 void QueuedRenderContext::LoadMatrix(const ::VMatrix& matrix) {
     transforms_.Load(apiMatrix(matrix).F());
-    record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::LoadMatrix), matrix);
+    recordState(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::LoadMatrix), matrix);
 }
 void QueuedRenderContext::LoadMatrix(const matrix3x4_t& matrix) {
     transforms_.Load(apiMatrix(::VMatrix(matrix)).F());
-    record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::LoadMatrix), matrix);
+    recordState(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::LoadMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrix(const ::VMatrix& matrix) {
     transforms_.Mult(apiMatrix(matrix));
-    record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrix), matrix);
+    recordState(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrix(const matrix3x4_t& matrix) {
     transforms_.Mult(apiMatrix(::VMatrix(matrix)));
-    record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrix), matrix);
+    recordState(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrixLocal(const ::VMatrix& matrix) {
     transforms_.MultLocal(apiMatrix(matrix));
-    record(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrixLocal), matrix);
+    recordState(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrixLocal), matrix);
 }
 void QueuedRenderContext::MultMatrixLocal(const matrix3x4_t& matrix) {
     transforms_.MultLocal(apiMatrix(::VMatrix(matrix)));
-    record(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrixLocal), matrix);
+    recordState(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrixLocal), matrix);
 }
 void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) {
     const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
@@ -725,28 +734,28 @@ void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, matrix3x4_t* matr
 }
 void QueuedRenderContext::Ortho(double left, double top, double right, double bottom, double zNear, double zFar) {
     transforms_.Ortho(left, top, right, bottom, zNear, zFar);
-    record(&RenderContext::Ortho, left, top, right, bottom, zNear, zFar);
+    recordState(&RenderContext::Ortho, left, top, right, bottom, zNear, zFar);
 }
 void QueuedRenderContext::PerspectiveX(double fovx, double aspect, double zNear, double zFar) {
     transforms_.PerspectiveX(fovx, aspect, zNear, zFar);
-    record(&RenderContext::PerspectiveX, fovx, aspect, zNear, zFar);
+    recordState(&RenderContext::PerspectiveX, fovx, aspect, zNear, zFar);
 }
 void QueuedRenderContext::PerspectiveOffCenterX(double fovx, double aspect, double zNear, double zFar, double bottom, double top, double left, double right) {
     transforms_.PerspectiveOffCenterX(fovx, aspect, zNear, zFar, bottom, top, left, right);
-    record(&RenderContext::PerspectiveOffCenterX, fovx, aspect, zNear, zFar, bottom, top, left, right);
+    recordState(&RenderContext::PerspectiveOffCenterX, fovx, aspect, zNear, zFar, bottom, top, left, right);
 }
-void QueuedRenderContext::PickMatrix(int x, int y, int width, int height) { record(&RenderContext::PickMatrix, x, y, width, height); }
+void QueuedRenderContext::PickMatrix(int x, int y, int width, int height) { recordState(&RenderContext::PickMatrix, x, y, width, height); }
 void QueuedRenderContext::Rotate(float angle, float x, float y, float z) {
     transforms_.Rotate(angle, x, y, z);
-    record(&RenderContext::Rotate, angle, x, y, z);
+    recordState(&RenderContext::Rotate, angle, x, y, z);
 }
 void QueuedRenderContext::Translate(float x, float y, float z) {
     transforms_.Translate(x, y, z);
-    record(&RenderContext::Translate, x, y, z);
+    recordState(&RenderContext::Translate, x, y, z);
 }
 void QueuedRenderContext::Scale(float x, float y, float z) {
     transforms_.Scale(x, y, z);
-    record(&RenderContext::Scale, x, y, z);
+    recordState(&RenderContext::Scale, x, y, z);
 }
 void QueuedRenderContext::GetWorldSpaceCameraPosition(Vector* position) { std::memcpy(&position->x, transforms_.camera, 12); }
 void QueuedRenderContext::GetWorldSpaceCameraVectors(Vector*, Vector*, Vector*) { unsupported("GetWorldSpaceCameraVectors"); }
@@ -764,11 +773,12 @@ float QueuedRenderContext::ComputePixelDiameterOfSphere(const Vector& origin, fl
 
 void QueuedRenderContext::SetAmbientLightCube(Vector4D cube[6]) {
     auto* command = queue_.recording().append<AmbientCubeCommand>(&runAmbientCube);
+    queue_.recording().markLast(CommandKind::State);
     for (int face = 0; face < 6; ++face) std::copy_n(cube[face].Base(), 4, command->cube[face]);
 }
 void QueuedRenderContext::SetFlashlightMode(bool enable) {
     flashlightMode_ = enable;
-    record(&RenderContext::SetFlashlightMode, enable);
+    recordState(&RenderContext::SetFlashlightMode, enable);
 }
 bool QueuedRenderContext::GetFlashlightMode() const { return flashlightMode_; }
 // The state is GMod's 0x98 bytes (GModFlashlightState), copied whole: the SDK type is 0x88, and the shader API reads all of it.
@@ -776,20 +786,20 @@ void QueuedRenderContext::SetFlashlightState(const FlashlightState_t& state, con
     keepTexture(reinterpret_cast<ITexture*>(state.m_pSpotlightTexture));
     GModFlashlightState whole;
     std::memcpy(whole.bytes, &state, sizeof whole.bytes);
-    record(&RenderContext::setFlashlightState, whole, worldToTexture, static_cast<ITexture*>(nullptr));
+    recordState(&RenderContext::setFlashlightState, whole, worldToTexture, static_cast<ITexture*>(nullptr));
 }
 void QueuedRenderContext::SetFlashlightStateEx(const FlashlightState_t& state, const ::VMatrix& worldToTexture, ITexture* depthTexture) {
     keepTexture(reinterpret_cast<ITexture*>(state.m_pSpotlightTexture));
     keepTexture(depthTexture);
     GModFlashlightState whole;
     std::memcpy(whole.bytes, &state, sizeof whole.bytes);
-    record(&RenderContext::setFlashlightState, whole, worldToTexture, depthTexture);
+    recordState(&RenderContext::setFlashlightState, whole, worldToTexture, depthTexture);
 }
 // The tone mapping state is the game thread's (ToneMapping, as stock's CMatRenderContextBase keeps it in the queued
 // context); only the scale it arrives at goes to the render thread.
 void QueuedRenderContext::SetToneMappingScaleLinear(const Vector& scale) {
     toneMapping_.noteSent(scale);
-    record(&RenderContext::SetToneMappingScaleLinear, scale);
+    recordState(&RenderContext::SetToneMappingScaleLinear, scale);
 }
 Vector QueuedRenderContext::GetToneMappingScaleLinear() { return toneMapping_.lastSent(); }
 void QueuedRenderContext::ResetToneMappingScale(float monoScale) { SetToneMappingScaleLinear(toneMapping_.reset(monoScale)); }
@@ -852,6 +862,7 @@ void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCo
     }
     if (currentHidden_) return;
     auto* command = queue_.recording().append<MeshCommand>(&runDrawStatic);
+    queue_.recording().markLast(CommandKind::Draw);
     command->mesh = &mesh;
     command->first = firstIndex;
     command->count = indexCount;
@@ -919,6 +930,7 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     if (!currentMaterial_ || currentHidden_) return;
     FrameBuffer& buffer = queue_.recording();
     auto* command = buffer.append<DynamicCommand>(&runDynamic);
+    buffer.markLast(CommandKind::Draw);
     DynamicDraw& draw = command->draw;
     draw = DynamicDraw();
     draw.format = mesh.requestedFormat();
@@ -1224,13 +1236,14 @@ int QueuedRenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjec
 void QueuedRenderContext::PushDeformation(const DeformationBase_t* deformation) {
     if (!deformation) return;
     auto* command = queue_.recording().append<DeformationCommand>(&runPushDeformation);
+    queue_.recording().markLast(CommandKind::State);
     std::memcpy(command->bytes, deformation, sizeof command->bytes);
     ++deformations_;
 }
 void QueuedRenderContext::PopDeformation() {
     if (deformations_ == 0) return;
     --deformations_;
-    record(&RenderContext::PopDeformation);
+    recordState(&RenderContext::PopDeformation);
 }
 int QueuedRenderContext::GetNumActiveDeformations() const { return deformations_; }
 

@@ -25,13 +25,14 @@ public:
         if (FAILED(results->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) return false;
         slots.assign(Max, Slot{});
         freeList.clear();
+        openCount = 0;
         for (UINT i = Max; i-- > 0;) freeList.push_back(i);
         return true;
     }
     void Destroy()
     {
         if (results && mapped) results->Unmap(0, nullptr);
-        mapped = nullptr; results.Reset(); heap.Reset(); slots.clear(); freeList.clear();
+        mapped = nullptr; results.Reset(); heap.Reset(); slots.clear(); freeList.clear(); openCount = 0;
     }
 
     uintptr_t Create()
@@ -45,6 +46,7 @@ public:
     {
         Slot* s = Get(h);
         if (!s) return;
+        if (s->open) openCount--;
         *s = Slot{};
         freeList.push_back(UINT(h - 1));
     }
@@ -55,12 +57,14 @@ public:
         if (s->open) return;
         f.List()->BeginQuery(heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(h - 1));
         s->open = true; s->generation = f.generation; s->ended = false;
+        openCount++;
     }
     void End(uintptr_t h, Frame& f)
     {
         Slot* s = Get(h);
         if (!s || !s->open) return;
         s->open = false;
+        openCount--;
         // a query must begin and end in one command list; a list submitted in between loses it
         if (s->generation != f.generation) { s->failed = true; s->ended = true; return; }
         auto* l = f.List();
@@ -71,6 +75,9 @@ public:
     // OCCLUSION_QUERY_RESULT_PENDING (-1) until the GPU has passed it. flush only makes sure the GPU
     // gets to it, as D3DGETDATA_FLUSH does: a query still being recorded is submitted, nothing waits.
     // COcclusionQueryMgr asks again until it has the result.
+    // Queries begun and not yet ended. A parallel run would split such a query across lists, so none starts while one is open.
+    UINT Open() const { return openCount; }
+
     int Result(uintptr_t h, bool flush, Frame& f)
     {
         Slot* s = Get(h);
@@ -93,5 +100,6 @@ private:
     uint64_t* mapped = nullptr;
     std::vector<Slot> slots;
     std::vector<UINT> freeList;
+    UINT openCount = 0;
 };
 }  // namespace sa12

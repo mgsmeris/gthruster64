@@ -108,10 +108,22 @@ const ImageFormatInfo_t& ShaderUtil::ImageFormatInfo(ImageFormat format) const {
 void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) {
     if (!api_) return;
     if (id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 || id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_1) {
-        bindNamedTexture(sampler, id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? kFullFrameName0 : kFullFrameName1, kRenderTargetGroup);
+        const int which = id == TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 ? 0 : 1;
+        // A parallel run's thread does not load (the texture library's lock): it binds the target the render thread found last.
+        if (inDrawRun()) {
+            ITexture* known = fullFrame_[which].load(std::memory_order_acquire);
+            if (!known) drawRunHazard("a frame buffer texture not looked up yet");
+            else if (const ShaderApiTextureHandle handle = textures_->apiHandle(known, 0, 0)) api_->BindTexture(sampler, handle);
+            return;
+        }
+        fullFrame_[which].store(bindNamedTexture(sampler, which == 0 ? kFullFrameName0 : kFullFrameName1, kRenderTargetGroup), std::memory_order_release);
         return;
     }
     if (const char* morphName = morphTextureName(id)) {
+        if (inDrawRun()) {
+            drawRunHazard("a morph texture bound");
+            return;
+        }
         bindNamedTexture(sampler, morphName, kRenderTargetGroup);
         return;
     }
@@ -130,10 +142,11 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
     if (const intptr_t handle = lightmaps_.handle(page)) api_->BindTexture(sampler, handle);
 }
 
-void ShaderUtil::bindNamedTexture(Sampler_t sampler, const char* name, const char* group) {
-    if (!textures_) return;
+ITexture* ShaderUtil::bindNamedTexture(Sampler_t sampler, const char* name, const char* group) {
+    if (!textures_) return nullptr;
     ITexture* texture = textures_->load(name, group, 0);
     if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
+    return texture;
 }
 
 // Loaded on the first bind and kept with one reference: these are bound for every flashlight draw, and a load per bind would
@@ -141,6 +154,10 @@ void ShaderUtil::bindNamedTexture(Sampler_t sampler, const char* name, const cha
 ITexture* ShaderUtil::fileTexture(std::atomic<ITexture*>& slot, const char* fileName) {
     if (ITexture* known = slot.load(std::memory_order_acquire)) return known;
     if (!textures_) return nullptr;
+    if (inDrawRun()) {
+        drawRunHazard("a standard texture not loaded yet");
+        return nullptr;
+    }
     ITexture* loaded = textures_->load(fileName, kOtherGroup, 0);
     if (!loaded) return nullptr;
     ITexture* first = nullptr;
@@ -152,6 +169,10 @@ ITexture* ShaderUtil::fileTexture(std::atomic<ITexture*>& slot, const char* file
 void ShaderUtil::BindStandardVertexTexture(VertexTextureSampler_t sampler, StandardTextureId_t id) {
     const char* name = morphTextureName(id);
     if (!api_ || !textures_ || !name) return;
+    if (inDrawRun()) {
+        drawRunHazard("a morph texture bound");
+        return;
+    }
     ITexture* texture = textures_->load(name, kRenderTargetGroup, 0);
     if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindVertexTexture(sampler, handle);
 }

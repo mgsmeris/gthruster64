@@ -22,7 +22,11 @@ public:
         putBytes(lights, sizeof(LightDesc) * static_cast<size_t>(lightCount));
     }
     void setEyeParams(const EyeShaderParams& params) override { begin(Op::EyeParams); put(params); }
-    void setGlint(const EyeGlintDraw& glint) override { begin(Op::Glint); put(glint); }
+    void setGlint(const EyeGlintDraw& glint) override {
+        begin(Op::Glint);
+        put(glint);
+        drawsOwnTargets_ = true;
+    }
     void setColorStream(const ColorStream* stream) override {
         begin(Op::ColorStream);
         put(stream != nullptr);
@@ -35,6 +39,7 @@ public:
     }
     void drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) override {
         begin(Op::DrawDynamic);
+        ++draws_;
         put(vertices);
         put(vertexCount);
         put(indices);
@@ -56,6 +61,7 @@ public:
     void setNumBoneWeights(int count) override { begin(Op::NumBoneWeights); put(count); }
     void drawGeometry(GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount) override {
         begin(Op::DrawGeometry);
+        ++draws_;
         put(geometry);
         put(baseVertex);
         put(firstIndex);
@@ -63,6 +69,7 @@ public:
     }
     void morphWeights(GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) override {
         begin(Op::MorphWeights);
+        drawsOwnTargets_ = true;
         put(geometry);
         put(group);
         putBytes(weights, sizeof(float) * 4);
@@ -75,6 +82,10 @@ public:
     size_t sizeInBytes() const { return bytes_.size(); }
 
     const std::vector<uint8_t>& bytes() const { return bytes_; }
+    // For the material system's parallel draw runs: the draws recorded, and whether any command renders into a target of its own
+    // (the eye glint, the flex morphs), which only the render thread may.
+    uint32_t draws() const { return draws_; }
+    bool drawsOwnTargets() const { return drawsOwnTargets_; }
 
     enum class Op : uint8_t {
         Lighting, EyeParams, Glint, ColorStream, Shadow, DrawDynamic, Bind, ColorModulation, ModelMatrix, BonePalette, BoneMap,
@@ -96,6 +107,8 @@ private:
     }
 
     std::vector<uint8_t> bytes_;
+    uint32_t draws_ = 0;
+    bool drawsOwnTargets_ = false;
 };
 
 // Reads back what StreamRecording wrote.

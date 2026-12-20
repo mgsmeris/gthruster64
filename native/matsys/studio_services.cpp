@@ -138,6 +138,7 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
     }
     FrameBuffer& buffer = queue_->recording();
     auto* command = buffer.append<SlotCommand>(&runSlot);
+    buffer.markLast(CommandKind::Slot);
     command->services = this;
     command->slot = slot;
     buffer.retain(slot, &releaseSlot);
@@ -176,9 +177,29 @@ void StudioServices::closeSubStream(sr::SubStream* stream) {
 
 // ---- the render thread
 
+SlotWeight StudioServices::slotWeight(const void* payload, bool wait) {
+    const Slot& slot = *static_cast<const SlotCommand*>(payload)->slot;
+    SlotWeight info;
+    if (!slot.filled.load(std::memory_order_acquire)) {
+        if (!wait) return info;
+        const auto start = std::chrono::steady_clock::now();
+        slot.filled.wait(false, std::memory_order_acquire);
+        s_slotWaitNanoseconds.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+                                        std::memory_order_relaxed);
+    }
+    info.filled = true;
+    info.parallel = !slot.commands.drawsOwnTargets();
+    info.draws = slot.commands.draws();
+    return info;
+}
+
 void StudioServices::runSlot(void* executor, const void* payload) {
     const auto* command = static_cast<const SlotCommand*>(payload);
     Slot& slot = *command->slot;
+    if (!slot.filled.load(std::memory_order_acquire) && inDrawRun()) {
+        drawRunHazard("a model draw not recorded yet");
+        return;
+    }
     if (!slot.filled.load(std::memory_order_acquire)) {
         const auto start = std::chrono::steady_clock::now();
         slot.filled.wait(false, std::memory_order_acquire);
@@ -191,7 +212,7 @@ void StudioServices::runSlot(void* executor, const void* payload) {
         sr::ContextStream stream(context, services);
         slot.commands.replay(stream);
     }
-    services.boundRecord_ = nullptr;
+    services.scratch_[static_cast<size_t>(drawSlot())].boundRecord = nullptr;
 }
 
 void StudioServices::releaseSlot(void* object) {
@@ -207,7 +228,10 @@ void StudioServices::releaseSlot(void* object) {
 void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const sr::DrawConstants& constants) {
     auto& renderContext = static_cast<RenderContext&>(context);
     auto* record = reinterpret_cast<BindRecord*>(token.value);
-    boundRecord_ = record;
+    BindScratch& scratch = scratch_[static_cast<size_t>(drawSlot())];
+    std::vector<std::unique_ptr<MaterialVar>>& overrideVars = scratch.overrideVars;
+    std::vector<IMaterialVar*>& overrideParams = scratch.overrideParams;
+    scratch.boundRecord = record;
     IMaterialVar** params = record->block->params();
     const size_t count = record->block->size();
     if (constants.isDefault()) {
@@ -215,16 +239,16 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
         return;
     }
 
-    overrideVars_.clear();
-    overrideParams_.assign(params, params + count);
+    overrideVars.clear();
+    overrideParams.assign(params, params + count);
     const auto overrideVar = [&](const char* name) -> MaterialVar* {
         const int index = findVar(params, count, name);
         if (index < 0) return nullptr;
         auto copy = std::make_unique<MaterialVar>(params[index]->GetName(), params[index]->GetNameAsSymbol(), nullptr);
         copy->CopyFrom(params[index]);
-        overrideParams_[static_cast<size_t>(index)] = copy.get();
-        overrideVars_.push_back(std::move(copy));
-        return overrideVars_.back().get();
+        overrideParams[static_cast<size_t>(index)] = copy.get();
+        overrideVars.push_back(std::move(copy));
+        return overrideVars.back().get();
     };
     if (constants.modulated()) {
         if (MaterialVar* color = overrideVar("$color")) color->SetVecValue3(constants.color[0], constants.color[1], constants.color[2]);
@@ -238,14 +262,15 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
     if (constants.glint) {
         if (MaterialVar* glint = overrideVar("$glint")) glint->SetTextureValue(static_cast<ITexture*>(constants.glint));
     }
-    renderContext.bindRecorded(*record->material, overrideParams_.data());
+    renderContext.bindRecorded(*record->material, overrideParams.data());
 }
 
 void StudioServices::unbind(IMatRenderContext&) {
     // The copies a bind overrode go out of use; the material reads the shared snapshot again.
-    if (boundRecord_) boundRecord_->material->setRenderParams(boundRecord_->block->params());
-    boundRecord_ = nullptr;
-    overrideVars_.clear();
+    BindScratch& scratch = scratch_[static_cast<size_t>(drawSlot())];
+    if (scratch.boundRecord) scratch.boundRecord->material->setRenderParams(scratch.boundRecord->block->params());
+    scratch.boundRecord = nullptr;
+    scratch.overrideVars.clear();
 }
 
 void StudioServices::drawGeometry(IMatRenderContext& context, sr::GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,

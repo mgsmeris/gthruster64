@@ -12,11 +12,15 @@
 #pragma once
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
+#include "draw_run.h"
 #include "material.h"
 #include "shader_dll.h"
 #include "shader_services.h"
@@ -54,6 +58,15 @@ public:
 
     // Loads a shader DLL and adds its shaders to the catalog. False with `error` set on failure.
     bool loadShaderDll(const std::wstring& path, std::string& error);
+
+    // A parallel run's worker draws with slot `slot` (draw_run.h): copies of the loaded shader DLLs under new names in `folder`, each a
+    // module of its own (the shaders keep the draw in progress in statics), connected to draw through `api`, its local cubemap read from
+    // `util`. The copies must register the same shaders with the same parameters as the originals. False with `error` set when they
+    // cannot be made or do not match. A slot added again keeps its copies and takes the new API. The copies stay loaded with the
+    // system: the shader caches they make on materials are deleted through them.
+    bool addDrawSlot(int slot, IShaderAPI& api, const ShaderUtil& util, const std::wstring& folder, std::string& error);
+    // Render thread, outside a parallel run: sets up the slots' copies of the shaders materials have started using since.
+    void prepareDrawSlots();
     const LoadedShaderCatalog& catalog() const { return catalog_; }
 
     // MaterialShaderRuntime
@@ -63,20 +76,24 @@ public:
 
     uint64_t snapshotsTaken() const { return snapshotsTaken_; }
     uint64_t contextsReleased() const { return contextsReleased_; }
-    uint64_t passesDrawn() const { return passesDrawn_; }
+    uint64_t passesDrawn() const;
 
 private:
     class SystemFace;
     class InitFace;
     struct ActiveGroup;
+    struct DrawSlot;
 
     const ShaderDef* initialiseParams(Material& material);
     std::vector<ITexture*> readTextureHeaders(const ShaderDef& def, Material& material);
     // The shadow pass of one modulation group: fills its snapshots.
     void buildGroup(IShader& shader, ShaderRenderState& state, int modulation, IMaterialVar** params);
     void takeSnapshot();
-    void drawSnapshot(bool makeActualDrawCall);
-    ShaderApiTextureHandle textureHandle(ITexture* texture, int frame, int channel);
+    void drawSnapshot(int slot, bool makeActualDrawCall);
+    // drawMesh on a parallel run's worker: its own DLL copies and API, without the entry lock.
+    void drawMeshInRun(DrawSlot& slot, Material& material, int vertexCompression);
+    ShaderApiTextureHandle textureHandle(int slot, ITexture* texture, int frame, int channel);
+    IShaderAPI& slotApi(int slot) const;
     ITexture* loadTextureFor(IMaterialVar* var, const char* group, int flags);
 
     IShaderAPI& api_;
@@ -91,9 +108,13 @@ private:
     SRWLOCK entryLock_ = SRWLOCK_INIT;
     LoadedShaderCatalog catalog_;
     std::vector<std::unique_ptr<ShaderDll>> dlls_;
+    std::vector<std::wstring> dllPaths_;
+    std::array<std::unique_ptr<DrawSlot>, kDrawSlots> drawSlots_;
+    std::unordered_set<const IShader*> usedShaders_;   // under the entry lock: shaders some material's params were initialised for
+    std::atomic<bool> slotsNeedPreparing_{false};   // [0], the render thread's, is the members above
     std::unique_ptr<SystemFace> systemFace_;
     std::unique_ptr<InitFace> initFace_;
-    std::unique_ptr<ActiveGroup> active_;   // the group a shader is currently snapshotting or drawing
+    std::unique_ptr<ActiveGroup> active_;   // the group a shader is currently snapshotting or drawing (slot 0's)
     uint64_t snapshotsTaken_ = 0;
     uint64_t contextsReleased_ = 0;
     uint64_t passesDrawn_ = 0;

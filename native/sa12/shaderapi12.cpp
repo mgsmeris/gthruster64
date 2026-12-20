@@ -37,6 +37,8 @@
 #include "materialsystem/ivballoctracker.h"
 #include "materialsystem/imesh.h"
 #include "sa12_stubs.h"
+#include "parallel.h"
+#include "sa12_parallel.h"
 #include "shadow.h"
 #include "frame.h"
 #include "shaders.h"
@@ -141,7 +143,15 @@ static void TraceFrameTick()
 // thread while texture uploads and snapshots can come from the main thread; every entry point
 // that records into the command list holds this (recursive: the API calls itself).
 static std::recursive_mutex g_apiLock;
-struct ApiLock { ApiLock() { g_apiLock.lock(); } ~ApiLock() { g_apiLock.unlock(); } ApiLock(const ApiLock&) = delete; };
+// A parallel run's threads take no lock: the render thread holds it for the whole run (Sa12RunBegin to Sa12RunEnd).
+struct ApiLock
+{
+    ApiLock() : held(!InRun()) { if (held) g_apiLock.lock(); }
+    ~ApiLock() { if (held) g_apiLock.unlock(); }
+    ApiLock(const ApiLock&) = delete;
+    ApiLock& operator=(const ApiLock&) = delete;
+    const bool held;
+};
 static std::atomic<uint64_t> g_stubCalls{ 0 };
 static std::atomic<DWORD> g_presentTid{ 0 };   // the thread that called Present last
 void Unimplemented(int id, const char* name)
@@ -998,6 +1008,7 @@ public:
             }
         }
         HRESULT hr = frame.Present();
+        StartRecordersFrame();
         if (!frame.hdr.report.empty()) { Say("shaderapi12: %s", frame.hdr.report.c_str()); frame.hdr.report.clear(); }
         render.BeginFrame();
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
@@ -1010,6 +1021,8 @@ public:
     // first draw of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
     // and no interface draws gets them here, before it is presented. HDR output copies the finished scene there.
     bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
+    // The frame slot Present has freed is free for the parallel runs' workers too (shaderapi12.cpp, after the recorders).
+    void StartRecordersFrame();
     bool TracksScene() const { return render.quality.ScenePasses() || frame.hdr.Active(); }
     void FinishScene()
     {
@@ -1299,6 +1312,17 @@ public:
 };
 
 
+// A member each ShaderApi keeps for itself: assigning another API's state to it (a parallel run copies the render thread's state into
+// a worker's API) leaves it as it is.
+template <class T>
+struct PerInstance : T
+{
+    template <class... Args>
+    explicit PerInstance(Args&&... args) : T(std::forward<Args>(args)...) {}
+    PerInstance(const PerInstance&) = delete;
+    PerInstance& operator=(const PerInstance&) { return *this; }
+};
+
 class ShaderApi final : public Stub_IShaderAPI<Stub_IShaderDynamicAPI<IShaderAPI>>
 {
 public:
@@ -1328,7 +1352,7 @@ public:
     }
     bool SupportsFetch4() override { return false; }       // ATI depth fetch: the shaders use comparison samplers
     // the builder shaders fill to modify a mesh's vertices (CShaderAPIDx8::m_ModifyBuilder)
-    CMeshBuilder modifyBuilder;
+    PerInstance<CMeshBuilder> modifyBuilder;
     CMeshBuilder* GetVertexModifyBuilder() override { return &modifyBuilder; }
     // The vertex and index buffer path (BindVertexBuffer, BindIndexBuffer, Draw) is used only
     // by engine code built with NEWMESH, which the 2013 engine is not (gl_rsurf.cpp,
@@ -1350,7 +1374,11 @@ public:
     IMaterial* material = nullptr;
     Transforms xf;
     Constants consts;
-    Mesh dynMesh{ 0, true };
+    PerInstance<Mesh> dynMesh{ 0, true };
+    // A parallel run's worker API records with its own renderer; the render thread's API (null) with the device's.
+    struct Recording { Renderer* render = nullptr; };
+    PerInstance<Recording> recording;
+    Renderer& R() const { return recording.render ? *recording.render : device->render; }
     StateSnapshot_t pass = 0;
     DrawCall cur{};                 // the mesh being drawn while the material renders its passes
     ShaderViewport_t viewport{};
@@ -1398,6 +1426,7 @@ public:
 
     void DrawMesh(const DrawCall& d)
     {
+        if (InRun() && t_run->replay) return;     // the run's state only: its workers draw
         ApiLock lock;
         const uint64_t t0 = ProfNow();
         struct End
@@ -1410,14 +1439,14 @@ public:
                 p.drawMeshTicks += ticks;
                 Prof(ProfDrawMesh, ticks);
             }
-        } end{ device->render.prof, t0 };
+        } end{ R().prof, t0 };
         if (!material || !device->render.dev) return;
         if (IShaderUtil* u = Util())
             if (reinterpret_cast<const uint8_t*>(&u->GetConfig())[0x4B]) return;   // m_bSuppressRendering
         Mesh* vm = d.mesh->vertexOverride ? d.mesh->vertexOverride : d.mesh;
         cur = d;
         if (!resetDone) ResetRenderState(true);      // the reference runs it at device init
-        device->render.prof.meshCalls++;
+        R().prof.meshCalls++;
         // the transforms, fog and camera before the material's own constants (the reference's
         // DrawMesh commits state first); RenderPass commits only what the material changed since
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
@@ -1430,7 +1459,7 @@ public:
         {
             const uint64_t t1 = ProfNow();
             const uint64_t ticks = (t1 - t0);
-            device->render.prof.commitTicks += ticks;
+            R().prof.commitTicks += ticks;
             Prof(ProfCommit, ticks);
         }
         // IMaterialInternal::DrawMesh(VertexCompressionType_t): GMod slot 72 (reference 71)
@@ -1442,7 +1471,7 @@ public:
     void RenderPass(int, int) override
     {
         if (!cur.mesh) return;
-        Renderer::Prof& pf = device->render.prof;
+        Renderer::Prof& pf = R().prof;
         pf.passes++;
         const uint64_t p0 = ProfNow();
         struct PassEnd
@@ -1494,7 +1523,16 @@ public:
         st.cullCW = cullMode == MATERIAL_CULLMODE_CW;
         const uint64_t p1 = ProfNow();
         pf.prepTicks += (p1 - p0);
-        if (device->TracksScene()) TrackSceneBoundary();
+        if (device->TracksScene()) { if (InRun()) TrackSceneInRun(); else TrackSceneBoundary(); }
+        if (InRun())
+        {
+            // a run's targets are the ones Sa12RunBegin set up; the textures are checked, never transitioned
+            if (prepRtVersion != rtVersion || prepSceneTargets != device->render.sceneTargetsVersion) { RunHazard("render targets changed"); return; }
+            PrepareTextures(*st.snap, prepTexVersion != texVersion);
+            prepTexVersion = texVersion;
+            if (Renderer::Stopped()) return;
+        }
+        else
         {
             // targets and texture states as the last pass left them while nothing they come
             // from changed: bindings (texVersion), the list, and every resource state
@@ -1523,15 +1561,16 @@ public:
         ApplyFogColor(eff);
         st.fixed[12] = fixedFog[0]; st.fixed[13] = fixedFog[1]; st.fixed[14] = fixedFog[2]; st.fixed[15] = 1;
         memcpy(&st.fixed[40], bumpEnv, sizeof bumpEnv);
-        device->render.unbound = 0;
-        const uint64_t skippedBefore = device->render.skipped;
-        device->render.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
-        if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn) TraceDraw(eff, st, cur.count ? cur.prims[0].m_NumIndices : 0, device->render.skipped != skippedBefore);
-        if (device->render.unbound) ReportUnbound(eff, device->render.unbound);
+        Renderer& r = R();
+        r.unbound = 0;
+        const uint64_t skippedBefore = r.skipped;
+        r.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
+        if (!InRun() && g_traceFrame.load(std::memory_order_relaxed) == TraceOn) TraceDraw(eff, st, cur.count ? cur.prims[0].m_NumIndices : 0, r.skipped != skippedBefore);
+        if (r.unbound) ReportUnbound(eff, r.unbound);
     }
     // Diagnostics: a shader that reads a sampler without a texture of its type draws black there.
     // Logged once per snapshot, 60 at most, with the material.
-    std::vector<uint8_t> unboundReported = std::vector<uint8_t>(0x8000);
+    PerInstance<std::vector<uint8_t>> unboundReported{ size_t(0x8000) };
     int unboundReports = 0;
     void ReportUnbound(const Snapshot& e, uint32_t mask)
     {
@@ -1680,7 +1719,7 @@ public:
     }
 
     // Diagnostics: each snapshot's first draw, once (shaders, states, what sampler 0 holds)
-    std::vector<uint8_t> snapReported = std::vector<uint8_t>(0x8000);
+    PerInstance<std::vector<uint8_t>> snapReported{ size_t(0x8000) };
     int snapReports = 0;
     void ReportSnapshotOnce(const Snapshot& e)
     {
@@ -1825,6 +1864,35 @@ public:
             d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
             break;
         case DrawKind::Interface: if (d.sceneDrawn) d.FinishScene(); break;
+        case DrawKind::Other: break;
+        }
+    }
+    // TrackSceneBoundary on a parallel run's worker: what the draw would change is kept for the end of the run, which applies the
+    // slices' effects in order (Sa12RunEnd). The scene's end (its passes, recorded into the frame's list) cannot be in a run.
+    void TrackSceneInRun()
+    {
+        const Device& d = *device;
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneFinished) return;
+        SceneEffects& fx = t_run->scene;
+        const M4& projection = xf.Top(Transforms::Projection);
+        switch (ClassifyProjection(projection.m))
+        {
+        case DrawKind::Scene:
+            fx.sceneDraw = true;
+            if (!viewportSet || viewport.m_flMaxZ >= 1.0f)
+            {
+                fx.hasView = true;
+                memcpy(fx.projection, projection.F(), sizeof fx.projection);
+                const M4 viewProjection = Mul(xf.Top(Transforms::View), xf.Projection_());
+                memcpy(fx.viewProjection, viewProjection.F(), sizeof fx.viewProjection);
+            }
+            else fx.viewModelDepth = (std::max)(fx.viewModelDepth, viewport.m_flMaxZ);
+            fx.hdr = hwHdr() != HDR_TYPE_NONE;
+            break;
+        case DrawKind::Interface:
+            if (fx.sceneDraw || d.sceneDrawn) RunHazard("the end of the scene");
+            else fx.interfaceFirst = true;
+            break;
         case DrawKind::Other: break;
         }
     }
@@ -2095,7 +2163,7 @@ public:
     static constexpr size_t GModFlashlightBytes = 0x98;
     static_assert(sizeof(FlashlightState_t) <= GModFlashlightBytes, "FlashlightState_t");
     alignas(16) uint8_t flashlight[GModFlashlightBytes] = {};
-    VMatrix flashlightWorldToTexture;
+    float flashlightWorldToTexture[4][4] = {};   // a VMatrix, kept as floats: the API is copied (parallel runs) without mathlib
     ITexture* flashlightDepth = nullptr;
     void SetFlashlightState(const FlashlightState_t& s, const VMatrix& m) override { SetFlashlightStateEx(s, m, nullptr); }
     void SetFlashlightStateEx(const FlashlightState_t& s, const VMatrix& m, ITexture* d) override
@@ -2193,7 +2261,7 @@ public:
     void MarkUnusedVertexFields(unsigned int, int, bool*) override {}
 
     // ---- the flex mesh: studiorender writes flex deltas into it, then SetFlexMesh on the model's mesh
-    Mesh flexMesh{ 0, true };
+    PerInstance<Mesh> flexMesh{ 0, true };
     IMesh* GetFlexMesh() override
     {
         flexMesh.SetFormat(VERTEX_POSITION | VERTEX_NORMAL | VERTEX_WRINKLE | VERTEX_FORMAT_USE_EXACT_FORMAT);   // 28 bytes
@@ -2203,8 +2271,17 @@ public:
     // ---- occlusion queries
     ShaderAPIOcclusionQuery_t CreateOcclusionQueryObject() override { ApiLock lock; return ShaderAPIOcclusionQuery_t(device->queries.Create()); }
     void DestroyOcclusionQueryObject(ShaderAPIOcclusionQuery_t h) override { ApiLock lock; device->queries.Destroy(uintptr_t(h)); }
-    void BeginOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { ApiLock lock; if (device->frame.dev) device->queries.Begin(uintptr_t(h), device->frame); }
-    void EndOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override { ApiLock lock; if (device->frame.dev) device->queries.End(uintptr_t(h), device->frame); }
+    // In a run a query's begin and end could land in different lists and miss the other slices' draws.
+    void BeginOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override
+    {
+        if (InRun() && RunHazard("an occlusion query")) return;
+        ApiLock lock; if (device->frame.dev) device->queries.Begin(uintptr_t(h), device->frame);
+    }
+    void EndOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override
+    {
+        if (InRun() && RunHazard("an occlusion query")) return;
+        ApiLock lock; if (device->frame.dev) device->queries.End(uintptr_t(h), device->frame);
+    }
     int OcclusionQuery_GetNumPixelsRendered(ShaderAPIOcclusionQuery_t h, bool flush) override
     {
         ApiLock lock;      // a flush submits the list other threads may be uploading into
@@ -2302,8 +2379,8 @@ public:
     void SetPIXMarker(unsigned long, const char*) override {}
     void SetDisallowAccess(bool) override {}
     void EnableShaderShaderMutex(bool) override {}       // the lock is always on (it costs one uncontended lock per call)
-    void ShaderLock() override { g_apiLock.lock(); }
-    void ShaderUnlock() override { g_apiLock.unlock(); }
+    void ShaderLock() override { if (!InRun()) g_apiLock.lock(); }
+    void ShaderUnlock() override { if (!InRun()) g_apiLock.unlock(); }
     void InvalidateDelayedShaderConstants() override {}
     void AcquireThreadOwnership() override {}
     void ReleaseThreadOwnership() override {}
@@ -2496,6 +2573,26 @@ public:
     Targets targets;
     std::vector<std::pair<uint64_t, ShaderAPITextureHandle_t>> depthBySize;   // depth buffers for targets of other sizes
 
+    // A parallel run starts (Sa12RunBegin): its draws find the targets set up on the frame's list, and every texture left in a state
+    // no draw reads it in is made readable there, the targets drawn into excepted. The workers then only check texture states.
+    void PrepareRun()
+    {
+        Frame& fr = device->frame;
+        auto* l = fr.List();
+        UpdateTargets();
+        const auto drawnInto = [this](const Texture& t)
+        {
+            for (ShaderAPITextureHandle_t h : { rtColor, rtDepth, rtExtra[0], rtExtra[1], rtExtra[2] })
+                if (h > 0 && T().Get(h) == &t) return true;
+            for (const auto& p : depthBySize) if (T().Get(p.second) == &t) return true;
+            return false;
+        };
+        T().MakeReadable(l, drawnInto);
+        prepGeneration = fr.generation; prepRtVersion = rtVersion; prepTransitions = T().transitions; prepBack = fr.backTransitions;
+        prepSceneTargets = device->render.sceneTargetsVersion;
+        readyTransitions = ~0ull;      // the workers check every bound texture once
+    }
+
     ShaderAPITextureHandle_t CreateTexture(int w, int h, int d, ImageFormat f, int mips, int, int flags, const char* name, const char*) override
     {
         ApiLock lock;
@@ -2662,7 +2759,7 @@ public:
     uint64_t readyTransitions = ~0ull, readyRtVersion = ~0ull;
     void PrepareTextures(const Snapshot& s, bool transitions = true)
     {
-        auto* l = device->frame.List();
+        auto* l = InRun() ? nullptr : device->frame.List();    // a run's threads only check the states (Textures::To)
         if (transitions)
         {
             const bool unchanged = readyTransitions == T().transitions && readyRtVersion == rtVersion;
@@ -2694,8 +2791,17 @@ public:
                 | uint64_t(i < 16 ? stageBorder[i] : 0) << 27 | uint64_t(i < 16 ? stagePoint[i] : 0) << 28
                 | uint64_t(ovMinFilter & 15) << 32 | uint64_t(ovMagFilter & 15) << 36 | uint64_t(anisotropy & 31) << 40
                 | uint64_t(device->render.samplerGeneration & 0xFFFF) << 48;
-            if (t->smpKey != k) { t->smpGpu = device->render.Sampler(StageSampler(i, t)); t->smpKey = k; }
-            texSet.smp[i] = t->smpGpu;
+            D3D12_GPU_DESCRIPTOR_HANDLE smp = t->smpGpu;
+            if (t->smpKey != k)
+            {
+                // a run's threads leave the texture's cached descriptor alone and only find sampler states already made
+                if (InRun())
+                {
+                    if (!device->render.FindSampler(StageSampler(i, t), smp)) { RunHazard("a sampler state not made yet"); return; }
+                }
+                else { smp = t->smpGpu = device->render.Sampler(StageSampler(i, t)); t->smpKey = k; }
+            }
+            texSet.smp[i] = smp;
             if (t->ShadowCompare() && i < 16) texSet.depthMask |= 1u << i;
         }
     }
@@ -3214,13 +3320,14 @@ static bool SceneMultisampled() { return IsMultisampled(s_dev.render.quality.aa)
 
 IShaderUtil* Util()
 {
+    if (InRun() && t_run->util) return t_run->util;
     static IShaderUtil* u = nullptr;
     if (!u && s_mgr.appFactory) u = static_cast<IShaderUtil*>(s_mgr.appFactory(SHADER_UTIL_INTERFACE_VERSION, nullptr));
     return u;
 }
-void ApiDrawMesh(const DrawCall& d) { s_api.DrawMesh(d); }
+void ApiDrawMesh(const DrawCall& d) { (InRun() && t_run->api ? *t_run->api : s_api).DrawMesh(d); }
 void UploadToBuffer(GpuBuffer& dst, uint64_t offset, const void* src, uint64_t bytes) { s_dev.render.Copy(dst, offset, src, bytes); }
-Alloc UploadTemp(const void* src, uint64_t bytes, uint64_t align) { return s_dev.render.Temp(src, bytes, align); }
+Alloc UploadTemp(const void* src, uint64_t bytes, uint64_t align) { return (InRun() && t_run->render ? *t_run->render : s_dev.render).Temp(src, bytes, align); }
 
 CreateInterfaceFn DeviceMgr::SetMode(void* hwnd, int n, const ShaderDeviceInfo_t& mode)
 {
@@ -3435,8 +3542,228 @@ extern "C" int Sa12DebugErrors(char* first, size_t n)
     return errors;
 }
 
-extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex) { static_cast<sa12::Mesh*>(mesh)->baseVertex = baseVertex; }
-extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase) { static_cast<sa12::Mesh*>(mesh)->vertexIdBase = vertexIdBase; }
+// A parallel run's thread keeps them for its own draw: the mesh is shared (Mesh::RunStreams).
+extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex)
+{
+    auto* m = static_cast<sa12::Mesh*>(mesh);
+    if (sa12::InRun() && m->SharedInRun()) m->RunStreams().baseVertex = baseVertex;
+    else m->baseVertex = baseVertex;
+}
+extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase)
+{
+    auto* m = static_cast<sa12::Mesh*>(mesh);
+    if (sa12::InRun() && m->SharedInRun()) m->RunStreams().vertexIdBase = vertexIdBase;
+    else m->vertexIdBase = vertexIdBase;
+}
+
+// ---- parallel draw recording (docs/parallel-draw-recording.md, sa12_parallel.h)
+namespace sa12
+{
+// A worker of the material system's runs: an API with the render thread's state copied in at its slice's start, a renderer for its
+// recording state and upload memory, and a list per run from an allocator per frame slot.
+struct Recorder
+{
+    ShaderApi api;
+    Renderer render;
+    RunThread run;
+    ComPtr<ID3D12CommandAllocator> alloc[Frame::Frames];
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ID3D12Device* madeOn = nullptr;
+
+    explicit Recorder(IShaderUtil* util)
+    {
+        api.recording.render = &render;
+        run.api = &api;
+        run.render = &render;
+        run.util = util;
+        run.ownMeshes[0] = &api.dynMesh;
+        run.ownMeshes[1] = &api.flexMesh;
+        render.log = Say;
+    }
+    // Its D3D12 objects on the device there is now (a device made again takes new ones).
+    bool Ready(ID3D12Device* dev, UINT slot)
+    {
+        if (madeOn == dev && list) return true;
+        list.Reset();
+        for (auto& a : alloc)
+        {
+            a.Reset();
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
+        }
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[slot].Get(), nullptr, IID_PPV_ARGS(&list)))) return false;
+        list->Close();
+        render.upload.Release();
+        render.upload.dev = dev;
+        render.upload.Begin(slot);
+        run.list = list.Get();
+        madeOn = dev;
+        return true;
+    }
+};
+
+// The list a hazard on the replaying render thread writes into; never executed.
+struct DiscardedList
+{
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ID3D12Device* madeOn = nullptr;
+    bool open = false;
+
+    bool Ready(ID3D12Device* dev)
+    {
+        if (madeOn == dev && list) return true;
+        list.Reset(); alloc.Reset(); open = false;
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))))
+            return false;
+        list->Close();
+        madeOn = dev;
+        return true;
+    }
+    ID3D12GraphicsCommandList* Open()
+    {
+        if (!open) { alloc->Reset(); list->Reset(alloc.Get(), nullptr); open = true; }
+        return list.Get();
+    }
+    void Close() { if (open) { list->Close(); open = false; } }
+};
+
+static std::vector<Recorder*> s_recorders;      // under the API's lock
+static ShaderApi s_runStart;                    // the render thread's API as the run found it: put back when the run is dropped
+static RunThread s_replay;                      // the render thread while it replays a run's state
+static DiscardedList s_discard;
+
+ID3D12GraphicsCommandList* RunThread::DiscardList() { return list ? list : s_discard.Open(); }
+
+void Device::StartRecordersFrame()
+{
+    for (Recorder* r : s_recorders)
+    {
+        if (r->madeOn != frame.dev.Get()) continue;
+        r->alloc[frame.slot]->Reset();
+        r->render.upload.Begin(frame.slot);
+    }
+}
+}   // namespace sa12
+
+using sa12::Recorder;
+struct Sa12Recorder : Recorder { using Recorder::Recorder; };
+
+extern "C" Sa12Recorder* Sa12CreateRecorder(IShaderUtil* util)
+{
+    sa12::ApiLock lock;
+    auto* r = new Sa12Recorder(util);
+    sa12::s_recorders.push_back(r);
+    return r;
+}
+extern "C" void Sa12DestroyRecorder(Sa12Recorder* recorder)
+{
+    if (!recorder) return;
+    sa12::ApiLock lock;
+    // Its allocators and upload blocks may still be in lists the GPU runs.
+    if (recorder->madeOn && recorder->madeOn == sa12::s_dev.frame.dev.Get()) sa12::s_dev.frame.Idle();
+    auto& all = sa12::s_recorders;
+    all.erase(std::remove(all.begin(), all.end(), static_cast<Recorder*>(recorder)), all.end());
+    delete recorder;
+}
+extern "C" IShaderAPI* Sa12RecorderApi(Sa12Recorder* recorder) { return &recorder->api; }
+
+extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, std::atomic<bool>* abort)
+{
+    using namespace sa12;
+    if (InRun() || !s_dev.frame.dev || count <= 0 || count > int(Frame::MaxRunLists)) return false;
+    g_apiLock.lock();
+    if (s_dev.queries.Open()) { g_apiLock.unlock(); return false; }
+    ID3D12Device* dev = s_dev.frame.dev.Get();
+    bool ready = s_discard.Ready(dev);
+    for (int i = 0; ready && i < count; i++) ready = recorders[i]->Ready(dev, s_dev.frame.slot);
+    if (!ready) { g_apiLock.unlock(); return false; }
+    s_api.PrepareRun();
+    s_runStart = s_api;
+    for (int i = 0; i < count; i++)
+    {
+        Recorder& r = *recorders[i];
+        r.render.ShareFrom(s_dev.render);
+        r.run.abort = abort;
+    }
+    s_replay = RunThread{};
+    s_replay.abort = abort;
+    s_replay.replay = true;
+    s_replay.ownMeshes[0] = &s_api.dynMesh;
+    s_replay.ownMeshes[1] = &s_api.flexMesh;
+    return true;
+}
+
+extern "C" void Sa12RunReplay(bool on) { sa12::t_run = on ? &sa12::s_replay : nullptr; }
+extern "C" const char* Sa12RunReplayHazard() { return sa12::s_replay.hazard; }
+
+extern "C" void Sa12RecorderLoad(Sa12Recorder* recorder) { recorder->api = sa12::s_api; }
+
+extern "C" void Sa12RecorderEnter(Sa12Recorder* recorder)
+{
+    Recorder& r = *recorder;
+    r.run.hazard = nullptr;
+    r.run.scene = sa12::SceneEffects{};
+    r.run.streams = sa12::MeshStreamOverride{};
+    if (FAILED(r.list->Reset(r.alloc[sa12::s_dev.frame.slot].Get(), nullptr))) r.run.hazard = "the worker's list did not open";
+    r.render.BeginRun(r.list.Get());
+    sa12::t_run = &r.run;
+    if (r.run.hazard) sa12::RunHazard(r.run.hazard);
+}
+
+extern "C" const char* Sa12RecorderLeave(Sa12Recorder* recorder)
+{
+    Recorder& r = *recorder;
+    sa12::t_run = nullptr;
+    r.render.runList = nullptr;
+    if (FAILED(r.list->Close()) && !r.run.hazard) r.run.hazard = "the worker's list did not close";
+    return r.run.hazard;
+}
+
+extern "C" bool Sa12RunEnd(Sa12Recorder* const* recorders, int count, bool keep)
+{
+    using namespace sa12;
+    t_run = nullptr;
+    s_discard.Close();
+    bool kept = keep && !s_replay.hazard;
+    // the scene's end found by a later slice after an earlier one drew the scene: the passes would have had to run between them
+    bool sceneDrawn = s_dev.sceneDrawn;
+    for (int i = 0; kept && i < count; i++)
+    {
+        const SceneEffects& fx = recorders[i]->run.scene;
+        if (fx.interfaceFirst && sceneDrawn) kept = false;
+        sceneDrawn = sceneDrawn || fx.sceneDraw;
+    }
+    if (kept)
+    {
+        ID3D12CommandList* lists[Frame::MaxRunLists];
+        for (int i = 0; i < count; i++)
+        {
+            Recorder& r = *recorders[i];
+            const SceneEffects& fx = r.run.scene;
+            if (fx.sceneDraw) { s_dev.sceneDrawn = true; s_dev.sceneHdr = fx.hdr; }
+            if (fx.hasView)
+            {
+                float m[4][4];
+                memcpy(m, fx.projection, sizeof m);
+                s_dev.render.sceneProjection = SceneProjection::Of(m);
+                memcpy(s_dev.render.sceneView.viewProjection.F(), fx.viewProjection, sizeof fx.viewProjection);
+                s_dev.render.sceneView.valid = true;
+            }
+            s_dev.render.viewModelDepth = (std::max)(s_dev.render.viewModelDepth, fx.viewModelDepth);
+            r.render.MergeCountsInto(s_dev.render);
+            lists[i] = r.list.Get();
+        }
+        s_dev.frame.SubmitWith(lists, UINT(count));
+    }
+    else
+    {
+        s_api = s_runStart;
+        for (int i = 0; i < count; i++) recorders[i]->render.ClearCounts();
+    }
+    g_apiLock.unlock();
+    return kept;
+}
 // gfx_gpu_flex: whether the hardware config reports fast vertex textures (see HasFastVertexTextures). Set before the
 // material system first asks, which it does when it loads its shaders.
 extern "C" void Sa12SetGpuFlex(bool on) { sa12::g_gpuFlex.store(on, std::memory_order_relaxed); }

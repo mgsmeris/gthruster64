@@ -3,6 +3,7 @@
 // state and the per-draw texture tables. Included by shaderapi12.cpp after draw.h.
 #pragma once
 #include <d3d12.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -10,6 +11,7 @@
 
 #include "depth.h"
 #include "sa12_import.h"
+#include "parallel.h"
 
 namespace sa12
 {
@@ -133,6 +135,7 @@ struct Texture
     uint32_t version = 0;                    // bumps when views or sampler state change
     // the sampler descriptor last used for this texture, and what it was made from (draw path)
     uint64_t smpKey = ~0ull;
+    bool readPending = false;               // in Textures::written: left in a state draws cannot read it in
     D3D12_GPU_DESCRIPTOR_HANDLE smpGpu{};
     // TexLock gives the caller the level's current pixels, as Direct3D 9 does: the material system
     // locks whole lightmap pages and writes only the surfaces that changed (CMatLightmaps::
@@ -217,6 +220,9 @@ public:
     std::vector<size_t> freeSlots;
     uint64_t bytes = 0, uploads = 0, readBacks = 0;
     uint64_t transitions = 0;       // bumps on every texture state change, creation and deletion
+    // Textures last put in a state no draw reads them in (render target, depth write, copy): a parallel run makes them readable
+    // first (MakeReadable), since its workers cannot record transitions.
+    std::vector<Texture*> written;
 
     bool Init(Renderer& rr)
     {
@@ -234,6 +240,7 @@ public:
 
     ShaderAPITextureHandle_t Create(int w, int h, int d, ImageFormat fmt, int mips, int flags, const char* name)
     {
+        if (InRun() && RunHazard("a texture made")) return 0;
         auto t = std::make_unique<Texture>();
         t->cube = (flags & TEXTURE_CREATE_CUBEMAP) != 0;
         t->volume = d > 1;
@@ -258,6 +265,7 @@ public:
     }
     ShaderAPITextureHandle_t CreateDepth(ImageFormat fmt, int w, int h, const char* name, bool sampled)
     {
+        if (InRun() && RunHazard("a depth texture made")) return 0;
         auto t = std::make_unique<Texture>();
         t->depthTarget = true;
         t->format = sampled && FormatOf(fmt).dsv != DXGI_FORMAT_UNKNOWN ? fmt : IMAGE_FORMAT_NV_DST24;
@@ -269,8 +277,10 @@ public:
     }
     void Delete(ShaderAPITextureHandle_t h)
     {
+        if (InRun() && RunHazard("a texture deleted")) return;
         Texture* t = Get(h);
         if (!t) return;
+        if (t->readPending) written.erase(std::find(written.begin(), written.end(), t));
         bytes -= t->size;
         r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
         srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv, 2); dsvs.Give(t->dsv);
@@ -351,6 +361,11 @@ public:
 
     void To(ID3D12GraphicsCommandList* l, Texture& t, D3D12_RESOURCE_STATES s)
     {
+        if (InRun())
+        {
+            if (!Readable(t, s)) RunHazard("a texture transition");
+            return;
+        }
         if (t.blanks)
         {
             Claim(l, t);
@@ -365,6 +380,28 @@ public:
         l->ResourceBarrier(1, &b);
         t.state = s;
         transitions++;
+        if (!(s & ShaderRead) && !t.readPending) { t.readPending = true; written.push_back(&t); }
+    }
+    static constexpr D3D12_RESOURCE_STATES ShaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // The state a draw reads a texture in (ShaderApi::PrepareTextures).
+    static D3D12_RESOURCE_STATES ReadState(const Texture& t) { return t.depthTarget ? D3D12_RESOURCE_STATE_DEPTH_READ | ShaderRead : ShaderRead; }
+    // To(t, s) would record nothing.
+    static bool Readable(const Texture& t, D3D12_RESOURCE_STATES s)
+    {
+        return !t.blanks && (t.state == s || !t.res || (t.imported && !t.renderTarget && !t.depthTarget));
+    }
+    // Before a parallel run: every texture a draw could not read as it is, except those `isTarget` keeps (the run draws into them).
+    template <class IsTarget>
+    void MakeReadable(ID3D12GraphicsCommandList* l, IsTarget isTarget)
+    {
+        std::vector<Texture*> pending;
+        pending.swap(written);
+        for (Texture* t : pending)
+        {
+            t->readPending = false;
+            if (isTarget(*t)) { t->readPending = true; written.push_back(t); continue; }
+            To(l, *t, ReadState(*t));
+        }
     }
 
     D3D12_SAMPLER_DESC Sampler(const Texture* t, bool comparison, int anisotropy) const

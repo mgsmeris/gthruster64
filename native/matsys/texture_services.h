@@ -67,6 +67,8 @@ private:
     // The binding of (texture, frame key), through the cache in front of the two maps; null when there is none yet.
     Binding* cachedBinding(g64tex::Texture* texture, uint32_t frameKey);
     void rememberBinding(g64tex::Texture* texture, uint32_t frameKey, Binding* binding);
+    // The maps only, changing nothing: what a parallel run's threads use (draw_run.h).
+    const Binding* existingBinding(g64tex::Texture& texture, uint32_t frameKey) const;
     // Every erase from the maps moves the generation, which empties the cache (its pointers may be gone).
     void forgetBindings() { ++bindingGeneration_; }
 

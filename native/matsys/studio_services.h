@@ -6,6 +6,7 @@
 // thread reaches the slot in order, waits for it if it is not filled, and replays the commands on the render context (sr/context_stream.h).
 // Everything the draw refers to stays alive until the slot is released, on the game thread, after its frame was executed.
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "../sr/context_stream.h"
 #include "../sr/stream_record.h"
 
+#include "draw_run.h"
 #include "queued_context.h"
 
 namespace g64ms {
@@ -67,6 +69,10 @@ private:
     };
 
     static void runSlot(void* executor, const void* payload);
+public:
+    // The weight of a slot command for the parallel draw runs (draw_run.h's SlotWeightFn).
+    static SlotWeight slotWeight(const void* payload, bool wait);
+private:
     static void releaseSlot(void* object);
     static void createGeometryOnRenderThread(void* executor, void* argument);
     static void destroyGeometryOnRenderThread(void* executor, void* argument);
@@ -98,10 +104,14 @@ private:
     BindRecord* takeRecord(Material* material, VarBlock* block);
     void giveBack(Slot& slot);
 
-    // The variables a draw overrides, as copies for one bind; render thread.
-    std::vector<std::unique_ptr<class MaterialVar>> overrideVars_;
-    std::vector<IMaterialVar*> overrideParams_;
-    BindRecord* boundRecord_ = nullptr;
+    // The bind of the slot being replayed and the variables it overrides, as copies for one bind: one set per thread of a parallel
+    // draw run (draw_run.h), as their slots replay at the same time.
+    struct BindScratch {
+        std::vector<std::unique_ptr<class MaterialVar>> overrideVars;
+        std::vector<IMaterialVar*> overrideParams;
+        BindRecord* boundRecord = nullptr;
+    };
+    std::array<BindScratch, kDrawSlots> scratch_;
     bool glintImageReported_ = false;
 };
 

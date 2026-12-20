@@ -20,6 +20,7 @@
 #include "taa.h"
 #include "tonemap.h"
 #include "quality.h"
+#include "parallel.h"
 
 namespace sa12
 {
@@ -361,6 +362,60 @@ public:
         D3D12_GPU_DESCRIPTOR_HANDLE g = smpHeap->GetGPUDescriptorHandleForHeapStart(); g.ptr += UINT64(id) * smpSize;
         return g;
     }
+    // The descriptor of a sampler state already made; false when there is none yet (a parallel run's worker makes none).
+    bool FindSampler(const D3D12_SAMPLER_DESC& d, D3D12_GPU_DESCRIPTOR_HANDLE& out) const
+    {
+        auto it = samplerIds.find(HashBytes(&d, sizeof d));
+        if (it == samplerIds.end()) return false;
+        out = smpHeap->GetGPUDescriptorHandleForHeapStart(); out.ptr += UINT64(it->second) * smpSize;
+        return true;
+    }
+
+    // ---- a parallel run's worker (docs/parallel-draw-recording.md): a Renderer of its own for the recording state (the bindings
+    // of its list, constant buffers, the shader front cache, counters, upload memory), reading everything else from `home`.
+    Renderer* home = this;
+    ID3D12GraphicsCommandList* runList = nullptr;   // the worker's open list; null on the render thread
+    uint64_t runGeneration = 0;                     // bumps whenever the worker's list is opened
+    ID3D12GraphicsCommandList* RecordList() { return runList ? runList : frame->List(); }
+    uint64_t ListGeneration() const { return runList ? runGeneration : frame->generation; }
+    static bool Stopped() { return InRun() && t_run->hazard != nullptr; }
+    // A worker takes the home renderer's shared objects and settings; called before each run, as they can change between runs.
+    void ShareFrom(Renderer& h)
+    {
+        home = &h;
+        frame = h.frame; dev = h.dev; upload.dev = h.dev;
+        root = h.root; zero = h.zero; zeroVa = h.zeroVa;
+        srvHeap = h.srvHeap; smpHeap = h.smpHeap; srvSize = h.srvSize; smpSize = h.smpSize;
+        memcpy(nullSrv, h.nullSrv, sizeof nullSrv);
+        defaultSmp = h.defaultSmp; compareSmp = h.compareSmp; samplerGeneration = h.samplerGeneration;
+        vertexIdView = h.vertexIdView;
+        constantReuse = h.constantReuse; depthOnlyDraws = h.depthOnlyDraws; textureHeaps = h.textureHeaps;
+        verifyConstants = h.verifyConstants; pipelineWaitUnlimited = h.pipelineWaitUnlimited;
+        quality = h.quality; log = h.log;
+    }
+    // A run starts: the list is new and nothing in upload memory is the worker's yet for this list's constants.
+    void BeginRun(ID3D12GraphicsCommandList* l)
+    {
+        runList = l;
+        runGeneration++;
+        uploadEpoch++;
+    }
+    // The counters of a kept run go to the home renderer's (the frame report and telemetry read those).
+    void MergeCountsInto(Renderer& h)
+    {
+        h.draws += draws; h.prims += prims; h.skipped += skipped; h.depthOnly += depthOnly;
+        h.cbReused += cbReused; h.cbUploads += cbUploads; h.shaderWaits += shaderWaits;
+        for (int r = 0; r < SkipReasons; r++) h.skippedBy[r] += skippedBy[r];
+        h.prof.cbBytes += prof.cbBytes; h.prof.meshCalls += prof.meshCalls; h.prof.passes += prof.passes;
+        ClearCounts();
+    }
+    void ClearCounts()
+    {
+        draws = prims = skipped = depthOnly = cbReused = cbUploads = shaderWaits = 0;
+        memset(skippedBy, 0, sizeof skippedBy);
+        prof = Prof{};
+    }
+
     static uint64_t Mix(uint64_t h, uint64_t v)
     {
         h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
@@ -455,8 +510,14 @@ public:
     const FfPair& FixedFunction(const Snapshot& s, uint64_t snapHash, const ff::Variant& v, ShaderManager& shaders)
     {
         uint64_t key = FixedFunctionKey(snapHash, v);
-        auto it = ffShaders.find(key);
-        if (it != ffShaders.end()) return *it->second;
+        auto it = home->ffShaders.find(key);
+        if (it != home->ffShaders.end()) return *it->second;
+        if (home != this)
+        {
+            static const FfPair none;
+            RunHazard("fixed-function shaders not made yet");
+            return none;
+        }
         std::shared_ptr<FfPair> p;
         if (source) p = source->FixedFunction(key, s, v);
         else { p = std::make_shared<FfPair>(); MakeFixedFunction(*p, s, v, shaders); }
@@ -467,8 +528,9 @@ public:
     const Layout* InputLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
     {
         uint64_t key = Mix(Mix(vs->id, fmt), staticLit ? 1 : 2);
-        auto it = layouts.find(key);
-        if (it != layouts.end()) return it->second.get();
+        auto it = home->layouts.find(key);
+        if (it != home->layouts.end()) return it->second.get();
+        if (home != this) { RunHazard("an input layout not made yet"); return nullptr; }
         return (layouts[key] = BuildLayout(vs, fmt, staticLit)).get();
     }
     static std::unique_ptr<Layout> BuildLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
@@ -536,15 +598,16 @@ public:
         // streams 1 (static lighting colours) and 2 (flex deltas); 3 feeds inputs the mesh lacks
         // The base vertex is applied to each stream's own view and never to the draw (BaseVertexLocation stays 0): a stream's offset, as the
         // stock interface counts it, is for the vertex base + index, so its view starts at offset + base * stride, which lies inside its buffer.
-        const INT64 base = mesh->baseVertex;
+        const INT64 base = mesh->DrawBaseVertex();
         if (!OffsetView(vb[0], base * INT64(vb[0].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
         bool staticLit = false;
-        if (vm->colorMesh && vm->colorMesh->Vertices(vb[1]) && OffsetView(vb[1], vm->colorOffset + base * INT64(vb[1].StrideInBytes))) staticLit = true;
+        Mesh* colorMesh = vm->DrawColorMesh();
+        if (colorMesh && colorMesh->Vertices(vb[1]) && OffsetView(vb[1], vm->DrawColorOffset() + base * INT64(vb[1].StrideInBytes))) staticLit = true;
         else vb[1] = { zeroVa, 256, 0 };
         if (!(vm->flexMesh && vm->flexMesh->Vertices(vb[2]) && OffsetView(vb[2], vm->flexOffset + base * INT64(vb[2].StrideInBytes)))) vb[2] = { zeroVa, 256, 0 };
         vb[3] = { zeroVa, 256, 0 };
         vb[4] = vertexIdView;
-        if (!OffsetView(vb[4], (base - mesh->vertexIdBase) * INT64(vb[4].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
+        if (!OffsetView(vb[4], (base - mesh->DrawVertexIdBase()) * INT64(vb[4].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
 
         // shaders and input layout
         const Compiled *vs = nullptr, *ps = nullptr;
@@ -557,9 +620,11 @@ public:
             v.xform = st.ffXform; v.clipMask = uint8_t(st.clipMask);
             v.hasColor = (vm->format & VERTEX_COLOR) || staticLit; v.hasSpecular = (vm->format & VERTEX_SPECULAR) != 0;
             const FfPair& pr = FixedFunction(s, st.snapHash, v, shaders);
+            if (Stopped()) return;
             vs = pr.vs.get(); ps = pr.ps.get();
             if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip(SkipFfNotCompiled, names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
+            if (!L) return;
         }
         else
         {
@@ -568,6 +633,7 @@ public:
             vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
             if (!vs || vs->code.empty()) { Skip(SkipVsMissing, names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
+            if (!L) return;
             if (L->uintIn || L->sintIn)
             {
                 vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
@@ -626,9 +692,10 @@ public:
             u.dsf = uint32_t(dsf);
             return u;
         };
-        auto at = psos.find(key);
-        if (at == psos.end())
+        auto at = home->psos.find(key);
+        if (at == home->psos.end())
         {
+            if (home != this) { RunHazard("a pipeline not made yet"); return; }
             ComPtr<ID3D12PipelineState> made;
             PipelineSource::Answer a = PipelineSource::MakeIt;
             if (source)
@@ -648,14 +715,18 @@ public:
         }
         ID3D12PipelineState* pso = at->second.p.Get();
         if (!pso) { Skip(SkipPipeline, names, s, st.vsIndex, st.psIndex); return; }
-        if (source)
-            if (uint32_t e = source->epoch.load(std::memory_order_relaxed); at->second.epoch != e) { at->second.epoch = e; source->Used(use()); }
+        if (home->source)
+            if (uint32_t e = home->source->epoch.load(std::memory_order_relaxed); at->second.epoch != e)
+            {
+                if (home != this) { RunHazard("a pipeline use to report"); return; }
+                at->second.epoch = e; source->Used(use());
+            }
 
         // bindings
-        auto* l = frame->List();
-        if (generation != frame->generation)
+        auto* l = RecordList();
+        if (generation != ListGeneration())
         {
-            generation = frame->generation;
+            generation = ListGeneration();
             l->SetGraphicsRootSignature(root.Get());
             ID3D12DescriptorHeap* h[2] = { srvHeap.Get(), smpHeap.Get() };
             l->SetDescriptorHeaps(2, h);

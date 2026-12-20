@@ -11,7 +11,9 @@
 
 #include "console.h"
 #include "diag.h"
+#include "draw_run.h"
 #include "key_values_bridge.h"
+#include "render_context.h"
 
 namespace g64ms {
 
@@ -461,6 +463,7 @@ void MaterialSystem::SetFlag(bool value) { if (tail_) tail_->setFlag(value); }
 // it is the queued context's shadow of what the recorded commands will have set.
 IMaterial* MaterialSystem::GetCurrentMaterial() {
     if (!live()) return nullptr;
+    if (t_drawRun && t_drawRun->context) return t_drawRun->context->GetCurrentMaterial();
     if (live()->mode() == RenderMode::Immediate || (live()->queue() && live()->queue()->onExecutor())) return live()->immediateContext().GetCurrentMaterial();
     QueuedRenderContext* queued = live()->queuedContext();
     return queued ? queued->GetCurrentMaterial() : live()->immediateContext().GetCurrentMaterial();
@@ -482,6 +485,8 @@ int MaterialSystem::GetLightmapHeight(int lightmap) const {
 
 ITexture* MaterialSystem::GetLocalCubemap() {
     if (!live()) return nullptr;
+    // A draw worker's shaders resolve env_cubemap against the state its slice set.
+    if (t_drawRun && t_drawRun->context) return t_drawRun->context->GetLocalCubemap();
     if (live()->mode() == RenderMode::Immediate || (live()->queue() && live()->queue()->onExecutor())) return live()->immediateContext().GetLocalCubemap();
     QueuedRenderContext* queued = live()->queuedContext();
     return queued ? queued->GetLocalCubemap() : live()->immediateContext().GetLocalCubemap();

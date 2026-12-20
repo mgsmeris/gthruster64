@@ -2,11 +2,14 @@
 
 #include <cstring>
 #include <cstdio>
+#include <mutex>
+#include <utility>
 
 #include "shaderapi/ishaderapi.h"
 #include "shaderapi/ishadershadow.h"
 
 #include "diag.h"
+#include "material_var.h"
 #include "shader_util.h"
 
 namespace g64ms {
@@ -95,6 +98,41 @@ void* serveInterface(const char* name, int* returnCode) {
     return found;
 }
 
+// The factories of the draw slots' DLL copies: the same, but ShaderSystem002 is the slot's own face.
+void* g_slotFaces[kDrawSlots] = {};
+
+template <int Slot>
+void* serveSlotInterface(const char* name, int* returnCode) {
+    if (!_stricmp(name, kShaderSystemInterface)) {
+        if (returnCode) *returnCode = 0;
+        return g_slotFaces[Slot];
+    }
+    return serveInterface(name, returnCode);
+}
+
+template <int... Slots>
+constexpr std::array<CreateInterfaceFn, sizeof...(Slots)> slotFactories(std::integer_sequence<int, Slots...>) {
+    return {&serveSlotInterface<Slots>...};
+}
+constexpr std::array<CreateInterfaceFn, kDrawSlots> kSlotFactories = slotFactories(std::make_integer_sequence<int, kDrawSlots>{});
+
+std::wstring fileStem(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    const size_t dot = name.find_last_of(L'.');
+    return dot == std::wstring::npos ? name : name.substr(0, dot);
+}
+
+// A copy of `source` at `target`, written again when the file there differs in size (a game update).
+bool copyModule(const std::wstring& source, const std::wstring& target) {
+    WIN32_FILE_ATTRIBUTE_DATA from{}, to{};
+    if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &from)) return false;
+    if (GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &to) && to.nFileSizeLow == from.nFileSizeLow &&
+        to.nFileSizeHigh == from.nFileSizeHigh && CompareFileTime(&to.ftLastWriteTime, &from.ftLastWriteTime) == 0)
+        return true;
+    return CopyFileW(source.c_str(), target.c_str(), FALSE) != 0;
+}
+
 }   // namespace
 
 // What a shader is doing right now: snapshotting a group (shadow pass) or drawing one (dynamic pass).
@@ -104,29 +142,61 @@ struct ShaderSystem::ActiveGroup {
     bool snapshotting = false;
 };
 
+// A worker's draw slot: its copies of the shader DLLs, the API they draw through and what its shaders are drawing.
+struct ShaderSystem::DrawSlot {
+    IShaderAPI* api = nullptr;
+    const ShaderUtil* localCubemapSource = nullptr;
+    std::unique_ptr<SystemFace> face;
+    std::vector<std::unique_ptr<ShaderDll>> dlls;
+    std::unordered_map<const IShader*, IShader*> shaders;   // the original DLLs' shader to the copy's
+    ActiveGroup active;
+    std::atomic<uint64_t> passes{0};
+    // The slot's own shader caches (CBasePerMaterialContextData) by group: a shader writes into its cache when it draws (it builds it
+    // again while m_bMaterialVarsChanged is set), so a worker never shares one. The lock is for releaseMaterial, on another thread.
+    struct Context {
+        CBasePerMaterialContextData* data = nullptr;
+        uint32_t changeId = 0;   // the material's change id the cache was last drawn with
+    };
+    std::mutex contextsLock;
+    std::unordered_map<const SnapshotGroup*, Context> contexts;
+    // The shaders whose copy has run InitShaderParams: GMod's shaders fill the vars layout their draws read (the indices of their
+    // parameters) in a static there, not in each draw. Written by prepareDrawSlots between runs, read by the worker in a run.
+    std::unordered_set<const IShader*> prepared;
+
+    // The caches go through the copy that made them, which is still loaded here.
+    ~DrawSlot() {
+        for (const auto& entry : contexts) delete entry.second.data;
+    }
+};
+
 class ShaderSystem::SystemFace final : public IShaderSystem {
 public:
-    explicit SystemFace(ShaderSystem& owner) : owner_(owner) {}
+    SystemFace(ShaderSystem& owner, int slot) : owner_(owner), slot_(slot) {}
 
     ShaderApiTextureHandle GetShaderAPITextureBindHandle(ITexture* texture, int frame, int channel) override {
-        return owner_.textureHandle(texture, frame, channel);
+        return owner_.textureHandle(slot_, texture, frame, channel);
     }
     void BindTextureTwoSamplers(int sampler1, int sampler2, ITexture* texture, int frame) override {
         if (!texture) return;
-        owner_.api_.BindTexture(static_cast<Sampler_t>(sampler1), owner_.textureHandle(texture, frame, 0));
+        IShaderAPI& api = owner_.slotApi(slot_);
+        api.BindTexture(static_cast<Sampler_t>(sampler1), owner_.textureHandle(slot_, texture, frame, 0));
         if (sampler2 != kNoSampler)
-            owner_.api_.BindTexture(static_cast<Sampler_t>(sampler2), owner_.textureHandle(texture, frame, 1));
+            api.BindTexture(static_cast<Sampler_t>(sampler2), owner_.textureHandle(slot_, texture, frame, 1));
     }
     void BindTexture(int sampler, ITexture* texture, int frame) override {
         BindTextureTwoSamplers(sampler, kNoSampler, texture, frame);
     }
-    void TakeSnapshot() override { owner_.takeSnapshot(); }
-    void DrawSnapshot(bool makeActualDrawCall) override { owner_.drawSnapshot(makeActualDrawCall); }
+    void TakeSnapshot() override {
+        if (slot_ == 0) owner_.takeSnapshot();
+        else if (inDrawRun()) drawRunHazard("a snapshot taken while drawing");
+    }
+    void DrawSnapshot(bool makeActualDrawCall) override { owner_.drawSnapshot(slot_, makeActualDrawCall); }
     bool IsUsingGraphics() const override { return true; }
     bool CanUseEditorMaterials() const override { return false; }
 
 private:
     ShaderSystem& owner_;
+    const int slot_;
 };
 
 class ShaderSystem::InitFace final : public IShaderInit {
@@ -166,7 +236,7 @@ ShaderSystem::ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServic
       hardwareConfig_(hardwareConfig),
       systemConfig_(systemConfig),
       parentFactory_(parentFactory),
-      systemFace_(std::make_unique<SystemFace>(*this)),
+      systemFace_(std::make_unique<SystemFace>(*this, 0)),
       initFace_(std::make_unique<InitFace>(*this)),
       active_(std::make_unique<ActiveGroup>()) {
     g_factoryTarget = {systemFace_.get(), hardwareConfig_, systemConfig_, parentFactory_};
@@ -174,8 +244,10 @@ ShaderSystem::ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServic
 }
 
 ShaderSystem::~ShaderSystem() {
+    for (auto& slot : drawSlots_) slot.reset();
     dlls_.clear();
     g_factoryTarget = {};
+    for (void*& face : g_slotFaces) face = nullptr;
 }
 
 CreateInterfaceFn ShaderSystem::factory() const { return &serveInterface; }
@@ -186,11 +258,97 @@ bool ShaderSystem::loadShaderDll(const std::wstring& path, std::string& error) {
     if (!dll) return false;
     catalog_.add(*dll);
     dlls_.push_back(std::move(dll));
+    dllPaths_.push_back(path);
     return true;
 }
 
-ShaderApiTextureHandle ShaderSystem::textureHandle(ITexture* texture, int frame, int channel) {
-    if (texture == kLocalCubemapTexture) return localCubemapSource_ ? localCubemapSource_->localCubemap() : 0;
+bool ShaderSystem::addDrawSlot(int index, IShaderAPI& api, const ShaderUtil& util, const std::wstring& folder, std::string& error) {
+    if (index <= 0 || index >= kDrawSlots) {
+        error = "no such draw slot";
+        return false;
+    }
+    std::unique_ptr<DrawSlot>& slot = drawSlots_[static_cast<size_t>(index)];
+    if (!slot) {
+        auto made = std::make_unique<DrawSlot>();
+        made->face = std::make_unique<SystemFace>(*this, index);
+        g_slotFaces[index] = made->face.get();
+        CreateDirectoryW(folder.c_str(), nullptr);
+        for (size_t d = 0; d < dllPaths_.size(); ++d) {
+            const std::wstring copy = folder + L"\\" + fileStem(dllPaths_[d]) + L"." + std::to_wstring(index) + L".dll";
+            if (!copyModule(dllPaths_[d], copy)) {
+                error = "cannot copy a shader DLL, error " + std::to_string(GetLastError());
+                g_slotFaces[index] = nullptr;
+                return false;
+            }
+            std::unique_ptr<ShaderDll> dll = ShaderDll::load(copy, kSlotFactories[static_cast<size_t>(index)], error);
+            if (!dll) {
+                g_slotFaces[index] = nullptr;
+                return false;
+            }
+            // The copy must be the same module: the same shaders in the same order, with the same parameters.
+            const ShaderDll& original = *dlls_[d];
+            bool same = dll->shaderCount() == original.shaderCount();
+            for (int i = 0; same && i < original.shaderCount(); ++i) {
+                const IShader* a = original.shader(i);
+                const IShader* b = dll->shader(i);
+                same = b && !strcmp(a->GetName(), b->GetName()) && a->GetNumParams() == b->GetNumParams() && a->GetFlags() == b->GetFlags();
+                if (same) made->shaders[a] = dll->shader(i);
+            }
+            if (!same) {
+                error = "a shader DLL copy registers other shaders than the original";
+                g_slotFaces[index] = nullptr;
+                return false;
+            }
+            made->dlls.push_back(std::move(dll));
+        }
+        slot = std::move(made);
+    }
+    slot->api = &api;
+    slot->localCubemapSource = &util;
+    slotsNeedPreparing_.store(true, std::memory_order_release);
+    return true;
+}
+
+// The copies' InitShaderParams run with vars of their own, undefined, never with a material's: what the draws need of it is what the
+// shader keeps in its statics. A copy's InitShaderParams also sets the draw statics of CBaseShader, so this runs only between runs.
+void ShaderSystem::prepareDrawSlots() {
+    if (!slotsNeedPreparing_.exchange(false, std::memory_order_acq_rel)) return;
+    EntryLock lock(entryLock_);
+    for (const auto& slot : drawSlots_) {
+        if (!slot) continue;
+        for (const IShader* original : usedShaders_) {
+            if (slot->prepared.count(original)) continue;
+            const auto mapped = slot->shaders.find(original);
+            const ShaderDef* def = catalog_.find(original->GetName());
+            if (mapped == slot->shaders.end() || !def) continue;
+            std::vector<std::unique_ptr<MaterialVar>> vars;
+            std::vector<IMaterialVar*> params;
+            vars.reserve(def->params.size());
+            for (const ShaderParamDef& param : def->params) {
+                vars.push_back(std::make_unique<MaterialVar>(param.name, static_cast<uint16_t>(0), nullptr));
+                params.push_back(vars.back().get());
+            }
+            if (params.empty()) continue;
+            mapped->second->InitShaderParams(params.data(), "");
+            slot->prepared.insert(original);
+        }
+    }
+}
+
+IShaderAPI& ShaderSystem::slotApi(int slot) const { return slot == 0 ? api_ : *drawSlots_[static_cast<size_t>(slot)]->api; }
+
+uint64_t ShaderSystem::passesDrawn() const {
+    uint64_t passes = passesDrawn_;
+    for (const auto& slot : drawSlots_)
+        if (slot) passes += slot->passes.load(std::memory_order_relaxed);
+    return passes;
+}
+
+ShaderApiTextureHandle ShaderSystem::textureHandle(int slot, ITexture* texture, int frame, int channel) {
+    if (texture == kLocalCubemapTexture) {
+        const ShaderUtil* source = slot == 0 ? localCubemapSource_ : drawSlots_[static_cast<size_t>(slot)]->localCubemapSource;
+        return source ? source->localCubemap() : 0;
+    }
     return texture ? textures_->apiHandle(texture, frame, channel) : 0;
 }
 
@@ -243,6 +401,7 @@ const ShaderDef* ShaderSystem::initialiseParams(Material& material) {
     for (int depth = 0; def; ++depth) {
         IMaterialVar** params = material.GetShaderParams();
         def->shader->InitShaderParams(params, material.GetName());
+        if (usedShaders_.insert(def->shader).second) slotsNeedPreparing_.store(true, std::memory_order_release);
         applyParamDefaults(*def, params);
         const char* fallback = depth < kMaxFallbackDepth ? def->shader->GetFallbackShader(params) : nullptr;
         const ShaderDef* fallbackDef = fallback && *fallback ? catalog_.find(fallback) : nullptr;
@@ -273,6 +432,14 @@ void ShaderSystem::releaseMaterial(Material& material) {
     if (!state) return;
     EntryLock lock(entryLock_);
     for (SnapshotGroup& group : state->groups) {
+        for (const auto& slot : drawSlots_) {
+            if (!slot) continue;
+            std::lock_guard<std::mutex> contextsLock(slot->contextsLock);
+            const auto own = slot->contexts.find(&group);
+            if (own == slot->contexts.end()) continue;
+            delete own->second.data;
+            slot->contexts.erase(own);
+        }
         if (!group.contextData) continue;
         delete group.contextData;
         group.contextData = nullptr;
@@ -336,22 +503,35 @@ void ShaderSystem::takeSnapshot() {
     ++snapshotsTaken_;
 }
 
-void ShaderSystem::drawSnapshot(bool makeActualDrawCall) {
-    SnapshotGroup* group = active_->group;
-    if (!group || active_->snapshotting) {
+void ShaderSystem::drawSnapshot(int slot, bool makeActualDrawCall) {
+    ActiveGroup& active = slot == 0 ? *active_ : drawSlots_[static_cast<size_t>(slot)]->active;
+    IShaderAPI& api = slotApi(slot);
+    SnapshotGroup* group = active.group;
+    if (!group || active.snapshotting) {
         Warn("ShaderSystem: DrawSnapshot outside a dynamic pass\n");
         return;
     }
-    if (makeActualDrawCall) api_.RenderPass(active_->pass, group->passCount);
-    api_.InvalidateDelayedShaderConstants();
-    ++passesDrawn_;
-    if (++active_->pass < group->passCount) {
-        api_.SetDefaultState();
-        api_.BeginPass(group->snapshots[active_->pass]);
+    if (makeActualDrawCall) api.RenderPass(active.pass, group->passCount);
+    api.InvalidateDelayedShaderConstants();
+    if (slot == 0) ++passesDrawn_;
+    else drawSlots_[static_cast<size_t>(slot)]->passes.fetch_add(1, std::memory_order_relaxed);
+    if (++active.pass < group->passCount) {
+        api.SetDefaultState();
+        api.BeginPass(group->snapshots[active.pass]);
     }
 }
 
 void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
+    if (const int slot = drawSlot(); slot != 0) {
+        DrawSlot* own = drawSlots_[static_cast<size_t>(slot)].get();
+        if (own && own->api) drawMeshInRun(*own, material, vertexCompression);
+        else drawRunHazard("a draw slot without shaders");
+        return;
+    }
+    if (inDrawRun()) {
+        drawRunHazard("a draw on the replaying thread");
+        return;
+    }
     EntryLock lock(entryLock_);
     ShaderRenderState* state = material.renderState();
     IShader* shader = material.shader();
@@ -369,11 +549,69 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
         api_.SetSkinningMatrices();
     }
 
+    // Stock's ReportVarChanged flags every cache of the material; the change id carries the same news to the draw.
+    const uint32_t changeId = material.GetChangeID();
+    if (group.contextData && group.contextChangeId != changeId) group.contextData->m_bMaterialVarsChanged = true;
+    group.contextChangeId = changeId;
     *active_ = {&group, 0, false};
     api_.SetDefaultState();
     api_.BeginPass(group.snapshots[0]);
     shader->DrawElements(params, modulation, nullptr, &api_, vertexCompression, &group.contextData);
     *active_ = {};
+}
+
+// The shaders of the slot's copies keep their draw in statics of their own module and their per-material caches in the slot; what
+// they share with the other threads is read only: the material's render state and its params. A group not built yet stops the run.
+void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexCompression) {
+    if (drawRunStopped()) return;
+    ShaderRenderState* state = material.renderState();
+    const IShader* original = material.shader();
+    if (!state || !original) return;
+    const auto mapped = slot.shaders.find(original);
+    if (mapped == slot.shaders.end()) {
+        drawRunHazard("a shader without a copy");
+        return;
+    }
+    if (!slot.prepared.count(original)) {
+        drawRunHazard("a shader copy not set up yet");
+        return;
+    }
+    IShader* shader = mapped->second;
+    IShaderAPI& api = *slot.api;
+    IMaterialVar** params = material.drawParams();
+    const int modulation = shader->ComputeModulationFlags(params, &api) & (kModulationGroupCount - 1);
+    SnapshotGroup& group = state->groups[modulation];
+    if (!group.built) {
+        drawRunHazard("a shader state not made yet");
+        return;
+    }
+    if (group.passCount == 0) return;
+    if ((params[kFlagsParam]->GetIntValueInternal() & MATERIAL_VAR_MODEL) ||
+        ((params[kFlags2Param]->GetIntValueInternal() & MATERIAL_VAR2_SUPPORTS_HW_SKINNING) && api.GetCurrentNumBones() > 0)) {
+        api.SetSkinningMatrices();
+    }
+
+    const uint32_t changeId = material.GetChangeID();
+    CBasePerMaterialContextData* context = nullptr;
+    {
+        std::lock_guard<std::mutex> contextsLock(slot.contextsLock);
+        const auto own = slot.contexts.find(&group);
+        if (own != slot.contexts.end()) {
+            context = own->second.data;
+            if (context && own->second.changeId != changeId) context->m_bMaterialVarsChanged = true;
+            own->second.changeId = changeId;
+        }
+    }
+    CBasePerMaterialContextData* const before = context;
+    slot.active = {&group, 0, false};
+    api.SetDefaultState();
+    api.BeginPass(group.snapshots[0]);
+    shader->DrawElements(params, modulation, nullptr, &api, vertexCompression, &context);
+    slot.active = {};
+    if (context != before) {
+        std::lock_guard<std::mutex> contextsLock(slot.contextsLock);
+        slot.contexts[&group] = DrawSlot::Context{context, changeId};
+    }
 }
 
 }   // namespace g64ms

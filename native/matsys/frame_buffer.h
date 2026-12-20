@@ -24,6 +24,17 @@ using CommandFn = void (*)(void* executor, const void* payload);
 // Gives one retained object back (on the game thread, after the buffer has been executed).
 using ReleaseFn = void (*)(void* object);
 
+// What a command may do in a parallel draw run (parallel_draws.h). Serial: anything, on the render thread alone, between runs (the
+// default). State: changes only the executing context's own state and the shader API's draw state. Draw: a draw of that state.
+// Slot: a model draw's commands, which its owner tells the weight of once the game thread has filled them.
+enum class CommandKind : uint8_t { Serial, State, Draw, Slot };
+
+struct CommandRef {
+    CommandFn run;
+    const void* payload;
+    CommandKind kind;
+};
+
 class FrameBuffer {
 public:
     static constexpr size_t kAlignment = 16;
@@ -46,6 +57,13 @@ public:
 
     // A block that stays at the same address until the buffer is recycled, uninitialised. Blocks over a page get a page of their own.
     void* allocateData(size_t bytes);
+
+    // The command appended last may run in a parallel draw run as `kind`.
+    void markLast(CommandKind kind) {
+        if (last_) last_->reserved = static_cast<uint32_t>(kind);
+    }
+    // Every command in order, for an executor that runs them itself.
+    void collect(std::vector<CommandRef>& out) const;
 
     // Keeps `object` for the caller until the buffer is recycled; `release` is then called once, on the game thread.
     void retain(void* object, ReleaseFn release) { retained_.push_back({object, release}); }
@@ -85,6 +103,8 @@ private:
     };
 
     Chunk& chunkWithRoom(size_t bytes);
+
+    CommandHeader* last_ = nullptr;
 
     std::vector<Chunk> commandChunks_;
     std::vector<Chunk> dataPages_;

@@ -1,5 +1,7 @@
 #include "texture_services.h"
 
+#include "draw_run.h"
+
 
 namespace g64ms {
 
@@ -71,6 +73,13 @@ StreamingTextureServices::Binding* StreamingTextureServices::cachedBinding(g64te
     return nullptr;
 }
 
+const StreamingTextureServices::Binding* StreamingTextureServices::existingBinding(g64tex::Texture& texture, uint32_t frameKey) const {
+    const auto textureEntry = bindings_.find(&texture);
+    if (textureEntry == bindings_.end()) return nullptr;
+    const auto entry = textureEntry->second.find(frameKey);
+    return entry == textureEntry->second.end() ? nullptr : &entry->second;
+}
+
 void StreamingTextureServices::rememberBinding(g64tex::Texture* texture, uint32_t frameKey, Binding* binding) {
     bindingCache_[bindingSlot(texture, frameKey, kCachedBindings)] = CachedBinding{texture, frameKey, bindingGeneration_, binding};
 }
@@ -115,6 +124,12 @@ bool StreamingTextureServices::isNullTarget(const g64tex::Texture& texture) {
 // the colour target. A stand-in in its place made sa12 clip every draw and clear to the stand-in's 4x4 pixels. A resize
 // changes the view's version and imports the target again at the new size.
 ShaderApiTextureHandle StreamingTextureServices::bindNullTarget(g64tex::Texture& source, uint32_t version) {
+    if (inDrawRun()) {
+        const Binding* binding = existingBinding(source, 0);
+        if (binding && binding->handle && binding->target == Sa12NullColour && binding->version == version) return binding->handle;
+        drawRunHazard("a texture binding to make");
+        return 0;
+    }
     auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
     if (textureIsNew) source.addRef();
     Binding& binding = textureEntry->second[0];
@@ -175,6 +190,14 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
     // The usual case: the binding exists and still shows this view.
     if (Binding* cached = cachedBinding(&source, frameKey))
         if (cached->handle && cached->gpu == view.gpu && cached->firstMip == view.firstMip && cached->version == view.version) return cached->handle;
+    // A parallel run's threads only read the bindings: one to make or change stops the run.
+    if (inDrawRun()) {
+        const Binding* binding = existingBinding(source, frameKey);
+        if (binding && binding->handle && binding->gpu == view.gpu && binding->firstMip == view.firstMip && binding->version == view.version)
+            return binding->handle;
+        drawRunHazard("a texture binding to make");
+        return 0;
+    }
     auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
     if (textureIsNew) source.addRef();   // keeps the texture alive for as long as sa12 holds handles over its resources
     auto [entry, isNew] = textureEntry->second.try_emplace(frameKey);

@@ -293,6 +293,8 @@ private:
     // Appends a call of RenderContext, with its arguments, to the frame buffer.
     template <class Result, class... Parameters, class... Arguments>
     void record(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments);
+    template <class Result, class... Parameters, class... Arguments>
+    void recordState(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments);
     // Runs `work` on the render thread after everything recorded before it, and waits for it.
     template <class Work>
     void sync(Work&& work);

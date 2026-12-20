@@ -19,6 +19,7 @@
 #include "morph.h"
 #include "morph_renderer.h"
 #include "occlusion_queries.h"
+#include "parallel_draws.h"
 #include "queued_context.h"
 #include "render_context.h"
 #include "render_queue.h"
@@ -112,6 +113,7 @@ private:
     std::unique_ptr<ClearBufferQuad> clearQuad_;
     std::unique_ptr<LightmapSystem> lightmapSystem_;
     std::unique_ptr<RenderQueue> queue_;
+    std::unique_ptr<ParallelDraws> parallel_;   // the queue's buffer executor; null runs every command on the render thread
     std::unique_ptr<QueuedRenderContext> queued_;
     std::unique_ptr<SynchronisedRuntime> runtime_;
     // Last: they release their materials and render targets through the pieces above.

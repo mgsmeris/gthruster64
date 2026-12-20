@@ -174,7 +174,7 @@ void Material::requestLoad(G64Priority priority) {
     if (!unread_ && (renderState_ || page_ || !dict_.shaderRuntime() || (!precachedVars_ && !source_))) return;
     // Never in the frame class: a texture header wait helps with frame jobs, also while its thread holds the shader entry lock,
     // which a material job takes again (the lock is not recursive). A thread that needs the material runs its job itself.
-    loader.schedule(ticket_, std::max(priority, G64_LOAD));
+    loader.schedule(ticket_, (std::max)(priority, G64_LOAD));
 }
 
 void Material::load() {
@@ -633,6 +633,11 @@ void Material::Uncache(bool preserveVars) {
 // A call from inside this material's own load (the shader reading a texture it has just loaded) finds the load under way,
 // as stock's does (its precached bit is set before the shader runs).
 void Material::Precache() {
+    // A parallel run's threads read materials only: one that still has work to do here stops the run.
+    if (inDrawRun()) {
+        if (!drawReady()) drawRunHazard("a material not loaded");
+        return;
+    }
     settle();
     if (t_loading == this) return;
     load();
@@ -685,6 +690,7 @@ void Material::DrawMesh(VertexCompressionType_t compression) {
     if (!runtime || !precachedVars_) return;
     if (const IMaterialVar* const* params = drawParams(); params[0] && (params[0]->GetIntValueInternal() & MATERIAL_VAR_NO_DRAW)) return;
     if (!renderState_) Precache();
+    if (drawRunStopped()) return;
     if (renderState_) runtime->drawMesh(*this, compression);
 }
 

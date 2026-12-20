@@ -1,8 +1,11 @@
 #include "render_backend.h"
 
+#include <windows.h>
+
 #include <thread>
 
 #include "diag.h"
+#include "studio_services.h"
 #include "key_values_bridge.h"
 
 extern "C" const G64Core* G64CoreGet();
@@ -11,6 +14,19 @@ namespace g64ms {
 
 namespace {
 constexpr int kQueueLead = 2;
+
+// The folder of this module: the workers' copies of the shader DLLs go in a folder beside it.
+std::wstring moduleFolder() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&moduleFolder), &self))
+        return {};
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    std::wstring folder(path, length);
+    return folder.substr(0, folder.find_last_of(L"\\/"));
+}
 }
 
 void SynchronisedRuntime::releaseMaterial(Material& material) {
@@ -79,8 +95,18 @@ bool RenderBackend::attachDevice() {
     parts.util.setClearBufferQuad(clearQuad_.get(), immediate_.get());
     parts.util.setRenderTargetSource(render_.get());
 
+    // Queued modes record the draws of long runs on worker threads (docs/parallel-draw-recording.md).
+    if (mode_ != RenderMode::Immediate) {
+        const std::wstring folder = moduleFolder();
+        if (!folder.empty())
+            parallel_ = ParallelDraws::create(ParallelDrawsParts{parts.api, parts.device, parts.lightmaps, parts.util, parts.config, stack_->services(),
+                                                                 *queries_, &dict_->hiddenMaterial(), &parts.hardware, *shaders_, &StudioServices::slotWeight, *render_,
+                                                                 folder + L"\\shadercopies"});
+    }
+
     RenderQueueConfig queueConfig;
     queueConfig.executor = render_.get();
+    queueConfig.bufferExecutor = parallel_.get();
     queueConfig.maxLead = kQueueLead;
     queueConfig.threaded = mode_ == RenderMode::QueuedThreaded;
     queue_ = std::make_unique<RenderQueue>(queueConfig);

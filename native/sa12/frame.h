@@ -11,6 +11,7 @@
 #include <future>
 #include "depth.h"
 #include "hdr_output.h"
+#include "parallel.h"
 
 namespace sa12
 {
@@ -125,6 +126,8 @@ public:
     // The list for this frame, opened on first use, with the back buffer as the render target.
     ID3D12GraphicsCommandList* List()
     {
+        // a parallel run records into its threads' own lists; the frame's stays as the run found it
+        if (InRun()) { RunHazard("the frame's command list"); return t_run->DiscardList(); }
         if (open) return list.Get();
         list->Reset(alloc[slot].Get(), nullptr);
         open = true;
@@ -219,6 +222,7 @@ public:
     // the same allocator and upload memory, which start over only once the GPU is past the frame.
     void Submit(Cause why)
     {
+        if (InRun()) { RunHazard("a submit"); return; }
         if (!open) return;
         CloseStampPair();
         list->Close(); open = false;
@@ -227,9 +231,28 @@ public:
         queue->Signal(fence.Get(), ++fenceValue);
         submits[why]++;
     }
+    // A parallel run kept: what this list recorded before the run, then the workers' lists in slice order, in one submission.
+    void SubmitWith(ID3D12CommandList* const* lists, UINT count)
+    {
+        ID3D12CommandList* all[1 + MaxRunLists];
+        UINT n = 0;
+        if (open)
+        {
+            CloseStampPair();
+            list->Close(); open = false;
+            all[n++] = list.Get();
+        }
+        for (UINT i = 0; i < count && n < 1 + MaxRunLists; i++) all[n++] = lists[i];
+        queue->ExecuteCommandLists(n, all);
+        queue->Signal(fence.Get(), ++fenceValue);
+        runSubmits++;
+    }
+    static constexpr UINT MaxRunLists = 8;
+    uint64_t runSubmits = 0;
     // Submits what is recorded and waits for it (pixels read back, large uploads within a frame).
     void Flush(Cause why)
     {
+        if (InRun()) { RunHazard("a flush"); return; }
         if (!open) return;
         Submit(why);
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);

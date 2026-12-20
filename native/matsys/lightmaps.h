@@ -10,6 +10,7 @@
 
 #include "shaderapi/ishaderapi.h"
 
+#include "draw_run.h"
 #include "lightmap_convert.h"
 
 namespace g64ms {
@@ -46,8 +47,10 @@ public:
     // Writes a rectangle of texels in the page format (rows `rowBytes` apart; 0 for tightly packed) into a page.
     bool updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes);
 
-    void setCurrentPage(int page) { current_ = page; }
-    int currentPage() const { return current_; }
+    // The page bound for the draws of the calling thread: each thread of a parallel run (draw_run.h) binds its own.
+    void setCurrentPage(int page) { current_[drawSlot()] = page; }
+    int currentPage() const { return current_[drawSlot()]; }
+    void copyCurrentPage(int fromSlot, int toSlot) { current_[toSlot] = current_[fromSlot]; }
     // The shader API handle of a page; 0 for an id that does not exist.
     intptr_t handle(int page) const;
     int pageCount() const { return static_cast<int>(pages_.size()); }
@@ -56,7 +59,8 @@ private:
     IShaderAPI& api_;
     int width_ = 256;
     int height_ = 256;
-    int current_ = kInvalidPage;
+    static_assert(kDrawSlots == 5, "one initial page per draw slot");
+    int current_[kDrawSlots] = {kInvalidPage, kInvalidPage, kInvalidPage, kInvalidPage, kInvalidPage};
     int white_ = kInvalidPage;
     LightmapFormat format_ = LightmapFormat::Ldr;
     LightmapEncoder encoder_;

@@ -19,6 +19,7 @@
 #include <memory>
 #include <vector>
 #include "heaps.h"
+#include "parallel.h"
 
 namespace sa12
 {
@@ -237,7 +238,7 @@ Alloc UploadTemp(const void* src, uint64_t bytes, uint64_t align);              
 // A mesh: vertices and indices, static (default heap, kept on the CPU too for ModifyBegin) or
 // dynamic (written into CPU staging, uploaded when drawn). Vertex and index buffers made with
 // CreateVertexBuffer/CreateIndexBuffer are meshes too.
-class Mesh final : public Stub_IMesh<Stub_IIndexBuffer<Stub_IVertexBuffer<IMesh>>>
+class Mesh : public Stub_IMesh<Stub_IIndexBuffer<Stub_IVertexBuffer<IMesh>>>
 {
 public:
     VertexFormat_t format = 0;
@@ -288,7 +289,7 @@ public:
     int GetRoomRemaining() const override { return dynamic ? MaxVertices() - vertexCount : 0; }
     bool Lock(int n, bool append, VertexDesc_t& desc) override
     {
-        if (n <= 0 || !stride)
+        if (n <= 0 || !stride || (SharedInRun() && RunHazard("a shared mesh locked")))
         {
             ComputeVertexDesc(nullptr, 0, desc);
             desc.m_nFirstVertex = 0; desc.m_nOffset = 0;
@@ -322,6 +323,7 @@ public:
     MaterialIndexFormat_t IndexFormat() const override { return indexFormat; }
     bool Lock(int n, bool append, IndexDesc_t& desc) override
     {
+        if (SharedInRun() && RunHazard("a shared mesh locked")) n = 0;
         return LockIndices(n, dynamic || append ? indexCount : 0, desc);
     }
     void Unlock(int n, IndexDesc_t&) override
@@ -336,6 +338,7 @@ public:
     }
     void ModifyBegin(bool readOnly, int first, int n, IndexDesc_t& desc) override
     {
+        if (SharedInRun() && !readOnly && RunHazard("a shared mesh modified")) n = 0;
         LockIndices(n, first, desc);
         if (readOnly) lockedI = false;
     }
@@ -347,6 +350,8 @@ public:
     void SetPrimitiveType(MaterialPrimitiveType_t t) override
     {
         if (Util() && !Util()->OnSetPrimitiveType(this, t)) return;
+        if (type == t) return;
+        if (SharedInRun() && RunHazard("a shared mesh's primitive type")) return;
         type = t;
     }
     void Draw(int first, int count) override
@@ -373,11 +378,18 @@ public:
     void SetColorMesh(IMesh* m, int offset) override
     {
         if (Util() && !Util()->OnSetColorMesh(this, m, offset)) return;
+        if (SharedInRun())
+        {
+            MeshStreamOverride& o = RunStreams();
+            o.colorMesh = static_cast<Mesh*>(m); o.colorOffset = offset;
+            return;
+        }
         colorMesh = static_cast<Mesh*>(m); colorOffset = offset;
     }
     void SetFlexMesh(IMesh* m, int offset) override
     {
         if (Util() && !Util()->OnSetFlexMesh(this, m, offset)) return;
+        if (SharedInRun() && RunHazard("a shared mesh's flex stream")) return;
         flexMesh = static_cast<Mesh*>(m); flexOffset = offset;
         if (m) m->MarkAsDrawn();      // as the reference: its next fill starts a new batch
     }
@@ -387,6 +399,7 @@ public:
     void LockMesh(int nv, int ni, MeshDesc_t& desc) override
     {
         if (Util()) Util()->SyncMatrices();
+        if (SharedInRun() && RunHazard("a shared mesh locked")) { nv = ni = 0; desc = MeshDesc_t{}; desc.m_pIndices = ScratchIndices(); return; }
         if (dynamic && drawn) NewBatch();
         if (vertexOverride) nv = 0;
         if (indexOverride) ni = 0;
@@ -403,6 +416,7 @@ public:
     void ModifyBegin(int fv, int nv, int fi, int ni, MeshDesc_t& desc) override { ModifyBeginEx(false, fv, nv, fi, ni, desc); }
     void ModifyBeginEx(bool readOnly, int fv, int nv, int fi, int ni, MeshDesc_t& desc) override
     {
+        if (SharedInRun() && !readOnly && RunHazard("a shared mesh modified")) { nv = ni = 0; }
         if (stride && nv > 0 && size_t(fv + nv) * stride <= vtx.size())
         {
             ComputeVertexDesc(vtx.data() + size_t(fv) * stride, format, desc);
@@ -447,6 +461,7 @@ public:
         if (!vertexCount || !stride) return false;
         if (dynamic)
         {
+            if (SharedInRun()) return SharedBatch(batchV, v, vertexCount * stride, stride);
             FreshBatch();
             if (!batchV) batchV = UploadTemp(vtx.data(), uint64_t(vertexCount) * stride, 16).va;
             v = { batchV, UINT(vertexCount * stride), UINT(stride) };
@@ -461,6 +476,12 @@ public:
         if (!indexCount) return false;
         if (dynamic)
         {
+            if (SharedInRun())
+            {
+                if (!BatchCurrent() || !batchI) return RunHazard("a shared dynamic mesh uploaded"), false;
+                i = { batchI, UINT(indexCount * 2), DXGI_FORMAT_R16_UINT };
+                return true;
+            }
             FreshBatch();
             if (!batchI) batchI = UploadTemp(idx.data(), uint64_t(indexCount) * 2, 16).va;
             i = { batchI, UINT(indexCount * 2), DXGI_FORMAT_R16_UINT };
@@ -473,6 +494,11 @@ public:
     // Static data written since the last draw goes to the GPU.
     void Sync()
     {
+        if (InRun())
+        {
+            if ((dirtyV && !vtx.empty()) || (dirtyI && !idx.empty())) RunHazard("a static mesh written");
+            return;
+        }
         if (dirtyV && !vtx.empty())
         {
             uint64_t need = Stream::Align(uint64_t(vertexCount) * stride, 16);
@@ -495,8 +521,30 @@ public:
     static const Frame* s_frame;                    // its Pending(): what the work being recorded signals (a submit within the frame moves it on)
     static const uint64_t* s_uploadEpoch;           // changes when upload memory starts over: a batch made before is gone
 
+    // A parallel run's thread changes only its own API's meshes; the others it reads.
+    bool SharedInRun() const { return InRun() && this != t_run->ownMeshes[0] && this != t_run->ownMeshes[1]; }
+    // The stream settings of this draw: on a run's thread the studio draw's own, kept off the shared mesh.
+    int DrawBaseVertex() const { return InRun() && t_run->streams.mesh == this ? t_run->streams.baseVertex : baseVertex; }
+    int DrawVertexIdBase() const { return InRun() && t_run->streams.mesh == this ? t_run->streams.vertexIdBase : vertexIdBase; }
+    Mesh* DrawColorMesh() const { return InRun() && t_run->streams.mesh == this ? t_run->streams.colorMesh : colorMesh; }
+    int DrawColorOffset() const { return InRun() && t_run->streams.mesh == this ? t_run->streams.colorOffset : colorOffset; }
+    MeshStreamOverride& RunStreams()
+    {
+        MeshStreamOverride& o = t_run->streams;
+        if (o.mesh != this) o = { this, baseVertex, vertexIdBase, colorMesh, colorOffset };
+        return o;
+    }
+
 private:
     uint64_t batchEpoch = 0;
+    bool BatchCurrent() const { return batchEpoch == *s_uploadEpoch; }
+    // Another thread's dynamic batch: drawn only while it is in upload memory already.
+    bool SharedBatch(D3D12_GPU_VIRTUAL_ADDRESS va, D3D12_VERTEX_BUFFER_VIEW& v, int bytes, int vertexStride)
+    {
+        if (!BatchCurrent() || !va) return RunHazard("a shared dynamic mesh uploaded"), false;
+        v = { va, UINT(bytes), UINT(vertexStride) };
+        return true;
+    }
     void FreshBatch() { if (batchEpoch != *s_uploadEpoch) { batchEpoch = *s_uploadEpoch; batchV = batchI = 0; } }
     void NewBatch()
     {
@@ -539,7 +587,7 @@ private:
     }
     void DrawLists(const CPrimList* lists, int n)
     {
-        drawn = true;
+        if (!SharedInRun()) drawn = true;
         if (n <= 0) return;
         ApiDrawMesh(DrawCall{ this, lists, n });
     }

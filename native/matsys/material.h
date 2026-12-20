@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "diag.h"
+#include "draw_run.h"
 #include "gmod/imaterial.h"
 #include "material_loader.h"
 #include "material_proxies.h"
@@ -98,10 +99,21 @@ public:
     bool useFallbackShader(std::string_view shaderName);
     const std::string& shaderName() const { return shaderName_; }
     // ---- the queued draw path (render_queue.h): the vars a draw reads, and what the recording side remembers
-    // The params a shader reads while drawing: the snapshot the bound command carries, else the live vars.
-    IMaterialVar** drawParams() { return renderParams_ ? renderParams_ : paramPointers_.data(); }
-    // Render thread only: selects the snapshot of the next draws (null for the live vars).
-    void setRenderParams(IMaterialVar** params) { renderParams_ = params; }
+    // The params a shader reads while drawing: the snapshot the bound command carries, else the live vars. Each thread of a parallel
+    // run (draw_run.h) has its own selection: its slices bind and draw the same material at the same time.
+    IMaterialVar** drawParams() {
+        IMaterialVar** params = renderParams_[drawSlot()];
+        return params ? params : paramPointers_.data();
+    }
+    // Render thread (or a run's thread) only: selects the snapshot of the next draws (null for the live vars).
+    void setRenderParams(IMaterialVar** params) { renderParams_[drawSlot()] = params; }
+    IMaterialVar** renderParams() const { return renderParams_[drawSlot()]; }
+    // A run's worker starts with the render thread's selection of the material bound at its slice's start.
+    void copyRenderParams(int fromSlot, int toSlot) { renderParams_[toSlot] = renderParams_[fromSlot]; }
+    // Precache would do nothing: the material is loaded and its shader state made (or it has none to make).
+    bool drawReady() const {
+        return !loadPending() && !unread_ && !(source_ && !precachedVars_) && (renderState_ || page_ || !precachedVars_);
+    }
     // Game thread only: the frame this material was last kept alive for, and the vars snapshot made for its last bind.
     uint64_t lastQueuedFrame() const { return lastQueuedFrame_; }
     void setLastQueuedFrame(uint64_t frame) { lastQueuedFrame_ = frame; }
@@ -260,7 +272,7 @@ private:
     std::string shaderOverride_;
     const ShaderDef* shaderDef_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
-    IMaterialVar** renderParams_ = nullptr;   // render thread only
+    IMaterialVar** renderParams_[kDrawSlots] = {};   // by draw slot (draw_run.h)
     uint64_t lastQueuedFrame_ = ~0ull;
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
     uint32_t publishedChangeId_ = 0;

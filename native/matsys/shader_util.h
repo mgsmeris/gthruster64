@@ -10,6 +10,7 @@
 #include "clear_buffer_quad.h"
 #include "color_correction.h"
 #include "immediate_context.h"
+#include "draw_run.h"
 #include "lightmaps.h"
 #include "shader_services.h"
 
@@ -82,10 +83,19 @@ public:
     intptr_t localCubemap() const { return localCubemap_; }
     // The format of the morph the context bound (0: none); the shader API reports it to the shaders.
     void setBoundMorphFormat(int format) { boundMorphFormat_ = format; }
+    // A parallel run's worker utility (parallel_draws.h): everything of `from` but the API it binds through.
+    void copySettingsFrom(const ShaderUtil& from) {
+        clearQuad_ = from.clearQuad_; clearContext_ = from.clearContext_; targets_ = from.targets_;
+        colorCorrection_ = from.colorCorrection_; textures_ = from.textures_;
+        shadowNoise_.store(from.shadowNoise_.load()); identityLightwarp_.store(from.identityLightwarp_.load());
+        fullFrame_[0].store(from.fullFrame_[0].load()); fullFrame_[1].store(from.fullFrame_[1].load());
+        anisotropicLevel_ = from.anisotropicLevel_; flashlightMode_ = from.flashlightMode_;
+        localCubemap_ = from.localCubemap_; boundMorphFormat_ = from.boundMorphFormat_;
+    }
 
 private:
     // Binds the texture of that name (a render target, or a game file loaded on first use).
-    void bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
+    ITexture* bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
     // The game file of a standard texture id, held in `slot` once loaded.
     ITexture* fileTexture(std::atomic<ITexture*>& slot, const char* fileName);
 
@@ -98,6 +108,7 @@ private:
     IColorCorrectionSystem* colorCorrection_ = nullptr;
     TextureServices* textures_ = nullptr;
     std::atomic<ITexture*> shadowNoise_{nullptr}, identityLightwarp_{nullptr};   // TEXTURE_SHADOW_NOISE_2D, TEXTURE_IDENTITY_LIGHTWARP
+    std::atomic<ITexture*> fullFrame_[2] = {};   // the frame buffer textures as last looked up, for a parallel run's threads
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;
     intptr_t localCubemap_ = 0;
