@@ -1,4 +1,4 @@
-﻿// gthruster64-ingame.dll - in-process half of gthruster64, loaded into gmod_win64.exe.
+// gthruster64-ingame.dll - in-process half of gthruster64, loaded into gmod_win64.exe.
 //
 // 1. Finds the client Lua state through lua_shared's ILuaShared interface.
 // 2. Runs its work on the game thread from a detour at lua_pcall's entry (never through
@@ -43,7 +43,10 @@
 #include "ikguard.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
+#include "modelrefresh.h"
+#include "glyphlookup.h"
 #include "lightcache.h"
+#include "propambient.h"
 #include "lightstyles.h"
 #include "physsqrt.h"
 #include "matcache.h"
@@ -1941,6 +1944,44 @@ static void LogIkGuard()
     if (uint64_t n = ikguard::g_skipped.exchange(0)) Log("IK lock check (30 s): %llu bone setups without autoplay IK locks", n);
 }
 
+// Model refresh after an addon mount (modelrefresh.h): entities drop their model data only for a model the
+// cache flushes, and only those that hold it.
+static unsigned char* g_modelRefreshAt;   // engine base while installed
+
+static void InstallModelRefreshOnce()   // game thread, between frames: no mount is running
+{
+    static bool tried;
+    if (tried || !OptionOn("model_refresh")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? modelrefresh::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, 16);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !modelrefresh::HookSite(en, mem)) why = "could not unprotect the model refresh";
+    if (why) { Log("model refresh: not rewritten (%s)", why); return; }
+    g_modelRefreshAt = en;
+    Log("model refresh: rewritten (an addon mount drops the model data only of entities that use a model it reloads)");
+}
+
+static void RemoveModelRefresh()   // game thread, between frames
+{
+    if (!g_modelRefreshAt) return;
+    modelrefresh::Unhook(g_modelRefreshAt);
+    g_modelRefreshAt = nullptr;
+}
+
+static void LogModelRefresh()
+{
+    if (!g_modelRefreshAt) return;
+    using namespace modelrefresh;
+    static uint64_t refreshed, errors, visited, dropped, own;
+    const uint64_t r = g_refreshed.load(), e = g_errorModels.load(), v = g_visited.load(), d = g_dropped.load(), o = g_ownWalks.load();
+    if (r != refreshed)
+        Log("model refresh (30 s): %llu models after addon mounts, %llu of them reloaded (error models); %llu of %llu animating entities dropped their model data%s",
+            r - refreshed, e - errors, d - dropped, v - visited, o != own ? " (some walks were the game's own: unknown client or server build)" : "");
+    refreshed = r; errors = e; visited = v; dropped = d; own = o;
+}
+
 // Shadow drawing counters (shadowstat.h): calls, queued decals and time of RenderShadows.
 static unsigned char* g_shadowAt;   // engine base while installed
 static bool OptionOn(const char* key);
@@ -1968,6 +2009,7 @@ static void RemoveShadowStat()   // game thread, between frames
 
 // Displacement shadow vertices (dispshadow.h): the per-decal step rewritten, same bytes out.
 static unsigned char* g_dispShadowAt;   // engine base while installed
+static bool g_dispShadowCacheOn;        // the fragment allocation is hooked and the vertex cache in use
 
 static void InstallDispShadowOnce()   // game thread, between frames: no shadow list is being built
 {
@@ -1982,6 +2024,40 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     if (why) { Log("displacement shadows: not rewritten (%s)", why); return; }
     g_dispShadowAt = en;
     Log("displacement shadows: vertex step rewritten (same output, builder kept in registers)");
+
+    if (!OptionOn("disp_shadow_cache")) return;
+    why = dispshadow::CheckCacheSite(en);
+    mem = why ? nullptr : AllocNear(en, dispshadow::CacheStubSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !dispshadow::HookCache(en, mem)) why = "could not unprotect the shadow fragment allocation";
+    if (why) { Log("displacement shadows: vertices not cached (%s)", why); return; }
+    g_dispShadowCacheOn = true;
+    Log("displacement shadows: finished vertices kept per decal until its fragments or shadow change");
+}
+
+// Glyph lookups (glyphlookup.h): cached character widths and glyphs answered without the stock per-character tree searches.
+static unsigned char* g_glyphLookupAt;   // vguimatsurface base while installed
+
+static void InstallGlyphLookupOnce()   // game thread, between frames: no text is being drawn
+{
+    static bool tried;
+    if (tried || !OptionOn("vgui_glyph_lookup")) return;
+    tried = true;
+    auto surface = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vguimatsurface.dll"));
+    const char* why = surface ? glyphlookup::CheckSite(surface) : "vguimatsurface.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(surface, 64);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !glyphlookup::HookSite(surface, mem)) why = "could not unprotect the glyph lookup entries";
+    if (why) { Log("glyph lookups: not rewritten (%s)", why); return; }
+    g_glyphLookupAt = surface;
+    Log("glyph lookups: cached character widths and glyphs answered inline (same trees, same results)");
+}
+
+static void RemoveGlyphLookup()
+{
+    if (!g_glyphLookupAt) return;
+    glyphlookup::Unhook(g_glyphLookupAt);
+    g_glyphLookupAt = nullptr;
 }
 
 static unsigned char* g_lightCacheAt;   // engine base while installed
@@ -2023,6 +2099,37 @@ static void RemoveLightStyles()
     if (!g_lightStylesAt) return;
     lightstyles::Unhook(g_lightStylesAt);
     g_lightStylesAt = nullptr;
+}
+
+// Static prop ambient lighting (propambient.h): the sample rays of each light cache entry traced on pool threads while
+// a map loads, same results.
+static unsigned char* g_propAmbientAt;   // engine base while installed
+
+static void InstallPropAmbientOnce()   // game thread, between frames: no light cache entry is being built
+{
+    static bool tried;
+    if (tried || !OptionOn("prop_lighting_threads")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? propambient::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, propambient::StubSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !propambient::HookSite(en, mem)) why = "could not unprotect the ambient sampling";
+    if (why) { Log("prop lighting threads: not installed (%s)", why); return; }
+    g_propAmbientAt = en;
+    Log("prop lighting threads: ambient sample rays of static props traced on %d pool threads while a map loads (same results)", propambient::Helpers());
+}
+
+static void RemovePropAmbient()
+{
+    if (!g_propAmbientAt) return;
+    propambient::Unhook(g_propAmbientAt);
+    g_propAmbientAt = nullptr;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    Log("prop lighting threads: %llu entries, %llu rays on pool threads, %llu traced by the engine during a batch, %.0f ms in batches",
+        static_cast<unsigned long long>(propambient::g_batches.load()), static_cast<unsigned long long>(propambient::g_pooledRays.load()),
+        static_cast<unsigned long long>(propambient::g_missedRays.load()), double(propambient::g_batchTicks.load()) * 1e3 / double(frequency.QuadPart));
 }
 
 // ents.GetAll (entsgetall.h): the entity walk with the entity push inline, same table out.
@@ -2163,6 +2270,8 @@ static void LogMatCache()   // any thread: reads counters only
 static void RemoveDispShadow()
 {
     if (!g_dispShadowAt) return;
+    if (g_dispShadowCacheOn) dispshadow::UnhookCache(g_dispShadowAt);
+    g_dispShadowCacheOn = false;
     dispshadow::Unhook(g_dispShadowAt);
     g_dispShadowAt = nullptr;
 }
@@ -2178,13 +2287,14 @@ static void LogShadowStat()
     double ms = t * 1000.0 / f.QuadPart, maxMs = mt * 1000.0 / f.QuadPart;
     Log("shadows: %llu draws (%llu with work), %.2f ms total, %.3f ms per draw, worst %.2f ms; %.1f decals and %.1f sort orders per busy draw, most decals %llu",
         c, busy, ms, ms / c, maxMs, busy ? double(d) / busy : 0.0, busy ? double(l) / busy : 0.0, md);
-    static uint64_t seenSteps, seenFragments, seenVertices;
+    static uint64_t seenSteps, seenFragments, seenVertices, seenCached;
     const uint64_t allSteps = dispshadow::g_decals.load(), allFragments = dispshadow::g_fragments.load(), allVertices = dispshadow::g_vertices.load();
-    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices;
-    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices;
+    const uint64_t allCached = dispshadow::g_cachedDecals.load();
+    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices, cached = allCached - seenCached;
+    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices; seenCached = allCached;
     if (steps)
-        Log("displacement shadows: %llu decals (%.1f per busy draw), %.1f fragments and %.1f vertices per decal", steps, busy ? double(steps) / busy : 0.0,
-            double(fragments) / steps, double(vertices) / steps);
+        Log("displacement shadows: %llu decals (%.1f per busy draw, %.1f%% from the vertex cache), %.1f fragments and %.1f vertices per decal", steps,
+            busy ? double(steps) / busy : 0.0, 100.0 * double(cached) / steps, double(fragments) / steps, double(vertices) / steps);
 }
 
 // The ConVar UpdateNewEffects (client 298FC0) reads at 299298 to choose serial or parallel
@@ -2390,8 +2500,11 @@ static void RunTasks(lua_State* main)
         InstallIkGuardOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
+        InstallModelRefreshOnce();
+        InstallGlyphLookupOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
@@ -2409,11 +2522,11 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogRenderWait(); LogIkGuard(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2448,8 +2561,11 @@ extern "C" void PcallPre(lua_State* L)
         InstallIkGuardOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
+        InstallModelRefreshOnce();
+        InstallGlyphLookupOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
@@ -3053,6 +3169,8 @@ R"(  |___/)",
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_ikGuardAt != nullptr, "IK lock check",           "bad IK data of a model cannot crash bone setup" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
+        { g_modelRefreshAt != nullptr, "model refresh", "addon mounts reload only the entities that need it" },
+        { g_glyphLookupAt != nullptr, "glyph lookups", "cached text characters answered inline" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },

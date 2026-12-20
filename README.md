@@ -124,7 +124,7 @@ Closing the window also starts the normal game. If you do nothing, the game star
 
 The defaults are the recommended settings, and most people never need to change them. Use the **Settings** button, or edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on and `0` is off. Changes apply the next time the game starts.
 
-The Settings screen has 30 checkboxes, grouped by the part of the game they change. Some checkboxes set several keys in the file at once; those keys are listed together. "Tested in game" means the part has been checked in the running game. The others have passed offline tests only.
+The Settings screen has 31 checkboxes, grouped by the part of the game they change. Some checkboxes set several keys in the file at once; those keys are listed together. "Tested in game" means the part has been checked in the running game. The others have passed offline tests only.
 
 | Group | Checkbox | Keys | Default | Tested in game |
 |---|---|---|---|---|
@@ -143,6 +143,7 @@ The Settings screen has 30 checkboxes, grouped by the part of the game they chan
 | Materials | Render thread | `render_thread` | On | Yes |
 | | Faster textures and materials | `texture_lowres`, `material_cache`, `image_resize` | On | Partly: `texture_lowres` yes |
 | | Use our materialsystem.dll | `mod_materialsystem` | Off | Yes, with the other DLLs |
+| | Faster text drawing | `vgui_glyph_lookup` | Off | Not yet |
 | Renderer | DirectX 12 | `shaderapi_d3d12`, `mod_shaderapi` | Off | Yes, unfinished |
 | | Sharper textures | `gfx_aniso`, `gfx_mip_bias` | Off | Not yet |
 | | Anti-aliasing | `gfx_aa` | Off | Not yet |
@@ -172,6 +173,7 @@ These refine another setting and do nothing while that setting is off.
 | `lua_pairs_order` | `lua_vm` | 1 | `pairs()` gives string keys in the same order as the game's own Lua, in every start |
 | `gc_udata_move` | `lua_vm` | 1 | Keeps objects that need no cleanup step out of the collector's longest pause |
 | `gc_pacing` | `lua_vm` | 1 | Does Lua cleanup in small, time-limited steps |
+| `disp_shadow_cache` | `disp_shadows` | 0 | Keeps the finished vertices of terrain shadows that did not move (most of them in the 3D skybox) instead of rebuilding them every frame. Not tried in game yet |
 | `shaderapi_constant_reuse` | `shaderapi_d3d12` | 1 | Reuses shader constants that did not change |
 | `shaderapi_depth_only_draws` | `shaderapi_d3d12` | 1 | Draws depth-only passes without a pixel shader |
 | `shaderapi_warmup` | `shaderapi_d3d12` | 1 | Prepares pipelines while a map loads |
@@ -391,7 +393,7 @@ The module uses the least invasive technique that does the job:
 | Vtable slot swap | One pointer | `lookup_cache`, `large_block_allocator`, `loading_responsive` |
 | Import slot swap | One pointer in the import table | `loading_readahead`, `gc_worker` |
 | Call-site redirect | The target of one `call` | `texture_lowres`, `model_staging`, `pack_cache`, `image_resize` |
-| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `ik_lock_check`, `fast_profiler` |
+| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `ik_lock_check`, `fast_profiler`, `vgui_glyph_lookup` |
 | Export redirect | Jumps at export entries, or an export table entry | `lua_vm`, `shaderapi_d3d12` |
 | Instruction rewrite | A few bytes inside a function | `render_thread`, `threaded_bones` |
 

@@ -1242,6 +1242,76 @@ static bool TestDispShadow()
         }
     expect(same == cases, "every byte written and every builder field match the engine's own step");
 
+    // The vertex cache: a decal is seen, then cached on its second unchanged draw, then copied out. Every draw must match
+    // the engine's step, also after the shadow manager's 8 floats change.
+    const auto matchesEngine = [&](uint16_t decal, int first)
+    {
+        reset(); const int r1 = orig(mb, decal, first);
+        memcpy(wantArena, arena, sizeof arena); memcpy(wantMb, mb, sizeof mb);
+        reset(); const int r2 = dispshadow::Fast(reinterpret_cast<char*>(mb), decal, first);
+        return r1 == r2 && !memcmp(wantArena, arena, sizeof arena) && !memcmp(wantMb, mb, sizeof mb);
+    };
+    dispshadow::g_cache.clear();
+    dispshadow::g_cacheOn = true;
+    const uint64_t cachedBefore = dispshadow::g_cachedDecals.load();
+    int cacheSame = 0, cacheCases = 0;
+    for (int draw = 0; draw < 4; draw++)
+        for (uint16_t decal : { uint16_t(1), uint16_t(2), uint16_t(3) })
+            for (int first : { 0, 40, 65530 }) { cacheCases++; cacheSame += matchesEngine(decal, first); }
+    expect(cacheSame == cacheCases, "every draw through the cache writes what the engine's step writes");
+    expect(dispshadow::g_cachedDecals.load() - cachedBefore == 2 * (4 * 3 - 1), "decals 1 and 2 come from the cache from their second draw on");
+    const float savedO4 = fakedisp::g_o[4];
+    fakedisp::g_o[4] = 12.5f;
+    const uint64_t cachedMid = dispshadow::g_cachedDecals.load();
+    expect(matchesEngine(1, 0) && dispshadow::g_cachedDecals.load() == cachedMid, "a changed fade is not answered from the cache");
+    fakedisp::g_o[4] = savedO4;
+    dispshadow::g_cacheOn = false;
+    dispshadow::g_cache.clear();
+
+    // The generation stub on the engine's own fragment allocation (D8140) and free (D8670), with the engine's real fragment
+    // pool: fragments rebuilt into the same handle with other vertices must not be answered from the cache.
+    unsigned char* cacheStub = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !cacheStub && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        cacheStub = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(!dispshadow::CheckCacheSite(en), "the fragment allocation is the known build");
+    expect(cacheStub && dispshadow::HookCache(en, cacheStub), "generation stub goes in");
+    expect(dispshadow::CheckCacheSite(en) != nullptr, "the allocation is not hooked twice");
+    {
+        using AllocFragment = char* (*)(void*, uint16_t, int);
+        using FreeFragments = void (*)(void*, uint16_t);
+        const auto alloc = reinterpret_cast<AllocFragment>(en + dispshadow::RvaFragmentAlloc);
+        const auto freeAll = reinterpret_cast<FreeFragments>(en + 0xD8670);
+        memcpy(en + dispshadow::RvaFragments, &saved[2], 8);   // the engine's own pool
+        uint16_t* head = reinterpret_cast<uint16_t*>(decals + 2 * 0x1C + 0x16);
+        const uint16_t oldHead = *head;
+        *head = 0xFFFF;
+        const uint32_t gen0 = dispshadow::g_fragmentGeneration[2];
+        char* fr = alloc(nullptr, 2, 3);
+        memcpy(*reinterpret_cast<char**>(fr + 8), verts, 3 * 0x18);
+        const uint16_t firstHandle = *head;
+        expect(dispshadow::g_fragmentGeneration[2] == gen0 + 1, "the allocation counts a generation for its decal");
+        dispshadow::g_cacheOn = true;
+        int abaSame = 0;
+        for (int draw = 0; draw < 3; draw++) abaSame += matchesEngine(2, 7);
+        freeAll(nullptr, 2);
+        expect(*head == 0xFFFF, "the engine's free leaves the decal without fragments");
+        fr = alloc(nullptr, 2, 3);
+        memcpy(*reinterpret_cast<char**>(fr + 8), verts + 20 * 6, 3 * 0x18);
+        expect(*head == firstHandle, "the rebuilt fragment reuses the freed handle (the case a handle key cannot see)");
+        const uint64_t cachedNow = dispshadow::g_cachedDecals.load();
+        abaSame += matchesEngine(2, 7);
+        expect(dispshadow::g_cachedDecals.load() == cachedNow, "the rebuilt decal is generated, not copied");
+        for (int draw = 0; draw < 2; draw++) abaSame += matchesEngine(2, 7);
+        expect(abaSame == 6, "every draw before and after the rebuild matches the engine's step");
+        freeAll(nullptr, 2);
+        *head = oldHead;
+        memcpy(&saved[2], en + dispshadow::RvaFragments, 8);   // the pool grew: its new memory is what the engine frees at exit
+        memcpy(en + dispshadow::RvaFragments, &fake[2], 8);
+    }
+    expect(dispshadow::UnhookCache(en) && !dispshadow::CheckCacheSite(en), "removal restores the allocation's bytes");
+    expect(!dispshadow::g_cacheOn && dispshadow::g_cache.empty(), "removal turns the cache off and frees it");
+    if (cacheStub) VirtualFree(cacheStub, 0, MEM_RELEASE);
+
     // Speed on the 12-vertex fragment chain, the shape that dominates in the skybox.
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
     static unsigned char mb0[sizeof mb];
@@ -1258,8 +1328,555 @@ static bool TestDispShadow()
     reset(); dispshadow::Fast(reinterpret_cast<char*>(mb), 2, 40);
     expect(!memcmp(wantArena, arena, sizeof arena), "a call through the engine's entry runs the rewrite");
     expect(dispshadow::Unhook(en) && !dispshadow::CheckSite(en), "removal restores the original bytes");
+
+    // A skybox frame as shadow_stats measured it (202 decals, 22,000 fragments, 66,700 vertices): 200 decals of 110
+    // three-vertex fragments, each fragment's vertices an allocation of its own between other allocations, drawn into one
+    // interleaved 36-byte vertex. Timed with warm caches and with the caches flushed before every frame, as after the rest
+    // of a frame; the whole frame written through the cache must equal the engine's.
+    constexpr int SkyDecals = 200, SkyFragments = 110, SkyFragmentsAll = SkyDecals * SkyFragments, SkyVertices = SkyFragmentsAll * 3, Stride = 36;
+    std::vector<char> skyDecals(size_t(SkyDecals) * 0x1C), skyFrags(size_t(SkyFragmentsAll) * 0x18);
+    std::vector<void*> allocations;
+    uint32_t seed = 12345;
+    const auto random = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    for (int f = 0; f < SkyFragmentsAll; f++)
+    {
+        allocations.push_back(malloc(64 + random() % 448));   // what the heap holds between the fragments
+        auto* fv = static_cast<float*>(malloc(3 * 0x18));
+        allocations.push_back(fv);
+        for (int i = 0; i < 18; i++) fv[i] = float(random() % 100000) * 0.01f - 300.0f;
+        char* rec = skyFrags.data() + size_t(f) * 0x18;
+        *reinterpret_cast<int*>(rec) = 3;
+        *reinterpret_cast<float**>(rec + 8) = fv;
+        *reinterpret_cast<uint16_t*>(rec + 0x12) = (f % SkyFragments == SkyFragments - 1) ? uint16_t(0xFFFF) : uint16_t(f + 1);
+    }
+    for (int d = 0; d < SkyDecals; d++)
+    {
+        *reinterpret_cast<uint16_t*>(skyDecals.data() + d * 0x1C + 0x14) = uint16_t(d);
+        *reinterpret_cast<uint16_t*>(skyDecals.data() + d * 0x1C + 0x16) = uint16_t(d * SkyFragments);
+    }
+    void* skyFake[2] = { skyDecals.data(), skyFrags.data() };
+    memcpy(en + dispshadow::RvaDecals, &skyFake[0], 8); memcpy(en + dispshadow::RvaFragments, &skyFake[1], 8);
+    std::vector<unsigned char> skyVb(size_t(SkyVertices) * Stride + 64), skyIb(size_t(SkyVertices) * 2 + 64), flush(64u << 20);
+    alignas(16) static unsigned char skyMb[0x300];
+    const auto skyReset = [&]
+    {
+        memset(skyMb, 0, sizeof skyMb);
+        const int offsets[11] = { 0, 12, 24, 28, 0, 0, 0, 0, 0, 0, 0 };
+        for (int k = 0; k < 11; k++)
+        {
+            *reinterpret_cast<unsigned char**>(skyMb + dispshadow::PtrOff[k]) = skyVb.data() + offsets[k];
+            *reinterpret_cast<int*>(skyMb + dispshadow::StrideOff[k]) = k < 4 ? Stride : 0;
+        }
+        *reinterpret_cast<unsigned char**>(skyMb + dispshadow::MbIndexPtr) = skyIb.data();
+        skyMb[dispshadow::MbIndexStride] = 1;
+    };
+    const auto skyFrame = [&](Step fn) { skyReset(); int first = 0; for (int d = 0; d < SkyDecals; d++) first = fn(skyMb, uint16_t(d), first) & 0x7FFF; };
+    const auto fastStep = [](void* m, uint16_t d, int s) { return dispshadow::Fast(static_cast<char*>(m), d, s); };
+    const auto skyTime = [&](Step fn, bool cold)
+    {
+        constexpr int Frames = 40;
+        double total = 0;
+        for (int i = 0; i < Frames; i++)
+        {
+            if (cold) for (size_t at = 0; at < flush.size(); at += 64) flush[at]++;
+            QueryPerformanceCounter(&a); skyFrame(fn); QueryPerformanceCounter(&b);
+            total += double(b.QuadPart - a.QuadPart);
+        }
+        return total * 1000.0 / f.QuadPart / Frames;
+    };
+    skyFrame(orig);
+    const std::vector<unsigned char> wantVb = skyVb, wantIb = skyIb;
+    dispshadow::g_cache.clear();
+    dispshadow::g_cacheOn = true;
+    int framesSame = 0;
+    for (int frame = 0; frame < 3; frame++)
+    {
+        std::fill(skyVb.begin(), skyVb.end(), 0); std::fill(skyIb.begin(), skyIb.end(), 0);
+        skyFrame(fastStep);
+        framesSame += skyVb == wantVb && skyIb == wantIb;
+    }
+    expect(framesSame == 3, "a whole skybox frame through the cache equals the engine's (seen, cached, copied)");
+    const double skyCachedWarm = skyTime(fastStep, false), skyCachedCold = skyTime(fastStep, true);
+    dispshadow::g_cacheOn = false;
+    dispshadow::g_cache.clear();
+    const double skyOrigWarm = skyTime(orig, false), skyOrigCold = skyTime(orig, true);
+    const double skyFastWarm = skyTime(fastStep, false), skyFastCold = skyTime(fastStep, true);
+    for (void* p : allocations) free(p);
+
     for (int k = 0; k < 3; k++) memcpy(en + g[k], &saved[k], 8);
     printf("displacement shadows: %s (%d/%d cases identical; %.0f ns -> %.0f ns per decal)\n", bad ? "FAILED" : "engine step and rewrite write the same bytes", same, cases, tOrig, tFast);
+    printf("  skybox frame (200 decals, 22,000 fragments, 66,000 vertices), ms warm / cold: engine %.3f / %.3f, rewrite %.3f / %.3f, cached %.3f / %.3f\n",
+           skyOrigWarm, skyOrigCold, skyFastWarm, skyFastCold, skyCachedWarm, skyCachedCold);
+    return bad == 0;
+}
+
+#include "modelrefresh.h"
+// Model refresh after an addon mount: the installed engine.dll's own function and the rewrite run against
+// the same recording model cache and client/server objects, for an error model, a loaded model and a name
+// the cache does not give a handle for; the cache calls from the lock on must be the same, and the entity
+// walks may only come before the flush, and only for the error model. The walks of the installed client.dll
+// and server.dll must be the known build, and their own __RTDynamicCast must accept an animating entity and
+// refuse a plain one. The narrowed walk is checked on synthetic entities: it drops exactly those holding the
+// model (own model, include in the virtual model, cached header), and is timed against the shipped walk
+// shape (every animating entity dropped once per model of the mount).
+namespace fakerefresh
+{
+static std::string g_log;
+static void Note(const char* format, ...)
+{
+    char line[96];
+    va_list args; va_start(args, format); vsnprintf(line, sizeof line, format, args); va_end(args);
+    g_log += line; g_log += ' ';
+}
+constexpr uint16_t ErrorHandle = 7, LoadedHandle = 8;
+static char g_header[16];
+static uint16_t FindMdl(void*, const char* name)
+{
+    const uint16_t h = !strcmp(name, "models/err.mdl") ? ErrorHandle : !strcmp(name, "models/ok.mdl") ? LoadedHandle : 0;
+    Note("find=%u", h); return h;
+}
+static int Release(void*, unsigned h) { Note("release(%u)", h); return 0; }
+static void* GetStudioHdr(void*, unsigned h) { Note("hdr(%u)", h); return g_header; }
+static void* GetVCollide(void*, unsigned h) { Note("vcollide(%u)", h); return nullptr; }
+static bool IsErrorModel(void*, unsigned h) { Note("error(%u)", h); return h == ErrorHandle; }
+static void Flush(void*, unsigned h, int flags) { Note("flush(%u,%x)", h, flags); }
+static void BeginLock(void*) { Note("lock"); }
+static void EndLock(void*) { Note("unlock"); }
+static bool IsDataLoaded(void*, unsigned h, int type) { Note("loaded(%u,%d)", h, type); return true; }
+static void ResetError(void*, unsigned h) { Note("reset(%u)", h); }
+static void* g_cacheVt[46];
+static void** g_cache = g_cacheVt;
+static void ClientDrop(void*, const char* name) { Note("client(%s)", name); }
+static void ServerDrop(void*, const char* name) { Note("server(%s)", name); }
+static void* g_clientVt[66], *g_serverVt[36];
+static void** g_client = g_clientVt, **g_server = g_serverVt;
+
+// Synthetic entities for the narrowed walk: a list, a cast that knows which are animating, a drop that does what
+// InvalidateMdlCache does to the two fields.
+struct Studio { const void* root; const char* virtualModel; const void** headers; char pad[8]; int count; };
+struct Entity { bool animating; uint16_t handle; Studio* studio; bool dropped; };
+static std::vector<Entity>* g_entities;
+static void* Next(void*, void* previous)
+{
+    Entity* e = previous ? static_cast<Entity*>(previous) + 1 : g_entities->data();
+    return e < g_entities->data() + g_entities->size() ? e : nullptr;
+}
+static void* Cast(void* object, long, void*, void*, int) { return static_cast<Entity*>(object)->animating ? object : nullptr; }
+static void Invalidate(void* animating)
+{
+    auto* e = static_cast<Entity*>(animating);
+    if (e->handle == 0xFFFF) return;
+    e->handle = 0xFFFF; e->studio = nullptr; e->dropped = true;
+}
+}
+static bool TestModelRefresh()
+{
+    using namespace fakerefresh;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: model refresh: %s\n", what); bad++; } };
+    const wchar_t* game = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod";
+    SetDllDirectoryW((std::wstring(game) + L"\\bin\\win64").c_str());
+    auto en = reinterpret_cast<unsigned char*>(LoadLibraryW((std::wstring(game) + L"\\bin\\win64\\engine.dll").c_str()));
+    auto cl = reinterpret_cast<unsigned char*>(LoadLibraryW((std::wstring(game) + L"\\garrysmod\\bin\\win64\\client.dll").c_str()));
+    auto sv = reinterpret_cast<unsigned char*>(LoadLibraryW((std::wstring(game) + L"\\garrysmod\\bin\\win64\\server.dll").c_str()));
+    SetDllDirectoryW(nullptr);
+    expect(en && cl && sv, "installed engine.dll, client.dll and server.dll load");
+    if (!en || !cl || !sv) { printf("model refresh: FAILED\n"); return false; }
+    const char* why = modelrefresh::CheckSite(en);
+    expect(!why, why ? why : "");
+    expect(modelrefresh::KnownWalk(cl, modelrefresh::ClientWalk), "the client's entity walk is the known build");
+    expect(modelrefresh::KnownWalk(sv, modelrefresh::ServerWalk), "the server's entity walk is the known build");
+    if (bad) { printf("model refresh: FAILED\n"); return false; }
+
+    // The DLLs' own casts: an object with the animating class's vtable passes, one of the base entity's does not.
+    struct { void* vt; char body[0x40]; } animating = {}, plain = {};
+    const modelrefresh::Walker cw = modelrefresh::Resolve(cl, modelrefresh::ClientWalk), sw = modelrefresh::Resolve(sv, modelrefresh::ServerWalk);
+    animating.vt = cl + 0x692F78; plain.vt = cl + 0x698620;   // C_BaseAnimating, C_BaseEntity (RTTI)
+    expect(cw.cast(&animating, 0, cw.sourceType, cw.animatingType, 0) == &animating && !cw.cast(&plain, 0, cw.sourceType, cw.animatingType, 0),
+        "the client's cast takes a C_BaseAnimating and refuses a C_BaseEntity");
+    animating.vt = sv + 0x91C4E8; plain.vt = sv + 0x921898;   // CBaseAnimating, CBaseEntity
+    expect(sw.cast(&animating, 0, sw.sourceType, sw.animatingType, 0) == &animating && !sw.cast(&plain, 0, sw.sourceType, sw.animatingType, 0),
+        "the server's cast takes a CBaseAnimating and refuses a CBaseEntity");
+
+    // The engine's function and the rewrite on the same fakes.
+    g_cacheVt[modelrefresh::SlotFindMdl / 8] = reinterpret_cast<void*>(&FindMdl);
+    g_cacheVt[modelrefresh::SlotRelease / 8] = reinterpret_cast<void*>(&Release);
+    g_cacheVt[modelrefresh::SlotGetStudioHdr / 8] = reinterpret_cast<void*>(&GetStudioHdr);
+    g_cacheVt[modelrefresh::SlotGetVCollide / 8] = reinterpret_cast<void*>(&GetVCollide);
+    g_cacheVt[modelrefresh::SlotIsErrorModel / 8] = reinterpret_cast<void*>(&IsErrorModel);
+    g_cacheVt[modelrefresh::SlotFlushHandle / 8] = reinterpret_cast<void*>(&Flush);
+    g_cacheVt[modelrefresh::SlotBeginLock / 8] = reinterpret_cast<void*>(&BeginLock);
+    g_cacheVt[modelrefresh::SlotEndLock / 8] = reinterpret_cast<void*>(&EndLock);
+    g_cacheVt[modelrefresh::SlotIsDataLoaded / 8] = reinterpret_cast<void*>(&IsDataLoaded);
+    g_cacheVt[modelrefresh::SlotResetErrorModel / 8] = reinterpret_cast<void*>(&ResetError);
+    g_clientVt[modelrefresh::ClientDropSlot / 8] = reinterpret_cast<void*>(&ClientDrop);
+    g_serverVt[modelrefresh::ServerDropSlot / 8] = reinterpret_cast<void*>(&ServerDrop);
+    const size_t globals[3] = { modelrefresh::RvaModelCache, modelrefresh::RvaClientDll, modelrefresh::RvaServerDll };
+    void* fakes[3] = { &g_cache, &g_client, &g_server };
+    void* saved[3];
+    for (int k = 0; k < 3; k++)
+    {
+        DWORD old; VirtualProtect(en + globals[k], 8, PAGE_READWRITE, &old);
+        memcpy(&saved[k], en + globals[k], 8); memcpy(en + globals[k], &fakes[k], 8);
+    }
+    using RefreshFn = void (*)(void*, const char*);
+    const auto stock = reinterpret_cast<RefreshFn>(en + modelrefresh::RvaRefresh);
+    modelrefresh::g_engine = en;
+    // From the lock on, less the two lookups (the rewrite makes them before the lock: they change nothing).
+    auto fromLock = [](const std::string& log)
+    {
+        std::string out;
+        size_t at = log.find("lock ");
+        while (at != std::string::npos && at < log.size())
+        {
+            const size_t end = log.find(' ', at);
+            const std::string token = log.substr(at, end - at);
+            if (token.rfind("find=", 0) != 0 && token.rfind("error(", 0) != 0) out += token + ' ';
+            at = end == std::string::npos ? end : end + 1;
+        }
+        return out;
+    };
+    auto run = [](RefreshFn fn, const char* name) { g_log.clear(); fn(nullptr, name); return g_log; };
+    for (const char* name : { "models/err.mdl", "models/ok.mdl", "models/none.mdl" })
+    {
+        const std::string want = run(stock, name), got = run(&modelrefresh::Refresh, name);
+        expect(fromLock(want) == fromLock(got), (std::string("the cache calls from the lock on are the engine's for ") + name + ": " + want + "| " + got).c_str());
+        const bool drops = got.find("client(") != std::string::npos && got.find("server(") != std::string::npos;
+        const bool error = !strcmp(name, "models/err.mdl");
+        expect(drops == error && (!error || (got.find("client(") < got.find("lock ") && got.find("server(") < got.find("lock "))),
+            (std::string("entities are dropped before the flush and only for an error model: ") + got).c_str());
+        expect(want.find("client(") == 0, "the engine's own function drops every time (the cost removed)");
+    }
+
+    // Through the hooked entry.
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem && modelrefresh::HookSite(en, mem) && modelrefresh::CheckSite(en), "hook goes in once");
+    const std::string hooked = run(stock, "models/ok.mdl");
+    expect(hooked == run(&modelrefresh::Refresh, "models/ok.mdl"), "a call through the engine's entry runs the rewrite");
+    expect(modelrefresh::Unhook(en) && !modelrefresh::CheckSite(en), "removal restores the original bytes");
+    for (int k = 0; k < 3; k++) memcpy(en + globals[k], &saved[k], 8);
+
+    // The narrowed walk on synthetic entities. Virtual models: one including the error model (group 1), one not.
+    const uint16_t target = 300;
+    static char header[64], other[64];
+    alignas(8) static char vmWith[0x110], vmWithout[0x110], groupsWith[2 * 0xE8], groupsWithout[2 * 0xE8];
+    auto group = [](char* groups, int i, uint64_t h) { memcpy(groups + i * 0xE8, &h, 8); };
+    group(groupsWith, 0, 5); group(groupsWith, 1, target);
+    group(groupsWithout, 0, 6); group(groupsWithout, 1, 9);
+    auto vm = [](char* model, char* groups) { memcpy(model + 0x90, &groups, 8); int two = 2; memcpy(model + 0xA0, &two, 4); };
+    vm(vmWith, groupsWith); vm(vmWithout, groupsWithout);
+    static const void* cachedTarget[2] = { other, header }, *cachedOther[2] = { other, nullptr };
+    static Studio sOwn = { header, nullptr, nullptr, {}, 0 }, sInclude = { other, vmWith, cachedOther, {}, 2 }, sCached = { other, nullptr, cachedTarget, {}, 2 },
+                  sNone = { other, vmWithout, cachedOther, {}, 2 };
+    std::vector<Entity> entities = {
+        { true, target, &sOwn, false },  { true, 5, &sInclude, false }, { true, 11, &sCached, false }, { true, 6, &sNone, false },
+        { false, target, nullptr, false }, { true, 0xFFFF, nullptr, false }, { true, 12, nullptr, false },
+    };
+    g_entities = &entities;
+    modelrefresh::Walker fake = { nullptr, nullptr, &Next, &Cast, nullptr, nullptr, &Invalidate, offsetof(Entity, handle), offsetof(Entity, studio) };
+    modelrefresh::DropHolders(fake, target, header);
+    const bool wantDropped[] = { true, true, true, false, false, false, false };
+    int right = 0;
+    for (size_t i = 0; i < entities.size(); i++) right += entities[i].dropped == wantDropped[i];
+    expect(right == 7, "dropped: own model, include of the virtual model, cached include header; kept: others, non-animating");
+
+    // Cost of a mount of 300 models, 10 of them error models, with 4,000 entities of which 2,500 animate, on the
+    // client's real __RTDynamicCast (objects carry the real vtables): the shipped shape walks and casts for every
+    // model and drops every animating entity; the rewrite walks for the 10 error models only.
+    struct Real { void* vt; uint16_t handle; Studio* studio; };
+    std::vector<Real> reals(4000);
+    std::vector<Studio> studios(reals.size(), sNone);
+    for (size_t i = 0; i < reals.size(); i++) reals[i] = { cl + (i % 8 < 5 ? 0x692F78 : 0x698620), uint16_t(20 + i % 900), &studios[i] };
+    static std::vector<Real>* g_reals; g_reals = &reals;
+    struct RealList
+    {
+        static void* Next(void*, void* previous)
+        {
+            Real* e = previous ? static_cast<Real*>(previous) + 1 : g_reals->data();
+            return e < g_reals->data() + g_reals->size() ? e : nullptr;
+        }
+        static void Drop(void* animating) { auto* e = static_cast<Real*>(animating); if (e->handle != 0xFFFF) { e->handle = 0xFFFF; e->studio = nullptr; } }
+    };
+    modelrefresh::Walker real = { nullptr, nullptr, &RealList::Next, cw.cast, cw.sourceType, cw.animatingType, &RealList::Drop, offsetof(Real, handle), offsetof(Real, studio) };
+    LARGE_INTEGER f, a, b, c; QueryPerformanceFrequency(&f);
+    auto reset = [&] { for (size_t i = 0; i < reals.size(); i++) { reals[i].handle = uint16_t(20 + i % 900); reals[i].studio = &studios[i]; } };
+    QueryPerformanceCounter(&a);
+    for (int model = 0; model < 300; model++)
+        for (void* e = real.next(nullptr, nullptr); e; e = real.next(nullptr, e))
+            if (void* an = real.cast(e, 0, real.sourceType, real.animatingType, 0)) real.invalidate(an);
+    QueryPerformanceCounter(&b);
+    int kept = 0;
+    for (const Real& r : reals) kept += r.handle != 0xFFFF;
+    reset();
+    for (int model = 0; model < 10; model++) modelrefresh::DropHolders(real, uint16_t(20 + model), nullptr);
+    QueryPerformanceCounter(&c);
+    int keptNarrow = 0, users = 0;
+    for (size_t i = 0; i < reals.size(); i++)
+    {
+        keptNarrow += reals[i].handle != 0xFFFF && i % 8 < 5;
+        users += i % 8 < 5 && i % 900 < 10;
+    }
+    const double shippedMs = (b.QuadPart - a.QuadPart) * 1e3 / f.QuadPart, rewrittenMs = (c.QuadPart - b.QuadPart) * 1e3 / f.QuadPart;
+    expect(kept == 4000 - 2500 && keptNarrow == 2500 - users, "the shipped shape drops every animating entity, the rewrite only the users of the error models");
+
+    printf("model refresh: %s (mount of 300 models, 10 of them error models, 4000 entities: walks %.1f ms -> %.2f ms; "
+           "animating entities whose model data is thrown away 2500 -> %d)\n",
+        bad ? "FAILED" : "same cache calls; entities dropped only for error models and only their users", shippedMs, rewrittenMs, users);
+    return bad == 0;
+}
+
+#include "glyphlookup.h"
+#include <algorithm>
+#include <random>
+// Glyph lookups: the installed vguimatsurface.dll is loaded and its own text functions run on
+// fake fonts and caches, before and after the rewrite: CWin32Font::GetCharABCWidths (98B20) for
+// every cached character, also through the trampoline, and GetTextureForChar (DEC0) for every
+// cached glyph in all three draw types, with the font manager's amalgam table pointed at fake
+// fonts (one of them additive). Outputs must match. Misses, which go on to GDI and the material
+// system, are checked on the walks alone against the stock loop rebuilt from the module's own
+// less functions and node accessors (also with a less function that is not the stock one), and
+// the cases the fast path hands on (a glyph not rendered yet, a character not cached, a bitmap
+// font) against a recording stand-in for GetTextureForChars. Characters are looked up in a
+// shuffled order, as text asks for them. Then the time per character before and after.
+namespace fakeglyph
+{
+constexpr size_t AbcTree = 0x40, CacheTree = 0xC00, CachePages = 0xC28;
+constexpr int AbcChars = 200, Glyphs = 3000, Fonts = 3;
+
+// A CUtlRBTree<T, unsigned short> laid out as the module reads it, balanced by construction (the searches do not
+// read the colours). `fill(node, i)` writes the element of the i-th key in order.
+template <class Fill>
+static void BuildTree(char* tree, void* less, std::vector<char>& nodes, size_t nodeSize, int count, Fill fill)
+{
+    nodes.assign(size_t(count) * nodeSize, 0);
+    auto link = [&](int i, size_t at) -> uint16_t& { return *reinterpret_cast<uint16_t*>(nodes.data() + size_t(i) * nodeSize + at); };
+    auto build = [&](auto& self, int lo, int hi, int parent) -> uint16_t {
+        if (lo > hi) return 0xFFFF;
+        const int mid = (lo + hi) / 2;
+        fill(nodes.data() + size_t(mid) * nodeSize, mid);
+        link(mid, 4) = static_cast<uint16_t>(parent);
+        link(mid, 0) = self(self, lo, mid - 1, mid);
+        link(mid, 2) = self(self, mid + 1, hi, mid);
+        return static_cast<uint16_t>(mid);
+    };
+    *reinterpret_cast<void**>(tree + glyphlookup::TreeLess) = less;
+    *reinterpret_cast<char**>(tree + glyphlookup::TreeNodes) = nodes.data();
+    *reinterpret_cast<int*>(tree + 0x10) = count;                                         // nodes allocated
+    *reinterpret_cast<uint16_t*>(tree + glyphlookup::TreeRoot) = build(build, 0, count - 1, 0xFFFF);
+    *reinterpret_cast<uint16_t*>(tree + 0x1A) = static_cast<uint16_t>(count);
+    *reinterpret_cast<uint16_t*>(tree + 0x1C) = 0xFFFF;                                  // no free node
+    *reinterpret_cast<uint16_t*>(tree + 0x1E) = static_cast<uint16_t>(count - 1);       // last allocated
+}
+
+struct FakeFont { void** vtable; int flags; };
+static int Flags(const FakeFont* font) { return font->flags; }
+static void* g_fontVt[16];
+static int g_handedOn;
+static bool HandOn(char*, int, int, const wchar_t*, int*, float**, int) { g_handedOn++; return false; }
+}
+
+static bool TestGlyphLookup()
+{
+    using namespace fakeglyph;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: glyph lookups: %s\n", what); bad++; } };
+    SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
+    auto mod = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\vguimatsurface.dll"));
+    SetDllDirectoryW(nullptr);
+    expect(mod != nullptr, "installed vguimatsurface.dll loads");
+    if (!mod) { printf("glyph lookups: FAILED\n"); return false; }
+    const char* why = glyphlookup::CheckSite(mod);
+    expect(!why, why ? why : "");
+    if (why) { printf("glyph lookups: FAILED\n"); return false; }
+    glyphlookup::g_abcLess = reinterpret_cast<glyphlookup::LessFn>(mod + glyphlookup::RvaAbcLess);
+    glyphlookup::g_glyphLess = reinterpret_cast<glyphlookup::LessFn>(mod + glyphlookup::RvaGlyphLess);
+    std::mt19937 rng(18);
+
+    // Width cache: characters spread over the BMP, each with its own a, b, c.
+    std::vector<uint16_t> chars;
+    while (chars.size() < AbcChars)
+    {
+        uint16_t ch = static_cast<uint16_t>(rng() % 0xFFFE);
+        if (std::find(chars.begin(), chars.end(), ch) == chars.end()) chars.push_back(ch);
+    }
+    std::sort(chars.begin(), chars.end());
+    alignas(16) static char font[0x100];
+    std::vector<char> abcNodes;
+    BuildTree(font + AbcTree, mod + glyphlookup::RvaAbcLess, abcNodes, glyphlookup::AbcNodeSize, AbcChars, [&](char* node, int i) {
+        *reinterpret_cast<uint16_t*>(node + 8) = chars[i];
+        *reinterpret_cast<int16_t*>(node + 0xA) = static_cast<int16_t>(i * 3 - 250);   // b
+        node[0xC] = static_cast<char>(i - 100);                                       // a
+        node[0xD] = static_cast<char>(50 - i);                                        // c
+    });
+
+    // Glyph cache: (font, character) pairs over three fonts, each with a page and texture coordinates.
+    struct GlyphKey { uint32_t font; uint16_t ch; };
+    std::vector<GlyphKey> glyphs;
+    for (int f = 1; f <= Fonts; f++)
+        for (int i = 0; i < Glyphs / Fonts; i++) glyphs.push_back({ uint32_t(f), static_cast<uint16_t>(32 + i * 7) });
+    static char cache[0x1000];
+    std::vector<char> glyphNodes;
+    BuildTree(cache + CacheTree, mod + glyphlookup::RvaGlyphLess, glyphNodes, glyphlookup::GlyphNodeSize, Glyphs, [&](char* node, int i) {
+        *reinterpret_cast<uint32_t*>(node + 8) = glyphs[i].font;
+        *reinterpret_cast<uint16_t*>(node + 0xC) = glyphs[i].ch;
+        *reinterpret_cast<int*>(node + 0x10) = i % 16;                                // page
+        float* uv = reinterpret_cast<float*>(node + 0x14);
+        uv[0] = i * 0.001f; uv[1] = 0.5f; uv[2] = uv[0] + 0.01f; uv[3] = 0.75f;
+    });
+    static int16_t pages[16 * 8];
+    for (int i = 0; i < 16 * 8; i++) pages[i] = static_cast<int16_t>(1000 + i);
+    *reinterpret_cast<int16_t**>(cache + CachePages) = pages;
+
+    // The font manager's amalgams: font handles 1-3, each one range over the whole BMP to a fake font of its own; font 2
+    // is additive (flag 100h), none is a bitmap font (flag 800h).
+    g_fontVt[0x50 / 8] = reinterpret_cast<void*>(&Flags);
+    struct Range { int min, max; FakeFont* font; };
+    static FakeFont fakeFonts[Fonts + 1];
+    static Range ranges[Fonts + 1];
+    static char amalgams[(Fonts + 1) * 0x48];
+    for (int f = 0; f <= Fonts; f++)
+    {
+        fakeFonts[f] = { g_fontVt, f == 2 ? 0x100 : 0 };
+        ranges[f] = { 0, 0xFFFF, &fakeFonts[f] };
+        *reinterpret_cast<Range**>(amalgams + f * 0x48) = &ranges[f];
+        *reinterpret_cast<int*>(amalgams + f * 0x48 + 0x10) = 1;
+    }
+    char* manager = reinterpret_cast<char* (*)()>(mod + 0x974A0)();
+    char savedManager[0x18];
+    memcpy(savedManager, manager, sizeof savedManager);
+    *reinterpret_cast<char**>(manager) = amalgams;
+    *reinterpret_cast<int*>(manager + 0x10) = Fonts + 1;
+
+    using AbcFn = void (*)(void*, int, int*, int*, int*);
+    using GlyphFn = bool (*)(void*, int, int, wchar_t, int*, float**);
+    const auto abc = reinterpret_cast<AbcFn>(mod + 0x98B20);
+    const auto glyph = reinterpret_cast<GlyphFn>(mod + 0xDEC0);
+    std::vector<uint16_t> charOrder = chars;
+    std::vector<GlyphKey> glyphOrder = glyphs;
+    std::shuffle(charOrder.begin(), charOrder.end(), rng);
+    std::shuffle(glyphOrder.begin(), glyphOrder.end(), rng);
+    auto runAbc = [&](std::vector<int>& out) {
+        out.clear();
+        for (uint16_t ch : charOrder) { int a = 7, b = 7, c = 7; abc(font, ch, &a, &b, &c); out.insert(out.end(), { a, b, c }); }
+    };
+    auto runGlyphs = [&](std::vector<intptr_t>& out) {
+        out.clear();
+        for (int type = 0; type <= 2; type++)
+            for (const GlyphKey& k : glyphOrder)
+            {
+                int id = -1; float* uv = nullptr;
+                const bool ok = glyph(cache, int(k.font), type, static_cast<wchar_t>(k.ch), &id, &uv);
+                out.insert(out.end(), { intptr_t(ok), intptr_t(id), reinterpret_cast<intptr_t>(uv) });
+            }
+    };
+    std::vector<int> abcStock, abcNew;
+    std::vector<intptr_t> glyphStock, glyphNew;
+    runAbc(abcStock);
+    runGlyphs(glyphStock);
+
+    // The walks alone, hits and misses, against the stock loop built from the module's less functions and node accessors.
+    using Links = const uint16_t* (*)(const char* tree, uint16_t index);
+    auto stockFind = [](const char* tree, const void* key, size_t nodeSize, Links links) {
+        const auto less = *reinterpret_cast<const glyphlookup::LessFn*>(tree);
+        uint16_t i = *reinterpret_cast<const uint16_t*>(tree + glyphlookup::TreeRoot);
+        while (i != 0xFFFF)
+        {
+            const char* element = *reinterpret_cast<char* const*>(tree + 8) + size_t(i) * nodeSize + 8;
+            if (less(key, element)) i = links(tree, i)[0];
+            else if (less(element, key)) i = links(tree, i)[1];
+            else break;
+        }
+        return i;
+    };
+    const auto abcLinks = reinterpret_cast<Links>(mod + 0x99770), glyphLinks = reinterpret_cast<Links>(mod + 0xF340);
+    int walks = 0, walksSame = 0, misses = 0;
+    for (int k = 0; k < 0x10000; k += 3)
+    {
+        const uint32_t key[2] = { uint32_t(k), 0 };
+        const uint16_t want = stockFind(font + AbcTree, key, glyphlookup::AbcNodeSize, abcLinks);
+        walks++; walksSame += glyphlookup::FindAbc(key, font + AbcTree) == want; misses += want == 0xFFFF;
+    }
+    for (uint32_t f = 0; f <= Fonts + 1; f++)
+        for (int ch = 0; ch < 0x5400; ch += 5)
+        {
+            const uint32_t key[2] = { f, uint32_t(ch) };
+            const uint16_t want = stockFind(cache + CacheTree, key, glyphlookup::GlyphNodeSize, glyphLinks);
+            walks++; walksSame += glyphlookup::FindGlyph(key, cache + CacheTree) == want; misses += want == 0xFFFF;
+        }
+    // Another less function (characters in falling order) takes the generic walk.
+    static char reversed[0x40];
+    std::vector<char> reversedNodes;
+    const glyphlookup::LessFn falling = [](const void* a, const void* b) {
+        return *static_cast<const uint16_t*>(a) > *static_cast<const uint16_t*>(b);
+    };
+    BuildTree(reversed, reinterpret_cast<void*>(falling), reversedNodes, glyphlookup::AbcNodeSize, AbcChars,
+              [&](char* node, int i) { *reinterpret_cast<uint16_t*>(node + 8) = chars[AbcChars - 1 - i]; });
+    for (int k = 0; k < 0x10000; k += 7)
+    {
+        const uint32_t key[2] = { uint32_t(k), 0 };
+        walks++; walksSame += glyphlookup::FindAbc(key, reversed) == stockFind(reversed, key, glyphlookup::AbcNodeSize, abcLinks);
+    }
+    expect(walksSame == walks && misses > 0, "the walks find the same node as the stock loop, and none where it finds none");
+
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    auto perCall = [&](auto run, auto& out, size_t calls) {
+        constexpr int Rounds = 200;
+        QueryPerformanceCounter(&a);
+        for (int r = 0; r < Rounds; r++) run(out);
+        QueryPerformanceCounter(&b);
+        return double(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / (double(Rounds) * calls);
+    };
+    const double abcBefore = perCall(runAbc, abcNew, chars.size()), glyphBefore = perCall(runGlyphs, glyphNew, 3 * glyphs.size());
+
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(mod) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(mod); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem && glyphlookup::HookSite(mod, mem), "the width loop and the glyph entry are rewritten");
+    expect(glyphlookup::CheckSite(mod) != nullptr, "a rewritten module is not rewritten again");
+    runAbc(abcNew);
+    runGlyphs(glyphNew);
+    expect(abcNew == abcStock, "every character's a, b and c are the stock function's");
+    expect(glyphNew == glyphStock, "every glyph's result, texture id and coordinates pointer are the stock function's, in all draw types");
+    bool trampolineSame = true;
+    for (size_t i = 0; i < charOrder.size(); i++)
+    {
+        int a = 7, b = 7, c = 7;
+        glyphlookup::g_abc(font, charOrder[i], &a, &b, &c);
+        trampolineSame &= a == abcStock[3 * i] && b == abcStock[3 * i + 1] && c == abcStock[3 * i + 2];
+    }
+    expect(trampolineSame, "the stock GetCharABCWidths runs through the trampoline");
+    const double abcAfter = perCall(runAbc, abcNew, chars.size()), glyphAfter = perCall(runGlyphs, glyphNew, 3 * glyphs.size());
+
+    // What the fast path hands to GetTextureForChars, seen through a stand-in that counts.
+    glyphlookup::g_glyphs = &HandOn;
+    auto handedOn = [&](int fontHandle, wchar_t ch) {
+        int id = -1; float* uv = nullptr;
+        const int before = g_handedOn;
+        glyph(cache, fontHandle, 1, ch, &id, &uv);
+        return g_handedOn == before + 1;
+    };
+    float* firstUv = reinterpret_cast<float*>(glyphNodes.data() + 0x14);
+    const float kept[2] = { firstUv[2], firstUv[3] };
+    bool handOn = !handedOn(int(glyphs[1].font), wchar_t(glyphs[1].ch));            // a rendered glyph is answered
+    handOn &= handedOn(1, wchar_t(31));                                             // not cached
+    firstUv[2] = 0.0f; firstUv[3] = std::numeric_limits<float>::quiet_NaN();
+    handOn &= handedOn(int(glyphs[0].font), wchar_t(glyphs[0].ch));                 // not rendered yet
+    firstUv[2] = kept[0]; firstUv[3] = kept[1];
+    fakeFonts[3].flags = 0x800;
+    handOn &= handedOn(3, wchar_t(glyphs.back().ch));                               // a bitmap font
+    fakeFonts[3].flags = 0;
+    glyphlookup::g_glyphs = reinterpret_cast<glyphlookup::GlyphsFn>(mod + glyphlookup::RvaGlyphs);
+    expect(handOn, "glyphs not cached, not rendered or of a bitmap font go to GetTextureForChars");
+
+    expect(glyphlookup::Unhook(mod) && !glyphlookup::CheckSite(mod), "removal restores the original bytes");
+    runGlyphs(glyphNew);
+    expect(glyphNew == glyphStock, "the restored function gives the same results");
+    memcpy(manager, savedManager, sizeof savedManager);
+    printf("glyph lookups: %s (%d chars, %d glyphs, %d/%d walks match; width %.0f -> %.0f ns, glyph %.0f -> %.0f ns per character)\n",
+           bad ? "FAILED" : "same results as the stock code", AbcChars, Glyphs, walksSame, walks, abcBefore, abcAfter, glyphBefore, glyphAfter);
     return bad == 0;
 }
 
@@ -3405,6 +4022,9 @@ int wmain(int argc, wchar_t** argv)
     if (!GetAll(lua)) return 2;
     if (argc == 3 && !wcscmp(argv[2], L"--vprof")) return TestVprofRec() ? 0 : 1;
     if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
+    if (argc == 3 && !wcscmp(argv[2], L"--dispshadow")) return TestDispShadow() ? 0 : 1;  // the displacement shadow step and its cache alone
+    if (argc == 3 && !wcscmp(argv[2], L"--modelrefresh")) return TestModelRefresh() ? 0 : 1;
+    if (argc == 3 && !wcscmp(argv[2], L"--glyphs")) return TestGlyphLookup() ? 0 : 1;    // the glyph search rewrite alone
 
     bool vprofOk = TestVprofRec();   // before the module is loaded: it switches the profiler on
 
@@ -3493,8 +4113,8 @@ int wmain(int argc, wchar_t** argv)
     bool meshOk = TestMeshStage();
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
-    bool bonesOk = TestBones() & TestIkGuard();
-    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
+    bool bonesOk = TestBones() & TestIkGuard() & TestModelRefresh();
+    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestGlyphLookup() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
     bool loadOk = TestLoadScreen() & TestLoadBar() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();

@@ -14,18 +14,29 @@
 // the same rounding per lane), writes the same bytes to the same addresses, and leaves the
 // builder in the same state. Only the position, colour and texcoord 0 pointers move per
 // vertex; the other 8 are advanced once by vertices x stride at the end, and the vertex
-// count once, which is where the per-vertex adds end up. Caching the generated vertices
-// between frames was looked at and not done: the fragments already are the cache (built
-// once when the shadow moves), each vertex is a copy plus a handful of independent float
-// operations, and proving a cached copy still current would mean comparing every input,
-// which costs what regenerating does. The self-test runs both on the same input and
-// compares. The entry is replaced with a jump; removal writes the bytes back.
+// count once, which is where the per-vertex adds end up. The self-test runs both on the
+// same input and compares. The entry is replaced with a jump; removal writes the bytes back.
+//
+// Vertex cache (switch disp_shadow_cache). After the rewrite the step still waited on memory:
+// a skybox decal has about 110 fragments of 3 vertices, each fragment's vertices a separate
+// allocation reached through the fragment list. The finished vertices of a decal depend only on
+// its fragments and the 8 floats the shadow manager returns (texture origin and size, fade), so
+// they are kept per decal in one contiguous array and copied out while both are unchanged.
+// Fragments change only through the engine's fragment allocation D8140
+// (AllocateShadowDecalFragment(decal, vertexCount), the one caller D69B0 fills the vertices
+// right after it; the frees D8670 and D83A0 leave the decal with no fragments, which the step
+// skips before it looks at the cache). The allocation's entry is hooked with a stub that counts
+// a generation per decal handle, so a decal whose fragments were rebuilt into the same handles
+// is still seen as changed. A decal is cached on its second unchanged draw, so shadows that move
+// every frame pay one compare and nothing else.
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace dispshadow
 {
@@ -33,6 +44,14 @@ constexpr size_t RvaStep = 0xD8980;
 constexpr size_t RvaShadowMgr = 0x4D9088, RvaDecals = 0x4D7CF8, RvaFragments = 0x4D7D20, Rva255 = 0x39B8FC;
 inline const unsigned char StepCode[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55,
                                           0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x40, 0x0F, 0xB7, 0xC2, 0x48, 0x8B, 0xF9 };
+
+// AllocateShadowDecalFragment(this, decal handle in dx, vertex count in r8d). Its first instruction
+// (mov [rsp+8], rbx, 5 bytes, no rip-relative operand) moves into the stub; the rest is the check.
+constexpr size_t RvaFragmentAlloc = 0xD8140;
+inline const unsigned char FragmentAllocCode[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+                                                   0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB7, 0xDA };
+constexpr size_t FragmentAllocMoved = 5;
+constexpr size_t CacheStubSize = 36;
 
 // CMeshBuilder fields used by the step (offsets in the shipped build).
 constexpr size_t MbIndexPtr = 0x118, MbIndexStride = 0x128, MbIndexMax = 0x13C, MbIndexBase = 0x140, MbIndexCur = 0x144;
@@ -42,11 +61,17 @@ inline const uint16_t PtrOff[12]    = { 0x260, 0x268, 0x2B0, 0x270, 0x278, 0x280
 inline const uint16_t StrideOff[12] = { 0x158, 0x164, 0x168, 0x170, 0x174, 0x178, 0x17C, 0x180, 0x184, 0x188, 0x18C, 0 };
 constexpr int NPtr = 11;   // pos, normal, colour, texcoord 0-7
 
+constexpr uint16_t NoHandle = 0xFFFF;
+constexpr size_t DecalSize = 0x1C, DecalShadow = 0x14, DecalFirstFragment = 0x16;
+constexpr size_t FragmentSize = 0x18, FragmentCount = 0, FragmentVertices = 8, FragmentNext = 0x12;
+constexpr size_t ShadowVertexSize = 0x18;
+
 inline unsigned char* g_engine;
 
-// What the step was given since the game started: decals, their fragments, vertices. The game thread is the only writer, so
-// each is a plain load and store; the shadow report (gthruster64_dll.cpp) reads them and takes differences.
-inline std::atomic<uint64_t> g_decals{0}, g_fragments{0}, g_vertices{0};
+// What the step was given since the game started: decals, their fragments, vertices, and the
+// decals answered from the cache. The game thread is the only writer, so each is a plain load and
+// store; the shadow report (gthruster64_dll.cpp) reads them and takes differences.
+inline std::atomic<uint64_t> g_decals{0}, g_fragments{0}, g_vertices{0}, g_cachedDecals{0};
 
 inline void Count(std::atomic<uint64_t>& total, uint64_t more)
 {
@@ -55,52 +80,210 @@ inline void Count(std::atomic<uint64_t>& total, uint64_t more)
 
 template <class T> inline T& At(void* p, size_t off) { return *reinterpret_cast<T*>(static_cast<char*>(p) + off); }
 
+// One finished vertex: the bytes the step writes for position, colour and texcoord 0.
+struct CachedVertex
+{
+    float position[3];
+    uint32_t colour;
+    float st[2];
+};
+static_assert(sizeof(CachedVertex) == 24, "one cached vertex is the three components back to back");
+
+// The decal's texture transform and fade as the shadow manager gives them, in registers.
+struct ShadeParams
+{
+    __m128 zero, limit, texScale, texOrigin, fadeStart, fadeScale, alphaScale, alphaBias;
+};
+
+inline ShadeParams MakeShadeParams(const float* info, float limit)
+{
+    // Texture coordinates: s * size + origin for both axes in one packed multiply and add
+    // (per lane the same rounding as the scalar mulss/addss pairs).
+    return { _mm_setzero_ps(), _mm_set_ss(limit), _mm_setr_ps(info[2], info[3], 0.0f, 0.0f), _mm_setr_ps(info[0], info[1], 0.0f, 0.0f),
+             _mm_set_ss(info[4]), _mm_set_ss(info[5]), _mm_set_ss(info[6]), _mm_set_ss(info[7]) };
+}
+
+inline CachedVertex ShadeVertex(const char* v, const ShadeParams& p)
+{
+    __m128 f = _mm_mul_ss(_mm_sub_ss(_mm_load_ss(reinterpret_cast<const float*>(v + 0x14)), p.fadeStart), p.fadeScale);
+    const __m128 st = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(v + 0xC)));
+    const __m128 uv = _mm_add_ps(_mm_mul_ps(p.texScale, st), p.texOrigin);
+    f = _mm_max_ss(f, p.zero);
+    f = _mm_add_ss(_mm_mul_ss(f, p.alphaScale), p.alphaBias);
+    const float fv = _mm_cvtss_f32(f), lv = _mm_cvtss_f32(p.limit);
+    if (!(fv < lv || fv != fv)) f = p.limit;              // comiss f,255; jc: kept when below or unordered
+    CachedVertex out;
+    memcpy(out.position, v, 12);
+    out.colour = static_cast<unsigned char>(_mm_cvttss_si32(f)) * 0x01010101u;   // the byte in all four
+    _mm_store_sd(reinterpret_cast<double*>(out.st), _mm_castps_pd(uv));
+    return out;
+}
+
+// The builder's cursors in registers while a decal is written, stored back by Finish().
+class BuilderWriter
+{
+public:
+    explicit BuilderWriter(char* mb)
+        : m_mb(mb), m_pos(At<char*>(mb, PtrOff[0])), m_col(At<char*>(mb, PtrOff[2])), m_tex(At<char*>(mb, PtrOff[3])),
+          m_posStride(At<int>(mb, StrideOff[0])), m_colStride(At<int>(mb, StrideOff[2])), m_texStride(At<int>(mb, StrideOff[3])),
+          m_indices(At<uint16_t*>(mb, MbIndexPtr)), m_indexStride(At<unsigned char>(mb, MbIndexStride)), m_indexBase(At<uint16_t>(mb, MbIndexBase)),
+          m_indexCur(At<int>(mb, MbIndexCur)), m_indexMax(At<int>(mb, MbIndexMax))
+    {
+    }
+
+    void Vertex(const CachedVertex& v)
+    {
+        memcpy(m_pos, v.position, 12);
+        memcpy(m_col, &v.colour, 4);
+        memcpy(m_tex, v.st, 8);
+        m_pos += m_posStride; m_col += m_colStride; m_tex += m_texStride;
+        m_written++;
+    }
+
+    // The fragment's triangle fan around its first vertex, numbered from `first`.
+    void Fan(int first, int vertexCount)
+    {
+        const uint16_t f16 = static_cast<uint16_t>(first);
+        for (int i = 0; i < vertexCount - 2; i++)
+        {
+            m_indices[m_indexCur] = static_cast<uint16_t>(f16 + m_indexBase); m_indexCur += m_indexStride;
+            m_indices[m_indexCur] = static_cast<uint16_t>(static_cast<uint16_t>(first + 1) + m_indexBase + static_cast<uint16_t>(i)); m_indexCur += m_indexStride;
+            m_indices[m_indexCur] = static_cast<uint16_t>(static_cast<uint16_t>(first + 2) + m_indexBase + static_cast<uint16_t>(i)); m_indexCur += m_indexStride;
+            m_indexMax = m_indexCur; m_wroteIndex = true;
+        }
+    }
+
+    void Finish()
+    {
+        At<char*>(m_mb, PtrOff[0]) = m_pos;
+        At<char*>(m_mb, PtrOff[2]) = m_col;
+        At<char*>(m_mb, PtrOff[3]) = m_tex;
+        for (int k = 0; k < NPtr; k++)
+            if (k != 0 && k != 2 && k != 3)
+                At<char*>(m_mb, PtrOff[k]) += static_cast<intptr_t>(static_cast<uintptr_t>(m_written) * static_cast<uintptr_t>(intptr_t(At<int>(m_mb, StrideOff[k]))));
+        // AdvanceVertex per vertex: ++current, count = max(count, current); the same after all of them.
+        const int vcur = static_cast<int>(static_cast<unsigned>(At<int>(m_mb, MbVertCur)) + static_cast<unsigned>(m_written));
+        At<int>(m_mb, MbVertCur) = vcur;
+        if (vcur > At<int>(m_mb, MbVertCount)) At<int>(m_mb, MbVertCount) = vcur;
+        At<int>(m_mb, MbIndexCur) = m_indexCur;
+        if (m_wroteIndex) At<int>(m_mb, MbIndexMax) = m_indexMax;
+    }
+
+    intptr_t Written() const { return m_written; }
+
+private:
+    char* m_mb;
+    char *m_pos, *m_col, *m_tex;
+    intptr_t m_posStride, m_colStride, m_texStride;
+    uint16_t* m_indices;
+    int m_indexStride;
+    uint16_t m_indexBase;
+    int m_indexCur, m_indexMax;
+    bool m_wroteIndex = false;
+    intptr_t m_written = 0;
+};
+
+// The step writes (n > 2 ? n - 2 : 0) + 2 vertices of an n-vertex fragment (the fan's n - 2 and the last two).
+inline int VerticesWritten(int fragmentVertices) { return (fragmentVertices > 2 ? fragmentVertices - 2 : 0) + 2; }
+
+// ---------------------------------------------------------------- vertex cache
+
+// Bumped by the stub at the engine's fragment allocation, once per fragment, indexed by decal handle.
+inline uint32_t g_fragmentGeneration[65536];
+inline bool g_cacheOn;   // set while the allocation is hooked; game thread only
+
+struct DecalCache
+{
+    bool seen = false, built = false;
+    uint16_t shadow = NoHandle, firstFragment = NoHandle;
+    uint32_t generation = 0;
+    float shadeInfo[8] = {};
+    std::vector<CachedVertex> vertices;
+    std::vector<uint16_t> fragmentVertices;   // n of each fragment, in list order
+};
+inline std::vector<DecalCache> g_cache;
+
+inline bool CacheMatches(const DecalCache& c, uint16_t decal, uint16_t shadow, uint16_t firstFragment, const float* info)
+{
+    return c.seen && c.generation == g_fragmentGeneration[decal] && c.shadow == shadow && c.firstFragment == firstFragment
+        && !memcmp(c.shadeInfo, info, sizeof c.shadeInfo);
+}
+
+inline void BuildCache(DecalCache& c, uint16_t frag, const ShadeParams& p)
+{
+    c.vertices.clear();
+    c.fragmentVertices.clear();
+    do
+    {
+        char* fr = *reinterpret_cast<char**>(g_engine + RvaFragments) + size_t(frag) * FragmentSize;
+        const char* v = At<char*>(fr, FragmentVertices);
+        const int n = At<int>(fr, FragmentCount);
+        const int written = VerticesWritten(n);
+        for (int i = 0; i < written; i++, v += ShadowVertexSize) c.vertices.push_back(ShadeVertex(v, p));
+        c.fragmentVertices.push_back(static_cast<uint16_t>(n));
+        frag = At<uint16_t>(fr, FragmentNext);
+    } while (frag != NoHandle);
+    c.built = true;
+}
+
+inline int EmitCache(char* mb, const DecalCache& c, int first)
+{
+    BuilderWriter out(mb);
+    const CachedVertex* v = c.vertices.data();
+    for (uint16_t n : c.fragmentVertices)
+    {
+        out.Fan(first, n);
+        for (int i = VerticesWritten(n); i > 0; i--) out.Vertex(*v++);
+        first += n;
+    }
+    out.Finish();
+    Count(g_decals, 1);
+    Count(g_fragments, c.fragmentVertices.size());
+    Count(g_vertices, static_cast<uint64_t>(out.Written()));
+    Count(g_cachedDecals, 1);
+    return first;
+}
+
+// The cached answer for the decal, or nullptr when it has to be generated. Seeing a decal records
+// what it was made from; the second draw with the same inputs fills the cache.
+inline const DecalCache* CachedDecal(uint16_t decal, uint16_t shadow, uint16_t frag, const float* info, const ShadeParams& p)
+{
+    if (decal >= g_cache.size()) g_cache.resize((std::max)(size_t(decal) + 1, g_cache.size() * 2));
+    DecalCache& c = g_cache[decal];
+    if (CacheMatches(c, decal, shadow, frag, info))
+    {
+        if (!c.built) BuildCache(c, frag, p);
+        return &c;
+    }
+    c.seen = true;
+    c.built = false;
+    c.generation = g_fragmentGeneration[decal];
+    c.shadow = shadow;
+    c.firstFragment = frag;
+    memcpy(c.shadeInfo, info, sizeof c.shadeInfo);
+    return nullptr;
+}
+
+// ---------------------------------------------------------------- the step
+
 inline int Fast(char* mb, uint16_t decal, int first)
 {
     unsigned char* en = g_engine;
     void* mgr = *reinterpret_cast<void**>(en + RvaShadowMgr);
-    char* d = *reinterpret_cast<char**>(en + RvaDecals) + size_t(decal) * 0x1C;
+    char* d = *reinterpret_cast<char**>(en + RvaDecals) + size_t(decal) * DecalSize;
     alignas(16) float o[8];
     auto texInfo = reinterpret_cast<void (*)(void*, float*, uint16_t)>((*reinterpret_cast<void***>(mgr))[0x108 / 8]);
-    texInfo(mgr, o, At<uint16_t>(d, 0x14));
-    uint16_t frag = At<uint16_t>(d, 0x16);
-    if (frag == 0xFFFF) return first;
+    const uint16_t shadow = At<uint16_t>(d, DecalShadow);
+    texInfo(mgr, o, shadow);
+    uint16_t frag = At<uint16_t>(d, DecalFirstFragment);
+    if (frag == NoHandle) return first;
 
-    // Only position, colour and texcoord 0 are written; the other 8 pointers are advanced
-    // once at the end by (vertices x stride), the same value the per-vertex adds reach.
-    char* pPos = At<char*>(mb, PtrOff[0]);
-    char* pCol = At<char*>(mb, PtrOff[2]);
-    char* pTex = At<char*>(mb, PtrOff[3]);
-    const intptr_t sPos = At<int>(mb, StrideOff[0]), sCol = At<int>(mb, StrideOff[2]), sTex = At<int>(mb, StrideOff[3]);
-    uint16_t* const ib = At<uint16_t*>(mb, MbIndexPtr);
-    const int istride = At<unsigned char>(mb, MbIndexStride);
-    const uint16_t ibase = At<uint16_t>(mb, MbIndexBase);
-    int icur = At<int>(mb, MbIndexCur), imax = At<int>(mb, MbIndexMax);
-    bool wroteIndex = false;
-    intptr_t written = 0;
+    const ShadeParams p = MakeShadeParams(o, *reinterpret_cast<const float*>(en + Rva255));
+    if (g_cacheOn)
+        if (const DecalCache* c = CachedDecal(decal, shadow, frag, o, p)) return EmitCache(mb, *c, first);
+
+    BuilderWriter out(mb);
     uint64_t fragments = 0;
-
-    const __m128 zero = _mm_setzero_ps(), lim = _mm_set_ss(*reinterpret_cast<const float*>(en + Rva255));
-    // Texture coordinates: s * size + origin for both axes in one packed multiply and add
-    // (per lane the same rounding as the scalar mulss/addss pairs).
-    const __m128 tScale = _mm_setr_ps(o[2], o[3], 0.0f, 0.0f), tOrigin = _mm_setr_ps(o[0], o[1], 0.0f, 0.0f);
-    const __m128 o4 = _mm_set_ss(o[4]), o5 = _mm_set_ss(o[5]), o6 = _mm_set_ss(o[6]), o7 = _mm_set_ss(o[7]);
-    auto vertex = [&](const char* v)
-    {
-        __m128 f = _mm_mul_ss(_mm_sub_ss(_mm_load_ss(reinterpret_cast<const float*>(v + 0x14)), o4), o5);
-        const __m128 st = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(v + 0xC)));
-        const __m128 uw = _mm_add_ps(_mm_mul_ps(tScale, st), tOrigin);
-        f = _mm_max_ss(f, zero);
-        f = _mm_add_ss(_mm_mul_ss(f, o6), o7);
-        const float fv = _mm_cvtss_f32(f), lv = _mm_cvtss_f32(lim);
-        if (!(fv < lv || fv != fv)) f = lim;              // comiss f,255; jc: kept when below or unordered
-        memcpy(pPos, v, 8); memcpy(pPos + 8, v + 8, 4);
-        const uint32_t c = static_cast<unsigned char>(_mm_cvttss_si32(f)) * 0x01010101u;   // the byte in all four
-        memcpy(pCol, &c, 4);
-        _mm_store_sd(reinterpret_cast<double*>(pTex), _mm_castps_pd(uw));
-        pPos += sPos; pCol += sCol; pTex += sTex;
-    };
-
     char* frags = *reinterpret_cast<char**>(en + RvaFragments);
     // Each fragment's vertices are an allocation of their own, so the walk misses the cache about once per fragment
     // (110 fragments per decal measured, docs/known-issues.md). A second cursor runs Ahead fragments in front and asks
@@ -109,60 +292,48 @@ inline int Fast(char* mb, uint16_t decal, int first)
     uint16_t ahead = frag;
     const auto fetchAhead = [&]
     {
-        if (ahead == 0xFFFF) return;
-        char* record = frags + size_t(ahead) * 0x18;
-        const char* vertices = At<char*>(record, 8);
+        if (ahead == NoHandle) return;
+        char* record = frags + size_t(ahead) * FragmentSize;
+        const char* vertices = At<char*>(record, FragmentVertices);
         _mm_prefetch(vertices, _MM_HINT_T0);
         _mm_prefetch(vertices + 64, _MM_HINT_T0);
-        ahead = At<uint16_t>(record, 0x12);
+        ahead = At<uint16_t>(record, FragmentNext);
     };
     for (int i = 0; i < Ahead; i++) fetchAhead();
     do
     {
         fetchAhead();
-        char* fr = frags + size_t(frag) * 0x18;
-        const char* v = At<char*>(fr, 8);
-        const int n = At<int>(fr, 0);
-        const uint16_t f16 = static_cast<uint16_t>(first);
-        for (int i = 0; i < n - 2; i++, v += 0x18)
-        {
-            vertex(v);
-            ib[icur] = static_cast<uint16_t>(f16 + ibase); icur += istride;
-            ib[icur] = static_cast<uint16_t>(static_cast<uint16_t>(first + 1) + ibase + static_cast<uint16_t>(i)); icur += istride;
-            ib[icur] = static_cast<uint16_t>(static_cast<uint16_t>(first + 2) + ibase + static_cast<uint16_t>(i)); icur += istride;
-            imax = icur; wroteIndex = true;
-        }
-        vertex(v);
-        vertex(v + 0x18);
-        written += (n > 2 ? n - 2 : 0) + 2;
+        char* fr = frags + size_t(frag) * FragmentSize;
+        const char* v = At<char*>(fr, FragmentVertices);
+        const int n = At<int>(fr, FragmentCount);
+        out.Fan(first, n);
+        for (int i = VerticesWritten(n); i > 0; i--, v += ShadowVertexSize) out.Vertex(ShadeVertex(v, p));
         fragments++;
         first += n;
         frags = *reinterpret_cast<char**>(en + RvaFragments);
-        frag = At<uint16_t>(frags + size_t(frag) * 0x18, 0x12);
-    } while (frag != 0xFFFF);
+        frag = At<uint16_t>(frags + size_t(frag) * FragmentSize, FragmentNext);
+    } while (frag != NoHandle);
 
-    At<char*>(mb, PtrOff[0]) = pPos;
-    At<char*>(mb, PtrOff[2]) = pCol;
-    At<char*>(mb, PtrOff[3]) = pTex;
-    for (int k = 0; k < NPtr; k++)
-        if (k != 0 && k != 2 && k != 3)
-            At<char*>(mb, PtrOff[k]) += static_cast<intptr_t>(static_cast<uintptr_t>(written) * static_cast<uintptr_t>(intptr_t(At<int>(mb, StrideOff[k]))));
-    // AdvanceVertex per vertex: ++current, count = max(count, current); the same after all of them.
-    const int vcur = static_cast<int>(static_cast<unsigned>(At<int>(mb, MbVertCur)) + static_cast<unsigned>(written));
-    At<int>(mb, MbVertCur) = vcur;
-    if (vcur > At<int>(mb, MbVertCount)) At<int>(mb, MbVertCount) = vcur;
-    At<int>(mb, MbIndexCur) = icur;
-    if (wroteIndex) At<int>(mb, MbIndexMax) = imax;
+    out.Finish();
     Count(g_decals, 1);
     Count(g_fragments, fragments);
-    Count(g_vertices, static_cast<uint64_t>(written));
+    Count(g_vertices, static_cast<uint64_t>(out.Written()));
     return first;
 }
+
+// ---------------------------------------------------------------- installing
 
 // nullptr when the site is the known build, else why not.
 inline const char* CheckSite(const unsigned char* engine)
 {
     if (memcmp(engine + RvaStep, StepCode, sizeof StepCode)) return "displacement shadow step differs from the known build (or is already rewritten)";
+    return nullptr;
+}
+
+inline const char* CheckCacheSite(const unsigned char* engine)
+{
+    if (memcmp(engine + RvaFragmentAlloc, FragmentAllocCode, sizeof FragmentAllocCode))
+        return "shadow fragment allocation differs from the known build (or is already hooked)";
     return nullptr;
 }
 
@@ -176,12 +347,17 @@ inline bool Write(unsigned char* at, const void* bytes, size_t n)
     return true;
 }
 
+inline void WriteAbsoluteJump(unsigned char* at, const void* target)
+{
+    at[0] = 0xFF; at[1] = 0x25; memset(at + 2, 0, 4);
+    memcpy(at + 6, &target, 8);
+}
+
 // Jump stub in mem (16 bytes, within 2 GB of engine), then the entry jump.
 inline bool HookSite(unsigned char* engine, unsigned char* mem)
 {
     g_engine = engine;
-    mem[0] = 0xFF; mem[1] = 0x25; memset(mem + 2, 0, 4);
-    void* fn = reinterpret_cast<void*>(&Fast); memcpy(mem + 6, &fn, 8);
+    WriteAbsoluteJump(mem, reinterpret_cast<void*>(&Fast));
     FlushInstructionCache(GetCurrentProcess(), mem, 14);
     unsigned char jmp[5] = { 0xE9 };
     int rel = static_cast<int>(mem - (engine + RvaStep + 5)); memcpy(jmp + 1, &rel, 4);
@@ -189,4 +365,35 @@ inline bool HookSite(unsigned char* engine, unsigned char* mem)
 }
 
 inline bool Unhook(unsigned char* engine) { return Write(engine + RvaStep, StepCode, 5); }
+
+// The generation stub in mem (CacheStubSize bytes, within 2 GB of engine). Only rax and r10 are
+// used: volatile, and not arguments of the allocation (rcx, dx, r8d).
+//   mov r10, g_fragmentGeneration; movzx eax, dx; inc dword [r10 + rax*4]; mov [rsp+8], rbx; jmp D8145
+inline bool HookCache(unsigned char* engine, unsigned char* mem)
+{
+    g_engine = engine;
+    unsigned char* at = mem;
+    const void* table = g_fragmentGeneration;
+    *at++ = 0x49; *at++ = 0xBA; memcpy(at, &table, 8); at += 8;
+    *at++ = 0x0F; *at++ = 0xB7; *at++ = 0xC2;
+    *at++ = 0x41; *at++ = 0xFF; *at++ = 0x04; *at++ = 0x82;
+    memcpy(at, FragmentAllocCode, FragmentAllocMoved); at += FragmentAllocMoved;
+    WriteAbsoluteJump(at, engine + RvaFragmentAlloc + FragmentAllocMoved);
+    FlushInstructionCache(GetCurrentProcess(), mem, CacheStubSize);
+    unsigned char jmp[5] = { 0xE9 };
+    int rel = static_cast<int>(mem - (engine + RvaFragmentAlloc + 5)); memcpy(jmp + 1, &rel, 4);
+    if (!Write(engine + RvaFragmentAlloc, jmp, 5)) return false;
+    g_cacheOn = true;
+    return true;
+}
+
+// The cache goes off before the allocation stops counting: an entry checked against generations
+// that no longer move could be stale.
+inline bool UnhookCache(unsigned char* engine)
+{
+    g_cacheOn = false;
+    g_cache.clear();
+    g_cache.shrink_to_fit();
+    return Write(engine + RvaFragmentAlloc, FragmentAllocCode, FragmentAllocMoved);
+}
 }

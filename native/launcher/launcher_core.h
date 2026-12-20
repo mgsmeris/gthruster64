@@ -617,6 +617,7 @@ inline const std::vector<Feature>& Features()
         { "loading_responsive", { "loading_bar" }, L"Responsive loading screen", L"window responds, bar shows real progress", Group::Engine, true },
         { "engine_load", { "load_frames" }, L"New map loading", L"map files read on worker threads; untested", Group::Engine, false },
         { "engine_frame", { "pass_jobs" }, L"New frame loop", L"work done during the frame limit; untested", Group::Engine, false },
+        { "prop_lighting_threads", {}, L"Faster prop lighting on load", L"static prop lighting on all cores; untested", Group::Engine, false },
 
         { "lookup_cache", { "loading_readahead", "pack_cache" }, L"File caching", L"maps you played load from memory", Group::Files, true },
         { "mod_filesystem", {}, L"Use our filesystem_stdio.dll", L"our file system with background reads; untested", Group::Files, false },
@@ -625,6 +626,7 @@ inline const std::vector<Feature>& Features()
         { "render_thread", {}, L"Render thread", L"draw calls run on their own thread", Group::Materials, true },
         { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
+        { "vgui_glyph_lookup", {}, L"Faster text drawing", L"font cache searches inline; untested", Group::Materials, false },
 
         { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
         { "gfx_aniso", { "gfx_mip_bias" }, L"Sharper textures", L"16x anisotropic filtering and finer mip levels", Group::Renderer, false },
@@ -642,6 +644,7 @@ inline const std::vector<Feature>& Features()
         { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },
         { "physics_isqrt", {}, L"Faster physics math", L"same results, less time", Group::Game, true },
         { "ik_lock_check", {}, L"Player model crash fix", L"for models a server's addon broke", Group::Game, true },
+        { "model_refresh", {}, L"Lighter addon mounts", L"only models that changed are reloaded; untested", Group::Game, false },
 
         { "diag_jit", { "diag_file_opens", "shadow_stats" }, L"Extra log reports", L"JIT, file and shadow statistics; slows the game", Group::Reports, false },
     };
@@ -660,7 +663,7 @@ inline const std::vector<Dependent>& DependentSwitches()
 {
     static const std::vector<Dependent> list = {
         { "jit_coverage", "lua_vm" }, { "gc_udata_move", "lua_vm" }, { "gc_pacing", "lua_vm" },
-        { "lua_pairs_order", "lua_vm" },
+        { "lua_pairs_order", "lua_vm" }, { "disp_shadow_cache", "disp_shadows" },
         { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
