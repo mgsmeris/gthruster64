@@ -1410,6 +1410,223 @@ static bool TestDispShadow()
     return bad == 0;
 }
 
+#include "modelrefresh.h"
+// Model refresh after an addon mount: the installed engine.dll's own function and the rewrite run against
+// the same recording model cache and client/server objects, for an error model, a loaded model and a name
+// the cache does not give a handle for; the cache calls from the lock on must be the same, and the entity
+// walks may only come before the flush, and only for the error model. The walks of the installed client.dll
+// and server.dll must be the known build, and their own __RTDynamicCast must accept an animating entity and
+// refuse a plain one. The narrowed walk is checked on synthetic entities: it drops exactly those holding the
+// model (own model, include in the virtual model, cached header), and is timed against the shipped walk
+// shape (every animating entity dropped once per model of the mount).
+namespace fakerefresh
+{
+static std::string g_log;
+static void Note(const char* format, ...)
+{
+    char line[96];
+    va_list args; va_start(args, format); vsnprintf(line, sizeof line, format, args); va_end(args);
+    g_log += line; g_log += ' ';
+}
+constexpr uint16_t ErrorHandle = 7, LoadedHandle = 8;
+static char g_header[16];
+static uint16_t FindMdl(void*, const char* name)
+{
+    const uint16_t h = !strcmp(name, "models/err.mdl") ? ErrorHandle : !strcmp(name, "models/ok.mdl") ? LoadedHandle : 0;
+    Note("find=%u", h); return h;
+}
+static int Release(void*, unsigned h) { Note("release(%u)", h); return 0; }
+static void* GetStudioHdr(void*, unsigned h) { Note("hdr(%u)", h); return g_header; }
+static void* GetVCollide(void*, unsigned h) { Note("vcollide(%u)", h); return nullptr; }
+static bool IsErrorModel(void*, unsigned h) { Note("error(%u)", h); return h == ErrorHandle; }
+static void Flush(void*, unsigned h, int flags) { Note("flush(%u,%x)", h, flags); }
+static void BeginLock(void*) { Note("lock"); }
+static void EndLock(void*) { Note("unlock"); }
+static bool IsDataLoaded(void*, unsigned h, int type) { Note("loaded(%u,%d)", h, type); return true; }
+static void ResetError(void*, unsigned h) { Note("reset(%u)", h); }
+static void* g_cacheVt[46];
+static void** g_cache = g_cacheVt;
+static void ClientDrop(void*, const char* name) { Note("client(%s)", name); }
+static void ServerDrop(void*, const char* name) { Note("server(%s)", name); }
+static void* g_clientVt[66], *g_serverVt[36];
+static void** g_client = g_clientVt, **g_server = g_serverVt;
+
+// Synthetic entities for the narrowed walk: a list, a cast that knows which are animating, a drop that does what
+// InvalidateMdlCache does to the two fields.
+struct Studio { const void* root; const char* virtualModel; const void** headers; char pad[8]; int count; };
+struct Entity { bool animating; uint16_t handle; Studio* studio; bool dropped; };
+static std::vector<Entity>* g_entities;
+static void* Next(void*, void* previous)
+{
+    Entity* e = previous ? static_cast<Entity*>(previous) + 1 : g_entities->data();
+    return e < g_entities->data() + g_entities->size() ? e : nullptr;
+}
+static void* Cast(void* object, long, void*, void*, int) { return static_cast<Entity*>(object)->animating ? object : nullptr; }
+static void Invalidate(void* animating)
+{
+    auto* e = static_cast<Entity*>(animating);
+    if (e->handle == 0xFFFF) return;
+    e->handle = 0xFFFF; e->studio = nullptr; e->dropped = true;
+}
+}
+static bool TestModelRefresh()
+{
+    using namespace fakerefresh;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: model refresh: %s\n", what); bad++; } };
+    const wchar_t* game = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod";
+    SetDllDirectoryW((std::wstring(game) + L"\\bin\\win64").c_str());
+    auto en = reinterpret_cast<unsigned char*>(LoadLibraryW((std::wstring(game) + L"\\bin\\win64\\engine.dll").c_str()));
+    auto cl = reinterpret_cast<unsigned char*>(LoadLibraryW((std::wstring(game) + L"\\garrysmod\\bin\\win64\\client.dll").c_str()));
+    auto sv = reinterpret_cast<unsigned char*>(LoadLibraryW((std::wstring(game) + L"\\garrysmod\\bin\\win64\\server.dll").c_str()));
+    SetDllDirectoryW(nullptr);
+    expect(en && cl && sv, "installed engine.dll, client.dll and server.dll load");
+    if (!en || !cl || !sv) { printf("model refresh: FAILED\n"); return false; }
+    const char* why = modelrefresh::CheckSite(en);
+    expect(!why, why ? why : "");
+    expect(modelrefresh::KnownWalk(cl, modelrefresh::ClientWalk), "the client's entity walk is the known build");
+    expect(modelrefresh::KnownWalk(sv, modelrefresh::ServerWalk), "the server's entity walk is the known build");
+    if (bad) { printf("model refresh: FAILED\n"); return false; }
+
+    // The DLLs' own casts: an object with the animating class's vtable passes, one of the base entity's does not.
+    struct { void* vt; char body[0x40]; } animating = {}, plain = {};
+    const modelrefresh::Walker cw = modelrefresh::Resolve(cl, modelrefresh::ClientWalk), sw = modelrefresh::Resolve(sv, modelrefresh::ServerWalk);
+    animating.vt = cl + 0x692F78; plain.vt = cl + 0x698620;   // C_BaseAnimating, C_BaseEntity (RTTI)
+    expect(cw.cast(&animating, 0, cw.sourceType, cw.animatingType, 0) == &animating && !cw.cast(&plain, 0, cw.sourceType, cw.animatingType, 0),
+        "the client's cast takes a C_BaseAnimating and refuses a C_BaseEntity");
+    animating.vt = sv + 0x91C4E8; plain.vt = sv + 0x921898;   // CBaseAnimating, CBaseEntity
+    expect(sw.cast(&animating, 0, sw.sourceType, sw.animatingType, 0) == &animating && !sw.cast(&plain, 0, sw.sourceType, sw.animatingType, 0),
+        "the server's cast takes a CBaseAnimating and refuses a CBaseEntity");
+
+    // The engine's function and the rewrite on the same fakes.
+    g_cacheVt[modelrefresh::SlotFindMdl / 8] = reinterpret_cast<void*>(&FindMdl);
+    g_cacheVt[modelrefresh::SlotRelease / 8] = reinterpret_cast<void*>(&Release);
+    g_cacheVt[modelrefresh::SlotGetStudioHdr / 8] = reinterpret_cast<void*>(&GetStudioHdr);
+    g_cacheVt[modelrefresh::SlotGetVCollide / 8] = reinterpret_cast<void*>(&GetVCollide);
+    g_cacheVt[modelrefresh::SlotIsErrorModel / 8] = reinterpret_cast<void*>(&IsErrorModel);
+    g_cacheVt[modelrefresh::SlotFlushHandle / 8] = reinterpret_cast<void*>(&Flush);
+    g_cacheVt[modelrefresh::SlotBeginLock / 8] = reinterpret_cast<void*>(&BeginLock);
+    g_cacheVt[modelrefresh::SlotEndLock / 8] = reinterpret_cast<void*>(&EndLock);
+    g_cacheVt[modelrefresh::SlotIsDataLoaded / 8] = reinterpret_cast<void*>(&IsDataLoaded);
+    g_cacheVt[modelrefresh::SlotResetErrorModel / 8] = reinterpret_cast<void*>(&ResetError);
+    g_clientVt[modelrefresh::ClientDropSlot / 8] = reinterpret_cast<void*>(&ClientDrop);
+    g_serverVt[modelrefresh::ServerDropSlot / 8] = reinterpret_cast<void*>(&ServerDrop);
+    const size_t globals[3] = { modelrefresh::RvaModelCache, modelrefresh::RvaClientDll, modelrefresh::RvaServerDll };
+    void* fakes[3] = { &g_cache, &g_client, &g_server };
+    void* saved[3];
+    for (int k = 0; k < 3; k++)
+    {
+        DWORD old; VirtualProtect(en + globals[k], 8, PAGE_READWRITE, &old);
+        memcpy(&saved[k], en + globals[k], 8); memcpy(en + globals[k], &fakes[k], 8);
+    }
+    using RefreshFn = void (*)(void*, const char*);
+    const auto stock = reinterpret_cast<RefreshFn>(en + modelrefresh::RvaRefresh);
+    modelrefresh::g_engine = en;
+    // From the lock on, less the two lookups (the rewrite makes them before the lock: they change nothing).
+    auto fromLock = [](const std::string& log)
+    {
+        std::string out;
+        size_t at = log.find("lock ");
+        while (at != std::string::npos && at < log.size())
+        {
+            const size_t end = log.find(' ', at);
+            const std::string token = log.substr(at, end - at);
+            if (token.rfind("find=", 0) != 0 && token.rfind("error(", 0) != 0) out += token + ' ';
+            at = end == std::string::npos ? end : end + 1;
+        }
+        return out;
+    };
+    auto run = [](RefreshFn fn, const char* name) { g_log.clear(); fn(nullptr, name); return g_log; };
+    for (const char* name : { "models/err.mdl", "models/ok.mdl", "models/none.mdl" })
+    {
+        const std::string want = run(stock, name), got = run(&modelrefresh::Refresh, name);
+        expect(fromLock(want) == fromLock(got), (std::string("the cache calls from the lock on are the engine's for ") + name + ": " + want + "| " + got).c_str());
+        const bool drops = got.find("client(") != std::string::npos && got.find("server(") != std::string::npos;
+        const bool error = !strcmp(name, "models/err.mdl");
+        expect(drops == error && (!error || (got.find("client(") < got.find("lock ") && got.find("server(") < got.find("lock "))),
+            (std::string("entities are dropped before the flush and only for an error model: ") + got).c_str());
+        expect(want.find("client(") == 0, "the engine's own function drops every time (the cost removed)");
+    }
+
+    // Through the hooked entry.
+    unsigned char* mem = nullptr;
+    for (uintptr_t at = (reinterpret_cast<uintptr_t>(en) - 0x10000000) & ~uintptr_t(0xFFFF); !mem && at < reinterpret_cast<uintptr_t>(en); at += 0x10000)
+        mem = static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(at), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    expect(mem && modelrefresh::HookSite(en, mem) && modelrefresh::CheckSite(en), "hook goes in once");
+    const std::string hooked = run(stock, "models/ok.mdl");
+    expect(hooked == run(&modelrefresh::Refresh, "models/ok.mdl"), "a call through the engine's entry runs the rewrite");
+    expect(modelrefresh::Unhook(en) && !modelrefresh::CheckSite(en), "removal restores the original bytes");
+    for (int k = 0; k < 3; k++) memcpy(en + globals[k], &saved[k], 8);
+
+    // The narrowed walk on synthetic entities. Virtual models: one including the error model (group 1), one not.
+    const uint16_t target = 300;
+    static char header[64], other[64];
+    alignas(8) static char vmWith[0x110], vmWithout[0x110], groupsWith[2 * 0xE8], groupsWithout[2 * 0xE8];
+    auto group = [](char* groups, int i, uint64_t h) { memcpy(groups + i * 0xE8, &h, 8); };
+    group(groupsWith, 0, 5); group(groupsWith, 1, target);
+    group(groupsWithout, 0, 6); group(groupsWithout, 1, 9);
+    auto vm = [](char* model, char* groups) { memcpy(model + 0x90, &groups, 8); int two = 2; memcpy(model + 0xA0, &two, 4); };
+    vm(vmWith, groupsWith); vm(vmWithout, groupsWithout);
+    static const void* cachedTarget[2] = { other, header }, *cachedOther[2] = { other, nullptr };
+    static Studio sOwn = { header, nullptr, nullptr, {}, 0 }, sInclude = { other, vmWith, cachedOther, {}, 2 }, sCached = { other, nullptr, cachedTarget, {}, 2 },
+                  sNone = { other, vmWithout, cachedOther, {}, 2 };
+    std::vector<Entity> entities = {
+        { true, target, &sOwn, false },  { true, 5, &sInclude, false }, { true, 11, &sCached, false }, { true, 6, &sNone, false },
+        { false, target, nullptr, false }, { true, 0xFFFF, nullptr, false }, { true, 12, nullptr, false },
+    };
+    g_entities = &entities;
+    modelrefresh::Walker fake = { nullptr, nullptr, &Next, &Cast, nullptr, nullptr, &Invalidate, offsetof(Entity, handle), offsetof(Entity, studio) };
+    modelrefresh::DropHolders(fake, target, header);
+    const bool wantDropped[] = { true, true, true, false, false, false, false };
+    int right = 0;
+    for (size_t i = 0; i < entities.size(); i++) right += entities[i].dropped == wantDropped[i];
+    expect(right == 7, "dropped: own model, include of the virtual model, cached include header; kept: others, non-animating");
+
+    // Cost of a mount of 300 models, 10 of them error models, with 4,000 entities of which 2,500 animate, on the
+    // client's real __RTDynamicCast (objects carry the real vtables): the shipped shape walks and casts for every
+    // model and drops every animating entity; the rewrite walks for the 10 error models only.
+    struct Real { void* vt; uint16_t handle; Studio* studio; };
+    std::vector<Real> reals(4000);
+    std::vector<Studio> studios(reals.size(), sNone);
+    for (size_t i = 0; i < reals.size(); i++) reals[i] = { cl + (i % 8 < 5 ? 0x692F78 : 0x698620), uint16_t(20 + i % 900), &studios[i] };
+    static std::vector<Real>* g_reals; g_reals = &reals;
+    struct RealList
+    {
+        static void* Next(void*, void* previous)
+        {
+            Real* e = previous ? static_cast<Real*>(previous) + 1 : g_reals->data();
+            return e < g_reals->data() + g_reals->size() ? e : nullptr;
+        }
+        static void Drop(void* animating) { auto* e = static_cast<Real*>(animating); if (e->handle != 0xFFFF) { e->handle = 0xFFFF; e->studio = nullptr; } }
+    };
+    modelrefresh::Walker real = { nullptr, nullptr, &RealList::Next, cw.cast, cw.sourceType, cw.animatingType, &RealList::Drop, offsetof(Real, handle), offsetof(Real, studio) };
+    LARGE_INTEGER f, a, b, c; QueryPerformanceFrequency(&f);
+    auto reset = [&] { for (size_t i = 0; i < reals.size(); i++) { reals[i].handle = uint16_t(20 + i % 900); reals[i].studio = &studios[i]; } };
+    QueryPerformanceCounter(&a);
+    for (int model = 0; model < 300; model++)
+        for (void* e = real.next(nullptr, nullptr); e; e = real.next(nullptr, e))
+            if (void* an = real.cast(e, 0, real.sourceType, real.animatingType, 0)) real.invalidate(an);
+    QueryPerformanceCounter(&b);
+    int kept = 0;
+    for (const Real& r : reals) kept += r.handle != 0xFFFF;
+    reset();
+    for (int model = 0; model < 10; model++) modelrefresh::DropHolders(real, uint16_t(20 + model), nullptr);
+    QueryPerformanceCounter(&c);
+    int keptNarrow = 0, users = 0;
+    for (size_t i = 0; i < reals.size(); i++)
+    {
+        keptNarrow += reals[i].handle != 0xFFFF && i % 8 < 5;
+        users += i % 8 < 5 && i % 900 < 10;
+    }
+    const double shippedMs = (b.QuadPart - a.QuadPart) * 1e3 / f.QuadPart, rewrittenMs = (c.QuadPart - b.QuadPart) * 1e3 / f.QuadPart;
+    expect(kept == 4000 - 2500 && keptNarrow == 2500 - users, "the shipped shape drops every animating entity, the rewrite only the users of the error models");
+
+    printf("model refresh: %s (mount of 300 models, 10 of them error models, 4000 entities: walks %.1f ms -> %.2f ms; "
+           "animating entities whose model data is thrown away 2500 -> %d)\n",
+        bad ? "FAILED" : "same cache calls; entities dropped only for error models and only their users", shippedMs, rewrittenMs, users);
+    return bad == 0;
+}
+
 #include "loadscreen.h"
 #include "loadprof.h"
 #include "readahead.h"
@@ -3553,6 +3770,7 @@ int wmain(int argc, wchar_t** argv)
     if (argc == 3 && !wcscmp(argv[2], L"--vprof")) return TestVprofRec() ? 0 : 1;
     if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
     if (argc == 3 && !wcscmp(argv[2], L"--dispshadow")) return TestDispShadow() ? 0 : 1;  // the displacement shadow step and its cache alone
+    if (argc == 3 && !wcscmp(argv[2], L"--modelrefresh")) return TestModelRefresh() ? 0 : 1;
 
     bool vprofOk = TestVprofRec();   // before the module is loaded: it switches the profiler on
 
@@ -3641,7 +3859,7 @@ int wmain(int argc, wchar_t** argv)
     bool meshOk = TestMeshStage();
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
-    bool bonesOk = TestBones() & TestIkGuard();
+    bool bonesOk = TestBones() & TestIkGuard() & TestModelRefresh();
     bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
     bool loadOk = TestLoadScreen() & TestLoadBar() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();

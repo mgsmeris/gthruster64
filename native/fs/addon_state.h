@@ -3,9 +3,11 @@
 #pragma once
 #include "addon_records.h"
 #include "file_system.h"
+#include "pack.h"
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +23,7 @@ struct MountedAddon {
     std::string key;             // lower case path: how a second mount of it is recognised
     uint64_t workshopId = 0;
     bool serverDownloaded = false;
+    std::shared_ptr<Pack> pack;   // the files it serves, and so the only names forgetting it has to look up
 };
 
 // Who serves a file name. Stock keeps one entry per name; a later addon takes the name over, and a Lua file served by two
@@ -77,8 +80,9 @@ bool mountAddonFile(AddonObject* self, const std::string& path, MountResult* res
 // there is nothing to mount.
 bool mountSubscription(AddonObject* self, SubscribedAddon& addon);
 
-// Stops serving the files of a mounted addon (the pack itself is removed by the caller).
-void forgetAddonFiles(AddonState& state, const std::string& mountKey);
+// Takes the names of a mounted addon's files out of the index (the pack itself is removed by the caller). A name a later
+// addon took over stays with that addon.
+void forgetAddonFiles(AddonState& state, const MountedAddon& addon);
 
 // Slot 25 (479C0): a subscribed workshop item from Steam's details.
 void addonAddFromDetails(AddonObject* self, const UgcDetails* details);

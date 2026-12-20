@@ -348,6 +348,42 @@ void compareMounts(const SubsystemContext& context, const AddonObjectView& ours)
     ours.call<bool>(0);
     expect(!context.oursApi.exists("lua/autorun/index_test.lua", "GAME"), "Index: forgetting the addons removes their files");
 
+    // Many packs, as a server with a few hundred addons has them: what a mount costs as the packs before it add up, and a
+    // pack mounted a second time still serves its files.
+    {
+        constexpr int kPacks = 300, kFiles = 1000, kSample = 20;
+        std::vector<std::string> paths;
+        for (int p = 0; p < kPacks; ++p) {
+            std::vector<fixtures::GmaFile> files;
+            for (int f = 0; f < kFiles; ++f) files.push_back({"materials/pack" + std::to_string(p) + "/texture" + std::to_string(f) + ".vmt", "x"});
+            const fs::path pack = folder / ("many" + std::to_string(p) + ".gma");
+            writeFile(pack, fixtures::buildGma(files));
+            paths.push_back(pack.string());
+        }
+        LARGE_INTEGER frequency, start, end;
+        QueryPerformanceFrequency(&frequency);
+        double firstMs = 0, lastMs = 0;
+        bool allMounted = true;
+        for (int p = 0; p < kPacks; ++p) {
+            QueryPerformanceCounter(&start);
+            allMounted &= mountOn(ours, paths[static_cast<size_t>(p)], 1700000000).mounted;
+            QueryPerformanceCounter(&end);
+            const double ms = static_cast<double>(end.QuadPart - start.QuadPart) * 1e3 / static_cast<double>(frequency.QuadPart);
+            if (p < kSample) firstMs += ms / kSample;
+            if (p >= kPacks - kSample) lastMs += ms / kSample;
+        }
+        expect(allMounted, "Index: 300 packs of 1000 files mount");
+        expect(mountOn(ours, paths[0], 1700000000).mounted, "Index: the first pack mounts a second time");
+        expect(context.oursApi.exists("materials/pack0/texture5.vmt", "GAME") && context.oursApi.exists("materials/pack299/texture5.vmt", "GAME"),
+               "Index: its files and the other packs' files are served");
+        QueryPerformanceCounter(&start);
+        ours.call<bool>(0);
+        QueryPerformanceCounter(&end);
+        expect(!context.oursApi.exists("materials/pack299/texture5.vmt", "GAME"), "Index: forgetting all packs removes their files");
+        printf("  mount of a 1000-file pack: %.2f ms with none mounted before, %.2f ms with %d mounted; forgetting all %d: %.1f ms\n", firstMs, lastMs,
+               kPacks - kSample, kPacks, static_cast<double>(end.QuadPart - start.QuadPart) * 1e3 / static_cast<double>(frequency.QuadPart));
+    }
+
     // The .gma files of the installed game's workshop cache are read only: every one is judged by the stock whitelist.
     const fs::path cache = context.install / "garrysmod" / "cache" / "workshop";
     size_t real = 0, realRefused = 0, realDifferent = 0;

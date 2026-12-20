@@ -42,6 +42,7 @@
 #include "ikguard.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
+#include "modelrefresh.h"
 #include "lightcache.h"
 #include "propambient.h"
 #include "lightstyles.h"
@@ -1938,6 +1939,44 @@ static void LogIkGuard()
     if (uint64_t n = ikguard::g_skipped.exchange(0)) Log("IK lock check (30 s): %llu bone setups without autoplay IK locks", n);
 }
 
+// Model refresh after an addon mount (modelrefresh.h): entities drop their model data only for a model the
+// cache flushes, and only those that hold it.
+static unsigned char* g_modelRefreshAt;   // engine base while installed
+
+static void InstallModelRefreshOnce()   // game thread, between frames: no mount is running
+{
+    static bool tried;
+    if (tried || !OptionOn("model_refresh")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? modelrefresh::CheckSite(en) : "engine.dll not loaded";
+    unsigned char* mem = why ? nullptr : AllocNear(en, 16);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !modelrefresh::HookSite(en, mem)) why = "could not unprotect the model refresh";
+    if (why) { Log("model refresh: not rewritten (%s)", why); return; }
+    g_modelRefreshAt = en;
+    Log("model refresh: rewritten (an addon mount drops the model data only of entities that use a model it reloads)");
+}
+
+static void RemoveModelRefresh()   // game thread, between frames
+{
+    if (!g_modelRefreshAt) return;
+    modelrefresh::Unhook(g_modelRefreshAt);
+    g_modelRefreshAt = nullptr;
+}
+
+static void LogModelRefresh()
+{
+    if (!g_modelRefreshAt) return;
+    using namespace modelrefresh;
+    static uint64_t refreshed, errors, visited, dropped, own;
+    const uint64_t r = g_refreshed.load(), e = g_errorModels.load(), v = g_visited.load(), d = g_dropped.load(), o = g_ownWalks.load();
+    if (r != refreshed)
+        Log("model refresh (30 s): %llu models after addon mounts, %llu of them reloaded (error models); %llu of %llu animating entities dropped their model data%s",
+            r - refreshed, e - errors, d - dropped, v - visited, o != own ? " (some walks were the game's own: unknown client or server build)" : "");
+    refreshed = r; errors = e; visited = v; dropped = d; own = o;
+}
+
 // Shadow drawing counters (shadowstat.h): calls, queued decals and time of RenderShadows.
 static unsigned char* g_shadowAt;   // engine base while installed
 static bool OptionOn(const char* key);
@@ -2431,6 +2470,7 @@ static void RunTasks(lua_State* main)
         InstallIkGuardOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
+        InstallModelRefreshOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallPropAmbientOnce();
@@ -2451,11 +2491,11 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogRenderWait(); LogIkGuard(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2490,6 +2530,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallIkGuardOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
+        InstallModelRefreshOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallPropAmbientOnce();
@@ -3061,6 +3102,7 @@ R"(  |___/)",
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_ikGuardAt != nullptr, "IK lock check",           "bad IK data of a model cannot crash bone setup" },
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
+        { g_modelRefreshAt != nullptr, "model refresh", "addon mounts reload only the entities that need it" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },

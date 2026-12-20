@@ -131,7 +131,7 @@ void addonSaveNoMountList(AddonObject* self) {
 
 void unmountPack(AddonState& state, const MountedAddon& addon) {
     state.files->searchPaths().remove(addon.diskPath, kAddonPathId);
-    forgetAddonFiles(state, addon.key);
+    forgetAddonFiles(state, addon);
 }
 
 // Slot 17 (4F3F0): unmounts the addon of a workshop id; `label` only names the caller in the message.

@@ -87,19 +87,21 @@ bool canOpenForReading(FileSystem& files, const std::string& path) {
     return files.open(path.c_str(), "rb", kModPathId) != nullptr || files.open(path.c_str(), "rb", nullptr) != nullptr;
 }
 
-// Serves the pack ahead of everything else of GAME and takes over the names of its files in the index.
+// Serves the pack ahead of everything else of GAME and takes over the names of its files in the index. The same addon mounted
+// before goes first, with its names.
 template <class ReportConflict>
-void serve(AddonState& state, const MountedAddon& addon, const std::shared_ptr<GmaArchive>& pack, MountResult* result, ReportConflict&& reportConflict) {
+void serve(AddonState& state, const MountedAddon& addon, MountResult* result, ReportConflict&& reportConflict) {
     for (auto at = state.mounted.begin(); at != state.mounted.end(); ++at)
         if (at->key == addon.key) {
             state.files->searchPaths().remove(at->diskPath, kAddonPathId);
+            forgetAddonFiles(state, *at);
             state.mounted.erase(at);
             break;
         }
-    forgetAddonFiles(state, addon.key);
-    state.files->searchPaths().add(addon.diskPath, kAddonPathId, AddType::ToHead, pack);
-    for (PackEntryId id = 0; id < pack->index().fileCount(); ++id) {
-        const std::string name(pack->entryPath(id));
+    const Pack& pack = *addon.pack;
+    state.files->searchPaths().add(addon.diskPath, kAddonPathId, AddType::ToHead, addon.pack);
+    for (PackEntryId id = 0; id < pack.index().fileCount(); ++id) {
+        const std::string name(pack.entryPath(id));
         if (result) result->push_back(name);
         const auto previous = state.fileIndex.find(name);
         if (previous != state.fileIndex.end() && previous->second.workshopId != addon.workshopId && endsWith(name, kLuaSuffix))
@@ -111,9 +113,14 @@ void serve(AddonState& state, const MountedAddon& addon, const std::shared_ptr<G
 
 }   // namespace
 
-void forgetAddonFiles(AddonState& state, const std::string& mountKey) {
-    for (auto at = state.fileIndex.begin(); at != state.fileIndex.end();)
-        at = at->second.owner == mountKey ? state.fileIndex.erase(at) : std::next(at);
+// Only the addon's own file names can be indexed under its key, so those are the only ones looked up: the whole index is not
+// walked for every mount and unmount.
+void forgetAddonFiles(AddonState& state, const MountedAddon& addon) {
+    if (!addon.pack) return;
+    for (PackEntryId id = 0; id < addon.pack->index().fileCount(); ++id) {
+        const auto found = state.fileIndex.find(std::string(addon.pack->entryPath(id)));
+        if (found != state.fileIndex.end() && found->second.owner == addon.key) state.fileIndex.erase(found);
+    }
 }
 
 bool mountAddonFile(AddonObject* self, const std::string& pathArgument, MountResult* result, uint64_t workshopId, uint64_t creationTime, int mode) {
@@ -147,7 +154,7 @@ bool mountAddonFile(AddonObject* self, const std::string& pathArgument, MountRes
     }
 
     const bool downloadedByServer = !earlierMountWasLocal && (mode == kMountModeIgnoreMounted || mode == kMountModeServerDownload);
-    serve(state, MountedAddon{path, diskPath, key, workshopId, downloadedByServer}, pack, result, [&](uint64_t otherId, const std::string& name) {
+    serve(state, MountedAddon{path, diskPath, key, workshopId, downloadedByServer, pack}, result, [&](uint64_t otherId, const std::string& name) {
         Warning("Addon '%s' (%llu) contains file from %llu: '%s'\n", pack->title().c_str(), static_cast<unsigned long long>(workshopId),
                 static_cast<unsigned long long>(otherId), name.c_str());
     });
@@ -196,7 +203,7 @@ bool mountSubscription(AddonObject* self, SubscribedAddon& addon) {
         return false;
     }
 
-    serve(state, MountedAddon{path, diskPath, toLowerAscii(path), addon.workshopId, false}, pack, nullptr, [&](uint64_t otherId, const std::string& name) {
+    serve(state, MountedAddon{path, diskPath, toLowerAscii(path), addon.workshopId, false, pack}, nullptr, [&](uint64_t otherId, const std::string& name) {
         if (void* const listener = callAddonSlot<void*>(self, addon_call::Slot11Value)) {
             callVirtual<void>(listener, kLuaConflictCallbackSlot, addon.workshopId, otherId, name.c_str());
             return;

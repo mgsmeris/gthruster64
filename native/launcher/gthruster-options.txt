@@ -59,6 +59,9 @@ pack_cache=1
 image_resize=1
 # a model whose IK locks no longer fit its animation files (replaced by a server's addon) is animated without them instead of crashing (docs/bone-setup-design.md)
 ik_lock_check=1
+# an addon mount (game.MountGMA) drops the cached model data only of the entities that use a model it reloads, instead of
+# walking every entity for each model in the addon and dropping the data of all animating ones. Not tested in game
+model_refresh=0
 # the engine profiler, which the hitch report reads, records with our own code instead of tier0's
 fast_profiler=1
 shaderapi_d3d12=0
