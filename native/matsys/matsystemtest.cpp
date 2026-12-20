@@ -341,6 +341,12 @@ int main(int argc, char** argv) {
         }
         system->Flush(true);
         check(pixels == kMapSize * kMapSize, "a draw into the shadow depth map covers all of it", std::to_string(pixels));
+        // The game files of the standard textures TEXTURE_SHADOW_NOISE_2D (the flashlight's shadow filter rotations) and
+        // TEXTURE_IDENTITY_LIGHTWARP, which BindStandardTexture loads by name.
+        for (const char* name : {"engine/NormalizedRandomDirections2D", "dev/IdentityLightWarp"}) {
+            auto* texture = reinterpret_cast<g64tex::gmod::ITexture*>(system->FindTexture(name, "Other textures", false, 0));
+            check(texture && !texture->IsError(), "a standard texture's game file loads", name);
+        }
         ctx = system->GetRenderContext();
         ctx->DestroyOcclusionQueryObject(query);
         system->Flush(true);
