@@ -1,6 +1,7 @@
-// Full-screen passes of the scene effects (ssao.h, tonemap.h): one triangle that covers the
-// target, pixel shaders compiled from one HLSL source per effect, and a root signature of two
-// single-view shader resource tables and a block of root constants. Included by those headers.
+// Full-screen passes of the scene effects (ssao.h, tonemap.h, aa.h, msaa.h, taa.h, sharpen.h): one
+// triangle that covers the target, pixel shaders compiled from one HLSL source per effect, and a
+// root signature of two or three single-view shader resource tables (t0, t1, t2), a block of root
+// constants and a bilinear clamping sampler (s0). Included by those headers.
 #pragma once
 #include <windows.h>
 #include <d3d12.h>
@@ -37,14 +38,15 @@ enum class PassBlend { Replace, Multiply };
 class FullscreenPasses
 {
 public:
-    static constexpr UINT MaxPasses = 4;
+    static constexpr UINT MaxPasses = 4, MaxTables = 3;
     std::string error;                  // why the passes are not available; empty while they are
 
     bool Made() const { return root != nullptr; }
 
     // The vertex shader (entry "vs" in the source, FullscreenVertexShader()), the root signature and nothing else; `what` names
-    // the effect in error messages. constantCount: 32-bit values of the root constants (b0).
-    bool Init(ID3D12Device* dev, const char* hlsl, UINT constantCount, const char* what)
+    // the effect in error messages. constantCount: 32-bit values of the root constants (b0); tableCount: shader resource
+    // tables (t0 .. t[tableCount - 1]), 2 or 3.
+    bool Init(ID3D12Device* dev, const char* hlsl, UINT constantCount, const char* what, UINT tableCount = 2)
     {
         name = what; source = hlsl;
         HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
@@ -53,18 +55,24 @@ public:
         auto serialize = d3d12 ? reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
         if (!compile || !serialize) return Fail("no shader compiler");
 
-        D3D12_DESCRIPTOR_RANGE ranges[2]{ { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 }, { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0 } };
-        D3D12_ROOT_PARAMETER rp[3]{};
-        for (int i = 0; i < 2; i++)
+        tables = tableCount < MaxTables ? tableCount : MaxTables;
+        D3D12_DESCRIPTOR_RANGE ranges[MaxTables]{};
+        D3D12_ROOT_PARAMETER rp[MaxTables + 1]{};
+        for (UINT i = 0; i < tables; i++)
         {
+            ranges[i] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, i, 0, 0 };
             rp[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             rp[i].DescriptorTable = { 1, &ranges[i] };
             rp[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         }
-        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        rp[2].Constants = { 0, 0, constantCount };
-        rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rd{ constantCount ? 3u : 2u, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        rp[tables].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[tables].Constants = { 0, 0, constantCount };
+        rp[tables].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC bilinear{};
+        bilinear.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        bilinear.AddressU = bilinear.AddressV = bilinear.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        bilinear.MaxLOD = D3D12_FLOAT32_MAX; bilinear.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rd{ constantCount ? tables + 1 : tables, rp, 1, &bilinear, D3D12_ROOT_SIGNATURE_FLAG_NONE };
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
@@ -98,6 +106,27 @@ public:
         return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso[index]))) || Fail("pipeline not made");
     }
 
+    // The pass `index` writes depth only (SV_Depth of the pixel shader `entry`) into a buffer of
+    // `depthFormat`, every pixel, whatever it held; stencil is left alone.
+    bool AddDepthPass(ID3D12Device* dev, UINT index, const char* entry, DXGI_FORMAT depthFormat)
+    {
+        ComPtr<ID3DBlob> ps;
+        if (!Compile(entry, "ps_5_0", ps)) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = root.Get();
+        pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+        pd.SampleMask = ~0u;
+        pd.RasterizerState = { D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE };
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.DSVFormat = depthFormat; pd.SampleDesc.Count = 1;
+        return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso[index]))) || Fail("pipeline not made");
+    }
+
     // Sets the heap, the root signature, the viewport and the topology for the passes that follow.
     void Begin(ID3D12GraphicsCommandList* l, ID3D12DescriptorHeap* srvHeap, UINT width, UINT height) const
     {
@@ -120,12 +149,20 @@ public:
     void Draw(ID3D12GraphicsCommandList* l, UINT pass, D3D12_CPU_DESCRIPTOR_HANDLE target,
               D3D12_GPU_DESCRIPTOR_HANDLE t0, D3D12_GPU_DESCRIPTOR_HANDLE t1, const void* values) const
     {
-        l->SetPipelineState(pso[pass].Get());
+        const D3D12_GPU_DESCRIPTOR_HANDLE views[MaxTables] = { t0, t1, t1 };
+        Draw(l, pass, target, views, values);
+    }
+    // One pass into `target`, reading one view per table of the root signature.
+    void Draw(ID3D12GraphicsCommandList* l, UINT pass, D3D12_CPU_DESCRIPTOR_HANDLE target, const D3D12_GPU_DESCRIPTOR_HANDLE* views, const void* values) const
+    {
         l->OMSetRenderTargets(1, &target, FALSE, nullptr);
-        l->SetGraphicsRootDescriptorTable(0, t0);
-        l->SetGraphicsRootDescriptorTable(1, t1);
-        if (constants) l->SetGraphicsRoot32BitConstants(2, constants, values, 0);
-        l->DrawInstanced(3, 1, 0, 0);
+        Record(l, pass, views, values);
+    }
+    // A pass of AddDepthPass into the depth buffer `depth`.
+    void DrawDepth(ID3D12GraphicsCommandList* l, UINT pass, D3D12_CPU_DESCRIPTOR_HANDLE depth, const D3D12_GPU_DESCRIPTOR_HANDLE* views, const void* values) const
+    {
+        l->OMSetRenderTargets(0, nullptr, FALSE, &depth);
+        Record(l, pass, views, values);
     }
 
     void Release()
@@ -138,6 +175,14 @@ public:
     bool Fail(const char* why) { error = name + ": " + why; return false; }
 
 private:
+    void Record(ID3D12GraphicsCommandList* l, UINT pass, const D3D12_GPU_DESCRIPTOR_HANDLE* views, const void* values) const
+    {
+        l->SetPipelineState(pso[pass].Get());
+        for (UINT i = 0; i < tables; i++) l->SetGraphicsRootDescriptorTable(i, views[i]);
+        if (constants) l->SetGraphicsRoot32BitConstants(tables, constants, values, 0);
+        l->DrawInstanced(3, 1, 0, 0);
+    }
+
     bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& out)
     {
         ComPtr<ID3DBlob> errors;
@@ -152,7 +197,7 @@ private:
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3DBlob> vs;
     ComPtr<ID3D12PipelineState> pso[MaxPasses];
-    UINT constants = 0;
+    UINT constants = 0, tables = 2;
 };
 
 // The vertex shader every pass of the scene effects shares: the three vertices of a triangle that

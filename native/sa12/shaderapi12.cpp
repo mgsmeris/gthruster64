@@ -408,6 +408,7 @@ struct Adapter
 
 static void StopWarmup();
 static void ArmLossReport();
+static bool SceneMultisampled();     // the anti-aliasing method draws the scene multisampled
 class DeviceMgr;
 static DeviceMgr* g_mgr = nullptr;
 class HwConfig;
@@ -557,7 +558,7 @@ public:
     bool FakeSRGBWrite() const override { return false; }
     bool CanDoSRGBReadFromRTs() const override { return true; }
     bool SupportsGLMixedSizeTargets() const override { return false; }
-    bool IsAAEnabled() const override { return false; }
+    bool IsAAEnabled() const override { return SceneMultisampled(); }
     int GetVertexTextureCount() const override { return 4; }
     int GetMaxVertexTextureDimension() const override { return 4096; }
     int MaxTextureDepth() const override { return 2048; }
@@ -865,7 +866,7 @@ public:
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
-        frame.wantReadableDepth = g_quality.ssao;
+        frame.wantReadableDepth = g_quality.ReadsDepth();
         frame.reversedDepth = g_quality.reversedZ;
         if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
         {
@@ -894,6 +895,15 @@ public:
         if (!tex.Init(render)) { Say("shaderapi12: texture descriptor heaps not made"); render.Destroy(); frame.Destroy(); return false; }
         MakeUnboundTextures();
         if (!queries.Init(frame.dev.Get())) Say("shaderapi12: occlusion queries not available");
+        // the anti-aliasing method: the one chosen (gfx_aa, Sa12SetAaMethod), or the game's own multisampling setting
+        // (mat_antialias) when that asks for samples
+        sampleCounts = SupportedSampleCounts(frame.dev.Get(), frame.DepthFormat());
+        render.taa.dlaa.Load(ShaderManager::ModuleFolder());
+        aaRequest = NoAaRequest;
+        stockSamples = m.m_nAASamples;
+        render.quality.aa = AaMethod::None;
+        UseAaMethod(stockSamples > 1 ? MultisampledMethod(stockSamples) : g_quality.aa);
+        StartAaFrame();
         if (g_warmup) StartWarmup(a);
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
@@ -940,7 +950,7 @@ public:
     bool IsUsingGraphics() const override { return frame.dev != nullptr; }
     void SpewDriverInfo() const override { Say("shaderapi12: Direct3D 12 shader API, %ux%u", frame.width, frame.height); }
     int StencilBufferBits() const override { return 8; }
-    bool IsAAEnabled() const override { return false; }
+    bool IsAAEnabled() const override { return IsMultisampled(render.quality.aa); }
     // The back buffer keeps the size SetMode or ChangeVideoMode gave it; a window of another
     // size shows it stretched (DXGI_SCALING_STRETCH), as D3D9's Present(0, 0, 0, 0) does.
     void Present() override
@@ -986,9 +996,11 @@ public:
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
+        if (int asked = aaRequest.exchange(NoAaRequest); asked != NoAaRequest) UseAaMethod(AaMethod(asked));
+        StartAaFrame();
     }
-    // The passes over the scene (gfx_ssao, gfx_hdr_tonemap, gfx_aa) run once a frame, before the first draw
-    // of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
+    // The passes over the scene (gfx_ssao, gfx_hdr_tonemap, the anti-aliasing method) run once a frame, before the
+    // first draw of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
     // and no interface draws gets them here, before it is presented.
     bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
     void FinishScene()
@@ -997,13 +1009,92 @@ public:
         render.FinishScene(sceneHdr);
         if (!render.ssao.Error().empty()) { Say("shaderapi12: %s; ambient occlusion is off", render.ssao.Error().c_str()); render.quality.ssao = false; }
         if (!render.tonemapper.Error().empty()) { Say("shaderapi12: %s; the HDR curve is off", render.tonemapper.Error().c_str()); render.quality.hdrTonemap = false; }
-        if (!render.smoother.Error().empty()) { Say("shaderapi12: %s; edge smoothing is off", render.smoother.Error().c_str()); render.quality.antiAlias = false; }
+        if (const std::string& why = AaError(render.quality.aa); !why.empty())
+        {
+            Say("shaderapi12: %s; anti-aliasing (%s) is off", why.c_str(), InfoOf(render.quality.aa).name);
+            render.quality.aa = AaMethod::None;
+        }
     }
     void EndFrameScene()
     {
         if (sceneDrawn && !sceneFinished) FinishScene();
+        else render.EndMultisampling();      // a frame without a scene (a menu) drawn into the multisampled targets
         sceneDrawn = sceneFinished = false;
         render.viewModelDepth = 0.0f;
+    }
+
+    // ---- the anti-aliasing method (quality.h)
+    static constexpr int NoAaRequest = -1;
+    std::atomic<int> aaRequest{ NoAaRequest };  // Sa12SetAaMethod's, from any thread: taken at the start of the next frame
+    uint32_t sampleCounts = 1;                  // the multisampling the device can draw the scene with (SupportedSampleCounts)
+    int stockSamples = 0;                       // the game's own setting (mat_antialias) at the last mode set
+    uint64_t temporalFrames = 0;                // frames of a temporal method: the phase of the jitter
+
+    bool AaAvailable(AaMethod m) const
+    {
+        if (int(m) < 0 || m >= AaMethod::Count) return false;
+        if (IsMultisampled(m)) return (sampleCounts & InfoOf(m).samples) != 0;
+        if (m == AaMethod::Dlaa) return render.taa.dlaa.Available();
+        return true;
+    }
+    // The multisampled method of the most samples the device has, up to `samples` (None when it has none).
+    AaMethod MultisampledMethod(int samples) const
+    {
+        for (AaMethod m : { AaMethod::Msaa8x, AaMethod::Msaa4x, AaMethod::Msaa2x })
+            if (int(InfoOf(m).samples) <= samples && AaAvailable(m)) return m;
+        return AaMethod::None;
+    }
+    // Why the method's pass stopped; empty while it runs.
+    const std::string& AaError(AaMethod m) const
+    {
+        static const std::string none;
+        switch (m)
+        {
+        case AaMethod::Msaa2x: case AaMethod::Msaa4x: case AaMethod::Msaa8x: return render.msaa.Error();
+        case AaMethod::Smaa: return render.smoother.Error();
+        case AaMethod::Taa: return render.taa.Error();
+        case AaMethod::Dlaa: return render.taa.Error().empty() ? render.taa.DlaaError() : render.taa.Error();
+        case AaMethod::Sharpen: return render.sharpener.Error();
+        default: return none;
+        }
+    }
+    // Another method, between frames (Present, or the device being made). Its resources are made on its first frame;
+    // the old method's go once the frames in flight are done with them. A method that reads depth (TAA, DLAA) needs
+    // the depth buffer readable: when it is not yet, it is made again, which waits for the GPU once.
+    void UseAaMethod(AaMethod m)
+    {
+        if (!AaAvailable(m)) { Say("shaderapi12: anti-aliasing method %d is not available on this device; it stays %s", int(m), InfoOf(render.quality.aa).name); return; }
+        const AaMethod old = render.quality.aa;
+        if (m == old) return;
+        const uint64_t fence = frame.Pending();
+        if (IsMultisampled(old)) render.msaa.ReleaseTargets(render.retire, fence);
+        if (IsTemporal(old)) render.taa.ReleaseTargets(render.retire, fence);
+        if (m == AaMethod::Dlaa) render.taa.ClearDlaaError();
+        render.quality.aa = m;
+        // a buffer no method reads any more stays readable until the next mode change makes it as the reference does
+        frame.wantReadableDepth = render.quality.ReadsDepth();
+        if (frame.wantReadableDepth && !frame.depthReadable)
+            if (const char* why = frame.RemakeDepth()) DeviceLost(why, E_OUTOFMEMORY);
+        Say("shaderapi12: anti-aliasing: %s", InfoOf(m).name);
+    }
+    // The start of a frame: the multisampled targets become the back buffer's, or this frame's jitter is picked.
+    void StartAaFrame()
+    {
+        render.sceneView.valid = false;
+        render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, frame.width, frame.height) : Jitter{};
+        if (!IsMultisampled(render.quality.aa)) return;
+        if (render.msaa.Begin(frame, render.retire, InfoOf(render.quality.aa).samples)) { render.sceneTargetsVersion++; return; }
+        Say("shaderapi12: %s; anti-aliasing (%s) is off", render.msaa.Error().c_str(), InfoOf(render.quality.aa).name);
+        render.quality.aa = AaMethod::None;
+    }
+    // The game's own multisampling setting (mat_antialias, through the mode): followed when it changes, so that a
+    // method chosen in our settings stays while the game sets other modes.
+    void FollowStockSamples(int samples)
+    {
+        if (samples == stockSamples) return;
+        stockSamples = samples;
+        if (samples > 1) UseAaMethod(MultisampledMethod(samples));
+        else if (IsMultisampled(render.quality.aa)) UseAaMethod(IsMultisampled(g_quality.aa) ? AaMethod::None : g_quality.aa);
     }
     // gfx_shadow_res: once the client has registered its flashlight depth ConVar, its size is raised
     // (quality.h). The client makes its shadow textures again at the new size.
@@ -1124,6 +1215,7 @@ public:
         UINT w = UINT(m.m_DisplayMode.m_nWidth), h = UINT(m.m_DisplayMode.m_nHeight);
         if (!w || !h) WindowSize(w, h);
         if (const char* why = frame.Resize(w, h, m.m_bWaitForVSync, m.m_bWindowed)) Say("shaderapi12: video mode %ux%u: %s", w, h, why);
+        FollowStockSamples(m.m_nAASamples);
         if (u) u->RestoreShaderObjects(ShaderFactory);
         Say("shaderapi12: video mode %ux%u %s%s", frame.width, frame.height, m.m_bWindowed ? "windowed" : "fullscreen", m.m_bWaitForVSync ? ", vsync" : "");
     }
@@ -1306,6 +1398,7 @@ public:
         {
             float fog[4];
             FogParams(fog);
+            ApplySceneJitter();
             xf.Commit(consts, fog, fogZ, device->frame.reversedDepth);
         }
         {
@@ -1341,6 +1434,7 @@ public:
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
         float fog[4];
         FogParams(fog);
+        ApplySceneJitter();
         xf.Commit(consts, fog, fogZ, device->frame.reversedDepth);
         if (vertexLit) CommitVertexLighting();
         {
@@ -1381,10 +1475,11 @@ public:
             Frame& fr = device->frame;
             fr.List();
             bool sameTargets = prepGeneration == fr.generation && prepRtVersion == rtVersion && prepTransitions == T().transitions
-                               && prepBack == fr.backTransitions;
+                               && prepBack == fr.backTransitions && prepSceneTargets == device->render.sceneTargetsVersion;
             if (!sameTargets) UpdateTargets();
             PrepareTextures(*st.snap, !sameTargets || prepTexVersion != texVersion);
             prepGeneration = fr.generation; prepRtVersion = rtVersion; prepTexVersion = texVersion; prepTransitions = T().transitions; prepBack = fr.backTransitions;
+            prepSceneTargets = device->render.sceneTargetsVersion;
         }
         st.tex = &texSet; st.rt = &targets;
         {
@@ -1675,6 +1770,15 @@ public:
     // compressed depth range (viewrender.cpp: DepthRange(0, 0.1), which reaches the viewport's MaxZ)
     // and its projection is not the scene's, so it does not give one; the end of its range is kept
     // for the ambient occlusion, which leaves those depths alone.
+    // The temporal methods (taa.h): the scene's perspective draws to the back buffer take this frame's sub-pixel
+    // offset; render targets, the interface and the passes after the scene stay on the pixel grid.
+    void ApplySceneJitter()
+    {
+        const Device& d = *device;
+        const bool jittered = IsTemporal(d.render.quality.aa) && rtColor == SHADER_RENDERTARGET_BACKBUFFER && !d.sceneFinished;
+        const Jitter& j = d.render.sceneView.jitter;
+        xf.SetJitter(jittered ? j.clipX : 0.0f, jittered ? j.clipY : 0.0f);
+    }
     void TrackSceneBoundary()
     {
         Device& d = *device;
@@ -1684,7 +1788,12 @@ public:
         {
         case DrawKind::Scene:
             d.sceneDrawn = true;
-            if (!viewportSet || viewport.m_flMaxZ >= 1.0f) d.render.sceneProjection = SceneProjection::Of(projection.m);
+            if (!viewportSet || viewport.m_flMaxZ >= 1.0f)
+            {
+                d.render.sceneProjection = SceneProjection::Of(projection.m);
+                d.render.sceneView.viewProjection = Mul(xf.Top(Transforms::View), xf.Projection_());
+                d.render.sceneView.valid = true;
+            }
             else d.render.viewModelDepth = (std::max)(d.render.viewModelDepth, viewport.m_flMaxZ);
             d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
             break;
@@ -2150,7 +2259,8 @@ public:
     void HandleDeviceLost() override {}
     void EnableLinearColorSpaceFrameBuffer(bool) override {}
     void SetFullScreenTextureHandle(ShaderAPITextureHandle_t) override {}
-    bool SupportsMSAAMode(int n) override { return n == 0; }       // no multisampled back buffer
+    // the scene's multisampling (msaa.h): 2, 4 or 8 samples as the device has them for the back buffer and depth
+    bool SupportsMSAAMode(int n) override { return n <= 1 || ((n & (n - 1)) == 0 && n <= 8 && (device->sampleCounts & uint32_t(n)) != 0); }
     bool SupportsCSAAMode(int, int) override { return false; }
     bool OwnGPUResources(bool) override { return false; }
     void BeginPIXEvent(unsigned long, const char*) override {}
@@ -2488,7 +2598,7 @@ public:
     void GetStandardTextureDimensions(int* w, int* h, StandardTextureId_t id) override { if (IShaderUtil* u = Util()) u->GetStandardTextureDimensions(w, h, id); }
 
     // The texture tables of the next draw, and the bound textures readable by shaders.
-    uint64_t prepGeneration = ~0ull, prepRtVersion = 0, prepTexVersion = 0, prepTransitions = 0, prepBack = 0;
+    uint64_t prepGeneration = ~0ull, prepRtVersion = 0, prepTexVersion = 0, prepTransitions = 0, prepBack = 0, prepSceneTargets = 0;
     void PrepareTextures(const Snapshot& s, bool transitions = true)
     {
         auto* l = device->frame.List();
@@ -2583,6 +2693,13 @@ public:
         Frame& f = device->frame;
         auto* l = f.List();
         Texture* ct = rtColor > 0 ? T().Get(rtColor) : nullptr;
+        Texture* dt = rtDepth > 0 ? T().Get(rtDepth) : nullptr;
+        SceneMultisampling& ms = device->render.msaa;
+        // the multisampled scene cannot be drawn with a depth texture of one sample: what is drawn so far is resolved,
+        // and the rest of the frame is drawn into the back buffer
+        if (!ct && ms.Active() && dt && dt->dsv != ~0u) device->render.EndMultisampling();
+        const bool multisampled = !ct && ms.Active();
+        targets.samples = multisampled ? ms.Samples() : 1;
         if (ct && ct->rtv != ~0u)
         {
             T().To(l, *ct, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2598,8 +2715,8 @@ public:
         else
         {
             f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
-            targets.rtv = f.Rtv(); targets.rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM; targets.width = f.width; targets.height = f.height;
-            targets.rtvSrgb = BackBufferSrgbRtv(f); targets.rtvSrgbFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            targets.rtv = multisampled ? ms.Rtv() : f.Rtv(); targets.rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM; targets.width = f.width; targets.height = f.height;
+            targets.rtvSrgb = multisampled ? ms.SrgbRtv() : BackBufferSrgbRtv(f); targets.rtvSrgbFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         }
         targets.extraCount = 0;
         for (int k = 0; k < 3 && targets.rtv.ptr && targets.extraCount == k; k++)
@@ -2610,13 +2727,13 @@ public:
             targets.extra[k] = T().rtvs.At(et->rtv); targets.extraFormat[k] = et->dx.rtv;
             targets.extraCount++;
         }
-        Texture* dt = rtDepth > 0 ? T().Get(rtDepth) : nullptr;
         if (dt && dt->dsv != ~0u)
         {
             T().To(l, *dt, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             targets.dsv = T().dsvs.At(dt->dsv); targets.dsvFormat = dt->dx.dsv;
         }
         else if (rtDepth == SHADER_RENDERTARGET_NONE || (rtDepth > 0 && !dt)) { targets.dsv = {}; targets.dsvFormat = DXGI_FORMAT_UNKNOWN; }
+        else if (multisampled) { targets.dsv = ms.Dsv(); targets.dsvFormat = f.DepthFormat(); }
         else if (targets.width == f.width && targets.height == f.height) { targets.dsv = f.Dsv(); targets.dsvFormat = f.DepthFormat(); }
         else
         {
@@ -2631,6 +2748,7 @@ public:
         }
         targets.key = ((targets.rtv.ptr * 31 + targets.dsv.ptr) ^ (uint64_t(targets.rtvFormat) << 56) ^ targets.rtvSrgb.ptr) & ~(1ull << 63);
         for (int k = 0; k < targets.extraCount; k++) targets.key = targets.key * 0x9E3779B97F4A7C15ull ^ targets.extra[k].ptr;
+        if (multisampled) targets.key = (targets.key * 0x9E3779B97F4A7C15ull ^ targets.samples) & ~(1ull << 63);
     }
     // Pixels of the current render target, read back after the GPU has drawn them.
     void ReadPixels(int x, int y, int w, int h, unsigned char* data, ImageFormat f) override
@@ -2659,6 +2777,7 @@ public:
         ComPtr<ID3D12Resource> rb = device->render.Readback(uint64_t(pitch) * h);
         if (!rb) return;
         auto* l = f.List();
+        if (!ct) device->render.ResolveScene();
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_COPY_SOURCE); else f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION to{ rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
         // the footprint is in the resource's own format, whoever made the resource (an imported target has it from the texture library)
@@ -2706,6 +2825,7 @@ public:
         RECT sr = src ? RECT{ src->x, src->y, src->x + src->width, src->y + src->height } : RECT{ 0, 0, LONG(fw), LONG(fh) };
         RECT dr = dst ? RECT{ dst->x, dst->y, dst->x + dst->width, dst->y + dst->height } : RECT{ 0, 0, t->width, t->height };
         if (!from || t->rtv == ~0u) { Say("shaderapi12: copy to texture %s: it is not a render target", t->name.c_str()); return; }
+        if (!ct) device->render.ResolveScene();       // _rt_FullFrameFB within the multisampled scene
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); else f.BackTo(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         T().To(l, *t, D3D12_RESOURCE_STATE_RENDER_TARGET);
         device->render.Blit(from, fromFormat, fw, fh, sr, T().rtvs.At(t->rtv), t->dx.rtv, dr, true);
@@ -2722,7 +2842,7 @@ public:
         RECT sr = src ? RECT{ src->x, src->y, src->x + src->width, src->y + src->height } : RECT{ 0, 0, t->width, t->height };
         RECT dr = dst ? RECT{ dst->x, dst->y, dst->x + dst->width, dst->y + dst->height } : RECT{ 0, 0, LONG(targets.width), LONG(targets.height) };
         T().To(device->frame.List(), *t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        device->render.Blit(t->res.Get(), t->dx.srv, UINT(t->width), UINT(t->height), sr, targets.rtv, targets.rtvFormat, dr, true);
+        device->render.Blit(t->res.Get(), t->dx.srv, UINT(t->width), UINT(t->height), sr, targets.rtv, targets.rtvFormat, dr, true, targets.samples);
         texVersion++;
     }
 
@@ -3013,6 +3133,7 @@ void DeviceLost(const char* where, HRESULT hr)
     for (;;) Sleep(INFINITE);
 }
 static void StopWarmup() { s_dev.render.source = nullptr; s_warm.Stop(true); }
+static bool SceneMultisampled() { return IsMultisampled(s_dev.render.quality.aa); }
 
 IShaderUtil* Util()
 {
@@ -3240,13 +3361,73 @@ extern "C" void Sa12SetSwitches(bool constantReuse, bool depthOnlyDraws, bool te
 // gfx_hdr_tonemap, gfx_reversed_z); applied to the device made next and the current one. The depth buffer is made
 // readable for gfx_ssao when the swap chain's buffers are made, so that switch reaches the buffer at the next mode change.
 // gfx_reversed_z is the depth convention of every buffer, pipeline and projection of a device, so it is read when the device is made.
+// gfx_aa chooses SMAA (on) or no anti-aliasing (off) when its value changes, from the next frame on; a method chosen
+// through Sa12SetAaMethod stays while gfx_aa keeps its value.
 extern "C" void Sa12SetImageQuality(bool aniso, bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ)
 {
-    sa12::g_quality = { aniso, antiAlias, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
-    sa12::s_dev.frame.wantReadableDepth = ssao;
-    sa12::s_dev.render.quality = sa12::g_quality;
-    sa12::s_dev.render.samplerGeneration++;          // each texture makes its sampler again
+    using sa12::AaMethod;
+    sa12::ApiLock lock;
+    static int lastAntiAlias = -1;
+    const bool aaChanged = lastAntiAlias != int(antiAlias);
+    lastAntiAlias = int(antiAlias);
+    const AaMethod chosen = aaChanged ? (antiAlias ? AaMethod::Smaa : AaMethod::None) : sa12::g_quality.aa;
+    sa12::Device& d = sa12::s_dev;
+    const AaMethod current = d.render.quality.aa;
+    sa12::g_quality = { aniso, chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
+    // a temporal method keeps reading the depth buffer while it runs
+    d.frame.wantReadableDepth = sa12::g_quality.ReadsDepth() || sa12::IsTemporal(current);
+    d.render.quality = sa12::g_quality;
+    d.render.quality.aa = current;                   // the method changes between frames (Device::UseAaMethod)
+    if (aaChanged && d.frame.dev) d.aaRequest = int(chosen);
+    d.render.samplerGeneration++;                    // each texture makes its sampler again
     sa12::s_api.SamplerSettingsChanged();
+}
+
+// ---- the anti-aliasing methods (quality.h), for the game's settings: numbered from 0 as AaMethod; the cost is
+// what the method takes on the graphics card, 0 light to 3 very heavy. A method set while the game runs is taken
+// at the start of the next frame.
+extern "C" int Sa12AaMethodCount() { return int(sa12::AaMethod::Count); }
+extern "C" const char* Sa12AaMethodName(int method)
+{
+    return method >= 0 && method < int(sa12::AaMethod::Count) ? sa12::InfoOf(sa12::AaMethod(method)).name : "";
+}
+extern "C" int Sa12AaMethodCost(int method)
+{
+    return method >= 0 && method < int(sa12::AaMethod::Count) ? sa12::InfoOf(sa12::AaMethod(method)).cost : 0;
+}
+extern "C" bool Sa12AaMethodAvailable(int method)
+{
+    sa12::ApiLock lock;
+    return sa12::s_dev.AaAvailable(sa12::AaMethod(method));
+}
+extern "C" void Sa12SetAaMethod(int method)
+{
+    if (method < 0 || method >= int(sa12::AaMethod::Count)) return;
+    sa12::ApiLock lock;
+    sa12::Device& d = sa12::s_dev;
+    if (d.frame.dev && !d.AaAvailable(sa12::AaMethod(method)))
+    {
+        sa12::Say("shaderapi12: anti-aliasing %s is not available on this device", sa12::InfoOf(sa12::AaMethod(method)).name);
+        return;
+    }
+    sa12::g_quality.aa = sa12::AaMethod(method);
+    if (d.frame.dev) d.aaRequest = method;
+}
+// The tests' view: the passes of the methods so far and the sample counts the device has (bit n: n samples).
+extern "C" void Sa12AaStats(uint64_t* multisampleResolves, uint64_t* temporalPasses, uint64_t* temporalResets, uint64_t* sharpenPasses, uint32_t* sampleCounts)
+{
+    sa12::ApiLock lock;
+    const sa12::Renderer& r = sa12::s_dev.render;
+    *multisampleResolves = r.msaa.resolves; *temporalPasses = r.taa.passes; *temporalResets = r.taa.resets;
+    *sharpenPasses = r.sharpener.passes; *sampleCounts = sa12::s_dev.sampleCounts;
+}
+// The method the frames are drawn with; a method set and not yet taken is reported as set.
+extern "C" int Sa12GetAaMethod()
+{
+    sa12::ApiLock lock;
+    const int asked = sa12::s_dev.aaRequest.load();
+    if (asked != sa12::Device::NoAaRequest) return asked;
+    return int(sa12::s_dev.frame.dev ? sa12::s_dev.render.quality.aa : sa12::g_quality.aa);
 }
 // The tests' view of the image-quality options: the sampler a texture gets (false: no such texture) ...
 extern "C" bool Sa12SamplerOf(ShaderAPITextureHandle_t h, D3D12_SAMPLER_DESC* out)

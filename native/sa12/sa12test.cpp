@@ -104,6 +104,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "heaptest.inc"
 #include "qualitytest.inc"
 #include "scenefxtest.inc"
+#include "aatest.inc"
 #include "reversedztest.inc"
 #include "passstatetest.inc"
 
@@ -570,7 +571,8 @@ int main(int argc, char** argv)
                                        hw->GetTextureStageCount(), hw->NumPixelShaderConstants(), hw->GetMaxVertexTextureDimension(), hw->PreferDynamicTextures(),
                                        hw->SupportsBorderColor(), api->SupportsMSAAMode(4), hw->SpecifiesFogColorInLinearSpace());
                 Check(hw->GetTextureStageCount() == 2 && hw->NumPixelShaderConstants() == 32 && hw->GetMaxVertexTextureDimension() == 4096 && hw->PreferDynamicTextures()
-                      && !hw->SupportsBorderColor() && api->SupportsMSAAMode(0) && !api->SupportsMSAAMode(4) && fogOk, "hardware config as the reference's for this card", d5);
+                      && !hw->SupportsBorderColor() && api->SupportsMSAAMode(0) && api->SupportsMSAAMode(4) && !api->SupportsMSAAMode(3) && !api->SupportsMSAAMode(16)
+                      && !hw->IsAAEnabled() && fogOk, "hardware config as the reference's for this card (MSAA 4x through the scene's multisampling)", d5);
                 LARGE_INTEGER s0, s1; QueryPerformanceCounter(&s0);
                 for (int i = 0; i < 5; i++) { api->ForceHardwareSync(); dev->Present(); }
                 QueryPerformanceCounter(&s1);
@@ -845,7 +847,18 @@ int main(int argc, char** argv)
                 };
                 SmoothingTriggerTests(api, dev, setup, [&] { tri(4); });
                 SceneEffectTriggerTests(api, dev, setup, [&] { tri(4); });
-                if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); }
+                {
+                    // white: vertex colour times a white constant colour (fixed function)
+                    const StateSnapshot_t keep = g_testSnap;
+                    shadow->SetDefaultState();
+                    shadow->DrawFlags(SHADER_DRAW_POSITION | SHADER_DRAW_COLOR);
+                    shadow->EnableConstantColor(true);
+                    g_testSnap = api->TakeSnapshot();
+                    api->Color4ub(255, 255, 255, 255);
+                    AntiAliasingTests(api, dev, [&] { tri(4); });
+                    if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); AntiAliasingBench(api, dev, [&] { tri(4); }); }
+                    g_testSnap = keep;
+                }
                 setup();
                 int whole = counted([&] { tri(4); });
                 snprintf(d, sizeof d, "%d pixels", whole);

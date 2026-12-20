@@ -619,7 +619,7 @@ private:
         u.vsIndex = w.vsIndex; u.psIndex = w.psIndex; u.clipMask = w.clipMask; u.shadowMask = w.shadowMask;
         u.format = w.ownFormat ? s.s.vertexUsage : w.format;
         memcpy(u.rtf, w.rtf, sizeof u.rtf); u.dsf = w.dsf; u.targets = w.targets;
-        if (u.targets) u.rtf[0] = TargetFormat(u.rtf[0], w.srgb != 0, s.s.srgbWrite != 0);
+        if (TargetCount(u.targets)) u.rtf[0] = TargetFormat(u.rtf[0], w.srgb != 0, s.s.srgbWrite != 0);
         u.staticLit = w.staticLit; u.topology = w.topology; u.cullCW = w.cullCW;
         s.guessed++;
         Enqueue(FindOrAdd(u), c);
@@ -827,11 +827,12 @@ private:
         if (stop) return;
         DXGI_FORMAT rtf[4] = { DXGI_FORMAT(u.rtf[0]), DXGI_FORMAT(u.rtf[1]), DXGI_FORMAT(u.rtf[2]), DXGI_FORMAT(u.rtf[3]) };
         auto tt = D3D12_PRIMITIVE_TOPOLOGY_TYPE(u.topology);
-        int nrt = u.targets <= 4 ? u.targets : 4;
-        key = Renderer::PipelineKey(snapHash, vs, ps, L->hash, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf));
+        const int nrt = (std::min)(TargetCount(u.targets), 4);
+        const UINT samples = TargetSamples(u.targets);
+        key = Renderer::PipelineKey(snapHash, vs, ps, L->hash, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf), samples);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
         memset(&d, 0, sizeof d);
-        Renderer::Describe(d, root.Get(), u.s, vs, ps, L->il, L->nil, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf));
+        Renderer::Describe(d, root.Get(), u.s, vs, ps, L->il, L->nil, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf), samples);
         PipelineName n = NameOf(d);
         {
             std::unique_lock<std::mutex> g(madeLock);
