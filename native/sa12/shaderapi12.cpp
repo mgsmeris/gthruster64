@@ -2655,15 +2655,28 @@ public:
 
     // The texture tables of the next draw, and the bound textures readable by shaders.
     uint64_t prepGeneration = ~0ull, prepRtVersion = 0, prepTexVersion = 0, prepTransitions = 0, prepBack = 0, prepSceneTargets = 0;
+    // The bindings the transitions below were last made for: while no texture changed state anywhere since (Textures::transitions
+    // counts every change) and the targets are the same, a slot still holding its texture needs nothing, and only the slots a draw
+    // bound anew are visited (each visit reads the texture, a cache miss per slot).
+    ShaderAPITextureHandle_t readyBound[20] = {};
+    uint64_t readyTransitions = ~0ull, readyRtVersion = ~0ull;
     void PrepareTextures(const Snapshot& s, bool transitions = true)
     {
         auto* l = device->frame.List();
         if (transitions)
-        for (int i = 0; i < 20; i++)
-            if (Texture* t = T().Get(bound[i]))
-                if (!IsTarget(bound[i]))
-                    T().To(l, *t, t->depthTarget ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                                 : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        {
+            const bool unchanged = readyTransitions == T().transitions && readyRtVersion == rtVersion;
+            for (int i = 0; i < 20; i++)
+            {
+                if (unchanged && bound[i] == readyBound[i]) continue;
+                readyBound[i] = bound[i];
+                if (Texture* t = T().Get(bound[i]))
+                    if (!IsTarget(bound[i]))
+                        T().To(l, *t, t->depthTarget ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                     : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            readyTransitions = T().transitions; readyRtVersion = rtVersion;
+        }
         if (texSetVersion == texVersion && texSetSrgb == s.srgbRead) return;
         texSetVersion = texVersion; texSetSrgb = s.srgbRead;
         texSet.depthMask = 0;
@@ -2712,7 +2725,7 @@ public:
     // A device made again: the targets, textures and views the API kept belonged to the one that was (a new device can sit at its address).
     void ForgetDevice()
     {
-        prepGeneration = ~0ull; texVersion++; rtVersion++;
+        prepGeneration = ~0ull; texVersion++; rtVersion++; readyTransitions = ~0ull;
         rtColor = SHADER_RENDERTARGET_BACKBUFFER; rtDepth = SHADER_RENDERTARGET_DEPTHBUFFER;
         for (auto& e : rtExtra) e = 0;
         backSrgbHeap.Reset();

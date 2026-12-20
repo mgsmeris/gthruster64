@@ -64,8 +64,25 @@ private:
     bool retargetView(const g64tex::TextureView& view, Binding& binding);
     void writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const;
 
+    // The binding of (texture, frame key), through the cache in front of the two maps; null when there is none yet.
+    Binding* cachedBinding(g64tex::Texture* texture, uint32_t frameKey);
+    void rememberBinding(g64tex::Texture* texture, uint32_t frameKey, Binding* binding);
+    // Every erase from the maps moves the generation, which empties the cache (its pointers may be gone).
+    void forgetBindings() { ++bindingGeneration_; }
+
     g64tex::TextureSystem& system_;
     std::map<g64tex::Texture*, FrameBindings> bindings_;
+    // Render thread, as the maps: the bindings looked up last, direct-mapped by texture and frame key. A draw binds a handful of
+    // textures, most of them bound by the draws before it, and the two map lookups cost more than the rest of the bind.
+    struct CachedBinding {
+        g64tex::Texture* texture = nullptr;
+        uint32_t frameKey = 0;
+        uint64_t generation = 0;
+        Binding* binding = nullptr;
+    };
+    static constexpr size_t kCachedBindings = 256;
+    CachedBinding bindingCache_[kCachedBindings];
+    uint64_t bindingGeneration_ = 1;
     uint64_t imports_ = 0, retargets_ = 0;
 };
 

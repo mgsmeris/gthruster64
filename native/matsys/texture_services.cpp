@@ -54,7 +54,25 @@ Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTextu
 }   // namespace
 
 StreamingTextureServices::~StreamingTextureServices() {
+    forgetBindings();
     for (auto& [texture, frames] : bindings_) releaseBindings(*texture, frames);
+}
+
+namespace {
+size_t bindingSlot(const g64tex::Texture* texture, uint32_t frameKey, size_t slots) {
+    const uint64_t key = reinterpret_cast<uintptr_t>(texture) >> 4;
+    return static_cast<size_t>((key ^ (key >> 9) ^ frameKey * 0x9E3779B1u) & (slots - 1));
+}
+}   // namespace
+
+StreamingTextureServices::Binding* StreamingTextureServices::cachedBinding(g64tex::Texture* texture, uint32_t frameKey) {
+    const CachedBinding& slot = bindingCache_[bindingSlot(texture, frameKey, kCachedBindings)];
+    if (slot.texture == texture && slot.frameKey == frameKey && slot.generation == bindingGeneration_) return slot.binding;
+    return nullptr;
+}
+
+void StreamingTextureServices::rememberBinding(g64tex::Texture* texture, uint32_t frameKey, Binding* binding) {
+    bindingCache_[bindingSlot(texture, frameKey, kCachedBindings)] = CachedBinding{texture, frameKey, bindingGeneration_, binding};
 }
 
 ITexture* StreamingTextureServices::wrap(g64tex::Texture* texture) {
@@ -114,6 +132,7 @@ ShaderApiTextureHandle StreamingTextureServices::bindNullTarget(g64tex::Texture&
     Sa12ImportedViews views = {};
     binding.handle = Sa12ImportTexture(nullptr, &info, &views);
     if (!binding.handle) {
+        forgetBindings();
         textureEntry->second.erase(0);
         if (textureEntry->second.empty()) {
             bindings_.erase(textureEntry);
@@ -153,12 +172,17 @@ ShaderApiTextureHandle StreamingTextureServices::apiDepthHandle(ITexture* textur
 }
 
 ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view) {
+    // The usual case: the binding exists and still shows this view.
+    if (Binding* cached = cachedBinding(&source, frameKey))
+        if (cached->handle && cached->gpu == view.gpu && cached->firstMip == view.firstMip && cached->version == view.version) return cached->handle;
     auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
     if (textureIsNew) source.addRef();   // keeps the texture alive for as long as sa12 holds handles over its resources
     auto [entry, isNew] = textureEntry->second.try_emplace(frameKey);
     Binding& binding = entry->second;
+    rememberBinding(&source, frameKey, &binding);
     if (isNew) {
         if (!importView(source, view, binding)) {
+            forgetBindings();
             textureEntry->second.erase(entry);
             if (textureEntry->second.empty()) {
                 bindings_.erase(textureEntry);
@@ -230,6 +254,7 @@ void StreamingTextureServices::releaseUnusedHandles() {
             ++it;
             continue;
         }
+        forgetBindings();
         releaseBindings(*it->first, it->second);
         it = bindings_.erase(it);
     }

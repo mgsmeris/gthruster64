@@ -3,6 +3,7 @@
 // was read (IsTranslucent, IsMipmapped, GetLowResColorSample, GetResourceData, the reference
 // counting rules, GetNormalDecodeMode); the others are noted at their definition.
 #pragma once
+#include <atomic>
 #include "gmod_interfaces.h"
 #include "scratch_vtf.h"
 #include "texture_system.h"
@@ -14,7 +15,14 @@ public:
     // The front of `texture`, made on first use. It lives as long as the texture does.
     static TextureFront* of(TextureSystem& system, Texture* texture);
     // The texture behind an ITexture the game passes back, or null if it is not one of ours.
-    static TextureFront* from(gmod::ITexture* texture) { return dynamic_cast<TextureFront*>(texture); }
+    // Called for every texture a draw binds: the class is final and ITexture its first base, so an object whose first pointer is
+    // TextureFront's ITexture table is one of ours; dynamic_cast answers only for anything else.
+    static TextureFront* from(gmod::ITexture* texture) {
+        if (!texture) return nullptr;
+        const void* table = s_table.load(std::memory_order_relaxed);
+        if (table && *reinterpret_cast<const void* const*>(texture) == table) return static_cast<TextureFront*>(texture);
+        return dynamic_cast<TextureFront*>(texture);
+    }
 
     Texture& texture() const { return *texture_; }
 
@@ -52,7 +60,10 @@ public:
     void textureDestroyed() override;
 
 private:
-    TextureFront(TextureSystem& system, Texture* texture) : system_(system), texture_(texture) {}
+    TextureFront(TextureSystem& system, Texture* texture) : system_(system), texture_(texture) {
+        s_table.store(*reinterpret_cast<const void* const*>(static_cast<gmod::ITexture*>(this)), std::memory_order_relaxed);
+    }
+    static inline std::atomic<const void*> s_table{nullptr};   // TextureFront's ITexture table, from the first front made
     ~TextureFront();
 
     const TextureProps& props() const;

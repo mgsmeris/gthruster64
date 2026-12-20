@@ -42,12 +42,13 @@ struct Base
 inline const Base& TheBase() { static const Base b; return b; }
 // QueryPerformanceCounter ticks per timer tick, as ProfFrequency learned it last (it runs every frame on the game thread)
 inline std::atomic<double> g_qpcPerTick{ 0.0 };
+// Set when the module loads (dynamic initialisation): ProfNow reads it with no guard for a function-local static.
+inline const bool g_tsc = TheBase().tsc;
 }  // namespace proftime
 
 inline uint64_t ProfNow()
 {
-    static const bool tsc = proftime::TheBase().tsc;
-    if (tsc) return __rdtsc();
+    if (proftime::g_tsc) return __rdtsc();
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     return uint64_t(q.QuadPart);
 }
