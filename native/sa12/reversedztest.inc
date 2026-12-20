@@ -320,6 +320,15 @@ inline void ReversedZTests(IShaderAPI* api, IShaderDevice* dev, IShaderShadow* s
     CheckMeasured(flipped, true, "gfx_reversed_z on");
     snprintf(d, sizeof d, "stock crease mean %.1f, reversed %.1f; flat wall darkest %d and %d", stock.creaseMean, flipped.creaseMean, stock.flatDarkest, flipped.flatDarkest);
     Check(fabsf(stock.creaseMean - flipped.creaseMean) < 2.0f && abs(stock.flatDarkest - flipped.flatDarkest) <= 1, "ambient occlusion gives the same picture in both conventions", d);
+    // DLAA, where its module runs: NGX reads the 32-bit depth buffer of this convention, told by its create flag
+    if (Sa12AaMethodAvailable(aatest::Dlaa))
+    {
+        Sa12SetAaMethod(aatest::Dlaa); dev->Present();
+        CheckMeasured(DrawScene(api, dev, mat, snaps), true, "gfx_reversed_z on, DLAA");
+        snprintf(d, sizeof d, "method %d after the scene's frames", Sa12GetAaMethod());
+        Check(Sa12GetAaMethod() == aatest::Dlaa, "DLAA runs with reversed depth", d);
+        Sa12SetAaMethod(aatest::None); dev->Present();
+    }
     int errs = Sa12DebugErrors(first, sizeof first);
     snprintf(d, sizeof d, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
     Check(errs == 0, "D3D12 validation layer: no errors with reversed depth", d);

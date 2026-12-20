@@ -904,7 +904,7 @@ public:
         // the anti-aliasing method: the one chosen (gfx_aa, Sa12SetAaMethod), or the game's own multisampling setting
         // (mat_antialias) when that asks for samples
         sampleCounts = SupportedSampleCounts(frame.dev.Get(), frame.DepthFormat());
-        render.taa.dlaa.Load(ShaderManager::ModuleFolder());
+        render.taa.dlaa.Start(ShaderManager::ModuleFolder(), frame.dev.Get(), DataFolder(), [](const char* line) { Say("shaderapi12: %s", line); });
         aaRequest = NoAaRequest;
         stockSamples = m.m_nAASamples;
         render.quality.aa = AaMethod::None;

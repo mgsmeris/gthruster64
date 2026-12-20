@@ -19,6 +19,15 @@ enum Method { None, Msaa2x, Msaa4x, Msaa8x, Smaa, Taa, Sharpen, Dlaa, Count };
 struct Stats { uint64_t resolves = 0, temporal = 0, resets = 0, sharpened = 0; uint32_t counts = 0; };
 inline Stats ReadStats() { Stats s; Sa12AaStats(&s.resolves, &s.temporal, &s.resets, &s.sharpened, &s.counts); return s; }
 
+// Whether the DLAA module (build-dlaa.cmd) is beside the test, where the shader API, linked into it, looks for it.
+inline bool DlaaModuleBesideTest()
+{
+    wchar_t path[MAX_PATH];
+    std::wstring folder(path, GetModuleFileNameW(nullptr, path, MAX_PATH));
+    folder.resize(folder.find_last_of(L'\\'));
+    return GetFileAttributesW((folder + L"\\g64dlaa.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 // A square of side 2 * 100 units centred on (cx, cy), turned by `degrees`, in world units that are pixels with y up
 // (the test's orthographic projection, sa12test.cpp: setup).
 struct TurnedSquare
@@ -120,7 +129,8 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         snprintf(d, sizeof d, "sample counts 0x%x, DLAA %d", s.counts, int(Sa12AaMethodAvailable(Dlaa)));
         Check(Sa12AaMethodAvailable(None) && Sa12AaMethodAvailable(Smaa) && Sa12AaMethodAvailable(Taa) && Sa12AaMethodAvailable(Sharpen) && Sa12AaMethodAvailable(Msaa4x),
               "None, SMAA, TAA, sharpening and MSAA 4x are available", d);
-        Check(!Sa12AaMethodAvailable(Dlaa) && !Sa12AaMethodAvailable(-1) && !Sa12AaMethodAvailable(Count), "DLAA is not offered without its module", d);
+        Check(!Sa12AaMethodAvailable(-1) && !Sa12AaMethodAvailable(Count), "no method outside the list is offered", d);
+        Check(!Sa12AaMethodAvailable(Dlaa) || DlaaModuleBesideTest(), "DLAA is not offered without its module", d);
     }
 
     // gfx_aa keeps today's meaning: off is no method, on is SMAA
@@ -223,25 +233,34 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         Sa12SetAaMethod(None); dev->Present();
     }
 
-    // TAA: the frames converge to the coverage of the jittered pixel centres, the interface is not jittered
+    // The temporal methods (TAA, and DLAA where its module runs): the frames converge to the coverage of the jittered pixel
+    // centres, the interface is not jittered, a moved object leaves no ghost and a moving camera keeps the edges smooth.
+    struct TemporalLimits
     {
-        Sa12SetAaMethod(Taa); dev->Present();
+        int stillTolerance;     // how far a pixel off the edges may be from black or white once a still scene has converged
+        int ghostFrames;        // the frames after which the place an object left is black (its motion is not known)
+    };
+    auto temporalTests = [&](Method m, TemporalLimits limits)
+    {
+        const char* name = Sa12AaMethodName(m);
+        Sa12SetAaMethod(m); dev->Present();
         const Stats before = ReadStats();
         constexpr int Frames = 40;
         for (int i = 0; i < Frames; i++) frame(scene, 0, i == Frames - 1 ? &pixels : nullptr);
         const Stats after = ReadStats();
-        const EdgeError e = Compare(pixels, cover, w, 0, int(sceneRight));
+        const EdgeError e = Compare(pixels, cover, w, 0, int(sceneRight), limits.stillTolerance);
         const int soft = SoftPixels(pixels, w, h, int(sceneRight));
-        snprintf(d, sizeof d, "mean error %.3f (none %.3f), %d wrong inside, %d wrong outside; %llu passes, %llu started over", e.mean, none.mean, e.wrongInside, e.wrongOutside,
-                 (unsigned long long)(after.temporal - before.temporal), (unsigned long long)(after.resets - before.resets));
-        Check(after.temporal - before.temporal == Frames && after.resets - before.resets == 1, "TAA runs once a frame and starts over only at its first", d);
+        snprintf(d, sizeof d, "%s: mean error %.3f (none %.3f), %d wrong inside, %d wrong outside; %llu passes, %llu started over", name, e.mean, none.mean, e.wrongInside,
+                 e.wrongOutside, (unsigned long long)(after.temporal - before.temporal), (unsigned long long)(after.resets - before.resets));
+        Check(after.temporal - before.temporal == Frames && after.resets - before.resets == 1, "the temporal method runs once a frame and starts over only at its first", d);
         Check(e.mean < none.mean * 0.6 && e.wrongInside <= e.edgePixels / 50 && e.wrongOutside <= e.edgePixels / 50, "a still scene converges to the coverage", d);
-        snprintf(d, sizeof d, "%d soft interface pixels", soft);
+        snprintf(d, sizeof d, "%s: %d soft interface pixels", name, soft);
         Check(soft == 0, "the interface is neither jittered nor accumulated", d);
 
-        // the square jumps 60 units: where it was is black at once (the history is clipped to the new neighbourhood)
+        // the square jumps 60 units: where it was turns black (TAA clips the history to the new neighbourhood at once; the
+        // camera's motion alone tells DLAA nothing of the object's, and it takes a few frames to let go of it)
         TurnedSquare moved = scene; moved.cx += 60;
-        frame(moved, 0, &pixels);
+        for (int i = 0; i < limits.ghostFrames; i++) frame(moved, 0, i == limits.ghostFrames - 1 ? &pixels : nullptr);
         const std::vector<float> now = Coverage(moved, w, h, 0);
         int ghost = 0, checked = 0;
         for (int y = 1; y < h - 1; y++)
@@ -254,23 +273,28 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
                 checked++;
                 ghost = (std::max)(ghost, int(pixels[(size_t(y) * w + x) * 4]));
             }
-        snprintf(d, sizeof d, "brightest of %d uncovered pixels: %d", checked, ghost);
+        snprintf(d, sizeof d, "%s: brightest of %d uncovered pixels after %d frames: %d", name, checked, limits.ghostFrames, ghost);
         Check(checked > 1000 && ghost <= 2, "a moved object leaves no ghost", d);
 
         // the camera moves 2.5 units a frame: the history is reprojected and the edges stay smooth. Resampling the moving
         // history softens pixels next to an edge by a few levels, so only those off by more than an eighth count as wrong;
-        // history that was not moved with the camera leaves whole pixels wrong along every edge (measured: 0.39 mean error,
-        // about 400 pixels off, against 0.11 and under 100 when it is reprojected).
+        // history that was not moved with the camera leaves whole pixels wrong along every edge (TAA measured: 0.39 mean
+        // error, about 400 pixels off, against 0.11 and under 100 when it is reprojected).
         for (int i = 0; i < 24; i++) frame(scene, 2.5f * float(i), nullptr);
         const float cameraX = 2.5f * 24;
         frame(scene, cameraX, &pixels);
         const EdgeError panning = Compare(pixels, Coverage(scene, w, h, cameraX), w, 0, int(sceneRight), 32);
-        snprintf(d, sizeof d, "mean error %.3f while the camera moves (still %.3f, none %.3f), %d off inside, %d off outside", panning.mean, e.mean, none.mean,
+        snprintf(d, sizeof d, "%s: mean error %.3f while the camera moves (still %.3f, none %.3f), %d off inside, %d off outside", name, panning.mean, e.mean, none.mean,
                  panning.wrongInside, panning.wrongOutside);
         Check(panning.mean < none.mean * 0.75 && panning.wrongInside <= panning.edgePixels / 10 && panning.wrongOutside <= panning.edgePixels / 10,
               "with a moving camera the reprojected history keeps the edges smooth", d);
         Sa12SetAaMethod(None); dev->Present();
-    }
+    };
+    temporalTests(Taa, { 0, 1 });
+    // DLAA (measured on an RTX card): pixels next to the edges are off by up to 31 levels, a few by more than 16;
+    // the square's old place fades over 23, 8, 4 and 2 or 3 levels in the four frames after it jumps, and 1 or 2 after six
+    if (Sa12AaMethodAvailable(Dlaa)) temporalTests(Dlaa, { 16, 6 });
+    else printf("    DLAA: not available here (no g64dlaa.dll beside the test, or a card NGX refuses)\n");
 
     // sharpening: a soft ramp gets steeper, flat areas and hard edges stay
     {
@@ -321,7 +345,7 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         Sa12SetAaMethod(None); dev->Present();
         snprintf(d, sizeof d, "slowest switch %.2f ms (to %s); asking for DLAA leaves method %d", worst, Sa12AaMethodName(worstMethod), afterDlaa);
         Check(worst < 100.0, "switching methods while frames are drawn takes no long wait once each has run", d);
-        Check(afterDlaa != Dlaa, "an unavailable method is refused", d);
+        Check((afterDlaa == Dlaa) == Sa12AaMethodAvailable(Dlaa), "a method is taken only when it is available", d);
         int errs = Sa12DebugErrors(first, sizeof first);
         snprintf(d, sizeof d, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
         Check(errs == 0, "D3D12 validation layer: no errors with the anti-aliasing methods", d);

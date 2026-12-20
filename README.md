@@ -710,6 +710,7 @@ This section is for developers. Players only need the [installation](#installati
 - A Windows SDK with the Direct3D 12 headers.
 - The .NET 10 SDK, and internet access for the first build: it downloads the NuGet packages, and `package.cmd` also downloads the .NET runtime files for `win-x64`.
 - The [Source SDK 2013 Community Edition](https://github.com/Nbc66/source-sdk-2013-ce) in `sdk2013\` at the repository root. See [Source SDK](#source-sdk).
+- Optional: NVIDIA's [DLSS SDK](https://github.com/NVIDIA/DLSS) in `third_party\nvidia-dlss\`, for DLAA. It is not part of this repository and is never committed. With it, `build.cmd` builds `g64dlaa.dll` and `package.cmd` ships it with NVIDIA's `nvngx_dlss.dll` and license in `gthruster64\bin\win64`. Without it, as in the GitHub build, the renderer offers no DLAA.
 - Garry's Mod, installed through Steam, for the tests and for updating the build lock. A build without it uses the build lock kept in [tested-builds/](native/tested-builds/).
 - Python 3, only for regenerating generated files and extracting the shader corpus.
 
@@ -801,6 +802,7 @@ native/                    in-game module, one header per feature, and its tests
   core/                    gthruster64_core.dll: jobs, log, frame profiler
   launcher/                launcher, installer, default options
   sa12/                    Direct3D 12 shader API
+  dlaa/                    g64dlaa.dll, NVIDIA DLAA through the DLSS SDK
   matsys/                  material system
   render/                  texture library and renderer options
   sr/                      model renderer (studiorender)
@@ -820,6 +822,7 @@ release-version.txt        the version of local builds and GitHub releases
 | [LuaJIT 2.1](https://luajit.org/) | The replacement Lua VM | Vendored, pinned in [luajit.commit](third_party/luajit.commit), linked statically |
 | LZMA SDK decoder | Reading `.vcs` shader files and compressed map files | Not included; compiled from `sdk2013\` |
 | Source SDK 2013 `tier1` | `KeyValues` and string helpers in our engine DLLs | Not included; compiled from `sdk2013\` under the SDK license |
+| NVIDIA DLSS SDK (NGX) | DLAA in `g64dlaa.dll` | Not included; `nvsdk_ngx_s.lib` linked statically, `nvngx_dlss.dll` shipped beside it under NVIDIA's license |
 | Iced | x86 disassembly in the C# tool | NuGet |
 | Microsoft TraceEvent | Reading ETW traces | NuGet |
 

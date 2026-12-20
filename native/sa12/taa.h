@@ -128,19 +128,23 @@ public:
         if (!dlaaOut && !MakeDlaaTargets(f)) return false;
         Constants c{};
         const bool continues = Reproject(view, f.reversedDepth, c);
+        if (!continues) resets++;
         ID3D12GraphicsCommandList* l = f.List();
         CopyScene(f, l);
         const D3D12_RESOURCE_STATES shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        Transition(l, { { motion.Get(), shaderRead, target }, { f.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, shaderRead },
+        // the module reads its inputs from compute shaders
+        const D3D12_RESOURCE_STATES anyShaderRead = shaderRead | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        Transition(l, { { motion.Get(), shaderRead, target }, { f.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, anyShaderRead },
                         { dlaaOut.Get(), shaderRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
         fx.Begin(l, srvHeap.Get(), width, height);
         const D3D12_GPU_DESCRIPTOR_HANDLE motionViews[3] = { Table(SceneView), Table(SceneView), Table(DepthView) };
         fx.Draw(l, Motion, Rtv(MotionRtv), motionViews, &c);
-        Transition(l, { { motion.Get(), target, shaderRead } });
-        G64DlaaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Get(), dlaaOut.Get(), f.DepthReadFormat(), width, height,
+        Transition(l, { { motion.Get(), target, anyShaderRead }, { copy.Get(), shaderRead, anyShaderRead } });
+        G64DlaaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Get(), dlaaOut.Get(), width, height,
                             view.jitter.pixelX, view.jitter.pixelY, continues ? 0u : 1u, f.reversedDepth ? 1u : 0u };
-        const bool ran = dlaa.Evaluate(f.dev.Get(), f.queue.Get(), frame);
-        Transition(l, { { dlaaOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, shaderRead }, { f.depth.Get(), shaderRead, D3D12_RESOURCE_STATE_DEPTH_WRITE } });
+        const bool ran = dlaa.Evaluate(frame, f.Pending());
+        Transition(l, { { dlaaOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, shaderRead }, { f.depth.Get(), anyShaderRead, D3D12_RESOURCE_STATE_DEPTH_WRITE },
+                        { motion.Get(), anyShaderRead, shaderRead }, { copy.Get(), anyShaderRead, shaderRead } });
         Remember(view);
         if (!ran) { dlaaError = "DLAA: the module refused the frame"; return false; }
         f.BackTo(target);
@@ -155,6 +159,7 @@ public:
     // frame of this method starts over.
     void ReleaseTargets(Retire& retire, uint64_t fence)
     {
+        dlaa.Retire(fence);
         retire.Add(std::move(copy), fence); retire.Add(std::move(motion), fence); retire.Add(std::move(dlaaOut), fence);
         for (auto& h : history) retire.Add(std::move(h), fence);
         retire.Add(std::move(srvHeap), fence);
