@@ -1,10 +1,12 @@
-// Unlimited view distance (gfx_unlimited_distance, docs/far-view.md): the three places client.dll ends what a view shows by
-// distance alone, rewritten in place. What the map's visibility (PVS) and the server's entity list hold is unchanged, and so is
-// the fog a map or Lua sets: only the far plane and the fade-outs by distance go.
+// Render distance (gfx_view_distance, docs/far-view.md): the three places client.dll ends what a view shows by distance alone,
+// rewritten in place. What the map's visibility (PVS) and the server's entity list hold is unchanged, and so is the fog a map or
+// Lua sets: the far plane moves out to the distance chosen and the fade-outs by distance go.
 //
 //   FarPlane        CViewRender::GetZFar (rva 2F3540, slot 28 of the view render vtable at 6F2710): the far plane of every
 //                   game view; stock it is the map's env_fog_controller farz, else r_mapextents * sqrt(3) (28377). The engine
-//                   builds the frustum, and so culls the world, from this value. The entry becomes "return FarZ".
+//                   builds the frustum, and so culls the world, from this value. The entry jumps to ZFarHook, which runs the
+//                   stock function (its first three instructions moved to a trampoline) and returns the larger of its value
+//                   and the distance chosen: a map's own far plane is never shortened. The distance changes without a write.
 //   StaticPropFade  CRendering3dView::UpdateRenderablesOpacity, inlined at 307CBE: the factor it passes to the engine's
 //                   IStaticPropMgrClient::ComputePropOpacity is -1 while cl_leveloverview is above 0, which the engine
 //                   (221A08, below) reads as "every static prop fully opaque": no distance fade (m_FadeMinDist/m_FadeMaxDist)
@@ -24,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 
 #include "engine/patch.h"
 
@@ -35,6 +38,26 @@ namespace farview
 constexpr float FarZ = 56755.84f;
 
 enum Part : unsigned { FarPlane = 1u, StaticPropFade = 2u, EntityFade = 4u, AllParts = 7u };
+
+// The distances the setting offers; gfx_view_distance holds the index. 0 is stock: nothing is written. `cost` colours the entry
+// in the video options as the anti-aliasing methods are (0 light to 3 heavy): every step out adds the draws of what it uncovers.
+struct DistanceStep { float units; const char* name; int cost; };
+inline constexpr DistanceStep Steps[] = {
+    { 0.0f, "Map default", 0 }, { 8000.0f, "8,000 units", 1 }, { 12000.0f, "12,000 units", 1 }, { 16000.0f, "16,000 units", 2 },
+    { 24000.0f, "24,000 units", 2 }, { 32000.0f, "32,000 units", 3 }, { FarZ, "Unlimited", 3 },
+};
+constexpr int StepCount = int(sizeof Steps / sizeof Steps[0]);
+
+// The far plane asked for (set from any thread, read by GetZFar on the game thread) and the stock GetZFar, through the trampoline.
+inline std::atomic<float> g_farZ{ 0.0f };
+using ZFarFn = float (*)(void* viewRender);
+inline ZFarFn g_stockZFar = nullptr;
+inline float ZFarHook(void* viewRender)
+{
+    const float stock = g_stockZFar(viewRender);
+    const float want = g_farZ.load(std::memory_order_relaxed);
+    return want > stock ? want : stock;
+}
 
 // client.dll, Dec 2026 build (sha256 405619a2...)
 constexpr enginepatch::FunctionSite ZFarFunction = { 0x2F3540, 0xEE, 0x48198282FB353D69ull };
@@ -49,8 +72,6 @@ constexpr size_t RvaPropOpaque = 0x221C57;
 inline const unsigned char PropOpaqueCode[] = { 0x41, 0xC6, 0x46, 0x3C, 0xFF };                    // mov byte [r14+3Ch],0FFh
 inline const unsigned char FadeOpaqueCode[] = { 0xB0, 0xFF };
 
-constexpr unsigned char FarZByte(int index) { return static_cast<unsigned char>((std::bit_cast<uint32_t>(FarZ) >> (8 * index)) & 0xFF); }
-
 struct Write
 {
     Part part;
@@ -60,10 +81,37 @@ struct Write
     size_t size;
 };
 
+// GetZFar's entry: sub rsp,38h; mov rax,[rip+7455BDh]; the first byte of mov rdx,[rax+78h] (2F354B), overwritten by
+// mov rax,ZFarHook; jmp rax. The trampoline runs the three instructions (the load from its absolute address) and goes on at 2F354F.
+constexpr size_t RvaZFarLoad = 0x2F3544, RvaZFarNext = 0x2F354B, RvaZFarResume = 0x2F354F, ZFarEntrySize = 12;
+inline const unsigned char ZFarEntry[ZFarEntrySize] = { 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x05, 0xBD, 0x55, 0x74, 0x00, 0x48 };
+inline unsigned char* g_trampoline = nullptr;   // one executable page for the process, never freed (a hook may be mid-call)
+
+inline void ZFarJump(unsigned char out[ZFarEntrySize])
+{
+    const uint64_t hook = reinterpret_cast<uint64_t>(&ZFarHook);
+    out[0] = 0x48; out[1] = 0xB8; memcpy(out + 2, &hook, 8); out[10] = 0xFF; out[11] = 0xE0;
+}
+
+// The trampoline for the GetZFar of the client.dll at `cl`; false when no executable page could be had.
+inline bool MakeTrampoline(unsigned char* cl)
+{
+    if (!g_trampoline) g_trampoline = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!g_trampoline) return false;
+    int32_t disp;
+    memcpy(&disp, cl + RvaZFarLoad + 3, 4);
+    const uint64_t loadFrom = reinterpret_cast<uint64_t>(cl + RvaZFarNext) + int64_t(disp), resume = reinterpret_cast<uint64_t>(cl + RvaZFarResume);
+    unsigned char* p = g_trampoline;
+    const unsigned char head[] = { 0x48, 0x83, 0xEC, 0x38, 0x48, 0xB8 };            // sub rsp,38h; mov rax,imm64
+    memcpy(p, head, sizeof head); p += sizeof head; memcpy(p, &loadFrom, 8); p += 8;
+    const unsigned char load[] = { 0x48, 0x8B, 0x00, 0x48, 0x8B, 0x50, 0x78, 0xFF, 0x25, 0, 0, 0, 0 };   // mov rax,[rax]; mov rdx,[rax+78h]; jmp [rip]
+    memcpy(p, load, sizeof load); p += sizeof load; memcpy(p, &resume, 8);
+    FlushInstructionCache(GetCurrentProcess(), g_trampoline, 64);
+    g_stockZFar = reinterpret_cast<ZFarFn>(g_trampoline);
+    return true;
+}
+
 inline constexpr Write Writes[] = {
-    // sub rsp,38h; mov rax,[rip+...] (first 3 bytes of 7)  ->  mov eax,FarZ; movd xmm0,eax; ret
-    { FarPlane, 0x2F3540, { 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x05, 0xBD, 0x55, 0x74 },
-      { 0xB8, FarZByte(0), FarZByte(1), FarZByte(2), FarZByte(3), 0x66, 0x0F, 0x6E, 0xC0, 0xC3 }, 10 },
     // jbe 307D24 (cl_leveloverview <= 0 keeps the zoom factor)  ->  nop; nop
     { StaticPropFade, 0x307D1A, { 0x76, 0x08 }, { 0x90, 0x90 }, 2 },
     // jne 20A098 (devshots)  ->  jmp 20A098; nop
@@ -92,6 +140,12 @@ inline const char* CheckEngine(const unsigned char* en)
 // Writes the parts asked for; false when a page could not be unprotected (the parts written before stay, Remove undoes them).
 inline bool Apply(unsigned char* cl, unsigned parts)
 {
+    if (parts & FarPlane)
+    {
+        unsigned char jump[ZFarEntrySize];
+        ZFarJump(jump);
+        if (!MakeTrampoline(cl) || !enginepatch::WriteCode(cl + ZFarFunction.rva, jump, ZFarEntrySize)) return false;
+    }
     for (const Write& w : Writes)
         if ((parts & w.part) && !enginepatch::WriteCode(cl + w.rva, w.replacement, w.size)) return false;
     return true;
@@ -100,6 +154,9 @@ inline bool Apply(unsigned char* cl, unsigned parts)
 // Puts back the original bytes of every part that is written.
 inline void Remove(unsigned char* cl, unsigned parts)
 {
+    unsigned char jump[ZFarEntrySize];
+    ZFarJump(jump);
+    if ((parts & FarPlane) && !memcmp(cl + ZFarFunction.rva, jump, ZFarEntrySize)) enginepatch::WriteCode(cl + ZFarFunction.rva, ZFarEntry, ZFarEntrySize);
     for (const Write& w : Writes)
         if ((parts & w.part) && !memcmp(cl + w.rva, w.replacement, w.size)) enginepatch::WriteCode(cl + w.rva, w.original, w.size);
 }

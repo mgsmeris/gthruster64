@@ -161,7 +161,7 @@ private:
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
     void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
     void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes);
-    bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int* lod) const;
+    bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t* passes, int* lod) const;
     std::shared_ptr<DecalList> decalListOf(void* handle) const;
     bool ensureDecalGeometry(HardwareModel& model, const void* studioHdr);
     bool ensureTriangleGeometry(HardwareModel& model, const void* studioHdr);

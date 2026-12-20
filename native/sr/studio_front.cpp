@@ -373,19 +373,22 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // Lit from the context (SetAmbientLightColors, SetLocalLights), as DrawModel: stock passes the context to its static
     // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
-    if (services_->farView && services_->farView() && !placeFarProp(info, modelToWorld, &args.lod)) return;
+    if (services_->farView && services_->farView() && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     drawer_->drawModel(context_, args, nullptr);
     flushUnframedDraws();
 }
 
-// gfx_unlimited_distance: false for a prop that covers less than a pixel in the current view; otherwise `*lod` is raised to the
-// far LOD (lod.h). The model, its decals and its shadows all come here with the same prop and view, so they agree on both.
-bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int* lod) const {
+// gfx_view_distance: false for a prop that covers less than a pixel in the current view; under kFarDetailPixels its decal and
+// shadow passes are taken out of `*passes` (false when nothing is left); otherwise `*lod` is raised to the far LOD (lod.h). The
+// model, its decals and its shadows all come here with the same prop and view, so they agree on the LOD.
+bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t* passes, int* lod) const {
     const float origin[3] = {modelToWorld[0][3], modelToWorld[1][3], modelToWorld[2][3]};
     const float unitSphereSize = services_->front->pixelWidthOfSphere(origin, 0.5f);
     const float radius = boundingRadius(*static_cast<const MdlHeader*>(info.studioHdr)) * largestScale(modelToWorld);
     if (coversLessThanOnePixel(unitSphereSize, radius)) return false;
+    if (coversLessThan(unitSphereSize, radius, kFarDetailPixels)) *passes &= ~uint32_t(kPassDecals | kPassShadows);
+    if (*passes == 0) return false;
     *lod = farModelLod(*static_cast<const StudioHardwareData*>(info.hardwareData), *lod, unitSphereSize);
     return true;
 }

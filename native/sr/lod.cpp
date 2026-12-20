@@ -29,5 +29,6 @@ int farModelLod(const StudioHardwareData& hardware, int requested, float unitSph
 }
 
 bool coversLessThanOnePixel(float unitSphereSize, float radius) { return radius * unitSphereSize < 1.0f; }
+bool coversLessThan(float unitSphereSize, float radius, float pixels) { return radius * unitSphereSize < pixels; }
 
 }   // namespace sr

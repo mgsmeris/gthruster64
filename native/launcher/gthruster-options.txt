@@ -92,10 +92,11 @@ gfx_soft_shadows=0
 gfx_hdr_tonemap=0
 # 32-bit float depth buffers with the near plane at 1 and the far plane at 0: coplanar and distant surfaces (decals, overlays, props on the ground) stop z-fighting
 gfx_reversed_z=0
-# the world, props and entities drawn as far as the map reaches: no far plane from the map's fog controller and no fade-out of
-# static props or entities by distance (the map's fog and visibility stay); with mod_studiorender far static props take lower
-# LODs and those under a pixel are skipped (docs/far-view.md)
-gfx_unlimited_distance=0
+# render distance, set in the game's Advanced video options: 0 the map's own, 1 to 5 at least 8,000 / 12,000 / 16,000 / 24,000 /
+# 32,000 units, 6 as far as the map reaches. Above 0 static props and entities no longer fade out by distance (the map's fog and
+# visibility stay); with mod_studiorender far static props take lower LODs, those under a pixel are skipped and their decals and
+# shadows go under 4 pixels (docs/far-view.md)
+gfx_view_distance=0
 # HDR10 output on a monitor Windows has HDR on for: the scene's highlights expanded to the monitor's peak, the interface at 200 nits;
 # SDR output elsewhere
 gfx_hdr_output=0

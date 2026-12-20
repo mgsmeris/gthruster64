@@ -5,7 +5,7 @@
 //   - The anti-aliasing list shows the renderer's methods (Sa12AaMethod*), each on a background coloured by its cost: green
 //     light, yellow moderate, orange noticeable, red heavy. The stock list stays on the page, hidden, at "None": the stock
 //     code still writes mat_antialias from it, and the renderer's method is set through its own call.
-//   - New rows below the stock ones: HDR output (only when the screen supports it), finer mip
+//   - New rows below the stock ones: HDR output (only when the screen supports it), render distance (farview::Steps), finer mip
 //     levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
 //     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
 //   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "farview.h"
 #include "launcher/launcher_core.h"
 #include "render/graphics_api.h"
 
@@ -133,6 +134,8 @@ struct Page {
     void* stockAaCombo = nullptr;
     void* aaCombo = nullptr;
     void* hdrCombo = nullptr;
+    void* distanceCombo = nullptr;   // render distance: farview::Steps, coloured by cost
+    int distanceItemIds[farview::StepCount] = {};
     void* switchCombos[kSwitchCount] = {};
     std::vector<AaChoice> aaChoices;
     std::vector<int> aaItemIds;
@@ -153,6 +156,7 @@ struct State {
     std::wstring optionsFile;
     bool reversedDepthRunning = false;   // as the device was made: the running value passed back on every quality change
     void (*log)(const char* format, ...) = nullptr;
+    void (*setViewDistance)(int step) = nullptr;   // the module's (gthruster64_dll.cpp), applied at once
     DialogFn origActivate = nullptr, origApplyChanges = nullptr, origResetData = nullptr;
     SchemeFn origMenuItemScheme = nullptr;
     Page page;
@@ -308,7 +312,7 @@ inline bool Extend(void* dialog)
     // The new rows: the two free cells beside the stock HDR list, then full rows under it.
     struct Cell { int x, comboY; };
     std::vector<Cell> cells = { { column[1], hdrY }, { column[2], hdrY } };
-    for (int row = 1; cells.size() < kSwitchCount + 1; row++)
+    for (int row = 1; cells.size() < kSwitchCount + 2; row++)
         for (int c = 0; c < 3; c++) cells.push_back({ column[c], hdrY + row * pitch });
     size_t cell = 0;
     char name[48];
@@ -328,6 +332,14 @@ inline bool Extend(void* dialog)
             place(page.hdrCombo, "G64HdrOutputLabel", "HDR output");
             page.hdrItemIds[0] = AddItem(page.hdrCombo, "#gameui_disabled", PackItem(0, kNoCost));
             page.hdrItemIds[1] = AddItem(page.hdrCombo, "#gameui_enabled", PackItem(1, kNoCost));
+        }
+    }
+    if (g_state.setViewDistance) {
+        page.distanceCombo = NewCombo(dialog, "G64ViewDistance");
+        if (page.distanceCombo) {
+            place(page.distanceCombo, "G64ViewDistanceLabel", "Render distance");
+            for (int i = 0; i < farview::StepCount; i++)
+                page.distanceItemIds[i] = AddItem(page.distanceCombo, farview::Steps[i].name, PackItem(i, farview::Steps[i].cost));
         }
     }
     for (size_t i = 0; i < kSwitchCount; i++) {
@@ -378,6 +390,11 @@ inline void ShowCurrent(Page& page)
     }
     if (current >= 0) ActivateItem(page.aaCombo, page.aaItemIds[current]);
     if (page.hdrCombo) ActivateItem(page.hdrCombo, page.hdrItemIds[graphics.hdrEnabled() ? 1 : 0]);
+    if (page.distanceCombo) {
+        const std::string value = gtl::ReadOptionValue(g_state.optionsFile, "gfx_view_distance");
+        int step = value.empty() ? (OptionOn(options, "gfx_unlimited_distance") ? farview::StepCount - 1 : 0) : atoi(value.c_str());
+        ActivateItem(page.distanceCombo, page.distanceItemIds[std::clamp(step, 0, farview::StepCount - 1)]);
+    }
     for (size_t i = 0; i < kSwitchCount; i++)
         if (page.switchCombos[i]) ActivateItem(page.switchCombos[i], page.switchItemIds[i][OptionOn(options, kSwitchRows[i].key) ? 1 : 0]);
 }
@@ -408,6 +425,13 @@ inline void ApplyPage(Page& page)
         const bool hdr = ActiveChoice(page.hdrCombo) == 1;
         graphics.setHdr(hdr);
         written.push_back({ "gfx_hdr_output", hdr });
+    }
+    if (page.distanceCombo) {
+        const int step = ActiveChoice(page.distanceCombo);
+        if (step >= 0 && step < farview::StepCount) {
+            gtl::WriteOptionValue(g_state.optionsFile, "gfx_view_distance", std::to_string(step));
+            g_state.setViewDistance(step);
+        }
     }
     const auto on = [&](const char* key) {
         for (size_t i = 0; i < kSwitchCount; i++)
@@ -496,7 +520,8 @@ inline void Remove()
 }
 
 // Any thread, once GameUI.dll and the renderer are loaded. `renderer` is g64render.dll; `optionsFile` the product's options.
-inline const char* Install(HMODULE gameUi, HMODULE renderer, const std::wstring& optionsFile, void (*log)(const char* format, ...))
+inline const char* Install(HMODULE gameUi, HMODULE renderer, const std::wstring& optionsFile, void (*log)(const char* format, ...),
+                           void (*setViewDistance)(int step))
 {
     auto ui = reinterpret_cast<unsigned char*>(gameUi);
     if (!ui || !renderer) return "GameUI.dll or g64render.dll is not loaded";
@@ -512,6 +537,7 @@ inline const char* Install(HMODULE gameUi, HMODULE renderer, const std::wstring&
     s.optionsFile = optionsFile;
     s.reversedDepthRunning = OptionOn(gtl::ReadOptions(optionsFile), "gfx_reversed_z");
     s.log = log;
+    s.setViewDistance = setViewDistance;
     s.origActivate = At<DialogFn>(RvaActivate);
     s.origApplyChanges = At<DialogFn>(RvaApplyChanges);
     s.origResetData = At<DialogFn>(RvaResetData);

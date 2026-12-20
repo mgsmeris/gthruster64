@@ -2040,31 +2040,35 @@ static void LogModelRefresh()
     refreshed = r; errors = e; visited = v; dropped = d; own = o;
 }
 
-// Unlimited view distance (farview.h): no far plane but the map's extent, no static prop or entity fade by distance.
+// Render distance (farview.h, gfx_view_distance): the far plane moved out to the distance chosen, no static prop or entity fade by
+// distance. Step 0 is stock and leaves client.dll as it is; the video options change the step while the game runs (gameui_video.h).
 static unsigned char* g_farViewAt;   // client base while written
 static unsigned g_farViewParts;
+static bool g_farViewRefused;        // the build is not the known one: not tried again
+static int g_farViewStep = -1;       // the step asked for; -1 until the options file was read
 static bool OptionOn(const char* key);
+static const std::unordered_map<std::string, char>* OptionsRead();
 
-// Tells the replacement studiorender that the far plane is gone, so its far-prop LODs apply (sr_main.cpp).
+// Tells the replacement studiorender that the far plane is moved out, so its far-prop LODs and skips apply (sr_main.cpp).
 static void SetFarViewState(bool installed)
 {
     const G64Core* core = g_core.load(std::memory_order_acquire);
     if (core && core->size >= offsetof(G64Core, SetPatchState) + sizeof core->SetPatchState) core->SetPatchState(G64_PATCH_FAR_VIEW, installed);
 }
-static void InstallFarViewOnce()   // game thread, between frames: no view is being set up
+static void RemoveFarView();
+static bool InstallFarView()
 {
-    static bool tried;
-    if (tried || !OptionOn("gfx_unlimited_distance")) return;
+    if (g_farViewAt) return true;
+    if (g_farViewRefused) return false;
     auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
-    if (!cl) return;   // client.dll comes with the first map: try again then
-    tried = true;
-    if (const char* why = farview::CheckClient(cl)) { Log("unlimited distance: not installed (%s)", why); return; }
+    if (!cl) return false;   // client.dll comes with the first map: tried again then
+    if (const char* why = farview::CheckClient(cl)) { g_farViewRefused = true; Log("render distance: not installed (%s)", why); return false; }
     unsigned parts = farview::AllParts;
     auto en = reinterpret_cast<const unsigned char*>(GetModuleHandleW(L"engine.dll"));
     if (const char* why = en ? farview::CheckEngine(en) : "engine.dll not loaded")
     {
         parts &= ~farview::StaticPropFade;
-        Log("unlimited distance: static props keep their fade (%s)", why);
+        Log("render distance: static props keep their fade (%s)", why);
     }
     g_farViewAt = cl;
     g_farViewParts = parts;
@@ -2072,12 +2076,39 @@ static void InstallFarViewOnce()   // game thread, between frames: no view is be
     {
         farview::Remove(cl, parts);
         g_farViewAt = nullptr;
-        Log("unlimited distance: not installed (could not unprotect client.dll's code)");
-        return;
+        g_farViewRefused = true;
+        Log("render distance: not installed (could not unprotect client.dll's code)");
+        return false;
     }
     SetFarViewState(true);
-    Log("unlimited distance: on (far plane %.0f units%s, entities without distance fade)", farview::FarZ,
-        (parts & farview::StaticPropFade) ? ", static props without distance fade" : "");
+    return true;
+}
+// Game thread, between frames or from the video options (vgui, not inside a view's setup).
+static void SetViewDistance(int step)
+{
+    step = (std::clamp)(step, 0, farview::StepCount - 1);
+    const bool changed = step != g_farViewStep;
+    g_farViewStep = step;
+    farview::g_farZ.store(farview::Steps[step].units);
+    if (step == 0) { RemoveFarView(); if (changed) Log("render distance: map default"); return; }
+    if (InstallFarView() && changed)
+        Log("render distance: %s (far plane at least %.0f units%s, entities without distance fade)", farview::Steps[step].name, farview::Steps[step].units,
+            (g_farViewParts & farview::StaticPropFade) ? ", static props without distance fade" : "");
+}
+static void InstallFarViewOnce()   // game thread, between frames: no view is being set up
+{
+    if (g_farViewStep < 0)
+    {
+        int step = 0;
+        if (auto* m = SafeMode() ? nullptr : OptionsRead())
+        {
+            auto it = m->find("gfx_view_distance");
+            if (it != m->end() && it->second >= '0' && it->second <= '9') step = it->second - '0';
+            else if (OptionOn("gfx_unlimited_distance")) step = farview::StepCount - 1;   // the older on/off switch
+        }
+        SetViewDistance(step);
+    }
+    else if (g_farViewStep > 0) SetViewDistance(g_farViewStep);   // client.dll may have come since
 }
 
 static void RemoveFarView()   // game thread, between frames
@@ -3387,7 +3418,7 @@ static void PatchVideoLabels()
     // The Advanced video options get the renderer's anti-aliasing methods and image quality switches (gameui_video.h).
     wchar_t options[MAX_PATH];
     swprintf_s(options, L"%sgthruster-options.txt", g_dir);
-    if (const char* why = gameui_video::Install(ui, GetModuleHandleW(L"g64render.dll"), options, Log)) Log("video options: stock (%s)", why);
+    if (const char* why = gameui_video::Install(ui, GetModuleHandleW(L"g64render.dll"), options, Log, SetViewDistance)) Log("video options: stock (%s)", why);
     else Log("video options: the Advanced dialog offers the renderer's settings");
 }
 // Rewrites the labels once, on a thread of its own (it waits for GameUI.dll). Two renderers can ask: the D3D12 shader

@@ -25,5 +25,9 @@ int farModelLod(const StudioHardwareData& hardware, int requested, float unitSph
 // The render context measures a sphere by two points a radius above and below its centre along the view's up vector, both at the
 // centre's view depth, so the measured height is linear in the radius: radius * unitSphereSize pixels.
 bool coversLessThanOnePixel(float unitSphereSize, float radius);
+// The same measure against `pixels`. A far prop's decals and its shadow are not drawn under kFarDetailPixels: a decal or a shadow on
+// a prop that small does not show, and each would be a draw of its own.
+constexpr float kFarDetailPixels = 4.0f;
+bool coversLessThan(float unitSphereSize, float radius, float pixels);
 
 }   // namespace sr

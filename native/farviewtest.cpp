@@ -89,17 +89,20 @@ static void TestSites()
     Check(cl[0x307D1A] == 0x90 && cl[0x307D1B] == 0x90, "the static prop branch is gone");
     Check(cl[0x209D5B] == 0xE9 && BranchTarget(cl, 0x209D5B, 1) == farview::RvaFadeOpaque, "the entity fade always returns 255");
 
-    // The new GetZFar, run: copied with its function's tail to an executable page (it ends in its own ret).
-    auto page = static_cast<unsigned char*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (page)
-    {
-        memcpy(page, cl + farview::ZFarFunction.rva, farview::ZFarFunction.size);
-        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
-        const float farZ = reinterpret_cast<float (*)()>(page)();
-        printf("    GetZFar returns %.2f\n", farZ);
-        Check(farZ == farview::FarZ, "GetZFar returns the map's longest line");
-        VirtualFree(page, 0, MEM_RELEASE);
-    }
+    uint64_t target = 0;
+    memcpy(&target, cl + farview::ZFarFunction.rva + 2, 8);
+    Check(cl[farview::ZFarFunction.rva] == 0x48 && cl[farview::ZFarFunction.rva + 1] == 0xB8 && target == reinterpret_cast<uint64_t>(&farview::ZFarHook),
+          "GetZFar jumps to the hook");
+    // The hook with a stand-in for the stock function: the larger of the map's far plane and the distance chosen.
+    const farview::ZFarFn trampoline = farview::g_stockZFar;
+    farview::g_stockZFar = [](void*) { return 20000.0f; };
+    farview::g_farZ = 0.0f;
+    Check(farview::ZFarHook(nullptr) == 20000.0f, "at the map's default the map's far plane stays");
+    farview::g_farZ = 12000.0f;
+    Check(farview::ZFarHook(nullptr) == 20000.0f, "a distance below the map's far plane does not shorten it");
+    farview::g_farZ = farview::FarZ;
+    Check(farview::ZFarHook(nullptr) == farview::FarZ, "a distance beyond it moves the far plane out");
+    farview::g_stockZFar = trampoline;
     farview::Remove(cl, farview::AllParts);
     Check(!farview::CheckClient(cl) && !memcmp(before.data(), cl + 0x200000, before.size()), "Remove puts every byte back");
 

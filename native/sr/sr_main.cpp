@@ -84,8 +84,8 @@ bool ExtensionServiceProvider::connect(sr::CreateInterfaceFn factory, sr::FrontS
         };
     }
     // The far LODs only make sense without the far plane and the distance fades, so they follow the patch gthruster64.dll
-    // reports installed, not the option alone.
-    if (productOptionOn("gfx_unlimited_distance") && core->size >= offsetof(G64Core, PatchState) + sizeof core->PatchState)
+    // reports installed (gfx_view_distance above the map's own, which can change while the game runs).
+    if (core->size >= offsetof(G64Core, PatchState) + sizeof core->PatchState)
         services->farView = [core] { return (core->PatchState() & G64_PATCH_FAR_VIEW) != 0; };
     services->mode = materialSystem_->front->recordsAsynchronously() ? sr::StudioDrawer::Mode::Parallel : sr::StudioDrawer::Mode::Inline;
     return true;
