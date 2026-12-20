@@ -97,12 +97,14 @@ private:
 
 // A default-heap buffer that can be rewritten: each rewrite of a buffer the GPU may still read
 // goes to a new buffer; retired ones are freed once their last frame's fence has passed. The
-// memory of a texture placed in a shared heap goes back to it then.
+// memory of a texture placed in a shared heap goes back to it then. Descriptor heaps whose views
+// the GPU may still read go the same way.
 class Retire
 {
 public:
     TextureHeaps* heaps = nullptr;
     void Add(ComPtr<ID3D12Resource> r, uint64_t fence, const Place& place = {}) { if (r) list.push_back({ std::move(r), fence, place }); }
+    void Add(ComPtr<ID3D12DescriptorHeap> h, uint64_t fence) { if (h) list.push_back({ std::move(h), fence, {} }); }
     void Collect(uint64_t completed)
     {
         while (!list.empty() && list.front().fence <= completed)
@@ -115,7 +117,7 @@ public:
     void Clear() { list.clear(); }
     uint64_t Newest() const { return list.empty() ? 0 : list.back().fence; }   // the tests' view
 private:
-    struct Item { ComPtr<ID3D12Resource> r; uint64_t fence; Place place; };
+    struct Item { ComPtr<IUnknown> object; uint64_t fence; Place place; };
     std::deque<Item> list;
 };
 

@@ -1,18 +1,55 @@
 // Image-quality options of the D3D12 shader API (gthruster-options.txt: gfx_aniso, gfx_aa,
-// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap, gfx_reversed_z). With all of them off
+// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap, gfx_reversed_z; the
+// anti-aliasing method also from the game's settings through Sa12SetAaMethod). With all of them off
 // nothing here runs and the renderer draws as the reference does. Included by draw.h; the settings
-// are applied by texture.h (samplers), aa.h, ssao.h and tonemap.h (passes over the finished scene),
-// sm3hlsl.h (shadow filtering), depth.h (depth convention) and shaderapi12.cpp (shadow map size).
+// are applied by texture.h (samplers), aa.h, msaa.h, taa.h, sharpen.h, ssao.h and tonemap.h (passes
+// over the finished scene), sm3hlsl.h (shadow filtering), depth.h (depth convention) and
+// shaderapi12.cpp (shadow map size).
 #pragma once
 #include <cstddef>
 #include <cstdint>
 
 namespace sa12
 {
+// The anti-aliasing methods, in the order the settings list them. The numbers are the C API's
+// (Sa12AaMethodName and the others), so a method keeps its number once it has one.
+enum class AaMethod : int
+{
+    None,
+    Msaa2x, Msaa4x, Msaa8x,     // the scene drawn into a multisampled target, resolved before the interface (msaa.h)
+    Smaa,                       // morphological edge smoothing of the finished scene (aa.h): gfx_aa
+    Taa,                        // temporal accumulation of jittered frames (taa.h)
+    Sharpen,                    // contrast-adaptive sharpening of the finished scene (sharpen.h)
+    Dlaa,                       // NVIDIA DLAA through a module loaded at run time (dlaa.h)
+    Count
+};
+
+struct AaMethodInfo
+{
+    const char* name;
+    int cost;           // on the graphics card: 0 light, 1 moderate, 2 heavy, 3 very heavy (sa12test SA12_BENCH)
+    uint32_t samples;   // samples per pixel of the scene's target: above 1 for the multisampled methods
+};
+inline const AaMethodInfo& InfoOf(AaMethod m)
+{
+    static constexpr AaMethodInfo methods[int(AaMethod::Count)] = {
+        { "None", 0, 1 },
+        { "MSAA 2x", 1, 2 }, { "MSAA 4x", 2, 4 }, { "MSAA 8x", 3, 8 },
+        { "SMAA", 0, 1 },
+        { "TAA", 1, 1 },
+        { "Sharpen (CAS)", 0, 1 },
+        { "DLAA", 2, 1 },
+    };
+    return methods[int(m) >= 0 && m < AaMethod::Count ? int(m) : 0];
+}
+inline bool IsMultisampled(AaMethod m) { return InfoOf(m).samples > 1; }
+// The methods that accumulate frames rendered with a sub-pixel offset of the scene's projection.
+inline bool IsTemporal(AaMethod m) { return m == AaMethod::Taa || m == AaMethod::Dlaa; }
+
 struct ImageQuality
 {
     bool aniso = false;         // gfx_aniso: material textures with mips are filtered anisotropically
-    bool antiAlias = false;     // gfx_aa: edge smoothing of the scene, before the interface (aa.h)
+    AaMethod aa = AaMethod::None;   // anti-aliasing of the scene, before the interface (gfx_aa: SMAA)
     bool mipBias = false;       // gfx_mip_bias: a sharper mip choice for material textures
     bool shadowRes = false;     // gfx_shadow_res: larger flashlight and projected texture shadow maps
     bool ssao = false;          // gfx_ssao: ambient occlusion from the scene's depth (ssao.h)
@@ -21,7 +58,9 @@ struct ImageQuality
     bool reversedZ = false;     // gfx_reversed_z: float depth buffers with 1 at the near plane (depth.h); read when the device is made
 
     // Whether a pass runs over the scene before the interface is drawn (shaderapi12.cpp: FinishScene).
-    bool ScenePasses() const { return antiAlias || ssao || hdrTonemap; }
+    bool ScenePasses() const { return aa != AaMethod::None || ssao || hdrTonemap; }
+    // Whether the scene's depth buffer must be readable by a shader.
+    bool ReadsDepth() const { return ssao || IsTemporal(aa); }
 };
 
 // The anisotropy level of gfx_aniso (the highest Direct3D 12 allows).

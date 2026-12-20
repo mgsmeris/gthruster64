@@ -4,6 +4,11 @@ LIBRARY g64render
 EXPORTS
     G64RenderCreateInterface
     G64RenderSetCvarSlot
+    Sa12AaMethodAvailable
+    Sa12AaMethodCost
+    Sa12AaMethodCount
+    Sa12AaMethodName
+    Sa12AaStats
     Sa12Audit
     Sa12ClassifyProjection
     Sa12ConstantBytes
@@ -18,6 +23,7 @@ EXPORTS
     Sa12DrawStats
     Sa12EngineMethods
     Sa12FrameStats
+    Sa12GetAaMethod
     Sa12Hash
     Sa12HdrCaptureScene
     Sa12HdrCompose
@@ -41,6 +47,7 @@ EXPORTS
     Sa12RunTonemap
     Sa12SamplerOf
     Sa12SceneEffectStats
+    Sa12SetAaMethod
     Sa12SetDataFolder
     Sa12SetGameRoot
     Sa12SetGpuFlex

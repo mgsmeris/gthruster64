@@ -13,7 +13,10 @@
 #include <vector>
 #include "aa.h"
 #include "depth.h"
+#include "msaa.h"
+#include "sharpen.h"
 #include "ssao.h"
+#include "taa.h"
 #include "tonemap.h"
 #include "quality.h"
 
@@ -41,6 +44,7 @@ struct Targets
     DXGI_FORMAT extraFormat[3] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
     int extraCount = 0;
     UINT width = 0, height = 0;
+    UINT samples = 1;                           // samples per pixel: above 1 for the multisampled scene (msaa.h)
     uint64_t key = 0;                           // changes when the targets change
 };
 
@@ -78,10 +82,14 @@ struct PipelineUse
     uint32_t clipMask, shadowMask;
     uint64_t format;                // the mesh's vertex format
     uint32_t rtf[4], dsf;           // DXGI_FORMAT
-    uint8_t staticLit, topology, cullCW, targets;
+    uint8_t staticLit, topology, cullCW;
+    uint8_t targets;                // colour targets in the low 4 bits; samples per pixel minus 1 in the high 4 (0 in older records)
     ff::Variant ff;                 // fixed function only
 };
 static_assert(std::is_trivially_copyable_v<PipelineUse>, "PipelineUse is copied as bytes");
+inline uint8_t PackTargets(int nrt, UINT samples) { return uint8_t((nrt & 15) | ((samples - 1) & 15) << 4); }
+inline int TargetCount(uint8_t targets) { return targets & 15; }
+inline UINT TargetSamples(uint8_t targets) { return UINT(targets >> 4) + 1; }
 
 // Moves the start of a vertex stream `offset` bytes into its buffer. A view never starts outside its resource (D3D12 does not allow it), so an
 // offset below zero or past the end is refused and the stream is left as it was.
@@ -170,10 +178,16 @@ public:
     // image-quality options (quality.h); with all of them off the renderer draws as the reference does
     ImageQuality quality;
     EdgeSmoother smoother;
+    SceneMultisampling msaa;
+    TemporalAntiAliasing taa;
+    Sharpener sharpener;
     AmbientOcclusion ssao;
     Tonemapper tonemapper;
     SceneProjection sceneProjection;      // of the latest scene draw to the back buffer (ShaderApi::TrackSceneBoundary)
     float viewModelDepth = 0.0f;          // the end of the depth range the view model was drawn in this frame; 0: none
+    TemporalView sceneView;               // the temporal methods' view of this frame's scene (ShaderApi::TrackSceneBoundary)
+    // bumps when the back buffer's draws move between the multisampled targets and the back buffer: targets are looked up again
+    uint64_t sceneTargetsVersion = 0;
     // the self-test's check: every draw's constant buffers compared with the register file
     bool verifyConstants = false;
     uint64_t verifyChecked = 0, verifyBad = 0;
@@ -293,6 +307,7 @@ public:
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
+        msaa.Release(); taa.Release(); sharpener.Release();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
 
@@ -480,11 +495,12 @@ public:
     static uint32_t AlphaFunc(const Snapshot& s) { return s.alphaTest && s.alphaFunc != SHADER_ALPHAFUNC_ALWAYS ? uint32_t(s.alphaFunc) + 1 : 0; }
     // The cache key of a pipeline (rtf: four formats, unused ones unknown).
     static uint64_t PipelineKey(uint64_t snapHash, const Compiled* vs, const Compiled* ps, uint64_t layout, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt,
-                                bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
+                                bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf, UINT samples = 1)
     {
         uint64_t key = Mix(Mix(Mix(snapHash, vs->id), Mix(ps ? ps->id : 0x5A5A5A5Aull, layout)),
                            (uint64_t(tt) << 40) ^ (uint64_t(cullCW) << 32) ^ (uint64_t(rtf[0]) << 16) ^ uint64_t(dsf));
         if (nrt > 1) key = Mix(key, uint64_t(rtf[1]) | uint64_t(rtf[2]) << 16 | uint64_t(rtf[3]) << 32 | uint64_t(nrt) << 48);
+        if (samples > 1) key = Mix(key, 0x4D53414100000000ull | samples);
         return key;
     }
 
@@ -578,7 +594,8 @@ public:
         int nrt = rtf[0] != DXGI_FORMAT_UNKNOWN ? 1 : 0;
         if (nrt && st.rt) for (int k = 0; k < st.rt->extraCount; k++) rtf[nrt++] = st.rt->extraFormat[k];
         DXGI_FORMAT dsf = st.rt ? st.rt->dsvFormat : frame->DepthFormat();
-        uint64_t key = PipelineKey(st.snapHash, vs, ps, L->hash, tt, st.cullCW, rtf, nrt, dsf);
+        const UINT samples = st.rt ? st.rt->samples : 1;
+        uint64_t key = PipelineKey(st.snapHash, vs, ps, L->hash, tt, st.cullCW, rtf, nrt, dsf, samples);
         auto use = [&]
         {
             PipelineUse u;
@@ -586,7 +603,7 @@ public:
             u.s = s; u.s.alphaRef = 0; u.s.stencilRef = 0;
             if (fixedFunction) u.ff = v;
             else { u.vsIndex = st.vsIndex; u.psIndex = ps ? st.psIndex : 0; u.clipMask = st.clipMask; u.shadowMask = shadowMask; }
-            u.format = vm->format; u.staticLit = staticLit; u.topology = uint8_t(tt); u.cullCW = st.cullCW; u.targets = uint8_t(nrt);
+            u.format = vm->format; u.staticLit = staticLit; u.topology = uint8_t(tt); u.cullCW = st.cullCW; u.targets = PackTargets(nrt, samples);
             for (int k = 0; k < nrt; k++) u.rtf[k] = uint32_t(rtf[k]);
             u.dsf = uint32_t(dsf);
             return u;
@@ -607,7 +624,7 @@ public:
                 if (a == PipelineSource::Pending) { pipelineWaits++; return; }
                 if (a == PipelineSource::Ready) pipelinesReady++;
             }
-            if (a == PipelineSource::MakeIt) made = MakePipeline(s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf);
+            if (a == PipelineSource::MakeIt) made = MakePipeline(s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf, samples);
             at = psos.emplace(key, Pso{ std::move(made), 0 }).first;
         }
         ID3D12PipelineState* pso = at->second.p.Get();
@@ -694,26 +711,50 @@ public:
         return done;
     }
 
-    // The passes over the finished scene that are on, in this order: ambient occlusion (from the
-    // depth buffer, so before anything clears it), the HDR curve on the picture occlusion darkened,
-    // and edge smoothing of the result. `hdr`: the map has HDR lighting. Their own bindings replace
-    // the draw path's. A pass that fails stays off; the caller reads its error.
+    // The passes over the finished scene that are on, in this order: the multisampled scene resolved
+    // into the back buffer and the frame's depth buffer, ambient occlusion (from the depth buffer, so
+    // before anything clears it), the HDR curve on the picture occlusion darkened, and the
+    // anti-aliasing method's pass over the result. `hdr`: the map has HDR lighting. Their own bindings
+    // replace the draw path's. A pass that fails stays off; the caller reads its error.
     void FinishScene(bool hdr)
     {
+        EndMultisampling();
         if (quality.ssao && frame->depthReadable)
             ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), frame->DepthReadFormat(), D3D12_RESOURCE_STATE_DEPTH_WRITE }, viewModelDepth, frame->reversedDepth);
         if (quality.hdrTonemap && hdr) tonemapper.Apply(*frame, retire);
-        if (quality.antiAlias) smoother.Apply(*frame, retire);
+        sceneView.viewModelDepth = viewModelDepth;
+        switch (quality.aa)
+        {
+        case AaMethod::Smaa: smoother.Apply(*frame, retire); break;
+        case AaMethod::Taa: taa.Apply(*frame, retire, sceneView); break;
+        case AaMethod::Sharpen: sharpener.Apply(*frame, retire); break;
+        case AaMethod::Dlaa: taa.ApplyDlaa(*frame, retire, sceneView); break;
+        default: break;
+        }
         generation = ~0ull;
+    }
+    // The back buffer's draws go to the back buffer again, the multisampled scene resolved into it (msaa.h).
+    void EndMultisampling()
+    {
+        if (!msaa.Active()) return;
+        msaa.Finish(*frame);
+        sceneTargetsVersion++;
+        generation = ~0ull;
+    }
+    // A copy or read of the back buffer within the multisampled scene: what is drawn so far is resolved into it.
+    void ResolveScene()
+    {
+        if (msaa.Active()) msaa.ResolveColor(*frame);
     }
 
     // A scaled or format-converting copy: one triangle sampling src's rect into dst's rect.
     // The caller puts src in a shader resource state and dst in the render target state.
+    // dstSamples: samples per pixel of dst (the multisampled scene, msaa.h).
     bool Blit(ID3D12Resource* src, DXGI_FORMAT srcFormat, UINT srcW, UINT srcH, const RECT& sr,
-              D3D12_CPU_DESCRIPTOR_HANDLE dst, DXGI_FORMAT dstFormat, const RECT& dr, bool linear)
+              D3D12_CPU_DESCRIPTOR_HANDLE dst, DXGI_FORMAT dstFormat, const RECT& dr, bool linear, UINT dstSamples = 1)
     {
         if (!blitRoot && !MakeBlit()) return false;
-        ID3D12PipelineState* pso = BlitPipeline(dstFormat);
+        ID3D12PipelineState* pso = BlitPipeline(dstFormat, dstSamples);
         if (!pso) return false;
         UINT ringStart = SrvBlit + SrvBlitPerFrame * frame->slot;
         if (blitCursor < ringStart || blitCursor >= ringStart + SrvBlitPerFrame) blitCursor = ringStart;
@@ -752,9 +793,9 @@ private:
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeRoot = nullptr;
     ComPtr<ID3D12Resource> readback;
 
-    ID3D12PipelineState* BlitPipeline(DXGI_FORMAT dstFormat)
+    ID3D12PipelineState* BlitPipeline(DXGI_FORMAT dstFormat, UINT samples = 1)
     {
-        ComPtr<ID3D12PipelineState>& pso = blitPsos[dstFormat];
+        ComPtr<ID3D12PipelineState>& pso = blitPsos[int(dstFormat) | int(samples) << 16];
         if (!pso)
         {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
@@ -764,7 +805,7 @@ private:
             pd.SampleMask = ~0u;
             pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
             pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            pd.NumRenderTargets = 1; pd.RTVFormats[0] = dstFormat; pd.SampleDesc.Count = 1;
+            pd.NumRenderTargets = 1; pd.RTVFormats[0] = dstFormat; pd.SampleDesc.Count = samples;
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) lastError = "blit pipeline not made";
         }
         return pso.Get();
@@ -940,7 +981,8 @@ public:
     }
     // The description of a pipeline; d is zeroed by the caller (its bytes are hashed, warmup.h).
     static void Describe(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3D12RootSignature* rootSignature, const Snapshot& s, const Compiled* vs, const Compiled* ps,
-        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
+        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf,
+        UINT samples = 1)
     {
         d.pRootSignature = rootSignature;
         d.VS = { vs->code.data(), vs->code.size() };
@@ -976,7 +1018,7 @@ public:
         for (int k = 0; k < nrt; k++) d.RTVFormats[k] = rtf[k];
         d.DSVFormat = dsf;
         if (dsf == DXGI_FORMAT_UNKNOWN) { ds.DepthEnable = FALSE; ds.StencilEnable = FALSE; }
-        d.SampleDesc.Count = 1;
+        d.SampleDesc.Count = samples;
     }
     // The blit's shaders and its pipelines for the usual targets, ahead of the first copy.
     void PrepareBlits()
@@ -987,10 +1029,10 @@ public:
 
 private:
     ComPtr<ID3D12PipelineState> MakePipeline(const Snapshot& s, const Compiled* vs, const Compiled* ps,
-        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf)
+        const D3D12_INPUT_ELEMENT_DESC* il, int nil, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf, UINT samples)
     {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-        Describe(d, root.Get(), s, vs, ps, il, nil, tt, cullCW, rtf, nrt, dsf);
+        Describe(d, root.Get(), s, vs, ps, il, nil, tt, cullCW, rtf, nrt, dsf, samples);
         ComPtr<ID3D12PipelineState> p;
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         HRESULT hr = dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p));

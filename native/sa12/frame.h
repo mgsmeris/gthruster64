@@ -232,6 +232,16 @@ public:
 
     void BackTo(D3D12_RESOURCE_STATES s) { ToState(s); }
 
+    // The depth buffer made again as wantReadableDepth now asks (an anti-aliasing method that reads it was
+    // chosen), between frames. The GPU is waited for, as for a mode change: the old buffer and its view are
+    // in the frames in flight. Its contents are not kept; a frame clears its depth before the scene.
+    const char* RemakeDepth()
+    {
+        Idle();
+        depth.Reset();
+        return MakeDepth();
+    }
+
     // Waits until the GPU has finished everything recorded. What is recorded is submitted first: its
     // fence value (Pending) must not pass while the list still has to run.
     void Idle()
@@ -301,12 +311,13 @@ private:
         buffersMade++;
         return nullptr;
     }
-    const char* DepthBuffer(UINT w, UINT h)
+    const char* DepthBuffer(UINT, UINT) { return MakeDepth(); }   // at the buffers' size (width, height)
+    const char* MakeDepth()
     {
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
         D3D12_RESOURCE_DESC rd{};
         const DXGI_FORMAT dsvFormat = DepthFormat();
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = width; rd.Height = height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = dsvFormat; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         D3D12_CLEAR_VALUE cv{}; cv.Format = rd.Format; cv.DepthStencil.Depth = ToBufferDepth(StockFarDepth, reversedDepth);
         if (wantReadableDepth) rd.Format = reversedDepth ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;

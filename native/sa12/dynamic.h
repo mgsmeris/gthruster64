@@ -235,9 +235,21 @@ public:
     // gfx_reversed_z (depth.h): the projection the vertex position goes through. Clip depth z becomes w - z, so the near plane
     // lands on 1 and the far plane on 0; the game's matrices and the depth rows the shaders use (VsViewProjRow3) stay as set.
     bool reversedZ = false;
+    // The temporal anti-aliasing (taa.h): a sub-pixel offset of the scene's perspective projections, in clip space
+    // (2 / width per pixel to the right, -2 / height per pixel down); 0 0 when none. The game's matrices stay as set.
+    float jitter[2] = { 0, 0 };
+    void SetJitter(float x, float y)
+    {
+        if (jitter[0] == x && jitter[1] == y) return;
+        jitter[0] = x; jitter[1] = y;
+        changed[Projection] = true;
+    }
     M4 ShaderProjection() const
     {
         M4 p = Projection_();
+        // only perspective projections: the interface and the full-screen passes stay on the pixel grid
+        if ((jitter[0] != 0 || jitter[1] != 0) && p.m[2][3] != 0)
+            for (auto& row : p.m) { row[0] += jitter[0] * row[3]; row[1] += jitter[1] * row[3]; }
         if (reversedZ) for (auto& row : p.m) row[2] = row[3] - row[2];
         return p;
     }
