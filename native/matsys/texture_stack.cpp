@@ -23,7 +23,6 @@ struct TextureStack::Impl {
     g64tex::GpuUploader uploader;
     std::unique_ptr<g64tex::TextureSystem> system;
     std::unique_ptr<StreamingTextureServices> services;
-    uint64_t frame = 0;
 };
 
 TextureStack::TextureStack(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -112,8 +111,7 @@ size_t TextureStack::textureCount() const {
 bool TextureStack::settle(uint32_t timeoutMs) { return impl_->system->waitForIdle(timeoutMs); }
 
 void TextureStack::beginFrame() {
-    impl_->system->beginFrame(++impl_->frame);
-    impl_->system->pump();
+    impl_->system->beginFrame(impl_->system->frame() + 1);
 }
 
 void TextureStack::releaseUnusedHandles() { impl_->services->releaseUnusedHandles(); }

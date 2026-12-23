@@ -45,6 +45,7 @@ public:
     void onBackBufferResized(int width, int height);
 
     // ---- frame work (game thread)
+    // Starts frame `frame` (a lower number than the current one keeps the current one), resumes deferred mips and pumps.
     void beginFrame(uint64_t frame);
     // Applies finished uploads and frees dead textures. Cheap when idle.
     void pump();
@@ -116,6 +117,7 @@ private:
     G64Priority priorityFor(const Texture& texture) const;
     bool createFileResources(Texture& texture);
     bool createRenderTargetResources(Texture& texture, int width, int height);
+    void resumeDeferred();
     void sweep();
     void freeRetired();
     void log(const char* format, ...) const;

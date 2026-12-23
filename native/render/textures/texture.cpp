@@ -411,8 +411,15 @@ void TextureSystem::stepMip(Texture& texture, int mip) {
 
 // ============================================================ frame work
 
+// The frame number only moves forward: bound marks and the grace checks compare against it.
 void TextureSystem::beginFrame(uint64_t frame) {
-    frame_.store(frame, std::memory_order_relaxed);
+    if (frame > frame_.load(std::memory_order_relaxed)) frame_.store(frame, std::memory_order_relaxed);
+    resumeDeferred();
+    pump();
+}
+
+// Starts a new upload budget and resubmits the mips it deferred.
+void TextureSystem::resumeDeferred() {
     frameBytes_.store(0, std::memory_order_relaxed);
     std::vector<Deferred> resume;
     {
@@ -425,7 +432,6 @@ void TextureSystem::beginFrame(uint64_t frame) {
         item.texture->job_ = {this, item.texture, StepMip, item.mip};
         config_.core->Submit(&TextureSystem::runJob, &item.texture->job_, priorityFor(*item.texture), nullptr);
     }
-    pump();
 }
 
 void TextureSystem::pump() {
@@ -571,8 +577,10 @@ void TextureSystem::freeRetired() {
 
 bool TextureSystem::waitForIdle(uint32_t timeoutMs) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    // Pumps without starting a frame: the frame number belongs to the game's frames, and the bound marks compare against it.
     for (;;) {
-        beginFrame(frame_.load() + 1);
+        resumeDeferred();
+        pump();
         bool publicationsDone;
         {
             std::lock_guard<std::mutex> lock(publicationMutex_);
