@@ -1097,6 +1097,88 @@ static void TuneScheduling()
     Log("scheduling: power throttling off %s, game thread priority %d", a ? "ok" : "failed", GetThreadPriority(GetCurrentThread()));
 }
 
+// The game thread and the render thread pass the frame between them every frame (command buffers, the queue, the
+// constants), so they run best on cores that share a last-level cache and, on hybrid CPUs, on the performance cores.
+// Windows places threads without knowing that pair. Once the render thread's id is known both get CPU sets (a preference
+// the scheduler keeps; every other thread, the workers included, stays free):
+//  - CPUs with more than one efficiency class (Intel hybrid): the cores of the highest class;
+//  - CPUs with more than one L3 cache (AMD Zen 2 CCXs, several CCDs): the cores of the L3 the game thread is on now;
+//  - otherwise nothing is set.
+// MMCSS ("Games") is not used: its boost lifts a thread above every other thread of the game, which on CPUs with few cores
+// can starve the render and worker threads, and no measurement showed a gain.
+static std::vector<ULONG> CriticalCpuSets(const char*& why)
+{
+    std::vector<ULONG> out;
+    ULONG size = 0;
+    GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+    std::vector<unsigned char> buffer(size);
+    if (!size || !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), size, &size, GetCurrentProcess(), 0))
+    { why = "no CPU set information"; return out; }
+    struct Set { ULONG id; BYTE group, index, efficiency; };
+    std::vector<Set> sets;
+    BYTE lowest = 255, highest = 0;
+    for (ULONG at = 0; at < size;)
+    {
+        auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data() + at);
+        if (!info->Size) break;
+        if (info->Type == CpuSetInformation)
+        {
+            const auto& c = info->CpuSet;
+            sets.push_back({ c.Id, BYTE(c.Group), c.LogicalProcessorIndex, c.EfficiencyClass });
+            lowest = (std::min)(lowest, c.EfficiencyClass); highest = (std::max)(highest, c.EfficiencyClass);
+        }
+        at += info->Size;
+    }
+    if (sets.empty()) { why = "no CPU sets"; return out; }
+    if (highest != lowest)
+    {
+        for (const Set& s : sets) if (s.efficiency == highest) out.push_back(s.id);
+        why = "performance cores";
+        return out;
+    }
+    // L3 caches and the processors each serves
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &bytes);
+    std::vector<unsigned char> caches(bytes);
+    if (!bytes || !GetLogicalProcessorInformationEx(RelationCache, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(caches.data()), &bytes))
+    { why = "no cache information"; return out; }
+    std::vector<GROUP_AFFINITY> l3;
+    for (DWORD at = 0; at < bytes;)
+    {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(caches.data() + at);
+        if (info->Relationship == RelationCache && info->Cache.Level == 3) l3.push_back(info->Cache.GroupMask);
+        at += info->Size;
+    }
+    if (l3.size() < 2) { why = "one last-level cache, every core alike"; return out; }
+    PROCESSOR_NUMBER now{};
+    GetCurrentProcessorNumberEx(&now);
+    for (const GROUP_AFFINITY& mask : l3)
+    {
+        if (mask.Group != now.Group || !(mask.Mask & (KAFFINITY(1) << now.Number))) continue;
+        for (const Set& s : sets) if (s.group == mask.Group && (mask.Mask & (KAFFINITY(1) << s.index))) out.push_back(s.id);
+        why = "the game thread's L3 cache";
+        return out;
+    }
+    why = "the game thread's core not found in an L3 cache";
+    return out;
+}
+// Game thread: the game thread and the render thread `renderTid` get the cores chosen above.
+static void PlaceCriticalThreads(DWORD renderTid)
+{
+    const char* why = "";
+    const std::vector<ULONG> sets = CriticalCpuSets(why);
+    if (sets.empty()) { Log("scheduling: game and render threads left to Windows (%s)", why); return; }
+    const BOOL game = SetThreadSelectedCpuSets(GetCurrentThread(), sets.data(), ULONG(sets.size()));
+    BOOL render = FALSE;
+    if (HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, renderTid))
+    {
+        render = SetThreadSelectedCpuSets(h, sets.data(), ULONG(sets.size()));
+        CloseHandle(h);
+    }
+    Log("scheduling: game and render threads on %zu logical processors (%s): game %s, render %s", sets.size(), why,
+        game ? "set" : "failed", render ? "set" : "failed");
+}
+
 // The engine's job pool (vstdlib g_pThreadPool) sizes itself in CThreadPool::Start
 // (rva 7B80): logical processors minus one, cut to 3 workers unless -threads is given.
 // Report the live count so the limit is measured before anything changes it. The pool's
@@ -1486,6 +1568,7 @@ static bool OurQueueFrame(telemetry::Frame& r)
         profiler::SetRenderThreadSource(QueueRenderThread);
         TelemetryFlags(telemetry::FlagRenderThread, true);
         Log("telemetry: the profile samples the render thread (%lu) too", tid);
+        PlaceCriticalThreads(tid);
     }
     r.renderWaitMs = float(double(waitNs - lastWaitNs) / 1e6);
     r.renderBusyMs = float(double(busyNs - lastBusyNs) / 1e6);
