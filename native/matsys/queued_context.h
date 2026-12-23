@@ -86,6 +86,26 @@ public:
     // result to the caller, who takes its own references on both objects. False when the material is not ready: its draws are skipped.
     bool prepareBind(Material& material, void* proxyData, PreparedBind* prepared);
 
+    // The view being recorded, for the occluder depth (docs/hiz-occlusion.md). Whether it is the scene's: the back buffer and its
+    // depth, the whole viewport, a perspective projection whose depth follows the distance alone (no oblique near plane), the full
+    // depth range (the view model draws into the front tenth) and no clip plane (reflections and refractions).
+    bool recordsSceneView() const;
+    // Clears of the back buffer's depth so far: a scene view starts with one.
+    uint64_t sceneDepthClears() const { return sceneDepthClears_; }
+    // Which of the frame's scene views is being recorded: its clears of the back buffer's depth so far in this frame (the 3D
+    // skybox's view is 1 and the main view's 2 on a map with a skybox).
+    uint32_t sceneViewInFrame() const { return static_cast<uint32_t>(sceneDepthClears_ - frameStartDepthClears_); }
+    // The matrices as the render thread's shader API will have them (Direct3D layout).
+    const sa12::Transforms& transforms() const { return transforms_; }
+    // Called when the model matrix is set to anything but the identity, before the command that sets it: the world is drawn with
+    // the identity, the brush entities (doors, lifts, trains) after it each with their own, so the first such call of a scene view
+    // is where its world ends (docs/hiz-occlusion.md). The studio services mark the occluder capture there.
+    using WorldEndHook = void (*)(void* user, QueuedRenderContext& context);
+    void setWorldEndHook(WorldEndHook hook, void* user) {
+        worldEndHook_ = hook;
+        worldEndUser_ = user;
+    }
+
     void BeginRender() override;
     void EndRender() override;
     void Flush(bool flushHardware) override;
@@ -290,6 +310,8 @@ private:
     friend class QueuedMesh;
 
     void unsupported(const char* name);
+    void countDepthClear(bool depth);
+    void modelMatrixSet();
     // Appends a call of RenderContext, with its arguments, to the frame buffer.
     template <class Result, class... Parameters, class... Arguments>
     void record(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments);
@@ -319,6 +341,12 @@ private:
     sa12::Transforms transforms_;
     RenderTargetStack targets_;
     int backWidth_, backHeight_;
+    uint64_t sceneDepthClears_ = 0;
+    uint64_t frameStartDepthClears_ = 0;
+    bool fullDepthRange_ = true;       // DepthRange(0, 1)
+    int customClipPlanes_ = 0;         // pushed and not popped
+    WorldEndHook worldEndHook_ = nullptr;
+    void* worldEndUser_ = nullptr;
 
     bool dynamicBuffered_ = true;
     // BeginBatch / BindBatch: the index mesh and the vertex mesh and material the batch was bound with (game thread).

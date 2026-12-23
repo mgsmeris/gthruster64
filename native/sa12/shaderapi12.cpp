@@ -818,6 +818,7 @@ static std::wstring DataFolder() { return g_dataFolder.empty() ? ShaderManager::
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
 static bool g_instancing = false;         // shaderapi_instanced_props (docs/instanced-props.md)
+static std::atomic<bool> g_occlusion{ false };   // shaderapi_occluded_props (docs/hiz-occlusion.md); read by the game thread
 static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
@@ -884,7 +885,7 @@ public:
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
-        frame.wantReadableDepth = g_quality.ReadsDepth();
+        frame.wantReadableDepth = g_quality.ReadsDepth() || g_occlusion;
         frame.reversedDepth = g_quality.reversedZ;
         if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
         {
@@ -904,6 +905,7 @@ public:
         render.log = Say;
         render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
         render.instancing = g_instancing;
+        render.occlusion = g_occlusion;
         render.quality = g_quality;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
@@ -1026,7 +1028,8 @@ public:
     bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
     // The frame slot Present has freed is free for the parallel runs' workers too (shaderapi12.cpp, after the recorders).
     void StartRecordersFrame();
-    bool TracksScene() const { return render.quality.ScenePasses() || frame.hdr.Active(); }
+    // The occluder depth needs the scene's end too: a model drawn after it (a model panel of the interface) captures nothing.
+    bool TracksScene() const { return render.quality.ScenePasses() || frame.hdr.Active() || render.occlusion; }
     void FinishScene()
     {
         sceneFinished = true;
@@ -1100,7 +1103,7 @@ public:
         if (m == AaMethod::Dlaa) render.taa.ClearDlaaError();
         render.quality.aa = m;
         // a buffer no method reads any more stays readable until the next mode change makes it as the reference does
-        frame.wantReadableDepth = render.quality.ReadsDepth();
+        frame.wantReadableDepth = render.quality.ReadsDepth() || render.occlusion;
         if (frame.wantReadableDepth && !frame.depthReadable) frame.RemakeDepth();
         Say("shaderapi12: anti-aliasing: %s", InfoOf(m).name);
     }
@@ -3826,6 +3829,61 @@ extern "C" void Sa12SetInstancing(bool on)
     if (sa12::s_dev.render.dev) sa12::s_dev.render.SetInstancing(on);
     else sa12::s_dev.render.instancing = on;
 }
+// shaderapi_occluded_props (docs/hiz-occlusion.md): the main view's world depth is captured for the game thread's occlusion test of
+// static props. Applied to the device made next and the current one; the current one's depth buffer is made readable when it is not
+// (taken at the start of a later frame, as for an anti-aliasing method that reads it).
+extern "C" void Sa12SetOccludedProps(bool on)
+{
+    sa12::ApiLock lock;
+    sa12::Device& d = sa12::s_dev;
+    sa12::g_occlusion = on;
+    d.render.occlusion = on;
+    if (on) d.render.occluders.ClearError();
+    d.frame.wantReadableDepth = d.frame.wantReadableDepth || on;
+    if (d.frame.dev && d.frame.wantReadableDepth && !d.frame.depthReadable) d.frame.RemakeDepth();
+}
+// Any thread: whether the option is on, for the material system's studio services.
+extern "C" bool Sa12OccludedProps() { return sa12::g_occlusion; }
+// Render thread, at the first model of a scene view (the studio services' mark): the depth drawn so far into the scene's targets
+// captured as the occluders of scene view `sceneView` of game frame `frame`, drawn with `view` and `projection` (the game's,
+// Direct3D layout). Nothing
+// once the scene has ended (a model panel of the interface), or when the scene's depth cannot be read.
+extern "C" void Sa12CaptureOccluderDepth(const float view[16], const float projection[16], uint64_t frame, uint32_t sceneView)
+{
+    using namespace sa12;
+    ApiLock lock;
+    Device& d = s_dev;
+    if (InRun() || !d.render.occlusion || !d.frame.dev || d.sceneFinished) return;
+    if (s_api.rtColor != SHADER_RENDERTARGET_BACKBUFFER || s_api.rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) return;
+    OccluderDepth::Source source{};
+    if (d.render.msaa.Active()) source = { d.render.msaa.Depth(), d.frame.DepthReadFormat(), d.render.msaa.Samples() };
+    else if (d.frame.depthReadable) source = { d.frame.depth.Get(), d.frame.DepthReadFormat(), 1 };
+    else return;
+    d.render.ReleaseHeld();
+    d.render.occluders.Capture(d.frame, d.render.retire, source, view, projection, frame, sceneView);
+    d.render.generation = ~0ull;    // the next draw sets its own root signature, heaps and targets again
+    if (!d.render.occluders.Error().empty())
+    {
+        Say("shaderapi12: %s; occluded props are off", d.render.occluders.Error().c_str());
+        d.render.occlusion = false;
+        g_occlusion = false;
+    }
+}
+// The captures recorded so far, and those of them over the multisampled scene (the tests' view).
+extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples)
+{
+    sa12::ApiLock lock;
+    *recorded = sa12::s_dev.render.occluders.recorded;
+    *fromSamples = sa12::s_dev.render.occluders.fromSamples;
+}
+// Game thread: the newest capture the GPU finished, or false before the first. Its texels stay valid until the next call.
+extern "C" bool Sa12TakeOccluderDepth(occlusion::Capture* out)
+{
+    const occlusion::Capture* c = sa12::s_dev.render.occluders.Take();
+    if (!c) return false;
+    *out = *c;
+    return true;
+}
 // The draws that follow are static props' model passes (sr's draw requests, through the studio services), which may be drawn
 // grouped; off after each prop's. Called on the thread that draws them: a parallel run's worker marks its own renderer.
 extern "C" void Sa12GroupDraws(bool on)
@@ -3862,7 +3920,7 @@ extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes
     const AaMethod current = d.render.quality.aa;
     sa12::g_quality = { chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
     // a temporal method keeps reading the depth buffer while it runs
-    d.frame.wantReadableDepth = sa12::g_quality.ReadsDepth() || sa12::IsTemporal(current);
+    d.frame.wantReadableDepth = sa12::g_quality.ReadsDepth() || sa12::IsTemporal(current) || d.render.occlusion;
     d.render.quality = sa12::g_quality;
     d.render.quality.aa = current;                   // the method changes between frames (Device::UseAaMethod)
     if (aaChanged && d.frame.dev) d.aaRequest = int(chosen);

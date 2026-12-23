@@ -23,11 +23,13 @@ if /i "%1"=="testexe" set BUILDTEST=1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp fs\io.cpp fs\report.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp %GAMESDK_OBJECTS% /Feobj\matsystemtest.exe /link /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib user32.lib || exit /b 1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Isr /Ifs /Foobj\matsystem\test\ matsys\studiotest.cpp sr\context_stream.cpp sr\stock_services.cpp sr\vertex_format.cpp sr\flex.cpp fs\io.cpp fs\report.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp %GAMESDK_OBJECTS% /Feobj\studiotest.exe /link /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib user32.lib || exit /b 1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\matsystem\test\ matsys\layouttest.cpp matsys\game_layout.cpp /Feobj\layouttest.exe || exit /b 1
+if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++17 /W4 /MT /Foobj\matsystem\test\ render\occluder_pyramid_test.cpp /Feobj\occluderpyramidtest.exe || exit /b 1
 rem The test exe imports tier0 and vstdlib like the DLLs do; they are the game's.
 if not defined GMOD_BIN set GMOD_BIN=C:\Program Files (x86)\Steam\steamapps\common\GarrysMod\bin\win64
 set PATH=%GMOD_BIN%;%PATH%
 if /i "%1"=="test" (
   obj\layouttest.exe || exit /b 1
+  obj\occluderpyramidtest.exe || exit /b 1
   obj\matsystemtest.exe 0 || exit /b 1
   obj\matsystemtest.exe 1 || exit /b 1
   obj\matsystemtest.exe 2 || exit /b 1

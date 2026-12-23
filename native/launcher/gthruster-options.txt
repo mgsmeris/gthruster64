@@ -78,6 +78,9 @@ shaderapi_texture_heaps=1
 # with shaderapi_d3d12 and mod_studiorender: opaque static props of the same model and material drawn together as one instanced
 # draw instead of one draw each (docs/instanced-props.md). Not tested in game
 shaderapi_instanced_props=0
+# with shaderapi_d3d12 and mod_studiorender: static props hidden behind the world in the last frames' main view are not drawn
+# (docs/hiz-occlusion.md). Not tested in game
+shaderapi_occluded_props=0
 # with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"); anisotropic filtering is the game's own
 # Filtering Mode setting. A finer mip level for textures that have mips (-0.5 where they are filtered anisotropically, -0.25 otherwise)
 gfx_mip_bias=0

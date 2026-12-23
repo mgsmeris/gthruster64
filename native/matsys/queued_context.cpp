@@ -323,7 +323,10 @@ QueuedRenderContext::~QueuedRenderContext() {
     for (QueuedMesh* mesh : staticMeshes_) delete mesh;
 }
 
-void QueuedRenderContext::endFrame() { queue_.endFrame(); }
+void QueuedRenderContext::endFrame() {
+    frameStartDepthClears_ = sceneDepthClears_;
+    queue_.endFrame();
+}
 void QueuedRenderContext::recordBeginFrame() { record(&RenderContext::beginFrame); }
 void QueuedRenderContext::recordEndFrame() { record(&RenderContext::endFrame); }
 void QueuedRenderContext::recordPresent() { record(&RenderContext::present); }
@@ -507,6 +510,19 @@ void QueuedRenderContext::Viewport(int x, int y, int width, int height) {
     targets_.setViewport(x, y, width, height);
     record(&RenderContext::Viewport, x, y, width, height);
 }
+void QueuedRenderContext::countDepthClear(bool depth) {
+    if (depth && !targets_.top().colour[0] && !targets_.top().depth) sceneDepthClears_++;
+}
+bool QueuedRenderContext::recordsSceneView() const {
+    const RenderTargetStack::Level& level = targets_.top();
+    if (level.colour[0] || level.depth || !fullDepthRange_) return false;
+    if (customClipPlanes_ > 0 || heightClipMode_ != MATERIAL_HEIGHTCLIPMODE_DISABLE) return false;
+    if (level.viewport[0] != 0 || level.viewport[1] != 0 || level.viewport[2] != backWidth_ || level.viewport[3] != backHeight_) return false;
+    const sa12::M4& projection = transforms_.Top(sa12::Transforms::Projection);
+    // Perspective (w is the distance in front of the camera), and depth from z and w alone: an oblique near plane makes x and y
+    // feed depth, and the renderer's conversion of depth back to distance would be wrong.
+    return projection.m[2][3] != 0.0f && projection.m[3][3] == 0.0f && projection.m[0][2] == 0.0f && projection.m[1][2] == 0.0f;
+}
 void QueuedRenderContext::GetViewport(int& x, int& y, int& width, int& height) const {
     const int* viewport = targets_.top().viewport;
     x = viewport[0];
@@ -574,8 +590,14 @@ void QueuedRenderContext::ReadPixelsAndStretch(Rect_t* srcRect, Rect_t* dstRect,
 
 void QueuedRenderContext::Flush(bool flushHardware) { record(&RenderContext::Flush, flushHardware); }
 void QueuedRenderContext::BindLightmapPage(int lightmapPageID) { recordState(&RenderContext::BindLightmapPage, lightmapPageID); }
-void QueuedRenderContext::DepthRange(float zNear, float zFar) { record(&RenderContext::DepthRange, zNear, zFar); }
-void QueuedRenderContext::ClearBuffers(bool bClearColor, bool bClearDepth, bool bClearStencil) { record(&RenderContext::ClearBuffers, bClearColor, bClearDepth, bClearStencil); }
+void QueuedRenderContext::DepthRange(float zNear, float zFar) {
+    fullDepthRange_ = zNear == 0.0f && zFar == 1.0f;
+    record(&RenderContext::DepthRange, zNear, zFar);
+}
+void QueuedRenderContext::ClearBuffers(bool bClearColor, bool bClearDepth, bool bClearStencil) {
+    countDepthClear(bClearDepth);
+    record(&RenderContext::ClearBuffers, bClearColor, bClearDepth, bClearStencil);
+}
 void QueuedRenderContext::SetAmbientLight(float r, float g, float b) { recordState(&RenderContext::SetAmbientLight, r, g, b); }
 void QueuedRenderContext::SetLight(int lightNum, const LightDesc_t& desc) { recordState(&RenderContext::SetLight, lightNum, desc); }
 void QueuedRenderContext::CullMode(MaterialCullMode_t cullMode) { recordState(&RenderContext::CullMode, cullMode); }
@@ -604,16 +626,25 @@ void QueuedRenderContext::SetStencilReferenceValue(int ref) { recordState(&Rende
 void QueuedRenderContext::SetStencilTestMask(uint32 msk) { recordState(&RenderContext::SetStencilTestMask, msk); }
 void QueuedRenderContext::SetStencilWriteMask(uint32 msk) { recordState(&RenderContext::SetStencilWriteMask, msk); }
 void QueuedRenderContext::ClearStencilBufferRectangle(int xmin, int ymin, int xmax, int ymax,int value) { record(&RenderContext::ClearStencilBufferRectangle, xmin, ymin, xmax, ymax, value); }
-void QueuedRenderContext::PopCustomClipPlane() { recordState(&RenderContext::PopCustomClipPlane); }
+void QueuedRenderContext::PopCustomClipPlane() {
+    if (customClipPlanes_ > 0) customClipPlanes_--;
+    recordState(&RenderContext::PopCustomClipPlane);
+}
 void QueuedRenderContext::DisableAllLocalLights() { recordState(&RenderContext::DisableAllLocalLights); }
-void QueuedRenderContext::ClearBuffersObeyStencil(bool bClearColor, bool bClearDepth) { record(&RenderContext::ClearBuffersObeyStencil, bClearColor, bClearDepth); }
+void QueuedRenderContext::ClearBuffersObeyStencil(bool bClearColor, bool bClearDepth) {
+    countDepthClear(bClearDepth);
+    record(&RenderContext::ClearBuffersObeyStencil, bClearColor, bClearDepth);
+}
 void QueuedRenderContext::SetShadowDepthBiasFactors(float fSlopeScaleDepthBias, float fDepthBias) { recordState(&RenderContext::SetShadowDepthBiasFactors, fSlopeScaleDepthBias, fDepthBias); }
 void QueuedRenderContext::PerformFullScreenStencilOperation() { record(&RenderContext::PerformFullScreenStencilOperation); }
 void QueuedRenderContext::SetLightingOrigin(Vector vLightingOrigin) { recordState(&RenderContext::SetLightingOrigin, vLightingOrigin); }
 void QueuedRenderContext::SetScissorRect(const int nLeft, const int nTop, const int nRight, const int nBottom, const bool bEnableScissor) { record(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor); }
 void QueuedRenderContext::OverrideAlphaWriteEnable(bool bEnable, bool bAlphaWriteEnable) { recordState(&RenderContext::OverrideAlphaWriteEnable, bEnable, bAlphaWriteEnable); }
 void QueuedRenderContext::OverrideColorWriteEnable(bool bOverrideEnable, bool bColorWriteEnable) { recordState(&RenderContext::OverrideColorWriteEnable, bOverrideEnable, bColorWriteEnable); }
-void QueuedRenderContext::ClearBuffersObeyStencilEx(bool bClearColor, bool bClearAlpha, bool bClearDepth) { record(&RenderContext::ClearBuffersObeyStencilEx, bClearColor, bClearAlpha, bClearDepth); }
+void QueuedRenderContext::ClearBuffersObeyStencilEx(bool bClearColor, bool bClearAlpha, bool bClearDepth) {
+    countDepthClear(bClearDepth);
+    record(&RenderContext::ClearBuffersObeyStencilEx, bClearColor, bClearAlpha, bClearDepth);
+}
 void QueuedRenderContext::OverrideTextureFilter(bool minFilter, int filter) { recordState(&RenderContext::OverrideTextureFilter, minFilter, filter); }
 void QueuedRenderContext::OverrideBlend(bool enable, bool separate, int source, int destination, int operation) { recordState(&RenderContext::OverrideBlend, enable, separate, source, destination, operation); }
 void QueuedRenderContext::OverrideBlendAlpha(bool enable, bool separate, int source, int destination, int operation) { recordState(&RenderContext::OverrideBlendAlpha, enable, separate, source, destination, operation); }
@@ -631,6 +662,7 @@ void QueuedRenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
 }
 MaterialHeightClipMode_t QueuedRenderContext::GetHeightClipMode() { return static_cast<MaterialHeightClipMode_t>(heightClipMode_); }
 void QueuedRenderContext::PushCustomClipPlane(const float* plane) {
+    customClipPlanes_++;
     auto* command = queue_.recording().append<ClipPlaneCommand>(&runClipPlane);
     queue_.recording().markLast(CommandKind::State);
     std::memcpy(command->plane, plane, sizeof(command->plane));
@@ -686,6 +718,7 @@ void QueuedRenderContext::PushMatrix() {
 }
 void QueuedRenderContext::PopMatrix() {
     transforms_.Pop();
+    modelMatrixSet();
     recordState(&RenderContext::PopMatrix);
 }
 void QueuedRenderContext::LoadIdentity() {
@@ -701,27 +734,38 @@ static sa12::M4 apiMatrix(const ::VMatrix& matrix) {
 }
 void QueuedRenderContext::LoadMatrix(const ::VMatrix& matrix) {
     transforms_.Load(apiMatrix(matrix).F());
+    modelMatrixSet();
     recordState(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::LoadMatrix), matrix);
 }
 void QueuedRenderContext::LoadMatrix(const matrix3x4_t& matrix) {
     transforms_.Load(apiMatrix(::VMatrix(matrix)).F());
+    modelMatrixSet();
     recordState(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::LoadMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrix(const ::VMatrix& matrix) {
     transforms_.Mult(apiMatrix(matrix));
+    modelMatrixSet();
     recordState(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrix(const matrix3x4_t& matrix) {
     transforms_.Mult(apiMatrix(::VMatrix(matrix)));
+    modelMatrixSet();
     recordState(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrix), matrix);
 }
 void QueuedRenderContext::MultMatrixLocal(const ::VMatrix& matrix) {
     transforms_.MultLocal(apiMatrix(matrix));
+    modelMatrixSet();
     recordState(static_cast<void (RenderContext::*)(const ::VMatrix&)>(&RenderContext::MultMatrixLocal), matrix);
 }
 void QueuedRenderContext::MultMatrixLocal(const matrix3x4_t& matrix) {
     transforms_.MultLocal(apiMatrix(::VMatrix(matrix)));
+    modelMatrixSet();
     recordState(static_cast<void (RenderContext::*)(const matrix3x4_t&)>(&RenderContext::MultMatrixLocal), matrix);
+}
+void QueuedRenderContext::modelMatrixSet() {
+    if (!worldEndHook_ || transforms_.mode != sa12::Transforms::Model) return;
+    const sa12::M4 identity = sa12::M4::Identity();
+    if (std::memcmp(transforms_.Top(sa12::Transforms::Model).F(), identity.F(), sizeof(float) * 16) != 0) worldEndHook_(worldEndUser_, *this);
 }
 void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) {
     const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
@@ -747,14 +791,17 @@ void QueuedRenderContext::PerspectiveOffCenterX(double fovx, double aspect, doub
 void QueuedRenderContext::PickMatrix(int x, int y, int width, int height) { recordState(&RenderContext::PickMatrix, x, y, width, height); }
 void QueuedRenderContext::Rotate(float angle, float x, float y, float z) {
     transforms_.Rotate(angle, x, y, z);
+    modelMatrixSet();
     recordState(&RenderContext::Rotate, angle, x, y, z);
 }
 void QueuedRenderContext::Translate(float x, float y, float z) {
     transforms_.Translate(x, y, z);
+    modelMatrixSet();
     recordState(&RenderContext::Translate, x, y, z);
 }
 void QueuedRenderContext::Scale(float x, float y, float z) {
     transforms_.Scale(x, y, z);
+    modelMatrixSet();
     recordState(&RenderContext::Scale, x, y, z);
 }
 void QueuedRenderContext::GetWorldSpaceCameraPosition(Vector* position) { std::memcpy(&position->x, transforms_.camera, 12); }

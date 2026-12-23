@@ -131,6 +131,13 @@ public:
     virtual OrderedSlot reserveOrdered() = 0;
     virtual BindToken prepareBind(void* material, void* proxyData) = 0;
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
+    // Whether a static prop lay wholly behind the world in a recent frame of the main view, seen from about where the camera is
+    // now (docs/hiz-occlusion.md): its box in model space and its model-to-world matrix. `modelPass`: the call draws the prop's
+    // model (it is counted); its decal and shadow calls in the same frame get the same answer. False: draw it.
+    virtual bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) {
+        (void)boxMin; (void)boxMax; (void)modelToWorld; (void)modelPass;
+        return false;
+    }
     // Game thread: memory valid until the frame has been executed.
     virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;
     // Any thread.

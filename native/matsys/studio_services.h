@@ -18,6 +18,7 @@
 #include "../sr/stream_record.h"
 
 #include "draw_run.h"
+#include "occluded_props.h"
 #include "queued_context.h"
 
 namespace g64ms {
@@ -42,6 +43,7 @@ public:
     sr::OrderedSlot reserveOrdered() override;
     sr::BindToken prepareBind(void* material, void* proxyData) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
+    bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;
@@ -96,6 +98,7 @@ private:
     // Game thread: records and bind lists of slots the render thread has run, for the next draws (a busy view prepares thousands
     // of binds a frame; reusing them keeps those allocations off the game thread).
     std::vector<BindRecord*> spareRecords_;
+    OccludedProps occluded_;                    // game thread (shaderapi_occluded_props)
 public:
     // Nanoseconds the render thread has waited in total for the game thread to fill a model slot (idle, not busy).
     static uint64_t slotWaitNanoseconds() { return s_slotWaitNanoseconds.load(std::memory_order_relaxed); }

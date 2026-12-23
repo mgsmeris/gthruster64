@@ -37,11 +37,19 @@ const void* optimizedDataOf(const HardwareModel& model) {
 
 const BoneMatrix* asBones(const Matrix3x4* matrices) { return reinterpret_cast<const BoneMatrix*>(matrices); }
 
-// The radius of the sphere about the model's origin that holds its render box: the view box, or the hull for a model without one.
-float boundingRadius(const MdlHeader& header) {
+// The model's render box: the view box, or the hull for a model without one (the engine culls static props with the same box).
+struct RenderBox {
+    const Vec3& low;
+    const Vec3& high;
+};
+RenderBox renderBox(const MdlHeader& header) {
     const bool viewBox = std::memcmp(&header.viewBbMin, &header.viewBbMax, sizeof(Vec3)) != 0;
-    const Vec3& low = viewBox ? header.viewBbMin : header.hullMin;
-    const Vec3& high = viewBox ? header.viewBbMax : header.hullMax;
+    return viewBox ? RenderBox{header.viewBbMin, header.viewBbMax} : RenderBox{header.hullMin, header.hullMax};
+}
+
+// The radius of the sphere about the model's origin that holds its render box.
+float boundingRadius(const MdlHeader& header) {
+    const auto [low, high] = renderBox(header);
     const float x = std::max(std::fabs(low.x), std::fabs(high.x));
     const float y = std::max(std::fabs(low.y), std::fabs(high.y));
     const float z = std::max(std::fabs(low.z), std::fabs(high.z));
@@ -374,6 +382,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     if (services_->farView && services_->farView() && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
+    if (!(flags & kDrawShadowPassMask) && hiddenByOccluders(info, modelToWorld, args.passes)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     args.groupable = true;
     drawer_->drawModel(context_, args, nullptr);
@@ -392,6 +401,17 @@ bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4&
     if (*passes == 0) return false;
     *lod = farModelLod(*static_cast<const StudioHardwareData*>(info.hardwareData), *lod, unitSphereSize);
     return true;
+}
+
+// shaderapi_occluded_props (docs/hiz-occlusion.md): the prop lay behind the world in a recent frame of the main view. Its model,
+// decal and shadow calls all come here and get the same answer within a frame; only the model's is counted. The box tested is
+// the union of the view box and the hull: a model whose $bbox is too small for its mesh would otherwise vanish while in view.
+bool StudioRenderFront::hiddenByOccluders(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t passes) const {
+    const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
+    const RenderBox box = renderBox(header);
+    const float low[3] = {std::min(box.low.x, header.hullMin.x), std::min(box.low.y, header.hullMin.y), std::min(box.low.z, header.hullMin.z)};
+    const float high[3] = {std::max(box.high.x, header.hullMax.x), std::max(box.high.y, header.hullMax.y), std::max(box.high.z, header.hullMax.z)};
+    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0);
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {

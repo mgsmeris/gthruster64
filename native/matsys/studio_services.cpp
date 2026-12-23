@@ -104,6 +104,7 @@ void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, Re
         if (services.pendingFlush_) services.pendingFlush_(services.pendingFlushContext_);
     }, this);
     context_ = &context;
+    occluded_.attach(queue, context);
     auto document = std::make_unique<VmtDoc>();
     document->parseOwned(std::vector<char>(std::begin(kGlintMaterialDocument), std::end(kGlintMaterialDocument) - 1));
     glintMaterial_ = materials.create(kGlintMaterialName, std::move(document));
@@ -123,6 +124,7 @@ void StudioServices::detach() {
     if (glintMaterial_) glintMaterial_->DecrementReferenceCount();
     glintMaterial_ = nullptr;
     if (queue_) queue_->setBeforeWait(nullptr, nullptr);
+    if (context_) occluded_.detach(*context_);
     queue_ = nullptr;
     context_ = nullptr;
 }
@@ -138,6 +140,7 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
         spareBindLists_.pop_back();
     }
     FrameBuffer& buffer = queue_->recording();
+    occluded_.markCapture(buffer, *context_, queue_->frameNumber());
     auto* command = buffer.append<SlotCommand>(&runSlot);
     buffer.markLast(CommandKind::Slot);
     command->services = this;
@@ -160,6 +163,10 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
 
 float StudioServices::pixelWidthOfSphere(const float origin[3], float radius) {
     return context_->ComputePixelWidthOfSphere(Vector(origin[0], origin[1], origin[2]), radius);
+}
+
+bool StudioServices::staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) {
+    return occluded_.hidden(*context_, queue_->frameNumber(), boxMin, boxMax, modelToWorld, modelPass);
 }
 
 void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {

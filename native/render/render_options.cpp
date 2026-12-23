@@ -15,6 +15,7 @@ extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes
 extern "C" void Sa12SetGpuFlex(bool on);
 extern "C" void Sa12SetHdr(bool on);
 extern "C" void Sa12SetInstancing(bool on);
+extern "C" void Sa12SetOccludedProps(bool on);
 
 namespace {
 
@@ -51,6 +52,7 @@ extern "C" bool Sa12ApplyProductOptions() {
                     enabled(options, "shaderapi_texture_heaps"));
     Sa12SetWarmup(enabled(options, "shaderapi_warmup"), nullptr);
     Sa12SetInstancing(enabled(options, "shaderapi_instanced_props"));
+    Sa12SetOccludedProps(enabled(options, "shaderapi_occluded_props"));
     Sa12SetImageQuality(enabled(options, "gfx_aa"), enabled(options, "gfx_mip_bias"), enabled(options, "gfx_shadow_res"),
                         enabled(options, "gfx_ssao"), enabled(options, "gfx_soft_shadows"), enabled(options, "gfx_hdr_tonemap"),
                         enabled(options, "gfx_reversed_z"));

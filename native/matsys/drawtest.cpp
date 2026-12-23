@@ -30,6 +30,7 @@
 #include "queued_context.h"
 #include "queued_mesh.h"
 #include "material_dict.h"
+#include "occluded_props.h"
 #include "occlusion_queries.h"
 #include "parallel_draws.h"
 #include "shader_system.h"
@@ -47,6 +48,9 @@ extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* sk
 extern "C" void Sa12SetInstancing(bool on);
 extern "C" void Sa12GroupDraws(bool on);
 extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances);
+extern "C" void Sa12SetOccludedProps(bool on);
+extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
+extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
 
 // CMeshBuilder::End references materialsystem's index generators; the test never generates indices.
 void GenerateSequentialIndexBuffer(unsigned short*, int, int) {}
@@ -998,6 +1002,248 @@ int main(int argc, char** argv) {
             check(propPixels > 10000, "the compared props are drawn", std::to_string(propPixels) + " pixels");
             const int propValidation = Sa12DebugErrors(first, sizeof first);
             check(propValidation == 0, "D3D12 validation layer: no errors from the grouped props", propValidation ? first : "");
+
+            // 6f. occluded props (docs/hiz-occlusion.md): a wall drawn as the world (the identity model matrix), a door drawn after it
+            // as a brush entity (its own model matrix: the world ends there, so the door occludes nothing), then static props behind
+            // the wall, beside it (behind the door), above it, across its edge and in front of it. The camera stands still, moves a
+            // unit a frame for a few frames, and stands still again. Once a capture of the wall's depth has come back, exactly the props
+            // wholly behind the wall are culled while the camera stands; nothing while it moves; and the pixels equal those drawn with
+            // the option off, on the render thread alone, on the workers and instanced.
+            std::printf("occluded props\n");
+            {
+                struct OccluderProp {
+                    float x, y, z, size;
+                    bool behindWall;
+                };
+                std::vector<OccluderProp> occProps;
+                // The wall spans x/z within 0.6 and y/z within 0.4 of the view axis (120 by 80 units, 100 in front of the camera).
+                constexpr float kWallDistance = 100.0f, kWallWidth = 120.0f, kWallHeight = 80.0f, kPropDistance = 300.0f, kGridStep = 24.0f;
+                for (int gy = -3; gy <= 3; ++gy)
+                    for (int gx = -5; gx <= 5; ++gx)
+                        occProps.push_back({gx * kGridStep, gy * kGridStep, -kPropDistance, 16.0f, true});
+                occProps.push_back({150.0f, 0.0f, -600.0f, 20.0f, true});                      // far behind
+                for (float row : {170.0f, -170.0f, 205.0f, -205.0f})   // above and below: enough draws for the workers' runs
+                    for (int gx = -8; gx <= 8; ++gx) occProps.push_back({gx * 30.0f, row, -kPropDistance, 16.0f, false});
+                occProps.push_back({230.0f, 0.0f, -kPropDistance, 20.0f, false});              // beside
+                occProps.push_back({-230.0f, 0.0f, -kPropDistance, 20.0f, false});
+                occProps.push_back({180.0f, 0.0f, -kPropDistance, 20.0f, false});              // across the wall's edge
+                occProps.push_back({0.0f, 0.0f, -60.0f, 10.0f, false});                        // in front of the wall
+                size_t behindCount = 0;
+                for (const OccluderProp& p : occProps) behindCount += p.behindWall;
+
+                // Frames 0 .. kMoveFrame - 1 from the origin; then the eye moves kMoveStep units along x each frame for kMovingFrames
+                // frames and stands there for the rest. The world sits kEyeZ in front of the origin so that the wall needs no model matrix.
+                constexpr int kOccFrames = 14, kMoveFrame = 7, kMovingFrames = 3;
+                constexpr float kMoveStep = 1.0f, kEyeZ = kWallDistance;
+                const auto cameraX = [&](int frame) { return kMoveStep * static_cast<float>(std::clamp(frame - kMoveFrame + 1, 0, kMovingFrames)); };
+                // The door: in front of the prop beside the wall (x 230 at 300), at half its distance.
+                constexpr float kDoorX = 115.0f, kDoorDistance = 150.0f, kDoorSize = 24.0f;
+                Material* wallMaterial = scene[0].material;
+                struct OccRun {
+                    std::vector<std::vector<uint8_t>> frames;
+                    std::vector<std::vector<bool>> culled;      // per frame, per prop
+                    std::vector<std::vector<occlusion::Verdict>> verdicts;
+                    uint64_t tested = 0, culledTotal = 0, noCapture = 0, moved = 0, edge = 0, nearOccluder = 0, disagreements = 0;
+                    ParallelDraws::Totals runs;
+                };
+                const auto renderOccluded = [&](bool occlusionOn, g64ms::BufferExecutor* runs, bool instanced) {
+                    OccRun out;
+                    Sa12SetOccludedProps(occlusionOn);
+                    Sa12SetInstancing(instanced);
+                    context.setRenderTarget(0, 0);
+                    context.setViewport({0, 0, backWidth, backHeight});
+                    g64ms::RenderQueue queue({&executor, 2, true, runs});
+                    g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                    OccludedProps occluded;
+                    occluded.attach(queue, queued);
+                    const occlusion::Pyramid& mirror = occluded.pyramid();   // the capture each answer came from, for its verdict
+                    std::vector<QueuedMesh*> meshes;
+                    for (Material* material : propMaterials) {
+                        const VertexFormat_t format = material->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                        IMesh* mesh = queued.CreateStaticMesh(format, "drawtest", static_cast<g64ms::IMaterial*>(material));
+                        fillQuadMesh(*mesh, format, -0.5f, -0.5f, 1.0f, 1.0f);
+                        meshes.push_back(static_cast<QueuedMesh*>(mesh));
+                    }
+                    // the meshes' upload in a frame of its own: no run keeps a static mesh write
+                    for (size_t m = 0; m < meshes.size(); ++m) {
+                        queued.Bind(static_cast<g64ms::IMaterial*>(propMaterials[m]), nullptr);
+                        static_cast<IMesh*>(meshes[m])->Draw();
+                    }
+                    queued.endFrame();
+                    queued.finish();
+                    if (runs) out.runs = parallel->totals();
+                    const float boxMin[3] = {-0.5f, -0.5f, -0.5f}, boxMax[3] = {0.5f, 0.5f, 0.5f};
+                    for (int frame = 0; frame < kOccFrames; ++frame) {
+                        const uint64_t gameFrame = queue.frameNumber();
+                        queued.Viewport(0, 0, backWidth, backHeight);
+                        queued.ClearColor4ub(255, 0, 255, 255);
+                        queued.ClearBuffers(true, true, false);
+                        queued.MatrixMode(MATERIAL_PROJECTION);
+                        queued.LoadIdentity();
+                        queued.PerspectiveX(90.0, static_cast<double>(backWidth) / backHeight, 4.0, 4000.0);
+                        queued.MatrixMode(MATERIAL_VIEW);
+                        queued.LoadIdentity();
+                        queued.Translate(-cameraX(frame), 0.0f, -kEyeZ);
+                        queued.DisableAllLocalLights();
+                        queued.SetNumBoneWeights(0);
+                        // the world: the wall, drawn with the identity model matrix at z 0 (kWallDistance in front of the eye)
+                        queued.MatrixMode(MATERIAL_MODEL);
+                        queued.LoadIdentity();
+                        queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
+                        const VertexFormat_t wallFormat = wallMaterial->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                        drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), wallFormat, -0.5f * kWallWidth, -0.5f * kWallHeight, kWallWidth,
+                                       kWallHeight);
+                        // a brush entity: the door, with a model matrix of its own (where the world ends)
+                        queued.Translate(kDoorX, 0.0f, kEyeZ - kDoorDistance);
+                        queued.Scale(kDoorSize, kDoorSize, 1.0f);
+                        drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), wallFormat, -0.5f, -0.5f, 1.0f, 1.0f);
+                        out.culled.emplace_back(occProps.size(), false);
+                        out.verdicts.emplace_back(occProps.size(), occlusion::Verdict::NoCapture);
+                        for (size_t i = 0; i < occProps.size(); ++i) {
+                            const OccluderProp& p = occProps[i];
+                            // as the studio services do: the capture is marked before a model's slot, the prop asked about before it is drawn
+                            occluded.markCapture(queue.recording(), queued, gameFrame);
+                            const float modelToWorld[3][4] = {{p.size, 0, 0, p.x}, {0, p.size, 0, p.y}, {0, 0, p.size, p.z + kEyeZ}};
+                            const bool hidden = occluded.hidden(queued, gameFrame, boxMin, boxMax, modelToWorld, true);
+                            float eye[3];
+                            occlusion::EyeOf(queued.transforms().Top(sa12::Transforms::View).F(), eye);
+                            const occlusion::Verdict verdict =
+                                occlusionOn && queued.recordsSceneView() ? mirror.Test(boxMin, boxMax, modelToWorld, eye, gameFrame) : occlusion::Verdict::NoCapture;
+                            out.culled.back()[i] = hidden;
+                            out.verdicts.back()[i] = verdict;
+                            out.disagreements += hidden != (verdict == occlusion::Verdict::Hidden);
+                            switch (verdict) {
+                            case occlusion::Verdict::Visible: out.tested++; break;
+                            case occlusion::Verdict::Hidden: out.tested++; break;
+                            case occlusion::Verdict::NoCapture: out.noCapture++; break;
+                            case occlusion::Verdict::CameraMoved: out.moved++; break;
+                            case occlusion::Verdict::Edge: out.edge++; break;
+                            case occlusion::Verdict::NearOccluder: out.nearOccluder++; break;
+                            }
+                            out.culledTotal += hidden;
+                            if (hidden) continue;
+                            const size_t m = i % propMaterials.size();
+                            queued.Bind(static_cast<g64ms::IMaterial*>(propMaterials[m]), nullptr);
+                            Vector4D cube[6];
+                            for (int side = 0; side < 6; ++side) cube[side].Init(0.3f + 0.1f * static_cast<float>(side), 0.5f, 0.4f + 0.05f * static_cast<float>(i % 7), 1.0f);
+                            queued.SetAmbientLightCube(cube);
+                            queued.MatrixMode(MATERIAL_MODEL);
+                            queued.LoadIdentity();
+                            queued.Translate(p.x, p.y, p.z + kEyeZ);
+                            queued.Scale(p.size, p.size, p.size);
+                            markGroup(queue, true);
+                            static_cast<IMesh*>(meshes[m])->Draw();
+                            markGroup(queue, false);
+                        }
+                        queued.endFrame();
+                        queued.finish();
+                        out.frames.emplace_back(static_cast<size_t>(backWidth) * backHeight * 4);
+                        context.readPixels(0, 0, backWidth, backHeight, out.frames.back().data());
+                        // read before the present, which starts the frame that hands the finished captures to the game thread
+                        device->Present();
+                    }
+                    if (runs) {
+                        const ParallelDraws::Totals now = parallel->totals();
+                        out.runs = {now.workerDraws - out.runs.workerDraws, now.renderThreadDraws - out.runs.renderThreadDraws, now.runs - out.runs.runs,
+                                    now.dropped - out.runs.dropped, now.lastHazard};
+                    }
+                    for (QueuedMesh* mesh : meshes) queued.DestroyStaticMesh(mesh);
+                    queued.finish();
+                    occluded.detach(queued);
+                    return out;
+                };
+                // the scene's depth buffer made readable for the captures (at a present, once it is made), for every run alike
+                Sa12SetOccludedProps(true);
+                bool depthReadable = false;
+                for (int wait = 0; wait < 200 && !depthReadable; ++wait) {
+                    device->Present();
+                    uint64_t passes = 0, tonemaps = 0;
+                    bool hdr = false;
+                    Sa12SceneEffectStats(&passes, &tonemaps, &depthReadable, &hdr);
+                    if (!depthReadable) Sleep(5);
+                }
+                check(depthReadable, "the scene's depth buffer is made readable for the captures");
+                uint64_t capturesBefore = 0, fromSamples = 0;
+                Sa12OccluderStats(&capturesBefore, &fromSamples);
+                renderOccluded(true, nullptr, false);   // the capture pass and the props' pipelines made before the runs compared
+                const OccRun reference = renderOccluded(false, nullptr, false);
+                struct OccCase {
+                    const char* name;
+                    OccRun run;
+                };
+                OccCase cases[] = {{"render thread", renderOccluded(true, nullptr, false)},
+                                   {"3 workers", renderOccluded(true, parallel.get(), false)},
+                                   {"instanced", renderOccluded(true, nullptr, true)},
+                                   {"3 workers, instanced", renderOccluded(true, parallel.get(), true)}};
+                Sa12SetOccludedProps(false);
+                Sa12SetInstancing(false);
+                uint64_t capturesAfter = 0;
+                Sa12OccluderStats(&capturesAfter, &fromSamples);
+                std::printf("  %zu props (%zu behind the wall), %d frames, the camera moving %.0f unit a frame in frames %d to %d; %llu captures recorded (%llu multisampled)\n",
+                            occProps.size(), behindCount, kOccFrames, kMoveStep, kMoveFrame, kMoveFrame + kMovingFrames - 1,
+                            static_cast<unsigned long long>(capturesAfter - capturesBefore),
+                            static_cast<unsigned long long>(fromSamples));
+                size_t referenceCulled = 0;
+                for (const auto& frame : reference.culled)
+                    for (bool c : frame) referenceCulled += c;
+                check(referenceCulled == 0, "option off: no prop culled", std::to_string(referenceCulled));
+                size_t wallPixels = 0;
+                for (size_t i = 0; i < reference.frames[0].size(); i += 4)
+                    wallPixels += reference.frames[0][i] != 255 || reference.frames[0][i + 1] != 0 || reference.frames[0][i + 2] != 255;
+                check(wallPixels > 10000, "the wall and the props are drawn", std::to_string(wallPixels) + " pixels");
+                for (const OccCase& c : cases) {
+                    const OccRun& run = c.run;
+                    int ready = -1;
+                    for (int f = 0; f < kOccFrames && ready < 0; ++f)
+                        for (occlusion::Verdict v : run.verdicts[static_cast<size_t>(f)])
+                            if (v != occlusion::Verdict::NoCapture) { ready = f; break; }
+                    std::printf("  %s: capture first used in frame %d; %llu tested, %llu culled; skipped %llu no capture, %llu camera moved, %llu edge, "
+                                "%llu near occluder; %llu runs kept, %llu dropped%s%s\n",
+                                c.name, ready, static_cast<unsigned long long>(run.tested), static_cast<unsigned long long>(run.culledTotal),
+                                static_cast<unsigned long long>(run.noCapture), static_cast<unsigned long long>(run.moved), static_cast<unsigned long long>(run.edge),
+                                static_cast<unsigned long long>(run.nearOccluder), static_cast<unsigned long long>(run.runs.runs),
+                                static_cast<unsigned long long>(run.runs.dropped), run.runs.dropped && run.runs.lastHazard ? ", last hazard: " : "",
+                                run.runs.dropped && run.runs.lastHazard ? run.runs.lastHazard : "");
+                    const std::string label = std::string(" (") + c.name + ")";
+                    check(ready >= 0 && ready <= 3, ("a capture is used within 3 frames" + label).c_str(), std::to_string(ready));
+                    std::string wrong;
+                    for (int f = (std::max)(ready, 0); f < kMoveFrame; ++f)
+                        for (size_t i = 0; i < occProps.size(); ++i)
+                            if (run.culled[static_cast<size_t>(f)][i] != occProps[i].behindWall)
+                                wrong += "frame " + std::to_string(f) + " prop " + std::to_string(i) + (occProps[i].behindWall ? " drawn; " : " culled; ");
+                    check(ready >= 0 && wrong.empty(), ("once a capture is used, the props culled are exactly those behind the wall" + label).c_str(),
+                          wrong.substr(0, 300));
+                    size_t movedCulled = 0, movedVerdicts = 0;
+                    for (int f = kMoveFrame; f < kMoveFrame + kMovingFrames; ++f)
+                        for (size_t i = 0; i < occProps.size(); ++i) {
+                            movedCulled += run.culled[static_cast<size_t>(f)][i];
+                            movedVerdicts += run.verdicts[static_cast<size_t>(f)][i] == occlusion::Verdict::CameraMoved;
+                        }
+                    check(movedCulled == 0 && movedVerdicts == occProps.size() * kMovingFrames, ("a moving camera culls nothing" + label).c_str(),
+                          std::to_string(movedCulled) + " culled, " + std::to_string(movedVerdicts) + " skipped as moved");
+                    std::string resumed;
+                    for (size_t i = 0; i < occProps.size(); ++i)
+                        if (run.culled[kOccFrames - 1][i] != occProps[i].behindWall)
+                            resumed += "prop " + std::to_string(i) + (occProps[i].behindWall ? " drawn; " : " culled; ");
+                    check(resumed.empty(), ("once the camera stands again, exactly the props behind the wall are culled" + label).c_str(), resumed.substr(0, 300));
+                    check(run.disagreements == 0, ("the material system's answers agree with the pyramid's verdicts" + label).c_str(),
+                          std::to_string(run.disagreements));
+                    std::string differ;
+                    for (int f = 0; f < kOccFrames; ++f) {
+                        size_t bytes = 0;
+                        const auto& a = reference.frames[static_cast<size_t>(f)];
+                        const auto& b = run.frames[static_cast<size_t>(f)];
+                        for (size_t i = 0; i < a.size(); ++i) bytes += a[i] != b[i];
+                        if (bytes) differ += "frame " + std::to_string(f) + ": " + std::to_string(bytes) + " bytes; ";
+                    }
+                    check(differ.empty(), ("the pixels with culling equal those without" + label).c_str(), differ.empty() ? "0 bytes differ" : differ);
+                    if (std::strstr(c.name, "workers"))
+                        check(run.runs.runs > 0 && run.runs.dropped == 0, ("the workers kept their runs, none dropped" + label).c_str(),
+                              std::to_string(run.runs.runs) + " kept" + (run.runs.dropped && run.runs.lastHazard ? std::string(", ") + run.runs.lastHazard : std::string()));
+                }
+                const int occValidation = Sa12DebugErrors(first, sizeof first);
+                check(occValidation == 0, "D3D12 validation layer: no errors from the occluder captures", occValidation ? first : "");
+            }
 
             parallel.reset();
             context.setRenderTarget(colorTarget, depthTarget);

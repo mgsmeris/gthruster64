@@ -22,6 +22,7 @@
 #include "quality.h"
 #include "parallel.h"
 #include "instancing.h"
+#include "occluders.h"
 
 namespace sa12
 {
@@ -232,6 +233,9 @@ public:
     SceneProjection sceneProjection;      // of the latest scene draw to the back buffer (ShaderApi::TrackSceneBoundary)
     float viewModelDepth = 0.0f;          // the end of the depth range the view model was drawn in this frame; 0: none
     TemporalView sceneView;               // the temporal methods' view of this frame's scene (ShaderApi::TrackSceneBoundary)
+    // shaderapi_occluded_props (occluders.h, docs/hiz-occlusion.md): the main view's world depth captured for the game thread
+    bool occlusion = false;
+    OccluderDepth occluders;
     // bumps when the back buffer's draws move between the multisampled targets and the back buffer: targets are looked up again
     uint64_t sceneTargetsVersion = 0;
     // the self-test's check: every draw's constant buffers compared with the register file
@@ -394,7 +398,7 @@ public:
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
-        msaa.Release(); taa.Release(); sharpener.Release();
+        msaa.Release(); taa.Release(); sharpener.Release(); occluders.Release();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
 
@@ -404,6 +408,7 @@ public:
         upload.Begin(frame->slot);
         retire.Collect(frame->Completed());
         taa.dlaa.Collect(frame->Completed());
+        occluders.Collect(frame->Completed(), frame->gpuFrequency);
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
         pipelineWaitWorstMs = (std::max)(pipelineWaitWorstMs, pipelineWaitedMs);

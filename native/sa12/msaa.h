@@ -104,6 +104,8 @@ public:
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return targets.rtvHeap->GetCPUDescriptorHandleForHeapStart(); }
     D3D12_CPU_DESCRIPTOR_HANDLE SrgbRtv() const { D3D12_CPU_DESCRIPTOR_HANDLE h = Rtv(); h.ptr += targets.rtvStep; return h; }
     D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return targets.dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    // The multisampled depth buffer the scene draws into while Active(), in the depth write state.
+    ID3D12Resource* Depth() const { return targets.depth.Get(); }
 
     // The scene drawn so far into the back buffer, which ends in the render target state; the targets stay active.
     void ResolveColor(Frame& f)
