@@ -75,6 +75,23 @@ private:
     SRWLOCK& lock_;
 };
 
+// Where this thread's draw collects the textures its shader takes handles of, while it builds its per-material cache. The cache
+// keeps the handles (a command buffer built once), so the draws after it bind them without asking: ShaderSystem marks them bound
+// for the streaming itself, the same on every thread, whether this thread's cache is new or not.
+thread_local std::vector<ITexture*>* t_boundTextures = nullptr;
+
+struct BoundTextureCapture {
+    explicit BoundTextureCapture(std::vector<ITexture*>* into) {
+        if (into) into->clear();
+        t_boundTextures = into;
+    }
+    ~BoundTextureCapture() { t_boundTextures = nullptr; }
+    BoundTextureCapture(const BoundTextureCapture&) = delete;
+    BoundTextureCapture& operator=(const BoundTextureCapture&) = delete;
+};
+
+bool rebuildsContext(const CBasePerMaterialContextData* context) { return !context || context->m_bMaterialVarsChanged; }
+
 // The factory has no user pointer, so the system that serves it is found here.
 struct FactoryTarget {
     void* shaderSystem = nullptr;
@@ -156,7 +173,9 @@ struct ShaderSystem::DrawSlot {
     struct Context {
         CBasePerMaterialContextData* data = nullptr;
         uint32_t changeId = 0;   // the material's change id the cache was last drawn with
+        std::vector<ITexture*> textures;   // what the draw that built it bound (SnapshotGroup::contextTextures)
     };
+    std::vector<ITexture*> boundTextures;   // the worker's draw in progress collects into this
     std::mutex contextsLock;
     std::unordered_map<const SnapshotGroup*, Context> contexts;
     // The shaders whose copy has run InitShaderParams: GMod's shaders fill the vars layout their draws read (the indices of their
@@ -349,7 +368,9 @@ ShaderApiTextureHandle ShaderSystem::textureHandle(int slot, ITexture* texture, 
         const ShaderUtil* source = slot == 0 ? localCubemapSource_ : drawSlots_[static_cast<size_t>(slot)]->localCubemapSource;
         return source ? source->localCubemap() : 0;
     }
-    return texture ? textures_->apiHandle(texture, frame, channel) : 0;
+    if (!texture) return 0;
+    if (t_boundTextures) t_boundTextures->push_back(texture);
+    return textures_->apiHandle(texture, frame, channel);
 }
 
 // Three holds of the entry lock with the texture headers read between them, so that a draw on the render thread waits
@@ -553,11 +574,17 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     const uint32_t changeId = material.GetChangeID();
     if (group.contextData && group.contextChangeId != changeId) group.contextData->m_bMaterialVarsChanged = true;
     group.contextChangeId = changeId;
+    const bool rebuilds = rebuildsContext(group.contextData);
     *active_ = {&group, 0, false};
     api_.SetDefaultState();
     api_.BeginPass(group.snapshots[0]);
-    shader->DrawElements(params, modulation, nullptr, &api_, vertexCompression, &group.contextData);
+    {
+        const BoundTextureCapture capture(rebuilds ? &group.contextTextures : nullptr);
+        shader->DrawElements(params, modulation, nullptr, &api_, vertexCompression, &group.contextData);
+    }
     *active_ = {};
+    if (!rebuilds)
+        for (ITexture* texture : group.contextTextures) textures_->markBound(texture);
 }
 
 // The shaders of the slot's copies keep their draw in statics of their own module and their per-material caches in the slot; what
@@ -593,35 +620,46 @@ void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexC
 
     const uint32_t changeId = material.GetChangeID();
     CBasePerMaterialContextData* context = nullptr;
+    // Only this worker adds to its slot's map, and a material is not released while a run draws it (its cache, used below, would
+    // go with it): the entry stays where it is.
+    DrawSlot::Context* own = nullptr;
     {
         std::lock_guard<std::mutex> contextsLock(slot.contextsLock);
-        const auto own = slot.contexts.find(&group);
-        if (own != slot.contexts.end()) {
-            context = own->second.data;
-            if (context && own->second.changeId != changeId) context->m_bMaterialVarsChanged = true;
-            own->second.changeId = changeId;
+        const auto found = slot.contexts.find(&group);
+        if (found != slot.contexts.end()) {
+            own = &found->second;
+            context = own->data;
+            if (context && own->changeId != changeId) context->m_bMaterialVarsChanged = true;
+            own->changeId = changeId;
         }
     }
     CBasePerMaterialContextData* const before = context;
+    const bool rebuilds = rebuildsContext(context);
     slot.active = {&group, 0, false};
     api.SetDefaultState();
     api.BeginPass(group.snapshots[0]);
-    shader->DrawElements(params, modulation, nullptr, &api, vertexCompression, &context);
+    {
+        const BoundTextureCapture capture(rebuilds ? &slot.boundTextures : nullptr);
+        shader->DrawElements(params, modulation, nullptr, &api, vertexCompression, &context);
+    }
     slot.active = {};
     // A hazard in the draw may have handed the shader what it could not make (a texture handle of 0, a sampler left unset), and a
     // cache built from that would keep it in the slot's later runs: a new one is thrown away, a rebuilt one is built again next time.
-    if (drawRunStopped() && context) {
-        if (context != before) {
-            delete context;
-            context = before;
-        } else {
-            context->m_bMaterialVarsChanged = true;
-        }
+    if (drawRunStopped()) {
+        if (context && context != before) delete context;
+        else if (context) context->m_bMaterialVarsChanged = true;
+        return;
     }
-    if (context != before) {
-        std::lock_guard<std::mutex> contextsLock(slot.contextsLock);
-        slot.contexts[&group] = DrawSlot::Context{context, changeId};
+    if (!rebuilds) {
+        for (ITexture* texture : own->textures) textures_->markBound(texture);
+        return;
     }
+    if (!context) return;
+    std::lock_guard<std::mutex> contextsLock(slot.contextsLock);
+    DrawSlot::Context& kept = own ? *own : slot.contexts[&group];
+    kept.data = context;
+    kept.changeId = changeId;
+    kept.textures.swap(slot.boundTextures);
 }
 
 }   // namespace g64ms

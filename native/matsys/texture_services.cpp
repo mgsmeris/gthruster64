@@ -108,9 +108,7 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     g64tex::Texture& source = front->texture();
     const uint32_t frames = source.headerReady() ? source.props().frames : 1;
     const uint32_t frameIndex = frames > 1 && frame > 0 ? static_cast<uint32_t>(frame) % frames : 0;
-    // a worker's binds count once its run is kept: a dropped run's slice may have gone past what the render thread then draws
-    if (t_drawRun && t_drawRun->context) t_drawRun->deferred.push_back({&StreamingTextureServices::markBound, this, &source, system_.frame()});
-    else markBound(this, &source, system_.frame());
+    markBound(source);
 
     g64tex::TextureView view = source.view(frameIndex);
     if (!view.gpu && isNullTarget(source)) return bindNullTarget(source, view.version);
@@ -118,7 +116,17 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     return bind(source, frameIndex, view);
 }
 
-void StreamingTextureServices::markBound(void* services, void* texture, uint64_t frame) {
+void StreamingTextureServices::markBound(ITexture* texture) {
+    if (g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture))) markBound(front->texture());
+}
+
+void StreamingTextureServices::markBound(g64tex::Texture& texture) {
+    // a worker's binds count once its run is kept: a dropped run's slice may have gone past what the render thread then draws
+    if (t_drawRun && t_drawRun->context) t_drawRun->deferred.push_back({&StreamingTextureServices::applyBoundMark, this, &texture, system_.frame()});
+    else applyBoundMark(this, &texture, system_.frame());
+}
+
+void StreamingTextureServices::applyBoundMark(void* services, void* texture, uint64_t frame) {
     if (static_cast<g64tex::Texture*>(texture)->markBound(frame))
         static_cast<StreamingTextureServices*>(services)->boundMarks_.fetch_add(1, std::memory_order_relaxed);
 }

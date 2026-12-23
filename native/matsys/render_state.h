@@ -5,6 +5,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "gmod/imaterial.h"
 
@@ -28,6 +29,7 @@ struct SnapshotGroup {
     std::array<SnapshotId, kMaxPassesPerGroup> snapshots{};
     CBasePerMaterialContextData* contextData = nullptr;   // the shader's per-material draw cache
     uint32_t contextChangeId = 0;                          // the material's change id contextData was last drawn with
+    std::vector<ITexture*> contextTextures;                // what the draw that built contextData bound (ShaderSystem::drawMesh)
 };
 
 struct ShaderRenderState {

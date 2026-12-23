@@ -25,6 +25,7 @@ public:
     ITexture* loadCubeMap(const char* name, int creationFlags) override;
     void awaitHeader(ITexture* texture) override;
     ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
+    void markBound(ITexture* texture) override;
     ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
     void actualSize(ITexture* texture, int& width, int& height) override;
     void retain(ITexture* texture) override;
@@ -66,8 +67,9 @@ private:
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
     bool retargetView(const g64tex::TextureView& view, Binding& binding);
     void writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const;
+    void markBound(g64tex::Texture& texture);
     // Marks `texture` bound in `frame` for the streaming (DrawRunThread::Deferred on a worker).
-    static void markBound(void* services, void* texture, uint64_t frame);
+    static void applyBoundMark(void* services, void* texture, uint64_t frame);
 
     // The binding of (texture, frame key), through the cache in front of the two maps; null when there is none yet.
     Binding* cachedBinding(g64tex::Texture* texture, uint32_t frameKey);
