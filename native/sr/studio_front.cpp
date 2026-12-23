@@ -317,6 +317,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
     const BoneMatrix* bones = asBones(boneToWorld);
 
+    if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) && renderMeshCount_ == 0 && entityHiddenByOccluders(header, bones)) return;
     if (drawDirect(info, bones, flags)) return;
 
     // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own, STUDIORENDER_DRAW_WIREFRAME with the
@@ -412,6 +413,28 @@ bool StudioRenderFront::hiddenByOccluders(const DrawModelInfo& info, const Matri
     const float low[3] = {std::min(box.low.x, header.hullMin.x), std::min(box.low.y, header.hullMin.y), std::min(box.low.z, header.hullMin.z)};
     const float high[3] = {std::max(box.high.x, header.hullMax.x), std::max(box.high.y, header.hullMax.y), std::max(box.high.z, header.hullMax.z)};
     return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0);
+}
+
+// The same test for an animated model (an entity): only the world occludes, and the world does not move, so a moving entity is
+// tested where it is now. Its box is the box of its bone origins grown on every side by the model's bounding radius (times the
+// largest bone scale): a vertex lies within that distance of the bones that move it. Shadow-depth, stats and wireframe draws, and
+// render-mesh overrides, are never culled; a model at the eye (the view model) always reaches the near plane and is kept there.
+bool StudioRenderFront::entityHiddenByOccluders(const MdlHeader& header, const BoneMatrix* bones) const {
+    const int count = std::clamp(header.numBones, 1, 256);   // stock's bone loops stop at 0x100
+    float low[3] = {bones[0].m[0][3], bones[0].m[1][3], bones[0].m[2][3]};
+    float high[3] = {low[0], low[1], low[2]};
+    float scale = 1.0f;
+    for (int i = 0; i < count; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            low[k] = std::min(low[k], bones[i].m[k][3]);
+            high[k] = std::max(high[k], bones[i].m[k][3]);
+        }
+        scale = std::max(scale, largestScale(*reinterpret_cast<const Matrix3x4*>(&bones[i])));
+    }
+    const float grow = boundingRadius(header) * scale;
+    for (int k = 0; k < 3; ++k) { low[k] -= grow; high[k] += grow; }
+    static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    return services_->front->staticPropHidden(low, high, identity, true);
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
