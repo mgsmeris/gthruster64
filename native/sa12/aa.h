@@ -267,7 +267,7 @@ float4 psBlend(float4 pos : SV_Position) : SV_Target
     float4 own = t1.Load(int3(p, 0));
     float top = own.r, left = own.b;
     float bottom = LoadOrZero(t1, p + int2(0, 1)).g, right = LoadOrZero(t1, p + int2(1, 0)).a;
-    if (max(max(top, bottom), max(left, right)) <= 0) return c;
+    if (max(max(top, bottom), max(left, right)) <= 0) discard;      // the target holds c already: t0 is its copy
     bool horizontal = max(left, right) > max(top, bottom);
     float wa = horizontal ? left : top, wb = horizontal ? right : bottom;
     float4 na = Load(t0, p + (horizontal ? int2(-1, 0) : int2(0, -1)));

@@ -1215,6 +1215,11 @@ public:
             uint64_t ours = p.commitTicks + p.passTicks;
             uint64_t material = p.drawMeshTicks > ours ? p.drawMeshTicks - ours : 0;
             uint64_t passOther = p.passTicks > p.prepTicks + p.texTicks + p.recordTicks ? p.passTicks - p.prepTicks - p.texTicks - p.recordTicks : 0;
+            // what each kind of work has of the GPU's time (gpu_passes.h)
+            static GpuPassTotals lastPasses;
+            if (const std::string line = DescribePasses(frame.timer.totals, lastPasses, frame.gpuFrequency, uint64_t(frame.width) * frame.height); !line.empty())
+                Say("shaderapi12: %s", line.c_str());
+            lastPasses = frame.timer.totals;
             Say("shaderapi12: material draws split: material code %.2f ms, state commit %.2f ms, pass setup %.2f ms, targets and textures %.2f ms, recording %.2f ms, rest of pass %.2f ms; %llu draw calls, %llu passes per frame",
                 ms(material), ms(p.commitTicks), ms(p.prepTicks), ms(p.texTicks), ms(p.recordTicks), ms(passOther),
                 (unsigned long long)(p.meshCalls / f), (unsigned long long)(p.passes / f));
@@ -1571,6 +1576,7 @@ public:
             prepSceneTargets = device->render.sceneTargetsVersion;
         }
         st.tex = &texSet; st.rt = &targets;
+        if (R().Marks().Detailed()) st.pass = PassOfDraw(eff);
         {
             const uint64_t p2 = ProfNow();
             const uint64_t ticks = (p2 - p1);
@@ -1592,6 +1598,31 @@ public:
         r.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
         if (!InRun() && g_traceFrame.load(std::memory_order_relaxed) == TraceOn) TraceDraw(eff, st, cur.count ? cur.prims[0].m_NumIndices : 0, r.skipped != skippedBefore);
         if (r.unbound) ReportUnbound(eff, r.unbound);
+    }
+    // What the draw's GPU time is counted to (gpu_passes.h).
+    GpuPass PassOfDraw(const Snapshot& s)
+    {
+        const M4& p = xf.Top(Transforms::Projection);
+        const Mesh* vertices = cur.mesh->vertexOverride ? cur.mesh->vertexOverride : cur.mesh;
+        DrawTraits d;
+        switch (ClassifyProjection(p.m))
+        {
+        case DrawKind::Scene: d.projection = DrawTraits::Perspective; break;
+        case DrawKind::Interface: d.projection = DrawTraits::Orthographic; break;
+        case DrawKind::Other: d.projection = DrawTraits::Identity; break;
+        }
+        d.backBuffer = rtColor == SHADER_RENDERTARGET_BACKBUFFER;
+        d.shadowMap = s.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS;
+        d.sceneFinished = device->sceneFinished;
+        d.skyboxView = IsSkyboxProjection(p.m[2][2], p.m[3][2], p.m[2][3]);
+        d.compressedDepth = viewportSet && viewport.m_flMaxZ < 1.0f;
+        d.staticProp = R().grouping;
+        d.decalOffset = s.polyOffset == SHADER_POLYOFFSET_DECAL;
+        d.blended = s.blend != 0;
+        d.skinnedVertices = (vertices->format & VERTEX_BONE_INDEX) != 0;
+        d.normals = (s.vertexUsage & VERTEX_NORMAL) != 0;
+        d.shader = R().ShaderUseOf(s.vs, s_snapshots);
+        return PassOf(d);
     }
     // Diagnostics: a shader that reads a sampler without a texture of its type draws black there.
     // Logged once per snapshot, 60 at most, with the material.
@@ -3046,6 +3077,7 @@ public:
         if (!from || t->rtv == ~0u) { Say("shaderapi12: copy to texture %s: it is not a render target", t->name.c_str()); return; }
         if (!ct) device->render.ResolveScene();       // _rt_FullFrameFB within the multisampled scene
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); else f.BackTo(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        f.Mark(GpuPass::Copies);
         T().To(l, *t, D3D12_RESOURCE_STATE_RENDER_TARGET);
         device->render.Blit(from, fromFormat, fw, fh, sr, T().rtvs.At(t->rtv), t->dx.rtv, dr, true);
         texVersion++;
@@ -3060,6 +3092,7 @@ public:
         if (!targets.rtv.ptr) return;
         RECT sr = src ? RECT{ src->x, src->y, src->x + src->width, src->y + src->height } : RECT{ 0, 0, t->width, t->height };
         RECT dr = dst ? RECT{ dst->x, dst->y, dst->x + dst->width, dst->y + dst->height } : RECT{ 0, 0, LONG(targets.width), LONG(targets.height) };
+        device->frame.Mark(GpuPass::Copies);
         T().To(device->frame.List(), *t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         device->render.Blit(t->res.Get(), t->dx.srv, UINT(t->width), UINT(t->height), sr, targets.rtv, targets.rtvFormat, dr, true, targets.samples);
         texVersion++;
@@ -3193,6 +3226,7 @@ public:
         if (!device->frame.dev) return;
         UpdateTargets();
         auto* l = device->frame.List();
+        device->frame.Mark(GpuPass::Copies);
         D3D12_RECT rc{ 0, 0, LONG(targets.width), LONG(targets.height) };
         if (viewportSet && viewport.m_nWidth > 0)
             rc = { LONG(viewport.m_nTopLeftX), LONG(viewport.m_nTopLeftY), LONG(viewport.m_nTopLeftX + viewport.m_nWidth), LONG(viewport.m_nTopLeftY + viewport.m_nHeight) };
@@ -3755,6 +3789,7 @@ extern "C" const char* Sa12RecorderLeave(Sa12Recorder* recorder)
     else r.render.ReleaseHeld();
     r.render.grouping = false;
     sa12::t_run = nullptr;
+    r.render.runMarks.Close(r.list.Get());
     r.render.runList = nullptr;
     if (FAILED(r.list->Close()) && !r.run.hazard) r.run.hazard = "the worker's list did not close";
     return r.run.hazard;
@@ -3777,6 +3812,7 @@ extern "C" bool Sa12RunEnd(Sa12Recorder* const* recorders, int count, bool keep)
     if (kept)
     {
         ID3D12CommandList* lists[Frame::MaxRunLists];
+        PassRecorder* marks[Frame::MaxRunLists];
         for (int i = 0; i < count; i++)
         {
             Recorder& r = *recorders[i];
@@ -3793,14 +3829,15 @@ extern "C" bool Sa12RunEnd(Sa12Recorder* const* recorders, int count, bool keep)
             s_dev.render.viewModelDepth = (std::max)(s_dev.render.viewModelDepth, fx.viewModelDepth);
             r.render.MergeCountsInto(s_dev.render);
             lists[i] = r.list.Get();
+            marks[i] = &r.render.runMarks;
         }
-        s_dev.frame.SubmitWith(lists, UINT(count));
+        s_dev.frame.SubmitWith(lists, marks, UINT(count));
         s_api.AdoptRunEnd(recorders[count - 1]->api);
     }
     else
     {
         s_api = s_runStart;
-        for (int i = 0; i < count; i++) recorders[i]->render.ClearCounts();
+        for (int i = 0; i < count; i++) { recorders[i]->render.ClearCounts(); recorders[i]->render.runMarks.Drop(); }
     }
     g_apiLock.unlock();
     return kept;
@@ -3855,11 +3892,14 @@ extern "C" void Sa12CaptureOccluderDepth(const float view[16], const float proje
     Device& d = s_dev;
     if (InRun() || !d.render.occlusion || !d.frame.dev || d.sceneFinished) return;
     if (s_api.rtColor != SHADER_RENDERTARGET_BACKBUFFER || s_api.rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) return;
+    // The 3D skybox's view: the main view's capture follows in the same frame and takes its place, and tests no prop of the skybox.
+    if (IsSkyboxProjection(projection[10], projection[14], projection[11])) return;
     OccluderDepth::Source source{};
     if (d.render.msaa.Active()) source = { d.render.msaa.Depth(), d.frame.DepthReadFormat(), d.render.msaa.Samples() };
     else if (d.frame.depthReadable) source = { d.frame.depth.Get(), d.frame.DepthReadFormat(), 1 };
     else return;
     d.render.ReleaseHeld();
+    d.frame.Mark(GpuPass::Occluders);
     d.render.occluders.Capture(d.frame, d.render.retire, source, view, projection, frame, sceneView);
     d.render.generation = ~0ull;    // the next draw sets its own root signature, heaps and targets again
     if (!d.render.occluders.Error().empty())
@@ -3895,6 +3935,26 @@ extern "C" void Sa12GroupDraws(bool on)
         return;
     }
     s_dev.render.grouping = on;
+}
+// The GPU time per pass so far (gpu_passes.h), and which frames it is taken on (the tests' view).
+extern "C" uint64_t Sa12GpuPassTotals(sa12::GpuPassTotals* out)
+{
+    sa12::ApiLock lock;
+    *out = sa12::s_dev.frame.timer.totals;
+    return sa12::s_dev.frame.gpuFrequency;
+}
+// The GPU time of the frames finished so far, sampled or not, and their number.
+extern "C" void Sa12GpuTime(uint64_t* ticks, uint64_t* frames)
+{
+    sa12::ApiLock lock;
+    *ticks = sa12::s_dev.frame.gpuTicks.load(std::memory_order_relaxed);
+    *frames = sa12::s_dev.frame.gpuFrames.load(std::memory_order_acquire);
+}
+extern "C" void Sa12SampleGpuPasses(uint32_t passesEvery, uint32_t shadingEvery)
+{
+    sa12::ApiLock lock;
+    sa12::s_dev.frame.timer.passesEvery = passesEvery;
+    sa12::s_dev.frame.timer.shadingEvery = shadingEvery;
 }
 // Instanced props so far: static-prop draws held for grouping, the instanced draws made of them and the instances those drew.
 extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances)

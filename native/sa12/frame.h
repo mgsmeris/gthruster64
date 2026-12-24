@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <future>
 #include "depth.h"
+#include "gpu_passes.h"
 #include "hdr_output.h"
 #include "parallel.h"
 
@@ -56,10 +57,13 @@ public:
     HdrOutput hdr;
     static constexpr DXGI_FORMAT SdrFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
     uint64_t buffersMade = 0;           // bumps whenever the buffers Back gives are made again
-    // GPU time of a frame: every list the frame submits gets a timestamp where it starts and one where it ends, and the
-    // spans are added up once the GPU is past the frame. The time the GPU sat idle between two submits of a frame (the
-    // render thread still recording) is not in it, so a CPU-bound frame does not look GPU-bound. Render thread writes,
-    // any thread reads the totals.
+    // GPU time of a frame (gpu_passes.h): the time of every list the frame submits, added up once the GPU is past the
+    // frame, and what each kind of work has of it. The time the GPU sat idle between two submits of a frame (the render
+    // thread still recording) is not in it, so a CPU-bound frame does not look GPU-bound. Render thread writes, any thread
+    // reads gpuTicks and gpuFrames.
+    GpuTimer timer;
+    PassRecorder marks;                 // the frame's open list's
+    static_assert(GpuTimer::Slots == Frames, "a slot of timestamps per frame slot");
     // ProfNow ticks the thread spent waiting for the GPU (frame fences) and the swap chain (frame latency)
     std::atomic<uint64_t> idleTicks{0};
     std::atomic<uint64_t> gpuTicks{ 0 }, gpuFrames{ 0 };
@@ -95,7 +99,7 @@ public:
         dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap));
         rtvSize = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         hdr.Attach(dev.Get(), factory, wnd);
-        MakeGpuTimer();
+        gpuFrequency = timer.Make(dev.Get(), queue.Get()) ? timer.Frequency() : 0;
         if (const char* why = BackBufferViews(w, h)) return why;
         if (const char* why = DepthBuffer(w, h)) return why;
         return UpdateOutput(true);      // HDR from the first frame when it is on
@@ -107,7 +111,7 @@ public:
         if (remaking.valid()) remaking.wait();
         remaking = {};
         hdr.Release();
-        stampHeap.Reset(); stampReadback.Reset(); gpuFrequency = 0;
+        marks.Drop(); timer.Release(); gpuFrequency = 0;
         for (auto& b : back) b.Reset();
         depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
@@ -152,12 +156,13 @@ public:
         D3D12_VIEWPORT vp{ 0, 0, float(width), float(height), 0, 1 };
         D3D12_RECT sc{ 0, 0, LONG(width), LONG(height) };
         list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc);
-        if (gpuFrequency && pairs[slot] < StampPairs)
-        {
-            list->EndQuery(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * StampPairs + pairs[slot]) * 2);
-            pairOpen = true;
-        }
+        marks.Open(timer, list.Get());
         return list.Get();
+    }
+    // What is recorded into the frame's list from here on is timed as `p`, until a draw or a pass of another kind.
+    void Mark(GpuPass p)
+    {
+        if (!InRun()) marks.Enter(List(), p);
     }
 
     // z is the stock depth to clear to (1: everything far)
@@ -179,19 +184,14 @@ public:
         List();
         if (hdr.Active())
         {
+            Mark(GpuPass::HdrOutput);
             ToState(HdrOutput::CanvasIdleState);
             hdr.Compose(list.Get(), back[swap->GetCurrentBackBufferIndex()].Get(), SwapRtv());
             hdr.NewFrame();
         }
         else ToState(D3D12_RESOURCE_STATE_PRESENT);
-        CloseStampPair();
-        if (pairs[slot])
-        {
-            list->ResolveQueryData(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * StampPairs * 2, pairs[slot] * 2, stampReadback.Get(),
-                UINT64(slot) * StampPairs * 16);
-            resolved[slot] = pairs[slot];
-        }
-        pairs[slot] = 0;
+        EndMarks();
+        timer.Resolve(list.Get());
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
@@ -201,7 +201,7 @@ public:
         frameFence[slot] = fenceValue;
         slot = (slot + 1) % Frames;
         Wait(frameFence[slot]);
-        ReadGpuTime(slot);              // the GPU is past the frame this slot held
+        ReadGpuTime();                  // the GPU is past the frame this slot held
         alloc[slot]->Reset();
         if (latency)
         {
@@ -218,7 +218,7 @@ public:
     void CaptureScene()
     {
         if (!hdr.Active()) return;
-        List();
+        Mark(GpuPass::HdrOutput);
         ToState(D3D12_RESOURCE_STATE_COPY_SOURCE);
         hdr.CaptureScene(list.Get());
         ToState(D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -239,7 +239,7 @@ public:
         if (InRun()) { RunHazard("a submit"); return; }
         ReleaseHeld();
         if (!open) return;
-        CloseStampPair();
+        EndMarks();
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
@@ -247,18 +247,19 @@ public:
         submits[why]++;
     }
     // A parallel run kept: what this list recorded before the run, then the workers' lists in slice order, in one submission.
-    void SubmitWith(ID3D12CommandList* const* lists, UINT count)
+    // listMarks: the timing marks of each of them.
+    void SubmitWith(ID3D12CommandList* const* lists, PassRecorder* const* listMarks, UINT count)
     {
         ID3D12CommandList* all[1 + MaxRunLists];
         UINT n = 0;
         ReleaseHeld();
         if (open)
         {
-            CloseStampPair();
+            EndMarks();
             list->Close(); open = false;
             all[n++] = list.Get();
         }
-        for (UINT i = 0; i < count && n < 1 + MaxRunLists; i++) all[n++] = lists[i];
+        for (UINT i = 0; i < count && n < 1 + MaxRunLists; i++) { all[n++] = lists[i]; listMarks[i]->AddTo(timer); }
         queue->ExecuteCommandLists(n, all);
         queue->Signal(fence.Get(), ++fenceValue);
         runSubmits++;
@@ -356,71 +357,25 @@ public:
     void Drain()
     {
         if (!fence) return;
-        if (open) { list->Close(); open = false; pairOpen = false; pairs[slot] = 0; }   // dropped: its stamps never run
+        if (open) { list->Close(); open = false; marks.Drop(); timer.DropFrame(); }   // dropped: its stamps never run
         Idle();
     }
 
 private:
-    ComPtr<ID3D12QueryHeap> stampHeap;
-    static constexpr UINT StampPairs = 16;    // submits of one frame that are timed; later ones in the frame are not
-    ComPtr<ID3D12Resource> stampReadback;     // StampPairs start and end timestamps per slot
-    UINT pairs[Frames] = {};                  // pairs closed in the slot's frame so far (recording)
-    UINT resolved[Frames] = {};               // pairs the slot's finished frame resolved, to be read
-    bool pairOpen = false;                    // the open list has its start stamp
-
-    // The open list ends here (submit or present): its end stamp.
-    void CloseStampPair()
+    // The open list ends here (submit or present).
+    void EndMarks()
     {
-        if (!pairOpen) return;
-        list->EndQuery(stampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * StampPairs + pairs[slot]) * 2 + 1);
-        pairs[slot]++;
-        pairOpen = false;
+        marks.Close(list.Get());
+        marks.AddTo(timer);
     }
-
-    void MakeGpuTimer()
+    // The slot's last frame has finished on the GPU (its fence was waited for): its time is added, and the next frame's starts. A fence
+    // wait returns at once on a removed device, with nothing resolved.
+    void ReadGpuTime()
     {
-        for (UINT s = 0; s < Frames; s++) pairs[s] = resolved[s] = 0;   // a new heap: nothing of an earlier device's frames
-        pairOpen = false;
-        UINT64 f = 0;
-        if (FAILED(queue->GetTimestampFrequency(&f)) || !f) return;
-        D3D12_QUERY_HEAP_DESC qd{ D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Frames * StampPairs * 2, 0 };
-        if (FAILED(dev->CreateQueryHeap(&qd, IID_PPV_ARGS(&stampHeap)))) return;
-        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = Frames * StampPairs * 16; rd.Height = 1; rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&stampReadback))))
-        {
-            stampHeap.Reset();
-            return;
-        }
-        gpuFrequency = f;
-    }
-    // The slot's frame has finished on the GPU (its fence was waited for): its two timestamps are final.
-    void ReadGpuTime(UINT s)
-    {
-        const UINT n = resolved[s];
-        if (!n) return;
-        resolved[s] = 0;
-        if (dev->GetDeviceRemovedReason() != S_OK) return;   // the fence wait returned at once: nothing was resolved
-        const D3D12_RANGE range{ SIZE_T(s) * StampPairs * 16, SIZE_T(s) * StampPairs * 16 + SIZE_T(n) * 16 };
-        void* p = nullptr;
-        if (FAILED(stampReadback->Map(0, &range, &p))) return;
-        const uint64_t* t = reinterpret_cast<const uint64_t*>(static_cast<const char*>(p) + range.Begin);
-        uint64_t busy = 0;
-        bool sane = true;
-        for (UINT i = 0; i < n; i++)
-        {
-            if (t[i * 2 + 1] < t[i * 2]) { sane = false; break; }
-            busy += t[i * 2 + 1] - t[i * 2];
-        }
-        const D3D12_RANGE none{ 0, 0 };
-        stampReadback->Unmap(0, &none);
-        if (sane && busy < gpuFrequency)      // a frame of a second or more of GPU work is a bad read, not a frame
-        {
-            gpuTicks.fetch_add(busy, std::memory_order_relaxed);
-            gpuFrames.fetch_add(1, std::memory_order_release);
-        }
+        const GpuTimer::FrameTime t = timer.Begin(slot, presents, dev->GetDeviceRemovedReason() == S_OK);
+        if (!t.valid) return;
+        gpuTicks.fetch_add(t.ticks, std::memory_order_relaxed);
+        gpuFrames.fetch_add(1, std::memory_order_release);
     }
 
     void Wait(uint64_t v)
