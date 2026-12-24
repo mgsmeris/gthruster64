@@ -929,6 +929,11 @@ public:
         aaRequest = NoAaRequest;
         stockSamples = m.m_nAASamples;
         render.quality.aa = AaMethod::None;
+        if (!AaAvailable(g_quality.aa))
+        {
+            Say("shaderapi12: anti-aliasing %s is not available on this device; SMAA instead", InfoOf(g_quality.aa).name);
+            g_quality.aa = AaMethod::Smaa;
+        }
         UseAaMethod(stockSamples > 1 ? MultisampledMethod(stockSamples) : g_quality.aa);
         StartAaFrame();
         if (g_warmup) StartWarmup(a);
@@ -4274,10 +4279,12 @@ extern "C" int Sa12AaMethodCost(int method)
 {
     return method >= 0 && method < int(sa12::AaMethod::Count) ? sa12::InfoOf(sa12::AaMethod(method)).cost : 0;
 }
+// Before the device is made every method counts as available: the options are read then, and the device checks the one chosen.
 extern "C" bool Sa12AaMethodAvailable(int method)
 {
+    if (method < 0 || method >= int(sa12::AaMethod::Count)) return false;
     sa12::ApiLock lock;
-    return sa12::s_dev.AaAvailable(sa12::AaMethod(method));
+    return !sa12::s_dev.frame.dev || sa12::s_dev.AaAvailable(sa12::AaMethod(method));
 }
 extern "C" void Sa12SetAaMethod(int method)
 {

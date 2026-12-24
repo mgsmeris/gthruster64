@@ -466,8 +466,15 @@ int main(int argc, char** argv)
         }
         if (!getenv("SA12_BENCH")) SetEnvironmentVariableA("SA12_DEBUG", "1");   // the benchmark runs without the validation layer
         SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");    // draws are read back at once: shaders made at first draw
+        // the options file is read before there is a device: a method that needs one must still be taken
+        const bool offered = Sa12AaMethodAvailable(aatest::Fsr) && Sa12AaMethodAvailable(aatest::Msaa4x);
+        Sa12SetAaMethod(aatest::Fsr);
         CreateInterfaceFn f = mgr->SetMode(w, 0, mode);
         Check(f != nullptr, "SetMode made the device and swap chain");
+        Check(offered && Sa12GetAaMethod() == (Sa12AaMethodAvailable(aatest::Fsr) ? aatest::Fsr : aatest::Smaa),
+              "an anti-aliasing method chosen before the device is taken by it, or SMAA where it has none", Sa12AaMethodName(Sa12GetAaMethod()));
+        Sa12SetAaMethod(aatest::None);
+        static_cast<IShaderDevice*>(sa12::Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr))->Present();
         if (f) Check(f(SHADERAPI_INTERFACE_VERSION, nullptr) == sa12::Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr), "SetMode's factory gives the shader API");
         auto* hw = static_cast<IMaterialSystemHardwareConfig*>(sa12::Sa12CreateInterface(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
         char d[80]; snprintf(d, sizeof d, "dx level %d, max %d", hw->GetDXSupportLevel(), hw->GetMaxDXSupportLevel());
