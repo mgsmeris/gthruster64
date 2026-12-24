@@ -4,6 +4,7 @@
 // current one. The stock functions are CMaterialSystem::UpdateConfig (0x250f0) and OverrideConfig (0x1f090) of the game's DLL; both
 // start by comparing the whole 0x7C-byte structure, so an unchanged configuration costs nothing.
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "console.h"
@@ -30,6 +31,26 @@ bool materialsDiffer(const MaterialSystem_Config_t& a, const MaterialSystem_Conf
            a.nFullbright != b.nFullbright || a.m_bSupportFlashlight != b.m_bSupportFlashlight || a.bShowNormalMap != b.bShowNormalMap;
 }
 
+// `config` with the fields of materialsDiffer as `shaders` has them.
+MaterialSystem_Config_t withShaderFieldsOf(MaterialSystem_Config_t config, const MaterialSystem_Config_t& shaders) {
+    constexpr unsigned kShaderFlags = MATSYS_VIDCFG_FLAGS_DISABLE_SPECULAR | MATSYS_VIDCFG_FLAGS_DISABLE_BUMPMAP | MATSYS_VIDCFG_FLAGS_REDUCE_FILLRATE |
+                                      MATSYS_VIDCFG_FLAGS_ENABLE_HDR;
+    config.m_Flags = (config.m_Flags & ~kShaderFlags) | (shaders.m_Flags & kShaderFlags);
+    config.dxSupportLevel = shaders.dxSupportLevel;
+    config.m_bFastNoBump = shaders.m_bFastNoBump;
+    config.bSoftwareLighting = shaders.bSoftwareLighting;
+    config.proxiesTestMode = shaders.proxiesTestMode;
+    config.bDrawFlat = shaders.bDrawFlat;
+    config.nFullbright = shaders.nFullbright;
+    config.m_bSupportFlashlight = shaders.m_bSupportFlashlight;
+    config.bShowNormalMap = shaders.bShowNormalMap;
+    return config;
+}
+
+// What a frame gives to a change of the shader configuration, and to freeing the states it replaced.
+constexpr std::chrono::milliseconds kRebuildStep{5};
+constexpr std::chrono::milliseconds kFreeStep{1};
+
 // A different back buffer, by the stock test (OverrideConfig, 0x1fc1d to 0x1fd45): the size, the refresh rate, multisampling, the
 // window mode, the stencil buffer and flag bit 16; the sync only in full screen, where Direct3D 9 needs a device reset for it. A change
 // the stock DLL does not count must not count here either: the engine's mode change callbacks reach the client DLL, and the engine
@@ -48,7 +69,7 @@ bool videoModeDiffers(const MaterialSystem_Config_t& previous, const MaterialSys
 
 MaterialSystem_Config_t MaterialSystem::configFromConsole() const {
     // What the console does not own (the size and window mode, set by SetMode, the HDR level and the dx level) stays as it is.
-    MaterialSystem_Config_t config = config_;
+    MaterialSystem_Config_t config = requestedConfig();
     config.SetFlag(MATSYS_VIDCFG_FLAGS_NO_WAIT_FOR_VSYNC, consoleInt("mat_vsync", 0) == 0);
     config.SetFlag(MATSYS_VIDCFG_FLAGS_FORCE_TRILINEAR, consoleInt("mat_trilinear", 0) != 0);
     config.SetFlag(MATSYS_VIDCFG_FLAGS_FORCE_HWSYNC, consoleInt("mat_forcehardwaresync", 1) != 0);
@@ -158,10 +179,13 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
     // The result tells the engine to redownload every lightmap (engine.dll 1147A0, asked every frame by 154600 through
     // UpdateConfig). Stock (0x1f090) returns false for an unchanged configuration, forced or not, and true only for a forced
     // change or a change of bAllowCheats; anything else here would rebuild the map's lightmaps every frame.
-    if (std::memcmp(&config, &config_, sizeof config) == 0) return false;
-    const MaterialSystem_Config_t previous = config_;
-    config_ = config;
-    if (backend_) backend_->shaders().setFlashlightSupport(config_.m_bSupportFlashlight);
+    const MaterialSystem_Config_t previous = requestedConfig();
+    if (std::memcmp(&config, &previous, sizeof config) == 0) return false;
+    const MaterialSystem_Config_t drawn = config_;
+    // While a change of the shader configuration is under way, the shaders keep the configuration their materials were made for.
+    const bool spreadRebuild = live() && !forceUpdate && (rebuildingConfig_ || materialsDiffer(previous, config));
+    showConfig(spreadRebuild ? withShaderFieldsOf(config, drawn) : config);
+    if (rebuildingConfig_) rebuildingConfig_ = config;
     const bool redownloadLightmaps = forceUpdate || previous.bAllowCheats != config.bAllowCheats;
     if (!live()) return redownloadLightmaps;
     if (videoModeDiffers(previous, config)) {
@@ -187,12 +211,58 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
         live()->textures().setPicmip(config.skipMipLevels);
         ReloadTextures();
     }
-    if (rebuildMaterials) {
+    if (forceUpdate) {
         UncacheAllMaterials();
         CacheUsedMaterials();
+    } else if (rebuildMaterials) {
+        if (materialsDiffer(drawn, config)) {
+            rebuildingConfig_ = config;
+            materialRebuild_.start();
+            stepMaterialRebuild();   // a handful of materials is done at once
+        } else {
+            rebuildingConfig_.reset();   // back to what the materials were made for
+            materialRebuild_.abandon();
+        }
     }
     Unlock(lock);
     return redownloadLightmaps;
+}
+
+const MaterialSystem_Config_t& MaterialSystem::requestedConfig() const { return rebuildingConfig_ ? *rebuildingConfig_ : config_; }
+
+void MaterialSystem::showConfig(const MaterialSystem_Config_t& config) {
+    config_ = config;
+    if (backend_) backend_->shaders().setFlashlightSupport(config_.m_bSupportFlashlight);
+}
+
+void MaterialSystem::stepMaterialRebuild() {
+    if (materialRebuild_.building()) {
+        const MaterialSystem_Config_t drawn = config_;
+        const MaterialLock_t lock = Lock();
+        live()->drain();
+        MaterialDict& materials = backend_->materials();
+        {
+            const auto loadsPaused = materials.loader().pause();
+            const auto deadline = MaterialRebuild::Clock::now() + kRebuildStep;   // from here: the waits above are not its work
+            showConfig(*rebuildingConfig_);
+            if (materialRebuild_.build(materials, deadline)) {
+                materialRebuild_.adopt(materials);
+                rebuildingConfig_.reset();
+            } else {
+                showConfig(drawn);
+            }
+        }
+        Unlock(lock);
+    } else if (materialRebuild_.freeing()) {
+        materialRebuild_.free(backend_->materials(), MaterialRebuild::Clock::now() + kFreeStep);
+    }
+}
+
+void MaterialSystem::endMaterialRebuild() {
+    if (!rebuildingConfig_) return;
+    showConfig(*rebuildingConfig_);
+    rebuildingConfig_.reset();
+    materialRebuild_.abandon();
 }
 
 }   // namespace g64ms

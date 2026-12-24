@@ -8,6 +8,7 @@
 #pragma once
 #include <cstdint>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gmod/imaterial.h"
@@ -79,6 +80,10 @@ public:
     }
     void bind(void* renderable);
     void release();
+    void swap(MaterialProxySet& other) noexcept {
+        proxies_.swap(other.proxies_);
+        std::swap(factory_, other.factory_);
+    }
     bool empty() const { return proxies_.empty(); }
     size_t size() const { return proxies_.size(); }
 

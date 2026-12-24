@@ -5,9 +5,10 @@
 //   - The anti-aliasing list shows the renderer's methods (Sa12AaMethod*), each on a background coloured by its cost: green
 //     light, yellow moderate, orange noticeable, red heavy. The stock list stays on the page, hidden, at "None": the stock
 //     code still writes mat_antialias from it, and the renderer's method is set through its own call.
-//   - New rows below the stock ones: HDR output (only when the screen supports it), render distance (farview::Steps), finer mip
-//     levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
-//     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
+//   - New rows below the stock ones: HDR output (only when the screen supports it), render distance (a slider over
+//     farview::Steps with its choice shown beside it; a list when the slider's code is not the known one), finer mip levels,
+//     ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The controls
+//     under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
 //   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
 //     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output and the gfx_ switches.
 //
@@ -23,9 +24,17 @@
 //   (BBC30), which sets the scheme's Menu colours through Button::SetDefaultColor (vtable 0x870) and SetArmedColor (0x878);
 //   its user data at +2D8. IPanel (vgui2.dll VGUI_Panel009) has the virtual destructor first, so its slots are the public
 //   header's plus one (FindChildByName calls GetChildCount at 0x88, GetChild at 0x90, GetPanel at 0x1B8).
+//   vgui::Slider ctor 88DC0 (this, parent, name, most-derived flag), 238h bytes (its build factory, 893D0), vtable 14D4A8 with 237
+//   slots, the ones of the public Slider.h from 0x6A0 on in its order: SetValue (value, send the change message), GetValue 0x6A8,
+//   SetRange 0x6B0, SetNumTicks 0x6E0, EstimateValueAtPos 0x6F0, GetTrackRect 0x738. Fields: +1DC the range, +1EC the value, +208
+//   the nob's width (float). The mouse and key handlers reach all of these through the vtable. EstimateValueAtPos rounds down, which
+//   loses a step whenever the nob's whole pixel lies just before the step's place: nothing over a range of a hundred, a jump back at
+//   the first touch over seven. Our slider therefore has a vtable of its own, stock's with two slots replaced (SliderEstimate, which
+//   takes the nearest step, and SliderSetValue, which shows the choice). Label::SetText (const char*) 854B0 is Label's slot 0x6A8.
 #pragma once
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -73,6 +82,28 @@ inline const Code KnownCode[] = {
     { RvaOperatorNew, { 0x48, 0x8B, 0x05, 0x31, 0x40, 0x10, 0x00, 0x48, 0x8B, 0xD1, 0x48, 0x8B } },
 };
 
+// vgui::Slider (see above): checked apart, since the render distance falls back to a list without it.
+constexpr size_t RvaSliderVt = 0x14D4A8, SliderSlots = 237, SliderBytes = 0x238, FieldSliderNobWidth = 0x208;
+constexpr size_t RvaSliderCtor = 0x88DC0, RvaSliderSetValue = 0x8A720, RvaSliderEstimate = 0x897D0, RvaLabelSetText = 0x854B0;
+constexpr size_t VtSliderSetValue = 0x6A0, VtSliderGetValue = 0x6A8, VtSliderSetRange = 0x6B0, VtSliderSetNumTicks = 0x6E0,
+                 VtSliderEstimate = 0x6F0, VtSliderTrackRect = 0x738;
+inline const Code KnownSliderCode[] = {
+    { RvaSliderCtor, { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48 } },
+    { RvaSliderSetValue, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48 } },
+    { 0x89AF0, { 0x8B, 0x81, 0xEC, 0x01, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC } },              // GetValue
+    { 0x8A500, { 0x8B, 0x81, 0xEC, 0x01, 0x00, 0x00, 0x45, 0x8B, 0xC8, 0x89, 0x91, 0xDC } },              // SetRange
+    { 0x8A4F0, { 0x89, 0x91, 0x30, 0x02, 0x00, 0x00, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC } },              // SetNumTicks
+    { RvaSliderEstimate, { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B } },
+    { 0x89A80, { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC } },              // GetTrackRect
+    { 0x893D0, { 0x48, 0x83, 0xEC, 0x28, 0xB9, 0x38, 0x02, 0x00, 0x00, 0xE8, 0x02, 0xD0 } },              // the factory: 238h bytes
+    { RvaLabelSetText, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48 } },
+};
+struct VtSlot { size_t offset, rva; };
+inline const VtSlot KnownSliderSlots[] = {
+    { VtSliderSetValue, RvaSliderSetValue }, { VtSliderGetValue, 0x89AF0 }, { VtSliderSetRange, 0x8A500 },
+    { VtSliderSetNumTicks, 0x8A4F0 }, { VtSliderEstimate, RvaSliderEstimate }, { VtSliderTrackRect, 0x89A80 },
+};
+
 // ---- IPanel slots (vgui2.dll)
 constexpr size_t IpSetPos = 2, IpGetPos = 3, IpSetSize = 4, IpGetSize = 5, IpSetVisible = 14;
 
@@ -89,6 +120,10 @@ constexpr int kNoCost = -1;
 
 using ComboCtorFn = void* (*)(void* self, void* parent, const char* name, int lines, bool allowEdit, int mostDerived);
 using LabelCtorFn = void* (*)(void* self, void* parent, const char* name, const char* text, int mostDerived);
+using SliderCtorFn = void* (*)(void* self, void* parent, const char* name, int mostDerived);
+using SliderSetValueFn = void (*)(void* slider, int value, bool sendMessage);
+using SliderEstimateFn = int (*)(void* slider, int x, int y);
+using LabelSetTextFn = void (*)(void* label, const char* text);
 using AllocFn = void* (*)(size_t bytes);
 using KvCtorFn = void* (*)(void* self, const char* name, const char* key, int value);
 using KvGetIntFn = int (*)(void* keyValues, const char* key, int fallback);
@@ -134,7 +169,9 @@ struct Page {
     void* stockAaCombo = nullptr;
     void* aaCombo = nullptr;
     void* hdrCombo = nullptr;
-    void* distanceCombo = nullptr;   // render distance: farview::Steps, coloured by cost
+    void* distanceSlider = nullptr;  // render distance: the index of farview::Steps
+    void* distanceText = nullptr;    // the label beside the slider, showing the choice
+    void* distanceCombo = nullptr;   // in place of the slider when that is not the known one: the same steps, coloured by cost
     int distanceItemIds[farview::StepCount] = {};
     void* switchCombos[kSwitchCount] = {};
     std::vector<AaChoice> aaChoices;
@@ -152,6 +189,7 @@ struct Page {
 struct State {
     unsigned char* ui = nullptr;
     void* ipanel = nullptr;
+    void* sliderVt[1 + SliderSlots] = {};   // our slider's vtable after its type information; empty: no slider
     g64gfx::RendererGraphics graphics;
     std::wstring optionsFile;
     bool reversedDepthRunning = false;   // as the device was made: the running value passed back on every quality change
@@ -214,6 +252,54 @@ inline void* NewLabel(void* dialog, const char* name, const char* text)
 {
     void* memory = At<AllocFn>(RvaOperatorNew)(LabelBytes);
     return memory ? At<LabelCtorFn>(RvaLabelCtor)(memory, dialog, name, text, 1) : nullptr;
+}
+
+// ---- the render distance slider
+inline void ShowDistanceText(int step)
+{
+    if (void* label = g_state.page.distanceText) At<LabelSetTextFn>(RvaLabelSetText)(label, farview::Steps[std::clamp(step, 0, farview::StepCount - 1)].name);
+}
+inline int SliderValue(void* slider) { return Virtual<int (*)(void*)>(slider, VtSliderGetValue)(slider); }
+inline void SliderSetValue(void* slider, int value, bool sendMessage)
+{
+    At<SliderSetValueFn>(RvaSliderSetValue)(slider, value, sendMessage);
+    if (slider == g_state.page.distanceSlider) ShowDistanceText(SliderValue(slider));
+}
+// Half a step to the right of the nob's place, so that stock's rounding down gives the nearest step. SetValue clamps the result.
+inline int SliderEstimate(void* slider, int x, int y)
+{
+    int trackX = 0, trackY = 0, trackWide = 0, trackTall = 0;
+    Virtual<void (*)(void*, int&, int&, int&, int&)>(slider, VtSliderTrackRect)(slider, trackX, trackY, trackWide, trackTall);
+    const float nobWide = *reinterpret_cast<const float*>(static_cast<const unsigned char*>(slider) + FieldSliderNobWidth);
+    const float halfStep = (static_cast<float>(trackWide) - nobWide) / (2.0f * (farview::StepCount - 1));
+    return At<SliderEstimateFn>(RvaSliderEstimate)(slider, x + static_cast<int>(halfStep), y);
+}
+// nullptr when vgui::Slider is the known one.
+inline const char* CheckSlider(const unsigned char* ui)
+{
+    for (const Code& code : KnownSliderCode)
+        if (memcmp(ui + code.rva, code.bytes, sizeof code.bytes)) return "a slider function differs from the known build";
+    const auto vt = reinterpret_cast<const unsigned char* const*>(ui + RvaSliderVt);
+    for (const VtSlot& slot : KnownSliderSlots)
+        if (vt[slot.offset / 8] != ui + slot.rva) return "the slider's function table differs from the known build";
+    return nullptr;
+}
+inline void MakeSliderVtable(void* (&table)[1 + SliderSlots], unsigned char* ui)
+{
+    memcpy(table, reinterpret_cast<void**>(ui + RvaSliderVt) - 1, sizeof table);
+    table[1 + VtSliderSetValue / 8] = reinterpret_cast<void*>(&SliderSetValue);
+    table[1 + VtSliderEstimate / 8] = reinterpret_cast<void*>(&SliderEstimate);
+}
+inline void* NewDistanceSlider(void* dialog, const char* name)
+{
+    if (!g_state.sliderVt[1]) return nullptr;
+    void* memory = At<AllocFn>(RvaOperatorNew)(SliderBytes);
+    void* slider = memory ? At<SliderCtorFn>(RvaSliderCtor)(memory, dialog, name, 1) : nullptr;
+    if (!slider) return nullptr;
+    *static_cast<void***>(slider) = g_state.sliderVt + 1;
+    Virtual<void (*)(void*, int, int)>(slider, VtSliderSetRange)(slider, 0, farview::StepCount - 1);
+    Virtual<void (*)(void*, int)>(slider, VtSliderSetNumTicks)(slider, farview::StepCount - 1);   // the gaps between the ticks
+    return slider;
 }
 
 inline bool OptionOn(const std::vector<gtl::Option>& options, const char* key)
@@ -335,8 +421,18 @@ inline bool Extend(void* dialog)
         }
     }
     if (g_state.setViewDistance) {
-        page.distanceCombo = NewCombo(dialog, "G64ViewDistance");
-        if (page.distanceCombo) {
+        page.distanceSlider = NewDistanceSlider(dialog, "G64ViewDistance");
+        if (page.distanceSlider) {
+            const Cell at = cells[cell];
+            place(page.distanceSlider, "G64ViewDistanceLabel", "Render distance");
+            const int sliderWide = comboWide / 2, textX = sliderWide + kLabelGap;
+            SetSize(VPanel(page.distanceSlider), sliderWide, comboTall);
+            page.distanceText = NewLabel(dialog, "G64ViewDistanceText", farview::Steps[0].name);
+            if (page.distanceText) {
+                Place(page.distanceText, at.x + textX, at.comboY);
+                SetSize(VPanel(page.distanceText), labelWide - textX, comboTall);
+            }
+        } else if ((page.distanceCombo = NewCombo(dialog, "G64ViewDistance")) != nullptr) {
             place(page.distanceCombo, "G64ViewDistanceLabel", "Render distance");
             for (int i = 0; i < farview::StepCount; i++)
                 page.distanceItemIds[i] = AddItem(page.distanceCombo, farview::Steps[i].name, PackItem(i, farview::Steps[i].cost));
@@ -390,10 +486,12 @@ inline void ShowCurrent(Page& page)
     }
     if (current >= 0) ActivateItem(page.aaCombo, page.aaItemIds[current]);
     if (page.hdrCombo) ActivateItem(page.hdrCombo, page.hdrItemIds[graphics.hdrEnabled() ? 1 : 0]);
-    if (page.distanceCombo) {
+    if (page.distanceSlider || page.distanceCombo) {
         const std::string value = gtl::ReadOptionValue(g_state.optionsFile, "gfx_view_distance");
-        int step = value.empty() ? (OptionOn(options, "gfx_unlimited_distance") ? farview::StepCount - 1 : 0) : atoi(value.c_str());
-        ActivateItem(page.distanceCombo, page.distanceItemIds[std::clamp(step, 0, farview::StepCount - 1)]);
+        const int stored = value.empty() ? (OptionOn(options, "gfx_unlimited_distance") ? farview::StepCount - 1 : 0) : atoi(value.c_str());
+        const int step = std::clamp(stored, 0, farview::StepCount - 1);
+        if (page.distanceSlider) SliderSetValue(page.distanceSlider, step, false);
+        else ActivateItem(page.distanceCombo, page.distanceItemIds[step]);
     }
     for (size_t i = 0; i < kSwitchCount; i++)
         if (page.switchCombos[i]) ActivateItem(page.switchCombos[i], page.switchItemIds[i][OptionOn(options, kSwitchRows[i].key) ? 1 : 0]);
@@ -426,8 +524,8 @@ inline void ApplyPage(Page& page)
         graphics.setHdr(hdr);
         written.push_back({ "gfx_hdr_output", hdr });
     }
-    if (page.distanceCombo) {
-        const int step = ActiveChoice(page.distanceCombo);
+    if (page.distanceSlider || page.distanceCombo) {
+        const int step = page.distanceSlider ? SliderValue(page.distanceSlider) : ActiveChoice(page.distanceCombo);
         if (step >= 0 && step < farview::StepCount) {
             gtl::WriteOptionValue(g_state.optionsFile, "gfx_view_distance", std::to_string(step));
             g_state.setViewDistance(step);
@@ -538,6 +636,11 @@ inline const char* Install(HMODULE gameUi, HMODULE renderer, const std::wstring&
     s.reversedDepthRunning = OptionOn(gtl::ReadOptions(optionsFile), "gfx_reversed_z");
     s.log = log;
     s.setViewDistance = setViewDistance;
+    if (const char* why = CheckSlider(ui)) {
+        if (log) log("video options: the render distance is a list (%s)", why);
+    } else {
+        MakeSliderVtable(s.sliderVt, ui);
+    }
     s.origActivate = At<DialogFn>(RvaActivate);
     s.origApplyChanges = At<DialogFn>(RvaApplyChanges);
     s.origResetData = At<DialogFn>(RvaResetData);

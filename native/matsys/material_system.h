@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "../gamesdk/console_interface.h"
 #include "gmod/imaterialsystem.h"
 #include "lightmaps.h"
+#include "material_rebuild.h"
 #include "material_var.h"
 #include "prefetch_service.h"
 #include "render_backend.h"
@@ -80,6 +82,11 @@ private:
     void registerConsole();
     void unregisterConsole();
     bool createBackend(void* window, const MaterialSystem_Config_t& config);   // the device, then createAssets and the device's part of the backend
+    // A change of the shader configuration, applied over frames (material_rebuild.h, system_config.cpp).
+    const MaterialSystem_Config_t& requestedConfig() const;       // config_, or the one the materials are being rebuilt for
+    void showConfig(const MaterialSystem_Config_t& config);       // makes it the one everybody reads
+    void stepMaterialRebuild();                                   // one frame's part of the change under way, if any
+    void endMaterialRebuild();                                    // the new configuration at once: the caller uncaches every material
     void applyVideoMode();              // the mode config_ asks for, on the device that exists
     bool createAssets();                // the backend without the device: shader DLLs, materials, lightmaps
     void destroyBackend();              // everything createBackend and createAssets made
@@ -127,7 +134,9 @@ private:
     MaterialHeightClipMode_t heightClip_ = MATERIAL_HEIGHTCLIPMODE_DISABLE;
     IMaterialProxyFactory* pendingProxyFactory_ = nullptr;
 
-    MaterialSystem_Config_t config_;
+    MaterialSystem_Config_t config_;   // the engine, the client and the shader DLLs hold references to it
+    std::optional<MaterialSystem_Config_t> rebuildingConfig_;   // set while the materials are being rebuilt for it
+    MaterialRebuild materialRebuild_;
     MaterialSystemHardwareIdentifier_t identifier_ = {};
     char driverName_[MATERIAL_ADAPTER_NAME_LENGTH] = {};
     std::vector<ModeChangeCallbackFunc_t> modeChangeCallbacks_;
