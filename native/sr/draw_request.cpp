@@ -3,7 +3,10 @@
 #include "eyes.h"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstring>
+#include <memory_resource>
 #include <new>
 
 namespace sr {
@@ -207,8 +210,11 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     // The material of every mesh the body and skin show, in draw order; proxies run here, on the game thread. The pass
     // filters (opaque only, translucent only) skip a mesh by giving it no bind.
-    std::vector<BindToken> binds;
-    std::vector<uint32_t> meshIds;
+    // The lists live on the stack, not in the drawer: a proxy may be Lua that draws another model before this one is recorded.
+    std::array<std::byte, 2048> listStorage;
+    std::pmr::monotonic_buffer_resource lists(listStorage.data(), listStorage.size());
+    std::pmr::vector<BindToken> binds(&lists);
+    std::pmr::vector<uint32_t> meshIds(&lists);
     if (args.passes & (kPassModel | kPassShadows)) {
         for (size_t part = 0; part < model->body.bodyParts.size(); ++part) {
             const ModelSpan* span = model->body.selectModel(part, args.body);
@@ -232,14 +238,14 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     // Decals: the ones the list holds for this LOD now; each gets its bind here.
     std::shared_ptr<const DecalLodView> decalView;
-    std::vector<BindToken> decalBinds;
+    std::pmr::vector<BindToken> decalBinds(&lists);
     if ((args.passes & kPassDecals) && args.decals) {
         decalView = args.decals->view(lod);
         for (const ShownDecal& decal : decalView->shown) decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, args.proxyData) : BindToken{});
     }
-    std::vector<BindToken> shadowBinds;
-    std::vector<ShadowState> shadowStates;
-    std::vector<uint8_t> shadowIsFlashlight;
+    std::pmr::vector<BindToken> shadowBinds(&lists);
+    std::pmr::vector<ShadowState> shadowStates(&lists);
+    std::pmr::vector<uint8_t> shadowIsFlashlight(&lists);
     if ((args.passes & kPassShadows) && args.shadows) {
         for (int s = 0; s < args.numShadows; ++s) {
             shadowBinds.push_back(args.shadows[s].material ? front_.prepareBind(args.shadows[s].material, args.shadows[s].proxyData) : BindToken{});
@@ -273,12 +279,12 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->shadowIsFlashlight = copyToArena(front_, shadowIsFlashlight.data(), shadowIsFlashlight.size());
     if (args.colorMeshes && (args.passes & kPassModel)) {
         // One per group of the LOD: the engine's array holds a colour mesh per group of every LOD, numbered as buildStockTree does.
-        std::vector<ColorStream> colorStreams(geometry.groups.size());
-        for (size_t g = 0; g < colorStreams.size(); ++g) {
+        ColorStream* colorStreams = arenaArray<ColorStream>(front_, geometry.groups.size());
+        for (size_t g = 0; g < geometry.groups.size(); ++g) {
             const ColorMeshInfo& source = args.colorMeshes[geometry.groups[g].colorMeshId];
-            colorStreams[g] = {source.mesh, source.lightmap, source.lightmapData, source.vertexOffsetInBytes, source.vertexCount};
+            new (&colorStreams[g]) ColorStream{source.mesh, source.lightmap, source.lightmapData, source.vertexOffsetInBytes, source.vertexCount};
         }
-        request->colorStreams = copyToArena(front_, colorStreams.data(), colorStreams.size());
+        request->colorStreams = colorStreams;
     }
     prepareEyeGlints(args, request);
     request->slot = front_.reserveOrdered();

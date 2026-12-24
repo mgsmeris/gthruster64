@@ -83,6 +83,13 @@ public:
     // Tells every recorded command, in order, to `target`.
     inline void replay(SubStream& target) const;
     bool empty() const { return bytes_.empty(); }
+    // Empties the recording for the next draw and keeps its memory, unless one large draw grew it past `keep` bytes.
+    void reset(size_t keep) {
+        if (bytes_.capacity() > keep) std::vector<uint8_t>().swap(bytes_);
+        bytes_.clear();
+        draws_ = 0;
+        drawsOwnTargets_ = false;
+    }
     size_t sizeInBytes() const { return bytes_.size(); }
 
     const std::vector<uint8_t>& bytes() const { return bytes_; }

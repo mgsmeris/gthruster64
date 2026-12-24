@@ -476,10 +476,10 @@ bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4&
 // behind the world in the main view. Its model, decal and shadow calls all come here; only the model's is counted. The box tested
 // is the mesh's own: a workshop model's view box and hull may both be too small for it.
 bool StudioRenderFront::hiddenByOccluders(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t passes) const {
-    const HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
+    HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
     if (!model || model->numBones > 1 || model->meshHigh.x < model->meshLow.x) return false;    // the call has one matrix only
     const float low[3] = {model->meshLow.x, model->meshLow.y, model->meshLow.z}, high[3] = {model->meshHigh.x, model->meshHigh.y, model->meshHigh.z};
-    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0) && !drawsPastDepth(*model);
+    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0) && !staticPropDrawsPastDepth(model);
 }
 
 // The same test for an animated model (an entity): only the world occludes, and the world does not move, so a moving entity is
@@ -515,9 +515,28 @@ bool StudioRenderFront::entityHiddenByOccluders(const DrawModelInfo& info, const
 // Whether one of the materials the model can be drawn with now shows where the model is hidden, whichever body and skin are asked for.
 bool StudioRenderFront::drawsPastDepth(const HardwareModel& model) const {
     const auto shows = [&](void* material) { return material && services_->front->drawsPastDepth(material); };
+    return overridesDrawPastDepth() ||
+           (!context_.current().overrides.forced && std::any_of(model.materials.begin(), model.materials.end(), shows));
+}
+
+bool StudioRenderFront::overridesDrawPastDepth() const {
+    const auto shows = [&](void* material) { return material && services_->front->drawsPastDepth(material); };
     const OverrideState& overrides = context_.current().overrides;
-    return shows(overrides.forced) || std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), shows) ||
-           (!overrides.forced && std::any_of(model.materials.begin(), model.materials.end(), shows));
+    return shows(overrides.forced) || std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), shows);
+}
+
+// The same for a static prop, with the model's own materials asked once per frame: a view hides hundreds of props of a few dozen models.
+// Entities ask every time, as Lua may change a material around a single draw.
+bool StudioRenderFront::staticPropDrawsPastDepth(HardwareModel* model) const {
+    if (overridesDrawPastDepth()) return true;
+    if (context_.current().overrides.forced) return false;
+    const uint64_t frame = services_->front->recordingFrame();
+    if (model->pastDepthFrame != frame) {
+        model->pastDepthFrame = frame;
+        model->pastDepth = std::any_of(model->materials.begin(), model->materials.end(),
+                                       [&](void* material) { return material && services_->front->drawsPastDepth(material); });
+    }
+    return model->pastDepth;
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {

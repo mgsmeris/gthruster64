@@ -17,7 +17,7 @@
 // count once, which is where the per-vertex adds end up. The self-test runs both on the
 // same input and compares. The entry is replaced with a jump; removal writes the bytes back.
 //
-// Vertex cache (switch disp_shadow_cache). After the rewrite the step still waited on memory:
+// Vertex cache. After the rewrite the step still waited on memory:
 // a skybox decal has about 110 fragments of 3 vertices, each fragment's vertices a separate
 // allocation reached through the fragment list. The finished vertices of a decal depend only on
 // its fragments and the 8 floats the shadow manager returns (texture origin and size, fade), so

@@ -114,6 +114,7 @@ public:
 private:
     static std::atomic<uint64_t> s_slotWaitNanoseconds;
     std::vector<std::vector<BindRecord*>> spareBindLists_;
+    std::vector<std::unique_ptr<Slot>> spareSlots_;   // game thread: slots the render thread has run, with the memory of their recordings
     BindRecord* takeRecord(Material* material, VarBlock* block);
     void giveBack(Slot& slot);
 

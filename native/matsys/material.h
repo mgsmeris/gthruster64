@@ -160,6 +160,8 @@ public:
     void GetMaterialScale(float* scale) override;
     IMaterial* GetMaterialPage() override { return subRectPage(); }
     IMaterialVar* FindVar(const char* name, bool* found, bool complain = true) override;
+    // $treesway, null without one. Asked for every model tested against the occluders, so the material remembers where it is. Game thread.
+    const IMaterialVar* treeSwayVar();
     // The mapping size of the representative texture, as stock: $basetexture, else the first texture parameter; 64 without one.
     // vguimatsurface sizes its texture regions by it. A sub-rectangle's is its $Size.
     int mappingSize(bool height);
@@ -289,6 +291,8 @@ private:
     MaterialProxySet proxies_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
+    const MaterialVar* treeSwayVar_ = nullptr;   // in vars_, once treeSwayKnown_; every change of vars_ clears treeSwayKnown_
+    bool treeSwayKnown_ = false;
     std::string shaderOverride_;
     const ShaderDef* shaderDef_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;

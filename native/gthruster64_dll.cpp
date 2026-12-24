@@ -2265,7 +2265,6 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     g_dispShadowAt = en;
     Log("displacement shadows: vertex step rewritten (same output, builder kept in registers)");
 
-    if (!OptionOn("disp_shadow_cache")) return;
     why = dispshadow::CheckCacheSite(en);
     mem = why ? nullptr : AllocNear(en, dispshadow::CacheStubSize);
     if (!why && !mem) why = "no memory near the module";

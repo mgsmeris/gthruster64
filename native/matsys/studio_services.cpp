@@ -83,7 +83,7 @@ StudioServices::BindRecord* StudioServices::takeRecord(Material* material, VarBl
     return record;
 }
 
-// The spares are capped near what one busy frame uses; a slot over the cap frees what it held.
+// The slot itself is kept too. The spares are capped near what one busy frame uses; what is over the cap is freed.
 void StudioServices::giveBack(Slot& slot) {
     constexpr size_t kMaxSpareRecords = 16384;
     constexpr size_t kMaxSpareLists = 4096;
@@ -93,6 +93,17 @@ void StudioServices::giveBack(Slot& slot) {
     }
     slot.binds.clear();
     if (slot.binds.capacity() != 0 && spareBindLists_.size() < kMaxSpareLists) spareBindLists_.push_back(std::move(slot.binds));
+    constexpr size_t kMaxSpareSlots = 8192;
+    constexpr size_t kMaxRecordingKept = 4096;   // a static prop's recording takes a few hundred bytes
+    if (spareSlots_.size() >= kMaxSpareSlots) {
+        delete &slot;
+        return;
+    }
+    slot.commands.reset(kMaxRecordingKept);
+    slot.binds.clear();
+    slot.picture = {};
+    slot.filled.store(false, std::memory_order_relaxed);
+    spareSlots_.emplace_back(&slot);
 }
 
 void StudioServices::setPendingFlush(void (*flush)(void* context), void* context) {
@@ -135,7 +146,13 @@ void StudioServices::detach() {
 // ---- RenderFront
 
 sr::OrderedSlot StudioServices::reserveOrdered() {
-    auto* slot = new Slot(*this);
+    Slot* slot;
+    if (spareSlots_.empty()) {
+        slot = new Slot(*this);
+    } else {
+        slot = spareSlots_.back().release();
+        spareSlots_.pop_back();
+    }
     const FarImpostors::Materials materials = impostors_.propOpen() ? pendingMaterials() : FarImpostors::Materials::Plain;
     bindMissing_ = false;
     slot->binds = std::move(pendingBinds_);
@@ -180,9 +197,8 @@ bool StudioServices::staticPropHidden(const float boxMin[3], const float boxMax[
 bool StudioServices::drawsPastDepth(void* handle) {
     Material& material = *materialOf(handle);
     if (material.GetMaterialVarFlag(MATERIAL_VAR_IGNOREZ | MATERIAL_VAR_ZNEARER)) return true;
-    bool found = false;
-    const IMaterialVar* sway = material.FindVar("$treesway", &found, false);
-    return found && sway && sway->GetIntValueInternal() != 0;
+    const IMaterialVar* sway = material.treeSwayVar();
+    return sway && sway->GetIntValueInternal() != 0;
 }
 
 bool StudioServices::drawPropPicture(const sr::PropPicture& prop) {
@@ -265,7 +281,6 @@ void StudioServices::releaseSlot(void* object) {
         record->block->release();
     }
     slot->owner.giveBack(*slot);
-    delete slot;
 }
 
 void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const sr::DrawConstants& constants) {

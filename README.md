@@ -185,7 +185,6 @@ These refine another setting and do nothing while that setting is off.
 | `lua_pairs_order` | `lua_vm` | 1 | `pairs()` gives string keys in the same order as the game's own Lua, in every start |
 | `gc_udata_move` | `lua_vm` | 1 | Keeps objects that need no cleanup step out of the collector's longest pause |
 | `gc_pacing` | `lua_vm` | 1 | Does Lua cleanup in small, time-limited steps |
-| `disp_shadow_cache` | `disp_shadows` | 0 | Keeps the finished vertices of terrain shadows that did not move (most of them in the 3D skybox) instead of rebuilding them every frame. Not tried in game yet |
 | `shaderapi_constant_reuse` | `shaderapi_d3d12` | 1 | Reuses shader constants that did not change |
 | `shaderapi_depth_only_draws` | `shaderapi_d3d12` | 1 | Draws depth-only passes without a pixel shader |
 | `shaderapi_warmup` | `shaderapi_d3d12` | 1 | Prepares pipelines while a map loads |

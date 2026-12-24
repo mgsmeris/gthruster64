@@ -200,6 +200,7 @@ MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
     var->setOwner(varOwner_);
     closeBlockPool();
     vars_.push_back(std::move(var));
+    treeSwayKnown_ = false;
     return vars_.back().get();
 }
 
@@ -220,6 +221,7 @@ bool Material::buildVars() {
     closeBlockPool();
     shaderParamsInitialised_ = false;
     vars_.clear();
+    treeSwayKnown_ = false;
     paramPointers_.clear();
     shaderName_.clear();
     shaderDef_ = nullptr;
@@ -535,6 +537,17 @@ IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
     return &dummy;
 }
 
+const IMaterialVar* Material::treeSwayVar() {
+    if (Material* page = subRectPage())
+        if (const IMaterialVar* pageVar = page->treeSwayVar()) return pageVar;
+    settle();
+    if (!treeSwayKnown_) {
+        treeSwayVar_ = findOwnVar("$treesway");
+        treeSwayKnown_ = true;
+    }
+    return treeSwayVar_;
+}
+
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
     if (Material* page = subRectPage())
         if (IMaterialVar* pageVar = page->FindVarFast(name, token)) return pageVar;
@@ -626,6 +639,7 @@ void Material::Uncache(bool preserveVars) {
         releasePublishedVars();
         closeBlockPool();
         vars_.clear();
+        treeSwayKnown_ = false;
         paramPointers_.clear();
         precachedVars_ = false;
     }
@@ -650,6 +664,7 @@ bool Material::adoptReplacement(uint32_t generation) {
     closeBlockPool();
     Material& other = *replacement_;
     vars_.swap(other.vars_);
+    treeSwayKnown_ = other.treeSwayKnown_ = false;
     paramPointers_.swap(other.paramPointers_);
     shaderName_.swap(other.shaderName_);
     shaderOverride_.swap(other.shaderOverride_);
