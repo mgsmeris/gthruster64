@@ -35,9 +35,18 @@ void LightmapSystem::warn(const char* message, int width, int height) { Warn("Li
 void LightmapSystem::beginAllocation() {
     pages_.releaseAll();
     layout_.begin();
+    batch_.reset();
+    firstUpdate_ = true;
 }
 
-int LightmapSystem::allocate(int width, int height, int offset[2], IMaterial* material) { return layout_.allocate(width, height, offset, material); }
+int LightmapSystem::allocate(int width, int height, int offset[2], IMaterial* material) {
+    const int sortId = layout_.allocate(width, height, offset, material);
+    if (static_cast<size_t>(sortId) < layout_.sortInfo().size()) {
+        const int page = layout_.sortInfo()[static_cast<size_t>(sortId)].lightmapPage;
+        if (page >= 0) batch_.addAllocated(page, static_cast<size_t>(width) * height);
+    }
+    return sortId;
+}
 int LightmapSystem::allocateWhite(IMaterial* material) { return layout_.allocateWhite(material); }
 
 void LightmapSystem::endAllocation() {
@@ -77,10 +86,35 @@ bool LightmapSystem::update(int page, const int size[2], const int offset[2], co
     const LightmapEncoder& encoder = pages_.encoder();
     const size_t texelBytes = LightmapTexelBytes(format);
     const size_t rowBytes = static_cast<size_t>(width) * images * texelBytes;
+    ++updates_;
+    if (batch_.isOpen()) {
+        const LightmapBatch::Rect rect{offset[0], offset[1], width * images, height};
+        if (!pages_.contains(page, rect.x, rect.y, rect.width, rect.height)) return false;
+        int pageWidth = 0, pageHeight = 0;
+        pages_.pageSize(page, pageWidth, pageHeight);
+        uint8_t* texels = batch_.add(page, rect, pageWidth, pageHeight, texelBytes, writer());
+        encoder.encodeBlock(format, width, height, image, bump1, bump2, bump3, texels, rowBytes);
+        return true;
+    }
     std::vector<uint8_t> block(rowBytes * height);
     encoder.encodeBlock(format, width, height, image, bump1, bump2, bump3, block.data(), rowBytes);
-    ++updates_;
-    return pages_.updateRect(page, offset[0], offset[1], width * images, height, block.data(), rowBytes);
+    if (!pages_.updateRect(page, offset[0], offset[1], width * images, height, block.data(), rowBytes)) return false;
+    batch_.noteWritten(page);
+    return true;
+}
+
+void LightmapSystem::beginUpdate() {
+    batch_.begin();
+    if (firstUpdate_) batchBegan_ = std::chrono::steady_clock::now();
+}
+
+void LightmapSystem::endUpdate() {
+    batch_.end(writer());
+    if (!firstUpdate_ || batch_.counts().blocks == 0) return;
+    firstUpdate_ = false;
+    const std::chrono::duration<double, std::milli> spent = std::chrono::steady_clock::now() - batchBegan_;
+    Note("lightmaps: %d blocks of a new map written in %.0f ms (the engine's part included): %d whole pages, %d blocks on their own",
+         batch_.counts().blocks, spent.count(), batch_.counts().wholePages, batch_.counts().singleBlocks);
 }
 
 }   // namespace g64ms

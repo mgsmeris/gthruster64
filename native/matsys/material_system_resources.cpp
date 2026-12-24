@@ -442,8 +442,8 @@ void MaterialSystem::ResetMaterialLightmapPageInfo() {
         nullptr);
 }
 
-void MaterialSystem::BeginUpdateLightmaps() {}
-void MaterialSystem::EndUpdateLightmaps() {}
+void MaterialSystem::BeginUpdateLightmaps() { if (backend_) backend_->lightmapSystem().beginUpdate(); }
+void MaterialSystem::EndUpdateLightmaps() { if (backend_) backend_->lightmapSystem().endUpdate(); }
 
 int MaterialSystem::AllocateDynamicLightmap(int lightmapSize[2], int* outOffsetIntoPage, int frameId) {
     return backend_ ? backend_->lightmapSystem().allocateDynamic(lightmapSize, outOffsetIntoPage, frameId) : -1;

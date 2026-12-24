@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "lightmap_convert.h"
+#include "lightmap_batch.h"
 #include "lightmap_layout.h"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -252,6 +253,77 @@ void testLastPage() {
     }
 }
 
+// Pages filled through LightmapBatch end up as the same blocks written one by one, and pages written completely take one write.
+void testBatch() {
+    constexpr int kPageWidth = 64, kPageHeight = 32, kPages = 3, kBlock = 8;
+    constexpr size_t kTexelBytes = 8, kPageRow = kPageWidth * kTexelBytes;
+    using Pages = std::vector<std::vector<uint8_t>>;
+    const Pages black(kPages, std::vector<uint8_t>(kPageRow * kPageHeight));
+    Pages batched = black, single = black;
+    int writes = 0;
+    const auto put = [&](Pages& pages, int page, int x, int y, int width, int height, const uint8_t* texels, size_t rowBytes) {
+        for (int row = 0; row < height; ++row)
+            std::memcpy(pages[static_cast<size_t>(page)].data() + (y + row) * kPageRow + x * kTexelBytes, texels + row * rowBytes, width * kTexelBytes);
+    };
+    const auto write = [&](int page, int x, int y, int width, int height, const uint8_t* texels, size_t rowBytes) {
+        ++writes;
+        put(batched, page, x, y, width, height, texels, rowBytes);
+    };
+    g64ms::LightmapBatch batch;
+    std::mt19937 random(5);
+    const auto update = [&](int page, int x, int y) {
+        const g64ms::LightmapBatch::Rect rect{x, y, kBlock, kBlock};
+        std::vector<uint8_t> texels(kBlock * kBlock * kTexelBytes);
+        for (uint8_t& byte : texels) byte = static_cast<uint8_t>(random());
+        std::memcpy(batch.add(page, rect, kPageWidth, kPageHeight, kTexelBytes, write), texels.data(), texels.size());
+        put(single, page, x, y, kBlock, kBlock, texels.data(), kBlock * kTexelBytes);
+    };
+    // Every second block of each page is allocated: the engine's packing leaves gaps.
+    const auto updateAll = [&](int page) {
+        for (int y = 0; y < kPageHeight; y += kBlock)
+            for (int x = 0; x < kPageWidth; x += 2 * kBlock) update(page, x, y);
+    };
+    for (int page = 0; page < kPages; ++page) batch.addAllocated(page, kPageWidth * kPageHeight / 2);
+
+    batch.begin();
+    updateAll(0);
+    updateAll(1);
+    update(2, 0, 0);
+    batch.end(write);
+    check(batched == single && writes == kPages, "new lightmap pages take one write each, the rest of a page is black", std::to_string(writes) + " writes");
+
+    writes = 0;
+    batch.begin();
+    update(2, 16, 8);
+    update(2, 32, 8);
+    update(0, 16, 0);
+    batch.end(write);
+    check(batched == single && writes == 3, "blocks of a page that holds others are written on their own", std::to_string(writes) + " writes");
+
+    writes = 0;
+    batch.begin();
+    updateAll(1);
+    updateAll(0);
+    batch.end(write);
+    check(batched == single && writes == 2, "all blocks of a page again take one write", std::to_string(writes) + " writes");
+
+    writes = 0;
+    batch.begin();
+    constexpr int kBlocksPerPage = (kPageHeight / kBlock) * (kPageWidth / (2 * kBlock));
+    for (int i = 0; i < kBlocksPerPage; ++i) update(1, 0, 0);
+    batch.end(write);
+    check(batched == single && writes == kBlocksPerPage, "one block many times does not pass for a whole page", std::to_string(writes) + " writes");
+
+    batch.reset();
+    batched = single;
+    writes = 0;
+    batch.noteWritten(0);
+    batch.begin();
+    update(0, 32, 16);
+    batch.end(write);
+    check(batched == single && writes == 1, "a page first written outside a batch keeps what it holds", std::to_string(writes) + " writes");
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -275,6 +347,7 @@ int main(int argc, char** argv) {
     testBumped(stock, encoder, LightmapFormat::HdrFloat, "bumped float HDR block equals the stock writer", 0x180029210);
     testHalf(stock);
     testLastPage();
+    testBatch();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "PASSED", g_failures);
     return g_failures ? 1 : 0;
 }

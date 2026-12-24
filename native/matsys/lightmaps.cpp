@@ -56,12 +56,15 @@ int LightmapPages::whitePage() {
     return white_;
 }
 
-bool LightmapPages::updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes) {
-    const intptr_t texture = handle(page);
+bool LightmapPages::contains(int page, int x, int y, int width, int height) const {
     int pageWidth = 0, pageHeight = 0;
     pageSize(page, pageWidth, pageHeight);
-    if (!texture || x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > pageWidth || y + height > pageHeight) return false;
-    api_.ModifyTexture(texture);
+    return handle(page) && x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= pageWidth && y + height <= pageHeight;
+}
+
+bool LightmapPages::updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes) {
+    if (!contains(page, x, y, width, height)) return false;
+    api_.ModifyTexture(handle(page));
     const ImageFormat imageFormat = format_ == LightmapFormat::Ldr ? IMAGE_FORMAT_RGBA8888
                                     : format_ == LightmapFormat::HdrInteger ? IMAGE_FORMAT_RGBA16161616 : IMAGE_FORMAT_RGBA16161616F;
     api_.TexSubImage2D(0, 0, x, y, 0, width, height, imageFormat, static_cast<int>(rowBytes), false, const_cast<uint8_t*>(rgba));

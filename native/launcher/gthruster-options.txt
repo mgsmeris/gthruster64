@@ -40,6 +40,8 @@ engine_load=0
 load_frames=0
 # prop_lighting_threads: while a map loads, the ambient sample rays of each static prop's lighting (about half of the "PrecacheLighting" step) are traced on pool threads; the engine's own code then uses those results, so the lighting is the same (docs/engine-load.md). Not tested in game
 prop_lighting_threads=0
+# prop_lighting_once: the engine lights every static prop during the load and again in the first frame in the map; props whose light did not change in between keep the first result (proprelight.h). Not measured in game yet
+prop_lighting_once=1
 # gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter (docs/lua-stability-plan.md, step 3)
 gc_worker=0
 # engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook (docs/engine-frame.md)

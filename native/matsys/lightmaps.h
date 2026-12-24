@@ -44,6 +44,8 @@ public:
     void setMonitorGamma(float gamma) { encoder_ = LightmapEncoder(gamma); }
     const LightmapEncoder& encoder() const { return encoder_; }
 
+    // Whether the page exists and the rectangle lies on it.
+    bool contains(int page, int x, int y, int width, int height) const;
     // Writes a rectangle of texels in the page format (rows `rowBytes` apart; 0 for tightly packed) into a page.
     bool updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes);
 

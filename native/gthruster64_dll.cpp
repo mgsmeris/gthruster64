@@ -53,6 +53,7 @@
 #include "glyphlookup.h"
 #include "lightcache.h"
 #include "propambient.h"
+#include "proprelight.h"
 #include "lightstyles.h"
 #include "physsqrt.h"
 #include "matcache.h"
@@ -2543,6 +2544,40 @@ static void EndPropAmbientLoad()
     LogPropAmbient();
 }
 
+// Static props keep their colours from the load (proprelight.h) instead of being lit again in the first frame in the map.
+static unsigned char* g_propRelightAt;   // engine base while installed
+
+static void LogPropRelight(const proprelight::Report& r)
+{
+    Log("prop lighting once: %d of %d props keep the colours of the load, %d lit again in %.0f ms%s (their inputs were hashed in %.0f ms during the load)",
+        r.kept, r.props, r.lit, r.recomputeMs, r.sharedInputsChanged ? ", since HDR, light style 0 or the colour table changed" : "", r.hashMs);
+}
+
+static void InstallPropRelightOnce()   // game thread, between frames: neither function of the static prop manager is running
+{
+    static bool tried;
+    if (tried || !OptionOn("prop_lighting_once")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? proprelight::CheckSite(en) : "engine.dll not loaded";
+    proprelight::g_onRecomputed = LogPropRelight;
+    if (!why && !proprelight::Hook(en))
+    {
+        proprelight::Unhook(en);
+        why = "could not unprotect the static prop manager's functions";
+    }
+    if (why) { Log("prop lighting once: not installed (%s)", why); return; }
+    g_propRelightAt = en;
+    Log("prop lighting once: static props whose light did not change since the load are not lit again in the first frame");
+}
+
+static void RemovePropRelight()
+{
+    if (!g_propRelightAt) return;
+    if (!proprelight::Unhook(g_propRelightAt)) Log("prop lighting once: not all restored (another module replaced a function since)");
+    g_propRelightAt = nullptr;
+}
+
 // ents.GetAll (entsgetall.h): the entity walk with the entity push inline, same table out.
 static unsigned char* g_entsGetAllAt;   // client base while installed
 
@@ -2922,6 +2957,7 @@ static void RunTasks(lua_State* main)
         InstallFullBatchesOnce();
         InstallPropDrawOnce();
         InstallPropAmbientOnce();
+        InstallPropRelightOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
@@ -2943,7 +2979,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2988,6 +3024,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallFullBatchesOnce();
         InstallPropDrawOnce();
         InstallPropAmbientOnce();
+        InstallPropRelightOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();

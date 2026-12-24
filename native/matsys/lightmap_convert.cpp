@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 
 namespace g64ms {
 
@@ -26,6 +27,38 @@ uint16_t clampedFixed(float value, float scale) {
 }
 
 void storeShort(uint8_t* out, size_t index, uint16_t value) { std::memcpy(out + index * sizeof value, &value, sizeof value); }
+
+// An integer HDR texel, all four channels at once: clampedFixed of the colour at kIntegerHdrScale, of the alpha at its own scale.
+void storeIntegerHdr(uint8_t* out, __m128 rgba) {
+    const __m128 scale = _mm_setr_ps(kIntegerHdrScale, kIntegerHdrScale, kIntegerHdrScale, kIntegerHdrAlphaScale);
+    const __m128 clamped = _mm_min_ps(_mm_max_ps(_mm_mul_ps(rgba, scale), _mm_setzero_ps()), _mm_set1_ps(kMaxChannel16));
+    // SSE2 packs signed values only: shifted down by half the range, packed, and shifted back.
+    const __m128i centred = _mm_sub_epi32(_mm_cvttps_epi32(clamped), _mm_set1_epi32(0x8000));
+    const __m128i packed = _mm_add_epi16(_mm_packs_epi32(centred, centred), _mm_set1_epi16(static_cast<short>(0x8000)));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out), packed);
+}
+
+void encodeIntegerHdrRow(int width, const float* image, uint8_t* out) {
+    for (int x = 0; x < width; ++x) storeIntegerHdr(out + static_cast<size_t>(x) * 8, _mm_loadu_ps(image + static_cast<size_t>(x) * 4));
+}
+
+// The base and the three bumps, the images `imageStride` bytes apart: the arithmetic of encodeBumpedTexel.
+void encodeBumpedIntegerHdrRow(int width, const float* image, const float* const bumps[3], uint8_t* out, size_t imageStride) {
+    const __m128 third = _mm_set1_ps(kThird);
+    const __m128 alphaLane = _mm_castsi128_ps(_mm_setr_epi32(0, 0, 0, -1));
+    for (int x = 0; x < width; ++x) {
+        const size_t texel = static_cast<size_t>(x) * 4;
+        uint8_t* pixel = out + static_cast<size_t>(x) * 8;
+        const __m128 base = _mm_loadu_ps(image + texel);
+        const __m128 light[3] = {_mm_loadu_ps(bumps[0] + texel), _mm_loadu_ps(bumps[1] + texel), _mm_loadu_ps(bumps[2] + texel)};
+        const __m128 average = _mm_mul_ps(_mm_add_ps(_mm_add_ps(light[0], light[1]), light[2]), third);
+        const __m128 scale = _mm_and_ps(_mm_div_ps(base, average), _mm_cmpneq_ps(average, _mm_setzero_ps()));
+        const __m128 baseAlpha = _mm_and_ps(alphaLane, base);
+        storeIntegerHdr(pixel, base);
+        for (int direction = 0; direction < 3; ++direction)
+            storeIntegerHdr(pixel + imageStride * (direction + 1), _mm_or_ps(_mm_andnot_ps(alphaLane, _mm_mul_ps(light[direction], scale)), baseAlpha));
+    }
+}
 
 }   // namespace
 
@@ -71,6 +104,16 @@ void LightmapEncoder::encodeBlock(LightmapFormat format, int width, int height, 
     const bool bumped = bump1 && bump2 && bump3;
     for (int y = 0; y < height; ++y) {
         uint8_t* row = out + static_cast<size_t>(y) * rowBytes;
+        if (format == LightmapFormat::HdrInteger) {
+            const size_t first = static_cast<size_t>(y) * width * 4;
+            if (bumped) {
+                const float* const bumps[3] = {bump1 + first, bump2 + first, bump3 + first};
+                encodeBumpedIntegerHdrRow(width, image + first, bumps, row, static_cast<size_t>(width) * texelBytes);
+            } else {
+                encodeIntegerHdrRow(width, image + first, row);
+            }
+            continue;
+        }
         for (int x = 0; x < width; ++x) {
             const size_t texel = (static_cast<size_t>(y) * width + x) * 4;
             uint8_t* pixel = row + static_cast<size_t>(x) * texelBytes;

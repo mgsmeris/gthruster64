@@ -10,10 +10,12 @@
 // The LDR conversion of the float texels is plain: the colour is clamped by its largest channel and gamma-encoded.
 // It is not the stock conversion table, so a lit map is close to the stock look but not identical.
 #pragma once
+#include <chrono>
 #include <vector>
 
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 
+#include "lightmap_batch.h"
 #include "lightmap_layout.h"
 #include "lightmaps.h"
 
@@ -49,9 +51,19 @@ public:
     // engine allocated it; the bump images are scaled by the ratio of the base to their average, as the stock system does.
     bool update(int page, const int size[2], const int offset[2], const float* image, const float* bump1, const float* bump2, const float* bump3);
 
+    // Between these the blocks are collected and written page by page (lightmap_batch.h).
+    void beginUpdate();
+    void endUpdate();
+
     int updateCount() const { return updates_; }
 
 private:
+    // Takes what a batch hands on to the page's texture.
+    auto writer() {
+        return [this](int page, int x, int y, int width, int height, const uint8_t* texels, size_t rowBytes) {
+            pages_.updateRect(page, x, y, width, height, texels, rowBytes);
+        };
+    }
     void pageRange(const void* material, int firstPage, int lastPage) override;
     void usesWhiteLightmap(const void* material) override;
     void warn(const char* message, int width, int height) override;
@@ -60,6 +72,9 @@ private:
     const IMaterialSystemHardwareConfig& hardware_;
     LightmapLayout layout_;
     int updates_ = 0;
+    LightmapBatch batch_;
+    bool firstUpdate_ = false;                        // the next batch is the first of new pages: it is logged
+    std::chrono::steady_clock::time_point batchBegan_;
 };
 
 }   // namespace g64ms

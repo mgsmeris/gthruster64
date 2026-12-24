@@ -571,9 +571,12 @@ public:
 
     // Upload memory for texture pixels: much of it in one frame (map loads) is submitted early and
     // starts over. Never within a draw, whose vertices and constants would be overwritten.
+    // The limit: new upload memory costs about 0.8 ms per MB (measured in the first frame of a map), the wait for the GPU to
+    // copy it 0.2 ms, and each frame slot keeps the memory it once took.
+    static constexpr uint64_t BulkPerSubmit = 128ull << 20;
     Alloc Bulk(uint64_t bytes, uint64_t align)
     {
-        if (upload.bytesThisFrame > (512ull << 20)) { frame->Flush(Frame::ForUploads); UploadsRestart(); }
+        if (upload.bytesThisFrame > BulkPerSubmit) { frame->Flush(Frame::ForUploads); UploadsRestart(); }
         return upload.Take(bytes, align);
     }
     // A buffer for pixels read back at once (the caller waits for the GPU before it reads them).
