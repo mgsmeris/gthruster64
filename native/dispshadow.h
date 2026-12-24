@@ -21,7 +21,9 @@
 // a skybox decal has about 110 fragments of 3 vertices, each fragment's vertices a separate
 // allocation reached through the fragment list. The finished vertices of a decal depend only on
 // its fragments and the 8 floats the shadow manager returns (texture origin and size, fade), so
-// they are kept per decal in one contiguous array and copied out while both are unchanged.
+// they are kept per decal in one contiguous array and copied out while both are unchanged, with the
+// decal's triangle indices as they are for a first vertex of 0. The shadow material's vertex (32
+// bytes: position, colour, texcoord 0, 8 bytes nobody reads) takes a cached vertex in two stores.
 // Fragments change only through the engine's fragment allocation D8140
 // (AllocateShadowDecalFragment(decal, vertexCount), the one caller D69B0 fills the vertices
 // right after it; the frees D8670 and D83A0 leave the decal with no fragments, which the step
@@ -142,6 +144,44 @@ public:
         m_written++;
     }
 
+    // Cached vertices, in whole registers when the builder's vertex is the shadow material's.
+    void Vertices(const CachedVertex* v, size_t count)
+    {
+        if (!TakesPackedVertices())
+        {
+            for (const CachedVertex* end = v + count; v != end; ++v) Vertex(*v);
+            return;
+        }
+        char* out = m_pos;
+        for (const CachedVertex* end = v + count; v != end; ++v, out += PackedStride)
+        {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_loadu_si128(reinterpret_cast<const __m128i*>(v)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + PackedTexture), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(v->st)));
+        }
+        const size_t bytes = count * PackedStride;
+        m_pos += bytes; m_col += bytes; m_tex += bytes;
+        m_written += static_cast<intptr_t>(count);
+    }
+
+    // A decal's cached triangles, numbered from vertex 0 there and from `first` here.
+    void Triangles(const uint16_t* indices, int count, int first)
+    {
+        if (count == 0) return;
+        const uint16_t offset = static_cast<uint16_t>(first + m_indexBase);
+        int i = 0;
+        if (m_indexStride == 1)
+        {
+            const __m128i add = _mm_set1_epi16(static_cast<short>(offset));
+            for (; i + 8 <= count; i += 8)
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(m_indices + m_indexCur + i),
+                                 _mm_add_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i)), add));
+        }
+        for (; i < count; i++) m_indices[m_indexCur + i * m_indexStride] = static_cast<uint16_t>(indices[i] + offset);
+        m_indexCur += count * m_indexStride;
+        m_indexMax = m_indexCur;
+        m_wroteIndex = true;
+    }
+
     // The fragment's triangle fan around its first vertex, numbered from `first`.
     void Fan(int first, int vertexCount)
     {
@@ -174,6 +214,17 @@ public:
     intptr_t Written() const { return m_written; }
 
 private:
+    // Position, colour and texcoord 0 back to back in 32 bytes, and no other component in the vertex: its last 8 bytes are padding.
+    static constexpr int PackedStride = 32, PackedColour = 12, PackedTexture = 16;
+    bool TakesPackedVertices() const
+    {
+        if (m_posStride != PackedStride || m_colStride != PackedStride || m_texStride != PackedStride) return false;
+        if (m_col != m_pos + PackedColour || m_tex != m_pos + PackedTexture) return false;
+        for (int k = 0; k < NPtr; k++)
+            if (k != 0 && k != 2 && k != 3 && At<int>(m_mb, StrideOff[k]) != 0) return false;
+        return true;
+    }
+
     char* m_mb;
     char *m_pos, *m_col, *m_tex;
     intptr_t m_posStride, m_colStride, m_texStride;
@@ -201,7 +252,9 @@ struct DecalCache
     uint32_t generation = 0;
     float shadeInfo[8] = {};
     std::vector<CachedVertex> vertices;
-    std::vector<uint16_t> fragmentVertices;   // n of each fragment, in list order
+    std::vector<uint16_t> indices;   // of the fragments' triangles, the decal's first vertex being 0
+    int fragments = 0;
+    int vertexNumbers = 0;           // what the decal moves the next one's first vertex by: the sum of the fragments' counts
 };
 inline std::vector<DecalCache> g_cache;
 
@@ -214,7 +267,9 @@ inline bool CacheMatches(const DecalCache& c, uint16_t decal, uint16_t shadow, u
 inline void BuildCache(DecalCache& c, uint16_t frag, const ShadeParams& p)
 {
     c.vertices.clear();
-    c.fragmentVertices.clear();
+    c.indices.clear();
+    c.fragments = 0;
+    c.vertexNumbers = 0;
     do
     {
         char* fr = *reinterpret_cast<char**>(g_engine + RvaFragments) + size_t(frag) * FragmentSize;
@@ -222,7 +277,10 @@ inline void BuildCache(DecalCache& c, uint16_t frag, const ShadeParams& p)
         const int n = At<int>(fr, FragmentCount);
         const int written = VerticesWritten(n);
         for (int i = 0; i < written; i++, v += ShadowVertexSize) c.vertices.push_back(ShadeVertex(v, p));
-        c.fragmentVertices.push_back(static_cast<uint16_t>(n));
+        for (int i = 0; i < n - 2; i++)
+            for (const int corner : { 0, i + 1, i + 2 }) c.indices.push_back(static_cast<uint16_t>(c.vertexNumbers + corner));
+        c.fragments++;
+        c.vertexNumbers += n;
         frag = At<uint16_t>(fr, FragmentNext);
     } while (frag != NoHandle);
     c.built = true;
@@ -231,19 +289,14 @@ inline void BuildCache(DecalCache& c, uint16_t frag, const ShadeParams& p)
 inline int EmitCache(char* mb, const DecalCache& c, int first)
 {
     BuilderWriter out(mb);
-    const CachedVertex* v = c.vertices.data();
-    for (uint16_t n : c.fragmentVertices)
-    {
-        out.Fan(first, n);
-        for (int i = VerticesWritten(n); i > 0; i--) out.Vertex(*v++);
-        first += n;
-    }
+    out.Vertices(c.vertices.data(), c.vertices.size());
+    out.Triangles(c.indices.data(), static_cast<int>(c.indices.size()), first);
     out.Finish();
     Count(g_decals, 1);
-    Count(g_fragments, c.fragmentVertices.size());
+    Count(g_fragments, static_cast<uint64_t>(c.fragments));
     Count(g_vertices, static_cast<uint64_t>(out.Written()));
     Count(g_cachedDecals, 1);
-    return first;
+    return first + c.vertexNumbers;
 }
 
 // The cached answer for the decal, or nullptr when it has to be generated. Seeing a decal records

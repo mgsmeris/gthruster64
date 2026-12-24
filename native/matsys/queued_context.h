@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "batch_memory.h"
 #include "gmod/imatrendercontext.h"
 #include "queued_dynamic_buffers.h"
 #include "render_context.h"
@@ -413,6 +414,7 @@ private:
     bool clippingEnabled_ = true;
     static constexpr int kRenderingParameters = 20;
 
+    BatchPagePool batchPages_;   // the memory of the dynamic meshes, which go before it
     std::unique_ptr<QueuedMesh> dynamicMesh_;
     struct DynamicVertexKey {
         int stream;

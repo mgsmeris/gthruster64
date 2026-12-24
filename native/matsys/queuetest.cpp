@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "batch_memory.h"
 #include "frame_buffer.h"
 #include "queued_dynamic_buffers.h"
 #include "image_packer.h"
@@ -509,6 +510,74 @@ void testDynamicBuffers() {
     }
 }
 
+// A draw's view of batch memory: the bytes that were written when it was recorded.
+struct BatchRead {
+    const std::byte* bytes;
+    size_t count;
+    std::byte value;
+    std::atomic<int>* wrong;
+};
+void runBatchRead(void*, const void* payload) {
+    const auto* read = static_cast<const BatchRead*>(payload);
+    for (size_t i = 0; i < read->count; ++i)
+        if (read->bytes[i] != read->value) {
+            read->wrong->fetch_add(1);
+            return;
+        }
+}
+
+// Batches of random sizes, grown by appending, drawn whole or in ranges, changed after a draw and drawn again in a later buffer:
+// what a recorded draw points to must still hold its bytes when the render thread, frames behind, reads it.
+void testBatchMemory() {
+    for (const bool threaded : {false, true}) {
+        Executor executor;
+        std::atomic<int> wrong{0};
+        RenderQueue queue({&executor, 2, threaded});
+        BatchPagePool pool;
+        {
+            BatchMemory batch(pool);
+            std::mt19937 random(7);
+            const auto draw = [&](size_t from, size_t count, std::byte value) {
+                auto* read = queue.recording().append<BatchRead>(&runBatchRead);
+                batch.keepFor(queue.recording(), queue.bufferSerial());
+                *read = {batch.data() + from, count, value, &wrong};
+            };
+            uint32_t value = 0;
+            for (int frame = 0; frame < 120; ++frame) {
+                for (int step = 0; step < 12; ++step) {
+                    batch.startNext();
+                    size_t size = 0;
+                    std::byte written{};
+                    for (uint32_t append = random() % 4 + 1; append > 0; --append) {
+                        const size_t reserved = random() % 400000 + 1, used = random() % reserved + 1;
+                        written = static_cast<std::byte>(++value);
+                        std::byte* memory = batch.reserve(size + reserved);
+                        std::memset(memory + size, static_cast<int>(written), used);
+                        batch.written(size + used);
+                        draw(size, used, written);
+                        size += used;
+                        if (random() % 16 == 0) queue.drain();   // a synchronous call between two appends
+                    }
+                    if (random() % 3 == 0) {
+                        batch.detach();
+                        written = static_cast<std::byte>(++value);
+                        std::memset(batch.data(), static_cast<int>(written), size);
+                        draw(0, size, written);
+                    }
+                }
+                queue.endFrame();
+            }
+            queue.drain();
+        }
+        check(wrong.load() == 0, threaded ? "recorded draws read what was written, with the render thread behind" : "recorded draws read what was written, inline");
+        const size_t large = 3 * BatchPagePool::kPageBytes;
+        BatchMemory big(pool);
+        check(big.reserve(large) != nullptr && big.room() >= large, "a batch larger than a page gets one of its own");
+        check(pool.pageCount() <= BatchPagePool::kUnusedPagesKept + 1, "pages no buffer uses any more are freed beyond the kept ones");
+        queue.shutdown();
+    }
+}
+
 int main() {
     testFrameBuffer();
     testInlineMatchesThreaded();
@@ -519,6 +588,7 @@ int main() {
     testShutdownWithFramesInFlight();
     testStress();
     testDynamicBuffers();
+    testBatchMemory();
     testLightmapPacker();
     testLightmapLayout();
     std::printf("queuetest: %d checks, %d failures\n", g_checks, g_failures);

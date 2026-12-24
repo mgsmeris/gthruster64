@@ -18,7 +18,8 @@ uint16_t* scratchIndices() {
 
 }   // namespace
 
-QueuedMesh::QueuedMesh(QueuedRenderContext& owner, VertexFormat_t format, bool dynamic) : owner_(owner), dynamic_(dynamic) {
+QueuedMesh::QueuedMesh(QueuedRenderContext& owner, VertexFormat_t format, bool dynamic)
+    : owner_(owner), dynamic_(dynamic), batchVertices_(owner.batchPages_), batchIndices_(owner.batchPages_) {
     setFormat(format);
 }
 
@@ -33,6 +34,23 @@ void QueuedMesh::setFormat(VertexFormat_t format) {
     }
 }
 
+void QueuedMesh::BeginCastBuffer(VertexFormat_t format) {
+    if (dynamic_) batchVertices_.detach();   // vertices of another size can start inside the ones already drawn
+    setFormat(format);
+}
+
+uint8_t* QueuedMesh::reserveVertices(size_t bytes) {
+    if (dynamic_) return reinterpret_cast<uint8_t*>(batchVertices_.reserve(bytes));
+    if (vertices_.size() < bytes) vertices_.resize(bytes);
+    return vertices_.data();
+}
+
+uint16_t* QueuedMesh::reserveIndices(size_t count) {
+    if (dynamic_) return reinterpret_cast<uint16_t*>(batchIndices_.reserve(count * sizeof(uint16_t)));
+    if (indices_.size() < count) indices_.resize(count);
+    return indices_.data();
+}
+
 int QueuedMesh::maxVertices() const {
     return stride_ ? (std::min)(static_cast<int>(DYNAMIC_VERTEX_BUFFER_MEMORY / stride_), 65535) : 0;
 }
@@ -41,6 +59,8 @@ int QueuedMesh::GetRoomRemaining() const { return dynamic_ ? maxVertices() - ver
 
 void QueuedMesh::newBatch() {
     ++dataVersion_;
+    batchVertices_.startNext();
+    batchIndices_.startNext();
     vertexCount_ = 0;
     indexCount_ = 0;
     drawn_ = false;
@@ -55,6 +75,7 @@ void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, I
     setFormat(vertexOverride ? vertexOverride->GetVertexFormat() : layout);
     if (ownIndices) {
         // The shader API's mesh keeps its indices when it is its own index override (a batch over indices the game wrote into it).
+        batchVertices_.startNext();
         vertexCount_ = 0;
         drawn_ = false;
     } else {
@@ -93,13 +114,14 @@ bool QueuedMesh::Lock(int vertexCount, bool append, VertexDesc_t& desc) {
         return false;
     }
     if (dynamic_ && vertexCount_ + vertexCount > maxVertices()) {
+        batchVertices_.startNext();
+        batchIndices_.startNext();
         vertexCount_ = 0;
         indexCount_ = 0;
     }
     const int first = dynamic_ || append ? vertexCount_ : 0;
-    const size_t need = static_cast<size_t>(first + vertexCount) * stride_;
-    if (vertices_.size() < need) vertices_.resize(need);
-    sa12::ComputeVertexDesc(vertices_.data() + static_cast<size_t>(first) * stride_, format_, desc);
+    uint8_t* vertices = reserveVertices(static_cast<size_t>(first + vertexCount) * stride_);
+    sa12::ComputeVertexDesc(vertices + static_cast<size_t>(first) * stride_, format_, desc);
     desc.m_nFirstVertex = first;
     desc.m_nOffset = static_cast<uint32_t>(first * stride_);
     lockFirstVertex_ = first;
@@ -111,6 +133,7 @@ void QueuedMesh::Unlock(int vertexCount, VertexDesc_t&) {
     if (!lockedVertices_) return;
     lockedVertices_ = false;
     vertexCount_ = (std::max)(vertexCount_, lockFirstVertex_ + (std::max)(vertexCount, 0));
+    if (dynamic_) batchVertices_.written(static_cast<size_t>(vertexCount_) * stride_);
 }
 
 // ---- indices
@@ -124,8 +147,7 @@ uint16_t* QueuedMesh::indexLock(int count, int first, IndexDesc_t& desc) {
         desc.m_nOffset = 0;
         return nullptr;
     }
-    if (indices_.size() < static_cast<size_t>(first + count)) indices_.resize(static_cast<size_t>(first + count));
-    desc.m_pIndices = indices_.data() + first;
+    desc.m_pIndices = reserveIndices(static_cast<size_t>(first + count)) + first;
     desc.m_nIndexSize = 1;
     desc.m_nFirstIndex = static_cast<uint32_t>(first);
     desc.m_nOffset = static_cast<uint32_t>(first * 2);
@@ -142,9 +164,11 @@ void QueuedMesh::Unlock(int indexCount, IndexDesc_t&) {
     if (!lockedIndices_) return;
     lockedIndices_ = false;
     indexCount_ = (std::max)(indexCount_, lockFirstIndex_ + (std::max)(indexCount, 0));
+    if (dynamic_) batchIndices_.written(static_cast<size_t>(indexCount_) * sizeof(uint16_t));
 }
 
 void QueuedMesh::ModifyBegin(bool readOnly, int firstIndex, int indexCount, IndexDesc_t& desc) {
+    if (dynamic_ && !readOnly) batchIndices_.detach();
     indexLock(indexCount, firstIndex, desc);
     if (readOnly) lockedIndices_ = false;
 }
@@ -199,8 +223,13 @@ void QueuedMesh::ModifyBegin(int firstVertex, int vertexCount, int firstIndex, i
 
 void QueuedMesh::ModifyBeginEx(bool readOnly, int firstVertex, int vertexCount, int firstIndex, int indexCount, MeshDesc_t& desc) {
     ++dataVersion_;
-    if (stride_ && vertexCount > 0 && static_cast<size_t>(firstVertex + vertexCount) * stride_ <= vertices_.size()) {
-        sa12::ComputeVertexDesc(vertices_.data() + static_cast<size_t>(firstVertex) * stride_, format_, desc);
+    if (dynamic_ && !readOnly) {
+        batchVertices_.detach();
+        batchIndices_.detach();
+    }
+    const size_t vertexRoom = dynamic_ ? batchVertices_.room() : vertices_.size();
+    if (stride_ && vertexCount > 0 && static_cast<size_t>(firstVertex + vertexCount) * stride_ <= vertexRoom) {
+        sa12::ComputeVertexDesc(reserveVertices(0) + static_cast<size_t>(firstVertex) * stride_, format_, desc);
         lockFirstVertex_ = firstVertex;
         lockedVertices_ = !readOnly;
     } else {

@@ -590,10 +590,19 @@ int main(int argc, char** argv) {
                 drawQuadInMesh(*ctx.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED,
                                static_cast<float>(i % kCells) * cell + 2, static_cast<float>(i / kCells) * cell + 2, cell - 4, cell - 4);
             }
-            // a static mesh made, drawn and destroyed in the frame, in the top right corner
             Material& first = *scene[0].material;
             const VertexFormat_t format = first.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
             ctx.Bind(static_cast<g64ms::IMaterial*>(&first), nullptr);
+            // a dynamic mesh filled three times and drawn in ranges, then whole twice, then filled again, below the static mesh
+            IMesh* batches = ctx.GetDynamicMesh(true, nullptr, nullptr, nullptr);
+            for (int quad = 0; quad < 3; ++quad) fillQuadMesh(*batches, format, kSize - 60.0f, 60.0f + 24.0f * static_cast<float>(quad), 20.0f, 20.0f);
+            batches->Draw(6, 6);
+            batches->Draw(0, 6);
+            batches->Draw();
+            batches->Draw(12, 6);
+            fillQuadMesh(*batches, format, kSize - 30.0f, 60.0f, 20.0f, 20.0f);
+            batches->Draw();
+            // a static mesh made, drawn and destroyed in the frame, in the top right corner
             if (IMesh* mesh = ctx.CreateStaticMesh(format, "drawtest", static_cast<g64ms::IMaterial*>(&first))) {
                 drawQuadInMesh(*mesh, format, kSize - 60.0f, 4.0f, 50.0f, 50.0f);
                 ctx.DestroyStaticMesh(mesh);

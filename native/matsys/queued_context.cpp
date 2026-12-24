@@ -1024,14 +1024,16 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     command->vertexOverride = nullptr;
     command->indexOverride = nullptr;
 
-    // The same data in the same recording buffer: the render thread draws the range from what it uploaded for the last draw.
+    // The render thread reads the vertices and indices where the game wrote them; the buffer keeps that memory (batch_memory.h).
+    // The same data in the same recording buffer: it draws the range from what it uploaded for the last draw.
     const uint64_t serial = queue_.bufferSerial();
     QueuedMesh::Sent& sent = mesh.sent;
     const bool repeat = sent.serial == serial && sent.version == mesh.dataVersion();
 
     // A range of a mesh's own indices: the engine appends batch after batch to one dynamic mesh and draws each new batch's range,
-    // so only that range and the vertices it names are sent (sending the whole mesh each time made the copies grow with the square
-    // of the batches: 13 M indices a frame over a city). The indices are rebased on the first vertex sent and drawn from 0.
+    // so only that range and the vertices it names are sent (sending the whole mesh each time made the uploads grow with the square
+    // of the batches: 13 M indices a frame over a city). The indices are rebased on the first vertex sent, in a copy unless that is
+    // the mesh's first, and drawn from 0.
     const int pendingIndices = mesh.pendingIndices();
     if (!repeat && !mesh.indexOverride() && firstIndex >= 0 && indexCount > 0 && firstIndex + indexCount <= pendingIndices &&
         draw.primitive != MATERIAL_POINTS && (firstIndex > 0 || indexCount < pendingIndices)) {
@@ -1046,19 +1048,21 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
                 if (staticMeshes_.count(ours)) command->vertexOverride = ours;
                 else draw.vertexOverride = vertexOverride;
             } else if (ownVertices) {
-                const int vertexCount = high - low + 1;
-                const size_t bytes = static_cast<size_t>(vertexCount) * mesh.vertexBytes();
-                auto* vertices = static_cast<uint8_t*>(buffer.allocateData(bytes));
-                std::memcpy(vertices, mesh.vertexData() + static_cast<size_t>(low) * mesh.vertexBytes(), bytes);
-                draw.vertices = vertices;
-                draw.vertexCount = vertexCount;
+                mesh.keepVertices(buffer, serial);
+                draw.vertices = mesh.vertexData() + static_cast<size_t>(low) * mesh.vertexBytes();
+                draw.vertexCount = high - low + 1;
             }
-            auto* indices = static_cast<uint16_t*>(buffer.allocateData(static_cast<size_t>(indexCount) * sizeof(uint16_t)));
-            copyRebased(indices, source, indexCount, ownVertices ? low : 0);
-            draw.indices = indices;
+            if (low == 0) {
+                mesh.keepIndices(buffer, serial);
+                draw.indices = source;
+            } else {
+                auto* indices = static_cast<uint16_t*>(buffer.allocateData(static_cast<size_t>(indexCount) * sizeof(uint16_t)));
+                copyRebased(indices, source, indexCount, low);
+                draw.indices = indices;
+            }
             draw.indexCount = indexCount;
             draw.firstIndex = 0;
-            sent.serial = ~0ull;   // the copy holds one range: a later draw of this data sends its own
+            sent.serial = ~0ull;   // the render thread gets one range: a later draw of this data sends its own
             tallyDynamic(false, indexCount, static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
             return;
         }
@@ -1068,32 +1072,22 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
         if (staticMeshes_.count(ours)) command->vertexOverride = ours;
         else draw.vertexOverride = override;
-    } else if (repeat) {
-        draw.vertices = sent.vertices;
-        draw.vertexCount = sent.vertexCount;
     } else if (mesh.pendingVertices() > 0) {
-        const size_t bytes = static_cast<size_t>(mesh.pendingVertices()) * mesh.vertexBytes();
-        auto* vertices = static_cast<uint8_t*>(buffer.allocateData(bytes));
-        std::memcpy(vertices, mesh.vertexData(), bytes);
-        draw.vertices = vertices;
+        mesh.keepVertices(buffer, serial);
+        draw.vertices = mesh.vertexData();
         draw.vertexCount = mesh.pendingVertices();
     }
     if (IMesh* override = mesh.indexOverride()) {
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
         if (staticMeshes_.count(ours)) command->indexOverride = ours;
         else draw.indexOverride = override;
-    } else if (repeat) {
-        draw.indices = sent.indices;
-        draw.indexCount = sent.indexCount;
     } else if (mesh.pendingIndices() > 0) {
-        const size_t bytes = static_cast<size_t>(mesh.pendingIndices()) * sizeof(uint16_t);
-        auto* indices = static_cast<uint16_t*>(buffer.allocateData(bytes));
-        std::memcpy(indices, mesh.indexData(), bytes);
-        draw.indices = indices;
+        mesh.keepIndices(buffer, serial);
+        draw.indices = mesh.indexData();
         draw.indexCount = mesh.pendingIndices();
     }
     draw.repeat = repeat;
-    if (!repeat) sent = {serial, mesh.dataVersion(), draw.vertices, draw.indices, draw.vertexCount, draw.indexCount};
+    sent = {serial, mesh.dataVersion()};
     tallyDynamic(again && !repeat, repeat ? 0 : draw.indexCount, repeat ? 0 : static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
 }
 
@@ -1112,11 +1106,9 @@ void QueuedRenderContext::recordColorMesh(QueuedMesh& mesh, IMesh* colorMesh, in
 void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int vertexOffset) {
     if (flexMesh && flexMesh == flexMesh_.get()) {
         FrameBuffer& buffer = queue_.recording();
-        const size_t bytes = static_cast<size_t>(flexMesh_->pendingVertices()) * flexMesh_->vertexBytes();
         auto* upload = buffer.append<FlexUploadCommand>(&runFlexUpload);
-        uint8_t* vertices = bytes ? static_cast<uint8_t*>(buffer.allocateData(bytes)) : nullptr;
-        if (vertices) std::memcpy(vertices, flexMesh_->vertexData(), bytes);
-        *upload = {&mesh, flexMesh_.get(), vertices, flexMesh_->pendingVertices(), flexMesh_->vertexBytes(), vertexOffset};
+        flexMesh_->keepVertices(buffer, queue_.bufferSerial());
+        *upload = {&mesh, flexMesh_.get(), flexMesh_->vertexData(), flexMesh_->pendingVertices(), flexMesh_->vertexBytes(), vertexOffset};
         return;
     }
     auto* command = queue_.recording().append<SideMeshCommand>(&runSideMesh);

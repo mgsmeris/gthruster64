@@ -2,8 +2,8 @@
 // and draws it exactly as it would the shader API's mesh; the mesh keeps the data on the game side and has the context
 // record what the render thread needs to rebuild the same mesh and draw it there.
 //
-// A dynamic mesh is one object per context. The vertices and indices written between two draws are copied into the
-// frame buffer when the draw is recorded; the render thread writes them into the shader API's dynamic mesh and draws.
+// A dynamic mesh is one object per context. The game writes its vertices and indices into memory the recorded draws point to
+// (batch_memory.h); the render thread writes them into the shader API's dynamic mesh and draws.
 // A static mesh has a twin created on the render thread (`backing`, which only the render thread reads or writes); the
 // game thread's copy answers the queries and keeps the data the game wrote, and every change is recorded.
 #pragma once
@@ -13,6 +13,7 @@
 
 #include "materialsystem/imesh.h"
 
+#include "batch_memory.h"
 #include "gmod/imatrendercontext.h"
 
 namespace occlusion::software {
@@ -42,8 +43,11 @@ public:
     int vertexBytes() const { return stride_; }
     int pendingVertices() const { return vertexCount_; }
     int pendingIndices() const { return indexCount_; }
-    const uint8_t* vertexData() const { return vertices_.data(); }
-    const uint16_t* indexData() const { return indices_.data(); }
+    const uint8_t* vertexData() const { return dynamic_ ? reinterpret_cast<const uint8_t*>(batchVertices_.data()) : vertices_.data(); }
+    const uint16_t* indexData() const { return dynamic_ ? reinterpret_cast<const uint16_t*>(batchIndices_.data()) : indices_.data(); }
+    // A dynamic mesh's: the recording buffer `serial` points into its vertices or indices, which stay as they are until it was executed.
+    void keepVertices(FrameBuffer& buffer, uint64_t serial) { batchVertices_.keepFor(buffer, serial); }
+    void keepIndices(FrameBuffer& buffer, uint64_t serial) { batchIndices_.keepFor(buffer, serial); }
     // A copy of a static mesh's vertex positions, made when first asked for and again after the mesh was written (the occluders of
     // software_occlusion.h, whose workers read it while the game goes on). Null for a mesh without positions.
     std::shared_ptr<const occlusion::software::MeshPositions> positions();
@@ -52,21 +56,18 @@ public:
     bool isDrawn() const { return drawn_; }
     // Moves on every lock, format and batch change: data sent with the same version is the same data.
     uint32_t dataVersion() const { return dataVersion_; }
-    // The context's: where this mesh's data was last copied for the render thread (in the recording buffer `serial`). The game
-    // draws one filled mesh in many index ranges (the world's surfaces by material); those draws reuse the copy.
+    // The context's: the recording buffer and the data version this mesh was last drawn whole with. The game draws one filled mesh
+    // in many index ranges (the world's surfaces by material); those draws reuse what the render thread uploaded for the first.
     struct Sent {
         uint64_t serial = ~0ull;
         uint32_t version = 0;
-        const uint8_t* vertices = nullptr;
-        const uint16_t* indices = nullptr;
-        int vertexCount = 0, indexCount = 0;
     } sent;
 
     // ---- IVertexBuffer
     int VertexCount() const override { return vertexCount_; }
     VertexFormat_t GetVertexFormat() const override { return format_; }
     bool IsDynamic() const override { return dynamic_; }
-    void BeginCastBuffer(VertexFormat_t format) override { setFormat(format); }
+    void BeginCastBuffer(VertexFormat_t format) override;
     void BeginCastBuffer(MaterialIndexFormat_t) override {}
     void EndCastBuffer() override {}
     int GetRoomRemaining() const override;
@@ -110,6 +111,9 @@ private:
     // Sends the part of a static mesh written since the lock to the render thread.
     void uploadStatic(int firstVertex, int vertexCount, int firstIndex, int indexCount, bool modify);
     uint16_t* indexLock(int count, int first, IndexDesc_t& desc);
+    // The mesh's memory with room for this much from its start; what was written stays.
+    uint8_t* reserveVertices(size_t bytes);
+    uint16_t* reserveIndices(size_t count);
 
     QueuedRenderContext& owner_;
     const bool dynamic_;
@@ -117,8 +121,10 @@ private:
     VertexFormat_t requestedFormat_ = 0;
     int stride_ = 0;
     MaterialPrimitiveType_t primitive_ = MATERIAL_TRIANGLES;
-    std::vector<uint8_t> vertices_;
+    std::vector<uint8_t> vertices_;     // a static mesh's data
     std::vector<uint16_t> indices_;
+    BatchMemory batchVertices_;         // a dynamic mesh's data
+    BatchMemory batchIndices_;
     int vertexCount_ = 0, indexCount_ = 0;
     int lockFirstVertex_ = 0, lockFirstIndex_ = 0;
     bool lockedVertices_ = false, lockedIndices_ = false;

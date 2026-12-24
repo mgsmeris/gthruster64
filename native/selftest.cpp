@@ -1211,15 +1211,24 @@ static bool TestDispShadow()
     // Mesh builder and its buffers: everything goes through one arena so one compare covers all writes.
     static unsigned char arena[16384];
     alignas(16) static unsigned char mb[0x300];
+    bool shadowLayout = false;   // the shadow material's own vertex: 32 bytes of position, colour, texcoord 0 and padding
     auto reset = [&]()
     {
-        memset(arena, 0xCD, sizeof arena); memset(mb, 0, sizeof mb);
+        // The engine leaves the padding alone and the cache writes zeros there, so it starts as zeros.
+        memset(arena, shadowLayout ? 0 : 0xCD, sizeof arena); memset(mb, 0, sizeof mb);
         const int strides[11] = { 36, 12, 4, 8, 8, 8, 8, 8, 8, 8, 0 };   // last texcoord pointer: a stride-0 dummy
         for (int k = 0; k < 11; k++)
         {
             *reinterpret_cast<unsigned char**>(mb + dispshadow::PtrOff[k]) = arena + 1024 * k + (k == 2 ? 2 : 0);
             *reinterpret_cast<int*>(mb + dispshadow::StrideOff[k]) = strides[k];
         }
+        if (shadowLayout)
+            for (int k = 0; k < 11; k++)
+            {
+                const bool present = k == 0 || k == 2 || k == 3;
+                *reinterpret_cast<unsigned char**>(mb + dispshadow::PtrOff[k]) = k == 0 ? arena : k == 2 ? arena + 12 : k == 3 ? arena + 16 : arena + 15 * 1024;
+                *reinterpret_cast<int*>(mb + dispshadow::StrideOff[k]) = present ? 32 : 0;
+            }
         *reinterpret_cast<unsigned char**>(mb + dispshadow::MbIndexPtr) = arena + 12 * 1024;
         mb[dispshadow::MbIndexStride] = 1;
         *reinterpret_cast<uint16_t*>(mb + dispshadow::MbIndexBase) = 7;
@@ -1256,8 +1265,12 @@ static bool TestDispShadow()
     const uint64_t cachedBefore = dispshadow::g_cachedDecals.load();
     int cacheSame = 0, cacheCases = 0;
     for (int draw = 0; draw < 4; draw++)
+    {
+        shadowLayout = draw >= 2;
         for (uint16_t decal : { uint16_t(1), uint16_t(2), uint16_t(3) })
             for (int first : { 0, 40, 65530 }) { cacheCases++; cacheSame += matchesEngine(decal, first); }
+    }
+    shadowLayout = false;
     expect(cacheSame == cacheCases, "every draw through the cache writes what the engine's step writes");
     expect(dispshadow::g_cachedDecals.load() - cachedBefore == 2 * (4 * 3 - 1), "decals 1 and 2 come from the cache from their second draw on");
     const float savedO4 = fakedisp::g_o[4];
@@ -1336,10 +1349,10 @@ static bool TestDispShadow()
     dispshadow::Write(en + dispshadow::RvaStep, dispshadow::StepCode, sizeof foreign);
 
     // A skybox frame as shadow_stats measured it (202 decals, 22,000 fragments, 66,700 vertices): 200 decals of 110
-    // three-vertex fragments, each fragment's vertices an allocation of its own between other allocations, drawn into one
-    // interleaved 36-byte vertex. Timed with warm caches and with the caches flushed before every frame, as after the rest
+    // three-vertex fragments, each fragment's vertices an allocation of its own between other allocations, drawn into the
+    // shadow material's 32-byte vertex. Timed with warm caches and with the caches flushed before every frame, as after the rest
     // of a frame; the whole frame written through the cache must equal the engine's.
-    constexpr int SkyDecals = 200, SkyFragments = 110, SkyFragmentsAll = SkyDecals * SkyFragments, SkyVertices = SkyFragmentsAll * 3, Stride = 36;
+    constexpr int SkyDecals = 200, SkyFragments = 110, SkyFragmentsAll = SkyDecals * SkyFragments, SkyVertices = SkyFragmentsAll * 3, Stride = 32;
     std::vector<char> skyDecals(size_t(SkyDecals) * 0x1C), skyFrags(size_t(SkyFragmentsAll) * 0x18);
     std::vector<void*> allocations;
     uint32_t seed = 12345;
@@ -1367,11 +1380,11 @@ static bool TestDispShadow()
     const auto skyReset = [&]
     {
         memset(skyMb, 0, sizeof skyMb);
-        const int offsets[11] = { 0, 12, 24, 28, 0, 0, 0, 0, 0, 0, 0 };
+        const int offsets[11] = { 0, 0, 12, 16, 0, 0, 0, 0, 0, 0, 0 };
         for (int k = 0; k < 11; k++)
         {
             *reinterpret_cast<unsigned char**>(skyMb + dispshadow::PtrOff[k]) = skyVb.data() + offsets[k];
-            *reinterpret_cast<int*>(skyMb + dispshadow::StrideOff[k]) = k < 4 ? Stride : 0;
+            *reinterpret_cast<int*>(skyMb + dispshadow::StrideOff[k]) = k == 0 || k == 2 || k == 3 ? Stride : 0;
         }
         *reinterpret_cast<unsigned char**>(skyMb + dispshadow::MbIndexPtr) = skyIb.data();
         skyMb[dispshadow::MbIndexStride] = 1;
