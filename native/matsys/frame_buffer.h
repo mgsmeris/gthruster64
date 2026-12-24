@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <type_traits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace g64ms {
@@ -48,11 +49,11 @@ public:
     FrameBuffer& operator=(const FrameBuffer&) = delete;
 
     // Appends a command and returns its payload, kAlignment-aligned and uninitialised. A payload is at most one chunk.
-    void* append(CommandFn run, uint32_t payloadBytes);
+    void* append(CommandFn run, uint32_t payloadBytes, CommandKind kind = CommandKind::Serial);
     template <class Payload>
-    Payload* append(CommandFn run) {
+    Payload* append(CommandFn run, CommandKind kind = CommandKind::Serial) {
         static_assert(std::is_trivially_destructible_v<Payload>, "a payload is never destroyed");
-        return static_cast<Payload*>(append(run, static_cast<uint32_t>(sizeof(Payload))));
+        return static_cast<Payload*>(append(run, static_cast<uint32_t>(sizeof(Payload)), kind));
     }
 
     // A block that stays at the same address until the buffer is recycled, uninitialised. Blocks over a page get a page of their own.
@@ -61,6 +62,15 @@ public:
     // The command appended last may run in a parallel draw run as `kind`.
     void markLast(CommandKind kind) {
         if (last_) last_->reserved = static_cast<uint32_t>(kind);
+    }
+    // Has `fn(context)` run once before the next command that is appended as Serial or Draw, and before the buffer is published: what it
+    // appends then goes in front of whatever draws or changes where is drawn. A Slot's owner calls runBeforeDraw itself.
+    void setBeforeDraw(void (*fn)(void* context), void* context) {
+        beforeDraw_ = fn;
+        beforeDrawContext_ = context;
+    }
+    void runBeforeDraw() {
+        if (const auto fn = std::exchange(beforeDraw_, nullptr)) fn(beforeDrawContext_);
     }
     // Every command in order, for an executor that runs them itself.
     void collect(std::vector<CommandRef>& out) const;
@@ -113,6 +123,8 @@ private:
     size_t commandBytes_ = 0;
     size_t dataBytes_ = 0;
     bool endsFrame_ = false;
+    void (*beforeDraw_)(void*) = nullptr;
+    void* beforeDrawContext_ = nullptr;
 };
 
 }   // namespace g64ms

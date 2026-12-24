@@ -18,6 +18,8 @@
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
 extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase);
 extern "C" void Sa12GroupDraws(bool on);
+extern "C" void Sa12FarImpostorBegin(const impostor::Capture* capture);
+extern "C" void Sa12FarImpostorEnd(uint32_t meshDraws);
 
 namespace g64ms {
 
@@ -54,6 +56,7 @@ struct StudioServices::Slot {
     StudioServices& owner;
     SlotStream commands;
     std::vector<BindRecord*> binds;
+    impostor::Capture picture;             // the draw is to be taken as a picture as well (stamp 0: it is not)
     std::atomic<bool> filled{false};
 };
 
@@ -133,6 +136,8 @@ void StudioServices::detach() {
 
 sr::OrderedSlot StudioServices::reserveOrdered() {
     auto* slot = new Slot(*this);
+    const FarImpostors::Materials materials = impostors_.propOpen() ? pendingMaterials() : FarImpostors::Materials::Plain;
+    bindMissing_ = false;
     slot->binds = std::move(pendingBinds_);
     pendingBinds_.clear();
     if (!spareBindLists_.empty()) {
@@ -141,8 +146,8 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
     }
     FrameBuffer& buffer = queue_->recording();
     occluded_.markCapture(buffer, *context_, queue_->frameNumber());
-    auto* command = buffer.append<SlotCommand>(&runSlot);
-    buffer.markLast(CommandKind::Slot);
+    slot->picture = impostors_.slotCapture(buffer, materials);
+    auto* command = buffer.append<SlotCommand>(&runSlot, CommandKind::Slot);
     command->services = this;
     command->slot = slot;
     buffer.retain(slot, &releaseSlot);
@@ -151,7 +156,10 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
 
 sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
     QueuedRenderContext::PreparedBind prepared;
-    if (!context_->prepareBind(*materialOf(material), proxyData, &prepared)) return {};
+    if (!context_->prepareBind(*materialOf(material), proxyData, &prepared)) {
+        bindMissing_ = true;
+        return {};
+    }
     // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
     Material& target = *prepared.material;
     target.IncrementReferenceCount();
@@ -175,6 +183,23 @@ bool StudioServices::drawsPastDepth(void* handle) {
     bool found = false;
     const IMaterialVar* sway = material.FindVar("$treesway", &found, false);
     return found && sway && sway->GetIntValueInternal() != 0;
+}
+
+bool StudioServices::drawPropPicture(const sr::PropPicture& prop) {
+    bindMissing_ = false;
+    return impostors_.drawProp(*queue_, *context_, prop);
+}
+
+void StudioServices::endPropPicture() { impostors_.endProp(); }
+
+// What the binds prepared for the next slot allow: a picture stands for an opaque or alpha-tested material that looks the same every frame.
+FarImpostors::Materials StudioServices::pendingMaterials() const {
+    for (const BindRecord* record : pendingBinds_) {
+        Material& material = *record->material;
+        if (material.IsTranslucent() || material.HasProxy() || material.NeedsPowerOfTwoFrameBufferTexture(false) || material.NeedsFullFrameBufferTexture(false))
+            return FarImpostors::Materials::Unsuited;
+    }
+    return bindMissing_ || pendingBinds_.empty() ? FarImpostors::Materials::NotReady : FarImpostors::Materials::Plain;
 }
 
 void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {
@@ -224,10 +249,12 @@ void StudioServices::runSlot(void* executor, const void* payload) {
     }
     RenderContext& context = *static_cast<RenderContext*>(executor);
     StudioServices& services = *command->services;
+    if (slot.picture.stamp != 0) Sa12FarImpostorBegin(&slot.picture);
     {
         sr::ContextStream stream(context, services);
         slot.commands.replay(stream);
     }
+    if (slot.picture.stamp != 0) Sa12FarImpostorEnd(slot.commands.draws());
     services.scratch_[static_cast<size_t>(drawSlot())].boundRecord = nullptr;
 }
 

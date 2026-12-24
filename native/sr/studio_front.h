@@ -165,6 +165,7 @@ private:
     bool hiddenByOccluders(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t passes) const;
     bool entityHiddenByOccluders(const DrawModelInfo& info, const BoneMatrix* bones, const float* flexWeights, const float* flexDelayedWeights) const;
     bool drawsPastDepth(const HardwareModel& model) const;
+    bool pictureOf(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, PropPicture* picture) const;
     std::shared_ptr<DecalList> decalListOf(void* handle) const;
     bool ensureDecalGeometry(HardwareModel& model, const void* studioHdr);
     bool ensureTriangleGeometry(HardwareModel& model, const void* studioHdr);

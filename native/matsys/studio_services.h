@@ -18,6 +18,7 @@
 #include "../sr/stream_record.h"
 
 #include "draw_run.h"
+#include "far_impostors.h"
 #include "occluded_props.h"
 #include "queued_context.h"
 
@@ -45,6 +46,8 @@ public:
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) override;
     bool drawsPastDepth(void* material) override;
+    bool drawPropPicture(const sr::PropPicture& prop) override;
+    void endPropPicture() override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;
@@ -100,6 +103,9 @@ private:
     // of binds a frame; reusing them keeps those allocations off the game thread).
     std::vector<BindRecord*> spareRecords_;
     OccludedProps occluded_;                    // game thread (shaderapi_occluded_props)
+    FarImpostors impostors_;                    // game thread (gfx_far_impostors)
+    bool bindMissing_ = false;                  // since the last slot was reserved a material was not ready
+    FarImpostors::Materials pendingMaterials() const;
 public:
     // Nanoseconds the render thread has waited in total for the game thread to fill a model slot (idle, not busy).
     static uint64_t slotWaitNanoseconds() { return s_slotWaitNanoseconds.load(std::memory_order_relaxed); }

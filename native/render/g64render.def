@@ -52,6 +52,7 @@ EXPORTS
     Sa12SceneEffectStats
     Sa12SetAaMethod
     Sa12SetDataFolder
+    Sa12SetFarImpostors
     Sa12SetGameRoot
     Sa12SetGpuFlex
     Sa12SetHdr

@@ -51,6 +51,7 @@ std::unique_ptr<FrameBuffer> RenderQueue::takeFreeBuffer() {
 }
 
 void RenderQueue::publish(bool endsFrame) {
+    recording_->runBeforeDraw();
     recording_->setEndsFrame(endsFrame);
     if (endsFrame) ++stats_.framesRecorded;
     ++bufferSerial_;

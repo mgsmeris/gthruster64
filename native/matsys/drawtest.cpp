@@ -31,6 +31,7 @@
 #include "queued_context.h"
 #include "queued_mesh.h"
 #include "material_dict.h"
+#include "far_impostor_test.h"
 #include "occluded_props.h"
 #include "occlusion_queries.h"
 #include "parallel_draws.h"
@@ -1594,6 +1595,65 @@ int main(int argc, char** argv) {
                 }
                 const int softwareValidation = Sa12DebugErrors(first, sizeof first);
                 check(softwareValidation == 0, "D3D12 validation layer: no errors from the software occlusion's frames", softwareValidation ? first : "");
+            }
+
+            // 6h. far impostors (docs/impostors.md): a field of boxes of 6 to 27 pixels, drawn as models and as pictures along the same
+            // camera path (standing, turning, moving sideways), a wall across it drawn after them.
+            std::printf("far impostors\n");
+            {
+                using farimpostortest::Test;
+                Test test({executor, context, stack->services(), queries, toneMapping, *device, propMaterials, *scene[0].material, backWidth, backHeight, statsDraws});
+                const std::vector<farimpostortest::Frame> models = test.run(Test::Draw::Models, nullptr);
+                const std::vector<farimpostortest::Frame> walls = test.run(Test::Draw::WallOnly, nullptr);
+                constexpr int kMsaa4x = 2;      // sa12::AaMethod::Msaa4x
+                struct ImpostorCase {
+                    const char* name;
+                    g64ms::BufferExecutor* workers;
+                    bool instanced;
+                    int aaMethod;
+                };
+                const ImpostorCase cases[] = {{"render thread", nullptr, false, 0}, {"3 workers, instanced", parallel.get(), true, 0}, {"4x multisampling", nullptr, false, kMsaa4x}};
+                for (const ImpostorCase& c : cases) {
+                    Sa12SetAaMethod(c.aaMethod);
+                    Sa12SetInstancing(c.instanced);
+                    device->Present();
+                    const ParallelDraws::Totals before = parallel->totals();
+                    const std::vector<farimpostortest::Frame> sampled = c.aaMethod ? test.run(Test::Draw::Models, nullptr) : std::vector<farimpostortest::Frame>();
+                    const std::vector<farimpostortest::Frame> sampledWalls = c.aaMethod ? test.run(Test::Draw::WallOnly, nullptr) : std::vector<farimpostortest::Frame>();
+                    const std::vector<farimpostortest::Frame>&reference = c.aaMethod ? sampled : models, &wall = c.aaMethod ? sampledWalls : walls;
+                    const std::vector<farimpostortest::Frame> pictures = test.run(Test::Draw::Pictures, c.workers);
+                    const std::string label = std::string(" (") + c.name + ")";
+                    const size_t stand = Test::kStandFrames - 1, turn = stand + Test::kTurnFrames, move = turn + Test::kMoveFrames;
+                    std::printf("  %s: %d props; standing %llu draw calls with models, %llu with pictures (%d pictures)\n", c.name, Test::kProps,
+                                static_cast<unsigned long long>(reference[stand].drawCalls), static_cast<unsigned long long>(pictures[stand].drawCalls), pictures[stand].pictures);
+                    constexpr double kLargestDifference = 8.0, kLargestDrift = 2.5;
+                    for (size_t f : {stand, turn, turn + 1, move}) {
+                        const farimpostortest::Picture p = Test::compare(wall[f], reference[f], pictures[f]);
+                        const std::string at = "frame " + std::to_string(f) + label;
+                        std::printf("    frame %zu: %d pictures, %llu draw calls, mean difference %.2f of 255, colour drift %.2f, coverage %.3f over %zu pixels\n", f,
+                                    pictures[f].pictures, static_cast<unsigned long long>(pictures[f].drawCalls), p.meanDifference, p.colourDrift, p.coverage, p.propPixels);
+                        check(p.propPixels > 10000 && p.meanDifference <= kLargestDifference && p.colourDrift <= kLargestDrift && std::fabs(p.coverage - 1.0) <= 0.04,
+                              ("the pictures look like the models, " + at).c_str());
+                    }
+                    check(pictures[stand].pictures == Test::kProps, ("every prop is drawn as a picture" + label).c_str(), std::to_string(pictures[stand].pictures));
+                    check(pictures[stand].drawCalls <= 3 && reference[stand].drawCalls > Test::kProps, ("the field takes one draw call instead of one a prop" + label).c_str(),
+                          std::to_string(pictures[stand].drawCalls));
+                    if (c.workers) {
+                        const ParallelDraws::Totals now = parallel->totals();
+                        check(now.runs > before.runs && now.dropped == before.dropped, ("pictures were taken from runs on the workers" + label).c_str(),
+                              std::to_string(now.runs - before.runs) + " runs");
+                    }
+                }
+                Sa12SetAaMethod(0);
+                Sa12SetInstancing(false);
+                device->Present();
+                uint64_t taken = 0, failed = 0, drawn = 0, batches = 0;
+                Sa12FarImpostorStats(&taken, &failed, &drawn, &batches);
+                std::printf("  %llu pictures taken, %llu failed, %llu drawn in %llu batches\n", static_cast<unsigned long long>(taken), static_cast<unsigned long long>(failed),
+                            static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(batches));
+                check(failed * 20 <= taken, "no picture failed but those asked for before their pipelines were made", std::to_string(failed));
+                const int impostorValidation = Sa12DebugErrors(first, sizeof first);
+                check(impostorValidation == 0, "D3D12 validation layer: no errors from the impostors", impostorValidation ? first : "");
             }
 
             parallel.reset();

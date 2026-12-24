@@ -347,8 +347,9 @@ void QueuedRenderContext::record(Result (RenderContext::*function)(Parameters...
 // A call that only changes the executing context's draw state: a parallel draw run may run it (frame_buffer.h).
 template <class Result, class... Parameters, class... Arguments>
 void QueuedRenderContext::recordState(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments) {
-    record(function, std::forward<Arguments>(arguments)...);
-    queue_.recording().markLast(CommandKind::State);
+    auto* call = queue_.recording().append<Call<Result, Parameters...>>(&runCall<Result, Parameters...>, CommandKind::State);
+    call->function = function;
+    store(call->arguments, std::forward<Arguments>(arguments)...);
 }
 
 template <class Work>
@@ -452,8 +453,7 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
         buffer.retain(block, &releaseBlock);
         block->lastBuffer = serial;
     }
-    auto* command = buffer.append<BindCommand>(&runBind);
-    buffer.markLast(CommandKind::State);
+    auto* command = buffer.append<BindCommand>(&runBind, CommandKind::State);
     command->material = &drawn;
     command->bound = &material;
     command->block = block;
@@ -675,8 +675,7 @@ void QueuedRenderContext::SetHeightClipMode(MaterialHeightClipMode_t mode) {
 MaterialHeightClipMode_t QueuedRenderContext::GetHeightClipMode() { return static_cast<MaterialHeightClipMode_t>(heightClipMode_); }
 void QueuedRenderContext::PushCustomClipPlane(const float* plane) {
     customClipPlanes_++;
-    auto* command = queue_.recording().append<ClipPlaneCommand>(&runClipPlane);
-    queue_.recording().markLast(CommandKind::State);
+    auto* command = queue_.recording().append<ClipPlaneCommand>(&runClipPlane, CommandKind::State);
     std::memcpy(command->plane, plane, sizeof(command->plane));
 }
 
@@ -834,8 +833,7 @@ float QueuedRenderContext::ComputePixelDiameterOfSphere(const Vector& origin, fl
 // ---- lights, flashlight, tone mapping
 
 void QueuedRenderContext::SetAmbientLightCube(Vector4D cube[6]) {
-    auto* command = queue_.recording().append<AmbientCubeCommand>(&runAmbientCube);
-    queue_.recording().markLast(CommandKind::State);
+    auto* command = queue_.recording().append<AmbientCubeCommand>(&runAmbientCube, CommandKind::State);
     for (int face = 0; face < 6; ++face) std::copy_n(cube[face].Base(), 4, command->cube[face]);
 }
 void QueuedRenderContext::SetFlashlightMode(bool enable) {

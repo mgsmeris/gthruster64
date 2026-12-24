@@ -28,13 +28,14 @@ FrameBuffer::Chunk& FrameBuffer::chunkWithRoom(size_t bytes) {
     return commandChunks_.back();
 }
 
-void* FrameBuffer::append(CommandFn run, uint32_t payloadBytes) {
+void* FrameBuffer::append(CommandFn run, uint32_t payloadBytes, CommandKind kind) {
+    if (beforeDraw_ && (kind == CommandKind::Serial || kind == CommandKind::Draw)) runBeforeDraw();
     const size_t total = sizeof(CommandHeader) + alignUp(payloadBytes);
     assert(total <= kCommandChunkBytes);
     Chunk& chunk = chunkWithRoom(total);
     std::byte* record = alignedStart(chunk.memory.get()) + chunk.used;
     chunk.used += total;
-    last_ = new (record) CommandHeader{run, payloadBytes, static_cast<uint32_t>(CommandKind::Serial)};
+    last_ = new (record) CommandHeader{run, payloadBytes, static_cast<uint32_t>(kind)};
     ++commandCount_;
     commandBytes_ += total;
     return record + sizeof(CommandHeader);

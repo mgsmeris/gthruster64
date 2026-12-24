@@ -822,6 +822,7 @@ static std::wstring DataFolder() { return g_dataFolder.empty() ? ShaderManager::
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
 static bool g_instancing = false;         // shaderapi_instanced_props (docs/instanced-props.md)
 static std::atomic<bool> g_occlusion{ false };   // shaderapi_occluded_props (docs/hiz-occlusion.md); read by the game thread
+static std::atomic<bool> g_farImpostors{ false };   // gfx_far_impostors (docs/impostors.md); read by the game thread
 static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
@@ -909,6 +910,7 @@ public:
         render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
         render.instancing = g_instancing;
         render.occlusion = g_occlusion;
+        render.farImpostors = g_farImpostors;
         render.quality = g_quality;
         if (const char* why = render.Init(frame, g_apis.serialize))
         {
@@ -1905,6 +1907,12 @@ public:
         const bool jittered = IsTemporal(d.render.quality.aa) && rtColor == SHADER_RENDERTARGET_BACKBUFFER && !d.sceneFinished;
         const Jitter& j = d.render.sceneView.jitter;
         xf.SetJitter(jittered ? j.clipX : 0.0f, jittered ? j.clipY : 0.0f);
+    }
+    // A scene view as the vertex shaders see it (impostors.h).
+    ImpostorCamera SceneCamera(const M4& view, const M4& projection) const
+    {
+        const Frame& f = device->frame;
+        return { view, xf.ShaderProjectionOf(projection), float(f.width), float(f.height) };
     }
     void TrackSceneBoundary()
     {
@@ -3969,6 +3977,58 @@ extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, ui
 {
     const sa12::Renderer& r = sa12::s_dev.render;
     *held = r.heldIn; *instancedDraws = r.instancedOut; *instances = r.instancesDrawn;
+}
+// gfx_far_impostors (docs/impostors.md): far static props drawn as pictures of themselves. Applied to the device made next and the
+// current one.
+extern "C" void Sa12SetFarImpostors(bool on)
+{
+    sa12::ApiLock lock;
+    sa12::g_farImpostors = on;
+    sa12::s_dev.render.farImpostors = on;
+}
+// Any thread: whether pictures can be taken and drawn.
+extern "C" bool Sa12FarImpostorsReady() { return sa12::g_farImpostors && sa12::s_dev.render.impostors.Ready(); }
+// Any thread: what became of the last picture taken into a tile (impostor::Picture's stamp, with FailedBit when it was not taken).
+extern "C" uint32_t Sa12FarImpostorResult(uint32_t tile) { return sa12::s_dev.render.impostors.Result(tile); }
+// Around a static prop's model pass, on the thread that draws it: the prop's draws are to be taken as a picture as well.
+extern "C" void Sa12FarImpostorBegin(const impostor::Capture* capture)
+{
+    using namespace sa12;
+    if (InRun() && t_run->replay) return;       // draws nothing
+    const ShaderApi& api = InRun() ? *t_run->api : s_api;
+    if (api.rtColor != SHADER_RENDERTARGET_BACKBUFFER || api.rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) return;
+    api.R().impostorShots.Begin(*capture);
+}
+extern "C" void Sa12FarImpostorEnd(uint32_t meshDraws)
+{
+    using namespace sa12;
+    if (InRun() && t_run->replay) return;
+    const ShaderApi& api = InRun() ? *t_run->api : s_api;
+    api.R().impostorShots.End(api.SceneCamera(api.xf.Top(Transforms::View), api.xf.Top(Transforms::Projection)), api.toneScale[0], meshDraws);
+}
+// Render thread: the pictures marked so far are taken, and `count` pictures are drawn into the scene as `view` and `projection`
+// (the game's, Direct3D layout) see them.
+extern "C" void Sa12DrawFarImpostors(const float view[16], const float projection[16], const impostor::Picture* pictures, uint32_t count)
+{
+    using namespace sa12;
+    ApiLock lock;
+    if (InRun() || !s_dev.frame.dev) return;
+    Renderer& r = s_dev.render;
+    r.ReleaseHeld();
+    if (s_api.rtColor != SHADER_RENDERTARGET_BACKBUFFER || s_api.rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) { r.AbandonImpostorShots(); return; }
+    s_api.ApplySceneJitter();
+    s_api.UpdateTargets();
+    M4 v, p;
+    memcpy(v.F(), view, sizeof v);
+    memcpy(p.F(), projection, sizeof p);
+    r.DrawImpostors(s_api.targets, s_api.SceneCamera(v, p), s_api.toneScale[0], pictures, count);
+}
+// Pictures taken, failed and drawn so far, and the calls that drew them.
+extern "C" void Sa12FarImpostorStats(uint64_t* taken, uint64_t* failed, uint64_t* drawn, uint64_t* batches)
+{
+    sa12::ApiLock lock;
+    const sa12::ImpostorAtlas& a = sa12::s_dev.render.impostors;
+    *taken = a.taken; *failed = a.failed; *drawn = a.drawn; *batches = a.batches;
 }
 // The image-quality switches (gfx_aa, gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows,
 // gfx_hdr_tonemap, gfx_reversed_z); applied to the device made next and the current one. The depth buffer is made
