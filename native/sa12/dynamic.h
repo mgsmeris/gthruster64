@@ -244,9 +244,9 @@ public:
         jitter[0] = x; jitter[1] = y;
         changed[Projection] = true;
     }
-    M4 ShaderProjection() const
+    M4 ShaderProjection() const { return ShaderProjectionOf(Projection_()); }
+    M4 ShaderProjectionOf(M4 p) const
     {
-        M4 p = Projection_();
         // only perspective projections: the interface and the full-screen passes stay on the pixel grid
         if ((jitter[0] != 0 || jitter[1] != 0) && p.m[2][3] != 0)
             for (auto& row : p.m) { row[0] += jitter[0] * row[3]; row[1] += jitter[1] * row[3]; }

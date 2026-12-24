@@ -103,6 +103,9 @@ gfx_reversed_z=0
 # visibility stay); with mod_studiorender far static props take lower LODs, those under a pixel are skipped and their decals and
 # shadows go under 4 pixels (docs/far-view.md)
 gfx_view_distance=0
+# with gfx_view_distance above 0, shaderapi_d3d12 and mod_studiorender: static props under about 28 pixels are drawn as pictures of
+# themselves, many in one draw call (docs/impostors.md). Not tested in game
+gfx_far_impostors=0
 # HDR10 output on a monitor Windows has HDR on for: the scene's highlights expanded to the monitor's peak, the interface at 200 nits;
 # SDR output elsewhere
 gfx_hdr_output=0

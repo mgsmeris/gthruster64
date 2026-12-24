@@ -100,6 +100,10 @@ struct DrawBindings
     bool indexed = false;
     D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 };
+}  // namespace sa12
+#include "impostors.h"
+namespace sa12
+{
 
 // What a pipeline is made from, in plain bytes (hashed and stored as such, so it is zeroed before
 // it is filled): the pass's state, the dynamic combos and their options, the vertex format,
@@ -236,6 +240,11 @@ public:
     // shaderapi_occluded_props (occluders.h, docs/hiz-occlusion.md): the main view's world depth captured for the game thread
     bool occlusion = false;
     OccluderDepth occluders;
+    // gfx_far_impostors (impostors.h, docs/impostors.md)
+    bool farImpostors = false;
+    ImpostorAtlas impostors;                     // the home renderer's
+    ImpostorShots impostorShots;                 // pictures this thread's draws are to be taken for
+    InstancedPipelines impostorPipelines;        // the home renderer's: props' pipelines without multisampling, for the atlas
     // bumps when the back buffer's draws move between the multisampled targets and the back buffer: targets are looked up again
     uint64_t sceneTargetsVersion = 0;
     // the self-test's check: every draw's constant buffers compared with the register file
@@ -394,6 +403,7 @@ public:
     void Destroy()
     {
         DropHeld();
+        impostorShots.Clear(); impostorPipelines.Clear(); impostors.Release();
         instancedPipelines.Clear(); instancedPsoCache.clear(); instancedRoot.Reset();
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
@@ -409,13 +419,15 @@ public:
         retire.Collect(frame->Completed());
         taa.dlaa.Collect(frame->Completed());
         occluders.Collect(frame->Completed(), frame->gpuFrequency);
+        AbandonImpostorShots();
+        if (farImpostors) PrepareImpostors();
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
         pipelineWaitWorstMs = (std::max)(pipelineWaitWorstMs, pipelineWaitedMs);
         pipelineWaitedMs = 0;
     }
     // The upload memory starts over within the frame (after a mid-frame submit).
-    void UploadsRestart() { upload.Begin(frame->slot); retire.Collect(frame->Completed()); uploadEpoch++; }
+    void UploadsRestart() { AbandonImpostorShots(); upload.Begin(frame->slot); retire.Collect(frame->Completed()); uploadEpoch++; }
     void ClearShaderCache() { for (auto& e : shaderCache) e = ShaderSlot{}; }
 
     D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(UINT i) const { D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * srvSize; return h; }
@@ -476,6 +488,7 @@ public:
         runGeneration++;
         uploadEpoch++;
         grouping = false;
+        impostorShots.Clear();
         DropHeld();
     }
     // The counters of a kept run go to the home renderer's (the frame report and telemetry read those).
@@ -485,6 +498,7 @@ public:
         h.cbReused += cbReused; h.cbUploads += cbUploads; h.shaderWaits += shaderWaits;
         h.heldIn += heldIn; h.instancedOut += instancedOut; h.instancesDrawn += instancesDrawn;
         for (int r = 0; r < SkipReasons; r++) h.skippedBy[r] += skippedBy[r];
+        impostorShots.MoveInto(h.impostorShots);
         h.prof.cbBytes += prof.cbBytes; h.prof.meshCalls += prof.meshCalls; h.prof.passes += prof.passes;
         ClearCounts();
     }
@@ -494,6 +508,7 @@ public:
         heldIn = instancedOut = instancesDrawn = 0;
         memset(skippedBy, 0, sizeof skippedBy);
         prof = Prof{};
+        impostorShots.Clear();
     }
 
     static uint64_t Mix(uint64_t h, uint64_t v)
@@ -671,6 +686,7 @@ public:
     {
         const uint64_t t0 = ProfNow();
         struct End { Prof& p; uint64_t t0; ~End() { p.recordTicks += ProfNow() - t0; } } end{ prof, t0 };
+        if (impostorShots.Open()) impostorShots.ExpectPass();
         const Snapshot& s = *st.snap;
         bool fixedFunction = !s.UsesShaders();
         if (fixedFunction && !s.ffUsed) { Skip(SkipNoShaders, names, s, st.vsIndex, st.psIndex); return; }
@@ -856,6 +872,9 @@ public:
         memcpy(b.vb, vb, sizeof b.vb);
         b.ib = ib; b.topo = topo;
         b.indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
+        if (impostorShots.Open() && !fixedFunction && ps && n > 0 && nrt == 1 && Groupable(s))
+            if (ID3D12PipelineState* atlasPso = samples == 1 ? pso : ImpostorPipeline(key, s, vs, ps, *L, tt, st.cullCW, rtf[0], dsf))
+                impostorShots.Take(b, atlasPso, srgbTarget, s.alphaWrite, lists, n);
 
         // a static prop's model pass: held, to be drawn with the others of its group as one instanced draw
         if (grouping && instancing && !fixedFunction && ps && st.rt && n > 0 && b.indexed && topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST && Groupable(s)
@@ -950,6 +969,28 @@ public:
         held.clear(); heldPrims.clear();
     }
     static void ReleaseHeldOf(void* renderer) { static_cast<Renderer*>(renderer)->ReleaseHeld(); }
+
+    // ---- far impostors (docs/impostors.md), on the home renderer: the pictures the draws so far were marked for go into the atlas,
+    // then `pictures` are drawn into the scene.
+    void DrawImpostors(const Targets& targets, const ImpostorCamera& camera, float toneScale, const impostor::Picture* pictures, uint32_t count)
+    {
+        TakeImpostorShots();
+        if (count) draws += impostors.Draw(*frame, upload, targets, camera, toneScale, pictures, count);
+        generation = ~0ull;     // the next draw sets its own root signature, heaps and targets again
+    }
+    // The upload memory the marked draws' registers lie in starts over: their pictures are not taken.
+    void AbandonImpostorShots()
+    {
+        home->impostors.Fail(impostorShots);
+        impostorShots.Clear();
+    }
+    void PrepareImpostors()
+    {
+        impostors.Prepare(*frame, (std::max)(msaa.Samples(), 1u), pipelineWaitUnlimited);
+        if (impostors.error.empty()) return;
+        if (log) log("shaderapi12: %s; far impostors are off", impostors.error.c_str());
+        farImpostors = false;
+    }
 
 private:
     // vertex streams (VertexSpec, BuildLayout): 1 the static lighting colours, 3 zeros for inputs the mesh lacks
@@ -1046,6 +1087,47 @@ private:
             state = made.Find(key, p);
         }
         if (state == InstancedPipelines::State::Ready || state == InstancedPipelines::State::Failed) instancedPsoCache.emplace(key, p);
+        return p;
+    }
+
+    void TakeImpostorShots()
+    {
+        if (impostorShots.pictures.empty()) return;
+        if (!impostors.Ready()) { AbandonImpostorShots(); return; }
+        auto* l = frame->List();
+        impostors.BeginPictures(l);
+        for (const ImpostorShots::Picture& p : impostorShots.pictures)
+        {
+            if (!p.whole) { impostors.SetFailed(p.capture); continue; }
+            impostors.ClearTile(l, p.capture);
+            for (uint32_t i = p.firstShot; i < p.firstShot + p.shotCount; i++)
+            {
+                const ImpostorShots::Shot& shot = impostorShots.shots[i];
+                DrawBindings b = shot.bindings;
+                impostors.Aim(b, shot.srgb, p.capture);
+                Record(b, impostorShots.prims.data() + shot.firstPrim, int(shot.primCount));
+                draws++;
+            }
+            impostors.Store(p);
+        }
+        impostors.EndPictures(l);
+        impostorShots.Clear();
+    }
+    // A multisampled draw's pipeline for the atlas, which has one sample; null until it is made.
+    ID3D12PipelineState* ImpostorPipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps, const Layout& L,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, DXGI_FORMAT rtf, DXGI_FORMAT dsf)
+    {
+        InstancedPipelines& made = home->impostorPipelines;
+        ID3D12PipelineState* p = nullptr;
+        if (made.Find(key, p) != InstancedPipelines::State::Unknown) return p;
+        InstancedPipelines::Job job;
+        job.key = key;
+        Describe(job.desc, root.Get(), s, vs, ps, L.il, L.nil, tt, cullCW, &rtf, 1, dsf);
+        job.vs = vs->code; job.ps = ps->code;
+        std::copy(L.il, L.il + L.nil, job.layout);
+        job.root = root;
+        made.Request(dev, std::move(job), pipelineWaitUnlimited);
+        made.Find(key, p);
         return p;
     }
 

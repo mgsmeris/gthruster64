@@ -35,6 +35,22 @@ const void* optimizedDataOf(const HardwareModel& model) {
     return model.optimizedData.empty() ? nullptr : model.optimizedData.data();
 }
 
+// Tells props and their looks apart (pictureOf); not a hash for storage.
+uint64_t hashBytes(const void* data, size_t size, uint64_t seed) {
+    const auto mix = [](uint64_t hash, uint64_t word) {
+        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
+        return hash ^ hash >> 32;
+    };
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t hash = mix(0xCBF29CE484222325ull, seed);
+    for (size_t i = 0; i < size; i += sizeof(uint64_t)) {
+        uint64_t word = 0;
+        std::memcpy(&word, bytes + i, std::min(sizeof word, size - i));
+        hash = mix(hash, word);
+    }
+    return hash;
+}
+
 const BoneMatrix* asBones(const Matrix3x4* matrices) { return reinterpret_cast<const BoneMatrix*>(matrices); }
 
 // The model's render box: the view box, or the hull for a model without one (the engine culls static props with the same box).
@@ -382,12 +398,49 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // Lit from the context (SetAmbientLightColors, SetLocalLights), as DrawModel: stock passes the context to its static
     // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
-    if (services_->farView && services_->farView() && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
+    const bool farView = services_->farView && services_->farView();
+    if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
     if (!(flags & kDrawShadowPassMask) && hiddenByOccluders(info, modelToWorld, args.passes)) return;
+    PropPicture picture;
+    const bool mayBePicture = farView && args.passes == kPassModel && pictureOf(info, modelToWorld, flags, &picture);
+    if (mayBePicture && services_->front->drawPropPicture(picture)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     args.groupable = true;
     drawer_->drawModel(context_, args, nullptr);
+    if (mayBePicture) services_->front->endPropPicture();
     flushUnframedDraws();
+}
+
+// gfx_far_impostors (docs/impostors.md): the prop as the front needs it to draw it as a picture; false for a draw that is not a
+// plain one of the prop itself.
+bool StudioRenderFront::pictureOf(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, PropPicture* picture) const {
+    constexpr int kPlainFlags = kDrawOpaqueOnly | kDrawNoFlexes | kDrawStaticLighting | kDrawNoShadows;
+    const ContextBlock& block = context_.current();
+    const OverrideState& overrides = block.overrides;
+    if ((flags & ~kPlainFlags) || block.alpha != 1.0f || overrides.global || overrides.forced) return false;
+    if (std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), [](const void* material) { return material != nullptr; })) return false;
+
+    const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
+    const RenderBox box = renderBox(header);
+    const Vec3 low = {std::min(box.low.x, header.hullMin.x), std::min(box.low.y, header.hullMin.y), std::min(box.low.z, header.hullMin.z)};
+    const Vec3 high = {std::max(box.high.x, header.hullMax.x), std::max(box.high.y, header.hullMax.y), std::max(box.high.z, header.hullMax.z)};
+    std::memcpy(picture->boxMin, &low, sizeof low);
+    std::memcpy(picture->boxMax, &high, sizeof high);
+    std::memcpy(picture->modelToWorld, &modelToWorld, sizeof picture->modelToWorld);
+
+    uint64_t identity = hashBytes(&modelToWorld, sizeof modelToWorld, reinterpret_cast<uintptr_t>(info.hardwareData));
+    const int32_t shown[] = {header.checksum, info.skin, info.body, flags};
+    picture->identity = hashBytes(shown, sizeof shown, identity);
+
+    uint64_t appearance = hashBytes(block.color, sizeof block.color, 0);
+    appearance = hashBytes(block.lighting.ambientCube, sizeof block.lighting.ambientCube, appearance);
+    appearance = hashBytes(block.lighting.lights, static_cast<size_t>(block.lighting.lightCount) * sizeof(LightDesc), appearance);
+    if (const auto* colors = static_cast<const ColorMeshInfo*>(info.colorMeshes)) {
+        const uint64_t stream[] = {reinterpret_cast<uintptr_t>(colors->mesh), static_cast<uint64_t>(colors->vertexOffsetInBytes)};
+        appearance = hashBytes(stream, sizeof stream, appearance);
+    }
+    picture->appearance = appearance;
+    return true;
 }
 
 // gfx_view_distance: false for a prop that covers less than a pixel in the current view; under kFarDetailPixels its decal and

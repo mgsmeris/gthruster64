@@ -121,6 +121,14 @@ public:
     virtual void morphWeights(GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) = 0;
 };
 
+// A far static prop that may be drawn as a picture of itself (docs/impostors.md).
+struct PropPicture {
+    float boxMin[3], boxMax[3];         // in model space
+    float modelToWorld[3][4];
+    uint64_t identity = 0;              // of the prop: its model, place, skin and body
+    uint64_t appearance = 0;            // of what else its look depends on: a picture taken with another one is out of date
+};
+
 class RenderFront {
 public:
     virtual ~RenderFront() = default;
@@ -149,6 +157,10 @@ public:
     // recording jobs must be handed over before anything waits for the render thread. The front calls `flush(context)` on
     // the game thread before every such wait (a synchronous call, a drain, the frame pacing); null stops it.
     virtual void setPendingFlush(void (*flush)(void* context), void* context) { (void)flush; (void)context; }
+    // Game thread, before a far static prop's model is drawn. True: the front drew its picture instead. False: the caller draws the
+    // model, which the front may take a picture of, and calls endPropPicture.
+    virtual bool drawPropPicture(const PropPicture& prop) { (void)prop; return false; }
+    virtual void endPropPicture() {}
 };
 
 // Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is
