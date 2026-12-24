@@ -41,6 +41,7 @@ constexpr float kMaxQuantisedNormalAngle = 4.5f;
 struct Totals {
     size_t models = 0, buildFailures = 0, structureFailures = 0, contentFailures = 0, skinFailures = 0, compressionFailures = 0, publishFailures = 0;
     size_t flexFailures = 0, flexModels = 0, flexConvertedModels = 0, orderFailures = 0, extraFailures = 0, flexSumFailures = 0;
+    size_t rangeMorphs = 0, rangeMorphFailures = 0, mostFlexRecords = 0, mostRangeTargets = 0, mostRangeVertices = 0;
     uint64_t activeFlexes = 0;
     size_t eyeModels = 0, eyesWithoutMesh = 0, remapModels = 0, remapOverflows = 0;
     uint64_t decalVertices = 0;
@@ -60,6 +61,8 @@ struct Totals {
         publishFailures += other.publishFailures; lodSanityFailures += other.lodSanityFailures; meshIdMismatches += other.meshIdMismatches;
         tristrips += other.tristrips; weightSumOdd += other.weightSumOdd;
         flexSumFailures += other.flexSumFailures; activeFlexes += other.activeFlexes;
+        rangeMorphs += other.rangeMorphs; rangeMorphFailures += other.rangeMorphFailures; mostFlexRecords = std::max(mostFlexRecords, other.mostFlexRecords);
+        mostRangeTargets = std::max(mostRangeTargets, other.mostRangeTargets); mostRangeVertices = std::max(mostRangeVertices, other.mostRangeVertices);
         extraFailures += other.extraFailures; eyeModels += other.eyeModels; eyesWithoutMesh += other.eyesWithoutMesh; remapModels += other.remapModels;
         remapOverflows += other.remapOverflows; decalVertices += other.decalVertices;
         orderFailures += other.orderFailures; greedyRanges += other.greedyRanges; sequentialRanges += other.sequentialRanges;
@@ -354,6 +357,7 @@ public:
         checkTriangleOrder();
         checkEyesAndDecals();
         checkFlexAccumulation();
+        checkRangeMorphs();
         checkContentAndSkinning();
         checkCompression();
         checkPublish();
@@ -621,6 +625,89 @@ private:
                 }
             }
         }
+    }
+
+    // What the GPU adds up for a vertex from the morph of its range, against the CPU flex: every vertex a draw range of any LOD reaches.
+    void checkRangeMorphs() {
+        if (data_.flexRecords.empty()) return;
+        constexpr int kPoses = 4;
+        t_->mostFlexRecords = std::max(t_->mostFlexRecords, data_.flexRecords.size());
+        for (int l = data_.rootLod; l < data_.numLods; ++l) {
+            GeometryJob job;
+            job.lod = l;
+            job.format = completeFormat(kStockSkinnedFormat | vf::userData(4), data_.numBones > 1);
+            const LodData& lod = data_.lods[static_cast<size_t>(l)];
+            for (uint32_t g = 0; g < lod.groups.size(); ++g) job.groups.push_back(g);
+            fake::FakeGeometryService service;
+            GeometryOutput output;
+            runGeometryJob(data_, job, service, &output);
+            const auto* stored = service.find(output.handle);
+            if (!output.ok || !stored) continue;
+            for (const RangeMorph& morph : stored->desc.morphs) {
+                ++t_->rangeMorphs;
+                t_->mostRangeTargets = std::max<size_t>(t_->mostRangeTargets, morph.endTarget - morph.firstTarget);
+                for (const FlexVertex& vertex : morph.vertices) t_->mostRangeVertices = std::max<size_t>(t_->mostRangeVertices, vertex.vertex + 1u);
+            }
+            for (int pose = 0; pose < kPoses; ++pose)
+                if (!compareRangeMorphs(lod, output.blob, *stored)) return;
+        }
+    }
+
+    bool compareRangeMorphs(const LodData& lod, const GeometryBlob& blob, const fake::FakeGeometryService::Stored& stored) {
+        std::uniform_real_distribution<float> dist(-0.2f, 1.2f);
+        std::vector<float> current(static_cast<size_t>(std::max(m_.mdl.header().numFlexDesc, 0))), delayed(current.size());
+        for (size_t i = 0; i < current.size(); ++i) {
+            current[i] = random_() % 3 ? dist(random_) : 0.0f;
+            delayed[i] = random_() % 3 ? dist(random_) : 0.0f;
+        }
+        const FlexWeights weights{current, delayed};
+        const uint16_t* indices = reinterpret_cast<const uint16_t*>(stored.blob.data() + stored.desc.indexOffset);
+        for (const BlobGroup& placed : blob.groups) {
+            const GroupData& group = lod.groups[placed.group];
+            std::vector<MorphDelta> expected(group.vertexCount);
+            accumulateFlexes({lod.flexDeltas.data() + group.firstFlexDelta, group.numFlexDeltas}, data_.flexRecords, weights, expected);
+            for (uint32_t r = 0; r < placed.numRanges; ++r) {
+                const BlobRange& range = blob.ranges[placed.firstRange + r];
+                const std::vector<MorphDelta> moved = morphedVertices(stored.desc, placed.group, range.baseVertex, weights);
+                for (uint32_t i = 0; i < range.indexCount; ++i) {
+                    const uint16_t index = indices[range.firstIndex + i];
+                    const MorphDelta& want = expected[range.baseVertex + index - placed.firstVertex];
+                    const MorphDelta got = index < moved.size() ? moved[index] : MorphDelta{};
+                    const float error = std::max({std::fabs(got.position.x - want.position.x), std::fabs(got.position.y - want.position.y), std::fabs(got.position.z - want.position.z),
+                                                  std::fabs(got.normal.x - want.normal.x), std::fabs(got.normal.y - want.normal.y), std::fabs(got.normal.z - want.normal.z),
+                                                  std::fabs(got.wrinkle - want.wrinkle)});
+                    if (error <= 1e-3f) continue;
+                    ++t_->rangeMorphFailures;
+                    note("range morph", text("group %u, base vertex %u, index %u: off by %g", placed.group, range.baseVertex, index, error));
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // The sums the accumulate pass leaves for the vertices of one range (MorphAccumulate_vs30: the blend of accumulateFlexes).
+    std::vector<MorphDelta> morphedVertices(const GeometryDesc& desc, uint32_t group, uint32_t baseVertex, const FlexWeights& weights) const {
+        std::vector<MorphDelta> out;
+        for (const RangeMorph& morph : desc.morphs) {
+            if (morph.group != group || morph.baseVertex != baseVertex) continue;
+            std::vector<FlexActivation> targets;
+            for (uint32_t target = morph.firstTarget; target < morph.endTarget; ++target) targets.push_back(activateFlex(data_.flexRecords[target], weights));
+            for (const FlexVertex& vertex : morph.vertices) {
+                if (vertex.vertex >= out.size()) out.resize(vertex.vertex + 1u);
+                const FlexActivation& w = targets[vertex.target - morph.firstTarget];
+                if (!w.active) continue;
+                const float speed = static_cast<float>(vertex.speed) / 255.0f, side = static_cast<float>(vertex.side) / 255.0f;
+                const float own = speed * (w.weight - w.delayedWeight) + w.delayedWeight;
+                const float pair = speed * (w.pairWeight - w.pairDelayedWeight) + w.pairDelayedWeight;
+                const float blended = (pair - own) * side + own;
+                MorphDelta& delta = out[vertex.vertex];
+                delta.position = {delta.position.x + blended * vertex.position[0], delta.position.y + blended * vertex.position[1], delta.position.z + blended * vertex.position[2]};
+                delta.normal = {delta.normal.x + blended * vertex.normal[0], delta.normal.y + blended * vertex.normal[1], delta.normal.z + blended * vertex.normal[2]};
+                delta.wrinkle += blended * vertex.wrinkle;
+            }
+        }
+        return out;
     }
 
     // The triangles of every group, as position triples in draw order.
@@ -1022,6 +1109,9 @@ int main(int argc, char** argv) {
         check(t.lodSanityFailures <= t.models / 1000, "lower LODs lie around the root LOD (a few authored LOD models differ)", t.lodSanityFailures);
         printf("  flex weight stage: %llu active flexes over random poses\n", static_cast<unsigned long long>(t.activeFlexes));
         check(t.flexSumFailures == 0, "flex accumulation equals a second reading of the .mdl", t.flexSumFailures);
+        printf("  range morphs: %zu over all LODs; at most %zu flex records in a model, %zu flexes and %zu vertices in a range\n", t.rangeMorphs, t.mostFlexRecords, t.mostRangeTargets,
+               t.mostRangeVertices);
+        check(t.rangeMorphFailures == 0, "the morph of every range moves its vertices as the CPU flex does, on every LOD", t.rangeMorphFailures);
         check(t.extraFailures == 0, "eyes, decal runs and the decal bone remap are consistent", t.extraFailures);
         check(t.orderFailures == 0, "triangles keep the .vtx order across palettes", t.orderFailures);
         check(t.tristrips == 0, "no tristrips in the corpus", t.tristrips);

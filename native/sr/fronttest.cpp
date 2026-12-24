@@ -1122,6 +1122,74 @@ EyeDrawResult drawEyes(StudioDrawer::Mode mode, unsigned threads, const EyeScena
     return result;
 }
 
+// A model of the corpus with an eyeball whose upper lid flex moves vertices.
+bool movesEyelids(const HardwareModel& model) {
+    for (const EyeData& eye : model.eyes) {
+        if (eye.record.nonFacs || eye.bodyPart != 0 || eye.model != 0) continue;
+        for (const FlexDelta& delta : model.lodGeometry[0].flexDeltas)
+            if (model.flexRecords[delta.record].flexDesc == eye.record.upperLidFlexDesc) return true;
+    }
+    return false;
+}
+
+// DrawModel sets the lid flexes itself: the weights the stream carries are those of the pose with the eyelids applied, and the caller's
+// arrays stay as they were.
+void testEyelidDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    rig.textures.addExisting("vgui/black");
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene, movesEyelids)) {
+        printf("eyelid draws: no model with eyelid flexes among the %zu candidates, the stream check is skipped\n", paths.size());
+        return;
+    }
+    IStudioRenderGMod& front = rig.front;
+    const HardwareModel& model = *hardwareModelOf(&scene.hardware);
+    const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+    const Vec3 target = {150, 20, 90};
+    StudioRenderConfig config = {};
+    config.flags = 1;
+    front.BeginFrame();
+    front.UpdateConfig(config);
+    front.SetViewState({150, 0, 70}, {0, -1, 0}, {0, 0, 1}, {1, 0, 0});
+    front.SetEyeViewTarget(nullptr, 0, target);
+    std::vector<BoneMatrix> bones(static_cast<size_t>(header.numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+    std::vector<float> current(static_cast<size_t>(header.numFlexDesc)), delayed(current.size());
+    for (size_t i = 0; i < current.size(); ++i) {
+        current[i] = 0.1f + 0.8f * static_cast<float>(i) / static_cast<float>(current.size());
+        delayed[i] = 1.0f - current[i];
+    }
+    const std::vector<float> callersCurrent = current, callersDelayed = delayed;
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), current.data(), delayed.data(), {0, 0, 0}, 0);
+    front.EndFrame();
+    rig.render.presentFrame();
+    rig.render.executeFrames();
+    check(current == callersCurrent && delayed == callersDelayed, "DrawModel leaves the caller's flex weights as they were");
+
+    std::vector<float> posed = current;
+    for (const EyeData& eye : model.eyes) {
+        if (model.body.selectedIndex(static_cast<size_t>(eye.bodyPart), 0) != eye.model) continue;
+        const BoneMatrix& bone = bones[static_cast<size_t>(eye.record.bone)];
+        applyEyelidWeights(eye.record, bone, computeEyeFrame(eye.record, bone, target, config), posed);
+    }
+    size_t morphs = 0, wrong = 0, moved = 0;
+    for (const auto& frame : rig.render.frames)
+        for (const Op& op : frame) {
+            if (op.code != OpCode::Morph) continue;
+            const FlexRecord& record = model.flexRecords[op.c];
+            const FlexActivation want = activateFlex(record, {posed, delayed}), unmoved = activateFlex(record, {current, delayed});
+            ++morphs;
+            wrong += op.f[0] != want.weight || op.f[1] != want.delayedWeight || op.f[2] != want.pairWeight || op.f[3] != want.pairDelayedWeight;
+            moved += want.weight != unmoved.weight;
+        }
+    printf("eyelid draws: %s, %zu eyes, %zu flexes drawn, %zu of them set by the eyelids, %zu wrong\n", header.name, model.eyes.size(), morphs, moved, wrong);
+    check(morphs > 0 && moved > 0 && wrong == 0, "the flexes of a draw carry the eyelid weights");
+    front.UnloadModel(&scene.hardware);
+}
+
 void testEyeGlintDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
     EyeScenario plain;
     const EyeDrawResult inlined = drawEyes(StudioDrawer::Mode::Inline, 1, plain, library, paths);
@@ -1362,6 +1430,66 @@ void testEyes(const StockStudioRender* stock) {
     check(differ == 0, "the eye origin and iris planes match the stock function bit for bit");
 }
 
+// The eyelid weights against the stock function (0x180025550), which takes the eye's axes from an eye record and writes the weights of the
+// two lid flexes: random eyeballs, bones and poses, with targets beyond the eyeball's radius.
+void testEyelids(const StockStudioRender* stock) {
+    if (!stock) return;
+    constexpr size_t kForwardOffset = 0x44, kUpOffset = 0x5C, kRecordBytes = 0x80;
+    constexpr size_t kBonesOffset = 0xE8, kWeightsOffset = 0x100, kOwnerBytes = 0x200;
+    constexpr int kCases = 20000, kWeights = 12;
+    using StockEyelids = void (*)(void*, const void*, void*);
+    const StockEyelids stockEyelids = stock->function<StockEyelids>(0x180025550);
+    std::mt19937 random(12);
+    const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    size_t differ = 0, moved = 0;
+    float worst = 0.0f;
+    for (int trial = 0; trial < kCases; ++trial) {
+        MdlEyeball eyeball = {};
+        eyeball.bone = 1;
+        eyeball.radius = real(0.2f, 2.0f);
+        eyeball.up = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        for (int i = 0; i < 3; ++i) {
+            eyeball.upperFlexDesc[i] = static_cast<int32_t>(random() % kWeights);
+            eyeball.lowerFlexDesc[i] = static_cast<int32_t>(random() % kWeights);
+            eyeball.upperTarget[i] = real(-2.2f, 2.2f);
+            eyeball.lowerTarget[i] = real(-2.2f, 2.2f);
+        }
+        eyeball.upperLidFlexDesc = static_cast<int32_t>(random() % kWeights);
+        eyeball.lowerLidFlexDesc = static_cast<int32_t>(random() % kWeights);
+        eyeball.nonFacs = trial % 10 == 0;
+        BoneMatrix bones[2];
+        for (BoneMatrix& bone : bones)
+            for (auto& row : bone.m)
+                for (float& value : row) value = real(-1, 1);
+        EyeFrame frame = {};
+        frame.forward = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        frame.up = {real(-1, 1), real(-1, 1), real(-1, 1)};
+        float before[kWeights], stockWeights[kWeights], ourWeights[kWeights];
+        for (float& weight : before) weight = real(-0.2f, 1.2f);
+        std::memcpy(stockWeights, before, sizeof before);
+        std::memcpy(ourWeights, before, sizeof before);
+
+        std::vector<uint8_t> owner(kOwnerBytes, 0), record(kRecordBytes, 0);
+        const void* bonePointer = bones;
+        const void* weightPointer = stockWeights;
+        std::memcpy(owner.data() + kBonesOffset, &bonePointer, sizeof bonePointer);
+        std::memcpy(owner.data() + kWeightsOffset, &weightPointer, sizeof weightPointer);
+        std::memcpy(record.data() + kForwardOffset, &frame.forward, sizeof frame.forward);
+        std::memcpy(record.data() + kUpOffset, &frame.up, sizeof frame.up);
+        stockEyelids(owner.data(), &eyeball, record.data());
+        applyEyelidWeights(eyeball, bones[1], frame, ourWeights);
+
+        moved += std::memcmp(stockWeights, before, sizeof before) != 0;
+        float error = 0.0f;
+        for (int i = 0; i < kWeights; ++i) error = std::max(error, std::fabs(stockWeights[i] - ourWeights[i]));
+        worst = std::max(worst, error);
+        differ += !(error <= 2e-6f);
+    }
+    printf("eyelids: %d random eyeballs, stock set %zu, worst difference %g, %zu differ\n", kCases, moved, worst, differ);
+    check(moved == static_cast<size_t>(kCases - kCases / 10), "stock sets the lids of every eyeball but those marked as not FACS");
+    check(differ == 0, "the eyelid weights match the stock function");
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -1385,6 +1513,7 @@ int main(int argc, char** argv) {
     testFlexWeightsWithoutDelayed();
     testGlintResources();
     testEyes(stockLoaded ? &stock : nullptr);
+    testEyelids(stockLoaded ? &stock : nullptr);
 
     PackLibrary library;
     if (library.mount(defaultPacks(gameDirectory)) == 0) {
@@ -1396,6 +1525,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
     testEyeGlintDraws(library, library.modelPaths());
+    testEyelidDraws(library, library.modelPaths());
     testUnloadDuringDecals(library, candidates);
     testDrawsOutsideFrame(library, candidates);
     testDecalSubstitution(library, candidates);

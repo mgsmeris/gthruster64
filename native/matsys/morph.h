@@ -111,7 +111,7 @@ struct MorphTileConstants {
     int rowOffset;     // parameter 1: row * tile width
     int columnOffset;  // parameter 2: column * tile height
     int tileWidth;     // parameter 3
-    int tileHeight;    // parameter 4
+    int tileHeight;    // parameter 4: vertices per column of the tile
     int fieldCount;    // parameter 5: float4 fields per vertex in the accumulator (position and normal)
 };
 
@@ -122,8 +122,8 @@ using MorphActiveTargets = std::array<std::vector<int>, MorphList::kMaxMorphs>;
 struct MorphRun {
     int targetId;
     int targetSlot;      // index of the target in ascending id order; the block of its texels in the textures
-    int column;          // vertex id / tile height
-    int firstRow;        // vertex id % tile height
+    int column;          // vertex id / MorphTextures::rows
+    int firstRow;        // vertex id % MorphTextures::rows
     int rowCount;
 };
 
@@ -131,6 +131,7 @@ struct MorphRun {
 struct MorphTextures {
     static constexpr int kFields = 2;   // float4 per vertex in the accumulator: position and wrinkle, then normal
 
+    int rows = 256;                     // vertices per column: the height of a target block and of the accumulator tile (kTileEdge or kTallTileRows)
     int deltaWidth = 0, height = 0;     // the side/speed texture has the same height and half the width
     int blockWidth = 0;                 // texels of one target block: kFields * columns
     int blocksPerRow = 0;
@@ -143,7 +144,7 @@ struct MorphTextures {
     size_t bytes() const { return delta.size() * sizeof(uint16_t) + sideSpeed.size(); }
     // Texel of target slot `slot`, vertex `row` of column `column`, field `field`, as x and y in the delta texture.
     int texelX(int slot, int column, int field) const { return (slot % blocksPerRow) * blockWidth + kFields * column + field; }
-    int texelY(int slot, int row, int tileHeight) const { return (slot / blocksPerRow) * tileHeight + row; }
+    int texelY(int slot, int row) const { return (slot / blocksPerRow) * rows + row; }
 };
 
 // What the render side keeps for one morph (textures, material); owned by the morph, released by the host.
@@ -226,6 +227,7 @@ class MorphManager final : public GmodMorphMgr {
 public:
     static constexpr int kTileEdge = 256;
     static constexpr int kTilesPerRow = 2;
+    static constexpr int kTallTileRows = kTileEdge * kTilesPerRow;   // a morph with more vertices than a tile holds takes two tiles, one below the other
     static constexpr int kWeightTileEdge = 32;
     static constexpr int kMaxTextureEdge = 4096;   // the longest side a morph's textures take; a wider layout wraps into rows of blocks
 
@@ -253,6 +255,8 @@ public:
     // What AccumulateMorph does to the list: the morph joins at the next position when it has an active weight (and room).
     // The queued context calls it on the game thread with a list of its own, to answer GetMorphAccumulatorTexCoord there.
     static bool wouldJoin(const MorphList& list, const Morph& morph, std::span<const MorphWeight> weights);
+    // Whether the accumulator has a tile left for `morph`. A tall morph has the list to itself.
+    static bool hasRoom(const MorphList& list, const Morph& morph);
 
     MorphTileConstants tileConstantsFor(const MorphList& list, const Morph& morph) const;
     // The tile of list position `position`: origin of its rectangle in a render target of `tileEdge` pixels per side.

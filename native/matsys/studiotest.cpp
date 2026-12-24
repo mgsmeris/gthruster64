@@ -66,7 +66,7 @@ std::string describe(const Pixel& p) {
 
 // The flex of the test geometry: one target on the vertices of the second quad, a shift to the left. Its weights come from two controllers.
 constexpr uint32_t kFlexedGroup = 0;
-constexpr uint16_t kFlexTarget = 1;
+constexpr uint16_t kFlexTarget = 5000;   // past the 2048 flexes the weight texture holds: a model with many flexed meshes numbers them this high
 constexpr float kFlexShift = -0.5f;
 constexpr uint8_t kFlexSpeed = 128, kFlexSide = 64;
 const float kControllerWeights[2] = {0.8f, 0.5f};
@@ -123,7 +123,8 @@ TestGeometry makeGeometry(g64ms::IMaterial* material) {
     sr::RangeMorph morph;
     morph.group = kFlexedGroup;
     morph.baseVertex = kVerticesPerQuad;
-    morph.targetCount = kFlexTarget + 1;
+    morph.firstTarget = kFlexTarget;
+    morph.endTarget = kFlexTarget + 1;
     morph.fixedScale = 32000.0f / std::fabs(kFlexShift);
     for (const sr::FlexDelta& delta : flexDeltas()) {
         morph.vertices.push_back({delta.vertex, delta.record, delta.speed, delta.side, {delta.position.x, delta.position.y, delta.position.z}, {}, 0.0f});
@@ -326,7 +327,7 @@ int main(int argc, char** argv) {
          false, "g64test/lit", kTargetSize / 4},
         {"a range moved by its flex",
          [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
-             const std::vector<sr::FlexRecord> records = {sr::FlexRecord{}, flexRecord()};
+             const std::vector<sr::FlexRecord> records(kFlexTarget + 1, flexRecord());
              const sr::FlexActivation activation = sr::activateFlex(records[kFlexTarget], {{kControllerWeights}, {kControllerDelayed}});
              const float values[4] = {activation.weight, activation.delayedWeight, activation.pairWeight, activation.pairDelayedWeight};
              stream.setModelMatrix(kIdentity);
@@ -482,7 +483,7 @@ int main(int argc, char** argv) {
             check(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)[0] == 255, "the eye's own draw after the glint still draws (flat red)");
         } else if (scene.flexed) {
             // The CPU flex of the weight stage (sr::accumulateFlexes) says where the second quad's vertices go; the rendered row must start and end there.
-            const std::vector<sr::FlexRecord> records = {sr::FlexRecord{}, flexRecord()};
+            const std::vector<sr::FlexRecord> records(kFlexTarget + 1, flexRecord());
             const std::vector<sr::FlexDelta> deltas = flexDeltas();
             std::vector<sr::MorphDelta> reference(kVerticesPerQuad);
             sr::accumulateFlexes(deltas, records, {{kControllerWeights}, {kControllerDelayed}}, reference);

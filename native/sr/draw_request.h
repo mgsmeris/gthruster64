@@ -66,8 +66,8 @@ struct DrawRequest {
     int numBones = 0, numBinds = 0, numFlexWeights = 0;
     const BoneMatrix* bones = nullptr;          // bone to world; copies in the frame arena
     const BoneMatrix* poseToWorld = nullptr;    // what moves the vertices (bone_pose.h); `bones` itself for a static prop
-    const float* flexWeights = nullptr;
-    const float* flexDelayedWeights = nullptr;
+    float* flexWeights = nullptr;               // copy in the frame arena; prepared by drawModel, eyelids included
+    const float* flexDelayedWeights = nullptr;  // `flexWeights` itself when the caller has no delayed ones, as in stock
     const BindToken* binds = nullptr;           // one per mesh with groups, in draw order
     const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
     uint32_t passes = kPassModel;
@@ -123,6 +123,7 @@ public:
     size_t draws() const { return draws_; }
 
 private:
+    void applyEyelids(const DrawArgs& args, DrawRequest* request);
     void prepareEyeGlints(const DrawArgs& args, DrawRequest* request);
     void submit(std::vector<DrawRequest*> batch);
 

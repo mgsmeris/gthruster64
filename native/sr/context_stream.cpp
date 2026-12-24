@@ -67,7 +67,7 @@ IMorph* createRangeMorph(g64ms::IMatRenderContext& context, const RangeMorph& da
     for (const FlexVertex& vertex : data.vertices) {
         MorphVertexInfo_t info{};
         info.m_nVertexId = static_cast<int>(vertex.vertex);
-        info.m_nMorphTargetId = vertex.target;
+        info.m_nMorphTargetId = static_cast<int>(vertex.target - data.firstTarget);
         info.m_PositionDelta.Init(vertex.position[0], vertex.position[1], vertex.position[2]);
         info.m_NormalDelta.Init(vertex.normal[0], vertex.normal[1], vertex.normal[2]);
         info.m_flWrinkleDelta = vertex.wrinkle;
@@ -82,11 +82,11 @@ IMorph* createRangeMorph(g64ms::IMatRenderContext& context, const RangeMorph& da
 void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights) {
     // One weight per target, the targets that no active flex names zero; the pass draws only the targets that have a weight.
     thread_local std::vector<MorphWeight_t> all;
-    all.assign(data.targetCount, MorphWeight_t{});
+    all.assign(data.endTarget - data.firstTarget, MorphWeight_t{});
     for (const FlexWeight& weight : weights) {
-        if (weight.record >= data.targetCount) continue;
+        if (weight.record < data.firstTarget || weight.record >= data.endTarget) continue;
         static_assert(sizeof(MorphWeight_t) == sizeof(weight.values));
-        std::memcpy(&all[weight.record], weight.values, sizeof weight.values);
+        std::memcpy(&all[weight.record - data.firstTarget], weight.values, sizeof weight.values);
     }
     context.BeginMorphAccumulation();
     context.AccumulateMorph(morph, static_cast<int>(all.size()), all.data());

@@ -16,6 +16,7 @@
 #include "model_restrip.h"
 #include "vertex_format.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -98,12 +99,15 @@ struct BodyTable {
     int numSkinRef = 0, numSkinFamilies = 0;
     std::vector<int16_t> skinRef;                // numSkinFamilies rows of numSkinRef texture indices
 
-    // The model a body part shows for `body` (stock 04570); null when the body part has no models.
-    const ModelSpan* selectModel(size_t bodyPart, int body) const {
+    // The model a body part shows for `body` (stock 04570), as its number in the part; -1 when the body part has no models.
+    int selectedIndex(size_t bodyPart, int body) const {
         const BodyPartData& part = bodyParts[bodyPart];
-        if (part.numModels <= 0) return nullptr;
-        const int index = (body / (part.base > 0 ? part.base : 1)) % part.numModels;
-        return &models[part.firstModel + static_cast<uint32_t>(index < 0 ? 0 : index)];
+        if (part.numModels <= 0) return -1;
+        return (std::max)((body / (part.base > 0 ? part.base : 1)) % part.numModels, 0);
+    }
+    const ModelSpan* selectModel(size_t bodyPart, int body) const {
+        const int index = selectedIndex(bodyPart, body);
+        return index < 0 ? nullptr : &models[bodyParts[bodyPart].firstModel + static_cast<uint32_t>(index)];
     }
     // Texture index of a mesh's skin-ref slot in a skin family (a family out of range uses the first).
     int textureOf(int skin, int slot) const {
