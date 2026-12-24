@@ -952,7 +952,7 @@ void testConfig() {
 }   // namespace
 
 int main(int argc, char** argv) {
-    const std::string census = argc > 1 ? argv[1] : "..\\..\\docs\\gmod-materialsystem-cvars.md";
+    const std::string census = argc > 1 ? argv[1] : "..\\docs\\gmod-materialsystem-cvars.md";
     testConsole(census);
     testColorCorrection();
     testMorphs();
