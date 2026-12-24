@@ -150,6 +150,17 @@ int baseTextureWidth(g64ms::IMaterial* material) {
     return reinterpret_cast<g64tex::gmod::ITexture*>(var->GetTextureValue())->GetActualWidth();
 }
 
+// What the shader made of a material, as text: two equal ones draw the same.
+std::string stateOf(g64ms::IMaterial* material) {
+    std::string state = std::string(material->GetShaderName()) + (material->IsTranslucent() ? " translucent " : " opaque ") +
+                        std::to_string(material->GetVertexFormat());
+    g64ms::IMaterialVar** params = material->GetShaderParams();
+    for (int i = 0; i < material->ShaderParamCount(); ++i)
+        state += std::string("\n") + params[i]->GetName() + " " + std::to_string(static_cast<int>(params[i]->type())) + " " +
+                 (params[i]->IsDefined() ? params[i]->GetStringValue() : "undefined");
+    return state;
+}
+
 struct SettingChange {
     const char* what;
     void (*change)(MaterialSystem_Config_t& config);
@@ -662,6 +673,10 @@ int main(int argc, char** argv) {
             callMs = nowMs() - callStart;
             worstFrameMs = 0.0;
             for (int frame = 0; frame < kFramesAfterChange; ++frame) worstFrameMs = (std::max)(worstFrameMs, drawFrame());
+            // A new shader configuration shows once every material has been rebuilt for it, a few milliseconds a frame.
+            const auto inPlace = [&] { return std::memcmp(&system->GetCurrentConfigForVideoCard(), &next, sizeof next) == 0; };
+            while (!inPlace() && nowMs() - callStart < 10000.0) worstFrameMs = (std::max)(worstFrameMs, drawFrame());
+            if (!inPlace()) check(false, "the changed configuration goes in");
         };
         std::printf("  %-40s %10s %12s %10s %12s   (a frame costs %.1f ms)\n", "setting", "call ms", "frame ms", "back ms", "frame ms", frameMs);
         for (const SettingChange& setting : kSettingChanges) {
@@ -690,6 +705,58 @@ int main(int argc, char** argv) {
                       std::to_string(static_cast<int>(wait.worstFrameMs)) + " ms");
             check(wait.worstFrameMs - frameMs <= kChangeBudgetMs, "and the frame that puts them back stays within the budget");
         }
+
+        // Shader detail once more, looked at from inside: the rebuild over frames against the one that does every material at once.
+        const auto shaderStates = [&] {
+            std::vector<std::string> states;
+            for (g64ms::IMaterial* wall : walls) states.push_back(stateOf(wall));
+            return states;
+        };
+        const auto isCurrent = [&](const MaterialSystem_Config_t& wanted) {
+            return std::memcmp(&system->GetCurrentConfigForVideoCard(), &wanted, sizeof wanted) == 0;
+        };
+        const auto drawUntilCurrent = [&](const MaterialSystem_Config_t& wanted) {
+            int frames = 0;
+            for (; !isCurrent(wanted) && frames < 5000; ++frames) drawFrame();
+            return frames;
+        };
+        const MaterialSystem_Config_t stock = system->GetCurrentConfigForVideoCard();
+        MaterialSystem_Config_t reduced = stock;
+        reduced.SetFlag(MATSYS_VIDCFG_FLAGS_DISABLE_BUMPMAP, true);
+        const std::vector<std::string> before = shaderStates();
+        system->OverrideConfig(reduced, false);
+        const bool underWay = !isCurrent(reduced);
+        check(underWay && shaderStates() == before && isCurrent(stock), "while the rebuild is under way every material and the shaders keep the old state");
+        check(!system->OverrideConfig(reduced, false) && !isCurrent(reduced), "the same request again changes nothing");
+
+        // Made meanwhile, with a value its tree does not have (as a script sets one on the material it has just made).
+        auto* tree = new ::KeyValues("UnlitGeneric");
+        tree->SetString("$alpha", "1");
+        g64ms::IMaterial* made = system->CreateMaterial("g64test/madewhilerebuilding", reinterpret_cast<g64ms::KeyValues*>(tree));
+        made->GetVertexFormat();   // its shader state is made now, under the old configuration
+        made->FindVar("$alpha", nullptr, false)->SetFloatValue(0.25f);
+        const int rebuildFrames = drawUntilCurrent(reduced);
+        check(made->FindVar("$alpha", nullptr, false)->GetFloatValueInternal() == 0.25f, "a material made while the rebuild is under way keeps what was set on it");
+        made->DecrementReferenceCount();
+        const std::vector<std::string> spread = shaderStates();
+        bool owned = true;
+        for (g64ms::IMaterial* wall : walls) owned = owned && wall->FindVar("$basetexture", nullptr, false)->GetOwningMaterial() == wall;
+        check(owned, "a rebuilt material's variables name it as their owner");
+        system->UncacheAllMaterials();
+        system->CacheUsedMaterials();
+        check(isCurrent(reduced) && spread == shaderStates(), "the rebuild over frames ends in the state the rebuild at once makes",
+              std::to_string(walls.size()) + " materials, " + std::to_string(rebuildFrames) + " frames");
+        check(spread != before, "and the state is another one than before");
+
+        system->OverrideConfig(stock, false);
+        drawFrame();
+        system->OverrideConfig(reduced, false);
+        check(isCurrent(reduced) && shaderStates() == spread, "a change taken back while it is under way leaves the materials as they were");
+        system->OverrideConfig(stock, false);
+        system->UncacheAllMaterials();
+        system->CacheUsedMaterials();
+        check(isCurrent(stock) && shaderStates() == before, "a full reload in the middle of a change ends it at once");
+        for (int frame = 0; frame < 60; ++frame) drawFrame();
         for (g64ms::IMaterial* wall : walls) wall->DecrementReferenceCount();
         system->Flush(true);
     }

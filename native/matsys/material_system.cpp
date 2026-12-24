@@ -178,6 +178,8 @@ void MaterialSystem::destroyBackend() {
     errorTexture_ = nullptr;
     prefetch_.detach();
     studio_.detach();
+    endMaterialRebuild();
+    materialRebuild_ = {};
     backend_.reset();
     tail_.reset();
 }
@@ -360,7 +362,7 @@ bool MaterialSystem::SetMode(void* hwnd, const MaterialSystem_Config_t& config) 
     Note("SetMode: %dx%d at %d Hz, flags %X, multisampling %d/%d%s", config.m_VideoMode.m_Width, config.m_VideoMode.m_Height,
          config.m_VideoMode.m_RefreshRate, config.m_Flags, config.m_nAASamples, config.m_nAAQuality, firstMode ? "" : " (on the device that exists)");
     if (firstMode && !createBackend(hwnd, config)) return false;
-    MaterialSystem_Config_t kept = config_;
+    MaterialSystem_Config_t kept = requestedConfig();
     kept.m_VideoMode = config.m_VideoMode;
     kept.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, config.Windowed());
     kept.SetFlag(MATSYS_VIDCFG_FLAGS_STENCIL, config.Stencil());
@@ -498,6 +500,7 @@ void MaterialSystem::SwapBuffers() {
     if (!live()) return;
     live()->swapBuffers();
     if (videoModePending_) applyVideoMode();
+    stepMaterialRebuild();
 }
 void MaterialSystem::ExecuteQueued() { if (live()) live()->flush(); }
 bool MaterialSystem::IsInFrame() const { return inFrame_; }

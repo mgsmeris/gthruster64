@@ -196,6 +196,7 @@ int MaterialSystem::StencilBufferBits() { return hardware_ ? hardware_->StencilB
 
 void MaterialSystem::UncacheAllMaterials() {
     waitForRenderQueue();
+    endMaterialRebuild();
     forEachMaterial(
         [](Material& material, void*) {
             material.cancelLoad();

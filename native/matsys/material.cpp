@@ -120,6 +120,7 @@ const ShaderDef* MapShaderCatalog::find(std::string_view name) const {
 
 Material::~Material() {
     dict_.loader().cancel(*ticket_);
+    dropReplacement();
     if (page_) page_->DecrementReferenceCount();
     releasePublishedVars();
     closeBlockPool();
@@ -196,7 +197,7 @@ void Material::load() {
 }
 
 MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
-    var->setOwner(this);
+    var->setOwner(varOwner_);
     closeBlockPool();
     vars_.push_back(std::move(var));
     return vars_.back().get();
@@ -319,7 +320,7 @@ bool Material::buildVars() {
                     continue;
                 }
                 if (index < definedByFile.size()) definedByFile[index] = 1;
-                var->setOwner(this);
+                var->setOwner(varOwner_);
                 vars_[index] = std::move(var);
             } else if (vars_.size() >= kMaxVars) {
                 Warn("%s got too many parameters! %zu\n", name_.c_str(), vars_.size() + 1);
@@ -628,6 +629,47 @@ void Material::Uncache(bool preserveVars) {
         precachedVars_ = false;
     }
     precached_ = false;
+}
+
+void Material::buildReplacement(uint32_t generation) {
+    dropReplacement();
+    auto built = std::make_unique<Material>(dict_, name_, textureGroup_, manual_);
+    built->varOwner_ = this;
+    built->source_ = source_;
+    built->shaderOverride_ = shaderOverride_;
+    built->load();
+    replacement_ = std::move(built);
+    replacementGeneration_ = generation;
+}
+
+bool Material::adoptReplacement(uint32_t generation) {
+    if (!replacement_ || replacementGeneration_ != generation) return false;
+    replacementGeneration_ = 0;
+    releasePublishedVars();
+    closeBlockPool();
+    Material& other = *replacement_;
+    vars_.swap(other.vars_);
+    paramPointers_.swap(other.paramPointers_);
+    shaderName_.swap(other.shaderName_);
+    shaderOverride_.swap(other.shaderOverride_);
+    std::swap(shaderDef_, other.shaderDef_);
+    renderState_.swap(other.renderState_);
+    std::swap(declaresProxies_, other.declaresProxies_);
+    std::swap(precached_, other.precached_);
+    std::swap(precachedVars_, other.precachedVars_);
+    // The proxies hold the old vars: they stay with them, and the next bind makes new ones.
+    proxies_.swap(other.proxies_);
+    proxiesBuilt_ = false;
+    changeId_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool Material::dropReplacement() {
+    replacementGeneration_ = 0;
+    if (!replacement_) return false;
+    replacement_->proxies_.release();   // before the vars they point at
+    replacement_.reset();
+    return true;
 }
 
 // A call from inside this material's own load (the shader reading a texture it has just loaded) finds the load under way,

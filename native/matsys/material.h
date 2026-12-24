@@ -81,6 +81,19 @@ public:
     }
     // Drops the page reference without touching the page again: the dictionary's teardown, where the page may already be gone.
     void forgetPage() { page_ = nullptr; }
+    // ---- a change of the shader configuration (material_rebuild.h). Game thread, with the load jobs paused and every recorded frame drawn.
+    // Builds the vars and shader state the .vmt gives under the configuration the shaders read now, beside the ones the material draws
+    // with. Nothing to do for a material that has no shader state yet: its load comes later and sees the new configuration itself.
+    void buildReplacement(uint32_t generation);
+    bool needsReplacement(uint32_t generation) const { return renderState_ && !page_ && source_ && replacementGeneration_ != generation; }
+    // Puts the replacement of `generation` in; false when there is none. The old state stays behind until dropReplacement.
+    bool adoptReplacement(uint32_t generation);
+    // Frees what buildReplacement or adoptReplacement left beside the material's own state; false when there was nothing.
+    bool dropReplacement();
+    // Counts every material made; a later one has the higher number.
+    uint64_t serial() const { return serial_; }
+    static uint64_t nextSerial() { return s_nextSerial.load(std::memory_order_relaxed); }
+
     // ---- shader binding (ShaderSystem reads and fills these)
     IShader* shader() const { return shaderDef_ ? shaderDef_->shader : nullptr; }
     // The shader the vars were built for: its parameter list is the layout of GetShaderParams (SetShader renames only).
@@ -265,7 +278,7 @@ private:
     std::string name_;
     std::string textureGroup_;
     std::string shaderName_;
-    std::unique_ptr<VmtDoc> source_;
+    std::shared_ptr<const VmtDoc> source_;   // shared with a replacement being built
     MaterialProxySet proxies_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
@@ -274,6 +287,11 @@ private:
     std::unique_ptr<ShaderRenderState> renderState_;
     IMaterialVar** renderParams_[kDrawSlots] = {};   // by draw slot (draw_run.h)
     uint64_t lastQueuedFrame_ = ~0ull;
+    Material* varOwner_ = this;   // the owner the vars report to: a replacement's vars belong to the material they are built for
+    std::unique_ptr<Material> replacement_;
+    uint32_t replacementGeneration_ = 0;   // the change replacement_ was built for; 0 for none
+    static inline std::atomic<uint64_t> s_nextSerial{0};
+    const uint64_t serial_ = s_nextSerial.fetch_add(1, std::memory_order_relaxed);
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
     uint32_t publishedChangeId_ = 0;
     std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes
