@@ -172,6 +172,7 @@ public:
     Retire retire;
     TextureHeaps heaps;
     ColorPool colorPool;                         // static props' lighting colours, while instancing is on
+    MeshHeap meshHeap;                          // the static meshes' vertex and index buffers
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12Resource> zero;                 // zeros: missing vertex inputs, no flex mesh
     D3D12_GPU_VIRTUAL_ADDRESS zeroVa = 0;
@@ -351,7 +352,8 @@ public:
         frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
         upload.dev = dev;
         heaps.Init(dev); retire.heaps = &heaps;
-        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_colorPool = &colorPool; colorPool.dev = dev; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
+        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_colorPool = &colorPool; colorPool.dev = dev;
+        meshHeap.Init(dev); retire.meshes = &meshHeap; Mesh::s_heap = &meshHeap; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
         D3D12_DESCRIPTOR_RANGE ranges[DrawRootTables];
         D3D12_ROOT_PARAMETER rp[DrawRootParams]{};
         DrawRootParameters(rp, ranges);
@@ -412,7 +414,7 @@ public:
         DropHeld();
         impostorShots.Clear(); impostorPipelines.Clear(); impostors.Release();
         instancedPipelines.Clear(); instancedPsoCache.clear(); instancedRoot.Reset();
-        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); colorPool.Clear(); heaps.Destroy(); upload.Release();
+        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); colorPool.Clear(); heaps.Destroy(); meshHeap.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
         DropRenderScale(); scaler.Release(); passWidth = passHeight = 0;
@@ -591,23 +593,24 @@ public:
         if (!dst.res || !bytes) return;
         Alloc a = Temp(src, bytes, 4);
         auto* l = frame->List();
-        Transition(l, dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        l->CopyBufferRegion(dst.res.Get(), offset, a.block, a.offset, bytes);
-        Transition(l, dst, MeshRestingState);
+        D3D12_RESOURCE_STATES& state = dst.range.size ? meshHeap.State(dst.range) : dst.state;
+        Transition(l, dst.res.Get(), state, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyBufferRegion(dst.res.Get(), dst.range.offset + offset, a.block, a.offset, bytes);
+        Transition(l, dst.res.Get(), state, MeshRestingState);
     }
     // A mesh buffer between copies: read as vertices and indices, and by the instanced variant's vertex shader (its colour stream).
     static constexpr D3D12_RESOURCE_STATES MeshRestingState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER
                                                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    static void Transition(ID3D12GraphicsCommandList* l, GpuBuffer& b, D3D12_RESOURCE_STATES s)
+    static void Transition(ID3D12GraphicsCommandList* l, ID3D12Resource* buffer, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES s)
     {
-        if (b.state == s) return;
+        if (state == s) return;
         D3D12_RESOURCE_BARRIER r{};
         r.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        r.Transition.pResource = b.res.Get();
+        r.Transition.pResource = buffer;
         r.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        r.Transition.StateBefore = b.state; r.Transition.StateAfter = s;
+        r.Transition.StateBefore = state; r.Transition.StateAfter = s;
         l->ResourceBarrier(1, &r);
-        b.state = s;
+        state = s;
     }
 
     // The converted shader of a combo with these options; the shader manager is asked until it

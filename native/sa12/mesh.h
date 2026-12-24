@@ -19,6 +19,7 @@
 #include <memory>
 #include <vector>
 #include "heaps.h"
+#include "meshheap.h"
 #include "parallel.h"
 
 namespace sa12
@@ -96,6 +97,17 @@ private:
 
 // ---------------------------------------------------------------- static buffers
 
+// Default-heap memory of a mesh's vertices or indices: a range of a shared buffer (meshheap.h), or a buffer of its own.
+struct GpuBuffer
+{
+    ComPtr<ID3D12Resource> res;
+    uint64_t size = 0;
+    MeshHeap::Range range;         // size 0: `res` is this mesh's alone
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;   // of a buffer of its own; a shared one's is the heap's
+
+    D3D12_GPU_VIRTUAL_ADDRESS Address() const { return res->GetGPUVirtualAddress() + range.offset; }
+};
+
 // A default-heap buffer that can be rewritten: each rewrite of a buffer the GPU may still read
 // goes to a new buffer; retired ones are freed once their last frame's fence has passed. The
 // memory of a texture placed in a shared heap goes back to it then. Descriptor heaps whose views
@@ -104,30 +116,25 @@ class Retire
 {
 public:
     TextureHeaps* heaps = nullptr;
-    void Add(ComPtr<ID3D12Resource> r, uint64_t fence, const Place& place = {}) { if (r) list.push_back({ std::move(r), fence, place }); }
-    void Add(ComPtr<ID3D12DescriptorHeap> h, uint64_t fence) { if (h) list.push_back({ std::move(h), fence, {} }); }
+    MeshHeap* meshes = nullptr;
+    void Add(ComPtr<ID3D12Resource> r, uint64_t fence, const Place& place = {}) { if (r) list.push_back({ std::move(r), fence, place, {} }); }
+    void Add(GpuBuffer&& b, uint64_t fence) { if (b.res) list.push_back({ std::move(b.res), fence, {}, b.range }); b = GpuBuffer{}; }
+    void Add(ComPtr<ID3D12DescriptorHeap> h, uint64_t fence) { if (h) list.push_back({ std::move(h), fence, {}, {} }); }
     void Collect(uint64_t completed)
     {
         while (!list.empty() && list.front().fence <= completed)
         {
-            Place p = list.front().place;
+            const Item done = std::move(list.front());
             list.pop_front();
-            if (heaps && p.size) heaps->Give(p);
+            if (heaps && done.place.size) heaps->Give(done.place);
+            if (meshes && done.range.size) meshes->Give(done.range, done.object.Get());
         }
     }
     void Clear() { list.clear(); }
     uint64_t Newest() const { return list.empty() ? 0 : list.back().fence; }   // the tests' view
 private:
-    struct Item { ComPtr<IUnknown> object; uint64_t fence; Place place; };
+    struct Item { ComPtr<IUnknown> object; uint64_t fence; Place place; MeshHeap::Range range; };
     std::deque<Item> list;
-};
-
-struct GpuBuffer
-{
-    ComPtr<ID3D12Resource> res;
-    uint64_t size = 0;
-    uint64_t usedFence = 0;        // the fence value of the last frame that drew from it
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
 };
 
 inline void MakeMeshBuffer(ID3D12Device* dev, GpuBuffer& b, uint64_t bytes)
@@ -136,11 +143,10 @@ inline void MakeMeshBuffer(ID3D12Device* dev, GpuBuffer& b, uint64_t bytes)
     D3D12_RESOURCE_DESC rd{};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = bytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
     rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    b.res.Reset();
+    b = GpuBuffer{};
     HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b.res));
     if (FAILED(hr)) DeviceLost("a mesh buffer", hr);
     b.size = bytes;
-    b.state = D3D12_RESOURCE_STATE_COMMON;
 }
 }  // namespace sa12
 #include "color_pool.h"
@@ -490,10 +496,10 @@ public:
             return true;
         }
         Sync();
-        v = { VertexBufferVa() + pooled.offset, UINT(pooled.block ? pooled.bytes : gpuV.size), UINT(stride) };
+        v = { pooled.block ? VertexBufferVa() + pooled.offset : gpuV.Address(), UINT(pooled.block ? pooled.bytes : gpuV.size), UINT(stride) };
         return true;
     }
-    // Where the buffer holding a static mesh's vertices starts: the pool block's for a mesh in the pool.
+    // Where the buffer holding a static mesh's vertices starts: the pool block's, the shared buffer's or its own.
     D3D12_GPU_VIRTUAL_ADDRESS VertexBufferVa() const { return (pooled.block ? pooled.block->buffer : gpuV).res->GetGPUVirtualAddress(); }
     bool Indices(D3D12_INDEX_BUFFER_VIEW& i)
     {
@@ -512,7 +518,7 @@ public:
             return true;
         }
         Sync();
-        i = { gpuI.res->GetGPUVirtualAddress(), UINT(gpuI.size), DXGI_FORMAT_R16_UINT };
+        i = { gpuI.Address(), UINT(gpuI.size), DXGI_FORMAT_R16_UINT };
         return true;
     }
     // Static data written since the last draw goes to the GPU. Nothing writes a static mesh while a parallel run lasts, so the first of
@@ -528,6 +534,7 @@ public:
     static ID3D12Device* s_dev;
     static Retire* s_retire;
     static ColorPool* s_colorPool;
+    static MeshHeap* s_heap;
     static const Frame* s_frame;                    // its Pending(): what the work being recorded signals (a submit within the frame moves it on)
     static const uint64_t* s_uploadEpoch;           // changes when upload memory starts over: a batch made before is gone
 
@@ -612,8 +619,10 @@ private:
     static bool Grow(GpuBuffer& b, uint64_t need)
     {
         if (b.res && b.size >= need) return false;
-        if (b.res) s_retire->Add(std::move(b.res), s_frame->Pending());
-        MakeMeshBuffer(s_dev, b, need);
+        s_retire->Add(std::move(b), s_frame->Pending());
+        b.res = s_heap->Take(need, b.range);
+        if (b.res) b.size = need;
+        else MakeMeshBuffer(s_dev, b, need);
         return true;
     }
     void DrawLists(const CPrimList* lists, int n)
@@ -626,6 +635,7 @@ private:
 inline ID3D12Device* Mesh::s_dev = nullptr;
 inline Retire* Mesh::s_retire = nullptr;
 inline ColorPool* Mesh::s_colorPool = nullptr;
+inline MeshHeap* Mesh::s_heap = nullptr;
 inline const Frame* Mesh::s_frame = nullptr;
 inline const uint64_t* Mesh::s_uploadEpoch = nullptr;
 }  // namespace sa12
