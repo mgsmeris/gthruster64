@@ -3418,14 +3418,20 @@ R"(  |___/)",
     // ON: switched on and not failed. The pool and the model reads are applied once a map
     // has a client Lua state, so at the menu they show ON while still to come; a failure
     // to apply them turns them off here and is logged.
-    struct Row { bool active; const char* name; const char* what; };
+    // The patches of a GMod module are left out while ours is in its place: they fit the stock file only, and ours does their work.
+    struct Row { bool active; const char* name; const char* what; bool replaced = false; };
+    const auto ours = [](const wchar_t* module) { return GetModuleHandleW(module) && !StockModule(module); };
     // Our materialsystem.dll draws through g64render.dll, which is Direct3D 12 only; the game's own draws with Direct3D 12
     // when the shader API under it is ours.
-    const bool ourMaterialSystem = GetModuleHandleW(L"materialsystem.dll") && !StockModule(L"materialsystem.dll");
+    const bool ourMaterialSystem = ours(L"materialsystem.dll"), ourFileSystem = ours(L"filesystem_stdio.dll");
     const Row rows[] = {
         { g_newVm,                "LuaJIT 2.1 VM",           "GMod's Lua on the new JIT" },
         { g_sa12On || ourMaterialSystem, "DirectX 12 renderer", "the game draws with Direct3D 12" },
-        { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread" },
+        { ourMaterialSystem,         "material system",       "our own: render thread, material lookup, texture streaming" },
+        { ourFileSystem,             "file system",           "our own: addon and map files found by index" },
+        { ours(L"datacache.dll"),    "model cache",           "our own: model files loaded and kept" },
+        { ours(L"studiorender.dll"), "model renderer",        "our own: models drawn from their GPU buffers" },
+        { g_qmsSite != nullptr,   "render thread",           "draw calls on the engine's render thread", ourMaterialSystem },
         { g_poolGrown || (OptionOn("worker_pool") && !g_poolFailed), "worker pool",             "more job threads for the cores you have" },
         { g_bonesAt != nullptr,   "threaded bones",          "bone setup on worker threads" },
         { g_ikGuardAt != nullptr, "IK lock check",           "bad IK data of a model cannot crash bone setup" },
@@ -3435,29 +3441,31 @@ R"(  |___/)",
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
-        { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work" },
+        { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work", ourMaterialSystem },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },
         { g_traceResultAt != nullptr, "trace results", "util.Trace* result tables filled directly" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
-        { g_lookupOn,             "file lookup cache",       "skips failed disk lookups" },
-        { g_texCall != nullptr,   "low-res-first textures",  "small mips at load" },
-        { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory" },
+        { g_lookupOn,             "file lookup cache",       "skips failed disk lookups", ourFileSystem },
+        { g_texCall != nullptr,   "low-res-first textures",  "small mips at load", ourMaterialSystem },
+        { g_meshStageOn,          "staged model build",      "vertex fill outside GPU memory", ourMaterialSystem },
         { g_loadOn && loadscreen::g_responsive, "responsive loading", "loading screen keeps moving" },
-        { g_readAheadOn,          "load read-ahead",         "files read before the load needs them" },
+        { g_readAheadOn,          "load read-ahead",         "files read before the load needs them", ourFileSystem || ourMaterialSystem },
         { g_imgResizeOn,          "image resize",            "picture files scaled on several threads" },
         { true,                   "power throttling opt-out", "full clock speed" },
         { true,                   "hitch report",            "gthruster64-dll.log" },
     };
-    int active = 0;
+    int active = 0, shown = 0;
     for (const Row& r : rows)
     {
+        if (r.replaced) continue;
+        shown++;
         print(r.active ? on : off, r.active ? "   [ ON  ] " : "   [ off ] ");
         print(r.active ? text : off, "%-26s", r.name);
         print(dim, "%s\n", r.what);
         active += r.active;
     }
     print(dim, "  ------------------------------------------------------------\n");
-    print(ember, "   %d of %d parts active", active, static_cast<int>(sizeof rows / sizeof *rows));
+    print(ember, "   %d of %d parts active", active, shown);
     print(dim, "   (gthruster-options.txt switches them)\n\n");
 }
 
