@@ -33,15 +33,18 @@ void runCapture(void*, const void* payload) {
 void OccludedProps::attach(RenderQueue& queue, QueuedRenderContext& context) {
     queue_ = &queue;
     context.setWorldEndHook(&worldEnds, this);
+    software_.attach(context);
 }
 
 void OccludedProps::detach(QueuedRenderContext& context) {
     context.setWorldEndHook(nullptr, nullptr);
+    software_.detach(context);
     queue_ = nullptr;
 }
 
 void OccludedProps::worldEnds(void* self, QueuedRenderContext& context) {
     auto& props = *static_cast<OccludedProps*>(self);
+    props.software_.worldEnds(context);
     if (props.queue_) props.markCapture(props.queue_->recording(), context, props.queue_->frameNumber());
 }
 
@@ -61,7 +64,12 @@ void OccludedProps::markCapture(FrameBuffer& buffer, const QueuedRenderContext& 
 
 bool OccludedProps::hidden(const QueuedRenderContext& context, uint64_t frame, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4],
                            bool modelPass) {
-    if (!Sa12OccludedProps() || !context.recordsSceneView()) return false;
+    const bool software = SoftwareOcclusion::enabled(), captures = Sa12OccludedProps();
+    if (!(software || captures) || !context.recordsSceneView()) return false;
+    // The frame's own world first: it holds for a moving eye. The captures are finer and see displacements, so while the eye
+    // stands still they may still hide what the grid could not.
+    if (software && software_.test(context, boxMin, boxMax, modelToWorld, modelPass) == SoftwareOcclusion::Answer::Hidden) return true;
+    if (!captures) return false;
     if (frame != adoptedFrame_) adopt(frame);
     // Only the view the capture was made of: the 3D skybox's props are drawn from a camera of its own, which could stand where the
     // main view's eye was.

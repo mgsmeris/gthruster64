@@ -515,7 +515,7 @@ void QueuedRenderContext::countDepthClear(bool depth) {
 }
 bool QueuedRenderContext::recordsSceneView() const {
     const RenderTargetStack::Level& level = targets_.top();
-    if (level.colour[0] || level.depth || !fullDepthRange_) return false;
+    if (level.colour[0] || level.depth || !fullDepthRange_ || stencilEnabled_) return false;
     if (customClipPlanes_ > 0 || heightClipMode_ != MATERIAL_HEIGHTCLIPMODE_DISABLE) return false;
     if (level.viewport[0] != 0 || level.viewport[1] != 0 || level.viewport[2] != backWidth_ || level.viewport[3] != backHeight_) return false;
     const sa12::M4& projection = transforms_.Top(sa12::Transforms::Projection);
@@ -600,7 +600,10 @@ void QueuedRenderContext::ClearBuffers(bool bClearColor, bool bClearDepth, bool 
 }
 void QueuedRenderContext::SetAmbientLight(float r, float g, float b) { recordState(&RenderContext::SetAmbientLight, r, g, b); }
 void QueuedRenderContext::SetLight(int lightNum, const LightDesc_t& desc) { recordState(&RenderContext::SetLight, lightNum, desc); }
-void QueuedRenderContext::CullMode(MaterialCullMode_t cullMode) { recordState(&RenderContext::CullMode, cullMode); }
+void QueuedRenderContext::CullMode(MaterialCullMode_t cullMode) {
+    cullMode_ = cullMode;
+    recordState(&RenderContext::CullMode, cullMode);
+}
 void QueuedRenderContext::SetHeightClipZ(float z) { recordState(&RenderContext::SetHeightClipZ, z); }
 void QueuedRenderContext::ClearSelectionNames() { record(&RenderContext::ClearSelectionNames); }
 void QueuedRenderContext::LoadSelectionName(int name) { record(&RenderContext::LoadSelectionName, name); }
@@ -608,7 +611,10 @@ void QueuedRenderContext::PushSelectionName(int name) { record(&RenderContext::P
 void QueuedRenderContext::PopSelectionName() { record(&RenderContext::PopSelectionName); }
 void QueuedRenderContext::ClearColor3ub(unsigned char r, unsigned char g, unsigned char b) { record(&RenderContext::ClearColor3ub, r, g, b); }
 void QueuedRenderContext::ClearColor4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a) { record(&RenderContext::ClearColor4ub, r, g, b, a); }
-void QueuedRenderContext::OverrideDepthEnable(bool bEnable, bool bDepthEnable) { recordState(&RenderContext::OverrideDepthEnable, bEnable, bDepthEnable); }
+void QueuedRenderContext::OverrideDepthEnable(bool bEnable, bool bDepthEnable) {
+    depthOverridden_ = bEnable;
+    recordState(&RenderContext::OverrideDepthEnable, bEnable, bDepthEnable);
+}
 void QueuedRenderContext::DestroyOcclusionQueryObject(OcclusionQueryObjectHandle_t query) { record(&RenderContext::DestroyOcclusionQueryObject, query); }
 void QueuedRenderContext::BeginOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { record(&RenderContext::BeginOcclusionQueryDrawing, query); }
 void QueuedRenderContext::EndOcclusionQueryDrawing(OcclusionQueryObjectHandle_t query) { record(&RenderContext::EndOcclusionQueryDrawing, query); }
@@ -617,7 +623,10 @@ void QueuedRenderContext::UserClipTransform(const ::VMatrix &worldToView) { reco
 void QueuedRenderContext::SetFloatRenderingParameter(int parm_number, float value) { recordState(&RenderContext::SetFloatRenderingParameter, parm_number, value); }
 void QueuedRenderContext::SetIntRenderingParameter(int parm_number, int value) { recordState(&RenderContext::SetIntRenderingParameter, parm_number, value); }
 void QueuedRenderContext::SetVectorRenderingParameter(int parm_number, Vector const &value) { recordState(&RenderContext::SetVectorRenderingParameter, parm_number, value); }
-void QueuedRenderContext::SetStencilEnable(bool onoff) { recordState(&RenderContext::SetStencilEnable, onoff); }
+void QueuedRenderContext::SetStencilEnable(bool onoff) {
+    stencilEnabled_ = onoff;
+    recordState(&RenderContext::SetStencilEnable, onoff);
+}
 void QueuedRenderContext::SetStencilFailOperation(StencilOperation_t op) { recordState(&RenderContext::SetStencilFailOperation, op); }
 void QueuedRenderContext::SetStencilZFailOperation(StencilOperation_t op) { recordState(&RenderContext::SetStencilZFailOperation, op); }
 void QueuedRenderContext::SetStencilPassOperation(StencilOperation_t op) { recordState(&RenderContext::SetStencilPassOperation, op); }
@@ -638,7 +647,10 @@ void QueuedRenderContext::ClearBuffersObeyStencil(bool bClearColor, bool bClearD
 void QueuedRenderContext::SetShadowDepthBiasFactors(float fSlopeScaleDepthBias, float fDepthBias) { recordState(&RenderContext::SetShadowDepthBiasFactors, fSlopeScaleDepthBias, fDepthBias); }
 void QueuedRenderContext::PerformFullScreenStencilOperation() { record(&RenderContext::PerformFullScreenStencilOperation); }
 void QueuedRenderContext::SetLightingOrigin(Vector vLightingOrigin) { recordState(&RenderContext::SetLightingOrigin, vLightingOrigin); }
-void QueuedRenderContext::SetScissorRect(const int nLeft, const int nTop, const int nRight, const int nBottom, const bool bEnableScissor) { record(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor); }
+void QueuedRenderContext::SetScissorRect(const int nLeft, const int nTop, const int nRight, const int nBottom, const bool bEnableScissor) {
+    scissorEnabled_ = bEnableScissor;
+    record(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor);
+}
 void QueuedRenderContext::OverrideAlphaWriteEnable(bool bEnable, bool bAlphaWriteEnable) { recordState(&RenderContext::OverrideAlphaWriteEnable, bEnable, bAlphaWriteEnable); }
 void QueuedRenderContext::OverrideColorWriteEnable(bool bOverrideEnable, bool bColorWriteEnable) { recordState(&RenderContext::OverrideColorWriteEnable, bOverrideEnable, bColorWriteEnable); }
 void QueuedRenderContext::ClearBuffersObeyStencilEx(bool bClearColor, bool bClearAlpha, bool bClearDepth) {
@@ -764,8 +776,11 @@ void QueuedRenderContext::MultMatrixLocal(const matrix3x4_t& matrix) {
 }
 void QueuedRenderContext::modelMatrixSet() {
     if (!worldEndHook_ || transforms_.mode != sa12::Transforms::Model) return;
+    if (!modelMatrixIsIdentity()) worldEndHook_(worldEndUser_, *this);
+}
+bool QueuedRenderContext::modelMatrixIsIdentity() const {
     const sa12::M4 identity = sa12::M4::Identity();
-    if (std::memcmp(transforms_.Top(sa12::Transforms::Model).F(), identity.F(), sizeof(float) * 16) != 0) worldEndHook_(worldEndUser_, *this);
+    return std::memcmp(transforms_.Top(sa12::Transforms::Model).F(), identity.F(), sizeof(float) * 16) == 0;
 }
 void QueuedRenderContext::GetMatrix(MaterialMatrixMode_t mode, ::VMatrix* matrix) {
     const int index = static_cast<int>(mode) < sa12::Transforms::Modes ? static_cast<int>(mode) : sa12::Transforms::Model;
@@ -971,10 +986,32 @@ void QueuedRenderContext::tallyDynamic(bool again, int indices, size_t vertexByt
     t.since = now;
 }
 
+// The engine draws the world's surfaces as triangle lists it writes each view over the vertices of static meshes. An additive
+// flashlight pass over them, a mirrored cull and everything that keeps a pixel from being written are left out.
+void QueuedRenderContext::offerWorldTriangles(QueuedMesh& mesh, int firstIndex, int indexCount) {
+    if (!worldTriangleSink_ || mesh.primitive() != MATERIAL_TRIANGLES || !mesh.vertexOverride()) return;
+    if (flashlightMode_ || depthOverridden_ || scissorEnabled_ || cullMode_ != MATERIAL_CULLMODE_CCW || numBones_ != 0) return;
+    if (!recordsSceneView() || !modelMatrixIsIdentity()) return;
+    auto* vertices = reinterpret_cast<QueuedMesh*>(mesh.vertexOverride());
+    if (staticMeshes_.count(vertices) == 0) return;
+    const QueuedMesh* indexMesh = &mesh;
+    if (IMesh* override = mesh.indexOverride()) {
+        indexMesh = reinterpret_cast<const QueuedMesh*>(override);
+        if (staticMeshes_.count(reinterpret_cast<QueuedMesh*>(override)) == 0) return;
+    }
+    if (firstIndex < 0) {
+        firstIndex = 0;
+        indexCount = indexMesh->pendingIndices();
+    }
+    if (indexCount < 3 || firstIndex + indexCount > indexMesh->pendingIndices()) return;
+    worldTriangleSink_->worldTriangles(*this, {*currentMaterial_, *vertices, indexMesh->indexData() + firstIndex, indexCount});
+}
+
 void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount) {
     const bool again = mesh.isDrawn();
     mesh.drawn();
     if (!currentMaterial_ || currentHidden_) return;
+    offerWorldTriangles(mesh, firstIndex, indexCount);
     FrameBuffer& buffer = queue_.recording();
     auto* command = buffer.append<DynamicCommand>(&runDynamic);
     buffer.markLast(CommandKind::Draw);

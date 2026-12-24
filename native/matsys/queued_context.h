@@ -35,7 +35,26 @@
 namespace g64ms {
 
 class QueuedMesh;
+class QueuedRenderContext;
 class VarBlock;
+
+// A draw of world triangles as the game records it: a triangle list over the vertices of a static mesh.
+struct WorldTriangles {
+    Material& material;
+    QueuedMesh& vertices;
+    const uint16_t* indices;    // valid during the call
+    int indexCount;
+};
+
+// Told of the world triangles a scene view draws that leave their depth as it is (docs/software-occlusion.md): identity model
+// matrix, the whole screen, no stencil, clip plane or depth override. What the material shows through is the receiver's to judge.
+class WorldTriangleSink {
+public:
+    virtual void worldTriangles(const QueuedRenderContext& context, const WorldTriangles& triangles) = 0;
+
+protected:
+    ~WorldTriangleSink() = default;
+};
 
 struct QueuedContextParts {
     RenderQueue& queue;
@@ -88,7 +107,8 @@ public:
 
     // The view being recorded, for the occluder depth (docs/hiz-occlusion.md). Whether it is the scene's: the back buffer and its
     // depth, the whole viewport, a perspective projection whose depth follows the distance alone (no oblique near plane), the full
-    // depth range (the view model draws into the front tenth) and no clip plane (reflections and refractions).
+    // depth range (the view model draws into the front tenth, and a script's cam.IgnoreZ into the front hundredth), no clip plane
+    // (reflections and refractions) and no stencil (a hidden pixel can still change it: outlines of players behind walls).
     bool recordsSceneView() const;
     // Clears of the back buffer's depth so far: a scene view starts with one.
     uint64_t sceneDepthClears() const { return sceneDepthClears_; }
@@ -104,6 +124,12 @@ public:
     void setWorldEndHook(WorldEndHook hook, void* user) {
         worldEndHook_ = hook;
         worldEndUser_ = user;
+    }
+
+    void setWorldTriangleSink(WorldTriangleSink* sink) { worldTriangleSink_ = sink; }
+    void backBufferSize(int& width, int& height) const {
+        width = backWidth_;
+        height = backHeight_;
     }
 
     void BeginRender() override;
@@ -312,6 +338,9 @@ private:
     void unsupported(const char* name);
     void countDepthClear(bool depth);
     void modelMatrixSet();
+    bool modelMatrixIsIdentity() const;
+    // Hands the draw to the world triangle sink when it is one of the world's.
+    void offerWorldTriangles(QueuedMesh& mesh, int firstIndex, int indexCount);
     // Appends a call of RenderContext, with its arguments, to the frame buffer.
     template <class Result, class... Parameters, class... Arguments>
     void record(Result (RenderContext::*function)(Parameters...), Arguments&&... arguments);
@@ -347,6 +376,11 @@ private:
     int customClipPlanes_ = 0;         // pushed and not popped
     WorldEndHook worldEndHook_ = nullptr;
     void* worldEndUser_ = nullptr;
+    WorldTriangleSink* worldTriangleSink_ = nullptr;
+    bool stencilEnabled_ = false;
+    bool depthOverridden_ = false;
+    bool scissorEnabled_ = false;
+    MaterialCullMode_t cullMode_ = MATERIAL_CULLMODE_CCW;
 
     bool dynamicBuffered_ = true;
     // BeginBatch / BindBatch: the index mesh and the vertex mesh and material the batch was bound with (game thread).
