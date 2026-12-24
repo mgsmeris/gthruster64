@@ -43,6 +43,7 @@
 #include "bones.h"
 #include "ikguard.h"
 #include "farview.h"
+#include "fullbatches.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
@@ -2316,6 +2317,29 @@ static void InstallLightCacheOnce()   // game thread, between frames: no light c
     Log("light cache: static lighting rewritten (lights the entry cannot see are skipped inline, same calls for the rest)");
 }
 
+// World and decal batches (fullbatches.h): a full batch list is drawn and continued instead of the rest being left out.
+static unsigned char* g_fullBatchesAt;   // engine base while installed
+
+static void InstallFullBatchesOnce()   // game thread, between frames: no world or decal pass is running
+{
+    static bool tried;
+    if (tried || !OptionOn("full_batches")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? fullbatches::Check(en) : "engine.dll not loaded";
+    if (!why && !fullbatches::Apply(en)) why = "could not unprotect the batch loops";
+    if (why) { Log("full batches: not installed (%s)", why); return; }
+    g_fullBatchesAt = en;
+    Log("full batches: world and decal lists that fill up are drawn and continued, nothing is left out");
+}
+
+static void RemoveFullBatches()
+{
+    if (!g_fullBatchesAt) return;
+    fullbatches::Remove(g_fullBatchesAt);
+    g_fullBatchesAt = nullptr;
+}
+
 static unsigned char* g_lightStylesAt;   // engine base while installed
 
 static void InstallLightStylesOnce()   // game thread, between frames: no light cache lookup is running
@@ -2759,6 +2783,7 @@ static void RunTasks(lua_State* main)
         InstallGlyphLookupOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallFullBatchesOnce();
         InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
@@ -2781,7 +2806,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2821,6 +2846,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallGlyphLookupOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallFullBatchesOnce();
         InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
@@ -3440,6 +3466,7 @@ R"(  |___/)",
         { g_glyphLookupAt != nullptr, "glyph lookups", "cached text characters answered inline" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
+        { g_fullBatchesAt != nullptr, "full batches", "world and decals drawn in full, however many" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work", ourMaterialSystem },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },

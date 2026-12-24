@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "farview.h"
+#include "fullbatches.h"
 #include "sa12/dynamic.h"
 #include "sr/lod.h"
 
@@ -110,6 +111,32 @@ static void TestSites()
     farview::Remove(cl, farview::AllParts);
     Check(!farview::CheckClient(cl), "and Remove of all parts then restores the two written");
     VirtualFree(cl, 0, MEM_RELEASE);
+    VirtualFree(en, 0, MEM_RELEASE);
+}
+
+// The three batch loops of fullbatches.h: accepted, refused after any change, written and restored in a private copy.
+static void TestFullBatches()
+{
+    printf("engine.dll batch loops\n");
+    unsigned char* en = MapImage(EnginePath);
+    Check(en && !fullbatches::Check(en), "the known engine.dll is accepted");
+    if (!en) return;
+    for (const fullbatches::Site& site : fullbatches::Sites)
+    {
+        for (size_t at : { site.loop.rva, site.jump + 2, site.loop.rva + site.loop.size - 1 })
+        {
+            en[at] ^= 0x10;
+            Check(fullbatches::Check(en) != nullptr, "a changed byte of a loop is refused");
+            en[at] ^= 0x10;
+        }
+        Check(BranchTarget(en, site.jump, 2) == site.dropsAt, "a full list goes to the warning");
+        Check(site.drawsAt >= site.loop.rva && site.drawsAt < site.loop.rva + site.loop.size, "the way that draws it lies in the checked code");
+    }
+    const std::vector<unsigned char> before(en + 0xFA000, en + 0x143000);
+    Check(fullbatches::Apply(en) && fullbatches::Check(en) != nullptr, "the jumps are written once");
+    for (const fullbatches::Site& site : fullbatches::Sites) Check(BranchTarget(en, site.jump, 2) == site.drawsAt, "a full list is drawn");
+    fullbatches::Remove(en);
+    Check(!memcmp(before.data(), en + 0xFA000, before.size()), "Remove puts every byte back");
     VirtualFree(en, 0, MEM_RELEASE);
 }
 
@@ -252,6 +279,7 @@ static void TestFarLod()
 int main()
 {
     TestSites();
+    TestFullBatches();
     TestReversedDepth();
     TestFarLod();
     printf(g_fail ? "farviewtest: %d FAILED\n" : "farviewtest: all passed\n", g_fail);

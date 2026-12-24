@@ -17,6 +17,8 @@ physics_isqrt=1
 ents_getall=1
 trace_results=1
 light_styles=1
+# full_batches: the world and decal passes draw a full batch list and go on, instead of leaving out the rest
+full_batches=1
 disp_shadows=1
 # disp_shadow_cache: with disp_shadows=1, the finished vertices of a displacement shadow are kept until its fragments or shadow change (static shadows, most in the 3D skybox, are copied instead of rebuilt each frame); tested offline
 disp_shadow_cache=0
