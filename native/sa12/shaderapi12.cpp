@@ -537,7 +537,7 @@ public:
     // clamped to 2 as the reference does (fixed function only); the fixed-function emulation
     // keeps its own 8 stages (ff.h)
     int GetTextureStageCount() const override { return 2; }
-    int NumVertexShaderConstants() const override { return 256; }
+    int NumVertexShaderConstants() const override { return 256; }   // below 1536: MorphAccumulate reads its weights from the texture
     int NumPixelShaderConstants() const override { return 32; }     // ps 2.0 and later, as the reference counts them
     int MaxNumLights() const override { return 4; }
     bool SupportsHardwareLighting() const override { return true; }
@@ -595,6 +595,8 @@ public:
     // vs20/ps20b paths and flex on the CPU. gfx_gpu_flex (and our studiorender, which has no CPU flex) turns on the
     // vs30/ps30 paths with their hardware morph.
     bool HasFastVertexTextures() const override { return g_gpuFlex.load(std::memory_order_relaxed); }
+    // 0: the stock studiorender then marks every flexed group as not for hardware morphing (0x60be0) and never makes a morph; it flexes
+    // through the flex mesh. Our studiorender does not ask: it has one morph per draw.
     int MaxHWMorphBatchCount() const override { return 0; }
     bool ActuallySupportsPixelShaders_2_b() const override { return true; }
     bool SupportsHDRMode(HDRType_t t) const override { return t == HDR_TYPE_NONE || t == HDR_TYPE_FLOAT || t == HDR_TYPE_INTEGER; }
@@ -2413,16 +2415,9 @@ public:
     void AcquireThreadOwnership() override {}
     void ReleaseThreadOwnership() override {}
     void EnableBuffer2FramesAhead(bool) override {}
-    // The flex weights the vertex shaders read as constants c1024 and up. The constant buffer holds 256 vectors, so they
-    // are kept here until the shaders that take them from constants are supported (the morph accumulator takes them from a texture).
-    static constexpr int FlexWeightCount = 512, FlexWeightFloats = 4;
-    float flexWeights[FlexWeightCount][4] = {};
-    void SetFlexWeights(int first, int count, const MorphWeight_t* weights) override
-    {
-        if (first < 0 || !weights) return;
-        count = (std::min)(count, FlexWeightCount - first);
-        if (count > 0) memcpy(flexWeights[first], weights, size_t(count) * FlexWeightFloats * sizeof(float));
-    }
+    // Stock writes the weights to vertex constants c1024 and up. Only the constant variant of MorphAccumulate reads them, and the shader
+    // picks that one when NumVertexShaderConstants is 1536 or more (stdshader_dx9 0x3f0d0); here it is 256, so nothing reads them.
+    void SetFlexWeights(int, int, const MorphWeight_t*) override {}
     void PrintfVA(char*, va_list) override {}
     void Printf(const char*, ...) override {}
     float Knob(char*, float* v) override { return v ? *v : 0.0f; }

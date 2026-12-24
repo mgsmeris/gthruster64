@@ -12,6 +12,8 @@
 #include "a2_api.h"
 #include "gmod/studio_gmod.h"
 
+#include <span>
+
 namespace sr {
 
 // What stock keeps in the eye record besides the shader values: the world position of the eye (record +0x38) and the unit
@@ -25,5 +27,10 @@ EyeFrame computeEyeFrame(const MdlEyeball& eyeball, const BoneMatrix& bone, cons
 
 // `bone` is the eyeball's bone to world matrix; `target` is the point the eyes look at (SetEyeViewTarget).
 EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config);
+
+// The eyelids of an eyeball (stock 0x180025550): the lids turn with the eye. Each lid's angle comes from its three flexes (raiser, neutral,
+// lowerer) and the height each one reaches on the eyeball; the lid's height for the direction the eye looks is written as the weight of the
+// flex that moves the lid's vertices. An eyeball marked as not FACS keeps the weights it has. `frame` is the eye's, for the same bone.
+void applyEyelidWeights(const MdlEyeball& eyeball, const BoneMatrix& bone, const EyeFrame& frame, std::span<float> weights);
 
 }   // namespace sr

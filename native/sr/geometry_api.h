@@ -30,7 +30,8 @@ struct FlexVertex {
 struct RangeMorph {
     uint32_t group = 0;              // the group's index in its LOD, the number the draw's flex weights name
     uint32_t baseVertex = 0;
-    uint32_t targetCount = 0;        // the highest target plus one
+    uint32_t firstTarget = 0;        // the lowest and one past the highest target of its vertices. The morph numbers its targets from the lowest: the
+    uint32_t endTarget = 0;          // weight texture holds 2048, and a model with many flexed meshes has more flex records than that
     bool wrinkle = false;            // some target carries a wrinkle delta
     float fixedScale = 1.0f;         // the morph's float-to-fixed scale: the largest delta stays inside the 16-bit range
     std::vector<FlexVertex> vertices;

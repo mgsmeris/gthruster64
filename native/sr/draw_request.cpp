@@ -16,7 +16,7 @@ T* arenaArray(RenderFront& front, size_t count) {
 }
 
 template <class T>
-const T* copyToArena(RenderFront& front, const T* source, size_t count) {
+T* copyToArena(RenderFront& front, const T* source, size_t count) {
     T* copy = arenaArray<T>(front, count);
     if (count) std::memcpy(copy, source, sizeof(T) * count);
     return copy;
@@ -260,7 +260,8 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->poseToWorld = posedBones(front_, *model, request->bones, args.numBones, lod);
     request->numFlexWeights = args.flexWeights ? args.numFlexWeights : 0;
     request->flexWeights = args.flexWeights ? copyToArena(front_, args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
-    request->flexDelayedWeights = args.flexWeights ? copyToArena(front_, args.flexDelayedWeights ? args.flexDelayedWeights : args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
+    request->flexDelayedWeights = args.flexWeights && args.flexDelayedWeights ? copyToArena(front_, args.flexDelayedWeights, static_cast<size_t>(args.numFlexWeights)) : request->flexWeights;
+    applyEyelids(args, request);
     request->numBinds = static_cast<int>(binds.size());
     request->binds = copyToArena(front_, binds.data(), binds.size());
     request->meshIds = copyToArena(front_, meshIds.data(), meshIds.size());
@@ -296,6 +297,18 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         if (open_.size() >= batchSize_) flush();
     }
     return true;
+}
+
+// Stock sets the eyelid flexes of every eyeball of a model before it draws the model's meshes (0x180013E40), from the weights of the other flexes.
+void StudioDrawer::applyEyelids(const DrawArgs& args, DrawRequest* request) {
+    if (!request->flexWeights || request->numBones == 0) return;
+    const HardwareModel& model = *request->model;
+    const std::span<float> weights(request->flexWeights, static_cast<size_t>(request->numFlexWeights));
+    for (const EyeData& eye : model.eyes) {
+        if (eye.record.nonFacs || model.body.selectedIndex(static_cast<size_t>(eye.bodyPart), args.body) != eye.model) continue;
+        const BoneMatrix& bone = eyeBone(*request, eye.record);
+        applyEyelidWeights(eye.record, bone, computeEyeFrame(eye.record, bone, request->context->view.eyeTarget, request->context->config), weights);
+    }
 }
 
 // Stock makes the glint of an eye when it draws the eye (0x180024ED0, called from the mesh loop 0x1800101C0), on the game

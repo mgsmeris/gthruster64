@@ -17,8 +17,9 @@ constexpr const char* kWeightTargetName = "_rt_MorphWeight";
 constexpr const char* kRenderTargetGroup = "RenderTargets";
 constexpr const char* kMorphTextureGroup = "Morph Targets";
 
-// RenderTargetSizeMode_t OFFSCREEN, ImageFormat IMAGE_FORMAT_RGBA16161616F, MaterialRenderTargetDepth_t NONE.
-constexpr int kSizeOffscreen = 5;
+// RenderTargetSizeMode_t LITERAL, ImageFormat IMAGE_FORMAT_RGBA16161616F, MaterialRenderTargetDepth_t NONE. Stock's OFFSCREEN size is halved until
+// it fits the back buffer, which leaves only the first tile of the accumulator in a window less than 512 pixels high.
+constexpr int kSizeLiteral = 8;
 constexpr int kFormatRgba16F = 24;
 constexpr int kFormatRgba16 = 25;
 constexpr int kFormatRgba8 = 0;
@@ -98,7 +99,7 @@ void* MorphRenderer::createRenderTarget(const char* name, int width, int height)
     RenderTargetRequest request;
     request.width = width;
     request.height = height;
-    request.sizeMode = kSizeOffscreen;
+    request.sizeMode = kSizeLiteral;
     request.format = kFormatRgba16F;
     request.depthMode = kDepthNone;
     request.textureFlags = weights ? kWeightTextureFlags : kAccumulatorTextureFlags;
@@ -244,7 +245,7 @@ bool MorphRenderer::ensureGpu(Morph& morph) {
                                      "\"MorphAccumulate\"\n{\n\t\"$nocull\" \"1\"\n\t\"$deltascale\" \"%.9g\"\n\t\"$delta\" \"%s\"\n"
                                      "\t\"$sidespeed\" \"%s\"\n\t\"$dimensions\" \"[%d %d %d]\"\n}\n",
                                      data.deltaScale, deltaName.c_str(), sideName.c_str(), data.blockWidth / MorphTextures::kFields,
-                                     MorphManager::kTileEdge, MorphTextures::kFields);
+                                     data.rows, MorphTextures::kFields);
     auto source = std::make_unique<VmtDoc>();
     source->parseOwned(std::vector<char>(text, text + length));
     const std::string materialName = "g64/accumulatemorph" + std::to_string(gpu.id) + "_" + std::to_string(morph.revision());
@@ -269,12 +270,13 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
     context_.SetIntRenderingParameter(kParmWeightHeight, MorphManager::kWeightTileEdge);
     int tileX = 0, tileY = 0;
     MorphManager::tileOrigin(position, MorphManager::kTileEdge, tileX, tileY);
-    context_.Viewport(tileX, tileY, MorphManager::kTileEdge, MorphManager::kTileEdge);
+    context_.Viewport(tileX, tileY, MorphManager::kTileEdge, data.rows);
     context_.immediate().bind(*gpu.material);
 
     const float deltaWidth = static_cast<float>(data.deltaWidth);
     const float height = static_cast<float>(data.height);
-    const float tile = static_cast<float>(MorphManager::kTileEdge);
+    const float tileWidth = static_cast<float>(MorphManager::kTileEdge);
+    const float tileHeight = static_cast<float>(data.rows);
     size_t next = 0;
     while (next < data.runs.size()) {
         std::vector<const MorphRun*> batch;
@@ -296,7 +298,7 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
         for (int i = 0; i < runCount; ++i) {
             const MorphRun& run = *batch[static_cast<size_t>(i)];
             const int left = data.texelX(run.targetSlot, run.column, 0);
-            const int top = data.texelY(run.targetSlot, run.firstRow, MorphManager::kTileEdge);
+            const int top = data.texelY(run.targetSlot, run.firstRow);
             const int dstLeft = MorphTextures::kFields * run.column;
             for (int corner = 0; corner < kQuadCorners; ++corner) {
                 const int dx = (corner & 1) * MorphTextures::kFields;
@@ -304,7 +306,7 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
                 const int vertex = i * kQuadCorners + corner;
                 writeTexCoord(desc, 0, vertex,
                               {static_cast<float>(left + dx) / deltaWidth, static_cast<float>(top + dy) / height,
-                               (static_cast<float>(dstLeft + dx) - kHalfPixel) / tile, (static_cast<float>(run.firstRow + dy) - kHalfPixel) / tile});
+                               (static_cast<float>(dstLeft + dx) - kHalfPixel) / tileWidth, (static_cast<float>(run.firstRow + dy) - kHalfPixel) / tileHeight});
                 writeTexCoord(desc, 1, vertex, {static_cast<float>(run.targetId), 0.0f, 0.0f, 0.0f});
             }
             const unsigned short first = static_cast<unsigned short>(desc.m_nFirstVertex + i * kQuadCorners);

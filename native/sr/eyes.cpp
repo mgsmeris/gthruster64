@@ -2,6 +2,7 @@
 
 #include "vec_math.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace sr {
@@ -22,6 +23,33 @@ Vec3 rotateLikeStock(const Vec3& v, const BoneMatrix& m) {
     return {(m.m[0][1] * v.y + v.x * m.m[0][0]) + m.m[0][2] * v.z,
             (m.m[1][1] * v.y + m.m[1][0] * v.x) + m.m[1][2] * v.z,
             (m.m[2][1] * v.y + m.m[2][0] * v.x) + m.m[2][2] * v.z};
+}
+
+// The vector through the inverse of the matrix's rotation (0x180065A10).
+Vec3 rotateBackLikeStock(const Vec3& v, const BoneMatrix& m) {
+    return {(m.m[1][0] * v.y + v.x * m.m[0][0]) + m.m[2][0] * v.z,
+            (m.m[0][1] * v.x + m.m[1][1] * v.y) + m.m[2][1] * v.z,
+            (m.m[0][2] * v.x + m.m[1][2] * v.y) + m.m[2][2] * v.z};
+}
+
+// The angle of a lid: the arc sine of the height each flex reaches (in radii of the eyeball) times the flex's weight, summed in double
+// precision and rounded to float after each term.
+float lidAngle(const int32_t (&flexDescs)[3], const float (&heights)[3], float inverseRadius, std::span<const float> weights) {
+    float angle = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float weight = static_cast<uint32_t>(flexDescs[i]) < weights.size() ? weights[static_cast<size_t>(flexDescs[i])] : 0.0f;
+        const float height = std::clamp(inverseRadius * heights[i], -1.0f, 1.0f);
+        angle = static_cast<float>(static_cast<double>(angle) + std::asin(static_cast<double>(height)) * static_cast<double>(weight));
+    }
+    return angle;
+}
+
+// The height along the eyeball's up vector of the point `angle` above the direction the eye looks in, both in the bone's space.
+float lidHeight(float angle, const MdlEyeball& eyeball, const Vec3& forward, const Vec3& up) {
+    const float along = std::cos(angle) * eyeball.radius;
+    const float above = std::sin(angle) * eyeball.radius;
+    return ((forward.y * along + up.y * above) * eyeball.up.y + (forward.x * along + up.x * above) * eyeball.up.x) +
+           (forward.z * along + up.z * above) * eyeball.up.z;
 }
 
 Vec3 normalizedLikeStock(Vec3 v) {
@@ -89,6 +117,17 @@ EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bo
     storePlane(frame.right, frame.scale, frame.origin, params.irisU);
     storePlane(frame.up, frame.scale, frame.origin, params.irisV);
     return params;
+}
+
+void applyEyelidWeights(const MdlEyeball& eyeball, const BoneMatrix& bone, const EyeFrame& frame, std::span<float> weights) {
+    if (eyeball.nonFacs || eyeball.radius == 0.0f) return;
+    const float inverseRadius = 1.0f / eyeball.radius;
+    const float upper = lidAngle(eyeball.upperFlexDesc, eyeball.upperTarget, inverseRadius, weights);
+    const float lower = lidAngle(eyeball.lowerFlexDesc, eyeball.lowerTarget, inverseRadius, weights);
+    const Vec3 forward = rotateBackLikeStock(frame.forward, bone);
+    const Vec3 up = rotateBackLikeStock(frame.up, bone);
+    if (static_cast<uint32_t>(eyeball.upperLidFlexDesc) < weights.size()) weights[static_cast<size_t>(eyeball.upperLidFlexDesc)] = lidHeight(upper, eyeball, forward, up);
+    if (static_cast<uint32_t>(eyeball.lowerLidFlexDesc) < weights.size()) weights[static_cast<size_t>(eyeball.lowerLidFlexDesc)] = lidHeight(lower, eyeball, forward, up);
 }
 
 }   // namespace sr

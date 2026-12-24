@@ -103,7 +103,8 @@ void addRangeMorphs(const LodData& lod, const std::vector<FlexRecord>& records, 
         for (const float value : {out.position[0], out.position[1], out.position[2], out.normal[0], out.normal[1], out.normal[2], out.wrinkle})
             largest[slot] = std::max(largest[slot], std::fabs(value));
         morph.wrinkle = morph.wrinkle || flex.wrinkle;
-        morph.targetCount = std::max<uint32_t>(morph.targetCount, delta.record + 1u);
+        morph.firstTarget = morph.vertices.empty() ? delta.record : std::min<uint32_t>(morph.firstTarget, delta.record);
+        morph.endTarget = std::max<uint32_t>(morph.endTarget, delta.record + 1u);
         morph.vertices.push_back(out);
     }
     for (size_t slot = 0; slot < bases.size(); ++slot) {

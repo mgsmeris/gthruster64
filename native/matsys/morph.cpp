@@ -24,7 +24,8 @@ constexpr float kDeltaScaleNumerator = 32768.0f;
 constexpr float kSideSpeedUnit = 255.0f;
 
 constexpr int kMaxColumns = MorphManager::kTileEdge / MorphTextures::kFields;
-constexpr int kMaxVertexId = kMaxColumns * MorphManager::kTileEdge;
+constexpr int kTileVertices = kMaxColumns * MorphManager::kTileEdge;
+constexpr int kMaxVertexId = kMaxColumns * MorphManager::kTallTileRows;   // 65536: every vertex a 16-bit index reaches
 
 int indexInList(const MorphList& list, const Morph* morph) {
     for (int i = 0; i < list.count; ++i)
@@ -85,15 +86,16 @@ void Morph::buildTextures() {
     for (const auto& [id, vertices] : targets_)
         for (const MorphVertexInfo& vertex : vertices)
             if (vertex.vertexId < kMaxVertexId) highestVertex = std::max(highestVertex, vertex.vertexId);
-    const int columns = highestVertex / MorphManager::kTileEdge + 1;
     const int targetCount = static_cast<int>(targets_.size());
 
     MorphTextures& t = textures_;
+    t.rows = highestVertex < kTileVertices ? MorphManager::kTileEdge : MorphManager::kTallTileRows;
+    const int columns = highestVertex / t.rows + 1;
     t.blockWidth = MorphTextures::kFields * columns;
     t.blocksPerRow = std::clamp(MorphManager::kMaxTextureEdge / t.blockWidth, 1, targetCount);
     const int blockRows = (targetCount + t.blocksPerRow - 1) / t.blocksPerRow;
     t.deltaWidth = t.blocksPerRow * t.blockWidth;
-    t.height = blockRows * MorphManager::kTileEdge;
+    t.height = blockRows * t.rows;
     t.deltaScale = scale_ != 0.0f ? kDeltaScaleNumerator / scale_ : 0.0f;
 
     const size_t texels = static_cast<size_t>(t.deltaWidth) * static_cast<size_t>(t.height);
@@ -110,9 +112,9 @@ void Morph::buildTextures() {
         int previousVertex = -1;
         for (const MorphVertexInfo& vertex : vertices) {
             if (vertex.vertexId < 0 || vertex.vertexId >= kMaxVertexId) continue;   // stock: "Too many morph vertices!"
-            const int column = vertex.vertexId / MorphManager::kTileEdge;
-            const int row = vertex.vertexId % MorphManager::kTileEdge;
-            const int y = t.texelY(slot, row, MorphManager::kTileEdge);
+            const int column = vertex.vertexId / t.rows;
+            const int row = vertex.vertexId % t.rows;
+            const int y = t.texelY(slot, row);
 
             uint16_t* position = &t.delta[(static_cast<size_t>(y) * t.deltaWidth + t.texelX(slot, column, 0)) * 4];
             if (format_ & kMorphPosition)
@@ -200,11 +202,11 @@ void MorphManager::EndAccumulation(MorphList* list) {
 }
 
 void MorphManager::AccumulateMorph(MorphList* list, GmodMorph* morph, int weightCount, const MorphWeight* weights) {
-    if (list->count >= MorphList::kMaxMorphs) {
+    Morph& target = *static_cast<Morph*>(morph);
+    if (!hasRoom(*list, target)) {
         host_.warn("Attempted to morph too many meshes in a single model!\n");
         return;
     }
-    Morph& target = *static_cast<Morph*>(morph);
     const std::span<const MorphWeight> all(weights, static_cast<size_t>(std::max(weightCount, 0)));
     std::vector<int>& active = active_[static_cast<size_t>(list->count)];
     target.collectActiveTargets(all, active);
@@ -214,7 +216,12 @@ void MorphManager::AccumulateMorph(MorphList* list, GmodMorph* morph, int weight
 }
 
 bool MorphManager::wouldJoin(const MorphList& list, const Morph& morph, std::span<const MorphWeight> weights) {
-    return list.count < MorphList::kMaxMorphs && morph.hasActiveTarget(weights);
+    return hasRoom(list, morph) && morph.hasActiveTarget(weights);
+}
+
+bool MorphManager::hasRoom(const MorphList& list, const Morph& morph) {
+    if (list.count == 0) return true;
+    return list.count < MorphList::kMaxMorphs && morph.textures().rows != kTallTileRows && list.morphs[0]->textures().rows != kTallTileRows;
 }
 
 void MorphManager::tileOrigin(int position, int tileEdge, int& x, int& y) {
@@ -225,14 +232,16 @@ void MorphManager::tileOrigin(int position, int tileEdge, int& x, int& y) {
 // The tile of a morph is its position in the list; `index` selects a row of the tile for morphs that span
 // several. The formulas are the stock ones (CMorphMgr slot 14).
 bool MorphManager::GetTexCoord(MorphList* list, float* uv, GmodMorph* morph, int index) {
-    const int position = indexInList(*list, static_cast<Morph*>(morph));
+    const Morph& target = *static_cast<Morph*>(morph);
+    const int position = indexInList(*list, &target);
     if (position < 0 || !accumulator_) return false;
     const int row = position / kTilesPerRow;
-    const int tile = index / kTileEdge;
+    const int rows = target.textures().rows;
+    const int column = index / rows;
     const float width = static_cast<float>(host_.textureWidth(accumulator_));
     const float height = static_cast<float>(host_.textureHeight(accumulator_));
-    uv[0] = (static_cast<float>(row * kTileEdge + kTilesPerRow * tile) + kTexelCenter) / width;
-    uv[1] = (static_cast<float>((position - kTilesPerRow * row - tile) * kTileEdge + index) + kTexelCenter) / height;
+    uv[0] = (static_cast<float>(row * kTileEdge + MorphTextures::kFields * column) + kTexelCenter) / width;
+    uv[1] = (static_cast<float>((position - kTilesPerRow * row) * kTileEdge + index - column * rows) + kTexelCenter) / height;
     return true;
 }
 
@@ -240,7 +249,7 @@ MorphTileConstants MorphManager::tileConstantsFor(const MorphList& list, const M
     const int position = std::max(indexInList(list, &morph), 0);
     int x = 0, y = 0;
     tileOrigin(position, kTileEdge, x, y);
-    return {x, y, kTileEdge, kTileEdge, MorphTextures::kFields};
+    return {x, y, kTileEdge, morph.textures().rows, MorphTextures::kFields};
 }
 
 int MorphManager::hardwareMemoryBytes() {
