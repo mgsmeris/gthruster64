@@ -1062,6 +1062,7 @@ public:
         renderScaleLines++;
         Say("shaderapi12: render scale %d%%: %s", render.quality.renderScale, state);
     }
+    uint32_t JitterPhases() const { return render.quality.aa == AaMethod::Dlaa ? Jitter::DlaaPhases : Jitter::TaaPhases; }
     bool SceneScaleUndecided() const { return render.quality.Scales() && !sceneScaleDecided && !sceneDrawn && !sceneFinished; }
     void DecideSceneScale()
     {
@@ -1071,7 +1072,7 @@ public:
         {
             sceneDrawn = true;
             const SceneTargets& scene = *frame.scaled;
-            if (IsTemporal(render.quality.aa)) render.sceneView.jitter = Jitter::OfFrame(temporalFrames - 1, scene.width, scene.height);
+            if (IsTemporal(render.quality.aa)) render.sceneView.jitter = Jitter::OfFrame(temporalFrames - 1, JitterPhases(), scene.width, scene.height);
             char state[96];
             snprintf(state, sizeof state, "scene drawn at %ux%u for %ux%u", scene.width, scene.height, frame.width, frame.height);
             NoteRenderScale(state);
@@ -1159,8 +1160,7 @@ public:
         if (oldDepth) render.retire.Add(std::move(oldDepth), frame.Pending());
         interfaceDrawn = sceneScaleDecided = false;
         render.sceneView.valid = false;
-        const uint32_t phases = render.quality.aa == AaMethod::Dlaa ? Jitter::DlaaPhases : Jitter::TaaPhases;
-        render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, phases, frame.width, frame.height) : Jitter{};
+        render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, JitterPhases(), frame.width, frame.height) : Jitter{};
         if (!IsMultisampled(render.quality.aa)) return;
         const UINT samples = InfoOf(render.quality.aa).samples;
         const bool pipelinesReady = render.msaa.Ready(frame, samples) || !render.source || render.source->PrepareSamples(samplesBefore, samples, frame.DepthFormat());

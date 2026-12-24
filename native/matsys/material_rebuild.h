@@ -22,14 +22,19 @@ public:
 
     // A new configuration. Replacements built for an earlier one that never went in are built again.
     void start() {
-        if (state_ != State::Building) firstNewMaterial_ = Material::nextSerial();
+        const bool first = state_ != State::Building;
         if (++generation_ == 0) ++generation_;   // 0 marks a material without a replacement
+        if (first) {
+            firstNewMaterial_ = Material::nextSerial();
+            Material::watchVarChanges(generation_);   // stays through further changes: nothing set since the first may be lost
+        }
         state_ = State::Building;
         cursor_ = kBeforeFirst;
     }
     // The change was taken back or done another way: what is built is only freed.
     void abandon() {
         if (state_ != State::Building) return;
+        Material::watchVarChanges(0);
         state_ = State::Freeing;
         cursor_ = kBeforeFirst;
     }
@@ -62,6 +67,7 @@ public:
             material->Uncache(true);
             material->Precache();
         }
+        Material::watchVarChanges(0);
         state_ = State::Freeing;
     }
 

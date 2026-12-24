@@ -879,7 +879,23 @@ int main(int argc, char** argv) {
         g64ms::IMaterial* made = system->CreateMaterial("g64test/madewhilerebuilding", reinterpret_cast<g64ms::KeyValues*>(tree));
         made->GetVertexFormat();   // its shader state is made now, under the old configuration
         made->FindVar("$alpha", nullptr, false)->SetFloatValue(0.25f);
+        // Set on materials from files: one whose replacement is built already, one whose is not, and one between two frames.
+        g64ms::IMaterial* const setMeanwhile[] = {walls.front(), walls[walls.size() / 2], walls.back()};
+        float alphaBefore[3];
+        for (int i = 0; i < 3; ++i) alphaBefore[i] = setMeanwhile[i]->FindVar("$alpha", nullptr, false)->GetFloatValueInternal();
+        setMeanwhile[0]->FindVar("$alpha", nullptr, false)->SetFloatValue(0.5f);
+        setMeanwhile[2]->FindVar("$alpha", nullptr, false)->SetFloatValue(0.5f);
+        drawFrame();
+        const bool stillBuilding = !isCurrent(reduced);
+        setMeanwhile[1]->FindVar("$alpha", nullptr, false)->SetFloatValue(0.5f);
         const int rebuildFrames = drawUntilCurrent(reduced);
+        bool kept = true;
+        for (int i = 0; i < 3; ++i) {
+            g64ms::IMaterialVar* alpha = setMeanwhile[i]->FindVar("$alpha", nullptr, false);
+            kept = kept && alpha->GetFloatValueInternal() == 0.5f;
+            alpha->SetFloatValue(alphaBefore[i]);
+        }
+        check(stillBuilding && kept, "values set on materials while the rebuild is under way are there after it");
         check(made->FindVar("$alpha", nullptr, false)->GetFloatValueInternal() == 0.25f, "a material made while the rebuild is under way keeps what was set on it");
         made->DecrementReferenceCount();
         const std::vector<std::string> spread = shaderStates();

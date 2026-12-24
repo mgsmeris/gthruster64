@@ -662,7 +662,21 @@ bool Material::adoptReplacement(uint32_t generation) {
     proxies_.swap(other.proxies_);
     proxiesBuilt_ = false;
     changeId_.fetch_add(1, std::memory_order_relaxed);
+    const std::vector<const IMaterialVar*> changed = std::move(varsChanged_);
+    varsChanged_.clear();
+    if (varsChangedFor_ != s_varWatch.load(std::memory_order_relaxed)) return true;
+    for (const std::unique_ptr<MaterialVar>& old : other.vars_) {
+        if (!old || std::find(changed.begin(), changed.end(), old.get()) == changed.end()) continue;
+        bool found = false;
+        IMaterialVar* now = FindVar(old->GetName(), &found, false);
+        if (found && now) now->CopyFrom(old.get());
+    }
     return true;
+}
+
+void Material::watchVarChanges(uint32_t change) {
+    s_varWatchThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    s_varWatch.store(change, std::memory_order_relaxed);
 }
 
 bool Material::dropReplacement() {
@@ -874,6 +888,13 @@ bool Material::NeedsFixedFunctionFlashlight() const {
 void Material::ReportVarChanged(IMaterialVar* var) {
     if (page_) return page_->ReportVarChanged(var);
     changeId_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t watch = s_varWatch.load(std::memory_order_relaxed);
+    if (!watch || t_loading || s_varWatchThread.load(std::memory_order_relaxed) != std::this_thread::get_id()) return;
+    if (varsChangedFor_ != watch) {
+        varsChanged_.clear();
+        varsChangedFor_ = watch;
+    }
+    if (std::find(varsChanged_.begin(), varsChanged_.end(), var) == varsChanged_.end()) varsChanged_.push_back(var);
 }
 uint32_t Material::GetChangeID() const {
     if (page_) return page_->GetChangeID();

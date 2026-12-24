@@ -11,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "diag.h"
@@ -88,6 +89,8 @@ public:
     bool needsReplacement(uint32_t generation) const { return renderState_ && !page_ && source_ && replacementGeneration_ != generation; }
     // Puts the replacement of `generation` in; false when there is none. The old state stays behind until dropReplacement.
     bool adoptReplacement(uint32_t generation);
+    // From now on, on this thread, remembers which vars are set outside a load; 0 stops it.
+    static void watchVarChanges(uint32_t change);
     // Frees what buildReplacement or adoptReplacement left beside the material's own state; false when there was nothing.
     bool dropReplacement();
     // Counts every material made; a later one has the higher number.
@@ -294,6 +297,11 @@ private:
     Material* varOwner_ = this;   // the owner the vars report to: a replacement's vars belong to the material they are built for
     std::unique_ptr<Material> replacement_;
     uint32_t replacementGeneration_ = 0;   // the change replacement_ was built for; 0 for none
+    // Vars set on the material while replacements are built (watchVarChanges): the replacement gets their values when it goes in.
+    static inline std::atomic<uint32_t> s_varWatch{0};             // which change is under way; 0 for none
+    static inline std::atomic<std::thread::id> s_varWatchThread{};  // the game thread: only what it sets is kept
+    uint32_t varsChangedFor_ = 0;
+    std::vector<const IMaterialVar*> varsChanged_;
     static inline std::atomic<uint64_t> s_nextSerial{0};
     const uint64_t serial_ = s_nextSerial.fetch_add(1, std::memory_order_relaxed);
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
