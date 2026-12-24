@@ -62,6 +62,9 @@ loading_bar=1
 pack_cache=1
 # PNG and JPG files that scripts turn into materials are scaled with AVX2 on several threads, same pixels
 image_resize=1
+# the spawn menu: model icons load over several frames instead of all in the first, their files read ahead on other threads; adding and
+# removing icons in long lists no longer searches the whole list each time
+spawn_menu=1
 # a model whose IK locks no longer fit its animation files (replaced by a server's addon) is animated without them instead of crashing (docs/bone-setup-design.md)
 ik_lock_check=1
 # an addon mount (game.MountGMA) drops the cached model data only of the entities that use a model it reloads, instead of

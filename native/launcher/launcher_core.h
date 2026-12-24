@@ -658,6 +658,7 @@ inline const std::vector<Feature>& Features()
         { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
         { "vgui_glyph_lookup", {}, L"Faster text drawing", L"font cache searches inline; untested", Group::Materials, false },
+        { "spawn_menu", {}, L"Smoother spawn menu", L"model icons load over several frames; untested", Group::Materials, true },
 
         { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
         // One checkbox per switch: the game's Advanced video options set them one by one too.

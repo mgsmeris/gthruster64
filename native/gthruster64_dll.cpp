@@ -35,6 +35,8 @@
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
+#include "panelorder.h"
+#include "spawnicons.h"
 #include "lookupcache.h"
 #include "texstream.h"
 #include "meshstage.h"
@@ -2300,6 +2302,87 @@ static void RemoveGlyphLookup()
     g_glyphLookupAt = nullptr;
 }
 
+// Option spawn_menu=1. Panel depths (panelorder.h): a panel is found among its siblings without a virtual call for each.
+static unsigned char* g_panelOrderAt;   // vgui2 base while installed
+
+static void InstallPanelOrderOnce()   // game thread, between frames: no panel is being moved
+{
+    static bool tried;
+    if (tried || !OptionOn("spawn_menu")) return;
+    tried = true;
+    auto vgui2 = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vgui2.dll"));
+    const char* why = vgui2 ? panelorder::CheckSite(vgui2) : "vgui2.dll not loaded";
+    if (!why && !panelorder::Hook(vgui2)) why = "could not unprotect the panel vtable";
+    if (why) { Log("panel order: not rewritten (%s)", why); return; }
+    g_panelOrderAt = vgui2;
+    Log("panel order: a panel's place among its siblings is searched from the end, inline (same order)");
+}
+
+static void RemovePanelOrder()
+{
+    if (!g_panelOrderAt) return;
+    if (const char* why = panelorder::Unhook(g_panelOrderAt)) Log("panel order: not restored (%s)", why);
+    g_panelOrderAt = nullptr;
+}
+
+// Option spawn_menu=1. Model icons (spawnicons.h): their pictures load within a time per frame, their files are read ahead.
+static unsigned char* g_spawnIconsAt;   // client base while installed
+static unsigned char* g_spawnIconsStub;
+
+static void InstallSpawnIconsOnce()   // game thread, between frames: no panel is being painted
+{
+    static bool tried;
+    if (tried || !OptionOn("spawn_menu")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    const char* why = spawnicons::CheckSite(cl);
+    wchar_t path[MAX_PATH] = L"";
+    if (!why && !GetModuleFileNameW(reinterpret_cast<HMODULE>(cl), path, MAX_PATH)) why = "the game's folder is not known";
+    for (int up = 0; !why && up < 3; up++)   // from garrysmod\bin\win64\client.dll to garrysmod
+    {
+        wchar_t* const slash = wcsrchr(path, L'\\');
+        if (slash) *slash = 0;
+        else why = "the game's folder is not known";
+    }
+    unsigned char* stub = why ? nullptr : AllocNear(cl, spawnicons::StubSize);
+    if (!why && !stub) why = "no memory near the module";
+    if (!why && !spawnicons::Hook(cl, stub, std::wstring(path) + L"\\materials\\")) why = "no reader threads, or could not unprotect the paint";
+    if (why) { Log("spawn icons: load as in the game (%s)", why); return; }
+    g_spawnIconsAt = cl;
+    g_spawnIconsStub = stub;
+    Log("spawn icons: pictures load for up to %.0f ms per frame, files of waiting ones are read on %lu threads",
+        spawnicons::FrameBudgetMs, spawnicons::ReaderThreads);
+}
+
+static void RemoveSpawnIcons()
+{
+    if (!g_spawnIconsAt) return;
+    if (const char* why = spawnicons::Unhook(g_spawnIconsAt, g_spawnIconsStub)) Log("spawn icons: not restored (%s)", why);
+    g_spawnIconsAt = nullptr;
+}
+
+static void LogSpawnMenu()
+{
+    if (g_spawnIconsAt)
+    {
+        spawnicons::Report& r = spawnicons::g_report;
+        const uint64_t loaded = r.loaded.exchange(0), putOff = r.putOff.exchange(0), frames = r.framesWithLoads.exchange(0);
+        const double perMs = spawnicons::TicksPerMs();
+        const double loadMs = static_cast<double>(r.loadTicks.exchange(0)) / perMs, worstMs = static_cast<double>(r.worstFrameTicks.exchange(0)) / perMs;
+        const uint64_t filesRead = spawnicons::g_files->filesRead.exchange(0);
+        const double readMs = static_cast<double>(spawnicons::g_files->readTicks.exchange(0)) / perMs;
+        if (loaded || putOff)
+            Log("spawn icons (30 s): %llu loaded in %.1f ms over %llu frames (worst frame %.1f ms), put off %llu times; %llu files read ahead in %.1f ms of the readers",
+                loaded, loadMs, frames, worstMs, putOff, filesRead, readMs);
+    }
+    if (g_panelOrderAt)
+    {
+        const uint64_t calls = panelorder::g_calls.exchange(0), passedOver = panelorder::g_passedOver.exchange(0);
+        if (passedOver >= 100000) Log("panel order (30 s): %llu depths set, %llu siblings the game's search would have asked for", calls, passedOver);
+    }
+}
+
 static unsigned char* g_lightCacheAt;   // engine base while installed
 
 static void InstallLightCacheOnce()   // game thread, between frames: no light cache entry is being built
@@ -2832,6 +2915,8 @@ static void RunTasks(lua_State* main)
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
         InstallGlyphLookupOnce();
+        InstallPanelOrderOnce();
+        InstallSpawnIconsOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallFullBatchesOnce();
@@ -2858,7 +2943,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2896,6 +2981,8 @@ extern "C" void PcallPre(lua_State* L)
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
         InstallGlyphLookupOnce();
+        InstallPanelOrderOnce();
+        InstallSpawnIconsOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallFullBatchesOnce();
@@ -3728,6 +3815,7 @@ static DWORD WINAPI Main(LPVOID)
             LogLookupCache();
             LogMatCache();
             LogImageResize();
+            LogSpawnMenu();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L && !g_newVm)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
