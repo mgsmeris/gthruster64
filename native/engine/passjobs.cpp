@@ -1,4 +1,4 @@
-// See passjobs.h. Addresses are rvas of client.dll, Dec 2026 build.
+// See passjobs.h. Addresses are rvas of client.dll (bones, particles) and server.dll (queries), Dec 2026 builds.
 #define NOMINMAX
 #include "passjobs.h"
 #include <windows.h>
@@ -18,6 +18,18 @@ const enginepatch::FunctionSite BoneEnd = { 0x1A41F0, 17, 0x900A42B767649097 }; 
 const enginepatch::FunctionSite ShadowWorker = { 0x223400, 55, 0xB3F99DE4D2ABA8C4 };      // IClientRenderable::SetupBones(NULL, -1, -1, curtime); no begin, no end
 constexpr size_t CallSites[] = { 0x1A762B, 0x21C210, 0x21C282 };                          // every caller of ParallelProcess
 
+// CParticleMgr's simulation (298FC0): one list, no begin, no end.
+const enginepatch::FunctionSite ParticlePass = { 0x297AC0, 550, 0x26C4FB348588FFE9 };
+const enginepatch::FunctionSite ParticleLoop = { 0x294070, 118, 0x687CBFA519C194B1 };     // as 19BB00, for 16-byte items
+const enginepatch::FunctionSite ParticleWorker = { 0x296880, 157, 0x622D3363C44B09E6 };   // asks for no thread index and no pool
+constexpr size_t ParticleCall = 0x29935E;                                                 // the only caller
+
+// ProcessQueryCacheUpdate (server.dll 42B600): eight items of 256 buckets each, with the model cache's frame lock as begin and end.
+const enginepatch::FunctionSite QueryPass = { 0x42B3D0, 550, 0xACF355E940D06E1A };
+const enginepatch::FunctionSite QueryLoop = { 0x42AE20, 118, 0x0F409AAF154FFAFD };        // for 24-byte items
+const enginepatch::FunctionSite QueryWorker = { 0x42B280, 330, 0x57551AC2C9BB319A };
+constexpr size_t QueryCall = 0x42B90D;                                                    // the only caller
+
 // The model cache's frame lock is a record per thread, taken from four the section made when it was built
 // (datacache.dll CDataCacheSection constructor, 5468 to 5594, "cmp esi,4"); the four are shared by every
 // thread of the process. A thread with no record that enters BeginFrameLocking (6200) finds the list empty,
@@ -31,7 +43,8 @@ constexpr int MaxParticipants = 4;
 struct Pass
 {
     const Processor* processor;
-    void** items;
+    char* items;
+    size_t stride;
     uint64_t count;
     std::atomic<uint64_t> next{ 0 };
 };
@@ -46,35 +59,75 @@ void RunShare(void* ctx)
     if (pass.next.load(std::memory_order_relaxed) >= pass.count) return;
     if (pass.processor->begin) pass.processor->begin();
     for (uint64_t i; (i = pass.next.fetch_add(1, std::memory_order_relaxed)) < pass.count;)
-        pass.processor->work(&pass.items[i]);
+        pass.processor->work(pass.items + i * pass.stride);
     if (pass.processor->end) pass.processor->end();
 }
 
 const G64Core* g_core;
 int g_workers;
-unsigned char* g_site;                  // where the hook sits, null when not installed
-unsigned char g_original[5];
-uint64_t g_passes, g_items, g_jobs;     // game thread only
+
+// One replaced ParallelProcess. The figures belong to the thread that runs the passes: the game thread for the client's, the server
+// frame's thread for the server's.
+struct Hook
+{
+    unsigned char* site = nullptr;      // null when not installed
+    unsigned char original[5] = {};
+    Stats stats = {};
+};
+Hook g_hooks[PassKinds];
 
 // The replacement. Same arguments as the engine's: processor, items, count, thread limit, pool (unused).
-void ParallelProcessHook(const Processor* processor, void** items, uint32_t count, int maxThreads, void*)
+template <PassKind Kind, size_t Stride>
+void ParallelProcessHook(const Processor* processor, void* items, uint32_t count, int maxThreads, void*)
 {
-    RunPass(*g_core, g_workers, *processor, items, count, maxThreads);
+    if (!count) return;
+    Stats& stats = g_hooks[Kind].stats;
+    stats.jobs += static_cast<uint64_t>(RunPass(*g_core, g_workers, *processor, items, Stride, count, maxThreads));
+    stats.passes++;
+    stats.items += count;
+}
+
+const char* InstallHook(unsigned char* module, const G64Core* core, PassKind kind, size_t rva, const void* replacement)
+{
+    if (!core || core->size < offsetof(G64Core, Wait) + sizeof core->Wait) return "the shared core has no job scheduler";
+    unsigned char* stub = enginepatch::AllocateNear(module, enginepatch::AbsoluteJumpSize);
+    if (!stub) return "no memory near the module";
+
+    g_core = core;
+    g_workers = core->Workers();
+    enginepatch::WriteAbsoluteJump(stub, replacement);
+    Hook& hook = g_hooks[kind];
+    unsigned char* site = module + rva;
+    memcpy(hook.original, site, sizeof hook.original);
+    const enginepatch::Rel32Instruction jump = enginepatch::Rel32(0xE9, site, stub);
+    if (!enginepatch::WriteCode(site, jump.bytes, sizeof jump.bytes))
+    {
+        VirtualFree(stub, 0, MEM_RELEASE);      // nothing jumps to it yet
+        return "could not write the hook";
+    }
+    hook.site = site;
+    return nullptr;
+}
+
+const char* CheckPass(const unsigned char* module, const enginepatch::FunctionSite& pass, const enginepatch::FunctionSite& loop,
+                      const enginepatch::FunctionSite& worker, size_t call)
+{
+    if (!enginepatch::MatchesBuild(module, pass)) return "ParallelProcess differs from the known build (or is already hooked)";
+    if (!enginepatch::MatchesBuild(module, loop) || !enginepatch::MatchesBuild(module, worker)) return "the pass's loop or worker differs from the known build";
+    return enginepatch::CallsFunction(module, call, pass.rva) ? nullptr : "the caller of ParallelProcess is not where it was";
 }
 }   // namespace
 
-void RunPass(const G64Core& core, int workers, const Processor& processor, void** items, uint32_t count, int maxThreads)
+int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads)
 {
-    if (!count) return;
-    Pass pass{ &processor, items, count };
+    if (!count) return 0;
+    Pass pass{ &processor, static_cast<char*>(items), stride, count };
     const int jobs = std::max(0, std::min({ static_cast<int>(count) - 1, workers, maxThreads, MaxParticipants - 1 }));
     G64Counter done{};
     for (int i = 0; i < jobs; i++) core.Submit(RunShare, &pass, G64_FRAME, &done);
     RunShare(&pass);                        // the calling thread takes a share too
     core.Wait(&done, G64_FRAME);
-    g_passes++;
-    g_items += count;
-    g_jobs += static_cast<uint64_t>(jobs);
+    return jobs;
 }
 
 const char* CheckSites(const unsigned char* client)
@@ -88,37 +141,44 @@ const char* CheckSites(const unsigned char* client)
     return nullptr;
 }
 
+const char* CheckParticleSites(const unsigned char* client)
+{
+    return client ? CheckPass(client, ParticlePass, ParticleLoop, ParticleWorker, ParticleCall) : "client.dll is not loaded";
+}
+
+const char* CheckQuerySites(const unsigned char* server)
+{
+    return server ? CheckPass(server, QueryPass, QueryLoop, QueryWorker, QueryCall) : "server.dll is not loaded";
+}
+
 const char* Install(unsigned char* client, const G64Core* core)
 {
-    if (g_site) return "already installed";
+    if (g_hooks[Bones].site) return "already installed";
     if (const char* why = CheckSites(client)) return why;
-    if (!core || core->size < offsetof(G64Core, Wait) + sizeof core->Wait) return "the shared core has no job scheduler";
-    unsigned char* stub = enginepatch::AllocateNear(client, enginepatch::AbsoluteJumpSize);
-    if (!stub) return "no memory near client.dll";
-
-    g_core = core;
-    g_workers = core->Workers();
-    enginepatch::WriteAbsoluteJump(stub, reinterpret_cast<const void*>(&ParallelProcessHook));
-    unsigned char* site = client + ParallelProcess.rva;
-    memcpy(g_original, site, sizeof g_original);
-    unsigned char jmp[5] = { 0xE9 };
-    const int rel = static_cast<int>(stub - (site + sizeof jmp));
-    memcpy(jmp + 1, &rel, sizeof rel);
-    if (!enginepatch::WriteCode(site, jmp, sizeof jmp))
-    {
-        VirtualFree(stub, 0, MEM_RELEASE);      // nothing jumps to it yet
-        return "could not write the hook";
-    }
-    g_site = site;
-    return nullptr;
+    return InstallHook(client, core, Bones, ParallelProcess.rva, reinterpret_cast<const void*>(&ParallelProcessHook<Bones, 8>));
 }
 
-void Remove()
+const char* InstallParticles(unsigned char* client, const G64Core* core)
 {
-    if (!g_site) return;
-    enginepatch::WriteCode(g_site, g_original, sizeof g_original);
-    g_site = nullptr;
+    if (g_hooks[Particles].site) return "already installed";
+    if (const char* why = CheckParticleSites(client)) return why;
+    return InstallHook(client, core, Particles, ParticlePass.rva, reinterpret_cast<const void*>(&ParallelProcessHook<Particles, 16>));
 }
 
-Stats ReadStats() { return { g_passes, g_items, g_jobs }; }
+const char* InstallQueries(unsigned char* server, const G64Core* core)
+{
+    if (g_hooks[Queries].site) return "already installed";
+    if (const char* why = CheckQuerySites(server)) return why;
+    return InstallHook(server, core, Queries, QueryPass.rva, reinterpret_cast<const void*>(&ParallelProcessHook<Queries, 24>));
+}
+
+void Remove(PassKind kind)
+{
+    Hook& hook = g_hooks[kind];
+    if (!hook.site) return;
+    enginepatch::WriteCode(hook.site, hook.original, sizeof hook.original);
+    hook.site = nullptr;
+}
+
+Stats ReadStats(PassKind kind) { return g_hooks[kind].stats; }
 }

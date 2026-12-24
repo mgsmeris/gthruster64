@@ -801,15 +801,54 @@ static void InstallPassJobsOnce()   // game thread, between frames: no pass is r
 static void RemovePassJobs()   // game thread, between frames
 {
     if (!g_passJobsAt) return;
-    passjobs::Remove();
+    passjobs::Remove(passjobs::Bones);
     g_passJobsAt = nullptr;
 }
 static void LogPassJobs()
 {
     if (!g_passJobsAt) return;
-    const passjobs::Stats st = passjobs::ReadStats();
+    const passjobs::Stats st = passjobs::ReadStats(passjobs::Bones);
     if (st.passes) Log("pass jobs: %llu passes, %llu items, %llu jobs submitted",
                        static_cast<unsigned long long>(st.passes), static_cast<unsigned long long>(st.items), static_cast<unsigned long long>(st.jobs));
+}
+
+// The particle simulation and the server's query cache, as jobs too: the engine makes a kernel event per helper of each pass.
+static bool g_particleJobsOn, g_queryJobsOn;
+static void InstallParticleJobsOnce()   // game thread, between frames: neither pass is running
+{
+    static bool triedClient, triedServer;
+    if ((triedClient && triedServer) || !OptionOn("particle_jobs")) return;
+    const G64Core* core = g_core.load(std::memory_order_acquire);
+    if (auto cl = triedClient ? nullptr : reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll")))
+    {
+        triedClient = true;
+        const char* why = passjobs::InstallParticles(cl, core);
+        g_particleJobsOn = !why;
+        Log(why ? "particle jobs: not installed (%s)" : "particle jobs: the particle simulation runs as jobs of the shared scheduler", why);
+    }
+    if (auto sv = triedServer ? nullptr : reinterpret_cast<unsigned char*>(GetModuleHandleW(L"server.dll")))
+    {
+        triedServer = true;
+        const char* why = passjobs::InstallQueries(sv, core);
+        g_queryJobsOn = !why;
+        Log(why ? "query jobs: not installed (%s)" : "query jobs: the server's query cache is updated by jobs of the shared scheduler", why);
+    }
+}
+static void RemoveParticleJobs()   // game thread, between frames
+{
+    if (g_particleJobsOn) passjobs::Remove(passjobs::Particles);
+    if (g_queryJobsOn) passjobs::Remove(passjobs::Queries);
+    g_particleJobsOn = g_queryJobsOn = false;
+}
+static void LogParticleJobs()
+{
+    const struct { const char* name; bool on; passjobs::PassKind kind; } passes[] = { { "particle", g_particleJobsOn, passjobs::Particles }, { "query", g_queryJobsOn, passjobs::Queries } };
+    for (const auto& pass : passes)
+    {
+        const passjobs::Stats st = pass.on ? passjobs::ReadStats(pass.kind) : passjobs::Stats{};
+        if (st.passes) Log("%s jobs: %llu passes, %llu items, %llu jobs submitted", pass.name, static_cast<unsigned long long>(st.passes),
+                           static_cast<unsigned long long>(st.items), static_cast<unsigned long long>(st.jobs));
+    }
 }
 
 static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
@@ -2966,6 +3005,7 @@ static void RunTasks(lua_State* main)
         InstallGcWorkerOnce();
         InstallRenderWaitOnce();
         InstallPassJobsOnce();
+        InstallParticleJobsOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -2975,10 +3015,10 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
+    if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {

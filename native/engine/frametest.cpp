@@ -19,6 +19,7 @@
 #include <thread>
 #include <tuple>
 #include <string>
+#include <initializer_list>
 #include <vector>
 #include "frame.h"
 #include "passjobs.h"
@@ -222,10 +223,38 @@ static void TestPassSites()
     {
         Check(client[ParallelProcess] == 0xE9, "the function starts with a relative jump");
         Check(passjobs::Install(client, &core) != nullptr, "a second install is refused");
-        passjobs::Remove();
+        passjobs::Remove(passjobs::Bones);
         Check(!memcmp(client + ParallelProcess, original, sizeof original) && passjobs::CheckSites(client) == nullptr, "Remove restores the original bytes");
     }
     VirtualFree(client, 0, MEM_RELEASE);
+}
+
+// The two passes of particle_jobs: the known build is taken, any other refused, and the hook goes in and out.
+static void TestEventFreePass(const char* name, const wchar_t* file, const char* (*check)(const unsigned char*), const char* (*install)(unsigned char*, const G64Core*),
+                              passjobs::PassKind kind, size_t pass, std::initializer_list<size_t> dependsOn)
+{
+    printf("%s\n", name);
+    unsigned char* module = MapImage(GamePath(file).c_str());
+    Check(module != nullptr, "read from disk");
+    if (!module) return;
+    Check(check(module) == nullptr, "the known build is accepted");
+    for (size_t at : dependsOn)
+    {
+        module[at] ^= 0x10;
+        Check(check(module) != nullptr, "a changed byte is refused");
+        module[at] ^= 0x10;
+    }
+    DWORD old;
+    VirtualProtect(module, 0x1000, PAGE_EXECUTE_READWRITE, &old);
+    G64Core core{};
+    core.size = sizeof core; core.Workers = [] { return 2; };
+    core.Submit = [](G64JobFn, void*, G64Priority, G64Counter*) {}; core.Wait = [](G64Counter*, G64Priority) {};
+    const char* why = install(module, &core);
+    Check(!why && module[pass] == 0xE9, why ? why : "the function starts with a relative jump");
+    Check(install(module, &core) != nullptr, "a second install is refused");
+    passjobs::Remove(kind);
+    Check(check(module) == nullptr, "Remove restores the original bytes");
+    VirtualFree(module, 0, MEM_RELEASE);
 }
 
 static void TestDiagnosticGate()
@@ -361,9 +390,9 @@ static float FakeNegative(void*) { return 0.01f; }
 static void FakeBegin(void* c, float) { static_cast<FakeEngine*>(c)->events.push_back(FakeEngine::Begin); }
 static void FakeJob(void* c) { Spin(200); static_cast<FakeEngine*>(c)->jobsDone++; }
 // A bone pass: items run on the scheduler's workers and the game thread; the results are read after the join.
-static void FakePassWork(void** item)
+static void FakePassWork(void* item)
 {
-    auto e = static_cast<FakeEngine*>(*item);
+    auto e = *static_cast<FakeEngine**>(item);
     if (fakelua::g_inStep.load()) e->passOverlaps++;             // a collector step while a pass runs
     Spin(20);
     e->passItems++;
@@ -375,7 +404,7 @@ static void FakePass(FakeEngine* e)
     items.assign(e->passItemsPerFrame, e);
     const int before = e->passItems;
     static const passjobs::Processor processor{ FakePassWork, FakePassBegin, nullptr };
-    passjobs::RunPass(fakecore::Table(), 2, processor, items.data(), static_cast<uint32_t>(items.size()), 0x7FFFFFFF);
+    passjobs::RunPass(fakecore::Table(), 2, processor, items.data(), sizeof(void*), static_cast<uint32_t>(items.size()), 0x7FFFFFFF);
     e->passResultsComplete &= e->passItems - before == e->passItemsPerFrame;     // joined before the results are read
 }
 static void FakeStages(void* c, uint64_t frame, float)
@@ -537,13 +566,13 @@ static std::atomic<int> g_maxActive;
 static std::vector<std::atomic<int>>* g_counts;
 static thread_local bool t_inShare;      // between this thread's begin and end
 static std::atomic<int> g_outsideShare;  // items run by a thread that had not called begin
-static void Work(void** item)
+static void Work(void* item)
 {
     if (!t_inShare) g_outsideShare++;
     const int now = ++g_active;
     int seen = g_maxActive.load();
     while (now > seen && !g_maxActive.compare_exchange_weak(seen, now)) {}
-    (*g_counts)[reinterpret_cast<uintptr_t>(*item)]++;
+    (*g_counts)[*static_cast<const uintptr_t*>(item)]++;
     Spin(50);
     --g_active;
 }
@@ -563,7 +592,7 @@ static void TestPassJobs()
     for (int i = 0; i < Items; i++) items[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(i));
     const passjobs::Processor processor{ passtest::Work, passtest::Begin, passtest::End };
 
-    passjobs::RunPass(core, 2, processor, items.data(), Items, 0x7FFFFFFF);
+    passjobs::RunPass(core, 2, processor, items.data(), sizeof(void*), Items, 0x7FFFFFFF);
     bool once = true;
     for (auto& c : counts) once &= c == 1;
     Check(once, "every item ran exactly once, and all before RunPass returned");
@@ -574,32 +603,38 @@ static void TestPassJobs()
 
     // a scheduler with many workers: the model cache has four frame locks, so a pass uses four threads at most, the caller among them
     {
-        const uint64_t jobsBefore = passjobs::ReadStats().jobs;
         for (auto& c : counts) c = 0;
-        passjobs::RunPass(core, 12, processor, items.data(), Items, 0x7FFFFFFF);
+        const int jobs = passjobs::RunPass(core, 12, processor, items.data(), sizeof(void*), Items, 0x7FFFFFFF);
         bool all = true;
         for (auto& c : counts) all &= c == 1;
-        Check(all && passjobs::ReadStats().jobs - jobsBefore == 3, "twelve workers: three helper jobs and the caller, one item each time");
-        const uint64_t before2 = passjobs::ReadStats().jobs;
-        passjobs::RunPass(core, 12, processor, items.data(), 3, 0x7FFFFFFF);
-        Check(passjobs::ReadStats().jobs - before2 == 2, "three items: two helpers");
-        passjobs::RunPass(core, 12, processor, items.data(), 200, 2);
-        Check(passjobs::ReadStats().jobs - before2 == 4, "a thread limit of 2 means two helpers");
+        Check(all && jobs == 3, "twelve workers: three helper jobs and the caller, one item each time");
+        Check(passjobs::RunPass(core, 12, processor, items.data(), sizeof(void*), 3, 0x7FFFFFFF) == 2, "three items: two helpers");
+        Check(passjobs::RunPass(core, 12, processor, items.data(), sizeof(void*), 200, 2) == 2, "a thread limit of 2 means two helpers");
+        for (size_t stride : { size_t(16), size_t(24) })
+        {
+            for (auto& c : counts) c = 0;
+            std::vector<uintptr_t> wide(Items * stride / sizeof(uintptr_t), ~uintptr_t(0));
+            for (int i = 0; i < Items; i++) wide[i * stride / sizeof(uintptr_t)] = static_cast<uintptr_t>(i);
+            passjobs::RunPass(core, 3, processor, wide.data(), stride, Items, 0x7FFFFFFF);
+            bool each = true;
+            for (auto& c : counts) each &= c == 1;
+            Check(each, stride == 16 ? "items of 16 bytes: each ran once" : "items of 24 bytes: each ran once");
+        }
         for (auto& c : counts) c = 0;
     }
 
     passtest::g_maxActive = 0;
     for (auto& c : counts) c = 0;
-    passjobs::RunPass(core, 2, processor, items.data(), Items, 0);
+    passjobs::RunPass(core, 2, processor, items.data(), sizeof(void*), Items, 0);
     once = true;
     for (auto& c : counts) once &= c == 1;
     Check(once && passtest::g_maxActive <= 1, "a limit of 0 helpers runs the pass on the calling thread alone");
 
     for (auto& c : counts) c = 0;
-    passjobs::RunPass(core, 0, processor, items.data(), 1, 0x7FFFFFFF);
+    passjobs::RunPass(core, 0, processor, items.data(), sizeof(void*), 1, 0x7FFFFFFF);
     Check(counts[0] == 1, "a single item runs");
     const int begins = passtest::g_begins;
-    passjobs::RunPass(core, 2, processor, items.data(), 0, 0x7FFFFFFF);
+    passjobs::RunPass(core, 2, processor, items.data(), sizeof(void*), 0, 0x7FFFFFFF);
     Check(passtest::g_begins == begins, "no items: no callbacks");
     fakecore::Stop();
 }
@@ -608,6 +643,10 @@ int main()
 {
     TestEngineSites();
     TestPassSites();
+    TestEventFreePass("client.dll particle pass site", L"garrysmod\\bin\\win64\\client.dll", passjobs::CheckParticleSites, passjobs::InstallParticles, passjobs::Particles,
+                      0x297AC0, { 0x297AC0 + 549, 0x294070 + 20, 0x296880 + 100, 0x29935E + 1 });
+    TestEventFreePass("server.dll query pass site", L"garrysmod\\bin\\win64\\server.dll", passjobs::CheckQuerySites, passjobs::InstallQueries, passjobs::Queries,
+                      0x42B3D0, { 0x42B3D0 + 549, 0x42AE20 + 20, 0x42B280 + 100, 0x42B90D + 1 });
     TestDiagnosticGate();
     TestLimiterArithmetic();
     TestLoop();

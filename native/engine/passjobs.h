@@ -11,23 +11,31 @@
 // each thread's share, as in the engine's loop (client.dll rva 19BB00). A job never enters Lua
 // itself: the work function (the bone worker, bones.h) decides per entity, as it does on the
 // engine's threads.
+//
+// Two more instances of the same template are replaced by their own switch (particle_jobs). Each creates, sets and closes a kernel
+// event per helper job, which costs more than the work of a short list:
+//   client 297AC0  the particle manager's simulation (298FC0); items of 16 bytes: the effect, and whether only its box is wanted
+//   server 42B3D0  ProcessQueryCacheUpdate (42B600); items of 24 bytes: a range of buckets and a list of what was updated
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include "../core/g64core.h"
 
 namespace passjobs
 {
-// CParallelProcessor as the engine lays it out (offsets 0, 8, 10h). The items are 8-byte pointers.
+// CParallelProcessor as the engine lays it out (offsets 0, 8, 10h).
 struct Processor
 {
-    void (*work)(void** item);
+    void (*work)(void* item);
     void (*begin)();            // may be null
     void (*end)();              // may be null
 };
 
-// The replacement's contract, for any thread count: runs every item once.
-// workers: threads the scheduler has besides the caller.
-void RunPass(const G64Core& core, int workers, const Processor& processor, void** items, uint32_t count, int maxThreads);
+// The replacement's contract, for any thread count: runs every item once and returns how many helper jobs it submitted.
+// workers: threads the scheduler has besides the caller. stride: bytes from one item to the next.
+int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads);
+
+enum PassKind { Bones, Particles, Queries, PassKinds };
 
 struct Stats
 {
@@ -36,12 +44,16 @@ struct Stats
 
 // nullptr when the function is the known build, else why not.
 const char* CheckSites(const unsigned char* client);
+const char* CheckParticleSites(const unsigned char* client);
+const char* CheckQuerySites(const unsigned char* server);
 
 // Game thread, between frames. core must outlive the hook.
 const char* Install(unsigned char* client, const G64Core* core);
+const char* InstallParticles(unsigned char* client, const G64Core* core);
+const char* InstallQueries(unsigned char* server, const G64Core* core);
 
 // Game thread, between frames.
-void Remove();
+void Remove(PassKind kind);
 
-Stats ReadStats();
+Stats ReadStats(PassKind kind);
 }
