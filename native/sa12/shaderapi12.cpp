@@ -2737,8 +2737,8 @@ public:
     void PrepareRun()
     {
         Frame& fr = device->frame;
-        // the first draws of the scene may be the run's: its workers cannot change the targets
-        if (device->SceneScaleUndecided() && DrawsScene()) device->DecideSceneScale();
+        // The scene's resolution is not decided here: the run may change the projection before it draws, and interface drawn first
+        // would end a scene not begun. A worker that comes to the first scene draw cuts the run there (DrawMesh).
         auto* l = fr.List();
         UpdateTargets();
         const auto drawnInto = [this](const Texture& t)
@@ -4155,6 +4155,7 @@ extern "C" void Sa12DrawFarImpostors(const float view[16], const float projectio
     Renderer& r = s_dev.render;
     r.ReleaseHeld();
     if (s_api.rtColor != SHADER_RENDERTARGET_BACKBUFFER || s_api.rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) { r.AbandonImpostorShots(); return; }
+    if (count && s_dev.SceneScaleUndecided()) s_dev.DecideSceneScale();    // the pictures may be the first of the scene
     s_api.ApplySceneJitter();
     s_api.UpdateTargets();
     M4 v, p;

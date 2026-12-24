@@ -50,6 +50,7 @@ struct WorldTriangles {
 // matrix, the whole screen, no stencil, clip plane or depth override. What the material shows through is the receiver's to judge.
 class WorldTriangleSink {
 public:
+    virtual bool wantsTriangles() const = 0;    // asked before a draw is looked at
     virtual void worldTriangles(const QueuedRenderContext& context, const WorldTriangles& triangles) = 0;
 
 protected:

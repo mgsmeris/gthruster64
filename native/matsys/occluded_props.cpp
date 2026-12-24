@@ -62,6 +62,8 @@ void OccludedProps::markCapture(FrameBuffer& buffer, const QueuedRenderContext& 
     mark->sceneView = context.sceneViewInFrame();
 }
 
+bool OccludedProps::enabled() { return SoftwareOcclusion::enabled() || Sa12OccludedProps(); }
+
 bool OccludedProps::hidden(const QueuedRenderContext& context, uint64_t frame, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4],
                            bool modelPass) {
     const bool software = SoftwareOcclusion::enabled(), captures = Sa12OccludedProps();

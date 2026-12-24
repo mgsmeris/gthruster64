@@ -913,7 +913,7 @@ public:
         b.indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
         if (impostorShots.Open() && !fixedFunction && ps && n > 0 && nrt == 1 && Groupable(s))
             if (ID3D12PipelineState* atlasPso = samples == 1 ? pso : ImpostorPipeline(key, s, vs, ps, *L, tt, st.cullCW, rtf[0], dsf))
-                impostorShots.Take(b, atlasPso, srgbTarget, s.alphaWrite, lists, n);
+                impostorShots.Take(b, atlasPso, srgbTarget, st.rt ? st.rt->scaleX : 1.0f, st.rt ? st.rt->scaleY : 1.0f, s.alphaWrite, lists, n);
 
         // a static prop's model pass: held, to be drawn with the others of its group as one instanced draw
         if (grouping && instancing && !fixedFunction && ps && st.rt && n > 0 && b.indexed && topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST && Groupable(s)
@@ -1144,7 +1144,7 @@ private:
             {
                 const ImpostorShots::Shot& shot = impostorShots.shots[i];
                 DrawBindings b = shot.bindings;
-                impostors.Aim(b, shot.srgb, p.capture);
+                impostors.Aim(b, shot, p.capture);
                 Record(b, impostorShots.prims.data() + shot.firstPrim, int(shot.primCount));
                 draws++;
             }

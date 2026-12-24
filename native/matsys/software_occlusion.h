@@ -60,6 +60,7 @@ private:
         uint64_t waitNanoseconds = 0, gridNanoseconds = 0;
     };
 
+    bool wantsTriangles() const override { return enabled(); }
     void worldTriangles(const QueuedRenderContext& context, const WorldTriangles& triangles) override;
     bool sameView(const QueuedRenderContext& context) const;
     static void makeGrid(void* self);

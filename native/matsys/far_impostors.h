@@ -43,6 +43,8 @@ public:
 
     // Starts a static prop's model pass. True: it is drawn as its picture and needs no slot. False: the caller draws the model, takes
     // slotCapture for its slot, and calls endProp.
+    // Whether pictures are on and their atlas is made: drawProp answers false otherwise.
+    static bool ready();
     bool drawProp(RenderQueue& queue, QueuedRenderContext& context, const sr::PropPicture& prop);
     void endProp() { propOpen_ = false; }
     bool propOpen() const { return propOpen_; }

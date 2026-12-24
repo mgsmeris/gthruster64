@@ -26,6 +26,8 @@ public:
     const occlusion::Pyramid& pyramid() const { return pyramid_; }
     // The grid of the frame's own world (shaderapi_software_occlusion), asked before the captures (the tests' view).
     SoftwareOcclusion& software() { return software_; }
+    // Whether an occlusion option is on: hidden() answers false without one.
+    static bool enabled();
     // Whether the static prop is hidden in the view `context` records now; `modelPass` counts it.
     bool hidden(const QueuedRenderContext& context, uint64_t frame, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass);
 

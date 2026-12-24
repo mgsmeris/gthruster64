@@ -308,6 +308,7 @@ std::string stateOf(g64ms::IMaterial* material) {
 struct SettingChange {
     const char* what;
     void (*change)(MaterialSystem_Config_t& config);
+    bool atOnce = false;    // every material changes within the call, which has no budget
 };
 
 void toggle(MaterialSystem_Config_t& config, unsigned flag) { config.SetFlag(flag, (config.m_Flags & flag) == 0); }
@@ -317,7 +318,7 @@ const SettingChange kSettingChanges[] = {
     {"texture detail (mat_picmip +2)", [](MaterialSystem_Config_t& c) { c.skipMipLevels += 2; }},
     {"filtering mode (mat_forceaniso 16)", [](MaterialSystem_Config_t& c) { c.m_nForceAnisotropicLevel = 16; }},
     {"filtering mode (mat_trilinear)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_FORCE_TRILINEAR); }},
-    {"HDR (mat_hdr_level)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_ENABLE_HDR); }},
+    {"HDR (mat_hdr_level)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_ENABLE_HDR); }, true},
     {"shader detail (mat_reducefillrate)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_REDUCE_FILLRATE); }},
     {"specularity (mat_specular)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_DISABLE_SPECULAR); }},
     {"bump mapping (mat_bumpmap)", [](MaterialSystem_Config_t& c) { toggle(c, MATSYS_VIDCFG_FLAGS_DISABLE_BUMPMAP); }},
@@ -840,7 +841,7 @@ int main(int argc, char** argv) {
             timeChange(before, backMs, frameBackMs);
             std::printf("  %-40s %10.1f %12.1f %10.1f %12.1f\n", setting.what, callMs, frameAfterMs, backMs, frameBackMs);
             const double worst = (std::max)((std::max)(callMs, backMs), (std::max)(frameAfterMs, frameBackMs) - frameMs);
-            check(worst <= kChangeBudgetMs, setting.what, "holds the game thread " + std::to_string(static_cast<int>(worst)) + " ms at most");
+            if (!setting.atOnce) check(worst <= kChangeBudgetMs, setting.what, "holds the game thread " + std::to_string(static_cast<int>(worst)) + " ms at most");
         }
         if (sample) {
             const RestreamWait wait = waitForWidth(sampleWidth);

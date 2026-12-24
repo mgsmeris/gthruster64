@@ -348,7 +348,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
 
     if (drawDirect(info, bones, flags)) return;
     if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
-        entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights))
+        services_->front->culls() && entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights))
         return;
 
     // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own, STUDIORENDER_DRAW_WIREFRAME with the
@@ -415,9 +415,9 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const bool farView = services_->farView && services_->farView();
     if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
-    if (!(flags & kDrawShadowPassMask) && hiddenByOccluders(info, modelToWorld, args.passes)) return;
+    if (!(flags & kDrawShadowPassMask) && services_->front->culls() && hiddenByOccluders(info, modelToWorld, args.passes)) return;
     PropPicture picture;
-    const bool mayBePicture = farView && args.passes == kPassModel && pictureOf(info, modelToWorld, flags, &picture);
+    const bool mayBePicture = farView && args.passes == kPassModel && services_->front->drawsPictures() && pictureOf(info, modelToWorld, flags, &picture);
     if (mayBePicture && services_->front->drawPropPicture(picture)) return;
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     args.groupable = true;

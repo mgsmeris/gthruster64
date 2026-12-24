@@ -48,6 +48,8 @@ public:
     bool drawsPastDepth(void* material) override;
     bool drawPropPicture(const sr::PropPicture& prop) override;
     void endPropPicture() override;
+    bool culls() override { return OccludedProps::enabled(); }
+    bool drawsPictures() override { return FarImpostors::ready(); }
     void* allocFrameData(size_t bytes, size_t alignment) override;
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;

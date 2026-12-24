@@ -76,6 +76,7 @@ public:
     {
         DrawBindings bindings;                  // as drawn, with the pipeline for the atlas
         bool srgb;                              // drawn through the target's sRGB view
+        float scaleX, scaleY;                   // of the small scene the bindings are for (render_scale.h); 1 at full size
         uint32_t firstPrim, primCount;
     };
     struct Picture
@@ -100,11 +101,11 @@ public:
     }
     // A pass of the prop starts drawing; one that does not reach Take leaves the picture incomplete.
     void ExpectPass() { passes++; }
-    void Take(const DrawBindings& b, ID3D12PipelineState* pso, bool srgb, bool alphaWrite, const CPrimList* lists, int n)
+    void Take(const DrawBindings& b, ID3D12PipelineState* pso, bool srgb, float scaleX, float scaleY, bool alphaWrite, const CPrimList* lists, int n)
     {
         Picture& p = pictures.back();
         p.alphaWritten = p.alphaWritten || alphaWrite;
-        shots.push_back({ b, srgb, uint32_t(prims.size()), uint32_t(n) });
+        shots.push_back({ b, srgb, scaleX, scaleY, uint32_t(prims.size()), uint32_t(n) });
         shots.back().bindings.pso = pso;
         prims.insert(prims.end(), lists, lists + n);
         p.shotCount++;
@@ -200,9 +201,12 @@ public:
         const D3D12_RECT r = Rect(c);
         l->ClearDepthStencilView(made->dsv, D3D12_CLEAR_FLAG_DEPTH, FarDepth(), 0, 1, &r);
     }
-    // The bindings of a prop's draw turned to its tile.
-    void Aim(DrawBindings& b, bool srgb, const impostor::Capture& c) const
+    // The bindings of a prop's draw turned to its tile. The capture's place is in pixels of the full size, whatever the scene is drawn at.
+    void Aim(DrawBindings& b, const ImpostorShots::Shot& shot, const impostor::Capture& c) const
     {
+        const bool srgb = shot.srgb;
+        b.viewport.TopLeftX /= shot.scaleX; b.viewport.Width /= shot.scaleX;
+        b.viewport.TopLeftY /= shot.scaleY; b.viewport.Height /= shot.scaleY;
         constexpr float Scale = float(impostor::TexelsPerPixel);
         const D3D12_RECT r = Rect(c);
         b.setsTargets = true;
@@ -262,8 +266,8 @@ public:
         l->SetGraphicsRoot32BitConstants(RootConstants, sizeof c / 4, &c, 0);
         l->SetGraphicsRootDescriptorTable(RootAtlas, heap->GetGPUDescriptorHandleForHeapStart());
         l->OMSetRenderTargets(1, &targets.rtvSrgb, FALSE, &targets.dsv);
-        const D3D12_VIEWPORT vp{ 0, 0, camera.width, camera.height, 0, 1 };
-        const D3D12_RECT sc{ 0, 0, LONG(camera.width), LONG(camera.height) };
+        const D3D12_VIEWPORT vp{ 0, 0, camera.width * targets.scaleX, camera.height * targets.scaleY, 0, 1 };
+        const D3D12_RECT sc{ 0, 0, LONG(ceilf(vp.Width)), LONG(ceilf(vp.Height)) };
         l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         UINT draws = 0;

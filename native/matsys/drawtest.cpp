@@ -55,6 +55,8 @@ extern "C" void Sa12GroupDraws(bool on);
 extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances);
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
 extern "C" void Sa12SetOccludedProps(bool on);
+extern "C" void Sa12SetRenderScale(int percent);
+extern "C" void Sa12RenderScaleStats(uint64_t* scenes, uint64_t* depthPasses, uint32_t* width, uint32_t* height);
 extern "C" void Sa12SetSoftwareOcclusion(bool on);
 extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
 extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
@@ -1654,6 +1656,49 @@ int main(int argc, char** argv) {
                 check(failed * 20 <= taken, "no picture failed but those asked for before their pipelines were made", std::to_string(failed));
                 const int impostorValidation = Sa12DebugErrors(first, sizeof first);
                 check(impostorValidation == 0, "D3D12 validation layer: no errors from the impostors", impostorValidation ? first : "");
+            }
+
+            // 6i. the same field with the scene drawn small (docs/render-scale.md): recorded on workers, with props as instances and with
+            // far props as pictures.
+            std::printf("render scale with parallel runs\n");
+            {
+                using farimpostortest::Test;
+                Test test({executor, context, stack->services(), queries, toneMapping, *device, propMaterials, *scene[0].material, backWidth, backHeight, statsDraws});
+                uint64_t scenesBefore = 0, scenes = 0, depthPasses = 0;
+                uint32_t scaledWidth = 0, scaledHeight = 0;
+                Sa12RenderScaleStats(&scenesBefore, &depthPasses, &scaledWidth, &scaledHeight);
+                Sa12SetRenderScale(67);
+                for (int i = 0; i < 3; ++i) device->Present();
+                test.run(Test::Draw::Models, nullptr);      // the small scene's pipelines are made
+                const std::vector<farimpostortest::Frame> models = test.run(Test::Draw::Models, nullptr);
+                const std::vector<farimpostortest::Frame> walls = test.run(Test::Draw::WallOnly, nullptr);
+                Sa12RenderScaleStats(&scenes, &depthPasses, &scaledWidth, &scaledHeight);
+                check(scenes >= scenesBefore + models.size(), "the scenes are drawn small", std::to_string(scenes - scenesBefore) + " scenes");
+                for (const bool instanced : {false, true}) {
+                    Sa12SetInstancing(instanced);
+                    device->Present();
+                    test.run(Test::Draw::Models, parallel.get());
+                    const ParallelDraws::Totals before = parallel->totals();
+                    const std::vector<farimpostortest::Frame> onWorkers = test.run(Test::Draw::Models, parallel.get());
+                    const ParallelDraws::Totals now = parallel->totals();
+                    size_t bytes = 0;
+                    for (size_t f = 0; f < models.size(); ++f)
+                        for (size_t i = 0; i < models[f].pixels.size(); ++i) bytes += models[f].pixels[i] != onWorkers[f].pixels[i];
+                    const std::string label = instanced ? " (instanced)" : "";
+                    check(now.runs > before.runs, ("the small scene is recorded on the workers" + label).c_str(), std::to_string(now.runs - before.runs) + " runs");
+                    check(bytes == 0, ("the small scene's pixels from the workers equal the render thread's" + label).c_str(), std::to_string(bytes) + " bytes differ");
+                }
+                const std::vector<farimpostortest::Frame> pictures = test.run(Test::Draw::Pictures, parallel.get());
+                for (const size_t f : {size_t(Test::kStandFrames - 1), size_t(Test::kStandFrames + Test::kTurnFrames - 1), models.size() - 1}) {
+                    const farimpostortest::Picture p = Test::compare(walls[f], models[f], pictures[f]);
+                    std::printf("    frame %zu: %d pictures, mean difference %.2f of 255, colour drift %.2f, coverage %.3f\n", f, pictures[f].pictures, p.meanDifference, p.colourDrift, p.coverage);
+                    check(p.meanDifference <= 8.0 && p.colourDrift <= 2.5 && std::fabs(p.coverage - 1.0) <= 0.04, "the pictures look like the models in a small scene");
+                }
+                Sa12SetInstancing(false);
+                Sa12SetRenderScale(100);
+                device->Present();
+                const int scaleValidation = Sa12DebugErrors(first, sizeof first);
+                check(scaleValidation == 0, "D3D12 validation layer: no errors from the small scenes", scaleValidation ? first : "");
             }
 
             parallel.reset();

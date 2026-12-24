@@ -987,7 +987,7 @@ void QueuedRenderContext::tallyDynamic(bool again, int indices, size_t vertexByt
 // The engine draws the world's surfaces as triangle lists it writes each view over the vertices of static meshes. An additive
 // flashlight pass over them, a mirrored cull and everything that keeps a pixel from being written are left out.
 void QueuedRenderContext::offerWorldTriangles(QueuedMesh& mesh, int firstIndex, int indexCount) {
-    if (!worldTriangleSink_ || mesh.primitive() != MATERIAL_TRIANGLES || !mesh.vertexOverride()) return;
+    if (!worldTriangleSink_ || !worldTriangleSink_->wantsTriangles() || mesh.primitive() != MATERIAL_TRIANGLES || !mesh.vertexOverride()) return;
     if (flashlightMode_ || depthOverridden_ || scissorEnabled_ || cullMode_ != MATERIAL_CULLMODE_CCW || numBones_ != 0) return;
     if (!recordsSceneView() || !modelMatrixIsIdentity()) return;
     auto* vertices = reinterpret_cast<QueuedMesh*>(mesh.vertexOverride());

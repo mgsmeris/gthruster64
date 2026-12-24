@@ -82,11 +82,13 @@ void ImpostorTiles::give(uint32_t tile, int tileClass) {
 
 // ---- FarImpostors
 
+bool FarImpostors::ready() { return Sa12FarImpostorsReady(); }
+
 bool FarImpostors::drawProp(RenderQueue& queue, QueuedRenderContext& context, const sr::PropPicture& prop) {
     propOpen_ = false;
     prop_ = nullptr;
     capture_ = {};
-    if (!Sa12FarImpostorsReady() || !context.recordsSceneView()) return false;
+    if (!ready() || !context.recordsSceneView()) return false;
     propOpen_ = true;
     queue_ = &queue;
     if (queue.frameNumber() != frame_) beginFrame(queue.frameNumber());

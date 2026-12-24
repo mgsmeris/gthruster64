@@ -183,7 +183,9 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
     if (std::memcmp(&config, &previous, sizeof config) == 0) return false;
     const MaterialSystem_Config_t drawn = config_;
     // While a change of the shader configuration is under way, the shaders keep the configuration their materials were made for.
-    const bool spreadRebuild = live() && !forceUpdate && (rebuildingConfig_ || materialsDiffer(previous, config));
+    // The renderer's own HDR state (light map scale, tone curve) and shader level switch at once, so the materials do too.
+    const bool rebuildAtOnce = !forceUpdate && (config.HDREnabled() != drawn.HDREnabled() || config.dxSupportLevel != drawn.dxSupportLevel);
+    const bool spreadRebuild = live() && !forceUpdate && !rebuildAtOnce && (rebuildingConfig_ || materialsDiffer(previous, config));
     showConfig(spreadRebuild ? withShaderFieldsOf(config, drawn) : config);
     if (rebuildingConfig_) rebuildingConfig_ = config;
     const bool redownloadLightmaps = forceUpdate || previous.bAllowCheats != config.bAllowCheats;
@@ -201,7 +203,7 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
     }
 
     const bool reloadTextures = forceUpdate || texturesDiffer(previous, config);
-    const bool rebuildMaterials = forceUpdate || materialsDiffer(previous, config);
+    const bool rebuildMaterials = forceUpdate || rebuildAtOnce || materialsDiffer(previous, config);
     if (!reloadTextures && !rebuildMaterials) return redownloadLightmaps;
 
     // The recorded frames read textures and material state, so they finish before either changes.
@@ -211,7 +213,7 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
         live()->textures().setPicmip(config.skipMipLevels);
         ReloadTextures();
     }
-    if (forceUpdate) {
+    if (forceUpdate || rebuildAtOnce) {
         UncacheAllMaterials();
         CacheUsedMaterials();
     } else if (rebuildMaterials) {
