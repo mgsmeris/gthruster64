@@ -589,7 +589,9 @@ inline bool WriteOptions(const std::wstring& file, const std::vector<Option>& op
         {
             std::string k = l.substr(0, e);
             if (done[k]) continue;
-            out += k + "=" + (want[k] ? "1" : "0") + "\n";
+            // a step of a setting with more than two (gfx_view_distance=6) reads as off, and stays when it is to be off
+            const bool step = e + 2 == l.size() && l[e + 1] > '1' && l[e + 1] <= '9';
+            out += step && !want[k] ? l + "\n" : k + "=" + (want[k] ? "1" : "0") + "\n";
             done[k] = true;
             continue;
         }
@@ -793,14 +795,18 @@ inline void MergeOptions(const std::wstring& fromPackage, const std::wstring& us
 {
     if (!Exists(user)) { CopyOver(fromPackage, user); return; }
     auto mine = ReadOptions(user);
-    bool added = false;
+    std::vector<std::string> added;
     for (auto& o : ReadOptions(fromPackage))
     {
         bool have = false;
         for (auto& m : mine) have |= m.key == o.key;
-        if (!have) { mine.push_back(o); added = true; }
+        if (!have) { mine.push_back(o); added.push_back(o.key); }
     }
-    if (added) WriteOptions(user, mine);
+    if (added.empty()) return;
+    WriteOptions(user, mine);
+    // a new option with a value of its own (gfx_render_scale=100) comes with it, not as on or off
+    for (const std::string& key : added)
+        if (const std::string value = ReadOptionValue(fromPackage, key); value.size() > 1) WriteOptionValue(user, key, value);
 }
 
 // ---------------------------------------------------------------- the overlay (gthruster64.exe)

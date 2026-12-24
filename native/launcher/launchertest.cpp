@@ -205,6 +205,18 @@ int main()
         Check(layerOff && dx12Off, "Use recommended + Save on a file with both renderers on");
     }
 
+    // ---- an update adds its new options with their values and leaves the user's own alone
+    {
+        const std::wstring package = Join(tmp, L"package-options.txt"), user = Join(tmp, L"user-options.txt");
+        WriteAll(package, "lua_vm=0\ngfx_view_distance=0\ngfx_render_scale=100\nshaderapi_d3d12=1\n");
+        WriteAll(user, "lua_vm=1\ngfx_view_distance=6\ngfx_aa_method=taa\n");
+        MergeOptions(package, user);
+        Check(ReadOptionValue(user, "gfx_view_distance") == "6" && ReadOptionValue(user, "gfx_aa_method") == "taa" && ReadOptionValue(user, "lua_vm") == "1",
+              "update: the user's values stay", ReadOptionValue(user, "gfx_view_distance"));
+        Check(ReadOptionValue(user, "gfx_render_scale") == "100" && ReadOptionValue(user, "shaderapi_d3d12") == "1",
+              "update: a new option keeps the shipped value", ReadOptionValue(user, "gfx_render_scale"));
+    }
+
     // ---- every switch in the shipped file can be turned off from Settings: it is on the screen,
     // retired, or works only under a switch that is. Saving all off leaves nothing on by itself.
     {
