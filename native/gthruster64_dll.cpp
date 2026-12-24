@@ -48,6 +48,7 @@
 #include "fullbatches.h"
 #include "propdraw.h"
 #include "translucency.h"
+#include "voxelbits.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
@@ -2424,6 +2425,34 @@ static void LogSpawnMenu()
     }
 }
 
+// The spatial partition (voxelbits.h): boxes and rays pass over empty cells without searching for each.
+static bool g_voxelBitsOn;
+
+static void InstallVoxelBitsOnce()   // game thread, between frames
+{
+    static bool tried;
+    static unsigned char* mem;
+    if (tried || !OptionOn("voxel_bitmap")) return;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? voxelbits::Check(en) : "engine.dll not loaded";
+    if (!why && !mem) mem = AllocNear(en, voxelbits::StubSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why) why = voxelbits::Hook(en, mem);
+    if (why == voxelbits::Busy) return;   // called from inside a query: the next call installs it
+    tried = true;
+    if (why) { Log("spatial partition: not rewritten (%s)", why); return; }
+    g_voxelBitsOn = true;
+    Log("spatial partition: a bitmap of the occupied cells, boxes and rays skip the empty ones");
+}
+
+static void RemoveVoxelBits()   // game thread, between frames
+{
+    if (!g_voxelBitsOn) return;
+    const char* why = voxelbits::Unhook();
+    if (why) Log("spatial partition: not removed (%s)", why);
+    g_voxelBitsOn = why == voxelbits::Busy;
+}
+
 // The translucency of an entity (translucency.h): its materials' proxies run without a bind of each material.
 static unsigned char* g_translucencyAt;   // engine base while installed
 
@@ -3022,6 +3051,7 @@ static void RunTasks(lua_State* main)
         InstallGlyphLookupOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
+        InstallVoxelBitsOnce();
         InstallTranslucencyOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
@@ -3051,7 +3081,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3091,6 +3121,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallGlyphLookupOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
+        InstallVoxelBitsOnce();
         InstallTranslucencyOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
