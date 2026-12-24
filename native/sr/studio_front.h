@@ -91,6 +91,12 @@ public:
     EyeGlint* eyeGlint() { return glint_.get(); }
     StudioCvars& cvars() { return cvars_; }
 
+    // The static prop pass of propdraw.h (prop_pass.h): the pass asks propHidden first, then draws without the question.
+    void beginPropPass() { services_->front->beginPropPass(); }
+    void endPropPass() { services_->front->endPropPass(); }
+    bool propHidden(const void* hardwareData, const Matrix3x4& modelToWorld) const;
+    void drawVisibleProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags);
+
     bool Connect(CreateInterfaceFn factory) override;
     void Disconnect() override;
     void* QueryInterface(const char* interfaceName) override;
@@ -160,9 +166,9 @@ private:
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
     void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
-    void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes);
+    void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden = true);
     bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t* passes, int* lod) const;
-    bool hiddenByOccluders(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t passes) const;
+    bool hiddenByOccluders(const void* hardwareData, const Matrix3x4& modelToWorld, uint32_t passes) const;
     bool entityHiddenByOccluders(const DrawModelInfo& info, const BoneMatrix* bones, const float* flexWeights, const float* flexDelayedWeights) const;
     bool drawsPastDepth(const HardwareModel& model) const;
     bool staticPropDrawsPastDepth(HardwareModel* model) const;

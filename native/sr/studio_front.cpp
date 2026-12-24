@@ -404,7 +404,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     }
 }
 
-void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes) {
+void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden) {
     StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
     if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods) return;
     DrawModelInfo& mutableInfo = const_cast<DrawModelInfo&>(info);
@@ -415,7 +415,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const bool farView = services_->farView && services_->farView();
     if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
-    if (!(flags & kDrawShadowPassMask) && services_->front->culls() && hiddenByOccluders(info, modelToWorld, args.passes)) return;
+    if (mayBeHidden && !(flags & kDrawShadowPassMask) && services_->front->culls() && hiddenByOccluders(info.hardwareData, modelToWorld, args.passes)) return;
     PropPicture picture;
     const bool mayBePicture = farView && args.passes == kPassModel && services_->front->drawsPictures() && pictureOf(info, modelToWorld, flags, &picture);
     if (mayBePicture && services_->front->drawPropPicture(picture)) return;
@@ -475,8 +475,8 @@ bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4&
 // shaderapi_occluded_props and shaderapi_software_occlusion (docs/hiz-occlusion.md, docs/software-occlusion.md): the prop lies
 // behind the world in the main view. Its model, decal and shadow calls all come here; only the model's is counted. The box tested
 // is the mesh's own: a workshop model's view box and hull may both be too small for it.
-bool StudioRenderFront::hiddenByOccluders(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t passes) const {
-    HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
+bool StudioRenderFront::hiddenByOccluders(const void* hardwareData, const Matrix3x4& modelToWorld, uint32_t passes) const {
+    HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
     if (!model || model->numBones > 1 || model->meshHigh.x < model->meshLow.x) return false;    // the call has one matrix only
     const float low[3] = {model->meshLow.x, model->meshLow.y, model->meshLow.z}, high[3] = {model->meshHigh.x, model->meshHigh.y, model->meshHigh.z};
     return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0) && !staticPropDrawsPastDepth(model);
@@ -541,6 +541,14 @@ bool StudioRenderFront::staticPropDrawsPastDepth(HardwareModel* model) const {
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
     drawStaticProp(info, modelToWorld, flags, passesFor(info, flags));
+}
+
+bool StudioRenderFront::propHidden(const void* hardwareData, const Matrix3x4& modelToWorld) const {
+    return services_->front->culls() && hiddenByOccluders(hardwareData, modelToWorld, kPassModel);
+}
+
+void StudioRenderFront::drawVisibleProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
+    drawStaticProp(info, modelToWorld, flags, passesFor(info, flags), false);
 }
 
 void StudioRenderFront::DrawStaticPropDecals(const DrawModelInfo& info, const Matrix3x4& modelToWorld) {

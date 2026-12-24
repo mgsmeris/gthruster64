@@ -19,6 +19,8 @@ trace_results=1
 light_styles=1
 # full_batches: the world and decal passes draw a full batch list and go on, instead of leaving out the rest
 full_batches=1
+# prop_pass: the loop over static props drops the hidden ones first and looks up each model and its lighting once
+prop_pass=1
 disp_shadows=1
 material_cache=1
 # vgui_glyph_lookup: text drawing finds each character's width and glyph in the font caches with an inline tree search

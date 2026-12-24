@@ -48,6 +48,8 @@ public:
     bool drawsPastDepth(void* material) override;
     bool drawPropPicture(const sr::PropPicture& prop) override;
     void endPropPicture() override;
+    void beginPropPass() override;
+    void endPropPass() override;
     bool culls() override { return OccludedProps::enabled(); }
     bool drawsPictures() override { return FarImpostors::ready(); }
     void* allocFrameData(size_t bytes, size_t alignment) override;
@@ -116,6 +118,8 @@ private:
     std::vector<std::vector<BindRecord*>> spareBindLists_;
     std::vector<std::unique_ptr<Slot>> spareSlots_;   // game thread: slots the render thread has run, with the memory of their recordings
     BindRecord* takeRecord(Material* material, VarBlock* block);
+    uint64_t propPass_ = 0;                     // game thread: counts the passes over static props
+    bool inPropPass_ = false;
     void giveBack(Slot& slot);
 
     // The bind of the slot being replayed and the variables it overrides, as copies for one bind: one set per thread of a parallel

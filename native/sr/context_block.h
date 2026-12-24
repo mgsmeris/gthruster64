@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <new>
 
 namespace sr {
@@ -85,7 +86,10 @@ struct ContextBlock {
 // The game thread's mutable copy. snapshot() returns the block of the current state, allocating a new one only after a change.
 class StudioContext {
 public:
-    void setColorModulation(const float rgb[3]) { block_.color[0] = rgb[0]; block_.color[1] = rgb[1]; block_.color[2] = rgb[2]; dirty_ = true; }
+    void setColorModulation(const float rgb[3]) {
+        if (std::memcmp(block_.color, rgb, sizeof block_.color) == 0) return;   // the same for most props: no new block for them
+        block_.color[0] = rgb[0]; block_.color[1] = rgb[1]; block_.color[2] = rgb[2]; dirty_ = true;
+    }
     void setAlphaModulation(float alpha) { block_.alpha = alpha; dirty_ = true; }
     OverrideState& editOverrides() { dirty_ = true; return block_.overrides; }
     LightingState& editLighting() { dirty_ = true; return block_.lighting; }

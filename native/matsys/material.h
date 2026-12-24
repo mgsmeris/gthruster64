@@ -137,6 +137,11 @@ public:
     // Game thread only: the frame this material was last kept alive for, and the vars snapshot made for its last bind.
     uint64_t lastQueuedFrame() const { return lastQueuedFrame_; }
     void setLastQueuedFrame(uint64_t frame) { lastQueuedFrame_ = frame; }
+    // Game thread only: what the first bind of this material in a pass over static props found out (StudioServices::prepareBind).
+    struct PassBind {
+        uint64_t pass = 0;
+        Material* drawn = nullptr;   // the material itself, or its page
+    } passBind;
     VarBlock* publishedVars() const { return publishedVars_; }
     uint32_t publishedChangeId() const { return publishedChangeId_; }
     // Takes the caller's reference on `block` and gives back the one held for the block before.

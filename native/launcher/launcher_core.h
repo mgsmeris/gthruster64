@@ -679,6 +679,7 @@ inline const std::vector<Feature>& Features()
         { "physics_isqrt", {}, L"Faster physics math", L"same results, less time", Group::Game, true },
         { "ik_lock_check", {}, L"Player model crash fix", L"for models a server's addon broke", Group::Game, true },
         { "full_batches", {}, L"Complete world and decals", L"nothing left out in views with many surfaces", Group::Game, true },
+        { "prop_pass", {}, L"Faster static props", L"no work for props hidden behind buildings", Group::Game, true },
         { "model_refresh", {}, L"Lighter addon mounts", L"only models that changed are reloaded; untested", Group::Game, false },
 
         { "diag_jit", { "diag_file_opens", "shadow_stats" }, L"Extra log reports", L"JIT, file and shadow statistics; slows the game", Group::Reports, false },

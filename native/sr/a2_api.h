@@ -164,6 +164,10 @@ public:
     // model, which the front may take a picture of, and calls endPropPicture.
     virtual bool drawPropPicture(const PropPicture& prop) { (void)prop; return false; }
     virtual void endPropPicture() {}
+    // Game thread: the binds between the two are those of one pass over static props. What a material without proxies needs before a
+    // bind (its load, its shader) is asked once in it.
+    virtual void beginPropPass() {}
+    virtual void endPropPass() {}
     // Whether staticPropHidden and drawPropPicture can answer true at all now: what they are asked costs the caller something to find.
     virtual bool culls() { return true; }
     virtual bool drawsPictures() { return true; }

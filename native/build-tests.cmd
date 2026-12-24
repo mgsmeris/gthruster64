@@ -24,6 +24,7 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ telemetrytest.cpp /Feobj\telemet
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ profilertest.cpp /Feobj\profilertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Icore /Foobj\ core\coretest.cpp /Feobj\coretest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ farviewtest.cpp sr\lod.cpp /Feobj\farviewtest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ propdrawtest.cpp /Feobj\propdrawtest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ videooptionstest.cpp /Feobj\videooptionstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ engine\frametest.cpp engine\frame.cpp engine\renderwait.cpp engine\passjobs.cpp /Feobj\engineframetest.exe synchronization.lib || exit /b 1
 cl /nologo /LD /MT /DFAKE_WHICH=1 /Foobj\redirectfake1.obj redirectfake.cpp /Feobj\redirectfake-stock.dll >nul || exit /b 1

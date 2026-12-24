@@ -44,6 +44,7 @@
 #include "ikguard.h"
 #include "farview.h"
 #include "fullbatches.h"
+#include "propdraw.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
@@ -2339,6 +2340,57 @@ static void RemoveFullBatches()
     g_fullBatchesAt = nullptr;
 }
 
+// The static prop loop (propdraw.h). It draws through our studiorender.dll, so it is left alone when the game runs with its own.
+static unsigned char* g_propDrawAt;   // engine base while installed
+
+static void InstallPropDrawOnce()   // game thread, between frames: no prop is being drawn
+{
+    static bool tried;
+    if (tried || !OptionOn("prop_pass")) return;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    void* studio = nullptr;
+    if (en) memcpy(&studio, en + propdraw::RvaStudioRender, sizeof studio);
+    if (en && !studio) return;   // the renderer is not connected yet
+    tried = true;
+    const char* why = en ? propdraw::Check(en) : "engine.dll not loaded";
+    sr::PropPass* pass = nullptr;
+    if (!why)
+    {
+        HMODULE renderer = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, *static_cast<LPCWSTR*>(studio), &renderer);
+        const auto get = renderer ? reinterpret_cast<sr::GetPropPassFn>(reinterpret_cast<void*>(GetProcAddress(renderer, sr::kGetPropPassExport))) : nullptr;
+        pass = get ? get() : nullptr;
+        if (!pass || pass->studioRender() != studio) why = "the game draws models with its own studiorender.dll";
+    }
+    unsigned char* mem = why ? nullptr : AllocNear(en, propdraw::StubSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !propdraw::Hook(en, mem, pass)) why = "could not unprotect the prop loop";
+    if (why) { Log("static props: loop not rewritten (%s)", why); return; }
+    g_propDrawAt = en;
+    Log("static props: loop rewritten (hidden props dropped first, each model and light looked up once)");
+}
+
+static void RemovePropDraw()
+{
+    if (!g_propDrawAt) return;
+    propdraw::Unhook(g_propDrawAt);
+    g_propDrawAt = nullptr;
+}
+
+static void ReportPropDraw()   // game thread
+{
+    constexpr uint64_t ReportMs = 10000;
+    static uint64_t next;
+    const uint64_t now = GetTickCount64();
+    if (!g_propDrawAt || now < next) return;
+    const propdraw::Counts c = propdraw::g_counts;
+    propdraw::g_counts = {};
+    if (next && c.props)
+        Log("static props in the last 10 s: %llu passes, %llu props, %llu hidden, %llu lit on top; %llu left to the engine (%llu decals, %llu projected textures, "
+            "%llu baked lighting, %llu no light cache)", c.passes, c.props, c.hidden, c.lit, c.toEngine, c.decals, c.shadows, c.colors, c.lightCache);
+    next = now + ReportMs;
+}
+
 static unsigned char* g_lightStylesAt;   // engine base while installed
 
 static void InstallLightStylesOnce()   // game thread, between frames: no light cache lookup is running
@@ -2783,6 +2835,7 @@ static void RunTasks(lua_State* main)
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallFullBatchesOnce();
+        InstallPropDrawOnce();
         InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
@@ -2805,7 +2858,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -2846,6 +2899,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallFullBatchesOnce();
+        InstallPropDrawOnce();
         InstallPropAmbientOnce();
         InstallPhysSqrtOnce();
         InstallMatCacheOnce();
@@ -2862,7 +2916,7 @@ extern "C" void PcallPre(lua_State* L)
         if (g_gcJobOn) gcworker::Reclaim();   // a pool job run inside a hooked wait enters the state: the collector's turn ends first
         if (g_gcWorkerOn || g_gcJobOn) NewVmGcOffSet(L);   // lua_close takes it back
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
-        if (!busy) { busy = true; HitchCheck(); EndPropAmbientLoad(); TryGrowPool(); JitSampleVm(L); busy = false; }
+        if (!busy) { busy = true; HitchCheck(); ReportPropDraw(); EndPropAmbientLoad(); TryGrowPool(); JitSampleVm(L); busy = false; }
         if (!g_tasks.load()) return;
         busy = true; RunTasks(main); g_taskRuns++; busy = false;
         return;
@@ -2885,7 +2939,7 @@ extern "C" void PcallPre(lua_State* L)
         return;
     }
     busySince = 0;
-    if (!busy) { busy = true; HitchCheck(); EndPropAmbientLoad(); TryGrowPool(); JitSample(g); busy = false; }
+    if (!busy) { busy = true; HitchCheck(); ReportPropDraw(); EndPropAmbientLoad(); TryGrowPool(); JitSample(g); busy = false; }
     static ULONGLONG lastRelink = 0;
     ULONGLONG now = GetTickCount64();
     bool relink = g_relinkOn && now - lastRelink >= 100;
@@ -3466,6 +3520,7 @@ R"(  |___/)",
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
         { g_fullBatchesAt != nullptr, "full batches", "world and decals drawn in full, however many" },
+        { g_propDrawAt != nullptr, "static props", "hidden props cost nothing, the others less" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work", ourMaterialSystem },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },

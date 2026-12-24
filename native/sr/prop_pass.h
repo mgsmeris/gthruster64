@@ -1,0 +1,28 @@
+// The way gthruster64-ingame.dll's static prop pass (propdraw.h) draws through our studiorender.dll: it asks which props are hidden
+// before it does any work for them, and draws the others without the question being asked again. Game thread only.
+#pragma once
+
+namespace sr {
+
+class PropPass {
+public:
+    // The "VStudioRender025" object the pass draws through: the caller compares it with the engine's.
+    virtual void* studioRender() = 0;
+    // False while the renderer is not connected; the other calls are then not allowed.
+    virtual bool ready() = 0;
+    // The draws between begin and end are one pass over static props: what the first bind of a material finds out holds for the others.
+    virtual void begin() = 0;
+    virtual void end() = 0;
+    // Whether the prop is wholly behind the world. `hardware` is its studiohwdata_t, `modelToWorld` a matrix3x4_t.
+    virtual bool hidden(const void* hardware, const float* modelToWorld) = 0;
+    // DrawModelStaticProp for a prop hidden() said no to. `info` is a DrawModelInfo_t.
+    virtual void draw(const void* info, const float* modelToWorld, int flags) = 0;
+
+protected:
+    ~PropPass() = default;
+};
+
+using GetPropPassFn = PropPass* (*)();
+inline constexpr char kGetPropPassExport[] = "G64StudioPropPass";
+
+}   // namespace sr

@@ -173,9 +173,17 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
 
 sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
     QueuedRenderContext::PreparedBind prepared;
-    if (!context_->prepareBind(*materialOf(material), proxyData, &prepared)) {
+    Material& asked = *materialOf(material);
+    // The block is compared as well: another material's proxy may be Lua, which can change this one within the pass.
+    Material* known = inPropPass_ && asked.passBind.pass == propPass_ ? asked.passBind.drawn : nullptr;
+    if (known && known->publishedVars() && known->publishedChangeId() == known->GetChangeID()) {
+        prepared.material = known;
+        prepared.block = known->publishedVars();
+    } else if (!context_->prepareBind(asked, proxyData, &prepared)) {
         bindMissing_ = true;
         return {};
+    } else if (inPropPass_ && !asked.HasProxy() && !prepared.material->HasProxy()) {
+        asked.passBind = {propPass_, prepared.material};
     }
     // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
     Material& target = *prepared.material;
@@ -185,6 +193,13 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
     pendingBinds_.push_back(record);
     return {reinterpret_cast<uint64_t>(record)};
 }
+
+void StudioServices::beginPropPass() {
+    ++propPass_;
+    inPropPass_ = true;
+}
+
+void StudioServices::endPropPass() { inPropPass_ = false; }
 
 float StudioServices::pixelWidthOfSphere(const float origin[3], float radius) {
     return context_->ComputePixelWidthOfSphere(Vector(origin[0], origin[1], origin[2]), radius);

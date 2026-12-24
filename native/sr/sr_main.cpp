@@ -5,6 +5,7 @@
 
 #include "core_jobs.h"
 #include "model_files.h"
+#include "prop_pass.h"
 #include "stock_services.h"
 #include "../launcher/launcher_core.h"
 #include "../tested_builds.h"
@@ -100,7 +101,24 @@ void ExtensionServiceProvider::disconnect() {
 ExtensionServiceProvider g_provider;
 sr::StudioRenderFront g_studioRender(&g_provider);
 
+class StudioPropPass final : public sr::PropPass {
+public:
+    void* studioRender() override { return static_cast<sr::IStudioRenderGMod*>(&g_studioRender); }
+    bool ready() override { return g_studioRender.attached(); }
+    void begin() override { g_studioRender.beginPropPass(); }
+    void end() override { g_studioRender.endPropPass(); }
+    bool hidden(const void* hardware, const float* modelToWorld) override {
+        return g_studioRender.propHidden(hardware, *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld));
+    }
+    void draw(const void* info, const float* modelToWorld, int flags) override {
+        g_studioRender.drawVisibleProp(*static_cast<const sr::DrawModelInfo*>(info), *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld), flags);
+    }
+};
+StudioPropPass g_propPass;
+
 }   // namespace
+
+extern "C" __declspec(dllexport) sr::PropPass* G64StudioPropPass() { return &g_propPass; }
 
 extern "C" __declspec(dllexport) void* CreateInterface(const char* name, int* returnCode) {
     const bool known = name && std::strcmp(name, kInterfaceVersion) == 0;
