@@ -21,7 +21,8 @@ enum class AaMethod : int
     Smaa,                       // morphological edge smoothing of the finished scene (aa.h): gfx_aa
     Taa,                        // temporal accumulation of jittered frames (taa.h)
     Sharpen,                    // contrast-adaptive sharpening of the finished scene (sharpen.h)
-    Dlaa,                       // NVIDIA DLAA through a module loaded at run time (dlaa.h)
+    Dlaa,                       // NVIDIA DLAA through a module loaded at run time (aa_module.h)
+    Fsr,                        // AMD FSR at the native resolution, through a module too
     Count
 };
 
@@ -40,12 +41,13 @@ inline const AaMethodInfo& InfoOf(AaMethod m)
         { "TAA", 1, 1 },
         { "Sharpen (CAS)", 0, 1 },
         { "DLAA", 2, 1 },
+        { "FSR", 2, 1 },
     };
     return methods[int(m) >= 0 && m < AaMethod::Count ? int(m) : 0];
 }
 inline bool IsMultisampled(AaMethod m) { return InfoOf(m).samples > 1; }
 // The methods that accumulate frames rendered with a sub-pixel offset of the scene's projection.
-inline bool IsTemporal(AaMethod m) { return m == AaMethod::Taa || m == AaMethod::Dlaa; }
+inline bool IsTemporal(AaMethod m) { return m == AaMethod::Taa || m == AaMethod::Dlaa || m == AaMethod::Fsr; }
 
 struct ImageQuality
 {

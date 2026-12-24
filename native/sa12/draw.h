@@ -434,7 +434,7 @@ public:
     {
         upload.Begin(frame->slot);
         retire.Collect(frame->Completed());
-        taa.dlaa.Collect(frame->Completed());
+        taa.dlaa.Collect(frame->Completed()); taa.fsr.Collect(frame->Completed());
         occluders.Collect(frame->Completed(), frame->gpuFrequency);
         AbandonImpostorShots();
         groupTally.EndFrame();
@@ -1372,6 +1372,8 @@ public:
         }
         generation = ~0ull;
     }
+    // The module a method runs in, null for the renderer's own methods.
+    AaModuleRuntime* AaModuleOf(AaMethod m) { return m == AaMethod::Dlaa ? &taa.dlaa : m == AaMethod::Fsr ? &taa.fsr : nullptr; }
     // upscaled: the picture is sharpened after its upscaling and not here.
     void RunScenePasses(bool hdr, bool upscaled)
     {
@@ -1388,12 +1390,17 @@ public:
         }
         if (quality.aa != AaMethod::None) frame->Mark(GpuPass::AntiAliasing);
         sceneView.viewModelDepth = viewModelDepth;
+        if (sceneProjection.Valid())
+        {
+            sceneView.nearPlane = sceneProjection.NearPlane(); sceneView.farPlane = sceneProjection.FarPlane();
+            sceneView.verticalFov = sceneProjection.VerticalFov();
+        }
         switch (quality.aa)
         {
         case AaMethod::Smaa: smoother.Apply(*frame, retire); break;
         case AaMethod::Taa: taa.Apply(*frame, retire, sceneView); break;
         case AaMethod::Sharpen: if (!upscaled) sharpener.Apply(*frame, retire); break;
-        case AaMethod::Dlaa: taa.ApplyDlaa(*frame, retire, sceneView); break;
+        case AaMethod::Dlaa: case AaMethod::Fsr: taa.ApplyModule(*AaModuleOf(quality.aa), *frame, retire, sceneView); break;
         default: break;
         }
     }

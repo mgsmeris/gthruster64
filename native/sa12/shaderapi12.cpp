@@ -924,7 +924,8 @@ public:
         // the anti-aliasing method: the one chosen (gfx_aa, Sa12SetAaMethod), or the game's own multisampling setting
         // (mat_antialias) when that asks for samples
         sampleCounts = SupportedSampleCounts(frame.dev.Get(), frame.DepthFormat());
-        render.taa.dlaa.Start(ShaderManager::ModuleFolder(), frame.dev.Get(), frame.queue.Get(), DataFolder(), [](const char* line) { Say("shaderapi12: %s", line); });
+        for (AaModuleRuntime* module : { &render.taa.dlaa, &render.taa.fsr })
+            module->Start(ShaderManager::ModuleFolder(), frame.dev.Get(), frame.queue.Get(), DataFolder(), [](const char* line) { Say("shaderapi12: %s", line); });
         aaRequest = NoAaRequest;
         stockSamples = m.m_nAASamples;
         render.quality.aa = AaMethod::None;
@@ -1062,7 +1063,7 @@ public:
         renderScaleLines++;
         Say("shaderapi12: render scale %d%%: %s", render.quality.renderScale, state);
     }
-    uint32_t JitterPhases() const { return render.quality.aa == AaMethod::Dlaa ? Jitter::DlaaPhases : Jitter::TaaPhases; }
+    uint32_t JitterPhases() const { return render.quality.aa == AaMethod::Taa ? Jitter::TaaPhases : Jitter::ModulePhases; }
     bool SceneScaleUndecided() const { return render.quality.Scales() && !sceneScaleDecided && !sceneDrawn && !sceneFinished; }
     void DecideSceneScale()
     {
@@ -1102,22 +1103,22 @@ public:
     uint64_t temporalFrames = 0;                // frames of a temporal method: the phase of the jitter
     UINT samplesBefore = 1;                     // the scene's samples per pixel before the last method change
 
-    bool AaAvailable(AaMethod m) const
+    bool AaAvailable(AaMethod m)
     {
         if (int(m) < 0 || m >= AaMethod::Count) return false;
         if (IsMultisampled(m)) return (sampleCounts & InfoOf(m).samples) != 0;
-        if (m == AaMethod::Dlaa) return render.taa.dlaa.Available();
+        if (const AaModuleRuntime* module = render.AaModuleOf(m)) return module->Available();
         return true;
     }
     // The multisampled method of the most samples the device has, up to `samples` (None when it has none).
-    AaMethod MultisampledMethod(int samples) const
+    AaMethod MultisampledMethod(int samples)
     {
         for (AaMethod m : { AaMethod::Msaa8x, AaMethod::Msaa4x, AaMethod::Msaa2x })
             if (int(InfoOf(m).samples) <= samples && AaAvailable(m)) return m;
         return AaMethod::None;
     }
     // Why the method's pass stopped; empty while it runs.
-    const std::string& AaError(AaMethod m) const
+    const std::string& AaError(AaMethod m)
     {
         static const std::string none;
         switch (m)
@@ -1125,14 +1126,14 @@ public:
         case AaMethod::Msaa2x: case AaMethod::Msaa4x: case AaMethod::Msaa8x: return render.msaa.Error();
         case AaMethod::Smaa: return render.smoother.Error();
         case AaMethod::Taa: return render.taa.Error();
-        case AaMethod::Dlaa: return render.taa.Error().empty() ? render.taa.DlaaError() : render.taa.Error();
+        case AaMethod::Dlaa: case AaMethod::Fsr: return render.taa.Error().empty() ? render.AaModuleOf(m)->error : render.taa.Error();
         case AaMethod::Sharpen: return render.sharpener.Error();
         default: return none;
         }
     }
     // Another method, between frames (Present, or the device being made). Its resources are made on worker threads from
     // its first frame, which goes without it until they are there; the old method's go once the frames in flight are
-    // done with them. A method that reads depth (TAA, DLAA) needs the depth buffer readable: when it is not yet, a
+    // done with them. A method that reads depth (the temporal ones) needs the depth buffer readable: when it is not yet, a
     // readable one is made beside it and put in at the start of a later frame (Frame::RemakeDepth).
     void UseAaMethod(AaMethod m)
     {
@@ -1143,7 +1144,7 @@ public:
         samplesBefore = render.msaa.Samples();        // 1 when the frames were not multisampled
         if (IsMultisampled(old)) render.msaa.ReleaseTargets(render.retire, fence);
         if (IsTemporal(old)) render.taa.ReleaseTargets(render.retire, fence);
-        if (m == AaMethod::Dlaa) render.taa.ClearDlaaError();
+        if (AaModuleRuntime* module = render.AaModuleOf(m)) module->error.clear();
         render.quality.aa = m;
         if (render.quality.renderScale < RenderScaleOff) render.samplerGeneration++;     // the mip choice follows whether the scene is scaled
         // a buffer no method reads any more stays readable until the next mode change makes it as the reference does
@@ -4299,11 +4300,12 @@ extern "C" void Sa12AaStats(uint64_t* multisampleResolves, uint64_t* temporalPas
     *multisampleResolves = r.msaa.resolves; *temporalPasses = r.taa.passes; *temporalResets = r.taa.resets;
     *sharpenPasses = r.sharpener.passes; *sampleCounts = sa12::s_dev.sampleCounts;
 }
-// The tests' view: the frames DLAA itself resolved so far (the temporal passes count TAA's too, which stands in for it).
-extern "C" uint64_t Sa12DlaaPasses()
+// The tests' view: the frames the method's module itself resolved so far (the temporal passes count TAA's too, which stands in for it).
+extern "C" uint64_t Sa12AaModulePasses(int method)
 {
     sa12::ApiLock lock;
-    return sa12::s_dev.render.taa.dlaaPasses;
+    const sa12::AaModuleRuntime* module = sa12::s_dev.render.AaModuleOf(sa12::AaMethod(method));
+    return module ? module->passes : 0;
 }
 // The method the frames are drawn with; a method set and not yet taken is reported as set.
 extern "C" int Sa12GetAaMethod()

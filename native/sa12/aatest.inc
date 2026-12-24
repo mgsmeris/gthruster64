@@ -1,4 +1,4 @@
-// Tests of the anti-aliasing methods (quality.h, msaa.h, taa.h, sharpen.h, dlaa.h): a white square turned by
+// Tests of the anti-aliasing methods (quality.h, msaa.h, taa.h, sharpen.h, aa_module.h): a white square turned by
 // 30 degrees is drawn as the scene onto black, and the edge pixels are compared with the square's exact
 // coverage of each pixel (16 x 16 points per pixel). A second square drawn after it as the interface must stay
 // hard-edged. Included by sa12test.cpp after scenefxtest.inc.
@@ -10,23 +10,23 @@ extern "C" bool Sa12AaMethodAvailable(int method);
 extern "C" void Sa12SetAaMethod(int method);
 extern "C" int Sa12GetAaMethod();
 extern "C" void Sa12AaStats(uint64_t* multisampleResolves, uint64_t* temporalPasses, uint64_t* temporalResets, uint64_t* sharpenPasses, uint32_t* sampleCounts);
-extern "C" uint64_t Sa12DlaaPasses();
+extern "C" uint64_t Sa12AaModulePasses(int method);
 
 namespace aatest
 {
 // the method numbers of the C API (sa12::AaMethod)
-enum Method { None, Msaa2x, Msaa4x, Msaa8x, Smaa, Taa, Sharpen, Dlaa, Count };
+enum Method { None, Msaa2x, Msaa4x, Msaa8x, Smaa, Taa, Sharpen, Dlaa, Fsr, Count };
 
 struct Stats { uint64_t resolves = 0, temporal = 0, resets = 0, sharpened = 0; uint32_t counts = 0; };
 inline Stats ReadStats() { Stats s; Sa12AaStats(&s.resolves, &s.temporal, &s.resets, &s.sharpened, &s.counts); return s; }
 
-// Whether the DLAA module (build-dlaa.cmd) is beside the test, where the shader API, linked into it, looks for it.
-inline bool DlaaModuleBesideTest()
+// Whether a method's module (build-dlaa.cmd, build-fsr.cmd) is beside the test, where the shader API, linked into it, looks for it.
+inline bool ModuleBesideTest(const wchar_t* file)
 {
     wchar_t path[MAX_PATH];
     std::wstring folder(path, GetModuleFileNameW(nullptr, path, MAX_PATH));
     folder.resize(folder.find_last_of(L'\\'));
-    return GetFileAttributesW((folder + L"\\g64dlaa.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+    return GetFileAttributesW((folder + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 // A square of side 2 * 100 units centred on (cx, cy), turned by `degrees`, in world units that are pixels with y up
@@ -143,15 +143,16 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     {
         bool named = Sa12AaMethodCount() == Count, costs = true;
         for (int m = 0; m < Sa12AaMethodCount(); m++) { named &= Sa12AaMethodName(m)[0] != 0; costs &= Sa12AaMethodCost(m) >= 0 && Sa12AaMethodCost(m) <= 3; }
-        snprintf(d, sizeof d, "%d methods: %s, %s, %s, %s, %s, %s, %s, %s", Sa12AaMethodCount(), Sa12AaMethodName(0), Sa12AaMethodName(1), Sa12AaMethodName(2),
-                 Sa12AaMethodName(3), Sa12AaMethodName(4), Sa12AaMethodName(5), Sa12AaMethodName(6), Sa12AaMethodName(7));
+        snprintf(d, sizeof d, "%d methods: %s, %s, %s, %s, %s, %s, %s, %s, %s", Sa12AaMethodCount(), Sa12AaMethodName(0), Sa12AaMethodName(1), Sa12AaMethodName(2),
+                 Sa12AaMethodName(3), Sa12AaMethodName(4), Sa12AaMethodName(5), Sa12AaMethodName(6), Sa12AaMethodName(7), Sa12AaMethodName(8));
         Check(named && costs && Sa12AaMethodName(Count)[0] == 0, "the methods have names and costs from 0 to 3", d);
         const Stats s = ReadStats();
-        snprintf(d, sizeof d, "sample counts 0x%x, DLAA %d", s.counts, int(Sa12AaMethodAvailable(Dlaa)));
+        snprintf(d, sizeof d, "sample counts 0x%x, DLAA %d, FSR %d", s.counts, int(Sa12AaMethodAvailable(Dlaa)), int(Sa12AaMethodAvailable(Fsr)));
         Check(Sa12AaMethodAvailable(None) && Sa12AaMethodAvailable(Smaa) && Sa12AaMethodAvailable(Taa) && Sa12AaMethodAvailable(Sharpen) && Sa12AaMethodAvailable(Msaa4x),
               "None, SMAA, TAA, sharpening and MSAA 4x are available", d);
         Check(!Sa12AaMethodAvailable(-1) && !Sa12AaMethodAvailable(Count), "no method outside the list is offered", d);
-        Check(!Sa12AaMethodAvailable(Dlaa) || DlaaModuleBesideTest(), "DLAA is not offered without its module", d);
+        Check((!Sa12AaMethodAvailable(Dlaa) || ModuleBesideTest(L"g64dlaa.dll")) && (!Sa12AaMethodAvailable(Fsr) || ModuleBesideTest(L"g64fsr.dll")),
+              "DLAA and FSR are not offered without their modules", d);
     }
 
     // gfx_aa keeps today's meaning: off is no method, on is SMAA
@@ -287,7 +288,7 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         Sa12SetAaMethod(None); dev->Present();
     }
 
-    // The temporal methods (TAA, and DLAA where its module runs): the frames converge to the coverage of the jittered pixel
+    // The temporal methods (TAA, and DLAA and FSR where their modules run): the frames converge to the coverage of the jittered pixel
     // centres, the interface is not jittered, a moved object leaves no ghost and a moving camera keeps the edges smooth.
     struct TemporalLimits
     {
@@ -300,8 +301,8 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     {
         const char* name = Sa12AaMethodName(m);
         const Stats chosen = ReadStats();
-        // DLAA's own passes: until its instance is made its frames are TAA's
-        switchTo(m, [m] { return m == Dlaa ? Sa12DlaaPasses() : ReadStats().temporal; });
+        // a module's own passes: until its instance is made its frames are TAA's
+        switchTo(m, [m] { return m == Taa ? ReadStats().temporal : Sa12AaModulePasses(m); });
         const Stats before = ReadStats();
         // The error is the mean over a whole cycle of the jitter (32 frames hold one of either method): a single frame's
         // depends on the offset it was drawn with (TAA: 0.060 to 0.084).
@@ -372,6 +373,8 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     // the square's old place fades over 23, 8, 4 and 2 or 3 levels in the four frames after it jumps, and 1 or 2 after six
     if (Sa12AaMethodAvailable(Dlaa)) temporalTests(Dlaa, { 0.27, 32, 4, 6 });
     else printf("    DLAA: not available here (no g64dlaa.dll beside the test, or a card NGX refuses)\n");
+    if (Sa12AaMethodAvailable(Fsr)) temporalTests(Fsr, { 0.27, 32, 4, 6 });
+    else printf("    FSR: not available here (no g64fsr.dll beside the test)\n");
 
     // sharpening: a soft ramp gets steeper, flat areas and hard edges stay
     {

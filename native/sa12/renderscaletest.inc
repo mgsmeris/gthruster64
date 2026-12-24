@@ -265,7 +265,7 @@ static void RenderScaleTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     }
 
     // with the other passes over the scene, and MSAA, which keeps the scene at full size
-    for (int method : { int(aatest::Smaa), int(aatest::Taa), int(aatest::Sharpen), int(aatest::Dlaa), int(aatest::Msaa4x) })
+    for (int method : { int(aatest::Smaa), int(aatest::Taa), int(aatest::Sharpen), int(aatest::Dlaa), int(aatest::Fsr), int(aatest::Msaa4x) })
     {
         if (!Sa12AaMethodAvailable(method)) continue;
         const bool multisampled = method == aatest::Msaa4x;
@@ -278,9 +278,10 @@ static void RenderScaleTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
         const uint64_t before = ReadStats().scenes;
         frame(nullptr, &got);
         const bool scaledDown = ReadStats().scenes != before;
-        // the temporal methods leave a few levels of the edge's neighbourhood, DLAA more (aatest.inc)
-        const int tolerance = method == aatest::Dlaa ? 31 : method == aatest::Taa ? 4 : 1;
-        const Difference sceneSide = Compare(got, want, w, h, 0, middle, EdgePixels + 2, tolerance), interfaceSide = Compare(got, want, w, h, middle, w, 0, method == aatest::Dlaa ? 2 : 0);
+        // the temporal methods leave a few levels of the edge's neighbourhood, DLAA and FSR more (aatest.inc)
+        const bool module = method == aatest::Dlaa || method == aatest::Fsr;
+        const int tolerance = module ? 31 : method == aatest::Taa ? 4 : 1;
+        const Difference sceneSide = Compare(got, want, w, h, 0, middle, EdgePixels + 2, tolerance), interfaceSide = Compare(got, want, w, h, middle, w, 0, module ? 2 : 0);
         const std::string detail = std::string(Sa12AaMethodName(method)) + ": scene " + Say(sceneSide, w) + "; interface " + Say(interfaceSide, w);
         if (multisampled) Check(!scaledDown && got == want, "with MSAA the scene stays at full size", detail);
         else Check(scaledDown && sceneSide.pixels == 0 && interfaceSide.pixels == 0, "an anti-aliasing method runs on the small scene", detail);

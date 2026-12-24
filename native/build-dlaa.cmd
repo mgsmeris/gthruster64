@@ -1,5 +1,5 @@
 @echo off
-rem Builds g64dlaa.dll (obj\g64dlaa.dll): NVIDIA DLAA for the renderer (dlaa\g64dlaa.cpp behind sa12\dlaa.h), linked with
+rem Builds g64dlaa.dll (obj\g64dlaa.dll): NVIDIA DLAA for the renderer (dlaa\g64dlaa.cpp behind sa12\aa_module.h), linked with
 rem NVIDIA's NGX SDK, and puts NVIDIA's nvngx_dlss.dll beside it (the offline tests in obj load both from there).
 rem Needs NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS) in ..\third_party\nvidia-dlss, which is not in the repository:
 rem without it nothing is built, and the renderer offers no DLAA. Called by build.cmd.

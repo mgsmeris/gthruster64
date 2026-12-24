@@ -16,7 +16,7 @@
 // taken to move with the camera (no motion). Pixels of other moving objects follow the camera's
 // motion only and rely on the clipping.
 //
-// The same reprojection gives the motion of each pixel that DLAA takes (dlaa.h), so that method runs
+// The same reprojection gives the motion of each pixel that DLAA and FSR take (aa_module.h), so those methods run
 // from here too.
 //
 // Included by draw.h.
@@ -26,7 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include "dlaa.h"
+#include "aa_module.h"
 #include "dynamic.h"
 #include "frame.h"
 #include "fullscreen.h"
@@ -57,7 +57,7 @@ struct Jitter
     // The offsets before the sequence repeats. A picture accumulated from them is at best their mean: on sa12test's
     // edges 8 points are 0.065 off the exact coverage, 32 are 0.026. TAA remembers about ten frames. DLAA remembers
     // more and NVIDIA asks for 32 (DLSS programming guide, the integration checklist).
-    static constexpr uint32_t TaaPhases = 8, DlaaPhases = 32;
+    static constexpr uint32_t TaaPhases = 8, ModulePhases = 32;
     static Jitter OfFrame(uint64_t frame, uint32_t phases, UINT width, UINT height)
     {
         const uint32_t index = uint32_t(frame % phases) + 1;
@@ -77,6 +77,7 @@ struct TemporalView
     bool valid = false;                      // the frame drew its scene with a perspective projection to the back buffer
     Jitter jitter;
     float viewModelDepth = 0.0f;             // the end of the view model's depth range in the stock convention; 0: none
+    float nearPlane = 0.0f, farPlane = 0.0f, verticalFov = 0.0f;    // of the scene's projection (SceneProjection)
 };
 
 class TemporalAntiAliasing
@@ -85,12 +86,10 @@ public:
     // The share of the history in each new frame: about the last ten frames contribute.
     static constexpr float HistoryWeight = 0.9f;
     uint64_t passes = 0, resets = 0;         // frames resolved, and of those the ones that started over
-    uint64_t dlaaPasses = 0;                 // of `passes`, the ones DLAA made itself (TAA stands in until it is ready)
-    DlaaRuntime dlaa;
+    // The methods of other modules; TAA stands in until one's instance is made. `passes` counts both. The temporal passes they
+    // share are reported by Error().
+    AaModuleRuntime dlaa{ L"g64dlaa.dll", "DLAA" }, fsr{ L"g64fsr.dll", "FSR" };
     const std::string& Error() const { return error.empty() ? fx.error : error; }
-    // why DLAA stopped (the temporal passes it shares are reported by Error()); cleared when it is chosen again
-    const std::string& DlaaError() const { return dlaaError; }
-    void ClearDlaaError() { dlaaError.clear(); }
 
     // The history starts over at the next frame (a cut, another method chosen meanwhile).
     void Reset() { historyValid = false; }
@@ -123,15 +122,15 @@ public:
         return true;
     }
 
-    // DLAA (dlaa.h) on the scene in the back buffer, with the motion from the same reprojection. False: the
-    // module could not run (Error() says why); the back buffer is unchanged then.
-    bool ApplyDlaa(Frame& f, Retire& retire, const TemporalView& view)
+    // `module`, dlaa or fsr, on the scene in the back buffer, with the motion from the same reprojection. False: the
+    // module could not run (its error says why); the back buffer is unchanged then.
+    bool ApplyModule(AaModuleRuntime& module, Frame& f, Retire& retire, const TemporalView& view)
     {
-        if (!dlaa.Available()) { dlaaError = "DLAA: the module is not available"; return false; }
+        if (!module.Available()) { module.error = std::string(module.Name()) + ": the module is not available"; return false; }
         if (!Prepare(f, retire)) return false;
-        if (!dlaaOut && !MakeDlaaTargets(f)) return false;
+        if (!moduleOut && !MakeModuleTargets(f)) return false;
         // until the module's instance is made (on a thread of its own), the frame gets TAA from the same inputs
-        if (!dlaa.Ready(width, height, f.reversedDepth ? 1u : 0u, f.Pending())) return dlaa.Available() ? Apply(f, retire, view) : false;
+        if (!module.Ready(width, height, f.reversedDepth ? 1u : 0u, f.Pending())) return module.Available() ? Apply(f, retire, view) : false;
         Constants c{};
         const bool continues = Reproject(view, f.reversedDepth, c);
         if (!continues) resets++;
@@ -141,24 +140,23 @@ public:
         // the module reads its inputs from compute shaders
         const D3D12_RESOURCE_STATES anyShaderRead = shaderRead | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         Transition(l, { { motion.Get(), shaderRead, target }, { f.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, anyShaderRead },
-                        { dlaaOut.Get(), shaderRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
+                        { moduleOut.Get(), shaderRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
         fx.Begin(l, srvHeap.Get(), width, height);
         const D3D12_GPU_DESCRIPTOR_HANDLE motionViews[3] = { Table(SceneView), Table(SceneView), Table(DepthView) };
         fx.Draw(l, Motion, Rtv(MotionRtv), motionViews, &c);
         Transition(l, { { motion.Get(), target, anyShaderRead }, { copy.Get(), shaderRead, anyShaderRead } });
-        G64DlaaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Get(), dlaaOut.Get(), width, height,
-                            view.jitter.pixelX, view.jitter.pixelY, continues ? 0u : 1u, f.reversedDepth ? 1u : 0u };
-        const bool ran = dlaa.Evaluate(frame);
-        Transition(l, { { dlaaOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, shaderRead }, { f.depth.Get(), anyShaderRead, D3D12_RESOURCE_STATE_DEPTH_WRITE },
+        const G64AaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Get(), moduleOut.Get(), width, height, view.jitter.pixelX, view.jitter.pixelY,
+                                continues ? 0u : 1u, f.reversedDepth ? 1u : 0u, view.nearPlane, view.farPlane, view.verticalFov };
+        const bool ran = module.Evaluate(frame);
+        Transition(l, { { moduleOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, shaderRead }, { f.depth.Get(), anyShaderRead, D3D12_RESOURCE_STATE_DEPTH_WRITE },
                         { motion.Get(), anyShaderRead, shaderRead }, { copy.Get(), anyShaderRead, shaderRead } });
         Remember(view);
-        if (!ran) { dlaaError = "DLAA: the module refused the frame"; return false; }
+        if (!ran) { module.error = std::string(module.Name()) + ": the module refused the frame"; return false; }
         f.BackTo(target);
         fx.Begin(l, srvHeap.Get(), width, height);
-        const D3D12_GPU_DESCRIPTOR_HANDLE outputViews[3] = { Table(DlaaView), Table(SceneView), Table(DepthView) };
+        const D3D12_GPU_DESCRIPTOR_HANDLE outputViews[3] = { Table(ModuleView), Table(SceneView), Table(DepthView) };
         fx.Draw(l, Output, f.Rtv(), outputViews, &c);
         passes++;
-        dlaaPasses++;
         return true;
     }
 
@@ -166,8 +164,8 @@ public:
     // frame of this method starts over.
     void ReleaseTargets(Retire& retire, uint64_t fence)
     {
-        dlaa.Retire(fence);
-        retire.Add(std::move(copy), fence); retire.Add(std::move(motion), fence); retire.Add(std::move(dlaaOut), fence);
+        dlaa.Retire(fence); fsr.Retire(fence);
+        retire.Add(std::move(copy), fence); retire.Add(std::move(motion), fence); retire.Add(std::move(moduleOut), fence);
         for (auto& h : history) retire.Add(std::move(h), fence);
         retire.Add(std::move(srvHeap), fence);
         width = height = 0;
@@ -177,20 +175,20 @@ public:
     // Before the device's objects are released (the GPU is idle).
     void Release()
     {
-        maker.Release(); fx.Release(); dlaa.Release();
-        copy.Reset(); motion.Reset(); dlaaOut.Reset(); for (auto& h : history) h.Reset();
+        maker.Release(); fx.Release(); dlaa.Release(); fsr.Release();
+        copy.Reset(); motion.Reset(); moduleOut.Reset(); for (auto& h : history) h.Reset();
         srvHeap.Reset(); rtvHeap.Reset();
         width = height = 0;
         historyValid = previousValid = false;
-        error.clear(); dlaaError.clear();
+        error.clear(); dlaa.error.clear(); fsr.error.clear();
     }
 
 private:
     enum PassKind { Resolve, Output, Motion };
-    enum View { SceneView, History0, History1, DepthView, MotionView, DlaaView, Views };
+    enum View { SceneView, History0, History1, DepthView, MotionView, ModuleView, Views };
     enum RtvSlot { HistoryRtv0, HistoryRtv1, MotionRtv, Rtvs };
     static constexpr DXGI_FORMAT SceneFormat = DXGI_FORMAT_B8G8R8A8_UNORM, HistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                 MotionFormat = DXGI_FORMAT_R16G16_FLOAT, DlaaFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+                                 MotionFormat = DXGI_FORMAT_R16G16_FLOAT, ModuleFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     // The root constants (b0), as the shader's cbuffer lays them out.
     struct Constants
@@ -204,11 +202,11 @@ private:
 
     FullscreenPasses fx;
     PassMaker maker;
-    std::string error, dlaaError;
+    std::string error;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
-    // The scene's copy, the two history pictures (read one, write the other) and, for DLAA, the motion and the
-    // module's output: all in the shader resource state between frames.
-    ComPtr<ID3D12Resource> copy, history[2], motion, dlaaOut;
+    // The scene's copy, the two history pictures (read one, write the other) and, for a module, the motion and its
+    // output: all in the shader resource state between frames.
+    ComPtr<ID3D12Resource> copy, history[2], motion, moduleOut;
     D3D12_GPU_DESCRIPTOR_HANDLE srvStart{};
     UINT srvStep = 0, rtvStep = 0;
     UINT width = 0, height = 0;
@@ -274,7 +272,7 @@ private:
         historyValid = true;
     }
 
-    // The resolve, output and motion passes (on the worker): DLAA's motion is made with TAA's.
+    // The resolve, output and motion passes (on the worker): a module's motion is made with TAA's.
     static bool MakePasses(ID3D12Device* dev, FullscreenPasses& fx)
     {
         std::string source = FullscreenVertexShader();
@@ -313,11 +311,11 @@ private:
         return true;
     }
 
-    // DLAA's motion and output pictures, the first time DLAA runs at this size.
-    bool MakeDlaaTargets(Frame& f)
+    // A module's motion and output pictures, the first time one runs at this size.
+    bool MakeModuleTargets(Frame& f)
     {
         if (!MakePicture(f, MotionFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, motion, MotionView) ||
-            !MakePicture(f, DlaaFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dlaaOut, DlaaView))
+            !MakePicture(f, ModuleFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, moduleOut, ModuleView))
             return Fail("pictures not made");
         f.dev->CreateRenderTargetView(motion.Get(), nullptr, Rtv(MotionRtv));
         return true;
@@ -441,7 +439,7 @@ float4 psOutput(float4 pos : SV_Position) : SV_Target
     return t0.Load(int3(int2(pos.xy), 0));
 }
 
-// the motion DLAA takes: where the pixel was minus where it is, in texture coordinates
+// the motion the modules take: where the pixel was minus where it is, in texture coordinates
 float2 psMotion(float4 pos : SV_Position) : SV_Target
 {
     int2 size = Size(), p = int2(pos.xy);

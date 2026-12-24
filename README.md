@@ -215,12 +215,12 @@ There is no separate anisotropic filtering switch any more. It follows the game'
 
 With DirectX 12 and our material system on, the game's own **Video > Advanced** page gets a few extra rows. The stock layout stays; the new rows sit in its grid.
 
-- **Anti-aliasing:** None, MSAA 2x, 4x and 8x, SMAA, TAA, CAS sharpening, and DLAA. Each entry has a coloured background that tells you roughly how heavy it is on the graphics card. DLAA only shows up on an NVIDIA card whose driver reports DLSS, and only in builds made with NVIDIA's DLSS SDK. The GitHub releases are not, so they have no DLAA.
+- **Anti-aliasing:** None, MSAA 2x, 4x and 8x, SMAA, TAA, CAS sharpening, DLAA, and FSR. Each entry has a coloured background that tells you roughly how heavy it is on the graphics card. DLAA only shows up on an NVIDIA card whose driver reports DLSS, and only in builds made with NVIDIA's DLSS SDK. The GitHub releases are not, so they have no DLAA. FSR runs at full resolution, so it only smooths edges and doesn't upscale. It isn't tied to one brand of card, but it needs a build made with AMD's FSR SDK, which the GitHub releases aren't either.
 - **HDR output:** offered when Windows has HDR on for your monitor. The scene's highlights are stretched to the monitor's peak brightness, and the menus and HUD follow the SDR brightness slider in Windows' display settings, so they look the same as your desktop.
 - **Render distance:** from the map's own distance up to as far as the map reaches. Above the default, props and entities stop fading out by distance. With our model renderer, far props drop to lower detail, props smaller than a pixel are skipped, and far decals and shadows smaller than about 4 pixels are not drawn. The map's fog and visibility rules still apply.
 - **Finer mip levels, ambient occlusion, soft shadow edges, filmic HDR curve, reversed depth.** These are the same switches as in the launcher. Reversed depth needs a restart.
 
-Choices are applied in game and saved to `gthruster-options.txt`, so the launcher shows the same state. Switching to DLAA no longer stalls the frame: TAA covers the first frames while DLAA sets itself up on its own thread. Texture detail changes reload textures in the background and swap them in together. Changing the HDR level or shader detail still rebuilds materials, which costs about 0.1 s on a big map, once.
+Choices are applied in game and saved to `gthruster-options.txt`, so the launcher shows the same state. Switching to DLAA or FSR no longer stalls the frame: TAA covers the first frames while the new method sets itself up on its own thread. Texture detail changes reload textures in the background and swap them in together. Changing the HDR level or shader detail still rebuilds materials, which costs about 0.1 s on a big map, once.
 
 None of this has been checked in a long play session yet. Treat it as a preview.
 
@@ -333,6 +333,7 @@ gthruster64 is made of these programs and DLLs:
 | `g64render.dll` | C++20 | The Direct3D 12 renderer: shader API, material system, textures, model drawing | [native/sa12/](native/sa12/), [native/matsys/](native/matsys/), [native/render/](native/render/), [native/sr/](native/sr/) |
 | `g64stream.dll` | C++20 | Background file reads and decoding for the file system and the data cache | [native/stream/](native/stream/) |
 | `g64dlaa.dll` | C++20 | DLAA through NVIDIA's NGX SDK. Only built where the DLSS SDK is present | [native/dlaa/](native/dlaa/) |
+| `g64fsr.dll` | C++20 | FSR at native resolution through AMD's FSR SDK. Only built where that SDK is present | [native/fsr/](native/fsr/) |
 | `materialsystem.dll`, `shaderapidx9.dll`, `studiorender.dll`, `datacache.dll`, `filesystem_stdio.dll` | C++20 | My versions of the engine DLLs, under the game's own names. The first three are thin fronts over `g64render.dll` | [native/matsys/](native/matsys/), [native/sa12/](native/sa12/), [native/sr/](native/sr/), [native/dc/](native/dc/), [native/fs/](native/fs/) |
 | `gthruster64.exe` | C#, .NET 10 | Overlay, benchmarks, reports, development tools | [the repository root](gthruster64.csproj) |
 
@@ -694,7 +695,7 @@ All of these need the Direct3D 12 renderer and run before the interface is drawn
 
 | Feature | What it does |
 |---|---|
-| Anti-aliasing | MSAA 2x/4x/8x, SMAA, TAA, CAS sharpening, or DLAA through `g64dlaa.dll`. DLAA runs NVIDIA's DLSS at native size with camera motion vectors from depth. Its instance is created on its own thread with its own command list; TAA runs until it's ready, so the switch frame costs 3 to 5 ms instead of about 56 |
+| Anti-aliasing | MSAA 2x/4x/8x, SMAA, TAA, CAS sharpening, DLAA through `g64dlaa.dll`, or FSR through `g64fsr.dll`. DLAA runs NVIDIA's DLSS at native size with camera motion vectors from depth. FSR takes the same inputs, and AMD's runtime picks the FSR version for the card. Either one's instance is created on its own thread with its own command list; TAA runs until it's ready, so the switch frame costs 3 to 5 ms instead of about 56 |
 | Ambient occlusion | GTAO from the depth buffer |
 | Flashlight shadows | 2048-pixel shadow maps, optionally with a rotated 16-tap filter for soft edges |
 | Filmic HDR | An ACES-fitted curve on HDR maps instead of Source's scale-and-clip |
@@ -778,6 +779,7 @@ This section is for developers. Players only need the [installation](#installati
 - The .NET 10 SDK, and internet access for the first build: it downloads the NuGet packages, and `package.cmd` also downloads the .NET runtime files for `win-x64`.
 - The [Source SDK 2013 Community Edition](https://github.com/Nbc66/source-sdk-2013-ce) in `sdk2013\` at the repository root. See [Source SDK](#source-sdk).
 - Optional: NVIDIA's [DLSS SDK](https://github.com/NVIDIA/DLSS) in `third_party\nvidia-dlss\`, for DLAA. It isn't part of this repository and is never committed. With it, `build.cmd` builds `g64dlaa.dll` and `package.cmd` ships it with NVIDIA's `nvngx_dlss.dll` and license in `gthruster64\bin\win64`. Without it, as in the GitHub build, there is no DLAA.
+- Optional: AMD's [FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), the contents of its `Kits\FidelityFX` folder in `third_party\amd-fsr\`, for FSR. It's never committed either. `package.cmd` ships AMD's two DLLs and license beside `g64fsr.dll`.
 - Garry's Mod, installed through Steam, for the tests and for updating the build lock. A build without it uses the build lock kept in [tested-builds/](native/tested-builds/).
 - Python 3, only for regenerating generated files and extracting the shader corpus.
 
@@ -872,6 +874,7 @@ native/                    in-game module, one header per feature, and its tests
   launcher/                launcher, installer, default options
   sa12/                    Direct3D 12 shader API
   dlaa/                    g64dlaa.dll, NVIDIA DLAA through the DLSS SDK
+  fsr/                     g64fsr.dll, AMD FSR at native resolution through the FSR SDK
   matsys/                  material system, render queue, parallel draw recording
   render/                  texture library and renderer options
   sr/                      model renderer (studiorender)
@@ -892,6 +895,7 @@ release-version.txt        the version of local builds and GitHub releases
 | LZMA SDK decoder | Reading `.vcs` shader files and compressed map files | Not included; compiled from `sdk2013\` |
 | Source SDK 2013 `tier1` | `KeyValues` and string helpers in our engine DLLs | Not included; compiled from `sdk2013\` under the SDK license |
 | NVIDIA DLSS SDK (NGX) | DLAA in `g64dlaa.dll` | Not included; `nvsdk_ngx_s.lib` linked statically, `nvngx_dlss.dll` shipped beside it under NVIDIA's license |
+| AMD FSR SDK 2.4.0 | FSR in `g64fsr.dll` | Not included; AMD's loader and upscaler DLLs shipped beside it under AMD's license |
 | Iced | x86 disassembly in the C# tool | NuGet |
 | Microsoft TraceEvent | Reading ETW traces | NuGet |
 

@@ -1,4 +1,4 @@
-// g64dlaa.dll: NVIDIA DLAA for the D3D12 renderer, behind the interface of sa12/dlaa.h. DLAA is DLSS
+// g64dlaa.dll: NVIDIA DLAA for the D3D12 renderer, behind the interface of sa12/aa_module.h. DLAA is DLSS
 // with the render size equal to the output size. It runs through NVIDIA's NGX SDK (linked statically,
 // nvsdk_ngx_s.lib), which loads nvngx_dlss.dll from this module's folder, where it ships.
 //
@@ -7,11 +7,11 @@
 #include <d3d12.h>
 #include <cstdio>
 #include <string>
-#include "../sa12/dlaa.h"
+#include "../sa12/aa_module.h"
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers_d3d.h>
 
-#pragma comment(linker, "/EXPORT:G64DlaaModule=G64DlaaGetModule")
+#pragma comment(linker, "/EXPORT:G64AaModule=G64DlaaGetModule")
 
 namespace
 {
@@ -104,7 +104,7 @@ bool Start(ID3D12Device* device, const wchar_t* dataFolder, void (*log)(const ch
     return true;
 }
 
-G64DlaaFeature* Create(const G64DlaaFrame* frame)
+G64AaFeature* Create(const G64AaFrame* frame)
 {
     NVSDK_NGX_DLSS_Create_Params create{};
     create.Feature.InWidth = create.Feature.InTargetWidth = frame->width;
@@ -120,10 +120,10 @@ G64DlaaFeature* Create(const G64DlaaFrame* frame)
         Report("the DLAA feature was not made", result);
         return nullptr;
     }
-    return reinterpret_cast<G64DlaaFeature*>(handle);
+    return reinterpret_cast<G64AaFeature*>(handle);
 }
 
-bool Evaluate(G64DlaaFeature* feature, const G64DlaaFrame* frame)
+bool Evaluate(G64AaFeature* feature, const G64AaFrame* frame)
 {
     NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
     eval.Feature.pInColor = frame->color;
@@ -148,15 +148,15 @@ bool Evaluate(G64DlaaFeature* feature, const G64DlaaFrame* frame)
     return true;
 }
 
-void Release(G64DlaaFeature* feature)
+void Release(G64AaFeature* feature)
 {
     NVSDK_NGX_D3D12_ReleaseFeature(reinterpret_cast<NVSDK_NGX_Handle*>(feature));
 }
 
-constexpr G64DlaaModule Module{ G64DlaaVersion, Start, Create, Evaluate, Release, Stop };
+constexpr G64AaModuleApi Module{ G64AaModuleVersion, Start, Create, Evaluate, Release, Stop };
 }  // namespace
 
-extern "C" const G64DlaaModule* G64DlaaGetModule()
+extern "C" const G64AaModuleApi* G64DlaaGetModule()
 {
     return &Module;
 }

@@ -40,6 +40,16 @@ struct SceneProjection
     float zScale = 0, zBias = 0;        // m22, m32
     float wFromZ = 0;                   // m23: +1 or -1, the sign of the distance in w
     bool Valid() const { return xScale != 0 && yScale != 0 && wFromZ != 0 && zScale != 0; }
+    // The distances of the planes and the vertical field of view in radians, for a valid projection. A projection without a far
+    // plane gets one past every map.
+    float NearPlane() const { return -wFromZ * zBias / zScale; }
+    float FarPlane() const
+    {
+        constexpr float Farthest = 1e6f;
+        const float distance = -wFromZ * zBias / (zScale - wFromZ);
+        return distance > 0 && distance < Farthest ? distance : Farthest;
+    }
+    float VerticalFov() const { return 2.0f * atanf(1.0f / fabsf(yScale)); }
     static SceneProjection Of(const float (*m)[4]) { return { m[0][0], m[1][1], m[2][2], m[3][2], m[2][3] }; }
 };
 
