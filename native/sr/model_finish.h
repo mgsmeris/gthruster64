@@ -68,6 +68,8 @@ struct HardwareModel {
     std::vector<FlexRecord> flexRecords;
     std::vector<BonePalette> palettes;          // shared by every LOD's ranges
     std::vector<BonePose> bonePoses;            // per bone of the file; empty for a static prop (bone_pose.h)
+    std::vector<float> boneReach, boneFlexReach;   // as ModelData's
+    Vec3 meshLow{0, 0, 0}, meshHigh{-1, -1, -1};
     std::vector<void*> materials;               // per texture of the .mdl
     std::vector<int32_t> materialFlags;
     std::vector<uint8_t> materialTranslucent;   // per texture: drawn in the translucent pass

@@ -44,6 +44,7 @@ public:
     sr::BindToken prepareBind(void* material, void* proxyData) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) override;
+    bool drawsPastDepth(void* material) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;

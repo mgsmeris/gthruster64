@@ -4,6 +4,7 @@
 #include "model_restrip.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
@@ -71,7 +72,50 @@ public:
         if (!collectFlexes() || !collectEyes() || !collectBodyTable()) return false;
         for (int lod = out_->rootLod; lod < numLods; ++lod)
             if (!buildLod(lod)) return false;
+        measureBoneReach();
         return true;
+    }
+
+    void measureBoneReach() {
+        out_->boneReach.assign(static_cast<size_t>(out_->numBones), -1.0f);
+        out_->boneFlexReach.assign(static_cast<size_t>(out_->numBones), 0.0f);
+        const auto length = [](float x, float y, float z) { return std::sqrt(x * x + y * y + z * z); };
+        std::vector<float> flexed;      // per vertex, every flex of it pulling the same way
+        for (size_t level = 0; level < out_->lods.size(); ++level) {
+            const LodData& lod = out_->lods[level];
+            const uint32_t usedByLevel = kBoneUsedByVertexLod0 << level;
+            flexed.assign(lod.vertices.size(), 0.0f);
+            for (const GroupData& group : lod.groups)
+                for (uint32_t d = group.firstFlexDelta; d < group.firstFlexDelta + group.numFlexDeltas; ++d) {
+                    const FlexDelta& delta = lod.flexDeltas[d];
+                    flexed[group.firstVertex + delta.vertex] += length(delta.position.x, delta.position.y, delta.position.z) * std::fabs(out_->flexRecords[delta.record].scale);
+                }
+            for (const DrawRange& range : lod.ranges) {
+                const std::vector<uint16_t>* palette = range.palette == kNoPalette ? nullptr : &out_->palettes[range.palette].bones;
+                for (uint32_t i = range.firstIndex; i < range.firstIndex + range.indexCount; ++i) {
+                    const size_t at = range.baseVertex + lod.indices[i];
+                    const SourceVertex& vertex = lod.vertices[at];
+                    for (int k = 0; k < vertex.numBones; ++k) {
+                        const size_t bone = palette && !out_->bonePoses.empty() ? (*palette)[vertex.bone[k]] : 0;
+                        if (bone >= out_->boneReach.size()) continue;
+                        const Vec3& p = vertex.position;
+                        float x = p.x, y = p.y, z = p.z;
+                        // as computePoseToWorld: a bone the LOD does not claim is drawn with the matrix as it came
+                        if (bone < out_->bonePoses.size() && (out_->bonePoses[bone].flags & usedByLevel)) {
+                            const auto& m = out_->bonePoses[bone].poseToBone.m;
+                            x = m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3];
+                            y = m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3];
+                            z = m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3];
+                        }
+                        if (out_->meshHigh.x < out_->meshLow.x) out_->meshLow = out_->meshHigh = {x, y, z};
+                        out_->meshLow = {std::min(out_->meshLow.x, x), std::min(out_->meshLow.y, y), std::min(out_->meshLow.z, z)};
+                        out_->meshHigh = {std::max(out_->meshHigh.x, x), std::max(out_->meshHigh.y, y), std::max(out_->meshHigh.z, z)};
+                        out_->boneReach[bone] = std::max(out_->boneReach[bone], length(x, y, z));
+                        out_->boneFlexReach[bone] = std::max(out_->boneFlexReach[bone], flexed[at]);
+                    }
+                }
+            }
+        }
     }
 
 private:

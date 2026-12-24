@@ -149,6 +149,9 @@ public:
     // recording jobs must be handed over before anything waits for the render thread. The front calls `flush(context)` on
     // the game thread before every such wait (a synchronous call, a drain, the frame pacing); null stops it.
     virtual void setPendingFlush(void (*flush)(void* context), void* context) { (void)flush; (void)context; }
+    // Whether the material can show on the screen although its model's box is hidden: it ignores the depth it is drawn over
+    // ($ignorez, $znearer), or its shader moves the vertices ($treesway). Asked for the materials of a model staticPropHidden() hides.
+    virtual bool drawsPastDepth(void* material) { (void)material; return false; }
 };
 
 // Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is

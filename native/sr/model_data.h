@@ -163,6 +163,11 @@ struct ModelData {
     std::vector<EyeData> eyes;
     BodyTable body;
     std::vector<FlexRecord> flexRecords;         // every mesh's flexes in file order
+    // Per bone of the file, how far from the bone's origin the vertices it moves lie in the pose of the file, over every LOD
+    // (negative: it moves none), and by how much the flexes can add to that at full weight. What bounds a posed model.
+    std::vector<float> boneReach, boneFlexReach;
+    // The box of the vertices as the first bone's matrix is applied to them: what a static prop's model-to-world matrix moves.
+    Vec3 meshLow{0, 0, 0}, meshHigh{-1, -1, -1};     // empty: high below low
     bool decalBonesOverflow = false;             // flexed vertices use more bones than the hardware has slots for (stock warns and goes on)
     // Totals for the report.
     uint64_t sourceTriangles = 0, builtVertices = 0, sourceVertices = 0;
