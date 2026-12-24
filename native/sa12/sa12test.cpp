@@ -104,6 +104,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 
 #include "warmtest.inc"
 #include "heaptest.inc"
+#include "meshheaptest.inc"
 #include "qualitytest.inc"
 #include "scenefxtest.inc"
 #include "hdrtest.inc"
@@ -955,6 +956,9 @@ int main(int argc, char** argv)
                     snprintf(d, sizeof d, "%d pixels (10000 expected)", px);
                     Check(px >= 9900 && px <= 10100, "world batches: indices of the dynamic mesh kept when it is its own index override", d);
                 }
+
+                MeshHeapTests(dev, fill, setup, counted);
+                if (getenv("SA12_BENCH")) MeshHeapBench(dev, fill, setup);
 
                 // a command buffer with every command the shaders emit
                 {

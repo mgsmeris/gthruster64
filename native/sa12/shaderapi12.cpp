@@ -1222,6 +1222,15 @@ public:
                 (unsigned long long)(tex.bytes >> 20), (unsigned long long)h.blocks, (unsigned long long)(h.usedBytes >> 20), (unsigned long long)h.heaps,
                 (unsigned long long)(h.heapBytes >> 20), (unsigned long long)h.made, (unsigned long long)h.madeAhead, (unsigned long long)h.released);
         }
+        // mesh memory, when its shared buffers changed
+        static uint64_t lastChunks = 0;
+        if (const auto& m = render.meshHeap.Count(); m.made + m.released != lastChunks)
+        {
+            lastChunks = m.made + m.released;
+            Say("shaderapi12: mesh memory: %llu vertex and index buffers use %llu MB of %llu shared ones with %llu MB (%llu made, %llu released)",
+                (unsigned long long)m.ranges, (unsigned long long)(m.usedBytes >> 20), (unsigned long long)m.chunks,
+                (unsigned long long)(m.chunks * MeshHeap::ChunkSize >> 20), (unsigned long long)m.made, (unsigned long long)m.released);
+        }
         // lists submitted before the end of their frame, by cause
         static uint64_t lastSubmits[Frame::Causes] = {}, lastWait = 0;
         uint64_t s[Frame::Causes], any = 0;
@@ -1305,8 +1314,8 @@ public:
     void Release(Mesh* m)
     {
         if (!m) return;
-        render.retire.Add(std::move(m->gpuV.res), frame.Pending());
-        render.retire.Add(std::move(m->gpuI.res), frame.Pending());
+        render.retire.Add(std::move(m->gpuV), frame.Pending());
+        render.retire.Add(std::move(m->gpuI), frame.Pending());
         delete m;
     }
 };
@@ -4053,6 +4062,12 @@ extern "C" void Sa12TextureHeaps(uint64_t out[7])
 {
     static_assert(sizeof(sa12::TextureHeaps::Numbers) == 7 * sizeof(uint64_t), "the tests read seven");
     memcpy(out, &sa12::s_dev.render.heaps.Count(), 7 * sizeof(uint64_t));
+}
+// Offline test: the shared buffers of static meshes (MeshHeap::Numbers).
+extern "C" void Sa12MeshHeap(uint64_t out[5])
+{
+    static_assert(sizeof(sa12::MeshHeap::Numbers) == 5 * sizeof(uint64_t), "the tests read five");
+    memcpy(out, &sa12::s_dev.render.meshHeap.Count(), 5 * sizeof(uint64_t));
 }
 // Offline test: the device is removed, as after a hang of the card.
 extern "C" void Sa12LoseDevice()
