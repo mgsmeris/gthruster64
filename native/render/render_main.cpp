@@ -10,6 +10,7 @@
 
 #include "../core/g64core.h"
 #include "../matsys/diag.h"
+#include "../matsys/material.h"
 #include "../matsys/material_system.h"
 #include "../matsys/render_backend.h"
 
@@ -85,6 +86,21 @@ extern "C" void* G64RenderCreateInterface(const char* name, int* returnCode) {
     std::call_once(diagnostics, connectDiagnostics);
     g_served.store(true, std::memory_order_release);
     return g64ms::MaterialSystem::instance().interfaceByName(name, returnCode);
+}
+
+// For code that binds a material only to have its proxies run (translucency.h): runs them without a bind, on the game thread, as
+// QueuedRenderContext::prepareBind does. False when the material has no shader state yet, which the render thread makes in a bind: the
+// caller then has to bind it.
+extern "C" bool G64RenderRunProxies(g64ms::IMaterial* material, void* proxyData) {
+    auto* target = static_cast<g64ms::Material*>(material);
+    target->requestLoad(G64_LOAD);
+    if (target->IsManuallyCreated()) target->awaitLoad();
+    if (target->loadPending() || target->loadFailed()) return true;   // a bind would stand in for it and run no proxies either
+    if (g64ms::Material* page = target->subRectPage()) return G64RenderRunProxies(page, proxyData);
+    if (!target->shaderReady()) return false;
+    target->ensureProxies();
+    if (target->HasProxy()) target->CallBindProxy(proxyData);
+    return true;
 }
 
 // For the module's telemetry, game thread, once per frame: whether this material system draws the game (its device is up),

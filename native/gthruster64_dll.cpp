@@ -47,6 +47,7 @@
 #include "farview.h"
 #include "fullbatches.h"
 #include "propdraw.h"
+#include "translucency.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
@@ -2423,6 +2424,36 @@ static void LogSpawnMenu()
     }
 }
 
+// The translucency of an entity (translucency.h): its materials' proxies run without a bind of each material.
+static unsigned char* g_translucencyAt;   // engine base while installed
+
+static void InstallTranslucencyOnce()   // game thread, between frames: no entity is being asked
+{
+    static bool tried;
+    if (tried || !OptionOn("translucency_proxies")) return;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    void* materials = nullptr;
+    if (en) memcpy(&materials, en + translucency::MaterialSystem, sizeof materials);
+    if (en && !materials) return;   // not connected yet
+    tried = true;
+    const char* why = en ? translucency::Check(en) : "engine.dll not loaded";
+    const translucency::RunProxiesFn run = why ? nullptr : translucency::ProxiesOf(materials);
+    if (!why && !run) why = "the game runs with its own materialsystem.dll";
+    unsigned char* mem = why ? nullptr : AllocNear(en, enginepatch::AbsoluteJumpSize);
+    if (!why && !mem) why = "no memory near the module";
+    if (!why && !translucency::Hook(en, mem, run)) why = "could not unprotect Mod_RecomputeTranslucency";
+    if (why) { Log("translucency: not rewritten (%s)", why); return; }
+    g_translucencyAt = en;
+    Log("translucency: an entity's material proxies run without binding the materials");
+}
+
+static void RemoveTranslucency()
+{
+    if (!g_translucencyAt) return;
+    if (const char* why = translucency::Unhook(g_translucencyAt)) Log("translucency: not removed (%s)", why);
+    g_translucencyAt = nullptr;
+}
+
 static unsigned char* g_lightCacheAt;   // engine base while installed
 
 static void InstallLightCacheOnce()   // game thread, between frames: no light cache entry is being built
@@ -2991,6 +3022,7 @@ static void RunTasks(lua_State* main)
         InstallGlyphLookupOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
+        InstallTranslucencyOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallFullBatchesOnce();
@@ -3019,7 +3051,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3059,6 +3091,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallGlyphLookupOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
+        InstallTranslucencyOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallFullBatchesOnce();
