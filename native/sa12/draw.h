@@ -78,6 +78,7 @@ struct DrawState
     uint32_t clipMask = 0;           // user clip planes on (their clip-space planes in fixed[16..39])
     TextureSet* tex = nullptr;
     Targets* rt = nullptr;
+    GpuPass pass = GpuPass::Other;   // what its GPU time is counted to (gpu_passes.h); told apart on sampled frames only
 };
 
 // Everything one draw binds, resolved (Renderer::Draw): recorded at once, or held to be drawn grouped (instanced props).
@@ -99,6 +100,7 @@ struct DrawBindings
     D3D12_INDEX_BUFFER_VIEW ib{};
     bool indexed = false;
     D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    GpuPass pass = GpuPass::Other;               // what its GPU time is counted to
 };
 
 // What a pipeline is made from, in plain bytes (hashed and stored as such, so it is zeroed before
@@ -462,6 +464,15 @@ public:
     uint64_t runGeneration = 0;                     // bumps whenever the worker's list is opened
     ID3D12GraphicsCommandList* RecordList() { return runList ? runList : frame->List(); }
     uint64_t ListGeneration() const { return runList ? runGeneration : frame->generation; }
+    PassRecorder runMarks;                          // the worker's list's timing marks (gpu_passes.h)
+    PassRecorder& Marks() { return runList ? runMarks : frame->marks; }
+    // What a draw's vertex shader draws; `vs` is its interned name (snapshot.h).
+    ShaderUse ShaderUseOf(int vs, const SnapshotTable& names)
+    {
+        if (vs < 0) return ShaderUse::Unknown;
+        while (shaderUses.size() <= size_t(vs)) shaderUses.push_back(UseOfShader(names.NameOf(int(shaderUses.size()))));
+        return shaderUses[size_t(vs)];
+    }
     static bool Stopped() { return InRun() && t_run->hazard != nullptr; }
     // A worker takes the home renderer's shared objects and settings; called before each run, as they can change between runs.
     void ShareFrom(Renderer& h)
@@ -485,6 +496,7 @@ public:
     void BeginRun(ID3D12GraphicsCommandList* l)
     {
         runList = l;
+        runMarks.Open(frame->timer, l);
         runGeneration++;
         uploadEpoch++;
         grouping = false;
@@ -873,7 +885,7 @@ public:
         static const sm3::Info noPixelShader{};
         ResolveTextures(b, st.tex, ps ? ps->info : noPixelShader, vs->info);
         memcpy(b.vb, vb, sizeof b.vb);
-        b.ib = ib; b.topo = topo;
+        b.ib = ib; b.topo = topo; b.pass = st.pass;
         b.indexed = ib.SizeInBytes && mesh->type != MATERIAL_POINTS;
 
         // a static prop's model pass: held, to be drawn with the others of its group as one instanced draw
@@ -987,6 +999,7 @@ private:
         uint32_t next = NoNextHeld;                 // the next draw of its group (ReleaseHeld)
     };
     struct HeldGroup { uint32_t first, last; };
+    std::vector<ShaderUse> shaderUses;              // by interned name
     std::vector<HeldDraw> held;
     std::vector<CPrimList> heldPrims;
     std::vector<HeldGroup> heldGroups;
@@ -1115,6 +1128,8 @@ private:
     void Record(const DrawBindings& b, const CPrimList* lists, int n)
     {
         auto* l = RecordList();
+        Marks().Enter(l, b.pass);
+        Marks().CountDraw();
         BindRoot(l, false);
         BindDraw(l, b, b.pso);
         for (int i = 0; i < n; i++)
@@ -1131,6 +1146,8 @@ private:
         const UINT instances = UINT(instanceScratch.size());
         const Alloc table = Temp(instanceScratch.data(), sizeof(InstanceEntry) * instances, sizeof(InstanceEntry));
         auto* l = RecordList();
+        Marks().Enter(l, lead.b.pass);
+        Marks().CountDraw();
         BindRoot(l, true);
         BindDraw(l, lead.b, lead.instancedPso);
         l->SetGraphicsRootShaderResourceView(RootVsBlock, lead.vsBlock);
@@ -1182,8 +1199,16 @@ public:
     {
         EndMultisampling();
         if (quality.ssao && frame->depthReadable)
+        {
+            frame->Mark(GpuPass::AmbientOcclusion);
             ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), frame->DepthReadFormat(), D3D12_RESOURCE_STATE_DEPTH_WRITE }, viewModelDepth, frame->reversedDepth);
-        if (quality.hdrTonemap && hdr) tonemapper.Apply(*frame, retire);
+        }
+        if (quality.hdrTonemap && hdr)
+        {
+            frame->Mark(GpuPass::ToneCurve);
+            tonemapper.Apply(*frame, retire);
+        }
+        if (quality.aa != AaMethod::None) frame->Mark(GpuPass::AntiAliasing);
         sceneView.viewModelDepth = viewModelDepth;
         switch (quality.aa)
         {
@@ -1199,6 +1224,7 @@ public:
     void EndMultisampling()
     {
         if (!msaa.Active()) return;
+        frame->Mark(GpuPass::AntiAliasing);
         msaa.Finish(*frame);
         sceneTargetsVersion++;
         generation = ~0ull;
@@ -1206,7 +1232,9 @@ public:
     // A copy or read of the back buffer within the multisampled scene: what is drawn so far is resolved into it.
     void ResolveScene()
     {
-        if (msaa.Active()) msaa.ResolveColor(*frame);
+        if (!msaa.Active()) return;
+        frame->Mark(GpuPass::Copies);
+        msaa.ResolveColor(*frame);
     }
 
     // A scaled or format-converting copy: one triangle sampling src's rect into dst's rect.

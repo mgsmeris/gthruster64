@@ -110,6 +110,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "aatest.inc"
 #include "reversedztest.inc"
 #include "passstatetest.inc"
+#include "gpupasstest.inc"
 
 int main(int argc, char** argv)
 {
@@ -118,6 +119,7 @@ int main(int argc, char** argv)
     setvbuf(stdout, nullptr, _IONBF, 0);      // a crash must not lose the lines before it
     printf("sa12test: native D3D12 shader API\n");
     passstate::PassStateTests();
+    gpupasstest::ClassificationTests();
 
     // 1. the export switch, on the installed module mapped without running it
     {
@@ -866,6 +868,16 @@ int main(int argc, char** argv)
                     g_testSnap = api->TakeSnapshot();
                     api->Color4ub(255, 255, 255, 255);
                     AntiAliasingTests(api, dev, [&] { tri(4); });
+                    {
+                        const StateSnapshot_t opaque = g_testSnap;
+                        shadow->EnableBlending(true);
+                        shadow->BlendFunc(SHADER_BLEND_SRC_ALPHA, SHADER_BLEND_ONE_MINUS_SRC_ALPHA);
+                        shadow->EnableDepthTest(false);
+                        shadow->EnableDepthWrites(false);
+                        const StateSnapshot_t blended = api->TakeSnapshot();
+                        gpupasstest::PassTimeTests(api, dev, opaque, blended, [&] { tri(4); });
+                        if (getenv("SA12_PASS_BENCH")) gpupasstest::PassCostBench(api, dev, opaque, blended, [&] { tri(4); });
+                    }
                     if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); AntiAliasingBench(api, dev, [&] { tri(4); }); }
                     g_testSnap = keep;
                 }

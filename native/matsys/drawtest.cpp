@@ -34,6 +34,7 @@
 #include "occluded_props.h"
 #include "occlusion_queries.h"
 #include "parallel_draws.h"
+#include "sa12/gpu_passes.h"
 #include "shader_system.h"
 #include "shader_util.h"
 #include "texture_services.h"
@@ -41,6 +42,8 @@
 #include "tone_mapping.h"
 #include "vpk.h"
 
+extern "C" uint64_t Sa12GpuPassTotals(sa12::GpuPassTotals* out);
+extern "C" void Sa12SampleGpuPasses(uint32_t passesEvery, uint32_t shadingEvery);
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
 extern "C" void Sa12SetLog(void (*log)(const char*), void* stockFactory);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
@@ -709,7 +712,23 @@ int main(int argc, char** argv) {
             *api, *device, lightmaps, util, config, stack->services(), queries, nullptr, hardware, shaders, nullptr, executor, copies, 3, 40});
         check(parallel != nullptr && parallel->workers() == 3, "three draw workers with their own copies of stdshader_dx9.dll");
         if (parallel) {
+            // every frame's passes timed, the frames in flight read before and after
+            const auto passTotals = [&] {
+                for (UINT i = 0; i <= sa12::GpuTimer::Slots; ++i) device->Present();
+                sa12::GpuPassTotals totals;
+                Sa12GpuPassTotals(&totals);
+                return totals;
+            };
+            Sa12SampleGpuPasses(1, 0);
+            const sa12::GpuPassTotals passesBefore = passTotals();
             const uint64_t parallelDraws = render(parallel.get(), withWorkers);
+            const sa12::GpuPassTotals passesAfter = passTotals();
+            Sa12SampleGpuPasses(8, 64);
+            uint64_t timedDraws = 0, timedTicks = 0;
+            for (size_t p = 0; p < sa12::GpuPassCount; ++p) {
+                timedDraws += passesAfter.draws[p] - passesBefore.draws[p];
+                timedTicks += passesAfter.ticks[p] - passesBefore.ticks[p];
+            }
             const ParallelDraws::Totals totals = parallel->totals();
             std::printf("  %llu draws on the workers, %llu on the render thread, %llu runs, %llu dropped%s%s\n",
                         static_cast<unsigned long long>(totals.workerDraws), static_cast<unsigned long long>(totals.renderThreadDraws),
@@ -717,6 +736,8 @@ int main(int argc, char** argv) {
                         totals.lastHazard ? ", last hazard: " : "", totals.lastHazard ? totals.lastHazard : "");
             check(totals.runs >= 3 && totals.dropped == 0 && totals.workerDraws >= 3u * kGrid * kGrid, "every frame's run was recorded on the workers",
                   totals.lastHazard ? totals.lastHazard : "");
+            check(timedDraws == parallelDraws && timedTicks > 0 && passesAfter.truncated == passesBefore.truncated,
+                  "the GPU time per pass has the draws of the workers' lists", std::to_string(timedDraws) + " of " + std::to_string(parallelDraws));
             check(parallelDraws == aloneDraws, "the workers made the same sa12 draw calls as the render thread alone",
                   std::to_string(aloneDraws) + " / " + std::to_string(parallelDraws));
             size_t differ = 0;
