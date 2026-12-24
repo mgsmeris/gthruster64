@@ -256,6 +256,10 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
     model->body = std::move(data.body);
     model->numBones = data.numBones;
     model->bonePoses = std::move(data.bonePoses);
+    model->boneReach = std::move(data.boneReach);
+    model->boneFlexReach = std::move(data.boneFlexReach);
+    model->meshLow = data.meshLow;
+    model->meshHigh = data.meshHigh;
     model->flexRecords = std::move(data.flexRecords);
 
     result->resident = true;

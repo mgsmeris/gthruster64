@@ -1,7 +1,9 @@
 #include "queued_mesh.h"
 
 #include <algorithm>
+#include <cstring>
 
+#include "../render/software_occluders.h"
 #include "queued_context.h"
 #include "sa12/vertexdesc.h"
 
@@ -58,6 +60,26 @@ void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, I
     } else {
         newBatch();
     }
+}
+
+std::shared_ptr<const occlusion::software::MeshPositions> QueuedMesh::positions() {
+    if (positions_ && positionsVersion_ == dataVersion_) return positions_;
+    positions_.reset();
+    const size_t bytes = static_cast<size_t>(vertexCount_) * stride_;
+    if (bytes == 0 || bytes > vertices_.size() || lockedVertices_) return nullptr;
+    VertexDesc_t desc;
+    sa12::ComputeVertexDesc(vertices_.data(), format_, desc);
+    if (desc.m_VertexSize_Position == 0) return nullptr;
+    auto copy = std::make_shared<occlusion::software::MeshPositions>();
+    copy->points.resize(static_cast<size_t>(vertexCount_));
+    const auto* source = reinterpret_cast<const uint8_t*>(desc.m_pPosition);
+    for (std::array<float, 3>& point : copy->points) {
+        std::memcpy(point.data(), source, sizeof point);
+        source += stride_;
+    }
+    positions_ = std::move(copy);
+    positionsVersion_ = dataVersion_;
+    return positions_;
 }
 
 // ---- vertices

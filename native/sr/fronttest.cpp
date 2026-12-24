@@ -834,6 +834,103 @@ void testFrontTriangles(const PackLibrary& library, const std::vector<std::strin
     rig.front.UnloadModel(&scene.hardware);
 }
 
+// The box an animated model is tested with against the occluders holds every vertex of the model, in poses no animation makes: bones
+// turned, stretched and thrown apart at random, some collapsed to a point. The vertices are posed here from the files.
+void testOccluderBoxes(const PackLibrary& library, const std::vector<std::string>& paths) {
+    constexpr int kModels = 40, kPoses = 8;
+    std::mt19937 random(31);
+    const auto between = [&](float low, float high) { return std::uniform_real_distribution<float>(low, high)(random); };
+    size_t models = 0, skinned = 0, vertices = 0, outside = 0, notAsked = 0, notCulled = 0, culledPastDepth = 0;
+    for (size_t at = 0; at < paths.size() && models < kModels; ++at) {
+        FrontRig rig(StudioDrawer::Mode::Inline, 1);
+        Scene scene;
+        if (!loadScene(library, {paths[at]}, rig, &scene)) continue;
+        MdlView mdl;
+        VvdView vvd;
+        std::string error;
+        int64_t count = 0;
+        if (!mdl.open(scene.files.mdl.data(), scene.files.mdl.size(), &error) || !vvd.open(scene.files.vvd.data(), scene.files.vvd.size(), &error)) continue;
+        const VvdVertex* source = vvd.vertices(&count);
+        const std::vector<BonePose> poses = readBonePoses(mdl);
+        const int numBones = mdl.header().numBones;
+        ++models;
+        skinned += numBones > 1;
+        DrawModelInfo info = {};
+        info.studioHdr = scene.header.data();
+        info.hardwareData = &scene.hardware;
+        for (int pose = 0; pose < kPoses; ++pose) {
+            std::vector<BoneMatrix> bones(static_cast<size_t>(numBones)), posed(bones.size());
+            for (BoneMatrix& bone : bones) {
+                const float yaw = between(-3.2f, 3.2f), pitch = between(-1.5f, 1.5f), scale = random() % 5 == 0 ? 0.0f : between(0.3f, 3.0f);
+                const float cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+                const float axes[3][3] = {{cy * cp, -sy, cy * sp}, {sy * cp, cy, sy * sp}, {-sp, 0.0f, cp}};
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) bone.m[r][c] = axes[r][c] * scale;
+                    bone.m[r][3] = between(-200.0f, 200.0f);
+                }
+                if (random() % 4 == 0)
+                    for (int r = 0; r < 3; ++r) bone.m[r][0] += between(-1.0f, 1.0f);      // sheared
+            }
+            posed = bones;
+            computePoseToWorld(poses, kBoneUsedByVertexLod0, bones.data(), posed.data());
+            float low[3] = {}, high[3] = {};
+            bool asked = false;
+            rig.render.boxIsHidden = [&](const float boxLow[3], const float boxHigh[3], const float (*)[4]) {
+                std::copy_n(boxLow, 3, low);
+                std::copy_n(boxHigh, 3, high);
+                asked = true;
+                return true;
+            };
+            const auto draw = [&] {
+                asked = false;
+                rig.front.BeginFrame();
+                rig.front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+                rig.front.EndFrame();
+                rig.render.presentFrame();
+                rig.render.executeFrames();
+            };
+            draw();
+            notAsked += !asked;
+            if (!asked) continue;
+            for (int64_t v = 0; v < count; ++v) {
+                float world[3] = {};
+                float total = 0.0f;
+                const int weights = std::clamp<int>(source[v].numBones, 1, kMaxBonesPerVertex);
+                for (int k = 0; k < weights; ++k) total += source[v].weight[k];
+                if (total <= 0.0f) continue;
+                for (int k = 0; k < weights; ++k) {
+                    const BoneMatrix& m = posed[poses.empty() ? 0 : static_cast<size_t>(static_cast<uint8_t>(source[v].bone[k]))];
+                    const Vec3& p = source[v].position;
+                    for (int r = 0; r < 3; ++r) world[r] += source[v].weight[k] / total * (m.m[r][0] * p.x + m.m[r][1] * p.y + m.m[r][2] * p.z + m.m[r][3]);
+                }
+                ++vertices;
+                for (int r = 0; r < 3; ++r)
+                    if (world[r] < low[r] - 0.01f || world[r] > high[r] + 0.01f) {
+                        ++outside;
+                        break;
+                    }
+            }
+            if (pose > 0) continue;
+            const auto drawnOps = [&] { return rig.render.frames.back().size(); };
+            const size_t culledOps = drawnOps();
+            rig.render.materialDrawsPastDepth = [](void*) { return true; };
+            draw();
+            culledPastDepth += drawnOps() == culledOps;
+            rig.render.materialDrawsPastDepth = nullptr;
+            rig.render.boxIsHidden = nullptr;
+            draw();
+            notCulled += drawnOps() == culledOps;
+        }
+        rig.render.boxIsHidden = nullptr;
+        rig.front.UnloadModel(&scene.hardware);
+    }
+    printf("occluder boxes: %zu models (%zu with several bones), %zu posed vertices, %zu outside their box\n", models, skinned, vertices, outside);
+    check(models >= 20 && skinned >= 5 && notAsked == 0, "every animated model asks for its box", std::to_string(notAsked) + " did not");
+    check(outside == 0, "the box holds every vertex in any pose", std::to_string(outside) + " outside");
+    check(notCulled == 0, "a hidden model records nothing, a visible one does", std::to_string(notCulled));
+    check(culledPastDepth == 0, "a hidden model with a material that ignores depth is drawn", std::to_string(culledPastDepth));
+}
+
 // The bone and hitbox draws: the shapes of stock's two functions (bone prisms of half width 2 around each parent-to-bone segment,
 // hitbox boxes coloured by group), the call rules of the debug modes, and the wireframe flag drawing the model with the wireframe material.
 void testDebugDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
@@ -1530,6 +1627,7 @@ int main(int argc, char** argv) {
     testDrawsOutsideFrame(library, candidates);
     testDecalSubstitution(library, candidates);
     testFrontTriangles(library, candidates);
+    testOccluderBoxes(library, candidates);
     testDebugDraws(library, candidates);
 
     printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");

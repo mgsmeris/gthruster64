@@ -8,11 +8,16 @@
 // game thread's copy answers the queries and keeps the data the game wrote, and every change is recorded.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "materialsystem/imesh.h"
 
 #include "gmod/imatrendercontext.h"
+
+namespace occlusion::software {
+struct MeshPositions;
+}
 
 namespace g64ms {
 
@@ -39,6 +44,9 @@ public:
     int pendingIndices() const { return indexCount_; }
     const uint8_t* vertexData() const { return vertices_.data(); }
     const uint16_t* indexData() const { return indices_.data(); }
+    // A copy of a static mesh's vertex positions, made when first asked for and again after the mesh was written (the occluders of
+    // software_occlusion.h, whose workers read it while the game goes on). Null for a mesh without positions.
+    std::shared_ptr<const occlusion::software::MeshPositions> positions();
     // The data was sent: a dynamic mesh may start a new batch.
     void drawn() { drawn_ = true; }
     bool isDrawn() const { return drawn_; }
@@ -116,6 +124,8 @@ private:
     bool lockedVertices_ = false, lockedIndices_ = false;
     bool drawn_ = true;
     uint32_t dataVersion_ = 0;
+    std::shared_ptr<const occlusion::software::MeshPositions> positions_;
+    uint32_t positionsVersion_ = 0;     // the data version positions_ was copied at
     IMesh* vertexOverride_ = nullptr;
     IMesh* indexOverride_ = nullptr;
     struct Modify {

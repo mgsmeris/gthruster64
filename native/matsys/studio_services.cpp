@@ -169,6 +169,14 @@ bool StudioServices::staticPropHidden(const float boxMin[3], const float boxMax[
     return occluded_.hidden(*context_, queue_->frameNumber(), boxMin, boxMax, modelToWorld, modelPass);
 }
 
+bool StudioServices::drawsPastDepth(void* handle) {
+    Material& material = *materialOf(handle);
+    if (material.GetMaterialVarFlag(MATERIAL_VAR_IGNOREZ | MATERIAL_VAR_ZNEARER)) return true;
+    bool found = false;
+    const IMaterialVar* sway = material.FindVar("$treesway", &found, false);
+    return found && sway && sway->GetIntValueInternal() != 0;
+}
+
 void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {
     return alignment <= kFrameDataAlignment ? queue_->recording().allocateData(bytes) : nullptr;
 }

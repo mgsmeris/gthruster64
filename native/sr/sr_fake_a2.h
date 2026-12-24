@@ -89,6 +89,12 @@ class FakeRenderFront final : public RenderFront {
 public:
     // Called by the executor for every geometry a draw uses; false marks a draw of freed geometry.
     std::function<bool(GeometryHandle)> geometryIsLive;
+    // Asked for every box the front tests against the occluders, and for the materials of the ones it hides.
+    std::function<bool(const float low[3], const float high[3], const float modelToWorld[3][4])> boxIsHidden;
+    std::function<bool(void* material)> materialDrawsPastDepth;
+
+    bool staticPropHidden(const float low[3], const float high[3], const float modelToWorld[3][4], bool) override { return boxIsHidden && boxIsHidden(low, high, modelToWorld); }
+    bool drawsPastDepth(void* material) override { return materialDrawsPastDepth && materialDrawsPastDepth(material); }
 
     OrderedSlot reserveOrdered() override {
         std::lock_guard<std::mutex> lock(mutex_);

@@ -54,6 +54,7 @@ extern "C" void Sa12GroupDraws(bool on);
 extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances);
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
 extern "C" void Sa12SetOccludedProps(bool on);
+extern "C" void Sa12SetSoftwareOcclusion(bool on);
 extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
 extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
 
@@ -209,6 +210,50 @@ struct Scene {
     Material* material;
     std::string baseTexture;   // the $basetexture name as the .vmt gave it
 };
+
+// Two triangles a cell over a rectangle of the plane z = 0, each cell with corners of its own, as the world's surfaces: a static
+// mesh's vertices and the indices that draw it.
+std::vector<uint16_t> fillWallMesh(IMesh& mesh, VertexFormat_t format, float x, float y, float width, float height, int columns, int rows) {
+    MeshDesc_t desc;
+    const int cells = columns * rows;
+    mesh.SetPrimitiveType(MATERIAL_TRIANGLES);
+    mesh.LockMesh(cells * 4, 0, desc);
+    std::vector<uint16_t> indices;
+    for (int cell = 0; cell < cells; ++cell) {
+        for (int corner = 0; corner < 4; ++corner) {
+            const int column = cell % columns + (corner == 1 || corner == 2), row = cell / columns + (corner >= 2);
+            const int vertex = cell * 4 + corner;
+            const float u = static_cast<float>(column) / static_cast<float>(columns), v = static_cast<float>(row) / static_cast<float>(rows);
+            const auto at = [&](auto* base, int stride) { return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(base) + vertex * stride); };
+            const float position[3] = {x + u * width, y + v * height, 0.0f}, normal[3] = {0.0f, 0.0f, 1.0f};
+            std::memcpy(at(desc.m_pPosition, desc.m_VertexSize_Position), position, sizeof position);
+            if (desc.m_VertexSize_Normal && !(format & VERTEX_FORMAT_COMPRESSED)) std::memcpy(at(desc.m_pNormal, desc.m_VertexSize_Normal), normal, sizeof normal);
+            if (desc.m_VertexSize_Color) std::memset(at(desc.m_pColor, desc.m_VertexSize_Color), 0xFF, 4);
+            for (int t = 0; t < 2; ++t)
+                if (desc.m_VertexSize_TexCoord[t]) {
+                    float* coordinate = at(desc.m_pTexCoord[t], desc.m_VertexSize_TexCoord[t]);
+                    coordinate[0] = u;
+                    coordinate[1] = v;
+                }
+        }
+        // clockwise seen from +z
+        const auto first = static_cast<uint16_t>(cell * 4);
+        for (const int corner : {0, 3, 2, 0, 2, 1}) indices.push_back(static_cast<uint16_t>(first + corner));
+    }
+    mesh.UnlockMesh(cells * 4, 0, desc);
+    return indices;
+}
+
+// The range of a static mesh's triangles the game draws in a view: indices written into a dynamic mesh over the static vertices.
+void drawIndexed(g64ms::IMatRenderContext& context, IMesh* vertices, const std::vector<uint16_t>& indices) {
+    IMesh* mesh = context.GetDynamicMesh(false, vertices, nullptr, nullptr);
+    MeshDesc_t desc;
+    mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+    mesh->LockMesh(0, static_cast<int>(indices.size()), desc);
+    for (size_t i = 0; i < indices.size(); ++i) desc.m_pIndices[i] = static_cast<unsigned short>(indices[i] + desc.m_nFirstVertex);
+    mesh->UnlockMesh(0, static_cast<int>(indices.size()), desc);
+    mesh->Draw();
+}
 
 }   // namespace
 
@@ -1361,6 +1406,194 @@ int main(int argc, char** argv) {
                 }
                 const int occValidation = Sa12DebugErrors(first, sizeof first);
                 check(occValidation == 0, "D3D12 validation layer: no errors from the occluder captures", occValidation ? first : "");
+            }
+
+            // 6g. software occlusion (docs/software-occlusion.md): a wall of the world drawn as the engine draws it (indices of the view over a
+            // static mesh, the identity model matrix), a faded pane of the same shader beside it, and a door with a matrix of its own.
+            // The camera moves and turns every frame. Only props wholly behind the wall are culled, in the frames that move too, and
+            // the pixels equal those drawn with the option off.
+            std::printf("software occlusion\n");
+            {
+                Material* wallMaterial = nullptr;
+                for (const Scene& entry : scene)
+                    if (SoftwareOcclusion::solid(*entry.material)) {
+                        wallMaterial = entry.material;
+                        break;
+                    }
+                check(wallMaterial != nullptr, "a solid world material in the scene");
+                constexpr float kWallZ = -100.0f, kWallWidth = 120.0f, kWallHeight = 80.0f, kPropZ = -300.0f, kPropSize = 16.0f;
+                constexpr float kPaneX = 80.0f, kPaneWidth = 40.0f, kDoorX = -100.0f, kDoorSize = 30.0f;
+                constexpr int kFrames = 12, kKnownFrame = 1;    // the wall's triangles are learnt from frame 0
+                const auto cameraX = [](int frame) { return -8.0f + 2.5f * static_cast<float>(frame); };
+                const auto cameraTurn = [](int frame) { return 1.5f * static_cast<float>(frame % 5) - 3.0f; };     // degrees
+                struct Place {
+                    float x, y, z;
+                };
+                std::vector<Place> places;
+                for (float y = -200.0f; y <= 200.0f; y += 25.0f)
+                    for (float x = -330.0f; x <= 330.0f; x += 30.0f) places.push_back({x, y, kPropZ});
+                places.push_back({0.0f, 0.0f, -60.0f});     // in front of the wall
+                struct Run {
+                    std::vector<std::vector<uint8_t>> frames;
+                    std::vector<std::vector<bool>> culled;
+                    size_t elsewhereCulled = 0;
+                };
+                const auto renderRun = [&](bool software, bool captures, g64ms::BufferExecutor* runs) {
+                    Run out;
+                    Sa12SetSoftwareOcclusion(software);
+                    Sa12SetOccludedProps(captures);
+                    context.setRenderTarget(0, 0);
+                    context.setViewport({0, 0, backWidth, backHeight});
+                    g64ms::RenderQueue queue({&executor, 2, true, runs});
+                    g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                    OccludedProps occluded;
+                    occluded.attach(queue, queued);
+                    const VertexFormat_t wallFormat = wallMaterial->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                    IMesh* wall = queued.CreateStaticMesh(wallFormat, "drawtest", static_cast<g64ms::IMaterial*>(wallMaterial));
+                    const std::vector<uint16_t> wallIndices = fillWallMesh(*wall, wallFormat, -0.5f * kWallWidth, -0.5f * kWallHeight, kWallWidth, kWallHeight, 6, 4);
+                    IMesh* pane = queued.CreateStaticMesh(wallFormat, "drawtest", static_cast<g64ms::IMaterial*>(wallMaterial));
+                    const std::vector<uint16_t> paneIndices = fillWallMesh(*pane, wallFormat, kPaneX, -0.5f * kWallHeight, kPaneWidth, kWallHeight, 2, 2);
+                    Material* propMaterial = propMaterials[0];
+                    const VertexFormat_t propFormat = propMaterial->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                    IMesh* prop = queued.CreateStaticMesh(propFormat, "drawtest", static_cast<g64ms::IMaterial*>(propMaterial));
+                    fillQuadMesh(*prop, propFormat, -0.5f, -0.5f, 1.0f, 1.0f);
+                    const auto beginView = [&](int frame) {
+                        queued.ClearColor4ub(255, 0, 255, 255);
+                        queued.ClearBuffers(true, true, false);
+                        queued.MatrixMode(MATERIAL_PROJECTION);
+                        queued.LoadIdentity();
+                        queued.PerspectiveX(90.0, static_cast<double>(backWidth) / backHeight, 4.0, 4000.0);
+                        queued.MatrixMode(MATERIAL_VIEW);
+                        queued.LoadIdentity();
+                        queued.Rotate(cameraTurn(frame), 0.0f, 1.0f, 0.0f);
+                        queued.Translate(-cameraX(frame), 0.0f, 0.0f);
+                        queued.MatrixMode(MATERIAL_MODEL);
+                        queued.LoadIdentity();
+                    };
+                    const float boxMin[3] = {-0.5f, -0.5f, -0.5f}, boxMax[3] = {0.5f, 0.5f, 0.5f};
+                    for (int frame = 0; frame < kFrames; ++frame) {
+                        const uint64_t gameFrame = queue.frameNumber();
+                        queued.Viewport(0, 0, backWidth, backHeight);
+                        beginView(frame);
+                        queued.DisableAllLocalLights();
+                        queued.SetNumBoneWeights(0);
+                        // the world at z kWallZ needs vertices there: its view is moved instead, so that the model matrix stays the identity
+                        queued.MatrixMode(MATERIAL_VIEW);
+                        queued.Translate(0.0f, 0.0f, kWallZ);
+                        queued.MatrixMode(MATERIAL_MODEL);
+                        queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
+                        drawIndexed(queued, wall, wallIndices);
+                        wallMaterial->AlphaModulate(0.5f);
+                        queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
+                        drawIndexed(queued, pane, paneIndices);
+                        wallMaterial->AlphaModulate(1.0f);
+                        // the door ends the world
+                        queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
+                        queued.Translate(kDoorX, 0.0f, 0.0f);
+                        queued.Scale(kDoorSize, kDoorSize, 1.0f);
+                        drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), wallFormat, -0.5f, -0.5f, 1.0f, 1.0f);
+                        occluded.software().finishGrid();   // however busy the machine is
+                        out.culled.emplace_back(places.size(), false);
+                        for (size_t i = 0; i < places.size(); ++i) {
+                            const Place& p = places[i];
+                            occluded.markCapture(queue.recording(), queued, gameFrame);
+                            const float modelToWorld[3][4] = {{kPropSize, 0, 0, p.x}, {0, kPropSize, 0, p.y}, {0, 0, kPropSize, p.z - kWallZ}};
+                            const bool hidden = occluded.hidden(queued, gameFrame, boxMin, boxMax, modelToWorld, true);
+                            out.culled.back()[i] = hidden;
+                            if (hidden) continue;
+                            queued.Bind(static_cast<g64ms::IMaterial*>(propMaterial), nullptr);
+                            Vector4D cube[6];
+                            for (int side = 0; side < 6; ++side) cube[side].Init(0.3f + 0.1f * static_cast<float>(side), 0.5f, 0.4f + 0.05f * static_cast<float>(i % 7), 1.0f);
+                            queued.SetAmbientLightCube(cube);
+                            queued.MatrixMode(MATERIAL_MODEL);
+                            queued.LoadIdentity();
+                            queued.Translate(p.x, p.y, p.z - kWallZ);
+                            queued.Scale(kPropSize, kPropSize, kPropSize);
+                            prop->Draw();
+                        }
+                        // the same questions in views the grid is not of: another camera after a clear, the depth range of the view model, stencil on
+                        const auto askHidden = [&] {
+                            const float behind[3][4] = {{kPropSize, 0, 0, 0}, {0, kPropSize, 0, 0}, {0, 0, kPropSize, kPropZ - kWallZ}};
+                            return occluded.hidden(queued, gameFrame, boxMin, boxMax, behind, false);
+                        };
+                        if (software && !captures && frame > kKnownFrame) {
+                            check(frame != kKnownFrame + 1 || askHidden(), "the prop in the middle is hidden in the grid's view");
+                            queued.DepthRange(0.0f, 0.1f);
+                            out.elsewhereCulled += askHidden();
+                            queued.DepthRange(0.0f, 1.0f);
+                            queued.SetStencilEnable(true);
+                            out.elsewhereCulled += askHidden();
+                            queued.SetStencilEnable(false);
+                            queued.MatrixMode(MATERIAL_VIEW);
+                            queued.PushMatrix();
+                            queued.Rotate(20.0f, 0.0f, 1.0f, 0.0f);
+                            out.elsewhereCulled += askHidden();
+                            queued.PopMatrix();
+                            queued.MatrixMode(MATERIAL_MODEL);
+                        }
+                        queued.endFrame();
+                        queued.finish();
+                        out.frames.emplace_back(static_cast<size_t>(backWidth) * backHeight * 4);
+                        context.readPixels(0, 0, backWidth, backHeight, out.frames.back().data());
+                        device->Present();
+                    }
+                    for (IMesh* mesh : {wall, pane, prop}) queued.DestroyStaticMesh(mesh);
+                    queued.finish();
+                    occluded.detach(queued);
+                    return out;
+                };
+                // Whether the prop lies behind the wall from the frame's camera, `margin` units (at the wall) inside its outline or outside it.
+                const auto behindWall = [&](int frame, const Place& p, float margin) {
+                    const float eye = cameraX(frame), nearZ = p.z + 0.5f * kPropSize, farZ = p.z - 0.5f * kPropSize;
+                    if (nearZ > kWallZ) return false;
+                    for (const float z : {nearZ, farZ})
+                        for (const float side : {-0.5f, 0.5f}) {
+                            const float scale = kWallZ / z;
+                            if (std::fabs(eye + (p.x + side * kPropSize - eye) * scale) > 0.5f * kWallWidth - margin) return false;
+                            if (std::fabs((p.y + side * kPropSize) * scale) > 0.5f * kWallHeight - margin) return false;
+                        }
+                    return true;
+                };
+                renderRun(false, false, nullptr);       // pipelines and textures made before the runs compared
+                const Run reference = renderRun(false, false, nullptr);
+                size_t drawnPixels = 0;
+                for (size_t i = 0; i < reference.frames[0].size(); i += 4)
+                    drawnPixels += reference.frames[0][i] != 255 || reference.frames[0][i + 1] != 0 || reference.frames[0][i + 2] != 255;
+                check(drawnPixels > 10000, "the wall, the pane, the door and the props are drawn", std::to_string(drawnPixels) + " pixels");
+                struct Case {
+                    const char* name;
+                    Run run;
+                };
+                Case cases[] = {{"render thread", renderRun(true, false, nullptr)},
+                                {"3 workers", renderRun(true, false, parallel.get())},
+                                {"with the captures", renderRun(true, true, nullptr)}};
+                Sa12SetSoftwareOcclusion(false);
+                Sa12SetOccludedProps(false);
+                for (const Case& c : cases) {
+                    const std::string label = std::string(" (") + c.name + ")";
+                    size_t culled = 0, wrong = 0, missed = 0, expected = 0, bytes = 0;
+                    constexpr float kCellAtWall = 4.0f;      // units: the grid may miss a prop this close to the wall's outline
+                    for (int f = 0; f < kFrames; ++f) {
+                        for (size_t i = 0; i < places.size(); ++i) {
+                            const bool hidden = c.run.culled[static_cast<size_t>(f)][i], sure = f >= kKnownFrame && behindWall(f, places[i], kCellAtWall);
+                            culled += hidden;
+                            wrong += hidden && !behindWall(f, places[i], 0.0f);
+                            expected += sure;
+                            missed += sure && !hidden;
+                        }
+                        for (size_t i = 0; i < reference.frames[static_cast<size_t>(f)].size(); ++i)
+                            bytes += reference.frames[static_cast<size_t>(f)][i] != c.run.frames[static_cast<size_t>(f)][i];
+                    }
+                    std::printf("  %s: %zu props culled in %d frames of a moving camera\n", c.name, culled, kFrames);
+                    check(expected > 100 && missed == 0, ("every prop well behind the wall is culled while the camera moves" + label).c_str(),
+                          std::to_string(missed) + " of " + std::to_string(expected) + " missed");
+                    check(wrong == 0, ("no prop beside the wall, behind the pane or the door is culled" + label).c_str(), std::to_string(wrong));
+                    check(c.run.elsewhereCulled == 0, ("nothing is culled in another view, in the view model's depth range or under a stencil" + label).c_str(),
+                          std::to_string(c.run.elsewhereCulled));
+                    check(bytes == 0, ("the pixels with culling equal those without" + label).c_str(), std::to_string(bytes) + " bytes differ");
+                }
+                const int softwareValidation = Sa12DebugErrors(first, sizeof first);
+                check(softwareValidation == 0, "D3D12 validation layer: no errors from the software occlusion's frames", softwareValidation ? first : "");
             }
 
             parallel.reset();

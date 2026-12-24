@@ -4,6 +4,7 @@
 #include "triangles.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -62,6 +63,18 @@ float largestScale(const Matrix3x4& m) {
     for (int column = 0; column < 3; ++column)
         largest = std::max(largest, m[0][column] * m[0][column] + m[1][column] * m[1][column] + m[2][column] * m[2][column]);
     return std::sqrt(largest);
+}
+
+// The most a bone matrix lengthens any vector: its longest column when the columns are square to each other (a turn and a scale),
+// else the root of the sum of their squares, which is never less.
+float largestStretch(const BoneMatrix& bone) {
+    const auto& m = bone.m;
+    const auto product = [&](int a, int b) { return m[0][a] * m[0][b] + m[1][a] * m[1][b] + m[2][a] * m[2][b]; };
+    const float x = product(0, 0), y = product(1, 1), z = product(2, 2);
+    constexpr float kSquare = 1e-3f, kRounding = 1.002f;
+    const float largest = std::max({x, y, z});
+    const bool square = std::max({std::fabs(product(0, 1)), std::fabs(product(0, 2)), std::fabs(product(1, 2))}) <= kSquare * largest;
+    return std::sqrt(square ? largest * kRounding : x + y + z);
 }
 
 bool openFiles(const PrepareInputs& inputs, MdlView* mdl, VvdView* vvd, VtxView* vtx, std::string* error) {
@@ -317,8 +330,10 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
     const BoneMatrix* bones = asBones(boneToWorld);
 
-    if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) && renderMeshCount_ == 0 && entityHiddenByOccluders(header, bones)) return;
     if (drawDirect(info, bones, flags)) return;
+    if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
+        entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights))
+        return;
 
     // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own, STUDIORENDER_DRAW_WIREFRAME with the
     // wireframe material (the z-buffered one when the configuration asks for it) unless a material is forced already.
@@ -404,37 +419,52 @@ bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4&
     return true;
 }
 
-// shaderapi_occluded_props (docs/hiz-occlusion.md): the prop lay behind the world in a recent frame of the main view. Its model,
-// decal and shadow calls all come here and get the same answer within a frame; only the model's is counted. The box tested is
-// the union of the view box and the hull: a model whose $bbox is too small for its mesh would otherwise vanish while in view.
+// shaderapi_occluded_props and shaderapi_software_occlusion (docs/hiz-occlusion.md, docs/software-occlusion.md): the prop lies
+// behind the world in the main view. Its model, decal and shadow calls all come here; only the model's is counted. The box tested
+// is the mesh's own: a workshop model's view box and hull may both be too small for it.
 bool StudioRenderFront::hiddenByOccluders(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t passes) const {
-    const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
-    const RenderBox box = renderBox(header);
-    const float low[3] = {std::min(box.low.x, header.hullMin.x), std::min(box.low.y, header.hullMin.y), std::min(box.low.z, header.hullMin.z)};
-    const float high[3] = {std::max(box.high.x, header.hullMax.x), std::max(box.high.y, header.hullMax.y), std::max(box.high.z, header.hullMax.z)};
-    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0);
+    const HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
+    if (!model || model->numBones > 1 || model->meshHigh.x < model->meshLow.x) return false;    // the call has one matrix only
+    const float low[3] = {model->meshLow.x, model->meshLow.y, model->meshLow.z}, high[3] = {model->meshHigh.x, model->meshHigh.y, model->meshHigh.z};
+    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0) && !drawsPastDepth(*model);
 }
 
 // The same test for an animated model (an entity): only the world occludes, and the world does not move, so a moving entity is
-// tested where it is now. Its box is the box of its bone origins grown on every side by the model's bounding radius (times the
-// largest bone scale): a vertex lies within that distance of the bones that move it. Shadow-depth, stats and wireframe draws, and
-// render-mesh overrides, are never culled; a model at the eye (the view model) always reaches the near plane and is kept there.
-bool StudioRenderFront::entityHiddenByOccluders(const MdlHeader& header, const BoneMatrix* bones) const {
-    const int count = std::clamp(header.numBones, 1, 256);   // stock's bone loops stop at 0x100
-    float low[3] = {bones[0].m[0][3], bones[0].m[1][3], bones[0].m[2][3]};
-    float high[3] = {low[0], low[1], low[2]};
-    float scale = 1.0f;
-    for (int i = 0; i < count; ++i) {
-        for (int k = 0; k < 3; ++k) {
-            low[k] = std::min(low[k], bones[i].m[k][3]);
-            high[k] = std::max(high[k], bones[i].m[k][3]);
-        }
-        scale = std::max(scale, largestScale(*reinterpret_cast<const Matrix3x4*>(&bones[i])));
+// tested where it is now. A vertex is a blend of where each of its bones puts it, and a bone puts it within its reach (measured when
+// the model was built, model_data.h) of the bone's origin, so the box round those spheres holds the model in any pose: collapsed or
+// stretched bones, jiggle bones, a view box that is empty or too small. Bones that move no vertex may hold anything. The model's
+// decals and shadows lie on the same vertices; a model attached to it (a weapon, a hat) is a call of its own.
+bool StudioRenderFront::entityHiddenByOccluders(const DrawModelInfo& info, const BoneMatrix* bones, const float* flexWeights, const float* flexDelayedWeights) const {
+    const HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
+    if (!model) return false;
+    float flex = 0.0f;
+    if (flexWeights) {
+        flex = 1.0f;    // a flex with a ramp is at full weight between its targets, whatever the controller's
+        const int count = static_cast<const MdlHeader*>(info.studioHdr)->numFlexDesc;
+        for (int i = 0; i < count; ++i) flex = std::max({flex, std::fabs(flexWeights[i]), flexDelayedWeights ? std::fabs(flexDelayedWeights[i]) : 0.0f});
     }
-    const float grow = boundingRadius(header) * scale;
-    for (int k = 0; k < 3; ++k) { low[k] -= grow; high[k] += grow; }
+    float low[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, high[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (size_t i = 0; i < model->boneReach.size(); ++i) {
+        if (model->boneReach[i] < 0.0f) continue;
+        const float reach = (model->boneReach[i] + flex * model->boneFlexReach[i]) * largestStretch(bones[i]);
+        for (int k = 0; k < 3; ++k) {
+            const float at = bones[i].m[k][3];
+            if (!std::isfinite(at) || !std::isfinite(reach)) return false;
+            low[k] = std::min(low[k], at - reach);
+            high[k] = std::max(high[k], at + reach);
+        }
+    }
+    if (low[0] > high[0]) return false;
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
-    return services_->front->staticPropHidden(low, high, identity, true);
+    return services_->front->staticPropHidden(low, high, identity, true) && !drawsPastDepth(*model);
+}
+
+// Whether one of the materials the model can be drawn with now shows where the model is hidden, whichever body and skin are asked for.
+bool StudioRenderFront::drawsPastDepth(const HardwareModel& model) const {
+    const auto shows = [&](void* material) { return material && services_->front->drawsPastDepth(material); };
+    const OverrideState& overrides = context_.current().overrides;
+    return shows(overrides.forced) || std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), shows) ||
+           (!overrides.forced && std::any_of(model.materials.begin(), model.materials.end(), shows));
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
