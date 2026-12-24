@@ -1,9 +1,10 @@
 // Image-quality options of the D3D12 shader API (gthruster-options.txt: gfx_aa,
-// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap, gfx_reversed_z; the
+// gfx_mip_bias, gfx_shadow_res, gfx_ssao, gfx_soft_shadows, gfx_hdr_tonemap, gfx_reversed_z, gfx_render_scale; the
 // anti-aliasing method also from the game's settings through Sa12SetAaMethod). With all of them off
 // nothing here runs and the renderer draws as the reference does. Included by draw.h; the settings
 // are applied by texture.h (samplers), aa.h, msaa.h, taa.h, sharpen.h, ssao.h and tonemap.h (passes
-// over the finished scene), sm3hlsl.h (shadow filtering), depth.h (depth convention) and
+// over the finished scene), sm3hlsl.h (shadow filtering), depth.h (depth convention),
+// render_scale.h (the scene's resolution) and
 // shaderapi12.cpp (shadow map size).
 #pragma once
 #include <cstddef>
@@ -55,11 +56,14 @@ struct ImageQuality
     bool softShadows = false;   // gfx_soft_shadows: filtered shadow map compares (sm3hlsl.h)
     bool hdrTonemap = false;    // gfx_hdr_tonemap: a filmic curve on HDR maps (tonemap.h)
     bool reversedZ = false;     // gfx_reversed_z: float depth buffers with 1 at the near plane (depth.h); read when the device is made
+    int renderScale = 100;      // gfx_render_scale: per cent of the back buffer's width and height the scene is drawn at (render_scale.h); 100 off
 
     // Whether a pass runs over the scene before the interface is drawn (shaderapi12.cpp: FinishScene).
-    bool ScenePasses() const { return aa != AaMethod::None || ssao || hdrTonemap; }
+    bool ScenePasses() const { return aa != AaMethod::None || ssao || hdrTonemap || Scales(); }
     // Whether the scene's depth buffer must be readable by a shader.
-    bool ReadsDepth() const { return ssao || IsTemporal(aa); }
+    bool ReadsDepth() const { return ssao || IsTemporal(aa) || Scales(); }
+    // Whether the scene may be drawn at a lower resolution. The multisampled methods draw it at full size.
+    bool Scales() const { return renderScale < 100 && !IsMultisampled(aa); }
 };
 
 // gfx_mip_bias, in mip levels. A negative bias samples a larger mip and gains sharpness at the cost

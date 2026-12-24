@@ -108,6 +108,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "scenefxtest.inc"
 #include "hdrtest.inc"
 #include "aatest.inc"
+#include "renderscaletest.inc"
 #include "reversedztest.inc"
 #include "passstatetest.inc"
 
@@ -866,6 +867,7 @@ int main(int argc, char** argv)
                     g_testSnap = api->TakeSnapshot();
                     api->Color4ub(255, 255, 255, 255);
                     AntiAliasingTests(api, dev, [&] { tri(4); });
+                    RenderScaleTests(api, dev, [&] { tri(4); });
                     if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); AntiAliasingBench(api, dev, [&] { tri(4); }); }
                     g_testSnap = keep;
                 }

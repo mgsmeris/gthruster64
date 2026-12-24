@@ -56,6 +56,8 @@ public:
         if (!s) return;
         if (s->open) return;
         f.List()->BeginQuery(heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(h - 1));
+        // a scene drawn at a lower resolution (render_scale.h) covers fewer pixels: the game gets the count of the full size
+        s->pixelScale = f.scaled ? float(f.width) * float(f.height) / (float(f.scaled->width) * float(f.scaled->height)) : 1.0f;
         s->open = true; s->generation = f.generation; s->ended = false;
         openCount++;
     }
@@ -89,11 +91,12 @@ public:
             if (f.Completed() < s->fence) return -1;
         }
         uint64_t n = mapped[h - 1];
+        if (s->pixelScale != 1.0f) n = uint64_t(double(n) * s->pixelScale + 0.5);
         return n > 0x7FFFFFFF ? 0x7FFFFFFF : int(n);
     }
 
 private:
-    struct Slot { bool used = false, open = false, ended = false, failed = false; uint64_t generation = 0, fence = 0; };
+    struct Slot { bool used = false, open = false, ended = false, failed = false; uint64_t generation = 0, fence = 0; float pixelScale = 1.0f; };
     Slot* Get(uintptr_t h) { return h > 0 && h <= slots.size() && slots[h - 1].used ? &slots[h - 1] : nullptr; }
     ComPtr<ID3D12QueryHeap> heap;
     ComPtr<ID3D12Resource> results;

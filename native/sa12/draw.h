@@ -15,6 +15,7 @@
 #include "proftime.h"
 #include "depth.h"
 #include "msaa.h"
+#include "render_scale.h"
 #include "sharpen.h"
 #include "ssao.h"
 #include "taa.h"
@@ -56,7 +57,8 @@ struct Targets
     D3D12_CPU_DESCRIPTOR_HANDLE extra[3]{};
     DXGI_FORMAT extraFormat[3] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN };
     int extraCount = 0;
-    UINT width = 0, height = 0;
+    UINT width = 0, height = 0;                 // as the game knows them: the back buffer's own size also while the scene is drawn small
+    float scaleX = 1.0f, scaleY = 1.0f;         // pixels drawn per pixel of width and height: below 1 for the small scene (render_scale.h)
     UINT samples = 1;                           // samples per pixel: above 1 for the multisampled scene (msaa.h)
     uint64_t key = 0;                           // changes when the targets change
 };
@@ -228,6 +230,8 @@ public:
     SceneMultisampling msaa;
     TemporalAntiAliasing taa;
     Sharpener sharpener;
+    SceneScaler scaler;
+    UINT passWidth = 0, passHeight = 0;   // the picture size the passes over the scene last ran at
     AmbientOcclusion ssao;
     Tonemapper tonemapper;
     SceneProjection sceneProjection;      // of the latest scene draw to the back buffer (ShaderApi::TrackSceneBoundary)
@@ -236,7 +240,7 @@ public:
     // shaderapi_occluded_props (occluders.h, docs/hiz-occlusion.md): the main view's world depth captured for the game thread
     bool occlusion = false;
     OccluderDepth occluders;
-    // bumps when the back buffer's draws move between the multisampled targets and the back buffer: targets are looked up again
+    // bumps when the back buffer's draws move between the multisampled or small targets and the back buffer: targets are looked up again
     uint64_t sceneTargetsVersion = 0;
     // the self-test's check: every draw's constant buffers compared with the register file
     bool verifyConstants = false;
@@ -398,6 +402,7 @@ public:
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
+        DropRenderScale(); scaler.Release(); passWidth = passHeight = 0;
         msaa.Release(); taa.Release(); sharpener.Release(); occluders.Release();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
@@ -1154,14 +1159,69 @@ public:
         return done;
     }
 
+    // gfx_render_scale, at the first draw of the scene: what the back buffer and its depth buffer hold goes into the small
+    // targets, and the frame's draws to the back buffer with it, until FinishScene. False: drawn at full size (the scaler's
+    // Error() says when that is for good).
+    bool BeginRenderScale()
+    {
+        if (!frame->depthReadable || !scaler.Prepare(*frame, retire, quality.renderScale)) return false;
+        const SceneTargets& scene = scaler.Targets();
+        scaler.TakeAsTarget(frame->List());
+        frame->BackTo(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const RECT from{ 0, 0, LONG(frame->width), LONG(frame->height) }, to{ 0, 0, LONG(scene.width), LONG(scene.height) };
+        if (!Blit(frame->Back(), Frame::SdrFormat, frame->width, frame->height, from, scene.rtv, Frame::SdrFormat, to, true)) return false;
+        scaler.Begin(*frame);
+        sceneTargetsVersion++;
+        generation = ~0ull;
+        return true;
+    }
+    void DropRenderScale()
+    {
+        if (!scaler.Active()) return;
+        scaler.Drop(*frame);
+        sceneTargetsVersion++;
+        generation = ~0ull;
+    }
+    // The passes over the scene write their descriptors again when the picture's size changes. Between frames that comes with
+    // a mode change, which waits for the GPU; a scene drawn small after one at full size, or the other way round, waits here.
+    void SettlePassSize()
+    {
+        if (passWidth && (passWidth != frame->width || passHeight != frame->height)) frame->Idle();
+        passWidth = frame->width; passHeight = frame->height;
+    }
+    // Before the depth buffer of the scene, or the full-size one of the other render targets, is used (SceneScaler::ShareDepth).
+    void ShareDepth(SceneScaler::Holder user)
+    {
+        if (scaler.ShareDepth(*frame, user)) generation = ~0ull;
+    }
+
     // The passes over the finished scene that are on, in this order: the multisampled scene resolved
     // into the back buffer and the frame's depth buffer, ambient occlusion (from the depth buffer, so
     // before anything clears it), the HDR curve on the picture occlusion darkened, and the
-    // anti-aliasing method's pass over the result. `hdr`: the map has HDR lighting. Their own bindings
+    // anti-aliasing method's pass over the result. A scene drawn small gets them at its size, and is then upscaled into the back
+    // buffer and sharpened there. `hdr`: the map has HDR lighting. Their own bindings
     // replace the draw path's. A pass that fails stays off; the caller reads its error.
     void FinishScene(bool hdr)
     {
         EndMultisampling();
+        const bool scaledDown = scaler.Active();
+        if (quality.ReadsDepth()) ShareDepth(SceneScaler::Holder::Scene);
+        {
+            const SceneSize sceneSize(*frame);
+            RunScenePasses(hdr, scaledDown);
+        }
+        if (scaledDown)
+        {
+            scaler.Finish(*frame);
+            sharpener.Apply(*frame, retire);
+            sceneTargetsVersion++;
+        }
+        generation = ~0ull;
+    }
+    // upscaled: the picture is sharpened after its upscaling and not here.
+    void RunScenePasses(bool hdr, bool upscaled)
+    {
+        SettlePassSize();
         if (quality.ssao && frame->depthReadable)
             ssao.Apply(*frame, retire, sceneProjection, { frame->depth.Get(), frame->DepthReadFormat(), D3D12_RESOURCE_STATE_DEPTH_WRITE }, viewModelDepth, frame->reversedDepth);
         if (quality.hdrTonemap && hdr) tonemapper.Apply(*frame, retire);
@@ -1170,11 +1230,10 @@ public:
         {
         case AaMethod::Smaa: smoother.Apply(*frame, retire); break;
         case AaMethod::Taa: taa.Apply(*frame, retire, sceneView); break;
-        case AaMethod::Sharpen: sharpener.Apply(*frame, retire); break;
+        case AaMethod::Sharpen: if (!upscaled) sharpener.Apply(*frame, retire); break;
         case AaMethod::Dlaa: taa.ApplyDlaa(*frame, retire, sceneView); break;
         default: break;
         }
-        generation = ~0ull;
     }
     // The back buffer's draws go to the back buffer again, the multisampled scene resolved into it (msaa.h).
     void EndMultisampling()

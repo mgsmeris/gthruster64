@@ -27,6 +27,7 @@ struct RendererGraphics {
     bool (*hdrSupported)() = nullptr;
     bool (*hdrEnabled)() = nullptr;
     void (*setHdr)(bool) = nullptr;
+    void (*setRenderScale)(int percent) = nullptr;
     void (*setImageQuality)(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap,
                             bool reversedZ) = nullptr;
 
@@ -62,6 +63,7 @@ inline RendererGraphics ResolveRendererGraphics(HMODULE renderer) {
     Resolve(renderer, "Sa12HdrSupported", api.hdrSupported);
     Resolve(renderer, "Sa12HdrEnabled", api.hdrEnabled);
     Resolve(renderer, "Sa12SetHdr", api.setHdr);
+    Resolve(renderer, "Sa12SetRenderScale", api.setRenderScale);
     Resolve(renderer, "Sa12SetImageQuality", api.setImageQuality);
     return api;
 }

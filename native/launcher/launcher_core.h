@@ -700,6 +700,7 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
         { "shaderapi_instanced_props", "shaderapi_d3d12" }, { "shaderapi_occluded_props", "shaderapi_d3d12" },
         { "gfx_hdr_output", "shaderapi_d3d12" },   // set by the game's Advanced video options, which offer it when the screen can
+        { "gfx_render_scale", "shaderapi_d3d12" },   // a percentage, set there too
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
     };
     return list;

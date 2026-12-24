@@ -115,6 +115,17 @@ struct SamplerState
     uint8_t border = 0;     // GMod's SetSamplerBorderAddressing colour choice
 };
 
+// A picture of the scene while it is drawn small (render_scale.h), at that size: what a copy of the whole back buffer into a
+// render target of its size left there. Draws of the small scene read it in the texture's place, pixel for pixel; before
+// anything else uses the texture, the picture is upscaled into it (Textures::To, FillFromScenePicture).
+struct ScenePicture
+{
+    ComPtr<ID3D12Resource> res;              // read by draws, but during the copy
+    UINT srv = ~0u;                          // linear, + 1: sRGB
+    UINT width = 0, height = 0;
+    bool current = false;                    // the texture's content is here
+};
+
 struct Texture
 {
     ComPtr<ID3D12Resource> res;
@@ -144,6 +155,8 @@ struct Texture
     bool uploaded = false;                   // pixels were uploaded, so a first lock has to read them back
     int lockLevel = -1, lockFace = 0, lockX = 0, lockY = 0, lockW = 0, lockH = 0;
     std::string name;
+    std::unique_ptr<ScenePicture> scenePicture;
+    bool HoldsScenePicture() const { return scenePicture && scenePicture->current; }
 
     UINT Sub(int mip, int face) const { return UINT(mip + face * mips); }
     // shadow depth formats are sampled with a comparison; INTZ, RAWZ and the ATI formats return
@@ -282,6 +295,7 @@ public:
         if (!t) return;
         if (t->readPending) written.erase(std::find(written.begin(), written.end(), t));
         bytes -= t->size;
+        if (t->scenePicture) ReleaseScenePicture(*t);
         r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
         srvs.Give(t->srv, 2, r->frame->Pending()); rtvs.Give(t->rtv, 2); dsvs.Give(t->dsv);
         list[size_t(h) - 1].reset();
@@ -366,6 +380,7 @@ public:
             if (!Readable(t, s)) RunHazard("a texture transition");
             return;
         }
+        if (t.HoldsScenePicture() && (s & ~ReadState(t))) FillFromScenePicture(l, t);
         if (t.blanks)
         {
             Claim(l, t);
@@ -381,6 +396,41 @@ public:
         t.state = s;
         transitions++;
         if (!(s & ShaderRead) && !t.readPending) { t.readPending = true; written.push_back(&t); }
+    }
+
+    // The whole small scene (Frame::scaled, in the render target state after this) kept as the content of `t`, a render target
+    // of the back buffer's size and format. False: not such a texture, or no memory; the caller copies.
+    bool KeepScenePicture(ID3D12GraphicsCommandList* l, Texture& t)
+    {
+        Frame& f = *r->frame;
+        if (!t.renderTarget || t.cube || t.volume || t.mips > 1 || t.format != IMAGE_FORMAT_BGRA8888 || t.srv == ~0u || t.rtv == ~0u
+            || UINT(t.width) != f.width || UINT(t.height) != f.height)
+            return false;
+        const SceneTargets& scene = *f.scaled;
+        if (!t.scenePicture || t.scenePicture->width != scene.width || t.scenePicture->height != scene.height)
+        {
+            if (t.scenePicture) ReleaseScenePicture(t);
+            if (!MakeScenePicture(t, scene.width, scene.height)) return false;
+        }
+        ScenePicture& picture = *t.scenePicture;
+        f.BackTo(D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Transition(l, { { picture.res.Get(), ShaderRead, D3D12_RESOURCE_STATE_COPY_DEST } });
+        l->CopyResource(picture.res.Get(), scene.color.Get());
+        Transition(l, { { picture.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, ShaderRead } });
+        f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        picture.current = true;
+        return true;
+    }
+    // The picture upscaled into the texture, which ends in the state draws read it in. Binds its own targets and pipeline.
+    void FillFromScenePicture(ID3D12GraphicsCommandList* l, Texture& t)
+    {
+        ScenePicture& picture = *t.scenePicture;
+        picture.current = false;
+        To(l, t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_GPU_DESCRIPTOR_HANDLE view = srvs.GpuAt(picture.srv);
+        r->scaler.Upscale(l, r->srvHeap.Get(), { view, view, view }, picture.width, picture.height, rtvs.At(t.rtv), UINT(t.width), UINT(t.height));
+        r->generation = ~0ull;
+        To(l, t, ReadState(t));
     }
     static constexpr D3D12_RESOURCE_STATES ShaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     // The state a draw reads a texture in (ShaderApi::PrepareTextures).
@@ -423,11 +473,41 @@ public:
         d.AddressU = wrap[s.wrap[0] < 3 ? s.wrap[0] : 1]; d.AddressV = wrap[s.wrap[1] < 3 ? s.wrap[1] : 1]; d.AddressW = wrap[s.wrap[2] < 3 ? s.wrap[2] : 1];
         if (s.border) d.BorderColor[0] = d.BorderColor[1] = d.BorderColor[2] = d.BorderColor[3] = 1.0f;
         d.MaxLOD = noMips ? 0.0f : D3D12_FLOAT32_MAX;
-        if (t && !comparison && r && r->quality.mipBias && SharpensWithQuality(*t)) ApplyQuality(d);
+        if (t && !comparison && r && (r->quality.mipBias || r->quality.Scales()) && SharpensWithQuality(*t))
+        {
+            if (r->quality.mipBias) ApplyQuality(d);
+            // a scene drawn small would pick coarser mips: the ones of the full size keep the detail for the upscaling
+            if (r->quality.Scales()) d.MipLODBias += std::log2(float(r->quality.renderScale) / RenderScaleOff);
+        }
         return d;
     }
 
 private:
+    bool MakeScenePicture(Texture& t, UINT w, UINT h)
+    {
+        auto picture = std::make_unique<ScenePicture>();
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC rd{ D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, DXGI_FORMAT_B8G8R8A8_TYPELESS, { 1, 0 }, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_NONE };
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, ShaderRead, nullptr, IID_PPV_ARGS(&picture->res)))) return false;
+        srvs.Collect(r->frame->Completed());
+        picture->srv = srvs.Take(2);
+        if (picture->srv == ~0u) return false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1; sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; dev->CreateShaderResourceView(picture->res.Get(), &sd, srvs.At(picture->srv));
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; dev->CreateShaderResourceView(picture->res.Get(), &sd, srvs.At(picture->srv + 1));
+        picture->width = w; picture->height = h;
+        t.scenePicture = std::move(picture);
+        return true;
+    }
+    void ReleaseScenePicture(Texture& t)
+    {
+        r->retire.Add(std::move(t.scenePicture->res), r->frame->Pending());
+        srvs.Give(t.scenePicture->srv, 2, r->frame->Pending());
+        t.scenePicture.reset();
+    }
+
     // A texture from a material that is looked at from a distance or at a slant: mips, trilinear or
     // anisotropic. Render targets, depth textures, volumes and cube maps, textures without mips
     // (interface, fonts) and point-filtered textures keep the filter the material asked for.
@@ -586,6 +666,7 @@ public:
         }
         if (resource != t->res.Get())
         {
+            if (t->scenePicture) ReleaseScenePicture(*t);
             r->retire.Add(std::move(t->res), r->frame->Pending(), t->place);
             t->res = resource;
             t->state = D3D12_RESOURCE_STATE_COMMON;   // a new resource starts there

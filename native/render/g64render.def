@@ -61,6 +61,7 @@ EXPORTS
     Sa12SetOccludedProps
     Sa12SetLog
     Sa12SetProfiler
+    Sa12SetRenderScale
     Sa12SetShaderEvents
     Sa12SetSwitches
     Sa12SetWarmup

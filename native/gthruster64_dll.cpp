@@ -1526,6 +1526,7 @@ extern "C" void Sa12SetWarmup(bool on, const wchar_t* dir);
 extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SetGpuFlex(bool on);
 extern "C" void Sa12SetHdr(bool on);
+extern "C" void Sa12SetRenderScale(int percent);
 static std::atomic<bool> g_sa12On;
 using RenderStatsFn = void (*)(telemetry::Frame&);
 static std::atomic<RenderStatsFn> g_renderStats{ nullptr };
@@ -4136,6 +4137,11 @@ static const char* PrepareRenderer()
     Sa12SetWarmup(OptionOn("shaderapi_warmup"), nullptr);
     Sa12SetImageQuality(OptionOn("gfx_aa"), OptionOn("gfx_mip_bias"), OptionOn("gfx_shadow_res"),
                         OptionOn("gfx_ssao"), OptionOn("gfx_soft_shadows"), OptionOn("gfx_hdr_tonemap"), OptionOn("gfx_reversed_z"));
+    if (!SafeMode())
+    {
+        const std::wstring options = std::wstring(g_dir) + L"gthruster-options.txt";
+        Sa12SetRenderScale(atoi(gtl::ReadOptionValue(options, "gfx_render_scale").c_str()));     // no value: 0, off
+    }
     Sa12SetHdr(OptionOn("gfx_hdr_output"));
     Sa12SetGpuFlex(OptionOn("gfx_gpu_flex") || OptionOn("mod_studiorender"));   // our studiorender flexes on the GPU only
     Sa12SetShaderEvents([](uint32_t kind, float ms, int st, int dyn, const char* file) { GtTelemetryEvent(kind, ms, st, dyn, file); });
