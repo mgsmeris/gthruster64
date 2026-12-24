@@ -6,7 +6,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <numeric>
 #include <string>
+#include <utility>
 
 #include "../sa12/sa12_parallel.h"
 #include "diag.h"
@@ -20,7 +22,8 @@
 namespace g64ms {
 
 namespace {
-constexpr int kMaxDropsInARow = 6;   // the wait after a drop doubles up to 31 buffers
+constexpr int kMaxDropsInARow = 6;      // the wait after runs that kept nothing doubles up to 31 buffers
+constexpr int kMaxCutsPerStretch = 4;   // each cut costs up to a slice drawn twice: after this many the render thread draws the rest
 }
 
 // One worker: its recorder (sa12's API, renderer and command lists), the material system's context over it, and its thread.
@@ -33,11 +36,11 @@ struct ParallelDraws::Kit {
     std::atomic<uint32_t> go{0};
     std::atomic<uint32_t> done{0};
     size_t begin = 0, end = 0;          // the slice: commands_[begin, end)
-    const char* hazard = nullptr;       // the worker's first in the last run
+    Hazard hazard;                      // the worker's first in the last run
     std::thread worker;
 };
 
-// What the render thread's context holds that a dropped run has to put back before it is drawn again. The context here only holds
+// What the render thread's context held when a run began, to go back to when the run is not kept whole. The context here only holds
 // state: nothing draws with it.
 struct ParallelDraws::SavedState {
     explicit SavedState(const ParallelDrawsParts& parts)
@@ -71,7 +74,7 @@ std::unique_ptr<ParallelDraws> ParallelDraws::create(const ParallelDrawsParts& p
         kit->context = std::make_unique<RenderContext>(RenderContextParts{api, parts.device, *kit->immediate, parts.lightmaps, *kit->util,
                                                                           parts.textures, parts.queries, parts.hiddenMaterial, nullptr,
                                                                           parts.hardware});
-        kit->thread = DrawRunThread{k + 1, &self->abort_, nullptr, kit->context.get()};
+        kit->thread = DrawRunThread{k + 1, &self->cut_, 0, nullptr, kit->context.get()};
         Kit& made = *kit;
         self->kits_.push_back(std::move(kit));
         std::string error;
@@ -115,11 +118,11 @@ void ParallelDraws::workerMain(Kit& kit) {
         kit.thread.deferred.clear();
         t_drawRun = &kit.thread;
         Sa12RecorderEnter(kit.recorder);
-        for (size_t i = kit.begin; i < kit.end && !abort_.load(std::memory_order_relaxed); ++i)
-            commands_[i].run(kit.context.get(), commands_[i].payload);
+        size_t i = kit.begin;
+        for (; i < kit.end && !cut_.Covers(kit.thread.slice); ++i) commands_[i].run(kit.context.get(), commands_[i].payload);
         const char* apiHazard = Sa12RecorderLeave(kit.recorder);
         t_drawRun = nullptr;
-        kit.hazard = kit.thread.hazard ? kit.thread.hazard : apiHazard;
+        kit.hazard = {kit.thread.hazard ? kit.thread.hazard : apiHazard, kit.thread.slice, i > kit.begin ? i - 1 : i};
         kit.done.store(seen, std::memory_order_release);
         kit.done.notify_one();
     }
@@ -149,12 +152,19 @@ void ParallelDraws::execute(const FrameBuffer& buffer, void* executor) {
     buffer.collect(commands_);
     weights_.assign(commands_.size(), 0);
     const uint64_t minRun = 2 * static_cast<uint64_t>((std::max)(parts_.minSliceDraws, 1));
-    size_t ordinal = 0;
+    // The commands between two that no run can hold; its runs share a backoff.
+    struct Stretch {
+        bool begun = false;
+        bool waiting = false;
+        int cuts = 0;
+    } stretch;
+    size_t stretches = 0;
     for (size_t i = 0; i < commands_.size();) {
         const int first = weightOf(commands_[i], true);
         if (first < 0) {
             commands_[i].run(executor, commands_[i].payload);
             ++i;
+            stretch = {};
             continue;
         }
         uint64_t draws = static_cast<uint64_t>(first);
@@ -166,36 +176,75 @@ void ParallelDraws::execute(const FrameBuffer& buffer, void* executor) {
             weights_[end] = weight;
             draws += static_cast<uint64_t>(weight);
         }
-        bool kept = false;
+        RunOutcome outcome;
         if (draws >= minRun && executor == &parts_.context) {
-            if (ordinal >= backoff_.size()) backoff_.resize(ordinal + 1);
-            Backoff& backoff = backoff_[ordinal++];
-            if (backoff.wait > 0) {
-                --backoff.wait;
-            } else {
-                const RunResult result = runParallel(i, end, draws);
-                kept = result == RunResult::Kept;
-                if (kept) {
-                    backoff.drops = 0;
-                } else if (result == RunResult::Dropped) {
-                    backoff.drops = static_cast<uint8_t>((std::min)(backoff.drops + 1, kMaxDropsInARow));
-                    backoff.wait = static_cast<uint16_t>((1u << (backoff.drops - 1)) - 1);
-                }
+            if (!stretch.begun) {
+                stretch.begun = true;
+                if (++stretches > backoff_.size()) backoff_.resize(stretches);
+                uint16_t& wait = backoff_[stretches - 1].wait;
+                stretch.waiting = wait > 0;
+                if (stretch.waiting) --wait;
             }
+            if (!stretch.waiting && stretch.cuts < kMaxCutsPerStretch) outcome = runParallel(i, end, draws);
         }
-        if (kept) {
-            tally(draws, 0);
+        if (outcome.result == RunResult::NotRun) {
+            outcome.kept = i;
+            outcome.resume = end;
         } else {
-            runSerial(i, end, executor);
-            tally(0, draws);
+            Backoff& backoff = backoff_[stretches - 1];
+            if (outcome.kept > i) {
+                backoff = {};
+            } else {
+                backoff.drops = static_cast<uint8_t>((std::min)(backoff.drops + 1, kMaxDropsInARow));
+                backoff.wait = static_cast<uint16_t>((1u << (backoff.drops - 1)) - 1);
+            }
+            if (outcome.result == RunResult::Cut) ++stretch.cuts;
         }
-        i = end;
+        runSerial(outcome.kept, outcome.resume, executor);
+        const auto drawsOf = [this](size_t from, size_t to) {
+            return std::accumulate(weights_.begin() + static_cast<ptrdiff_t>(from), weights_.begin() + static_cast<ptrdiff_t>(to), uint64_t{0});
+        };
+        tally(drawsOf(i, outcome.kept), drawsOf(outcome.kept, outcome.resume));
+        i = outcome.resume;
     }
 }
 
-ParallelDraws::RunResult ParallelDraws::runParallel(size_t begin, size_t end, uint64_t draws) {
+// The slice's state commands on the render thread, without its draws: until the slice is known not to be kept.
+void ParallelDraws::replayState(size_t begin, size_t end, int slice) {
+    replayThread_.slice = slice;
+    for (size_t i = begin; i < end && !cut_.Covers(slice); ++i) {
+        if (commands_[i].kind == CommandKind::Draw) continue;
+        commands_[i].run(&parts_.context, commands_[i].payload);
+        const char* hazard = replayThread_.hazard ? replayThread_.hazard : Sa12RunReplayHazard();
+        if (!hazard) continue;
+        replayHazard_ = {hazard, slice, i};
+        return;
+    }
+}
+
+bool ParallelDraws::rewindTo(size_t begin, size_t to) {
+    const SavedState& saved = *saved_;
+    Sa12RunRewind();
+    parts_.context.copyDrawState(saved.context);
+    parts_.util.copySettingsFrom(saved.util);
+    parts_.lightmaps.setCurrentPage(saved.lightmapPage);
+    if (saved.material) saved.material->setRenderParams(saved.materialParams);
+    if (to == begin) return true;
+    cut_.Reset();
+    replayThread_.hazard = nullptr;
+    ForcedHazard* const forced = std::exchange(replayThread_.forced, nullptr);
+    t_drawRun = &replayThread_;
+    Sa12RunReplay(true);
+    replayState(begin, to, 0);
+    Sa12RunReplay(false);
+    t_drawRun = nullptr;
+    replayThread_.forced = forced;
+    return !cut_.Covers(0);
+}
+
+ParallelDraws::RunOutcome ParallelDraws::runParallel(size_t begin, size_t end, uint64_t draws) {
     const int slices = static_cast<int>((std::min<uint64_t>)(kits_.size(), draws / static_cast<uint64_t>((std::max)(parts_.minSliceDraws, 1))));
-    if (slices < 2) return RunResult::NotRun;
+    if (slices < 2) return {};
     // Slice bounds by draws: a boundary follows the command that reaches the slice's share.
     std::array<size_t, kMaxDrawWorkers + 1> bounds{};
     bounds[0] = begin;
@@ -207,13 +256,13 @@ ParallelDraws::RunResult ParallelDraws::runParallel(size_t begin, size_t end, ui
     }
     const int n = made;
     bounds[static_cast<size_t>(n)] = end;
-    if (n < 2) return RunResult::NotRun;
+    if (n < 2) return {};
 
     std::array<Sa12Recorder*, kMaxDrawWorkers> recorders{};
     for (int k = 0; k < n; ++k) recorders[static_cast<size_t>(k)] = kits_[static_cast<size_t>(k)]->recorder;
     parts_.shaders.prepareDrawSlots();
-    abort_.store(false, std::memory_order_relaxed);
-    if (!Sa12RunBegin(recorders.data(), n, &abort_)) return RunResult::NotRun;
+    cut_.Reset();
+    if (!Sa12RunBegin(recorders.data(), n, &cut_)) return {};
 
     RenderContext& primary = parts_.context;
     SavedState* const saved = saved_.get();
@@ -226,53 +275,71 @@ ParallelDraws::RunResult ParallelDraws::runParallel(size_t begin, size_t end, ui
     // Each slice's worker starts from the state the render thread has reached when it gets there; the render thread goes on through
     // the slice's commands without their draws.
     replayThread_.hazard = nullptr;
+    replayThread_.deferred.clear();
+    replayHazard_ = {};
     t_drawRun = &replayThread_;
     Sa12RunReplay(true);
-    for (int k = 0; k < n; ++k) {
-        Kit& kit = *kits_[static_cast<size_t>(k)];
+    int started = 0;
+    for (; started < n && !cut_.Covers(started); ++started) {
+        Kit& kit = *kits_[static_cast<size_t>(started)];
         Sa12RecorderLoad(kit.recorder);
         kit.context->copyDrawState(primary);
         kit.util->copySettingsFrom(parts_.util);
         parts_.lightmaps.copyCurrentPage(0, kit.thread.slot);
         if (Material* current = primary.immediate().currentMaterial()) current->copyRenderParams(0, kit.thread.slot);
-        kit.begin = bounds[static_cast<size_t>(k)];
-        kit.end = bounds[static_cast<size_t>(k) + 1];
-        kit.hazard = nullptr;
+        kit.thread.slice = started;
+        kit.begin = bounds[static_cast<size_t>(started)];
+        kit.end = bounds[static_cast<size_t>(started) + 1];
         kit.go.fetch_add(1, std::memory_order_release);
         kit.go.notify_one();
-        for (size_t i = kit.begin; i < kit.end && !abort_.load(std::memory_order_relaxed); ++i)
-            if (commands_[i].kind != CommandKind::Draw) commands_[i].run(&primary, commands_[i].payload);
+        replayState(kit.begin, kit.end, started);
     }
     Sa12RunReplay(false);
     t_drawRun = nullptr;
-    const char* hazard = replayThread_.hazard;
-    for (int k = 0; k < n; ++k) {
+    for (int k = 0; k < started; ++k) {
         Kit& kit = *kits_[static_cast<size_t>(k)];
         const uint32_t expected = kit.go.load(std::memory_order_relaxed);
         for (uint32_t done = kit.done.load(std::memory_order_acquire); done != expected; done = kit.done.load(std::memory_order_acquire))
             kit.done.wait(done, std::memory_order_acquire);
-        if (!hazard) hazard = kit.hazard;
-    }
-    const bool keep = !abort_.load(std::memory_order_acquire);
-    if (Sa12RunEnd(recorders.data(), n, keep)) {
-        primary.forgetDynamicUpload();
-        for (int k = 0; k < n; ++k)
-            for (const DrawRunThread::Deferred& d : kits_[static_cast<size_t>(k)]->thread.deferred) d.apply(d.owner, d.item, d.value);
-        ++totals_.runs;
-        ++window_.runs;
-        return RunResult::Kept;
     }
 
-    primary.copyDrawState(saved->context);
-    parts_.util.copySettingsFrom(saved->util);
-    parts_.lightmaps.setCurrentPage(saved->lightmapPage);
-    if (saved->material) saved->material->setRenderParams(saved->materialParams);
-    if (!hazard) hazard = "the end of the scene between slices";
-    ++totals_.dropped;
-    ++window_.dropped;
-    totals_.lastHazard = hazard;
-    countHazard(hazard);
-    return RunResult::Dropped;
+    const int whole = (std::min)(n, cut_.First());
+    int keep = Sa12RunKeepable(recorders.data(), whole);
+    RunOutcome outcome{RunResult::Kept, end, end};
+    if (keep < n) {
+        outcome = {RunResult::Cut, bounds[static_cast<size_t>(keep)], bounds[static_cast<size_t>(keep) + 1]};
+        const char* hazard = "the end of the scene between slices";
+        if (keep == whole) {
+            // through the command that met the hazard; both threads that ran the slice may have met one
+            const Hazard& drawn = kits_[static_cast<size_t>(keep)]->hazard;
+            const Hazard& replayed = replayHazard_.slice == keep ? replayHazard_ : Hazard{};
+            const Hazard& last = replayed.why && (!drawn.why || replayed.command > drawn.command) ? replayed : drawn;
+            hazard = last.why;
+            outcome.resume = last.command + 1;
+        }
+        if (!rewindTo(begin, outcome.kept)) {
+            keep = 0;
+            outcome.kept = begin;
+            rewindTo(begin, begin);
+        }
+        totals_.lastHazard = hazard;
+        countHazard(hazard);
+    }
+    Sa12RunEnd(recorders.data(), n, keep);
+    if (keep > 0) primary.forgetDynamicUpload();
+    const auto applyDeferred = [](DrawRunThread& thread) {
+        for (const DrawRunThread::Deferred& d : thread.deferred) d.apply(d.owner, d.item, d.value);
+    };
+    applyDeferred(replayThread_);
+    for (int k = 0; k < keep; ++k) applyDeferred(kits_[static_cast<size_t>(k)]->thread);
+    ++(keep == n ? totals_.runs : keep > 0 ? totals_.cut : totals_.dropped);
+    ++(keep == n ? window_.runs : keep > 0 ? window_.cut : window_.dropped);
+    return outcome;
+}
+
+void ParallelDraws::forceHazard(ForcedHazard* hazard) {
+    replayThread_.forced = hazard;
+    for (auto& kit : kits_) kit->thread.forced = hazard;
 }
 
 void ParallelDraws::countHazard(const char* why) {
@@ -302,9 +369,10 @@ void ParallelDraws::tally(uint64_t workerDraws, uint64_t renderThreadDraws) {
     }
     if (w.otherReasons) reasons += ", other: " + std::to_string(w.otherReasons);
     if (!reasons.empty()) reasons += ")";
-    Note("parallel draws in the last %lld s: %llu on %d workers, %llu on the render thread; %llu runs, %llu dropped%s",
+    Note("parallel draws in the last %lld s: %llu on %d workers, %llu on the render thread; %llu runs, %llu cut short, %llu dropped%s",
          static_cast<long long>(now - w.since), static_cast<unsigned long long>(w.workerDraws), workers(),
-         static_cast<unsigned long long>(w.renderThreadDraws), static_cast<unsigned long long>(w.runs), static_cast<unsigned long long>(w.dropped),
+         static_cast<unsigned long long>(w.renderThreadDraws), static_cast<unsigned long long>(w.runs),
+         static_cast<unsigned long long>(w.cut), static_cast<unsigned long long>(w.dropped),
          reasons.c_str());
     w = Window{};
     w.since = now;

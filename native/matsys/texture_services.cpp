@@ -110,10 +110,20 @@ ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, in
     const uint32_t frameIndex = frames > 1 && frame > 0 ? static_cast<uint32_t>(frame) % frames : 0;
     markBound(source);
 
-    g64tex::TextureView view = source.view(frameIndex);
+    const g64tex::TextureView view = source.view(frameIndex);
     if (!view.gpu && isNullTarget(source)) return bindNullTarget(source, view.version);
-    if (!view.gpu) view = system_.standIn(g64tex::StandInKind::Texture2D);   // the header is not read yet: its type is unknown
-    return bind(source, frameIndex, view);
+    return bind(source, frameIndex, view.gpu ? view : currentView(source, frameIndex));
+}
+
+g64tex::TextureView StreamingTextureServices::currentView(const g64tex::Texture& source, uint32_t frameIndex) const {
+    const g64tex::TextureView view = source.view(frameIndex);
+    return view.gpu ? view : system_.standIn(g64tex::StandInKind::Texture2D);   // the header is not read yet: its type is unknown
+}
+
+void StreamingTextureServices::refreshBinding(void* services, void* texture, uint64_t frameKey) {
+    auto* self = static_cast<StreamingTextureServices*>(services);
+    auto& source = *static_cast<g64tex::Texture*>(texture);
+    self->bind(source, static_cast<uint32_t>(frameKey), self->currentView(source, static_cast<uint32_t>(frameKey)));
 }
 
 void StreamingTextureServices::markBound(ITexture* texture) {
@@ -121,7 +131,7 @@ void StreamingTextureServices::markBound(ITexture* texture) {
 }
 
 void StreamingTextureServices::markBound(g64tex::Texture& texture) {
-    // a worker's binds count once its run is kept: a dropped run's slice may have gone past what the render thread then draws
+    // a worker's binds count once its slice is kept: one that is not may have gone past what the render thread then draws
     if (t_drawRun && t_drawRun->context) t_drawRun->deferred.push_back({&StreamingTextureServices::applyBoundMark, this, &texture, system_.frame()});
     else applyBoundMark(this, &texture, system_.frame());
 }
@@ -205,11 +215,18 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
     // The usual case: the binding exists and still shows this view.
     if (Binding* cached = cachedBinding(&source, frameKey))
         if (cached->handle && cached->gpu == view.gpu && cached->firstMip == view.firstMip && cached->version == view.version) return cached->handle;
-    // A parallel run's threads only read the bindings: one to make or change stops the run.
+    // A parallel run's threads only read the bindings. One behind its texture (more mips have arrived, its contents were replaced) still
+    // shows what the draws before the run bound, and its handle keeps that resource alive: the run draws with it, and the render thread
+    // brings it up to date after the run. A render target's must be the one it is now. One to make cuts the run.
     if (inDrawRun()) {
         const Binding* binding = existingBinding(source, frameKey);
-        if (binding && binding->handle && binding->gpu == view.gpu && binding->firstMip == view.firstMip && binding->version == view.version)
-            return binding->handle;
+        if (binding && binding->handle && !drawRunForced(DrawRunSite::TextureBinding)) {
+            if (binding->gpu == view.gpu && binding->firstMip == view.firstMip && binding->version == view.version) return binding->handle;
+            if (!source.isRenderTarget() && !binding->target) {
+                t_drawRun->deferred.push_back({&StreamingTextureServices::refreshBinding, this, &source, frameKey});
+                return binding->handle;
+            }
+        }
         drawRunHazard("a texture binding to make");
         return 0;
     }

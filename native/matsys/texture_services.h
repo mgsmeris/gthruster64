@@ -74,6 +74,10 @@ private:
     // The binding of (texture, frame key), through the cache in front of the two maps; null when there is none yet.
     Binding* cachedBinding(g64tex::Texture* texture, uint32_t frameKey);
     void rememberBinding(g64tex::Texture* texture, uint32_t frameKey, Binding* binding);
+    // What a draw binds of `source` now: its view, or a stand-in while the header is not read.
+    g64tex::TextureView currentView(const g64tex::Texture& source, uint32_t frameIndex) const;
+    // Brings the binding a parallel run's thread found behind its texture up to date (DrawRunThread::Deferred).
+    static void refreshBinding(void* services, void* texture, uint64_t frameKey);
     // The maps only, changing nothing: what a parallel run's threads use (draw_run.h).
     const Binding* existingBinding(g64tex::Texture& texture, uint32_t frameKey) const;
     // Every erase from the maps moves the generation, which empties the cache (its pointers may be gone).

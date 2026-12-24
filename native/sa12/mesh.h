@@ -130,6 +130,22 @@ struct GpuBuffer
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
 };
 
+inline void MakeMeshBuffer(ID3D12Device* dev, GpuBuffer& b, uint64_t bytes)
+{
+    D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = bytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    b.res.Reset();
+    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b.res));
+    if (FAILED(hr)) DeviceLost("a mesh buffer", hr);
+    b.size = bytes;
+    b.state = D3D12_RESOURCE_STATE_COMMON;
+}
+}  // namespace sa12
+#include "color_pool.h"
+namespace sa12
+{
 // What a draw reads: vertex streams and the index buffer, by GPU address.
 struct StreamBind
 {
@@ -250,7 +266,8 @@ public:
     std::vector<uint8_t> idx;        // 16-bit indices
     int vertexCount = 0, indexCount = 0;
     GpuBuffer gpuV, gpuI;
-    bool dirtyV = false, dirtyI = false;
+    // Written, not yet uploaded. A parallel run's thread clears one once the buffer is in place, and the others may read it then.
+    std::atomic<bool> dirtyV{ false }, dirtyI{ false };
     uint32_t dirtyV0 = ~0u, dirtyV1 = 0, dirtyI0 = ~0u, dirtyI1 = 0;   // byte ranges to upload
     // dynamic batches
     bool drawn = true;
@@ -269,6 +286,7 @@ public:
     // locks
     int lockFirstV = 0, lockFirstI = 0;
     bool lockedV = false, lockedI = false;
+    ColorPool::Range pooled;         // where its vertices are instead of in gpuV: a small colour mesh while the pool is on
 
     Mesh(VertexFormat_t f, bool dyn) : dynamic(dyn) { SetFormat(f); }
 
@@ -432,7 +450,7 @@ public:
     }
     void ModifyEnd(MeshDesc_t&) override { lockedV = lockedI = false; }
     void MarkAsDrawn() override { drawn = true; }
-    unsigned ComputeMemoryUsed() override { return unsigned(gpuV.size + gpuI.size); }
+    unsigned ComputeMemoryUsed() override { return unsigned(gpuV.size + pooled.bytes + gpuI.size); }
 
     // ---- for the API
     // The dynamic mesh handed out by GetDynamicMesh: a new batch, with the overrides given.
@@ -455,7 +473,7 @@ public:
         if (!vm->Vertices(v)) return false;
         if (!im->Indices(i))
         {
-            if (InRun() && t_run->hazard) return false;   // indices not on the GPU yet: the run is dropped
+            if (InRun() && t_run->hazard) return false;   // another thread's dynamic indices: the slice is not kept
             i = D3D12_INDEX_BUFFER_VIEW{};
         }
         return true;
@@ -471,10 +489,12 @@ public:
             v = { batchV, UINT(vertexCount * stride), UINT(stride) };
             return true;
         }
-        if (!Sync()) return false;
-        v = { gpuV.res->GetGPUVirtualAddress(), UINT(gpuV.size), UINT(stride) };
+        Sync();
+        v = { VertexBufferVa() + pooled.offset, UINT(pooled.block ? pooled.bytes : gpuV.size), UINT(stride) };
         return true;
     }
+    // Where the buffer holding a static mesh's vertices starts: the pool block's for a mesh in the pool.
+    D3D12_GPU_VIRTUAL_ADDRESS VertexBufferVa() const { return (pooled.block ? pooled.block->buffer : gpuV).res->GetGPUVirtualAddress(); }
     bool Indices(D3D12_INDEX_BUFFER_VIEW& i)
     {
         if (!indexCount) return false;
@@ -491,40 +511,23 @@ public:
             i = { batchI, UINT(indexCount * 2), DXGI_FORMAT_R16_UINT };
             return true;
         }
-        if (!Sync()) return false;
+        Sync();
         i = { gpuI.res->GetGPUVirtualAddress(), UINT(gpuI.size), DXGI_FORMAT_R16_UINT };
         return true;
     }
-    // Static data written since the last draw goes to the GPU.
-    // False in a parallel run when the mesh has data not yet on the GPU (a mesh filled since it was last drawn, often one never
-    // drawn and so with no buffer yet): uploading is the render thread's, so the run is dropped and the draw must not go on.
-    bool Sync()
+    // Static data written since the last draw goes to the GPU. Nothing writes a static mesh while a parallel run lasts, so the first of
+    // its threads that draws the mesh uploads it, on the frame's list, for all of them.
+    void Sync()
     {
-        if (InRun())
-        {
-            if ((dirtyV && !vtx.empty()) || (dirtyI && !idx.empty())) return RunHazard("a static mesh written"), false;
-            return true;
-        }
-        if (dirtyV && !vtx.empty())
-        {
-            uint64_t need = Stream::Align(uint64_t(vertexCount) * stride, 16);
-            // a new buffer is filled whole (it was made empty); else only the changed range
-            if (Grow(gpuV, need, vtx.data())) { dirtyV0 = 0; dirtyV1 = uint32_t((std::min<uint64_t>)(need, vtx.size())); }
-            if (dirtyV1 > dirtyV0) UploadToBuffer(gpuV, dirtyV0, vtx.data() + dirtyV0, dirtyV1 - dirtyV0);
-            dirtyV = false; dirtyV0 = ~0u; dirtyV1 = 0;
-        }
-        if (dirtyI && !idx.empty())
-        {
-            uint64_t need = Stream::Align(uint64_t(indexCount) * 2, 16);
-            if (Grow(gpuI, need, idx.data())) { dirtyI0 = 0; dirtyI1 = uint32_t((std::min<uint64_t>)(need, idx.size())); }
-            if (dirtyI1 > dirtyI0) UploadToBuffer(gpuI, dirtyI0, idx.data() + dirtyI0, dirtyI1 - dirtyI0);
-            dirtyI = false; dirtyI0 = ~0u; dirtyI1 = 0;
-        }
-        return true;
+        if (!dirtyV.load(std::memory_order_acquire) && !dirtyI.load(std::memory_order_acquire)) return;
+        if (!InRun()) return Upload();
+        HomeWork work;
+        Upload();
     }
 
     static ID3D12Device* s_dev;
     static Retire* s_retire;
+    static ColorPool* s_colorPool;
     static const Frame* s_frame;                    // its Pending(): what the work being recorded signals (a submit within the frame moves it on)
     static const uint64_t* s_uploadEpoch;           // changes when upload memory starts over: a batch made before is gone
 
@@ -543,6 +546,35 @@ public:
     }
 
 private:
+    void Upload()
+    {
+        if (dirtyV.load(std::memory_order_relaxed) && !vtx.empty())
+        {
+            const uint64_t need = Stream::Align(uint64_t(vertexCount) * stride, 16);
+            const bool inPool = InColorPool(need);
+            // a new buffer is filled whole (it was made empty); else only the changed range
+            if (inPool ? s_colorPool->Grow(pooled, need, *s_frame) : Grow(gpuV, need)) { dirtyV0 = 0; dirtyV1 = uint32_t((std::min<uint64_t>)(need, vtx.size())); }
+            if (dirtyV1 > dirtyV0) UploadToBuffer(inPool ? pooled.block->buffer : gpuV, pooled.offset + dirtyV0, vtx.data() + dirtyV0, dirtyV1 - dirtyV0);
+            dirtyV0 = ~0u; dirtyV1 = 0;
+            dirtyV.store(false, std::memory_order_release);
+        }
+        if (dirtyI.load(std::memory_order_relaxed) && !idx.empty())
+        {
+            const uint64_t need = Stream::Align(uint64_t(indexCount) * 2, 16);
+            if (Grow(gpuI, need)) { dirtyI0 = 0; dirtyI1 = uint32_t((std::min<uint64_t>)(need, idx.size())); }
+            if (dirtyI1 > dirtyI0) UploadToBuffer(gpuI, dirtyI0, idx.data() + dirtyI0, dirtyI1 - dirtyI0);
+            dirtyI0 = ~0u; dirtyI1 = 0;
+            dirtyI.store(false, std::memory_order_release);
+        }
+    }
+    // A mesh keeps to where its vertices went first; one that outgrows the pool's ranges leaves it.
+    bool InColorPool(uint64_t need)
+    {
+        const bool fits = stride == ColorPool::VertexBytes && need <= ColorPool::MaxRange;
+        if (pooled.block && !fits) s_colorPool->Free(pooled, *s_frame);
+        return pooled.block || (fits && s_colorPool->enabled && !gpuV.res);
+    }
+
     uint64_t batchEpoch = 0;
     bool BatchCurrent() const { return batchEpoch == *s_uploadEpoch; }
     // Another thread's dynamic batch: drawn only while it is in upload memory already.
@@ -577,19 +609,11 @@ private:
     void MarkI(uint32_t a, uint32_t b) { dirtyI = true; dirtyI0 = (std::min)(dirtyI0, a); dirtyI1 = (std::max)(dirtyI1, b); }
     static unsigned short* ScratchIndices() { static unsigned short s[8]; return s; }
     // A buffer of at least `need` bytes; true when it was (re)made and must be filled whole.
-    static bool Grow(GpuBuffer& b, uint64_t need, const void*)
+    static bool Grow(GpuBuffer& b, uint64_t need)
     {
         if (b.res && b.size >= need) return false;
         if (b.res) s_retire->Add(std::move(b.res), s_frame->Pending());
-        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = need; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        b.res.Reset();
-        HRESULT hr = s_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&b.res));
-        if (FAILED(hr)) DeviceLost("a mesh buffer", hr);
-        b.size = need;
-        b.state = D3D12_RESOURCE_STATE_COMMON;
+        MakeMeshBuffer(s_dev, b, need);
         return true;
     }
     void DrawLists(const CPrimList* lists, int n)
@@ -601,6 +625,7 @@ private:
 };
 inline ID3D12Device* Mesh::s_dev = nullptr;
 inline Retire* Mesh::s_retire = nullptr;
+inline ColorPool* Mesh::s_colorPool = nullptr;
 inline const Frame* Mesh::s_frame = nullptr;
 inline const uint64_t* Mesh::s_uploadEpoch = nullptr;
 }  // namespace sa12

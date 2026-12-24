@@ -1,11 +1,14 @@
 // Parallel draw recording (docs/parallel-draw-recording.md): what a thread taking part in a run of draws is to the shader API.
 //
 // During a run the render thread replays the run's state commands (its draws are dropped) while worker threads record the run's
-// slices into lists of their own. Shared objects (textures, meshes, pipeline caches, the frame's list) are read, never changed:
-// whatever would change one is a hazard. A hazard stops the whole run, its lists are dropped and the render thread draws the
-// run itself, as without workers. Included by shaderapi12.cpp before the headers that check it.
+// slices into lists of their own. Shared objects (textures, meshes, pipeline caches, the frame's list) are read. The ones a draw makes
+// or fills on first use (pipelines, layouts, samplers, mesh buffers) a worker makes as the render thread would, one thread at a time
+// (HomeWork). Whatever else would change a shared object is a hazard: it cuts the run at the thread's slice (run_cut.h), and the
+// render thread draws on from there. Included by shaderapi12.cpp before the headers that check it.
 #pragma once
 #include <atomic>
+#include <mutex>
+#include "run_cut.h"
 
 struct ID3D12GraphicsCommandList;
 class IShaderUtil;
@@ -40,7 +43,8 @@ struct SceneEffects
 
 struct RunThread
 {
-    std::atomic<bool>* abort = nullptr;     // the run's: set by the first hazard on any thread
+    RunCut* cut = nullptr;                  // the run's: where its hazards end it
+    int slice = 0;                          // the slice this thread records, or replays
     const char* hazard = nullptr;           // this thread's first
     bool replay = false;                    // the render thread replaying state: draws are dropped
     ShaderApi* api = nullptr;               // the API this thread draws through
@@ -62,9 +66,27 @@ inline bool RunHazard(const char* why)
 {
     RunThread& r = *t_run;
     if (!r.hazard) r.hazard = why;
-    r.abort->store(true, std::memory_order_relaxed);
+    r.cut->At(r.slice);
     return true;
 }
 inline bool InRun() { return t_run != nullptr; }
+
+inline std::mutex g_homeLock;
+inline thread_local bool t_homeWork = false;
+
+// While it lives, this thread of a run acts as the render thread on the objects the run's threads share: it may make or fill what a
+// draw lacks (never replace or free what another thread may be reading), and records on the frame's list, which the GPU runs before
+// every list of the run. The render thread holds the API's lock for the whole run, so code under this one takes no ApiLock.
+class HomeWork
+{
+public:
+    HomeWork() : lock(g_homeLock), run(t_run) { t_run = nullptr; t_homeWork = true; }
+    ~HomeWork() { t_run = run; t_homeWork = false; }
+    HomeWork(const HomeWork&) = delete;
+    HomeWork& operator=(const HomeWork&) = delete;
+private:
+    std::lock_guard<std::mutex> lock;
+    RunThread* const run;
+};
 
 }   // namespace sa12

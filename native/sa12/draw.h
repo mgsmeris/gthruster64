@@ -163,6 +163,7 @@ public:
     Stream upload;
     Retire retire;
     TextureHeaps heaps;
+    ColorPool colorPool;                         // static props' lighting colours, while instancing is on
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12Resource> zero;                 // zeros: missing vertex inputs, no flex mesh
     D3D12_GPU_VIRTUAL_ADDRESS zeroVa = 0;
@@ -306,7 +307,7 @@ public:
             on = false;
         }
         if (!on) DropHeld();
-        instancing = on;
+        instancing = colorPool.enabled = on;
     }
 
     // The instanced variant's root signature: the draw path's parameters, then its register blocks, instance table and colours as root views.
@@ -335,7 +336,7 @@ public:
         frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
         upload.dev = dev;
         heaps.Init(dev); retire.heaps = &heaps;
-        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
+        Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_colorPool = &colorPool; colorPool.dev = dev; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
         D3D12_DESCRIPTOR_RANGE ranges[DrawRootTables];
         D3D12_ROOT_PARAMETER rp[DrawRootParams]{};
         DrawRootParameters(rp, ranges);
@@ -395,7 +396,7 @@ public:
     {
         DropHeld();
         instancedPipelines.Clear(); instancedPsoCache.clear(); instancedRoot.Reset();
-        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); heaps.Destroy(); upload.Release();
+        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); colorPool.Clear(); heaps.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
         msaa.Release(); taa.Release(); sharpener.Release(); occluders.Release();
@@ -424,6 +425,7 @@ public:
     D3D12_GPU_DESCRIPTOR_HANDLE Sampler(const D3D12_SAMPLER_DESC& d)
     {
         uint64_t h = HashBytes(&d, sizeof d);
+        if (home != this) return FromHome(homeSamplers, h, [&] { return home->Sampler(d); });
         auto it = samplerIds.find(h);
         UINT id;
         if (it != samplerIds.end()) id = it->second;
@@ -438,18 +440,24 @@ public:
         D3D12_GPU_DESCRIPTOR_HANDLE g = smpHeap->GetGPUDescriptorHandleForHeapStart(); g.ptr += UINT64(id) * smpSize;
         return g;
     }
-    // The descriptor of a sampler state already made; false when there is none yet (a parallel run's worker makes none).
-    bool FindSampler(const D3D12_SAMPLER_DESC& d, D3D12_GPU_DESCRIPTOR_HANDLE& out) const
-    {
-        auto it = samplerIds.find(HashBytes(&d, sizeof d));
-        if (it == samplerIds.end()) return false;
-        out = smpHeap->GetGPUDescriptorHandleForHeapStart(); out.ptr += UINT64(it->second) * smpSize;
-        return true;
-    }
 
     // ---- a parallel run's worker (docs/parallel-draw-recording.md): a Renderer of its own for the recording state (the bindings
-    // of its list, constant buffers, the shader front cache, counters, upload memory), reading everything else from `home`.
+    // of its list, constant buffers, the shader front cache, counters, upload memory), taking everything else from `home`. What
+    // `home` makes on first use it makes for a worker too (HomeWork); the worker remembers what it was given, so that only a first
+    // use on this worker takes the lock. `home` keeps what it made until its device goes.
     Renderer* home = this;
+    std::unordered_map<uint64_t, const Layout*> homeLayouts;
+    std::unordered_map<uint64_t, const FfPair*> homeFixedFunction;
+    std::unordered_map<uint64_t, D3D12_GPU_DESCRIPTOR_HANDLE> homeSamplers;
+    struct HomePso { ID3D12PipelineState* p = nullptr; uint32_t epoch = 0; };
+    std::unordered_map<uint64_t, HomePso> homePsos;
+    template <class T, class Make>
+    static T FromHome(std::unordered_map<uint64_t, T>& given, uint64_t key, const Make& make)
+    {
+        if (auto it = given.find(key); it != given.end()) return it->second;
+        HomeWork work;
+        return given.emplace(key, make()).first->second;
+    }
     ID3D12GraphicsCommandList* runList = nullptr;   // the worker's open list; null on the render thread
     uint64_t runGeneration = 0;                     // bumps whenever the worker's list is opened
     ID3D12GraphicsCommandList* RecordList() { return runList ? runList : frame->List(); }
@@ -459,6 +467,10 @@ public:
     void ShareFrom(Renderer& h)
     {
         home = &h;
+        if (dev != h.dev || samplerGeneration != h.samplerGeneration)
+        {
+            homeLayouts.clear(); homeFixedFunction.clear(); homeSamplers.clear(); homePsos.clear();
+        }
         frame = h.frame; dev = h.dev; upload.dev = h.dev;
         root = h.root; instancedRoot = h.instancedRoot; zero = h.zero; zeroVa = h.zeroVa;
         srvHeap = h.srvHeap; smpHeap = h.smpHeap; srvSize = h.srvSize; smpSize = h.smpSize;
@@ -478,7 +490,7 @@ public:
         grouping = false;
         DropHeld();
     }
-    // The counters of a kept run go to the home renderer's (the frame report and telemetry read those).
+    // The counters of a kept slice go to the home renderer's (the frame report and telemetry read those).
     void MergeCountsInto(Renderer& h)
     {
         h.draws += draws; h.prims += prims; h.skipped += skipped; h.depthOnly += depthOnly;
@@ -593,14 +605,9 @@ public:
     const FfPair& FixedFunction(const Snapshot& s, uint64_t snapHash, const ff::Variant& v, ShaderManager& shaders)
     {
         uint64_t key = FixedFunctionKey(snapHash, v);
-        auto it = home->ffShaders.find(key);
-        if (it != home->ffShaders.end()) return *it->second;
-        if (home != this)
-        {
-            static const FfPair none;
-            RunHazard("fixed-function shaders not made yet");
-            return none;
-        }
+        if (home != this) return *FromHome(homeFixedFunction, key, [&] { return &home->FixedFunction(s, snapHash, v, shaders); });
+        auto it = ffShaders.find(key);
+        if (it != ffShaders.end()) return *it->second;
         std::shared_ptr<FfPair> p;
         if (source) p = source->FixedFunction(key, s, v);
         else { p = std::make_shared<FfPair>(); MakeFixedFunction(*p, s, v, shaders); }
@@ -611,9 +618,9 @@ public:
     const Layout* InputLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
     {
         uint64_t key = Mix(Mix(vs->id, fmt), staticLit ? 1 : 2);
-        auto it = home->layouts.find(key);
-        if (it != home->layouts.end()) return it->second.get();
-        if (home != this) { RunHazard("an input layout not made yet"); return nullptr; }
+        if (home != this) return FromHome(homeLayouts, key, [&] { return home->InputLayout(vs, fmt, staticLit); });
+        auto it = layouts.find(key);
+        if (it != layouts.end()) return it->second.get();
         return (layouts[key] = BuildLayout(vs, fmt, staticLit)).get();
     }
     static std::unique_ptr<Layout> BuildLayout(const Compiled* vs, VertexFormat_t fmt, bool staticLit)
@@ -665,6 +672,46 @@ public:
         return key;
     }
 
+    // The pipeline of a draw into `pso`, null when it cannot be made. False while the warm-up still makes it: the draw is left out.
+    // `use` gives the pipeline's record for the warm-up; `make` makes it here.
+    template <class Use, class Make>
+    bool FindPipeline(uint64_t key, const Use& use, const Make& make, ID3D12PipelineState*& pso)
+    {
+        const uint32_t epoch = home->source ? home->source->epoch.load(std::memory_order_relaxed) : 0;
+        if (home != this)
+        {
+            const auto given = homePsos.find(key);
+            if (given != homePsos.end() && given->second.epoch == epoch) { pso = given->second.p; return true; }
+            HomeWork work;
+            if (!home->FindPipeline(key, use, make, pso)) return false;
+            homePsos[key] = { pso, epoch };
+            return true;
+        }
+        auto at = psos.find(key);
+        if (at == psos.end())
+        {
+            ComPtr<ID3D12PipelineState> made;
+            PipelineSource::Answer a = PipelineSource::MakeIt;
+            if (source)
+            {
+                if (pipelineWaitedMs >= PipelineAskMs && !pipelineWaitUnlimited) { pipelineWaits++; return false; }
+                LARGE_INTEGER w0, w1, fq; QueryPerformanceCounter(&w0); QueryPerformanceFrequency(&fq);
+                const uint64_t s0 = ProfNow();
+                a = source->Find(key, use(), pipelineWaitUnlimited ? 1e9 : (std::max)(PipelineBudgetMs - pipelineWaitedMs, 0.0), made);
+                QueryPerformanceCounter(&w1);
+                prof.psoTicks += ProfNow() - s0;
+                pipelineWaitedMs += double(w1.QuadPart - w0.QuadPart) * 1000.0 / double(fq.QuadPart);
+                if (a == PipelineSource::Pending) { pipelineWaits++; return false; }
+                if (a == PipelineSource::Ready) pipelinesReady++;
+            }
+            if (a == PipelineSource::MakeIt) made = make();
+            at = psos.emplace(key, Pso{ std::move(made), 0 }).first;
+        }
+        pso = at->second.p.Get();
+        if (pso && source && at->second.epoch != epoch) { at->second.epoch = epoch; source->Used(use()); }
+        return true;
+    }
+
     // One mesh draw for the current pass. Every binding is set only when it differs from the
     // list's; pipelines, layouts and shaders come from caches keyed by 64-bit hashes.
     void Draw(Mesh* mesh, const CPrimList* lists, int n, const DrawState& st, ShaderManager& shaders, const SnapshotTable& names)
@@ -688,12 +735,12 @@ public:
         Mesh* colorMesh = vm->DrawColorMesh();
         if (colorMesh && colorMesh->Vertices(vb[1]))
         {
-            colorBuffer = vb[1].BufferLocation;
+            colorBuffer = colorMesh->dynamic ? vb[1].BufferLocation : colorMesh->VertexBufferVa();
             staticLit = OffsetView(vb[1], vm->DrawColorOffset() + base * INT64(vb[1].StrideInBytes));
         }
         if (!staticLit) vb[1] = { zeroVa, 256, 0 };
         if (!(vm->flexMesh && vm->flexMesh->Vertices(vb[2]) && OffsetView(vb[2], vm->flexOffset + base * INT64(vb[2].StrideInBytes)))) vb[2] = { zeroVa, 256, 0 };
-        if (Stopped()) return;   // a colour or flex mesh not on the GPU yet: the run is dropped
+        if (Stopped()) return;   // another thread's dynamic colour or flex mesh: the slice is not kept
         vb[3] = { zeroVa, 256, 0 };
         vb[4] = vertexIdView;
         if (!OffsetView(vb[4], (base - mesh->DrawVertexIdBase()) * INT64(vb[4].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
@@ -710,11 +757,9 @@ public:
             v.xform = st.ffXform; v.clipMask = uint8_t(st.clipMask);
             v.hasColor = (vm->format & VERTEX_COLOR) || staticLit; v.hasSpecular = (vm->format & VERTEX_SPECULAR) != 0;
             const FfPair& pr = FixedFunction(s, st.snapHash, v, shaders);
-            if (Stopped()) return;
             vs = pr.vs.get(); ps = pr.ps.get();
             if (!vs || vs->code.empty() || !ps || ps->code.empty()) { Skip(SkipFfNotCompiled, names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
-            if (!L) return;
         }
         else
         {
@@ -722,7 +767,6 @@ public:
             vs = Shader(shaders, names, s.vs, s.vsStatic, st.vsIndex, false, vo);
             if (!vs || vs->code.empty()) { Skip(SkipVsMissing, names, s, st.vsIndex, st.psIndex); return; }
             L = InputLayout(vs, vm->format, staticLit);
-            if (!L) return;
             if (L->uintIn || L->sintIn)
             {
                 vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
@@ -781,35 +825,10 @@ public:
             u.dsf = uint32_t(dsf);
             return u;
         };
-        auto at = home->psos.find(key);
-        if (at == home->psos.end())
-        {
-            if (home != this) { RunHazard("a pipeline not made yet"); return; }
-            ComPtr<ID3D12PipelineState> made;
-            PipelineSource::Answer a = PipelineSource::MakeIt;
-            if (source)
-            {
-                if (pipelineWaitedMs >= PipelineAskMs && !pipelineWaitUnlimited) { pipelineWaits++; return; }
-                LARGE_INTEGER w0, w1, fq; QueryPerformanceCounter(&w0); QueryPerformanceFrequency(&fq);
-                const uint64_t s0 = ProfNow();
-                a = source->Find(key, use(), pipelineWaitUnlimited ? 1e9 : (std::max)(PipelineBudgetMs - pipelineWaitedMs, 0.0), made);
-                QueryPerformanceCounter(&w1);
-                prof.psoTicks += ProfNow() - s0;
-                pipelineWaitedMs += double(w1.QuadPart - w0.QuadPart) * 1000.0 / double(fq.QuadPart);
-                if (a == PipelineSource::Pending) { pipelineWaits++; return; }
-                if (a == PipelineSource::Ready) pipelinesReady++;
-            }
-            if (a == PipelineSource::MakeIt) made = MakePipeline(s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf, samples);
-            at = psos.emplace(key, Pso{ std::move(made), 0 }).first;
-        }
-        ID3D12PipelineState* pso = at->second.p.Get();
+        const auto make = [&] { return home->MakePipeline(s, vs, ps, L->il, L->nil, tt, st.cullCW, rtf, nrt, dsf, samples); };
+        ID3D12PipelineState* pso = nullptr;
+        if (!FindPipeline(key, use, make, pso)) return;
         if (!pso) { Skip(SkipPipeline, names, s, st.vsIndex, st.psIndex); return; }
-        if (home->source)
-            if (uint32_t e = home->source->epoch.load(std::memory_order_relaxed); at->second.epoch != e)
-            {
-                if (home != this) { RunHazard("a pipeline use to report"); return; }
-                at->second.epoch = e; source->Used(use());
-            }
 
         // what the draw binds
         DrawBindings b;
@@ -943,7 +962,7 @@ public:
             }
         held.clear(); heldPrims.clear();
     }
-    // What is held goes unrecorded (a dropped run, the device going).
+    // What is held goes unrecorded (a slice not kept, the device going).
     void DropHeld()
     {
         if (home == this && frame && frame->heldOwner == this) frame->releaseHeld = nullptr;

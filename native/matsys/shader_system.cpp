@@ -419,11 +419,13 @@ const ShaderDef* ShaderSystem::initialiseParams(Material& material) {
     EntryLock lock(entryLock_);
     // By the shader the vars were built for, not shaderName(): SetShader renames without laying the vars out again.
     const ShaderDef* def = material.shaderDef() ? catalog_.find(material.shaderDef()->name) : nullptr;
+    if (material.shaderParamsInitialised()) return def;   // a refresh that kept the vars: the chain ended here before
     for (int depth = 0; def; ++depth) {
         IMaterialVar** params = material.GetShaderParams();
         def->shader->InitShaderParams(params, material.GetName());
         if (usedShaders_.insert(def->shader).second) slotsNeedPreparing_.store(true, std::memory_order_release);
         applyParamDefaults(*def, params);
+        material.setShaderParamsInitialised();
         const char* fallback = depth < kMaxFallbackDepth ? def->shader->GetFallbackShader(params) : nullptr;
         const ShaderDef* fallbackDef = fallback && *fallback ? catalog_.find(fallback) : nullptr;
         if (!fallbackDef || fallbackDef == def || !material.useFallbackShader(fallbackDef->name)) break;
@@ -608,7 +610,7 @@ void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexC
     IMaterialVar** params = material.drawParams();
     const int modulation = shader->ComputeModulationFlags(params, &api) & (kModulationGroupCount - 1);
     SnapshotGroup& group = state->groups[modulation];
-    if (!group.built) {
+    if (!group.built || drawRunForced(DrawRunSite::ShaderState)) {
         drawRunHazard("a shader state not made yet");
         return;
     }

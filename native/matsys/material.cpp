@@ -217,6 +217,7 @@ void Material::rebuildParamPointers() {
 
 bool Material::buildVars() {
     closeBlockPool();
+    shaderParamsInitialised_ = false;
     vars_.clear();
     paramPointers_.clear();
     shaderName_.clear();
@@ -635,7 +636,7 @@ void Material::Uncache(bool preserveVars) {
 void Material::Precache() {
     // A parallel run's threads read materials only: one that still has work to do here stops the run.
     if (inDrawRun()) {
-        if (!drawReady()) drawRunHazard("a material not loaded");
+        if (!drawReady() || drawRunForced(DrawRunSite::Material)) drawRunHazard("a material not loaded");
         return;
     }
     settle();

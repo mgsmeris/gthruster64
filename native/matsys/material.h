@@ -85,6 +85,10 @@ public:
     IShader* shader() const { return shaderDef_ ? shaderDef_->shader : nullptr; }
     // The shader the vars were built for: its parameter list is the layout of GetShaderParams (SetShader renames only).
     const ShaderDef* shaderDef() const { return shaderDef_; }
+    // Whether the shader's InitShaderParams ran on these vars. It converts some in place (a sprite's orientation, from its name to a
+    // number), so it runs once for the vars buildVars made, as stock's does (0xF998), and not again when a refresh kept them.
+    bool shaderParamsInitialised() const { return shaderParamsInitialised_; }
+    void setShaderParamsInitialised() { shaderParamsInitialised_ = true; }
     ShaderRenderState* renderState() const { return renderState_.get(); }
     void setRenderState(std::unique_ptr<ShaderRenderState> state) { renderState_ = std::move(state); }
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
@@ -300,6 +304,7 @@ private:
     bool declaresProxies_ = false;  // the .vmt has a "Proxies" block (HasProxy answers before the proxies are made)
     bool precached_ = false;
     bool precachedVars_ = false;
+    bool shaderParamsInitialised_ = false;
     bool proxiesBuilt_ = false;   // game thread
     bool preloaded_ = false;
     bool suppressed_ = false;

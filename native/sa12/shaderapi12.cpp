@@ -143,10 +143,11 @@ static void TraceFrameTick()
 // thread while texture uploads and snapshots can come from the main thread; every entry point
 // that records into the command list holds this (recursive: the API calls itself).
 static std::recursive_mutex g_apiLock;
-// A parallel run's threads take no lock: the render thread holds it for the whole run (Sa12RunBegin to Sa12RunEnd).
+// A parallel run's threads take no lock: the render thread holds it for the whole run (Sa12RunBegin to Sa12RunEnd), and one doing
+// the render thread's work (HomeWork) does it under that hold.
 struct ApiLock
 {
-    ApiLock() : held(!InRun()) { if (held) g_apiLock.lock(); }
+    ApiLock() : held(!InRun() && !t_homeWork) { if (held) g_apiLock.lock(); }
     ~ApiLock() { if (held) g_apiLock.unlock(); }
     ApiLock(const ApiLock&) = delete;
     ApiLock& operator=(const ApiLock&) = delete;
@@ -1324,6 +1325,7 @@ public:
     {
         if (!m) return;
         render.retire.Add(std::move(m->gpuV.res), frame.Pending());
+        render.colorPool.Free(m->pooled, frame);
         render.retire.Add(std::move(m->gpuI.res), frame.Pending());
         delete m;
     }
@@ -2599,8 +2601,8 @@ public:
     Targets targets;
     std::vector<std::pair<uint64_t, ShaderAPITextureHandle_t>> depthBySize;   // depth buffers for targets of other sizes
 
-    // A kept run: this API takes the state the last slice's worker ended with, which is what the render thread would hold had it drawn
-    // the run (the replay leaves out what the draws set: bound textures, sampler overrides, constants, shader indices). What it had
+    // The end of a run: this API takes the state the last kept slice's worker ended with, which is what the render thread would hold had
+    // it drawn up to there (the replay leaves out what the draws set: bound textures, sampler overrides, constants, shader indices). What it had
     // prepared and uploaded was for the worker's list and constant buffers, so the next draw prepares and uploads again.
     void AdoptRunEnd(const ShaderApi& last)
     {
@@ -2830,12 +2832,8 @@ public:
             D3D12_GPU_DESCRIPTOR_HANDLE smp = t->smpGpu;
             if (t->smpKey != k)
             {
-                // a run's threads leave the texture's cached descriptor alone and only find sampler states already made
-                if (InRun())
-                {
-                    if (!device->render.FindSampler(StageSampler(i, t), smp)) { RunHazard("a sampler state not made yet"); return; }
-                }
-                else { smp = t->smpGpu = device->render.Sampler(StageSampler(i, t)); t->smpKey = k; }
+                smp = R().Sampler(StageSampler(i, t));
+                if (!InRun()) { t->smpGpu = smp; t->smpKey = k; }   // a run's threads leave the texture's cached descriptor alone
             }
             texSet.smp[i] = smp;
             if (t->ShadowCompare() && i < 16) texSet.depthMask |= 1u << i;
@@ -3665,7 +3663,7 @@ struct DiscardedList
 };
 
 static std::vector<Recorder*> s_recorders;      // under the API's lock
-static ShaderApi s_runStart;                    // the render thread's API as the run found it: put back when the run is dropped
+static ShaderApi s_runStart;                    // the render thread's API as the run found it: put back when slices are not kept
 static RunThread s_replay;                      // the render thread while it replays a run's state
 static DiscardedList s_discard;
 
@@ -3704,7 +3702,7 @@ extern "C" void Sa12DestroyRecorder(Sa12Recorder* recorder)
 }
 extern "C" IShaderAPI* Sa12RecorderApi(Sa12Recorder* recorder) { return &recorder->api; }
 
-extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, std::atomic<bool>* abort)
+extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, RunCut* cut)
 {
     using namespace sa12;
     if (InRun() || !s_dev.frame.dev || count <= 0 || count > int(Frame::MaxRunLists)) return false;
@@ -3720,10 +3718,11 @@ extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, std::ato
     {
         Recorder& r = *recorders[i];
         r.render.ShareFrom(s_dev.render);
-        r.run.abort = abort;
+        r.run.cut = cut;
+        r.run.slice = i;
     }
     s_replay = RunThread{};
-    s_replay.abort = abort;
+    s_replay.cut = cut;
     s_replay.replay = true;
     s_replay.ownMeshes[0] = &s_api.dynMesh;
     s_replay.ownMeshes[1] = &s_api.flexMesh;
@@ -3733,7 +3732,11 @@ extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, std::ato
 extern "C" void Sa12RunReplay(bool on) { sa12::t_run = on ? &sa12::s_replay : nullptr; }
 extern "C" const char* Sa12RunReplayHazard() { return sa12::s_replay.hazard; }
 
-extern "C" void Sa12RecorderLoad(Sa12Recorder* recorder) { recorder->api = sa12::s_api; }
+extern "C" void Sa12RecorderLoad(Sa12Recorder* recorder)
+{
+    recorder->api = sa12::s_api;
+    sa12::s_replay.slice = recorder->run.slice;
+}
 
 extern "C" void Sa12RecorderEnter(Sa12Recorder* recorder)
 {
@@ -3750,34 +3753,48 @@ extern "C" void Sa12RecorderEnter(Sa12Recorder* recorder)
 extern "C" const char* Sa12RecorderLeave(Sa12Recorder* recorder)
 {
     Recorder& r = *recorder;
-    // the slice's held static-prop draws go on its list, unless the run is dropped anyway
+    // the slice's held static-prop draws go on its list, unless the slice is not kept anyway
     if (r.run.hazard) r.render.DropHeld();
     else r.render.ReleaseHeld();
     r.render.grouping = false;
     sa12::t_run = nullptr;
     r.render.runList = nullptr;
-    if (FAILED(r.list->Close()) && !r.run.hazard) r.run.hazard = "the worker's list did not close";
+    if (FAILED(r.list->Close()) && !r.run.hazard)
+    {
+        r.run.hazard = "the worker's list did not close";
+        r.run.cut->At(r.run.slice);
+    }
     return r.run.hazard;
 }
 
-extern "C" bool Sa12RunEnd(Sa12Recorder* const* recorders, int count, bool keep)
+extern "C" int Sa12RunKeepable(Sa12Recorder* const* recorders, int count)
+{
+    bool sceneDrawn = sa12::s_dev.sceneDrawn;
+    for (int i = 0; i < count; i++)
+    {
+        const sa12::SceneEffects& fx = recorders[i]->run.scene;
+        if (fx.interfaceFirst && sceneDrawn) return i;
+        sceneDrawn = sceneDrawn || fx.sceneDraw;
+    }
+    return count;
+}
+
+extern "C" void Sa12RunRewind()
+{
+    sa12::s_api = sa12::s_runStart;
+    sa12::s_replay.hazard = nullptr;
+    sa12::s_replay.slice = 0;
+}
+
+extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
 {
     using namespace sa12;
     t_run = nullptr;
     s_discard.Close();
-    bool kept = keep && !s_replay.hazard;
-    // the scene's end found by a later slice after an earlier one drew the scene: the passes would have had to run between them
-    bool sceneDrawn = s_dev.sceneDrawn;
-    for (int i = 0; kept && i < count; i++)
-    {
-        const SceneEffects& fx = recorders[i]->run.scene;
-        if (fx.interfaceFirst && sceneDrawn) kept = false;
-        sceneDrawn = sceneDrawn || fx.sceneDraw;
-    }
-    if (kept)
+    if (keep > 0)
     {
         ID3D12CommandList* lists[Frame::MaxRunLists];
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < keep; i++)
         {
             Recorder& r = *recorders[i];
             const SceneEffects& fx = r.run.scene;
@@ -3794,16 +3811,11 @@ extern "C" bool Sa12RunEnd(Sa12Recorder* const* recorders, int count, bool keep)
             r.render.MergeCountsInto(s_dev.render);
             lists[i] = r.list.Get();
         }
-        s_dev.frame.SubmitWith(lists, UINT(count));
-        s_api.AdoptRunEnd(recorders[count - 1]->api);
+        s_dev.frame.SubmitWith(lists, UINT(keep));
+        s_api.AdoptRunEnd(recorders[keep - 1]->api);
     }
-    else
-    {
-        s_api = s_runStart;
-        for (int i = 0; i < count; i++) recorders[i]->render.ClearCounts();
-    }
+    for (int i = keep; i < count; i++) recorders[i]->render.ClearCounts();
     g_apiLock.unlock();
-    return kept;
 }
 // gfx_gpu_flex: whether the hardware config reports fast vertex textures (see HasFastVertexTextures). Set before the
 // material system first asks, which it does when it loads its shaders.

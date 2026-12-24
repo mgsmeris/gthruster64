@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,7 @@ extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* sk
 extern "C" void Sa12SetInstancing(bool on);
 extern "C" void Sa12GroupDraws(bool on);
 extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances);
+extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
 extern "C" void Sa12SetOccludedProps(bool on);
 extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
 extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
@@ -726,12 +728,12 @@ int main(int argc, char** argv) {
             const int validation = Sa12DebugErrors(first, sizeof first);
             check(validation == 0, "D3D12 validation layer: no errors from the workers' lists", validation ? first : "");
 
-            // 6d. runs dropped in the middle of a slice every other frame (a material at an alpha it was never drawn with, a vertex
-            // format no pipeline was made for) and kept in the others, between draws the render thread makes alone before and after
+            // 6d. runs cut in the middle of a slice every other frame (a material at an alpha it was never drawn with), with draws whose
+            // layout and pipeline a worker makes (a vertex format no pipeline was made for), and kept whole in the others, between draws the render thread makes alone before and after
             // them. The workers go first, so that their runs meet the new states; then the render thread alone draws the same frames.
-            // Pixels, draw calls and the textures marked bound for streaming must be the same, and neither a dropped run nor a kept
+            // Pixels, draw calls and the textures marked bound for streaming must be the same, and neither a cut run nor a kept
             // one may leave anything behind that shows in the frames after it.
-            std::printf("parallel runs dropped mid-slice\n");
+            std::printf("parallel runs cut mid-slice\n");
             auto& streaming = static_cast<StreamingTextureServices&>(stack->services());
             constexpr int kMixedFrames = 6, kMixedGrid = 20;
             const float mixedCell = static_cast<float>(kSize) / kMixedGrid;
@@ -792,16 +794,17 @@ int main(int argc, char** argv) {
                 std::vector<std::vector<uint8_t>> frames;
                 uint64_t draws = 0, boundMarks = 0;
             };
-            const auto renderMixed = [&](g64ms::BufferExecutor* executorOfRuns) {
+            const auto renderMixed = [&](g64ms::BufferExecutor* executorOfRuns, int frames, const auto& draw, const auto& beforeFrame) {
                 Mixed out;
                 context.setRenderTarget(0, 0);   // the queued context's target stack starts at the back buffer
                 context.setViewport({0, 0, kSize, kSize});
                 g64ms::RenderQueue queue({&executor, 2, true, executorOfRuns});
                 g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
-                for (int frame = 0; frame < kMixedFrames; ++frame) {
+                for (int frame = 0; frame < frames; ++frame) {
                     stack->beginFrame();
+                    beforeFrame(frame);
                     const uint64_t draws = statsDraws(), marks = streaming.boundMarks();
-                    drawMixed(queued, frame);
+                    draw(queued, frame);
                     queued.endFrame();
                     queued.finish();
                     out.draws += statsDraws() - draws;
@@ -812,28 +815,104 @@ int main(int argc, char** argv) {
                 return out;
             };
             const ParallelDraws::Totals beforeMixed = parallel->totals();
-            const Mixed mixedWorkers = renderMixed(parallel.get());
-            const Mixed mixedAlone = renderMixed(nullptr);
+            const auto differingFrames = [](const Mixed& a, const Mixed& b) {
+                std::string differ;
+                for (size_t frame = 0; frame < a.frames.size(); ++frame) {
+                    size_t bytes = 0;
+                    for (size_t i = 0; i < a.frames[frame].size(); ++i) bytes += a.frames[frame][i] != b.frames[frame][i];
+                    if (bytes) differ += "frame " + std::to_string(frame) + ": " + std::to_string(bytes) + " bytes; ";
+                }
+                return differ;
+            };
+            const auto nothing = [](int) {};
+            const Mixed mixedWorkers = renderMixed(parallel.get(), kMixedFrames, drawMixed, nothing);
+            const Mixed mixedAlone = renderMixed(nullptr, kMixedFrames, drawMixed, nothing);
             const ParallelDraws::Totals afterMixed = parallel->totals();
-            const uint64_t mixedRuns = afterMixed.runs - beforeMixed.runs, mixedDropped = afterMixed.dropped - beforeMixed.dropped;
-            std::printf("  %llu runs kept, %llu dropped%s%s\n", static_cast<unsigned long long>(mixedRuns), static_cast<unsigned long long>(mixedDropped),
+            const uint64_t mixedRuns = afterMixed.runs - beforeMixed.runs, mixedCut = afterMixed.cut - beforeMixed.cut + afterMixed.dropped - beforeMixed.dropped;
+            std::printf("  %llu runs kept whole, %llu cut%s%s\n", static_cast<unsigned long long>(mixedRuns), static_cast<unsigned long long>(mixedCut),
                         afterMixed.lastHazard ? ", last hazard: " : "", afterMixed.lastHazard ? afterMixed.lastHazard : "");
-            check(mixedDropped >= 3 && mixedRuns >= 3, "runs were dropped and kept in turn", std::to_string(mixedRuns) + " kept, " + std::to_string(mixedDropped) + " dropped");
-            std::string mixedDiffer;
-            for (int frame = 0; frame < kMixedFrames; ++frame) {
-                size_t bytes = 0;
-                for (size_t i = 0; i < mixedAlone.frames[static_cast<size_t>(frame)].size(); ++i)
-                    bytes += mixedAlone.frames[static_cast<size_t>(frame)][i] != mixedWorkers.frames[static_cast<size_t>(frame)][i];
-                if (bytes) mixedDiffer += "frame " + std::to_string(frame) + ": " + std::to_string(bytes) + " bytes; ";
-            }
-            check(mixedDiffer.empty(), "every frame with runs dropped and kept equals the render thread's alone", mixedDiffer);
-            check(mixedWorkers.draws == mixedAlone.draws, "the same sa12 draw calls with dropped runs as alone",
+            check(mixedCut == 3 && mixedRuns >= 3, "only the untaken snapshots cut runs", std::to_string(mixedRuns) + " kept, " + std::to_string(mixedCut) + " cut");
+            const std::string mixedDiffer = differingFrames(mixedAlone, mixedWorkers);
+            check(mixedDiffer.empty(), "every frame with runs cut and kept equals the render thread's alone", mixedDiffer);
+            check(mixedWorkers.draws == mixedAlone.draws, "the same sa12 draw calls with cut runs as alone",
                   std::to_string(mixedAlone.draws) + " / " + std::to_string(mixedWorkers.draws));
             check(mixedWorkers.boundMarks == mixedAlone.boundMarks && mixedAlone.boundMarks > 0,
                   "the textures marked bound for streaming are the same with workers as alone",
                   std::to_string(mixedAlone.boundMarks) + " / " + std::to_string(mixedWorkers.boundMarks));
             const int mixedValidation = Sa12DebugErrors(first, sizeof first);
-            check(mixedValidation == 0, "D3D12 validation layer: no errors with runs dropped", mixedValidation ? first : "");
+            check(mixedValidation == 0, "D3D12 validation layer: no errors with runs cut", mixedValidation ? first : "");
+
+            // 6d2. many frames, each cut by a hazard of a kind and at a point drawn at random (the same every time the test runs): in the
+            // worker's material bind, in a shader that finds a texture not bound yet (it gets no texture, which its caches must not
+            // keep), at a shader state not made, or on the replaying render thread. The draws themselves are a random mix with static
+            // meshes filled in the frame, new vertex formats and materials at another alpha; workers make what those lack.
+            std::printf("parallel runs cut at random points\n");
+            {
+                constexpr int kForcedFrames = 60, kForcedMeshes = 6, kForcedPoints = 700;
+                constexpr uint32_t kForcedSeed = 20641;
+                const auto drawForced = [&](g64ms::IMatRenderContext& ctx, int frame) {
+                    std::mt19937 random(kForcedSeed + static_cast<uint32_t>(frame));
+                    const auto pick = [&random](size_t count) { return static_cast<size_t>(random()) % count; };
+                    ctx.ClearColor4ub(255, 0, 255, 255);
+                    ctx.ClearBuffers(true, true, false);
+                    struct Filled {
+                        IMesh* mesh;
+                        Material* material;
+                    };
+                    std::vector<Filled> meshes;
+                    for (int m = 0; m < kForcedMeshes; ++m) {
+                        Material& material = *drawable[pick(drawable.size())];
+                        const VertexFormat_t format = material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                        IMesh* mesh = ctx.CreateStaticMesh(format, "drawtest", static_cast<g64ms::IMaterial*>(&material));
+                        fillQuadMesh(*mesh, format, static_cast<float>(pick(kSize / 2)), static_cast<float>(pick(kSize / 2)), 24.0f, 24.0f);
+                        meshes.push_back({mesh, &material});
+                    }
+                    const size_t offset = pick(drawable.size());
+                    for (int i = 0; i < kMixedGrid * kMixedGrid; ++i) {
+                        mixedQuad(ctx, i, offset);
+                        const size_t extra = pick(40);
+                        if (extra == 0) fadedQuad(ctx, i, *drawable[pick(drawable.size())]);
+                        if (extra == 1) widerQuad(ctx, i, widerFormats[pick(std::size(widerFormats))]);
+                        if (extra > 1 && extra < 5) {
+                            const Filled& filled = meshes[pick(meshes.size())];
+                            ctx.Bind(static_cast<g64ms::IMaterial*>(filled.material), nullptr);
+                            filled.mesh->Draw();
+                        }
+                    }
+                    for (const Filled& filled : meshes) ctx.DestroyStaticMesh(filled.mesh);
+                };
+                ForcedHazard forced;
+                std::mt19937 points(kForcedSeed);
+                const auto forceNext = [&](int) {
+                    constexpr DrawRunSite kSites[] = {DrawRunSite::Material, DrawRunSite::TextureBinding, DrawRunSite::ShaderState};
+                    forced.site = kSites[points() % std::size(kSites)];
+                    forced.countdown = static_cast<int>(points() % kForcedPoints) + 1;
+                };
+                const ParallelDraws::Totals beforeForced = parallel->totals();
+                // A material's first fade changes how it is drawn from then on, on the render thread alone too: every one is faded first.
+                renderMixed(nullptr, 1, [&](g64ms::IMatRenderContext& ctx, int) {
+                    for (size_t m = 0; m < drawable.size(); ++m) fadedQuad(ctx, static_cast<int>(m), *drawable[m]);
+                }, nothing);
+                parallel->forceHazard(&forced);
+                const Mixed forcedWorkers = renderMixed(parallel.get(), kForcedFrames, drawForced, forceNext);
+                parallel->forceHazard(nullptr);
+                const ParallelDraws::Totals afterForced = parallel->totals();
+                const Mixed forcedAlone = renderMixed(nullptr, kForcedFrames, drawForced, nothing);
+                const uint64_t whole = afterForced.runs - beforeForced.runs, cut = afterForced.cut - beforeForced.cut, dropped = afterForced.dropped - beforeForced.dropped;
+                const std::string counts = std::to_string(whole) + " runs kept whole, " + std::to_string(cut) + " cut short, " + std::to_string(dropped) + " dropped; " +
+                                           std::to_string(afterForced.workerDraws - beforeForced.workerDraws) + " draws on the workers, " +
+                                           std::to_string(afterForced.renderThreadDraws - beforeForced.renderThreadDraws) + " on the render thread";
+                std::printf("  %d frames: %s\n", kForcedFrames, counts.c_str());
+                check(whole >= 10 && cut >= 10 && dropped >= 3, "runs were kept whole, cut short and dropped", counts);
+                const std::string forcedDiffer = differingFrames(forcedAlone, forcedWorkers);
+                check(forcedDiffer.empty(), "every frame cut at a random point equals the render thread's alone", forcedDiffer);
+                check(forcedWorkers.draws == forcedAlone.draws, "the same sa12 draw calls with runs cut at random points as alone",
+                      std::to_string(forcedAlone.draws) + " / " + std::to_string(forcedWorkers.draws));
+                check(forcedWorkers.boundMarks == forcedAlone.boundMarks, "the same textures marked bound with runs cut at random points as alone",
+                      std::to_string(forcedAlone.boundMarks) + " / " + std::to_string(forcedWorkers.boundMarks));
+                const int forcedValidation = Sa12DebugErrors(first, sizeof first);
+                check(forcedValidation == 0, "D3D12 validation layer: no errors with runs cut at random points", forcedValidation ? first : "");
+            }
 
             // 6e. instanced props (docs/instanced-props.md): a quad mesh of each of three model materials drawn many times, each with
             // its own model matrix, ambient cube and place in a shared colour mesh (or none), marked as static props' model passes and
@@ -878,7 +957,8 @@ int main(int argc, char** argv) {
                 ParallelDraws::Totals runs;   // over the counted frames
             };
             const auto instancingStats = [](uint64_t (&out)[3]) { Sa12InstancingStats(&out[0], &out[1], &out[2]); };
-            const auto renderProps = [&](g64ms::BufferExecutor* runs, bool instanced) {
+            // `meshPerProp`: each coloured prop has a colour mesh of its own, as the engine makes them; else all share one.
+            const auto renderProps = [&](g64ms::BufferExecutor* runs, bool instanced, bool meshPerProp) {
                 PropFrames out;
                 Sa12SetInstancing(instanced);
                 context.setRenderTarget(0, 0);
@@ -892,19 +972,25 @@ int main(int argc, char** argv) {
                     fillQuadMesh(*mesh, format, -0.5f, -0.5f, 1.0f, 1.0f);
                     meshes.push_back(static_cast<QueuedMesh*>(mesh));
                 }
-                auto* colors = static_cast<QueuedMesh*>(queued.CreateStaticMesh(VERTEX_COLOR, "drawtest", nullptr));
-                MeshDesc_t desc;
-                colors->LockMesh(kProps * kQuadCorners, 0, desc);
-                for (int v = 0; v < kProps * kQuadCorners; ++v) {
-                    uint8_t* colour = desc.m_pColor + static_cast<size_t>(v) * static_cast<size_t>(desc.m_VertexSize_Color);
-                    colour[0] = static_cast<uint8_t>(v * 37);
-                    colour[1] = static_cast<uint8_t>(255 - v * 11);
-                    colour[2] = static_cast<uint8_t>(64 + v * 5);
-                    colour[3] = 255;
+                const int propsPerMesh = meshPerProp ? 1 : kProps;
+                std::vector<QueuedMesh*> colors;
+                for (int first = 0; first < kProps; first += propsPerMesh) {
+                    auto* mesh = static_cast<QueuedMesh*>(queued.CreateStaticMesh(VERTEX_SPECULAR, "drawtest", nullptr));
+                    MeshDesc_t desc;
+                    mesh->LockMesh(propsPerMesh * kQuadCorners, 0, desc);
+                    for (int i = 0; i < propsPerMesh * kQuadCorners; ++i) {
+                        const int v = first * kQuadCorners + i;
+                        uint8_t* colour = desc.m_pSpecular + static_cast<size_t>(i) * static_cast<size_t>(desc.m_VertexSize_Specular);
+                        colour[0] = static_cast<uint8_t>(v * 37);
+                        colour[1] = static_cast<uint8_t>(255 - v * 11);
+                        colour[2] = static_cast<uint8_t>(64 + v * 5);
+                        colour[3] = 255;
+                    }
+                    mesh->UnlockMesh(propsPerMesh * kQuadCorners, 0, desc);
+                    colors.push_back(mesh);
                 }
-                colors->UnlockMesh(kProps * kQuadCorners, 0, desc);
                 const float cell = static_cast<float>(kSize) / kPropGrid;
-                // the first frame uploads the meshes (no run keeps a static mesh write) and asks for the instanced shaders and
+                // the first frame uploads the meshes and asks for the instanced shaders and
                 // pipelines; the frames after it are counted
                 uint64_t drawsBefore = 0, before[3] = {}, after[3];
                 for (int frame = 0; frame < kPropFrames; ++frame) {
@@ -944,7 +1030,7 @@ int main(int argc, char** argv) {
                         const float size = cell * (0.45f + 0.05f * static_cast<float>(i % 5));
                         queued.Scale(size, size, 1.0f);
                         markGroup(queue, true);
-                        if (coloured) setColors(queue, meshes[m], colors, i * kQuadCorners * kColorBytes);
+                        if (coloured) setColors(queue, meshes[m], colors[static_cast<size_t>(i / propsPerMesh)], i % propsPerMesh * kQuadCorners * kColorBytes);
                         static_cast<IMesh*>(meshes[m])->Draw();
                         if (coloured) setColors(queue, meshes[m], nullptr, 0);
                         markGroup(queue, false);
@@ -965,13 +1051,21 @@ int main(int argc, char** argv) {
                 out.instancedDraws = after[1] - before[1];
                 out.instances = after[2] - before[2];
                 for (QueuedMesh* mesh : meshes) queued.DestroyStaticMesh(mesh);
-                queued.DestroyStaticMesh(colors);
+                for (QueuedMesh* mesh : colors) queued.DestroyStaticMesh(mesh);
                 queued.finish();
                 return out;
             };
-            const PropFrames oneByOne = renderProps(nullptr, false);
-            const PropFrames grouped = renderProps(nullptr, true);
-            const PropFrames groupedOnWorkers = renderProps(parallel.get(), true);
+            // The instanced shaders and pipelines are made in the background: asked for once, then waited for.
+            renderProps(nullptr, true, false);
+            for (int compiling = 1, queued = 1, shaderCount, pipelines; compiling || queued; Sleep(1)) {
+                char now[2];
+                Sa12LiveState(&compiling, &queued, &shaderCount, &pipelines, now, sizeof now);
+            }
+            const PropFrames oneByOne = renderProps(nullptr, false, false);
+            const PropFrames grouped = renderProps(nullptr, true, false);
+            const PropFrames groupedOnWorkers = renderProps(parallel.get(), true, false);
+            const PropFrames ownColors = renderProps(nullptr, true, true);
+            const PropFrames ownColorsOnWorkers = renderProps(parallel.get(), true, true);
             const ParallelDraws::Totals& workerRuns = groupedOnWorkers.runs;
             Sa12SetInstancing(false);
             std::printf("  %d props of %d materials, %d counted frames: %llu sa12 draws one by one; grouped %llu draws (%llu instanced, %llu instances, %llu props held) "
@@ -999,6 +1093,9 @@ int main(int argc, char** argv) {
                 propPixels += oneByOne.pixels[i] != 255 || oneByOne.pixels[i + 1] != 0 || oneByOne.pixels[i + 2] != 255;
             check(groupedDiffer == 0, "the grouped props' pixels equal those drawn one by one", std::to_string(groupedDiffer) + " bytes differ");
             check(workersDiffer == 0, "the props grouped on the workers equal those drawn one by one", std::to_string(workersDiffer) + " bytes differ");
+            check(ownColors.draws * 10 <= oneByOne.draws && ownColorsOnWorkers.draws * 5 <= oneByOne.draws,
+                  "props with a colour mesh each are grouped like those sharing one", std::to_string(ownColors.draws) + " / " + std::to_string(ownColorsOnWorkers.draws) + " draws");
+            check(ownColors.pixels == oneByOne.pixels && ownColorsOnWorkers.pixels == oneByOne.pixels, "their pixels equal those drawn one by one");
             check(propPixels > 10000, "the compared props are drawn", std::to_string(propPixels) + " pixels");
             const int propValidation = Sa12DebugErrors(first, sizeof first);
             check(propValidation == 0, "D3D12 validation layer: no errors from the grouped props", propValidation ? first : "");
@@ -1064,7 +1161,7 @@ int main(int argc, char** argv) {
                         fillQuadMesh(*mesh, format, -0.5f, -0.5f, 1.0f, 1.0f);
                         meshes.push_back(static_cast<QueuedMesh*>(mesh));
                     }
-                    // the meshes' upload in a frame of its own: no run keeps a static mesh write
+                    // the meshes' upload in a frame of its own
                     for (size_t m = 0; m < meshes.size(); ++m) {
                         queued.Bind(static_cast<g64ms::IMaterial*>(propMaterials[m]), nullptr);
                         static_cast<IMesh*>(meshes[m])->Draw();
@@ -1256,7 +1353,19 @@ int main(int argc, char** argv) {
     // 7. the shader's per-material cache is released with the material's render state
     {
         const uint64_t releasedBefore = shaders.contextsReleased();
+        const auto spriteOrientations = [&scene] {
+            std::vector<int> orientations;
+            for (const Scene& entry : scene) {
+                if (entry.material->shaderName() != "Sprite_DX9") continue;
+                bool found = false;
+                if (g64ms::IMaterialVar* var = entry.material->FindVar("$spriteorientation", &found, false); found) orientations.push_back(var->GetIntValueInternal());
+            }
+            return orientations;
+        };
+        const std::vector<int> orientationsBefore = spriteOrientations();
         for (Scene& entry : scene) entry.material->RefreshPreservingMaterialVars();   // uncaches, then precaches again
+        check(!orientationsBefore.empty() && spriteOrientations() == orientationsBefore, "a refresh that keeps the vars keeps the sprites' orientations",
+              std::to_string(orientationsBefore.size()) + " sprites");
         check(shaders.contextsReleased() > releasedBefore, "uncaching materials releases the shaders' per-material caches (CBasePerMaterialContextData)",
               std::to_string(shaders.contextsReleased() - releasedBefore) + " released");
         context.bind(*scene[0].material);
