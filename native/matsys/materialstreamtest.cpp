@@ -37,6 +37,8 @@
 #include "lightmaps.h"
 #include "render_context.h"
 #include "queued_context.h"
+#include "occlusion_queries.h"
+#include "tone_mapping.h"
 #include "material_dict.h"
 #include "shader_system.h"
 #include "shader_util.h"
@@ -308,14 +310,16 @@ int main(int argc, char** argv) {
         MaterialDict dict(files, shaders.catalog());
         if (streaming) dict.enableStreaming(G64CoreGet());
         dict.setShaderRuntime(&tracer);
-        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), &dict.hiddenMaterial()});
+        OcclusionQueries queries(*api);
+        ToneMapping toneMapping(*hardware, nullptr);
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), queries, &dict.hiddenMaterial()});
         int backWidth = 0, backHeight = 0;
         device->GetBackBufferDimensions(backWidth, backHeight);
         lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
         context.setViewport({0, 0, kSize, kSize});
         context.setPixelSpaceMatrices(kSize, kSize);
         g64ms::RenderQueue queue({&executor, 2, true});
-        g64ms::QueuedRenderContext queued({queue, executor, stack->services(), backWidth, backHeight});
+        g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
         const std::thread::id gameThread = std::this_thread::get_id();
         const auto drawFrame = [&](bool firstFrame) {
             size_t drawn = 0, ready = 0;
