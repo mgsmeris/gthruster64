@@ -2,7 +2,7 @@
 // with the render size equal to the output size. It runs through NVIDIA's NGX SDK (linked statically,
 // nvsdk_ngx_s.lib), which loads nvngx_dlss.dll from this module's folder, where it ships.
 //
-// The renderer calls in from its render thread only, for one device at a time.
+// The renderer calls in from one thread at a time (its render thread, or the one an instance is made on), for one device.
 #include <windows.h>
 #include <d3d12.h>
 #include <cstdio>

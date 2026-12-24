@@ -83,13 +83,14 @@ public:
         if (!Available()) return false;
         if (building)
         {
+            wanted = true;
             if (!built.load(std::memory_order_acquire)) return false;
-            builder.join();
-            building = false;
-            if (!feature) { refused = true; return false; }
+            TakeBuilt();
+            if (refused) return false;
         }
         if (feature && w == width && h == height && reversed == reversedDepth) return true;
         Retire(pending);
+        wanted = true;
         width = w; height = h; reversedDepth = reversed;
         built.store(false, std::memory_order_relaxed);
         building = true;
@@ -98,39 +99,43 @@ public:
     }
 
     // The frame's result into frame.output, with the instance Ready made; false when the module refused it (it
-    // is not offered again on this device).
-    bool Evaluate(const G64DlaaFrame& frame)
+    // is not offered again on this device). An instance's first frame starts it over: it has no frame before.
+    bool Evaluate(G64DlaaFrame frame)
     {
-        if (!feature || building) return false;
-        if (module->evaluate(feature, &frame)) return true;
-        refused = true;
-        return false;
+        if (building || !feature) return false;
+        if (!evaluated) frame.reset = 1;
+        if (!module->evaluate(feature, &frame)) { refused = true; return false; }
+        evaluated = true;
+        return true;
     }
 
     // The instance is released once the frames up to `fence` are done with it (another method is chosen,
-    // or the pictures are made again at another size). One still being made is kept and used or retired later.
+    // or the pictures are made again at another size). One still being made is released when it is done, unless
+    // Ready asks for one again before that.
     void Retire(uint64_t fence)
     {
-        if (feature && !building) retired.push_back({ feature, fence });
-        if (!building) feature = nullptr;
+        wanted = false;
+        if (feature) retired.push_back({ feature, fence });
+        feature = nullptr;
     }
 
     // Once a frame: the instances the GPU has finished with (up to the frame `completed`) are released. Not while
     // one is being made: NGX is called from one thread at a time.
     void Collect(uint64_t completed)
     {
-        if (building && built.load(std::memory_order_acquire)) { builder.join(); building = false; }   // kept as the current instance
+        if (building && built.load(std::memory_order_acquire)) TakeBuilt();
         if (building) return;
+        if (feature && !wanted) Retire(0);      // the method was switched away while it was made: no frame used it
         size_t done = 0;
         while (done < retired.size() && retired[done].fence <= completed) module->release(retired[done++].feature);
-        retired.erase(retired.begin(), retired.begin() + done);
+        if (done) retired.erase(retired.begin(), retired.begin() + done);
     }
 
     // The GPU is idle and the device about to be released: every instance goes and NGX stops on it.
     void Release()
     {
         if (!started) return;
-        if (building) { builder.join(); building = false; }
+        if (building) TakeBuilt();
         Collect(UINT64_MAX);
         if (feature) module->release(feature);
         feature = nullptr;
@@ -143,21 +148,35 @@ private:
 
     const G64DlaaModule* module = nullptr;
     bool loadTried = false, started = false, refused = false;
-    G64DlaaFeature* feature = nullptr;
-    uint32_t width = 0, height = 0, reversedDepth = 0;  // what `feature` was made for
+    G64DlaaFeature* feature = nullptr;                  // the current instance; none while one is being made
+    bool evaluated = false;                             // `feature` has run a frame
+    bool wanted = false;                                // the method is in use: Ready was called since the last Retire
+    uint32_t width = 0, height = 0, reversedDepth = 0;  // what `feature` was, or is being, made for; `builder` reads them
     std::vector<RetiredFeature> retired;                // in the order of their fences
     ID3D12Device* device = nullptr;
     ID3D12CommandQueue* queue = nullptr;
     std::thread builder;
     bool building = false;                              // the render thread's view: `builder` runs or is to be joined
+    G64DlaaFeature* made = nullptr;                     // `builder`'s result, the render thread's once `built` is set
     std::atomic<bool> built{ false };                   // set by `builder` once its work ran on the GPU
 
+    // The finished builder's instance becomes the current one; none: NGX refused it, and DLAA is not offered again on
+    // this device.
+    void TakeBuilt()
+    {
+        builder.join();
+        building = false;
+        feature = made;
+        made = nullptr;
+        evaluated = false;
+        if (!feature) refused = true;
+    }
+
     // On `builder`: the instance's creation recorded into a list of its own, run on the device's queue and waited
-    // for. `feature` stays null when anything fails.
+    // for. `made` stays null when anything fails.
     void Build()
     {
         using Microsoft::WRL::ComPtr;
-        G64DlaaFeature* made = nullptr;
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> list;
         ComPtr<ID3D12Fence> fence;
@@ -180,7 +199,6 @@ private:
             else if (made) { module->release(made); made = nullptr; }
         }
         if (done) CloseHandle(done);
-        feature = made;
         built.store(true, std::memory_order_release);
     }
 

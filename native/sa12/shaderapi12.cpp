@@ -1115,7 +1115,8 @@ public:
         if (const char* why = frame.TakeDepth(oldDepth)) DeviceLost(why, E_OUTOFMEMORY);
         if (oldDepth) render.retire.Add(std::move(oldDepth), frame.Pending());
         render.sceneView.valid = false;
-        render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, frame.width, frame.height) : Jitter{};
+        const uint32_t phases = render.quality.aa == AaMethod::Dlaa ? Jitter::DlaaPhases : Jitter::TaaPhases;
+        render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, phases, frame.width, frame.height) : Jitter{};
         if (!IsMultisampled(render.quality.aa)) return;
         const UINT samples = InfoOf(render.quality.aa).samples;
         const bool pipelinesReady = render.msaa.Ready(frame, samples) || !render.source || render.source->PrepareSamples(samplesBefore, samples, frame.DepthFormat());
@@ -3973,6 +3974,12 @@ extern "C" void Sa12AaStats(uint64_t* multisampleResolves, uint64_t* temporalPas
     const sa12::Renderer& r = sa12::s_dev.render;
     *multisampleResolves = r.msaa.resolves; *temporalPasses = r.taa.passes; *temporalResets = r.taa.resets;
     *sharpenPasses = r.sharpener.passes; *sampleCounts = sa12::s_dev.sampleCounts;
+}
+// The tests' view: the frames DLAA itself resolved so far (the temporal passes count TAA's too, which stands in for it).
+extern "C" uint64_t Sa12DlaaPasses()
+{
+    sa12::ApiLock lock;
+    return sa12::s_dev.render.taa.dlaaPasses;
 }
 // The method the frames are drawn with; a method set and not yet taken is reported as set.
 extern "C" int Sa12GetAaMethod()
