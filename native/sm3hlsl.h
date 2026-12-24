@@ -1137,7 +1137,9 @@ private:
             }
         }
         if (m_o.instanced) o += "    d9base = d9tab[i.d9inst].y;\n";
-        o += "    vPos = float4(i.pos.xy - 0.5, 0.0, 0.0);\n";
+        // dx_halfpixel.zw: 0, or for a target drawn at a lower resolution than the game knows (gfx_render_scale) how many pixels
+        // of the game's lie beyond the first in each of the target's. Only read by shaders that read vPos: the others keep their text.
+        o += m_vPos ? "    vPos = float4(i.pos.xy + i.pos.xy * dx_halfpixel.zw - 0.5, 0.0, 0.0);\n" : "    vPos = float4(i.pos.xy - 0.5, 0.0, 0.0);\n";
         if (m_vFace) o += "    vFace = face ? 1.0 : -1.0;\n";
         o += "    d9main();\n";
         if (Ps1()) o += "    oC0 = saturate(r0);\n";

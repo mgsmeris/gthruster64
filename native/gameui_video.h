@@ -5,12 +5,13 @@
 //   - The anti-aliasing list shows the renderer's methods (Sa12AaMethod*), each on a background coloured by its cost: green
 //     light, yellow moderate, orange noticeable, red heavy. The stock list stays on the page, hidden, at "None": the stock
 //     code still writes mat_antialias from it, and the renderer's method is set through its own call.
-//   - New rows below the stock ones: HDR output (only when the screen supports it), render distance (a slider over
-//     farview::Steps with its choice shown beside it; a list when the slider's code is not the known one), finer mip levels,
-//     ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The controls
-//     under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
+//   - New rows below the stock ones: HDR output (only when the screen supports it), render scale (kRenderScales), render distance
+//     (a slider over farview::Steps with its choice shown beside it; a list when the slider's code is not the known one), finer
+//     mip levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
+//     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
 //   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
-//     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output and the gfx_ switches.
+//     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output, gfx_render_scale
+//     and the gfx_ switches.
 //
 // GameUI.dll (x64, image size 203000h, time stamp 6B11EB83), its statically linked vgui_controls:
 //   COptionsSubVideoAdvancedDlg vtable 138E20: slot 0x778 Activate (1A390; the base Activate, then OnResetData unless the
@@ -138,6 +139,23 @@ constexpr int PackItem(int choice, int cost) { return choice | ((cost + 1) << 8)
 constexpr int ItemChoice(int packed) { return packed & 0xFF; }
 constexpr int ItemCost(int packed) { return (packed >> 8) - 1; }
 
+// The render scale row: per cent of the width and height the 3D scene is drawn at (gfx_render_scale).
+struct RenderScale {
+    int percent;
+    const char* name;
+};
+inline const RenderScale kRenderScales[] = { { 100, "Native" }, { 77, "77 %" }, { 67, "67 %" }, { 59, "59 %" }, { 50, "50 %" } };
+constexpr int kRenderScaleCount = static_cast<int>(sizeof kRenderScales / sizeof kRenderScales[0]);
+// The choice nearest to a value of the options file; none or 0 is native.
+inline int NearestRenderScale(int percent)
+{
+    int nearest = 0;
+    if (percent <= 0) return nearest;
+    for (int i = 1; i < kRenderScaleCount; i++)
+        if (abs(kRenderScales[i].percent - percent) < abs(kRenderScales[nearest].percent - percent)) nearest = i;
+    return nearest;
+}
+
 // One extra row: an options-file switch with two choices.
 struct SwitchRow {
     const char* key;
@@ -169,6 +187,8 @@ struct Page {
     void* stockAaCombo = nullptr;
     void* aaCombo = nullptr;
     void* hdrCombo = nullptr;
+    void* scaleCombo = nullptr;      // render scale: kRenderScales
+    int scaleItemIds[kRenderScaleCount] = {};
     void* distanceSlider = nullptr;  // render distance: the index of farview::Steps
     void* distanceText = nullptr;    // the label beside the slider, showing the choice
     void* distanceCombo = nullptr;   // in place of the slider when that is not the known one: the same steps, coloured by cost
@@ -398,7 +418,7 @@ inline bool Extend(void* dialog)
     // The new rows: the two free cells beside the stock HDR list, then full rows under it.
     struct Cell { int x, comboY; };
     std::vector<Cell> cells = { { column[1], hdrY }, { column[2], hdrY } };
-    for (int row = 1; cells.size() < kSwitchCount + 2; row++)
+    for (int row = 1; cells.size() < kSwitchCount + 3; row++)
         for (int c = 0; c < 3; c++) cells.push_back({ column[c], hdrY + row * pitch });
     size_t cell = 0;
     char name[48];
@@ -418,6 +438,13 @@ inline bool Extend(void* dialog)
             place(page.hdrCombo, "G64HdrOutputLabel", "HDR output");
             page.hdrItemIds[0] = AddItem(page.hdrCombo, "#gameui_disabled", PackItem(0, kNoCost));
             page.hdrItemIds[1] = AddItem(page.hdrCombo, "#gameui_enabled", PackItem(1, kNoCost));
+        }
+    }
+    if (graphics.setRenderScale) {
+        page.scaleCombo = NewCombo(dialog, "G64RenderScale");
+        if (page.scaleCombo) {
+            place(page.scaleCombo, "G64RenderScaleLabel", "Render scale");
+            for (int i = 0; i < kRenderScaleCount; i++) page.scaleItemIds[i] = AddItem(page.scaleCombo, kRenderScales[i].name, PackItem(i, kNoCost));
         }
     }
     if (g_state.setViewDistance) {
@@ -486,6 +513,10 @@ inline void ShowCurrent(Page& page)
     }
     if (current >= 0) ActivateItem(page.aaCombo, page.aaItemIds[current]);
     if (page.hdrCombo) ActivateItem(page.hdrCombo, page.hdrItemIds[graphics.hdrEnabled() ? 1 : 0]);
+    if (page.scaleCombo) {
+        const int percent = atoi(gtl::ReadOptionValue(g_state.optionsFile, "gfx_render_scale").c_str());
+        ActivateItem(page.scaleCombo, page.scaleItemIds[NearestRenderScale(percent)]);
+    }
     if (page.distanceSlider || page.distanceCombo) {
         const std::string value = gtl::ReadOptionValue(g_state.optionsFile, "gfx_view_distance");
         const int stored = value.empty() ? (OptionOn(options, "gfx_unlimited_distance") ? farview::StepCount - 1 : 0) : atoi(value.c_str());
@@ -523,6 +554,14 @@ inline void ApplyPage(Page& page)
         const bool hdr = ActiveChoice(page.hdrCombo) == 1;
         graphics.setHdr(hdr);
         written.push_back({ "gfx_hdr_output", hdr });
+    }
+    if (page.scaleCombo) {
+        const int choice = ActiveChoice(page.scaleCombo);
+        if (choice >= 0 && choice < kRenderScaleCount) {
+            const int percent = kRenderScales[choice].percent;
+            gtl::WriteOptionValue(g_state.optionsFile, "gfx_render_scale", std::to_string(percent));
+            graphics.setRenderScale(percent);
+        }
     }
     if (page.distanceSlider || page.distanceCombo) {
         const int step = page.distanceSlider ? SliderValue(page.distanceSlider) : ActiveChoice(page.distanceCombo);

@@ -109,6 +109,10 @@ gfx_view_distance=0
 # with gfx_view_distance above 0, shaderapi_d3d12 and mod_studiorender: static props under about 28 pixels are drawn as pictures of
 # themselves, many in one draw call (docs/impostors.md). Not tested in game
 gfx_far_impostors=0
+# resolution of the 3D scene in per cent of the window's width and height, 50 to 100, set in the game's Advanced video options:
+# the scene is drawn smaller and upscaled with sharp edges, the interface keeps the full resolution. 100 is off. With MSAA the
+# scene stays at full size
+gfx_render_scale=100
 # HDR10 output on a monitor Windows has HDR on for: the scene's highlights expanded to the monitor's peak, the interface at 200 nits;
 # SDR output elsewhere
 gfx_hdr_output=0

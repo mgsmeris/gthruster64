@@ -2,6 +2,7 @@
 // (GMod's material system on our renderer) and our material system both call Sa12ApplyProductOptions before the device is made.
 // With no options file (the offline tests) nothing changes, so a test keeps the switches it set itself.
 #include <windows.h>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@ extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes
 extern "C" void Sa12SetGpuFlex(bool on);
 extern "C" void Sa12SetHdr(bool on);
 extern "C" void Sa12SetInstancing(bool on);
+extern "C" void Sa12SetRenderScale(int percent);
 extern "C" void Sa12SetOccludedProps(bool on);
 extern "C" void Sa12SetSoftwareOcclusion(bool on);
 extern "C" void Sa12SetFarImpostors(bool on);
@@ -60,6 +62,7 @@ extern "C" bool Sa12ApplyProductOptions() {
     Sa12SetImageQuality(enabled(options, "gfx_aa"), enabled(options, "gfx_mip_bias"), enabled(options, "gfx_shadow_res"),
                         enabled(options, "gfx_ssao"), enabled(options, "gfx_soft_shadows"), enabled(options, "gfx_hdr_tonemap"),
                         enabled(options, "gfx_reversed_z"));
+    Sa12SetRenderScale(atoi(gtl::ReadOptionValue(file, "gfx_render_scale").c_str()));     // no value: 0, off
     Sa12SetHdr(enabled(options, "gfx_hdr_output"));     // used only where Windows has HDR on for the game's monitor
     // The anti-aliasing method the game's Advanced video options chose, looked up by name: a renderer built without it has none.
     const g64gfx::RendererGraphics graphics = g64gfx::ResolveRendererGraphics(thisModule());

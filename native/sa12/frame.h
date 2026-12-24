@@ -18,6 +18,16 @@ namespace sa12
 {
 using Microsoft::WRL::ComPtr;
 
+// Smaller targets that stand in for the back buffer and its depth buffer while the scene is drawn (render_scale.h). The colour
+// target's state is `state`; the depth buffer is in the depth write state between passes and can be read by a shader.
+struct SceneTargets
+{
+    ComPtr<ID3D12Resource> color, depth;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{}, srgbRtv{}, dsv{};
+    UINT width = 0, height = 0;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+};
+
 class Frame
 {
 public:
@@ -56,6 +66,9 @@ public:
     // and the swap chain's buffers only take the output pass.
     HdrOutput hdr;
     static constexpr DXGI_FORMAT SdrFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    // While set, Back, Rtv and Dsv give these; width, height and depth stay the back buffer's. Null before a present.
+    SceneTargets* scaled = nullptr;
+    void StandIn(SceneTargets* targets) { scaled = targets; backTransitions++; }
     uint64_t buffersMade = 0;           // bumps whenever the buffers Back gives are made again
     // GPU time of a frame (gpu_passes.h): the time of every list the frame submits, added up once the GPU is past the
     // frame, and what each kind of work has of it. The time the GPU sat idle between two submits of a frame (the render
@@ -117,15 +130,16 @@ public:
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
         if (event) { CloseHandle(event); event = nullptr; }
         if (latency) { CloseHandle(latency); latency = nullptr; }
-        open = false;
+        open = false; scaled = nullptr;
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return hdr.Active() ? hdr.CanvasRtv() : SwapRtv(); }
-    D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return scaled ? scaled->rtv : hdr.Active() ? hdr.CanvasRtv() : SwapRtv(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return scaled ? scaled->dsv : FullDsv(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE FullDsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
     DXGI_FORMAT DepthFormat() const { return reversedDepth ? ReversedDepthFormat(DXGI_FORMAT_D24_UNORM_S8_UINT) : DXGI_FORMAT_D24_UNORM_S8_UINT; }
     // the depth plane as a shader reads it, when the buffer is readable
     DXGI_FORMAT DepthReadFormat() const { return sa12::DepthReadFormat(DepthFormat()); }
-    ID3D12Resource* Back() const { return hdr.Active() ? hdr.Canvas() : back[swap->GetCurrentBackBufferIndex()].Get(); }
+    ID3D12Resource* Back() const { return scaled ? scaled->color.Get() : hdr.Active() ? hdr.Canvas() : back[swap->GetCurrentBackBufferIndex()].Get(); }
 
     // Draws the renderer holds back to draw grouped (instanced props, draw.h): whatever goes on the list next comes after them, so
     // they are recorded first. keepHeld: the draw being prepared may join them, and its own preparation leaves them held.
@@ -388,14 +402,15 @@ private:
     }
     void ToState(D3D12_RESOURCE_STATES s)
     {
-        if (backState == s) return;
+        D3D12_RESOURCE_STATES& state = scaled ? scaled->state : backState;
+        if (state == s) return;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = Back();
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = backState; b.Transition.StateAfter = s;
+        b.Transition.StateBefore = state; b.Transition.StateAfter = s;
         list->ResourceBarrier(1, &b);
-        backState = s;
+        state = s;
         backTransitions++;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE SwapRtv() const
@@ -453,7 +468,7 @@ private:
         depthReadable = readable;
         D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
         dsvd.Format = DepthFormat(); dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        dev->CreateDepthStencilView(depth.Get(), readable ? &dsvd : nullptr, Dsv());
+        dev->CreateDepthStencilView(depth.Get(), readable ? &dsvd : nullptr, FullDsv());
     }
     const char* DepthBuffer(UINT, UINT) { return MakeDepth(); }   // at the buffers' size (width, height)
     const char* MakeDepth()

@@ -1,4 +1,4 @@
-// Full-screen passes of the scene effects (ssao.h, tonemap.h, aa.h, msaa.h, taa.h, sharpen.h): one
+// Full-screen passes of the scene effects (ssao.h, tonemap.h, aa.h, msaa.h, taa.h, sharpen.h, render_scale.h): one
 // triangle that covers the target, pixel shaders compiled from one HLSL source per effect, and a
 // root signature of two or three single-view shader resource tables (t0, t1, t2), a block of root
 // constants and a bilinear clamping sampler (s0), made on a worker thread (PassMaker). Included by
@@ -41,7 +41,7 @@ enum class PassBlend { Replace, Multiply };
 class FullscreenPasses
 {
 public:
-    static constexpr UINT MaxPasses = 4, MaxTables = 3;
+    static constexpr UINT MaxPasses = 10, MaxTables = 3;
     std::string error;                  // why the passes are not available; empty while they are
 
     bool Made() const { return root != nullptr; }
@@ -130,6 +130,28 @@ public:
         return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso[index]))) || Fail("pipeline not made");
     }
 
+    // The pass `index` writes the bits `writeMask` of the stencil buffer (the reference value the list has) where the pixel shader
+    // `entry` does not discard; depth is left alone. Drawn with DrawDepth.
+    bool AddStencilPass(ID3D12Device* dev, UINT index, const char* entry, DXGI_FORMAT depthFormat, UINT8 writeMask)
+    {
+        ComPtr<ID3DBlob> ps;
+        if (!Compile(entry, "ps_5_0", ps)) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = root.Get();
+        pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+        pd.SampleMask = ~0u;
+        pd.RasterizerState = { D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE };
+        pd.DepthStencilState.StencilEnable = TRUE;
+        pd.DepthStencilState.StencilReadMask = 0xFF; pd.DepthStencilState.StencilWriteMask = writeMask;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pd.DepthStencilState.FrontFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS };
+        pd.DepthStencilState.BackFace = pd.DepthStencilState.FrontFace;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.DSVFormat = depthFormat; pd.SampleDesc.Count = 1;
+        return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso[index]))) || Fail("pipeline not made");
+    }
+
     // The pipelines made so far bound once on a list that is never run: a driver may finish compiling a pipeline only
     // when it is first bound, which takes tens of milliseconds. A caller that makes the passes off the thread that
     // records the frames calls this there, so the first frame that uses them does not wait.
@@ -178,7 +200,7 @@ public:
         l->OMSetRenderTargets(1, &target, FALSE, nullptr);
         Record(l, pass, views, values);
     }
-    // A pass of AddDepthPass into the depth buffer `depth`.
+    // A pass of AddDepthPass or AddStencilPass into the depth buffer `depth`.
     void DrawDepth(ID3D12GraphicsCommandList* l, UINT pass, D3D12_CPU_DESCRIPTOR_HANDLE depth, const D3D12_GPU_DESCRIPTOR_HANDLE* views, const void* values) const
     {
         l->OMSetRenderTargets(0, nullptr, FALSE, &depth);

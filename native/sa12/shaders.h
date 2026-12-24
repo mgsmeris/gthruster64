@@ -499,9 +499,33 @@ private:
 
     // ---- disk cache
 
+    // Shaders that read vPos were translated again for gfx_render_scale (sm3hlsl.h); this part of their key keeps every other
+    // cached shader valid.
+    static constexpr uint64_t ScaledPixelPositionTag = 1ull << 32;
+    // Whether a ps_3_0 declares vPos: a dcl instruction whose register is number 0 of D3DSPR_MISCTYPE.
+    static bool ReadsPixelPosition(const std::vector<uint8_t>& sm3)
+    {
+        constexpr uint32_t PixelShader3 = 0xFFFF0300, OpDcl = 31, OpComment = 0xFFFE, End = 0x0000FFFF, RegisterMisc = 17;
+        const size_t count = sm3.size() / 4;
+        const auto token = [&](size_t i) { uint32_t t; memcpy(&t, sm3.data() + i * 4, 4); return t; };
+        if (!count || token(0) != PixelShader3) return false;
+        for (size_t i = 1; i < count && token(i) != End;)
+        {
+            const uint32_t t = token(i), op = t & 0xFFFF;
+            const size_t length = op == OpComment ? t >> 16 & 0x7FFF : t >> 24 & 0xF;
+            if (op == OpDcl && i + 2 < count)
+            {
+                const uint32_t reg = token(i + 2), type = (reg >> 28 & 7) | (reg >> 8 & 0x18);
+                if (type == RegisterMisc && !(reg & 0x7FF)) return true;
+            }
+            i += 1 + length;
+        }
+        return false;
+    }
     static DiskKey Key(const std::vector<uint8_t>& sm3, bool pixel, uint64_t options)
     {
         uint64_t tag = (uint64_t(VersionOf(pixel)) << 8) | (pixel ? 1 : 0);
+        if (pixel && ReadsPixelPosition(sm3)) tag |= ScaledPixelPositionTag;
         DiskKey k;
         k.a = Mix(Mix(Fnv(sm3.data(), sm3.size(), 0xcbf29ce484222325ull), options), tag);
         k.b = Mix(Mix(Fnv(sm3.data(), sm3.size(), 0x84222325cbf29ce4ull ^ sm3.size()), tag), options);

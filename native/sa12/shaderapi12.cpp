@@ -1048,6 +1048,43 @@ public:
             UseAaMethod(AaMethod::None);        // its pictures go with it
         }
     }
+    // ---- gfx_render_scale (render_scale.h): the scene is drawn small from its first draw on, when nothing speaks against it.
+    // A frame that begins with the interface (a menu with a model in it) is drawn at full size, as are multisampled ones.
+    bool interfaceDrawn = false;                // an interface draw to the back buffer in this frame, before any of the scene
+    bool sceneScaleDecided = false;
+    std::string renderScaleState;               // what the log last said about it
+    int renderScaleLines = 0;
+    void NoteRenderScale(const char* state)
+    {
+        constexpr int MaxLines = 40;            // a server that changes between the states would fill the log
+        if (renderScaleState == state || renderScaleLines >= MaxLines) return;
+        renderScaleState = state;
+        renderScaleLines++;
+        Say("shaderapi12: render scale %d%%: %s", render.quality.renderScale, state);
+    }
+    bool SceneScaleUndecided() const { return render.quality.Scales() && !sceneScaleDecided && !sceneDrawn && !sceneFinished; }
+    void DecideSceneScale()
+    {
+        sceneScaleDecided = true;
+        const char* fullSize = interfaceDrawn ? "the interface was drawn before the scene; full size" : queries.Open() ? "an occlusion query was open; full size" : nullptr;
+        if (!fullSize && render.BeginRenderScale())
+        {
+            sceneDrawn = true;
+            const SceneTargets& scene = *frame.scaled;
+            if (IsTemporal(render.quality.aa)) render.sceneView.jitter = Jitter::OfFrame(temporalFrames - 1, scene.width, scene.height);
+            char state[96];
+            snprintf(state, sizeof state, "scene drawn at %ux%u for %ux%u", scene.width, scene.height, frame.width, frame.height);
+            NoteRenderScale(state);
+            return;
+        }
+        if (!render.scaler.Error().empty())
+        {
+            Say("shaderapi12: %s; the scene is drawn at full size", render.scaler.Error().c_str());
+            render.quality.renderScale = g_quality.renderScale = RenderScaleOff;
+            render.samplerGeneration++;
+        }
+        else if (fullSize) NoteRenderScale(fullSize);
+    }
     void EndFrameScene()
     {
         if (sceneDrawn && !sceneFinished) FinishScene();
@@ -1107,6 +1144,7 @@ public:
         if (IsTemporal(old)) render.taa.ReleaseTargets(render.retire, fence);
         if (m == AaMethod::Dlaa) render.taa.ClearDlaaError();
         render.quality.aa = m;
+        if (render.quality.renderScale < RenderScaleOff) render.samplerGeneration++;     // the mip choice follows whether the scene is scaled
         // a buffer no method reads any more stays readable until the next mode change makes it as the reference does
         frame.wantReadableDepth = render.quality.ReadsDepth() || render.occlusion;
         if (frame.wantReadableDepth && !frame.depthReadable) frame.RemakeDepth();
@@ -1119,6 +1157,7 @@ public:
         ComPtr<ID3D12Resource> oldDepth;
         if (const char* why = frame.TakeDepth(oldDepth)) DeviceLost(why, E_OUTOFMEMORY);
         if (oldDepth) render.retire.Add(std::move(oldDepth), frame.Pending());
+        interfaceDrawn = sceneScaleDecided = false;
         render.sceneView.valid = false;
         const uint32_t phases = render.quality.aa == AaMethod::Dlaa ? Jitter::DlaaPhases : Jitter::TaaPhases;
         render.sceneView.jitter = IsTemporal(render.quality.aa) ? Jitter::OfFrame(temporalFrames++, phases, frame.width, frame.height) : Jitter{};
@@ -1282,6 +1321,7 @@ public:
         info = m;
         UINT w = UINT(m.m_DisplayMode.m_nWidth), h = UINT(m.m_DisplayMode.m_nHeight);
         if (!w || !h) WindowSize(w, h);
+        render.DropRenderScale();
         if (const char* why = frame.Resize(w, h, m.m_bWaitForVSync, m.m_bWindowed)) Say("shaderapi12: video mode %ux%u: %s", w, h, why);
         FollowStockSamples(m.m_nAASamples);
         if (u) u->RestoreShaderObjects(ShaderFactory);
@@ -1477,6 +1517,11 @@ public:
         cur = d;
         if (!resetDone) ResetRenderState(true);      // the reference runs it at device init
         R().prof.meshCalls++;
+        if (device->SceneScaleUndecided() && DrawsScene())
+        {
+            if (InRun()) { RunHazard("the scene's resolution"); return; }
+            device->DecideSceneScale();
+        }
         // the transforms, fog and camera before the material's own constants (the reference's
         // DrawMesh commits state first); RenderPass commits only what the material changed since
         xf.CommitFastClip(clipOverride ? clipTransform : xf.Top(Transforms::View));
@@ -1574,6 +1619,7 @@ public:
             if (!mayJoin) home.ReleaseHeld();
             fr.keepHeld = mayJoin;
             fr.List();
+            if (prepSceneTargets != device->render.sceneTargetsVersion) texVersion++;     // pictures of a small scene are read elsewhere now
             bool sameTargets = prepGeneration == fr.generation && prepRtVersion == rtVersion && prepTransitions == T().transitions
                                && prepBack == fr.backTransitions && prepSceneTargets == device->render.sceneTargetsVersion;
             if (!sameTargets) { fr.keepHeld = false; UpdateTargets(); }
@@ -1594,6 +1640,8 @@ public:
         if (f.reversedDepth) st.viewport = clearingDepth ? FarDepthViewport(st.viewport) : ReversedViewport(st.viewport);
         // D9Fixed: half pixel, alpha ref, fog, fog colour
         st.fixed[0] = 1.0f / (std::max)(st.viewport.Width, 1.0f); st.fixed[1] = -1.0f / (std::max)(st.viewport.Height, 1.0f);
+        if (targets.scaleX != 1.0f || targets.scaleY != 1.0f) ScaleToTarget(st);
+        if (eff.stencil && device->render.quality.Scales()) device->render.scaler.stencilUsed.store(true, std::memory_order_relaxed);
         st.fixed[4] = st.snap->alphaRef / 255.0f;
         st.fixed[8] = fogStart; st.fixed[9] = fogEnd; st.fixed[10] = fogEnd != fogStart ? 1.0f / (fogEnd - fogStart) : 1.0f; st.fixed[11] = fogMax;
         ApplyFogColor(eff);
@@ -1630,6 +1678,23 @@ public:
         d.normals = (s.vertexUsage & VERTEX_NORMAL) != 0;
         d.shader = R().ShaderUseOf(s.vs, s_snapshots);
         return PassOf(d);
+    }
+    // A draw into the small scene (render_scale.h): the viewport and the scissor are the game's, in pixels of the full size. The
+    // half pixel of Direct3D 9's pixel centres stays half a pixel of the full size (fixed[0], fixed[1]), so that the small picture
+    // is the full one sampled at fewer places.
+    void ScaleToTarget(DrawState& st) const
+    {
+        st.viewport.TopLeftX *= targets.scaleX; st.viewport.Width *= targets.scaleX;
+        st.viewport.TopLeftY *= targets.scaleY; st.viewport.Height *= targets.scaleY;
+        st.scissor = ScaledRect(st.scissor);
+        st.fixed[2] = 1.0f / targets.scaleX - 1.0f; st.fixed[3] = 1.0f / targets.scaleY - 1.0f;     // vPos (sm3hlsl.h)
+    }
+    // A rectangle of the current target in the pixels drawn, grown to whole ones.
+    D3D12_RECT ScaledRect(const D3D12_RECT& r) const
+    {
+        if (targets.scaleX == 1.0f && targets.scaleY == 1.0f) return r;
+        return { LONG(floorf(float(r.left) * targets.scaleX)), LONG(floorf(float(r.top) * targets.scaleY)),
+                 LONG(ceilf(float(r.right) * targets.scaleX)), LONG(ceilf(float(r.bottom) * targets.scaleY)) };
     }
     // Diagnostics: a shader that reads a sampler without a texture of its type draws black there.
     // Logged once per snapshot, 60 at most, with the material.
@@ -1914,6 +1979,13 @@ public:
         const Frame& f = device->frame;
         return { view, xf.ShaderProjectionOf(projection), float(f.width), float(f.height) };
     }
+    // Whether the current draw belongs to the scene in the back buffer and its own depth buffer.
+    bool DrawsScene()
+    {
+        return rtColor == SHADER_RENDERTARGET_BACKBUFFER && rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER && !DrawsExtraTargets()
+            && ClassifyProjection(xf.Top(Transforms::Projection).m) == DrawKind::Scene;
+    }
+    bool DrawsExtraTargets() const { return rtExtra[0] > 0 || rtExtra[1] > 0 || rtExtra[2] > 0; }
     void TrackSceneBoundary()
     {
         Device& d = *device;
@@ -1932,7 +2004,10 @@ public:
             else d.render.viewModelDepth = (std::max)(d.render.viewModelDepth, viewport.m_flMaxZ);
             d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
             break;
-        case DrawKind::Interface: if (d.sceneDrawn) d.FinishScene(); break;
+        case DrawKind::Interface:
+            if (d.sceneDrawn) d.FinishScene();
+            else d.interfaceDrawn = true;
+            break;
         case DrawKind::Other: break;
         }
     }
@@ -2012,6 +2087,8 @@ public:
         D3D12_RECT rc{ LONG(x0), LONG(y0), LONG(x1), LONG(y1) };
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+        rc = ScaledRect(rc);
+        if (value) device->render.scaler.stencilUsed.store(true, std::memory_order_relaxed);
         device->frame.List()->ClearDepthStencilView(targets.dsv, D3D12_CLEAR_FLAG_STENCIL, StockFarDepth, UINT8(value), 1, &rc);   // the depth value is not cleared
     }
     // the material system draws a quad that obeys the stencil state (as the reference does)
@@ -2651,6 +2728,8 @@ public:
     void PrepareRun()
     {
         Frame& fr = device->frame;
+        // the first draws of the scene may be the run's: its workers cannot change the targets
+        if (device->SceneScaleUndecided() && DrawsScene()) device->DecideSceneScale();
         auto* l = fr.List();
         UpdateTargets();
         const auto drawnInto = [this](const Texture& t)
@@ -2850,12 +2929,20 @@ public:
         if (texSetVersion == texVersion && texSetSrgb == s.srgbRead) return;
         texSetVersion = texVersion; texSetSrgb = s.srgbRead;
         texSet.depthMask = 0;
+        const bool smallScene = device->frame.scaled && rtColor == SHADER_RENDERTARGET_BACKBUFFER;
+        if (device->render.scaler.scenes && !smallScene)
+            for (ShaderAPITextureHandle_t h : bound)
+                if (Texture* t = T().Get(h); t && t->HoldsScenePicture() && !IsTarget(h))
+                {
+                    if (InRun()) { RunHazard("a picture of the scene to upscale"); return; }
+                    T().FillFromScenePicture(l, *t);
+                }
         for (int i = 0; i < 20; i++)
         {
             Texture* t = T().Get(bound[i]);
             if (!t || t->srv == ~0u || IsTarget(bound[i])) { texSet.srv[i] = {}; texSet.type[i] = 0; continue; }
             bool srgb = i < 16 && (s.srgbRead >> i & 1);
-            texSet.srv[i] = T().srvs.GpuAt(t->srv + (srgb ? 1 : 0));
+            texSet.srv[i] = T().srvs.GpuAt((t->HoldsScenePicture() ? t->scenePicture->srv : t->srv) + (srgb ? 1 : 0));
             texSet.type[i] = uint8_t(t->volume ? 4 : t->cube ? 3 : 2);
             // the texture's sampler descriptor, made again only when what it depends on changed
             uint64_t k = uint64_t(t->sampler.minFilter) | uint64_t(t->sampler.magFilter) << 4 | uint64_t(t->sampler.wrap[0]) << 8
@@ -2949,6 +3036,12 @@ public:
         // the multisampled scene cannot be drawn with a depth texture of one sample: what is drawn so far is resolved,
         // and the rest of the frame is drawn into the back buffer
         if (!ct && ms.Active() && dt && dt->dsv != ~0u) device->render.EndMultisampling();
+        // the small scene (render_scale.h) has one colour target and a depth buffer of its size: with a depth texture or more
+        // targets the scene ends here, and the rest of the frame is drawn at full size
+        if (!ct && f.scaled && ((dt && dt->dsv != ~0u) || DrawsExtraTargets())) device->FinishScene();
+        const bool scaledDown = !ct && f.scaled;
+        targets.scaleX = scaledDown ? float(f.scaled->width) / float(f.width) : 1.0f;
+        targets.scaleY = scaledDown ? float(f.scaled->height) / float(f.height) : 1.0f;
         const bool multisampled = !ct && ms.Active();
         targets.samples = multisampled ? ms.Samples() : 1;
         if (ct && ct->rtv != ~0u)
@@ -2967,7 +3060,7 @@ public:
         {
             f.BackTo(D3D12_RESOURCE_STATE_RENDER_TARGET);
             targets.rtv = multisampled ? ms.Rtv() : f.Rtv(); targets.rtvFormat = DXGI_FORMAT_B8G8R8A8_UNORM; targets.width = f.width; targets.height = f.height;
-            targets.rtvSrgb = multisampled ? ms.SrgbRtv() : BackBufferSrgbRtv(f); targets.rtvSrgbFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            targets.rtvSrgb = multisampled ? ms.SrgbRtv() : scaledDown ? f.scaled->srgbRtv : BackBufferSrgbRtv(f); targets.rtvSrgbFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         }
         targets.extraCount = 0;
         for (int k = 0; k < 3 && targets.rtv.ptr && targets.extraCount == k; k++)
@@ -2985,7 +3078,11 @@ public:
         }
         else if (rtDepth == SHADER_RENDERTARGET_NONE || (rtDepth > 0 && !dt)) { targets.dsv = {}; targets.dsvFormat = DXGI_FORMAT_UNKNOWN; }
         else if (multisampled) { targets.dsv = ms.Dsv(); targets.dsvFormat = f.DepthFormat(); }
-        else if (targets.width == f.width && targets.height == f.height) { targets.dsv = f.Dsv(); targets.dsvFormat = f.DepthFormat(); }
+        else if (targets.width == f.width && targets.height == f.height)
+        {
+            device->render.ShareDepth(scaledDown ? SceneScaler::Holder::Scene : SceneScaler::Holder::Full);
+            targets.dsv = scaledDown ? f.Dsv() : f.FullDsv(); targets.dsvFormat = f.DepthFormat();
+        }
         else
         {
             // the shared depth buffer, at this target's size
@@ -3018,6 +3115,14 @@ public:
         if (src->width <= 0 || src->height <= 0) return;
         Frame& f = device->frame;
         Texture* ct = rtColor > 0 ? T().Get(rtColor) : nullptr;
+        // the small scene (render_scale.h): what is drawn so far is upscaled into the back buffer, which is read; the scene goes on
+        // small after it
+        struct FullSizeView
+        {
+            Frame& frame; SceneTargets* scene;
+            ~FullSizeView() { if (scene) frame.StandIn(scene); }
+        } fullSize{ f, ct ? nullptr : f.scaled };
+        if (fullSize.scene) { device->render.scaler.Show(f); device->render.generation = ~0ull; }
         ID3D12Resource* from = ct ? ct->res.Get() : f.Back();
         if (!from || (ct && ct->dx.block > 1)) return;
         ImageFormat srcFormat = ct ? ct->format : IMAGE_FORMAT_BGRA8888;
@@ -3077,6 +3182,13 @@ public:
         RECT sr = src ? RECT{ src->x, src->y, src->x + src->width, src->y + src->height } : RECT{ 0, 0, LONG(fw), LONG(fh) };
         RECT dr = dst ? RECT{ dst->x, dst->y, dst->x + dst->width, dst->y + dst->height } : RECT{ 0, 0, t->width, t->height };
         if (!from || t->rtv == ~0u) { Say("shaderapi12: copy to texture %s: it is not a render target", t->name.c_str()); return; }
+        const bool whole = dr.left == 0 && dr.top == 0 && dr.right == t->width && dr.bottom == t->height;
+        if (whole && t->scenePicture) t->scenePicture->current = false;      // overwritten
+        if (!ct && f.scaled && whole && sr.left == 0 && sr.top == 0 && sr.right == LONG(fw) && sr.bottom == LONG(fh) && T().KeepScenePicture(l, *t))
+        {
+            texVersion++;
+            return;
+        }
         if (!ct) device->render.ResolveScene();       // _rt_FullFrameFB within the multisampled scene
         if (ct) T().To(l, *ct, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); else f.BackTo(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         f.Mark(GpuPass::Copies);
@@ -3095,8 +3207,13 @@ public:
         RECT sr = src ? RECT{ src->x, src->y, src->x + src->width, src->y + src->height } : RECT{ 0, 0, t->width, t->height };
         RECT dr = dst ? RECT{ dst->x, dst->y, dst->x + dst->width, dst->y + dst->height } : RECT{ 0, 0, LONG(targets.width), LONG(targets.height) };
         device->frame.Mark(GpuPass::Copies);
+        // back into the small scene goes the small picture itself; every other target gets the texture at full size
+        const bool intoScaled = device->frame.scaled && rtColor == SHADER_RENDERTARGET_BACKBUFFER;
+        if (t->HoldsScenePicture() && !intoScaled) T().FillFromScenePicture(device->frame.List(), *t);
         T().To(device->frame.List(), *t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        device->render.Blit(t->res.Get(), t->dx.srv, UINT(t->width), UINT(t->height), sr, targets.rtv, targets.rtvFormat, dr, true, targets.samples);
+        dr = ScaledRect(dr);
+        ID3D12Resource* from = t->HoldsScenePicture() ? t->scenePicture->res.Get() : t->res.Get();
+        device->render.Blit(from, t->dx.srv, UINT(t->width), UINT(t->height), sr, targets.rtv, targets.rtvFormat, dr, true, targets.samples);
         texVersion++;
     }
 
@@ -3229,11 +3346,15 @@ public:
         UpdateTargets();
         auto* l = device->frame.List();
         device->frame.Mark(GpuPass::Copies);
-        D3D12_RECT rc{ 0, 0, LONG(targets.width), LONG(targets.height) };
+        const D3D12_RECT all{ 0, 0, LONG(targets.width), LONG(targets.height) };
+        D3D12_RECT rc = all;
         if (viewportSet && viewport.m_nWidth > 0)
             rc = { LONG(viewport.m_nTopLeftX), LONG(viewport.m_nTopLeftY), LONG(viewport.m_nTopLeftX + viewport.m_nWidth), LONG(viewport.m_nTopLeftY + viewport.m_nHeight) };
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+        if (stencil && targets.dsv.ptr == device->frame.Dsv().ptr && rc.left <= 0 && rc.top <= 0 && rc.right == all.right && rc.bottom == all.bottom)
+            device->render.scaler.stencilUsed.store(false, std::memory_order_relaxed);
+        rc = ScaledRect(rc);
         if (color && targets.rtv.ptr)
         {
             l->ClearRenderTargetView(targets.rtv, clear, 1, &rc);
@@ -3838,6 +3959,7 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
         {
             Recorder& r = *recorders[i];
             const SceneEffects& fx = r.run.scene;
+            if (fx.interfaceFirst && !s_dev.sceneDrawn) s_dev.interfaceDrawn = true;
             if (fx.sceneDraw) { s_dev.sceneDrawn = true; s_dev.sceneHdr = fx.hdr; }
             if (fx.hasView)
             {
@@ -3912,11 +4034,19 @@ extern "C" void Sa12CaptureOccluderDepth(const float view[16], const float proje
     if (IsSkyboxProjection(projection[10], projection[14], projection[11])) return;
     OccluderDepth::Source source{};
     if (d.render.msaa.Active()) source = { d.render.msaa.Depth(), d.frame.DepthReadFormat(), d.render.msaa.Samples() };
+    else if (d.frame.scaled)
+    {
+        d.render.ShareDepth(SceneScaler::Holder::Scene);
+        source = { d.frame.scaled->depth.Get(), d.frame.DepthReadFormat(), 1 };
+    }
     else if (d.frame.depthReadable) source = { d.frame.depth.Get(), d.frame.DepthReadFormat(), 1 };
     else return;
     d.render.ReleaseHeld();
     d.frame.Mark(GpuPass::Occluders);
-    d.render.occluders.Capture(d.frame, d.render.retire, source, view, projection, frame, sceneView);
+    {
+        const SceneSize sceneSize(d.frame);
+        d.render.occluders.Capture(d.frame, d.render.retire, source, view, projection, frame, sceneView);
+    }
     d.render.generation = ~0ull;    // the next draw sets its own root signature, heaps and targets again
     if (!d.render.occluders.Error().empty())
     {
@@ -4046,7 +4176,7 @@ extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes
     const AaMethod chosen = aaChanged ? (antiAlias ? AaMethod::Smaa : AaMethod::None) : sa12::g_quality.aa;
     sa12::Device& d = sa12::s_dev;
     const AaMethod current = d.render.quality.aa;
-    sa12::g_quality = { chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ };
+    sa12::g_quality = { chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ, sa12::g_quality.renderScale };
     // a temporal method keeps reading the depth buffer while it runs
     d.frame.wantReadableDepth = sa12::g_quality.ReadsDepth() || sa12::IsTemporal(current) || d.render.occlusion;
     d.render.quality = sa12::g_quality;
@@ -4054,6 +4184,30 @@ extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes
     if (aaChanged && d.frame.dev) d.aaRequest = int(chosen);
     d.render.samplerGeneration++;                    // each texture makes its sampler again
     sa12::s_api.SamplerSettingsChanged();
+}
+// gfx_render_scale (render_scale.h): per cent of the back buffer's width and height the scene is drawn at, 50 to 100 (off; so is
+// 0, a file without the option). Taken by the next frame's scene, once the depth buffer is readable and the passes are made.
+extern "C" void Sa12SetRenderScale(int percent)
+{
+    sa12::ApiLock lock;
+    sa12::Device& d = sa12::s_dev;
+    const int scale = percent <= 0 ? sa12::RenderScaleOff : (std::min)((std::max)(percent, sa12::RenderScaleMin), sa12::RenderScaleOff);
+    if (scale == sa12::g_quality.renderScale) return;
+    sa12::g_quality.renderScale = d.render.quality.renderScale = scale;
+    d.frame.wantReadableDepth = d.render.quality.ReadsDepth() || d.render.occlusion;
+    if (d.frame.dev && d.frame.wantReadableDepth && !d.frame.depthReadable) d.frame.RemakeDepth();
+    d.render.samplerGeneration++;                    // the mip choice (texture.h)
+    sa12::s_api.SamplerSettingsChanged();
+}
+extern "C" int Sa12GetRenderScale() { return sa12::g_quality.renderScale; }
+// The tests' view: scenes drawn small so far, the depth passes between the two depth buffers, and the size of the small scene now
+// being drawn (0 when the frame's scene is drawn at full size, or has ended).
+extern "C" void Sa12RenderScaleStats(uint64_t* scenes, uint64_t* depthPasses, uint32_t* width, uint32_t* height)
+{
+    sa12::ApiLock lock;
+    const sa12::Device& d = sa12::s_dev;
+    *scenes = d.render.scaler.scenes; *depthPasses = d.render.scaler.depthPasses;
+    *width = d.frame.scaled ? d.frame.scaled->width : 0; *height = d.frame.scaled ? d.frame.scaled->height : 0;
 }
 // HDR output (gfx_hdr_output; hdr_output.h), also for the settings screen. Supported: Windows has HDR on for the monitor
 // the game's window is on (read once a device exists, and again when the window moves or the displays change). Enabled:

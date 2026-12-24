@@ -7,10 +7,7 @@
 // (a hard edge) it falls to zero, so strong edges do not ring, while soft detail is lifted. The
 // result is normalised by the sum of the weights, so a flat area is left as it is.
 //
-// The upscaling half of FSR 1 is not offered. It needs the scene drawn at a lower resolution than
-// the back buffer, and the game addresses the scene in back-buffer pixels everywhere: viewports,
-// scissors, the copy rectangles of _rt_FullFrameFB, its size and GetBackBufferDimensions. Scaling
-// all of them would change what Lua and the engine's post-processing see.
+// It also runs on a scene drawn at a lower resolution once it is upscaled (render_scale.h).
 //
 // Included by draw.h.
 #pragma once
