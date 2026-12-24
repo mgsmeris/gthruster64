@@ -1206,6 +1206,27 @@ public:
                 (unsigned long long)(in - lastIn), (unsigned long long)(out - lastOut), (unsigned long long)(instances - lastInstances),
                 (unsigned long long)((in - lastIn) - (instances - lastInstances)), (unsigned long long)render.instancedPipelines.Failed());
         lastIn = in; lastOut = out; lastInstances = instances;
+        ReportGrouping();
+    }
+    // Why the held draws were not all grouped (group_tally.h), a frame's mean over the sampled frames of the last 10 s.
+    void ReportGrouping()
+    {
+        static GroupTotals last;
+        const GroupTotals now = render.groupTally.totals;
+        const double frames = double(now.frames - last.frames);
+        if (frames > 0)
+        {
+            const auto alone = [&](AloneBecause why) { return double(now.alone[size_t(why)] - last.alone[size_t(why)]) / frames; };
+            Say("shaderapi12: instanced props, per frame over %.0f sampled frames: %.1f held draws in %.1f batches made %.1f draws, in one batch %.1f; drawn alone: "
+                "only one of its mesh %.1f, other pipeline %.1f, other textures %.1f, other colour buffer %.1f, other fixed constants or upload block %.1f; "
+                "kept from its kind by a slice's bound %.1f, a blended draw %.1f, another draw %.1f, other work on the list %.1f",
+                frames, double(now.held - last.held) / frames, double(now.batches - last.batches) / frames, double(now.drawn - last.drawn) / frames,
+                double(now.kinds - last.kinds) / frames, alone(AloneBecause::OnlyOfItsMesh), alone(AloneBecause::OtherPipeline),
+                alone(AloneBecause::OtherTextures), alone(AloneBecause::OtherColorBuffer), alone(AloneBecause::OtherConstants),
+                alone(AloneBecause::AfterSliceBound), alone(AloneBecause::AfterBlendedDraw), alone(AloneBecause::AfterOtherDraw),
+                alone(AloneBecause::AfterListWork));
+        }
+        last = now;
     }
     // With it: the pipelines made in the last 10 s, and those a draw had to ask for.
     void ReportWarmup()
@@ -1625,7 +1646,7 @@ public:
             // stay; any other pass has them recorded first
             Renderer& home = device->render;
             const bool mayJoin = home.grouping && home.instancing && eff.UsesShaders() && Renderer::Groupable(eff);
-            if (!mayJoin) home.ReleaseHeld();
+            if (!mayJoin) home.ReleaseHeld(eff.blend ? BatchEnd::BlendedDraw : BatchEnd::OtherDraw);
             fr.keepHeld = mayJoin;
             fr.List();
             if (prepSceneTargets != device->render.sceneTargetsVersion) texVersion++;     // pictures of a small scene are read elsewhere now
@@ -3880,6 +3901,7 @@ extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, RunCut* 
     bool ready = s_discard.Ready(dev);
     for (int i = 0; ready && i < count; i++) ready = recorders[i]->Ready(dev, s_dev.frame.slot);
     if (!ready) { g_apiLock.unlock(); return false; }
+    s_dev.render.ReleaseHeld(BatchEnd::SliceBound);
     s_api.PrepareRun();
     s_runStart = s_api;
     for (int i = 0; i < count; i++)
@@ -3923,7 +3945,7 @@ extern "C" const char* Sa12RecorderLeave(Sa12Recorder* recorder)
     Recorder& r = *recorder;
     // the slice's held static-prop draws go on its list, unless the slice is not kept anyway
     if (r.run.hazard) r.render.DropHeld();
-    else r.render.ReleaseHeld();
+    else r.render.ReleaseHeld(sa12::BatchEnd::SliceBound);
     r.render.grouping = false;
     sa12::t_run = nullptr;
     r.render.runMarks.Close(r.list.Get());
@@ -4116,6 +4138,17 @@ extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, ui
 {
     const sa12::Renderer& r = sa12::s_dev.render;
     *held = r.heldIn; *instancedDraws = r.instancedOut; *instances = r.instancesDrawn;
+}
+// Why held draws were drawn alone, over the sampled frames so far (group_tally.h), and which frames are sampled (the tests' view).
+extern "C" void Sa12GroupTotals(sa12::GroupTotals* out)
+{
+    sa12::ApiLock lock;
+    *out = sa12::s_dev.render.groupTally.totals;
+}
+extern "C" void Sa12SampleGroups(uint32_t every)
+{
+    sa12::ApiLock lock;
+    sa12::s_dev.render.groupTally.every = every;
 }
 // gfx_far_impostors (docs/impostors.md): far static props drawn as pictures of themselves. Applied to the device made next and the
 // current one.

@@ -36,6 +36,7 @@
 #include "occlusion_queries.h"
 #include "parallel_draws.h"
 #include "sa12/gpu_passes.h"
+#include "sa12/group_tally.h"
 #include "shader_system.h"
 #include "shader_util.h"
 #include "texture_services.h"
@@ -52,6 +53,8 @@ extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 extern "C" void Sa12SetInstancing(bool on);
 extern "C" void Sa12GroupDraws(bool on);
+extern "C" void Sa12GroupTotals(sa12::GroupTotals* out);
+extern "C" void Sa12SampleGroups(uint32_t every);
 extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* instancedDraws, uint64_t* instances);
 extern "C" void Sa12LiveState(int* compiling, int* queued, int* shaders, int* pipelines, char* now, size_t nowSize);
 extern "C" void Sa12SetOccludedProps(bool on);
@@ -125,7 +128,9 @@ private:
 
 // The materials the pixel comparison is made on: opaque unlit materials over textures of the game, whose drawn colour
 // the files themselves predict. They are served as .vmt files under materials/g64test/ on top of the game's files, with the
-// model materials of the instanced props test (g64test/prop#: VertexLitGeneric over the first of those textures).
+// model materials of the instanced props test (g64test/prop#: VertexLitGeneric over the first of those textures). kAlphaTestedProp
+// is alpha tested: its draws bind another D9Fixed buffer than those of the others, which they take turns with.
+constexpr size_t kAlphaTestedProp = 1;
 const char* const kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfloor005a", "dev/dev_measuregeneric01", "concrete/forest_road01",
                                           "concrete/concretefloor_bunker02a", "brick/brickwall003a", "nature/blendsandsand008a", "metal/metalfloor001a"};
 
@@ -138,7 +143,8 @@ public:
         if (!prop && path.substr(0, kPrefix.size()) != kPrefix) return files_.read(path, bytes);
         const size_t index = static_cast<size_t>(std::atoi(std::string(path.substr(prop ? kPropPrefix.size() : kPrefix.size())).c_str()));
         if (index >= std::size(kReferenceTextures)) return false;
-        const std::string text = prop ? std::string("\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n\t\"$model\" \"1\"\n}\n"
+        const char* const alphaTest = index == kAlphaTestedProp ? "\t\"$alphatest\" \"1\"\n\t\"$alphatestreference\" \"0.3\"\n" : "";
+        const std::string text = prop ? std::string("\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n\t\"$model\" \"1\"\n" + alphaTest + "}\n"
                                       : std::string("\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"") + kReferenceTextures[index] + "\"\n}\n";
         bytes.assign(text.begin(), text.end());
         return true;
@@ -1132,7 +1138,15 @@ int main(int argc, char** argv) {
             }
             const PropFrames oneByOne = renderProps(nullptr, false, false);
             const PropFrames grouped = renderProps(nullptr, true, false);
+            // the workers' draws tallied: the frames between two presents are one to the tally
+            Sa12SampleGroups(1);
+            device->Present();
+            sa12::GroupTotals tallyBefore, tally;
+            Sa12GroupTotals(&tallyBefore);
             const PropFrames groupedOnWorkers = renderProps(parallel.get(), true, false);
+            Sa12SampleGroups(0);
+            device->Present();
+            Sa12GroupTotals(&tally);
             const PropFrames ownColors = renderProps(nullptr, true, true);
             const PropFrames ownColorsOnWorkers = renderProps(parallel.get(), true, true);
             const ParallelDraws::Totals& workerRuns = groupedOnWorkers.runs;
@@ -1153,6 +1167,40 @@ int main(int argc, char** argv) {
             // each worker groups its own slice of the props: up to a draw per group per worker
             check(workerRuns.runs > 0 && workerRuns.dropped == 0 && groupedOnWorkers.held == propDraws && groupedOnWorkers.draws * 5 <= oneByOne.draws,
                   "the workers recorded the props' runs and drew them grouped", std::to_string(groupedOnWorkers.draws) + " draws");
+            check(tally.frames - tallyBefore.frames == 1 && tally.held - tallyBefore.held == static_cast<uint64_t>(kProps) * kPropFrames &&
+                      tally.drawn - tallyBefore.drawn >= groupedOnWorkers.draws && tally.alone == tallyBefore.alone,
+                  "the tally has every held draw, none of them alone", std::to_string(tally.held - tallyBefore.held) + " held in " +
+                      std::to_string(tally.batches - tallyBefore.batches) + " batches, " + std::to_string(tally.drawn - tallyBefore.drawn) + " draws, " +
+                      std::to_string(tally.kinds - tallyBefore.kinds) + " kinds");
+            {
+                using sa12::AloneBecause, sa12::BatchEnd;
+                sa12::GroupTally counted, slice;
+                counted.every = 1;
+                counted.EndFrame();
+                // {mesh, pipeline, textures, colours, draws}
+                for (const sa12::GroupTally::Call& call : {sa12::GroupTally::Call{1, 1, 1, 1, 1}, {2, 1, 1, 1, 1}, {2, 2, 1, 1, 1}, {3, 1, 1, 1, 1}, {4, 1, 1, 1, 1}, {4, 1, 1, 1, 5},
+                                                           {5, 1, 1, 1, 1}, {6, 1, 1, 1, 3}, {7, 1, 1, 1, 1}})
+                    counted.Add(call);
+                counted.EndBatch(BatchEnd::BlendedDraw);
+                slice.Add({3, 1, 2, 1, 2});
+                slice.Add({5, 1, 1, 2, 2});
+                slice.Add({7, 1, 1, 1, 2});
+                slice.EndBatch(BatchEnd::SliceBound);
+                slice.Add({6, 1, 1, 1, 1});
+                slice.EndBatch(BatchEnd::SliceBound);
+                slice.MoveInto(counted);
+                counted.EndFrame();
+                std::array<uint64_t, size_t(AloneBecause::Count)> expected{};
+                expected[size_t(AloneBecause::OnlyOfItsMesh)] = 1;
+                expected[size_t(AloneBecause::OtherPipeline)] = 2;
+                expected[size_t(AloneBecause::OtherTextures)] = 1;
+                expected[size_t(AloneBecause::OtherColorBuffer)] = 1;
+                expected[size_t(AloneBecause::OtherConstants)] = 1;
+                expected[size_t(AloneBecause::AfterBlendedDraw)] = 2;
+                check(counted.totals.alone == expected && counted.totals.batches == 3 && counted.totals.held == 22 && counted.totals.drawn == 13 && counted.totals.kinds == 10,
+                      "a draw alone is counted under what kept it from its kind",
+                      std::to_string(counted.totals.held) + " held, " + std::to_string(counted.totals.drawn) + " draws, " + std::to_string(counted.totals.kinds) + " kinds");
+            }
             size_t groupedDiffer = 0, workersDiffer = 0, propPixels = 0;
             for (size_t i = 0; i < oneByOne.pixels.size(); ++i) {
                 groupedDiffer += oneByOne.pixels[i] != grouped.pixels[i];

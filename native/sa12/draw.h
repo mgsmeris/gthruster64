@@ -4,6 +4,7 @@
 #pragma once
 #include <d3d12.h>
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include "quality.h"
 #include "parallel.h"
 #include "instancing.h"
+#include "group_tally.h"
 #include "occluders.h"
 
 namespace sa12
@@ -218,8 +220,12 @@ public:
     // block: the start of the upload block the buffer lies in (the instanced variant reads the registers there).
     struct StageCb { D3D12_GPU_VIRTUAL_ADDRESS va = 0, block = 0; uint8_t* cpu = nullptr; int regs = 0; bool ints = false; };
     StageCb vsB, psB;
-    D3D12_GPU_VIRTUAL_ADDRESS fixedCb = 0, boundCb[3] = {};
-    float lastFixed[64] = {};
+    D3D12_GPU_VIRTUAL_ADDRESS boundCb[3] = {};
+    // The last D9Fixed buffers made. Draws whose materials take turns (alpha test reference, fog) bind the same few contents again and
+    // again: each has one buffer, so that held draws which agree in them also agree in its address (GroupKey).
+    struct FixedBuffer { D3D12_GPU_VIRTUAL_ADDRESS va = 0; float values[64] = {}; };
+    std::array<FixedBuffer, 4> fixedBuffers;
+    size_t fixedLatest = 0;
     uint64_t uploadEpoch = 1, cbEpoch = 0;      // constant buffers in upload memory stay valid within one epoch
     // switches (gthruster-options.txt): constant buffers reused while unchanged (off: each draw
     // uploads both stages' registers); vertex-shader-only passes drawn depth and stencil only
@@ -231,6 +237,7 @@ public:
     ComPtr<ID3D12RootSignature> instancedRoot;   // the draw path's parameters, then the instanced variant's root views
     InstancedPipelines instancedPipelines;       // the home renderer's
     bool instancedRootBound = false;             // the root signature the list has (valid while generation matches)
+    GroupTally groupTally;                       // why held draws are drawn alone (sampled frames)
     uint64_t heldIn = 0, instancedOut = 0, instancesDrawn = 0;   // draws held for grouping; instanced draws made, the instances they drew
     // image-quality options (quality.h); with all of them off the renderer draws as the reference does
     ImageQuality quality;
@@ -430,6 +437,7 @@ public:
         taa.dlaa.Collect(frame->Completed());
         occluders.Collect(frame->Completed(), frame->gpuFrequency);
         AbandonImpostorShots();
+        groupTally.EndFrame();
         if (farImpostors) PrepareImpostors();
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
@@ -510,6 +518,7 @@ public:
         constantReuse = h.constantReuse; depthOnlyDraws = h.depthOnlyDraws; textureHeaps = h.textureHeaps; instancing = h.instancing;
         verifyConstants = h.verifyConstants; pipelineWaitUnlimited = h.pipelineWaitUnlimited;
         quality = h.quality; log = h.log;
+        groupTally.sampling = h.groupTally.sampling;
     }
     // A run starts: the list is new and nothing in upload memory is the worker's yet for this list's constants.
     void BeginRun(ID3D12GraphicsCommandList* l)
@@ -530,6 +539,7 @@ public:
         h.heldIn += heldIn; h.instancedOut += instancedOut; h.instancesDrawn += instancesDrawn;
         for (int r = 0; r < SkipReasons; r++) h.skippedBy[r] += skippedBy[r];
         impostorShots.MoveInto(h.impostorShots);
+        groupTally.MoveInto(h.groupTally);
         h.prof.cbBytes += prof.cbBytes; h.prof.meshCalls += prof.meshCalls; h.prof.passes += prof.passes;
         ClearCounts();
     }
@@ -540,6 +550,7 @@ public:
         memset(skippedBy, 0, sizeof skippedBy);
         prof = Prof{};
         impostorShots.Clear();
+        groupTally.Clear();
     }
 
     static uint64_t Mix(uint64_t h, uint64_t v)
@@ -885,7 +896,7 @@ public:
         b.stencil = s.stencil != 0; b.stencilRef = s.stencilRef;
         // constants (c starts at byte 272; ci and cb come first), uploaded when they changed
         Constants& c = *st.c;
-        if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; fixedCb = 0; vsB = StageCb{}; psB = StageCb{}; }
+        if (cbEpoch != uploadEpoch) { cbEpoch = uploadEpoch; fixedBuffers.fill({}); vsB = StageCb{}; psB = StageCb{}; }
         if (fixedFunction)
         {
             // the generated shaders' own constants
@@ -904,8 +915,7 @@ public:
                 if (ps) VerifyStage(psB, ps->info, c.psInt, c.psBool, c.ps);
             }
         }
-        if (!fixedCb || memcmp(st.fixed, lastFixed, sizeof lastFixed)) { fixedCb = Temp(st.fixed, sizeof st.fixed, 256).va; memcpy(lastFixed, st.fixed, sizeof lastFixed); }
-        b.cb[2] = fixedCb;
+        b.cb[2] = FixedConstants(st.fixed);
         static const sm3::Info noPixelShader{};
         ResolveTextures(b, st.tex, ps ? ps->info : noPixelShader, vs->info);
         memcpy(b.vb, vb, sizeof b.vb);
@@ -935,7 +945,7 @@ public:
                 }
             }
         }
-        ReleaseHeld();
+        ReleaseHeld(s.blend ? BatchEnd::BlendedDraw : BatchEnd::OtherDraw);
         Record(b, lists, n);
         draws++;
         if (!ps) depthOnly++;
@@ -966,7 +976,7 @@ public:
     }
     // Records what is held. Each group's draws whose registers lie in the same two upload blocks are one instanced draw; a draw
     // alone is recorded as it would have been. Groups go in the order they began, each group's draws in the order they came.
-    void ReleaseHeld()
+    void ReleaseHeld(BatchEnd why = BatchEnd::ListWork)
     {
         if (held.empty()) return;
         if (home == this && frame->heldOwner == this) frame->releaseHeld = nullptr;
@@ -997,8 +1007,10 @@ public:
                 if (instanceScratch.size() == 1) Record(lead.b, prims, int(lead.primCount));
                 else RecordInstanced(lead, prims, int(lead.primCount));
                 draws++;
+                if (groupTally.sampling) groupTally.Add(TallyCall(lead, uint32_t(instanceScratch.size())));
                 i = j;
             }
+        if (groupTally.sampling) groupTally.EndBatch(why);
         held.clear(); heldPrims.clear();
     }
     // What is held goes unrecorded (a slice not kept, the device going).
@@ -1105,6 +1117,24 @@ private:
         h = Mix(h, HashBytes(&b.ib, sizeof b.ib));
         for (int i = 0; i < n; i++) h = Mix(h, uint64_t(uint32_t(lists[i].m_FirstIndex)) << 32 | uint32_t(lists[i].m_NumIndices));
         return h;
+    }
+    // A draw call made of `count` held draws, for the tally: GroupKey's parts, but for what draws of one kind should always share.
+    GroupTally::Call TallyCall(const HeldDraw& lead, uint32_t count) const
+    {
+        const DrawBindings& b = lead.b;
+        GroupTally::Call call;
+        call.mesh = Mix(HashBytes(&b.vb[0], sizeof b.vb[0]), HashBytes(&b.ib, sizeof b.ib));
+        for (uint32_t i = 0; i < lead.primCount; i++)
+        {
+            const CPrimList& p = heldPrims[lead.firstPrim + i];
+            call.mesh = Mix(call.mesh, uint64_t(uint32_t(p.m_FirstIndex)) << 32 | uint32_t(p.m_NumIndices));
+        }
+        call.pipeline = Mix(reinterpret_cast<uintptr_t>(lead.instancedPso), b.targetKey);
+        for (int i = 0; i < 20; i++)
+            if (b.samplers >> i & 1) call.textures = Mix(Mix(call.textures, b.srv[i].ptr), b.smp[i].ptr);
+        call.colors = lead.colors;
+        call.draws = count;
+        return call;
     }
     // The pipeline of an instanced variant pair; null until the home renderer's thread has made it (offline tests: made at once).
     ID3D12PipelineState* InstancedPipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps, const Layout& L,
@@ -1476,6 +1506,21 @@ private:
             FAILED(dev->CreateRootSignature(0, sb->GetBufferPointer(), sb->GetBufferSize(), IID_PPV_ARGS(&blitRoot))))
         { lastError = "blit root signature not made"; return false; }
         return true;
+    }
+
+    // The D9Fixed buffer with these contents: one of the last ones made, else a new one in place of the oldest.
+    D3D12_GPU_VIRTUAL_ADDRESS FixedConstants(const float (&values)[64])
+    {
+        for (size_t back = 0; back < fixedBuffers.size(); back++)
+        {
+            const FixedBuffer& made = fixedBuffers[(fixedLatest + fixedBuffers.size() - back) % fixedBuffers.size()];
+            if (made.va && !memcmp(made.values, values, sizeof values)) return made.va;
+        }
+        fixedLatest = (fixedLatest + 1) % fixedBuffers.size();
+        FixedBuffer& next = fixedBuffers[fixedLatest];
+        next.va = Temp(values, sizeof values, 256).va;
+        memcpy(next.values, values, sizeof values);
+        return next.va;
     }
 
     // A constant buffer: ci and cb (when the shader reads them), then c0 .. c[constF-1].
