@@ -55,6 +55,7 @@
 #include "entsgetall.h"
 #include "traceresult.h"
 #include "telemetry.h"
+#include "sa12/enginestate.h"
 #include "profiler.h"
 #include "loadprof.h"
 #include "jitstat.h"
@@ -1488,9 +1489,14 @@ static bool OurQueueFrame(telemetry::Frame& r)
         Log("telemetry: the profile samples the render thread (%lu) too", tid);
     }
     r.renderWaitMs = float(double(waitNs - lastWaitNs) / 1e6);
-    r.renderBusyMs = float(double(busyNs - lastBusyNs) / 1e6);
     lastWaitNs = waitNs;
-    lastBusyNs = busyNs;
+    // The busy total is the time in jobs less the idle time inside them, and the idle time is counted before its job ends: it can
+    // go back for a frame.
+    if (busyNs > lastBusyNs)
+    {
+        r.renderBusyMs = float(double(busyNs - lastBusyNs) / 1e6);
+        lastBusyNs = busyNs;
+    }
     return true;
 }
 static void* FindVpNode(void* node, const char* name, int depth)
@@ -1502,12 +1508,24 @@ static void* FindVpNode(void* node, const char* name, int depth)
         if (void* f = FindVpNode(c, name, depth + 1)) return f;
     return nullptr;
 }
+// The map in the header follows the engine: named when a map is up, empty in the menu. The start of a load names it earlier
+// (loadscreen::g_onMap), before the client has a level, so nothing is cleared while a load runs.
+static void TelemetryMap()
+{
+    static sa12::EngineState engine;
+    char map[64];
+    const auto state = engine.Read(map);
+    if (state == sa12::EngineState::Unknown || (state == sa12::EngineState::Menu && loadscreen::Loading())) return;
+    if (char* shown = g_tm->header.map; _stricmp(shown, map)) strcpy_s(shown, sizeof g_tm->header.map, map);
+}
+
 // One game frame (game thread, from HitchCheck): its time, the game thread's busy time and the
 // wait for the render thread, plus the renderer's figures.
 static void TelemetryFrame(double gameMs)
 {
     if (!g_tm) return;
     profiler::SetGameThread();   // the thread the F10 profile samples
+    TelemetryMap();
     static LARGE_INTEGER last{};
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     int64_t seq = g_tm->header.frameCount;
