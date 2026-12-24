@@ -18,6 +18,8 @@
 #include "material_loader.h"
 #include "material_var.h"
 #include "names.h"
+#include "render_state.h"
+#include "shader_services.h"
 #include "vmt.h"
 #include "vpk.h"
 
@@ -476,6 +478,82 @@ void testMaterials() {
                 static_cast<unsigned long long>(sum & 1));
 }
 
+// ------------------------------------------------------------------------------------------------ modulation
+
+struct FakeShader final : IShader {
+    const char* GetName() const override { return "UnlitGeneric"; }
+    const char* GetFallbackShader(IMaterialVar**) const override { return nullptr; }
+    int GetNumParams() const override { return 0; }
+    void InitShaderParams(IMaterialVar**, const char*) override {}
+    void InitShaderInstance(IMaterialVar**, IShaderInit*, const char*, const char*) override {}
+    void DrawElements(IMaterialVar**, int, IShaderShadow*, IShaderDynamicAPI*, int, CBasePerMaterialContextData**) override {}
+    const char* GetParamName(int) const override { return ""; }
+    const char* GetParamHelp(int) const override { return ""; }
+    int GetParamType(int) const override { return 0; }
+    const char* GetParamDefault(int) const override { return ""; }
+    int ComputeModulationFlags(IMaterialVar**, IShaderDynamicAPI*) override { return 0; }
+    bool NeedsPowerOfTwoFrameBufferTexture(IMaterialVar**, bool) const override { return false; }
+    bool NeedsFullFrameBufferTexture(IMaterialVar**, bool) const override { return false; }
+    bool IsTranslucent(IMaterialVar** params) const override { return (params[0]->GetIntValueInternal() & MATERIAL_VAR_TRANSLUCENT) != 0; }
+    int GetParamFlags(int) const override { return 0; }
+    int GetFlags() const override { return 0; }
+};
+
+// Initialises a material as ShaderSystem does for a shader that falls back to another: the vars are laid out a second time.
+struct FallbackRuntime final : MaterialShaderRuntime {
+    float drawnAlpha = -1.0f, drawnRed = -1.0f;
+    void initialiseMaterial(Material& material) override {
+        if (material.shaderName() == "VertexLitGeneric") material.useFallbackShader("UnlitGeneric");
+        IMaterialVar** params = material.GetShaderParams();
+        if (!params[4]->IsDefined()) params[4]->SetVecValue3(1.0f, 1.0f, 1.0f);
+        if (!params[5]->IsDefined()) params[5]->SetFloatValue(1.0f);
+        material.setRenderState(std::make_unique<ShaderRenderState>());
+    }
+    void releaseMaterial(Material&) override {}
+    void drawMesh(Material& material, int) override {
+        drawnAlpha = material.GetShaderParams()[5]->GetFloatValueInternal();
+        material.GetShaderParams()[4]->GetVecValueInternalCopy(&drawnRed, 1);
+    }
+};
+
+// A fade set before the material was ever drawn, or after its vars were dropped, shows in the first draw.
+void testFirstFade() {
+    MemSource files;
+    files.files["materials/plain.vmt"] = "\"UnlitGeneric\" { }";
+    files.files["materials/fallback.vmt"] = "\"VertexLitGeneric\" { }";
+    files.files["materials/glass.vmt"] = "\"UnlitGeneric\" { \"$translucent\" 1 }";
+    FakeShader shader;
+    MapShaderCatalog catalog;
+    for (const char* name : {"UnlitGeneric", "VertexLitGeneric", "Wireframe"}) {
+        ShaderDef def = *makeCatalog().find(name);
+        def.shader = &shader;
+        catalog.add(std::move(def));
+    }
+    FallbackRuntime runtime;
+    MaterialDict dict(files, catalog);
+    dict.setShaderRuntime(&runtime);
+
+    for (const char* name : {"plain", "fallback"}) {
+        Material* material = dict.find(name, "x", true);
+        for (const bool dropped : {false, true}) {
+            if (dropped) material->Uncache(false);
+            material->ColorModulate(0.25f, 1.0f, 1.0f);
+            material->AlphaModulate(0.5f);
+            CHECK(material->GetAlphaModulation() == 0.5f && material->IsTranslucent());
+            material->DrawMesh(static_cast<VertexCompressionType_t>(0));
+            CHECK(runtime.drawnAlpha == 0.5f && runtime.drawnRed == 0.25f);
+            material->ColorModulate(1.0f, 1.0f, 1.0f);
+            material->AlphaModulate(1.0f);
+            CHECK(!material->IsTranslucent());
+        }
+        material->AlphaModulate(0.5f);
+        material->Uncache(false);
+        CHECK(material->GetAlphaModulation() == 1.0f);   // the fade went with the vars
+    }
+    CHECK(dict.find("glass", "x", true)->IsTranslucent());
+    std::printf("first fade: checked\n");
+}
+
 // ------------------------------------------------------------------------------------------------ corpus
 
 struct VpkSource final : VmtFileSource {
@@ -715,6 +793,7 @@ int main() {
     testParser();
     testVars();
     testMaterials();
+    testFirstFade();
     testLoaderPause();
     testCorpus();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

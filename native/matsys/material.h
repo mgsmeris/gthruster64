@@ -284,6 +284,8 @@ private:
     void buildProxies();
     MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
     MaterialVar* findOwnVar(std::string_view name) const;
+    // A var every shader has, by its place in the parameter list; null while the material has no vars.
+    MaterialVar* commonVar(size_t index) const;
     void rebuildParamPointers();
     void closeBlockPool();
 
@@ -330,7 +332,6 @@ private:
     int maxLightmapPage_ = 0;
     // Counts var changes; a shader that sets a var while drawing reports it from the render thread, so it is atomic.
     std::atomic<uint32_t> changeId_{0};
-    float alpha_ = 1.0f;
     uint16_t handle_ = 0xFFFF;
     bool manual_;
     bool error_ = false;

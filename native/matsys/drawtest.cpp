@@ -419,7 +419,9 @@ int main(int argc, char** argv) {
             const SnapshotGroup& group = state->groups[0];
             bool anyTranslucent = false;
             for (int p = 0; p < group.passCount; ++p) anyTranslucent |= api->IsTranslucent(group.snapshots[p]);
-            if (anyTranslucent != material.IsTranslucent()) ++translucentMismatch;
+            // As stock (materialsystem 0x100D0): a fade or $translucent makes a material translucent whatever its snapshots blend.
+            const bool expected = anyTranslucent || material.GetAlphaModulation() < 1.0f || material.GetMaterialVarFlag(g64ms::MATERIAL_VAR_TRANSLUCENT);
+            if (expected != material.IsTranslucent()) ++translucentMismatch;
             if (group.passCount == 0 || state->vertexFormat == 0) continue;
             const float cell = static_cast<float>(kCell);
             context.drawQuad(material, static_cast<float>(i % kCells) * cell + 2, static_cast<float>(i / kCells) * cell + 2, cell - 4, cell - 4);
@@ -439,7 +441,7 @@ int main(int argc, char** argv) {
     check(context.drawCalls() >= 8, "materials drew");
     check(drawsAfter - drawsBefore == static_cast<uint64_t>(expectedPasses), "sa12 drew exactly one call per pass of each material's snapshots");
     check(skippedAfter == skippedBefore && !*drawError, "no draw was skipped by sa12", drawError);
-    check(translucentMismatch == 0, "Material::IsTranslucent agrees with sa12's IsTranslucent over every snapshot", std::to_string(translucentMismatch) + " differ");
+    check(translucentMismatch == 0, "Material::IsTranslucent agrees with sa12's IsTranslucent over every snapshot, the alpha and $translucent", std::to_string(translucentMismatch) + " differ");
     check(validationErrors == 0, "D3D12 validation layer: no errors", validationErrors ? first : "");
     check(stack->imports() > 0, "textures reached the shader API as imported resources");
 

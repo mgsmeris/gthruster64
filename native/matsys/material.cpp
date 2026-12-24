@@ -31,6 +31,9 @@ struct LoadingScope {
 constexpr size_t kMaxVars = 256;
 constexpr int kPreviewNone = 2;   // MATERIAL_NO_PREVIEW_IMAGE
 constexpr int kFlagVarCount = 4;
+// Every shader's parameters start with the four flag vars, $color and $alpha.
+constexpr size_t kColorVar = 4;
+constexpr size_t kAlphaVar = 5;
 constexpr const char* kFlagVarNames[kFlagVarCount] = {"$flags", "$flags_defined", "$flags2", "$flags_defined2"};
 
 // Index = bit number in MaterialVarFlags_t. The names the stock shader system lists for the flags.
@@ -211,6 +214,8 @@ MaterialVar* Material::findOwnVar(std::string_view name) const {
         if (var->m_nameSymbol == symbol) return var.get();
     return nullptr;
 }
+
+MaterialVar* Material::commonVar(size_t index) const { return index < vars_.size() ? vars_[index].get() : nullptr; }
 
 void Material::rebuildParamPointers() {
     paramPointers_.clear();
@@ -554,26 +559,32 @@ IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
     return findOwnVar(name);
 }
 
+// The modulation goes to the vars, so the shader's initialisation comes first, as in stock (ColorModulate, AlphaModulate 0xD0F0 and
+// their getters 0xE600 and 0xE660 all begin with Precache). It may lay the vars out again for a fallback shader, and a material whose
+// vars were dropped has none until then: a value set earlier was lost, and the first faded draw came out opaque.
 void Material::ColorModulate(float r, float g, float b) {
     if (Material* page = subRectPage()) return page->ColorModulate(r, g, b);
-    if (MaterialVar* color = findOwnVar("$color")) color->SetVecValue3(r, g, b);
+    Precache();
+    if (MaterialVar* color = commonVar(kColorVar)) color->SetVecValue3(r, g, b);
 }
 
 void Material::AlphaModulate(float alpha) {
     if (Material* page = subRectPage()) return page->AlphaModulate(alpha);
-    alpha_ = alpha;
-    if (MaterialVar* var = findOwnVar("$alpha")) var->SetFloatValue(alpha);
+    Precache();
+    if (MaterialVar* var = commonVar(kAlphaVar)) var->SetFloatValue(alpha);
 }
 
 float Material::GetAlphaModulation() {
     if (Material* page = subRectPage()) return page->GetAlphaModulation();
-    const MaterialVar* var = findOwnVar("$alpha");
-    return var && var->type() != MATERIAL_VAR_TYPE_UNDEFINED ? var->GetFloatValueInternal() : alpha_;
+    Precache();
+    const MaterialVar* var = commonVar(kAlphaVar);
+    return var && var->IsDefined() ? var->GetFloatValueInternal() : 1.0f;
 }
 
 void Material::GetColorModulation(float* r, float* g, float* b) {
     if (Material* page = subRectPage()) return page->GetColorModulation(r, g, b);
-    const MaterialVar* color = findOwnVar("$color");
+    Precache();
+    const MaterialVar* color = commonVar(kColorVar);
     *r = *g = *b = 1.0f;
     if (color && color->type() == MATERIAL_VAR_TYPE_VECTOR) {
         *r = color->m_VecVal[0];
@@ -752,7 +763,7 @@ bool Material::HasProxy() const {
 
 bool Material::IsTranslucent() {
     if (Material* page = subRectPage()) return page->IsTranslucent();
-    return renderState_ ? (renderState_->flags & kStateTranslucent) != 0 : flag(MATERIAL_VAR_TRANSLUCENT);
+    return IsTranslucentInternal(GetAlphaModulation());
 }
 
 void Material::DrawMesh(VertexCompressionType_t compression) {
@@ -915,9 +926,13 @@ uint32_t Material::GetChangeID() const {
     if (page_) return page_->GetChangeID();
     return changeId_.load(std::memory_order_relaxed);
 }
+// Stock 0x100D0: the snapshots are taken at full alpha, so a faded material is translucent whatever they say.
 bool Material::IsTranslucentInternal(float alphaModulation) const {
     if (page_) return page_->IsTranslucentInternal(alphaModulation);
-    return flag(MATERIAL_VAR_TRANSLUCENT) || alphaModulation < 1.0f;
+    const IShader* instance = shader();
+    if (!instance || !renderState_) return false;
+    return (renderState_->flags & kStateTranslucent) != 0 || alphaModulation < 1.0f ||
+           instance->IsTranslucent(const_cast<IMaterialVar**>(paramPointers_.data()));
 }
 void Material::PrecacheMappingDimensions() {
     if (Material* page = subRectPage()) page->PrecacheMappingDimensions();
