@@ -10,6 +10,7 @@ extern "C" bool Sa12AaMethodAvailable(int method);
 extern "C" void Sa12SetAaMethod(int method);
 extern "C" int Sa12GetAaMethod();
 extern "C" void Sa12AaStats(uint64_t* multisampleResolves, uint64_t* temporalPasses, uint64_t* temporalResets, uint64_t* sharpenPasses, uint32_t* sampleCounts);
+extern "C" uint64_t Sa12DlaaPasses();
 
 namespace aatest
 {
@@ -92,6 +93,26 @@ inline EdgeError Compare(const std::vector<uint8_t>& rgba, const std::vector<flo
     }
     e.mean = e.edgePixels ? sum / e.edgePixels : 1.0;
     return e;
+}
+// The most a pixel is off black or white where no pixel around it touches an edge.
+inline int WorstFlat(const std::vector<uint8_t>& rgba, const std::vector<float>& cover, int w, int h, int xTo)
+{
+    int worst = 0;
+    for (int y = 1; y < h - 1; y++)
+        for (int x = 1; x < xTo; x++)
+        {
+            float lo = 1, hi = 0;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++)
+                {
+                    const float c = cover[size_t(y + j) * w + x + i];
+                    lo = (std::min)(lo, c); hi = (std::max)(hi, c);
+                }
+            const int v = rgba[(size_t(y) * w + x) * 4];
+            if (lo >= 0.999f) worst = (std::max)(worst, 255 - v);
+            else if (hi <= 0.001f) worst = (std::max)(worst, v);
+        }
+    return worst;
 }
 // Pixels of the interface square that are neither black nor white.
 inline int SoftPixels(const std::vector<uint8_t>& rgba, int w, int h, int xFrom)
@@ -179,25 +200,32 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     // is drawn with the old method, whose Present takes the new one. What it needs (passes, targets, a readable depth
     // buffer, the scene's pipelines for a sample count) is made on worker threads while the frames go on without it, a
     // Sleep between them letting the workers get on: none of the frames may hold the game.
-    constexpr double SwitchFrameMs = 5.0;
+    // They are timed at the highest priority: other programs on the PC do not add to them, while a wait for a worker or
+    // the card still counts. Making the targets takes 3 to 5 ms; what must not come back takes tens (a DLAA instance 56).
+    constexpr double SwitchFrameMs = 10.0;
     auto switchTo = [&](Method m, auto passes)
     {
         LARGE_INTEGER fq, t0, t1; QueryPerformanceFrequency(&fq);
         double longest = 0;
+        int frames = 0, longestFrame = 0;
         auto timedFrame = [&]
         {
             QueryPerformanceCounter(&t0);
             frame(scene, 0, nullptr);
             QueryPerformanceCounter(&t1);
-            longest = (std::max)(longest, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart));
+            const double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart);
+            frames++;
+            if (ms > longest) { longest = ms; longestFrame = frames; }
             Sleep(1);
         };
+        const int priority = GetThreadPriority(GetCurrentThread());
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         Sa12SetAaMethod(m);
         timedFrame();
         const uint64_t start = passes();
-        int frames = 1;
-        while (passes() == start && frames < 2000) { timedFrame(); frames++; }
-        snprintf(d, sizeof d, "%s: its pass ran after %d frames, the longest %.2f ms", Sa12AaMethodName(m), frames, longest);
+        while (passes() == start && frames < 2000) timedFrame();
+        SetThreadPriority(GetCurrentThread(), priority);
+        snprintf(d, sizeof d, "%s: its pass ran after %d frames, the longest %.2f ms (frame %d)", Sa12AaMethodName(m), frames, longest, longestFrame);
         Check(passes() != start && longest < SwitchFrameMs, "the switch to the method holds no frame", d);
     };
 
@@ -263,24 +291,38 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     // centres, the interface is not jittered, a moved object leaves no ghost and a moving camera keeps the edges smooth.
     struct TemporalLimits
     {
-        int stillTolerance;     // how far a pixel off the edges may be from black or white once a still scene has converged
+        double stillError;      // the most a still scene may be off the coverage, as a share of the error without a method
+        int stillTolerance;     // how far a pixel beside an edge may be from black or white once a still scene has converged
+        int flatTolerance;      // how far one may be that has no edge pixel around it
         int ghostFrames;        // the frames after which the place an object left is black (its motion is not known)
     };
     auto temporalTests = [&](Method m, TemporalLimits limits)
     {
         const char* name = Sa12AaMethodName(m);
         const Stats chosen = ReadStats();
-        switchTo(m, [] { return ReadStats().temporal; });
+        // DLAA's own passes: until its instance is made its frames are TAA's
+        switchTo(m, [m] { return m == Dlaa ? Sa12DlaaPasses() : ReadStats().temporal; });
         const Stats before = ReadStats();
-        constexpr int Frames = 40;
-        for (int i = 0; i < Frames; i++) frame(scene, 0, i == Frames - 1 ? &pixels : nullptr);
+        // The error is the mean over a whole cycle of the jitter (32 frames hold one of either method): a single frame's
+        // depends on the offset it was drawn with (TAA: 0.060 to 0.084).
+        constexpr int Settle = 64, Cycle = 32, Frames = Settle + Cycle;
+        for (int i = 0; i < Settle; i++) frame(scene, 0, nullptr);
+        EdgeError e;
+        double cycleSum = 0;
+        for (int i = 0; i < Cycle; i++)
+        {
+            frame(scene, 0, &pixels);
+            e = Compare(pixels, cover, w, 0, int(sceneRight), limits.stillTolerance);
+            cycleSum += e.mean;
+        }
+        e.mean = cycleSum / Cycle;
+        const int flat = WorstFlat(pixels, cover, w, h, int(sceneRight));
         const Stats after = ReadStats();
-        const EdgeError e = Compare(pixels, cover, w, 0, int(sceneRight), limits.stillTolerance);
         const int soft = SoftPixels(pixels, w, h, int(sceneRight));
-        snprintf(d, sizeof d, "%s: mean error %.3f (none %.3f), %d wrong inside, %d wrong outside; %llu passes, %llu started over", name, e.mean, none.mean, e.wrongInside,
-                 e.wrongOutside, (unsigned long long)(after.temporal - before.temporal), (unsigned long long)(after.resets - chosen.resets));
+        snprintf(d, sizeof d, "%s: mean error %.3f (none %.3f), %d wrong inside, %d wrong outside, flat areas off by %d; %llu passes, %llu started over", name, e.mean, none.mean,
+                 e.wrongInside, e.wrongOutside, flat, (unsigned long long)(after.temporal - before.temporal), (unsigned long long)(after.resets - chosen.resets));
         Check(after.temporal - before.temporal == Frames && after.resets - chosen.resets == 1, "the temporal method runs once a frame and starts over only at its first", d);
-        Check(e.mean < none.mean * 0.6 && e.wrongInside <= e.edgePixels / 50 && e.wrongOutside <= e.edgePixels / 50, "a still scene converges to the coverage", d);
+        Check(e.mean < none.mean * limits.stillError && e.wrongInside <= e.edgePixels / 50 && e.wrongOutside <= e.edgePixels / 50 && flat <= limits.flatTolerance, "a still scene converges to the coverage", d);
         snprintf(d, sizeof d, "%s: %d soft interface pixels", name, soft);
         Check(soft == 0, "the interface is neither jittered nor accumulated", d);
 
@@ -321,10 +363,14 @@ static void AntiAliasingTests(IShaderAPI* api, IShaderDevice* dev, Draw draw)
     switchTo(Smaa, [] { uint64_t passes = 0; bool made = false; Sa12SmoothingStats(&passes, &made); return passes; });
     Sa12SetAaMethod(None); dev->Present();
 
-    temporalTests(Taa, { 0, 1 });
-    // DLAA (measured on an RTX card): pixels next to the edges are off by up to 31 levels, a few by more than 16;
+    // The jitter's own points bound the error: the mean of TAA's 8 is 0.065 off the coverage (measured with TAA: 0.070), of
+    // DLAA's 32 it is 0.026. DLAA settles at 0.052 (0.064 with 8 points): its network does not weigh a pixel as a box.
+    // Another jitter sign, the HDR flag and presets L and M are worse; preset F gets 0.036 but doubles the error in motion.
+    temporalTests(Taa, { 0.4, 0, 0, 1 });
+    // DLAA (measured on an RTX card, its own frames only): pixels beside an edge are off by up to 25 levels, about 30 of
+    // them by more than 16, all within 1.3 pixels of the edge line (its filter reaches a little past the pixel);
     // the square's old place fades over 23, 8, 4 and 2 or 3 levels in the four frames after it jumps, and 1 or 2 after six
-    if (Sa12AaMethodAvailable(Dlaa)) temporalTests(Dlaa, { 16, 6 });
+    if (Sa12AaMethodAvailable(Dlaa)) temporalTests(Dlaa, { 0.27, 32, 4, 6 });
     else printf("    DLAA: not available here (no g64dlaa.dll beside the test, or a card NGX refuses)\n");
 
     // sharpening: a soft ramp gets steeper, flat areas and hard edges stay

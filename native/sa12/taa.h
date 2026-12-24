@@ -1,6 +1,6 @@
 // Temporal anti-aliasing of the scene, written from the published descriptions of the method (Karis,
 // "High Quality Temporal Supersampling", 2014; Salvi's variance clipping). Each frame the scene's
-// perspective projections are offset by a different sub-pixel amount (an 8-point Halton sequence,
+// perspective projections are offset by a different sub-pixel amount (a Halton sequence, Jitter below;
 // dynamic.h: Transforms::SetJitter), and the frames are accumulated in a history picture:
 //
 //   1. resolve: each pixel's position in the last frame is found from its depth and the scene's
@@ -54,10 +54,13 @@ struct Jitter
     float pixelX = 0, pixelY = 0;       // in pixels, x right and y down, within half a pixel of 0
     float clipX = 0, clipY = 0;         // the same in clip space (Transforms::SetJitter)
 
-    static constexpr uint32_t Phases = 8;
-    static Jitter OfFrame(uint64_t frame, UINT width, UINT height)
+    // The offsets before the sequence repeats. A picture accumulated from them is at best their mean: on sa12test's
+    // edges 8 points are 0.065 off the exact coverage, 32 are 0.026. TAA remembers about ten frames. DLAA remembers
+    // more and NVIDIA asks for 32 (DLSS programming guide, the integration checklist).
+    static constexpr uint32_t TaaPhases = 8, DlaaPhases = 32;
+    static Jitter OfFrame(uint64_t frame, uint32_t phases, UINT width, UINT height)
     {
-        const uint32_t index = uint32_t(frame % Phases) + 1;
+        const uint32_t index = uint32_t(frame % phases) + 1;
         Jitter j;
         j.pixelX = Halton(index, 2) - 0.5f;
         j.pixelY = Halton(index, 3) - 0.5f;
@@ -82,6 +85,7 @@ public:
     // The share of the history in each new frame: about the last ten frames contribute.
     static constexpr float HistoryWeight = 0.9f;
     uint64_t passes = 0, resets = 0;         // frames resolved, and of those the ones that started over
+    uint64_t dlaaPasses = 0;                 // of `passes`, the ones DLAA made itself (TAA stands in until it is ready)
     DlaaRuntime dlaa;
     const std::string& Error() const { return error.empty() ? fx.error : error; }
     // why DLAA stopped (the temporal passes it shares are reported by Error()); cleared when it is chosen again
@@ -154,6 +158,7 @@ public:
         const D3D12_GPU_DESCRIPTOR_HANDLE outputViews[3] = { Table(DlaaView), Table(SceneView), Table(DepthView) };
         fx.Draw(l, Output, f.Rtv(), outputViews, &c);
         passes++;
+        dlaaPasses++;
         return true;
     }
 

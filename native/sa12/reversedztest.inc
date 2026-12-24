@@ -324,9 +324,12 @@ inline void ReversedZTests(IShaderAPI* api, IShaderDevice* dev, IShaderShadow* s
     if (Sa12AaMethodAvailable(aatest::Dlaa))
     {
         Sa12SetAaMethod(aatest::Dlaa); dev->Present();
+        // until its instance is made, TAA stands in
+        const uint64_t before = Sa12DlaaPasses();
+        for (int tries = 0; tries < 200 && Sa12DlaaPasses() == before; tries++) { DrawScene(api, dev, mat, snaps); Sleep(5); }
         CheckMeasured(DrawScene(api, dev, mat, snaps), true, "gfx_reversed_z on, DLAA");
-        snprintf(d, sizeof d, "method %d after the scene's frames", Sa12GetAaMethod());
-        Check(Sa12GetAaMethod() == aatest::Dlaa, "DLAA runs with reversed depth", d);
+        snprintf(d, sizeof d, "method %d after the scene's frames, %llu of them DLAA's", Sa12GetAaMethod(), (unsigned long long)(Sa12DlaaPasses() - before));
+        Check(Sa12GetAaMethod() == aatest::Dlaa && Sa12DlaaPasses() > before, "DLAA runs with reversed depth", d);
         Sa12SetAaMethod(aatest::None); dev->Present();
     }
     int errs = Sa12DebugErrors(first, sizeof first);
