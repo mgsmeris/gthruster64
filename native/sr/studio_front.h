@@ -162,6 +162,7 @@ private:
         Matrix4x4 matrix = {};
     };
 
+    LightingState decalLightingOf(const DrawModelInfo& info) const;
     DrawArgs argsFor(const DrawModelInfo& info, StudioHardwareData* hardware, const BoneMatrix* bones, int numBones, int flags, uint32_t passes) const;
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);

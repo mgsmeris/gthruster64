@@ -139,6 +139,10 @@ public:
     virtual OrderedSlot reserveOrdered() = 0;
     virtual BindToken prepareBind(void* material, void* proxyData) = 0;
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
+    // The light of the draws that follow, on the material system's context as stock keeps it: the game changes it there itself between
+    // two calls of the studio renderer (the engine turns the local lights off for static props with baked colours).
+    virtual void setAmbientCube(const Vec4* ambientCube) { (void)ambientCube; }
+    virtual void setLocalLights(int lightCount, const LightDesc* lights) { (void)lightCount; (void)lights; }
     // Whether a static prop lay wholly behind the world in a recent frame of the main view, seen from about where the camera is
     // now (docs/hiz-occlusion.md): its box in model space and its model-to-world matrix. `modelPass`: the call draws the prop's
     // model (it is counted); its decal and shadow calls in the same frame get the same answer. False: draw it.

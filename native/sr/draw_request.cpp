@@ -123,6 +123,7 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
 // The decals the draw shows, each with the bind prepared for it on the game thread. A decal vertex names palette slots of the draw.
 void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
     const bool skinned = request.model->numBones > 1;
+    if (const LightingState* light = request.decalLighting) stream.setLighting(light->ambientCube, light->lightCount, light->lights);
     setIdentityMap(stream, cursor);
     if (skinned && cursor->weights != kDecalBoneWeights) {
         cursor->weights = kDecalBoneWeights;
@@ -161,7 +162,6 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
 
     const float modulation[4] = {request.context->color[0], request.context->color[1], request.context->color[2], request.context->alpha};
     stream.setColorModulation(modulation);
-    stream.setLighting(request.lighting->ambientCube, request.lighting->lightCount, request.lighting->lights);
     const bool skinned = model.numBones > 1;
     if (!skinned) {
         if (request.numBones > 0) stream.setModelMatrix(request.poseToWorld[0]);
@@ -260,7 +260,8 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->lod = lod;
     request->passes = args.passes;
     request->groupable = args.groupable;
-    request->lighting = args.lighting ? copyToArena(front_, args.lighting, 1) : &block->lighting;
+    request->lighting = &block->lighting;
+    request->decalLighting = args.decalLighting ? copyToArena(front_, &*args.decalLighting, 1) : nullptr;
     request->numBones = args.numBones;
     request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));
     request->poseToWorld = posedBones(front_, *model, request->bones, args.numBones, lod);

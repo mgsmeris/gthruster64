@@ -224,10 +224,12 @@ const Vec3* StudioRenderFront::GetAmbientLightDirections() { return kAmbientDire
 void StudioRenderFront::SetAmbientLightColorsVec3(const Vec3* colors) {
     LightingState& lighting = context_.editLighting();
     for (int i = 0; i < kAmbientCubeSides; ++i) lighting.ambientCube[i] = {colors[i].x, colors[i].y, colors[i].z, kAmbientAlpha};
+    if (attached()) services_->front->setAmbientCube(lighting.ambientCube);
 }
 
 void StudioRenderFront::SetAmbientLightColorsVec4(const Vec4* colors) {
     std::copy_n(colors, kAmbientCubeSides, context_.editLighting().ambientCube);
+    if (attached()) services_->front->setAmbientCube(context_.current().lighting.ambientCube);
 }
 
 void StudioRenderFront::SetLocalLights(int numLights, const LightDesc* lights) {
@@ -237,6 +239,7 @@ void StudioRenderFront::SetLocalLights(int numLights, const LightDesc* lights) {
         lighting.lights[i] = lights[i];
         lighting.lights[i].flags = attenuationFlags(lights[i]);
     }
+    if (attached()) services_->front->setLocalLights(lighting.lightCount, lighting.lights);
 }
 
 void StudioRenderFront::SetViewState(const Vec3& origin, const Vec3& right, const Vec3& up, const Vec3& planeNormal) {
@@ -283,6 +286,22 @@ uint32_t StudioRenderFront::passesFor(const DrawModelInfo& info, int flags) cons
     return passes;
 }
 
+// The light stock sets before the decals of a model with its own (0xADE0).
+LightingState StudioRenderFront::decalLightingOf(const DrawModelInfo& info) const {
+    LightingState lighting;
+    const bool fullbright = context_.current().config.fullbright != 0;
+    for (int i = 0; i < kAmbientCubeSides; ++i) {
+        const Vec3 color = fullbright ? Vec3{1, 1, 1} : info.ambientCube[i];
+        lighting.ambientCube[i] = {color.x, color.y, color.z, kAmbientAlpha};
+    }
+    lighting.lightCount = fullbright ? 0 : std::clamp(info.localLightCount, 0, kMaxLocalLights);
+    for (int i = 0; i < lighting.lightCount; ++i) {
+        lighting.lights[i] = info.localLights[i];
+        lighting.lights[i].flags = attenuationFlags(info.localLights[i]);
+    }
+    return lighting;
+}
+
 DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareData* hardware, const BoneMatrix* bones, int numBones, int flags, uint32_t passes) const {
     DrawArgs args;
     args.hardware = hardware;
@@ -294,7 +313,10 @@ DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareDat
     args.proxyData = info.clientEntity;
     args.flags = flags;
     args.passes = passes;
-    if (passes & kPassDecals) args.decals = decalListOf(info.decals);
+    if (passes & kPassDecals) {
+        args.decals = decalListOf(info.decals);
+        if (info.staticLighting) args.decalLighting = decalLightingOf(info);
+    }
     args.eyeGlint = glint_.get();
     args.glintOptions = {cvars_.glintAlwaysDraw(), cvars_.glintProcedural(), context_.current().config.eyeGlintPixelWidthLodThreshold};
     if (passes & kPassShadows) {
@@ -410,8 +432,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawModelInfo& mutableInfo = const_cast<DrawModelInfo&>(info);
     if (mutableInfo.lod < hardware->rootLod) mutableInfo.lod = hardware->rootLod;
 
-    // Lit from the context (SetAmbientLightColors, SetLocalLights), as DrawModel: stock passes the context to its static
-    // prop draw and lights from its cube and lights (studiorender.dll 0x146F3), never from DrawModelInfo's.
+    // Lit from the material system's context as it stands, as DrawModel (studiorender.dll 0x146F3); DrawModelInfo's own light is for the decals.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const bool farView = services_->farView && services_->farView();
     if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;

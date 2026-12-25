@@ -113,6 +113,9 @@ float StockFront::pixelWidthOfSphere(const float origin[3], float radius) {
     return system_.GetRenderContext()->ComputePixelWidthOfSphere(Vector(origin[0], origin[1], origin[2]), radius);
 }
 
+void StockFront::setAmbientCube(const Vec4* ambientCube) { ContextStream::setAmbientCube(*system_.GetRenderContext(), ambientCube); }
+void StockFront::setLocalLights(int lightCount, const LightDesc* lights) { ContextStream::setLocalLights(*system_.GetRenderContext(), lightCount, lights); }
+
 void* StockFront::allocFrameData(size_t bytes, size_t alignment) {
     // Draws are carried out where they are recorded, so the memory is needed until the current draw ends; it is released with the frame.
     frameData_.push_back(std::make_unique<uint8_t[]>(bytes + alignment));

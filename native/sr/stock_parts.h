@@ -28,6 +28,8 @@ public:
     OrderedSlot reserveOrdered() override;
     BindToken prepareBind(void* material, void* proxyData) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
+    void setAmbientCube(const Vec4* ambientCube) override;
+    void setLocalLights(int lightCount, const LightDesc* lights) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
     SubStream* openSubStream(OrderedSlot slot) override;
     void closeSubStream(SubStream* stream) override;

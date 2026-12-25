@@ -77,6 +77,8 @@ public:
     ContextStream& operator=(const ContextStream&) = delete;
 
     void setLighting(const Vec4* ambientCube, int lightCount, const LightDesc* lights) override;
+    static void setAmbientCube(g64ms::IMatRenderContext& context, const Vec4* ambientCube);
+    static void setLocalLights(g64ms::IMatRenderContext& context, int lightCount, const LightDesc* lights);
     void setEyeParams(const EyeShaderParams& params) override;
     void setGlint(const EyeGlintDraw& glint) override;
     void setColorStream(const ColorStream* stream) override;

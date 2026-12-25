@@ -689,6 +689,10 @@ void testSlots() {
     front.SetLocalLights(6, lights);
     const LightingState& lighting = rig.front.context().current().lighting;
     check(lighting.lightCount == 4 && lighting.lights[0].flags == 5, "slot 18 keeps four lights and derives the attenuation flags");
+    const Vec3 cube[6] = {{0.5f, 0, 0}};
+    slot<void (*)(void*, const Vec3*)>(front, 16)(&front, cube);
+    check(rig.render.contextLight.lightCount == 4 && rig.render.contextLight.lights[3].flags == 5 && rig.render.contextLight.ambientCube[0].x == 0.5f,
+          "slots 16 and 18 set the material system context's light at once, as stock");
 
     StudioRenderConfig config = {};
     config.fullbright = 1;
@@ -774,6 +778,7 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
     info.studioHdr = scene.header.data();
     info.hardwareData = &scene.hardware;
     info.decals = list;
+    info.staticLighting = 1;
     for (int i = 0; i < 6; ++i) info.ambientCube[i] = {0.2f, 0.2f, 0.2f};
     for (int step = 0; step < 6; ++step) {
         if (decals) {
@@ -791,11 +796,13 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
     rig.render.presentFrame();
     rig.render.executeFrames();
     for (const auto& frame : rig.render.frames) log.insert(log.end(), frame.begin(), frame.end());
-    size_t dynamic = 0, shadow = 0;
+    size_t dynamic = 0, shadow = 0, lighting = 0;
     for (const Op& op : log) {
+        lighting += op.code == OpCode::Lighting;
         dynamic += op.code == OpCode::Dynamic;
         shadow += op.code == OpCode::Shadow;
     }
+    check((lighting > 0) == (dynamic > 0), "a draw sets the light of its decals only: the model takes the material system context's as it stands");
     if (decalMeshes) *decalMeshes = dynamic;
     if (shadowOps) *shadowOps = shadow;
     if (list) front.DestroyDecalList(list);

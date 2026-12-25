@@ -205,6 +205,13 @@ float StudioServices::pixelWidthOfSphere(const float origin[3], float radius) {
     return context_->ComputePixelWidthOfSphere(Vector(origin[0], origin[1], origin[2]), radius);
 }
 
+void StudioServices::setAmbientCube(const sr::Vec4* ambientCube) {
+    if (context_) sr::ContextStream::setAmbientCube(*context_, ambientCube);
+}
+void StudioServices::setLocalLights(int lightCount, const sr::LightDesc* lights) {
+    if (context_) sr::ContextStream::setLocalLights(*context_, lightCount, lights);
+}
+
 bool StudioServices::staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) {
     return occluded_.hidden(*context_, queue_->frameNumber(), boxMin, boxMax, modelToWorld, modelPass);
 }

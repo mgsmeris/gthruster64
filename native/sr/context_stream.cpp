@@ -110,14 +110,22 @@ ContextStream::~ContextStream() {
 }
 
 void ContextStream::setLighting(const Vec4* ambientCube, int lightCount, const LightDesc* lights) {
+    setAmbientCube(context_, ambientCube);
+    setLocalLights(context_, lightCount, lights);
+}
+
+void ContextStream::setAmbientCube(g64ms::IMatRenderContext& context, const Vec4* ambientCube) {
     Vector4D cube[kAmbientCubeSides];
     std::memcpy(cube, ambientCube, sizeof cube);
-    context_.SetAmbientLightCube(cube);
-    context_.DisableAllLocalLights();
+    context.SetAmbientLightCube(cube);
+}
+
+void ContextStream::setLocalLights(g64ms::IMatRenderContext& context, int lightCount, const LightDesc* lights) {
+    context.DisableAllLocalLights();
     for (int i = 0; i < lightCount; ++i) {
         LightDesc_t light;
         std::memcpy(&light, &lights[i], sizeof light);
-        context_.SetLight(i, light);
+        context.SetLight(i, light);
     }
 }
 

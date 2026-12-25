@@ -3,6 +3,7 @@
 // operations that does not depend on which thread recorded what (bind tokens are resolved to their materials).
 #pragma once
 #include "a2_api.h"
+#include "context_block.h"
 
 #include <atomic>
 #include <cmath>
@@ -95,6 +96,14 @@ public:
 
     bool staticPropHidden(const float low[3], const float high[3], const float modelToWorld[3][4], bool) override { return boxIsHidden && boxIsHidden(low, high, modelToWorld); }
     bool drawsPastDepth(void* material) override { return materialDrawsPastDepth && materialDrawsPastDepth(material); }
+
+    // The light on the material system's context: what the front was last given.
+    LightingState contextLight;
+    void setAmbientCube(const Vec4* ambientCube) override { std::copy_n(ambientCube, kAmbientCubeSides, contextLight.ambientCube); }
+    void setLocalLights(int lightCount, const LightDesc* lights) override {
+        contextLight.lightCount = lightCount;
+        std::copy_n(lights, lightCount, contextLight.lights);
+    }
 
     OrderedSlot reserveOrdered() override {
         std::lock_guard<std::mutex> lock(mutex_);
