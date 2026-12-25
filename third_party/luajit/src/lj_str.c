@@ -476,3 +476,39 @@ void LJ_FASTCALL lj_str_init(lua_State *L)
   lj_str_resize(L, LJ_MIN_STRTAB-1);
 }
 
+#if LUAJIT_GMOD && defined(LUA_USE_ASSERT)
+/* gthruster64: strings a lookup would not find, or that share their text with
+** another one, in the whole table, also while it is being halved. For tests. */
+static int str_checkchain(global_State *g, uintptr_t head, StrHash mask,
+			  MSize chain, MSize *num)
+{
+  GCobj *o = (GCobj *)(head & ~(uintptr_t)1), *q;
+  int bad = 0;
+  for (; o != NULL; o = gcnext(o)) {
+    GCstr *s = gco2str(o);
+    StrHash sparse = hash_sparse(STR_SPARSESEED(g), strdata(s), s->len);
+    int second = (int)(gcrefu(*str_chain(g, sparse)) & 1);
+    StrHash want = second ? hash_dense(g->str.seed, sparse, strdata(s), s->len) : sparse;
+    (*num)++;
+    if (s->hashalg != second || s->hash != want || (want & mask) != chain) bad++;
+    for (q = gcnext(o); q != NULL; q = gcnext(q)) {
+      GCstr *t = gco2str(q);
+      if (t->len == s->len && memcmp(strdata(t), strdata(s), s->len) == 0) bad++;
+    }
+  }
+  return bad;
+}
+
+LUA_API int gmod_strcheck(lua_State *L)
+{
+  global_State *g = G(L);
+  MSize i, num = 0, moved = g->gmod_strhalf ? g->gmod_strmoved : 0, half = g->str.mask>>1;
+  int bad = 0;
+  for (i = 0; i < moved; i++)
+    bad += str_checkchain(g, gcrefu(g->gmod_strhalf[i]), half, i, &num);
+  for (i = 0; i <= g->str.mask; i++)
+    if (!g->gmod_strhalf || (i & half) >= moved)
+      bad += str_checkchain(g, gcrefu(g->str.tab[i]), g->str.mask, i, &num);
+  return bad + (num != g->str.num);
+}
+#endif

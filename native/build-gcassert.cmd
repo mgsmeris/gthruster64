@@ -13,5 +13,5 @@ set CL=/DLUA_USE_ASSERT /DLUA_USE_APICHECK
 call .\msvcbuild.bat static || exit /b 1
 set CL=
 cd ..\..\..
-cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ gcassert.cpp obj\luajit-assert\src\lua51.lib /Feobj\gcassert.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /MT /DGCSTAB_STRCHECK /Foobj\ gcassert.cpp obj\luajit-assert\src\lua51.lib /Feobj\gcassert.exe || exit /b 1
 echo built obj\gcassert.exe

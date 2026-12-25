@@ -510,7 +510,14 @@ static const char g_strings[] =
     "end\n"
     "function all() local n = 0 for i = 1, 4000 do if kept['kept string ' .. i] == i then n = n + 1 end end return n end\n";
 
-static int StringTableRuns(int runs)
+#ifdef GCSTAB_STRCHECK   // the build with assertions
+extern "C" int gmod_strcheck(lua_State* L);
+#else
+static int gmod_strcheck(lua_State*) { return 0; }
+#endif
+
+// `begin` and `between`: for a worker that takes steps of the state between two calls.
+static int StringTableRuns(int runs, void (*begin)(lua_State*) = nullptr, void (*between)() = nullptr)
 {
     int failed = 0;
     for (int run = 1; run <= runs; run++)
@@ -518,6 +525,8 @@ static int StringTableRuns(int runs)
         gmod_set_gcpace(1, 1.0 / Ms(1));
         lua_State* L = luaL_newstate();
         luaL_openlibs(L);
+        if (run / 2 % 2) luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
+        if (begin) begin(L);
         bool ok = luaL_loadstring(L, g_strings) == 0;
         lua_pushinteger(L, run);
         ok = ok && lua_pcall(L, 1, 0, 0) == 0;
@@ -529,7 +538,7 @@ static int StringTableRuns(int runs)
             lua_settop(L, 0);
             return result;
         };
-        int seen = 0, wrong = 0;
+        int seen = 0, wrong = 0, grown = 0, collected = 0;
         bool closing = false;   // every fourth run ends, and the state is closed, in the middle of a halving
         GmodGcState s{};
         for (int round = 1; round <= 2 && ok; round++)
@@ -542,15 +551,27 @@ static int StringTableRuns(int runs)
             {
                 if (n % 4 == 0) gmod_gcframe();
                 wrong += call("use", n, run % 2 == 0 && round == 2 && s.strhalving != 0);
+                if (between) between();
                 gmod_gcstate(L, &s, 0);
                 seen += s.strhalving;
+                if (s.strhalving && seen % 16 == 1) wrong += gmod_strcheck(L);
+                if (s.strhalving && round == 1 && seen >= 3 && run % 3 == 1)   // it grows, or is collected in full, half way
+                {
+                    call("fill", 100 + run, false);
+                    grown++;
+                    wrong += gmod_strcheck(L);
+                    call("drop", 0, false);
+                    gmod_gcstate(L, &s, 0);
+                }
+                if (s.strhalving && round == 2 && seen % 8 == 5 && run % 3 == 2) { lua_gc(L, LUA_GCCOLLECT, 0); collected++; gmod_gcstate(L, &s, 0); }
                 closing = run % 4 == 1 && round == 2 && s.strhalving != 0;
             }
             ok = ok && (closing || s.strmask < full);
             if (run % 3 == 0) lua_gc(L, LUA_GCCOLLECT, 0);
         }
-        ok = ok && wrong == 0 && seen > 0 && (closing || call("all", 0, false) == 4000);
-        if (!ok) { failed++; printf("  string table run %d: %d wrong, halving seen %d times\n", run, wrong, seen); }
+        wrong += gmod_strcheck(L);
+        ok = ok && wrong == 0 && seen > 0 && (run % 3 != 1 || grown) && (closing || call("all", 0, false) == 4000);
+        if (!ok) { failed++; printf("  string table run %d: %d wrong, halving seen %d times, grown %d and collected %d times half way\n", run, wrong, seen, grown, collected); }
         lua_close(L);
         gmod_set_gcpace(0, 0);
     }

@@ -176,15 +176,18 @@ static int Test(int calls)
     if (!Start({ gmod_gcoff_getstate, gmod_gcoff_ready, gmod_gcoff_step }, 1.0 / gcstab::Ms(1))) { printf("  FAIL: no worker\n"); return 1; }
     g_offers = g_missed = g_steps = g_workTicks = g_waitWorst = g_waitTotal = 0;
     Result one = Run(calls, false), two = Run(calls, true);
+    const uint64_t offers = g_offers, missed = g_missed, steps = g_steps;
+    const int strings = gcstab::StringTableRuns(6, [](lua_State* L) { gmod_gcoff_state(L); }, [] { if (Offer(0.02)) TakeBack(); });
     Stop();
     char line[300];
     sprintf_s(line, "%llu hand-overs, %llu taken back before the worker began, %llu worker steps, %.0f%% of the collector's work, wait for the worker worst %.3f ms, average %.4f ms",
-        g_offers, g_missed, g_steps, 100.0 * two.st.offwork / (two.st.work ? two.st.work : 1), g_waitWorst / g_ticksPerMs, g_waitTotal / g_ticksPerMs / (g_offers ? g_offers : 1));
-    expect(g_offers > uint64_t(calls) / 4 && g_steps > uint64_t(calls) / 20 && one.st.offwork == 0, line);
+        offers, missed, steps, 100.0 * two.st.offwork / (two.st.work ? two.st.work : 1), g_waitWorst / g_ticksPerMs, g_waitTotal / g_ticksPerMs / (g_offers ? g_offers : 1));
+    expect(offers > uint64_t(calls) / 4 && steps > uint64_t(calls) / 20 && one.st.offwork == 0, line);
     expect(one.out == two.out && one.out.find(" twice 0 bad 0 ") != std::string::npos, "alone:  " + one.out);
     expect(one.out == two.out, "worker: " + two.out);
     sprintf_s(line, "%u collections alone, %u with the worker", one.st.cycles, two.st.cycles);
     expect(one.st.cycles > 3 && two.st.cycles > 3, line);
+    expect(strings == 0, "the string table halved in parts while the worker sweeps");
     return bad;
 }
 }
