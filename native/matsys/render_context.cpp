@@ -247,7 +247,10 @@ ITexture* RenderContext::renderTarget(int id) const {
 
 void RenderContext::beginFrame() { api_.BeginFrame(); }
 void RenderContext::endFrame() { api_.EndFrame(); }
-void RenderContext::present() { device_.Present(); }
+void RenderContext::present() {
+    device_.Present();
+    renderData_.nextFrame();
+}
 
 void RenderContext::commitRenderTargets() {
     const RenderTargetStack::Level& top = targets_.top();
@@ -870,16 +873,13 @@ void RenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t mode) 
 
 void RenderContext::RefreshFrontBufferNonInteractive() { device_.RefreshFrontBufferNonInteractive(); }
 void* RenderContext::LockRenderData(int sizeInBytes) {
-    renderData_.push_back(std::make_unique<uint8_t[]>(static_cast<size_t>(sizeInBytes)));
-    return renderData_.back().get();
+    return renderData_.lock(sizeInBytes);
 }
-void RenderContext::UnlockRenderData(void* data) {
-    std::erase_if(renderData_, [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
-}
+void RenderContext::UnlockRenderData(void*) {}
 void RenderContext::AddRefRenderData() {}
 void RenderContext::ReleaseRenderData() {}
 bool RenderContext::IsRenderData(const void* data) const {
-    return std::any_of(renderData_.begin(), renderData_.end(), [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
+    return renderData_.contains(data);
 }
 void RenderContext::PrintfVA(char*, va_list) {}
 void RenderContext::Printf(const char*, ...) {}

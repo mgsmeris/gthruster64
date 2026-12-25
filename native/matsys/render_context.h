@@ -19,6 +19,7 @@
 #include "material_proxies.h"
 #include "morph.h"
 #include "occlusion_queries.h"
+#include "render_data.h"
 #include "render_target_stack.h"
 #include "shader_services.h"
 #include "shader_util.h"
@@ -384,7 +385,7 @@ private:
     Vector vectorParameters_[kRenderingParameters];
     std::vector<std::string> unsupportedNames_;
     std::set<std::string> unsupportedSeen_;
-    std::vector<std::unique_ptr<uint8_t[]>> renderData_;
+    RenderData renderData_;
 
     MorphManager* morphs_ = nullptr;
     MorphList morphList_{};   // the list BeginMorphAccumulation starts and AccumulateMorph fills

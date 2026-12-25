@@ -316,7 +316,8 @@ QueuedRenderContext::QueuedRenderContext(const QueuedContextParts& parts)
       targets_(parts.textures, parts.backBufferWidth, parts.backBufferHeight),
       backWidth_(parts.backBufferWidth),
       backHeight_(parts.backBufferHeight),
-      dynamicMesh_(std::make_unique<QueuedMesh>(*this, 0, true)) {}
+      dynamicMesh_(std::make_unique<QueuedMesh>(*this, 0, true)),
+      renderData_(parts.queue.maxLead()) {}
 
 QueuedRenderContext::~QueuedRenderContext() {
     queue_.drain();
@@ -326,6 +327,7 @@ QueuedRenderContext::~QueuedRenderContext() {
 void QueuedRenderContext::endFrame() {
     frameStartDepthClears_ = sceneDepthClears_;
     queue_.endFrame();
+    renderData_.nextFrame();
 }
 void QueuedRenderContext::recordBeginFrame() { record(&RenderContext::beginFrame); }
 void QueuedRenderContext::recordEndFrame() { record(&RenderContext::endFrame); }
@@ -1450,16 +1452,13 @@ void QueuedRenderContext::SetNonInteractiveTempFullscreenBuffer(ITexture* textur
 void QueuedRenderContext::EnableNonInteractiveMode(MaterialNonInteractiveMode_t mode) { record(&RenderContext::EnableNonInteractiveMode, mode); }
 void QueuedRenderContext::RefreshFrontBufferNonInteractive() { record(&RenderContext::RefreshFrontBufferNonInteractive); }
 void* QueuedRenderContext::LockRenderData(int sizeInBytes) {
-    renderData_.push_back(std::make_unique<uint8_t[]>(static_cast<size_t>(sizeInBytes)));
-    return renderData_.back().get();
+    return renderData_.lock(sizeInBytes);
 }
-void QueuedRenderContext::UnlockRenderData(void* data) {
-    std::erase_if(renderData_, [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
-}
+void QueuedRenderContext::UnlockRenderData(void*) {}
 void QueuedRenderContext::AddRefRenderData() {}
 void QueuedRenderContext::ReleaseRenderData() {}
 bool QueuedRenderContext::IsRenderData(const void* data) const {
-    return std::any_of(renderData_.begin(), renderData_.end(), [data](const std::unique_ptr<uint8_t[]>& block) { return block.get() == data; });
+    return renderData_.contains(data);
 }
 void QueuedRenderContext::PrintfVA(char*, va_list) {}
 void QueuedRenderContext::Printf(const char*, ...) {}

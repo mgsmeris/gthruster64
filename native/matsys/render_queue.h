@@ -95,6 +95,7 @@ public:
     uint64_t framesExecuted() const { return executedFrames_.load(std::memory_order_acquire); }
     RenderQueueStats stats() const;
     bool threaded() const { return thread_.joinable(); }
+    int maxLead() const { return maxLead_; }
     // The thread that executes commands (the game thread when inline).
     std::thread::id executorThread() const { return executorThread_; }
     // True on the thread that is executing commands right now: the render thread, or the game thread while it runs the published jobs

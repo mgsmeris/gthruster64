@@ -427,7 +427,7 @@ private:
     std::unique_ptr<QueuedMesh> flexMesh_;   // GetFlexMesh: the game fills it here; SetFlexMesh copies it into the shader API's flex mesh
     VertexFormat_t flexFormat_ = 0;
     std::unordered_set<QueuedMesh*> staticMeshes_;
-    std::vector<std::unique_ptr<uint8_t[]>> renderData_;
+    RenderData renderData_;
     std::vector<std::string> unsupportedNames_;
     std::unordered_set<std::string> unsupportedSeen_;
 };
