@@ -4,6 +4,8 @@
 // Lua stack, the error text, the metamethods that ran and their order, the registry's free list, the
 // CLuaObjects written and the memory taken must be the same (memory: not more). Then all of them are
 // hooked and Lua code runs the game's own Vector functions through the shipped entries.
+//   luaccalltest.exe          on GMod's own Lua VM
+//   luaccalltest.exe newvm    on ours: lua_shared's exports lead to LuaJIT 2.1, as with lua_vm=1 in the game (luavm.h)
 #include <windows.h>
 #include <array>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "luac_calls.h"
+#include "luavm.h"
 
 namespace
 {
@@ -65,6 +68,7 @@ std::string g_log;        // metamethods and shipped messages, in order
 int g_failures;
 std::vector<int> g_pool;  // registry references of the argument values
 LuaObject g_globals, g_vectorMeta;
+int g_xKey;               // registry reference of the string "x"
 
 void Expect(bool ok, const char* what)
 {
@@ -499,6 +503,16 @@ for i = 1, 300 do
     add(pcall(a.DistToSqr, a)) add(pcall(a.DistToSqr, a, 5)) add(pcall(a.DistToSqr)) add(pcall(function() return a - {} end))
     add(pcall(getmetatable(a).__index)) add(pcall(getmetatable(a).__index, 1, 'x')) add(pcall(getmetatable(a).__index, a))
 end
+-- the same inside coroutines: errors caught there, errors that end the coroutine, a yield between two reads
+for i = 1, 100 do
+    local co = coroutine.create(function(v)
+        add(v.x, pcall(a.DistToSqr, v, 5))
+        coroutine.yield(v.y)
+        add((v - b).z, v:DistToSqr(b))
+        return v[{}]
+    end)
+    add(coroutine.resume(co, a)) add(a.x) add(coroutine.resume(co)) add(coroutine.status(co), b.y)
+end
 local info = debug.getinfo(getmetatable(a).__index)
 add(info.what, info.short_src, info.nups, info.currentline)
 return table.concat(out, '\n')
@@ -515,6 +529,38 @@ std::string RunLuaCheck()
     std::string result = text ? text : "no result";
     api.settop(g_L, 0);
     return result;
+}
+
+// One call of every function through its shipped entry, with valid and with wrong input.
+std::vector<std::string> CallEntries(LuaObject& table)
+{
+    static LuaObject out;
+    const int vector = g_pool.back(), entity = g_world.objects[0].ref, number = g_pool[3];
+    std::vector<std::string> answers;
+    auto call = [&](const std::vector<int>& arguments, const Operation& operation) { answers.push_back(Run(operation, false, arguments).text); };
+    for (int argument : { vector, entity, number })
+    {
+        call({ argument }, [](bool) { g_result = Hex(Shipped<args::TypedFn>(args::RvaTyped)(&g_types[0], 1)); });
+        call({ argument }, [](bool) { g_result = Hex(Shipped<args::EntityFn>(args::RvaEntity)(&g_iface, 1)); });
+        call({ argument, g_xKey }, [](bool) { g_result = std::to_string(Shipped<LuaFn>(index::RvaVector)(g_iface.L)); });
+    }
+    for (void* pushed : { static_cast<void*>(g_world.At(0)), static_cast<void*>(nullptr) })
+        call({}, [&](bool) { Shipped<push::EntityFn>(push::RvaEntity)(pushed); });
+    for (const char* key : { "vector", "half", "yes", "missing" })
+    {
+        call({}, [&](bool) { g_result = Hex(Shipped<fields::TypedFn>(fields::RvaTyped)(&table, key, TypeVector, nullptr)); });
+        call({}, [&](bool) { g_result = std::to_string(Shipped<fields::IntFn>(fields::RvaInt)(&table, key, 5)); });
+        call({}, [&](bool) { g_result = std::to_string(Shipped<fields::BoolFn>(fields::RvaBool)(&table, key, false)); });
+        call({}, [&](bool)
+        {
+            out = ObjectFor(-1, TypeNil);
+            Shipped<fields::ObjectFn>(fields::RvaObject)(&table, key, &out);
+            g_result = std::to_string(out.type) + " ref " + std::to_string(out.ref);
+            t.unref(g_L, RegistryIndex, out.ref);
+        });
+    }
+    call({ g_xKey }, [&](bool) { g_result = std::to_string(Shipped<fields::ByStackFn>(fields::RvaByStack)(&table, 1)); });
+    return answers;
 }
 
 unsigned char* MemoryBelow(unsigned char* module)
@@ -539,15 +585,19 @@ bool LoadTestApi(HMODULE lua)
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    const bool newVm = argc > 1 && !strcmp(argv[1], "newvm");
     SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
     HMODULE luaModule = LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\lua_shared.dll");
     g_client = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\client.dll"));
     SetDllDirectoryW(nullptr);
     auto shared = reinterpret_cast<unsigned char*>(luaModule);
     if (!shared || !g_client || !LoadTestApi(luaModule)) { printf("Lua C calls: FAILED (the game's modules do not load)\n"); return 1; }
+    char swap[200] = "";
+    if (newVm && !luavm::Install(luaModule, swap, sizeof swap)) { printf("Lua C calls: FAILED (VM swap: %s)\n", swap); return 1; }
+    printf("on %s\n", newVm ? swap : "GMod's own Lua VM");
     const char* why = BindApi(luaModule);
     if (!why) why = CheckCommon(g_client, shared);
     for (const Site& s : Sites)
@@ -602,6 +652,8 @@ int main()
     api.settop(g_L, -2);
     g_pool.insert(g_pool.begin() + 1, Ref());
     SetGlobalNull(0);
+    api.pushstring(g_L, "x");
+    g_xKey = Ref();
 
     // Until they are hooked, a rewrite passes on to the shipped entry itself.
     for (Site& s : Sites) *s.orig = g_client + s.rva;
@@ -629,25 +681,31 @@ int main()
         keepBest(before);
         Expect(hookAll(), "all hooks go in");
         keepBest(after);
-        if (round < 4) for (Site& s : Sites) Unhook(s);
+        if (round < 4) for (Site& s : Sites) Expect(!Unhook(s), "a hook comes out");
     }
     for (const Site& s : Sites) Expect(!Known(s, g_client), "a hooked function is not hooked again");
     const std::string luaHooked = RunLuaCheck();
     Expect(luaShipped == luaHooked && luaShipped.size() > 10000, "Lua code gets the same answers and errors through the hooks");
     if (luaShipped.size() <= 10000) printf("    %s\n", luaShipped.c_str());
 
-    // The trampolines run the shipped functions.
-    Run([](bool) { g_result = Hex(args::g_origTyped(&g_types[0], 1)); }, false, { g_pool.back() });
-    const std::string viaTrampoline = g_result;
-    Run([](bool) { g_result = Hex(args::Typed(&g_types[0], 1)); }, false, { g_pool.back() });
-    Expect(viaTrampoline == g_result, "the trampoline runs the shipped function");
-    // Another interface than the client's goes to the shipped code.
+    const std::vector<std::string> entriesHooked = CallEntries(table);
+    // Another interface than the client's goes to the shipped code, through every trampoline.
     g_ifaceVt = nullptr;
     Expect(RunLuaCheck() == luaShipped, "an unknown interface runs the shipped functions");
+    const std::vector<std::string> entriesTrampoline = CallEntries(table);
     g_ifaceVt = ifaceVtable;
 
-    for (Site& s : Sites) Unhook(s);
+    // A hook another module put over ours stays.
+    unsigned char ours[8], theirs[8] = { 0xE9, 1, 2, 3, 4, 0x90, 0x90, 0x90 };
+    memcpy(ours, Sites[0].at, 8);
+    WriteEntry(Sites[0].at, theirs);
+    Expect(Unhook(Sites[0]) && !memcmp(Sites[0].at, theirs, 8), "a later hook of another module is left alone");
+    WriteEntry(Sites[0].at, ours);
+    for (Site& s : Sites) Expect(!Unhook(s), "a hook comes out");
     for (const Site& s : Sites) Expect(Known(s, g_client), "removal restores the original bytes");
+    const std::vector<std::string> entriesShipped = CallEntries(table);
+    Expect(entriesHooked == entriesShipped, "every hooked entry answers as the shipped one");
+    Expect(entriesTrampoline == entriesShipped, "every trampoline runs the shipped function");
 
     for (size_t i = 0; i < before.size(); i++) printf("%-20s %6.1f ns -> %6.1f ns\n", TimedNames[i], before[i], after[i]);
     printf("Lua C calls: %s\n", g_failures ? "FAILED" : "shipped functions and rewrites cannot be told apart");
