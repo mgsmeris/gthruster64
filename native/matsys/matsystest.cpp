@@ -507,7 +507,9 @@ struct FallbackRuntime final : MaterialShaderRuntime {
         IMaterialVar** params = material.GetShaderParams();
         if (!params[4]->IsDefined()) params[4]->SetVecValue3(1.0f, 1.0f, 1.0f);
         if (!params[5]->IsDefined()) params[5]->SetFloatValue(1.0f);
-        material.setRenderState(std::make_unique<ShaderRenderState>());
+        auto state = std::make_unique<ShaderRenderState>();
+        state->groups[0].passCount = 1;     // a material without passes is never translucent
+        material.setRenderState(std::move(state));
     }
     void releaseMaterial(Material&) override {}
     void drawMesh(Material& material, int) override {
