@@ -1242,7 +1242,11 @@ private:
     {
         if (!sky.Watching() || sky.Ended()) return;
         const Snapshot& s = *st.snap;
-        if (sky.At() != SkyCoverage::Phase::Main) sky.SkyDraw(st.coverage, s.alphaWrite != 0, b.stencil);
+        if (sky.At() != SkyCoverage::Phase::Main)
+        {
+            sky.SkyDraw(st.coverage, s.alphaWrite != 0, b.stencil);
+            if ((st.coverage & CoverageCounted) && (st.coverage & CoverageSceneDepth)) NoteArea(false, st, vs, L, b, tt, dsf, samples, lists, n);
+        }
         else NoteMainDraw(st, vs, ps, L, b, tt, targets, dsf, samples, lists, n);
         if (sky.Ended() && home == this) frame->EndHold(sky.Ended());
     }
@@ -1250,15 +1254,21 @@ private:
         D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, int targets, DXGI_FORMAT dsf, UINT samples, const CPrimList* lists, int n)
     {
         const Snapshot& s = *st.snap;
-        if ((st.coverage & CoverageModel) || (!(st.coverage & CoverageWorldPlace) && sky.HasDraws())) { sky.End("the world was drawn"); return; }
+        if ((st.coverage & CoverageModel) || (!(st.coverage & CoverageWorldPlace) && sky.HasCover())) { sky.End("the world was drawn"); return; }
         if (!(st.coverage & CoverageSceneDepth) || !s.zTest || !s.zWrite) return;
         const bool overwrites = (st.coverage & CoverageSceneColor) && targets == 1 && ps && !s.blend && s.colorWrite && (s.alphaWrite || !sky.SkyWritesAlpha());
         const bool covers = overwrites && !s.alphaTest && !s.alphaToCoverage && !b.stencil && s.zFunc == SHADER_DEPTHFUNC_NEAREROREQUAL
             && s.polyOffset == SHADER_POLYOFFSET_DISABLE && tt == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !ps->info.writesDepth && !Discards(*ps);
         if (overwrites && !covers) return;      // leaves nothing of the skybox where it writes depth: no cover, and none lost
-        // The front list binds no textures. What covers may be left out of it; what must be taken out may not.
+        NoteArea(covers, st, vs, L, b, tt, dsf, samples, lists, n);
+    }
+    // Puts the draw's area on the front list: as cover, or to be taken out of it. The list binds no textures. What covers may be left
+    // out of it; what must be taken out may not.
+    void NoteArea(bool covers, const DrawState& st, const Compiled* vs, const Layout& L, const DrawBindings& b, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt,
+        DXGI_FORMAT dsf, UINT samples, const CPrimList* lists, int n)
+    {
         const bool repeatable = !(b.samplers >> 16) && !sky.Full();
-        ID3D12PipelineState* pso = repeatable ? CoveragePipeline(s, vs, L, tt, st.cullCW, dsf, samples) : nullptr;
+        ID3D12PipelineState* pso = repeatable ? CoveragePipeline(*st.snap, vs, L, tt, st.cullCW, dsf, samples) : nullptr;
         if (!pso)
         {
             if (!covers) sky.End(sky.Full() ? "enough draws" : "a draw that cannot be repeated");

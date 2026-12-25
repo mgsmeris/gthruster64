@@ -3,6 +3,7 @@
 LIBRARY g64render
 EXPORTS
     G64RenderCreateInterface
+    G64RenderKeptVertices
     G64RenderQueueState
     G64RenderRunProxies
     G64RenderSetCvarSlot

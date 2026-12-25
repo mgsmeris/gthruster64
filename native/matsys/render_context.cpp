@@ -179,8 +179,12 @@ void RenderContext::drawDynamic(const DynamicDraw& draw) {
     mesh->SetPrimitiveType(draw.primitive);
     MeshDesc_t desc;
     mesh->LockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);
-    if (!draw.vertexOverride && draw.vertexCount > 0 && desc.m_pPosition)
-        std::memcpy(desc.m_pPosition, draw.vertices, static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
+    if (!draw.vertexOverride && draw.vertexCount > 0 && desc.m_pPosition) {
+        if (draw.keptCount)
+            CopyWithKeptVertices(reinterpret_cast<uint8_t*>(desc.m_pPosition), draw.vertices, draw.vertexCount, draw.kept, draw.keptCount);
+        else
+            std::memcpy(desc.m_pPosition, draw.vertices, static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
+    }
     if (!draw.indexOverride && draw.indexCount > 0 && desc.m_pIndices)
         copyIndices(desc.m_pIndices, draw.indices, draw.indexCount, static_cast<unsigned short>(desc.m_nFirstVertex));
     mesh->UnlockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);

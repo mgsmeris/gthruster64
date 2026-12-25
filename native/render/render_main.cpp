@@ -12,6 +12,7 @@
 #include "../matsys/diag.h"
 #include "../matsys/material.h"
 #include "../matsys/material_system.h"
+#include "../matsys/queued_mesh.h"
 #include "../matsys/render_backend.h"
 
 extern "C" const G64Core* G64CoreGet();   // core_link.cpp
@@ -101,6 +102,11 @@ extern "C" bool G64RenderRunProxies(g64ms::IMaterial* material, void* proxyData)
     target->ensureProxies();
     if (target->HasProxy()) target->CallBindProxy(proxyData);
     return true;
+}
+
+// For code of ours that writes finished vertices into a dynamic mesh (dispshadow.h). Null while another material system draws the game.
+extern "C" const g64ms::KeptVerticesApi* G64RenderKeptVertices() {
+    return g_served.load(std::memory_order_acquire) ? &g64ms::KeptVerticesOfMeshes() : nullptr;
 }
 
 // For the module's telemetry, game thread, once per frame: whether this material system draws the game (its device is up),

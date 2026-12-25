@@ -1742,7 +1742,8 @@ public:
         static const M4 identity = M4::Identity();
         const bool model = R().grouping || (vertices->format & VERTEX_BONE_INDEX) != 0;
         st.coverage = uint8_t((backBuffer ? CoverageSceneColor : 0) | (depth ? CoverageSceneDepth : 0) | (skyView ? CoverageSkyView : 0) | (model ? CoverageModel : 0)
-                              | (!model && !memcmp(xf.Top(Transforms::Model).F(), identity.F(), sizeof(float) * 16) ? CoverageWorldPlace : 0));
+                              | (!model && !memcmp(xf.Top(Transforms::Model).F(), identity.F(), sizeof(float) * 16) ? CoverageWorldPlace : 0)
+                              | (device->queries.Open() ? CoverageCounted : 0));
     }
     // What the draw's GPU time is counted to (gpu_passes.h).
     GpuPass PassOfDraw(const Snapshot& s)
@@ -2512,7 +2513,11 @@ public:
     void BeginOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override
     {
         if (InRun() && RunHazard("an occlusion query")) return;
-        ApiLock lock; if (device->frame.dev) device->queries.Begin(uintptr_t(h), device->frame);
+        ApiLock lock;
+        if (!device->frame.dev) return;
+        // what is counted against the skybox's depth keeps that depth (Renderer::NoteCoverage)
+        if (device->render.sky.At() != SkyCoverage::Phase::Sky) device->frame.EndHold("pixels were counted");
+        device->queries.Begin(uintptr_t(h), device->frame);
     }
     void EndOcclusionQueryDrawing(ShaderAPIOcclusionQuery_t h) override
     {

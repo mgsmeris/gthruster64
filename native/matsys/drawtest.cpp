@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "queued_mesh.h"
 #include "material_dict.h"
 #include "far_impostor_test.h"
+#include "kept_vertices_test.h"
 #include "sky_coverage_test.h"
 #include "occluded_props.h"
 #include "occlusion_queries.h"
@@ -1817,16 +1819,18 @@ int main(int argc, char** argv) {
             {
                 using skycoveragetest::Stats;
                 using skycoveragetest::Test;
-                Material *solid = nullptr, *fence = dict.find("metal/metalfence001a", "World textures", false), *depthOnly = dict.find("engine/writez", "Other textures", false);
+                Material *solid = nullptr, *fence = dict.find("metal/metalfence001a", "World textures", false), *depthOnly = dict.find("engine/writez", "Other textures", false),
+                         *counted = dict.find("engine/occlusionproxy", "Other textures", false);
                 for (const Scene& entry : scene)
                     if (!solid && SoftwareOcclusion::solid(*entry.material)) solid = entry.material;
-                const bool made = solid && fence && !fence->IsErrorMaterial() && depthOnly && !depthOnly->IsErrorMaterial();
-                check(made, "a solid, an alpha-tested and a depth-only material");
+                const bool made = solid && fence && !fence->IsErrorMaterial() && depthOnly && !depthOnly->IsErrorMaterial() && counted && !counted->IsErrorMaterial();
+                check(made, "a solid, an alpha-tested, a depth-only and a counting material");
                 if (made) {
                     context.bind(*fence);
                     context.bind(*depthOnly);
+                    context.bind(*counted);
                     stack->settle(60000);
-                    Test test({executor, context, stack->services(), queries, toneMapping, *device, *solid, *fence, *depthOnly, propMaterials, backWidth, backHeight});
+                    Test test({executor, context, stack->services(), queries, toneMapping, *device, *solid, *fence, *depthOnly, *counted, propMaterials, backWidth, backHeight});
                     constexpr int kSmaa = 4, kMsaa4x = 2;     // sa12::AaMethod
                     struct CoverageCase {
                         const char* name;
@@ -1842,6 +1846,8 @@ int main(int argc, char** argv) {
                                                   {"SMAA", nullptr, false, kSmaa, 100, Test::Twist::None, true},
                                                   {"4x multisampling", nullptr, false, kMsaa4x, 100, Test::Twist::None, true},
                                                   {"render scale 67", nullptr, false, 0, 67, Test::Twist::None, true},
+                                                  {"pixels counted in the skybox", nullptr, false, 0, 100, Test::Twist::CountedInSky, true},
+                                                  {"pixels counted, 3 workers, 4x multisampling", parallel.get(), false, kMsaa4x, 100, Test::Twist::CountedInSky, true},
                                                   {"stencil in the skybox", nullptr, false, 0, 100, Test::Twist::StencilInSky, false},
                                                   {"skybox alone", nullptr, false, 0, 100, Test::Twist::SkyOnly, false},
                                                   {"depth not cleared between", nullptr, false, 0, 100, Test::Twist::NoClear, false}};
@@ -1855,11 +1861,16 @@ int main(int argc, char** argv) {
                         Sa12SampleGpuPasses(0, 1);
                         Sa12GpuPassTotals(&start);
                         const auto off = test.run(false, c.workers, c.twist);
+                        const std::vector<int> countsOff = test.counts();
                         for (int i = 0; i < 3; ++i) device->Present();
                         Sa12GpuPassTotals(&middle);
                         const Stats before = Stats::now();
                         const auto on = test.run(true, c.workers, c.twist);
                         const Stats after = Stats::now();
+                        if (c.twist == Test::Twist::CountedInSky)
+                            check(test.counts() == countsOff && std::count_if(countsOff.begin(), countsOff.end(), [](int n) { return n > 0; }) > 3,
+                                  (std::string("the pixels counted in the skybox are the same (") + c.name + ")").c_str(),
+                                  std::to_string(std::accumulate(countsOff.begin(), countsOff.end(), int64_t(0))) + " over the frames");
                         for (int i = 0; i < 3; ++i) device->Present();
                         Sa12GpuPassTotals(&end);
                         size_t bytes = 0, framesDiffer = 0;
@@ -1894,6 +1905,36 @@ int main(int argc, char** argv) {
                     device->Present();
                     const int skyValidation = Sa12DebugErrors(first, sizeof first);
                     check(skyValidation == 0, "D3D12 validation layer: no errors with the skybox's coverage", skyValidation ? first : "");
+                }
+            }
+
+            // 6k. vertices a dynamic mesh refers to instead of holding a copy (docs/skybox-coverage.md, "Displacement shadows").
+            std::printf("kept vertices\n");
+            {
+                using keptverticestest::Test;
+                // Drawn with the shadow decals' vertex; their own material shows nothing without a shadow texture.
+                Material* const plain = dict.find("vgui/white", "VGUI textures", false);
+                check(plain && !plain->IsErrorMaterial(), "a plain material");
+                if (plain && !plain->IsErrorMaterial()) {
+                    context.bind(*plain);
+                    stack->settle(60000);
+                    const Test test({executor, context, stack->services(), queries, toneMapping, *plain, backWidth, backHeight});
+                    const bool usable = test.usable();
+                    check(usable, "the vertices are the 32 bytes the shadow step writes");
+                    const std::pair<const char*, Test::Twist> cases[] = {{"whole batches", Test::Twist::None}, {"two locks a batch", Test::Twist::TwoLocks}, {"a range of the indices", Test::Twist::Range},
+                                                                         {"vertices rewritten after", Test::Twist::Rewritten}, {"drawn twice", Test::Twist::DrawnTwice}, {"a lock given up", Test::Twist::GivenUp}};
+                    for (const auto& [name, twist] : cases) {
+                        if (!usable) break;
+                        int none = 0, taken = 0;
+                        test.run(false, twist, none);    // pipelines
+                        const auto written = test.run(false, twist, none), kept = test.run(true, twist, taken);
+                        size_t drawn = 0;
+                        for (size_t i = 0; i + 4 <= written[0].size(); i += 4) drawn += std::memcmp(&written[0][i], &written[0][0], 4) != 0;
+                        check(written == kept && taken > 0 && none == 0, (std::string("the picture is the same with vertices kept: ") + name).c_str(), std::to_string(taken) + " blocks kept");
+                        check(drawn > 1000, (std::string("the batches are seen: ") + name).c_str(), std::to_string(drawn) + " pixels");
+                    }
+                    const int keptValidation = Sa12DebugErrors(first, sizeof first);
+                    check(keptValidation == 0, "D3D12 validation layer: no errors with vertices kept", keptValidation ? first : "");
                 }
             }
 

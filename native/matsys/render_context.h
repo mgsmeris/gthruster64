@@ -14,6 +14,7 @@
 
 #include "gmod/imatrendercontext.h"
 #include "immediate_context.h"
+#include "kept_vertices.h"
 #include "lightmaps.h"
 #include "material_proxies.h"
 #include "morph.h"
@@ -61,6 +62,8 @@ struct DynamicDraw {
     int vertexCount = 0, indexCount = 0;
     int vertexBytes = 0;                 // bytes per vertex of the recorded data
     const uint8_t* vertices = nullptr;
+    const KeptSpan* kept = nullptr;      // vertices that lie elsewhere (kept_vertices.h); `vertices` has nothing in their place
+    int keptCount = 0;
     const uint16_t* indices = nullptr;   // relative to the first vertex of the data
     IMesh* vertexOverride = nullptr;
     IMesh* indexOverride = nullptr;

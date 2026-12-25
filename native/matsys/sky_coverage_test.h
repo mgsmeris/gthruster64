@@ -31,6 +31,7 @@ struct Parts {
     Material& wall;         // solid world material
     Material& fence;        // alpha tested, lightmapped
     Material& depthOnly;    // writes depth and no colour
+    Material& counted;      // the game's for counting the pixels of a sprite: neither depth nor colour
     const std::vector<Material*>& props;
     int width, height;
 };
@@ -52,7 +53,7 @@ struct Stats {
 class Test {
 public:
     // What a frame does between the skybox and the main view, or in them, that may end the hold.
-    enum class Twist { None, StencilInSky, SkyOnly, NoClear };
+    enum class Twist { None, CountedInSky, StencilInSky, SkyOnly, NoClear };
     static constexpr int kFrames = 24;
     // The world's meshes reach the graphics card in the first frame, between its skybox and its main view: that ends the hold.
     static constexpr int kMaskedFrames = kFrames - 1;
@@ -78,23 +79,32 @@ public:
             worldMesh(context, parts_.wall, {{{{-60, 40, -120}, {-20, 40, -120}, {-20, -20, -120}, {-60, -20, -120}}}}),
             propMesh(context),
         };
+        const OcclusionQueryObjectHandle_t query = context.CreateOcclusionQueryObject();
         context.endFrame();
         context.finish();
         std::vector<std::vector<uint8_t>> frames;
+        counts_.clear();
         for (int frame = 0; frame < kFrames; ++frame) {
-            drawSky(context, meshes, frame, twist);
+            drawSky(context, meshes, frame, twist, query);
             if (twist != Twist::SkyOnly) drawMain(context, meshes, frame, twist);
             context.endFrame();
             context.finish();
             frames.emplace_back(static_cast<size_t>(parts_.width) * static_cast<size_t>(parts_.height) * 4);
             parts_.device.Present();
             parts_.context.readPixels(0, 0, parts_.width, parts_.height, frames.back().data());
+            if (twist != Twist::CountedInSky) continue;
+            context.OcclusionQuery_GetNumPixelsRendered(query);     // has the render thread take the result in
+            context.finish();
+            counts_.push_back(context.OcclusionQuery_GetNumPixelsRendered(query));
         }
         for (IMesh* mesh : meshes.all()) context.DestroyStaticMesh(mesh);
+        context.DestroyOcclusionQueryObject(query);
         context.finish();
         Sa12SetSkyCoverage(false);
         return frames;
     }
+    // The pixels counted in each frame of the last run with CountedInSky.
+    const std::vector<int>& counts() const { return counts_; }
 
 private:
     struct Drawn {
@@ -190,7 +200,7 @@ private:
         context.LoadIdentity();
     }
     // The 3D skybox: CSkyboxView's near and far plane, the eye scaled down, buildings all round and a faded pane among them.
-    void drawSky(QueuedRenderContext& context, const Meshes& meshes, int frame, Twist twist) const {
+    void drawSky(QueuedRenderContext& context, const Meshes& meshes, int frame, Twist twist, OcclusionQueryObjectHandle_t query) const {
         context.ClearColor4ub(60, 90, 200, 255);
         setView(context, frame, 1.0f / 16.0f, 2.0, 1.732050807569 * 32768.0);
         context.ClearBuffers(true, true, false);
@@ -199,6 +209,12 @@ private:
         drawProps(context, meshes.prop, 180, 400.0f, 24.0f);
         if (twist == Twist::StencilInSky) context.SetStencilEnable(false);
         drawFaded(context, meshes.far_);
+        if (twist == Twist::CountedInSky) {     // as the sun and sprites are, at the end of the skybox's view
+            context.BeginOcclusionQueryDrawing(query);
+            drawWorld(context, parts_.counted, meshes.far_);
+            drawWorld(context, parts_.counted, meshes.house);
+            context.EndOcclusionQueryDrawing(query);
+        }
     }
     void drawMain(QueuedRenderContext& context, const Meshes& meshes, int frame, Twist twist) const {
         setView(context, frame, 1.0f, 4.0, 8000.0);
@@ -214,6 +230,7 @@ private:
     }
 
     Parts parts_;
+    std::vector<int> counts_;
 };
 
 }   // namespace skycoveragetest

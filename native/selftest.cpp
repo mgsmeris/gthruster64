@@ -1160,6 +1160,43 @@ static float g_o[8] = { 0.25f, -0.5f, 1.0f / 3.0f, 2.5f, 10.0f, 1.0f / 7.0f, 300
 static uint16_t g_lastShadow;
 static void TexInfo(void*, float* o, uint16_t shadow) { memcpy(o, g_o, sizeof g_o); g_lastShadow = shadow; }
 static void* g_vt[0x108 / 8 + 1];
+
+// A mesh that takes kept vertices as the material system's does: it notes the blocks, and `Finish` writes the batch as the
+// render thread would, over what the builder wrote.
+struct KeptMesh
+{
+    unsigned char* memory = nullptr;
+    std::vector<g64ms::KeptSpan> spans;
+    int blocks = 0;
+    void Finish(std::vector<unsigned char>& batch)
+    {
+        std::vector<unsigned char> out(batch.size());
+        const int vertices = static_cast<int>(batch.size() / g64ms::kKeptMeshStride);
+        g64ms::CopyWithKeptVertices(out.data(), batch.data(), vertices, spans.data(), static_cast<int>(spans.size()));
+        memcpy(batch.data(), out.data(), size_t(vertices) * g64ms::kKeptMeshStride);
+    }
+};
+static KeptMesh g_mesh;
+static g64ms::KeptVertices* MakeKept(const g64ms::KeptVertex* v, int count)
+{
+    auto* copy = new g64ms::KeptVertex[size_t(count)];
+    memcpy(copy, v, size_t(count) * sizeof *v);
+    g_mesh.blocks++;
+    return new g64ms::KeptVertices{ 1, count, copy };
+}
+static void ReleaseKept(g64ms::KeptVertices* b)
+{
+    if (--b->users) return;
+    delete[] b->vertices;
+    delete b;
+    g_mesh.blocks--;
+}
+static bool TakeKept(g64ms::KeptVertices* b, void* destination)
+{
+    g_mesh.spans.push_back({ static_cast<int>((static_cast<unsigned char*>(destination) - g_mesh.memory) / g64ms::kKeptMeshStride), b });
+    return true;
+}
+static constexpr g64ms::KeptVerticesApi g_keptApi{ &MakeKept, &ReleaseKept, &TakeKept };
 static void** g_objVt = g_vt;          // the object: its first field is its vtable
 static void* g_obj = &g_objVt;
 }
@@ -1416,16 +1453,42 @@ static bool TestDispShadow()
     }
     expect(framesSame == 3, "a whole skybox frame through the cache equals the engine's (seen, cached, copied)");
     const double skyCachedWarm = skyTime(fastStep, false), skyCachedCold = skyTime(fastStep, true);
+
+    // The same frames with the mesh keeping the vertices: what the render thread writes, the indices and the builder must match.
+    unsigned char wantSkyMb[sizeof skyMb];
+    std::fill(skyVb.begin(), skyVb.end(), 0);
+    skyFrame(fastStep);
+    memcpy(wantSkyMb, skyMb, sizeof skyMb);
+    dispshadow::g_keptApi = &fakedisp::g_keptApi;
+    fakedisp::g_mesh.memory = skyVb.data();
+    int keptSame = 0;
+    const uint64_t keptBefore = dispshadow::g_keptDecals.load();
+    for (int frame = 0; frame < 3; frame++)
+    {
+        std::fill(skyVb.begin(), skyVb.end(), static_cast<unsigned char>(0)); std::fill(skyIb.begin(), skyIb.end(), static_cast<unsigned char>(0));
+        if (frame == 1) dispshadow::g_fragmentGeneration[7]++;       // one decal rebuilt: written by the builder between kept ones
+        fakedisp::g_mesh.spans.clear();
+        skyFrame(fastStep);
+        fakedisp::g_mesh.Finish(skyVb);
+        keptSame += skyVb == wantVb && skyIb == wantIb && !memcmp(wantSkyMb, skyMb, sizeof skyMb);
+    }
+    expect(keptSame == 3, "a skybox frame whose vertices the mesh keeps gives the same vertices, indices and builder");
+    expect(dispshadow::g_keptDecals.load() - keptBefore == 3 * SkyDecals - 1, "every decal but the rebuilt one is kept, not copied");
+    const auto keptStep = [](void* m, uint16_t d, int s) { if (!d) fakedisp::g_mesh.spans.clear(); return dispshadow::Fast(static_cast<char*>(m), d, s); };
+    const double skyKeptWarm = skyTime(keptStep, false), skyKeptCold = skyTime(keptStep, true);
+    fakedisp::g_mesh.spans.clear();
+    dispshadow::ClearCache();
+    expect(fakedisp::g_mesh.blocks == 0, "clearing the cache gives every block back");
+    dispshadow::g_keptApi = nullptr;
     dispshadow::g_cacheOn = false;
-    dispshadow::g_cache.clear();
     const double skyOrigWarm = skyTime(orig, false), skyOrigCold = skyTime(orig, true);
     const double skyFastWarm = skyTime(fastStep, false), skyFastCold = skyTime(fastStep, true);
     for (void* p : allocations) free(p);
 
     for (int k = 0; k < 3; k++) memcpy(en + g[k], &saved[k], 8);
     printf("displacement shadows: %s (%d/%d cases identical; %.0f ns -> %.0f ns per decal)\n", bad ? "FAILED" : "engine step and rewrite write the same bytes", same, cases, tOrig, tFast);
-    printf("  skybox frame (200 decals, 22,000 fragments, 66,000 vertices), ms warm / cold: engine %.3f / %.3f, rewrite %.3f / %.3f, cached %.3f / %.3f\n",
-           skyOrigWarm, skyOrigCold, skyFastWarm, skyFastCold, skyCachedWarm, skyCachedCold);
+    printf("  skybox frame (200 decals, 22,000 fragments, 66,000 vertices), ms warm / cold: engine %.3f / %.3f, rewrite %.3f / %.3f, cached %.3f / %.3f, kept %.3f / %.3f\n",
+           skyOrigWarm, skyOrigCold, skyFastWarm, skyFastCold, skyCachedWarm, skyCachedCold, skyKeptWarm, skyKeptCold);
     return bad == 0;
 }
 

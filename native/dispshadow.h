@@ -31,6 +31,10 @@
 // a generation per decal handle, so a decal whose fragments were rebuilt into the same handles
 // is still seen as changed. A decal is cached on its second unchanged draw, so shadows that move
 // every frame pay one compare and nothing else.
+//
+// Kept vertices. What was left of the time was that copy (docs/skybox-coverage.md, "Displacement shadows"). When our material system
+// draws the game, the locked mesh is its own, and the render thread copies the batch once more anyway: the mesh takes a pointer
+// to the decal's vertices instead (matsys/kept_vertices.h) and the render thread reads them there. The builder ends in the same state.
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
@@ -41,6 +45,7 @@
 #include <vector>
 
 #include "engine/patch.h"
+#include "matsys/kept_vertices.h"
 
 namespace dispshadow
 {
@@ -72,10 +77,11 @@ constexpr size_t ShadowVertexSize = 0x18;
 
 inline unsigned char* g_engine;
 
-// What the step was given since the game started: decals, their fragments, vertices, and the
-// decals answered from the cache. The game thread is the only writer, so each is a plain load and
-// store; the shadow report (gthruster64_dll.cpp) reads them and takes differences.
-inline std::atomic<uint64_t> g_decals{0}, g_fragments{0}, g_vertices{0}, g_cachedDecals{0};
+// What the step was given since the game started: decals, their fragments, vertices, the decals
+// answered from the cache, and of those the ones whose vertices were not copied. The game thread
+// is the only writer, so each is a plain load and store; the shadow report (gthruster64_dll.cpp)
+// reads them and takes differences.
+inline std::atomic<uint64_t> g_decals{0}, g_fragments{0}, g_vertices{0}, g_cachedDecals{0}, g_keptDecals{0};
 
 inline void Count(std::atomic<uint64_t>& total, uint64_t more)
 {
@@ -85,13 +91,7 @@ inline void Count(std::atomic<uint64_t>& total, uint64_t more)
 template <class T> inline T& At(void* p, size_t off) { return *reinterpret_cast<T*>(static_cast<char*>(p) + off); }
 
 // One finished vertex: the bytes the step writes for position, colour and texcoord 0.
-struct CachedVertex
-{
-    float position[3];
-    uint32_t colour;
-    float st[2];
-};
-static_assert(sizeof(CachedVertex) == 24, "one cached vertex is the three components back to back");
+using CachedVertex = g64ms::KeptVertex;
 
 // The decal's texture transform and fade as the shadow manager gives them, in registers.
 struct ShadeParams
@@ -119,7 +119,7 @@ inline CachedVertex ShadeVertex(const char* v, const ShadeParams& p)
     CachedVertex out;
     memcpy(out.position, v, 12);
     out.colour = static_cast<unsigned char>(_mm_cvttss_si32(f)) * 0x01010101u;   // the byte in all four
-    _mm_store_sd(reinterpret_cast<double*>(out.st), _mm_castps_pd(uv));
+    _mm_store_sd(reinterpret_cast<double*>(out.texture), _mm_castps_pd(uv));
     return out;
 }
 
@@ -139,7 +139,7 @@ public:
     {
         memcpy(m_pos, v.position, 12);
         memcpy(m_col, &v.colour, 4);
-        memcpy(m_tex, v.st, 8);
+        memcpy(m_tex, v.texture, 8);
         m_pos += m_posStride; m_col += m_colStride; m_tex += m_texStride;
         m_written++;
     }
@@ -152,15 +152,16 @@ public:
             for (const CachedVertex* end = v + count; v != end; ++v) Vertex(*v);
             return;
         }
-        char* out = m_pos;
-        for (const CachedVertex* end = v + count; v != end; ++v, out += PackedStride)
-        {
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_loadu_si128(reinterpret_cast<const __m128i*>(v)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + PackedTexture), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(v->st)));
-        }
-        const size_t bytes = count * PackedStride;
-        m_pos += bytes; m_col += bytes; m_tex += bytes;
-        m_written += static_cast<intptr_t>(count);
+        g64ms::WriteKeptVertices(m_pos, v, static_cast<int>(count));
+        PassPacked(count);
+    }
+
+    // Whether the mesh being built took the block for the next vertices (kept_vertices.h); they then count as written.
+    bool Keep(const g64ms::KeptVerticesApi& api, g64ms::KeptVertices& block)
+    {
+        if (!TakesPackedVertices() || !api.take(&block, m_pos)) return false;
+        PassPacked(static_cast<size_t>(block.count));
+        return true;
     }
 
     // A decal's cached triangles, numbered from vertex 0 there and from `first` here.
@@ -215,7 +216,13 @@ public:
 
 private:
     // Position, colour and texcoord 0 back to back in 32 bytes, and no other component in the vertex: its last 8 bytes are padding.
-    static constexpr int PackedStride = 32, PackedColour = 12, PackedTexture = 16;
+    static constexpr int PackedStride = g64ms::kKeptMeshStride, PackedColour = 12, PackedTexture = 16;
+    void PassPacked(size_t count)
+    {
+        const size_t bytes = count * PackedStride;
+        m_pos += bytes; m_col += bytes; m_tex += bytes;
+        m_written += static_cast<intptr_t>(count);
+    }
     bool TakesPackedVertices() const
     {
         if (m_posStride != PackedStride || m_colStride != PackedStride || m_texStride != PackedStride) return false;
@@ -244,6 +251,8 @@ inline int VerticesWritten(int fragmentVertices) { return (fragmentVertices > 2 
 // Bumped by the stub at the engine's fragment allocation, once per fragment, indexed by decal handle.
 inline uint32_t g_fragmentGeneration[65536];
 inline bool g_cacheOn;   // set while the allocation is hooked; game thread only
+inline const g64ms::KeptVerticesApi* g_keptApi;   // null: vertices are copied
+constexpr size_t FewestKept = 64;                 // vertices; fewer are copied sooner than handed over
 
 struct DecalCache
 {
@@ -252,11 +261,25 @@ struct DecalCache
     uint32_t generation = 0;
     float shadeInfo[8] = {};
     std::vector<CachedVertex> vertices;
+    g64ms::KeptVertices* kept = nullptr;    // the same vertices for the mesh to keep, made when first drawn from the cache
     std::vector<uint16_t> indices;   // of the fragments' triangles, the decal's first vertex being 0
     int fragments = 0;
     int vertexNumbers = 0;           // what the decal moves the next one's first vertex by: the sum of the fragments' counts
 };
 inline std::vector<DecalCache> g_cache;
+
+// The mesh and the draws in flight may still use the block; it goes with the last of them.
+inline void DropKept(DecalCache& c)
+{
+    if (c.kept) g_keptApi->release(c.kept);
+    c.kept = nullptr;
+}
+inline void ClearCache()
+{
+    for (DecalCache& c : g_cache) DropKept(c);
+    g_cache.clear();
+    g_cache.shrink_to_fit();
+}
 
 inline bool CacheMatches(const DecalCache& c, uint16_t decal, uint16_t shadow, uint16_t firstFragment, const float* info)
 {
@@ -266,6 +289,7 @@ inline bool CacheMatches(const DecalCache& c, uint16_t decal, uint16_t shadow, u
 
 inline void BuildCache(DecalCache& c, uint16_t frag, const ShadeParams& p)
 {
+    DropKept(c);
     c.vertices.clear();
     c.indices.clear();
     c.fragments = 0;
@@ -286,10 +310,12 @@ inline void BuildCache(DecalCache& c, uint16_t frag, const ShadeParams& p)
     c.built = true;
 }
 
-inline int EmitCache(char* mb, const DecalCache& c, int first)
+inline int EmitCache(char* mb, DecalCache& c, int first)
 {
     BuilderWriter out(mb);
-    out.Vertices(c.vertices.data(), c.vertices.size());
+    if (g_keptApi && !c.kept && c.vertices.size() >= FewestKept) c.kept = g_keptApi->make(c.vertices.data(), static_cast<int>(c.vertices.size()));
+    if (c.kept && out.Keep(*g_keptApi, *c.kept)) Count(g_keptDecals, 1);
+    else out.Vertices(c.vertices.data(), c.vertices.size());
     out.Triangles(c.indices.data(), static_cast<int>(c.indices.size()), first);
     out.Finish();
     Count(g_decals, 1);
@@ -301,7 +327,7 @@ inline int EmitCache(char* mb, const DecalCache& c, int first)
 
 // The cached answer for the decal, or nullptr when it has to be generated. Seeing a decal records
 // what it was made from; the second draw with the same inputs fills the cache.
-inline const DecalCache* CachedDecal(uint16_t decal, uint16_t shadow, uint16_t frag, const float* info, const ShadeParams& p)
+inline DecalCache* CachedDecal(uint16_t decal, uint16_t shadow, uint16_t frag, const float* info, const ShadeParams& p)
 {
     if (decal >= g_cache.size()) g_cache.resize((std::max)(size_t(decal) + 1, g_cache.size() * 2));
     DecalCache& c = g_cache[decal];
@@ -335,7 +361,7 @@ inline int Fast(char* mb, uint16_t decal, int first)
 
     const ShadeParams p = MakeShadeParams(o, *reinterpret_cast<const float*>(en + Rva255));
     if (g_cacheOn)
-        if (const DecalCache* c = CachedDecal(decal, shadow, frag, o, p)) return EmitCache(mb, *c, first);
+        if (DecalCache* c = CachedDecal(decal, shadow, frag, o, p)) return EmitCache(mb, *c, first);
 
     BuilderWriter out(mb);
     uint64_t fragments = 0;
@@ -455,8 +481,8 @@ inline bool HookCache(unsigned char* engine, unsigned char* mem)
 inline const char* UnhookCache(unsigned char* engine)
 {
     g_cacheOn = false;
-    g_cache.clear();
-    g_cache.shrink_to_fit();
+    ClearCache();
+    g_keptApi = nullptr;
     const enginepatch::Rel32Instruction jmp = enginepatch::Rel32(0xE9, engine + RvaFragmentAlloc, g_cacheStub);
     return enginepatch::RestoreWhy(enginepatch::RestoreCode(engine + RvaFragmentAlloc, jmp.bytes, FragmentAllocCode, FragmentAllocMoved),
                                    "the fragment allocation's entry was rewritten by another module since");

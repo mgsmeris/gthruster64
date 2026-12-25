@@ -15,6 +15,7 @@
 
 #include "batch_memory.h"
 #include "gmod/imatrendercontext.h"
+#include "kept_vertices.h"
 
 namespace occlusion::software {
 struct MeshPositions;
@@ -24,9 +25,14 @@ namespace g64ms {
 
 class QueuedRenderContext;
 
+// The functions G64RenderKeptVertices hands out, for the meshes below.
+const KeptVerticesApi& KeptVerticesOfMeshes();
+void ReleaseKeptVertices(KeptVertices* block);
+
 class QueuedMesh final : public IMesh {
 public:
     QueuedMesh(QueuedRenderContext& owner, VertexFormat_t format, bool dynamic);
+    ~QueuedMesh();
 
     // ---- what the context does with it
     // The dynamic mesh for the next draw: the format the game asked for (0: the material's own), the format the vertices
@@ -48,6 +54,12 @@ public:
     // A dynamic mesh's: the recording buffer `serial` points into its vertices or indices, which stay as they are until it was executed.
     void keepVertices(FrameBuffer& buffer, uint64_t serial) { batchVertices_.keepFor(buffer, serial); }
     void keepIndices(FrameBuffer& buffer, uint64_t serial) { batchIndices_.keepFor(buffer, serial); }
+    // The dynamic mesh the game writes now, for vertices that stay with their owner (kept_vertices.h): whether it takes the block for
+    // the bytes at `destination`. The batch's vertexData() has no such vertices; whoever reads it asks for keptVertices() too.
+    static bool takeKept(KeptVertices& block, const void* destination);
+    const std::vector<KeptSpan>& keptVertices() const { return kept_; }
+    // Writes them into the batch after all, for a reader or writer that needs the plain bytes.
+    void writeKept();
     // A copy of a static mesh's vertex positions, made when first asked for and again after the mesh was written (the occluders of
     // software_occlusion.h, whose workers read it while the game goes on). Null for a mesh without positions.
     std::shared_ptr<const occlusion::software::MeshPositions> positions();
@@ -108,6 +120,10 @@ private:
     void setFormat(VertexFormat_t format);
     int maxVertices() const;
     void newBatch();
+    // The next vertices are a new batch's.
+    void startVertices();
+    // The batch no longer refers to kept vertices from `firstVertex` on.
+    void forgetKept(int firstVertex);
     // Sends the part of a static mesh written since the lock to the render thread.
     void uploadStatic(int firstVertex, int vertexCount, int firstIndex, int indexCount, bool modify);
     uint16_t* indexLock(int count, int first, IndexDesc_t& desc);
@@ -127,6 +143,9 @@ private:
     BatchMemory batchIndices_;
     int vertexCount_ = 0, indexCount_ = 0;
     int lockFirstVertex_ = 0, lockFirstIndex_ = 0;
+    int lockVertexCount_ = 0;
+    static inline QueuedMesh* writing_ = nullptr;   // the dynamic mesh between LockMesh and UnlockMesh; the game thread's
+    std::vector<KeptSpan> kept_;                    // in ascending order
     bool lockedVertices_ = false, lockedIndices_ = false;
     bool drawn_ = true;
     uint32_t dataVersion_ = 0;

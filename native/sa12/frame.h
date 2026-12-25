@@ -165,13 +165,15 @@ public:
         List();
         EndMarks();
         list->Close(); open = false;
-        if (heldLists.Begin(dev.Get(), alloc[slot].Get(), list, owner)) { fenceValue++; return true; }
+        if (heldLists.Begin(dev.Get(), alloc[slot].Get(), list, owner)) { heldFrom = ++fenceValue; return true; }
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
         queue->Signal(fence.Get(), ++fenceValue);
         return false;
     }
     bool Holding() const { return heldLists.Active(); }
+    // Whether the work that signals `value` (Pending() when it was recorded) has gone to the GPU.
+    bool Submitted(uint64_t value) const { return value <= fenceValue && !(Holding() && value >= heldFrom); }
     // The held lists go to the GPU; the open one, if any, goes on. Whatever needs work submitted, or reads what the held lists
     // drew, comes through here first. `why`: for the owner's report.
     void EndHold(const char* why)
@@ -415,6 +417,7 @@ public:
 
 private:
     HeldLists heldLists;
+    uint64_t heldFrom = 0;      // the first fence value that waits with them
     // SubmitWith while submissions are held. False: the hold has ended instead, what was open before is submitted, and the
     // workers' lists go as they would without it.
     bool HoldRun(ComPtr<ID3D12GraphicsCommandList>* const* lists, PassRecorder* const* listMarks, UINT count)

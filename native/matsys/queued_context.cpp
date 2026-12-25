@@ -1048,6 +1048,7 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
                 if (staticMeshes_.count(ours)) command->vertexOverride = ours;
                 else draw.vertexOverride = vertexOverride;
             } else if (ownVertices) {
+                mesh.writeKept();
                 mesh.keepVertices(buffer, serial);
                 draw.vertices = mesh.vertexData() + static_cast<size_t>(low) * mesh.vertexBytes();
                 draw.vertexCount = high - low + 1;
@@ -1076,6 +1077,16 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
         mesh.keepVertices(buffer, serial);
         draw.vertices = mesh.vertexData();
         draw.vertexCount = mesh.pendingVertices();
+        if (const std::vector<KeptSpan>& kept = mesh.keptVertices(); !kept.empty()) {
+            auto* spans = static_cast<KeptSpan*>(buffer.allocateData(kept.size() * sizeof(KeptSpan)));
+            std::copy(kept.begin(), kept.end(), spans);
+            draw.kept = spans;
+            draw.keptCount = static_cast<int>(kept.size());
+            for (const KeptSpan& span : kept) {
+                ++span.block->users;
+                buffer.retain(span.block, [](void* block) { ReleaseKeptVertices(static_cast<KeptVertices*>(block)); });
+            }
+        }
     }
     if (IMesh* override = mesh.indexOverride()) {
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
@@ -1107,6 +1118,7 @@ void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int 
     if (flexMesh && flexMesh == flexMesh_.get()) {
         FrameBuffer& buffer = queue_.recording();
         auto* upload = buffer.append<FlexUploadCommand>(&runFlexUpload);
+        flexMesh_->writeKept();
         flexMesh_->keepVertices(buffer, queue_.bufferSerial());
         *upload = {&mesh, flexMesh_.get(), flexMesh_->vertexData(), flexMesh_->pendingVertices(), flexMesh_->vertexBytes(), vertexOffset};
         return;

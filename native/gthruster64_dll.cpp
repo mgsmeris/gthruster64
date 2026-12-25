@@ -2353,6 +2353,12 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     if (why) { Log("displacement shadows: vertices not cached (%s)", why); return; }
     g_dispShadowCacheOn = true;
     Log("displacement shadows: finished vertices kept per decal until its fragments or shadow change");
+
+    if (!OptionOn("disp_shadows_kept")) return;
+    const HMODULE renderer = GetModuleHandleW(L"g64render.dll");
+    const auto kept = renderer ? reinterpret_cast<g64ms::KeptVerticesFn>(GetProcAddress(renderer, g64ms::kKeptVerticesExport)) : nullptr;
+    dispshadow::g_keptApi = kept ? kept() : nullptr;
+    Log("displacement shadows: %s", dispshadow::g_keptApi ? "the mesh refers to the kept vertices, the render thread copies them" : "vertices copied into the mesh (the game's own material system draws)");
 }
 
 // Glyph lookups (glyphlookup.h): cached character widths and glyphs answered without the stock per-character tree searches.
@@ -2933,14 +2939,14 @@ static void LogShadowStat()
     double ms = t * 1000.0 / f.QuadPart, maxMs = mt * 1000.0 / f.QuadPart;
     Log("shadows: %llu draws (%llu with work), %.2f ms total, %.3f ms per draw, worst %.2f ms; %.1f decals and %.1f sort orders per busy draw, most decals %llu",
         c, busy, ms, ms / c, maxMs, busy ? double(d) / busy : 0.0, busy ? double(l) / busy : 0.0, md);
-    static uint64_t seenSteps, seenFragments, seenVertices, seenCached;
+    static uint64_t seenSteps, seenFragments, seenVertices, seenCached, seenKept;
     const uint64_t allSteps = dispshadow::g_decals.load(), allFragments = dispshadow::g_fragments.load(), allVertices = dispshadow::g_vertices.load();
-    const uint64_t allCached = dispshadow::g_cachedDecals.load();
-    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices, cached = allCached - seenCached;
-    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices; seenCached = allCached;
+    const uint64_t allCached = dispshadow::g_cachedDecals.load(), allKept = dispshadow::g_keptDecals.load();
+    const uint64_t steps = allSteps - seenSteps, fragments = allFragments - seenFragments, vertices = allVertices - seenVertices, cached = allCached - seenCached, kept = allKept - seenKept;
+    seenSteps = allSteps; seenFragments = allFragments; seenVertices = allVertices; seenCached = allCached; seenKept = allKept;
     if (steps)
-        Log("displacement shadows: %llu decals (%.1f per busy draw, %.1f%% from the vertex cache), %.1f fragments and %.1f vertices per decal", steps,
-            busy ? double(steps) / busy : 0.0, 100.0 * double(cached) / steps, double(fragments) / steps, double(vertices) / steps);
+        Log("displacement shadows: %llu decals (%.1f per busy draw, %.1f%% from the vertex cache, %.1f%% without a copy), %.1f fragments and %.1f vertices per decal", steps,
+            busy ? double(steps) / busy : 0.0, 100.0 * double(cached) / steps, 100.0 * double(kept) / steps, double(fragments) / steps, double(vertices) / steps);
 }
 
 // The ConVar UpdateNewEffects (client 298FC0) reads at 299298 to choose serial or parallel

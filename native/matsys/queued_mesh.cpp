@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 
 #include "../render/software_occluders.h"
 #include "queued_context.h"
@@ -16,11 +17,37 @@ uint16_t* scratchIndices() {
     return scratch;
 }
 
+// A block and its vertices are one allocation.
+KeptVertices* MakeKeptVertices(const KeptVertex* vertices, int count) {
+    if (!vertices || count <= 0) return nullptr;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(KeptVertex);
+    auto* block = static_cast<KeptVertices*>(::operator new(sizeof(KeptVertices) + bytes));
+    auto* copy = reinterpret_cast<KeptVertex*>(block + 1);
+    std::memcpy(copy, vertices, bytes);
+    return new (block) KeptVertices{1, count, copy};
+}
+
+bool TakeKeptVertices(KeptVertices* block, void* destination) { return QueuedMesh::takeKept(*block, destination); }
+
 }   // namespace
+
+void ReleaseKeptVertices(KeptVertices* block) {
+    if (--block->users == 0) ::operator delete(block);
+}
+
+const KeptVerticesApi& KeptVerticesOfMeshes() {
+    static constexpr KeptVerticesApi api{&MakeKeptVertices, &ReleaseKeptVertices, &TakeKeptVertices};
+    return api;
+}
 
 QueuedMesh::QueuedMesh(QueuedRenderContext& owner, VertexFormat_t format, bool dynamic)
     : owner_(owner), dynamic_(dynamic), batchVertices_(owner.batchPages_), batchIndices_(owner.batchPages_) {
     setFormat(format);
+}
+
+QueuedMesh::~QueuedMesh() {
+    forgetKept(0);
+    if (writing_ == this) writing_ = nullptr;
 }
 
 void QueuedMesh::setFormat(VertexFormat_t format) {
@@ -35,6 +62,7 @@ void QueuedMesh::setFormat(VertexFormat_t format) {
 }
 
 void QueuedMesh::BeginCastBuffer(VertexFormat_t format) {
+    writeKept();
     if (dynamic_) batchVertices_.detach();   // vertices of another size can start inside the ones already drawn
     setFormat(format);
 }
@@ -57,9 +85,14 @@ int QueuedMesh::maxVertices() const {
 
 int QueuedMesh::GetRoomRemaining() const { return dynamic_ ? maxVertices() - vertexCount_ : 0; }
 
+void QueuedMesh::startVertices() {
+    forgetKept(0);
+    batchVertices_.startNext();
+}
+
 void QueuedMesh::newBatch() {
     ++dataVersion_;
-    batchVertices_.startNext();
+    startVertices();
     batchIndices_.startNext();
     vertexCount_ = 0;
     indexCount_ = 0;
@@ -75,7 +108,7 @@ void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, I
     setFormat(vertexOverride ? vertexOverride->GetVertexFormat() : layout);
     if (ownIndices) {
         // The shader API's mesh keeps its indices when it is its own index override (a batch over indices the game wrote into it).
-        batchVertices_.startNext();
+        startVertices();
         vertexCount_ = 0;
         drawn_ = false;
     } else {
@@ -114,17 +147,19 @@ bool QueuedMesh::Lock(int vertexCount, bool append, VertexDesc_t& desc) {
         return false;
     }
     if (dynamic_ && vertexCount_ + vertexCount > maxVertices()) {
-        batchVertices_.startNext();
+        startVertices();
         batchIndices_.startNext();
         vertexCount_ = 0;
         indexCount_ = 0;
     }
     const int first = dynamic_ || append ? vertexCount_ : 0;
+    forgetKept(first);   // of a lock that was given up
     uint8_t* vertices = reserveVertices(static_cast<size_t>(first + vertexCount) * stride_);
     sa12::ComputeVertexDesc(vertices + static_cast<size_t>(first) * stride_, format_, desc);
     desc.m_nFirstVertex = first;
     desc.m_nOffset = static_cast<uint32_t>(first * stride_);
     lockFirstVertex_ = first;
+    lockVertexCount_ = vertexCount;
     lockedVertices_ = true;
     return true;
 }
@@ -134,6 +169,36 @@ void QueuedMesh::Unlock(int vertexCount, VertexDesc_t&) {
     lockedVertices_ = false;
     vertexCount_ = (std::max)(vertexCount_, lockFirstVertex_ + (std::max)(vertexCount, 0));
     if (dynamic_) batchVertices_.written(static_cast<size_t>(vertexCount_) * stride_);
+}
+
+// ---- vertices that stay with their owner
+
+bool QueuedMesh::takeKept(KeptVertices& block, const void* destination) {
+    QueuedMesh* mesh = writing_;
+    if (!mesh || !mesh->lockedVertices_ || mesh->stride_ != kKeptMeshStride || block.count <= 0) return false;
+    const auto at = reinterpret_cast<uintptr_t>(destination), base = reinterpret_cast<uintptr_t>(mesh->vertexData());
+    const uintptr_t begin = base + static_cast<size_t>(mesh->lockFirstVertex_) * kKeptMeshStride;
+    const uintptr_t end = begin + static_cast<size_t>(mesh->lockVertexCount_) * kKeptMeshStride;
+    if (at < begin || at >= end || (at - base) % kKeptMeshStride || (end - at) / kKeptMeshStride < static_cast<size_t>(block.count)) return false;
+    const int first = static_cast<int>((at - base) / kKeptMeshStride);
+    // Spans are written front to back: vertices behind the last one, or the memory is used plainly.
+    if (!mesh->kept_.empty() && first < mesh->kept_.back().firstVertex + mesh->kept_.back().block->count) {
+        mesh->writeKept();
+        return false;
+    }
+    ++block.users;
+    mesh->kept_.push_back({first, &block});
+    return true;
+}
+
+void QueuedMesh::forgetKept(int firstVertex) {
+    for (; !kept_.empty() && kept_.back().firstVertex >= firstVertex; kept_.pop_back()) ReleaseKeptVertices(kept_.back().block);
+}
+
+void QueuedMesh::writeKept() {
+    uint8_t* vertices = kept_.empty() ? nullptr : reserveVertices(0);
+    for (const KeptSpan& span : kept_) WriteKeptVertices(vertices + static_cast<size_t>(span.firstVertex) * kKeptMeshStride, span.block->vertices, span.block->count);
+    forgetKept(0);
 }
 
 // ---- indices
@@ -207,9 +272,11 @@ void QueuedMesh::LockMesh(int vertexCount, int indexCount, MeshDesc_t& desc) {
         static_cast<IndexDesc_t&>(desc).m_nOffset = 0;
     }
     if (!dynamic_) lockFirstVertex_ = 0, lockFirstIndex_ = 0;
+    writing_ = dynamic_ ? this : nullptr;
 }
 
 void QueuedMesh::UnlockMesh(int vertexCount, int indexCount, MeshDesc_t& desc) {
+    writing_ = nullptr;
     const int firstVertex = lockFirstVertex_;
     const int firstIndex = lockFirstIndex_;
     Unlock(vertexCount, static_cast<VertexDesc_t&>(desc));
@@ -223,6 +290,7 @@ void QueuedMesh::ModifyBegin(int firstVertex, int vertexCount, int firstIndex, i
 
 void QueuedMesh::ModifyBeginEx(bool readOnly, int firstVertex, int vertexCount, int firstIndex, int indexCount, MeshDesc_t& desc) {
     ++dataVersion_;
+    writeKept();
     if (dynamic_ && !readOnly) {
         batchVertices_.detach();
         batchIndices_.detach();

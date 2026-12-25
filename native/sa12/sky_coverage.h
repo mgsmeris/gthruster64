@@ -12,7 +12,10 @@
 // blended or colourless depth write), its whole area is taken out of the cover again, in a second round at the far plane's depth.
 // What the skybox would have left in a covered pixel can so be seen only by something that reads the picture or the depth buffer
 // before the covering draw: each of those ends the hold, with the draws taken until then. The hold ends with none, and the frame is
-// drawn as ever, when a draw before the clear uses the stencil, counts pixels or lends the depth buffer to another target.
+// drawn as ever, when a draw before the clear uses the stencil or lends the depth buffer to another target.
+//
+// The game counts the pixels of sprites and of the sun against the skybox's depth, at the end of its view. The area of each draw that
+// is counted is taken out of the cover as well: there the skybox is drawn whole, and the count is what it would be.
 //
 // Destination alpha is part of the pixel: once a draw of the skybox writes it, only draws that write it too overwrite a pixel.
 //
@@ -36,7 +39,8 @@ enum CoverageTraits : uint8_t
     CoverageSceneDepth = 2,     // its depth buffer is the depth target
     CoverageSkyView = 4,        // the 3D skybox's projection
     CoverageWorldPlace = 8,     // the identity model matrix, and no static prop
-    CoverageModel = 16          // a static prop or a skinned mesh: the world is drawn
+    CoverageModel = 16,         // a static prop or a skinned mesh: the world is drawn
+    CoverageCounted = 32        // an occlusion query counts its pixels
 };
 
 // Whether a pixel shader can discard: its Shader Model 5 bytecode has the instruction. True when the code cannot be read.
@@ -136,6 +140,7 @@ public:
             draws.push_back(d);
         }
         dsv = slice.draws.empty() ? dsv : slice.dsv;
+        hasCover = hasCover || slice.hasCover;
         endWhy = slice.endWhy ? slice.endWhy : draws.size() >= MostDraws ? "enough draws" : nullptr;
     }
     // The hold is to end, for this reason.
@@ -151,7 +156,7 @@ public:
         else if (stencil && (traits & CoverageSceneDepth)) End("the skybox uses the stencil");
     }
     bool SkyWritesAlpha() const { return skyWritesAlpha; }
-    bool HasDraws() const { return !draws.empty(); }
+    bool HasCover() const { return hasCover; }
     bool Full() const { return draws.size() >= MostDraws; }
     void End(const char* why) { if (!endWhy) endWhy = why; }
     template <class PrimList>
@@ -162,6 +167,7 @@ public:
         d.firstPrim = uint32_t(ranges.size()); d.primCount = uint32_t(n);
         for (int i = 0; i < n; i++) ranges.push_back({ uint32_t(lists[i].m_FirstIndex), uint32_t((std::max)(int(lists[i].m_NumIndices), 0)) });
         dsv = depth;
+        hasCover = hasCover || d.covers;
         draws.push_back(d);
     }
 
@@ -185,7 +191,7 @@ private:
     Frame* frame = nullptr;
     ID3D12RootSignature* root = nullptr;
     Phase phase = Phase::Done;
-    bool skyDrawn = false, skyWritesAlpha = false;
+    bool skyDrawn = false, skyWritesAlpha = false, hasCover = false;
     const char* endWhy = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
     std::vector<Draw> draws;
@@ -198,7 +204,7 @@ private:
     void Clear()
     {
         draws.clear(); ranges.clear();
-        skyDrawn = skyWritesAlpha = false;
+        skyDrawn = skyWritesAlpha = hasCover = false;
         endWhy = nullptr;
     }
 
@@ -214,9 +220,7 @@ private:
     {
         phase = Phase::Done;
         lastWhy = why;
-        bool any = false;
-        for (const Draw& d : draws) any = any || d.covers;
-        if (!any || !OpenList()) return nullptr;
+        if (!hasCover || !OpenList()) return nullptr;
         ID3D12GraphicsCommandList* l = list.Get();
         marks.Open(frame->timer, l);
         marks.Enter(l, GpuPass::SkyCoverage);
