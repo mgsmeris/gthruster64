@@ -208,10 +208,13 @@ static HANDLE StartGame(const std::wstring& exe, const std::vector<std::wstring>
 // with the launcher's own (normal) rights; it exits with the game, so it is not waited for.
 static void StartCompanion(DWORD pid)
 {
-    if (!OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")))) return;
+    const bool overlay = OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")));
+    bool sessions = false;
+    for (auto& o : ReadOptions(Join(g_root, L"gthruster-options.txt"))) sessions |= o.key == "session_recording" && o.on;
+    if (!overlay && !sessions) return;
     std::wstring tool = Join(g_root, kTool);
     if (!Exists(tool)) { Log("overlay: %s not found", Narrow(tool).c_str()); return; }
-    std::wstring cmd = CompanionCommand(tool, pid);
+    std::wstring cmd = CompanionCommand(tool, pid, overlay);
     STARTUPINFOW si{ sizeof si };
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(tool.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, g_root.c_str(), &si, &pi))
@@ -221,7 +224,7 @@ static void StartCompanion(DWORD pid)
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    Log("overlay started");
+    Log(overlay ? "overlay started" : "session reports: written when the game ends");
 }
 
 // ---------------------------------------------------------------- updates

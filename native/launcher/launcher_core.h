@@ -689,6 +689,7 @@ inline const std::vector<Feature>& Features()
         { "prop_pass", {}, L"Faster static props", L"no work for props hidden behind buildings", Group::Game, true },
         { "model_refresh", {}, L"Lighter addon mounts", L"only models that changed are reloaded; untested", Group::Game, false },
 
+        { "session_recording", {}, L"Record sessions", L"a report of what was slow; F9 marks a bad moment", Group::Reports, true },
         { "diag_jit", { "diag_file_opens", "shadow_stats", "long_frame_stacks" }, L"Extra log reports", L"JIT, file and shadow statistics; slows the game", Group::Reports, false },
     };
     return list;
@@ -827,9 +828,10 @@ inline bool OverlayEnabled(const std::vector<Option>& cfg)
     for (auto& o : cfg) if (o.key == "overlay") return o.on;
     return true;
 }
-// What the launcher starts next to the game: the overlay and F10 benchmarks for that process.
-inline std::wstring CompanionCommand(const std::wstring& tool, unsigned long pid)
+// What the launcher starts next to the game: the overlay and F10 benchmarks for that process, and afterwards the reports of its
+// recorded sessions; without the overlay only those.
+inline std::wstring CompanionCommand(const std::wstring& tool, unsigned long pid, bool overlay)
 {
-    return QuoteArg(tool) + L" companion --pid " + std::to_wstring(pid);
+    return QuoteArg(tool) + L" companion --pid " + std::to_wstring(pid) + (overlay ? L"" : L" --no-overlay");
 }
 }  // namespace gtl

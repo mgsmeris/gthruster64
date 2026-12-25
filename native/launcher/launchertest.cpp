@@ -280,8 +280,9 @@ int main()
         WriteOptions(f, { { "overlay", true } });
         ReadAll(f, t);
         Check(OverlayEnabled(ReadOptions(f)) && t.find("overlay=1\n") != std::string::npos && t.find("overlay=0") == std::string::npos, "overlay: switched back on in place", t);
-        Check(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321) == L"\"C:\\Steam dir\\gthruster64\\gthruster64.exe\" companion --pid 4321",
-              "overlay: the companion command line", Narrow(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321)));
+        Check(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321, true) == L"\"C:\\Steam dir\\gthruster64\\gthruster64.exe\" companion --pid 4321",
+              "overlay: the companion command line", Narrow(CompanionCommand(L"C:\\Steam dir\\gthruster64\\gthruster64.exe", 4321, true)));
+        Check(CompanionCommand(L"gthruster64.exe", 4321, false).ends_with(L" companion --pid 4321 --no-overlay"), "overlay off: the companion only writes the session reports");
     }
 
     // ---- a release with the shared DLLs: --install-to puts g64stream.dll and g64render.dll into gthruster64\bin\win64, the
