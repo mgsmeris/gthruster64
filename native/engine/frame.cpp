@@ -85,6 +85,7 @@ alignas(FrameJobs) unsigned char g_jobsStorage[sizeof(FrameJobs)];
 alignas(IdleWindow) unsigned char g_idleStorage[sizeof(IdleWindow)];
 alignas(FrameLoop) unsigned char g_loopStorage[sizeof(FrameLoop)];
 HANDLE g_timer;
+void (*g_limiterObserver)(bool begins);    // game thread
 uint64_t g_engineFrames;                   // frames left to the engine's own function
 std::atomic<unsigned long> g_frameThread;  // the Windows id of the thread that runs CEngine::Frame
 
@@ -137,6 +138,8 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
     if (c.inProfiledScope) c.profileExit(c.profile);
     g_pacer->RenderDone(frame - 1);
 }
+
+void StagesLimiterWait(void*, bool begins) { if (g_limiterObserver) g_limiterObserver(begins); }
 
 // The hook's target, for every call of CEngine::Frame. The dedicated server keeps its own limiter.
 void EngineFrame(void* engine)
@@ -193,7 +196,7 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
     g_calls.profile = *reinterpret_cast<void**>(engine + RvaProfile);
 
     if (!g_timer) g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    const Stages stages{ nullptr, StagesNow, StagesFrameDue, StagesNegativeFrameTime, StagesBeginFrame, StagesRunStages };
+    const Stages stages{ nullptr, StagesNow, StagesFrameDue, StagesNegativeFrameTime, StagesBeginFrame, StagesRunStages, StagesLimiterWait };
     g_pacer = new (g_pacerStorage) Pacer();      // a fresh one: Remove closed the last
     g_jobs = new (g_jobsStorage) FrameJobs(*core);
     g_idle = new (g_idleStorage) IdleWindow(*core, idle, SleepMs);
@@ -236,6 +239,8 @@ Stats ReadStats()
     if (!g_pacer) return { 0, 0, 0, 0, g_engineFrames };
     return { g_pacer->Started(), g_idle->Waits(), g_idle->Offers(), g_pacer->Stalls(), g_engineFrames };
 }
+
+void SetLimiterObserver(void (*wait)(bool begins)) { g_limiterObserver = wait; }
 
 IdleWindow* Idle() { return g_site ? g_idle : nullptr; }
 }

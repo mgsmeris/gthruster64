@@ -53,7 +53,9 @@ struct Node   // 128 bytes, in page-aligned memory
     uint64_t ticks;        // time and calls in frame `frame`
     uint32_t frame, calls;
     int depth;             // direct recursion
-    char pad[12];
+    uint8_t stage, counted;   // from Observer::classify
+    char pad[2];
+    Node* usedBefore;      // the scopes of frame `frame` in the order of their first use, last one first
     // second cache line: used when the node is first used in a frame, and by the reports
     uint64_t prevTicks;
     uint64_t totalTicks, totalCalls;
@@ -95,6 +97,18 @@ inline unsigned char g_orig[3][8];
 alignas(64) inline std::atomic<uint64_t> g_published;   // written by the game thread
 alignas(64) inline std::atomic<uint64_t> g_read;        // written by whoever holds g_lock
 
+// Who wants every frame as it ends (session/recorder.h). Set before Install, kept until Uninstall.
+struct Observer
+{
+    // Worker, under g_lock: a scope seen for the first time inside a scope of stage `around`.
+    void (*classify)(const char* name, uint8_t around, uint8_t& stage, uint8_t& counted);
+    // Worker, under g_lock: frame `number` (1 is the first after Install) took `ticks`; its scopes follow Node::usedBefore.
+    void (*tree)(uint32_t number, uint64_t ticks, const Node* lastUsed);
+    // Game thread: frame `number` ended at `time` (__rdtsc).
+    void (*mark)(uint32_t number, uint64_t time);
+};
+inline Observer g_observer;
+
 // ---- the tree: under g_lock --------------------------------------------------------------
 constexpr uint32_t MaxNodes = 16384, HashSize = 65536;
 inline SRWLOCK g_lock = SRWLOCK_INIT;
@@ -103,6 +117,7 @@ inline uint32_t g_count;
 struct Slot { const Node* parent; Node* node; };
 inline Slot* g_hash;
 inline Node* g_cur;
+inline Node* g_lastUsed;       // the frame's scope used first last (Node::usedBefore)
 inline uint32_t g_frame;       // frame being read
 
 template <class T> inline T& At(char* p, size_t off) { return *reinterpret_cast<T*>(p + off); }
@@ -114,6 +129,7 @@ inline void Roll(Node* n)
     n->prevTicks = n->ticks; n->prevCalls = n->calls; n->prevFrame = n->frame;
     n->totalTicks += n->ticks; n->totalCalls += n->calls;
     n->ticks = 0; n->calls = 0; n->frame = g_frame;
+    n->usedBefore = g_lastUsed; g_lastUsed = n;
 }
 
 inline Node* FindChild(Node* parent, const char* name)
@@ -129,6 +145,8 @@ inline Node* FindChild(Node* parent, const char* name)
             Node* n = &g_nodes[g_count++];
             n->name = name; n->parent = parent;
             n->frame = g_frame;
+            n->usedBefore = g_lastUsed; g_lastUsed = n;
+            if (g_observer.classify) g_observer.classify(name, parent->stage, n->stage, n->counted);
             n->sibling = parent->child; parent->child = n;
             s = { parent, n };
         }
@@ -165,6 +183,8 @@ inline void TreeFrame(uint64_t t)
     Node* r = g_nodes;
     r->ticks = t - r->start; r->calls = 1;
     r->start = t;
+    if (g_observer.tree) g_observer.tree(g_frame, r->ticks, g_lastUsed);
+    g_lastUsed = nullptr;
     g_frame++;
     Roll(r);
 }
@@ -249,6 +269,27 @@ inline void Exit(char* prof)
     if (w.pass) g_stockExit(prof);
 }
 
+// A scope of our own around a wait of the game thread the engine has no scope for. It is only written down here: tier0's
+// profiler never sees it. Every OwnEnter that returns true needs its OwnExit.
+inline uint64_t g_ownThread;   // the thread that records
+inline bool OwnEnter(const char* name)
+{
+    Writer& w = g_w;
+    if (!w.own || !g_worker || g_ownThread != __readgsdword(0x48)) return false;
+    if (w.at >= w.limit) Publish();
+    w.depth++;
+    w.ring[w.at++ & (RingSize - 1)] = reinterpret_cast<uint64_t>(name);
+    w.ring[w.at++ & (RingSize - 1)] = __rdtsc();
+    return true;
+}
+inline void OwnExit()
+{
+    Writer& w = g_w;
+    w.ring[w.at++ & (RingSize - 1)] = __rdtsc() | WordExit;
+    w.depth--;
+    if (w.at >= w.limit) Publish();
+}
+
 inline void Mark(char* prof)
 {
     if (At<int>(prof, OffEnabled))
@@ -259,6 +300,7 @@ inline void Mark(char* prof)
         g_watchPrev = g_watchTicks; g_watchTicks = 0;
         g_frames++;
         Publish();
+        if (g_observer.mark) g_observer.mark(uint32_t(g_frames), t);
     }
     g_stockMark(prof);
 }
@@ -350,6 +392,8 @@ inline const char* Install(HMODULE tier0, unsigned char* mem, double ticksPerMs)
     g_count = 1; g_frame = 1; g_frames = 0;
     g_msPerTick = 1.0 / ticksPerMs;
     g_cur = g_nodes;
+    g_lastUsed = nullptr;
+    g_ownThread = __readgsdword(0x48);
     g_rootStart = __rdtsc(); g_rootPrev = 0;
     g_nodes[0].name = "Root"; g_nodes[0].frame = 1; g_nodes[0].start = g_rootStart;
     g_w = { g_w.ring, 0, PublishEvery, 0, g_w.own };

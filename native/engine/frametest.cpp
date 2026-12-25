@@ -363,6 +363,7 @@ struct FakeEngine
     uint64_t renderWaits = 0;
     bool waitInLua = false;                      // a wait inside the Lua section: a full render queue that a draw call flushes
     uint64_t waitsInLua = 0, offersAfter = 0;
+    int limiterWaits = 0, limiterEnds = 0;       // Stages::LimiterWait
     bool waitOutsideLua = false;                 // a wait between Lua and the pass: the listen server's job
 };
 
@@ -430,7 +431,8 @@ static void FakeStages(void* c, uint64_t frame, float)
     if (e->idle) { e->renderWaits++; e->idle->Around(2.0, [] { Spin(600); return 0; }); }   // the render thread finishing the previous frame
     if (e->autoRender && frame > 1) { e->rendered = frame - 1; e->pacer->RenderDone(frame - 1); }
 }
-static Stages FakeStagesFor(FakeEngine& e) { return { &e, FakeNow, FakeDue, FakeNegative, FakeBegin, FakeStages }; }
+static void FakeLimiterWait(void* c, bool begins) { auto e = static_cast<FakeEngine*>(c); begins ? e->limiterWaits++ : e->limiterEnds++; }
+static Stages FakeStagesFor(FakeEngine& e) { return { &e, FakeNow, FakeDue, FakeNegative, FakeBegin, FakeStages, FakeLimiterWait }; }
 
 static FakeEngine* g_sleeper;                 // the engine whose clock the limiter's sleeps move
 static void FakeSleep(unsigned ms)
@@ -482,6 +484,7 @@ static void TestLoop()
         Check(ordered && begins == Frames && stages == Frames, "per frame: limiter, begin, stages, in that order");
         Check(jobsComplete && e.jobsDone == Frames * e.jobsPerFrame, "the jobs a frame submitted are done when it ends");
         Check(idle.Waits() > 0 && clock.previous == clock.current, "the limiter waited, and the frame's time moved on");
+        Check(e.limiterWaits > 0 && e.limiterWaits <= Frames && e.limiterWaits == e.limiterEnds, "whoever asked is told of the limiter's wait, once per frame at most");
         Check(idle.Offers() == idle.Waits() + e.renderWaits + Frames && static_cast<uint64_t>(gcworker::g_offers) == idle.Offers(),
               "every wait outside Lua, the limiter's, the render thread's and the server's, offered the idle work");
         Check(e.waitsInLua == Frames && e.offersAfter == 0, "a wait inside Lua (a queue flush from a draw call) offered nothing");

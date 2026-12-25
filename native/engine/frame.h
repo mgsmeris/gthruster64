@@ -180,6 +180,7 @@ struct Stages
     float (*NegativeFrameTime)(void* ctx);            // frame time to use when the clock went backwards
     void (*BeginFrame)(void* ctx, float frameTime);   // the engine's work between the limiter and the stages
     void (*RunStages)(void* ctx, uint64_t frame, float frameTime);   // host frame: input, Lua, simulation, render submit; state change
+    void (*LimiterWait)(void* ctx, bool begins) = nullptr;           // optional: around the wait of a frame that is not due yet
 };
 
 class FrameLoop
@@ -196,14 +197,18 @@ public:
             s_.FrameDue(s_.ctx, 0.0f);
             c.previous = s_.Now(s_.ctx) - c.minFrameTime;
         }
+        bool limited = false;
         for (;;)
         {
             c.current = s_.Now(s_.ctx);
             c.frameTime = static_cast<float>(c.current - c.previous);
             if (c.frameTime < 0.0f) c.frameTime = s_.NegativeFrameTime(s_.ctx);
             if (s_.FrameDue(s_.ctx, c.frameTime)) break;
+            if (!limited && s_.LimiterWait) s_.LimiterWait(s_.ctx, true);
+            limited = true;
             if (const int ms = LimiterSleepMs(c.minFrameTime, c.frameTime)) idle_.Wait(static_cast<unsigned>(ms));
         }
+        if (limited && s_.LimiterWait) s_.LimiterWait(s_.ctx, false);
         const uint64_t frame = pacer_.Begin();
         if (!frame) return;
         s_.BeginFrame(s_.ctx, c.frameTime);
@@ -241,6 +246,8 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
 void Remove();
 
 Stats ReadStats();
+// Game thread. `wait` is called there right before (true) and after (false) the frame limiter holds a frame back. Null: nobody asks.
+void SetLimiterObserver(void (*wait)(bool begins));
 // The Windows id of the thread that runs CEngine::Frame (the game thread), 0 before the first frame. Any thread.
 unsigned long FrameThreadId();
 
