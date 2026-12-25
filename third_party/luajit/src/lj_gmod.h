@@ -213,5 +213,34 @@ static LJ_AINLINE void gmod_gctime(lua_State *L, int phase, uint64_t ticks)
 #define GMOD_TLAP(v, phase) \
   if (v) { uint64_t t_ = gmod_ticks(); gmod_gctime(L, (phase), t_ - v); v = t_; }
 
+/* -- Which Lua costs how much time (lj_gmodcost.c) ------------------------ */
+
+/* Where the interpreter polls. ENTER: a function was called, the time was its
+** caller's. LEAVE: the function at base is about to return, call on or enter
+** machine code. CRET: the C function at base returned. TRACE: machine code ended.
+** Must match vm_x64.dasc.
+*/
+#define GMOD_COST_ENTER	0
+#define GMOD_COST_LEAVE	1
+#define GMOD_COST_TRACE	2
+struct GCtrace;
+extern int gmod_cost_on;
+extern int64_t gmod_cost_allocleft;
+LJ_FUNCA void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site);
+LJ_FUNC void gmod_cost_alloc(global_State *g);
+LJ_FUNC int gmod_cost_wrapf(lua_State *L, lua_CFunction f);
+LJ_FUNC void gmod_cost_tracenew(global_State *g, const struct GCtrace *T);
+LJ_FUNC void gmod_cost_tracefree(global_State *g, const struct GCtrace *T);
+LJ_FUNC void gmod_cost_flush(global_State *g);
+LJ_FUNC void gmod_cost_close(global_State *g);
+LJ_FUNC void gmod_cost_abort(const GmodJitAbort *a);
+LJ_FUNC void gmod_cost_fetched(cTValue *key, cTValue *v);
+LJ_FUNC uint64_t gmod_cost_begin(void);
+LJ_FUNC void gmod_cost_end(lua_State *L, int what, uint64_t t0, int done);
+#define GMOD_COST_NEWMEM(g, size) \
+  if ((gmod_cost_allocleft -= (int64_t)(size)) < 0) gmod_cost_alloc((g))
+#define GMOD_COST_FETCHED(key, v) \
+  if (gmod_cost_on && tvisfunc((v))) gmod_cost_fetched((key), (v))
+
 #endif
 #endif

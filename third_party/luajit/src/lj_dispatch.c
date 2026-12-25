@@ -32,6 +32,7 @@
 #endif
 #include "lj_vm.h"
 #include "luajit.h"
+#include "lj_gmod.h"
 
 /* Bump GG_NUM_ASMFF in lj_dispatch.h as needed. Ugly. */
 LJ_STATIC_ASSERT(GG_NUM_ASMFF == FF_NUM_ASMFUNC);
@@ -74,6 +75,12 @@ void lj_dispatch_init(GG_State *GG)
   disp[BC_FUNCF] = disp[BC_IFUNCF];
   disp[BC_FUNCV] = disp[BC_IFUNCV];
   GG->g.bc_cfunc_ext = GG->g.bc_cfunc_int = BCINS_AD(BC_FUNCC, LUA_MINSTACK, 0);
+#if LUAJIT_GMOD
+  /* gthruster64: cost samples (lj_gmodcost.c). */
+  GG->g.bc_cfunc_timed = BCINS_AD(BC_FUNCCW, LUA_MINSTACK, 0);
+  GG->g.wrapf = (lua_CFunction)gmod_cost_wrapf;  /* Takes the function too. */
+  GG->g.gmod_costreq = &gmod_cost_pending;
+#endif
   for (i = 0; i < GG_NUM_ASMFF; i++)
     GG->bcff[i] = BCINS_AD(BC__MAX+i, 0, 0);
 #if LJ_TARGET_MIPS

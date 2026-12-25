@@ -75,6 +75,8 @@ typedef struct GmodJitAbort {
   int line, op;		/* Source line, bytecode op. */
   int reason;		/* TraceError (lj_traceerr.h). */
   int val;		/* New penalty value; 0 = blacklisted. */
+  uint32_t sid;		/* Of the chunk name, as in GmodCostFrame. */
+  int firstline;	/* Of the function. */
 } GmodJitAbort;
 
 /* Trace recorder events (JIT coverage), one per trace end or abort. */
@@ -155,6 +157,84 @@ LUA_API int gmod_mt_hasgc(lua_State *L, const void *mt);
 LUA_API int gmod_hookflags(lua_State *L);
 /* Tests: are the userdata lists as they should be? 0 = yes, else which rule broke. */
 LUA_API int gmod_udata_check(lua_State *L);
+
+/* -- Which Lua costs how much time (lj_gmodcost.c) ------------------------
+**
+** Game thread, except for the ring of samples asked for: a timer thread
+** suspends the game thread, writes gmod_cost_ticks[head % GMOD_COST_TICKS],
+** then head, then pending, and resumes it.
+*/
+#define GMOD_COST_TICKS	64
+#define GMOD_COST_RETS	4
+#define GMOD_COST_SCAN	192	/* Stack words searched for a return address into machine code. */
+#define GMOD_COST_ALLOC	0x20000	/* About one sample per so many bytes allocated. */
+#define GMOD_COST_KEY	48
+
+typedef struct GmodCostTick {
+  uint64_t time;	/* TSC when it was taken. */
+  uint64_t weight;	/* TSC ticks it stands for. */
+  uintptr_t pc;
+  uintptr_t ret[GMOD_COST_RETS];  /* Words of the stack within mclo .. mchi, innermost first. */
+} GmodCostTick;
+extern GmodCostTick gmod_cost_ticks[GMOD_COST_TICKS];
+extern volatile uint32_t gmod_cost_head, gmod_cost_pending;
+extern volatile uintptr_t gmod_cost_mclo, gmod_cost_mchi;  /* All machine code of all states. */
+
+/* A function on the stack. The pointers are valid during the callback. */
+typedef struct GmodCostFrame {
+  const void *id;	/* Lua function: its prototype. C function: its address. */
+  const void *func;	/* C function: its closure, else NULL. */
+  const char *chunk;	/* Chunk name; a string's sid is unique in its state. */
+  uint32_t chunklen, sid;
+  int32_t line;		/* First line. */
+  const char *arg;	/* First argument when it is a string. */
+  uint32_t arglen, argsid;
+  const void *base;	/* Its slots, NULL when it is inlined in a trace. */
+  lua_State *L;
+  ptrdiff_t slot;	/* Place of the function in L's stack. */
+} GmodCostFrame;
+
+typedef struct GmodCostSample {
+  lua_State *L;
+  void *g;
+  const GmodCostFrame *frames;	/* Running function first. */
+  int nframes;
+  int compiled;		/* It ran as machine code. */
+  uint64_t ticks;	/* TSC ticks the sample stands for. */
+  uint64_t bytes;	/* Allocated bytes it stands for. */
+} GmodCostSample;
+
+enum { GMOD_COST_GC, GMOD_COST_JIT };	/* span: collector, trace compiler. */
+
+typedef struct GmodCostHooks {
+  void (*sample)(const GmodCostSample *s);
+  void (*span)(void *g, int what, uint64_t ticks, int done);  /* done: a cycle or a trace ended. */
+  int (*ccall)(void *g, lua_CFunction f, uint64_t ticks);  /* 0: stop counting this function. */
+  void (*closed)(void *g);  /* The state is going away. */
+  void (*aborted)(const struct GmodJitAbort *a);  /* As gmod_jitabort. */
+} GmodCostHooks;
+
+/* What lua_pcall is about to call. */
+typedef struct GmodCostCall {
+  GmodCostFrame fn;	/* id is NULL when it is no function. */
+  ptrdiff_t slot;
+  char key[GMOD_COST_KEY];  /* The name it was last fetched by, or "". */
+  int udtype;		/* GMod's type number when the first argument is userdata, or -1. */
+  int arg2table;
+} GmodCostCall;
+
+typedef void (*GmodCostNameFn)(void *ctx, const char *lib, const char *name, lua_CFunction f);
+
+LUA_API void gmod_cost_start(const GmodCostHooks *h);
+LUA_API void gmod_cost_stop(void);
+LUA_API int gmod_cost_attach(lua_State *L);	/* 0: too many states. */
+LUA_API void *gmod_cost_state(lua_State *L);	/* What a sample gives as g. */
+LUA_API void gmod_cost_call(lua_State *L, int nargs, GmodCostCall *c);
+LUA_API void gmod_cost_setentry(lua_State *L);	/* The thread of the call that goes on. */
+LUA_API int gmod_cost_slot(const GmodCostFrame *f, int slot, GmodCostFrame *out);
+LUA_API int gmod_cost_count(lua_State *L, const void *func);  /* Count this C function's calls. */
+LUA_API int gmod_cost_global(lua_State *L, const char *lib, const char *name, GmodCostFrame *f);
+LUA_API void gmod_cost_names(lua_State *L, GmodCostNameFn fn, void *ctx);
 
 #ifdef __cplusplus
 }

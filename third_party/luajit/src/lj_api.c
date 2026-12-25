@@ -804,6 +804,9 @@ LUA_API void lua_gettable(lua_State *L, int idx)
     L->top -= 2+LJ_FR2;
     v = L->top+1+LJ_FR2;
   }
+#if LUAJIT_GMOD
+  GMOD_COST_FETCHED(L->top-1, v);
+#endif
   copyTV(L, L->top-1, v);
 }
 
@@ -819,6 +822,9 @@ LUA_API void lua_getfield(lua_State *L, int idx, const char *k)
     L->top -= 2+LJ_FR2;
     v = L->top+1+LJ_FR2;
   }
+#if LUAJIT_GMOD
+  GMOD_COST_FETCHED(&key, v);
+#endif
   copyTV(L, L->top, v);
   incr_top(L);
 }
@@ -827,7 +833,15 @@ LUA_API void lua_rawget(lua_State *L, int idx)
 {
   cTValue *t = index2adr(L, idx);
   lj_checkapi(tvistab(t), "stack slot %d is not a table", idx);
+#if LUAJIT_GMOD
+  {
+    cTValue *v = lj_tab_get(L, tabV(t), L->top-1);
+    GMOD_COST_FETCHED(L->top-1, v);
+    copyTV(L, L->top-1, v);
+  }
+#else
   copyTV(L, L->top-1, lj_tab_get(L, tabV(t), L->top-1));
+#endif
 }
 
 LUA_API void lua_rawgeti(lua_State *L, int idx, int n)

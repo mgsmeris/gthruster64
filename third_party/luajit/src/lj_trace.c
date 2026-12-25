@@ -176,6 +176,9 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
 {
   jit_State *J = G2J(g);
   if (T->traceno) {
+#if LUAJIT_GMOD
+    gmod_cost_tracefree(g, T);
+#endif
     lj_gdbjit_deltrace(J, T);
     if (T->traceno < J->freetrace)
       J->freetrace = T->traceno;
@@ -303,6 +306,9 @@ int lj_trace_flushall(lua_State *L)
   memset(J->penalty, 0, sizeof(J->penalty));
   /* Free the whole machine code and invalidate all exit stub groups. */
   lj_mcode_free(J);
+#if LUAJIT_GMOD
+  gmod_cost_flush(J2G(J));
+#endif
   memset(J->exitstubgroup, 0, sizeof(J->exitstubgroup));
   lj_vmevent_send(J2G(J), TRACE,
     setstrV(V, V->top++, lj_str_newlit(V, "flush"));
@@ -409,15 +415,17 @@ static void gmod_report_abort(jit_State *J, GCproto *pt, BCIns *pc,
 {
   GmodJitAbortFn fn = gmod_jitabort;
   GmodJitAbort a;
-  if (!fn) return;
   a.g = J2G(J);
   a.pc = pc;
   a.chunk = strdata(proto_chunkname(pt));
   a.line = (int)lj_debug_line(pt, proto_bcpos(pt, pc));
+  a.sid = proto_chunkname(pt)->sid;
+  a.firstline = (int)pt->firstline;
   a.op = (int)bc_op(*pc);
   a.reason = (int)e;
   a.val = (int)val;
-  fn(&a);
+  if (gmod_cost_on) gmod_cost_abort(&a);
+  if (fn) fn(&a);
 }
 #endif
 
@@ -477,7 +485,7 @@ static void penalty_pc(jit_State *J, GCproto *pt, BCIns *pc, TraceError e)
 	    (lj_prng_u64(&J2G(J)->prng) & ((1u<<PENALTY_RNDBITS)-1));
       if (val > PENALTY_MAX) {
 #if LUAJIT_GMOD
-	if (gmod_jitabort) gmod_report_abort(J, pt, pc, e, 0);
+	if (gmod_jitabort || gmod_cost_on) gmod_report_abort(J, pt, pc, e, 0);
 #endif
 	blacklist_pc(pt, pc);  /* Blacklist it, if that didn't help. */
 	return;
@@ -493,7 +501,7 @@ setpenalty:
   J->penalty[i].reason = e;
   hotcount_set(J2GG(J), pc+1, val);
 #if LUAJIT_GMOD
-  if (gmod_jitabort) gmod_report_abort(J, pt, pc, e, val);
+  if (gmod_jitabort || gmod_cost_on) gmod_report_abort(J, pt, pc, e, val);
 #endif
 }
 
@@ -656,6 +664,9 @@ static void trace_stop(jit_State *J)
   lj_mcode_commit(J, J->cur.mcode);
   J->postproc = LJ_POST_NONE;
   trace_save(J, T);
+#if LUAJIT_GMOD
+  gmod_cost_tracenew(J2G(J), T);
+#endif
 
   lj_vmevent_send(J2G(J), TRACE,
     setstrV(V, V->top++, lj_str_newlit(V, "stop"));
@@ -874,8 +885,16 @@ void lj_trace_ins(jit_State *J, const BCIns *pc)
   J->pc = pc;
   J->fn = curr_func(J->L);
   J->pt = isluafunc(J->fn) ? funcproto(J->fn) : NULL;
+#if LUAJIT_GMOD
+  {
+    uint64_t t0 = gmod_cost_begin();
+#endif
   while (lj_vm_cpcall(J->L, NULL, (void *)J, trace_state) != 0)
     J->state = LJ_TRACE_ERR;
+#if LUAJIT_GMOD
+    if (t0) gmod_cost_end(J->L, GMOD_COST_JIT, t0, J->state == LJ_TRACE_IDLE);
+  }
+#endif
 }
 
 /* A hotcount triggered. Start recording a root trace. */
@@ -1036,6 +1055,10 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   pc = exd.pc;
   cf = cframe_raw(L->cframe);
   setcframe_pc(cf, pc);
+#if LUAJIT_GMOD
+  if (gmod_cost_pending)
+    gmod_cost_poll(L, L->base, GMOD_COST_TRACE | (J->parent << 4));
+#endif
   if (exitcode) {
     return -exitcode;
   } else if (LJ_HASPROFILE && (G(L)->hookmask & HOOK_PROFILE)) {

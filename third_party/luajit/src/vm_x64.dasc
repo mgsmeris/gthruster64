@@ -345,6 +345,21 @@
 |  jb ->vm_hotcall
 |.endmacro
 |
+|// gthruster64: poll for a cost sample (lj_gmodcost.c). Keeps all registers but
+|// TMPR and flags. The site numbers are GMOD_COST_* of lj_gmod.h.
+|.macro gmod_costpoll, site
+|  mov TMPR, [DISPATCH+DISPATCH_GL(gmod_costreq)]
+|  cmp dword [TMPR], 0
+|  jne >9
+|8:
+|.code_sub
+|9:
+|  mov TMPRd, site
+|  call ->vm_gmod_cost
+|  jmp <8
+|.code_op
+|.endmacro
+|
 |// Set current VM state.
 |.macro set_vmstate, st
 |  mov dword [DISPATCH+DISPATCH_GL(vmstate)], ~LJ_VMST_..st
@@ -2464,6 +2479,22 @@ static void build_subroutines(BuildCtx *ctx)
   |  jmp ->cont_stitch_link
   |.endif
   |
+  |->vm_gmod_cost:			// gthruster64: take the samples asked for.
+  |  // TMPRd = site, BASE = base. rsp is 8 below the interpreter's frame.
+  |  sub rsp, aword*7
+  |  mov [rsp+aword*4], RD
+  |  mov [rsp+aword*5], RA
+  |  mov [rsp+aword*6], BASE
+  |  mov CARG1, [rsp+aword*19]		// SAVE_L.
+  |  mov CARG2, BASE			// Caveat: CARG2 == BASE.
+  |  mov CARG3d, TMPRd
+  |  call extern gmod_cost_poll		// (lua_State *L, TValue *base, uint32_t site)
+  |  mov RD, [rsp+aword*4]
+  |  mov RA, [rsp+aword*5]
+  |  mov BASE, [rsp+aword*6]
+  |  add rsp, aword*7
+  |  ret
+  |
   |->vm_profhook:			// Dispatch target for profiler hook.
 #if LJ_HASPROFILE
   |  endbr
@@ -2573,6 +2604,12 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov KBASE, [KBASE+PC2PROTO(k)]
   |  mov L:RB->base, BASE
   |  mov qword [DISPATCH+DISPATCH_GL(jit_base)], 0
+  |  mov TMPR, [DISPATCH+DISPATCH_GL(gmod_costreq)]
+  |  cmp dword [TMPR], 0
+  |  je >1
+  |  mov TMPRd, 2			// GMOD_COST_TRACE
+  |  call ->vm_gmod_cost
+  |1:
   |  set_vmstate INTERP
   |  // Modified copy of ins_next which handles function header dispatch, too.
   |  mov RCd, [PC]
@@ -2586,6 +2623,15 @@ static void build_subroutines(BuildCtx *ctx)
   |  jb >3
   |  cmp OP, BC_FUNCC+2			// Fast function?
   |  jae >4
+  |  cmp OP, BC_FUNCC
+  |  jne >2
+  |  // gthruster64: the trace has the header the C function had when it was
+  |  // recorded. Its calls may be counted since then (lj_gmodcost.c).
+  |  mov LFUNC:RC, [BASE-16]
+  |  cleartp LFUNC:RC
+  |  mov PC, LFUNC:RC->pc
+  |  movzx OP, byte [PC]
+  |  add PC, 4
   |2:
   |  mov RCd, MULTRES			// RC/RD holds nres+1.
   |3:
@@ -4272,6 +4318,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
   case BC_CALLT:
     |  ins_AD	// RA = base, RD = nargs+1
+    |  gmod_costpoll 1			// GMOD_COST_LEAVE
     |  lea RA, [BASE+RA*8+16]
     |  mov KBASE, BASE			// Use KBASE for move + vmeta_call hint.
     |  mov LFUNC:RB, [RA-16]
@@ -4515,6 +4562,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_RET: case BC_RET0: case BC_RET1:
     |  ins_AD	// RA = results, RD = nresults+1
+    |  gmod_costpoll 1			// GMOD_COST_LEAVE
     if (op != BC_RET0) {
       |  shl RAd, 3
     }
@@ -4787,6 +4835,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_JLOOP:
     |.if JIT
     |  ins_AD	// RA = base (ignored), RD = traceno
+    |  gmod_costpoll 1			// GMOD_COST_LEAVE
     |  mov RA, [DISPATCH+DISPATCH_J(trace)]
     |  mov TRACE:RD, [RA+RD*8]
     |  mov RD, TRACE:RD->mcode
@@ -4849,6 +4898,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 #endif
   case BC_IFUNCF:
     |  ins_AD  // BASE = new base, RA = framesize, RD = nargs+1
+    |  gmod_costpoll 0			// GMOD_COST_ENTER
     |  mov KBASE, [PC-4+PC2PROTO(k)]
     |  mov L:RB, SAVE_L
     |  lea RA, [BASE+RA*8]		// Top of frame.
@@ -4882,6 +4932,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
 
   case BC_IFUNCV:
     |  ins_AD  // BASE = new base, RA = framesize, RD = nargs+1
+    |  gmod_costpoll 0			// GMOD_COST_ENTER
     |  lea RBd, [NARGS:RD*8+FRAME_VARG+8]
     |  lea RD, [BASE+NARGS:RD*8+8]
     |  mov LFUNC:KBASE, [BASE-16]
@@ -4927,6 +4978,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_FUNCC:
   case BC_FUNCCW:
     |  ins_AD  // BASE = new base, RA = ins RA|RD (unused), RD = nargs+1
+    |  gmod_costpoll 0			// GMOD_COST_ENTER
     |  mov CFUNC:RB, [BASE-16]
     |  cleartp CFUNC:RB
     |  mov KBASE, CFUNC:RB->f
@@ -4954,6 +5006,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov BASE, L:RB->base
     |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
     |  set_vmstate INTERP
+    |  gmod_costpoll 1			// GMOD_COST_LEAVE
     |  lea RA, [BASE+RD*8]
     |  neg RA
     |  add RA, L:RB->top		// RA = (L->top-(L->base+nresults))*8

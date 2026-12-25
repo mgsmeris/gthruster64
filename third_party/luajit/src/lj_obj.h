@@ -679,6 +679,10 @@ typedef struct global_State {
   lua_CFunction panic;	/* Called as a last resort for errors. */
   BCIns bc_cfunc_int;	/* Bytecode for internal C function calls. */
   BCIns bc_cfunc_ext;	/* Bytecode for external C function calls. */
+#if LUAJIT_GMOD
+  BCIns bc_cfunc_timed;	/* gthruster64: of C functions whose calls are counted. */
+  const volatile uint32_t *gmod_costreq;  /* Not 0: a sample was asked for. */
+#endif
   GCRef cur_L;		/* Currently executing lua_State. */
   MRef jit_base;	/* Current JIT code L->base or NULL. */
   MRef ctype_state;	/* Pointer to C type state. */

@@ -1099,7 +1099,7 @@ static int gc_step_watched(lua_State *L)
 
 /* Perform a limited amount of incremental GC steps; timed as a whole when
 ** the module asks for it. */
-int LJ_FASTCALL lj_gc_step(lua_State *L)
+static int gc_step_timed(lua_State *L)
 {
   uint64_t t0;
   int r;
@@ -1110,6 +1110,14 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
   t0 = gmod_ticks();
   r = gc_step_any(L);
   gmod_gctime(L, GMOD_GCT_STEP, gmod_ticks() - t0);
+  return r;
+}
+
+int LJ_FASTCALL lj_gc_step(lua_State *L)
+{
+  uint64_t t0 = gmod_cost_begin();  /* 0 when costs are not recorded. */
+  int r = gc_step_timed(L);
+  if (t0) gmod_cost_end(L, GMOD_COST_GC, t0, r == 1);
   return r;
 }
 /* collectgarbage("step"): steps of the stock size, whatever the pacing. */
@@ -1204,6 +1212,7 @@ void lj_gc_fullgc(lua_State *L)
   int32_t ostate = g->vmstate;
 #if LUAJIT_GMOD
   uint64_t t0 = gmod_gctimer ? gmod_ticks() : 0;
+  uint64_t cost0 = gmod_cost_begin();
 #endif
   setvmstate(g, GC);
   if (g->gc.state <= GCSatomic) {  /* Caught somewhere in the middle. */
@@ -1237,6 +1246,7 @@ void lj_gc_fullgc(lua_State *L)
   g->vmstate = ostate;
 #if LUAJIT_GMOD
   if (t0) gmod_gctime(L, GMOD_GCT_FULLGC, gmod_ticks() - t0);
+  if (cost0) gmod_cost_end(L, GMOD_COST_GC, cost0, 1);
 #endif
 }
 
@@ -1315,6 +1325,9 @@ void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
   lj_assertG(checkptrGC(p),
 	     "allocated memory address %p outside required range", p);
   g->gc.total = (g->gc.total - osz) + nsz;
+#if LUAJIT_GMOD
+  if (nsz > osz) { GMOD_COST_NEWMEM(g, nsz - osz); }
+#endif
   return p;
 }
 
@@ -1328,6 +1341,9 @@ void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size)
   lj_assertG(checkptrGC(o),
 	     "allocated memory address %p outside required range", o);
   g->gc.total += size;
+#if LUAJIT_GMOD
+  GMOD_COST_NEWMEM(g, size);
+#endif
   setgcrefr(o->gch.nextgc, g->gc.root);
   setgcref(g->gc.root, o);
   newwhite(g, o);
