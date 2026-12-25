@@ -368,7 +368,7 @@ inline uint64_t AvailableAaMethods()
 {
     const g64gfx::RendererGraphics& graphics = g_state.graphics;
     if (!graphics.hasAaMethods()) return 0;
-    const int count = std::min(graphics.aaMethodCount(), 64);
+    const int count = (std::min)(graphics.aaMethodCount(), 64);
     uint64_t available = 0;
     for (int method = 0; method < count; method++)
         if (graphics.aaMethodAvailable(method)) available |= 1ull << method;
