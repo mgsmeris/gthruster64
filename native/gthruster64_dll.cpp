@@ -31,6 +31,7 @@
 #include "matsys/g64_material_ext.h"
 #include "gameui_video.h"
 #include "engine/load.h"
+#include "engine/errorlog.h"
 #include "engine/loadcommands.h"
 #include "engine/loadsites.h"
 #include "readahead.h"
@@ -3796,6 +3797,28 @@ static void RemoveLoading()   // at hand-over to a newer instance
     g_loadOn = g_readAheadOn = g_packCacheOn = false;
 }
 
+// ---- Fatal engine errors in the log (engine/errorlog.h) ------------------------------------
+static errorlog::Tier0 g_errorTier0;
+static void InstallErrorLogOnce()
+{
+    static bool done;
+    HMODULE t0 = done ? nullptr : GetModuleHandleW(L"tier0.dll");
+    if (!t0) return;
+    g_errorTier0 = { reinterpret_cast<errorlog::SpewFn (*)()>(GetProcAddress(t0, "GetSpewOutputFunc")),
+                     reinterpret_cast<void (*)(errorlog::SpewFn)>(GetProcAddress(t0, "SpewOutputFunc")) };
+    if (!g_errorTier0.get || !g_errorTier0.set) { done = true; g_errorTier0 = {}; return; }
+    done = errorlog::Install(g_errorTier0, [](errorlog::SpewFn now) { return InModule(reinterpret_cast<void*>(now), L"engine.dll"); },
+                             [](const char* text, int length)
+    {
+        Log("fatal engine error: %.*s", length, text);
+        if (const G64Core* c = g_core.load(std::memory_order_acquire)) c->LogFlush();
+    });
+}
+static void RemoveErrorLog()   // at hand-over to a newer instance
+{
+    if (g_errorTier0.get) errorlog::Remove(g_errorTier0);
+}
+
 // ---- Image files that become materials (imgresize.h) --------------------------------------
 // Option image_resize=1. resources.dll comes with the client; asked again until it is there.
 static bool g_imgResizeOn;
@@ -4057,6 +4080,7 @@ static DWORD WINAPI Main(LPVOID)
             RemoveLookupCache();
             RemoveLoading();
             RemoveImageResize();
+            RemoveErrorLog();
             Sleep(100);   // let a PcallPre already running on the game thread finish
             Log("handing over to a newer instance");
             ReleaseMutex(owner);
@@ -4064,6 +4088,7 @@ static DWORD WINAPI Main(LPVOID)
         }
         InstallLoadingOnce();
         InstallImageResizeOnce();
+        InstallErrorLogOnce();
         void* iface = nullptr;
         lua_State* L = ClientState(iface);
         if (!L && g_why != lastWhy) { lastWhy = g_why; Log("%s", g_why); }

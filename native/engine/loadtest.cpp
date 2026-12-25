@@ -18,6 +18,7 @@
 #include "load.h"
 #include "lightprep.h"
 #include "prefetch.h"
+#include "errorlog.h"
 #include "loadcommands.h"
 #include "loadframes.h"
 #include "loadsites.h"
@@ -1448,6 +1449,79 @@ void TestCommandsWait()
     UnregisterClassW(c.lpszClassName, c.hInstance);
 }
 
+// ---- fatal errors in the log, with the game's tier0.dll --------------------------------------------
+
+std::string g_errorOrder;
+int EngineSpew(int type, const char* text)
+{
+    g_errorOrder += "engine " + std::to_string(type) + " " + text + "|";
+    return 0;                                                  // SPEW_DEBUGGER ends nothing for a message
+}
+
+// A child process runs Error() itself: the process must end as it does without the log, with the text written before.
+int FatalErrorChild(const char* tier0Path, const char* logPath, bool logged)
+{
+    static const char* path;
+    path = logPath;
+    HMODULE t0 = LoadLibraryExA(tier0Path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!t0) return 3;
+    const errorlog::Tier0 tier0{ reinterpret_cast<errorlog::SpewFn (*)()>(GetProcAddress(t0, "GetSpewOutputFunc")),
+                                 reinterpret_cast<void (*)(errorlog::SpewFn)>(GetProcAddress(t0, "SpewOutputFunc")) };
+    const auto error = reinterpret_cast<void (*)(const char*, ...)>(GetProcAddress(t0, "Error"));
+    if (!tier0.get || !tier0.set || !error) return 4;
+    tier0.set([](int type, const char*) { return type == errorlog::SpewError ? 2 : 1; });   // SPEW_ABORT, SPEW_CONTINUE
+    if (logged && !errorlog::Install(tier0, [](errorlog::SpewFn) { return true; }, [](const char* text, int length)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") || !f) return;
+        fprintf(f, "%.*s", length, text);
+        fclose(f);
+    })) return 5;
+    error("Map %s: %d\n", "has no collision data", 7);
+    return 6;                                                  // Error does not return
+}
+
+void TestErrorLog(const std::string& binDir)
+{
+    static errorlog::SpewFn current;
+    const errorlog::Tier0 tier0{ [] { return current; }, [](errorlog::SpewFn f) { current = f; } };
+    const auto write = [](const char* text, int length) { g_errorOrder += "log " + std::string(text, length) + "|"; };
+    current = nullptr;
+    Check(!errorlog::Install(tier0, [](errorlog::SpewFn f) { return f == &EngineSpew; }, write) && !current, "the error log waits until the engine has set its output function");
+    current = &EngineSpew;
+    Check(errorlog::Install(tier0, [](errorlog::SpewFn f) { return f == &EngineSpew; }, write) && current == &errorlog::Spew, "then it stands in front of it");
+    current(0, "hello\n");
+    current(errorlog::SpewError, "broken\r\n");
+    Check(g_errorOrder == "engine 0 hello\n|log broken|engine 3 broken\r\n|", "a message is passed on; an error is written first and passed on with its text unchanged");
+    errorlog::Remove(tier0);
+    Check(current == &EngineSpew, "removing it puts the engine's function back");
+
+    char self[MAX_PATH], folder[MAX_PATH], file[MAX_PATH];
+    GetModuleFileNameA(nullptr, self, MAX_PATH);
+    GetTempPathA(MAX_PATH, folder);
+    GetTempFileNameA(folder, "gte", 0, file);
+    DWORD exits[2]{ 99, 99 };
+    std::string text[2];
+    for (int logged = 0; logged < 2; logged++)
+    {
+        std::string line = std::string("\"") + self + "\" fatal-error \"" + binDir + "tier0.dll\" \"" + file + "\" " + (logged ? "1" : "0");
+        STARTUPINFOA start{ sizeof start };
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &child)) continue;
+        if (WaitForSingleObject(child.hProcess, 20000) != WAIT_OBJECT_0) TerminateProcess(child.hProcess, 98);
+        GetExitCodeProcess(child.hProcess, &exits[logged]);
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        const auto bytes = ReadFileBytes(file);
+        text[logged].assign(bytes.begin(), bytes.end());
+    }
+    DeleteFileA(file);
+    if (exits[0] == 3) { printf("skip  the game's tier0.dll could not be loaded\n"); return; }
+    printf("      exit codes %lu without, %lu with the log\n", exits[0], exits[1]);
+    Check(exits[0] == exits[1] && exits[0] != 6 && exits[0] < 90 && text[0].empty() && text[1] == "Map has no collision data: 7",
+          "tier0's Error ends the process with the same exit code, and the text is on disk before it does");
+}
+
 // A thread with a window that is never asked for its messages is "not responding" after 5 s; with the pump called
 // between frames it is not. Both run side by side so the test takes one wait.
 struct HungProbe
@@ -1887,6 +1961,7 @@ void TestRealSites(const std::string& binDir, const std::string& gameBinDir)
 
 int main(int argc, char** argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "fatal-error")) return FatalErrorChild(argv[2], argv[3], argv[4][0] == '1');
     setvbuf(stdout, nullptr, _IONBF, 0);   // a crashing case still shows the cases before it
     g_gameThread = std::this_thread::get_id();
     TestOrderAndThreads();
@@ -1910,6 +1985,7 @@ int main(int argc, char** argv)
     TestNotResponding();
     const std::string enginePath = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll";
     const std::string binDir = enginePath.substr(0, enginePath.find_last_of("\\/") + 1);
+    TestErrorLog(binDir);
     TestRealSites(binDir, binDir + "..\\..\\garrysmod\\bin\\win64\\");
     TestRealEngine(enginePath.c_str());
     TestRealLzma(argc > 2 ? argv[2] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\");
