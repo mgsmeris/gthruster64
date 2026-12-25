@@ -175,7 +175,7 @@ public:
     // drew, comes through here first. `why`: for the owner's report.
     void EndHold(const char* why)
     {
-        if (!heldLists.Active()) return;
+        if (!heldLists.Active() || InRun()) return;     // a run's thread reports the hazard at List() and leaves the hold to the render thread
         heldLists.Submit(queue.Get(), why);
         queue->Signal(fence.Get(), fenceValue);     // the values taken while the lists waited; the open list's comes with its own submit
     }
@@ -314,7 +314,11 @@ public:
     {
         if (InRun()) { RunHazard("a flush"); return; }
         EndHold("a wait for the GPU");
-        if (!open) return;
+        if (!open)      // nothing since a run or a hold was submitted: that is waited for, the caller reads or reuses what it used
+        {
+            Wait(fenceValue);
+            return;
+        }
         Submit(why);
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         Wait(fenceValue);
