@@ -345,7 +345,7 @@ bool ShaderSystem::addDrawSlot(int index, IShaderAPI& api, const ShaderUtil& uti
     return true;
 }
 
-// The copies' InitShaderParams and InitShaderInstance run with vars of their own, undefined at first, never with a material's: what the
+// The copies' InitShaderParams and InitShaderInstance run with vars of their own, at their types' defaults, never with a material's: what the
 // draws need of them is what the shader keeps in its statics (color_projection's InitShaderInstance looks up the console variable its
 // draw reads). They also set the draw statics of CBaseShader, so this runs only between runs.
 void ShaderSystem::prepareDrawSlots() {
@@ -366,8 +366,8 @@ void ShaderSystem::prepareDrawSlots() {
                 params.push_back(vars.back().get());
             }
             if (params.empty()) continue;
+            applyParamDefaults(*def, params.data());   // first: a shader warns on the console of a variable it needs and does not find
             mapped->second->InitShaderParams(params.data(), "");
-            applyParamDefaults(*def, params.data());
             NoLoads noLoads;
             mapped->second->InitShaderInstance(params.data(), &noLoads, "", "");
             slot->prepared.insert(original);
