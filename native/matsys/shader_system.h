@@ -86,6 +86,7 @@ private:
 
     const ShaderDef* initialiseParams(Material& material);
     std::vector<ITexture*> readTextureHeaders(const ShaderDef& def, Material& material);
+    std::string cubemapFile(const char* name) const;
     // The shadow pass of one modulation group: fills its snapshots.
     void buildGroup(IShader& shader, ShaderRenderState& state, int modulation, IMaterialVar** params);
     void takeSnapshot();

@@ -509,7 +509,7 @@ class HwConfig final : public Stub_IHardwareConfigInternal<Stub_IMaterialSystemH
 {
 public:
     int dxLevel = 95, maxDxLevel = 95;
-    bool hdrEnabled = false;
+    std::atomic<bool> hdrEnabled{ false };   // set by the engine, read by the threads that load textures and draw
     int vramMB = 0;
     // fog colour in linear space (CShaderDeviceMgrDx8::ComputeCapsFromD3D): NVIDIA, DX10-class
     // AMD and Intel's DX10-blending parts; every D3D12 part of the first two is DX10-class
@@ -4730,6 +4730,7 @@ extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* sk
 // Textures made by the texture library (sa12_import.h).
 extern "C" ID3D12Device* Sa12Device() { return sa12::s_dev.frame.dev.Get(); }
 extern "C" bool Sa12ReversedDepth() { return sa12::s_dev.frame.reversedDepth; }
+extern "C" bool Sa12IntegerHdr() { return sa12::s_hw.GetHDRType() == HDR_TYPE_INTEGER; }
 extern "C" intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views)
 {
     return sa12::s_dev.tex.Import(resource, *info, *views);

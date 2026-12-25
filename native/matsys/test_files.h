@@ -82,6 +82,14 @@ private:
             bytes.assign(kText.begin(), kText.end());
             return true;
         }
+        // envmapldr, envmaphdr: a cubemap whose two files the game ships; envmapmissing*: one with neither file
+        constexpr std::string_view kEnvmapPrefix = "materials/g64test/envmap";
+        if (path.compare(0, kEnvmapPrefix.size(), kEnvmapPrefix) == 0) {
+            const char* cubemap = path.find("missing") == std::string::npos ? "engine/defaultcubemap" : "g64test/nocubemap";
+            const std::string text = std::string("\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n\t\"$envmap\" \"") + cubemap + "\"\n}\n";
+            bytes.assign(text.begin(), text.end());
+            return true;
+        }
         constexpr std::string_view kCorrection = "materials/g64test/cc.vmt";
         if (path == kCorrection) {
             // the stock colour-correction pass over the frame buffer copy (_rt_FullFrameFB) with one lookup; the weights are set per draw

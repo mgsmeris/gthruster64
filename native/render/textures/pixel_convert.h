@@ -61,6 +61,10 @@ bool DecodeToRgbaF(ImageFormat format, const uint8_t* source, uint32_t width, ui
 // The reverse for uncompressed formats; false for block formats and formats with no encoder.
 bool EncodeFromRgbaF(ImageFormat format, const float* source, uint32_t width, uint32_t height, uint32_t depth, uint8_t* destination);
 
+// Half float colours as stock keeps them for integer HDR (materialsystem 0x3C7B7: to RGBA16161616 at 4096 per unit, 0x614E0, and back,
+// 0x61AD0): clamped to 0..16 and divided by 16. The shaders multiply what they read by 16 (ENV_MAP_SCALE). `bytes` is changed in place.
+void ScaleHalvesToIntegerHdr(uint8_t* bytes, size_t length);
+
 float HalfToFloat(uint16_t half);
 uint16_t FloatToHalf(float value);
 

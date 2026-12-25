@@ -5,6 +5,7 @@
 #include <mutex>
 #include <utility>
 
+#include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "shaderapi/ishaderapi.h"
 #include "shaderapi/ishadershadow.h"
 
@@ -21,6 +22,9 @@ constexpr const char* kHardwareConfigInterface = "MaterialSystemHardwareConfig01
 constexpr const char* kSystemConfigInterface = "VMaterialSystemConfig002";
 constexpr int kNoSampler = -1;
 constexpr const char* kLocalCubemapName = "env_cubemap";   // the map's local cubemap, bound by the shader at draw time
+constexpr const char* kEnvmapParam = "$envmap";            // declared as a texture, loaded by the shaders with LoadCubeMap
+constexpr const char* kHdrSuffix = ".hdr";
+constexpr const char* kDefaultCubemap = "engine/defaultcubemap";
 constexpr int kFlagsParam = 0;                             // $flags
 constexpr int kFlags2Param = 2;                            // $flags2; the shaders' standard parameter order (shaderlib BaseShader.h)
 
@@ -239,7 +243,12 @@ public:
             if (IMaterialVar* flags2 = params ? params[kFlags2Param] : nullptr) flags2->SetIntValue(flags2->GetIntValueInternal() | MATERIAL_VAR2_USES_ENV_CUBEMAP);
             return;
         }
-        textureVar->SetTextureValue(owner_.textures_->loadCubeMap(name, additionalCreationFlags));
+        ITexture* cubemap = owner_.textures_->loadCubeMap(owner_.cubemapFile(name).c_str(), additionalCreationFlags);
+        if (!owner_.textures_->awaitHeader(cubemap)) {
+            owner_.textures_->release(cubemap);
+            cubemap = owner_.textures_->loadCubeMap(owner_.cubemapFile(kDefaultCubemap).c_str(), additionalCreationFlags);
+        }
+        textureVar->SetTextureValue(cubemap);
     }
 
 private:
@@ -434,6 +443,15 @@ const ShaderDef* ShaderSystem::initialiseParams(Material& material) {
     return def;
 }
 
+// The file stock's LoadCubeMap reads (materialsystem.dll 0x4A0A9): with HDR on, the map's cubemaps have a second file with the
+// light above white, and the shaders scale what they read by the HDR type, not by the file's.
+std::string ShaderSystem::cubemapFile(const char* name) const {
+    const auto* hardware = static_cast<const IMaterialSystemHardwareConfig*>(hardwareConfig_);
+    std::string file = name;
+    if (hardware && hardware->GetHDRType() != HDR_TYPE_NONE) file += kHdrSuffix;
+    return file;
+}
+
 // Starts every texture the material names for a texture parameter and waits for the headers, without the entry lock.
 // InitShaderInstance then finds them read (the library keys textures by name) and the shadow pass's questions about them
 // (translucency, format) do not wait. The references taken are the caller's to give back.
@@ -444,7 +462,9 @@ std::vector<ITexture*> ShaderSystem::readTextureHeaders(const ShaderDef& def, Ma
         const IMaterialVar* var = params[index];
         if (def.params[index].type != ShaderParamType::Texture || var->type() != MATERIAL_VAR_TYPE_STRING) continue;
         const char* name = var->GetStringValue();
-        if (_stricmp(name, kLocalCubemapName)) textures.push_back(textures_->load(name, material.GetTextureGroupName(), 0));
+        if (!_stricmp(name, kLocalCubemapName)) continue;
+        const bool cubemap = !_stricmp(def.params[index].name.c_str(), kEnvmapParam);
+        textures.push_back(cubemap ? textures_->loadCubeMap(cubemapFile(name).c_str(), 0) : textures_->load(name, material.GetTextureGroupName(), 0));
     }
     for (ITexture* texture : textures) textures_->awaitHeader(texture);   // every read is started before the first wait
     return textures;

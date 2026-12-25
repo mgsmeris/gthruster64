@@ -899,6 +899,7 @@ struct Rig {
     GpuUploader uploader;
     MemoryOpener memory;
     std::unique_ptr<TextureSystem> system;
+    bool (*integerHdr)() = nullptr;
 
     explicit Rig(Gpu& g) : gpu(g) {}
     bool start(const FileOpener& files, uint64_t budget = 16ull << 20, int picmip = 0) {
@@ -910,6 +911,7 @@ struct Rig {
         config.files = &files;
         config.frameUploadBudget = budget;
         config.picmip = picmip;
+        config.integerHdr = integerHdr;
         system = TextureSystem::create(config);
         return system != nullptr;
     }
@@ -1145,6 +1147,51 @@ void testStreaming(Gpu& gpu) {
         std::printf("  picmip 2 to 0 in game: %ux%u after %llu frames, %llu mips verified\n", full.actualWidth, full.actualHeight,
                     static_cast<unsigned long long>(frame - 1000), static_cast<unsigned long long>(fullTally.mips));
     }
+}
+
+bool g_integerHdr = false;
+
+// Reads the first texel of the largest mip back as floats through the synthetic file's own bytes: what the GPU holds must be the
+// file's halves, or a sixteenth of them (clamped to 0..16, cut to 1/65536) with integer HDR.
+void testIntegerHdr(Gpu& gpu) {
+    std::printf("\n[J] half float textures and integer HDR\n");
+    const auto scaled = [](float value) {
+        uint16_t half = FloatToHalf(value);
+        ScaleHalvesToIntegerHdr(reinterpret_cast<uint8_t*>(&half), sizeof half);
+        return HalfToFloat(half);
+    };
+    for (const auto& [value, expected] : {std::pair<float, float>{0.0f, 0.0f}, {1.0f, 1.0f / 16}, {0.5f, 1.0f / 32}, {8.0f, 0.5f}, {-3.0f, 0.0f},
+                                          {16.0f, 65504.0f / 65536}, {1000.0f, 65504.0f / 65536}, {1.0f / 8192, 0.0f}})
+        check(scaled(value) == expected, "%g is held as %g, stock holds %g", value, scaled(value), expected);
+
+    SyntheticSpec spec;
+    spec.format = ImageFormat::Rgba16161616F;
+    spec.cube = true;
+    spec.width = spec.height = 64;
+    spec.seed = 4711;
+    const Synthetic file = buildSynthetic(spec);
+    Synthetic dimmed = file;
+    for (std::vector<uint8_t>& mip : dimmed.mipData) ScaleHalvesToIntegerHdr(mip.data(), mip.size());
+    Rig rig(gpu);
+    rig.integerHdr = [] { return g_integerHdr; };
+    rig.memory.add("materials/maps/c1_2_3.hdr.vtf", file.file);
+    if (!rig.start(rig.memory)) { check(false, "start"); return; }
+    Tally tally;
+    Texture* cube = rig.system->loadFile("maps/c1_2_3.hdr", "CubeMap textures");
+    check(settle(*rig.system, {cube}, 10000), "did not settle");
+    verifyTexture(gpu, *cube, expectFromSynthetic(file, spec), tally, "without HDR");
+    uint64_t frame = rig.system->frame();
+    for (const bool integerHdr : {true, false}) {
+        g_integerHdr = integerHdr;
+        for (int i = 0; i < 5000 && !rig.system->replacementsReady(); i++) {
+            rig.system->beginFrame(++frame);
+            Sleep(1);
+        }
+        check(rig.system->replacementsReady(), "a change of the HDR type reads the cubemap again");
+        rig.system->applyReplacements();
+        verifyTexture(gpu, *cube, expectFromSynthetic(integerHdr ? dimmed : file, spec), tally, integerHdr ? "integer HDR" : "without HDR again");
+    }
+    std::printf("  a sixteenth with integer HDR, the file's halves without, %llu mips verified\n", static_cast<unsigned long long>(tally.mips));
 }
 
 void testMissingFile(Gpu& gpu) {
@@ -1517,6 +1564,7 @@ int main(int argc, char** argv) {
         if (wanted('F')) { testCorpusTextures(gpu, corpus); reportDebugMessages(gpu, "real files"); }
         if (wanted('G')) { testStreaming(gpu); reportDebugMessages(gpu, "streaming"); }
         if (wanted('I')) testMissingFile(gpu);
+        if (wanted('J')) testIntegerHdr(gpu);
         if (wanted('H')) { testProceduralAndRenderTargets(gpu); reportDebugMessages(gpu, "render targets"); }
         if (warp && !only.empty() && only.find("hw") == std::string::npos) break;
     }

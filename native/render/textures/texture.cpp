@@ -125,6 +125,7 @@ bool Texture::swapContents(Texture& other) {
     std::swap(renderTarget_, other.renderTarget_);
     source_.swap(other.source_);
     std::swap(kind_, other.kind_);
+    std::swap(integerHdr_, other.integerHdr_);
     residencyHistory_.swap(other.residencyHistory_);
     const Residency* mine = residency_.load();
     const Residency* theirs = other.residency_.load();
@@ -195,6 +196,7 @@ Texture* TextureSystem::findLoaded(std::string_view name) const {
 }
 
 void TextureSystem::startChain(Texture& texture) {
+    texture.integerHdr_ = integerHdrNow();
     activeChains_.fetch_add(1);
     texture.pendingJobs_.fetch_add(1);
     texture.job_ = {this, &texture, StepHeader, 0};
@@ -337,6 +339,7 @@ void TextureSystem::stepHeader(Texture& texture) {
 
     texture.state_.store(TextureState::HeaderRead, std::memory_order_release);
     texture.headerReady_.store(true, std::memory_order_release);
+    if (staleHdr(texture)) hdrStale_.store(true, std::memory_order_release);   // the type changed before this header could be looked at
     loaded_.fetch_add(1);
     submitStep(texture, StepTail, 0);
 }
@@ -357,6 +360,7 @@ bool TextureSystem::uploadMips(Texture& texture, int firstMip, int lastMip) {
         failTexture(texture, VtfErrorName(error));
         return false;
     }
+    if (texture.integerHdr_ && info.format == ImageFormat::Rgba16161616F) ScaleHalvesToIntegerHdr(data.data(), data.size());
     const uint64_t spanStart = VtfMipSpan(info, firstMip, lastMip).offset;
     uint64_t uploaded = 0;
     for (int mip = lastMip; mip >= firstMip; mip--) {
@@ -414,6 +418,10 @@ void TextureSystem::stepMip(Texture& texture, int mip) {
 // The frame number only moves forward: bound marks and the grace checks compare against it.
 void TextureSystem::beginFrame(uint64_t frame) {
     if (frame > frame_.load(std::memory_order_relaxed)) frame_.store(frame, std::memory_order_relaxed);
+    if (const bool integerHdr = integerHdrNow(); hdrStale_.exchange(false, std::memory_order_acq_rel) || integerHdr != frameIntegerHdr_) {
+        frameIntegerHdr_ = integerHdr;
+        rereadStale(integerHdr ? "integer HDR on" : "integer HDR off");
+    }
     resumeDeferred();
     pump();
 }
@@ -491,20 +499,28 @@ void TextureSystem::removeIfUnreferenced(Texture* texture) {
     if (!texture->dead_.exchange(true)) deadCount_.fetch_add(1, std::memory_order_relaxed);
 }
 
-// ============================================================ a new picmip
+// ============================================================ a new picmip or HDR type
 
 void TextureSystem::setPicmip(int picmip) {
     if (picmip_.exchange(picmip, std::memory_order_relaxed) == picmip) return;
+    rereadStale("a new picmip");
+}
+
+bool TextureSystem::staleHdr(const Texture& texture) const {
+    return texture.info_.format == ImageFormat::Rgba16161616F && texture.integerHdr_ != integerHdrNow();
+}
+
+void TextureSystem::rereadStale(const char* reason) {
     std::vector<Texture*> stale;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (const std::unique_ptr<Texture>& texture : textures_) {
             if (texture->kind_ != TextureKind::File || !texture->headerReady() || texture->dead_.load()) continue;
             if (texture->state() == TextureState::Failed) continue;
-            if (chooseBaseMip(texture->info_) != texture->props_.baseMip) stale.push_back(texture.get());
+            if (staleHdr(*texture) || chooseBaseMip(texture->info_) != texture->props_.baseMip) stale.push_back(texture.get());
         }
     }
-    // A replacement read for an earlier picmip is overtaken: it may still be streaming, so it waits among the retired.
+    // A replacement read for an earlier picmip or HDR type is overtaken: it may still be streaming, so it waits among the retired.
     const uint64_t now = frame_.load(std::memory_order_relaxed);
     for (Replacement& replacement : replacements_) retired_.push_back({std::move(replacement.contents), now});
     replacements_.clear();
@@ -514,7 +530,7 @@ void TextureSystem::setPicmip(int picmip) {
         startChain(*contents);
         replacements_.push_back({target, std::move(contents)});
     }
-    if (!stale.empty()) log("textures: picmip %d, %zu loaded textures are read again at the new detail", picmip, stale.size());
+    if (!stale.empty()) log("textures: %s (picmip %d), %zu loaded textures are read again", reason, picmip_.load(std::memory_order_relaxed), stale.size());
 }
 
 // Every replacement is read, and at least one target can take its own now: applyReplacements (which waits for the render

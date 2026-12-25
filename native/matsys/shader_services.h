@@ -18,8 +18,8 @@ public:
     // from any thread (material load jobs make them while the shader initialises); the other calls come from the thread that draws or records.
     virtual ITexture* load(const char* name, const char* textureGroup, int creationFlags) = 0;
     virtual ITexture* loadCubeMap(const char* name, int creationFlags) = 0;
-    // Blocks until the texture's header (size, format, flags) is read; any thread.
-    virtual void awaitHeader(ITexture* texture) = 0;
+    // Blocks until the texture's header (size, format, flags) is read; false for a missing or broken file. Any thread.
+    virtual bool awaitHeader(ITexture* texture) = 0;
     // The shader API handle of one frame and channel of a texture; 0 when it has none.
     virtual ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) = 0;
     // What apiHandle tells the streaming without making a handle: the texture is bound in this frame. For a draw whose shader binds a

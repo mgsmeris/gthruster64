@@ -180,6 +180,7 @@ private:
     std::vector<uint8_t> retainedBits_;
     RenderTargetDesc renderTarget_;
     std::unique_ptr<ByteSource> source_;    // open while the streaming chain runs
+    bool integerHdr_ = false;               // read while HDR was the integer kind: half float pixels are held at a sixteenth
 
     std::atomic<TextureState> state_{TextureState::New};
     std::atomic<bool> headerReady_{false};

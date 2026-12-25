@@ -12,6 +12,7 @@ struct TextureSystemConfig {
     uint64_t frameUploadBudget = 16ull << 20;    // bytes of mips started per frame
     uint32_t tailMaxDimension = 32;              // the first load covers every mip up to this size
     int picmip = 0;
+    bool (*integerHdr)() = nullptr;              // whether HDR is the integer kind now (any thread); null: never
     bool reversedDepth = false;                  // depth buffers are floats with 1 at the near plane (the renderer's convention, sa12/depth.h)
 };
 
@@ -45,7 +46,8 @@ public:
     void onBackBufferResized(int width, int height);
 
     // ---- frame work (game thread)
-    // Starts frame `frame` (a lower number than the current one keeps the current one), resumes deferred mips and pumps.
+    // Starts frame `frame` (a lower number than the current one keeps the current one), resumes deferred mips and pumps. When the HDR
+    // type changed, the half float textures read for the other one are read again as setPicmip does.
     void beginFrame(uint64_t frame);
     // Applies finished uploads and frees dead textures. Cheap when idle.
     void pump();
@@ -69,6 +71,7 @@ public:
     int backBufferWidth() const { return backWidth_; }
     int backBufferHeight() const { return backHeight_; }
     uint64_t frame() const { return frame_.load(std::memory_order_relaxed); }
+    bool integerHdrNow() const { return config_.integerHdr && config_.integerHdr(); }
     int picmip() const { return picmip_.load(std::memory_order_relaxed); }
     TextureStats stats() const;
 
@@ -87,7 +90,7 @@ private:
         Texture* texture;
         int mip;
     };
-    // A file texture read again at the current picmip, for the texture of the same name (setPicmip).
+    // A file texture read again at the current picmip and HDR type, for the texture of the same name (rereadStale).
     struct Replacement {
         Texture* target;
         std::unique_ptr<Texture> contents;
@@ -113,6 +116,10 @@ private:
     void finishChain(Texture& texture);
     void failTexture(Texture& texture, const char* reason);
     void addPublication(Texture& texture, uint32_t firstMip, uint64_t fence);
+    // Starts a replacement for every loaded file texture whose picmip or HDR type is no longer the current one (game thread).
+    void rereadStale(const char* reason);
+    // Whether the texture's half float pixels were read for another HDR type than the current one.
+    bool staleHdr(const Texture& texture) const;
     uint32_t chooseBaseMip(const VtfInfo& info) const;
     G64Priority priorityFor(const Texture& texture) const;
     bool createFileResources(Texture& texture);
@@ -127,6 +134,8 @@ private:
     std::atomic<uint32_t> deadCount_{0};   // textures marked dead and not yet removed: the sweep runs only while there are any
     std::atomic<bool> loading_{false};
     std::atomic<int> picmip_{0};
+    bool frameIntegerHdr_ = false;         // game thread: the HDR type the last frame saw
+    std::atomic<bool> hdrStale_{false};    // a header arrived for a texture staleHdr is true of
     int backWidth_ = 1920, backHeight_ = 1080;
 
     mutable std::mutex mutex_;                                  // textures_, byName_

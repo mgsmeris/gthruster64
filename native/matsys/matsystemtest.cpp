@@ -571,6 +571,37 @@ int main(int argc, char** argv) {
         check(system->FindProceduralMaterial("g64test/nothing", "Other textures", nullptr) != nullptr, "a null tree gives the error material, not a crash");
     }
 
+    std::printf("cubemaps\n");
+    {
+        // As stock's LoadCubeMap: the .hdr file with HDR on, and the engine's default cubemap in place of a missing one.
+        auto* hardware = static_cast<IMaterialSystemHardwareConfig*>(system->GetHardwareConfig(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
+        const auto envmapOf = [&](const char* name) -> std::string {
+            g64ms::IMaterial* shiny = system->FindMaterial(name, "Model textures", true, nullptr);
+            if (!shiny || shiny->IsErrorMaterial()) return "no material";
+            shiny->IncrementReferenceCount();
+            system->CacheUsedMaterials();
+            bool found = false;
+            g64ms::IMaterialVar* var = shiny->FindVar("$envmap", &found, false);
+            auto* cubemap = found ? reinterpret_cast<g64tex::gmod::ITexture*>(var->GetTextureValue()) : nullptr;
+            const std::string file = cubemap ? std::string(cubemap->GetName()) + (cubemap->IsError() ? " (error)" : "") : "no texture";
+            shiny->DecrementReferenceCount();
+            return file;
+        };
+        const bool hdrBefore = hardware->GetHDREnabled();
+        const auto expect = [&](const char* material, const char* file) {
+            const std::string got = envmapOf(material);
+            check(got == file, material, got);
+        };
+        hardware->SetHDREnabled(false);
+        expect("g64test/envmapldr", "engine/defaultcubemap");
+        expect("g64test/envmapmissingldr", "engine/defaultcubemap");
+        hardware->SetHDREnabled(true);
+        check(hardware->GetHDRType() == HDR_TYPE_INTEGER, "HDR is on, of the integer kind");
+        expect("g64test/envmaphdr", "engine/defaultcubemap.hdr");
+        expect("g64test/envmapmissinghdr", "engine/defaultcubemap.hdr");
+        hardware->SetHDREnabled(hdrBefore);
+    }
+
     std::printf("shader DLLs of every dx level\n");
     {
         // Stock loads stdshader_dbg, then stdshader_dx6 up to the hardware's level, then the game's DLLs; Eyeball is only in dx6.

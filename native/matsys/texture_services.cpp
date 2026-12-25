@@ -98,8 +98,11 @@ ITexture* StreamingTextureServices::loadCubeMap(const char* name, int) {
     return wrap(system_.loadFile(name, kCubeMapGroup));
 }
 
-void StreamingTextureServices::awaitHeader(ITexture* texture) {
-    if (g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture))) front->texture().waitForHeader();
+bool StreamingTextureServices::awaitHeader(ITexture* texture) {
+    g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+    if (!front) return false;
+    front->texture().waitForHeader();
+    return front->texture().state() != g64tex::TextureState::Failed;
 }
 
 ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, int frame, int) {

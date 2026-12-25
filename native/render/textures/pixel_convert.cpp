@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace g64tex {
 namespace {
@@ -261,6 +262,34 @@ uint16_t FloatToHalf(float value) {
     }
     const uint32_t rounded = (static_cast<uint32_t>(exponent) << 10) | (mantissa >> 13);
     return static_cast<uint16_t>(sign | (rounded + ((mantissa >> 12) & 1)));
+}
+
+namespace {
+
+// The integer HDR half of every half: 16 bits at 4096 per unit, cut off at both ends (NaN gives 0), then back to a half of
+// 1/65536 per step. Both conversions drop the bits that do not fit, as stock's do.
+std::vector<uint16_t> makeIntegerHdrHalves() {
+    constexpr float kStepsPerUnit = 4096.0f, kLargestStep = 65535.0f, kUnitsPerStep = 1.0f / 65536.0f;
+    std::vector<uint16_t> halves(1u << 16);
+    for (uint32_t half = 0; half < halves.size(); half++) {
+        const float steps = HalfToFloat(static_cast<uint16_t>(half)) * kStepsPerUnit;
+        const float kept = steps > 0.0f ? std::trunc(std::min(steps, kLargestStep)) * kUnitsPerStep : 0.0f;
+        uint16_t nearest = FloatToHalf(kept);
+        if (HalfToFloat(nearest) > kept) nearest--;
+        halves[half] = nearest;
+    }
+    return halves;
+}
+
+}   // namespace
+
+void ScaleHalvesToIntegerHdr(uint8_t* bytes, size_t length) {
+    static const std::vector<uint16_t> kScaled = makeIntegerHdrHalves();
+    for (size_t at = 0; at + sizeof(uint16_t) <= length; at += sizeof(uint16_t)) {
+        uint16_t half;
+        std::memcpy(&half, bytes + at, sizeof half);
+        std::memcpy(bytes + at, &kScaled[half], sizeof half);
+    }
 }
 
 // ---------------------------------------------------------------- block decoders

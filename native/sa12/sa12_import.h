@@ -42,6 +42,8 @@ extern "C" {
 ID3D12Device* Sa12Device();
 // Whether the renderer's depth buffers are reversed floats (gfx_reversed_z); the texture library then makes its depth targets as floats.
 bool Sa12ReversedDepth();
+// Whether HDR is on and of the integer kind: the shaders then multiply environment maps by 16 (any thread).
+bool Sa12IntegerHdr();
 // Makes a shader API texture over `resource` and returns its handle (0 on failure). `views` receives the descriptors to fill.
 // `resource` is null for a null colour target, which has no descriptors.
 intptr_t Sa12ImportTexture(ID3D12Resource* resource, const Sa12ImportInfo* info, Sa12ImportedViews* views);

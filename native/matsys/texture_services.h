@@ -23,7 +23,7 @@ public:
     // A missing or broken file gives a texture that draws as the error stand-in (never null).
     ITexture* load(const char* name, const char* textureGroup, int creationFlags) override;
     ITexture* loadCubeMap(const char* name, int creationFlags) override;
-    void awaitHeader(ITexture* texture) override;
+    bool awaitHeader(ITexture* texture) override;
     ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
     void markBound(ITexture* texture) override;
     ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
