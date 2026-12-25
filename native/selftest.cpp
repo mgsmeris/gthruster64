@@ -1149,6 +1149,7 @@ static bool TestGcWorkerHook()
 }
 
 #include "dispshadow.h"
+#include "dispshadow_ahead.h"
 // Displacement shadow vertices: the installed engine.dll is loaded, its own step (D8980) and
 // the rewrite run on the same fake decals, fragments and mesh builder (fade clamped at both
 // ends, a NaN, index stride 1, every component pointer advanced), and every byte written
@@ -1490,6 +1491,105 @@ static bool TestDispShadow()
     printf("  skybox frame (200 decals, 22,000 fragments, 66,000 vertices), ms warm / cold: engine %.3f / %.3f, rewrite %.3f / %.3f, cached %.3f / %.3f, kept %.3f / %.3f\n",
            skyOrigWarm, skyOrigCold, skyFastWarm, skyFastCold, skyCachedWarm, skyCachedCold, skyKeptWarm, skyKeptCold);
     return bad == 0;
+}
+
+// Terrain shadows cut ahead (dispshadow_ahead.h): the engine's own decal and fragment functions on displacements made here, called
+// through the replaced table as the engine calls them. The cut itself needs a map, so a stand-in for D8890 allocates the fragments.
+namespace fakecut
+{
+constexpr int FragmentsPerDecal = 110;
+constexpr size_t DispSize = 0x308, DispFirstShadowDecal = 0x2F8;
+using AllocFragment = char* (*)(void*, uint16_t, int);
+static AllocFragment g_alloc;
+static int g_cuts;
+static bool Counts(void* disp, uint16_t decal, int* vertices, int* indices)
+{
+    char* const d = dispshadow::ahead::DecalAt(decal);
+    uint8_t& flags = dispshadow::At<uint8_t>(d, dispshadow::ahead::DecalFlags);
+    if (!(flags & dispshadow::ahead::FlagCut))
+    {
+        g_cuts++;
+        flags |= dispshadow::ahead::FlagCut;
+        for (int i = 0; i < FragmentsPerDecal; i++) g_alloc(disp, decal, 3);
+        dispshadow::At<uint32_t>(dispshadow::ahead::DecalAt(decal), dispshadow::ahead::DecalCounts) = FragmentsPerDecal * 0x10003u;   // three vertices and one triangle each
+    }
+    *vertices = FragmentsPerDecal * 3;
+    *indices = FragmentsPerDecal * 3;
+    return true;
+}
+}
+static bool TestDispShadowsAhead()
+{
+    namespace ahead = dispshadow::ahead;
+    int bad = 0;
+    auto expect = [&](bool c, const char* what) { if (!c) { printf("  FAIL: terrain shadows ahead: %s\n", what); bad++; } };
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = en ? ahead::CheckSites(en) : "engine.dll not loaded";
+    expect(!why, why ? why : "");
+    if (why) return false;
+    expect(ahead::Hook(en) && ahead::CheckSites(en), "the table is replaced, and not twice");
+    fakecut::g_alloc = reinterpret_cast<fakecut::AllocFragment>(en + dispshadow::RvaFragmentAlloc);
+    ahead::g_real.counts = &fakecut::Counts;
+    const auto add = reinterpret_cast<ahead::AddFn>(ahead::Virtuals(en)[ahead::SlotAdd]);
+    const auto remove = reinterpret_cast<ahead::RemoveFn>(ahead::Virtuals(en)[ahead::SlotRemove]);
+    const auto counts = reinterpret_cast<ahead::CountsFn>(ahead::Virtuals(en)[ahead::SlotCounts]);
+    alignas(16) static unsigned char disp[2][fakecut::DispSize];
+    static unsigned char shadows[1024][ahead::ShadowSize], manager[ahead::ManagerShadows + sizeof(void*)];
+    dispshadow::At<void*>(manager, ahead::ManagerShadows) = shadows;
+    void* const realManager = dispshadow::At<void*>(en, dispshadow::RvaShadowMgr);
+    dispshadow::At<void*>(en, dispshadow::RvaShadowMgr) = manager;
+    for (auto& d : disp) dispshadow::At<uint16_t>(d, fakecut::DispFirstShadowDecal) = dispshadow::NoHandle;
+    const auto fragments = [&] { return ahead::g_inUse; };
+    const auto flags = [&](uint16_t decal) { return dispshadow::At<uint8_t>(ahead::DecalAt(decal), ahead::DecalFlags); };
+    const auto settle = [&] { int frames = 0; for (; !ahead::g_waiting.empty() && frames < 5000; frames++) ahead::Frame(); return frames; };
+    const int before = fragments();
+    int v = 0, n = 0;
+
+    const uint16_t still = add(disp[0], 5), moving = add(disp[0], 6), early = add(disp[1], 7);
+    expect(counts(disp[1], early, &v, &n) && fakecut::g_cuts == 1 && ahead::g_totals.onDemand == 1 && !ahead::g_totals.onDemandRested, "a view that comes first cuts on demand");
+    ahead::Frame();
+    ahead::Frame();
+    remove(disp[0], moving);
+    const uint16_t again = add(disp[0], 6);
+    expect(again == moving && fakecut::g_cuts == 1, "nothing is cut before it has rested; a shadow projected again has the same number");
+    ahead::Frame();
+    expect(fakecut::g_cuts == 2 && (flags(still) & ahead::FlagCut) && !(flags(again) & ahead::FlagCut), "the decal that rested is cut, the one made anew is not");
+    settle();
+    expect(fakecut::g_cuts == 3 && ahead::g_totals.ahead == 2 && fragments() - before == 3 * fakecut::FragmentsPerDecal, "each decal is cut once");
+    expect(counts(disp[0], still, &v, &n) && v == 3 * fakecut::FragmentsPerDecal && fakecut::g_cuts == 3 && ahead::g_totals.aheadDrawn == 1, "a view finds it cut");
+    shadows[6][ahead::ShadowPlanes] = 3;
+    expect(counts(disp[0], again, &v, &n) && fakecut::g_cuts == 4 && ahead::g_totals.cutAgain == 1 && fragments() - before == 3 * fakecut::FragmentsPerDecal,
+           "a decal cut from other clip planes than the view has is cut again");
+    remove(disp[0], still); remove(disp[0], again); remove(disp[1], early);
+    expect(fragments() == before, "the engine's removal frees what was cut ahead");
+
+    // Far more decals than the 16-bit fragment numbers allow.
+    std::vector<uint16_t> many;
+    for (int i = 0; i < 700; i++) many.push_back(add(disp[i & 1], static_cast<uint16_t>(i)));
+    const int frames = settle();
+    expect(frames > 1, "the work is spread over frames");
+    expect(fragments() > ahead::MostFragmentsAhead - fakecut::FragmentsPerDecal && fragments() <= ahead::MostFragmentsAhead + fakecut::FragmentsPerDecal, "nothing is cut ahead above the limit");
+    int drawn = 0;
+    for (size_t i = many.size(); i-- > many.size() - 400;) drawn += counts(disp[i & 1], many[i], &v, &n) && (flags(many[i]) & ahead::FlagCut);
+    expect(drawn == 400 && ahead::g_totals.givenBack > 0 && fragments() <= 400 * fakecut::FragmentsPerDecal + before, "a view that needs the room gets it");
+    drawn = 0;
+    for (size_t i = 0; i < 100; i++) drawn += counts(disp[i & 1], many[i], &v, &n) && (flags(many[i]) & ahead::FlagCut);
+    expect(drawn == 100, "what was given back is cut on demand");
+
+    for (size_t i = 0; i < many.size(); i++) remove(disp[i & 1], many[i]);
+    expect(fragments() == before && !(flags(many[0]) & ahead::FlagCut), "every fragment is free again");
+
+    // Map end: the displacements go without their decals being removed.
+    const uint16_t late = add(disp[0], 9);
+    ahead::Forget();
+    const int cuts = fakecut::g_cuts;
+    for (int i = 0; i < 10; i++) ahead::Frame();
+    expect(late != dispshadow::NoHandle && fakecut::g_cuts == cuts && ahead::g_waiting.empty(), "nothing of a map that ended is touched");
+    remove(disp[0], late);
+    dispshadow::At<void*>(en, dispshadow::RvaShadowMgr) = realManager;
+    expect(!ahead::Unhook(en) && !ahead::CheckSites(en), "removal restores the engine's table");
+    printf("terrain shadows ahead: %s (700 decals over %d frames)\n", bad ? "FAILED" : "OK", frames);
+    return !bad;
 }
 
 #include "modelrefresh.h"
@@ -4104,7 +4204,7 @@ int wmain(int argc, wchar_t** argv)
     if (!GetAll(lua)) return 2;
     if (argc == 3 && !wcscmp(argv[2], L"--vprof")) return TestVprofRec() ? 0 : 1;
     if (argc == 3 && !wcscmp(argv[2], L"--bindings")) return TestLuaBindings() ? 0 : 1;   // the Lua binding rewrites alone
-    if (argc == 3 && !wcscmp(argv[2], L"--dispshadow")) return TestDispShadow() ? 0 : 1;  // the displacement shadow step and its cache alone
+    if (argc == 3 && !wcscmp(argv[2], L"--dispshadow")) return TestDispShadow() && TestDispShadowsAhead() ? 0 : 1;  // the displacement shadow step and its cache alone
     if (argc == 3 && !wcscmp(argv[2], L"--modelrefresh")) return TestModelRefresh() ? 0 : 1;
     if (argc == 3 && !wcscmp(argv[2], L"--glyphs")) return TestGlyphLookup() ? 0 : 1;    // the glyph search rewrite alone
 
@@ -4196,7 +4296,7 @@ int wmain(int argc, wchar_t** argv)
     bool qmsOk = TestQms();
     bool poolOk = TestJobPool();
     bool bonesOk = TestBones() & TestIkGuard() & TestModelRefresh();
-    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestGlyphLookup() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
+    bool shadowOk = TestShadowStat() & TestGcWorkerHook() & TestDispShadow() & TestDispShadowsAhead() & TestGlyphLookup() & TestLightCache() & TestLightStyles() & TestPhysSqrt();
     bool loadOk = TestLoadScreen() & TestLoadBar() & TestReadAhead() & TestPackCache() & TestImageResize() & TestLoadProf();
     bool matOk = TestMatCache();
     bool bindOk = TestLuaBindings();

@@ -52,6 +52,7 @@
 #include "particletraces.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
+#include "dispshadow_ahead.h"
 #include "modelrefresh.h"
 #include "glyphlookup.h"
 #include "lightcache.h"
@@ -1562,6 +1563,7 @@ static void OpenLogFrame(bool hitch)
 }
 
 static void (*g_texFrame)();
+static bool g_dispShadowsAheadOn;           // terrain shadows are cut ahead of their first view (dispshadow_ahead.h)
 // ---- Telemetry for the overlay and benchmarks (telemetry.h) -------------------------------
 // Named shared memory, written by this module only: one record per game frame and events.
 // gthruster64.exe reads it without an ETW session or administrator rights.
@@ -1767,6 +1769,7 @@ static void HitchCheck()
     bool first = lastFrame < 0;
     lastFrame = frame;
     if (g_gcPacing) NewVmGcFrame();
+    if (g_dispShadowsAheadOn) dispshadow::ahead::Frame();
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     // While the window is in the background the engine slows its frames on purpose (fps_max_nofocus): those long frames are
@@ -2349,6 +2352,36 @@ static void RemoveShadowStat()   // game thread, between frames
 static unsigned char* g_dispShadowAt;   // engine base while installed
 static bool g_dispShadowCacheOn;        // the fragment allocation is hooked and the vertex cache in use
 
+// Terrain shadows cut before a view needs them (dispshadow_ahead.h).
+static void InstallDispShadowsAhead(unsigned char* en)   // game thread, between frames
+{
+    if (!OptionOn("disp_shadows_ahead")) return;
+    const char* why = dispshadow::ahead::CheckSites(en);
+    if (!why && !dispshadow::ahead::Hook(en))
+    {
+        why = "could not unprotect the virtual table";
+        dispshadow::ahead::Unhook(en);
+    }
+    g_dispShadowsAheadOn = !why;
+    if (why) Log("displacement shadows: not cut ahead (%s)", why);
+    else Log("displacement shadows: cut ahead of their first view, up to %.2f ms a frame", dispshadow::ahead::MsPerFrame);
+}
+static void LogDispShadowsAhead()   // game thread
+{
+    if (!g_dispShadowsAheadOn) return;
+    static dispshadow::ahead::Totals last;
+    const dispshadow::ahead::Totals now = dispshadow::ahead::g_totals;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    const auto ms = [&](int64_t ticks) { return double(ticks) * 1000.0 / double(f.QuadPart); };
+    if (now.ahead != last.ahead || now.onDemand != last.onDemand)
+        Log("displacement shadows, first cuts: %llu decals ahead in %.1f ms, %llu of those cut ahead drawn; %llu on demand in %.1f ms, %llu of them at least %u frames old; %llu given back, %llu cut again; %u fragments in use",
+            now.ahead - last.ahead, ms(now.aheadTicks - last.aheadTicks), now.aheadDrawn - last.aheadDrawn, now.onDemand - last.onDemand,
+            ms(now.onDemandTicks - last.onDemandTicks), now.onDemandRested - last.onDemandRested, dispshadow::ahead::RestFrames,
+            now.givenBack - last.givenBack, now.cutAgain - last.cutAgain, unsigned(dispshadow::ahead::g_inUse));
+    last = now;
+}
+
 static void InstallDispShadowOnce()   // game thread, between frames: no shadow list is being built
 {
     static bool tried;
@@ -2371,6 +2404,7 @@ static void InstallDispShadowOnce()   // game thread, between frames: no shadow 
     g_dispShadowCacheOn = true;
     Log("displacement shadows: finished vertices kept per decal until its fragments or shadow change");
 
+    InstallDispShadowsAhead(en);
     if (!OptionOn("disp_shadows_kept")) return;
     const HMODULE renderer = GetModuleHandleW(L"g64render.dll");
     const auto kept = renderer ? reinterpret_cast<g64ms::KeptVerticesFn>(GetProcAddress(renderer, g64ms::kKeptVerticesExport)) : nullptr;
@@ -2938,6 +2972,9 @@ static void LogMatCache()   // any thread: reads counters only
 static void RemoveDispShadow()
 {
     if (!g_dispShadowAt) return;
+    if (g_dispShadowsAheadOn)
+        if (const char* why = dispshadow::ahead::Unhook(g_dispShadowAt)) Log("displacement shadows: virtual functions left in place (%s)", why);
+    g_dispShadowsAheadOn = false;
     if (g_dispShadowCacheOn)
         if (const char* why = dispshadow::UnhookCache(g_dispShadowAt)) Log("displacement shadows: fragment allocation left in place (%s)", why);
     g_dispShadowCacheOn = false;
@@ -3203,7 +3240,7 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogParticleTraces(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogParticleTraces(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogDispShadowsAhead(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleTraces(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
