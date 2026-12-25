@@ -29,7 +29,7 @@ constexpr int kInterfaceOk = 0;
 constexpr int kInterfaceFailed = 1;
 
 // The services of the draw path come from the material system and the data cache the engine connected: the material system's
-// G64StudioServices001 when it has one (ours, which records into the command stream the render thread executes), otherwise the
+// G64StudioServices002 when it has one (ours, which records into the command stream the render thread executes), otherwise the
 // stock-interface path over its render context, which carries every draw out at the call. The model files come from the data cache's
 // own interfaces. Connect fails, as stock's does when an interface it needs does not answer, when the material system, the data
 // cache or the shared core is missing, and the engine falls back to its own message instead of drawing through a half-connected object.

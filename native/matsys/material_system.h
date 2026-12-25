@@ -155,7 +155,7 @@ private:
     std::unique_ptr<RenderBackend> backend_;
     ITexture* errorTexture_ = nullptr;   // the texture named "error", one reference held while the device exists
     PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
-    StudioServices studio_;      // G64StudioServices001: the renderer's part of studiorender's draw path, served in the modes with a render queue
+    StudioServices studio_;      // G64StudioServices002: the renderer's part of studiorender's draw path, served in the modes with a render queue
     std::unique_ptr<SystemTail> tail_;
     std::unique_ptr<SystemConsole> console_;
 };
