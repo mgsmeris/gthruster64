@@ -9,6 +9,7 @@
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "materialsystem/imesh.h"
 #include "mathlib/vmatrix.h"
+#include "tier0/dbg.h"
 
 #include "../render/textures/gmod_interfaces.h"
 
@@ -299,6 +300,18 @@ void StockFront::releaseGeometry(GeometryHandle handle) {
     return mesh;
 }
 
+// The game's material system has no accumulator for morphs, and divides by its height, when the renderer reports slow vertex textures: stock
+// flexes on the CPU then (0x64280, 0x60BE0, 0xDE20). Asked at the first flexed draw, when the device is there.
+bool StockFront::takesMorphs() {
+    if (!takesMorphs_) {
+        int code = 0;
+        auto* hardware = static_cast<IMaterialSystemHardwareConfig*>(system_.GetHardwareConfig(kHardwareConfigInterface, &code));
+        takesMorphs_ = hardware && hardware->HasFastVertexTextures();
+        if (!*takesMorphs_) Warning("studiorender: the renderer has no fast vertex textures, models are drawn without their flexes\n");
+    }
+    return *takesMorphs_;
+}
+
 void StockFront::drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
                               const ColorStream* colors, const FlexDraw* flex) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
@@ -306,7 +319,7 @@ void StockFront::drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle 
     if (!mesh) return;
     // A flexed range: its mesh holds the range's vertices from the first, so the vertex ids the shader reads are the morph's own.
     bool morphBound = false;
-    if (flex) {
+    if (flex && takesMorphs()) {
         const std::vector<RangeMorph>& ranges = geometry->desc.morphs;
         geometry->morphs.resize(ranges.size(), nullptr);
         for (size_t i = 0; i < ranges.size(); ++i) {

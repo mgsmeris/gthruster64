@@ -11,6 +11,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -63,11 +64,13 @@ private:
 
     void adopt(Geometry& geometry) const;
     void pumpPending() const;
+    bool takesMorphs();
     ::IMesh* rangeMesh(g64ms::IMatRenderContext& context, Geometry& geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount);
 
     g64ms::IMaterialSystem& system_;
     std::thread::id gameThread_;
     uint64_t frame_ = 0;
+    std::optional<bool> takesMorphs_;
     std::vector<Prepared*> pendingBinds_;
     std::vector<std::unique_ptr<uint8_t[]>> frameData_;
     g64ms::IMaterial* glint_ = nullptr;
