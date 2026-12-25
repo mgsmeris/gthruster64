@@ -2805,7 +2805,8 @@ static void InstallLuaCallsOnce()   // game thread, between frames: no Lua call 
 
 static void RemoveLuaCalls()
 {
-    for (luac::Site& site : luac::Sites) luac::Unhook(site);
+    for (luac::Site& site : luac::Sites)
+        if (const char* why = luac::Unhook(site)) Log("Lua C calls: %s not restored (%s)", site.name, why);
     g_luaCallsOn = 0;
 }
 

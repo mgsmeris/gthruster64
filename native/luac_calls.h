@@ -19,6 +19,7 @@ struct Site
     void* fast;
     void** orig;
     unsigned char entry[8];   // the shipped first bytes while hooked
+    unsigned char hooked[8];  // and ours
     unsigned char* at;        // the hooked entry
 };
 template <class F> void* Code(F* f) { return reinterpret_cast<void*>(f); }
@@ -44,6 +45,7 @@ inline const entsgetall::Range Inlined[] = {
     { 0xB1060, 0x15, 0x9923f968cd6d0f84ull, false },                 // CLuaObject::IsTable
     { 0xB0030, 0x09, 0xae281a092a69ce8full, false },                 // CLuaObject::SetFromStack, and the slot it calls
     { 0xB0DE0, 0x81, 0x413e3d3dee6104bbull, false },
+    { 0xB0F20, 0x4A, 0xc75a3657448ba23bull, false },                 // CLuaObject::UnReference: skipped for an object without a reference
     { entsgetall::RvaEntPush, 0x60, 0x1a9ef378018ac5e5ull, false }, { entsgetall::RvaLuaEntity, 0x180, 0xbf3dcffdb6a9b9d9ull, false },
 };
 // CLuaInterface: the slot, the function in it, and its bytes.
@@ -72,7 +74,7 @@ inline const IfaceSlot IfaceSlots[] = {
 };
 // CLuaObject slots the rewrites stand in for.
 struct ObjSlot { size_t slot, rva; };
-inline const ObjSlot ObjSlots[] = { { 0x08, 0xB0030 }, { 0x18, entsgetall::RvaObjType }, { 0x108, entsgetall::RvaObjPush }, { 0x118, 0xB1060 }, { 0x1F8, 0xB0DE0 } };
+inline const ObjSlot ObjSlots[] = { { 0x08, 0xB0030 }, { SlotObjUnref, 0xB0F20 }, { 0x18, entsgetall::RvaObjType }, { 0x108, entsgetall::RvaObjPush }, { 0x118, 0xB1060 }, { 0x1F8, 0xB0DE0 } };
 
 inline const char* BindApi(HMODULE luaShared)
 {
@@ -135,18 +137,22 @@ inline bool Hook(Site& s, unsigned char* cl, unsigned char* stub)
     FlushInstructionCache(GetCurrentProcess(), stub, StubSize);
     void* const direct = *s.orig;
     *s.orig = trampoline;
-    unsigned char jump[8];
-    memcpy(jump, s.entry, 8);
+    memcpy(s.hooked, s.entry, 8);
     const int rel = static_cast<int>(stub - (at + 5));
-    jump[0] = 0xE9;
-    memcpy(jump + 1, &rel, 4);
-    if (!WriteEntry(at, jump)) { *s.orig = direct; return false; }
+    s.hooked[0] = 0xE9;
+    memcpy(s.hooked + 1, &rel, 4);
+    if (!WriteEntry(at, s.hooked)) { *s.orig = direct; return false; }
     s.at = at;
     return true;
 }
-// The stub stays: a call that is inside a rewrite still returns through it.
-inline void Unhook(Site& s)
+// nullptr when the shipped entry is back (or was never replaced), else why not. An entry that another module has hooked
+// since is left alone. The stub stays: a call that is inside a rewrite can still go through its trampoline.
+inline const char* Unhook(Site& s)
 {
-    if (s.at && WriteEntry(s.at, s.entry)) s.at = nullptr;
+    if (!s.at) return nullptr;
+    if (memcmp(s.at, s.hooked, sizeof s.hooked)) return "another module has hooked the function since";
+    if (!WriteEntry(s.at, s.entry)) return "a code page could not be unprotected";
+    s.at = nullptr;
+    return nullptr;
 }
 }
