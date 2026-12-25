@@ -20,6 +20,9 @@ voxel_bitmap=1
 physics_isqrt=1
 ents_getall=1
 trace_results=1
+# lua_c_calls: the helpers the game's own C functions read Lua arguments and table fields with, return entities with, and
+# Vector.__index: same results, errors and order, fewer steps (docs/lua-c-functions.md). Not tested in game
+lua_c_calls=0
 light_styles=1
 # full_batches: the world and decal passes draw a full batch list and go on, instead of leaving out the rest
 full_batches=1

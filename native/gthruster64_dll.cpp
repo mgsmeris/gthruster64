@@ -63,6 +63,7 @@
 #include "matcache.h"
 #include "entsgetall.h"
 #include "traceresult.h"
+#include "luac_calls.h"
 #include "telemetry.h"
 #include "sa12/enginestate.h"
 #include "profiler.h"
@@ -2773,6 +2774,40 @@ static void RemoveTraceResult()
     g_traceResultAt = nullptr;
 }
 
+// The C functions Lua calls most (luac_calls.h): argument, field and entity helpers, Vector.__index.
+static int g_luaCallsOn;   // how many are hooked
+
+static void InstallLuaCallsOnce()   // game thread, between frames: no Lua call is running
+{
+    static bool tried;
+    if (tried || !OptionOn("lua_c_calls")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    HMODULE luaMod = GetModuleHandleW(L"lua_shared.dll");
+    auto lua = reinterpret_cast<unsigned char*>(luaMod);
+    const char* why = luaMod ? luac::BindApi(luaMod) : "lua_shared.dll not loaded";
+    if (!why) why = luac::CheckCommon(cl, lua);
+    unsigned char* stubs = why ? nullptr : AllocNear(cl, luac::SiteCount * luac::StubSize);
+    if (!why && !stubs) why = "no memory near the module";
+    if (why) { Log("Lua C calls: not rewritten (%s)", why); return; }
+    luac::Bind(cl, lua);
+    for (size_t i = 0; i < luac::SiteCount; i++)
+    {
+        luac::Site& site = luac::Sites[i];
+        if (!luac::Known(site, cl)) { Log("Lua C calls: %s not rewritten (differs from the known build)", site.name); continue; }
+        if (luac::Hook(site, cl, stubs + i * luac::StubSize)) g_luaCallsOn++;
+        else Log("Lua C calls: %s not rewritten (could not unprotect it)", site.name);
+    }
+    Log("Lua C calls: %d of %zu functions rewritten (same results, fewer steps)", g_luaCallsOn, luac::SiteCount);
+}
+
+static void RemoveLuaCalls()
+{
+    for (luac::Site& site : luac::Sites) luac::Unhook(site);
+    g_luaCallsOn = 0;
+}
+
 static void RemoveLightCache()
 {
     if (!g_lightCacheAt) return;
@@ -3094,6 +3129,7 @@ static void RunTasks(lua_State* main)
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
+        InstallLuaCallsOnce();
         InstallEngineFrameOnce();
         InstallGcWorkerOnce();
         InstallRenderWaitOnce();
@@ -3112,7 +3148,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3165,6 +3201,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
+        InstallLuaCallsOnce();
         ConsoleBanner();
         busy = false;
     }
@@ -3786,6 +3823,7 @@ R"(  |___/)",
         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work", ourMaterialSystem },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },
         { g_traceResultAt != nullptr, "trace results", "util.Trace* result tables filled directly" },
+        { g_luaCallsOn > 0, "Lua C calls", "arguments and fields read in fewer steps" },
         { g_bigAllocOn,           "large-block allocator",   "faster big memory blocks" },
         { g_lookupOn,             "file lookup cache",       "skips failed disk lookups", ourFileSystem },
         { g_texCall != nullptr,   "low-res-first textures",  "small mips at load", ourMaterialSystem },

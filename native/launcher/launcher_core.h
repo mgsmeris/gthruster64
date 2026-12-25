@@ -640,6 +640,7 @@ inline const std::vector<Feature>& Features()
     static const std::vector<Feature> list = {
         { "lua_vm", {}, L"LuaJIT 2.1", L"runs Lua scripts on a newer LuaJIT", Group::Lua, true },
         { "ents_getall", { "trace_results" }, L"Faster ents.GetAll and traces", L"builds their result tables directly", Group::Lua, true },
+        { "lua_c_calls", {}, L"Lighter script calls", L"same results in fewer steps; untested", Group::Lua, false },
         { "gc_worker", {}, L"Lua garbage collection thread", L"second thread, needs LuaJIT 2.1; untested", Group::Lua, false },
 
         { "worker_pool", {}, L"More worker threads", L"engine jobs use all CPU cores", Group::Engine, true },
