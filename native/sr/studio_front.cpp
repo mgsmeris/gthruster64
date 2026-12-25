@@ -376,7 +376,9 @@ bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* 
     const bool decals = info.decals && (staticProp || renderMeshCount_ == 0) && !(flags & (kDrawNoDecals | kDrawTranslucentOnly));
     const auto drawDecals = [&](uint32_t pass) {
         if (!decals) return;
-        drawer_->drawModel(context_, argsFor(info, static_cast<StudioHardwareData*>(info.hardwareData), bones, numBones, flags, pass), nullptr);
+        DrawArgs args = argsFor(info, static_cast<StudioHardwareData*>(info.hardwareData), bones, numBones, flags, pass);
+        args.rigid = staticProp;
+        drawer_->drawModel(context_, args, nullptr);
         flushUnframedDraws();
     };
     drawDecals(kPassDecals);
@@ -489,6 +491,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const bool farView = services_->farView && services_->farView();
     args.runsProxies = runsProxies;
+    args.rigid = true;
     // What is left out below still leaves its modulation in the materials, and their proxies are called.
     const auto passBy = [&](uint32_t leftOut) {
         if (leftOut == 0) return;

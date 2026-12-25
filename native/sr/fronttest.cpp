@@ -880,6 +880,31 @@ void testBakedColours(const PackLibrary& library, const std::vector<std::string>
     }
 }
 
+// A model with bones placed as a static prop (maps do it with models made without $staticprop): stock puts every bone where the prop is.
+void testStaticPropBones(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene, [](const HardwareModel& model) { return model.numBones > 1; })) return check(false, "a model with bones was found");
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    const BoneMatrix place = {{{0, -1, 0, 10}, {1, 0, 0, 20}, {0, 0, 1, 30}}};
+    rig.front.DrawModelStaticProp(info, reinterpret_cast<const Matrix3x4&>(place), 0);
+    rig.front.EndFrame();
+    rig.render.presentFrame();
+    rig.render.executeFrames();
+    const std::vector<BoneMatrix> all(static_cast<size_t>(hardwareModelOf(&scene.hardware)->numBones), place);
+    size_t palettes = 0, wrong = 0;
+    for (const auto& frame : rig.render.frames)
+        for (const Op& op : frame) {
+            if (op.code != OpCode::Palette) continue;
+            ++palettes;
+            wrong += op.c != all.size() || op.a != hashBytes(all.data(), all.size() * sizeof(BoneMatrix));
+        }
+    check(palettes == 1 && wrong == 0, "every bone of a static prop is where the prop is");
+    rig.front.UnloadModel(&scene.hardware);
+}
+
 // Slot 43 through the front: the model is read once, a second call releases the first one's vectors, and the caller can free what it was given.
 void testFrontTriangles(const PackLibrary& library, const std::vector<std::string>& paths) {
     EngineAllocator memory;
@@ -1741,6 +1766,7 @@ int main(int argc, char** argv) {
     testPasses(library, candidates);
     testBakedColours(library, candidates);
     testRenderMeshes(library, candidates);
+    testStaticPropBones(library, candidates);
     testEyeGlintDraws(library, library.modelPaths());
     testEyelidDraws(library, library.modelPaths());
     testUnloadDuringDecals(library, candidates);

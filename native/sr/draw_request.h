@@ -47,6 +47,7 @@ struct DrawArgs {
     bool groupable = false;                            // a static prop: its model pass may be drawn grouped with other props' (setGroupable)
     bool runsProxies = true;                           // false for the later instances of an array: stock goes through the meshes once for all
     bool modulates = true;                             // false for a debug material that stands in for the model's: stock leaves its colour alone
+    bool rigid = false;                                // a static prop: every bone is where the model is, without its pose (stock 0x5C8C0)
     std::optional<LightingState> decalLighting;        // DrawModelInfo's own cube and lights (bStaticLighting): stock lights the decals with them
     std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals and kPassLitDecals
     const ShadowCaster* shadows = nullptr;             // for kPassShadows and kPassLitDecals

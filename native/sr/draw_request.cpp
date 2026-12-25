@@ -426,9 +426,16 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->groupable = args.groupable;
     request->lighting = &block->lighting;
     request->decalLighting = args.decalLighting ? copyToArena(front_, &*args.decalLighting, 1) : nullptr;
-    request->numBones = args.numBones;
-    request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));
-    request->poseToWorld = posedBones(front_, *model, request->bones, args.numBones, lod);
+    if (args.rigid) {
+        request->numBones = std::max(model->numBones, 1);
+        BoneMatrix* bones = arenaArray<BoneMatrix>(front_, static_cast<size_t>(request->numBones));
+        std::fill_n(bones, request->numBones, args.bones[0]);
+        request->bones = request->poseToWorld = bones;
+    } else {
+        request->numBones = args.numBones;
+        request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));
+        request->poseToWorld = posedBones(front_, *model, request->bones, args.numBones, lod);
+    }
     request->numFlexWeights = args.flexWeights ? args.numFlexWeights : 0;
     request->flexWeights = args.flexWeights ? copyToArena(front_, args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
     request->flexDelayedWeights = args.flexWeights && args.flexDelayedWeights ? copyToArena(front_, args.flexDelayedWeights, static_cast<size_t>(args.numFlexWeights)) : request->flexWeights;
