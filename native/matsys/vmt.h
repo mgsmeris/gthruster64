@@ -40,6 +40,8 @@ struct VmtParseOptions {
     // The stock loader creates its KeyValues without UsesEscapeSequences(true) (observed in
     // CMaterialSubRect::PrecacheVars; assumed the same for CMaterial), so backslashes in quoted text stay.
     bool escapeSequences = false;
+    // Whose text it is: with a name the errors are printed as stock prints them, "KeyValues Error: ... in file <name>".
+    std::string_view fileName;
 };
 
 class VmtDoc {

@@ -1,7 +1,9 @@
 // The .vmt text parser: a port of KeyValues::ReadToken, LoadFromBuffer and RecursiveLoadFromBuffer
 // (sdk2013/mp/src/tier1/KeyValues.cpp, the code the stock engine links) onto VmtDoc's flat node array.
 #include "vmt.h"
+#include "diag.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -13,9 +15,9 @@ namespace g64ms {
 namespace {
 
 // KeyValues.cpp KEYVALUES_TOKEN_SIZE: a token keeps at most this many bytes minus the terminator.
-constexpr size_t kMaxTokenBytes = 1023;
-// RecursiveLoadFromBuffer stops at a key-stack depth of 100.
-constexpr int kMaxDepth = 100;
+constexpr size_t kMaxTokenBytes = 4095;
+// RecursiveLoadFromBuffer stops above this place on the key stack, which holds two entries for each open section.
+constexpr int kMaxStackLevel = 100;
 
 bool isSpace(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 
@@ -65,8 +67,8 @@ public:
             if (!readToken(key) || key.text.empty()) break;
 
             if (equalsIgnoreCase(key.text, "#include") || equalsIgnoreCase(key.text, "#base")) {
-                Token ignored;
-                readToken(ignored);
+                Token file;
+                if (!readToken(file) || file.text.empty()) error(equalsIgnoreCase(key.text, "#base") ? "#base is NULL " : "#include is NULL ");
                 ++doc_.unsupportedDirectives_;
                 continue;
             }
@@ -80,7 +82,7 @@ public:
                 if (!readToken(open)) open = Token{};
             }
             if (open.text == "{" && !open.quoted) {
-                parseSection(root, 0);
+                parseSection(root);
             } else {
                 error("LoadFromBuffer: missing {");
             }
@@ -97,9 +99,38 @@ private:
 
     static bool equalsIgnoreCase(std::string_view a, std::string_view b) { return VmtDoc::equalsIgnoreCase(a, b); }
 
+    // KeyValues.cpp CKeyValuesErrorStack::ReportError: the message, then the keys the parser is in and, in "(*...*)", those it was in.
     void error(const char* message) {
         if (doc_.errorCount_++ == 0) doc_.firstError_ = message;
+        if (options_.fileName.empty()) return;
+        Warn("KeyValues Error: %s in file %.*s\n", message, static_cast<int>(options_.fileName.size()), options_.fileName.data());
+        bool any = false;
+        for (int i = 0; i < (std::min)(stackMax_, kStackEntries); ++i) {
+            const std::string_view key = stack_[i];
+            if (key.empty()) continue;
+            Warn(i < stackSize_ ? "%.*s, " : "(*%.*s*), ", static_cast<int>(key.size()), key.data());
+            any = true;
+        }
+        if (any) Warn("\n");
     }
+
+    // CKeyErrorContext: a place on the key stack for as long as it lives, without a name until one is set.
+    class StackPlace {
+    public:
+        StackPlace(VmtParser& parser, std::string_view key) : parser_(parser), level_(parser.stackSize_++) {
+            set(key);
+            parser_.stackMax_ = (std::max)(parser_.stackMax_, level_);
+        }
+        ~StackPlace() { --parser_.stackSize_; }
+        StackPlace(const StackPlace&) = delete;
+        StackPlace& operator=(const StackPlace&) = delete;
+        void set(std::string_view key) { if (level_ < kStackEntries) parser_.stack_[level_] = key; }
+        int level() const { return level_; }
+
+    private:
+        VmtParser& parser_;
+        int level_;
+    };
 
     // Returns false at the end of the input (the stock function returns a null pointer).
     bool readToken(Token& token) {
@@ -135,7 +166,7 @@ private:
         }
         size_t length = static_cast<size_t>(p_ - start);
         if (length > kMaxTokenBytes) {
-            error("ReadToken overflow");
+            error(" ReadToken overflow");
             length = kMaxTokenBytes;
         }
         token.text = std::string_view(start, length);
@@ -188,26 +219,29 @@ private:
     }
 
     // RecursiveLoadFromBuffer for the block whose "{" has just been read.
-    void parseSection(uint32_t section, int depth) {
-        if (depth > kMaxDepth) {
-            error("RecursiveLoadFromBuffer: recursion overflow");
+    void parseSection(uint32_t section) {
+        const StackPlace own(*this, doc_.nodes_[section].key);
+        if (own.level() > kMaxStackLevel) {
+            error("RecursiveLoadFromBuffer:  recursion overflow");
             return;
         }
+        StackPlace current(*this, {});
         for (;;) {
             bool accepted = true;
 
             Token name;
             if (!readToken(name)) {
-                error("RecursiveLoadFromBuffer: got EOF instead of keyname");
+                error("RecursiveLoadFromBuffer:  got EOF instead of keyname");
                 return;
             }
             if (name.text.empty()) {
-                error("RecursiveLoadFromBuffer: got empty keyname");
+                error("RecursiveLoadFromBuffer:  got empty keyname");
                 return;
             }
             if (name.text == "}" && !name.quoted) return;
 
             const uint32_t node = doc_.newNode(section, name.text);
+            current.set(name.text);
 
             Token value;
             bool haveValue = readToken(value);
@@ -216,19 +250,20 @@ private:
                 haveValue = readToken(value);
             }
             if (!haveValue) {
-                error("RecursiveLoadFromBuffer: got NULL key");
+                error("RecursiveLoadFromBuffer:  got NULL key");
                 return;
             }
             if (value.text == "}" && !value.quoted) {
-                error("RecursiveLoadFromBuffer: got } in key");
+                error("RecursiveLoadFromBuffer:  got } in key");
                 return;
             }
 
             if (value.text == "{" && !value.quoted) {
-                parseSection(node, depth + 1);
+                current.set({});
+                parseSection(node);
             } else {
                 if (value.conditional) {
-                    error("RecursiveLoadFromBuffer: got conditional between key and value");
+                    error("RecursiveLoadFromBuffer:  got conditional between key and value");
                     return;
                 }
                 classify(doc_.nodes_[node], value.text);
@@ -294,6 +329,10 @@ private:
     const char* p_;
     const char* end_;
     VmtParseOptions options_;
+    static constexpr int kStackEntries = 64;
+    std::string_view stack_[kStackEntries];
+    int stackSize_ = 0;
+    int stackMax_ = 0;
 };
 
 bool VmtDoc::equalsIgnoreCase(std::string_view a, std::string_view b) {

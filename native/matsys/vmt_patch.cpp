@@ -78,6 +78,11 @@ bool isPatch(const VmtDoc& doc) {
     return doc.root() != VmtDoc::kNone && VmtDoc::equalsIgnoreCase(doc.node(doc.root()).key, "patch");
 }
 
+VmtParseOptions named(VmtParseOptions options, std::string_view fileName) {
+    options.fileName = fileName;
+    return options;
+}
+
 }   // namespace
 
 bool IsValidIncludePath(std::string_view path) {
@@ -105,7 +110,7 @@ void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const Vm
         return;
     }
     VmtDoc original;
-    original.parseOwned(std::move(bytes), options);
+    original.parseOwned(std::move(bytes), named(options, path));
 
     VmtDoc loaded[2];   // the include being read and the one before it; they outlive the patch block
     VmtDoc* current = &original;
@@ -133,7 +138,7 @@ void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const Vm
                 result.vmt = std::move(original);
                 return;
             }
-            loaded[next].parseOwned(std::move(bytes), options);
+            loaded[next].parseOwned(std::move(bytes), named(options, include));
             current = &loaded[next];
             next ^= 1;
             result.includes.push_back(include);
