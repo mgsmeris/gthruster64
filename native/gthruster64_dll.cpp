@@ -58,6 +58,8 @@
 #include "proprelight.h"
 #include "lightstyles.h"
 #include "physsqrt.h"
+#include "engine/longframe.h"
+#include "engine/packets.h"
 #include "matcache.h"
 #include "entsgetall.h"
 #include "traceresult.h"
@@ -2500,6 +2502,34 @@ static void InstallLightCacheOnce()   // game thread, between frames: no light c
     Log("light cache: static lighting rewritten (lights the entry cannot see are skipped inline, same calls for the rest)");
 }
 
+// Work the client repeats for every update packet (engine/packets.h).
+static void InstallPacketsOnce()   // game thread, between frames: no packet is being read
+{
+    static bool tried;
+    if (tried) return;
+    tried = true;
+    if (OptionOn("packet_baseline_blocks"))
+    {
+        auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+        const char* why = en ? packets::InstallCopy(en) : "engine.dll not loaded";
+        if (why) Log("packets: entity baseline copies not rewritten (%s)", why);
+        else Log("packets: entity baseline copies keep a block that has the right size");
+    }
+    if (OptionOn("packet_ammo_limits"))
+    {
+        auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+        const char* why = cl ? packets::InstallCarry(cl) : "client.dll not loaded";
+        if (why) Log("packets: ammunition limits not rewritten (%s)", why);
+        else Log("packets: ammunition limits read gmod_maxammo once per question");
+    }
+}
+
+static void RemovePackets()
+{
+    for (packets::Replacement* patch : { &packets::g_copyPatch, &packets::g_carryPatch })
+        if (const char* why = patch->Remove()) Log("packets: a function was not restored (%s)", why);
+}
+
 // World and decal batches (fullbatches.h): a full batch list is drawn and continued instead of the rest being left out.
 static unsigned char* g_fullBatchesAt;   // engine base while installed
 
@@ -3060,6 +3090,7 @@ static void RunTasks(lua_State* main)
         InstallPropAmbientOnce();
         InstallPropRelightOnce();
         InstallPhysSqrtOnce();
+        InstallPacketsOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
@@ -3081,7 +3112,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3130,6 +3161,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallPropAmbientOnce();
         InstallPropRelightOnce();
         InstallPhysSqrtOnce();
+        InstallPacketsOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
@@ -3750,6 +3782,7 @@ R"(  |___/)",
         { g_fullBatchesAt != nullptr, "full batches", "world and decals drawn in full, however many" },
         { g_propDrawAt != nullptr, "static props", "hidden props cost nothing, the others less" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
+        { packets::g_copyPatch.Installed() || packets::g_carryPatch.Installed(), "server updates", "less repeated work per packet" },
         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work", ourMaterialSystem },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },
         { g_traceResultAt != nullptr, "trace results", "util.Trace* result tables filled directly" },
@@ -4340,6 +4373,126 @@ static DWORD WINAPI SlowFrameWatch(LPVOID)
     return 0;
 }
 
+// ---- Long frame stacks (option long_frame_stacks, engine/longframe.h) -----------------------
+// A frame that runs past 12 ms is sampled about every 2 ms from then on: the game thread, the render thread and the draw
+// workers. When it ends, the log gets each one's most frequent stacks. A thread stands still only while its stack is copied,
+// and nothing is looked up in a file meanwhile: a sampler that loads symbols with the thread suspended makes long frames itself.
+constexpr double LongFrameMs = 12, LongFrameSampledMs = 200;   // from there on the slow frame watch samples
+
+struct WatchedThread
+{
+    std::string name;
+    HANDLE handle;
+    DWORD id;
+    longframe::ThreadStacks stacks;
+};
+
+static void CloseThreads(std::vector<WatchedThread>& threads)
+{
+    for (const WatchedThread& t : threads) CloseHandle(t.handle);
+    threads.clear();
+}
+
+// The game thread, the render thread, and every thread named as a draw worker (matsys/parallel_draws.cpp).
+static std::vector<WatchedThread> FindFrameThreads(DWORD game, DWORD render)
+{
+    std::vector<WatchedThread> threads;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return threads;
+    THREADENTRY32 te{ sizeof te };
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+    {
+        if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        const char* name = te.th32ThreadID == game ? "game thread" : te.th32ThreadID == render ? "render thread" : nullptr;
+        PWSTR description = nullptr;
+        if (!name && SUCCEEDED(GetThreadDescription(h, &description)) && description)
+        {
+            if (!wcscmp(description, L"g64 draw worker")) name = "draw worker";
+            LocalFree(description);
+        }
+        if (name) threads.push_back({ name, h, te.th32ThreadID, {} });
+        else CloseHandle(h);
+    }
+    CloseHandle(snap);
+    return threads;
+}
+
+static void LogLongFrame(uint64_t frame, double ms, const std::vector<WatchedThread>& threads)
+{
+    Log("long frame %llu: %.1f ms, stacks from %.0f ms on:", static_cast<unsigned long long>(frame), ms, LongFrameMs);
+    for (const WatchedThread& t : threads)
+        for (const longframe::ThreadStacks::Seen& seen : t.stacks.Top(3))
+        {
+            char line[2048] = "";
+            size_t used = 0;
+            for (int f = 0; f < seen.stack.count && f < longframe::KeyDepth; f++)
+            {
+                char where[MAX_PATH + 32];
+                DescribeAddress(seen.stack.rip[f], where, sizeof where);
+                const int w = snprintf(line + used, sizeof line - used, " %s", where);
+                if (w <= 0 || size_t(w) >= sizeof line - used) break;
+                used += size_t(w);
+            }
+            Log("long frame %llu:   %s, %d of %d samples:%s", static_cast<unsigned long long>(frame), t.name.c_str(), seen.samples, t.stacks.Samples(), line);
+        }
+}
+
+static DWORD WINAPI LongFrameWatch(LPVOID)
+{
+    constexpr int MaxReports = 200;
+    constexpr LONGLONG PeriodTicks = 2 * 10000;            // 2 ms in the timer's 100 ns units
+    constexpr ULONGLONG RefreshThreadsMs = 10000;          // draw workers start after the map is up
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) { Log("long frames: not watched (no high-resolution timer)"); return 0; }
+    LARGE_INTEGER frequency, now, frameStart;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&frameStart);
+    uint64_t lastFrames = 0;
+    std::vector<WatchedThread> threads;
+    ULONGLONG threadsAt = 0;
+    const auto copy = std::make_unique<StackCopy>();
+    for (int reports = 0; reports < MaxReports;)
+    {
+        LARGE_INTEGER due;
+        due.QuadPart = -PeriodTicks;
+        if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) break;
+        WaitForSingleObject(timer, INFINITE);
+        const uint64_t frames = engineframe::ReadStats().frames;
+        QueryPerformanceCounter(&now);
+        const double ms = double(now.QuadPart - frameStart.QuadPart) * 1000.0 / double(frequency.QuadPart);
+        if (frames != lastFrames)
+        {
+            const bool sampled = std::any_of(threads.begin(), threads.end(), [](const WatchedThread& t) { return t.stacks.Samples() > 0; });
+            if (sampled)
+            {
+                if (lastFrames) { LogLongFrame(lastFrames, ms, threads); reports++; }
+                for (WatchedThread& t : threads) t.stacks.Clear();
+            }
+            lastFrames = frames;
+            frameStart = now;
+            if (GetTickCount64() - threadsAt >= RefreshThreadsMs)
+            {
+                CloseThreads(threads);
+                threads = FindFrameThreads(engineframe::FrameThreadId(), QueueRenderThread());
+                threadsAt = GetTickCount64();
+            }
+            continue;
+        }
+        if (!frames || ms < LongFrameMs || ms > LongFrameSampledMs) continue;
+        for (WatchedThread& t : threads)
+        {
+            longframe::Stack stack;
+            stack.count = SampleThreadStack(t.handle, *copy, reinterpret_cast<DWORD64*>(stack.rip), longframe::MaxDepth);
+            t.stacks.Add(stack);
+        }
+    }
+    CloseThreads(threads);
+    CloseHandle(timer);
+    return 0;
+}
+
 static HWND GameWindow()
 {
     struct Find { DWORD pid; HWND found; } find{ GetCurrentProcessId(), nullptr };
@@ -4580,6 +4733,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         {
             CloseHandle(CreateThread(nullptr, 0, HangWatch, nullptr, 0, nullptr));
             CloseHandle(CreateThread(nullptr, 0, SlowFrameWatch, nullptr, 0, nullptr));
+            if (OptionOn("long_frame_stacks")) CloseHandle(CreateThread(nullptr, 0, LongFrameWatch, nullptr, 0, nullptr));
         }
     }
     return TRUE;
