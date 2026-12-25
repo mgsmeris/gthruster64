@@ -232,11 +232,13 @@ int main(int argc, char** argv) {
     config.m_VideoMode.m_Height = kHeight;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
     config.dxSupportLevel = 95;   // as the game runs; stock starts at 80 otherwise
+    const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", ""), pictures = option(argc, argv, "pictures", ""),
+                      picturesAgainst = option(argc, argv, "picturesagainst", "");
+    // The renderer leaves a draw out while its pipeline is being made: a picture would lack that pass.
+    if (!pictures.empty() || !picturesAgainst.empty()) SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
     parity::RecordedProxies proxies;
-    const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", ""), pictures = option(argc, argv, "pictures", ""),
-                      picturesAgainst = option(argc, argv, "picturesagainst", "");
     if (!calls.empty() || !callsAgainst.empty()) system->SetMaterialProxyFactory(&proxies);
 
     for (EmptyInterface* empty : {&g_studioDataCache, &g_modelCache}) {
