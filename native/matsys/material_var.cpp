@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "diag.h"
 
@@ -144,8 +145,13 @@ VectorParse ParseVectorValue(const char* text, float out[4], int& count) {
     return count > 0 ? VectorParse::Vector : VectorParse::NotAVector;
 }
 
-MaterialVar::MaterialVar(std::string_view name, uint16_t symbol, IMaterialInternal* owner)
-    : name_(std::make_shared<const std::string>(name)), owner_(owner) {
+// Stock's Create functions (0x25F30 to 0x2655D) lower the name before they register it, so Lua's GetKeyValues never shows the spelling
+// of the shader ("$BUMPTRANSFORM") or of the file.
+MaterialVar::MaterialVar(std::string_view name, uint16_t symbol, IMaterialInternal* owner) : owner_(owner) {
+    std::string lowered(name);
+    for (char& c : lowered)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    name_ = std::make_shared<const std::string>(std::move(lowered));
     m_nameSymbol = symbol;
 }
 

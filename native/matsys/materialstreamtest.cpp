@@ -445,6 +445,41 @@ int main(int argc, char** argv) {
         check(errors == 0, "D3D12 validation layer: no errors", errors ? first : "");
     }
 
+    // Lua reads the variables' names (GetKeyValues). Stock keeps them in lower case whatever the shader or the file writes, so they
+    // cannot depend on which of the load jobs came first.
+    std::printf("variable names\n");
+    {
+        using Names = std::vector<std::vector<std::string>>;
+        const auto loadNames = [&](bool streaming, bool backwards) {
+            MaterialDict dict(files, shaders.catalog());
+            if (streaming) dict.enableStreaming(G64CoreGet());
+            dict.setShaderRuntime(&shaders);
+            std::vector<Material*> materials(names.size());
+            for (size_t i = 0; i < names.size(); ++i) {
+                const size_t index = backwards ? names.size() - 1 - i : i;
+                materials[index] = dict.find(names[index], "Other textures", false);
+                if (materials[index]) materials[index]->requestLoad(G64_LOAD);
+            }
+            Names all(names.size());
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (!materials[i]) continue;
+                materials[i]->Precache();
+                g64ms::IMaterialVar** vars = materials[i]->GetShaderParams();
+                for (int v = 0; v < materials[i]->ShaderParamCount(); ++v) all[i].push_back(vars[v]->GetName());
+            }
+            return all;
+        };
+        const Names inOrder = loadNames(false, false);
+        size_t count = 0, otherCase = 0;
+        for (const std::vector<std::string>& material : inOrder)
+            for (const std::string& name : material) ++count, otherCase += name != lower(name);
+        check(count > names.size() * 6 && otherCase == 0, "every name is in lower case", std::to_string(otherCase) + " of " + std::to_string(count) + " are not");
+        check(loadNames(false, true) == inOrder, "the names are the same loaded backwards");
+        bool same = true;
+        for (int round = 0; round < 6; ++round) same &= loadNames(true, round % 2 != 0) == inOrder;
+        check(same, "the names are the same loaded by the workers, forwards and backwards");
+    }
+
     stack->releaseUnusedHandles();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);
     return g_failures ? 1 : 0;

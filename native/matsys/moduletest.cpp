@@ -201,6 +201,18 @@ int main(int argc, char** argv) {
     auto* studio = static_cast<sr::IStudioRenderGMod*>(createStudio("VStudioRender025", nullptr));
     check(studio && studio->Connect(&studioFactory) && studio->Init() == INIT_OK, "the studio renderer connects to the material system");
     if (g_failures) return 1;
+    // What Lua's GetKeyValues shows; run over the game's own material system too (system=game).
+    size_t varCount = 0, otherCase = 0;
+    for (const char* name : {"gm_construct/water_13", "brick/brickfloor001a", "models/props_c17/oil_drum001a", "sprites/light_glow02_add"}) {
+        g64ms::IMaterial* material = system->FindMaterial(name, "Other textures", true, nullptr);
+        g64ms::IMaterialVar** vars = material->GetShaderParams();
+        for (int v = 0; v < material->ShaderParamCount(); ++v) {
+            const std::string varName = vars[v]->GetName();
+            ++varCount;
+            otherCase += std::any_of(varName.begin(), varName.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+        }
+    }
+    check(varCount > 100 && otherCase == 0, "the names of material variables are in lower case", std::to_string(otherCase) + " of " + std::to_string(varCount) + " are not");
     sr::StudioRenderConfig studioConfig = {};
     studioConfig.maxDecalsPerModel = 10;
     studioConfig.drawEntities = 1;
