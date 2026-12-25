@@ -44,6 +44,8 @@ public:
     virtual ~MaterialShaderRuntime() = default;
     // InitShaderParams, InitShaderInstance and the snapshots of modulation group 0. Called after the vars are built.
     virtual void initialiseMaterial(Material& material) = 0;
+    // The snapshots alone, from the variables as they are now. The state they replace is released first.
+    virtual void recomputeState(Material&) {}
     virtual void releaseMaterial(Material& material) = 0;
     // IMaterialInternal::DrawMesh: runs the passes of the bound material against the mesh the shader API is drawing.
     virtual void drawMesh(Material& material, int vertexCompression) = 0;

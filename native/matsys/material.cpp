@@ -278,6 +278,7 @@ void Material::load() {
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) {
         runtime->initialiseMaterial(*this);
         takeRepresentativeTexture();
+        if (lacksPasses()) becomeErrorShader(*runtime);
     }
 }
 
@@ -1020,7 +1021,37 @@ void Material::AddMaterialVar(IMaterialVar* var) {
 
 void Material::RecomputeStateSnapshots() {
     if (Material* page = subRectPage()) return page->RecomputeStateSnapshots();
-    G64_UNIMPLEMENTED();
+    settle();
+    MaterialShaderRuntime* runtime = dict_.shaderRuntime();
+    if (!precached_ || !renderState_ || !runtime) return;   // stock 0xFBE0: nothing to remake before the material was used
+    runtime->releaseMaterial(*this);
+    runtime->recomputeState(*this);
+    if (lacksPasses()) becomeErrorShader(*runtime);
+}
+
+// Whether a shader ran and drew nothing.
+bool Material::lacksPasses() const { return shaderDef_ && renderState_ && renderState_->groups[0].passCount == 0; }
+
+// Stock 0x11CC0, for a material whose shader takes no snapshot: it has the Wireframe shader's variables until it is read again.
+void Material::becomeErrorShader(MaterialShaderRuntime& runtime) {
+    constexpr int kKeptFlags = 0x800;
+    Warn("Material \"%s\":\n   No render states in shader \"%s\"\n", GetName(), shaderName_.c_str());
+    const int kept = vars_.empty() ? 0 : vars_[0]->GetIntValueInternal() & kKeptFlags;
+    proxies_.release();
+    releasePublishedVars();
+    closeBlockPool();
+    vars_.clear();
+    std::shared_ptr<const VmtDoc> source;
+    source.swap(source_);
+    shaderOverride_ = "Wireframe";
+    const bool built = buildVars();
+    source.swap(source_);
+    proxiesBuilt_ = true;   // it has none
+    declaresProxies_ = false;
+    if (!built) return;
+    for (const size_t flags : {size_t(0), size_t(1)}) vars_[flags]->SetIntValue(vars_[flags]->GetIntValueInternal() | kept);
+    runtime.initialiseMaterial(*this);
+    takeRepresentativeTexture();
 }
 // Whether the shader made a render state: one without passes is none to stock (0xFC96).
 bool Material::hasPasses() const { return renderState_ && renderState_->groups[0].passCount > 0; }

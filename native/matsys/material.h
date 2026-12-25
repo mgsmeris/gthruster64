@@ -315,6 +315,8 @@ private:
     static void loadEntry(void* material) { static_cast<Material*>(material)->load(); }
     bool flag(uint32_t bit) const;
     bool hasPasses() const;
+    bool lacksPasses() const;
+    void becomeErrorShader(MaterialShaderRuntime& runtime);
     // A bit of $flags2 (the third shader parameter): what the shader's InitParams decided about the material.
     bool flag2(uint32_t bit) const;
     // The texture the material is sized and animated by (stock 0xE230): the first of $basetexture, $envmapmask, $bumpmap, $dudvmap

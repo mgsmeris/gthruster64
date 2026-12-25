@@ -154,6 +154,7 @@ public:
         }
         inner_.initialiseMaterial(material);
     }
+    void recomputeState(Material& material) override { inner_.recomputeState(material); }
     void releaseMaterial(Material& material) override { inner_.releaseMaterial(material); }
     void drawMesh(Material& material, int vertexCompression) override { inner_.drawMesh(material, vertexCompression); }
     bool initialisedOn(std::thread::id thread) {

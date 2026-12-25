@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "fs/vpk.h"
@@ -63,6 +64,7 @@ public:
             const int count = material->ShaderParamCount();
             record.push_back(std::string("(shader)\t") + material->GetShaderName());
             for (int v = 0; v < count; ++v) record.push_back(std::string(vars[v]->GetName()) + "\t" + valueOf(*vars[v]));
+            recompute(*material, record);
         }
         return records;
     }
@@ -121,7 +123,31 @@ public:
         return differing;
     }
 
+    static constexpr const char* kKept = "models/props_c17/furniturefridge001a";   // read once more at the end of the run
+
 private:
+    // IMaterial:Recompute() after $flags changed, and with them back.
+    static void recompute(g64ms::IMaterial& material, Record& record) {
+        constexpr int kTranslucent = 0x200000, kAlphaTest = 0x100, kAdditive = 0x80;
+        g64ms::IMaterialVar** vars = material.GetShaderParams();
+        if (material.IsErrorMaterial() || !vars || !material.ShaderParamCount()) return;
+        const int own = vars[0]->GetIntValueInternal();
+        const auto note = [&](const char* when) {
+            char text[256];
+            std::snprintf(text, sizeof text, "(%s)\ttranslucent %d, alpha tested %d, vertex format %llx, shader %s with %d", when, material.IsTranslucent(), material.IsAlphaTested(),
+                          static_cast<unsigned long long>(material.GetVertexFormat()), material.GetShaderName(), material.ShaderParamCount());
+            record.push_back(text);
+        };
+        note("as loaded");
+        const std::pair<const char*, int> kTurns[] = {{"translucent", own | kTranslucent}, {"alpha tested", (own & ~kTranslucent) | kAlphaTest}, {"additive", own | kAdditive}, {"opaque", own & ~(kTranslucent | kAlphaTest | kAdditive)}, {"again", own}};
+        for (const auto& [name, flags] : kTurns) {
+            material.GetShaderParams()[0]->SetIntValue(flags);
+            note((std::string(name) + ", set").c_str());
+            material.RecomputeStateSnapshots();
+            note((std::string(name) + ", recomputed").c_str());
+        }
+    }
+
     static void collect(const g64fs::VpkArchive& archive, const std::string& directory, std::map<std::string, std::string>& files) {
         std::vector<std::string> below;
         archive.forEachInDirectory(directory, [&](std::string_view name, bool isDirectory) {

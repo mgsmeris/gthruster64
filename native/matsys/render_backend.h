@@ -54,6 +54,7 @@ class SynchronisedRuntime final : public MaterialShaderRuntime {
 public:
     SynchronisedRuntime(MaterialShaderRuntime& inner, RenderQueue& queue) : inner_(inner), queue_(queue) {}
     void initialiseMaterial(Material& material) override { inner_.initialiseMaterial(material); }
+    void recomputeState(Material& material) override { inner_.recomputeState(material); }
     void releaseMaterial(Material& material) override;
     void drawMesh(Material& material, int vertexCompression) override { inner_.drawMesh(material, vertexCompression); }
 

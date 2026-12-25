@@ -399,10 +399,9 @@ ShaderApiTextureHandle ShaderSystem::textureHandle(int slot, ITexture* texture, 
 // at most for one shader call of another thread's material, never for its file reads. The render state is handed to the
 // material complete, in the last hold: a draw never sees one half built.
 void ShaderSystem::initialiseMaterial(Material& material) {
-    auto state = std::make_unique<ShaderRenderState>();
     const ShaderDef* def = initialiseParams(material);
     if (!def) {
-        material.setRenderState(std::move(state));
+        material.setRenderState(std::make_unique<ShaderRenderState>());
         return;
     }
     IShader* shader = def->shader;
@@ -414,7 +413,16 @@ void ShaderSystem::initialiseMaterial(Material& material) {
         shader->InitShaderInstance(params, initFace_.get(), material.GetName(), material.GetTextureGroupName());
     }
     for (ITexture* texture : headersRead) textures_->release(texture);   // the shader's own loads hold the ones it uses
+    recomputeState(material);
+}
 
+// Stock 0x49290.
+void ShaderSystem::recomputeState(Material& material) {
+    const ShaderDef* def = material.shaderDef() ? catalog_.find(material.shaderDef()->name) : nullptr;
+    if (!def) return;
+    auto state = std::make_unique<ShaderRenderState>();
+    IShader* shader = def->shader;
+    IMaterialVar** params = material.GetShaderParams();
     EntryLock lock(entryLock_);
     buildGroup(*shader, *state, 0, params);
     const SnapshotGroup& base = state->groups[0];

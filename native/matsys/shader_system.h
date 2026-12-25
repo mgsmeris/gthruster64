@@ -71,6 +71,7 @@ public:
 
     // MaterialShaderRuntime
     void initialiseMaterial(Material& material) override;
+    void recomputeState(Material& material) override;
     void releaseMaterial(Material& material) override;
     void drawMesh(Material& material, int vertexCompression) override;
 
