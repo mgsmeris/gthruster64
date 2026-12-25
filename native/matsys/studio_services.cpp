@@ -221,7 +221,7 @@ void StudioServices::writeEyeGlint(void* material, sr::TextureHandle glint) { sr
 // Lua may read the values right after the draw, so a material that is still loading (one the shaders were just reset for) is waited for.
 bool StudioServices::modulate(void* handle, const float* color, float alpha) {
     Material& asked = *materialOf(handle);
-    if (!asked.holdsModulation(color, alpha)) {
+    if (asked.loadPending() || !asked.holdsModulation(color, alpha)) {
         asked.requestLoad(G64_LOAD);
         asked.awaitLoad();
         // A sub-rectangle's page holds the values.

@@ -847,6 +847,7 @@ void Material::Uncache(bool preserveVars) {
     if (!preserveVars && !(keepVars_ && GetReferenceCount() > 0)) {
         onModel_ = false;
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
+        declared_.store(Declared::Unknown, std::memory_order_release);
         releasePublishedVars();
         closeBlockPool();
         vars_.clear();
