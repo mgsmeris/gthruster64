@@ -90,7 +90,12 @@ void testGamma(const StockStudioRender& stock) {
     build(2.2f, kDefaultTextureGamma, 0.0f, 2);
 }
 
+// Stock is handed pointers into the case, so it stays where it was made.
 struct StockEyeCase {
+    StockEyeCase() = default;
+    StockEyeCase(const StockEyeCase&) = delete;
+    StockEyeCase& operator=(const StockEyeCase&) = delete;
+
     MdlEyeball eyeball;
     BoneMatrix bones[2];
     StudioRenderConfig config;
@@ -103,8 +108,8 @@ struct StockEyeCase {
     float right[3], up[3], origin[3];
 };
 
-StockEyeCase makeCase(Random& random, const StockStudioRender& stock) {
-    StockEyeCase c = {};
+// `c` comes zeroed.
+void makeCase(Random& random, const StockStudioRender& stock, StockEyeCase& c) {
     c.eyeball.bone = 1;
     c.eyeball.org = random.vector(2.0f);
     c.eyeball.zOffset = random.real(-0.3f, 0.3f);
@@ -152,7 +157,6 @@ StockEyeCase makeCase(Random& random, const StockStudioRender& stock) {
     std::memcpy(c.right, &c.view.right, sizeof c.right);
     std::memcpy(c.up, &c.view.up, sizeof c.up);
     std::memcpy(c.origin, &c.view.origin, sizeof c.origin);
-    return c;
 }
 
 void testList(const StockStudioRender& stock) {
@@ -162,7 +166,8 @@ void testList(const StockStudioRender& stock) {
     constexpr int kCases = 20000;
     size_t frameDiffer = 0, listDiffer = 0, withGlints = 0, glints = 0;
     for (int trial = 0; trial < kCases; ++trial) {
-        StockEyeCase c = makeCase(random, stock);
+        StockEyeCase c{};
+        makeCase(random, stock, c);
         const EyeFrame frame = computeEyeFrame(c.eyeball, c.bones[1], c.target, c.config);
         frameDiffer += std::memcmp(c.record.data() + kRecordOriginOffset, &frame.origin, sizeof frame.origin) != 0 ||
                        std::memcmp(c.record.data() + kRecordForwardOffset, &frame.forward, sizeof frame.forward) != 0;
@@ -213,7 +218,8 @@ void testRegenerator(const StockStudioRender& stock) {
     constexpr int kCases = 5000;
     size_t differ = 0, lit = 0;
     for (int trial = 0; trial < kCases; ++trial) {
-        StockEyeCase c = makeCase(random, stock);
+        StockEyeCase c{};
+        makeCase(random, stock, c);
         const void* renderPointer = c.render.data();
         const void* recordPointer = c.record.data();
         const void* rightPointer = c.right;
@@ -471,7 +477,8 @@ void testStockEyeGlint(const StockStudioRender& stock) {
     constexpr int kCases = 6000;
     size_t kinds[4] = {}, imageDiffer = 0, kindDiffer = 0, quadDiffer = 0, bindingsWrong = 0, targets = 0, procedurals = 0;
     for (int trial = 0; trial < kCases; ++trial) {
-        StockEyeCase c = makeCase(random, stock);
+        StockEyeCase c{};
+        makeCase(random, stock, c);
         const bool alwaysDraw = random.integer(4) == 0;
         const bool procedural = random.integer(3) == 0;
         const bool targetHardware = random.integer(5) != 0;
