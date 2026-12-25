@@ -821,6 +821,7 @@ static std::wstring DataFolder() { return g_dataFolder.empty() ? ShaderManager::
 // gthruster-options.txt switches (Sa12SetSwitches, before the device is made)
 static bool g_constantReuse = true, g_depthOnlyDraws = true, g_textureHeaps = true;
 static bool g_instancing = false;         // shaderapi_instanced_props (docs/instanced-props.md)
+static std::atomic<bool> g_skyCoverage{ false }; // gfx_sky_coverage (docs/skybox-coverage.md)
 static std::atomic<bool> g_occlusion{ false };   // shaderapi_occluded_props (docs/hiz-occlusion.md); read by the game thread
 static std::atomic<bool> g_farImpostors{ false };   // gfx_far_impostors (docs/impostors.md); read by the game thread
 static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
@@ -910,6 +911,8 @@ public:
         render.constantReuse = g_constantReuse; render.depthOnlyDraws = g_depthOnlyDraws; render.textureHeaps = g_textureHeaps;
         render.instancing = g_instancing;
         render.occlusion = g_occlusion;
+        render.sky.enabled = g_skyCoverage;
+        render.sky.StartFrame();
         render.farImpostors = g_farImpostors;
         render.quality = g_quality;
         if (const char* why = render.Init(frame, g_apis.serialize))
@@ -1021,6 +1024,7 @@ public:
                 lastN = n; lastMs = ms; lastDisk = disk; lastPre = pre; lastWaits = waits;
                 if (render.source) ReportWarmup();
                 if (render.instancing) ReportInstancing();
+                if (render.sky.enabled) ReportSkyCoverage();
             }
         }
         HRESULT hr = frame.Present();
@@ -1203,6 +1207,16 @@ public:
     }
     // shaderapi_instanced_props, every 10 s: the static-prop draws held for grouping, the instanced draws made of them with their
     // instances, and the held draws recorded alone (no other of their group came, or their registers lay in another upload block).
+    void ReportSkyCoverage()
+    {
+        static uint64_t lastSkies = 0, lastMasked = 0, lastCover = 0, lastOut = 0;
+        const SkyCoverage& s = render.sky;
+        if (s.skies != lastSkies)
+            Say("shaderapi12: sky coverage in the last 10 s: %llu skybox views, %llu masked with %llu world draws (%llu taken out again); the last hold ended because: %s",
+                (unsigned long long)(s.skies - lastSkies), (unsigned long long)(s.masked - lastMasked), (unsigned long long)(s.coverDraws - lastCover),
+                (unsigned long long)(s.takenOut - lastOut), s.lastWhy.c_str());
+        lastSkies = s.skies; lastMasked = s.masked; lastCover = s.coverDraws; lastOut = s.takenOut;
+    }
     void ReportInstancing()
     {
         static uint64_t lastIn = 0, lastOut = 0, lastInstances = 0;
@@ -1635,6 +1649,7 @@ public:
         const uint64_t p1 = ProfNow();
         pf.prepTicks += (p1 - p0);
         if (device->TracksScene()) { if (InRun()) TrackSceneInRun(); else TrackSceneBoundary(); }
+        if (R().sky.Watching()) WatchCoverage(st);
         if (InRun())
         {
             // a run's targets are the ones Sa12RunBegin set up; the textures are checked, never transitioned
@@ -1689,6 +1704,25 @@ public:
         r.Draw(cur.mesh, cur.prims, cur.count, st, s_shaders, s_snapshots);
         if (!InRun() && g_traceFrame.load(std::memory_order_relaxed) == TraceOn) TraceDraw(eff, st, cur.count ? cur.prims[0].m_NumIndices : 0, r.skipped != skippedBefore);
         if (r.unbound) ReportUnbound(eff, r.unbound);
+    }
+    // The skybox's coverage (sky_coverage.h): what the draw is, and the hold's begin at the skybox's first draw outside a run.
+    void WatchCoverage(DrawState& st)
+    {
+        const bool backBuffer = rtColor == SHADER_RENDERTARGET_BACKBUFFER && !DrawsExtraTargets(), depth = rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER;
+        SkyCoverage& sky = R().sky;
+        const M4& p = xf.Top(Transforms::Projection);
+        const bool skyView = backBuffer && depth && !device->sceneFinished && IsSkyboxProjection(p.m[2][2], p.m[3][2], p.m[2][3]);
+        if (sky.At() == SkyCoverage::Phase::Off && !InRun())
+        {
+            if (!skyView || device->queries.Open()) return;
+            UpdateTargets();        // what the targets need first comes before the hold
+            sky.Begin(device->frame, device->render.root.Get());
+        }
+        const Mesh* vertices = cur.mesh->vertexOverride ? cur.mesh->vertexOverride : cur.mesh;
+        static const M4 identity = M4::Identity();
+        const bool model = R().grouping || (vertices->format & VERTEX_BONE_INDEX) != 0;
+        st.coverage = uint8_t((backBuffer ? CoverageSceneColor : 0) | (depth ? CoverageSceneDepth : 0) | (skyView ? CoverageSkyView : 0) | (model ? CoverageModel : 0)
+                              | (!model && !memcmp(xf.Top(Transforms::Model).F(), identity.F(), sizeof(float) * 16) ? CoverageWorldPlace : 0));
     }
     // What the draw's GPU time is counted to (gpu_passes.h).
     GpuPass PassOfDraw(const Snapshot& s)
@@ -3388,7 +3422,8 @@ public:
             rc = { LONG(viewport.m_nTopLeftX), LONG(viewport.m_nTopLeftY), LONG(viewport.m_nTopLeftX + viewport.m_nWidth), LONG(viewport.m_nTopLeftY + viewport.m_nHeight) };
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-        if (stencil && targets.dsv.ptr == device->frame.Dsv().ptr && rc.left <= 0 && rc.top <= 0 && rc.right == all.right && rc.bottom == all.bottom)
+        const bool wholeTarget = rc.left <= 0 && rc.top <= 0 && rc.right == all.right && rc.bottom == all.bottom;
+        if (stencil && targets.dsv.ptr == device->frame.Dsv().ptr && wholeTarget)
             device->render.scaler.stencilUsed.store(false, std::memory_order_relaxed);
         rc = ScaledRect(rc);
         if (color && targets.rtv.ptr)
@@ -3400,6 +3435,7 @@ public:
         if (depth) f |= D3D12_CLEAR_FLAG_DEPTH;
         if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
         if (f && targets.dsv.ptr) l->ClearDepthStencilView(targets.dsv, f, ToBufferDepth(StockFarDepth, IsReversedDepth(targets.dsvFormat)), 0, 1, &rc);
+        if (depth && wholeTarget && rtColor == SHADER_RENDERTARGET_BACKBUFFER && rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER) device->render.sky.DepthCleared();
         if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn && g_traceLines < TraceMaxLines)
         {
             g_traceLines++;
@@ -3990,7 +4026,11 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
     s_discard.Close();
     if (keep > 0)
     {
-        ID3D12CommandList* lists[Frame::MaxRunLists];
+        ComPtr<ID3D12GraphicsCommandList>* lists[Frame::MaxRunLists];
+        SkyCoverage& sky = s_dev.render.sky;
+        if (sky.At() == SkyCoverage::Phase::Off && std::any_of(recorders, recorders + keep, [](const Sa12Recorder* r) { return r->render.sky.SkyDrawn(); }))
+            sky.Begin(s_dev.frame, s_dev.render.root.Get());
+        const bool covering = sky.At() == SkyCoverage::Phase::Sky || sky.At() == SkyCoverage::Phase::Main;
         PassRecorder* marks[Frame::MaxRunLists];
         for (int i = 0; i < keep; i++)
         {
@@ -4008,10 +4048,13 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
             }
             s_dev.render.viewModelDepth = (std::max)(s_dev.render.viewModelDepth, fx.viewModelDepth);
             r.render.MergeCountsInto(s_dev.render);
-            lists[i] = r.list.Get();
+            if (covering) sky.Adopt(r.render.sky);
+            lists[i] = std::addressof(r.list);      // ComPtr's own operator& would let the list go
             marks[i] = &r.render.runMarks;
         }
         s_dev.frame.SubmitWith(lists, marks, UINT(keep));
+        for (int i = 0; i < keep; i++) recorders[i]->run.list = recorders[i]->list.Get();   // a held list was replaced by another
+        if (sky.Ended()) s_dev.frame.EndHold(sky.Ended());
         s_api.AdoptRunEnd(recorders[keep - 1]->api);
     }
     for (int i = keep; i < count; i++) { recorders[i]->render.ClearCounts(); recorders[i]->render.runMarks.Drop(); }
@@ -4053,6 +4096,21 @@ extern "C" void Sa12SetOccludedProps(bool on)
     if (on) d.render.occluders.ClearError();
     d.frame.wantReadableDepth = d.frame.wantReadableDepth || on;
     if (d.frame.dev && d.frame.wantReadableDepth && !d.frame.depthReadable) d.frame.RemakeDepth();
+}
+// gfx_sky_coverage (sky_coverage.h, docs/skybox-coverage.md): the 3D skybox's pixels the main view's world covers are not shaded.
+// From the next frame on.
+extern "C" void Sa12SetSkyCoverage(bool on)
+{
+    sa12::ApiLock lock;
+    sa12::g_skyCoverage = sa12::s_dev.render.sky.enabled = on;
+}
+// Skybox views seen, those with a cover, and the draws that made it: covering, and taken out of it again (the tests' view).
+extern "C" void Sa12SkyCoverageStats(uint64_t* skies, uint64_t* masked, uint64_t* covering, uint64_t* takenOut, char* lastEnd, int size)
+{
+    sa12::ApiLock lock;
+    const sa12::SkyCoverage& s = sa12::s_dev.render.sky;
+    *skies = s.skies; *masked = s.masked; *covering = s.coverDraws; *takenOut = s.takenOut;
+    if (lastEnd && size > 0) snprintf(lastEnd, size_t(size), "%s", s.lastWhy.c_str());
 }
 // Any thread: whether the option is on, for the material system's studio services.
 extern "C" bool Sa12OccludedProps() { return sa12::g_occlusion; }

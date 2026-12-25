@@ -12,6 +12,7 @@
 #include "depth.h"
 #include "gpu_passes.h"
 #include "hdr_output.h"
+#include "held_lists.h"
 #include "parallel.h"
 
 namespace sa12
@@ -131,6 +132,7 @@ public:
         if (event) { CloseHandle(event); event = nullptr; }
         if (latency) { CloseHandle(latency); latency = nullptr; }
         open = false; scaled = nullptr;
+        heldLists.Release();
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return scaled ? scaled->rtv : hdr.Active() ? hdr.CanvasRtv() : SwapRtv(); }
@@ -152,6 +154,30 @@ public:
         void (*release)(void*) = releaseHeld;
         releaseHeld = nullptr;          // what they record goes on the list through List() again
         release(heldOwner);
+    }
+
+    // From here on what the frame submits waits (held_lists.h) until EndHold, which has `owner` record a list to run right after
+    // everything recorded so far. False: the lists are submitted as they come. Outside runs, with no query open.
+    bool BeginHold(HoldOwner& owner)
+    {
+        if (heldLists.Active()) return false;
+        List();
+        EndMarks();
+        list->Close(); open = false;
+        if (heldLists.Begin(dev.Get(), alloc[slot].Get(), list, owner)) { fenceValue++; return true; }
+        ID3D12CommandList* l = list.Get();
+        queue->ExecuteCommandLists(1, &l);
+        queue->Signal(fence.Get(), ++fenceValue);
+        return false;
+    }
+    bool Holding() const { return heldLists.Active(); }
+    // The held lists go to the GPU; the open one, if any, goes on. Whatever needs work submitted, or reads what the held lists
+    // drew, comes through here first. `why`: for the owner's report.
+    void EndHold(const char* why)
+    {
+        if (!heldLists.Active()) return;
+        heldLists.Submit(queue.Get(), why);
+        queue->Signal(fence.Get(), fenceValue);     // the values taken while the lists waited; the open list's comes with its own submit
     }
 
     // The list for this frame, opened on first use, with the back buffer as the render target.
@@ -195,6 +221,7 @@ public:
     // immediately, as the reference does (D3DPRESENT_INTERVAL_IMMEDIATE); fullscreen honours vsync.
     HRESULT Present()
     {
+        EndHold("the frame ended");
         List();
         if (hdr.Active())
         {
@@ -252,6 +279,7 @@ public:
     {
         if (InRun()) { RunHazard("a submit"); return; }
         ReleaseHeld();
+        EndHold("a submit within the frame");
         if (!open) return;
         EndMarks();
         list->Close(); open = false;
@@ -261,19 +289,20 @@ public:
         submits[why]++;
     }
     // A parallel run kept: what this list recorded before the run, then the workers' lists in slice order, in one submission.
-    // listMarks: the timing marks of each of them.
-    void SubmitWith(ID3D12CommandList* const* lists, PassRecorder* const* listMarks, UINT count)
+    // listMarks: the timing marks of each of them. While submissions are held each of `lists` becomes another object.
+    void SubmitWith(ComPtr<ID3D12GraphicsCommandList>* const* lists, PassRecorder* const* listMarks, UINT count)
     {
+        ReleaseHeld();
+        if (heldLists.Active() && HoldRun(lists, listMarks, count)) return;
         ID3D12CommandList* all[1 + MaxRunLists];
         UINT n = 0;
-        ReleaseHeld();
         if (open)
         {
             EndMarks();
             list->Close(); open = false;
             all[n++] = list.Get();
         }
-        for (UINT i = 0; i < count && n < 1 + MaxRunLists; i++) { all[n++] = lists[i]; listMarks[i]->AddTo(timer); }
+        for (UINT i = 0; i < count && n < 1 + MaxRunLists; i++) { all[n++] = lists[i]->Get(); listMarks[i]->AddTo(timer); }
         queue->ExecuteCommandLists(n, all);
         queue->Signal(fence.Get(), ++fenceValue);
         runSubmits++;
@@ -284,6 +313,7 @@ public:
     void Flush(Cause why)
     {
         if (InRun()) { RunHazard("a flush"); return; }
+        EndHold("a wait for the GPU");
         if (!open) return;
         Submit(why);
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
@@ -363,6 +393,7 @@ public:
     void Idle()
     {
         if (!fence) return;
+        EndHold("a wait for the GPU");
         Flush(ForMode);
         queue->Signal(fence.Get(), ++fenceValue);
         Wait(fenceValue);
@@ -371,11 +402,44 @@ public:
     void Drain()
     {
         if (!fence) return;
+        heldLists.Release();
         if (open) { list->Close(); open = false; marks.Drop(); timer.DropFrame(); }   // dropped: its stamps never run
         Idle();
     }
 
 private:
+    HeldLists heldLists;
+    // SubmitWith while submissions are held. False: the hold has ended instead, what was open before is submitted, and the
+    // workers' lists go as they would without it.
+    bool HoldRun(ComPtr<ID3D12GraphicsCommandList>* const* lists, PassRecorder* const* listMarks, UINT count)
+    {
+        if (open)
+        {
+            EndMarks();
+            list->Close(); open = false;
+            if (!heldLists.Take(dev.Get(), alloc[slot].Get(), list))
+            {
+                EndHold("no command list to hold with");
+                ID3D12CommandList* l = list.Get();
+                queue->ExecuteCommandLists(1, &l);
+                return false;
+            }
+        }
+        for (UINT i = 0; i < count; i++)
+        {
+            if (!heldLists.Active() || !heldLists.Take(dev.Get(), alloc[slot].Get(), *lists[i]))
+            {
+                EndHold("no command list to hold with");
+                ID3D12CommandList* l = lists[i]->Get();
+                queue->ExecuteCommandLists(1, &l);
+            }
+            listMarks[i]->AddTo(timer);
+        }
+        fenceValue++;
+        if (!heldLists.Active()) queue->Signal(fence.Get(), fenceValue);
+        runSubmits++;
+        return true;
+    }
     // The open list ends here (submit or present).
     void EndMarks()
     {
@@ -404,6 +468,7 @@ private:
     {
         D3D12_RESOURCE_STATES& state = scaled ? scaled->state : backState;
         if (state == s) return;
+        if (s != D3D12_RESOURCE_STATE_RENDER_TARGET) EndHold("the picture was read");
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = Back();

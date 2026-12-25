@@ -106,6 +106,8 @@ public:
     }
 
     enum class Holder { Scene, Full };
+    // Whether ShareDepth(user) has nothing to do.
+    bool Holds(Holder user) const { return !active || holder == user; }
     // Before the depth buffer of `to` is drawn with, cleared or read: the depth and stencil written last, wherever they are.
     // Binds its own descriptor heap, root signature and targets when it returns true.
     bool ShareDepth(Frame& f, Holder to)

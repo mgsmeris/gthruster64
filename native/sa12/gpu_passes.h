@@ -25,7 +25,7 @@ enum class GpuPass : uint8_t
     World, StaticProps, Models, Decals, Water, Translucents, ViewModel, Sky,    // the scene, drawn into the back buffer
     Shadows, RenderTargets,                                                     // drawn elsewhere
     PostEffects, Interface,
-    Occluders, AmbientOcclusion, ToneCurve, AntiAliasing, HdrOutput,            // this renderer's own passes
+    SkyCoverage, Occluders, AmbientOcclusion, ToneCurve, AntiAliasing, HdrOutput,   // this renderer's own passes
     Copies,                                                                     // clears, copies and resolves the engine asks for
     Other,                                                                      // not recognised; what a list does before its first draw
     Count
@@ -35,7 +35,7 @@ constexpr size_t GpuPassCount = size_t(GpuPass::Count);
 inline const char* NameOf(GpuPass p)
 {
     static const char* const names[GpuPassCount] = { "world", "static props", "models", "decals", "water", "translucents", "view model", "sky", "shadow maps",
-        "render targets", "engine post effects", "interface", "occluder capture", "ambient occlusion", "tone curve", "anti-aliasing", "HDR output",
+        "render targets", "engine post effects", "interface", "sky coverage", "occluder capture", "ambient occlusion", "tone curve", "anti-aliasing", "HDR output",
         "clears and copies", "other" };
     return names[size_t(p)];
 }

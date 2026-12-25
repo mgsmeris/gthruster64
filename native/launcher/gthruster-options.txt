@@ -104,6 +104,9 @@ shaderapi_occluded_props=0
 # with shaderapi_d3d12 and mod_studiorender: the same for static props and animated models, tested against the world of the frame
 # itself on worker threads, so also while the player moves (docs/software-occlusion.md). Not tested in game
 shaderapi_software_occlusion=0
+# with shaderapi_d3d12: the 3D skybox is not shaded where the map's own walls cover it in the same frame; the picture is the same
+# (docs/skybox-coverage.md). Not tested in game
+gfx_sky_coverage=0
 # with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"); anisotropic filtering is the game's own
 # Filtering Mode setting. A finer mip level for textures that have mips (-0.5 where they are filtered anisotropically, -0.25 otherwise)
 gfx_mip_bias=0

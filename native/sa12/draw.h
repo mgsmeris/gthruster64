@@ -26,6 +26,7 @@
 #include "instancing.h"
 #include "group_tally.h"
 #include "occluders.h"
+#include "sky_coverage.h"
 
 namespace sa12
 {
@@ -83,6 +84,7 @@ struct DrawState
     TextureSet* tex = nullptr;
     Targets* rt = nullptr;
     GpuPass pass = GpuPass::Other;   // what its GPU time is counted to (gpu_passes.h); told apart on sampled frames only
+    uint8_t coverage = 0;            // CoverageTraits, while the skybox's coverage watches the frame's draws (sky_coverage.h)
 };
 
 // Everything one draw binds, resolved (Renderer::Draw): recorded at once, or held to be drawn grouped (instanced props).
@@ -255,6 +257,9 @@ public:
     // shaderapi_occluded_props (occluders.h, docs/hiz-occlusion.md): the main view's world depth captured for the game thread
     bool occlusion = false;
     OccluderDepth occluders;
+    // gfx_sky_coverage (sky_coverage.h, docs/skybox-coverage.md): the frame's, or a worker's notes for it
+    SkyCoverage sky;
+    InstancedPipelines coveragePipelines;        // the home renderer's: depth only, whatever the depth
     // gfx_far_impostors (impostors.h, docs/impostors.md)
     bool farImpostors = false;
     ImpostorAtlas impostors;                     // the home renderer's
@@ -420,6 +425,7 @@ public:
     {
         DropHeld();
         impostorShots.Clear(); impostorPipelines.Clear(); impostors.Release();
+        sky.Release(); coveragePipelines.Clear();
         instancedPipelines.Clear(); instancedPsoCache.clear(); instancedRoot.Reset();
         psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); colorPool.Clear(); heaps.Destroy(); meshHeap.Destroy(); upload.Release();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
@@ -438,6 +444,7 @@ public:
         occluders.Collect(frame->Completed(), frame->gpuFrequency);
         AbandonImpostorShots();
         groupTally.EndFrame();
+        sky.StartFrame();
         if (farImpostors) PrepareImpostors();
         blitCursor = SrvBlit + SrvBlitPerFrame * frame->slot;
         uploadEpoch++;
@@ -519,6 +526,7 @@ public:
         verifyConstants = h.verifyConstants; pipelineWaitUnlimited = h.pipelineWaitUnlimited;
         quality = h.quality; log = h.log;
         groupTally.sampling = h.groupTally.sampling;
+        sky.StartSlice(h.sky);
     }
     // A run starts: the list is new and nothing in upload memory is the worker's yet for this list's constants.
     void BeginRun(ID3D12GraphicsCommandList* l)
@@ -605,6 +613,7 @@ public:
     void Copy(GpuBuffer& dst, uint64_t offset, const void* src, uint64_t bytes)
     {
         if (!dst.res || !bytes) return;
+        frame->EndHold("a mesh was written");       // a draw repeated ahead of this copy would read the buffer without it
         Alloc a = Temp(src, bytes, 4);
         auto* l = frame->List();
         D3D12_RESOURCE_STATES& state = dst.range.size ? meshHeap.State(dst.range) : dst.state;
@@ -928,6 +937,8 @@ public:
             if (ID3D12PipelineState* atlasPso = samples == 1 ? pso : ImpostorPipeline(key, s, vs, ps, *L, tt, st.cullCW, rtf[0], dsf))
                 impostorShots.Take(b, atlasPso, srgbTarget, st.rt ? st.rt->scaleX : 1.0f, st.rt ? st.rt->scaleY : 1.0f, s.alphaWrite, lists, n);
 
+        if (st.coverage) NoteCoverage(st, vs, ps, *L, b, tt, nrt, dsf, samples, lists, n);
+
         // a static prop's model pass: held, to be drawn with the others of its group as one instanced draw
         if (grouping && instancing && !fixedFunction && ps && st.rt && n > 0 && b.indexed && topo == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST && Groupable(s)
             && ColorsReadable(*L, staticLit, vb[1]))
@@ -1029,6 +1040,7 @@ public:
     void DrawImpostors(const Targets& targets, const ImpostorCamera& camera, float toneScale, const impostor::Picture* pictures, uint32_t count)
     {
         TakeImpostorShots();
+        if (count) frame->EndHold("far props drawn as pictures");
         if (count) draws += impostors.Draw(*frame, upload, targets, camera, toneScale, pictures, count);
         generation = ~0ull;     // the next draw sets its own root signature, heaps and targets again
     }
@@ -1204,6 +1216,77 @@ private:
         return p;
     }
 
+    // ---- the skybox's coverage (sky_coverage.h): what this draw means to it.
+    void NoteCoverage(const DrawState& st, const Compiled* vs, const Compiled* ps, const Layout& L, const DrawBindings& b,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, int targets, DXGI_FORMAT dsf, UINT samples, const CPrimList* lists, int n)
+    {
+        if (!sky.Watching() || sky.Ended()) return;
+        const Snapshot& s = *st.snap;
+        if (sky.At() != SkyCoverage::Phase::Main) sky.SkyDraw(st.coverage, s.alphaWrite != 0, b.stencil);
+        else NoteMainDraw(st, vs, ps, L, b, tt, targets, dsf, samples, lists, n);
+        if (sky.Ended() && home == this) frame->EndHold(sky.Ended());
+    }
+    void NoteMainDraw(const DrawState& st, const Compiled* vs, const Compiled* ps, const Layout& L, const DrawBindings& b,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, int targets, DXGI_FORMAT dsf, UINT samples, const CPrimList* lists, int n)
+    {
+        const Snapshot& s = *st.snap;
+        if ((st.coverage & CoverageModel) || (!(st.coverage & CoverageWorldPlace) && sky.HasDraws())) { sky.End("the world was drawn"); return; }
+        if (!(st.coverage & CoverageSceneDepth) || !s.zTest || !s.zWrite) return;
+        const bool overwrites = (st.coverage & CoverageSceneColor) && targets == 1 && ps && !s.blend && s.colorWrite && (s.alphaWrite || !sky.SkyWritesAlpha());
+        const bool covers = overwrites && !s.alphaTest && !s.alphaToCoverage && !b.stencil && s.zFunc == SHADER_DEPTHFUNC_NEAREROREQUAL
+            && s.polyOffset == SHADER_POLYOFFSET_DISABLE && tt == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !ps->info.writesDepth && !Discards(*ps);
+        if (overwrites && !covers) return;      // leaves nothing of the skybox where it writes depth: no cover, and none lost
+        // The front list binds no textures. What covers may be left out of it; what must be taken out may not.
+        const bool repeatable = !(b.samplers >> 16) && !sky.Full();
+        ID3D12PipelineState* pso = repeatable ? CoveragePipeline(s, vs, L, tt, st.cullCW, dsf, samples) : nullptr;
+        if (!pso)
+        {
+            if (!covers) sky.End(sky.Full() ? "enough draws" : "a draw that cannot be repeated");
+            return;
+        }
+        SkyCoverage::Draw d;
+        d.pso = pso;
+        d.vertexRegisters = b.cb[0]; d.fixedRegisters = b.cb[2];
+        memcpy(d.vb, b.vb, sizeof d.vb);
+        d.ib = b.ib; d.viewport = b.viewport; d.scissor = b.scissor; d.topo = b.topo; d.indexed = b.indexed;
+        d.covers = covers;
+        sky.Add(d, b.dsv, IsReversedDepth(dsf), lists, n);
+    }
+    bool Discards(const Compiled& ps)
+    {
+        const auto at = sky.discards.find(ps.id);
+        return at != sky.discards.end() ? at->second : sky.discards.emplace(ps.id, ShaderDiscards(ps.code)).first->second;
+    }
+    // The draw's vertex shader over the same triangles, writing the viewport's depth whatever is there. Null until it is made.
+    ID3D12PipelineState* CoveragePipeline(const Snapshot& s, const Compiled* vs, const Layout& L, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW,
+        DXGI_FORMAT dsf, UINT samples)
+    {
+        InstancedPipelines& made = home->coveragePipelines;
+        if (const uint64_t e = made.Epoch(); e != sky.pipelineEpoch) { sky.pipelines.clear(); sky.pipelineEpoch = e; }
+        const uint64_t key = Mix(Mix(vs->id, L.hash), uint64_t(tt) << 48 | uint64_t(cullCW) << 40 | uint64_t(s.cull != 0) << 32 | uint64_t(s.fill) << 24
+                                                          | uint64_t(samples) << 16 | uint64_t(dsf));
+        if (const auto at = sky.pipelines.find(key); at != sky.pipelines.end()) return at->second;
+        ID3D12PipelineState* p = nullptr;
+        InstancedPipelines::State state = made.Find(key, p);
+        if (state == InstancedPipelines::State::Unknown)
+        {
+            Snapshot depthOnly = s;
+            depthOnly.zTest = depthOnly.zWrite = 1; depthOnly.zFunc = SHADER_DEPTHFUNC_ALWAYS;
+            depthOnly.colorWrite = depthOnly.alphaWrite = depthOnly.blend = depthOnly.alphaTest = depthOnly.alphaToCoverage = depthOnly.stencil = 0;
+            depthOnly.polyOffset = SHADER_POLYOFFSET_DISABLE;
+            InstancedPipelines::Job job;
+            job.key = key;
+            Describe(job.desc, root.Get(), depthOnly, vs, nullptr, L.il, L.nil, tt, cullCW, nullptr, 0, dsf, samples);
+            job.vs = vs->code;
+            std::copy(L.il, L.il + L.nil, job.layout);
+            job.root = root;
+            made.Request(dev, std::move(job), pipelineWaitUnlimited);
+            state = made.Find(key, p);
+        }
+        if (state == InstancedPipelines::State::Ready || state == InstancedPipelines::State::Failed) sky.pipelines.emplace(key, p);
+        return p;
+    }
+
     // The list's root signature: the draw path's or the instanced variant's. Another one leaves every root argument unset.
     void BindRoot(ID3D12GraphicsCommandList* l, bool instanced)
     {
@@ -1346,6 +1429,8 @@ public:
     // Before the depth buffer of the scene, or the full-size one of the other render targets, is used (SceneScaler::ShareDepth).
     void ShareDepth(SceneScaler::Holder user)
     {
+        if (scaler.Holds(user)) return;
+        frame->EndHold("the depth buffer was copied");
         if (scaler.ShareDepth(*frame, user)) generation = ~0ull;
     }
 
@@ -1357,6 +1442,7 @@ public:
     // replace the draw path's. A pass that fails stays off; the caller reads its error.
     void FinishScene(bool hdr)
     {
+        frame->EndHold("the scene ended");
         EndMultisampling();
         const bool scaledDown = scaler.Active();
         if (quality.ReadsDepth()) ShareDepth(SceneScaler::Holder::Scene);

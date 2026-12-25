@@ -55,6 +55,7 @@ public:
         Slot* s = Get(h);
         if (!s) return;
         if (s->open) return;
+        f.EndHold("pixels were counted");
         f.List()->BeginQuery(heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, UINT(h - 1));
         // a scene drawn at a lower resolution (render_scale.h) covers fewer pixels: the game gets the count of the full size
         s->pixelScale = f.scaled ? float(f.width) * float(f.height) / (float(f.scaled->width) * float(f.scaled->height)) : 1.0f;
@@ -87,7 +88,7 @@ public:
         if (s->failed) return -2;
         if (f.Completed() < s->fence)
         {
-            if (flush && s->fence > f.fenceValue) f.Submit(Frame::ForQuery);
+            if (flush && (s->fence > f.fenceValue || f.Holding())) f.Submit(Frame::ForQuery);
             if (f.Completed() < s->fence) return -1;
         }
         uint64_t n = mapped[h - 1];

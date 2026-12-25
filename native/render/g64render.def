@@ -61,6 +61,7 @@ EXPORTS
     Sa12SetImageQuality
     Sa12SetInstancing
     Sa12SetOccludedProps
+    Sa12SetSkyCoverage
     Sa12SetSoftwareOcclusion
     Sa12SetLog
     Sa12SetProfiler

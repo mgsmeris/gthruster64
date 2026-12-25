@@ -19,6 +19,7 @@ extern "C" void Sa12SetInstancing(bool on);
 extern "C" void Sa12SetRenderScale(int percent);
 extern "C" void Sa12SetOccludedProps(bool on);
 extern "C" void Sa12SetSoftwareOcclusion(bool on);
+extern "C" void Sa12SetSkyCoverage(bool on);
 extern "C" void Sa12SetFarImpostors(bool on);
 
 namespace {
@@ -58,6 +59,7 @@ extern "C" bool Sa12ApplyProductOptions() {
     Sa12SetInstancing(enabled(options, "shaderapi_instanced_props"));
     Sa12SetOccludedProps(enabled(options, "shaderapi_occluded_props"));
     Sa12SetSoftwareOcclusion(enabled(options, "shaderapi_software_occlusion"));
+    Sa12SetSkyCoverage(enabled(options, "gfx_sky_coverage"));
     Sa12SetFarImpostors(enabled(options, "gfx_far_impostors"));
     Sa12SetImageQuality(enabled(options, "gfx_aa"), enabled(options, "gfx_mip_bias"), enabled(options, "gfx_shadow_res"),
                         enabled(options, "gfx_ssao"), enabled(options, "gfx_soft_shadows"), enabled(options, "gfx_hdr_tonemap"),

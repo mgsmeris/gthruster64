@@ -32,6 +32,7 @@
 #include "queued_mesh.h"
 #include "material_dict.h"
 #include "far_impostor_test.h"
+#include "sky_coverage_test.h"
 #include "occluded_props.h"
 #include "occlusion_queries.h"
 #include "parallel_draws.h"
@@ -1758,6 +1759,92 @@ int main(int argc, char** argv) {
                 device->Present();
                 const int scaleValidation = Sa12DebugErrors(first, sizeof first);
                 check(scaleValidation == 0, "D3D12 validation layer: no errors from the small scenes", scaleValidation ? first : "");
+            }
+
+            // 6j. the skybox's coverage (docs/skybox-coverage.md): the 3D skybox is not shaded behind the main view's world, and every byte of
+            // the picture stays as it was, from a camera that moves and turns every frame.
+            std::printf("sky coverage\n");
+            {
+                using skycoveragetest::Stats;
+                using skycoveragetest::Test;
+                Material *solid = nullptr, *fence = dict.find("metal/metalfence001a", "World textures", false), *depthOnly = dict.find("engine/writez", "Other textures", false);
+                for (const Scene& entry : scene)
+                    if (!solid && SoftwareOcclusion::solid(*entry.material)) solid = entry.material;
+                const bool made = solid && fence && !fence->IsErrorMaterial() && depthOnly && !depthOnly->IsErrorMaterial();
+                check(made, "a solid, an alpha-tested and a depth-only material");
+                if (made) {
+                    context.bind(*fence);
+                    context.bind(*depthOnly);
+                    stack->settle(60000);
+                    Test test({executor, context, stack->services(), queries, toneMapping, *device, *solid, *fence, *depthOnly, propMaterials, backWidth, backHeight});
+                    constexpr int kSmaa = 4, kMsaa4x = 2;     // sa12::AaMethod
+                    struct CoverageCase {
+                        const char* name;
+                        g64ms::BufferExecutor* workers;
+                        bool instanced;
+                        int aaMethod, renderScale;
+                        Test::Twist twist;
+                        bool masks;     // the main view's world is taken as cover
+                    };
+                    const CoverageCase cases[] = {{"render thread", nullptr, false, 0, 100, Test::Twist::None, true},
+                                                  {"3 workers", parallel.get(), false, 0, 100, Test::Twist::None, true},
+                                                  {"3 workers, instanced", parallel.get(), true, 0, 100, Test::Twist::None, true},
+                                                  {"SMAA", nullptr, false, kSmaa, 100, Test::Twist::None, true},
+                                                  {"4x multisampling", nullptr, false, kMsaa4x, 100, Test::Twist::None, true},
+                                                  {"render scale 67", nullptr, false, 0, 67, Test::Twist::None, true},
+                                                  {"stencil in the skybox", nullptr, false, 0, 100, Test::Twist::StencilInSky, false},
+                                                  {"skybox alone", nullptr, false, 0, 100, Test::Twist::SkyOnly, false},
+                                                  {"depth not cleared between", nullptr, false, 0, 100, Test::Twist::NoClear, false}};
+                    for (const CoverageCase& c : cases) {
+                        Sa12SetAaMethod(c.aaMethod);
+                        Sa12SetInstancing(c.instanced);
+                        Sa12SetRenderScale(c.renderScale);
+                        for (int i = 0; i < 3; ++i) device->Present();
+                        test.run(true, c.workers, c.twist);       // pipelines
+                        sa12::GpuPassTotals start{}, middle{}, end{};
+                        Sa12SampleGpuPasses(0, 1);
+                        Sa12GpuPassTotals(&start);
+                        const auto off = test.run(false, c.workers, c.twist);
+                        for (int i = 0; i < 3; ++i) device->Present();
+                        Sa12GpuPassTotals(&middle);
+                        const Stats before = Stats::now();
+                        const auto on = test.run(true, c.workers, c.twist);
+                        const Stats after = Stats::now();
+                        for (int i = 0; i < 3; ++i) device->Present();
+                        Sa12GpuPassTotals(&end);
+                        size_t bytes = 0, framesDiffer = 0;
+                        for (size_t f = 0; f < off.size(); ++f) {
+                            size_t here = 0;
+                            for (size_t i = 0; i < off[f].size(); ++i) here += off[f][i] != on[f][i];
+                            bytes += here;
+                            framesDiffer += here != 0;
+                        }
+                        const std::string label = std::string(" (") + c.name + ")";
+                        const auto shaded = [](const sa12::GpuPassTotals& now, const sa12::GpuPassTotals& then) {
+                            return now.shaded[static_cast<size_t>(sa12::GpuPass::Sky)] - then.shaded[static_cast<size_t>(sa12::GpuPass::Sky)];
+                        };
+                        const uint64_t shadedOff = shaded(middle, start), shadedOn = shaded(end, middle);
+                        std::printf("  %s: %llu skies, %llu masked, %llu covering draws, %llu taken out; skybox pixels shaded %llu -> %llu; ended because: %s\n", c.name,
+                                    static_cast<unsigned long long>(after.skies - before.skies), static_cast<unsigned long long>(after.masked - before.masked),
+                                    static_cast<unsigned long long>(after.covering - before.covering), static_cast<unsigned long long>(after.takenOut - before.takenOut),
+                                    static_cast<unsigned long long>(shadedOff), static_cast<unsigned long long>(shadedOn), after.lastEnd.c_str());
+                        check(bytes == 0, ("every byte of the picture is the same" + label).c_str(), std::to_string(bytes) + " bytes in " + std::to_string(framesDiffer) + " frames differ");
+                        check(after.skies - before.skies == Test::kFrames, ("each frame's skybox is seen" + label).c_str(), std::to_string(after.skies - before.skies));
+                        check((after.masked - before.masked) == (c.masks ? Test::kMaskedFrames : 0), (std::string(c.masks ? "each skybox but the first is masked" : "no skybox is masked") + label).c_str(),
+                              std::to_string(after.masked - before.masked));
+                        if (c.masks) {
+                            check(after.takenOut > before.takenOut, ("the depth-only panel is taken out of the cover" + label).c_str());
+                            check(shadedOn < shadedOff, ("fewer pixels of the skybox are shaded" + label).c_str());
+                        }
+                    }
+                    Sa12SampleGpuPasses(8, 64);
+                    Sa12SetAaMethod(0);
+                    Sa12SetInstancing(false);
+                    Sa12SetRenderScale(100);
+                    device->Present();
+                    const int skyValidation = Sa12DebugErrors(first, sizeof first);
+                    check(skyValidation == 0, "D3D12 validation layer: no errors with the skybox's coverage", skyValidation ? first : "");
+                }
             }
 
             parallel.reset();
