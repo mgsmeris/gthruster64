@@ -141,7 +141,16 @@ void ExitTests()
         during += code == ExitedInStart;
         snprintf(d + strlen(d), sizeof d - strlen(d), "%s%d ms: 0x%lX", *d ? ", " : "", ms, code);
     }
-    Check(ended && during > 0, "the process ends while the modules start, without a hang or a fault", d);
+    // a build folder without the vendors' modules has nothing to start: only the process's end is tested there
+    char* const name = strrchr(exe, '\\') + 1;
+    bool present = false;
+    for (const char* module : { "g64dlaa.dll", "g64fsr.dll" })
+    {
+        strcpy_s(name, size_t(exe + MAX_PATH - name), module);
+        present = present || GetFileAttributesA(exe) != INVALID_FILE_ATTRIBUTES;
+    }
+    if (!present) printf("  the modules are not in this folder: a start under way at the process's end is not tested\n");
+    Check(ended && (during > 0 || !present), "the process ends while the modules start, without a hang or a fault", d);
 }
 }  // namespace aastarttest
 
