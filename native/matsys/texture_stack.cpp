@@ -87,7 +87,7 @@ ITexture* TextureStack::createFromBits(const char* name, const char* group, int 
     return texture ? impl_->services->wrap(texture) : nullptr;
 }
 
-ITexture* TextureStack::createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request) {
+static g64tex::RenderTargetDesc descOf(const RenderTargetRequest& request) {
     g64tex::RenderTargetDesc desc;
     desc.width = request.width;
     desc.height = request.height;
@@ -96,7 +96,15 @@ ITexture* TextureStack::createRenderTarget(const char* name, const char* group, 
     desc.depth = static_cast<g64tex::RenderTargetDepth>(request.depthMode);
     desc.textureFlags = request.textureFlags;
     desc.renderTargetFlags = request.renderTargetFlags;
-    g64tex::Texture* texture = impl_->system->createRenderTarget(name, group, desc);
+    return desc;
+}
+
+bool TextureStack::redefinesTexture(const char* name, const RenderTargetRequest& request) const {
+    return impl_->system->renderTargetUse(name, descOf(request)) == g64tex::RenderTargetUse::Redefine;
+}
+
+ITexture* TextureStack::createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request) {
+    g64tex::Texture* texture = impl_->system->createRenderTarget(name, group, descOf(request));
     return texture ? impl_->services->wrap(texture) : nullptr;
 }
 

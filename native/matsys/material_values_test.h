@@ -31,6 +31,7 @@ public:
         sizes();
         keptMaterial();
         targets();
+        namedTargets();
     }
 
 private:
@@ -137,6 +138,88 @@ private:
         // The game's own renderer gives no pixels back in this window.
         if (made == "7 7 7 7" && cleared == made) return static_cast<void>(std::printf("  not checked: a render target after Download, no pixels can be read\n"));
         check(made == "0 0 0 255" && cleared == "10 20 30 40" && downloaded == "0 0 0 255", "a render target is opaque black when made and after Download", made + ", " + cleared + ", " + downloaded);
+    }
+
+    // A second render target of a name is the first one made anew (GetRenderTargetEx, for a name the client does not know itself).
+    void namedTargets() {
+        const auto make = [&](const char* name, int width, int height, ImageFormat format, MaterialRenderTargetDepth_t depth, unsigned flags) {
+            return reinterpret_cast<Texture*>(system_.CreateNamedRenderTargetTextureEx(name, width, height, RT_SIZE_NO_CHANGE, format, depth, flags, 0));
+        };
+        const auto described = [](const Texture* texture) {
+            if (!texture) return std::string("none");
+            char text[160];
+            std::snprintf(text, sizeof text, "%dx%d, format %d, flags %x%s%s", texture->GetActualWidth(), texture->GetActualHeight(), static_cast<int>(texture->GetImageFormat()),
+                          texture->GetFlags(), texture->IsRenderTarget() ? "" : ", no target", texture->IsError() ? ", error" : "");
+            return std::string(text);
+        };
+        const auto is = [&](const Texture* texture, const Texture* expected, const char* description, const char* what) {
+            check(texture == expected && described(texture) == description, what, described(texture) + (texture == expected ? "" : ", another texture"));
+        };
+        constexpr const char* kName = "_rt_g64test_twice";
+        Texture* first = make(kName, 64, 32, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 4);
+        is(first, first, "64x32, format 12, flags a104", "a render target");
+        const auto colour = [&](Texture* target, bool fill) {
+            system_.BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system_.GetRenderContext();
+            ctx->BeginRender();
+            std::vector<unsigned char> rgba(32 * 32 * 4, 7);
+            ctx->PushRenderTargetAndViewport(plain(target));
+            if (fill) {
+                ctx->ClearColor4ub(10, 20, 30, 40);
+                ctx->ClearBuffers(true, false, false);
+            }
+            ctx->ReadPixels(0, 0, 32, 32, rgba.data(), IMAGE_FORMAT_RGBA8888);
+            ctx->PopRenderTargetAndViewport();
+            ctx->EndRender();
+            system_.EndFrame();
+            char text[40];
+            std::snprintf(text, sizeof text, "%d %d %d %d", rgba[0], rgba[1], rgba[2], rgba[3]);
+            return std::string(text);
+        };
+        const bool pixels = colour(first, true) == "10 20 30 40";
+        if (!pixels) std::printf("  not checked: the contents of a render target made twice, no pixels can be read\n");
+        const auto emptied = [&](const char* what) {
+            if (!pixels) return;
+            const std::string seen = colour(first, false);
+            check(seen == "0 0 0 255", what, seen);
+            colour(first, true);
+        };
+        is(make("_RT_G64TEST_TWICE", 64, 32, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 4), first, "64x32, format 12, flags a104", "the same target again");
+        emptied("and it is empty");
+        is(make(kName, 128, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 4), first, "128x64, format 12, flags a104", "of another size");
+        emptied("and it is empty");
+        is(make(kName, 128, 64, IMAGE_FORMAT_RGBA16161616F, MATERIAL_RT_DEPTH_SHARED, 4), first, "128x64, format 24, flags a104", "of another format");
+        is(make(kName, 128, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 8), first, "128x64, format 12, flags a10c", "with another flag: the old one stays");
+        emptied("and it is empty");
+        is(make(kName, 128, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SEPARATE, 0), first, "128x64, format 12, flags 1a10c", "with a depth buffer of its own");
+        emptied("and it is empty");
+        is(make(kName, 64, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_NONE, 0), first, "64x64, format 12, flags 80a10c", "without one again");
+        emptied("and it is empty");
+        is(texture(kName), first, "64x64, format 12, flags 80a10c", "FindTexture gives it too");
+        first->DecrementReferenceCount();
+
+        // Every call held it once.
+        for (int held = 7; held > 1; --held) first->DecrementReferenceCount();
+        first->DeleteIfUnreferenced();
+        const bool kept = system_.IsTextureLoaded(kName);
+        first->DecrementReferenceCount();
+        check(kept, "each call holds the target once");
+
+        console_.clear();
+        Texture* white = texture("vgui/white");
+        const std::string before = described(white);
+        const std::string warning = "Tried to create a render target, but a non RT texture with same name (VGUI/white) already exists!\n";
+        check(!make("VGUI/white", 64, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 0) && described(white) == before && console_.find(warning) != std::string::npos,
+              "no render target of the name of a file texture, with a warning", console_);
+        console_.clear();
+        check(!make("error", 64, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 0) && !console_.empty(), "nor of the error texture's", console_);
+        console_.clear();
+        Texture* bits = reinterpret_cast<Texture*>(system_.CreateProceduralTexture("g64test_bits", "Other textures", 8, 8, IMAGE_FORMAT_BGRA8888, 0));
+        check(bits && !make("g64test_bits", 64, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 0) && !console_.empty(), "nor of a procedural texture's", console_);
+
+        Texture* missing = texture("g64test/not_there");
+        check(missing->IsError(), "a texture without a file is an error");
+        is(make("g64test/not_there", 64, 32, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 0), missing, "64x32, format 12, flags a100", "it becomes the render target of its name");
     }
 
     void texts() {

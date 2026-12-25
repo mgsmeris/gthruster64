@@ -1,15 +1,18 @@
 // Stand-ins, procedural textures, textures from bits, and render targets.
 #include "texture_system.h"
 
+#include "gmod_texture.h"
 #include "pixel_convert.h"
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace g64tex {
 namespace {
 
 constexpr uint32_t kStandInSize = 4;
+constexpr std::string_view kErrorName = "error";   // stock's error texture is a texture like any other to those who ask IsError
 constexpr uint8_t kStandInGrey = 128;
 constexpr uint8_t kFlatNormal[4] = {255, 128, 128, 255};   // B, G, R, A: (0.5, 0.5, 1.0) in BGRA order
 
@@ -49,6 +52,29 @@ GpuFormat depthPlan(ImageFormat requested, bool reversed, DXGI_FORMAT& depthView
     plan.bytes = sixteen ? 2 : 4;
     depthView = sixteen ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D24_UNORM_S8_UINT;
     return plan;
+}
+
+// Whether a pixel of a target of `format` has alpha, in the flags of a texture (stock's own table of formats, 0xB8F80).
+uint32_t alphaFlagOf(ImageFormat format) {
+    switch (format) {
+        case ImageFormat::Rgba8888: case ImageFormat::Abgr8888: case ImageFormat::Ia88: case ImageFormat::A8: case ImageFormat::Argb8888:
+        case ImageFormat::Bgra8888: case ImageFormat::Dxt3: case ImageFormat::Dxt5: case ImageFormat::Bgra4444: case ImageFormat::Uvwq8888:
+        case ImageFormat::Rgba16161616F: case ImageFormat::Rgba16161616: case ImageFormat::Uvlx8888: case ImageFormat::Rgba32323232F:
+        case ImageFormat::NvIntz: case ImageFormat::NvNull:
+            return VtfFlag::EightBitAlpha;
+        case ImageFormat::Bgra5551:
+            return VtfFlag::OneBitAlpha;
+        default:
+            return 0;
+    }
+}
+
+// The flags stock gives a render target (0x3E720).
+uint32_t targetFlagsOf(const RenderTargetDesc& desc) {
+    uint32_t flags = desc.textureFlags | VtfFlag::RenderTarget | VtfFlag::NoMip | alphaFlagOf(desc.format);
+    if (desc.depth == RenderTargetDepth::None) flags |= VtfFlag::NoDepthBuffer;
+    if (desc.depth == RenderTargetDepth::Separate || desc.depth == RenderTargetDepth::Only) flags |= VtfFlag::DepthRenderTarget;
+    return flags;
 }
 
 uint32_t roundDownToPowerOfTwo(uint32_t value) {
@@ -233,7 +259,7 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
     props = TextureProps{};
     props.mappingWidth = props.actualWidth = static_cast<uint32_t>(width);
     props.mappingHeight = props.actualHeight = static_cast<uint32_t>(height);
-    props.flags = desc.textureFlags | VtfFlag::RenderTarget;
+    props.flags = targetFlagsOf(desc);
     props.mips = 1;
     texture.frames_.clear();
     texture.depth_.reset();
@@ -246,7 +272,6 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
         depth.depthStencil = true;
         std::unique_ptr<GpuTexture> gpu = GpuTexture::create(config_.device, depth);
         props.format = desc.format;
-        props.flags |= VtfFlag::DepthRenderTarget;
         if (!gpu) return false;
         texture.frames_.push_back(std::move(gpu));
         return true;
@@ -275,29 +300,64 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
     return true;
 }
 
-Texture* TextureSystem::createRenderTarget(std::string_view name, std::string_view group, const RenderTargetDesc& desc) {
+// The target a second call for `held` asks for: stock keeps the flags the texture has and adds the new ones (0x3E630).
+RenderTargetDesc TextureSystem::redefined(const Texture& held, RenderTargetDesc desc) {
+    desc.textureFlags |= held.props_.flags & ~VtfFlag::DepthRenderTarget;
+    return desc;
+}
+
+RenderTargetUse TextureSystem::renderTargetUse(std::string_view name, const RenderTargetDesc& asked) const {
+    Texture* held = name.empty() ? nullptr : findLoaded(name);
+    if (!held) return RenderTargetUse::Make;
+    held->waitForHeader();
+    if (held->isRenderTarget()) {
+        const RenderTargetDesc& has = held->renderTarget_;
+        const RenderTargetDesc desc = redefined(*held, asked);
+        int width, height;
+        ResolveRenderTargetSize(desc, backWidth_, backHeight_, picmip_.load(), width, height);
+        const bool same = desc.width == has.width && desc.height == has.height && desc.sizeMode == has.sizeMode && desc.format == has.format &&
+                          desc.depth == has.depth && desc.renderTargetFlags == has.renderTargetFlags && targetFlagsOf(desc) == held->props_.flags &&
+                          static_cast<uint32_t>(width) == held->props_.actualWidth && static_cast<uint32_t>(height) == held->props_.actualHeight;
+        return same ? RenderTargetUse::Empty : RenderTargetUse::Redefine;
+    }
+    return held->kind_ == TextureKind::File && held->state() == TextureState::Failed && held->name_ != kErrorName ? RenderTargetUse::Redefine : RenderTargetUse::Refuse;
+}
+
+// As stock (0x4C5D0): one texture for a name. A target that is there is made again in place, and so is a texture whose file is missing
+// (a material can name the target before the game makes it, _rt_FullScreen at start). Whatever holds the texture then draws the new
+// target; its shader API handles are imported anew (StreamingTextureServices::bind).
+Texture* TextureSystem::createRenderTarget(std::string_view name, std::string_view group, const RenderTargetDesc& asked) {
+    const RenderTargetUse use = renderTargetUse(name, asked);
+    if (use == RenderTargetUse::Refuse) {
+        if (config_.warn) config_.warn("Tried to create a render target, but a non RT texture with same name (%s) already exists!\n", std::string(name).c_str());
+        return nullptr;
+    }
+    Texture* held = use == RenderTargetUse::Make ? nullptr : loadFile(name, group);   // the one held, with a reference more
+    if (use == RenderTargetUse::Empty) {
+        TextureFront::of(*this, held)->Download(nullptr, 0);
+        return held;
+    }
     auto texture = std::unique_ptr<Texture>(new Texture(*this, normalizeName(name), std::string(group), TextureKind::RenderTarget));
-    texture->renderTarget_ = desc;
+    texture->renderTarget_ = held ? redefined(*held, asked) : asked;
     int width, height;
-    ResolveRenderTargetSize(desc, backWidth_, backHeight_, picmip_.load(), width, height);
-    if (!createRenderTargetResources(*texture, width, height)) return nullptr;
+    ResolveRenderTargetSize(texture->renderTarget_, backWidth_, backHeight_, picmip_.load(), width, height);
+    if (!createRenderTargetResources(*texture, width, height)) {
+        if (held) release(held);
+        return nullptr;
+    }
     texture->headerReady_.store(true, std::memory_order_release);
     texture->publish(0);
-    // A material can name the target before the game makes it (_rt_FullScreen at start): it then holds a file texture of
-    // that name that failed to load. That texture takes the target's contents, so what already holds it draws the target
-    // (its shader API handles are imported anew: StreamingTextureServices::bind). The lock keeps the sweep from it meanwhile.
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto found = byName_.find(texture->name_);
-        Texture* early = found == byName_.end() ? nullptr : found->second;
-        if (early && early->kind_ == TextureKind::File && early->state() == TextureState::Failed && early->swapContents(*texture)) {
-            if (early->dead_.exchange(false)) deadCount_.fetch_sub(1, std::memory_order_relaxed);
-            early->addRef();
-            failed_.fetch_sub(1, std::memory_order_relaxed);
-            return early;
-        }
-    }
-    return adopt(std::move(texture));
+    if (!held) return adopt(std::move(texture));
+
+    const bool failed = held->state() == TextureState::Failed;
+    const Texture::Residency* before = held->residency_.load();
+    const uint32_t version = before ? before->version : 0;
+    while (!held->swapContents(*texture)) std::this_thread::yield();   // the last step of a failed file's chain ends after its header is ready
+    held->residencyHistory_.push_back({0, version + 1});
+    held->residency_.store(&held->residencyHistory_.back(), std::memory_order_release);
+    if (failed) failed_.fetch_sub(1, std::memory_order_relaxed);
+    retired_.push_back({std::move(texture), frame_.load(std::memory_order_relaxed)});
+    return held;
 }
 
 void TextureSystem::onBackBufferResized(int width, int height) {

@@ -370,6 +370,10 @@ ITexture* MaterialSystem::CreateRenderTargetTexture(int width, int height, Rende
 ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format,
                                                            MaterialRenderTargetDepth_t depth, unsigned int textureFlags, unsigned int renderTargetFlags) {
     if (!live()) return nullptr;
+    // Stock's name for a target without one, and its lookup: the name first, then what the name is an alias of (0x4D5B0).
+    static int unnamed = 0;
+    std::string known = name ? name : "__render_target_" + std::to_string(unnamed++);
+    if (name && !live()->textures().isLoaded(name) && live()->textures().isLoaded(resolveAlias(name).c_str())) known = resolveAlias(name);
     RenderTargetRequest request;
     request.width = width;
     request.height = height;
@@ -378,7 +382,7 @@ ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx(const char* name, int
     request.depthMode = depth;
     request.textureFlags = textureFlags;
     request.renderTargetFlags = renderTargetFlags;
-    return live()->textures().createRenderTarget(name, kRenderTargetGroup, request);
+    return live()->createRenderTarget(known.c_str(), kRenderTargetGroup, request);
 }
 
 ITexture* MaterialSystem::CreateNamedRenderTargetTexture(const char* name, int width, int height, RenderTargetSizeMode_t sizeMode, ImageFormat format,

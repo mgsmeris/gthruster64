@@ -45,7 +45,9 @@ public:
     // The mips are `mips` levels of `format` data packed from the largest down, `bytes` long in all.
     Texture* createFromBits(std::string_view name, std::string_view group, uint32_t width, uint32_t height, int mips,
                             ImageFormat format, const uint8_t* bits, size_t bytes, uint32_t flags);
+    // For RenderTargetUse::Redefine no thread may read the textures meanwhile, as for applyReplacements.
     Texture* createRenderTarget(std::string_view name, std::string_view group, const RenderTargetDesc& desc);
+    RenderTargetUse renderTargetUse(std::string_view name, const RenderTargetDesc& desc) const;
 
     void release(Texture* texture);                       // drops one reference; the texture stays until swept or removed
     void removeIfUnreferenced(Texture* texture);          // the DeleteIfUnreferenced rule
@@ -137,6 +139,7 @@ private:
     G64Priority priorityFor(const Texture& texture) const;
     bool createFileResources(Texture& texture);
     bool createRenderTargetResources(Texture& texture, int width, int height);
+    static RenderTargetDesc redefined(const Texture& held, RenderTargetDesc desc);
     void resumeDeferred();
     void sweep();
     void freeRetired();

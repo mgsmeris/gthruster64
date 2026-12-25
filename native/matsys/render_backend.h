@@ -83,6 +83,8 @@ public:
     void swapBuffers();
     void flush();
     void drain();   // everything recorded so far has run
+    // TextureStack::createRenderTarget, with the render thread and the load jobs stopped when it changes a texture that is in use.
+    ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);   // device
     // The device's back buffer has a new size: the render targets sized by it are made again, and both contexts answer with it
     // and start from it. Between frames; what is recorded is drawn first.
     void backBufferResized(int width, int height);   // device

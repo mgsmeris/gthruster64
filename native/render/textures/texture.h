@@ -48,6 +48,10 @@ enum class RenderTargetSize : int {
 };
 enum class RenderTargetDepth : int { Shared, Separate, None, Only };
 
+// What becomes of a name a render target is asked for with: a new texture, the target that is there as it is but emptied, the texture
+// that is there with other contents, or nothing, because another kind of texture has the name.
+enum class RenderTargetUse { Make, Empty, Redefine, Refuse };
+
 struct RenderTargetDesc {
     int width = 0, height = 0;
     RenderTargetSize sizeMode = RenderTargetSize::Default;

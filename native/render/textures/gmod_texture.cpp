@@ -90,7 +90,7 @@ void TextureFront::Download(gmod::Rect* rect, int additionalCreationFlags) {
             cursor += ImageBytes(p.format, MipDimension(p.actualWidth, static_cast<int>(mip)), MipDimension(p.actualHeight, static_cast<int>(mip)), 1);
         }
         texture_->flushUploads();
-    } else if (IsRenderTarget() && !rect && !IsDepthFormat(props().format) && !(props().flags & VtfFlag::DepthRenderTarget)) {
+    } else if (IsRenderTarget() && !rect && !IsDepthFormat(props().format) && texture_->renderTargetDesc().depth != RenderTargetDepth::Only) {
         system_.clearTarget(this);
     }
 }

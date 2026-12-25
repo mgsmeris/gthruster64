@@ -38,7 +38,7 @@ namespace VtfFlag {
 constexpr uint32_t PointSample = 0x1, ClampS = 0x4, ClampT = 0x8, Srgb = 0x40, Normal = 0x80, NoMip = 0x100,
                    NoLod = 0x200, AllMips = 0x400, Procedural = 0x800, OneBitAlpha = 0x1000,
                    EightBitAlpha = 0x2000, EnvMap = 0x4000, RenderTarget = 0x8000, DepthRenderTarget = 0x10000,
-                   ImmediateCleanup = 0x100000, IgnorePicmip = 0x200000, ClampU = 0x2000000, VertexTexture = 0x4000000;
+                   ImmediateCleanup = 0x100000, IgnorePicmip = 0x200000, NoDepthBuffer = 0x800000, ClampU = 0x2000000, VertexTexture = 0x4000000;
 }
 
 // Resource tags: three bytes in the low bits of the entry's first word, the flags in the fourth.

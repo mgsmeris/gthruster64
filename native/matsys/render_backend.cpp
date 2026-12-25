@@ -173,6 +173,13 @@ void RenderBackend::drain() {
     if (mode_ != RenderMode::Immediate) queued_->finish();
 }
 
+ITexture* RenderBackend::createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request) {
+    if (!stack_->redefinesTexture(name, request)) return stack_->createRenderTarget(name, group, request);
+    drain();
+    const auto loadsPaused = dict_->loader().pause();
+    return stack_->createRenderTarget(name, group, request);
+}
+
 void RenderBackend::backBufferResized(int width, int height) {
     drain();   // the engine's mode change callbacks may have recorded since the caller's drain
     stack_->onBackBufferResized(width, height);

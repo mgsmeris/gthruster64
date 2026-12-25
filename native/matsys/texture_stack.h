@@ -45,7 +45,10 @@ public:
     ITexture* createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags);
     ITexture* createFromBits(const char* name, const char* group, int width, int height, int mips, int format, const uint8_t* bits,
                              size_t bytes, uint32_t flags);
+    // Null when a texture of another kind has the name. When redefinesTexture, only with the render thread idle and the material load
+    // jobs paused, as for applyReplacements.
     ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);
+    bool redefinesTexture(const char* name, const RenderTargetRequest& request) const;
     // What empties a render target when the game downloads it (TextureSystem::setTargetClear).
     void setTargetClear(std::function<void(ITexture*)> clear);
     // The back buffer changed size: render targets that follow it are made again.
