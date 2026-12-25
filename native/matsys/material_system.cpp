@@ -353,6 +353,7 @@ bool MaterialSystem::createBackend(void* window, const MaterialSystem_Config_t& 
         defaultCubemaps_[1] = backend_->textures().services().loadCubeMap("engine/defaultcubemap.hdr", 0);
     }
     backend_->textures().setTargetClear([this](ITexture* target) {
+        if (!live()) return;
         IMatRenderContext& context = live()->context();
         context.PushRenderTargetAndViewport(target);
         context.ClearColor4ub(0, 0, 0, 255);
