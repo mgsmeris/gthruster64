@@ -32,6 +32,8 @@ public:
     bool bindRunsProxies() const override { return true; }
     bool isTranslucent(void* material) override;
     bool leavesNoDepth(void* material) override;
+    void writeEyeVars(void* material, const EyeVars& vars) override;
+    void writeEyeGlint(void* material, TextureHandle glint) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;

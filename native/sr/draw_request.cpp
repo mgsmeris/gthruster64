@@ -209,6 +209,7 @@ struct StudioDrawer::MeshPass {
     void* proxyData;
     std::pmr::vector<BindToken>* binds;
     std::pmr::vector<uint32_t>* meshIds;
+    std::pmr::vector<std::pair<int, void*>>* eyes = nullptr;   // the eyes gone through and their materials
 };
 
 static bool isFlashlight(const ShadowCaster& shadow) { return !shadow.material && shadow.state.hasFlashlightState; }
@@ -255,6 +256,14 @@ void* StudioDrawer::enterRenderMesh(const ContextBlock& block, const DrawArgs& a
     return enterMesh(block, args, pass, 0, material).material;
 }
 
+// Stock leaves the projections of an eye in its material's variables, not in wireframe and not without eyes (0xFFC0).
+void StudioDrawer::writeEye(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, void* material) {
+    if (args.numBones == 0 || !args.bones || (block.config.flags & kConfigWireframe) || !(block.config.flags & kConfigEyes)) return;
+    const MdlEyeball& eyeball = model.eyes[static_cast<size_t>(eye)].record;
+    front_.writeEyeVars(material, computeEyeVars(eyeball, args.bones[eyeball.bone >= 0 && eyeball.bone < args.numBones ? eyeball.bone : 0], block.view, block.config));
+    if (pass.eyes) pass.eyes->emplace_back(eye, material);
+}
+
 // Stock goes through all meshes for the opaque ones, and once more through all of them when it met a translucent one (0x13FD0): every
 // proxy of the model then runs again. Whether a mesh is translucent is asked after its proxies, which may change it. Without proxies the
 // second round would change nothing, and the translucent meshes are only drawn after the others. Returns whether a proxy ran.
@@ -265,6 +274,9 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
     std::array<std::byte, 512> storage;
     std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size());
     std::pmr::vector<std::pair<uint32_t, void*>> translucent(&memory);
+    const auto writeEyeOf = [&](uint32_t mesh, void* material) {
+        if (const int eye = geometry.groups[geometry.meshes[mesh].firstGroup].eyeball; eye >= 0) writeEye(block, model, args, pass, eye, material);
+    };
     const auto add = [&](uint32_t mesh, void* material) {
         pass.binds->push_back(front_.prepareBind(material, pass.proxyData, tinted));
         pass.meshIds->push_back(mesh);
@@ -278,6 +290,7 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
             if (entered.proxies && !bindRuns) front_.runProxies(entered.material, pass.proxyData);
             const bool blended = entered.plain ? second : front_.isTranslucent(entered.material);
             met |= blended;
+            if (blended == second) writeEyeOf(mesh, entered.material);
             if (blended == second && pass.binds) return add(mesh, entered.material);
             if (entered.proxies && bindRuns) front_.runProxies(entered.material, pass.proxyData);
             if (!second && blended && pass.binds && only == 0) translucent.emplace_back(mesh, entered.material);
@@ -291,6 +304,7 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
     if (!met || only != 0) return ran;
     if (ran) round(true);
     else for (const auto& [mesh, material] : translucent) {
+        writeEyeOf(mesh, material);
         add(mesh, material);
     }
     return ran;
@@ -308,9 +322,10 @@ void StudioDrawer::runDecalProxies(const DecalLodView& decals) {
 // What a draw binds, in the order it is drawn. The lists live on the stack, not in the drawer: a proxy may be Lua that draws another
 // model before this one is recorded.
 struct StudioDrawer::Prepared {
-    explicit Prepared(std::pmr::memory_resource* memory) : binds(memory), decalBinds(memory), meshIds(memory) {}
+    explicit Prepared(std::pmr::memory_resource* memory) : binds(memory), decalBinds(memory), meshIds(memory), eyes(memory) {}
     std::pmr::vector<BindToken> binds, decalBinds;
     std::pmr::vector<uint32_t> meshIds;
+    std::pmr::vector<std::pair<int, void*>> eyes;
     std::shared_ptr<const DecalLodView> decals;
 };
 
@@ -322,7 +337,7 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
     const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
     const bool shadows = (args.passes & kPassShadows) && args.shadows;
-    MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr};
+    MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr, out ? &out->eyes : nullptr};
     bool gone = false, ran = false;   // through the model's own materials
     const auto goThrough = [&] {
         if (gone && !ran) return;     // it would change nothing
@@ -421,6 +436,9 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         request->colorStreams = colorStreams;
     }
     prepareEyeGlints(args, request);
+    if (request->eyeGlints)
+        for (const auto& [eye, material] : prepared.eyes)
+            if (request->eyeGlints[eye].texture) front_.writeEyeGlint(material, request->eyeGlints[eye].texture);
     request->slot = front_.reserveOrdered();
 
     ++model->framePins;

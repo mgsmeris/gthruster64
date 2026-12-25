@@ -14,6 +14,7 @@
 #include "render_context.h"
 #include "var_block.h"
 #include "vmt.h"
+#include "../sr/eyes.h"
 
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
 extern "C" void Sa12SetMeshVertexIdBase(IMesh* mesh, int vertexIdBase);
@@ -212,6 +213,8 @@ bool StudioServices::leavesNoDepth(void* handle) {
     return (material.translucentNow() && !material.IsAlphaTested()) || material.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW);
 }
 
+void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) { sr::storeEyeVars(*materialOf(material), vars); }
+void StudioServices::writeEyeGlint(void* material, sr::TextureHandle glint) { sr::storeEyeGlint<ITexture>(*materialOf(material), glint); }
 
 // Lua may read the values right after the draw, so a material that is still loading (one the shaders were just reset for) is waited for.
 bool StudioServices::modulate(void* handle, const float* color, float alpha) {

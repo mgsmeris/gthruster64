@@ -47,6 +47,8 @@ public:
     void runProxies(void* material, void* proxyData) override;
     bool isTranslucent(void* material) override;
     bool leavesNoDepth(void* material) override;
+    void writeEyeVars(void* material, const sr::EyeVars& vars) override;
+    void writeEyeGlint(void* material, sr::TextureHandle glint) override;
     bool holdsModulation(void* material, const float* color, float alpha) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;

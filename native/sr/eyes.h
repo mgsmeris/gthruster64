@@ -10,6 +10,7 @@
 // the configured eye size and the bone matrix's own scale.
 #pragma once
 #include "a2_api.h"
+#include "context_block.h"
 #include "gmod/studio_gmod.h"
 
 #include <span>
@@ -27,6 +28,31 @@ EyeFrame computeEyeFrame(const MdlEyeball& eyeball, const BoneMatrix& bone, cons
 
 // `bone` is the eyeball's bone to world matrix; `target` is the point the eyes look at (SetEyeViewTarget).
 EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bone, const Vec3& target, const StudioRenderConfig& config);
+
+// What stock writes into the eye material (0xFFC0): the origin without the configured shift, the eyeball's own up vector, and the planes of
+// the glint, which faces the viewer (0x24A60).
+EyeVars computeEyeVars(const MdlEyeball& eyeball, const BoneMatrix& bone, const ViewState& view, const StudioRenderConfig& config);
+
+// For both kinds of IMaterial, the game's and ours. Game thread only.
+template <class Material>
+void storeEyeVars(Material& material, const EyeVars& vars) {
+    static unsigned int tokens[6] = {};
+    const auto store = [&](const char* name, unsigned int& token, const float* values, int count) {
+        if (auto* var = material.FindVarFast(name, &token)) var->SetVecValue(values, count);
+    };
+    store("$eyeorigin", tokens[0], vars.origin, 3);
+    store("$eyeup", tokens[1], vars.up, 3);
+    store("$irisu", tokens[2], vars.irisU, 4);
+    store("$irisv", tokens[3], vars.irisV, 4);
+    store("$glintu", tokens[4], vars.glintU, 4);
+    store("$glintv", tokens[5], vars.glintV, 4);
+}
+
+template <class Texture, class Material>
+void storeEyeGlint(Material& material, TextureHandle glint) {
+    static unsigned int token = 0;
+    if (auto* var = material.FindVarFast("$glint", &token)) var->SetTextureValue(static_cast<Texture*>(glint));
+}
 
 // The eyelids of an eyeball (stock 0x180025550): the lids turn with the eye. Each lid's angle comes from its three flexes (raiser, neutral,
 // lowerer) and the height each one reaches on the eyeball; the lid's height for the direction the eye looks is written as the weight of the

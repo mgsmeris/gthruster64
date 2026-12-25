@@ -119,6 +119,26 @@ EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bo
     return params;
 }
 
+EyeVars computeEyeVars(const MdlEyeball& eyeball, const BoneMatrix& bone, const ViewState& view, const StudioRenderConfig& config) {
+    const EyeFrame frame = computeEyeFrame(eyeball, bone, view.eyeTarget, config);
+    EyeVars vars{};
+    const Vec3 origin = transformPointLikeStock(eyeball.org, bone);
+    std::copy_n(&origin.x, 3, vars.origin);
+    std::copy_n(&eyeball.up.x, 3, vars.up);
+    storePlane(frame.right, frame.scale, frame.origin, vars.irisU);
+    storePlane(frame.up, frame.scale, frame.origin, vars.irisV);
+    const float glintScale = 0.5f / eyeball.radius;
+    const auto glintPlane = [&](const Vec3& axis, float out[4]) {
+        out[0] = glintScale * axis.x;
+        out[1] = glintScale * axis.y;
+        out[2] = glintScale * axis.z;
+        out[3] = 0.5f - ((frame.origin.y * out[1] + frame.origin.x * out[0]) + frame.origin.z * out[2]);
+    };
+    glintPlane(view.right, vars.glintU);
+    glintPlane(view.up, vars.glintV);
+    return vars;
+}
+
 void applyEyelidWeights(const MdlEyeball& eyeball, const BoneMatrix& bone, const EyeFrame& frame, std::span<float> weights) {
     if (eyeball.nonFacs || eyeball.radius == 0.0f) return;
     const float inverseRadius = 1.0f / eyeball.radius;

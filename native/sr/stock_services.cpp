@@ -1,4 +1,5 @@
 #include "stock_parts.h"
+#include "eyes.h"
 
 #include <algorithm>
 #include <cstring>
@@ -118,6 +119,8 @@ bool StockFront::leavesNoDepth(void* handle) {
     return (material->IsTranslucent() && !material->IsAlphaTested()) || material->GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW);
 }
 
+void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVars(*static_cast<IMaterial*>(material), vars); }
+void StockFront::writeEyeGlint(void* material, TextureHandle glint) { storeEyeGlint<g64ms::ITexture>(*static_cast<IMaterial*>(material), glint); }
 
 bool StockFront::modulate(void* handle, const float* color, float alpha) {
     auto* material = static_cast<IMaterial*>(handle);

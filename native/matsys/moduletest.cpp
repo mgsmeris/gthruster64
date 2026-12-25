@@ -430,6 +430,7 @@ int main(int argc, char** argv) {
                     std::vector<sr::ModelArrayInstance> instances(static_cast<size_t>(count), placed);
                     prop([&] { studio->DrawModelArray(info, count, instances.data(), sizeof(sr::ModelArrayInstance), 0); });
                 };
+                draws.lookAt = [&](const sr::Vec3& target) { studio->SetEyeViewTarget(model.files.mdl.data(), 0, target); };
                 draws.setDecals = [&](sr::DecalHandle decals) { info.decals = decals; };
                 draws.addDecal = [&](g64ms::IMaterial& material) {
                     float ray[24] = {};
@@ -468,11 +469,12 @@ int main(int argc, char** argv) {
     std::printf("  %zu frames, %zu models loaded, %zu refused, %zu draws, %zu pictures with something in them\n", frames, loaded, refused, drawn, seen);
     check(colours.models() > 0 && colours.failures() == 0, "the models' colour is in their materials after each draw",
           std::to_string(colours.models()) + " models, " + std::to_string(colours.failures()) + " differences" + (colours.failures() ? ", first " + colours.firstFailure() : ""));
-    if (!calls.empty()) check(proxyCalls.write(calls) && proxyCalls.calls() > 0, "the proxies the draws call are written down", std::to_string(proxyCalls.calls()) + " calls");
+    if (!calls.empty()) check(proxyCalls.write(calls) && proxyCalls.calls() > 0, "the proxies the draws call are written down", std::to_string(proxyCalls.calls()) + " calls, " + std::to_string(proxyCalls.eyeVars()) + " variables of eyes");
     if (!callsAgainst.empty()) {
         const size_t differing = proxyCalls.compare(callsAgainst);
         check(differing == 0 && proxyCalls.calls() > 0, "the draws call the proxies stock's do, in the same order",
               std::to_string(proxyCalls.models()) + " models, " + std::to_string(proxyCalls.calls()) + " calls, " + std::to_string(differing) + " cases differ");
+        check(proxyCalls.eyeVars() > 0, "the draws leave the eyes' projections in their materials", std::to_string(proxyCalls.eyeVars()));
         // The game's studio renderer shows nothing in this window.
         if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
               std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");

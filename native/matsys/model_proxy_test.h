@@ -14,6 +14,7 @@
 
 #include "KeyValues.h"
 #include "gmod/imaterialsystem.h"
+#include "../render/textures/gmod_interfaces.h"
 #include "../sr/gmod/istudiorender_gmod.h"
 
 namespace parity {
@@ -61,6 +62,7 @@ public:
         std::function<void(int flags)> model, staticProp;
         std::function<void()> propDecals, propShadows;
         std::function<void(int count)> array;
+        std::function<void(const sr::Vec3& target)> lookAt;
         std::function<void(sr::DecalHandle)> setDecals;
         std::function<void(g64ms::IMaterial& material)> addDecal;
         std::function<std::array<int, 3>()> picture;      // what the middle of the target shows; clears it
@@ -126,6 +128,27 @@ public:
             studio.ResetMaterialOverridesByIndex();
         }
 
+        // What the draw leaves in an eye's material, for a model that has eyes.
+        draws.lookAt({40.0f, 30.0f, 70.0f});
+        for (const bool translucent : {false, true}) {
+            g64ms::IMaterial& eyes = *eyes_[translucent];
+            for (const auto& [name, count] : kEyeVars) eyes.FindVar(name, nullptr, true)->SetVecValue(kUnset, count);
+            eyes.FindVar("$glint", nullptr, true)->SetUndefined();
+            studio.ForcedMaterialOverride(asStudio(&eyes), sr::OverrideType::Normal);
+            line(std::string("- eyes") + (translucent ? ", translucent" : ""));
+            draws.model(0);
+            studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+            for (const auto& [name, count] : kEyeVars) {
+                const float* v = eyes.FindVar(name, nullptr, true)->GetVecValueInternal();
+                char text[160];
+                std::snprintf(text, sizeof text, "%s %.4f %.4f %.4f %.4f", name, v[0], v[1], v[2], count > 3 ? v[3] : 0.0f);
+                line(text);
+                written_ += v[0] != kUnset[0];
+            }
+            g64ms::IMaterialVar& glint = *eyes.FindVar("$glint", nullptr, true);
+            line(std::string("$glint ") + (glint.IsDefined() ? reinterpret_cast<g64tex::gmod::ITexture*>(glint.GetTextureValue())->GetName() : "none"));
+        }
+
         // The proxy's $alpha and $color are drawn, not the draw's: as a material without proxies that is drawn with it.
         constexpr float half[3] = {0.5f, 1.0f, 0.5f}, grey[3] = {0.25f, 0.25f, 0.25f};
         const auto seen = [&](g64ms::IMaterial* material, float alpha, const float (&color)[3]) {
@@ -150,6 +173,7 @@ public:
 
     size_t models() const { return models_; }
     size_t calls() const { return calls_; }
+    size_t eyeVars() const { return written_; }
     // The pictures where the draw's $alpha would have shown, and those that show it.
     size_t pictures() const { return pictures_; }
     size_t wrongPictures() const { return wrongPictures_; }
@@ -180,6 +204,8 @@ public:
 private:
     static constexpr size_t kShown = 12;
     static constexpr int kPictureTolerance = 6;
+    static constexpr float kUnset[4] = {-77, -77, -77, -77};
+    static constexpr std::pair<const char*, int> kEyeVars[] = {{"$eyeorigin", 3}, {"$eyeup", 3}, {"$irisu", 4}, {"$irisv", 4}, {"$glintu", 4}, {"$glintv", 4}};
     using Case = std::vector<std::string>;
 
     static sr::Material* asStudio(g64ms::IMaterial* material) { return reinterpret_cast<sr::Material*>(material); }
@@ -213,6 +239,12 @@ private:
                  create("g64proxy_plain", "VertexLitGeneric", {{"$model", "1"}}, {}),
                  create("g64proxy_glass", "UnlitGeneric", {{"$model", "1"}, {"$translucent", "1"}}, {{"G64Alpha", 0.25f}, {"G64Last", 0.0f}}),
                  create("g64proxy_plainglass", "VertexLitGeneric", {{"$model", "1"}, {"$translucent", "1"}}, {})};
+        const auto eyes = [&](const char* name, const char* translucent) {
+            return create(name, "UnlitGeneric", {{"$model", "1"}, {"$translucent", translucent}, {"$eyeorigin", "[0 0 0]"}, {"$eyeup", "[0 0 0]"}, {"$irisu", "[0 0 0 0]"}, {"$irisv", "[0 0 0 0]"},
+                                                 {"$glintu", "[0 0 0 0]"}, {"$glintv", "[0 0 0 0]"}, {"$glint", "0"}}, {});
+        };
+        coloured_ = create("g64proxy_colored", "UnlitGeneric", {{"$model", "1"}}, {{"G64Color", 0.25f}});
+        eyes_ = {eyes("g64proxy_eyes0", "0"), eyes("g64proxy_eyes1", "1")};
         unlit_ = create("g64proxy_unlit", "UnlitGeneric", {{"$model", "1"}}, {});
         decals_ = {create("g64proxy_decal0", "VertexLitGeneric", {{"$decal", "1"}, {"$translucent", "1"}}, {{"G64Decal", 0.0f}}),
                    create("g64proxy_decal1", "VertexLitGeneric", {{"$decal", "1"}, {"$translucent", "1"}}, {{"G64Decal", 0.0f}})};
@@ -243,6 +275,8 @@ private:
     std::vector<g64ms::IMaterial*> made_, decals_, shadows_;
     std::vector<std::string> lines_;
     g64ms::IMaterial *unlit_ = nullptr, *coloured_ = nullptr;
+    std::array<g64ms::IMaterial*, 2> eyes_{};
+    size_t written_ = 0;
     size_t models_ = 0, calls_ = 0, pictures_ = 0, wrongPictures_ = 0;
 };
 

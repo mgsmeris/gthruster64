@@ -40,6 +40,14 @@ struct EyeShaderParams {
     float irisV[4];
 };
 
+// Everything stock leaves in an eye material's variables when it draws the eye (studiorender 0xFFC0), where Lua reads it and the eye
+// shader takes `$eyeup` and the place of the glint from.
+struct EyeVars {
+    float origin[3], up[3];
+    float irisU[4], irisV[4];
+    float glintU[4], glintV[4];
+};
+
 // A texture of the material system, as the front sees it: opaque, reference counted by the front.
 using TextureHandle = void*;
 
@@ -153,6 +161,9 @@ public:
     // (studiorender 0x4B2F, 0x4B57). It stays there until something else writes it, and Lua reads it. A null `color` leaves $color.
     // Returns hasProxies.
     virtual bool modulate(void* material, const float* color, float alpha) { (void)color; (void)alpha; return hasProxies(material); }
+    // The variables of an eye's material that it has (game thread, before its bind), and the glint made for it.
+    virtual void writeEyeVars(void* material, const EyeVars& vars) { (void)material; (void)vars; }
+    virtual void writeEyeGlint(void* material, TextureHandle glint) { (void)material; (void)glint; }
     // Whether modulate with these values would change nothing.
     virtual bool holdsModulation(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
