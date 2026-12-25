@@ -32,6 +32,7 @@ public:
         keptMaterial();
         targets();
         namedTargets();
+        onModel();
     }
 
 private:
@@ -220,6 +221,32 @@ private:
         Texture* missing = texture("g64test/not_there");
         check(missing->IsError(), "a texture without a file is an error");
         is(make("g64test/not_there", 64, 32, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_SHARED, 0), missing, "64x32, format 12, flags a100", "it becomes the render target of its name");
+    }
+
+    // A material read for a model is read without $ignorez, and what a change of the shader configuration makes of it.
+    void onModel() {
+        g64ms::IMaterial* material = system_.FindMaterialEx("vgui/notices/undo", "Model textures", 1, true, nullptr);
+        material->IncrementReferenceCount();
+        const auto ignoresZ = [&] { return material->GetMaterialVarFlag(MATERIAL_VAR_IGNOREZ); };
+        const bool read = ignoresZ();
+        const MaterialSystem_Config_t before = system_.GetCurrentConfigForVideoCard();
+        const auto change = [&](const MaterialSystem_Config_t& config) {
+            system_.OverrideConfig(config, false);
+            for (int i = 0; i < 100; ++i) {   // ours takes the change over several frames
+                system_.BeginFrame(0.015f);
+                system_.EndFrame();
+                system_.SwapBuffers();
+            }
+        };
+        MaterialSystem_Config_t config = before;
+        config.nFullbright = 1;
+        change(config);
+        const bool changed = ignoresZ();
+        change(before);
+        const bool back = ignoresZ();
+        check_(!read && !changed && !back, "a model's material has no $ignorez, after a change of the shader configuration neither",
+               std::to_string(read) + ", " + std::to_string(changed) + ", " + std::to_string(back));
+        material->DecrementReferenceCount();
     }
 
     void texts() {

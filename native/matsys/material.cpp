@@ -358,7 +358,7 @@ void Material::readKeys(uint32_t section, bool over, KeysRead& read) {
         if (onModel_) {
             const std::string name(key.substr(question == std::string_view::npos ? 0 : question + 1));
             if (containsNoCase(name, "$ignorez")) {
-                Warn("Ignoring material flag '%s' on material '%s'.\n", name.c_str(), read.firstText.c_str());
+                if (varOwner_ == this) Warn("Ignoring material flag '%s' on material '%s'.\n", name.c_str(), read.firstText.c_str());
                 continue;
             }
         }
@@ -863,6 +863,7 @@ void Material::buildReplacement(uint32_t generation) {
     auto built = std::make_unique<Material>(dict_, name_, textureGroup_, manual_);
     built->varOwner_ = this;
     built->source_ = source_;
+    built->onModel_ = onModel_;
     std::copy(reflectivity_, reflectivity_ + 3, built->reflectivity_);
     built->load();
     replacement_ = std::move(built);
