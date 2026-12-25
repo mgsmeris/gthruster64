@@ -336,7 +336,10 @@ struct StudioDrawer::Prepared {
 void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out) {
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
     const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
-    const bool shadows = (args.passes & kPassShadows) && args.shadows;
+    // Counted first: a proxy that draws a model may change the front's list of shadows.
+    const size_t numShadows = (args.passes & kPassShadows) && args.shadows ? static_cast<size_t>(args.numShadows) : 0;
+    const std::span<const ShadowCaster> shadows(args.shadows, numShadows);
+    const auto flashlights = std::count_if(shadows.begin(), shadows.end(), isFlashlight);
     MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr, out ? &out->eyes : nullptr};
     bool gone = false, ran = false;   // through the model's own materials
     const auto goThrough = [&] {
@@ -358,14 +361,9 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
         if (out)
             for (const ShownDecal& decal : decals->shown) out->decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, nullptr, tinted) : BindToken{});
     }
-    if (shadows) {
-        const std::span<const ShadowCaster> all(args.shadows, static_cast<size_t>(args.numShadows));
-        for (const ShadowCaster& shadow : all)
-            if (isFlashlight(shadow)) goThrough();
-        if (decals)
-            for (const ShadowCaster& shadow : all)
-                if (isFlashlight(shadow)) goThroughDecals(false);
-    }
+    for (auto i = flashlights; i > 0; --i) goThrough();
+    if (decals)
+        for (auto i = flashlights; i > 0; --i) goThroughDecals(false);
     if (out) out->decals = std::move(decals);
 }
 
@@ -396,12 +394,12 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     std::array<std::byte, 2048> listStorage;
     std::pmr::monotonic_buffer_resource lists(listStorage.data(), listStorage.size());
-    Prepared prepared(&lists);
-    prepare(*block, *model, lod, args, &prepared);
     std::pmr::vector<ShadowState> flashlights(&lists);
     if ((args.passes & kPassShadows) && args.shadows)
         for (int s = 0; s < args.numShadows; ++s)
             if (isFlashlight(args.shadows[s])) flashlights.push_back(args.shadows[s].state);
+    Prepared prepared(&lists);
+    prepare(*block, *model, lod, args, &prepared);
 
     auto* request = new (front_.allocFrameData(sizeof(DrawRequest), 16)) DrawRequest();
     request->model = model;
