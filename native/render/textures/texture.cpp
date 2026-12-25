@@ -155,9 +155,11 @@ void Texture::flushUploads() {
 std::string TextureSystem::normalizeName(std::string_view name) {
     std::string result(name);
     for (char& c : result) c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    constexpr std::string_view kExtension = ".vtf";
-    if (result.size() > kExtension.size() && result.compare(result.size() - kExtension.size(), kExtension.size(), kExtension) == 0)
-        result.resize(result.size() - kExtension.size());
+    // As stock (0x41120): any extension goes, a script's "my.target" too, but for the ".hdr" of a cubemap.
+    constexpr std::string_view kHdr = ".hdr";
+    if (result.size() > kHdr.size() && result.ends_with(kHdr)) return result;
+    const size_t end = result.find_last_of("./");
+    if (end != std::string::npos && end > 0 && result[end] == '.') result.resize(end);
     return result;
 }
 
