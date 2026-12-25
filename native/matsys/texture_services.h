@@ -53,6 +53,7 @@ private:
         uint32_t version = 0;
         // What sa12 made the handle for (Sa12ImportInfo): a retarget keeps them, so a change of either imports anew.
         uint8_t target = 0;
+        bool ahead = false;     // made by makeBindings, and nothing has drawn with it since
         int srvFormat = 0, rtvFormat = 0, rtvSrgbFormat = 0, dsvFormat = 0;
     };
     // The handles of one texture, by animation frame.
@@ -66,6 +67,8 @@ private:
     ShaderApiTextureHandle bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view);
     // A render target of the null format: it has no GPU resource, and sa12 gets a target of its size without one.
     static bool isNullTarget(const g64tex::Texture& texture);
+    // A draw binds what makeBindings made.
+    void noteDrawn(g64tex::Texture& source, uint32_t frameKey);
     ShaderApiTextureHandle bindNullTarget(g64tex::Texture& source, uint32_t version);
     void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);

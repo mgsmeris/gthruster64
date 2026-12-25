@@ -96,7 +96,6 @@ public:
     TextureView view(uint32_t frame = 0) const;
     // Records that a draw of this frame binds the texture: it is then loaded ahead of unbound ones. True for the frame's first.
     bool markBound(uint64_t frame) { return lastBoundFrame_.exchange(frame, std::memory_order_relaxed) != frame; }
-    bool everBound() const { return lastBoundFrame_.load(std::memory_order_relaxed) != 0; }
     // Whether the renderer has yet to be asked for its handles of this texture: true for the first asker, until they are given back.
     bool askBinding() { return !bindingAsked_.load(std::memory_order_relaxed) && !bindingAsked_.exchange(true, std::memory_order_relaxed); }
     void bindingReleased() { bindingAsked_.store(false, std::memory_order_relaxed); }

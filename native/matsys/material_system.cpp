@@ -150,8 +150,12 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
         if (!cvar_) cvar_ = static_cast<ICvar*>(factory(version, nullptr));
     PublishCvar(cvar_);
 
-    // To the log only: the first draws of a place write a hundred lines and more on the render thread, and the console is slow.
-    Sa12SetLog([](const char* line) { Note("sa12: %s\n", line); }, nullptr);
+    // To the log only: the first draws of a place write a hundred lines and more on the render thread, and the console is slow. The player
+    // sees what concerns a choice of his own: an anti-aliasing method the graphics card refuses.
+    Sa12SetLog([](const char* line) {
+        if (std::strstr(line, "is not available on this device")) Warn("sa12: %s\n", line);
+        else Note("sa12: %s\n", line);
+    }, nullptr);
     // the renderer's switches before any device exists (render_options.cpp)
     if (Sa12ApplyProductOptions()) Warn("sa12: switches from gthruster-options.txt applied\n");
     deviceMgr_ = static_cast<IShaderDeviceMgr*>(Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));

@@ -161,8 +161,13 @@ void StreamingTextureServices::makeBindings(ITexture* texture) {
         if (existingBinding(source, frame)) continue;   // a draw's own bind brings it up to date
         const g64tex::TextureView view = source.view(frame);
         if (!view.gpu && isNullTarget(source)) bindNullTarget(source, view.version);
-        else bind(source, frame, view.gpu ? view : currentView(source, frame));
+        else if (bind(source, frame, view.gpu ? view : currentView(source, frame))) bindings_[&source][frame].ahead = true;
     }
+}
+
+void StreamingTextureServices::noteDrawn(g64tex::Texture& source, uint32_t frameKey) {
+    if (inDrawRun()) t_drawRun->deferred.push_back({&StreamingTextureServices::refreshBinding, this, &source, frameKey});
+    else bindings_[&source][frameKey].ahead = false;
 }
 
 bool StreamingTextureServices::isNullTarget(const g64tex::Texture& texture) {
@@ -238,7 +243,10 @@ ShaderApiTextureHandle StreamingTextureServices::apiDepthHandle(ITexture* textur
 ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view) {
     // The usual case: the binding exists and still shows this view.
     if (Binding* cached = cachedBinding(&source, frameKey))
-        if (cached->handle && cached->gpu == view.gpu && cached->firstMip == view.firstMip && cached->version == view.version) return cached->handle;
+        if (cached->handle && cached->gpu == view.gpu && cached->firstMip == view.firstMip && cached->version == view.version) {
+            if (cached->ahead) noteDrawn(source, frameKey);
+            return cached->handle;
+        }
     // A parallel run's threads only read the bindings. One behind its texture (more mips have arrived, its contents were replaced) still
     // shows what the draws before the run bound, and its handle keeps that resource alive: the run draws with it, and the render thread
     // brings it up to date after the run. A render target's must be the one it is now, and so must one made ahead that nothing has
@@ -246,8 +254,11 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
     if (inDrawRun()) {
         const Binding* binding = existingBinding(source, frameKey);
         if (binding && binding->handle && !drawRunForced(DrawRunSite::TextureBinding)) {
-            if (binding->gpu == view.gpu && binding->firstMip == view.firstMip && binding->version == view.version) return binding->handle;
-            if (!source.isRenderTarget() && !binding->target && source.everBound()) {
+            if (binding->gpu == view.gpu && binding->firstMip == view.firstMip && binding->version == view.version) {
+                if (binding->ahead) noteDrawn(source, frameKey);
+                return binding->handle;
+            }
+            if (!source.isRenderTarget() && !binding->target && !binding->ahead) {
                 t_drawRun->deferred.push_back({&StreamingTextureServices::refreshBinding, this, &source, frameKey});
                 return binding->handle;
             }
@@ -284,6 +295,7 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
             return 0;
         }
     }
+    binding.ahead = false;
     return binding.handle;
 }
 
