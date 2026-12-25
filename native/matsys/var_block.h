@@ -74,6 +74,8 @@ public:
     void release();
     // The serial of the last render buffer that took a reference for its use of this block.
     uint64_t lastBuffer = ~0ull;
+    // The material's change id when the variables were copied (Material::publishVars); the caches a shader fills while it draws go by it.
+    uint32_t changeId = 0;
     VarBlock(const VarBlock&) = delete;
     VarBlock& operator=(const VarBlock&) = delete;
 

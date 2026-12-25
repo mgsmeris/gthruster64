@@ -144,7 +144,9 @@ void Material::publishVars(VarBlock* block, uint32_t changeId) {
     publishedVars_ = block;
     publishedChangeId_ = changeId;
     tintMoved_ = false;
-    if (block) readTint(publishedTint_);
+    if (!block) return;
+    block->changeId = changeId;
+    readTint(publishedTint_);
 }
 
 void Material::readTint(float tint[4]) const {

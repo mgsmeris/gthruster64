@@ -89,7 +89,7 @@ public:
     // names, minus what the game thread already did when it recorded them (proxies, variable snapshots).
     // Binds `material` for drawing with the variable copies `params` (null: the material's own variables).
     // `bound`: the material the game bound, when it draws with another (a sub-rectangle with its page).
-    void bindRecorded(Material& material, IMaterialVar** params, Material* bound = nullptr);
+    void bindRecorded(Material& material, IMaterialVar** params, uint32_t changeId, Material* bound = nullptr);   // `changeId`: of the params
     // Binds the material whose draws are skipped: the game bound one that was still loading.
     void bindHidden() { if (hidden_) immediate_.bind(*hidden_); }
     void drawDynamic(const DynamicDraw& draw);

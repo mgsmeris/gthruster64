@@ -99,7 +99,7 @@ struct BindCommand {
 };
 void runBind(void* executor, const void* payload) {
     const auto* command = static_cast<const BindCommand*>(payload);
-    contextOf(executor).bindRecorded(*command->material, command->block->params(), command->bound);
+    contextOf(executor).bindRecorded(*command->material, command->block->params(), command->block->changeId, command->bound);
 }
 
 struct DynamicCommand {

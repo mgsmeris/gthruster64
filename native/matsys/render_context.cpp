@@ -144,8 +144,8 @@ void RenderContext::copyDrawState(const RenderContext& from) {
     lastDynamic_ = {};
 }
 
-void RenderContext::bindRecorded(Material& material, IMaterialVar** params, Material* bound) {
-    material.setRenderParams(params);
+void RenderContext::bindRecorded(Material& material, IMaterialVar** params, uint32_t changeId, Material* bound) {
+    material.setRenderParams(params, changeId);
     immediate_.bind(material, bound);
 }
 

@@ -593,8 +593,8 @@ int main(int argc, char** argv) {
     std::printf("KeyValues materials\n");
     {
         // The tree the way client.dll builds one for CreateMaterial: shader name as the root, keys under it.
-        const auto makeTree = [](const char* texture) {
-            auto* tree = new ::KeyValues("UnlitGeneric");
+        const auto makeTree = [](const char* texture, const char* shader = "UnlitGeneric") {
+            auto* tree = new ::KeyValues(shader);
             tree->SetString("$basetexture", texture);
             tree->SetInt("$nocull", 1);
             tree->SetFloat("$alpha", 0.5f);
@@ -632,6 +632,34 @@ int main(int argc, char** argv) {
         }
         system->Flush(true);
         check(true, "materials made from trees draw");
+
+        // Both draws are recorded before the first is replayed, so the shader's cache of the material must go by the variables each has.
+        // LightmappedGeneric is a shader that uses its cache until it hears of a change.
+        g64ms::IMaterial* changing = system->CreateMaterial("g64test/kvchanging", makeTree("vgui/white", "LightmappedGeneric"));
+        g64ms::IMaterialVar* changed = changing->FindVar("$basetexture", &found, false);
+        changing->FindVar("$alpha", &found, false)->SetFloatValue(1.0f);
+        changing->FindVar("$color", &found, false)->SetVecValue3(0.2f, 0.2f, 0.2f);   // the lightmap is bright: neither may be clipped
+        std::array<Pixel, 2> halves = {};
+        for (int frame = 0; frame < 20; ++frame) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            for (int half = 0; half < 2; ++half) {
+                changed->SetTextureValue(system->FindTexture(half ? kReferenceTextures[0] : "vgui/white", "Other textures", true, 0));
+                ctx->Viewport(half * 128, 0, 128, 256);
+                ctx->DrawScreenSpaceQuad(changing);
+            }
+            for (int half = 0; half < 2; ++half) ctx->ReadPixels(half * 128 + 64, 128, 1, 1, halves[static_cast<size_t>(half)].data(), IMAGE_FORMAT_RGBA8888);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            Sleep(5);
+        }
+        system->Flush(true);
+        const auto shown = [](const Pixel& p) { return std::to_string(p[0]) + "," + std::to_string(p[1]) + "," + std::to_string(p[2]); };
+        check(halves[0][2] > halves[1][2] + 20, "a material whose texture changes between two draws shows the first texture, then the second", shown(halves[0]) + " and " + shown(halves[1]));
         check(system->FindProceduralMaterial("g64test/nothing", "Other textures", nullptr) != nullptr, "a null tree gives the error material, not a crash");
     }
 

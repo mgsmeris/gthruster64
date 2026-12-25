@@ -130,11 +130,19 @@ public:
         IMaterialVar** params = renderParams_[drawSlot()];
         return params ? params : paramPointers_.data();
     }
+    // The change id those vars had. The live one may be ahead: the game thread changes the material again while its draws are recorded.
+    uint32_t drawChangeId() const { return renderParams_[drawSlot()] ? renderChangeIds_[drawSlot()] : GetChangeID(); }
     // Render thread (or a run's thread) only: selects the snapshot of the next draws (null for the live vars).
-    void setRenderParams(IMaterialVar** params) { renderParams_[drawSlot()] = params; }
+    void setRenderParams(IMaterialVar** params, uint32_t changeId) {
+        renderParams_[drawSlot()] = params;
+        renderChangeIds_[drawSlot()] = changeId;
+    }
     IMaterialVar** renderParams() const { return renderParams_[drawSlot()]; }
     // A run's worker starts with the render thread's selection of the material bound at its slice's start.
-    void copyRenderParams(int fromSlot, int toSlot) { renderParams_[toSlot] = renderParams_[fromSlot]; }
+    void copyRenderParams(int fromSlot, int toSlot) {
+        renderParams_[toSlot] = renderParams_[fromSlot];
+        renderChangeIds_[toSlot] = renderChangeIds_[fromSlot];
+    }
     // Precache would do nothing: the material is loaded and its shader state made (or it has none to make).
     bool drawReady() const {
         return !loadPending() && !unread_ && !(source_ && !precachedVars_) && (renderState_ || page_ || !precachedVars_);
@@ -348,6 +356,7 @@ private:
     const ShaderDef* shaderDef_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
     IMaterialVar** renderParams_[kDrawSlots] = {};   // by draw slot (draw_run.h)
+    uint32_t renderChangeIds_[kDrawSlots] = {};      // the change id of each
     uint64_t lastQueuedFrame_ = ~0ull;
     Material* varOwner_ = this;   // the owner the vars report to: a replacement's vars belong to the material they are built for
     std::unique_ptr<Material> replacement_;

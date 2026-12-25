@@ -322,7 +322,7 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
     IMaterialVar** params = record->block->params();
     const size_t count = record->block->size();
     if (constants.isDefault()) {
-        renderContext.bindRecorded(*record->material, params);
+        renderContext.bindRecorded(*record->material, params, record->block->changeId);
         return;
     }
 
@@ -349,13 +349,13 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
     if (constants.glint) {
         if (MaterialVar* glint = overrideVar("$glint")) glint->SetTextureValue(static_cast<ITexture*>(constants.glint));
     }
-    renderContext.bindRecorded(*record->material, overrideParams.data());
+    renderContext.bindRecorded(*record->material, overrideParams.data(), record->block->changeId);
 }
 
 void StudioServices::unbind(IMatRenderContext&) {
     // The copies a bind overrode go out of use; the material reads the shared snapshot again.
     BindScratch& scratch = scratch_[static_cast<size_t>(drawSlot())];
-    if (scratch.boundRecord) scratch.boundRecord->material->setRenderParams(scratch.boundRecord->block->params());
+    if (scratch.boundRecord) scratch.boundRecord->material->setRenderParams(scratch.boundRecord->block->params(), scratch.boundRecord->block->changeId);
     scratch.boundRecord = nullptr;
     scratch.overrideVars.clear();
 }

@@ -612,7 +612,7 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     }
 
     // Stock's ReportVarChanged flags every cache of the material; the change id carries the same news to the draw.
-    const uint32_t changeId = material.GetChangeID();
+    const uint32_t changeId = material.drawChangeId();
     if (group.contextData && group.contextChangeId != changeId) group.contextData->m_bMaterialVarsChanged = true;
     group.contextChangeId = changeId;
     const bool rebuilds = rebuildsContext(group.contextData);
@@ -659,7 +659,7 @@ void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexC
         api.SetSkinningMatrices();
     }
 
-    const uint32_t changeId = material.GetChangeID();
+    const uint32_t changeId = material.drawChangeId();
     CBasePerMaterialContextData* context = nullptr;
     // Only this worker adds to its slot's map, and a material is not released while a run draws it (its cache, used below, would
     // go with it): the entry stays where it is.

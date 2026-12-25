@@ -54,6 +54,7 @@ struct ParallelDraws::SavedState {
     int lightmapPage = LightmapPages::kInvalidPage;
     Material* material = nullptr;
     IMaterialVar** materialParams = nullptr;
+    uint32_t materialChangeId = 0;
 };
 
 ParallelDraws::ParallelDraws(const ParallelDrawsParts& parts) : parts_(parts) {}
@@ -228,7 +229,7 @@ bool ParallelDraws::rewindTo(size_t begin, size_t to) {
     parts_.context.copyDrawState(saved.context);
     parts_.util.copySettingsFrom(saved.util);
     parts_.lightmaps.setCurrentPage(saved.lightmapPage);
-    if (saved.material) saved.material->setRenderParams(saved.materialParams);
+    if (saved.material) saved.material->setRenderParams(saved.materialParams, saved.materialChangeId);
     if (to == begin) return true;
     cut_.Reset();
     replayThread_.hazard = nullptr;
@@ -271,6 +272,7 @@ ParallelDraws::RunOutcome ParallelDraws::runParallel(size_t begin, size_t end, u
     saved->lightmapPage = parts_.lightmaps.currentPage();
     saved->material = primary.immediate().currentMaterial();
     saved->materialParams = saved->material ? saved->material->renderParams() : nullptr;
+    saved->materialChangeId = saved->material ? saved->material->drawChangeId() : 0;
 
     // Each slice's worker starts from the state the render thread has reached when it gets there; the render thread goes on through
     // the slice's commands without their draws.
