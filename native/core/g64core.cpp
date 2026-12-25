@@ -313,6 +313,19 @@ void SetPatchState(uint32_t bit, bool installed)
 
 uint32_t PatchState() { return g_patchState.load(std::memory_order_acquire); }
 
+std::atomic<unsigned long> g_gameThread{0};
+G64FileReads g_gameReads{};      // the game thread's
+
+void SetGameThread(unsigned long threadId) { g_gameThread.store(threadId, std::memory_order_relaxed); }
+bool OnGameThread() { return g_gameThread.load(std::memory_order_relaxed) == GetCurrentThreadId(); }
+void CountGameRead(uint64_t bytes, uint64_t ticks)
+{
+    g_gameReads.reads++;
+    g_gameReads.bytes += bytes;
+    g_gameReads.ticks += ticks;
+}
+void GameReads(G64FileReads* totals) { *totals = g_gameReads; }
+
 const G64Core g_core = {
     sizeof(G64Core),
     LogOpen, Log, LogV, LogFlush,
@@ -320,6 +333,7 @@ const G64Core g_core = {
     ProfId, ProfAdd, ProfNameThread, ProfFrame,
     LogExitDrain,
     SetPatchState, PatchState,
+    SetGameThread, OnGameThread, CountGameRead, GameReads,
 };
 }  // namespace
 

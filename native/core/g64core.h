@@ -25,6 +25,9 @@ struct G64Counter { volatile long pending; };
 
 typedef void (*G64JobFn)(void* ctx);
 
+// What the game thread itself read from files (a frame stands still meanwhile). Totals; ticks of QueryPerformanceCounter.
+struct G64FileReads { uint64_t reads, bytes, ticks; };
+
 struct G64Core
 {
     uint32_t size;                                        // sizeof(G64Core) of the core that filled it
@@ -59,6 +62,12 @@ struct G64Core
     // replacement DLL whose behaviour must follow it (an option switched on whose patch was refused is not set).
     void (*SetPatchState)(uint32_t bit, bool installed);
     uint32_t (*PatchState)();                            // the G64Patch bits set now; any thread
+
+    // ---- file reads of the game thread, for the session recorder. The module names the thread; nothing counts before that.
+    void (*SetGameThread)(unsigned long threadId);
+    bool (*OnGameThread)();
+    void (*CountGameRead)(uint64_t bytes, uint64_t ticks);   // game thread
+    void (*GameReads)(G64FileReads* totals);                 // game thread
 };
 
 enum G64Patch : uint32_t
