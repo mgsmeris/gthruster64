@@ -148,6 +148,7 @@ struct Scene {
     const char* material = "g64test/flat";
     int probeX = -1;        // a pixel of the row at mid height that the scene colours, once its material, shaders and morph are ready; -1: no wait
     bool flexed = false;    // the scene draws the second quad through the morph of its range
+    bool quadAfter = false; // the game draws a quad of its own after the scene
 };
 
 
@@ -348,11 +349,37 @@ int main(int argc, char** argv) {
              stream.drawGeometry(geometryHandle, 0, 0, kIndicesPerQuad);
          },
          true},
+        {"the game's own quad after a skinned model",
+         [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
+             const sr::BoneMatrix outOfView = {{{1, 0, 0, 100}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+             stream.setBonePalette(&outOfView, 1);
+             stream.bind(bind);
+             stream.drawGeometry(geometryHandle, 0, 0, kIndicesPerQuad);
+         },
+         false, "g64test/flat", -1, false, true},
     };
 
     struct Result {
         Image color;
         Image glint;
+    };
+    // A quad the game draws itself, in the middle of the target when the context's matrices are the identity.
+    const auto drawCentreQuad = [&](g64ms::IMatRenderContext& ctx) {
+        ctx.Bind(flat, nullptr);
+        ::IMesh* mesh = ctx.GetDynamicMesh(true, nullptr, nullptr, flat);
+        MeshDesc_t desc;
+        mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+        mesh->LockMesh(kVerticesPerQuad, kIndicesPerQuad, desc);
+        const float corners[kVerticesPerQuad][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}};
+        for (int v = 0; v < kVerticesPerQuad; ++v) {
+            auto* position = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(desc.m_pPosition) + static_cast<size_t>(v) * desc.m_VertexSize_Position);
+            position[0] = corners[v][0];
+            position[1] = corners[v][1];
+            position[2] = 0.0f;
+        }
+        for (int i = 0; i < kIndicesPerQuad; ++i) desc.m_pIndices[i] = kQuadIndices[i];
+        mesh->UnlockMesh(kVerticesPerQuad, kIndicesPerQuad, desc);
+        mesh->Draw();
     };
     // The draws of a scene through one front: the ordered slot, its sub-stream opened and closed on this thread or, for a front that records
     // asynchronously, on a worker that takes its time.
@@ -377,6 +404,7 @@ int main(int argc, char** argv) {
         };
         std::thread worker;
         if (fromWorker) worker = std::thread(record); else record();
+        if (scene.quadAfter) drawCentreQuad(*ctx);
         result.color = readTarget(*ctx, kTargetSize);
         if (worker.joinable()) worker.join();
         if (scene.glint) {
@@ -418,21 +446,7 @@ int main(int argc, char** argv) {
         const Image quad = readTarget(*ctx, kTargetSize);
         check(describe(pixelAt(quad, kTargetSize, kTargetSize / 2, kTargetSize / 2)) == "255,0,0", "the flat material draws red through DrawScreenSpaceQuad");
         ctx->ClearBuffers(true, true, false);
-        ctx->Bind(flat, nullptr);
-        ::IMesh* mesh = ctx->GetDynamicMesh(true, nullptr, nullptr, flat);
-        MeshDesc_t desc;
-        mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
-        mesh->LockMesh(kVerticesPerQuad, kIndicesPerQuad, desc);
-        const float corners[kVerticesPerQuad][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}};
-        for (int v = 0; v < kVerticesPerQuad; ++v) {
-            auto* position = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(desc.m_pPosition) + static_cast<size_t>(v) * desc.m_VertexSize_Position);
-            position[0] = corners[v][0];
-            position[1] = corners[v][1];
-            position[2] = 0.0f;
-        }
-        for (int i = 0; i < kIndicesPerQuad; ++i) desc.m_pIndices[i] = kQuadIndices[i];
-        mesh->UnlockMesh(kVerticesPerQuad, kIndicesPerQuad, desc);
-        mesh->Draw();
+        drawCentreQuad(*ctx);
         const Image dynamic = readTarget(*ctx, kTargetSize);
         check(describe(pixelAt(dynamic, kTargetSize, kTargetSize / 2, kTargetSize / 2)) == "255,0,0", "the test quad winding is front facing on a render target");
         ctx->SetRenderTarget(nullptr);
@@ -481,6 +495,8 @@ int main(int argc, char** argv) {
             const Pixel centre = pixelAt(viaServices.glint, kGlintSize, kGlintSize / 2, kGlintSize / 2);
             std::printf("  glint target centre pixel (read as RGBA): %s\n", describe(centre).c_str());
             check(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)[0] == 255, "the eye's own draw after the glint still draws (flat red)");
+        } else if (scene.quadAfter) {
+            check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 2, kTargetSize / 2)) == "255,0,0", "the model's bones do not move it");
         } else if (scene.flexed) {
             // The CPU flex of the weight stage (sr::accumulateFlexes) says where the second quad's vertices go; the rendered row must start and end there.
             const std::vector<sr::FlexRecord> records(kFlexTarget + 1, flexRecord());

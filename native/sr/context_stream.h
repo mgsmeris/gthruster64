@@ -94,6 +94,7 @@ public:
 
 private:
     void applyBinding();
+    void pushModelMatrix();
     void loadBones();
     void drawGlintTarget(const EyeGlintDraw& glint);
 

@@ -193,12 +193,15 @@ void ContextStream::setColorModulation(const float rgba[4]) {
     bindingDirty_ = true;
 }
 
-void ContextStream::setModelMatrix(const BoneMatrix& matrix) {
+void ContextStream::pushModelMatrix() {
     context_.MatrixMode(MATERIAL_MODEL);
-    if (!matrixPushed_) {
-        context_.PushMatrix();
-        matrixPushed_ = true;
-    }
+    if (matrixPushed_) return;
+    context_.PushMatrix();
+    matrixPushed_ = true;
+}
+
+void ContextStream::setModelMatrix(const BoneMatrix& matrix) {
+    pushModelMatrix();
     matrix3x4_t model;
     std::memcpy(&model, &matrix, sizeof model);
     context_.LoadMatrix(model);
@@ -249,6 +252,7 @@ void ContextStream::applyBinding() {
 void ContextStream::loadBones() {
     if (!bonesDirty_) return;
     bonesDirty_ = false;
+    pushModelMatrix();   // the first bone becomes the model matrix too (shaderapidx9, LoadBoneMatrix)
     const size_t slots = boneMap_.empty() ? std::min<size_t>(palette_.size(), kStockHardwareBones) : boneMap_.size();
     for (size_t slot = 0; slot < slots; ++slot) {
         const size_t bone = boneMap_.empty() ? slot : boneMap_[slot];
