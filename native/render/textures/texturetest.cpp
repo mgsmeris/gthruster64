@@ -1480,7 +1480,7 @@ void testProceduralAndRenderTargets(Gpu& gpu) {
         Texture* shadow = system.createRenderTarget(name, "RenderTargets", desc);
         const GpuTexture* buffer = shadow ? shadow->view().gpu : nullptr;
         check(buffer && buffer->desc().depthStencil && !buffer->desc().renderTarget && !shadow->depthTexture() && shadow->props().format == f &&
-                  (shadow->props().flags & VtfFlag::DepthRenderTarget),
+                  (shadow->props().flags & (VtfFlag::DepthRenderTarget | VtfFlag::NoDepthBuffer)) == VtfFlag::NoDepthBuffer,   // the flags are stock's (0x3E866)
               "a target of depth format %d without a depth buffer is itself a depth buffer", static_cast<int>(f));
     }
     int formatsOk = 0, formatsTried = 0;
