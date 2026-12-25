@@ -537,7 +537,8 @@ int main(int argc, char** argv) {
         g64ms::IMaterial* fromTree = system->CreateMaterial("g64test/kvmaterial", makeTree(kReferenceTextures[2]));
         check(fromTree && !fromTree->IsErrorMaterial(), "CreateMaterial from a KeyValues tree gives a material");
         check(fromTree && refs(fromTree) == 1, "CreateMaterial raises the reference count once");
-        check(fromTree && material && std::strcmp(fromTree->GetShaderName(), material->GetShaderName()) == 0, "the tree's material uses the same shader as the .vmt one");
+        check(fromTree && material && std::strcmp(fromTree->GetShaderName(), material->GetShaderName()) == 0, "the tree's material uses the same shader as the .vmt one",
+              fromTree && material ? std::string(fromTree->GetShaderName()) + " and " + material->GetShaderName() : "");
         bool found = false;
         g64ms::IMaterialVar* texture = fromTree ? fromTree->FindVar("$basetexture", &found, false) : nullptr;
         g64ms::IMaterialVar* reference = material ? material->FindVar("$basetexture", &found, false) : nullptr;

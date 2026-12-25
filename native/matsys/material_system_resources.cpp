@@ -106,7 +106,17 @@ void MaterialSystem::setConsole(const char* name, float value) {
 MaterialSystem::MaterialSystem() = default;
 // Here, where SystemConsole is complete. The backend goes first: the frames its queue still holds release their model-draw slots
 // into studio_, which is declared after it and so would be destroyed before it.
-MaterialSystem::~MaterialSystem() { destroyBackend(); }
+MaterialSystem::~MaterialSystem() {
+    // A process that ends without Disconnect (exit, an error box) has lost its render thread before this runs: to wait for the frames it had
+    // left would last for ever. Windows takes everything back.
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto ending = ntdll ? reinterpret_cast<BOOLEAN(NTAPI*)()>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+    if (ending && ending()) {
+        static_cast<void>(backend_.release());
+        return;
+    }
+    destroyBackend();
+}
 
 void MaterialSystem::registerConsole() {
     if (!cvar_) return;
