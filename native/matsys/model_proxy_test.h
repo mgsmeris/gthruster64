@@ -71,9 +71,13 @@ public:
         std::function<bool(g64ms::IMaterial& decal)> faceDecal;   // the last of the model: looks at its face and puts a decal there; false without one
         bool facesFlex = true;                            // false for a pair that makes no morphs (0x42E10)
         std::function<std::array<int, 3>()> decalPlace;   // of the white pixels: a sixteenth of how many, and their middle; clears the target
+        std::function<int()> coverage;                    // the alpha there, which a shadow is written in; clears it to 0
     };
 
-    ModelProxyTest(g64ms::IMaterialSystem& system, RecordedProxies& proxies) : system_(system), proxies_(proxies) {}
+    ModelProxyTest(g64ms::IMaterialSystem& system, RecordedProxies& proxies) : system_(system), proxies_(proxies) {
+        // Asked for before the first picture: ours stream in.
+        reinterpret_cast<g64tex::gmod::ITexture*>(system_.FindTexture(kHoles, "Model textures", true, 0))->IncrementReferenceCount();
+    }
 
     // One model with several materials: its own are replaced one by one, as entities' sub-materials are.
     void run(const std::string& model, sr::IStudioRenderGMod& studio, int materials, sr::DecalHandle decals, const Draws& draws) {
@@ -133,6 +137,8 @@ public:
         studio.ResetMaterialOverridesByIndex();
         litPictures(studio, decals, draws);
         lightmaps(studio, draws);
+        shadowedMaterials(studio, materials, draws);
+        draws.picture();
 
         for (const sr::OverrideType type : {sr::OverrideType::Normal, sr::OverrideType::BuildShadows}) {
             studio.ForcedMaterialOverrideByIndex(0, asStudio(made_[2]), false);
@@ -285,6 +291,25 @@ public:
         var.SetUndefined();
         studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
     }
+
+    // A shadow is cut by the material it stands in front of, if that has holes or is blended.
+    void shadowedMaterials(sr::IStudioRenderGMod& studio, int materials, const Draws& draws) {
+        g64ms::IMaterialVar& var = *shadowBuild_->FindVar("$translucent_material", nullptr, true);
+        for (g64ms::IMaterial* behind : {made_[2], holes_[0], made_[2], made_[4], holes_[1], made_[1], made_[3], holes_[0], static_cast<g64ms::IMaterial*>(nullptr)}) {
+            for (int i = 0; behind && i < materials && i < 32; ++i) studio.ForcedMaterialOverrideByIndex(i, asStudio(behind), false);
+            studio.ForcedMaterialOverride(asStudio(shadowBuild_), sr::OverrideType::BuildShadows);
+            const std::string name = std::string("shadow of ") + (behind ? behind->GetName() : "its own");
+            line("- " + name);
+            draws.coverage();
+            draws.model(0);
+            const g64ms::IMaterial* held = var.type() == g64ms::MATERIAL_VAR_TYPE_MATERIAL ? var.GetMaterialValue() : nullptr;
+            line("type " + std::to_string(var.type()) + ", " + (held ? held->GetName() : "none"));
+            const std::string alpha = std::to_string(draws.coverage());
+            shots_.push_back({model_ + ", " + name, alpha + " " + alpha + " " + alpha});
+            studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+            studio.ResetMaterialOverridesByIndex();
+        }
+    }
     struct Shot {
         std::string name, colour;
     };
@@ -303,8 +328,8 @@ public:
             const size_t bar = text.find('|');
             if (text.substr(bar + 1) == kNoFlexes) continue;
             std::array<int, 3> theirs{}, ours{};
-            std::sscanf(text.c_str() + bar + 1, "%d %d %d", &theirs[0], &theirs[1], &theirs[2]);
-            const bool there = i < shots_.size() && shots_[i].name == text.substr(0, bar);
+            const bool read = std::sscanf(text.c_str() + bar + 1, "%d %d %d", &theirs[0], &theirs[1], &theirs[2]) == 3;
+            const bool there = read && i < shots_.size() && shots_[i].name == text.substr(0, bar);
             if (there) std::sscanf(shots_[i].colour.c_str(), "%d %d %d", &ours[0], &ours[1], &ours[2]);
             int apart = there ? 0 : 255;
             for (int c = 0; c < 3; ++c) apart = (std::max)(apart, std::abs(theirs[c] - ours[c]));
@@ -346,6 +371,7 @@ public:
 
 private:
     static constexpr char kNoFlexes[] = "made without flexes";
+    static constexpr char kHoles[] = "vgui/gradient-l";
     static constexpr size_t kShown = 12;
     static constexpr int kPictureTolerance = 6;
     static constexpr float kUnset[4] = {-77, -77, -77, -77};
@@ -389,6 +415,9 @@ private:
         };
         coloured_ = create("g64proxy_colored", "UnlitGeneric", {{"$model", "1"}}, {{"G64Color", 0.25f}});
         eyes_ = {eyes("g64proxy_eyes0", "0"), eyes("g64proxy_eyes1", "1")};
+        shadowBuild_ = create("g64proxy_shadowbuild", "ShadowBuild", {{"$model", "1"}}, {});
+        holes_ = {create("g64proxy_holes0", "VertexLitGeneric", {{"$model", "1"}, {"$alphatest", "1"}, {"$basetexture", kHoles}}, {}),
+                  create("g64proxy_holes1", "VertexLitGeneric", {{"$model", "1"}, {"$alphatest", "1"}, {"$basetexture", kHoles}, {"$basetexturetransform", "center .5 .5 scale 1 1 rotate 180 translate 0 0"}}, {})};
         unlit_ = create("g64proxy_unlit", "UnlitGeneric", {{"$model", "1"}}, {});
         decals_ = {create("g64proxy_decal0", "VertexLitGeneric", {{"$decal", "1"}, {"$translucent", "1"}}, {{"G64Decal", 0.0f}}),
                    create("g64proxy_decal1", "VertexLitGeneric", {{"$decal", "1"}, {"$translucent", "1"}}, {{"G64Decal", 0.0f}})};
@@ -426,7 +455,8 @@ private:
     std::string model_;
     std::vector<Shot> shots_;
     size_t brightened_ = 0;
-    g64ms::IMaterial *unlit_ = nullptr, *coloured_ = nullptr;
+    g64ms::IMaterial *unlit_ = nullptr, *coloured_ = nullptr, *shadowBuild_ = nullptr;
+    std::array<g64ms::IMaterial*, 2> holes_{};   // alpha tested, one with its texture turned round
     std::array<g64ms::IMaterial*, 2> eyes_{};
     g64ms::ITexture* procedural_ = nullptr;
     size_t written_ = 0;

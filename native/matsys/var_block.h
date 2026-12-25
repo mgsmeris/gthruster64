@@ -68,7 +68,9 @@ public:
     // Copies every variable of `material`, into a spare block of its pool when there is one. The block holds a reference on
     // each texture a variable names and gives it back through `textures` with its last reference.
     // The result holds one reference, which the caller owns.
-    static VarBlock* capture(Material& material, TextureServices& textures);
+    // A var that holds a material gets one in the copy whose GetShaderParams are copies as well, made now: a shader that draws with
+    // that material's vars ($translucent_material of ShadowBuild, stdshader_dx9 0x49433) sees them as they were for the draw.
+    static VarBlock* capture(Material& material, TextureServices& textures) { return capture(material, textures, true); }
 
     void addRef() { ++references_; }
     void release();
@@ -92,7 +94,9 @@ private:
 
     explicit VarBlock(TextureServices& textures) : textures_(textures) {}
     ~VarBlock();
-    void dropTextures();
+    static VarBlock* capture(Material& material, TextureServices& textures, bool withMaterials);
+    void holdMaterial(MaterialVar& copy);
+    void dropHeld();
 
     int references_ = 1;
 
@@ -101,6 +105,12 @@ private:
     std::unique_ptr<MaterialVar[]> vars_;   // in one piece: a material's first bind makes them on the game thread
     std::vector<IMaterialVar*> pointers_;
     std::vector<ITexture*> heldTextures_;
+    // The vars of the materials the vars hold, and what stands for each of those materials in the copies.
+    struct HeldMaterial {
+        VarBlock* vars = nullptr;
+        std::unique_ptr<Material> shown;
+    };
+    std::vector<HeldMaterial> heldMaterials_;
 };
 
 }   // namespace g64ms

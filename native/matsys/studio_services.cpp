@@ -234,6 +234,18 @@ void StudioServices::setLightmap(void* handle, void* texture) {
     var->keepTexture();
 }
 
+void StudioServices::setShadowedMaterial(void* shadow, void* behind) {
+    IMaterialVar* var = sr::shadowedMaterialVar(*materialOf(shadow));
+    if (!var) return;
+    IMaterial* shown = sr::cutsShadow(behind ? materialOf(behind) : nullptr);
+    const uint32_t change = shown ? materialOf(shown)->GetChangeID() : 0;
+    // The copy of the shadow material's variables holds copies of the other's, so a change of those is one of its own.
+    if (static_cast<const MaterialVar*>(var)->storedMaterial() != shown || var->type() != MATERIAL_VAR_TYPE_MATERIAL) var->SetMaterialValue(shown);
+    else if (shown && (var != shadowedVar_ || change != shadowedChange_)) materialOf(shadow)->ReportVarChanged(var);
+    shadowedVar_ = var;
+    shadowedChange_ = change;
+}
+
 void* StudioServices::depthMaterial(void* handle, bool colour) {
     Material& mesh = *materialOf(handle);
     if ((mesh.translucentNow() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;

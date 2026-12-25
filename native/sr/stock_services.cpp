@@ -63,6 +63,9 @@ struct StockFront::Saved {
 struct StockFront::Prepared {
     IMaterial* material;
     void* proxyData;
+    // A shadow's material: what stood behind this bind's mesh, as all binds of a draw are prepared before the first is carried out.
+    IMaterialVar* shadowedVar = nullptr;
+    IMaterial* shadowed = nullptr;
 };
 
 struct StockFront::Slot {
@@ -112,6 +115,10 @@ OrderedSlot StockFront::reserveOrdered() {
 
 BindToken StockFront::prepareBind(void* material, void* proxyData, bool) {
     auto* prepared = new Prepared{static_cast<IMaterial*>(material), proxyData};
+    if (material == shadow_) {
+        prepared->shadowedVar = shadowedMaterialVar(*prepared->material);
+        if (prepared->shadowedVar) prepared->shadowed = prepared->shadowedVar->GetMaterialValue();
+    }
     pendingBinds_.push_back(prepared);
     return {reinterpret_cast<uint64_t>(prepared)};
 }
@@ -142,6 +149,11 @@ void StockFront::setLightmap(void* material, void* texture) {
     static unsigned int token = 0;
     if (IMaterialVar* var = static_cast<IMaterial*>(material)->FindVarFast("$lightmap", &token))
         storeLightmap(*var, static_cast<g64ms::ITexture*>(texture), [&](const char* name) { return system_.FindTexture(name, kLightmapGroup, true, 0); });
+}
+
+void StockFront::setShadowedMaterial(void* shadow, void* behind) {
+    if (IMaterialVar* var = shadowedMaterialVar(*static_cast<IMaterial*>(shadow))) var->SetMaterialValue(cutsShadow(static_cast<IMaterial*>(behind)));
+    shadow_ = shadow;
 }
 
 bool StockFront::modulate(void* handle, const float* color, float alpha) {
@@ -224,6 +236,7 @@ void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const 
             var->SetTextureValue(static_cast<g64ms::ITexture*>(constants.glint));
         }
     }
+    if (prepared->shadowedVar) prepared->shadowedVar->SetMaterialValue(prepared->shadowed);
     if (plainBind_) plainBind_->bind(&context, material);
     else context.Bind(material, prepared->proxyData);
 }

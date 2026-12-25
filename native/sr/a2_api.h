@@ -169,6 +169,9 @@ public:
     virtual void writeEyeGlint(void* material, TextureHandle glint) { (void)material; (void)glint; }
     // $lightmap of a material that is about to be bound for a mesh, if it has one: the lightmap of the draw's colour meshes, or null.
     virtual void setLightmap(void* material, void* texture) { (void)material; (void)texture; }
+    // $translucent_material of a material that builds shadows, if it has one: `behind`, the material it stands in front of (may be null),
+    // when that has holes or is blended, and none otherwise. The shader cuts the shadow with its texture.
+    virtual void setShadowedMaterial(void* shadow, void* behind) { (void)shadow; (void)behind; }
     // Whether modulate with these values and setLightmap without a lightmap would change nothing.
     virtual bool holdsDrawState(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;

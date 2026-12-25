@@ -190,6 +190,9 @@ public:
     const std::shared_ptr<VarBlockPool>& blockPool();
     size_t varCount() const { settle(); return vars_.size(); }
     MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
+    // For a material that only stands for the copies of another's vars (VarBlock): what its GetShaderParams returns.
+    void showParams(IMaterialVar** params, size_t count) { paramPointers_.assign(params, params + count); }
+    MaterialDict& dict() const { return dict_; }
 
     // ---- IMaterial. The comment "page" marks the calls a sub-rectangle hands to its page, as stock does.
     const char* GetName() const override { return name_.c_str(); }

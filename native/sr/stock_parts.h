@@ -39,6 +39,7 @@ public:
     void writeEyeGlint(void* material, TextureHandle glint) override;
     bool modulate(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
+    void setShadowedMaterial(void* shadow, void* behind) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const LightDesc* lights) override;
@@ -80,6 +81,7 @@ private:
     g64ms::IMaterial* glint_ = nullptr;
     std::array<g64ms::IMaterial*, DepthMaterialKind::kCount> depthMaterials_ = {};   // made when first drawn with
     Prepared* bound_ = nullptr;
+    void* shadow_ = nullptr;   // the material setShadowedMaterial wrote last; only compared
     struct Saved;
     std::unique_ptr<Saved> saved_;
     mutable std::mutex mutex_;

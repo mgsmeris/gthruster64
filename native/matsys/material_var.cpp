@@ -484,10 +484,14 @@ IMaterial* MaterialVar::GetMaterialValue() {   // 0x26A50
     return nullptr;
 }
 
+// 0x27550: the same material again is no change, and the var holds a reference on the one it has.
 void MaterialVar::SetMaterialValue(IMaterial* material) {
+    if (type() == MATERIAL_VAR_TYPE_MATERIAL && material_ == material) return;
+    if (material) material->IncrementReferenceCount();
     material_ = material;
     clearNumbers();
     setType(MATERIAL_VAR_TYPE_MATERIAL);
+    keptMaterial_ = material;
     changed();
 }
 

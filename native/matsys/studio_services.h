@@ -53,6 +53,7 @@ public:
     void writeEyeGlint(void* material, sr::TextureHandle glint) override;
     bool holdsDrawState(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
+    void setShadowedMaterial(void* shadow, void* behind) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;
@@ -125,6 +126,9 @@ private:
     std::vector<BindRecord*> spareRecords_;
     OccludedProps occluded_;                    // game thread (shaderapi_occluded_props)
     FarImpostors impostors_;                    // game thread (gfx_far_impostors)
+    // The $translucent_material last written, and the change id its material had: the copies a draw reads were made at that.
+    const IMaterialVar* shadowedVar_ = nullptr;
+    uint32_t shadowedChange_ = 0;
     bool bindMissing_ = false;                  // since the last slot was reserved a material was not ready
     FarImpostors::Materials pendingMaterials() const;
 public:

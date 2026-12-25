@@ -41,7 +41,7 @@ VarBlockPool::~VarBlockPool() {
     for (VarBlock* block : spare_) delete block;
 }
 
-VarBlock* VarBlock::capture(Material& material, TextureServices& textures) {
+VarBlock* VarBlock::capture(Material& material, TextureServices& textures, bool withMaterials) {
     const std::shared_ptr<VarBlockPool>& pool = material.blockPool();
     const size_t count = material.varCount();
     VarBlock* block = pool->take();
@@ -70,13 +70,29 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures) {
             textures.retain(texture);
             block->heldTextures_.push_back(texture);
         }
+        if (copy.storedMaterial()) {
+            if (withMaterials) block->holdMaterial(copy);
+            else copy.replaceMaterial(nullptr);
+        }
     }
     return block;
 }
 
+// A material whose vars are not there leaves the copy without one, as a shader reads them unasked.
+void VarBlock::holdMaterial(MaterialVar& copy) {
+    Material* held = static_cast<Material*>(static_cast<IMaterialInternal*>(copy.storedMaterial()));
+    if (Material* page = held->subRectPage()) held = page;
+    if (held->varCount() == 0) return copy.replaceMaterial(nullptr);
+    HeldMaterial& entry = heldMaterials_.emplace_back();
+    entry.vars = capture(*held, textures_, false);
+    entry.shown = std::make_unique<Material>(held->dict(), held->nameString(), held->GetTextureGroupName(), true);
+    entry.shown->showParams(entry.vars->params(), entry.vars->size());
+    copy.replaceMaterial(entry.shown.get());
+}
+
 void VarBlock::release() {
     if (--references_ != 0) return;
-    dropTextures();
+    dropHeld();
     // The pool outlives this call even when the block held its last reference.
     const std::shared_ptr<VarBlockPool> home = std::move(home_);
     if (home && home->give(this)) return;
@@ -86,18 +102,22 @@ void VarBlock::release() {
 bool VarBlock::askBindings() {
     bool asked = false;
     for (ITexture* texture : heldTextures_) asked |= textures_.askBinding(texture);
+    for (const HeldMaterial& material : heldMaterials_) asked |= material.vars->askBindings();
     return asked;
 }
 
 void VarBlock::makeBindings() {
     for (ITexture* texture : heldTextures_) textures_.makeBindings(texture);
+    for (const HeldMaterial& material : heldMaterials_) material.vars->makeBindings();
 }
 
-void VarBlock::dropTextures() {
+void VarBlock::dropHeld() {
     for (ITexture* texture : heldTextures_) textures_.release(texture);
     heldTextures_.clear();
+    for (const HeldMaterial& material : heldMaterials_) material.vars->release();
+    heldMaterials_.clear();
 }
 
-VarBlock::~VarBlock() { dropTextures(); }
+VarBlock::~VarBlock() { dropHeld(); }
 
 }   // namespace g64ms

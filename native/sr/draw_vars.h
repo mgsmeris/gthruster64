@@ -21,5 +21,11 @@ void storeLightmap(g64ms::IMaterialVar& var, g64ms::ITexture* lightmap, Find&& f
     else var.SetUndefined();
 }
 
+// $translucent_material of a shadow's material (stock 0x4730).
+inline g64ms::IMaterialVar* shadowedMaterialVar(g64ms::IMaterial& shadow) {
+    static unsigned int token = 0;
+    return shadow.FindVarFast("$translucent_material", &token);
+}
+inline g64ms::IMaterial* cutsShadow(g64ms::IMaterial* behind) { return behind && (behind->IsTranslucent() || behind->IsAlphaTested()) ? behind : nullptr; }
 
 }   // namespace sr

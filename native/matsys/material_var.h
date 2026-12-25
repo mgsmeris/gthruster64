@@ -75,6 +75,10 @@ public:
     // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
     // kLocalCubemapTexture for "env_cubemap".
     ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
+    // The material as stored, without a warning: null unless the var holds one.
+    IMaterial* storedMaterial() const { return type() == MATERIAL_VAR_TYPE_MATERIAL ? material_ : nullptr; }
+    // Puts `material` in the place of the one the var holds, without a reference: for a copy without an owner (VarBlock).
+    void replaceMaterial(IMaterial* material) { material_ = material; }
     // Holds a reference on the texture the var has now until it gets another value, for a texture that may go before the var does.
     void keepTexture();
     // Drops what the var holds references on without touching it: the teardown, where it may be gone already.

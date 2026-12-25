@@ -294,7 +294,7 @@ static bool isFlashlight(const ShadowCaster& shadow) { return !shadow.material &
 struct StudioDrawer::Entered {
     void* material = nullptr;   // to bind; null when the mesh is left out
     bool proxies = false;       // the material runs proxies, once more with the bind
-    bool ran = false;           // some proxy was called
+    bool ran = false;           // going through the mesh again would write again: a proxy was called, or a shadow took its mesh's material
     bool plain = false;         // drawn in whichever pass comes first, however translucent
 };
 
@@ -323,6 +323,10 @@ StudioDrawer::Entered StudioDrawer::readyMaterial(const ContextBlock& block, con
             front_.runProxies(behind, pass.proxyData);
             entered.ran = true;
         }
+        if (choice.type == OverrideType::BuildShadows) {
+            front_.setShadowedMaterial(choice.material, behind);
+            entered.ran = true;   // the next mesh leaves another in the same material
+        }
         if (choice.type != OverrideType::BuildShadows) {
             entered.material = behind ? front_.depthMaterial(behind, choice.type == OverrideType::SsaoDepthWrite) : nullptr;
             return entered;
@@ -349,8 +353,8 @@ void StudioDrawer::writeEye(const ContextBlock& block, const HardwareModel& mode
 }
 
 // Stock goes through all meshes for the opaque ones, and once more through all of them when it met a translucent one (0x13FD0): every
-// proxy of the model then runs again. Whether a mesh is translucent is asked after its proxies, which may change it. Without proxies the
-// second round would change nothing, and the translucent meshes are only drawn after the others. Returns whether a proxy ran.
+// proxy of the model then runs again. Whether a mesh is translucent is asked after its proxies, which may change it. Where nothing ran the
+// second round would change nothing, and the translucent meshes are only drawn after the others. Returns Entered::ran of all meshes.
 bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass) {
     const int only = args.flags & (kDrawOpaqueOnly | kDrawTranslucentOnly);
     const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;

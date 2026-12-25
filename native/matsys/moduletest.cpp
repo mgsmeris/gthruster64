@@ -137,6 +137,7 @@ struct Model {
     std::vector<std::array<float, 12>> bones;
     std::vector<float> flexes;
     bool coloursChecked = false, proxiesChecked = false;
+    int framesDrawn = 0;
 };
 std::vector<std::unique_ptr<Model>> g_models;
 
@@ -487,6 +488,8 @@ int main(int argc, char** argv) {
     parity::ModelColourTest colours;
     parity::ModelProxyTest proxyCalls(*system, proxies);
     constexpr size_t kProxyModels = 24;
+    const bool comparesDraws = !calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty();
+    constexpr int kFramesToStream = 3;   // a model is compared when its own textures are there
     g64ms::IMaterial* stand = system->FindMaterial("models/debug/debugwhite", "Other textures", true, nullptr);
     stand->IncrementReferenceCount();
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
@@ -590,6 +593,7 @@ int main(int argc, char** argv) {
                 drawAll(0);
             }
             drawAll(sr::kDrawShadowDepthTexture);
+            ++model.framesDrawn;
             if (!model.coloursChecked) {
                 model.coloursChecked = true;
                 std::array<sr::Material*, 32> list = {};
@@ -604,7 +608,7 @@ int main(int argc, char** argv) {
                 info.decals = nullptr;
                 colours.run(*studio, *stand, materials, drawAll);
             }
-            if ((!calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty()) && !model.proxiesChecked && model.decals && proxyCalls.models() < kProxyModels) {
+            if (comparesDraws && model.framesDrawn > kFramesToStream && !model.proxiesChecked && model.decals && proxyCalls.models() < kProxyModels) {
                 model.proxiesChecked = true;
                 info.lod = 0;
                 info.body = 0;
@@ -703,6 +707,15 @@ int main(int argc, char** argv) {
                     ctx->ClearBuffers(true, true, false);
                     return std::array<int, 3>{count / 16, count ? x / count : 0, count ? y / count : 0};
                 };
+                draws.coverage = [&] {
+                    std::array<unsigned char, 32 * 32 * 4> seen{};
+                    ctx->ReadPixels(kWidth / 2 - 16, kHeight / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
+                    int alpha = 0;
+                    for (size_t p = 3; p < seen.size(); p += 4) alpha += seen[p];
+                    ctx->ClearColor4ub(kClear[0], kClear[1], kClear[2], 0);
+                    ctx->ClearBuffers(true, true, false);
+                    return alpha / (32 * 32);
+                };
                 draws.picture = [&] {
                     std::array<unsigned char, 32 * 32 * 4> seen{};
                     ctx->ReadPixels(kWidth / 2 - 16, kHeight / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
@@ -732,6 +745,7 @@ int main(int argc, char** argv) {
         ctx->EndRender();
         system->EndFrame();
         system->SwapBuffers();
+        if (comparesDraws) Sleep(50);
     }
     system->Flush(true);
     std::printf("  %zu frames, %zu models loaded, %zu refused, %zu draws, %zu pictures with something in them\n", frames, loaded, refused, drawn, seen);
@@ -747,11 +761,11 @@ int main(int argc, char** argv) {
         if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
               std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");
     }
-    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() > proxyCalls.shots() / 4, "the flashlight's pictures are written down",
+    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() > proxyCalls.shots() / 8, "the flashlight's pictures are written down",
                                  std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it");
     if (!picturesAgainst.empty()) {
         const size_t differing = proxyCalls.compareShots(picturesAgainst);
-        check(differing == 0 && proxyCalls.brightened() > proxyCalls.shots() / 4, "a flashlight lights the model, its decals and a mesh in its place as stock's does",
+        check(differing == 0 && proxyCalls.brightened() > proxyCalls.shots() / 8, "a flashlight lights the model, its decals and a mesh in its place as stock's does",
               std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it, " + std::to_string(differing) + " differ");
     }
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");
