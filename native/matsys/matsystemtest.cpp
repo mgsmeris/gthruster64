@@ -436,8 +436,10 @@ int main(int argc, char** argv) {
         OcclusionQueryObjectHandle_t query = ctx->CreateOcclusionQueryObject();
         check(query != nullptr, "CreateOcclusionQueryObject gives a handle");
         check(ctx->OcclusionQuery_GetNumPixelsRendered(query) == -1, "a query never issued reads -1");
-        int pixels = -1;
-        for (int frame = 0; frame < 12; ++frame) {
+        int pixels = -1, frames = 0;
+        // Draws are left out while a worker makes their pipeline, which takes longer than a few frames on a busy machine.
+        const ULONGLONG start = GetTickCount64();
+        for (; frames < 12 || (pixels == 0 && GetTickCount64() - start < 5000); ++frames) {
             system->BeginFrame(0.015f);
             ctx = system->GetRenderContext();
             ctx->BeginRender();
@@ -453,7 +455,7 @@ int main(int argc, char** argv) {
             system->SwapBuffers();
         }
         system->Flush(true);
-        check(pixels == 64 * 32, "a few frames later the query reads the pixels of its quad", std::to_string(pixels));
+        check(pixels == 64 * 32, "a few frames later the query reads the pixels of its quad", std::to_string(pixels) + " after " + std::to_string(frames) + " frames, " + std::to_string(GetTickCount64() - start) + " ms");
         ctx = system->GetRenderContext();
         ctx->ResetOcclusionQueryObject(query);
         // The reset runs where the context executes; ReadPixels waits for the render thread to get there.
