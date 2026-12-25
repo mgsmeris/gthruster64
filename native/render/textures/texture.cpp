@@ -254,18 +254,22 @@ void TextureSystem::finishChain(Texture& texture) {
     activeChains_.fetch_sub(1);
 }
 
+// Stock 0x3C370. The LOD resource gives the log2 of the largest size at picmip 0; it counts for a texture without LOD (NoLod) too, which
+// only a picmip above 0 leaves alone. A picmip below 0 gives back what the resource takes.
 uint32_t TextureSystem::chooseBaseMip(const VtfInfo& info) const {
-    if (info.mips <= 1 || (info.flags & (VtfFlag::NoLod | VtfFlag::IgnorePicmip | VtfFlag::AllMips))) return 0;
-    const uint32_t picmip = static_cast<uint32_t>(std::max(picmip_.load(), 0));
-    uint32_t skip = picmip;
-    // The LOD resource gives the log2 of the largest size at picmip 0; each picmip step halves it.
-    if (info.lodClampX != 0 || info.lodClampY != 0) {
-        auto limit = [&](uint8_t clamp) { return clamp > picmip ? 1u << (clamp - picmip) : 1u; };
-        const uint32_t limitX = info.lodClampX ? limit(info.lodClampX) : kMaxDimension;
-        const uint32_t limitY = info.lodClampY ? limit(info.lodClampY) : kMaxDimension;
-        while (skip + 1 < info.mips && (info.width >> skip > limitX || info.height >> skip > limitY)) skip++;
+    if (info.mips <= 1) return 0;
+    constexpr uint32_t kSmallest = 4, kMaxShift = 30;
+    uint32_t limitX = info.width, limitY = info.height;
+    if (info.lodClampX != 0 && info.lodClampY != 0) {
+        limitX = std::min(limitX, 1u << std::min<uint32_t>(info.lodClampX, kMaxShift));
+        limitY = std::min(limitY, 1u << std::min<uint32_t>(info.lodClampY, kMaxShift));
     }
-    skip = std::min(skip, info.mips - 1);
+    const int picmip = picmip_.load();
+    if (!(info.flags & VtfFlag::NoLod))
+        for (int step = 0; step < picmip && limitX > kSmallest && limitY > kSmallest; ++step) limitX >>= 1, limitY >>= 1;
+    for (int step = 0; step < -picmip && limitX < info.width && limitY < info.height; ++step) limitX <<= 1, limitY <<= 1;
+    uint32_t skip = 0;
+    while (skip + 1 < info.mips && (info.width >> skip > limitX || info.height >> skip > limitY)) skip++;
     if (IsBlockCompressed(info.format))
         while (skip > 0 && std::min(MipDimension(info.width, static_cast<int>(skip)), MipDimension(info.height, static_cast<int>(skip))) < kFileMipsFloorForBlocks)
             skip--;
