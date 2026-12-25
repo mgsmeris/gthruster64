@@ -823,11 +823,14 @@ void Material::RecomputeStateSnapshots() {
     if (Material* page = subRectPage()) return page->RecomputeStateSnapshots();
     G64_UNIMPLEMENTED();
 }
+// Whether the shader made a render state: one without passes is none to stock (0xFC96).
+bool Material::hasPasses() const { return renderState_ && renderState_->groups[0].passCount > 0; }
 bool Material::IsAlphaTested() {
     completeVars();
     if (Material* page = subRectPage()) return page->IsAlphaTested();
     Precache();
-    return flag(MATERIAL_VAR_ALPHATEST);
+    // Stock's (0xFED0): the shader's state or the material's own flag; without a state neither.
+    return hasPasses() && ((renderState_->flags & kStateAlphaTested) != 0 || flag(MATERIAL_VAR_ALPHATEST));
 }
 bool Material::NeedsSoftwareSkinning() {
     completeVars();
@@ -955,7 +958,7 @@ uint32_t Material::GetChangeID() const {
 bool Material::IsTranslucentInternal(float alphaModulation) const {
     if (page_) return page_->IsTranslucentInternal(alphaModulation);
     const IShader* instance = shader();
-    if (!instance || !renderState_) return false;
+    if (!instance || !hasPasses()) return false;
     return (renderState_->flags & kStateTranslucent) != 0 || alphaModulation < 1.0f ||
            instance->IsTranslucent(const_cast<IMaterialVar**>(paramPointers_.data()));
 }

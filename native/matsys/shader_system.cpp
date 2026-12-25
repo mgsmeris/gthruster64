@@ -405,8 +405,11 @@ void ShaderSystem::initialiseMaterial(Material& material) {
     EntryLock lock(entryLock_);
     buildGroup(*shader, *state, 0, params);
     const SnapshotGroup& base = state->groups[0];
-    for (int pass = 0; pass < base.passCount; ++pass)
-        if (api_.IsTranslucent(base.snapshots[pass])) state->flags |= kStateTranslucent;
+    // As stock (0x492F1): the first pass tells what the material is, one of the two at most.
+    if (base.passCount > 0) {
+        if (api_.IsTranslucent(base.snapshots[0])) state->flags |= kStateTranslucent;
+        else if (api_.IsAlphaTested(base.snapshots[0])) state->flags |= kStateAlphaTested;
+    }
     if (shader->NeedsFullFrameBufferTexture(params, false)) state->flags |= kStateNeedsFullFrameBuffer;
     if (shader->NeedsPowerOfTwoFrameBufferTexture(params, false)) state->flags |= kStateNeedsPowerOfTwoFrameBuffer;
     // As stock (0x48370): the vertex format covers the plain combination and the flashlight one, whose pass needs the normal

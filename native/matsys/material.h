@@ -276,6 +276,7 @@ private:
     void completeVars();
     static void loadEntry(void* material) { static_cast<Material*>(material)->load(); }
     bool flag(uint32_t bit) const;
+    bool hasPasses() const;
     // A bit of $flags2 (the third shader parameter): what the shader's InitParams decided about the material.
     bool flag2(uint32_t bit) const;
     // The texture the material is sized and animated by: $basetexture, else its first texture. Null without one.

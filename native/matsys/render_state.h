@@ -21,6 +21,7 @@ enum RenderStateFlags : uint32_t {
     kStateTranslucent = 1u << 0,
     kStateNeedsFullFrameBuffer = 1u << 1,
     kStateNeedsPowerOfTwoFrameBuffer = 1u << 2,
+    kStateAlphaTested = 1u << 3,   // and not translucent
 };
 
 struct SnapshotGroup {

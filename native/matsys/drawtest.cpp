@@ -152,6 +152,14 @@ public:
             bytes.assign(kAnimated.begin(), kAnimated.end());
             return true;
         }
+        // materials/g64test/shader_<name>.vmt: that shader with nothing but a base texture
+        constexpr std::string_view kOfShader = "materials/g64test/shader_";
+        if (path.substr(0, kOfShader.size()) == kOfShader) {
+            const std::string shader(path.substr(kOfShader.size(), path.size() - kOfShader.size() - 4));
+            const std::string text = "\"" + shader + "\"\n{\n\t\"$basetexture\" \"nature/sandfloor009a\"\n}\n";
+            bytes.assign(text.begin(), text.end());
+            return true;
+        }
         constexpr std::string_view kFirstPrefix = "materials/g64test/first";
         if (path.substr(0, kFirstPrefix.size()) == kFirstPrefix) {
             const size_t first = static_cast<size_t>(std::atoi(std::string(path.substr(kFirstPrefix.size())).c_str()));
@@ -2068,6 +2076,42 @@ int main(int argc, char** argv) {
 
             parallel.reset();
             context.setRenderTarget(colorTarget, depthTarget);
+
+            // IsAlphaTested and IsTranslucent of the game's materials, against stock's rule (materialsystem 0x492F1, 0xFED0, 0x100D0) worked
+            // out from the shader's states: the first pass is translucent, else alpha tested; the material's flag or alpha adds to it.
+            std::printf("alpha-tested and translucent materials\n");
+            {
+                std::vector<std::string> paths;
+                for (const char* directory : {"materials/models", "materials/effects", "materials/sprites", "materials/nature", "materials/metal", "materials/glass",
+                                              "materials/decals", "materials/overlays", "materials/particle", "materials/props", "materials/concrete", "materials/detail"})
+                    files.collect(directory, paths.size() + 150, paths);
+                int asked = 0, wrong = 0, tested = 0, byState = 0, otherPass = 0;
+                std::string firstWrong;
+                // the shaders whose state alone tests alpha
+                for (const char* shader : {"treeleaf", "screenspace_general", "portal"}) paths.push_back(std::string("materials/g64test/shader_") + shader + ".vmt");
+                for (const std::string& path : paths) {
+                    Material* material = dict.find(path.substr(10, path.size() - 14), "Other textures", false);
+                    if (!material || material->IsErrorMaterial()) continue;
+                    material->Precache();
+                    const ShaderRenderState* state = material->renderState();
+                    if (!state || !material->shader()) continue;
+                    ++asked;
+                    const SnapshotGroup& plain = state->groups[0];
+                    const bool passes = plain.passCount > 0, flagged = material->GetMaterialVarFlag(g64ms::MATERIAL_VAR_ALPHATEST);
+                    const bool blends = passes && api->IsTranslucent(plain.snapshots[0]);
+                    const bool alphaTested = passes && (flagged || (!blends && api->IsAlphaTested(plain.snapshots[0])));
+                    const bool translucent = passes && (blends || material->GetAlphaModulation() < 1.0f || material->shader()->IsTranslucent(material->drawParams()));
+                    if (material->IsAlphaTested() != alphaTested || material->IsTranslucent() != translucent) {
+                        if (!wrong++) firstWrong = path;
+                    }
+                    tested += alphaTested;
+                    if (alphaTested && !flagged && ++byState) std::printf("  alpha tested without the flag: %s (%s)\n", path.c_str(), material->GetShaderName());
+                    for (int pass = 1; pass < plain.passCount && !blends; ++pass)
+                        if (api->IsTranslucent(plain.snapshots[static_cast<size_t>(pass)]) && !otherPass++) std::printf("  only a later pass blends: %s (%s)\n", path.c_str(), material->GetShaderName());
+                }
+                std::printf("  %d materials: %d alpha tested, %d of them only by the shader's state; %d with only a later pass that blends\n", asked, tested, byState, otherPass);
+                check(asked > 500 && tested > 10 && byState == 3 && wrong == 0, "IsAlphaTested and IsTranslucent answer by stock's rule", firstWrong);
+            }
         }
         lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
         context.setViewport({0, 0, kSize, kSize});
