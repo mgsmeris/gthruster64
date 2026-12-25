@@ -272,11 +272,11 @@ void QueuedMesh::LockMesh(int vertexCount, int indexCount, MeshDesc_t& desc) {
         static_cast<IndexDesc_t&>(desc).m_nOffset = 0;
     }
     if (!dynamic_) lockFirstVertex_ = 0, lockFirstIndex_ = 0;
-    writing_ = dynamic_ ? this : nullptr;
+    if (dynamic_) writing_ = this;   // a static mesh may be written by another thread
 }
 
 void QueuedMesh::UnlockMesh(int vertexCount, int indexCount, MeshDesc_t& desc) {
-    writing_ = nullptr;
+    if (dynamic_) writing_ = nullptr;
     const int firstVertex = lockFirstVertex_;
     const int firstIndex = lockFirstIndex_;
     // As a Direct3D 9 buffer, a static mesh keeps all that was written in the lock: the engine unlocks a prop's baked vertex colours with

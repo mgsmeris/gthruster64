@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cctype>
@@ -19,6 +20,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gamesdk/console_interface.h"
@@ -1262,9 +1264,11 @@ int main(int argc, char** argv) {
                 }
                 const int propsPerMesh = meshPerProp ? 1 : kProps;
                 std::vector<QueuedMesh*> colors;
-                for (int first = 0; first < kProps; first += propsPerMesh) {
-                    auto* mesh = static_cast<QueuedMesh*>(queued.CreateStaticMesh(VERTEX_SPECULAR, "drawtest", nullptr));
+                for (int first = 0; first < kProps; first += propsPerMesh) colors.push_back(static_cast<QueuedMesh*>(queued.CreateStaticMesh(VERTEX_SPECULAR, "drawtest", nullptr)));
+                const auto fillColours = [&](int first) {
+                    QueuedMesh* mesh = colors[static_cast<size_t>(first / propsPerMesh)];
                     MeshDesc_t desc;
+                    mesh->SetPrimitiveType(MATERIAL_HETEROGENOUS);
                     mesh->LockMesh(propsPerMesh * kQuadCorners, 0, desc);
                     for (int i = 0; i < propsPerMesh * kQuadCorners; ++i) {
                         const int v = first * kQuadCorners + i;
@@ -1275,8 +1279,21 @@ int main(int argc, char** argv) {
                         colour[3] = 255;
                     }
                     mesh->UnlockMesh(0, 0, desc);   // as the engine does for baked colours
-                    colors.push_back(mesh);
+                };
+                // The engine fills each prop's mesh on the thread that has read its colours, while the game thread records.
+                std::vector<std::thread> loaders;
+                std::atomic<int> loading{0};
+                for (int t = 0; meshPerProp && t < 2; ++t) {
+                    ++loading;
+                    loaders.emplace_back([&, t] {
+                        for (int prop = t; prop < kProps; prop += 2) fillColours(prop);
+                        --loading;
+                    });
                 }
+                do queued.DisableAllLocalLights();
+                while (loading > 0);
+                for (std::thread& loader : loaders) loader.join();
+                for (int first = 0; !meshPerProp && first < kProps; first += propsPerMesh) fillColours(first);
                 const float cell = static_cast<float>(kSize) / kPropGrid;
                 // the first frame uploads the meshes and asks for the instanced shaders and
                 // pipelines; the frames after it are counted

@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -65,7 +66,14 @@ public:
     // ---- game thread
 
     // The buffer commands are recorded into.
-    FrameBuffer& recording() { return *recording_; }
+    FrameBuffer& recording() {
+        if (hasLate_.load(std::memory_order_acquire) && !recordingLate_) recordLate();
+        return *recording_;
+    }
+    // Whether the caller is the thread that records, the one the queue was made on. Any thread.
+    bool onRecorder() const { return std::this_thread::get_id() == recorderThread_; }
+    // Any thread: has the game thread call `record` before it records its next command, so before anything that uses its result.
+    void recordLater(std::function<void()> record);
 
     // Closes the frame: publishes the recording buffer, starts a new one, and applies the frame lead.
     void endFrame();
@@ -113,6 +121,7 @@ private:
         void* argument = nullptr;
     };
 
+    void recordLate();
     void publish(bool endsFrame);
     void runJob(Job& job);
     void renderThreadMain();
@@ -125,6 +134,11 @@ private:
     int maxLead_;
 
     std::unique_ptr<FrameBuffer> recording_;
+    const std::thread::id recorderThread_ = std::this_thread::get_id();
+    std::mutex lateMutex_;
+    std::vector<std::function<void()>> late_;   // under lateMutex_
+    std::atomic<bool> hasLate_{false};
+    bool recordingLate_ = false;                // game thread
     RenderQueueStats stats_;
 
     std::mutex mutex_;

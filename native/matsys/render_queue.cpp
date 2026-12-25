@@ -50,6 +50,24 @@ std::unique_ptr<FrameBuffer> RenderQueue::takeFreeBuffer() {
     return buffer;
 }
 
+void RenderQueue::recordLater(std::function<void()> record) {
+    std::lock_guard<std::mutex> lock(lateMutex_);
+    late_.push_back(std::move(record));
+    hasLate_.store(true, std::memory_order_release);
+}
+
+void RenderQueue::recordLate() {
+    std::vector<std::function<void()>> late;
+    {
+        std::lock_guard<std::mutex> lock(lateMutex_);
+        late.swap(late_);
+        hasLate_.store(false, std::memory_order_relaxed);
+    }
+    recordingLate_ = true;
+    for (const std::function<void()>& record : late) record();
+    recordingLate_ = false;
+}
+
 void RenderQueue::publish(bool endsFrame) {
     recording_->runBeforeDraw();
     recording_->setEndsFrame(endsFrame);

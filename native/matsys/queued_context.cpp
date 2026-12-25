@@ -938,8 +938,7 @@ void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCo
         return;
     }
     if (currentHidden_) return;
-    auto* command = queue_.recording().append<MeshCommand>(&runDrawStatic);
-    queue_.recording().markLast(CommandKind::Draw);
+    auto* command = queue_.recording().append<MeshCommand>(&runDrawStatic, CommandKind::Draw);
     command->mesh = &mesh;
     command->first = firstIndex;
     command->count = indexCount;
@@ -1119,7 +1118,13 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     tallyDynamic(again && !repeat, repeat ? 0 : draw.indexCount, repeat ? 0 : static_cast<size_t>(draw.vertexCount) * draw.vertexBytes);
 }
 
+// The engine fills the colour meshes of static props on the thread that has read their file (engine.dll 0x10C830): what such a
+// thread records of a static mesh waits for the game thread, which has it recorded before the mesh is drawn or destroyed.
 void QueuedRenderContext::recordPrimitive(QueuedMesh& mesh, MaterialPrimitiveType_t type) {
+    if (!queue_.onRecorder()) {
+        queue_.recordLater([this, &mesh, type] { recordPrimitive(mesh, type); });
+        return;
+    }
     auto* command = queue_.recording().append<MeshCommand>(&runPrimitive);
     command->mesh = &mesh;
     command->type = type;
@@ -1146,6 +1151,10 @@ void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int 
 }
 
 void QueuedRenderContext::recordUpload(QueuedMesh& mesh, int firstVertex, int vertexCount, int firstIndex, int indexCount, bool modify) {
+    if (!queue_.onRecorder()) {
+        queue_.recordLater([=, this, &mesh] { recordUpload(mesh, firstVertex, vertexCount, firstIndex, indexCount, modify); });
+        return;
+    }
     FrameBuffer& buffer = queue_.recording();
     auto* command = buffer.append<UploadCommand>(&runUpload);
     const size_t vertexBytes = static_cast<size_t>(vertexCount) * mesh.vertexBytes();
@@ -1338,8 +1347,7 @@ int QueuedRenderContext::OcclusionQuery_GetNumPixelsRendered(OcclusionQueryObjec
 }
 void QueuedRenderContext::PushDeformation(const DeformationBase_t* deformation) {
     if (!deformation) return;
-    auto* command = queue_.recording().append<DeformationCommand>(&runPushDeformation);
-    queue_.recording().markLast(CommandKind::State);
+    auto* command = queue_.recording().append<DeformationCommand>(&runPushDeformation, CommandKind::State);
     std::memcpy(command->bytes, deformation, sizeof command->bytes);
     ++deformations_;
 }
