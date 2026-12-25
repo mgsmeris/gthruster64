@@ -124,7 +124,10 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
 }
 
 // The decals the draw shows, each with the bind prepared for it on the game thread. A decal vertex names palette slots of the draw.
+// They are drawn with the colour their material has, not the draw's: stock modulates only the model's meshes (0x45F0, not 0x82E0).
 void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
+    constexpr float kOwnColour[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    stream.setColorModulation(kOwnColour);
     const bool skinned = request.model->numBones > 1;
     if (const LightingState* light = request.decalLighting) stream.setLighting(light->ambientCube, light->lightCount, light->lights);
     setIdentityMap(stream, cursor);
@@ -140,8 +143,14 @@ void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cur
     }
 }
 
+void setDrawColour(const DrawRequest& request, SubStream& stream) {
+    const float modulation[4] = {request.context->color[0], request.context->color[1], request.context->color[2], request.context->alpha};
+    stream.setColorModulation(modulation);
+}
+
 // The model once more for every flashlight, drawn with its projection (stock 0xDB40).
 void recordShadows(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
+    if (request.numFlashlights) setDrawColour(request, stream);
     for (int s = 0; s < request.numFlashlights; ++s) {
         setIdentityMap(stream, cursor);
         cursor->weights = -1;
@@ -179,8 +188,7 @@ void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, i
 void recordDraw(const DrawRequest& request, SubStream& stream) {
     const HardwareModel& model = *request.model;
 
-    const float modulation[4] = {request.context->color[0], request.context->color[1], request.context->color[2], request.context->alpha};
-    stream.setColorModulation(modulation);
+    setDrawColour(request, stream);
     const bool skinned = model.numBones > 1;
     if (!skinned) {
         if (request.numBones > 0) stream.setModelMatrix(request.poseToWorld[0]);
@@ -345,7 +353,6 @@ struct StudioDrawer::Prepared {
 // game thread, whether the draw is seen or not; `out` takes the binds, and is null for a draw that is left out.
 void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out) {
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
-    const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
     // Counted first: a proxy that draws a model may change the front's list of shadows.
     const std::span<const ShadowCaster> shadows(args.shadows, args.shadows ? static_cast<size_t>(args.numShadows) : 0);
     const auto flashlights = std::count_if(shadows.begin(), shadows.end(), isFlashlight);
@@ -368,7 +375,7 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     if (decals) {
         if (args.passes & kPassDecals) goThroughDecals();
         if (out)
-            for (const ShownDecal& decal : decals->shown) out->decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, nullptr, tinted) : BindToken{});
+            for (const ShownDecal& decal : decals->shown) out->decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, nullptr, false) : BindToken{});
     }
     if (args.passes & kPassShadows)
         for (auto i = flashlights; i > 0; --i) goThrough();
