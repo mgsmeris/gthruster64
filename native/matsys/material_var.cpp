@@ -237,6 +237,16 @@ ITexture* MaterialVar::ErrorTexture() {
     return fallbacks ? fallbacks->errorTexture() : nullptr;
 }
 
+ITexture* MaterialVar::StartingCubemap() {
+    TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
+    return fallbacks ? fallbacks->startingCubemap() : nullptr;
+}
+
+ITexture* MaterialVar::DefaultCubemap() {
+    TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
+    return fallbacks ? fallbacks->defaultCubemap() : nullptr;
+}
+
 bool MaterialVar::textureReflectivity(float& r, float& g, float& b) const {
     TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
     ITexture* texture = storedTexture();

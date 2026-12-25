@@ -490,6 +490,7 @@ void QueuedRenderContext::Bind(IMaterial* material, void* proxyData) {
 }
 
 void QueuedRenderContext::BindLocalCubemap(ITexture* texture) {
+    texture = boundCubemap(textures_, texture);
     localCubemap_ = texture;
     keepTexture(texture);
     if (texture && textures_.askBinding(texture)) {
@@ -503,7 +504,7 @@ void QueuedRenderContext::BindLocalCubemap(ITexture* texture) {
     }
     recordState(&RenderContext::BindLocalCubemap, texture);
 }
-ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_; }
+ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_ ? localCubemap_ : MaterialVar::StartingCubemap(); }
 void QueuedRenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
 IMaterial* QueuedRenderContext::GetCurrentMaterial() { return currentMaterial_; }
 int QueuedRenderContext::GetCurrentNumBones() const { return numBones_; }

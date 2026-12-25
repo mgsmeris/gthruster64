@@ -278,6 +278,8 @@ public:
     Fallbacks& operator=(const Fallbacks&) = delete;
     g64ms::ITexture* localCubemap() override { return nullptr; }
     g64ms::ITexture* errorTexture() override { return error_; }
+    g64ms::ITexture* defaultCubemap() override { return nullptr; }
+    g64ms::ITexture* startingCubemap() override { return nullptr; }
     void reflectivity(g64ms::ITexture*, float&, float&, float&) override {}
     const char* textureName(g64ms::ITexture* texture) override { return reinterpret_cast<g64tex::gmod::ITexture*>(texture)->GetName(); }
 

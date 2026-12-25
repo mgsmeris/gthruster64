@@ -192,11 +192,15 @@ void RenderContext::drawDynamic(const DynamicDraw& draw) {
     mesh->Draw(draw.firstIndex, draw.indexDrawCount);
 }
 
+// Stock 0x34790: no cubemap, or one whose file failed, is the default one.
+ITexture* boundCubemap(TextureServices& textures, ITexture* texture) { return texture && textures.awaitHeader(texture) ? texture : MaterialVar::DefaultCubemap(); }
+
 void RenderContext::BindLocalCubemap(ITexture* texture) {
-    localCubemap_ = texture;
+    localCubemap_ = boundCubemap(textures_, texture);
+    texture = localCubemap_;
     util_.setLocalCubemap(texture ? textures_.apiHandle(texture, 0, 0) : 0);
 }
-ITexture* RenderContext::GetLocalCubemap() { return localCubemap_; }
+ITexture* RenderContext::GetLocalCubemap() { return localCubemap_ ? localCubemap_ : MaterialVar::StartingCubemap(); }
 void RenderContext::BindLightmapPage(int lightmapPageId) { lightmaps_.setCurrentPage(lightmapPageId); }
 void RenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
 IMaterial* RenderContext::GetCurrentMaterial() { return immediate_.boundMaterial(); }

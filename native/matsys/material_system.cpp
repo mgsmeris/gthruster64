@@ -186,6 +186,10 @@ void MaterialSystem::destroyBackend() {
     SetTextureFallbacks(nullptr);
     if (errorTexture_ && live()) live()->textures().services().release(errorTexture_);
     errorTexture_ = nullptr;
+    for (ITexture*& cubemap : defaultCubemaps_) {
+        if (cubemap && live()) live()->textures().services().release(cubemap);
+        cubemap = nullptr;
+    }
     prefetch_.detach();
     studio_.detach();
     endMaterialRebuild();
@@ -344,6 +348,10 @@ bool MaterialSystem::createBackend(void* window, const MaterialSystem_Config_t& 
     // Stock's texture manager makes its error texture under this name; a file of that name is not expected, and a texture whose
     // file is missing draws as the error pattern.
     if (!errorTexture_) errorTexture_ = backend_->textures().services().load(kErrorTextureName, kErrorTextureGroup, 0);
+    if (!defaultCubemaps_[0]) {
+        defaultCubemaps_[0] = backend_->textures().services().loadCubeMap("engine/defaultcubemap", 0);
+        defaultCubemaps_[1] = backend_->textures().services().loadCubeMap("engine/defaultcubemap.hdr", 0);
+    }
     SetTextureFallbacks(this);
     prefetch_.attach(*backend_);
     if (QueuedRenderContext* queued = backend_->queuedContext()) studio_.attach(*backend_->queue(), *queued, backend_->immediateContext(), backend_->materials());

@@ -502,6 +502,8 @@ void MaterialSystem::reflectivity(ITexture* texture, float& r, float& g, float& 
     if (front) front->reflectivity(r, g, b);
 }
 
+ITexture* MaterialSystem::defaultCubemap() { return defaultCubemaps_[hardware_ && hardware_->GetHDRType() != HDR_TYPE_NONE ? 1 : 0]; }
+
 ITexture* MaterialSystem::GetLocalCubemap() {
     if (!live()) return nullptr;
     // A draw worker's shaders resolve env_cubemap against the state its slice set.

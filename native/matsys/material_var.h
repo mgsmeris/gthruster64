@@ -23,6 +23,11 @@ class TextureFallbacks {
 public:
     virtual ITexture* localCubemap() = 0;
     virtual ITexture* errorTexture() = 0;
+    // The cubemap that stands in for a missing one (stock 0x4E160).
+    virtual ITexture* defaultCubemap() = 0;
+    // What stands for the cubemap in a context nobody has bound one in (stock 0x37FB9: the default of the time the system started,
+    // before the engine turned HDR on).
+    virtual ITexture* startingCubemap() = 0;
     // What the texture reflects on average: the colour in its file's header.
     virtual void reflectivity(ITexture* texture, float& r, float& g, float& b) = 0;
     virtual const char* textureName(ITexture* texture) = 0;
@@ -63,6 +68,8 @@ public:
     ITexture* GetTextureValue() override;
     // The error texture, null while the material system has no device.
     static ITexture* ErrorTexture();
+    static ITexture* DefaultCubemap();   // null without a device as well
+    static ITexture* StartingCubemap();
     // False, with nothing written, unless the var holds a texture and the material system has its device.
     bool textureReflectivity(float& r, float& g, float& b) const;
     // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,

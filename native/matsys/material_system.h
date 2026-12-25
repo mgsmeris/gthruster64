@@ -79,6 +79,8 @@ private:
     const char* textureName(ITexture* texture) override;
     ITexture* localCubemap() override { return GetLocalCubemap(); }
     ITexture* errorTexture() override { return errorTexture_; }
+    ITexture* defaultCubemap() override;
+    ITexture* startingCubemap() override { return defaultCubemaps_[0]; }
     void reflectivity(ITexture* texture, float& r, float& g, float& b) override;
 
     void registerConsole();
@@ -154,6 +156,7 @@ private:
     // backend) exists, as the stock DLL's static object allows.
     std::unique_ptr<ColorCorrectionService> colorCorrection_;
     std::unique_ptr<RenderBackend> backend_;
+    ITexture* defaultCubemaps_[2] = {};  // without and with HDR; held as errorTexture_
     ITexture* errorTexture_ = nullptr;   // the texture named "error", one reference held while the device exists
     PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
     StudioServices studio_;      // G64StudioServices003: the renderer's part of studiorender's draw path, served in the modes with a render queue

@@ -387,7 +387,8 @@ uint64_t ShaderSystem::passesDrawn() const {
 ShaderApiTextureHandle ShaderSystem::textureHandle(int slot, ITexture* texture, int frame, int channel) {
     if (texture == kLocalCubemapTexture) {
         const ShaderUtil* source = slot == 0 ? localCubemapSource_ : drawSlots_[static_cast<size_t>(slot)]->localCubemapSource;
-        return source ? source->localCubemap() : 0;
+        if (const intptr_t bound = source ? source->localCubemap() : 0) return bound;
+        texture = MaterialVar::StartingCubemap();   // nothing bound yet
     }
     if (!texture) return 0;
     if (t_boundTextures) t_boundTextures->push_back(texture);

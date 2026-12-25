@@ -72,6 +72,9 @@ struct DynamicDraw {
     bool repeat = false;                 // the data of the last dynamic draw again (same pointers): only a new index range
 };
 
+// What a context holds after BindLocalCubemap(`texture`).
+ITexture* boundCubemap(TextureServices& textures, ITexture* texture);
+
 class RenderContext final : public IMatRenderContext, public RenderTargetSource {
 public:
     explicit RenderContext(const RenderContextParts& parts);
