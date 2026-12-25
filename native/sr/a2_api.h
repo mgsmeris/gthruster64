@@ -160,6 +160,8 @@ public:
     virtual void closeSubStream(SubStream* stream) = 0;
     virtual uint64_t recordingFrame() const = 0;                               // the frame draws are being added to
     virtual uint64_t completedFrame() const = 0;                               // the last frame the render thread has finished
+    // Game thread: returns once the render thread has executed everything recorded so far.
+    virtual void finish() {}
     // Game thread. The render thread waits for each reserved slot in order, so a slot reserved but not yet handed to the
     // recording jobs must be handed over before anything waits for the render thread. The front calls `flush(context)` on
     // the game thread before every such wait (a synchronous call, a drain, the frame pacing); null stops it.

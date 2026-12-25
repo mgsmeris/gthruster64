@@ -61,6 +61,7 @@ public:
     // With no renderer no frame is in flight: everything recorded has completed.
     // Counted from 1, as completedFrame is the number of frames executed: the frame being recorded is done when that reaches its number.
     uint64_t recordingFrame() const override { return queue_ ? queue_->frameNumber() + 1 : 0; }
+    void finish() override { if (queue_) queue_->drain(); }
     uint64_t completedFrame() const override { return queue_ ? queue_->framesExecuted() : UINT64_MAX; }
     void setPendingFlush(void (*flush)(void* context), void* context) override;
 

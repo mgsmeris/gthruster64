@@ -138,7 +138,10 @@ bool StudioRenderFront::Connect(CreateInterfaceFn factory) {
 void StudioRenderFront::Disconnect() {
     cvars_.unregisterAll();
     glint_.reset();
-    if (services_ && services_->front) services_->front->setPendingFlush(nullptr, nullptr);
+    if (services_ && services_->front) {
+        services_->front->finish();   // the frames in flight draw decals and models the drawer keeps alive
+        services_->front->setPendingFlush(nullptr, nullptr);
+    }
     drawer_.reset();
     build_.reset();
     services_.reset();
