@@ -353,7 +353,7 @@ bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* 
     };
     const auto drawBody = [&](void* forced, void* proxyData) {
         if (debugShapes) {
-            if (!(flags & kDrawTranslucentOnly)) drawDebugShapes(info, bones, mode);
+            if (!(flags & kDrawTranslucentOnly)) drawDebugShapes(info, bones, numBones, mode);
             return;
         }
         DrawArgs args;
@@ -397,10 +397,9 @@ bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* 
     return true;
 }
 
-void StudioRenderFront::drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode) {
+void StudioRenderFront::drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int numBones, int mode) {
     MdlView mdl;
     if (!openHeader(info.studioHdr, &mdl)) return;
-    const int numBones = mdl.header().numBones;
     std::vector<DebugQuad> quads;
     if (mode == kDrawEntitiesBones) buildBoneQuads(mdl, bones, numBones, &quads);
     else buildHitboxQuads(mdl, info.hitboxSet, bones, numBones, &quads);

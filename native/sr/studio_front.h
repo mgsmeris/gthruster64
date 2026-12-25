@@ -173,7 +173,7 @@ private:
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
     // The draws that are not the model's own meshes, with what follows them: the debug shapes and the client's meshes. False for any other.
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int numBones, int flags, bool staticProp);
-    void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
+    void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int numBones, int mode);
     void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden = true, bool runsProxies = true);
     bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t* passes, int* lod) const;
     bool hiddenByOccluders(const void* hardwareData, const Matrix3x4& modelToWorld, uint32_t passes) const;
