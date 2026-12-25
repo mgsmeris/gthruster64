@@ -2506,20 +2506,21 @@ static void InstallLightCacheOnce()   // game thread, between frames: no light c
 // Work the client repeats for every update packet (engine/packets.h).
 static void InstallPacketsOnce()   // game thread, between frames: no packet is being read
 {
-    static bool tried;
-    if (tried) return;
-    tried = true;
-    if (OptionOn("packet_baseline_blocks"))
+    static bool copiesTried, limitsTried;
+    if (!copiesTried && OptionOn("packet_baseline_blocks"))
     {
+        copiesTried = true;
         auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
         const char* why = en ? packets::InstallCopy(en) : "engine.dll not loaded";
         if (why) Log("packets: entity baseline copies not rewritten (%s)", why);
         else Log("packets: entity baseline copies keep a block that has the right size");
     }
-    if (OptionOn("packet_ammo_limits"))
+    if (!limitsTried && OptionOn("packet_ammo_limits"))
     {
         auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
-        const char* why = cl ? packets::InstallCarry(cl) : "client.dll not loaded";
+        if (!cl) return;   // client.dll comes with the first map: try again then
+        limitsTried = true;
+        const char* why = packets::InstallCarry(cl);
         if (why) Log("packets: ammunition limits not rewritten (%s)", why);
         else Log("packets: ammunition limits read gmod_maxammo once per question");
     }
