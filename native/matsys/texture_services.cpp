@@ -100,6 +100,14 @@ ITexture* StreamingTextureServices::wrap(g64tex::Texture* texture) {
 ITexture* StreamingTextureServices::load(const char* name, const char* textureGroup, int) {
     // The creation flags a material asks for (the normal map flag) are properties the file already carries.
     g64tex::Texture* texture = system_.loadFile(name, textureGroup);
+    // Nobody made the copy of the frame that a material names: stock shows the frame itself (0x1BF17).
+    if (_stricmp(name, "_rt_FullFrameFB1") == 0) {
+        texture->waitForHeader();
+        if (texture->state() == g64tex::TextureState::Failed) {
+            system_.release(texture);
+            texture = system_.loadFile("_rt_FullScreen", textureGroup);
+        }
+    }
     system_.tellMessages(*texture);
     return wrap(texture);
 }
