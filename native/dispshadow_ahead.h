@@ -37,7 +37,7 @@ constexpr size_t ManagerShadows = 0x10, ShadowSize = 0x160;                     
 constexpr size_t ProjectionSize = 0x4C;                                                     // of a shadow: matrix, falloff offset, distance, falloff
 constexpr size_t ShadowPlanes = 0xF8, ShadowPlanesSize = 0x44;                              // of a shadow: count, four normals, four distances
 constexpr size_t DecalFlags = 0xC, DecalCounts = 0xE;
-constexpr uint8_t FlagCut = 8, FlagOutside = 4;                                             // of DecalFlags: its fragments are made; it touches nothing
+constexpr uint8_t FlagCut = 8, FlagOutside = 4, FlagNodes = 1;                              // of DecalFlags: its fragments are made; it touches nothing; the nodes it touches are known
 
 constexpr size_t Handles = 65536;                   // decals are numbered with 16 bits
 constexpr uint32_t RestFrames = 3;                  // a decal that lived this long is not that of a shadow that moves every frame
@@ -103,18 +103,20 @@ inline uint64_t CutInputs(uint16_t decal)
     memcpy(inputs + ProjectionSize, shadow + ShadowPlanes, ShadowPlanesSize);
     return enginepatch::Fnv1a(inputs, sizeof inputs);
 }
-// The decal is as if it was never cut, as the engine's own reset of a displacement leaves its decals (D83A0).
+// The decal is as if it was never cut. The nodes it touches come from the shadow's projection, so they are looked for again too.
 inline void Uncut(void* disp, uint16_t decal)
 {
     g_real.freeFragments(disp, decal);
-    At<uint8_t>(DecalAt(decal), DecalFlags) &= static_cast<uint8_t>(~FlagCut);
+    At<uint8_t>(DecalAt(decal), DecalFlags) &= static_cast<uint8_t>(~(FlagCut | FlagNodes));
     At<uint32_t>(DecalAt(decal), DecalCounts) = 0;
     CountFragments(decal);
 }
 
+// No displacement of before is touched again. The destructor leaves the decals' fragments in the engine's pool: they stay counted until
+// the decal itself is removed.
 inline void Forget()
 {
-    for (Decal& d : g_known) d = { nullptr, d.life + 1 };
+    for (Decal& d : g_known) d = { nullptr, d.life + 1, 0, d.fragments };
     g_waiting.clear();
     g_full = false;
 }

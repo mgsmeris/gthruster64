@@ -1580,12 +1580,14 @@ static bool TestDispShadowsAhead()
     expect(fragments() == before && !(flags(many[0]) & ahead::FlagCut), "every fragment is free again");
 
     // Map end: the displacements go without their decals being removed.
-    const uint16_t late = add(disp[0], 9);
+    const uint16_t late = add(disp[0], 9), lateCut = add(disp[0], 10);
+    counts(disp[0], lateCut, &v, &n);
     ahead::Forget();
     const int cuts = fakecut::g_cuts;
     for (int i = 0; i < 10; i++) ahead::Frame();
     expect(late != dispshadow::NoHandle && fakecut::g_cuts == cuts && ahead::g_waiting.empty(), "nothing of a map that ended is touched");
-    remove(disp[0], late);
+    remove(disp[0], late); remove(disp[0], lateCut);
+    expect(fragments() == before, "a decal removed after the map's end gives its fragments back");
     dispshadow::At<void*>(en, dispshadow::RvaShadowMgr) = realManager;
     expect(!ahead::Unhook(en) && !ahead::CheckSites(en), "removal restores the engine's table");
     printf("terrain shadows ahead: %s (700 decals over %d frames)\n", bad ? "FAILED" : "OK", frames);
