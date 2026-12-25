@@ -372,10 +372,12 @@ std::shared_ptr<const DecalLodView> DecalList::view(int lod) {
     LodState& state = lods_[static_cast<size_t>(lod)];
     if (!state.cachedView) {
         auto built = std::make_shared<DecalLodView>();
-        for (const LodDecal& decal : state.decals) {
-            built->shown.push_back({decal.material, decal.mesh.get()});
-            built->owners.push_back(decal.mesh);
-        }
+        for (void* material : state.materials)
+            for (const LodDecal& decal : state.decals) {
+                if (decal.material != material) continue;
+                built->shown.push_back({material, decal.mesh.get()});
+                built->owners.push_back(decal.mesh);
+            }
         state.cachedView = std::move(built);
     }
     return state.cachedView;
@@ -393,8 +395,14 @@ uint32_t DecalList::indexCount(int lod, void* material) const {
     return total;
 }
 
+void DecalList::useMaterial(int lod, void* material) {
+    std::vector<void*>& materials = lods_[static_cast<size_t>(lod)].materials;
+    if (std::find(materials.begin(), materials.end(), material) == materials.end()) materials.insert(materials.begin(), material);
+}
+
 void DecalList::insert(int lod, uint64_t serial, void* material, std::shared_ptr<const AppliedDecal> mesh) {
     LodState& state = lods_[static_cast<size_t>(lod)];
+    useMaterial(lod, material);
     state.decals.push_back({serial, material, std::move(mesh)});
     state.cachedView.reset();
 }
@@ -420,8 +428,10 @@ void DecalRegistry::add(DecalList& list, const DecalOp& op, int maxDecalsPerMode
     // The model's own limit counts the decals on its root LOD.
     if (list.count(rootLod) != 0 && list.count(rootLod) >= static_cast<size_t>(std::max(maxDecalsPerModel, 0))) removeDecal(&list, list.oldest(rootLod));
     // A decal mesh holds at most the index budget: the oldest decals of the LOD go while it is over, from the highest LOD down.
-    for (int lod = endLod - 1; lod >= rootLod; --lod)
+    for (int lod = endLod - 1; lod >= rootLod; --lod) {
+        list.useMaterial(lod, op.material);
         while (list.indexCount(lod, op.material) > kDecalMeshIndexBudget) removeDecal(&list, list.oldest(lod));
+    }
 
     if (!projected.coversAnything()) return;
     const uint64_t serial = nextSerial_++;

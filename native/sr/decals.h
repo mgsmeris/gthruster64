@@ -118,7 +118,7 @@ struct ShownDecal {
     const AppliedDecal* mesh;
 };
 
-// The decals a draw at one LOD shows, oldest first. Immutable; `owners` keeps the meshes alive.
+// The decals a draw at one LOD shows, in stock's order: by material, the one first used last, and each material's oldest first. Immutable; `owners` keeps the meshes alive.
 struct DecalLodView {
     std::vector<ShownDecal> shown;
     std::vector<std::shared_ptr<const AppliedDecal>> owners;
@@ -140,6 +140,8 @@ public:
     uint64_t oldest(int lod) const;
     uint32_t indexCount(int lod, void* material) const;
 
+    // Gives `material` its place among the LOD's, which it keeps for as long as the list lives (stock 0xA370).
+    void useMaterial(int lod, void* material);
     void insert(int lod, uint64_t serial, void* material, std::shared_ptr<const AppliedDecal> mesh);
     // Removes the decal with `serial` from every LOD (stock 0x18000B780).
     void remove(uint64_t serial);
@@ -152,6 +154,7 @@ private:
     };
     struct LodState {
         std::deque<LodDecal> decals;         // oldest first
+        std::vector<void*> materials;        // the one last added first
         std::shared_ptr<const DecalLodView> cachedView;
     };
 
