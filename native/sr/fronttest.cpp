@@ -9,6 +9,7 @@
 #include "eyes.h"
 #include "lighting.h"
 #include "sr_fake_a2.h"
+#include "stream_record.h"
 #include "sr_fake_geometry.h"
 #include "sr_test_pool.h"
 #include "stock_dll.h"
@@ -460,6 +461,63 @@ void testDecalLists() {
         registry.add(list, decalOp(&identity, true, 2, &material), 100);
         check(shown(list, 0) == 1, "limited to two LODs the same model takes it");
     }
+}
+
+// A model with more bones than the shaders have places for: its decals are placed before they are drawn, with no weights left,
+// and once more under a flashlight; the model drawn after them has its bones again. Told to a stream that is read later, as on the
+// worker threads: every decal still has its own vertices then.
+void testDecalsOfManyBones() {
+    constexpr int kBones = kStockHardwareBones + 7;
+    HardwareModel model{nullptr};
+    model.numBones = kBones;
+    std::vector<BoneMatrix> bones(kBones);
+    for (int i = 0; i < kBones; ++i) bones[static_cast<size_t>(i)] = {{{1, 0, 0, static_cast<float>(i)}, {0, 0, -1, 0}, {0, 1, 0, 8}}};
+    auto mesh = std::make_shared<AppliedDecal>();
+    DynamicVertex vertex{{1, 2, 3}, {0, 0, 1}, {0.5f, 0.25f}, {56, 4, 0}, 2, {0.75f, 0.25f, 0}};
+    mesh->vertices.assign(3, vertex);
+    mesh->indices = {0, 1, 2};
+    auto moved = std::make_shared<AppliedDecal>(*mesh);
+    for (DynamicVertex& other : moved->vertices) other.position[0] += 100.0f;
+    DecalLodView view;
+    view.shown.push_back({nullptr, mesh.get()});
+    view.shown.push_back({nullptr, moved.get()});
+    const std::array<BindToken, 2> binds{1, 1};
+    std::vector<DynamicVertex> room(6);
+    ContextBlock context;
+    DrawRequest request;
+    request.model = &model;
+    request.context = &context;
+    request.passes = kPassDecals | kPassLitDecals;
+    const ShadowState flashlight{};
+    request.flashlights = &flashlight;
+    request.numFlashlights = 1;
+    request.numBones = kBones;
+    request.bones = request.poseToWorld = bones.data();
+    request.decals = &view;
+    request.decalBinds = binds.data();
+    request.placedDecals = room.data();
+
+    std::vector<fake::Op> ops;
+    std::atomic<bool> filled = false;
+    fake::RecordingStream stream(&ops, &filled);
+    StreamRecording recording;
+    recordDraw(request, recording);
+    recording.replay(stream);
+
+    std::vector<DynamicVertex> expected(3, DynamicVertex{{44, -3, 10}, {0, -1, 0}, {0.5f, 0.25f}, {56, 4, 0}, 0, {0.75f, 0.25f, 0}});
+    std::vector<DynamicVertex> expectedMoved = expected;
+    for (DynamicVertex& other : expectedMoved) other.position[0] += 100.0f;
+    const uint64_t first = fake::hashBytes(expected.data(), sizeof(DynamicVertex) * expected.size()), second = fake::hashBytes(expectedMoved.data(), sizeof(DynamicVertex) * expected.size());
+    const uint64_t palette = fake::hashBytes(bones.data(), sizeof(BoneMatrix) * bones.size());
+    int64_t weights = -1;
+    int placed = 0, others = 0;
+    bool bonesBack = false;
+    for (const fake::Op& op : ops) {
+        if (op.code == fake::OpCode::BoneWeights) weights = op.c;
+        if (op.code == fake::OpCode::Palette) bonesBack = op.a == palette;
+        if (op.code == fake::OpCode::Dynamic) ++(weights == 0 && !bonesBack && op.a == ((placed + others) % 2 ? second : first) ? placed : others);
+    }
+    check(placed == 4 && others == 0 && bonesBack, "the decals of a model with more bones than the shaders have are drawn where its bones are");
 }
 
 void testDecalsAgainstStock(const StockStudioRender& stock) {
@@ -1748,6 +1806,7 @@ int main(int argc, char** argv) {
         testDecalStripsAgainstStock(stock);
     }
     testDecalLists();
+    testDecalsOfManyBones();
     testSlots();
     testCvars();
     testFlexWeightsWithoutDelayed();

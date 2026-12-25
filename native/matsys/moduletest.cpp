@@ -29,6 +29,7 @@
 #include "material_dump_test.h"
 #include "material_values_test.h"
 #include "model_colour_test.h"
+#include "decal_bones_test.h"
 #include "model_proxy_test.h"
 #include "test_console.h"
 #include "test_crash.h"
@@ -235,7 +236,8 @@ int main(int argc, char** argv) {
     const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", ""), pictures = option(argc, argv, "pictures", ""),
                       picturesAgainst = option(argc, argv, "picturesagainst", "");
     // The renderer leaves a draw out while its pipeline is being made: a picture would lack that pass.
-    if (!pictures.empty() || !picturesAgainst.empty()) SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
+    const bool decalBones = option(argc, argv, "decals", "0") == "1";
+    if (!pictures.empty() || !picturesAgainst.empty() || decalBones) SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
     parity::RecordedProxies proxies;
@@ -318,6 +320,76 @@ int main(int argc, char** argv) {
 
     sr::PackLibrary library;
     library.mount(sr::defaultPacks(root));
+    if (decalBones) {
+        parity::DecalBonesTest::Screen screen;
+        screen.width = kWidth;
+        screen.height = kHeight;
+        screen.look = [&](const sr::Vec3& eye) {
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->ClearColor3ub(255, 0, 255);   // no part of a model has it, dark or lit
+            ctx->ClearBuffers(true, true, false);
+            ctx->MatrixMode(MATERIAL_PROJECTION);
+            ctx->LoadIdentity();
+            ctx->PerspectiveX(70.0f, static_cast<float>(kWidth) / kHeight, 1.0f, 100000.0f);
+            ctx->MatrixMode(MATERIAL_VIEW);
+            ctx->LoadIdentity();
+            ctx->Rotate(-90, 1, 0, 0);
+            ctx->Rotate(90, 0, 0, 1);
+            ctx->Translate(-eye.x, -eye.y, -eye.z);
+            ctx->MatrixMode(MATERIAL_MODEL);
+            ctx->LoadIdentity();
+            studio->SetViewState(eye, {0, -1, 0}, {0, 0, 1}, {1, 0, 0});
+            const float white[3] = {1, 1, 1};
+            studio->SetColorModulation(white);
+            studio->SetAlphaModulation(1.0f);
+            const std::vector<sr::Vec4> ambient(6, {0.6f, 0.6f, 0.6f, 1.0f});
+            studio->SetAmbientLightColorsVec4(ambient.data());
+            studio->SetLocalLights(0, nullptr);
+        };
+        screen.read = [&] {
+            parity::DecalBonesTest::Picture seen(static_cast<size_t>(kWidth) * kHeight * 4);
+            system->GetRenderContext()->ReadPixels(0, 0, kWidth, kHeight, seen.data(), IMAGE_FORMAT_RGBA8888);
+            return seen;
+        };
+        const auto beginFrame = [&] {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->Viewport(0, 0, kWidth, kHeight);
+            studio->BeginFrame();
+        };
+        const auto endFrame = [&] {
+            studio->EndFrame();
+            system->GetRenderContext()->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+        };
+        screen.nextFrame = [&] {
+            endFrame();
+            beginFrame();
+        };
+        parity::DecalBonesTest test(*system, *studio, screen, [](bool ok, const std::string& what, const std::string& detail) { check(ok, what.c_str(), detail); });
+        for (const char* name : {"models/humans/group01/male_01.mdl", "models/humans/group01/female_01.mdl", "models/zombie/classic.mdl", "models/kleiner.mdl"}) {
+            auto model = std::make_unique<Model>();
+            model->name = g_model = name;
+            if (!library.loadModel(name, model->files)) { check(false, "the model is there", name); continue; }
+            model->files.vvd = withoutFixups(model->files.vvd);
+            reinterpret_cast<sr::MdlHeader*>(model->files.mdl.data())->flags |= kFlexesConverted;
+            g_models.push_back(std::move(model));   // where the model cache looks for the vertices
+            Model& placed = *g_models.back();
+            check(studio->LoadModel(placed.files.mdl.data(), placed.files.vtx.data(), &placed.hardware), "the model loads", name);
+            beginFrame();
+            test.run(name, placed.files, placed.hardware);
+            endFrame();
+            studio->UnloadModel(&placed.hardware);
+            g_models.pop_back();
+        }
+        system->Flush(true);
+        studio->Shutdown();
+        studio->Disconnect();
+        std::printf(g_failures ? "moduletest: %d FAILURES\n" : "moduletest: PASSED (0 failures)\n", g_failures);
+        return g_failures ? 1 : 0;
+    }
     std::vector<std::string> paths = library.modelPaths();
     // Evenly over all of them, so that characters with flexes and eyes, props and weapons are in it.
     std::vector<std::string> chosen;

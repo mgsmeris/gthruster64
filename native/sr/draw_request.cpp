@@ -41,7 +41,7 @@ const BoneMatrix* posedBones(RenderFront& front, const HardwareModel& model, con
 
 // Which bone map the sub-stream currently holds: none set yet means the identity.
 constexpr uint32_t kIdentityMap = 0xFFFFFFFFu;
-constexpr int kDecalBoneWeights = 3;           // decal vertices carry up to three bones
+constexpr BoneMatrix kIdentityBone = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
 
 // What the sub-stream's bone state is, so a range sets the map and weight count only when they change.
 struct MeshCursor {
@@ -123,23 +123,52 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
     if (request.colorStreams) stream.setColorStream(nullptr);
 }
 
-// The decals the draw shows, each with the bind prepared for it on the game thread. A decal vertex names palette slots of the draw.
+// The vertices of all shown decals where the bones have them, in the world, one decal after the other.
+void placeDecalVertices(const DrawRequest& request) {
+    DynamicVertex* placed = request.placedDecals;
+    for (const ShownDecal& decal : request.decals->shown) placed = std::copy(decal.mesh->vertices.begin(), decal.mesh->vertices.end(), placed);
+    for (DynamicVertex& vertex : std::span(request.placedDecals, placed)) {
+        float position[3] = {}, normal[3] = {};
+        for (int k = 0; k < vertex.numBones; ++k) {
+            if (vertex.bone[k] >= request.numBones) continue;
+            const auto& bone = request.poseToWorld[vertex.bone[k]].m;
+            for (int row = 0; row < 3; ++row) {
+                const float turned = bone[row][0] * vertex.normal[0] + bone[row][1] * vertex.normal[1] + bone[row][2] * vertex.normal[2];
+                const float moved = bone[row][0] * vertex.position[0] + bone[row][1] * vertex.position[1] + bone[row][2] * vertex.position[2] + bone[row][3];
+                position[row] += vertex.weight[k] * moved;
+                normal[row] += vertex.weight[k] * turned;
+            }
+        }
+        std::memcpy(vertex.position, position, sizeof position);
+        std::memcpy(vertex.normal, normal, sizeof normal);
+        vertex.numBones = 0;
+    }
+}
+
+// The decals the draw shows, each with the bind prepared for it on the game thread. Those of a model with bones are placed first, as
+// in stock without hardware morphs (0x8435): a decal's vertices name bones of the model, which can have more than the shaders' 53.
 // They are drawn with the colour their material has, not the draw's: stock modulates only the model's meshes (0x45F0, not 0x82E0).
 void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
     constexpr float kOwnColour[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     stream.setColorModulation(kOwnColour);
     const bool skinned = request.model->numBones > 1;
     if (const LightingState* light = request.decalLighting) stream.setLighting(light->ambientCube, light->lightCount, light->lights);
-    setIdentityMap(stream, cursor);
-    if (skinned && cursor->weights != kDecalBoneWeights) {
-        cursor->weights = kDecalBoneWeights;
-        stream.setNumBoneWeights(kDecalBoneWeights);
+    const DynamicVertex* placed = request.placedDecals;
+    if (skinned) {
+        stream.setBonePalette(&kIdentityBone, 1);
+        stream.setNumBoneWeights(0);
     }
     for (size_t i = 0; i < request.decals->shown.size(); ++i) {
-        if (!request.decalBinds[i]) continue;
         const AppliedDecal& decal = *request.decals->shown[i].mesh;
+        const DynamicVertex* vertices = skinned ? placed : decal.vertices.data();
+        placed += skinned ? decal.vertices.size() : 0;
+        if (!request.decalBinds[i]) continue;
         stream.bind(request.decalBinds[i]);
-        stream.drawDynamic(decal.vertices.data(), static_cast<uint32_t>(decal.vertices.size()), decal.indices.data(), static_cast<uint32_t>(decal.indices.size()));
+        stream.drawDynamic(vertices, static_cast<uint32_t>(decal.vertices.size()), decal.indices.data(), static_cast<uint32_t>(decal.indices.size()));
+    }
+    if (skinned) {
+        stream.setBonePalette(request.poseToWorld, request.numBones);   // for the flashlights
+        *cursor = {};
     }
 }
 
@@ -196,6 +225,8 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
     } else {
         stream.setBonePalette(request.poseToWorld, request.numBones);
     }
+
+    if (skinned && (request.passes & (kPassDecals | kPassLitDecals)) && request.decals) placeDecalVertices(request);
 
     MeshCursor cursor;
     if (request.passes & kPassModel) {
@@ -446,6 +477,11 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->meshIds = keep(prepared.meshIds);
     request->decals = prepared.decals.get();
     request->decalBinds = keep(prepared.decalBinds);
+    if (request->decals && model->numBones > 1) {
+        size_t vertices = 0;
+        for (const ShownDecal& decal : request->decals->shown) vertices += decal.mesh->vertices.size();
+        request->placedDecals = arenaArray<DynamicVertex>(front_, vertices);
+    }
     request->numFlashlights = static_cast<int>(flashlights.size());
     request->flashlights = keep(flashlights);
     if (args.colorMeshes && (args.passes & kPassModel)) {
