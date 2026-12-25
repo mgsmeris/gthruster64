@@ -197,8 +197,17 @@ static uint32_t Random() { return g_memory->callbackSeed = g_memory->callbackSee
 static LONG CALLBACK ReportFault(EXCEPTION_POINTERS* e)
 {
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    printf("  FAIL  fault at %p (client.dll at %p, this program at %p) touching %llX\n", e->ExceptionRecord->ExceptionAddress, static_cast<void*>(g_module),
-           static_cast<void*>(GetModuleHandleW(nullptr)), static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]));
+    printf("  FAIL  fault touching %llX, called from\n", static_cast<unsigned long long>(e->ExceptionRecord->ExceptionInformation[1]));
+    void* frames[24];
+    const USHORT count = CaptureStackBackTrace(0, 24, frames, nullptr);
+    for (int i = -1; i < count; i++)
+    {
+        const void* at = i < 0 ? e->ExceptionRecord->ExceptionAddress : frames[i];
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<const char*>(at), &module)) GetModuleFileNameA(module, path, MAX_PATH);
+        printf("    %s+%llX\n", path, static_cast<unsigned long long>(static_cast<const char*>(at) - reinterpret_cast<const char*>(module)));
+    }
     TerminateProcess(GetCurrentProcess(), 1);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -459,6 +468,124 @@ static void Test(const G64Core& core)
 }
 }
 
+// The engine's own trace against an installed map: brushes and displacements, on four threads and on one. Static props are not in it: they
+// need the model cache and the physics module, which do not run outside the game.
+namespace realtrace
+{
+using namespace particletraces;
+
+static const wchar_t* const EnginePath = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll";
+static const wchar_t* const MapPath = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\gm_construct.bsp";
+// engine.dll, Dec 2026 build
+constexpr size_t MapHeaderLumps = 0x7E5CA8, MapFileName = 0x7E6D00, MapInMemory = 0x7E5B70;    // CMapLoadHelper's
+constexpr size_t CollisionData = 0x898C40, LoadCollision = 0x18C950, HunkAlloc = 0x2426D0, SysError = 0x227930;
+constexpr size_t LinkDisplacements = 0x18F6A0, FloodAreas = 0x18BB40;
+constexpr size_t MaterialSystem = 0xDBD180, PhysicsCollision = 0xDBD1A0, ModelCache = 0xDBD258, SurfaceProps = 0x89AF00, MapPhysics = 0x89AF08, EntityList = 0x611D20;
+constexpr size_t ClientTraceVtable = 0x3DFEA8, SpatialPartition = 0x4F5700, PartitionInitSlot = 34;
+constexpr size_t LumpEntrySize = 16, LumpsAt = 8, LumpCount = 64, PhysicsLump = 29;
+constexpr size_t DisplacementFlags = 0x34;
+
+static void Refuse(const char* what) { printf("  FAIL  the engine gave up: %s\n", what); TerminateProcess(GetCurrentProcess(), 1); }
+
+static std::vector<char> ReadMap()
+{
+    std::vector<char> bytes;
+    const HANDLE file = CreateFileW(MapPath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return bytes;
+    bytes.resize(GetFileSize(file, nullptr));
+    DWORD read = 0;
+    if (!ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) || read != bytes.size()) bytes.clear();
+    CloseHandle(file);
+    return bytes;
+}
+
+static Ray RandomRay(std::mt19937& rng)
+{
+    const auto real = [&](float low, float high) { return std::uniform_real_distribution<float>(low, high)(rng); };
+    const float length = rng() % 4 ? 400.0f : 6000.0f;
+    Ray ray = {};
+    ray.start[0] = real(-5000, 5000);
+    ray.start[1] = real(-6000, 6000);
+    ray.start[2] = real(-300, 1500);
+    ray.delta[0] = real(-length, length);
+    ray.delta[1] = real(-length, length);
+    ray.delta[2] = real(-length, length * 0.2f);
+    ray.isRay = ray.isSwept = true;
+    return ray;
+}
+
+static void Test(const G64Core& core)
+{
+    printf("the engine's trace on a real map\n");
+    auto* engine = reinterpret_cast<unsigned char*>(LoadLibraryW(EnginePath));
+    static const std::vector<char> map = ReadMap();
+    Expect(engine && !map.empty() && enginepatch::MatchesBuild(engine, TraceRay), "engine.dll and gm_construct.bsp load");
+    if (!engine || map.empty()) return;
+
+    unsigned char jump[enginepatch::AbsoluteJumpSize];
+    enginepatch::WriteAbsoluteJump(jump, reinterpret_cast<const void*>(+[](int bytes, bool) { return calloc(1, static_cast<size_t>(bytes) + 16); }));
+    enginepatch::WriteCode(engine + HunkAlloc, jump, sizeof jump);
+    enginepatch::WriteAbsoluteJump(jump, reinterpret_cast<const void*>(&Refuse));
+    enginepatch::WriteCode(engine + SysError, jump, sizeof jump);
+    static Interface nothing;
+    static void* object = &nothing;
+    for (size_t global : { MaterialSystem, PhysicsCollision, ModelCache, SurfaceProps, MapPhysics, EntityList }) *reinterpret_cast<void**>(engine + global) = object;
+    memcpy(engine + MapHeaderLumps, map.data() + LumpsAt, LumpEntrySize * LumpCount);
+    memset(engine + MapHeaderLumps + LumpEntrySize * PhysicsLump, 0, LumpEntrySize);
+    *reinterpret_cast<const char**>(engine + MapFileName) = "gm_construct";
+    *reinterpret_cast<const char**>(engine + MapInMemory) = map.data();
+
+    void* const collision = engine + CollisionData;
+    reinterpret_cast<void (*)(const char*, void*)>(engine + LoadCollision)("gm_construct", collision);
+    reinterpret_cast<void (*)(void*)>(engine + LinkDisplacements)(collision);
+    reinterpret_cast<void (*)(void*)>(engine + FloodAreas)(collision);
+    void* const partition = engine + SpatialPartition;
+    const Vec3 mins{ -16384, -16384, -16384 }, maxs{ 16384, 16384, 16384 };
+    reinterpret_cast<void (*)(void*, const Vec3*, const Vec3*)>((*static_cast<void***>(partition))[PartitionInitSlot])(partition, &mins, &maxs);
+
+    alignas(16) static void* engineTrace[8];
+    engineTrace[0] = engine + ClientTraceVtable;
+    At<void*>(EngineTrace) = engineTrace;
+    g.client = g_module;
+    g.fpControl = _mm_getcsr();
+
+    // The threads go first: the first ray to reach a displacement makes its planes.
+    constexpr size_t Rays = 200000;
+    std::mt19937 rng(20261225);
+    std::vector<Job> jobs(Rays);
+    for (Job& job : jobs) job = { RandomRay(rng), {}, nullptr, false };
+    const passjobs::Processor processor = { TraceJob, nullptr, nullptr };
+    const auto run = [&](int workers)
+    {
+        const auto from = std::chrono::steady_clock::now();
+        passjobs::RunPass(core, workers, processor, jobs.data(), sizeof(Job), static_cast<uint32_t>(jobs.size()), 0x7FFFFFFF);
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count() / static_cast<double>(jobs.size());
+    };
+    run(core.Workers());
+    const std::vector<Job> cold = jobs;
+    const double together = run(core.Workers());
+    const std::vector<Job> warm = jobs;
+    const double alone = run(0);
+    size_t different = 0, hits = 0, displacements = 0, unusable = 0;
+    for (size_t i = 0; i < jobs.size(); i++)
+    {
+        const Trace& want = jobs[i].trace;
+        different += memcmp(&want, &cold[i].trace, sizeof want) != 0 || memcmp(&want, &warm[i].trace, sizeof want) != 0;
+        float fraction;
+        uint16_t surface;
+        memcpy(&fraction, want.bytes + TraceFraction, sizeof fraction);
+        memcpy(&surface, want.bytes + DisplacementFlags, sizeof surface);
+        hits += fraction < 1.0f;
+        displacements += fraction < 1.0f && surface != 0;
+        unusable += !jobs[i].usable;
+    }
+    Expect(!different, "200000 rays give the same bytes on four threads, displacements made on first use, as on one");
+    Expect(hits > Rays / 20 && displacements > 1000 && !unusable, "brushes and displacements were hit");
+    printf("    %zu hits, %zu of them displacements, %zu different; %.2f us a ray alone, %.2f us with three helpers\n", hits, displacements, different, alone, together);
+    g.client = nullptr;
+}
+}
+
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -468,6 +595,7 @@ int main()
     if (!g_module) { printf("client.dll does not load\n"); return 1; }
     const G64Core core = MakeCore();
     emitter::Test(core);
+    realtrace::Test(core);
     printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), g_fail ? 1 : 0);      // the client was never initialised, so it is not shut down either

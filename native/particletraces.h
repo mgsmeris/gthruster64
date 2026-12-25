@@ -18,6 +18,19 @@
 //     and the game thread traces the particle itself: no entity code, and so no Lua TestCollision or ShouldCollide, runs on a worker.
 //   - Workers trace with the game thread's floating point settings and inside the model cache's frame lock, as bone setup does.
 // The engine's own particle systems trace on its worker threads through the same call and the same filter (29D400).
+//
+// What several traces share in the engine, as read in the binary:
+//   - The map: only read. Visited marks are in a record each trace takes from a lock-free pool (188B90, 18BA40).
+//   - A displacement's planes: made on first use under a mutex, kept locked while in use (19D4C0, 2BCF10).
+//   - The partition: a shared read lock and visited bits per thread (21BEE0, 21B270); its cells are only read, voxel_bitmap's bits too.
+//   - The trace interface's +18: every clip writes back what it found; only entities with a flag static props never have change it (1B6EC0).
+//   - Static props: the model's collision is loaded with the map and asked for at scale 1 (221CC0, 5B5A0), so datacache.dll's list of
+//     scaled copies, which has no lock, is not reached.
+// Two things are not safe in the engine itself, on its own particle threads as here:
+//   - vphysics.dll looks a surface's name up with a string it stores in the table under a read lock (B9FF0). Two static props hit at the same
+//     moment can swap surface indices. 107170 reads end, normal and fraction only, so no particle and no script sees it.
+//   - A static prop with a bounding box for collision reads its corners from a ring of 128 vectors all threads share (221290). A thread
+//     stopped for 128 of them would trace against another prop's box.
 #pragma once
 #include <windows.h>
 #include <xmmintrin.h>
@@ -447,11 +460,14 @@ inline const char* Check(const unsigned char* client)
     return pointsTo(FilterVtable + 8, FilterType.rva) && pointsTo(FilterVtable + 0x10, FilterFlag.rva) ? nullptr : "the trace filter differs from the known build";
 }
 
+// The client has asked the engine for its interfaces. Before that there is nothing to check.
+inline bool Connected(const unsigned char* client) { return *reinterpret_cast<void* const*>(client + EngineTrace) != nullptr; }
+
 // The trace interface the client holds is the known engine's.
 inline const char* CheckEngine(const unsigned char* client, const unsigned char* engine)
 {
     void* engineTrace = *reinterpret_cast<void* const*>(client + EngineTrace);
-    if (!engineTrace) return "the client has no trace interface yet";
+    if (!engineTrace) return "the client has no trace interface";
     if (!enginepatch::MatchesBuild(engine, TraceRay)) return "the engine's trace differs from the known build (or is already patched)";
     return reinterpret_cast<const unsigned char*>(EngineTraceRay(engineTrace)) == engine + TraceRay.rva ? nullptr : "the client's trace interface is not the engine's";
 }

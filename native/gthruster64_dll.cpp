@@ -866,11 +866,12 @@ static void InstallParticleTracesOnce()   // game thread, between frames: no emi
     if (tried || !OptionOn("particle_traces")) return;
     auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
     auto en = reinterpret_cast<const unsigned char*>(GetModuleHandleW(L"engine.dll"));
-    if (!cl || !en) return;
+    const G64Core* core = g_core.load(std::memory_order_acquire);
+    if (!cl || !en || !core || !particletraces::Connected(cl)) return;
     tried = true;
     const char* why = particletraces::Check(cl);
     if (!why) why = particletraces::CheckEngine(cl, en);
-    if (!why) why = particletraces::Install(cl, g_core.load(std::memory_order_acquire));
+    if (!why) why = particletraces::Install(cl, core);
     g_particleTracesOn = !why;
     Log(why ? "particle traces: not installed (%s)" : "particle traces: Lua emitters trace ahead on worker threads", why);
 }
