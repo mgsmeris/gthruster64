@@ -31,9 +31,10 @@ struct LoadingScope {
 constexpr size_t kMaxVars = 256;
 constexpr int kPreviewNone = 2;   // MATERIAL_NO_PREVIEW_IMAGE
 constexpr int kFlagVarCount = 4;
-// Every shader's parameters start with the four flag vars, $color and $alpha.
+// Every shader's parameters start with the four flag vars, $color, $alpha and $basetexture.
 constexpr size_t kColorVar = 4;
 constexpr size_t kAlphaVar = 5;
+constexpr size_t kBaseTextureVar = 6;
 constexpr const char* kFlagVarNames[kFlagVarCount] = {"$flags", "$flags_defined", "$flags2", "$flags_defined2"};
 
 // Index = bit number in MaterialVarFlags_t. The names the stock shader system lists for the flags.
@@ -856,7 +857,7 @@ void Material::GetReflectivity(MaterialVec3& reflectivity) {
     Precache();
     // Stock's (0xE230): the base texture's, and no other's. The engine lights models with what the world around them reflects.
     reflectivity = {0.2f, 0.2f, 0.2f};
-    if (const MaterialVar* base = findOwnVar("$basetexture")) base->textureReflectivity(reflectivity.x, reflectivity.y, reflectivity.z);
+    if (const MaterialVar* base = commonVar(kBaseTextureVar)) base->textureReflectivity(reflectivity.x, reflectivity.y, reflectivity.z);
 }
 bool Material::IsTwoSided() {
     completeVars();

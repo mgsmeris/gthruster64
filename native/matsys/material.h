@@ -11,6 +11,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -145,11 +146,17 @@ public:
         uint64_t pass = 0;
         Material* drawn = nullptr;   // the material itself, or its page
     } passBind;
+    // Game thread only: whether $color and $alpha were found to be 1 and no variable has changed since (StudioServices::clearModulation).
+    bool plainModulation() const { return plainModulationAt_ == GetChangeID(); }
+    void setPlainModulation() { plainModulationAt_ = GetChangeID(); }
     VarBlock* publishedVars() const { return publishedVars_; }
     uint32_t publishedChangeId() const { return publishedChangeId_; }
     // Takes the caller's reference on `block` and gives back the one held for the block before.
     void publishVars(VarBlock* block, uint32_t changeId);
-    void releasePublishedVars() { publishVars(nullptr, 0); }
+    void releasePublishedVars() {
+        publishVars(nullptr, 0);
+        plainModulationAt_.reset();
+    }
     // The pool the material's blocks are reused from (var_block.h), made on first use. Game thread.
     const std::shared_ptr<VarBlockPool>& blockPool();
     size_t varCount() const { settle(); return vars_.size(); }
@@ -328,6 +335,7 @@ private:
     const uint64_t serial_ = s_nextSerial.fetch_add(1, std::memory_order_relaxed);
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
     uint32_t publishedChangeId_ = 0;
+    std::optional<uint32_t> plainModulationAt_;
     std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes
     // A sub-rectangle's load job takes a reference on its page from a worker thread, while the game thread counts its own.
     std::atomic<int> refCount_{0};

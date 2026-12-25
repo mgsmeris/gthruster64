@@ -195,7 +195,9 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
 }
 
 void StudioServices::clearModulation(void* handle) {
-    Material* ready = context_->readyMaterial(*materialOf(handle));
+    Material& asked = *materialOf(handle);
+    if (asked.plainModulation()) return;
+    Material* ready = context_->readyMaterial(asked);
     if (!ready) return;
     Material& material = *ready;
     // Only a changed value is written: every write makes the next bind copy the variables again.
@@ -203,6 +205,7 @@ void StudioServices::clearModulation(void* handle) {
     material.GetColorModulation(&red, &green, &blue);
     if (red != 1.0f || green != 1.0f || blue != 1.0f) material.ColorModulate(1.0f, 1.0f, 1.0f);
     if (material.GetAlphaModulation() != 1.0f) material.AlphaModulate(1.0f);
+    if (ready == &asked) asked.setPlainModulation();   // not a sub-rectangle's: its page can lose its variables without it
 }
 
 void StudioServices::beginPropPass() {
