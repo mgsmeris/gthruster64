@@ -1737,9 +1737,10 @@ public:
         const bool skyView = backBuffer && depth && !device->sceneFinished && IsSkyboxProjection(p.m[2][2], p.m[3][2], p.m[2][3]);
         if (sky.At() == SkyCoverage::Phase::Off && !InRun())
         {
+            if (!skyView && depth) sky.Dirtied(st.snap->zTest && st.snap->zWrite, st.snap->stencil != 0);
             if (!skyView || device->queries.Open()) return;
             UpdateTargets();        // what the targets need first comes before the hold
-            sky.Begin(device->frame, device->render.root.Get());
+            device->render.BeginSkyCoverage();
         }
         const Mesh* vertices = cur.mesh->vertexOverride ? cur.mesh->vertexOverride : cur.mesh;
         static const M4 identity = M4::Identity();
@@ -2182,7 +2183,7 @@ public:
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
         rc = ScaledRect(rc);
-        if (value) device->render.scaler.stencilUsed.store(true, std::memory_order_relaxed);
+        if (value) { device->render.scaler.stencilUsed.store(true, std::memory_order_relaxed); device->render.sky.Dirtied(false, true); }
         device->frame.List()->ClearDepthStencilView(targets.dsv, D3D12_CLEAR_FLAG_STENCIL, StockFarDepth, UINT8(value), 1, &rc);   // the depth value is not cleared
     }
     // the material system draws a quad that obeys the stencil state (as the reference does)
@@ -3481,7 +3482,7 @@ public:
         if (depth) f |= D3D12_CLEAR_FLAG_DEPTH;
         if (stencil) f |= D3D12_CLEAR_FLAG_STENCIL;
         if (f && targets.dsv.ptr) l->ClearDepthStencilView(targets.dsv, f, ToBufferDepth(StockFarDepth, IsReversedDepth(targets.dsvFormat)), 0, 1, &rc);
-        if (depth && wholeTarget && rtColor == SHADER_RENDERTARGET_BACKBUFFER && rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER) device->render.sky.DepthCleared();
+        if (wholeTarget && rtColor == SHADER_RENDERTARGET_BACKBUFFER && rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER) device->render.sky.Cleared(depth, stencil);
         if (g_traceFrame.load(std::memory_order_relaxed) == TraceOn && g_traceLines < TraceMaxLines)
         {
             g_traceLines++;
@@ -4113,7 +4114,7 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
         ComPtr<ID3D12GraphicsCommandList>* lists[Frame::MaxRunLists];
         SkyCoverage& sky = s_dev.render.sky;
         if (sky.At() == SkyCoverage::Phase::Off && std::any_of(recorders, recorders + keep, [](const Sa12Recorder* r) { return r->render.sky.SkyDrawn(); }))
-            sky.Begin(s_dev.frame, s_dev.render.root.Get());
+            s_dev.render.BeginSkyCoverage();
         const bool covering = sky.At() == SkyCoverage::Phase::Sky || sky.At() == SkyCoverage::Phase::Main;
         PassRecorder* marks[Frame::MaxRunLists];
         for (int i = 0; i < keep; i++)
@@ -4133,6 +4134,7 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
             s_dev.render.viewModelDepth = (std::max)(s_dev.render.viewModelDepth, fx.viewModelDepth);
             r.render.MergeCountsInto(s_dev.render);
             if (covering) sky.Adopt(r.render.sky);
+            else if (r.render.sky.Ended()) sky.Dirtied(true, true);
             lists[i] = std::addressof(r.list);      // ComPtr's own operator& would let the list go
             marks[i] = &r.render.runMarks;
         }

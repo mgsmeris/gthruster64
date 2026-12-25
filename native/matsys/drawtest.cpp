@@ -1846,6 +1846,10 @@ int main(int argc, char** argv) {
                                                   {"SMAA", nullptr, false, kSmaa, 100, Test::Twist::None, true},
                                                   {"4x multisampling", nullptr, false, kMsaa4x, 100, Test::Twist::None, true},
                                                   {"render scale 67", nullptr, false, 0, 67, Test::Twist::None, true},
+                                                  {"the map's sky first", nullptr, false, 0, 100, Test::Twist::SkyFaces, true},
+                                                  {"the map's sky first, 3 workers", parallel.get(), false, 0, 100, Test::Twist::SkyFaces, true},
+                                                  {"the map's sky first, 4x multisampling", nullptr, false, kMsaa4x, 100, Test::Twist::SkyFaces, true},
+                                                  {"the map's sky first, render scale 67", nullptr, false, 0, 67, Test::Twist::SkyFaces, true},
                                                   {"pixels counted in the skybox", nullptr, false, 0, 100, Test::Twist::CountedInSky, true},
                                                   {"pixels counted, render scale 67", nullptr, false, 0, 67, Test::Twist::CountedInSky, true},
                                                   {"pixels counted, 3 workers, 4x multisampling", parallel.get(), false, kMsaa4x, 100, Test::Twist::CountedInSky, true},
@@ -1896,7 +1900,7 @@ int main(int argc, char** argv) {
                               std::to_string(after.masked - before.masked));
                         if (c.masks) {
                             check(after.takenOut > before.takenOut, ("the depth-only panel is taken out of the cover" + label).c_str());
-                            check(shadedOn < shadedOff, ("fewer pixels of the skybox are shaded" + label).c_str());
+                            check(shadedOn < shadedOff / 2, ("less than half of the skybox's pixels are shaded" + label).c_str());
                         }
                     }
                     Sa12SampleGpuPasses(8, 64);

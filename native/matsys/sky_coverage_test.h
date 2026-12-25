@@ -53,7 +53,8 @@ struct Stats {
 class Test {
 public:
     // What a frame does between the skybox and the main view, or in them, that may end the hold.
-    enum class Twist { None, CountedInSky, StencilInSky, SkyOnly, NoClear };
+    // SkyFaces is the game's order: right after the clear it draws the map's sky brushes, depth only, all round and behind the world.
+    enum class Twist { None, SkyFaces, CountedInSky, StencilInSky, SkyOnly, NoClear };
     static constexpr int kFrames = 24;
     // The world's meshes reach the graphics card in the first frame, between its skybox and its main view: that ends the hold.
     static constexpr int kMaskedFrames = kFrames - 1;
@@ -77,6 +78,13 @@ public:
             worldMesh(context, parts_.wall, {{{{90, 200, -600}, {500, 140, -700}, {500, -60, -700}, {90, -60, -600}}},
                                              {{{-300, 200, -200}, {-300, 200, -400}, {-300, -60, -400}, {-300, -60, -200}}}}),
             worldMesh(context, parts_.wall, {{{{-60, 40, -120}, {-20, 40, -120}, {-20, -20, -120}, {-60, -20, -120}}}}),
+            // The sky brushes: a box about the whole map, seen from inside. The ground and the far wall reach out of it.
+            worldMesh(context, parts_.depthOnly, {{{{-800, 300, -650}, {800, 300, -650}, {800, -500, -650}, {-800, -500, -650}}},
+                                                  {{{800, 300, -650}, {800, 300, 800}, {800, -500, 800}, {800, -500, -650}}},
+                                                  {{{800, 300, 800}, {-800, 300, 800}, {-800, -500, 800}, {800, -500, 800}}},
+                                                  {{{-800, 300, 800}, {-800, 300, -650}, {-800, -500, -650}, {-800, -500, 800}}},
+                                                  {{{-800, 300, 800}, {800, 300, 800}, {800, 300, -650}, {-800, 300, -650}}},
+                                                  {{{-800, -500, -650}, {800, -500, -650}, {800, -500, 800}, {-800, -500, 800}}}}),
             propMesh(context),
         };
         const OcclusionQueryObjectHandle_t query = context.CreateOcclusionQueryObject();
@@ -112,9 +120,9 @@ private:
         std::vector<uint16_t> indices;
     };
     struct Meshes {
-        Drawn ground, house, fence, panel, far_, pane;
+        Drawn ground, house, fence, panel, far_, pane, skyFaces;
         IMesh* prop;
-        std::vector<IMesh*> all() const { return {ground.mesh, house.mesh, fence.mesh, panel.mesh, far_.mesh, pane.mesh, prop}; }
+        std::vector<IMesh*> all() const { return {ground.mesh, house.mesh, fence.mesh, panel.mesh, far_.mesh, pane.mesh, skyFaces.mesh, prop}; }
     };
 
     static g64ms::IMaterial* handle(Material& material) { return static_cast<g64ms::IMaterial*>(&material); }
@@ -203,7 +211,7 @@ private:
     void drawSky(QueuedRenderContext& context, const Meshes& meshes, int frame, Twist twist, OcclusionQueryObjectHandle_t query) const {
         context.ClearColor4ub(60, 90, 200, 255);
         setView(context, frame, 1.0f / 16.0f, 2.0, 1.732050807569 * 32768.0);
-        context.ClearBuffers(true, true, false);
+        context.ClearBuffers(true, true, true);
         drawWorld(context, parts_.wall, meshes.ground);
         if (twist == Twist::StencilInSky) context.SetStencilEnable(true);
         drawProps(context, meshes.prop, 180, 400.0f, 24.0f);
@@ -219,6 +227,7 @@ private:
     void drawMain(QueuedRenderContext& context, const Meshes& meshes, int frame, Twist twist) const {
         setView(context, frame, 1.0f, 4.0, 8000.0);
         if (twist != Twist::NoClear) context.ClearBuffers(false, true, false);
+        if (twist == Twist::SkyFaces) drawWorld(context, parts_.depthOnly, meshes.skyFaces);
         drawWorld(context, parts_.wall, meshes.ground);
         drawFaded(context, meshes.pane);
         drawWorld(context, parts_.wall, meshes.house);

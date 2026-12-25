@@ -1244,8 +1244,8 @@ private:
         const Snapshot& s = *st.snap;
         if (sky.At() != SkyCoverage::Phase::Main)
         {
-            sky.SkyDraw(st.coverage, s.alphaWrite != 0, b.stencil);
-            if ((st.coverage & CoverageCounted) && (st.coverage & CoverageSceneDepth)) NoteArea(false, st, vs, L, b, tt, dsf, samples, lists, n);
+            sky.SkyDraw(st.coverage, s.alphaWrite != 0, s.zTest && s.zWrite, b.stencil);
+            if ((st.coverage & CoverageCounted) && (st.coverage & CoverageSceneDepth)) NoteArea(SkyCoverage::Part::Uncover, st, vs, L, b, tt, dsf, samples, lists, n);
         }
         else NoteMainDraw(st, vs, ps, L, b, tt, targets, dsf, samples, lists, n);
         if (sky.Ended() && home == this) frame->EndHold(sky.Ended());
@@ -1260,18 +1260,19 @@ private:
         const bool covers = overwrites && !s.alphaTest && !s.alphaToCoverage && !b.stencil && s.zFunc == SHADER_DEPTHFUNC_NEAREROREQUAL
             && s.polyOffset == SHADER_POLYOFFSET_DISABLE && tt == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && !ps->info.writesDepth && !Discards(*ps);
         if (overwrites && !covers) return;      // leaves nothing of the skybox where it writes depth: no cover, and none lost
-        NoteArea(covers, st, vs, L, b, tt, dsf, samples, lists, n);
+        // where a writer that is no cover is nearest the skybox shows; its depth can be repeated unless its pixel shader makes it
+        const bool ownDepth = !ps || !ps->info.writesDepth;
+        NoteArea(covers ? SkyCoverage::Part::Cover : ownDepth ? SkyCoverage::Part::Depth : SkyCoverage::Part::Uncover, st, vs, L, b, tt, dsf, samples, lists, n);
     }
-    // Puts the draw's area on the front list: as cover, or to be taken out of it. The list binds no textures. What covers may be left
-    // out of it; what must be taken out may not.
-    void NoteArea(bool covers, const DrawState& st, const Compiled* vs, const Layout& L, const DrawBindings& b, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt,
+    // Puts the draw on the front list. The list binds no textures. What covers may be left out of it; the other parts may not.
+    void NoteArea(SkyCoverage::Part part, const DrawState& st, const Compiled* vs, const Layout& L, const DrawBindings& b, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt,
         DXGI_FORMAT dsf, UINT samples, const CPrimList* lists, int n)
     {
         const bool repeatable = !(b.samplers >> 16) && !sky.Full();
-        ID3D12PipelineState* pso = repeatable ? CoveragePipeline(*st.snap, vs, L, tt, st.cullCW, dsf, samples) : nullptr;
+        ID3D12PipelineState* pso = repeatable ? CoveragePipeline(part, *st.snap, vs, L, tt, st.cullCW, dsf, samples) : nullptr;
         if (!pso)
         {
-            if (!covers) sky.End(sky.Full() ? "enough draws" : "a draw that cannot be repeated");
+            if (part != SkyCoverage::Part::Cover) sky.End(sky.Full() ? "enough draws" : "a draw that cannot be repeated");
             return;
         }
         SkyCoverage::Draw d;
@@ -1279,31 +1280,37 @@ private:
         d.vertexRegisters = b.cb[0]; d.fixedRegisters = b.cb[2];
         memcpy(d.vb, b.vb, sizeof d.vb);
         d.ib = b.ib; d.viewport = b.viewport; d.scissor = b.scissor; d.topo = b.topo; d.indexed = b.indexed;
-        d.covers = covers;
-        sky.Add(d, b.dsv, IsReversedDepth(dsf), lists, n);
+        d.part = part;
+        sky.Add(d, b.dsv, dsf, samples, lists, n);
     }
     bool Discards(const Compiled& ps)
     {
         const auto at = sky.discards.find(ps.id);
         return at != sky.discards.end() ? at->second : sky.discards.emplace(ps.id, ShaderDiscards(ps.code)).first->second;
     }
-    // The draw's vertex shader over the same triangles, writing the viewport's depth whatever is there. Null until it is made.
-    ID3D12PipelineState* CoveragePipeline(const Snapshot& s, const Compiled* vs, const Layout& L, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW,
+    // The draw's vertex shader over the same triangles, without a pixel shader. For a Depth part it keeps the nearest depth, for a
+    // Cover it marks the samples that are not behind one, for an Uncover it writes the viewport's depth. Null until it is made.
+    ID3D12PipelineState* CoveragePipeline(SkyCoverage::Part part, const Snapshot& s, const Compiled* vs, const Layout& L, D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW,
         DXGI_FORMAT dsf, UINT samples)
     {
         InstancedPipelines& made = home->coveragePipelines;
         if (const uint64_t e = made.Epoch(); e != sky.pipelineEpoch) { sky.pipelines.clear(); sky.pipelineEpoch = e; }
-        const uint64_t key = Mix(Mix(vs->id, L.hash), uint64_t(tt) << 48 | uint64_t(cullCW) << 40 | uint64_t(s.cull != 0) << 32 | uint64_t(s.fill) << 24
-                                                          | uint64_t(samples) << 16 | uint64_t(dsf));
+        const uint64_t key = Mix(Mix(vs->id, L.hash), uint64_t(part) << 56 | uint64_t(tt) << 48 | uint64_t(cullCW) << 40 | uint64_t(s.cull != 0) << 32 | uint64_t(s.fill) << 24
+                                                          | uint64_t(samples) << 16 | uint64_t(s.polyOffset) << 8 | uint64_t(dsf));
         if (const auto at = sky.pipelines.find(key); at != sky.pipelines.end()) return at->second;
         ID3D12PipelineState* p = nullptr;
         InstancedPipelines::State state = made.Find(key, p);
         if (state == InstancedPipelines::State::Unknown)
         {
             Snapshot depthOnly = s;
-            depthOnly.zTest = depthOnly.zWrite = 1; depthOnly.zFunc = SHADER_DEPTHFUNC_ALWAYS;
-            depthOnly.colorWrite = depthOnly.alphaWrite = depthOnly.blend = depthOnly.alphaTest = depthOnly.alphaToCoverage = depthOnly.stencil = 0;
-            depthOnly.polyOffset = SHADER_POLYOFFSET_DISABLE;
+            depthOnly.zTest = 1; depthOnly.zWrite = part != SkyCoverage::Part::Cover;
+            depthOnly.zFunc = part == SkyCoverage::Part::Uncover ? SHADER_DEPTHFUNC_ALWAYS : SHADER_DEPTHFUNC_NEAREROREQUAL;
+            depthOnly.colorWrite = depthOnly.alphaWrite = depthOnly.blend = depthOnly.alphaTest = depthOnly.alphaToCoverage = 0;
+            if (part != SkyCoverage::Part::Depth) depthOnly.polyOffset = SHADER_POLYOFFSET_DISABLE;
+            depthOnly.stencil = part == SkyCoverage::Part::Cover;
+            depthOnly.stencilFunc = SHADER_STENCILFUNC_ALWAYS;
+            depthOnly.stencilFail = depthOnly.stencilZFail = SHADER_STENCILOP_KEEP; depthOnly.stencilPass = SHADER_STENCILOP_SET_TO_REFERENCE;
+            depthOnly.stencilMask = depthOnly.stencilWriteMask = 0xFF;
             InstancedPipelines::Job job;
             job.key = key;
             Describe(job.desc, root.Get(), depthOnly, vs, nullptr, L.il, L.nil, tt, cullCW, nullptr, 0, dsf, samples);
@@ -1579,6 +1586,7 @@ public:
 private:
     ComPtr<ID3D12RootSignature> blitRoot;
     std::vector<uint8_t> blitVs, blitPs;
+    static constexpr UINT BlitConstants = 8;
     std::unordered_map<int, ComPtr<ID3D12PipelineState>> blitPsos;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeRoot = nullptr;
     ComPtr<ID3D12Resource> readback;
@@ -1617,7 +1625,7 @@ private:
         blitPs.assign(static_cast<uint8_t*>(b->GetBufferPointer()), static_cast<uint8_t*>(b->GetBufferPointer()) + b->GetBufferSize()); b->Release();
         D3D12_DESCRIPTOR_RANGE range{ D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
         D3D12_ROOT_PARAMETER rp[2]{};
-        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants = { 0, 0, 8 }; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants = { 0, 0, BlitConstants }; rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[1].DescriptorTable = { 1, &range }; rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_STATIC_SAMPLER_DESC st[2]{};
         for (int i = 0; i < 2; i++)
@@ -1807,6 +1815,12 @@ public:
         d.DSVFormat = dsf;
         if (dsf == DXGI_FORMAT_UNKNOWN) { ds.DepthEnable = FALSE; ds.StencilEnable = FALSE; }
         d.SampleDesc.Count = samples;
+    }
+    // The skybox's first draw was seen: the frame is held from here on (sky_coverage.h).
+    void BeginSkyCoverage()
+    {
+        const bool triangle = blitRoot || MakeBlit();
+        sky.Begin(*frame, root.Get(), { triangle ? blitRoot.Get() : nullptr, &blitVs, BlitConstants });
     }
     // The blit's shaders and its pipelines for the usual targets, ahead of the first copy.
     void PrepareBlits()
