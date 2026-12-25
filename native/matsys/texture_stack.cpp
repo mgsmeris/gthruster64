@@ -101,6 +101,7 @@ ITexture* TextureStack::createRenderTarget(const char* name, const char* group, 
 void TextureStack::onBackBufferResized(int width, int height) { impl_->system->onBackBufferResized(width, height); }
 
 void TextureStack::setPicmip(int picmip) { impl_->system->setPicmip(picmip); }
+void TextureStack::setFiltering(bool trilinear, int anisotropicLevel) { impl_->services->setFiltering({trilinear, anisotropicLevel}); }
 bool TextureStack::replacementsReady() const { return impl_->system->replacementsReady(); }
 void TextureStack::applyReplacements() { impl_->system->applyReplacements(); }
 

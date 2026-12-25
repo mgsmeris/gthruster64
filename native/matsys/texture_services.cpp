@@ -18,11 +18,27 @@ constexpr uint32_t kTextureFlagTrilinear = 0x2;
 constexpr uint32_t kTextureFlagAnisotropic = 0x10;
 constexpr const char* kCubeMapGroup = "CubeMap textures";
 
-// The sampler state the game's textures get from their flags (ITextureInternal::SetFilteringAndClampingMode).
-Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTexture& gpu) {
+// The sampler a texture gets from its flags and the game's Filtering Mode (stock 0x40EA0 for the filters).
+Sa12ImportSampler importSampler(uint32_t flags, bool hasMips, const TextureFiltering& filtering) {
+    Sa12ImportSampler sampler = {kFilterLinear, kFilterLinear, {}};
+    const bool mipped = hasMips && !(flags & g64tex::VtfFlag::NoMip);
+    if (flags & g64tex::VtfFlag::PointSample) {
+        sampler.minFilter = mipped ? kFilterNearestMipNearest : kFilterNearest;
+        sampler.magFilter = kFilterNearest;
+    } else if (mipped && (filtering.anisotropicLevel > 1 || (flags & kTextureFlagAnisotropic))) {
+        sampler.minFilter = sampler.magFilter = kFilterAnisotropic;
+    } else if (mipped) {
+        sampler.minFilter = filtering.trilinear || (flags & kTextureFlagTrilinear) ? kFilterLinearMipLinear : kFilterLinearMipNearest;
+    }
+    sampler.wrap[0] = (flags & g64tex::VtfFlag::ClampS) ? kWrapClamp : kWrapRepeat;
+    sampler.wrap[1] = (flags & g64tex::VtfFlag::ClampT) ? kWrapClamp : kWrapRepeat;
+    sampler.wrap[2] = (flags & g64tex::VtfFlag::ClampU) ? kWrapClamp : kWrapRepeat;
+    return sampler;
+}
+
+Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTexture& gpu, const TextureFiltering& filtering) {
     const g64tex::TextureProps& props = texture.props();
     const uint32_t flags = props.flags;
-    const bool mipped = gpu.desc().mips > 1 && !(flags & g64tex::VtfFlag::NoMip);
 
     Sa12ImportInfo info = {};
     info.width = static_cast<int>(gpu.desc().width);
@@ -32,14 +48,7 @@ Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTextu
     info.cube = gpu.desc().cube;
     info.volume = gpu.desc().depth > 1;
     info.imageFormat = static_cast<int>(props.format);
-    if (flags & g64tex::VtfFlag::PointSample) {
-        info.minFilter = info.magFilter = mipped ? kFilterNearestMipNearest : kFilterNearest;
-    } else {
-        info.magFilter = kFilterLinear;
-        if (!mipped) info.minFilter = kFilterLinear;
-        else if (flags & kTextureFlagAnisotropic) info.minFilter = kFilterAnisotropic;
-        else info.minFilter = (flags & kTextureFlagTrilinear) ? kFilterLinearMipLinear : kFilterLinearMipNearest;
-    }
+    info.sampler = importSampler(flags, gpu.desc().mips > 1, filtering);
     info.srvFormat = static_cast<int>(gpu.desc().format.view);
     if (gpu.desc().depthStencil) {
         info.target = Sa12Depth;
@@ -49,9 +58,6 @@ Sa12ImportInfo importInfo(const g64tex::Texture& texture, const g64tex::GpuTextu
         info.rtvFormat = static_cast<int>(gpu.desc().format.view);
         info.rtvSrgbFormat = static_cast<int>(gpu.desc().format.viewSrgb != DXGI_FORMAT_UNKNOWN ? gpu.desc().format.viewSrgb : gpu.desc().format.view);
     }
-    info.wrap[0] = (flags & g64tex::VtfFlag::ClampS) ? kWrapClamp : kWrapRepeat;
-    info.wrap[1] = (flags & g64tex::VtfFlag::ClampT) ? kWrapClamp : kWrapRepeat;
-    info.wrap[2] = (flags & g64tex::VtfFlag::ClampU) ? kWrapClamp : kWrapRepeat;
     return info;
 }
 
@@ -285,13 +291,13 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
         // A texture can change kind under its handle: a failed lookup by name becomes the render target of that name when the game
         // makes it (TextureSystem::createRenderTarget). sa12 makes target views only for a handle imported as a target, and keeps a
         // handle's formats on a retarget, so such a change gets a new handle.
-        const Sa12ImportInfo info = importInfo(source, *view.gpu);
+        const Sa12ImportInfo info = importInfo(source, *view.gpu, filtering_);
         if (!binding.handle || info.target != binding.target || info.srvFormat != binding.srvFormat || info.rtvFormat != binding.rtvFormat ||
             info.rtvSrgbFormat != binding.rtvSrgbFormat || info.dsvFormat != binding.dsvFormat) {
             if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
             binding.handle = 0;
             if (!importView(source, view, binding)) return 0;
-        } else if (!retargetView(view, binding)) {
+        } else if (!retargetView(source, view, binding)) {
             return 0;
         }
     }
@@ -300,14 +306,16 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
 }
 
 bool StreamingTextureServices::importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding) {
-    const Sa12ImportInfo info = importInfo(texture, *view.gpu);
+    const Sa12ImportInfo info = importInfo(texture, *view.gpu, filtering_);
     Sa12ImportedViews views = {};
     binding.handle = Sa12ImportTexture(view.gpu->resource(), &info, &views);
     if (!binding.handle) return false;
     writeViews(*view.gpu, view.firstMip, views);
+    clearTarget(*view.gpu, binding.handle);
     binding.gpu = view.gpu;
     binding.firstMip = view.firstMip;
     binding.version = view.version;
+    binding.mipped = info.mips > 1;
     binding.target = info.target;
     binding.srvFormat = info.srvFormat;
     binding.rtvFormat = info.rtvFormat;
@@ -317,15 +325,25 @@ bool StreamingTextureServices::importView(g64tex::Texture& texture, const g64tex
     return true;
 }
 
-bool StreamingTextureServices::retargetView(const g64tex::TextureView& view, Binding& binding) {
+bool StreamingTextureServices::retargetView(const g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding) {
     Sa12ImportedViews views = {};
     if (!Sa12RetargetTexture(binding.handle, view.gpu->resource(), &views)) return false;
     writeViews(*view.gpu, view.firstMip, views);
+    clearTarget(*view.gpu, binding.handle);   // a target comes here only with a new resource, after a resize
+    binding.mipped = view.gpu->desc().mips > 1;
+    applySampler(texture, binding);   // it may have been made for a stand-in, before the texture's header was read
     binding.gpu = view.gpu;
     binding.firstMip = view.firstMip;
     binding.version = view.version;
     ++retargets_;
     return true;
+}
+
+// As stock does when it has made one (0x3FFB8). Water that reads a refraction target nothing has drawn into takes its depth from the
+// alpha: 1 is deep water, all fog.
+void StreamingTextureServices::clearTarget(const g64tex::GpuTexture& gpu, intptr_t handle) {
+    constexpr float kOpaqueBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (gpu.desc().renderTarget) Sa12ClearImportedTarget(handle, kOpaqueBlack);
 }
 
 void StreamingTextureServices::writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const {
@@ -338,6 +356,18 @@ void StreamingTextureServices::writeViews(const g64tex::GpuTexture& gpu, uint32_
         gpu.writeRtv(device, views.rtvLinear, 0, false);
         gpu.writeRtv(device, views.rtvSrgb, 0, true);
     }
+}
+
+void StreamingTextureServices::setFiltering(const TextureFiltering& filtering) {
+    filtering_ = filtering;
+    for (const auto& [texture, frames] : bindings_)
+        for (const auto& [frame, binding] : frames)
+            if (binding.handle && binding.target != Sa12NullColour) applySampler(*texture, binding);
+}
+
+void StreamingTextureServices::applySampler(const g64tex::Texture& texture, const Binding& binding) const {
+    const Sa12ImportSampler sampler = importSampler(texture.props().flags, binding.mipped, filtering_);
+    Sa12SetImportedSampler(binding.handle, &sampler);
 }
 
 void StreamingTextureServices::releaseUnusedHandles() {

@@ -117,4 +117,8 @@ VtfError ReadVtfLowRes(const ByteSource& source, const VtfInfo& info, std::vecto
 // The data of a resource: inline values as their 4 bytes, others as the bytes after the length word.
 VtfError ReadVtfResource(const ByteSource& source, const VtfInfo& info, uint32_t tag, std::vector<uint8_t>& out);
 
+// The mips the game gives a texture of this size and these flags (stock 0x3C634): the chain ends where the smaller side is 32
+// texels, unless the flags ask for all mips or none.
+int GameMipCount(uint32_t width, uint32_t height, uint32_t depth, uint32_t flags);
+
 }   // namespace g64tex

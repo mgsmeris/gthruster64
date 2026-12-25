@@ -4755,6 +4755,18 @@ extern "C" bool Sa12RetargetTexture(intptr_t handle, ID3D12Resource* resource, S
     sa12::s_api.texVersion++;
     return true;
 }
+extern "C" void Sa12SetImportedSampler(intptr_t handle, const Sa12ImportSampler* sampler)
+{
+    sa12::Texture* t = sa12::s_dev.tex.Get(handle);
+    if (!t) return;
+    sa12::Textures::SetImportedSampler(*t, *sampler);
+    sa12::s_api.texVersion++;
+}
+extern "C" void Sa12ClearImportedTarget(intptr_t handle, const float rgba[4])
+{
+    sa12::Texture* t = sa12::s_dev.tex.Get(handle);
+    if (t && t->imported && t->renderTarget && t->res) sa12::s_dev.tex.Clear(sa12::s_dev.frame.List(), *t, rgba);
+}
 extern "C" void Sa12ReleaseImportedTexture(intptr_t handle) { sa12::s_api.DeleteTexture(handle); }
 
 // The stub counters, for the log and the self-test.

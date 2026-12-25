@@ -49,6 +49,8 @@ public:
     void onBackBufferResized(int width, int height);
     // A new texture detail: the loaded textures it changes are read again in the background (TextureSystem::setPicmip).
     void setPicmip(int picmip);
+    // The game's Filtering Mode, with the render thread idle (StreamingTextureServices::setFiltering).
+    void setFiltering(bool trilinear, int anisotropicLevel);
     // True when the textures read again for a new picmip are all ready to take their place.
     bool replacementsReady() const;
     // Puts them in place. Only with the render thread idle and the material load jobs paused (MaterialLoader::pause): both read

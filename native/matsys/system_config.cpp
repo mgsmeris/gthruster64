@@ -217,6 +217,8 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
     const MaterialLock_t lock = Lock();
     if (reloadTextures) {
         live()->textures().setPicmip(config.skipMipLevels);
+        live()->textures().setFiltering(config.ForceTrilinear(), config.m_nForceAnisotropicLevel);
+        api_->SetAnisotropicLevel(config.m_nForceAnisotropicLevel);
         ReloadTextures();
     }
     if (forceUpdate || rebuildAtOnce) {

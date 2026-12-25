@@ -64,6 +64,7 @@ extern "C" void Sa12SetGameRoot(const wchar_t* root);
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 extern "C" void Sa12SetInstancing(bool on);
+extern "C" bool Sa12SamplerOf(intptr_t handle, D3D12_SAMPLER_DESC* out);
 extern "C" uint64_t Sa12UploadBlocksMade();
 extern "C" void Sa12GroupDraws(bool on);
 extern "C" void Sa12GroupTotals(sa12::GroupTotals* out);
@@ -555,6 +556,34 @@ int main(int argc, char** argv) {
     check(translucentMismatch == 0, "Material::IsTranslucent agrees with sa12's IsTranslucent over every snapshot, the alpha and $translucent", std::to_string(translucentMismatch) + " differ");
     check(validationErrors == 0, "D3D12 validation layer: no errors", validationErrors ? first : "");
     check(stack->imports() > 0, "textures reached the shader API as imported resources");
+    {
+        g64ms::TextureServices& textures = stack->services();
+        g64ms::ITexture* wall = textures.load("brick/brickwall001a", "World textures", 0);
+        check(stack->settle(60000), "a wall texture loaded");
+        const auto filterWith = [&](bool trilinear, int anisotropicLevel) {
+            const intptr_t handle = textures.apiHandle(wall, 0, 0);
+            stack->setFiltering(trilinear, anisotropicLevel);
+            api->SetAnisotropicLevel(anisotropicLevel);
+            D3D12_SAMPLER_DESC sampler = {};
+            return Sa12SamplerOf(handle, &sampler) ? sampler.Filter : D3D12_FILTER_MIN_MAG_MIP_POINT;
+        };
+        check(filterWith(false, 1) == D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT && filterWith(false, 8) == D3D12_FILTER_ANISOTROPIC &&
+                  filterWith(true, 1) == D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+              "a loaded texture follows the game's filtering mode");
+        textures.release(wall);
+
+        g64ms::RenderTargetRequest request;
+        request.width = request.height = 64;
+        g64ms::ITexture* target = stack->createRenderTarget("_rt_drawtest_fresh", "RenderTargets", request);
+        std::vector<uint8_t> fresh(64 * 64 * 4);
+        context.setRenderTarget(textures.apiHandle(target, 0, 0), 0);
+        context.readPixels(0, 0, 64, 64, fresh.data());
+        context.setRenderTarget(colorTarget, depthTarget);
+        bool opaqueBlack = true;
+        for (size_t i = 0; i < fresh.size(); ++i) opaqueBlack &= fresh[i] == (i % 4 == 3 ? 255 : 0);
+        check(opaqueBlack, "a render target nothing has drawn into is opaque black");
+        textures.release(target);
+    }
 
     // 5. what the render target holds, against what the files say
     const auto cellMean = [&](const std::vector<uint8_t>& pixels, size_t index, int firstColumn, int columns, double mean[3]) {
@@ -1907,7 +1936,8 @@ int main(int argc, char** argv) {
                     const size_t stand = Test::kStandFrames - 1, turn = stand + Test::kTurnFrames, move = turn + Test::kMoveFrames;
                     std::printf("  %s: %d props; standing %llu draw calls with models, %llu with pictures (%d pictures)\n", c.name, Test::kProps,
                                 static_cast<unsigned long long>(reference[stand].drawCalls), static_cast<unsigned long long>(pictures[stand].drawCalls), pictures[stand].pictures);
-                    constexpr double kLargestDifference = 8.0, kLargestDrift = 2.5;
+                    // The models' textures have no mips below 32 texels, so a far model has a grain that its picture averages out.
+                    constexpr double kLargestDifference = 10.0, kLargestDrift = 2.5;
                     for (size_t f : {stand, turn, turn + 1, move}) {
                         const farimpostortest::Picture p = Test::compare(wall[f], reference[f], pictures[f]);
                         const std::string at = "frame " + std::to_string(f) + label;
@@ -1971,7 +2001,7 @@ int main(int argc, char** argv) {
                 for (const size_t f : {size_t(Test::kStandFrames - 1), size_t(Test::kStandFrames + Test::kTurnFrames - 1), models.size() - 1}) {
                     const farimpostortest::Picture p = Test::compare(walls[f], models[f], pictures[f]);
                     std::printf("    frame %zu: %d pictures, mean difference %.2f of 255, colour drift %.2f, coverage %.3f\n", f, pictures[f].pictures, p.meanDifference, p.colourDrift, p.coverage);
-                    check(p.meanDifference <= 8.0 && p.colourDrift <= 2.5 && std::fabs(p.coverage - 1.0) <= 0.04, "the pictures look like the models in a small scene");
+                    check(p.meanDifference <= 10.0 && p.colourDrift <= 2.5 && std::fabs(p.coverage - 1.0) <= 0.04, "the pictures look like the models in a small scene");
                 }
                 Sa12SetInstancing(false);
                 Sa12SetRenderScale(100);

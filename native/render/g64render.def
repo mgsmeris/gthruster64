@@ -50,6 +50,8 @@ EXPORTS
     Sa12RetireFences
     Sa12ReversedDepth
     Sa12RunOcclusion
+    Sa12SetImportedSampler
+    Sa12ClearImportedTarget
     Sa12RunTonemap
     Sa12SamplerOf
     Sa12SceneEffectStats

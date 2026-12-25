@@ -1074,6 +1074,9 @@ void testCorpusTextures(Gpu& gpu, Corpus& corpus) {
 // Streaming behaviour: a small budget spreads a texture's mips over several frames, picmip drops the top mips.
 void testStreaming(Gpu& gpu) {
     std::printf("\n[G] streaming order, budget and picmip\n");
+    check(GameMipCount(256, 256, 1, 0) == 4 && GameMipCount(2048, 256, 1, 0) == 4 && GameMipCount(32, 512, 1, 0) == 1 &&
+              GameMipCount(256, 256, 1, VtfFlag::AllMips) == 9 && GameMipCount(256, 256, 1, VtfFlag::NoMip) == 1,
+          "mip chains end at 32 texels, as the game's");
     SyntheticSpec spec;
     spec.format = ImageFormat::Bgra8888;
     spec.width = spec.height = 512;

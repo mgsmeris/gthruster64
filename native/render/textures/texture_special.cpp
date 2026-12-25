@@ -177,7 +177,7 @@ Texture* TextureSystem::createProcedural(std::string_view name, std::string_view
     props.mappingHeight = props.actualHeight = height;
     props.flags = flags | VtfFlag::Procedural;
     props.format = format;
-    props.mips = (flags & VtfFlag::NoMip) ? 1 : static_cast<uint32_t>(FullMipCount(width, height, 1));
+    props.mips = static_cast<uint32_t>(GameMipCount(width, height, 1, flags));
     GpuTextureDesc desc;
     desc.width = width;
     desc.height = height;

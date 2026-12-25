@@ -255,4 +255,13 @@ VtfError ReadVtfResource(const ByteSource& source, const VtfInfo& info, uint32_t
     return source.readAt(uint64_t{entry->value} + sizeof length, out.data(), length) == length ? VtfError::None : VtfError::ReadFailed;
 }
 
+int GameMipCount(uint32_t width, uint32_t height, uint32_t depth, uint32_t flags) {
+    if (flags & VtfFlag::NoMip) return 1;
+    if (flags & VtfFlag::AllMips) return FullMipCount(width, height, depth);
+    constexpr uint32_t kSmallestSide = 32;
+    int count = 1;
+    for (uint32_t smaller = std::min(width, height); smaller > kSmallestSide; smaller >>= 1) count++;
+    return count;
+}
+
 }   // namespace g64tex

@@ -602,8 +602,7 @@ public:
         t->format = ImageFormat(info.imageFormat);
         const DxFormat own = FormatOf(t->format);       // the layout of its pixels, which the copies read (the views are the caller's)
         t->dx.res = own.res; t->dx.bytes = own.bytes; t->dx.block = own.block;
-        t->sampler.minFilter = info.minFilter; t->sampler.magFilter = info.magFilter;
-        for (int axis = 0; axis < 3; axis++) t->sampler.wrap[axis] = info.wrap[axis];
+        SetImportedSampler(*t, info.sampler);
         views = {};
         if (info.target == Sa12NullColour)
         {
@@ -637,6 +636,16 @@ public:
         }
         transitions++;
         return Insert(std::move(t));
+    }
+    void Clear(ID3D12GraphicsCommandList* l, Texture& t, const float rgba[4])
+    {
+        To(l, t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        l->ClearRenderTargetView(rtvs.At(t.rtv), rgba, 0, nullptr);
+    }
+    static void SetImportedSampler(Texture& t, const Sa12ImportSampler& sampler)
+    {
+        t.sampler.minFilter = sampler.minFilter; t.sampler.magFilter = sampler.magFilter;
+        for (int axis = 0; axis < 3; axis++) t.sampler.wrap[axis] = sampler.wrap[axis];
     }
     bool Retarget(ShaderAPITextureHandle_t h, ID3D12Resource* resource, Sa12ImportedViews& views)
     {

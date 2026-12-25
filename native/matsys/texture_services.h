@@ -11,6 +11,12 @@
 
 namespace g64ms {
 
+// The game's Filtering Mode (mat_trilinear, mat_forceaniso); at first as in a new MaterialSystem_Config_t.
+struct TextureFiltering {
+    bool trilinear = true;
+    int anisotropicLevel = 1;
+};
+
 // load, loadCubeMap, awaitHeader, retain and release may be called from any thread. The rest is used by one thread at a time:
 // the thread that binds textures.
 class StreamingTextureServices final : public TextureServices {
@@ -36,6 +42,9 @@ public:
     // The game's ITexture for a library texture, made on first use; it lives as long as the texture.
     ITexture* wrap(g64tex::Texture* texture);
 
+    // The filtering of every mipped texture, from now on and of the handles made so far. With the render thread idle.
+    void setFiltering(const TextureFiltering& filtering);
+
     // Deletes the shader API handles of textures that only this object still references, and drops that reference.
     void releaseUnusedHandles();
     size_t textureCount() const { return bindings_.size(); }
@@ -53,6 +62,7 @@ private:
         uint32_t version = 0;
         // What sa12 made the handle for (Sa12ImportInfo): a retarget keeps them, so a change of either imports anew.
         uint8_t target = 0;
+        bool mipped = false;
         bool ahead = false;     // made by makeBindings, and nothing has drawn with it since
         int srvFormat = 0, rtvFormat = 0, rtvSrgbFormat = 0, dsvFormat = 0;
     };
@@ -72,7 +82,10 @@ private:
     ShaderApiTextureHandle bindNullTarget(g64tex::Texture& source, uint32_t version);
     void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
-    bool retargetView(const g64tex::TextureView& view, Binding& binding);
+    bool retargetView(const g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
+    void applySampler(const g64tex::Texture& texture, const Binding& binding) const;
+    // A colour target starts opaque black.
+    static void clearTarget(const g64tex::GpuTexture& gpu, intptr_t handle);
     void writeViews(const g64tex::GpuTexture& gpu, uint32_t firstMip, const Sa12ImportedViews& views) const;
     void markBound(g64tex::Texture& texture);
     // Marks `texture` bound in `frame` for the streaming (DrawRunThread::Deferred on a worker).
@@ -91,6 +104,7 @@ private:
     void forgetBindings() { ++bindingGeneration_; }
 
     g64tex::TextureSystem& system_;
+    TextureFiltering filtering_;
     std::map<g64tex::Texture*, FrameBindings> bindings_;
     // Render thread, as the maps: the bindings looked up last, direct-mapped by texture and frame key. A draw binds a handful of
     // textures, most of them bound by the draws before it, and the two map lookups cost more than the rest of the bind.

@@ -271,10 +271,13 @@ uint32_t TextureSystem::chooseBaseMip(const VtfInfo& info) const {
 }
 
 bool TextureSystem::createFileResources(Texture& texture) {
-    const VtfInfo& info = texture.info_;
+    VtfInfo& info = texture.info_;
     GpuFormat plan;
     if (!PlanGpuFormat(info.format, plan)) return false;
     const uint32_t base = chooseBaseMip(info);
+    const int kept = GameMipCount(MipDimension(info.width, static_cast<int>(base)), MipDimension(info.height, static_cast<int>(base)),
+                                  MipDimension(info.depth, static_cast<int>(base)), info.flags);
+    info.mips = std::min(info.mips, base + static_cast<uint32_t>(kept));   // the smaller ones of the file are not read
     GpuTextureDesc desc;
     desc.width = MipDimension(info.width, static_cast<int>(base));
     desc.height = MipDimension(info.height, static_cast<int>(base));
