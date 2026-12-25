@@ -308,8 +308,9 @@ IMaterial* MaterialSystem::FindMaterial(char const* materialName, const char* te
     return backend_ ? backend_->materials().find(materialName, textureGroupName ? textureGroupName : "", complain) : nullptr;
 }
 
-IMaterial* MaterialSystem::FindMaterialEx(char const* materialName, const char* textureGroupName, int, bool complain, const char* complainPrefix) {
-    return FindMaterial(materialName, textureGroupName, complain, complainPrefix);
+IMaterial* MaterialSystem::FindMaterialEx(char const* materialName, const char* textureGroupName, int context, bool complain, const char*) {
+    constexpr int kOnAModel = 1;
+    return backend_ ? backend_->materials().find(materialName, textureGroupName ? textureGroupName : "", complain, G64_LOAD, context == kOnAModel) : nullptr;
 }
 
 bool MaterialSystem::IsMaterialLoaded(char const* materialName) { return backend_ && backend_->materials().isLoaded(materialName); }

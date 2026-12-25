@@ -55,6 +55,8 @@ public:
 
     // Takes the final (patch-expanded) document and builds the vars. False when no shader can be found.
     bool setSource(std::unique_ptr<VmtDoc> source);
+    // The first reading leaves $ignorez out; a refresh reads it, as in stock (0x10AB1, 0x10F03).
+    void readForModel() { onModel_ = true; }
 
     // ---- streaming (material_loader.h, docs/materialsystem-rewrite.md section 16)
     // A material the dictionary makes for a file in streaming mode starts unread: its load job reads and parses the .vmt, builds the
@@ -330,6 +332,7 @@ private:
     bool buildVars();
     // The keys of one section as vars. `over`: those of the shader's own section, read before the root's, which then keep to themselves.
     struct KeysRead {
+        std::string firstText;               // the text of the first key read
         uint32_t flags = 0, overFlags = 0;   // flags set by the root's keys and by the section's
         std::vector<uint8_t> defined, over;  // by var: a key set it; the section's did
     };
@@ -411,6 +414,7 @@ private:
     bool failed_ = false;           // the file named by an unread material could not be read
     enum class Declared : uint8_t { Unknown, None, Proxies };
     std::atomic<Declared> declared_{Declared::Unknown};   // declaresProxies_ for a thread that does not wait for the job
+    bool onModel_ = false;
     std::optional<uint32_t> translucentAt_;               // the change id translucentOpaque_ was found at
     bool translucentOpaque_ = false;                      // whether the material is translucent at full $alpha
     bool declaresProxies_ = false;  // the .vmt has a "Proxies" block (HasProxy answers before the proxies are made)

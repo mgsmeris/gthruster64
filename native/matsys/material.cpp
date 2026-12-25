@@ -56,6 +56,12 @@ constexpr float kPageInsetTexels = 1.0f;
 
 bool equalsNoCase(std::string_view a, std::string_view b) { return VmtDoc::equalsIgnoreCase(a, b); }
 
+bool containsNoCase(std::string_view text, std::string_view part) {
+    for (size_t at = 0; at + part.size() <= text.size(); ++at)
+        if (equalsNoCase(text.substr(at, part.size()), part)) return true;
+    return false;
+}
+
 // "$Pos" and "$Size" are read as stock does, sscanf("%f %f"): a missing second number leaves that coordinate as it was.
 void readFloatPair(std::string_view text, float* pair) {
     std::sscanf(std::string(text).c_str(), "%f %f", &pair[0], &pair[1]);
@@ -326,17 +332,36 @@ uint32_t Material::shaderSection(std::string_view shader) const {
     return VmtDoc::kNone;
 }
 
+// A key's value as KeyValues::GetString gives it.
+static std::string textOf(const VmtNode& node) {
+    char text[64];
+    if (node.type == VmtType::Int) std::snprintf(text, sizeof text, "%d", node.intValue);
+    else if (node.type == VmtType::Float) std::snprintf(text, sizeof text, "%f", node.floatValue);
+    else return std::string(node.text);
+    return text;
+}
+
 // Stock 0x10940.
 void Material::readKeys(uint32_t section, bool over, KeysRead& read) {
     const size_t params = shaderDef_->params.size();
     // Stock asks for the text of the first key it reads (0x10A7A), and the key keeps it: a number there, "$abovewater" "1", makes a
     // variable of type string.
     if (const uint32_t first = source_->firstChild(section); first != VmtDoc::kNone && (over || shaderSection_ == VmtDoc::kNone))
+    {
+        read.firstText = textOf(source_->node(first));
         if (std::find(textNodes_.begin(), textNodes_.end(), first) == textNodes_.end()) textNodes_.push_back(first);
+    }
     for (uint32_t child = source_->firstChild(section); child != VmtDoc::kNone; child = source_->next(child)) {
         const VmtNode& node = source_->node(child);
         std::string_view key = node.key;
         const size_t question = key.rfind('?');
+        if (onModel_) {
+            const std::string name(key.substr(question == std::string_view::npos ? 0 : question + 1));
+            if (containsNoCase(name, "$ignorez")) {
+                Warn("Ignoring material flag '%s' on material '%s'.\n", name.c_str(), read.firstText.c_str());
+                continue;
+            }
+        }
         const bool conditional = question != std::string_view::npos && question != 0;
         if (conditional && conditionRejects(key.substr(0, question), dict_.conditions())) continue;
         if (question != std::string_view::npos) key.remove_prefix(question + 1);
@@ -373,12 +398,8 @@ void Material::readKeys(uint32_t section, bool over, KeysRead& read) {
             continue;
         }
         std::unique_ptr<MaterialVar> var = MaterialVar::FromVmtNode(*source_, child, nullptr);
-        if (var && std::find(textNodes_.begin(), textNodes_.end(), child) != textNodes_.end()) {
-            char text[64];
-            if (node.type == VmtType::Int) std::snprintf(text, sizeof text, "%d", node.intValue);
-            else if (node.type == VmtType::Float) std::snprintf(text, sizeof text, "%f", node.floatValue);
-            if (node.type == VmtType::Int || node.type == VmtType::Float) var->SetStringValue(text);
-        }
+        if (var && (node.type == VmtType::Int || node.type == VmtType::Float) && std::find(textNodes_.begin(), textNodes_.end(), child) != textNodes_.end())
+            var->SetStringValue(textOf(node).c_str());
         if (!var) continue;
         if (!known && vars_.size() >= kMaxVars) {
             Warn("%s got too many parameters! %zu\n", name_.c_str(), vars_.size() + 1);
@@ -821,6 +842,7 @@ void Material::Uncache(bool preserveVars) {
     proxiesBuilt_ = false;
     // As stock (0x1240F): a material told to keep them has its vars for as long as anything holds it.
     if (!preserveVars && !(keepVars_ && GetReferenceCount() > 0)) {
+        onModel_ = false;
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
         releasePublishedVars();
         closeBlockPool();

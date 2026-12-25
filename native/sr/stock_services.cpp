@@ -23,6 +23,7 @@ constexpr char kGlintMaterialName[] = "___glintbuildmaterial";
 constexpr char kGlintShader[] = "EyeGlint";
 constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
 constexpr char kModelTextureGroup[] = "Model textures";
+constexpr int kOnAModel = 1;   // FindMaterialEx's context for a model's material (stock studiorender 0x624F6, 0x62570)
 constexpr char kDecalTextureGroup[] = "Decal textures";
 constexpr char kModelMaterialVar[] = "$modelmaterial";
 constexpr char kClientShaderVar[] = "$clientShader";
@@ -339,7 +340,7 @@ static bool translucentAtFullAlpha(IMaterial& material) {
 
 MaterialInfo StockMaterials::findMaterial(const char* path) {
     MaterialInfo info;
-    IMaterial* material = system_.FindMaterial(path, kModelTextureGroup, false, nullptr);
+    IMaterial* material = system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, false, nullptr);
     info.material = material;
     if (!material) {
         info.isError = true;
@@ -369,7 +370,7 @@ MaterialInfo StockMaterials::findMaterial(const char* path) {
 }
 
 void StockMaterials::reportMissing(const char* path, const char* prefix) {
-    system_.FindMaterial(path, kModelTextureGroup, true, prefix);
+    system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, true, prefix);
 }
 
 void* StockMaterials::modelMaterialOf(void* decalMaterial) {

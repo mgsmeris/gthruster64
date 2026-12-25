@@ -34,7 +34,7 @@ public:
             if (auto archive = g64fs::VpkArchive::mount(pack, error)) collect(*archive, "materials", files);
         }
         constexpr std::string_view kKinds[] = {"include", "?$", "?%", "<dx", ">=dx", "_dx9", "hdr_dx9", "ldr", "gpu<", "gpu>", "srgb", "$fallbackmaterial",
-                                               "env_cubemap", "proxies", "$fogcolor", "$treesway", "eyes", "refract", "worldvertextransition", "black"};
+                                               "env_cubemap", "$ignorez", "proxies", "$fogcolor", "$treesway", "eyes", "refract", "worldvertextransition", "black"};
         std::vector<std::string> list = {"g64test/no_such_material", "nature/water_13", "nature/water_canals03", "models/props_c17/furniturefridge001a",
                                          "effects/flashlight001", "sprites/light_glow02_add", "gm_construct/water_13"};
         size_t counts[std::size(kKinds)] = {}, index = 0;
@@ -52,8 +52,8 @@ public:
         Records records;
         for (const std::string& name : names) {
             pump();
-            // As the client's Material(): it asks for the height, which loads the textures.
-            g64ms::IMaterial* material = system.FindMaterial(name.c_str(), "Lua Materials", true, nullptr);
+            // As the client's Material(): it asks for the height, which loads the textures. Every other one as a model's (context 1).
+            g64ms::IMaterial* material = system.FindMaterialEx(name.c_str(), "Lua Materials", static_cast<int>(name.size() % 2), true, nullptr);
             const int height = material->GetMappingHeight();
             material->IncrementReferenceCount();
             Record& record = records[name];

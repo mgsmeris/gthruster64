@@ -47,7 +47,8 @@ public:
     // name goes on the missing list when `complain`). Null only when the name is longer than the stock limit.
     // The reference count is not changed: the caller increments it, as with the stock engine. When streaming, a file that
     // exists gives a material whose load job is queued with `priority`; one that is not there is the error material at once.
-    Material* find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority = G64_LOAD);
+    // `onModel` is FindMaterialEx's context: a material read for it is read without $ignorez.
+    Material* find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority = G64_LOAD, bool onModel = false);
     // find, with a reference taken before the lock is let go: for a caller on another thread than the one that frees materials
     // (a load job naming a sub-rectangle's page), where a plain find could hand out a material destroy() frees before the caller
     // references it. The caller owns the reference. Null only where find gives null.
@@ -109,9 +110,9 @@ private:
     // Gives the name `from` holds to a live material of the same name, if `from` shadows one; false when none does.
     bool passNameOn(const NormalizedName& key, MaterialHandle from);
 
-    Material* findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference);
-    Material* loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference);
-    Material* loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference);
+    Material* findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel = false);
+    Material* loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference, bool onModel);
+    Material* loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel);
     // The material as found, referenced when asked; called with mutex_ held.
     static Material* handOut(Material* material, bool reference);
 

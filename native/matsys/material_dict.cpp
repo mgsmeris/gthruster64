@@ -113,8 +113,8 @@ bool MaterialDict::isLoaded(std::string_view name) const {
     return names_.find(key) != NameTable::kNotFound;
 }
 
-Material* MaterialDict::find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
-    return findOrLoad(name, textureGroup, complain, priority, false);
+Material* MaterialDict::find(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool onModel) {
+    return findOrLoad(name, textureGroup, complain, priority, false, onModel);
 }
 
 Material* MaterialDict::findReferenced(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority) {
@@ -133,7 +133,7 @@ bool MaterialDict::prefetch(std::string_view name, std::string_view textureGroup
     return material && material != error_;
 }
 
-Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference) {
+Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel) {
     NormalizedName key;
     if (!NormalizeName(name, key)) return nullptr;
     {
@@ -149,15 +149,16 @@ Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textu
             return handOut(error_, reference);
         }
     }
-    return streaming() ? loadStreaming(key, textureGroup, complain, priority, reference) : loadSynchronously(key, textureGroup, complain, reference);
+    return streaming() ? loadStreaming(key, textureGroup, complain, priority, reference, onModel) : loadSynchronously(key, textureGroup, complain, reference, onModel);
 }
 
-Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference) {
+Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference, bool onModel) {
     VmtLoadResult loaded;
     LoadVmt(files_, key.view(), isUncName(key.view()), {}, loaded);
     std::unique_ptr<Material> material;
     if (loaded.status != VmtLoadStatus::FileNotFound) {
         material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
+        if (onModel) material->readForModel();
         if (!material->setSource(std::make_unique<VmtDoc>(std::move(loaded.vmt)))) material.reset();
     }
     std::lock_guard lock(mutex_);
@@ -169,7 +170,7 @@ Material* MaterialDict::loadSynchronously(const NormalizedName& key, std::string
     return handOut(add(std::move(material), key), reference);
 }
 
-Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference) {
+Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel) {
     if (!files_.exists(VmtPathOf(key.view(), isUncName(key.view())))) {
         std::lock_guard lock(mutex_);
         if (complain) noteMissing(key);
@@ -177,6 +178,7 @@ Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_vie
     }
     auto material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
     material->markUnread();
+    if (onModel) material->readForModel();
     std::lock_guard lock(mutex_);
     if (const uint32_t raced = names_.find(key); raced != NameTable::kNotFound) {
         ++stats_.hits;
