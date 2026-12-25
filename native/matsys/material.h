@@ -43,6 +43,7 @@ struct MaterialConditions {
     bool lowFill = false;
     // Asked for each key, since the HDR mode can change: HDR is on, the hardware blends in linear light. Unset: no.
     std::function<bool()> hdr, srgb;
+    std::function<int()> dxLevel;   // unset: 95
 };
 
 // The shader names the stock loader rewrites before looking a shader up (RVA 0x1F570, FUN_18000f570).
@@ -308,6 +309,14 @@ private:
     void releaseRepresentativeTexture();
     void setFlags(uint32_t flags);
     bool buildVars();
+    // The keys of one section as vars. `over`: those of the shader's own section, read before the root's, which then keep to themselves.
+    struct KeysRead {
+        uint32_t flags = 0, overFlags = 0;   // flags set by the root's keys and by the section's
+        std::vector<uint8_t> defined, over;  // by var: a key set it; the section's did
+    };
+    void readKeys(uint32_t section, bool over, KeysRead& read);
+    // The section of the .vmt meant for `shader` on this machine ("LightmappedGeneric_DX9"), kNone without one (stock 0xDE30).
+    uint32_t shaderSection(std::string_view shader) const;
     // The vars and the rectangle of a sub-rectangle .vmt, and its page (stock CMaterialSubRect::SetupMaterialVars, 0x15650,
     // and the mapping at the end of PrecacheVars, 0x15A5D).
     void buildSubRect(uint32_t root);
@@ -332,6 +341,9 @@ private:
     const MaterialVar* treeSwayVar_ = nullptr;   // in vars_, once treeSwayKnown_; every change of vars_ clears treeSwayKnown_
     bool treeSwayKnown_ = false;
     std::string shaderOverride_;
+    uint32_t shaderSection_ = VmtDoc::kNone;   // in source_: its keys come before the root's
+    std::vector<uint32_t> textNodes_;          // in source_: numbers that count as text (readKeys)
+    bool shaderSectionNew_ = false;            // found for the shader the vars were last built for
     const ShaderDef* shaderDef_ = nullptr;
     std::unique_ptr<ShaderRenderState> renderState_;
     IMaterialVar** renderParams_[kDrawSlots] = {};   // by draw slot (draw_run.h)

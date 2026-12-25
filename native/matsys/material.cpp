@@ -193,7 +193,12 @@ Material::Material(MaterialDict& dict, std::string name, std::string textureGrou
       manual_(manual) {}
 
 bool Material::setSource(std::unique_ptr<VmtDoc> source) {
+    // "black" is an old name of the black tool texture (stock 0xF6F8).
+    if (source && source->root() != VmtDoc::kNone && equalsNoCase(source->node(source->root()).key, "black") && !dict_.shaders().find("black"))
+        source->setString(source->root(), "$basetexture", "tools/toolsblack");
     source_ = std::move(source);
+    textNodes_.clear();
+    shaderOverride_.clear();
     precachedVars_ = buildVars();
     precached_ = precachedVars_;
     // With streaming the proxies are made by the game thread once the load job has ended (ensureProxies at the first bind).
@@ -278,7 +283,99 @@ void Material::rebuildParamPointers() {
     for (const auto& var : vars_) paramPointers_.push_back(var.get());
 }
 
+uint32_t Material::shaderSection(std::string_view shader) const {
+    const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
+    if (root == VmtDoc::kNone) return VmtDoc::kNone;
+    const auto named = [&](std::string_view suffix) {
+        if (const uint32_t plain = source_->find(root, suffix); plain != VmtDoc::kNone) return plain;
+        return source_->find(root, std::string(shader) + "_" + std::string(suffix));
+    };
+    const MaterialConditions& machine = dict_.conditions();
+    const int gpu = machine.gpuLevel, dx = machine.dxLevel ? machine.dxLevel() : 95;
+    const bool hdr = machine.hdr && machine.hdr(), srgb = machine.srgb && machine.srgb();
+    const struct { bool applies; const char* suffix; } candidates[] = {
+        {gpu < 1, "GPU<1"}, {gpu < 2, "GPU<2"}, {gpu >= 1, "GPU>=1"}, {gpu >= 2, "GPU>=2"},
+        {dx < 90, "<DX90"}, {dx < 95, "<DX95"}, {dx < 90, "<DX90_20b"}, {dx >= 90, ">=DX90_20b"}, {dx <= 90, "<=DX90"}, {dx >= 90, ">=DX90"}, {dx > 90, ">DX90"},
+        {hdr, "hdr_dx9"}, {hdr, "hdr"}, {!hdr, "ldr"}, {srgb, "srgb"}, {dx >= 90, "dx9"}};
+    for (const auto& candidate : candidates)
+        if (candidate.applies)
+            if (const uint32_t section = named(candidate.suffix); section != VmtDoc::kNone) return section;
+    return VmtDoc::kNone;
+}
+
+// Stock 0x10940.
+void Material::readKeys(uint32_t section, bool over, KeysRead& read) {
+    const size_t params = shaderDef_->params.size();
+    // Stock asks for the text of the first key it reads (0x10A7A), and the key keeps it: a number there, "$abovewater" "1", makes a
+    // variable of type string.
+    if (const uint32_t first = source_->firstChild(section); first != VmtDoc::kNone && (over || shaderSection_ == VmtDoc::kNone))
+        if (std::find(textNodes_.begin(), textNodes_.end(), first) == textNodes_.end()) textNodes_.push_back(first);
+    for (uint32_t child = source_->firstChild(section); child != VmtDoc::kNone; child = source_->next(child)) {
+        const VmtNode& node = source_->node(child);
+        std::string_view key = node.key;
+        const size_t question = key.rfind('?');
+        const bool conditional = question != std::string_view::npos && question != 0;
+        if (conditional && conditionRejects(key.substr(0, question), dict_.conditions())) continue;
+        if (question != std::string_view::npos) key.remove_prefix(question + 1);
+
+        // A key for the map compiler and the editor (%compilewater) is no variable in the game (stock 0x10B14).
+        if (key.starts_with('%')) continue;
+
+        const int bit = flagBitOf(key);
+        if (bit >= 0) {
+            const uint32_t mask = 1u << bit;
+            uint32_t& seen = over ? read.overFlags : read.flags;
+            if (seen & mask) {
+                Warn("Error! Flag \"%s\" is multiply defined in material \"%s\"!\n", std::string(node.key).c_str(), name_.c_str());
+                continue;
+            }
+            if (read.overFlags & mask) continue;
+            seen |= mask;
+            const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
+            vars_[0]->SetIntValue(static_cast<int>(intOfNode(node) ? (flags | mask) : (flags & ~mask)));
+            vars_[1]->SetIntValue(vars_[1]->m_intVal | static_cast<int>(mask));
+            continue;
+        }
+
+        // A shader parameter is found by the key without its condition, any other var by the whole key: a conditional key replaces the
+        // plain one of a parameter ("$fogcolor", then "srgb?$fogcolor"; 0x10CDA) and is a second var of the name otherwise.
+        size_t index = vars_.size();
+        for (size_t i = (std::min)(params, vars_.size()); i-- > 0;)
+            if (VmtDoc::equalsIgnoreCase(vars_[i]->GetName(), key)) { index = i; break; }
+        for (size_t i = params; index == vars_.size() && i < vars_.size(); ++i)
+            if (VmtDoc::equalsIgnoreCase(vars_[i]->GetName(), node.key)) index = i;
+        const bool known = index < vars_.size();
+        if (known && read.defined[index] && !(conditional && index < params)) {
+            if (over || !read.over[index]) Warn("Error! Variable \"%s\" is multiply defined in material \"%s\"!\n", std::string(node.key).c_str(), name_.c_str());
+            continue;
+        }
+        std::unique_ptr<MaterialVar> var = MaterialVar::FromVmtNode(*source_, child, nullptr);
+        if (var && std::find(textNodes_.begin(), textNodes_.end(), child) != textNodes_.end()) {
+            char text[64];
+            if (node.type == VmtType::Int) std::snprintf(text, sizeof text, "%d", node.intValue);
+            else if (node.type == VmtType::Float) std::snprintf(text, sizeof text, "%f", node.floatValue);
+            if (node.type == VmtType::Int || node.type == VmtType::Float) var->SetStringValue(text);
+        }
+        if (!var) continue;
+        if (!known && vars_.size() >= kMaxVars) {
+            Warn("%s got too many parameters! %zu\n", name_.c_str(), vars_.size() + 1);
+            continue;
+        }
+        var->m_nameSymbol = dict_.varSymbol(var->GetName(), true);
+        read.defined[index] = 1;
+        if (over) read.over[index] = 1;
+        if (known) {
+            var->setOwner(varOwner_);
+            vars_[index] = std::move(var);
+        } else {
+            addVar(std::move(var));
+        }
+    }
+}
+
 bool Material::buildVars() {
+    // A model's flag stays from one shader of the fallback chain to the next (stock 0xF9E4).
+    const bool modelFlag = !shaderOverride_.empty() && !vars_.empty() && (static_cast<uint32_t>(vars_[0]->m_intVal) & MATERIAL_VAR_MODEL) != 0;
     closeBlockPool();
     shaderParamsInitialised_ = false;
     vars_.clear();
@@ -312,7 +409,9 @@ bool Material::buildVars() {
     } else if (root == VmtDoc::kNone) {
         Warn("Shader not specified in material %s\nUsing wireframe instead...\n", name_.c_str());
     } else {
-        wanted = std::string(ResolveShaderAlias(source_->node(root).key));
+        // The old names stand for others only while no shader has them.
+        wanted = std::string(source_->node(root).key);
+        if (!dict_.shaders().find(wanted)) wanted = std::string(ResolveShaderAlias(wanted));
     }
     const ShaderDef* def = dict_.shaders().find(wanted);
     if (!def) {
@@ -328,6 +427,12 @@ bool Material::buildVars() {
     }
     shaderName_ = def->name;
     shaderDef_ = def;
+    if (shaderOverride_.empty()) {
+        shaderSection_ = shaderSection(wanted);
+        shaderSectionNew_ = shaderSection_ != VmtDoc::kNone;
+    }
+    if (shaderSection_ != VmtDoc::kNone)
+        if (const uint32_t proxies = source_->find(shaderSection_, "Proxies"); proxies != VmtDoc::kNone) declaresProxies_ = source_->firstChild(proxies) != VmtDoc::kNone;
 
     for (const char* flagName : kFlagVarNames) {
         auto var = std::make_unique<MaterialVar>(flagName, dict_.varSymbol(flagName, true), nullptr);
@@ -344,61 +449,13 @@ bool Material::buildVars() {
         addVar(std::make_unique<MaterialVar>(param.name, dict_.varSymbol(param.name, true), nullptr));
     }
 
-    std::vector<uint8_t> definedByFile(kMaxVars, 0);
-    uint32_t flagsSeen = 0;
+    if (def->params.size() > 0 && modelFlag) vars_[0]->SetIntValue(static_cast<int>(MATERIAL_VAR_MODEL));
     if (root != VmtDoc::kNone) {
-        for (uint32_t child = source_->firstChild(root); child != VmtDoc::kNone; child = source_->next(child)) {
-            const VmtNode& node = source_->node(child);
-            std::string_view key = node.key;
-            const size_t question = key.rfind('?');
-            const bool conditional = question != std::string_view::npos && question != 0;
-            if (conditional) {
-                if (conditionRejects(key.substr(0, question), dict_.conditions())) continue;
-            }
-            if (question != std::string_view::npos) key.remove_prefix(question + 1);
-
-            // A key for the map compiler and the editor (%compilewater) is no variable in the game (stock 0x10B14).
-            if (key.starts_with('%')) continue;
-
-            const int bit = flagBitOf(key);
-            if (bit >= 0) {
-                const uint32_t mask = 1u << bit;
-                if (flagsSeen & mask) {
-                    Warn("Error! Flag \"%.*s\" is multiply defined in material \"%s\"!\n", static_cast<int>(key.size()),
-                         key.data(), name_.c_str());
-                    continue;
-                }
-                flagsSeen |= mask;
-                const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
-                vars_[0]->SetIntValue(static_cast<int>(intOfNode(node) ? (flags | mask) : (flags & ~mask)));
-                vars_[1]->SetIntValue(vars_[1]->m_intVal | static_cast<int>(mask));
-                continue;
-            }
-
-            std::unique_ptr<MaterialVar> var = MaterialVar::FromVmtNode(*source_, child, nullptr);
-            if (!var) continue;
-            const uint16_t symbol = dict_.varSymbol(var->GetName(), true);
-            var->m_nameSymbol = symbol;
-            size_t index = vars_.size();
-            for (size_t i = 0; i < vars_.size(); ++i)
-                if (vars_[i]->m_nameSymbol == symbol) { index = i; break; }
-            if (index < vars_.size()) {
-                // A conditional key replaces the plain one of a shader parameter ("$fogcolor", then "srgb?$fogcolor"; stock 0x10CDA).
-                const bool replaces = conditional && index < def->params.size();
-                if (index < definedByFile.size() && definedByFile[index] && !replaces) {
-                    Warn("Error! Variable \"%s\" is multiply defined in material \"%s\"!\n", var->GetName(), name_.c_str());
-                    continue;
-                }
-                if (index < definedByFile.size()) definedByFile[index] = 1;
-                var->setOwner(varOwner_);
-                vars_[index] = std::move(var);
-            } else if (vars_.size() >= kMaxVars) {
-                Warn("%s got too many parameters! %zu\n", name_.c_str(), vars_.size() + 1);
-            } else {
-                definedByFile[vars_.size()] = 1;
-                addVar(std::move(var));
-            }
-        }
+        KeysRead read;
+        read.defined.assign(kMaxVars, 0);
+        read.over.assign(kMaxVars, 0);
+        if (shaderSection_ != VmtDoc::kNone) readKeys(shaderSection_, true, read);
+        readKeys(root, false, read);
     }
     rebuildParamPointers();
     return true;
@@ -699,7 +756,7 @@ void Material::DeleteIfUnreferenced() {
 }
 
 void Material::buildProxies() {
-    if (source_) proxies_.build(dict_.proxyHost(), this, name_, *source_);
+    if (source_) proxies_.build(dict_.proxyHost(), this, name_, *source_, shaderSection_);
     proxiesBuilt_ = true;
 }
 
@@ -754,6 +811,9 @@ bool Material::adoptReplacement(uint32_t generation) {
     paramPointers_.swap(other.paramPointers_);
     shaderName_.swap(other.shaderName_);
     shaderOverride_.swap(other.shaderOverride_);
+    std::swap(shaderSection_, other.shaderSection_);
+    std::swap(shaderSectionNew_, other.shaderSectionNew_);
+    textNodes_.swap(other.textNodes_);
     std::swap(shaderDef_, other.shaderDef_);
     renderState_.swap(other.renderState_);
     std::swap(declaresProxies_, other.declaresProxies_);
@@ -875,11 +935,20 @@ void Material::DrawMesh(VertexCompressionType_t compression) {
 bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {
     settle();
     if (!source_) return false;
+    shaderOverride_.clear();   // the chain of fallback shaders starts again
     precachedVars_ = buildVars();
     return precachedVars_;
 }
 
 bool Material::useFallbackShader(std::string_view shaderName) {
+    // The section named after the fallback shader, else the one found before, else one for this shader (stock 0xF913 to 0xFA2C).
+    if (!shaderSectionNew_ && source_ && source_->root() != VmtDoc::kNone)
+        if (const uint32_t section = source_->find(source_->root(), shaderName); section != VmtDoc::kNone) shaderSection_ = section;
+    shaderSectionNew_ = false;
+    if (shaderSection_ == VmtDoc::kNone) {
+        shaderSection_ = shaderSection(shaderName);
+        shaderSectionNew_ = shaderSection_ != VmtDoc::kNone;
+    }
     shaderOverride_ = std::string(shaderName);
     precachedVars_ = buildVars();
     return precachedVars_;

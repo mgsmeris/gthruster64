@@ -43,12 +43,13 @@ bool MaterialProxySet::allowed(std::string_view materialName, std::string_view p
 }
 
 void MaterialProxySet::build(MaterialProxyHost& host, IMaterial* material, std::string_view materialName,
-                             const VmtDoc& doc) {
+                             const VmtDoc& doc, uint32_t section) {
     release();
     IMaterialProxyFactory* factory = host.factory();
     ProxyKeyValuesBridge* bridge = host.bridge();
     if (!factory || !bridge || doc.root() == VmtDoc::kNone) return;
-    const uint32_t block = doc.find(doc.root(), kProxiesKey);
+    uint32_t block = section != VmtDoc::kNone ? doc.find(section, kProxiesKey) : VmtDoc::kNone;
+    if (block == VmtDoc::kNone) block = doc.find(doc.root(), kProxiesKey);
     if (block == VmtDoc::kNone) return;
 
     factory_ = factory;

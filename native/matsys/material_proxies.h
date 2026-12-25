@@ -72,7 +72,8 @@ public:
 
     // Creates the proxies the document's "Proxies" block names. Skipped (with a warning) are the ones the
     // material may not have; failed ones are deleted. Replaces any previous set.
-    void build(MaterialProxyHost& host, IMaterial* material, std::string_view materialName, const VmtDoc& doc);
+    // The "Proxies" of `section`, when it is given and has them, take the place of the root's.
+    void build(MaterialProxyHost& host, IMaterial* material, std::string_view materialName, const VmtDoc& doc, uint32_t section = VmtDoc::kNone);
     // Adopts one proxy made by `factory` (tests; build() is the loader's path). The set gives it back to the factory.
     void add(IMaterialProxy* proxy, IMaterialProxyFactory* factory) {
         factory_ = factory;

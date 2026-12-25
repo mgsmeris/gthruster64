@@ -63,6 +63,7 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
     }
     MaterialConditions conditions;
     conditions.hdr = [&hardware = parts.hardware] { return hardware.GetHDRType() != HDR_TYPE_NONE; };
+    conditions.dxLevel = [&hardware = parts.hardware] { return hardware.GetDXSupportLevel(); };
     conditions.srgb = [&hardware = parts.hardware] { return hardware.UsesSRGBCorrectBlending(); };
     backend->dict_ = std::make_unique<MaterialDict>(parts.files, backend->shaders_->catalog(), std::move(conditions));
     // The immediate mode is the reference: it loads on the calling thread. The queued modes stream.
