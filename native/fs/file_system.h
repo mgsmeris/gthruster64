@@ -102,6 +102,7 @@ private:
     };
 
     void collectLoose(const SearchPath& entry, std::string_view directory, std::string_view pattern, std::vector<FindEntry>& out) const;
+    static void collectPacked(const Pack& pack, std::string_view directory, std::string_view pattern, bool endsInSlash, std::vector<FindEntry>& out);
     // Where the stock path query finds a file an addon also holds: the stock DLL keeps the addons in one layer it asks only after the
     // first loose search path lacks the file, so a pack ahead of that path, or that path itself, wins over the addon.
     bool locateAheadOfAddons(std::string_view name, const char* pathId, PathFilter filter, Location& out) const;

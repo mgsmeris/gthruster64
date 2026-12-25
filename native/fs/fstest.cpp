@@ -1149,6 +1149,11 @@ void testMapPack(const Api& api, const Tree& tree) {
     api.addSearchPath(tree.mapB, "GAME");
     expect(api.exists("materials/only/b.vmt", "GAME"), "mounting it twice changes nothing");
     expect(api.callMain<bool>(slot::RemoveSearchPath, tree.mapB.c_str(), "GAME") && !api.exists("materials/only/b.vmt", "GAME"), "unmounting a map");
+    writeFile(tree.loose + "\\materials\\only\\b.vmt", "loose");
+    api.addSearchPath(tree.mapB, "GAME", AddType::ToHead);
+    expectText(api.readAll("materials/only/b.vmt", "GAME"), "loose", "a loose file comes before a map added at the head, as in the stock DLL");
+    api.callMain<bool>(slot::RemoveSearchPath, tree.mapB.c_str(), "GAME");
+    fs::remove_all(tree.loose + "\\materials\\only");
 
     // Maps the stock DLL mounts nothing for, and the other lump layout.
     fixtures::BspOptions oldVersion;
@@ -1414,11 +1419,9 @@ void runScenario(const Api& api, const Tree& tree) {
     for (const char* name : {"sub", "sub/", "models", "models/sub", "a.txt", "nodir", "Mixed", "mixed", ""}) api.isDirectory(name, "GAME");
     api.isDirectory("sub", "MOD");
 
-    for (const char* wildcard : {"*", "*.txt", "sub/*", "sub/*.cfg", "*.nothing", "a.t?t", "models/*", "models/*.mdl", "*.*", "mixed/*", "big/*"}) {
-        // Listing the root of a VPK with "*" gives the stock DLL an extra "/" entry (see docs/fs-rewrite.md).
-        const bool rootWildcard = std::strcmp(wildcard, "*") == 0 || std::strcmp(wildcard, "*.*") == 0;
+    for (const char* wildcard : {"*", "*.txt", "sub/*", "sub/*.cfg", "*.nothing", "a.t?t", "models/*", "models/*.mdl", "*.*", "mixed/*", "big/*", "models/*l", "models/*b*.mdl", "models/a.*",
+                                 "models/*.m", "models/?.mdl", "models/*.", "sub/", "models/"}) {
         for (const char* pathId : {"GAME", static_cast<const char*>(nullptr), "MOD"}) {
-            if (rootWildcard && std::strcmp(pathId ? pathId : "", "MOD") != 0) continue;
             FindHandle handle = kInvalidFindHandle;
             const char* name = api.callMain<const char*>(slot::FindFirstEx, wildcard, pathId, &handle);
             while (name) {
@@ -1577,7 +1580,8 @@ void runMapScenario(const Api& api, const Tree& tree) {
         }
     }
     // The order of the subdirectories of a map pack root is the stock DLL's hash order, so the root is not listed.
-    for (const char* wildcard : {"*.vmt", "models/*", "models/test/*", "materials/maps/test/*", "maps/*", "*.nav", "sound/*", "particles/*", "nothing/*"}) {
+    for (const char* wildcard : {"*.vmt", "models/*", "models/test/*", "materials/maps/test/*", "maps/*", "*.nav", "sound/*", "particles/*", "nothing/*", "materials/maps/*.*", "maps/*.*",
+                                 "models/tes?", "models/test", "models/*t*", "models/test/"}) {
         for (const char* pathId : {"MAPS"}) {
             FindHandle handle = kInvalidFindHandle;
             const char* name = api.callMain<const char*>(slot::FindFirstEx, wildcard, pathId, &handle);

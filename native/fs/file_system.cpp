@@ -366,6 +366,26 @@ void FileSystem::collectLoose(const SearchPath& entry, std::string_view director
     FindClose(find);
 }
 
+// Each kind of pack matches as the stock DLL does (compared call by call, except for addons, which it does not mount outside the game).
+void FileSystem::collectPacked(const Pack& pack, std::string_view directory, std::string_view pattern, bool endsInSlash, std::vector<FindEntry>& out) {
+    const auto matches = [&, kind = pack.kind()](std::string_view name, bool isDirectory) {
+        if (kind == PackKind::Vpk) return endsInSlash || vpkWildcardMatch(pattern, name, isDirectory);
+        if (kind == PackKind::MapPack) return !endsInSlash && wildcardMatch(pattern, isDirectory ? std::string(name) + '/' : std::string(name));
+        return pattern == "*.*" || wildcardMatch(pattern, name);
+    };
+    const size_t first = out.size();
+    bool hasFiles = false;
+    pack.forEachInDirectory(directory, [&](std::string_view name, bool isDirectory) {
+        hasFiles |= !isDirectory;
+        if (matches(name, isDirectory)) out.push_back({std::string(name), isDirectory});
+    });
+    if (pack.kind() != PackKind::Vpk) return;
+    // The stock DLL lists a VPK's files, then its folders, each by name; one with files at its root has the folder "/" there.
+    if (directory.empty() && hasFiles && matches("/", true)) out.push_back({"/", true});
+    std::sort(out.begin() + static_cast<ptrdiff_t>(first), out.end(),
+              [](const FindEntry& a, const FindEntry& b) { return a.directory != b.directory ? b.directory : a.name < b.name; });
+}
+
 const char* FileSystem::findFirst(std::string_view wildcard, const char* pathId, FindHandle& handle) {
     handle = kInvalidFindHandle;
     std::string normalized;
@@ -373,7 +393,8 @@ const char* FileSystem::findFirst(std::string_view wildcard, const char* pathId,
     std::string_view directory, pattern;
     splitDirectoryAndName(normalized, directory, pattern);
     if (pattern.empty()) return nullptr;
-    if (pattern == "*.*") pattern = "*";
+    // With a slash at the end the stock DLL finds nothing, except in a VPK, where it lists all of the folder above.
+    const bool endsInSlash = wildcard.back() == '/' || wildcard.back() == '\\';
 
     FindState state;
     std::vector<FindEntry> found;
@@ -387,10 +408,8 @@ const char* FileSystem::findFirst(std::string_view wildcard, const char* pathId,
         for (const SearchPathPtr& entry : set->paths) {
             if (!SearchPaths::takesPart(*set, *entry, pathId)) continue;
             if (entry->isPack()) {
-                entry->pack->forEachInDirectory(packDirectory, [&](std::string_view name, bool isDirectory) {
-                    if (wildcardMatch(pattern, name)) found.push_back({std::string(name), isDirectory});
-                });
-            } else {
+                collectPacked(*entry->pack, packDirectory, pattern, endsInSlash, found);
+            } else if (!endsInSlash) {
                 collectLoose(*entry, directory, pattern, found);
             }
         }

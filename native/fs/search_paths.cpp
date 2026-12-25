@@ -75,7 +75,8 @@ void SearchPaths::add(std::string_view path, std::string_view pathId, int addTyp
     entry->pathId = toLowerAscii(pathId);
     entry->addonFallback = (addType & kAddTypeAddonFallback) != 0;
     const int shifted = (addType & ~kAddTypeAddonFallback) >> 1;
-    entry->priority = shifted == 0 ? 1 : shifted;
+    // Without a store id a map comes behind the game's own paths and its loose files win (measured on the stock DLL).
+    entry->priority = shifted != 0 ? shifted : endsWithNoCase(entry->root, ".bsp") ? 3 : 1;
     const bool atTail = (addType & kAddTypeTail) != 0;
     if (isPackPath(entry->root)) {
         // The same pack under the same ID is not parsed a second time: the mounted pack moves to its new place.

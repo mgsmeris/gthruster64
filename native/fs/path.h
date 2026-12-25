@@ -27,6 +27,10 @@ void splitDirectoryAndName(std::string_view path, std::string_view& dir, std::st
 // Case-insensitive match with '*' (any run) and '?' (any one character), as FindFirst wildcards use.
 bool wildcardMatch(std::string_view pattern, std::string_view text);
 
+// The stock DLL's match in a VPK: only the text before the first '*' counts, and the extension's before its own '*' (a prefix too).
+// With an extension only files match.
+bool vpkWildcardMatch(std::string_view pattern, std::string_view name, bool isDirectory);
+
 // A name may start with "//pathid/", which names the path ID and replaces the one the caller passed. "*" names no path ID.
 // Returns the rest of the name; `pathId` receives the ID (empty when the name has no prefix or names "*"), and `hasPathId` is
 // true when the prefix named one.

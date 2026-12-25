@@ -128,6 +128,18 @@ bool wildcardMatch(std::string_view pattern, std::string_view text) {
     return p == pattern.size();
 }
 
+bool vpkWildcardMatch(std::string_view pattern, std::string_view name, bool isDirectory) {
+    const size_t dot = pattern.rfind('.');
+    const std::string_view stem = pattern.substr(0, std::min(dot, pattern.find('*')));
+    std::string_view extension = dot == std::string_view::npos ? std::string_view() : pattern.substr(dot + 1);
+    extension = extension.substr(0, extension.find('*'));
+    const auto startsWith = [](std::string_view text, std::string_view prefix) { return equalsNoCase(text.substr(0, prefix.size()), prefix); };
+    if (!startsWith(name, stem)) return false;
+    if (extension.empty()) return true;
+    const size_t nameDot = name.rfind('.');
+    return !isDirectory && nameDot != std::string_view::npos && startsWith(name.substr(nameDot + 1), extension);
+}
+
 bool equalsNoCase(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i)
