@@ -1,8 +1,12 @@
 // The offline test of vertices a dynamic mesh refers to instead of holding (kept_vertices.h), a part of drawtest: batches drawn through
 // the queued context with their vertices written, and again with parts of them kept, must give the same picture.
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -79,7 +83,127 @@ public:
         return frames;
     }
 
+    // The render thread stands still while the game thread draws two frames, gives up the first one's decals, builds others in their
+    // place and frees those too. The picture has both frames in it. `released`: whether nothing but the test held a block at the end.
+    std::vector<uint8_t> runBehind(bool keep, int& taken, bool& released) const {
+        taken = 0;
+        parts_.context.setRenderTarget(0, 0);
+        parts_.context.setViewport({0, 0, parts_.width, parts_.height});
+        const KeptVerticesApi& api = KeptVerticesOfMeshes();
+        std::vector<uint8_t> picture(static_cast<size_t>(parts_.width) * static_cast<size_t>(parts_.height) * 4);
+        const KeptVertex corner = {};
+        KeptVertices* last = nullptr;
+        std::atomic<bool> open{false};
+        {
+            RenderQueue queue({&parts_.executor, 2, true, nullptr});
+            QueuedRenderContext context({queue, parts_.executor, parts_.textures, parts_.queries, parts_.toneMapping, parts_.width, parts_.height});
+            struct Gate { std::atomic<bool>* open; };
+            *queue.recording().append<Gate>([](void*, const void* payload) {
+                while (!static_cast<const Gate*>(payload)->open->load(std::memory_order_acquire)) std::this_thread::yield();
+            }) = {&open};
+            context.ClearColor4ub(40, 80, 120, 255);
+            context.ClearBuffers(true, true, false);
+            context.Viewport(0, 0, parts_.width, parts_.height);
+            for (const MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                context.MatrixMode(mode);
+                context.LoadIdentity();
+            }
+            context.Bind(&parts_.material, nullptr);
+            for (int frame = 0; frame < 2; ++frame) {
+                for (int batch = 0; batch < kBatches; ++batch) drawBatch(context, api, keep, Twist::None, frame * kBatches + batch, taken);
+                // The decals just drawn are gone for their owner; what is built now would take the memory of any block freed too early.
+                std::vector<KeptVertices*> others;
+                const std::vector<KeptVertex> wrong(kQuads * 4, KeptVertex{{-1.0f + frame, -1.0f, 0.1f}, 0xFFFFFFFFu, {0.5f, 0.5f}});
+                for (int i = 0; i < 2000; ++i) others.push_back(api.make(wrong.data(), static_cast<int>(wrong.size())));
+                for (KeptVertices* block : others) api.release(block);
+                if (frame == 0) context.endFrame();
+            }
+            if (keep) last = lastBlock(context, api, corner);
+            open.store(true, std::memory_order_release);
+            context.endFrame();
+            context.finish();
+            parts_.context.readPixels(0, 0, parts_.width, parts_.height, picture.data());
+        }
+        released = !last || last->users == 1;
+        if (last) api.release(last);
+        return picture;
+    }
+
+    // Milliseconds a frame: the game thread filling and drawing the batches, the render thread executing them.
+    struct Cost { double game = 0, render = 0; };
+    // A frame of 200 decals of 330 vertices, drawn from blocks made once. The caches are emptied before the game thread's part and
+    // before the render thread's, as the rest of a frame would.
+    Cost cost(bool keep) const {
+        constexpr int kDecalsAFrame = 200, kVertices = 330, kDecalsABatch = 90, kFrames = 60;
+        const KeptVerticesApi& api = KeptVerticesOfMeshes();
+        RenderQueue queue({&parts_.executor, 2, true, nullptr});
+        QueuedRenderContext context({queue, parts_.executor, parts_.textures, parts_.queries, parts_.toneMapping, parts_.width, parts_.height});
+        std::vector<KeptVertices*> blocks;
+        for (int d = 0; d < kDecalsAFrame; ++d) {
+            std::vector<KeptVertex> vertices;
+            while (vertices.size() < kVertices) for (const KeptVertex& vertex : decal(d)) vertices.push_back(vertex);
+            blocks.push_back(api.make(vertices.data(), kVertices));
+        }
+        static std::vector<uint64_t> other(size_t(64) << 17);   // 64 MB
+        const auto emptyCaches = [](void*, const void*) { for (size_t i = 0; i < other.size(); i += 8) ++other[i]; };
+        struct Nothing { int unused; };
+        const auto now = std::chrono::steady_clock::now;
+        std::vector<double> game, render;
+        double filled = 0;
+        for (int frame = 0; frame < kFrames; ++frame) {
+            context.Bind(&parts_.material, nullptr);
+            context.finish();
+            emptyCaches(nullptr, nullptr);
+            const auto begin = now();
+            // Time stamps in the queue: what lies between them is the batches.
+            static std::chrono::steady_clock::time_point first, end;
+            for (int d = 0; d < kDecalsAFrame;) {
+                const int decals = (std::min)(kDecalsABatch, kDecalsAFrame - d);
+                IMesh* mesh = context.GetDynamicMeshEx(kFormat, true, nullptr, nullptr, nullptr);
+                mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+                MeshDesc_t desc;
+                mesh->LockMesh(decals * kVertices, 3, desc);
+                for (int i = 0; i < decals; ++i, ++d) {
+                    uint8_t* at = reinterpret_cast<uint8_t*>(desc.m_pPosition) + size_t(i) * kVertices * kKeptMeshStride;
+                    if (!keep || !api.take(blocks[size_t(d)], at)) WriteKeptVertices(at, blocks[size_t(d)]->vertices, kVertices);
+                }
+                for (int i = 0; i < 3; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + i);
+                mesh->UnlockMesh(decals * kVertices, 3, desc);
+                if (d == decals) {
+                    queue.recording().append<Nothing>(emptyCaches)->unused = 0;
+                    queue.recording().append<Nothing>([](void*, const void*) { first = std::chrono::steady_clock::now(); })->unused = 0;
+                }
+                mesh->Draw();
+            }
+            filled = std::chrono::duration<double, std::milli>(now() - begin).count();
+            queue.recording().append<Nothing>([](void*, const void*) { end = std::chrono::steady_clock::now(); })->unused = 0;
+            context.endFrame();
+            context.finish();
+            game.push_back(filled);
+            render.push_back(std::chrono::duration<double, std::milli>(end - first).count());
+        }
+        context.finish();
+        for (KeptVertices* block : blocks) api.release(block);
+        const auto middle = [](std::vector<double>& times) { std::sort(times.begin(), times.end()); return times[times.size() / 2]; };
+        return {middle(game), middle(render)};
+    }
+
 private:
+    // A batch of one block of three equal vertices, which covers nothing; the block comes back with the caller as one of its users.
+    static KeptVertices* lastBlock(QueuedRenderContext& context, const KeptVerticesApi& api, const KeptVertex& corner) {
+        const KeptVertex vertices[3] = {corner, corner, corner};
+        KeptVertices* block = api.make(vertices, 3);
+        IMesh* mesh = context.GetDynamicMeshEx(kFormat, true, nullptr, nullptr, nullptr);
+        mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+        MeshDesc_t desc;
+        mesh->LockMesh(3, 3, desc);
+        if (!api.take(block, desc.m_pPosition)) WriteKeptVertices(desc.m_pPosition, vertices, 3);
+        for (int i = 0; i < 3; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + i);
+        mesh->UnlockMesh(3, 3, desc);
+        mesh->Draw();
+        return block;
+    }
+
     // The shadow decals' vertex.
     static inline const VertexFormat_t kFormat = VERTEX_POSITION | VERTEX_COLOR | VERTEX_TEXCOORD_SIZE(0, 2);
     static constexpr int kBatches = 4, kDecals = 6, kQuads = 40;    // quads of a decal

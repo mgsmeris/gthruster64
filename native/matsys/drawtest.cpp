@@ -1847,6 +1847,7 @@ int main(int argc, char** argv) {
                                                   {"4x multisampling", nullptr, false, kMsaa4x, 100, Test::Twist::None, true},
                                                   {"render scale 67", nullptr, false, 0, 67, Test::Twist::None, true},
                                                   {"pixels counted in the skybox", nullptr, false, 0, 100, Test::Twist::CountedInSky, true},
+                                                  {"pixels counted, render scale 67", nullptr, false, 0, 67, Test::Twist::CountedInSky, true},
                                                   {"pixels counted, 3 workers, 4x multisampling", parallel.get(), false, kMsaa4x, 100, Test::Twist::CountedInSky, true},
                                                   {"stencil in the skybox", nullptr, false, 0, 100, Test::Twist::StencilInSky, false},
                                                   {"skybox alone", nullptr, false, 0, 100, Test::Twist::SkyOnly, false},
@@ -1932,6 +1933,17 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i + 4 <= written[0].size(); i += 4) drawn += std::memcmp(&written[0][i], &written[0][0], 4) != 0;
                         check(written == kept && taken > 0 && none == 0, (std::string("the picture is the same with vertices kept: ") + name).c_str(), std::to_string(taken) + " blocks kept");
                         check(drawn > 1000, (std::string("the batches are seen: ") + name).c_str(), std::to_string(drawn) + " pixels");
+                    }
+                    if (usable) {
+                        int none = 0, taken = 0;
+                        bool released = false;
+                        test.runBehind(false, none, released);
+                        const auto written = test.runBehind(false, none, released), kept = test.runBehind(true, taken, released);
+                        check(written == kept && taken > 0 && none == 0, "the picture is the same when the decals are rebuilt and freed while the render thread is behind", std::to_string(taken) + " blocks kept");
+                        check(released, "and every user of a block has given it back");
+                        const auto writtenCost = test.cost(false), keptCost = test.cost(true);
+                        std::printf("    200 decals, 66000 vertices, cold caches: game thread %.3f ms written, %.3f kept; render thread %.3f ms written, %.3f kept\n",
+                                    writtenCost.game, keptCost.game, writtenCost.render, keptCost.render);
                     }
                     const int keptValidation = Sa12DebugErrors(first, sizeof first);
                     check(keptValidation == 0, "D3D12 validation layer: no errors with vertices kept", keptValidation ? first : "");
