@@ -19,8 +19,8 @@
 
 namespace sr {
 
-// The parts of a draw: the model, the decals of its list, and the projected-texture (shadow) passes.
-enum DrawPass : uint32_t { kPassModel = 1, kPassDecals = 2, kPassShadows = 4, kPassAll = 7 };
+// The parts of a draw, in their order: the model, the decals of its list, the model under each flashlight and the decals under each.
+enum DrawPass : uint32_t { kPassModel = 1, kPassDecals = 2, kPassShadows = 4, kPassLitDecals = 8, kPassAll = 15 };
 
 // One AddShadow of the frame: the material that draws the projection and the state it needs. Without a material the entry is
 // a flashlight (stock 0x18000DA50): the model's own materials are drawn again with the flashlight state set.
@@ -48,8 +48,8 @@ struct DrawArgs {
     bool runsProxies = true;                           // false for the later instances of an array: stock goes through the meshes once for all
     bool modulates = true;                             // false for a debug material that stands in for the model's: stock leaves its colour alone
     std::optional<LightingState> decalLighting;        // DrawModelInfo's own cube and lights (bStaticLighting): stock lights the decals with them
-    std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
-    const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
+    std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals and kPassLitDecals
+    const ShadowCaster* shadows = nullptr;             // for kPassShadows and kPassLitDecals
     int numShadows = 0;
     const ColorMeshInfo* colorMeshes = nullptr;        // the model's baked light per vertex, one entry per group of every LOD
     EyeGlint* eyeGlint = nullptr;                      // makes the $glint of the eyes the draw shows; without it they are drawn without one
@@ -117,7 +117,7 @@ public:
     void passUndrawn(const ContextBlock& block, const DrawArgs& args);
     // One of the client's meshes (slot 51), whose material counts as the model's first: the same, up to the bind, which is the caller's.
     // Null when nothing is bound for it.
-    void* enterRenderMesh(const ContextBlock& block, const DrawArgs& args, void* material);
+    void* enterRenderMesh(const ContextBlock& block, const OverrideState& overrides, const DrawArgs& args, void* material);
     // Game thread, between frames: how the draws are recorded from now on (studio_queue_mode). Queues the open batch first.
     void setMode(Mode mode);
     // Queues the open batch. Call before the frame is handed to the render thread.

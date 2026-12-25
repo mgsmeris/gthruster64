@@ -3,6 +3,7 @@
 // in order with its normal draws; the real implementation records them into the same open frame buffer through the A2
 // front context, so ordering against the ordered slots is the material system's.
 #pragma once
+#include "bone_matrix.h"
 #include "gmod/studio_gmod.h"
 
 #include <cstddef>
@@ -27,6 +28,8 @@ struct DebugQuad {
     float color[3];
 };
 
+struct ShadowState;
+
 class DirectPath {
 public:
     virtual ~DirectPath() = default;
@@ -36,8 +39,10 @@ public:
     // Quads in world space with the given debug material, depth-tested as the material says. The implementation sets the material's
     // $color to each quad's colour before drawing it.
     virtual void drawQuads(DebugMaterial material, const DebugQuad* quads, size_t count) = 0;
-    // Slot 51's draw: the client's IMesh with its material and a 4x4 matrix (row major, stock VMatrix), drawn whole. The bind runs the material's proxies.
-    virtual void drawRenderMesh(void* mesh, void* material, void* proxyData, const float matrix[16]) = 0;
+    // Slot 51's draw: the client's IMesh with its material and its matrix to the world, drawn whole. The bind runs the material's proxies.
+    virtual void drawRenderMesh(void* mesh, void* material, void* proxyData, const BoneMatrix& meshToWorld) = 0;
+    // What drawRenderMesh and drawQuads draw from here on is lit by this flashlight alone, until null.
+    virtual void setFlashlight(const ShadowState* flashlight) = 0;
     // The material of a debug draw, or null when it is missing.
     virtual void* debugMaterial(DebugMaterial material) = 0;
 };

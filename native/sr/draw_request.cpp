@@ -151,6 +151,15 @@ void recordShadows(const DrawRequest& request, SubStream& stream, MeshCursor* cu
     if (request.numFlashlights) stream.setShadow(nullptr);
 }
 
+// The decals once more for every flashlight, after the model has had them all (stock 0xDA50).
+void recordLitDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
+    for (int s = 0; s < request.numFlashlights; ++s) {
+        stream.setShadow(&request.flashlights[s]);
+        recordDecals(request, stream, cursor);
+    }
+    if (request.numFlashlights) stream.setShadow(nullptr);
+}
+
 // Calls visit(mesh, texture, own) for every mesh the body and skin show, in draw order: the .mdl's texture index and its material.
 template <class Visit>
 void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, int body, int skin, Visit&& visit) {
@@ -190,6 +199,7 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
     }
     if ((request.passes & kPassDecals) && request.decals) recordDecals(request, stream, &cursor);
     if (request.passes & kPassShadows) recordShadows(request, stream, &cursor);
+    if ((request.passes & kPassLitDecals) && request.decals) recordLitDecals(request, stream, &cursor);
 }
 
 void RetireList::retire(std::unique_ptr<HardwareModel> model, uint64_t lastUseFrame) {
@@ -251,8 +261,8 @@ StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const D
     return entered;
 }
 
-void* StudioDrawer::enterRenderMesh(const ContextBlock& block, const DrawArgs& args, void* material) {
-    const MeshPass pass{block.overrides, 0, args.proxyData, nullptr, nullptr};
+void* StudioDrawer::enterRenderMesh(const ContextBlock& block, const OverrideState& overrides, const DrawArgs& args, void* material) {
+    const MeshPass pass{overrides, 0, args.proxyData, nullptr, nullptr};
     return enterMesh(block, args, pass, 0, material).material;
 }
 
@@ -337,8 +347,7 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
     const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
     // Counted first: a proxy that draws a model may change the front's list of shadows.
-    const size_t numShadows = (args.passes & kPassShadows) && args.shadows ? static_cast<size_t>(args.numShadows) : 0;
-    const std::span<const ShadowCaster> shadows(args.shadows, numShadows);
+    const std::span<const ShadowCaster> shadows(args.shadows, args.shadows ? static_cast<size_t>(args.numShadows) : 0);
     const auto flashlights = std::count_if(shadows.begin(), shadows.end(), isFlashlight);
     MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr, out ? &out->eyes : nullptr};
     bool gone = false, ran = false;   // through the model's own materials
@@ -351,19 +360,20 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     if (args.passes & kPassModel) goThrough();
 
     std::shared_ptr<const DecalLodView> decals;
-    const bool wantsDecals = (args.passes & kPassDecals) && args.decals;
+    const bool wantsDecals = (args.passes & (kPassDecals | kPassLitDecals)) && args.decals;
     if (wantsDecals) decals = args.decals->view(lod);
-    const auto goThroughDecals = [&](bool drawn) {
-        if (args.runsProxies && !(drawn && front_.bindRunsProxies())) runDecalProxies(*decals);
+    const auto goThroughDecals = [&] {
+        if (args.runsProxies && !(out && front_.bindRunsProxies())) runDecalProxies(*decals);
     };
     if (decals) {
-        goThroughDecals(out != nullptr);
+        if (args.passes & kPassDecals) goThroughDecals();
         if (out)
             for (const ShownDecal& decal : decals->shown) out->decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, nullptr, tinted) : BindToken{});
     }
-    for (auto i = flashlights; i > 0; --i) goThrough();
-    if (decals)
-        for (auto i = flashlights; i > 0; --i) goThroughDecals(false);
+    if (args.passes & kPassShadows)
+        for (auto i = flashlights; i > 0; --i) goThrough();
+    if (decals && (args.passes & kPassLitDecals))
+        for (auto i = flashlights; i > 0; --i) goThroughDecals();
     if (out) out->decals = std::move(decals);
 }
 
@@ -395,7 +405,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     std::array<std::byte, 2048> listStorage;
     std::pmr::monotonic_buffer_resource lists(listStorage.data(), listStorage.size());
     std::pmr::vector<ShadowState> flashlights(&lists);
-    if ((args.passes & kPassShadows) && args.shadows)
+    if ((args.passes & (kPassShadows | kPassLitDecals)) && args.shadows)
         for (int s = 0; s < args.numShadows; ++s)
             if (isFlashlight(args.shadows[s])) flashlights.push_back(args.shadows[s].state);
     Prepared prepared(&lists);

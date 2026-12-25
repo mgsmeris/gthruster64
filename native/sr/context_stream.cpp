@@ -160,17 +160,21 @@ void ContextStream::setShadow(const ShadowState* shadow) {
         return;
     }
     if (!shadow->hasFlashlightState) return;
+    setFlashlight(context_, *shadow);
+    flashlightOn_ = true;
+}
+
+void ContextStream::setFlashlight(g64ms::IMatRenderContext& context, const ShadowState& shadow) {
     // GMod's state is the SDK's with fields appended, and the material system and the shader API take all of it: the whole
     // buffer is passed, not an SDK-sized copy.
     static_assert(sizeof(FlashlightState_t) <= kFlashlightStateBytes);
     alignas(16) unsigned char state[kFlashlightStateBytes];
-    std::memcpy(state, shadow->flashlightState, sizeof state);
+    std::memcpy(state, shadow.flashlightState, sizeof state);
     VMatrix worldToTexture;
-    std::memcpy(&worldToTexture, shadow->worldToTexture, sizeof shadow->worldToTexture);
-    context_.SetFlashlightStateEx(*reinterpret_cast<const FlashlightState_t*>(state), worldToTexture,
-                                  static_cast<g64ms::ITexture*>(shadow->depthTexture));
-    context_.SetFlashlightMode(true);
-    flashlightOn_ = true;
+    std::memcpy(&worldToTexture, shadow.worldToTexture, sizeof shadow.worldToTexture);
+    context.SetFlashlightStateEx(*reinterpret_cast<const FlashlightState_t*>(state), worldToTexture,
+                                  static_cast<g64ms::ITexture*>(shadow.depthTexture));
+    context.SetFlashlightMode(true);
 }
 
 void ContextStream::drawDynamic(const DynamicVertex* vertices, uint32_t vertexCount, const uint16_t* indices, uint32_t indexCount) {

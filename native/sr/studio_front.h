@@ -171,7 +171,8 @@ private:
     LightingState decalLightingOf(const DrawModelInfo& info) const;
     DrawArgs argsFor(const DrawModelInfo& info, StudioHardwareData* hardware, const BoneMatrix* bones, int numBones, int flags, uint32_t passes) const;
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
-    bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
+    // The draws that are not the model's own meshes, with what follows them: the debug shapes and the client's meshes. False for any other.
+    bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int numBones, int flags, bool staticProp);
     void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
     void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden = true, bool runsProxies = true);
     bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t* passes, int* lod) const;

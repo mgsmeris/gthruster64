@@ -613,9 +613,20 @@ class FakeDirect final : public DirectPath {
 public:
     void flush() override { ++flushes; }
     void drawQuads(DebugMaterial, const DebugQuad*, size_t count) override { quads += count; }
-    void drawRenderMesh(void*, void*, void*, const float*) override { ++renderMeshes; }
+    void drawRenderMesh(void*, void* material, void*, const BoneMatrix& meshToWorld) override {
+        meshMaterials.push_back(material);
+        litMeshes += lit;
+        meshOrigin = {meshToWorld.m[0][3], meshToWorld.m[1][3], meshToWorld.m[2][3]};
+    }
+    void setFlashlight(const ShadowState* flashlight) override {
+        flashlights += flashlight != nullptr;
+        lit = flashlight != nullptr;
+    }
     void* debugMaterial(DebugMaterial) override { return &statsMaterial; }
-    size_t flushes = 0, quads = 0, renderMeshes = 0;
+    size_t flushes = 0, quads = 0, litMeshes = 0, flashlights = 0;
+    std::vector<void*> meshMaterials;
+    Vec3 meshOrigin = {};
+    bool lit = false;
     int statsMaterial = 0;
 };
 
@@ -1514,6 +1525,49 @@ void testPasses(const PackLibrary& library, const std::vector<std::string>& path
     const auto countOps = [](const std::vector<Op>& log, OpCode code) { return static_cast<size_t>(std::count_if(log.begin(), log.end(), [code](const Op& op) { return op.code == code; })); };
     printf("flashlight: %zu state ops, %zu geometry draws against %zu without it\n", flashlightStates, countOps(withFlashlight, OpCode::Draw), countOps(plain, OpCode::Draw));
     check(flashlightStates == 12 && countOps(withFlashlight, OpCode::Draw) == 2 * countOps(plain, OpCode::Draw), "a flashlight draws every mesh of the model once more with its own materials");
+    size_t litDecals = 0;
+    const std::vector<Op> both = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, true, ShadowKind::Flashlight, &litDecals, nullptr);
+    const std::vector<Op> parallelBoth = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, true, ShadowKind::Flashlight, nullptr, nullptr);
+    check(signatureOf(both) == signatureOf(parallelBoth) && litDecals == 2 * decalMeshes, "and every decal once more");
+}
+
+// The client's meshes in the place of the model's (ENT:GetRenderMesh), under a flashlight and with a shadow that has a material: what
+// stock goes through for an entity (0x5BF30) and for a static prop (0x5C820).
+void testRenderMeshes(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    if (!loadScene(library, paths, rig, &scene, [](const HardwareModel& model) { return model.numBones == 1; })) return check(false, "a model with one bone was found");
+    IStudioRenderGMod& front = rig.front;
+    int mesh = 0, material = 0, shadowMaterial = 0, flashlight = 0;
+    Matrix4x4 local = {{{1, 0, 0, 1}, {0, 1, 0, 2}, {0, 0, 1, 3}, {0, 0, 0, 1}}};
+    front.SetRenderMesh(0, reinterpret_cast<Mesh*>(&mesh), reinterpret_cast<Material*>(&material), local);
+    front.SetRenderMeshCount(1);
+    front.AddShadow(reinterpret_cast<Material*>(&shadowMaterial), nullptr, reinterpret_cast<FlashlightState*>(&flashlight), &local, nullptr);
+    front.AddShadow(nullptr, nullptr, reinterpret_cast<FlashlightState*>(&flashlight), &local, nullptr);
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    BoneMatrix bone = {{{0, -1, 0, 10}, {1, 0, 0, 20}, {0, 0, 1, 30}}};
+    auto& placed = *reinterpret_cast<Matrix3x4*>(&bone);
+    const std::vector<void*> all = {&material, &material, &shadowMaterial};
+    for (const bool staticProp : {false, true}) {
+        const auto draw = [&](int flags) {
+            rig.direct.meshMaterials.clear();
+            rig.direct.litMeshes = rig.direct.flashlights = 0;
+            if (staticProp) front.DrawModelStaticProp(info, placed, flags);
+            else front.DrawModel(nullptr, info, &placed, nullptr, nullptr, {0, 0, 0}, flags);
+        };
+        draw(0);
+        check(rig.direct.meshMaterials == all && rig.direct.litMeshes == 1 && rig.direct.flashlights == 1 && !rig.direct.lit,
+              "a mesh of the client's is drawn, once more under the flashlight and then with the shadow's material");
+        const Vec3 at = rig.direct.meshOrigin;
+        check(at.x == 8 && at.y == 21 && at.z == 33, "where its matrix puts it from the first bone");
+        draw(kDrawNoShadows);
+        check(rig.direct.meshMaterials.size() == 1, "once without shadows");
+    }
+    front.ClearAllShadows();
+    front.SetRenderMeshCount(0);
+    front.UnloadModel(&scene.hardware);
 }
 
 // The eye basis against the stock function (0x1800250A0), which reads the configuration, the view target and the bone array
@@ -1686,6 +1740,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
     testBakedColours(library, candidates);
+    testRenderMeshes(library, candidates);
     testEyeGlintDraws(library, library.modelPaths());
     testEyelidDraws(library, library.modelPaths());
     testUnloadDuringDecals(library, candidates);

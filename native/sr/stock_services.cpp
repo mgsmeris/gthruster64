@@ -483,10 +483,12 @@ void StockDirectPath::drawQuads(DebugMaterial which, const DebugQuad* quads, siz
     }
 }
 
-void StockDirectPath::drawRenderMesh(void* mesh, void* material, void* proxyData, const float matrix[16]) {
+void StockDirectPath::drawRenderMesh(void* mesh, void* material, void* proxyData, const BoneMatrix& meshToWorld) {
     g64ms::IMatRenderContext* context = system_.GetRenderContext();
     ::VMatrix model;
-    std::memcpy(&model, matrix, sizeof model);
+    std::memset(&model, 0, sizeof model);
+    model[3][3] = 1.0f;
+    std::memcpy(&model, &meshToWorld, sizeof meshToWorld);
     context->MatrixMode(MATERIAL_MODEL);
     context->PushMatrix();
     context->LoadMatrix(model);
@@ -494,6 +496,12 @@ void StockDirectPath::drawRenderMesh(void* mesh, void* material, void* proxyData
     static_cast<::IMesh*>(mesh)->Draw();
     context->MatrixMode(MATERIAL_MODEL);
     context->PopMatrix();
+}
+
+void StockDirectPath::setFlashlight(const ShadowState* flashlight) {
+    g64ms::IMatRenderContext& context = *system_.GetRenderContext();
+    if (flashlight) ContextStream::setFlashlight(context, *flashlight);
+    else context.SetFlashlightMode(false);
 }
 
 }   // namespace sr

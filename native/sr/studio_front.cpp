@@ -1,5 +1,6 @@
 #include "studio_front.h"
 
+#include "bone_pose.h"
 #include "lighting.h"
 #include "triangles.h"
 
@@ -287,6 +288,7 @@ uint32_t StudioRenderFront::passesFor(const DrawModelInfo& info, int flags) cons
     const bool shadowPass = (flags & kDrawShadowPassMask) != 0;
     if (info.decals && renderMeshCount_ == 0 && !shadowPass && !(flags & (kDrawNoDecals | kDrawTranslucentOnly))) passes |= kPassDecals;
     if (!shadows_.empty() && !shadowPass && !(flags & kDrawNoShadows)) passes |= kPassShadows;
+    if ((passes & kPassDecals) && (passes & kPassShadows)) passes |= kPassLitDecals;
     return passes;
 }
 
@@ -319,13 +321,13 @@ DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareDat
     args.passes = passes;
     // Baked light per vertex: static props, and entities of a $staticprop model that no moving light reaches (stock 13FD0 serves both calls).
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
-    if (passes & kPassDecals) {
+    if (passes & (kPassDecals | kPassLitDecals)) {
         args.decals = decalListOf(info.decals);
         if (info.staticLighting) args.decalLighting = decalLightingOf(info);
     }
     args.eyeGlint = glint_.get();
     args.glintOptions = {cvars_.glintAlwaysDraw(), cvars_.glintProcedural(), context_.current().config.eyeGlintPixelWidthLodThreshold};
-    if (passes & kPassShadows) {
+    if (passes & (kPassShadows | kPassLitDecals)) {
         args.shadows = shadows_.data();
         args.numShadows = static_cast<int>(shadows_.size());
     }
@@ -337,26 +339,62 @@ std::shared_ptr<DecalList> StudioRenderFront::decalListOf(void* handle) const {
     return found == decalLists_.end() ? nullptr : found->second;
 }
 
-bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags) {
-    const StudioRenderConfig& config = context_.current().config;
+bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int numBones, int flags, bool staticProp) {
+    const int mode = context_.current().config.drawEntities;
+    const bool debugShapes = mode == kDrawEntitiesBones || mode == kDrawEntitiesHitboxes;
+    if (!debugShapes && renderMeshCount_ == 0) return false;
     // Stock tests the debug modes before the client's meshes (13FD0): bones draw unless only translucent surfaces were asked for, hitboxes
-    // draw unless only translucent ones were; both end the call either way.
-    if (config.drawEntities == kDrawEntitiesBones || config.drawEntities == kDrawEntitiesHitboxes) {
-        if (!(flags & kDrawTranslucentOnly)) drawDebugShapes(info, bones, config.drawEntities);
-        return true;
-    }
-    if (renderMeshCount_ > 0) {
-        // Slot 50 and 51: the client's meshes replace the model's own (stock 13FD0); an IMesh is a front object.
+    // draw unless only translucent ones were. The client's meshes (slots 50 and 51) replace the model's own; an IMesh is a front object.
+    // The client's matrix is relative to the first bone (0x65670).
+    const auto placed = [&](const Matrix4x4& matrix) {
+        BoneMatrix local;
+        std::memcpy(&local, &matrix, sizeof local);
+        return concatTransforms(bones[0], local);
+    };
+    const auto drawBody = [&](void* forced, void* proxyData) {
+        if (debugShapes) {
+            if (!(flags & kDrawTranslucentOnly)) drawDebugShapes(info, bones, mode);
+            return;
+        }
         DrawArgs args;
-        args.proxyData = info.clientEntity;
+        args.proxyData = proxyData;
+        OverrideState overrides = context_.current().overrides;
+        if (forced) {
+            overrides.forced = forced;
+            overrides.forcedType = OverrideType::Normal;
+        }
         for (int i = 0; i < renderMeshCount_; ++i) {
             const RenderMesh mesh = renderMeshes_[i];   // a proxy may be Lua that sets others
-            if (void* material = drawer_->enterRenderMesh(context_.current(), args, mesh.material))
-                services_->direct->drawRenderMesh(mesh.mesh, material, info.clientEntity, &mesh.matrix.m[0][0]);
+            if (void* material = drawer_->enterRenderMesh(context_.current(), overrides, args, mesh.material))
+                services_->direct->drawRenderMesh(mesh.mesh, material, proxyData, placed(mesh.matrix));
         }
-        return true;
+    };
+    drawBody(nullptr, info.clientEntity);
+    if (flags & (kDrawShadowPassMask | kDrawGenerateStats)) return true;
+
+    // What follows the body (0x5BF30, 0x5C820). An entity with meshes of the client's shows no decals, a static prop does.
+    const bool decals = info.decals && (staticProp || renderMeshCount_ == 0) && !(flags & (kDrawNoDecals | kDrawTranslucentOnly));
+    const auto drawDecals = [&](uint32_t pass) {
+        if (!decals) return;
+        drawer_->drawModel(context_, argsFor(info, static_cast<StudioHardwareData*>(info.hardwareData), bones, numBones, flags, pass), nullptr);
+        flushUnframedDraws();
+    };
+    drawDecals(kPassDecals);
+    if (shadows_.empty() || (flags & kDrawNoShadows)) return true;
+    // The body under every flashlight, then with the material of every shadow that has one (0xDB40).
+    const std::vector<ShadowCaster> shadows = shadows_;
+    bool lit = false;
+    for (const ShadowCaster& shadow : shadows) {
+        if (shadow.material || !shadow.state.hasFlashlightState) continue;
+        services_->direct->setFlashlight(&shadow.state);
+        lit = true;
+        drawBody(nullptr, info.clientEntity);
     }
-    return false;
+    if (lit) services_->direct->setFlashlight(nullptr);
+    for (const ShadowCaster& shadow : shadows)
+        if (shadow.material) drawBody(shadow.material, shadow.proxyData);
+    drawDecals(kPassLitDecals);
+    return true;
 }
 
 void StudioRenderFront::drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode) {
@@ -377,7 +415,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
     const BoneMatrix* bones = asBones(boneToWorld);
 
-    if (drawDirect(info, bones, flags)) return;
+    if (drawDirect(info, bones, header.numBones, flags, false)) return;
     if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
         services_->front->culls() && entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights)) {
         DrawArgs hidden = argsFor(info, hardware, bones, header.numBones, flags, passesFor(info, flags));
@@ -512,7 +550,7 @@ bool StudioRenderFront::placeFarProp(const DrawModelInfo& info, const Matrix3x4&
     const float unitSphereSize = services_->front->pixelWidthOfSphere(origin, 0.5f);
     const float radius = boundingRadius(*static_cast<const MdlHeader*>(info.studioHdr)) * largestScale(modelToWorld);
     if (coversLessThanOnePixel(unitSphereSize, radius)) return false;
-    if (coversLessThan(unitSphereSize, radius, kFarDetailPixels)) *passes &= ~uint32_t(kPassDecals | kPassShadows);
+    if (coversLessThan(unitSphereSize, radius, kFarDetailPixels)) *passes &= kPassModel;
     if (*passes == 0) return false;
     *lod = farModelLod(*static_cast<const StudioHardwareData*>(info.hardwareData), *lod, unitSphereSize);
     return true;
@@ -586,6 +624,8 @@ bool StudioRenderFront::staticPropDrawsPastDepth(HardwareModel* model) const {
 }
 
 void StudioRenderFront::DrawModelStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
+    const auto* hardware = static_cast<const StudioHardwareData*>(info.hardwareData);
+    if (attached() && info.studioHdr && hardware && hardware->numLods && hardware->lods && drawDirect(info, asBones(&modelToWorld), 1, flags, true)) return;
     drawStaticProp(info, modelToWorld, flags, passesFor(info, flags));
 }
 
@@ -599,7 +639,7 @@ void StudioRenderFront::drawVisibleProp(const DrawModelInfo& info, const Matrix3
 
 bool StudioRenderFront::overridden() const {
     const OverrideState& overrides = context_.current().overrides;
-    return overrides.forced || overrides.global || overrides.forcedType != OverrideType::Normal ||
+    return renderMeshCount_ > 0 || overrides.forced || overrides.global || overrides.forcedType != OverrideType::Normal ||
            std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), [](const void* material) { return material != nullptr; });
 }
 

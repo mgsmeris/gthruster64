@@ -6,6 +6,7 @@
 //   renderer  the shader API below the game's material system; ours has its own
 //   dump      writes what every chosen material shows Lua to this file and ends; against compares with such a file and ends.
 //   calls     writes which proxies the model draws call to this file; callsagainst compares with such a file (needs the same models=)
+//   pictures  writes what the flashlight cases of calls show (the pair system=game renderer=ours); picturesagainst compares with it.
 //             With files=game hdr=1 (or 0): first system=game renderer=game dump=x, then system=ours against=x
 #include <windows.h>
 
@@ -19,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "materialsystem/imesh.h"
 #include "materialsystem/materialsystem_config.h"
 #include "tier0/dbg.h"
 
@@ -137,6 +139,28 @@ std::string fullPath(const char* path) {
     return std::string(full, GetFullPathNameA(path, MAX_PATH, full, nullptr));
 }
 
+// A square of 2 * half that faces the eye of the pictures, both its sides.
+::IMesh* makeSquare(g64ms::IMatRenderContext& context, g64ms::IMaterial& material, float half) {
+    ::IMesh* mesh = context.CreateStaticMesh(material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED, "Other textures");
+    MeshDesc_t desc;
+    mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
+    mesh->LockMesh(4, 12, desc);
+    if (desc.m_pPosition) std::memset(desc.m_pPosition, 0, static_cast<size_t>(desc.m_ActualVertexSize) * 4);
+    for (int v = 0; v < 4; ++v) {
+        const float y = v == 1 || v == 2 ? half : -half, z = v >= 2 ? half : -half;
+        const auto put = [&](float* start, int stride, std::initializer_list<float> values) {
+            if (stride) std::copy(values.begin(), values.end(), reinterpret_cast<float*>(reinterpret_cast<char*>(start) + v * stride));
+        };
+        put(desc.m_pPosition, desc.m_VertexSize_Position, {0.0f, y, z});
+        put(desc.m_pNormal, desc.m_VertexSize_Normal, {-1.0f, 0.0f, 0.0f});
+        put(desc.m_pTexCoord[0], desc.m_VertexSize_TexCoord[0], {0.5f, 0.5f});
+    }
+    constexpr int kCorners[12] = {0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2};
+    for (int i = 0; i < 12; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(desc.m_nFirstVertex + kCorners[i]);
+    mesh->UnlockMesh(4, 12, desc);
+    return mesh;
+}
+
 // name=value among the arguments.
 std::string option(int argc, char** argv, const char* name, const char* fallback) {
     const std::string prefix = std::string(name) + "=";
@@ -211,7 +235,8 @@ int main(int argc, char** argv) {
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
     parity::RecordedProxies proxies;
-    const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", "");
+    const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", ""), pictures = option(argc, argv, "pictures", ""),
+                      picturesAgainst = option(argc, argv, "picturesagainst", "");
     if (!calls.empty() || !callsAgainst.empty()) system->SetMaterialProxyFactory(&proxies);
 
     for (EmptyInterface* empty : {&g_studioDataCache, &g_modelCache}) {
@@ -285,7 +310,8 @@ int main(int argc, char** argv) {
     studioConfig.maxDecalsPerModel = 10;
     studioConfig.drawEntities = 1;
     studioConfig.eyeGlintPixelWidthLodThreshold = 0.0f;
-    studioConfig.flags = 0x1 | sr::kConfigFlex | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
+    // As the engine sets it: eyes that move, teeth, eyes, flexes. Bits 2 and 3 leave out what stock draws on the hardware and in software.
+    studioConfig.flags = 0x1 | (1u << 4) | sr::kConfigEyes | sr::kConfigFlex;
     studio->UpdateConfig(studioConfig);
 
     sr::PackLibrary library;
@@ -415,12 +441,14 @@ int main(int argc, char** argv) {
                 info.decals = nullptr;
                 colours.run(*studio, *stand, materials, drawAll);
             }
-            if ((!calls.empty() || !callsAgainst.empty()) && !model.proxiesChecked && model.decals && proxyCalls.models() < kProxyModels) {
+            if ((!calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty()) && !model.proxiesChecked && model.decals && proxyCalls.models() < kProxyModels) {
                 model.proxiesChecked = true;
                 info.lod = 0;
                 info.body = 0;
                 info.decals = nullptr;
                 info.clientEntity = reinterpret_cast<void*>(7);
+                // A list of its own: the model's has blood from as many frames as the run took to load it.
+                const sr::DecalHandle proxyDecals = studio->CreateDecalList(&model.hardware);
                 const auto prop = [&](auto&& draw) { if (header.numBones == 1) draw(); };
                 parity::ModelProxyTest::Draws draws;
                 draws.model = drawAll;
@@ -439,7 +467,21 @@ int main(int argc, char** argv) {
                     float ray[24] = {};
                     ray[0] = eye.x; ray[1] = eye.y; ray[2] = eye.z;
                     ray[4] = radius * 3;
-                    studio->AddDecal(model.decals, model.files.mdl.data(), bones, ray, {0, 0, 1}, reinterpret_cast<sr::Material*>(&material), radius / 8, 0, false, 8, 0.0f, 0.0f);
+                    studio->AddDecal(proxyDecals, model.files.mdl.data(), bones, ray, {0, 0, 1}, reinterpret_cast<sr::Material*>(&material), radius / 8, 0, false, 8, 0.0f, 0.0f);
+                };
+                ::IMesh* square = nullptr;
+                const sr::Matrix3x4 home = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+                draws.renderMesh = [&](g64ms::IMaterial* material) {
+                    std::memcpy(bones, home, sizeof home);
+                    studio->SetRenderMeshCount(material ? 1 : 0);
+                    if (!material) return;
+                    // Placed by both the bone and the matrix: it is in the middle with the two together.
+                    (*bones)[0][3] = middle[0] - radius;
+                    (*bones)[1][3] = middle[1];
+                    (*bones)[2][3] = middle[2] + radius;
+                    const sr::Matrix4x4 local = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -radius}, {0, 0, 0, 1}}};
+                    if (!square) square = makeSquare(*ctx, *material, radius * 0.2f);
+                    studio->SetRenderMesh(0, reinterpret_cast<sr::Mesh*>(square), reinterpret_cast<sr::Material*>(material), local);
                 };
                 draws.picture = [&] {
                     std::array<unsigned char, 32 * 32 * 4> seen{};
@@ -447,10 +489,13 @@ int main(int argc, char** argv) {
                     std::array<int, 3> mean{};
                     for (size_t p = 0; p < seen.size(); ++p) if (p % 4 < 3) mean[p % 4] += seen[p];
                     for (int& value : mean) value /= 32 * 32;
+                    ctx->ClearColor3ub(kClear[0], kClear[1], kClear[2]);   // a model with flexes leaves another
                     ctx->ClearBuffers(true, true, false);
                     return mean;
                 };
-                proxyCalls.run(model.name, *studio, header.numTextures, model.decals, draws);
+                proxyCalls.run(model.name, *studio, header.numTextures, proxyDecals, draws);
+                studio->DestroyDecalList(proxyDecals);
+                if (square) ctx->DestroyStaticMesh(square);
             }
         }
         studio->EndFrame();
@@ -481,6 +526,13 @@ int main(int argc, char** argv) {
         // The game's studio renderer shows nothing in this window.
         if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
               std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");
+    }
+    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() > proxyCalls.shots() / 4, "the flashlight's pictures are written down",
+                                 std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it");
+    if (!picturesAgainst.empty()) {
+        const size_t differing = proxyCalls.compareShots(picturesAgainst);
+        check(differing == 0 && proxyCalls.brightened() > proxyCalls.shots() / 4, "a flashlight lights the model, its decals and a mesh in its place as stock's does",
+              std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it, " + std::to_string(differing) + " differ");
     }
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");
     studio->Shutdown();

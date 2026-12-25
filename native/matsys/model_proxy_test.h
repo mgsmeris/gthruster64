@@ -65,6 +65,7 @@ public:
         std::function<void(const sr::Vec3& target)> lookAt;
         std::function<void(sr::DecalHandle)> setDecals;
         std::function<void(g64ms::IMaterial& material)> addDecal;
+        std::function<void(g64ms::IMaterial* material)> renderMesh;   // draws a square of this material in the model's place, null: the model again
         std::function<std::array<int, 3>()> picture;      // what the middle of the target shows; clears it
     };
 
@@ -75,6 +76,7 @@ public:
         if (made_.empty()) make();
         ++models_;
         line("=" + model);
+        model_ = model;
         for (int turn = 0; turn < 3; ++turn) {
             for (int i = 0; i < materials && i < 32; ++i) studio.ForcedMaterialOverrideByIndex(i, asStudio(made_[static_cast<size_t>(i + turn) % made_.size()]), false);
             for (const float alpha : {1.0f, 0.75f}) {
@@ -116,9 +118,16 @@ public:
         record("shadows, opaque", [&] { draws.model(sr::kDrawOpaqueOnly); });
         record("shadows, none wanted", [&] { draws.model(sr::kDrawNoShadows); });
         record("static prop shadows", draws.propShadows);
+        draws.renderMesh(made_[0]);
+        for (const int flags : {0, int(sr::kDrawOpaqueOnly), int(sr::kDrawTranslucentOnly), int(sr::kDrawNoShadows), int(sr::kDrawShadowDepthTexture)}) {
+            record("mesh, shadows " + std::to_string(flags), [&] { draws.model(flags); });
+            record("static prop with a mesh, shadows " + std::to_string(flags), [&] { draws.staticProp(flags); });
+        }
+        draws.renderMesh(nullptr);
         studio.ClearAllShadows();
         draws.setDecals(nullptr);
         studio.ResetMaterialOverridesByIndex();
+        litPictures(studio, decals, draws);
 
         for (const sr::OverrideType type : {sr::OverrideType::Normal, sr::OverrideType::BuildShadows}) {
             studio.ForcedMaterialOverrideByIndex(0, asStudio(made_[2]), false);
@@ -169,6 +178,75 @@ public:
         compare(seen(coloured_, 1.0f, half), seen(unlit_, 1.0f, grey), seen(unlit_, 1.0f, half));
         studio.SetColorModulation(white);
         studio.SetAlphaModulation(1.0f);
+    }
+
+    // What a flashlight adds to a model, its decals and a mesh in its place: the middle of the target.
+    void litPictures(sr::IStudioRenderGMod& studio, sr::DecalHandle decals, const Draws& draws) {
+        alignas(16) char flashlight[0x200] = {};
+        auto* state = new (flashlight) FlashlightState_t();
+        state->m_pSpotlightTexture = reinterpret_cast<ITexture*>(system_.FindTexture("vgui/white", "Other textures", true, 0));
+        state->m_vecLightOrigin.Init(-100000.0f, 0.0f, 0.0f);
+        state->m_fConstantAtten = 1.0f;
+        state->m_FarZ = 1000000.0f;
+        for (float& c : state->m_Color) c = 0.15f;
+        // Every point lies in the middle of the light.
+        sr::Matrix4x4 projection = {{{0, 0, 0, 0.5f}, {0, 0, 0, 0.5f}, {0, 0, 0, 0.5f}, {0, 0, 0, 1}}};
+        const auto shot = [&](const std::string& name, const std::function<void(int)>& draw) {
+            std::array<std::array<int, 3>, 2> seen{};
+            for (const bool lit : {false, true}) {
+                if (lit) studio.AddShadow(nullptr, nullptr, reinterpret_cast<sr::FlashlightState*>(flashlight), &projection, nullptr);
+                draws.picture();
+                draw(sr::kDrawNoFlexes);   // decals that follow the flexes are not what is compared
+                seen[lit] = draws.picture();
+                studio.ClearAllShadows();
+                char text[80];
+                std::snprintf(text, sizeof text, "%d %d %d", seen[lit][0], seen[lit][1], seen[lit][2]);
+                shots_.push_back({model_ + ", " + name + (lit ? ", lit" : ""), text});
+            }
+            brightened_ += seen[1] != seen[0];
+        };
+        const float grey[3] = {0.4f, 0.4f, 0.4f};
+        studio.SetColorModulation(grey);
+        studio.ForcedMaterialOverride(asStudio(made_[2]), sr::OverrideType::Normal);
+        shot("model", draws.model);
+        draws.setDecals(decals);
+        shot("model with decals", draws.model);
+        shot("static prop with decals", draws.staticProp);
+        studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+        draws.renderMesh(made_[2]);
+        shot("mesh", draws.model);
+        shot("static prop with a mesh and decals", draws.staticProp);
+        draws.renderMesh(nullptr);
+        draws.setDecals(nullptr);
+        const float white[3] = {1, 1, 1};
+        studio.SetColorModulation(white);
+    }
+    struct Shot {
+        std::string name, colour;
+    };
+    size_t shots() const { return shots_.size(); }
+    size_t brightened() const { return brightened_; }
+    bool writeShots(const std::string& path) const {
+        std::ofstream file(path, std::ios::binary);
+        for (const Shot& shot : shots_) file << shot.name << "|" << shot.colour << "\n";
+        return static_cast<bool>(file.flush());
+    }
+    // The pictures that differ from the file's by more than the tolerance.
+    size_t compareShots(const std::string& path) const {
+        std::ifstream file(path, std::ios::binary);
+        size_t differing = 0, i = 0;
+        for (std::string text; std::getline(file, text); ++i) {
+            const size_t bar = text.find('|');
+            std::array<int, 3> theirs{}, ours{};
+            std::sscanf(text.c_str() + bar + 1, "%d %d %d", &theirs[0], &theirs[1], &theirs[2]);
+            const bool there = i < shots_.size() && shots_[i].name == text.substr(0, bar);
+            if (there) std::sscanf(shots_[i].colour.c_str(), "%d %d %d", &ours[0], &ours[1], &ours[2]);
+            int apart = there ? 0 : 255;
+            for (int c = 0; c < 3; ++c) apart = (std::max)(apart, std::abs(theirs[c] - ours[c]));
+            if (apart <= kPictureTolerance) continue;
+            if (differing++ < kShown) std::printf("    differs: %s, ours %d %d %d\n", text.c_str(), ours[0], ours[1], ours[2]);
+        }
+        return differing + (i != shots_.size());
     }
 
     size_t models() const { return models_; }
@@ -274,6 +352,9 @@ private:
     RecordedProxies& proxies_;
     std::vector<g64ms::IMaterial*> made_, decals_, shadows_;
     std::vector<std::string> lines_;
+    std::string model_;
+    std::vector<Shot> shots_;
+    size_t brightened_ = 0;
     g64ms::IMaterial *unlit_ = nullptr, *coloured_ = nullptr;
     std::array<g64ms::IMaterial*, 2> eyes_{};
     size_t written_ = 0;

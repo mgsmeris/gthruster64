@@ -121,7 +121,8 @@ public:
     explicit StockDirectPath(g64ms::IMaterialSystem& system) : system_(system) {}
     void flush() override;
     void drawQuads(DebugMaterial material, const DebugQuad* quads, size_t count) override;
-    void drawRenderMesh(void* mesh, void* material, void* proxyData, const float matrix[16]) override;
+    void drawRenderMesh(void* mesh, void* material, void* proxyData, const BoneMatrix& meshToWorld) override;
+    void setFlashlight(const ShadowState* flashlight) override;
     void* debugMaterial(DebugMaterial material) override;
 
 private:
