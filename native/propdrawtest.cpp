@@ -199,7 +199,7 @@ static TestPass g_testPass;
 
 // ---- scenes
 
-struct Rates { double decals, shadows, missingColors, unloadedColors, noLight, lit, hidden, unloadedModel, styles, coloured = 0.0, proxies = 0.0, repeats = 0.0; };
+struct Rates { double decals, shadows, missingColors, unloadedColors, noLight, lit, hidden, unloadedModel, styles, coloured = 0.0, proxies = 0.0, repeats = 0.0, lightmaps = 0.0; };
 
 static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, int propCount, const Rates& rate)
 {
@@ -265,6 +265,7 @@ static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, in
             auto colors = std::make_unique<ColorData>();
             const int count = CountColorMeshes(model.hardware);
             void* meshes = colors->meshes;
+            if (rate.lightmaps > 0.0 && chance(rate.lightmaps)) colors->meshes[0].lightmap = colors.get();
             memcpy(colors->bytes, &count, 4);
             memcpy(colors->bytes + ColorMeshes, &meshes, 8);
             colors->bytes[ColorFlags] = chance(rate.unloadedColors) ? char(chance(0.5) ? 0 : ColorRetry) : char(chance(0.5) ? ColorValid : ColorLoaded | ColorCreated);
@@ -524,6 +525,9 @@ int main()
     Compare("all kinds", random, 40, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.3, 0.05, 0.1 }, false);
     Compare("coloured props and proxies", random, 60, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.4, 0.05, 0.1, 0.1, 0.1 }, false);
     Compare("repeatable proxies", random, 60, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.4, 0.05, 0.1, 0.0, 0.0, 0.3 }, false);
+    // Each draw of a material leaves the prop's lightmap in it: every draw has to come in the engine's order.
+    Compare("props with a lightmap texture", random, 40, 30, 300, { 0, 0, 0, 0, 0, 0.3, 0, 0.05, 0.1, 0, 0, 0, 0.1 }, true);
+    Compare("hidden props with a lightmap texture", random, 40, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0, 0.3, 0.4, 0.05, 0.1, 0, 0, 0, 0.1 }, false);
     Compare("one model", random, 20, 1, 50, { 0, 0, 0, 0, 0, 0.5, 0.2, 0, 0.1 }, false);
     Compare("a single prop", random, 40, 1, 1, { 0, 0, 0, 0, 0, 0.5, 0, 0, 0.1 }, false);
 

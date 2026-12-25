@@ -626,6 +626,11 @@ int main(int argc, char** argv) {
                 };
                 draws.lookAt = [&](const sr::Vec3& target) { studio->SetEyeViewTarget(model.files.mdl.data(), 0, target); };
                 draws.setDecals = [&](sr::DecalHandle decals) { info.decals = decals; };
+                std::vector<sr::ColorMeshInfo> colorMeshes(1024);
+                draws.setLightmap = [&](g64ms::ITexture* lightmap) {
+                    for (sr::ColorMeshInfo& mesh : colorMeshes) mesh.lightmap = lightmap;
+                    info.colorMeshes = lightmap ? colorMeshes.data() : nullptr;
+                };
                 draws.addDecal = [&](g64ms::IMaterial& material) {
                     float ray[24] = {};
                     ray[0] = eye.x; ray[1] = eye.y; ray[2] = eye.z;

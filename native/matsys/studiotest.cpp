@@ -1,5 +1,5 @@
 // The renderer's studiorender services against the stock-interface path (docs/studiorender-rewrite.md 4.1): the same draws are
-// recorded into ordered slots of G64StudioServices005 (executed by the render thread) and carried out at once on the material system's
+// recorded into ordered slots of G64StudioServices006 (executed by the render thread) and carried out at once on the material system's
 // render context by the stream the stock-interface path of studiorender.dll uses, into one render target each. The two images must be
 // equal, byte for byte, and must show what the draws describe.
 // Usage: studiotest <mode> [bin dir]   mode 1 queued inline, 2 queued threaded (mode 0 has no render queue: the services are not served).
@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     system->ModInit();
 
     auto* services = static_cast<sr::StudioServiceSet*>(createInterface(sr::kStudioServicesName, nullptr));
-    check(services && services->front && services->geometry, "G64StudioServices005 is served in the queued modes");
+    check(services && services->front && services->geometry, "G64StudioServices006 is served in the queued modes");
     if (!services) return 1;
     sr::RenderFront& front = *services->front;
     sr::GeometryService& geometryService = *services->geometry;

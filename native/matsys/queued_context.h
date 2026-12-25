@@ -97,6 +97,7 @@ public:
 
     const std::vector<std::string>& unsupportedCalls() const { return unsupportedNames_; }
     RenderQueue& queue() { return queue_; }
+    TextureServices& textures() { return textures_; }
 
     // What a bind makes ready for a draw the render thread runs later: the material and the copy of its variables the draw reads.
     struct PreparedBind {

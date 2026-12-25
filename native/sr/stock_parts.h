@@ -38,6 +38,7 @@ public:
     void writeEyeVars(void* material, const EyeVars& vars) override;
     void writeEyeGlint(void* material, TextureHandle glint) override;
     bool modulate(void* material, const float* color, float alpha) override;
+    void setLightmap(void* material, void* texture) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const LightDesc* lights) override;

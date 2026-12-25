@@ -444,7 +444,9 @@ inline void PassBy(const Scratch& s)
 }
 
 // Sorts the props into those hidden (passedBy if they leave something), those to draw here (records) and those for the engine (toEngine).
-inline void Gather(Scratch& s, char* modelRender, const Prop* props, int count, void* context, bool cubemaps)
+// False when the array is the engine's: a prop has a lightmap texture, which every draw of its materials leaves in them or takes away,
+// so the order of all of them counts.
+inline bool Gather(Scratch& s, char* modelRender, const Prop* props, int count, void* context, bool cubemaps)
 {
     s.records.clear();
     s.lighting.clear();
@@ -461,6 +463,11 @@ inline void Gather(Scratch& s, char* modelRender, const Prop* props, int count, 
         if (hidden && !ToPassBy(model, static_cast<int16_t>(prop.skin))) continue;
         Record record = { &prop, nullptr, nullptr, index, 0, NoLighting };
         if (!hidden && !Prepare(s, modelRender, prop, model, cubemaps, &record)) { s.toEngine.push_back(prop); continue; }
+        if (record.colors && At<void*>(record.colors, offsetof(sr::ColorMeshInfo, lightmap)))
+        {
+            g_colours.models.push_back(prop.model);
+            return false;
+        }
         const float origin[3] = { prop.modelToWorld[3], prop.modelToWorld[7], prop.modelToWorld[11] };
         const float pixels = Call<float>(context, CtxPixelDiameter, static_cast<const float*>(origin), 0.5f);
         record.lod = LodFor(*model.hardware, pixels);
@@ -475,6 +482,7 @@ inline void Gather(Scratch& s, char* modelRender, const Prop* props, int count, 
         model.largest = (std::max)(model.largest, pixels);
         s.records.push_back(record);
     }
+    return true;
 }
 
 // The engine's order: models by their largest prop, then skin, then LOD; the props that need lighting after the others.
@@ -510,8 +518,7 @@ inline uint64_t DrawProps(char* modelRender, const Prop* props, int count, bool 
     Scratch& s = g_scratch;
     Call(modelCache, CacheBeginLock);
     Call(context, CtxAcquire);
-    const bool ours = FindModels(s, props, count, modelCache);
-    if (ours) Gather(s, modelRender, props, count, context, specular != 0);
+    const bool ours = FindModels(s, props, count, modelCache) && Gather(s, modelRender, props, count, context, specular != 0);
     if (ours && (!s.records.empty() || !s.passedBy.empty()))
     {
         SortRecords(s);

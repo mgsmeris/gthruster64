@@ -285,6 +285,7 @@ struct StudioDrawer::MeshPass {
     void* proxyData;
     std::pmr::vector<BindToken>* binds;
     std::pmr::vector<uint32_t>* meshIds;
+    void* lightmap = nullptr;                                  // of the draw's colour meshes: the first one's (stock 0x4C6B)
     std::pmr::vector<std::pair<int, void*>>* eyes = nullptr;   // the eyes gone through and their materials
 };
 
@@ -299,9 +300,17 @@ struct StudioDrawer::Entered {
 
 // What stock does with one mesh before its bind (studiorender 0x45F0): the material drawn gets the modulation of the context, then its
 // proxies run. Behind a typed override the material it stands in front of gets full alpha; a shadow build binds it as well. A depth
-// pass draws with the depth material that suits it, whatever material came with the override, and leaves that one's colour alone.
+// pass draws with the depth material that suits it, whatever material came with the override, and leaves that one's colour alone. The
+// last thing before the bind is the lightmap.
 StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own) {
     const OverrideState::Choice choice = pass.overrides.choose(texture, own);
+    if (!args.runsProxies && choice.type == OverrideType::Normal) return {choice.material};   // what the first instance left in the material holds
+    const Entered entered = readyMaterial(block, args, pass, choice, texture, own);
+    if (entered.material) front_.setLightmap(entered.material, pass.lightmap);
+    return entered;
+}
+
+StudioDrawer::Entered StudioDrawer::readyMaterial(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, const OverrideState::Choice& choice, int texture, void* own) {
     Entered entered;
     entered.material = choice.material;
     if (!args.modulates || ((block.config.flags & kConfigWireframe) && choice.type == OverrideType::Normal && choice.material == own)) {
@@ -413,7 +422,8 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     // Counted first: a proxy that draws a model may change the front's list of shadows.
     const std::span<const ShadowCaster> shadows(args.shadows, args.shadows ? static_cast<size_t>(args.numShadows) : 0);
     const auto flashlights = std::count_if(shadows.begin(), shadows.end(), isFlashlight);
-    MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr, out ? &out->eyes : nullptr};
+    MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr,
+                 args.colorMeshes ? args.colorMeshes->lightmap : nullptr, out ? &out->eyes : nullptr};
     bool gone = false, ran = false;   // through the model's own materials
     const auto goThrough = [&] {
         if (gone && !ran) return;     // it would change nothing

@@ -167,8 +167,10 @@ public:
     // The variables of an eye's material that it has (game thread, before its bind), and the glint made for it.
     virtual void writeEyeVars(void* material, const EyeVars& vars) { (void)material; (void)vars; }
     virtual void writeEyeGlint(void* material, TextureHandle glint) { (void)material; (void)glint; }
-    // Whether modulate with these values would change nothing.
-    virtual bool holdsModulation(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
+    // $lightmap of a material that is about to be bound for a mesh, if it has one: the lightmap of the draw's colour meshes, or null.
+    virtual void setLightmap(void* material, void* texture) { (void)material; (void)texture; }
+    // Whether modulate with these values and setLightmap without a lightmap would change nothing.
+    virtual bool holdsDrawState(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
     // The light of the draws that follow, on the material system's context as stock keeps it: the game changes it there itself between
     // two calls of the studio renderer (the engine turns the local lights off for static props with baked colours).

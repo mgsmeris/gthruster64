@@ -10,10 +10,13 @@
 #include <utility>
 
 #include "diag.h"
+#include "render/textures/gmod_interfaces.h"
 
 namespace g64ms {
 
 namespace {
+
+g64tex::gmod::ITexture* asTexture(ITexture* texture) { return reinterpret_cast<g64tex::gmod::ITexture*>(texture); }
 
 constexpr int kVecComponents = 4;
 constexpr int kMatrixElements = 16;
@@ -159,7 +162,23 @@ MaterialVar::MaterialVar(std::string_view name, uint16_t symbol, IMaterialIntern
     m_nameSymbol = symbol;
 }
 
-MaterialVar::~MaterialVar() { releaseString(); }
+MaterialVar::~MaterialVar() {
+    dropKept();
+    releaseString();
+}
+
+void MaterialVar::keepTexture() {
+    ITexture* texture = storedTexture();
+    if (!texture || texture == kLocalCubemapTexture || texture == keptTexture_) return;
+    asTexture(texture)->IncrementReferenceCount();
+    dropKept();
+    keptTexture_ = texture;
+}
+
+void MaterialVar::dropKept() {
+    if (keptTexture_) asTexture(std::exchange(keptTexture_, nullptr))->DecrementReferenceCount();
+    if (keptMaterial_) std::exchange(keptMaterial_, nullptr)->DecrementReferenceCount();
+}
 
 void MaterialVar::takeName(const MaterialVar& source) {
     name_ = source.name_;
@@ -205,10 +224,12 @@ std::unique_ptr<MaterialVar> MaterialVar::FromVmtNode(const VmtDoc& doc, uint32_
 }
 
 void MaterialVar::setType(MaterialVarType type) {
+    if (keptTexture_ || keptMaterial_) dropKept();
     m_typeBits = static_cast<uint8_t>((m_typeBits & ~kTypeMask) | type);
 }
 
 void MaterialVar::setVectorComponentsType(int components) {
+    if (keptTexture_ || keptMaterial_) dropKept();
     m_typeBits = static_cast<uint8_t>((m_typeBits & kFakeBit) | MATERIAL_VAR_TYPE_VECTOR |
                                       (components << kComponentShift));
 }

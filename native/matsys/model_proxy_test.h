@@ -66,6 +66,7 @@ public:
         std::function<void(sr::DecalHandle)> setDecals;
         std::function<void(g64ms::IMaterial& material)> addDecal;
         std::function<void(g64ms::IMaterial* material)> renderMesh;   // draws a square of this material in the model's place, null: the model again
+        std::function<void(g64ms::ITexture* lightmap)> setLightmap;   // of the colour meshes the draws have; null: they have none
         std::function<std::array<int, 3>()> picture;      // what the middle of the target shows; clears it
         std::function<bool(g64ms::IMaterial& decal)> faceDecal;   // the last of the model: looks at its face and puts a decal there; false without one
         bool facesFlex = true;                            // false for a pair that makes no morphs (0x42E10)
@@ -131,6 +132,7 @@ public:
         draws.setDecals(nullptr);
         studio.ResetMaterialOverridesByIndex();
         litPictures(studio, decals, draws);
+        lightmaps(studio, draws);
 
         for (const sr::OverrideType type : {sr::OverrideType::Normal, sr::OverrideType::BuildShadows}) {
             studio.ForcedMaterialOverrideByIndex(0, asStudio(made_[2]), false);
@@ -242,6 +244,47 @@ public:
         const float white[3] = {1, 1, 1};
         studio.SetColorModulation(white);
     }
+
+    // What a draw leaves in $lightmap, whatever was in it before.
+    void lightmaps(sr::IStudioRenderGMod& studio, const Draws& draws) {
+        g64ms::IMaterial& material = *made_[2];
+        g64ms::IMaterialVar& var = *material.FindVar("$lightmap", nullptr, true);
+        g64ms::ITexture* white = system_.FindTexture("vgui/white", "Other textures", true, 0);
+        g64ms::ITexture* light = system_.FindTexture("effects/flashlight001", "Other textures", true, 0);
+        if (!procedural_) procedural_ = system_.CreateProceduralTexture("g64proxy_lightmap", "Lightmaps", 8, 8, IMAGE_FORMAT_BGRA8888, 0);
+        const std::pair<const char*, std::function<void()>> befores[] = {
+            {"nothing", [&] { var.SetUndefined(); }},
+            {"a number", [&] { var.SetFloatValue(3.0f); }},
+            {"a texture", [&] { var.SetTextureValue(white); }},
+            {"a procedural texture", [&] { var.SetTextureValue(procedural_); }},
+            {"a missing texture", [&] { var.SetTextureValue(system_.FindTexture("g64/no_such_texture", "Other textures", false, 0)); }},
+            {"a name", [&] { var.SetStringValue("vgui/white"); }},
+            {"a missing name", [&] { var.SetStringValue("g64/no_such_texture"); }},
+        };
+        studio.ForcedMaterialOverride(asStudio(&material), sr::OverrideType::Normal);
+        for (const auto& [name, set] : befores) {
+            line(std::string("- lightmap, ") + name + " before");
+            const auto draw = [&](const char* how, g64ms::ITexture* lightmap, const std::function<void(int)>& with, int flags) {
+                draws.setLightmap(lightmap);
+                with(flags);
+                line(std::string(how) + ": " + textureIn(var));
+            };
+            set();
+            draw("model", nullptr, draws.model, 0);
+            draw("model again", nullptr, draws.model, 0);
+            set();
+            draw("model, not its pass", nullptr, draws.model, sr::kDrawTranslucentOnly);
+            set();
+            draw("prop", nullptr, draws.staticProp, 0);
+            draw("prop with one", light, draws.staticProp, 0);
+            draw("prop without", nullptr, draws.staticProp, 0);
+            draw("prop with a procedural one", procedural_, draws.staticProp, 0);
+            draw("prop without that", nullptr, draws.staticProp, 0);
+        }
+        draws.setLightmap(nullptr);
+        var.SetUndefined();
+        studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+    }
     struct Shot {
         std::string name, colour;
     };
@@ -352,6 +395,11 @@ private:
         shadows_ = {create("g64proxy_shadow0", "UnlitGeneric", {{"$model", "1"}, {"$translucent", "1"}}, {{"G64Shadow", 0.0f}}),
                     create("g64proxy_shadow1", "UnlitGeneric", {{"$model", "1"}}, {{"G64Shadow", 0.0f}})};
     }
+    static std::string textureIn(g64ms::IMaterialVar& var) {
+        if (var.type() != g64ms::MATERIAL_VAR_TYPE_TEXTURE) return "type " + std::to_string(var.type());
+        auto* texture = reinterpret_cast<g64tex::gmod::ITexture*>(var.GetTextureValue());
+        return std::string(texture->GetName()) + (texture->IsError() ? ", an error" : "");
+    }
     void line(std::string text) { lines_.push_back(std::move(text)); }
     void record(const std::string& name, const std::function<void()>& draw) {
         line("- " + name);
@@ -380,6 +428,7 @@ private:
     size_t brightened_ = 0;
     g64ms::IMaterial *unlit_ = nullptr, *coloured_ = nullptr;
     std::array<g64ms::IMaterial*, 2> eyes_{};
+    g64ms::ITexture* procedural_ = nullptr;
     size_t written_ = 0;
     size_t models_ = 0, calls_ = 0, pictures_ = 0, wrongPictures_ = 0;
 };

@@ -139,6 +139,7 @@ private:
     struct Prepared;
     void writeEye(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, void* material);
     Entered enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own);
+    Entered readyMaterial(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, const OverrideState::Choice& choice, int texture, void* own);
     bool walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass);
     void runDecalProxies(const DecalLodView& decals);
     void prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out);

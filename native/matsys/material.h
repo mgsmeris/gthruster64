@@ -91,7 +91,10 @@ public:
         return page_;
     }
     // Drops the page reference without touching the page again: the dictionary's teardown, where the page may already be gone.
-    void forgetPage() { page_ = nullptr; }
+    void forgetPage() {
+        page_ = nullptr;
+        for (const std::unique_ptr<MaterialVar>& var : vars_) var->forgetKept();
+    }
     // ---- a change of the shader configuration (material_rebuild.h). Game thread, with the load jobs paused and every recorded frame drawn.
     // Builds the vars and shader state the .vmt gives under the configuration the shaders read now, beside the ones the material draws
     // with. Nothing to do for a material that has no shader state yet: its load comes later and sees the new configuration itself.
@@ -202,7 +205,9 @@ public:
     IMaterial* GetMaterialPage() override { return subRectPage(); }
     IMaterialVar* FindVar(const char* name, bool* found, bool complain = true) override;
     // $treesway, null without one. Asked for every model tested against the occluders, so the material remembers where it is. Game thread.
-    const IMaterialVar* treeSwayVar();
+    const IMaterialVar* treeSwayVar() { return knownVar(KnownVar::TreeSway); }
+    // The same for $lightmap, asked for every mesh that is drawn.
+    MaterialVar* lightmapVar() { return knownVar(KnownVar::Lightmap); }
     // The mapping size of the representative texture; 64 without one (stock 0x11000). The engine divides the texture coordinates of the
     // world's surfaces by it: water, which has a normal map only, gets the size of its waves from it. vguimatsurface sizes its texture
     // regions by it. A sub-rectangle's is its $Size.
@@ -362,8 +367,11 @@ private:
     MaterialProxySet proxies_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
-    const MaterialVar* treeSwayVar_ = nullptr;   // in vars_, once treeSwayKnown_; every change of vars_ clears treeSwayKnown_
-    bool treeSwayKnown_ = false;
+    // Vars asked for by name very often: in vars_, once their bit in knownVarsFound_ is set; every change of vars_ clears the bits.
+    enum class KnownVar : uint8_t { TreeSway, Lightmap, Count };
+    MaterialVar* knownVar(KnownVar which);
+    MaterialVar* knownVars_[static_cast<size_t>(KnownVar::Count)] = {};
+    uint8_t knownVarsFound_ = 0;
     std::string shaderOverride_;
     uint32_t shaderSection_ = VmtDoc::kNone;   // in source_: its keys come before the root's
     std::vector<uint32_t> textNodes_;          // in source_: numbers that count as text (readKeys)

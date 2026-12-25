@@ -1,4 +1,5 @@
 #include "stock_parts.h"
+#include "draw_vars.h"
 #include "eyes.h"
 
 #include <algorithm>
@@ -136,6 +137,12 @@ void* StockFront::depthMaterial(void* handle, bool colour) {
 
 void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVars(*static_cast<IMaterial*>(material), vars); }
 void StockFront::writeEyeGlint(void* material, TextureHandle glint) { storeEyeGlint<g64ms::ITexture>(*static_cast<IMaterial*>(material), glint); }
+
+void StockFront::setLightmap(void* material, void* texture) {
+    static unsigned int token = 0;
+    if (IMaterialVar* var = static_cast<IMaterial*>(material)->FindVarFast("$lightmap", &token))
+        storeLightmap(*var, static_cast<g64ms::ITexture*>(texture), [&](const char* name) { return system_.FindTexture(name, kLightmapGroup, true, 0); });
+}
 
 bool StockFront::modulate(void* handle, const float* color, float alpha) {
     auto* material = static_cast<IMaterial*>(handle);

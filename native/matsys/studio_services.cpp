@@ -14,6 +14,7 @@
 #include "render_context.h"
 #include "var_block.h"
 #include "vmt.h"
+#include "../sr/draw_vars.h"
 #include "../sr/eyes.h"
 
 extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
@@ -217,10 +218,20 @@ bool StudioServices::countsProxies(void* material) { return materialOf(material)
 void StudioServices::runProxies(void* material, void* proxyData) { materialOf(material)->CallBindProxy(proxyData); }
 bool StudioServices::isTranslucent(void* material) { return materialOf(material)->translucentNow(); }
 
-bool StudioServices::holdsModulation(void* handle, const float* color, float alpha) {
-    const Material* material = materialOf(handle);
-    if (const Material* page = material->subRectPage()) material = page;
-    return material->holdsModulation(color, alpha);
+bool StudioServices::holdsDrawState(void* handle, const float* color, float alpha) {
+    Material* material = materialOf(handle);
+    if (Material* page = material->subRectPage()) material = page;
+    if (!material->holdsModulation(color, alpha)) return false;
+    const MaterialVar* lightmap = material->lightmapVar();
+    return !lightmap || !lightmap->IsDefined();
+}
+
+// Every mesh of every draw comes here, nearly always with nothing to write: a write makes the material's next bind copy its variables.
+void StudioServices::setLightmap(void* handle, void* texture) {
+    MaterialVar* var = materialOf(handle)->lightmapVar();
+    if (!var || (texture ? var->storedTexture() == texture : !var->IsDefined())) return;
+    sr::storeLightmap(*var, static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().load(name, sr::kLightmapGroup, 0); });
+    var->keepTexture();
 }
 
 void* StudioServices::depthMaterial(void* handle, bool colour) {

@@ -75,6 +75,10 @@ public:
     // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
     // kLocalCubemapTexture for "env_cubemap".
     ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
+    // Holds a reference on the texture the var has now until it gets another value, for a texture that may go before the var does.
+    void keepTexture();
+    // Drops what the var holds references on without touching it: the teardown, where it may be gone already.
+    void forgetKept() { keptTexture_ = nullptr; keptMaterial_ = nullptr; }
     const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }
     // The write of SetFloatValue and SetVecValue without the report to the owner; false when the value was there already.
@@ -116,11 +120,15 @@ private:
     void releaseString();
     void storeString(const char* text);
     void changed();
+    void dropKept();
 
     std::shared_ptr<const std::string> name_;   // never changes: copies of the var on other threads read it too
     IMaterialInternal* owner_ = nullptr;
     ITexture* texture_ = nullptr;
     IMaterial* material_ = nullptr;
+    // What the var holds a reference on (stock 0x25BF0 gives it back). A copy made by assignValue holds none.
+    ITexture* keptTexture_ = nullptr;
+    IMaterial* keptMaterial_ = nullptr;
     std::unique_ptr<VMatrix> matrix_;
     uint32_t fourccType_ = 0;
     void* fourccData_ = nullptr;

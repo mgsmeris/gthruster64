@@ -51,7 +51,8 @@ public:
     void* depthMaterial(void* material, bool colour) override;
     void writeEyeVars(void* material, const sr::EyeVars& vars) override;
     void writeEyeGlint(void* material, sr::TextureHandle glint) override;
-    bool holdsModulation(void* material, const float* color, float alpha) override;
+    bool holdsDrawState(void* material, const float* color, float alpha) override;
+    void setLightmap(void* material, void* texture) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;

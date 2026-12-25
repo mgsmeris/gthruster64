@@ -668,7 +668,7 @@ bool StudioRenderFront::propHoldsWhite(const void* hardwareData, int skin) const
     const HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
     if (!model) return true;
     static constexpr float kWhite[3] = {1.0f, 1.0f, 1.0f};
-    const auto holds = [&](void* material) { return !material || services_->front->holdsModulation(material, kWhite, 1.0f); };
+    const auto holds = [&](void* material) { return !material || services_->front->holdsDrawState(material, kWhite, 1.0f); };
     if (std::all_of(model->materials.begin(), model->materials.end(), holds)) return true;
     // Some other skin's material may never be drawn.
     for (const LodGeometry& lod : model->lodGeometry)

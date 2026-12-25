@@ -292,7 +292,7 @@ MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
     var->setOwner(varOwner_);
     closeBlockPool();
     vars_.push_back(std::move(var));
-    treeSwayKnown_ = false;
+    knownVarsFound_ = 0;
     return vars_.back().get();
 }
 
@@ -423,7 +423,7 @@ bool Material::buildVars() {
     closeBlockPool();
     shaderParamsInitialised_ = false;
     vars_.clear();
-    treeSwayKnown_ = false;
+    knownVarsFound_ = 0;
     paramPointers_.clear();
     shaderName_.clear();
     shaderDef_ = nullptr;
@@ -719,15 +719,17 @@ IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
     return &dummy;
 }
 
-const IMaterialVar* Material::treeSwayVar() {
+MaterialVar* Material::knownVar(KnownVar which) {
+    static constexpr const char* kNames[] = {"$treesway", "$lightmap"};
+    static_assert(std::size(kNames) == static_cast<size_t>(KnownVar::Count));
     if (Material* page = subRectPage())
-        if (const IMaterialVar* pageVar = page->treeSwayVar()) return pageVar;
-    settle();
-    if (!treeSwayKnown_) {
-        treeSwayVar_ = findOwnVar("$treesway");
-        treeSwayKnown_ = true;
+        if (MaterialVar* pageVar = page->knownVar(which)) return pageVar;
+    const size_t index = static_cast<size_t>(which);
+    if (!(knownVarsFound_ & 1u << index)) {
+        knownVars_[index] = findOwnVar(kNames[index]);
+        knownVarsFound_ |= 1u << index;
     }
-    return treeSwayVar_;
+    return knownVars_[index];
 }
 
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
@@ -851,7 +853,7 @@ void Material::Uncache(bool preserveVars) {
         releasePublishedVars();
         closeBlockPool();
         vars_.clear();
-        treeSwayKnown_ = false;
+        knownVarsFound_ = 0;
         paramPointers_.clear();
         precachedVars_ = false;
     }
@@ -877,7 +879,7 @@ bool Material::adoptReplacement(uint32_t generation) {
     closeBlockPool();
     Material& other = *replacement_;
     vars_.swap(other.vars_);
-    treeSwayKnown_ = other.treeSwayKnown_ = false;
+    knownVarsFound_ = other.knownVarsFound_ = 0;
     paramPointers_.swap(other.paramPointers_);
     shaderName_.swap(other.shaderName_);
     shaderOverride_.swap(other.shaderOverride_);
