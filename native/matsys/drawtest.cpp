@@ -147,6 +147,11 @@ public:
     std::vector<std::string> firstTextures;
     bool read(std::string_view path, std::vector<char>& bytes) override {
         constexpr std::string_view kPrefix = "materials/g64test/unlit", kPropPrefix = "materials/g64test/prop";
+        if (path == "materials/g64test/animated.vmt") {
+            constexpr std::string_view kAnimated = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"effects/breenscreen_static01_\"\n\t\"$frame\" 0\n}\n";
+            bytes.assign(kAnimated.begin(), kAnimated.end());
+            return true;
+        }
         constexpr std::string_view kFirstPrefix = "materials/g64test/first";
         if (path.substr(0, kFirstPrefix.size()) == kFirstPrefix) {
             const size_t first = static_cast<size_t>(std::atoi(std::string(path.substr(kFirstPrefix.size())).c_str()));
@@ -2008,6 +2013,57 @@ int main(int argc, char** argv) {
                     const int keptValidation = Sa12DebugErrors(first, sizeof first);
                     check(keptValidation == 0, "D3D12 validation layer: no errors with vertices kept", keptValidation ? first : "");
                 }
+            }
+
+            // An animated texture: the first draw makes the handles of all its frames ahead, then its larger mips come (the texture detail
+            // goes up), and only then is another frame drawn, by the workers: with the contents it has now, not with its handle's.
+            std::printf("handles made ahead of an animated texture\n");
+            {
+                Material* animated = dict.find("g64test/animated", "Other textures", false);
+                animated->Precache();
+                stack->settle(60000);
+                bool found = false;
+                g64ms::IMaterialVar* const frameVar = animated->FindVar("$frame", &found, false);
+                const auto frameOf = [&](int animationFrame, g64ms::BufferExecutor* workers) {
+                    constexpr int kQuads = 160;     // over each other: enough for a run
+                    frameVar->SetIntValue(animationFrame);
+                    g64ms::RenderQueue queue({&executor, 2, false, workers});
+                    g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                    queued.ClearColor4ub(255, 0, 255, 255);
+                    queued.ClearBuffers(true, true, false);
+                    for (int i = 0; i < kQuads; ++i) {
+                        queued.Bind(static_cast<g64ms::IMaterial*>(animated), nullptr);
+                        drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), animated->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED, 0, 0, kSize, kSize);
+                    }
+                    queued.endFrame();
+                    queued.finish();
+                    std::vector<uint8_t> pixels(static_cast<size_t>(kSize) * kSize * 4);
+                    context.readPixels(0, 0, kSize, kSize, pixels.data());
+                    return pixels;
+                };
+                const auto setDetail = [&](int picmip) {
+                    stack->setPicmip(picmip);
+                    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                    while (!stack->replacementsReady() && std::chrono::steady_clock::now() < giveUp) {
+                        stack->beginFrame();
+                        Sleep(1);
+                    }
+                    const bool ready = stack->replacementsReady();
+                    stack->applyReplacements();
+                    return ready;
+                };
+                const bool coarse = setDetail(2);
+                const uint64_t importsBefore = stack->imports();
+                frameOf(0, parallel.get());
+                const uint64_t made = stack->imports() - importsBefore;
+                check(found && made > 2 && made == static_cast<uint64_t>(animated->GetNumAnimationFrames()), "the first draw makes the handle of every animation frame",
+                      std::to_string(made) + " made");
+                const uint64_t runsBefore = parallel->totals().runs;
+                frameOf(0, parallel.get());
+                check(parallel->totals().runs > runsBefore, "and its draws are a parallel run");
+                const bool fine = setDetail(0);
+                const std::vector<uint8_t> later = frameOf(1, parallel.get()), laterAlone = frameOf(1, nullptr);
+                check(coarse && fine && later == laterAlone, "a later frame whose larger mips came before its first draw is drawn with them");
             }
 
             parallel.reset();
