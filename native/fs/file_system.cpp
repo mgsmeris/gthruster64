@@ -115,8 +115,9 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
     const PathIdChoice choice = choosePathId(name, pathId);
     name = choice.name;
     pathId = choice.pathId();
+    if (!name.empty() && isSlash(name.back())) return false;   // names a folder
     WIN32_FILE_ATTRIBUTE_DATA attributes;
-    if (isAbsolutePath(name)) {
+    if (isRootedPath(name)) {
         std::string osPath = toOsSeparators(name);
         if (!queryAttributes(osPath, attributes) || (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
         out = Location{};
@@ -130,12 +131,14 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
     // files are PATH_IS_NORMAL. FILTER_CULLNONPACK skips it too. Only the zip of a map counts as a pack.
     const std::string key = lookupKey(name);
     if (key.empty()) return false;
+    const bool dotted = hasDotComponent(name);
     std::string osPath;
     const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
     for (const SearchPathPtr& entry : set->paths) {
         if (!SearchPaths::takesPart(*set, *entry, pathId)) continue;
         if ((filter == kFilterCullPack && entry->isMapPack()) || (filter == kFilterCullNonPack && !entry->isMapPack())) continue;
         if (entry->isPack()) {
+            if (dotted && entry->pack->kind() == PackKind::Vpk) continue;
             const PackEntryId found = entry->pack->find(key);
             if (found != kNoPackEntry) {
                 out = Location{};
@@ -145,7 +148,7 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
                 out.type = entry->isMapPack() ? kPathMapPackFile : kPathNormal;
                 return true;
             }
-        } else {
+        } else if (key.back() != '.' && key.back() != ' ') {   // Windows would drop these; the stock DLL finds no such file
             composeLoosePath(entry->root, key, osPath);
             if (queryAttributes(osPath, attributes) && !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 out = Location{};
@@ -194,35 +197,49 @@ bool FileSystem::locateAheadOfAddons(std::string_view name, const char* pathId, 
     return false;
 }
 
-bool FileSystem::locateDirectory(std::string_view name, const char* pathId, std::string* looseOsPath) const {
+bool FileSystem::locateDirectory(std::string_view name, const char* pathId) const {
     const PathIdChoice choice = choosePathId(name, pathId);
     name = choice.name;
     pathId = choice.pathId();
     WIN32_FILE_ATTRIBUTE_DATA attributes;
-    if (isAbsolutePath(name)) {
+    if (isRootedPath(name)) {
         std::string osPath = toOsSeparators(name);
-        if (!queryAttributes(osPath, attributes) || !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
-        if (looseOsPath) *looseOsPath = std::move(osPath);
-        return true;
+        return queryAttributes(osPath, attributes) && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
     }
 
     const std::string key = lookupKey(name);
+    const bool dotted = hasDotComponent(name);
     std::string osPath;
     const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
     for (const SearchPathPtr& entry : set->paths) {
         if (!SearchPaths::takesPart(*set, *entry, pathId)) continue;
-        // The empty name is the root of the search path itself.
-        if (key.empty()) return true;
         if (entry->isPack()) {
             // The stock DLL does not know the directories of a map pack.
-            if (entry->pack->kind() != PackKind::MapPack && entry->pack->isDirectory(key)) return true;
+            if (entry->pack->kind() == PackKind::MapPack || (dotted && entry->pack->kind() == PackKind::Vpk)) continue;
+            // The empty name is the root of the search path itself.
+            if (key.empty() || entry->pack->isDirectory(key)) return true;
+        } else if (key.empty()) {
+            return true;
         } else {
             composeLoosePath(entry->root, key, osPath);
-            if (queryAttributes(osPath, attributes) && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                if (looseOsPath) *looseOsPath = std::move(osPath);
-                return true;
-            }
+            if (queryAttributes(osPath, attributes) && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return true;
         }
+    }
+    return false;
+}
+
+bool FileSystem::locateLoose(std::string_view name, const char* pathId, std::string& osPath) const {
+    const PathIdChoice choice = choosePathId(name, pathId);
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    if (isRootedPath(choice.name)) {
+        osPath = toOsSeparators(choice.name);
+        return queryAttributes(osPath, attributes);
+    }
+    const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
+    for (const SearchPathPtr& entry : set->paths) {
+        if (entry->isPack() || !SearchPaths::takesPart(*set, *entry, choice.pathId())) continue;
+        osPath = entry->root + '\\' + osSpelling(choice.name);
+        if (queryAttributes(osPath, attributes)) return true;
     }
     return false;
 }
@@ -319,13 +336,14 @@ bool FileSystem::relativeToFullPath(std::string_view name, const char* pathId, P
         if (location.isPackFile()) {
             const SearchPath& source = *location.searchPath;
             const std::string packPath = source.pack->kind() == PackKind::Vpk ? packDisplayPath(source.root) : source.root;
-            fullPath = packPath + '\\' + toOsSeparators(source.pack->entryPath(location.packEntry));
+            // A file of a VPK or an addon is named as the pack has it, any other as it was asked for.
+            fullPath = packPath + '\\' + (source.isMapPack() ? osSpelling(choosePathId(name, pathId).name) : toOsSeparators(source.pack->entryPath(location.packEntry)));
             // A map pack file has its whole path in lower case, like a loose file.
             if (source.isMapPack()) fullPath = toLowerAscii(fullPath);
             return true;
         }
-        fullPath = std::move(location.osPath);
-    } else if (filter == kFilterCullNonPack || !locateDirectory(name, pathId, &fullPath) || fullPath.empty()) {
+        fullPath = location.searchPath ? location.searchPath->root + '\\' + osSpelling(choosePathId(name, pathId).name) : std::move(location.osPath);
+    } else if (filter == kFilterCullNonPack || !locateLoose(name, pathId, fullPath)) {
         return false;
     }
     // The stock DLL returns the path of a loose file or directory in lower case.
@@ -392,25 +410,31 @@ const char* FileSystem::findFirst(std::string_view wildcard, const char* pathId,
     normalizeRelativeName(isAbsolutePath(wildcard) ? wildcard.substr(2) : wildcard, normalized);
     std::string_view directory, pattern;
     splitDirectoryAndName(normalized, directory, pattern);
-    if (pattern.empty()) return nullptr;
-    // With a slash at the end the stock DLL finds nothing, except in a VPK, where it lists all of the folder above.
-    const bool endsInSlash = wildcard.back() == '/' || wildcard.back() == '\\';
+    // Without a pattern, or with a slash at its end, the stock DLL finds nothing, except in a VPK, where it lists all of the folder
+    // above. A "." at the end is the folder itself, and in a VPK all that is in it.
+    const bool noPattern = pattern.empty();
+    const bool endsInSlash = !wildcard.empty() && isSlash(wildcard.back());
+    const bool endsInDot = !wildcard.empty() && wildcard.back() == '.' && (wildcard.size() == 1 || isSlash(wildcard[wildcard.size() - 2]));
+    const bool dotted = hasDotComponent(wildcard.substr(0, wildcard.size() - endsInDot));
 
     FindState state;
     std::vector<FindEntry> found;
-    if (isAbsolutePath(wildcard)) {
+    if (isRootedPath(wildcard) && !noPattern) {
         SearchPath drive;
-        drive.root = std::string(wildcard.substr(0, 2));
+        if (isAbsolutePath(wildcard)) drive.root = std::string(wildcard.substr(0, 2));
         collectLoose(drive, directory, pattern, found);
-    } else {
+    } else if (!isAbsolutePath(wildcard)) {
         const std::string packDirectory = toLowerAscii(directory);
+        const std::string dotDirectory = endsInDot ? toLowerAscii(normalized) : std::string();
         const std::shared_ptr<const SearchPathSet> set = paths_.snapshot();
         for (const SearchPathPtr& entry : set->paths) {
             if (!SearchPaths::takesPart(*set, *entry, pathId)) continue;
             if (entry->isPack()) {
-                collectPacked(*entry->pack, packDirectory, pattern, endsInSlash, found);
-            } else if (!endsInSlash) {
-                collectLoose(*entry, directory, pattern, found);
+                const bool isVpk = entry->pack->kind() == PackKind::Vpk;
+                if (isVpk ? dotted : noPattern) continue;
+                collectPacked(*entry->pack, isVpk && endsInDot ? dotDirectory : packDirectory, pattern, endsInSlash || noPattern || endsInDot, found);
+            } else if (!endsInSlash && (!noPattern || endsInDot)) {
+                collectLoose(*entry, directory, noPattern ? "." : pattern, found);
             }
         }
     }

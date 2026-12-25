@@ -25,6 +25,14 @@ bool isAbsolutePath(std::string_view name) {
     return name.size() >= 2 && name[1] == ':' && std::isalpha(static_cast<unsigned char>(name[0])) != 0;
 }
 
+bool isRootedPath(std::string_view name) { return isAbsolutePath(name) || (name.size() > 1 && isSlash(name[0])); }
+
+bool hasDotComponent(std::string_view name) {
+    for (size_t dot = name.find('.'); dot != std::string_view::npos; dot = name.find('.', dot + 1))
+        if ((dot == 0 || isSlash(name[dot - 1])) && (dot + 1 == name.size() || isSlash(name[dot + 1]))) return true;
+    return false;
+}
+
 void normalizeRelativeName(std::string_view name, std::string& out) {
     out.clear();
     out.reserve(name.size());
@@ -53,6 +61,16 @@ std::string toOsSeparators(std::string_view path) {
         if (c == '/') c = '\\';
     while (!converted.empty() && converted.back() == '\\') converted.pop_back();
     return converted;
+}
+
+std::string osSpelling(std::string_view name) {
+    std::string spelled;
+    spelled.reserve(name.size());
+    for (const char c : name) {
+        if (!isSlash(c)) spelled.push_back(c);
+        else if (spelled.empty() || spelled.back() != '\\') spelled.push_back('\\');
+    }
+    return spelled;
 }
 
 std::string joinRelative(std::string_view dir, std::string_view name) {

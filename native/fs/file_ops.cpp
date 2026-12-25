@@ -79,6 +79,9 @@ bool FileSystem::fileTime(std::string_view name, const char* pathId, int64_t& se
     if (locateFile(name, pathId, kFilterNone, location)) {
         uint64_t modified = location.modified;
         if (location.isPackFile()) {
+            // The stock DLL asks a VPK for the name as it is written here.
+            const Pack& pack = *location.searchPath->pack;
+            if (pack.kind() == PackKind::Vpk && choosePathId(name, pathId).name != pack.entryPath(location.packEntry)) return false;
             WIN32_FILE_ATTRIBUTE_DATA packAttributes;
             if (!GetFileAttributesExA(location.searchPath->root.c_str(), GetFileExInfoStandard, &packAttributes)) return false;
             modified = fileTimeOf(packAttributes);
@@ -86,9 +89,9 @@ bool FileSystem::fileTime(std::string_view name, const char* pathId, int64_t& se
         seconds = unixSecondsOf(modified);
         return true;
     }
-    std::string directory;
+    std::string found;
     WIN32_FILE_ATTRIBUTE_DATA attributes;
-    if (!locateDirectory(name, pathId, &directory) || directory.empty() || !GetFileAttributesExA(directory.c_str(), GetFileExInfoStandard, &attributes)) return false;
+    if (!locateLoose(name, pathId, found) || !GetFileAttributesExA(found.c_str(), GetFileExInfoStandard, &attributes)) return false;
     seconds = unixSecondsOf(fileTimeOf(attributes));
     return true;
 }

@@ -10,6 +10,11 @@ void makeLowerAscii(std::string& text);
 
 // True for a name that starts with a drive letter ("c:/...", "C:\...").
 bool isAbsolutePath(std::string_view name);
+// Also a name that starts with a slash and has more behind it: the stock DLL looks such a name up from the root of the current drive, not in the search paths.
+bool isRootedPath(std::string_view name);
+// Whether a component of the name is ".". A VPK of the stock DLL has no file or folder of such a name.
+bool hasDotComponent(std::string_view name);
+inline bool isSlash(char c) { return c == '/' || c == '\\'; }
 
 // The key form of a name relative to a search path: forward slashes, no repeated or leading slashes,
 // no trailing slash, no "./" components. ".." components are kept (the OS resolves them, as for the stock DLL); the case is kept.
@@ -17,6 +22,9 @@ void normalizeRelativeName(std::string_view name, std::string& out);
 
 // A full path in the form the stock DLL returns: backslashes, no trailing slash.
 std::string toOsSeparators(std::string_view path);
+
+// The name with backslashes and no repeated ones; a slash at the end and "." components stay, as in the paths the stock DLL returns.
+std::string osSpelling(std::string_view name);
 
 // "dir/name" with one separator; an empty dir gives the name alone.
 std::string joinRelative(std::string_view dir, std::string_view name);

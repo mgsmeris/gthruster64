@@ -1620,6 +1620,7 @@ void runMapScenario(const Api& api, const Tree& tree) {
 // Records the scenario on the stock DLL, replays it on ours.
 void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree);
 void compareBuildSearchPaths(const Api& stockApi, const Api& oursApi, const std::string& binDirectory);
+void compareNameForms(const Api& stockApi, const Api& oursApi, const Tree& tree);
 #include "fstest_subsystems.inc"
 
 void testConformance(Module& ours, const std::string& stockDirectory, const Tree& tree, const std::string& scratchDirectory) {
@@ -1650,6 +1651,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
     Api stockApi(stock.api->main(), stock.api->base());
     Api oursApi(ours.api->main(), ours.api->base());
     compareWithStock(stockApi, oursApi, tree);
+    compareNameForms(stockApi, oursApi, tree);
     section("ReadFile / WriteFile compared with the stock DLL");
     for (const char* name : {"bin.dat", "crlf.txt", "a.txt", "empty.txt", "missing.txt", "models/a.mdl"}) {
         for (unsigned char flags : {static_cast<unsigned char>(0), static_cast<unsigned char>(UtlBuffer::kText),
@@ -2220,6 +2222,50 @@ void compareBuildSearchPaths(const Api& stockApi, const Api& oursApi, const std:
         }
     }
     SetCurrentDirectoryA(previous);
+}
+
+// Names as Lua can write them: the game hands file.Find, file.Exists, file.IsDir and file.Size through with a slash in front, "." in
+// the path or nothing at all. The order of the answers counts too: file.Find sorts by name or date, and equal dates keep theirs.
+void compareNameForms(const Api& stockApi, const Api& oursApi, const Tree& tree) {
+    section("unusual names compared with the stock DLL");
+    const auto list = [](const Api& api, const char* wildcard, const char* pathId) {
+        std::vector<std::string> names;
+        FindHandle handle = kInvalidFindHandle;
+        for (const char* name = api.callMain<const char*>(slot::FindFirstEx, wildcard, pathId, &handle); name; name = api.callMain<const char*>(slot::FindNext, handle))
+            names.push_back(std::string(name) + (api.callMain<bool>(slot::FindIsDirectory, handle) ? "/ " : " "));
+        if (handle != kInvalidFindHandle) api.callMain<void>(slot::FindClose, handle);
+        // The folders at the root of a map's pack come in the stock DLL's hash order, which ours does not copy: compared as a set.
+        const bool mapRoot = std::strcmp(pathId, "FORMMAP") == 0 && !std::strpbrk(std::strncmp(wildcard, "./", 2) == 0 ? wildcard + 2 : wildcard, "/\\");
+        if (mapRoot) std::sort(names.begin(), names.end());
+        std::string all;
+        for (const std::string& name : names) all += name;
+        return all;
+    };
+    const struct { const char* pathId; const std::string& root; } mounts[] = {{"FORMLOOSE", tree.loose}, {"FORMVPK", tree.pack}, {"FORMMAP", tree.mapA}};
+    for (const auto& mount : mounts) {
+        stockApi.addSearchPath(mount.root, mount.pathId);
+        oursApi.addSearchPath(mount.root, mount.pathId);
+        for (const char* wildcard : {"", "/", ".", "./", "/*", "./*", "/*.txt", "./*.txt", "/a.txt", "./a.txt", "/models/*", "./models/*", "models/./*", "models//*", "models/../*", "../*",
+                                     "*/", "models/*/", "MODELS/*", "Models/*.MDL", "/maps/*", "./maps/*", "MAPS/*", "maps/./*", "materials/maps/*", "/materials/maps/*", "?", "**", "models", "/models", "models/.", "..", "models/..", "sub/.", "sub/..", " ", " *", "a.txt ", "a.txt.", "models.", ".a.txt", "\\*", "\\models\\*", "models\\", "materials/", "sub/./", "models/./.", "./."}) {
+            const std::string stock = list(stockApi, wildcard, mount.pathId), own = list(oursApi, wildcard, mount.pathId);
+            expect(stock == own, std::string("FindFirst \"") + wildcard + "\" in " + mount.pathId);
+            if (stock != own) printf("    stock: %s\n    ours:  %s\n", stock.c_str(), own.c_str());
+        }
+        for (const char* name : {"", "/", ".", "./", "/a.txt", "./a.txt", "/models", "./models", "models/", "models/.", "/models/a.mdl", "./models/a.mdl", "models/./a.mdl", "models//a.mdl",
+                                 "/maps/test.nav", "./maps/test.nav", "maps/./test.nav", "maps//test.nav", "MAPS/TEST.NAV", "a.txt/", "models/a.mdl/", "maps/test.nav/", "\\a.txt", "\\models\\a.mdl", "a.txt\\", "a.txt.", "a.txt ", " a.txt", "models/a.mdl.", "models/a.mdl ", "maps/test.nav.", "..", "models/..", "sub/.", "sub/..", "maps", "maps/.", "sub.", "sub ", "models.", "models ", "sub./deep.txt", "models./a.mdl", "models\\a.mdl", "MODELS/A.MDL", "sub//deep.txt", "maps\\test.nav", "sub/", "sub\\", "sub//", "Mixed/CaseFile.TXT"}) {
+            const auto ask = [&](const Api& api) {
+                void* file = api.open(name, "rb", mount.pathId);
+                if (file) api.close(file);
+                return std::string(file ? "opens, " : "does not open, ") + std::to_string(api.callBase<long>(baseslot::GetFileTime, name, mount.pathId)) + " " + api.fullPath(name, mount.pathId) + " " +
+                       (api.exists(name, mount.pathId) ? "file " : "no file ") + (api.isDirectory(name, mount.pathId) ? "folder " : "no folder ") + std::to_string(api.sizeOf(name, mount.pathId));
+            };
+            const std::string stock = ask(stockApi), own = ask(oursApi);
+            expect(stock == own, std::string("asking for \"") + name + "\" in " + mount.pathId);
+            if (stock != own) printf("    stock: %s\n    ours:  %s\n", stock.c_str(), own.c_str());
+        }
+        stockApi.callMain<void>(slot::RemoveSearchPaths, mount.pathId);
+        oursApi.callMain<void>(slot::RemoveSearchPaths, mount.pathId);
+    }
 }
 
 void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree) {

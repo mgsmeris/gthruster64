@@ -41,7 +41,9 @@ public:
     // `pathId` null looks in every path that is not request-only. The name may be absolute.
     bool locateFile(std::string_view name, const char* pathId, PathFilter filter, Location& out) const;
     // `looseOsPath` receives the OS path of a directory found in a loose search path.
-    bool locateDirectory(std::string_view name, const char* pathId, std::string* looseOsPath = nullptr) const;
+    bool locateDirectory(std::string_view name, const char* pathId) const;
+    // The first file or folder on disk of that name, as the stock DLL's path and time queries find it, its path spelled as the name is.
+    bool locateLoose(std::string_view name, const char* pathId, std::string& osPath) const;
 
     std::unique_ptr<FileObject> open(const char* name, const char* mode, const char* pathId) const;
     std::unique_ptr<FileObject> openAt(const Location& location, std::string name, bool text) const;
