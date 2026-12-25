@@ -543,11 +543,14 @@ void Material::setFlags(uint32_t flags) {
     if (!vars_.empty()) vars_[0]->SetIntValue(static_cast<int>(flags));
 }
 
+// Stock 0x11710: a flag that is as asked is left alone; one that changes counts as defined from then on.
 void Material::SetMaterialVarFlag(uint32_t bit, bool on) {
     if (Material* page = subRectPage()) return page->SetMaterialVarFlag(bit, on);
     if (vars_.empty()) return;
     const uint32_t flags = static_cast<uint32_t>(vars_[0]->m_intVal);
+    if (((flags & bit) != 0) == on) return;
     setFlags(on ? (flags | bit) : (flags & ~bit));
+    vars_[1]->SetIntValue(static_cast<int>(static_cast<uint32_t>(vars_[1]->m_intVal) | bit));
 }
 
 bool Material::GetMaterialVarFlag(uint32_t bit) const {
