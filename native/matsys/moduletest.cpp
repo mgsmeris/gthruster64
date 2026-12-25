@@ -4,6 +4,8 @@
 // Usage: moduletest <mode> [studio=game|ours] [system=ours|game] [files=test|game|ours] [renderer=ours|game] [models=400]
 //   mode      0 no render queue, 1 queued inline, 2 queued threaded
 //   renderer  the shader API below the game's material system; ours has its own
+//   dump      writes what every chosen material shows Lua to this file and ends; against compares with such a file and ends.
+//             With files=game hdr=1 (or 0): first system=game renderer=game dump=x, then system=ours against=x
 #include <windows.h>
 
 #include <algorithm>
@@ -20,6 +22,8 @@
 
 #include "game_files.h"
 #include "gmod/imaterialsystem.h"
+#include "material_dump_test.h"
+#include "material_values_test.h"
 #include "model_colour_test.h"
 #include "test_console.h"
 #include "test_crash.h"
@@ -50,7 +54,9 @@ LONG WINAPI reportCrash(EXCEPTION_POINTERS* pointers) {
 }
 
 // What the game's DLLs say, on the test's output; Error() would open a box and end the process.
+std::string g_console;
 SpewRetval_t printSpew(SpewType_t type, const tchar* message) {
+    if (type == SPEW_WARNING) g_console += message;
     if (type == SPEW_WARNING || type == SPEW_ERROR || type == SPEW_ASSERT) std::printf("  the game's DLLs say: %s", message);
     return type == SPEW_ERROR ? SPEW_ABORT : SPEW_CONTINUE;
 }
@@ -161,6 +167,7 @@ int main(int argc, char** argv) {
     if (filesName != "test") {
         if (!realFiles.load(filesName == "ours" ? fullPath("obj\\fs\\filesystem_stdio.dll") : bin + "\\filesystem_stdio.dll")) return std::printf("filesystem_stdio.dll does not load\n"), 1;
         realFiles.mountGameContent();
+        for (const std::string& pack : sr::defaultPacks(root)) conform::vcall<void>(realFiles.object(), conform::M_AddSearchPath, pack.c_str(), "GAME", 0);
         g_fileSystem = realFiles.object();
     }
 
@@ -189,6 +196,7 @@ int main(int argc, char** argv) {
     config.m_VideoMode.m_Width = kWidth;
     config.m_VideoMode.m_Height = kHeight;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
+    config.dxSupportLevel = 95;   // as the game runs; stock starts at 80 otherwise
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
 
@@ -203,6 +211,43 @@ int main(int argc, char** argv) {
     auto* studio = static_cast<sr::IStudioRenderGMod*>(createStudio("VStudioRender025", nullptr));
     check(studio && studio->Connect(&studioFactory) && studio->Init() == INIT_OK, "the studio renderer connects to the material system");
     if (g_failures) return 1;
+    if (const std::string dump = option(argc, argv, "dump", ""), against = option(argc, argv, "against", ""); !dump.empty() || !against.empty()) {
+        auto* hardware = static_cast<IMaterialSystemHardwareConfig*>(system->GetHardwareConfig(MATERIALSYSTEM_HARDWARECONFIG_INTERFACE_VERSION, nullptr));
+        hardware->SetHDREnabled(option(argc, argv, "hdr", "1") == "1");
+        const auto count = [&](const char* name, const char* fallback) { return static_cast<size_t>(std::atoi(option(argc, argv, name, fallback).c_str())); };
+        std::vector<std::string> names = parity::MaterialDump::chosen(sr::defaultPacks(root), count("plain", "1000"), count("special", "250"));
+        if (option(argc, argv, "order", "forward") == "backward") std::reverse(names.begin(), names.end());
+        g_console.clear();
+        parity::MaterialDump::Records records = parity::MaterialDump::read(*system, names, [] {
+            // A window that answers no messages for some seconds loses stock's device, and the shaders then check less.
+            for (MSG message; PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE);) DispatchMessageW(&message);
+        });
+        // env_cubemap once the engine has said that there is no cubemap.
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BindLocalCubemap(nullptr);
+        records["(no cubemap bound)"] = parity::MaterialDump::read(*system, {"models/props_c17/furniturefridge001a"}).begin()->second;
+        system->Flush(true);
+        // The console's lines in any order: ours loads on several threads.
+        parity::MaterialDump::Record& said = records["(console)"];
+        for (size_t at = 0, end; at < g_console.size(); at = end + 1) {
+            end = (std::min)(g_console.find('\n', at), g_console.size());
+            // Not compared: shaders only the game's own renderer looks for here, and what stock says about a file with an open comment or a
+            // texture without mips, which ours reads without a word.
+            const std::string line = g_console.substr(at, end - at);
+            const auto starts = [&](const char* text) { return line.starts_with(text); };
+            if (end > at && !starts("Couldn't load") && !starts("KeyValues Error: LoadFromBuffer") && !starts("(*") && !starts("*** Encountered VTF with 1 mip level")) said.push_back(g_console.substr(at, end - at) + "\tsaid");
+        }
+        std::sort(said.begin(), said.end());
+        std::printf("  %zu materials, HDR type %d, dx level %d\n", names.size(), static_cast<int>(hardware->GetHDRType()), hardware->GetDXSupportLevel());
+        if (!dump.empty()) check(parity::MaterialDump::write(dump, records), "the materials are written down");
+        else {
+            const parity::MaterialDump::Records stock = parity::MaterialDump::load(against);
+            const size_t differing = parity::MaterialDump::compare(stock, records);
+            check(stock.size() == records.size() && differing == 0, "every material shows Lua what stock's does", std::to_string(differing) + " of " + std::to_string(stock.size()) + " differ");
+        }
+        std::fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), g_failures ? 1 : 0);
+    }
     // What Lua's GetKeyValues shows; run over the game's own material system too (system=game).
     size_t varCount = 0, otherCase = 0;
     for (const char* name : {"gm_construct/water_13", "brick/brickfloor001a", "models/props_c17/oil_drum001a", "sprites/light_glow02_add"}) {
@@ -215,6 +260,7 @@ int main(int argc, char** argv) {
         }
     }
     check(varCount > 100 && otherCase == 0, "the names of material variables are in lower case", std::to_string(otherCase) + " of " + std::to_string(varCount) + " are not");
+    parity::MaterialValuesTest(*system, g_console, check).run();
     sr::StudioRenderConfig studioConfig = {};
     studioConfig.maxDecalsPerModel = 10;
     studioConfig.drawEntities = 1;

@@ -1,0 +1,211 @@
+// Part of moduletest: what a material and its variables answer, as Lua reads them (IMaterial's Get and Set functions,
+// surface.GetTextureSize). Every expectation is stock's: the test runs over the game's material system too (system=game).
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <string>
+
+#include "KeyValues.h"
+#include "gmod/imaterialsystem.h"
+#include "../render/textures/gmod_interfaces.h"
+
+namespace parity {
+
+class MaterialValuesTest {
+public:
+    using Check = std::function<void(bool ok, const char* what, const std::string& detail)>;
+
+    // `console` is the text the material system's warnings are added to.
+    MaterialValuesTest(g64ms::IMaterialSystem& system, std::string& console, Check check) : system_(system), console_(console), check_(std::move(check)) {}
+
+    void run() {
+        material_ = &made("g64test/values", "brick/brickfloor001a");
+        numbers();
+        texts();
+        warnings();
+        sizes();
+        keptMaterial();
+    }
+
+private:
+    using Texture = g64tex::gmod::ITexture;
+
+    static g64ms::KeyValues* tree(const char* baseTexture) {
+        auto* keys = new ::KeyValues("UnlitGeneric");
+        keys->SetString("$basetexture", baseTexture);
+        keys->SetString("$word", "word");
+        keys->SetInt("$number", 7);
+        return reinterpret_cast<g64ms::KeyValues*>(keys);
+    }
+    // As the client's CreateMaterial: made, refreshed, one reference.
+    g64ms::IMaterial& made(const char* name, const char* baseTexture) {
+        g64ms::IMaterial* material = system_.CreateMaterial(name, tree(baseTexture));
+        material->Refresh();
+        return *material;
+    }
+    g64ms::IMaterialVar& var(const char* name) { return *material_->FindVar(name, nullptr, true); }
+    Texture* texture(const char* name) { return reinterpret_cast<Texture*>(system_.FindTexture(name, "Other textures", true, 0)); }
+    static g64ms::ITexture* plain(Texture* texture) { return reinterpret_cast<g64ms::ITexture*>(texture); }
+    void check(bool ok, const char* what, const std::string& detail = {}) { check_(ok, what, detail); }
+
+    static bool holds(const g64ms::IMaterialVar& v, int whole, float x, float y, float z, float w) {
+        const float* n = v.GetVecValueInternal();
+        return v.GetIntValueInternal() == whole && n[0] == x && n[1] == y && n[2] == z && n[3] == w;
+    }
+    static std::string shown(const g64ms::IMaterialVar& v) {
+        const float* n = v.GetVecValueInternal();
+        char text[160];
+        std::snprintf(text, sizeof text, "type %d, %d components, %d, %g %g %g %g", v.type(), v.VectorSizeInternal(), v.GetIntValueInternal(), n[0], n[1], n[2], n[3]);
+        return text;
+    }
+
+    void numbers() {
+        size_t wrong = 0;
+        g64ms::IMaterialVar& v = var("$number");
+        for (int i = 0; i < 256; ++i) {
+            const float gamma = static_cast<float>(i) / 255.0f;
+            const float expected = gamma >= 0.95f ? 1.0f : static_cast<float>(std::pow(static_cast<double>(static_cast<float>(i) * 0.003921569f), static_cast<double>(2.2f)));
+            v.SetVecValue3(gamma, 0.0f, 0.0f);
+            float linear[3];
+            v.GetLinearVecValue(linear, 3);
+            wrong += std::memcmp(&linear[0], &expected, sizeof expected) != 0;
+        }
+        check(wrong == 0, "a colour is linear by stock's table, bit for bit", std::to_string(wrong) + " of 256 differ");
+
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+        v.SetFloatValue(5.0f);
+        v.SetFloatValue(nan);
+        check(holds(v, 5, 5, 5, 5, 5), "a NaN is not stored over a float", shown(v));
+        v.SetVecValue3(1, 2, 3);
+        v.SetVecValue3(1, nan, 3);
+        check(holds(v, 1, 1, 2, 3, 0), "nor over a vector", shown(v));
+
+        v.SetVecValue2(1, 2);
+        v.SetVecComponentValue(9, 0);
+        check(holds(v, 1, 9, 2, 0, 0), "a component leaves the whole number", shown(v));
+        v.SetVecComponentValue(8, 2);
+        check(holds(v, 1, 9, 2, 8, 0) && v.VectorSizeInternal() == 2, "a component right behind the last does not lengthen the vector", shown(v));
+        v.SetVecComponentValue(7, 3);
+        check(holds(v, 1, 9, 2, 0, 7) && v.VectorSizeInternal() == 3, "one further on lengthens it up to there", shown(v));
+
+        g64ms::VMatrix matrix{};
+        for (int i = 0; i < 16; ++i) matrix.m[i / 4][i % 4] = static_cast<float>(i);
+        v.SetMatrixValue(matrix);
+        check(holds(v, 0, 0, 0, 0, 0), "a matrix clears the numbers", shown(v));
+        check(!std::strcmp(v.GetStringValue(), "[ 0.000 4.000 8.000 12.000 1.000 5.000 9.000 13.000 2.000 6.000 10.000 14.000 3.000 7.000 11.000 15.000 ]"), "and is printed by columns", v.GetStringValue());
+        v.SetFloatValue(5.0f);
+        v.SetTextureValue(plain(texture("vgui/white")));
+        check(holds(v, 0, 0, 0, 0, 0), "a texture clears the numbers", shown(v));
+        v.SetFloatValue(5.0f);
+        v.SetUndefined();
+        check(holds(v, 5, 5, 5, 5, 5), "an undefined value keeps them", shown(v));
+    }
+
+    void texts() {
+        g64ms::IMaterialVar& v = var("$word");
+        Texture* white = texture("vgui/white");
+        v.SetTextureValue(plain(white));
+        check(!std::strcmp(v.GetStringValue(), white->GetName()), "the text of a texture is its name", v.GetStringValue());
+        console_.clear();
+        v.SetTextureValue(nullptr);
+        check(v.GetTextureValue() == plain(texture("error")) && console_.find("CMaterialVar::SetTextureValue is being set to NULL, falling back to error texture!\n") != std::string::npos,
+              "no texture is the error texture, with a warning", console_);
+        v.SetStringValue("word");
+    }
+
+    void warnings() {
+        console_.clear();
+        const g64ms::IMaterialVar& absent = *material_->FindVar("$absent", nullptr, true);
+        check(console_ == std::string("No such variable \"$absent\" for material \"") + material_->GetName() + "\"\n" && std::strcmp(absent.GetName(), "$dummyvar") == 0,
+              "a variable that is not there", std::string(absent.GetName()) + ", " + console_);
+        const auto named = [&](const char* asked, const char* expected) {
+            const std::string got = texture(asked)->GetName();
+            check(got == expected, "the name of a texture", got);
+        };
+        named("VGUI\\white.vmt", "vgui/white");
+        named("g64test/no.such.texture", "g64test/no.such");
+        named("g64test/none.hdr", "g64test/none.hdr");
+        check(!texture("error")->IsError() && texture("g64test/none")->IsError(), "the error texture itself is no error");
+        g64ms::IMaterialVar& v = var("$word");
+        const auto linear = [&](const char* expected, const char* what) {
+            console_.clear();
+            float values[3] = {11, 12, 13};
+            v.GetLinearVecValue(values, 3);
+            check(console_ == expected && values[0] == 11 && values[1] == 12 && values[2] == 13, what, console_);
+        };
+        linear("CMaterialVar::GetVecValue: trying to get a vec value for $word which is of type 1\n", "a text has no linear value: one warning, the values untouched");
+        v.SetTextureValue(plain(texture("vgui/white")));
+        linear("CMaterialVar::GetVecValue: trying to get a vec value for $word which is of type 3\n", "nor has a texture");
+        console_.clear();
+        check(!v.GetMaterialValue() && console_ == std::string("Requesting material value from var \"$word\" which is not a material value (material: ") + material_->GetName() + ")\n",
+              "a texture is no material, with a warning", console_);
+        v.SetStringValue("word");
+    }
+
+    struct Answers {
+        int width, height, frames;
+        float reflectivity[3];
+        bool operator==(const Answers& o) const { return width == o.width && height == o.height && frames == o.frames && std::memcmp(reflectivity, o.reflectivity, sizeof reflectivity) == 0; }
+        std::string text() const {
+            char out[160];
+            std::snprintf(out, sizeof out, "%dx%d, %d frames, %.4f %.4f %.4f", width, height, frames, reflectivity[0], reflectivity[1], reflectivity[2]);
+            return out;
+        }
+    };
+    Answers answers() {
+        Answers a{material_->GetMappingWidth(), material_->GetMappingHeight(), material_->GetNumAnimationFrames(), {}};
+        g64ms::MaterialVec3 reflectivity;
+        material_->GetReflectivity(reflectivity);
+        a.reflectivity[0] = reflectivity.x;
+        a.reflectivity[1] = reflectivity.y;
+        a.reflectivity[2] = reflectivity.z;
+        return a;
+    }
+
+    void sizes() {
+        const Answers made = answers();
+        Texture* other = texture("dev/water_normal");
+        check(other->GetMappingWidth() != made.width && other->GetNumAnimationFrames() != made.frames, "the two test textures differ",
+              made.text() + ", " + std::to_string(other->GetMappingWidth()) + ", " + std::to_string(other->GetNumAnimationFrames()));
+        var("$basetexture").SetTextureValue(plain(other));
+        check(answers() == made, "another texture changes nothing of the material's size, frames and reflectivity", answers().text());
+        material_->RefreshPreservingMaterialVars();
+        const Answers kept = answers();
+        check(kept.width == other->GetMappingWidth() && kept.height == other->GetMappingHeight() && kept.frames == other->GetNumAnimationFrames(), "until the material is precached again", kept.text());
+        var("$basetexture").SetUndefined();
+        material_->RefreshPreservingMaterialVars();
+        const Answers none = answers();
+        check(none.width == texture("error")->GetMappingWidth() && std::memcmp(none.reflectivity, kept.reflectivity, sizeof none.reflectivity) == 0,
+              "without a texture the error texture gives the size and the reflectivity stays", none.text());
+        material_->Refresh();
+        check(answers() == made, "a refresh reads the parameters again", answers().text());
+        material_->SetMaterialVarFlag(1u << 13, true);
+        check((var("$flags").GetIntValueInternal() & (1 << 13)) && (var("$flags_defined").GetIntValueInternal() & (1 << 13)), "a flag that changes counts as defined");
+    }
+
+    // CreateMaterial of a name whose material is still there from before (client.dll 0x12EB56).
+    void keptMaterial() {
+        var("$number").SetIntValue(99);
+        g64ms::KeyValues* keys = tree("vgui/white");
+        reinterpret_cast<::KeyValues*>(keys)->SetInt("$number", 8);
+        reinterpret_cast<::KeyValues*>(keys)->SetInt("$fresh", 1);
+        material_->SetShaderAndParams(keys);
+        reinterpret_cast<::KeyValues*>(keys)->deleteThis();
+        bool fresh = false;
+        material_->FindVar("$fresh", &fresh, false);
+        check(var("$number").GetIntValueInternal() == 8 && fresh && !std::strcmp(var("$basetexture").GetStringValue(), "vgui/white") &&
+                  answers().width == texture("vgui/white")->GetMappingWidth(),
+              "a material given new parameters has them, and no old ones", shown(var("$number")) + ", " + answers().text());
+    }
+
+    g64ms::IMaterialSystem& system_;
+    std::string& console_;
+    Check check_;
+    g64ms::IMaterial* material_ = nullptr;
+};
+
+}   // namespace parity
