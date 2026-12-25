@@ -196,7 +196,11 @@ int main(int argc, char** argv) {
     config.m_VideoMode.m_Width = kWidth;
     config.m_VideoMode.m_Height = kHeight;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
-    config.dxSupportLevel = 95;   // as the game runs; stock starts at 80 otherwise
+    // As the game runs; stock starts at 80 otherwise. Open: from level 90 on, the pictures of the game's material system over our renderer
+    // are empty here, for a reason not found yet, so that pair draws at its own level unless dx= names one.
+    const bool compares = !option(argc, argv, "dump", "").empty() || !option(argc, argv, "against", "").empty();
+    const std::string level = option(argc, argv, "dx", gameSystem && rendererName == "ours" && !compares ? "" : "95");
+    if (!level.empty()) config.dxSupportLevel = std::atoi(level.c_str());
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
 
