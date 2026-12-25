@@ -546,7 +546,10 @@ void ShaderSystem::buildGroup(IShader& shader, ShaderRenderState& state, int mod
 
     color->SetVecValue(savedColor, 3);
     alpha->SetFloatValue(savedAlpha);
-    flags2->SetIntValue((flags2->GetIntValueInternal() & ~kCombinationFlags2) | (savedFlags2 & kCombinationFlags2));
+    // A shader also notes there that it reads the vertex id, for hardware with fast vertex textures. The game's cards report none, so nobody
+    // has ever seen the bit; ours reports them for the flexes, which are ours alone.
+    constexpr int kOurs = kCombinationFlags2 | MATERIAL_VAR2_USES_VERTEXID;
+    flags2->SetIntValue((flags2->GetIntValueInternal() & ~kOurs) | (savedFlags2 & kOurs));
 }
 
 void ShaderSystem::takeSnapshot() {
