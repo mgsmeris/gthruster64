@@ -19,6 +19,7 @@ rem The texture library and the code that wires it in do not use the SDK headers
 if not exist obj\drawtex mkdir obj\drawtex
 set TEX=render\textures\image_format.cpp render\textures\vtf_file.cpp render\textures\pixel_convert.cpp render\textures\gpu_texture.cpp render\textures\gpu_upload.cpp render\textures\texture.cpp render\textures\texture_special.cpp render\textures\scratch_vtf.cpp render\textures\gmod_texture.cpp matsys\texture_services.cpp matsys\texture_stack.cpp
 cl /nologo /c /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /I. /Imatsys /Ifs /Icore /Foobj\drawtex\ %TEX% core\g64core.cpp || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\draw\ matsys\drawtest.cpp %MS% %FS% obj\draw\shaderapi12.obj obj\LzmaDec.obj obj\drawtex\*.obj /Feobj\drawtest.exe /link user32.lib synchronization.lib d3d12.lib dxgi.lib || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\draw\ matsys\drawtest.cpp %MS% %FS% obj\draw\shaderapi12.obj obj\LzmaDec.obj obj\drawtex\*.obj /Feobj\drawtest.exe /link /MAP:obj\drawtest.map user32.lib synchronization.lib d3d12.lib dxgi.lib || exit /b 1
 echo built drawtest
-obj\drawtest.exe %*
+obj\drawtest.exe %* || exit /b 1
+obj\drawtest.exe --bare

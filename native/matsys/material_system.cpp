@@ -178,6 +178,11 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
 }
 
 void MaterialSystem::destroyBackend() {
+    // Whoever reads a texture value stops first: the frames recorded so far and the load jobs, whose shaders use the answer unchecked.
+    if (live()) {
+        live()->drain();
+        live()->materials().cancelLoads();
+    }
     SetTextureFallbacks(nullptr);
     if (errorTexture_ && live()) live()->textures().services().release(errorTexture_);
     errorTexture_ = nullptr;

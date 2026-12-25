@@ -81,6 +81,7 @@ public:
 private:
     class SystemFace;
     class InitFace;
+    class NoLoads;
     struct ActiveGroup;
     struct DrawSlot;
 

@@ -256,6 +256,14 @@ private:
     ShaderSystem& owner_;
 };
 
+// For the copies' InitShaderInstance: the vars are not a material's, so nothing is loaded for them.
+class ShaderSystem::NoLoads final : public IShaderInit {
+public:
+    void LoadTexture(IMaterialVar*, const char*, int) override {}
+    void LoadBumpMap(IMaterialVar*, const char*) override {}
+    void LoadCubeMap(IMaterialVar**, IMaterialVar*, int) override {}
+};
+
 ShaderSystem::ShaderSystem(IShaderAPI& api, IShaderShadow& shadow, TextureServices* textures, void* hardwareConfig,
                            void* systemConfig, CreateInterfaceFn parentFactory)
     : api_(api),
@@ -337,8 +345,9 @@ bool ShaderSystem::addDrawSlot(int index, IShaderAPI& api, const ShaderUtil& uti
     return true;
 }
 
-// The copies' InitShaderParams run with vars of their own, undefined, never with a material's: what the draws need of it is what the
-// shader keeps in its statics. A copy's InitShaderParams also sets the draw statics of CBaseShader, so this runs only between runs.
+// The copies' InitShaderParams and InitShaderInstance run with vars of their own, undefined at first, never with a material's: what the
+// draws need of them is what the shader keeps in its statics (color_projection's InitShaderInstance looks up the console variable its
+// draw reads). They also set the draw statics of CBaseShader, so this runs only between runs.
 void ShaderSystem::prepareDrawSlots() {
     if (!slotsNeedPreparing_.exchange(false, std::memory_order_acq_rel)) return;
     EntryLock lock(entryLock_);
@@ -358,6 +367,9 @@ void ShaderSystem::prepareDrawSlots() {
             }
             if (params.empty()) continue;
             mapped->second->InitShaderParams(params.data(), "");
+            applyParamDefaults(*def, params.data());
+            NoLoads noLoads;
+            mapped->second->InitShaderInstance(params.data(), &noLoads, "", "");
             slot->prepared.insert(original);
         }
     }

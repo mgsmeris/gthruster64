@@ -3,6 +3,7 @@
 // render target (sa12 on this machine's adapter or WARP), with the stock stdshader_dx9.dll doing the shader work.
 // The pixels are checked against what the files say. Nothing is written to the game's folder.
 //   drawtest [path to GMod's bin\win64]
+//   drawtest --bare   a nearly empty material of every shader, on every path (bare_shaders_test.h)
 #include <windows.h>
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include "materialsystem/materialsystem_config.h"
 #include "materialsystem/imesh.h"
 
+#include "bare_shaders_test.h"
 #include "diag.h"
 #include "immediate_context.h"
 #include "lightmaps.h"
@@ -184,11 +186,22 @@ private:
     VpkFiles& files_;
 };
 
-// ---- the GMod install's own vstdlib answers VEngineCvar004 for the shader DLLs
+// ---- the engine's ICvar as the shader DLLs use it: they look up mat_color_projection, which engine.dll registers, and read its value
 
-g64ms::CreateInterfaceFn g_vstdlibFactory = nullptr;
+constexpr size_t kCvarSlots = 40, kFindVarSlot = 13, kConVarParent = 0x38 / 8, kConVarWords = 24;
+void* g_colorProjection[kConVarWords] = {};      // a ConVar with the value 0: its parent is itself, all else null
+void* answerNothing() { return nullptr; }
+void* findVar() { return g_colorProjection; }
+
 void* cvarFactory(const char* name, int* returnCode) {
-    return g_vstdlibFactory ? g_vstdlibFactory(name, returnCode) : nullptr;
+    static void* slots[kCvarSlots];
+    static void** cvar = slots;
+    std::fill(std::begin(slots), std::end(slots), reinterpret_cast<void*>(&answerNothing));
+    slots[kFindVarSlot] = reinterpret_cast<void*>(&findVar);
+    g_colorProjection[kConVarParent] = g_colorProjection;
+    const bool known = !std::strcmp(name, "VEngineCvar004");
+    if (returnCode) *returnCode = known ? 0 : 1;
+    return known ? &cvar : nullptr;
 }
 
 bool isSceneShader(const std::string& name) {
@@ -240,6 +253,20 @@ class CountingProxyFactory final : public g64ms::IMaterialProxyFactory {
 public:
     g64ms::IMaterialProxy* CreateProxy(const char*) override { return nullptr; }
     void DeleteProxy(g64ms::IMaterialProxy* proxy) override { proxy->Release(); }
+};
+
+// What a variable without a texture answers with, as the material system gives it: the error texture. No local cubemap is bound.
+class Fallbacks final : public g64ms::TextureFallbacks {
+public:
+    explicit Fallbacks(TextureServices& textures) : error_(textures.load("error", "Other textures", 0)) { SetTextureFallbacks(this); }
+    ~Fallbacks() { SetTextureFallbacks(nullptr); }
+    Fallbacks(const Fallbacks&) = delete;
+    Fallbacks& operator=(const Fallbacks&) = delete;
+    g64ms::ITexture* localCubemap() override { return nullptr; }
+    g64ms::ITexture* errorTexture() override { return error_; }
+
+private:
+    g64ms::ITexture* error_;
 };
 
 constexpr int kCells = 8;
@@ -299,7 +326,9 @@ void drawIndexed(g64ms::IMatRenderContext& context, IMesh* vertices, const std::
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const bool verbose = argc > 1 && !std::strcmp(argv[1], "--list");
-    const std::string bin = argc > 1 && !verbose ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
+    if (argc > 1 && !std::strcmp(argv[1], "--bare")) return bareshaderstest::runAll();
+    const bool bare = argc > 3 && !std::strcmp(argv[1], "--bare-from");
+    const std::string bin = argc > 1 && !verbose && !bare ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
     std::string root = bin.substr(0, bin.rfind('\\'));
     root = root.substr(0, root.rfind('\\'));   // ...\GarrysMod
     std::printf("drawtest: materials drawn through the shader binding and sa12 (%s)\n", root.c_str());
@@ -353,12 +382,14 @@ int main(int argc, char** argv) {
     std::unique_ptr<TextureStack> stack = TextureStack::create(searchPaths);
     check(stack != nullptr, "texture library started on sa12's device");
     if (!stack) return 1;
+    const Fallbacks fallbacks(stack->services());
 
     std::printf("shader DLLs\n");
-    HMODULE vstdlib = LoadLibraryExA((bin + "\\vstdlib.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
-    if (vstdlib) g_vstdlibFactory = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(vstdlib, "CreateInterface"));
-    ShaderSystem shaders(*api, *shadow, &stack->services(), hardware, &config, vstdlib ? &cvarFactory : nullptr);
+    ShaderSystem shaders(*api, *shadow, &stack->services(), hardware, &config, &cvarFactory);
     std::string error;
+    if (bare)   // as the material system loads them; stdshader_dx9 is next, and the game's own replaces shaders of all of them
+        for (const wchar_t* dll : {L"\\stdshader_dbg.dll", L"\\stdshader_dx6.dll", L"\\stdshader_dx7.dll", L"\\stdshader_dx8.dll"})
+            check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + dll, error), "a shader DLL of an older level loaded", error);
     check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + L"\\stdshader_dx9.dll", error), "stdshader_dx9.dll loaded and connected", error);
     check(shaders.catalog().find("UnlitGeneric") && shaders.catalog().find("LightmappedGeneric") && shaders.catalog().find("VertexLitGeneric"),
           "UnlitGeneric, LightmappedGeneric and VertexLitGeneric are in the catalog");
@@ -372,6 +403,42 @@ int main(int argc, char** argv) {
     VpkFiles files;
     check(files.mount(root + "\\"), "game VPKs mounted");
     ReferenceVmts referenceFiles(files);
+    if (bare) {
+        check(shaders.loadShaderDll(wroot + L"\\garrysmod\\bin\\win64\\game_shader_generic_garrysmod.dll", error), "the game's shader DLL loaded", error);
+        HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, argv[3]);
+        bareshaderstest::g_progress = mapping ? static_cast<bareshaderstest::Progress*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(bareshaderstest::Progress))) : nullptr;
+        if (g_failures || !bareshaderstest::g_progress) return 1;
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        SetUnhandledExceptionFilter(printCrash);
+        bareshaderstest::Vmts bareFiles(shaders.catalog(), files);
+        MaterialDict bareDict(bareFiles, shaders.catalog());
+        bareDict.setShaderRuntime(&shaders);
+        ImmediateContext context(*api, *device);
+        OcclusionQueries queries(*api);
+        ToneMapping toneMapping(*hardware, nullptr);
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), queries});
+        shaders.setLocalCubemapSource(&util);
+        util.setTextures(&stack->services());
+        util.setRenderTargetSource(&executor);
+        int backWidth = 0, backHeight = 0;
+        device->GetBackBufferDimensions(backWidth, backHeight);
+        context.setRenderTarget(0, 0);
+        context.setViewport({0, 0, backWidth, backHeight});
+        context.setPixelSpaceMatrices(backWidth, backHeight);
+        wchar_t exePath[MAX_PATH];
+        std::wstring copies(exePath, GetModuleFileNameW(nullptr, exePath, MAX_PATH));
+        copies = copies.substr(0, copies.find_last_of(L'\\')) + L"\\shadercopies";
+        std::unique_ptr<ParallelDraws> parallel = ParallelDraws::create(ParallelDrawsParts{
+            *api, *device, lightmaps, util, config, stack->services(), queries, nullptr, hardware, shaders, nullptr, executor, copies, 2, 40});
+        if (!parallel) return 1;
+        bareshaderstest::Test({bareDict, shaders, executor, context, stack->services(), queries, toneMapping, *device, *parallel, [&] { stack->settle(60000); }, backWidth, backHeight})
+            .runFrom(std::atoi(argv[2]));
+        std::printf("  %llu worker draws, %llu runs, %llu dropped\n", static_cast<unsigned long long>(parallel->totals().workerDraws),
+                    static_cast<unsigned long long>(parallel->totals().runs), static_cast<unsigned long long>(parallel->totals().dropped));
+        bareshaderstest::g_progress->finished = true;
+        std::fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
     MaterialDict dict(referenceFiles, shaders.catalog());
     dict.setShaderRuntime(&shaders);
     std::vector<std::string> names;

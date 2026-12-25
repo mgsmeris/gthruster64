@@ -11,6 +11,7 @@ namespace g64ms {
 namespace {
 
 constexpr const char* kShaderDllInterface = "ShaderDLL004";
+constexpr bool kIsMaterialSystem = false;
 
 std::string lowerCase(std::string_view text) {
     std::string out(text);
@@ -33,7 +34,10 @@ std::unique_ptr<ShaderDll> ShaderDll::load(const std::wstring& path, CreateInter
         FreeLibrary(module);
         return nullptr;
     }
-    if (!dll->Connect(factory, true)) {
+    // Not "is the material system", as stock (materialsystem 0x4A4FA): the DLL then takes the engine's ICvar and registers its console
+    // variables there. Without it color_projection looks one up through a null pointer, and mat_fullbright, r_showz_power and the others
+    // stay at their defaults whatever the player sets.
+    if (!dll->Connect(factory, kIsMaterialSystem)) {
         error = "ShaderDLL004::Connect refused the factory";
         FreeLibrary(module);
         return nullptr;
@@ -42,7 +46,7 @@ std::unique_ptr<ShaderDll> ShaderDll::load(const std::wstring& path, CreateInter
 }
 
 ShaderDll::~ShaderDll() {
-    dll_->Disconnect(true);
+    dll_->Disconnect(kIsMaterialSystem);
     FreeLibrary(static_cast<HMODULE>(module_));
 }
 

@@ -168,6 +168,12 @@ void MaterialSystem::writeConfigToConsole(const MaterialSystem_Config_t& config)
 }
 
 bool MaterialSystem::UpdateConfig(bool forceUpdate) {
+    // As stock (0x25103 to 0x2512E): a console variable the shaders read (the shader DLLs register theirs so) is given its new value here,
+    // with no thread drawing.
+    if (cvar_ && cvar_->HasQueuedMaterialThreadConVarSets()) {
+        if (live()) live()->drain();
+        cvar_->ProcessQueuedMaterialThreadConVarSets();
+    }
     if (!live()) return false;
     return OverrideConfig(configFromConsole(), forceUpdate);
 }

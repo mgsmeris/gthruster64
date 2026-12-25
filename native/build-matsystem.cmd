@@ -21,7 +21,7 @@ echo built materialsystem.dll
 if /i "%1"=="test" set BUILDTEST=1
 if /i "%1"=="testexe" set BUILDTEST=1
 if defined BUILDTEST if not defined GAMESDK_OBJECTS call "%~dp0build-gamesdk.cmd" || exit /b 1
-if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp fs\io.cpp fs\report.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp %GAMESDK_OBJECTS% /Feobj\matsystemtest.exe /link /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib user32.lib || exit /b 1
+if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Ifs /Foobj\matsystem\test\ matsys\matsystemtest.cpp gamesdk\convar.cpp fs\io.cpp fs\report.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp %GAMESDK_OBJECTS% /Feobj\matsystemtest.exe /link /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib user32.lib || exit /b 1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W3 /wd4267 /wd4244 /MT %DEFS% %SDKINC% /I. /Imatsys /Isr /Ifs /Foobj\matsystem\test\ matsys\studiotest.cpp sr\context_stream.cpp sr\stock_services.cpp sr\vertex_format.cpp sr\flex.cpp fs\io.cpp fs\report.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp %GAMESDK_OBJECTS% /Feobj\studiotest.exe /link /LIBPATH:obj\gamesdk tier0.lib vstdlib.lib user32.lib || exit /b 1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\matsystem\test\ matsys\layouttest.cpp matsys\game_layout.cpp /Feobj\layouttest.exe || exit /b 1
 if defined BUILDTEST cl /nologo /O2 /EHsc /std:c++17 /W4 /MT /Foobj\matsystem\test\ render\occluder_pyramid_test.cpp /Feobj\occluderpyramidtest.exe || exit /b 1

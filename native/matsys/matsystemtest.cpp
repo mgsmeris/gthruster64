@@ -29,6 +29,7 @@
 #include "gmod/ishader.h"
 #include "morph.h"
 #include "render/textures/gmod_interfaces.h"
+#include "test_console.h"
 #include "test_files.h"
 
 namespace {
@@ -37,6 +38,12 @@ int g_failures = 0;
 void check(bool ok, const char* what, const std::string& detail = {}) {
     std::printf("  %s: %s%s%s\n", ok ? "ok  " : "FAIL", what, detail.empty() ? "" : " - ", detail.c_str());
     if (!ok) ++g_failures;
+}
+
+void* engineAndConsoleFactory(const char* name, int* returnCode) {
+    if (std::strcmp(name, "VEngineCvar004") != 0) return engineFactory(name, returnCode);
+    if (returnCode) *returnCode = 0;
+    return gameConsole();
 }
 
 using Pixel = std::array<unsigned char, 4>;
@@ -382,7 +389,7 @@ int main(int argc, char** argv) {
     check(stubSlots == g64ms::kMaterialSystemSlotCount + 1, "the stub has 130 slots", std::to_string(stubSlots));
 
     std::printf("connect and init\n");
-    check(system->Connect(&engineFactory), "Connect with the engine factory");
+    check(gameConsole() && system->Connect(&engineAndConsoleFactory), "Connect with the engine factory");
     check(static_cast<::IAppSystem*>(system)->Init() == INIT_OK, "Init");
 
     std::printf("device\n");
@@ -659,6 +666,53 @@ int main(int argc, char** argv) {
         // material is precached, as stock's InitializeShader does.
         if (pupil) static_cast<g64ms::IMaterialInternal*>(pupil)->Precache();
         check(pupil && _strnicmp(pupil->GetShaderName(), "Wireframe", 9) == 0, "Eyeball falls back to Wireframe, as stock", pupil ? pupil->GetShaderName() : "");
+    }
+
+    std::printf("the shaders' console variables\n");
+    {
+        // Registered by the shader DLLs as in stock, for the material thread: a new value waits for UpdateConfig, with nothing drawing.
+        g64sdk::ConVar* fullbright = gameConsole()->FindVar("mat_fullbright");
+        check(fullbright && gameConsole()->FindVar("r_showz_power") && gameConsole()->FindVar("mat_disable_lightwarp"), "mat_fullbright, r_showz_power and mat_disable_lightwarp are in the console");
+        if (fullbright) {
+            fullbright->SetValue(1);
+            const bool waited = fullbright->getInt() == 0 && gameConsole()->HasQueuedMaterialThreadConVarSets();
+            system->UpdateConfig(false);
+            check(waited && fullbright->getInt() == 1, "a new value is taken over by UpdateConfig");
+            fullbright->SetValue(0);
+            system->UpdateConfig(false);
+            check(fullbright->getInt() == 0, "and so is the old one");
+        }
+    }
+
+    std::printf("a material of every shader with nothing in it\n");
+    {
+        // As CreateMaterial("x", "Shader", {}) makes it, and with a texture that is not one. drawtest --bare draws them on every path; here they go
+        // through the DLL as the game has it. The name is printed first: a crash leaves it as the last line.
+        std::vector<g64ms::IShader*> shaders(static_cast<size_t>(system->ShaderCount()));
+        system->GetShaders(0, static_cast<int>(shaders.size()), shaders.data());
+        int made = 0;
+        for (size_t i = 0; i < shaders.size(); ++i) {
+            std::printf("\r  %-60s", shaders[i]->GetName());
+            for (const bool named : {false, true}) {
+                auto* tree = new ::KeyValues(shaders[i]->GetName());
+                if (named) tree->SetString("$basetexture", "g64test/no_such_texture");
+                g64ms::IMaterial* bare = system->CreateMaterial(("g64test/bare" + std::to_string(i) + (named ? "n" : "")).c_str(), reinterpret_cast<g64ms::KeyValues*>(tree));
+                if (!bare || bare->IsErrorMaterial()) continue;
+                ++made;
+                bare->IsTranslucent();
+                bare->IsAlphaTested();
+                system->BeginFrame(0.015f);
+                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                ctx->BeginRender();
+                for (int draw = 0; draw < 4; ++draw) ctx->DrawScreenSpaceQuad(bare);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+            }
+            system->Flush(true);
+        }
+        std::printf("\r%-64s\r", "");
+        check(made == 2 * static_cast<int>(shaders.size()), "they are made and drawn", std::to_string(made) + " materials of " + std::to_string(shaders.size()) + " shaders");
     }
 
     std::printf("sub-rectangle materials\n");
