@@ -67,6 +67,9 @@ async_server_idle=0
 pass_jobs=0
 # particle_jobs: the particle simulation and the server's query cache run as jobs of the shared scheduler, without the kernel events the engine makes and closes for every pass
 particle_jobs=1
+# particle_traces: the collision traces of particles that scripts make (ParticleEmitter with SetCollide) are made on worker threads while the
+# game thread waits; callbacks, their order and every result stay the game's own (docs/client-simulation.md). Not tested in game
+particle_traces=0
 async_models=0
 # map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
 loading_responsive=1

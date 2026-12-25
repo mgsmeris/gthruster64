@@ -1,5 +1,5 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\packetstest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\spawnmenutest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe and obj\luaccalltest.exe.
+rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\packetstest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\spawnmenutest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe, obj\luaccalltest.exe and obj\clientsimtest.exe.
 setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
@@ -38,4 +38,5 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ proprelighttest.cpp /Feobj\propr
 rem luaccalltest runs on GMod's Lua VM and, with "newvm", on ours
 call "%~dp0build-luajit.cmd" || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ luaccalltest.cpp obj\luajit\src\lua51.lib /Feobj\luaccalltest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ clientsimtest.cpp engine\passjobs.cpp /Feobj\clientsimtest.exe || exit /b 1
 echo built tests

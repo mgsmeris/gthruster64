@@ -49,6 +49,7 @@
 #include "propdraw.h"
 #include "translucency.h"
 #include "voxelbits.h"
+#include "particletraces.h"
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
@@ -854,6 +855,37 @@ static void LogParticleJobs()
         if (st.passes) Log("%s jobs: %llu passes, %llu items, %llu jobs submitted", pass.name, static_cast<unsigned long long>(st.passes),
                            static_cast<unsigned long long>(st.items), static_cast<unsigned long long>(st.jobs));
     }
+}
+
+// The collision traces of Lua particle emitters, made ahead on the scheduler's threads (particletraces.h).
+static bool g_particleTracesOn;
+
+static void InstallParticleTracesOnce()   // game thread, between frames: no emitter is being simulated
+{
+    static bool tried;
+    if (tried || !OptionOn("particle_traces")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    auto en = reinterpret_cast<const unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (!cl || !en) return;
+    tried = true;
+    const char* why = particletraces::Check(cl);
+    if (!why) why = particletraces::CheckEngine(cl, en);
+    if (!why) why = particletraces::Install(cl, g_core.load(std::memory_order_acquire));
+    g_particleTracesOn = !why;
+    Log(why ? "particle traces: not installed (%s)" : "particle traces: Lua emitters trace ahead on worker threads", why);
+}
+static void RemoveParticleTraces()   // game thread, between frames
+{
+    if (!g_particleTracesOn) return;
+    if (const char* why = particletraces::Remove()) Log("particle traces: not removed (%s)", why);
+    else g_particleTracesOn = false;
+}
+static void LogParticleTraces()
+{
+    const particletraces::Stats& st = particletraces::g.stats;
+    if (g_particleTracesOn && st.engine) Log("particle traces: %llu made ahead and used in %llu batches, %llu made by the loop, %llu dropped after a callback",
+                                             static_cast<unsigned long long>(st.taken), static_cast<unsigned long long>(st.batches),
+                                             static_cast<unsigned long long>(st.engine), static_cast<unsigned long long>(st.discarded));
 }
 
 static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
@@ -3137,6 +3169,7 @@ static void RunTasks(lua_State* main)
         InstallRenderWaitOnce();
         InstallPassJobsOnce();
         InstallParticleJobsOnce();
+        InstallParticleTracesOnce();
         ConsoleBanner();
         LogThreadPool();
         LogQms();
@@ -3146,10 +3179,10 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogParticleTraces(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
         if (g_newVm) LogGcSummary(true);
     }
-    if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
+    if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleTraces(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
     if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {

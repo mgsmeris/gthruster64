@@ -679,6 +679,7 @@ inline const std::vector<Feature>& Features()
 
         { "threaded_bones", {}, L"Threaded animation", L"bone setup on worker threads", Group::Game, true },
         { "particle_jobs", {}, L"Lighter particle threading", L"less waiting around the particle simulation", Group::Game, true },
+        { "particle_traces", {}, L"Threaded particle collisions", L"for smoke and sparks made by addons; untested", Group::Game, false },
         { "translucency_proxies", {}, L"Faster animated materials", L"no draw state changes to see if a model is see-through", Group::Game, true },
         { "voxel_bitmap", {}, L"Faster traces and triggers", L"searches for nearby entities skip empty space", Group::Game, true },
         { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },
