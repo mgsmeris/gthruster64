@@ -39,7 +39,8 @@
 // key, click or close request is acted on; they wait for the next normal frame as before.
 // PeekMessage does deliver messages another thread sent directly (activation, for one);
 // there is no form of the call that Windows counts and that does not (measured). The
-// engine's window procedure (230D50) only queues events and console text for those.
+// engine's window procedure (230D50) only queues events and console text for those, and
+// engine/loadcommands.h keeps that text out of the running load.
 #pragma once
 #include <windows.h>
 #include <intrin.h>

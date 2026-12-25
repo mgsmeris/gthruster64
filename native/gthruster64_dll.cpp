@@ -31,6 +31,7 @@
 #include "matsys/g64_material_ext.h"
 #include "gameui_video.h"
 #include "engine/load.h"
+#include "engine/loadcommands.h"
 #include "engine/loadsites.h"
 #include "readahead.h"
 #include "packcache.h"
@@ -3746,6 +3747,11 @@ static void InstallLoadingOnce()
         return;
     }
     g_loadOn = true;
+    if (responsive)
+    {
+        const char* why = loadcommands::Install(en, [] { return loadscreen::g_pacer.InFrame(); });
+        Log("loading: console commands from other programs %s%s", why ? "are not held back during a load: " : "wait for the end of a load step, as in stock", why ? why : "");
+    }
     if (loadscreen::g_frames) InstallLoadFrames(en);
     InstallEngineLoad(en, mainThread);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
@@ -3766,6 +3772,12 @@ static void RemoveLoading()   // at hand-over to a newer instance
         load::Remove();
     }
     g_engineLoadOn = false;
+    loadcommands::Remove();
+    if (loadcommands::g_timer)                                       // its function has still to run
+    {
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&LoadSiteTick), &self);
+    }
     if (g_loadSites.Count()) {
         if (!loadscreen::Loading()) {
             g_loadSites.Revert();

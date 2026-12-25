@@ -18,6 +18,7 @@
 #include "load.h"
 #include "lightprep.h"
 #include "prefetch.h"
+#include "loadcommands.h"
 #include "loadframes.h"
 #include "loadsites.h"
 #include "../loadscreen.h"
@@ -1320,7 +1321,7 @@ void TestPumpAndReentrancy()
     PostMessageW(wnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
     PostMessageW(wnd, WM_NCMOUSEMOVE, HTCAPTION, 0);
     // DefWindowProc's modal loops (a caption drag, the system menu) would hold the load: neither reaches the window
-    // procedure, and a release over the close button becomes SC_CLOSE.
+    // procedure, and a release over the close button becomes SC_CLOSE, which waits for the engine's loop.
     PostMessageW(wnd, WM_SYSCOMMAND, SC_MOVE, 0);
     PostMessageW(wnd, WM_SYSCOMMAND, SC_MOUSEMENU, 0);
     PostMessageW(wnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -1334,13 +1335,15 @@ void TestPumpAndReentrancy()
     const bool drawn = pacer.Point();
     g_windowPacer = nullptr;
     Check(drawn && g_drawn == 1, "one frame is drawn for a point whose pump dispatches several messages");
-    Check(g_window.close == 1 && g_window.system == 2 && g_window.caption == 1,
-          "the pump dispatches close, non-modal system commands (the close button's among them) and caption moves, never a modal loop");
+    Check(g_window.close == 1 && g_window.system == 1 && g_window.caption == 1,
+          "the pump dispatches close, minimise and caption moves, never a modal loop and never the close button's command");
     Check(g_window.keys == 0 && g_window.mouse == 0, "keys and the mouse inside the window stay in the queue for the engine's loop");
     MSG m;
     Check(PeekMessageW(&m, wnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && PeekMessageW(&m, wnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) &&
               PeekMessageW(&m, wnd, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE),
           "the keys, the character and the mouse move are still waiting");
+    Check(PeekMessageW(&m, wnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_REMOVE) && m.wParam == SC_CLOSE && !PeekMessageW(&m, wnd, WM_SYSCOMMAND, WM_SYSCOMMAND, PM_NOREMOVE),
+          "the close button's command waits in the queue, once: the engine answers it with \"quit\" in the command buffer");
     bool quitWaits = false;
     while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) quitWaits |= m.message == WM_QUIT && m.wParam == 7;   // after the keys: WM_QUIT comes last
     Check(quitWaits, "the quit request is not taken either");
@@ -1359,6 +1362,90 @@ void TestPumpAndReentrancy()
     DestroyWindow(wnd);
     DrainQueue();
     UnregisterClassW(L"gtFramesA", GetModuleHandleW(nullptr));
+}
+
+// ---- commands from another process ----------------------------------------------------------------
+
+std::string g_commandBuffer;
+bool g_loadFrameRuns;
+
+LRESULT CALLBACK CommandProc(HWND wnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg != WM_COPYDATA) return DefWindowProcW(wnd, msg, wParam, lParam);
+    loadcommands::Append(static_cast<const char*>(reinterpret_cast<const COPYDATASTRUCT*>(lParam)->lpData));   // as the engine's: the text, a newline
+    loadcommands::Append("\n");
+    return 1;
+}
+
+// Another process's SendMessage; the calling thread looks at its queue the way `look` does until the message has arrived.
+LRESULT SendCommand(HWND wnd, const char* text, void (*look)())
+{
+    std::atomic<bool> done{ false };
+    LRESULT answer = 0;
+    std::thread sender([&]
+    {
+        COPYDATASTRUCT data{ 0, static_cast<DWORD>(strlen(text) + 1), const_cast<char*>(text) };
+        answer = SendMessageW(wnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data));
+        done = true;
+    });
+    while (!done) { look(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    sender.join();
+    return answer;
+}
+
+void LoadFrame()
+{
+    g_loadFrameRuns = true;
+    loadframes::PumpWindowMessages(true);
+    g_loadFrameRuns = false;
+}
+
+void EngineLoop()                // engine.dll 22B2BC
+{
+    MSG m;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+}
+
+void EngineLoopUntilAppended()
+{
+    for (int i = 0; i < 2000 && loadcommands::g_timer; i++) { EngineLoop(); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+}
+
+void TestCommandsWait()
+{
+    DrainQueue();
+    WNDCLASSW c{};
+    c.lpfnWndProc = CommandProc;
+    c.lpszClassName = L"gtFramesCommands";
+    c.hInstance = GetModuleHandleW(nullptr);
+    RegisterClassW(&c);
+    HWND wnd = CreateWindowExW(0, c.lpszClassName, L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, c.hInstance, nullptr);
+    loadcommands::g_addText = [](const char* text) { g_commandBuffer += text; };
+    loadcommands::g_inFrame = [] { return g_loadFrameRuns; };
+
+    Check(SendCommand(wnd, "map gm_construct", LoadFrame) == 1, "the sender of a command gets the engine's answer from a load frame");
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));          // the timer is due
+    for (int i = 0; i < 3; i++) LoadFrame();
+    Check(g_commandBuffer.empty(), "a command that arrives in a load frame is not in the buffer the server executes inside its load");
+    SendCommand(wnd, "say 1", LoadFrame);
+    g_loadFrameRuns = true;
+    EngineLoop();                                                         // another part of the frame that takes every message
+    g_loadFrameRuns = false;
+    Check(g_commandBuffer.empty(), "nor when the timer's message is dispatched inside a frame");
+    EngineLoopUntilAppended();
+    Check(g_commandBuffer == "map gm_construct\nsay 1\n" && loadcommands::g_held.empty() && !loadcommands::g_timer,
+          "the engine's own message loop appends the held commands, in their order");
+
+    g_commandBuffer.clear();
+    SendCommand(wnd, "first", LoadFrame);
+    SendCommand(wnd, "second", EngineLoop);
+    Check(g_commandBuffer == "first\nsecond\n", "a command that arrives between two frames comes after the held ones");
+    g_commandBuffer.clear();
+    SendCommand(wnd, "third", EngineLoop);
+    Check(g_commandBuffer == "third\n" && !loadcommands::g_timer, "outside a load frame a command is appended at once");
+    DestroyWindow(wnd);
+    DrainQueue();
+    UnregisterClassW(c.lpszClassName, c.hInstance);
 }
 
 // A thread with a window that is never asked for its messages is "not responding" after 5 s; with the pump called
@@ -1713,6 +1800,29 @@ void TestRealSites(const std::string& binDir, const std::string& gameBinDir)
     }
     Check(refused, "a changed byte anywhere in one of those functions refuses its site");
 
+    // the window procedure's appends to the command buffer
+    {
+        auto patched = engine;
+        const char* why = loadcommands::Install(patched.data(), [] { return false; });
+        if (why) printf("      window commands: %s\n", why);
+        size_t changed = 0;
+        for (size_t i = 0; i < engine.size(); i++) changed += engine[i] != patched[i];
+        const void* target = nullptr;
+        if (loadcommands::g_stub) memcpy(&target, loadcommands::g_stub + 6, sizeof target);
+        const size_t stub = static_cast<size_t>(loadcommands::g_stub - patched.data());
+        Check(!why && changed && changed <= 8 && target == reinterpret_cast<const void*>(&loadcommands::Append) &&
+                  enginepatch::CallsFunction(patched.data(), loadcommands::Calls[0], stub) && enginepatch::CallsFunction(patched.data(), loadcommands::Calls[1], stub),
+              "engine.dll's window procedure is the known one; its two appends to the command buffer go to the hold, nothing else changes");
+        loadcommands::Remove();
+        Check(patched == engine, "and removing it restores every byte");
+        patched[loadcommands::WindowProc.rva + 100] ^= 1;
+        Check(loadcommands::Check(patched.data()) != nullptr, "a changed window procedure is refused");
+        // Why it matters: the server executes the buffer inside its load.
+        Check(engine[0x175FE0] == 0xE9 && *reinterpret_cast<const int32_t*>(&engine[0x175FE1]) == 0x185D80 - 0x175FE5 &&
+                  *reinterpret_cast<const uint64_t*>(&engine[0x3D8E58 + 0x128]) == reinterpret_cast<uint64_t>(engine.data() + 0x175FE0),
+              "IVEngineServer's slot 128h (ServerExecute) is a jump to the function that executes the command buffer");
+    }
+
     // the stub of every site fits in the code the patch replaces: the call was 5 or 6 bytes and the next instruction starts after it
     bool lengths = true;
     for (const auto& site : loadsites::Sites)
@@ -1793,6 +1903,7 @@ int main(int argc, char** argv)
     TestPacerPolicy();
     TestJoinFrameGaps();
     TestPumpAndReentrancy();
+    TestCommandsWait();
     TestLuaRule();
     TestCancelDuringFrames();
     TestTickSites();

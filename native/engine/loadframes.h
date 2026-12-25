@@ -103,7 +103,8 @@ struct MessageRange { UINT first, last; };
 
 // What the pump takes: the messages that keep a window usable (painting, activation, close) and the caption's mouse
 // messages. Keys, the mouse inside the window, raw input and WM_QUIT stay in the queue for the engine's own loop after the
-// load; the engine's window procedure only stores those events anyway.
+// load; the engine's window procedure only stores those events anyway. A close by system command waits too: the engine
+// answers it with "quit" in the command buffer (2311EB), which the server executes inside its load (loadcommands.h).
 inline constexpr MessageRange TakenMessages[] = {
     { WM_PAINT, WM_CLOSE },
     { WM_NCMOUSEMOVE, WM_NCXBUTTONDBLCLK },
@@ -154,8 +155,13 @@ inline void PumpWindowMessages(bool dispatch)
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
     if (!dispatch) return;
+    MSG close{};
     for (const MessageRange& range : TakenMessages)
         for (int n = 0; n < MessagesPerRange && PeekMessageW(&msg, nullptr, range.first, range.last, PM_REMOVE); n++)
-            HandleTakenMessage(msg);
+        {
+            if (msg.message == WM_SYSCOMMAND && (msg.wParam & SystemCommandMask) == SC_CLOSE) close = msg;
+            else HandleTakenMessage(msg);
+        }
+    if (close.message) PostMessageW(close.hwnd, close.message, close.wParam, close.lParam);   // back into the queue; one is enough
 }
 }
