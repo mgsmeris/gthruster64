@@ -32,6 +32,8 @@
 #include "lj_arch.h"
 #include "lj_alloc.h"
 #include "lj_prng.h"
+#include "lj_obj.h"
+#include "lj_gmod.h"
 
 #ifndef LUAJIT_USE_SYSMALLOC
 
@@ -540,6 +542,11 @@ struct malloc_state {
   tbinptr    treebins[NTREEBINS];
   msegment   seg;
   PRNGState  *prng;
+#if LUAJIT_GMOD
+  uint64_t   sysfrees;		/* Blocks and segments given back to the system. */
+  uint64_t   sysfreeticks;	/* TSC ticks that took. */
+  msegmentptr release_at;	/* Where the last release_unused_segments stopped, 0 = it reached the end. */
+#endif
 };
 
 typedef struct malloc_state *mstate;
@@ -869,6 +876,89 @@ static mchunkptr direct_resize(mchunkptr oldp, size_t nb)
   return NULL;
 }
 
+#if LUAJIT_GMOD
+/* gthruster64: CALL_MUNMAP, counted and timed (lj_alloc_sysfree). */
+static int sys_free(mstate m, void *ptr, size_t size)
+{
+  uint64_t t0 = gmod_ticks();
+  int ret = CALL_MUNMAP(ptr, size);
+  m->sysfrees++;
+  m->sysfreeticks += gmod_ticks() - t0;
+  return ret;
+}
+
+/* With the collector's pacing on, a large block goes back to the system a part
+** at a time: 32 MB at once take 3 to 4 ms. The blocks belong to no state any
+** more, so they wait in one list for all states; any thread adds to it, and the
+** game thread takes from it, once per frame (gmod_gcframe). While too much
+** waits (a long time without frames), blocks are freed at once as before. */
+#define RETURN_PART		((size_t)1024U * (size_t)1024U)
+#define RETURN_MAX_WAITING	((LONG64)64 * 1024 * 1024)
+
+typedef struct returned_block {  /* At the start of the block itself. */
+  struct returned_block *next;
+  size_t size;		/* What is still committed. */
+} returned_block;
+
+static returned_block *volatile returned_new;	/* Added by any thread. */
+static returned_block *returned_list;		/* The game thread's. */
+static volatile LONG64 returned_waiting;	/* Bytes in both. */
+
+/* Small blocks share segments of 128 KB and up, and one free can find hundreds
+** of them empty: each takes about 0.03 ms to release. So this many at a time,
+** and the next ones after another MAX_RELEASE_CHECK_RATE frees. */
+#define RELEASE_SEGMENTS	4
+
+static int return_later(void *ptr, size_t size)
+{
+  returned_block *b = (returned_block *)ptr, *head;
+  if (!gmod_gcpace || size <= RETURN_PART) return 0;
+  if (InterlockedAdd64(&returned_waiting, (LONG64)size) > RETURN_MAX_WAITING) {
+    InterlockedAdd64(&returned_waiting, -(LONG64)size);
+    return 0;
+  }
+  b->size = size;
+  do {
+    head = returned_new;
+    b->next = head;
+  } while (InterlockedCompareExchangePointer((void *volatile *)&returned_new, b, head) != head);
+  return 1;
+}
+
+/* Give one part back, the end of a block first. Returns 0 if nothing waits. */
+int lj_alloc_return_part(void)
+{
+  returned_block *b;
+  DWORD olderr;
+  if (!returned_list) {
+    if (!returned_new) return 0;
+    returned_list = (returned_block *)InterlockedExchangePointer((void *volatile *)&returned_new, NULL);
+  }
+  b = returned_list;
+  olderr = GetLastError();
+  if (b->size > RETURN_PART &&
+      VirtualFree((char *)b + b->size - RETURN_PART, RETURN_PART, MEM_DECOMMIT)) {
+    b->size -= RETURN_PART;
+    InterlockedAdd64(&returned_waiting, -(LONG64)RETURN_PART);
+  } else {
+    returned_list = b->next;
+    InterlockedAdd64(&returned_waiting, -(LONG64)b->size);
+    VirtualFree(b, 0, MEM_RELEASE);
+  }
+  SetLastError(olderr);
+  return 1;
+}
+
+void lj_alloc_sysfree(void *msp, uint64_t *count, uint64_t *ticks)
+{
+  mstate ms = (mstate)msp;
+  *count = ms->sysfrees;
+  *ticks = ms->sysfreeticks;
+}
+#else
+#define sys_free(m, ptr, size)	CALL_MUNMAP((ptr), (size))
+#endif
+
 /* -------------------------- mspace management -------------------------- */
 
 /* Initialize top chunk and its size */
@@ -1047,7 +1137,14 @@ static size_t release_unused_segments(mstate m)
   size_t released = 0;
   size_t nsegs = 0;
   msegmentptr pred = &m->seg;
-  msegmentptr sp = pred->next;
+  msegmentptr sp;
+#if LUAJIT_GMOD
+  /* Records stay where they are and only this function removes any. */
+  int left = gmod_gcpace ? RELEASE_SEGMENTS : -1;
+  if (m->release_at) pred = m->release_at;
+  m->release_at = 0;
+#endif
+  sp = pred->next;
   while (sp != 0) {
     char *base = sp->base;
     size_t size = sp->size;
@@ -1065,11 +1162,18 @@ static size_t release_unused_segments(mstate m)
 	} else {
 	  unlink_large_chunk(m, tp);
 	}
-	if (CALL_MUNMAP(base, size) == 0) {
+	if (sys_free(m, base, size) == 0) {
 	  released += size;
 	  /* unlink obsoleted record */
 	  sp = pred;
 	  sp->next = next;
+#if LUAJIT_GMOD
+	  if (--left == 0 && next) {
+	    m->release_at = pred;
+	    m->release_checks = MAX_RELEASE_CHECK_RATE;
+	    return released;
+	  }
+#endif
 	} else { /* back out if cannot unmap */
 	  insert_large_chunk(m, tp, psize);
 	}
@@ -1100,9 +1204,19 @@ static int alloc_trim(mstate m, size_t pad)
       if (sp->size >= extra &&
 	  !has_segment_link(m, sp)) { /* can't shrink if pinned */
 	size_t newsize = sp->size - extra;
+#if LUAJIT_GMOD
+	/* The end of it now, more with the next free. Fails if a block of the
+	** system's begins inside that part: then all at once. */
+	if (gmod_gcpace && extra > RELEASE_SEGMENTS*unit &&
+	    sys_free(m, sp->base + sp->size - RELEASE_SEGMENTS*unit, RELEASE_SEGMENTS*unit) == 0) {
+	  sp->size -= RELEASE_SEGMENTS*unit;
+	  init_top(m, m->top, m->topsize - RELEASE_SEGMENTS*unit);
+	  return 1;
+	}
+#endif
 	/* Prefer mremap, fall back to munmap */
 	if ((CALL_MREMAP(sp->base, sp->size, newsize, CALL_MREMAP_NOMOVE) != MFAIL) ||
-	    (CALL_MUNMAP(sp->base + newsize, extra) == 0)) {
+	    (sys_free(m, sp->base + newsize, extra) == 0)) {
 	  released = extra;
 	}
       }
@@ -1361,7 +1475,10 @@ static LJ_NOINLINE void *lj_alloc_free(void *msp, void *ptr)
       if ((prevsize & IS_DIRECT_BIT) != 0) {
 	prevsize &= ~IS_DIRECT_BIT;
 	psize += prevsize + DIRECT_FOOT_PAD;
-	CALL_MUNMAP((char *)p - prevsize, psize);
+#if LUAJIT_GMOD
+	if (return_later((char *)p - prevsize, psize)) return NULL;
+#endif
+	sys_free(fm, (char *)p - prevsize, psize);
 	return NULL;
       } else {
 	mchunkptr prev = chunk_minus_offset(p, prevsize);

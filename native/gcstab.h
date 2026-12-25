@@ -487,6 +487,76 @@ static std::string GcApi(bool on)
 
 // Switched on while a cycle runs (the module does, at the first client Lua call): the first
 // paced steps must not be charged with the whole heap.
+// The string table is halved in parts at the end of a sweep, while the program goes on making and finding strings. Kept strings
+// must stay the one object their text names (a table finds them by it), also those that share a hash: in every second run some of
+// those are made while the halving is under way, which puts the table on its second hash.
+static const char g_strings[] =
+    "math.randomseed(...) local R = math.random\n"
+    "local kept, many = {}, nil\n"
+    "local function same(i) return string.rep('a', 24) .. string.format('%06d', i) .. string.rep('b', 24) end\n"
+    "for i = 1, 4000 do kept['kept string ' .. i] = i end\n"
+    "function fill(round) many = {} for i = 1, 140000 do many[i] = round .. ' of many ' .. i end end\n"
+    "function drop() many = nil end\n"
+    "function use(n, collide)\n"
+    "  local bad = 0\n"
+    "  for k = 1, 60 do\n"
+    "    local i = R(1, 4000) if kept['kept string ' .. i] ~= i then bad = bad + 1 end\n"
+    "    local junk = 'new ' .. n .. ' ' .. k if kept[junk] then bad = bad + 1 end\n"
+    "  end\n"
+    "  local i = R(1, 4000) kept['kept string ' .. i] = nil kept['kept string ' .. i] = i\n"
+    "  if collide then for k = 1, 60 do kept[same(k)] = -k end end\n"
+    "  for k = 1, 60 do local v = kept[same(k)] if v and v ~= -k then bad = bad + 1 end end\n"
+    "  return bad\n"
+    "end\n"
+    "function all() local n = 0 for i = 1, 4000 do if kept['kept string ' .. i] == i then n = n + 1 end end return n end\n";
+
+static int StringTableRuns(int runs)
+{
+    int failed = 0;
+    for (int run = 1; run <= runs; run++)
+    {
+        gmod_set_gcpace(1, 1.0 / Ms(1));
+        lua_State* L = luaL_newstate();
+        luaL_openlibs(L);
+        bool ok = luaL_loadstring(L, g_strings) == 0;
+        lua_pushinteger(L, run);
+        ok = ok && lua_pcall(L, 1, 0, 0) == 0;
+        auto call = [&](const char* function, int argument, bool flag)
+        {
+            lua_getglobal(L, function); lua_pushinteger(L, argument); lua_pushboolean(L, flag);
+            ok = ok && lua_pcall(L, 2, 1, 0) == 0;
+            const int result = static_cast<int>(lua_tointeger(L, -1));
+            lua_settop(L, 0);
+            return result;
+        };
+        int seen = 0, wrong = 0;
+        bool closing = false;   // every fourth run ends, and the state is closed, in the middle of a halving
+        GmodGcState s{};
+        for (int round = 1; round <= 2 && ok; round++)
+        {
+            call("fill", round, false);
+            gmod_gcstate(L, &s, 0);
+            const uint32_t full = s.strmask;
+            call("drop", 0, false);
+            for (int n = 0; n < 200000 && ok && s.strmask >= full && !closing; n++)
+            {
+                if (n % 4 == 0) gmod_gcframe();
+                wrong += call("use", n, run % 2 == 0 && round == 2 && s.strhalving != 0);
+                gmod_gcstate(L, &s, 0);
+                seen += s.strhalving;
+                closing = run % 4 == 1 && round == 2 && s.strhalving != 0;
+            }
+            ok = ok && (closing || s.strmask < full);
+            if (run % 3 == 0) lua_gc(L, LUA_GCCOLLECT, 0);
+        }
+        ok = ok && wrong == 0 && seen > 0 && (closing || call("all", 0, false) == 4000);
+        if (!ok) { failed++; printf("  string table run %d: %d wrong, halving seen %d times\n", run, wrong, seen); }
+        lua_close(L);
+        gmod_set_gcpace(0, 0);
+    }
+    return failed;
+}
+
 static bool PaceMidCycle(std::string& what)
 {
     gmod_set_gcpace(0, 0);
@@ -522,6 +592,8 @@ static int PaceTest()
         std::string mid; bool midOk = PaceMidCycle(mid); expect(midOk, mid);
         int big = BigTableRuns(40, 40000);
         expect(!big, "40 programs changing large tables while they are marked in parts (" + std::to_string(big) + " failed)");
+        int strings = StringTableRuns(12);
+        expect(!strings, "12 programs using strings while their table is halved in parts (" + std::to_string(strings) + " failed)");
     }
     for (const Pattern& p : g_patterns)
     {
@@ -588,11 +660,13 @@ static int AssertTests()
     printf("userdata programs on incremental steps: %d failed\n", bad);
     int big = BigTableRuns(30, 20000);
     printf("large tables marked in parts: %d failed\n", big);
+    int strings = StringTableRuns(6);
+    printf("string table halved in parts: %d failed\n", strings);
     gmod_set_gcpace(1, 1.0 / Ms(1));
     int paced = StepRuns(100, 8000, printf);
     gmod_set_gcpace(0, 0);
     printf("userdata programs with the pacing on: %d failed\n", paced);
-    return bad + big + paced;
+    return bad + big + strings + paced;
 }
 
 static int Test(HMODULE stockDll)

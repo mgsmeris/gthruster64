@@ -709,6 +709,11 @@ typedef struct global_State {
   uint64_t gmod_gcoffwork;	/* Cost units done by the worker (gmod_gcoff_step). */
   uint32_t gmod_gcheld;	/* Paced steps put off to a later frame. */
   uint32_t gmod_jitflushes;	/* Full trace flushes (lj_trace_flushall). */
+  /* gthruster64: the string table being halved in parts (lj_str.c). */
+  GCRef *gmod_strhalf;	/* The new table, NULL = not being halved. */
+  MSize gmod_strmoved;	/* Its chains that are in use; the rest is not set yet. */
+  uint64_t gmod_stepcpu;	/* gmod_cputicks when the step began its work. */
+  uint8_t gmod_pacedstep;	/* Inside a paced step: long work is split. */
 #endif
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */

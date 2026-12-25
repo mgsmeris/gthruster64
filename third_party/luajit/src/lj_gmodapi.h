@@ -34,6 +34,8 @@ enum {
 typedef struct GmodGcState {
   uint64_t total;		/* Bytes allocated. */
   uint32_t strnum;		/* Interned strings. */
+  uint32_t strmask;		/* Chains of the string table, less one. */
+  int strhalving;		/* 1 = it is being halved in parts. */
   int state;			/* GCSpause .. GCSfinalize. */
   int pause, stepmul;
   uint64_t udmoved, udback;	/* Userdata kept off the finalizer walk; put on it when their metatable gained a __gc. */
@@ -46,6 +48,17 @@ typedef struct GmodGcState {
   uint64_t weak, weakslots;	/* Weak tables on the GC's list (after atomic), slots. */
   uint64_t weakbig[3];		/* The three largest, in slots. */
 } GmodGcState;
+
+/* A collector step that took long, and what of it was not the collector's own
+** work: time the thread did not run, and memory given back to the system. */
+typedef struct GmodGcSlow {
+  uint64_t ticks;		/* TSC ticks from start to end. */
+  uint64_t cpu;			/* Of these, the thread was running. */
+  uint64_t sysfreeticks;	/* Spent giving memory back (part of ticks). */
+  uint64_t sysfrees;		/* Blocks given back. */
+  uint64_t heap, freed;		/* Bytes allocated before the step, freed by it. */
+  int from, to;			/* Collector states before and after (GCSpause ..). */
+} GmodGcSlow;
 
 typedef struct GmodJitState {
   int on;			/* JIT enabled. */
@@ -92,6 +105,8 @@ typedef struct GmodJitEvent {
 
 /* Hooks, null when off. Set them on the game thread, outside any Lua call. */
 LUA_API void gmod_set_gctimer(void (*fn)(lua_State *L, int phase, uint64_t ticks));
+/* Called after every step (lj_gc_step) of minticks or more. */
+LUA_API void gmod_set_gcslow(void (*fn)(lua_State *L, const GmodGcSlow *s), uint64_t minticks);
 LUA_API void gmod_set_jitabort(void (*fn)(const GmodJitAbort *a));
 LUA_API void gmod_set_jitevent(void (*fn)(const GmodJitEvent *e));
 /* The JIT coverage changes (lj_gmod.h, gmod_jitcov), a mask; all on by default. */

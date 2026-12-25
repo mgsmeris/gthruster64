@@ -16,7 +16,11 @@
 #include "lj_udata.h"
 #include "lj_dispatch.h"
 
+#include "lj_alloc.h"
+
 #if defined(_MSC_VER)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <intrin.h>
 #endif
 
@@ -298,6 +302,7 @@ static struct {
 LUA_API void gmod_set_gcpace(int on, double ticksperms)
 {
   gmod_gcpace = on;
+  if (!on) while (lj_alloc_return_part()) ;
   memset(&pace, 0, sizeof(pace));
   pace.perms = ticksperms;
 }
@@ -309,8 +314,9 @@ LUA_API void gmod_gcframe(void)
   double used = (double)pace.used, most = 2*pace.average + 0.3*pace.perms;
   if (used > most) used = most;
   pace.average += (used - pace.average) * 0.05;
-  pace.used = 0;
   pace.start = gmod_ticks();
+  /* About 0.1 ms, off this frame's budget. */
+  pace.used = lj_alloc_return_part() ? gmod_ticks() - pace.start : 0;
 }
 
 /* Is this frame's budget used up (lj_gmod.h)? */
@@ -435,6 +441,26 @@ uint64_t gmod_ticks(void)
 #endif
 }
 
+GmodGcSlowFn volatile gmod_gcslow;
+uint64_t gmod_gcslowticks;
+
+LUA_API void gmod_set_gcslow(void (*fn)(lua_State *L, const GmodGcSlow *s), uint64_t minticks)
+{
+  gmod_gcslowticks = minticks;
+  gmod_gcslow = fn;
+}
+
+uint64_t gmod_cputicks(void)
+{
+#if defined(_MSC_VER)
+  ULONG64 cycles = 0;
+  QueryThreadCycleTime(GetCurrentThread(), &cycles);
+  return cycles;
+#else
+  return gmod_ticks();
+#endif
+}
+
 LUA_API void *gmod_G(lua_State *L)
 {
   return G(L);
@@ -447,6 +473,8 @@ LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak)
   memset(s, 0, sizeof(*s));
   s->total = g->gc.total;
   s->strnum = g->str.num;
+  s->strmask = g->str.mask;
+  s->strhalving = g->gmod_strhalf != NULL;
   s->state = g->gc.state;
   s->pause = (int)g->gc.pause;
   s->stepmul = (int)g->gc.stepmul;

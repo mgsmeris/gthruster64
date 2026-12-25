@@ -510,6 +510,20 @@ static void OnVmGcPhase(lua_State* L, int phase, uint64_t ticks)
     g_timerL = nullptr;
 }
 
+// A collector step of the new VM took GcLongStepMs or more, against a limit of 0.25 ms: whose time was it? A step whose own time is
+// short was interrupted by Windows; the rest is one piece of work that was not split. At most GcLongStepLines in 30 s.
+constexpr double GcLongStepMs = 2.0;
+constexpr int GcLongStepLines = 10;
+static std::atomic<int> g_gcLongSteps;     // since the last summary; a server on its own thread steps its state there
+static void OnVmLongStep(lua_State*, const NvLongStep* s)
+{
+    if (++g_gcLongSteps > GcLongStepLines) return;
+    static const char* const states[] = { "pause", "propagate", "atomic", "sweep strings", "sweep", "finalize" };
+    const double ms = s->ticks / g_tscMs, own = (std::min)(s->cpu / g_tscMs, ms);
+    Log("long collector step: %.2f ms, the thread ran %.2f ms of it and was held up for %.2f ms; %s to %s, heap %.1f MB, %.0f KB freed, %.2f ms in %llu returns of memory to Windows",
+        ms, own, ms - own, states[s->from], states[s->to], s->heap / 1048576.0, s->freed / 1024.0, s->sysfreeticks / g_tscMs, static_cast<unsigned long long>(s->sysfrees));
+}
+
 // Runs on the game thread (inside our Lua hook), so no GC code is executing while the
 // call instructions change.
 static void PatchGcSites()
@@ -524,6 +538,7 @@ static void PatchGcSites()
             "step", "full collection", "step.propagate", "step.sweep strings", "step.sweep", "step.finalize" };
         g_vmSite0 = g_nSites;
         for (auto l : labels) strncpy_s(g_sites[g_nSites++].label, l, _TRUNCATE);
+        NewVmGcLongStep(OnVmLongStep, static_cast<uint64_t>(GcLongStepMs * g_tscMs));
         NewVmGcTimer(OnVmGcPhase);
         Log("GC timing: inside the new VM (%d phases)", NvPhases);
         // paced with time bounds per step and per frame; HitchCheck tells it when a frame begins
@@ -902,6 +917,7 @@ static void LogGcSummary(bool gameThread = false, lua_State* state = nullptr)
         NvGc st;
         NewVmGcState(reinterpret_cast<lua_State*>(L), &st, false);
         Log("GC heap %.0f MB, %u strings, pause %d, stepmul %d", st.total / 1048576.0, st.strnum, st.pause, st.stepmul);
+        g_gcLongSteps = 0;
         GcFrames& w = g_gcFrames;
         if (w.frames)
             Log("GC per frame: %llu frames, %.3f ms average, worst %.2f ms; frames with >= 1 ms: %llu, >= 2 ms: %llu, >= 5 ms: %llu",

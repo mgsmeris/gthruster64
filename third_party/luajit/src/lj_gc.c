@@ -712,6 +712,7 @@ void lj_gc_freeall(global_State *g)
   gc_fullsweep(g, &g->gc.root);
 #if LUAJIT_GMOD
   gc_fullsweep(g, &g->gmod_udplain);
+  lj_str_halve_finish(g);
 #endif
   for (i = g->str.mask; i != ~(MSize)0; i--)  /* Free all string hash chains. */
     gc_sweepstr(g, &g->str.tab[i]);
@@ -787,6 +788,31 @@ static void atomic(global_State *g, lua_State *L)
 #endif
 }
 
+#if LUAJIT_GMOD
+#define GMOD_HALVE_MIN	0x7fff	/* Smaller string tables (mask) are halved at once. */
+#define GMOD_HALVE_PART	256	/* Chains of the new table in one unit of work. */
+
+/* At the end of a sweep: halve the string table if few strings are left. A paced
+** step halves a large one in parts. Returns 0 while there is more to do. */
+static int gc_shrink_strtab(lua_State *L)
+{
+  global_State *g = G(L);
+  if (g->gmod_strhalf)
+    return lj_str_halve_part(g, g->gmod_pacedstep ? GMOD_HALVE_PART : g->str.mask);
+  if (g->str.num > (g->str.mask >> 2) || g->str.mask <= LJ_MIN_STRTAB*2-1)
+    return 1;
+  if (g->gmod_pacedstep && g->str.mask >= GMOD_HALVE_MIN && !g->str.second) {
+    lj_str_halve_start(L);
+    return 0;
+  } else {
+    GMOD_TSTART(tr);
+    lj_str_resize(L, g->str.mask >> 1);
+    GMOD_TLAP(tr, GMOD_GCT_STRRESIZE)
+    return 1;
+  }
+}
+#endif
+
 /* GC state machine. Returns a cost estimate for each step performed. */
 static size_t gc_onestep(lua_State *L)
 {
@@ -833,14 +859,11 @@ static size_t gc_onestep(lua_State *L)
     }
 #endif
     if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
-      if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
 #if LUAJIT_GMOD
-      {
-	GMOD_TSTART(tr);
-	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
-	GMOD_TLAP(tr, GMOD_GCT_STRRESIZE)
-      }
+      if (!gc_shrink_strtab(L))
+	return GCSWEEPMAX*GCSWEEPCOST;
 #else
+      if (g->str.num <= (g->str.mask >> 2) && g->str.mask > LJ_MIN_STRTAB*2-1)
 	lj_str_resize(L, g->str.mask >> 1);  /* Shrink string table. */
 #endif
       if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
@@ -923,6 +946,8 @@ static int gc_step_paced(lua_State *L)
   uint64_t gt = gmod_gctimer ? gmod_ticks() : 0;
   if (gmod_pace_begin(g)) {
     setvmstate(g, GC);
+    if (gmod_gcslow) g->gmod_stepcpu = gmod_cputicks();
+    g->gmod_pacedstep = 1;
     /* At least one when only a step off trace can go on (lj_trace_exit). */
     if (g->gmod_gcowed <= 0 &&
 	(g->gc.state == GCSatomic || g->gc.state == GCSfinalize))
@@ -950,6 +975,7 @@ static int gc_step_paced(lua_State *L)
       }
     }
     if (r < 0) gmod_statelap(L, &gst, &gt, 1);
+    g->gmod_pacedstep = 0;
     g->vmstate = ostate;
   }
   gmod_pace_end(g, r > 0);
@@ -1040,6 +1066,37 @@ static int gc_step_any(lua_State *L)
   gmod_pace_restart(G(L));  /* The pacing may be switched on before the next. */
   return r;
 }
+/* gthruster64: a timed step that tells gmod_gcslow what a long one was made of. */
+static int gc_step_watched(lua_State *L)
+{
+  global_State *g = G(L);
+  int ownalloc = g->allocf == lj_alloc_f;
+  GmodGcSlowFn fn;
+  GmodGcSlow s;
+  uint64_t sysfrees = 0, sysfreeticks = 0, t0;
+  int r;
+  memset(&s, 0, sizeof(s));
+  s.heap = g->gc.total;
+  s.from = g->gc.state;
+  if (ownalloc) lj_alloc_sysfree(g->allocd, &sysfrees, &sysfreeticks);
+  g->gmod_stepcpu = 0;  /* Set by a step that does work. */
+  t0 = gmod_ticks();
+  r = gc_step_any(L);
+  s.ticks = gmod_ticks() - t0;
+  gmod_gctime(L, GMOD_GCT_STEP, s.ticks);
+  fn = gmod_gcslow;
+  if (fn && s.ticks >= gmod_gcslowticks) {
+    if (g->gmod_stepcpu) s.cpu = gmod_cputicks() - g->gmod_stepcpu;
+    if (ownalloc) lj_alloc_sysfree(g->allocd, &s.sysfrees, &s.sysfreeticks);
+    s.sysfrees -= sysfrees;
+    s.sysfreeticks -= sysfreeticks;
+    s.freed = s.heap > g->gc.total ? s.heap - g->gc.total : 0;
+    s.to = g->gc.state;
+    fn(L, &s);
+  }
+  return r;
+}
+
 /* Perform a limited amount of incremental GC steps; timed as a whole when
 ** the module asks for it. */
 int LJ_FASTCALL lj_gc_step(lua_State *L)
@@ -1048,6 +1105,8 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
   int r;
   if (!gmod_gctimer)
     return gc_step_any(L);
+  if (gmod_gcslow)
+    return gc_step_watched(L);
   t0 = gmod_ticks();
   r = gc_step_any(L);
   gmod_gctime(L, GMOD_GCT_STEP, gmod_ticks() - t0);
@@ -1073,6 +1132,7 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
 #if LUAJIT_GMOD
   int gst = g->gc.state;
   uint64_t gt = gmod_gctimer ? gmod_ticks() : 0;
+  if (gmod_gcslow) g->gmod_stepcpu = gmod_cputicks();
 #endif
   setvmstate(g, GC);
   lim = (GCSTEPSIZE/100) * g->gc.stepmul;

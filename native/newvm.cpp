@@ -45,6 +45,17 @@ static void OnAbort(const GmodJitAbort* a)
 }
 
 extern "C" void NewVmGcTimer(void (*fn)(lua_State*, int, uint64_t)) { gmod_set_gctimer(fn); }
+static void (*g_onLongStep)(lua_State*, const NvLongStep*);
+static void OnLongStep(lua_State* L, const GmodGcSlow* s)
+{
+    const NvLongStep step{ s->ticks, s->cpu, s->sysfreeticks, s->sysfrees, s->heap, s->freed, s->from, s->to };
+    g_onLongStep(L, &step);
+}
+extern "C" void NewVmGcLongStep(void (*fn)(lua_State*, const NvLongStep*), uint64_t minTicks)
+{
+    g_onLongStep = fn;
+    gmod_set_gcslow(OnLongStep, minTicks);
+}
 extern "C" void NewVmJitAbort(void (*fn)(const NvAbort*)) { g_onAbort = fn; gmod_set_jitabort(fn ? OnAbort : nullptr); }
 extern "C" void NewVmUdMove(bool on) { gmod_set_udmove(on); }
 extern "C" void NewVmGcPace(bool on, double ticksPerMs) { gmod_set_gcpace(on, ticksPerMs); }

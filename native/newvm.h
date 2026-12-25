@@ -48,6 +48,16 @@ struct NvJitCounts
 enum { NvAtomic, NvRemark, NvRoots, NvGrayAgain, NvSeparate, NvMmudata, NvClearWeak, NvStrResize,
        NvStep, NvFullGc, NvPropagate, NvSweepStr, NvSweep, NvFinalize, NvPhases };
 
+// A collector step that took long: GmodGcSlow (lj_gmodapi.h).
+struct NvLongStep
+{
+    uint64_t ticks, cpu;            // from start to end; of it, the thread was running
+    uint64_t sysfreeticks, sysfrees;   // of ticks, spent giving blocks back to Windows, and how many
+    uint64_t heap, freed;           // bytes: allocated before the step, freed by it
+    int from, to;                   // collector states before and after
+};
+
+extern "C" void NewVmGcLongStep(void (*fn)(lua_State* L, const NvLongStep* s), uint64_t minTicks);   // needs NewVmGcTimer too
 extern "C" void NewVmGcTimer(void (*fn)(lua_State* L, int phase, uint64_t ticks));
 extern "C" void NewVmJitAbort(void (*fn)(const NvAbort* a));
 extern "C" void NewVmUdMove(bool on);

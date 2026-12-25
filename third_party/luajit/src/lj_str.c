@@ -135,12 +135,78 @@ static LJ_NOINLINE StrHash hash_dense(uint64_t seed, StrHash h,
 #define STR_SPARSESEED(g)	((g)->str.seed)
 #endif
 
+#if LUAJIT_GMOD
+/* gthruster64: halving the string table in parts. The collector halves it at the
+** end of a sweep, and to rehash every string of a large table at once takes
+** over 10 ms. Halving moves chain i and chain i+half to chain i of the new
+** table, whatever the strings' hashes are, so it can stop after any chain:
+** until it is done, the chains below gmod_strmoved are in the new table and all
+** others in the old one (str_chain). Not while there are secondary hashes:
+** lj_str_resize decides again which chains need them.
+*/
+void lj_str_halve_start(lua_State *L)
+{
+  global_State *g = G(L);
+  lj_assertG(!g->gmod_strhalf && !g->str.second, "string table cannot be halved in parts");
+  g->gmod_strhalf = lj_mem_newvec(L, (g->str.mask>>1)+1, GCRef);
+  g->gmod_strmoved = 0;
+}
+
+/* Move up to so many chains. Returns 1 when the new table has taken over. */
+int lj_str_halve_part(global_State *g, MSize chains)
+{
+  GCRef *oldtab = g->str.tab, *newtab = g->gmod_strhalf;
+  MSize half = (g->str.mask>>1)+1, i = g->gmod_strmoved;
+  MSize end = half - i > chains ? i + chains : half;
+  for (; i < end; i++) {
+    GCobj *o = gcref(oldtab[i]);
+    if (o && gcref(oldtab[i+half])) {
+      while (gcnext(o)) o = gcnext(o);
+      /* NOBARRIER: The string table is a GC root. */
+      setgcrefr(o->gch.nextgc, oldtab[i+half]);
+      setgcrefr(newtab[i], oldtab[i]);
+    } else {
+      setgcrefr(newtab[i], oldtab[o ? i : i+half]);
+    }
+  }
+  g->gmod_strmoved = i;
+  if (i < half) return 0;
+  lj_str_freetab(g);
+  g->str.tab = newtab;
+  g->str.mask = half-1;
+  g->gmod_strhalf = NULL;
+  return 1;
+}
+
+void lj_str_halve_finish(global_State *g)
+{
+  if (g->gmod_strhalf) lj_str_halve_part(g, g->str.mask);
+}
+#endif
+
+/* The chain for a hash. */
+static LJ_AINLINE GCRef *str_chain(global_State *g, StrHash hash)
+{
+#if LUAJIT_GMOD
+  if (LJ_UNLIKELY(g->gmod_strhalf != NULL)) {
+    MSize i = hash & (g->str.mask>>1);
+    if (i < g->gmod_strmoved) return &g->gmod_strhalf[i];
+  }
+#endif
+  return &g->str.tab[hash & g->str.mask];
+}
+
 /* Resize the string interning hash table (grow and shrink). */
 void lj_str_resize(lua_State *L, MSize newmask)
 {
   global_State *g = G(L);
-  GCRef *newtab, *oldtab = g->str.tab;
+  GCRef *newtab, *oldtab;
   MSize i;
+
+#if LUAJIT_GMOD
+  lj_str_halve_finish(g);
+#endif
+  oldtab = g->str.tab;
 
   /* No resizing during GC traversal or if already too big. */
   if (g->gc.state == GCSsweepstring || newmask >= LJ_MAX_STRTAB-1)
@@ -231,9 +297,15 @@ static LJ_NOINLINE GCstr *lj_str_rehash_chain(lua_State *L, StrHash hashc,
 {
   global_State *g = G(L);
   int ow = g->gc.state == GCSsweepstring ? otherwhite(g) : 0;  /* Sweeping? */
-  GCRef *strtab = g->str.tab;
-  MSize strmask = g->str.mask;
-  GCobj *o = gcref(strtab[hashc & strmask]);
+  GCRef *strtab;
+  MSize strmask;
+  GCobj *o;
+#if LUAJIT_GMOD
+  lj_str_halve_finish(g);
+#endif
+  strtab = g->str.tab;
+  strmask = g->str.mask;
+  o = gcref(strtab[hashc & strmask]);
   setgcrefp(strtab[hashc & strmask], (void *)((uintptr_t)1));
   g->str.second = 1;
   while (o) {
@@ -287,6 +359,7 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
 {
   GCstr *s = lj_mem_newt(L, lj_str_size(len), GCstr);
   global_State *g = G(L);
+  GCRef *chain;
   uintptr_t u;
   newwhite(g, s);
   s->gct = ~LJ_TSTR;
@@ -310,11 +383,11 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   *(uint32_t *)(strdatawr(s)+(len & ~(MSize)3)) = 0;
   memcpy(strdatawr(s), str, len);
   /* Add to string hash table. */
-  hash &= g->str.mask;
-  u = gcrefu(g->str.tab[hash]);
+  chain = str_chain(g, hash);
+  u = gcrefu(*chain);
   setgcrefp(s->nextgc, (u & ~(uintptr_t)1));
   /* NOBARRIER: The string table is a GC root. */
-  setgcrefp(g->str.tab[hash], ((uintptr_t)s | (u & 1)));
+  setgcrefp(*chain, ((uintptr_t)s | (u & 1)));
   if (g->str.num++ > g->str.mask)  /* Allow a 100% load factor. */
 #if LUAJIT_GMOD
   {
@@ -342,12 +415,12 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     MSize coll = 0;
     int hashalg = 0;
     /* Check if the string has already been interned. */
-    GCobj *o = gcref(g->str.tab[hash & g->str.mask]);
+    GCobj *o = gcref(*str_chain(g, hash));
 #if LUAJIT_SECURITY_STRHASH
     if (LJ_UNLIKELY((uintptr_t)o & 1)) {  /* Secondary hash for this chain? */
       hashalg = 1;
       hash = hash_dense(g->str.seed, hash, str, len);
-      o = (GCobj *)(gcrefu(g->str.tab[hash & g->str.mask]) & ~(uintptr_t)1);
+      o = (GCobj *)(gcrefu(*str_chain(g, hash)) & ~(uintptr_t)1);
     }
 #endif
     while (o != NULL) {

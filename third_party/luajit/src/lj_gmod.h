@@ -198,6 +198,11 @@ LJ_FUNC void gmod_jit_event(struct jit_State *J, int kind, int reason, int aux);
 typedef void (*GmodGcTimer)(lua_State *L, int phase, uint64_t ticks);
 extern GmodGcTimer volatile gmod_gctimer;
 LJ_FUNC uint64_t gmod_ticks(void);
+/* Long steps: set together, before the timer. */
+typedef void (*GmodGcSlowFn)(lua_State *L, const GmodGcSlow *s);
+extern GmodGcSlowFn volatile gmod_gcslow;
+extern uint64_t gmod_gcslowticks;
+LJ_FUNC uint64_t gmod_cputicks(void);	/* The thread's running time, in TSC ticks. */
 static LJ_AINLINE void gmod_gctime(lua_State *L, int phase, uint64_t ticks)
 {
   GmodGcTimer fn = gmod_gctimer;
