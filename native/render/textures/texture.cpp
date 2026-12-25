@@ -316,6 +316,10 @@ bool TextureSystem::createFileResources(Texture& texture) {
 void TextureSystem::stepHeader(Texture& texture) {
     const std::string path = "materials/" + texture.name_ + ".vtf";
     texture.source_ = config_.files->open(path);
+    // A cubemap without an HDR file shows its other one, under the HDR name (stock 0x3EDD1).
+    constexpr std::string_view kHdr = ".hdr";
+    if (!texture.source_ && texture.name_.ends_with(kHdr))
+        texture.source_ = config_.files->open("materials/" + texture.name_.substr(0, texture.name_.size() - kHdr.size()) + ".vtf");
     if (!texture.source_) return failTexture(texture, "file not found");
     if (const VtfError error = ReadVtfInfo(*texture.source_, texture.info_); error != VtfError::None)
         return failTexture(texture, VtfErrorName(error));
