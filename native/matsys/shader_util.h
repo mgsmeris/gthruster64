@@ -2,7 +2,9 @@
 // base of CMaterialSystem (36 slots, docs/gmod-materialsystem.md); sa12 reaches it through the factory it was
 // connected with, so the layout is forced by it. Not queued: every mesh hook answers "go ahead".
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <iterator>
 
 #include "materialsystem/materialsystem_config.h"
 #include "shaderapi/ishaderutil.h"
@@ -76,8 +78,11 @@ public:
     // Where the colour-correction pass reads its weights from; null reports no correction.
     void setColorCorrection(IColorCorrectionSystem* system) { colorCorrection_ = system; }
     IColorCorrectionSystem* colorCorrection() const { return colorCorrection_; }
-    // Where the frame-buffer standard textures (the render targets the engine copies the frame into) are found by name.
+    // Where the standard textures come from that are files or have a name of their own.
     void setTextures(TextureServices* textures) { textures_ = textures; }
+    // What TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 and _1 bind (stock 0x34A48); null: they bind nothing. Not owned, as in stock.
+    static constexpr int kFrameBufferCopies = 2;
+    void setFrameBufferCopy(int index, ITexture* texture) { if (index >= 0 && index < kFrameBufferCopies) frameBufferCopies_[index] = texture; }
     // The cubemap TEXTURE_LOCAL_ENV_CUBEMAP binds: the one the map's env_cubemap entity nearest the surface chose.
     void setLocalCubemap(intptr_t handle) { localCubemap_ = handle; }
     intptr_t localCubemap() const { return localCubemap_; }
@@ -88,14 +93,14 @@ public:
         clearQuad_ = from.clearQuad_; clearContext_ = from.clearContext_; targets_ = from.targets_;
         colorCorrection_ = from.colorCorrection_; textures_ = from.textures_;
         shadowNoise_.store(from.shadowNoise_.load()); identityLightwarp_.store(from.identityLightwarp_.load());
-        fullFrame_[0].store(from.fullFrame_[0].load()); fullFrame_[1].store(from.fullFrame_[1].load());
+        std::copy(std::begin(from.frameBufferCopies_), std::end(from.frameBufferCopies_), frameBufferCopies_);
         anisotropicLevel_ = from.anisotropicLevel_; flashlightMode_ = from.flashlightMode_;
         localCubemap_ = from.localCubemap_; boundMorphFormat_ = from.boundMorphFormat_;
     }
 
 private:
     // Binds the texture of that name (a render target, or a game file loaded on first use).
-    ITexture* bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
+    void bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
     // The game file of a standard texture id, held in `slot` once loaded.
     ITexture* fileTexture(std::atomic<ITexture*>& slot, const char* fileName);
 
@@ -108,7 +113,7 @@ private:
     IColorCorrectionSystem* colorCorrection_ = nullptr;
     TextureServices* textures_ = nullptr;
     std::atomic<ITexture*> shadowNoise_{nullptr}, identityLightwarp_{nullptr};   // TEXTURE_SHADOW_NOISE_2D, TEXTURE_IDENTITY_LIGHTWARP
-    std::atomic<ITexture*> fullFrame_[2] = {};   // the frame buffer textures as last looked up, for a parallel run's threads
+    ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;
     intptr_t localCubemap_ = 0;

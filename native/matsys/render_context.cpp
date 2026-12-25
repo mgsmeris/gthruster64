@@ -321,6 +321,7 @@ void RenderContext::CopyTextureToRenderTargetEx(int renderTargetId, ITexture* te
 }
 void RenderContext::SetFrameBufferCopyTexture(ITexture* texture, int textureIndex) {
     if (textureIndex >= 0 && textureIndex < kFrameBufferCopies) frameBufferCopies_[textureIndex] = texture;
+    util_.setFrameBufferCopy(textureIndex, texture);
 }
 ITexture* RenderContext::GetFrameBufferCopyTexture(int textureIndex) {
     return textureIndex >= 0 && textureIndex < kFrameBufferCopies ? frameBufferCopies_[textureIndex] : nullptr;

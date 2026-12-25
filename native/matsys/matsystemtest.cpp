@@ -1318,6 +1318,8 @@ int main(int argc, char** argv) {
         // The stock pass over the frame copy draws and the lookup volume is in its slot; an all-zero weight set adds nothing.
         g64ms::ITexture* frame = system->CreateNamedRenderTargetTextureEx("_rt_FullFrameFB", 256, 256, RT_SIZE_NO_CHANGE, IMAGE_FORMAT_RGBA8888);
         check(frame != nullptr, "the full frame target is created");
+        g64ms::ITexture* other = system->CreateNamedRenderTargetTextureEx("_rt_PowerOfTwoFB", 256, 256, RT_SIZE_NO_CHANGE, IMAGE_FORMAT_RGBA8888);
+        check(other != nullptr, "the power of two target is created");
         g64ms::IMaterial* pass = system->FindMaterial("g64test/cc", "Other textures", true, nullptr);
         check(pass && !pass->IsErrorMaterial(), "the colour-correction material is found");
         if (pass) {
@@ -1327,7 +1329,7 @@ int main(int argc, char** argv) {
                 if (found && var) var->SetFloatValue(value);
                 else ++g_failures;
             };
-            const auto drawPass = [&](float defaultWeight, float lookupWeight) {
+            const auto drawPass = [&](float defaultWeight, float lookupWeight, g64ms::ITexture* copy) {
                 setVar("$weight_default", defaultWeight);
                 setVar("$weight0", lookupWeight);
                 system->BeginFrame(0.015f);
@@ -1337,10 +1339,13 @@ int main(int argc, char** argv) {
                 ctx->Viewport(0, 0, 256, 256);
                 ctx->ClearBuffers(true, true, false);
                 ctx->DrawScreenSpaceQuad(flat);
-                ctx->SetRenderTarget(nullptr);
-                ctx->Viewport(0, 0, 640, 480);
+                ctx->SetRenderTarget(other);
                 ctx->ClearColor4ub(0, 0, 0, 255);
                 ctx->ClearBuffers(true, true, false);
+                ctx->SetRenderTarget(nullptr);
+                ctx->Viewport(0, 0, 640, 480);
+                ctx->ClearBuffers(true, true, false);
+                ctx->SetFrameBufferCopyTexture(copy, 0);
                 ctx->DrawScreenSpaceQuad(pass);
                 const Pixel pixel = readPixel(ctx, 320, 240);
                 ctx->EndRender();
@@ -1348,11 +1353,13 @@ int main(int argc, char** argv) {
                 system->SwapBuffers();
                 return pixel;
             };
-            const Pixel none = drawPass(0.0f, 0.0f);
+            const Pixel none = drawPass(0.0f, 0.0f, frame);
             checkPixel({none[0], none[1], none[2], 0}, {0, 0, 0, 0}, "the pass with every weight at 0 draws nothing");
-            const Pixel base = drawPass(1.0f, 0.0f);
-            const Pixel lookupOnly = drawPass(0.0f, 1.0f);
-            const Pixel both = drawPass(1.0f, 1.0f);
+            const Pixel base = drawPass(1.0f, 0.0f, frame);
+            const Pixel lookupOnly = drawPass(0.0f, 1.0f, frame);
+            const Pixel both = drawPass(1.0f, 1.0f, frame);
+            const Pixel fromOther = drawPass(1.0f, 0.0f, other);
+            checkPixel({fromOther[0], fromOther[1], fromOther[2], 0}, {0, 0, 0, 0}, "the pass reads the copy the game named, whatever its name");
             bool additive = true;
             for (size_t channel = 0; channel < 3; ++channel) additive = additive && std::abs(both[channel] - (std::min)(255, base[channel] + lookupOnly[channel])) <= 2;   // the target saturates
             check(base[0] != 0 || base[1] != 0 || base[2] != 0, "the picture's weight puts colour on the target");
