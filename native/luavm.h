@@ -49,6 +49,7 @@ inline HMODULE g_mod;
 inline bool g_on;
 inline uint8_t g_saved[Count][JumpLen];
 inline void* g_pcallTo;   // when set: lua_pcall's site goes here instead (the module's game-thread hook)
+inline void* g_callTo;    // the same for lua_call
 
 inline uint8_t* At(HMODULE m, uint32_t rva) { return reinterpret_cast<uint8_t*>(m) + rva; }
 
@@ -112,7 +113,9 @@ inline bool Install(HMODULE m, char* why, size_t n)
         uint8_t* p = At(m, Sites[i].rva);
         memcpy(g_saved[i], p, JumpLen);
         uint8_t jmp[JumpLen] = { 0xFF, 0x25, 0, 0, 0, 0 };
-        void* target = g_pcallTo && !strcmp(Sites[i].name, "lua_pcall") ? g_pcallTo : Sites[i].to;
+        void* target = Sites[i].to;
+        if (g_pcallTo && !strcmp(Sites[i].name, "lua_pcall")) target = g_pcallTo;
+        if (g_callTo && !strcmp(Sites[i].name, "lua_call")) target = g_callTo;
         auto to = reinterpret_cast<uint64_t>(target);
         memcpy(jmp + 6, &to, 8);
         if (!Write(p, jmp))

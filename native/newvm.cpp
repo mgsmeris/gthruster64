@@ -3,6 +3,8 @@
 // needs to know about the new VM. Kept apart from gthruster64_dll.cpp because LuaJIT's
 // headers and the module's own Lua declarations do not belong in one file.
 #include "luavm.h"
+#include "luacost.h"
+#include <intrin.h>
 #include <atomic>
 
 extern "C" void PcallPre(lua_State* L);   // gthruster64_dll.cpp: game-thread work
@@ -14,13 +16,21 @@ static std::atomic<bool> g_pre{true};
 static int NewVmPcall(lua_State* L, int nargs, int nresults, int errfunc)
 {
     if (g_pre.load(std::memory_order_relaxed)) PcallPre(L);
+    if (luacost::g_on) return luacost::Pcall(L, nargs, nresults, errfunc, _AddressOfReturnAddress());
     return lua_pcall(L, nargs, nresults, errfunc);
+}
+
+static void NewVmCall(lua_State* L, int nargs, int nresults)
+{
+    if (luacost::g_on) return luacost::Call(L, nargs, nresults);
+    lua_call(L, nargs, nresults);
 }
 
 // Called from DllMain. False when the swap cannot go in for this process (why says it).
 extern "C" bool NewVmArm(void (*report)(bool ok, const char* why), char* why, size_t n)
 {
     luavm::g_pcallTo = reinterpret_cast<void*>(&NewVmPcall);
+    luavm::g_callTo = reinterpret_cast<void*>(&NewVmCall);
     return luavm::ArmOnLoad(report, why, n);
 }
 

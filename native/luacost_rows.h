@@ -20,7 +20,7 @@ enum class Kind : uint8_t
     Other,        // every other Lua function the engine called; exact
     CFunction,    // name: the C function, as util.TraceLine; time sampled, calls counted only when `counted`
     Function,     // source and line: a Lua function; sampled
-    File,         // source: everything that ran in one file; sampled
+    File,         // source: everything that ran in one file, with the C functions it called; sampled
     Collector,    // garbage collection; exact
     Compiler,     // recording and compiling traces; exact
     Count
@@ -37,7 +37,7 @@ struct Row
     bool counted;           // calls and worstNs are exact; else both are 0
     uint8_t lastAbort;      // Function: why its last trace was given up (LuaJIT's TraceError + 1), 0 = never
     uint32_t samples;       // samples that found it on the stack, 0 for exact rows; error of the times is about 1/sqrt(samples)
-    uint64_t calls;
+    uint64_t calls;         // of a CFunction: since the recorder found it expensive enough to count
     uint64_t inclusiveNs, exclusiveNs;
     uint64_t worstNs;       // the longest single call
     uint64_t interpretedNs; // part of exclusiveNs that ran in the interpreter; sampled rows of Lua code only
