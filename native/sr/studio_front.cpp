@@ -610,10 +610,16 @@ int StudioRenderFront::propMaterials(const void* hardwareData, void* const** lis
     return static_cast<int>(model->materials.size());
 }
 
-bool StudioRenderFront::propHasProxies(const void* hardwareData) const {
+PropPass::Proxies StudioRenderFront::propProxies(const void* hardwareData) const {
     void* const* list = nullptr;
     const int count = propMaterials(hardwareData, &list);
-    return std::any_of(list, list + count, [&](void* material) { return material && services_->front->hasProxies(material); });
+    PropPass::Proxies found = PropPass::Proxies::None;
+    for (int i = 0; i < count; ++i) {
+        if (!list[i] || !services_->front->hasProxies(list[i])) continue;
+        if (services_->front->countsProxies(list[i])) return PropPass::Proxies::Counted;
+        found = PropPass::Proxies::Repeatable;
+    }
+    return found;
 }
 
 bool StudioRenderFront::propHoldsWhite(const void* hardwareData, int skin) const {

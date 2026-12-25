@@ -81,13 +81,18 @@ public:
     void add(IMaterialProxy* proxy, IMaterialProxyFactory* factory) {
         factory_ = factory;
         proxies_.push_back(proxy);
+        repeatable_ = false;
     }
     void bind(void* renderable);
     void release();
     void swap(MaterialProxySet& other) noexcept {
         proxies_.swap(other.proxies_);
         std::swap(factory_, other.factory_);
+        std::swap(repeatable_, other.repeatable_);
     }
+    // True when nobody can tell how often, in which order and for whom the proxies run within one frame: all are the client's own, take
+    // the time and the material's variables alone, and none reads what itself or a later one writes.
+    bool repeatable() const { return repeatable_; }
     bool empty() const { return proxies_.empty(); }
     size_t size() const { return proxies_.size(); }
 
@@ -97,6 +102,7 @@ public:
 private:
     std::vector<IMaterialProxy*> proxies_;
     IMaterialProxyFactory* factory_ = nullptr;
+    bool repeatable_ = true;
 };
 
 }   // namespace g64ms

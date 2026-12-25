@@ -17,8 +17,12 @@ public:
     virtual bool hidden(const void* hardware, const float* modelToWorld) = 0;
     // Whether the material overrides of the renderer apply now; the questions below are about the models' own materials.
     virtual bool overridden() = 0;
-    // Whether a material of the model runs proxies. They may be Lua, so stock's calls have to be made for every prop, in stock's order.
-    virtual bool hasProxies(const void* hardware) = 0;
+    enum class Proxies {
+        None,
+        Repeatable,   // once in a pass is as good as for every prop: they take the time and the material's variables alone
+        Counted,      // they may be Lua: stock's calls have to be made for every prop, in stock's order
+    };
+    virtual Proxies proxiesOf(const void* hardware) = 0;
     // Whether a draw of the model without a colour would change nothing in the materials it uses with that skin.
     virtual bool holdsWhite(const void* hardware, int skin) = 0;
     // For a prop that is not drawn: leaves in its materials what the draw would.

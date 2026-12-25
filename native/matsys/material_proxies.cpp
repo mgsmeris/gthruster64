@@ -1,6 +1,10 @@
 #include "material_proxies.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <string>
+#include <typeinfo>
 
 #include "diag.h"
 
@@ -28,6 +32,57 @@ bool startsWithIgnoreCase(std::string_view text, std::string_view prefix) {
     return text.size() >= prefix.size() && equalsIgnoreCase(text.substr(0, prefix.size()), prefix);
 }
 
+// The classes of client.dll whose OnBind takes nothing but the time and variables, and the key that names the one they write
+// (client.dll 0x2845A0, 0x2846E0, 0x285B60, 0x2E3B30, 0x169BD0). By class, not by name: Lua can take a name over (matproxy.Add).
+struct RepeatableClass {
+    const char* type;
+    std::string_view resultKey;
+};
+constexpr RepeatableClass kRepeatable[] = {{".?AVCSineProxy@@", "resultvar"},
+                                           {".?AVCEqualsProxy@@", "resultvar"},
+                                           {".?AVCTextureTransformProxy@@", "resultvar"},
+                                           {".?AVCTextureScrollMaterialProxy@@", "texturescrollvar"},
+                                           {".?AVCAnimatedTextureProxy@@", "animatedtextureframenumvar"}};
+
+const RepeatableClass* repeatableClass(IMaterialProxy& proxy) {
+    try {
+        const char* type = typeid(proxy).raw_name();
+        for (const RepeatableClass& known : kRepeatable)
+            if (std::strcmp(type, known.type) == 0) return &known;
+    } catch (const std::bad_typeid&) {   // a proxy of a module built without type information
+    }
+    return nullptr;
+}
+
+// "$color[1]" is a part of "$color".
+std::string_view variableOf(std::string_view text) { return text.substr(0, text.find('[')); }
+
+bool reads(const VmtDoc& doc, uint32_t proxy, std::string_view resultKey, std::string_view variable) {
+    for (uint32_t key = doc.firstChild(proxy); key != VmtDoc::kNone; key = doc.next(key))
+        if (!equalsIgnoreCase(doc.node(key).key, resultKey) && equalsIgnoreCase(variableOf(doc.node(key).text), variable)) return true;
+    return false;
+}
+
+struct ProxyNode {
+    uint32_t node;
+    const RepeatableClass* known;
+};
+
+bool runsAlike(const VmtDoc& doc, const std::vector<ProxyNode>& proxies) {
+    for (size_t writer = 0; writer < proxies.size(); ++writer) {
+        if (!proxies[writer].known) return false;
+        const std::string_view resultKey = proxies[writer].known->resultKey;
+        for (uint32_t key = doc.firstChild(proxies[writer].node); key != VmtDoc::kNone; key = doc.next(key)) {
+            if (doc.firstChild(key) != VmtDoc::kNone) return false;
+            if (!equalsIgnoreCase(doc.node(key).key, resultKey)) continue;
+            const std::string_view result = variableOf(doc.node(key).text);
+            for (size_t reader = 0; reader <= writer; ++reader)
+                if (reads(doc, proxies[reader].node, proxies[reader].known->resultKey, result)) return false;
+        }
+    }
+    return true;
+}
+
 }   // namespace
 
 // The stock rules: a player logo may only have the logo proxies, a logo proxy only goes on a logo, and the two
@@ -53,6 +108,7 @@ void MaterialProxySet::build(MaterialProxyHost& host, IMaterial* material, std::
     if (block == VmtDoc::kNone) return;
 
     factory_ = factory;
+    std::vector<ProxyNode> made;
     const std::string name(materialName);
     for (uint32_t child = doc.firstChild(block); child != VmtDoc::kNone; child = doc.next(child)) {
         const std::string_view proxyName = doc.node(child).key;
@@ -80,7 +136,9 @@ void MaterialProxySet::build(MaterialProxyHost& host, IMaterial* material, std::
             continue;
         }
         proxies_.push_back(proxy);
+        made.push_back({child, repeatableClass(*proxy)});
     }
+    repeatable_ = runsAlike(doc, made);
 }
 
 void MaterialProxySet::bind(void* renderable) {
@@ -91,6 +149,7 @@ void MaterialProxySet::bind(void* renderable) {
 void MaterialProxySet::release() {
     for (IMaterialProxy* proxy : proxies_) factory_->DeleteProxy(proxy);
     proxies_.clear();
+    repeatable_ = true;
 }
 
 }   // namespace g64ms

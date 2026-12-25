@@ -13,8 +13,9 @@
 // whole arrays drawn for shadow depth, or while r_lod, a material override or the material system's call queue is in use.
 //
 // Lua can read a material's colour and can be called by its proxies, so a hidden prop is not dropped without a trace:
-//   - an array with a model that has proxies goes to the engine's function as it is, hidden props too. Not only the props of that model:
-//     the engine's sort leaves equal ones in an order that depends on the whole array;
+//   - an array with a model whose proxies may be Lua goes to the engine's function as it is, hidden props too. Not only the props of that
+//     model: the engine's sort leaves equal ones in an order that depends on the whole array;
+//   - proxies nobody can count (sr::PropPass::Proxies::Repeatable, as those of a city's lamps and signs) run at least once in a pass;
 //   - so does one with a model that has a prop with a colour of its own on the map: the material keeps the colour of the prop drawn last;
 //   - for the others the materials are left white.
 //
@@ -26,7 +27,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <utility>
 #include <vector>
 
 #include "engine/patch.h"
@@ -144,8 +144,10 @@ struct Model
     int colorMeshes;            // its mesh groups over all LODs: what baked lighting made for it must have
     float largest;              // the pixels of its largest prop: near models are drawn first
     bool vertexLit, envCubemap, bakedLight;
-    bool traced;                // proxies or colours: see above
+    bool traced;                // counted proxies: see above
+    bool repeats;               // repeatable ones
     int whiteSkin, otherSkin;   // the skin last asked for whose materials are white already, or are not; -1 for none
+    int passedSkin, passedLod;  // with repeatable proxies: the hidden prop last gone through; -1 for none
     uint32_t pass;
 };
 
@@ -206,11 +208,13 @@ inline void FillModel(void* modelCache, const char* model, Model* out)
     const auto flags = At<uint32_t>(model, ModelFlags);
     *out = Model{};
     out->model = model;
-    out->whiteSkin = out->otherSkin = -1;
+    out->whiteSkin = out->otherSkin = out->passedSkin = out->passedLod = -1;
     out->hardware = Call<const sr::StudioHardwareData*>(modelCache, CacheHardware, handle);
     if (!out->hardware) return;
     out->header = Call<const char*>(modelCache, CacheHeader, handle);
-    out->traced = g_pass->hasProxies(out->hardware);
+    const sr::PropPass::Proxies proxies = g_pass->proxiesOf(out->hardware);
+    out->traced = proxies == sr::PropPass::Proxies::Counted;
+    out->repeats = proxies == sr::PropPass::Proxies::Repeatable;
     out->colorMeshes = CountColorMeshes(*out->hardware);
     out->largest = 1.0f;
     out->vertexLit = (flags & ModelVertexLit) != 0;
@@ -362,23 +366,23 @@ inline void DrawRecord(const Scratch& s, void* context, void* studio, const Reco
     g_pass->draw(&info, prop.modelToWorld, DrawFlags);
 }
 
-// False when the prop is of another map than those noted before.
-inline bool NoteColour(const Prop& prop)
+// Never 0. For every prop of every pass, so one multiplication.
+inline uint32_t MarkOf(const Prop& prop)
 {
-    if (g_colours.asked.empty()) g_colours.asked.resize(size_t(UINT16_MAX) + 1);
-    uint32_t place[3];
-    for (int i = 0; i < 3; ++i) memcpy(&place[i], &prop.modelToWorld[i * 4 + 3], sizeof place[i]);
-    uint64_t both = reinterpret_cast<uintptr_t>(prop.renderable) * 0x9E3779B97F4A7C15ull ^ reinterpret_cast<uintptr_t>(prop.model);
-    for (const uint32_t axis : place) both = (both ^ axis) * 0x9E3779B97F4A7C15ull;
-    const uint32_t mark = static_cast<uint32_t>(both >> 32 ^ both) | 1;
-    uint32_t& asked = g_colours.asked[prop.instance];
-    if (asked == mark) return true;
-    if (asked) return false;
-    asked = mark;
+    uint64_t across;
+    uint32_t height;
+    const float origin[3] = { prop.modelToWorld[3], prop.modelToWorld[7], prop.modelToWorld[11] };
+    memcpy(&across, origin, sizeof across);
+    memcpy(&height, &origin[2], sizeof height);
+    const uint64_t both = (reinterpret_cast<uintptr_t>(prop.renderable) + height ^ across) * 0x9E3779B97F4A7C15ull;
+    return static_cast<uint32_t>(both >> 32) | 1;
+}
+
+inline void AskColour(const Prop& prop)
+{
     float color[3] = { 1.0f, 1.0f, 1.0f };
     Call(prop.renderable, RenderableColor, static_cast<float*>(color));
     if ((color[0] != 1.0f || color[1] != 1.0f || color[2] != 1.0f) && !g_colours.Has(prop.model)) g_colours.models.push_back(prop.model);
-    return true;
 }
 
 // Finds the model of every prop. False when the array is the engine's because of one of them.
@@ -389,21 +393,33 @@ inline bool FindModels(Scratch& s, const Prop* props, int count, void* modelCach
     s.table.assign(places, -1);
     s.models.clear();
     s.modelOf.resize(size_t(count));
+    if (g_colours.asked.empty()) g_colours.asked.resize(size_t(UINT16_MAX) + 1);
     bool mayRestart = true;
     for (int i = 0; i < count; ++i)
     {
-        s.modelOf[size_t(i)] = FindModel(s, modelCache, props[i].model);
-        if (NoteColour(props[i])) continue;
-        g_colours = {};
-        if (std::exchange(mayRestart, false)) i = -1;
-        else NoteColour(props[i]);   // two props with one instance: asked in every pass
+        const Prop& prop = props[i];
+        s.modelOf[size_t(i)] = i > 0 && prop.model == props[i - 1].model ? s.modelOf[size_t(i) - 1] : FindModel(s, modelCache, prop.model);
+        uint32_t& asked = g_colours.asked[prop.instance];
+        const uint32_t mark = MarkOf(prop);
+        if (asked == mark) continue;
+        if (asked && mayRestart)
+        {
+            std::fill(g_colours.asked.begin(), g_colours.asked.end(), 0);
+            g_colours.models.clear();
+            mayRestart = false;
+            i = -1;
+            continue;
+        }
+        asked = mark;   // two props with one instance: asked in every pass
+        AskColour(prop);
     }
     return std::none_of(s.models.begin(), s.models.end(), [](const Model& model) { return model.hardware && (model.traced || g_colours.Has(model.model)); });
 }
 
-// Whether the materials of a hidden prop still have to be made white.
+// Whether the materials of a hidden prop still have to be made white, or their proxies to run.
 inline bool ToPassBy(Model& model, int skin)
 {
+    if (model.repeats) return true;
     if (model.whiteSkin == skin) return false;
     if (model.otherSkin == skin) return true;
     const bool white = g_pass->holdsWhite(model.hardware, skin);
@@ -448,7 +464,14 @@ inline void Gather(Scratch& s, char* modelRender, const Prop* props, int count, 
         const float origin[3] = { prop.modelToWorld[3], prop.modelToWorld[7], prop.modelToWorld[11] };
         const float pixels = Call<float>(context, CtxPixelDiameter, static_cast<const float*>(origin), 0.5f);
         record.lod = LodFor(*model.hardware, pixels);
-        if (hidden) { s.passedBy.push_back(record); continue; }
+        if (hidden)
+        {
+            const int skin = static_cast<int16_t>(prop.skin);
+            if (!model.repeats || model.passedSkin != skin || model.passedLod != record.lod) s.passedBy.push_back(record);
+            model.passedSkin = skin;
+            model.passedLod = record.lod;
+            continue;
+        }
         model.largest = (std::max)(model.largest, pixels);
         s.records.push_back(record);
     }

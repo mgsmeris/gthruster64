@@ -17,6 +17,7 @@
 #include "draw_request.h"
 #include "eye_glint.h"
 #include "gmod/istudiorender_gmod.h"
+#include "prop_pass.h"
 #include "studio_cvars.h"
 #include "triangles.h"
 
@@ -96,7 +97,7 @@ public:
     void endPropPass() { services_->front->endPropPass(); }
     bool overridden() const;
     int propMaterials(const void* hardwareData, void* const** list) const;
-    bool propHasProxies(const void* hardwareData) const;
+    PropPass::Proxies propProxies(const void* hardwareData) const;
     bool propHoldsWhite(const void* hardwareData, int skin) const;
     void passPropBy(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags);
     bool propHidden(const void* hardwareData, const Matrix3x4& modelToWorld) const;

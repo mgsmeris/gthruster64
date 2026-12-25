@@ -985,6 +985,11 @@ bool Material::HasProxy() const {
     return !proxies_.empty() || declaresProxies_;
 }
 
+bool Material::countsProxies() const {
+    if (Material* page = subRectPage()) return page->countsProxies();
+    return proxiesBuilt_ ? !proxies_.repeatable() : HasProxy();
+}
+
 bool Material::IsTranslucent() {
     if (Material* page = subRectPage()) return page->IsTranslucent();
     return IsTranslucentInternal(GetAlphaModulation());

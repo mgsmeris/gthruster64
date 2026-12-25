@@ -44,6 +44,7 @@ public:
     sr::OrderedSlot reserveOrdered() override;
     sr::BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
     bool hasProxies(void* material) override;
+    bool countsProxies(void* material) override;
     void runProxies(void* material, void* proxyData) override;
     bool isTranslucent(void* material) override;
     bool leavesNoDepth(void* material) override;

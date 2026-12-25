@@ -201,6 +201,7 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
 }
 
 bool StudioServices::hasProxies(void* material) { return materialOf(material)->HasProxy(); }
+bool StudioServices::countsProxies(void* material) { return materialOf(material)->countsProxies(); }
 void StudioServices::runProxies(void* material, void* proxyData) { materialOf(material)->CallBindProxy(proxyData); }
 bool StudioServices::isTranslucent(void* material) { return materialOf(material)->translucentNow(); }
 

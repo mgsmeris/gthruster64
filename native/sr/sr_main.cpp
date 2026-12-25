@@ -111,7 +111,7 @@ public:
         return g_studioRender.propHidden(hardware, *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld));
     }
     bool overridden() override { return g_studioRender.overridden(); }
-    bool hasProxies(const void* hardware) override { return g_studioRender.propHasProxies(hardware); }
+    Proxies proxiesOf(const void* hardware) override { return g_studioRender.propProxies(hardware); }
     bool holdsWhite(const void* hardware, int skin) override { return g_studioRender.propHoldsWhite(hardware, skin); }
     void passBy(const void* info, const float* modelToWorld, int flags) override {
         g_studioRender.passPropBy(*static_cast<const sr::DrawModelInfo*>(info), *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld), flags);

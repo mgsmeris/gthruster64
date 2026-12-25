@@ -9,7 +9,9 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "propdraw.h"
@@ -35,7 +37,7 @@ struct SceneModel
     sr::StudioMeshGroup groups[kMaxSceneLods][3][kGroupsPerMesh] = {};
     bool loaded = true;
     std::vector<void*> materials;   // SceneMaterial
-    bool proxies = false;
+    bool proxies = false, repeats = false;
 };
 
 struct SceneMaterial { float color[3]; };
@@ -96,6 +98,7 @@ static Object g_context{ g_contextTable.slots }, g_matSys{ g_matSysTable.slots }
               g_shadow{ g_shadowTable.slots }, g_colorCache{ g_colorTable.slots };
 
 static void LeaveColour(const sr::DrawModelInfo* info);
+static const SceneModel* ModelWith(const void* hardware);
 
 static void RecordDraw(char kind, const sr::DrawModelInfo* info, const float* matrix, int flags)
 {
@@ -111,15 +114,12 @@ static void RecordDraw(char kind, const sr::DrawModelInfo* info, const float* ma
 // What the draw leaves in the model's materials.
 static void LeaveColour(const sr::DrawModelInfo* info)
 {
-    for (const auto& model : g_scene->models)
-        if (&model->hardware == info->hardwareData)
-            for (void* material : model->materials) memcpy(static_cast<SceneMaterial*>(material)->color, g_state.color, 12);
+    for (void* material : ModelWith(info->hardwareData)->materials) memcpy(static_cast<SceneMaterial*>(material)->color, g_state.color, 12);
 }
 
 static const SceneModel* ModelWith(const void* hardware)
 {
-    const auto found = std::find_if(g_scene->models.begin(), g_scene->models.end(), [&](const auto& m) { return &m->hardware == hardware; });
-    return found->get();
+    return CONTAINING_RECORD(hardware, SceneModel, hardware);
 }
 
 static SceneModel* ModelOf(uint16_t handle) { return g_scene->models[handle].get(); }
@@ -185,7 +185,7 @@ public:
     void end() override { --g_openPasses; }
     bool hidden(const void*, const float* matrix) override { return g_scene->hidden.count(matrix) != 0; }
     bool overridden() override { return false; }
-    bool hasProxies(const void* hardware) override { return ModelWith(hardware)->proxies; }
+    Proxies proxiesOf(const void* hardware) override { const SceneModel* m = ModelWith(hardware); return m->proxies ? Proxies::Counted : m->repeats ? Proxies::Repeatable : Proxies::None; }
     bool holdsWhite(const void* hardware, int) override
     {
         const auto& list = ModelWith(hardware)->materials;
@@ -199,7 +199,7 @@ static TestPass g_testPass;
 
 // ---- scenes
 
-struct Rates { double decals, shadows, missingColors, unloadedColors, noLight, lit, hidden, unloadedModel, styles, coloured = 0.0, proxies = 0.0; };
+struct Rates { double decals, shadows, missingColors, unloadedColors, noLight, lit, hidden, unloadedModel, styles, coloured = 0.0, proxies = 0.0, repeats = 0.0; };
 
 static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, int propCount, const Rates& rate)
 {
@@ -235,6 +235,7 @@ static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, in
             model->materials.push_back(scene->materials.back().get());
         }
         model->proxies = chance(rate.proxies);
+        model->repeats = rate.repeats > 0.0 && !model->proxies && chance(rate.repeats);
         const bool coloured = chance(rate.coloured);
         colouredModels.push_back(coloured);
         scene->models.push_back(std::move(model));
@@ -358,7 +359,7 @@ static void Normalise(std::vector<Draw>& draws, const Scene& scene)
 static void Compare(const char* name, std::mt19937& random, int scenes, int models, int props, const Rates& rate, bool wholeOrder)
 {
     std::map<std::string, size_t> fields;   // what differs, for the report of a failure
-    size_t drawn = 0, left = 0, wrong = 0, order = 0, results = 0, balance = 0, colours = 0, proxies = 0, proxied = 0;
+    size_t drawn = 0, left = 0, wrong = 0, order = 0, results = 0, balance = 0, colours = 0, proxies = 0, proxied = 0, missed = 0;
     const Counts before = g_counts;
     for (int i = 0; i < scenes; ++i)
     {
@@ -380,6 +381,13 @@ static void Compare(const char* name, std::mt19937& random, int scenes, int mode
         const auto called = calls(engine);
         proxied += called.size();
         proxies += called != calls(ours);
+        // Every material a prop of the engine's went through with repeatable proxies has to be gone through here as well.
+        const auto gone = [&](const std::vector<Draw>& draws) {
+            std::set<std::tuple<const void*, int, int>> list;
+            for (const Draw& d : draws) if ((d.kind == 'M' || d.kind == 'P') && ModelWith(d.hardware)->repeats) list.insert({ d.hardware, d.skin, d.lod });
+            return list;
+        };
+        missed += gone(engine) != gone(ours);
         std::erase_if(ours, [&](const Draw& d) { return d.kind == 'P' || scene->hidden.count(d.matrix) != 0; });
         results += engineResult != ourResult;
         balance += g_locks != 0 || g_acquired != 0 || g_pushed != 0 || g_openPasses != 0;
@@ -430,30 +438,34 @@ static void Compare(const char* name, std::mt19937& random, int scenes, int mode
     if (wholeOrder) Expect(order == 0, std::string(name) + ": in the engine's order");
     Expect(colours == 0, std::string(name) + ": the same colour is left in every material");
     Expect(proxies == 0, std::string(name) + ": the props with proxies are gone through in the engine's order, hidden or not (" + std::to_string(proxied) + ")");
+    Expect(missed == 0, std::string(name) + ": every model, skin and LOD with repeatable proxies is gone through");
     Expect(results == 0 && balance == 0, std::string(name) + ": the same result, and every lock and matrix given back");
 }
 
 static void Time(std::mt19937& random)
 {
-    const Rates city = { 0.01, 0.0, 0.0, 0.0, 0.0, 0.1, 0.36, 0.0, 0.0 };
-    const auto scene = MakeScene(random, 120, 574, city);
-    g_scene = scene.get();
-    const auto measure = [&](DrawFn fn) {
-        LARGE_INTEGER start, end, rate;
-        QueryPerformanceFrequency(&rate);
-        double best = 1e9;
-        for (int round = 0; round < 200; ++round)
-        {
-            uint64_t result;
-            QueryPerformanceCounter(&start);
-            Run(fn, *scene, &result);
-            QueryPerformanceCounter(&end);
-            best = (std::min)(best, double(end.QuadPart - start.QuadPart) * 1e6 / double(rate.QuadPart));
-        }
-        return best;
-    };
-    const double engine = measure(g_original), ours = measure(&DrawProps);
-    printf("        574 props, 36 %% hidden, without the renderer: engine %.0f us, ours %.0f us\n", engine, ours);
+    for (const double repeats : { 0.0, 0.06 })
+    {
+        const Rates city = { 0.01, 0.0, 0.0, 0.0, 0.0, 0.1, 0.36, 0.0, 0.0, 0.0, 0.0, repeats };
+        const auto scene = MakeScene(random, 120, 574, city);
+        g_scene = scene.get();
+        const auto measure = [&](DrawFn fn) {
+            LARGE_INTEGER start, end, rate;
+            QueryPerformanceFrequency(&rate);
+            double best = 1e9;
+            for (int round = 0; round < 200; ++round)
+            {
+                uint64_t result;
+                QueryPerformanceCounter(&start);
+                Run(fn, *scene, &result);
+                QueryPerformanceCounter(&end);
+                best = (std::min)(best, double(end.QuadPart - start.QuadPart) * 1e6 / double(rate.QuadPart));
+            }
+            return best;
+        };
+        const double engine = measure(g_original), ours = measure(&DrawProps);
+        printf("        574 props, 36 %% hidden, %.0f %% of the models with repeatable proxies, without the renderer: engine %.0f us, ours %.0f us\n", repeats * 100, engine, ours);
+    }
 }
 
 template <class T> static void WriteGlobal(char* engine, size_t rva, T value)
@@ -511,6 +523,7 @@ int main()
     Compare("hidden props", random, 40, 30, 300, { 0, 0, 0, 0, 0, 0.3, 0.4, 0.05, 0.1 }, false);
     Compare("all kinds", random, 40, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.3, 0.05, 0.1 }, false);
     Compare("coloured props and proxies", random, 60, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.4, 0.05, 0.1, 0.1, 0.1 }, false);
+    Compare("repeatable proxies", random, 60, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.4, 0.05, 0.1, 0.0, 0.0, 0.3 }, false);
     Compare("one model", random, 20, 1, 50, { 0, 0, 0, 0, 0, 0.5, 0.2, 0, 0.1 }, false);
     Compare("a single prop", random, 40, 1, 1, { 0, 0, 0, 0, 0, 0.5, 0, 0, 0.1 }, false);
 

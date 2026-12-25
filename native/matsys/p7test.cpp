@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -23,6 +24,20 @@
 #include "system_tail.h"
 
 using namespace g64ms;
+
+// Under the names client.dll's classes have: a proxy is known by its class.
+struct NamedProxy : IMaterialProxy {
+    std::function<void()> onBind;
+    bool Init(IMaterial*, KeyValues*) override { return true; }
+    void OnBind(void*) override { if (onBind) onBind(); }
+    void Release() override {}
+    IMaterial* GetMaterial() override { return nullptr; }
+    ~NamedProxy() override = default;
+};
+class CSineProxy final : public NamedProxy {};
+class CEqualsProxy final : public NamedProxy {};
+class CTextureTransformProxy final : public NamedProxy {};
+class CAddProxy final : public NamedProxy {};
 
 namespace {
 
@@ -793,6 +808,62 @@ struct FakeBridge final : ProxyKeyValuesBridge {
     std::unique_ptr<VmtDoc> read(KeyValues&) override { return nullptr; }
 };
 
+// `lua` names the class Lua has taken over: another one is made for it.
+struct NamedFactory final : IMaterialProxyFactory {
+    std::vector<std::unique_ptr<NamedProxy>> made;
+    std::string lua;
+    IMaterialProxy* CreateProxy(const char* name) override {
+        const std::string_view asked = name;
+        if (asked == lua) made.push_back(std::make_unique<NamedProxy>());
+        else if (asked == "Sine") made.push_back(std::make_unique<CSineProxy>());
+        else if (asked == "Equals") made.push_back(std::make_unique<CEqualsProxy>());
+        else if (asked == "TextureTransform") made.push_back(std::make_unique<CTextureTransformProxy>());
+        else if (asked == "Add") made.push_back(std::make_unique<CAddProxy>());
+        else return nullptr;
+        return made.back().get();
+    }
+    void DeleteProxy(IMaterialProxy* proxy) override { std::erase_if(made, [&](const auto& own) { return own.get() == proxy; }); }
+};
+
+void testRepeatableProxies() {
+    NamedFactory factory;
+    FakeBridge bridge;
+    MaterialProxyHost host;
+    host.setFactory(&factory);
+    host.setBridge(&bridge);
+    const auto repeatable = [&](const char* proxies) {
+        const std::string text = std::string("\"UnlitGeneric\" { \"Proxies\" { ") + proxies + " } }";
+        VmtDoc doc;
+        doc.parseOwned(std::vector<char>(text.begin(), text.end()));
+        MaterialProxySet set;
+        set.build(host, nullptr, "any", doc);
+        return set.repeatable();
+    };
+    CHECK(repeatable(""));
+    CHECK(repeatable("\"UseHighlight\" { }"));   // nobody makes one: nothing runs
+    CHECK(repeatable("\"Sine\" { \"sineperiod\" \"8\" \"resultVar\" \"$pos[0]\" } \"Sine\" { \"sineperiod\" \"9\" \"resultVar\" \"$pos[1]\" }"
+                     "\"TextureTransform\" { \"translateVar\" \"$pos\" \"resultVar\" \"$basetexturetransform\" }"));
+    CHECK(repeatable("\"Sine\" { \"resultVar\" \"$a\" } \"Equals\" { \"srcVar1\" \"$a\" \"resultVar\" \"$color[1]\" }"));
+    // What one reads is written later, or by itself: the second run differs from the first.
+    CHECK(!repeatable("\"Equals\" { \"srcVar1\" \"$a\" \"resultVar\" \"$color[1]\" } \"Sine\" { \"resultVar\" \"$A[2]\" }"));
+    CHECK(!repeatable("\"Sine\" { \"timeoffset\" \"$a\" \"resultVar\" \"$a\" }"));
+    CHECK(!repeatable("\"Add\" { \"srcVar1\" \"$a\" \"srcVar2\" \"$b\" \"resultVar\" \"$c\" }"));
+    factory.lua = "Sine";
+    CHECK(!repeatable("\"Sine\" { \"resultVar\" \"$a\" }"));
+
+    // A proxy may end the set it runs in.
+    MaterialProxySet set;
+    std::vector<std::unique_ptr<NamedProxy>> kept;
+    NamedFactory own;
+    int later = 0;
+    for (const char* name : {"Sine", "Equals"}) set.add(own.CreateProxy(name), &own);
+    CHECK(!set.repeatable());
+    own.made[0]->onBind = [&] { kept.swap(own.made); set.release(); };
+    own.made[1]->onBind = [&] { ++later; };
+    set.bind(nullptr);
+    CHECK(set.empty() && later == 0);
+}
+
 std::vector<std::string> g_warnings;
 void collectWarning(const char* text) { g_warnings.push_back(text); }
 
@@ -958,6 +1029,7 @@ int main(int argc, char** argv) {
     testColorCorrection();
     testMorphs();
     testProxiesAndTail();
+    testRepeatableProxies();
     testConfig();
     std::printf("p7test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed;

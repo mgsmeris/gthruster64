@@ -150,6 +150,8 @@ public:
     virtual BindToken prepareBind(void* material, void* proxyData, bool tinted = false) = 0;
     // A material's proxies may be Lua, so the drawer calls them where stock does (docs of StudioDrawer::prepare), drawn or not.
     virtual bool hasProxies(void* material) { (void)material; return false; }
+    // False when nobody can tell how often, in which order and for whom they run within one frame.
+    virtual bool countsProxies(void* material) { return hasProxies(material); }
     virtual void runProxies(void* material, void* proxyData) { (void)material; (void)proxyData; }
     // The stream's bind calls them itself (the stock material system does).
     virtual bool bindRunsProxies() const { return false; }
