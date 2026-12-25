@@ -15,11 +15,13 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <numeric>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "gamesdk/console_interface.h"
 #include "shaderapi/ishaderapi.h"
 #include "shaderapi/IShaderDevice.h"
 #include "shaderapi/ishadershadow.h"
@@ -194,15 +196,18 @@ private:
 
 // ---- the engine's ICvar as the shader DLLs use it: they look up mat_color_projection, which engine.dll registers, and read its value
 
-constexpr size_t kCvarSlots = 40, kFindVarSlot = 13, kConVarParent = 0x38 / 8, kConVarWords = 24;
+constexpr size_t kCvarSlots = 40, kRegisterSlot = 6, kFindVarSlot = 13, kConVarParent = 0x38 / 8, kConVarWords = 24;
 void* g_colorProjection[kConVarWords] = {};      // a ConVar with the value 0: its parent is itself, all else null
 void* answerNothing() { return nullptr; }
 void* findVar() { return g_colorProjection; }
+std::set<std::string> g_registered;               // the names the shader DLLs registered
+void registerCommand(void*, void* command) { g_registered.insert(static_cast<const char* const*>(command)[3]); }   // ConCommandBase::m_pszName
 
 void* cvarFactory(const char* name, int* returnCode) {
     static void* slots[kCvarSlots];
     static void** cvar = slots;
     std::fill(std::begin(slots), std::end(slots), reinterpret_cast<void*>(&answerNothing));
+    slots[kRegisterSlot] = reinterpret_cast<void*>(&registerCommand);
     slots[kFindVarSlot] = reinterpret_cast<void*>(&findVar);
     g_colorProjection[kConVarParent] = g_colorProjection;
     const bool known = !std::strcmp(name, "VEngineCvar004");
@@ -397,6 +402,7 @@ int main(int argc, char** argv) {
         for (const wchar_t* dll : {L"\\stdshader_dbg.dll", L"\\stdshader_dx6.dll", L"\\stdshader_dx7.dll", L"\\stdshader_dx8.dll"})
             check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + dll, error), "a shader DLL of an older level loaded", error);
     check(shaders.loadShaderDll(std::wstring(bin.begin(), bin.end()) + L"\\stdshader_dx9.dll", error), "stdshader_dx9.dll loaded and connected", error);
+    check(g_registered.contains("r_waterforceexpensive"), "the shader DLL's console variables are registered");
     check(shaders.catalog().find("UnlitGeneric") && shaders.catalog().find("LightmappedGeneric") && shaders.catalog().find("VertexLitGeneric"),
           "UnlitGeneric, LightmappedGeneric and VertexLitGeneric are in the catalog");
     const ShaderDef* unlit = shaders.catalog().find("UnlitGeneric");
