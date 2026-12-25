@@ -71,6 +71,14 @@ static Range Bounds(void* fn)
 }
 static bool In(uint64_t pc, Range r) { return pc >= r.lo && pc < r.hi; }
 
+// As the fault log sees it (LogFault): faults that no guarded read announced.
+static std::atomic<int> g_unannounced{ 0 };
+static LONG CALLBACK CountFault(EXCEPTION_POINTERS* info)
+{
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && !profiler::detail::t_guardedRead) g_unannounced++;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int fails;
 static void Check(bool ok, const char* what) { printf("  %s  %s\n", ok ? "PASS" : "FAIL", what); if (!ok) fails++; }
 
@@ -252,8 +260,11 @@ int main()
         uint64_t pcs[8]; bool cut = false;
         DWORD old = 0, old2 = 0;
         VirtualProtect(table, dir.Size, PAGE_NOACCESS, &old);
+        void* handler = AddVectoredExceptionHandler(1, CountFault);
         int depth = profiler::Unwind(c, stack + sizeof stack, sizeof stack, pcs, 8, &cut);
+        RemoveVectoredExceptionHandler(handler);
         VirtualProtect(table, dir.Size, old, &old2);
+        Check(g_unannounced == 0 && !profiler::detail::t_guardedRead, "the fault it catches is announced, so the fault log leaves it out");
         Check(depth >= 1 && pcs[0] == pc, "a module whose table cannot be read: the walk ends, no crash");
         FreeLibrary(m);
         uint64_t b = 0; RUNTIME_FUNCTION f;

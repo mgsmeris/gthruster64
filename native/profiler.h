@@ -212,8 +212,12 @@ inline bool InImage(uint64_t pc)
 }
 inline bool CopyGuarded(void* to, uint64_t from, size_t n)
 {
-    __try { memcpy(to, reinterpret_cast<const void*>(from), n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    bool done = false;
+    t_guardedRead = true;
+    __try { memcpy(to, reinterpret_cast<const void*>(from), n); done = true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { done = false; }
+    t_guardedRead = false;
+    return done;
 }
 }  // namespace detail
 
