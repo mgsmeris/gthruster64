@@ -89,8 +89,8 @@ public:
     // Runs what was posted, on a queue without a thread and its own thread, outside a job; does nothing otherwise.
     void runPosted() { if (!threaded() && !inlineExecuting_ && std::this_thread::get_id() == executorThread_) executePending(); }
     // Releases the retained objects of the buffers the render thread finished. Called by endFrame and drain; callable
-    // by itself to release early.
-    void collectCompleted();
+    // by itself to release early. A buffer marked holdForFrame waits until the last one of its frame has run, unless `all`.
+    void collectCompleted(bool all = false);
     // Executes what is published, stops the render thread and releases everything. Safe to call twice.
     void shutdown();
     // Game thread: `fn(context)` runs at the start of drain, runSync and endFrame, before anything is published for the wait.
@@ -146,7 +146,9 @@ private:
     std::condition_variable progress_;      // game thread waits on it
     std::deque<Job> jobs_;                  // published, not yet started
     std::vector<std::unique_ptr<FrameBuffer>> finished_;   // executed, waiting for the game thread to recycle
+    static constexpr size_t kMaxFreeBuffers = 16;
     std::vector<std::unique_ptr<FrameBuffer>> free_;
+    std::vector<std::unique_ptr<FrameBuffer>> held_;       // game thread: executed, their frame has not been
     uint64_t bufferSerial_ = 0;             // game thread only
     uint64_t jobsPublished_ = 0;            // under mutex_
     uint64_t jobsFinished_ = 0;             // under mutex_

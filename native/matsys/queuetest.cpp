@@ -232,6 +232,30 @@ void testLifetimes() {
     check(releases > 0 && g_used > 0, "the lifetime test used and released objects");
 }
 
+// What a buffer marked holdForFrame keeps is there until the frame has run, however often the game thread waits within it.
+void testHeldForFrame() {
+    Executor executor;
+    RenderQueue queue({&executor, 2, true});
+    Tracked held, plain;
+    void* data = queue.recording().allocateData(sizeof(uint64_t));
+    *static_cast<uint64_t*>(data) = 7;
+    use(queue.recording(), held);
+    queue.recording().holdForFrame();
+    queue.drain();
+    use(queue.recording(), plain);
+    queue.drain();
+    check(held.releases == 0 && plain.releases == 1, "a wait within the frame releases what is not held for it");
+    for (int i = 0; i < 4; ++i) *static_cast<uint64_t*>(queue.recording().allocateData(sizeof(uint64_t))) = 9, record(queue, 1), queue.drain();
+    check(*static_cast<uint64_t*>(data) == 7, "the data of a held buffer is not given to another");
+    executor.hold = true;
+    record(queue, 1);
+    queue.endFrame();
+    check(held.releases == 0, "closing the frame does not release it before its last buffer has run");
+    executor.hold = false;
+    queue.drain();
+    check(held.releases == 1, "it is released once the frame has run");
+}
+
 struct SyncArgument {
     uint64_t seen = 0;
     std::thread::id thread;
@@ -584,6 +608,7 @@ int main() {
     testTwoFrameLead();
     testNoWaitWhenRenderKeepsUp();
     testLifetimes();
+    testHeldForFrame();
     testSync();
     testShutdownWithFramesInFlight();
     testStress();

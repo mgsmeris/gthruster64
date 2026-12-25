@@ -163,6 +163,8 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
         spareBindLists_.pop_back();
     }
     FrameBuffer& buffer = queue_->recording();
+    // A proxy that draws a model takes the binds the draw around it has prepared so far, which may end up in a later buffer.
+    buffer.holdForFrame();
     occluded_.markCapture(buffer, *context_, queue_->frameNumber());
     slot->picture = impostors_.slotCapture(buffer, materials);
     auto* command = buffer.append<SlotCommand>(&runSlot, CommandKind::Slot);
@@ -275,7 +277,10 @@ FarImpostors::Materials StudioServices::pendingMaterials() const {
 }
 
 void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {
-    return alignment <= kFrameDataAlignment ? queue_->recording().allocateData(bytes) : nullptr;
+    if (alignment > kFrameDataAlignment) return nullptr;
+    FrameBuffer& buffer = queue_->recording();
+    buffer.holdForFrame();
+    return buffer.allocateData(bytes);
 }
 
 sr::SubStream* StudioServices::openSubStream(sr::OrderedSlot slot) {

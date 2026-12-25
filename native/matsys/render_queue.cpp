@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <iterator>
 #include <utility>
 
 #ifndef NOMINMAX
@@ -70,6 +71,7 @@ void RenderQueue::recordLate() {
 
 void RenderQueue::publish(bool endsFrame) {
     recording_->runBeforeDraw();
+    recording_->setFrame(stats_.framesRecorded);
     recording_->setEndsFrame(endsFrame);
     if (endsFrame) ++stats_.framesRecorded;
     ++bufferSerial_;
@@ -91,15 +93,22 @@ void RenderQueue::publishPartial() {
     if (!recording_->empty()) publish(false);
 }
 
-void RenderQueue::collectCompleted() {
+void RenderQueue::collectCompleted(bool all) {
     std::vector<std::unique_ptr<FrameBuffer>> done;
+    done.swap(held_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        done.swap(finished_);
+        std::move(finished_.begin(), finished_.end(), std::back_inserter(done));
+        finished_.clear();
     }
+    const uint64_t framesDone = executedFrames_.load(std::memory_order_acquire);
     for (std::unique_ptr<FrameBuffer>& buffer : done) {
+        if (!all && buffer->heldForFrame() && buffer->frame() >= framesDone) {
+            held_.push_back(std::move(buffer));
+            continue;
+        }
         buffer->recycle();
-        free_.push_back(std::move(buffer));
+        if (free_.size() < kMaxFreeBuffers) free_.push_back(std::move(buffer));
     }
 }
 
@@ -248,7 +257,7 @@ void RenderQueue::shutdown() {
     jobsAdded_.notify_all();
     if (thread_.joinable()) thread_.join();
     executePending();
-    collectCompleted();
+    collectCompleted(true);
 }
 
 }   // namespace g64ms

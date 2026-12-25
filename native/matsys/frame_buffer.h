@@ -101,6 +101,12 @@ public:
     // Whether the buffer ends a frame; the queue sets it when it publishes the buffer.
     bool endsFrame() const { return endsFrame_; }
     void setEndsFrame(bool endsFrame) { endsFrame_ = endsFrame; }
+    // The number of the frame it was published for. A buffer marked holdForFrame has data or objects later buffers of the frame use too:
+    // it is not recycled before they have run.
+    uint64_t frame() const { return frame_; }
+    void setFrame(uint64_t frame) { frame_ = frame; }
+    bool heldForFrame() const { return heldForFrame_; }
+    void holdForFrame() { heldForFrame_ = true; }
 
 private:
     struct CommandHeader {
@@ -137,6 +143,8 @@ private:
     size_t commandBytes_ = 0;
     size_t dataBytes_ = 0;
     bool endsFrame_ = false;
+    bool heldForFrame_ = false;
+    uint64_t frame_ = 0;
     void (*beforeDraw_)(void*) = nullptr;
     void* beforeDrawContext_ = nullptr;
 };

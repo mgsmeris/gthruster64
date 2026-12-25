@@ -102,7 +102,7 @@ void FrameBuffer::recycle() {
     trim(commandChunks_);
     trim(dataPages_);
     commandCount_ = commandBytes_ = dataBytes_ = 0;
-    endsFrame_ = false;
+    endsFrame_ = heldForFrame_ = false;
     last_ = nullptr;
 }
 
