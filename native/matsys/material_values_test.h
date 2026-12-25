@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "KeyValues.h"
 #include "gmod/imaterialsystem.h"
@@ -29,6 +30,7 @@ public:
         warnings();
         sizes();
         keptMaterial();
+        targets();
     }
 
 private:
@@ -103,6 +105,38 @@ private:
         v.SetFloatValue(5.0f);
         v.SetUndefined();
         check(holds(v, 5, 5, 5, 5, 5), "an undefined value keeps them", shown(v));
+    }
+
+    // ITexture:Download() of a render target makes it opaque black.
+    void targets() {
+        system_.BeginRenderTargetAllocation();
+        g64ms::ITexture* target = system_.CreateNamedRenderTargetTextureEx("_rt_g64test_download", 64, 64, RT_SIZE_NO_CHANGE, IMAGE_FORMAT_BGRA8888);
+        system_.EndRenderTargetAllocation();
+        system_.BeginFrame(0.015f);
+        g64ms::IMatRenderContext* ctx = system_.GetRenderContext();
+        ctx->BeginRender();
+        const auto pixel = [&] {
+            std::vector<unsigned char> rgba(64 * 64 * 4, 7);
+            ctx->PushRenderTargetAndViewport(target);
+            ctx->ReadPixels(0, 0, 64, 64, rgba.data(), IMAGE_FORMAT_RGBA8888);
+            ctx->PopRenderTargetAndViewport();
+            char text[40];
+            std::snprintf(text, sizeof text, "%d %d %d %d", rgba[0], rgba[1], rgba[2], rgba[3]);
+            return std::string(text);
+        };
+        const std::string made = pixel();
+        ctx->PushRenderTargetAndViewport(target);
+        ctx->ClearColor4ub(10, 20, 30, 40);
+        ctx->ClearBuffers(true, false, false);
+        ctx->PopRenderTargetAndViewport();
+        const std::string cleared = pixel();
+        reinterpret_cast<Texture*>(target)->Download(nullptr, 0);
+        const std::string downloaded = pixel();
+        ctx->EndRender();
+        system_.EndFrame();
+        // The game's own renderer gives no pixels back in this window.
+        if (made == "7 7 7 7" && cleared == made) return static_cast<void>(std::printf("  not checked: a render target after Download, no pixels can be read\n"));
+        check(made == "0 0 0 255" && cleared == "10 20 30 40" && downloaded == "0 0 0 255", "a render target is opaque black when made and after Download", made + ", " + cleared + ", " + downloaded);
     }
 
     void texts() {

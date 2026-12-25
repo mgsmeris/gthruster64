@@ -3,6 +3,7 @@
 // The library's headers stay out of this one so that code built on the SDK headers can hold a stack.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,8 @@ public:
     ITexture* createFromBits(const char* name, const char* group, int width, int height, int mips, int format, const uint8_t* bits,
                              size_t bytes, uint32_t flags);
     ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);
+    // What empties a render target when the game downloads it (TextureSystem::setTargetClear).
+    void setTargetClear(std::function<void(ITexture*)> clear);
     // The back buffer changed size: render targets that follow it are made again.
     void onBackBufferResized(int width, int height);
     // A new texture detail: the loaded textures it changes are read again in the background (TextureSystem::setPicmip).

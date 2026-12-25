@@ -98,6 +98,10 @@ ITexture* TextureStack::createRenderTarget(const char* name, const char* group, 
     return texture ? impl_->services->wrap(texture) : nullptr;
 }
 
+void TextureStack::setTargetClear(std::function<void(ITexture*)> clear) {
+    impl_->system->setTargetClear([clear = std::move(clear)](g64tex::gmod::ITexture* target) { clear(reinterpret_cast<ITexture*>(target)); });
+}
+
 void TextureStack::onBackBufferResized(int width, int height) { impl_->system->onBackBufferResized(width, height); }
 
 void TextureStack::setPicmip(int picmip) { impl_->system->setPicmip(picmip); }

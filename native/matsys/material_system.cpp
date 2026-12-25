@@ -352,6 +352,13 @@ bool MaterialSystem::createBackend(void* window, const MaterialSystem_Config_t& 
         defaultCubemaps_[0] = backend_->textures().services().loadCubeMap("engine/defaultcubemap", 0);
         defaultCubemaps_[1] = backend_->textures().services().loadCubeMap("engine/defaultcubemap.hdr", 0);
     }
+    backend_->textures().setTargetClear([this](ITexture* target) {
+        IMatRenderContext& context = live()->context();
+        context.PushRenderTargetAndViewport(target);
+        context.ClearColor4ub(0, 0, 0, 255);
+        context.ClearBuffers(true, false, false);
+        context.PopRenderTargetAndViewport();
+    });
     SetTextureFallbacks(this);
     prefetch_.attach(*backend_);
     if (QueuedRenderContext* queued = backend_->queuedContext()) studio_.attach(*backend_->queue(), *queued, backend_->immediateContext(), backend_->materials());

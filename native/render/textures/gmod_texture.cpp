@@ -78,7 +78,7 @@ void TextureFront::SetTextureRegenerator(gmod::ITextureRegenerator* regenerator)
 }
 
 // Runs the regenerator over the kept pixels and uploads the result. A texture made from bits has no
-// regenerator; Download() then restores the bits it was made from.
+// regenerator; Download() then restores the bits it was made from. A render target becomes opaque black, unless it is a depth buffer.
 void TextureFront::Download(gmod::Rect* rect, int additionalCreationFlags) {
     if (regenerator_) {
         regenerate(rect, static_cast<uint32_t>(additionalCreationFlags));
@@ -90,6 +90,8 @@ void TextureFront::Download(gmod::Rect* rect, int additionalCreationFlags) {
             cursor += ImageBytes(p.format, MipDimension(p.actualWidth, static_cast<int>(mip)), MipDimension(p.actualHeight, static_cast<int>(mip)), 1);
         }
         texture_->flushUploads();
+    } else if (IsRenderTarget() && !rect && !IsDepthFormat(props().format) && !(props().flags & VtfFlag::DepthRenderTarget)) {
+        system_.clearTarget(this);
     }
 }
 

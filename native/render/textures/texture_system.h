@@ -2,7 +2,11 @@
 #pragma once
 #include "texture.h"
 
+#include <functional>
+
 namespace g64tex {
+
+namespace gmod { class ITexture; }
 
 struct TextureSystemConfig {
     const G64Core* core = nullptr;
@@ -51,6 +55,9 @@ public:
     void beginFrame(uint64_t frame);
     // Applies finished uploads and frees dead textures. Cheap when idle.
     void pump();
+    // What empties a render target to opaque black, as stock's Download does to one (0x3FF4A). Set by whoever draws; none: nothing.
+    void setTargetClear(std::function<void(gmod::ITexture*)> clear) { targetClear_ = std::move(clear); }
+    void clearTarget(gmod::ITexture* target) const { if (targetClear_) targetClear_(target); }
     void setLoading(bool loading) { loading_.store(loading, std::memory_order_relaxed); }
     // A new texture detail. Every loaded file texture whose first mip it changes is read again into a replacement, in the
     // background, while the texture keeps drawing what it holds; applyReplacements puts them in place.
@@ -103,6 +110,7 @@ private:
     };
 
     explicit TextureSystem(const TextureSystemConfig& config) : config_(config) {}
+    std::function<void(gmod::ITexture*)> targetClear_;
     bool createStandIns();
     Texture* adopt(std::unique_ptr<Texture> texture);
     void startChain(Texture& texture);
