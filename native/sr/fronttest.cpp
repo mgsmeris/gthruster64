@@ -899,7 +899,7 @@ void testStaticPropBones(const PackLibrary& library, const std::vector<std::stri
         for (const Op& op : frame) {
             if (op.code != OpCode::Palette) continue;
             ++palettes;
-            wrong += op.c != all.size() || op.a != hashBytes(all.data(), all.size() * sizeof(BoneMatrix));
+            wrong += op.c != all.size() || op.a != fake::hashBytes(all.data(), all.size() * sizeof(BoneMatrix));
         }
     check(palettes == 1 && wrong == 0, "every bone of a static prop is where the prop is");
     rig.front.UnloadModel(&scene.hardware);
