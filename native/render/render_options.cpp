@@ -70,7 +70,7 @@ extern "C" bool Sa12ApplyProductOptions() {
     const g64gfx::RendererGraphics graphics = g64gfx::ResolveRendererGraphics(thisModule());
     const int aaMethod = g64gfx::ChosenAaMethod(graphics, enabled(options, "gfx_aa"), gtl::ReadOptionValue(file, "gfx_aa_method"));
     if (aaMethod >= 0) graphics.setAaMethod(aaMethod);
-    // our studio renderer has no CPU flex: with it the model shaders always take their shader model 3.0 paths
-    Sa12SetGpuFlex(enabled(options, "gfx_gpu_flex") || enabled(options, "mod_studiorender"));
+    // our studio renderer, which loads with our material system only, has no CPU flex: with it the model shaders always take their shader model 3.0 paths
+    Sa12SetGpuFlex(enabled(options, "gfx_gpu_flex") || (enabled(options, "mod_studiorender") && enabled(options, "mod_materialsystem")));
     return true;
 }

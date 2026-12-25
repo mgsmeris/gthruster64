@@ -10,7 +10,8 @@
 //     the data cache, g64render.dll for the material system, the shader API and studiorender),
 //   - the replacement it depends on is redirected too: our data cache reads through the file
 //     system's G64StreamResolver001, so mod_datacache without mod_filesystem loads the game's own
-//     files for both (the reason is logged),
+//     files for both (the reason is logged). Our studiorender likewise needs our material system: on the
+//     game's it draws nothing, and crashes with the game's shader API (matsys\moduletest.cpp),
 //   - the build lock: our file exports G64TestedBuilds, a NUL-terminated char array (data, not a
 //     function), listing the SHA-256 of the game's engine.dll, client.dll and of the stock DLL it
 //     replaces ("<sha256> <path from the game folder>" per line). Any file not listed refuses
@@ -70,7 +71,7 @@ inline constexpr Dll Replacements[] = {
     { L"filesystem_stdio.dll", "mod_filesystem", nullptr, { L"g64stream.dll" } },
     { L"materialsystem.dll", "mod_materialsystem", nullptr, { L"g64render.dll", L"g64stream.dll" } },
     { L"shaderapidx9.dll", "mod_shaderapi", nullptr, { L"g64render.dll" } },
-    { L"studiorender.dll", "mod_studiorender", nullptr, { L"g64render.dll", L"g64stream.dll" } },
+    { L"studiorender.dll", "mod_studiorender", L"materialsystem.dll", { L"g64render.dll", L"g64stream.dll" } },
     { L"datacache.dll", "mod_datacache", L"filesystem_stdio.dll", { L"g64stream.dll" } },
 };
 inline constexpr size_t Count = std::size(Replacements);

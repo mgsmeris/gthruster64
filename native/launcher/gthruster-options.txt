@@ -156,6 +156,7 @@ gfx_gpu_flex=0
 mod_filesystem=0
 mod_materialsystem=0
 mod_shaderapi=0
+# with mod_materialsystem only; without it the game's own studiorender.dll loads
 mod_studiorender=0
 mod_datacache=0
 

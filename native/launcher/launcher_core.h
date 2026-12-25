@@ -675,7 +675,7 @@ inline const std::vector<Feature>& Features()
 
         { "model_staging", {}, L"Faster model building", L"less stutter when models spawn", Group::Models, true },
         { "gfx_gpu_flex", {}, L"Face animation on the GPU", L"flex on the graphics card; needs DirectX 12", Group::Models, false },
-        { "mod_studiorender", {}, L"Use our studiorender.dll", L"our model renderer; needs DirectX 12; untested", Group::Models, false },
+        { "mod_studiorender", {}, L"Use our studiorender.dll", L"needs our materialsystem.dll; untested", Group::Models, false },
 
         { "threaded_bones", {}, L"Threaded animation", L"bone setup on worker threads", Group::Game, true },
         { "particle_jobs", {}, L"Lighter particle threading", L"less waiting around the particle simulation", Group::Game, true },

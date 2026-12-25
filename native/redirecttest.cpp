@@ -202,12 +202,12 @@ void CaseOneSwitchOff(const Folders& f)
     printf("one switch off\n");
     Check(BuildGame(f), "game folder built");
     std::set<std::string> on = AllSwitches();
-    on.erase("mod_materialsystem");
+    on.erase("mod_shaderapi");   // no other replacement needs it
     Start(on);
     Check(ArmFor(f), "armed");
-    Check(AllLoad(f, StockFake, { Names[0], Names[2], Names[3], Names[4] }), "materialsystem.dll stays the game's");
-    Check(AllLoad(f, OurFake, { Names[1] }), "the other four are ours");
-    Check(LinesWith("mod_materialsystem is 0") == 1, "refusal logged once with its reason");
+    Check(AllLoad(f, StockFake, { Names[0], Names[1], Names[3], Names[4] }), "shaderapidx9.dll stays the game's");
+    Check(AllLoad(f, OurFake, { Names[2] }), "the other four are ours");
+    Check(LinesWith("mod_shaderapi is 0") == 1, "refusal logged once with its reason");
     redirect::Disarm();
 }
 
@@ -235,8 +235,9 @@ void CaseWrongBuild(const Folders& f)
     Start(AllSwitches());
     Check(ArmFor(f), "armed");
     Check(WhichLoads(Call::LoadW, StockPath(f, Names[1])) == StockFake, "the changed stock DLL is not replaced");
-    Check(AllLoad(f, OurFake, { Names[1] }), "the other four still are");
-    Check(LinesWith("build unknown: bin\\win64\\materialsystem.dll") == 1, "logged once");
+    Check(WhichLoads(Call::LoadW, StockPath(f, Names[3])) == StockFake, "nor is studiorender.dll, which needs it");
+    Check(AllLoad(f, OurFake, { Names[1], Names[3] }), "the other three still are");
+    Check(LinesWith("build unknown: bin\\win64\\materialsystem.dll") == 2, "logged once for each of the two");
     redirect::Disarm();
 }
 
@@ -275,6 +276,16 @@ void CaseDependencies(const Folders& f)
     Check(AllLoad(f, StockFake, { Names[1], Names[2], Names[3] }), "datacache.dll stays the game's when mod_filesystem is 0, and so does filesystem_stdio.dll");
     Check(AllLoad(f, OurFake, { Names[0], Names[4] }), "the material system, the shader API and studiorender are ours");
     Check(LinesWith("datacache.dll needs our filesystem_stdio.dll: mod_filesystem is 0") == 1, "the reason is logged once");
+    redirect::Disarm();
+
+    Check(BuildGame(f), "game folder built");
+    on = AllSwitches();
+    on.erase("mod_materialsystem");
+    Start(on);
+    Check(ArmFor(f), "armed");
+    Check(AllLoad(f, StockFake, { Names[0], Names[2], Names[4] }), "studiorender.dll stays the game's when mod_materialsystem is 0, and so does materialsystem.dll");
+    Check(AllLoad(f, OurFake, { Names[1], Names[3] }), "the file system, the shader API and the data cache are ours");
+    Check(LinesWith("studiorender.dll needs our materialsystem.dll: mod_materialsystem is 0") == 1, "the reason is logged once");
     redirect::Disarm();
 
     Check(BuildGame(f, { L"g64stream.dll" }), "game folder built without g64stream.dll");

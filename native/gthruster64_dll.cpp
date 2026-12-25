@@ -4757,7 +4757,7 @@ static const char* PrepareRenderer()
         Sa12SetRenderScale(atoi(gtl::ReadOptionValue(options, "gfx_render_scale").c_str()));     // no value: 0, off
     }
     Sa12SetHdr(OptionOn("gfx_hdr_output"));
-    Sa12SetGpuFlex(OptionOn("gfx_gpu_flex") || OptionOn("mod_studiorender"));   // our studiorender flexes on the GPU only
+    Sa12SetGpuFlex(OptionOn("gfx_gpu_flex") || (OptionOn("mod_studiorender") && OptionOn("mod_materialsystem")));   // our studiorender flexes on the GPU only
     Sa12SetShaderEvents([](uint32_t kind, float ms, int st, int dyn, const char* file) { GtTelemetryEvent(kind, ms, st, dyn, file); });
     return nullptr;
 }
