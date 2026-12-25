@@ -62,8 +62,9 @@ public:
 
     // The dynamic mesh for the bound material (GetDynamicMesh) and static meshes.
     // The dynamic mesh for the bound material, with the caller's own vertex or index buffers when given.
-    IMesh* dynamicMesh(bool buffered = true, IMesh* vertexOverride = nullptr, IMesh* indexOverride = nullptr);
-    IMesh* dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride);
+    // `boneWeights`: how many the vertices carry at least, whatever the format (dynamicBoneWeights).
+    IMesh* dynamicMesh(bool buffered = true, IMesh* vertexOverride = nullptr, IMesh* indexOverride = nullptr, int boneWeights = 0);
+    IMesh* dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, int boneWeights);
     IMesh* createStaticMesh(VertexFormat_t format, const char* textureGroup);
     void destroyStaticMesh(IMesh* mesh);
 

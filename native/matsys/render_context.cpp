@@ -168,13 +168,14 @@ void copyIndices(unsigned short* out, const uint16_t* in, int count, unsigned sh
 void RenderContext::drawDynamic(const DynamicDraw& draw) {
     const LastDynamic& last = lastDynamic_;
     if (draw.repeat && last.mesh && last.fetch == immediate_.dynamicFetches() && last.vertices == draw.vertices && last.indices == draw.indices &&
-        last.vertexOverride == draw.vertexOverride && last.indexOverride == draw.indexOverride && last.format == draw.format) {
+        last.vertexOverride == draw.vertexOverride && last.indexOverride == draw.indexOverride && last.format == draw.format &&
+        last.boneWeights == draw.boneWeights) {
         last.mesh->SetPrimitiveType(draw.primitive);
         last.mesh->Draw(draw.firstIndex, draw.indexDrawCount);
         return;
     }
-    IMesh* mesh = draw.format ? immediate_.dynamicMeshWithFormat(draw.format, draw.buffered, draw.vertexOverride, draw.indexOverride)
-                              : immediate_.dynamicMesh(draw.buffered, draw.vertexOverride, draw.indexOverride);
+    IMesh* mesh = draw.format ? immediate_.dynamicMeshWithFormat(draw.format, draw.buffered, draw.vertexOverride, draw.indexOverride, draw.boneWeights)
+                              : immediate_.dynamicMesh(draw.buffered, draw.vertexOverride, draw.indexOverride, draw.boneWeights);
     if (!mesh) return;
     mesh->SetPrimitiveType(draw.primitive);
     MeshDesc_t desc;
@@ -188,7 +189,7 @@ void RenderContext::drawDynamic(const DynamicDraw& draw) {
     if (!draw.indexOverride && draw.indexCount > 0 && desc.m_pIndices)
         copyIndices(desc.m_pIndices, draw.indices, draw.indexCount, static_cast<unsigned short>(desc.m_nFirstVertex));
     mesh->UnlockMesh(draw.vertexOverride ? 0 : draw.vertexCount, draw.indexOverride ? 0 : draw.indexCount, desc);
-    lastDynamic_ = {mesh, draw.vertices, draw.indices, draw.vertexOverride, draw.indexOverride, draw.format, immediate_.dynamicFetches()};
+    lastDynamic_ = {mesh, draw.vertices, draw.indices, draw.vertexOverride, draw.indexOverride, draw.format, draw.boneWeights, immediate_.dynamicFetches()};
     mesh->Draw(draw.firstIndex, draw.indexDrawCount);
 }
 
@@ -613,11 +614,11 @@ IMesh* RenderContext::CreateStaticMesh(VertexFormat_t format, const char* textur
 void RenderContext::DestroyStaticMesh(IMesh* mesh) { immediate_.destroyStaticMesh(mesh); }
 IMesh* RenderContext::GetDynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
     if (autoBind) Bind(autoBind, nullptr);
-    return immediate_.dynamicMesh(buffered, vertexOverride, indexOverride);
+    return immediate_.dynamicMesh(buffered, vertexOverride, indexOverride, dynamicBoneWeights(GetCurrentNumBones()));
 }
 IMesh* RenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
     if (autoBind) Bind(autoBind, nullptr);
-    return immediate_.dynamicMeshWithFormat(format, buffered, vertexOverride, indexOverride);
+    return immediate_.dynamicMeshWithFormat(format, buffered, vertexOverride, indexOverride, dynamicBoneWeights(GetCurrentNumBones()));
 }
 IMesh* RenderContext::GetFlexMesh() { return api_.GetFlexMesh(); }
 IVertexBuffer* RenderContext::CreateStaticVertexBuffer(VertexFormat_t format, int vertexCount, const char* budgetGroup) {

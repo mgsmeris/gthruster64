@@ -99,9 +99,10 @@ void QueuedMesh::newBatch() {
     drawn_ = false;
 }
 
-void QueuedMesh::beginDynamic(VertexFormat_t requested, VertexFormat_t layout, IMesh* vertexOverride, IMesh* indexOverride) {
+void QueuedMesh::beginDynamic(VertexFormat_t requested, int boneWeights, VertexFormat_t layout, IMesh* vertexOverride, IMesh* indexOverride) {
     ++dataVersion_;
     requestedFormat_ = requested;
+    requestedBoneWeights_ = boneWeights;
     vertexOverride_ = vertexOverride;
     const bool ownIndices = indexOverride == this;
     indexOverride_ = ownIndices ? nullptr : indexOverride;

@@ -54,10 +54,15 @@ struct RenderContextParts {
     IMaterialSystemHardwareConfig* hardware = nullptr;
 };
 
+// The bone weights a dynamic mesh's vertices get while a context draws with `numBones`: the last weight follows from the others
+// (stock 0x374B5, 0x37588, queued 0x3147F, 0x31548). A model's decals are drawn this way with materials that name no bones.
+inline int dynamicBoneWeights(int numBones) { return numBones > 1 ? numBones - 1 : numBones; }
+
 // One draw of the dynamic mesh as the game thread recorded it: the vertices and indices the caller wrote, to be written
 // into the shader API's dynamic mesh and drawn (QueuedRenderContext::Draw).
 struct DynamicDraw {
     VertexFormat_t format = 0;           // 0: the bound material's own format (GetDynamicMesh without Ex)
+    int boneWeights = 0;                 // of the context when the mesh was asked for
     bool buffered = true;
     MaterialPrimitiveType_t primitive = MATERIAL_TRIANGLES;
     int vertexCount = 0, indexCount = 0;
@@ -357,6 +362,7 @@ private:
         IMesh* vertexOverride = nullptr;
         IMesh* indexOverride = nullptr;
         VertexFormat_t format = 0;
+        int boneWeights = 0;
         uint64_t fetch = 0;
     } lastDynamic_;
     LightmapPages& lightmaps_;

@@ -220,14 +220,14 @@ void ImmediateContext::bind(Material& material, Material* bound) {
     api_.Bind(asApiMaterial(material));
 }
 
-IMesh* ImmediateContext::dynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride) {
+IMesh* ImmediateContext::dynamicMesh(bool buffered, IMesh* vertexOverride, IMesh* indexOverride, int boneWeights) {
     ++dynamicFetches_;
-    return current_ ? api_.GetDynamicMesh(asApiMaterial(*current_), 0, buffered, vertexOverride, indexOverride) : nullptr;
+    return current_ ? api_.GetDynamicMesh(asApiMaterial(*current_), boneWeights, buffered, vertexOverride, indexOverride) : nullptr;
 }
 
-IMesh* ImmediateContext::dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride) {
+IMesh* ImmediateContext::dynamicMeshWithFormat(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, int boneWeights) {
     ++dynamicFetches_;
-    return current_ ? api_.GetDynamicMeshEx(asApiMaterial(*current_), format, 0, buffered, vertexOverride, indexOverride) : nullptr;
+    return current_ ? api_.GetDynamicMeshEx(asApiMaterial(*current_), format, boneWeights, buffered, vertexOverride, indexOverride) : nullptr;
 }
 
 IMesh* ImmediateContext::createStaticMesh(VertexFormat_t format, const char* textureGroup) {

@@ -932,13 +932,14 @@ IMesh* QueuedRenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffere
         currentMaterial_->Precache();
         bindMaterial(*currentMaterial_, lastProxyData_);
     }
-    // The vertex layout sa12's dynamic mesh takes: the material's format without compression, a bone weight count
-    // that follows the requested format (the immediate context passes no bones).
+    // The vertex layout sa12's dynamic mesh takes: the material's format without compression, with bone weights when the requested
+    // format or the context has bones.
     VertexFormat_t layout = format ? format : currentMaterial_->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
-    int bones = format != 0 ? NumBoneWeights(format) : 0;
+    const int boneWeights = dynamicBoneWeights(numBones_);
+    const int bones = (std::max)(boneWeights, format != 0 ? NumBoneWeights(format) : 0);
     layout &= ~VERTEX_BONE_WEIGHT_MASK;
     if (bones > 0) layout |= VERTEX_BONEWEIGHT(2) | VERTEX_BONE_INDEX;
-    dynamicMesh_->beginDynamic(format, layout, vertexOverride, indexOverride);
+    dynamicMesh_->beginDynamic(format, boneWeights, layout, vertexOverride, indexOverride);
     dynamicBuffered_ = buffered;
     return dynamicMesh_.get();
 }
@@ -1043,6 +1044,7 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     DynamicDraw& draw = command->draw;
     draw = DynamicDraw();
     draw.format = mesh.requestedFormat();
+    draw.boneWeights = mesh.requestedBoneWeights();
     draw.buffered = dynamicBuffered_;
     draw.primitive = mesh.primitive();
     draw.vertexBytes = mesh.vertexBytes();
@@ -1185,7 +1187,7 @@ IMesh* QueuedRenderContext::GetFlexMesh() {
         if (!flexFormat_) return nullptr;
         flexMesh_ = std::make_unique<QueuedMesh>(*this, flexFormat_, true);
     }
-    flexMesh_->beginDynamic(flexFormat_, flexFormat_, nullptr, nullptr);
+    flexMesh_->beginDynamic(flexFormat_, 0, flexFormat_, nullptr, nullptr);
     return flexMesh_.get();
 }
 IVertexBuffer* QueuedRenderContext::CreateStaticVertexBuffer(VertexFormat_t format, int vertexCount, const char* budgetGroup) {

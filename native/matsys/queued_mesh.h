@@ -35,10 +35,11 @@ public:
     ~QueuedMesh();
 
     // ---- what the context does with it
-    // The dynamic mesh for the next draw: the format the game asked for (0: the material's own), the format the vertices
-    // are laid out in, and the overrides it uses.
-    void beginDynamic(VertexFormat_t requested, VertexFormat_t layout, IMesh* vertexOverride, IMesh* indexOverride);
+    // The dynamic mesh for the next draw: the format the game asked for (0: the material's own), the bone weights of
+    // the context, the format the vertices are laid out in, and the overrides it uses.
+    void beginDynamic(VertexFormat_t requested, int boneWeights, VertexFormat_t layout, IMesh* vertexOverride, IMesh* indexOverride);
     VertexFormat_t requestedFormat() const { return requestedFormat_; }
+    int requestedBoneWeights() const { return requestedBoneWeights_; }
     // For the context's commands: the render thread's twin, null until it was created there.
     IMesh* backing() const { return backing_; }
     void setBacking(IMesh* backing) { backing_ = backing; }
@@ -135,6 +136,7 @@ private:
     const bool dynamic_;
     VertexFormat_t format_ = 0;
     VertexFormat_t requestedFormat_ = 0;
+    int requestedBoneWeights_ = 0;
     int stride_ = 0;
     MaterialPrimitiveType_t primitive_ = MATERIAL_TRIANGLES;
     std::vector<uint8_t> vertices_;     // a static mesh's data
