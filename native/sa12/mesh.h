@@ -298,7 +298,7 @@ public:
     Mesh* colorMesh = nullptr; int colorOffset = 0;
     Mesh* flexMesh = nullptr; int flexOffset = 0;
     // locks
-    int lockFirstV = 0, lockFirstI = 0;
+    int lockFirstV = 0, lockEndV = 0, lockFirstI = 0;   // the vertex lock's range, the index lock's start
     bool lockedV = false, lockedI = false;
     ColorPool::Range pooled;         // where its vertices are instead of in gpuV: a small colour mesh while the pool is on
 
@@ -334,7 +334,7 @@ public:
         ComputeVertexDesc(vtx.data() + size_t(first) * stride, format, desc);
         desc.m_nFirstVertex = first;
         desc.m_nOffset = uint32_t(first * stride);
-        lockFirstV = first; lockedV = true;
+        lockFirstV = first; lockEndV = first + n; lockedV = true;
         return true;
     }
     void Unlock(int n, VertexDesc_t&) override
@@ -344,6 +344,9 @@ public:
         if (n < 0) n = 0;
         int end = lockFirstV + n;
         if (dynamic) { if (end > vertexCount) vertexCount = end; batchV = 0; return; }
+        // As a Direct3D 9 buffer, a static mesh keeps all that was written in the lock: the engine unlocks a prop's baked vertex
+        // colours with 0 vertices (engine.dll 0x10CCF8).
+        if (n == 0) end = lockEndV;
         if (end > vertexCount) vertexCount = end;
         MarkV(uint32_t(lockFirstV * stride), uint32_t(end * stride));
     }

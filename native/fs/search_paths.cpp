@@ -37,6 +37,9 @@ void SearchPaths::edit(Edit&& change) {
 }
 
 bool SearchPaths::takesPart(const SearchPathSet& set, const SearchPath& entry, const char* pathId) {
+    // The stock DLL takes the ID BSP for the map pack among the GAME paths (filesystem_stdio 158EA); nothing is ever added under it.
+    // The engine reads the baked vertex colours of the static props (sp_N.vhv) through it.
+    if (pathId && equalsNoCase(pathId, "BSP")) return entry.isMapPack() && entry.pathId == "game";
     if (pathId) return equalsNoCase(entry.pathId, pathId);
     return std::find(set.requestOnlyPathIds.begin(), set.requestOnlyPathIds.end(), entry.pathId) == set.requestOnlyPathIds.end();
 }

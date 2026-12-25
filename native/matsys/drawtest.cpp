@@ -1274,7 +1274,7 @@ int main(int argc, char** argv) {
                         colour[2] = static_cast<uint8_t>(64 + v * 5);
                         colour[3] = 255;
                     }
-                    mesh->UnlockMesh(propsPerMesh * kQuadCorners, 0, desc);
+                    mesh->UnlockMesh(0, 0, desc);   // as the engine does for baked colours
                     colors.push_back(mesh);
                 }
                 const float cell = static_cast<float>(kSize) / kPropGrid;

@@ -1113,6 +1113,8 @@ void testMapPack(const Api& api, const Tree& tree) {
     expectText(api.readAll("sound/test/small.wav", "GAME"), entries[2].content, "a small LZMA entry");
     expectText(api.readAll("maps/test.nav", "GAME"), entries[3].content, "a name stored with a backslash and capitals");
     expect(api.exists("particles/empty.pcf", "GAME") && api.sizeOf("particles/empty.pcf", "GAME") == 0, "an empty entry");
+    expectText(api.readAll("models/test/big.mdl", "BSP"), entries[1].content, "the ID BSP names the map pack");
+    expect(api.exists("a.txt", "GAME") && !api.exists("a.txt", "BSP"), "and no other GAME path");
     expectEqual(api.sizeOf("models/test/big.mdl", "GAME"), 150000u, "Size of a compressed entry is its uncompressed size");
     expect(!api.exists("models", "GAME") || api.isDirectory("models", "GAME"), "a directory entry is not a file");
     expect(!api.isDirectory("models/test", "GAME") && !api.isDirectory("materials/maps", "GAME"), "IsDirectory does not see the directories of a map pack, as in the stock DLL");
