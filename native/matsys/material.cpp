@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "diag.h"
@@ -139,6 +140,36 @@ void Material::publishVars(VarBlock* block, uint32_t changeId) {
     if (publishedVars_) publishedVars_->release();
     publishedVars_ = block;
     publishedChangeId_ = changeId;
+    tintMoved_ = false;
+    if (block) readTint(publishedTint_);
+}
+
+void Material::readTint(float tint[4]) const {
+    const MaterialVar* color = commonVar(kColorVar);
+    const MaterialVar* alpha = commonVar(kAlphaVar);
+    for (int i = 0; i < 3; ++i) tint[i] = color ? color->m_VecVal[i] : 1.0f;
+    tint[3] = alpha ? alpha->m_VecVal[0] : 1.0f;
+}
+
+bool Material::tintUnpublished() const {
+    if (!tintMoved_) return false;
+    float now[4];
+    readTint(now);
+    return !std::equal(now, now + 4, publishedTint_);
+}
+
+void Material::modulateUnreported(const float* color, float alpha) {
+    if (holdsModulation(color, alpha)) return;
+    MaterialVar* alphaVar = commonVar(kAlphaVar);
+    MaterialVar* colorVar = commonVar(kColorVar);
+    if (!alphaVar || !colorVar) return;
+    if (alphaVar->storeFloat(alpha)) tintMoved_ = true;
+    if (color && colorVar->storeVector(color, 3)) tintMoved_ = true;
+    const uint32_t changeId = changeId_.load(std::memory_order_relaxed);
+    if (color) std::copy(color, color + 3, modulation_);
+    else if (modulationAt_ != changeId) std::fill(modulation_, modulation_ + 3, std::numeric_limits<float>::quiet_NaN());
+    modulation_[3] = alpha;
+    modulationAt_ = changeId;
 }
 
 const std::shared_ptr<VarBlockPool>& Material::blockPool() {

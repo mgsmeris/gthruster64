@@ -26,8 +26,8 @@ public:
 
     bool recordsAsynchronously() const override { return false; }
     OrderedSlot reserveOrdered() override;
-    BindToken prepareBind(void* material, void* proxyData) override;
-    void clearModulation(void* material) override;
+    BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
+    void modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const LightDesc* lights) override;

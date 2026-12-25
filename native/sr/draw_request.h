@@ -45,6 +45,7 @@ struct DrawArgs {
     int flags = 0;                    // DrawFlag bits: the opaque-only and translucent-only filters
     uint32_t passes = kPassModel;
     bool groupable = false;                            // a static prop: its model pass may be drawn grouped with other props' (setGroupable)
+    bool modulates = true;                             // false for a debug material that stands in for the model's: stock leaves its colour alone
     std::optional<LightingState> decalLighting;        // DrawModelInfo's own cube and lights (bStaticLighting): stock lights the decals with them
     std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
     const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
@@ -112,6 +113,8 @@ public:
 
     // Game thread. A draw of an empty or unbuilt model returns false and records nothing.
     bool drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results);
+    // Game thread, for a model that is not drawn because it cannot be seen: its materials get the modulation a draw would leave in them.
+    void modulateUndrawn(const ContextBlock& block, const DrawArgs& args);
     // Game thread, between frames: how the draws are recorded from now on (studio_queue_mode). Queues the open batch first.
     void setMode(Mode mode);
     // Queues the open batch. Call before the frame is handed to the render thread.
@@ -125,6 +128,8 @@ public:
     size_t draws() const { return draws_; }
 
 private:
+    void modulateMesh(const ContextBlock& block, const DrawArgs& args, int texture, void* own);
+    void modulateShadows(const ContextBlock& block, const DrawArgs& args);
     void applyEyelids(const DrawArgs& args, DrawRequest* request);
     void prepareEyeGlints(const DrawArgs& args, DrawRequest* request);
     void submit(std::vector<DrawRequest*> batch);

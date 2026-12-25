@@ -260,12 +260,16 @@ ITexture* MaterialVar::GetTextureValue() {
     return fallbacks->errorTexture();
 }
 
-void MaterialVar::SetFloatValue(float value) {
-    if (type() == MATERIAL_VAR_TYPE_FLOAT && m_VecVal[0] == value) return;
+bool MaterialVar::storeFloat(float value) {
+    if (type() == MATERIAL_VAR_TYPE_FLOAT && m_VecVal[0] == value) return false;
     std::fill(m_VecVal, m_VecVal + kVecComponents, value);
     m_intVal = static_cast<int>(value);
     setType(MATERIAL_VAR_TYPE_FLOAT);
-    changed();
+    return true;
+}
+
+void MaterialVar::SetFloatValue(float value) {
+    if (storeFloat(value)) changed();
 }
 
 void MaterialVar::SetIntValue(int value) {
@@ -355,14 +359,18 @@ void MaterialVar::SetVecValue2(float x, float y) {
 }
 
 void MaterialVar::SetVecValue(const float* values, int count) {
+    if (storeVector(values, count)) changed();
+}
+
+bool MaterialVar::storeVector(const float* values, int count) {
     count = std::clamp(count, 0, kVecComponents);
     float padded[kVecComponents] = {};
     std::copy(values, values + count, padded);
-    if (type() == MATERIAL_VAR_TYPE_VECTOR && std::equal(padded, padded + kVecComponents, m_VecVal)) return;
+    if (type() == MATERIAL_VAR_TYPE_VECTOR && std::equal(padded, padded + kVecComponents, m_VecVal)) return false;
     std::copy(padded, padded + kVecComponents, m_VecVal);
     setVectorComponentsType(count);
     m_intVal = static_cast<int>(m_VecVal[0]);
-    changed();
+    return true;
 }
 
 // Stock 0x268F0: a scalar goes into every component, and each is taken from gamma space to linear.

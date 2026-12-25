@@ -103,16 +103,16 @@ OrderedSlot StockFront::reserveOrdered() {
     return reinterpret_cast<OrderedSlot>(slot);
 }
 
-BindToken StockFront::prepareBind(void* material, void* proxyData) {
+BindToken StockFront::prepareBind(void* material, void* proxyData, bool) {
     auto* prepared = new Prepared{static_cast<IMaterial*>(material), proxyData};
     pendingBinds_.push_back(prepared);
     return {reinterpret_cast<uint64_t>(prepared)};
 }
 
-void StockFront::clearModulation(void* handle) {
+void StockFront::modulate(void* handle, const float* color, float alpha) {
     auto* material = static_cast<IMaterial*>(handle);
-    material->ColorModulate(1.0f, 1.0f, 1.0f);
-    material->AlphaModulate(1.0f);
+    material->AlphaModulate(alpha);
+    if (color) material->ColorModulate(color[0], color[1], color[2]);
 }
 
 float StockFront::pixelWidthOfSphere(const float origin[3], float radius) {

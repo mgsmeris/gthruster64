@@ -1,5 +1,5 @@
 // The renderer's studiorender services against the stock-interface path (docs/studiorender-rewrite.md 4.1): the same draws are
-// recorded into ordered slots of G64StudioServices002 (executed by the render thread) and carried out at once on the material system's
+// recorded into ordered slots of G64StudioServices003 (executed by the render thread) and carried out at once on the material system's
 // render context by the stream the stock-interface path of studiorender.dll uses, into one render target each. The two images must be
 // equal, byte for byte, and must show what the draws describe.
 // Usage: studiotest <mode> [bin dir]   mode 1 queued inline, 2 queued threaded (mode 0 has no render queue: the services are not served).
@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     system->ModInit();
 
     auto* services = static_cast<sr::StudioServiceSet*>(createInterface(sr::kStudioServicesName, nullptr));
-    check(services && services->front && services->geometry, "G64StudioServices002 is served in the queued modes");
+    check(services && services->front && services->geometry, "G64StudioServices003 is served in the queued modes");
     if (!services) return 1;
     sr::RenderFront& front = *services->front;
     sr::GeometryService& geometryService = *services->geometry;
@@ -465,12 +465,44 @@ int main(int argc, char** argv) {
     }
     check(geometryService.isResident(handle), "the geometry becomes resident");
 
-    float own[3], left[3];
+    // What a model draw leaves in the material shows in a draw that reads the two variables, and in none that brings its own.
+    float own[3];
     flat->GetColorModulation(&own[0], &own[1], &own[2]);   // red, from the material's $color
-    flat->AlphaModulate(0.5f);
-    front.clearModulation(flat);
-    flat->GetColorModulation(&left[0], &left[1], &left[2]);
-    check(left[0] == 1.0f && left[1] == 1.0f && left[2] == 1.0f && flat->GetAlphaModulation() == 1.0f, "a model drawn without a modulation leaves $color and $alpha at 1");
+    const auto quadOf = [&](const char* expected, const char* what) {
+        system->BeginFrame(0.015f);
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        ctx->SetRenderTarget(target);
+        ctx->Viewport(0, 0, kTargetSize, kTargetSize);
+        ctx->ClearColor4ub(kClear[0], kClear[1], kClear[2], kClear[3]);
+        ctx->ClearBuffers(true, true, false);
+        setIdentityMatrices(*ctx);
+        ctx->DrawScreenSpaceQuad(flat);
+        check(describe(pixelAt(readTarget(*ctx, kTargetSize), kTargetSize, kTargetSize / 2, kTargetSize / 2)) == expected, what);
+        ctx->SetRenderTarget(nullptr);
+        ctx->EndRender();
+        system->EndFrame();
+        system->SwapBuffers();
+        system->Flush(true);
+    };
+    const auto leaves = [&](const float* color, float alpha) {
+        float left[3];
+        flat->GetColorModulation(&left[0], &left[1], &left[2]);
+        return left[0] == color[0] && left[1] == color[1] && left[2] == color[2] && flat->GetAlphaModulation() == alpha;
+    };
+    const float blue[3] = {0, 0, 1}, green[3] = {0, 1, 0}, white[3] = {1, 1, 1};
+    front.modulate(flat, blue, 0.5f);
+    check(leaves(blue, 0.5f), "a model draw leaves its colour in $color and $alpha");
+    front.modulate(flat, nullptr, 1.0f);
+    check(leaves(blue, 1.0f), "a write of the alpha alone leaves $color");
+    quadOf("0,0,255", "a quad after a model draw shows the colour the draw left");
+    front.modulate(flat, green, 1.0f);
+    quadOf("0,255,0", "so does one after another colour");
+    flat->ColorModulate(0.5f, 0.5f, 0.5f);
+    front.modulate(flat, green, 1.0f);
+    check(leaves(green, 1.0f), "a colour set in between is written over");
+    front.modulate(flat, white, 1.0f);
+    check(leaves(white, 1.0f), "a model drawn without a modulation leaves $color and $alpha at 1");
     flat->ColorModulate(own[0], own[1], own[2]);
 
     for (size_t index = 0; index < scenes.size(); ++index) {

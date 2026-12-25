@@ -171,15 +171,15 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
     return reinterpret_cast<sr::OrderedSlot>(slot);
 }
 
-sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
+sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool tinted) {
     QueuedRenderContext::PreparedBind prepared;
     Material& asked = *materialOf(material);
     // The block is compared as well: another material's proxy may be Lua, which can change this one within the pass.
     Material* known = inPropPass_ && asked.passBind.pass == propPass_ ? asked.passBind.drawn : nullptr;
-    if (known && known->publishedVars() && known->publishedChangeId() == known->GetChangeID()) {
+    if (known && known->publishedVars() && known->publishedChangeId() == known->GetChangeID() && (tinted || !known->tintUnpublished())) {
         prepared.material = known;
         prepared.block = known->publishedVars();
-    } else if (!context_->prepareBind(asked, proxyData, &prepared)) {
+    } else if (!context_->prepareBind(asked, proxyData, &prepared, tinted)) {
         bindMissing_ = true;
         return {};
     } else if (inPropPass_ && !asked.HasProxy() && !prepared.material->HasProxy()) {
@@ -194,18 +194,11 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
     return {reinterpret_cast<uint64_t>(record)};
 }
 
-void StudioServices::clearModulation(void* handle) {
+void StudioServices::modulate(void* handle, const float* color, float alpha) {
     Material& asked = *materialOf(handle);
-    if (asked.plainModulation()) return;
-    Material* ready = context_->readyMaterial(asked);
-    if (!ready) return;
-    Material& material = *ready;
-    // Only a changed value is written: every write makes the next bind copy the variables again.
-    float red, green, blue;
-    material.GetColorModulation(&red, &green, &blue);
-    if (red != 1.0f || green != 1.0f || blue != 1.0f) material.ColorModulate(1.0f, 1.0f, 1.0f);
-    if (material.GetAlphaModulation() != 1.0f) material.AlphaModulate(1.0f);
-    if (ready == &asked) asked.setPlainModulation();   // not a sub-rectangle's: its page can lose its variables without it
+    if (asked.holdsModulation(color, alpha)) return;
+    // A sub-rectangle's page holds the values. A material still loading draws nothing and is left alone.
+    if (Material* ready = context_->readyMaterial(asked)) ready->modulateUnreported(color, alpha);
 }
 
 void StudioServices::beginPropPass() {

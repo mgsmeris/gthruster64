@@ -344,8 +344,10 @@ bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* 
     }
     if (renderMeshCount_ > 0) {
         // Slot 50 and 51: the client's meshes replace the model's own (stock 13FD0); an IMesh is a front object.
+        const ContextBlock& block = context_.current();
         for (int i = 0; i < renderMeshCount_; ++i) {
             const RenderMesh& mesh = renderMeshes_[i];
+            if (mesh.material) services_->front->modulate(mesh.material, block.color, block.alpha);
             services_->direct->drawRenderMesh(mesh.mesh, mesh.material, &mesh.matrix.m[0][0]);
         }
         return true;
@@ -373,8 +375,21 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
 
     if (drawDirect(info, bones, flags)) return;
     if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
-        services_->front->culls() && entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights))
+        services_->front->culls() && entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights)) {
+        DrawArgs hidden;
+        hidden.hardware = hardware;
+        hidden.lod = info.lod;
+        hidden.body = info.body;
+        hidden.skin = info.skin;
+        hidden.origin[0] = modelOrigin.x;
+        hidden.origin[1] = modelOrigin.y;
+        hidden.origin[2] = modelOrigin.z;
+        hidden.passes = passesFor(info, flags);
+        hidden.shadows = shadows_.data();
+        hidden.numShadows = static_cast<int>(shadows_.size());
+        drawer_->modulateUndrawn(context_.current(), hidden);
         return;
+    }
 
     // STUDIORENDER_GENERATE_STATS draws the model with the statistics material instead of its own, STUDIORENDER_DRAW_WIREFRAME with the
     // wireframe material (the z-buffered one when the configuration asks for it) unless a material is forced already.
@@ -405,6 +420,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     args.origin[0] = modelOrigin.x;
     args.origin[1] = modelOrigin.y;
     args.origin[2] = modelOrigin.z;
+    args.modulates = !stats && !wireframe;
     if (flexWeights && !(flags & kDrawNoFlexes)) {
         args.flexWeights = flexWeights;
         args.flexDelayedWeights = flexDelayedWeights;
@@ -438,11 +454,16 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // Lit from the material system's context as it stands, as DrawModel (studiorender.dll 0x146F3); DrawModelInfo's own light is for the decals.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const bool farView = services_->farView && services_->farView();
-    if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return;
-    if (mayBeHidden && !(flags & kDrawShadowPassMask) && services_->front->culls() && hiddenByOccluders(info.hardwareData, modelToWorld, args.passes)) return;
+    // A prop left out below leaves the same modulation in its materials as one that is drawn.
+    const auto leaveOut = [&] {
+        args.passes = passes;
+        drawer_->modulateUndrawn(context_.current(), args);
+    };
+    if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return leaveOut();
+    if (mayBeHidden && !(flags & kDrawShadowPassMask) && services_->front->culls() && hiddenByOccluders(info.hardwareData, modelToWorld, args.passes)) return leaveOut();
     PropPicture picture;
     const bool mayBePicture = farView && args.passes == kPassModel && services_->front->drawsPictures() && pictureOf(info, modelToWorld, flags, &picture);
-    if (mayBePicture && services_->front->drawPropPicture(picture)) return;
+    if (mayBePicture && services_->front->drawPropPicture(picture)) return leaveOut();
     args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     args.groupable = true;
     drawer_->drawModel(context_, args, nullptr);

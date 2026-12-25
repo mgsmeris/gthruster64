@@ -47,17 +47,27 @@ struct OverrideState {
         }
     }
 
+    struct Choice {
+        void* material;
+        OverrideType type;
+    };
     // The material one mesh draws with: an override, else the model's own. A depth override (types 2 and 3) with no
     // material draws nothing, which is a null result.
-    void* pick(int textureIndex, void* modelMaterial) const {
+    void* pick(int textureIndex, void* modelMaterial) const { return choose(textureIndex, modelMaterial).material; }
+    // The same with the kind of override it is; Normal for the model's own material.
+    Choice choose(int textureIndex, void* modelMaterial) const {
         void* chosen = forced;
         OverrideType type = forcedType;
         if (textureIndex >= 0 && textureIndex < kIndexed && byIndex[textureIndex] && type == OverrideType::Normal) {
             chosen = byIndex[textureIndex];
             type = byIndexType[textureIndex];
         }
-        if (!chosen && type != OverrideType::DepthWrite && type != OverrideType::SsaoDepthWrite) return modelMaterial;
-        return chosen;
+        if (!chosen && type != OverrideType::DepthWrite && type != OverrideType::SsaoDepthWrite) return {modelMaterial, OverrideType::Normal};
+        return {chosen, type};
+    }
+    // The material a typed override stands in front of: the one set for the texture, else the model's own.
+    void* behind(int textureIndex, void* modelMaterial) const {
+        return textureIndex >= 0 && textureIndex < kIndexed && byIndex[textureIndex] ? byIndex[textureIndex] : modelMaterial;
     }
 };
 

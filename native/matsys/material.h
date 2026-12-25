@@ -146,16 +146,25 @@ public:
         uint64_t pass = 0;
         Material* drawn = nullptr;   // the material itself, or its page
     } passBind;
-    // Game thread only: whether $color and $alpha were found to be 1 and no variable has changed since (StudioServices::clearModulation).
-    bool plainModulation() const { return plainModulationAt_ == GetChangeID(); }
-    void setPlainModulation() { plainModulationAt_ = GetChangeID(); }
+    // ---- the modulation a model draw leaves in $color and $alpha (StudioServices::modulate). Game thread, on a loaded material.
+    // The draw brings its own colour to the render thread, so the write is not reported as a change: the block of the variables and the
+    // shader's caches stay good for the model draws, and a draw that does read the two variables is told by tintUnpublished.
+    // A null `color` leaves $color.
+    bool holdsModulation(const float* color, float alpha) const {
+        return modulationAt_ == changeId_.load(std::memory_order_relaxed) && modulation_[3] == alpha &&
+               (!color || (modulation_[0] == color[0] && modulation_[1] == color[1] && modulation_[2] == color[2]));
+    }
+    void modulateUnreported(const float* color, float alpha);
+    // Whether the published block has other values of $color and $alpha than the material.
+    bool tintUnpublished() const;
+    void reportTint() { changeId_.fetch_add(1, std::memory_order_relaxed); }
     VarBlock* publishedVars() const { return publishedVars_; }
     uint32_t publishedChangeId() const { return publishedChangeId_; }
     // Takes the caller's reference on `block` and gives back the one held for the block before.
     void publishVars(VarBlock* block, uint32_t changeId);
     void releasePublishedVars() {
         publishVars(nullptr, 0);
-        plainModulationAt_.reset();
+        modulationAt_.reset();
     }
     // The pool the material's blocks are reused from (var_block.h), made on first use. Game thread.
     const std::shared_ptr<VarBlockPool>& blockPool();
@@ -335,7 +344,11 @@ private:
     const uint64_t serial_ = s_nextSerial.fetch_add(1, std::memory_order_relaxed);
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
     uint32_t publishedChangeId_ = 0;
-    std::optional<uint32_t> plainModulationAt_;
+    std::optional<uint32_t> modulationAt_;    // the change id at which modulation_ was written
+    float modulation_[4] = {};                // $color, NaN while only $alpha is known, and $alpha
+    bool tintMoved_ = false;                  // modulateUnreported wrote since the block was published
+    float publishedTint_[4] = {};
+    void readTint(float tint[4]) const;
     std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes
     // A sub-rectangle's load job takes a reference on its page from a worker thread, while the game thread counts its own.
     std::atomic<int> refCount_{0};

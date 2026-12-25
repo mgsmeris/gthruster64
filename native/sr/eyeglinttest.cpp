@@ -436,7 +436,7 @@ void setCvar(uint8_t* parent, int value) {
 class GlintTestFront final : public RenderFront {
 public:
     OrderedSlot reserveOrdered() override { return 0; }
-    BindToken prepareBind(void*, void*) override { return {}; }
+    BindToken prepareBind(void*, void*, bool) override { return {}; }
     float pixelWidthOfSphere(const float*, float) override { return run.pixelWidth; }
     SubStream* openSubStream(OrderedSlot) override { return nullptr; }
     void closeSubStream(SubStream*) override {}

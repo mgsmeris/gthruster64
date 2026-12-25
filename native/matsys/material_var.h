@@ -69,6 +69,9 @@ public:
     ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
     const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }
+    // The write of SetFloatValue and SetVecValue without the report to the owner; false when the value was there already.
+    bool storeFloat(float value);
+    bool storeVector(const float* values, int count);
     void SetFloatValue(float value) override;
     void SetIntValue(int value) override;
     void SetStringValue(const char* value) override;

@@ -418,7 +418,7 @@ Material* QueuedRenderContext::readyMaterial(Material& material) {
     return &material;
 }
 
-bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, PreparedBind* prepared) {
+bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, PreparedBind* prepared, bool tinted) {
     Material* ready = readyMaterial(asked);
     if (!ready) return false;
     Material& material = *ready;
@@ -426,8 +426,10 @@ bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, Prepared
     material.ensureProxies();
     if (material.HasProxy()) material.CallBindProxy(proxyData);
 
-    const uint32_t changeId = material.GetChangeID();
     VarBlock* block = material.publishedVars();
+    // The colour a model draw left in the material shows in this draw: only now is it a change to the block and the shader's caches.
+    if (block && !tinted && material.tintUnpublished()) material.reportTint();
+    const uint32_t changeId = material.GetChangeID();
     if (!block || material.publishedChangeId() != changeId) {
         block = VarBlock::capture(material, textures_);
         material.publishVars(block, changeId);

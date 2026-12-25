@@ -155,6 +155,27 @@ void recordShadows(const DrawRequest& request, SubStream& stream, MeshCursor* cu
     if (request.numShadows) stream.setShadow(nullptr);
 }
 
+// Calls visit(mesh, texture, own) for every mesh the body and skin show, in draw order: the .mdl's texture index and its material.
+template <class Visit>
+void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, Visit&& visit) {
+    for (size_t part = 0; part < model.body.bodyParts.size(); ++part) {
+        const ModelSpan* span = model.body.selectModel(part, args.body);
+        if (!span) continue;
+        for (uint32_t mesh = span->firstMesh; mesh < span->firstMesh + span->numMeshes; ++mesh) {
+            if (geometry.meshes[mesh].numGroups == 0) continue;
+            const int texture = model.body.textureOf(args.skin, geometry.groups[geometry.meshes[mesh].firstGroup].textureSlot);
+            visit(mesh, texture, static_cast<size_t>(texture) < model.materials.size() ? model.materials[static_cast<size_t>(texture)] : nullptr);
+        }
+    }
+}
+
+// Whether the draw goes through the model's own materials: its model pass, or a flashlight, which draws them again.
+bool drawsOwnMaterials(const DrawArgs& args) {
+    if (args.passes & kPassModel) return true;
+    return (args.passes & kPassShadows) && args.shadows &&
+           std::any_of(args.shadows, args.shadows + args.numShadows, [](const ShadowCaster& shadow) { return !shadow.material && shadow.state.hasFlashlightState; });
+}
+
 }   // namespace
 
 void recordDraw(const DrawRequest& request, SubStream& stream) {
@@ -192,6 +213,37 @@ size_t RetireList::collect(uint64_t completedFrame) {
     return before - retired_.size();
 }
 
+// Stock's writes for one mesh (studiorender 0x45F0): the material drawn gets the modulation of the context. Behind a typed override the
+// material it stands in front of gets full alpha, and a depth material's own colour is left alone.
+void StudioDrawer::modulateMesh(const ContextBlock& block, const DrawArgs& args, int texture, void* own) {
+    if (!args.modulates) return;
+    const OverrideState::Choice choice = block.overrides.choose(texture, own);
+    if (choice.type != OverrideType::Normal) {
+        if (void* behind = block.overrides.behind(texture, own)) front_.modulate(behind, nullptr, 1.0f);
+        if (choice.type != OverrideType::BuildShadows) return;
+    }
+    const bool wireframe = (block.config.flags & kConfigWireframe) && choice.material == own;
+    if (choice.material && !wireframe) front_.modulate(choice.material, block.color, block.alpha);
+}
+
+// A shadow draws the model with its material as a normal override (0xDB40).
+void StudioDrawer::modulateShadows(const ContextBlock& block, const DrawArgs& args) {
+    if (!args.modulates || !(args.passes & kPassShadows) || !args.shadows) return;
+    for (int s = 0; s < args.numShadows; ++s)
+        if (args.shadows[s].material) front_.modulate(args.shadows[s].material, block.color, block.alpha);
+}
+
+void StudioDrawer::modulateUndrawn(const ContextBlock& block, const DrawArgs& args) {
+    const HardwareModel* model = args.hardware ? hardwareModelOf(args.hardware) : nullptr;
+    if (!model || args.hardware->numLods == 0) return;
+    float metric = 0;
+    const float sphere = args.lod == kLodComputed ? front_.pixelWidthOfSphere(args.origin, 0.5f) : 0.0f;
+    const LodGeometry& geometry = model->lodGeometry[static_cast<size_t>(resolveDrawLod(*args.hardware, args.lod, sphere, &metric))];
+    if (geometry.groups.empty()) return;
+    if (drawsOwnMaterials(args)) forEachShownMesh(*model, geometry, args, [&](uint32_t, int texture, void* own) { modulateMesh(block, args, texture, own); });
+    modulateShadows(block, args);
+}
+
 bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results) {
     HardwareModel* model = args.hardware ? hardwareModelOf(args.hardware) : nullptr;
     if (!model || args.hardware->numLods == 0) return false;
@@ -218,25 +270,19 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     std::pmr::vector<BindToken> binds(&lists);
     std::pmr::vector<uint32_t> meshIds(&lists);
     if (args.passes & (kPassModel | kPassShadows)) {
-        for (size_t part = 0; part < model->body.bodyParts.size(); ++part) {
-            const ModelSpan* span = model->body.selectModel(part, args.body);
-            if (!span) continue;
-            for (uint32_t mesh = span->firstMesh; mesh < span->firstMesh + span->numMeshes; ++mesh) {
-                if (geometry.meshes[mesh].numGroups == 0) continue;
-                const HwGroup& first = geometry.groups[geometry.meshes[mesh].firstGroup];
-                const int texture = model->body.textureOf(args.skin, first.textureSlot);
-                const bool known = static_cast<size_t>(texture) < model->materials.size();
-                void* own = known ? model->materials[static_cast<size_t>(texture)] : nullptr;
-                void* chosen = block->overrides.pick(texture, own);
-                const bool translucent = known && model->materialTranslucent[static_cast<size_t>(texture)];
-                const bool filtered = ((args.flags & kDrawOpaqueOnly) && translucent) || ((args.flags & kDrawTranslucentOnly) && !translucent);
-                // A shadow pass draws every mesh the model shows, whatever its own material.
-                const bool wanted = (args.passes & kPassShadows) || !filtered;
-                if (chosen && wanted && !modulated) front_.clearModulation(chosen);
-                binds.push_back(chosen && wanted ? front_.prepareBind(chosen, args.proxyData) : BindToken{});
-                meshIds.push_back(mesh);
-            }
-        }
+        const bool ownMaterials = drawsOwnMaterials(args);
+        forEachShownMesh(*model, geometry, args, [&](uint32_t mesh, int texture, void* own) {
+            // Before the bind, whose proxies may change the values; also for a mesh the pass filters out.
+            if (ownMaterials) modulateMesh(*block, args, texture, own);
+            void* chosen = block->overrides.pick(texture, own);
+            const bool translucent = static_cast<size_t>(texture) < model->materials.size() && model->materialTranslucent[static_cast<size_t>(texture)];
+            const bool filtered = ((args.flags & kDrawOpaqueOnly) && translucent) || ((args.flags & kDrawTranslucentOnly) && !translucent);
+            // A shadow pass draws every mesh the model shows, whatever its own material.
+            const bool wanted = (args.passes & kPassShadows) || !filtered;
+            binds.push_back(chosen && wanted ? front_.prepareBind(chosen, args.proxyData, modulated) : BindToken{});
+            meshIds.push_back(mesh);
+        });
+        if (!meshIds.empty()) modulateShadows(*block, args);
     }
 
     // Decals: the ones the list holds for this LOD now; each gets its bind here.
@@ -244,14 +290,14 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     std::pmr::vector<BindToken> decalBinds(&lists);
     if ((args.passes & kPassDecals) && args.decals) {
         decalView = args.decals->view(lod);
-        for (const ShownDecal& decal : decalView->shown) decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, args.proxyData) : BindToken{});
+        for (const ShownDecal& decal : decalView->shown) decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, args.proxyData, modulated) : BindToken{});
     }
     std::pmr::vector<BindToken> shadowBinds(&lists);
     std::pmr::vector<ShadowState> shadowStates(&lists);
     std::pmr::vector<uint8_t> shadowIsFlashlight(&lists);
     if ((args.passes & kPassShadows) && args.shadows) {
         for (int s = 0; s < args.numShadows; ++s) {
-            shadowBinds.push_back(args.shadows[s].material ? front_.prepareBind(args.shadows[s].material, args.shadows[s].proxyData) : BindToken{});
+            shadowBinds.push_back(args.shadows[s].material ? front_.prepareBind(args.shadows[s].material, args.shadows[s].proxyData, modulated) : BindToken{});
             shadowStates.push_back(args.shadows[s].state);
             shadowIsFlashlight.push_back(!args.shadows[s].material && args.shadows[s].state.hasFlashlightState ? 1 : 0);
         }

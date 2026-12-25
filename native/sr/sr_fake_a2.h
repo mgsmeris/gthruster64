@@ -111,7 +111,7 @@ public:
         frameSlots_.push_back(slots_.size());
         return slots_.size();
     }
-    BindToken prepareBind(void* material, void* proxyData) override {
+    BindToken prepareBind(void* material, void* proxyData, bool) override {
         std::lock_guard<std::mutex> lock(mutex_);
         tokenMaterials_.push_back(material);
         proxyOrder.push_back(proxyData);

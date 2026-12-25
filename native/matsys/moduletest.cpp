@@ -20,6 +20,7 @@
 
 #include "game_files.h"
 #include "gmod/imaterialsystem.h"
+#include "model_colour_test.h"
 #include "test_console.h"
 #include "test_crash.h"
 #include "test_files.h"
@@ -82,6 +83,7 @@ struct Model {
     sr::DecalHandle decals = nullptr;
     std::vector<std::array<float, 12>> bones;
     std::vector<float> flexes;
+    bool coloursChecked = false;
 };
 std::vector<std::unique_ptr<Model>> g_models;
 
@@ -228,6 +230,9 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < modelCount && !paths.empty(); ++i) chosen.push_back(paths[i * paths.size() / modelCount]);
 
     sr::Material* decal = reinterpret_cast<sr::Material*>(system->FindMaterial("decals/blood1_subrect", "Decal textures", true, nullptr));
+    parity::ModelColourTest colours;
+    g64ms::IMaterial* stand = system->FindMaterial("models/debug/debugwhite", "Other textures", true, nullptr);
+    stand->IncrementReferenceCount();
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
     std::vector<unsigned char> pixels(static_cast<size_t>(kWidth) * kHeight * 4);
     const auto unload = [&](size_t index) {
@@ -328,6 +333,20 @@ int main(int argc, char** argv) {
                 drawAll(0);
             }
             drawAll(sr::kDrawShadowDepthTexture);
+            if (!model.coloursChecked) {
+                model.coloursChecked = true;
+                std::array<sr::Material*, 32> list = {};
+                const int listed = studio->GetMaterialList(model.files.mdl.data(), static_cast<int>(list.size()), list.data());
+                std::vector<g64ms::IMaterial*> materials;
+                for (int m = 0; m < listed; ++m) {
+                    auto* material = reinterpret_cast<g64ms::IMaterial*>(list[static_cast<size_t>(m)]);
+                    if (std::find(materials.begin(), materials.end(), material) == materials.end()) materials.push_back(material);
+                }
+                colours.model = model.name;
+                info.lod = 0;
+                info.decals = nullptr;
+                colours.run(*studio, *stand, materials, drawAll);
+            }
         }
         studio->EndFrame();
         if (frames % 8 == 0) {
@@ -346,6 +365,8 @@ int main(int argc, char** argv) {
     }
     system->Flush(true);
     std::printf("  %zu frames, %zu models loaded, %zu refused, %zu draws, %zu pictures with something in them\n", frames, loaded, refused, drawn, seen);
+    check(colours.models() > 0 && colours.failures() == 0, "the models' colour is in their materials after each draw",
+          std::to_string(colours.models()) + " models, " + std::to_string(colours.failures()) + " differences" + (colours.failures() ? ", first " + colours.firstFailure() : ""));
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");
     studio->Shutdown();
     studio->Disconnect();
