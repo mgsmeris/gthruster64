@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -185,6 +186,14 @@ int main(int argc, char** argv) {
     auto* system = static_cast<g64ms::IMaterialSystem*>(g_materialSystemFactory("VMaterialSystem080", nullptr));
     g_materialSystem = system;
     if (gameSystem && system) system->SetShaderAPI((rendererName == "ours" ? fullPath("obj\\sa12\\shaderapidx9.dll") : bin + "\\shaderapidx9.dll").c_str());
+    if (gameSystem && rendererName == "ours") {
+        // Our renderer reads the game's shaders from the folder of the running game, which this program is not in. Our material system tells it
+        // the folder; the game's cannot, and every draw with a shader was left out.
+        const HMODULE renderer = LoadLibraryExA(fullPath("obj\\g64render.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        const auto setGameRoot = renderer ? reinterpret_cast<void (*)(const wchar_t*)>(GetProcAddress(renderer, "Sa12SetGameRoot")) : nullptr;
+        if (!setGameRoot) return std::printf("g64render.dll has no Sa12SetGameRoot\n"), 1;
+        setGameRoot(std::filesystem::path(root).c_str());
+    }
     if (!system || !system->Connect(&connectFactory) || static_cast<::IAppSystem*>(system)->Init() != INIT_OK) return std::printf("no material system\n"), 1;
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
@@ -196,11 +205,7 @@ int main(int argc, char** argv) {
     config.m_VideoMode.m_Width = kWidth;
     config.m_VideoMode.m_Height = kHeight;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
-    // As the game runs; stock starts at 80 otherwise. Open: from level 90 on, the pictures of the game's material system over our renderer
-    // are empty here, for a reason not found yet, so that pair draws at its own level unless dx= names one.
-    const bool compares = !option(argc, argv, "dump", "").empty() || !option(argc, argv, "against", "").empty();
-    const std::string level = option(argc, argv, "dx", gameSystem && rendererName == "ours" && !compares ? "" : "95");
-    if (!level.empty()) config.dxSupportLevel = std::atoi(level.c_str());
+    config.dxSupportLevel = 95;   // as the game runs; stock starts at 80 otherwise
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
 
