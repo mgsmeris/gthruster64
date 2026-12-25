@@ -587,12 +587,14 @@ int main(int argc, char** argv) {
         auto* data = static_cast<unsigned char*>(front.allocFrameData(64, 16));
         check(data != nullptr && (reinterpret_cast<uintptr_t>(data) & 15) == 0, "allocFrameData returns aligned memory");
         const uint64_t recording = front.recordingFrame();
+        // What a frame draws is freed when completedFrame reaches its number: never while the frame is recorded or drawn.
+        check(front.completedFrame() < recording, "the frame being recorded is not completed", std::to_string(front.completedFrame()) + " < " + std::to_string(recording));
         ctx->SetRenderTarget(nullptr);
         ctx->EndRender();
         system->EndFrame();
         system->SwapBuffers();
-        system->Flush(true);
-        check(front.completedFrame() >= recording, "completedFrame reaches the recorded frame after a flush", std::to_string(front.completedFrame()) + " >= " + std::to_string(recording));
+        for (int i = 0; i < 2000 && front.completedFrame() < recording; ++i) Sleep(1);   // the render thread's
+        check(front.completedFrame() >= recording, "completedFrame reaches the frame once it is drawn", std::to_string(front.completedFrame()) + " >= " + std::to_string(recording));
     }
 
     geometryService.releaseGeometry(handle);

@@ -1,6 +1,9 @@
-// The game's own studiorender.dll on our material system: what a player runs with mod_studiorender off. It loads models of the game's
-// packs while it draws, with and without flexes, decals and shadows, and unloads them, as the engine does with stock's datacache and ours.
-// Usage: stockstudiotest <mode> [models] [bin dir]   mode 0 no render queue, 1 queued inline, 2 queued threaded.
+// The replacement DLLs beside the game's own, as a player runs them with one of the launcher's switches off: a material system and a
+// studio renderer, each ours or the game's, load models of the game's packs while they draw, with and without flexes, decals and
+// shadows, and unload them, as the engine does.
+// Usage: moduletest <mode> [studio=game|ours] [system=ours|game] [files=test|game|ours] [renderer=ours|game] [models=400]
+//   mode      0 no render queue, 1 queued inline, 2 queued threaded
+//   renderer  the shader API below the game's material system; ours has its own
 #include <windows.h>
 
 #include <algorithm>
@@ -21,6 +24,7 @@
 #include "test_crash.h"
 #include "test_files.h"
 
+#include "../dc/host.h"
 #include "../sr/corpus.h"
 #include "../sr/gmod/istudiorender_gmod.h"
 
@@ -97,31 +101,51 @@ void* cacheVertexData(void*, void* header) {
 EmptyInterface g_studioDataCache, g_modelCache;
 
 g64ms::CreateInterfaceFn g_materialSystemFactory;
+g64ms::IMaterialSystem* g_materialSystem = nullptr;
+// The file system of the run: the test's own, or a real filesystem_stdio.dll.
+void* g_fileSystem = nullptr;
+void* connectFactory(const char* name, int* returnCode) {
+    if (!std::strcmp(name, "VEngineCvar004")) return gameConsole();
+    if (g_fileSystem && !std::strcmp(name, "VFileSystem022")) return g_fileSystem;
+    if (g_fileSystem && !std::strcmp(name, "VBaseFileSystem011")) return static_cast<void**>(g_fileSystem) + 1;
+    if (void* found = engineFactory(name, returnCode)) return found;
+    // The engine's factory asks every system it has loaded, so the material system finds its own hardware config through it.
+    return g_materialSystem ? g_materialSystem->QueryInterface(name) : nullptr;
+}
+
 void* studioFactory(const char* name, int* returnCode) {
     if (returnCode) *returnCode = 0;
     if (!std::strcmp(name, "VStudioDataCache005")) return &g_studioDataCache.table;
     if (!std::strcmp(name, "MDLCache004")) return &g_modelCache.table;
-    if (!std::strcmp(name, "VEngineCvar004")) return gameConsole();
-    if (void* found = engineFactory(name, returnCode)) return found;
+    if (void* found = connectFactory(name, returnCode)) return found;
     return g_materialSystemFactory(name, returnCode);
 }
 
-void* connectFactory(const char* name, int* returnCode) {
-    if (!std::strcmp(name, "VEngineCvar004")) return gameConsole();
-    return engineFactory(name, returnCode);
+std::string fullPath(const char* path) {
+    char full[MAX_PATH];
+    return std::string(full, GetFullPathNameA(path, MAX_PATH, full, nullptr));
+}
+
+// name=value among the arguments.
+std::string option(int argc, char** argv, const char* name, const char* fallback) {
+    const std::string prefix = std::string(name) + "=";
+    for (int i = 2; i < argc; ++i) {
+        if (std::string(argv[i]).compare(0, prefix.size(), prefix) == 0) return argv[i] + prefix.size();
+    }
+    return fallback;
 }
 
 }   // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 2) return std::printf("usage: stockstudiotest <0|1|2> [models] [bin dir]\n"), 2;
+    if (argc < 2) return std::printf("usage: moduletest <0|1|2> [studio=game|ours] [system=ours|game] [files=test|game|ours] [renderer=ours|game] [models=400]\n"), 2;
     const std::string mode = argv[1];
-    const size_t modelCount = argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 400;
-    const std::string bin = argc > 3 ? argv[3] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
-    std::string root = bin.substr(0, bin.rfind('\\'));
-    root = root.substr(0, root.rfind('\\'));
-    std::printf("stockstudiotest: the game's studiorender.dll on our material system, mode %s\n", mode.c_str());
+    const std::string studioName = option(argc, argv, "studio", "game"), systemName = option(argc, argv, "system", "ours"),
+                      filesName = option(argc, argv, "files", "test"), rendererName = option(argc, argv, "renderer", "ours");
+    const size_t modelCount = static_cast<size_t>(std::atoi(option(argc, argv, "models", "400").c_str()));
+    const std::string root = dctest::kGameDir, bin = root + "\\bin\\win64";
+    std::printf("moduletest: studiorender %s, materialsystem %s, filesystem %s, mode %s\n", studioName.c_str(), systemName.c_str(), filesName.c_str(), mode.c_str());
     SetUnhandledExceptionFilter(&reportCrash);
     using SetSpew = void (*)(SpewOutputFunc_t);
     if (const auto setSpew = reinterpret_cast<SetSpew>(GetProcAddress(GetModuleHandleA("tier0.dll"), "SpewOutputFunc"))) setSpew(&printSpew);
@@ -131,15 +155,32 @@ int main(int argc, char** argv) {
     SetEnvironmentVariableA("G64_GAME_ROOT", root.c_str());
     if (!g_files.mount(root + "\\")) return std::printf("game packs not found under %s\n", root.c_str()), 1;
 
-    const HMODULE dll = LoadLibraryA("obj\\matsystem\\materialsystem.dll");
+    dctest::FileSystemHost realFiles;
+    if (filesName != "test") {
+        if (!realFiles.load(filesName == "ours" ? fullPath("obj\\fs\\filesystem_stdio.dll") : bin + "\\filesystem_stdio.dll")) return std::printf("filesystem_stdio.dll does not load\n"), 1;
+        realFiles.mountGameContent();
+        g_fileSystem = realFiles.object();
+    }
+
+    const bool gameSystem = systemName == "game";
+    if (studioName == "ours") {
+        // Our studio renderer flexes on the graphics card only; gthruster64.dll tells the renderer so before anything asks it.
+        const HMODULE renderer = LoadLibraryExA(fullPath("obj\\g64render.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        const auto setGpuFlex = renderer ? reinterpret_cast<void (*)(bool)>(GetProcAddress(renderer, "Sa12SetGpuFlex")) : nullptr;
+        if (!setGpuFlex) return std::printf("g64render.dll has no Sa12SetGpuFlex\n"), 1;
+        setGpuFlex(true);
+    }
+    const HMODULE dll = LoadLibraryExA((gameSystem ? bin + "\\materialsystem.dll" : fullPath("obj\\matsystem\\materialsystem.dll")).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!dll) return std::printf("materialsystem.dll does not load\n"), 1;
     g_materialSystemFactory = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(dll, "CreateInterface"));
     auto* system = static_cast<g64ms::IMaterialSystem*>(g_materialSystemFactory("VMaterialSystem080", nullptr));
+    g_materialSystem = system;
+    if (gameSystem && system) system->SetShaderAPI((rendererName == "ours" ? fullPath("obj\\sa12\\shaderapidx9.dll") : bin + "\\shaderapidx9.dll").c_str());
     if (!system || !system->Connect(&connectFactory) || static_cast<::IAppSystem*>(system)->Init() != INIT_OK) return std::printf("no material system\n"), 1;
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"stockstudiotest";
+    wc.lpszClassName = L"moduletest";
     RegisterClassW(&wc);
     HWND window = CreateWindowExW(0, wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW, 0, 0, kWidth, kHeight, nullptr, nullptr, wc.hInstance, nullptr);
     MaterialSystem_Config_t config;
@@ -154,11 +195,11 @@ int main(int argc, char** argv) {
         empty->slots[0] = reinterpret_cast<void*>(&connectNothing);
     }
     g_studioDataCache.slots[6] = reinterpret_cast<void*>(&cacheVertexData);
-    const HMODULE stock = LoadLibraryExA((bin + "\\studiorender.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!stock) return std::printf("the game's studiorender.dll does not load\n"), 1;
-    const auto createStudio = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(stock, "CreateInterface"));
+    const HMODULE studioDll = LoadLibraryExA((studioName == "ours" ? fullPath("obj\\sr\\studiorender.dll") : bin + "\\studiorender.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!studioDll) return std::printf("studiorender.dll does not load\n"), 1;
+    const auto createStudio = reinterpret_cast<g64ms::CreateInterfaceFn>(GetProcAddress(studioDll, "CreateInterface"));
     auto* studio = static_cast<sr::IStudioRenderGMod*>(createStudio("VStudioRender025", nullptr));
-    check(studio && studio->Connect(&studioFactory) && studio->Init() == INIT_OK, "the game's studiorender.dll connects to our material system");
+    check(studio && studio->Connect(&studioFactory) && studio->Init() == INIT_OK, "the studio renderer connects to the material system");
     if (g_failures) return 1;
     sr::StudioRenderConfig studioConfig = {};
     studioConfig.maxDecalsPerModel = 10;
@@ -296,6 +337,6 @@ int main(int argc, char** argv) {
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");
     studio->Shutdown();
     studio->Disconnect();
-    std::printf(g_failures ? "stockstudiotest: %d FAILURES\n" : "stockstudiotest: PASSED (0 failures)\n", g_failures);
+    std::printf(g_failures ? "moduletest: %d FAILURES\n" : "moduletest: PASSED (0 failures)\n", g_failures);
     return g_failures ? 1 : 0;
 }

@@ -399,7 +399,10 @@ sr::GeometryHandle StudioServices::createGeometry(const sr::GeometryDesc& desc, 
 }
 
 bool StudioServices::isResident(sr::GeometryHandle handle) const {
-    return reinterpret_cast<const Geometry*>(handle)->resident.load(std::memory_order_acquire);
+    const auto* geometry = reinterpret_cast<const Geometry*>(handle);
+    // Without a render thread, what the workers posted waits for this one, which may be waiting for the geometry.
+    if (queue_ && !geometry->resident.load(std::memory_order_acquire)) queue_->runPosted();
+    return geometry->resident.load(std::memory_order_acquire);
 }
 
 void StudioServices::releaseGeometry(sr::GeometryHandle handle) {

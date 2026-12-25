@@ -78,6 +78,8 @@ public:
     // Has the render thread run `fn(executor, argument)` between buffers, after the jobs published before it; does not wait. Any thread.
     // On a queue without a thread the job runs the next time the game thread publishes or waits.
     void post(ServiceFn fn, void* argument);
+    // Runs what was posted, on a queue without a thread and its own thread, outside a job; does nothing otherwise.
+    void runPosted() { if (!threaded() && !inlineExecuting_ && std::this_thread::get_id() == executorThread_) executePending(); }
     // Releases the retained objects of the buffers the render thread finished. Called by endFrame and drain; callable
     // by itself to release early.
     void collectCompleted();
