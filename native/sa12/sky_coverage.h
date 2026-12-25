@@ -111,6 +111,7 @@ public:
     bool enabled = false;                           // gfx_sky_coverage
     // since the device was made
     uint64_t skies = 0, masked = 0, coverDraws = 0, takenOut = 0;
+    uint64_t madeLate = 0;                          // pipelines of the marks that Prepare had not made
     std::string lastWhy;                            // what ended the last hold
 
     Phase At() const { return phase; }
@@ -118,6 +119,11 @@ public:
     void StartFrame() { Clear(); phase = enabled ? Phase::Off : Phase::Done; depthFar = stencilZero = false; }
 
     // ---- the render thread's
+    // Makes the pipeline a mask needs over a depth buffer of this kind, ahead of the first one.
+    void Prepare(ID3D12Device* dev, const Triangle& screenTriangle, DXGI_FORMAT depthFormat, UINT samples)
+    {
+        if (screenTriangle.root) MakeNearPipeline(dev, screenTriangle, depthFormat, samples);
+    }
     void Begin(Frame& f, ID3D12RootSignature* rootSignature, const Triangle& screenTriangle)
     {
         frame = &f; root = rootSignature; triangle = screenTriangle;
@@ -285,11 +291,19 @@ private:
     // Null when it cannot be made (a depth buffer without stencil).
     ID3D12PipelineState* NearPipeline()
     {
-        ComPtr<ID3D12PipelineState>& made = nearPipelines[uint64_t(dsvFormat) << 32 | dsvSamples];
+        const auto at = nearPipelines.find(NearKey(dsvFormat, dsvSamples));
+        if (at != nearPipelines.end() && at->second) return at->second.Get();
+        madeLate++;
+        return MakeNearPipeline(frame->dev.Get(), triangle, dsvFormat, dsvSamples);
+    }
+    static uint64_t NearKey(DXGI_FORMAT format, UINT samples) { return uint64_t(format) << 32 | samples; }
+    ID3D12PipelineState* MakeNearPipeline(ID3D12Device* dev, const Triangle& screen, DXGI_FORMAT format, UINT samples)
+    {
+        ComPtr<ID3D12PipelineState>& made = nearPipelines[NearKey(format, samples)];
         if (made) return made.Get();
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-        d.pRootSignature = triangle.root;
-        d.VS = { triangle.vs->data(), triangle.vs->size() };
+        d.pRootSignature = screen.root;
+        d.VS = { screen.vs->data(), screen.vs->size() };
         d.SampleMask = ~0u;
         d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -301,9 +315,9 @@ private:
         d.DepthStencilState.FrontFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL };
         d.DepthStencilState.BackFace = d.DepthStencilState.FrontFace;
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        d.DSVFormat = dsvFormat;
-        d.SampleDesc.Count = dsvSamples;
-        if (FAILED(frame->dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made)))) lastWhy = "the pipeline of the marks was not made";
+        d.DSVFormat = format;
+        d.SampleDesc.Count = samples;
+        if (FAILED(dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&made)))) lastWhy = "the pipeline of the marks was not made";
         return made.Get();
     }
     void RecordRound(ID3D12GraphicsCommandList* l, Part part)

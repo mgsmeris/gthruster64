@@ -67,6 +67,7 @@ extern "C" void Sa12SetOccludedProps(bool on);
 extern "C" void Sa12SetRenderScale(int percent);
 extern "C" void Sa12RenderScaleStats(uint64_t* scenes, uint64_t* depthPasses, uint32_t* width, uint32_t* height);
 extern "C" void Sa12SetSoftwareOcclusion(bool on);
+extern "C" uint64_t Sa12SkyCoverageMadeLate();
 extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
 extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
 
@@ -1979,6 +1980,7 @@ int main(int argc, char** argv) {
                     device->Present();
                     const int skyValidation = Sa12DebugErrors(first, sizeof first);
                     check(skyValidation == 0, "D3D12 validation layer: no errors with the skybox's coverage", skyValidation ? first : "");
+                    check(Sa12SkyCoverageMadeLate() == 0, "no mask makes its pipeline at its first use, with 1 and 4 samples", std::to_string(Sa12SkyCoverageMadeLate()) + " made then");
                 }
             }
 

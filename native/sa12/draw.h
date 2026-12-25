@@ -1817,10 +1817,11 @@ public:
         d.SampleDesc.Count = samples;
     }
     // The skybox's first draw was seen: the frame is held from here on (sky_coverage.h).
-    void BeginSkyCoverage()
+    void BeginSkyCoverage() { sky.Begin(*frame, root.Get(), ScreenTriangle()); }
+    SkyCoverage::Triangle ScreenTriangle()
     {
         const bool triangle = blitRoot || MakeBlit();
-        sky.Begin(*frame, root.Get(), { triangle ? blitRoot.Get() : nullptr, &blitVs, BlitConstants });
+        return { triangle ? blitRoot.Get() : nullptr, &blitVs, BlitConstants };
     }
     // The blit's shaders and its pipelines for the usual targets, ahead of the first copy.
     void PrepareBlits()

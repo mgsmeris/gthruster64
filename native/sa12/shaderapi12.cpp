@@ -936,6 +936,7 @@ public:
         if (!AaAvailable(g_quality.aa)) ChooseSmaaInstead();
         UseAaMethod(stockSamples > 1 ? MultisampledMethod(stockSamples) : g_quality.aa);
         StartAaFrame();
+        PrepareSkyCoverage();
         if (g_warmup) StartWarmup(a);
         PrepareRecorders();
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
@@ -1181,6 +1182,15 @@ public:
         frame.wantReadableDepth = render.quality.ReadsDepth() || render.occlusion;
         if (frame.wantReadableDepth && !frame.depthReadable) frame.RemakeDepth();
         Say("shaderapi12: anti-aliasing: %s", InfoOf(m).name);
+        PrepareSkyCoverage();
+    }
+    // With gfx_sky_coverage: the pipelines of its masks for the scene's depth buffer, without samples (as long as the multisampled
+    // targets are being made) and with the anti-aliasing method's.
+    void PrepareSkyCoverage()
+    {
+        if (!render.sky.enabled || !frame.dev) return;
+        const UINT samples = IsMultisampled(render.quality.aa) ? InfoOf(render.quality.aa).samples : 1;
+        for (const UINT count : { 1u, samples }) render.sky.Prepare(frame.dev.Get(), render.ScreenTriangle(), frame.DepthFormat(), count);
     }
     // The start of a frame: a depth buffer made readable is put in; the multisampled targets become the back buffer's
     // once they and the scene's pipelines for their sample count are made, or this frame's jitter is picked.
@@ -4194,7 +4204,10 @@ extern "C" void Sa12SetSkyCoverage(bool on)
 {
     sa12::ApiLock lock;
     sa12::g_skyCoverage = sa12::s_dev.render.sky.enabled = on;
+    sa12::s_dev.PrepareSkyCoverage();
 }
+// The pipelines of the masks that were made at a mask's first use (the tests' view).
+extern "C" uint64_t Sa12SkyCoverageMadeLate() { return sa12::s_dev.render.sky.madeLate; }
 // Skybox views seen, those with a cover, and the draws that made it: covering, and taken out of it again (the tests' view).
 extern "C" void Sa12SkyCoverageStats(uint64_t* skies, uint64_t* masked, uint64_t* covering, uint64_t* takenOut, char* lastEnd, int size)
 {
