@@ -1,0 +1,602 @@
+// Tests of the Lua cost recorder (luacost.h) on the new VM, without the game.
+//   luacosttest.exe            accuracy, attribution, states apart, invisibility
+//   luacosttest.exe overhead   what recording costs (needs a quiet machine)
+//   luacosttest.exe long       ten times the samples for the accuracy
+//   luacosttest.exe rows       prints the rows of the accuracy run
+// The truth comes from two C functions, enter(id) and leave(), that the test's Lua calls at the start
+// and the end of what is measured; they keep exact exclusive and inclusive times.
+#define NOMINMAX
+#include "luacost.h"
+#include "luavm.h"
+#include "obj/luajit/src/lj_gmodapi.h"
+#include <intrin.h>
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+using luacost::Kind;
+using luacost::Realm;
+using luacost::Row;
+
+static int g_failed;
+static void Check(bool ok, const char* what)
+{
+    printf("%s  %s\n", ok ? "ok    " : "FAILED", what);
+    g_failed += !ok;
+}
+
+// ---- the truth ---------------------------------------------------------------------------
+struct Truth { uint64_t exclusive, inclusive, calls; };
+static std::map<std::string, Truth> g_truth;
+struct Mark { Truth* t; uint64_t start, nested, collector; };
+static Mark g_marks[256];
+static int g_markDepth;
+
+static int LuaEnter(lua_State* L)
+{
+    Mark& m = g_marks[g_markDepth++];
+    m = { &g_truth[lua_tostring(L, 1)], 0, 0, 0 };
+    m.start = __rdtsc();
+    return 0;
+}
+static int LuaLeave(lua_State*)
+{
+    const uint64_t now = __rdtsc();
+    const Mark& m = g_marks[--g_markDepth];
+    const uint64_t t = now - m.start;
+    m.t->inclusive += t - m.collector;
+    m.t->exclusive += t - m.nested;
+    m.t->calls++;
+    if (g_markDepth)
+    {
+        g_marks[g_markDepth - 1].nested += t;
+        g_marks[g_markDepth - 1].collector += m.collector;
+    }
+    return 0;
+}
+
+// The recorder keeps the collector's time apart from the functions it ran in; so does the truth.
+static void OnCollector(lua_State*, int phase, uint64_t ticks)
+{
+    if ((phase == GMOD_GCT_STEP || phase == GMOD_GCT_FULLGC) && g_markDepth) g_marks[g_markDepth - 1].nested += ticks, g_marks[g_markDepth - 1].collector += ticks;
+}
+
+static double g_ticksPerUs;
+static void Spin(double us)
+{
+    const uint64_t end = __rdtsc() + static_cast<uint64_t>(us * g_ticksPerUs);
+    while (__rdtsc() < end) _mm_pause();
+}
+static int SlowC(lua_State* L) { Spin(luaL_checknumber(L, 1)); return 0; }
+static int QuickC(lua_State* L) { lua_pushnumber(L, lua_tonumber(L, 1) + 1); return 1; }
+static int CallBack(lua_State* L) { lua_pushvalue(L, 1); lua_call(L, 0, 0); return 0; }   // a C function that calls Lua
+
+static const char HookLibrary[] = R"(
+local Hooks = {}
+hook = {}
+function hook.Add(event, name, fn) Hooks[event] = Hooks[event] or {} Hooks[event][name] = fn end
+function hook.Run(name, ...) return hook.Call(name, GAMEMODE, ...) end
+function hook.Call(name, gm, ...)
+    local HookTable = Hooks[name]
+    if HookTable ~= nil then
+        local a, b, c, d, e, f
+        for k, v in pairs(HookTable) do
+            if isstring(k) then
+                a, b, c, d, e, f = v(...)
+            elseif IsValid(k) then
+                a, b, c, d, e, f = v(k, ...)
+            else
+                HookTable[k] = nil
+            end
+            if a ~= nil then return a, b, c, d, e, f end
+        end
+    end
+    if not gm then return end
+    local GamemodeFunction = gm[name]
+    if GamemodeFunction == nil then return end
+    return GamemodeFunction(gm, ...)
+end
+)";
+static const char ValidLibrary[] = "function IsValid(o) if not o then return false end local v = o.IsValid if not v then return false end return v(o) end";
+
+// Compiled loops, light and heavy.
+static const char Alpha[] = R"(
+local t = {}
+for i = 1, 200 do t[i] = i end
+hook.Add("Think", "alpha", function()
+    enter("alpha.Think")
+    local s = 0
+    for r = 1, 12 do for i = 1, 200 do s = s + t[i] * r end end
+    leave()
+end)
+hook.Add("HUDPaint", "alpha", function()
+    enter("alpha.HUDPaint")
+    local s = 0
+    for r = 1, 90 do for i = 1, 200 do s = s + t[i] % r end end
+    leave()
+end)
+)";
+// Interpreted: closures and vararg calls end traces; and a function with the compiler off.
+static const char Beta[] = R"(
+local function work(n) local s = 0 for i = 1, n do local f = function() return i end s = s + f() end return s end
+jit.off(work)
+hook.Add("Think", "beta", function() enter("beta.Think") work(150) leave() end)
+hook.Add("HUDPaint", {IsValid = function() return true end}, function(self)
+    enter("beta.HUDPaint")
+    local co = coroutine.wrap(function() for i = 1, 3 do work(60) coroutine.yield(i) end end)
+    for i = 1, 3 do co() end
+    leave()
+end)
+)";
+// Expensive C functions, one from a compiled loop; errors through pcall; tail calls; Lua called from C.
+static const char Gamma[] = R"(
+local function fails(n) local s = 0 for i = 1, n do s = s + i % 7 end error("text") end
+local function tail(n) if n == 0 then util.SlowC(5) return end return tail(n - 1) end
+hook.Add("Think", "gamma", function()
+    enter("gamma.Think")
+    for i = 1, 3 do util.SlowC(12) end
+    for i = 1, 40 do util.QuickC(i) end
+    leave()
+end)
+hook.Add("Tick", "gamma", function()
+    enter("gamma.Tick")
+    pcall(fails, 3000)
+    tail(20)
+    callback(function() local s = 0 for i = 1, 2000 do s = s + i % 3 end end)
+    hook.Run("Nested", 1)
+    leave()
+end)
+hook.Add("Nested", "gamma", function() enter("gamma.Nested") util.SlowC(20) leave() end)
+)";
+static const char Gamemode[] = R"(
+GAMEMODE = {}
+function GAMEMODE:Think() enter("gm.Think") util.SlowC(15) leave() end
+net = {}
+local receivers = { MyMessage = function(len) enter("net.MyMessage") util.SlowC(25) leave() end }
+function net.Incoming(len, client)
+    local i = QuickC(1)
+    local strName = i and "MyMessage"
+    local func = receivers[strName]
+    func(len, client)
+end
+function PanelPaint(self, w, h) enter("panel.Paint") util.SlowC(18) leave() end
+)";
+
+struct Vm
+{
+    lua_State* L;
+    explicit Vm(bool jit)
+    {
+        L = luaL_newstate();
+        luaL_openlibs(L);
+        lua_CFunction isString = [](lua_State* S) { lua_pushboolean(S, lua_type(S, 1) == LUA_TSTRING); return 1; };
+        lua_register(L, "isstring", isString);
+        lua_register(L, "enter", LuaEnter);
+        lua_register(L, "leave", LuaLeave);
+        lua_register(L, "callback", CallBack);
+        lua_register(L, "QuickC", QuickC);
+        lua_newtable(L);
+        lua_pushcfunction(L, SlowC); lua_setfield(L, -2, "SlowC");
+        lua_pushcfunction(L, QuickC); lua_setfield(L, -2, "QuickC");
+        lua_setglobal(L, "util");
+        if (!jit) Run("jit.off()", "=off");
+        Run(HookLibrary, "@lua/includes/modules/hook.lua");
+        Run(ValidLibrary, "@lua/includes/util.lua");
+    }
+    ~Vm() { lua_close(L); }
+    void Run(const char* code, const char* chunk)
+    {
+        if (luaL_loadbuffer(L, code, strlen(code), chunk) || lua_pcall(L, 0, 0, 0)) { printf("%s: %s\n", chunk, lua_tostring(L, -1)); exit(2); }
+    }
+    void Addons() { Run(Gamemode, "@gamemodes/x/init.lua"); Run(Alpha, "@addons/alpha/a.lua"); Run(Beta, "@addons/beta/b.lua"); Run(Gamma, "@addons/gamma/c.lua"); }
+    void Pcall(int nargs)
+    {
+        const int status = luacost::g_on ? luacost::Pcall(L, nargs, 0, 0, _AddressOfReturnAddress()) : lua_pcall(L, nargs, 0, 0);
+        if (status) { printf("error: %s\n", lua_tostring(L, -1)); exit(2); }
+    }
+    void Hook(const char* event)      // as CLuaGamemode::Call
+    {
+        lua_getglobal(L, "hook");
+        lua_getfield(L, -1, "Call");
+        lua_remove(L, -2);
+        lua_pushstring(L, event);
+        lua_getglobal(L, "GAMEMODE");
+        if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_newtable(L); }
+        Pcall(2);
+    }
+    void Panel()
+    {
+        lua_getglobal(L, "PanelPaint");
+        struct { void* object; unsigned char type; } panel = { nullptr, 22 };
+        memcpy(lua_newuserdata(L, sizeof panel), &panel, sizeof panel);
+        lua_pushnumber(L, 10);
+        Pcall(2);
+    }
+    void Net()
+    {
+        lua_getglobal(L, "net");
+        lua_getfield(L, -1, "Incoming");
+        lua_remove(L, -2);
+        lua_pushnumber(L, 8);
+        Pcall(1);
+    }
+};
+
+static lua_State* g_realm[static_cast<size_t>(Realm::Count)];
+static lua_State* StateOf(Realm r) { return g_realm[static_cast<size_t>(r)]; }
+
+static std::vector<Row> Rows()
+{
+    std::vector<Row> rows(luacost::MaxRows);
+    rows.resize(luacost::Snapshot(rows.data(), luacost::MaxRows, false));
+    return rows;
+}
+static const Row* Find(const std::vector<Row>& rows, Realm realm, Kind kind, const char* name, const char* source, int line = 0)
+{
+    for (const Row& r : rows)
+        if (r.realm == realm && r.kind == kind && (!name || !strcmp(r.name, name)) && (!source || !strcmp(r.source, source)) && (!line || r.line == line)) return &r;
+    return nullptr;
+}
+static const char* const KindName[] = { "Hook", "Handler", "NetMessage", "Timer", "Panel", "Entity", "Other", "CFunction", "Function", "File", "Collector", "Compiler" };
+static_assert(_countof(KindName) == static_cast<size_t>(Kind::Count));
+static void Print(const std::vector<Row>& rows)
+{
+    for (const Row& r : rows)
+        printf("%-10s %d %-22s %-34s %4d  calls %7llu  incl %9.3f  excl %9.3f ms  worst %6.3f  interp %8.3f  %6u samples  %8llu KB  abort %d\n", KindName[static_cast<size_t>(r.kind)],
+               static_cast<int>(r.realm), r.name, r.source, r.line, r.calls, r.inclusiveNs / 1e6, r.exclusiveNs / 1e6, r.worstNs / 1e6, r.interpretedNs / 1e6, r.samples, r.allocBytes >> 10, r.lastAbort);
+}
+
+// Sampled time against the truth: within four standard errors and 3 %.
+static void Compare(const Row* row, uint64_t trueTicks, bool exclusive, const char* what)
+{
+    char line[200];
+    if (!row) { snprintf(line, sizeof line, "%s: no row", what); Check(false, line); return; }
+    const double truth = trueTicks / g_ticksPerUs / 1000, got = (exclusive ? row->exclusiveNs : row->inclusiveNs) / 1e6;
+    const double part = row->counted && !row->samples ? 0.03 : 0.03 + 4 / std::sqrt(std::max(1.0, truth / 2.0));   // one sample per 2 ms
+    snprintf(line, sizeof line, "%-34s truth %9.2f ms, recorded %9.2f ms (%+.1f %%, allowed %.1f)", what, truth, got, 100 * (got - truth) / truth, 100 * part);
+    Check(std::fabs(got - truth) <= part * truth, line);
+}
+
+static void RunFrames(Vm& vm, int frames)
+{
+    for (int i = 0; i < frames; i++)
+    {
+        vm.Hook("Think");
+        vm.Hook("Tick");
+        vm.Hook("HUDPaint");
+        vm.Panel();
+        vm.Net();
+        luacost::EndFrame();
+    }
+}
+
+static void Accuracy(bool jit, bool print, int frames)
+{
+    printf("-- accuracy, compiler %s\n", jit ? "on" : "off");
+    Vm vm(jit);
+    vm.Addons();
+    g_realm[0] = vm.L;
+    Check(luacost::Start(), "recording starts");
+    g_truth.clear();
+    RunFrames(vm, frames);
+    auto rows = Rows();
+    luacost::Stop();
+    if (print) Print(rows);
+
+    const char* hookLua = "@lua/includes/modules/hook.lua";
+    const char* a = "@addons/alpha/a.lua", *b = "@addons/beta/b.lua", *c = "@addons/gamma/c.lua", *gm = "@gamemodes/x/init.lua";
+    auto handler = [&](const char* event, const char* source, int line = 0) { return Find(rows, Realm::Client, Kind::Handler, event, source, line); };
+    Compare(handler("Think", a), g_truth["alpha.Think"].inclusive, false, "handler Think of alpha");
+    Compare(handler("HUDPaint", a), g_truth["alpha.HUDPaint"].inclusive, false, "handler HUDPaint of alpha");
+    Compare(handler("Think", b), g_truth["beta.Think"].inclusive, false, "handler Think of beta");
+    Compare(handler("HUDPaint", b), g_truth["beta.HUDPaint"].inclusive, false, "handler HUDPaint of beta (coroutine)");
+    Compare(handler("Think", c), g_truth["gamma.Think"].inclusive, false, "handler Think of gamma");
+    Compare(handler("Tick", c), g_truth["gamma.Tick"].inclusive, false, "handler Tick of gamma");
+    Compare(handler("Tick", c), g_truth["gamma.Tick"].exclusive, true, "handler Tick of gamma, own");
+    Compare(handler("Nested", c), g_truth["gamma.Nested"].inclusive, false, "handler Nested of gamma");
+    Compare(handler("Think", gm), g_truth["gm.Think"].inclusive, false, "gamemode's Think (tail call)");
+    Compare(Find(rows, Realm::Client, Kind::NetMessage, "MyMessage", gm), g_truth["net.MyMessage"].inclusive, false, "net message MyMessage");
+    const Row* panel = Find(rows, Realm::Client, Kind::Panel, "PanelPaint", gm);
+    Compare(panel, g_truth["panel.Paint"].inclusive, false, "panel function (exact)");
+    Check(panel && panel->calls == static_cast<uint64_t>(frames) && panel->counted, "panel function: every call counted");
+    const uint64_t slow = static_cast<uint64_t>(1.0 * frames * (3 * 12 + 5 + 20 + 15 + 25 + 18) * g_ticksPerUs);
+    const Row* slowC = Find(rows, Realm::Client, Kind::CFunction, "util.SlowC", nullptr);
+    Compare(slowC, slow, true, "C function util.SlowC");
+    Check(slowC && slowC->counted && slowC->calls > frames * 8u * 9 / 10 && slowC->calls <= frames * 8u, "util.SlowC: its calls are counted");
+    const Row* quick = Find(rows, Realm::Client, Kind::CFunction, "util.QuickC", nullptr);
+    Check(!quick || !quick->counted, "util.QuickC is too cheap to count");
+    const Row* think = Find(rows, Realm::Client, Kind::Hook, "Think", "");
+    Check(think && think->inclusiveNs / 1e3 * g_ticksPerUs > g_truth["alpha.Think"].inclusive + g_truth["beta.Think"].inclusive + g_truth["gamma.Think"].inclusive + g_truth["gm.Think"].inclusive,
+          "hook Think (exact): more than its handlers");
+    Check(think && think->calls == static_cast<uint64_t>(frames), "hook Think: every call counted");
+    bool stray = false;
+    for (const Row& r : rows) stray |= r.kind == Kind::Handler && (!strcmp(r.source, "@lua/includes/util.lua") || !strcmp(r.source, hookLua) || !strcmp(r.name, "?"));
+    Check(!stray, "no handler row for the hook library's own calls, none without its event");
+    const Row* work = Find(rows, Realm::Client, Kind::Function, nullptr, b, 2);
+    Check(work && work->interpretedNs > work->exclusiveNs / 2, "function with the compiler off: mostly interpreted (the closure on its line is compiled)");
+    Check(work && work->allocBytes > 0, "function that makes closures: allocations seen");
+    const Row* alpha = Find(rows, Realm::Client, Kind::File, nullptr, a);
+    Check(alpha && (jit ? alpha->interpretedNs < alpha->exclusiveNs / 10 : alpha->interpretedNs > alpha->exclusiveNs * 99 / 100), jit ? "alpha's loops: compiled" : "alpha's loops: interpreted");
+    uint64_t engine = 0, functions = 0;
+    for (const Row& r : rows)
+    {
+        if (r.kind == Kind::Hook || r.kind == Kind::Panel || r.kind == Kind::Other) engine += r.exclusiveNs;
+        if (r.kind == Kind::Function || r.kind == Kind::CFunction || r.kind == Kind::Collector || r.kind == Kind::Compiler) functions += r.exclusiveNs;
+    }
+    char line[160];
+    snprintf(line, sizeof line, "both splits give the same total: %.1f and %.1f ms", engine / 1e6, functions / 1e6);
+    Check(std::fabs(static_cast<double>(engine) - static_cast<double>(functions)) < 0.03 * engine, line);
+}
+
+static void Frames()
+{
+    printf("-- frames and states\n");
+    auto client = std::make_unique<Vm>(true);
+    Vm server(true);
+    client->Addons();
+    server.Addons();
+    g_realm[0] = client->L;
+    g_realm[1] = server.L;
+    luacost::Start();
+    for (int i = 0; i < 600; i++) { client->Hook("Think"); server.Hook("Tick"); luacost::EndFrame(); }
+    server.Hook("Tick");
+    luacost::EndFrame();
+    Row frame[64];
+    uint32_t n = luacost::FrameRows(frame, 64), hooks = 0;
+    bool only = n > 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        only &= frame[i].realm == Realm::Server;
+        if (frame[i].kind == Kind::Hook) { hooks++; only &= frame[i].calls == 1 && !strcmp(frame[i].name, "Tick"); }
+        if (i) only &= frame[i].exclusiveNs <= frame[i - 1].exclusiveNs;
+    }
+    Check(only && hooks == 1, "a frame's rows are of that frame alone, largest first");
+    luacost::EndFrame();
+    Check(luacost::FrameRows(frame, 64) == 0, "an empty frame has no rows");
+    auto rows = Rows();
+    Check(Find(rows, Realm::Client, Kind::Hook, "Think", "") && !Find(rows, Realm::Client, Kind::Hook, "Tick", "") && Find(rows, Realm::Server, Kind::Hook, "Tick", "") &&
+          !Find(rows, Realm::Server, Kind::Hook, "Think", ""), "client and server are kept apart");
+    server.Run("function Spy() util.SlowC(9000) end hook.Add('Of_STEAM_0:1:77', 'x', Spy)", "@run by 76561190000000007");
+    server.Hook("Of_STEAM_0:1:77");
+    bool id = false, ran = false;
+    for (const Row& r : Rows()) id |= strstr(r.name, "STEAM_") || strstr(r.source, "7656119"), ran |= !strcmp(r.source, "[code from a string]");
+    Check(ran && !id, "names with a SteamID in them are not kept");
+    const uint32_t generation = luacost::Generation();
+    g_realm[0] = nullptr;
+    client.reset();
+    Check(luacost::Generation() != generation, "a closed state begins a new generation");
+    client = std::make_unique<Vm>(true);
+    client->Addons();
+    g_realm[0] = client->L;
+    RunFrames(*client, 300);
+    rows = Rows();
+    const Row* think = Find(rows, Realm::Client, Kind::Hook, "Think", "");
+    Check(think && think->calls == 300, "a state made again is recorded from zero");
+    luacost::Stop();
+    RunFrames(*client, 50);
+    luacost::Start();
+    RunFrames(*client, 300);
+    rows = Rows();
+    think = Find(rows, Realm::Client, Kind::Hook, "Think", "");
+    const Row* slow = Find(rows, Realm::Client, Kind::CFunction, "util.SlowC", nullptr);
+    Check(think && think->calls == 300 && slow && slow->samples > 0, "recording off and on again");
+    luacost::Stop();
+    g_realm[0] = g_realm[1] = nullptr;
+}
+
+// ---- can Lua tell? -----------------------------------------------------------------------
+// Everything a script can ask about itself, the VM and the collector; run as handlers under load.
+static const char Probe[] = R"(
+local out = {}
+local function put(...) local t = {...} for i = 1, select("#", ...) do t[i] = tostring(t[i]):gsub("0x%x+", "PTR"):gsub("builtin#%d+", "BUILTIN") end out[#out + 1] = table.concat(t, " ") end
+local function info(f)
+    if f == nil then return "none" end
+    local i = type(f) == "table" and f or debug.getinfo(f, "nSluf")
+    return table.concat({tostring(i.name), i.namewhat, i.what, i.short_src, i.linedefined, i.lastlinedefined, i.currentline, i.nups, tostring(i.isvararg), tostring(i.nparams)}, ",")
+end
+local function sorted(t) local k = {} for n in pairs(t) do k[#k + 1] = tostring(n) end table.sort(k) return table.concat(k, ",") end
+local function funcs(f)
+    local i = jit.util.funcinfo(f)
+    local k = {}
+    for n, v in pairs(i) do if n ~= "addr" and n ~= "proto" then k[#k + 1] = n .. "=" .. tostring(v):gsub("0x%x+", "PTR") end end
+    table.sort(k)
+    return table.concat(k, ",") .. " addr same " .. tostring(i.addr == jit.util.funcinfo(f).addr)
+end
+local function depth() local n = 1 while debug.getinfo(n, "l") do n = n + 1 end return n end
+local function deep(n) return 1 + deep(n + 1) end
+local finals = {}
+local order = 0
+local frames, traces = 0, 0
+local attached = pcall(jit.attach, function() traces = traces + 1 end, "trace")
+hook.Add("Think", "probe", function()
+    frames = frames + 1
+    for i = 1, 5 do local t = {} for j = 1, 50 do t[j] = {j} end util.SlowC(4) end
+    local id = frames
+    local p = newproxy(true)
+    getmetatable(p).__gc = function() order = order + 1 if #finals < 400 then finals[#finals + 1] = id end end
+    p = nil
+    if frames % 40 ~= 0 then return end
+    put("hook", debug.gethook())
+    put("depth", depth())
+    for l = 0, 6 do put("level", l, info(debug.getinfo(l, "nSluf"))) end
+    put("trace", debug.traceback("m"))
+    local co = coroutine.create(function(a) coroutine.yield(debug.traceback("inside")) util.SlowC(3) error("co " .. a) end)
+    put(coroutine.resume(co, 5)) put(debug.traceback(co)) put(coroutine.resume(co)) put(coroutine.status(co))
+    put("cfunc", info(util.SlowC), funcs(util.SlowC), info(util.QuickC), funcs(util.QuickC), info(hook.Call), funcs(hook.Call))
+    put("jit", jit.status()) put(jit.version, jit.os, jit.arch, sorted(jit), sorted(jit.util), sorted(debug))
+    put("dump", #string.dump(hook.Call), string.dump(hook.Call) == string.dump(hook.Call), pcall(string.dump, util.SlowC))
+    put("errors", pcall(util.SlowC)) put(pcall(util.SlowC, {})) put(pcall(error, {}, 2)) put(xpcall(function() local x = nil; x.y = 1 end, debug.traceback))
+    put("overflow", select(2, pcall(deep, 1)))
+    for i = 1, 10 do put("upvalue", i, (debug.getupvalue(hook.Call, i))) end
+    for i = 1, 8 do put("local", i, (debug.getlocal(1, i))) end
+    put("registry", sorted(debug.getregistry()), #debug.getregistry())
+    put("globals", sorted(_G))
+    put("env", getfenv(hook.Call) == _G, getfenv(util.SlowC) == _G, debug.getmetatable(util.SlowC), debug.getmetatable(""))
+    put("tostring", tostring(util.SlowC), tostring(print))
+    put("finals", order, table.concat(finals, ","))
+    put("count", COUNT and collectgarbage("count") or "")
+end)
+function Result() put("attach", attached) return table.concat(out, "\n") end
+)";
+
+static std::string ProbeRun(bool jit, bool record)
+{
+    Vm vm(jit);
+    vm.Addons();
+    vm.Run(jit ? "COUNT = false" : "COUNT = true", "=count");   // with the compiler on, traces take memory at random
+    // a finalizer runs when the collector says so, and with the compiler on its pace depends on the memory of the traces
+    if (jit) vm.Run("collectgarbage('setpause', 100)", "=pause");
+    vm.Run(Probe, "@addons/probe/p.lua");
+    g_realm[0] = vm.L;
+    if (record) luacost::Start();
+    for (int i = 0; i < 800; i++)
+    {
+        vm.Hook("Think");
+        vm.Hook("Tick");
+        luacost::EndFrame();
+        if (lua_gettop(vm.L)) return "values left on the stack";
+    }
+    if (record)
+    {
+        const Row* slow = nullptr;
+        auto rows = Rows();
+        slow = Find(rows, Realm::Client, Kind::CFunction, "util.SlowC", nullptr);
+        Check(slow && slow->counted, "while probed: samples were taken and util.SlowC counted");
+        luacost::Stop();
+    }
+    g_realm[0] = nullptr;
+    lua_getglobal(vm.L, "Result");
+    if (lua_pcall(vm.L, 0, 1, 0)) return std::string("error: ") + lua_tostring(vm.L, -1);
+    return lua_tostring(vm.L, -1);
+}
+
+static std::vector<std::string> Lines(const std::string& s, bool withFinals)
+{
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < s.size();)
+    {
+        size_t end = s.find('\n', at);
+        if (end == std::string::npos) end = s.size();
+        std::string one = s.substr(at, end - at);
+        if (withFinals || one.compare(0, 6, "finals")) lines.push_back(one);
+        at = end + 1;
+    }
+    return lines;
+}
+static void Same(const std::string& off, const std::string& on, bool withFinals, const char* what)
+{
+    auto a = Lines(off, withFinals), b = Lines(on, withFinals);
+    size_t i = 0;
+    while (i < a.size() && i < b.size() && a[i] == b[i]) i++;
+    const bool same = i == a.size() && i == b.size();
+    if (!same) printf("  first difference, line %zu of %zu/%zu:\n    %.300s\n    %.300s\n", i, a.size(), b.size(), i < a.size() ? a[i].c_str() : "", i < b.size() ? b[i].c_str() : "");
+    Check(same && !a.empty(), what);
+}
+
+static void Invisible()
+{
+    printf("-- what a script can see\n");
+    std::string off = ProbeRun(false, false), offAgain = ProbeRun(false, false), on = ProbeRun(false, true);
+    printf("  %zu bytes of answers\n", off.size());
+    Same(off, offAgain, true, "interpreter: the probe answers the same twice without recording (memory count and finalizers included)");
+    Same(off, on, true, "interpreter: the same with recording (memory count and finalizers included)");
+    off = ProbeRun(true, false), on = ProbeRun(true, true);
+    Same(off, on, false, "compiler on: the same with recording");
+}
+
+static int Work(lua_State* L)      // the same amount of work every time, unlike SlowC
+{
+    volatile uint32_t x = 1;
+    for (int i = static_cast<int>(lua_tonumber(L, 1)); i > 0; i--) x = x * 1664525 + 1013904223;
+    return 0;
+}
+
+// On against off in turns. A recording runs a while before it counts: names are read and calls tried in its first frames.
+template <typename F> static void Turns(const char* what, int unitsPerBlock, F&& unit)
+{
+    auto block = [&]
+    {
+        const uint64_t t0 = __rdtsc();
+        for (int i = 0; i < unitsPerBlock; i++) unit();
+        return static_cast<double>(__rdtsc() - t0);
+    };
+    auto median = [&](int n)
+    {
+        std::vector<double> t;
+        for (int i = 0; i < n; i++) t.push_back(block());
+        std::sort(t.begin(), t.end());
+        return t[n / 2];
+    };
+    median(9);
+    std::vector<double> ratio, base;
+    for (int i = 0; i < 25; i++)
+    {
+        const double before = median(5);
+        luacost::Start();
+        median(15);
+        const double on = median(5);
+        luacost::Stop();
+        median(2);
+        const double after = median(5);
+        ratio.push_back(2 * on / (before + after));
+        base.push_back(before);
+    }
+    std::sort(ratio.begin(), ratio.end());
+    std::sort(base.begin(), base.end());
+    printf("%-34s %9.2f us each, recording: median %+.2f %%, quartiles %+.2f to %+.2f %%\n", what, base[12] / unitsPerBlock / g_ticksPerUs, 100 * (ratio[12] - 1), 100 * (ratio[6] - 1), 100 * (ratio[18] - 1));
+}
+
+static void Overhead()
+{
+    printf("-- overhead\n");
+    for (bool jit : { true, false })
+    {
+        Vm vm(jit);
+        vm.Addons();
+        lua_register(vm.L, "Work", Work);
+        // handlers without the test's marks and spins: Lua as addons write it, with many small calls
+        vm.Run(R"(
+            local ents = {} for i = 1, 300 do ents[i] = {pos = {i, i * 2, 0}, hp = i, name = "e" .. i} end
+            local function dist(a, b) local x, y = a[1] - b[1], a[2] - b[2] return x * x + y * y end
+            local function valid(e) return e and e.hp > 0 end
+            for h = 1, 12 do hook.Add("Load", "h" .. h, function()
+                local n = 0
+                for i, e in ipairs(ents) do if valid(e) and dist(e.pos, ents[1].pos) > h * 10 then n = n + util.QuickC(i) end end
+                local s = {} for i = 1, 40 do s[#s + 1] = ents[i].name .. n end
+                return nil
+            end) end
+            hook.Add("Work", "w", function() Work(500000) end)
+            hook.Add("Small", "s", function() end))", "@addons/load/l.lua");
+        g_realm[0] = vm.L;
+        printf("compiler %s\n", jit ? "on" : "off");
+        Turns("  Lua of an addon, 12 handlers", 200, [&] { vm.Hook("Load"); });
+        Turns("  C function (the timer alone)", 20, [&] { vm.Hook("Work"); });
+        Turns("  hook call with an empty handler", 20000, [&] { vm.Hook("Small"); });
+        g_realm[0] = nullptr;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    uint64_t t0 = __rdtsc();
+    Sleep(200);
+    QueryPerformanceCounter(&b);
+    g_ticksPerUs = static_cast<double>(__rdtsc() - t0) / (static_cast<double>(b.QuadPart - a.QuadPart) * 1e6 / static_cast<double>(f.QuadPart));
+    luacost::SetStates(StateOf);
+    if (argc > 1 && !strcmp(argv[1], "overhead")) { Overhead(); return 0; }
+    gmod_set_gctimer(OnCollector);
+    const bool print = argc > 1 && !strcmp(argv[1], "rows");
+    const int frames = argc > 1 && !strcmp(argv[1], "long") ? 90000 : 9000;
+    Accuracy(true, print, frames);
+    Accuracy(false, print, frames);
+    Frames();
+    Invisible();
+    printf(g_failed ? "%d checks failed\n" : "all checks passed\n", g_failed);
+    return g_failed != 0;
+}
