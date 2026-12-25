@@ -25,6 +25,7 @@ public:
     virtual ITexture* errorTexture() = 0;
     // What the texture reflects on average: the colour in its file's header.
     virtual void reflectivity(ITexture* texture, float& r, float& g, float& b) = 0;
+    virtual const char* textureName(ITexture* texture) = 0;
 
 protected:
     ~TextureFallbacks() = default;
@@ -103,6 +104,7 @@ public:
 
 private:
     void setType(MaterialVarType type);
+    void clearNumbers();
     void setVectorComponentsType(int components);
     void releaseString();
     void storeString(const char* text);

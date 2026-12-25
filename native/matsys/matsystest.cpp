@@ -272,7 +272,7 @@ void testVars() {
     slot<void (*)(void*, const float*, int)>(v, 12)(v, three, 3);
     CHECK(std::strcmp(v->GetStringValue(), "[ 1.000000 2.000000 3.000000 ]") == 0);
     slot<void (*)(void*, float, int)>(v, 25)(v, 9.0f, 3);
-    CHECK(v->vectorComponents() == 4 && v->m_VecVal[3] == 9.0f);
+    CHECK(v->vectorComponents() == 3 && v->m_VecVal[3] == 9.0f);   // the count stays (stock 0x281B0)
     slot<void (*)(void*)>(v, 18)(v);
     CHECK(!v->IsDefined() && std::strcmp(v->GetStringValue(), "<UNDEFINED>") == 0);
 

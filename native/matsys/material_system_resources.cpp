@@ -495,6 +495,8 @@ int MaterialSystem::GetLightmapHeight(int lightmap) const {
     return height;
 }
 
+const char* MaterialSystem::textureName(ITexture* texture) { return reinterpret_cast<g64tex::gmod::ITexture*>(texture)->GetName(); }
+
 void MaterialSystem::reflectivity(ITexture* texture, float& r, float& g, float& b) {
     const auto* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
     if (front) front->reflectivity(r, g, b);

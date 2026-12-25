@@ -279,6 +279,7 @@ public:
     g64ms::ITexture* localCubemap() override { return nullptr; }
     g64ms::ITexture* errorTexture() override { return error_; }
     void reflectivity(g64ms::ITexture*, float&, float&, float&) override {}
+    const char* textureName(g64ms::ITexture* texture) override { return reinterpret_cast<g64tex::gmod::ITexture*>(texture)->GetName(); }
 
 private:
     g64ms::ITexture* error_;

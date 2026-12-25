@@ -29,17 +29,21 @@ constexpr int kMaxTextureWarnings = 10;
 std::atomic<TextureFallbacks*> g_textureFallbacks{nullptr};
 std::atomic<int> g_invalidTextureWarnings{0};
 std::atomic<int> g_notATextureWarnings{0};
+std::atomic<int> g_notAMaterialWarnings{0};
 
 // Counts a warning against the limit; false once the limit is reached.
 bool underWarningLimit(std::atomic<int>& count) {
     return count.load(std::memory_order_relaxed) < kMaxTextureWarnings && count.fetch_add(1, std::memory_order_relaxed) < kMaxTextureWarnings;
 }
 
-// Stock's GammaToLinear (0x6A5E0): a table of 256 steps, and from 0.95 on plain white.
+// Stock leaves a value alone that compares neither below nor above the old one (ucomiss, je), so a NaN is never stored over a number.
+bool sameNumber(float a, float b) { return !(a < b) && !(a > b); }
+
+// Stock's GammaToLinear (0x6A5E0): a table of 256 steps (0x6A3E0), and from 0.95 on plain white.
 float gammaToLinear(float gamma) {
     static const std::array<float, 256> table = [] {
         std::array<float, 256> made{};
-        for (size_t i = 0; i < made.size(); ++i) made[i] = static_cast<float>(std::pow(static_cast<double>(i) / 255.0, 2.2));
+        for (size_t i = 0; i < made.size(); ++i) made[i] = static_cast<float>(std::pow(static_cast<double>(static_cast<float>(i) * kByteToUnit), static_cast<double>(2.2f)));
         return made;
     }();
     if (!(gamma >= 0.0f)) return 0.0f;
@@ -261,7 +265,7 @@ ITexture* MaterialVar::GetTextureValue() {
 }
 
 bool MaterialVar::storeFloat(float value) {
-    if (type() == MATERIAL_VAR_TYPE_FLOAT && m_VecVal[0] == value) return false;
+    if (type() == MATERIAL_VAR_TYPE_FLOAT && sameNumber(m_VecVal[0], value)) return false;
     std::fill(m_VecVal, m_VecVal + kVecComponents, value);
     m_intVal = static_cast<int>(value);
     setType(MATERIAL_VAR_TYPE_FLOAT);
@@ -298,8 +302,13 @@ const char* MaterialVar::GetStringValue() const {
     };
     switch (type()) {
         case MATERIAL_VAR_TYPE_STRING:
-        case MATERIAL_VAR_TYPE_TEXTURE:
             return m_pStringVal ? m_pStringVal : "";
+        case MATERIAL_VAR_TYPE_TEXTURE: {   // the name of the texture it holds now
+            if (texture_ == kLocalCubemapTexture) return "env_cubemap";
+            TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
+            if (fallbacks && texture_) return fallbacks->textureName(texture_);
+            return m_pStringVal ? m_pStringVal : "";
+        }
         case MATERIAL_VAR_TYPE_FLOAT:
             snprintf(buffer, kTextBytes, "%f", static_cast<double>(m_VecVal[0]));
             return buffer;
@@ -313,9 +322,9 @@ const char* MaterialVar::GetStringValue() const {
             return buffer;
         case MATERIAL_VAR_TYPE_MATRIX: {
             append("%s", "[ ");
-            if (matrix_) {
-                for (int row = 0; row < 4; ++row)
-                    for (int col = 0; col < 4; ++col) append("%.3f ", static_cast<double>(matrix_->m[row][col]));
+            if (matrix_) {   // stock prints the columns one after the other
+                for (int col = 0; col < 4; ++col)
+                    for (int row = 0; row < 4; ++row) append("%.3f ", static_cast<double>(matrix_->m[row][col]));
             }
             append("%s", "]");
             return buffer;
@@ -366,7 +375,7 @@ bool MaterialVar::storeVector(const float* values, int count) {
     count = std::clamp(count, 0, kVecComponents);
     float padded[kVecComponents] = {};
     std::copy(values, values + count, padded);
-    if (type() == MATERIAL_VAR_TYPE_VECTOR && std::equal(padded, padded + kVecComponents, m_VecVal)) return false;
+    if (type() == MATERIAL_VAR_TYPE_VECTOR && std::equal(padded, padded + kVecComponents, m_VecVal, sameNumber)) return false;
     std::copy(padded, padded + kVecComponents, m_VecVal);
     setVectorComponentsType(count);
     m_intVal = static_cast<int>(m_VecVal[0]);
@@ -375,6 +384,15 @@ bool MaterialVar::storeVector(const float* values, int count) {
 
 // Stock 0x268F0: a scalar goes into every component, and each is taken from gamma space to linear.
 void MaterialVar::GetLinearVecValue(float* values, int count) const {
+    switch (type()) {
+        case MATERIAL_VAR_TYPE_STRING:
+        case MATERIAL_VAR_TYPE_TEXTURE:
+        case MATERIAL_VAR_TYPE_FOURCC:
+        case MATERIAL_VAR_TYPE_MATERIAL:   // the caller's values stay as they are
+            Warn("CMaterialVar::GetVecValue: trying to get a vec value for %s which is of type %d\n", GetName(), static_cast<int>(type()));
+            return;
+        default: break;
+    }
     for (int i = 0; i < count; ++i) {
         switch (type()) {
             case MATERIAL_VAR_TYPE_FLOAT: values[i] = gammaToLinear(m_VecVal[0]); break;
@@ -382,7 +400,7 @@ void MaterialVar::GetLinearVecValue(float* values, int count) const {
             case MATERIAL_VAR_TYPE_INT: values[i] = gammaToLinear(static_cast<float>(m_intVal)); break;
             case MATERIAL_VAR_TYPE_MATRIX:
             case MATERIAL_VAR_TYPE_UNDEFINED: values[i] = 0.0f; break;
-            default: return;   // stock warns and leaves the caller's values
+            default: return;
         }
     }
 }
@@ -392,9 +410,19 @@ void MaterialVar::GetVecValueInternalCopy(float* values, int count) const {
     std::copy(m_VecVal, m_VecVal + count, values);
 }
 
-void MaterialVar::SetTextureValue(ITexture* texture) {
+void MaterialVar::clearNumbers() {
+    std::fill(m_VecVal, m_VecVal + kVecComponents, 0.0f);
+    m_intVal = 0;
+}
+
+void MaterialVar::SetTextureValue(ITexture* texture) {   // 0x27A80
+    if (!texture) {
+        Warn("CMaterialVar::SetTextureValue is being set to NULL, falling back to error texture!\n");
+        texture = ErrorTexture();
+    }
     if (type() == MATERIAL_VAR_TYPE_TEXTURE && texture_ == texture) return;
     texture_ = texture;
+    clearNumbers();
     setType(MATERIAL_VAR_TYPE_TEXTURE);
     changed();
 }
@@ -417,10 +445,17 @@ void MaterialVar::assignValue(const MaterialVar& source) {
     }
 }
 
-IMaterial* MaterialVar::GetMaterialValue() { return type() == MATERIAL_VAR_TYPE_MATERIAL ? material_ : nullptr; }
+IMaterial* MaterialVar::GetMaterialValue() {   // 0x26A50
+    if (owner_) owner_->Precache();
+    if (type() == MATERIAL_VAR_TYPE_MATERIAL) return material_;
+    if (underWarningLimit(g_notAMaterialWarnings))
+        Warn("Requesting material value from var \"%s\" which is not a material value (material: %s)\n", GetName(), owner_ ? owner_->GetName() : "NULL material");
+    return nullptr;
+}
 
 void MaterialVar::SetMaterialValue(IMaterial* material) {
     material_ = material;
+    clearNumbers();
     setType(MATERIAL_VAR_TYPE_MATERIAL);
     changed();
 }
@@ -435,6 +470,7 @@ void MaterialVar::SetMatrixValue(const VMatrix& matrix) {
     if (type() == MATERIAL_VAR_TYPE_MATRIX && matrix_ && std::memcmp(matrix_.get(), &matrix, sizeof matrix) == 0) return;
     if (!matrix_) matrix_ = std::make_unique<VMatrix>();
     *matrix_ = matrix;
+    clearNumbers();
     setType(MATERIAL_VAR_TYPE_MATRIX);
     changed();
 }
@@ -495,12 +531,14 @@ void MaterialVar::SetValueAutodetectType(const char* value) {
     else SetStringValue(value);
 }
 
+// Stock 0x281B0, with its two oddities: a component behind the last makes the vector end before it, and the whole number stays.
 void MaterialVar::SetVecComponentValue(float value, int component) {
     if (component < 0 || component >= kVecComponents) return;
-    if (type() == MATERIAL_VAR_TYPE_VECTOR && component < vectorComponents() && m_VecVal[component] == value) return;
+    if (type() == MATERIAL_VAR_TYPE_VECTOR && sameNumber(m_VecVal[component], value)) return;
+    const int count = vectorComponents();   // of a var that was no vector: what an earlier vector left
+    if (count < component) std::fill(m_VecVal + count, m_VecVal + component, 0.0f);
+    setVectorComponentsType(std::max(count, component));
     m_VecVal[component] = value;
-    setVectorComponentsType(std::max(vectorComponents(), component + 1));
-    m_intVal = static_cast<int>(m_VecVal[0]);
     changed();
 }
 
