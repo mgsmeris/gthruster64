@@ -271,8 +271,9 @@ MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
 MaterialVar* Material::findOwnVar(std::string_view name) const {
     const uint16_t symbol = dict_.varSymbol(name, false);
     if (symbol == kInvalidVarSymbol) return nullptr;
-    for (const auto& var : vars_)
-        if (var->m_nameSymbol == symbol) return var.get();
+    // From the last: a shader with a parameter of its own that has a common one's name uses that one (stock 0xE440).
+    for (auto var = vars_.rbegin(); var != vars_.rend(); ++var)
+        if ((*var)->m_nameSymbol == symbol) return var->get();
     return nullptr;
 }
 

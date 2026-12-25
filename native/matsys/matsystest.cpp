@@ -369,7 +369,7 @@ void testMaterials() {
     CHECK(water->FindVar("$alpha", &found)->m_intVal == 2);                  // a conditional key replaces a shader parameter's plain one
     CHECK(std::strcmp(water->FindVar("$detail", &found)->GetStringValue(), "d") == 0);
     CHECK(!water->FindVar("$basetexture", &found)->IsDefined());             // no HDR
-    CHECK(water->FindVar("$own", &found)->m_intVal == 1);                    // but not one of the file's own vars
+    CHECK(water->FindVar("$own", &found)->m_intVal == 2);                    // the file's own is a second var, and the last is found (stock 0xE440)
     water->FindVar("%compilewater", &found, false);
     CHECK(!found);                                                           // the map compiler's key is no variable
     wall->FindVar("$nonexistent", &found, false);
