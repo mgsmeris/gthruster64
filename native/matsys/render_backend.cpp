@@ -61,7 +61,10 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
         std::string error;
         if (!backend->shaders_->loadShaderDll(path, error)) Warn("Could not load a shader DLL: %s\n", error.c_str());
     }
-    backend->dict_ = std::make_unique<MaterialDict>(parts.files, backend->shaders_->catalog());
+    MaterialConditions conditions;
+    conditions.hdr = [&hardware = parts.hardware] { return hardware.GetHDRType() != HDR_TYPE_NONE; };
+    conditions.srgb = [&hardware = parts.hardware] { return hardware.UsesSRGBCorrectBlending(); };
+    backend->dict_ = std::make_unique<MaterialDict>(parts.files, backend->shaders_->catalog(), std::move(conditions));
     // The immediate mode is the reference: it loads on the calling thread. The queued modes stream.
     if (parts.mode != RenderMode::Immediate) backend->dict_->enableStreaming(G64CoreGet());
     static KeyValuesProxyBridge proxyBridge;   // stateless: builds each proxy's tree on demand

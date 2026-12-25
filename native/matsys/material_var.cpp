@@ -1,6 +1,7 @@
 #include "material_var.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,17 @@ std::atomic<int> g_notATextureWarnings{0};
 // Counts a warning against the limit; false once the limit is reached.
 bool underWarningLimit(std::atomic<int>& count) {
     return count.load(std::memory_order_relaxed) < kMaxTextureWarnings && count.fetch_add(1, std::memory_order_relaxed) < kMaxTextureWarnings;
+}
+
+// Stock's GammaToLinear (0x6A5E0): a table of 256 steps, and from 0.95 on plain white.
+float gammaToLinear(float gamma) {
+    static const std::array<float, 256> table = [] {
+        std::array<float, 256> made{};
+        for (size_t i = 0; i < made.size(); ++i) made[i] = static_cast<float>(std::pow(static_cast<double>(i) / 255.0, 2.2));
+        return made;
+    }();
+    if (!(gamma >= 0.0f)) return 0.0f;
+    return gamma >= 0.95f ? 1.0f : table[static_cast<size_t>(std::lrint(gamma * 255.0f))];
 }
 
 bool isBlank(char c) { return c == ' ' || c == '\t'; }
@@ -334,8 +346,18 @@ void MaterialVar::SetVecValue(const float* values, int count) {
     changed();
 }
 
+// Stock 0x268F0: a scalar goes into every component, and each is taken from gamma space to linear.
 void MaterialVar::GetLinearVecValue(float* values, int count) const {
-    GetVecValueInternalCopy(values, count);
+    for (int i = 0; i < count; ++i) {
+        switch (type()) {
+            case MATERIAL_VAR_TYPE_FLOAT: values[i] = gammaToLinear(m_VecVal[0]); break;
+            case MATERIAL_VAR_TYPE_VECTOR: values[i] = i < kVecComponents ? gammaToLinear(m_VecVal[i]) : 0.0f; break;
+            case MATERIAL_VAR_TYPE_INT: values[i] = gammaToLinear(static_cast<float>(m_intVal)); break;
+            case MATERIAL_VAR_TYPE_MATRIX:
+            case MATERIAL_VAR_TYPE_UNDEFINED: values[i] = 0.0f; break;
+            default: return;   // stock warns and leaves the caller's values
+        }
+    }
 }
 
 void MaterialVar::GetVecValueInternalCopy(float* values, int count) const {

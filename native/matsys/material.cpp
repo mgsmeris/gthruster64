@@ -86,6 +86,9 @@ bool conditionRejects(std::string_view condition, const MaterialConditions& cfg)
     else if (equalsNoCase(condition, "GPU<2")) reject = cfg.gpuLevel > 1;
     else if (equalsNoCase(condition, "GPU<3")) reject = cfg.gpuLevel > 2;
     else if (equalsNoCase(condition, "GPU<1")) reject = cfg.gpuLevel > 0;
+    else if (equalsNoCase(condition, "hdr")) reject = !cfg.hdr || !cfg.hdr();
+    else if (equalsNoCase(condition, "ldr")) reject = cfg.hdr && cfg.hdr();
+    else if (equalsNoCase(condition, "srgb") || equalsNoCase(condition, "srgb_pc")) reject = !cfg.srgb || !cfg.srgb();
     else reject = true;   // the console and CSM tokens, and the unrecognised ones
     return negate != reject;
 }
@@ -312,7 +315,8 @@ bool Material::buildVars() {
             const VmtNode& node = source_->node(child);
             std::string_view key = node.key;
             const size_t question = key.rfind('?');
-            if (question != std::string_view::npos && question != 0) {
+            const bool conditional = question != std::string_view::npos && question != 0;
+            if (conditional) {
                 if (conditionRejects(key.substr(0, question), dict_.conditions())) continue;
             }
             if (question != std::string_view::npos) key.remove_prefix(question + 1);
@@ -340,7 +344,9 @@ bool Material::buildVars() {
             for (size_t i = 0; i < vars_.size(); ++i)
                 if (vars_[i]->m_nameSymbol == symbol) { index = i; break; }
             if (index < vars_.size()) {
-                if (index < definedByFile.size() && definedByFile[index]) {
+                // A conditional key replaces the plain one of a shader parameter ("$fogcolor", then "srgb?$fogcolor"; stock 0x10CDA).
+                const bool replaces = conditional && index < def->params.size();
+                if (index < definedByFile.size() && definedByFile[index] && !replaces) {
                     Warn("Error! Variable \"%s\" is multiply defined in material \"%s\"!\n", var->GetName(), name_.c_str());
                     continue;
                 }
@@ -350,6 +356,7 @@ bool Material::buildVars() {
             } else if (vars_.size() >= kMaxVars) {
                 Warn("%s got too many parameters! %zu\n", name_.c_str(), vars_.size() + 1);
             } else {
+                definedByFile[vars_.size()] = 1;
                 addVar(std::move(var));
             }
         }

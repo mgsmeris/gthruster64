@@ -9,6 +9,7 @@
 // since with streaming the object is handed out before the file is: the calls stock forwards check subRectPage().
 #pragma once
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -39,6 +40,8 @@ class VarBlockPool;
 struct MaterialConditions {
     int gpuLevel = 3;
     bool lowFill = false;
+    // Asked for each key, since the HDR mode can change: HDR is on, the hardware blends in linear light. Unset: no.
+    std::function<bool()> hdr, srgb;
 };
 
 // The shader names the stock loader rewrites before looking a shader up (RVA 0x1F570, FUN_18000f570).

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <utility>
 
 #include "diag.h"
 
@@ -35,7 +36,7 @@ NormalizedName keyOf(const std::string& name, bool manual) {
 }   // namespace
 
 MaterialDict::MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, MaterialConditions conditions)
-    : files_(files), shaders_(shaders), conditions_(conditions), loader_(std::make_unique<MaterialLoader>(nullptr)) {
+    : files_(files), shaders_(shaders), conditions_(std::move(conditions)), loader_(std::make_unique<MaterialLoader>(nullptr)) {
     hidden_ = std::make_unique<Material>(*this, kHiddenMaterialName, kErrorGroup, true);
     auto hiddenDoc = std::make_unique<VmtDoc>();
     hiddenDoc->parseOwned(std::vector<char>(kHiddenMaterialVmt, kHiddenMaterialVmt + sizeof(kHiddenMaterialVmt) - 1));

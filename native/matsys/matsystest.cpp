@@ -263,8 +263,13 @@ void testVars() {
     CHECK(slot<const float* (*)(void*)>(v, 29)(v) == v->m_VecVal);
     CHECK(slot<float (*)(void*)>(v, 27)(v) == 1.0f && slot<int (*)(void*)>(v, 26)(v) == 1);
     float copy[4];
-    slot<void (*)(void*, float*, int)>(v, 13)(v, copy, 3);
+    slot<void (*)(void*, float*, int)>(v, 28)(v, copy, 3);
     CHECK(copy[2] == 3.0f);
+    const float tint[3] = {0.5f, 0.0f, 0.96f};
+    slot<void (*)(void*, const float*, int)>(v, 12)(v, tint, 3);
+    slot<void (*)(void*, float*, int)>(v, 13)(v, copy, 3);
+    CHECK(std::fabs(copy[0] - 0.21952f) < 1e-5f && copy[1] == 0.0f && copy[2] == 1.0f);   // from gamma to linear
+    slot<void (*)(void*, const float*, int)>(v, 12)(v, three, 3);
     CHECK(std::strcmp(v->GetStringValue(), "[ 1.000000 2.000000 3.000000 ]") == 0);
     slot<void (*)(void*, float, int)>(v, 25)(v, 9.0f, 3);
     CHECK(v->vectorComponents() == 4 && v->m_VecVal[3] == 9.0f);
@@ -339,8 +344,11 @@ void testMaterials() {
     files.files["materials/dup.vmt"] = "\"UnlitGeneric\" { \"$alpha\" 1 \"$alpha\" 2 \"$ignorez\" 1 \"$ignorez\" 0 }";
     files.files["materials/oddshader.vmt"] = "\"nosuchshader\" { \"$alpha\" 1 }";
     files.files["materials/aliased.vmt"] = "\"sdk_unlitgeneric\" { \"$alpha\" 1 }";
+    files.files["materials/water.vmt"] = "\"UnlitGeneric\" { \"$alpha\" 1 \"srgb?$alpha\" 2 \"$detail\" \"d\" \"!srgb?$detail\" \"e\" \"hdr?$basetexture\" \"h\" \"$own\" 1 \"srgb?$own\" 2 }";
     MapShaderCatalog catalog = makeCatalog();
-    MaterialDict dict(files, catalog);
+    MaterialConditions conditions;
+    conditions.srgb = [] { return true; };
+    MaterialDict dict(files, catalog, conditions);
 
     CHECK(dict.errorMaterial() && dict.errorMaterial()->IsErrorMaterial() && dict.count() == 1);
     Material* wall = dict.find("Brick\\Wall.VMT", "World textures", true);
@@ -357,6 +365,11 @@ void testMaterials() {
     CHECK(!wall->FindVar("$detail", &found)->IsDefined() && found);          // rejected by gpu>=9, so undefined
     CHECK(wall->FindVar("$basetexture2", &found)->IsDefined() && found);     // accepted by gpu>=1, a var of its own
     CHECK(wall->FindVar("$extra", &found)->m_intVal == 4 && found);
+    Material* water = dict.find("water", "x", true);
+    CHECK(water->FindVar("$alpha", &found)->m_intVal == 2);                  // a conditional key replaces a shader parameter's plain one
+    CHECK(std::strcmp(water->FindVar("$detail", &found)->GetStringValue(), "d") == 0);
+    CHECK(!water->FindVar("$basetexture", &found)->IsDefined());             // no HDR
+    CHECK(water->FindVar("$own", &found)->m_intVal == 1);                    // but not one of the file's own vars
     wall->FindVar("$nonexistent", &found, false);
     CHECK(!found);
     CHECK(wall->GetMaterialVarFlag(1u << 15) && !wall->GetMaterialVarFlag(1u << 13));
