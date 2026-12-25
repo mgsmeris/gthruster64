@@ -43,6 +43,14 @@ bool TextureFront::IsNormalMap() const { return !failed() && (props().flags & Vt
 unsigned int TextureFront::GetFlags() const { return failed() ? 0 : props().flags; }
 ImageFormat TextureFront::GetImageFormat() const { return failed() ? ImageFormat::Bgra8888 : props().format; }
 
+void TextureFront::reflectivity(float& r, float& g, float& b) const {
+    constexpr float kFailedReflectivity = 0.5f;
+    const float* value = props().reflectivity;
+    r = failed() ? kFailedReflectivity : value[0];
+    g = failed() ? kFailedReflectivity : value[1];
+    b = failed() ? kFailedReflectivity : value[2];
+}
+
 // Stock: the flags word has one of the two alpha bits (0x3000).
 bool TextureFront::IsTranslucent() const { return !failed() && (props().flags & kAlphaFlags) != 0; }
 

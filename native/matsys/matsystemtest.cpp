@@ -781,6 +781,18 @@ int main(int argc, char** argv) {
         g64ms::IMaterial* water = system->FindMaterial("gm_construct/water_13", "World textures", true, nullptr);
         check(water->GetMappingWidth() == 256 && water->GetMappingHeight() == 256, "water is sized by its normal map",
               std::to_string(water->GetMappingWidth()) + "x" + std::to_string(water->GetMappingHeight()));
+        // The engine's bounced light: the reflectivity in the header of brickfloor001a.vtf; water has no base texture.
+        g64ms::IMaterial* brick = system->FindMaterial("brick/brickfloor001a", "World textures", true, nullptr);
+        g64ms::MaterialVec3 bounced{}, still{};
+        brick->GetReflectivity(bounced);
+        water->GetReflectivity(still);
+        check(equalish(bounced.x, 0.226825f) && equalish(bounced.y, 0.151386f) && equalish(bounced.z, 0.102257f), "a material reflects as its base texture",
+              std::to_string(bounced.x) + " " + std::to_string(bounced.y) + " " + std::to_string(bounced.z));
+        check(equalish(still.x, 0.2f) && equalish(still.y, 0.2f) && equalish(still.z, 0.2f), "a material without a base texture reflects a fifth");
+        float sample[3] = {};
+        brick->GetLowResColorSample(0.3f, 0.6f, sample);
+        check(sample[0] > sample[2] && sample[0] < 1.0f && sample[2] > 0.0f, "the low resolution sample is the brick's",
+              std::to_string(sample[0]) + " " + std::to_string(sample[1]) + " " + std::to_string(sample[2]));
         g64ms::IMaterial* shot = system->FindMaterial("decals/concrete/shot1_subrect", "Decal textures", true, nullptr);
         bool found = false;
         g64ms::IMaterialVar* decalScale = shot->FindVar("$decalscale", &found, false);

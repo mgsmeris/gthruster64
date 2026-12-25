@@ -56,6 +56,8 @@ public:
     unsigned int GetFlags() const override;
     void ForceLODOverride(int lodsUpOrDown) override;
     bool SaveToFile(const char* fileName) override;
+    // The file's; stock (0x3E53E) gives a file that failed 0.5, and textures without a file have none.
+    void reflectivity(float& r, float& g, float& b) const;
 
     void textureDestroyed() override;
 

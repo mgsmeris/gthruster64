@@ -78,6 +78,7 @@ private:
     // TextureFallbacks
     ITexture* localCubemap() override { return GetLocalCubemap(); }
     ITexture* errorTexture() override { return errorTexture_; }
+    void reflectivity(ITexture* texture, float& r, float& g, float& b) override;
 
     void registerConsole();
     void unregisterConsole();

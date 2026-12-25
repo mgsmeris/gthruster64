@@ -285,7 +285,7 @@ private:
     bool flag2(uint32_t bit) const;
     // The texture the material is sized and animated by (stock 0xE230): the first of $basetexture, $envmapmask, $bumpmap, $dudvmap
     // and $normalmap that holds one, else the error texture. Null while there is no device.
-    g64tex::gmod::ITexture* representativeTexture();
+    g64tex::gmod::ITexture* representativeTexture() const;
     void setFlags(uint32_t flags);
     bool buildVars();
     // The vars and the rectangle of a sub-rectangle .vmt, and its page (stock CMaterialSubRect::SetupMaterialVars, 0x15650,

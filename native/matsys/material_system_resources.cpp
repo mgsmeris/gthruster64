@@ -13,6 +13,7 @@
 #include "diag.h"
 #include "draw_run.h"
 #include "key_values_bridge.h"
+#include "render/textures/gmod_texture.h"
 #include "render_context.h"
 
 namespace g64ms {
@@ -492,6 +493,11 @@ int MaterialSystem::GetLightmapHeight(int lightmap) const {
     int width = 0, height = 0;
     if (lightmaps_) lightmaps_->pageSize(lightmap, width, height);
     return height;
+}
+
+void MaterialSystem::reflectivity(ITexture* texture, float& r, float& g, float& b) {
+    const auto* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+    if (front) front->reflectivity(r, g, b);
 }
 
 ITexture* MaterialSystem::GetLocalCubemap() {

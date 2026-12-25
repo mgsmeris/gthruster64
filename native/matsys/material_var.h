@@ -23,6 +23,8 @@ class TextureFallbacks {
 public:
     virtual ITexture* localCubemap() = 0;
     virtual ITexture* errorTexture() = 0;
+    // What the texture reflects on average: the colour in its file's header.
+    virtual void reflectivity(ITexture* texture, float& r, float& g, float& b) = 0;
 
 protected:
     ~TextureFallbacks() = default;
@@ -58,10 +60,12 @@ public:
     void assignValue(const MaterialVar& source);
 
     ITexture* GetTextureValue() override;
-    // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
-    // kLocalCubemapTexture for "env_cubemap".
     // The error texture, null while the material system has no device.
     static ITexture* ErrorTexture();
+    // False, with nothing written, unless the var holds a texture and the material system has its device.
+    bool textureReflectivity(float& r, float& g, float& b) const;
+    // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
+    // kLocalCubemapTexture for "env_cubemap".
     ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
     const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }

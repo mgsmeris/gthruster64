@@ -545,7 +545,11 @@ void Material::GetMaterialScale(float* scale) {
 
 void Material::GetLowResColorSample(float s, float t, float* color) const {
     if (Material* page = subRectPage()) return page->GetLowResColorSample(s, t, color);
-    color[0] = color[1] = color[2] = 0.0f;
+    settle();
+    const g64tex::gmod::ITexture* texture = precached_ ? representativeTexture() : nullptr;
+    if (texture) return texture->GetLowResColorSample(s, t, color);
+    color[0] = color[1] = 255.0f;   // stock's answer without a texture (0xE710)
+    color[2] = 0.0f;
 }
 
 // A sub-rectangle answers with its page's var first and its own second (stock 0x15330); the complaint is its own.
@@ -755,7 +759,7 @@ void Material::Precache() {
     load();
 }
 
-g64tex::gmod::ITexture* Material::representativeTexture() {
+g64tex::gmod::ITexture* Material::representativeTexture() const {
     ITexture* texture = nullptr;
     for (const char* name : {"$basetexture", "$envmapmask", "$bumpmap", "$dudvmap", "$normalmap"}) {
         const MaterialVar* var = findOwnVar(name);
@@ -849,7 +853,10 @@ bool Material::NeedsSoftwareSkinning() {
 }
 void Material::GetReflectivity(MaterialVec3& reflectivity) {
     if (Material* page = subRectPage()) return page->GetReflectivity(reflectivity);
+    Precache();
+    // Stock's (0xE230): the base texture's, and no other's. The engine lights models with what the world around them reflects.
     reflectivity = {0.2f, 0.2f, 0.2f};
+    if (const MaterialVar* base = findOwnVar("$basetexture")) base->textureReflectivity(reflectivity.x, reflectivity.y, reflectivity.z);
 }
 bool Material::IsTwoSided() {
     completeVars();
