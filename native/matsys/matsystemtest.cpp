@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -568,6 +569,13 @@ int main(int argc, char** argv) {
         check(culled->IsTwoSided(), "IsTwoSided reads the flag of an uncached material");
         system->UncacheAllMaterials();
         check(culled->IsAlphaTested(), "and IsAlphaTested");
+        // Stock's IsTranslucent (0x10070) loads the material first as well: its answer without the shader's state would be no.
+        g64ms::IMaterial* glass = system->FindMaterial("models/props_c17/frostedglass_01a", "Model textures", true, nullptr);
+        system->UncacheAllMaterials();
+        const auto askedAt = std::chrono::steady_clock::now();
+        const bool translucent = glass->IsTranslucent();
+        const double firstMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - askedAt).count();
+        check(!glass->IsErrorMaterial() && translucent, "and IsTranslucent loads the material before it answers", std::to_string(firstMs) + " ms");
         system->CacheUsedMaterials();
     }
 
