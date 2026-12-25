@@ -215,6 +215,15 @@ int main()
               "update: the user's values stay", ReadOptionValue(user, "gfx_view_distance"));
         Check(ReadOptionValue(user, "gfx_render_scale") == "100" && ReadOptionValue(user, "shaderapi_d3d12") == "1",
               "update: a new option keeps the shipped value", ReadOptionValue(user, "gfx_render_scale"));
+        // the file of an older release still names a switch that was removed since
+        WriteAll(user, "# removed_switch: gone\nremoved_switch=1\nlua_vm=1\n");
+        MergeOptions(package, user);
+        const auto states = FeatureStates(ReadOptions(user));
+        bool vmOn = false;
+        for (auto& o : states) if (o.key == "lua_vm") vmOn = o.on;
+        WriteOptions(user, SettingsToSave(states));
+        Check(vmOn && states.size() == Features().size() && ReadOptionValue(user, "lua_vm") == "1",
+              "update: a switch that no longer exists is no trouble", ReadOptionValue(user, "lua_vm"));
     }
 
     // ---- every switch in the shipped file can be turned off from Settings: it is on the screen,
