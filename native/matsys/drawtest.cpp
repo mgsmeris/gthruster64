@@ -572,6 +572,14 @@ int main(int argc, char** argv) {
               "a loaded texture follows the game's filtering mode");
         textures.release(wall);
 
+        g64ms::ITexture* grass = textures.load("gm_construct/grass1", "World textures", 0);   // it has the anisotropic flag
+        check(stack->settle(60000), "a ground texture loaded");
+        api->SetAnisotropicLevel(1);
+        D3D12_SAMPLER_DESC sampler = {};
+        check(Sa12SamplerOf(textures.apiHandle(grass, 0, 0), &sampler) && sampler.Filter == D3D12_FILTER_ANISOTROPIC && sampler.MaxAnisotropy == 4,
+              "a texture with the anisotropic flag is filtered four times without a filtering mode");
+        textures.release(grass);
+
         g64ms::RenderTargetRequest request;
         request.width = request.height = 64;
         g64ms::ITexture* target = stack->createRenderTarget("_rt_drawtest_fresh", "RenderTargets", request);

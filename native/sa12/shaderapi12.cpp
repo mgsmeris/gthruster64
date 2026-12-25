@@ -2659,7 +2659,13 @@ public:
     void SetLinearToGammaConversionTextures(ShaderAPITextureHandle_t, ShaderAPITextureHandle_t) override {}
     float GammaToLinear_HardwareSpecific(float g) const override { return powf(g, 2.2f); }
     float LinearToGamma_HardwareSpecific(float l) const override { return powf(l, 1.0f / 2.2f); }
-    void SetAnisotropicLevel(int n) override { if (n != anisotropy) { anisotropy = (std::max)(1, (std::min)(n, 16)); texVersion++; } }
+    // Without a level of the game's Filtering Mode, a texture with the anisotropic flag is still filtered: stock takes a quarter of the
+    // card's maximum then, 2 to 8 (0x1D8C0).
+    void SetAnisotropicLevel(int n) override
+    {
+        if (n <= 1 || n > D3D12_MAX_MAXANISOTROPY) n = DefaultAnisotropy;
+        if (n != anisotropy) { anisotropy = n; texVersion++; }
+    }
     bool alphaToCoverage = false;
     void EnableAlphaToCoverage() override { alphaToCoverage = true; }
     void DisableAlphaToCoverage() override { alphaToCoverage = false; }
@@ -2823,7 +2829,8 @@ public:
     TextureSet texSet;
     Snapshot hashedSnap{};
     uint64_t snapHash = 0;
-    int anisotropy = 1;
+    static constexpr int DefaultAnisotropy = D3D12_MAX_MAXANISOTROPY / 4;
+    int anisotropy = DefaultAnisotropy;
     ShaderAPITextureHandle_t rtColor = SHADER_RENDERTARGET_BACKBUFFER, rtDepth = SHADER_RENDERTARGET_DEPTHBUFFER;
     ShaderAPITextureHandle_t rtExtra[3] = {};       // render targets 1-3
     bool IsTarget(ShaderAPITextureHandle_t h) const { return h == rtColor || h == rtDepth || (h > 0 && (h == rtExtra[0] || h == rtExtra[1] || h == rtExtra[2])); }
