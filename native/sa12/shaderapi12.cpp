@@ -1491,7 +1491,14 @@ public:
         device->pendingMode = true;
     }
     // per-frame work happens at Present; the first frame in a map waits for its pipelines here
-    void BeginFrame() override { if (device->render.source) s_warm.FrameStart(); }
+    void BeginFrame() override
+    {
+        // The shaders' time: the game's clock, read once a frame and kept as a float, as stock does (0x11599)
+        static const auto floatTime = reinterpret_cast<double (*)()>(GetProcAddress(GetModuleHandleW(L"tier0.dll"), "Plat_FloatTime"));
+        if (floatTime) frameTime = float(floatTime());
+        if (device->render.source) s_warm.FrameStart();
+    }
+    float frameTime = 0.0f;
     // IShaderDynamicAPI's own copy (the device's is a separate slot): the back buffer's size
     void GetBackBufferDimensions(int& w, int& h) const override { w = int(device->frame.width); h = int(device->frame.height); }
     // CShaderAPIDx8::SetDefaultState, run before each pass: texture transforms 0-3 to identity,
@@ -2547,7 +2554,7 @@ public:
     }
 
     // ---- small things: answered as the reference does on PC with shaders
-    double CurrentTime() const override { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return double(c.QuadPart) / double(f.QuadPart); }
+    double CurrentTime() const override { return frameTime; }
     void GetLightmapDimensions(int* w, int* h) override { if (IShaderUtil* u = Util()) u->GetLightmapDimensions(w, h); else { *w = *h = 1; } }
     ITexture* GetRenderTargetEx(int id) override { IShaderUtil* u = Util(); return u ? u->GetRenderTargetEx(id) : nullptr; }
     void GetCurrentColorCorrection(ShaderColorCorrectionInfo_t* i) override { if (IShaderUtil* u = Util()) u->GetCurrentColorCorrection(i); else memset(i, 0, sizeof *i); }
