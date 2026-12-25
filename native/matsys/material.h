@@ -218,7 +218,7 @@ public:
     VertexFormat_t GetVertexFormat() const override;                            // page
     bool HasProxy() const override;                                             // page
     // Whether somebody can tell how often and in which order the proxies run (MaterialProxySet::repeatable). Game thread.
-    bool countsProxies() const;
+    bool countsProxies();
     bool UsesEnvCubemap() override;                                             // page
     bool NeedsTangentSpace() override;                                          // page
     bool NeedsPowerOfTwoFrameBufferTexture(bool checkThisFrame = true) override;   // page

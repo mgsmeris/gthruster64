@@ -986,9 +986,12 @@ bool Material::HasProxy() const {
     return !proxies_.empty() || declaresProxies_;
 }
 
-bool Material::countsProxies() const {
+bool Material::countsProxies() {
     if (Material* page = subRectPage()) return page->countsProxies();
-    return proxiesBuilt_ ? !proxies_.repeatable() : HasProxy();
+    if (!HasProxy()) return false;
+    // A material that is never bound, as that of a skin no prop has, would else be one whose proxies nobody knows for as long as it lives.
+    if (!proxiesBuilt_ && !loadPending()) ensureProxies();
+    return !proxiesBuilt_ || !proxies_.repeatable();
 }
 
 bool Material::IsTranslucent() {

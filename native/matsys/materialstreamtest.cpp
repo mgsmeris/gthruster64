@@ -387,6 +387,17 @@ int main(int argc, char** argv) {
         run.ranByWaiter = dict.loader().stats().ranByWaiter;
         for (const std::string& name : names)
             if (Material* material = dict.find(name, "Other textures", false)) run.withProxies += material->HasProxy();
+        // Nobody makes a proxy here, so none can tell how often it runs: also of a material that is loaded and never bound.
+        Material* unbound = nullptr;
+        for (const std::string& path : paths) {
+            const std::string name = path.substr(10, path.size() - 14);
+            if (std::find(names.begin(), names.end(), name) != names.end()) continue;
+            unbound = dict.find(name, "Other textures", false);
+            if (unbound) unbound->Precache();
+            if (unbound && unbound->HasProxy()) break;
+        }
+        check(unbound && unbound->HasProxy() && !unbound->countsProxies(), "the proxies of a material that was never bound are known",
+              unbound ? unbound->GetName() : "no material");
         queued.finish();
         const LoaderStats loader = dict.loader().stats();
         std::printf("  %s: first frame %.1f ms on the game thread, %.1f ms until executed, %.1f ms until all %zu were ready (%d frames); %zu stand-ins in the first frame, %zu quads drawn first / %zu last; loader: %llu jobs, %llu by the scheduler, %llu taken over, %.1f ms of job time\n",
