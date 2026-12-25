@@ -130,6 +130,7 @@ Material::~Material() {
     dict_.loader().cancel(*ticket_);
     dropReplacement();
     if (page_) page_->DecrementReferenceCount();
+    releaseRepresentativeTexture();
     releasePublishedVars();
     closeBlockPool();
     if (renderState_)
@@ -248,7 +249,10 @@ void Material::load() {
     if (!readVars()) return;
     precached_ = precachedVars_;
     if (!precachedVars_ || renderState_ || page_) return;
-    if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
+    if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) {
+        runtime->initialiseMaterial(*this);
+        takeRepresentativeTexture();
+    }
 }
 
 MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
@@ -529,8 +533,10 @@ bool Material::IsUsingVertexID() const {   // [84] 0x10170: no Precache
 int Material::GetNumAnimationFrames() {   // [6] 0xE870: the representative texture's frames
     if (Material* page = subRectPage()) return page->GetNumAnimationFrames();
     Precache();
-    g64tex::gmod::ITexture* texture = representativeTexture();
-    return texture ? texture->GetNumAnimationFrames() : 1;
+    g64tex::gmod::ITexture* texture = sizeTexture_ ? sizeTexture_ : representativeTexture();
+    if (texture) return texture->GetNumAnimationFrames();
+    Warn("CMaterial::GetNumAnimationFrames:\nno representative texture for material %s\n", name_.c_str());
+    return 1;
 }
 
 void Material::setFlags(uint32_t flags) {
@@ -578,7 +584,7 @@ void Material::GetMaterialScale(float* scale) {
 void Material::GetLowResColorSample(float s, float t, float* color) const {
     if (Material* page = subRectPage()) return page->GetLowResColorSample(s, t, color);
     settle();
-    const g64tex::gmod::ITexture* texture = precached_ ? representativeTexture() : nullptr;
+    const g64tex::gmod::ITexture* texture = sizeTexture_ ? sizeTexture_ : precached_ ? representativeTexture() : nullptr;
     if (texture) return texture->GetLowResColorSample(s, t, color);
     color[0] = color[1] = 255.0f;   // stock's answer without a texture (0xE710)
     color[2] = 0.0f;
@@ -708,6 +714,7 @@ void Material::Uncache(bool preserveVars) {
     }
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     renderState_.reset();
+    releaseRepresentativeTexture();
     proxies_.release();
     proxiesBuilt_ = false;
     if (!preserveVars) {
@@ -727,7 +734,7 @@ void Material::buildReplacement(uint32_t generation) {
     auto built = std::make_unique<Material>(dict_, name_, textureGroup_, manual_);
     built->varOwner_ = this;
     built->source_ = source_;
-    built->shaderOverride_ = shaderOverride_;
+    std::copy(reflectivity_, reflectivity_ + 3, built->reflectivity_);
     built->load();
     replacement_ = std::move(built);
     replacementGeneration_ = generation;
@@ -749,6 +756,10 @@ bool Material::adoptReplacement(uint32_t generation) {
     std::swap(declaresProxies_, other.declaresProxies_);
     std::swap(precached_, other.precached_);
     std::swap(precachedVars_, other.precachedVars_);
+    std::swap(sizeTexture_, other.sizeTexture_);
+    std::swap(mappingWidth_, other.mappingWidth_);
+    std::swap(mappingHeight_, other.mappingHeight_);
+    std::swap(reflectivity_, other.reflectivity_);
     // The proxies hold the old vars: they stay with them, and the next bind makes new ones.
     proxies_.swap(other.proxies_);
     proxiesBuilt_ = false;
@@ -804,10 +815,27 @@ g64tex::gmod::ITexture* Material::representativeTexture() const {
     return reinterpret_cast<g64tex::gmod::ITexture*>(texture);
 }
 
+void Material::takeRepresentativeTexture() {
+    g64tex::gmod::ITexture* texture = representativeTexture();
+    if (texture) texture->IncrementReferenceCount();
+    releaseRepresentativeTexture();
+    if (const MaterialVar* base = commonVar(kBaseTextureVar)) base->textureReflectivity(reflectivity_[0], reflectivity_[1], reflectivity_[2]);
+    if (!texture) return;   // no error texture yet: asked for at every call until there is one
+    sizeTexture_ = texture;
+    mappingWidth_ = static_cast<uint16_t>(texture->GetMappingWidth());
+    mappingHeight_ = static_cast<uint16_t>(texture->GetMappingHeight());
+}
+
+void Material::releaseRepresentativeTexture() {
+    if (sizeTexture_) sizeTexture_->DecrementReferenceCount();
+    sizeTexture_ = nullptr;
+}
+
 int Material::mappingSize(bool height) {
     constexpr int kNoTextureSize = 64;
     Precache();
     if (page_) return static_cast<int>(rectSize_[height ? 1 : 0]);   // stock truncates the float (cvttss2si)
+    if (sizeTexture_) return height ? mappingHeight_ : mappingWidth_;
     g64tex::gmod::ITexture* texture = representativeTexture();
     if (!texture) return kNoTextureSize;
     return height ? texture->GetMappingHeight() : texture->GetMappingWidth();
@@ -887,7 +915,8 @@ void Material::GetReflectivity(MaterialVec3& reflectivity) {
     if (Material* page = subRectPage()) return page->GetReflectivity(reflectivity);
     Precache();
     // Stock's (0xE230): the base texture's, and no other's. The engine lights models with what the world around them reflects.
-    reflectivity = {0.2f, 0.2f, 0.2f};
+    reflectivity = {reflectivity_[0], reflectivity_[1], reflectivity_[2]};
+    if (sizeTexture_) return;
     if (const MaterialVar* base = commonVar(kBaseTextureVar)) base->textureReflectivity(reflectivity.x, reflectivity.y, reflectivity.z);
 }
 bool Material::IsTwoSided() {

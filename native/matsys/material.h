@@ -302,6 +302,10 @@ private:
     // The texture the material is sized and animated by (stock 0xE230): the first of $basetexture, $envmapmask, $bumpmap, $dudvmap
     // and $normalmap that holds one, else the error texture. Null while there is no device.
     g64tex::gmod::ITexture* representativeTexture() const;
+    // Fixes what the material answers about its size, its frames and its reflectivity, once the shader has loaded the textures (stock's
+    // Precache, 0x10EE0): a texture set on a variable later changes none of it before the material is precached again.
+    void takeRepresentativeTexture();
+    void releaseRepresentativeTexture();
     void setFlags(uint32_t flags);
     bool buildVars();
     // The vars and the rectangle of a sub-rectangle .vmt, and its page (stock CMaterialSubRect::SetupMaterialVars, 0x15650,
@@ -359,6 +363,10 @@ private:
     float pageOffset_[2] = {0.0f, 0.0f};
     float pageScale_[2] = {1.0f, 1.0f};
     float rectSize_[2] = {0.0f, 0.0f};
+    // takeRepresentativeTexture's. The reflectivity stays from one precache to the next while $basetexture holds no texture.
+    g64tex::gmod::ITexture* sizeTexture_ = nullptr;   // one reference held
+    uint16_t mappingWidth_ = 0, mappingHeight_ = 0;
+    float reflectivity_[3] = {0.2f, 0.2f, 0.2f};
     int enumerationId_ = 0;
     int minLightmapPage_ = 0;
     int maxLightmapPage_ = 0;
