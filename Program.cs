@@ -33,13 +33,22 @@ gthruster64 - external frame profiler for Garry's Mod (ETW, no game memory acces
       Side-by-side table of two benchmarks with deltas, % change and the
       better run per metric.
 
-  gthruster64 companion --pid N
+  gthruster64 report [SESSION] [OTHER]
+      What a recorded session of play says: how smooth it ran, what limited the
+      frames, where the time went, why the slow ones were slow, what would help
+      most. SESSION is a file or part of its name in the sessions folder; without
+      one the newest. Writes NAME.html and NAME.txt beside it. Two sessions are
+      compared. The game records every session by itself (session_recording=1 in
+      gthruster-options.txt), and the report is written when the game ends.
+
+  gthruster64 companion --pid N [--no-overlay]
       What the launcher starts with every game start: the overlay from the
       module's telemetry, and the profiler: F10 in game starts and stops a
       recording that writes captures\NAME.bench.json, NAME.frames.csv and the
       full report NAME.html (frame times, telemetry stages, the game and render
       threads' hottest functions, sampled inside the game: no admin needed).
-      Exits with the game. Adds the ETW CPU breakdown only when already elevated.
+      Exits with the game, after writing the reports of its sessions; with
+      --no-overlay it does only that. Adds the ETW CPU breakdown only when already elevated.
 
   gthruster64 stress [--map NAME] [--passes N] [--modes stock,addon] [--quick] [--profile]
       Scripted benchmark: loads the map in single player, flies over it and adds
@@ -97,7 +106,11 @@ Captures are written to .\captures\ by default.
                     if (opts.Positional.Count < 2) { Console.WriteLine(Usage); return 1; }
                     return Bench.Compare(opts.Positional[0], opts.Positional[1]);
                 case "companion":
-                    return Companion.Run((int)opts.Double("pid", 0));
+                    return Companion.Run((int)opts.Double("pid", 0), overlay: opts.Get("no-overlay") == null);
+                case "report":
+                    return SessionReport.Run(opts.Positional);
+                case "selftest-session":    // [known.g64s of sessiontest.exe]
+                    return SessionSelfTest.Run(opts.Positional.FirstOrDefault());
                 case "fake-telemetry": // debug: synthetic telemetry and a stand-in game window for companion --pid
                     return FakeTelemetry.Run(opts.Seconds(0));
                 case "selftest-telemetry":

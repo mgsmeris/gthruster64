@@ -268,11 +268,12 @@ sealed class TelemetryMonitor : IDisposable
 /// <summary>
 /// gthruster64 companion --pid N: started by the launcher with every game start. Shows the
 /// overlay from the module's telemetry (plus the ETW CPU breakdown only when already elevated;
-/// it never asks for elevation), runs F10 benchmarks, and exits when the game exits.
+/// it never asks for elevation), runs F10 benchmarks, and when the game exits writes the reports of
+/// its recorded sessions and exits too.
 /// </summary>
 static class Companion
 {
-    public static int Run(int pid)
+    public static int Run(int pid, bool overlay)
     {
         if (pid <= 0) { Console.Error.WriteLine("companion: --pid N is required"); return 1; }
         using var once = new Mutex(true, $"Local\\GThruster64Companion.{pid}", out bool first);
@@ -280,7 +281,21 @@ static class Companion
         Process game;
         try { game = Process.GetProcessById(pid); }
         catch { return 2; }
+        var started = DateTime.UtcNow;
+        if (overlay) RunOverlay(pid, game);
+        else WaitForExit(pid, game);
+        SessionReport.WriteNew(started);
+        return 0;
+    }
 
+    static void WaitForExit(int pid, Process game)
+    {
+        try { game.WaitForExit(); }
+        catch { while (Bench.ProcessAlive(pid)) Thread.Sleep(1000); }
+    }
+
+    static void RunOverlay(int pid, Process game)
+    {
         Live.GamePid = pid;
         Live.Status = "";
         LiveMonitor etw = null;
@@ -291,11 +306,9 @@ static class Companion
         }
         using var monitor = new TelemetryMonitor(pid, hotkey: true);
         OverlayForm.Launch(out var form);
-        try { game.WaitForExit(); }
-        catch { while (Bench.ProcessAlive(pid)) Thread.Sleep(1000); }
+        WaitForExit(pid, game);
         form()?.CloseFromAnyThread();
         etw?.Dispose();
-        return 0;
     }
 }
 

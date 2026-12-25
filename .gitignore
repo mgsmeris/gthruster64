@@ -1,5 +1,6 @@
 # Profiler traces
 captures/
+sessions/
 
 # Build output
 bin/

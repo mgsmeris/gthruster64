@@ -1,0 +1,130 @@
+using System.Buffers.Binary;
+using System.Text;
+
+namespace GThruster64;
+
+/// <summary>
+/// gthruster64 selftest-session [known.g64s]: the reader and the report against made-up sessions with known answers and,
+/// when given, the file the module's own test wrote (native/session/sessiontest.cpp). Ends with PASS or FAIL (exit code 0 / 1).
+/// </summary>
+static class SessionSelfTest
+{
+    static int fails;
+    static void Check(bool ok, string what, string detail = "")
+    {
+        Console.WriteLine($"  {(ok ? "PASS" : "FAIL")}  {what}{(detail.Length > 0 ? ": " + detail : "")}");
+        if (!ok) fails++;
+    }
+    static bool Near(double a, double b, double share = 0.01) => Math.Abs(a - b) <= Math.Max(1e-6, Math.Abs(b) * share);
+
+    /// <summary>Writes the format of native/session/format.h, unpacked.</summary>
+    sealed class Writer
+    {
+        readonly MemoryStream file = new();
+        public Writer()
+        {
+            U32(file, 0x53343647); U32(file, 1);
+            file.Write(BitConverter.GetBytes(DateTime.UtcNow.ToFileTimeUtc()));
+        }
+        public static void U16(Stream s, int v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16LittleEndian(b, (ushort)v); s.Write(b); }
+        public static void U32(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(b, v); s.Write(b); }
+        public static void Text(Stream s, string t) { var b = Encoding.UTF8.GetBytes(t); U16(s, b.Length); s.Write(b); }
+        public void Block(int type, Action<Stream> content)
+        {
+            var payload = new MemoryStream();
+            content(payload);
+            var bytes = payload.ToArray();
+            uint sum = 2166136261;
+            foreach (byte b in bytes) sum = (sum ^ b) * 16777619;
+            U32(file, 0x42343647); U16(file, type); U16(file, 0); U32(file, (uint)bytes.Length); U32(file, (uint)bytes.Length); U32(file, sum);
+            file.Write(bytes);
+        }
+        public void Table(byte table, string[] columns, List<uint[]> rows)
+        {
+            Block(2, s => { s.WriteByte(table); U16(s, columns.Length); foreach (var c in columns) { Text(s, c); s.WriteByte(0); } });
+            Block(3, s =>
+            {
+                s.WriteByte(table); U32(s, (uint)rows.Count);
+                for (int c = 0; c < columns.Length; c++)
+                    for (int shift = 0; shift < 32; shift += 8)
+                        foreach (var r in rows) s.WriteByte((byte)(r[c] >> shift));
+            });
+        }
+        public byte[] Bytes => file.ToArray();
+    }
+
+    static uint T(double ms) => (uint)Math.Round(ms * SessionFile.TimeUnitsPerMs);
+
+    /// <summary>Equal frames: what the game thread waits, and the render frame beside each.</summary>
+    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, uint slowRow = uint.MaxValue)
+    {
+        var w = new Writer();
+        w.Block(1, s => s.Write(Encoding.UTF8.GetBytes("map=gm_made_up\nversion=test\n")));
+        var rows = new List<uint[]>();
+        var presents = new List<uint[]>();
+        double end = 0;
+        for (uint i = 0; i < frames; i++)
+        {
+            end += ms;
+            uint at = (uint)Math.Round(end * 100);
+            rows.Add(new[] { i + 1, at, (uint)flags, T(ms), T(unnamed), T(waitRender), T(limiter), T(hooks) });
+            presents.Add(new[] { at, i, i + 1, i + 1, T(gpu), T(ms), T(renderWait), T(Math.Max(0, ms - renderWait)) });
+        }
+        w.Table(1, new[] { "number", "end", "flags", "frame", "unnamed", "wait_render", "wait_limiter", "lua_hooks" }, rows);
+        w.Table(2, new[] { "end", "queue_frame", "number", "gpu_present", "gpu", "wall", "gpu_wait", "draw" }, presents);
+        w.Block(12, _ => { });
+        return new SessionAnalysis(SessionFile.Read(w.Bytes, "made-up.g64s"));
+    }
+    static bool AllLimitedBy(SessionAnalysis a, SessionAnalysis.Limit limit) => a.LimitShare[(int)limit] > 0.99;
+
+    public static int Run(string known)
+    {
+        fails = 0;
+        const SessionFile.FrameFlags Usual = SessionFile.FrameFlags.LimiterSeen | SessionFile.FrameFlags.QueueKnown;
+        var game = Uniform(1000, 10, waitRender: 0.1, limiter: 0, renderWait: 0, gpu: 4, Usual, hooks: 6);
+        Check(AllLimitedBy(game, SessionAnalysis.Limit.GameThread), "no waits: the game thread limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 0.2, 5, Usual), SessionAnalysis.Limit.RenderThread), "the game waits for a render thread that never waits: the render thread limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 4, 9.5, Usual), SessionAnalysis.Limit.Gpu), "the render thread waits for a busy graphics card: the graphics card limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 6, 3, Usual), SessionAnalysis.Limit.Present), "the render thread waits, the graphics card is idle: the display limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 0.1, 5, 6, 3, Usual), SessionAnalysis.Limit.Limiter), "the frame limiter's wait is the longest: the limiter limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 4, 9.5, Usual | SessionFile.FrameFlags.NoStages), SessionAnalysis.Limit.Unknown), "without stages nothing is claimed");
+        Check(AllLimitedBy(Uniform(1000, 10, 0, 0, 0, 3, SessionFile.FrameFlags.QueueKnown, unnamed: 8), SessionAnalysis.Limit.Unknown), "mostly unnamed time without the limiter's own scope: nothing is claimed");
+        var loading = Uniform(1000, 10, 0, 0, 0, 3, Usual | SessionFile.FrameFlags.Loading);
+        Check(loading.Play.Count == 0 && Near(loading.LoadingSeconds, 10) && SessionReport.Text(loading).Contains("No frames of play"), "loading is not play");
+        Check(Near(game.Average, 10) && Near(game.Low1, 100) && Near(game.PlaySeconds, 10), "average, lows and time");
+        Check(!game.Advices.Any(x => x.Name == "Lua hooks and timers"), "the render thread works as long as the game thread: less Lua gains nothing and is not advised");
+        // the same game with a render thread that is done after 4 ms
+        var free = Uniform(1000, 10, 0.1, 0, 6, 4, Usual, hooks: 7);
+        Check(free.Advices.Count > 0 && free.Advices[0].Name == "Lua hooks and timers" && Near(free.Advices[0].GainMs, 5.9, 0.02), "a gain ends where the next part limits",
+            free.Advices.Count > 0 ? $"{free.Advices[0].Name} {free.Advices[0].GainMs:F2} ms" : "");
+        Check(!Uniform(1000, 10, 0, 6, 6, 3, Usual, hooks: 3).Advices.Any(x => x.GainMs > 0), "under the frame limiter nothing gains");
+        var compared = SessionReport.CompareText(game, Uniform(1000, 5, 0.1, 0, 0, 4, Usual, hooks: 3));
+        Check(compared.Split('\n').Any(l => l.Contains("average, ms") && l.Contains("better")), "a comparison says which is better");
+        Check(SessionHtml.Compare(game, free).Contains("</html>"), "the comparison's page is written");
+
+        if (known != null) CheckKnown(known);
+        Console.WriteLine(fails == 0 ? "PASS" : $"FAIL ({fails})");
+        return fails == 0 ? 0 : 1;
+    }
+
+    /// <summary>The file of sessiontest.exe: 3000 frames of 4 ms, one of 40, with their stages.</summary>
+    static void CheckKnown(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var a = new SessionAnalysis(SessionFile.Read(bytes, path));
+        Check(a.File.Ended && a.File.Frames.Rows == 3000 && a.Play.Count == 2999, "the module's file reads whole; the frame the map came up in is not play", $"{a.Play.Count} frames of play, ended {a.File.Ended}");
+        Check(Near(a.Median, 4) && Near(a.Worst, 40), "its median and worst frame", $"{a.Median:F3}, {a.Worst:F1}");
+        Check(Near(a.MeanMs("lua_hooks", a.Play), a.Average * 0.5), "its stages");
+        double stages = SessionAnalysis.Stages.Sum(s => a.MeanMs(s.Column, a.Play));
+        Check(Near(stages, a.Average), "the stages add up to the frame", $"{stages:F3} of {a.Average:F3} ms");
+        Check(a.SlowFrames.Count == 1 && a.SlowFrames[0].Data.Scopes.Count == 3, "its slow frame and scopes", a.Causes.Count > 0 ? a.Causes[0].Name : "none");
+        Check(a.Markers.Count == 6 && a.Markers.All(m => m.Before.Count > 0), "its markers", $"{a.Markers.Count}");
+        Check(a.Lua.Any(l => l.Row.Name == "HUDPaint" && l.Row.Counted), "its Lua rows");
+        var text = SessionReport.Text(a);
+        Check(text.Split('\n').Length <= 81, "the text has at most 80 lines", $"{text.Split('\n').Length - 1}");
+        Check(!text.Contains("STEAM_") && !SessionHtml.Page(a).Contains("76561198"), "no ids in the report");
+        var cut = SessionFile.Read(bytes.AsSpan(0, bytes.Length * 6 / 10), path);
+        Check(!cut.Ended && cut.Frames.Rows is > 0 and < 3000 && SessionReport.Text(new SessionAnalysis(cut)).Contains("cut off"), "cut off in the middle it reads up to there", $"{cut.Frames.Rows} frames");
+        SessionReport.Write(path);
+    }
+}
