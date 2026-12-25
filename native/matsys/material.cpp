@@ -67,6 +67,8 @@ int flagBitOf(std::string_view name) {
     return -1;
 }
 
+constexpr int kMaxMissingVarWarnings = 100;   // stock 0xE46D
+
 int intOfNode(const VmtNode& node) {
     switch (node.type) {
         case VmtType::Int: return node.intValue;
@@ -665,11 +667,12 @@ IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
     MaterialVar* var = findOwnVar(name);
     if (found) *found = var != nullptr;
     if (var) return var;
-    if (complain) {
-        if (page_) Warn("No such variable \"%s\" for material \"%s\"\n", name, name_.c_str());
-        else Warn("Material %s: can't find var %s\n", name_.c_str(), name);
+    static std::atomic<int> warnings{0};
+    if (complain && warnings.load(std::memory_order_relaxed) < kMaxMissingVarWarnings) {
+        Warn("No such variable \"%s\" for material \"%s\"\n", name, name_.c_str());
+        warnings.fetch_add(1, std::memory_order_relaxed);
     }
-    static MaterialVar dummy("", kInvalidVarSymbol, nullptr);
+    static MaterialVar dummy("$dummyVar", kInvalidVarSymbol, nullptr);
     return &dummy;
 }
 
