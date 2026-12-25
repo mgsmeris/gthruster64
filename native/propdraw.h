@@ -10,7 +10,13 @@
 //
 // Props the engine does more for go to its own function, as an array of their own: those with decals, those a projected texture
 // falls on, those whose baked lighting is missing, still loading or of another mesh, and those without a light cache entry. So do
-// whole arrays drawn for shadow depth, or while r_lod or the material system's call queue is in use.
+// whole arrays drawn for shadow depth, or while r_lod, a material override or the material system's call queue is in use.
+//
+// Lua can read a material's colour and can be called by its proxies, so a hidden prop is not dropped without a trace:
+//   - an array with a model that has proxies goes to the engine's function as it is, hidden props too. Not only the props of that model:
+//     the engine's sort leaves equal ones in an order that depends on the whole array;
+//   - so does one with a model that has a prop with a colour of its own on the map: the material keeps the colour of the prop drawn last;
+//   - for the others the materials are left white.
 //
 // The entry of the function is replaced with a jump; a trampoline keeps the original callable. Removal writes the bytes back.
 #pragma once
@@ -20,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "engine/patch.h"
@@ -119,7 +126,7 @@ using ConvertLightFn = bool (*)(const char* worldLight, sr::LightDesc* light);
 struct Counts
 {
     uint64_t passes = 0, props = 0, hidden = 0, lit = 0;
-    uint64_t toEngine = 0, decals = 0, shadows = 0, colors = 0, lightCache = 0;   // props handed to the engine's own function, and why
+    uint64_t toEngine = 0, decals = 0, shadows = 0, colors = 0, lightCache = 0, traced = 0;   // props handed to the engine's own function, and why
 };
 
 inline char* g_engine;
@@ -137,6 +144,8 @@ struct Model
     int colorMeshes;            // its mesh groups over all LODs: what baked lighting made for it must have
     float largest;              // the pixels of its largest prop: near models are drawn first
     bool vertexLit, envCubemap, bakedLight;
+    bool traced;                // proxies or colours: see above
+    int whiteSkin, otherSkin;   // the skin last asked for whose materials are white already, or are not; -1 for none
     uint32_t pass;
 };
 
@@ -158,8 +167,20 @@ struct Scratch
     std::vector<Record> records;
     std::vector<Lighting> lighting;
     std::vector<Prop> toEngine;
+    std::vector<int> modelOf;       // per prop
+    std::vector<Record> passedBy;   // hidden props whose materials are not white
 };
 inline Scratch g_scratch;
+
+// The models that have a prop with a colour. A static prop keeps its colour as long as the map, so each is asked once: `asked` has a
+// mark of the prop and its place for every ModelInstance_t. Another prop in the place of one means another map.
+struct Colours
+{
+    std::vector<uint32_t> asked;
+    std::vector<const char*> models;
+    bool Has(const char* model) const { return std::find(models.begin(), models.end(), model) != models.end(); }
+};
+inline Colours g_colours;
 
 // ConVar::GetInt as the engine inlines it; false when the variable has a text of its own, which the engine parses each time.
 inline bool PlainInt(size_t rva, int* value)
@@ -185,9 +206,11 @@ inline void FillModel(void* modelCache, const char* model, Model* out)
     const auto flags = At<uint32_t>(model, ModelFlags);
     *out = Model{};
     out->model = model;
+    out->whiteSkin = out->otherSkin = -1;
     out->hardware = Call<const sr::StudioHardwareData*>(modelCache, CacheHardware, handle);
     if (!out->hardware) return;
     out->header = Call<const char*>(modelCache, CacheHeader, handle);
+    out->traced = g_pass->hasProxies(out->hardware);
     out->colorMeshes = CountColorMeshes(*out->hardware);
     out->largest = 1.0f;
     out->vertexLit = (flags & ModelVertexLit) != 0;
@@ -339,28 +362,93 @@ inline void DrawRecord(const Scratch& s, void* context, void* studio, const Reco
     g_pass->draw(&info, prop.modelToWorld, DrawFlags);
 }
 
-// Sorts the props into those hidden, those to draw here (records) and those for the engine (toEngine).
-inline void Gather(Scratch& s, char* modelRender, const Prop* props, int count, void* context, void* modelCache, bool cubemaps)
+// False when the prop is of another map than those noted before.
+inline bool NoteColour(const Prop& prop)
+{
+    if (g_colours.asked.empty()) g_colours.asked.resize(size_t(UINT16_MAX) + 1);
+    uint32_t place[3];
+    for (int i = 0; i < 3; ++i) memcpy(&place[i], &prop.modelToWorld[i * 4 + 3], sizeof place[i]);
+    uint64_t both = reinterpret_cast<uintptr_t>(prop.renderable) * 0x9E3779B97F4A7C15ull ^ reinterpret_cast<uintptr_t>(prop.model);
+    for (const uint32_t axis : place) both = (both ^ axis) * 0x9E3779B97F4A7C15ull;
+    const uint32_t mark = static_cast<uint32_t>(both >> 32 ^ both) | 1;
+    uint32_t& asked = g_colours.asked[prop.instance];
+    if (asked == mark) return true;
+    if (asked) return false;
+    asked = mark;
+    float color[3] = { 1.0f, 1.0f, 1.0f };
+    Call(prop.renderable, RenderableColor, static_cast<float*>(color));
+    if ((color[0] != 1.0f || color[1] != 1.0f || color[2] != 1.0f) && !g_colours.Has(prop.model)) g_colours.models.push_back(prop.model);
+    return true;
+}
+
+// Finds the model of every prop. False when the array is the engine's because of one of them.
+inline bool FindModels(Scratch& s, const Prop* props, int count, void* modelCache)
 {
     size_t places = 64;
     while (places < size_t(count) * 2 + 1) places *= 2;
     s.table.assign(places, -1);
     s.models.clear();
+    s.modelOf.resize(size_t(count));
+    bool mayRestart = true;
+    for (int i = 0; i < count; ++i)
+    {
+        s.modelOf[size_t(i)] = FindModel(s, modelCache, props[i].model);
+        if (NoteColour(props[i])) continue;
+        g_colours = {};
+        if (std::exchange(mayRestart, false)) i = -1;
+        else NoteColour(props[i]);   // two props with one instance: asked in every pass
+    }
+    return std::none_of(s.models.begin(), s.models.end(), [](const Model& model) { return model.hardware && (model.traced || g_colours.Has(model.model)); });
+}
+
+// Whether the materials of a hidden prop still have to be made white.
+inline bool ToPassBy(Model& model, int skin)
+{
+    if (model.whiteSkin == skin) return false;
+    if (model.otherSkin == skin) return true;
+    const bool white = g_pass->holdsWhite(model.hardware, skin);
+    (white ? model.whiteSkin : model.otherSkin) = skin;
+    return !white;
+}
+
+// White is the studio renderer's colour as BeginDraws leaves it.
+inline void PassBy(const Scratch& s)
+{
+    for (const Record& record : s.passedBy)
+    {
+        const Model& model = s.models[static_cast<size_t>(record.model)];
+        sr::DrawModelInfo info = {};
+        info.studioHdr = const_cast<char*>(model.header);
+        info.hardwareData = const_cast<sr::StudioHardwareData*>(model.hardware);
+        info.skin = static_cast<int16_t>(record.prop->skin);
+        info.clientEntity = record.prop->renderable;
+        info.lod = record.lod;
+        g_pass->passBy(&info, record.prop->modelToWorld, DrawFlags);
+    }
+}
+
+// Sorts the props into those hidden (passedBy if they leave something), those to draw here (records) and those for the engine (toEngine).
+inline void Gather(Scratch& s, char* modelRender, const Prop* props, int count, void* context, bool cubemaps)
+{
     s.records.clear();
     s.lighting.clear();
     s.toEngine.clear();
+    s.passedBy.clear();
     for (int i = 0; i < count; ++i)
     {
         const Prop& prop = props[i];
-        const int index = FindModel(s, modelCache, prop.model);
+        const int index = s.modelOf[size_t(i)];
         Model& model = s.models[static_cast<size_t>(index)];
         if (!model.hardware) continue;
-        if (g_pass->hidden(model.hardware, prop.modelToWorld)) { ++g_counts.hidden; continue; }
+        const bool hidden = g_pass->hidden(model.hardware, prop.modelToWorld);
+        g_counts.hidden += hidden;
+        if (hidden && !ToPassBy(model, static_cast<int16_t>(prop.skin))) continue;
         Record record = { &prop, nullptr, nullptr, index, 0, NoLighting };
-        if (!Prepare(s, modelRender, prop, model, cubemaps, &record)) { s.toEngine.push_back(prop); continue; }
+        if (!hidden && !Prepare(s, modelRender, prop, model, cubemaps, &record)) { s.toEngine.push_back(prop); continue; }
         const float origin[3] = { prop.modelToWorld[3], prop.modelToWorld[7], prop.modelToWorld[11] };
         const float pixels = Call<float>(context, CtxPixelDiameter, static_cast<const float*>(origin), 0.5f);
         record.lod = LodFor(*model.hardware, pixels);
+        if (hidden) { s.passedBy.push_back(record); continue; }
         model.largest = (std::max)(model.largest, pixels);
         s.records.push_back(record);
     }
@@ -387,7 +475,7 @@ inline uint64_t DrawProps(char* modelRender, const Prop* props, int count, bool 
 {
     int lod = -1, lodOverride = -1, specular = 0;
     if (shadowDepth || count <= 0 || g_running || !g_pass->ready() || !PlainInt(RvaLod, &lod) || !PlainInt(RvaLodOverride, &lodOverride) ||
-        !PlainInt(RvaSpecular, &specular) || lod >= 0 || lodOverride >= 0)
+        !PlainInt(RvaSpecular, &specular) || lod >= 0 || lodOverride >= 0 || g_pass->overridden())
         return g_original(modelRender, props, count, shadowDepth);
 
     void* modelCache = At<void*>(g_engine, RvaModelCache);
@@ -399,20 +487,29 @@ inline uint64_t DrawProps(char* modelRender, const Prop* props, int count, bool 
     Scratch& s = g_scratch;
     Call(modelCache, CacheBeginLock);
     Call(context, CtxAcquire);
-    Gather(s, modelRender, props, count, context, modelCache, specular != 0);
-    if (!s.records.empty())
+    const bool ours = FindModels(s, props, count, modelCache);
+    if (ours) Gather(s, modelRender, props, count, context, specular != 0);
+    if (ours && (!s.records.empty() || !s.passedBy.empty()))
     {
         SortRecords(s);
         BeginDraws(context, studio);
         g_pass->begin();
         void* boundCubemap = nullptr;
         for (const Record& record : s.records) DrawRecord(s, context, studio, record, &boundCubemap);
+        PassBy(s);
         g_pass->end();
         Call(context, CtxMatrixMode, MatrixModeModel);
         Call(context, CtxPopMatrix);
     }
     Call(modelCache, CacheEndLock);
     Call(context, CtxRelease);
+
+    if (!ours)
+    {
+        g_running = false;
+        g_counts.traced += static_cast<uint64_t>(count);
+        return g_original(modelRender, props, count, shadowDepth);
+    }
 
     ++g_counts.passes;
     g_counts.props += static_cast<uint64_t>(count);

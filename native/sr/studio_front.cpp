@@ -283,6 +283,7 @@ void StudioRenderFront::SetAlphaModulation(float alpha) { context_.setAlphaModul
 
 uint32_t StudioRenderFront::passesFor(const DrawModelInfo& info, int flags) const {
     uint32_t passes = kPassModel;
+    if (flags & kDrawGenerateStats) return passes;   // stock's own way for it (0x59AF0)
     const bool shadowPass = (flags & kDrawShadowPassMask) != 0;
     if (info.decals && renderMeshCount_ == 0 && !shadowPass && !(flags & (kDrawNoDecals | kDrawTranslucentOnly))) passes |= kPassDecals;
     if (!shadows_.empty() && !shadowPass && !(flags & kDrawNoShadows)) passes |= kPassShadows;
@@ -346,11 +347,12 @@ bool StudioRenderFront::drawDirect(const DrawModelInfo& info, const BoneMatrix* 
     }
     if (renderMeshCount_ > 0) {
         // Slot 50 and 51: the client's meshes replace the model's own (stock 13FD0); an IMesh is a front object.
-        const ContextBlock& block = context_.current();
+        DrawArgs args;
+        args.proxyData = info.clientEntity;
         for (int i = 0; i < renderMeshCount_; ++i) {
-            const RenderMesh& mesh = renderMeshes_[i];
-            if (mesh.material) services_->front->modulate(mesh.material, block.color, block.alpha);
-            services_->direct->drawRenderMesh(mesh.mesh, mesh.material, &mesh.matrix.m[0][0]);
+            const RenderMesh mesh = renderMeshes_[i];   // a proxy may be Lua that sets others
+            if (void* material = drawer_->enterRenderMesh(context_.current(), args, mesh.material))
+                services_->direct->drawRenderMesh(mesh.mesh, material, info.clientEntity, &mesh.matrix.m[0][0]);
         }
         return true;
     }
@@ -378,18 +380,11 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     if (drawDirect(info, bones, flags)) return;
     if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
         services_->front->culls() && entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights)) {
-        DrawArgs hidden;
-        hidden.hardware = hardware;
-        hidden.lod = info.lod;
-        hidden.body = info.body;
-        hidden.skin = info.skin;
+        DrawArgs hidden = argsFor(info, hardware, bones, header.numBones, flags, passesFor(info, flags));
         hidden.origin[0] = modelOrigin.x;
         hidden.origin[1] = modelOrigin.y;
         hidden.origin[2] = modelOrigin.z;
-        hidden.passes = passesFor(info, flags);
-        hidden.shadows = shadows_.data();
-        hidden.numShadows = static_cast<int>(shadows_.size());
-        drawer_->modulateUndrawn(context_.current(), hidden);
+        drawer_->passUndrawn(context_.current(), hidden);
         return;
     }
 
@@ -447,7 +442,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     }
 }
 
-void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden) {
+void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden, bool runsProxies) {
     StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
     if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods) return;
     DrawModelInfo& mutableInfo = const_cast<DrawModelInfo&>(info);
@@ -456,11 +451,15 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     // Lit from the material system's context as it stands, as DrawModel (studiorender.dll 0x146F3); DrawModelInfo's own light is for the decals.
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passes);
     const bool farView = services_->farView && services_->farView();
-    // A prop left out below leaves the same modulation in its materials as one that is drawn.
-    const auto leaveOut = [&] {
-        args.passes = passes;
-        drawer_->modulateUndrawn(context_.current(), args);
+    args.runsProxies = runsProxies;
+    // What is left out below still leaves its modulation in the materials, and their proxies are called.
+    const auto passBy = [&](uint32_t leftOut) {
+        if (leftOut == 0) return;
+        args.passes = leftOut;
+        args.lod = info.lod;
+        drawer_->passUndrawn(context_.current(), args);
     };
+    const auto leaveOut = [&] { passBy(passes); };
     if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return leaveOut();
     if (mayBeHidden && !(flags & kDrawShadowPassMask) && services_->front->culls() && hiddenByOccluders(info.hardwareData, modelToWorld, args.passes)) return leaveOut();
     PropPicture picture;
@@ -469,6 +468,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     args.groupable = true;
     drawer_->drawModel(context_, args, nullptr);
     if (mayBePicture) services_->front->endPropPicture();
+    passBy(passes & ~args.passes);
     flushUnframedDraws();
 }
 
@@ -597,6 +597,45 @@ void StudioRenderFront::drawVisibleProp(const DrawModelInfo& info, const Matrix3
     drawStaticProp(info, modelToWorld, flags, passesFor(info, flags), false);
 }
 
+bool StudioRenderFront::overridden() const {
+    const OverrideState& overrides = context_.current().overrides;
+    return overrides.forced || overrides.global || overrides.forcedType != OverrideType::Normal ||
+           std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), [](const void* material) { return material != nullptr; });
+}
+
+int StudioRenderFront::propMaterials(const void* hardwareData, void* const** list) const {
+    const HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
+    if (!model) return 0;
+    *list = model->materials.data();
+    return static_cast<int>(model->materials.size());
+}
+
+bool StudioRenderFront::propHasProxies(const void* hardwareData) const {
+    void* const* list = nullptr;
+    const int count = propMaterials(hardwareData, &list);
+    return std::any_of(list, list + count, [&](void* material) { return material && services_->front->hasProxies(material); });
+}
+
+bool StudioRenderFront::propHoldsWhite(const void* hardwareData, int skin) const {
+    const HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
+    if (!model) return true;
+    static constexpr float kWhite[3] = {1.0f, 1.0f, 1.0f};
+    const auto holds = [&](void* material) { return !material || services_->front->holdsModulation(material, kWhite, 1.0f); };
+    if (std::all_of(model->materials.begin(), model->materials.end(), holds)) return true;
+    // Some other skin's material may never be drawn.
+    for (const LodGeometry& lod : model->lodGeometry)
+        for (const HwGroup& group : lod.groups) {
+            const int texture = model->body.textureOf(skin, group.textureSlot);
+            if (static_cast<size_t>(texture) < model->materials.size() && !holds(model->materials[static_cast<size_t>(texture)])) return false;
+        }
+    return true;
+}
+
+void StudioRenderFront::passPropBy(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
+    auto* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
+    if (attached() && hardware) drawer_->passUndrawn(context_.current(), argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passesFor(info, flags)));
+}
+
 void StudioRenderFront::DrawStaticPropDecals(const DrawModelInfo& info, const Matrix3x4& modelToWorld) {
     if (info.decals) drawStaticProp(info, modelToWorld, 0, kPassDecals);
 }
@@ -605,10 +644,13 @@ void StudioRenderFront::DrawStaticPropShadows(const DrawModelInfo& info, const M
     if (!shadows_.empty() && !(flags & kDrawNoShadows)) drawStaticProp(info, modelToWorld, flags, kPassShadows);
 }
 
+// Stock binds each mesh once for all instances (0x5C240), so the proxies run for the first alone.
 void StudioRenderFront::DrawModelArray(const DrawModelInfo& info, int arrayCount, ModelArrayInstance* instances, int instanceStride, int flags) {
+    // Stock (0x5C240) binds each mesh once for all instances and leaves the translucent ones out.
+    flags = (flags & ~kDrawTranslucentOnly) | kDrawOpaqueOnly;
     const char* instance = reinterpret_cast<const char*>(instances);
     for (int i = 0; i < arrayCount; ++i, instance += instanceStride)
-        drawStaticProp(info, reinterpret_cast<const ModelArrayInstance*>(instance)->modelToWorld, flags, kPassModel);
+        drawStaticProp(info, reinterpret_cast<const ModelArrayInstance*>(instance)->modelToWorld, flags, kPassModel, true, i == 0);
 }
 
 void StudioRenderFront::ForcedMaterialOverride(Material* material, OverrideType type) { context_.editOverrides().forceOverride(material, type); }

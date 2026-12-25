@@ -43,7 +43,12 @@ public:
     // sr::RenderFront
     sr::OrderedSlot reserveOrdered() override;
     sr::BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
-    void modulate(void* material, const float* color, float alpha) override;
+    bool hasProxies(void* material) override;
+    void runProxies(void* material, void* proxyData) override;
+    bool isTranslucent(void* material) override;
+    bool leavesNoDepth(void* material) override;
+    bool holdsModulation(void* material, const float* color, float alpha) override;
+    bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const sr::LightDesc* lights) override;
@@ -74,6 +79,7 @@ private:
     struct BindRecord {
         Material* material;
         VarBlock* block;
+        bool ownTint;      // the block's $color and $alpha hold for the draw: its proxies came after the modulation
     };
     struct Slot;
     class SlotStream;
@@ -122,7 +128,7 @@ private:
     static std::atomic<uint64_t> s_slotWaitNanoseconds;
     std::vector<std::vector<BindRecord*>> spareBindLists_;
     std::vector<std::unique_ptr<Slot>> spareSlots_;   // game thread: slots the render thread has run, with the memory of their recordings
-    BindRecord* takeRecord(Material* material, VarBlock* block);
+    BindRecord* takeRecord(Material* material, VarBlock* block, bool ownTint);
     uint64_t propPass_ = 0;                     // game thread: counts the passes over static props
     bool inPropPass_ = false;
     void giveBack(Slot& slot);

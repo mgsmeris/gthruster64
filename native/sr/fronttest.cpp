@@ -613,7 +613,7 @@ class FakeDirect final : public DirectPath {
 public:
     void flush() override { ++flushes; }
     void drawQuads(DebugMaterial, const DebugQuad*, size_t count) override { quads += count; }
-    void drawRenderMesh(void*, void*, const float*) override { ++renderMeshes; }
+    void drawRenderMesh(void*, void*, void*, const float*) override { ++renderMeshes; }
     void* debugMaterial(DebugMaterial) override { return &statsMaterial; }
     size_t flushes = 0, quads = 0, renderMeshes = 0;
     int statsMaterial = 0;
@@ -1505,14 +1505,12 @@ void testPasses(const PackLibrary& library, const std::vector<std::string>& path
 
     size_t shadows = 0, shadowDecals = 0;
     const std::vector<Op> withShadows = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::Projected, &shadowDecals, &shadows);
-    const std::vector<Op> parallelShadows = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, false, ShadowKind::Projected, nullptr, nullptr);
-    printf("shadows: %zu shadow state ops over six draws with one caster\n", shadows);
-    check(shadows == 12, "each draw opens and closes one shadow pass");
-    check(signatureOf(withShadows) == signatureOf(parallelShadows), "shadow passes are the same recorded inline and on workers");
-    check(withShadows.size() > plain.size(), "the shadow pass draws the model again");
+    check(shadows == 0 && signatureOf(withShadows) == signatureOf(plain), "a shadow with a material draws nothing, as in stock");
     // A flashlight entry (no material) draws the model's own materials again under the flashlight state.
     size_t flashlightStates = 0;
     const std::vector<Op> withFlashlight = runDraws(StudioDrawer::Mode::Inline, 1, library, paths, false, ShadowKind::Flashlight, nullptr, &flashlightStates);
+    const std::vector<Op> parallelFlashlight = runDraws(StudioDrawer::Mode::Parallel, 3, library, paths, false, ShadowKind::Flashlight, nullptr, nullptr);
+    check(signatureOf(withFlashlight) == signatureOf(parallelFlashlight), "flashlight passes are the same recorded inline and on workers");
     const auto countOps = [](const std::vector<Op>& log, OpCode code) { return static_cast<size_t>(std::count_if(log.begin(), log.end(), [code](const Op& op) { return op.code == code; })); };
     printf("flashlight: %zu state ops, %zu geometry draws against %zu without it\n", flashlightStates, countOps(withFlashlight, OpCode::Draw), countOps(plain, OpCode::Draw));
     check(flashlightStates == 12 && countOps(withFlashlight, OpCode::Draw) == 2 * countOps(plain, OpCode::Draw), "a flashlight draws every mesh of the model once more with its own materials");

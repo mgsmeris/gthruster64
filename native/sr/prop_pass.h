@@ -15,6 +15,14 @@ public:
     virtual void end() = 0;
     // Whether the prop is wholly behind the world. `hardware` is its studiohwdata_t, `modelToWorld` a matrix3x4_t.
     virtual bool hidden(const void* hardware, const float* modelToWorld) = 0;
+    // Whether the material overrides of the renderer apply now; the questions below are about the models' own materials.
+    virtual bool overridden() = 0;
+    // Whether a material of the model runs proxies. They may be Lua, so stock's calls have to be made for every prop, in stock's order.
+    virtual bool hasProxies(const void* hardware) = 0;
+    // Whether a draw of the model without a colour would change nothing in the materials it uses with that skin.
+    virtual bool holdsWhite(const void* hardware, int skin) = 0;
+    // For a prop that is not drawn: leaves in its materials what the draw would.
+    virtual void passBy(const void* info, const float* modelToWorld, int flags) = 0;
     // DrawModelStaticProp for a prop hidden() said no to. `info` is a DrawModelInfo_t.
     virtual void draw(const void* info, const float* modelToWorld, int flags) = 0;
 
@@ -23,6 +31,6 @@ protected:
 };
 
 using GetPropPassFn = PropPass* (*)();
-inline constexpr char kGetPropPassExport[] = "G64StudioPropPass";
+inline constexpr char kGetPropPassExport[] = "G64StudioPropPass2";
 
 }   // namespace sr

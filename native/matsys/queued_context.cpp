@@ -405,7 +405,8 @@ Material* QueuedRenderContext::readyMaterial(Material& material) {
     material.requestLoad(G64_LOAD);
     // A material from CreateMaterial is often drawn once, into a render target in the frame that made it, and stock draws it:
     // its load (only the shader's initialisation: the .vmt came parsed) is finished here instead of standing in.
-    if (material.IsManuallyCreated()) material.awaitLoad();
+    // Nor does it stand in for one with proxies: stock calls them at every bind, the first included, and they may be Lua.
+    if (material.loadPending() && (material.IsManuallyCreated() || material.pendingHasProxies())) material.awaitLoad();
     if (material.loadPending() || material.loadFailed()) return nullptr;   // a failed file stays failed: no render-thread sync each bind
     // A sub-rectangle draws with its page (stock's forwards every drawing call to it): the page is what is loaded and captured.
     if (Material* page = material.subRectPage()) return readyMaterial(*page);
@@ -418,13 +419,13 @@ Material* QueuedRenderContext::readyMaterial(Material& material) {
     return &material;
 }
 
-bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, PreparedBind* prepared, bool tinted) {
+bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, PreparedBind* prepared, bool tinted, bool runsProxies) {
     Material* ready = readyMaterial(asked);
     if (!ready) return false;
     Material& material = *ready;
     // Proxies are made and run here, on the game thread, before the variables are copied for this draw.
     material.ensureProxies();
-    if (material.HasProxy()) material.CallBindProxy(proxyData);
+    if (runsProxies && material.HasProxy()) material.CallBindProxy(proxyData);
 
     VarBlock* block = material.publishedVars();
     // The colour a model draw left in the material shows in this draw: only now is it a change to the block and the shader's caches.

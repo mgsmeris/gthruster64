@@ -70,6 +70,9 @@ public:
         return phase == LoadPhase::Queued || phase == LoadPhase::Running;
     }
     // The job is finished (or never needed) and the shader state is built: the material can be drawn.
+    // While the load is pending: whether the file declares proxies. Known once the job has read it; before that the file is read for it
+    // here, on the game thread, once.
+    bool pendingHasProxies();
     bool shaderReady() const { return !loadPending() && renderState_ != nullptr; }
     // The file could not be read by the load job: the material has no vars and draws nothing.
     bool loadFailed() const { return failed_; }
@@ -111,7 +114,10 @@ public:
     bool shaderParamsInitialised() const { return shaderParamsInitialised_; }
     void setShaderParamsInitialised() { shaderParamsInitialised_ = true; }
     ShaderRenderState* renderState() const { return renderState_.get(); }
-    void setRenderState(std::unique_ptr<ShaderRenderState> state) { renderState_ = std::move(state); }
+    void setRenderState(std::unique_ptr<ShaderRenderState> state) {
+        renderState_ = std::move(state);
+        translucentAt_.reset();
+    }
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
     // Proxies run, in the order added, every time the material is bound. The material gives each back to its factory
     // when it is destroyed. `factory` made the proxy and stays alive for as long as the material does.
@@ -285,6 +291,8 @@ public:
     bool IsTranslucentInternal(float alphaModulation) const override;           // page
     bool IsRealTimeVersion() const override { return true; }
     void ClearContextData() override {}
+    // IsTranslucent, with what does not depend on $alpha remembered until a variable changes. Game thread.
+    bool translucentNow();
     IMaterialInternal* GetRealTimeVersion() override { return this; }
     IMaterialInternal* GetQueueFriendlyVersion() override { return this; }
     void PrecacheMappingDimensions() override;                                  // page
@@ -399,6 +407,10 @@ private:
     bool error_ = false;
     bool unread_ = false;           // made for a file nobody has read yet (the load job reads it)
     bool failed_ = false;           // the file named by an unread material could not be read
+    enum class Declared : uint8_t { Unknown, None, Proxies };
+    std::atomic<Declared> declared_{Declared::Unknown};   // declaresProxies_ for a thread that does not wait for the job
+    std::optional<uint32_t> translucentAt_;               // the change id translucentOpaque_ was found at
+    bool translucentOpaque_ = false;                      // whether the material is translucent at full $alpha
     bool declaresProxies_ = false;  // the .vmt has a "Proxies" block (HasProxy answers before the proxies are made)
     bool precached_ = false;
     bool precachedVars_ = false;

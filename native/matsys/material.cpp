@@ -214,6 +214,23 @@ void Material::awaitLoad() const {
     if (t_loading != this) dict_.loader().await(*ticket_);
 }
 
+bool Material::pendingHasProxies() {
+    Declared declared = declared_.load(std::memory_order_acquire);
+    if (declared == Declared::Unknown) {
+        const std::unique_ptr<VmtDoc> document = dict_.readDocument(name_);
+        bool proxies = false;
+        if (document && document->root() != VmtDoc::kNone) {
+            // Also in a section for some shader level, which the load alone decides on.
+            const auto declares = [&](uint32_t section) { const uint32_t list = document->find(section, "Proxies"); return list != VmtDoc::kNone && document->firstChild(list) != VmtDoc::kNone; };
+            proxies = declares(document->root());
+            for (uint32_t child = document->firstChild(document->root()); !proxies && child != VmtDoc::kNone; child = document->next(child)) proxies = declares(child);
+        }
+        declared = proxies ? Declared::Proxies : Declared::None;
+        declared_.store(declared, std::memory_order_release);
+    }
+    return declared == Declared::Proxies;
+}
+
 void Material::cancelLoad() { dict_.loader().cancel(*ticket_); }
 
 void Material::requestLoad(G64Priority priority) {
@@ -438,6 +455,8 @@ bool Material::buildVars() {
     }
     if (shaderSection_ != VmtDoc::kNone)
         if (const uint32_t proxies = source_->find(shaderSection_, "Proxies"); proxies != VmtDoc::kNone) declaresProxies_ = source_->firstChild(proxies) != VmtDoc::kNone;
+
+    declared_.store(declaresProxies_ ? Declared::Proxies : Declared::None, std::memory_order_release);
 
     for (const char* flagName : kFlagVarNames) {
         auto var = std::make_unique<MaterialVar>(flagName, dict_.varSymbol(flagName, true), nullptr);
@@ -942,6 +961,18 @@ bool Material::HasProxy() const {
 bool Material::IsTranslucent() {
     if (Material* page = subRectPage()) return page->IsTranslucent();
     return IsTranslucentInternal(GetAlphaModulation());
+}
+
+bool Material::translucentNow() {
+    if (Material* page = subRectPage()) return page->translucentNow();
+    const uint32_t changeId = changeId_.load(std::memory_order_relaxed);
+    if (translucentAt_ != changeId) {
+        if (!hasPasses()) return IsTranslucent();
+        translucentOpaque_ = IsTranslucentInternal(1.0f);
+        translucentAt_ = changeId;
+    }
+    const MaterialVar* alpha = commonVar(kAlphaVar);
+    return translucentOpaque_ || (alpha && alpha->m_VecVal[0] < 1.0f && hasPasses());
 }
 
 void Material::DrawMesh(VertexCompressionType_t compression) {

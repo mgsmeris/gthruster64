@@ -36,8 +36,8 @@ public:
     // Quads in world space with the given debug material, depth-tested as the material says. The implementation sets the material's
     // $color to each quad's colour before drawing it.
     virtual void drawQuads(DebugMaterial material, const DebugQuad* quads, size_t count) = 0;
-    // Slot 51's draw: the client's IMesh with its material and a 4x4 matrix (row major, stock VMatrix), drawn whole.
-    virtual void drawRenderMesh(void* mesh, void* material, const float matrix[16]) = 0;
+    // Slot 51's draw: the client's IMesh with its material and a 4x4 matrix (row major, stock VMatrix), drawn whole. The bind runs the material's proxies.
+    virtual void drawRenderMesh(void* mesh, void* material, void* proxyData, const float matrix[16]) = 0;
     // The material of a debug draw, or null when it is missing.
     virtual void* debugMaterial(DebugMaterial material) = 0;
 };

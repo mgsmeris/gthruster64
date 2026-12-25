@@ -137,11 +137,24 @@ public:
     virtual bool recordsAsynchronously() const { return true; }
     // Game thread.
     virtual OrderedSlot reserveOrdered() = 0;
-    // `tinted`: the draw's setColorModulation is not plain white, so the draw does not use the $color and $alpha the material has now.
+    // `tinted`: the draw's setColorModulation is not plain white, so the draw does not use the $color and $alpha the material has now;
+    // one with proxies uses them all the same, as they come after the modulation. Runs no proxies unless bindRunsProxies.
     virtual BindToken prepareBind(void* material, void* proxyData, bool tinted = false) = 0;
+    // A material's proxies may be Lua, so the drawer calls them where stock does (docs of StudioDrawer::prepare), drawn or not.
+    virtual bool hasProxies(void* material) { (void)material; return false; }
+    virtual void runProxies(void* material, void* proxyData) { (void)material; (void)proxyData; }
+    // The stream's bind calls them itself (the stock material system does).
+    virtual bool bindRunsProxies() const { return false; }
+    // As the material stands now: a faded one is translucent whatever its file says.
+    virtual bool isTranslucent(void* material) { (void)material; return false; }
+    // Whether a depth pass leaves the material out: blended without an alpha test, or not drawn at all.
+    virtual bool leavesNoDepth(void* material) { (void)material; return false; }
     // The modulation stock writes into the material of every mesh it goes through, drawn or filtered out: $alpha, then $color
     // (studiorender 0x4B2F, 0x4B57). It stays there until something else writes it, and Lua reads it. A null `color` leaves $color.
-    virtual void modulate(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; }
+    // Returns hasProxies.
+    virtual bool modulate(void* material, const float* color, float alpha) { (void)color; (void)alpha; return hasProxies(material); }
+    // Whether modulate with these values would change nothing.
+    virtual bool holdsModulation(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
     // The light of the draws that follow, on the material system's context as stock keeps it: the game changes it there itself between
     // two calls of the studio renderer (the engine turns the local lights off for static props with baked colours).

@@ -19,7 +19,7 @@ struct MaterialSystemServices {
     DecalMaterials* decalMaterials = nullptr;
     TextureService* textures = nullptr;
     DirectPath* direct = nullptr;
-    bool ownRenderer = false;       // front and geometry are the material system's own (G64StudioServices003), not the stock-interface path
+    bool ownRenderer = false;       // front and geometry are the material system's own (G64StudioServices004), not the stock-interface path
 };
 
 // `materialSystem` is the IMaterialSystem of the engine's factory. Null when it is missing.

@@ -5,6 +5,7 @@
 //   mode      0 no render queue, 1 queued inline, 2 queued threaded
 //   renderer  the shader API below the game's material system; ours has its own
 //   dump      writes what every chosen material shows Lua to this file and ends; against compares with such a file and ends.
+//   calls     writes which proxies the model draws call to this file; callsagainst compares with such a file (needs the same models=)
 //             With files=game hdr=1 (or 0): first system=game renderer=game dump=x, then system=ours against=x
 #include <windows.h>
 
@@ -26,6 +27,7 @@
 #include "material_dump_test.h"
 #include "material_values_test.h"
 #include "model_colour_test.h"
+#include "model_proxy_test.h"
 #include "test_console.h"
 #include "test_crash.h"
 #include "test_files.h"
@@ -90,7 +92,7 @@ struct Model {
     sr::DecalHandle decals = nullptr;
     std::vector<std::array<float, 12>> bones;
     std::vector<float> flexes;
-    bool coloursChecked = false;
+    bool coloursChecked = false, proxiesChecked = false;
 };
 std::vector<std::unique_ptr<Model>> g_models;
 
@@ -208,6 +210,9 @@ int main(int argc, char** argv) {
     config.dxSupportLevel = 95;   // as the game runs; stock starts at 80 otherwise
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
     system->ModInit();
+    parity::RecordedProxies proxies;
+    const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", "");
+    if (!calls.empty() || !callsAgainst.empty()) system->SetMaterialProxyFactory(&proxies);
 
     for (EmptyInterface* empty : {&g_studioDataCache, &g_modelCache}) {
         std::fill(std::begin(empty->slots), std::end(empty->slots), reinterpret_cast<void*>(&answerNothing));
@@ -289,6 +294,8 @@ int main(int argc, char** argv) {
 
     sr::Material* decal = reinterpret_cast<sr::Material*>(system->FindMaterial("decals/blood1_subrect", "Decal textures", true, nullptr));
     parity::ModelColourTest colours;
+    parity::ModelProxyTest proxyCalls(*system, proxies);
+    constexpr size_t kProxyModels = 24;
     g64ms::IMaterial* stand = system->FindMaterial("models/debug/debugwhite", "Other textures", true, nullptr);
     stand->IncrementReferenceCount();
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
@@ -405,6 +412,42 @@ int main(int argc, char** argv) {
                 info.decals = nullptr;
                 colours.run(*studio, *stand, materials, drawAll);
             }
+            if ((!calls.empty() || !callsAgainst.empty()) && !model.proxiesChecked && model.decals && proxyCalls.models() < kProxyModels) {
+                model.proxiesChecked = true;
+                info.lod = 0;
+                info.body = 0;
+                info.decals = nullptr;
+                info.clientEntity = reinterpret_cast<void*>(7);
+                const auto prop = [&](auto&& draw) { if (header.numBones == 1) draw(); };
+                parity::ModelProxyTest::Draws draws;
+                draws.model = drawAll;
+                draws.staticProp = [&](int flags) { prop([&] { studio->DrawModelStaticProp(info, *bones, flags); }); };
+                draws.propDecals = [&] { prop([&] { studio->DrawStaticPropDecals(info, *bones); }); };
+                draws.propShadows = [&] { prop([&] { studio->DrawStaticPropShadows(info, *bones, 0); }); };
+                draws.array = [&](int count) {
+                    sr::ModelArrayInstance placed{};
+                    std::memcpy(placed.modelToWorld, *bones, sizeof placed.modelToWorld);
+                    std::vector<sr::ModelArrayInstance> instances(static_cast<size_t>(count), placed);
+                    prop([&] { studio->DrawModelArray(info, count, instances.data(), sizeof(sr::ModelArrayInstance), 0); });
+                };
+                draws.setDecals = [&](sr::DecalHandle decals) { info.decals = decals; };
+                draws.addDecal = [&](g64ms::IMaterial& material) {
+                    float ray[24] = {};
+                    ray[0] = eye.x; ray[1] = eye.y; ray[2] = eye.z;
+                    ray[4] = radius * 3;
+                    studio->AddDecal(model.decals, model.files.mdl.data(), bones, ray, {0, 0, 1}, reinterpret_cast<sr::Material*>(&material), radius / 8, 0, false, 8, 0.0f, 0.0f);
+                };
+                draws.picture = [&] {
+                    std::array<unsigned char, 32 * 32 * 4> seen{};
+                    ctx->ReadPixels(kWidth / 2 - 16, kHeight / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
+                    std::array<int, 3> mean{};
+                    for (size_t p = 0; p < seen.size(); ++p) if (p % 4 < 3) mean[p % 4] += seen[p];
+                    for (int& value : mean) value /= 32 * 32;
+                    ctx->ClearBuffers(true, true, false);
+                    return mean;
+                };
+                proxyCalls.run(model.name, *studio, header.numTextures, model.decals, draws);
+            }
         }
         studio->EndFrame();
         if (frames % 8 == 0) {
@@ -425,6 +468,15 @@ int main(int argc, char** argv) {
     std::printf("  %zu frames, %zu models loaded, %zu refused, %zu draws, %zu pictures with something in them\n", frames, loaded, refused, drawn, seen);
     check(colours.models() > 0 && colours.failures() == 0, "the models' colour is in their materials after each draw",
           std::to_string(colours.models()) + " models, " + std::to_string(colours.failures()) + " differences" + (colours.failures() ? ", first " + colours.firstFailure() : ""));
+    if (!calls.empty()) check(proxyCalls.write(calls) && proxyCalls.calls() > 0, "the proxies the draws call are written down", std::to_string(proxyCalls.calls()) + " calls");
+    if (!callsAgainst.empty()) {
+        const size_t differing = proxyCalls.compare(callsAgainst);
+        check(differing == 0 && proxyCalls.calls() > 0, "the draws call the proxies stock's do, in the same order",
+              std::to_string(proxyCalls.models()) + " models, " + std::to_string(proxyCalls.calls()) + " calls, " + std::to_string(differing) + " cases differ");
+        // The game's studio renderer shows nothing in this window.
+        if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
+              std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");
+    }
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");
     studio->Shutdown();
     studio->Disconnect();

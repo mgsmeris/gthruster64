@@ -109,10 +109,21 @@ BindToken StockFront::prepareBind(void* material, void* proxyData, bool) {
     return {reinterpret_cast<uint64_t>(prepared)};
 }
 
-void StockFront::modulate(void* handle, const float* color, float alpha) {
+bool StockFront::hasProxies(void* material) { return static_cast<IMaterial*>(material)->HasProxy(); }
+void StockFront::runProxies(void* material, void* proxyData) { static_cast<IMaterial*>(material)->CallBindProxy(proxyData); }
+bool StockFront::isTranslucent(void* material) { return static_cast<IMaterial*>(material)->IsTranslucent(); }
+
+bool StockFront::leavesNoDepth(void* handle) {
+    auto* material = static_cast<IMaterial*>(handle);
+    return (material->IsTranslucent() && !material->IsAlphaTested()) || material->GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW);
+}
+
+
+bool StockFront::modulate(void* handle, const float* color, float alpha) {
     auto* material = static_cast<IMaterial*>(handle);
     material->AlphaModulate(alpha);
     if (color) material->ColorModulate(color[0], color[1], color[2]);
+    return material->HasProxy();
 }
 
 float StockFront::pixelWidthOfSphere(const float origin[3], float radius) {
@@ -151,7 +162,8 @@ void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const 
     bound_ = prepared;
     saved_->vars.clear();
     saved_->colorChanged = false;
-    if (constants.modulated()) {
+    // The proxies come after the modulation, which modulate has written.
+    if (constants.modulated() && !material->HasProxy()) {
         material->GetColorModulation(&saved_->color[0], &saved_->color[1], &saved_->color[2]);
         saved_->alpha = material->GetAlphaModulation();
         saved_->colorChanged = true;
@@ -454,14 +466,14 @@ void StockDirectPath::drawQuads(DebugMaterial which, const DebugQuad* quads, siz
     }
 }
 
-void StockDirectPath::drawRenderMesh(void* mesh, void* material, const float matrix[16]) {
+void StockDirectPath::drawRenderMesh(void* mesh, void* material, void* proxyData, const float matrix[16]) {
     g64ms::IMatRenderContext* context = system_.GetRenderContext();
     ::VMatrix model;
     std::memcpy(&model, matrix, sizeof model);
     context->MatrixMode(MATERIAL_MODEL);
     context->PushMatrix();
     context->LoadMatrix(model);
-    context->Bind(static_cast<IMaterial*>(material), nullptr);
+    context->Bind(static_cast<IMaterial*>(material), proxyData);
     static_cast<::IMesh*>(mesh)->Draw();
     context->MatrixMode(MATERIAL_MODEL);
     context->PopMatrix();

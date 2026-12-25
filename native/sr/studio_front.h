@@ -94,6 +94,11 @@ public:
     // The static prop pass of propdraw.h (prop_pass.h): the pass asks propHidden first, then draws without the question.
     void beginPropPass() { services_->front->beginPropPass(); }
     void endPropPass() { services_->front->endPropPass(); }
+    bool overridden() const;
+    int propMaterials(const void* hardwareData, void* const** list) const;
+    bool propHasProxies(const void* hardwareData) const;
+    bool propHoldsWhite(const void* hardwareData, int skin) const;
+    void passPropBy(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags);
     bool propHidden(const void* hardwareData, const Matrix3x4& modelToWorld) const;
     void drawVisibleProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags);
 
@@ -167,7 +172,7 @@ private:
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
     bool drawDirect(const DrawModelInfo& info, const BoneMatrix* bones, int flags);
     void drawDebugShapes(const DrawModelInfo& info, const BoneMatrix* bones, int mode);
-    void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden = true);
+    void drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden = true, bool runsProxies = true);
     bool placeFarProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, uint32_t* passes, int* lod) const;
     bool hiddenByOccluders(const void* hardwareData, const Matrix3x4& modelToWorld, uint32_t passes) const;
     bool entityHiddenByOccluders(const DrawModelInfo& info, const BoneMatrix* bones, const float* flexWeights, const float* flexDelayedWeights) const;

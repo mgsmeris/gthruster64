@@ -34,7 +34,11 @@ struct SceneModel
     sr::StudioMeshData meshes[kMaxSceneLods][3] = {};
     sr::StudioMeshGroup groups[kMaxSceneLods][3][kGroupsPerMesh] = {};
     bool loaded = true;
+    std::vector<void*> materials;   // SceneMaterial
+    bool proxies = false;
 };
+
+struct SceneMaterial { float color[3]; };
 
 struct SceneRenderable { void** vtable; float color[3]; };
 
@@ -53,6 +57,7 @@ struct Scene
     std::vector<char> instances;
     std::vector<uint8_t> shadowed;
     std::vector<Prop> props;
+    std::vector<std::unique_ptr<SceneMaterial>> materials;
     std::map<const float*, bool> hidden;
 };
 static Scene* g_scene;
@@ -90,14 +95,31 @@ struct Object { void** vtable; };
 static Object g_context{ g_contextTable.slots }, g_matSys{ g_matSysTable.slots }, g_cache{ g_cacheTable.slots }, g_studio{ g_studioTable.slots },
               g_shadow{ g_shadowTable.slots }, g_colorCache{ g_colorTable.slots };
 
+static void LeaveColour(const sr::DrawModelInfo* info);
+
 static void RecordDraw(char kind, const sr::DrawModelInfo* info, const float* matrix, int flags)
 {
     Draw d;
     memcpy(&d, &g_state, sizeof d);
     d.kind = kind; d.matrix = matrix; d.flags = flags;
     d.header = info->studioHdr; d.hardware = info->hardwareData; d.decals = kind == 'D' ? info->decals : nullptr; d.entity = info->clientEntity;
+    if (kind == 'M' || kind == 'P') LeaveColour(info);
     d.colors = info->colorMeshes; d.skin = info->skin; d.lod = info->lod;
     g_draws.push_back(d);
+}
+
+// What the draw leaves in the model's materials.
+static void LeaveColour(const sr::DrawModelInfo* info)
+{
+    for (const auto& model : g_scene->models)
+        if (&model->hardware == info->hardwareData)
+            for (void* material : model->materials) memcpy(static_cast<SceneMaterial*>(material)->color, g_state.color, 12);
+}
+
+static const SceneModel* ModelWith(const void* hardware)
+{
+    const auto found = std::find_if(g_scene->models.begin(), g_scene->models.end(), [&](const auto& m) { return &m->hardware == hardware; });
+    return found->get();
 }
 
 static SceneModel* ModelOf(uint16_t handle) { return g_scene->models[handle].get(); }
@@ -162,6 +184,14 @@ public:
     void begin() override { ++g_openPasses; }
     void end() override { --g_openPasses; }
     bool hidden(const void*, const float* matrix) override { return g_scene->hidden.count(matrix) != 0; }
+    bool overridden() override { return false; }
+    bool hasProxies(const void* hardware) override { return ModelWith(hardware)->proxies; }
+    bool holdsWhite(const void* hardware, int) override
+    {
+        const auto& list = ModelWith(hardware)->materials;
+        return std::all_of(list.begin(), list.end(), [](void* m) { const float* c = static_cast<SceneMaterial*>(m)->color; return c[0] == 1 && c[1] == 1 && c[2] == 1; });
+    }
+    void passBy(const void* info, const float* matrix, int flags) override { RecordDraw('P', static_cast<const sr::DrawModelInfo*>(info), matrix, flags); }
     void draw(const void* info, const float* matrix, int flags) override { RecordDraw('M', static_cast<const sr::DrawModelInfo*>(info), matrix, flags); }
     bool isReady = true;
 };
@@ -169,7 +199,7 @@ static TestPass g_testPass;
 
 // ---- scenes
 
-struct Rates { double decals, shadows, missingColors, unloadedColors, noLight, lit, hidden, unloadedModel, styles; };
+struct Rates { double decals, shadows, missingColors, unloadedColors, noLight, lit, hidden, unloadedModel, styles, coloured = 0.0, proxies = 0.0; };
 
 static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, int propCount, const Rates& rate)
 {
@@ -177,6 +207,7 @@ static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, in
     std::uniform_real_distribution<double> unit(0.0, 1.0);
     const auto chance = [&](double p) { return unit(random) < p; };
     const auto pick = [&](int n) { return static_cast<int>(random() % static_cast<unsigned>(n)); };
+    std::vector<bool> colouredModels;
     for (int m = 0; m < modelCount; ++m)
     {
         auto model = std::make_unique<SceneModel>();
@@ -197,6 +228,15 @@ static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, in
             for (int s = 0; s < 3; ++s) { model->meshes[l][s].numGroups = 1 + pick(kGroupsPerMesh); model->meshes[l][s].groups = model->groups[l][s]; }
         }
         if (model->hardware.numLods > 1 && chance(0.4)) model->lods[model->hardware.numLods - 1].switchPoint = -1.0f;
+        for (int k = pick(3); k >= 0; --k)
+        {
+            if (!scene->materials.empty() && chance(0.1)) { model->materials.push_back(scene->materials[random() % scene->materials.size()].get()); continue; }
+            scene->materials.push_back(std::make_unique<SceneMaterial>(chance(0.7) ? SceneMaterial{ { 1, 1, 1 } } : SceneMaterial{ { 0.5f, 0.25f, 1 } }));
+            model->materials.push_back(scene->materials.back().get());
+        }
+        model->proxies = chance(rate.proxies);
+        const bool coloured = chance(rate.coloured);
+        colouredModels.push_back(coloured);
         scene->models.push_back(std::move(model));
     }
     scene->instances.assign(size_t(propCount) * InstanceSize, 0);
@@ -212,7 +252,7 @@ static std::unique_ptr<Scene> MakeScene(std::mt19937& random, int modelCount, in
         for (int k = 0; k < 3; ++k) origin[size_t(k)] = float(unit(random));
         auto renderable = std::make_unique<SceneRenderable>();
         renderable->vtable = g_renderableTable.slots;
-        for (float& c : renderable->color) c = chance(0.5) ? 1.0f : float(unit(random));
+        for (float& c : renderable->color) c = !colouredModels[size_t(m)] || chance(0.5) ? 1.0f : float(unit(random));
 
         char* instance = scene->instances.data() + size_t(i) * InstanceSize;
         void* self = renderable.get();
@@ -318,14 +358,29 @@ static void Normalise(std::vector<Draw>& draws, const Scene& scene)
 static void Compare(const char* name, std::mt19937& random, int scenes, int models, int props, const Rates& rate, bool wholeOrder)
 {
     std::map<std::string, size_t> fields;   // what differs, for the report of a failure
-    size_t drawn = 0, left = 0, wrong = 0, order = 0, results = 0, balance = 0;
+    size_t drawn = 0, left = 0, wrong = 0, order = 0, results = 0, balance = 0, colours = 0, proxies = 0, proxied = 0;
     const Counts before = g_counts;
     for (int i = 0; i < scenes; ++i)
     {
         const auto scene = MakeScene(random, models, props, rate);
         g_scene = scene.get();
         uint64_t engineResult = 0, ourResult = 0;
-        std::vector<Draw> engine = Run(g_original, *scene, &engineResult), ours = Run(&DrawProps, *scene, &ourResult);
+        std::vector<SceneMaterial> start, afterEngine, afterOurs;
+        for (const auto& material : scene->materials) start.push_back(*material);
+        std::vector<Draw> engine = Run(g_original, *scene, &engineResult);
+        for (size_t m = 0; m < start.size(); ++m) { afterEngine.push_back(*scene->materials[m]); *scene->materials[m] = start[m]; }
+        std::vector<Draw> ours = Run(&DrawProps, *scene, &ourResult);
+        for (const auto& material : scene->materials) afterOurs.push_back(*material);
+        colours += memcmp(afterEngine.data(), afterOurs.data(), start.size() * sizeof(SceneMaterial)) != 0;
+        const auto calls = [&](const std::vector<Draw>& draws) {
+            std::vector<const float*> list;
+            for (const Draw& d : draws) if (d.kind == 'M' && ModelWith(d.hardware)->proxies) list.push_back(d.matrix);
+            return list;
+        };
+        const auto called = calls(engine);
+        proxied += called.size();
+        proxies += called != calls(ours);
+        std::erase_if(ours, [&](const Draw& d) { return d.kind == 'P' || scene->hidden.count(d.matrix) != 0; });
         results += engineResult != ourResult;
         balance += g_locks != 0 || g_acquired != 0 || g_pushed != 0 || g_openPasses != 0;
         if (wholeOrder)
@@ -373,6 +428,8 @@ static void Compare(const char* name, std::mt19937& random, int scenes, int mode
     if (wrong) printf("        %zu differ\n", wrong);
     for (const auto& [field, count] : fields) printf("        %s: %zu\n", field.c_str(), count);
     if (wholeOrder) Expect(order == 0, std::string(name) + ": in the engine's order");
+    Expect(colours == 0, std::string(name) + ": the same colour is left in every material");
+    Expect(proxies == 0, std::string(name) + ": the props with proxies are gone through in the engine's order, hidden or not (" + std::to_string(proxied) + ")");
     Expect(results == 0 && balance == 0, std::string(name) + ": the same result, and every lock and matrix given back");
 }
 
@@ -453,6 +510,7 @@ int main()
     Compare("plain props", random, 40, 30, 300, { 0, 0, 0, 0, 0, 0.3, 0, 0.05, 0.1 }, true);
     Compare("hidden props", random, 40, 30, 300, { 0, 0, 0, 0, 0, 0.3, 0.4, 0.05, 0.1 }, false);
     Compare("all kinds", random, 40, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.3, 0.05, 0.1 }, false);
+    Compare("coloured props and proxies", random, 60, 30, 300, { 0.1, 0.1, 0.1, 0.1, 0.0, 0.3, 0.4, 0.05, 0.1, 0.1, 0.1 }, false);
     Compare("one model", random, 20, 1, 50, { 0, 0, 0, 0, 0, 0.5, 0.2, 0, 0.1 }, false);
     Compare("a single prop", random, 40, 1, 1, { 0, 0, 0, 0, 0, 0.5, 0, 0, 0.1 }, false);
 

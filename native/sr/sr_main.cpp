@@ -29,7 +29,7 @@ constexpr int kInterfaceOk = 0;
 constexpr int kInterfaceFailed = 1;
 
 // The services of the draw path come from the material system and the data cache the engine connected: the material system's
-// G64StudioServices003 when it has one (ours, which records into the command stream the render thread executes), otherwise the
+// G64StudioServices004 when it has one (ours, which records into the command stream the render thread executes), otherwise the
 // stock-interface path over its render context, which carries every draw out at the call. The model files come from the data cache's
 // own interfaces. Connect fails, as stock's does when an interface it needs does not answer, when the material system, the data
 // cache or the shared core is missing, and the engine falls back to its own message instead of drawing through a half-connected object.
@@ -110,6 +110,12 @@ public:
     bool hidden(const void* hardware, const float* modelToWorld) override {
         return g_studioRender.propHidden(hardware, *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld));
     }
+    bool overridden() override { return g_studioRender.overridden(); }
+    bool hasProxies(const void* hardware) override { return g_studioRender.propHasProxies(hardware); }
+    bool holdsWhite(const void* hardware, int skin) override { return g_studioRender.propHoldsWhite(hardware, skin); }
+    void passBy(const void* info, const float* modelToWorld, int flags) override {
+        g_studioRender.passPropBy(*static_cast<const sr::DrawModelInfo*>(info), *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld), flags);
+    }
     void draw(const void* info, const float* modelToWorld, int flags) override {
         g_studioRender.drawVisibleProp(*static_cast<const sr::DrawModelInfo*>(info), *reinterpret_cast<const sr::Matrix3x4*>(modelToWorld), flags);
     }
@@ -118,7 +124,7 @@ StudioPropPass g_propPass;
 
 }   // namespace
 
-extern "C" __declspec(dllexport) sr::PropPass* G64StudioPropPass() { return &g_propPass; }
+extern "C" __declspec(dllexport) sr::PropPass* G64StudioPropPass2() { return &g_propPass; }
 
 extern "C" __declspec(dllexport) void* CreateInterface(const char* name, int* returnCode) {
     const bool known = name && std::strcmp(name, kInterfaceVersion) == 0;

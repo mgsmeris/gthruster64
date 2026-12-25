@@ -6,8 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <memory_resource>
 #include <new>
+#include <span>
+#include <utility>
 
 namespace sr {
 
@@ -79,23 +82,23 @@ void recordEyeParams(const DrawRequest& request, const HwGroup& group, SubStream
     if (request.eyeGlints && request.eyeGlints[group.eyeball].texture) stream.setGlint(request.eyeGlints[group.eyeball]);
 }
 
-// The model's meshes, in draw order. In a shadow pass the pass's own material is bound by the caller and the meshes' binds are skipped.
-void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cursor, bool shadowPass) {
+// Meshes in draw order, each with its bind.
+void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
     const HardwareModel& model = *request.model;
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(request.lod)];
     const bool skinned = model.numBones > 1;
     for (int b = 0; b < request.numBinds; ++b) {
         if (!request.binds[b]) continue;
-        if (!shadowPass) stream.bind(request.binds[b]);
+        stream.bind(request.binds[b]);
         const MeshSpan& span = geometry.meshes[request.meshIds[b]];
         for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
             const HwGroup& group = geometry.groups[g];
             const GeometryHandle handle = geometry.geometries[group.geometry];
-            if (request.colorStreams && !shadowPass) {
+            if (request.colorStreams) {
                 const ColorStream& colors = request.colorStreams[g];
                 stream.setColorStream(colors.mesh ? &colors : nullptr);
             }
-            if (!shadowPass) recordEyeParams(request, group, stream);
+            recordEyeParams(request, group, stream);
             // Also in the depth passes: the stream keeps only the last group's weights, which would flex that group alone.
             if (request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
             for (uint32_t r = 0; r < group.numRanges; ++r) {
@@ -117,7 +120,7 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
             }
         }
     }
-    if (request.colorStreams && !shadowPass) stream.setColorStream(nullptr);
+    if (request.colorStreams) stream.setColorStream(nullptr);
 }
 
 // The decals the draw shows, each with the bind prepared for it on the game thread. A decal vertex names palette slots of the draw.
@@ -137,43 +140,29 @@ void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cur
     }
 }
 
-// The model once more for every shadow of the frame, drawn with that shadow's material and projection.
+// The model once more for every flashlight, drawn with its projection (stock 0xDB40).
 void recordShadows(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
-    for (int s = 0; s < request.numShadows; ++s) {
-        const bool flashlight = request.shadowIsFlashlight[s] != 0;
-        if (!flashlight && !request.shadowBinds[s]) continue;
+    for (int s = 0; s < request.numFlashlights; ++s) {
         setIdentityMap(stream, cursor);
         cursor->weights = -1;
-        stream.setShadow(&request.shadowStates[s]);
-        if (flashlight) {
-            recordMeshes(request, stream, cursor, false);
-            continue;
-        }
-        stream.bind(request.shadowBinds[s]);
-        recordMeshes(request, stream, cursor, true);
+        stream.setShadow(&request.flashlights[s]);
+        recordMeshes(request, stream, cursor);
     }
-    if (request.numShadows) stream.setShadow(nullptr);
+    if (request.numFlashlights) stream.setShadow(nullptr);
 }
 
 // Calls visit(mesh, texture, own) for every mesh the body and skin show, in draw order: the .mdl's texture index and its material.
 template <class Visit>
-void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, Visit&& visit) {
+void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, int body, int skin, Visit&& visit) {
     for (size_t part = 0; part < model.body.bodyParts.size(); ++part) {
-        const ModelSpan* span = model.body.selectModel(part, args.body);
+        const ModelSpan* span = model.body.selectModel(part, body);
         if (!span) continue;
         for (uint32_t mesh = span->firstMesh; mesh < span->firstMesh + span->numMeshes; ++mesh) {
             if (geometry.meshes[mesh].numGroups == 0) continue;
-            const int texture = model.body.textureOf(args.skin, geometry.groups[geometry.meshes[mesh].firstGroup].textureSlot);
+            const int texture = model.body.textureOf(skin, geometry.groups[geometry.meshes[mesh].firstGroup].textureSlot);
             visit(mesh, texture, static_cast<size_t>(texture) < model.materials.size() ? model.materials[static_cast<size_t>(texture)] : nullptr);
         }
     }
-}
-
-// Whether the draw goes through the model's own materials: its model pass, or a flashlight, which draws them again.
-bool drawsOwnMaterials(const DrawArgs& args) {
-    if (args.passes & kPassModel) return true;
-    return (args.passes & kPassShadows) && args.shadows &&
-           std::any_of(args.shadows, args.shadows + args.numShadows, [](const ShadowCaster& shadow) { return !shadow.material && shadow.state.hasFlashlightState; });
 }
 
 }   // namespace
@@ -196,7 +185,7 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
         // a rigid static prop's model pass, and nothing else of it, may be drawn grouped with other props'
         const bool groupable = request.groupable && !skinned;
         if (groupable) stream.setGroupable(true);
-        recordMeshes(request, stream, &cursor, false);
+        recordMeshes(request, stream, &cursor);
         if (groupable) stream.setGroupable(false);
     }
     if ((request.passes & kPassDecals) && request.decals) recordDecals(request, stream, &cursor);
@@ -213,35 +202,165 @@ size_t RetireList::collect(uint64_t completedFrame) {
     return before - retired_.size();
 }
 
-// Stock's writes for one mesh (studiorender 0x45F0): the material drawn gets the modulation of the context. Behind a typed override the
-// material it stands in front of gets full alpha, and a depth material's own colour is left alone.
-void StudioDrawer::modulateMesh(const ContextBlock& block, const DrawArgs& args, int texture, void* own) {
-    if (!args.modulates) return;
-    const OverrideState::Choice choice = block.overrides.choose(texture, own);
-    if (choice.type != OverrideType::Normal) {
-        if (void* behind = block.overrides.behind(texture, own)) front_.modulate(behind, nullptr, 1.0f);
-        if (choice.type != OverrideType::BuildShadows) return;
+// One way through the meshes: with which overrides and skin, for whom the proxies run, and where the binds go (null: nothing is drawn).
+struct StudioDrawer::MeshPass {
+    const OverrideState& overrides;
+    int skin;
+    void* proxyData;
+    std::pmr::vector<BindToken>* binds;
+    std::pmr::vector<uint32_t>* meshIds;
+};
+
+static bool isFlashlight(const ShadowCaster& shadow) { return !shadow.material && shadow.state.hasFlashlightState; }
+
+struct StudioDrawer::Entered {
+    void* material = nullptr;   // to bind; null when the mesh is left out
+    bool proxies = false;       // the material runs proxies, once more with the bind
+    bool ran = false;           // some proxy was called
+    bool plain = false;         // drawn in whichever pass comes first, however translucent
+};
+
+// What stock does with one mesh before its bind (studiorender 0x45F0): the material drawn gets the modulation of the context, then its
+// proxies run. Behind a typed override the material it stands in front of gets full alpha; a shadow build binds it as well, a depth
+// pass may leave the mesh out for it and leaves the depth material's own colour alone.
+StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own) {
+    const OverrideState::Choice choice = pass.overrides.choose(texture, own);
+    Entered entered;
+    entered.material = choice.material;
+    if (!args.runsProxies && choice.type == OverrideType::Normal) return entered;   // what the first instance left in the material holds
+    if (!args.modulates || ((block.config.flags & kConfigWireframe) && choice.type == OverrideType::Normal && choice.material == own)) {
+        entered.plain = true;
+        return entered;
     }
-    const bool wireframe = (block.config.flags & kConfigWireframe) && choice.material == own;
-    if (choice.material && !wireframe) front_.modulate(choice.material, block.color, block.alpha);
+    if (choice.type != OverrideType::Normal) {
+        void* behind = pass.overrides.behind(texture, own);
+        if (behind && front_.modulate(behind, nullptr, 1.0f) && choice.type == OverrideType::BuildShadows && args.runsProxies) {
+            front_.runProxies(behind, pass.proxyData);
+            entered.ran = true;
+        }
+        if (choice.type != OverrideType::BuildShadows) {
+            if (behind && front_.leavesNoDepth(behind)) entered.material = nullptr;
+            return entered;
+        }
+    }
+    if (choice.material && front_.modulate(choice.material, block.color, block.alpha) && args.runsProxies) {
+        entered.proxies = entered.ran = true;
+        front_.runProxies(choice.material, pass.proxyData);
+    }
+    return entered;
 }
 
-// A shadow draws the model with its material as a normal override (0xDB40).
-void StudioDrawer::modulateShadows(const ContextBlock& block, const DrawArgs& args) {
-    if (!args.modulates || !(args.passes & kPassShadows) || !args.shadows) return;
-    for (int s = 0; s < args.numShadows; ++s)
-        if (args.shadows[s].material) front_.modulate(args.shadows[s].material, block.color, block.alpha);
+void* StudioDrawer::enterRenderMesh(const ContextBlock& block, const DrawArgs& args, void* material) {
+    const MeshPass pass{block.overrides, 0, args.proxyData, nullptr, nullptr};
+    return enterMesh(block, args, pass, 0, material).material;
 }
 
-void StudioDrawer::modulateUndrawn(const ContextBlock& block, const DrawArgs& args) {
+// Stock goes through all meshes for the opaque ones, and once more through all of them when it met a translucent one (0x13FD0): every
+// proxy of the model then runs again. Whether a mesh is translucent is asked after its proxies, which may change it. Without proxies the
+// second round would change nothing, and the translucent meshes are only drawn after the others. Returns whether a proxy ran.
+bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass) {
+    const int only = args.flags & (kDrawOpaqueOnly | kDrawTranslucentOnly);
+    const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
+    bool ran = false, met = false;
+    std::array<std::byte, 512> storage;
+    std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size());
+    std::pmr::vector<std::pair<uint32_t, void*>> translucent(&memory);
+    const auto add = [&](uint32_t mesh, void* material) {
+        pass.binds->push_back(front_.prepareBind(material, pass.proxyData, tinted));
+        pass.meshIds->push_back(mesh);
+    };
+    const auto round = [&](bool second) {
+        forEachShownMesh(model, geometry, args.body, pass.skin, [&](uint32_t mesh, int texture, void* own) {
+            const Entered entered = enterMesh(block, args, pass, texture, own);
+            ran |= entered.ran;
+            if (!entered.material) return;
+            const bool bindRuns = front_.bindRunsProxies();
+            if (entered.proxies && !bindRuns) front_.runProxies(entered.material, pass.proxyData);
+            const bool blended = entered.plain ? second : front_.isTranslucent(entered.material);
+            met |= blended;
+            if (blended == second && pass.binds) return add(mesh, entered.material);
+            if (entered.proxies && bindRuns) front_.runProxies(entered.material, pass.proxyData);
+            if (!second && blended && pass.binds && only == 0) translucent.emplace_back(mesh, entered.material);
+        });
+    };
+    if (only == kDrawTranslucentOnly) {
+        round(true);
+        return ran;
+    }
+    round(false);
+    if (!met || only != 0) return ran;
+    if (ran) round(true);
+    else for (const auto& [mesh, material] : translucent) {
+        add(mesh, material);
+    }
+    return ran;
+}
+
+// One bind per material of the list, without an entity (stock 0x84F0).
+void StudioDrawer::runDecalProxies(const DecalLodView& decals) {
+    const auto& shown = decals.shown;
+    for (auto decal = shown.begin(); decal != shown.end(); ++decal) {
+        if (!decal->material || !front_.hasProxies(decal->material)) continue;
+        if (decal == shown.begin() || std::prev(decal)->material != decal->material) front_.runProxies(decal->material, nullptr);
+    }
+}
+
+// What a draw binds, in the order it is drawn. The lists live on the stack, not in the drawer: a proxy may be Lua that draws another
+// model before this one is recorded.
+struct StudioDrawer::Prepared {
+    explicit Prepared(std::pmr::memory_resource* memory) : binds(memory), decalBinds(memory), meshIds(memory) {}
+    std::pmr::vector<BindToken> binds, decalBinds;
+    std::pmr::vector<uint32_t> meshIds;
+    std::shared_ptr<const DecalLodView> decals;
+};
+
+// The materials of a draw in the order stock goes through them (0x5BF30, 0x5C820): the model, its decals, the model again for every
+// flashlight, the decals again for every flashlight. A shadow with a material draws nothing: stock goes through the meshes for it without
+// their flags, and leaves each out for that (0x122B3). Modulation and proxies happen here, on the
+// game thread, whether the draw is seen or not; `out` takes the binds, and is null for a draw that is left out.
+void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out) {
+    const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
+    const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
+    const bool shadows = (args.passes & kPassShadows) && args.shadows;
+    MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr};
+    bool gone = false, ran = false;   // through the model's own materials
+    const auto goThrough = [&] {
+        if (gone && !ran) return;     // it would change nothing
+        ran = walkMeshes(block, model, geometry, args, own);
+        own.binds = nullptr;          // the flashlights draw with the binds of the first time
+        gone = true;
+    };
+    if (args.passes & kPassModel) goThrough();
+
+    std::shared_ptr<const DecalLodView> decals;
+    const bool wantsDecals = (args.passes & kPassDecals) && args.decals;
+    if (wantsDecals) decals = args.decals->view(lod);
+    const auto goThroughDecals = [&](bool drawn) {
+        if (args.runsProxies && !(drawn && front_.bindRunsProxies())) runDecalProxies(*decals);
+    };
+    if (decals) {
+        goThroughDecals(out != nullptr);
+        if (out)
+            for (const ShownDecal& decal : decals->shown) out->decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, nullptr, tinted) : BindToken{});
+    }
+    if (shadows) {
+        const std::span<const ShadowCaster> all(args.shadows, static_cast<size_t>(args.numShadows));
+        for (const ShadowCaster& shadow : all)
+            if (isFlashlight(shadow)) goThrough();
+        if (decals)
+            for (const ShadowCaster& shadow : all)
+                if (isFlashlight(shadow)) goThroughDecals(false);
+    }
+    if (out) out->decals = std::move(decals);
+}
+
+void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args) {
     const HardwareModel* model = args.hardware ? hardwareModelOf(args.hardware) : nullptr;
     if (!model || args.hardware->numLods == 0) return;
     float metric = 0;
     const float sphere = args.lod == kLodComputed ? front_.pixelWidthOfSphere(args.origin, 0.5f) : 0.0f;
-    const LodGeometry& geometry = model->lodGeometry[static_cast<size_t>(resolveDrawLod(*args.hardware, args.lod, sphere, &metric))];
-    if (geometry.groups.empty()) return;
-    if (drawsOwnMaterials(args)) forEachShownMesh(*model, geometry, args, [&](uint32_t, int texture, void* own) { modulateMesh(block, args, texture, own); });
-    modulateShadows(block, args);
+    const int lod = resolveDrawLod(*args.hardware, args.lod, sphere, &metric);
+    if (!model->lodGeometry[static_cast<size_t>(lod)].groups.empty()) prepare(block, *model, lod, args, nullptr);
 }
 
 bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results) {
@@ -260,48 +379,14 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     const ContextBlock* block = context.snapshot(front_);
 
-    const bool modulated = block->color[0] != 1.0f || block->color[1] != 1.0f || block->color[2] != 1.0f || block->alpha != 1.0f;
-
-    // The material of every mesh the body and skin show, in draw order; proxies run here, on the game thread. The pass
-    // filters (opaque only, translucent only) skip a mesh by giving it no bind.
-    // The lists live on the stack, not in the drawer: a proxy may be Lua that draws another model before this one is recorded.
     std::array<std::byte, 2048> listStorage;
     std::pmr::monotonic_buffer_resource lists(listStorage.data(), listStorage.size());
-    std::pmr::vector<BindToken> binds(&lists);
-    std::pmr::vector<uint32_t> meshIds(&lists);
-    if (args.passes & (kPassModel | kPassShadows)) {
-        const bool ownMaterials = drawsOwnMaterials(args);
-        forEachShownMesh(*model, geometry, args, [&](uint32_t mesh, int texture, void* own) {
-            // Before the bind, whose proxies may change the values; also for a mesh the pass filters out.
-            if (ownMaterials) modulateMesh(*block, args, texture, own);
-            void* chosen = block->overrides.pick(texture, own);
-            const bool translucent = static_cast<size_t>(texture) < model->materials.size() && model->materialTranslucent[static_cast<size_t>(texture)];
-            const bool filtered = ((args.flags & kDrawOpaqueOnly) && translucent) || ((args.flags & kDrawTranslucentOnly) && !translucent);
-            // A shadow pass draws every mesh the model shows, whatever its own material.
-            const bool wanted = (args.passes & kPassShadows) || !filtered;
-            binds.push_back(chosen && wanted ? front_.prepareBind(chosen, args.proxyData, modulated) : BindToken{});
-            meshIds.push_back(mesh);
-        });
-        if (!meshIds.empty()) modulateShadows(*block, args);
-    }
-
-    // Decals: the ones the list holds for this LOD now; each gets its bind here.
-    std::shared_ptr<const DecalLodView> decalView;
-    std::pmr::vector<BindToken> decalBinds(&lists);
-    if ((args.passes & kPassDecals) && args.decals) {
-        decalView = args.decals->view(lod);
-        for (const ShownDecal& decal : decalView->shown) decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, args.proxyData, modulated) : BindToken{});
-    }
-    std::pmr::vector<BindToken> shadowBinds(&lists);
-    std::pmr::vector<ShadowState> shadowStates(&lists);
-    std::pmr::vector<uint8_t> shadowIsFlashlight(&lists);
-    if ((args.passes & kPassShadows) && args.shadows) {
-        for (int s = 0; s < args.numShadows; ++s) {
-            shadowBinds.push_back(args.shadows[s].material ? front_.prepareBind(args.shadows[s].material, args.shadows[s].proxyData, modulated) : BindToken{});
-            shadowStates.push_back(args.shadows[s].state);
-            shadowIsFlashlight.push_back(!args.shadows[s].material && args.shadows[s].state.hasFlashlightState ? 1 : 0);
-        }
-    }
+    Prepared prepared(&lists);
+    prepare(*block, *model, lod, args, &prepared);
+    std::pmr::vector<ShadowState> flashlights(&lists);
+    if ((args.passes & kPassShadows) && args.shadows)
+        for (int s = 0; s < args.numShadows; ++s)
+            if (isFlashlight(args.shadows[s])) flashlights.push_back(args.shadows[s].state);
 
     auto* request = new (front_.allocFrameData(sizeof(DrawRequest), 16)) DrawRequest();
     request->model = model;
@@ -318,15 +403,14 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->flexWeights = args.flexWeights ? copyToArena(front_, args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
     request->flexDelayedWeights = args.flexWeights && args.flexDelayedWeights ? copyToArena(front_, args.flexDelayedWeights, static_cast<size_t>(args.numFlexWeights)) : request->flexWeights;
     applyEyelids(args, request);
-    request->numBinds = static_cast<int>(binds.size());
-    request->binds = copyToArena(front_, binds.data(), binds.size());
-    request->meshIds = copyToArena(front_, meshIds.data(), meshIds.size());
-    request->decals = decalView.get();
-    request->decalBinds = copyToArena(front_, decalBinds.data(), decalBinds.size());
-    request->numShadows = static_cast<int>(shadowBinds.size());
-    request->shadowBinds = copyToArena(front_, shadowBinds.data(), shadowBinds.size());
-    request->shadowStates = copyToArena(front_, shadowStates.data(), shadowStates.size());
-    request->shadowIsFlashlight = copyToArena(front_, shadowIsFlashlight.data(), shadowIsFlashlight.size());
+    const auto keep = [&](const auto& list) { return copyToArena(front_, list.data(), list.size()); };
+    request->numBinds = static_cast<int>(prepared.binds.size());
+    request->binds = keep(prepared.binds);
+    request->meshIds = keep(prepared.meshIds);
+    request->decals = prepared.decals.get();
+    request->decalBinds = keep(prepared.decalBinds);
+    request->numFlashlights = static_cast<int>(flashlights.size());
+    request->flashlights = keep(flashlights);
     if (args.colorMeshes && (args.passes & kPassModel)) {
         // One per group of the LOD: the engine's array holds a colour mesh per group of every LOD, numbered as buildStockTree does.
         ColorStream* colorStreams = arenaArray<ColorStream>(front_, geometry.groups.size());
@@ -341,7 +425,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     ++model->framePins;
     model->lastUseFrame = front_.recordingFrame();
-    pins_.push_back({model, front_.recordingFrame(), std::move(decalView)});
+    pins_.push_back({model, front_.recordingFrame(), std::move(prepared.decals)});
     ++draws_;
 
     if (mode_ == Mode::Inline) {
@@ -373,8 +457,7 @@ void StudioDrawer::applyEyelids(const DrawArgs& args, DrawRequest* request) {
 void StudioDrawer::prepareEyeGlints(const DrawArgs& args, DrawRequest* request) {
     const HardwareModel& model = *request->model;
     if (!args.eyeGlint || model.eyes.empty() || request->numBones == 0 || (request->context->config.flags & kConfigWireframe)) return;
-    const bool flashlight = std::any_of(request->shadowIsFlashlight, request->shadowIsFlashlight + request->numShadows, [](uint8_t is) { return is != 0; });
-    if (!(request->passes & kPassModel) && !flashlight) return;
+    if (!(request->passes & kPassModel) && request->numFlashlights == 0) return;
 
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(request->lod)];
     EyeGlintDraw* glints = nullptr;

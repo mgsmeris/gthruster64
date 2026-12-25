@@ -2625,7 +2625,7 @@ static void ReportPropDraw()   // game thread
     propdraw::g_counts = {};
     if (next && c.props)
         Log("static props in the last 10 s: %llu passes, %llu props, %llu hidden, %llu lit on top; %llu left to the engine (%llu decals, %llu projected textures, "
-            "%llu baked lighting, %llu no light cache)", c.passes, c.props, c.hidden, c.lit, c.toEngine, c.decals, c.shadows, c.colors, c.lightCache);
+            "%llu baked lighting, %llu no light cache, %llu proxies or colours)", c.passes, c.props, c.hidden, c.lit, c.toEngine, c.decals, c.shadows, c.colors, c.lightCache, c.traced);
     next = now + ReportMs;
 }
 

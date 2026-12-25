@@ -27,7 +27,12 @@ public:
     bool recordsAsynchronously() const override { return false; }
     OrderedSlot reserveOrdered() override;
     BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
-    void modulate(void* material, const float* color, float alpha) override;
+    bool hasProxies(void* material) override;
+    void runProxies(void* material, void* proxyData) override;
+    bool bindRunsProxies() const override { return true; }
+    bool isTranslucent(void* material) override;
+    bool leavesNoDepth(void* material) override;
+    bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const LightDesc* lights) override;
@@ -111,7 +116,7 @@ public:
     explicit StockDirectPath(g64ms::IMaterialSystem& system) : system_(system) {}
     void flush() override;
     void drawQuads(DebugMaterial material, const DebugQuad* quads, size_t count) override;
-    void drawRenderMesh(void* mesh, void* material, const float matrix[16]) override;
+    void drawRenderMesh(void* mesh, void* material, void* proxyData, const float matrix[16]) override;
     void* debugMaterial(DebugMaterial material) override;
 
 private:

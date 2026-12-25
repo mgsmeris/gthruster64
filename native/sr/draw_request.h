@@ -45,6 +45,7 @@ struct DrawArgs {
     int flags = 0;                    // DrawFlag bits: the opaque-only and translucent-only filters
     uint32_t passes = kPassModel;
     bool groupable = false;                            // a static prop: its model pass may be drawn grouped with other props' (setGroupable)
+    bool runsProxies = true;                           // false for the later instances of an array: stock goes through the meshes once for all
     bool modulates = true;                             // false for a debug material that stands in for the model's: stock leaves its colour alone
     std::optional<LightingState> decalLighting;        // DrawModelInfo's own cube and lights (bStaticLighting): stock lights the decals with them
     std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
@@ -70,7 +71,7 @@ struct DrawRequest {
     const BoneMatrix* poseToWorld = nullptr;    // what moves the vertices (bone_pose.h); `bones` itself for a static prop
     float* flexWeights = nullptr;               // copy in the frame arena; prepared by drawModel, eyelids included
     const float* flexDelayedWeights = nullptr;  // `flexWeights` itself when the caller has no delayed ones, as in stock
-    const BindToken* binds = nullptr;           // one per mesh with groups, in draw order
+    const BindToken* binds = nullptr;           // of the model's own pass, one per mesh drawn, in draw order: the opaque ones first
     const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
     uint32_t passes = kPassModel;
     bool groupable = false;
@@ -78,10 +79,8 @@ struct DrawRequest {
     const LightingState* decalLighting = nullptr;  // set before the decals; null leaves the light of the model
     const DecalLodView* decals = nullptr;       // the decals of the drawn LOD at the time of the call; pinned by the drawer until the frame has been executed
     const BindToken* decalBinds = nullptr;      // one per shown decal
-    const ShadowState* shadowStates = nullptr;  // copies in the frame arena
-    const BindToken* shadowBinds = nullptr;
-    const uint8_t* shadowIsFlashlight = nullptr;  // one per shadow: 1 draws the model's own materials under the flashlight state
-    int numShadows = 0;
+    const ShadowState* flashlights = nullptr;   // the model is drawn once more under each (frame arena)
+    int numFlashlights = 0;
     const ColorStream* colorStreams = nullptr;  // one per group of the LOD (copies in the frame arena); null when the draw has none
     const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye is drawn
 };
@@ -113,8 +112,12 @@ public:
 
     // Game thread. A draw of an empty or unbuilt model returns false and records nothing.
     bool drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results);
-    // Game thread, for a model that is not drawn because it cannot be seen: its materials get the modulation a draw would leave in them.
-    void modulateUndrawn(const ContextBlock& block, const DrawArgs& args);
+    // Game thread, for a model that is not drawn because it cannot be seen: its materials get the modulation a draw would leave in them,
+    // and their proxies the calls.
+    void passUndrawn(const ContextBlock& block, const DrawArgs& args);
+    // One of the client's meshes (slot 51), whose material counts as the model's first: the same, up to the bind, which is the caller's.
+    // Null when nothing is bound for it.
+    void* enterRenderMesh(const ContextBlock& block, const DrawArgs& args, void* material);
     // Game thread, between frames: how the draws are recorded from now on (studio_queue_mode). Queues the open batch first.
     void setMode(Mode mode);
     // Queues the open batch. Call before the frame is handed to the render thread.
@@ -128,8 +131,13 @@ public:
     size_t draws() const { return draws_; }
 
 private:
-    void modulateMesh(const ContextBlock& block, const DrawArgs& args, int texture, void* own);
-    void modulateShadows(const ContextBlock& block, const DrawArgs& args);
+    struct Entered;
+    struct MeshPass;
+    struct Prepared;
+    Entered enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own);
+    bool walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass);
+    void runDecalProxies(const DecalLodView& decals);
+    void prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out);
     void applyEyelids(const DrawArgs& args, DrawRequest* request);
     void prepareEyeGlints(const DrawArgs& args, DrawRequest* request);
     void submit(std::vector<DrawRequest*> batch);

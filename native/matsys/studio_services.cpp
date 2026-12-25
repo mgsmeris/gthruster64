@@ -75,11 +75,11 @@ StudioServices::~StudioServices() {
     for (BindRecord* record : spareRecords_) delete record;
 }
 
-StudioServices::BindRecord* StudioServices::takeRecord(Material* material, VarBlock* block) {
-    if (spareRecords_.empty()) return new BindRecord{material, block};
+StudioServices::BindRecord* StudioServices::takeRecord(Material* material, VarBlock* block, bool ownTint) {
+    if (spareRecords_.empty()) return new BindRecord{material, block, ownTint};
     BindRecord* record = spareRecords_.back();
     spareRecords_.pop_back();
-    *record = BindRecord{material, block};
+    *record = BindRecord{material, block, ownTint};
     return record;
 }
 
@@ -175,30 +175,54 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
     QueuedRenderContext::PreparedBind prepared;
     Material& asked = *materialOf(material);
     // The block is compared as well: another material's proxy may be Lua, which can change this one within the pass.
+    bool ownTint = false;
     Material* known = inPropPass_ && asked.passBind.pass == propPass_ ? asked.passBind.drawn : nullptr;
     if (known && known->publishedVars() && known->publishedChangeId() == known->GetChangeID() && (tinted || !known->tintUnpublished())) {
         prepared.material = known;
         prepared.block = known->publishedVars();
-    } else if (!context_->prepareBind(asked, proxyData, &prepared, tinted)) {
-        bindMissing_ = true;
-        return {};
-    } else if (inPropPass_ && !asked.HasProxy() && !prepared.material->HasProxy()) {
-        asked.passBind = {propPass_, prepared.material};
+    } else {
+        ownTint = asked.HasProxy();
+        if (!context_->prepareBind(asked, proxyData, &prepared, tinted && !ownTint, false)) {
+            bindMissing_ = true;
+            return {};
+        }
+        if (inPropPass_ && !ownTint) asked.passBind = {propPass_, prepared.material};
     }
     // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
     Material& target = *prepared.material;
     target.IncrementReferenceCount();
     prepared.block->addRef();
-    BindRecord* record = takeRecord(&target, prepared.block);
+    BindRecord* record = takeRecord(&target, prepared.block, ownTint);
     pendingBinds_.push_back(record);
     return {reinterpret_cast<uint64_t>(record)};
 }
 
-void StudioServices::modulate(void* handle, const float* color, float alpha) {
+bool StudioServices::hasProxies(void* material) { return materialOf(material)->HasProxy(); }
+void StudioServices::runProxies(void* material, void* proxyData) { materialOf(material)->CallBindProxy(proxyData); }
+bool StudioServices::isTranslucent(void* material) { return materialOf(material)->translucentNow(); }
+
+bool StudioServices::holdsModulation(void* handle, const float* color, float alpha) {
+    const Material* material = materialOf(handle);
+    if (const Material* page = material->subRectPage()) material = page;
+    return material->holdsModulation(color, alpha);
+}
+
+bool StudioServices::leavesNoDepth(void* handle) {
+    Material& material = *materialOf(handle);
+    return (material.translucentNow() && !material.IsAlphaTested()) || material.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW);
+}
+
+
+// Lua may read the values right after the draw, so a material that is still loading (one the shaders were just reset for) is waited for.
+bool StudioServices::modulate(void* handle, const float* color, float alpha) {
     Material& asked = *materialOf(handle);
-    if (asked.holdsModulation(color, alpha)) return;
-    // A sub-rectangle's page holds the values. A material still loading draws nothing and is left alone.
-    if (Material* ready = context_->readyMaterial(asked)) ready->modulateUnreported(color, alpha);
+    if (!asked.holdsModulation(color, alpha)) {
+        asked.requestLoad(G64_LOAD);
+        asked.awaitLoad();
+        // A sub-rectangle's page holds the values.
+        if (Material* ready = context_->readyMaterial(asked)) ready->modulateUnreported(color, alpha);
+    }
+    return asked.HasProxy();
 }
 
 void StudioServices::beginPropPass() {
@@ -321,7 +345,8 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
     scratch.boundRecord = record;
     IMaterialVar** params = record->block->params();
     const size_t count = record->block->size();
-    if (constants.isDefault()) {
+    const bool modulated = constants.modulated() && !record->ownTint;
+    if (!modulated && !constants.hasEye && !constants.glint) {
         renderContext.bindRecorded(*record->material, params, record->block->changeId);
         return;
     }
@@ -337,7 +362,7 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
         overrideVars.push_back(std::move(copy));
         return overrideVars.back().get();
     };
-    if (constants.modulated()) {
+    if (modulated) {
         if (MaterialVar* color = overrideVar("$color")) color->SetVecValue3(constants.color[0], constants.color[1], constants.color[2]);
         if (MaterialVar* alpha = overrideVar("$alpha")) alpha->SetFloatValue(constants.color[3]);
     }

@@ -106,7 +106,7 @@ public:
     // Game thread. Runs what Bind runs before it records anything (the load, the proxies, the snapshot of the variables) and hands the
     // result to the caller, who takes its own references on both objects. False when the material is not ready: its draws are skipped.
     // `tinted`: the draws bring a $color and $alpha of their own, so those of the snapshot may be old ones.
-    bool prepareBind(Material& material, void* proxyData, PreparedBind* prepared, bool tinted = false);
+    bool prepareBind(Material& material, void* proxyData, PreparedBind* prepared, bool tinted = false, bool runsProxies = true);
     // Game thread: the material a bind of `material` draws with, loaded and initialised by its shader; null while it cannot be drawn.
     Material* readyMaterial(Material& material);
 
