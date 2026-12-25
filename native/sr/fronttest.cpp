@@ -810,6 +810,65 @@ std::vector<Op> runDraws(StudioDrawer::Mode mode, unsigned threads, const PackLi
     return log;
 }
 
+// Baked light per vertex. The engine hands colour meshes to both calls: DrawModelStaticProp for the map's static props, DrawModel for an entity
+// of a $staticprop model (a physics prop) that no moving light reaches. Static props and entities, with and without colours, take turns:
+// every draw reads the colours of its own call, or none.
+void testBakedColours(const PackLibrary& library, const std::vector<std::string>& paths) {
+    struct Turn {
+        bool entity;
+        int colours;    // -1: the call has none
+    };
+    static constexpr Turn kTurns[] = {{false, 0}, {true, 1}, {true, -1}, {false, 1}, {true, -1}, {true, 0}, {false, -1}, {true, 1}};
+    for (const auto& [mode, threads] : {std::pair{StudioDrawer::Mode::Inline, 1u}, {StudioDrawer::Mode::Parallel, 3u}}) {
+        FrontRig rig(mode, threads);
+        Scene scene;
+        if (!loadScene(library, paths, rig, &scene, [](const HardwareModel& model) { return model.numBones == 1; })) {
+            check(false, "a model with one bone was found");
+            return;
+        }
+        size_t numGroups = 0;
+        for (const LodGeometry& lod : hardwareModelOf(&scene.hardware)->lodGeometry)
+            for (const HwGroup& group : lod.groups) numGroups = std::max<size_t>(numGroups, static_cast<size_t>(group.colorMeshId) + 1);
+        int meshes[2] = {};
+        std::vector<ColorMeshInfo> colours[2];
+        for (size_t set = 0; set < 2; ++set) {
+            colours[set].resize(numGroups);
+            for (ColorMeshInfo& colour : colours[set]) colour.mesh = reinterpret_cast<decltype(colour.mesh)>(&meshes[set]);
+        }
+        DrawModelInfo info = {};
+        info.studioHdr = scene.header.data();
+        info.hardwareData = &scene.hardware;
+        BoneMatrix place = {};
+        place.m[0][0] = place.m[1][1] = place.m[2][2] = 1.0f;
+        const auto draw = [&](const Turn& turn) {
+            info.colorMeshes = turn.colours < 0 ? nullptr : colours[turn.colours].data();
+            if (turn.entity) rig.front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(&place), nullptr, nullptr, {0, 0, 0}, 0);
+            else rig.front.DrawModelStaticProp(info, reinterpret_cast<const Matrix3x4&>(place), 0);
+        };
+        for (const Turn& turn : kTurns) draw(turn);
+        rig.front.EndFrame();
+        rig.render.presentFrame();
+        rig.render.executeFrames();
+
+        size_t turn = 0, draws = 0, wrong = 0;
+        uint64_t bound = 0;
+        for (const auto& frame : rig.render.frames)
+            for (const Op& op : frame) {
+                if (op.code == OpCode::Color) ++turn;    // the first operation of every draw
+                if (op.code == OpCode::ColorStream) bound = op.a;
+                if (op.code != OpCode::Draw || turn == 0 || turn > std::size(kTurns)) continue;
+                const int wanted = kTurns[turn - 1].colours;
+                ++draws;
+                wrong += bound != (wanted < 0 ? 0 : reinterpret_cast<uint64_t>(&meshes[wanted]));
+            }
+        printf("baked colours: %zu calls, %zu draws, %zu with other colours than their call's\n", turn, draws, wrong);
+        check(turn == std::size(kTurns) && draws >= std::size(kTurns), "every call was recorded");
+        check(wrong == 0, "static props and entities are drawn with the baked colours of their own call, or none");
+        check(bound == 0, "no colours stay bound after the last draw");
+        rig.front.UnloadModel(&scene.hardware);
+    }
+}
+
 // Slot 43 through the front: the model is read once, a second call releases the first one's vectors, and the caller can free what it was given.
 void testFrontTriangles(const PackLibrary& library, const std::vector<std::string>& paths) {
     EngineAllocator memory;
@@ -1628,6 +1687,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> candidates;
     for (size_t i = 0; i < paths.size() && candidates.size() < 60; i += std::max<size_t>(1, paths.size() / 180)) candidates.push_back(paths[i]);
     testPasses(library, candidates);
+    testBakedColours(library, candidates);
     testEyeGlintDraws(library, library.modelPaths());
     testEyelidDraws(library, library.modelPaths());
     testUnloadDuringDecals(library, candidates);
