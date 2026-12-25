@@ -45,7 +45,7 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures) {
     const std::shared_ptr<VarBlockPool>& pool = material.blockPool();
     const size_t count = material.varCount();
     VarBlock* block = pool->take();
-    if (block && block->vars_.size() != count) {
+    if (block && block->size() != count) {
         pool->noteDeleted();
         delete block;
         block = nullptr;
@@ -53,20 +53,18 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures) {
     if (!block) {
         pool->noteMade();
         block = new VarBlock(textures);
-        block->vars_.reserve(count);
+        block->vars_ = std::make_unique<MaterialVar[]>(count);
         block->pointers_.reserve(count);
         for (size_t index = 0; index < count; ++index) {
-            const MaterialVar* source = material.varAt(index);
-            auto copy = std::make_unique<MaterialVar>(source->GetName(), source->GetNameAsSymbol(), nullptr);
-            block->pointers_.push_back(copy.get());
-            block->vars_.push_back(std::move(copy));
+            block->vars_[index].takeName(*material.varAt(index));
+            block->pointers_.push_back(&block->vars_[index]);
         }
     }
     block->references_ = 1;
     block->lastBuffer = ~0ull;
     block->home_ = pool;
     for (size_t index = 0; index < count; ++index) {
-        MaterialVar& copy = *block->vars_[index];
+        MaterialVar& copy = block->vars_[index];
         copy.assignValue(*material.varAt(index));
         if (ITexture* texture = copy.storedTexture(); texture && texture != kLocalCubemapTexture) {
             textures.retain(texture);

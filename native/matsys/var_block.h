@@ -79,7 +79,7 @@ public:
 
     // The array a shader's DrawElements receives: the copies, in the order of the material's variables.
     IMaterialVar** params() { return pointers_.data(); }
-    size_t size() const { return vars_.size(); }
+    size_t size() const { return pointers_.size(); }
 
 private:
     friend class VarBlockPool;
@@ -92,7 +92,7 @@ private:
 
     TextureServices& textures_;
     std::shared_ptr<VarBlockPool> home_;   // where the block waits after its last reference; null once it is there
-    std::vector<std::unique_ptr<MaterialVar>> vars_;
+    std::unique_ptr<MaterialVar[]> vars_;   // in one piece: a material's first bind makes them on the game thread
     std::vector<IMaterialVar*> pointers_;
     std::vector<ITexture*> heldTextures_;
 };

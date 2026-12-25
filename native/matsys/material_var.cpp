@@ -133,11 +133,16 @@ VectorParse ParseVectorValue(const char* text, float out[4], int& count) {
 }
 
 MaterialVar::MaterialVar(std::string_view name, uint16_t symbol, IMaterialInternal* owner)
-    : name_(name), owner_(owner) {
+    : name_(std::make_shared<const std::string>(name)), owner_(owner) {
     m_nameSymbol = symbol;
 }
 
 MaterialVar::~MaterialVar() { releaseString(); }
+
+void MaterialVar::takeName(const MaterialVar& source) {
+    name_ = source.name_;
+    m_nameSymbol = source.m_nameSymbol;
+}
 
 std::unique_ptr<MaterialVar> MaterialVar::FromVmtNode(const VmtDoc& doc, uint32_t nodeIndex,
                                                       IMaterialInternal* owner) {

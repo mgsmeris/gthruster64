@@ -39,6 +39,8 @@ class MaterialVar final : public IMaterialVar {
 public:
     // `owner` is told about every change (slot ReportVarChanged); null for a var that stands alone.
     MaterialVar(std::string_view name, uint16_t symbol, IMaterialInternal* owner);
+    // A copy without an owner: takeName, then assignValue give it a source's name and value.
+    MaterialVar() = default;
     ~MaterialVar();
     MaterialVar(const MaterialVar&) = delete;
     MaterialVar& operator=(const MaterialVar&) = delete;
@@ -48,6 +50,8 @@ public:
     // strings, sections and 64-bit values.
     static std::unique_ptr<MaterialVar> FromVmtNode(const VmtDoc& doc, uint32_t node, IMaterialInternal* owner);
 
+    // The name and symbol of `source`; the text is shared with it.
+    void takeName(const MaterialVar& source);
     void setOwner(IMaterialInternal* owner) { owner_ = owner; }
     // Takes the whole value of `source` (type, numbers, string, texture, material, matrix, FourCC) and reports no change: for a
     // copy without an owner. The string and matrix storage this var already has is reused.
@@ -57,7 +61,7 @@ public:
     // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
     // kLocalCubemapTexture for "env_cubemap".
     ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
-    const char* GetName() const override { return name_.c_str(); }
+    const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }
     void SetFloatValue(float value) override;
     void SetIntValue(int value) override;
@@ -95,8 +99,8 @@ private:
     void storeString(const char* text);
     void changed();
 
-    std::string name_;
-    IMaterialInternal* owner_;
+    std::shared_ptr<const std::string> name_;   // never changes: copies of the var on other threads read it too
+    IMaterialInternal* owner_ = nullptr;
     ITexture* texture_ = nullptr;
     IMaterial* material_ = nullptr;
     std::unique_ptr<VMatrix> matrix_;
