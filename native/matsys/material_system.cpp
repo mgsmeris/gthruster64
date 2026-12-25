@@ -92,6 +92,12 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
         return &shaderDll;
     }
     if (!std::strcmp(name, kMaterialExtensionName)) return static_cast<IG64MaterialSystem*>(&prefetch_);
+    if (!std::strcmp(name, sr::kPlainBindName) && renderMode() == RenderMode::Immediate) {
+        static constexpr sr::PlainBind kPlainBind{[](void* context, void* material) {
+            static_cast<RenderContext*>(static_cast<IMatRenderContext*>(context))->bindWithoutProxies(static_cast<IMaterial*>(material));
+        }};
+        return const_cast<sr::PlainBind*>(&kPlainBind);
+    }
     if (!std::strcmp(name, sr::kStudioServicesName) && renderMode() != RenderMode::Immediate) return studio_.serviceSet();
     // The shader API's interfaces that the engine, client.dll, studiorender and vguimatsurface ask the material system for
     // (docs/gmod-materialsystem.md 9); the engine stops with "Could not get the debug texture info interface!" without the first.

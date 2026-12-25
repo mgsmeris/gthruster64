@@ -123,6 +123,12 @@ void RenderContext::Bind(IMaterial* material, void* proxyData) {
     immediate_.bind(*target, materialOf(material));
 }
 
+void RenderContext::bindWithoutProxies(IMaterial* material) {
+    Material* target = drawnMaterial(material);
+    target->Precache();
+    immediate_.bind(*target, materialOf(material));
+}
+
 // Everything a state or draw command reads of the context itself; the shader API's state is copied by the shader API.
 void RenderContext::copyDrawState(const RenderContext& from) {
     immediate_.copyDrawState(from.immediate_);

@@ -17,4 +17,12 @@ struct StudioServiceSet {
     GeometryService* geometry;
 };
 
+// Without a render thread the material system serves this name instead: a bind that leaves out the material's proxies. The drawer has run
+// them where stock runs them, before the draw is recorded; the interface's Bind would run them at the wrong time.
+constexpr const char kPlainBindName[] = "G64PlainBind001";
+
+struct PlainBind {
+    void (*bind)(void* renderContext, void* material);   // IMatRenderContext*, IMaterial*
+};
+
 }   // namespace sr

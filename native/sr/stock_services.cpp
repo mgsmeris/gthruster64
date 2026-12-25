@@ -91,7 +91,8 @@ struct StockFront::Geometry {
     std::atomic<bool> resident{false};
 };
 
-StockFront::StockFront(g64ms::IMaterialSystem& system) : system_(system), gameThread_(std::this_thread::get_id()), saved_(std::make_unique<Saved>()) {}
+StockFront::StockFront(g64ms::IMaterialSystem& system)
+    : system_(system), plainBind_(static_cast<const PlainBind*>(system.QueryInterface(kPlainBindName))), gameThread_(std::this_thread::get_id()), saved_(std::make_unique<Saved>()) {}
 
 StockFront::~StockFront() {
     for (Prepared* prepared : pendingBinds_) delete prepared;
@@ -216,7 +217,8 @@ void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const 
             var->SetTextureValue(static_cast<g64ms::ITexture*>(constants.glint));
         }
     }
-    context.Bind(material, prepared->proxyData);
+    if (plainBind_) plainBind_->bind(&context, material);
+    else context.Bind(material, prepared->proxyData);
 }
 
 void StockFront::unbind(g64ms::IMatRenderContext&) {

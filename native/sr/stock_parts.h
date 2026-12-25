@@ -4,6 +4,7 @@
 // the order of everything is the render context's.
 #pragma once
 #include "a2_api.h"
+#include "a2_connect.h"
 #include "context_stream.h"
 #include "geometry_api.h"
 #include "direct_path.h"
@@ -31,7 +32,7 @@ public:
     BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
     bool hasProxies(void* material) override;
     void runProxies(void* material, void* proxyData) override;
-    bool bindRunsProxies() const override { return true; }
+    bool bindRunsProxies() const override { return !plainBind_; }
     bool isTranslucent(void* material) override;
     void* depthMaterial(void* material, bool colour) override;
     void writeEyeVars(void* material, const EyeVars& vars) override;
@@ -69,6 +70,7 @@ private:
     ::IMesh* rangeMesh(g64ms::IMatRenderContext& context, Geometry& geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount);
 
     g64ms::IMaterialSystem& system_;
+    const PlainBind* plainBind_;   // null: the game's material system, whose Bind runs the proxies
     std::thread::id gameThread_;
     uint64_t frame_ = 0;
     std::optional<bool> takesMorphs_;
