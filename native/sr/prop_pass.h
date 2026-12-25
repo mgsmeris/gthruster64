@@ -35,6 +35,6 @@ protected:
 };
 
 using GetPropPassFn = PropPass* (*)();
-inline constexpr char kGetPropPassExport[] = "G64StudioPropPass2";
+inline constexpr char kGetPropPassExport[] = "G64StudioPropPass3";
 
 }   // namespace sr
