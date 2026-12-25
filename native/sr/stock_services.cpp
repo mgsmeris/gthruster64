@@ -109,6 +109,12 @@ BindToken StockFront::prepareBind(void* material, void* proxyData) {
     return {reinterpret_cast<uint64_t>(prepared)};
 }
 
+void StockFront::clearModulation(void* handle) {
+    auto* material = static_cast<IMaterial*>(handle);
+    material->ColorModulate(1.0f, 1.0f, 1.0f);
+    material->AlphaModulate(1.0f);
+}
+
 float StockFront::pixelWidthOfSphere(const float origin[3], float radius) {
     return system_.GetRenderContext()->ComputePixelWidthOfSphere(Vector(origin[0], origin[1], origin[2]), radius);
 }

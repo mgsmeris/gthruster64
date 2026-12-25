@@ -465,6 +465,14 @@ int main(int argc, char** argv) {
     }
     check(geometryService.isResident(handle), "the geometry becomes resident");
 
+    float own[3], left[3];
+    flat->GetColorModulation(&own[0], &own[1], &own[2]);   // red, from the material's $color
+    flat->AlphaModulate(0.5f);
+    front.clearModulation(flat);
+    flat->GetColorModulation(&left[0], &left[1], &left[2]);
+    check(left[0] == 1.0f && left[1] == 1.0f && left[2] == 1.0f && flat->GetAlphaModulation() == 1.0f, "a model drawn without a modulation leaves $color and $alpha at 1");
+    flat->ColorModulate(own[0], own[1], own[2]);
+
     for (size_t index = 0; index < scenes.size(); ++index) {
         const Scene& scene = scenes[index];
         std::printf("scene: %s\n", scene.name);

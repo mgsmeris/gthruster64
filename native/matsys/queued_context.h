@@ -106,6 +106,8 @@ public:
     // Game thread. Runs what Bind runs before it records anything (the load, the proxies, the snapshot of the variables) and hands the
     // result to the caller, who takes its own references on both objects. False when the material is not ready: its draws are skipped.
     bool prepareBind(Material& material, void* proxyData, PreparedBind* prepared);
+    // Game thread: the material a bind of `material` draws with, loaded and initialised by its shader; null while it cannot be drawn.
+    Material* readyMaterial(Material& material);
 
     // The view being recorded, for the occluder depth (docs/hiz-occlusion.md). Whether it is the scene's: the back buffer and its
     // depth, the whole viewport, a perspective projection whose depth follows the distance alone (no oblique near plane), the full

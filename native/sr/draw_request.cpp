@@ -208,6 +208,8 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
 
     const ContextBlock* block = context.snapshot(front_);
 
+    const bool modulated = block->color[0] != 1.0f || block->color[1] != 1.0f || block->color[2] != 1.0f || block->alpha != 1.0f;
+
     // The material of every mesh the body and skin show, in draw order; proxies run here, on the game thread. The pass
     // filters (opaque only, translucent only) skip a mesh by giving it no bind.
     // The lists live on the stack, not in the drawer: a proxy may be Lua that draws another model before this one is recorded.
@@ -230,6 +232,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
                 const bool filtered = ((args.flags & kDrawOpaqueOnly) && translucent) || ((args.flags & kDrawTranslucentOnly) && !translucent);
                 // A shadow pass draws every mesh the model shows, whatever its own material.
                 const bool wanted = (args.passes & kPassShadows) || !filtered;
+                if (chosen && wanted && !modulated) front_.clearModulation(chosen);
                 binds.push_back(chosen && wanted ? front_.prepareBind(chosen, args.proxyData) : BindToken{});
                 meshIds.push_back(mesh);
             }

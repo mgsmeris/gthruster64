@@ -43,6 +43,7 @@ public:
     // sr::RenderFront
     sr::OrderedSlot reserveOrdered() override;
     sr::BindToken prepareBind(void* material, void* proxyData) override;
+    void clearModulation(void* material) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const sr::LightDesc* lights) override;

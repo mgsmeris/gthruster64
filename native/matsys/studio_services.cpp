@@ -194,6 +194,17 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData) {
     return {reinterpret_cast<uint64_t>(record)};
 }
 
+void StudioServices::clearModulation(void* handle) {
+    Material* ready = context_->readyMaterial(*materialOf(handle));
+    if (!ready) return;
+    Material& material = *ready;
+    // Only a changed value is written: every write makes the next bind copy the variables again.
+    float red, green, blue;
+    material.GetColorModulation(&red, &green, &blue);
+    if (red != 1.0f || green != 1.0f || blue != 1.0f) material.ColorModulate(1.0f, 1.0f, 1.0f);
+    if (material.GetAlphaModulation() != 1.0f) material.AlphaModulate(1.0f);
+}
+
 void StudioServices::beginPropPass() {
     ++propPass_;
     inPropPass_ = true;

@@ -401,20 +401,27 @@ void QueuedRenderContext::SetPIXMarker(unsigned long color, const char* name) {
 
 // ---- binding
 
-bool QueuedRenderContext::prepareBind(Material& material, void* proxyData, PreparedBind* prepared) {
+Material* QueuedRenderContext::readyMaterial(Material& material) {
     material.requestLoad(G64_LOAD);
     // A material from CreateMaterial is often drawn once, into a render target in the frame that made it, and stock draws it:
     // its load (only the shader's initialisation: the .vmt came parsed) is finished here instead of standing in.
     if (material.IsManuallyCreated()) material.awaitLoad();
-    if (material.loadPending() || material.loadFailed()) return false;   // a failed file stays failed: no render-thread sync each bind
+    if (material.loadPending() || material.loadFailed()) return nullptr;   // a failed file stays failed: no render-thread sync each bind
     // A sub-rectangle draws with its page (stock's forwards every drawing call to it): the page is what is loaded and captured.
-    if (Material* page = material.subRectPage()) return prepareBind(*page, proxyData, prepared);
+    if (Material* page = material.subRectPage()) return readyMaterial(*page);
     // Without a load job (a synchronous dictionary, or a material uncached since its job) the render thread initialises the material
     // before the variables are copied below, so that they are the ones its shader made.
     if (!material.shaderReady()) {
         sync([&material](RenderContext&) { material.Precache(); });
-        if (material.loadFailed()) return false;
+        if (material.loadFailed()) return nullptr;
     }
+    return &material;
+}
+
+bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, PreparedBind* prepared) {
+    Material* ready = readyMaterial(asked);
+    if (!ready) return false;
+    Material& material = *ready;
     // Proxies are made and run here, on the game thread, before the variables are copied for this draw.
     material.ensureProxies();
     if (material.HasProxy()) material.CallBindProxy(proxyData);

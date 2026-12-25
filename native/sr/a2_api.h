@@ -138,6 +138,9 @@ public:
     // Game thread.
     virtual OrderedSlot reserveOrdered() = 0;
     virtual BindToken prepareBind(void* material, void* proxyData) = 0;
+    // Before the prepareBind of a mesh without a colour modulation: the material's $color and $alpha become 1 and stay so. Stock writes
+    // its modulation into them for every mesh it draws (studiorender 0x4B2F, 0x4B57), so on a model those of the .vmt never show.
+    virtual void clearModulation(void* material) { (void)material; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;
     // The light of the draws that follow, on the material system's context as stock keeps it: the game changes it there itself between
     // two calls of the studio renderer (the engine turns the local lights off for static props with baked colours).
