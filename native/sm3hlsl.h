@@ -50,7 +50,7 @@ struct Options
     uint32_t alphaFunc = 0;      // D3DCMPFUNC; 0 or 8 (always) = no alpha test
     uint32_t fog = Fog_None;     // pixel shaders below 3.0
     uint32_t clipMask = 0;       // vertex shaders: enabled user clip planes
-    uint32_t shadowMask = 0;     // pixel samplers bound to depth textures (comparison)
+    uint32_t shadowMask = 0;     // pixel samplers bound to depth textures (comparison; ignored for cube and volume samplers)
     uint32_t softShadows = 0;    // 1: those compares are filtered over a disc (gfx_soft_shadows); only with a shadowMask
     uint32_t reversedZ = 0;      // 1: the depth buffer is reversed (gfx_reversed_z, sa12/depth.h): shadow compares and a written depth are 1 minus the stock value
     uint32_t uintInputs = 0;     // vertex inputs v# fed unsigned integers (UBYTE4)
@@ -774,7 +774,7 @@ private:
             std::string c = ty == 2 ? uv + ".xy" : uv + ".xyz";
             std::string tex = (m_pixel ? "tex" : "vtex") + std::to_string(sn), smp = (m_pixel ? "smp" : "vsmp") + std::to_string(sn);
             std::string v;
-            if (m_pixel && (m_o.shadowMask >> sn & 1))
+            if (ComparesDepth(sn))
             {
                 std::string w = ctl == 1 ? uv + ".w" : "1.0";
                 const std::string z = (m_o.reversedZ ? "(1.0 - " + uv + ".z / " + w + ")" : uv + ".z / " + w);
@@ -794,6 +794,14 @@ private:
             err = "opcode " + std::to_string(op) + " not supported";
             return false;
         }
+    }
+
+    // Does this pixel sampler compare with a shadow map? Only a 2D one can: a cube or volume sampler whose slot still holds a shadow
+    // map from an earlier draw is read without a comparison (the draw binds an empty texture of the declared type).
+    bool ComparesDepth(int sampler) const
+    {
+        const int type = m_samplerType[sampler];
+        return m_pixel && (m_o.shadowMask >> sampler & 1) && (type == 0 || type == 2);
     }
 
     // A ps 1.x sample of a stage: its texture type decides how many coordinates count.
@@ -971,7 +979,7 @@ private:
             if (m_pixel)
             {
                 o += std::string(tt) + " tex" + n + " : register(t" + n + ");\n";
-                if (m_o.shadowMask >> i & 1) o += "SamplerComparisonState cmp" + n + " : register(s" + n + ");\n";
+                if (ComparesDepth(i)) o += "SamplerComparisonState cmp" + n + " : register(s" + n + ");\n";
                 else o += "SamplerState smp" + n + " : register(s" + n + ");\n";
             }
             else

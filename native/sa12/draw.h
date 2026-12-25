@@ -1412,7 +1412,7 @@ private:
             bool has = t && t->srv[i].ptr && t->type[i] == want;
             if (!has) unbound |= 1u << i;
             b.srv[i] = has ? t->srv[i] : nullSrv[want];
-            b.smp[i] = has ? t->smp[i] : (i < 16 && t && (t->depthMask >> i & 1)) ? compareSmp : defaultSmp;
+            b.smp[i] = has ? t->smp[i] : (i < 16 && want == 2 && t && (t->depthMask >> i & 1)) ? compareSmp : defaultSmp;
         }
     }
 

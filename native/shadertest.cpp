@@ -2,10 +2,12 @@
 //
 // Every shader of the corpus (shadercorpus.py: the bytecode GMod ships) is translated to
 // HLSL and compiled with the system d3dcompiler_47.dll to vs_5_0 / ps_5_0, on all cores.
-// ps 1.x shaders are compiled with each texture type on every stage.
+// ps 1.x shaders are compiled with each texture type on every stage, and later pixel shaders with a cube
+// or volume sampler also with a shadow map in every slot (a slot keeps the texture of an earlier draw).
 // Failures are grouped by reason, with one example each.
 //
 //   shadertest <corpus folder> [step]     step N: every Nth shader (default 1: all)
+//   shadertest <corpus folder> --digest    a hash of all translations, to compare before and after a change of the translator
 //   shadertest <corpus folder> --show <sha1> [alpha] [fog] [shadowmask]
 //
 // Exit code 0 when every shader (models 1.1-3.0) translates and compiles.
@@ -49,12 +51,13 @@ static std::string FirstLine(const std::string& s)
 }
 
 // Translates and compiles one shader. Empty on success, else the reason.
-static std::string One(const std::vector<uint32_t>& code, const sm3::Options& o, std::string* hlslOut = nullptr)
+static std::string One(const std::vector<uint32_t>& code, const sm3::Options& o, std::string* hlslOut = nullptr, sm3::Info* infoOut = nullptr)
 {
     std::string hlsl, err;
     sm3::Info info;
     if (!sm3::Translate(code.data(), code.size(), o, hlsl, info, err)) return "translate: " + err;
     if (hlslOut) *hlslOut = hlsl;
+    if (infoOut) *infoOut = info;
     // constIB clear: the device skips writing ci[] and cb, so the shader must not read them
     if (!info.constIB)
     {
@@ -70,6 +73,40 @@ static std::string One(const std::vector<uint32_t>& code, const sm3::Options& o,
     if (blob) blob->Release();
     if (msg) msg->Release();
     return why;
+}
+
+static uint32_t SamplersOfType(const sm3::Info& info, bool flat)
+{
+    uint32_t mask = 0;
+    for (int i = 0; i < 16; i++) if ((info.samplers >> i & 1) && (info.samplerType[i] == 0 || info.samplerType[i] == 2) == flat) mask |= 1u << i;
+    return mask;
+}
+
+// Every shader translated plainly, and with shadow maps in its 2D samplers (hard, and filtered with reversed depth).
+static int Digest(const std::string& dir, const std::vector<Entry>& all)
+{
+    uint64_t hash = 0xcbf29ce484222325ull;
+    size_t translations = 0;
+    auto add = [&](const std::string& hlsl) { for (unsigned char c : hlsl) hash = (hash ^ c) * 0x100000001b3ull; translations++; };
+    for (const Entry& e : all)
+    {
+        std::vector<uint32_t> code;
+        std::string hlsl, err;
+        sm3::Info info;
+        if (!ReadFileAll(dir + "/" + e.sha + ".bin", code) || !sm3::Translate(code.data(), code.size(), {}, hlsl, info, err)) { printf("FAIL: %s: %s\n", e.sha.c_str(), err.c_str()); return 1; }
+        add(hlsl);
+        sm3::Options shadow;
+        shadow.shadowMask = info.pixel && info.major >= 2 ? SamplersOfType(info, true) : 0;
+        if (!shadow.shadowMask) continue;
+        for (uint32_t filtered : { 0u, 1u })
+        {
+            shadow.softShadows = shadow.reversedZ = filtered;
+            sm3::Translate(code.data(), code.size(), shadow, hlsl, info, err);
+            add(hlsl);
+        }
+    }
+    printf("%zu translations of %zu shaders, digest %016llx\n", translations, all.size(), static_cast<unsigned long long>(hash));
+    return 0;
 }
 
 int main(int argc, char** argv)
@@ -94,6 +131,7 @@ int main(int argc, char** argv)
         return why.empty() ? 0 : 1;
     }
 
+    const bool digest = argc > 2 && !strcmp(argv[2], "--digest");
     int step = argc > 2 ? atoi(argv[2]) : 1;
     if (step < 1) step = 1;
     std::vector<Entry> all;
@@ -111,8 +149,9 @@ int main(int argc, char** argv)
         }
     }
     if (all.empty()) { printf("FAIL: empty corpus\n"); return 1; }
+    if (digest) return Digest(dir, all);
 
-    std::atomic<size_t> next{ 0 }, ok{ 0 };
+    std::atomic<size_t> next{ 0 }, ok{ 0 }, shadowed{ 0 };
     std::mutex mu;
     std::map<std::string, std::pair<int, std::string>> fails;   // reason -> count, example
     std::map<std::string, std::pair<int, int>> byModel;         // model -> ok, total
@@ -126,7 +165,19 @@ int main(int argc, char** argv)
             const Entry& e = all[i];
             std::string model = e.kind + e.ver;
             std::vector<uint32_t> code;
-            std::string why = ReadFileAll(dir + "/" + e.sha + ".bin", code) ? One(code, o) : "unreadable";
+            sm3::Info info;
+            std::string why = ReadFileAll(dir + "/" + e.sha + ".bin", code) ? One(code, o, nullptr, &info) : "unreadable";
+            if (why.empty() && info.pixel && info.major >= 2 && SamplersOfType(info, false))
+            {
+                sm3::Options stale = o;
+                stale.shadowMask = info.samplers & 0xFFFF;
+                for (uint32_t filtered : { 0u, 1u })
+                {
+                    stale.softShadows = filtered;
+                    if (why.empty()) why = One(code, stale);
+                    if (why.empty()) shadowed++;
+                }
+            }
             if (why.empty() && e.kind == "ps" && e.ver[0] == '1')
             {
                 // ps 1.x take the texture type from the bound texture: every stage a cube, then a volume
@@ -157,6 +208,7 @@ int main(int argc, char** argv)
 
     size_t failed = all.size() - ok;
     printf("shader translator: %zu of %zu shaders compile (%zu failed), %.0f s\n", ok.load(), all.size(), failed, secs);
+    printf("  %zu variants with a shadow map in every slot, one of them a cube or volume, compile\n", shadowed.load());
     for (auto& [m, v] : byModel) printf("  %-6s %d / %d\n", m.c_str(), v.first, v.second);
     std::vector<std::pair<int, std::string>> order;
     for (auto& [k, v] : fails) order.push_back({ v.first, k });
