@@ -40,6 +40,7 @@ class KeyValuesProxyBridge final : public ProxyKeyValuesBridge {
 public:
     KeyValues* build(const VmtDoc& doc, uint32_t node) override;
     void release(KeyValues* keyValues) override;
+    std::unique_ptr<VmtDoc> read(KeyValues& tree) override { return VmtFromKeyValues(tree); }
 };
 
 }   // namespace g64ms

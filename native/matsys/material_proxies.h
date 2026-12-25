@@ -7,6 +7,7 @@
 // setup at RVA 0xF2B0 of materialsystem.dll, sha256 2f26f006...e788).
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -39,6 +40,8 @@ public:
     virtual ~ProxyKeyValuesBridge() = default;
     virtual KeyValues* build(const VmtDoc& doc, uint32_t node) = 0;
     virtual void release(KeyValues* keyValues) = 0;
+    // The document of a tree the caller keeps (IMaterial::SetShaderAndParams).
+    virtual std::unique_ptr<VmtDoc> read(KeyValues& tree) = 0;
 };
 
 constexpr size_t kMaxProxiesPerMaterial = 256;

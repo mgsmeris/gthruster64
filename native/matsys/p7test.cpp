@@ -790,6 +790,7 @@ struct FakeBridge final : ProxyKeyValuesBridge {
         return reinterpret_cast<KeyValues*>(this);
     }
     void release(KeyValues*) override { ++released; }
+    std::unique_ptr<VmtDoc> read(KeyValues&) override { return nullptr; }
 };
 
 std::vector<std::string> g_warnings;

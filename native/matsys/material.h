@@ -227,7 +227,8 @@ public:
     void GetColorModulation(float* r, float* g, float* b) override;             // page
     MorphFormat_t GetMorphFormat() const override;                              // page
     IMaterialVar* FindVarFast(const char* name, unsigned int* token) override;
-    void SetShaderAndParams(KeyValues*) override { G64_UNIMPLEMENTED(); }
+    // The client gives a material that outlived the Lua state its new parameters this way, when CreateMaterial names it again.
+    void SetShaderAndParams(KeyValues* keyValues) override;                     // page
     const char* GetShaderName() const override;                                 // page
     void DeleteIfUnreferenced() override;
     bool IsSpriteCard() override;                                               // page

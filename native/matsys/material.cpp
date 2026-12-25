@@ -741,6 +741,22 @@ void Material::SetShader(const char* shaderName) {
     changeId_.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Stock 0x11A80. A .vmt of the material's own name whose root is "patch" is laid over the parameters there; here it is not.
+void Material::SetShaderAndParams(KeyValues* keyValues) {
+    if (Material* page = subRectPage()) return page->SetShaderAndParams(keyValues);
+    Uncache(false);
+    dropReplacement();
+    manual_ = true;
+    shaderOverride_.clear();
+    ProxyKeyValuesBridge* bridge = dict_.proxyHost().bridge();
+    source_ = keyValues && bridge ? bridge->read(*keyValues) : nullptr;
+    textNodes_.clear();
+    unread_ = !source_;
+    failed_ = false;
+    Precache();
+    ensureProxies();
+}
+
 void Material::Refresh() {
     if (Material* page = subRectPage()) return page->Refresh();
     Uncache(false);
@@ -781,7 +797,8 @@ void Material::Uncache(bool preserveVars) {
     releaseRepresentativeTexture();
     proxies_.release();
     proxiesBuilt_ = false;
-    if (!preserveVars) {
+    // As stock (0x1240F): a material told to keep them has its vars for as long as anything holds it.
+    if (!preserveVars && !(keepVars_ && GetReferenceCount() > 0)) {
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
         releasePublishedVars();
         closeBlockPool();
