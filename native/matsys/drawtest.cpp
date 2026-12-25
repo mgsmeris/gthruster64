@@ -1343,8 +1343,10 @@ int main(int argc, char** argv) {
                 queued.finish();
                 return out;
             };
-            // The instanced shaders and pipelines are made in the background: asked for once, then waited for.
-            renderProps(nullptr, true, false);
+            const uint64_t propDraws = static_cast<uint64_t>(kProps) * (kPropFrames - kWarmFrames);
+            // The instanced shaders and pipelines are made in the background, the pipelines on a thread of their own that Sa12LiveState does
+            // not count: drawn until every prop is an instance (a driver without the pipelines in its cache takes longer than a few frames).
+            for (int attempt = 0; attempt < 200 && renderProps(nullptr, true, false).instances != propDraws; ++attempt) Sleep(10);
             for (int compiling = 1, queued = 1, shaderCount, pipelines; compiling || queued; Sleep(1)) {
                 char now[2];
                 Sa12LiveState(&compiling, &queued, &shaderCount, &pipelines, now, sizeof now);
@@ -1372,7 +1374,6 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(groupedOnWorkers.instancedDraws), static_cast<unsigned long long>(groupedOnWorkers.instances),
                         static_cast<unsigned long long>(workerRuns.runs), static_cast<unsigned long long>(workerRuns.dropped),
                         workerRuns.dropped && workerRuns.lastHazard ? ", last hazard: " : "", workerRuns.dropped && workerRuns.lastHazard ? workerRuns.lastHazard : "");
-            const uint64_t propDraws = static_cast<uint64_t>(kProps) * (kPropFrames - kWarmFrames);
             check(oneByOne.draws == propDraws && oneByOne.held == 0, "instancing off: one draw per prop, none held", std::to_string(oneByOne.draws));
             check(grouped.held == propDraws && grouped.instances == propDraws, "instancing on: every prop held and drawn as an instance",
                   std::to_string(grouped.held) + " held, " + std::to_string(grouped.instances) + " instances");
