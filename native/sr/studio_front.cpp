@@ -316,6 +316,8 @@ DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareDat
     args.proxyData = info.clientEntity;
     args.flags = flags;
     args.passes = passes;
+    // Baked light per vertex: static props, and entities of a $staticprop model that no moving light reaches (stock 13FD0 serves both calls).
+    args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     if (passes & kPassDecals) {
         args.decals = decalListOf(info.decals);
         if (info.staticLighting) args.decalLighting = decalLightingOf(info);
@@ -464,7 +466,6 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
     PropPicture picture;
     const bool mayBePicture = farView && args.passes == kPassModel && services_->front->drawsPictures() && pictureOf(info, modelToWorld, flags, &picture);
     if (mayBePicture && services_->front->drawPropPicture(picture)) return leaveOut();
-    args.colorMeshes = !services_->colorMeshesUsed || services_->colorMeshesUsed() ? info.colorMeshes : nullptr;
     args.groupable = true;
     drawer_->drawModel(context_, args, nullptr);
     if (mayBePicture) services_->front->endPropPicture();

@@ -50,7 +50,7 @@ struct DrawArgs {
     std::shared_ptr<DecalList> decals;                 // drawn by kPassDecals
     const ShadowCaster* shadows = nullptr;             // drawn by kPassShadows
     int numShadows = 0;
-    const ColorMeshInfo* colorMeshes = nullptr;        // a static prop's per vertex lighting, one entry per mesh of the LOD
+    const ColorMeshInfo* colorMeshes = nullptr;        // the model's baked light per vertex, one entry per group of every LOD
     EyeGlint* eyeGlint = nullptr;                      // makes the $glint of the eyes the draw shows; without it they are drawn without one
     GlintOptions glintOptions;
 };
