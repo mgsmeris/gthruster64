@@ -9,6 +9,8 @@
 //     (a slider over farview::Steps with its choice shown beside it; a list when the slider's code is not the known one), finer
 //     mip levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
 //     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
+//   - A method the renderer refuses while the page exists (a module that turns out not to start) leaves the list, and the page
+//     then shows the method that runs in its place if it was the one chosen (RefreshAaList). Other choices stay as they are.
 //   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
 //     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output, gfx_render_scale
 //     and the gfx_ switches.
@@ -17,13 +19,16 @@
 //   COptionsSubVideoAdvancedDlg vtable 138E20: slot 0x778 Activate (1A390; the base Activate, then OnResetData unless the
 //   dialog holds unapplied changes), 0x8D0 ApplyChanges (1A410; returns at once unless byte +2EF, set by OK, is set; writes
 //   every setting as "<convar> <value>" through IVEngineClient::ClientCmd_Unrestricted), 0x8D8 OnResetData (1BA30; reads the
-//   convars into the lists). Fields: +308 the anti-aliasing ComboBox, the other lists from +2F8 to +360.
+//   convars into the lists), 0x320 OnThink (9E950, Frame's; every frame while the dialog is visible). Fields: +308 the
+//   anti-aliasing ComboBox, the other lists from +2F8 to +360.
 //   vgui: ComboBox ctor 928E0 (this, parent, name, lines, allowEdit, most-derived flag), 548h bytes; its menu at +4E8; AddItem
-//   vtable 0x900 (text, KeyValues* copied); ActivateItem 0x950; GetActiveItemUserData 934B0. Label ctor 82DF0 (this, parent,
-//   name, text, most-derived flag), 230h bytes. Panel::FindChildByName 6E010. operator new 263E0. KeyValues operator new
-//   600C0, ctor (name, key, int) 5FF60, GetInt 60860, deleteThis 63F50. MenuItem vtable 160B38: slot 88 ApplySchemeSettings
-//   (BBC30), which sets the scheme's Menu colours through Button::SetDefaultColor (vtable 0x870) and SetArmedColor (0x878);
-//   its user data at +2D8. IPanel (vgui2.dll VGUI_Panel009) has the virtual destructor first, so its slots are the public
+//   vtable 0x900 (text, KeyValues* copied); ActivateItem 0x950; GetActiveItemUserData 934B0; RemoveAll 93EE0, which is a jump to
+//   its menu's DeleteAllItems (B84F0: marks the items for deletion and empties the lists, but keeps the id of the active item).
+//   Label ctor 82DF0 (this, parent, name, text, most-derived flag), 230h bytes. Panel::FindChildByName 6E010. operator new
+//   263E0. KeyValues operator new 600C0, ctor (name, key, int) 5FF60, GetInt 60860, deleteThis 63F50. MenuItem vtable 160B38:
+//   slot 88 ApplySchemeSettings (BBC30), which sets the scheme's Menu colours through Button::SetDefaultColor (vtable 0x870) and
+//   SetArmedColor (0x878); its user data at +2D8.
+//   IPanel (vgui2.dll VGUI_Panel009) has the virtual destructor first, so its slots are the public
 //   header's plus one (FindChildByName calls GetChildCount at 0x88, GetChild at 0x90, GetPanel at 0x1B8).
 //   vgui::Slider ctor 88DC0 (this, parent, name, most-derived flag), 238h bytes (its build factory, 893D0), vtable 14D4A8 with 237
 //   slots, the ones of the public Slider.h from 0x6A0 on in its order: SetValue (value, send the change message), GetValue 0x6A8,
@@ -53,8 +58,10 @@ namespace gameui_video {
 constexpr DWORD kImageSize = 0x203000, kTimeStamp = 0x6B11EB83;
 constexpr size_t RvaDialogVt = 0x138E20, RvaActivate = 0x1A390, RvaApplyChanges = 0x1A410, RvaResetData = 0x1BA30;
 constexpr size_t SlotActivate = 0x778 / 8, SlotApplyChanges = 0x8D0 / 8, SlotResetData = 0x8D8 / 8;
+constexpr size_t RvaThink = 0x9E950, SlotThink = 0x320 / 8;
 constexpr size_t RvaMenuItemVt = 0x160B38, RvaMenuItemScheme = 0xBBC30, SlotMenuItemScheme = 88;
 constexpr size_t RvaOperatorNew = 0x263E0, RvaComboCtor = 0x928E0, RvaLabelCtor = 0x82DF0, RvaFindChild = 0x6E010, RvaActiveUserData = 0x934B0;
+constexpr size_t RvaComboRemoveAll = 0x93EE0, RvaMenuDeleteAll = 0xB84F0;
 constexpr size_t RvaKvNew = 0x600C0, RvaKvCtor = 0x5FF60, RvaKvGetInt = 0x60860, RvaKvDelete = 0x63F50;
 constexpr size_t ComboBytes = 0x548, LabelBytes = 0x230, KeyValuesBytes = 0x40;
 constexpr size_t VtAddItem = 0x900, VtActivateItem = 0x950, VtSetDefaultColor = 0x870, VtSetArmedColor = 0x878;
@@ -75,6 +82,9 @@ inline const Code KnownCode[] = {
     { RvaLabelCtor, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89 } },
     { RvaFindChild, { 0x40, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83 } },
     { RvaActiveUserData, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x89 } },
+    { RvaComboRemoveAll, { 0x48, 0x8B, 0x89, 0xE8, 0x04, 0x00, 0x00, 0xE9, 0x04, 0x46, 0x02, 0x00 } },
+    { RvaMenuDeleteAll, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89 } },
+    { RvaThink, { 0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B } },
     { RvaKvNew, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xFF, 0x15, 0x29 } },
     { RvaKvCtor, { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48 } },
     { RvaKvGetInt, { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x41, 0x8B, 0xD8, 0x45, 0x33, 0xC0 } },
@@ -118,6 +128,7 @@ constexpr uint32_t kItemTextColour = 0xFFEBEBEB;       // Color(235, 235, 235): 
 constexpr uint32_t kCostColour[4] = { 0xFF286E28, 0xFF1E7882, 0xFF195596, 0xFF23238C };
 constexpr uint32_t kCostArmedColour[4] = { 0xFF3C963C, 0xFF2DA0AF, 0xFF2873C3, 0xFF3737B9 };
 constexpr int kNoCost = -1;
+constexpr uint64_t kAaCheckMs = 250;                   // how often the open page asks the renderer for refused methods
 
 using ComboCtorFn = void* (*)(void* self, void* parent, const char* name, int lines, bool allowEdit, int mostDerived);
 using LabelCtorFn = void* (*)(void* self, void* parent, const char* name, const char* text, int mostDerived);
@@ -131,6 +142,7 @@ using KvGetIntFn = int (*)(void* keyValues, const char* key, int fallback);
 using KvDeleteFn = void (*)(void* keyValues);
 using FindChildFn = void* (*)(void* panel, const char* name, bool recurse);
 using ActiveUserDataFn = void* (*)(void* combo);
+using ComboRemoveAllFn = void (*)(void* combo);
 using DialogFn = void (*)(void* dialog);
 using SchemeFn = void (*)(void* panel, void* scheme);
 
@@ -196,6 +208,8 @@ struct Page {
     void* switchCombos[kSwitchCount] = {};
     std::vector<AaChoice> aaChoices;
     std::vector<int> aaItemIds;
+    uint64_t aaAvailable = 0;        // AvailableAaMethods when the list was filled
+    uint64_t aaCheckedAt = 0;        // GetTickCount64 of OnThink's last look
     int hdrItemIds[2] = {};
     int switchItemIds[kSwitchCount][2] = {};
     // Controls below the stock rows: their y in the resource file's layout, kept so that a layout that is applied again
@@ -215,12 +229,12 @@ struct State {
     bool reversedDepthRunning = false;   // as the device was made: the running value passed back on every quality change
     void (*log)(const char* format, ...) = nullptr;
     void (*setViewDistance)(int step) = nullptr;   // the module's (gthruster64_dll.cpp), applied at once
-    DialogFn origActivate = nullptr, origApplyChanges = nullptr, origResetData = nullptr;
+    DialogFn origActivate = nullptr, origApplyChanges = nullptr, origResetData = nullptr, origThink = nullptr;
     SchemeFn origMenuItemScheme = nullptr;
     Page page;
     void* refusedDialog = nullptr;       // a dialog whose layout was not the known one: not looked at again
     struct Slot { void** at; void* stock; void* hook; };
-    Slot slots[4] = {};
+    Slot slots[5] = {};
 };
 inline State g_state;
 
@@ -349,6 +363,53 @@ inline std::vector<AaChoice> AaChoices()
     return choices;
 }
 
+// Bit n: the renderer has not refused method n. 0 for a renderer without the method calls.
+inline uint64_t AvailableAaMethods()
+{
+    const g64gfx::RendererGraphics& graphics = g_state.graphics;
+    if (!graphics.hasAaMethods()) return 0;
+    const int count = std::min(graphics.aaMethodCount(), 64);
+    uint64_t available = 0;
+    for (int method = 0; method < count; method++)
+        if (graphics.aaMethodAvailable(method)) available |= 1ull << method;
+    return available;
+}
+
+inline void FillAaList(Page& page)
+{
+    // Read before the choices: a method refused between the two makes the next check fill the list again.
+    page.aaAvailable = AvailableAaMethods();
+    page.aaChoices = AaChoices();
+    page.aaItemIds.clear();
+    for (size_t i = 0; i < page.aaChoices.size(); i++)
+        page.aaItemIds.push_back(AddItem(page.aaCombo, page.aaChoices[i].name.c_str(), PackItem(static_cast<int>(i), page.aaChoices[i].cost)));
+}
+
+inline int FindAaChoice(const Page& page, int method)
+{
+    for (size_t i = 0; i < page.aaChoices.size(); i++)
+        if (page.aaChoices[i].method == method) return static_cast<int>(i);
+    return -1;
+}
+
+// Fills the anti-aliasing list again when the renderer's methods are not the ones it shows. The method chosen on the page, saved or
+// not, stays chosen; one that is gone gives way to the method running now. Nothing else on the page is touched.
+inline void RefreshAaList(Page& page)
+{
+    if (AvailableAaMethods() == page.aaAvailable) return;
+    const int chosen = ActiveChoice(page.aaCombo);
+    const int method = chosen >= 0 && chosen < static_cast<int>(page.aaChoices.size()) ? page.aaChoices[chosen].method : -1;
+    At<ComboRemoveAllFn>(RvaComboRemoveAll)(page.aaCombo);
+    FillAaList(page);
+    const g64gfx::RendererGraphics& graphics = g_state.graphics;
+    int show = method >= 0 ? FindAaChoice(page, method) : -1;
+    if (show < 0) show = FindAaChoice(page, graphics.getAaMethod());
+    if (show < 0) show = FindAaChoice(page, graphics.findAaMethod(g64gfx::kAaDefault));
+    // Always one of the new items: the menu still holds the old active item's id, which a new item may have been given.
+    ActivateItem(page.aaCombo, page.aaItemIds[show < 0 ? 0 : show]);
+    if (g_state.log) g_state.log("video options: the anti-aliasing methods changed, %zu offered now", page.aaChoices.size());
+}
+
 // Puts the new rows and the moved controls where they belong. Run at every Activate and reset: a scheme change applies the
 // resource file's layout again.
 inline void Layout(Page& page)
@@ -411,9 +472,7 @@ inline bool Extend(void* dialog)
     Place(page.aaCombo, aaX, aaY);
     SetSize(VPanel(page.aaCombo), comboWide, comboTall);
     page.stockAaCombo = stockAa;
-    page.aaChoices = AaChoices();
-    for (size_t i = 0; i < page.aaChoices.size(); i++)
-        page.aaItemIds.push_back(AddItem(page.aaCombo, page.aaChoices[i].name.c_str(), PackItem(static_cast<int>(i), page.aaChoices[i].cost)));
+    FillAaList(page);
 
     // The new rows: the two free cells beside the stock HDR list, then full rows under it.
     struct Cell { int x, comboY; };
@@ -597,13 +656,26 @@ inline void HookResetData(void* dialog)
     g_state.origResetData(dialog);
     if (!Extended(dialog)) return;
     Layout(g_state.page);
+    RefreshAaList(g_state.page);
     ShowCurrent(g_state.page);
+}
+
+inline void HookThink(void* dialog)
+{
+    g_state.origThink(dialog);
+    Page& page = g_state.page;
+    if (page.dialog != dialog) return;
+    const uint64_t now = GetTickCount64();
+    if (now - page.aaCheckedAt < kAaCheckMs) return;
+    page.aaCheckedAt = now;
+    if (Extended(dialog)) RefreshAaList(page);
 }
 
 inline void HookApplyChanges(void* dialog)
 {
     const bool confirmed = static_cast<unsigned char*>(dialog)[FieldUseChanges] != 0;
     if (confirmed && Extended(dialog)) {
+        RefreshAaList(g_state.page);   // a method refused since the last look is not written to the options file
         ApplyPage(g_state.page);
         // The hidden stock list writes mat_antialias: none, as the renderer's own method smooths the edges.
         ActivateItem(*reinterpret_cast<void**>(static_cast<unsigned char*>(dialog) + FieldAaCombo), 0);
@@ -643,7 +715,8 @@ inline const char* Check(unsigned char* ui)
     for (const Code& code : KnownCode)
         if (memcmp(ui + code.rva, code.bytes, sizeof code.bytes)) return "a GameUI.dll function differs from the known build";
     auto dialogVt = reinterpret_cast<unsigned char**>(ui + RvaDialogVt);
-    if (dialogVt[SlotActivate] != ui + RvaActivate || dialogVt[SlotApplyChanges] != ui + RvaApplyChanges || dialogVt[SlotResetData] != ui + RvaResetData)
+    if (dialogVt[SlotActivate] != ui + RvaActivate || dialogVt[SlotApplyChanges] != ui + RvaApplyChanges || dialogVt[SlotResetData] != ui + RvaResetData ||
+        dialogVt[SlotThink] != ui + RvaThink)
         return "the Advanced video dialog's functions differ from the known build (or are already hooked)";
     if (reinterpret_cast<unsigned char**>(ui + RvaMenuItemVt)[SlotMenuItemScheme] != ui + RvaMenuItemScheme)
         return "the menu item's functions differ from the known build (or are already hooked)";
@@ -683,12 +756,14 @@ inline const char* Install(HMODULE gameUi, HMODULE renderer, const std::wstring&
     s.origActivate = At<DialogFn>(RvaActivate);
     s.origApplyChanges = At<DialogFn>(RvaApplyChanges);
     s.origResetData = At<DialogFn>(RvaResetData);
+    s.origThink = At<DialogFn>(RvaThink);
     s.origMenuItemScheme = At<SchemeFn>(RvaMenuItemScheme);
     auto dialogVt = reinterpret_cast<void**>(ui + RvaDialogVt);
     s.slots[0] = { dialogVt + SlotActivate, ui + RvaActivate, reinterpret_cast<void*>(&HookActivate) };
     s.slots[1] = { dialogVt + SlotApplyChanges, ui + RvaApplyChanges, reinterpret_cast<void*>(&HookApplyChanges) };
     s.slots[2] = { dialogVt + SlotResetData, ui + RvaResetData, reinterpret_cast<void*>(&HookResetData) };
     s.slots[3] = { reinterpret_cast<void**>(ui + RvaMenuItemVt) + SlotMenuItemScheme, ui + RvaMenuItemScheme, reinterpret_cast<void*>(&HookMenuItemScheme) };
+    s.slots[4] = { dialogVt + SlotThink, ui + RvaThink, reinterpret_cast<void*>(&HookThink) };
     for (const State::Slot& slot : s.slots)
         if (!Swap(slot.at, slot.hook)) { Remove(); return "could not write a pointer"; }
     return nullptr;
