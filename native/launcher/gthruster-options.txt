@@ -107,10 +107,10 @@ shaderapi_occluded_props=0
 # with shaderapi_d3d12 and mod_studiorender: the same for static props and animated models, tested against the world of the frame
 # itself on worker threads, so also while the player moves (docs/software-occlusion.md). Not tested in game
 shaderapi_software_occlusion=0
-# with shaderapi_d3d12: the 3D skybox is not shaded where the map's own walls cover it in the same frame (docs/skybox-coverage.md). The
-# picture is the same if the graphics card puts a wall's edges in the same place with and without its pixel shader. That was only checked on
-# an RTX 3060; another card could leave single wrong pixels of the skybox along walls. In game the first version saved nothing and cost
-# 0.1 ms of GPU time (the map's own sky surfaces emptied the mask); that is changed, and its gain is not measured in game yet
+# with shaderapi_d3d12: the 3D skybox is not shaded where the map's own walls cover it in the same frame (docs/skybox-coverage.md).
+# In game (RTX 3060, 2560x1440, rp_paralake_city_v6): 0.4 ms of GPU time less a frame of 3.4 in a street, 0.2 to 0.3 with much open sky.
+# A frame that waits for the processor gets no shorter. Off because the picture is not quite the same: on gm_construct single pixels along
+# the edges of buildings came out with another colour, the same ones in each run
 gfx_sky_coverage=0
 # with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"); anisotropic filtering is the game's own
 # Filtering Mode setting. A finer mip level for textures that have mips (-0.5 where they are filtered anisotropically, -0.25 otherwise)
