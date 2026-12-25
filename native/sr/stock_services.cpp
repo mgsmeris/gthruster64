@@ -312,6 +312,16 @@ void StockFront::drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle 
 
 // ---- materials
 
+// At full alpha: $alpha holds what the last draw of any model with the material left there, and a draw writes its own first.
+static bool translucentAtFullAlpha(IMaterial& material) {
+    const float alpha = material.GetAlphaModulation();
+    if (alpha >= 1.0f) return material.IsTranslucent();
+    material.AlphaModulate(1.0f);
+    const bool translucent = material.IsTranslucent();
+    material.AlphaModulate(alpha);
+    return translucent;
+}
+
 MaterialInfo StockMaterials::findMaterial(const char* path) {
     MaterialInfo info;
     IMaterial* material = system_.FindMaterial(path, kModelTextureGroup, false, nullptr);
@@ -322,7 +332,7 @@ MaterialInfo StockMaterials::findMaterial(const char* path) {
     }
     info.vertexFormat = material->GetVertexFormat();
     info.isError = material->IsErrorMaterial();
-    info.translucent = material->IsTranslucent();
+    info.translucent = translucentAtFullAlpha(*material);
     info.noDecal = material->GetMaterialVarFlag(kMaterialVarNoDecal);
     bool found = false;
     IMaterialVar* clientShader = material->FindVar(kClientShaderVar, &found, false);
