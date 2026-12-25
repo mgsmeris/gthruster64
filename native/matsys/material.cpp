@@ -321,6 +321,9 @@ bool Material::buildVars() {
             }
             if (question != std::string_view::npos) key.remove_prefix(question + 1);
 
+            // A key for the map compiler and the editor (%compilewater) is no variable in the game (stock 0x10B14).
+            if (key.starts_with('%')) continue;
+
             const int bit = flagBitOf(key);
             if (bit >= 0) {
                 const uint32_t mask = 1u << bit;
@@ -753,17 +756,16 @@ void Material::Precache() {
 }
 
 g64tex::gmod::ITexture* Material::representativeTexture() {
-    MaterialVar* representative = findOwnVar("$basetexture");
-    if (!representative || !representative->storedTexture() || representative->storedTexture() == kLocalCubemapTexture) {
-        representative = nullptr;
-        for (const std::unique_ptr<MaterialVar>& var : vars_) {
-            if (!var->storedTexture() || var->storedTexture() == kLocalCubemapTexture) continue;
-            representative = var.get();
-            break;
-        }
+    ITexture* texture = nullptr;
+    for (const char* name : {"$basetexture", "$envmapmask", "$bumpmap", "$dudvmap", "$normalmap"}) {
+        const MaterialVar* var = findOwnVar(name);
+        if (!var || !var->storedTexture() || var->storedTexture() == kLocalCubemapTexture) continue;
+        texture = var->storedTexture();
+        break;
     }
+    if (!texture) texture = MaterialVar::ErrorTexture();
     // The materials' textures are the texture library's fronts (texture_services.h).
-    return representative ? reinterpret_cast<g64tex::gmod::ITexture*>(representative->storedTexture()) : nullptr;
+    return reinterpret_cast<g64tex::gmod::ITexture*>(texture);
 }
 
 int Material::mappingSize(bool height) {

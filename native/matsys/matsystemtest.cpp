@@ -777,6 +777,10 @@ int main(int argc, char** argv) {
             g64ms::IMaterialVar* material = rect->FindVar("$material", &found, false);
             check(found && _stricmp(material->GetStringValue(), test.page) == 0, "the file's keys are the sub-rectangle's own vars");
         }
+        // Water has a reflection target before its normal map among its parameters: the normal map sizes it.
+        g64ms::IMaterial* water = system->FindMaterial("gm_construct/water_13", "World textures", true, nullptr);
+        check(water->GetMappingWidth() == 256 && water->GetMappingHeight() == 256, "water is sized by its normal map",
+              std::to_string(water->GetMappingWidth()) + "x" + std::to_string(water->GetMappingHeight()));
         g64ms::IMaterial* shot = system->FindMaterial("decals/concrete/shot1_subrect", "Decal textures", true, nullptr);
         bool found = false;
         g64ms::IMaterialVar* decalScale = shot->FindVar("$decalscale", &found, false);

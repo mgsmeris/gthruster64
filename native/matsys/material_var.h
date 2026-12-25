@@ -60,6 +60,8 @@ public:
     ITexture* GetTextureValue() override;
     // The value as stored, without completing the owning material and without the fallbacks: null unless the var holds a texture,
     // kLocalCubemapTexture for "env_cubemap".
+    // The error texture, null while the material system has no device.
+    static ITexture* ErrorTexture();
     ITexture* storedTexture() const { return type() == MATERIAL_VAR_TYPE_TEXTURE ? texture_ : nullptr; }
     const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }

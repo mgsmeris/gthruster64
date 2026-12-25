@@ -344,7 +344,7 @@ void testMaterials() {
     files.files["materials/dup.vmt"] = "\"UnlitGeneric\" { \"$alpha\" 1 \"$alpha\" 2 \"$ignorez\" 1 \"$ignorez\" 0 }";
     files.files["materials/oddshader.vmt"] = "\"nosuchshader\" { \"$alpha\" 1 }";
     files.files["materials/aliased.vmt"] = "\"sdk_unlitgeneric\" { \"$alpha\" 1 }";
-    files.files["materials/water.vmt"] = "\"UnlitGeneric\" { \"$alpha\" 1 \"srgb?$alpha\" 2 \"$detail\" \"d\" \"!srgb?$detail\" \"e\" \"hdr?$basetexture\" \"h\" \"$own\" 1 \"srgb?$own\" 2 }";
+    files.files["materials/water.vmt"] = "\"UnlitGeneric\" { \"$alpha\" 1 \"srgb?$alpha\" 2 \"$detail\" \"d\" \"!srgb?$detail\" \"e\" \"hdr?$basetexture\" \"h\" \"$own\" 1 \"srgb?$own\" 2 \"%compilewater\" 1 }";
     MapShaderCatalog catalog = makeCatalog();
     MaterialConditions conditions;
     conditions.srgb = [] { return true; };
@@ -370,6 +370,8 @@ void testMaterials() {
     CHECK(std::strcmp(water->FindVar("$detail", &found)->GetStringValue(), "d") == 0);
     CHECK(!water->FindVar("$basetexture", &found)->IsDefined());             // no HDR
     CHECK(water->FindVar("$own", &found)->m_intVal == 1);                    // but not one of the file's own vars
+    water->FindVar("%compilewater", &found, false);
+    CHECK(!found);                                                           // the map compiler's key is no variable
     wall->FindVar("$nonexistent", &found, false);
     CHECK(!found);
     CHECK(wall->GetMaterialVarFlag(1u << 15) && !wall->GetMaterialVarFlag(1u << 13));

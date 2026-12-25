@@ -222,6 +222,11 @@ void MaterialVar::changed() {
 
 void SetTextureFallbacks(TextureFallbacks* fallbacks) { g_textureFallbacks.store(fallbacks, std::memory_order_release); }
 
+ITexture* MaterialVar::ErrorTexture() {
+    TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
+    return fallbacks ? fallbacks->errorTexture() : nullptr;
+}
+
 // Stock (CMaterialVar slot 0, 0x26ED0) completes the owning material before it reads the value, so a caller that asks for a
 // texture straight after finding the var gets the loaded texture: the particle system reads its sprite sheet this way. A var that
 // names the environment cubemap answers with the context's local cubemap, and one with no texture with the error texture; stock

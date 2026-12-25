@@ -170,8 +170,9 @@ public:
     IMaterialVar* FindVar(const char* name, bool* found, bool complain = true) override;
     // $treesway, null without one. Asked for every model tested against the occluders, so the material remembers where it is. Game thread.
     const IMaterialVar* treeSwayVar();
-    // The mapping size of the representative texture, as stock: $basetexture, else the first texture parameter; 64 without one.
-    // vguimatsurface sizes its texture regions by it. A sub-rectangle's is its $Size.
+    // The mapping size of the representative texture; 64 without one (stock 0x11000). The engine divides the texture coordinates of the
+    // world's surfaces by it: water, which has a normal map only, gets the size of its waves from it. vguimatsurface sizes its texture
+    // regions by it. A sub-rectangle's is its $Size.
     int mappingSize(bool height);
     void IncrementReferenceCount() override { refCount_.fetch_add(1, std::memory_order_relaxed); }
     void DecrementReferenceCount() override { refCount_.fetch_sub(1, std::memory_order_relaxed); }
@@ -282,7 +283,8 @@ private:
     bool hasPasses() const;
     // A bit of $flags2 (the third shader parameter): what the shader's InitParams decided about the material.
     bool flag2(uint32_t bit) const;
-    // The texture the material is sized and animated by: $basetexture, else its first texture. Null without one.
+    // The texture the material is sized and animated by (stock 0xE230): the first of $basetexture, $envmapmask, $bumpmap, $dudvmap
+    // and $normalmap that holds one, else the error texture. Null while there is no device.
     g64tex::gmod::ITexture* representativeTexture();
     void setFlags(uint32_t flags);
     bool buildVars();
