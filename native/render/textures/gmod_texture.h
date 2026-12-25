@@ -41,7 +41,8 @@ public:
     void SetTextureRegenerator(gmod::ITextureRegenerator* regenerator) override;
     void Download(gmod::Rect* rect, int additionalCreationFlags) override;
     int GetApproximateVidMemBytes() const override;
-    bool IsError() const override { return texture_->state() == TextureState::Failed; }
+    // The texture named "error" is a texture like any other in stock: only one that shows it for want of its file is an error.
+    bool IsError() const override { return failed() && texture_->name() != "error"; }
     bool IsVolumeTexture() const override;
     int GetMappingDepth() const override;
     int GetActualDepth() const override;
@@ -69,7 +70,11 @@ private:
     ~TextureFront();
 
     const TextureProps& props() const;
-    bool failed() const { return texture_->state() == TextureState::Failed; }
+    // Known once the header is read: asked right after FindTexture, a texture without a file said that it was none.
+    bool failed() const {
+        texture_->waitForHeader();
+        return texture_->state() == TextureState::Failed;
+    }
     void regenerate(gmod::Rect* rect, uint32_t extraFlags);
 
     TextureSystem& system_;

@@ -6,7 +6,7 @@
 namespace g64tex {
 namespace {
 
-constexpr int kFailedTextureSize = 4;   // the stand-in a failed texture shows
+constexpr int kFailedTextureSize = 32;   // stock's error texture, whatever our stand-in measures
 constexpr uint32_t kAlphaFlags = VtfFlag::OneBitAlpha | VtfFlag::EightBitAlpha;
 
 }   // namespace
