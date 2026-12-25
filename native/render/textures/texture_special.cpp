@@ -115,28 +115,33 @@ bool TextureSystem::createStandIns() {
     GpuFormat plan;
     if (!PlanGpuFormat(ImageFormat::Bgra8888, plan)) return false;
     constexpr uint32_t kPixels = kStandInSize * kStandInSize;
-    uint8_t grey[kPixels * 4], normal[kPixels * 4], error[kPixels * 4];
+    uint8_t grey[kPixels * 4], normal[kPixels * 4];
     for (uint32_t i = 0; i < kPixels; i++) {
         std::memset(grey + i * 4, kStandInGrey, 4);
         std::memcpy(normal + i * 4, kFlatNormal, 4);
-        const bool magenta = ((i % kStandInSize) / 2 + (i / kStandInSize) / 2) % 2 == 0;
-        const uint8_t pixel[4] = {static_cast<uint8_t>(magenta ? 255 : 0), 0, static_cast<uint8_t>(magenta ? 255 : 0), 255};
-        std::memcpy(error + i * 4, pixel, 4);
+    }
+    // Stock's checkerboard (0x4E9F0, 0x52420): magenta, and black at half alpha, in squares of four pixels.
+    constexpr uint32_t kErrorSize = 32, kErrorSquare = 4;
+    std::vector<uint8_t> error(kErrorSize * kErrorSize * 4);
+    for (uint32_t i = 0; i < kErrorSize * kErrorSize; i++) {
+        constexpr uint8_t kMagenta[4] = {255, 0, 255, 255}, kBlack[4] = {0, 0, 0, 128};
+        std::memcpy(error.data() + i * 4, ((i % kErrorSize) ^ (i / kErrorSize)) & kErrorSquare ? kBlack : kMagenta, 4);
     }
     struct Spec {
         StandInKind kind;
         bool cube;
         uint32_t depth;
         const uint8_t* pixels;
+        uint32_t size = kStandInSize;
     };
     const Spec specs[] = {{StandInKind::Texture2D, false, 1, grey}, {StandInKind::Cube, true, 1, grey},
                           {StandInKind::Volume, false, kStandInSize, grey}, {StandInKind::Normal, false, 1, normal},
-                          {StandInKind::Error, false, 1, error}};
+                          {StandInKind::Error, false, 1, error.data(), kErrorSize}};
     std::vector<uint8_t> volume(kPixels * 4 * kStandInSize);
     for (uint32_t z = 0; z < kStandInSize; z++) std::memcpy(volume.data() + z * kPixels * 4, grey, kPixels * 4);
     for (const Spec& spec : specs) {
         GpuTextureDesc desc;
-        desc.width = desc.height = kStandInSize;
+        desc.width = desc.height = spec.size;
         desc.depth = spec.depth;
         desc.cube = spec.cube;
         desc.format = plan;
