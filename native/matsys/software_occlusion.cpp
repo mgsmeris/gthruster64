@@ -23,6 +23,11 @@ uint64_t nanosecondsSince(Clock::time_point start) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
 }
 
+bool isSet(Material& material, const char* name, unsigned int& token) {
+    IMaterialVar* var = material.FindVarFast(name, &token);
+    return var && var->GetIntValueInternal() != 0;
+}
+
 }   // namespace
 
 extern "C" void Sa12SetSoftwareOcclusion(bool on) { g_softwareOcclusion = on; }
@@ -33,10 +38,13 @@ bool SoftwareOcclusion::solid(Material& material) {
     // The shaders the world's brush faces use, which leave their vertices where they are. A material that is not one of them (water,
     // sky, a replacement a script made) covers nothing.
     const std::string_view shader = material.GetShaderName();
-    if (!VmtDoc::equalsIgnoreCase(shader, "LightmappedGeneric") && !VmtDoc::equalsIgnoreCase(shader, "WorldVertexTransition")) return false;
+    if (!VmtDoc::equalsIgnoreCase(shader, "LightmappedGeneric") && !VmtDoc::equalsIgnoreCase(shader, "WorldVertexTransition_DX9")) return false;
     constexpr uint32_t kSeenThrough = MATERIAL_VAR_NO_DRAW | MATERIAL_VAR_ADDITIVE | MATERIAL_VAR_ALPHATEST | MATERIAL_VAR_ZNEARER | MATERIAL_VAR_IGNOREZ |
                                       MATERIAL_VAR_DECAL | MATERIAL_VAR_TRANSLUCENT | MATERIAL_VAR_WIREFRAME;
-    return !material.GetMaterialVarFlag(kSeenThrough) && !material.IsTranslucent() && material.GetAlphaModulation() >= 1.0f;
+    if (material.GetMaterialVarFlag(kSeenThrough) || material.IsTranslucent() || material.IsAlphaTested() || material.GetAlphaModulation() < 1.0f) return false;
+    // The shader files hold no pixel shader for these two without a second texture and a cube map: such a material draws nothing.
+    static unsigned int noEnvmap = 0, noEnvmap2 = 0;
+    return !isSet(material, "$basetexturenoenvmap", noEnvmap) && !isSet(material, "$basetexture2noenvmap", noEnvmap2);
 }
 
 SoftwareOcclusion::~SoftwareOcclusion() {

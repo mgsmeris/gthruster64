@@ -45,6 +45,7 @@
 #include "sa12/group_tally.h"
 #include "shader_system.h"
 #include "shader_util.h"
+#include "software_occlusion.h"
 #include "texture_services.h"
 #include "texture_stack.h"
 #include "tone_mapping.h"
@@ -148,7 +149,12 @@ public:
     explicit ReferenceVmts(VpkFiles& files) : files_(files) {}
     // Served as materials/g64test/first#.vmt, in the order given: unlit materials whose textures nothing has drawn with yet.
     std::vector<std::string> firstTextures;
+    std::map<std::string, std::string> given;    // whole files, by path
     bool read(std::string_view path, std::vector<char>& bytes) override {
+        if (const auto file = given.find(std::string(path)); file != given.end()) {
+            bytes.assign(file->second.begin(), file->second.end());
+            return true;
+        }
         constexpr std::string_view kPrefix = "materials/g64test/unlit", kPropPrefix = "materials/g64test/prop";
         if (path == "materials/g64test/animated.vmt") {
             constexpr std::string_view kAnimated = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"effects/breenscreen_static01_\"\n\t\"$frame\" 0\n}\n";
@@ -2180,6 +2186,64 @@ int main(int argc, char** argv) {
                 }
                 std::printf("  %d materials: %d alpha tested, %d of them only by the shader's state; %d with only a later pass that blends\n", asked, tested, byState, otherPass);
                 check(asked > 500 && tested > 10 && byState == 3 && wrong == 0, "IsAlphaTested and IsTranslucent answer by stock's rule", firstWrong);
+            }
+
+            // What software occlusion takes for solid must hide what is behind it, whatever its material says: each parameter of the
+            // shaders it knows is set on its own, to a number and to a texture with holes, and a solid material must cover its quad.
+            // WorldVertexTransition is asked under both of its names, its own and that of the shader it becomes.
+            std::printf("solid materials\n");
+            {
+                const char* const kHoles = "metal/metalfence001a";      // a texture whose alpha is 0 in places
+                int solidShaders = 0, tried = 0, solid = 0, seenThrough = 0;
+                std::string firstSeenThrough;
+                const auto drawOver = [&](Material& material, uint8_t red, uint8_t green) {
+                    std::vector<uint8_t> pixels(static_cast<size_t>(kSize) * kSize * 4);
+                    context.setRenderTarget(0, 0);
+                    context.setViewport({0, 0, kSize, kSize});
+                    context.setPixelSpaceMatrices(kSize, kSize);
+                    lightmaps.setCurrentPage(rampPage);
+                    context.clear(red, green, 0, 255, true, kSize, kSize);
+                    context.drawQuad(material, 0, 0, kSize, kSize);
+                    context.readPixels(0, 0, kSize, kSize, pixels.data());
+                    for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 0;    // the target's alpha is not seen
+                    return pixels;
+                };
+                for (size_t i = 0; i < shaders.catalog().size(); ++i) {
+                    const std::string shader = shaders.catalog().shaderAt(i)->GetName();
+                    const ShaderDef* def = shaders.catalog().find(shader);
+                    std::vector<std::pair<std::string, std::string>> settings = {{"$none", "0"}};
+                    for (const ShaderParamDef& param : def->params) {
+                        if (param.name == "$basetexture" || param.name.compare(0, 6, "$flags") == 0) continue;
+                        if (param.type == ShaderParamType::Texture) settings.push_back({param.name, kHoles});
+                        else for (const char* value : {"1", "0.5"}) settings.push_back({param.name, value});
+                    }
+                    for (const char* flag : {"$alphatest", "$translucent", "$additive", "$vertexalpha", "$vertexcolor", "$nocull", "$decal", "$ignorez", "$znearer", "$wireframe",
+                                             "$no_draw", "$selfillum", "$basealphaenvmapmask", "$allowalphatocoverage", "$opaquetexture", "$model", "$nofog", "$multipass"})
+                        settings.push_back({flag, "1"});
+                    bool any = false;
+                    for (size_t s = 0; s < settings.size() && (s == 0 || any); ++s) {
+                        const std::string name = "g64test/solid" + std::to_string(i) + "_" + std::to_string(s);
+                        referenceFiles.given["materials/" + name + ".vmt"] =
+                            "\"" + shader + "\"\n{\n\t\"$basetexture\" \"" + kHoles + "\"\n\t\"" + settings[s].first + "\" \"" + settings[s].second + "\"\n}\n";
+                        Material* material = dict.find(name, "Other textures", false);
+                        if (!material || material->IsErrorMaterial()) continue;
+                        material->Precache();
+                        ++tried;
+                        if (!SoftwareOcclusion::solid(*material)) continue;
+                        any = true;
+                        ++solid;
+                        stack->settle(60000);
+                        if (drawOver(*material, 255, 0) == drawOver(*material, 0, 255)) continue;
+                        ++seenThrough;
+                        const std::string setting = shader + " with " + settings[s].first + " " + settings[s].second;
+                        std::printf("  not solid: %s\n", setting.c_str());
+                        if (firstSeenThrough.empty()) firstSeenThrough = setting;
+                    }
+                    if (any) std::printf("  solid: %s\n", shader.c_str());
+                    solidShaders += any;
+                }
+                std::printf("  %d materials, %d solid, of %d shaders\n", tried, solid, solidShaders);
+                check(solidShaders == 3 && solid > 200 && seenThrough == 0, "a material taken for solid hides what is behind it", firstSeenThrough.empty() ? "" : std::to_string(seenThrough) + " do not; first " + firstSeenThrough);
             }
         }
         lightmaps.setCurrentPage(LightmapPages::kInvalidPage);
