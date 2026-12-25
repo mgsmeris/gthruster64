@@ -324,8 +324,14 @@ inline void ReversedZTests(IShaderAPI* api, IShaderDevice* dev, IShaderShadow* s
     if (Sa12AaMethodAvailable(aatest::Dlaa))
     {
         Sa12SetAaMethod(aatest::Dlaa); dev->Present();
-        // until its instance is made, TAA stands in
-        const uint64_t before = Sa12AaModulePasses(aatest::Dlaa);
+        // while its module starts on the new device, and until its instance is made, TAA stands in
+        const uint64_t before = Sa12AaModulePasses(aatest::Dlaa), temporalBefore = aatest::ReadStats().temporal;
+        const bool starting = Sa12AaModuleStarting(aatest::Dlaa);
+        int startFrames = 0;
+        for (; Sa12AaModuleStarting(aatest::Dlaa); startFrames++) { DrawScene(api, dev, mat, snaps); Sleep(5); }
+        const uint64_t stoodIn = aatest::ReadStats().temporal - temporalBefore;
+        snprintf(d, sizeof d, "%d scenes drawn during the start, %llu passes of TAA", startFrames, (unsigned long long)stoodIn);
+        Check(starting && Sa12AaModulePasses(aatest::Dlaa) == before && stoodIn >= uint64_t(startFrames), "TAA stands in while DLAA's module starts", d);
         for (int tries = 0; tries < 200 && Sa12AaModulePasses(aatest::Dlaa) == before; tries++) { DrawScene(api, dev, mat, snaps); Sleep(5); }
         CheckMeasured(DrawScene(api, dev, mat, snaps), true, "gfx_reversed_z on, DLAA");
         snprintf(d, sizeof d, "method %d after the scene's frames, %llu of them DLAA's", Sa12GetAaMethod(), (unsigned long long)(Sa12AaModulePasses(aatest::Dlaa) - before));

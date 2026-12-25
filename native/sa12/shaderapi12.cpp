@@ -932,11 +932,7 @@ public:
         aaRequest = NoAaRequest;
         stockSamples = m.m_nAASamples;
         render.quality.aa = AaMethod::None;
-        if (!AaAvailable(g_quality.aa))
-        {
-            Say("shaderapi12: anti-aliasing %s is not available on this device; SMAA instead", InfoOf(g_quality.aa).name);
-            g_quality.aa = AaMethod::Smaa;
-        }
+        if (!AaAvailable(g_quality.aa)) ChooseSmaaInstead();
         UseAaMethod(stockSamples > 1 ? MultisampledMethod(stockSamples) : g_quality.aa);
         StartAaFrame();
         if (g_warmup) StartWarmup(a);
@@ -1034,6 +1030,7 @@ public:
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
+        TakeStartedModules();
         if (int asked = aaRequest.exchange(NoAaRequest); asked != NoAaRequest) UseAaMethod(AaMethod(asked));
         StartAaFrame();
     }
@@ -1112,12 +1109,32 @@ public:
     uint64_t temporalFrames = 0;                // frames of a temporal method: the phase of the jitter
     UINT samplesBefore = 1;                     // the scene's samples per pixel before the last method change
 
+    // The method of a module that is still starting is available: it is not refused so far, and TAA stands in for it.
     bool AaAvailable(AaMethod m)
     {
         if (int(m) < 0 || m >= AaMethod::Count) return false;
         if (IsMultisampled(m)) return (sampleCounts & InfoOf(m).samples) != 0;
         if (const AaModuleRuntime* module = render.AaModuleOf(m)) return module->Available();
         return true;
+    }
+    // The method chosen does not run on this device.
+    void ChooseSmaaInstead()
+    {
+        Say("shaderapi12: anti-aliasing %s is not available on this device; SMAA instead", InfoOf(g_quality.aa).name);
+        g_quality.aa = AaMethod::Smaa;
+    }
+    // Between frames: the modules whose start has ended (AaModuleRuntime::TakeStart). Where a refused one's method was chosen,
+    // for the frames now or for when the game's own multisampling goes off, SMAA takes its place.
+    void TakeStartedModules()
+    {
+        for (AaMethod m : { AaMethod::Dlaa, AaMethod::Fsr })
+        {
+            if (!render.AaModuleOf(m)->TakeStart() || g_quality.aa != m) continue;
+            ChooseSmaaInstead();
+            int asked = int(m);
+            const bool pending = aaRequest.compare_exchange_strong(asked, NoAaRequest);
+            if (pending || render.quality.aa == m) UseAaMethod(AaMethod::Smaa);
+        }
     }
     // The multisampled method of the most samples the device has, up to `samples` (None when it has none).
     AaMethod MultisampledMethod(int samples)
@@ -3216,20 +3233,38 @@ public:
         uint8_t* p = nullptr;
         D3D12_RANGE all{ 0, SIZE_T(pitch) * h };
         if (FAILED(rb->Map(0, &all, reinterpret_cast<void**>(&p)))) return;
-        std::vector<uint8_t> packed(size_t(w) * dx.bytes * size_t(h));
-        for (int row = 0; row < h; row++) memcpy(packed.data() + size_t(row) * w * dx.bytes, p + size_t(row) * pitch, size_t(w) * dx.bytes);
-        rb->Unmap(0, nullptr);
-        if (dstFormat == srcFormat && (!dstStride || dstStride == w * dx.bytes)) { memcpy(data, packed.data(), packed.size()); return; }
-        if (IShaderUtil* u = Util()) { u->ConvertImageFormat(packed.data(), srcFormat, data, dstFormat, w, h, 0, dstStride); return; }
+        ConvertRead(p, pitch, srcFormat, dx.bytes, data, dstFormat, dstStride, w, h);
+        const D3D12_RANGE nothingWritten{};
+        rb->Unmap(0, &nothingWritten);
+    }
+    // The w x h pixels of a read, `pitch` bytes from row to row and `bytes` each, into the caller's format and stride (0: no gap).
+    void ConvertRead(uint8_t* pixels, size_t pitch, ImageFormat srcFormat, int bytes, uint8_t* data, ImageFormat dstFormat, int dstStride, int w, int h)
+    {
+        const size_t row = size_t(w) * bytes;
+        if (dstFormat == srcFormat)
+        {
+            const size_t stride = dstStride ? size_t(dstStride) : row;
+            for (int y = 0; y < h; y++) memcpy(data + size_t(y) * stride, pixels + size_t(y) * pitch, row);
+            return;
+        }
+        // the converter is given rows without a gap
+        std::vector<uint8_t> packed;
+        if (pitch != row)
+        {
+            packed.resize(row * size_t(h));
+            for (int y = 0; y < h; y++) memcpy(packed.data() + size_t(y) * row, pixels + size_t(y) * pitch, row);
+            pixels = packed.data();
+        }
+        if (IShaderUtil* u = Util()) { u->ConvertImageFormat(pixels, srcFormat, data, dstFormat, w, h, 0, dstStride); return; }
         if (srcFormat == IMAGE_FORMAT_BGRA8888 && (dstFormat == IMAGE_FORMAT_RGBA8888 || dstFormat == IMAGE_FORMAT_RGB888))   // no converter (offline tests)
         {
-            int bpp = dstFormat == IMAGE_FORMAT_RGB888 ? 3 : 4, stride = dstStride ? dstStride : w * bpp;
-            for (int row = 0; row < h; row++)
-                for (int i = 0; i < w; i++)
+            const int bpp = dstFormat == IMAGE_FORMAT_RGB888 ? 3 : 4, stride = dstStride ? dstStride : w * bpp;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
                 {
-                    const uint8_t* s4 = packed.data() + (size_t(row) * w + i) * 4;
-                    uint8_t* d = data + size_t(row) * stride + size_t(i) * bpp;
-                    d[0] = s4[2]; d[1] = s4[1]; d[2] = s4[0]; if (bpp == 4) d[3] = s4[3];
+                    const uint8_t* from = pixels + (size_t(y) * w + x) * 4;
+                    uint8_t* to = data + size_t(y) * stride + size_t(x) * bpp;
+                    to[0] = from[2]; to[1] = from[1]; to[2] = from[0]; if (bpp == 4) to[3] = from[3];
                 }
         }
     }
@@ -4338,6 +4373,8 @@ extern "C" int Sa12AaMethodCost(int method)
     return method >= 0 && method < int(sa12::AaMethod::Count) ? sa12::InfoOf(sa12::AaMethod(method)).cost : 0;
 }
 // Before the device is made every method counts as available: the options are read then, and the device checks the one chosen.
+// So does the method of a module that is still starting (aa_module.h), which takes seconds: chosen then, its frames are TAA's until
+// it runs, and SMAA's when it turns out to be refused. From then on it is not available.
 extern "C" bool Sa12AaMethodAvailable(int method)
 {
     if (method < 0 || method >= int(sa12::AaMethod::Count)) return false;
@@ -4371,6 +4408,18 @@ extern "C" uint64_t Sa12AaModulePasses(int method)
     sa12::ApiLock lock;
     const sa12::AaModuleRuntime* module = sa12::s_dev.render.AaModuleOf(sa12::AaMethod(method));
     return module ? module->passes : 0;
+}
+// The tests' view: whether the method's module is still starting, and another module file in place of its own for the device made next.
+extern "C" bool Sa12AaModuleStarting(int method)
+{
+    sa12::ApiLock lock;
+    const sa12::AaModuleRuntime* module = sa12::s_dev.render.AaModuleOf(sa12::AaMethod(method));
+    return module && module->Starting();
+}
+extern "C" void Sa12UseAaModuleFile(int method, const wchar_t* file)
+{
+    sa12::ApiLock lock;
+    if (sa12::AaModuleRuntime* module = sa12::s_dev.render.AaModuleOf(sa12::AaMethod(method))) module->UseFile(file);
 }
 // The method the frames are drawn with; a method set and not yet taken is reported as set.
 extern "C" int Sa12GetAaMethod()

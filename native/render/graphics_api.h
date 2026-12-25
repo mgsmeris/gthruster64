@@ -21,6 +21,7 @@ struct RendererGraphics {
     int (*aaMethodCount)() = nullptr;
     const char* (*aaMethodName)(int) = nullptr;
     int (*aaMethodCost)(int) = nullptr;
+    // not refused so far: also true before there is a device and while a method's module is still starting
     bool (*aaMethodAvailable)(int) = nullptr;
     void (*setAaMethod)(int) = nullptr;
     int (*getAaMethod)() = nullptr;

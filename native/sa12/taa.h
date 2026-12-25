@@ -129,7 +129,7 @@ public:
         if (!module.Available()) { module.error = std::string(module.Name()) + ": the module is not available"; return false; }
         if (!Prepare(f, retire)) return false;
         if (!moduleOut && !MakeModuleTargets(f)) return false;
-        // until the module's instance is made (on a thread of its own), the frame gets TAA from the same inputs
+        // until the module has started and its instance is made (on a thread of its own), the frame gets TAA from the same inputs
         if (!module.Ready(width, height, f.reversedDepth ? 1u : 0u, f.Pending())) return module.Available() ? Apply(f, retire, view) : false;
         Constants c{};
         const bool continues = Reproject(view, f.reversedDepth, c);

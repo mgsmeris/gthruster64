@@ -1,8 +1,8 @@
 // Anti-aliasing methods that a separate module brings: NVIDIA DLAA (g64dlaa.dll, native/dlaa) and AMD FSR at the native
 // resolution (g64fsr.dll, native/fsr). Each module wraps the vendor's own runtime, which this renderer does not link, lies
-// beside the renderer's module with the vendor's DLLs next to it, and exports G64AaModule. The renderer loads it when the
-// device is made and starts it on the device; without the module, or on a card or driver the vendor's runtime refuses, the
-// method is not offered.
+// beside the renderer's module with the vendor's DLLs next to it, and exports G64AaModule. When the device is made the
+// renderer loads it and starts it on the device, on a thread of its own (NVIDIA's start takes seconds); without the module, or
+// on a card or driver the vendor's runtime refuses, the method is not offered.
 //
 // The renderer gives a module what the temporal method (taa.h) works from: the scene's colour, its
 // depth, the motion of each pixel since the last frame and the sub-pixel offset the scene's
@@ -16,6 +16,7 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <utility>
 #include <wrl/client.h>
 #include <vector>
 
@@ -70,43 +71,47 @@ public:
 
     AaModuleRuntime(const wchar_t* moduleFile, const char* methodName) : file(moduleFile), name(methodName) {}
     const char* Name() const { return name; }
+    // Offline tests: another module in place of this one, from the next Start on. The string must stay.
+    void UseFile(const wchar_t* moduleFile) { file = moduleFile; }
 
-    // When a device is made: the module from `folder` (the renderer module's own; loaded once per process)
-    // started on it.
+    // When a device is made: the module from `folder` (the renderer module's own; loaded once per process) is started on it,
+    // on the builder. Nothing is started where the module is not there.
     void Start(const std::wstring& folder, ID3D12Device* d, ID3D12CommandQueue* q, const std::wstring& dataFolder, void (*log)(const char*))
     {
-        if (!loadTried) Load(folder);
-        refused = false;
+        refused = started = false;
         device = d; queue = q;
-        started = module && module->start(device, dataFolder.c_str(), log);
+        const std::wstring path = folder + L"\\" + file;
+        if (triedFile == file ? !module : GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        BeginWork(Work::Starting, [this, path, dataFolder, log]
+        {
+            if (triedFile != file) Load(path);
+            started = module && module->start(device, dataFolder.c_str(), log);
+        });
     }
-    bool Available() const { return started && !refused; }
+    // At the start of a frame: takes the end of the start. True when it has just ended without the module running; the method is
+    // not available from then on. The answer changes only here, so that it holds for the whole of a frame.
+    bool TakeStart() { return work == Work::Starting && FinishWork() && !started; }
+    bool Starting() const { return work == Work::Starting; }
+    // Whether the method can be chosen: not refused so far. While the module starts it can, and its frames are drawn another way
+    // (Ready) until it runs.
+    bool Available() const { return work == Work::Starting || (started && !refused); }
 
     // Whether an instance for this size and depth convention is ready. Making one takes tens of milliseconds
     // (DLAA loads and prepares its network), so it is made on a thread of its own with its own command list, and
     // false is returned (the caller draws the frame another way) until that list has run on the GPU.
     bool Ready(uint32_t w, uint32_t h, uint32_t reversed, uint64_t pending)
     {
-        if (!Available()) return false;
-        if (releasing && !FinishReleasing())
+        if (!Available() || work == Work::Starting) return false;
+        if (work != Work::None)
         {
             wanted = true;
-            return false;
-        }
-        if (building)
-        {
-            wanted = true;
-            if (!built.load(std::memory_order_acquire)) return false;
-            TakeBuilt();
-            if (refused) return false;
+            if (!FinishWork() || refused) return false;
         }
         if (feature && w == width && h == height && reversed == reversedDepth) return true;
         Retire(pending);
         wanted = true;
         width = w; height = h; reversedDepth = reversed;
-        built.store(false, std::memory_order_relaxed);
-        building = true;
-        builder = std::thread([this] { Build(); });
+        BeginWork(Work::Building, [this] { Build(); });
         return false;
     }
 
@@ -114,7 +119,7 @@ public:
     // is not offered again on this device). An instance's first frame starts it over: it has no frame before.
     bool Evaluate(G64AaFrame frame)
     {
-        if (building || !feature) return false;
+        if (work != Work::None || !feature) return false;
         if (!evaluated) frame.reset = 1;
         if (!module->evaluate(feature, &frame)) { refused = true; return false; }
         evaluated = true;
@@ -136,8 +141,7 @@ public:
     // builder is at work: a module is called from one thread at a time.
     void Collect(uint64_t completed)
     {
-        if (building && built.load(std::memory_order_acquire)) TakeBuilt();
-        if (building || (releasing && !FinishReleasing())) return;
+        if (work == Work::Starting || (work != Work::None && !FinishWork())) return;
         if (feature && !wanted) Retire(0);      // the method was switched away while it was made: no frame used it
         size_t done = 0;
         while (done < retired.size() && retired[done].fence <= completed) done++;
@@ -150,18 +154,15 @@ public:
             ReleaseAll(finished);
             return;
         }
-        built.store(false, std::memory_order_relaxed);
-        releasing = true;
-        builder = std::thread([this, finished = std::move(finished)] { ReleaseAll(finished); built.store(true, std::memory_order_release); });
+        BeginWork(Work::Releasing, [this, finished = std::move(finished)] { ReleaseAll(finished); });
     }
 
-    // The GPU is idle and the device about to be released: every instance goes and the module stops on it.
+    // The GPU is idle and the device about to be released: every instance goes and the module stops on it. A start still running
+    // is waited for: the vendor's runtime holds the device until it is told to stop.
     void Release()
     {
+        if (work != Work::None) JoinWork();
         if (!started) return;
-        if (building) TakeBuilt();
-        if (releasing) builder.join();
-        releasing = false;
         ReleaseAll(retired);
         retired.clear();
         if (feature) module->release(feature);
@@ -173,10 +174,14 @@ public:
 private:
     struct RetiredFeature { G64AaFeature* feature; uint64_t fence; };
 
-    const wchar_t* const file;
+    // What `builder` does, as the render thread sees it: until it has joined the thread. The module is the builder's meanwhile.
+    enum class Work { None, Starting, Building, Releasing };
+
+    const wchar_t* file;
     const char* const name;
+    const wchar_t* triedFile = nullptr;                 // the file `module` was loaded from, or could not be
     const G64AaModuleApi* module = nullptr;
-    bool loadTried = false, started = false, refused = false;
+    bool started = false, refused = false;              // `started` is the builder's while it starts the module
     G64AaFeature* feature = nullptr;                  // the current instance; none while one is being made
     bool evaluated = false;                             // `feature` has run a frame
     bool wanted = false;                                // the method is in use: Ready was called since the last Retire
@@ -185,26 +190,33 @@ private:
     ID3D12Device* device = nullptr;
     ID3D12CommandQueue* queue = nullptr;
     std::thread builder;
-    bool building = false, releasing = false;           // the render thread's view: what `builder` does, until it is joined
-    G64AaFeature* made = nullptr;                     // `builder`'s result, the render thread's once `built` is set
-    std::atomic<bool> built{ false };                   // set by `builder` once its work is done, on the GPU too
+    Work work = Work::None;
+    G64AaFeature* made = nullptr;                     // `builder`'s result, the render thread's once `workDone` is set
+    std::atomic<bool> workDone{ false };                // set by `builder` at its end; an instance is made on the GPU too then
 
-    void ReleaseAll(const std::vector<RetiredFeature>& features) const { for (const RetiredFeature& r : features) module->release(r.feature); }
-    // Whether the builder is done releasing; it is joined then.
-    bool FinishReleasing()
+    template <class Task> void BeginWork(Work kind, Task task)
     {
-        if (!built.load(std::memory_order_acquire)) return false;
-        builder.join();
-        releasing = false;
+        workDone.store(false, std::memory_order_relaxed);
+        work = kind;
+        builder = std::thread([this, task = std::move(task)] { task(); workDone.store(true, std::memory_order_release); });
+    }
+    // Whether the builder is done; it is joined then and its result taken.
+    bool FinishWork()
+    {
+        if (!workDone.load(std::memory_order_acquire)) return false;
+        JoinWork();
         return true;
     }
-
+    void JoinWork()
+    {
+        builder.join();
+        if (std::exchange(work, Work::None) == Work::Building) TakeBuilt();
+    }
+    void ReleaseAll(const std::vector<RetiredFeature>& features) const { for (const RetiredFeature& r : features) module->release(r.feature); }
     // The finished builder's instance becomes the current one; none: the module refused it, and the method is not
     // offered again on this device.
     void TakeBuilt()
     {
-        builder.join();
-        building = false;
         feature = made;
         made = nullptr;
         evaluated = false;
@@ -238,14 +250,13 @@ private:
             else if (made) { module->release(made); made = nullptr; }
         }
         if (done) CloseHandle(done);
-        built.store(true, std::memory_order_release);
     }
 
-    void Load(const std::wstring& folder)
+    // On `builder`: `module` stays null when the file is not a module of this version.
+    void Load(const std::wstring& path)
     {
-        loadTried = true;
-        const std::wstring path = folder + L"\\" + file;
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        triedFile = file;
+        module = nullptr;
         HMODULE dll = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         auto entry = dll ? reinterpret_cast<G64AaModuleEntry>(GetProcAddress(dll, "G64AaModule")) : nullptr;
         const G64AaModuleApi* m = entry ? entry() : nullptr;

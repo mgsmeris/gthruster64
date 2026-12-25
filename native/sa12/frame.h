@@ -321,6 +321,7 @@ public:
         }
         Submit(why);
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+        LookFor(fenceValue);
         Wait(fenceValue);
         QueryPerformanceCounter(&t1);
         submitWaitTicks += uint64_t(t1.QuadPart - t0.QuadPart);
@@ -460,6 +461,22 @@ private:
         gpuFrames.fetch_add(1, std::memory_order_release);
     }
 
+    // Looks at the fence for a short while, for a wait whose work the card has soon done (pixels read back): waking up after
+    // Wait takes longer than that work, and far longer while the PC is busy (sa12test, SA12_BENCH).
+    void LookFor(uint64_t v)
+    {
+        constexpr int64_t LongestUs = 300;
+        LARGE_INTEGER begin, now, perSecond;
+        QueryPerformanceFrequency(&perSecond);
+        QueryPerformanceCounter(&begin);
+        const uint64_t t0 = ProfNow();
+        do
+        {
+            YieldProcessor();
+            QueryPerformanceCounter(&now);
+        } while (fence->GetCompletedValue() < v && (now.QuadPart - begin.QuadPart) * 1000000 < LongestUs * perSecond.QuadPart);
+        idleTicks.fetch_add(ProfNow() - t0, std::memory_order_relaxed);
+    }
     void Wait(uint64_t v)
     {
         if (fence->GetCompletedValue() >= v) return;

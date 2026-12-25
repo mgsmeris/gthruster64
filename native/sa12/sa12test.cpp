@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "shaderapi/ishaderapi.h"
@@ -109,6 +110,8 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "scenefxtest.inc"
 #include "hdrtest.inc"
 #include "aatest.inc"
+#include "aastarttest.inc"
+#include "readtest.inc"
 #include "renderscaletest.inc"
 #include "reversedztest.inc"
 #include "passstatetest.inc"
@@ -469,8 +472,20 @@ int main(int argc, char** argv)
         // the options file is read before there is a device: a method that needs one must still be taken
         const bool offered = Sa12AaMethodAvailable(aatest::Fsr) && Sa12AaMethodAvailable(aatest::Msaa4x);
         Sa12SetAaMethod(aatest::Fsr);
+        aastarttest::ModuleStartTests(mgr, w, mode);
+        Sa12SetAaMethod(aatest::Fsr);
+        LARGE_INTEGER made0; QueryPerformanceCounter(&made0);
         CreateInterfaceFn f = mgr->SetMode(w, 0, mode);
+        const double madeMs = aastarttest::MsSince(made0);
         Check(f != nullptr, "SetMode made the device and swap chain");
+        {
+            // the vendors' modules start while frames are drawn; what they said of this card holds from then on
+            auto* presented = static_cast<IShaderDevice*>(sa12::Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
+            int frames = 0; double startMs = 0;
+            const double longest = aastarttest::PresentUntilStarted(presented, frames, startMs);
+            char ds[160]; snprintf(ds, sizeof ds, "device made in %.0f ms (the one before it released among them); modules started %.0f ms later, %d frames meanwhile, the longest %.1f ms", madeMs, startMs, frames, longest);
+            Check(!Sa12AaModuleStarting(aatest::Dlaa) && !Sa12AaModuleStarting(aatest::Fsr), "the modules' start ends while frames are presented", ds);
+        }
         Check(offered && Sa12GetAaMethod() == (Sa12AaMethodAvailable(aatest::Fsr) ? aatest::Fsr : aatest::Smaa),
               "an anti-aliasing method chosen before the device is taken by it, or SMAA where it has none", Sa12AaMethodName(Sa12GetAaMethod()));
         Sa12SetAaMethod(aatest::None);
@@ -1531,26 +1546,8 @@ int main(int argc, char** argv)
                 dev->DestroyStaticMesh(model);
 
                 if (getenv("SA12_BENCH")) HeapBench(api, dev);
-                // several read-backs in a frame, as while the game makes spawn icons
-                if (getenv("SA12_BENCH"))
-                {
-                    ShaderAPITextureHandle_t icon = api->CreateTexture(512, 512, 1, IMAGE_FORMAT_BGRA8888, 1, 1, TEXTURE_CREATE_RENDERTARGET, "icon", "test");
-                    std::vector<uint8_t> px(512 * 512 * 4);
-                    std::vector<double> t;
-                    for (int frame = 0; frame < 200; frame++)
-                    {
-                        api->SetRenderTarget(icon, SHADER_RENDERTARGET_NONE);
-                        LARGE_INTEGER a0, a1, fq; QueryPerformanceCounter(&a0);
-                        for (int k = 0; k < 3; k++) { api->ClearBuffers(true, false, false, 512, 512); api->ReadPixels(0, 0, 512, 512, px.data(), IMAGE_FORMAT_BGRA8888); }
-                        QueryPerformanceCounter(&a1); QueryPerformanceFrequency(&fq);
-                        t.push_back(double(a1.QuadPart - a0.QuadPart) * 1000.0 / double(fq.QuadPart));
-                        dev->Present();
-                    }
-                    api->SetRenderTarget(SHADER_RENDERTARGET_BACKBUFFER, SHADER_RENDERTARGET_DEPTHBUFFER);
-                    api->DeleteTexture(icon);
-                    std::sort(t.begin(), t.end());
-                    printf("  bench: three 512x512 ReadPixels in a frame: median %.2f ms, 95%% %.2f ms\n", t[100], t[190]);
-                }
+                readtest::ReadPixelsTests(api, dev);
+                if (getenv("SA12_BENCH")) readtest::ReadPixelsBench(api, dev);
                 // submission cost: 10,000 draws a frame (static mesh, alternating two textures), calling thread only
                 if (getenv("SA12_BENCH"))
                 {
