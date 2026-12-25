@@ -105,7 +105,8 @@ public:
         for (auto& a : alloc) if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return "command allocator not made";
         if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0].Get(), nullptr, IID_PPV_ARGS(&list)))) return "command list not made";
         list->Close();
-        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return "fence not made";
+        // from where the values stand: they go on over devices, and what an earlier one signalled is past
+        if (FAILED(dev->CreateFence(fenceValue, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return "fence not made";
         event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         D3D12_DESCRIPTOR_HEAP_DESC hd{ D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Frames, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
         dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap));

@@ -120,6 +120,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 int main(int argc, char** argv)
 {
     if (argc > 1 && !strcmp(argv[1], "warm")) return WarmSession(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "exit")) return aastarttest::ExitSession(argc, argv);
     std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
     setvbuf(stdout, nullptr, _IONBF, 0);      // a crash must not lose the lines before it
     printf("sa12test: native D3D12 shader API\n");
@@ -472,6 +473,7 @@ int main(int argc, char** argv)
         // the options file is read before there is a device: a method that needs one must still be taken
         const bool offered = Sa12AaMethodAvailable(aatest::Fsr) && Sa12AaMethodAvailable(aatest::Msaa4x);
         Sa12SetAaMethod(aatest::Fsr);
+        aastarttest::ExitTests();
         aastarttest::ModuleStartTests(mgr, w, mode);
         Sa12SetAaMethod(aatest::Fsr);
         LARGE_INTEGER made0; QueryPerformanceCounter(&made0);

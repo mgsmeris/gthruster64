@@ -104,6 +104,45 @@ void ModuleStartTests(IShaderDeviceMgr* mgr, HWND window, const ShaderDeviceInfo
     Check(!calledTwiceAtOnce, "the module is called from one thread at a time");
     Sa12UseAaModuleFile(Fsr, L"g64fsr.dll");
 }
+
+// The game quits while NVIDIA's and AMD's own modules start. It does not release the device then: the process ends under the starting
+// threads, whose vendor DLLs are still told that it does. A process of its own (sa12test exit <ms>): a device, frames for that long, the end.
+constexpr DWORD ExitedInStart = 7, ExitedAfterStart = 8;
+int ExitSession(int argc, char** argv)
+{
+    auto* mgr = static_cast<IShaderDeviceMgr*>(sa12::Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
+    if (argc < 3 || !mgr || mgr->Init() != INIT_OK) return 3;
+    const HWND window = CreateWindowExW(0, L"STATIC", L"sa12test", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, nullptr, nullptr);
+    ShaderDeviceInfo_t mode;
+    mode.m_DisplayMode.m_nWidth = 640; mode.m_DisplayMode.m_nHeight = 480; mode.m_bWindowed = true; mode.m_nBackBufferCount = 1;
+    if (!mgr->SetMode(window, 0, mode)) return 4;
+    auto* dev = static_cast<IShaderDevice*>(sa12::Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
+    LARGE_INTEGER made; QueryPerformanceCounter(&made);
+    while (MsSince(made) < atof(argv[2])) { dev->Present(); Sleep(1); }
+    ExitProcess(Sa12AaModuleStarting(aatest::Dlaa) || Sa12AaModuleStarting(aatest::Fsr) ? ExitedInStart : ExitedAfterStart);
+}
+void ExitTests()
+{
+    constexpr DWORD GiveUpMs = 30000;
+    char exe[MAX_PATH], d[256] = "";
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    bool ended = true; int during = 0;
+    for (int ms : { 0, 20, 100, 300, 1000, 2000 })
+    {
+        char command[MAX_PATH + 32]; snprintf(command, sizeof command, "\"%s\" exit %d", exe, ms);
+        STARTUPINFOA start{}; start.cb = sizeof start;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessA(nullptr, command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &start, &process)) { ended = false; break; }
+        DWORD code = 0;
+        if (WaitForSingleObject(process.hProcess, GiveUpMs) != WAIT_OBJECT_0) { TerminateProcess(process.hProcess, 1); WaitForSingleObject(process.hProcess, INFINITE); }
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hThread); CloseHandle(process.hProcess);
+        ended = ended && (code == ExitedInStart || code == ExitedAfterStart);
+        during += code == ExitedInStart;
+        snprintf(d + strlen(d), sizeof d - strlen(d), "%s%d ms: 0x%lX", *d ? ", " : "", ms, code);
+    }
+    Check(ended && during > 0, "the process ends while the modules start, without a hang or a fault", d);
+}
 }  // namespace aastarttest
 
 #pragma comment(linker, "/EXPORT:G64AaModule=TestAaModule")
