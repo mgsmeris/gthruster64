@@ -30,8 +30,8 @@ full_batches=1
 prop_pass=1
 disp_shadows=1
 # with disp_shadows and mod_materialsystem: a terrain shadow's finished vertices are copied by the render thread only, not also by the
-# game thread (docs/skybox-coverage.md). The bytes drawn are the same. Tested offline only
-disp_shadows_kept=0
+# game thread (docs/skybox-coverage.md). The bytes drawn are the same. In game, city spot: 0.25 to 0.07 ms a frame
+disp_shadows_kept=1
 material_cache=1
 # vgui_glyph_lookup: text drawing finds each character's width and glyph in the font caches with an inline tree search
 # (vguimatsurface.dll, same results). Tested offline only
