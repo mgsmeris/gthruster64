@@ -784,15 +784,18 @@ void Material::SetShader(const char* shaderName) {
     changeId_.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Stock 0x11A80. A .vmt of the material's own name whose root is "patch" is laid over the parameters there; here it is not.
+// Stock 0x11A80. A .vmt of the material's own name whose root is "patch" is laid over the parameters. A sub-rectangle keeps its page
+// and its place on it whatever it is given, unless that names another page (0x15B70, 0x15650); nobody gives it that.
 void Material::SetShaderAndParams(KeyValues* keyValues) {
-    if (Material* page = subRectPage()) return page->SetShaderAndParams(keyValues);
+    if (subRectPage()) return;
     Uncache(false);
     dropReplacement();
     manual_ = true;
     shaderOverride_.clear();
     ProxyKeyValuesBridge* bridge = dict_.proxyHost().bridge();
-    source_ = keyValues && bridge ? bridge->read(*keyValues) : nullptr;
+    std::unique_ptr<VmtDoc> source = keyValues && bridge ? bridge->read(*keyValues) : nullptr;
+    if (source) dict_.overlayPatchFile(name_, *source);
+    source_ = std::move(source);
     textNodes_.clear();
     unread_ = !source_;
     failed_ = false;

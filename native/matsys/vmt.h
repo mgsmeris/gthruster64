@@ -150,4 +150,8 @@ std::string VmtPathOf(std::string_view name, bool uncName);
 void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const VmtParseOptions& options,
              VmtLoadResult& result);
 
+// SetShaderAndParams' use of the file with the material's own name: when its root is "patch", what it inserts and replaces is laid over
+// `target` (stock 0x11A80); what it includes is read for its own patches only.
+void OverlayPatchFile(VmtFileSource& files, std::string_view name, bool uncName, const VmtParseOptions& options, VmtDoc& target);
+
 }   // namespace g64ms

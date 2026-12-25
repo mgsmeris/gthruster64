@@ -83,6 +83,50 @@ VmtParseOptions named(VmtParseOptions options, std::string_view fileName) {
     return options;
 }
 
+// The stock "vmt_patches" object: one insert and one replace section.
+struct CollectedPatch {
+    VmtDoc doc;
+    uint32_t root = doc.findKey(VmtDoc::kNone, "vmt_patches", true);
+    uint32_t insert = doc.findKey(root, "insert", true);
+    uint32_t replace = doc.findKey(root, "replace", true);
+
+    void applyTo(VmtDoc& target) const {
+        if (target.root() == VmtDoc::kNone) return;
+        applyPatch(target, target.root(), doc, insert, false, false);
+        applyPatch(target, target.root(), doc, replace, true, false);
+    }
+};
+
+// Follows the includes of the patch file `*current` and collects what each level changes; `*current` is the last file read. False when an
+// include cannot be read.
+bool collectPatch(VmtFileSource& files, const VmtParseOptions& options, VmtDoc** current, VmtDoc (&loaded)[2], CollectedPatch& patch, VmtLoadResult& result) {
+    int next = 0;
+    int includeCount = 0;
+    std::vector<char> bytes;
+    while (includeCount < kMaxIncludes && isPatch(**current)) {
+        const VmtDoc& file = **current;
+        const uint32_t level = file.root();
+        const uint32_t insert = file.find(level, "insert");
+        if (insert != VmtDoc::kNone) mergeLevel(file, insert, patch.doc, patch.insert);
+        const uint32_t replace = file.find(level, "replace");
+        if (replace != VmtDoc::kNone) mergeLevel(file, replace, patch.doc, patch.replace);
+
+        const uint32_t includeNode = file.find(level, "include");
+        const std::string include = includeNode == VmtDoc::kNone ? std::string() : includeText(file.node(includeNode));
+        if (!IsValidIncludePath(include)) break;
+
+        if (!files.read(include, bytes)) return false;
+        loaded[next].parseOwned(std::move(bytes), named(options, include));
+        *current = &loaded[next];
+        next ^= 1;
+        result.includes.push_back(include);
+        ++includeCount;
+        ++result.patchLevels;
+    }
+    result.hitPatchLimit = includeCount >= kMaxIncludes;
+    return true;
+}
+
 }   // namespace
 
 bool IsValidIncludePath(std::string_view path) {
@@ -115,45 +159,28 @@ void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const Vm
     VmtDoc loaded[2];   // the include being read and the one before it; they outlive the patch block
     VmtDoc* current = &original;
     if (isPatch(original)) {
-        VmtDoc collected;   // the stock "vmt_patches" object: one insert and one replace section
-        const uint32_t collectedRoot = collected.findKey(VmtDoc::kNone, "vmt_patches", true);
-        const uint32_t collectedInsert = collected.findKey(collectedRoot, "insert", true);
-        const uint32_t collectedReplace = collected.findKey(collectedRoot, "replace", true);
-
-        int next = 0;
-        int includeCount = 0;
-        while (includeCount < kMaxIncludes && isPatch(*current)) {
-            const uint32_t level = current->root();
-            const uint32_t insert = current->find(level, "insert");
-            if (insert != VmtDoc::kNone) mergeLevel(*current, insert, collected, collectedInsert);
-            const uint32_t replace = current->find(level, "replace");
-            if (replace != VmtDoc::kNone) mergeLevel(*current, replace, collected, collectedReplace);
-
-            const uint32_t includeNode = current->find(level, "include");
-            const std::string include = includeNode == VmtDoc::kNone ? std::string() : includeText(current->node(includeNode));
-            if (!IsValidIncludePath(include)) break;
-
-            if (!files.read(include, bytes)) {
-                result.status = VmtLoadStatus::IncludeFailed;
-                result.vmt = std::move(original);
-                return;
-            }
-            loaded[next].parseOwned(std::move(bytes), named(options, include));
-            current = &loaded[next];
-            next ^= 1;
-            result.includes.push_back(include);
-            ++includeCount;
-            ++result.patchLevels;
+        CollectedPatch patch;
+        if (!collectPatch(files, options, &current, loaded, patch, result)) {
+            result.status = VmtLoadStatus::IncludeFailed;
+            result.vmt = std::move(original);
+            return;
         }
-        result.hitPatchLimit = includeCount >= kMaxIncludes;
-
-        if (current->root() != VmtDoc::kNone) {
-            const uint32_t finalRoot = current->root();
-            applyPatch(*current, finalRoot, collected, collectedInsert, false, false);
-            applyPatch(*current, finalRoot, collected, collectedReplace, true, false);
-        }
+        patch.applyTo(*current);
     }
     result.vmt = std::move(*current);
+}
+
+void OverlayPatchFile(VmtFileSource& files, std::string_view name, bool uncName, const VmtParseOptions& options, VmtDoc& target) {
+    std::vector<char> bytes;
+    const std::string path = VmtPathOf(name, uncName);
+    if (!files.read(path, bytes)) return;
+    VmtDoc file, loaded[2];
+    file.parseOwned(std::move(bytes), named(options, path));
+    if (!isPatch(file)) return;
+    VmtDoc* current = &file;
+    CollectedPatch patch;
+    VmtLoadResult read;
+    if (collectPatch(files, options, &current, loaded, patch, read)) patch.applyTo(target);
 }
 
 }   // namespace g64ms

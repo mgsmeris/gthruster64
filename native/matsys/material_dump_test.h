@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "KeyValues.h"
 #include "fs/vpk.h"
 #include "gmod/imaterialsystem.h"
 #include "../render/textures/gmod_interfaces.h"
@@ -65,6 +66,7 @@ public:
             record.push_back(std::string("(shader)\t") + material->GetShaderName());
             for (int v = 0; v < count; ++v) record.push_back(std::string(vars[v]->GetName()) + "\t" + valueOf(*vars[v]));
             recompute(*material, record);
+            if (name != kKept) replace(*material, record);
         }
         return records;
     }
@@ -126,6 +128,19 @@ public:
     static constexpr const char* kKept = "models/props_c17/furniturefridge001a";   // read once more at the end of the run
 
 private:
+    // New keys over a material that has a file: a patch file's own changes come on top of them.
+    static void replace(g64ms::IMaterial& material, Record& record) {
+        if (material.IsErrorMaterial()) return;
+        auto* keys = new ::KeyValues("UnlitGeneric");
+        keys->SetString("$basetexture", "vgui/white");
+        keys->SetString("$envmaptint", "[1 2 3]");
+        material.SetShaderAndParams(reinterpret_cast<g64ms::KeyValues*>(keys));
+        keys->deleteThis();
+        g64ms::IMaterialVar** vars = material.GetShaderParams();
+        record.push_back(std::string("(shader, replaced)\t") + material.GetShaderName());
+        for (int v = 0; v < material.ShaderParamCount(); ++v) record.push_back(std::string(vars[v]->GetName()) + ", replaced\t" + valueOf(*vars[v]));
+    }
+
     // IMaterial:Recompute() after $flags changed, and with them back.
     static void recompute(g64ms::IMaterial& material, Record& record) {
         constexpr int kTranslucent = 0x200000, kAlphaTest = 0x100, kAdditive = 0x80;

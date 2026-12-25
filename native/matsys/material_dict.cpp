@@ -88,6 +88,8 @@ std::unique_ptr<VmtDoc> MaterialDict::readDocument(std::string_view name) {
     return std::make_unique<VmtDoc>(std::move(loaded.vmt));
 }
 
+void MaterialDict::overlayPatchFile(std::string_view name, VmtDoc& target) { OverlayPatchFile(files_, name, isUncName(name), {}, target); }
+
 Material* MaterialDict::add(std::unique_ptr<Material> material, const NormalizedName& key) {
     MaterialHandle handle;
     if (!freeHandles_.empty()) {

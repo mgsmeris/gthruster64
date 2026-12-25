@@ -58,6 +58,8 @@ public:
 
     // Reads and expands the .vmt of a material the dictionary made unread (the load job's first step). Null when it cannot be read.
     std::unique_ptr<VmtDoc> readDocument(std::string_view name);
+    // OverlayPatchFile for the material `name`.
+    void overlayPatchFile(std::string_view name, VmtDoc& target);
 
     // The material draws are recorded against while a material's load job has not ended: its draws are skipped.
     Material& hiddenMaterial() { return *hidden_; }
