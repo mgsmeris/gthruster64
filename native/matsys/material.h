@@ -269,6 +269,11 @@ private:
     }
     // The load job's body (any thread, once at a time): reads the file when it is unread, builds the vars, initialises the shader.
     void load();
+    // The vars, without the shader's initialisation: reads the file when it is unread. False when it cannot be read.
+    bool readVars();
+    // What stock's PrecacheVars (slot 64) does for the calls that begin with it: the vars are there afterwards, also for a material that
+    // was uncached or whose load job was taken back before it ran. Threads as Precache.
+    void completeVars();
     static void loadEntry(void* material) { static_cast<Material*>(material)->load(); }
     bool flag(uint32_t bit) const;
     // A bit of $flags2 (the third shader parameter): what the shader's InitParams decided about the material.

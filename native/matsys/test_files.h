@@ -76,6 +76,12 @@ private:
             bytes.assign(kText.begin(), kText.end());
             return true;
         }
+        constexpr std::string_view kTwoSided = "materials/g64test/twosided.vmt";
+        if (path == kTwoSided) {
+            static constexpr std::string_view kText = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n\t\"$nocull\" 1\n\t\"$alphatest\" 1\n}\n";
+            bytes.assign(kText.begin(), kText.end());
+            return true;
+        }
         constexpr std::string_view kLit = "materials/g64test/lit.vmt";
         if (path == kLit) {
             static constexpr std::string_view kText = "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"vgui/white\"\n}\n";

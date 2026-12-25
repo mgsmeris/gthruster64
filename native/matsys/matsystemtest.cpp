@@ -526,6 +526,44 @@ int main(int argc, char** argv) {
     check(true, "40 frames drawn while the material is uncached after every frame");
 
 
+    std::printf("questions to an uncached material\n");
+    {
+        // Stock's FindVar, FindVarFast, GetShaderName and IsTwoSided build the variables first, and IsAlphaTested the shader state too.
+        // The materials are uncached right after they were asked for, so that load jobs nobody started are taken back, and once more loaded.
+        const auto countRight = [&](const std::array<g64ms::IMaterial*, kTintCount>& tints) {
+            int right = 0, names = 0;
+            for (g64ms::IMaterial* tint : tints) {
+                bool found = false;
+                unsigned int token = 0;
+                const bool named = std::strcmp(tint->GetShaderName(), "UnlitGeneric") == 0;
+                names += named;
+                system->UncacheAllMaterials();
+                const bool fast = tint->FindVarFast("$color", &token) != nullptr;
+                system->UncacheAllMaterials();
+                const g64ms::IMaterialVar* colour = tint->FindVar("$color", &found, false);
+                if (named && fast && found && colour->type() == g64ms::MATERIAL_VAR_TYPE_VECTOR) ++right;
+            }
+            return std::pair(right, std::to_string(right) + " of " + std::to_string(kTintCount) + ", " + std::to_string(names) + " with the shader's name");
+        };
+        std::array<g64ms::IMaterial*, kTintCount> tints{};
+        for (int tint = 0; tint < kTintCount; ++tint) {
+            tints[static_cast<size_t>(tint)] = system->FindMaterial(("g64test/tint" + std::to_string(tint)).c_str(), "Other textures", true, nullptr);
+            system->UncacheAllMaterials();
+        }
+        const auto [unread, unreadCounts] = countRight(tints);
+        check(unread == kTintCount, "materials whose load was taken back answer with their shader and variables", unreadCounts);
+        for (g64ms::IMaterial* tint : tints) tint->IsTranslucent();
+        system->UncacheAllMaterials();
+        const auto [uncached, uncachedCounts] = countRight(tints);
+        check(uncached == kTintCount, "and so do loaded ones after UncacheAllMaterials", uncachedCounts);
+        g64ms::IMaterial* culled = system->FindMaterial("g64test/twosided", "Other textures", true, nullptr);
+        system->UncacheAllMaterials();
+        check(culled->IsTwoSided(), "IsTwoSided reads the flag of an uncached material");
+        system->UncacheAllMaterials();
+        check(culled->IsAlphaTested(), "and IsAlphaTested");
+        system->CacheUsedMaterials();
+    }
+
     std::printf("KeyValues materials\n");
     {
         // The tree the way client.dll builds one for CreateMaterial: shader name as the root, keys under it.

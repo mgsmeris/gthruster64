@@ -181,19 +181,36 @@ void Material::requestLoad(G64Priority priority) {
     loader.schedule(ticket_, (std::max)(priority, G64_LOAD));
 }
 
-void Material::load() {
-    const LoadingScope scope(this);
+bool Material::readVars() {
     if (unread_) {
         unread_ = false;
         std::unique_ptr<VmtDoc> document = dict_.readDocument(name_);
         if (!document) {
             failed_ = true;
-            return;
+            return false;
         }
         setSource(std::move(document));
     } else if (source_ && !precachedVars_) {
         PrecacheVars();
     }
+    return true;
+}
+
+void Material::completeVars() {
+    if (t_loading == this || (!loadPending() && (precachedVars_ || failed_))) return;
+    if (inDrawRun()) {
+        drawRunHazard("a material without its variables");
+        return;
+    }
+    settle();
+    if (precachedVars_ || failed_) return;
+    const LoadingScope scope(this);
+    readVars();
+}
+
+void Material::load() {
+    const LoadingScope scope(this);
+    if (!readVars()) return;
     precached_ = precachedVars_;
     if (!precachedVars_ || renderState_ || page_) return;
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->initialiseMaterial(*this);
@@ -523,6 +540,7 @@ void Material::GetLowResColorSample(float s, float t, float* color) const {
 
 // A sub-rectangle answers with its page's var first and its own second (stock 0x15330); the complaint is its own.
 IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
+    completeVars();
     if (Material* page = subRectPage()) {
         bool inPage = false;
         IMaterialVar* pageVar = page->FindVar(name, &inPage, false);
@@ -554,6 +572,7 @@ const IMaterialVar* Material::treeSwayVar() {
 }
 
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
+    completeVars();
     if (Material* page = subRectPage())
         if (IMaterialVar* pageVar = page->FindVarFast(name, token)) return pageVar;
     return findOwnVar(name);
@@ -805,11 +824,15 @@ void Material::RecomputeStateSnapshots() {
     G64_UNIMPLEMENTED();
 }
 bool Material::IsAlphaTested() {
+    completeVars();
     if (Material* page = subRectPage()) return page->IsAlphaTested();
+    Precache();
     return flag(MATERIAL_VAR_ALPHATEST);
 }
 bool Material::NeedsSoftwareSkinning() {
+    completeVars();
     if (Material* page = subRectPage()) return page->NeedsSoftwareSkinning();
+    Precache();
     return flag(MATERIAL_VAR_NEEDS_SOFTWARE_SKINNING);
 }
 void Material::GetReflectivity(MaterialVec3& reflectivity) {
@@ -817,6 +840,7 @@ void Material::GetReflectivity(MaterialVec3& reflectivity) {
     reflectivity = {0.2f, 0.2f, 0.2f};
 }
 bool Material::IsTwoSided() {
+    completeVars();
     if (Material* page = subRectPage()) return page->IsTwoSided();
     return flag(MATERIAL_VAR_NOCULL);
 }
@@ -847,8 +871,9 @@ MorphFormat_t Material::GetMorphFormat() const {
     return 0;
 }
 const char* Material::GetShaderName() const {
+    const_cast<Material*>(this)->completeVars();
     if (Material* page = subRectPage()) return page->GetShaderName();
-    return shaderName_.c_str();
+    return shaderName_.empty() ? "shader_error" : shaderName_.c_str();   // stock's answer without a shader (0xF066)
 }
 void Material::CallBindProxy(void* renderable) {
     if (Material* page = subRectPage()) return page->CallBindProxy(renderable);
