@@ -78,6 +78,14 @@ public:
     // Keeps `object` for the caller until the buffer is recycled; `release` is then called once, on the game thread.
     void retain(void* object, ReleaseFn release) { retained_.push_back({object, release}); }
 
+    // Has `fn(executor, object)` run on the render thread before the buffer's first command: what its draws need made, which a parallel
+    // run cannot make. `object` must live as long as the buffer (retain).
+    using PrepareFn = void (*)(void* executor, void* object);
+    void prepareFirst(PrepareFn fn, void* object) { preparations_.push_back({object, fn}); }
+    void runPreparations(void* executor) const {
+        for (const Preparation& entry : preparations_) entry.fn(executor, entry.object);
+    }
+
     // Runs every command in order. Render thread only, after the game thread published the buffer.
     void execute(void* executor) const;
 
@@ -112,6 +120,11 @@ private:
         ReleaseFn release;
     };
 
+    struct Preparation {
+        void* object;
+        PrepareFn fn;
+    };
+
     Chunk& chunkWithRoom(size_t bytes);
 
     CommandHeader* last_ = nullptr;
@@ -119,6 +132,7 @@ private:
     std::vector<Chunk> commandChunks_;
     std::vector<Chunk> dataPages_;
     std::vector<Retained> retained_;
+    std::vector<Preparation> preparations_;
     size_t commandCount_ = 0;
     size_t commandBytes_ = 0;
     size_t dataBytes_ = 0;

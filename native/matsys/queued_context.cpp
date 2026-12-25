@@ -422,6 +422,12 @@ bool QueuedRenderContext::prepareBind(Material& material, void* proxyData, Prepa
     if (!block || material.publishedChangeId() != changeId) {
         block = VarBlock::capture(material, textures_);
         material.publishVars(block, changeId);
+        if (block->askBindings()) {
+            FrameBuffer& buffer = queue_.recording();
+            block->addRef();
+            buffer.retain(block, &releaseBlock);
+            buffer.prepareFirst([](void*, void* object) { static_cast<VarBlock*>(object)->makeBindings(); }, block);
+        }
     }
     prepared->material = &material;
     prepared->block = block;
@@ -475,6 +481,15 @@ void QueuedRenderContext::Bind(IMaterial* material, void* proxyData) {
 void QueuedRenderContext::BindLocalCubemap(ITexture* texture) {
     localCubemap_ = texture;
     keepTexture(texture);
+    if (texture && textures_.askBinding(texture)) {
+        FrameBuffer& buffer = queue_.recording();
+        auto* reference = static_cast<TextureRef*>(buffer.allocateData(sizeof(TextureRef)));
+        *reference = {&textures_, texture};
+        buffer.prepareFirst([](void*, void* object) {
+            const auto* named = static_cast<const TextureRef*>(object);
+            named->services->makeBindings(named->texture);
+        }, reference);
+    }
     recordState(&RenderContext::BindLocalCubemap, texture);
 }
 ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_; }

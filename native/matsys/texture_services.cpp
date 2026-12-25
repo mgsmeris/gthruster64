@@ -1,5 +1,7 @@
 #include "texture_services.h"
 
+#include <algorithm>
+
 #include "draw_run.h"
 
 
@@ -144,6 +146,25 @@ void StreamingTextureServices::applyBoundMark(void* services, void* texture, uin
         static_cast<StreamingTextureServices*>(services)->boundMarks_.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool StreamingTextureServices::askBinding(ITexture* texture) {
+    g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+    return front && front->texture().askBinding();
+}
+
+// Not marked bound for the streaming: the variable that names the texture may be one its shader does not read.
+void StreamingTextureServices::makeBindings(ITexture* texture) {
+    g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+    if (!front) return;
+    g64tex::Texture& source = front->texture();
+    const uint32_t frames = source.headerReady() ? std::clamp(source.props().frames, 1u, kFramesAhead) : 1;
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+        if (existingBinding(source, frame)) continue;   // a draw's own bind brings it up to date
+        const g64tex::TextureView view = source.view(frame);
+        if (!view.gpu && isNullTarget(source)) bindNullTarget(source, view.version);
+        else bind(source, frame, view.gpu ? view : currentView(source, frame));
+    }
+}
+
 bool StreamingTextureServices::isNullTarget(const g64tex::Texture& texture) {
     return texture.headerReady() && (texture.props().flags & g64tex::VtfFlag::RenderTarget) && texture.props().format == g64tex::ImageFormat::NvNull;
 }
@@ -220,12 +241,13 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
         if (cached->handle && cached->gpu == view.gpu && cached->firstMip == view.firstMip && cached->version == view.version) return cached->handle;
     // A parallel run's threads only read the bindings. One behind its texture (more mips have arrived, its contents were replaced) still
     // shows what the draws before the run bound, and its handle keeps that resource alive: the run draws with it, and the render thread
-    // brings it up to date after the run. A render target's must be the one it is now. One to make cuts the run.
+    // brings it up to date after the run. A render target's must be the one it is now, and so must one made ahead that nothing has
+    // drawn with (makeBindings), which can be far behind. One to make cuts the run.
     if (inDrawRun()) {
         const Binding* binding = existingBinding(source, frameKey);
         if (binding && binding->handle && !drawRunForced(DrawRunSite::TextureBinding)) {
             if (binding->gpu == view.gpu && binding->firstMip == view.firstMip && binding->version == view.version) return binding->handle;
-            if (!source.isRenderTarget() && !binding->target) {
+            if (!source.isRenderTarget() && !binding->target && source.everBound()) {
                 t_drawRun->deferred.push_back({&StreamingTextureServices::refreshBinding, this, &source, frameKey});
                 return binding->handle;
             }
@@ -321,6 +343,7 @@ void StreamingTextureServices::releaseUnusedHandles() {
 void StreamingTextureServices::releaseBindings(g64tex::Texture& texture, FrameBindings& frames) {
     for (auto& [frame, binding] : frames)
         if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
+    texture.bindingReleased();
     system_.release(&texture);
 }
 

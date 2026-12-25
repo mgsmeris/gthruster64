@@ -116,17 +116,17 @@ public:
         }
         return false;
     }
-    void collect(const std::string& directory, size_t limit, std::vector<std::string>& out) const {
-        for (const auto& archive : archives_) collectIn(*archive, directory, limit, out);
+    void collect(const std::string& directory, size_t limit, std::vector<std::string>& out, const char* extension = ".vmt") const {
+        for (const auto& archive : archives_) collectIn(*archive, directory, limit, out, extension);
     }
 
 private:
-    static void collectIn(const g64fs::VpkArchive& archive, const std::string& directory, size_t limit, std::vector<std::string>& out) {
+    static void collectIn(const g64fs::VpkArchive& archive, const std::string& directory, size_t limit, std::vector<std::string>& out, const char* extension) {
         archive.forEachInDirectory(directory, [&](std::string_view leaf, bool isDirectory) {
             if (out.size() >= limit) return;
             const std::string path = directory + "/" + std::string(leaf);
-            if (isDirectory) collectIn(archive, path, limit, out);
-            else if (path.size() > 4 && path.compare(path.size() - 4, 4, ".vmt") == 0) out.push_back(path);
+            if (isDirectory) collectIn(archive, path, limit, out, extension);
+            else if (path.size() > 4 && path.compare(path.size() - 4, 4, extension) == 0) out.push_back(path);
         });
     }
     std::vector<std::shared_ptr<g64fs::VpkArchive>> archives_;
@@ -143,8 +143,18 @@ const char* const kReferenceTextures[] = {"nature/sandfloor009a", "nature/rockfl
 class ReferenceVmts final : public VmtFileSource {
 public:
     explicit ReferenceVmts(VpkFiles& files) : files_(files) {}
+    // Served as materials/g64test/first#.vmt, in the order given: unlit materials whose textures nothing has drawn with yet.
+    std::vector<std::string> firstTextures;
     bool read(std::string_view path, std::vector<char>& bytes) override {
         constexpr std::string_view kPrefix = "materials/g64test/unlit", kPropPrefix = "materials/g64test/prop";
+        constexpr std::string_view kFirstPrefix = "materials/g64test/first";
+        if (path.substr(0, kFirstPrefix.size()) == kFirstPrefix) {
+            const size_t first = static_cast<size_t>(std::atoi(std::string(path.substr(kFirstPrefix.size())).c_str()));
+            if (first >= firstTextures.size()) return false;
+            const std::string unlit = "\"UnlitGeneric\"\n{\n\t\"$basetexture\" \"" + firstTextures[first] + "\"\n}\n";
+            bytes.assign(unlit.begin(), unlit.end());
+            return true;
+        }
         const bool prop = path.substr(0, kPropPrefix.size()) == kPropPrefix;
         if (!prop && path.substr(0, kPrefix.size()) != kPrefix) return files_.read(path, bytes);
         const size_t index = static_cast<size_t>(std::atoi(std::string(path.substr(prop ? kPropPrefix.size() : kPrefix.size())).c_str()));
@@ -826,6 +836,52 @@ int main(int argc, char** argv) {
                 std::printf(" ms\n");
                 const uint64_t blocksMade = Sa12UploadBlocksMade() - blocksBefore;
                 check(parallel->totals().runs >= frameMs.size() && blocksMade == 0, "the workers' first runs make no upload memory", std::to_string(blocksMade) + " blocks made");
+            }
+            // The first frame of a new place: every draw has a texture nothing was drawn with. Their handles are made before the run,
+            // which is kept, and the picture is the one the render thread alone draws of it.
+            {
+                constexpr size_t kFirstTextures = 192;
+                std::vector<std::string> paths;
+                for (const char* directory : {"materials/nature", "materials/concrete", "materials/brick", "materials/wood", "materials/metal", "materials/tile"})
+                    files.collect(directory, paths.size() + kFirstTextures / 6, paths, ".vtf");
+                for (const std::string& path : paths) referenceFiles.firstTextures.push_back(path.substr(10, path.size() - 14));
+                std::vector<Material*> first;
+                for (size_t i = 0; i < referenceFiles.firstTextures.size(); ++i) {
+                    Material* material = dict.find("g64test/first" + std::to_string(i), "Other textures", false);
+                    if (!material || material->IsErrorMaterial()) continue;
+                    material->Precache();
+                    first.push_back(material);
+                }
+                stack->settle(60000);
+                std::vector<Material*> known = drawable;
+                const auto frameOf = [&](g64ms::BufferExecutor* workers, std::vector<uint8_t>& pixels) {
+                    g64ms::RenderQueue queue({&executor, 2, false, workers});
+                    g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                    const auto start = std::chrono::steady_clock::now();
+                    drawMany(queued);
+                    queued.endFrame();
+                    queued.finish();
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    pixels.resize(static_cast<size_t>(kSize) * kSize * 4);
+                    context.readPixels(0, 0, kSize, kSize, pixels.data());
+                    return ms;
+                };
+                const ParallelDraws::Totals before = parallel->totals();
+                const uint64_t importsBefore = stack->imports();
+                std::vector<uint8_t> newPlace, again, byRenderThread;
+                drawable = first;
+                const double firstMs = frameOf(parallel.get(), newPlace);
+                const uint64_t made = stack->imports() - importsBefore;
+                const ParallelDraws::Totals after = parallel->totals();
+                const double laterMs = frameOf(parallel.get(), again);
+                frameOf(nullptr, byRenderThread);
+                drawable = known;
+                std::printf("  the first frame with %zu new textures (%llu handles made): %.2f ms, the next %.2f ms; %llu runs, %llu cut, %llu dropped\n", first.size(),
+                            static_cast<unsigned long long>(made), firstMs, laterMs, static_cast<unsigned long long>(after.runs - before.runs),
+                            static_cast<unsigned long long>(after.cut - before.cut), static_cast<unsigned long long>(after.dropped - before.dropped));
+                check(made > first.size() / 2 && after.runs > before.runs && after.cut == before.cut && after.dropped == before.dropped,
+                      "a run with textures nothing was drawn with is kept whole", after.lastHazard ? after.lastHazard : "");
+                check(newPlace == byRenderThread, "its first picture is the render thread's");
             }
             // the picture to compare with, drawn after those presents
             render(nullptr, alone);

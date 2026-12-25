@@ -83,6 +83,16 @@ void VarBlock::release() {
     delete this;
 }
 
+bool VarBlock::askBindings() {
+    bool asked = false;
+    for (ITexture* texture : heldTextures_) asked |= textures_.askBinding(texture);
+    return asked;
+}
+
+void VarBlock::makeBindings() {
+    for (ITexture* texture : heldTextures_) textures_.makeBindings(texture);
+}
+
 void VarBlock::dropTextures() {
     for (ITexture* texture : heldTextures_) textures_.release(texture);
     heldTextures_.clear();

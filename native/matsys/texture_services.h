@@ -26,6 +26,8 @@ public:
     bool awaitHeader(ITexture* texture) override;
     ShaderApiTextureHandle apiHandle(ITexture* texture, int frame, int channel) override;
     void markBound(ITexture* texture) override;
+    bool askBinding(ITexture* texture) override;
+    void makeBindings(ITexture* texture) override;
     ShaderApiTextureHandle apiDepthHandle(ITexture* texture) override;
     void actualSize(ITexture* texture, int& width, int& height) override;
     void retain(ITexture* texture) override;
@@ -58,6 +60,8 @@ private:
 
     // The frame key of a render target's separate depth buffer in a texture's bindings.
     static constexpr uint32_t kDepthKey = 0xFFFFFFFFu;
+    // The most animation frames makeBindings makes handles for; a draw makes those of later frames.
+    static constexpr uint32_t kFramesAhead = 64;
 
     ShaderApiTextureHandle bind(g64tex::Texture& source, uint32_t frameKey, g64tex::TextureView view);
     // A render target of the null format: it has no GPU resource, and sa12 gets a target of its size without one.

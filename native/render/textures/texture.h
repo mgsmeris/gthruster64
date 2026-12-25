@@ -96,6 +96,10 @@ public:
     TextureView view(uint32_t frame = 0) const;
     // Records that a draw of this frame binds the texture: it is then loaded ahead of unbound ones. True for the frame's first.
     bool markBound(uint64_t frame) { return lastBoundFrame_.exchange(frame, std::memory_order_relaxed) != frame; }
+    bool everBound() const { return lastBoundFrame_.load(std::memory_order_relaxed) != 0; }
+    // Whether the renderer has yet to be asked for its handles of this texture: true for the first asker, until they are given back.
+    bool askBinding() { return !bindingAsked_.load(std::memory_order_relaxed) && !bindingAsked_.exchange(true, std::memory_order_relaxed); }
+    void bindingReleased() { bindingAsked_.store(false, std::memory_order_relaxed); }
 
     // The thumbnail, bilinear as the game's samples it: color receives r, g, b in 0..1.
     // A texture without a thumbnail answers yellow (255, 255, 0), as the game's does.
@@ -187,6 +191,7 @@ private:
     std::atomic<const Residency*> residency_{nullptr};
     std::deque<Residency> residencyHistory_;   // residency_ points into it; entries live as long as the texture
     std::atomic<uint64_t> lastBoundFrame_{0};
+    std::atomic<bool> bindingAsked_{false};
 
     G64Counter headerPending_ = {};
     std::atomic<int> pendingJobs_{0};

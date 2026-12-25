@@ -170,6 +170,7 @@ void RenderQueue::runJob(Job& job) {
     bool endsFrame = false;
     const auto start = std::chrono::steady_clock::now();
     if (job.buffer) {
+        job.buffer->runPreparations(executor_);
         if (bufferExecutor_) bufferExecutor_->execute(*job.buffer, executor_);
         else job.buffer->execute(executor_);
         commands = job.buffer->commandCount();

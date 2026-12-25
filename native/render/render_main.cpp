@@ -66,6 +66,7 @@ void connectDiagnostics() {
     g64ms::SetWarnSink(&forwardWarning);
     g64ms::SetNoteSink([](const char* message) {
         if (const G64Core* core = G64CoreGet()) core->Log("materialsystem: %.*s", static_cast<int>(std::strcspn(message, "\n")), message);
+        else std::fprintf(stderr, "%.*s\n", static_cast<int>(std::strcspn(message, "\n")), message);   // offline tests
     });
 }
 

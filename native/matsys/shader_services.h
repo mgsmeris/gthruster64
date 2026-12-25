@@ -25,6 +25,10 @@ public:
     // What apiHandle tells the streaming without making a handle: the texture is bound in this frame. For a draw whose shader binds a
     // handle it took in an earlier frame, kept in its per-material cache (a command buffer built once).
     virtual void markBound(ITexture* texture) = 0;
+    // Makes the handles of a texture before the draws that bind it: a parallel run only reads them (draw_run.h). askBinding, on the
+    // recording thread, tells whether makeBindings should be called for it on the drawing thread; it is true once per texture.
+    virtual bool askBinding(ITexture*) { return false; }
+    virtual void makeBindings(ITexture*) {}
     // The size in texels of the texture's storage (a render target's size after the picmip and size mode).
     virtual void actualSize(ITexture* texture, int& width, int& height) = 0;
     // A reference on a texture, taken and given back by the thread that depends on it (the game thread for a recorded draw,

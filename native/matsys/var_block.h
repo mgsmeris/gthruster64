@@ -80,6 +80,10 @@ public:
     // The array a shader's DrawElements receives: the copies, in the order of the material's variables.
     IMaterialVar** params() { return pointers_.data(); }
     size_t size() const { return pointers_.size(); }
+    // Whether a texture of the block has no handles yet (TextureServices::askBinding): the caller then has makeBindings run on the
+    // drawing thread before the block's first draw.
+    bool askBindings();
+    void makeBindings();
 
 private:
     friend class VarBlockPool;

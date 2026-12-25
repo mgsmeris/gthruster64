@@ -1792,13 +1792,14 @@ public:
                  LONG(ceilf(float(r.right) * targets.scaleX)), LONG(ceilf(float(r.bottom) * targets.scaleY)) };
     }
     // Diagnostics: a shader that reads a sampler without a texture of its type draws black there.
-    // Logged once per snapshot, 60 at most, with the material.
-    PerInstance<std::vector<uint8_t>> unboundReported{ size_t(0x8000) };
-    int unboundReports = 0;
+    // Logged once per snapshot, whichever thread draws it, 60 at most, with the material.
+    static inline std::atomic<bool> unboundReported[0x8000];
+    static inline std::atomic<int> unboundReports{ 0 };
     void ReportUnbound(const Snapshot& e, uint32_t mask)
     {
-        if (pass < 0 || pass >= 0x8000 || unboundReported[size_t(pass)] || unboundReports >= 60) return;
-        unboundReported[size_t(pass)] = 1; unboundReports++;
+        if (pass < 0 || pass >= 0x8000 || unboundReported[size_t(pass)].load(std::memory_order_relaxed) || unboundReports >= 60) return;
+        if (unboundReported[size_t(pass)].exchange(true)) return;
+        unboundReports++;
         int i = 0;
         while (!(mask >> i & 1)) i++;                // the first one
         Texture* t = T().Get(bound[i]);
@@ -1941,13 +1942,14 @@ public:
         }
     }
 
-    // Diagnostics: each snapshot's first draw, once (shaders, states, what sampler 0 holds)
-    PerInstance<std::vector<uint8_t>> snapReported{ size_t(0x8000) };
-    int snapReports = 0;
+    // Diagnostics: each snapshot's first draw, once whichever thread draws it (shaders, states, what sampler 0 holds)
+    static inline std::atomic<bool> snapReported[0x8000];
+    static inline std::atomic<int> snapReports{ 0 };
     void ReportSnapshotOnce(const Snapshot& e)
     {
-        if (pass < 0 || pass >= 0x8000 || snapReported[size_t(pass)] || snapReports >= 400) return;
-        snapReported[size_t(pass)] = 1; snapReports++;
+        if (pass < 0 || pass >= 0x8000 || snapReported[size_t(pass)].load(std::memory_order_relaxed) || snapReports >= 400) return;
+        if (snapReported[size_t(pass)].exchange(true)) return;
+        snapReports++;
         Texture* t0 = T().Get(bound[0]);
         const char* std0 = "";
         for (int i = 0; i < TEXTURE_MAX_STD_TEXTURES; i++) if (bound[0] && stdTex[i] == bound[0]) { std0 = i == TEXTURE_WHITE ? " (standard white)" : i == TEXTURE_BLACK ? " (standard black)" : " (standard)"; break; }
@@ -2680,7 +2682,7 @@ public:
     // maps, if neither gives a texture, one made here with the material system's texel values.
     // Each id's route is logged once.
     ShaderAPITextureHandle_t ownStd[TEXTURE_MAX_STD_TEXTURES] = {};
-    uint8_t stdLogged[TEXTURE_MAX_STD_TEXTURES] = {};
+    static inline std::atomic<bool> stdLogged[TEXTURE_MAX_STD_TEXTURES];   // by any thread
     ShaderAPITextureHandle_t OwnStandardTexture(StandardTextureId_t id)
     {
         if (ownStd[id]) return ownStd[id];
@@ -2739,9 +2741,8 @@ public:
             if (si >= 0 && si < 16 && !T().Get(bound[si]))
                 if (ShaderAPITextureHandle_t own = OwnStandardTexture(id)) { BindTexture(s, own); route = "made here (nothing was bound)"; }
         }
-        if (!stdLogged[id])
+        if (!stdLogged[id].load(std::memory_order_relaxed) && !stdLogged[id].exchange(true))
         {
-            stdLogged[id] = 1;
             int si = int(s);
             Texture* t = si >= 0 && si < 16 ? T().Get(bound[si]) : nullptr;
             Say("shaderapi12: standard texture %d on sampler %d: %s; bound %s %dx%d", int(id), si, route, t ? t->name.c_str() : "nothing", t ? t->width : 0, t ? t->height : 0);

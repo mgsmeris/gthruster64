@@ -90,6 +90,7 @@ void FrameBuffer::collect(std::vector<CommandRef>& out) const {
 void FrameBuffer::recycle() {
     for (const Retained& entry : retained_) entry.release(entry.object);
     retained_.clear();
+    preparations_.clear();
     // Keep the memory up to the cap so a steady frame allocates nothing; the first chunk and page are kept always.
     auto trim = [](std::vector<Chunk>& chunks) {
         size_t kept = 0;
