@@ -378,7 +378,9 @@ ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx(const char* name, int
     request.width = width;
     request.height = height;
     request.sizeMode = sizeMode;
-    request.format = format;
+    // 0x3E816: with float HDR a target for HDR has a float format, whatever was asked for.
+    const bool floatHdr = (renderTargetFlags & CREATERENDERTARGETFLAGS_HDR) != 0 && hardware_ && hardware_->GetHDRType() == HDR_TYPE_FLOAT;
+    request.format = floatHdr ? IMAGE_FORMAT_RGBA16161616F : format;
     request.depthMode = depth;
     request.textureFlags = textureFlags;
     request.renderTargetFlags = renderTargetFlags;
