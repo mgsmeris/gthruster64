@@ -13,7 +13,8 @@ namespace {
 
 constexpr uint16_t kMaxVarSymbols = 0xFFFE;
 constexpr const char kErrorMaterialName[] = "___error";
-constexpr const char kErrorMaterialVmt[] = "\"Wireframe\"\n{\n\t\"$color\" \"[1 0 1]\"\n}\n";
+// Stock 0x19511.
+constexpr const char kErrorMaterialVmt[] = "\"UnlitGeneric\"\n{\n\t\"$model\" 1\n\t\"$decalscale\" 0.05\n\t\"$basetexture\" \"error\"\n}\n";
 constexpr const char kErrorGroup[] = "Other";
 constexpr const char kHiddenMaterialName[] = "___hidden";
 constexpr const char kHiddenMaterialVmt[] = "\"Wireframe\"\n{\n\t\"$no_draw\" \"1\"\n}\n";
