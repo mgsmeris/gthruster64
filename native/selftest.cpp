@@ -3919,6 +3919,17 @@ static bool GetAll(HMODULE lua)
 
 static std::string Cut(const std::string& x) { return x.substr(0, x.find(" kb=")); }
 
+static std::vector<std::wstring> SessionFiles(const std::wstring& moduleDir)
+{
+    std::vector<std::wstring> files;
+    WIN32_FIND_DATAW f;
+    const HANDLE find = FindFirstFileW((moduleDir + L"/sessions/*.g64s").c_str(), &f);
+    if (find == INVALID_HANDLE_VALUE) return files;
+    do files.push_back(moduleDir + L"/sessions/" + f.cFileName); while (FindNextFileW(find, &f));
+    FindClose(find);
+    return files;
+}
+
 // A private copy of the module in its own folder, with the given options file.
 static std::wstring PrivateCopy(const wchar_t* moduleDir, const wchar_t* folder, const char* options)
 {
@@ -3940,6 +3951,28 @@ static std::wstring PrivateCopy(const wchar_t* moduleDir, const wchar_t* folder,
     return to;
 }
 
+// The session recorder inside the module: frames marked through tier0's own profiler exports end up in a file. No engine is loaded,
+// so there is no map, and what is read from the engine is left out.
+static bool TestSessionInModule(const std::wstring& moduleDir)
+{
+    const HMODULE t0 = GetModuleHandleW(L"tier0.dll");
+    if (!t0 || !fakevprof::Load(t0)) return false;
+    constexpr int Frames = 400;
+    constexpr DWORD WriteWaitMs = 2500;         // the recorder's worker writes once a second
+    for (int i = 0; i < Frames; i++)
+    {
+        fakevprof::Scope(1);
+        Sleep(1);
+        fakevprof::g.exit(fakevprof::g.prof);
+        fakevprof::g.mark(fakevprof::g.prof);
+    }
+    Sleep(WriteWaitMs);
+    const std::vector<std::wstring> files = SessionFiles(moduleDir);
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    constexpr DWORD WithFrames = 4000;          // more than the column names and the module list
+    return files.size() == 1 && GetFileAttributesExW(files[0].c_str(), GetFileExInfoStandard, &a) && a.nFileSizeLow > WithFrames;
+}
+
 // selftest <dir> --newvm <stock result> <stock relink result>, in a process of its own:
 // the module loads first with lua_vm=1, as "gthruster64 launch" starts the game, then
 // lua_shared.dll. GMod's exports must run the new VM, give the stock results, and the
@@ -3948,8 +3981,9 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
 {
     int bad = 0;
     auto expect = [&](bool ok, const std::string& what) { printf("  new VM: %s: %s\n", ok ? "ok" : "FAIL", what.c_str()); bad += !ok; };
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\ngc_udata_move=1\ngc_pacing=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\ngc_udata_move=1\ngc_pacing=1\nsession_recording=1\n");
     if (dir.empty()) return 2;
+    for (const std::wstring& old : SessionFiles(dir)) DeleteFileW(old.c_str());
     HMODULE mod = LoadLibraryW((dir + L"/gthruster64-ingame.dll").c_str());
     if (!mod) { printf("module load failed %lu\n", GetLastError()); return 2; }
     SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
@@ -3981,6 +4015,8 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
     p_register = reinterpret_cast<int (*)(lua_State*)>(GetProcAddress(mod, "GThruster64Register"));
     std::string rel = Run(RelinkScript, true);
     expect(Cut(rel) == wantRel, "native setup on the new VM (relink inside the VM): " + rel);
+
+    expect(TestSessionInModule(dir), "a session is recorded from the engine profiler's frames");
 
     // Step 5: the module's GC report from inside the VM. 300000 Vector-like userdata, half
     // kept; the VM moves them off the finalizer walk and times its own GC phases.

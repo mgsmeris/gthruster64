@@ -73,6 +73,7 @@
 #include "loadprof.h"
 #include "jitstat.h"
 #include "vprofrec.h"
+#include "logrotate.h"
 #include "d3d9layer.h"
 #include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
@@ -1294,6 +1295,17 @@ static bool g_vpStarted;
 static bool g_vpRec;           // the scopes are recorded by vprofrec.h, and g_vp reads its tree
 static void* g_vpEndframe;     // the Mat_ThreadedEndframe node, once found
 static bool OptionOn(const char* key);
+namespace sessionmodule      // session/module.h: the recording of every session of play
+{
+static bool Wanted();
+static bool Records();
+static void Start();
+static void Stop();
+static void FrameWithoutScopes();
+static void NoteLuaHeap(lua_State* L);
+static void HurryUp();
+static void FinishAtExit();
+}
 struct VpLast { double ms; long long calls; };
 static std::unordered_map<void*, VpLast> g_vpLast;
 static int g_vpFrames;
@@ -1331,7 +1343,7 @@ static bool VprofResolve()
 // Game thread, with the profiler off: nothing is inside those functions.
 static void InstallVprofRec()
 {
-    if (!OptionOn("fast_profiler")) return;
+    if (!OptionOn("fast_profiler") && !sessionmodule::Wanted()) return;
     static unsigned char* mem;
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
     if (!mem) mem = AllocNear(reinterpret_cast<unsigned char*>(t0), vprofrec::StubSize);
@@ -1390,7 +1402,7 @@ static void VprofStart()
     static bool reading = false;   // on already (started by someone else): only read it
     if (g_vpStarted || reading || !VprofResolve()) return;
     if (g_vp.enabled(g_vp.prof)) { reading = true; Log("vprof: already on (someone else started it), reading only"); }
-    else { InstallVprofRec(); vprofrec::g_w.own = 1; g_vp.start(g_vp.prof); g_vpStarted = true; }
+    else { sessionmodule::Start(); InstallVprofRec(); vprofrec::g_w.own = 1; g_vp.start(g_vp.prof); g_vpStarted = true; }
     g_vpFrames = g_vp.frames(g_vp.prof);
     // Baseline of every node: the profile keeps totals from before (an earlier instance's
     // session, or time spent while someone else had it on), which the first report would
@@ -1405,7 +1417,7 @@ static void VprofStart()
 
 static void VprofReport()
 {
-    if (!g_vp.prof || !g_vp.enabled(g_vp.prof)) return;
+    if (!g_vp.prof || !g_vp.enabled(g_vp.prof) || sessionmodule::Records()) return;
     void* root = g_vp.root(g_vp.prof);
     int frames = g_vp.frames(g_vp.prof) - g_vpFrames;
     g_vpFrames += frames;
@@ -1736,6 +1748,9 @@ static void HitchCheck()
     bool first = lastFrame < 0;
     lastFrame = frame;
     if (g_gcPacing) NewVmGcFrame();
+    sessionmodule::FrameWithoutScopes();
+    sessionmodule::NoteLuaHeap(g_L.load());                  // called from its lua_pcall, so it lives
+    const bool inSessionFile = sessionmodule::Records();     // the stages and the renderer's part of slow frames then stay out of the log
     if (g_texFrame) g_texFrame();   // a new frame has begun: the place to bring textures to full size
     double ms = g_vp.prev(g_vp.root(g_vp.prof));
     // While the window is in the background the engine slows its frames on purpose (fps_max_nofocus): those long frames are
@@ -1750,7 +1765,7 @@ static void HitchCheck()
             c->ProfNameThread("game");
             gameThreadNamed = true;
         }
-        const bool report = !first && (ms < SlowFrameMs || inFront);
+        const bool report = !first && !inSessionFile && (ms < SlowFrameMs || inFront);
         c->ProfFrame(report ? ms : 0.0, SlowFrameMs);   // unreported frames still empty the scopes
     }
     g_frameGcMs = 0;
@@ -1782,7 +1797,7 @@ static void HitchCheck()
                 if (g_vp.prev(c) > worstMs) { worstMs = g_vp.prev(c); worst = c; }
             GtTelemetryEvent(telemetry::EventHitch, float(ms), frame, 0, worst ? g_vp.name(worst) : "");
         }
-        if (g_hitchLogged < 25)   // per 30 s window: loading screens can produce hundreds
+        if (g_hitchLogged < 25 && !inSessionFile)   // per 30 s window: loading screens can produce hundreds
         {
             g_hitchLogged++;
             Log("hitch: %.1f ms frame (frame %d); stages >= %.1f ms:", ms, frame, (std::max)(1.0, ms * 0.03));
@@ -1808,7 +1823,7 @@ static void HitchCheck()
     // says how many quick frames before the slow one are in it.
     static IO_COUNTERS ioAtFrame;
     static int ioFrames;
-    if (hitch || ++ioFrames >= 16)
+    if (!inSessionFile && (hitch || ++ioFrames >= 16))
     {
         IO_COUNTERS io = {};
         GetProcessIoCounters(GetCurrentProcess(), &io);
@@ -3175,7 +3190,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3229,6 +3244,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
         InstallLuaCallsOnce();
+        if (sessionmodule::Wanted()) { g_gameTid = GetCurrentThreadId(); VprofStart(); }   // the first map's load is part of its session
         ConsoleBanner();
         busy = false;
     }
@@ -4618,6 +4634,8 @@ static DWORD WINAPI LongFrameWatch(LPVOID)
     return 0;
 }
 
+#include "session/module.h"
+
 static HWND GameWindow()
 {
     struct Find { DWORD pid; HWND found; } find{ GetCurrentProcessId(), nullptr };
@@ -4672,6 +4690,7 @@ static LONG CALLBACK LogFault(EXCEPTION_POINTERS* info)
     const bool fault = code == EXCEPTION_ACCESS_VIOLATION || code == 0xC0000409 /* stack buffer overrun */ || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
                        code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_STACK_OVERFLOW || code == 0xC0000374 /* heap corruption */;
     if (!fault || InUnwind() || profiler::detail::t_guardedRead || logged.fetch_add(1) >= 16) return EXCEPTION_CONTINUE_SEARCH;
+    sessionmodule::HurryUp();
     void* at = info->ExceptionRecord->ExceptionAddress;
     HMODULE m = nullptr;
     char name[MAX_PATH] = "?";
@@ -4776,6 +4795,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
     {
         // process exit: every other thread is gone; write what the core still holds, then log directly
         if (const G64Core* c = g_core.exchange(nullptr)) c->LogExitDrain();
+        sessionmodule::FinishAtExit();
         LogExitCaller();
         return TRUE;
     }
@@ -4785,6 +4805,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(h);
         GetModuleFileNameW(h, g_dir, MAX_PATH);
         if (auto slash = wcsrchr(g_dir, L'\\')) slash[1] = 0;
+        logrotate::RotateOnce(std::wstring(g_dir) + L"gthruster64-dll.log");
         HMODULE ref;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&ConnectCoreThread), &ref))
             if (HANDLE t = CreateThread(nullptr, 0, ConnectCoreThread, ref, 0, nullptr)) CloseHandle(t);
@@ -4858,7 +4879,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         {
             CloseHandle(CreateThread(nullptr, 0, HangWatch, nullptr, 0, nullptr));
             CloseHandle(CreateThread(nullptr, 0, SlowFrameWatch, nullptr, 0, nullptr));
-            if (OptionOn("long_frame_stacks")) CloseHandle(CreateThread(nullptr, 0, LongFrameWatch, nullptr, 0, nullptr));
+            if (OptionOn("long_frame_stacks") && !sessionmodule::Wanted()) CloseHandle(CreateThread(nullptr, 0, LongFrameWatch, nullptr, 0, nullptr));
         }
     }
     return TRUE;
