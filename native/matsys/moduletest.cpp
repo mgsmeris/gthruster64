@@ -236,15 +236,18 @@ int main(int argc, char** argv) {
         ctx->BindLocalCubemap(nullptr);
         records["(no cubemap bound)"] = parity::MaterialDump::read(*system, {"models/props_c17/furniturefridge001a"}).begin()->second;
         system->Flush(true);
+        // Warnings of the game's shaders wait in tier0 until the next message or this call, which the client makes.
+        if (const auto flush = reinterpret_cast<void (*)()>(GetProcAddress(GetModuleHandleA("tier0.dll"), "GMOD_SpewBufferFlush"))) flush();
         // The console's lines in any order: ours loads on several threads.
         parity::MaterialDump::Record& said = records["(console)"];
         for (size_t at = 0, end; at < g_console.size(); at = end + 1) {
             end = (std::min)(g_console.find('\n', at), g_console.size());
-            // Not compared: shaders only the game's own renderer looks for here, and what stock says about a file with an open comment or a
-            // texture without mips, which ours reads without a word.
-            const std::string line = g_console.substr(at, end - at);
+            // Not compared: shaders only the game's own renderer looks for here.
+            std::string line = g_console.substr(at, end - at);
+            // A key is shown in the letters the process first met its name in, which the order of the files decides.
+            if (line.starts_with("Ignoring material flag")) std::transform(line.begin(), line.end(), line.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             const auto starts = [&](const char* text) { return line.starts_with(text); };
-            if (end > at && !starts("Couldn't load") && !starts("KeyValues Error: LoadFromBuffer") && !starts("(*") && !starts("*** Encountered VTF with 1 mip level")) said.push_back(g_console.substr(at, end - at) + "\tsaid");
+            if (end > at && !starts("Couldn't load")) said.push_back(line + "\tsaid");
         }
         std::sort(said.begin(), said.end());
         std::printf("  %zu materials, HDR type %d, dx level %d\n", names.size(), static_cast<int>(hardware->GetHDRType()), hardware->GetDXSupportLevel());
