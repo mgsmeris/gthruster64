@@ -316,7 +316,7 @@ bool ShaderSystem::addDrawSlot(int index, IShaderAPI& api, const ShaderUtil& uti
                 g_slotFaces[index] = nullptr;
                 return false;
             }
-            std::unique_ptr<ShaderDll> dll = ShaderDll::load(copy, kSlotFactories[static_cast<size_t>(index)], error);
+            std::unique_ptr<ShaderDll> dll = ShaderDll::load(copy, kSlotFactories[static_cast<size_t>(index)], error, dlls_[d].get());
             if (!dll) {
                 g_slotFaces[index] = nullptr;
                 return false;

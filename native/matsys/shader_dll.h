@@ -17,8 +17,8 @@ class ShaderDll {
 public:
     // Loads the module (its own folder is searched for tier0 and vstdlib), asks it for ShaderDLL004 and connects it
     // with `factory`, which must answer ShaderSystem002, MaterialSystemHardwareConfig012 and VMaterialSystemConfig002.
-    // Null with `error` set when any step fails.
-    static std::unique_ptr<ShaderDll> load(const std::wstring& path, CreateInterfaceFn factory, std::string& error);
+    // Null with `error` set when any step fails. `original`: the loaded module this file is a copy of, if it is one.
+    static std::unique_ptr<ShaderDll> load(const std::wstring& path, CreateInterfaceFn factory, std::string& error, const ShaderDll* original = nullptr);
     ~ShaderDll();
     ShaderDll(const ShaderDll&) = delete;
     ShaderDll& operator=(const ShaderDll&) = delete;

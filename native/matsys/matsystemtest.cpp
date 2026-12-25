@@ -30,6 +30,7 @@
 #include "gmod/ishader.h"
 #include "morph.h"
 #include "render/textures/gmod_interfaces.h"
+#include "tier0/dbg.h"
 #include "test_console.h"
 #include "test_files.h"
 
@@ -39,6 +40,14 @@ int g_failures = 0;
 void check(bool ok, const char* what, const std::string& detail = {}) {
     std::printf("  %s: %s%s%s\n", ok ? "ok  " : "FAIL", what, detail.empty() ? "" : " - ", detail.c_str());
     if (!ok) ++g_failures;
+}
+
+// Counts what the console says of a variable registered twice, as the workers' copies of a shader DLL do. The rest is not printed: this
+// output is not buffered, and the writes would count in the frame times below.
+int g_callbackComplaints = 0;
+SpewRetval_t countSpew(SpewType_t type, const tchar* message) {
+    g_callbackComplaints += std::strstr(message, "different change callbacks") != nullptr;
+    return type == SPEW_ERROR ? SPEW_ABORT : SPEW_CONTINUE;
 }
 
 void* engineAndConsoleFactory(const char* name, int* returnCode) {
@@ -390,6 +399,8 @@ int main(int argc, char** argv) {
     check(stubSlots == g64ms::kMaterialSystemSlotCount + 1, "the stub has 130 slots", std::to_string(stubSlots));
 
     std::printf("connect and init\n");
+    using SetSpew = void (*)(SpewOutputFunc_t);
+    if (const auto setSpew = reinterpret_cast<SetSpew>(GetProcAddress(GetModuleHandleA("tier0.dll"), "SpewOutputFunc"))) setSpew(&countSpew);
     check(gameConsole() && system->Connect(&engineAndConsoleFactory), "Connect with the engine factory");
     check(static_cast<::IAppSystem*>(system)->Init() == INIT_OK, "Init");
 
@@ -690,6 +701,7 @@ int main(int argc, char** argv) {
             system->UpdateConfig(false);
             check(fullbright->getInt() == 0, "and so is the old one");
         }
+        check(g_callbackComplaints == 0, "the workers' copies of the shader DLLs add no change callback of their own", std::to_string(g_callbackComplaints) + " complaints");
     }
 
     std::printf("a material of every shader with nothing in it\n");
