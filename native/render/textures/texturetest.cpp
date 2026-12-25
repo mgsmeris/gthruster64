@@ -1277,7 +1277,7 @@ void testFronts(Gpu& gpu) {
     check(callSlot<ImageFormat>(ta, 19) == ImageFormat::Dxt5, "slot 19 format");
     check(callSlot<int>(ta, 20) == 0, "slot 20 normal decode mode");
     check(!callSlot<bool>(ta, 21) && !callSlot<bool>(ta, 22) && !callSlot<bool>(ta, 23) && !callSlot<bool>(ta, 24), "slots 21-24");
-    check(callSlot<unsigned>(ta, 27) == static_cast<unsigned>(VtfFlag::EightBitAlpha | VtfFlag::NoMip), "slot 27 flags %x", callSlot<unsigned>(ta, 27));
+    check(callSlot<unsigned>(ta, 27) == static_cast<unsigned>(VtfFlag::EightBitAlpha | VtfFlag::NoMip | VtfFlag::NoLod), "slot 27 flags %x", callSlot<unsigned>(ta, 27));
     // reference counting: stock removes an unreferenced texture on DeleteIfUnreferenced
     const int32_t refs = a->refCount();
     callSlot<void>(ta, 10);

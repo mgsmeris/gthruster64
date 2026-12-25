@@ -255,6 +255,9 @@ int main(int argc, char** argv) {
             if (end > at && !starts("Couldn't load")) said.push_back(line + "\tsaid");
         }
         std::sort(said.begin(), said.end());
+        // Stock reads a texture's header twice, and says twice what is wrong with it.
+        const auto last = std::unique(said.begin(), said.end(), [](const std::string& a, const std::string& b) { return a == b && a.find("VTF") != std::string::npos; });
+        said.erase(last, said.end());
         std::printf("  %zu materials, HDR type %d, dx level %d\n", names.size(), static_cast<int>(hardware->GetHDRType()), hardware->GetDXSupportLevel());
         if (!dump.empty()) check(parity::MaterialDump::write(dump, records), "the materials are written down");
         else {

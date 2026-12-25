@@ -488,7 +488,7 @@ std::vector<ITexture*> ShaderSystem::readTextureHeaders(const ShaderDef& def, Ma
         const char* name = var->GetStringValue();
         if (!_stricmp(name, kLocalCubemapName)) continue;
         const bool cubemap = !_stricmp(def.params[index].name.c_str(), kEnvmapParam);
-        textures.push_back(cubemap ? textures_->loadCubeMap(cubemapFile(name).c_str(), 0) : textures_->load(name, material.GetTextureGroupName(), 0));
+        textures.push_back(textures_->readAhead(cubemap ? cubemapFile(name).c_str() : name, material.GetTextureGroupName(), cubemap));
     }
     for (ITexture* texture : textures) textures_->awaitHeader(texture);   // every read is started before the first wait
     return textures;

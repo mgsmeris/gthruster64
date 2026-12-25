@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "core/g64core.h"
+#include "diag.h"
 #include "render/textures/fs_source.h"
 #include "render/textures/pixel_convert.h"
 #include "sa12/sa12_import.h"
@@ -55,6 +56,7 @@ std::unique_ptr<TextureStack> TextureStack::start(std::unique_ptr<Impl> impl) {
     config.core = G64CoreGet();
     config.device = device;
     config.integerHdr = &Sa12IntegerHdr;
+    config.warn = &Warn;
     config.reversedDepth = Sa12ReversedDepth();
     config.uploader = &impl->uploader;
     config.files = impl->files;

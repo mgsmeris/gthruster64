@@ -16,6 +16,7 @@ struct TextureSystemConfig {
     uint64_t frameUploadBudget = 16ull << 20;    // bytes of mips started per frame
     uint32_t tailMaxDimension = 32;              // the first load covers every mip up to this size
     int picmip = 0;
+    void (*warn)(const char* format, ...) = nullptr;   // the game's console, for what stock says about a file (any thread); null: nowhere
     bool (*integerHdr)() = nullptr;              // whether HDR is the integer kind now (any thread); null: never
     bool reversedDepth = false;                  // depth buffers are floats with 1 at the near plane (the renderer's convention, sa12/depth.h)
 };
@@ -36,6 +37,8 @@ public:
     // ---- creating textures (game thread). Every one returns the texture with one reference.
     // `name` is the path under materials/ without the extension; the same normalised name gives the same texture.
     Texture* loadFile(std::string_view name, std::string_view group);
+    // Says what is wrong with the texture's file once its header is read. For a texture that is used, not one only read ahead.
+    void tellMessages(Texture& texture) { tellMessages(texture, Used); }
     Texture* findLoaded(std::string_view name) const;
     Texture* createProcedural(std::string_view name, std::string_view group, uint32_t width, uint32_t height, ImageFormat format,
                               uint32_t flags);
@@ -87,6 +90,8 @@ public:
 
 private:
     friend class Texture;
+    enum MessagesDue : uint8_t { Used = 1, HeaderRead = 2 };
+    void tellMessages(Texture& texture, MessagesDue now);
     enum Step { StepHeader, StepTail, StepMip };
     struct Publication {
         Texture* texture;

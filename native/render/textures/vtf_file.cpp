@@ -16,6 +16,7 @@ constexpr uint32_t kResourceEntryBytes = 8;
 constexpr uint32_t kResourceFlagNoDataChunk = 0x02;
 constexpr uint16_t kNoSpheremapStartFrame = 0xFFFF;
 constexpr uint8_t kLastMinorVersion = 5;
+constexpr uint32_t kFlagsBeforeV74 = 0x2E87FBFF;      // the flags files of version 7.3 and before can carry (stock 0x79B83)
 
 template <class T>
 T load(const uint8_t* bytes, size_t offset) {
@@ -29,6 +30,27 @@ bool mulWithin(uint64_t a, uint64_t b, uint64_t limit, uint64_t& out) {
     if (a != 0 && b > limit / a) return false;
     out = a * b;
     return out <= limit;
+}
+
+// What stock's reader does to a file's flags, with its messages (0x79A40).
+void correctFlags(VtfInfo& info, std::vector<const char*>& messages) {
+    const auto remove = [&](uint32_t flag, const char* message) {
+        if (!(info.flags & flag)) return;
+        messages.push_back(message);
+        info.flags &= ~flag;
+    };
+    const auto require = [&](uint32_t flag, const char* message) {
+        if (info.flags & flag) return;
+        messages.push_back(message);
+        info.flags |= flag;
+    };
+    if (info.versionMinor <= 3) info.flags &= kFlagsBeforeV74;
+    remove(VtfFlag::RenderTarget, "*** Encountered VTF rendertarget texture loaded from a file? Removing the flag.\n");
+    remove(VtfFlag::DepthRenderTarget, "*** Encountered VTF depth rendertarget texture loaded from a file? Removing the flag.\n");
+    remove(VtfFlag::VertexTexture, "*** Encountered VTF vertex texture loaded from a file? Removing the flag.\n");
+    if (info.mips > 1 || (info.width <= 1 && info.height <= 1)) return;
+    require(VtfFlag::NoLod, "*** Encountered VTF with 1 mip level and without NoLOD flag! Fixing..\n");
+    require(VtfFlag::NoMip, "*** Encountered VTF with 1 mip level and without NoMIP flag! Fixing..\n");
 }
 
 uint32_t minHeaderBytes(uint32_t minor) {
@@ -175,6 +197,8 @@ VtfError ParseVtfHeader(const uint8_t* bytes, size_t length, uint64_t fileSize, 
     if (info.mips == 0 || info.mips > static_cast<uint32_t>(FullMipCount(info.width, info.height, info.depth)))
         return VtfError::BadMipCount;
 
+    correctFlags(info, info.messages);
+
     if (info.isCubeMap()) {
         if (info.width != info.height || info.depth != 1) return VtfError::BadDimensions;
         info.faces = (info.versionMinor < 5 && info.firstFrame != kNoSpheremapStartFrame) ? 7 : 6;
@@ -197,7 +221,7 @@ VtfError ParseVtfHeader(const uint8_t* bytes, size_t length, uint64_t fileSize, 
     if (info.imageOffset < info.headerSize) return VtfError::BadLayout;
     if (const VtfError error = computeImageLayout(info); error != VtfError::None) return error;
 
-    out = info;
+    out = std::move(info);
     return VtfError::None;
 }
 

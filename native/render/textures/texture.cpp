@@ -191,6 +191,14 @@ Texture* TextureSystem::loadFile(std::string_view name, std::string_view group) 
     return raw;
 }
 
+// Whichever comes last, the use or the header, tells them.
+void TextureSystem::tellMessages(Texture& texture, MessagesDue now) {
+    if (texture.toldMessages_.load(std::memory_order_relaxed) & now) return;
+    const uint8_t before = texture.toldMessages_.fetch_or(now, std::memory_order_acq_rel);
+    if ((before & now) || (before | now) != (Used | HeaderRead) || !config_.warn) return;
+    for (const char* message : texture.info_.messages) config_.warn("%s", message);
+}
+
 Texture* TextureSystem::findLoaded(std::string_view name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = byName_.find(normalizeName(name));
@@ -352,6 +360,7 @@ void TextureSystem::stepHeader(Texture& texture) {
 
     texture.state_.store(TextureState::HeaderRead, std::memory_order_release);
     texture.headerReady_.store(true, std::memory_order_release);
+    if (!info.messages.empty()) tellMessages(texture, HeaderRead);
     if (staleHdr(texture)) hdrStale_.store(true, std::memory_order_release);   // the type changed before this header could be looked at
     loaded_.fetch_add(1);
     submitStep(texture, StepTail, 0);

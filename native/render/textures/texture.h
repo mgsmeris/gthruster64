@@ -187,6 +187,7 @@ private:
 
     std::atomic<TextureState> state_{TextureState::New};
     std::atomic<bool> headerReady_{false};
+    std::atomic<uint8_t> toldMessages_{0};   // TextureSystem::MessagesDue bits
     std::atomic<const Residency*> residency_{nullptr};
     std::deque<Residency> residencyHistory_;   // residency_ points into it; entries live as long as the texture
     std::atomic<uint64_t> lastBoundFrame_{0};

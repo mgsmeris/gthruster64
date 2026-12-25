@@ -99,11 +99,19 @@ ITexture* StreamingTextureServices::wrap(g64tex::Texture* texture) {
 
 ITexture* StreamingTextureServices::load(const char* name, const char* textureGroup, int) {
     // The creation flags a material asks for (the normal map flag) are properties the file already carries.
-    return wrap(system_.loadFile(name, textureGroup));
+    g64tex::Texture* texture = system_.loadFile(name, textureGroup);
+    system_.tellMessages(*texture);
+    return wrap(texture);
 }
 
 ITexture* StreamingTextureServices::loadCubeMap(const char* name, int) {
-    return wrap(system_.loadFile(name, kCubeMapGroup));
+    g64tex::Texture* texture = system_.loadFile(name, kCubeMapGroup);
+    system_.tellMessages(*texture);
+    return wrap(texture);
+}
+
+ITexture* StreamingTextureServices::readAhead(const char* name, const char* textureGroup, bool cubemap) {
+    return wrap(system_.loadFile(name, cubemap ? kCubeMapGroup : textureGroup));
 }
 
 bool StreamingTextureServices::awaitHeader(ITexture* texture) {
