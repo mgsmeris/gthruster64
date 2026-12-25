@@ -40,6 +40,7 @@ EXPORTS
     Sa12LiveState
     Sa12LoopCount
     Sa12LoseDevice
+    Sa12MemoryPools
     Sa12PolygonOffset
     Sa12PresentThread
     Sa12Probe

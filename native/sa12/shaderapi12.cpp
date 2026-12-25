@@ -45,6 +45,7 @@
 #include "vertexdesc.h"
 #include "dynamic.h"
 #include "mesh.h"
+#include "memory_pools.h"
 #include "ff.h"
 #include "draw.h"
 #include "warmup.h"
@@ -1282,6 +1283,7 @@ public:
     // CShaderDeviceDx8::ResizeWindow, run from CheckDeviceLost at the end of Present: the
     // mode-change callbacks, the material system's textures released, the swap chain reset to
     // the new mode, the textures restored. A resizing (tools) window only takes the new mode.
+    void PublishMemoryPools();   // for Sa12MemoryPools; needs the recorders below
     // Every 10 s: where the render thread's frame goes (per frame averages)
     void ReportFrameCost()
     {
@@ -1342,6 +1344,7 @@ public:
                 double(render.cbUploads - lastUploads) / double(f), double(render.cbReused - lastReused) / double(f),
                 double(render.depthOnly - lastDepthOnly) / double(f), at ? why : "none");
         }
+        PublishMemoryPools();
         // texture memory, when its heaps changed
         static uint64_t lastHeaps = 0;
         if (const auto& h = render.heaps.Count(); h.made + h.released != lastHeaps)
@@ -3958,7 +3961,37 @@ void Device::StartRecordersFrame()
         r->render.upload.Begin(frame.slot);
     }
 }
+
+static struct
+{
+    std::atomic<uint64_t> adapterLuid{ 0 }, textureBytes{ 0 }, textureHeapBytes{ 0 }, meshBytes{ 0 }, uploadBytes{ 0 };
+} s_memoryPools;
+
+void Device::PublishMemoryPools()
+{
+    const LUID luid = frame.dev->GetAdapterLuid();
+    uint64_t adapter = 0, uploads = render.upload.BlockBytes();
+    static_assert(sizeof luid == sizeof adapter);
+    memcpy(&adapter, &luid, sizeof luid);
+    for (const Recorder* r : s_recorders) uploads += r->render.upload.BlockBytes();
+    s_memoryPools.adapterLuid.store(adapter, std::memory_order_relaxed);
+    s_memoryPools.textureBytes.store(tex.bytes, std::memory_order_relaxed);
+    s_memoryPools.textureHeapBytes.store(render.heaps.Count().heapBytes, std::memory_order_relaxed);
+    s_memoryPools.meshBytes.store(render.meshHeap.Count().chunks * MeshHeap::ChunkSize, std::memory_order_relaxed);
+    s_memoryPools.uploadBytes.store(uploads, std::memory_order_relaxed);
+}
 }   // namespace sa12
+
+// Any thread: the figures of the render thread's last 10 s report.
+extern "C" void Sa12MemoryPools(sa12::MemoryPools* out)
+{
+    const auto& p = sa12::s_memoryPools;
+    out->adapterLuid = p.adapterLuid.load(std::memory_order_relaxed);
+    out->textureBytes = p.textureBytes.load(std::memory_order_relaxed);
+    out->textureHeapBytes = p.textureHeapBytes.load(std::memory_order_relaxed);
+    out->meshBytes = p.meshBytes.load(std::memory_order_relaxed);
+    out->uploadBytes = p.uploadBytes.load(std::memory_order_relaxed);
+}
 
 using sa12::Recorder;
 struct Sa12Recorder : Recorder { using Recorder::Recorder; };

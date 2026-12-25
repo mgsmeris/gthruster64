@@ -73,7 +73,8 @@ public:
     }
     // A block for each frame slot now, so that the first frames that write here make none (8 MB take 6 ms and more).
     void Reserve() { for (auto& s : slots) if (s.blocks.empty()) NewBlock(s, BlockSize); }
-    void Release() { for (auto& s : slots) { s.blocks.clear(); s.used = 0; s.cursor = 0; } }
+    void Release() { for (auto& s : slots) { s.blocks.clear(); s.used = 0; s.cursor = 0; } blockBytes = 0; }
+    uint64_t BlockBytes() const { return blockBytes; }
 
     static uint64_t Align(uint64_t v, uint64_t a) { return a <= 1 ? v : (v + a - 1) / a * a; }
 
@@ -82,6 +83,7 @@ private:
     struct Slot { std::vector<Block> blocks; size_t used = 0; uint64_t cursor = 0; };
     Slot slots[Frame::Frames];
     UINT slot = 0;
+    uint64_t blockBytes = 0;    // all blocks of all slots
 
     void NewBlock(Slot& s, uint64_t need)
     {
@@ -95,6 +97,7 @@ private:
         D3D12_RANGE none{ 0, 0 };
         if (SUCCEEDED(hr)) hr = b.res->Map(0, &none, reinterpret_cast<void**>(&b.cpu));
         if (FAILED(hr)) DeviceLost("upload memory", hr);
+        blockBytes += b.size;
         s.blocks.insert(s.blocks.begin() + ptrdiff_t(s.used), std::move(b));
         blocksMade.fetch_add(1, std::memory_order_relaxed);
     }

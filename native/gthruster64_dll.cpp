@@ -62,6 +62,7 @@
 #include "engine/longframe.h"
 #include "engine/packets.h"
 #include "matcache.h"
+#include "memstat.h"
 #include "entsgetall.h"
 #include "traceresult.h"
 #include "luac_calls.h"
@@ -3272,6 +3273,7 @@ extern "C" void PcallPre(lua_State* L)
         if (g_gcWorkerOn || g_gcJobOn) NewVmGcOffSet(L);   // lua_close takes it back
         if (NewVmHookFlags(L)) return;   // inside a hook or a __gc call
         if (!busy) { busy = true; HitchCheck(); ReportPropDraw(); EndPropAmbientLoad(); TryGrowPool(); JitSampleVm(L); busy = false; }
+        if (memstat::LuaHeapAsked()) { NvGc st; NewVmGcState(L, &st, false); memstat::AnswerLuaHeap(st.total); }
         if (!g_tasks.load()) return;
         busy = true; RunTasks(main); g_taskRuns++; busy = false;
         return;
@@ -3295,6 +3297,7 @@ extern "C" void PcallPre(lua_State* L)
     }
     busySince = 0;
     if (!busy) { busy = true; HitchCheck(); ReportPropDraw(); EndPropAmbientLoad(); TryGrowPool(); JitSample(g); busy = false; }
+    if (memstat::LuaHeapAsked()) memstat::AnswerLuaHeap(*reinterpret_cast<uint64_t*>(g + 0x20));   // gc.total
     static ULONGLONG lastRelink = 0;
     ULONGLONG now = GetTickCount64();
     bool relink = g_relinkOn && now - lastRelink >= 100;
@@ -3519,6 +3522,24 @@ static void LogBigAlloc()
     auto t = bigalloc::Stats();
     Log("large blocks: %llu served, %llu MB live, %llu MB kept unused, %llu MB given back, %llu fallbacks", t.allocs,
         t.liveBytes >> 20, t.warmBytes >> 20, t.coldBytes >> 20, t.fallbacks);
+}
+
+// The memory line (memstat.h), written by the module's own thread.
+extern "C" void Sa12MemoryPools(sa12::MemoryPools* out);
+static void LogMemory(const char* why, bool luaKnown)
+{
+    static memstat::VideoMemoryReader video;
+    memstat::OwnPools own;
+    if (GetModuleHandleW(L"g64render.dll")) Sa12MemoryPools(&own.renderer);
+    if (g_bigAllocOn)
+    {
+        const bigalloc::Totals t = bigalloc::Stats();
+        own.largeBlocksLive = t.liveBytes;
+        own.largeBlocksKept = t.warmBytes;
+    }
+    char line[512];
+    memstat::Describe(line, sizeof line, why, luaKnown, memstat::g_luaBytes.load(std::memory_order_relaxed), video.Read(own.renderer.adapterLuid), own);
+    Log("%s", line);
 }
 
 extern "C" __declspec(dllexport) const char* GThruster64SelfTestBigAlloc() { return InstallBigAlloc(); }
@@ -4044,6 +4065,7 @@ static DWORD WINAPI Main(LPVOID)
     HANDLE profEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\GThruster64Profile");
     if (!profEvent) profEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\GThruster64Profile");
     bool wantProf = false;
+    memstat::Schedule memory(GetTickCount64());
     const char* lastWhy = nullptr;
     for (;;)
     {
@@ -4074,7 +4096,10 @@ static DWORD WINAPI Main(LPVOID)
             if (L) { Log("client state %p (interface %p)", L, iface); Schedule(TaskInit); }
             else Log("no client state");
             wantProf = false;
+            memory.MapChanged(GetTickCount64());
         }
+        bool luaKnown = false;
+        if (const char* why = memory.Due(GetTickCount64(), luaKnown)) LogMemory(why, luaKnown);
         if (L && g_retryAt && GetTickCount64() >= g_retryAt) { g_retryAt = 0; Schedule(TaskInit); }
         static DWORD lastSummary = GetTickCount();
         if (GetTickCount() - lastSummary >= 30000)
