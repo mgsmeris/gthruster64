@@ -365,7 +365,7 @@ private:
             lod.meshVertexMap.insert(lod.meshVertexMap.end(), kMeshVertexMapPadding, groupMeshVertex_.back());
         }
         data.eyeball = context.mesh->materialType == kMeshMaterialEyes ? eyeOfMesh(context.meshId) : -1;
-        if (keepDecalGeometry_ && !keepDecalRun(group, vtxIndices, &lod, &data)) return false;
+        if (keepDecalGeometry_ && !keepDecalRun(group, vtxIndices, *context.flexes, &lod, &data)) return false;
 
         emitBatches(plan, context, &lod, &data);
         data.vertexCount = static_cast<uint32_t>(lod.vertices.size()) - data.firstVertex;
@@ -376,7 +376,7 @@ private:
     }
 
     // The group as the decal code reads it: the .vtx's vertices with their model bones, and the triangles stock's decal pass takes from its strips.
-    bool keepDecalRun(const VtxStripGroup& group, const VtxIndex* indices, LodData* lod, GroupData* data) {
+    bool keepDecalRun(const VtxStripGroup& group, const VtxIndex* indices, const std::vector<FlexEntry>& flexes, LodData* lod, GroupData* data) {
         data->firstDecalVertex = static_cast<uint32_t>(lod->decalVertices.size());
         data->firstDecalIndex = static_cast<uint32_t>(lod->decalIndices.size());
         for (size_t i = 0; i < groupVertices_.size(); ++i) {
@@ -388,6 +388,10 @@ private:
             }
             lod->decalVertices.push_back(vertex);
         }
+        data->firstDecalFlexDelta = static_cast<uint32_t>(lod->decalFlexDeltas.size());
+        for (size_t i = 0; i < groupVertices_.size(); ++i) addFlexesOf(flexes, groupMeshVertex_[i], static_cast<uint32_t>(i), &lod->decalFlexDeltas);
+        data->numDecalFlexDeltas = static_cast<uint32_t>(lod->decalFlexDeltas.size()) - data->firstDecalFlexDelta;
+        std::stable_sort(lod->decalFlexDeltas.begin() + data->firstDecalFlexDelta, lod->decalFlexDeltas.end(), byRecord);
         for (int s = 0; s < group.numStrips; ++s) {
             const VtxStrip* strip = vtx_.strip(group, s);
             if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group.numIndices)
@@ -507,19 +511,25 @@ private:
 
     void attachFlexes(const GroupContext& context, uint16_t groupVertex, uint32_t runVertex, LodData* lod) {
         if (context.flexes->empty()) return;
-        const uint32_t meshVertex = groupMeshVertex_[groupVertex];
-        const auto first = std::lower_bound(context.flexes->begin(), context.flexes->end(), meshVertex,
-                                            [](const FlexEntry& entry, uint32_t id) { return entry.meshVertex < id; });
-        if (first != context.flexes->end() && first->meshVertex == meshVertex) registerDecalBones(groupBones_[groupVertex], groupVertices_[groupVertex], lod);
-        for (auto entry = first; entry != context.flexes->end() && entry->meshVertex == meshVertex; ++entry)
-            lod->flexDeltas.push_back({runVertex, entry->flexDesc, entry->record, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
+        if (addFlexesOf(*context.flexes, groupMeshVertex_[groupVertex], runVertex, &lod->flexDeltas))
+            registerDecalBones(groupBones_[groupVertex], groupVertices_[groupVertex], lod);
     }
+
+    // The deltas of one vertex of the mesh, as those of `vertex`. False when no flex moves it.
+    static bool addFlexesOf(const std::vector<FlexEntry>& flexes, uint32_t meshVertex, uint32_t vertex, std::vector<FlexDelta>* out) {
+        const auto first = std::lower_bound(flexes.begin(), flexes.end(), meshVertex, [](const FlexEntry& entry, uint32_t id) { return entry.meshVertex < id; });
+        auto entry = first;
+        for (; entry != flexes.end() && entry->meshVertex == meshVertex; ++entry)
+            out->push_back({vertex, entry->flexDesc, entry->record, entry->speed, entry->side, entry->position, entry->normal, entry->wrinkle});
+        return entry != first;
+    }
+
+    static bool byRecord(const FlexDelta& a, const FlexDelta& b) { return a.record < b.record; }
 
     void sortFlexDeltas(LodData* lod, GroupData* group) {
         group->firstFlexDelta = firstFlexOfGroup_;
         group->numFlexDeltas = static_cast<uint32_t>(lod->flexDeltas.size()) - firstFlexOfGroup_;
-        std::stable_sort(lod->flexDeltas.begin() + group->firstFlexDelta, lod->flexDeltas.end(),
-                         [](const FlexDelta& a, const FlexDelta& b) { return a.record < b.record; });
+        std::stable_sort(lod->flexDeltas.begin() + group->firstFlexDelta, lod->flexDeltas.end(), byRecord);
         firstFlexOfGroup_ = static_cast<uint32_t>(lod->flexDeltas.size());
     }
 

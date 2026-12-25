@@ -80,8 +80,8 @@ struct DrawRequest {
     const LightingState* decalLighting = nullptr;  // set before the decals; null leaves the light of the model
     const DecalLodView* decals = nullptr;       // the decals of the drawn LOD at the time of the call; pinned by the drawer until the frame has been executed
     const BindToken* decalBinds = nullptr;      // one per shown decal
-    DynamicVertex* placedDecals = nullptr;      // of a model with bones: room for the vertices of all shown decals, which recordDraw fills (frame arena:
-                                                // the stream may read them when the frame is executed)
+    DynamicVertex* placedDecals = nullptr;      // of a model with bones or a draw whose flexes move a decal: room for the vertices of all shown decals,
+                                                // which recordDraw fills (frame arena: the stream may read them when the frame is executed)
     const ShadowState* flashlights = nullptr;   // the model is drawn once more under each (frame arena)
     int numFlashlights = 0;
     const ColorStream* colorStreams = nullptr;  // one per group of the LOD (copies in the frame arena); null when the draw has none
@@ -142,6 +142,7 @@ private:
     bool walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass);
     void runDecalProxies(const DecalLodView& decals);
     void prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out);
+    void makeRoomForPlacedDecals(DrawRequest* request);
     void applyEyelids(const DrawArgs& args, DrawRequest* request);
     void prepareEyeGlints(const DrawArgs& args, DrawRequest* request);
     void submit(std::vector<DrawRequest*> batch);

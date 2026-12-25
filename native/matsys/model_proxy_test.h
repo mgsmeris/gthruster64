@@ -67,6 +67,9 @@ public:
         std::function<void(g64ms::IMaterial& material)> addDecal;
         std::function<void(g64ms::IMaterial* material)> renderMesh;   // draws a square of this material in the model's place, null: the model again
         std::function<std::array<int, 3>()> picture;      // what the middle of the target shows; clears it
+        std::function<bool(g64ms::IMaterial& decal)> faceDecal;   // the last of the model: looks at its face and puts a decal there; false without one
+        bool facesFlex = true;                            // false for a pair that makes no morphs (0x42E10)
+        std::function<std::array<int, 3>()> decalPlace;   // of the white pixels: a sixteenth of how many, and their middle; clears the target
     };
 
     ModelProxyTest(g64ms::IMaterialSystem& system, RecordedProxies& proxies) : system_(system), proxies_(proxies) {}
@@ -178,6 +181,24 @@ public:
         compare(seen(coloured_, 1.0f, half), seen(unlit_, 1.0f, grey), seen(unlit_, 1.0f, half));
         studio.SetColorModulation(white);
         studio.SetAlphaModulation(1.0f);
+
+        // A decal follows the flexes of the face it is on.
+        if (!draws.faceDecal(*decals_[0])) return;
+        draws.setDecals(decals);
+        constexpr float black[3] = {0.0f, 0.0f, 0.0f};
+        studio.SetColorModulation(black);
+        studio.ForcedMaterialOverride(asStudio(unlit_), sr::OverrideType::Normal);
+        for (const int flags : {0, int(sr::kDrawNoFlexes)}) {
+            draws.decalPlace();
+            draws.model(flags);
+            const std::array<int, 3> face = draws.decalPlace();
+            char text[80];
+            std::snprintf(text, sizeof text, "%d %d %d", face[0], face[1], face[2]);
+            shots_.push_back({model_ + ", face with a decal" + (flags ? ", no flexes" : ""), flags || draws.facesFlex ? text : kNoFlexes});
+        }
+        studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+        studio.SetColorModulation(white);
+        draws.setDecals(nullptr);
     }
 
     // What a flashlight adds to a model, its decals and a mesh in its place: the middle of the target.
@@ -196,7 +217,7 @@ public:
             for (const bool lit : {false, true}) {
                 if (lit) studio.AddShadow(nullptr, nullptr, reinterpret_cast<sr::FlashlightState*>(flashlight), &projection, nullptr);
                 draws.picture();
-                draw(sr::kDrawNoFlexes);   // decals that follow the flexes are not what is compared
+                draw(0);
                 seen[lit] = draws.picture();
                 studio.ClearAllShadows();
                 char text[80];
@@ -237,6 +258,7 @@ public:
         size_t differing = 0, i = 0;
         for (std::string text; std::getline(file, text); ++i) {
             const size_t bar = text.find('|');
+            if (text.substr(bar + 1) == kNoFlexes) continue;
             std::array<int, 3> theirs{}, ours{};
             std::sscanf(text.c_str() + bar + 1, "%d %d %d", &theirs[0], &theirs[1], &theirs[2]);
             const bool there = i < shots_.size() && shots_[i].name == text.substr(0, bar);
@@ -280,6 +302,7 @@ public:
     }
 
 private:
+    static constexpr char kNoFlexes[] = "made without flexes";
     static constexpr size_t kShown = 12;
     static constexpr int kPictureTolerance = 6;
     static constexpr float kUnset[4] = {-77, -77, -77, -77};

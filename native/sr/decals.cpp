@@ -131,6 +131,16 @@ public:
         return static_cast<uint16_t>(result_->vertices.size() - 1);
     }
 
+    // After a group's triangles: the flexes of the vertices they use.
+    void endGroup() {
+        for (FlexDelta delta : group_->flexDeltas) {
+            const int32_t vertex = firstUse_[delta.vertex];
+            if (vertex < 0) continue;
+            delta.vertex = static_cast<uint32_t>(vertex);
+            result_->flexDeltas.push_back(delta);
+        }
+    }
+
     void index(uint16_t value) { result_->indices.push_back(value); }
 
 private:
@@ -318,6 +328,7 @@ AppliedDecal projectDecalOnLod(const DecalGeometry& geometry, const BodyTable& b
             const uint16_t corner[3] = {group.indices[i], group.indices[i + 1], group.indices[i + 2]};
             addTriangle(group, corner, projections, geometry.clipsTriangles, &mesh);
         }
+        mesh.endGroup();
     }
     return result;
 }
@@ -362,6 +373,7 @@ std::shared_ptr<const DecalGeometry> buildDecalGeometry(const ModelData& data, c
             decalGroup.receivesDecals = group.sourceVertexCount != 0 && !noDecal && !((traits.headerFlags & kHeaderTranslucentTwoPass) && translucent);
             decalGroup.vertices.assign(lod.decalVertices.begin() + group.firstDecalVertex, lod.decalVertices.begin() + group.firstDecalVertex + group.sourceVertexCount);
             decalGroup.indices.assign(lod.decalIndices.begin() + group.firstDecalIndex, lod.decalIndices.begin() + group.firstDecalIndex + group.decalIndexCount);
+            decalGroup.flexDeltas.assign(lod.decalFlexDeltas.begin() + group.firstDecalFlexDelta, lod.decalFlexDeltas.begin() + group.firstDecalFlexDelta + group.numDecalFlexDeltas);
             built.groups.push_back(std::move(decalGroup));
         }
     }

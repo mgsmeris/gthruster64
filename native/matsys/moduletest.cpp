@@ -8,13 +8,15 @@
 //   dump      writes what every chosen material shows Lua to this file and ends; against compares with such a file and ends.
 //             With files=game hdr=1 (or 0): first system=game renderer=game dump=x, then system=ours against=x
 //   calls     writes which proxies the model draws call to this file; callsagainst compares with such a file (needs the same models=)
-//   pictures  writes what the flashlight cases of calls show (the pair system=game renderer=ours); picturesagainst compares with it.
+//   pictures  writes what the flashlight cases of calls show (the pair system=game renderer=ours, or system=ours studio=game, which has the
+//             flexes of faces); picturesagainst compares with it.
 //   shadows   only the shadow map of a flashlight on a prop (flashlight_shadow_test.h), with the renderer's options of quality;
 //             shots writes its pictures, cost prints what the draws take
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +42,7 @@
 #include "test_files.h"
 
 #include "../dc/host.h"
+#include "../sr/bone_pose.h"
 #include "../sr/corpus.h"
 #include "../sr/gmod/istudiorender_gmod.h"
 
@@ -90,6 +93,40 @@ std::vector<uint8_t> withoutFixups(const std::vector<uint8_t>& file) {
     header.numFixups = 0;
     std::memcpy(out.data(), &header, sizeof header);
     return out;
+}
+
+// What the model cache makes of the flexes of an old file, which has them as half floats: fixed point.
+void convertFlexes(std::vector<uint8_t>& file) {
+    sr::MdlView mdl;
+    std::string error;
+    if (!mdl.open(file.data(), file.size(), &error) || (mdl.header().flags & kFlexesConverted)) return;
+    const auto each = [](int count, auto&& visit) { for (int i = 0; i < count; ++i) visit(i); };
+    each(mdl.header().numBodyParts, [&](int part) {
+        const sr::MdlBodyPart* body = mdl.bodyPart(part);
+        each(body ? body->numModels : 0, [&](int which) {
+            const sr::MdlModel* model = mdl.model(*body, which);
+            each(model ? model->numMeshes : 0, [&](int m) {
+                const sr::MdlMesh* mesh = mdl.mesh(*model, m);
+                each(mesh ? mesh->numFlexes : 0, [&](int f) {
+                    const sr::MdlFlex* flex = mdl.flex(*mesh, f);
+                    if (!flex) return;
+                    const size_t stride = flex->vertAnimType == sr::kVertAnimWrinkleType ? sr::kMdlVertAnimWrinkleBytes : sr::kMdlVertAnimBytes;
+                    const size_t first = static_cast<size_t>(reinterpret_cast<const uint8_t*>(flex) - file.data()) + static_cast<size_t>(flex->vertIndex);
+                    if (first + stride * static_cast<size_t>(flex->numVerts) > file.size()) return;
+                    each(flex->numVerts, [&](int v) {
+                        for (size_t at = first + stride * static_cast<size_t>(v) + 4, end = at + stride - 4; at < end; at += 2) {
+                            uint16_t half;
+                            std::memcpy(&half, &file[at], sizeof half);
+                            const float value = std::ldexp(static_cast<float>((half & 0x3FF) | ((half & 0x7C00) ? 0x400 : 0)), (std::max)((half >> 10) & 31, 1) - 25) * (half & 0x8000 ? -1.0f : 1.0f);
+                            const auto fixed = static_cast<int16_t>(std::clamp(value / sr::kDefaultVertAnimScale, -32767.0f, 32767.0f));
+                            std::memcpy(&file[at], &fixed, sizeof fixed);
+                        }
+                    });
+                });
+            });
+        });
+    });
+    reinterpret_cast<sr::MdlHeader*>(file.data())->flags |= kFlexesConverted;
 }
 
 struct Model {
@@ -480,7 +517,7 @@ int main(int argc, char** argv) {
                     if (!library.loadModel(model->name, model->files) || model->files.vtx.empty() || model->files.vvd.empty()) continue;
                     model->files.vvd = withoutFixups(model->files.vvd);
                     auto& header = *reinterpret_cast<sr::MdlHeader*>(model->files.mdl.data());
-                    header.flags |= kFlexesConverted;
+                    convertFlexes(model->files.mdl);
                     model->bones.assign(static_cast<size_t>((std::max)(header.numBones, 1)), {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
                     model->flexes.assign(static_cast<size_t>((std::max)(header.numFlexDesc, 1)), 0.5f);
                     g_models.push_back(std::move(model));
@@ -533,12 +570,13 @@ int main(int argc, char** argv) {
             info.lod = static_cast<int>((frames + i) % 3) == 2 ? sr::kLodComputed : 0;
             info.body = static_cast<int>(frames);
             for (sr::Vec3& side : info.ambientCube) side = {0.6f, 0.6f, 0.6f};
+            bool grimace = false;   // every third flex in full, as all by half nearly cancel each other out
             const auto drawAll = [&](int flags) {
                 float* flexes = nullptr;
                 float* delayed = nullptr;
                 if (header.numFlexDesc > 0) {
                     studio->LockFlexWeights(header.numFlexDesc, &flexes, &delayed);
-                    for (int f = 0; f < header.numFlexDesc; ++f) flexes[f] = delayed[f] = 0.5f;
+                    for (int f = 0; f < header.numFlexDesc; ++f) flexes[f] = delayed[f] = !grimace ? 0.5f : f % 3 == 0 ? 1.0f : 0.0f;
                     studio->UnlockFlexWeights();
                 }
                 sr::DrawModelResults results = {};
@@ -607,6 +645,58 @@ int main(int argc, char** argv) {
                     const sr::Matrix4x4 local = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -radius}, {0, 0, 0, 1}}};
                     if (!square) square = makeSquare(*ctx, *material, radius * 0.2f);
                     studio->SetRenderMesh(0, reinterpret_cast<sr::Mesh*>(square), reinterpret_cast<sr::Material*>(material), local);
+                };
+                draws.facesFlex = !gameSystem;
+                draws.faceDecal = [&](g64ms::IMaterial& material) {
+                    sr::MdlView mdl;
+                    std::string error;
+                    if (header.numFlexDesc == 0 || !mdl.open(model.files.mdl.data(), model.files.mdl.size(), &error)) return false;
+                    const std::vector<sr::BonePose> poses = sr::readBonePoses(mdl);
+                    const sr::MdlEyeball* eyeball = nullptr;
+                    for (int part = 0; part < header.numBodyParts && !eyeball; ++part)
+                        if (const sr::MdlBodyPart* body = mdl.bodyPart(part))
+                            if (const sr::MdlModel* first = mdl.model(*body, 0); first && first->numEyeballs > 0) eyeball = mdl.eyeball(*first, 0);
+                    if (!eyeball || eyeball->bone < 0 || static_cast<size_t>(eyeball->bone) >= poses.size()) return false;
+                    // As the file has it: every bone undoes its pose.
+                    for (size_t b = 0; b < poses.size(); ++b) {
+                        const auto& in = reinterpret_cast<const float(&)[3][4]>(poses[b].poseToBone);
+                        auto& out = reinterpret_cast<float(&)[3][4]>(bones[b]);
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 3; ++c) out[r][c] = in[c][r];
+                            out[r][3] = -(in[0][r] * in[0][3] + in[1][r] * in[1][3] + in[2][r] * in[2][3]);
+                        }
+                    }
+                    const auto& bone = reinterpret_cast<const float(&)[3][4]>(bones[eyeball->bone]);
+                    float at[3], ahead[3];
+                    for (int r = 0; r < 3; ++r) {
+                        at[r] = bone[r][0] * eyeball->org.x + bone[r][1] * eyeball->org.y + bone[r][2] * eyeball->org.z + bone[r][3];
+                        ahead[r] = -(bone[r][0] * eyeball->forward.x + bone[r][1] * eyeball->forward.y + bone[r][2] * eyeball->forward.z);   // the file has it into the head
+                    }
+                    constexpr float kAway = 12.0f, kBelowTheEye = 3.0f, kFaceDecal = 0.2f;   // near: a flex moves it by many pixels
+                    grimace = true;
+                    at[2] -= kBelowTheEye;
+                    const float from[3] = {at[0] + ahead[0] * kAway, at[1] + ahead[1] * kAway, at[2]};
+                    ctx->MatrixMode(MATERIAL_VIEW);
+                    ctx->LoadIdentity();
+                    ctx->Rotate(-90, 1, 0, 0);
+                    ctx->Rotate(90, 0, 0, 1);
+                    ctx->Rotate(-std::atan2(-ahead[1], -ahead[0]) * 57.29578f, 0, 0, 1);
+                    ctx->Translate(-from[0], -from[1], -from[2]);
+                    float ray[24] = {};
+                    for (int c = 0; c < 3; ++c) ray[c] = from[c], ray[4 + c] = (at[c] - from[c]) * 2;
+                    studio->AddDecal(proxyDecals, model.files.mdl.data(), bones, ray, {0, 0, 1}, reinterpret_cast<sr::Material*>(&material), kFaceDecal, 0, false, 8, 0.0f, 0.0f);
+                    return true;
+                };
+                draws.decalPlace = [&] {
+                    constexpr int kSide = 256, kWhite = 96;
+                    std::vector<unsigned char> seen(static_cast<size_t>(kSide) * kSide * 4);
+                    ctx->ReadPixels((kWidth - kSide) / 2, (kHeight - kSide) / 2, kSide, kSide, seen.data(), IMAGE_FORMAT_RGBA8888);
+                    int count = 0, x = 0, y = 0;
+                    for (int p = 0; p < kSide * kSide; ++p)
+                        if (seen[static_cast<size_t>(p) * 4] > kWhite) ++count, x += p % kSide, y += p / kSide;
+                    ctx->ClearColor3ub(kClear[0], kClear[1], kClear[2]);
+                    ctx->ClearBuffers(true, true, false);
+                    return std::array<int, 3>{count / 16, count ? x / count : 0, count ? y / count : 0};
                 };
                 draws.picture = [&] {
                     std::array<unsigned char, 32 * 32 * 4> seen{};

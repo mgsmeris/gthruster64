@@ -49,8 +49,12 @@ struct MeshCursor {
     int weights = -1;
 };
 
+FlexWeights flexWeightsOf(const DrawRequest& request) {
+    return {{request.flexWeights, static_cast<size_t>(request.numFlexWeights)}, {request.flexDelayedWeights, static_cast<size_t>(request.numFlexWeights)}};
+}
+
 void recordGroupMorph(const DrawRequest& request, const LodGeometry& geometry, const HwGroup& group, uint32_t groupIndex, GeometryHandle handle, SubStream& stream) {
-    const FlexWeights weights{{request.flexWeights, static_cast<size_t>(request.numFlexWeights)}, {request.flexDelayedWeights, static_cast<size_t>(request.numFlexWeights)}};
+    const FlexWeights weights = flexWeightsOf(request);
     const FlexDelta* deltas = geometry.flexDeltas.data() + group.firstFlexDelta;
     uint32_t i = 0;
     while (i < group.numFlexDeltas) {
@@ -123,10 +127,33 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
     if (request.colorStreams) stream.setColorStream(nullptr);
 }
 
-// The vertices of all shown decals where the bones have them, in the world, one decal after the other.
+// Moves the vertices of a decal as the flexes of the draw do.
+void flexDecal(const DrawRequest& request, const AppliedDecal& decal, DynamicVertex* out) {
+    if (!request.flexWeights || decal.flexDeltas.empty()) return;
+    thread_local std::vector<MorphDelta> moved;
+    moved.assign(decal.vertices.size(), MorphDelta{});
+    if (accumulateFlexes(decal.flexDeltas, request.model->flexRecords, flexWeightsOf(request), moved) == 0) return;
+    const auto add = [](float (&to)[3], const Vec3& delta) {
+        to[0] += delta.x;
+        to[1] += delta.y;
+        to[2] += delta.z;
+    };
+    for (size_t i = 0; i < moved.size(); ++i) {
+        add(out[i].position, moved[i].position);
+        add(out[i].normal, moved[i].normal);
+    }
+}
+
+// The vertices of all shown decals where the flexes and, for a model with bones, the bones have them: then in the world. One decal after
+// the other.
 void placeDecalVertices(const DrawRequest& request) {
     DynamicVertex* placed = request.placedDecals;
-    for (const ShownDecal& decal : request.decals->shown) placed = std::copy(decal.mesh->vertices.begin(), decal.mesh->vertices.end(), placed);
+    for (const ShownDecal& decal : request.decals->shown) {
+        DynamicVertex* const first = placed;
+        placed = std::copy(decal.mesh->vertices.begin(), decal.mesh->vertices.end(), placed);
+        flexDecal(request, *decal.mesh, first);
+    }
+    if (request.model->numBones <= 1) return;
     for (DynamicVertex& vertex : std::span(request.placedDecals, placed)) {
         float position[3] = {}, normal[3] = {};
         for (int k = 0; k < vertex.numBones; ++k) {
@@ -160,8 +187,8 @@ void recordDecals(const DrawRequest& request, SubStream& stream, MeshCursor* cur
     }
     for (size_t i = 0; i < request.decals->shown.size(); ++i) {
         const AppliedDecal& decal = *request.decals->shown[i].mesh;
-        const DynamicVertex* vertices = skinned ? placed : decal.vertices.data();
-        placed += skinned ? decal.vertices.size() : 0;
+        const DynamicVertex* vertices = placed ? placed : decal.vertices.data();
+        if (placed) placed += decal.vertices.size();
         if (!request.decalBinds[i]) continue;
         stream.bind(request.decalBinds[i]);
         stream.drawDynamic(vertices, static_cast<uint32_t>(decal.vertices.size()), decal.indices.data(), static_cast<uint32_t>(decal.indices.size()));
@@ -226,7 +253,7 @@ void recordDraw(const DrawRequest& request, SubStream& stream) {
         stream.setBonePalette(request.poseToWorld, request.numBones);
     }
 
-    if (skinned && (request.passes & (kPassDecals | kPassLitDecals)) && request.decals) placeDecalVertices(request);
+    if ((request.passes & (kPassDecals | kPassLitDecals)) && request.placedDecals) placeDecalVertices(request);
 
     MeshCursor cursor;
     if (request.passes & kPassModel) {
@@ -277,7 +304,6 @@ StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const D
     const OverrideState::Choice choice = pass.overrides.choose(texture, own);
     Entered entered;
     entered.material = choice.material;
-    if (!args.runsProxies && choice.type == OverrideType::Normal) return entered;   // what the first instance left in the material holds
     if (!args.modulates || ((block.config.flags & kConfigWireframe) && choice.type == OverrideType::Normal && choice.material == own)) {
         entered.plain = true;
         return entered;
@@ -477,11 +503,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->meshIds = keep(prepared.meshIds);
     request->decals = prepared.decals.get();
     request->decalBinds = keep(prepared.decalBinds);
-    if (request->decals && model->numBones > 1) {
-        size_t vertices = 0;
-        for (const ShownDecal& decal : request->decals->shown) vertices += decal.mesh->vertices.size();
-        request->placedDecals = arenaArray<DynamicVertex>(front_, vertices);
-    }
+    makeRoomForPlacedDecals(request);
     request->numFlashlights = static_cast<int>(flashlights.size());
     request->flashlights = keep(flashlights);
     if (args.colorMeshes && (args.passes & kPassModel)) {
@@ -513,6 +535,17 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         if (open_.size() >= batchSize_) flush();
     }
     return true;
+}
+
+// The recording job moves the vertices; the memory comes from the game thread, as the stream refers to it until the draw is carried out.
+void StudioDrawer::makeRoomForPlacedDecals(DrawRequest* request) {
+    if (!request->decals) return;
+    const std::vector<ShownDecal>& shown = request->decals->shown;
+    const bool flexed = request->flexWeights && std::any_of(shown.begin(), shown.end(), [](const ShownDecal& decal) { return !decal.mesh->flexDeltas.empty(); });
+    if (request->model->numBones <= 1 && !flexed) return;
+    size_t vertices = 0;
+    for (const ShownDecal& decal : shown) vertices += decal.mesh->vertices.size();
+    request->placedDecals = arenaArray<DynamicVertex>(front_, vertices);
 }
 
 // Stock sets the eyelid flexes of every eyeball of a model before it draws the model's meshes (0x180013E40), from the weights of the other flexes.

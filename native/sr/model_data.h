@@ -131,6 +131,7 @@ struct GroupData {
     int32_t eyeball = -1;                        // index into ModelData::eyes for the group of an eye mesh, else -1
     uint32_t firstDecalVertex = 0, firstDecalIndex = 0;   // in LodData::decalVertices / decalIndices (sourceVertexCount vertices and decalIndexCount indices); only with keepDecalGeometry
     uint32_t decalIndexCount = 0;
+    uint32_t firstDecalFlexDelta = 0, numDecalFlexDeltas = 0;
     uint32_t sourceVertexCount = 0;              // the .vtx group's vertex count: stock's studiomeshgroup_t::m_NumVertices
     uint32_t firstMeshVertex = 0;                // in LodData::meshVertexMap: sourceVertexCount entries plus the padding
     uint32_t triangleCount = 0;
@@ -147,6 +148,7 @@ struct LodData {
     // stock's studiomeshgroup_t::m_pGroupIndexToMeshIndex. The engine lights static props through it (engine.dll 10EFE0).
     std::vector<uint16_t> meshVertexMap;
     std::vector<DecalVertex> decalVertices;
+    std::vector<FlexDelta> decalFlexDeltas;      // as flexDeltas, by the group's decal vertex; only with keepDecalGeometry
     std::vector<uint16_t> decalIndices;          // group-local triangle list in the order stock's decal pass reads the strips (decal_triangles.h)
     // Hardware morphing of decals (stock 60430): model bone -> 1-based slot, -1 for a bone no flexed vertex uses.
     // Slot 0 is reserved. Empty when the LOD has no flexed vertex.

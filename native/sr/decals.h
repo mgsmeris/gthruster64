@@ -31,6 +31,7 @@ struct DecalGroup {
     bool receivesDecals = true;              // stock 079B0: no NO_DECAL material, not a translucent mesh of a two pass model, has vertices
     std::vector<DecalVertex> vertices;
     std::vector<uint16_t> indices;           // group-local triangle list, in the order stock reads the strips
+    std::vector<FlexDelta> flexDeltas;       // of its vertices, by flex
 };
 
 struct DecalLodGeometry {
@@ -71,6 +72,7 @@ struct DecalOp {
 struct AppliedDecal {
     std::vector<DynamicVertex> vertices;
     std::vector<uint16_t> indices;
+    std::vector<FlexDelta> flexDeltas;       // of its vertices: a decal follows the flexes of the model (stock 0x9E90, 0x91B0)
 };
 
 // Stock's per vertex tests, exposed for the tests that compare them with the stock functions.
