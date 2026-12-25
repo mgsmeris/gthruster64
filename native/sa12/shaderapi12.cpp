@@ -936,6 +936,7 @@ public:
         UseAaMethod(stockSamples > 1 ? MultisampledMethod(stockSamples) : g_quality.aa);
         StartAaFrame();
         if (g_warmup) StartWarmup(a);
+        PrepareRecorders();
         Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
     }
@@ -962,6 +963,7 @@ public:
         std::wstring dir = g_warmupDir.empty() ? s_shaders.CacheDir() : g_warmupDir;
         render.PrepareBlits();
         s_warm.log = Say;
+        s_warm.SetInstancedRoot(render.instancedRoot.Get());
         s_warm.Start(frame.dev.Get(), render.root.Get(), wnd, id, dir);
         render.pipelineWaitUnlimited = !s_shaders.async;
         render.source = &s_warm;
@@ -1040,6 +1042,7 @@ public:
     bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
     // The frame slot Present has freed is free for the parallel runs' workers too (shaderapi12.cpp, after the recorders).
     void StartRecordersFrame();
+    void PrepareRecorders();
     // The occluder depth needs the scene's end too: a model drawn after it (a model panel of the interface) captures nothing.
     bool TracksScene() const { return render.quality.ScenePasses() || frame.hdr.Active() || render.occlusion; }
     void FinishScene()
@@ -3880,7 +3883,8 @@ struct Recorder
         run.ownMeshes[1] = &api.flexMesh;
         render.log = Say;
     }
-    // Its D3D12 objects on the device there is now (a device made again takes new ones).
+    // Its D3D12 objects and upload memory on the device there is now (a device made again takes new ones). Made with the recorder or
+    // the device: in the first runs, all workers make them at once and the render thread waits (docs/long-frames.md).
     bool Ready(ID3D12Device* dev, UINT slot)
     {
         if (madeOn == dev && list) return true;
@@ -3894,6 +3898,7 @@ struct Recorder
         list->Close();
         render.upload.Release();
         render.upload.dev = dev;
+        render.upload.Reserve();
         render.upload.Begin(slot);
         run.list = list.Get();
         madeOn = dev;
@@ -3935,6 +3940,10 @@ static DiscardedList s_discard;
 
 ID3D12GraphicsCommandList* RunThread::DiscardList() { return list ? list : s_discard.Open(); }
 
+void Device::PrepareRecorders()
+{
+    for (Recorder* r : s_recorders) r->Ready(frame.dev.Get(), frame.slot);
+}
 void Device::StartRecordersFrame()
 {
     for (Recorder* r : s_recorders)
@@ -3954,6 +3963,7 @@ extern "C" Sa12Recorder* Sa12CreateRecorder(IShaderUtil* util)
     sa12::ApiLock lock;
     auto* r = new Sa12Recorder(util);
     sa12::s_recorders.push_back(r);
+    if (ID3D12Device* dev = sa12::s_dev.frame.dev.Get()) r->Ready(dev, sa12::s_dev.frame.slot);
     return r;
 }
 extern "C" void Sa12DestroyRecorder(Sa12Recorder* recorder)
@@ -3966,6 +3976,7 @@ extern "C" void Sa12DestroyRecorder(Sa12Recorder* recorder)
     all.erase(std::remove(all.begin(), all.end(), static_cast<Recorder*>(recorder)), all.end());
     delete recorder;
 }
+extern "C" uint64_t Sa12UploadBlocksMade() { return sa12::Stream::blocksMade.load(std::memory_order_relaxed); }
 extern "C" IShaderAPI* Sa12RecorderApi(Sa12Recorder* recorder) { return &recorder->api; }
 
 extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, RunCut* cut)
@@ -4116,7 +4127,11 @@ extern "C" void Sa12SetInstancing(bool on)
     sa12::ApiLock lock;
     sa12::g_instancing = on;
     // a device made already makes the instanced root signature now; one made later does in Renderer::Init
-    if (sa12::s_dev.render.dev) sa12::s_dev.render.SetInstancing(on);
+    if (sa12::s_dev.render.dev)
+    {
+        sa12::s_dev.render.SetInstancing(on);
+        sa12::s_warm.SetInstancedRoot(sa12::s_dev.render.instancedRoot.Get());
+    }
     else sa12::s_dev.render.instancing = on;
 }
 // shaderapi_occluded_props (docs/hiz-occlusion.md): the main view's world depth is captured for the game thread's occlusion test of

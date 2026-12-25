@@ -69,6 +69,12 @@ public:
         out = it->second.p.Get();
         return it->second.state;
     }
+    // A pipeline made elsewhere (the warm-up).
+    void Add(uint64_t key, ComPtr<ID3D12PipelineState>&& p)
+    {
+        std::lock_guard<std::mutex> g(state->lock);
+        state->made.emplace(key, Entry{ std::move(p), State::Ready });
+    }
     // Asks for the pipeline once. `now`: made on the calling thread (the offline tests draw every frame alike).
     void Request(ID3D12Device* dev, Job&& job, bool now)
     {

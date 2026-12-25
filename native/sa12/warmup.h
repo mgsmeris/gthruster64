@@ -12,6 +12,8 @@
 //    same static combos count most). The full set of dynamic combos of a shader runs into the
 //    thousands; the drawn ones are a handful;
 //  - pipelines recorded on other maps, last and at low priority.
+// The instanced variants of static props' pipelines (docs/instanced-props.md) are recorded and made like the others, but only for the
+// maps and passes they were drawn on: nothing is guessed from them, as their props are drawn one by one until they are there.
 // And when the scene's multisampling changes (PrepareSamples), the scene pipelines of this session for
 // the new sample count, before the switch is made.
 //
@@ -310,9 +312,11 @@ public:
         for (auto& r : records) { r.second->state = Idle; r.second->pso.Reset(); }
         byKey.clear(); made.clear(); fixedFunction.clear();
         library.Close();
-        dev.Reset(); root.Reset();
+        dev.Reset(); root.Reset(); instancedRoot.Reset();
     }
     bool Running() const { return !workers.empty(); }
+    // Null while no device draws instanced props: their pipelines are not made then.
+    void SetInstancedRoot(ID3D12RootSignature* r) { std::lock_guard<std::mutex> g(m); instancedRoot = r; }
 
     // The use record and the library, if they changed.
     void Save()
@@ -365,7 +369,13 @@ public:
         else
         {
             r = FindOrAdd(use);
-            if (r->state == Idle || (r->state == Queued && r->cls != Urgent)) { count.urgent++; Enqueue(r, Urgent); work.notify_one(); }     // any worker takes it
+            const Class c = IsInstanced(use) ? Likely : Urgent;     // a prop's draw does not wait for its instanced variant
+            if (r->state == Idle || (r->state == Queued && r->cls > c))
+            {
+                if (c == Urgent) count.urgent++;
+                Enqueue(r, c);
+                if (c == Urgent) work.notify_one(); else work.notify_all();     // any worker takes an urgent one
+            }
             if (maxWaitMs > 1000) done.wait(g, [&] { return r->state == Done || stop; });      // offline tests
             else if (maxWaitMs > 0)
             {
@@ -395,7 +405,7 @@ public:
         if (r->last != session) { r->last = session; r->sessions++; }
         if (std::find(r->maps.begin(), r->maps.end(), map) == r->maps.end()) r->maps.push_back(map);
         recordDirty = true;
-        if (first && use.s.UsesShaders()) Learn(r);
+        if (first && Teaches(use)) Learn(r);
     }
     bool PrepareSamples(UINT from, UINT to, DXGI_FORMAT depthFormat) override
     {
@@ -467,6 +477,7 @@ private:
     SnapshotTable& names;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12RootSignature> instancedRoot;    // under the lock
     HWND window = nullptr;
     AdapterId adapter;
     std::wstring dir;
@@ -501,6 +512,9 @@ private:
     // what the load that is running started from (for the log)
     struct Base { ULONGLONG at = 0; uint64_t compiled = 0, disk = 0, made = 0, loaded = 0; bool reported = true; } base;
 
+    static bool IsInstanced(const PipelineUse& u) { return (u.shadowMask & UseInstanced) != 0; }
+    // Whether other snapshots of its shaders are tried the way it was drawn.
+    static bool Teaches(const PipelineUse& u) { return u.s.UsesShaders() && !IsInstanced(u); }
     static uint64_t PairKey(const Snapshot& s) { return (uint64_t(uint32_t(s.vs)) << 32) | uint32_t(s.ps); }
 
     // ---- under the lock
@@ -536,9 +550,9 @@ private:
         for (auto& e : records)
         {
             Record* r = e.second.get();
-            if (!r->sessions) continue;
+            if (!r->sessions || (IsInstanced(r->use) && !instancedRoot)) continue;
             if (std::find(r->maps.begin(), r->maps.end(), map) != r->maps.end()) { own++; Enqueue(r, Recorded); }
-            else rest.push_back(r);
+            else if (!IsInstanced(r->use)) rest.push_back(r);
         }
         if (!*name) return;
         std::sort(rest.begin(), rest.end(), Recent);
@@ -755,6 +769,14 @@ private:
     {
         const PipelineUse& u = r.use;
         const Compiled *vs = nullptr, *ps = nullptr;
+        const Compiled *instancedVs = nullptr, *instancedPs = nullptr;
+        ComPtr<ID3D12RootSignature> layout = root;
+        if (IsInstanced(u))
+        {
+            std::lock_guard<std::mutex> g(m);
+            layout = instancedRoot;
+        }
+        if (!layout) { count.failed++; return; }
         std::shared_ptr<FfPair> pair;
         std::unique_ptr<Renderer::Layout> L;
         uint64_t snapHash = Renderer::HashBytes(&u.s, sizeof u.s);
@@ -786,6 +808,13 @@ private:
                 ps = shaders.Get(r.ps, u.s.psStatic, u.psIndex, true, po, true);
                 if (!ps || ps->code.empty()) { count.failed++; return; }
             }
+            if (IsInstanced(u))
+            {
+                vo.instanced = po.instanced = 1;
+                instancedVs = shaders.Get(r.vs, u.s.vsStatic, u.vsIndex, false, vo, true);
+                instancedPs = u.s.ps >= 0 ? shaders.Get(r.ps, u.s.psStatic, u.psIndex, true, po, true) : nullptr;
+                if (!instancedVs || instancedVs->code.empty() || !instancedPs || instancedPs->code.empty()) { count.failed++; return; }
+            }
         }
         if (stop) return;
         DXGI_FORMAT rtf[4] = { DXGI_FORMAT(u.rtf[0]), DXGI_FORMAT(u.rtf[1]), DXGI_FORMAT(u.rtf[2]), DXGI_FORMAT(u.rtf[3]) };
@@ -793,9 +822,14 @@ private:
         const int nrt = (std::min)(TargetCount(u.targets), 4);
         const UINT samples = TargetSamples(u.targets);
         key = Renderer::PipelineKey(snapHash, vs, ps, L->hash, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf), samples);
+        if (instancedVs)
+        {
+            key = Renderer::InstancedKey(key, instancedVs, instancedPs);
+            vs = instancedVs; ps = instancedPs;
+        }
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
         memset(&d, 0, sizeof d);
-        Renderer::Describe(d, root.Get(), u.s, vs, ps, L->il, L->nil, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf), samples);
+        Renderer::Describe(d, layout.Get(), u.s, vs, ps, L->il, L->nil, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf), samples);
         PipelineName n = NameOf(d);
         {
             std::unique_lock<std::mutex> g(madeLock);
@@ -966,7 +1000,7 @@ private:
             if (u.s.ps >= 0) u.s.ps = names.Name(files[size_t(u.s.ps)].c_str());
             Record* r = FindOrAdd(u);
             r->sessions = (std::max)(sessions, 1u); r->last = lastSeen; r->maps = std::move(on);
-            if (!u.s.UsesShaders()) continue;
+            if (!Teaches(u)) continue;
             Pair& p = pairs[PairKey(u.s)];
             p.drawn.push_back(r);
             p.ways.insert(HashWay(WayOf(r)));

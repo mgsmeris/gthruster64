@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <cstdio>
@@ -43,6 +44,7 @@
 #include "texture_services.h"
 #include "texture_stack.h"
 #include "tone_mapping.h"
+#include "var_block.h"
 #include "vpk.h"
 
 extern "C" uint64_t Sa12GpuPassTotals(sa12::GpuPassTotals* out);
@@ -53,6 +55,7 @@ extern "C" void Sa12SetGameRoot(const wchar_t* root);
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
 extern "C" void Sa12SetInstancing(bool on);
+extern "C" uint64_t Sa12UploadBlocksMade();
 extern "C" void Sa12GroupDraws(bool on);
 extern "C" void Sa12GroupTotals(sa12::GroupTotals* out);
 extern "C" void Sa12SampleGroups(uint32_t every);
@@ -572,6 +575,30 @@ int main(int argc, char** argv) {
         check(rc.unsupportedCalls().size() == 1, "a call that needs a later phase is reported once", rc.unsupportedCalls().empty() ? "" : rc.unsupportedCalls()[0]);
     }
 
+    // 6a. what a material's first bind costs the game thread: a block of its variables' copies is made; later binds fill a spare one
+    {
+        const auto captureAll = [&] {
+            const auto start = std::chrono::steady_clock::now();
+            for (const Scene& entry : scene) g64ms::VarBlock::capture(*entry.material, stack->services())->release();
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / static_cast<double>(scene.size());
+        };
+        size_t variables = 0, wrong = 0;
+        for (const Scene& entry : scene) variables += entry.material->varCount();
+        const double firstUs = captureAll(), laterUs = captureAll();
+        for (const Scene& entry : scene) {
+            g64ms::VarBlock* block = g64ms::VarBlock::capture(*entry.material, stack->services());
+            for (size_t i = 0; i < block->size(); ++i) {
+                const g64ms::IMaterialVar& copy = *block->params()[i];
+                const g64ms::MaterialVar& source = *entry.material->varAt(i);
+                wrong += std::strcmp(copy.GetName(), source.GetName()) != 0 || copy.GetNameAsSymbol() != source.GetNameAsSymbol() || copy.type() != source.type() ||
+                         std::strcmp(copy.GetStringValue(), source.GetStringValue()) != 0;
+            }
+            block->release();
+        }
+        std::printf("  a material's variables copied (%zu on average): %.1f us the first time, %.1f us later\n", variables / scene.size(), firstUs, laterUs);
+        check(wrong == 0, "the copies have the names, symbols, types and texts of the variables", std::to_string(wrong) + " differ");
+    }
+
     // 6b. the same scene drawn through the immediate context and through the queued context, inline and on the render thread
     std::printf("queued render context\n");
     {
@@ -778,6 +805,29 @@ int main(int argc, char** argv) {
             *api, *device, lightmaps, util, config, stack->services(), queries, nullptr, hardware, shaders, nullptr, executor, copies, 3, 40});
         check(parallel != nullptr && parallel->workers() == 3, "three draw workers with their own copies of stdshader_dx9.dll");
         if (parallel) {
+            // The first run in each frame slot takes no longer than later ones: what a worker needs is made before it (docs/long-frames.md)
+            {
+                const uint64_t blocksBefore = Sa12UploadBlocksMade();
+                g64ms::RenderQueue queue({&executor, 2, false, parallel.get()});
+                g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+                std::array<double, 9> frameMs{};
+                for (double& ms : frameMs) {
+                    const auto start = std::chrono::steady_clock::now();
+                    drawMany(queued);
+                    queued.endFrame();
+                    queued.finish();
+                    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    device->Present();
+                }
+                std::printf("  frames from the workers' first run on:");
+                for (const double ms : frameMs) std::printf(" %.2f", ms);
+                std::printf(" ms\n");
+                const uint64_t blocksMade = Sa12UploadBlocksMade() - blocksBefore;
+                check(parallel->totals().runs >= frameMs.size() && blocksMade == 0, "the workers' first runs make no upload memory", std::to_string(blocksMade) + " blocks made");
+            }
+            // the picture to compare with, drawn after those presents
+            render(nullptr, alone);
+            const uint64_t firstRuns = parallel->totals().runs, firstWorkerDraws = parallel->totals().workerDraws;
             // every frame's passes timed, the frames in flight read before and after
             const auto passTotals = [&] {
                 for (UINT i = 0; i <= sa12::GpuTimer::Slots; ++i) device->Present();
@@ -800,7 +850,7 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(totals.workerDraws), static_cast<unsigned long long>(totals.renderThreadDraws),
                         static_cast<unsigned long long>(totals.runs), static_cast<unsigned long long>(totals.dropped),
                         totals.lastHazard ? ", last hazard: " : "", totals.lastHazard ? totals.lastHazard : "");
-            check(totals.runs >= 3 && totals.dropped == 0 && totals.workerDraws >= 3u * kGrid * kGrid, "every frame's run was recorded on the workers",
+            check(totals.runs - firstRuns >= 3 && totals.dropped == 0 && totals.workerDraws - firstWorkerDraws >= 3u * kGrid * kGrid, "every frame's run was recorded on the workers",
                   totals.lastHazard ? totals.lastHazard : "");
             check(timedDraws == parallelDraws && timedTicks > 0 && passesAfter.truncated == passesBefore.truncated,
                   "the GPU time per pass has the draws of the workers' lists", std::to_string(timedDraws) + " of " + std::to_string(parallelDraws));

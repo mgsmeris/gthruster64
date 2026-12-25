@@ -13,6 +13,7 @@
 // window never holds more than 65536 vertices so that 16-bit indices reach every vertex.
 #pragma once
 #include <d3d12.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -37,6 +38,7 @@ public:
     static constexpr uint64_t BlockSize = 8ull << 20;
     ID3D12Device* dev = nullptr;
     uint64_t bytesThisFrame = 0;
+    static inline std::atomic<uint64_t> blocksMade{ 0 };       // by every stream (the tests' view)
 
     // Space in the current block of this frame slot; a new block when it does not fit.
     Alloc Take(uint64_t bytes, uint64_t align)
@@ -69,6 +71,8 @@ public:
         s.used = 0; s.cursor = 0;
         bytesThisFrame = 0;
     }
+    // A block for each frame slot now, so that the first frames that write here make none (8 MB take 6 ms and more).
+    void Reserve() { for (auto& s : slots) if (s.blocks.empty()) NewBlock(s, BlockSize); }
     void Release() { for (auto& s : slots) { s.blocks.clear(); s.used = 0; s.cursor = 0; } }
 
     static uint64_t Align(uint64_t v, uint64_t a) { return a <= 1 ? v : (v + a - 1) / a * a; }
@@ -92,6 +96,7 @@ private:
         if (SUCCEEDED(hr)) hr = b.res->Map(0, &none, reinterpret_cast<void**>(&b.cpu));
         if (FAILED(hr)) DeviceLost("upload memory", hr);
         s.blocks.insert(s.blocks.begin() + ptrdiff_t(s.used), std::move(b));
+        blocksMade.fetch_add(1, std::memory_order_relaxed);
     }
 };
 

@@ -9,6 +9,9 @@ extern "C" void Sa12WarmTest(int state, const char* map, int capMs);
 extern "C" void Sa12WarmStats(Sa12WarmNumbers* o);
 extern "C" const char* Sa12EngineMethods(void* const* vt);
 extern "C" uint64_t Sa12Hash(const void* p, size_t n);
+extern "C" void Sa12SetInstancing(bool on);
+extern "C" void Sa12GroupDraws(bool on);
+extern "C" void Sa12InstancingStats(uint64_t* held, uint64_t* draws, uint64_t* instances);
 
 struct WarmResult
 {
@@ -18,12 +21,15 @@ struct WarmResult
     uint64_t disk = 0;
     int frames = 0, errors = 0;
     double firstMs = 0;                    // the first frame's draws
+    uint64_t firstHeld = 0;                // of these, the ones held to be drawn instanced
+    uint64_t reads = 0, readBytes = 0;     // of the process, from the first draw to the complete frame
     Sa12WarmNumbers before{}, after{};     // before the first draw; at the end
 };
 
 static const int WarmTile = 16;
 // mode: off (no warm-up), on, cap (50 ms), other (another map, whose materials write no depth:
-// snapshots never drawn before, of shaders that were)
+// snapshots never drawn before, of shaders that were), props (opaque passes of static props, drawn instanced),
+// models (the same passes drawn one by one)
 static int WarmSession(int argc, char** argv)
 {
     if (argc < 6) return 2;
@@ -41,6 +47,8 @@ static int WarmSession(int argc, char** argv)
     sm->Open(wroot);
     bool warm = mode != "off";
     Sa12SetWarmup(warm, nullptr);
+    const bool props = mode == "props", opaque = props || mode == "models";
+    Sa12SetInstancing(props);
     Sa12WarmTest(1, "", mode == "cap" ? 50 : 60000);
 
     auto* mgr = static_cast<IShaderDeviceMgr*>(sa12::Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
@@ -73,7 +81,8 @@ static int WarmSession(int argc, char** argv)
         sh->SetPixelShader("vertexlit_and_unlit_generic_ps30", statics[size_t(i / 32) % statics.size()]);
         sh->VertexShaderVertexFormat(VERTEX_POSITION | VERTEX_COLOR, 1, tc, 0);
         if (i & 7) { sh->EnableAlphaTest(true); sh->AlphaFunc(ShaderAlphaFunc_t((i & 7) - 1), 0.5f); }
-        sh->EnableCulling(false); sh->EnableBlending(true); sh->BlendFunc(src[(i >> 3) & 3], (i >> 3) & 1 ? SHADER_BLEND_ONE_MINUS_SRC_ALPHA : SHADER_BLEND_ZERO);
+        sh->EnableCulling(false);
+        if (!opaque) { sh->EnableBlending(true); sh->BlendFunc(src[(i >> 3) & 3], (i >> 3) & 1 ? SHADER_BLEND_ONE_MINUS_SRC_ALPHA : SHADER_BLEND_ZERO); }
         if (mode == "other") sh->EnableDepthWrites(false);
         snaps.push_back(api->TakeSnapshot());
     }
@@ -99,6 +108,8 @@ static int WarmSession(int argc, char** argv)
     api->TexImage2D(0, 0, IMAGE_FORMAT_RGBA8888, 0, 1, 1, IMAGE_FORMAT_RGBA8888, false, texel);
     LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
     static std::vector<uint8_t> img(640 * 480 * 4);
+    IO_COUNTERS io0{}, io1{};
+    GetProcessIoCounters(GetCurrentProcess(), &io0);
     for (int frame = 0; frame < 4000; frame++)
     {
         Sa12WarmNumbers n0, n1; uint64_t s0 = sm->waits;
@@ -109,6 +120,9 @@ static int WarmSession(int argc, char** argv)
         api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->Ortho(0, 0, 640, 480, -1, 1);
         api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity();
         api->MatrixMode(MATERIAL_MODEL); api->LoadIdentity();
+        uint64_t held0, held1, instancedDraws, instances;
+        Sa12InstancingStats(&held0, &instancedDraws, &instances);
+        Sa12GroupDraws(props);
         LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
         for (size_t i = 0; i < snaps.size(); i++)
         {
@@ -131,15 +145,20 @@ static int WarmSession(int argc, char** argv)
             mesh->Draw();
         }
         QueryPerformanceCounter(&t1);
+        Sa12GroupDraws(false);
+        Sa12InstancingStats(&held1, &instancedDraws, &instances);
+        const bool allHeld = !props || held1 - held0 == snaps.size();
         Sa12WarmStats(&n1);
         uint64_t missing = (n1.skipped - n0.skipped) + (sm->waits - s0);
-        if (!frame) { r.firstSkipped = missing; r.firstMs = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart); }
+        if (!frame) { r.firstHeld = held1 - held0; r.firstSkipped = missing; r.firstMs = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(fq.QuadPart); }
         r.frames++;
         if (!missing) api->ReadPixels(0, 0, 640, 480, img.data(), IMAGE_FORMAT_RGBA8888);
         dev->Present();
-        if (!missing) break;
+        if (!missing && allHeld) break;
         Sleep(5);
     }
+    GetProcessIoCounters(GetCurrentProcess(), &io1);
+    r.reads = io1.ReadOperationCount - io0.ReadOperationCount; r.readBytes = io1.ReadTransferCount - io0.ReadTransferCount;
     r.pixels = Sa12Hash(img.data(), img.size());
     if (warm)
         for (int i = 0; i < 12000; i++) { Sa12WarmStats(&r.after); if (!r.after.outstanding) break; Sleep(5); }
@@ -209,11 +228,12 @@ static void WarmupTests(const std::string& bin)
         auto b = read(folder + "\\result.bin");
         if (code == 0 && b.size() == sizeof r) memcpy(&r, b.data(), sizeof r);
         else printf("    session %s ended with code %lu\n", mode, code);
-        printf("    %s: waited %.0f ms; pipelines made %llu (%.1f ms each), loaded %llu (%.2f ms each), shared %llu, failed %llu; shaders compiled before the first frame %llu, after %llu, from disk %llu; first frame %.1f ms, %llu draws missing; complete after %d frames; asked by draws %llu; worst frame waited %.2f ms\n",
+        printf("    %s: waited %.0f ms; pipelines made %llu (%.1f ms each), loaded %llu (%.2f ms each), shared %llu, failed %llu; shaders compiled before the first frame %llu, after %llu, from disk %llu; first frame %.1f ms, %llu draws missing; complete after %d frames; asked by draws %llu; worst frame waited %.2f ms; held in the first frame %llu; %llu reads, %.1f MB once drawing\n",
                mode, r.before.waitMs, (unsigned long long)r.after.made, r.after.made ? double(r.after.makeUs) / 1000.0 / double(r.after.made) : 0.0,
                (unsigned long long)r.after.loaded, r.after.loaded ? double(r.after.loadUs) / 1000.0 / double(r.after.loaded) : 0.0,
                (unsigned long long)r.after.shared, (unsigned long long)r.after.failed, (unsigned long long)r.compiled, (unsigned long long)r.inGame, (unsigned long long)r.disk,
-               r.firstMs, (unsigned long long)r.firstSkipped, r.frames, (unsigned long long)r.after.urgent, r.after.worstFrameMs);
+               r.firstMs, (unsigned long long)r.firstSkipped, r.frames, (unsigned long long)r.after.urgent, r.after.worstFrameMs,
+               (unsigned long long)r.firstHeld, (unsigned long long)r.reads, double(r.readBytes) / 1048576.0);
         return r;
     };
     auto warmed = [&](const WarmResult& r) { return r.errors <= 0 && r.firstSkipped == 0 && r.frames == 1 && r.after.urgent == 0 && r.after.onDraw == 0 && r.inGame == 0; };
@@ -234,6 +254,15 @@ static void WarmupTests(const std::string& bin)
     // new materials on another map: made from how their shaders were drawn before
     WarmResult other = session("other");
     Check(warmed(other) && other.after.made > 0 && other.pixels == off.pixels, "another map's new materials are foreseen from how their shaders were drawn before");
+
+    // static props' passes: their instanced variants are made ahead too
+    const WarmResult models = session("models");
+    const WarmResult props = session("props");
+    Check(clean(models) && clean(props) && props.pixels == models.pixels, "props drawn instanced: the pixels of the props drawn one by one");
+    const WarmResult propsAgain = session("props");
+    snprintf(d, sizeof d, "%llu of %d", (unsigned long long)propsAgain.firstHeld, count);
+    Check(warmed(propsAgain) && propsAgain.after.made == 0 && propsAgain.firstHeld == uint64_t(count), "the next session draws every prop instanced in its first frame, with pipelines from the library", d);
+    Check(propsAgain.pixels == models.pixels, "  the same pixels");
 
     // a library with one byte changed, one of another card, and one only the driver can refuse
     for (int kind = 0; kind < 3; kind++)

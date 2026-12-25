@@ -118,9 +118,9 @@ namespace sa12
 // topology, cull mode and target formats.
 // PipelineUse::shadowMask also records, in its top bit, that the shadow compares were filtered
 // (gfx_soft_shadows) and, in bit 30, that the pixel shader was made for a reversed depth buffer (gfx_reversed_z):
-// the warm-up then makes that shader variant. The samplers use the low 16 bits; bits 16-27 hold a ps 1.x
-// shader's texture types (sm3::Options::sm1Textures).
-constexpr uint32_t UseSoftShadows = 1u << 31, UseReversedZ = 1u << 30, UseShadowSamplers = 0xFFFF, UseSm1TexturesShift = 16;
+// the warm-up then makes that shader variant. Bit 29 marks the instanced variant of a static prop's pipeline (docs/instanced-props.md).
+// The samplers use the low 16 bits; bits 16-27 hold a ps 1.x shader's texture types (sm3::Options::sm1Textures).
+constexpr uint32_t UseSoftShadows = 1u << 31, UseReversedZ = 1u << 30, UseInstanced = 1u << 29, UseShadowSamplers = 0xFFFF, UseSm1TexturesShift = 16;
 
 struct PipelineUse
 {
@@ -730,6 +730,9 @@ public:
         return key;
     }
 
+    // The key of a pipeline's instanced variant, from the pipeline's own key and the variant's shaders.
+    static uint64_t InstancedKey(uint64_t key, const Compiled* vs, const Compiled* ps) { return Mix(Mix(Mix(key, vs->id), ps->id), 0x1A5CE5ull); }
+
     // The pipeline of a draw into `pso`, null when it cannot be made. False while the warm-up still makes it: the draw is left out.
     // `use` gives the pipeline's record for the warm-up; `make` makes it here.
     template <class Use, class Make>
@@ -951,8 +954,8 @@ public:
             shaderPending = waiting;
             if (ips && !ips->code.empty())
             {
-                const uint64_t instancedKey = Mix(Mix(Mix(key, ivs->id), ips->id), InstancedKeySalt);
-                if (ID3D12PipelineState* ip = InstancedPipeline(instancedKey, s, ivs, ips, *L, tt, st.cullCW, rtf, nrt, dsf, samples))
+                const uint64_t instancedKey = InstancedKey(key, ivs, ips);
+                if (ID3D12PipelineState* ip = InstancedPipeline(instancedKey, use, s, ivs, ips, *L, tt, st.cullCW, rtf, nrt, dsf, samples))
                 {
                     Hold(b, ip, instancedKey, staticLit ? colorBuffer : 0, lists, n);
                     return;
@@ -1061,7 +1064,6 @@ public:
 private:
     // vertex streams (VertexSpec, BuildLayout): 1 the static lighting colours, 3 zeros for inputs the mesh lacks
     static constexpr UINT StaticColorSlot = 1, ZeroSlot = 3, ColorVertexBytes = 4;
-    static constexpr uint64_t InstancedKeySalt = 0x1A5CE5ull;
     static constexpr uint32_t NoNextHeld = ~0u;
     struct HeldDraw
     {
@@ -1151,15 +1153,29 @@ private:
         call.draws = count;
         return call;
     }
-    // The pipeline of an instanced variant pair; null until the home renderer's thread has made it (offline tests: made at once).
-    ID3D12PipelineState* InstancedPipeline(uint64_t key, const Snapshot& s, const Compiled* vs, const Compiled* ps, const Layout& L,
+    // The pipeline of an instanced variant pair; null until it is made (offline tests: made at once). The warm-up makes it, while the
+    // map loads when it was drawn there before; without a warm-up, or when that could not, the home renderer's thread does.
+    // `use` gives the record of the pipeline it is a variant of.
+    template <class Use>
+    ID3D12PipelineState* InstancedPipeline(uint64_t key, const Use& use, const Snapshot& s, const Compiled* vs, const Compiled* ps, const Layout& L,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE tt, bool cullCW, const DXGI_FORMAT* rtf, int nrt, DXGI_FORMAT dsf, UINT samples)
     {
         InstancedPipelines& made = home->instancedPipelines;
-        if (const uint64_t e = made.Epoch(); e != instancedPsoEpoch) { instancedPsoCache.clear(); instancedPsoEpoch = e; }
+        PipelineSource* const warm = home->source;
+        // emptied when the map changes too: each pipeline's next draw reports its use
+        const uint64_t epoch = made.Epoch() << 32 | (warm ? warm->epoch.load(std::memory_order_relaxed) : 0);
+        if (epoch != instancedPsoEpoch) { instancedPsoCache.clear(); instancedPsoEpoch = epoch; }
         if (auto it = instancedPsoCache.find(key); it != instancedPsoCache.end()) return it->second;
         ID3D12PipelineState* p = nullptr;
         InstancedPipelines::State state = made.Find(key, p);
+        const auto instancedUse = [&use] { PipelineUse u = use(); u.shadowMask |= UseInstanced; return u; };
+        if (state == InstancedPipelines::State::Unknown && warm)
+        {
+            ComPtr<ID3D12PipelineState> ready;
+            const PipelineSource::Answer a = warm->Find(key, instancedUse(), pipelineWaitUnlimited ? 1e9 : 0.0, ready);
+            if (a == PipelineSource::Pending) return nullptr;
+            if (a == PipelineSource::Ready) { made.Add(key, std::move(ready)); state = made.Find(key, p); }
+        }
         if (state == InstancedPipelines::State::Unknown)
         {
             InstancedPipelines::Job job;
@@ -1171,7 +1187,11 @@ private:
             made.Request(dev, std::move(job), pipelineWaitUnlimited);
             state = made.Find(key, p);
         }
-        if (state == InstancedPipelines::State::Ready || state == InstancedPipelines::State::Failed) instancedPsoCache.emplace(key, p);
+        if (state == InstancedPipelines::State::Ready || state == InstancedPipelines::State::Failed)
+        {
+            instancedPsoCache.emplace(key, p);
+            if (p && warm) warm->Used(instancedUse());
+        }
         return p;
     }
 
