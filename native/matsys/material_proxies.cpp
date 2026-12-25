@@ -84,7 +84,8 @@ void MaterialProxySet::build(MaterialProxyHost& host, IMaterial* material, std::
 }
 
 void MaterialProxySet::bind(void* renderable) {
-    for (IMaterialProxy* proxy : proxies_) proxy->OnBind(renderable);
+    // A proxy may be Lua that gives the material another shader, which ends the set: each is looked up anew, as in stock.
+    for (size_t i = 0; i < proxies_.size(); ++i) proxies_[i]->OnBind(renderable);
 }
 
 void MaterialProxySet::release() {
