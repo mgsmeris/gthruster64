@@ -3525,12 +3525,13 @@ static void LogBigAlloc()
 }
 
 // The memory line (memstat.h), written by the module's own thread.
-extern "C" void Sa12MemoryPools(sa12::MemoryPools* out);
 static void LogMemory(const char* why, bool luaKnown)
 {
     static memstat::VideoMemoryReader video;
     memstat::OwnPools own;
-    if (GetModuleHandleW(L"g64render.dll")) Sa12MemoryPools(&own.renderer);
+    // looked up by name: a renderer of an older version does not have it
+    if (const HMODULE renderer = GetModuleHandleW(L"g64render.dll"))
+        if (const auto pools = reinterpret_cast<void (*)(sa12::MemoryPools*)>(GetProcAddress(renderer, "Sa12MemoryPools"))) pools(&own.renderer);
     if (g_bigAllocOn)
     {
         const bigalloc::Totals t = bigalloc::Stats();
