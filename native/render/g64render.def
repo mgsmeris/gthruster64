@@ -2,11 +2,15 @@
 ; material system that the thin fronts call (render_main.cpp).
 LIBRARY g64render
 EXPORTS
+    G64RenderClosedFrames
     G64RenderCreateInterface
+    G64RenderGpuPasses
     G64RenderKeptVertices
     G64RenderQueueState
+    G64RenderRecordFrames
     G64RenderRunProxies
     G64RenderSetCvarSlot
+    G64RenderTakeFrames
     Sa12AaMethodAvailable
     Sa12AaMethodCost
     Sa12AaMethodCount

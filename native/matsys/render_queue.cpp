@@ -24,6 +24,24 @@ uint64_t nanosecondsSince(std::chrono::steady_clock::time_point start) {
 
 }   // namespace
 
+// One wait of the game thread for the render thread: counted, and told to the observer.
+struct RenderQueue::ObservedWait {
+    explicit ObservedWait(uint64_t& nanoseconds) : nanoseconds_(nanoseconds), observer_(waitObserver_.load(std::memory_order_acquire)) {
+        if (observer_) observer_(true);
+    }
+    ~ObservedWait() {
+        nanoseconds_ += nanosecondsSince(start_);
+        if (observer_) observer_(false);
+    }
+    ObservedWait(const ObservedWait&) = delete;
+    ObservedWait& operator=(const ObservedWait&) = delete;
+
+private:
+    uint64_t& nanoseconds_;
+    void (*const observer_)(bool);
+    const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+};
+
 RenderQueue::RenderQueue(const RenderQueueConfig& config)
     : executor_(config.executor), bufferExecutor_(config.bufferExecutor), maxLead_(std::max(config.maxLead, 1)), recording_(std::make_unique<FrameBuffer>()) {
     executorThread_ = std::this_thread::get_id();
@@ -41,6 +59,7 @@ RenderQueueStats RenderQueue::stats() const {
     result.buffersExecuted = executedBuffers_.load(std::memory_order_relaxed);
     result.commandsExecuted = executedCommands_.load(std::memory_order_relaxed);
     result.executeNanoseconds = executeNanoseconds_.load(std::memory_order_relaxed);
+    result.starvedNanoseconds = starvedNanoseconds_.load(std::memory_order_relaxed);
     return result;
 }
 
@@ -116,9 +135,8 @@ void RenderQueue::waitForJobs(uint64_t jobCount) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (jobsFinished_ >= jobCount) return;
     ++stats_.gameWaits;
-    const auto start = std::chrono::steady_clock::now();
+    const ObservedWait observed(stats_.waitNanoseconds);
     progress_.wait(lock, [&] { return jobsFinished_ >= jobCount; });
-    stats_.waitNanoseconds += nanosecondsSince(start);
 }
 
 void RenderQueue::endFrame() {
@@ -134,9 +152,8 @@ void RenderQueue::endFrame() {
         if (behind()) {
             ++stats_.gameWaits;
             ++stats_.pacingWaits;
-            const auto start = std::chrono::steady_clock::now();
+            const ObservedWait observed(stats_.waitNanoseconds);
             progress_.wait(lock, [&] { return !behind(); });
-            stats_.waitNanoseconds += nanosecondsSince(start);
         }
     }
     collectCompleted();
@@ -237,7 +254,12 @@ void RenderQueue::renderThreadMain() {
         Job job;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            jobsAdded_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+            const auto somethingToDo = [this] { return stopping_ || !jobs_.empty(); };
+            if (!somethingToDo()) {
+                const auto start = std::chrono::steady_clock::now();
+                jobsAdded_.wait(lock, somethingToDo);
+                starvedNanoseconds_.fetch_add(nanosecondsSince(start), std::memory_order_relaxed);
+            }
             if (jobs_.empty()) return;   // stopping, and everything published has run
             job = std::move(jobs_.front());
             jobs_.pop_front();

@@ -231,7 +231,7 @@ public:
     DescriptorPool srvs, rtvs, dsvs;
     std::vector<std::unique_ptr<Texture>> list;    // handle = index + 1
     std::vector<size_t> freeSlots;
-    uint64_t bytes = 0, uploads = 0, readBacks = 0;
+    uint64_t bytes = 0, uploads = 0, uploadedBytes = 0, readBacks = 0;
     uint64_t transitions = 0;       // bumps on every texture state change, creation and deletion
     // Textures last put in a state no draw reads them in (render target, depth write, copy): a parallel run makes them readable
     // first (MakeReadable), since its workers cannot record transitions.
@@ -371,6 +371,7 @@ public:
         else To(l, t, D3D12_RESOURCE_STATE_COPY_DEST);
         l->CopyTextureRegion(&dst, UINT(x), UINT(y), UINT(z), &from, &box);
         uploads++;
+        uploadedBytes += uint64_t(pitch) * rows;
     }
 
     void To(ID3D12GraphicsCommandList* l, Texture& t, D3D12_RESOURCE_STATES s)

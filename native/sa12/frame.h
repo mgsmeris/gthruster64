@@ -80,6 +80,7 @@ public:
     static_assert(GpuTimer::Slots == Frames, "a slot of timestamps per frame slot");
     // ProfNow ticks the thread spent waiting for the GPU (frame fences) and the swap chain (frame latency)
     std::atomic<uint64_t> idleTicks{0};
+    uint64_t swapWaitTicks = 0, swapCallTicks = 0;     // of idleTicks, the wait for the swap chain; the time inside its Present (not idle)
     std::atomic<uint64_t> gpuTicks{ 0 }, gpuFrames{ 0 };
     uint64_t gpuFrequency = 0;          // timestamp ticks per second; 0: no GPU timing
 
@@ -240,7 +241,9 @@ public:
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
         UINT interval = vsync && !windowed ? 1 : 0;
+        const uint64_t presentStart = ProfNow();
         HRESULT hr = swap->Present(interval, !interval && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        swapCallTicks += ProfNow() - presentStart;
         queue->Signal(fence.Get(), ++fenceValue);
         frameFence[slot] = fenceValue;
         slot = (slot + 1) % Frames;
@@ -251,7 +254,9 @@ public:
         {
             const uint64_t t0 = ProfNow();
             WaitForSingleObjectEx(latency, 1000, TRUE);
-            idleTicks.fetch_add(ProfNow() - t0, std::memory_order_relaxed);
+            const uint64_t waited = ProfNow() - t0;
+            idleTicks.fetch_add(waited, std::memory_order_relaxed);
+            swapWaitTicks += waited;
         }
         presents++;
         if (const char* why = UpdateOutput(false)) hdr.Note(why);

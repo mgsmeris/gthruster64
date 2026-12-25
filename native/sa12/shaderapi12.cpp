@@ -56,6 +56,7 @@
 #include "texture.h"
 #include "queries.h"
 #include "../telemetry.h"
+#include "../render/frame_records.h"
 #include "shaderapi/commandbuffer.h"
 #include "mathlib/lightdesc.h"
 #include "renderparm.h"
@@ -91,6 +92,10 @@ static inline void Prof(ProfStage stage, uint64_t ticks)
     }
     add(g_profIds[stage], ProfToQpc(ticks));   // the core counts in QueryPerformanceCounter ticks
 }
+// Called at the end of every Present on the thread that presents, with all totals so far; null until a session is recorded
+// (render/render_main.cpp). While it is set the 10 s report lines, which say the same, are left out of the log.
+static std::atomic<void (*)(const G64PresentTotals&)> g_presentSink{ nullptr };
+static void TellPresent();
 static CreateInterfaceFn g_stockFactory = nullptr;
 
 static void Say(const char* fmt, ...)
@@ -1005,16 +1010,18 @@ public:
                 const uint64_t ticks = ProfNow() - t0;
                 p.presentTicks += ticks;
                 Prof(ProfPresent, ticks);
+                TellPresent();
             }
         } presentEnd{ render.prof, pt0 };
-        ReportFrameCost();
+        const bool sessionRecorded = g_presentSink.load(std::memory_order_acquire) != nullptr;
+        if (!sessionRecorded) ReportFrameCost();
         if (TracksScene()) EndFrameScene();
         if (render.quality.shadowRes && !shadowMapRaised) RaiseShadowMapSize();
         // shader compile cost, every 10 s while shaders are being made (first use of each combo)
         {
             static ULONGLONG next = 0; static uint64_t lastN = 0, lastMs = 0, lastDisk = 0, lastPre = 0, lastWaits = 0;
             ULONGLONG now = GetTickCount64();
-            if (now >= next)
+            if (now >= next && !sessionRecorded)
             {
                 next = now + 10000;
                 uint64_t n = s_shaders.compiled, ms = s_shaders.compileMs, disk = s_shaders.diskHits, pre = s_shaders.prefetched, waits = render.shaderWaits;
@@ -3798,6 +3805,46 @@ extern "C" void Sa12FrameStats(telemetry::Frame& f)
     f.shadersCompiled = uint32_t(compiled - lastCompiled); f.shaderMs = float(compileMs - lastCompileMs);
     f.shadersFromCache = uint32_t(disk - lastDisk); f.pipelinesMade = uint32_t(psos - lastPsos);
     lastDraws = draws; lastSkipped = skipped; lastWaits = waits; lastCompiled = compiled; lastCompileMs = compileMs; lastDisk = disk; lastPsos = psos;
+}
+// ---- session recording (session/recorder.h, render/frame_records.h)
+namespace sa12
+{
+static void TellPresent()
+{
+    const auto sink = g_presentSink.load(std::memory_order_acquire);
+    if (!sink) return;
+    const Renderer& r = s_dev.render;
+    const Frame& f = s_dev.frame;
+    G64PresentTotals t{};
+    t.draw = r.prof.drawMeshTicks; t.commit = r.prof.commitTicks; t.pass = r.prof.passTicks; t.textures = r.prof.texTicks;
+    t.record = r.prof.recordTicks; t.pipelines = r.prof.psoTicks; t.present = r.prof.presentTicks;
+    t.gpuWait = f.idleTicks.load(std::memory_order_relaxed) - f.swapWaitTicks;
+    t.swapWait = f.swapWaitTicks; t.swapCall = f.swapCallTicks;
+    t.gpu = f.gpuTicks.load(std::memory_order_relaxed); t.gpuFrames = f.gpuFrames.load(std::memory_order_acquire); t.gpuFrequency = f.gpuFrequency;
+    t.presents = f.presents;
+    t.draws = r.draws; t.drawCalls = r.prof.meshCalls; t.passes = r.prof.passes; t.skipped = r.skipped; t.waiting = r.shaderWaits + r.pipelineWaits;
+    t.pipelinesMade = r.psoMade + s_warm.count.urgent;
+    t.shadersCompiled = s_shaders.compiled; t.shadersLoaded = s_shaders.diskHits;
+    t.uploads = s_dev.tex.uploads; t.uploadBytes = s_dev.tex.uploadedBytes; t.constantBytes = r.prof.cbBytes;
+    for (const uint64_t submits : f.submits) t.submits += submits;
+    sink(t);
+}
+}
+extern "C" void Sa12SetPresentSink(void (*sink)(const G64PresentTotals&)) { sa12::g_presentSink.store(sink, std::memory_order_release); }
+// The thread that presents (from the sink): the GPU's time per kind of work so far.
+extern "C" void Sa12GpuPassTimes(G64GpuPasses* out)
+{
+    using namespace sa12;
+    static_assert(GpuPassCount <= G64GpuPasses::MaxPasses);
+    const GpuPassTotals& totals = s_dev.frame.timer.totals;
+    const double msPerTick = s_dev.frame.gpuFrequency ? 1000.0 / double(s_dev.frame.gpuFrequency) : 0.0;
+    out->count = uint32_t(GpuPassCount);
+    out->frames = totals.frames;
+    for (size_t p = 0; p < GpuPassCount; p++)
+    {
+        out->names[p] = NameOf(GpuPass(p));
+        out->ms[p] = double(totals.ticks[p]) * msPerTick;
+    }
 }
 // The draw path's cumulative stage ticks (tests): drawMesh, commit, pass, prep, tex, record, passes
 // Nanoseconds the drawing thread has waited in total for the GPU and the swap chain (not busy).

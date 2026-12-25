@@ -53,6 +53,7 @@ struct RenderQueueStats {
     uint64_t pacingWaits = 0;        // the part of gameWaits caused by the frame lead
     uint64_t waitNanoseconds = 0;
     uint64_t executeNanoseconds = 0; // the executor's time in jobs (the render thread's busy time)
+    uint64_t starvedNanoseconds = 0; // the render thread's waits for something to execute
     uint64_t maxLeadSeen = 0;        // the largest number of published, unexecuted frames at any publication
 };
 
@@ -104,6 +105,7 @@ public:
     uint64_t frameNumber() const { return stats_.framesRecorded; }     // the frame being recorded has this number
     uint64_t framesExecuted() const { return executedFrames_.load(std::memory_order_acquire); }
     RenderQueueStats stats() const;
+    uint64_t starvedNanoseconds() const { return starvedNanoseconds_.load(std::memory_order_relaxed); }
     bool threaded() const { return thread_.joinable(); }
     int maxLead() const { return maxLead_; }
     // The thread that executes commands (the game thread when inline).
@@ -111,6 +113,8 @@ public:
     // True on the thread that is executing commands right now: the render thread, or the game thread while it runs the published jobs
     // inline. Code the executor calls back into (a proxy, a shader) uses it to read the executor's state, not the recording one.
     bool onExecutor() const { return threaded() ? std::this_thread::get_id() == executorThread_ : inlineExecuting_; }
+    // `enter` is called on the game thread right before (true) and after (false) it waits for the render thread. Null: nobody asks.
+    static void setWaitObserver(void (*enter)(bool begins)) { waitObserver_.store(enter, std::memory_order_release); }
     // The Windows thread id of the render thread; 0 while the queue runs inline.
     unsigned long nativeThreadId() const { return nativeThreadId_.load(std::memory_order_acquire); }
 
@@ -120,6 +124,9 @@ private:
         ServiceFn service = nullptr;
         void* argument = nullptr;
     };
+
+    struct ObservedWait;
+    static inline std::atomic<void (*)(bool)> waitObserver_{nullptr};
 
     void recordLate();
     void publish(bool endsFrame);
@@ -158,6 +165,7 @@ private:
     std::atomic<uint64_t> executedBuffers_{0};
     std::atomic<uint64_t> executedCommands_{0};
     std::atomic<uint64_t> executeNanoseconds_{0};
+    std::atomic<uint64_t> starvedNanoseconds_{0};
     std::thread::id executorThread_;
     std::atomic<unsigned long> nativeThreadId_{0};
     std::thread thread_;
