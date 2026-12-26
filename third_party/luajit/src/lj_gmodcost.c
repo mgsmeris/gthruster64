@@ -111,8 +111,15 @@ void gmod_cost_enterlua(lua_State *L, int poll)
 /* Back to C code, which may wait alertably: an APC on its way comes first. */
 void gmod_cost_leavelua(void)
 {
+  volatile long *sending = (volatile long *)&gmod_cost_ctl.sending;
+  long s;
   gmod_cost_ctl.inlua = 0;
-  while (gmod_cost_ctl.sending) _mm_pause();
+  while ((s = *sending) != 0) {
+    if (s == GMOD_COST_COMING)
+      _mm_pause();
+    else if (_InterlockedCompareExchange(sending, s+GMOD_COST_LEFTONCE, s) == s)
+      return;
+  }
 }
 
 /* The polls are in the dispatch table only from the moment a sample was noted
@@ -517,7 +524,7 @@ void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site)
   cTValue *frame = base-1;
   int nreal;
   if (site == GMOD_COST_WAIT) {
-    while (gmod_cost_ctl.sending) _mm_pause();
+    gmod_cost_leavelua();
     return;
   }
   if (__readgsdword(0x48) != cost_tid) return;

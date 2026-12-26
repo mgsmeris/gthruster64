@@ -827,6 +827,10 @@ bool OnGameThread() { return __readgsdword(0x48) == g_gameThread; }    // GetCur
 // notes itself where, in a special user APC (Windows 11). lj_gmodapi.h has why that cannot reach it in
 // the engine's code. Older Windows: the timer thread suspends the game thread and looks. That costs the
 // game thread 20 to 30 us each time, so it is done less often.
+//
+// Both take some microseconds before the game thread can be asked, longer than many functions run. So
+// nothing is decided before that: a look at the start would find the functions that follow a C function
+// too seldom.
 constexpr uint32_t IntervalUs = 2000, IntervalSuspendingUs = 8000;
 using QueueUserAPC2Fn = BOOL(WINAPI*)(PAPCFUNC, HANDLE, ULONG_PTR, int);
 constexpr int ApcSpecialWithContext = 0x1 | 0x10000;    // QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | _CALLBACK_DATA_CONTEXT
@@ -835,14 +839,14 @@ bool g_suspend;
 HANDLE g_thread, g_timerStop, g_gameHandle;
 uintptr_t g_stackBase;
 
-// ctx: nullptr when it does not matter where the thread is.
-void NoteTick(const CONTEXT* ctx, uint64_t weight, uint64_t pcWithout = 0)
+// ctx: nullptr when the thread is in a C function or just leaves Lua.
+void NoteTick(const CONTEXT* ctx, uint64_t weight)
 {
     const uint32_t head = gmod_cost_head;
     GmodCostTick& t = gmod_cost_ticks[head % GMOD_COST_TICKS];
     t.time = __rdtsc();
     t.weight = weight;
-    t.pc = ctx ? ctx->Rip : pcWithout;
+    t.pc = ctx ? ctx->Rip : GMOD_COST_LEFT;
     const uintptr_t lo = gmod_cost_mclo, hi = gmod_cost_mchi;
     uint32_t found = 0;
     if (ctx && ctx->Rip - lo >= hi - lo && lo < hi && ctx->Rsp < g_stackBase)
@@ -860,7 +864,8 @@ void NoteTick(const CONTEXT* ctx, uint64_t weight, uint64_t pcWithout = 0)
 void CALLBACK OnApc(ULONG_PTR p)
 {
     auto data = reinterpret_cast<const APC_CALLBACK_DATA*>(p);
-    NoteTick(data->ContextRecord, data->Parameter);
+    // waiting for this APC on the way out of Lua, the stack may still hold addresses of machine code
+    NoteTick(gmod_cost_ctl.inlua ? data->ContextRecord : nullptr, data->Parameter);
     gmod_cost_ask();
     _ReadWriteBarrier();
     gmod_cost_ctl.sending = 0;
@@ -869,13 +874,18 @@ void CALLBACK OnApc(ULONG_PTR p)
 // Only while no APC is on its way.
 void AskForSample(uint64_t weight)
 {
-    if (!gmod_cost_ctl.inlua) return NoteTick(nullptr, weight);
     if (g_queueApc)
     {
-        gmod_cost_ctl.sending = 1;
+        gmod_cost_ctl.sending = GMOD_COST_ASKING;
         FlushProcessWriteBuffers();
-        if (gmod_cost_ctl.inlua && g_queueApc(OnApc, g_gameHandle, static_cast<ULONG_PTR>(weight), ApcSpecialWithContext)) return;
-        NoteTick(nullptr, weight, GMOD_COST_LEFT);
+        auto sending = reinterpret_cast<volatile long*>(&gmod_cost_ctl.sending);
+        for (long seen = *sending; gmod_cost_ctl.inlua; seen = *sending)
+        {
+            if (_InterlockedCompareExchange(sending, GMOD_COST_COMING, seen) != seen) continue;
+            if (g_queueApc(OnApc, g_gameHandle, static_cast<ULONG_PTR>(weight), ApcSpecialWithContext)) return;
+            break;
+        }
+        if (gmod_cost_entry) NoteTick(nullptr, weight);
         _ReadWriteBarrier();
         gmod_cost_ctl.sending = 0;
         return;
@@ -883,12 +893,12 @@ void AskForSample(uint64_t weight)
     CONTEXT ctx;
     ctx.ContextFlags = CONTEXT_CONTROL;
     if (SuspendThread(g_gameHandle) == ~0u) return;
-    // no lock the game thread may hold is needed from here to its resumption
-    if (!gmod_cost_ctl.inlua) NoteTick(nullptr, weight, GMOD_COST_LEFT);
-    else if (GetThreadContext(g_gameHandle, &ctx))
+    // the thread stands still only once its context was read; no lock it may hold is needed until it goes on
+    if (GetThreadContext(g_gameHandle, &ctx) && gmod_cost_entry)
     {
-        NoteTick(&ctx, weight);
-        gmod_cost_ask();
+        const bool inLua = gmod_cost_ctl.inlua;
+        NoteTick(inLua ? &ctx : nullptr, weight);
+        if (inLua) gmod_cost_ask();
     }
     ResumeThread(g_gameHandle);
 }
@@ -916,7 +926,7 @@ DWORD WINAPI TimerThread(void*)
         last = now;
         usual = usual ? usual + (static_cast<int64_t>(passed) - static_cast<int64_t>(usual)) / 64 : passed;
         // a sample after a long pause of this thread does not stand for all of the pause
-        if (gmod_cost_entry) AskForSample(std::min(passed, usual * 4));
+        AskForSample(std::min(passed, usual * 4));
     }
     CloseHandle(timer);
     return 0;

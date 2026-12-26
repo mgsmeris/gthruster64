@@ -168,19 +168,25 @@ LUA_API int gmod_udata_check(lua_State *L);
 ** thread runs Lua or the VM itself, never in a C function of the engine. For
 ** that ctl.inlua is 1 only from a call into Lua or the return of a C function
 ** to it until the next C function or the return to C. The timer sets
-** ctl.sending, makes that visible to all threads (FlushProcessWriteBuffers),
-** and sends only if inlua is still 1. The game thread clears inlua, then waits
-** while sending is set. So either the timer sees the 0 or the game thread waits
-** until the APC has come.
+** ctl.sending to ASKING and makes that visible to all threads
+** (FlushProcessWriteBuffers). From then on the game thread, each time it has
+** cleared inlua, adds LEFTONCE to sending with a locked operation, which makes
+** the cleared inlua visible first. The timer reads sending, then inlua, and if
+** that is 1 changes sending to COMING, which fails if the thread left Lua since,
+** and sends. While it is COMING the game thread waits until the APC has been.
+** So none can arrive while inlua is 0, and nobody waits while the timer prepares.
 */
+#define GMOD_COST_ASKING	1
+#define GMOD_COST_COMING	2
+#define GMOD_COST_LEFTONCE	4
 #define GMOD_COST_TICKS	64
 #define GMOD_COST_RETS	4
 #define GMOD_COST_SCAN	192	/* Stack words searched for a return address into machine code. */
 #define GMOD_COST_ALLOC	0x20000	/* About one sample per so many bytes allocated. */
 #define GMOD_COST_COUNTED 4096	/* Slots for C functions whose calls are counted. */
 
-/* GmodCostTick.pc when the thread left Lua code before it could be asked where
-** it was. The time is taken for machine code if the function has some.
+/* GmodCostTick.pc when the thread is in a C function or about to leave Lua code.
+** For the latter the time is taken for machine code if the function has some.
 */
 #define GMOD_COST_LEFT	1
 
