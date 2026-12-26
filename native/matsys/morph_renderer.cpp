@@ -86,6 +86,7 @@ struct MorphRenderer::Gpu final : MorphGpuResources {
     int id;
     uint32_t revision = 0;
     bool built = false;
+    bool uploaded = false;   // the textures have their contents
     ITexture* delta = nullptr;
     ITexture* sideSpeed = nullptr;
     Material* material = nullptr;
@@ -228,7 +229,7 @@ bool MorphRenderer::ensureGpu(Morph& morph) {
     if (gpu.delta) textures_.services().release(gpu.delta);
     if (gpu.sideSpeed) textures_.services().release(gpu.sideSpeed);
     gpu.delta = gpu.sideSpeed = nullptr;
-    gpu.built = false;
+    gpu.built = gpu.uploaded = false;
 
     // A texture of the same name from an earlier build is gone with the release above; a revision makes a new name.
     const std::string deltaName = texturesName(gpu.id * 1000 + static_cast<int>(morph.revision()), "pos/norm");
@@ -260,6 +261,12 @@ bool MorphRenderer::ensureGpu(Morph& morph) {
 void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> active) {
     if (!ensureGpu(morph)) return;
     Gpu& gpu = static_cast<Gpu&>(*morph.gpu());
+    // A morph drawn in the frame it was made in: without them the model would show its face unflexed for that frame.
+    if (!gpu.uploaded) {
+        textures_.finishUploads(gpu.delta);
+        textures_.finishUploads(gpu.sideSpeed);
+        gpu.uploaded = true;
+    }
     const MorphTextures& data = morph.textures();
 
     int weightX = 0, weightY = 0;
@@ -329,6 +336,10 @@ void MorphRenderer::endPass(MorphList& list, const MorphActiveTargets& active) {
         context_.PopRenderTargetAndViewport();
     }
     restoreState();
+}
+
+void MorphRenderer::prepareMorph(Morph& morph) {
+    if (ensureGpu(morph)) static_cast<Gpu&>(*morph.gpu()).material->Precache();
 }
 
 void MorphRenderer::releaseMorph(Morph& morph) { morph.gpu().reset(); }

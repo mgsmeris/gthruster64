@@ -49,6 +49,8 @@ public:
     ITexture* createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags);
     ITexture* createFromBits(const char* name, const char* group, int width, int height, int mips, int format, const uint8_t* bits,
                              size_t bytes, uint32_t flags);
+    // The next draw has what was uploaded to the texture (TextureSystem::finishUploads).
+    void finishUploads(ITexture* texture);
     // Null when a texture of another kind has the name. When redefinesTexture, only with the render thread idle and the material load
     // jobs paused, as for applyReplacements.
     ITexture* createRenderTarget(const char* name, const char* group, const RenderTargetRequest& request);

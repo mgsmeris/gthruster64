@@ -481,6 +481,25 @@ void TextureSystem::pump() {
     if (!retired_.empty()) freeRetired();
 }
 
+void TextureSystem::finishUploads(Texture& texture) {
+    if (texture.pendingPublications_.load() == 0) return;
+    uint64_t last = 0;
+    const auto isIts = [&](const auto& publication) { return publication.texture == &texture; };
+    {
+        std::lock_guard<std::mutex> lock(publicationMutex_);
+        for (const auto& publication : publications_)
+            if (isIts(publication)) last = std::max(last, publication.fence);
+    }
+    uploader().waitFor(last);
+    std::lock_guard<std::mutex> lock(publicationMutex_);
+    std::erase_if(publications_, [&](const auto& publication) {
+        if (!isIts(publication) || publication.fence > last) return false;
+        texture.publish(publication.firstMip);
+        texture.pendingPublications_.fetch_sub(1);
+        return true;
+    });
+}
+
 void TextureSystem::sweep() {
     // Nearly every frame has nothing to remove, and the list is thousands of textures long.
     if (deadCount_.load(std::memory_order_relaxed) == 0) return;

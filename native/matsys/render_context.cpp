@@ -781,6 +781,10 @@ void RenderContext::DestroyMorph(IMorph* morph) {
     morphs_->DestroyMorph(reinterpret_cast<GmodMorph*>(morph));
 }
 
+void RenderContext::prepareMorph(IMorph& morph) {
+    if (morphs_) morphs_->host().prepareMorph(static_cast<Morph&>(reinterpret_cast<GmodMorph&>(morph)));
+}
+
 void RenderContext::BindMorph(IMorph* morph) {
     if (boundMorph_ != morph) api_.FlushBufferedPrimitives();
     api_.EnableHWMorphing(morph != nullptr);

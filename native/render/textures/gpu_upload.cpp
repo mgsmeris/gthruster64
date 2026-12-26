@@ -138,10 +138,7 @@ uint64_t GpuUploader::flushLocked() {
 }
 
 void GpuUploader::waitFor(uint64_t value) {
-    while (fence_->GetCompletedValue() < value) {
-        if (fence_->GetCompletedValue() == UINT64_MAX) return;   // device removed: nothing will complete
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
+    if (fence_->GetCompletedValue() < value) fence_->SetEventOnCompletion(value, nullptr);   // a removed device completes everything
 }
 
 bool GpuUploader::copyBand(GpuTexture& texture, uint32_t mip, uint32_t slice, ImageFormat sourceFormat, const uint8_t* source,

@@ -73,6 +73,9 @@ public:
     // runs it with the render thread idle and the material system's load jobs paused. The old contents are freed once the GPU
     // frames that may draw with them are done.
     void applyReplacements();
+    // Applies what was uploaded to `texture` so far, before the next frame does it, and waits for the copies that still run. The caller
+    // holds the texture.
+    void finishUploads(Texture& texture);
     // Waits until no chain is running and every upload has been applied (tests, shutdown).
     bool waitForIdle(uint32_t timeoutMs);
 

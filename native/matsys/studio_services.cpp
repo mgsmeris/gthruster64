@@ -534,7 +534,6 @@ void StudioServices::createGeometryOnRenderThread(void* executor, void* argument
         std::memcpy(locked.m_pIndices, geometry->blob.data() + desc.indexOffset, static_cast<size_t>(desc.indexCount) * sizeof(uint16_t));
         mesh->UnlockMesh(static_cast<int>(desc.vertexCount), static_cast<int>(desc.indexCount), locked);
         geometry->mesh = mesh;
-        for (const sr::RangeMorph& range : desc.morphs) geometry->morphs.push_back(sr::createRangeMorph(context, range));
     } else {
         Warn("studio services: a geometry of format %llx has %u bytes per vertex but the shader API lays it out in %d; it is not drawn\n",
              static_cast<unsigned long long>(desc.layout.format), desc.layout.stride, locked.m_ActualVertexSize);
@@ -543,6 +542,13 @@ void StudioServices::createGeometryOnRenderThread(void* executor, void* argument
     }
     geometry->blob = {};
     geometry->resident.store(true, std::memory_order_release);
+    // The load of the model does not wait for its morphs: they are used, and released, on this thread, after this.
+    if (!geometry->mesh) return;
+    for (const sr::RangeMorph& range : desc.morphs) {
+        IMorph* morph = sr::createRangeMorph(context, range);
+        geometry->morphs.push_back(morph);
+        if (morph) context.prepareMorph(*morph);
+    }
 }
 
 void StudioServices::destroyGeometryOnRenderThread(void* executor, void* argument) {

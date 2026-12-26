@@ -109,6 +109,8 @@ public:
     ImmediateContext& immediate() { return immediate_; }
     // The hardware morph manager the morph slots call; without one CreateMorph fails and the others do nothing.
     void setMorphs(MorphManager* morphs) { morphs_ = morphs; }
+    // MorphHost::prepareMorph for a morph of CreateMorph.
+    void prepareMorph(IMorph& morph);
     // A parallel draw run (parallel_draws.h): a worker's context starts its slice with the draw state `from` has there; the
     // render thread's context forgets the dynamic upload it did not make (a worker drew it).
     void copyDrawState(const RenderContext& from);

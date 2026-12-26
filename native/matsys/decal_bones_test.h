@@ -29,7 +29,10 @@ public:
     };
 
     DecalBonesTest(g64ms::IMaterialSystem& system, sr::IStudioRenderGMod& studio, Screen screen, Check check)
-        : system_(system), studio_(studio), screen_(std::move(screen)), check_(std::move(check)) {}
+        : system_(system), studio_(studio), screen_(std::move(screen)), check_(std::move(check)) {
+        plain_ = system_.FindMaterial("models/debug/debugwhite", "Model textures", true, nullptr);
+        plain_->IncrementReferenceCount();
+    }
 
     void run(const std::string& name, sr::ModelFiles& files, sr::StudioHardwareData& hardware) {
         const auto& header = *reinterpret_cast<const sr::MdlHeader*>(files.mdl.data());
@@ -78,8 +81,22 @@ public:
             studio_.DrawModel(&results, info, bones.data(), flexes, delayed, {0, 0, 0}, flexed ? 0 : sr::kDrawNoFlexes);
             return screen_.read();
         };
+        // The first flexed draw of the model, with a material that is loaded already.
+        if (header.numFlexDesc > 0) {
+            studio_.ForcedMaterialOverride(reinterpret_cast<sr::Material*>(plain_), sr::OverrideType::Normal);
+            for (; warmUps_ > 0; --warmUps_) picture(nullptr), screen_.nextFrame();
+            flexed = true;
+            const Picture first = picture(nullptr);
+            screen_.nextFrame();
+            const Picture later = picture(nullptr);
+            flexed = false;
+            const Picture still = picture(nullptr);
+            studio_.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+            const size_t apart = differing(first, later), moved = differing(later, still);
+            check_(apart == 0 && moved > 0, "the first flexed draw of a model has its flexes", name + ": " + std::to_string(apart) + " pixels differ from the next, the flexes change " + std::to_string(moved));
+        }
         flexed = header.numFlexDesc > 0;
-        picture(decals);   // the first use loads the materials and the morphs: our material system has their textures a frame later
+        picture(decals);   // the first use loads the materials: our material system has their textures a frame later
         screen_.nextFrame();
         screen_.look(eye);
         const Picture empty = screen_.read();
@@ -126,6 +143,12 @@ private:
             if (std::abs(a[at + c] - b[at + c]) > 4) return true;
         return false;
     }
+    size_t differing(const Picture& a, const Picture& b) const {
+        size_t count = 0;
+        for (int y = 0; y < screen_.height; ++y)
+            for (int x = 0; x < screen_.width; ++x) count += differs(a, b, x, y);
+        return count;
+    }
     // The model is there or one pixel away: a decal is drawn a little in front of it.
     bool beside(const Picture& plain, const Picture& empty, int x, int y) const {
         for (int v = (std::max)(y - 1, 0); v <= (std::min)(y + 1, screen_.height - 1); ++v)
@@ -138,6 +161,8 @@ private:
     sr::IStudioRenderGMod& studio_;
     Screen screen_;
     Check check_;
+    g64ms::IMaterial* plain_ = nullptr;
+    int warmUps_ = 30;   // frames for the textures of plain_
 };
 
 }   // namespace parity

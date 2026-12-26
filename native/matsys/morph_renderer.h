@@ -28,6 +28,7 @@ public:
     bool drawWeights(int position, Morph& morph, std::span<const MorphWeight> weights, std::span<const int> activeTargets) override;
     void endPass(MorphList& list, const MorphActiveTargets& active) override;
     void setTileConstants(const MorphTileConstants& constants) override;
+    void prepareMorph(Morph& morph) override;
     void releaseMorph(Morph& morph) override;
     void warn(const char* text) override;
 

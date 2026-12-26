@@ -91,6 +91,8 @@ ITexture* TextureStack::createFromBits(const char* name, const char* group, int 
     return texture ? impl_->services->wrap(texture) : nullptr;
 }
 
+void TextureStack::finishUploads(ITexture* texture) { impl_->system->finishUploads(g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture))->texture()); }
+
 static g64tex::RenderTargetDesc descOf(const RenderTargetRequest& request) {
     g64tex::RenderTargetDesc desc;
     desc.width = request.width;

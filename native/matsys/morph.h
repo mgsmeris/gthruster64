@@ -173,6 +173,8 @@ public:
     // Clears the accumulator and draws every morph of the list into its tile, then restores what beginPass saved.
     virtual void endPass(MorphList& list, const MorphActiveTargets& active) = 0;
     virtual void setTileConstants(const MorphTileConstants& constants) = 0;
+    // Makes the render resources of a morph that will be drawn later; the first draw makes them otherwise.
+    virtual void prepareMorph(Morph&) {}
     // The morph is going away or its data changed: its render resources are released.
     virtual void releaseMorph(Morph& morph) = 0;
     virtual void warn(const char* text) = 0;
