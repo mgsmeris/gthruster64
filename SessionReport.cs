@@ -11,14 +11,15 @@ sealed class SessionAnalysis
     public enum Limit { GameThread, RenderThread, Gpu, Limiter, Present, Unknown }
     public static readonly string[] LimitNames = { "game thread", "render thread", "graphics card", "frame limiter", "present / display", "not told apart" };
 
+    public const string Unnamed = "not named by any scope";
     // the order and names of native/session/stages.h
     public static readonly (string Column, string Label)[] Stages =
     {
-        ("unnamed", "not named by any scope"), ("wait_render", "waiting for the render thread"), ("wait_limiter", "frame limiter"), ("network", "network packets"),
+        ("unnamed", Unnamed), ("wait_render", "waiting for the render thread"), ("wait_limiter", "frame limiter"), ("network", "network packets"),
         ("server", "local server"), ("lua_hooks", "Lua hooks and timers"), ("lua_panels", "Lua panels (HUD, menus)"), ("input", "input"), ("entities", "entity simulation"),
         ("bones", "animation (bones)"), ("view_setup", "view setup"), ("world", "world"), ("props", "static props"), ("models", "models"), ("translucents", "translucents"),
         ("particles", "particles"), ("shadows", "shadows"), ("vgui_paint", "interface painting"), ("vgui_think", "interface layout"), ("sound", "sound"),
-        ("materials", "materials"), ("frame_end", "end of frame"), ("files", "files"),
+        ("materials", "materials"), ("frame_end", "frame begin, end, window messages"), ("files", "files"),
     };
     static readonly string[] RenderParts = { "draw", "commit", "pass", "textures", "record", "pipelines" };
     public static readonly string[] LuaKinds = { "hook", "handler", "net message", "timer", "panel", "entity", "other call", "C function", "function", "file", "garbage collector", "compiler" };
@@ -34,7 +35,7 @@ sealed class SessionAnalysis
     // Our Present call blocks inside when it takes longer.
     const double SwapCallBlocksMs = 1.0;
     // Without the limiter's own scope a frame that is mostly unnamed time may be the limiter's.
-    const double UnnamedShare = 0.5;
+    const double MostlyUnnamed = 0.5;
 
     /// <summary>One frame with the render work that belongs to it.</summary>
     public sealed class Frame
@@ -61,6 +62,9 @@ sealed class SessionAnalysis
     public readonly List<LuaTotal> Lua = new();
     public readonly List<Marker> Markers = new();
     public readonly List<(string Name, double Ms)> GpuPasses = new();
+    /// <summary>Functions the game thread was in while no scope was open, by their share of that time.</summary>
+    public readonly List<(string Name, double Share)> UnnamedPlaces = new();
+    public int UnnamedMoments, KnownMoments;
     public readonly double[] LimitShare = new double[LimitNames.Length];
     public double Seconds, PlaySeconds, LoadingSeconds, MenuSeconds, UnfocusedSeconds;
     public double Average, Median, P95, P99, P999, Worst, Low1, Low01;
@@ -79,10 +83,37 @@ sealed class SessionAnalysis
             BuildLua();
             BuildSlowFrames();
             BuildGpuPasses();
+            BuildMoments();
             BuildAdvice();
             BuildOverhead();
         }
         BuildMarkers();
+    }
+
+    // ---- the sources
+
+    /// <summary>Nothing of this source is in the file because something stood in its way: a zero of it is no figure.</summary>
+    public bool Missing(string source) => File.Sources.TryGetValue(source, out var s) && s.State == SessionFile.SourceState.Refused && s.Came == 0;
+    /// <summary>The source a column comes from.</summary>
+    public static string SourceOf(string column, bool present) => present ? "presents" : column switch
+    {
+        "gc_step" or "gc_full" => "collector", "lua_bytes" => "lua_memory", "file_ops" or "file_time" => "files", "net_in" or "net_out" => "network",
+        "entity_updates" => "entity_updates", _ => "stages",
+    };
+    /// <summary>What is not in the file, refused sources first; empty when all of it is.</summary>
+    public List<string> MissingLines()
+    {
+        var lines = new List<string>();
+        if (File.Sources.Count == 0) lines.Add("this file is from before its sources were written down: a zero may be a figure that is missing");
+        foreach (var s in File.Sources.Values.Where(s => s.State == SessionFile.SourceState.Refused))
+            lines.Add(s.Came == 0 ? $"NOT RECORDED  {s.Label}: {s.Reason}" : $"ONLY AT FIRST  {s.Label}: {s.Reason}");
+        double noStages = Play.Count == 0 ? 0 : Play.Count(x => x.Flags.HasFlag(SessionFile.FrameFlags.NoStages)) / (double)Play.Count;
+        if (noStages > 0.001 && !Missing("stages")) lines.Add($"IN PART  stages of the frame: missing in {noStages * 100:F1} % of the frames");
+        long lost = 0;
+        for (int i = 0; i < File.Seconds.Rows; i++) lost += File.Seconds["frames_lost", i];
+        if (lost > 0) lines.Add($"IN PART  {lost} frames were lost: the recorder's thread was held up");
+        foreach (var s in File.Sources.Values.Where(s => s.State == SessionFile.SourceState.Empty)) lines.Add($"nothing came  {s.Label}: {s.Reason}");
+        return lines;
     }
 
     // ---- frames and what limited them
@@ -133,9 +164,9 @@ sealed class SessionAnalysis
     Limit LimitOf(Frame frame)
     {
         var f = File.Frames;
-        if (frame.Flags.HasFlag(SessionFile.FrameFlags.NoStages) || frame.Ms <= 0) return Limit.Unknown;
+        if (frame.Flags.HasFlag(SessionFile.FrameFlags.NoStages) && !frame.Flags.HasFlag(SessionFile.FrameFlags.WaitsKnown) || frame.Ms <= 0) return Limit.Unknown;
         double small = Math.Max(WaitShare * frame.Ms, WaitLeastMs), limiter = f.Ms("wait_limiter", frame.Row), wait = f.Ms("wait_render", frame.Row);
-        if (!frame.Flags.HasFlag(SessionFile.FrameFlags.LimiterSeen) && f.Ms("unnamed", frame.Row) > UnnamedShare * frame.Ms) return Limit.Unknown;
+        if (!frame.Flags.HasFlag(SessionFile.FrameFlags.LimiterSeen) && f.Ms("unnamed", frame.Row) > MostlyUnnamed * frame.Ms) return Limit.Unknown;
         bool presentsItself = frame.Flags.HasFlag(SessionFile.FrameFlags.PresentsItself);
         if (presentsItself && frame.Present >= 0) wait = RenderWaits(frame.Present);
         if (Math.Max(limiter, wait) < small) return Limit.GameThread;
@@ -323,6 +354,20 @@ sealed class SessionAnalysis
             .Select(g => (g.Key, g.Sum(p => p.Ms) / frames)).Where(p => p.Item2 > 0).OrderByDescending(p => p.Item2));
     }
 
+    // ---- the time no scope names
+
+    void BuildMoments()
+    {
+        var play = new HashSet<int>(Play.Select(x => (int)x.EndS));
+        var known = File.Moments.Where(m => m.Stage != SessionFile.UnknownStage && play.Contains((int)(m.Time / SessionFile.MomentsPerSecond))).ToList();
+        var unnamed = known.Where(m => m.Stage == 0).ToList();
+        KnownMoments = known.Count;
+        UnnamedMoments = unnamed.Count;
+        UnnamedPlaces.AddRange(unnamed.GroupBy(m => FrameName(m.Stack)).Select(g => (g.Key, g.Count() / (double)unnamed.Count)).OrderByDescending(p => p.Item2));
+    }
+    /// <summary>The part of the game thread's frame no scope names.</summary>
+    public double UnnamedShare(IReadOnlyCollection<Frame> of) => MeanMs("unnamed", of) / Math.Max(1e-9, of.Average(x => x.Ms));
+
     // ---- what would help most
 
     /// <summary>
@@ -358,7 +403,7 @@ sealed class SessionAnalysis
         const string Measured = "high", Shared = "medium", Sampled = "low";
         foreach (var (column, label) in Stages)
             if (column is not ("wait_render" or "wait_limiter"))
-                Add(label, 0, x => f.Ms(column, x.Row), Measured, column == "unnamed" ? "time measured; what it is only the stacks of slow frames say" : "measured on the game thread in every frame");
+                Add(label, 0, x => f.Ms(column, x.Row), Measured, column == "unnamed" ? "measured; what it is, the stacks taken in it say" : "measured on the game thread in every frame");
         Add("Lua garbage collection", 0, x => f.Ms("gc_step", x.Row) + f.Ms("gc_full", x.Row), Measured, "measured; it is part of the stages it ran in");
         Add("files read on the game thread", 0, x => f.Ms("file_time", x.Row), Measured, "measured; it is part of the stages it ran in");
         foreach (var part in RenderParts)
@@ -469,16 +514,20 @@ static class SessionReport
         var info = a.File.Info;
         t.AppendLine($"Session {Path.GetFileNameWithoutExtension(a.File.Path)}  map {info.GetValueOrDefault("map", "?")}  gThruster64 {info.GetValueOrDefault("version", "?")}{(a.File.Ended ? "" : "  (cut off: the game ended without closing it)")}");
         t.AppendLine($"{a.Seconds / 60:F1} min: play {a.PlaySeconds / 60:F1}, loading {a.LoadingSeconds / 60:F1}, menu open {a.MenuSeconds / 60:F1}, window not in focus {a.UnfocusedSeconds / 60:F1}");
+        foreach (var line in a.MissingLines()) t.AppendLine("  " + line);
         if (a.Play.Count == 0) return t.AppendLine("No frames of play were recorded.").ToString();
         t.AppendLine($"{a.Play.Count} frames of play, {1000 / a.Average:F0} fps on average; 1 % low {a.Low1:F0}, 0.1 % low {a.Low01:F0}");
         t.AppendLine($"frame ms: average {a.Average:F2}  median {a.Median:F2}  p95 {a.P95:F2}  p99 {a.P99:F2}  p99.9 {a.P999:F2}  worst {a.Worst:F1}");
-        t.AppendLine($"recording cost {a.OverheadShare * 100:F2} % of the frame time");
+        t.AppendLine($"recording cost {a.OverheadShare * 100:F2} % of the frame time (scopes, records and stacks; what exact Lua times cost comes on top)");
         t.AppendLine().AppendLine("What limited the frames");
         t.AppendLine("  " + string.Join("   ", Enumerable.Range(0, a.LimitShare.Length).Where(i => a.LimitShare[i] > 0).OrderByDescending(i => a.LimitShare[i])
             .Select(i => $"{SessionAnalysis.LimitNames[i]} {a.LimitShare[i] * 100:F1} %")));
         t.AppendLine().AppendLine($"{"Game thread, ms per frame",-34}{"usual",8}{"slowest 1 %",13}");
-        foreach (var (column, label) in SessionAnalysis.Stages.Where(s => a.MeanMs(s.Column, a.Slowest) >= 0.005 || a.MeanMs(s.Column, a.Play) >= 0.005).OrderByDescending(s => a.MeanMs(s.Column, a.Play)).Take(16))
+        foreach (var (column, label) in SessionAnalysis.Stages.Where(s => a.MeanMs(s.Column, a.Slowest) >= 0.005 || a.MeanMs(s.Column, a.Play) >= 0.005).OrderByDescending(s => a.MeanMs(s.Column, a.Play)).Take(14))
             t.AppendLine($"  {label,-32}{a.MeanMs(column, a.Play),8:F2}{a.MeanMs(column, a.Slowest),13:F2}");
+        t.AppendLine($"  {a.UnnamedShare(a.Play) * 100:F1} % of the frame is in no scope ({a.UnnamedShare(a.Slowest) * 100:F1} % of the slowest)" +
+            (a.UnnamedPlaces.Count == 0 ? "" : $"; the game thread was then in, by {a.UnnamedMoments} stacks:"));
+        foreach (var (name, share) in a.UnnamedPlaces.Take(4)) t.AppendLine($"    {Cut(name, 60),-60}{share * 100,6:F0} %");
         t.AppendLine().AppendLine("What would help most (ms per frame at most, if the part were gone)");
         foreach (var x in a.Advices.Take(12)) t.AppendLine($"  {Cut(x.Name, 60),-60}{x.GainMs,7:F2}  slowest 1 %{x.SlowGainMs,7:F2}  sure: {x.Sure}");
         t.AppendLine().AppendLine($"Slow frames: {a.SlowFrames.Count}");
@@ -506,8 +555,8 @@ static class SessionReport
             ("slow frames per minute", a.SlowFrames.Count / Math.Max(1e-3, a.PlaySeconds / 60), b.SlowFrames.Count / Math.Max(1e-3, b.PlaySeconds / 60), true),
         };
         foreach (var (column, label) in SessionAnalysis.Stages) rows.Add((label + ", ms", a.MeanMs(column, a.Play), b.MeanMs(column, b.Play), true));
-        rows.Add(("graphics card, ms", a.Play.Count == 0 ? 0 : a.Play.Average(x => x.GpuMs), b.Play.Count == 0 ? 0 : b.Play.Average(x => x.GpuMs), true));
-        rows.Add(("render thread's work, ms", a.Play.Count == 0 ? 0 : a.Play.Average(x => x.RenderMs), b.Play.Count == 0 ? 0 : b.Play.Average(x => x.RenderMs), true));
+        if (!a.Missing("gpu_time") && !b.Missing("gpu_time")) rows.Add(("graphics card, ms", a.Play.Count == 0 ? 0 : a.Play.Average(x => x.GpuMs), b.Play.Count == 0 ? 0 : b.Play.Average(x => x.GpuMs), true));
+        if (!a.Missing("presents") && !b.Missing("presents")) rows.Add(("render thread's work, ms", a.Play.Count == 0 ? 0 : a.Play.Average(x => x.RenderMs), b.Play.Count == 0 ? 0 : b.Play.Average(x => x.RenderMs), true));
         return rows;
     }
 
@@ -519,6 +568,8 @@ static class SessionReport
         if (Of(a, "map") != Of(b, "map")) notes.Add($"different maps: {Of(a, "map")} and {Of(b, "map")}");
         else if (Of(a, "server") != Of(b, "server")) notes.Add("different servers");
         double Players(SessionAnalysis x) => x.File.Seconds.Rows == 0 ? 0 : Enumerable.Range(0, x.File.Seconds.Rows).Average(i => (double)x.File.Seconds["players", i]);
+        foreach (var (x, which) in new[] { (a, "A"), (b, "B") })
+            foreach (var s in x.File.Sources.Values.Where(s => s.State == SessionFile.SourceState.Refused)) notes.Add($"{which} has no {s.Label}: {s.Reason}");
         notes.Add($"players in range on average: {Players(a):F0} and {Players(b):F0}");
         foreach (var key in a.File.Info.Keys.Union(b.File.Info.Keys).Where(k => k == "version" || k.StartsWith("option.")).Order())
             if (Of(a, key) != Of(b, key)) notes.Add($"{key}: {Of(a, key)} -> {Of(b, key)}");

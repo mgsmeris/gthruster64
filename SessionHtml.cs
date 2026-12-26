@@ -76,6 +76,9 @@ for (const w of document.querySelectorAll('.wrap')) {
          .Append($"<br>{F(a.Seconds / 60, "F1")} minutes: play {F(a.PlaySeconds / 60, "F1")}, loading {F(a.LoadingSeconds / 60, "F1")}, menu open {F(a.MenuSeconds / 60, "F1")}, window not in focus {F(a.UnfocusedSeconds / 60, "F1")}. Every figure below is of play only.");
         if (!a.File.Ended) b.Append("<br>The file was cut off: the game ended without closing it. All up to the last seconds is here.");
         b.Append("</div>");
+        if (a.MissingLines() is { Count: > 0 } missing)
+            Panel(b, "Missing or empty in this recording", "What was not recorded is no zero: the figures below say so where they need it.", () =>
+                b.Append("<ul>").Append(string.Concat(missing.Select(m => $"<li>{E(m.Replace("  ", ": "))}</li>"))).Append("</ul>"));
         if (a.Play.Count == 0) return Document(Name(a), b.Append("<p>No frames of play were recorded.</p>"));
 
         b.Append("<div class=\"tiles\">");
@@ -97,9 +100,17 @@ for (const w of document.querySelectorAll('.wrap')) {
             b.Append(Legend(("--series-1", "all frames"), ("--series-2", "slowest 1 %")));
             StageTable(b, SessionAnalysis.Stages.Select(s => (s.Label, a.MeanMs(s.Column, a.Play), a.MeanMs(s.Column, a.Slowest))), "all frames", "slowest 1 %");
         });
+        Panel(b, $"Time no scope names: {F(a.UnnamedShare(a.Play) * 100, "F1")} % of the frame, {F(a.UnnamedShare(a.Slowest) * 100, "F1")} % of the slowest 1 %",
+            $"About twenty times a second the game thread's stack is taken. In {a.UnnamedMoments} of {a.KnownMoments} moments of play no scope was open; it was in these functions then.", () =>
+        {
+            const int MostPlaces = 25;
+            b.Append("<table>");
+            foreach (var (name, share) in a.UnnamedPlaces.Take(MostPlaces)) b.Append($"<tr><td>{E(name)}</td><td class=\"n\">{F(share * 100, "F1")} %</td></tr>");
+            b.Append("</table>");
+        });
         Panel(b, "The rest of a frame", "Averages per frame.", () => Counts(b, a));
         Panel(b, $"Slow frames: {a.SlowFrames.Count}", "Frames over twice the running median and over 8 ms, by what took the extra time. The worst are kept with their scopes, stacks and Lua rows.", () => SlowFrames(b, a));
-        if (a.Lua.Count > 0) Panel(b, "Lua", "Own time without what it calls. Rows of different kinds overlap: a hook contains the functions that ran in it. Sampled rows have no exact call count.", () => LuaTables(b, a));
+        if (a.Lua.Count > 0) Panel(b, "Lua", "Own time without what it calls. Rows of different kinds overlap: a hook contains the functions that ran in it. Sampled rows have no exact call count; of very short calls only a part is timed and the rest count as the average of those.", () => LuaTables(b, a));
         if (a.GpuPasses.Count > 0) Panel(b, "Graphics card, by pass", "Milliseconds per frame.", () =>
         {
             b.Append("<table>");
@@ -109,13 +120,16 @@ for (const w of document.querySelectorAll('.wrap')) {
         if (a.Markers.Count > 0) Panel(b, "Markers (F9)", "The five seconds before each.", () => Markers(b, a));
         Panel(b, "Session", "", () =>
         {
-            b.Append($"<p class=\"hint\">Recording cost {F(a.OverheadShare * 100)} % of the frame time on the game thread (measured: {F(double.TryParse(info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0, "F1")} ns per scope, and the time threads were stopped for stacks).</p>");
+            b.Append($"<p class=\"hint\">Recording cost {F(a.OverheadShare * 100)} % of the frame time on the game thread (measured: {F(double.TryParse(info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0, "F1")} ns per scope, and the time threads were stopped for stacks; what exact Lua times cost comes on top).</p>");
             b.Append("<details><summary>Options in use</summary><table>");
             foreach (var (k, v) in info.OrderBy(k => k.Key, StringComparer.Ordinal)) b.Append($"<tr><td>{E(k)}</td><td>{E(v)}</td></tr>");
             b.Append("</table></details>");
         });
         return Document(Name(a), b);
     }
+
+    /// <summary>A figure, or that its source gave none.</summary>
+    static string Of(SessionAnalysis a, string source, double value) => a.Missing(source) ? "not recorded" : F(value);
 
     static void Limits(StringBuilder b, SessionAnalysis a)
     {
@@ -124,9 +138,9 @@ for (const w of document.querySelectorAll('.wrap')) {
         foreach (int i in shown) b.Append($"<i title=\"{SessionAnalysis.LimitNames[i]}: {F(a.LimitShare[i] * 100, "F1")} %\" style=\"flex:{F(a.LimitShare[i], "F4")};background:var({LimitColors[i]})\"></i>");
         b.Append("</div>").Append(Legend(shown.Select(i => (LimitColors[i], $"{SessionAnalysis.LimitNames[i]} {F(a.LimitShare[i] * 100, "F1")} %")).ToArray()));
         b.Append("<table><tr><th>ms per frame</th><th class=\"n\">all frames</th><th class=\"n\">slowest 1 %</th></tr>");
-        void Row(string name, Func<SessionAnalysis.Frame, double> value) =>
-            b.Append($"<tr><td>{name}</td><td class=\"n\">{F(a.Play.Average(value))}</td><td class=\"n\">{F(a.Slowest.Average(value))}</td></tr>");
-        Row("frame", x => x.Ms); Row("game thread's work", a.GameMs); Row("render thread's work", x => x.RenderMs); Row("graphics card", x => x.GpuMs);
+        void Row(string name, Func<SessionAnalysis.Frame, double> value, string source = "") =>
+            b.Append($"<tr><td>{name}</td><td class=\"n\">{Of(a, source, a.Play.Average(value))}</td><td class=\"n\">{Of(a, source, a.Slowest.Average(value))}</td></tr>");
+        Row("frame", x => x.Ms); Row("game thread's work", a.GameMs); Row("render thread's work", x => x.RenderMs, "presents"); Row("graphics card", x => x.GpuMs, "gpu_time");
         b.Append("</table>");
     }
 
@@ -218,8 +232,9 @@ for (const w of document.querySelectorAll('.wrap')) {
         b.Append("<table><tr><th></th><th class=\"n\">all frames</th><th class=\"n\">slowest 1 %</th></tr>");
         foreach (var (label, column, scale, present) in CountRows)
         {
-            double Of(List<SessionAnalysis.Frame> frames) => (present ? a.PresentMean(column, frames) : a.Mean(column, frames)) / scale;
-            b.Append($"<tr><td>{E(label)}</td><td class=\"n\">{F(Of(a.Play))}</td><td class=\"n\">{F(Of(a.Slowest))}</td></tr>");
+            string Mean(List<SessionAnalysis.Frame> frames) =>
+                Of(a, SessionAnalysis.SourceOf(column, present), (present ? a.PresentMean(column, frames) : a.Mean(column, frames)) / scale);
+            b.Append($"<tr><td>{E(label)}</td><td class=\"n\">{Mean(a.Play)}</td><td class=\"n\">{Mean(a.Slowest)}</td></tr>");
         }
         b.Append("</table>");
     }

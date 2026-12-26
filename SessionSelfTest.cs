@@ -56,7 +56,7 @@ static class SessionSelfTest
     static uint T(double ms) => (uint)Math.Round(ms * SessionFile.TimeUnitsPerMs);
 
     /// <summary>Equal frames: what the game thread waits, and the render frame beside each.</summary>
-    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, uint slowRow = uint.MaxValue)
+    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, (string Name, byte State, string Reason)[] sources = null)
     {
         var w = new Writer();
         w.Block(1, s => s.Write(Encoding.UTF8.GetBytes("map=gm_made_up\nversion=test\n")));
@@ -72,6 +72,12 @@ static class SessionSelfTest
         }
         w.Table(1, new[] { "number", "end", "flags", "frame", "unnamed", "wait_render", "wait_limiter", "lua_hooks" }, rows);
         w.Table(2, new[] { "end", "queue_frame", "number", "gpu_present", "gpu", "wall", "gpu_wait", "draw" }, presents);
+        if (sources != null) w.Block(13, s =>
+        {
+            Writer.U32(s, 0);
+            s.WriteByte((byte)sources.Length);
+            foreach (var x in sources) { Writer.Text(s, x.Name); Writer.Text(s, "label of " + x.Name); s.WriteByte(x.State); Writer.U32(s, x.State == 1 ? 9u : 0u); Writer.Text(s, x.Reason); }
+        });
         w.Block(12, _ => { });
         return new SessionAnalysis(SessionFile.Read(w.Bytes, "made-up.g64s"));
     }
@@ -89,6 +95,15 @@ static class SessionSelfTest
         Check(AllLimitedBy(Uniform(1000, 10, 0.1, 5, 6, 3, Usual), SessionAnalysis.Limit.Limiter), "the frame limiter's wait is the longest: the limiter limits");
         Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 4, 9.5, Usual | SessionFile.FrameFlags.NoStages), SessionAnalysis.Limit.Unknown), "without stages nothing is claimed");
         Check(AllLimitedBy(Uniform(1000, 10, 0, 0, 0, 3, SessionFile.FrameFlags.QueueKnown, unnamed: 8), SessionAnalysis.Limit.Unknown), "mostly unnamed time without the limiter's own scope: nothing is claimed");
+        Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 4, 9.5, Usual | SessionFile.FrameFlags.NoStages | SessionFile.FrameFlags.WaitsKnown), SessionAnalysis.Limit.Gpu),
+            "without stages, but with the two waits measured apart, the limit is told");
+        var partly = Uniform(1000, 10, 3, 0, 4, 0, Usual, sources: new[] { ("stages", (byte)1, ""), ("gpu_time", (byte)3, "no timestamps"), ("network", (byte)2, "a local game") });
+        var partlyText = SessionReport.Text(partly);
+        Check(partlyText.Contains("NOT RECORDED  label of gpu_time: no timestamps") && partlyText.Contains("nothing came  label of network: a local game") &&
+            partlyText.IndexOf("NOT RECORDED") < partlyText.IndexOf("What limited"), "missing sources are at the top of the report, with the reason");
+        Check(SessionHtml.Page(partly).Contains("graphics card</td><td class=\"n\">not recorded"), "a missing figure is no zero on the page");
+        Check(SessionReport.CompareNotes(game, partly).Any(n => n.StartsWith("B has no label of gpu_time")) && !SessionReport.CompareText(game, partly).Contains("graphics card, ms"),
+            "nor in a comparison");
         var loading = Uniform(1000, 10, 0, 0, 0, 3, Usual | SessionFile.FrameFlags.Loading);
         Check(loading.Play.Count == 0 && Near(loading.LoadingSeconds, 10) && SessionReport.Text(loading).Contains("No frames of play"), "loading is not play");
         Check(Near(game.Average, 10) && Near(game.Low1, 100) && Near(game.PlaySeconds, 10), "average, lows and time");
@@ -118,6 +133,7 @@ static class SessionSelfTest
         double stages = SessionAnalysis.Stages.Sum(s => a.MeanMs(s.Column, a.Play));
         Check(Near(stages, a.Average), "the stages add up to the frame", $"{stages:F3} of {a.Average:F3} ms");
         Check(a.SlowFrames.Count == 1 && a.SlowFrames[0].Data.Scopes.Count == 3, "its slow frame and scopes", a.Causes.Count > 0 ? a.Causes[0].Name : "none");
+        Check(a.File.Sources.Count > 10 && a.File.Sources["gpu_passes"].State == SessionFile.SourceState.Refused && a.Missing("gpu_passes") && !a.Missing("stages"), "its sources");
         Check(a.Markers.Count == 6 && a.Markers.All(m => m.Before.Count > 0), "its markers", $"{a.Markers.Count}");
         Check(a.Lua.Any(l => l.Row.Name == "HUDPaint" && l.Row.Counted), "its Lua rows");
         var text = SessionReport.Text(a);

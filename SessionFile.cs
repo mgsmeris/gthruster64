@@ -16,7 +16,7 @@ sealed class SessionFile
     [Flags]
     public enum FrameFlags : uint
     {
-        Loading = 1, MenuOpen = 2, Unfocused = 4, NoStages = 8, LimiterSeen = 16, PresentsItself = 32, Slow = 64, QueueKnown = 128,
+        Loading = 1, MenuOpen = 2, Unfocused = 4, NoStages = 8, LimiterSeen = 16, PresentsItself = 32, Slow = 64, QueueKnown = 128, WaitsKnown = 256,
         NotPlay = Loading | MenuOpen | Unfocused,
     }
 
@@ -63,6 +63,13 @@ sealed class SessionFile
     public sealed record Event(uint Time, EventKind Kind, string Text);
     public sealed record GpuPasses(uint Time, uint Frames, List<(string Name, double Ms)> Passes);
 
+    /// <summary>native/session/sources.h: refused: something stood in its way, and Came is what came before that; empty: nothing did, and nothing came.</summary>
+    public enum SourceState : byte { Working = 1, Empty = 2, Refused = 3 }
+    public sealed record Source(string Label, SourceState State, uint Came, string Reason);
+    public const byte UnknownStage = 0xFF;
+    /// <summary>What the game thread was in at a moment chosen at random.</summary>
+    public readonly record struct Moment(uint Time, byte Stage, string Scope, uint Stack);
+
     public string Path = "";
     public DateTime StartedUtc;
     /// <summary>Closed by the game; false: cut off, or still being written.</summary>
@@ -76,12 +83,15 @@ sealed class SessionFile
     public readonly List<SlowFrame> SlowFrames = new();
     public readonly List<Event> Events = new();
     public readonly List<GpuPasses> Gpu = new();
+    /// <summary>By name, as they were at the end of the file. Empty in files from before there were any.</summary>
+    public readonly Dictionary<string, Source> Sources = new();
+    public readonly List<Moment> Moments = new();
     readonly Dictionary<uint, string> names = new();
 
     const uint FileMagic = 0x53343647, BlockMagic = 0x42343647, Version = 1;
     const int FileHeaderSize = 16, BlockHeaderSize = 20, MaxBlock = 256 << 20;
     const ushort FlagCompressed = 1;
-    enum BlockType : ushort { Info = 1, Columns, Rows, Names, Stacks, Modules, LuaRows, LuaSecond, SlowFrame, Event, GpuPasses, End }
+    enum BlockType : ushort { Info = 1, Columns, Rows, Names, Stacks, Modules, LuaRows, LuaSecond, SlowFrame, Event, GpuPasses, End, Sources, Moments }
 
     public static SessionFile Read(string path)
     {
@@ -188,6 +198,17 @@ sealed class SessionFile
                 break;
             }
             case BlockType.End: Ended = true; break;
+            case BlockType.Sources:
+                p.U32();
+                for (int n = p.U8(); n > 0; n--)
+                {
+                    var name = p.Text();
+                    Sources[name] = new Source(p.Text(), (SourceState)p.U8(), p.U32(), p.Text());
+                }
+                break;
+            case BlockType.Moments:
+                while (!p.AtEnd) Moments.Add(new Moment(p.U32(), p.U8(), Name(p.U32()), p.U32()));
+                break;
         }
     }
 
