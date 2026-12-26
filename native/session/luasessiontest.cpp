@@ -6,6 +6,7 @@
 #include <intrin.h>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include "../luacost.h"
 #include "../luavm.h"
@@ -21,16 +22,18 @@ static void Check(bool ok, const char* what)
 static double g_ticksPerMs;
 static lua_State* g_client;
 static uint32_t g_luaRowsSeen;
+static bool g_oneSlow;
 static lua_State* StateOf(luacost::Realm realm) { return realm == luacost::Realm::Client ? g_client : nullptr; }
 
 static void Logged(const char* fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
-    printf("        log: ");
-    vprintf(fmt, args);
-    printf("\n");
+    char line[512];
+    vsnprintf(line, sizeof line, fmt, args);
     va_end(args);
+    printf("        log: %s\n", line);
+    g_oneSlow |= strstr(line, " 1500 frames recorded, 1 of them slow") || strstr(line, " 1499 frames recorded, 1 of them slow");
 }
 
 static const char Script[] = R"(
@@ -74,30 +77,34 @@ int wmain(int argc, wchar_t** argv)
     s.log = Logged;
     session::RecorderPtr recorder = session::StartRecorder(s);
 
+    // Every frame but one is recorded as FrameMs long, however long it really took: when other programs held the test up inside a Lua
+    // call, that frame was slow by the script as well. The clock that makes runs ahead of the real one.
     constexpr uint32_t Frames = 1500, Slow = 1200;
+    constexpr double FrameMs = 8;
     bool ran = true;
-    uint64_t last = __rdtsc();
+    uint64_t now = __rdtsc();
     for (uint32_t n = 1; n <= Frames; n++)
     {
         const uint64_t before = __rdtsc();
         ran &= CallFrame(n == Slow);
         const uint64_t inLua = __rdtsc() - before;
-        Sleep(1);
-        const uint64_t now = __rdtsc();
+        if (n % 4 == 0) Sleep(1);       // the recorder's worker sets the limits meanwhile
+        const uint64_t frame = uint64_t(FrameMs * g_ticksPerMs) + (n == Slow ? inLua : 0);
+        now += frame;
         session::EndOfFrame(*recorder, n, now);
         session::StageTimes t{};
         t.number = n;
-        t.ticks[size_t(session::Stage::LuaHooks)] = int64_t(inLua);
-        t.ticks[size_t(session::Stage::Unnamed)] = int64_t(now - last - inLua);
+        t.ticks[size_t(session::Stage::LuaHooks)] = int64_t(n == Slow ? inLua : 0);
+        t.ticks[size_t(session::Stage::Unnamed)] = int64_t(FrameMs * g_ticksPerMs);
         t.scopes = 1;
         session::TreeOfFrame(*recorder, t);
-        last = now;
     }
     Check(ran, "every frame's script ran");
     Check(g_luaRowsSeen > 0, "the slow frame had Lua rows");
     recorder.reset();
     luacost::Stop();
     lua_close(g_client);
+    Check(g_oneSlow, "one frame was slow, however busy the computer is");
 
     WIN32_FIND_DATAW found;
     const HANDLE find = FindFirstFileW((s.folder + L"*-rp_lua.g64s").c_str(), &found);

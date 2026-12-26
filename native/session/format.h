@@ -45,6 +45,8 @@ inline uint32_t Checksum(const void* data, size_t size)     // FNV-1a
     return h;
 }
 
+constexpr uint8_t UnknownStage = 0xFF;          // of a moment: the profiler's scopes were not recorded then
+
 // Strings in payloads: u16 length, then UTF-8 bytes.
 enum class BlockType : uint16_t
 {
@@ -59,7 +61,9 @@ enum class BlockType : uint16_t
     SlowFrame = 9,  // see SlowFrameHeader
     Event = 10,     // u32 time, u8 EventKind, string text
     GpuPasses = 11, // u32 time, u32 frames, u16 count, {u32 name, u32 time per frame}: sampled frames since the block before
-    End = 12        // empty: the session was closed, not cut off
+    End = 12,       // empty: the session was closed, not cut off
+    Sources = 13,   // u32 time, u8 count, {string name, string label, u8 SourceState, u32 what came, string reason}: the last one counts
+    Moments = 14    // {u32 time, u8 stage, u32 name, u32 stack}: what the game thread was in at moments chosen at random during play
 };
 
 enum class EventKind : uint8_t
@@ -86,7 +90,8 @@ enum : uint32_t
     LimiterSeen = 16,       // the limiter's wait has a scope of its own (engine_frame)
     PresentsItself = 32,    // no render thread: the game thread presents
     Slow = 64,              // has a SlowFrame block
-    QueueKnown = 128        // queue_frame counts: our material system draws
+    QueueKnown = 128,       // queue_frame counts: our material system draws
+    WaitsKnown = 256        // with NoStages: the two waits are measured all the same, and unnamed is the rest of the frame
 };
 enum Cell : size_t
 {

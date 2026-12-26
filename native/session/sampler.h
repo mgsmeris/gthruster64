@@ -1,5 +1,8 @@
 // Stacks of the threads a frame is made by, taken while a frame runs long (session/recorder.h). The thread that takes them sleeps
 // until a frame is older than usual, so in a game that runs evenly it wakes about once a frame and stops nobody.
+//
+// About twenty times a second, at moments that have nothing to do with the frames, it also takes one stack of the game thread: over a
+// session these tell what the time is that no scope names.
 #pragma once
 #include <windows.h>
 #include <tlhelp32.h>
@@ -52,6 +55,15 @@ struct SampledFrame
     SampledStack stack[MaxStacks];
 };
 
+// The game thread at a moment chosen at random.
+struct SampledMoment
+{
+    static constexpr int MaxDepth = 16;
+    uint64_t time;
+    uint32_t depth;
+    uint64_t address[MaxDepth];
+};
+
 class StackSampler
 {
 public:
@@ -93,10 +105,13 @@ public:
 
     FrameClock clock;
     Ring<SampledFrame, 16> frames;
+    Ring<SampledMoment, 256> moments;
+    Ring<uint64_t, 256> momentTimes;                                    // the same moments, for whoever knows the scopes
     std::atomic<uint64_t> samplesTaken{ 0 }, suspendedTicks{ 0 };       // in all
 
 private:
     static constexpr double PeriodMs = 2, LongestSampledMs = 500, IdleMs = 50;
+    static constexpr double LeastMomentMs = 25, MostMomentMs = 75;      // between two moments
     static constexpr ULONGLONG LookForThreadsMs = 10000;                // draw workers start after the map is up
 
     struct Watched
@@ -110,10 +125,11 @@ private:
         SetThreadDescription(GetCurrentThread(), L"g64 stack sampler");
         uint32_t sampled = 0;           // the frame `stacks_` is of
         double waitMs = IdleMs;
-        while (Sleep(waitMs))
+        while (Sleep((std::min)(waitMs, UntilMomentMs())))
         {
             waitMs = IdleMs;
             const uint64_t sampleFrom = sampleFrom_.load(std::memory_order_relaxed);
+            if (__rdtsc() >= momentAt_) TakeMoment(sampleFrom != NoLimit);
             uint32_t number;
             uint64_t start;
             if (!clock.Read(number, start)) { waitMs = PeriodMs; continue; }
@@ -148,6 +164,26 @@ private:
         SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
         const HANDLE waits[] = { stop_, timer_ };
         return WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0;
+    }
+
+    double UntilMomentMs() const
+    {
+        const uint64_t now = __rdtsc();
+        return now >= momentAt_ ? 0 : double(momentAt_ - now) / ticksPerMs_;
+    }
+    void TakeMoment(bool playing)
+    {
+        random_ ^= random_ << 13; random_ ^= random_ >> 7; random_ ^= random_ << 17;        // xorshift64
+        momentAt_ = __rdtsc() + uint64_t((LeastMomentMs + (MostMomentMs - LeastMomentMs) * double(random_ % 1024) / 1024) * ticksPerMs_);
+        const auto game = std::find_if(watched_.begin(), watched_.end(), [](const Watched& w) { return w.kind == ThreadKind::Game; });
+        if (!playing || game == watched_.end()) return;
+        SampledMoment m;
+        m.time = __rdtsc();
+        momentTimes.Push(m.time);       // before the stack is read: the game thread's notes go on, and are not read twice
+        m.depth = uint32_t(stackOf_(game->handle, m.address, SampledMoment::MaxDepth));
+        suspendedTicks.fetch_add(__rdtsc() - m.time, std::memory_order_relaxed);
+        samplesTaken.fetch_add(1, std::memory_order_relaxed);
+        moments.Push(m);
     }
 
     void SampleAll()
@@ -240,6 +276,7 @@ private:
     // the sampler's own
     longframe::ThreadStacks stacks_[size_t(ThreadKind::Count)];
     uint64_t frameTicks_ = 0, frameStart_ = 0;
+    uint64_t momentAt_ = 0, random_ = 0x9E3779B97F4A7C15ull;
     std::vector<Watched> watched_;
     DWORD lastGame_ = 0, lastRender_ = 0;
     ULONGLONG lookedAt_ = 0;

@@ -10,6 +10,7 @@
 
 #include "game_files.h"
 #include "../gamesdk/console_interface.h"
+#include "../render/frame_records.h"
 #include "gmod/imaterialsystem.h"
 #include "lightmaps.h"
 #include "material_rebuild.h"
@@ -38,6 +39,9 @@ class MaterialSystem final : public IMaterialSystemInternal,
 public:
     static MaterialSystem& instance();
 
+    // `part` is called on the game thread right before (true) and after (false) the material system's parts of a frame. Null: nobody asks.
+    static void setPartObserver(void (*part)(G64GamePart part, bool begins)) { partObserver_.store(part, std::memory_order_release); }
+
     // The factory the shader API sees for the pieces only the material system can serve (IShaderUtil, the file system).
     void* shaderApiClientInterface(const char* name, int* returnCode);
 
@@ -58,6 +62,8 @@ public:
 #include "system_internal_slots.inc"
 
 private:
+    struct ObservedPart;
+    static inline std::atomic<void (*)(G64GamePart, bool)> partObserver_{nullptr};
     friend class SystemConsole;
     MaterialSystem();
     ~MaterialSystem();

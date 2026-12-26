@@ -6,6 +6,9 @@
 #pragma once
 #include <cstdint>
 
+// The parts of a frame on the game thread that belong to the renderer.
+enum class G64GamePart : uint32_t { RenderWait, BeginFrame, EndFrame, Swap, Count };
+
 // Totals the shader API keeps on the presenting thread, in ProfNow ticks (sa12/proftime.h) where they are times.
 struct G64PresentTotals {
     uint64_t draw, commit, pass, textures, record, pipelines, present;   // the draw path's stages (Renderer::Prof)
@@ -50,8 +53,9 @@ struct G64GpuPasses {
 };
 
 extern "C" {
-// Any one thread. enterWait is called on the game thread right before (true) and after (false) it waits for the render thread.
-using G64RenderRecordFramesFn = void (*)(bool on, void (*enterWait)(bool begins));
+// Any one thread. `part` is called on the game thread right before (true) and after (false) each of those parts; a wait can lie inside
+// another one.
+using G64RenderRecordFramesFn = void (*)(bool on, void (*part)(G64GamePart part, bool begins));
 // The recorder's worker. Returns the records written to `out`, oldest first; `dropped`: all that found the ring full so far.
 using G64RenderTakeFramesFn = uint32_t (*)(G64PresentRecord* out, uint32_t capacity, uint64_t* dropped);
 // The recorder's worker. False while there is nothing newer than the last call.

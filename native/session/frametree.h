@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "../vprofrec.h"
+#include "format.h"
 #include "recorder.h"
 #include "stages.h"
 
@@ -42,6 +43,18 @@ inline StageTimes StagesOf(uint32_t number, uint64_t ticks, const vprofrec::Node
         t.counted[s->counted] += s->calls;
     }
     return t;
+}
+
+// vprofrec::Observer::scopeAt: a scope of no stage of its own goes by the nearest one around it that was named.
+struct OpenScope
+{
+    const char* name;
+    uint8_t stage;
+};
+inline OpenScope OpenScopeOf(const vprofrec::Node* open)
+{
+    if (!open) return { "", UnknownStage };
+    return { open->name, open->parent ? open->stage : uint8_t(Stage::Unnamed) };
 }
 
 // The frame's scopes of at least a thousandth of it, each after the one around it. Returns how many.

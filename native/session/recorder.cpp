@@ -23,6 +23,7 @@ namespace session
 namespace
 {
 constexpr DWORD WorkerPeriodMs = 100, WriteEveryMs = 1000, FlushEveryMs = 2000;
+constexpr double SourcesAfterMs = 10000;    // the sources are looked at when a session begins, then after so much time and so much play
 constexpr double PartsWaitMs = 500;         // how long a frame waits for its stages, a slow one for its scopes and stacks
 // A frame is slow when it takes over SlowFactor times the median of the last MedianFrames frames of play and over SlowMs.
 constexpr double SlowFactor = 2, SlowMs = 8, SampleFactor = 1.5, SampleMs = 4;
@@ -62,6 +63,12 @@ struct SlowLua
     uint32_t number;
     uint32_t count;
     luacost::Row rows[MaxRowsOfFrame];
+};
+struct MomentScope
+{
+    uint64_t moment;
+    const char* name;
+    uint8_t stage;
 };
 // The game thread fills it when it is Free, the worker empties it when it is Full.
 struct LuaSnapshot
@@ -113,7 +120,8 @@ public:
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         hurry_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!stop_ || !hurry_) return false;
-        if (set_.stackOf && !sampler_.Start(set_.stackOf, set_.ticksPerMs)) set_.log("session: no stacks of slow frames (error %lu)", GetLastError());
+        if (!set_.stackOf) Refuse(Source::Stacks, "nothing can read a thread's stack here");
+        else if (!sampler_.Start(set_.stackOf, set_.ticksPerMs)) Refuse(Source::Stacks, "the sampler's thread or timer could not be made");
         worker_ = CreateThread(nullptr, 0, [](void* self) -> DWORD { static_cast<Recorder*>(self)->Work(); return 0; }, this, 0, nullptr);
         return worker_ != nullptr;
     }
@@ -183,14 +191,26 @@ public:
         slowScopes_.Commit();
     }
 
+    uint64_t NextMoment()
+    {
+        const uint64_t* const next = sampler_.momentTimes.Front();
+        if (!next) return ~0ull;
+        const uint64_t moment = *next;
+        sampler_.momentTimes.Pop();
+        return moment;
+    }
+    void ScopeAt(uint64_t moment, const char* name, uint8_t stage) { momentScopes_.Push({ moment, name, stage }); }
+
     // ---- any thread
 
+    void Refuse(Source source, const char* reason) { refused_[size_t(source)].store(reason, std::memory_order_release); }
     void SetRenderer(const RenderSource& source)
     {
         renderSource_ = source;
         rendererKnown_.store(true, std::memory_order_release);
     }
     void HurryUp() { if (hurry_) SetEvent(hurry_); }
+    uint64_t StoppedTicks() const { return sampler_.suspendedTicks.load(std::memory_order_relaxed); }
     bool Recording() const { return recording_.load(std::memory_order_relaxed); }
 
     void FinishAtExit()
@@ -264,6 +284,10 @@ private:
         std::vector<double> worst;              // a heap, the least of the worst first
         uint64_t samplesBefore = 0, suspendedBefore = 0, workerBefore = 0;
         std::string addressHash;
+        uint64_t came[SourceCount] = {};        // from each source
+        double playedMs = 0;
+        bool sourcesAfterTime = false, sourcesAfterPlay = false;        // looked at again
+        SourceState sources[SourceCount] = {};
     };
 
     void Work()
@@ -284,6 +308,7 @@ private:
             if (hurried || now - wroteAt_ >= WriteEveryMs)
             {
                 wroteAt_ = now;
+                LookAtSourcesAgain();
                 WriteOut();
             }
             if (hurried || now - flushedAt_ >= FlushEveryMs)
@@ -337,6 +362,60 @@ private:
             LuaSecond(*snapshot_);
             snapshot_->state.store(LuaSnapshot::Free, std::memory_order_release);
         }
+        TakeMoments(false);
+    }
+
+    // ---- the sources
+
+    void Came(Source source, uint64_t count = 1) { s_.came[size_t(source)] += count; }
+    void LookAtSources(bool logAll, bool log)
+    {
+        Payload p;
+        p.Add(Moment(__rdtsc())).Add(uint8_t(SourceCount));
+        for (size_t i = 0; i < SourceCount; i++)
+        {
+            const SourceText& text = TextOf(Source(i));
+            const char* const refused = refused_[i].load(std::memory_order_acquire);
+            // a source refused later on may have worked until then: what came of it stands beside the reason
+            const SourceState state = refused ? SourceState::Refused : s_.came[i] ? SourceState::Working : SourceState::Empty;
+            const char* const reason = refused ? refused : s_.came[i] ? "" : text.whyEmpty;
+            p.Text(text.name).Text(text.label).Add(uint8_t(state)).Add(uint32_t((std::min)(s_.came[i], uint64_t(UINT32_MAX)))).Text(reason);
+            if (log && (logAll || state != s_.sources[i]))
+                set_.log("session: source %s: %s%s%s", text.label, NameOf(state), *reason ? ": " : "", !refused && !s_.came[i] && !s_.frames ? "nothing yet" : reason);
+            s_.sources[i] = state;
+        }
+        blocks_.push_back({ BlockType::Sources, std::move(p) });
+    }
+    void LookAtSourcesAgain()
+    {
+        if (!file_.IsOpen()) return;
+        const bool time = !s_.sourcesAfterTime && double(int64_t(lastFrame_.time - s_.start)) >= SourcesAfterMs * set_.ticksPerMs;
+        const bool play = !s_.sourcesAfterPlay && s_.playedMs >= SourcesAfterMs;
+        if (!time && !play) return;
+        s_.sourcesAfterTime |= time;
+        s_.sourcesAfterPlay |= play;
+        LookAtSources(time, true);
+    }
+
+    // ---- the game thread at moments chosen at random
+
+    void TakeMoments(bool last)
+    {
+        while (const SampledMoment* m = sampler_.moments.Front())
+        {
+            const MomentScope* scope = momentScopes_.Front();
+            while (scope && scope->moment < m->time) { momentScopes_.Pop(); scope = momentScopes_.Front(); }
+            if (scope && scope->moment != m->time) scope = nullptr;
+            const bool late = double(int64_t(__rdtsc() - m->time)) > PartsWaitMs * set_.ticksPerMs;
+            if (!scope && !late && !last) return;
+            if (file_.IsOpen() && m->depth && m->time > s_.start)
+            {
+                Came(Source::Stacks);
+                newMoments_.Add(Moment(m->time)).Add(scope ? scope->stage : UnknownStage).Add(NameAt(scope ? scope->name : nullptr, false)).Add(StackNumber(m->address, m->depth));
+            }
+            if (scope) momentScopes_.Pop();
+            sampler_.moments.Pop();
+        }
     }
 
     void FrameEnded(const GameFrame& f, const StageTimes* stages)
@@ -377,6 +456,9 @@ private:
         row[second::Npcs] = at.s.npcs;
         row[second::Props] = at.s.props;
         for (size_t axis = 0; axis < 3; axis++) row[second::X + axis] = uint32_t(at.s.place[axis]);
+        Came(Source::TickRate, at.s.tickRate != 0);
+        Came(Source::EntityCounts, at.s.entities != 0);
+        Came(Source::Place, at.s.place[0] || at.s.place[1] || at.s.place[2]);
         row[second::LuaHeapKb] = uint32_t((std::min)(at.s.luaHeapBytes / 1024, uint64_t(UINT32_MAX)));
         const uint64_t framesLost = frames_.Lost(), samples = sampler_.samplesTaken.load(std::memory_order_relaxed),
                        suspended = sampler_.suspendedTicks.load(std::memory_order_relaxed);
@@ -415,10 +497,18 @@ private:
             row[frame::PropDraws] = stages->counted[size_t(Counted::PropDraws)];
             row[frame::ParticleDraws] = stages->counted[size_t(Counted::ParticleDraws)];
             row[frame::BoneSetups] = stages->counted[size_t(Counted::BoneSetups)];
-            if (stages->ticks[size_t(Stage::Limiter)] > 0) limiterSeen_ = true;
+            Came(Source::Stages);
         }
-        else flags |= frame::NoStages;
-        if (limiterSeen_) flags |= frame::LimiterSeen;
+        else
+        {
+            flags |= frame::NoStages;
+            const uint64_t render = now.waitedForRender - before.waitedForRender, limiter = now.waitedForLimiter - before.waitedForLimiter;
+            if (now.queueKnown && now.limiterKnown) flags |= frame::WaitsKnown;
+            row[frame::FirstStage + size_t(Stage::RenderWait)] = Units(render);
+            row[frame::FirstStage + size_t(Stage::Limiter)] = Units(limiter);
+            row[frame::FirstStage + size_t(Stage::Unnamed)] = Units(ticks > render + limiter ? ticks - render - limiter : 0);
+        }
+        if (now.limiterKnown) flags |= frame::LimiterSeen;
         row[frame::GcStep] = Units(now.gcStep - before.gcStep);
         row[frame::GcFull] = Units(now.gcFull - before.gcFull);
         row[frame::GcMark] = Units(now.gcMark - before.gcMark);
@@ -435,11 +525,19 @@ private:
         row[frame::QueueFrame] = uint32_t(now.queueFrames);
         row[frame::Own] = Units(f.ownTicks);
         s_.frames++;
+        Came(Source::RenderWait, row[frame::FirstStage + size_t(Stage::RenderWait)] != 0);
+        Came(Source::LimiterWait, row[frame::FirstStage + size_t(Stage::Limiter)] != 0);
+        Came(Source::Network, row[frame::NetIn]);
+        Came(Source::EntityUpdates, row[frame::EntityPackets]);
+        Came(Source::LuaMemory, row[frame::LuaBytes]);
+        Came(Source::Collector, (row[frame::GcStep] | row[frame::GcFull]) != 0);
+        Came(Source::FileReads, row[frame::FileOps]);
 
         const bool play = !(flags & (frame::Loading | frame::MenuOpen | frame::Unfocused)) && !f.interrupted;
         if (play)
         {
             const double ms = double(ticks) / set_.ticksPerMs;
+            s_.playedMs += ms;
             const double median = Median();
             if (median > 0 && ms > SlowMs && ms > SlowFactor * median)
             {
@@ -690,6 +788,7 @@ private:
             if (cells.calls || cells.inclusive || cells.bytes) changed.push_back({ &r, cells });
         }
         if (!file_.IsOpen() || changed.empty()) return;
+        Came(Source::LuaRows, changed.size());
         std::sort(changed.begin(), changed.end(), [](const Changed& a, const Changed& b) { return a.cells.exclusive > b.cells.exclusive; });
 
         std::vector<std::pair<uint32_t, LuaCells>> rows;
@@ -737,6 +836,8 @@ private:
             {
                 const G64PresentRecord& r = taken[i];
                 if (r.end <= s_.start) continue;
+                Came(Source::Presents);
+                Came(Source::GpuTime, r.gpuNs != 0);
                 uint32_t* const row = presents_.Next();
                 row[present::End] = Moment(r.end);
                 row[present::QueueFrame] = uint32_t(r.queueFrame);
@@ -767,6 +868,7 @@ private:
             for (uint32_t i = 0; i < now.count; i++)
                 p.Add(NameAt(now.names[i], false)).Add(Clamp32((now.ms[i] - gpuBefore_.ms[i]) / frames * TimeUnitsPerMs));
             blocks_.push_back({ BlockType::GpuPasses, std::move(p) });
+            Came(Source::GpuPasses);
         }
         gpuBefore_ = now;
     }
@@ -819,16 +921,18 @@ private:
         s_.samplesBefore = sampler_.samplesTaken.load(std::memory_order_relaxed);
         s_.suspendedBefore = sampler_.suspendedTicks.load(std::memory_order_relaxed);
         s_.workerBefore = workerTicks_;
-        limiterSeen_ = false;
         modulesDue_ = true;
         modulesAt_ = 0;
         luaBefore_.assign(luacost::MaxRows, LuaBefore{});
         luaGeneration_ = 0;
         recentCount_ = 0;
         median_ = 0;
-        for (Payload* p : { &newNames_, &newStacks_, &newLuaRows_ }) p->Clear();
+        for (Payload* p : { &newNames_, &newStacks_, &newLuaRows_, &newMoments_ }) p->Clear();
         blocks_.clear();
         slow_.clear();
+        // nothing comes from these two until a key is pressed or a menu opened: they work unless they were refused
+        Came(Source::MarkerKey);
+        Came(Source::MenuState);
         WriteColumns(Table::Frames, frame::Cells, FrameColumn);
         WriteColumns(Table::Presents, present::Cells, PresentColumn);
         WriteColumns(Table::Seconds, second::Cells, SecondColumn);
@@ -837,6 +941,7 @@ private:
         WriteInfo(set_.info + "map=" + safe + "\n" + own);
         recording_.store(true, std::memory_order_relaxed);
         set_.log("session: recording to sessions\\%s", Narrow(path.substr(set_.folder.size())).c_str());
+        LookAtSources(true, true);
     }
 
     // Definitions first, then what refers to them.
@@ -854,6 +959,7 @@ private:
         write(BlockType::Names, newNames_);
         write(BlockType::Stacks, newStacks_);
         write(BlockType::LuaRows, newLuaRows_);
+        write(BlockType::Moments, newMoments_);
         const std::pair<Table, RowBuffer*> tables[] = { { Table::Frames, &rows_ }, { Table::Presents, &presents_ }, { Table::Seconds, &seconds_ } };
         for (const auto& [table, rows] : tables)
         {
@@ -878,6 +984,8 @@ private:
     {
         if (!file_.IsOpen()) return;
         WriteSlowFrames(true);
+        TakeMoments(true);
+        LookAtSources(false, false);
         WriteOut();
         file_.Write(BlockType::End, Payload(), false);
         file_.Flush();
@@ -917,13 +1025,15 @@ private:
     Ring<SlowScopes, 16> slowScopes_;
     Ring<SlowLua, 16> slowLua_;
     Ring<uint64_t, 64> marks_;
+    Ring<MomentScope, 256> momentScopes_;
+    std::atomic<const char*> refused_[SourceCount] = {};
     const std::unique_ptr<LuaSnapshot> snapshot_ = std::make_unique<LuaSnapshot>();
 
     // The worker's own.
     double scopeNs_ = 0;
     ULONGLONG wroteAt_ = 0, flushedAt_ = 0, modulesAt_ = 0;
     uint64_t workerTicks_ = 0, framesLostBefore_ = 0, presentsLost_ = 0;
-    bool unfocused_ = false, limiterSeen_ = false, openFailed_ = false, exiting_ = false, modulesDue_ = false;
+    bool unfocused_ = false, openFailed_ = false, exiting_ = false, modulesDue_ = false;
     GameFrame lastFrame_{};
     std::deque<SlowFrame> slow_;
     std::vector<std::unique_ptr<SlowScopes>> scopesOf_;
@@ -939,7 +1049,7 @@ private:
     Session s_;
     SessionFile file_;
     RowBuffer rows_{ frame::Cells }, presents_{ present::Cells }, seconds_{ second::Cells };
-    Payload newNames_, newStacks_, newLuaRows_;
+    Payload newNames_, newStacks_, newLuaRows_, newMoments_;
     std::vector<Block> blocks_;
 };
 
@@ -954,9 +1064,13 @@ void EndOfFrame(Recorder& r, uint32_t number, uint64_t time) { r.EndOfFrame(numb
 void TreeOfFrame(Recorder& r, const StageTimes& times) { r.Tree(times); }
 uint64_t SlowFromTicks(const Recorder& r) { return r.SlowFrom(); }
 void ScopesOfFrame(Recorder& r, uint32_t number, const ScopeTime* scopes, size_t count) { r.Scopes(number, scopes, count); }
+void Refuse(Recorder& r, Source source, const char* reason) { r.Refuse(source, reason); }
+uint64_t NextMoment(Recorder& r) { return r.NextMoment(); }
+void ScopeAt(Recorder& r, uint64_t moment, const char* name, uint8_t stage) { r.ScopeAt(moment, name, stage); }
 void SetRenderer(Recorder& r, const RenderSource& source) { r.SetRenderer(source); }
 void Mark(Recorder& r) { r.Mark(); }
 void HurryUp(Recorder& r) { r.HurryUp(); }
+uint64_t StoppedTicks(const Recorder& r) { return r.StoppedTicks(); }
 bool Recording(const Recorder& r) { return r.Recording(); }
 void FinishAtExit(Recorder& r) { r.FinishAtExit(); }
 }

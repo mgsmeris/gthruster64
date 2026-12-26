@@ -11,6 +11,19 @@
 extern "C" void PcallPre(lua_State* L);   // gthruster64_dll.cpp: game-thread work
 
 static std::atomic<bool> g_pre{true};
+static std::atomic<void (*)(bool begins)> g_callObserver{nullptr};
+
+// One call of the engine into Lua, told to whoever records (NewVmObserveCalls).
+struct ObservedCall
+{
+    ObservedCall() : observer_(g_callObserver.load(std::memory_order_acquire)) { if (observer_) observer_(true); }
+    ~ObservedCall() { if (observer_) observer_(false); }
+    ObservedCall(const ObservedCall&) = delete;
+    ObservedCall& operator=(const ObservedCall&) = delete;
+
+private:
+    void (*const observer_)(bool begins);
+};
 
 // lua_shared's lua_pcall export lands here under the new VM: the game-thread hook that
 // the stock VM gets through a patched first instruction (PcallEntry, thunk.asm).
@@ -24,6 +37,7 @@ static int NewVmPcall(lua_State* L, int nargs, int nresults, int errfunc)
 static int CostPcall(lua_State* L, int nargs, int nresults, int errfunc)
 {
     if (g_pre.load(std::memory_order_relaxed)) PcallPre(L);
+    const ObservedCall observed;
     return luacost::Pcall(L, nargs, nresults, errfunc, _AddressOfReturnAddress());
 }
 static void RouteForCost(bool on)
@@ -43,6 +57,7 @@ extern "C" bool NewVmArm(void (*report)(bool ok, const char* why), char* why, si
     return luavm::ArmOnLoad(report, why, n);
 }
 
+extern "C" void NewVmObserveCalls(void (*observer)(bool begins)) { g_callObserver.store(observer, std::memory_order_release); }
 extern "C" bool NewVmOn() { return luavm::g_on; }
 extern "C" bool NewVmElsewhere(HMODULE lua) { return luavm::SwappedElsewhere(lua); }
 extern "C" void NewVmPcallHook(bool on) { g_pre = on; }

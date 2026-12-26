@@ -34,6 +34,14 @@ constexpr size_t CountedCount = size_t(Counted::Count);
 // The scopes this recorder opens itself (vprofrec::OwnEnter): they have no counterpart in the engine.
 inline constexpr char ScopeRenderWait[] = "wait for the render thread";
 inline constexpr char ScopeLimiter[] = "frame limiter";
+inline constexpr char ScopeFrameStart[] = "engine's start of a frame";
+inline constexpr char ScopeFrameJobs[] = "wait for the frame's jobs";
+inline constexpr char ScopeBetweenFrames[] = "between two frames (window messages)";
+inline constexpr char ScopeBeginFrame[] = "material system: begin of a frame";
+inline constexpr char ScopeEndFrame[] = "material system: end of a frame";
+inline constexpr char ScopeSwap[] = "material system: hand over to the render thread";
+inline constexpr char ScopeEntityUpdates[] = "entity updates";
+inline constexpr char ScopeLuaCall[] = "Lua call";           // one the engine has no scope of its own around
 
 struct ScopeKind
 {
@@ -54,8 +62,16 @@ inline constexpr Pattern Patterns[] = {
     { ScopeRenderWait, Stage::RenderWait },
     { ScopeLimiter, Stage::Limiter },
     { "Mat_ThreadedEndframe", Stage::RenderWait },
+    { ScopeFrameStart, Stage::FrameEnd },
+    { ScopeFrameJobs, Stage::FrameEnd },
+    { ScopeBetweenFrames, Stage::FrameEnd },
+    { ScopeBeginFrame, Stage::FrameEnd },
+    { ScopeEndFrame, Stage::FrameEnd },
+    { ScopeSwap, Stage::FrameEnd },
+    { ScopeEntityUpdates, Stage::Network },
 
     { "CLuaInterface::CallFunctionProtected", Stage::LuaHooks, Counted::LuaCalls },
+    { ScopeLuaCall, Stage::LuaHooks, Counted::LuaCalls },
     { "CLuaInterface::*", Stage::LuaHooks },
     { "CLuaGamemode::*", Stage::LuaHooks },
     { "Timer::Cycle", Stage::LuaHooks },

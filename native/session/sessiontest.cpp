@@ -8,6 +8,9 @@
 //  5. privacy: an address, SteamIDs and the user's name, which are all in the test's data, are not in the file
 //  6. the folder's limit, the log's rotation
 //  7. what the recorder costs the game thread per frame
+//  8. sources: one that is refused or empty is named with its reason, and the others go on without it
+//  9. moments chosen at random are given the scope that was open then
+// 10. the marker key: seen, and the message that carries it reaches the window unchanged
 // The file of step 3 stays in the folder as known.g64s for gthruster64.exe selftest-session.
 #include <windows.h>
 #include <array>
@@ -16,11 +19,13 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 #include "../logrotate.h"
 #include "../vprofrec.h"
 #include "file.h"
 #include "frametree.h"
+#include "markerkey.h"
 #include "recorder.h"
 #include "ring.h"
 
@@ -125,6 +130,10 @@ struct ReadFile_
     std::string everything;                                             // all payloads, unpacked
     std::string texts;                                                  // the same without the tables' cells
     std::vector<session::SlowFrameHeader> slow;
+    struct SourceSeen { session::SourceState state; uint32_t came; std::string reason; };
+    std::map<std::string, SourceSeen> sources;                          // the last block's
+    struct MomentSeen { uint32_t time; uint8_t stage; uint32_t name, stack; };
+    std::vector<MomentSeen> moments;
     bool ended = false;
 
     uint32_t Cell(int table, size_t row, const char* column) const
@@ -199,6 +208,34 @@ static ReadFile_ Parse(const std::string& file)
             memcpy(&slow, p, sizeof slow);
             out.slow.push_back(slow);
         }
+        else if (h.type == uint16_t(session::BlockType::Sources))
+        {
+            size_t c = 5;
+            const auto text = [&]
+            {
+                uint16_t length;
+                memcpy(&length, p + c, 2);
+                c += size_t(2) + length;
+                return payload.substr(c - length, length);
+            };
+            for (int left = p[4]; left; left--)
+            {
+                const std::string name = text();
+                text();
+                ReadFile_::SourceSeen seen{ session::SourceState(p[c]), 0, "" };
+                memcpy(&seen.came, p + c + 1, 4);
+                c += 5;
+                seen.reason = text();
+                out.sources[name] = seen;
+            }
+        }
+        else if (h.type == uint16_t(session::BlockType::Moments))
+            for (size_t c = 0; c + 13 <= payload.size(); c += 13)
+            {
+                ReadFile_::MomentSeen m;
+                memcpy(&m.time, p + c, 4); m.stage = p[c + 4]; memcpy(&m.name, p + c + 5, 4); memcpy(&m.stack, p + c + 9, 4);
+                out.moments.push_back(m);
+            }
         else if (h.type == uint16_t(session::BlockType::End)) out.ended = true;
     }
     CloseDecompressor(unpack);
@@ -351,6 +388,7 @@ static void TestKnownFrames(const std::wstring& folder)
     g_game = {};
     const session::RecorderPtr r = session::StartRecorder(TestSettings(folder));
     session::SetRenderer(*r, { TakePresents, nullptr });
+    session::Refuse(*r, session::Source::GpuPasses, "the test's renderer has none");
     PlayKnownFrames(*r);
     Sleep(1500);        // the worker writes once a second
     const std::vector<std::wstring> files = Sessions(folder);
@@ -382,6 +420,15 @@ static void TestKnownFrames(const std::wstring& folder)
     Check(f.slow.size() == 1 && f.slow[0].number == KnownSlow && f.slow[0].scopes == 3 && f.slow[0].luaRows == 3, "the one slow frame has its scopes and Lua rows",
           std::to_string(f.slow.size()) + " slow");
     Check(f.blocks.at(int(session::BlockType::LuaSecond)) >= 1 && f.blocks.at(int(session::BlockType::Event)) >= 7, "Lua seconds, markers and state changes");
+
+    using session::SourceState;
+    const auto source = [&](const char* name) { const auto at = f.sources.find(name); return at == f.sources.end() ? ReadFile_::SourceSeen{} : at->second; };
+    Check(f.sources.size() == session::SourceCount && f.blocks.at(int(session::BlockType::Sources)) >= 3, "the sources are looked at when the session begins, later and at its end");
+    Check(source("stages").state == SourceState::Working && source("stages").came == KnownFrames && source("presents").state == SourceState::Working &&
+          source("gpu_time").state == SourceState::Working && source("lua_rows").state == SourceState::Working && source("network").state == SourceState::Working,
+          "a source that worked says so, and how much came");
+    Check(source("gpu_passes").state == SourceState::Refused && source("gpu_passes").reason == "the test's renderer has none" && source("wait_limiter").state == SourceState::Empty &&
+          !source("wait_limiter").reason.empty() && source("stacks").state == SourceState::Refused, "a refused and an empty one say why");
 
     size_t before = 0;
     bool growing = true;
@@ -482,6 +529,121 @@ static void TestFolderAndLogs(const std::wstring& folder)
           !Exists(logrotate::Older(log, 10)), "after 13 starts there are ten logs, the newest first");
 }
 
+// ---- 8
+
+// The profiler, the renderer and Lua give nothing: what is left is recorded, with the waits measured apart and the rest unnamed.
+static void TestMissingSources(const std::wstring& folder)
+{
+    g_game = {};
+    session::Settings s = TestSettings(folder);
+    s.lua = {};
+    const session::RecorderPtr r = session::StartRecorder(s);
+    session::Refuse(*r, session::Source::Stages, "tier0 is another one");
+    session::Refuse(*r, session::Source::LuaRows, "no new VM");
+    session::Refuse(*r, session::Source::Presents, "another renderer");
+    g_game.state = session::PlayState::Playing;
+    g_game.map = "gm_missing";
+    g_game.totals.queueKnown = g_game.totals.limiterKnown = true;
+    constexpr uint32_t Frames = 200;
+    const auto ticks = [](double ms) { return uint64_t(ms * TicksPerMs()); };
+    uint64_t time = __rdtsc() - ticks(Frames * 10 + 1000);      // long over: nobody waits for their stages
+    for (uint32_t n = 1; n <= Frames; n++)
+    {
+        time += ticks(10);
+        g_game.totals.waitedForRender += ticks(3);
+        g_game.totals.waitedForLimiter += ticks(2);
+        g_game.totals.netIn += 500;
+        session::EndOfFrame(*r, n, time);
+    }
+    Sleep(1300);
+    ReadFile_ f;
+    for (const std::wstring& name : Sessions(folder)) if (name.find(L"gm_missing") != std::wstring::npos) f = Parse(Contents(folder + name));
+    constexpr uint32_t Flags = session::frame::NoStages | session::frame::WaitsKnown | session::frame::LimiterSeen;
+    const bool there = f.rows.count(1) && f.rows.at(1).size() == Frames - 1;
+    Check(there && (f.Cell(1, 50, "flags") & Flags) == Flags && std::abs(int(f.Cell(1, 50, "wait_render")) - 30000) < 5 && std::abs(int(f.Cell(1, 50, "wait_limiter")) - 20000) < 5 &&
+          std::abs(int(f.Cell(1, 50, "unnamed")) - 50000) < 5 && f.Cell(1, 50, "net_in") == 500, "without the profiler, the renderer and Lua the rest is recorded all the same");
+    bool told = false;
+    for (const std::string& line : g_logged) told |= line.find("source stages of the frame (engine profiler): refused: tier0 is another one") != std::string::npos;
+    Check(told, "the log says which source is missing and why");
+}
+
+// ---- 9
+
+static session::Recorder* g_asked;
+static void TestMoments(const std::wstring& folder)
+{
+    g_game = {};
+    session::Settings s = TestSettings(folder);
+    s.stackOf = StackOfThread;
+    const session::RecorderPtr r = session::StartRecorder(s);
+    g_asked = r.get();
+    g_game.state = session::PlayState::Playing;
+    g_game.map = "gm_moments";
+
+    // the profiler's notes and its worker, without tier0 around them
+    using namespace vprofrec;
+    g_observer = { session::ClassifyScope, [](uint32_t number, uint64_t ticks, const Node* last) { session::TreeOfFrame(*g_asked, session::StagesOf(number, ticks, last)); }, nullptr,
+                   [] { return session::NextMoment(*g_asked); },
+                   [](uint64_t moment, const Node* open) { const auto scope = session::OpenScopeOf(open); session::ScopeAt(*g_asked, moment, scope.name, scope.stage); } };
+    Check(!StartWorker(TicksPerMs()), "the profiler's worker starts without tier0");
+    g_w.own = 1;
+
+    constexpr uint32_t Frames = 1000;
+    for (uint32_t n = 1; n <= Frames + 1; n++)      // of 4 ms: a quarter in the sound's scope, a quarter in a Lua call, a half without one
+    {
+        if (n > Frames) g_game.state = session::PlayState::Menu;        // the session ends with the last frame
+        OwnEnter("_Host_RunFrame_Sound"); SpinFor(1); OwnExit();
+        SpinFor(2);
+        OwnEnter(session::ScopeLuaCall); SpinFor(1); OwnExit();
+        const uint64_t now = __rdtsc();
+        g_w.ring[g_w.at++ & (RingSize - 1)] = now | WordFrame;
+        Publish();
+        session::EndOfFrame(*r, n, now);
+    }
+    Sleep(1800);
+    StopWorker();
+    g_observer = {};
+
+    ReadFile_ f;
+    for (const std::wstring& name : Sessions(folder)) if (name.find(L"gm_moments") != std::wstring::npos) f = Parse(Contents(folder + name));
+    std::map<uint8_t, int> of;
+    for (const auto& m : f.moments) of[m.stage]++;
+    const int all = int(f.moments.size()), sound = of[uint8_t(session::Stage::Sound)], lua = of[uint8_t(session::Stage::LuaHooks)], unnamed = of[uint8_t(session::Stage::Unnamed)];
+    char detail[120];
+    snprintf(detail, sizeof detail, "%d moments: sound %d, Lua %d, unnamed %d, not known %d", all, sound, lua, unnamed, of[session::UnknownStage]);
+    constexpr int UnknownAtMost = 2;            // one the session's end came upon, one the test's thread lost its processor in
+    // of so few the shares are off by up to four times the root of their number
+    const auto fits = [&](int got, double share) { return std::abs(got - share * all) <= 4 * std::sqrt(all * share * (1 - share)) + 1; };
+    Check(all >= 40 && fits(sound, 0.25) && fits(lua, 0.25) && fits(unnamed, 0.5) && of[session::UnknownStage] <= UnknownAtMost, "moments fall into the scopes by the scopes' time", detail);
+    Check(f.sources["stacks"].state == session::SourceState::Working, "their stacks could be taken");
+}
+
+// ---- 10
+
+static int g_marks;
+static bool g_recording;
+static void TestMarkerKey()
+{
+    // Windows calls the hook for real input only, not for posted messages: the test calls it as Windows does
+    constexpr LPARAM Repeat = 1, Scan = LPARAM(0x43) << 16, Held = LPARAM(1) << 30, Up = LPARAM(3) << 30;
+    const auto press = [&]
+    {
+        LRESULT kept = 0;
+        for (const auto& [code, key, state] : { std::tuple<int, WPARAM, LPARAM>{ HC_NOREMOVE, VK_F9, Repeat | Scan }, { HC_ACTION, VK_F9, Repeat | Scan }, { HC_ACTION, VK_F9, Repeat | Scan | Held },
+                                                { HC_ACTION, VK_F9, Repeat | Scan | Up }, { HC_ACTION, 'W', Repeat } })
+            kept |= session::MarkerKey::OnKey(code, key, state);
+        return kept;
+    };
+    const bool installed = session::MarkerKey::Install([] { return g_recording; }, [] { g_marks++; });
+    LRESULT kept = press();
+    const int marksIdle = g_marks;
+    g_recording = true;
+    kept |= press();
+    session::MarkerKey::Remove();
+    Check(installed && !marksIdle && g_marks == 1, "F9 marks once per press, and only while a session is recorded", std::to_string(g_marks) + " marks");
+    Check(!kept, "no key message is kept from the game");
+}
+
 // ---- 7
 
 static void TestCost(const std::wstring& folder)
@@ -506,17 +668,14 @@ static void TestCost(const std::wstring& folder)
         worst = (std::max)(worst, took);
         if (n % 100 == 0) Sleep(1);
     }
-    // the profiler's records, the larger part: the code of vprofrec::Enter and Exit without the engine around it
+    // the profiler's notes, the larger part: the code of vprofrec::Enter and Exit without the engine around it
     constexpr int Scopes = 1000000;
-    vprofrec::g_w.ring = static_cast<uint64_t*>(VirtualAlloc(nullptr, vprofrec::RingSize * 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    vprofrec::g_w.limit = ~0ull;
+    vprofrec::StartWorker(TicksPerMs());
     vprofrec::g_w.own = 1;
-    vprofrec::g_worker = GetCurrentThread();
-    vprofrec::g_ownThread = __readgsdword(0x48);
     const uint64_t begun = __rdtsc();
     for (int i = 0; i < Scopes; i++) { vprofrec::OwnEnter("scope"); vprofrec::OwnExit(); }
     const double scopeNs = double(__rdtsc() - begun) / TicksPerMs() * 1e6 / Scopes;
-    vprofrec::g_worker = nullptr;
+    vprofrec::StopWorker();
 
     constexpr double ScopesPerFrame = 900;      // of a busy map (30 s summaries of recorded games)
     const double tapUs = double(spent) / TicksPerMs() * 1000 / Frames, scopesUs = ScopesPerFrame * scopeNs / 1000;
@@ -586,6 +745,9 @@ int wmain(int argc, wchar_t** argv)
     TestSlowFrame(folder);
     TestFolderAndLogs(folder);
     TestCost(folder);
+    TestMissingSources(folder);
+    TestMoments(folder);
+    TestMarkerKey();
     for (const std::string& line : g_logged) printf("        log: %s\n", line.c_str());
     printf(g_failed ? "FAIL (%d)\n" : "PASS\n", g_failed);
     return g_failed ? 1 : 0;

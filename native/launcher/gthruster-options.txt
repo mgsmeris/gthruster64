@@ -91,7 +91,7 @@ model_refresh=0
 # the engine profiler, which the hitch report reads, records with our own code instead of tier0's
 fast_profiler=1
 # every stay on a map or server is recorded for the performance report: sessions\*.g64s, up to 1 GB, the oldest deleted first; the report beside
-# it is written when the game ends. F9 marks a moment that felt bad. No player names, IDs, chat or server address, and nothing is sent anywhere
+# it is written when the game ends. F9 marks a moment that felt bad (the game still gets the key). No player names, IDs, chat or server address, and nothing is sent anywhere
 session_recording=1
 shaderapi_d3d12=0
 # with shaderapi_d3d12: constant buffers reused while unchanged; passes without a pixel shader (WriteZ, DepthWrite) drawn depth-only

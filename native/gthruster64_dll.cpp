@@ -1301,7 +1301,9 @@ static bool Wanted();
 static bool Records();
 static void Start();
 static void Stop();
+static void StagesRefused(const char* why);
 static void FrameWithoutScopes();
+static void FrameWithoutProfiler();
 static void NoteLuaHeap(lua_State* L);
 static void HurryUp();
 static void FinishAtExit();
@@ -1340,7 +1342,8 @@ static bool VprofResolve()
 }
 
 // Option fast_profiler=1 (vprofrec.h): our own recording behind tier0's profiler entry points.
-// Game thread, with the profiler off: nothing is inside those functions.
+// Game thread. With the profiler off nothing is inside those functions. With it on for somebody else, the game thread is not inside
+// them here, and other threads leave them at once (they are not the profiler's target); from the next outermost scope on both record.
 static void InstallVprofRec()
 {
     if (!OptionOn("fast_profiler") && !sessionmodule::Wanted()) return;
@@ -1349,6 +1352,7 @@ static void InstallVprofRec()
     if (!mem) mem = AllocNear(reinterpret_cast<unsigned char*>(t0), vprofrec::StubSize);
     if (g_tscMs == 0) g_tscMs = CalibrateTsc();
     const char* why = mem ? vprofrec::Install(t0, mem, g_tscMs) : "no memory near the module";
+    sessionmodule::StagesRefused(why);
     if (why) { Log("vprof: recorded by the engine (%s)", why); return; }
     g_vpRec = true;
     g_vp.root = vprofrec::Root; g_vp.child = vprofrec::Child; g_vp.sibling = vprofrec::Sibling;
@@ -1399,10 +1403,15 @@ static void VprofReportGuarded(double rootMs, int frames)
 
 static void VprofStart()
 {
-    static bool reading = false;   // on already (started by someone else): only read it
-    if (g_vpStarted || reading || !VprofResolve()) return;
-    if (g_vp.enabled(g_vp.prof)) { reading = true; Log("vprof: already on (someone else started it), reading only"); }
-    else { sessionmodule::Start(); InstallVprofRec(); vprofrec::g_w.own = 1; g_vp.start(g_vp.prof); g_vpStarted = true; }
+    if (g_vpStarted) return;
+    sessionmodule::Start();
+    if (!VprofResolve()) { sessionmodule::StagesRefused("tier0.dll has no profiler we know"); return; }
+    if (g_vp.enabled(g_vp.prof)) Log("vprof: already on (someone else started it): recorded alongside");
+    // the profiler counts who has it on: it stays on for us when the other one stops, and the other way round
+    InstallVprofRec();
+    vprofrec::g_w.own = 1;
+    g_vp.start(g_vp.prof);
+    g_vpStarted = true;
     g_vpFrames = g_vp.frames(g_vp.prof);
     // Baseline of every node: the profile keeps totals from before (an earlier instance's
     // session, or time spent while someone else had it on), which the first report would
@@ -1741,7 +1750,7 @@ static bool GameWindowInFront()
 
 static void HitchCheck()
 {
-    if (!g_vp.prof || !g_vpStarted) return;
+    if (!g_vp.prof || !g_vpStarted) { sessionmodule::FrameWithoutProfiler(); return; }
     static int lastFrame = -1;
     int frame = g_vp.frames(g_vp.prof);
     if (frame == lastFrame) return;
@@ -4232,123 +4241,7 @@ struct HangStack
     DWORD64 rip[24] = {};
 };
 
-struct StackCopy
-{
-    static constexpr size_t MaxWords = 32 * 1024;   // 256 KB from the stack pointer up: far more than the frames a report keeps
-    CONTEXT context;
-    DWORD64 base;     // the address words[0] was read from
-    size_t count;     // words copied
-    DWORD64 words[MaxWords];
-};
-
-// Threads inside a guarded unwind: a fault there is expected and caught, so the fault logger leaves it alone.
-static std::atomic<DWORD> g_unwinders[4];
-
-static int EnterUnwind()
-{
-    const DWORD id = GetCurrentThreadId();
-    for (int i = 0; i < int(std::size(g_unwinders)); i++)
-    {
-        DWORD none = 0;
-        if (g_unwinders[i].compare_exchange_strong(none, id)) return i;
-    }
-    return -1;
-}
-
-static void LeaveUnwind(int slot)
-{
-    if (slot >= 0) g_unwinders[slot].store(0);
-}
-
-static bool InUnwind()
-{
-    const DWORD id = GetCurrentThreadId();
-    for (const std::atomic<DWORD>& unwinder : g_unwinders)
-        if (unwinder.load() == id) return true;
-    return false;
-}
-
-// The return addresses from `ctx` outwards, innermost first, reading stack memory only from `low` up to `high`. A frame that
-// lies outside them ends the walk; so does a fault while a frame is read (one that reaches past `high`), which is caught here.
-static int UnwindWithin(CONTEXT& ctx, DWORD64 low, DWORD64 high, DWORD64* out, int capacity)
-{
-    int count = 0;
-    const int slot = EnterUnwind();
-    __try
-    {
-        while (count < capacity && ctx.Rip)
-        {
-            out[count++] = ctx.Rip;
-            if (ctx.Rsp < low || ctx.Rsp + 8 > high) break;
-            DWORD64 imageBase = 0;
-            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
-            if (!fn)
-            {
-                ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);   // a leaf: the return address is on top of the stack
-                ctx.Rsp += 8;
-            }
-            else
-            {
-                void* handlerData = nullptr;
-                DWORD64 establisher = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx, &handlerData, &establisher, nullptr);
-            }
-        }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    LeaveUnwind(slot);
-    return count;
-}
-
-// The committed, readable memory around `address`, as the range a stack walk may read. False when there is none.
-static bool ReadableRange(DWORD64 address, DWORD64& low, DWORD64& high)
-{
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return false;
-    low = reinterpret_cast<DWORD64>(mbi.BaseAddress);
-    high = low + mbi.RegionSize;
-    return true;
-}
-
-// For a thread that is suspended: its registers and its stack from the stack pointer up. The committed part of a stack ends
-// at the stack's base, so the region the stack pointer is in is what there is to copy.
-static bool CopySuspendedStack(HANDLE thread, StackCopy& copy)
-{
-    copy.count = 0;
-    copy.context.ContextFlags = CONTEXT_FULL;
-    if (!GetThreadContext(thread, &copy.context)) return false;
-    const DWORD64 top = copy.context.Rsp & ~DWORD64(7);
-    DWORD64 low = 0, high = 0;
-    if (!ReadableRange(top, low, high)) return false;
-    copy.base = top;
-    copy.count = (std::min)(size_t((high - top) / 8), StackCopy::MaxWords);
-    memcpy(copy.words, reinterpret_cast<const void*>(top), copy.count * 8);
-    return true;
-}
-
-// Unwinds a copy made by CopySuspendedStack. Every value in the copy that points into the copied part of the stack is moved
-// to point into the copy (saved stack and frame pointers), and so are the registers, so the walk reads the copy and never the
-// thread's stack, which is in use again.
-static int UnwindStackCopy(StackCopy& copy, DWORD64* out, int capacity)
-{
-    const DWORD64 first = copy.base, last = copy.base + copy.count * 8;
-    const DWORD64 mine = reinterpret_cast<DWORD64>(copy.words);
-    auto moved = [&](DWORD64 value) { return value >= first && value < last ? value - first + mine : value; };
-    for (size_t i = 0; i < copy.count; i++) copy.words[i] = moved(copy.words[i]);
-    CONTEXT& ctx = copy.context;
-    for (DWORD64* reg : { &ctx.Rsp, &ctx.Rbp, &ctx.Rbx, &ctx.Rsi, &ctx.Rdi, &ctx.R12, &ctx.R13, &ctx.R14, &ctx.R15 }) *reg = moved(*reg);
-    return UnwindWithin(ctx, mine, mine + copy.count * 8, out, capacity);
-}
-
-// Suspends `thread` for the copy only, then unwinds the copy.
-static int SampleThreadStack(HANDLE thread, StackCopy& copy, DWORD64* out, int capacity)
-{
-    if (SuspendThread(thread) == DWORD(-1)) return 0;
-    const bool copied = CopySuspendedStack(thread, copy);
-    ResumeThread(thread);
-    return copied ? UnwindStackCopy(copy, out, capacity) : 0;
-}
+#include "stackcopy.h"
 
 static void LogAllThreadStacks(const char* when)
 {

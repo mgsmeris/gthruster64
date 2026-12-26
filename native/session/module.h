@@ -12,7 +12,9 @@ namespace sessionmodule
 {
 static session::RecorderPtr g_recorder;
 static std::atomic<session::Recorder*> g_recorderNow{ nullptr };       // for the threads that may ask before there is one
-static session::EngineProbe g_probe{ Log };
+static void Refuse(session::Source source, const char* reason);
+static void Updating(bool begins);
+static session::EngineProbe g_probe{ Refuse, Updating };
 static sa12::EngineState g_engineState;
 static G64RenderClosedFramesFn g_closedFrames;
 static G64RenderRecordFramesFn g_recordFrames;
@@ -25,13 +27,75 @@ static bool Records()
     return r && session::Recording(*r);
 }
 
-// ---- the game thread's waits, as scopes in the profiler's records
+// ---- what stands in a source's way
 
-template <const char* Name> static void WaitScope(bool begins)
+static void Refuse(session::Source source, const char* reason) { if (g_recorder) session::Refuse(*g_recorder, source, reason); }
+static void RefuseAll(std::initializer_list<session::Source> sources, const char* reason) { for (const session::Source s : sources) Refuse(s, reason); }
+
+// ---- the game thread's own parts of a frame, as scopes in the profiler's records
+
+// They nest, and any of them may have begun before the recording did.
+class OwnScopes
 {
-    static bool open = false;
-    if (begins) open = vprofrec::OwnEnter(Name);
-    else if (open) { vprofrec::OwnExit(); open = false; }
+public:
+    void Begin(const char* name) { open_ = open_ << 1 | uint64_t(vprofrec::OwnEnter(name)); }
+    void BeginWithoutScope() { open_ <<= 1; }
+    void End()
+    {
+        if (open_ & 1) vprofrec::OwnExit();
+        open_ >>= 1;
+    }
+
+private:
+    uint64_t open_ = 0;     // a bit for each that has begun, the innermost lowest: whether it has a scope
+};
+static OwnScopes g_ownScopes;
+
+// The two waits are also added up apart from the profiler, which may not be ours to use.
+struct Waited
+{
+    uint64_t ticks = 0, since = 0;
+    void At(bool begins)
+    {
+        const uint64_t now = __rdtsc();
+        if (begins) since = now;
+        else if (since) { ticks += now - since; since = 0; }
+    }
+};
+static Waited g_waitedForRender, g_waitedForLimiter;
+
+static void Scope(const char* name, bool begins)
+{
+    if (begins) g_ownScopes.Begin(name);
+    else g_ownScopes.End();
+}
+static void EnginePart(engineframe::FramePart part, bool begins)
+{
+    static constexpr const char* names[] = { session::ScopeLimiter, session::ScopeRenderWait, session::ScopeFrameStart, session::ScopeFrameJobs, session::ScopeBetweenFrames };
+    static_assert(std::size(names) == size_t(engineframe::FramePart::Count));
+    if (part == engineframe::FramePart::LimiterWait) g_waitedForLimiter.At(begins);
+    if (part == engineframe::FramePart::RenderWait) g_waitedForRender.At(begins);
+    Scope(names[size_t(part)], begins);
+}
+static void RenderPart(G64GamePart part, bool begins)
+{
+    static constexpr const char* names[] = { session::ScopeRenderWait, session::ScopeBeginFrame, session::ScopeEndFrame, session::ScopeSwap };
+    static_assert(std::size(names) == size_t(G64GamePart::Count));
+    if (part == G64GamePart::RenderWait) g_waitedForRender.At(begins);
+    Scope(names[size_t(part)], begins);
+}
+static void Updating(bool begins) { Scope(session::ScopeEntityUpdates, begins); }
+
+// lua_pcall as the engine calls it, any thread. Most calls come out of the engine's own scope for them; the others get one of ours.
+static void LuaCall(bool begins)
+{
+    if (vprofrec::g_ownThread != GetCurrentThreadId()) return;
+    if (!begins) { g_ownScopes.End(); return; }
+    static const char* engineScope = nullptr;       // its name, compared by address as the profiler does
+    const char* const around = vprofrec::JustEntered();
+    if (around && around != engineScope && !strcmp(around, "CLuaInterface::CallFunctionProtected")) engineScope = around;
+    if (around && around == engineScope) g_ownScopes.BeginWithoutScope();
+    else g_ownScopes.Begin(session::ScopeLuaCall);
 }
 
 // ---- what a frame's totals are read from
@@ -47,10 +111,15 @@ static void ConnectRenderer()
     const session::RenderSource source{ reinterpret_cast<G64RenderTakeFramesFn>(GetProcAddress(render, "G64RenderTakeFrames")),
                                         reinterpret_cast<G64RenderGpuPassesFn>(GetProcAddress(render, "G64RenderGpuPasses")) };
     g_closedFrames = reinterpret_cast<G64RenderClosedFramesFn>(GetProcAddress(render, "G64RenderClosedFrames"));
-    if (!record || !source.takeFrames || !source.gpuPasses || !g_closedFrames) return;
+    if (!record || !source.takeFrames || !source.gpuPasses || !g_closedFrames)
+    {
+        RefuseAll({ session::Source::Presents, session::Source::GpuTime, session::Source::GpuPasses, session::Source::RenderWait }, "g64render.dll is of another version");
+        return;
+    }
     session::SetRenderer(*g_recorder, source);
-    record(true, WaitScope<session::ScopeRenderWait>);
+    record(true, RenderPart);
     g_recordFrames = record;
+    RefuseAll({ session::Source::Presents, session::Source::GpuTime, session::Source::GpuPasses }, nullptr);
 }
 
 static void ReadTotals(session::FrameTotals& t)
@@ -62,7 +131,7 @@ static void ReadTotals(session::FrameTotals& t)
         t.gcStep = ticks(NvStep); t.gcFull = ticks(NvFullGc);
         t.gcMark = ticks(NvPropagate); t.gcSweep = ticks(NvSweepStr) + ticks(NvSweep); t.gcFinalize = ticks(NvFinalize);
     }
-    if (g_newVm) t.luaBytes = NewVmAllocated();
+    t.luaBytes = luacost::AllocatedBytes();
     if (const G64Core* core = g_core.load(std::memory_order_acquire))
     {
         static bool named = false;
@@ -72,6 +141,8 @@ static void ReadTotals(session::FrameTotals& t)
         t.fileOps = reads.reads; t.fileBytes = reads.bytes; t.fileTicks = reads.ticks;
     }
     t.queueKnown = g_closedFrames && g_closedFrames(&t.queueFrames, &t.renderThread);
+    t.waitedForRender = g_waitedForRender.ticks; t.waitedForLimiter = g_waitedForLimiter.ticks;
+    t.limiterKnown = engineframe::Idle() != nullptr;
     g_probe.Totals(t);
 }
 static session::PlayState ReadState(char (&map)[64])
@@ -84,10 +155,23 @@ static session::PlayState ReadState(char (&map)[64])
     default: return session::PlayState::Unknown;
     }
 }
+static constexpr char NoNewVm[] = "the new Lua VM is not in use (lua_vm=0, or it was refused)";
 static std::atomic<uint64_t> g_luaHeapBytes{ 0 };      // read where the Lua state is known to live (NoteLuaHeap)
 static void ReadSurroundings(session::Surroundings& s)
 {
     g_probe.Around(s);
+    using session::Source;
+    // what may change while the game runs
+    if (g_closedFrames)
+    {
+        uint64_t frames;
+        unsigned long thread;
+        Refuse(Source::RenderWait, g_closedFrames(&frames, &thread) ? nullptr : "another material system draws");
+    }
+    Refuse(Source::LimiterWait, engineframe::Idle() ? nullptr : "engine_frame is off or was refused, so its wait is among the unnamed time");
+    Refuse(Source::Collector, g_vmSite0 >= 0 ? nullptr : NoNewVm);
+    Refuse(Source::LuaMemory, g_newVm ? nullptr : NoNewVm);
+    Refuse(Source::FileReads, g_core.load(std::memory_order_acquire) ? nullptr : "gthruster64_core.dll is not loaded");
     s.luaHeapBytes = g_luaHeapBytes.load(std::memory_order_relaxed);
 }
 // From lua_pcall's entry, once per frame, with the client's state.
@@ -108,6 +192,12 @@ static void TreeOfFrame(uint32_t number, uint64_t ticks, const vprofrec::Node* l
     static session::ScopeTime scopes[session::MaxScopesOfFrame];
     session::ScopesOfFrame(*g_recorder, number, scopes, session::ScopesOf(number, ticks, lastUsed, scopes));
 }
+static uint64_t NextMoment() { return session::NextMoment(*g_recorder); }
+static void ScopeAt(uint64_t moment, const vprofrec::Node* open)
+{
+    const session::OpenScope scope = session::OpenScopeOf(open);
+    session::ScopeAt(*g_recorder, moment, scope.name, scope.stage);
+}
 
 static void FrameEnded(uint32_t number, uint64_t time)
 {
@@ -115,7 +205,7 @@ static void FrameEnded(uint32_t number, uint64_t time)
     if (!begun)
     {
         begun = true;
-        if (!session::MarkerKey::Install(Records, [] { session::Mark(*g_recorder); })) Log("session: the marker key F9 does not work (error %lu)", GetLastError());
+        if (!session::MarkerKey::Install(Records, [] { session::Mark(*g_recorder); })) Refuse(session::Source::MarkerKey, "Windows refused the keyboard hook");
     }
     session::EndOfFrame(*g_recorder, number, time);
 }
@@ -154,7 +244,7 @@ static int StackOf(void* thread, uint64_t* out, int capacity)      // the sample
     return SampleThreadStack(thread, *copy, reinterpret_cast<DWORD64*>(out), capacity);
 }
 
-// Before the engine profiler is switched on (InstallVprofRec): its recording then reports every frame here.
+// Before the engine profiler is looked at (VprofStart): its recording then reports every frame here.
 static void Start()
 {
     if (g_recorder || !Wanted()) return;
@@ -166,23 +256,47 @@ static void Start()
     s.info = DescribeInstall();
     s.ticksPerMs = g_tscMs;
     s.game = { ReadTotals, ReadState, ReadSurroundings };
-    if (luacost::Start()) s.lua = { luacost::EndFrame, luacost::FrameRows, luacost::Snapshot, luacost::Generation };
+    const bool luaRows = luacost::Start();
+    if (luaRows) s.lua = { luacost::EndFrame, luacost::FrameRows, luacost::Snapshot, luacost::Generation };
     s.inFront = GameWindowInFront;
     s.stackOf = StackOf;
     s.log = Log;
     g_recorder = session::StartRecorder(s);
     if (!g_recorder) { Log("session: the recorder could not start (error %lu)", GetLastError()); return; }
     g_recorderNow.store(g_recorder.get(), std::memory_order_release);
-    vprofrec::g_observer = { session::ClassifyScope, TreeOfFrame, FrameEnded };
-    engineframe::SetLimiterObserver(WaitScope<session::ScopeLimiter>);
+    using session::Source;
+    RefuseAll({ Source::Presents, Source::GpuTime, Source::GpuPasses, Source::RenderWait }, "g64render.dll is not loaded: another renderer draws");
+    for (const Source part : session::EngineProbe::Sources) Refuse(part, "engine.dll and client.dll were not looked at yet");
+    if (!luaRows) Refuse(Source::LuaRows, NoNewVm);
+    vprofrec::g_observer = { session::ClassifyScope, TreeOfFrame, FrameEnded, NextMoment, ScopeAt };
+    engineframe::SetPartObserver(EnginePart);
+    if (g_newVm) NewVmObserveCalls(LuaCall);
 }
+// After InstallVprofRec. Null: every frame comes with its scopes.
+static void StagesRefused(const char* why) { Refuse(session::Source::Stages, why); }
 
 // Without our own recording behind the profiler (tier0 differs from the known build) frames are still counted, from the first Lua call
 // of each; their stages are missing.
+static uint32_t g_framesWithoutScopes = 0;
 static void FrameWithoutScopes()
 {
-    static uint32_t number = 0;
-    if (g_recorder && !g_vpRec) FrameEnded(++number, __rdtsc());
+    if (g_recorder && !g_vpRec) FrameEnded(++g_framesWithoutScopes, __rdtsc());
+}
+// From every Lua call while there is no profiler at all: a frame is new when our frame loop or our render queue says so.
+static void FrameWithoutProfiler()
+{
+    if (!g_recorder) return;
+    uint64_t closed = 0;
+    unsigned long renderThread;
+    if (g_closedFrames) g_closedFrames(&closed, &renderThread);
+    else ConnectRenderer();
+    const uint64_t begun = engineframe::ReadStats().frames;
+    static uint64_t lastBegun = 0, lastClosed = 0;
+    if (begun ? begun == lastBegun : closed == lastClosed) return;
+    lastBegun = begun;
+    lastClosed = closed;
+    FrameWithoutScopes();
+    NoteLuaHeap(g_L.load());
 }
 
 // The module hands over to a newer one: after the profiler is off, so nothing reports any more.
@@ -190,7 +304,8 @@ static void Stop()
 {
     if (!g_recorder) return;
     vprofrec::g_observer = {};
-    engineframe::SetLimiterObserver(nullptr);
+    engineframe::SetPartObserver(nullptr);
+    NewVmObserveCalls(nullptr);
     if (g_recordFrames) g_recordFrames(false, nullptr);
     session::MarkerKey::Remove();
     g_probe.Remove();

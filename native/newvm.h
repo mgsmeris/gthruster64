@@ -74,6 +74,9 @@ extern "C" void NewVmJitCov(bool on);          // jit_coverage (lj_gmod.h, gmod_
 extern "C" void NewVmJitEvents(bool on);       // count recorder events for NewVmJitCounts
 extern "C" void NewVmJitCounts(NvJitCounts* c);   // and reset them
 extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak);   // weak: walk the weak-table list too
+// Any thread: while what Lua costs is recorded, `observer` is called right before (true) and after (false) every lua_pcall of the
+// engine, on the calling thread. Null: nobody asks.
+extern "C" void NewVmObserveCalls(void (*observer)(bool begins));
 extern "C" void NewVmJitState(lua_State* L, NvJit* s);
 extern "C" void NewVmUdataWalk(lua_State* L, void (*fn)(void* ctx, const void* mt), void* ctx);
 extern "C" bool NewVmMtHasGc(lua_State* L, const void* mt);

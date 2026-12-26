@@ -85,7 +85,7 @@ alignas(FrameJobs) unsigned char g_jobsStorage[sizeof(FrameJobs)];
 alignas(IdleWindow) unsigned char g_idleStorage[sizeof(IdleWindow)];
 alignas(FrameLoop) unsigned char g_loopStorage[sizeof(FrameLoop)];
 HANDLE g_timer;
-void (*g_limiterObserver)(bool begins);    // game thread
+void (*g_partObserver)(FramePart part, bool begins);   // game thread
 uint64_t g_engineFrames;                   // frames left to the engine's own function
 std::atomic<unsigned long> g_frameThread;  // the Windows id of the thread that runs CEngine::Frame
 
@@ -102,6 +102,8 @@ void SleepMs(unsigned ms)
     Sleep(ms);
 }
 
+void Part(FramePart part, bool begins) { if (g_partObserver) g_partObserver(part, begins); }
+
 double StagesNow(void*) { return g_calls.now(); }
 bool StagesFrameDue(void*, float frameTime) { return g_calls.filterTime(g_calls.engine, frameTime); }
 float StagesNegativeFrameTime(void*) { return static_cast<float>(*reinterpret_cast<double*>(g_calls.base + RvaNegativeFrameTime)); }
@@ -111,8 +113,10 @@ float StagesNegativeFrameTime(void*) { return static_cast<float>(*reinterpret_ca
 void StagesBeginFrame(void*, float frameTime)
 {
     EngineCalls& c = g_calls;
+    Part(FramePart::Start, true);
     c.endProfileFrame(frameTime);
     c.deviceFrameCall(0);
+    Part(FramePart::Start, false);      // before the mark: the profiler drops a scope that spans two frames
     c.markProfileFrame();
     c.etwRenderFrameMark(0);
     c.inProfiledScope = *reinterpret_cast<int*>(static_cast<unsigned char*>(c.profile) + OffProfileDepth) != 0;
@@ -139,7 +143,7 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
     g_pacer->RenderDone(frame - 1);
 }
 
-void StagesLimiterWait(void*, bool begins) { if (g_limiterObserver) g_limiterObserver(begins); }
+void StagesPart(void*, FramePart part, bool begins) { Part(part, begins); }
 
 // The hook's target, for every call of CEngine::Frame. The dedicated server keeps its own limiter.
 void EngineFrame(void* engine)
@@ -149,7 +153,9 @@ void EngineFrame(void* engine)
     const auto gate = *reinterpret_cast<const unsigned char* const*>(g_calls.base + RvaFsDiagnosticGate);
     if (FileSystemDiagnosticOn(gate)) { g_engineFrames++; g_original(engine); return; }
     g_calls.engine = static_cast<unsigned char*>(engine);
+    Part(FramePart::BetweenFrames, false);
     g_loop->Run(*reinterpret_cast<Clock*>(g_calls.engine + OffClock));
+    Part(FramePart::BetweenFrames, true);
 }
 
 template <typename Fn> Fn Resolve(unsigned char* base, size_t rva) { return reinterpret_cast<Fn>(base + rva); }
@@ -196,7 +202,7 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
     g_calls.profile = *reinterpret_cast<void**>(engine + RvaProfile);
 
     if (!g_timer) g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    const Stages stages{ nullptr, StagesNow, StagesFrameDue, StagesNegativeFrameTime, StagesBeginFrame, StagesRunStages, StagesLimiterWait };
+    const Stages stages{ nullptr, StagesNow, StagesFrameDue, StagesNegativeFrameTime, StagesBeginFrame, StagesRunStages, StagesPart };
     g_pacer = new (g_pacerStorage) Pacer();      // a fresh one: Remove closed the last
     g_jobs = new (g_jobsStorage) FrameJobs(*core);
     g_idle = new (g_idleStorage) IdleWindow(*core, idle, SleepMs);
@@ -240,7 +246,7 @@ Stats ReadStats()
     return { g_pacer->Started(), g_idle->Waits(), g_idle->Offers(), g_pacer->Stalls(), g_engineFrames };
 }
 
-void SetLimiterObserver(void (*wait)(bool begins)) { g_limiterObserver = wait; }
+void SetPartObserver(void (*part)(FramePart part, bool begins)) { g_partObserver = part; }
 
 IdleWindow* Idle() { return g_site ? g_idle : nullptr; }
 }

@@ -29,6 +29,7 @@
 #pragma once
 #include <windows.h>
 #include <intrin.h>
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -106,8 +107,13 @@ struct Observer
     void (*tree)(uint32_t number, uint64_t ticks, const Node* lastUsed);
     // Game thread: frame `number` ended at `time` (__rdtsc).
     void (*mark)(uint32_t number, uint64_t time);
+    // Worker, under g_lock: the next moment (__rdtsc, rising) of which somebody wants to know the innermost scope; NoMoment: none yet.
+    uint64_t (*nextMoment)() = nullptr;
+    // The answer: the root when none was open, null when the notes of that time were read before the question came.
+    void (*scopeAt)(uint64_t moment, const Node* open) = nullptr;
 };
 inline Observer g_observer;
+constexpr uint64_t NoMoment = ~0ull;
 
 // ---- the tree: under g_lock --------------------------------------------------------------
 constexpr uint32_t MaxNodes = 16384, HashSize = 65536;
@@ -119,6 +125,8 @@ inline Slot* g_hash;
 inline Node* g_cur;
 inline Node* g_lastUsed;       // the frame's scope used first last (Node::usedBefore)
 inline uint32_t g_frame;       // frame being read
+inline uint64_t g_moment = NoMoment;   // the one asked about
+inline uint64_t g_readUpTo;    // time of the last note read
 
 template <class T> inline T& At(char* p, size_t off) { return *reinterpret_cast<T*>(p + off); }
 inline bool OnTarget(char* prof) { return At<uint64_t>(prof, OffTargetThread) == __readgsdword(0x48); }
@@ -189,6 +197,26 @@ inline void TreeFrame(uint64_t t)
     Roll(r);
 }
 
+inline void NextMoment()
+{
+    g_moment = g_observer.nextMoment ? g_observer.nextMoment() : NoMoment;
+    while (g_moment < g_readUpTo)
+    {
+        g_observer.scopeAt(g_moment, nullptr);
+        g_moment = g_observer.nextMoment();
+    }
+}
+// Before the note of time t changes the innermost scope.
+inline void AnswerMoments(uint64_t t)
+{
+    g_readUpTo = t;
+    while (t >= g_moment)
+    {
+        g_observer.scopeAt(g_moment, g_cur);
+        g_moment = g_observer.nextMoment();
+    }
+}
+
 // Reads up to `most` words of what is published. Returns whether there is more.
 inline bool Read(uint64_t most)
 {
@@ -197,14 +225,18 @@ inline bool Read(uint64_t most)
     uint64_t r = g_read.load(std::memory_order_relaxed);
     const uint64_t stop = end - r > most ? r + most : end;
     const uint64_t* ring = g_w.ring;
+    if (g_moment == NoMoment) NextMoment();
     while (r < stop)
     {
         const uint64_t v = ring[r++ & (RingSize - 1)];
+        const uint64_t t = v & (WordExit | WordFrame) ? v & TimeMask : ring[r & (RingSize - 1)];
+        if (t >= g_moment) AnswerMoments(t);
         if (v & WordExit) TreeExit(v & TimeMask);
         else if (v & WordFrame) TreeFrame(v & TimeMask);
         else TreeEnter(reinterpret_cast<const char*>(v), ring[r++ & (RingSize - 1)]);
     }
     g_read.store(r, std::memory_order_release);
+    if (r) g_readUpTo = (std::max)(g_readUpTo, ring[(r - 1) & (RingSize - 1)] & TimeMask);
     ReleaseSRWLockExclusive(&g_lock);
     return r < end;
 }
@@ -281,6 +313,13 @@ inline bool OwnEnter(const char* name)
     w.ring[w.at++ & (RingSize - 1)] = reinterpret_cast<uint64_t>(name);
     w.ring[w.at++ & (RingSize - 1)] = __rdtsc();
     return true;
+}
+// The scope that was entered last, when nothing was entered or left since; else null.
+inline const char* JustEntered()
+{
+    const Writer& w = g_w;
+    if (w.at < 2 || !w.depth || w.ring[(w.at - 1) & (RingSize - 1)] & (WordExit | WordFrame)) return nullptr;
+    return reinterpret_cast<const char*>(w.ring[(w.at - 2) & (RingSize - 1)]);
 }
 inline void OwnExit()
 {
@@ -364,23 +403,9 @@ inline bool Put(unsigned char* at, const unsigned char* bytes8)
     return true;
 }
 
-// Target thread.
-inline void Uninstall()
+// Target thread: an empty tree and the worker that fills it. Install does it; tests that bring their own scopes call it themselves.
+inline const char* StartWorker(double ticksPerMs)
 {
-    for (int i = 0; i < 3; i++) if (g_at[i]) { Put(g_at[i], g_orig[i]); g_at[i] = nullptr; }
-    if (!g_worker) return;
-    SetEvent(g_stopWorker);
-    WaitForSingleObject(g_worker, 1000);
-    CloseHandle(g_worker); CloseHandle(g_stopWorker);
-    g_worker = g_stopWorker = nullptr;
-}
-
-// Target thread. mem: StubSize executable bytes within 2 GiB of tier0. A second install starts
-// with an empty tree.
-inline const char* Install(HMODULE tier0, unsigned char* mem, double ticksPerMs)
-{
-    Sites s;
-    if (const char* why = Find(tier0, s)) return why;
     if (!g_nodes)
     {
         g_nodes = static_cast<Node*>(VirtualAlloc(nullptr, MaxNodes * sizeof(Node), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -399,9 +424,35 @@ inline const char* Install(HMODULE tier0, unsigned char* mem, double ticksPerMs)
     g_w = { g_w.ring, 0, PublishEvery, 0, g_w.own };
     g_watchNode = nullptr; g_watchTicks = g_watchPrev = 0;
     g_published = 0; g_read = 0;
+    g_moment = NoMoment; g_readUpTo = 0;
     g_stopWorker = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker = g_stopWorker ? CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr) : nullptr;
     if (!g_worker) { if (g_stopWorker) CloseHandle(g_stopWorker); g_stopWorker = nullptr; return "no worker thread"; }
+    return nullptr;
+}
+inline void StopWorker()
+{
+    if (!g_worker) return;
+    SetEvent(g_stopWorker);
+    WaitForSingleObject(g_worker, 1000);
+    CloseHandle(g_worker); CloseHandle(g_stopWorker);
+    g_worker = g_stopWorker = nullptr;
+}
+
+// Target thread.
+inline void Uninstall()
+{
+    for (int i = 0; i < 3; i++) if (g_at[i]) { Put(g_at[i], g_orig[i]); g_at[i] = nullptr; }
+    StopWorker();
+}
+
+// Target thread. mem: StubSize executable bytes within 2 GiB of tier0. A second install starts
+// with an empty tree.
+inline const char* Install(HMODULE tier0, unsigned char* mem, double ticksPerMs)
+{
+    Sites s;
+    if (const char* why = Find(tier0, s)) return why;
+    if (const char* why = StartWorker(ticksPerMs)) return why;
 
     // Per function, 40 bytes: jmp [hook]; then the moved instructions and jmp [rest of the function].
     struct { unsigned char* at; size_t moved; void* hook; } f[3] = {

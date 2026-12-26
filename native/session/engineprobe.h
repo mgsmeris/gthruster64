@@ -1,9 +1,11 @@
 // What the session recorder reads from engine.dll and client.dll: network totals, whether the menu is open, players, entities, the
 // player's place. Read on the game thread between frames, through the engine's public interfaces and a few fields; every method and
-// field is checked against the known build (Dec 2026) first, and what does not match is left out and reported once.
+// field is checked against the known build (Dec 2026) first. What does not match, or cannot be read later, is left out by itself and told
+// to whoever records (Source, sources.h); the rest goes on.
 //
-// One write: the engine's handler for entity updates is counted through its slot in CClientState's message table. The call goes on
-// unchanged.
+// One write: the engine's handler for entity updates (engine.dll rva 218260: it takes the client state and the message, reads no other
+// register, and returns a bool) is counted and timed through its slot in CClientState's message table. It is called once per message,
+// at once, with the same two arguments, and its result is handed back.
 #pragma once
 #include <windows.h>
 #include <algorithm>
@@ -18,22 +20,39 @@ namespace session
 class EngineProbe
 {
 public:
-    explicit EngineProbe(void (*log)(const char* fmt, ...)) : log_(log) {}
+    // `refuse`: why nothing comes from a source; null: it is in place. `updating` is called right before (true) and after (false) the
+    // engine applies an entity update. Both on the game thread.
+    using RefuseFn = void (*)(Source source, const char* reason);
+    using UpdatingFn = void (*)(bool begins);
+    EngineProbe(RefuseFn refuse, UpdatingFn updating) : refuse_(refuse) { updating_ = updating; }
+
+    static constexpr Source Sources[] = { Source::Network, Source::EntityUpdates, Source::EntityCounts, Source::Place, Source::TickRate, Source::MenuState };
 
     // Game thread, every frame.
     void Totals(FrameTotals& out)
     {
         if (!resolved_ && ++asked_ % AskEveryFrames == 1) Resolve();
         if (!resolved_) return;
-        __try { ReadTotals(out); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { GiveUp(); }
+        if (!Try([&] { ReadNetwork(out); })) { channelTable_ = nullptr; refuse_(Source::Network, ReadingFailed); }
+        if (!Try([&] { out.menuOpen = vgui_ && Method<bool (*)(void*)>(vgui_, SlotMenuVisible)(vgui_); })) { vgui_ = nullptr; refuse_(Source::MenuState, ReadingFailed); }
+        if (!Try([&] { CountEntities(); })) 
+        {
+            entities_ = nullptr;
+            placeWanted_ = false;
+            refuse_(Source::EntityCounts, ReadingFailed);
+            refuse_(Source::Place, ReadingFailed);
+        }
+        out.entityPackets = packets_; out.entityUpdates = updates_;
     }
     // Game thread, once a second.
     void Around(Surroundings& out)
     {
         if (!resolved_) return;
-        __try { ReadAround(out); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { GiveUp(); }
+        if (!Try([&] { ReadConnection(out); })) { channelTable_ = nullptr; refuse_(Source::Network, ReadingFailed); }
+        if (!Try([&] { ReadClock(out); })) { globals_ = nullptr; refuse_(Source::TickRate, ReadingFailed); }
+        if (!Try([&] { ReadPlace(out); })) { placeWanted_ = false; refuse_(Source::Place, ReadingFailed); }
+        out.players = counted_.players; out.entities = counted_.entities; out.npcs = counted_.npcs; out.props = counted_.props;
+        beginCount_ = true;
     }
     // Game thread: the engine's own handler back in its slot.
     void Remove()
@@ -46,6 +65,13 @@ public:
 
 private:
     static constexpr uint32_t AskEveryFrames = 64;
+    static constexpr char ReadingFailed[] = "reading it from the game failed", OtherBuild[] = "engine.dll or client.dll differs from the known build";
+    // False when it read where nothing is.
+    template <typename Fn> static bool Try(const Fn& read)
+    {
+        __try { read(); return true; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
     // engine.dll
     static constexpr int SlotLocalPlayer = 12, SlotMaxClients = 21, SlotNetChannel = 72;            // VEngineClient015
     static constexpr int SlotMenuVisible = 2;                                                       // VEngineVGui001
@@ -94,22 +120,19 @@ private:
         resolved_ = true;
         auto* const engine = reinterpret_cast<unsigned char*>(engineDll);
         auto* const client = reinterpret_cast<unsigned char*>(clientDll);
-        const auto missing = [this](const char* what) { log_("session: %s differs from the known build and is not recorded", what); };
-
         engine_ = Interface(engineDll, "VEngineClient015");
         if (engine_ && !(Has(Method<void*>(engine_, SlotLocalPlayer), "8B05????????FFC0C3") && Has(Method<void*>(engine_, SlotMaxClients), "8B05????????C3") &&
                          Has(Method<void*>(engine_, SlotNetChannel), "488B05????????C3")))
             engine_ = nullptr;
-        if (!engine_) missing("the engine's client interface");
         const auto* const channelTable = reinterpret_cast<void* const*>(engine + RvaNetChannelTable);
-        if (!Has(channelTable[SlotAddress], "4881C1C400000033D2E9") || !Has(channelTable[SlotLoopback], "4881C1C4000000E9") ||
-            !Has(channelTable[10], "4863C24869D030100000F30F10840ABC060000C3") || !Has(channelTable[15], "4863C24869D0301000008B840AC8060000C3"))
-            missing("the network channel");
-        else channelTable_ = channelTable;
+        if (engine_ && Has(channelTable[SlotAddress], "4881C1C400000033D2E9") && Has(channelTable[SlotLoopback], "4881C1C4000000E9") &&
+            Has(channelTable[10], "4863C24869D030100000F30F10840ABC060000C3") && Has(channelTable[15], "4863C24869D0301000008B840AC8060000C3"))
+            channelTable_ = channelTable;
+        refuse_(Source::Network, channelTable_ ? nullptr : OtherBuild);
 
         vgui_ = Interface(engineDll, "VEngineVGui001");
         if (vgui_ && !(Method<unsigned char*>(vgui_, SlotMenuVisible) == engine + MenuVisible.rva && enginepatch::MatchesBuild(engine, MenuVisible))) vgui_ = nullptr;
-        if (!vgui_) missing("the engine's menu interface");
+        refuse_(Source::MenuState, vgui_ ? nullptr : OtherBuild);
 
         void** const slot = reinterpret_cast<void**>(engine + RvaUpdatesSlot);
         void* const hook = reinterpret_cast<void*>(&CountUpdates);
@@ -118,31 +141,25 @@ private:
             stockUpdates_ = reinterpret_cast<UpdatesFn>(*slot);
             if (enginepatch::WriteCode(slot, &hook, sizeof hook)) updatesSlot_ = slot;
         }
-        if (!updatesSlot_) missing("the entity update handler");
+        refuse_(Source::EntityUpdates, updatesSlot_ ? nullptr : "the engine's handler differs from the known build, or something else is in its slot");
 
         entities_ = Interface(clientDll, "VClientEntityList003");
         if (entities_ && !(At<unsigned char*>(entities_, 0) == client + RvaEntityListTable && Has(Method<void*>(entities_, SlotNetworkable), "81FAFF1F0000770C") &&
                            Has(Method<void*>(entities_, SlotHighestIndex), "8B4134C3")))
             entities_ = nullptr;
-        if (!entities_) missing("the client's entity list");
+        refuse_(Source::EntityCounts, entities_ ? nullptr : OtherBuild);
+        placeWanted_ = engine_ && entities_;
+        refuse_(Source::Place, placeWanted_ ? nullptr : OtherBuild);
         if (Has(client + RvaStoreGlobals, "48891D669F6700")) globals_ = reinterpret_cast<const unsigned char* const*>(client + RvaGlobals);
-        else missing("the client's clock");
+        refuse_(Source::TickRate, globals_ ? nullptr : OtherBuild);
     }
-    void GiveUp()
-    {
-        engine_ = vgui_ = entities_ = nullptr;
-        channelTable_ = nullptr;
-        globals_ = nullptr;
-        log_("session: reading the engine's figures failed; they are left out from here on");
-    }
-
     void* Channel() const
     {
         if (!engine_ || !channelTable_) return nullptr;
         void* const channel = Method<void* (*)(void*)>(engine_, SlotNetChannel)(engine_);
         return channel && At<void* const*>(channel, 0) == channelTable_ ? channel : nullptr;
     }
-    void ReadTotals(FrameTotals& out)
+    void ReadNetwork(FrameTotals& out)
     {
         // The channel counts in 32 bits and starts over with every connection.
         void* const channel = Channel();
@@ -150,11 +167,8 @@ private:
         if (channel == channel_ && in >= in_) { netIn_ += in - in_; netOut_ += sent - out_; }
         channel_ = channel; in_ = in; out_ = sent;
         out.netIn = netIn_; out.netOut = netOut_;
-        out.entityPackets = packets_; out.entityUpdates = updates_;
-        out.menuOpen = vgui_ && Method<bool (*)(void*)>(vgui_, SlotMenuVisible)(vgui_);
-        CountEntities();
     }
-    void ReadAround(Surroundings& out)
+    void ReadConnection(Surroundings& out) const
     {
         if (void* const channel = Channel())
         {
@@ -163,13 +177,18 @@ private:
                 if (const char* const address = Method<const char* (*)(void*)>(channel, SlotAddress)(channel)) strncpy_s(out.address, address, _TRUNCATE);
         }
         if (engine_) out.maxPlayers = uint32_t(Method<int (*)(void*)>(engine_, SlotMaxClients)(engine_));
+    }
+    void ReadClock(Surroundings& out) const
+    {
         if (const unsigned char* const globals = globals_ ? *globals_ : nullptr)
         {
             const float interval = At<float>(globals, OffTickInterval);
             if (interval > 0) out.tickRate = uint32_t(1 / interval + 0.5f);
         }
-        out.players = counted_.players; out.entities = counted_.entities; out.npcs = counted_.npcs; out.props = counted_.props;
-        if (engine_ && entities_)
+    }
+    void ReadPlace(Surroundings& out)
+    {
+        if (placeWanted_)
             if (void* const player = Networkable(Method<int (*)(void*)>(engine_, SlotLocalPlayer)(engine_)))
             {
                 // C_BaseEntity::GetAbsOrigin hands out the vector it keeps unless it is out of date; the vector is read, the method is not called
@@ -178,8 +197,12 @@ private:
                 if (Has(code, "40534883EC2080B9????????00488BD9740D488D81????????"))
                     for (size_t axis = 0; axis < 3; axis++)
                         out.place[axis] = int32_t(std::lround(At<float>(entity, At<uint32_t>(code, 21) + axis * sizeof(float)) / PlaceSteps));
+                else
+                {
+                    placeWanted_ = false;
+                    refuse_(Source::Place, OtherBuild);
+                }
             }
-        beginCount_ = true;
     }
 
     // ---- entities: a part of the list per frame, so that no frame has them all
@@ -241,13 +264,17 @@ private:
     {
         packets_++;
         updates_ += At<uint32_t>(message, OffUpdatedEntries);
-        return stockUpdates_(handler, message);
+        updating_(true);
+        const bool result = stockUpdates_(handler, message);
+        updating_(false);
+        return result;
     }
+    static inline UpdatingFn updating_ = nullptr;
     static inline UpdatesFn stockUpdates_ = nullptr;        // kept after Remove: a call may be on its way through CountUpdates
     static inline uint64_t packets_ = 0, updates_ = 0;      // game thread
 
-    void (*log_)(const char* fmt, ...);
-    bool resolved_ = false;
+    const RefuseFn refuse_;
+    bool resolved_ = false, placeWanted_ = false;
     uint32_t asked_ = 0;
     void *engine_ = nullptr, *vgui_ = nullptr, *entities_ = nullptr;
     void* const* channelTable_ = nullptr;

@@ -533,14 +533,31 @@ void MaterialSystem::SetView(void* hwnd) { if (device_) device_->SetView(hwnd); 
 
 // ---- the frame
 
+struct MaterialSystem::ObservedPart {
+    explicit ObservedPart(G64GamePart part) : part_(part), observer_(partObserver_.load(std::memory_order_acquire)) {
+        if (observer_) observer_(part_, true);
+    }
+    ~ObservedPart() {
+        if (observer_) observer_(part_, false);
+    }
+    ObservedPart(const ObservedPart&) = delete;
+    ObservedPart& operator=(const ObservedPart&) = delete;
+
+private:
+    const G64GamePart part_;
+    void (*const observer_)(G64GamePart, bool);
+};
+
 void MaterialSystem::BeginFrame(float frameTime) {
     if (!live()) return;
+    const ObservedPart observed(G64GamePart::BeginFrame);
     inFrame_ = true;
     live()->beginFrame(frameTime);
 }
 
 void MaterialSystem::EndFrame() {
     if (!live()) return;
+    const ObservedPart observed(G64GamePart::EndFrame);
     live()->endFrame();
     inFrame_ = false;
 }
@@ -548,6 +565,7 @@ void MaterialSystem::EndFrame() {
 void MaterialSystem::Flush(bool) { if (live()) live()->flush(); }
 void MaterialSystem::SwapBuffers() {
     if (!live()) return;
+    const ObservedPart observed(G64GamePart::Swap);
     live()->swapBuffers();
     if (videoModePending_) applyVideoMode();
     stepMaterialRebuild();

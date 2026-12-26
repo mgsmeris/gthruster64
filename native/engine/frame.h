@@ -171,6 +171,9 @@ private:
     G64Counter pending_{};
 };
 
+// The parts of a frame the engine has no profiler scope for.
+enum class FramePart { LimiterWait, RenderWait, Start, JobsWait, BetweenFrames, Count };
+
 // One engine, as the loop sees it. All calls come from the game thread.
 struct Stages
 {
@@ -180,7 +183,7 @@ struct Stages
     float (*NegativeFrameTime)(void* ctx);            // frame time to use when the clock went backwards
     void (*BeginFrame)(void* ctx, float frameTime);   // the engine's work between the limiter and the stages
     void (*RunStages)(void* ctx, uint64_t frame, float frameTime);   // host frame: input, Lua, simulation, render submit; state change
-    void (*LimiterWait)(void* ctx, bool begins) = nullptr;           // optional: around the wait of a frame that is not due yet
+    void (*Part)(void* ctx, FramePart part, bool begins) = nullptr;  // optional: around the loop's own parts; the limiter's only when a frame is not due yet
 };
 
 class FrameLoop
@@ -204,16 +207,20 @@ public:
             c.frameTime = static_cast<float>(c.current - c.previous);
             if (c.frameTime < 0.0f) c.frameTime = s_.NegativeFrameTime(s_.ctx);
             if (s_.FrameDue(s_.ctx, c.frameTime)) break;
-            if (!limited && s_.LimiterWait) s_.LimiterWait(s_.ctx, true);
+            if (!limited) Part(FramePart::LimiterWait, true);
             limited = true;
             if (const int ms = LimiterSleepMs(c.minFrameTime, c.frameTime)) idle_.Wait(static_cast<unsigned>(ms));
         }
-        if (limited && s_.LimiterWait) s_.LimiterWait(s_.ctx, false);
+        if (limited) Part(FramePart::LimiterWait, false);
+        Part(FramePart::RenderWait, true);
         const uint64_t frame = pacer_.Begin();
+        Part(FramePart::RenderWait, false);
         if (!frame) return;
         s_.BeginFrame(s_.ctx, c.frameTime);
         s_.RunStages(s_.ctx, frame, c.frameTime);
+        Part(FramePart::JobsWait, true);
         jobs_.Join();
+        Part(FramePart::JobsWait, false);
         c.previous = c.current;
     }
 
@@ -221,6 +228,8 @@ public:
     void Shutdown() { pacer_.Close(); }
 
 private:
+    void Part(FramePart part, bool begins) const { if (s_.Part) s_.Part(s_.ctx, part, begins); }
+
     Stages s_;
     Pacer& pacer_;
     IdleWindow& idle_;
@@ -246,8 +255,8 @@ const char* Install(unsigned char* engine, const G64Core* core, const IdleWork& 
 void Remove();
 
 Stats ReadStats();
-// Game thread. `wait` is called there right before (true) and after (false) the frame limiter holds a frame back. Null: nobody asks.
-void SetLimiterObserver(void (*wait)(bool begins));
+// Game thread. `part` is called there right before (true) and after (false) each part of a frame. Null: nobody asks.
+void SetPartObserver(void (*part)(FramePart part, bool begins));
 // The Windows id of the thread that runs CEngine::Frame (the game thread), 0 before the first frame. Any thread.
 unsigned long FrameThreadId();
 

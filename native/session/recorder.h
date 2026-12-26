@@ -5,8 +5,10 @@
 //   profiler's     TreeOfFrame: the frame's time per stage, and the scopes of a frame that was slow (vprofrec.h's worker thread,
 //   worker         which rebuilds the scopes anyway)
 //   render thread  one record per Present, in g64render.dll (render/frame_records.h)
-//   sampler        stacks of the game's threads while a frame runs long (session/sampler.h)
+//   sampler        stacks of the game's threads while a frame runs long, and of the game thread now and then (session/sampler.h)
 //   worker         puts the parts of a frame together, finds the slow ones, writes the file
+//
+// Every source of figures works or fails on its own (session/sources.h): the file and the log say which did, and why not.
 //
 // The game and the render thread never wait, allocate or touch a file here; a full ring loses an entry, and the file says how many.
 // Nothing is sent anywhere, and the file holds no names of players, no SteamIDs, no chat and no server name or address (a salted hash
@@ -17,6 +19,7 @@
 #include <string>
 #include "../luacost_rows.h"
 #include "../render/frame_records.h"
+#include "sources.h"
 #include "stages.h"
 
 namespace session
@@ -31,6 +34,8 @@ struct FrameTotals
     uint64_t entityPackets, entityUpdates;
     uint64_t queueFrames;           // frames our render queue has closed
     unsigned long renderThread;     // 0: none
+    uint64_t waitedForRender, waitedForLimiter;             // __rdtsc ticks, measured apart from the profiler's scopes
+    bool limiterKnown;              // the limiter's wait would be seen if there were one
     bool queueKnown;                // our material system draws
     bool menuOpen;
 };
@@ -118,6 +123,14 @@ uint64_t SlowFromTicks(const Recorder& r);
 constexpr size_t MaxScopesOfFrame = 1024;
 void ScopesOfFrame(Recorder& r, uint32_t number, const ScopeTime* scopes, size_t count);
 
+// Any thread: why nothing will come from a source; null: nothing stands in its way. `reason` is kept, not copied.
+void Refuse(Recorder& r, Source source, const char* reason);
+
+// The profiler's worker: the next moment of which the game thread's innermost scope is wanted, ~0: none; and the answer
+// (UnknownStage: it cannot be told). `name` stays valid for the process.
+uint64_t NextMoment(Recorder& r);
+void ScopeAt(Recorder& r, uint64_t moment, const char* name, uint8_t stage);
+
 // Any thread, once: the renderer to ask for its frames.
 void SetRenderer(Recorder& r, const RenderSource& source);
 
@@ -125,6 +138,8 @@ void SetRenderer(Recorder& r, const RenderSource& source);
 void Mark(Recorder& r);
 // Any thread, also from an exception handler: writes what there is soon, for a game that may be about to end.
 void HurryUp(Recorder& r);
+// How long the sampler has held the game's threads so far, __rdtsc ticks. Any thread.
+uint64_t StoppedTicks(const Recorder& r);
 // Whether a file is open. Any thread.
 bool Recording(const Recorder& r);
 // DLL_PROCESS_DETACH at process exit, when every other thread is gone: writes the rest, unless the worker was stopped in the middle.
