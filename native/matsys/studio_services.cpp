@@ -215,6 +215,14 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
 
 bool StudioServices::hasProxies(void* material) { return materialOf(material)->HasProxy(); }
 bool StudioServices::countsProxies(void* material) { return materialOf(material)->countsProxies(); }
+sr::RenderFront::ProxyUse StudioServices::proxyUse(void* material) {
+    switch (materialOf(material)->proxyUse()) {
+        case Material::ProxyUse::None: return ProxyUse::None;
+        case Material::ProxyUse::Repeatable: return ProxyUse::Repeatable;
+        default: return ProxyUse::Counted;
+    }
+}
+const std::atomic<uint32_t>* StudioServices::proxyChanges() { return &Material::proxyChanges(); }
 void StudioServices::runProxies(void* material, void* proxyData) { materialOf(material)->CallBindProxy(proxyData); }
 bool StudioServices::isTranslucent(void* material) { return materialOf(material)->translucentNow(); }
 
@@ -222,16 +230,26 @@ bool StudioServices::holdsDrawState(void* handle, const float* color, float alph
     Material* material = materialOf(handle);
     if (Material* page = material->subRectPage()) material = page;
     if (!material->holdsModulation(color, alpha)) return false;
+    if (material->holdsLightmap(nullptr)) return true;
     const MaterialVar* lightmap = material->lightmapVar();
     return !lightmap || !lightmap->IsDefined();
 }
 
 // Every mesh of every draw comes here, nearly always with nothing to write: a write makes the material's next bind copy its variables.
 void StudioServices::setLightmap(void* handle, void* texture) {
-    MaterialVar* var = materialOf(handle)->lightmapVar();
-    if (!var || (texture ? var->storedTexture() == texture : !var->IsDefined())) return;
-    sr::storeLightmap(*var, static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().load(name, sr::kLightmapGroup, 0); });
-    var->keepTexture();
+    Material& material = *materialOf(handle);
+    if (material.holdsLightmap(texture)) return;
+    MaterialVar* var = material.lightmapVar();
+    if (var && (texture ? var->storedTexture() != texture : var->IsDefined()))
+        sr::storeLightmap(*var, static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().load(name, sr::kLightmapGroup, 0); });
+    material.noteLightmap(texture);
+}
+
+// One look at a material that has it all, as nearly every mesh of a pass over static props finds it.
+sr::RenderFront::Ready StudioServices::ready(void* handle, const float* color, float alpha, void* lightmap) {
+    bool translucent = false;
+    if (materialOf(handle)->holdsDraw(color, alpha, lightmap, &translucent)) return translucent ? Ready::Translucent : Ready::Opaque;
+    return RenderFront::ready(handle, color, alpha, lightmap);
 }
 
 void StudioServices::setShadowedMaterial(void* shadow, void* behind) {

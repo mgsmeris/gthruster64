@@ -6,6 +6,7 @@
 // StudioLodData::geometry points at a LodGeometry, and `lods` points into the HardwareModel that owns it, which is how
 // unloadModel() finds its object again from nothing but the studiohwdata_t.
 #pragma once
+#include "a2_api.h"
 #include "bone_pose.h"
 #include "geometry_api.h"
 
@@ -86,6 +87,9 @@ struct HardwareModel {
     // Whether one of `materials` shows where the model is hidden (StudioRenderFront::staticPropDrawsPastDepth), as asked in that frame.
     uint64_t pastDepthFrame = UINT64_MAX;
     bool pastDepth = false;
+    // What the proxies of `materials` are (StudioRenderFront::propProxies), as asked when RenderFront::proxyChanges had that value.
+    uint32_t proxiesAt = 0;
+    RenderFront::ProxyUse proxies = RenderFront::ProxyUse::None;
     // Held until the model is unloaded or freed. What keeps a pointer to the model past its unload (a decal list) holds this weakly
     // and asks it before every use.
     std::shared_ptr<const void> loaded = std::make_shared<const char>();

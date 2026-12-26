@@ -10,6 +10,7 @@
 //   calls     writes which proxies the model draws call to this file; callsagainst compares with such a file (needs the same models=)
 //   pictures  writes what the flashlight cases of calls show (the pair system=game renderer=ours, or system=ours studio=game, which has the
 //             flexes of faces); picturesagainst compares with it.
+//   proppass  1: times what the static prop pass asks for the props among the models, all of them loaded at once; ours only
 //   shadows   only the shadow map of a flashlight on a prop (flashlight_shadow_test.h), with the renderer's options of quality;
 //             shots writes its pictures, cost prints what the draws take
 #include <windows.h>
@@ -37,6 +38,7 @@
 #include "decal_bones_test.h"
 #include "flashlight_shadow_test.h"
 #include "model_proxy_test.h"
+#include "prop_pass_test.h"
 #include "test_console.h"
 #include "test_crash.h"
 #include "test_files.h"
@@ -295,7 +297,7 @@ int main(int argc, char** argv) {
     if (flashlightShadows) system->UpdateConfig(false);   // as the engine after SetMode: the configuration has what is in the console now
     system->ModInit();
     parity::RecordedProxies proxies;
-    if (!calls.empty() || !callsAgainst.empty()) system->SetMaterialProxyFactory(&proxies);
+    if (!calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty() || option(argc, argv, "proppass", "0") == "1") system->SetMaterialProxyFactory(&proxies);
 
     for (EmptyInterface* empty : {&g_studioDataCache, &g_modelCache}) {
         std::fill(std::begin(empty->slots), std::end(empty->slots), reinterpret_cast<void*>(&answerNothing));
@@ -492,6 +494,9 @@ int main(int argc, char** argv) {
     constexpr int kFramesToStream = 3;   // a model is compared when its own textures are there
     g64ms::IMaterial* stand = system->FindMaterial("models/debug/debugwhite", "Other textures", true, nullptr);
     stand->IncrementReferenceCount();
+    const bool propPass = option(argc, argv, "proppass", "") == "1";
+    bool propsPassed = false;
+    const size_t loadedAtOnce = propPass ? chosen.size() : kLoadedAtOnce;
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
     std::vector<unsigned char> pixels(static_cast<size_t>(kWidth) * kHeight * 4);
     const auto unload = [&](size_t index) {
@@ -731,6 +736,24 @@ int main(int argc, char** argv) {
                 if (square) ctx->DestroyStaticMesh(square);
             }
         }
+        if (propPass && next >= chosen.size() && !propsPassed) {
+            propsPassed = true;
+            const auto get = reinterpret_cast<sr::GetPropPassFn>(GetProcAddress(studioDll, sr::kGetPropPassExport));
+            std::vector<parity::PropPassTest::Prop> props;
+            for (const auto& model : g_models) {
+                if (reinterpret_cast<const sr::MdlHeader*>(model->files.mdl.data())->numBones != 1) continue;
+                sr::Material* material = nullptr;
+                parity::PropPassTest::Prop prop = {};
+                prop.materials = reinterpret_cast<const sr::MdlHeader*>(model->files.mdl.data())->numTextures;
+                if (studio->GetMaterialList(model->files.mdl.data(), 1, &material) < 1) continue;
+                prop.info.studioHdr = model->files.mdl.data();
+                prop.info.hardwareData = &model->hardware;
+                prop.material = reinterpret_cast<g64ms::IMaterial*>(material);
+                props.push_back(prop);
+            }
+            if (sr::PropPass* pass = get ? get() : nullptr) parity::PropPassTest(*pass, [](bool ok, const char* what) { check(ok, what); }).run(props);
+            else check(false, "the studio renderer has a prop pass");
+        }
         studio->EndFrame();
         if (frames % 8 == 0) {
             ctx->ReadPixels(0, 0, kWidth, kHeight, pixels.data(), IMAGE_FORMAT_RGBA8888);
@@ -741,7 +764,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        while (g_models.size() > kLoadedAtOnce || (next >= chosen.size() && !g_models.empty())) unload(frames % g_models.size());
+        while (g_models.size() > loadedAtOnce || (next >= chosen.size() && !g_models.empty())) unload(frames % g_models.size());
         ctx->EndRender();
         system->EndFrame();
         system->SwapBuffers();

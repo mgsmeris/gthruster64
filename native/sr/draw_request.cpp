@@ -298,6 +298,7 @@ struct StudioDrawer::Entered {
     void* material = nullptr;   // to bind; null when the mesh is left out
     bool proxies = false;       // the material runs proxies, once more with the bind
     bool ran = false;           // going through the mesh again would write again: a proxy was called, or a shadow took its mesh's material
+    RenderFront::Ready ready = RenderFront::Ready::Proxies;   // what the front said; Proxies too when it was not asked: $lightmap is still to be seen to
     bool plain = false;         // drawn in whichever pass comes first, however translucent
 };
 
@@ -309,7 +310,7 @@ StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const D
     const OverrideState::Choice choice = pass.overrides.choose(texture, own);
     if (!args.runsProxies && choice.type == OverrideType::Normal) return {choice.material};   // what the first instance left in the material holds
     const Entered entered = readyMaterial(block, args, pass, choice, texture, own);
-    if (entered.material) front_.setLightmap(entered.material, pass.lightmap);
+    if (entered.material && entered.ready == RenderFront::Ready::Proxies) front_.setLightmap(entered.material, pass.lightmap);
     return entered;
 }
 
@@ -335,7 +336,9 @@ StudioDrawer::Entered StudioDrawer::readyMaterial(const ContextBlock& block, con
             return entered;
         }
     }
-    if (choice.material && front_.modulate(choice.material, block.color, block.alpha) && args.runsProxies) {
+    if (!choice.material) return entered;
+    entered.ready = front_.ready(choice.material, block.color, block.alpha, pass.lightmap);
+    if (entered.ready == RenderFront::Ready::Proxies && args.runsProxies) {
         entered.proxies = entered.ran = true;
         front_.runProxies(choice.material, pass.proxyData);
     }
@@ -379,7 +382,9 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
             if (!entered.material) return;
             const bool bindRuns = front_.bindRunsProxies();
             if (entered.proxies && !bindRuns) front_.runProxies(entered.material, pass.proxyData);
-            const bool blended = entered.plain ? second : front_.isTranslucent(entered.material);
+            const bool blended = entered.plain                                      ? second
+                                 : entered.ready == RenderFront::Ready::Proxies ? front_.isTranslucent(entered.material)
+                                                                                : entered.ready == RenderFront::Ready::Translucent;
             met |= blended;
             if (blended == second) writeEyeOf(mesh, entered.material);
             if (blended == second && pass.binds) return add(mesh, entered.material);

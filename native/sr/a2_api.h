@@ -8,6 +8,7 @@
 #include "bone_matrix.h"
 #include "geometry_api.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -172,6 +173,20 @@ public:
     // $translucent_material of a material that builds shadows, if it has one: `behind`, the material it stands in front of (may be null),
     // when that has holes or is blended, and none otherwise. The shader cuts the shadow with its texture.
     virtual void setShadowedMaterial(void* shadow, void* behind) { (void)shadow; (void)behind; }
+    // modulate, and what follows for a material without proxies: setLightmap and isTranslucent. With proxies they run in between.
+    enum class Ready : uint8_t { Proxies, Opaque, Translucent };
+    virtual Ready ready(void* material, const float* color, float alpha, void* lightmap) {
+        if (modulate(material, color, alpha)) return Ready::Proxies;
+        setLightmap(material, lightmap);
+        return isTranslucent(material) ? Ready::Translucent : Ready::Opaque;
+    }
+    // hasProxies and countsProxies of a material whose answer the caller keeps for as long as *proxyChanges() has the same value (never
+    // 0). Without proxyChanges it has to ask every time.
+    enum class ProxyUse : uint8_t { None, Repeatable, Counted };
+    virtual ProxyUse proxyUse(void* material) {
+        return !hasProxies(material) ? ProxyUse::None : countsProxies(material) ? ProxyUse::Counted : ProxyUse::Repeatable;
+    }
+    virtual const std::atomic<uint32_t>* proxyChanges() { return nullptr; }
     // Whether modulate with these values and setLightmap without a lightmap would change nothing.
     virtual bool holdsDrawState(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;

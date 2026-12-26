@@ -246,6 +246,8 @@ void Material::requestLoad(G64Priority priority) {
     if (!unread_ && (renderState_ || page_ || !dict_.shaderRuntime() || (!precachedVars_ && !source_))) return;
     // Never in the frame class: a texture header wait helps with frame jobs, also while its thread holds the shader entry lock,
     // which a material job takes again (the lock is not recursive). A thread that needs the material runs its job itself.
+    proxiesMayChange();
+    translucentAt_.reset();   // so holdsDraw says no without a look at what the job writes
     loader.schedule(ticket_, (std::max)(priority, G64_LOAD));
 }
 
@@ -429,6 +431,7 @@ bool Material::buildVars() {
     shaderDef_ = nullptr;
     renderState_.reset();
     const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
+    proxiesMayChange();
     declaresProxies_ = false;
     if (root != VmtDoc::kNone)
         if (const uint32_t proxies = source_->find(root, "Proxies"); proxies != VmtDoc::kNone) declaresProxies_ = source_->firstChild(proxies) != VmtDoc::kNone;
@@ -560,6 +563,7 @@ void Material::buildSubRect(uint32_t root) {
 void Material::adoptPage(Material* page) {
     if (page_) page_->DecrementReferenceCount();
     page_ = page;
+    proxiesMayChange();
 }
 
 bool Material::flag(uint32_t bit) const {
@@ -824,6 +828,7 @@ void Material::DeleteIfUnreferenced() {
 }
 
 void Material::buildProxies() {
+    proxiesMayChange();
     if (source_) proxies_.build(dict_.proxyHost(), this, name_, *source_, shaderSection_);
     proxiesBuilt_ = true;
 }
@@ -842,7 +847,9 @@ void Material::Uncache(bool preserveVars) {
     }
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
     renderState_.reset();
+    translucentAt_.reset();
     releaseRepresentativeTexture();
+    proxiesMayChange();
     proxies_.release();
     proxiesBuilt_ = false;
     // As stock (0x1240F): a material told to keep them has its vars for as long as anything holds it.
@@ -896,6 +903,7 @@ bool Material::adoptReplacement(uint32_t generation) {
     std::swap(mappingHeight_, other.mappingHeight_);
     std::swap(reflectivity_, other.reflectivity_);
     // The proxies hold the old vars: they stay with them, and the next bind makes new ones.
+    proxiesMayChange();
     proxies_.swap(other.proxies_);
     proxiesBuilt_ = false;
     changeId_.fetch_add(1, std::memory_order_relaxed);
@@ -996,6 +1004,16 @@ bool Material::countsProxies() {
     return !proxiesBuilt_ || !proxies_.repeatable();
 }
 
+Material::ProxyUse Material::proxyUse() {
+    settle();
+    proxiesAsked_.store(true, std::memory_order_relaxed);
+    if (Material* page = subRectPage()) return page->proxyUse();
+    if (!HasProxy()) return ProxyUse::None;
+    const bool counted = countsProxies();
+    proxiesAsked_.store(true, std::memory_order_relaxed);   // countsProxies may have made them, which is a change
+    return counted ? ProxyUse::Counted : ProxyUse::Repeatable;
+}
+
 bool Material::IsTranslucent() {
     if (Material* page = subRectPage()) return page->IsTranslucent();
     return IsTranslucentInternal(GetAlphaModulation());
@@ -1009,8 +1027,10 @@ bool Material::translucentNow() {
         translucentOpaque_ = IsTranslucentInternal(1.0f);
         translucentAt_ = changeId;
     }
+    if (translucentOpaque_) return true;
+    if (modulationAt_ == changeId) return modulation_[3] < 1.0f && hasPasses();   // what $alpha has
     const MaterialVar* alpha = commonVar(kAlphaVar);
-    return translucentOpaque_ || (alpha && alpha->m_VecVal[0] < 1.0f && hasPasses());
+    return (alpha && alpha->m_VecVal[0] < 1.0f && hasPasses());
 }
 
 void Material::DrawMesh(VertexCompressionType_t compression) {
@@ -1074,6 +1094,7 @@ void Material::becomeErrorShader(MaterialShaderRuntime& runtime) {
     constexpr int kKeptFlags = 0x800;
     Warn("Material \"%s\":\n   No render states in shader \"%s\"\n", GetName(), shaderName_.c_str());
     const int kept = vars_.empty() ? 0 : vars_[0]->GetIntValueInternal() & kKeptFlags;
+    proxiesMayChange();
     proxies_.release();
     releasePublishedVars();
     closeBlockPool();

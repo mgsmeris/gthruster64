@@ -96,7 +96,6 @@ public:
     void beginPropPass() { services_->front->beginPropPass(); }
     void endPropPass() { services_->front->endPropPass(); }
     bool overridden() const;
-    int propMaterials(const void* hardwareData, void* const** list) const;
     PropPass::Proxies propProxies(const void* hardwareData) const;
     bool propHoldsWhite(const void* hardwareData, int skin) const;
     void passPropBy(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags);
@@ -190,6 +189,7 @@ private:
 
     ServiceProvider* provider_;
     std::optional<FrontServices> services_;
+    const std::atomic<uint32_t>* proxyChanges_ = nullptr;   // the front's; set by attach
     StudioCvars cvars_;
     std::unique_ptr<EyeGlint> glint_;
     std::optional<StudioDrawer> drawer_;

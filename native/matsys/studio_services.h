@@ -46,6 +46,8 @@ public:
     sr::BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
     bool hasProxies(void* material) override;
     bool countsProxies(void* material) override;
+    ProxyUse proxyUse(void* material) override;
+    const std::atomic<uint32_t>* proxyChanges() override;
     void runProxies(void* material, void* proxyData) override;
     bool isTranslucent(void* material) override;
     void* depthMaterial(void* material, bool colour) override;
@@ -54,6 +56,7 @@ public:
     bool holdsDrawState(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;
+    Ready ready(void* material, const float* color, float alpha, void* lightmap) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;

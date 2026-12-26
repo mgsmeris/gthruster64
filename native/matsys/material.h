@@ -126,7 +126,10 @@ public:
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
     // Proxies run, in the order added, every time the material is bound. The material gives each back to its factory
     // when it is destroyed. `factory` made the proxy and stays alive for as long as the material does.
-    void addProxy(IMaterialProxy* proxy, IMaterialProxyFactory* factory) { proxies_.add(proxy, factory); }
+    void addProxy(IMaterialProxy* proxy, IMaterialProxyFactory* factory) {
+        proxiesMayChange();
+        proxies_.add(proxy, factory);
+    }
     // Makes the proxies of the .vmt once after the vars are ready; a no-op until the material is uncached again. Game thread
     // only: the factory and every proxy's Init are client.dll code that may reach Lua, and the game thread iterates the
     // proxies at each bind. Precache does not make them, since the render thread precaches materials as it draws.
@@ -175,6 +178,23 @@ public:
                (!color || (modulation_[0] == color[0] && modulation_[1] == color[1] && modulation_[2] == color[2]));
     }
     void modulateUnreported(const float* color, float alpha);
+    // The same for $lightmap and a draw with the lightmap `texture`, which is null for most: whether a write would change nothing. Never
+    // for a material with proxies, which see to it anew for every mesh, or a sub-rectangle, whose page has the variable.
+    bool holdsLightmap(const void* texture) const {
+        return (knownVarsFound_ & kLightmapHeld) && lightmapAt_ == changeId_.load(std::memory_order_relaxed) && lightmapHeld_ == texture;
+    }
+    // Whether modulateUnreported and a write of $lightmap would change nothing, and with that whether the material is translucent now.
+    bool holdsDraw(const float* color, float alpha, const void* lightmap, bool* translucent) const {
+        if (!translucentAt_ || !holdsLightmap(lightmap) || translucentAt_ != lightmapAt_ || !holdsModulation(color, alpha)) return false;
+        *translucent = translucentOpaque_ || alpha < 1.0f;
+        return true;
+    }
+    void noteLightmap(const void* texture) {
+        if (page_ || loadPending() || HasProxy()) return;
+        lightmapHeld_ = texture;
+        lightmapAt_ = changeId_.load(std::memory_order_relaxed);
+        knownVarsFound_ |= kLightmapHeld;
+    }
     // Whether the published block has other values of $color and $alpha than the material.
     bool tintUnpublished() const;
     void reportTint() { changeId_.fetch_add(1, std::memory_order_relaxed); }
@@ -227,6 +247,10 @@ public:
     bool HasProxy() const override;                                             // page
     // Whether somebody can tell how often and in which order the proxies run (MaterialProxySet::repeatable). Game thread.
     bool countsProxies();
+    // Both in one, for a caller that keeps the answer until proxyChanges() has another value. Game thread.
+    enum class ProxyUse : uint8_t { None, Repeatable, Counted };
+    ProxyUse proxyUse();
+    static const std::atomic<uint32_t>& proxyChanges() { return s_proxyChanges; }
     bool UsesEnvCubemap() override;                                             // page
     bool NeedsTangentSpace() override;                                          // page
     bool NeedsPowerOfTwoFrameBufferTexture(bool checkThisFrame = true) override;   // page
@@ -361,6 +385,23 @@ private:
     void rebuildParamPointers();
     void closeBlockPool();
 
+    // What every mesh of a model draw asks (holdsDraw), on one cache line.
+    alignas(64) std::atomic<uint32_t> changeId_{0};
+    std::optional<uint32_t> translucentAt_;               // the change id translucentOpaque_ was found at
+    bool translucentOpaque_ = false;                      // whether the material is translucent at full $alpha
+    std::optional<uint32_t> modulationAt_;    // the change id at which modulation_ was written
+    uint32_t lightmapAt_ = 0;
+    const void* lightmapHeld_ = nullptr;
+    float modulation_[4] = {};                // $color, NaN while only $alpha is known, and $alpha
+    uint8_t knownVarsFound_ = 0;
+    static constexpr uint8_t kLightmapHeld = 0x80;   // a bit of knownVarsFound_: lightmapHeld_ is the draw $lightmap was written for at lightmapAt_
+    // Whether somebody keeps what proxyUse answered, and how often such an answer may have changed.
+    std::atomic<bool> proxiesAsked_{false};
+    static inline std::atomic<uint32_t> s_proxyChanges{1};
+    void proxiesMayChange() {
+        if (proxiesAsked_.load(std::memory_order_relaxed) && proxiesAsked_.exchange(false, std::memory_order_relaxed)) s_proxyChanges.fetch_add(1, std::memory_order_release);
+    }
+
     MaterialDict& dict_;
     const std::shared_ptr<LoadTicket> ticket_;   // the load job; Idle for as long as nothing was requested
     std::string name_;
@@ -371,10 +412,9 @@ private:
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     // Vars asked for by name very often: in vars_, once their bit in knownVarsFound_ is set; every change of vars_ clears the bits.
-    enum class KnownVar : uint8_t { TreeSway, Lightmap, Count };
+    enum class KnownVar : uint8_t { TreeSway, Lightmap, Count };   // at most seven: kLightmapHeld is the eighth bit
     MaterialVar* knownVar(KnownVar which);
     MaterialVar* knownVars_[static_cast<size_t>(KnownVar::Count)] = {};
-    uint8_t knownVarsFound_ = 0;
     std::string shaderOverride_;
     uint32_t shaderSection_ = VmtDoc::kNone;   // in source_: its keys come before the root's
     std::vector<uint32_t> textNodes_;          // in source_: numbers that count as text (readKeys)
@@ -396,8 +436,6 @@ private:
     const uint64_t serial_ = s_nextSerial.fetch_add(1, std::memory_order_relaxed);
     VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
     uint32_t publishedChangeId_ = 0;
-    std::optional<uint32_t> modulationAt_;    // the change id at which modulation_ was written
-    float modulation_[4] = {};                // $color, NaN while only $alpha is known, and $alpha
     bool tintMoved_ = false;                  // modulateUnreported wrote since the block was published
     float publishedTint_[4] = {};
     void readTint(float tint[4]) const;
@@ -419,7 +457,6 @@ private:
     int minLightmapPage_ = 0;
     int maxLightmapPage_ = 0;
     // Counts var changes; a shader that sets a var while drawing reports it from the render thread, so it is atomic.
-    std::atomic<uint32_t> changeId_{0};
     uint16_t handle_ = 0xFFFF;
     bool manual_;
     bool error_ = false;
@@ -428,8 +465,6 @@ private:
     enum class Declared : uint8_t { Unknown, None, Proxies };
     std::atomic<Declared> declared_{Declared::Unknown};   // declaresProxies_ for a thread that does not wait for the job
     bool onModel_ = false;
-    std::optional<uint32_t> translucentAt_;               // the change id translucentOpaque_ was found at
-    bool translucentOpaque_ = false;                      // whether the material is translucent at full $alpha
     bool declaresProxies_ = false;  // the .vmt has a "Proxies" block (HasProxy answers before the proxies are made)
     bool precached_ = false;
     bool precachedVars_ = false;

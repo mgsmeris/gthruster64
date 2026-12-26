@@ -113,6 +113,7 @@ uint32_t attenuationFlags(const LightDesc& light) {
 
 void StudioRenderFront::attach(const FrontServices& services) {
     services_ = services;
+    proxyChanges_ = services.front->proxyChanges();
     build_.emplace(*services.jobs, *services.materials, *services.geometry);
     drawer_.emplace(*services.front, *services.jobs, services.mode);
     // Connect runs on the game thread, the only thread that adds to the drawer's open batch.
@@ -602,7 +603,7 @@ bool StudioRenderFront::entityHiddenByOccluders(const DrawModelInfo& info, const
 bool StudioRenderFront::drawsPastDepth(const HardwareModel& model) const {
     const auto shows = [&](void* material) { return material && services_->front->drawsPastDepth(material); };
     return overridesDrawPastDepth() ||
-           (!context_.current().overrides.forced && std::any_of(model.materials.begin(), model.materials.end(), shows));
+           (!context_.current().overrides.hidesModelMaterials() && std::any_of(model.materials.begin(), model.materials.end(), shows));
 }
 
 bool StudioRenderFront::overridesDrawPastDepth() const {
@@ -615,7 +616,7 @@ bool StudioRenderFront::overridesDrawPastDepth() const {
 // Entities ask every time, as Lua may change a material around a single draw.
 bool StudioRenderFront::staticPropDrawsPastDepth(HardwareModel* model) const {
     if (overridesDrawPastDepth()) return true;
-    if (context_.current().overrides.forced) return false;
+    if (context_.current().overrides.hidesModelMaterials()) return false;
     const uint64_t frame = services_->front->recordingFrame();
     if (model->pastDepthFrame != frame) {
         model->pastDepthFrame = frame;
@@ -645,23 +646,23 @@ bool StudioRenderFront::overridden() const {
            std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), [](const void* material) { return material != nullptr; });
 }
 
-int StudioRenderFront::propMaterials(const void* hardwareData, void* const** list) const {
-    const HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
-    if (!model) return 0;
-    *list = model->materials.data();
-    return static_cast<int>(model->materials.size());
-}
-
 PropPass::Proxies StudioRenderFront::propProxies(const void* hardwareData) const {
-    void* const* list = nullptr;
-    const int count = propMaterials(hardwareData, &list);
-    PropPass::Proxies found = PropPass::Proxies::None;
-    for (int i = 0; i < count; ++i) {
-        if (!list[i] || !services_->front->hasProxies(list[i])) continue;
-        if (services_->front->countsProxies(list[i])) return PropPass::Proxies::Counted;
-        found = PropPass::Proxies::Repeatable;
+    HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
+    if (!model) return PropPass::Proxies::None;
+    // Taken before the materials are asked: a change that comes in between is then seen by the next question.
+    const uint32_t changes = proxyChanges_ ? proxyChanges_->load(std::memory_order_acquire) : 0;
+    if (changes == 0 || model->proxiesAt != changes) {
+        RenderFront::ProxyUse most = RenderFront::ProxyUse::None;
+        for (void* material : model->materials)
+            if (material) most = (std::max)(most, services_->front->proxyUse(material));
+        model->proxies = most;
+        model->proxiesAt = changes;
     }
-    return found;
+    switch (model->proxies) {
+        case RenderFront::ProxyUse::None: return PropPass::Proxies::None;
+        case RenderFront::ProxyUse::Repeatable: return PropPass::Proxies::Repeatable;
+        default: return PropPass::Proxies::Counted;
+    }
 }
 
 bool StudioRenderFront::propHoldsWhite(const void* hardwareData, int skin) const {
