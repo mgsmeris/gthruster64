@@ -264,11 +264,17 @@ private:
     {
         packets_++;
         updates_ += At<uint32_t>(message, OffUpdatedEntries);
-        updating_(true);
-        const bool result = stockUpdates_(handler, message);
-        updating_(false);
-        return result;
+        const Updating told;
+        return stockUpdates_(handler, message);
     }
+    // Ends also when the engine leaves its handler by an exception.
+    struct Updating
+    {
+        Updating() { updating_(true); }
+        ~Updating() { updating_(false); }
+        Updating(const Updating&) = delete;
+        Updating& operator=(const Updating&) = delete;
+    };
     static inline UpdatingFn updating_ = nullptr;
     static inline UpdatesFn stockUpdates_ = nullptr;        // kept after Remove: a call may be on its way through CountUpdates
     static inline uint64_t packets_ = 0, updates_ = 0;      // game thread
