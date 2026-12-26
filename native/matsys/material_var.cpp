@@ -460,6 +460,7 @@ void MaterialVar::SetTextureValue(ITexture* texture) {   // 0x27A80
 }
 
 void MaterialVar::assignValue(const MaterialVar& source) {
+    dropKept();
     m_intVal = source.m_intVal;
     std::copy(source.m_VecVal, source.m_VecVal + kVecComponents, m_VecVal);
     m_typeBits = source.m_typeBits;
