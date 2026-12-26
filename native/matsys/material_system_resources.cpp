@@ -30,10 +30,6 @@ constexpr const char* kShaderFlagNames[] = {
     "$noalphamod", "$envmapcameraspace", "$basealphaenvmapmask", "$translucent", "$normalmapalphaenvmapmask", "$softwareskin",
     "$opaquetexture", "$envmapmode", "$nodecal", "$halflambert", "$wireframe", "$allowalphatocoverage"};
 
-std::string lowered(std::string text) {
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return text;
-}
 
 }   // namespace
 
@@ -131,11 +127,6 @@ void MaterialSystem::registerConsole() {
 // As stock, whose console variables leave with Disconnect: a DLL unloaded after this one walks the console's list.
 void MaterialSystem::unregisterConsole() {
     if (console_) console_->console().unregisterAll();
-}
-
-std::string MaterialSystem::resolveAlias(const char* name) const {
-    const auto found = textureAliases_.find(lowered(name));
-    return found == textureAliases_.end() ? std::string(name) : found->second;
 }
 
 void MaterialSystem::forEachMaterial(void (*action)(Material&, void*), void* context) {
@@ -329,11 +320,11 @@ ITexture* MaterialSystem::FindTexture(char const* textureName, const char* textu
         Warn("Texture %s asked for before the device exists\n", textureName ? textureName : "");
         return nullptr;
     }
-    return live()->textures().services().load(resolveAlias(textureName).c_str(), textureGroupName ? textureGroupName : "",
+    return live()->textures().services().load(textureName, textureGroupName ? textureGroupName : "",
                                                 additionalCreationFlags);
 }
 
-bool MaterialSystem::IsTextureLoaded(char const* textureName) const { return live() && live()->textures().isLoaded(resolveAlias(textureName).c_str()); }
+bool MaterialSystem::IsTextureLoaded(char const* textureName) const { return live() && live()->textures().isLoaded(textureName); }
 bool MaterialSystem::TextureExistsByName(const char* name) { return tail_ && tail_->textureExistsByName(name); }
 
 ITexture* MaterialSystem::CreateProceduralTexture(const char* textureName, const char* textureGroupName, int width, int height, ImageFormat format,
@@ -373,7 +364,7 @@ ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx(const char* name, int
     // Stock's name for a target without one, and its lookup: the name first, then what the name is an alias of (0x4D5B0).
     static int unnamed = 0;
     std::string known = name ? name : "__render_target_" + std::to_string(unnamed++);
-    if (name && !live()->textures().isLoaded(name) && live()->textures().isLoaded(resolveAlias(name).c_str())) known = resolveAlias(name);
+    if (name && live()->textures().isLoaded(name)) known = live()->textures().realName(name);
     RenderTargetRequest request;
     request.width = width;
     request.height = height;
@@ -399,8 +390,8 @@ ITexture* MaterialSystem::CreateNamedRenderTargetTextureEx2(const char* name, in
     return CreateNamedRenderTargetTextureEx(name, width, height, sizeMode, format, depth, textureFlags, renderTargetFlags);
 }
 
-void MaterialSystem::AddTextureAlias(const char* alias, const char* realName) { textureAliases_[lowered(alias)] = realName; }
-void MaterialSystem::RemoveTextureAlias(const char* alias) { textureAliases_.erase(lowered(alias)); }
+void MaterialSystem::AddTextureAlias(const char* alias, const char* realName) { textureNames_.setAlias(g64tex::TextureSystem::normalizeName(alias), realName); }
+void MaterialSystem::RemoveTextureAlias(const char* alias) { textureNames_.removeAlias(g64tex::TextureSystem::normalizeName(alias)); }
 void MaterialSystem::SetExcludedTextures(const char*) { G64_UNIMPLEMENTED(); }
 void MaterialSystem::UpdateExcludedTextures() { G64_UNIMPLEMENTED(); }
 bool MaterialSystem::SupportsShadowDepthTextures() { return api_ && api_->SupportsShadowDepthTextures(); }
@@ -417,6 +408,7 @@ ImageFormat MaterialSystem::GetNullTextureFormat() { return api_ ? api_->GetNull
 // apart and each change of material started a sort id of its own: 25067 on rp_paralake_city_v6 against stock's 2943.
 void MaterialSystem::BeginLightmapAllocation() {
     if (!backend_) return;
+    textureNames_.setLightmapPages(0);
     backend_->lightmapSystem().beginAllocation();
     constexpr int kNoPageYet = 9999;
     int enumerationId = 0;
@@ -427,7 +419,11 @@ void MaterialSystem::BeginLightmapAllocation() {
         material.SetEnumerationID((*static_cast<int*>(context))++);
     }, &enumerationId);
 }
-void MaterialSystem::EndLightmapAllocation() { if (backend_) backend_->lightmapSystem().endAllocation(); }
+void MaterialSystem::EndLightmapAllocation() {
+    if (!backend_) return;
+    backend_->lightmapSystem().endAllocation();
+    textureNames_.setLightmapPages(backend_->lightmapSystem().pageCount());
+}
 
 int MaterialSystem::AllocateLightmap(int width, int height, int offsetIntoLightmapPage[2], IMaterial* material) {
     return backend_ ? backend_->lightmapSystem().allocate(width, height, offsetIntoLightmapPage, material) : -1;

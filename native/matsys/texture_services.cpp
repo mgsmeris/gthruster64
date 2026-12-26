@@ -97,7 +97,36 @@ ITexture* StreamingTextureServices::wrap(g64tex::Texture* texture) {
     return reinterpret_cast<ITexture*>(static_cast<g64tex::gmod::ITexture*>(front));
 }
 
-ITexture* StreamingTextureServices::load(const char* name, const char* textureGroup, int) {
+std::string StreamingTextureServices::realName(const char* name) const {
+    std::string real = name ? name : "";
+    constexpr int kMostAliases = 8;   // stock follows them without end
+    for (int i = 0; names_ && i < kMostAliases; ++i) {
+        std::optional<std::string> behind = names_->aliased(g64tex::TextureSystem::normalizeName(real));
+        if (!behind || system_.findLoaded(real)) break;
+        real = std::move(*behind);
+    }
+    return real;
+}
+
+std::string StreamingTextureServices::nameToLoad(const char* name, std::string real) const {
+    return !name || system_.findLoaded(real) ? std::move(real) : std::string(name);
+}
+
+ITexture* StreamingTextureServices::lightmapPage(const std::string& name) {
+    if (!names_ || name.find('[') == std::string::npos || system_.findLoaded(name)) return nullptr;
+    return reinterpret_cast<ITexture*>(static_cast<g64tex::gmod::ITexture*>(names_->lightmapPage(g64tex::TextureSystem::normalizeName(name))));
+}
+
+bool StreamingTextureServices::isLoaded(const char* name) {
+    const std::string real = realName(name);
+    return system_.findLoaded(real) || lightmapPage(real);
+}
+
+ITexture* StreamingTextureServices::load(const char* wantedName, const char* textureGroup, int) {
+    std::string real = realName(wantedName);
+    if (ITexture* page = lightmapPage(real)) return page;
+    real = nameToLoad(wantedName, std::move(real));
+    const char* name = real.c_str();
     // The creation flags a material asks for (the normal map flag) are properties the file already carries.
     g64tex::Texture* texture = system_.loadFile(name, textureGroup);
     // Nobody made the copy of the frame that a material names: stock shows the frame itself (0x1BF17).
@@ -113,25 +142,32 @@ ITexture* StreamingTextureServices::load(const char* name, const char* textureGr
 }
 
 ITexture* StreamingTextureServices::loadCubeMap(const char* name, int) {
-    g64tex::Texture* texture = system_.loadFile(name, kCubeMapGroup);
+    std::string real = realName(name);
+    if (ITexture* page = lightmapPage(real)) return page;
+    g64tex::Texture* texture = system_.loadFile(nameToLoad(name, std::move(real)), kCubeMapGroup);
     system_.tellMessages(*texture);
     return wrap(texture);
 }
 
 ITexture* StreamingTextureServices::readAhead(const char* name, const char* textureGroup, bool cubemap) {
-    return wrap(system_.loadFile(name, cubemap ? kCubeMapGroup : textureGroup));
+    std::string real = realName(name);
+    if (ITexture* page = lightmapPage(real)) return page;
+    return wrap(system_.loadFile(nameToLoad(name, std::move(real)), cubemap ? kCubeMapGroup : textureGroup));
 }
 
 bool StreamingTextureServices::awaitHeader(ITexture* texture) {
     g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
-    if (!front) return false;
+    if (!front) return LightmapPageTexture::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture)) != nullptr;
     front->texture().waitForHeader();
     return front->texture().state() != g64tex::TextureState::Failed;
 }
 
 ShaderApiTextureHandle StreamingTextureServices::apiHandle(ITexture* texture, int frame, int) {
     g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
-    if (!front) return 0;
+    if (!front) {
+        const LightmapPageTexture* page = LightmapPageTexture::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture));
+        return names_ && page ? names_->lightmapHandle(*page) : 0;
+    }
     g64tex::Texture& source = front->texture();
     const uint32_t frames = source.headerReady() ? source.props().frames : 1;
     const uint32_t frameIndex = frames > 1 && frame > 0 ? static_cast<uint32_t>(frame) % frames : 0;

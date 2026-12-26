@@ -6,7 +6,6 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "game_files.h"
@@ -20,6 +19,7 @@
 #include "shader_util.h"
 #include "studio_services.h"
 #include "system_tail.h"
+#include "texture_names.h"
 
 namespace g64ms {
 
@@ -108,7 +108,6 @@ private:
     ShaderDeviceInfo_t deviceInfo(const MaterialSystem_Config_t& config) const;
     RenderMode renderMode() const;
     void forEachMaterial(void (*action)(Material&, void*), void* context);
-    std::string resolveAlias(const char* name) const;
 
     CreateInterfaceFn appFactory_ = nullptr;
     CreateInterfaceFn fileSystemFactory_ = nullptr;
@@ -146,7 +145,7 @@ private:
     std::vector<ModeChangeCallbackFunc_t> modeChangeCallbacks_;
     std::vector<MaterialBufferReleaseFunc_t> releaseFuncs_;
     std::vector<MaterialBufferRestoreFunc_t> restoreFuncs_;
-    std::unordered_map<std::string, std::string> textureAliases_;
+    TextureNames textureNames_;
     std::recursive_mutex lock_;
 
     std::unique_ptr<LightmapPages> lightmaps_;
@@ -159,7 +158,7 @@ private:
     ITexture* defaultCubemaps_[2] = {};  // without and with HDR; held as errorTexture_
     ITexture* errorTexture_ = nullptr;   // the texture named "error", one reference held while the device exists
     PrefetchService prefetch_;   // G64MaterialSystem001, served while the backend exists
-    StudioServices studio_;      // G64StudioServices006: the renderer's part of studiorender's draw path, served in the modes with a render queue
+    StudioServices studio_;      // G64StudioServices007: the renderer's part of studiorender's draw path, served in the modes with a render queue
     std::unique_ptr<SystemTail> tail_;
     std::unique_ptr<SystemConsole> console_;
 };

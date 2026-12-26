@@ -174,6 +174,7 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
         return false;
     }
     lightmaps_ = std::make_unique<LightmapPages>(*api_);
+    textureNames_.usePages([pages = lightmaps_.get()](int page) { return pages->handle(page); });
     util_ = std::make_unique<ShaderUtil>(config_, *lightmaps_);
     util_->setShaderApi(api_);
     colorCorrection_ = std::make_unique<ColorCorrectionService>(*api_, *files_);
@@ -211,6 +212,7 @@ void MaterialSystem::Disconnect() {
     connected_ = false;
     colorCorrection_.reset();
     util_.reset();
+    textureNames_.usePages(nullptr);
     lightmaps_.reset();
     files_.reset();
 }
@@ -374,7 +376,7 @@ bool MaterialSystem::createBackend(void* window, const MaterialSystem_Config_t& 
 
 bool MaterialSystem::createAssets() {
     if (backend_) return true;
-    RenderBackendParts parts{*api_, *device_, *shadow_, *hardware_, config_, *util_, *lightmaps_, *files_, appFactory_, renderMode(), shaderDllPaths(),
+    RenderBackendParts parts{*api_, *device_, *shadow_, *hardware_, config_, *util_, *lightmaps_, *files_, textureNames_, appFactory_, renderMode(), shaderDllPaths(),
                              static_cast<const ToneMapSettingsSource*>(this)};
     backend_ = RenderBackend::create(parts);
     if (!backend_) return false;
@@ -602,7 +604,7 @@ bool MaterialSystem::renderQueueTooLarge() {
 
 void MaterialSystem::waitForRenderQueue() { if (live()) live()->drain(); }
 void MaterialSystem::flushRenderQueue() { if (live()) live()->flush(); }
-bool MaterialSystem::textureExists(const char* name) { return live() && live()->textures().isLoaded(resolveAlias(name).c_str()); }
+bool MaterialSystem::textureExists(const char* name) { return live() && live()->textures().isLoaded(name); }
 bool MaterialSystem::unloadTestEnabled() { return false; }
 void MaterialSystem::message(const char* text) { Warn("%s", text); }
 

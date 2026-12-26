@@ -82,7 +82,7 @@ std::unique_ptr<RenderBackend> RenderBackend::create(const RenderBackendParts& p
 bool RenderBackend::attachDevice() {
     if (hasDevice()) return true;
     const RenderBackendParts& parts = parts_;
-    stack_ = TextureStack::create(parts.files);
+    stack_ = TextureStack::create(parts.files, &parts.textureNames);
     if (!stack_) return false;
     shaders_->setTextures(&stack_->services());
     shaders_->setLocalCubemapSource(&parts.util);

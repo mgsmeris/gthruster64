@@ -25,12 +25,14 @@ struct RenderTargetRequest {
     uint32_t renderTargetFlags = 0;
 };
 
+class TextureNames;
+
 class TextureStack {
 public:
     // `searchPaths` are directories and "*_dir.vpk" packs in lookup order. Null when the texture system cannot start.
     static std::unique_ptr<TextureStack> create(const std::vector<std::string>& searchPaths);
-    // Reads files through `files`, which must outlive the stack (the game's file system).
-    static std::unique_ptr<TextureStack> create(const g64tex::FileOpener& files);
+    // Reads files through `files`, which must outlive the stack (the game's file system), and so must `names`.
+    static std::unique_ptr<TextureStack> create(const g64tex::FileOpener& files, TextureNames* names);
     ~TextureStack();
     TextureStack(const TextureStack&) = delete;
     TextureStack& operator=(const TextureStack&) = delete;
@@ -38,8 +40,10 @@ public:
     TextureServices& services();
 
     // ---- the texture slots of IMaterialSystem. Each result carries one reference for the caller.
-    // True when a texture of this name was loaded or created.
+    // True when a texture of this name, or of the one it is an alias of, was loaded or created.
     bool isLoaded(const char* name) const;
+    // StreamingTextureServices::realName.
+    std::string realName(const char* name) const;
     // Starts loading a file texture nobody holds yet (any thread). The texture stays loaded for the game's own lookup.
     void prefetch(const char* name, const char* group);
     ITexture* createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags);

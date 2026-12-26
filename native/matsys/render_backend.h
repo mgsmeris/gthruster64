@@ -43,6 +43,7 @@ struct RenderBackendParts {
     ShaderUtil& util;
     LightmapPages& lightmaps;
     GameFiles& files;
+    TextureNames& textureNames;
     CreateInterfaceFn appFactory;
     RenderMode mode;
     std::vector<std::wstring> shaderDlls;   // loaded before the first material is made: the error material needs its shader

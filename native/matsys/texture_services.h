@@ -4,10 +4,12 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <string>
 
 #include "render/textures/gmod_texture.h"
 #include "sa12/sa12_import.h"
 #include "shader_services.h"
+#include "texture_names.h"
 
 namespace g64ms {
 
@@ -21,7 +23,8 @@ struct TextureFiltering {
 // the thread that binds textures.
 class StreamingTextureServices final : public TextureServices {
 public:
-    explicit StreamingTextureServices(g64tex::TextureSystem& system) : system_(system) {}
+    // `names` outlives the services; null for a stack whose names stand for themselves only.
+    explicit StreamingTextureServices(g64tex::TextureSystem& system, TextureNames* names = nullptr) : system_(system), names_(names) {}
     StreamingTextureServices(const StreamingTextureServices&) = delete;
     StreamingTextureServices& operator=(const StreamingTextureServices&) = delete;
     ~StreamingTextureServices() override;
@@ -42,6 +45,10 @@ public:
 
     // The game's ITexture for a library texture, made on first use; it lives as long as the texture.
     ITexture* wrap(g64tex::Texture* texture);
+    // Whether load would find a texture without reading a file.
+    bool isLoaded(const char* name);
+    // The name to load for `name`: itself when a texture has it, else what it is an alias of (0x4D5B0).
+    std::string realName(const char* name) const;
 
     // The filtering of every mipped texture, from now on and of the handles made so far. With the render thread idle.
     void setFiltering(const TextureFiltering& filtering);
@@ -104,7 +111,13 @@ private:
     // Every erase from the maps moves the generation, which empties the cache (its pointers may be gone).
     void forgetBindings() { ++bindingGeneration_; }
 
+    // The lightmap page `name` stands for, if it does.
+    ITexture* lightmapPage(const std::string& name);
+    // As stock (0x4D520): an alias only finds a texture that is in use; else the file of the name itself is loaded.
+    std::string nameToLoad(const char* name, std::string real) const;
+
     g64tex::TextureSystem& system_;
+    TextureNames* names_;
     TextureFiltering filtering_;
     std::map<g64tex::Texture*, FrameBindings> bindings_;
     // Render thread, as the maps: the bindings looked up last, direct-mapped by texture and frame key. A draw binds a handful of

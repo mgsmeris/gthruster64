@@ -21,6 +21,7 @@ struct TextureStack::Impl {
     g64fs::SearchPaths paths;                          // the search paths of the stack made from directories and packs
     std::unique_ptr<g64tex::SearchPathOpener> ownFiles;
     const g64tex::FileOpener* files = nullptr;
+    TextureNames* names = nullptr;
     g64tex::GpuUploader uploader;
     std::unique_ptr<g64tex::TextureSystem> system;
     std::unique_ptr<StreamingTextureServices> services;
@@ -43,8 +44,9 @@ std::unique_ptr<TextureStack> TextureStack::create(const std::vector<std::string
     return start(std::move(impl));
 }
 
-std::unique_ptr<TextureStack> TextureStack::create(const g64tex::FileOpener& files) {
+std::unique_ptr<TextureStack> TextureStack::create(const g64tex::FileOpener& files, TextureNames* names) {
     auto impl = std::make_unique<Impl>();
+    impl->names = names;
     impl->files = &files;
     return start(std::move(impl));
 }
@@ -62,13 +64,15 @@ std::unique_ptr<TextureStack> TextureStack::start(std::unique_ptr<Impl> impl) {
     config.files = impl->files;
     impl->system = g64tex::TextureSystem::create(config);
     if (!impl->system) return nullptr;
-    impl->services = std::make_unique<StreamingTextureServices>(*impl->system);
+    impl->services = std::make_unique<StreamingTextureServices>(*impl->system, impl->names);
     return std::unique_ptr<TextureStack>(new TextureStack(std::move(impl)));
 }
 
 TextureServices& TextureStack::services() { return *impl_->services; }
 
-bool TextureStack::isLoaded(const char* name) const { return impl_->system->findLoaded(name) != nullptr; }
+bool TextureStack::isLoaded(const char* name) const { return impl_->services->isLoaded(name); }
+
+std::string TextureStack::realName(const char* name) const { return impl_->services->realName(name); }
 
 void TextureStack::prefetch(const char* name, const char* group) {
     impl_->system->release(impl_->system->loadFile(name, group));
