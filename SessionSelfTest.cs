@@ -139,7 +139,7 @@ static class SessionSelfTest
         Check(a.Lua.Any(l => l.Row.Name == "HUDPaint" && l.Row.Counted), "its Lua rows");
         var text = SessionReport.Text(a);
         Check(text.Split('\n').Length <= 81, "the text has at most 80 lines", $"{text.Split('\n').Length - 1}");
-        Check(a.LuaOverheadShare is double lua && Near(lua, 0.035 * 0.5) && text.Contains("estimated for the exact Lua times"), "the recording's cost names the part of the exact Lua times", a.OverheadLine());
+        Check(a.LuaOverheadShare is double lua && Near(lua, 0.025 * 0.5) && text.Contains("estimated for the exact Lua times"), "the recording's cost names the part of the exact Lua times", a.OverheadLine());
         Check(!text.Contains("STEAM_") && !SessionHtml.Page(a).Contains("76561198"), "no ids in the report");
         var cut = SessionFile.Read(bytes.AsSpan(0, bytes.Length * 6 / 10), path);
         Check(!cut.Ended && cut.Frames.Rows is > 0 and < 3000 && SessionReport.Text(new SessionAnalysis(cut)).Contains("cut off"), "cut off in the middle it reads up to there", $"{cut.Frames.Rows} frames");

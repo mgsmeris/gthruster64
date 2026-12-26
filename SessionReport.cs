@@ -431,7 +431,7 @@ sealed class SessionAnalysis
         for (int i = 0; i < File.Seconds.Rows; i++) stopped += File.Seconds.Ms("suspended", i);
         OverheadShare = (game + stopped) / Math.Max(1e-9, Play.Sum(x => x.Ms));
         if (File.LuaRows.Count == 0) return;
-        const double OfLuaTime = 0.035;     // native/session/costtest.cpp: some 2.5 to 4 % of the time Lua runs, more for scripts that make very many tables
+        const double OfLuaTime = 0.025;     // native/session/costtest.cpp: up to 2.5 % of the time Lua runs, from run to run; more for scripts that make very many tables
         LuaOverheadShare = Missing("stages") ? null : OfLuaTime * (MeanMs("lua_hooks", Play) + MeanMs("lua_panels", Play)) / Math.Max(1e-9, Average);
     }
     public string OverheadLine()

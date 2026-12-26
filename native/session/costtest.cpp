@@ -30,7 +30,7 @@ constexpr int ScopesPerFrame = 900, LuaCallsPerFrame = 150, SlowEvery = 100, Slo
 enum class Parts { None, AllButLua, All };
 constexpr double FrameMs = 3, RenderMs = 2.5;
 // The middle round's cost of everything above, the Lua cost recorder included, in % of the game thread's 3 ms frame, 1.2 ms of which
-// are Lua. It is 1.9 to 2.4 %, more than half of it for the Lua cost recorder; over the limit something became more expensive.
+// are Lua. It is 1.7 to 2.4 %, 0.1 to 1.0 of them for the Lua cost recorder; over the limit something became more expensive.
 constexpr double MostOnGameThread = 3, MostOnRenderThread = 1;
 
 double g_ticksPerMs;
