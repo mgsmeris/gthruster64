@@ -39,6 +39,7 @@ struct SceneEffects
     float viewProjection[16] = {};
     float viewModelDepth = 0.0f;
     bool hdr = false;
+    bool foreignDepth = false;          // depth that is not the world's (ShaderApi::NoteForeignDepth)
 };
 
 struct RunThread

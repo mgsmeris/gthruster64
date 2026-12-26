@@ -131,12 +131,15 @@ private:
         PrepareFn fn;
     };
 
-    Chunk& chunkWithRoom(size_t bytes);
+    static Chunk& chunkWithRoom(std::vector<Chunk>& chunks, size_t& current, size_t bytes, size_t capacity);
 
     CommandHeader* last_ = nullptr;
 
+    // The chunks before the current one are full, those after it are empty: kept from an earlier recording.
     std::vector<Chunk> commandChunks_;
     std::vector<Chunk> dataPages_;
+    size_t commandChunk_ = 0;
+    size_t dataPage_ = 0;
     std::vector<Retained> retained_;
     std::vector<Preparation> preparations_;
     size_t commandCount_ = 0;

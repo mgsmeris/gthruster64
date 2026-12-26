@@ -8,10 +8,12 @@
 //     thread (the stages live in the job; the entry shows Reading until the block is published). Getters on any
 //     thread read an atomic state and, when Ready, an immutable published block.
 //   - Everything that touches another module (the studio renderer, physics, notifications) runs on the game
-//     thread, in `pump`, which every getter and MarkFrame call.
+//     thread, in `pump`, which every getter and MarkFrame call, and for meshes in `advanceBuilds`.
 //   - Without g64core or with SetAsyncLoad(type, false) a load completes inside the call that asked for it.
 //   - With the studio renderer's G64StudioRender001 the hardware mesh is built in two steps (PrepareModel on the
-//     workers, FinishModel on the game thread within a budget) and the getter answers null until it is done.
+//     workers, FinishModel on the game thread within a budget) and the getter answers null until it is done. MarkFrame
+//     drives the builds, not the getters: a burst of new entities asks thousands of times in one frame, and a mesh never
+//     appears between two uses of one frame. The collision set, which the engine waits for, does not wait for the mesh.
 //   - Over its budget (datacachesize) the cache evicts vertex data, hardware data and animation blocks, least
 //     recently used first (budget.cpp); a getter that finds one gone requests it again.
 // Threads: the interface slots other than the getters are for the game thread only.
@@ -21,6 +23,7 @@
 #include "gmod/g64_ext.h"
 #include "gmod/imdlcache_gmod.h"
 #include "gmod/studio_gmod.h"
+#include "name_ids.h"
 #include "scaled_collide.h"
 #include "virtual_model.h"
 #include "warm_list.h"
@@ -54,6 +57,7 @@ struct Block {
     StudioHwDataImage hardware = {};           // the hardware data the renderer filled
     VCollideImage collide = {};                // the physics module's collision set
     std::unique_ptr<VirtualModel> virtualModel;
+    std::unique_ptr<const HeaderNames> names;  // of a studiohdr, made when the first virtual model needs it
     size_t accountedBytes = 0;                 // what the section accounting was charged for this block
     bool borrowed = false;                     // a collision set that points into another model's (docs 10.4)
     MdlHandle owner = kInvalidMdlHandle;       // for a borrowed set: the model that owns the solids
@@ -158,7 +162,7 @@ public:
     bool verifyHeaders(const void* studioHdr);
     void* cacheVertexData(const void* studioHdr);
 
-    // G64DataCache001 (ext_interface.cpp)
+    // G64DataCache002 (ext_interface.cpp)
     void prefetchModel(const char* name, G64Priority priority);
     void getStats(ext::DcStats* stats);
     void setIdleCallback(void (*callback)(void*), void* context) { idleCallback_ = callback; idleContext_ = context; }
@@ -166,6 +170,8 @@ public:
     void setMapName(const char* name) { warm_.setMapName(name ? name : ""); }
     void setWarmListDirectory(const char* directory) { warm_.setDirectory(directory ? directory : ""); }
     ext::IG64DataCache::FileSizes fileSizes(const void* studioHdr, const void* vtx) const;
+    bool isLoading(MdlHandle handle, int type) const;
+    StudioHwDataImage* finishHardwareData(const void* studioHdr);
 
     size_t bytesInUse(DataType section) const;   // accounted bytes of ModelData, ModelMesh, AnimBlock
     // Frees the least recently used evictable data until the accounted bytes are within the budget; returns the
@@ -180,6 +186,7 @@ private:
     bool publishHeader(MdlHandle handle, Entry& e, std::vector<uint8_t>&& image);
     void useErrorModel(MdlHandle handle, Entry& e);
     void buildVirtualModel(MdlHandle handle, Entry& e);
+    IncludedModel mergeInput(MdlHandle handle, Entry& e);
     void notify(DataType type, MdlHandle handle, bool loaded);
     void unloadType(MdlHandle handle, Entry& e, DataType type, bool notifyUnload);
     void unloadAnimBlock(Entry& e, int index);
@@ -190,6 +197,13 @@ private:
     void drainRetired(bool all);
     void destroyEntries();
     void prefetchMaterials(const Entry& e);
+    struct MaterialQueue;
+    // With the queue's lock held: has a job of the names' class look at the queue, unless one is there already.
+    void submitMaterialJob();
+    template <bool MaterialQueue::*Queued>
+    static void materialJob(void* cache);
+    void drainMaterialQueue(std::unique_lock<std::mutex>& lock);
+    void cancelMaterialPrefetch();
 
     // loading (loaders.cpp)
     bool loadCoreModule();
@@ -200,7 +214,9 @@ private:
     bool asyncFor(DataType type) const;
     void waitFor(LoadJob* job);
     void pump(bool block);
-    bool finishJob(LoadJob* job, double deadlineMs);
+    bool finishJob(LoadJob* job);
+    void completeNow(LoadJob* job);
+    bool takeFromQueues(LoadJob* job);
     bool canFinish(const Entry& e, DataType type) const;
     void settle(MdlHandle handle, Entry& e, LoadJob* job);
     void account(DataType type, int64_t delta);
@@ -213,8 +229,12 @@ private:
     void stepPrefetch();
 
     // hardware builds through the studio renderer's extension (loaders.cpp)
-    enum class BuildStep { Pending, Done };
-    BuildStep driveBuild(LoadJob* job, Entry& e, double deadlineMs);
+    bool startBuild(LoadJob* job, Entry& e);
+    bool advanceBuild(LoadJob* job, uint64_t ticks);
+    void advanceBuilds(double budgetMs);
+    void advanceBuildsInMapLoad();
+    void finishBuilds();
+    void dropBuild(LoadJob* job);
     bool acceptHardware(bool built, Block& block);
 
     // collision sets (collision.cpp)
@@ -255,6 +275,9 @@ private:
     std::deque<LoadJob*> completed_;                      // decoded, waiting for the game thread
     std::vector<LoadJob*> active_;                        // every job not yet freed (game thread)
     std::vector<LoadJob*> deferred_;                      // decoded jobs whose finish step waits for another type or the budget
+    std::vector<LoadJob*> building_;                      // jobs whose mesh the studio renderer is building, oldest first
+    double finishSpentMs_ = 0.0;                          // of this frame's finish budget (with the studio renderer's extension)
+    double buildsAdvancedMs_ = 0.0;                       // when the builds were last advanced during a map load
     std::atomic<int> asyncSwitch_[kDataTypeCount];        // SetAsyncLoad overrides, -1: follow the console variable
     G64Priority requestPriority_ = G64_LOAD;              // the job class of the requests being made (G64_STREAM while prefetching)
     bool requestOverridesPriority_ = false;
@@ -262,6 +285,24 @@ private:
     // warm list and prefetch
     WarmList warm_;
     std::deque<std::string> prefetchQueue_;
+
+    // Names on their way to the material system. The probes and the reading of the files are a job's, one at a time however many
+    // models are loaded: the names of a map would else keep every worker from the frame's jobs.
+    struct MaterialQueue {
+        std::mutex mutex;
+        std::deque<std::string> wanted, ahead;   // of models the engine asked for; of the warm list's, taken after them
+        bool loadJobQueued = false, streamJobQueued = false;   // not started; both can be: names the engine waits for came later
+        bool draining = false;                                 // one job at a time asks
+        G64Counter jobs = {};                    // not guarded by the mutex: waited on
+        G64Priority priority() const { return wanted.empty() ? G64_STREAM : G64_LOAD; }
+        bool empty() const { return wanted.empty() && ahead.empty(); }
+    };
+    MaterialQueue materialQueue_;
+
+    // virtual models (game thread)
+    NameIds nameIds_;
+    std::vector<std::unique_ptr<MergeScratch>> mergeScratch_;   // by depth: an include loaded in the middle of a merge is merged itself
+    size_t mergeDepth_ = 0;
 
     // lifetime
     struct Retired {
@@ -285,6 +326,8 @@ private:
     ext::DcStats stats_;
     std::atomic<uint64_t> workerMisses_{0};
 };
+
+constexpr double kMapLoadFinishBudgetMs = 4.0;   // for finish steps between two readings of the clock during a map load
 
 // Milliseconds on the performance counter, for the sync point statistics and the finish budget.
 double nowMilliseconds();

@@ -15,6 +15,7 @@
 #include "debug_draw.h"
 #include "direct_path.h"
 #include "draw_request.h"
+#include "ext_interface.h"
 #include "eye_glint.h"
 #include "gmod/istudiorender_gmod.h"
 #include "prop_pass.h"
@@ -43,6 +44,10 @@ public:
     virtual const void* studioHeader(MdlHandle handle) = 0;
     // IMDLCache::GetHardwareData: null while the model has no hardware data (not loaded, or its build is pending).
     virtual StudioHardwareData* hardwareData(MdlHandle handle) = 0;
+    // Whether a null hardwareData stands for a mesh on its way rather than for a model without one.
+    virtual bool loadingHardwareData(MdlHandle handle) { (void)handle; return false; }
+    // The hardware data of the model with this header, loaded now when it is not there yet; null for a model without one.
+    virtual StudioHardwareData* finishHardwareData(const void* studioHdr) { (void)studioHdr; return nullptr; }
 };
 
 struct FrontServices {
@@ -84,10 +89,14 @@ public:
     void attach(const FrontServices& services);
     bool attached() const { return drawer_.has_value(); }
 
+    // What QueryInterface answers under G64StudioRender001, connected or not.
+    g64dc::ext::IG64StudioRender& extension() { return extension_; }
+
     // The context the draws snapshot, for the tests.
     const StudioContext& context() const { return context_; }
     size_t shadowCount() const { return shadows_.size(); }
     size_t retiredModels() const { return retired_.pending(); }
+    size_t pendingMaterialLists() const { return pendingMaterials_.size(); }
     // Whether the model of a decal list is still loaded (false for a list whose model was unloaded, or for a handle that is not one).
     bool decalListLoaded(DecalHandle handle) const { const auto list = decalListOf(handle); return list && list->model(); }
     EyeGlint* eyeGlint() { return glint_.get(); }
@@ -168,6 +177,17 @@ private:
         Matrix4x4 matrix = {};
     };
 
+    // The materials of a model whose mesh is on its way, by texture of its .mdl, as far as they were asked for: those the finished model
+    // will hold. Each is retained while it is here.
+    struct PendingMaterials {
+        const void* studioHdr = nullptr;
+        std::vector<std::optional<void*>> materials;
+    };
+
+    PendingMaterials& pendingMaterialsOf(MdlHandle handle, const void* studioHdr, int numTextures);
+    void* pendingMaterial(PendingMaterials& pending, const MdlView& mdl, int texture);
+    void releaseMaterials(PendingMaterials& pending);
+    void releaseArrivedMaterials(bool all);
     LightingState decalLightingOf(const DrawModelInfo& info) const;
     DrawArgs argsFor(const DrawModelInfo& info, StudioHardwareData* hardware, const BoneMatrix* bones, int numBones, int flags, uint32_t passes) const;
     uint32_t passesFor(const DrawModelInfo& info, int flags) const;
@@ -196,6 +216,8 @@ private:
     std::optional<StudioDrawer> drawer_;
     std::thread::id gameThread_;   // set by attach
     std::optional<ModelBuildService> build_;
+    StudioRenderExt extension_;
+    std::unordered_map<MdlHandle, PendingMaterials> pendingMaterials_;
     StudioContext context_;
     RetireList retired_;
     bool inFrame_ = false;                      // between BeginFrame and EndFrame

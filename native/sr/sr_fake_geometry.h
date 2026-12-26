@@ -5,6 +5,7 @@
 #pragma once
 #include "geometry_api.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
@@ -90,6 +91,66 @@ private:
         return table;
     }
     std::map<std::string, std::unique_ptr<int>> objects_;
+};
+
+// Materials that are loaded in the background, as our own material system does: one is there after `pollsToLoad` questions, and a third of
+// them are errors. `waits` counts the answers that had to wait for a load.
+class StagedMaterialSource final : public MaterialSource {
+public:
+    MaterialInfo findMaterial(const char* path) override { return describe(&entry(path)); }
+    void* lookUp(const char* path) override { return &entry(path); }
+    bool loading(void* material, bool start) override {
+        auto& asked = *static_cast<Entry*>(material);
+        if (asked.loaded || (!asked.started && !start)) return false;
+        asked.started = true;
+        if (neverReady || asked.polls++ < pollsToLoad) return true;
+        asked.loaded = true;
+        return false;
+    }
+    MaterialInfo describe(void* material) override {
+        auto& asked = *static_cast<Entry*>(material);
+        if (!asked.loaded) ++waits;
+        asked.loaded = true;
+        MaterialInfo info;
+        info.material = material;
+        info.isError = asked.hash % 3 == 0;
+        info.vertexFormat = asked.hash % 2 ? kStockSkinnedFormat : kStockSkinnedFormat | vf::userData(4);
+        info.usesEnvCubemap = asked.hash % 5 == 0;
+        info.usesBumpmap = asked.hash % 7 == 0;
+        return info;
+    }
+    void reportMissing(const char* path, const char* prefix) override { reports.push_back(std::string(prefix) + path); }
+    void retain(void* material) override { ++static_cast<Entry*>(material)->held; ++held; }
+    void release(void* material) override { badReleases += static_cast<Entry*>(material)->held-- <= 0; --held; }
+    // Every material is to be loaded again.
+    void forget() {
+        for (auto& [path, asked] : entries_) asked.loaded = asked.started = false, asked.polls = 0;
+        waits = 0;
+    }
+
+    size_t started() const {
+        return static_cast<size_t>(std::count_if(entries_.begin(), entries_.end(), [](const auto& entry) { return entry.second.started; }));
+    }
+
+    bool neverReady = false;
+    int pollsToLoad = 0;
+    int held = 0, badReleases = 0;
+    size_t waits = 0, lookups = 0;
+    std::vector<std::string> reports;
+
+private:
+    struct Entry {
+        size_t hash = 0;
+        bool loaded = false, started = false;
+        int polls = 0, held = 0;
+    };
+    Entry& entry(const char* path) {
+        ++lookups;
+        Entry& found = entries_[path];
+        found.hash = std::hash<std::string>{}(path);
+        return found;
+    }
+    std::map<std::string, Entry> entries_;   // its elements stay where they are
 };
 
 }   // namespace sr::fake

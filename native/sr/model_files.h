@@ -17,6 +17,8 @@ public:
     bool inputs(const void* studioHdr, const void* optimizedData, size_t optimizedBytes, PrepareInputs* out) override;
     const void* studioHeader(MdlHandle handle) override;
     StudioHardwareData* hardwareData(MdlHandle handle) override;
+    bool loadingHardwareData(MdlHandle handle) override;
+    StudioHardwareData* finishHardwareData(const void* studioHdr) override;
 
 private:
     EngineModelFiles(void* studioDataCache, void* mdlCache, g64dc::ext::IG64DataCache* ours)
@@ -24,7 +26,7 @@ private:
 
     void* studioDataCache_;
     void* mdlCache_;
-    g64dc::ext::IG64DataCache* ours_;   // knows the sizes of the files; null with the game's data cache
+    g64dc::ext::IG64DataCache* ours_;   // knows the sizes of the files and what is being loaded; null with the game's data cache
 };
 
 }   // namespace sr

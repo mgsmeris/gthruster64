@@ -70,7 +70,16 @@ struct MaterialInfo {
 class MaterialSource {
 public:
     virtual ~MaterialSource() = default;
+    // Waits for the material's load.
     virtual MaterialInfo findMaterial(const char* path) = 0;
+    // The same in steps, for a caller that must not wait: the object, whether its load is still running (`start`: one that has none is
+    // started), and what findMaterial says of it once it is not. A source that answers lookUp with null loads inside findMaterial.
+    virtual void* lookUp(const char* path) { (void)path; return nullptr; }
+    virtual bool loading(void* material, bool start) { (void)material; (void)start; return false; }
+    virtual MaterialInfo describe(void* material) { (void)material; return {}; }
+    // Keeps a material whose pointer is held from one frame to the next.
+    virtual void retain(void* material) { (void)material; }
+    virtual void release(void* material) { (void)material; }
     // Looks `path` up again with complaints on (stock's FindMaterial with its complain flag and the prefix text), so the
     // material system prints its missing-material warning once per directory the model searched.
     virtual void reportMissing(const char* path, const char* prefix) = 0;

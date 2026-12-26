@@ -63,6 +63,7 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures, bool 
     block->references_ = 1;
     block->lastBuffer = ~0ull;
     block->home_ = pool;
+    block->state_ = material.sharedRenderState();
     for (size_t index = 0; index < count; ++index) {
         MaterialVar& copy = block->vars_[index];
         copy.assignValue(*material.varAt(index));
@@ -116,6 +117,7 @@ void VarBlock::dropHeld() {
     heldTextures_.clear();
     for (const HeldMaterial& material : heldMaterials_) material.vars->release();
     heldMaterials_.clear();
+    state_.reset();
 }
 
 VarBlock::~VarBlock() { dropHeld(); }

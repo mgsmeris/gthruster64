@@ -6,6 +6,7 @@
 //   - a material that is not ready is bound as the hidden stand-in, and draws nothing, until its job ended;
 //   - once everything is ready, the pixels equal those of the synchronous path;
 //   - the frame times of both paths are reported.
+// And of materials prefetched by name: they are what they are without the prefetch, whoever asks for them first, with the same messages.
 //   materialstreamtest [path to GMod's bin\win64]
 #include <windows.h>
 
@@ -22,6 +23,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <memory>
 #include <string>
 #include <vector>
@@ -192,6 +194,239 @@ constexpr int kSize = 512;
 constexpr int kCell = kSize / kCells;
 constexpr size_t kStorm = kCells * kCells;
 constexpr int kMaxFrames = 600;
+
+// Material files in memory, with how often each was read.
+class MemoryFiles final : public VmtFileSource {
+public:
+    explicit MemoryFiles(std::map<std::string, std::string> files) : files_(std::move(files)) {}
+    bool read(std::string_view path, std::vector<char>& bytes) override {
+        const std::string key = lower(std::string(path));
+        const auto file = files_.find(key);
+        if (file == files_.end()) return false;
+        bytes.assign(file->second.begin(), file->second.end());
+        std::lock_guard lock(mutex_);
+        ++reads_[key];
+        return true;
+    }
+    bool exists(std::string_view path) override { return files_.count(lower(std::string(path))) != 0; }
+    // As an addon does; nothing may read meanwhile.
+    void replace(const std::string& path, std::string text) { files_[path] = std::move(text); }
+    int reads(const std::string& path) {
+        std::lock_guard lock(mutex_);
+        return reads_[path];
+    }
+
+private:
+    std::map<std::string, std::string> files_;
+    std::mutex mutex_;
+    std::map<std::string, int> reads_;
+};
+
+// The warnings since the last call.
+class Warnings {
+public:
+    Warnings() { SetWarnSink([](const char* message) { std::lock_guard lock(mutex()); text() += message; }); }
+    ~Warnings() { SetWarnSink(nullptr); }
+    std::string take() {
+        std::lock_guard lock(mutex());
+        return std::exchange(text(), {});
+    }
+
+private:
+    static std::mutex& mutex() { static std::mutex m; return m; }
+    static std::string& text() { static std::string t; return t; }
+};
+
+// Everything Lua and the shaders can read of a material: its shader and its variables with their types and values, the flags first.
+std::string described(Material* material) {
+    if (!material) return "none";
+    material->Precache();
+    std::string text = std::string(material->IsErrorMaterial() ? "error " : "") + material->shaderName();
+    g64ms::IMaterialVar** vars = material->GetShaderParams();
+    for (int i = 0; i < material->ShaderParamCount(); ++i)
+        text += std::string("\n") + vars[i]->GetName() + " " + std::to_string(static_cast<int>(vars[i]->type())) + " " + vars[i]->GetStringValue();
+    return text;
+}
+
+// A material of each way a file can hold the flag that is left out when a model asks first, and of the mistakes that are reported.
+const std::map<std::string, std::string>& madeMaterials() {
+    static const std::map<std::string, std::string> files = {
+        {"materials/made/plain.vmt", "\"UnlitGeneric\"\n{\n\"$color\" \"[.5 .25 1]\"\n\"$translucent\" 1\n\"$mine\" \"text\"\n}\n"},
+        {"materials/made/ignorez.vmt", "\"UnlitGeneric\"\n{\n\"$alpha\" \".5\"\n\"$ignorez\" 1\n}\n"},
+        {"materials/made/ignorezcase.vmt", "\"UnlitGeneric\"\n{\n\"$alpha\" \".5\"\n\"$IgnoreZ\" 1\n}\n"},
+        {"materials/made/conditional.vmt", "\"UnlitGeneric\"\n{\n\"$alpha\" \".5\"\n\"!srgb?$ignorez\" 1\n\"srgb?$ignorez\" 1\n}\n"},
+        {"materials/made/patchinserts.vmt", "patch\n{\ninclude \"materials/made/plain.vmt\"\ninsert\n{\n\"$ignorez\" 1\n}\n}\n"},
+        {"materials/made/patchincludes.vmt", "patch\n{\ninclude \"materials/made/ignorez.vmt\"\nreplace\n{\n\"$alpha\" \".75\"\n}\n}\n"},
+        {"materials/made/patchplain.vmt", "patch\n{\ninclude \"materials/made/plain.vmt\"\ninsert\n{\n\"$alpha\" \".75\"\n}\n}\n"},
+        {"materials/made/patchmissing.vmt", "patch\n{\ninclude \"materials/made/nothere.vmt\"\ninsert\n{\n\"$alpha\" \".75\"\n}\n}\n"},
+        {"materials/made/section.vmt", "\"UnlitGeneric\"\n{\n\"$alpha\" \".5\"\n\">=DX90\"\n{\n\"$ignorez\" 1\n}\n}\n"},
+        {"materials/made/shadersection.vmt", "\"UnlitGeneric\"\n{\n\"$alpha\" \".5\"\n\"UnlitGeneric_DX9\"\n{\n\"$ignorez\" 1\n\"$color\" \"[1 0 0]\"\n}\n}\n"},
+        {"materials/made/twice.vmt", "\"UnlitGeneric\"\n{\n\"$translucent\" 1\n\"$translucent\" 0\n}\n"},
+        {"materials/made/unclosed.vmt", "\"UnlitGeneric\"\n{\n\"$alpha\" \".5\"\n\"Proxies\"\n{\n"},
+    };
+    return files;
+}
+// The ones a prefetch puts in the dictionary; it leaves the others to the find that uses them.
+const std::set<std::string> kPrefetchable = {"made/plain", "made/patchplain", "made/twice"};
+
+std::string nameOfFile(const std::string& path) { return path.substr(10, path.size() - 14); }
+
+void testPrefetchedMaterials(ShaderSystem& shaders) {
+    std::printf("prefetched materials\n");
+    Warnings warnings;
+    enum class Prefetch { None, Before, After };
+    struct Seen {
+        std::string first, again, messages;
+        bool operator==(const Seen&) const = default;
+    };
+    const auto look = [&](const std::string& name, bool modelFirst, Prefetch prefetch, bool& added, int& reads) {
+        MemoryFiles files(madeMaterials());
+        MaterialDict dict(files, shaders.catalog());
+        dict.enableStreaming(G64CoreGet());
+        dict.setShaderRuntime(&shaders);
+        (void)warnings.take();
+        const uint64_t loadsBefore = dict.stats().loads;
+        if (prefetch == Prefetch::Before) dict.prefetch(name, "Other textures", G64_LOAD);
+        added = dict.stats().loads != loadsBefore;
+        Seen seen;
+        Material* first = dict.find(name, "Other textures", true, G64_LOAD, modelFirst);
+        if (prefetch == Prefetch::After) dict.prefetch(name, "Other textures", G64_LOAD);
+        seen.first = described(first);
+        Material* again = dict.find(name, "Other textures", true, G64_LOAD, !modelFirst);
+        seen.again = described(again) + (again == first ? "" : " another");
+        seen.messages = warnings.take();
+        reads = files.reads("materials/" + name + ".vmt");
+        return seen;
+    };
+    int differences = 0, wronglyAdded = 0, readTwice = 0, modelMatters = 0, withMessages = 0;
+    for (const auto& [path, text] : madeMaterials()) {
+        const std::string name = nameOfFile(path);
+        Seen plain[2];
+        for (const bool modelFirst : {false, true}) {
+            bool added = false;
+            int reads = 0;
+            plain[modelFirst] = look(name, modelFirst, Prefetch::None, added, reads);
+            withMessages += !plain[modelFirst].messages.empty();
+            for (const Prefetch prefetch : {Prefetch::Before, Prefetch::After}) {
+                const Seen seen = look(name, modelFirst, prefetch, added, reads);
+                if (!(seen == plain[modelFirst])) {
+                    ++differences;
+                    std::printf("    %s, %s first, prefetched %s:\n%s%s\n    without:\n%s%s\n", name.c_str(), modelFirst ? "a model" : "another", prefetch == Prefetch::Before ? "before" : "after",
+                                seen.messages.c_str(), seen.first.c_str(), plain[modelFirst].messages.c_str(), plain[modelFirst].first.c_str());
+                }
+                if (prefetch == Prefetch::Before) {
+                    wronglyAdded += added != (kPrefetchable.count(name) != 0);
+                    readTwice += added && reads != 1;
+                }
+            }
+        }
+        modelMatters += plain[0].first != plain[1].first;
+    }
+    check(differences == 0, "a prefetch before or after the first find changes no variable, flag or message, whoever asks first", std::to_string(differences) + " differ");
+    check(modelMatters >= 6 && withMessages >= 4, "who asks first matters for the materials with $ignorez, and mistakes are reported",
+          std::to_string(modelMatters) + " materials, " + std::to_string(withMessages) + " with messages");
+    check(wronglyAdded == 0, "a prefetch adds the materials that depend on their file alone", std::to_string(wronglyAdded) + " wrong");
+    check(readTwice == 0, "the file of a prefetched material is read once", std::to_string(readTwice) + " read again");
+}
+
+// An addon with another file of the name is mounted between the prefetch and the first find.
+void testPrefetchBeforeMount(ShaderSystem& shaders) {
+    const std::string path = "materials/made/plain.vmt", name = nameOfFile(path);
+    const std::string mounted = "\"UnlitGeneric\"\n{\n\"$alpha\" \".25\"\n}\n";
+    const auto fresh = [&](const std::string& text) {
+        MemoryFiles files({{path, text}});
+        MaterialDict dict(files, shaders.catalog());
+        dict.setShaderRuntime(&shaders);
+        return described(dict.find(name, "Other textures", true));
+    };
+    const std::string before = fresh(madeMaterials().at(path)), after = fresh(mounted);
+    check(before != after, "the two files give different materials");
+    for (const bool prefetchAgain : {false, true}) {
+        MemoryFiles files(madeMaterials());
+        MaterialDict dict(files, shaders.catalog());
+        dict.enableStreaming(G64CoreGet());
+        dict.setShaderRuntime(&shaders);
+        dict.prefetch(name, "Other textures", G64_LOAD);
+        dict.prefetch("made/twice", "Other textures", G64_LOAD);
+        Material* found = dict.find("made/twice", "Other textures", true);
+        const size_t count = dict.count();
+        for (MaterialHandle handle = dict.first(); handle != kInvalidMaterial; handle = dict.next(handle)) dict.at(handle)->Precache();   // no job reads now
+        files.replace(path, mounted);
+        dict.clearMissing();
+        if (prefetchAgain) dict.prefetch(name, "Other textures", G64_LOAD);
+        check(described(dict.find(name, "Other textures", true)) == after,
+              prefetchAgain ? "a prefetch after a mount reads the mounted file" : "the first find after a mount reads the mounted file");
+        check(dict.find("made/twice", "Other textures", true) == found && dict.count() == count, "a material that was found before the mount stays");
+        dict.clearMissing();
+        check(described(dict.find(name, "Other textures", true)) == after && dict.count() == count, "and the new one stays at the next mount");
+    }
+}
+
+// Prefetches from two threads while the game thread finds, uncaches and destroys the same materials, and then closes the dictionary.
+void testPrefetchRaces(ShaderSystem& shaders) {
+    constexpr int kCopies = 12, kSteps = 40000;
+    std::map<std::string, std::string> files;
+    std::map<std::string, std::string> expected;   // by name, as asked for by a model and by another
+    std::vector<std::string> names;
+    for (const auto& [path, text] : madeMaterials()) {
+        files[path] = text;
+        for (int i = 0; i < kCopies; ++i) files["materials/made" + std::to_string(i) + path.substr(14)] = text;
+    }
+    for (const auto& [path, text] : files) names.push_back(nameOfFile(path));
+    {
+        MemoryFiles source(files);
+        for (const bool onModel : {false, true}) {
+            MaterialDict dict(source, shaders.catalog());
+            dict.setShaderRuntime(&shaders);
+            for (const std::string& name : names) expected[name + (onModel ? " model" : "")] = described(dict.find(name, "Other textures", false, G64_LOAD, onModel));
+        }
+    }
+    MemoryFiles source(files);
+    MaterialDict dict(source, shaders.catalog());
+    dict.enableStreaming(G64CoreGet());
+    dict.setShaderRuntime(&shaders);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> prefetches{0};
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < 2; ++t)
+        threads.emplace_back([&, t] {
+            for (size_t i = t * 7; !stop; i += 5 + t) {
+                dict.prefetch(names[i % names.size()], "Other textures", t ? G64_STREAM : G64_LOAD);
+                ++prefetches;
+            }
+        });
+    int different = 0;
+    size_t destroyed = 0;
+    uint32_t random = 7;
+    for (int step = 0; step < kSteps; ++step) {
+        random = random * 1664525 + 1013904223;
+        const std::string& name = names[(random >> 8) % names.size()];
+        const bool onModel = (random >> 24) % 2 != 0;
+        Material* material = dict.find(name, "Other textures", false, G64_LOAD, onModel);
+        if (step % 4 == 0) {
+            // As UncacheUnusedMaterials does with a material nothing holds; it is read again after.
+            material->cancelLoad();
+            material->Uncache(false);
+        }
+        if (step % 4 < 2) {
+            const std::string seen = described(material);
+            different += seen != expected[name] && seen != expected[name + " model"];
+        }
+        if (step % 4 != 1) {
+            dict.destroy(material);
+            ++destroyed;
+        }
+    }
+    check(different == 0, "materials prefetched while they are found, uncached and destroyed are what their files say",
+          std::to_string(different) + " differ, " + std::to_string(prefetches.load()) + " prefetches, " + std::to_string(destroyed) + " destroyed");
+    dict.cancelLoads();
+    const uint64_t closedAt = dict.stats().loads;
+    const size_t prefetchesThen = prefetches;
+    while (prefetches < prefetchesThen + 2000) std::this_thread::yield();
+    stop = true;
+    for (std::thread& thread : threads) thread.join();
+    check(dict.stats().loads == closedAt, "a prefetch adds nothing once the loads were cancelled for good");
+}
 
 // What one run of the scene produced.
 struct Run {
@@ -494,6 +729,10 @@ int main(int argc, char** argv) {
         for (int round = 0; round < 6; ++round) same &= loadNames(true, round % 2 != 0) == inOrder;
         check(same, "the names are the same loaded by the workers, forwards and backwards");
     }
+
+    testPrefetchedMaterials(shaders);
+    testPrefetchBeforeMount(shaders);
+    testPrefetchRaces(shaders);
 
     stack->releaseUnusedHandles();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);

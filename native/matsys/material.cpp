@@ -255,7 +255,7 @@ void Material::requestLoad(G64Priority priority) {
 bool Material::readVars() {
     if (unread_) {
         unread_ = false;
-        std::unique_ptr<VmtDoc> document = dict_.readDocument(name_);
+        std::unique_ptr<VmtDoc> document = prereadSource_ ? std::move(prereadSource_) : dict_.readDocument(name_);
         if (!document) {
             failed_ = true;
             return false;
@@ -860,7 +860,9 @@ void Material::Uncache(bool preserveVars) {
         precached_ = false;
         return;
     }
+    prereadSource_.reset();   // of a load job that was taken back: the next load reads the file as it is then
     if (MaterialShaderRuntime* runtime = dict_.shaderRuntime()) runtime->releaseMaterial(*this);
+    releasePublishedVars();
     renderState_.reset();
     translucentAt_.reset();
     releaseRepresentativeTexture();
@@ -872,7 +874,6 @@ void Material::Uncache(bool preserveVars) {
         onModel_ = false;
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
         declared_.store(Declared::Unknown, std::memory_order_release);
-        releasePublishedVars();
         closeBlockPool();
         vars_.clear();
         knownVarsFound_ = 0;
@@ -1001,6 +1002,9 @@ int Material::mappingSize(bool height) {
 
 VertexFormat_t Material::GetVertexFormat() const {
     if (Material* page = subRectPage()) return page->GetVertexFormat();
+    // A recorded draw has the format it was recorded with.
+    if (t_executesBuffer || inDrawRun())
+        if (const DrawValues& values = drawValues(); values.params && values.state) return values.state->vertexFormat;
     // The format comes out of the shader's snapshots, so a material that has none yet gets them now, as stock does.
     const_cast<Material*>(this)->Precache();
     return renderState_ ? renderState_->vertexFormat : 0;
@@ -1054,9 +1058,9 @@ void Material::DrawMesh(VertexCompressionType_t compression) {
     MaterialShaderRuntime* runtime = dict_.shaderRuntime();
     if (!runtime || !precachedVars_) return;
     if (const IMaterialVar* const* params = drawParams(); params[0] && (params[0]->GetIntValueInternal() & MATERIAL_VAR_NO_DRAW)) return;
-    if (!renderState_) Precache();
+    if (!drawState()) Precache();
     if (drawRunStopped()) return;
-    if (renderState_) runtime->drawMesh(*this, compression);
+    if (drawState()) runtime->drawMesh(*this, compression);
 }
 
 bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {
@@ -1096,9 +1100,13 @@ void Material::RecomputeStateSnapshots() {
     settle();
     MaterialShaderRuntime* runtime = dict_.shaderRuntime();
     if (!precached_ || !renderState_ || !runtime) return;   // stock 0xFBE0: nothing to remake before the material was used
-    runtime->releaseMaterial(*this);
+    // The frames recorded so far draw with the state they were recorded with, which their copies of the variables hold. The next bind
+    // makes a new copy, also when no variable has changed.
+    releasePublishedVars();
     runtime->recomputeState(*this);
-    if (lacksPasses()) becomeErrorShader(*runtime);
+    if (!lacksPasses()) return;
+    runtime->releaseMaterial(*this);   // waits for those frames: the variables themselves are made anew
+    becomeErrorShader(*runtime);
 }
 
 // Whether a shader ran and drew nothing.

@@ -72,6 +72,7 @@ public:
     void endPropPass() override;
     bool culls() override { return OccludedProps::enabled(); }
     bool drawsPictures() override { return FarImpostors::ready(); }
+    bool materialLoading(void* material, bool start) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;

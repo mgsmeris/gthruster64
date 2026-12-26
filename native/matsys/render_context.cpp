@@ -142,10 +142,10 @@ void RenderContext::bindWithValues(IMaterial* material, VarBlock& values, ITextu
         for (size_t i = 0; i < values.size(); ++i)
             if (std::strcmp(values.params()[i]->GetName(), "$glint") == 0) values.params()[i]->SetTextureValue(glint);
     }
-    bindRecorded(*drawnMaterial(material), values.params(), values.changeId, materialOf(material));
+    bindRecorded(*drawnMaterial(material), values.drawValues(), materialOf(material));
 }
 
-void RenderContext::unbindValues(IMaterial* material) { drawnMaterial(material)->setRenderParams(nullptr, 0); }
+void RenderContext::unbindValues(IMaterial* material) { drawnMaterial(material)->setDrawValues({}); }
 
 // Everything a state or draw command reads of the context itself; the shader API's state is copied by the shader API.
 void RenderContext::copyDrawState(const RenderContext& from) {
@@ -168,8 +168,8 @@ void RenderContext::copyDrawState(const RenderContext& from) {
     lastDynamic_ = {};
 }
 
-void RenderContext::bindRecorded(Material& material, IMaterialVar** params, uint32_t changeId, Material* bound) {
-    material.setRenderParams(params, changeId);
+void RenderContext::bindRecorded(Material& material, const DrawValues& values, Material* bound) {
+    material.setDrawValues(values);
     immediate_.bind(material, bound);
 }
 

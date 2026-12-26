@@ -191,14 +191,42 @@ inline Walker Resolve(unsigned char* base, const EntityWalk& walk)
              walk.handleOffset, walk.studioOffset };
 }
 
+// Walker::cast for one walk over the entities, asked once per class. What __RTDynamicCast answers for an object depends only on the
+// class its vftable belongs to: how far the animating part lies from the object's start, or that there is none. It lives for one walk,
+// so a DLL loaded again cannot meet the answers of the one before.
+class ClassCasts
+{
+public:
+    explicit ClassCasts(const Walker& walker) : walker_(walker) {}
+
+    void* Animating(void* entity)
+    {
+        const auto vftable = Read<uintptr_t>(entity, 0);
+        Answer& answer = answers_[(vftable >> 4) % Answers];
+        if (answer.vftable != vftable)
+        {
+            void* animating = walker_.cast(entity, 0, walker_.sourceType, walker_.animatingType, 0);
+            answer = { vftable, animating != nullptr, animating ? static_cast<char*>(animating) - static_cast<char*>(entity) : 0 };
+        }
+        return answer.animates ? static_cast<char*>(entity) + answer.offset : nullptr;
+    }
+
+private:
+    static constexpr size_t Answers = 256;   // a class that meets another in its place is cast again
+    struct Answer { uintptr_t vftable; bool animates; ptrdiff_t offset; };
+    const Walker& walker_;
+    Answer answers_[Answers] = {};
+};
+
 // The DLL's own walk with the test before each InvalidateMdlCache.
 inline void DropHolders(const Walker& walker, uint16_t handle, const void* header)
 {
     uint64_t visited = 0, dropped = 0;
+    ClassCasts casts(walker);
     void* entity = walker.first ? walker.first(walker.list) : walker.next(walker.list, nullptr);
     for (; entity; entity = walker.next(walker.list, entity))
     {
-        void* animating = walker.cast(entity, 0, walker.sourceType, walker.animatingType, 0);
+        void* animating = casts.Animating(entity);
         if (!animating) continue;
         visited++;
         if (!HoldsModel(animating, walker.handleOffset, walker.studioOffset, handle, header)) continue;

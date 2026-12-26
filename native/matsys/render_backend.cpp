@@ -30,9 +30,10 @@ std::wstring moduleFolder() {
 }
 
 void SynchronisedRuntime::releaseMaterial(Material& material) {
-    // A queued frame holds raw pointers to the materials it draws: wait for them before the shader state goes away. The render
-    // thread itself never waits for its own queue.
-    if (queue_.threaded() && std::this_thread::get_id() != queue_.executorThread()) queue_.drain();
+    // A queued frame holds raw pointers to the materials it draws: they are drawn before the shader state goes away. Whoever runs the
+    // queue never waits for it; without a render thread only the recorder can have the frame drawn.
+    const bool drains = queue_.threaded() ? std::this_thread::get_id() != queue_.executorThread() : queue_.onRecorder() && !queue_.onExecutor();
+    if (drains) queue_.drain();
     inner_.releaseMaterial(material);
 }
 
@@ -40,6 +41,7 @@ RenderBackend::RenderBackend(const RenderBackendParts& parts) : parts_(parts), m
 
 RenderBackend::~RenderBackend() {
     if (queue_) queue_->shutdown();
+    if (lightmapSystem_) lightmapSystem_->setQueue(nullptr);
     parts_.util.setBoundMorphFormat(0);
     if (dict_) {
         dict_->cancelLoads();   // a running load job holds the synchronised runtime, which goes before the dictionary
@@ -114,6 +116,8 @@ bool RenderBackend::attachDevice() {
     queueConfig.maxLead = kQueueLead;
     queueConfig.threaded = mode_ == RenderMode::QueuedThreaded;
     queue_ = std::make_unique<RenderQueue>(queueConfig);
+
+    if (mode_ != RenderMode::Immediate) lightmapSystem_->setQueue(queue_.get());
 
     int width = 0, height = 0;
     parts.device.GetBackBufferDimensions(width, height);

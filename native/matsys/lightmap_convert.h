@@ -37,13 +37,14 @@ public:
     float tableValue(int index) const { return table_[static_cast<size_t>(index)]; }
 
 private:
-    void encodeLdr(const float rgba[4], uint8_t* out) const;
-    // The four images of a bumped texel (the base, then the three bumps, `imageStride` bytes apart) from the base light and the
-    // three bump lights.
-    void encodeBumpedTexel(LightmapFormat format, const float* base, const float* const bumps[3], uint8_t* out, size_t imageStride) const;
-    void encodeBumpedLdr(const float* base, const float* const bumps[3], uint8_t* out, size_t imageStride) const;
+    void encodeLdrRow(int width, const float* image, uint8_t* out) const;
+    // The four images of a row of bumped texels: the base, then the three bumps, `imageStride` bytes apart.
+    void encodeBumpedLdrRow(int width, const float* image, const float* const bumps[3], uint8_t* out, size_t imageStride) const;
+    // The bytes of three table entries, red lowest.
+    uint32_t tableColour(int red, int green, int blue) const;
 
     std::vector<float> table_;
+    std::vector<uint8_t> tableBytes_;   // the same as the bytes of a page
 };
 
 }   // namespace g64ms

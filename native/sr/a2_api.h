@@ -239,6 +239,9 @@ public:
     // Whether staticPropHidden and drawPropPicture can answer true at all now: what they are asked costs the caller something to find.
     virtual bool culls() { return true; }
     virtual bool drawsPictures() { return true; }
+    // Game thread: whether the load of a material that FindMaterialEx answered is still running, without waiting for it. `start`: a load it
+    // needs and that has not been asked for is started. False where materials are loaded inside the call that finds them.
+    virtual bool materialLoading(void* material, bool start) { (void)material; (void)start; return false; }
 };
 
 // Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is

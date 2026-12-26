@@ -12,8 +12,9 @@ constexpr const char* kMaterialExtensionName = "G64MaterialSystem001";
 
 class IG64MaterialSystem {
 public:
-    // Any thread, returns at once. `name` is what FindMaterial takes ("brick/wall"): the material is made and its load job queued
-    // with `priority`, so that the FindMaterial that follows finds it loaded or loading. A name without a .vmt is ignored.
+    // Any thread, best a worker: reads the .vmt before it returns. `name` is what FindMaterial takes ("brick/wall"): the material is
+    // made and its load job queued with `priority`, so that the FindMaterial that follows finds it loaded or loading. A name without a
+    // .vmt is ignored, and a .vmt with a key containing $ignorez, mistakes or a missing include is left to that FindMaterial.
     virtual void PrefetchMaterial(const char* name, G64Priority priority) = 0;
     // Any thread, returns at once. `name` is what FindTexture takes, without "materials/" and ".vtf".
     virtual void PrefetchTexture(const char* name, G64Priority priority) = 0;

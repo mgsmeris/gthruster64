@@ -20,8 +20,6 @@ constexpr float kMaxChannel16 = 65535.0f;
 constexpr float kMaxHalf = 65504.0f;
 constexpr float kThird = 0.33333334f;
 
-int roundToInt(float value) { return static_cast<int>(std::lrintf(value)); }
-
 uint16_t clampedFixed(float value, float scale) {
     return static_cast<uint16_t>(static_cast<int>(std::clamp(value * scale, 0.0f, kMaxChannel16)));
 }
@@ -42,7 +40,7 @@ void encodeIntegerHdrRow(int width, const float* image, uint8_t* out) {
     for (int x = 0; x < width; ++x) storeIntegerHdr(out + static_cast<size_t>(x) * 8, _mm_loadu_ps(image + static_cast<size_t>(x) * 4));
 }
 
-// The base and the three bumps, the images `imageStride` bytes apart: the arithmetic of encodeBumpedTexel.
+// The base and the three bumps, the images `imageStride` bytes apart: the arithmetic of encodeBumpedFloatHdrRow.
 void encodeBumpedIntegerHdrRow(int width, const float* image, const float* const bumps[3], uint8_t* out, size_t imageStride) {
     const __m128 third = _mm_set1_ps(kThird);
     const __m128 alphaLane = _mm_castsi128_ps(_mm_setr_epi32(0, 0, 0, -1));
@@ -74,26 +72,54 @@ uint16_t LightmapFloatToHalf(float value) {
     return static_cast<uint16_t>(sign | ((exponent + 15) << 10) | (mantissa >> 13));
 }
 
-LightmapEncoder::LightmapEncoder(float monitorGamma, int overbright) : table_(kTableSize) {
+namespace {
+
+void encodeFloatHdrRow(int width, const float* image, uint8_t* out) {
+    for (size_t channel = 0; channel < static_cast<size_t>(width) * 4; ++channel) storeShort(out, channel, LightmapFloatToHalf(image[channel]));
+}
+
+// The base and the three bumps, the images `imageStride` bytes apart. Each channel of a bump times the light of the base over the bumps' average.
+void encodeBumpedFloatHdrRow(int width, const float* image, const float* const bumps[3], uint8_t* out, size_t imageStride) {
+    encodeFloatHdrRow(width, image, out);
+    for (int x = 0; x < width; ++x) {
+        const size_t texel = static_cast<size_t>(x) * 4;
+        const float* base = image + texel;
+        float scale[3];
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const float average = (bumps[0][texel + channel] + bumps[1][texel + channel] + bumps[2][texel + channel]) * kThird;
+            scale[channel] = average != 0.0f ? base[channel] / average : 0.0f;
+        }
+        for (int direction = 0; direction < 3; ++direction) {
+            const float* bump = bumps[direction] + texel;
+            const float scaled[4] = {bump[0] * scale[0], bump[1] * scale[1], bump[2] * scale[2], base[3]};
+            encodeFloatHdrRow(1, scaled, out + static_cast<size_t>(x) * 8 + imageStride * (direction + 1));
+        }
+    }
+}
+
+}   // namespace
+
+LightmapEncoder::LightmapEncoder(float monitorGamma, int overbright) : table_(kTableSize), tableBytes_(kTableSize) {
     const float gamma = std::clamp(monitorGamma, kMinGamma, kMaxGamma);
     const float factor = overbright == 2 ? 0.5f : overbright == 4 ? 0.25f : 1.0f;
     for (int i = 0; i < kTableSize; ++i) {
         const float corrected = std::pow(static_cast<float>(i) / kTableSteps, 1.0f / gamma);
         table_[static_cast<size_t>(i)] = (std::min)(corrected * factor, 1.0f);
+        tableBytes_[static_cast<size_t>(i)] = static_cast<uint8_t>(std::lrintf(table_[static_cast<size_t>(i)] * 255.0f));
     }
 }
 
 void LightmapEncoder::encode(LightmapFormat format, const float rgba[4], uint8_t* out) const {
     switch (format) {
     case LightmapFormat::Ldr:
-        encodeLdr(rgba, out);
+        encodeLdrRow(1, rgba, out);
         break;
     case LightmapFormat::HdrInteger:
         for (int channel = 0; channel < 3; ++channel) storeShort(out, static_cast<size_t>(channel), clampedFixed(rgba[channel], kIntegerHdrScale));
         storeShort(out, 3, clampedFixed(rgba[3], kIntegerHdrAlphaScale));
         break;
     case LightmapFormat::HdrFloat:
-        for (int channel = 0; channel < 4; ++channel) storeShort(out, static_cast<size_t>(channel), LightmapFloatToHalf(rgba[channel]));
+        encodeFloatHdrRow(1, rgba, out);
         break;
     }
 }
@@ -104,122 +130,125 @@ void LightmapEncoder::encodeBlock(LightmapFormat format, int width, int height, 
     const bool bumped = bump1 && bump2 && bump3;
     for (int y = 0; y < height; ++y) {
         uint8_t* row = out + static_cast<size_t>(y) * rowBytes;
-        if (format == LightmapFormat::HdrInteger) {
-            const size_t first = static_cast<size_t>(y) * width * 4;
-            if (bumped) {
-                const float* const bumps[3] = {bump1 + first, bump2 + first, bump3 + first};
-                encodeBumpedIntegerHdrRow(width, image + first, bumps, row, static_cast<size_t>(width) * texelBytes);
-            } else {
-                encodeIntegerHdrRow(width, image + first, row);
-            }
+        const size_t first = static_cast<size_t>(y) * width * 4;
+        if (!bumped) {
+            if (format == LightmapFormat::Ldr) encodeLdrRow(width, image + first, row);
+            else if (format == LightmapFormat::HdrInteger) encodeIntegerHdrRow(width, image + first, row);
+            else encodeFloatHdrRow(width, image + first, row);
             continue;
         }
-        for (int x = 0; x < width; ++x) {
-            const size_t texel = (static_cast<size_t>(y) * width + x) * 4;
-            uint8_t* pixel = row + static_cast<size_t>(x) * texelBytes;
-            if (!bumped) {
-                encode(format, image + texel, pixel);
-                continue;
-            }
-            const float* bumps[3] = {bump1 + texel, bump2 + texel, bump3 + texel};
-            const size_t imageStride = static_cast<size_t>(width) * texelBytes;
-            encodeBumpedTexel(format, image + texel, bumps, pixel, imageStride);
-        }
-    }
-}
-// What the three bumps of a texel are made of: each channel of a bump times the light of the base over the bumps' average.
-// `ordered` is the order the stock code settles the excess in (the brightest bump first).
-void LightmapEncoder::encodeBumpedTexel(LightmapFormat format, const float* base, const float* const bumps[3], uint8_t* out, size_t imageStride) const {
-    if (format == LightmapFormat::Ldr) return encodeBumpedLdr(base, bumps, out, imageStride);
-    float scale[3];
-    for (int channel = 0; channel < 3; ++channel) {
-        const float average = (bumps[0][channel] + bumps[1][channel] + bumps[2][channel]) * kThird;
-        scale[channel] = average != 0.0f ? base[channel] / average : 0.0f;
-    }
-    encode(format, base, out);
-    for (int direction = 0; direction < 3; ++direction) {
-        const float scaled[4] = {bumps[direction][0] * scale[0], bumps[direction][1] * scale[1], bumps[direction][2] * scale[2], base[3]};
-        encode(format, scaled, out + imageStride * (direction + 1));
+        const float* const bumps[3] = {bump1 + first, bump2 + first, bump3 + first};
+        const size_t imageStride = static_cast<size_t>(width) * texelBytes;
+        if (format == LightmapFormat::Ldr) encodeBumpedLdrRow(width, image + first, bumps, row, imageStride);
+        else if (format == LightmapFormat::HdrInteger) encodeBumpedIntegerHdrRow(width, image + first, bumps, row, imageStride);
+        else encodeBumpedFloatHdrRow(width, image + first, bumps, row, imageStride);
     }
 }
 
 namespace {
 
-float largest(const float (&colour)[3]) { return (std::max)({colour[1], colour[2], colour[0]}); }
+// Of the first three channels, in the order the stock code compares them (it decides what a NaN gives).
+float largest(__m128 colour) {
+    alignas(16) float channel[4];
+    _mm_store_ps(channel, colour);
+    return (std::max)({channel[1], channel[2], channel[0]});
+}
 
 // Takes the part of `colour` above 1 off it and gives half of it to each of the other two colours.
-void shareExcess(float (&colour)[3], float (&first)[3], float (&second)[3]) {
+void shareExcess(__m128& colour, __m128& first, __m128& second) {
     const float peak = largest(colour);
     if (!(peak > 1.0f)) return;
-    const float excess = (peak - 1.0f) / peak;
-    for (int channel = 0; channel < 3; ++channel) {
-        const float half = excess * colour[channel] * 0.5f;
-        colour[channel] -= excess * colour[channel];
-        first[channel] += half;
-        second[channel] += half;
-    }
+    const __m128 part = _mm_mul_ps(_mm_set1_ps((peak - 1.0f) / peak), colour);
+    const __m128 half = _mm_mul_ps(part, _mm_set1_ps(0.5f));
+    colour = _mm_sub_ps(colour, part);
+    first = _mm_add_ps(first, half);
+    second = _mm_add_ps(second, half);
 }
+
+struct BumpOrder {
+    int brightest = 0, middle = 0, dimmest = 0;
+};
+
+// The stock ranking of the three bumps by their largest channel, ties included.
+BumpOrder rankBumps(const float (&peak)[3]) {
+    BumpOrder order;
+    if (peak[0] < peak[1] || peak[1] < peak[2]) order.middle = 0; else { order.middle = 1; order.dimmest = 2; }
+    if (peak[2] <= peak[0] && peak[1] <= peak[2]) { order.middle = 2; order.dimmest = 1; }
+    if (peak[1] < peak[0] || peak[0] < peak[2]) order.brightest = 0; else order = {1, 0, 2};
+    if (peak[0] <= peak[2]) {
+        if (peak[2] <= peak[1]) order = {1, 2, 0};
+        if (peak[1] <= peak[0]) order = {2, 0, 1};
+    }
+    if (peak[1] <= peak[2] && peak[0] <= peak[1]) order = {2, 1, 0};
+    return order;
+}
+
+// Fits three bump colours of which a channel is above 1 to the displayable range.
+void fitBumps(__m128 (&colour)[3]) {
+    const float peak[3] = {largest(colour[0]), largest(colour[1]), largest(colour[2])};
+    const BumpOrder order = rankBumps(peak);
+    shareExcess(colour[order.brightest], colour[order.middle], colour[order.dimmest]);
+    shareExcess(colour[order.middle], colour[order.dimmest], colour[order.brightest]);
+    shareExcess(colour[order.dimmest], colour[order.brightest], colour[order.middle]);
+    for (__m128& bump : colour)
+        if (const float top = largest(bump); top > 1.0f) bump = _mm_mul_ps(bump, _mm_set1_ps(1.0f / top));
+}
+
+// The table entries of the first three channels, as 16-bit lanes. A NaN and what no integer holds become INT_MIN, so entry 0.
+__m128i tableIndices(__m128 rgba, int last) {
+    const __m128i steps = _mm_cvtps_epi32(_mm_mul_ps(rgba, _mm_set1_ps(kTableSteps)));
+    const __m128i packed = _mm_packs_epi32(steps, steps);
+    return _mm_max_epi16(_mm_min_epi16(packed, _mm_set1_epi16(static_cast<short>(last))), _mm_setzero_si128());
+}
+
+// Four channels of 0 to 1 as bytes; a value outside them keeps its low byte, as a plain conversion does.
+uint32_t toBytes(__m128 rgba) {
+    const __m128i wide = _mm_and_si128(_mm_cvtps_epi32(_mm_mul_ps(rgba, _mm_set1_ps(255.0f))), _mm_set1_epi32(0xFF));
+    const __m128i words = _mm_packs_epi32(wide, wide);
+    return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(words, words)));
+}
+
+uint32_t alphaByte(const float* rgba) { return toBytes(_mm_load_ss(rgba + 3)) << 24; }
+
+void storeTexel(uint8_t* out, uint32_t texel) { std::memcpy(out, &texel, sizeof texel); }
 
 }   // namespace
 
-void LightmapEncoder::encodeBumpedLdr(const float* base, const float* const bumps[3], uint8_t* out, size_t imageStride) const {
-    float light[3];
-    for (int channel = 0; channel < 3; ++channel)
-        light[channel] = table_[static_cast<size_t>(std::clamp(roundToInt(base[channel] * kTableSteps), 0, kBumpedTableLastIndex))];
-    float scale[3];
-    for (int channel = 0; channel < 3; ++channel) {
-        const float average = (bumps[0][channel] + bumps[1][channel] + bumps[2][channel]) * kThird;
-        scale[channel] = average != 0.0f ? light[channel] / average : 0.0f;
-    }
-    float colour[3][3];
-    float peak[3];
-    for (int direction = 0; direction < 3; ++direction) {
-        for (int channel = 0; channel < 3; ++channel) colour[direction][channel] = bumps[direction][channel] * scale[channel];
-        peak[direction] = largest(colour[direction]);
-    }
-    // the stock ranking of the three, ties included: brightest, middle, dimmest
-    int middle = 0, dimmest = 0, brightest = 0;
-    if (peak[0] < peak[1] || peak[1] < peak[2]) middle = 0; else { middle = 1; dimmest = 2; }
-    if (peak[2] <= peak[0] && peak[1] <= peak[2]) { middle = 2; dimmest = 1; }
-    if (peak[1] < peak[0] || peak[0] < peak[2]) brightest = 0; else { brightest = 1; middle = 0; dimmest = 2; }
-    if (peak[0] <= peak[2]) {
-        if (peak[2] <= peak[1]) { brightest = 1; dimmest = 0; middle = 2; }
-        if (peak[1] <= peak[0]) { brightest = 2; middle = 0; dimmest = 1; }
-    }
-    if (peak[1] <= peak[2] && peak[0] <= peak[1]) { brightest = 2; dimmest = 0; middle = 1; }
-    shareExcess(colour[brightest], colour[middle], colour[dimmest]);
-    shareExcess(colour[middle], colour[dimmest], colour[brightest]);
-    shareExcess(colour[dimmest], colour[brightest], colour[middle]);
+uint32_t LightmapEncoder::tableColour(int red, int green, int blue) const {
+    return static_cast<uint32_t>(tableBytes_[static_cast<size_t>(red)]) | static_cast<uint32_t>(tableBytes_[static_cast<size_t>(green)]) << 8 |
+           static_cast<uint32_t>(tableBytes_[static_cast<size_t>(blue)]) << 16;
+}
 
-    const uint8_t alpha = static_cast<uint8_t>(roundToInt(base[3] * 255.0f));
-    uint8_t* pixel = out;
-    for (int channel = 0; channel < 3; ++channel) pixel[channel] = static_cast<uint8_t>(roundToInt(light[channel] * 255.0f));
-    pixel[3] = alpha;
-    for (int direction = 0; direction < 3; ++direction) {
-        float(&bump)[3] = colour[direction];
-        const float top = largest(colour[direction]);
-        if (top > 1.0f) {
-            const float reciprocal = 1.0f / top;
-            for (int channel = 0; channel < 3; ++channel) bump[channel] *= reciprocal;
-        }
-        pixel = out + imageStride * (direction + 1);
-        for (int channel = 0; channel < 3; ++channel) pixel[channel] = static_cast<uint8_t>(roundToInt((std::max)(bump[channel], 0.0f) * 255.0f));
-        pixel[3] = alpha;
+void LightmapEncoder::encodeLdrRow(int width, const float* image, uint8_t* out) const {
+    for (int x = 0; x < width; ++x, image += 4, out += 4) {
+        const __m128i index = tableIndices(_mm_loadu_ps(image), kTableLastIndex);
+        storeTexel(out, tableColour(_mm_extract_epi16(index, 0), _mm_extract_epi16(index, 1), _mm_extract_epi16(index, 2)) | alphaByte(image));
     }
 }
 
-// A colour above full brightness keeps its hue: all channels are scaled by the largest.
-void LightmapEncoder::encodeLdr(const float rgba[4], uint8_t* out) const {
-    float colour[3];
-    for (int channel = 0; channel < 3; ++channel)
-        colour[channel] = table_[static_cast<size_t>(std::clamp(roundToInt(rgba[channel] * kTableSteps), 0, kTableLastIndex))];
-    const float largest = (std::max)({colour[0], colour[1], colour[2]});
-    if (largest > 1.0f) {
-        const float reciprocal = 1.0f / largest;
-        for (float& value : colour) value *= reciprocal;
+void LightmapEncoder::encodeBumpedLdrRow(int width, const float* image, const float* const bumps[3], uint8_t* out, size_t imageStride) const {
+    const __m128 third = _mm_set1_ps(kThird), one = _mm_set1_ps(1.0f);
+    const __m128 colourLanes = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+    for (int x = 0; x < width; ++x) {
+        const size_t texel = static_cast<size_t>(x) * 4;
+        uint8_t* pixel = out + texel;
+        const __m128i index = tableIndices(_mm_loadu_ps(image + texel), kBumpedTableLastIndex);
+        const int red = _mm_extract_epi16(index, 0), green = _mm_extract_epi16(index, 1), blue = _mm_extract_epi16(index, 2);
+        const __m128 light = _mm_setr_ps(table_[static_cast<size_t>(red)], table_[static_cast<size_t>(green)], table_[static_cast<size_t>(blue)], 0.0f);
+        __m128 colour[3] = {_mm_loadu_ps(bumps[0] + texel), _mm_loadu_ps(bumps[1] + texel), _mm_loadu_ps(bumps[2] + texel)};
+        const __m128 average = _mm_mul_ps(_mm_add_ps(_mm_add_ps(colour[0], colour[1]), colour[2]), third);
+        const __m128 scale = _mm_and_ps(_mm_div_ps(light, average), _mm_cmpneq_ps(average, _mm_setzero_ps()));
+        int tooBright = 0;
+        for (__m128& bump : colour) {
+            bump = _mm_and_ps(_mm_mul_ps(bump, scale), colourLanes);
+            tooBright |= _mm_movemask_ps(_mm_cmpgt_ps(bump, one));
+        }
+        if (tooBright) fitBumps(colour);
+        const uint32_t alpha = alphaByte(image + texel);
+        storeTexel(pixel, tableColour(red, green, blue) | alpha);
+        for (int direction = 0; direction < 3; ++direction)   // in this order of the operands a NaN stays one, and gives 0
+            storeTexel(pixel + imageStride * (direction + 1), toBytes(_mm_max_ps(_mm_setzero_ps(), colour[direction])) | alpha);
     }
-    for (int channel = 0; channel < 3; ++channel) out[channel] = static_cast<uint8_t>(roundToInt((std::max)(colour[channel], 0.0f) * 255.0f));
-    out[3] = static_cast<uint8_t>(roundToInt(rgba[3] * 255.0f));
 }
 
 }   // namespace g64ms

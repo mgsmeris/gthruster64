@@ -12,6 +12,8 @@ namespace g64ms {
 namespace {
 
 constexpr uint16_t kMaxVarSymbols = 0xFFFE;
+// The one flag a material reads or leaves out by who asks for it first (Material::readForModel).
+constexpr std::string_view kModelDependentKey = "$ignorez";
 constexpr const char kErrorMaterialName[] = "___error";
 // Stock 0x19511.
 constexpr const char kErrorMaterialVmt[] = "\"UnlitGeneric\"\n{\n\t\"$model\" 1\n\t\"$decalscale\" 0.05\n\t\"$basetexture\" \"error\"\n}\n";
@@ -57,17 +59,20 @@ MaterialDict::MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, M
 MaterialDict::~MaterialDict() {
     cancelLoads();
     // The slots die in index order, so a sub-rectangle may outlive its page: no material touches another from here on.
-    for (const std::unique_ptr<Material>& slot : slots_)
-        if (slot) slot->forgetPage();
+    for (const auto* all : {&slots_, &stale_})
+        for (const std::unique_ptr<Material>& material : *all)
+            if (material) material->forgetPage();
 }
 
 void MaterialDict::cancelLoads() {
     std::vector<Material*> materials;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        materials.reserve(slots_.size());
-        for (const std::unique_ptr<Material>& slot : slots_)
-            if (slot) materials.push_back(slot.get());
+        closing_ = true;
+        materials.reserve(slots_.size() + stale_.size());
+        for (const auto* all : {&slots_, &stale_})
+            for (const std::unique_ptr<Material>& material : *all)
+                if (material) materials.push_back(material.get());
     }
     // Outside the lock: a running job takes it to find the materials its file names.
     for (Material* material : materials) material->cancelLoad();
@@ -125,14 +130,44 @@ Material* MaterialDict::findReferenced(std::string_view name, std::string_view t
 
 // Under the lock: destroy() checks the count under the same lock, so a material referenced here cannot be freed in between.
 Material* MaterialDict::handOut(Material* material, bool reference) {
-    if (material && reference) material->IncrementReferenceCount();
+    if (!material) return nullptr;
+    material->setPrefetchedAt(0);
+    if (reference) material->IncrementReferenceCount();
     return material;
 }
 
 bool MaterialDict::prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority) {
     if (!streaming()) return false;
-    const Material* material = findOrLoad(name, textureGroup, false, priority, false);
-    return material && material != error_;
+    NormalizedName key;
+    if (!NormalizeName(name, key)) return false;
+    uint32_t mounts = 0;
+    {
+        std::lock_guard lock(mutex_);
+        ++stats_.lookups;
+        if (const uint32_t found = names_.find(key); found != NameTable::kNotFound && !dropStale(static_cast<MaterialHandle>(found))) {
+            ++stats_.hits;
+            return slots_[found].get() != error_;
+        }
+        if (key.manual || closing_) return false;
+        mounts = mounts_;
+    }
+    const bool uncName = isUncName(key.view());
+    if (!files_.exists(VmtPathOf(key.view(), uncName))) return false;
+    VmtParseOptions quietly;
+    quietly.printErrors = false;
+    VmtLoadResult read;
+    LoadVmt(files_, key.view(), uncName, quietly, read);
+    if (read.status == VmtLoadStatus::FileNotFound) return false;
+    // A file with mistakes is read, and complained about, when the material is used. So is a patch whose include is not there: it can
+    // come with an addon until then.
+    if (read.status != VmtLoadStatus::Ok || read.errorCount > 0 || read.vmt.anyKeyContains(kModelDependentKey)) return true;
+
+    auto material = std::make_unique<Material>(*this, std::string(key.view()), std::string(textureGroup), false);
+    material->markUnread();
+    material->setPrereadSource(std::make_unique<VmtDoc>(std::move(read.vmt)));
+    material->setPrefetchedAt(mounts);
+    std::lock_guard lock(mutex_);
+    return !closing_ && mounts == mounts_ && addUnread(material, key, priority);
 }
 
 Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel) {
@@ -142,7 +177,7 @@ Material* MaterialDict::findOrLoad(std::string_view name, std::string_view textu
         std::lock_guard lock(mutex_);
         ++stats_.lookups;
         const uint32_t found = names_.find(key);
-        if (found != NameTable::kNotFound) {
+        if (found != NameTable::kNotFound && !dropStale(static_cast<MaterialHandle>(found))) {
             ++stats_.hits;
             return handOut(slots_[found].get(), reference);
         }
@@ -182,15 +217,18 @@ Material* MaterialDict::loadStreaming(const NormalizedName& key, std::string_vie
     material->markUnread();
     if (onModel) material->readForModel();
     std::lock_guard lock(mutex_);
+    return handOut(addUnread(material, key, priority), reference);
+}
+
+Material* MaterialDict::addUnread(std::unique_ptr<Material>& material, const NormalizedName& key, G64Priority priority) {
     if (const uint32_t raced = names_.find(key); raced != NameTable::kNotFound) {
         ++stats_.hits;
-        return handOut(slots_[raced].get(), reference);
+        return slots_[raced].get();
     }
     ++stats_.loads;
-    // The job is queued under the lock: once the material is in the tables another thread may destroy it.
     Material* added = add(std::move(material), key);
     if (added) added->requestLoad(priority);
-    return handOut(added, reference);
+    return added;
 }
 
 Material* MaterialDict::create(std::string_view name, std::unique_ptr<VmtDoc> source) {
@@ -257,7 +295,10 @@ void MaterialDict::noteMissingName(std::string_view name) {
 }
 
 void MaterialDict::clearMissing() {
+    std::vector<std::unique_ptr<Material>> stale;   // dies after the lock, as in destroy
     std::lock_guard lock(mutex_);
+    stale.swap(stale_);
+    if (++mounts_ == 0) mounts_ = 1;
     missing_.clear();
     missingNames_ = NameTable();
 }
@@ -299,15 +340,27 @@ void MaterialDict::destroy(Material* material) {
     if (handle >= slots_.size() || slots_[handle].get() != material) return;
     // Checked again under the lock: findReferenced, on a load job, may have taken a reference since the caller looked.
     if (material->GetReferenceCount() > 0) return;
-    const NormalizedName key = keyOf(material->nameString(), material->IsManuallyCreated());
+    doomed = takeOut(handle);
+}
+
+std::unique_ptr<Material> MaterialDict::takeOut(MaterialHandle handle) {
+    const Material& material = *slots_[handle];
+    const NormalizedName key = keyOf(material.nameString(), material.IsManuallyCreated());
     if (names_.find(key) != handle) {
         if (shadowed_ > 0) --shadowed_;
     } else if (!passNameOn(key, handle)) {
         names_.erase(key);
     }
-    doomed = std::move(slots_[handle]);
     freeHandles_.push_back(handle);
     --live_;
+    return std::move(slots_[handle]);
+}
+
+bool MaterialDict::dropStale(MaterialHandle handle) {
+    const Material& material = *slots_[handle];
+    if (material.prefetchedAt() == 0 || material.prefetchedAt() == mounts_ || material.GetReferenceCount() > 0) return false;
+    stale_.push_back(takeOut(handle));
+    return true;
 }
 
 }   // namespace g64ms

@@ -19,20 +19,22 @@ std::byte* alignedStart(std::byte* memory) {
 
 }   // namespace
 
-FrameBuffer::Chunk& FrameBuffer::chunkWithRoom(size_t bytes) {
-    if (!commandChunks_.empty() && commandChunks_.back().capacity - commandChunks_.back().used >= bytes) return commandChunks_.back();
+// `current` moves on to the first chunk with room; a new one of `capacity` when no kept one is left.
+FrameBuffer::Chunk& FrameBuffer::chunkWithRoom(std::vector<Chunk>& chunks, size_t& current, size_t bytes, size_t capacity) {
+    for (; current < chunks.size(); ++current)
+        if (chunks[current].capacity - chunks[current].used >= bytes) return chunks[current];
     Chunk chunk;
-    chunk.capacity = kCommandChunkBytes;
-    chunk.memory = std::make_unique_for_overwrite<std::byte[]>(chunk.capacity + kAlignment);   // every record is written before it is read
-    commandChunks_.push_back(std::move(chunk));
-    return commandChunks_.back();
+    chunk.capacity = capacity;
+    chunk.memory = std::make_unique_for_overwrite<std::byte[]>(capacity + kAlignment);   // what is handed out is written before it is read
+    chunks.push_back(std::move(chunk));
+    return chunks.back();
 }
 
 void* FrameBuffer::append(CommandFn run, uint32_t payloadBytes, CommandKind kind) {
     if (beforeDraw_ && (kind == CommandKind::Serial || kind == CommandKind::Draw)) runBeforeDraw();
     const size_t total = sizeof(CommandHeader) + alignUp(payloadBytes);
     assert(total <= kCommandChunkBytes);
-    Chunk& chunk = chunkWithRoom(total);
+    Chunk& chunk = chunkWithRoom(commandChunks_, commandChunk_, total, kCommandChunkBytes);
     std::byte* record = alignedStart(chunk.memory.get()) + chunk.used;
     chunk.used += total;
     last_ = new (record) CommandHeader{run, payloadBytes, static_cast<uint32_t>(kind)};
@@ -44,20 +46,21 @@ void* FrameBuffer::append(CommandFn run, uint32_t payloadBytes, CommandKind kind
 void* FrameBuffer::allocateData(size_t bytes) {
     const size_t rounded = alignUp(std::max<size_t>(bytes, 1));
     dataBytes_ += rounded;
-    if (!dataPages_.empty() && dataPages_.back().capacity - dataPages_.back().used >= rounded) {
-        Chunk& page = dataPages_.back();
-        void* block = alignedStart(page.memory.get()) + page.used;
-        page.used += rounded;
-        return block;
+    if (rounded > kDataPageBytes) {
+        // A page for the block alone, a kept one if one is large enough. It goes in front of the partly used page, which stays the
+        // current one.
+        size_t page = dataPage_;
+        while (page < dataPages_.size() && (dataPages_[page].used != 0 || dataPages_[page].capacity < rounded)) ++page;
+        chunkWithRoom(dataPages_, page, rounded, rounded);
+        const auto first = dataPages_.begin();
+        std::rotate(first + static_cast<ptrdiff_t>(dataPage_), first + static_cast<ptrdiff_t>(page), first + static_cast<ptrdiff_t>(page) + 1);
+        Chunk& own = dataPages_[dataPage_++];
+        own.used = rounded;
+        return alignedStart(own.memory.get());
     }
-    Chunk page;
-    page.capacity = std::max(kDataPageBytes, rounded);
-    page.memory = std::make_unique_for_overwrite<std::byte[]>(page.capacity + kAlignment);   // the caller fills its block
-    page.used = rounded;
-    void* block = alignedStart(page.memory.get());
-    // A page for one big block is not offered to later blocks: it goes in front of the partly used page.
-    if (rounded > kDataPageBytes && !dataPages_.empty()) dataPages_.insert(dataPages_.end() - 1, std::move(page));
-    else dataPages_.push_back(std::move(page));
+    Chunk& page = chunkWithRoom(dataPages_, dataPage_, rounded, kDataPageBytes);
+    void* block = alignedStart(page.memory.get()) + page.used;
+    page.used += rounded;
     return block;
 }
 
@@ -101,6 +104,7 @@ void FrameBuffer::recycle() {
     };
     trim(commandChunks_);
     trim(dataPages_);
+    commandChunk_ = dataPage_ = 0;
     commandCount_ = commandBytes_ = dataBytes_ = 0;
     endsFrame_ = heldForFrame_ = false;
     last_ = nullptr;

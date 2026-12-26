@@ -1536,14 +1536,24 @@ static void** g_client = g_clientVt, **g_server = g_serverVt;
 // Synthetic entities for the narrowed walk: a list, a cast that knows which are animating, a drop that does what
 // InvalidateMdlCache does to the two fields.
 struct Studio { const void* root; const char* virtualModel; const void** headers; char pad[8]; int count; };
-struct Entity { bool animating; uint16_t handle; Studio* studio; bool dropped; };
+// What an entity is depends on its class, as with the game's; `vftable` is only an address. An odd class has its animating part
+// behind the start of the object, where the fields are then read.
+struct Class { alignas(16) bool animating; ptrdiff_t offset; };
+static Class g_animating = { true, 0 }, g_plain = { false, 0 };
+struct Entity { const Class* vftable; uint16_t handle; Studio* studio; bool dropped; };
 static std::vector<Entity>* g_entities;
 static void* Next(void*, void* previous)
 {
     Entity* e = previous ? static_cast<Entity*>(previous) + 1 : g_entities->data();
     return e < g_entities->data() + g_entities->size() ? e : nullptr;
 }
-static void* Cast(void* object, long, void*, void*, int) { return static_cast<Entity*>(object)->animating ? object : nullptr; }
+static size_t g_casts;
+static void* Cast(void* object, long, void*, void*, int)
+{
+    g_casts++;
+    const Class* c = *static_cast<const Class**>(object);
+    return c->animating ? static_cast<char*>(object) + c->offset : nullptr;
+}
 static void Invalidate(void* animating)
 {
     auto* e = static_cast<Entity*>(animating);
@@ -1653,8 +1663,8 @@ static bool TestModelRefresh()
     static Studio sOwn = { header, nullptr, nullptr, {}, 0 }, sInclude = { other, vmWith, cachedOther, {}, 2 }, sCached = { other, nullptr, cachedTarget, {}, 2 },
                   sNone = { other, vmWithout, cachedOther, {}, 2 };
     std::vector<Entity> entities = {
-        { true, target, &sOwn, false },  { true, 5, &sInclude, false }, { true, 11, &sCached, false }, { true, 6, &sNone, false },
-        { false, target, nullptr, false }, { true, 0xFFFF, nullptr, false }, { true, 12, nullptr, false },
+        { &g_animating, target, &sOwn, false },  { &g_animating, 5, &sInclude, false }, { &g_animating, 11, &sCached, false }, { &g_animating, 6, &sNone, false },
+        { &g_plain, target, nullptr, false }, { &g_animating, 0xFFFF, nullptr, false }, { &g_animating, 12, nullptr, false },
     };
     g_entities = &entities;
     modelrefresh::Walker fake = { nullptr, nullptr, &Next, &Cast, nullptr, nullptr, &Invalidate, offsetof(Entity, handle), offsetof(Entity, studio) };
@@ -1663,6 +1673,54 @@ static bool TestModelRefresh()
     int right = 0;
     for (size_t i = 0; i < entities.size(); i++) right += entities[i].dropped == wantDropped[i];
     expect(right == 7, "dropped: own model, include of the virtual model, cached include header; kept: others, non-animating");
+
+    // One cast per class against one per entity: 2,000 lists of up to 400 entities, of few classes and of more than the table holds,
+    // whose animating parts start at different places. The same parts are invalidated, in the same order.
+    {
+        struct Part { uint16_t handle; Studio* studio; };
+        struct Wide { const Class* vftable; char pad[8]; Part parts[3]; };
+        static std::vector<Wide>* wides;
+        static std::vector<void*>* invalidated;
+        struct WideList
+        {
+            static void* Next(void*, void* previous)
+            {
+                Wide* e = previous ? static_cast<Wide*>(previous) + 1 : wides->data();
+                return e < wides->data() + wides->size() ? e : nullptr;
+            }
+            static void Drop(void* part) { invalidated->push_back(part); }
+        };
+        const modelrefresh::Walker wide = { nullptr, nullptr, &WideList::Next, &Cast, nullptr, nullptr, &WideList::Drop, offsetof(Part, handle), offsetof(Part, studio) };
+        std::vector<Class> classes(700);
+        for (size_t i = 0; i < classes.size(); i++) classes[i] = { i % 3 != 0, ptrdiff_t(offsetof(Wide, parts) + i % 2 * sizeof(Part)) };
+        Studio* const studioOf[] = { &sOwn, &sInclude, &sCached, &sNone, nullptr };
+        const uint16_t handles[] = { target, 5, 11, 6, 0xFFFF };
+        uint32_t random = 1;
+        auto below = [&random](uint32_t n) { random = random * 1664525 + 1013904223; return (random >> 8) % n; };
+        size_t entitiesSeen = 0, castsMade = 0, drops = 0;
+        int different = 0;
+        for (int list = 0; list < 2000; list++)
+        {
+            std::vector<Wide> all(below(401));
+            const uint32_t kinds = list % 2 ? 8 : uint32_t(classes.size());
+            for (Wide& e : all)
+            {
+                e.vftable = &classes[below(kinds)];
+                for (Part& part : e.parts) part = { handles[below(5)], studioOf[below(5)] };
+            }
+            wides = &all;
+            std::vector<void*> want, got;
+            for (void* e = wide.next(nullptr, nullptr); e; e = wide.next(nullptr, e))
+                if (void* part = Cast(e, 0, nullptr, nullptr, 0); part && modelrefresh::HoldsModel(part, wide.handleOffset, wide.studioOffset, target, header)) want.push_back(part);
+            invalidated = &got;
+            g_casts = 0;
+            modelrefresh::DropHolders(wide, target, header);
+            different += want != got;
+            entitiesSeen += all.size(); castsMade += g_casts; drops += got.size();
+        }
+        expect(!different && drops > 1000, "one cast per class drops the entities one cast per entity drops, in the same order");
+        printf("  one cast per class: %zu casts for %zu entities, %zu dropped, %d of 2000 lists differ\n", castsMade, entitiesSeen, drops, different);
+    }
 
     // Cost of a mount of 300 models, 10 of them error models, with 4,000 entities of which 2,500 animate, on the
     // client's real __RTDynamicCast (objects carry the real vtables): the shipped shape walks and casts for every

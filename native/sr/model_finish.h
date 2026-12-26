@@ -113,8 +113,22 @@ struct FinishResult {
 // The steps finishModel() is made of. The asynchronous build (model_build.h) runs them in pieces: materials on the game
 // thread a few at a time, geometry jobs on workers, publication on the game thread.
 
-// Resolves texture `texture` of the model (game thread) and adds the header flag bits it sets to `*headerFlags`.
-MaterialInfo resolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, uint32_t* headerFlags);
+// How far the search for the material of one texture has come: one step per directory the model names.
+struct TextureSearch {
+    int directory = 0;
+    int asked = 0;                       // how often the load of the directory's material was asked for
+    MaterialInfo found;
+};
+
+// Resolves texture `texture` of the model (game thread) and adds the header flag bits it sets to `*headerFlags`. Waits for materials.
+// `complain`: a texture without a material is reported, as stock does when it loads the model.
+MaterialInfo resolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, uint32_t* headerFlags, bool complain = true);
+
+// The same without waiting: false while a material the answer depends on is being loaded. The next call goes on from `*search`.
+bool tryResolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, TextureSearch* search, MaterialInfo* info, uint32_t* headerFlags);
+
+// Starts the load of the material the search for `texture` looks at first (game thread), and answers nothing: the search does that.
+void requestMaterial(const MdlView& mdl, MaterialSource& materials, int texture);
 
 // One vertex buffer of the model: the groups of one LOD that share a vertex format.
 struct GeometryJob {

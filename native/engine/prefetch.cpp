@@ -187,7 +187,7 @@ void TextureNamesFromVmt(const char* text, size_t size, std::vector<std::string>
 void Prefetcher::AddMaterials(std::vector<std::string> paths)
 {
     std::lock_guard<std::mutex> guard(lock_);
-    for (auto& p : paths) items_.push_back({ Kind::Material, std::move(p) });
+    for (auto& p : paths) materials_.push_back(std::move(p));
 }
 
 void Prefetcher::AddModels(std::vector<std::string> bases)
@@ -199,18 +199,57 @@ void Prefetcher::AddModels(std::vector<std::string> bases)
 void Prefetcher::Start()
 {
     bool pump;
+    uint32_t materialJobs = 0;
     {
         std::lock_guard<std::mutex> guard(lock_);
+        if (g_renderer.prefetchMaterial)
+        {
+            materialJobs = (std::min)({ MaxMaterialJobs, static_cast<uint32_t>((std::max)(core_.Workers() - 1, 1)), static_cast<uint32_t>(materials_.size()) });
+            jobs_ += materialJobs;
+        }
+        else
+        {
+            for (; !materials_.empty(); materials_.pop_back()) items_.push_front({ Kind::Material, std::move(materials_.back()) });
+        }
         pump = ReservePump();
     }
+    for (uint32_t i = 0; i < materialJobs; i++) SubmitMaterials();
     if (pump) SubmitPump();
+}
+
+void Prefetcher::HandOverMaterials()
+{
+    for (uint32_t handed = 0; handed < MaterialsPerJob; handed++)
+    {
+        std::string path;
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            if (cancelled_.load(std::memory_order_relaxed) || materials_.empty())
+            {
+                jobs_--;
+                idle_.notify_all();
+                return;
+            }
+            path = std::move(materials_.front());
+            materials_.pop_front();
+        }
+        const bool taken = A2PrefetchMaterial(path.c_str());
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            if (taken) stats_.taken++;
+            else inFlight_++;
+        }
+        if (!taken) Read(Kind::Material, std::move(path));
+    }
+    SubmitMaterials();      // makes room for other jobs in between
 }
 
 // With the lock held. A reserved pump counts in jobs_ from here, so WaitIdle cannot report idle (and the
 // owner free this object) between the reservation and the job's run.
 bool Prefetcher::ReservePump()
 {
-    if (cancelled_.load(std::memory_order_relaxed) || jobs_ >= MaxPumpJobs) return false;
+    if (cancelled_.load(std::memory_order_relaxed) || pumps_ >= MaxPumpJobs) return false;
+    pumps_++;
     jobs_++;
     return true;
 }
@@ -239,6 +278,7 @@ void Prefetcher::Pump()
             std::lock_guard<std::mutex> guard(lock_);
             if (cancelled_.load(std::memory_order_relaxed) || inFlight_ >= limits_.window || !Next(item))
             {
+                pumps_--;
                 jobs_--;
                 idle_.notify_all();
                 return;
@@ -249,22 +289,24 @@ void Prefetcher::Pump()
     }
 }
 
+// The read's slot is reserved in inFlight_.
+void Prefetcher::Read(Kind kind, std::string path)
+{
+    auto* request = new Request{ this, kind, std::move(path) };
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        stats_.issued++;
+    }
+    if (read_(files_, request->path.c_str(), &Prefetcher::Finished, request)) return;
+    delete request;
+    std::lock_guard<std::mutex> guard(lock_);
+    inFlight_--;
+    stats_.missing++;
+    idle_.notify_all();
+}
+
 void Prefetcher::Issue(Kind kind, const std::string& path)
 {
-    auto start = [this, kind](std::string file)
-    {
-        auto* request = new Request{ this, kind, std::move(file) };
-        {
-            std::lock_guard<std::mutex> guard(lock_);
-            stats_.issued++;
-        }
-        if (read_(files_, request->path.c_str(), &Prefetcher::Finished, request)) return;
-        delete request;
-        std::lock_guard<std::mutex> guard(lock_);
-        inFlight_--;
-        stats_.missing++;
-        idle_.notify_all();
-    };
     // A name another module took is not read: its reserved slots are free again.
     auto taken = [this, kind](bool by)
     {
@@ -278,15 +320,15 @@ void Prefetcher::Issue(Kind kind, const std::string& path)
 
     switch (kind)
     {
-    case Kind::Material:
-        if (!taken(A2PrefetchMaterial(path.c_str()))) start(path);
+    case Kind::Material:        // no renderer takes them (Start)
+        Read(kind, path);
         break;
     case Kind::Texture:
-        if (!taken(A2PrefetchTexture(path.c_str()))) start(path);
+        if (!taken(A2PrefetchTexture(path.c_str()))) Read(kind, path);
         break;
     case Kind::Model:
         if (taken(B2PrefetchModel((path + ".mdl").c_str()))) break;
-        for (const char* extension : { ".mdl", ".vvd", ".dx90.vtx", ".phy" }) start(path + extension);   // ModelFiles of them
+        for (const char* extension : { ".mdl", ".vvd", ".dx90.vtx", ".phy" }) Read(kind, path + extension);   // ModelFiles of them
         break;
     }
 }

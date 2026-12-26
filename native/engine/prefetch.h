@@ -30,7 +30,8 @@ namespace prefetch
 // B2, the datacache: starts the read and parse of a model's files on its own workers. `mdlPath` is relative
 // ("models/props/x.mdl"). Returns true when it has taken the model (a no-op for a model it has loaded).
 struct DatacacheInterface { bool (*prefetchModel)(const char* mdlPath) = nullptr; };
-// A2, the renderer: `PrefetchMaterial` and `PrefetchTexture` return at once. A mip level of 0 asks for the whole texture.
+// A2, the renderer: `prefetchMaterial` reads the material's file before it returns, `prefetchTexture` returns at once. Both are called by
+// several threads side by side. A mip level of 0 asks for the whole texture.
 struct RendererInterface
 {
     bool (*prefetchMaterial)(const char* vmtPath) = nullptr;
@@ -111,12 +112,18 @@ private:
     struct Request { Prefetcher* owner; Kind kind; std::string path; };
 
     static constexpr uint32_t MaxPumpJobs = 2;
+    static constexpr uint32_t MaxMaterialJobs = 4, MaterialsPerJob = 16;
 
     static void PumpJob(void* self) { static_cast<Prefetcher*>(self)->Pump(); }
     static void Finished(void* request, const uint8_t* data, int size, bool ok);
     void Pump();
     bool Next(Item& item);
     void Issue(Kind kind, const std::string& path);
+    void Read(Kind kind, std::string path);
+    // The materials when a renderer takes them: a few jobs hand it the names side by side, each file being read in the call.
+    static void MaterialJob(void* self) { static_cast<Prefetcher*>(self)->HandOverMaterials(); }
+    void HandOverMaterials();
+    void SubmitMaterials() { core_.Submit(&Prefetcher::MaterialJob, this, G64_LOAD, nullptr); }
     void Completed(Request& request, const uint8_t* data, int size, bool ok);
     bool ReservePump();
     void SubmitPump();
@@ -128,8 +135,9 @@ private:
     mutable std::mutex lock_;
     std::condition_variable idle_;
     std::deque<Item> items_, found_;
+    std::deque<std::string> materials_;
     std::unordered_set<std::string> seenTextures_;
-    uint32_t inFlight_ = 0, jobs_ = 0;
+    uint32_t inFlight_ = 0, jobs_ = 0, pumps_ = 0;      // jobs_: pumps and material jobs
     Stats stats_;
     std::atomic<bool> cancelled_{ false };
 };

@@ -99,7 +99,7 @@ struct BindCommand {
 };
 void runBind(void* executor, const void* payload) {
     const auto* command = static_cast<const BindCommand*>(payload);
-    contextOf(executor).bindRecorded(*command->material, command->block->params(), command->block->changeId, command->bound);
+    contextOf(executor).bindRecorded(*command->material, command->block->drawValues(), command->bound);
 }
 
 struct DynamicCommand {
@@ -325,7 +325,9 @@ QueuedRenderContext::~QueuedRenderContext() {
 }
 
 void QueuedRenderContext::endFrame() {
-    settleBind();   // while the model that left it still holds the material
+    // While the model that left it still holds the material. Without one owed the bound material may be gone by now: nothing holds it
+    // once the frame that bound it has been drawn.
+    if (bindOwed_) settleBind();
     frameStartDepthClears_ = sceneDepthClears_;
     queue_.endFrame();
     renderData_.nextFrame();
@@ -489,6 +491,8 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData, bool
     command->bound = &material;
     command->block = block;
     currentMaterial_ = &material;
+    boundDrawn_ = &drawn;
+    boundState_ = drawn.renderStateSerial();
 }
 
 // The material is still loading: draws are skipped until a bind finds it ready (docs/materialsystem-rewrite.md section 16.3).
@@ -690,7 +694,8 @@ void QueuedRenderContext::PerformFullScreenStencilOperation() { record(&RenderCo
 void QueuedRenderContext::SetLightingOrigin(Vector vLightingOrigin) { recordState(&RenderContext::SetLightingOrigin, vLightingOrigin); }
 void QueuedRenderContext::SetScissorRect(const int nLeft, const int nTop, const int nRight, const int nBottom, const bool bEnableScissor) {
     scissorEnabled_ = bEnableScissor;
-    record(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor);
+    // The shader API reads the rectangle at each draw, as its other state. What was put off until the next serial command sets its own.
+    recordState(&RenderContext::SetScissorRect, nLeft, nTop, nRight, nBottom, bEnableScissor);
 }
 void QueuedRenderContext::OverrideAlphaWriteEnable(bool bEnable, bool bAlphaWriteEnable) { recordState(&RenderContext::OverrideAlphaWriteEnable, bEnable, bAlphaWriteEnable); }
 void QueuedRenderContext::OverrideColorWriteEnable(bool bOverrideEnable, bool bColorWriteEnable) { recordState(&RenderContext::OverrideColorWriteEnable, bOverrideEnable, bColorWriteEnable); }
@@ -816,7 +821,7 @@ void QueuedRenderContext::MultMatrixLocal(const matrix3x4_t& matrix) {
 }
 void QueuedRenderContext::modelMatrixSet() {
     if (!worldEndHook_ || transforms_.mode != sa12::Transforms::Model) return;
-    if (!modelMatrixIsIdentity()) worldEndHook_(worldEndUser_, *this);
+    if (!modelMatrixIsIdentity()) worldEndHook_(worldHookUser_, *this);
 }
 bool QueuedRenderContext::modelMatrixIsIdentity() const {
     const sa12::M4 identity = sa12::M4::Identity();
@@ -1027,14 +1032,17 @@ void QueuedRenderContext::tallyDynamic(bool again, int indices, size_t vertexByt
     t.since = now;
 }
 
+bool QueuedRenderContext::drawsWorldSurfaces(const QueuedMesh& mesh) const {
+    if (mesh.primitive() != MATERIAL_TRIANGLES || !mesh.vertexOverride()) return false;
+    if (flashlightMode_ || depthOverridden_ || scissorEnabled_ || numBones_ != 0 || !recordsSceneView() || !modelMatrixIsIdentity()) return false;
+    return staticMeshes_.count(reinterpret_cast<QueuedMesh*>(mesh.vertexOverride())) != 0;
+}
+
 // The engine draws the world's surfaces as triangle lists it writes each view over the vertices of static meshes. An additive
 // flashlight pass over them, a mirrored cull and everything that keeps a pixel from being written are left out.
 void QueuedRenderContext::offerWorldTriangles(QueuedMesh& mesh, int firstIndex, int indexCount) {
-    if (!worldTriangleSink_ || !worldTriangleSink_->wantsTriangles() || mesh.primitive() != MATERIAL_TRIANGLES || !mesh.vertexOverride()) return;
-    if (flashlightMode_ || depthOverridden_ || scissorEnabled_ || cullMode_ != MATERIAL_CULLMODE_CCW || numBones_ != 0) return;
-    if (!recordsSceneView() || !modelMatrixIsIdentity()) return;
+    if (!worldTriangleSink_ || !worldTriangleSink_->wantsTriangles() || cullMode_ != MATERIAL_CULLMODE_CCW || !drawsWorldSurfaces(mesh)) return;
     auto* vertices = reinterpret_cast<QueuedMesh*>(mesh.vertexOverride());
-    if (staticMeshes_.count(vertices) == 0) return;
     const QueuedMesh* indexMesh = &mesh;
     if (IMesh* override = mesh.indexOverride()) {
         indexMesh = reinterpret_cast<const QueuedMesh*>(override);
@@ -1053,13 +1061,18 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     mesh.drawn();
     settleBind();
     if (!currentMaterial_ || currentHidden_) return;
+    if (!worldDrawnInView() && drawsWorldSurfaces(mesh)) {
+        worldDepthClears_ = sceneDepthClears_;
+        if (worldBeginHook_) worldBeginHook_(worldHookUser_, *this);
+    }
     offerWorldTriangles(mesh, firstIndex, indexCount);
     FrameBuffer& buffer = queue_.recording();
     auto* command = buffer.append<DynamicCommand>(&runDynamic);
     buffer.markLast(CommandKind::Draw);
     DynamicDraw& draw = command->draw;
     draw = DynamicDraw();
-    draw.format = mesh.requestedFormat();
+    // The layout the vertices were written in, which need not be the material's any more.
+    draw.format = mesh.vertexOverride() ? mesh.requestedFormat() : mesh.GetVertexFormat();
     draw.boneWeights = mesh.requestedBoneWeights();
     draw.buffered = dynamicBuffered_;
     draw.primitive = mesh.primitive();

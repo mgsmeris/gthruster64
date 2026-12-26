@@ -36,6 +36,7 @@ struct LoadJob {
     ext::ModelBuild* build = nullptr;
     std::unique_ptr<Block> building;
     G64Counter buildDone = {};
+    int buildFrame = 0;                    // the frame the build was started in
     bool builtOk = false;
 
     // The walk over included models for a collision set (no file): which one is next, which one it waits for, which one it shares.

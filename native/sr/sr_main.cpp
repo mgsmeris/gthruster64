@@ -1,6 +1,6 @@
 // The DLL's entry: the two exports stock studiorender.dll has (docs/studiorender-rewrite.md 1.1) and the one object behind
 // "VStudioRender025". engine.dll, client.dll, GameUI, vgui2 and the tools find the interface through CreateInterface and
-// call the 53 slots of StudioRenderFront; nothing else of this DLL is visible to them.
+// call the 53 slots of StudioRenderFront; nothing else of this DLL is visible to them. Our data cache finds G64StudioRender001 the same way.
 #include "studio_front.h"
 
 #include "core_jobs.h"
@@ -20,7 +20,6 @@ extern "C" __declspec(dllexport) void* cvar = nullptr;
 
 namespace {
 
-constexpr char kInterfaceVersion[] = "VStudioRender025";
 constexpr char kCvarInterface[] = "VEngineCvar004";
 constexpr char kMaterialSystemInterface[] = "VMaterialSystem080";
 constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
@@ -127,7 +126,7 @@ StudioPropPass g_propPass;
 extern "C" __declspec(dllexport) sr::PropPass* G64StudioPropPass3() { return &g_propPass; }
 
 extern "C" __declspec(dllexport) void* CreateInterface(const char* name, int* returnCode) {
-    const bool known = name && std::strcmp(name, kInterfaceVersion) == 0;
-    if (returnCode) *returnCode = known ? kInterfaceOk : kInterfaceFailed;
-    return known ? static_cast<void*>(static_cast<sr::IStudioRenderGMod*>(&g_studioRender)) : nullptr;
+    void* const found = g_studioRender.QueryInterface(name);
+    if (returnCode) *returnCode = found ? kInterfaceOk : kInterfaceFailed;
+    return found;
 }

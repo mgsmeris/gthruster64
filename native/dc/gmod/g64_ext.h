@@ -17,7 +17,7 @@ constexpr int kStatsTypeCount = kDataTypeCount;
 
 constexpr const char* kStudioRenderName = "G64StudioRender001";
 constexpr const char* kMaterialSystemName = "G64MaterialSystem001";
-constexpr const char* kDataCacheName = "G64DataCache001";
+constexpr const char* kDataCacheName = "G64DataCache002";
 
 // What a model build is made from. Every pointer stays valid until FinishModel or CancelModel returns the build.
 struct PrepareDesc {
@@ -35,14 +35,20 @@ struct ModelBuild;   // owned by the studio renderer
 
 enum class FinishResult : int { Pending, Ready, Failed };
 
+// A budget for FinishModel: no limit, and the loads of the materials are waited for. With any other one they are not, and a material that
+// is still being loaded makes the answer Pending.
+constexpr uint64_t kFinishAndWait = UINT64_MAX;
+
 // G64StudioRender001: the split LoadModel. The stock entry is Prepare plus an inline Finish.
 class IG64StudioRender {
 public:
-    // Any thread. Starts the worker jobs and counts them into `done`; nullptr when the model cannot be built.
+    // Game thread. Starts the worker jobs and counts them, and those FinishModel starts, into `done`; nullptr when the model cannot be
+    // built this way (the renderer is not connected): the caller uses LoadModel then.
     virtual ModelBuild* PrepareModel(const PrepareDesc& desc, G64Counter* done) = 0;
     // Game thread. Resolves materials and creates geometry for as long as `budgetTicks` of the performance counter
     // allow; Pending means "call again next frame". On Ready `out` holds the studiohwdata_t the engine reads and
-    // the build is consumed; on Failed it is consumed too.
+    // the build is consumed; on Failed it is consumed too. Either comes only once no job of the build counts in `done` any more, so the
+    // caller may free the counter and the files.
     virtual FinishResult FinishModel(ModelBuild* build, StudioHwDataImage* out, uint64_t budgetTicks) = 0;
     // Drops a build that is not finished (its handle was flushed). Returns only when no job of the build reads
     // the inputs of its PrepareDesc any more: the caller frees them right after.
@@ -82,9 +88,10 @@ struct DcStats {
     uint64_t materialsPrefetched = 0;
     uint64_t buildsPending = 0, buildsFinished = 0, buildsCancelled = 0;
     double maxFinishFrameMs = 0.0;   // the longest finish step of one pump
+    uint64_t buildFrames = 0, maxBuildFrames = 0;   // frames from the start of a mesh's build to its publication: all together, the longest
 };
 
-// G64DataCache001: ours. Slots in this order.
+// G64DataCache002: ours. Slots in this order.
 class IG64DataCache {
 public:
     // Loads a model's header and everything it needs at a background priority; a name that is already known only
@@ -105,6 +112,11 @@ public:
         size_t header = 0, vertexes = 0, vtx = 0;
     };
     virtual void GetFileSizes(const void* studioHdr, const void* vtx, FileSizes* sizes) = 0;
+    // Whether the data of an MDLCacheDataType_t the model was asked for is on its way: it is neither there nor given up. Game thread.
+    virtual bool IsLoading(MdlHandle handle, int type) = 0;
+    // The hardware data of the model whose header this is, as GetHardwareData answers with synchronous loading: this one mesh is read
+    // and built now, no other pending load is finished for it. Null when it has none. Game thread.
+    virtual StudioHwDataImage* FinishHardwareData(const void* studioHdr) = 0;
 
 protected:
     ~IG64DataCache() = default;

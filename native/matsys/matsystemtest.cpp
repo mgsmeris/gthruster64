@@ -668,6 +668,148 @@ int main(int argc, char** argv) {
         system->Flush(true);
         const auto shown = [](const Pixel& p) { return std::to_string(p[0]) + "," + std::to_string(p[1]) + "," + std::to_string(p[2]); };
         check(halves[0][2] > halves[1][2] + 20, "a material whose texture changes between two draws shows the first texture, then the second", shown(halves[0]) + " and " + shown(halves[1]));
+        // RecomputeStateSnapshots between draws of one frame: each draw blends as the material did when it was drawn.
+        g64ms::IMaterial* blending = system->CreateMaterial("g64test/kvblending", makeTree("vgui/white", "UnlitGeneric"));
+        blending->FindVar("$color", &found, false)->SetVecValue3(0.2f, 0.2f, 0.2f);
+        constexpr int kStrips = 4, kStripWidth = 256 / kStrips;
+        std::array<Pixel, kStrips> strips = {};
+        for (int frame = 0; frame < 20; ++frame) {
+            system->BeginFrame(0.015f);
+            g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+            ctx->BeginRender();
+            ctx->SetRenderTarget(target);
+            ctx->Viewport(0, 0, 256, 256);
+            ctx->ClearColor4ub(40, 60, 80, 255);
+            ctx->ClearBuffers(true, true, false);
+            for (int strip = 0; strip < kStrips; ++strip) {
+                blending->SetMaterialVarFlag(MATERIAL_VAR_ADDITIVE, strip % 2 != 0);
+                blending->RecomputeStateSnapshots();
+                ctx->Viewport(strip * kStripWidth, 0, kStripWidth, 256);
+                ctx->DrawScreenSpaceQuad(blending);
+            }
+            for (int strip = 0; strip < kStrips; ++strip)
+                ctx->ReadPixels(strip * kStripWidth + kStripWidth / 2, 128, 1, 1, strips[static_cast<size_t>(strip)].data(), IMAGE_FORMAT_RGBA8888);
+            ctx->SetRenderTarget(nullptr);
+            ctx->EndRender();
+            system->EndFrame();
+            system->SwapBuffers();
+            Sleep(5);
+        }
+        system->Flush(true);
+        const std::string seen = shown(strips[0]) + " | " + shown(strips[1]) + " | " + shown(strips[2]) + " | " + shown(strips[3]);
+        check(strips[0] == strips[2] && strips[1] == strips[3], "a state remade between two draws leaves the draw before it alone", seen);
+        check(strips[1][0] > strips[0][0] + 5 && strips[1][2] > strips[0][2] + 10, "the draws after a remade state blend with it", seen);
+
+        // As a script does: the material is bound, changed and made again, then drawn without another bind. The change gives it another
+        // vertex layout.
+        {
+            blending->SetMaterialVarFlag(MATERIAL_VAR_ADDITIVE, false);
+            const auto drawBound = [](IMesh& mesh) {
+                constexpr float kCorners[4][2] = {{-1, -1}, {-1, 1}, {1, 1}, {1, -1}};
+                constexpr unsigned short kIndices[6] = {0, 1, 2, 0, 2, 3};
+                MeshDesc_t desc;
+                mesh.SetPrimitiveType(MATERIAL_TRIANGLES);
+                mesh.LockMesh(4, 6, desc);
+                for (int corner = 0; corner < 4; ++corner) {
+                    const auto at = [&](void* first, int stride) { return static_cast<uint8_t*>(first) + static_cast<size_t>(corner) * stride; };
+                    const float position[3] = {kCorners[corner][0], kCorners[corner][1], 0.5f}, uv[2] = {0.5f, 0.5f};
+                    std::memcpy(at(desc.m_pPosition, desc.m_VertexSize_Position), position, sizeof position);
+                    if (desc.m_VertexSize_TexCoord[0]) std::memcpy(at(desc.m_pTexCoord[0], desc.m_VertexSize_TexCoord[0]), uv, sizeof uv);
+                    if (desc.m_VertexSize_Color) std::memset(at(desc.m_pColor, desc.m_VertexSize_Color), 0x40, 4);
+                }
+                for (int i = 0; i < 6; ++i) desc.m_pIndices[i] = static_cast<unsigned short>(kIndices[i] + desc.m_nFirstVertex);
+                mesh.UnlockMesh(4, 6, desc);
+                mesh.Draw();
+            };
+            std::array<Pixel, kStrips> layouts = {};
+            for (int frame = 0; frame < 20; ++frame) {
+                system->BeginFrame(0.015f);
+                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                ctx->BeginRender();
+                ctx->SetRenderTarget(target);
+                ctx->Viewport(0, 0, 256, 256);
+                ctx->ClearColor4ub(0, 0, 0, 255);
+                ctx->ClearBuffers(true, true, false);
+                for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                    ctx->MatrixMode(mode);
+                    ctx->PushMatrix();
+                    ctx->LoadIdentity();
+                }
+                ctx->Bind(blending, nullptr);
+                for (int strip = 0; strip < kStrips; ++strip) {
+                    ctx->Viewport(strip * kStripWidth, 0, kStripWidth, 256);
+                    // the third strip's mesh is fetched before the change
+                    IMesh* early = strip == 2 ? ctx->GetDynamicMesh(true, nullptr, nullptr, nullptr) : nullptr;
+                    blending->SetMaterialVarFlag(MATERIAL_VAR_VERTEXCOLOR, strip % 2 != 0);
+                    blending->RecomputeStateSnapshots();
+                    drawBound(early ? *early : *ctx->GetDynamicMesh(true, nullptr, nullptr, nullptr));
+                    if (strip == 1) ctx->ReadPixels(0, 0, 1, 1, layouts[0].data(), IMAGE_FORMAT_RGBA8888);    // the recorded bind has run and is gone
+                }
+                for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                    ctx->MatrixMode(mode);
+                    ctx->PopMatrix();
+                }
+                for (int strip = 0; strip < kStrips; ++strip)
+                    ctx->ReadPixels(strip * kStripWidth + kStripWidth / 2, 128, 1, 1, layouts[static_cast<size_t>(strip)].data(), IMAGE_FORMAT_RGBA8888);
+                ctx->SetRenderTarget(nullptr);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                Sleep(5);
+            }
+            system->Flush(true);
+            const std::string drawn = shown(layouts[0]) + " | " + shown(layouts[1]) + " | " + shown(layouts[2]) + " | " + shown(layouts[3]);
+            check(layouts[0] == layouts[2] && layouts[1] == layouts[3] && layouts[0][0] > layouts[1][0] + 10,
+                  "a material remade while it is bound draws with its new state and layout", drawn);
+        }
+
+        // The engine writes a surface's light while the frame before it may still be drawn: each draw has the light recorded before it.
+        {
+            g64ms::IMaterial* lit = system->CreateMaterial("g64test/kvlit", makeTree("vgui/white", "LightmappedGeneric"));
+            lit->IncrementReferenceCount();
+            lit->FindVar("$alpha", &found, false)->SetFloatValue(1.0f);
+            lit->FindVar("$color", &found, false)->SetVecValue3(0.2f, 0.2f, 0.2f);
+            int size[2] = {32, 32}, offset[2] = {};
+            system->Flush(true);
+            system->BeginLightmapAllocation();
+            system->AllocateLightmap(size[0], size[1], offset, lit);
+            system->EndLightmapAllocation();
+            constexpr int page = 0;     // the only one; the quads read across all of it
+            system->GetLightmapPageSize(page, &size[0], &size[1]);
+            offset[0] = offset[1] = 0;
+            const auto writeLight = [&](float level, bool batch) {
+                std::vector<float> image(static_cast<size_t>(size[0]) * size[1] * 4, level);
+                if (batch) system->BeginUpdateLightmaps();
+                system->UpdateLightmap(page, size, offset, image.data(), nullptr, nullptr, nullptr);
+                if (batch) system->EndUpdateLightmaps();
+            };
+            writeLight(0.0f, true);     // a new page's first write is made at once
+            std::array<Pixel, kStrips> lights = {};
+            for (int frame = 0; frame < 20; ++frame) {
+                system->BeginFrame(0.015f);
+                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                ctx->BeginRender();
+                ctx->SetRenderTarget(target);
+                for (int strip = 0; strip < kStrips; ++strip) {
+                    writeLight(strip % 2 ? 0.5f : 0.05f, strip < 2);    // the second pair outside a batch
+                    ctx->BindLightmapPage(page);
+                    ctx->Viewport(strip * kStripWidth, 0, kStripWidth, 256);
+                    ctx->DrawScreenSpaceQuad(lit);
+                }
+                for (int strip = 0; strip < kStrips; ++strip)
+                    ctx->ReadPixels(strip * kStripWidth + kStripWidth / 2, 128, 1, 1, lights[static_cast<size_t>(strip)].data(), IMAGE_FORMAT_RGBA8888);
+                ctx->SetRenderTarget(nullptr);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                Sleep(5);
+            }
+            system->Flush(true);
+            const std::string light = shown(lights[0]) + " | " + shown(lights[1]) + " | " + shown(lights[2]) + " | " + shown(lights[3]);
+            check(lights[1][0] > lights[0][0] + 10 && lights[0] == lights[2] && lights[1] == lights[3], "light written between two draws shows from the second on", light);
+            lit->DecrementReferenceCount();
+        }
+
         check(system->FindProceduralMaterial("g64test/nothing", "Other textures", nullptr) != nullptr, "a null tree gives the error material, not a crash");
     }
 

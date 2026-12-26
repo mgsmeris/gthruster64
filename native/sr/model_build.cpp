@@ -1,18 +1,24 @@
 #include "model_build.h"
 
+#include <algorithm>
+
 namespace sr {
 
-std::shared_ptr<ModelBuild> ModelBuildService::prepare(const PrepareInputs& inputs) {
+std::shared_ptr<ModelBuild> ModelBuildService::prepare(const PrepareInputs& inputs, G64Priority priority, G64Counter* done) {
     auto build = std::make_shared<ModelBuild>();
     build->inputs_ = inputs;
+    build->priority_ = priority;
+    build->done_ = done;
     jobs_.submit([build] {
+        if (build->dropped_.load(std::memory_order_acquire)) return;
         using Stage = ModelBuild::Stage;
         const PrepareInputs& in = build->inputs_;
         const bool ok = build->mdl_.open(in.mdl.get(), in.mdlSize, &build->error_) && build->vvd_.open(in.vvd.get(), in.vvdSize, &build->error_) &&
                         build->vtx_.open(in.vtx.get(), in.vtxSize, build->mdl_, &build->error_) &&
                         prepareModel(build->mdl_, build->vvd_, build->vtx_, in.options, &build->data_, &build->error_);
-        build->stage_.store(ok ? Stage::Prepared : Stage::PreparingFailed, std::memory_order_release);
-    });
+        Stage expected = Stage::Preparing;   // anything else: the build was cancelled in the meantime and stays so
+        build->stage_.compare_exchange_strong(expected, ok ? Stage::Prepared : Stage::PreparingFailed, std::memory_order_release, std::memory_order_relaxed);
+    }, priority, done);
     return build;
 }
 
@@ -20,6 +26,7 @@ void ModelBuildService::submitGeometryJobs(const std::shared_ptr<ModelBuild>& bu
     build->outputs_.assign(build->geometryJobs_.size(), GeometryOutput{});
     for (size_t j = 0; j < build->geometryJobs_.size(); ++j) {
         jobs_.submit([build, j, &geometry = geometry_] {
+            if (build->dropped_.load(std::memory_order_acquire)) return;
             GeometryOutput output;
             runGeometryJob(build->data_, build->geometryJobs_[j], geometry, &output);
             std::lock_guard<std::mutex> lock(build->mutex_);
@@ -29,8 +36,18 @@ void ModelBuildService::submitGeometryJobs(const std::shared_ptr<ModelBuild>& bu
                 build->outputs_[j] = std::move(output);
             }
             build->jobsDone_.fetch_add(1, std::memory_order_release);
-        });
+        }, build->priority_, build->done_);
     }
+}
+
+// False while a material the texture depends on is still being loaded.
+bool ModelBuildService::resolveNextMaterial(ModelBuild& build, bool wait) {
+    MaterialInfo& info = build.infos_[static_cast<size_t>(build.nextTexture_)];
+    if (wait) info = resolveMaterial(build.mdl_, materials_, build.nextTexture_, &build.headerFlags_);
+    else if (!tryResolveMaterial(build.mdl_, materials_, build.nextTexture_, &build.search_, &info, &build.headerFlags_)) return false;
+    build.search_ = TextureSearch();
+    ++build.nextTexture_;
+    return true;
 }
 
 BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* hardwareData, std::chrono::nanoseconds budget, FinishResult* result, std::string* error) {
@@ -43,7 +60,8 @@ BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* har
     };
 
     Stage stage = build.stage_.load(std::memory_order_acquire);
-    if (stage == Stage::Preparing) return BuildStatus::Pending;
+    // A job publishes its result before it returns: until then the counter and the files are still in use.
+    if (stage == Stage::Preparing || build.jobsRunning()) return BuildStatus::Pending;
     if (stage == Stage::PreparingFailed) return fail(build.error_);
     if (stage == Stage::Done) return BuildStatus::Ready;
     if (stage == Stage::Cancelled) return fail("the build was cancelled");
@@ -56,8 +74,12 @@ BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* har
     if (stage == Stage::Materials) {
         const int total = build.mdl_.header().numTextures;
         while (build.nextTexture_ < total) {
-            build.infos_[static_cast<size_t>(build.nextTexture_)] = resolveMaterial(build.mdl_, materials_, build.nextTexture_, &build.headerFlags_);
-            ++build.nextTexture_;
+            if (!resolveNextMaterial(build, budget == kNoBudget)) {
+                // The others load meanwhile: one after the other, a model would take a frame for each of its textures.
+                build.nextRequest_ = std::max(build.nextRequest_, build.nextTexture_ + 1);
+                while (build.nextRequest_ < total && std::chrono::steady_clock::now() - start < budget) requestMaterial(build.mdl_, materials_, build.nextRequest_++);
+                return BuildStatus::Pending;
+            }
             if (build.nextTexture_ < total && std::chrono::steady_clock::now() - start >= budget) return BuildStatus::Pending;
         }
         build.geometryJobs_ = planGeometry(build.mdl_, build.data_, build.infos_);
@@ -66,9 +88,10 @@ BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* har
 
     if (!build.geometrySubmitted_) {
         build.geometrySubmitted_ = true;
+        if (budget == kNoBudget) build.priority_ = G64_FRAME;   // the caller waits for them; the job before them has ended
         submitGeometryJobs(build.shared_from_this());
     }
-    if (build.jobsDone_.load(std::memory_order_acquire) < build.geometryJobs_.size()) return BuildStatus::Pending;
+    if (build.jobsDone_.load(std::memory_order_acquire) < build.geometryJobs_.size() || build.jobsRunning()) return BuildStatus::Pending;
 
     // Every job has stored its output; the lock only orders this read against a concurrent cancel().
     std::vector<GeometryOutput> outputs;
@@ -96,6 +119,8 @@ BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* har
 
 void ModelBuildService::cancel(ModelBuild& build) {
     if (build.stage_.load(std::memory_order_acquire) == ModelBuild::Stage::Done) return;
+    build.dropped_.store(true, std::memory_order_release);
+    if (build.done_) jobs_.wait(*build.done_, build.priority_);
     std::lock_guard<std::mutex> lock(build.mutex_);
     build.cancelled_ = true;
     for (GeometryOutput& output : build.outputs_)

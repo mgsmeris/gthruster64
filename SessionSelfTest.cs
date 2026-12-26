@@ -56,7 +56,7 @@ static class SessionSelfTest
     static uint T(double ms) => (uint)Math.Round(ms * SessionFile.TimeUnitsPerMs);
 
     /// <summary>Equal frames: what the game thread waits, and the render frame beside each.</summary>
-    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, (string Name, byte State, string Reason)[] sources = null)
+    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, double starved = 0, (string Name, byte State, string Reason)[] sources = null)
     {
         var w = new Writer();
         w.Block(1, s => s.Write(Encoding.UTF8.GetBytes("map=gm_made_up\nversion=test\n")));
@@ -68,10 +68,10 @@ static class SessionSelfTest
             end += ms;
             uint at = (uint)Math.Round(end * 100);
             rows.Add(new[] { i + 1, at, (uint)flags, T(ms), T(unnamed), T(waitRender), T(limiter), T(hooks) });
-            presents.Add(new[] { at, i, i + 1, i + 1, T(gpu), T(ms), T(renderWait), T(Math.Max(0, ms - renderWait)) });
+            presents.Add(new[] { at, i, i + 1, i + 1, T(gpu), T(ms), T(renderWait), T(starved), T(Math.Max(0, ms - renderWait - starved)) });
         }
         w.Table(1, new[] { "number", "end", "flags", "frame", "unnamed", "wait_render", "wait_limiter", "lua_hooks" }, rows);
-        w.Table(2, new[] { "end", "queue_frame", "number", "gpu_present", "gpu", "wall", "gpu_wait", "draw" }, presents);
+        w.Table(2, new[] { "end", "queue_frame", "number", "gpu_present", "gpu", "wall", "gpu_wait", "starved", "draw" }, presents);
         if (sources != null) w.Block(13, s =>
         {
             Writer.U32(s, 0);
@@ -90,6 +90,8 @@ static class SessionSelfTest
         var game = Uniform(1000, 10, waitRender: 0.1, limiter: 0, renderWait: 0, gpu: 4, Usual, hooks: 6);
         Check(AllLimitedBy(game, SessionAnalysis.Limit.GameThread), "no waits: the game thread limits");
         Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 0.2, 5, Usual), SessionAnalysis.Limit.RenderThread), "the game waits for a render thread that never waits: the render thread limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 1, 0, 0.2, 3, Usual, starved: 6), SessionAnalysis.Limit.GameThread), "the render thread waits for the game longer than the game for it: the game thread limits");
+        Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 0.2, 5, Usual, starved: 1), SessionAnalysis.Limit.RenderThread), "a render thread that waits a little still limits");
         Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 4, 9.5, Usual), SessionAnalysis.Limit.Gpu), "the render thread waits for a busy graphics card: the graphics card limits");
         Check(AllLimitedBy(Uniform(1000, 10, 3, 0, 6, 3, Usual), SessionAnalysis.Limit.Present), "the render thread waits, the graphics card is idle: the display limits");
         Check(AllLimitedBy(Uniform(1000, 10, 0.1, 5, 6, 3, Usual), SessionAnalysis.Limit.Limiter), "the frame limiter's wait is the longest: the limiter limits");

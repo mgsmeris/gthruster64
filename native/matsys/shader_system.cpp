@@ -443,25 +443,32 @@ void ShaderSystem::initialiseMaterial(Material& material) {
 void ShaderSystem::recomputeState(Material& material) {
     const ShaderDef* def = material.shaderDef() ? catalog_.find(material.shaderDef()->name) : nullptr;
     if (!def) return;
-    auto state = std::make_unique<ShaderRenderState>();
-    IShader* shader = def->shader;
-    IMaterialVar** params = material.GetShaderParams();
+    // Its caches go with the last reference, the material's or a recorded draw's.
+    const std::shared_ptr<ShaderRenderState> state(new ShaderRenderState, [this](ShaderRenderState* gone) {
+        releaseContexts(*gone);
+        delete gone;
+    });
+    takeState(*def->shader, *state, material.GetShaderParams());
+    material.setRenderState(state);   // outside the entry lock: the state it replaces may go here, and takes the lock for that
+}
+
+void ShaderSystem::takeState(IShader& shader, ShaderRenderState& taken, IMaterialVar** params) {
     EntryLock lock(entryLock_);
     const auto* hardware = static_cast<const IMaterialSystemHardwareConfig*>(hardwareConfig_);
-    state->skins = hardware && hardware->HasFastVertexTextures() && !_stricmp(shader->GetName(), kSkinsWhenFlexed);
-    buildGroup(*shader, *state, 0, params);
-    const SnapshotGroup& base = state->groups[0];
+    taken.skins = hardware && hardware->HasFastVertexTextures() && !_stricmp(shader.GetName(), kSkinsWhenFlexed);
+    buildGroup(shader, taken, 0, params);
+    const SnapshotGroup& base = taken.groups[0];
     // As stock (0x492F1): the first pass tells what the material is, one of the two at most.
     if (base.passCount > 0) {
-        if (api_.IsTranslucent(base.snapshots[0])) state->flags |= kStateTranslucent;
-        else if (api_.IsAlphaTested(base.snapshots[0])) state->flags |= kStateAlphaTested;
+        if (api_.IsTranslucent(base.snapshots[0])) taken.flags |= kStateTranslucent;
+        else if (api_.IsAlphaTested(base.snapshots[0])) taken.flags |= kStateAlphaTested;
     }
-    if (shader->NeedsFullFrameBufferTexture(params, false)) state->flags |= kStateNeedsFullFrameBuffer;
-    if (shader->NeedsPowerOfTwoFrameBufferTexture(params, false)) state->flags |= kStateNeedsPowerOfTwoFrameBuffer;
+    if (shader.NeedsFullFrameBufferTexture(params, false)) taken.flags |= kStateNeedsFullFrameBuffer;
+    if (shader.NeedsPowerOfTwoFrameBufferTexture(params, false)) taken.flags |= kStateNeedsPowerOfTwoFrameBuffer;
     // As stock (0x48370): the vertex format covers the plain combination and the flashlight one, whose pass needs the normal
     // and tangents. With the plain one alone a bumped world material had neither, so the world's meshes came in more formats
     // than stock's and the flashlight pass read vertices without them.
-    buildGroup(*shader, *state, kModulationFlashlight, params);
+    buildGroup(shader, taken, kModulationFlashlight, params);
     const auto formatOf = [&](const ShaderRenderState& of) -> VertexFormat_t {
         StateSnapshot_t ids[2 * kMaxPassesPerGroup];
         int count = 0;
@@ -469,15 +476,14 @@ void ShaderSystem::recomputeState(Material& material) {
             for (int pass = 0; pass < of.groups[modulation].passCount; ++pass) ids[count++] = of.groups[modulation].snapshots[pass];
         return count > 0 ? api_.ComputeVertexFormat(count, ids) : 0;
     };
-    state->vertexFormat = formatOf(*state);
-    if ((state->vertexFormat & kThirdCoord) == kFlexedDecalCoord) {
+    taken.vertexFormat = formatOf(taken);
+    if ((taken.vertexFormat & kThirdCoord) == kFlexedDecalCoord) {
         const StockCaps stock;
         ShaderRenderState asStock;
-        for (const int modulation : {0, kModulationFlashlight}) buildGroup(*shader, asStock, modulation, params);
-        state->vertexFormat = formatOf(asStock);
+        for (const int modulation : {0, kModulationFlashlight}) buildGroup(shader, asStock, modulation, params);
+        taken.vertexFormat = formatOf(asStock);
         for (const SnapshotGroup& group : asStock.groups) delete group.contextData;
     }
-    material.setRenderState(std::move(state));
 }
 
 // InitShaderParams, the stock defaults and the fallback chain, in one hold of the entry lock. The shader the chain ends
@@ -531,10 +537,12 @@ std::vector<ITexture*> ShaderSystem::readTextureHeaders(const ShaderDef& def, Ma
 }
 
 void ShaderSystem::releaseMaterial(Material& material) {
-    ShaderRenderState* state = material.renderState();
-    if (!state) return;
+    if (ShaderRenderState* state = material.renderState()) releaseContexts(*state);
+}
+
+void ShaderSystem::releaseContexts(ShaderRenderState& state) {
     EntryLock lock(entryLock_);
-    for (SnapshotGroup& group : state->groups) {
+    for (SnapshotGroup& group : state.groups) {
         for (const auto& slot : drawSlots_) {
             if (!slot) continue;
             std::lock_guard<std::mutex> contextsLock(slot->contextsLock);
@@ -639,7 +647,7 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
         return;
     }
     EntryLock lock(entryLock_);
-    ShaderRenderState* state = material.renderState();
+    ShaderRenderState* state = material.drawState();
     IShader* shader = material.shader();
     if (!state || !shader) return;
     IMaterialVar** params = material.drawParams();
@@ -676,7 +684,7 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
 // they share with the other threads is read only: the material's render state and its params. A group not built yet stops the run.
 void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexCompression) {
     if (drawRunStopped()) return;
-    ShaderRenderState* state = material.renderState();
+    ShaderRenderState* state = material.drawState();
     const IShader* original = material.shader();
     if (!state || !original) return;
     const auto mapped = slot.shaders.find(original);

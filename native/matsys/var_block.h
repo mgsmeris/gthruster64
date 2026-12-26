@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "material_var.h"
+#include "render_state.h"
 #include "shader_services.h"
 
 namespace g64ms {
@@ -83,6 +84,8 @@ public:
 
     // The array a shader's DrawElements receives: the copies, in the order of the material's variables.
     IMaterialVar** params() { return pointers_.data(); }
+    // What a draw with this block reads: the copies, their change id and the shader state the material had.
+    DrawValues drawValues() { return {pointers_.data(), changeId, state_.get()}; }
     size_t size() const { return pointers_.size(); }
     // Whether a texture of the block has no handles yet (TextureServices::askBinding): the caller then has makeBindings run on the
     // drawing thread before the block's first draw.
@@ -105,6 +108,7 @@ private:
     std::unique_ptr<MaterialVar[]> vars_;   // in one piece: a material's first bind makes them on the game thread
     std::vector<IMaterialVar*> pointers_;
     std::vector<ITexture*> heldTextures_;
+    std::shared_ptr<ShaderRenderState> state_;
     // The vars of the materials the vars hold, and what stands for each of those materials in the copies.
     struct HeldMaterial {
         VarBlock* vars = nullptr;

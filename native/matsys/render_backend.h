@@ -50,7 +50,7 @@ struct RenderBackendParts {
     const ToneMapSettingsSource* toneMapSettings = nullptr;   // null: the console variables' defaults
 };
 
-// Drops the shader state of a material only when no queued frame can still draw with it.
+// Drops the shader caches of a material only when no queued frame can still draw with them.
 class SynchronisedRuntime final : public MaterialShaderRuntime {
 public:
     SynchronisedRuntime(MaterialShaderRuntime& inner, RenderQueue& queue) : inner_(inner), queue_(queue) {}

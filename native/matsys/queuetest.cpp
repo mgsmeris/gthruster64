@@ -145,6 +145,29 @@ void testFrameBuffer() {
     buffer.retain(&b, &releaseTracked);
     buffer.recycle();
     check(a.releases == 1 && b.releases == 1 && buffer.empty(), "recycle releases the retained objects once and empties the buffer");
+
+    // The same recording again and again: from the second on it uses the memory it has, and still runs in order.
+    std::vector<void*> places[8];
+    bool ordered = true;
+    for (std::vector<void*>& round : places) {
+        Executor again;
+        for (int i = 0; i < kCount; ++i) {
+            auto* command = buffer.append<AddCommand>(&runAdd);
+            command->value = static_cast<uint64_t>(i);
+            if (i % 1000 == 0) round.push_back(command);
+        }
+        for (size_t size : {600000u, 600000u, 3u * 1024 * 1024, 600000u, 100u, 2u * 1024 * 1024, 600000u}) {
+            round.push_back(buffer.allocateData(size));
+            std::memset(round.back(), 0xEE, size);
+        }
+        buffer.execute(&again);
+        ordered = ordered && again.checksum == expected;
+        buffer.recycle();
+        std::sort(round.begin(), round.end());
+    }
+    check(ordered, "a buffer used again runs its commands in order");
+    // small blocks may have taken a kept page for a big one, whose places then alternate
+    check(places[5] == places[7], "a buffer used again allocates nothing for the same recording");
 }
 
 void testInlineMatchesThreaded() {

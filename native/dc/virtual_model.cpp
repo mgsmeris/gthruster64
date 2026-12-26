@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <string>
-#include <unordered_map>
 
 namespace g64dc {
 namespace {
@@ -76,12 +74,6 @@ private:
     size_t size_ = 0;
 };
 
-std::string lowered(const char* text) {
-    std::string result(text);
-    for (char& c : result) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return result;
-}
-
 bool sameName(const char* a, const char* b) { return _stricmp(a, b) == 0; }
 
 struct VirtualSequence {
@@ -94,20 +86,47 @@ struct VirtualGeneric {
 struct Group {
     MdlHandle handle = kInvalidMdlHandle;
     Header header;
+    const HeaderNames* names = nullptr;
     std::vector<int32_t> boneMap, masterBone, masterSeq, masterAnim, masterAttachment, masterPose, masterNode;
 };
 
+// The numbers of one table's names. An entry's name is an offset at `field`.
+std::vector<uint32_t> numberTable(const Header& header, size_t countField, size_t indexField, size_t stride, size_t field, NameIds& ids) {
+    std::vector<uint32_t> numbers(static_cast<size_t>(header.count(countField, indexField, stride)));
+    for (size_t i = 0; i < numbers.size(); ++i) numbers[i] = ids.idOf(header.entryText(header.at(indexField, static_cast<int>(i), stride), field));
+    return numbers;
+}
+
 }   // namespace
 
+HeaderNames numberNames(uint8_t* header, size_t size, NameIds& ids) {
+    const Header h(header, size);
+    return {numberTable(h, hdr::NumLocalSeq, hdr::LocalSeqIndex, stride::LocalSeq, entry::SeqLabel, ids),
+            numberTable(h, hdr::NumLocalAnim, hdr::LocalAnimIndex, stride::LocalAnim, entry::AnimName, ids),
+            numberTable(h, hdr::NumBones, hdr::BoneIndex, stride::Bone, entry::BoneName, ids)};
+}
+
+void NameSlots::startOver() {
+    if (++epoch_ != 0) return;
+    slots_.clear();   // the epochs begin again: no entry may keep one of the first round
+    epoch_ = 1;
+}
+
+void NameSlots::enter(uint32_t name, int32_t index) {
+    if (name >= slots_.size()) slots_.resize(static_cast<size_t>(name) + 1);
+    if (slots_[name].epoch != epoch_) slots_[name] = {epoch_, index};
+}
+
 struct VirtualModel::Merge {
+    MergeScratch& scratch;
+    const IncludeResolver& resolve;
     std::vector<Group> groups;
     std::vector<VirtualSequence> seq;
     std::vector<VirtualGeneric> anim, attachment, pose, node, ikLock;
-    std::unordered_map<std::string, int> seqByName, animByName;
-    const IncludeResolver* resolve = nullptr;
     std::vector<MdlHandle> includeHandles;
     std::vector<MdlHandle> mergePath;   // the root and the includes being merged into it, outermost first
 
+    void addGroup(const IncludedModel& model);
     void appendModels(int group);
     void appendSequences(int group);
     void appendAnimations(int group);
@@ -119,88 +138,72 @@ struct VirtualModel::Merge {
 
     const Header& header(int group) const { return groups[static_cast<size_t>(group)].header; }
     std::vector<int32_t>& masters(int group, std::vector<int32_t> Group::*member) { return groups[static_cast<size_t>(group)].*member; }
-    const char* seqLabel(int group, int index) const {
-        const Header& h = header(group);
-        return h.entryText(h.at(hdr::LocalSeqIndex, index, stride::LocalSeq), entry::SeqLabel);
-    }
-    const char* animName(int group, int index) const {
-        const Header& h = header(group);
-        return h.entryText(h.at(hdr::LocalAnimIndex, index, stride::LocalAnim), entry::AnimName);
-    }
+    const HeaderNames& names(int group) const { return *groups[static_cast<size_t>(group)].names; }
     uint32_t seqFlags(int group, int index) const {
         const Header& h = header(group);
         return h.u32(h.at(hdr::LocalSeqIndex, index, stride::LocalSeq) + entry::SeqFlags);
     }
 };
 
+void VirtualModel::Merge::addGroup(const IncludedModel& model) {
+    Group& group = groups.emplace_back();
+    group.handle = model.handle;
+    group.header = Header(model.header, model.headerSize);
+    group.names = model.names;
+}
+
+// A group's names are looked up among those of the groups before it only: a name the group has twice makes two entries.
 void VirtualModel::Merge::appendSequences(int group) {
     const Header& h = header(group);
-    const int localCount = h.count(hdr::NumLocalSeq, hdr::LocalSeqIndex, stride::LocalSeq);
-    const int numCheck = static_cast<int>(seq.size());
+    const std::vector<uint32_t>& local = names(group).sequences;
+    const size_t numCheck = seq.size();
     std::vector<int32_t>& master = masters(group, &Group::masterSeq);
-    master.assign(static_cast<size_t>(localCount), 0);
-    for (int j = 0; j < localCount; ++j) {
-        const size_t desc = h.at(hdr::LocalSeqIndex, j, stride::LocalSeq);
-        const auto found = seqByName.find(lowered(seqLabel(group, j)));
-        int k = found != seqByName.end() ? found->second : numCheck;
-        const VirtualSequence local = {static_cast<int32_t>(h.u32(desc + entry::SeqFlags)), h.i32(desc + entry::SeqActivity), group, j};
-        if (k == numCheck) {
-            k = static_cast<int>(seq.size());
-            seq.push_back(local);
+    master.assign(local.size(), 0);
+    for (size_t j = 0; j < local.size(); ++j) {
+        const size_t desc = h.at(hdr::LocalSeqIndex, static_cast<int>(j), stride::LocalSeq);
+        const VirtualSequence own = {static_cast<int32_t>(h.u32(desc + entry::SeqFlags)), h.i32(desc + entry::SeqActivity), group, static_cast<int32_t>(j)};
+        int32_t k = scratch.sequences.find(local[j]);
+        if (k == NameSlots::kAbsent) {
+            k = static_cast<int32_t>(seq.size());
+            seq.push_back(own);
         } else if (seqFlags(seq[static_cast<size_t>(k)].group, seq[static_cast<size_t>(k)].index) & kSeqOverride) {
-            seq[static_cast<size_t>(k)] = local;   // the one in memory is a forward declaration
+            seq[static_cast<size_t>(k)] = own;   // the one in memory is a forward declaration
         }
-        master[static_cast<size_t>(j)] = k;
+        master[j] = k;
     }
-    for (size_t j = static_cast<size_t>(numCheck); j < seq.size(); ++j)
-        seqByName.emplace(lowered(seqLabel(seq[j].group, seq[j].index)), static_cast<int>(j));
+    for (size_t k = numCheck; k < seq.size(); ++k) scratch.sequences.enter(local[static_cast<size_t>(seq[k].index)], static_cast<int32_t>(k));
 }
 
 void VirtualModel::Merge::appendAnimations(int group) {
-    const Header& h = header(group);
-    const int localCount = h.count(hdr::NumLocalAnim, hdr::LocalAnimIndex, stride::LocalAnim);
-    const int numCheck = static_cast<int>(anim.size());
+    const std::vector<uint32_t>& local = names(group).animations;
+    const size_t numCheck = anim.size();
     std::vector<int32_t>& master = masters(group, &Group::masterAnim);
-    master.assign(static_cast<size_t>(localCount), 0);
-    for (int j = 0; j < localCount; ++j) {
-        const auto found = animByName.find(lowered(animName(group, j)));
-        int k = found != animByName.end() ? found->second : numCheck;
-        if (k == numCheck) {
-            k = static_cast<int>(anim.size());
-            anim.push_back({group, j});
+    master.assign(local.size(), 0);
+    for (size_t j = 0; j < local.size(); ++j) {
+        int32_t k = scratch.animations.find(local[j]);
+        if (k == NameSlots::kAbsent) {
+            k = static_cast<int32_t>(anim.size());
+            anim.push_back({group, static_cast<int32_t>(j)});
         }
-        master[static_cast<size_t>(j)] = k;
+        master[j] = k;
     }
-    for (size_t j = static_cast<size_t>(numCheck); j < anim.size(); ++j)
-        animByName.emplace(lowered(animName(anim[j].group, anim[j].index)), static_cast<int>(j));
+    for (size_t k = numCheck; k < anim.size(); ++k) scratch.animations.enter(local[static_cast<size_t>(anim[k].index)], static_cast<int32_t>(k));
 }
 
+// Of two bones of the root with one name the first is meant, of two of an include the last has the place in boneMap.
 void VirtualModel::Merge::appendBoneMap(int group) {
-    const Header& base = header(0);
-    const Header& h = header(group);
-    const int baseBones = base.count(hdr::NumBones, hdr::BoneIndex, stride::Bone);
-    const int bones = h.count(hdr::NumBones, hdr::BoneIndex, stride::Bone);
+    const std::vector<uint32_t>& bones = names(group).bones;
     Group& g = groups[static_cast<size_t>(group)];
-    g.boneMap.assign(static_cast<size_t>(baseBones), 0);
-    g.masterBone.assign(static_cast<size_t>(bones), 0);
-    if (group == 0) {
-        for (int j = 0; j < bones; ++j) g.boneMap[static_cast<size_t>(j)] = g.masterBone[static_cast<size_t>(j)] = j;
-        return;
-    }
-    std::fill(g.boneMap.begin(), g.boneMap.end(), -1);
-    for (int j = 0; j < bones; ++j) {
-        const size_t bone = h.at(hdr::BoneIndex, j, stride::Bone);
-        const char* name = h.entryText(bone, entry::BoneName);
-        int k = 0;
-        for (; k < baseBones; ++k) {
-            const size_t baseBone = base.at(hdr::BoneIndex, k, stride::Bone);
-            if (sameName(name, base.entryText(baseBone, entry::BoneName))) break;
-        }
-        if (k < baseBones) {
-            g.masterBone[static_cast<size_t>(j)] = k;
-            g.boneMap[static_cast<size_t>(k)] = j;
-        } else {
-            g.masterBone[static_cast<size_t>(j)] = -1;
+    g.boneMap.assign(names(0).bones.size(), -1);
+    g.masterBone.assign(bones.size(), -1);
+    for (size_t j = 0; j < bones.size(); ++j) {
+        const auto bone = static_cast<int32_t>(j);
+        if (group == 0) {
+            scratch.bones.enter(bones[j], bone);
+            g.boneMap[j] = g.masterBone[j] = bone;
+        } else if (const int32_t k = scratch.bones.find(bones[j]); k != NameSlots::kAbsent) {
+            g.masterBone[j] = k;
+            g.boneMap[static_cast<size_t>(k)] = bone;
         }
     }
 }
@@ -361,7 +364,7 @@ void VirtualModel::Merge::appendModels(int group) {
     const Header h = header(group);
     for (int j = 0; j < h.count(hdr::NumIncludeModels, hdr::IncludeModelIndex, stride::IncludeModel); ++j) {
         const size_t include = h.at(hdr::IncludeModelIndex, j, stride::IncludeModel);
-        const IncludedModel resolved = (*resolve)(h.entryText(include, entry::IncludeModelName));
+        const IncludedModel resolved = resolve(h.entryText(include, entry::IncludeModelName));
         if (resolved.header == nullptr) continue;
         if (static_cast<int>(valid.size()) >= kMaxIncludesPerModel) break;
         valid.push_back(resolved);
@@ -371,9 +374,7 @@ void VirtualModel::Merge::appendModels(int group) {
         // recurses until the stack is gone). Its reference stays taken; references only count.
         if (std::find(mergePath.begin(), mergePath.end(), include.handle) != mergePath.end()) continue;
         const int child = static_cast<int>(groups.size());
-        groups.emplace_back();
-        groups.back().handle = include.handle;
-        groups.back().header = Header(include.header, include.headerSize);
+        addGroup(include);
         includeHandles.push_back(include.handle);
         mergePath.push_back(include.handle);
         appendModels(child);
@@ -398,14 +399,12 @@ void storeVector(std::vector<std::unique_ptr<uint8_t[]>>& storage, uint8_t* vect
 
 }   // namespace
 
-std::unique_ptr<VirtualModel> VirtualModel::build(MdlHandle rootHandle, uint8_t* rootHeader, size_t rootSize, const IncludeResolver& resolve) {
+std::unique_ptr<VirtualModel> VirtualModel::build(const IncludedModel& root, MergeScratch& scratch, const IncludeResolver& resolve) {
     std::unique_ptr<VirtualModel> model(new VirtualModel());
-    Merge merge;
-    merge.resolve = &resolve;
-    merge.groups.emplace_back();
-    merge.groups[0].handle = rootHandle;
-    merge.groups[0].header = Header(rootHeader, rootSize);
-    merge.mergePath.push_back(rootHandle);
+    for (NameSlots* slots : {&scratch.sequences, &scratch.animations, &scratch.bones}) slots->startOver();
+    Merge merge{scratch, resolve};
+    merge.addGroup(root);
+    merge.mergePath.push_back(root.handle);
     merge.appendModels(0);
 
     // The autoplay list is the one of the whole merged model: the merged sequences with the flag, by merged index.

@@ -205,12 +205,12 @@ void RenderQueue::post(ServiceFn fn, void* argument) {
 }
 
 void RenderQueue::runJob(Job& job) {
-    struct InlineScope {
+    struct FlagScope {
         bool& flag;
         bool saved;
-        InlineScope(bool& f, bool on) : flag(f), saved(f) { if (on) flag = true; }
-        ~InlineScope() { flag = saved; }
-    } scope(inlineExecuting_, !threaded());
+        FlagScope(bool& f, bool on) : flag(f), saved(f) { if (on) flag = true; }
+        ~FlagScope() { flag = saved; }
+    } inlineScope(inlineExecuting_, !threaded()), bufferScope(t_executesBuffer, job.buffer != nullptr);
     uint64_t commands = 0;
     bool endsFrame = false;
     const auto start = std::chrono::steady_clock::now();

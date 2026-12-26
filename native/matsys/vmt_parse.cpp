@@ -102,7 +102,7 @@ private:
     // KeyValues.cpp CKeyValuesErrorStack::ReportError: the message, then the keys the parser is in and, in "(*...*)", those it was in.
     void error(const char* message) {
         if (doc_.errorCount_++ == 0) doc_.firstError_ = message;
-        if (options_.fileName.empty()) return;
+        if (options_.fileName.empty() || !options_.printErrors) return;
         Warn("KeyValues Error: %s in file %.*s\n", message, static_cast<int>(options_.fileName.size()), options_.fileName.data());
         bool any = false;
         for (int i = 0; i < (std::min)(stackMax_, kStackEntries); ++i) {
@@ -406,6 +406,10 @@ uint32_t VmtDoc::find(uint32_t parent, std::string_view key) const {
     uint32_t child = parent == kNone ? firstRoot_ : nodes_[parent].firstChild;
     while (child != kNone && !equalsIgnoreCase(nodes_[child].key, key)) child = nodes_[child].next;
     return child;
+}
+
+bool VmtDoc::anyKeyContains(std::string_view part) const {
+    return std::any_of(nodes_.begin(), nodes_.end(), [&](const VmtNode& node) { return containsIgnoreCase(node.key, part); });
 }
 
 size_t VmtDoc::liveNodeCount() const {

@@ -39,7 +39,7 @@ public:
     // The engine reserved a block of this many texels on `page`.
     void addAllocated(int page, size_t texels) { state(page).allocated += texels; }
 
-    // A block went to `page` outside a batch: what the page holds has to stay.
+    // A block went to `page` without add(): what the page holds has to stay.
     void noteWritten(int page) { state(page).written = true; }
 
     void begin() { open_ = true; }

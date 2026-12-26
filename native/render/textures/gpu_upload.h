@@ -8,6 +8,7 @@
 #include "gpu_texture.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -66,6 +67,7 @@ private:
         uint64_t ringEnd = 0;
     };
 
+    // Waits while the ring is full, without holding the lock: the threads whose copies free it need that.
     bool reserve(uint64_t bytes, Reservation& out);
     void queueCopy(PendingCopy copy);
     void reclaimLocked();
@@ -81,6 +83,7 @@ private:
     uint64_t ringBytes_ = 0;
 
     std::mutex mutex_;
+    std::condition_variable copyQueued_;    // a reservation closed or a batch was submitted: reserve() may go on
     uint64_t head_ = 0;                  // end of the last reservation
     uint64_t tail_ = 0;                  // everything before it has been copied
     std::set<uint64_t> openReservations_;   // starts of reservations whose copy is not queued yet

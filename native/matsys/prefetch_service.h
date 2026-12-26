@@ -1,7 +1,7 @@
 // The serving side of G64MaterialSystem001 (g64_material_ext.h): warms materials and textures through the backend for callers on any thread.
 #pragma once
 #include <atomic>
-#include <mutex>
+#include <shared_mutex>
 
 #include "g64_material_ext.h"
 #include "render_backend.h"
@@ -24,7 +24,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    std::shared_mutex mutex_;   // backend_: held shared for the whole of a call, so callers do not wait for each other's files
     RenderBackend* backend_ = nullptr;
     std::atomic<void (*)()> loadPoint_{nullptr};
 };

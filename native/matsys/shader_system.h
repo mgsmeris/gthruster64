@@ -91,6 +91,9 @@ private:
     std::string cubemapFile(const char* name) const;
     // The shadow pass of one modulation group: fills its snapshots.
     void buildGroup(IShader& shader, ShaderRenderState& state, int modulation, IMaterialVar** params);
+    // Everything recomputeState finds out about a material, from its variables `params`.
+    void takeState(IShader& shader, ShaderRenderState& taken, IMaterialVar** params);
+    void releaseContexts(ShaderRenderState& state);   // any thread that does not hold the entry lock
     void takeSnapshot();
     void drawSnapshot(int slot, bool makeActualDrawCall);
     // drawMesh on a parallel run's worker: its own DLL copies and API, without the entry lock.

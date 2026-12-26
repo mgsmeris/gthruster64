@@ -175,6 +175,8 @@ sealed class SessionAnalysis
         if (limiter >= wait) return Limit.Limiter;
         if (frame.Present < 0) return Limit.Unknown;
         double wall = File.Presents.Ms("wall", frame.Present);
+        // A game thread that stops for a render thread with nothing else to do (a read-back, a drain) is still what the frame takes its time from.
+        if (!presentsItself && File.Presents.Ms("starved", frame.Present) > wait) return Limit.GameThread;
         if (!presentsItself && RenderWaits(frame.Present) < RenderWaitShare * wall) return Limit.RenderThread;
         if (frame.GpuMs <= 0) return Limit.Unknown;
         return frame.GpuMs >= GpuBusyShare * wall ? Limit.Gpu : Limit.Present;

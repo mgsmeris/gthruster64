@@ -79,4 +79,12 @@ StudioHardwareData* EngineModelFiles::hardwareData(MdlHandle handle) {
     return callSlot<StudioHardwareData*>(mdlCache_, kMdlCacheGetHardwareData, handle);
 }
 
+bool EngineModelFiles::loadingHardwareData(MdlHandle handle) {
+    return ours_ && ours_->IsLoading(handle, static_cast<int>(g64dc::DataType::StudioHwData));
+}
+
+StudioHardwareData* EngineModelFiles::finishHardwareData(const void* studioHdr) {
+    return ours_ ? reinterpret_cast<StudioHardwareData*>(ours_->FinishHardwareData(studioHdr)) : nullptr;
+}
+
 }   // namespace sr

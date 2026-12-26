@@ -5,20 +5,29 @@
 //   cancel     builds cancelled at every point leave no geometry behind
 //   failure    a truncated file fails the build with a reason
 //   missing    a model whose materials are all errors reports each missing path once per directory (063100)
+//   lifetime   through G64StudioRender001: the counter and the files are unmapped the moment a build is Ready, Failed or cancelled, while
+//              the pool's jobs take their time between publishing a result and returning
+//   materials  a material that is still being loaded makes the build wait, not the caller
 #include "corpus.h"
+#include "ext_interface.h"
 #include "model_build.h"
 #include "sr_fake_geometry.h"
+#include "sr_test_compare.h"
 #include "sr_test_pool.h"
 
 #include <algorithm>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <random>
+#include <set>
 #include <thread>
 
 using namespace sr;
+using sr::test::sameHardwareData;
 using sr::test::ThreadPool;
 
 namespace {
@@ -107,25 +116,6 @@ std::vector<std::pair<std::string, Files>> pickModels(const PackLibrary& library
         if (loadFiles(library, paths[i], &files)) picked.emplace_back(paths[i], std::move(files));
     }
     return picked;
-}
-
-bool sameHardwareData(StudioHardwareData& a, StudioHardwareData& b) {
-    if (a.rootLod != b.rootLod || a.numLods != b.numLods || a.numStudioMeshes != b.numStudioMeshes) return false;
-    HardwareModel* left = hardwareModelOf(&a);
-    HardwareModel* right = hardwareModelOf(&b);
-    for (int l = a.rootLod; l < a.numLods; ++l) {
-        const LodGeometry& x = left->lodGeometry[static_cast<size_t>(l)];
-        const LodGeometry& y = right->lodGeometry[static_cast<size_t>(l)];
-        if (x.geometries.size() != y.geometries.size() || x.groups.size() != y.groups.size() || x.ranges.size() != y.ranges.size() ||
-            x.flexDeltas.size() != y.flexDeltas.size() || x.decalBoneRemap != y.decalBoneRemap)
-            return false;
-        for (size_t r = 0; r < x.ranges.size(); ++r)
-            if (x.ranges[r].baseVertex != y.ranges[r].baseVertex || x.ranges[r].firstIndex != y.ranges[r].firstIndex || x.ranges[r].indexCount != y.ranges[r].indexCount) return false;
-        if (a.lods[l].switchPoint != b.lods[l].switchPoint || a.lods[l].numMaterials != b.lods[l].numMaterials) return false;
-        for (int t = 0; t < a.lods[l].numMaterials; ++t)
-            if (a.lods[l].materials[t] != b.lods[l].materials[t] || a.lods[l].materialFlags[t] != b.lods[l].materialFlags[t]) return false;
-    }
-    return left->eyes.size() == right->eyes.size();
 }
 
 void testEquality(const std::vector<std::pair<std::string, Files>>& models) {
@@ -306,6 +296,145 @@ void testMissingMaterials(const std::vector<std::pair<std::string, Files>>& mode
     unloadModel(&data);
 }
 
+// Memory that faults on any access once it is dropped. The addresses are not used again.
+class Pages {
+public:
+    explicit Pages(size_t bytes) : bytes_(bytes), memory_(static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {}
+    explicit Pages(const std::vector<uint8_t>& content) : Pages(content.size()) { std::memcpy(memory_, content.data(), content.size()); }
+    void drop() { VirtualFree(memory_, bytes_, MEM_DECOMMIT); }
+    uint8_t* data() const { return memory_; }
+    size_t size() const { return bytes_; }
+
+private:
+    size_t bytes_;
+    uint8_t* memory_;
+};
+
+struct MappedModel {
+    explicit MappedModel(const Files& files, bool truncated = false)
+        : mdl(*files.mdl), vvd(*files.vvd), vtx(*files.vtx), counter(sizeof(G64Counter)), desc{mdl.data(), mdl.size(), vvd.data(), vvd.size(), vtx.data(), truncated ? vtx.size() / 2 : vtx.size(), 0, "test"} {}
+    void drop() {
+        for (Pages* pages : {&mdl, &vvd, &vtx, &counter}) pages->drop();
+    }
+    G64Counter* done() const { return reinterpret_cast<G64Counter*>(counter.data()); }
+    Pages mdl, vvd, vtx, counter;
+    g64dc::ext::PrepareDesc desc;
+};
+
+void testLifetime(const std::vector<std::pair<std::string, Files>>& models) {
+    ThreadPool pool(4, 300);
+    pool.delayReturns(1500);
+    SlowMaterials materials;
+    SlowResidency geometry(2);
+    ModelBuildService service(pool, materials, geometry);
+    StudioRenderExt extension;
+    size_t ready = 0, failed = 0, cancelled = 0, early = 0;
+    extension.attach(service, kStockHardwareBones, nullptr);
+    std::mt19937 random(11);
+    for (int round = 0; round < 150; ++round) {
+        const bool truncated = round % 3 == 0, cancels = round % 3 == 1;
+        MappedModel model(models[static_cast<size_t>(round) % models.size()].second, truncated);
+        g64dc::StudioHwDataImage data{};
+        g64dc::ext::ModelBuild* build = extension.PrepareModel(model.desc, model.done());
+        g64dc::ext::FinishResult result = g64dc::ext::FinishResult::Pending;
+        for (int steps = cancels ? static_cast<int>(random() % 12) : INT_MAX; steps > 0 && result == g64dc::ext::FinishResult::Pending; --steps) {
+            result = extension.FinishModel(build, &data, 100);
+            if (result != g64dc::ext::FinishResult::Pending) early += model.done()->pending != 0;
+            else std::this_thread::sleep_for(std::chrono::microseconds(150));
+        }
+        if (result == g64dc::ext::FinishResult::Pending) {
+            extension.CancelModel(build);
+            early += model.done()->pending != 0;
+            ++cancelled;
+        }
+        model.drop();
+        ready += result == g64dc::ext::FinishResult::Ready;
+        failed += result == g64dc::ext::FinishResult::Failed;
+        if (result == g64dc::ext::FinishResult::Ready) unloadModel(reinterpret_cast<StudioHardwareData*>(&data));
+    }
+    // A renderer that disconnects with a build in flight.
+    MappedModel last(models.front().second);
+    g64dc::StudioHwDataImage data{};
+    g64dc::ext::ModelBuild* build = extension.PrepareModel(last.desc, last.done());
+    extension.detach();
+    early += last.done()->pending != 0;
+    last.drop();
+    check(extension.FinishModel(build, &data, 100) == g64dc::ext::FinishResult::Failed, "a build whose renderer is gone reports Failed");
+    MappedModel refused(models.front().second);
+    check(extension.PrepareModel(refused.desc, refused.done()) == nullptr, "a renderer that is not connected takes no build");
+    pool.drain();
+    printf("lifetime: %zu ready, %zu failed, %zu cancelled, memory unmapped at once; %zu answers while a job was still inside; geometry left %zu\n", ready, failed, cancelled, early,
+           geometry.inner.live());
+    check(ready > 0 && failed > 0 && cancelled > 0 && early == 0, "no job of a build is left when it ends");
+    check(geometry.inner.live() == 0 && geometry.inner.badReleases == 0, "lifetime: geometry released once");
+}
+
+void testLoadingMaterials(const std::vector<std::pair<std::string, Files>>& models) {
+    ThreadPool pool(4, 0);
+    fake::StagedMaterialSource materials;
+    fake::FakeGeometryService geometry, plainGeometry;
+    ModelBuildService service(pool, materials, geometry);
+    StudioRenderExt extension;
+    extension.attach(service, kStockHardwareBones, nullptr);
+    size_t early = 0, differences = 0, lookups = 0, oneByOne = 0;
+    double worstMs = 0;
+    for (const auto& [path, files] : models) {
+        MappedModel model(files);
+        g64dc::StudioHwDataImage data{};
+        g64dc::ext::ModelBuild* build = extension.PrepareModel(model.desc, model.done());
+        pool.drain();
+        materials.forget();
+        materials.neverReady = true;
+        const auto step = [&](uint64_t ticks) {
+            const auto start = std::chrono::steady_clock::now();
+            const g64dc::ext::FinishResult result = extension.FinishModel(build, &data, ticks);
+            worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            return result;
+        };
+        MdlView mdl;
+        std::string problem;
+        mdl.open(files.mdl->data(), files.mdl->size(), &problem);
+        const bool hasTextures = mdl.header().numTextures > 0;
+        for (int i = 0; hasTextures && i < 5; ++i) early += step(i % 2 ? 1000000 : g64dc::ext::kFinishAndWait - 1) != g64dc::ext::FinishResult::Pending;
+        std::set<std::string> names;
+        for (int t = 0; t < mdl.header().numTextures; ++t) names.insert(mdl.textureName(t));
+        oneByOne += !(mdl.header().flags & 0x200) && materials.started() < names.size();   // 0x200: every texture has the one obsolete material
+        const size_t before = materials.lookups;
+        materials.neverReady = false;
+        materials.pollsToLoad = 2;
+        g64dc::ext::FinishResult result = g64dc::ext::FinishResult::Pending;
+        for (int i = 0; i < 100000 && result == g64dc::ext::FinishResult::Pending; ++i) {
+            result = step(1000000);
+            if (result == g64dc::ext::FinishResult::Pending) pool.drain();
+        }
+        lookups += materials.lookups - before;
+        // The same materials, waited for.
+        VvdView vvd;
+        VtxView vtx;
+        ModelData plain;
+        StudioHardwareData plainData{};
+        FinishResult plainResult;
+        vvd.open(files.vvd->data(), files.vvd->size(), &problem);
+        vtx.open(files.vtx->data(), files.vtx->size(), mdl, &problem);
+        const size_t waits = materials.waits, reports = materials.reports.size();
+        early += waits != 0;
+        materials.reports.clear();
+        const bool built = prepareModel(mdl, vvd, vtx, BuildOptions{}, &plain, &problem) && finishModel(mdl, std::move(plain), materials, plainGeometry, &plainData, &plainResult, &problem);
+        const auto* header = reinterpret_cast<const MdlHeader*>(model.mdl.data());
+        const bool same = built && result == g64dc::ext::FinishResult::Ready && sameHardwareData(*reinterpret_cast<StudioHardwareData*>(&data), plainData) &&
+                          header->flags == static_cast<int32_t>(static_cast<uint32_t>(mdl.header().flags) | plainResult.headerFlagsToSet) && reports == materials.reports.size();
+        if (!same && ++differences < 5) printf("  %s differs\n", path.c_str());
+        materials.reports.clear();
+        unloadModel(reinterpret_cast<StudioHardwareData*>(&data));
+        unloadModel(&plainData);
+    }
+    printf("loading materials: %zu models, %zu answers or waits before the materials were there, longest step %.2f ms, %zu lookups, %zu differ from the build that waits\n", models.size(),
+           early, worstMs, lookups, differences);
+    check(early == 0, "a build whose materials are being loaded stays Pending and waits for none");
+    check(oneByOne == 0, "the materials of a model are loaded side by side");
+    check(differences == 0, "the model, its header and the complaints are those of a build that waits");
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -329,6 +458,8 @@ int main(int argc, char** argv) {
     testCancel(models);
     testFailure(models);
     testMissingMaterials(models);
+    testLifetime(models);
+    testLoadingMaterials(models);
     printf("%s\n", failures ? "FAILED" : "all async checks hold");
     return failures ? 1 : 0;
 }

@@ -15,6 +15,18 @@
 
 namespace g64ms {
 
+// Holds the shader API while a texture is chosen and written: another thread's work must not change the choice in between.
+class TextureWriteScope {
+public:
+    explicit TextureWriteScope(IShaderAPI& api) : api_(api) { api_.ShaderLock(); }
+    ~TextureWriteScope() { api_.ShaderUnlock(); }
+    TextureWriteScope(const TextureWriteScope&) = delete;
+    TextureWriteScope& operator=(const TextureWriteScope&) = delete;
+
+private:
+    IShaderAPI& api_;
+};
+
 class LightmapPages {
 public:
     static constexpr int kInvalidPage = -1;
@@ -48,6 +60,15 @@ public:
     bool contains(int page, int x, int y, int width, int height) const;
     // Writes a rectangle of texels in the page format (rows `rowBytes` apart; 0 for tightly packed) into a page.
     bool updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes);
+
+    // A rectangle of tightly packed texels in the page format and the texture it goes to.
+    struct Block {
+        intptr_t texture;
+        int x, y, width, height;
+        const uint8_t* texels;
+    };
+    static void writeBlocks(IShaderAPI& api, LightmapFormat format, const Block* blocks, size_t count);
+    IShaderAPI& api() const { return api_; }
 
     // The page bound for the draws of the calling thread: each thread of a parallel run (draw_run.h) binds its own.
     void setCurrentPage(int page) { current_[drawSlot()] = page; }

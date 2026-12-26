@@ -12,12 +12,16 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
+#include <utility>
 
 namespace g64dc {
 namespace {
 
 constexpr const char* kErrorModelName = "models/error.mdl";
 constexpr size_t kMaxHandles = 0xFFFF;
+constexpr int kMaterialsPerJob = 32;   // a prefetch job makes room for others after this many names
+constexpr double kFrameBuildBudgetMs = 2.5;   // of a frame in play, for finishing meshes
 constexpr int kRetireFrames = 2;   // a block is freed once the frame counter advanced this often since it was unloaded
 
 std::string fixedName(const char* name) {
@@ -76,6 +80,7 @@ bool MdlCache::connect(FactoryFn factory) {
 
 void MdlCache::disconnect() {
     cvars().unregisterAll();
+    cancelMaterialPrefetch();
     stream_.detach();
     studioRender_ = physics_ = hardwareConfig_ = nullptr;
     studioExt_ = nullptr;
@@ -95,7 +100,8 @@ void MdlCache::shutdown() {
     // Reads that outlived the wait must not decode into the entries destroyed below, nor call into a detached stream.
     stream_.cancelAll();
     // A job still here has a read that never completed; a build it started reads blocks that are about to go.
-    for (LoadJob* job : active_) cancelBuild(job);
+    for (LoadJob* job : active_) dropBuild(job);
+    cancelMaterialPrefetch();
     destroyEntries();
 }
 
@@ -249,37 +255,100 @@ bool MdlCache::publishHeader(MdlHandle handle, Entry& e, std::vector<uint8_t>&& 
 }
 
 // The material system reads and parses every material the model can use while the renderer is still waiting for the
-// vertex and mesh files (docs 4.4).
+// vertex and mesh files (docs 4.4). Most names are of no file, since every texture is tried in every directory, and each of them is
+// looked for in every folder of the game: that is why a job asks. Nothing waits for it, a material it has not reached is loaded by
+// the renderer's own call.
 void MdlCache::prefetchMaterials(const Entry& e) {
     if (!materialExt_) return;
     const Block& header = *e.types[static_cast<int>(DataType::StudioHdr)].block;
-    for (const std::string& name : materialNames(header.bytes.data(), header.bytes.size())) {
-        materialExt_->PrefetchMaterial(name.c_str(), requestOverridesPriority_ ? G64_STREAM : G64_LOAD);
-        ++stats_.materialsPrefetched;
+    std::vector<std::string> names = materialNames(header.bytes.data(), header.bytes.size());
+    stats_.materialsPrefetched += names.size();
+    if (!core_) {
+        for (const std::string& name : names) materialExt_->PrefetchMaterial(name.c_str(), requestOverridesPriority_ ? G64_STREAM : G64_LOAD);
+        return;
     }
+    if (names.empty()) return;
+    std::lock_guard lock(materialQueue_.mutex);
+    std::deque<std::string>& queue = requestOverridesPriority_ ? materialQueue_.ahead : materialQueue_.wanted;
+    std::move(names.begin(), names.end(), std::back_inserter(queue));
+    submitMaterialJob();
+}
+
+void MdlCache::submitMaterialJob() {
+    MaterialQueue& queue = materialQueue_;
+    if (queue.draining || queue.empty() || queue.loadJobQueued) return;
+    if (!queue.wanted.empty()) {
+        queue.loadJobQueued = true;
+        core_->Submit(&materialJob<&MaterialQueue::loadJobQueued>, this, G64_LOAD, &queue.jobs);
+    } else if (!queue.streamJobQueued) {
+        queue.streamJobQueued = true;
+        core_->Submit(&materialJob<&MaterialQueue::streamJobQueued>, this, G64_STREAM, &queue.jobs);
+    }
+}
+
+template <bool MdlCache::MaterialQueue::*Queued>
+void MdlCache::materialJob(void* context) {
+    auto& cache = *static_cast<MdlCache*>(context);
+    std::unique_lock lock(cache.materialQueue_.mutex);
+    cache.materialQueue_.*Queued = false;
+    if (!cache.materialQueue_.draining) cache.drainMaterialQueue(lock);
+}
+
+void MdlCache::drainMaterialQueue(std::unique_lock<std::mutex>& lock) {
+    MaterialQueue& queue = materialQueue_;
+    queue.draining = true;
+    for (int asked = 0; asked < kMaterialsPerJob && !queue.empty(); ++asked) {
+        const G64Priority priority = queue.priority();
+        std::deque<std::string>& from = queue.wanted.empty() ? queue.ahead : queue.wanted;
+        const std::string name = std::move(from.front());
+        from.pop_front();
+        lock.unlock();
+        materialExt_->PrefetchMaterial(name.c_str(), priority);
+        lock.lock();
+    }
+    queue.draining = false;
+    submitMaterialJob();   // counted before this job ends, so a wait on the counter waits for the next one too
+}
+
+// Drops the names nobody has asked for yet and returns when no job calls the material system any more.
+void MdlCache::cancelMaterialPrefetch() {
+    if (!core_) return;
+    {
+        std::lock_guard lock(materialQueue_.mutex);
+        materialQueue_.wanted.clear();
+        materialQueue_.ahead.clear();
+    }
+    core_->Wait(&materialQueue_.jobs, G64_FRAME);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Virtual models
 
+// A model whose header is loaded, as the merge takes it.
+IncludedModel MdlCache::mergeInput(MdlHandle handle, Entry& e) {
+    Block& header = *e.types[static_cast<int>(DataType::StudioHdr)].block;
+    if (!header.names) header.names = std::make_unique<const HeaderNames>(numberNames(header.bytes.data(), header.bytes.size(), nameIds_));
+    return {handle, header.bytes.data(), header.bytes.size(), header.names.get()};
+}
+
 void MdlCache::buildVirtualModel(MdlHandle handle, Entry& e) {
-    TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
     TypeData& virtualModel = e.types[static_cast<int>(DataType::VirtualModel)];
     const IncludeResolver resolve = [this](const char* includeName) {
-        IncludedModel included;
-        included.handle = findMdl(includeName);
-        void* includeHeader = getStudioHdr(included.handle);
-        Entry* includeEntry = entry(included.handle);
-        if (includeHeader && includeEntry) {
-            included.header = static_cast<uint8_t*>(includeHeader);
-            included.headerSize = includeEntry->types[static_cast<int>(DataType::StudioHdr)].block->bytes.size();
-        }
-        return included;
+        const MdlHandle included = findMdl(includeName);
+        if (!getStudioHdr(included)) return IncludedModel{included};
+        return mergeInput(included, *entry(included));
     };
     const double started = nowMilliseconds();
-    Block* headerBlock = header.block.get();
+    if (mergeDepth_ == mergeScratch_.size()) mergeScratch_.push_back(std::make_unique<MergeScratch>());
+    MergeScratch& scratch = *mergeScratch_[mergeDepth_];
     auto block = std::make_unique<Block>();
-    block->virtualModel = VirtualModel::build(handle, headerBlock->bytes.data(), headerBlock->bytes.size(), resolve);
+    {
+        const struct Nesting {
+            size_t& depth;
+            ~Nesting() { --depth; }
+        } nesting{++mergeDepth_};
+        block->virtualModel = VirtualModel::build(mergeInput(handle, e), scratch, resolve);
+    }
     recordSyncPoint(stats_.d3, nowMilliseconds() - started);
     const void* image = block->virtualModel->image();
     virtualModel.block = std::move(block);
@@ -491,6 +560,8 @@ void MdlCache::destroyEntries() {
     nextHandle_ = 0;
     errorFile_.clear();
     drainRetired(true);
+    nameIds_.clear();   // no header is left that has numbers
+    mergeScratch_.clear();
     for (auto& counter : sectionBytes_) counter.store(0);
 }
 
@@ -528,7 +599,9 @@ int* MdlCache::getFrameUnlockCounterPtr(int type) {
 void MdlCache::markFrame() {
     frame_.fetch_add(1, std::memory_order_relaxed);
     for (int& counter : frameCounter_) ++counter;
+    finishSpentMs_ = 0.0;
     pump(false);
+    advanceBuilds(mapLoading_ ? kMapLoadFinishBudgetMs : kFrameBuildBudgetMs);
     stepPrefetch();
     enforceBudget();
     drainRetired(false);
@@ -550,6 +623,12 @@ void MdlCache::endMapLoad() {
 }
 
 void MdlCache::markAsLoaded(MdlHandle) {}
+
+bool MdlCache::isLoading(MdlHandle handle, int type) const {
+    const Entry* e = entry(handle);
+    if (!e || type < 0 || type >= kDataTypeCount || type == static_cast<int>(DataType::AnimBlock)) return false;
+    return e->types[type].state.load(std::memory_order_acquire) == LoadState::Reading;
+}
 
 bool MdlCache::preloadModel(MdlHandle) { return false; }
 

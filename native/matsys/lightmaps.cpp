@@ -7,6 +7,14 @@
 
 namespace g64ms {
 
+namespace {
+
+ImageFormat imageFormatOf(LightmapFormat format) {
+    return format == LightmapFormat::Ldr ? IMAGE_FORMAT_RGBA8888 : format == LightmapFormat::HdrInteger ? IMAGE_FORMAT_RGBA16161616 : IMAGE_FORMAT_RGBA16161616F;
+}
+
+}   // namespace
+
 LightmapPages::~LightmapPages() {
     releaseAll();
 }
@@ -31,9 +39,7 @@ void LightmapPages::setPageSize(int width, int height) {
 int LightmapPages::allocatePage() { return allocatePage(width_, height_); }
 
 int LightmapPages::allocatePage(int width, int height) {
-    const ImageFormat imageFormat = format_ == LightmapFormat::Ldr ? IMAGE_FORMAT_RGBA8888
-                                    : format_ == LightmapFormat::HdrInteger ? IMAGE_FORMAT_RGBA16161616 : IMAGE_FORMAT_RGBA16161616F;
-    const intptr_t handle = api_.CreateTexture(width, height, 1, imageFormat, 1, 1, 0, "lightmap page", "Lightmaps");
+    const intptr_t handle = api_.CreateTexture(width, height, 1, imageFormatOf(format_), 1, 1, 0, "lightmap page", "Lightmaps");
     if (!handle) return kInvalidPage;
     pages_.push_back({handle, width, height});
     return static_cast<int>(pages_.size()) - 1;
@@ -64,11 +70,19 @@ bool LightmapPages::contains(int page, int x, int y, int width, int height) cons
 
 bool LightmapPages::updateRect(int page, int x, int y, int width, int height, const uint8_t* rgba, size_t rowBytes) {
     if (!contains(page, x, y, width, height)) return false;
+    const TextureWriteScope scope(api_);
     api_.ModifyTexture(handle(page));
-    const ImageFormat imageFormat = format_ == LightmapFormat::Ldr ? IMAGE_FORMAT_RGBA8888
-                                    : format_ == LightmapFormat::HdrInteger ? IMAGE_FORMAT_RGBA16161616 : IMAGE_FORMAT_RGBA16161616F;
-    api_.TexSubImage2D(0, 0, x, y, 0, width, height, imageFormat, static_cast<int>(rowBytes), false, const_cast<uint8_t*>(rgba));
+    api_.TexSubImage2D(0, 0, x, y, 0, width, height, imageFormatOf(format_), static_cast<int>(rowBytes), false, const_cast<uint8_t*>(rgba));
     return true;
+}
+
+void LightmapPages::writeBlocks(IShaderAPI& api, LightmapFormat format, const Block* blocks, size_t count) {
+    const TextureWriteScope scope(api);   // once for all of them
+    for (size_t i = 0; i < count; ++i) {
+        const Block& block = blocks[i];
+        if (i == 0 || blocks[i - 1].texture != block.texture) api.ModifyTexture(block.texture);
+        api.TexSubImage2D(0, 0, block.x, block.y, 0, block.width, block.height, imageFormatOf(format), 0, false, const_cast<uint8_t*>(block.texels));
+    }
 }
 
 intptr_t LightmapPages::handle(int page) const {

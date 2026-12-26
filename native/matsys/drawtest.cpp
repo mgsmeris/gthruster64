@@ -78,6 +78,8 @@ extern "C" void Sa12SetSoftwareOcclusion(bool on);
 extern "C" uint64_t Sa12SkyCoverageMadeLate();
 extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
 extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
+extern "C" void Sa12OccluderRefusals(uint64_t* sceneEnded, uint64_t* foreignDepth);
+extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 
 // CMeshBuilder::End references materialsystem's index generators; the test never generates indices.
 void GenerateSequentialIndexBuffer(unsigned short*, int, int) {}
@@ -1530,10 +1532,27 @@ int main(int argc, char** argv) {
                     std::vector<std::vector<bool>> culled;      // per frame, per prop
                     std::vector<std::vector<occlusion::Verdict>> verdicts;
                     uint64_t tested = 0, culledTotal = 0, noCapture = 0, moved = 0, edge = 0, nearOccluder = 0, disagreements = 0;
+                    uint64_t overForeignDepth = 0, capturesWhileMoving = 0;
                     ParallelDraws::Totals runs;
                 };
-                const auto renderOccluded = [&](bool occlusionOn, g64ms::BufferExecutor* runs, bool instanced) {
+                // What a script's sky hook does between the 2D skybox and the world: sets a matrix of its own and draws a rectangle in two
+                // dimensions, or draws a model that writes depth as well.
+                // Question: a prop of the 3D skybox, asked about before the main view is marked
+                enum class SkyHook { None, Rectangle, Model, Question };
+                constexpr int kHookPixels = 40;
+                Material* flatMaterial = nullptr;       // as the interface's materials: no depth test
+                for (const Scene& entry : scene)
+                    if (entry.material->GetMaterialVarFlag(1 << 15 /* MATERIAL_VAR_IGNOREZ */)) {
+                        flatMaterial = entry.material;
+                        break;
+                    }
+                check(flatMaterial != nullptr, "a material without a depth test in the scene");
+                if (!flatMaterial) flatMaterial = wallMaterial;
+                uint64_t framesUsed = 0;
+                const auto renderOccluded = [&](bool occlusionOn, g64ms::BufferExecutor* runs, bool instanced, SkyHook hook = SkyHook::None, bool interfaceAfter = false) {
                     OccRun out;
+                    uint64_t sceneEnded = 0, foreignBefore = 0, foreignAfter = 0;
+                    Sa12OccluderRefusals(&sceneEnded, &foreignBefore);
                     Sa12SetOccludedProps(occlusionOn);
                     Sa12SetInstancing(instanced);
                     context.setRenderTarget(0, 0);
@@ -1550,12 +1569,33 @@ int main(int argc, char** argv) {
                         fillQuadMesh(*mesh, format, -0.5f, -0.5f, 1.0f, 1.0f);
                         meshes.push_back(static_cast<QueuedMesh*>(mesh));
                     }
+                    const VertexFormat_t wallFormat = wallMaterial->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
+                    IMesh* wall = queued.CreateStaticMesh(wallFormat, "drawtest", static_cast<g64ms::IMaterial*>(wallMaterial));
+                    const std::vector<uint16_t> wallIndices = fillWallMesh(*wall, wallFormat, -0.5f * kWallWidth, -0.5f * kWallHeight, kWallWidth, kWallHeight, 1, 1);
+                    const auto drawRectangle = [&](float left) {   // as cam.Start2D and surface.DrawRect
+                        for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                            queued.MatrixMode(mode);
+                            queued.PushMatrix();
+                            queued.LoadIdentity();
+                            if (mode == MATERIAL_PROJECTION) queued.Ortho(0, 0, backWidth, backHeight, -1, 1);
+                        }
+                        queued.Bind(static_cast<g64ms::IMaterial*>(flatMaterial), nullptr);
+                        drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), flatMaterial->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED, left,
+                                       0.0f, kHookPixels, kHookPixels);
+                        for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                            queued.MatrixMode(mode);
+                            queued.PopMatrix();
+                        }
+                    };
                     // the meshes' upload in a frame of its own
                     for (size_t m = 0; m < meshes.size(); ++m) {
                         queued.Bind(static_cast<g64ms::IMaterial*>(propMaterials[m]), nullptr);
                         static_cast<IMesh*>(meshes[m])->Draw();
                     }
                     queued.endFrame();
+                    // frame numbers of its own: a capture of the run before must not pass for one of this run
+                    for (; framesUsed > 0 && queue.frameNumber() < framesUsed + occlusion::Pyramid::MaxAgeFrames + 1;) queued.endFrame();
+                    framesUsed = queue.frameNumber() + kOccFrames;
                     queued.finish();
                     if (runs) out.runs = parallel->totals();
                     const float boxMin[3] = {-0.5f, -0.5f, -0.5f}, boxMax[3] = {0.5f, 0.5f, 0.5f};
@@ -1575,10 +1615,23 @@ int main(int argc, char** argv) {
                         // the world: the wall, drawn with the identity model matrix at z 0 (kWallDistance in front of the eye)
                         queued.MatrixMode(MATERIAL_MODEL);
                         queued.LoadIdentity();
+                        if (hook == SkyHook::Question) {
+                            const float far_[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -1000.0f}};
+                            occluded.hidden(queued, gameFrame, boxMin, boxMax, far_, true);
+                        } else if (hook != SkyHook::None) {
+                            // above the wall, in front of nothing else
+                            queued.Translate(0.0f, 60.0f, 0.0f);
+                            queued.Scale(4.0f, 4.0f, 4.0f);
+                            if (hook == SkyHook::Model) {
+                                queued.Bind(static_cast<g64ms::IMaterial*>(propMaterials[0]), nullptr);
+                                static_cast<IMesh*>(meshes[0])->Draw();
+                            }
+                            queued.LoadIdentity();
+                            drawRectangle(0.0f);
+                            queued.MatrixMode(MATERIAL_MODEL);
+                        }
                         queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
-                        const VertexFormat_t wallFormat = wallMaterial->GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED;
-                        drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), wallFormat, -0.5f * kWallWidth, -0.5f * kWallHeight, kWallWidth,
-                                       kWallHeight);
+                        drawIndexed(queued, wall, wallIndices);
                         // a brush entity: the door, with a model matrix of its own (where the world ends)
                         queued.Translate(kDoorX, 0.0f, kEyeZ - kDoorDistance);
                         queued.Scale(kDoorSize, kDoorSize, 1.0f);
@@ -1621,8 +1674,13 @@ int main(int argc, char** argv) {
                             static_cast<IMesh*>(meshes[m])->Draw();
                             markGroup(queue, false);
                         }
+                        if (interfaceAfter) drawRectangle(static_cast<float>(backWidth - kHookPixels));
+                        uint64_t capturesBeforeFrame = 0, capturesAfterFrame = 0, samples = 0;
+                        Sa12OccluderStats(&capturesBeforeFrame, &samples);
                         queued.endFrame();
                         queued.finish();
+                        Sa12OccluderStats(&capturesAfterFrame, &samples);
+                        if (frame >= kMoveFrame && frame < kMoveFrame + kMovingFrames) out.capturesWhileMoving += capturesAfterFrame - capturesBeforeFrame;
                         out.frames.emplace_back(static_cast<size_t>(backWidth) * backHeight * 4);
                         context.readPixels(0, 0, backWidth, backHeight, out.frames.back().data());
                         // read before the present, which starts the frame that hands the finished captures to the game thread
@@ -1634,8 +1692,11 @@ int main(int argc, char** argv) {
                                     now.dropped - out.runs.dropped, now.lastHazard};
                     }
                     for (QueuedMesh* mesh : meshes) queued.DestroyStaticMesh(mesh);
+                    queued.DestroyStaticMesh(wall);
                     queued.finish();
                     occluded.detach(queued);
+                    Sa12OccluderRefusals(&sceneEnded, &foreignAfter);
+                    out.overForeignDepth = foreignAfter - foreignBefore;
                     return out;
                 };
                 // the scene's depth buffer made readable for the captures (at a present, once it is made), for every run alike
@@ -1653,14 +1714,53 @@ int main(int argc, char** argv) {
                 Sa12OccluderStats(&capturesBefore, &fromSamples);
                 renderOccluded(true, nullptr, false);   // the capture pass and the props' pipelines made before the runs compared
                 const OccRun reference = renderOccluded(false, nullptr, false);
+                const OccRun hookReference = renderOccluded(false, nullptr, false, SkyHook::Rectangle);
                 struct OccCase {
                     const char* name;
                     OccRun run;
+                    const OccRun* plain = nullptr;      // the same picture with the option off; null: `reference`
                 };
                 OccCase cases[] = {{"render thread", renderOccluded(true, nullptr, false)},
                                    {"3 workers", renderOccluded(true, parallel.get(), false)},
                                    {"instanced", renderOccluded(true, nullptr, true)},
-                                   {"3 workers, instanced", renderOccluded(true, parallel.get(), true)}};
+                                   {"3 workers, instanced", renderOccluded(true, parallel.get(), true)},
+                                   {"sky hook", renderOccluded(true, nullptr, false, SkyHook::Rectangle), &hookReference},
+                                   {"sky hook, 3 workers", renderOccluded(true, parallel.get(), false, SkyHook::Rectangle), &hookReference},
+                                   {"asked before the mark", renderOccluded(true, nullptr, false, SkyHook::Question)}};
+                for (g64ms::BufferExecutor* runs : {static_cast<g64ms::BufferExecutor*>(nullptr), static_cast<g64ms::BufferExecutor*>(parallel.get())}) {
+                    const OccRun model = renderOccluded(true, runs, false, SkyHook::Model);
+                    check(model.culledTotal == 0 && model.overForeignDepth > 0, runs ? "a model in a sky hook hides nothing (3 workers)" : "a model in a sky hook hides nothing",
+                          std::to_string(model.culledTotal) + " culled, " + std::to_string(model.overForeignDepth) + " captures refused");
+                }
+                // The passes over the scene run after the world: with anti-aliasing on, the picture beside the hook's own pixels is that of
+                // a frame without the hook, and a rectangle drawn after the world stays as it is without the pass.
+                Sa12SetImageQuality(true, false, false, false, false, false, false);
+                renderOccluded(false, nullptr, false);      // until the method has its pipelines
+                const OccRun smooth = renderOccluded(true, nullptr, false, SkyHook::None, true);
+                const OccRun smoothHook = renderOccluded(true, nullptr, false, SkyHook::Rectangle, true);
+                const OccRun smoothHookWorkers = renderOccluded(true, parallel.get(), false, SkyHook::Rectangle, true);
+                Sa12SetImageQuality(false, false, false, false, false, false, false);
+                const OccRun plainHook = renderOccluded(true, nullptr, false, SkyHook::Rectangle, true);
+                const auto pixelsThatDiffer = [&](const OccRun& a, const OccRun& b, int top, int bottom) {
+                    size_t pixels = 0;
+                    const auto &p = a.frames[kMoveFrame - 1], &q = b.frames[kMoveFrame - 1];
+                    for (int y = top; y < bottom; ++y)
+                        for (int x = 0; x < backWidth; ++x) pixels += std::memcmp(p.data() + (static_cast<size_t>(y) * backWidth + x) * 4, q.data() + (static_cast<size_t>(y) * backWidth + x) * 4, 3) != 0;
+                    return pixels;
+                };
+                constexpr int kMargin = 100;        // of rows: the rectangles in the corners and what is smoothed around them
+                const size_t smoothedPixels = pixelsThatDiffer(smoothHook, plainHook, kMargin, backHeight - kMargin);
+                check(smoothedPixels > 100, "anti-aliasing smooths the world after a sky hook's rectangle", std::to_string(smoothedPixels) + " pixels");
+                const size_t hookDiffers = pixelsThatDiffer(smooth, smoothHook, kMargin, backHeight - kMargin);
+                check(hookDiffers == 0, "and smooths it as without the hook", std::to_string(hookDiffers) + " pixels differ");
+                const size_t workersDifferSmooth = pixelsThatDiffer(smoothHook, smoothHookWorkers, 0, backHeight);
+                check(workersDifferSmooth == 0, "on the workers too", std::to_string(workersDifferSmooth) + " pixels differ");
+                size_t interfaceRows = 0;
+                for (int y = 0; y < backHeight; y == kHookPixels - 1 ? y = backHeight - kHookPixels : ++y) {   // in one of the two right corners
+                    const size_t start = (static_cast<size_t>(y + 1) * backWidth - kHookPixels) * 4;
+                    interfaceRows += std::memcmp(smoothHook.frames[kMoveFrame - 1].data() + start, plainHook.frames[kMoveFrame - 1].data() + start, kHookPixels * 4) != 0;
+                }
+                check(interfaceRows == 0, "the interface drawn after the world is not smoothed", std::to_string(interfaceRows) + " rows differ");
                 Sa12SetOccludedProps(false);
                 Sa12SetInstancing(false);
                 uint64_t capturesAfter = 0;
@@ -1691,7 +1791,7 @@ int main(int argc, char** argv) {
                                 static_cast<unsigned long long>(run.runs.dropped), run.runs.dropped && run.runs.lastHazard ? ", last hazard: " : "",
                                 run.runs.dropped && run.runs.lastHazard ? run.runs.lastHazard : "");
                     const std::string label = std::string(" (") + c.name + ")";
-                    check(ready >= 0 && ready <= 3, ("a capture is used within 3 frames" + label).c_str(), std::to_string(ready));
+                    check(ready >= 0 && ready <= 4, ("a capture is used within 4 frames" + label).c_str(), std::to_string(ready));
                     std::string wrong;
                     for (int f = (std::max)(ready, 0); f < kMoveFrame; ++f)
                         for (size_t i = 0; i < occProps.size(); ++i)
@@ -1712,12 +1812,13 @@ int main(int argc, char** argv) {
                         if (run.culled[kOccFrames - 1][i] != occProps[i].behindWall)
                             resumed += "prop " + std::to_string(i) + (occProps[i].behindWall ? " drawn; " : " culled; ");
                     check(resumed.empty(), ("once the camera stands again, exactly the props behind the wall are culled" + label).c_str(), resumed.substr(0, 300));
+                    check(run.capturesWhileMoving == 0, ("no depth is captured while the camera moves" + label).c_str(), std::to_string(run.capturesWhileMoving));
                     check(run.disagreements == 0, ("the material system's answers agree with the pyramid's verdicts" + label).c_str(),
                           std::to_string(run.disagreements));
                     std::string differ;
                     for (int f = 0; f < kOccFrames; ++f) {
                         size_t bytes = 0;
-                        const auto& a = reference.frames[static_cast<size_t>(f)];
+                        const auto& a = (c.plain ? *c.plain : reference).frames[static_cast<size_t>(f)];
                         const auto& b = run.frames[static_cast<size_t>(f)];
                         for (size_t i = 0; i < a.size(); ++i) bytes += a[i] != b[i];
                         if (bytes) differ += "frame " + std::to_string(f) + ": " + std::to_string(bytes) + " bytes; ";

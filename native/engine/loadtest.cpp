@@ -101,6 +101,7 @@ G64Core MakeCore()
     core.size = sizeof core;
     core.Submit = FakeSubmit;
     core.Wait = FakeWait;
+    core.Workers = [] { return static_cast<int>(g_fake->threads.size()); };
     return core;
 }
 
@@ -860,6 +861,27 @@ void TestPrefetcher()
         Check(!other.asked.count("materials/a/mat5.vmt") && other.asked.count("materials/a/mat6.vmt") && !other.asked.count("models/p/prop1.mdl") &&
                   other.asked.count("models/p/prop2.mdl") && pf.Snapshot().taken == 2,
               "a name the renderer or datacache takes is not read, the others are");
+    }
+    // Several jobs hand the materials over: each name once, those the renderer leaves are read.
+    {
+        static std::mutex handedLock;
+        static std::map<std::string, int> handed;
+        prefetch::g_renderer.prefetchMaterial = [](const char* vmt)
+        {
+            std::lock_guard<std::mutex> guard(handedLock);
+            handed[vmt]++;
+            return strstr(vmt, "0.vmt") == nullptr;
+        };
+        FakeFiles other;
+        std::vector<std::string> many;
+        for (int i = 0; i < 1000; i++) many.push_back("materials/h/m" + std::to_string(i) + ".vmt");
+        prefetch::Prefetcher pf(core, &other, FakeAsyncRead, limits);
+        pf.AddMaterials(many);
+        pf.Start();
+        const bool idle = pf.WaitIdle(10000);
+        bool once = handed.size() == many.size();
+        for (auto& [name, times] : handed) once &= times == 1;
+        Check(idle && once && pf.Snapshot().taken == 900 && other.asked.size() == 100, "every material is handed to the renderer once, side by side");
     }
     prefetch::g_datacache = {};
     prefetch::g_renderer = {};

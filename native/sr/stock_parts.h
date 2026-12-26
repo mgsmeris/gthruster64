@@ -103,12 +103,20 @@ private:
 class StockMaterials final : public MaterialSource, public DecalMaterials {
 public:
     explicit StockMaterials(g64ms::IMaterialSystem& system) : system_(system) {}
+    // The studio services of our own material system, which loads materials in the background; without them every load is a wait.
+    void setLoader(RenderFront* ours) { loader_ = ours; }
     MaterialInfo findMaterial(const char* path) override;
+    void* lookUp(const char* path) override;
+    bool loading(void* material, bool start) override;
+    MaterialInfo describe(void* material) override;
+    void retain(void* material) override;
+    void release(void* material) override;
     void reportMissing(const char* path, const char* prefix) override;
     void* modelMaterialOf(void* decalMaterial) override;
 
 private:
     g64ms::IMaterialSystem& system_;
+    RenderFront* loader_ = nullptr;
 };
 
 // The eye glint's textures.

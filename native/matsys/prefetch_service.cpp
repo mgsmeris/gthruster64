@@ -1,5 +1,7 @@
 #include "prefetch_service.h"
 
+#include <mutex>
+
 namespace g64ms {
 
 namespace {
@@ -19,12 +21,12 @@ void PrefetchService::detach() {
 }
 
 void PrefetchService::PrefetchMaterial(const char* name, G64Priority priority) {
-    std::lock_guard lock(mutex_);
+    std::shared_lock lock(mutex_);
     if (backend_) backend_->materials().prefetch(name, kMaterialGroup, priority);
 }
 
 void PrefetchService::PrefetchTexture(const char* name, G64Priority) {
-    std::lock_guard lock(mutex_);
+    std::shared_lock lock(mutex_);
     if (backend_) backend_->textures().prefetch(name, kTextureGroup);
 }
 

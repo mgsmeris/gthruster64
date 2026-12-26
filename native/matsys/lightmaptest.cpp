@@ -10,11 +10,15 @@
 
 #include <bcrypt.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -141,6 +145,145 @@ float randomLight(std::mt19937& random) {
     case 6: return (static_cast<float>(random() % 8192) + 0.5f) / 2048.0f;      // half way between grid points
     default: return std::uniform_real_distribution<float>(0.0f, 2.0f)(random);
     }
+}
+
+// The LDR conversion one channel at a time, as it was before it was written for whole texels: what special values give.
+struct ScalarLdr {
+    const g64ms::LightmapEncoder& encoder;
+
+    static int roundToInt(float value) { return static_cast<int>(std::lrintf(value)); }
+    static float largest(const float (&colour)[3]) { return (std::max)({colour[1], colour[2], colour[0]}); }
+
+    // Takes the part of `colour` above 1 off it and gives half of it to each of the other two colours.
+    static void shareExcess(float (&colour)[3], float (&first)[3], float (&second)[3]) {
+        const float peak = largest(colour);
+        if (!(peak > 1.0f)) return;
+        const float excess = (peak - 1.0f) / peak;
+        for (int channel = 0; channel < 3; ++channel) {
+            const float half = excess * colour[channel] * 0.5f;
+            colour[channel] -= excess * colour[channel];
+            first[channel] += half;
+            second[channel] += half;
+        }
+    }
+
+    void bumped(const float* base, const float* const bumps[3], uint8_t* out, size_t imageStride) const {
+        float light[3];
+        for (int channel = 0; channel < 3; ++channel)
+            light[channel] = encoder.tableValue(std::clamp(roundToInt(base[channel] * 1024.0f), 0, 0xFFF));
+        float scale[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            const float average = (bumps[0][channel] + bumps[1][channel] + bumps[2][channel]) * 0.33333334f;
+            scale[channel] = average != 0.0f ? light[channel] / average : 0.0f;
+        }
+        float colour[3][3];
+        float peak[3];
+        for (int direction = 0; direction < 3; ++direction) {
+            for (int channel = 0; channel < 3; ++channel) colour[direction][channel] = bumps[direction][channel] * scale[channel];
+            peak[direction] = largest(colour[direction]);
+        }
+        // the stock ranking of the three, ties included: brightest, middle, dimmest
+        int middle = 0, dimmest = 0, brightest = 0;
+        if (peak[0] < peak[1] || peak[1] < peak[2]) middle = 0; else { middle = 1; dimmest = 2; }
+        if (peak[2] <= peak[0] && peak[1] <= peak[2]) { middle = 2; dimmest = 1; }
+        if (peak[1] < peak[0] || peak[0] < peak[2]) brightest = 0; else { brightest = 1; middle = 0; dimmest = 2; }
+        if (peak[0] <= peak[2]) {
+            if (peak[2] <= peak[1]) { brightest = 1; dimmest = 0; middle = 2; }
+            if (peak[1] <= peak[0]) { brightest = 2; middle = 0; dimmest = 1; }
+        }
+        if (peak[1] <= peak[2] && peak[0] <= peak[1]) { brightest = 2; dimmest = 0; middle = 1; }
+        shareExcess(colour[brightest], colour[middle], colour[dimmest]);
+        shareExcess(colour[middle], colour[dimmest], colour[brightest]);
+        shareExcess(colour[dimmest], colour[brightest], colour[middle]);
+
+        const uint8_t alpha = static_cast<uint8_t>(roundToInt(base[3] * 255.0f));
+        uint8_t* pixel = out;
+        for (int channel = 0; channel < 3; ++channel) pixel[channel] = static_cast<uint8_t>(roundToInt(light[channel] * 255.0f));
+        pixel[3] = alpha;
+        for (int direction = 0; direction < 3; ++direction) {
+            float(&bump)[3] = colour[direction];
+            const float top = largest(colour[direction]);
+            if (top > 1.0f) {
+                const float reciprocal = 1.0f / top;
+                for (int channel = 0; channel < 3; ++channel) bump[channel] *= reciprocal;
+            }
+            pixel = out + imageStride * (direction + 1);
+            for (int channel = 0; channel < 3; ++channel) pixel[channel] = static_cast<uint8_t>(roundToInt((std::max)(bump[channel], 0.0f) * 255.0f));
+            pixel[3] = alpha;
+        }
+    }
+
+    // A colour above full brightness keeps its hue: all channels are scaled by the largest.
+    void plain(const float rgba[4], uint8_t* out) const {
+        float colour[3];
+        for (int channel = 0; channel < 3; ++channel)
+            colour[channel] = encoder.tableValue(std::clamp(roundToInt(rgba[channel] * 1024.0f), 0, 0xFFB));
+        const float largest = (std::max)({colour[0], colour[1], colour[2]});
+        if (largest > 1.0f) {
+            const float reciprocal = 1.0f / largest;
+            for (float& value : colour) value *= reciprocal;
+        }
+        for (int channel = 0; channel < 3; ++channel) out[channel] = static_cast<uint8_t>(roundToInt((std::max)(colour[channel], 0.0f) * 255.0f));
+        out[3] = static_cast<uint8_t>(roundToInt(rgba[3] * 255.0f));
+    }
+};
+
+float specialLight(std::mt19937& random) {
+    constexpr float kInfinity = std::numeric_limits<float>::infinity();
+    constexpr float kValues[] = {0.0f, -0.0f, 1.0f, kInfinity, -kInfinity, std::numeric_limits<float>::quiet_NaN(), 1e-40f, 3e6f, 3e30f, -3e30f, 40.0f, 0.5f};
+    return random() % 4 ? randomLight(random) : kValues[random() % std::size(kValues)];
+}
+
+// Every width of a row, special values, and peaks in every order, against the scalar conversion; then the time of both.
+void testScalar(const g64ms::LightmapEncoder& encoder) {
+    const ScalarLdr scalar{encoder};
+    std::mt19937 random(31);
+    constexpr int kHeight = 8, kMostWide = 70;
+    size_t texels = 0, plainDiffers = 0, bumpedDiffers = 0;
+    std::vector<float> images[4];
+    for (auto& image : images) image.resize(static_cast<size_t>(kMostWide) * kHeight * 4);
+    std::vector<uint8_t> ours(static_cast<size_t>(kMostWide) * kHeight * 16), theirs(ours.size());
+    const float* const bumps[3] = {images[1].data(), images[2].data(), images[3].data()};
+    const auto scalarBlock = [&](int width, bool bumped) {
+        for (int y = 0; y < kHeight; ++y)
+            for (int x = 0; x < width; ++x) {
+                const size_t texel = (static_cast<size_t>(y) * width + x) * 4;
+                if (!bumped) {
+                    scalar.plain(images[0].data() + texel, theirs.data() + texel);
+                    continue;
+                }
+                const float* const at[3] = {bumps[0] + texel, bumps[1] + texel, bumps[2] + texel};
+                scalar.bumped(images[0].data() + texel, at, theirs.data() + static_cast<size_t>(y) * width * 16 + static_cast<size_t>(x) * 4, static_cast<size_t>(width) * 4);
+            }
+    };
+    for (int round = 0; round < 4000; ++round) {
+        const int width = round % 2 ? round % 9 + 1 : kMostWide;
+        const size_t count = static_cast<size_t>(width) * kHeight * 4;
+        const int kind = round % 3;
+        for (size_t i = 0; i < count; ++i)
+            for (int image = 0; image < 4; ++image)
+                images[image][i] = kind == 0 ? specialLight(random) : kind == 1 ? randomLight(random) : image ? static_cast<float>(random() % 3) : 4.0f;   // the last: equal peaks
+        encoder.encodeBlock(LightmapFormat::Ldr, width, kHeight, images[0].data(), nullptr, nullptr, nullptr, ours.data(), static_cast<size_t>(width) * 4);
+        scalarBlock(width, false);
+        plainDiffers += std::memcmp(ours.data(), theirs.data(), count) != 0;
+        encoder.encodeBlock(LightmapFormat::Ldr, width, kHeight, images[0].data(), bumps[0], bumps[1], bumps[2], ours.data(), static_cast<size_t>(width) * 16);
+        scalarBlock(width, true);
+        bumpedDiffers += std::memcmp(ours.data(), theirs.data(), count * 4) != 0;
+        texels += count / 4;
+    }
+    check(plainDiffers == 0 && bumpedDiffers == 0, "LDR rows equal the conversion of single channels, special values included",
+          std::to_string(texels) + " texels, " + std::to_string(plainDiffers) + " plain and " + std::to_string(bumpedDiffers) + " bumped blocks differ");
+
+    for (auto& image : images) for (float& value : image) value = std::uniform_real_distribution<float>(0.0f, 1.5f)(random);
+    const auto microseconds = [](auto&& work) {
+        constexpr int kBlocks = 400;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < kBlocks; ++i) work();
+        return static_cast<int>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+    };
+    const int before = microseconds([&] { scalarBlock(kMostWide, true); });
+    const int after = microseconds([&] { encoder.encodeBlock(LightmapFormat::Ldr, kMostWide, kHeight, images[0].data(), bumps[0], bumps[1], bumps[2], ours.data(), kMostWide * 16); });
+    std::printf("  400 bumped blocks of %d by %d: %d us one channel at a time, %d us as rows\n", kMostWide, kHeight, before, after);
 }
 
 void testFormat(const Stock& stock, const g64ms::LightmapEncoder& encoder, g64ms::LightmapFormat format, const char* name, uint64_t function, bool hasCopy) {
@@ -345,6 +488,7 @@ int main(int argc, char** argv) {
     testBumped(stock, encoder, LightmapFormat::Ldr, "bumped LDR block (base and three bump images) equals the stock writer", 0x18002b020);
     testBumped(stock, encoder, LightmapFormat::HdrInteger, "bumped integer HDR block equals the stock writer", 0x180029c20);
     testBumped(stock, encoder, LightmapFormat::HdrFloat, "bumped float HDR block equals the stock writer", 0x180029210);
+    testScalar(encoder);
     testHalf(stock);
     testLastPage();
     testBatch();

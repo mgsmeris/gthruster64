@@ -129,11 +129,16 @@ public:
     // Called when the model matrix is set to anything but the identity, before the command that sets it: the world is drawn with
     // the identity, the brush entities (doors, lifts, trains) after it each with their own, so the first such call of a scene view
     // is where its world ends (docs/hiz-occlusion.md). The studio services mark the occluder capture there.
-    using WorldEndHook = void (*)(void* user, QueuedRenderContext& context);
-    void setWorldEndHook(WorldEndHook hook, void* user) {
-        worldEndHook_ = hook;
-        worldEndUser_ = user;
+    // `begin` is called before the command of a scene view's first world surface. What scripts draw in the 2D skybox's hooks, with
+    // matrices of their own and in two dimensions too, comes before it.
+    using WorldHook = void (*)(void* user, QueuedRenderContext& context);
+    void setWorldHooks(WorldHook begin, WorldHook end, void* user) {
+        worldBeginHook_ = begin;
+        worldEndHook_ = end;
+        worldHookUser_ = user;
     }
+    // Whether a surface of the world was drawn since the back buffer's depth was cleared last.
+    bool worldDrawnInView() const { return sceneDepthClears_ != 0 && worldDepthClears_ == sceneDepthClears_; }
 
     void setWorldTriangleSink(WorldTriangleSink* sink) { worldTriangleSink_ = sink; }
     void backBufferSize(int& width, int& height) const {
@@ -348,6 +353,8 @@ private:
     void countDepthClear(bool depth);
     void modelMatrixSet();
     bool modelMatrixIsIdentity() const;
+    // Whether the draw has the shape of the engine's brush surfaces: indices of the view over the vertices of a static mesh, at the identity.
+    bool drawsWorldSurfaces(const QueuedMesh& mesh) const;
     // Hands the draw to the world triangle sink when it is one of the world's.
     void offerWorldTriangles(QueuedMesh& mesh, int firstIndex, int indexCount);
     // Appends a call of RenderContext, with its arguments, to the frame buffer.
@@ -364,8 +371,14 @@ private:
     void bindMaterial(Material& material, void* proxyData, bool runsProxies = true);
     // Keeps the material alive until the buffer being recorded was executed.
     void keepMaterial(Material& material);
+    // Before a draw without a bind of its own: the render thread must know the bound material, with the state it has now. The state of
+    // the recorded bind may be gone after a recompute.
     void settleBind() {
-        if (bindOwed_) bindMaterial(*currentMaterial_, nullptr, false);
+        if (bindOwed_) {
+            bindMaterial(*currentMaterial_, nullptr, false);
+        } else if (!currentHidden_ && boundDrawn_ && boundDrawn_->renderStateSerial() != boundState_) {
+            bindMaterial(*currentMaterial_, lastProxyData_, false);
+        }
     }
     void bindStandIn(Material& material);
     void drawMesh(QueuedMesh& mesh, int firstIndex, int indexCount);
@@ -386,10 +399,12 @@ private:
     int backWidth_, backHeight_;
     uint64_t sceneDepthClears_ = 0;
     uint64_t frameStartDepthClears_ = 0;
+    uint64_t worldDepthClears_ = 0;    // sceneDepthClears_ when a world surface was drawn last
     bool fullDepthRange_ = true;       // DepthRange(0, 1)
     int customClipPlanes_ = 0;         // pushed and not popped
-    WorldEndHook worldEndHook_ = nullptr;
-    void* worldEndUser_ = nullptr;
+    WorldHook worldBeginHook_ = nullptr;
+    WorldHook worldEndHook_ = nullptr;
+    void* worldHookUser_ = nullptr;
     WorldTriangleSink* worldTriangleSink_ = nullptr;
     bool stencilEnabled_ = false;
     bool depthOverridden_ = false;
@@ -408,6 +423,8 @@ private:
     Material* currentMaterial_ = nullptr;
     bool currentHidden_ = false;   // the bound material is still loading: its draws are not recorded
     bool bindOwed_ = false;        // boundByModel: the render thread has not been told
+    const Material* boundDrawn_ = nullptr;   // the material the last recorded bind draws with, and its state's serial then
+    uint64_t boundState_ = 0;
     void* lastProxyData_ = nullptr;
     // What dynamic draws sent the render thread, noted every 10 s: draws, those that sent a mesh's data again, indices, vertex bytes.
     struct DynamicTally { uint64_t draws = 0, again = 0, indices = 0, vertexBytes = 0; int64_t since = 0; } dynamicTally_;

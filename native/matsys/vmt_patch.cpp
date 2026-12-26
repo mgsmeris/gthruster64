@@ -117,6 +117,7 @@ bool collectPatch(VmtFileSource& files, const VmtParseOptions& options, VmtDoc**
 
         if (!files.read(include, bytes)) return false;
         loaded[next].parseOwned(std::move(bytes), named(options, include));
+        result.errorCount += loaded[next].errorCount();
         *current = &loaded[next];
         next ^= 1;
         result.includes.push_back(include);
@@ -145,6 +146,7 @@ void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const Vm
     result.includes.clear();
     result.patchLevels = 0;
     result.hitPatchLimit = false;
+    result.errorCount = 0;
 
     const std::string path = VmtPathOf(name, uncName);
     std::vector<char> bytes;
@@ -155,6 +157,7 @@ void LoadVmt(VmtFileSource& files, std::string_view name, bool uncName, const Vm
     }
     VmtDoc original;
     original.parseOwned(std::move(bytes), named(options, path));
+    result.errorCount = original.errorCount();
 
     VmtDoc loaded[2];   // the include being read and the one before it; they outlive the patch block
     VmtDoc* current = &original;

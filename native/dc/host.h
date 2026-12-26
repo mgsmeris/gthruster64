@@ -10,11 +10,14 @@
 #include "gmod/studio_gmod.h"
 #include "../conform/fsslots.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -205,7 +208,8 @@ inline void fakeUnloadModel(void*, StudioHwDataImage* hw) {
 }
 
 // G64StudioRender001 as a studio renderer of ours would serve it: a build finishes after `pendingFinishes` calls of
-// FinishModel, or never when `neverFinish` is set; `failAll` makes every build fail.
+// FinishModel, or never when `neverFinish` is set; `failAll` makes every build fail, `refuseAll` leaves every model to LoadModel. Each call
+// of FinishModel takes `stepMilliseconds` of the caller's time.
 struct FakeStudioExt final : g64dc::ext::IG64StudioRender {
     struct Build {
         const void* studioHdr;
@@ -213,16 +217,27 @@ struct FakeStudioExt final : g64dc::ext::IG64StudioRender {
         int calls = 0;
     };
     int pendingFinishes = 2;
+    int stepMilliseconds = 0;
     bool neverFinish = false;
     bool failAll = false;
-    int prepared = 0, finished = 0, failed = 0, cancelled = 0;
+    bool refuseAll = false;
+    int prepared = 0, finished = 0, failed = 0, cancelled = 0, refused = 0;
+    int finishCalls = 0;
+    std::map<const void*, int> finishCallsOf;   // by studiohdr
 
     g64dc::ext::ModelBuild* PrepareModel(const g64dc::ext::PrepareDesc& desc, G64Counter*) override {
+        if (refuseAll) {
+            ++refused;
+            return nullptr;
+        }
         ++prepared;
         return reinterpret_cast<g64dc::ext::ModelBuild*>(new Build{desc.studioHdr, desc.vtxData});
     }
     g64dc::ext::FinishResult FinishModel(g64dc::ext::ModelBuild* handle, StudioHwDataImage* out, uint64_t) override {
         Build* build = reinterpret_cast<Build*>(handle);
+        ++finishCalls;
+        ++finishCallsOf[build->studioHdr];
+        if (stepMilliseconds) Sleep(static_cast<DWORD>(stepMilliseconds));
         if (neverFinish || ++build->calls <= pendingFinishes) return g64dc::ext::FinishResult::Pending;
         const bool ok = !failAll && fakeLoadModel(nullptr, build->studioHdr, build->vtx, out);
         ++(ok ? finished : failed);
@@ -235,10 +250,47 @@ struct FakeStudioExt final : g64dc::ext::IG64StudioRender {
     }
 };
 
-// G64MaterialSystem001: the names the datacache asked to have warmed.
-struct FakeMaterialExt final : g64dc::ext::IG64MaterialSystem {
-    std::vector<std::string> names;
-    void PrefetchMaterial(const char* name, G64Priority) override { names.push_back(name); }
+// G64MaterialSystem001: the names the datacache asked to have warmed, from whichever thread.
+class FakeMaterialExt final : public g64dc::ext::IG64MaterialSystem {
+public:
+    unsigned holdFor = 0;   // milliseconds the first call takes
+
+    void PrefetchMaterial(const char* name, G64Priority) override {
+        const int inside = ++inside_;
+        bool first;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            first = names_.empty();
+            names_.push_back(name);
+            threads_.push_back(GetCurrentThreadId());
+            mostAtOnce_ = (std::max)(mostAtOnce_, inside);
+        }
+        if (first && holdFor) Sleep(holdFor);
+        --inside_;
+    }
+    std::vector<std::string> asked() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return names_;
+    }
+    // Returns when `count` names were asked for, or after ten seconds.
+    void waitFor(size_t count) const {
+        for (int i = 0; i < 2000 && asked().size() < count; ++i) Sleep(5);
+    }
+    int mostAtOnce() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return mostAtOnce_;
+    }
+    size_t onOtherThreads(DWORD thread) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<size_t>(std::count_if(threads_.begin(), threads_.end(), [thread](DWORD id) { return id != thread; }));
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> names_;
+    std::vector<DWORD> threads_;
+    std::atomic<int> inside_{0};
+    int mostAtOnce_ = 0;
 };
 
 // IMaterialSystem slots 44-47: Add/RemoveReleaseFunc, Add/RemoveRestoreFunc.

@@ -163,6 +163,113 @@ void compareWhitelist(const SubsystemContext& context) {
     expect(allowed > 100 && allowed < checked, "Whitelist: the probe set holds allowed and refused names");
 }
 
+// The whitelist as it was before the patterns' fixed ends were compared first: every pattern is copied and matched as a whole.
+namespace whole_patterns {
+
+std::string checkAddonFileName(std::string_view name, uint64_t creationTime) {
+    for (const char character : name) {
+        const auto codePoint = static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(character)));
+        if (codePoint < 0x20 || g64fs::kForbiddenCharacters.find(character) != std::string_view::npos)
+            return "Invalid filename: '" + std::string(name) + "': Code point " + std::to_string(codePoint);
+    }
+    const std::string text(name);
+    for (const std::string_view pattern : g64fs::kAllowedFiles) {
+        if (!g64fs::wildcardMatches(std::string(pattern).c_str(), text.c_str())) continue;
+        if ((pattern == g64fs::kGamemodeTextFile || pattern == g64fs::kGamemodeMapFile) &&
+            static_cast<size_t>(std::count(text.begin(), text.end(), '/')) > g64fs::kMostSlashesInShallowFile) continue;
+        if ((pattern == g64fs::kLegacyDataFile || pattern == g64fs::kLegacyTttMapFile) && creationTime - 1 > g64fs::kLegacyCutOff) continue;
+        return {};
+    }
+    return "File not on whitelist: " + text;
+}
+
+bool isAllowedMapPackFile(std::string_view name) {
+    std::string text(name);
+    for (char& character : text) {
+        character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        if (character == '\\') character = '/';
+    }
+    if (text.find_first_of(g64fs::kForbiddenCharacters) != std::string::npos) return false;
+    for (const std::string_view pattern : g64fs::kAllowedMapPackFiles)
+        if (g64fs::wildcardMatches(std::string(pattern).c_str(), text.c_str())) return true;
+    if (text.find('/') != std::string::npos) return false;
+    for (const std::string_view extension : g64fs::kRootMapPackExtensions)
+        if (text.ends_with(extension)) return true;
+    return false;
+}
+
+}   // namespace whole_patterns
+
+// Names put together from pieces of the patterns, with a wrong character here and there, NUL among them.
+void compareWithWholePatterns() {
+    section("Whitelists compared with the match of whole patterns");
+    std::vector<std::string> pieces = {"a", "b/c", "x_ttt", ".", "..", "/", "\\", "A", " ", ":", "*", "?", "\xc3\xa9", "\x01", std::string(1, '\0')};
+    const auto addPieces = [&pieces](std::string_view pattern) {
+        while (true) {
+            const size_t star = pattern.find('*');
+            pieces.emplace_back(pattern.substr(0, star));
+            if (star == std::string_view::npos) return;
+            pattern.remove_prefix(star + 1);
+        }
+    };
+    std::vector<std::string_view> patterns(std::begin(g64fs::kAllowedFiles), std::end(g64fs::kAllowedFiles));
+    patterns.insert(patterns.end(), std::begin(g64fs::kAllowedMapPackFiles), std::end(g64fs::kAllowedMapPackFiles));
+    for (const std::string_view pattern : patterns) addPieces(pattern);
+
+    std::mt19937 random(20261226);
+    const auto below = [&random](size_t limit) { return static_cast<size_t>(random()) % limit; };
+    std::vector<std::string> names;
+    for (int i = 0; i < 200000; ++i) {
+        std::string name;
+        if (i % 2) {
+            for (const char c : patterns[below(patterns.size())]) {
+                if (c == '*') name += pieces[below(pieces.size())];
+                else name += c;
+            }
+            if (below(4) == 0) name.insert(below(name.size() + 1), pieces[below(pieces.size())]);
+        } else {
+            for (size_t count = 1 + below(4); count > 0; --count) name += pieces[below(pieces.size())];
+        }
+        names.push_back(std::move(name));
+    }
+    size_t differences = 0, allowed = 0, allowedInMaps = 0;
+    for (const std::string& name : names) {
+        for (const uint64_t time : {uint64_t{0}, uint64_t{1000}, uint64_t{1700000000}}) {
+            const std::string answer = g64fs::checkAddonFileName(name, time);
+            allowed += answer.empty();
+            differences += answer != whole_patterns::checkAddonFileName(name, time);
+        }
+        const bool inMap = g64fs::isAllowedMapPackFile(name);
+        allowedInMaps += inMap;
+        differences += inMap != whole_patterns::isAllowedMapPackFile(name);
+    }
+    expectEqual(differences, size_t{0}, "Whitelists: " + std::to_string(names.size()) + " names give the same answers and texts (" + std::to_string(allowed) + " addon and " +
+                                            std::to_string(allowedInMaps) + " map pack verdicts allow)");
+    expect(allowed > 1000 && allowedInMaps > 1000, "Whitelists: allowed names are among them");
+
+    // The files of an ordinary addon.
+    std::vector<std::string> addon;
+    for (int i = 0; i < 2500; ++i)
+        for (const char* form : {"materials/models/player/pack/body_%d.vmt", "materials/models/player/pack/body_%d.vtf", "models/player/pack/one_%d.mdl", "sound/pack/step_%d.wav"}) {
+            char name[96];
+            std::snprintf(name, sizeof name, form, i);
+            addon.push_back(name);
+        }
+    // The best of several rounds: the first of them pays for a cold cache.
+    constexpr int kRounds = 10;
+    double milliseconds[2] = {1e9, 1e9};
+    size_t accepted[2] = {};
+    for (int round = 0; round < 2 * kRounds; ++round) {
+        const int ours = round % 2;
+        accepted[ours] = 0;
+        const auto started = std::chrono::steady_clock::now();
+        for (const std::string& name : addon) accepted[ours] += (ours ? g64fs::checkAddonFileName(name, 0) : whole_patterns::checkAddonFileName(name, 0)).empty();
+        milliseconds[ours] = std::min(milliseconds[ours], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+    }
+    printf("  %zu names of an addon: %.2f ms with whole patterns, %.2f ms now\n", addon.size(), milliseconds[0], milliseconds[1]);
+    expect(accepted[0] == addon.size() && accepted[1] == addon.size(), "Whitelists: the addon's names are allowed");
+}
+
 // The map pack whitelist (stock 0x17930, a member that never reads its object). The parser (0x2038A-0x203D3) hands it every
 // central directory entry, directories included, with slashes turned to backslashes, and prints "BSP embedded file failed
 // whitelist check" for each refusal: a map whose zip lists its folders gets one line per folder from stock too, so ours must
@@ -682,6 +789,7 @@ void compareAddonIndex(const SubsystemContext& context) {
     const AddonObjectView ours{context.oursApi.callMain<void**>(slot::GetAddonSystem)};
     addon_index::compareWhitelist(context);
     addon_index::compareMapPackWhitelist(context);
+    addon_index::compareWithWholePatterns();
     addon_index::compareMounts(context, ours);
     addon_index::compareDetails(context, stock, ours);
 }

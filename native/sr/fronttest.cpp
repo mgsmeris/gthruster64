@@ -11,6 +11,7 @@
 #include "sr_fake_a2.h"
 #include "stream_record.h"
 #include "sr_fake_geometry.h"
+#include "sr_test_compare.h"
 #include "sr_test_pool.h"
 #include "stock_dll.h"
 #include "studio_cvars.h"
@@ -716,17 +717,28 @@ public:
         out->vtxSize = model.vtx.size();
         return true;
     }
-    const void* studioHeader(MdlHandle) override { return nullptr; }
-    StudioHardwareData* hardwareData(MdlHandle) override { return nullptr; }
+    const void* studioHeader(MdlHandle) override { return header; }
+    StudioHardwareData* hardwareData(MdlHandle) override { return hardware; }
+    bool loadingHardwareData(MdlHandle) override { return loading; }
+    StudioHardwareData* finishHardwareData(const void* studioHdr) override {
+        ++finishes;
+        return studioHdr == header ? finished : nullptr;
+    }
+    // The one model the cache knows by handle, and what finishing its mesh gives.
+    const void* header = nullptr;
+    StudioHardwareData* hardware = nullptr;
+    StudioHardwareData* finished = nullptr;
+    bool loading = false;
+    int finishes = 0;
     std::map<const void*, const ModelFiles*> files;
 };
 
 struct FrontRig {
-    FrontRig(StudioDrawer::Mode mode, unsigned threads) : pool(threads, 0), front(nullptr) {
+    FrontRig(StudioDrawer::Mode mode, unsigned threads, MaterialSource* otherMaterials = nullptr) : pool(threads, 0), front(nullptr) {
         FrontServices services;
         services.front = &render;
         services.jobs = &pool;
-        services.materials = &materials;
+        services.materials = otherMaterials ? otherMaterials : &materials;
         services.geometry = &geometry;
         services.files = &files;
         services.direct = &direct;
@@ -1002,9 +1014,117 @@ void testFrontTriangles(const PackLibrary& library, const std::vector<std::strin
     printf("triangles: GetTriangles through the front: %d batches, %zu triangles\n", firstCount, triangles);
     check(firstCount > 0 && triangles > 0, "GetTriangles fills the caller's batches");
     check(out->batches.size == firstCount, "a second call replaces the first one's batches");
+    // The mesh is still on its way: the callers got null from the data cache and pass that on.
+    const auto trianglesOf = [&] {
+        size_t count = 0;
+        for (int b = 0; b < out->batches.size; ++b) count += static_cast<size_t>(static_cast<TrianglesBatch*>(out->batches.memory)[b].indices.size) / 3;
+        return count;
+    };
+    info.hardwareData = nullptr;
+    rig.files.header = scene.header.data();
+    rig.files.finished = &scene.hardware;
+    rig.front.GetTriangles(info, reinterpret_cast<Matrix3x4*>(bones.data()), *out);
+    check(rig.files.finishes == 1 && out->batches.size == firstCount && trianglesOf() == triangles, "GetTriangles of a model whose mesh is on its way finishes it and answers the same");
+    rig.files.finished = nullptr;
+    rig.front.GetTriangles(info, reinterpret_cast<Matrix3x4*>(bones.data()), *out);
+    check(rig.files.finishes == 2 && out->batches.size == 0, "GetTriangles of a model without a mesh answers nothing");
     releaseTriangles(out.get(), memory);
     if (out->batches.memory) memory.free(out->batches.memory);
     rig.front.UnloadModel(&scene.hardware);
+}
+
+// Every body the parts of a model can make, up to `most`.
+int bodiesOf(const MdlView& mdl, int most) {
+    int bodies = 1;
+    for (int part = 0; part < mdl.header().numBodyParts && bodies < most; ++part)
+        if (const MdlBodyPart* bodyPart = mdl.bodyPart(part)) bodies *= std::max(bodyPart->numModels, 1);
+    return std::min(bodies, most);
+}
+
+// The list the engine asks for while the mesh is being built against the one the finished model gives, and the build through
+// G64StudioRender001 against LoadModel, over models from the whole corpus.
+void testPendingModels(const PackLibrary& library, const std::vector<std::string>& paths) {
+    constexpr int kMaterials = 128, kMostBodies = 64;
+    constexpr size_t kModels = 1500;
+    fake::StagedMaterialSource materials;
+    FrontRig rig(StudioDrawer::Mode::Inline, 4, &materials);
+    StudioRenderFront bare(nullptr);
+    g64dc::ext::PrepareDesc nothing = {};
+    check(bare.QueryInterface(g64dc::ext::kStudioRenderName) == &bare.extension() && bare.extension().PrepareModel(nothing, nullptr) == nullptr,
+          "G64StudioRender001 is served before the renderer is connected, and builds nothing then");
+    check(rig.front.QueryInterface("G64StudioRender000") == nullptr, "no other version is served");
+
+    size_t models = 0, lists = 0, listed = 0, differ = 0, failedAnswered = 0, buildsDiffer = 0, kept = 0;
+    std::vector<Material*> before(kMaterials), after(kMaterials);
+    for (size_t i = 0; i < paths.size(); i += std::max<size_t>(1, paths.size() / kModels)) {
+        ModelFiles files;
+        if (!library.loadModel(paths[i], files) || files.vtx.empty() || files.vvd.empty()) continue;
+        std::vector<uint8_t> header = files.mdl;
+        MdlView mdl;
+        std::string error;
+        if (!mdl.open(header.data(), header.size(), &error)) continue;
+        rig.files.header = header.data();
+        rig.files.files[header.data()] = &files;
+        rig.files.hardware = nullptr;
+        rig.files.loading = true;
+        const int bodies = bodiesOf(mdl, kMostBodies), skins = std::clamp(mdl.header().numSkinFamilies, 1, 16);
+        std::vector<std::vector<Material*>> pending;
+        for (int skin = -1; skin <= skins; ++skin)
+            for (int body = 0; body < bodies; ++body) {
+                const int count = rig.front.GetMaterialListFromBodyAndSkin(1, skin, body, body % 5 == 4 ? 2 : kMaterials, before.data());
+                pending.emplace_back(before.begin(), before.begin() + count);
+            }
+        rig.front.BeginFrame();
+        rig.front.EndFrame();
+        kept += rig.front.pendingMaterialLists();
+
+        // The build in steps, as the data cache drives it, on a header of its own.
+        std::vector<uint8_t> otherHeader = files.mdl;
+        StudioHardwareData stepped{};
+        G64Counter done = {};
+        const g64dc::ext::PrepareDesc desc = {otherHeader.data(), otherHeader.size(), files.vvd.data(), files.vvd.size(), files.vtx.data(), files.vtx.size(), 0, paths[i].c_str()};
+        g64dc::ext::ModelBuild* build = rig.front.extension().PrepareModel(desc, &done);
+        g64dc::ext::FinishResult result = g64dc::ext::FinishResult::Pending;
+        while (result == g64dc::ext::FinishResult::Pending) {
+            result = rig.front.extension().FinishModel(build, reinterpret_cast<g64dc::StudioHwDataImage*>(&stepped), 20000);
+            if (result == g64dc::ext::FinishResult::Pending) rig.pool.wait(done, G64_LOAD);
+        }
+
+        StudioHardwareData hardware{};
+        const bool loaded = rig.front.LoadModel(header.data(), files.vtx.data(), &hardware);
+        bool same = loaded == (result == g64dc::ext::FinishResult::Ready) && header == otherHeader;
+        if (same && loaded) same = test::sameHardwareData(hardware, stepped) && hardwareModelOf(&hardware)->optimizedData == hardwareModelOf(&stepped)->optimizedData;
+        buildsDiffer += !same;
+        if (stepped.lods) rig.front.UnloadModel(&stepped);
+
+        rig.files.loading = false;
+        rig.files.hardware = loaded ? &hardware : nullptr;
+        size_t at = 0;
+        for (int skin = -1; skin <= skins; ++skin)
+            for (int body = 0; body < bodies; ++body, ++at) {
+                const int count = rig.front.GetMaterialListFromBodyAndSkin(1, skin, body, body % 5 == 4 ? 2 : kMaterials, after.data());
+                if (!loaded) {
+                    failedAnswered += count != 0;
+                    continue;
+                }
+                ++lists;
+                listed += static_cast<size_t>(count);
+                differ += pending[at] != std::vector<Material*>(after.begin(), after.begin() + count);
+            }
+        rig.files.hardware = nullptr;
+        failedAnswered += rig.front.GetMaterialListFromBodyAndSkin(1, 0, 0, kMaterials, after.data()) != 0;   // given up, or a model without body parts
+        rig.front.BeginFrame();
+        rig.front.EndFrame();
+        if (loaded) rig.front.UnloadModel(&hardware);
+        rig.files.files.erase(header.data());
+        ++models;
+    }
+    printf("pending models: %zu models; %zu material lists (%zu materials) from the header, %zu differ from the finished model's; %zu builds in steps differ from LoadModel\n", models, lists, listed,
+           differ, buildsDiffer);
+    check(models > 100 && listed > models && differ == 0, "the material list of a model whose mesh is on its way is the finished model's");
+    check(failedAnswered == 0, "a model without a mesh lists no material");
+    check(buildsDiffer == 0, "a model built in steps equals the one LoadModel makes, header and .vtx copy included");
+    check(kept > 0 && rig.front.pendingMaterialLists() == 0 && materials.held == 0 && materials.badReleases == 0, "the listed materials are held until the mesh is there, and no longer");
 }
 
 // The box an animated model is tested with against the occluders holds every vertex of the model, in poses no animation makes: bones
@@ -1845,6 +1965,7 @@ int main(int argc, char** argv) {
     testDrawsOutsideFrame(library, candidates);
     testDecalSubstitution(library, candidates);
     testFrontTriangles(library, candidates);
+    testPendingModels(library, paths);
     testOccluderBoxes(library, candidates);
     testDebugDraws(library, candidates);
 

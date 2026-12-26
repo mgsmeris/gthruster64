@@ -426,8 +426,21 @@ static bool translucentAtFullAlpha(IMaterial& material) {
 }
 
 MaterialInfo StockMaterials::findMaterial(const char* path) {
+    return describe(system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, false, nullptr));
+}
+
+void* StockMaterials::lookUp(const char* path) {
+    return loader_ ? system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, false, nullptr) : nullptr;
+}
+
+bool StockMaterials::loading(void* material, bool start) { return loader_ && loader_->materialLoading(material, start); }
+void StockMaterials::retain(void* material) { static_cast<IMaterial*>(material)->IncrementReferenceCount(); }
+void StockMaterials::release(void* material) { static_cast<IMaterial*>(material)->DecrementReferenceCount(); }
+
+// Waits for the material's load.
+MaterialInfo StockMaterials::describe(void* object) {
+    auto* material = static_cast<IMaterial*>(object);
     MaterialInfo info;
-    IMaterial* material = system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, false, nullptr);
     info.material = material;
     if (!material) {
         info.isError = true;
@@ -625,6 +638,7 @@ std::unique_ptr<MaterialSystemServices> connectMaterialSystem(void* materialSyst
         connected->front = set->front;
         connected->geometry = set->geometry;
         connected->ownRenderer = true;
+        connected->materialsImpl.setLoader(set->front);
     } else {
         connected->stockFront = std::make_unique<StockFront>(system);
         connected->front = connected->stockFront.get();

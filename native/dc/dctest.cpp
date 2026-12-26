@@ -3,9 +3,11 @@
 //   * the layouts the engine reads by offset, checked on real .mdl/.vvd files and against the stock DLL's memory;
 //   * the recording shim: a scripted scene is recorded from the stock DLL and replayed on a second instance of
 //     it through the shim (0 differences), and every result-bearing slot is mutated in turn to prove the
-//     harness reports a difference on exactly that slot.
+//     harness reports a difference on exactly that slot;
+//   * the merge of virtual models and the material names of the headers (dctest_merge.inc).
 // It never launches the game and writes no game file.
 #include "host.h"
+#include "reference_merge.h"
 #include "replay.h"
 #include "scenario.h"
 #include "studio_convert.h"
@@ -19,6 +21,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <set>
 
@@ -213,7 +216,7 @@ void testOurDll(const Options& options) {
     expect(dataCache != mdl && mdl != studio, "the three interfaces are three objects");
     expect(reinterpret_cast<CreateInterfaceFn>(module.symbol("CreateInterface"))("VPrecacheSystem001", &code) == nullptr && code == 1,
            "an unknown name returns null and IFACE_FAILED");
-    expect(module.interfaceNamed(kExtensionName) != nullptr, "serves G64DataCache001");
+    expect(module.interfaceNamed(kExtensionName) != nullptr, "serves %s", kExtensionName);
     if (!dataCache || !mdl || !studio) return;
 
     // Connect needs the four interfaces the stock DLL needs, and fails without any of them.
@@ -954,7 +957,9 @@ void testExtensions(const Options& options, StockSetup& stock, const std::vector
         (void)none;
         g64dc::ext::DcStats stats;
         ours.extension->GetStats(&stats);
-        expect(stats.materialsPrefetched == materialExt.names.size() && !materialExt.names.empty(), "materials were prefetched for the headers (%zu names)", materialExt.names.size());
+        materialExt.waitFor(static_cast<size_t>(stats.materialsPrefetched));
+        const size_t asked = materialExt.asked().size();
+        expect(stats.materialsPrefetched == asked && asked > 0, "materials were prefetched for the headers (%zu names)", asked);
         expect(stats.buildsFinished == static_cast<uint64_t>(studioExt.finished + studioExt.failed), "the statistics count the finished builds (%llu)", static_cast<unsigned long long>(stats.buildsFinished));
         ours.image.shutdownAndDisconnect();
     }
@@ -967,11 +972,14 @@ void testExtensions(const Options& options, StockSetup& stock, const std::vector
         if (bringUp(options, counter, ours, "")) {
             const MdlHandle drum = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, "models/props_c17/oildrum001.mdl");
             conform::vcall<void*>(ours.mdl(), mdl::GetStudioHdr, drum);
+            g64dc::ext::DcStats stats;
+            ours.extension->GetStats(&stats);
+            materialExt.waitFor(static_cast<size_t>(stats.materialsPrefetched));
+            const std::vector<std::string> asked = materialExt.asked();
             int resolved = 0;
-            for (const std::string& name : materialExt.names)
+            for (const std::string& name : asked)
                 if (!stock.files.readFile(("materials/" + name + ".vmt").c_str()).empty()) ++resolved;
-            expect(materialExt.names.size() >= 1 && resolved == static_cast<int>(materialExt.names.size()),
-                   "oildrum001: %zu material names, %d resolve to a .vmt on disk", materialExt.names.size(), resolved);
+            expect(!asked.empty() && resolved == static_cast<int>(asked.size()), "oildrum001: %zu material names, %d resolve to a .vmt on disk", asked.size(), resolved);
             ours.image.shutdownAndDisconnect();
         }
     }
@@ -1096,6 +1104,9 @@ void testExtensions(const Options& options, StockSetup& stock, const std::vector
     stock.world.setExtensions(nullptr, nullptr);
     _putenv_s("G64_DC_MODE", "");
 }
+
+#include "dctest_merge.inc"
+#include "dctest_builds.inc"
 
 void testStockScene(const Options& options) {
     section("stock datacache.dll: loaded offline, recorded through the shim, replayed on a second image");
@@ -1245,6 +1256,8 @@ void testStockScene(const Options& options) {
 
     testRuleScenes(options, context, names, imageCounter);
     testExtensions(options, stock, names, imageCounter);
+    merge::test(options, stock, imageCounter);
+    builds::test(options, stock, names, imageCounter);
 
     // Self test of the harness: each result-bearing slot is mutated in turn on the replay side; the first
     // difference must be reported on that slot.

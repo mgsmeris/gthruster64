@@ -19,7 +19,9 @@
 #include "fstrace.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cctype>
 #include <cstdlib>
@@ -33,6 +35,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <set>
 #include <regex>
 #include <string>

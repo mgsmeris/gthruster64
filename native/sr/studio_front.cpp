@@ -24,7 +24,7 @@ constexpr int kDrawEntitiesBones = 2;
 constexpr int kDrawEntitiesHitboxes = 3;
 constexpr int kDrawNoDecals = 0x800;
 constexpr int kDrawShadowPassMask = kDrawShadowDepthTexture | kDrawSsaoDepthTexture;   // stock skips decals and shadows in these passes
-constexpr std::chrono::hours kLegacyLoadTimeout{1};          // LoadModel is synchronous in stock; the wait ends when the build does
+constexpr std::chrono::hours kLoadTimeout{1};                // LoadModel is synchronous in stock; the wait ends when the build does
 
 // Stock's SetAmbientLightColors(Vector*) stores w = 1.
 constexpr float kAmbientAlpha = 1.0f;
@@ -115,6 +115,7 @@ void StudioRenderFront::attach(const FrontServices& services) {
     services_ = services;
     proxyChanges_ = services.front->proxyChanges();
     build_.emplace(*services.jobs, *services.materials, *services.geometry);
+    extension_.attach(*build_, services.hardwareBones, [this](const char* what) { report(what); });
     drawer_.emplace(*services.front, *services.jobs, services.mode);
     // Connect runs on the game thread, the only thread that adds to the drawer's open batch.
     gameThread_ = std::this_thread::get_id();
@@ -145,13 +146,19 @@ void StudioRenderFront::Disconnect() {
         services_->front->setPendingFlush(nullptr, nullptr);
     }
     drawer_.reset();
+    extension_.detach();
+    releaseArrivedMaterials(true);
     build_.reset();
     services_.reset();
     if (provider_) provider_->disconnect();
 }
 
 void* StudioRenderFront::QueryInterface(const char* interfaceName) {
-    return interfaceName && std::strcmp(interfaceName, kInterfaceVersion) == 0 ? this : nullptr;
+    if (!interfaceName) return nullptr;
+    if (std::strcmp(interfaceName, kInterfaceVersion) == 0) return static_cast<IStudioRenderGMod*>(this);
+    // Asked for while the interfaces are being connected, in no fixed order: answered before this object is connected itself.
+    if (std::strcmp(interfaceName, g64dc::ext::kStudioRenderName) == 0) return static_cast<g64dc::ext::IG64StudioRender*>(&extension_);
+    return nullptr;
 }
 
 int StudioRenderFront::Init() {
@@ -168,6 +175,7 @@ void StudioRenderFront::BeginFrame() {
     if (glint_) glint_->create();
     if (services_ && services_->cvar) drawer_->setMode(cvars_.queued() && services_->front->recordsAsynchronously() ? StudioDrawer::Mode::Parallel : StudioDrawer::Mode::Inline);
     drawer_->releaseFinishedFrames(&retired_);
+    releaseArrivedMaterials(false);
     inFrame_ = true;
 }
 
@@ -195,30 +203,26 @@ bool StudioRenderFront::LoadModel(void* studioHdr, void* vtxData, StudioHardware
         return false;
     }
     inputs.options.hardwareBones = services_->hardwareBones;
-    const std::shared_ptr<ModelBuild> build = build_->prepare(inputs);
+    // Stock loads synchronously (T3): the build's jobs come before the background work, and this call takes part in them.
+    G64Counter running = {};
+    const std::shared_ptr<ModelBuild> build = build_->prepare(inputs, G64_FRAME, &running);
 
-    // Stock loads synchronously (T3): the build's workers run the heavy part and this call waits for the result.
     FinishResult finished;
     std::string error;
-    const auto deadline = std::chrono::steady_clock::now() + kLegacyLoadTimeout;
+    const auto deadline = std::chrono::steady_clock::now() + kLoadTimeout;
     BuildStatus status;
-    do {
-        status = build_->finish(*build, hardwareData, kLegacyLoadTimeout, &finished, &error);
-        if (status == BuildStatus::Pending) std::this_thread::yield();
-    } while (status == BuildStatus::Pending && std::chrono::steady_clock::now() < deadline);
+    for (;;) {
+        status = build_->finish(*build, hardwareData, kNoBudget, &finished, &error);
+        if (status != BuildStatus::Pending || std::chrono::steady_clock::now() >= deadline) break;
+        if (running.pending != 0) services_->jobs->wait(running, G64_FRAME);
+        else std::this_thread::yield();   // for the geometry to become resident
+    }
     if (status != BuildStatus::Ready) {
         if (status == BuildStatus::Pending) build_->cancel(*build);
         report("LoadModel failed: " + (error.empty() ? std::string("timed out") : error));
         return false;
     }
-    auto* header = static_cast<MdlHeader*>(studioHdr);
-    header->flags |= static_cast<int32_t>(finished.headerFlagsToSet);
-    // As the game does: from here on the version says which layout the .vtx has (0x61DA0).
-    if (build->shortVtxLayout()) header->version = std::min(header->version, kLastShortVtxVersion);
-    if (HardwareModel* model = hardwareModelOf(hardwareData)) {
-        const auto* vtx = static_cast<const uint8_t*>(inputs.vtx.get());
-        model->optimizedData.assign(vtx, vtx + inputs.vtxSize);
-    }
+    completeModel(*build, finished, static_cast<MdlHeader*>(studioHdr), inputs.vtx.get(), inputs.vtxSize, hardwareData);
     return true;
 }
 
@@ -855,6 +859,9 @@ void StudioRenderFront::GetPerfStats(DrawModelResults* results, const DrawModelI
 void StudioRenderFront::GetTriangles(const DrawModelInfo& info, Matrix3x4* boneToWorld, GetTrianglesOutput& out) {
     if (!triangleMemory_.attach()) return;
     StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
+    // The callers (util.GetModelMeshes, client EF8E0 and server 16F9EA) pass on what GetHardwareData answered. With the game's own
+    // loading that is null only for a model without a mesh, so one that is on its way is waited for.
+    if (!hardware && info.studioHdr && services_) hardware = services_->files->finishHardwareData(info.studioHdr);
     HardwareModel* model = hardware && info.studioHdr && hardware->numLods > 0 ? hardwareModelOf(hardware) : nullptr;
     MdlView mdl;
     if (!model || !boneToWorld || !openHeader(info.studioHdr, &mdl) || !ensureTriangleGeometry(*model, info.studioHdr)) {
@@ -877,15 +884,19 @@ int StudioRenderFront::GetMaterialList(void* studioHdr, int count, Material** ma
 // Stock 0x180062640: the materials come from the loaded model's own table (IMDLCache::GetHardwareData), never from a search by name.
 // The engine asks once per entity and frame for every model with a material proxy, so nothing here searches the material system.
 // The data cache loads a model's hardware data again when it was evicted, as stock's does. A model without hardware data answers 0.
+// While the data is on its way the materials are those the finished model will hold: the engine binds the listed materials and runs
+// their proxies, which must not start later than in stock.
 // Each material is listed once; the list stops at `count`.
 int StudioRenderFront::GetMaterialListFromBodyAndSkin(MdlHandle studio, int skin, int body, int count, Material** materials) {
     MdlView mdl;
     if (!attached() || count <= 0 || !materials) return 0;
     StudioHardwareData* hardware = services_->files->hardwareData(studio);
     const HardwareModel* loaded = hardware ? hardwareModelOf(hardware) : nullptr;
-    if (!loaded) return 0;
+    if (!loaded && !services_->files->loadingHardwareData(studio)) return 0;
     const void* header = services_->files->studioHeader(studio);
     if (!header || !openHeader(header, &mdl)) return 0;
+    PendingMaterials* const pending = loaded ? nullptr : &pendingMaterialsOf(studio, header, mdl.header().numTextures);
+    const size_t numTextures = loaded ? loaded->materials.size() : pending->materials.size();
     const int family = skin >= 0 && skin < mdl.header().numSkinFamilies ? skin : 0;
     const int16_t* row = mdl.skinFamily(family);
     int listed = 0;
@@ -898,14 +909,52 @@ int StudioRenderFront::GetMaterialListFromBodyAndSkin(MdlHandle studio, int skin
             const MdlMesh* mesh = mdl.mesh(*model, m);
             if (!mesh || mesh->material < 0 || mesh->material >= mdl.header().numSkinRef) continue;
             const int texture = row[mesh->material];
-            if (texture < 0 || static_cast<size_t>(texture) >= loaded->materials.size()) continue;
-            Material* material = static_cast<Material*>(loaded->materials[static_cast<size_t>(texture)]);
+            if (texture < 0 || static_cast<size_t>(texture) >= numTextures) continue;
+            Material* material = static_cast<Material*>(loaded ? loaded->materials[static_cast<size_t>(texture)] : pendingMaterial(*pending, mdl, texture));
             if (std::find(materials, materials + listed, material) != materials + listed) continue;
             materials[listed++] = material;
             if (listed == count) return listed;
         }
     }
     return listed;
+}
+
+StudioRenderFront::PendingMaterials& StudioRenderFront::pendingMaterialsOf(MdlHandle handle, const void* studioHdr, int numTextures) {
+    PendingMaterials& pending = pendingMaterials_[handle];
+    if (pending.studioHdr != studioHdr) {   // the first time, or the header was read again
+        releaseMaterials(pending);
+        pending.studioHdr = studioHdr;
+        pending.materials.assign(static_cast<size_t>(std::max(numTextures, 0)), std::nullopt);
+    }
+    return pending;
+}
+
+void* StudioRenderFront::pendingMaterial(PendingMaterials& pending, const MdlView& mdl, int texture) {
+    std::optional<void*>& material = pending.materials[static_cast<size_t>(texture)];
+    if (!material) {
+        uint32_t headerFlags = 0;   // the build sets them
+        material = resolveMaterial(mdl, *services_->materials, texture, &headerFlags, false).material;   // the build complains
+        if (*material) services_->materials->retain(*material);
+    }
+    return *material;
+}
+
+void StudioRenderFront::releaseMaterials(PendingMaterials& pending) {
+    for (const std::optional<void*>& material : pending.materials)
+        if (material && *material) services_->materials->release(*material);
+    pending.materials.clear();
+}
+
+// Lets go of the materials of models whose mesh is here or was given up.
+void StudioRenderFront::releaseArrivedMaterials(bool all) {
+    for (auto it = pendingMaterials_.begin(); it != pendingMaterials_.end();) {
+        if (!all && services_->files->loadingHardwareData(it->first)) {
+            ++it;
+            continue;
+        }
+        releaseMaterials(it->second);
+        it = pendingMaterials_.erase(it);
+    }
 }
 
 }   // namespace sr

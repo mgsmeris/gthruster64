@@ -53,7 +53,9 @@ public:
     // (a load job naming a sub-rectangle's page), where a plain find could hand out a material destroy() frees before the caller
     // references it. The caller owns the reference. Null only where find gives null.
     Material* findReferenced(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority = G64_LOAD);
-    // Warms a material for a later find: any thread. False when the file does not exist or the name is not usable.
+    // Warms a material for a later find: any thread, which reads the file; the rest is the load job's. It never decides anything about
+    // the material: one whose reading depends on more than its file is left for the find that uses it, and one from before an addon was
+    // mounted is made anew by the first find. False when there is no such file or the name is not usable.
     bool prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority);
 
     // Reads and expands the .vmt of a material the dictionary made unread (the load job's first step). Null when it cannot be read.
@@ -86,6 +88,7 @@ public:
     // engine's length limit is never on the list.
     bool isMissing(std::string_view name) const;
     void noteMissingName(std::string_view name);
+    // Game thread. The game calls this after it has mounted an addon: names that had no file may have one now, and others another file.
     void clearMissing();
 
     // Var names are interned: the 16-bit symbol IMaterialVar::GetNameAsSymbol returns.
@@ -94,8 +97,8 @@ public:
     const ShaderCatalog& shaders() const { return shaders_; }
     // The shader binding that prepares and draws materials; null in a test that only reads files.
     void setShaderRuntime(MaterialShaderRuntime* runtime);
-    // Takes back every queued load job and waits for the running ones. Teardown: before the runtime is swapped or the
-    // dictionary's members go, since a job reads both.
+    // Takes back every queued load job and waits for the running ones; from then on prefetches start no new ones. Teardown: before
+    // the runtime is swapped or the dictionary's members go, since a job reads both.
     void cancelLoads();
     MaterialShaderRuntime* shaderRuntime() const { return runtime_; }
     // The proxy factory client.dll installed and the KeyValues bridge; materials build their proxies from it.
@@ -115,21 +118,32 @@ private:
     Material* findOrLoad(std::string_view name, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel = false);
     Material* loadSynchronously(const NormalizedName& key, std::string_view textureGroup, bool complain, bool reference, bool onModel);
     Material* loadStreaming(const NormalizedName& key, std::string_view textureGroup, bool complain, G64Priority priority, bool reference, bool onModel);
+    // Adds a material that is still to be read and queues its load job, or gives the one another thread has added under the name
+    // meanwhile. Called with mutex_ held: once the material is in the tables another thread may destroy it.
+    Material* addUnread(std::unique_ptr<Material>& material, const NormalizedName& key, G64Priority priority);
     // The material as found, referenced when asked; called with mutex_ held.
     static Material* handOut(Material* material, bool reference);
+    // Takes a material out of the tables and gives its name back; called with mutex_ held.
+    std::unique_ptr<Material> takeOut(MaterialHandle handle);
+    // Whether the material was prefetched before an addon was mounted and nobody has it yet: then it is taken out, and the name is free
+    // for a new one. Called with mutex_ held, on any thread.
+    bool dropStale(MaterialHandle handle);
 
     VmtFileSource& files_;
     const ShaderCatalog& shaders_;
     MaterialProxyHost proxyHost_;
     MaterialConditions conditions_;
     std::unique_ptr<MaterialLoader> loader_;   // before the materials: it outlives them
-    mutable std::mutex mutex_;                 // names_, missingNames_, slots_, freeHandles_, missing_, live_, shadowed_, stats_
+    mutable std::mutex mutex_;                 // names_, missingNames_, slots_, freeHandles_, missing_, live_, shadowed_, closing_, stats_
     NameTable names_;
     NameTable missingNames_;
     std::vector<std::unique_ptr<Material>> slots_;
     std::unique_ptr<Material> hidden_;
+    std::vector<std::unique_ptr<Material>> stale_;   // dropStale's, for the game thread to free: that can wait for the render queue
+    uint32_t mounts_ = 1;                            // raised by clearMissing; stale_ and mounts_ are mutex_'s
     // Live materials whose name is held by another material (a second CreateMaterial of a name).
     size_t shadowed_ = 0;
+    bool closing_ = false;   // cancelLoads was called
     std::vector<MaterialHandle> freeHandles_;
     std::vector<std::string> missing_;
     std::shared_mutex varSymbolMutex_;

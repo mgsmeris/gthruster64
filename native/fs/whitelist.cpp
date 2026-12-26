@@ -1,12 +1,15 @@
 #include "whitelist.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <string>
 
 namespace g64fs {
 namespace {
+
+// The patterns are literals, so each one's data() ends with a NUL.
 
 // The files an addon may contain, in the order the stock DLL tests them. A name has to match one of them.
 constexpr std::string_view kAllowedFiles[] = {
@@ -115,6 +118,15 @@ constexpr std::string_view kRootMapPackExtensions[] = {".vhv", ".ppl"};
 
 constexpr std::string_view kForbiddenCharacters = ":?\"<>|";
 
+// The bytes an addon's file name may not hold: these and the control characters. The stock check widens every byte as a signed value,
+// so bytes of 0x80 and above are no control characters.
+constexpr std::array<bool, 256> kRefusedBytes = [] {
+    std::array<bool, 256> refused{};
+    std::fill_n(refused.begin(), 0x20, true);
+    for (const char character : kForbiddenCharacters) refused[static_cast<unsigned char>(character)] = true;
+    return refused;
+}();
+
 // The two patterns that match one directory level only, and the two that only addons made before the cut-off may use.
 constexpr std::string_view kGamemodeTextFile = "gamemodes/*/*.txt";
 constexpr std::string_view kGamemodeMapFile = "gamemodes/*/*.fgd";
@@ -147,8 +159,15 @@ bool wildcardMatches(const char* pattern, const char* text) {
     return *pattern == '\0';
 }
 
+// wildcardMatches for a pattern of the tables above, all of which have a '*', and a name that ends with a NUL and has none inside.
+// What stands before the first '*' and after the last has to be there as it is: that turns nearly every pattern down at once.
+bool patternMatches(std::string_view pattern, std::string_view name) {
+    if (!name.starts_with(pattern.substr(0, pattern.find('*'))) || !name.ends_with(pattern.substr(pattern.rfind('*') + 1))) return false;
+    return wildcardMatches(pattern.data(), name.data());
+}
+
 bool allowedByPattern(std::string_view pattern, const std::string& name, uint64_t creationTime) {
-    if (!wildcardMatches(std::string(pattern).c_str(), name.c_str())) return false;
+    if (!patternMatches(pattern, name)) return false;
     if (pattern == kGamemodeTextFile || pattern == kGamemodeMapFile) {
         const auto slashes = static_cast<size_t>(std::count(name.begin(), name.end(), '/'));
         if (slashes > kMostSlashesInShallowFile) return false;
@@ -161,10 +180,8 @@ bool allowedByPattern(std::string_view pattern, const std::string& name, uint64_
 
 std::string checkAddonFileName(std::string_view name, uint64_t creationTime) {
     for (const char character : name) {
-        // The stock check widens every byte as a signed value: bytes of 0x80 and above are no control characters.
-        const auto codePoint = static_cast<uint32_t>(static_cast<int32_t>(static_cast<signed char>(character)));
-        if (codePoint < 0x20 || kForbiddenCharacters.find(character) != std::string_view::npos)
-            return "Invalid filename: '" + std::string(name) + "': Code point " + std::to_string(codePoint);
+        const auto byte = static_cast<unsigned char>(character);
+        if (kRefusedBytes[byte]) return "Invalid filename: '" + std::string(name) + "': Code point " + std::to_string(byte);
     }
     const std::string text(name);
     for (const std::string_view pattern : kAllowedFiles)
@@ -180,8 +197,9 @@ bool isAllowedMapPackFile(std::string_view name) {
         if (character == '\\') character = '/';
     }
     if (text.find_first_of(kForbiddenCharacters) != std::string::npos) return false;
+    const std::string_view untilNul = text.c_str();   // the match has always ended at a NUL inside the name
     for (const std::string_view pattern : kAllowedMapPackFiles)
-        if (wildcardMatches(std::string(pattern).c_str(), text.c_str())) return true;
+        if (patternMatches(pattern, untilNul)) return true;
     if (text.find('/') != std::string::npos) return false;
     for (const std::string_view extension : kRootMapPackExtensions)
         if (text.ends_with(extension)) return true;

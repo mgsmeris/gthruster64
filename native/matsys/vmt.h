@@ -42,6 +42,8 @@ struct VmtParseOptions {
     bool escapeSequences = false;
     // Whose text it is: with a name the errors are printed as stock prints them, "KeyValues Error: ... in file <name>".
     std::string_view fileName;
+    // False: errors are counted and not printed.
+    bool printErrors = true;
 };
 
 class VmtDoc {
@@ -62,6 +64,8 @@ public:
     uint32_t next(uint32_t index) const { return nodes_[index].next; }
     // First child of `parent` whose key equals `key` ignoring ASCII case; with kNone as parent, the roots.
     uint32_t find(uint32_t parent, std::string_view key) const;
+    // Whether a key at any depth, of a section or a value, has `part` in it, ignoring ASCII case.
+    bool anyKeyContains(std::string_view part) const;
 
     // Keys and values counted in the tree reachable from the roots (rejected conditionals excluded).
     size_t liveNodeCount() const;
@@ -134,6 +138,7 @@ struct VmtLoadResult {
     std::vector<std::string> includes;        // include paths read, outermost first
     uint32_t patchLevels = 0;                 // how many "patch" files were expanded
     bool hitPatchLimit = false;               // 10 includes read: the stock "Infinite recursion in patch file?"
+    uint32_t errorCount = 0;                  // parse errors in all the files read
 };
 
 // The stock "VMT patch include path" test (FUN_18006ad40 in the 2026-12 binary): non-empty, not rooted, and

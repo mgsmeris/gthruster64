@@ -1051,10 +1051,18 @@ public:
     // first draw of the interface (sceneFinished is set by ShaderApi::TrackSceneBoundary). A frame with scene draws
     // and no interface draws gets them here, before it is presented. HDR output copies the finished scene there.
     bool sceneDrawn = false, sceneFinished = false, sceneHdr = false;
+    // The frame's main view has not drawn its world yet: a two-dimensional draw now is one of a sky hook, not the interface, and does not
+    // end the scene. Set before the buffer that has the world runs, so workers read a value that no run changes.
+    bool mainWorldAhead = false;
+    // Of the back buffer's depth since its last clear: whether the view's world has begun, and whether something else was drawn into it
+    // before. Such a thing may move, and must not hide a prop.
+    bool worldBegan = false, foreignDepth = false;
+    std::atomic<uint64_t> capturesAfterScene{ 0 }, capturesOverForeignDepth{ 0 };      // refused; the game thread reads them
     // The frame slot Present has freed is free for the parallel runs' workers too (shaderapi12.cpp, after the recorders).
     void StartRecordersFrame();
     void PrepareRecorders();
-    // The occluder depth needs the scene's end too: a model drawn after it (a model panel of the interface) captures nothing.
+    // With occluded props on the scene's end is tracked too. A capture after it is refused only when the scene was scaled or
+    // multisampled (Sa12CaptureOccluderDepth), and those are scene passes already.
     bool TracksScene() const { return render.quality.ScenePasses() || frame.hdr.Active() || render.occlusion; }
     void FinishScene()
     {
@@ -1111,7 +1119,7 @@ public:
     {
         if (sceneDrawn && !sceneFinished) FinishScene();
         else render.EndMultisampling();      // a frame without a scene (a menu) drawn into the multisampled targets
-        sceneDrawn = sceneFinished = false;
+        sceneDrawn = sceneFinished = mainWorldAhead = false;
         render.viewModelDepth = 0.0f;
     }
 
@@ -1698,6 +1706,7 @@ public:
         const uint64_t p1 = ProfNow();
         pf.prepTicks += (p1 - p0);
         if (device->TracksScene()) { if (InRun()) TrackSceneInRun(); else TrackSceneBoundary(); }
+        if (device->render.occlusion && !device->worldBegan) NoteForeignDepth(*st.snap);
         if (R().sky.Watching()) WatchCoverage(st);
         if (InRun())
         {
@@ -2135,8 +2144,8 @@ public:
             d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
             break;
         case DrawKind::Interface:
-            if (d.sceneDrawn) d.FinishScene();
-            else d.interfaceDrawn = true;
+            if (!d.sceneDrawn) d.interfaceDrawn = true;
+            else if (!d.mainWorldAhead) d.FinishScene();
             break;
         case DrawKind::Other: break;
         }
@@ -2164,11 +2173,24 @@ public:
             fx.hdr = hwHdr() != HDR_TYPE_NONE;
             break;
         case DrawKind::Interface:
-            if (fx.sceneDraw || d.sceneDrawn) RunHazard("the end of the scene");
-            else fx.interfaceFirst = true;
+            if (!fx.sceneDraw && !d.sceneDrawn) fx.interfaceFirst = true;
+            else if (!d.mainWorldAhead) RunHazard("the end of the scene");
             break;
         case DrawKind::Other: break;
         }
+    }
+    // Before a view's first brush surface the engine writes depth with the world's shaders (displacements, a sky without $ignorez) or
+    // without colour (the fill of the sky's brushes), at the identity matrix. Any other depth is a script's.
+    void NoteForeignDepth(const Snapshot& snap)
+    {
+        bool& foreign = InRun() ? t_run->scene.foreignDepth : device->foreignDepth;
+        if (foreign || !snap.zTest || !snap.zWrite || clearingDepth) return;
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) return;
+        static const M4 identity = M4::Identity();
+        const Mesh* vertices = cur.mesh->vertexOverride ? cur.mesh->vertexOverride : cur.mesh;
+        const bool placed = R().grouping || (vertices->format & VERTEX_BONE_INDEX) || memcmp(xf.Top(Transforms::Model).F(), identity.F(), sizeof(float) * 16) != 0;
+        const ShaderUse use = R().ShaderUseOf(snap.vs, s_snapshots);
+        foreign = placed || (use != ShaderUse::World && use != ShaderUse::Sky && snap.colorWrite);
     }
     void SamplerSettingsChanged() { texVersion++; }
     // The sampler of a bound texture with the overrides applied.
@@ -3511,6 +3533,8 @@ public:
         rc.right = (std::min)(rc.right, LONG(targets.width)); rc.bottom = (std::min)(rc.bottom, LONG(targets.height));
         if (rc.right <= rc.left || rc.bottom <= rc.top) return;
         const bool wholeTarget = rc.left <= 0 && rc.top <= 0 && rc.right == all.right && rc.bottom == all.bottom;
+        // a target of another size has a depth buffer of its own
+        if (depth && wholeTarget && rtColor == SHADER_RENDERTARGET_BACKBUFFER && rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER) device->worldBegan = device->foreignDepth = false;
         if (stencil && targets.dsv.ptr == device->frame.Dsv().ptr && wholeTarget)
             device->render.scaler.stencilUsed.store(false, std::memory_order_relaxed);
         rc = ScaledRect(rc);
@@ -4172,7 +4196,7 @@ extern "C" int Sa12RunKeepable(Sa12Recorder* const* recorders, int count)
     for (int i = 0; i < count; i++)
     {
         const sa12::SceneEffects& fx = recorders[i]->run.scene;
-        if (fx.interfaceFirst && sceneDrawn) return i;
+        if (fx.interfaceFirst && sceneDrawn && !sa12::s_dev.mainWorldAhead) return i;
         sceneDrawn = sceneDrawn || fx.sceneDraw;
     }
     return count;
@@ -4203,6 +4227,7 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
             Recorder& r = *recorders[i];
             const SceneEffects& fx = r.run.scene;
             if (fx.interfaceFirst && !s_dev.sceneDrawn) s_dev.interfaceDrawn = true;
+            s_dev.foreignDepth = s_dev.foreignDepth || fx.foreignDepth;
             if (fx.sceneDraw) { s_dev.sceneDrawn = true; s_dev.sceneHdr = fx.hdr; }
             if (fx.hasView)
             {
@@ -4291,19 +4316,40 @@ extern "C" void Sa12SkyCoverageStats(uint64_t* skies, uint64_t* masked, uint64_t
 }
 // Any thread: whether the option is on, for the material system's studio services.
 extern "C" bool Sa12OccludedProps() { return sa12::g_occlusion; }
-// Render thread, at the first model of a scene view (the studio services' mark): the depth drawn so far into the scene's targets
+// Render thread, before a buffer that has the main view's first world surface (matsys/occluded_props.cpp).
+extern "C" void Sa12MainWorldAhead()
+{
+    sa12::ApiLock lock;
+    sa12::s_dev.mainWorldAhead = true;
+}
+// Render thread, before the first world surface of a scene view; `mainWorld`: the one that was announced.
+extern "C" void Sa12WorldBegins(bool mainWorld)
+{
+    sa12::ApiLock lock;
+    sa12::s_dev.worldBegan = true;
+    if (mainWorld) sa12::s_dev.mainWorldAhead = false;
+}
+// Any thread: the captures refused so far because the scene's depth was no longer its own, and because a script had drawn into it.
+extern "C" void Sa12OccluderRefusals(uint64_t* sceneEnded, uint64_t* foreignDepth)
+{
+    *sceneEnded = sa12::s_dev.capturesAfterScene.load(std::memory_order_relaxed);
+    *foreignDepth = sa12::s_dev.capturesOverForeignDepth.load(std::memory_order_relaxed);
+}
+// Render thread, where a scene view's world ends (the studio services' mark): the depth drawn so far into the scene's targets
 // captured as the occluders of scene view `sceneView` of game frame `frame`, drawn with `view` and `projection` (the game's,
-// Direct3D layout). Nothing
-// once the scene has ended (a model panel of the interface), or when the scene's depth cannot be read.
+// Direct3D layout). Nothing when the scene's depth cannot be read, or holds more than the world.
 extern "C" void Sa12CaptureOccluderDepth(const float view[16], const float projection[16], uint64_t frame, uint32_t sceneView)
 {
     using namespace sa12;
     ApiLock lock;
     Device& d = s_dev;
-    if (InRun() || !d.render.occlusion || !d.frame.dev || d.sceneFinished) return;
+    if (InRun() || !d.render.occlusion || !d.frame.dev) return;
     if (s_api.rtColor != SHADER_RENDERTARGET_BACKBUFFER || s_api.rtDepth != SHADER_RENDERTARGET_DEPTHBUFFER) return;
     // The 3D skybox's view: the main view's capture follows in the same frame and takes its place, and tests no prop of the skybox.
     if (IsSkyboxProjection(projection[10], projection[14], projection[11])) return;
+    // A scaled or multisampled scene has given its picture away when it ended; a view drawn after that has another depth buffer.
+    if (d.sceneFinished && (d.render.quality.Scales() || IsMultisampled(d.render.quality.aa))) { d.capturesAfterScene.fetch_add(1, std::memory_order_relaxed); return; }
+    if (d.foreignDepth) { d.capturesOverForeignDepth.fetch_add(1, std::memory_order_relaxed); return; }
     OccluderDepth::Source source{};
     if (d.render.msaa.Active()) source = { d.render.msaa.Depth(), d.frame.DepthReadFormat(), d.render.msaa.Samples() };
     else if (d.frame.scaled)

@@ -14,6 +14,8 @@ public:
     void SetMapName(const char* name) override { modelCache().setMapName(name); }
     void SetWarmListDirectory(const char* directory) override { modelCache().setWarmListDirectory(directory); }
     void GetFileSizes(const void* studioHdr, const void* vtx, FileSizes* sizes) override { *sizes = modelCache().fileSizes(studioHdr, vtx); }
+    bool IsLoading(MdlHandle handle, int type) override { return modelCache().isLoading(handle, type); }
+    StudioHwDataImage* FinishHardwareData(const void* studioHdr) override { return modelCache().finishHardwareData(studioHdr); }
 };
 
 }   // namespace

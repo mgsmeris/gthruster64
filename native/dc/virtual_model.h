@@ -4,9 +4,13 @@
 // byte images. It is a pure function of those images except for the two things the SDK does to the headers
 // while merging (bone flags of the root, pose parameter ranges of the group that declared the pose); the
 // images are therefore passed mutable. The result is one block laid out as the engine and client read it.
+//
+// Most of a merge is matching names: a player model has a few sequences of its own and includes a header with over a thousand
+// animations. Every header's names are therefore numbered once (HeaderNames), and a merge matches numbers.
 #pragma once
 #include "gmod/imdlcache_gmod.h"
 #include "gmod/studio_gmod.h"
+#include "name_ids.h"
 
 #include <cstdint>
 #include <functional>
@@ -15,20 +19,54 @@
 
 namespace g64dc {
 
+// The numbers of a header's sequence labels, animation names and bone names, by index. Good for as long as the header is.
+struct HeaderNames {
+    std::vector<uint32_t> sequences, animations, bones;
+};
+
+HeaderNames numberNames(uint8_t* header, size_t size, NameIds& ids);
+
+// Which index a name has in the model being merged. Starting over costs nothing: an entry of an earlier merge has another epoch.
+class NameSlots {
+public:
+    static constexpr int32_t kAbsent = -1;
+
+    void startOver();
+    int32_t find(uint32_t name) const { return name < slots_.size() && slots_[name].epoch == epoch_ ? slots_[name].index : kAbsent; }
+    // The first index entered for a name stays.
+    void enter(uint32_t name, int32_t index);
+
+private:
+    struct Slot {
+        uint32_t epoch = 0;   // 0: never entered
+        int32_t index = 0;
+    };
+    std::vector<Slot> slots_;   // by name number; names are numbered at any time, so a number past the end is one not entered yet
+    uint32_t epoch_ = 0;
+};
+
+// What one merge matches names in, kept from merge to merge for its memory. Resolving an include can load it and merge its own
+// includes, in the middle of the outer merge: each depth of nesting needs a scratch of its own.
+struct MergeScratch {
+    NameSlots sequences, animations, bones;
+};
+
 // A header the merge resolved an include name to. `handle` is what the group's cache slot holds.
 struct IncludedModel {
     MdlHandle handle = kInvalidMdlHandle;
     uint8_t* header = nullptr;
     size_t headerSize = 0;
+    const HeaderNames* names = nullptr;   // of `header`, whenever there is one
 };
 
 using IncludeResolver = std::function<IncludedModel(const char* modelName)>;
 
 class VirtualModel {
 public:
-    // Merges `rootHeader` (of model `rootHandle`) with its includes, depth first. Every include name is passed
+    // Merges `root` with its includes, depth first. Every include name is passed
     // to `resolve` once, in the SDK's order (all direct includes of a level before the first recursion).
-    static std::unique_ptr<VirtualModel> build(MdlHandle rootHandle, uint8_t* rootHeader, size_t rootSize, const IncludeResolver& resolve);
+    // `scratch` is in use until build returns.
+    static std::unique_ptr<VirtualModel> build(const IncludedModel& root, MergeScratch& scratch, const IncludeResolver& resolve);
 
     VirtualModel(const VirtualModel&) = delete;
     VirtualModel& operator=(const VirtualModel&) = delete;

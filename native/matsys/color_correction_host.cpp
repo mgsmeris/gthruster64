@@ -6,6 +6,7 @@
 #include "bitmap/imageformat.h"
 
 #include "diag.h"
+#include "lightmaps.h"
 
 namespace g64ms {
 
@@ -30,6 +31,7 @@ void ShaderApiColorCorrectionHost::destroyLookupTexture(void* texture) {
 // One slice per blue value; a slice is green rows of red texels, the order of LookupIndex.
 void ShaderApiColorCorrectionHost::uploadLookupTexture(void* texture, const Color24* table) {
     if (!texture) return;
+    const TextureWriteScope scope(api_);
     api_.ModifyTexture(handleOf(texture));
     std::vector<uint8_t> slice(static_cast<size_t>(kLookupEdge) * kLookupEdge * kBgrxBytes);
     for (int z = 0; z < kLookupEdge; ++z) {

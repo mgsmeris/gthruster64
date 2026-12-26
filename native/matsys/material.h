@@ -64,6 +64,11 @@ public:
     // or changes what the job writes waits for it (a job nobody has started runs on the calling thread). loadPending, shaderReady,
     // requestLoad and the identity getters never wait.
     void markUnread() { unread_ = true; }
+    // The .vmt of an unread material, read ahead of its load job, which builds from it instead of reading. Before requestLoad.
+    void setPrereadSource(std::unique_ptr<VmtDoc> document) { prereadSource_ = std::move(document); }
+    // The dictionary's, under its lock: which files a prefetch made the material from (MaterialDict::mounts_), 0 once a find gave it out.
+    uint32_t prefetchedAt() const { return prefetchedAt_; }
+    void setPrefetchedAt(uint32_t mounts) { prefetchedAt_ = mounts; }
     // Game thread. Queues the load job unless one is pending or the material is complete. Does nothing without a shader runtime to
     // initialise the shader with, unless the file is still to be read.
     void requestLoad(G64Priority priority);
@@ -75,7 +80,7 @@ public:
     // While the load is pending: whether the file declares proxies. Known once the job has read it; before that the file is read for it
     // here, on the game thread, once.
     bool pendingHasProxies();
-    bool shaderReady() const { return !loadPending() && renderState_ != nullptr; }
+    bool shaderReady() const { return !loadPending() && renderState_; }
     // The file could not be read by the load job: the material has no vars and draws nothing.
     bool loadFailed() const { return failed_; }
     void awaitLoad() const;
@@ -119,8 +124,10 @@ public:
     bool shaderParamsInitialised() const { return shaderParamsInitialised_; }
     void setShaderParamsInitialised() { shaderParamsInitialised_ = true; }
     ShaderRenderState* renderState() const { return renderState_.get(); }
-    void setRenderState(std::unique_ptr<ShaderRenderState> state) {
-        renderState_ = std::move(state);
+    const std::shared_ptr<ShaderRenderState>& sharedRenderState() const { return renderState_.share(); }
+    uint64_t renderStateSerial() const { return renderState_.serial(); }
+    void setRenderState(std::shared_ptr<ShaderRenderState> state) {
+        renderState_.set(std::move(state));
         translucentAt_.reset();
     }
     // Rebuilds the vars for another shader: the fallback a shader names for the hardware (IShader::GetFallbackShader).
@@ -141,22 +148,21 @@ public:
     // The params a shader reads while drawing: the snapshot the bound command carries, else the live vars. Each thread of a parallel
     // run (draw_run.h) has its own selection: its slices bind and draw the same material at the same time.
     IMaterialVar** drawParams() {
-        IMaterialVar** params = renderParams_[drawSlot()];
+        IMaterialVar** params = drawValues_[drawSlot()].params;
         return params ? params : paramPointers_.data();
     }
+    // The shader state those vars were copied with. The game thread may have made the material another one since.
+    ShaderRenderState* drawState() const {
+        const DrawValues& values = drawValues_[drawSlot()];
+        return values.params && values.state ? values.state : renderState_.get();
+    }
     // The change id those vars had. The live one may be ahead: the game thread changes the material again while its draws are recorded.
-    uint32_t drawChangeId() const { return renderParams_[drawSlot()] ? renderChangeIds_[drawSlot()] : GetChangeID(); }
-    // Render thread (or a run's thread) only: selects the snapshot of the next draws (null for the live vars).
-    void setRenderParams(IMaterialVar** params, uint32_t changeId) {
-        renderParams_[drawSlot()] = params;
-        renderChangeIds_[drawSlot()] = changeId;
-    }
-    IMaterialVar** renderParams() const { return renderParams_[drawSlot()]; }
+    uint32_t drawChangeId() const { return drawValues_[drawSlot()].params ? drawValues_[drawSlot()].changeId : GetChangeID(); }
+    // Render thread (or a run's thread) only: selects the snapshot of the next draws (empty for the live vars).
+    void setDrawValues(const DrawValues& values) { drawValues_[drawSlot()] = values; }
+    const DrawValues& drawValues() const { return drawValues_[drawSlot()]; }
     // A run's worker starts with the render thread's selection of the material bound at its slice's start.
-    void copyRenderParams(int fromSlot, int toSlot) {
-        renderParams_[toSlot] = renderParams_[fromSlot];
-        renderChangeIds_[toSlot] = renderChangeIds_[fromSlot];
-    }
+    void copyDrawValues(int fromSlot, int toSlot) { drawValues_[toSlot] = drawValues_[fromSlot]; }
     // Precache would do nothing: the material is loaded and its shader state made (or it has none to make).
     bool drawReady() const {
         return !loadPending() && !unread_ && !(source_ && !precachedVars_) && (renderState_ || page_ || !precachedVars_);
@@ -413,6 +419,8 @@ private:
     std::string textureGroup_;
     std::string shaderName_;
     std::shared_ptr<const VmtDoc> source_;   // shared with a replacement being built
+    uint32_t prefetchedAt_ = 0;
+    std::unique_ptr<VmtDoc> prereadSource_;  // setPrereadSource's, until the load job takes it
     MaterialProxySet proxies_;
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
@@ -425,9 +433,8 @@ private:
     std::vector<uint32_t> textNodes_;          // in source_: numbers that count as text (readKeys)
     bool shaderSectionNew_ = false;            // found for the shader the vars were last built for
     const ShaderDef* shaderDef_ = nullptr;
-    std::unique_ptr<ShaderRenderState> renderState_;
-    IMaterialVar** renderParams_[kDrawSlots] = {};   // by draw slot (draw_run.h)
-    uint32_t renderChangeIds_[kDrawSlots] = {};      // the change id of each
+    RenderStateHolder renderState_;
+    DrawValues drawValues_[kDrawSlots];   // by draw slot (draw_run.h)
     uint64_t lastQueuedFrame_ = ~0ull;
     Material* varOwner_ = this;   // the owner the vars report to: a replacement's vars belong to the material they are built for
     std::unique_ptr<Material> replacement_;

@@ -45,6 +45,7 @@ struct DrawRunThread {
 
 inline thread_local DrawRunThread* t_drawRun = nullptr;
 inline thread_local bool t_rendersFrames = false;   // the render thread, while there is one
+inline thread_local bool t_executesBuffer = false;  // this thread runs a recorded buffer: the render thread, or the game thread without one
 
 // Whether this thread draws what the game thread recorded. Proxies may be Lua and never run on it.
 inline bool onDrawingThread() { return t_rendersFrames || t_drawRun != nullptr; }

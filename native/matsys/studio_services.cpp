@@ -228,6 +228,18 @@ const std::atomic<uint32_t>* StudioServices::proxyChanges() { return &Material::
 void StudioServices::runProxies(void* material, void* proxyData) { materialOf(material)->CallBindProxy(proxyData); }
 bool StudioServices::isTranslucent(void* material) { return materialOf(material)->translucentNow(); }
 
+bool StudioServices::materialLoading(void* handle, bool start) {
+    const auto loading = [start](Material& material) {
+        if (start) material.requestLoad(G64_LOAD);
+        return material.loadPending();
+    };
+    Material* material = materialOf(handle);
+    if (loading(*material)) return true;
+    // A part of a page is drawn with the page. Which one is known now that its own load is over, so this does not wait.
+    Material* page = material->subRectPage();
+    return page && loading(*page);
+}
+
 bool StudioServices::holdsDrawState(void* handle, const float* color, float alpha) {
     Material* material = materialOf(handle);
     if (Material* page = material->subRectPage()) material = page;
@@ -415,7 +427,7 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
     const size_t count = record->block->size();
     const bool modulated = constants.modulated() && !record->ownTint;
     if (!modulated && !constants.hasEye && !constants.glint) {
-        renderContext.bindRecorded(*record->material, params, record->block->changeId);
+        renderContext.bindRecorded(*record->material, record->block->drawValues());
         return;
     }
 
@@ -445,13 +457,15 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
     if (constants.glint) {
         if (MaterialVar* glint = overrideVar(kGlint)) glint->SetTextureValue(static_cast<ITexture*>(constants.glint));
     }
-    renderContext.bindRecorded(*record->material, overrideParams.data(), record->block->changeId);
+    DrawValues values = record->block->drawValues();
+    values.params = overrideParams.data();
+    renderContext.bindRecorded(*record->material, values);
 }
 
 void StudioServices::unbind(IMatRenderContext&) {
     // The copies a bind overrode go out of use; the material reads the shared snapshot again.
     BindScratch& scratch = scratch_[static_cast<size_t>(drawSlot())];
-    if (scratch.boundRecord) scratch.boundRecord->material->setRenderParams(scratch.boundRecord->block->params(), scratch.boundRecord->block->changeId);
+    if (scratch.boundRecord) scratch.boundRecord->material->setDrawValues(scratch.boundRecord->block->drawValues());
     scratch.boundRecord = nullptr;
     scratch.overrideVars.clear();
 }

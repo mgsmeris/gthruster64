@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <thread>
 
 namespace g64tex {
 namespace {
@@ -62,33 +61,43 @@ void GpuUploader::reclaimLocked() {
 bool GpuUploader::reserve(uint64_t bytes, Reservation& out) {
     bytes = alignUp(bytes, kPlacementAlignment);
     if (bytes > ringBytes_ / 2) return false;
+    std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            reclaimLocked();
-            uint64_t start = head_;
-            const uint64_t untilEnd = ringBytes_ - start % ringBytes_;
-            if (untilEnd < bytes) start += untilEnd;   // a reservation never wraps; the gap is skipped
-            if (start + bytes - tail_ <= ringBytes_) {
-                head_ = start + bytes;
-                openReservations_.insert(start);
-                out.virtualStart = start;
-                out.offset = start % ringBytes_;
-                out.cpu = ringMemory_ + out.offset;
-                out.bytes = bytes;
-                return true;
-            }
-            if (inFlight_.empty() && !pending_.empty()) flushLocked();
-            else if (fence_->GetCompletedValue() == UINT64_MAX) return false;   // device removed
+        reclaimLocked();
+        uint64_t start = head_;
+        const uint64_t untilEnd = ringBytes_ - start % ringBytes_;
+        if (untilEnd < bytes) start += untilEnd;   // a reservation never wraps; the gap is skipped
+        if (start + bytes - tail_ <= ringBytes_) {
+            head_ = start + bytes;
+            openReservations_.insert(start);
+            out.virtualStart = start;
+            out.offset = start % ringBytes_;
+            out.cpu = ringMemory_ + out.offset;
+            out.bytes = bytes;
+            return true;
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        if (fence_->GetCompletedValue() == UINT64_MAX) return false;   // device removed
+        if (inFlight_.empty() && !pending_.empty()) flushLocked();
+        if (!inFlight_.empty()) {
+            const uint64_t oldest = inFlight_.front().fence;
+            lock.unlock();
+            waitFor(oldest);
+            lock.lock();
+        } else if (pending_.empty()) {
+            copyQueued_.wait(lock);   // the ring belongs to reservations other threads still write to
+        } else {
+            copyQueued_.wait_for(lock, std::chrono::milliseconds(1));   // the submission failed: tried again until the device is gone
+        }
     }
 }
 
 void GpuUploader::queueCopy(PendingCopy copy) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    openReservations_.erase(copy.reservationStart);
-    pending_.push_back(std::move(copy));
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        openReservations_.erase(copy.reservationStart);
+        pending_.push_back(std::move(copy));
+    }
+    copyQueued_.notify_all();
 }
 
 uint64_t GpuUploader::flush() {
@@ -134,6 +143,7 @@ uint64_t GpuUploader::flushLocked() {
     batch.ringEnd = openReservations_.empty() ? head_ : *openReservations_.begin();
     lastSubmitted_.store(batch.fence, std::memory_order_release);
     inFlight_.push_back(std::move(batch));
+    copyQueued_.notify_all();
     return nextFence_;
 }
 

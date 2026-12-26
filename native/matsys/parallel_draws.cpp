@@ -53,8 +53,7 @@ struct ParallelDraws::SavedState {
     RenderContext context;
     int lightmapPage = LightmapPages::kInvalidPage;
     Material* material = nullptr;
-    IMaterialVar** materialParams = nullptr;
-    uint32_t materialChangeId = 0;
+    DrawValues materialValues;
 };
 
 ParallelDraws::ParallelDraws(const ParallelDrawsParts& parts) : parts_(parts) {}
@@ -229,7 +228,7 @@ bool ParallelDraws::rewindTo(size_t begin, size_t to) {
     parts_.context.copyDrawState(saved.context);
     parts_.util.copySettingsFrom(saved.util);
     parts_.lightmaps.setCurrentPage(saved.lightmapPage);
-    if (saved.material) saved.material->setRenderParams(saved.materialParams, saved.materialChangeId);
+    if (saved.material) saved.material->setDrawValues(saved.materialValues);
     if (to == begin) return true;
     cut_.Reset();
     replayThread_.hazard = nullptr;
@@ -271,8 +270,7 @@ ParallelDraws::RunOutcome ParallelDraws::runParallel(size_t begin, size_t end, u
     saved->util.copySettingsFrom(parts_.util);
     saved->lightmapPage = parts_.lightmaps.currentPage();
     saved->material = primary.immediate().currentMaterial();
-    saved->materialParams = saved->material ? saved->material->renderParams() : nullptr;
-    saved->materialChangeId = saved->material ? saved->material->drawChangeId() : 0;
+    saved->materialValues = saved->material ? saved->material->drawValues() : DrawValues{};
 
     // Each slice's worker starts from the state the render thread has reached when it gets there; the render thread goes on through
     // the slice's commands without their draws.
@@ -288,7 +286,7 @@ ParallelDraws::RunOutcome ParallelDraws::runParallel(size_t begin, size_t end, u
         kit.context->copyDrawState(primary);
         kit.util->copySettingsFrom(parts_.util);
         parts_.lightmaps.copyCurrentPage(0, kit.thread.slot);
-        if (Material* current = primary.immediate().currentMaterial()) current->copyRenderParams(0, kit.thread.slot);
+        if (Material* current = primary.immediate().currentMaterial()) current->copyDrawValues(0, kit.thread.slot);
         kit.thread.slice = started;
         kit.begin = bounds[static_cast<size_t>(started)];
         kit.end = bounds[static_cast<size_t>(started) + 1];
