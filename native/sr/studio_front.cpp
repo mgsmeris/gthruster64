@@ -154,8 +154,12 @@ void* StudioRenderFront::QueryInterface(const char* interfaceName) {
     return interfaceName && std::strcmp(interfaceName, kInterfaceVersion) == 0 ? this : nullptr;
 }
 
-int StudioRenderFront::Init() { return kInitOk; }
+int StudioRenderFront::Init() {
+    if (services_ && services_->direct) services_->direct->loadDebugMaterials();
+    return kInitOk;
+}
 void StudioRenderFront::Shutdown() {
+    if (services_ && services_->direct) services_->direct->releaseDebugMaterials();
     if (glint_) glint_->destroy();
 }
 

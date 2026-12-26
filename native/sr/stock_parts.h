@@ -133,9 +133,12 @@ public:
     void drawRenderMesh(void* mesh, void* material, void* proxyData, const BoneMatrix& meshToWorld) override;
     void setFlashlight(const ShadowState* flashlight) override;
     void* debugMaterial(DebugMaterial material) override;
+    void loadDebugMaterials() override;
+    void releaseDebugMaterials() override;
 
 private:
     g64ms::IMaterialSystem& system_;
+    std::vector<g64ms::IMaterial*> held_;
 };
 
 }   // namespace sr

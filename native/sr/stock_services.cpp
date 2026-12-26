@@ -41,6 +41,11 @@ constexpr int kQuadIndices = 6;
 constexpr uint16_t kQuadCorners[kQuadIndices] = {0, 1, 2, 0, 2, 3};
 constexpr char kDebugMaterialPaths[][40] = {"debug/modelstats", "debug/debugmrmwireframe", "debug/debugmrmwireframezbuffer", "debug/debugmodelbones",
                                             "debug/debugsolidmodelhulls"};
+// What stock looks up at its start, in its order (0x5CB30); debug/modelstats it looks up at the draw (0x5ADD3).
+constexpr const char* kMaterialsAtStart[] = {"debug/debugmrmwireframe", "debug/debugmrmwireframezbuffer", "debug/debugmrmnormals", "debug/debugvertexcolor",
+                                             "debug/debugtranslucentmodelhulls", "debug/debugsolidmodelhulls", "debug/additivevertexcolorvertexalpha",
+                                             "debug/debugmodelbones", "debug/env_cubemap_model", "debug/debugworldwireframe"};
+constexpr char kDebugTextureGroup[] = "Other textures";
 
 // The part of the draw's constants a host puts on the material for the draw and takes off again afterwards.
 struct VarBackup {
@@ -502,8 +507,23 @@ void StockTextures::release(TextureHandle texture) { asTexture(texture)->Decreme
 void StockDirectPath::flush() { system_.Flush(true); }
 
 void* StockDirectPath::debugMaterial(DebugMaterial which) {
-    IMaterial* material = system_.FindMaterial(kDebugMaterialPaths[static_cast<int>(which)], "Other textures", false, nullptr);
+    IMaterial* material = system_.FindMaterial(kDebugMaterialPaths[static_cast<int>(which)], kDebugTextureGroup, false, nullptr);
     return material && !material->IsErrorMaterial() ? material : nullptr;
+}
+
+void StockDirectPath::loadDebugMaterials() {
+    releaseDebugMaterials();
+    for (const char* path : kMaterialsAtStart) {
+        IMaterial* material = system_.FindMaterial(path, kDebugTextureGroup, true, nullptr);
+        if (!material) continue;
+        material->IncrementReferenceCount();
+        held_.push_back(material);
+    }
+}
+
+void StockDirectPath::releaseDebugMaterials() {
+    for (IMaterial* material : held_) material->DecrementReferenceCount();
+    held_.clear();
 }
 
 void StockDirectPath::drawQuads(DebugMaterial which, const DebugQuad* quads, size_t count) {

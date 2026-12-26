@@ -45,6 +45,10 @@ public:
     virtual void setFlashlight(const ShadowState* flashlight) = 0;
     // The material of a debug draw, or null when it is missing.
     virtual void* debugMaterial(DebugMaterial material) = 0;
+    // The materials of the debug draws are looked up when the studio renderer starts, as stock's are (0x5CB30), and held until it stops: whoever
+    // asks for one first decides whether it is read as a model's, without its $ignorez.
+    virtual void loadDebugMaterials() {}
+    virtual void releaseDebugMaterials() {}
 };
 
 }   // namespace sr
