@@ -93,16 +93,17 @@ public:
         clearQuad_ = from.clearQuad_; clearContext_ = from.clearContext_; targets_ = from.targets_;
         colorCorrection_ = from.colorCorrection_; textures_ = from.textures_;
         shadowNoise_.store(from.shadowNoise_.load()); identityLightwarp_.store(from.identityLightwarp_.load());
+        morphAccumulator_.store(from.morphAccumulator_.load()); morphWeights_.store(from.morphWeights_.load());
         std::copy(std::begin(from.frameBufferCopies_), std::end(from.frameBufferCopies_), frameBufferCopies_);
         anisotropicLevel_ = from.anisotropicLevel_; flashlightMode_ = from.flashlightMode_;
         localCubemap_ = from.localCubemap_; boundMorphFormat_ = from.boundMorphFormat_;
     }
 
 private:
-    // Binds the texture of that name (a render target, or a game file loaded on first use).
-    void bindNamedTexture(Sampler_t sampler, const char* name, const char* group);
-    // The game file of a standard texture id, held in `slot` once loaded.
-    ITexture* fileTexture(std::atomic<ITexture*>& slot, const char* fileName);
+    // The texture of a name (a game file or a render target), held in `slot` once loaded.
+    ITexture* heldTexture(std::atomic<ITexture*>& slot, const char* name, const char* group);
+    // The render target of a morph standard texture id; null for any other id, or without textures.
+    ITexture* morphTexture(StandardTextureId_t id);
 
     MaterialSystem_Config_t& config_;
     LightmapPages& lightmaps_;
@@ -113,6 +114,7 @@ private:
     IColorCorrectionSystem* colorCorrection_ = nullptr;
     TextureServices* textures_ = nullptr;
     std::atomic<ITexture*> shadowNoise_{nullptr}, identityLightwarp_{nullptr};   // TEXTURE_SHADOW_NOISE_2D, TEXTURE_IDENTITY_LIGHTWARP
+    std::atomic<ITexture*> morphAccumulator_{nullptr}, morphWeights_{nullptr};
     ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     int anisotropicLevel_ = 1;
     bool flashlightMode_ = false;

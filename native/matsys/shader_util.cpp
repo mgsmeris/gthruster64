@@ -112,17 +112,18 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
         if (const ShaderApiTextureHandle handle = textures_->apiHandle(copy, 0, 0)) api_->BindTexture(sampler, handle);
         return;
     }
-    if (const char* morphName = morphTextureName(id)) {
+    if (morphTextureName(id)) {
         if (inDrawRun()) {
             drawRunHazard("a morph texture bound");
             return;
         }
-        bindNamedTexture(sampler, morphName, kRenderTargetGroup);
+        if (ITexture* texture = morphTexture(id))
+            if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
         return;
     }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
     if (const char* fileName = standardTextureFile(id)) {
-        if (ITexture* texture = fileTexture(id == TEXTURE_SHADOW_NOISE_2D ? shadowNoise_ : identityLightwarp_, fileName))
+        if (ITexture* texture = heldTexture(id == TEXTURE_SHADOW_NOISE_2D ? shadowNoise_ : identityLightwarp_, fileName, kOtherGroup))
             if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
         return;
     }
@@ -135,22 +136,21 @@ void ShaderUtil::BindStandardTexture(Sampler_t sampler, StandardTextureId_t id) 
     if (const intptr_t handle = lightmaps_.handle(page)) api_->BindTexture(sampler, handle);
 }
 
-void ShaderUtil::bindNamedTexture(Sampler_t sampler, const char* name, const char* group) {
-    if (!textures_) return;
-    ITexture* texture = textures_->load(name, group, 0);
-    if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindTexture(sampler, handle);
+ITexture* ShaderUtil::morphTexture(StandardTextureId_t id) {
+    const char* name = morphTextureName(id);
+    return name ? heldTexture(id == TEXTURE_MORPH_ACCUMULATOR ? morphAccumulator_ : morphWeights_, name, kRenderTargetGroup) : nullptr;
 }
 
-// Loaded on the first bind and kept with one reference: these are bound for every flashlight draw, and a load per bind would
-// take the texture library's lock and a reference each time. Two threads binding first both load; one keeps its reference.
-ITexture* ShaderUtil::fileTexture(std::atomic<ITexture*>& slot, const char* fileName) {
+// Loaded on the first bind and kept with one reference: these are bound for every flashlight or flexed draw, and a load per
+// bind would look the name up, under the texture library's lock, and take a reference each time. Two threads binding first both load; one keeps its reference.
+ITexture* ShaderUtil::heldTexture(std::atomic<ITexture*>& slot, const char* name, const char* group) {
     if (ITexture* known = slot.load(std::memory_order_acquire)) return known;
     if (!textures_) return nullptr;
     if (inDrawRun()) {
         drawRunHazard("a standard texture not loaded yet");
         return nullptr;
     }
-    ITexture* loaded = textures_->load(fileName, kOtherGroup, 0);
+    ITexture* loaded = textures_->load(name, group, 0);
     if (!loaded) return nullptr;
     ITexture* first = nullptr;
     if (slot.compare_exchange_strong(first, loaded, std::memory_order_acq_rel)) return loaded;
@@ -159,13 +159,13 @@ ITexture* ShaderUtil::fileTexture(std::atomic<ITexture*>& slot, const char* file
 }
 
 void ShaderUtil::BindStandardVertexTexture(VertexTextureSampler_t sampler, StandardTextureId_t id) {
-    const char* name = morphTextureName(id);
-    if (!api_ || !textures_ || !name) return;
+    if (!api_ || !textures_ || !morphTextureName(id)) return;
     if (inDrawRun()) {
         drawRunHazard("a morph texture bound");
         return;
     }
-    ITexture* texture = textures_->load(name, kRenderTargetGroup, 0);
+    ITexture* texture = morphTexture(id);
+    if (!texture) return;
     if (const ShaderApiTextureHandle handle = textures_->apiHandle(texture, 0, 0)) api_->BindVertexTexture(sampler, handle);
 }
 
@@ -180,9 +180,9 @@ void ShaderUtil::DrawClearBufferQuad(unsigned char r, unsigned char g, unsigned 
 }
 
 void ShaderUtil::GetStandardTextureDimensions(int* width, int* height, StandardTextureId_t id) {
-    if (const char* morphName = morphTextureName(id)) {
+    if (morphTextureName(id)) {
         *width = *height = 1;
-        if (textures_) textures_->actualSize(textures_->load(morphName, kRenderTargetGroup, 0), *width, *height);
+        if (ITexture* texture = morphTexture(id)) textures_->actualSize(texture, *width, *height);
         return;
     }
     const bool isLightmap = id >= TEXTURE_LIGHTMAP && id <= TEXTURE_LIGHTMAP_BUMPED_FULLBRIGHT;
