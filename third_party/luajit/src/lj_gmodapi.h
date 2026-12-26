@@ -160,15 +160,29 @@ LUA_API int gmod_udata_check(lua_State *L);
 
 /* -- Which Lua costs how much time (lj_gmodcost.c) ------------------------
 **
-** Game thread, except for the ring of samples asked for: a timer thread
-** suspends the game thread, writes gmod_cost_ticks[head % GMOD_COST_TICKS],
-** then head, then pending, and resumes it.
+** Game thread, except for the ring of samples asked for. Whoever asks writes
+** gmod_cost_ticks[head % GMOD_COST_TICKS], then head, then ctl.pending. One at
+** a time: the timer thread, or for it the game thread in a user APC.
+**
+** An APC ends an alertable wait early, so it may only arrive while the game
+** thread runs Lua or the VM itself, never in a C function of the engine. For
+** that ctl.inlua is 1 only from a call into Lua or the return of a C function
+** to it until the next C function or the return to C. The timer sets
+** ctl.sending, makes that visible to all threads (FlushProcessWriteBuffers),
+** and sends only if inlua is still 1. The game thread clears inlua, then waits
+** while sending is set. So either the timer sees the 0 or the game thread waits
+** until the APC has come.
 */
 #define GMOD_COST_TICKS	64
 #define GMOD_COST_RETS	4
 #define GMOD_COST_SCAN	192	/* Stack words searched for a return address into machine code. */
 #define GMOD_COST_ALLOC	0x20000	/* About one sample per so many bytes allocated. */
-#define GMOD_COST_KEY	48
+#define GMOD_COST_COUNTED 4096	/* Slots for C functions whose calls are counted. */
+
+/* GmodCostTick.pc when the thread left Lua code before it could be asked where
+** it was. The time is taken for machine code if the function has some.
+*/
+#define GMOD_COST_LEFT	1
 
 typedef struct GmodCostTick {
   uint64_t time;	/* TSC when it was taken. */
@@ -177,7 +191,15 @@ typedef struct GmodCostTick {
   uintptr_t ret[GMOD_COST_RETS];  /* Words of the stack within mclo .. mchi, innermost first. */
 } GmodCostTick;
 extern GmodCostTick gmod_cost_ticks[GMOD_COST_TICKS];
-extern volatile uint32_t gmod_cost_head, gmod_cost_pending;
+extern volatile uint32_t gmod_cost_head;
+typedef struct GmodCostCtl {	/* vm_x64.dasc knows the offsets. */
+  volatile uint32_t pending;	/* A sample was asked for. */
+  volatile uint32_t sending;
+  volatile uint32_t inlua;
+  uint32_t unused;
+  lua_CFunction counted[GMOD_COST_COUNTED];
+} GmodCostCtl;
+extern GmodCostCtl gmod_cost_ctl;
 extern volatile uintptr_t gmod_cost_mclo, gmod_cost_mchi;  /* All machine code of all states. */
 
 /* A function on the stack. The pointers are valid during the callback. */
@@ -212,27 +234,76 @@ typedef struct GmodCostHooks {
   int (*ccall)(void *g, lua_CFunction f, uint64_t ticks);  /* 0: stop counting this function. */
   void (*closed)(void *g);  /* The state is going away. */
   void (*aborted)(const struct GmodJitAbort *a);  /* As gmod_jitabort. */
+  void (*ended)(uint32_t head);	/* See gmod_cost_pcall. head: gmod_cost_head at its start. */
 } GmodCostHooks;
 
 /* What lua_pcall is about to call. */
 typedef struct GmodCostCall {
   GmodCostFrame fn;	/* id is NULL when it is no function. */
-  ptrdiff_t slot;
-  char key[GMOD_COST_KEY];  /* The name it was last fetched by, or "". */
-  int udtype;		/* GMod's type number when the first argument is userdata, or -1. */
-  int arg2table;
+  uint32_t keysid;	/* sid of the name it was fetched by, or 0. */
 } GmodCostCall;
+
+/* The same in short, for calls whose row is known already. */
+typedef struct GmodCostId {
+  uint32_t sid;		/* Chunk of a Lua function; 0 for C functions. */
+  int32_t line;
+  const void *cfunc;	/* C function's address, else NULL. */
+  uint32_t event;	/* sid of the first argument when it is a string and the second a table. */
+  int32_t udtype;	/* GMod's type number when the first argument is userdata, or -1. */
+  ptrdiff_t slot;	/* Place of the function in L's stack. */
+} GmodCostId;
+
+/* What the engine calls again and again: a function with an argument that says
+** what for. Found by addresses, so whoever keeps these clears them now and then.
+*/
+typedef struct GmodCostSite {
+  uint64_t fn, arg;	/* The function's value; what its first argument is. */
+  const void *pc;	/* Of its prototype or C function. */
+  int32_t line;
+  /* The rest belongs to the caller of gmod_cost_site. */
+  uint32_t row, usual, calls, eventsid;
+  uint32_t sid;		/* Of the source, 0 for a C function; from gmod_cost_siteset. */
+  void *timing;
+  uint32_t listed, unused;	/* One cache line in all. */
+} GmodCostSite;
+#define GMOD_COST_SITES	1024
+typedef struct GmodCostFast {
+  GmodCostSite *cur;	/* The call that goes on; NULL when none or when the caller took it over. */
+  ptrdiff_t slot;	/* As GmodCostId.slot. */
+  uint32_t untiltimed;	/* The call that makes it 0 is to be timed: not done here. */
+  uint32_t nlisted;
+  uint32_t listed[GMOD_COST_SITES];	/* Sites with calls. */
+} GmodCostFast;
+extern GmodCostSite gmod_cost_sites[GMOD_COST_SITES];
+extern GmodCostFast gmod_cost_fast;
+/* The site for the call, or the place where it could be (hit = 0). */
+LUA_API GmodCostSite *gmod_cost_site(lua_State *L, int nargs, int *hit);
+LUA_API void gmod_cost_siteset(GmodCostSite *s, lua_State *L, int nargs);
+/* lua_pcall for a call of the engine that is at a known site: only counted.
+** -1: not such a call, nothing is done. When a sample was taken, or the caller
+** took the call over, hooks.ended is called after it.
+*/
+LUA_API int gmod_cost_pcall(lua_State *L, int nargs, int nresults, int errfunc);
 
 typedef void (*GmodCostNameFn)(void *ctx, const char *lib, const char *name, lua_CFunction f);
 
 LUA_API void gmod_cost_start(const GmodCostHooks *h);
 LUA_API void gmod_cost_stop(void);
+LUA_API void gmod_cost_ask(void);	/* After a tick was noted, on the game thread or while it is suspended. */
+LUA_API uint64_t gmod_cost_take(void);	/* The ticks no poll has taken. */
 LUA_API int gmod_cost_attach(lua_State *L);	/* 0: too many states. */
+LUA_API uint32_t gmod_cost_sid(const char *name, size_t len);	/* As GmodCostCall.keysid. */
 LUA_API void *gmod_cost_state(lua_State *L);	/* What a sample gives as g. */
 LUA_API void gmod_cost_call(lua_State *L, int nargs, GmodCostCall *c);
-LUA_API void gmod_cost_setentry(lua_State *L);	/* The thread of the call that goes on. */
+LUA_API int gmod_cost_callid(lua_State *L, int nargs, GmodCostId *id);	/* 0: no function. */
+extern lua_State *gmod_cost_entry;	/* The thread of the engine's innermost call. */
+LUA_API uint64_t gmod_cost_allocated(void);	/* Bytes asked for by the recorded states. */
+/* In place of the API functions while recording: they note names of functions. */
+LUA_API void gmod_cost_gettable(lua_State *L, int idx);
+LUA_API void gmod_cost_getfield(lua_State *L, int idx, const char *k);
+LUA_API void gmod_cost_rawget(lua_State *L, int idx);
 LUA_API int gmod_cost_slot(const GmodCostFrame *f, int slot, GmodCostFrame *out);
-LUA_API int gmod_cost_count(lua_State *L, const void *func);  /* Count this C function's calls. */
+LUA_API int gmod_cost_count(lua_CFunction f);  /* Count this C function's calls. */
 LUA_API int gmod_cost_global(lua_State *L, const char *lib, const char *name, GmodCostFrame *f);
 LUA_API void gmod_cost_names(lua_State *L, GmodCostNameFn fn, void *ctx);
 

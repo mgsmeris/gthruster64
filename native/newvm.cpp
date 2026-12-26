@@ -4,6 +4,7 @@
 // headers and the module's own Lua declarations do not belong in one file.
 #include "luavm.h"
 #include "luacost.h"
+#include "obj/luajit/src/lj_gmodapi.h"
 #include <intrin.h>
 #include <atomic>
 
@@ -16,21 +17,29 @@ static std::atomic<bool> g_pre{true};
 static int NewVmPcall(lua_State* L, int nargs, int nresults, int errfunc)
 {
     if (g_pre.load(std::memory_order_relaxed)) PcallPre(L);
-    if (luacost::g_on) return luacost::Pcall(L, nargs, nresults, errfunc, _AddressOfReturnAddress());
     return lua_pcall(L, nargs, nresults, errfunc);
 }
 
-static void NewVmCall(lua_State* L, int nargs, int nresults)
+// In place of it and of other exports while the Lua cost recorder runs.
+static int CostPcall(lua_State* L, int nargs, int nresults, int errfunc)
 {
-    if (luacost::g_on) return luacost::Call(L, nargs, nresults);
-    lua_call(L, nargs, nresults);
+    if (g_pre.load(std::memory_order_relaxed)) PcallPre(L);
+    return luacost::Pcall(L, nargs, nresults, errfunc, _AddressOfReturnAddress());
+}
+static void RouteForCost(bool on)
+{
+    luavm::Redirect("lua_pcall", on ? reinterpret_cast<void*>(&CostPcall) : reinterpret_cast<void*>(&NewVmPcall));
+    luavm::Redirect("lua_call", on ? reinterpret_cast<void*>(&luacost::Call) : reinterpret_cast<void*>(&lua_call));
+    luavm::Redirect("lua_gettable", on ? reinterpret_cast<void*>(&gmod_cost_gettable) : reinterpret_cast<void*>(&lua_gettable));
+    luavm::Redirect("lua_getfield", on ? reinterpret_cast<void*>(&gmod_cost_getfield) : reinterpret_cast<void*>(&lua_getfield));
+    luavm::Redirect("lua_rawget", on ? reinterpret_cast<void*>(&gmod_cost_rawget) : reinterpret_cast<void*>(&lua_rawget));
 }
 
 // Called from DllMain. False when the swap cannot go in for this process (why says it).
 extern "C" bool NewVmArm(void (*report)(bool ok, const char* why), char* why, size_t n)
 {
     luavm::g_pcallTo = reinterpret_cast<void*>(&NewVmPcall);
-    luavm::g_callTo = reinterpret_cast<void*>(&NewVmCall);
+    luacost::g_route = RouteForCost;
     return luavm::ArmOnLoad(report, why, n);
 }
 

@@ -49,7 +49,6 @@ inline HMODULE g_mod;
 inline bool g_on;
 inline uint8_t g_saved[Count][JumpLen];
 inline void* g_pcallTo;   // when set: lua_pcall's site goes here instead (the module's game-thread hook)
-inline void* g_callTo;    // the same for lua_call
 
 inline uint8_t* At(HMODULE m, uint32_t rva) { return reinterpret_cast<uint8_t*>(m) + rva; }
 
@@ -113,9 +112,7 @@ inline bool Install(HMODULE m, char* why, size_t n)
         uint8_t* p = At(m, Sites[i].rva);
         memcpy(g_saved[i], p, JumpLen);
         uint8_t jmp[JumpLen] = { 0xFF, 0x25, 0, 0, 0, 0 };
-        void* target = Sites[i].to;
-        if (g_pcallTo && !strcmp(Sites[i].name, "lua_pcall")) target = g_pcallTo;
-        if (g_callTo && !strcmp(Sites[i].name, "lua_call")) target = g_callTo;
+        void* target = g_pcallTo && !strcmp(Sites[i].name, "lua_pcall") ? g_pcallTo : Sites[i].to;
         auto to = reinterpret_cast<uint64_t>(target);
         memcpy(jmp + 6, &to, 8);
         if (!Write(p, jmp))
@@ -130,6 +127,22 @@ inline bool Install(HMODULE m, char* why, size_t n)
     g_on = true;
     snprintf(why, n, "%zu exports on LuaJIT 2.1", Count);
     return true;
+}
+
+// Sends an export of the swapped VM somewhere else. Only the address its jump reads changes, so
+// nothing has to be checked in the function itself.
+inline void Redirect(const char* name, void* to)
+{
+    if (!g_on) return;
+    for (const Site& s : Sites)
+    {
+        if (strcmp(s.name, name)) continue;
+        uint8_t* p = At(g_mod, s.rva) + 6;
+        DWORD old;
+        if (!VirtualProtect(p, 8, PAGE_EXECUTE_READWRITE, &old)) return;
+        *reinterpret_cast<void* volatile*>(p) = to;
+        VirtualProtect(p, 8, old, &old);
+    }
 }
 
 inline bool Remove(char* why, size_t n)
@@ -147,6 +160,7 @@ inline bool Remove(char* why, size_t n)
 // another copy of the module in this process.
 inline bool SwappedElsewhere(HMODULE m)
 {
+    if (g_on && m == g_mod) return false;
     auto p = Export(m, "lua_pcall");
     if (!p || p[0] != 0xFF || p[1] != 0x25) return false;
     auto to = *reinterpret_cast<uint8_t**>(p + 6);

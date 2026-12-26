@@ -319,7 +319,9 @@ LUA_API int lua_equal(lua_State *L, int idx1, int idx2)
       return (int)(uintptr_t)base;
     } else {
       L->top = base+2;
+      GMOD_COST_LUA(L, 1);
       lj_vm_call(L, base, 1+1);
+      GMOD_COST_INC();
       L->top -= 2+LJ_FR2;
       return tvistruecond(L->top+1+LJ_FR2);
     }
@@ -342,7 +344,9 @@ LUA_API int lua_lessthan(lua_State *L, int idx1, int idx2)
       return (int)(uintptr_t)base;
     } else {
       L->top = base+2;
+      GMOD_COST_LUA(L, 1);
       lj_vm_call(L, base, 1+1);
+      GMOD_COST_INC();
       L->top -= 2+LJ_FR2;
       return tvistruecond(L->top+1+LJ_FR2);
     }
@@ -781,7 +785,9 @@ LUA_API void lua_concat(lua_State *L, int n)
       }
       n -= (int)(L->top - (top - 2*LJ_FR2));
       L->top = top+2;
+      GMOD_COST_LUA(L, 1);
       lj_vm_call(L, top, 1+1);
+      GMOD_COST_INC();
       L->top -= 1+LJ_FR2;
       copyTV(L, L->top-1, L->top+LJ_FR2);
     } while (--n > 0);
@@ -800,13 +806,12 @@ LUA_API void lua_gettable(lua_State *L, int idx)
   cTValue *v = lj_meta_tget(L, t, L->top-1);
   if (v == NULL) {
     L->top += 2;
+    GMOD_COST_LUA(L, 1);
     lj_vm_call(L, L->top-2, 1+1);
+    GMOD_COST_INC();
     L->top -= 2+LJ_FR2;
     v = L->top+1+LJ_FR2;
   }
-#if LUAJIT_GMOD
-  GMOD_COST_FETCHED(L->top-1, v);
-#endif
   copyTV(L, L->top-1, v);
 }
 
@@ -818,30 +823,45 @@ LUA_API void lua_getfield(lua_State *L, int idx, const char *k)
   v = lj_meta_tget(L, t, &key);
   if (v == NULL) {
     L->top += 2;
+    GMOD_COST_LUA(L, 1);
     lj_vm_call(L, L->top-2, 1+1);
+    GMOD_COST_INC();
     L->top -= 2+LJ_FR2;
     v = L->top+1+LJ_FR2;
   }
-#if LUAJIT_GMOD
-  GMOD_COST_FETCHED(&key, v);
-#endif
   copyTV(L, L->top, v);
   incr_top(L);
 }
+
+#if LUAJIT_GMOD
+/* gthruster64: lua_getfield for gmod_cost_getfield, without a second call. */
+uint32_t gmod_getfield(lua_State *L, int idx, const char *k)
+{
+  cTValue *v, *t = index2adr_check(L, idx);
+  TValue key;
+  uint32_t sid;
+  setstrV(L, &key, lj_str_newz(L, k));
+  sid = strV(&key)->sid;
+  v = lj_meta_tget(L, t, &key);
+  if (v == NULL) {
+    L->top += 2;
+    GMOD_COST_LUA(L, 1);
+    lj_vm_call(L, L->top-2, 1+1);
+    GMOD_COST_INC();
+    L->top -= 2+LJ_FR2;
+    v = L->top+1+LJ_FR2;
+  }
+  copyTV(L, L->top, v);
+  incr_top(L);
+  return sid;
+}
+#endif
 
 LUA_API void lua_rawget(lua_State *L, int idx)
 {
   cTValue *t = index2adr(L, idx);
   lj_checkapi(tvistab(t), "stack slot %d is not a table", idx);
-#if LUAJIT_GMOD
-  {
-    cTValue *v = lj_tab_get(L, tabV(t), L->top-1);
-    GMOD_COST_FETCHED(L->top-1, v);
-    copyTV(L, L->top-1, v);
-  }
-#else
   copyTV(L, L->top-1, lj_tab_get(L, tabV(t), L->top-1));
-#endif
 }
 
 LUA_API void lua_rawgeti(lua_State *L, int idx, int n)
@@ -987,7 +1007,9 @@ LUA_API void lua_settable(lua_State *L, int idx)
     TValue *base = L->top;
     copyTV(L, base+2, base-3-2*LJ_FR2);
     L->top = base+3;
+    GMOD_COST_LUA(L, 1);
     lj_vm_call(L, base, 0+1);
+    GMOD_COST_INC();
     L->top -= 3+LJ_FR2;
   }
 }
@@ -1007,7 +1029,9 @@ LUA_API void lua_setfield(lua_State *L, int idx, const char *k)
     TValue *base = L->top;
     copyTV(L, base+2, base-3-2*LJ_FR2);
     L->top = base+3;
+    GMOD_COST_LUA(L, 1);
     lj_vm_call(L, base, 0+1);
+    GMOD_COST_INC();
     L->top -= 2+LJ_FR2;
   }
 }
@@ -1142,6 +1166,14 @@ LUA_API void lua_call(lua_State *L, int nargs, int nresults)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   lj_checkapi_slot(nargs+1);
+#if LUAJIT_GMOD
+  if (LJ_UNLIKELY(gmod_cost_on)) {  /* gthruster64 */
+    GMOD_COST_LUA(L, 1);
+    lj_vm_call(L, api_call_base(L, nargs), nresults+1);
+    GMOD_COST_INC();
+    return;
+  }
+#endif
   lj_vm_call(L, api_call_base(L, nargs), nresults+1);
 }
 
@@ -1160,10 +1192,56 @@ LUA_API int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc)
     cTValue *o = index2adr_stack(L, errfunc);
     ef = savestack(L, o);
   }
+#if LUAJIT_GMOD
+  if (LJ_UNLIKELY(gmod_cost_on)) {  /* gthruster64 */
+    GMOD_COST_LUA(L, 1);
+    status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1, ef);
+    GMOD_COST_INC();
+    if (status) hook_restore(g, oldh);
+    return status;
+  }
+#endif
   status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1, ef);
   if (status) hook_restore(g, oldh);
   return status;
 }
+
+#if LUAJIT_GMOD
+/* gthruster64: see lj_gmodapi.h. */
+int gmod_cost_pcall(lua_State *L, int nargs, int nresults, int errfunc)
+{
+  global_State *g = G(L);
+  uint8_t oldh = hook_save(g);
+  TValue *o = L->top - nargs - 1;
+  GmodCostSite *s;
+  uint32_t head;
+  int hit, status;
+  if (gmod_cost_entry || gmod_cost_ctl.pending) return -1;
+  s = gmod_cost_findsite(o, nargs, &hit);
+  if (!hit || --gmod_cost_fast.untiltimed == 0 || !gmod_cost_laid(g)) return -1;
+  head = gmod_cost_head;
+  gmod_cost_fast.cur = s;
+  gmod_cost_fast.slot = (char *)o - (char *)tvref(L->stack);
+  gmod_cost_entry = L;
+  gmod_cost_ctl.inlua = 1;
+  status = lj_vm_pcall(L, api_call_base(L, nargs), nresults+1,
+		       errfunc ? savestack(L, index2adr_stack(L, errfunc)) : 0);
+  GMOD_COST_INC();
+  if (status) hook_restore(g, oldh);
+  if (gmod_cost_fast.cur == s && gmod_cost_head == head && !gmod_cost_ctl.pending) {
+    gmod_cost_fast.cur = NULL;
+    gmod_cost_entry = NULL;
+    s->calls++;
+    if (!s->listed) {
+      s->listed = 1;
+      gmod_cost_fast.listed[gmod_cost_fast.nlisted++] = (uint32_t)(s - gmod_cost_sites);
+    }
+  } else {
+    gmod_cost_callended(head);
+  }
+  return status;
+}
+#endif
 
 static TValue *cpcall(lua_State *L, lua_CFunction func, void *ud)
 {
@@ -1189,6 +1267,7 @@ LUA_API int lua_cpcall(lua_State *L, lua_CFunction func, void *ud)
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   status = lj_vm_cpcall(L, func, ud, cpcall);
+  GMOD_COST_INC();
   if (status) hook_restore(g, oldh);
   return status;
 }
@@ -1200,7 +1279,9 @@ LUALIB_API int luaL_callmeta(lua_State *L, int idx, const char *field)
     if (LJ_FR2) setnilV(top++);
     copyTV(L, top++, index2adr(L, idx));
     L->top = top;
+    GMOD_COST_LUA(L, 1);
     lj_vm_call(L, top-1, 1+1);
+    GMOD_COST_INC();
     return 1;
   }
   return 0;
@@ -1256,10 +1337,15 @@ LUA_API int lua_yield(lua_State *L, int nresults)
 
 LUA_API int lua_resume(lua_State *L, int nargs)
 {
-  if (L->cframe == NULL && L->status <= LUA_YIELD)
-    return lj_vm_resume(L,
+  if (L->cframe == NULL && L->status <= LUA_YIELD) {
+    int status;
+    GMOD_COST_LUA(L, 0);
+    status = lj_vm_resume(L,
       L->status == LUA_OK ? api_call_base(L, nargs) : L->top - nargs,
       0, 0);
+    GMOD_COST_INC();
+    return status;
+  }
   L->top = L->base;
   setstrV(L, L->top, lj_err_str(L, LJ_ERR_COSUSP));
   incr_top(L);
@@ -1335,6 +1421,9 @@ LUA_API lua_Alloc lua_getallocf(lua_State *L, void **ud)
 {
   global_State *g = G(L);
   if (ud) *ud = g->allocd;
+#if LUAJIT_GMOD
+  if (g->gmod_cost) return gmod_cost_ownalloc(g);  /* gthruster64 */
+#endif
   return g->allocf;
 }
 
@@ -1342,6 +1431,9 @@ LUA_API void lua_setallocf(lua_State *L, lua_Alloc f, void *ud)
 {
   global_State *g = G(L);
   g->allocd = ud;
+#if LUAJIT_GMOD
+  if (g->gmod_cost) { gmod_cost_setalloc(g, f, ud); return; }  /* gthruster64 */
+#endif
   g->allocf = f;
 }
 

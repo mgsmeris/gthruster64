@@ -126,6 +126,14 @@ static LJ_NOINLINE StrHash hash_dense(uint64_t seed, StrHash h,
 
 #define LJ_STR_MAXCOLL		32
 
+#if LUAJIT_GMOD
+/* gthruster64: the ID a string with this text has, except after collisions. */
+uint32_t gmod_cost_sid(const char *name, size_t len)
+{
+  return hash_sparse(0, name, (MSize)len);
+}
+#endif
+
 /* gthruster64: the sparse hash has no seed, as in beta3 (stock lua_shared), since
 ** it is the string's ID too (lj_gmod.h). The dense hash, which takes over in
 ** chains that get too long, keeps the random one. */

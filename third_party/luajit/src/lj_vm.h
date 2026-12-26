@@ -55,6 +55,9 @@ LJ_ASMF int32_t lj_vm_tointg(double x);
 LJ_ASMF void lj_vm_record(void);
 LJ_ASMF void lj_vm_inshook(void);
 LJ_ASMF void lj_vm_rethook(void);
+LJ_ASMF void lj_vm_cost_enter(void);  /* gthruster64: lj_gmodcost.c. */
+LJ_ASMF void lj_vm_cost_leave(void);
+LJ_ASMF void lj_vm_cost_cfunc(void);
 LJ_ASMF void lj_vm_callhook(void);
 LJ_ASMF void lj_vm_profhook(void);
 LJ_ASMF void lj_vm_IITERN(void);

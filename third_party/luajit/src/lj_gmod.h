@@ -215,32 +215,83 @@ static LJ_AINLINE void gmod_gctime(lua_State *L, int phase, uint64_t ticks)
 
 /* -- Which Lua costs how much time (lj_gmodcost.c) ------------------------ */
 
-/* Where the interpreter polls. ENTER: a function was called, the time was its
-** caller's. LEAVE: the function at base is about to return, call on or enter
-** machine code. CRET: the C function at base returned. TRACE: machine code ended.
-** Must match vm_x64.dasc.
+/* Where the interpreter polls when a sample is due. ENTER: a function was called,
+** the time was its caller's. LEAVE: the function at base is about to return,
+** call on or enter machine code, or it is a C function that has returned.
+** WAIT: only until the user APC on its way has arrived. Must match vm_x64.dasc.
 */
 #define GMOD_COST_ENTER	0
 #define GMOD_COST_LEAVE	1
-#define GMOD_COST_TRACE	2
+#define GMOD_COST_WAIT	2
 struct GCtrace;
 extern int gmod_cost_on;
-extern int64_t gmod_cost_allocleft;
 LJ_FUNCA void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site);
-LJ_FUNC void gmod_cost_alloc(global_State *g);
-LJ_FUNC int gmod_cost_wrapf(lua_State *L, lua_CFunction f);
+LJ_FUNCA int gmod_cost_ccall(lua_State *L, lua_CFunction f);
+LJ_FUNC void gmod_cost_overlay(global_State *g, int plain);
+LJ_FUNC void gmod_cost_unlay(global_State *g);
+LJ_FUNC void *gmod_cost_allocf(void *ud, void *p, size_t osz, size_t nsz);
+LJ_FUNC lua_Alloc gmod_cost_ownalloc(global_State *g);
+LJ_FUNC void gmod_cost_setalloc(global_State *g, lua_Alloc f, void *ud);
 LJ_FUNC void gmod_cost_tracenew(global_State *g, const struct GCtrace *T);
 LJ_FUNC void gmod_cost_tracefree(global_State *g, const struct GCtrace *T);
 LJ_FUNC void gmod_cost_flush(global_State *g);
 LJ_FUNC void gmod_cost_close(global_State *g);
 LJ_FUNC void gmod_cost_abort(const GmodJitAbort *a);
-LJ_FUNC void gmod_cost_fetched(cTValue *key, cTValue *v);
 LJ_FUNC uint64_t gmod_cost_begin(void);
 LJ_FUNC void gmod_cost_end(lua_State *L, int what, uint64_t t0, int done);
-#define GMOD_COST_NEWMEM(g, size) \
-  if ((gmod_cost_allocleft -= (int64_t)(size)) < 0) gmod_cost_alloc((g))
-#define GMOD_COST_FETCHED(key, v) \
-  if (gmod_cost_on && tvisfunc((v))) gmod_cost_fetched((key), (v))
+/* lua_getfield; returns the sid of the name. */
+LJ_FUNC uint32_t gmod_getfield(lua_State *L, int idx, const char *k);
+/* Lua gave the thread back to the C code that called it. */
+#define GMOD_COST_INC() \
+  ((void)(LJ_UNLIKELY(gmod_cost_ctl.inlua) && (gmod_cost_leavelua(), 0)))
+LJ_FUNC void gmod_cost_leavelua(void);
+/* C code calls Lua. poll: L's topmost frame is that of the C function. */
+#define GMOD_COST_LUA(L, poll) \
+  ((void)(LJ_UNLIKELY(gmod_cost_on) && (gmod_cost_enterlua((L), (poll)), 0)))
+LJ_FUNC void gmod_cost_enterlua(lua_State *L, int poll);
+/* For gmod_cost_pcall (lj_api.c). */
+/* Recorded, and the C function target is laid: neither hooks nor a trace being recorded. */
+#define gmod_cost_laid(g)	((g)->gmod_cost && !((g)->dispatchmode & ~0x10))  /* DISPMODE_JIT. */
+LJ_FUNC void gmod_cost_callended(uint32_t head);
+/* What the engine calls the function for: an event by its string's number, or
+** the type of a GMod object.
+*/
+static LJ_AINLINE uint64_t gmod_cost_sitearg(cTValue *o, int nargs)
+{
+  if (nargs > 0) {
+    if (tvisstr(o+1)) {
+      if (nargs > 1 && tvistab(o+2)) return strV(o+1)->sid | (uint64_t)1 << 40;
+    } else if (tvisudata(o+1) && udataV(o+1)->len >= sizeof(void *)+1) {
+      return ((const uint8_t *)uddata(udataV(o+1)))[sizeof(void *)] | (uint64_t)2 << 40;
+    }
+  }
+  return 0;
+}
+static LJ_AINLINE int32_t gmod_cost_siteline(const GCfunc *fn)
+{
+  return isluafunc(fn) ? (int32_t)funcproto(fn)->firstline : 0;
+}
+static LJ_AINLINE int gmod_cost_issite(const GmodCostSite *s, cTValue *o, uint64_t arg)
+{
+  return s->fn == o->u64 && s->arg == arg && s->pc == mref(funcV(o)->c.pc, void) &&
+	 s->line == gmod_cost_siteline(funcV(o));
+}
+/* Two places for each; a new one takes the emptier. */
+static LJ_AINLINE GmodCostSite *gmod_cost_findsite(cTValue *o, int nargs, int *hit)
+{
+  uint64_t arg = gmod_cost_sitearg(o, nargs);
+  uint32_t i = (uint32_t)((((o->u64 >> 4) ^ arg) * U64x(9E3779B9,7F4A7C15)) >> 54);
+  GmodCostSite *s = &gmod_cost_sites[i], *t = &gmod_cost_sites[i^1];
+  *hit = 1;
+  if (LJ_LIKELY(gmod_cost_issite(s, o, arg))) return s;
+  if (gmod_cost_issite(t, o, arg)) return t;
+  *hit = 0;
+  return s->fn && (!t->fn || t->calls < s->calls) ? t : s;
+}
+/* The VM's own allocator, also while gmod_cost_allocf stands before it. */
+#define gmod_ownalloc(g) \
+  ((g)->allocf == lj_alloc_f || \
+   ((g)->gmod_cost && gmod_cost_ownalloc((g)) == lj_alloc_f))
 
 #endif
 #endif

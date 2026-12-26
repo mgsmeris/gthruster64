@@ -887,7 +887,7 @@ void lj_trace_ins(jit_State *J, const BCIns *pc)
   J->pt = isluafunc(J->fn) ? funcproto(J->fn) : NULL;
 #if LUAJIT_GMOD
   {
-    uint64_t t0 = gmod_cost_begin();
+    uint64_t t0 = gmod_cost_on ? gmod_cost_begin() : 0;
 #endif
   while (lj_vm_cpcall(J->L, NULL, (void *)J, trace_state) != 0)
     J->state = LJ_TRACE_ERR;
@@ -1055,10 +1055,6 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
   pc = exd.pc;
   cf = cframe_raw(L->cframe);
   setcframe_pc(cf, pc);
-#if LUAJIT_GMOD
-  if (gmod_cost_pending)
-    gmod_cost_poll(L, L->base, GMOD_COST_TRACE | (J->parent << 4));
-#endif
   if (exitcode) {
     return -exitcode;
   } else if (LJ_HASPROFILE && (G(L)->hookmask & HOOK_PROFILE)) {

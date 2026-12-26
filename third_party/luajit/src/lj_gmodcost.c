@@ -2,15 +2,19 @@
 ** gthruster64: which Lua costs how much time (lj_gmodapi.h, native/luacost.h).
 **
 ** A timer thread asks for a sample; it never looks at a Lua state. The game
-** thread takes the sample itself at the next poll. The interpreter polls where
-** the running function changes: at function headers, returns, tail calls and
-** after a C function, and at the start and end of machine code (vm_x64.dasc).
-** What passed since the last poll belongs to one function, so the time asked
-** for goes to the right one however long it ran.
+** thread takes the sample itself at the next poll, a place where the running
+** function changes: a function header, a return, a tail call, the start of
+** machine code, the end of a C function. What ran until there was one function,
+** so the time asked for goes to the right one however long it ran.
 **
-** Machine code has no polls. For it the timer notes the program counter, and
-** the poll at the end of the trace maps that to a snapshot, which names all
-** functions inlined at that place. Recording and compiling are not touched.
+** The polls are dispatch targets of their own (vm_x64.dasc, vm_cost_*). The
+** game thread puts them before the usual ones when a sample is due, and the
+** first poll takes them out. Only that of C functions stays while recording is
+** on; while it is off the interpreter has no trace of any.
+**
+** Machine code has no polls. For it the timer has the program counter noted,
+** and the next poll maps that to a snapshot, which names all functions inlined
+** at that place. Recording and compiling are not touched.
 **
 ** Everything here reads the state only: no value is made, no string interned,
 ** no stack slot written, no hook used.
@@ -36,6 +40,9 @@
 #include "lj_iropt.h"
 #include "lj_trace.h"
 #include "lj_dispatch.h"
+#include "lj_vm.h"
+#include "lj_alloc.h"
+#include "lj_ff.h"
 #include "lj_gmod.h"
 
 #define COST_FRAMES	128	/* Deeper stacks lose their oldest frames. */
@@ -44,22 +51,29 @@
 #define COST_ALLOCS	16
 
 int gmod_cost_on;
-volatile uint32_t gmod_cost_pending;
+GmodCostCtl gmod_cost_ctl;
 GmodCostTick gmod_cost_ticks[GMOD_COST_TICKS];
 volatile uint32_t gmod_cost_head;
 static uint32_t cost_tail;
 volatile uintptr_t gmod_cost_mclo = ~(uintptr_t)0, gmod_cost_mchi;
-int64_t gmod_cost_allocleft = INT64_MAX;
 
 static GmodCostHooks hooks;
 static uint32_t cost_tid;
-static lua_State *cost_entry;	/* The thread of the engine's innermost call. */
-
-/* -- Where the machine code of each trace is ------------------------------ */
+static uintptr_t cost_asmsize;	/* Of the interpreter. */
+lua_State *gmod_cost_entry;
+static uint64_t cost_allocated;
+static int64_t cost_allocleft;
 
 typedef struct CostTrace { uintptr_t lo; uint32_t size, no; } CostTrace;
-typedef struct CostMap {
+typedef struct CostState {	/* global_State.gmod_cost */
+  GmodCostCtl *ctl;		/* These two are known to vm_x64.dasc. */
+  ASMFunction next[GG_LEN_DDISP];  /* What the vm_cost_* targets go on to. */
   global_State *g;
+  int laid;			/* The targets are in the dispatch table. */
+  uint32_t polls;	/* polls_lay did its work. */
+  uint32_t inlua;	/* ctl.inlua before the table was changed. */
+  lua_Alloc allocf;		/* The state's own. */
+  void *allocd;
   uint32_t n;
   CostTrace t[COST_TRACES];	/* Highest address first: new code comes last. */
 } CostMap;
@@ -67,11 +81,101 @@ static CostMap cost_map[COST_STATES];
 
 static CostMap *map_get(global_State *g)
 {
-  int i;
-  for (i = 0; i < COST_STATES; i++)
-    if (cost_map[i].g == g) return &cost_map[i];
-  return NULL;
+  return (CostMap *)g->gmod_cost;
 }
+
+/* -- The dispatch targets that poll --------------------------------------- */
+
+static const struct { uint8_t op; ASMFunction f; } cost_targets[] = {
+  { BC_FUNCF, lj_vm_cost_enter }, { BC_IFUNCF, lj_vm_cost_enter },
+  { BC_JFUNCF, lj_vm_cost_enter }, { BC_FUNCV, lj_vm_cost_enter },
+  { BC_IFUNCV, lj_vm_cost_enter }, { BC_JFUNCV, lj_vm_cost_enter },
+  { BC_RETM, lj_vm_cost_leave }, { BC_RET, lj_vm_cost_leave },
+  { BC_RET0, lj_vm_cost_leave }, { BC_RET1, lj_vm_cost_leave },
+  { BC_CALLT, lj_vm_cost_leave }, { BC_CALLMT, lj_vm_cost_leave },
+  { BC_JFORI, lj_vm_cost_leave }, { BC_JFORL, lj_vm_cost_leave },
+  { BC_JITERL, lj_vm_cost_leave }, { BC_JLOOP, lj_vm_cost_leave }
+};
+#define COST_NTARGETS	(sizeof(cost_targets)/sizeof(cost_targets[0]))
+
+/* Lua begins to run, called by C. */
+void gmod_cost_enterlua(lua_State *L, int poll)
+{
+  const CostMap *m = map_get(G(L));
+  if (!m || !m->laid || __readgsdword(0x48) != cost_tid) return;
+  /* Samples of the C function that calls. */
+  if (gmod_cost_ctl.pending && poll) gmod_cost_poll(L, L->base, GMOD_COST_LEAVE);
+  gmod_cost_ctl.inlua = 1;
+}
+
+/* Back to C code, which may wait alertably: an APC on its way comes first. */
+void gmod_cost_leavelua(void)
+{
+  gmod_cost_ctl.inlua = 0;
+  while (gmod_cost_ctl.sending) _mm_pause();
+}
+
+/* The polls are in the dispatch table only from the moment a sample was noted
+** until the first of them takes it. An APC may come anywhere in these two.
+*/
+static void polls_lay(CostMap *m)
+{
+  ASMFunction *disp = G2GG(m->g)->dispatch;
+  uint32_t i;
+  if (m->polls || !m->laid) return;
+  for (i = 0; i < COST_NTARGETS; i++) {
+    ASMFunction f = disp[cost_targets[i].op];
+    if (f == cost_targets[i].f) continue;  /* By an APC, just now. */
+    m->next[cost_targets[i].op] = f;
+    disp[cost_targets[i].op] = cost_targets[i].f;
+  }
+  m->polls = 1;
+}
+
+static void polls_unlay(CostMap *m)
+{
+  ASMFunction *disp = G2GG(m->g)->dispatch;
+  uint32_t i;
+  if (!m->polls) return;
+  for (i = 0; i < COST_NTARGETS; i++)
+    disp[cost_targets[i].op] = m->next[cost_targets[i].op];
+  _ReadWriteBarrier();
+  m->polls = 0;
+}
+
+/* A sample was noted while Lua runs. By the game thread, also in an APC, or
+** while it is suspended. In C code the end of the C function takes the sample.
+*/
+void gmod_cost_ask(void)
+{
+  lua_State *L = gmod_cost_entry;
+  if (gmod_cost_ctl.inlua && L && map_get(G(L))) polls_lay(map_get(G(L)));
+}
+
+/* Before and after every change of the table. While a hook is set or a trace is
+** recorded the table is left alone: nothing polls, inlua stays 0, no APC comes.
+*/
+void gmod_cost_unlay(global_State *g)
+{
+  CostMap *m = map_get(g);
+  m->inlua = gmod_cost_ctl.inlua;
+  gmod_cost_leavelua();
+  polls_unlay(m);
+  if (m->laid) G2GG(g)->dispatch[BC_FUNCC] = m->next[BC_FUNCC];
+  m->laid = 0;
+}
+
+void gmod_cost_overlay(global_State *g, int plain)
+{
+  CostMap *m = map_get(g);
+  if (!plain) return;
+  m->next[BC_FUNCC] = G2GG(g)->dispatch[BC_FUNCC];
+  G2GG(g)->dispatch[BC_FUNCC] = lj_vm_cost_cfunc;
+  m->laid = 1;
+  gmod_cost_ctl.inlua = m->inlua;
+}
+
+/* -- Where the machine code of each trace is ------------------------------ */
 
 /* Number of traces that begin above the address. */
 static uint32_t map_above(const CostMap *m, uintptr_t addr)
@@ -135,25 +239,41 @@ int gmod_cost_attach(lua_State *L)
 {
   global_State *g = G(L);
   jit_State *J = G2J(g);
-  CostMap *m = map_get(g);
+  CostMap *m = NULL;
   MSize i;
-  if (m) return 1;
-  m = map_get(NULL);
+  if (map_get(g)) return 1;
+  for (i = 0; i < COST_STATES; i++)  /* Its old place, if it had one. */
+    if (!cost_map[i].g && (!m || cost_map[i].allocd == g->allocd)) m = &cost_map[i];
   if (!m) return 0;
+  m->ctl = &gmod_cost_ctl;
   m->g = g;
+  m->laid = m->polls = m->inlua = 0;
   m->n = 0;
   for (i = J->sizetrace; i > 1; i--)
     if (traceref(J, i-1)) map_add(m, traceref(J, i-1));
+  m->allocf = g->allocf;
+  m->allocd = g->allocd;
+  g->gmod_cost = m;
+  g->allocf = gmod_cost_allocf;
+  gmod_cost_overlay(g, !(g->dispatchmode & ~0x10));  /* DISPMODE_JIT. */
   return 1;
+}
+
+static void cost_detach(global_State *g)
+{
+  CostMap *m = map_get(g);
+  gmod_cost_unlay(g);
+  g->allocf = m->allocf;
+  g->gmod_cost = NULL;
+  m->g = NULL;
 }
 
 void gmod_cost_close(global_State *g)
 {
-  CostMap *m = map_get(g);
-  if (!m) return;
-  m->g = NULL;
-  cost_entry = NULL;
-  if (hooks.closed) hooks.closed(g);
+  if (!map_get(g)) return;
+  cost_detach(g);
+  gmod_cost_entry = NULL;
+  hooks.closed(g);
 }
 
 void gmod_cost_abort(const GmodJitAbort *a)
@@ -211,12 +331,37 @@ static int stack_walk(lua_State *L, cTValue *frame, GmodCostFrame *f, int n)
   return n;
 }
 
-/* The frames of L, then those of the thread that the engine called. */
+/* The thread that resumed L with coroutine.resume or a wrapped function, or
+** NULL when C did. Those two call vm_resume from the interpreter, so the C
+** frame above the coroutine's first one is that of the thread that resumes.
+*/
+static lua_State *thread_resumer(lua_State *L)
+{
+  const char *cf = (const char *)cframe_raw(L->cframe);
+  uintptr_t ret;
+  if (!cf) return NULL;
+  while (cframe_prev(cf)) cf = (const char *)cframe_raw(cframe_prev(cf));
+  ret = *(const uintptr_t *)(cf + CFRAME_SIZE - sizeof(uintptr_t));
+  if (ret - (uintptr_t)lj_vm_asm_begin >= cost_asmsize) return NULL;
+  return *(lua_State *const *)(cf + CFRAME_SIZE + CFRAME_OFS_L);
+}
+
+/* The frames of L, then those of the threads that wait for it, up to the one
+** that the engine called.
+*/
 static int stack_all(lua_State *L, cTValue *frame, GmodCostFrame *f)
 {
   int n = stack_walk(L, frame, f, 0);
-  if (L != cost_entry && cost_entry && G(cost_entry) == G(L))
-    n = stack_walk(cost_entry, cost_entry->base-1, f, n);
+  while (L != gmod_cost_entry && n < COST_FRAMES) {
+    lua_State *by = thread_resumer(L);
+    if (!by) {  /* Resumed by C: go on where the engine called. */
+      if (gmod_cost_entry && G(gmod_cost_entry) == G(L))
+	n = stack_walk(gmod_cost_entry, gmod_cost_entry->base-1, f, n);
+      break;
+    }
+    L = by;
+    n = stack_walk(L, L->base-1, f, n);
+  }
   return n;
 }
 
@@ -363,29 +508,24 @@ static void sample_trace(lua_State *L, GCtrace *T, uintptr_t addr, int nreal,
   sample_out(L, cost_inl, n+nreal-below, 1, ticks, bytes);
 }
 
-/* Called by the interpreter and at trace exits when a sample was asked for.
-** site: GMOD_COST_*, for a trace exit with the trace's number above it.
-*/
+/* Called by the vm_cost_* targets when a sample was asked for. site: GMOD_COST_*. */
 void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site)
 {
   global_State *g = G(L);
-  uint32_t head, i, traceno = site >> 4;
+  uint32_t head, i;
   uint64_t ticks = 0, bytes = 0;
   cTValue *frame = base-1;
   int nreal;
-  if (__readgsdword(0x48) != cost_tid) return;
-  gmod_cost_pending = 0;
-  _ReadWriteBarrier();
-  head = gmod_cost_head;
-  if (!gmod_cost_on || !map_get(g)) {
-    cost_tail = head;
-    cost_nalloc = 0;
+  if (site == GMOD_COST_WAIT) {
+    while (gmod_cost_ctl.sending) _mm_pause();
     return;
   }
-  if ((site & 15) == GMOD_COST_ENTER)
-    frame = frame_prev(frame);
-  else if ((site & 15) == GMOD_COST_TRACE && !traceno && g->vmstate > 0)
-    traceno = (uint32_t)g->vmstate;
+  if (__readgsdword(0x48) != cost_tid) return;
+  polls_unlay(map_get(g));  /* First: an APC may lay them again from here on. */
+  gmod_cost_ctl.pending = 0;
+  _ReadWriteBarrier();
+  head = gmod_cost_head;
+  if (site == GMOD_COST_ENTER) frame = frame_prev(frame);
   nreal = stack_all(L, frame, cost_real);
   if (head - cost_tail > GMOD_COST_TICKS) cost_tail = head - GMOD_COST_TICKS;
   for (; cost_tail != head; cost_tail++) {
@@ -394,13 +534,12 @@ void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site)
     uintptr_t at = t->pc;
     if (!t->weight) continue;
     T = map_find(g, at);
-    if (!T && traceno) {  /* In a C function of the VM, called by the trace. */
-      for (i = 0; i < GMOD_COST_RETS && !T; i++)
-	T = map_find(g, at = t->ret[i]);
-      if (!T && (T = traceref(G2J(g), traceno)) != NULL)
-	at = (uintptr_t)T->mcode;
-    }
+    for (i = 0; i < GMOD_COST_RETS && !T && t->ret[i]; i++)
+      T = map_find(g, at = t->ret[i]);  /* In C code of the VM that a trace called. */
     if (T) sample_trace(L, T, at, nreal, t->weight, 0);
+    else if (t->pc == GMOD_COST_LEFT && nreal && !cost_real[0].func &&
+	     ((const GCproto *)cost_real[0].id)->trace)
+      sample_out(L, cost_real, nreal, 1, t->weight, 0);
     else ticks += t->weight;
   }
   for (i = 0; i < cost_nalloc; i++) {
@@ -416,18 +555,15 @@ void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site)
 /* The allocation budget is used up: the function that did it is noted at the
 ** next poll, for machine code with its address.
 */
-void gmod_cost_alloc(global_State *g)
+static LJ_NOINLINE void cost_alloc(global_State *g)
 {
-  uint64_t bytes;
+  uint64_t bytes = (uint64_t)(cost_allocstep - cost_allocleft);
   CostAlloc *a;
-  if (!gmod_cost_on) { gmod_cost_allocleft = INT64_MAX; return; }
-  bytes = (uint64_t)(cost_allocstep - gmod_cost_allocleft);
   /* A period that varies cannot fall in step with a loop. */
   cost_rand ^= cost_rand << 13; cost_rand ^= cost_rand >> 17;
   cost_rand ^= cost_rand << 5;
   cost_allocstep = GMOD_COST_ALLOC/2 + (cost_rand & (GMOD_COST_ALLOC-1));
-  gmod_cost_allocleft = cost_allocstep;
-  if (__readgsdword(0x48) != cost_tid) return;
+  cost_allocleft = cost_allocstep;
   if (cost_nalloc == COST_ALLOCS) {
     cost_allocs[COST_ALLOCS-1].bytes += bytes;
     return;
@@ -442,8 +578,49 @@ void gmod_cost_alloc(global_State *g)
     for (i = 0; i < GMOD_COST_SCAN && sp < end; i++, sp++)
       if (map_find(g, *sp)) { a->pc = *sp; break; }
   }
-  gmod_cost_pending = 1;
+  gmod_cost_ctl.pending = 1;
+  gmod_cost_ask();
 }
+
+/* Samples of a call that ended before a poll could take them. */
+uint64_t gmod_cost_take(void)
+{
+  uint64_t ticks = 0;
+  uint32_t head;
+  gmod_cost_ctl.pending = 0;
+  _ReadWriteBarrier();
+  head = gmod_cost_head;
+  if (head - cost_tail > GMOD_COST_TICKS) cost_tail = head - GMOD_COST_TICKS;
+  for (; cost_tail != head; cost_tail++)
+    ticks += gmod_cost_ticks[cost_tail % GMOD_COST_TICKS].weight;
+  return ticks;
+}
+
+/* In place of the state's allocator. The collector's worker thread also frees
+** through it, but asks for nothing; it may still be in here when the state has
+** its own allocator back, so allocd and allocf stay in the map.
+*/
+void *gmod_cost_allocf(void *ud, void *p, size_t osz, size_t nsz)
+{
+  CostMap *m = cost_map;
+  while (m->allocd != ud) m++;
+  if (nsz > osz && __readgsdword(0x48) == cost_tid) {
+    cost_allocated += nsz - osz;
+    if ((cost_allocleft -= (int64_t)(nsz - osz)) < 0 && m->g)
+      cost_alloc(m->g);
+  }
+  return m->allocf(ud, p, osz, nsz);
+}
+
+lua_Alloc gmod_cost_ownalloc(global_State *g) { return map_get(g)->allocf; }
+
+void gmod_cost_setalloc(global_State *g, lua_Alloc f, void *ud)
+{
+  map_get(g)->allocf = f;
+  map_get(g)->allocd = g->allocd = ud;
+}
+
+uint64_t gmod_cost_allocated(void) { return cost_allocated; }
 
 /* -- Exact times ---------------------------------------------------------- */
 
@@ -467,45 +644,110 @@ void gmod_cost_end(lua_State *L, int what, uint64_t t0, int done)
   if (gmod_cost_on) hooks.span(G(L), what, t, done);
 }
 
-/* Instead of a C function whose calls are counted (BC_FUNCCW). */
-int gmod_cost_wrapf(lua_State *L, lua_CFunction f)
+/* Calls a C function whose calls are counted. */
+int gmod_cost_ccall(lua_State *L, lua_CFunction f)
 {
-  uint64_t t0 = gmod_cost_begin();
+  uint64_t t0 = __rdtsc();
   int n = f(L);
-  if (t0 && gmod_cost_on && !hooks.ccall(G(L), f, __rdtsc() - t0)) {
-    GCfunc *fn = curr_func(L);
-    if (iscfunc(fn) && fn->c.f == f) setmref(fn->c.pc, &G(L)->bc_cfunc_ext);
-  }
+  if (gmod_cost_on && __readgsdword(0x48) == cost_tid &&
+      !hooks.ccall(G(L), f, __rdtsc() - t0))
+    gmod_cost_ctl.counted[((uint32_t)(uintptr_t)f >> 4) & (GMOD_COST_COUNTED-1)] = NULL;
   return n;
 }
 
-/* Only called for the innermost frame of a sample, whose function is alive. */
-int gmod_cost_count(lua_State *L, const void *func)
+/* 0: another function has its slot. */
+int gmod_cost_count(lua_CFunction f)
 {
-  global_State *g = G(L);
-  GCfunc *fn = (GCfunc *)func;
-  if (mref(fn->c.pc, BCIns) == &g->bc_cfunc_timed) return 1;
-  if (mref(fn->c.pc, BCIns) != &g->bc_cfunc_ext || g->wrapf != (lua_CFunction)gmod_cost_wrapf ||
-      bc_op(g->bc_cfunc_ext) != BC_FUNCC) return 0;
-  setmref(fn->c.pc, &g->bc_cfunc_timed);
+  lua_CFunction *slot =
+    &gmod_cost_ctl.counted[((uint32_t)(uintptr_t)f >> 4) & (GMOD_COST_COUNTED-1)];
+  if (*slot && *slot != f) return 0;
+  *slot = f;
   return 1;
 }
 
 /* -- The engine's calls --------------------------------------------------- */
 
-/* Functions the engine fetched by name, newest at cost_keyat-1. */
-#define COST_KEYS	8
-static struct { const GCfunc *fn; char key[GMOD_COST_KEY]; } cost_keys[COST_KEYS];
-static uint32_t cost_keyat;
+/* The functions the engine fetched last, and the number of the name. */
+#define COST_FETCHED	4
+static struct { uint64_t fn; uint32_t sid; } cost_fetched[COST_FETCHED];
+static uint32_t cost_nfetched;
 
-void gmod_cost_fetched(cTValue *key, cTValue *v)
+static LJ_AINLINE void fetched(lua_State *L, uint32_t sid)
 {
-  uint32_t i = cost_keyat % COST_KEYS;
-  if (__readgsdword(0x48) != cost_tid || !tvisstr(key) ||
-      strV(key)->len >= GMOD_COST_KEY) return;
-  cost_keys[i].fn = funcV(v);
-  memcpy(cost_keys[i].key, strVdata(key), strV(key)->len+1);
-  cost_keyat++;
+  cTValue *o = L->top-1;
+  if (tvisfunc(o)) {
+    uint32_t i = cost_nfetched++ & (COST_FETCHED-1);
+    cost_fetched[i].fn = o->u64;
+    cost_fetched[i].sid = sid;
+  }
+}
+
+void gmod_cost_gettable(lua_State *L, int idx)
+{
+  uint32_t sid = tvisstr(L->top-1) ? strV(L->top-1)->sid : 0;
+  lua_gettable(L, idx);
+  if (sid) fetched(L, sid);
+}
+
+void gmod_cost_rawget(lua_State *L, int idx)
+{
+  uint32_t sid = tvisstr(L->top-1) ? strV(L->top-1)->sid : 0;
+  lua_rawget(L, idx);
+  if (sid) fetched(L, sid);
+}
+
+void gmod_cost_getfield(lua_State *L, int idx, const char *k)
+{
+  fetched(L, gmod_getfield(L, idx, k));
+}
+
+__declspec(align(64)) GmodCostSite gmod_cost_sites[GMOD_COST_SITES];
+GmodCostFast gmod_cost_fast;
+
+GmodCostSite *gmod_cost_site(lua_State *L, int nargs, int *hit)
+{
+  return gmod_cost_findsite(L->top - nargs - 1, nargs, hit);
+}
+
+void gmod_cost_callended(uint32_t head) { hooks.ended(head); }
+
+void gmod_cost_siteset(GmodCostSite *s, lua_State *L, int nargs)
+{
+  cTValue *o = L->top - nargs - 1;
+  s->fn = o->u64;
+  s->arg = gmod_cost_sitearg(o, nargs);
+  s->pc = mref(funcV(o)->c.pc, void);
+  s->line = gmod_cost_siteline(funcV(o));
+  s->sid = isluafunc(funcV(o)) ? proto_chunkname(funcproto(funcV(o)))->sid : 0;
+}
+
+int gmod_cost_callid(lua_State *L, int nargs, GmodCostId *c)
+{
+  cTValue *o = L->top - nargs - 1;
+  const GCfunc *fn;
+  if (!tvisfunc(o)) return 0;
+  fn = funcV(o);
+  c->slot = (char *)o - (char *)tvref(L->stack);
+  if (isluafunc(fn)) {
+    GCproto *pt = funcproto(fn);
+    c->sid = proto_chunkname(pt)->sid;
+    c->line = (int32_t)pt->firstline;
+    c->cfunc = NULL;
+  } else {
+    c->sid = 0;
+    c->line = 0;
+    c->cfunc = (const void *)(uintptr_t)fn->c.f;
+  }
+  c->event = 0;
+  c->udtype = -1;
+  if (nargs > 0) {
+    if (tvisstr(o+1)) {
+      if (nargs > 1 && tvistab(o+2)) c->event = strV(o+1)->sid;
+    } else if (tvisudata(o+1) && udataV(o+1)->len >= sizeof(void *)+1) {
+      c->udtype = ((const uint8_t *)uddata(udataV(o+1)))[sizeof(void *)];
+    }
+  }
+  return 1;
 }
 
 /* Describes the function that lua_pcall is about to call. */
@@ -514,26 +756,11 @@ void gmod_cost_call(lua_State *L, int nargs, GmodCostCall *c)
   cTValue *o = L->top - nargs - 1;
   uint32_t i;
   memset(c, 0, sizeof(*c));
-  c->slot = (char *)o - (char *)tvref(L->stack);
-  c->udtype = -1;
-  cost_entry = L;
   if (!tvisfunc(o) || !frame_fn(&c->fn, funcV(o))) return;
-  for (i = 1; i <= COST_KEYS; i++)
-    if (cost_keys[(cost_keyat-i) % COST_KEYS].fn == funcV(o)) {
-      memcpy(c->key, cost_keys[(cost_keyat-i) % COST_KEYS].key, GMOD_COST_KEY);
-      break;
-    }
-  if (nargs > 0) {
-    if (tvisstr(o+1)) frame_str(&c->fn, strV(o+1));
-    else if (tvisudata(o+1) && udataV(o+1)->len >= sizeof(void *)+1)
-      c->udtype = ((const uint8_t *)uddata(udataV(o+1)))[sizeof(void *)];
-  }
-  c->arg2table = nargs > 1 && tvistab(o+2);
-}
-
-void gmod_cost_setentry(lua_State *L)
-{
-  cost_entry = L;
+  for (i = 0; i < COST_FETCHED && !c->keysid; i++)
+    if (cost_fetched[(cost_nfetched-1-i) & (COST_FETCHED-1)].fn == o->u64)
+      c->keysid = cost_fetched[(cost_nfetched-1-i) & (COST_FETCHED-1)].sid;
+  if (nargs > 0 && tvisstr(o+1)) frame_str(&c->fn, strV(o+1));
 }
 
 void *gmod_cost_state(lua_State *L) { return G(L); }
@@ -608,12 +835,22 @@ void gmod_cost_names(lua_State *L, GmodCostNameFn fn, void *ctx)
 
 void gmod_cost_start(const GmodCostHooks *h)
 {
+  uint32_t i;
   hooks = *h;
   cost_tid = __readgsdword(0x48);
   cost_tail = gmod_cost_head;
   cost_nalloc = 0;
-  cost_entry = NULL;
-  cost_allocstep = gmod_cost_allocleft = GMOD_COST_ALLOC;
+  cost_allocstep = cost_allocleft = GMOD_COST_ALLOC;
+  cost_allocated = 0;
+  cost_asmsize = 0;
+  for (i = 0; i < BC__MAX+GG_NUM_ASMFF; i++)
+    if (lj_bc_ofs[i] > cost_asmsize) cost_asmsize = lj_bc_ofs[i];
+  gmod_cost_entry = NULL;
+  memset(&gmod_cost_ctl, 0, sizeof(gmod_cost_ctl));
+  memset(cost_fetched, 0, sizeof(cost_fetched));
+  memset(gmod_cost_sites, 0, sizeof(gmod_cost_sites));
+  memset(&gmod_cost_fast, 0, sizeof(gmod_cost_fast));
+  gmod_cost_fast.untiltimed = 1;
   gmod_cost_on = 1;
 }
 
@@ -621,10 +858,10 @@ void gmod_cost_start(const GmodCostHooks *h)
 void gmod_cost_stop(void)
 {
   int i;
+  while (gmod_cost_ctl.sending) _mm_pause();  /* The last APC. */
   gmod_cost_on = 0;
-  gmod_cost_pending = 0;
-  gmod_cost_allocleft = INT64_MAX;
-  for (i = 0; i < COST_STATES; i++) cost_map[i].g = NULL;
+  for (i = 0; i < COST_STATES; i++)
+    if (cost_map[i].g) cost_detach(cost_map[i].g);
 }
 
 #endif

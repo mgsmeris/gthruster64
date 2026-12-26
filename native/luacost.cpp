@@ -1,15 +1,16 @@
 // The tables and the timer of luacost.h. Everything but the timer thread runs on the game thread.
 #define NOMINMAX
 #include "luacost.h"
+#include "luacost_names.h"
 #include "luavm.h"
 #include "obj/luajit/src/lj_gmodapi.h"
 #include <intrin.h>
 #include <algorithm>
-#include <atomic>
 
 namespace luacost
 {
 bool g_on;
+void (*g_route)(bool on);
 
 namespace
 {
@@ -50,47 +51,42 @@ const char* Intern(const char* p, size_t n)
     }
 }
 
-// Addons put SteamIDs into names of events and of code they run: "STEAM_0:1:234", "[U:1:469]", 17 digits.
-bool HoldsSteamId(const char* p, uint32_t n)
-{
-    uint32_t digits = 0;
-    for (uint32_t i = 0; i < n; i++)
-    {
-        digits = p[i] >= '0' && p[i] <= '9' ? digits + 1 : 0;
-        if (digits == 17 || (n - i >= 6 && !_strnicmp(p + i, "STEAM_", 6)) || (n - i >= 3 && !_strnicmp(p + i, "U:1", 3))) return true;
-    }
-    return false;
-}
-
+// Code from a file is named by its path. Other names of code are not kept: RunString takes any text
+// for one, and addons put players' names there.
 const char* InternChunk(const GmodCostFrame& f)
 {
-    if (!f.chunk) return g_text;
-    // without a mark the chunk name is the code itself
-    if (f.chunklen && (f.chunk[0] == '@' || f.chunk[0] == '=') && !HoldsSteamId(f.chunk, f.chunklen)) return Intern(f.chunk, f.chunklen);
-    constexpr char fromText[] = "[code from a string]";
-    return Intern(fromText, sizeof fromText - 1);
-}
-
-// A name of an event or a message; anything that does not look like one is not kept.
-const char* InternName(const char* p, uint32_t n)
-{
-    constexpr char unknown[] = "?";
-    bool fits = p && n && n <= 96;
-    for (uint32_t i = 0; fits && i < n; i++) fits = static_cast<unsigned char>(p[i]) >= ' ' && static_cast<unsigned char>(p[i]) < 127;
-    return fits && !HoldsSteamId(p, n) ? Intern(p, n) : Intern(unknown, 1);
+    constexpr char fromText[] = "[code from a string]", end[] = ".lua";
+    constexpr uint32_t endLength = sizeof end - 1;
+    const bool isPath = f.chunk && f.chunklen > endLength && f.chunk[0] == '@' && !memcmp(f.chunk + f.chunklen - endLength, end, endLength);
+    return isPath ? Intern(f.chunk, f.chunklen) : Intern(fromText, sizeof fromText - 1);
 }
 
 // ---- rows --------------------------------------------------------------------------------
-struct Cost
+struct alignas(64) Cost              // one cache line: a call adds to one of these and nothing else
 {
     uint64_t calls, inclusive, exclusive, worst, interpreted, bytes;   // times in TSC ticks
     uint32_t samples;
+    uint32_t touched;                // 1: in this frame
+    uint32_t unused[2];
+
+    void Add(const Cost& c)
+    {
+        calls += c.calls;
+        inclusive += c.inclusive;
+        exclusive += c.exclusive;
+        worst = std::max(worst, c.worst);
+        interpreted += c.interpreted;
+        bytes += c.bytes;
+        samples += c.samples;
+    }
 };
+static_assert(sizeof(Cost) == 64);
 
 struct RowKey
 {
     uint64_t kindRealmLine, what;    // what: string numbers of the VM or an address
-    bool operator==(const RowKey&) const = default;
+    // whole words, as they were written: a wider load would wait for the stores
+    bool operator==(const RowKey& o) const { return ((kindRealmLine ^ o.kindRealmLine) | (what ^ o.what)) == 0; }
 };
 
 enum class Counting : uint8_t { No, Trial, Yes, TooCheap };
@@ -107,16 +103,22 @@ struct RowData
     Counting counting;               // CFunction only
     bool unnamed;                    // CFunction: gets its name at the end of the frame
     uint32_t mark;                   // the last sample that counted it
-    uint32_t frameNo[2];
-    Cost total, frame[2];            // frame[g_side] is the one that runs, the other the one that ended
+    uint64_t trialTicks;             // Counting::Trial
 };
 
 constexpr uint32_t RowSlots = 16384, NoRow = ~0u;
 RowData g_rows[MaxRows];
 uint32_t g_rowCount;
-uint32_t g_rowSlot[RowSlots];        // row + 1
-uint32_t g_frameNo = 1, g_side;
-uint32_t g_touched[2][MaxRows], g_touchedCount[2];
+// next: row + 1, 0 = free. usual: ticks of a call when only some are timed, else 0.
+// timed: calls since then. longOnes: grows with every longer call, shrinks with every short one.
+struct RowSlot { RowKey key; uint32_t next, timed, usual, longOnes; };
+static_assert(sizeof(RowSlot) == 32);
+alignas(64) RowSlot g_rowSlot[RowSlots];
+Cost g_now[MaxRows], g_total[MaxRows];           // of the frame that runs; of all frames that ended
+struct FrameRow { Cost cost; uint32_t row, unused[15]; };
+FrameRow g_last[MaxRows];                        // the frame that ended last
+uint32_t g_touched[MaxRows], g_touchedCount, g_lastCount;
+uint32_t g_frames;
 uint32_t g_unnamed;
 uint32_t g_generation;
 uint32_t g_mark;
@@ -126,61 +128,111 @@ RowKey KeyOf(Realm realm, Kind kind, int32_t line, uint64_t what)
     return { static_cast<uint64_t>(kind) | static_cast<uint64_t>(realm) << 8 | static_cast<uint64_t>(static_cast<uint32_t>(line)) << 32, what };
 }
 
-uint32_t& SlotOf(const RowKey& key)
+RowSlot& SlotOf(const RowKey& key)
 {
-    uint64_t h = (key.kindRealmLine * 0x9E3779B97F4A7C15ull ^ key.what) * 0xD6E8FEB86659FD93ull;
+    const uint64_t h = (key.kindRealmLine * 0x9E3779B97F4A7C15ull ^ key.what) * 0xD6E8FEB86659FD93ull;
     for (uint32_t i = static_cast<uint32_t>(h >> 48);; i++)
     {
-        uint32_t& slot = g_rowSlot[i % RowSlots];
-        if (!slot || g_rows[slot - 1].key == key) return slot;
+        RowSlot& slot = g_rowSlot[i % RowSlots];
+        if (!slot.next || slot.key == key) return slot;
     }
+}
+
+uint32_t KnownRow(const RowKey& key)
+{
+    const uint32_t next = SlotOf(key).next;
+    return next ? next - 1 : NoRow;
 }
 
 // The row of a key. A new one is made with name and source from the caller; NoRow when the table is full.
 template <class Describe> uint32_t FindRow(const RowKey& key, Describe describe)
 {
-    uint32_t& slot = SlotOf(key);
-    if (slot) return slot - 1;
+    RowSlot& slot = SlotOf(key);
+    if (slot.next) return slot.next - 1;
     if (g_rowCount == MaxRows) return NoRow;
     RowData& r = g_rows[g_rowCount];
     r = {};
+    g_now[g_rowCount] = {};
+    g_total[g_rowCount] = {};
     r.key = key;
     r.kind = static_cast<Kind>(key.kindRealmLine & 0xFF);
     r.realm = static_cast<Realm>(key.kindRealmLine >> 8 & 0xFF);
     r.line = static_cast<int32_t>(key.kindRealmLine >> 32);
     r.name = r.source = g_text;
     describe(r);
-    slot = ++g_rowCount;
-    return slot - 1;
-}
-
-Cost& FrameCost(uint32_t row)
-{
-    RowData& r = g_rows[row];
-    Cost& c = r.frame[g_side];
-    if (r.frameNo[g_side] != g_frameNo)
-    {
-        r.frameNo[g_side] = g_frameNo;
-        c = {};
-        g_touched[g_side][g_touchedCount[g_side]++] = row;
-    }
-    return c;
+    slot.key = key;
+    slot.next = ++g_rowCount;
+    return g_rowCount - 1;
 }
 
 template <class Add> void Charge(uint32_t row, Add add)
 {
     if (row == NoRow) return;
-    add(g_rows[row].total);
-    add(FrameCost(row));
+    Cost& c = g_now[row];
+    if (!c.touched)
+    {
+        c.touched = 1;
+        g_touched[g_touchedCount++] = row;
+    }
+    add(c);
 }
+
+// ---- names that may be kept --------------------------------------------------------------
+// Addons put players' names and SteamIDs into names of events and messages. One is kept only when
+// the engine itself has it (luacost_names.h), or after it was seen in more than 20 of the engine's
+// calls and for more than a second. The time of the others is in one row for each kind.
+constexpr uint32_t NameSlotsSeen = 8192, NameCallsNeeded = 20;
+constexpr uint64_t NameMsNeeded = 1000;
+struct NameSeen { uint32_t sid; Realm realm; uint32_t calls, lastCall; uint64_t firstMs; };
+NameSeen g_namesSeen[NameSlotsSeen];
+uint32_t g_namesSeenCount;
+uint32_t g_callNo;                   // of the engine's calls that are not inside another
+constexpr uint32_t OtherNamesSid = ~0u;
+constexpr char OtherNames[] = "other names";
+
+bool MayKeep(Realm realm, uint32_t sid, const char* name, uint32_t length)
+{
+    if (!name || !length || length > 96) return false;
+    if (IsEngineName({ name, length })) return true;
+    if (g_namesSeenCount > NameSlotsSeen / 4 * 3)
+    {
+        memset(g_namesSeen, 0, sizeof g_namesSeen);
+        g_namesSeenCount = 0;
+    }
+    for (uint32_t i = sid * 0x9E3779B1u >> 19;; i++)
+    {
+        NameSeen& n = g_namesSeen[i % NameSlotsSeen];
+        if (n.calls && (n.sid != sid || n.realm != realm)) continue;
+        const uint64_t now = GetTickCount64();
+        if (!n.calls)
+        {
+            n = { sid, realm, 1, g_callNo, now };
+            g_namesSeenCount++;
+            return false;
+        }
+        if (n.lastCall != g_callNo)
+        {
+            n.lastCall = g_callNo;
+            n.calls++;
+        }
+        return n.calls > NameCallsNeeded && now - n.firstMs > NameMsNeeded;
+    }
+}
+
+void ClearSites();
+void TakeOver();
 
 void ClearRows()
 {
+    TakeOver();
     memset(g_rowSlot, 0, sizeof g_rowSlot);
+    memset(g_namesSeen, 0, sizeof g_namesSeen);
+    g_namesSeenCount = 0;
     g_rowCount = 0;
-    g_touchedCount[0] = g_touchedCount[1] = 0;
+    g_touchedCount = g_lastCount = 0;
     g_unnamed = 0;
     g_generation++;
+    ClearSites();
 }
 
 // ---- states ------------------------------------------------------------------------------
@@ -210,11 +262,11 @@ struct State
 State g_states[Realms];
 StateOfRealm g_stateOf = StateOfInterface;
 
-void AddHookCall(State& s, const GmodCostFrame& f)
+void AddHookCall(State& s, uint32_t sid, int32_t line)
 {
-    if (f.func || !f.sid) return;
-    for (const FunctionId& id : s.hookCall) if (id.Is(f)) return;
-    s.hookCall[s.hookCalls++ % _countof(s.hookCall)] = { f.sid, f.line };
+    if (!sid) return;
+    for (const FunctionId& id : s.hookCall) if (id.sid == sid && id.line == line) return;
+    s.hookCall[s.hookCalls++ % _countof(s.hookCall)] = { sid, line };
 }
 
 bool IsHookCall(const State& s, const GmodCostFrame& f)
@@ -227,7 +279,7 @@ bool IsHookCall(const State& s, const GmodCostFrame& f)
 void FindLibraryFunctions(lua_State* L, State& s)
 {
     GmodCostFrame f;
-    if (gmod_cost_global(L, "hook", "Call", &f)) AddHookCall(s, f);
+    if (gmod_cost_global(L, "hook", "Call", &f) && !f.func) AddHookCall(s, f.sid, f.line);
     if (gmod_cost_global(L, "net", "Incoming", &f) && !f.func) s.netIncoming = { f.sid, f.line };
     if (gmod_cost_global(L, nullptr, "IsValid", &f) && !f.func) s.isValid = { f.sid, f.line };
 }
@@ -330,9 +382,13 @@ uint32_t FileRow(Realm realm, const GmodCostFrame& f)
 // A handler or a receiver: the function and the event or message it was called for.
 uint32_t CalledForRow(Realm realm, Kind kind, const GmodCostFrame& f, uint32_t nameSid, const char* name, uint32_t nameLen)
 {
-    return FindRow(KeyOf(realm, kind, f.line, f.sid | static_cast<uint64_t>(nameSid) << 32), [&](RowData& r)
+    const auto keyFor = [&](uint32_t sid) { return KeyOf(realm, kind, f.line, f.sid | static_cast<uint64_t>(sid) << 32); };
+    const uint32_t row = KnownRow(keyFor(nameSid));
+    if (row != NoRow) return row;
+    const bool keep = MayKeep(realm, nameSid, name, nameLen);
+    return FindRow(keyFor(keep ? nameSid : OtherNamesSid), [&](RowData& r)
     {
-        r.name = InternName(name, nameLen);
+        r.name = keep ? Intern(name, nameLen) : Intern(OtherNames, sizeof OtherNames - 1);
         r.source = InternChunk(f);
     });
 }
@@ -341,19 +397,22 @@ uint32_t CalledForRow(Realm realm, Kind kind, const GmodCostFrame& f, uint32_t n
 struct Entry
 {
     lua_State* L;
-    ptrdiff_t slot;                  // of the called function in L's stack
-    uint64_t start, nested;          // nested: time of the calls made during this one
+    uint64_t start, nested;          // start 0: not timed. nested: time of the calls made during this one
+    RowSlot* timing;                 // of the row
+    GmodCostId id;
     uint32_t row, generation;
     uint32_t eventSid;               // Hook: the event, else 0
+    uint32_t head;                   // gmod_cost_head at the start of a call that is not timed
 };
 constexpr uint32_t MaxDepth = 64;
 Entry g_entries[MaxDepth];
-std::atomic<uint32_t> g_depth;       // read by the timer thread
+uint32_t g_depth;
 
 constexpr uint32_t CountFromSamples = 4;   // a C function with so many samples has its calls counted
 
 void OnSample(const GmodCostSample* s)
 {
+    TakeOver();
     Realm realm = RealmOf(s->g);
     if (realm == Realm::Count) return;
     const State& state = Of(realm);
@@ -379,7 +438,7 @@ void OnSample(const GmodCostSample* s)
     if (f[0].func && leaf != NoRow)
     {
         RowData& r = g_rows[leaf];
-        if (r.counting == Counting::No && r.total.samples >= CountFromSamples && gmod_cost_count(s->L, f[0].func)) r.counting = Counting::Trial;
+        if (r.counting == Counting::No && g_total[leaf].samples + g_now[leaf].samples >= CountFromSamples && gmod_cost_count(reinterpret_cast<lua_CFunction>(r.key.what))) r.counting = Counting::Trial;
     }
 
     bool luaSeen = false, handlerSeen = false, messageSeen = false;
@@ -404,12 +463,13 @@ void OnSample(const GmodCostSample* s)
         else if (f[i].base && !IsHookCall(state, f[i]))
         {
             // the hook library ends with a tail call of the gamemode's function, which then has its place
-            for (uint32_t d = g_depth.load(std::memory_order_relaxed); d-- > 0;)
+            for (uint32_t d = g_depth; d-- > 0;)
             {
                 const Entry& e = g_entries[d];
-                if (!e.eventSid || e.L != f[i].L || e.slot != f[i].slot || e.generation != g_generation || e.row == NoRow) continue;
-                const char* event = g_rows[e.row].name;
-                handler = CalledForRow(realm, Kind::Handler, f[i], e.eventSid, event, static_cast<uint32_t>(strlen(event)));
+                if (!e.eventSid || e.L != f[i].L || e.id.slot != f[i].slot || e.generation != g_generation || e.row == NoRow) continue;
+                const RowData& hook = g_rows[e.row];
+                const char* event = hook.key.what == OtherNamesSid ? nullptr : hook.name;
+                handler = CalledForRow(realm, Kind::Handler, f[i], e.eventSid, event, event ? static_cast<uint32_t>(strlen(event)) : 0);
                 break;
             }
         }
@@ -461,19 +521,16 @@ int OnCountedCall(void* vm, lua_CFunction f, uint64_t ticks)
 {
     constexpr uint64_t trialCalls = 256;
     const Realm realm = RealmOf(vm);
-    if (realm == Realm::Count) return 0;
-    const uint32_t slot = SlotOf(KeyOf(realm, Kind::CFunction, 0, reinterpret_cast<uint64_t>(f)));
-    if (!slot) return 0;             // recording began again
-    RowData& r = g_rows[slot - 1];
-    if (r.counting != Counting::Trial && r.counting != Counting::Yes) return 0;
-    Charge(slot - 1, [&](Cost& c) { c.calls++; c.worst = std::max(c.worst, ticks); });
+    if (realm == Realm::Count) return 1;
+    const uint32_t row = KnownRow(KeyOf(realm, Kind::CFunction, 0, reinterpret_cast<uint64_t>(f)));
+    if (row == NoRow) return 1;      // counted for another state
+    RowData& r = g_rows[row];
+    if (r.counting != Counting::Trial && r.counting != Counting::Yes) return 1;
+    Charge(row, [&](Cost& c) { c.calls++; c.worst = std::max(c.worst, ticks); });
     if (r.counting == Counting::Yes) return 1;
-    static uint64_t trialTicks[MaxRows];
-    uint64_t& sum = trialTicks[slot - 1];
-    if (r.total.calls == 1) sum = 0;
-    sum += ticks;
-    if (r.total.calls < trialCalls) return 1;
-    const bool worthIt = sum / trialCalls > 6000;   // TSC ticks: 1.5 to 2 us
+    r.trialTicks += ticks;
+    if (g_total[row].calls + g_now[row].calls < trialCalls) return 1;
+    const bool worthIt = r.trialTicks / trialCalls > 6000;   // TSC ticks: 1.5 to 2 us
     r.counting = worthIt ? Counting::Yes : Counting::TooCheap;
     return worthIt;
 }
@@ -483,8 +540,8 @@ void OnAbort(const GmodJitAbort* a)
 {
     const Realm realm = RealmOf(a->g);
     if (realm == Realm::Count) return;
-    const uint32_t slot = SlotOf(KeyOf(realm, Kind::Function, a->firstline, a->sid));
-    if (slot && (a->val == 0 || !g_rows[slot - 1].lastAbort)) g_rows[slot - 1].lastAbort = static_cast<uint8_t>(a->reason + 1);
+    const uint32_t row = KnownRow(KeyOf(realm, Kind::Function, a->firstline, a->sid));
+    if (row != NoRow && (a->val == 0 || !g_rows[row].lastAbort)) g_rows[row].lastAbort = static_cast<uint8_t>(a->reason + 1);
 }
 
 void OnClosed(void* vm)
@@ -529,110 +586,310 @@ bool CalledByTimer(const void* returnSlot)
 
 constexpr int TypeEntity = 9, TypePanel = 22;       // GMod's public type numbers (LuaBase.h)
 
-uint32_t RowOfCall(Realm realm, const GmodCostCall& c, const void* returnSlot, uint32_t& eventSid)
+// The row of a call, which was not there yet or cannot have one of its own yet.
+uint32_t NewRowOfCall(lua_State* L, int nargs, Realm realm, const RowKey& key, uint32_t event)
 {
+    GmodCostCall c;
+    gmod_cost_call(L, nargs, &c);
     if (!c.fn.id) return NoRow;
-    if (c.fn.arg && c.arg2table)     // hook.Call(event, gamemode, ...)
+    if (event)
     {
-        AddHookCall(Of(realm), c.fn);
-        eventSid = c.fn.argsid;
-        return FindRow(KeyOf(realm, Kind::Hook, 0, eventSid), [&](RowData& r) { r.name = InternName(c.fn.arg, c.fn.arglen); });
+        if (MayKeep(realm, event, c.fn.arg, c.fn.arglen)) return FindRow(key, [&](RowData& r) { r.name = Intern(c.fn.arg, c.fn.arglen); });
+        return FindRow(KeyOf(realm, Kind::Hook, 0, OtherNamesSid), [](RowData& r) { r.name = Intern(OtherNames, sizeof OtherNames - 1); });
     }
-    const Kind kind = c.udtype == TypePanel ? Kind::Panel : c.udtype == TypeEntity ? Kind::Entity : CalledByTimer(returnSlot) ? Kind::Timer : Kind::Other;
-    const uint64_t what = c.fn.func ? reinterpret_cast<uint64_t>(c.fn.id) : c.fn.sid;
-    return FindRow(KeyOf(realm, kind, c.fn.line, what), [&](RowData& r)
+    return FindRow(key, [&](RowData& r)
     {
-        r.source = InternChunk(c.fn);
-        if (kind != Kind::Timer) r.name = Intern(c.key, strlen(c.key));
+        if (!c.fn.func) r.source = InternChunk(c.fn);
+        if (r.kind == Kind::Timer || !c.keysid) return;
+        for (std::string_view name : EngineNames)
+            if (gmod_cost_sid(name.data(), name.size()) == c.keysid) r.name = Intern(name.data(), static_cast<uint32_t>(name.size()));
     });
 }
 
-bool Enter(lua_State* L, int nargs, const void* returnSlot)
+// Two reads of the time stamp counter cost more than all the rest of the recorder. So of the calls
+// of rows whose calls take less than about 1 us, one in 32 is timed, at random distances; the others
+// count as the average of those. Rows with more than about one longer call in a thousand are timed in
+// full. Rarer ones cannot be told from interrupts: they go into the average, so their time is not
+// lost but spread over the calls that follow. A long call is also found by the samples during it.
+constexpr uint32_t ShortTicks = 4000, TimedBeforeSome = 64;
+constexpr uint32_t LongOne = 1024, TooManyLongOnes = 2 * LongOne, MostLongOnes = 8 * LongOne;
+uint32_t g_random = 0x9E3779B9;
+RowSlot g_noTiming;
+
+uint32_t DistanceToTimed()
 {
-    const uint32_t depth = g_depth.load(std::memory_order_relaxed);
+    g_random = g_random * 0x915F77F5u + 1;
+    return 1 + (g_random >> 24) % 63;
+}
+
+bool TimeThisOne()
+{
+    if (--gmod_cost_fast.untiltimed) return false;
+    gmod_cost_fast.untiltimed = DistanceToTimed();
+    return true;
+}
+
+void NoteDuration(RowSlot& r, uint64_t ticks)
+{
+    const int32_t t = static_cast<int32_t>(std::min<uint64_t>(ticks, 16 * ShortTicks));
+    if (ticks >= ShortTicks) r.longOnes = std::min(r.longOnes + LongOne, MostLongOnes);
+    else if (r.longOnes) r.longOnes--;
+    if (!r.usual)
+    {
+        if (++r.timed >= TimedBeforeSome && !r.longOnes) r.usual = static_cast<uint32_t>(t) + 1;
+    }
+    else if (r.longOnes > TooManyLongOnes) r.usual = r.timed = 0;
+    else r.usual = static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(r.usual) + (t - static_cast<int32_t>(r.usual)) / 16));
+}
+
+// The sites of short calls, one cache line each. A call that is not timed and during which nothing
+// was sampled is only counted by gmod_cost_pcall; EndFrame charges the rows. Addresses of functions
+// name a site, and after a collection another function can have one's address, so all are forgotten
+// now and then.
+static_assert(sizeof(GmodCostSite) == 64);
+constexpr uint32_t FramesPerSites = 256;
+
+void ChargeSite(GmodCostSite& s)
+{
+    if (!s.calls) return;
+    const uint64_t ticks = uint64_t(s.calls) * s.usual;
+    ChargeCall(s.row, ticks, ticks, std::min(s.usual, ShortTicks), s.calls);
+    s.calls = 0;
+}
+
+void ChargeSites()
+{
+    for (uint32_t i = 0; i < gmod_cost_fast.nlisted; i++)
+    {
+        GmodCostSite& s = gmod_cost_sites[gmod_cost_fast.listed[i]];
+        ChargeSite(s);
+        s.listed = 0;
+    }
+    gmod_cost_fast.nlisted = 0;
+}
+
+// A call that gmod_cost_pcall only counts gets its entry when something wants to know more.
+void TakeOver()
+{
+    const GmodCostSite* s = gmod_cost_fast.cur;
+    if (!s) return;
+    gmod_cost_fast.cur = nullptr;
+    g_callNo++;
+    Entry& e = g_entries[0];
+    e = {};
+    e.L = gmod_cost_entry;
+    e.row = s->row;
+    e.eventSid = s->eventsid;
+    e.generation = g_generation;
+    e.timing = static_cast<RowSlot*>(s->timing);
+    e.id.slot = s->sid ? gmod_cost_fast.slot : -1;    // a C function's samples are taken when it ends
+    e.id.sid = s->sid;
+    e.id.line = s->line;
+    g_depth = 1;
+}
+
+void ClearSites()
+{
+    TakeOver();
+    memset(gmod_cost_sites, 0, sizeof gmod_cost_sites);
+    gmod_cost_fast.nlisted = 0;
+}
+
+// The row's calls are not short any more.
+void ForgetSites(uint32_t row)
+{
+    for (GmodCostSite& s : gmod_cost_sites)
+    {
+        if (s.row != row) continue;
+        ChargeSite(s);
+        s.fn = 0;
+    }
+}
+
+void LearnSite(lua_State* L, int nargs, const Entry& e)
+{
+    int hit;
+    GmodCostSite& s = *gmod_cost_site(L, nargs, &hit);
+    ChargeSite(s);
+    if (!hit) gmod_cost_siteset(&s, L, nargs);
+    s.row = e.row;
+    s.eventsid = e.eventSid;
+    s.timing = e.timing;
+    s.usual = e.timing->usual;
+}
+
+bool Enter(lua_State* L, int nargs, const void* returnSlot, bool timeIt = false)
+{
+    TakeOver();
+    const uint32_t depth = g_depth;
     if (depth == MaxDepth) return false;
     const Realm realm = RealmOf(gmod_cost_state(L));
     if (realm == Realm::Count) return false;
-    GmodCostCall call;
-    gmod_cost_call(L, nargs, &call);
+    if (!depth) g_callNo++;
     Entry& e = g_entries[depth];
-    e = {};
     e.L = L;
-    e.slot = call.slot;
-    e.row = RowOfCall(realm, call, returnSlot, e.eventSid);
+    e.nested = 0;
+    e.row = NoRow;
+    e.timing = &g_noTiming;
     e.generation = g_generation;
-    g_depth.store(depth + 1, std::memory_order_relaxed);
-    e.start = __rdtsc();
+    e.eventSid = 0;
+    if (gmod_cost_callid(L, nargs, &e.id))
+    {
+        const GmodCostId& id = e.id;
+        RowKey key;
+        if (id.event)
+        {
+            AddHookCall(Of(realm), id.sid, id.line);
+            e.eventSid = id.event;
+            key = KeyOf(realm, Kind::Hook, 0, id.event);
+        }
+        else
+        {
+            const Kind kind = id.udtype == TypePanel ? Kind::Panel : id.udtype == TypeEntity ? Kind::Entity : CalledByTimer(returnSlot) ? Kind::Timer : Kind::Other;
+            key = KeyOf(realm, kind, id.line, id.cfunc ? reinterpret_cast<uint64_t>(id.cfunc) : id.sid);
+        }
+        RowSlot& known = SlotOf(key);
+        if (known.next)
+        {
+            e.row = known.next - 1;
+            e.timing = &known;
+            const Kind kind = g_rows[e.row].kind;    // whether it is a timer's is not known from the site
+            if (known.usual && (kind == Kind::Hook || kind == Kind::Panel || kind == Kind::Entity)) LearnSite(L, nargs, e);
+        }
+        else e.row = NewRowOfCall(L, nargs, realm, key, id.event);
+    }
+    else e.id.slot = -1;
+    gmod_cost_entry = L;
+    g_depth = depth + 1;
+    e.head = gmod_cost_head;
+    e.start = !e.timing->usual || timeIt || TimeThisOne() ? __rdtsc() : 0;
     return true;
+}
+
+// The end of a call that gmod_cost_pcall began.
+void Leave(uint32_t depth);
+void OnEnded(uint32_t head)
+{
+    TakeOver();
+    Entry& e = g_entries[0];
+    e.start = 0;
+    e.head = head;
+    if (e.generation != g_generation) e.timing = &g_noTiming;
+    Leave(0);
 }
 
 void Leave(uint32_t depth)
 {
-    const uint64_t now = __rdtsc();
-    g_depth.store(depth, std::memory_order_relaxed);
     const Entry& e = g_entries[depth];
-    const uint64_t ticks = now - e.start;
+    const bool current = e.generation == g_generation;
+    uint64_t ticks;
+    if (e.start)
+    {
+        ticks = __rdtsc() - e.start;
+        if (current && e.timing != &g_noTiming)
+        {
+            const uint32_t usual = e.timing->usual;
+            NoteDuration(*e.timing, ticks);
+            if (usual && !e.timing->usual) ForgetSites(e.row);
+        }
+    }
+    else
+    {
+        ticks = current ? e.timing->usual : 0;
+        if (gmod_cost_head != e.head) ticks = std::max(ticks, __rdtsc() - gmod_cost_ticks[e.head % GMOD_COST_TICKS].time);
+    }
+    g_depth = depth;
+    if (gmod_cost_ctl.pending)
+    {
+        // sampled just as it ended
+        const uint64_t sampled = gmod_cost_take();
+        const bool isC = e.id.cfunc != nullptr;
+        const uint32_t function = !current || e.id.slot < 0 || !sampled ? NoRow :
+            KnownRow(KeyOf(RealmOf(gmod_cost_state(e.L)), isC ? Kind::CFunction : Kind::Function, e.id.line, isC ? reinterpret_cast<uint64_t>(e.id.cfunc) : e.id.sid));
+        Charge(function, [&](Cost& c) { c.exclusive += sampled; c.inclusive += sampled; c.samples++; });
+    }
     bool nestedInItself = false;
-    for (uint32_t i = 0; i < depth; i++) nestedInItself |= g_entries[i].row == e.row;
-    if (depth) g_entries[depth - 1].nested += ticks;
-    gmod_cost_setentry(depth ? g_entries[depth - 1].L : nullptr);
-    if (e.generation == g_generation) ChargeCall(e.row, nestedInItself ? 0 : ticks, ticks - std::min(ticks, e.nested), ticks, 1);
+    if (depth)
+    {
+        for (uint32_t i = 0; i < depth; i++) nestedInItself |= g_entries[i].row == e.row;
+        g_entries[depth - 1].nested += ticks;
+    }
+    gmod_cost_entry = depth ? g_entries[depth - 1].L : nullptr;
+    if (current) ChargeCall(e.row, nestedInItself ? 0 : ticks, ticks - std::min(ticks, e.nested), ticks, 1);
 }
 
 DWORD g_gameThread;
-bool OnGameThread() { return GetCurrentThreadId() == g_gameThread; }
+bool OnGameThread() { return __readgsdword(0x48) == g_gameThread; }    // GetCurrentThreadId, without a call
 
 // ---- the timer thread --------------------------------------------------------------------
-// It asks for samples only while the game thread is inside a call the engine made into Lua. Where the
-// game thread is, it notes itself, in a special user APC (Windows 11). Such an APC ends no wait but an
-// alertable one. Older Windows: the timer thread suspends the game thread. That costs the game thread
-// 20 to 30 us each time, so it is done less often.
+// It asks for samples while the game thread is inside a call the engine made into Lua. In a C function
+// the next poll tells all there is to know. In Lua code the game thread may be in machine code, and it
+// notes itself where, in a special user APC (Windows 11). lj_gmodapi.h has why that cannot reach it in
+// the engine's code. Older Windows: the timer thread suspends the game thread and looks. That costs the
+// game thread 20 to 30 us each time, so it is done less often.
 constexpr uint32_t IntervalUs = 2000, IntervalSuspendingUs = 8000;
 using QueueUserAPC2Fn = BOOL(WINAPI*)(PAPCFUNC, HANDLE, ULONG_PTR, int);
 constexpr int ApcSpecialWithContext = 0x1 | 0x10000;    // QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | _CALLBACK_DATA_CONTEXT
 QueueUserAPC2Fn g_queueApc;
+bool g_suspend;
 HANDLE g_thread, g_timerStop, g_gameHandle;
 uintptr_t g_stackBase;
 
-// On the game thread, or while it is suspended: no call that could wait for a lock it holds.
-void NoteTick(const CONTEXT& ctx, uint64_t weight)
+// ctx: nullptr when it does not matter where the thread is.
+void NoteTick(const CONTEXT* ctx, uint64_t weight, uint64_t pcWithout = 0)
 {
     const uint32_t head = gmod_cost_head;
     GmodCostTick& t = gmod_cost_ticks[head % GMOD_COST_TICKS];
     t.time = __rdtsc();
     t.weight = weight;
-    t.pc = ctx.Rip;
+    t.pc = ctx ? ctx->Rip : pcWithout;
     const uintptr_t lo = gmod_cost_mclo, hi = gmod_cost_mchi;
     uint32_t found = 0;
-    if (ctx.Rip - lo >= hi - lo && lo < hi && ctx.Rsp < g_stackBase)
+    if (ctx && ctx->Rip - lo >= hi - lo && lo < hi && ctx->Rsp < g_stackBase)
     {
-        auto sp = reinterpret_cast<const uintptr_t*>(ctx.Rsp);
-        const size_t words = std::min<size_t>(GMOD_COST_SCAN, (g_stackBase - ctx.Rsp) / sizeof *sp);
+        auto sp = reinterpret_cast<const uintptr_t*>(ctx->Rsp);
+        const size_t words = std::min<size_t>(GMOD_COST_SCAN, (g_stackBase - ctx->Rsp) / sizeof *sp);
         for (size_t i = 0; i < words && found < GMOD_COST_RETS; i++)
             if (sp[i] - lo < hi - lo) t.ret[found++] = sp[i];
     }
     while (found < GMOD_COST_RETS) t.ret[found++] = 0;
     gmod_cost_head = head + 1;
-    gmod_cost_pending = 1;
+    gmod_cost_ctl.pending = 1;
 }
 
 void CALLBACK OnApc(ULONG_PTR p)
 {
     auto data = reinterpret_cast<const APC_CALLBACK_DATA*>(p);
-    if (g_on && g_depth.load(std::memory_order_relaxed) && data->ContextRecord) NoteTick(*data->ContextRecord, data->Parameter);
+    NoteTick(data->ContextRecord, data->Parameter);
+    gmod_cost_ask();
+    _ReadWriteBarrier();
+    gmod_cost_ctl.sending = 0;
 }
 
+// Only while no APC is on its way.
 void AskForSample(uint64_t weight)
 {
+    if (!gmod_cost_ctl.inlua) return NoteTick(nullptr, weight);
     if (g_queueApc)
     {
-        g_queueApc(OnApc, g_gameHandle, static_cast<ULONG_PTR>(weight), ApcSpecialWithContext);
+        gmod_cost_ctl.sending = 1;
+        FlushProcessWriteBuffers();
+        if (gmod_cost_ctl.inlua && g_queueApc(OnApc, g_gameHandle, static_cast<ULONG_PTR>(weight), ApcSpecialWithContext)) return;
+        NoteTick(nullptr, weight, GMOD_COST_LEFT);
+        _ReadWriteBarrier();
+        gmod_cost_ctl.sending = 0;
         return;
     }
     CONTEXT ctx;
     ctx.ContextFlags = CONTEXT_CONTROL;
     if (SuspendThread(g_gameHandle) == ~0u) return;
-    if (GetThreadContext(g_gameHandle, &ctx) && g_depth.load(std::memory_order_relaxed)) NoteTick(ctx, weight);
+    // no lock the game thread may hold is needed from here to its resumption
+    if (!gmod_cost_ctl.inlua) NoteTick(nullptr, weight, GMOD_COST_LEFT);
+    else if (GetThreadContext(g_gameHandle, &ctx))
+    {
+        NoteTick(&ctx, weight);
+        gmod_cost_ask();
+    }
     ResumeThread(g_gameHandle);
 }
 
@@ -654,11 +911,12 @@ DWORD WINAPI TimerThread(void*)
         due.QuadPart = -10LL * (interval / 2 + random % interval);
         SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
         if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) break;
+        if (gmod_cost_ctl.sending) continue;      // its time goes to the next
         const uint64_t now = __rdtsc(), passed = now - last;
         last = now;
         usual = usual ? usual + (static_cast<int64_t>(passed) - static_cast<int64_t>(usual)) / 64 : passed;
         // a sample after a long pause of this thread does not stand for all of the pause
-        if (g_depth.load(std::memory_order_relaxed)) AskForSample(std::min(passed, usual * 4));
+        if (gmod_cost_entry) AskForSample(std::min(passed, usual * 4));
     }
     CloseHandle(timer);
     return 0;
@@ -719,10 +977,15 @@ void LookAtStates()
 // ---- interface ---------------------------------------------------------------------------
 int Pcall(lua_State* L, int nargs, int nresults, int errfunc, const void* returnSlot)
 {
-    if (!OnGameThread()) return lua_pcall(L, nargs, nresults, errfunc);
-    const uint32_t depth = g_depth.load(std::memory_order_relaxed);
-    if (!Enter(L, nargs, returnSlot)) return lua_pcall(L, nargs, nresults, errfunc);
-    const int status = lua_pcall(L, nargs, nresults, errfunc);
+    if (!g_on || !OnGameThread()) return lua_pcall(L, nargs, nresults, errfunc);
+    int status = gmod_cost_pcall(L, nargs, nresults, errfunc);
+    if (status >= 0) return status;
+    TakeOver();
+    const bool timeIt = gmod_cost_fast.untiltimed == 0;
+    if (timeIt) gmod_cost_fast.untiltimed = DistanceToTimed();
+    const uint32_t depth = g_depth;
+    if (!Enter(L, nargs, returnSlot, timeIt)) return lua_pcall(L, nargs, nresults, errfunc);
+    status = lua_pcall(L, nargs, nresults, errfunc);
     Leave(depth);
     return status;
 }
@@ -730,12 +993,14 @@ int Pcall(lua_State* L, int nargs, int nresults, int errfunc, const void* return
 void Call(lua_State* L, int nargs, int nresults)
 {
     // inside another call an error passes through here, and the outer call has the time already
-    if (!OnGameThread() || g_depth.load(std::memory_order_relaxed) || !Enter(L, nargs, nullptr)) return lua_call(L, nargs, nresults);
+    if (!g_on || !OnGameThread() || gmod_cost_entry || !Enter(L, nargs, nullptr)) return lua_call(L, nargs, nresults);
     lua_call(L, nargs, nresults);
     Leave(0);
 }
 
 void SetStates(StateOfRealm states) { g_stateOf = states; }
+void SampleBySuspending(bool on) { g_suspend = on; }
+uint64_t AllocatedBytes() { return gmod_cost_allocated(); }
 
 bool Start()
 {
@@ -745,7 +1010,7 @@ bool Start()
     g_stackBase = reinterpret_cast<uintptr_t>(reinterpret_cast<const NT_TIB*>(NtCurrentTeb())->StackBase);
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_gameHandle, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
     const HMODULE kernel = GetModuleHandleW(L"kernelbase.dll");
-    g_queueApc = kernel ? reinterpret_cast<QueueUserAPC2Fn>(GetProcAddress(kernel, "QueueUserAPC2")) : nullptr;
+    g_queueApc = kernel && !g_suspend ? reinterpret_cast<QueueUserAPC2Fn>(GetProcAddress(kernel, "QueueUserAPC2")) : nullptr;
     g_timerStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_thread = g_timerStop ? CreateThread(nullptr, 0, TimerThread, nullptr, CREATE_SUSPENDED, nullptr) : nullptr;
     if (!g_thread)
@@ -759,9 +1024,11 @@ bool Start()
     for (State& s : g_states) s = {};
     QueryPerformanceCounter(&g_qpc0);
     g_tsc0 = __rdtsc();
-    const GmodCostHooks hooks = { OnSample, OnSpan, OnCountedCall, OnClosed, OnAbort };
+    const GmodCostHooks hooks = { OnSample, OnSpan, OnCountedCall, OnClosed, OnAbort, OnEnded };
     gmod_cost_start(&hooks);
     g_on = true;
+    g_frames = 0;
+    if (g_route) g_route(true);
     LookAtStates();
     ReadNames();
     ResumeThread(g_thread);
@@ -772,6 +1039,7 @@ void Stop()
 {
     if (!g_on) return;
     g_on = false;
+    if (g_route) g_route(false);
     SetEvent(g_timerStop);
     WaitForSingleObject(g_thread, INFINITE);
     CloseHandle(g_thread);
@@ -785,21 +1053,28 @@ bool On() { return g_on; }
 void EndFrame()
 {
     if (!g_on || !OnGameThread()) return;
-    if (g_frameNo % FramesBetweenLookups == 0) LookAtStates();
+    if (g_frames++ % FramesBetweenLookups == 0) LookAtStates();
     if (g_unnamed) NameFunctions();
-    g_side ^= 1;
-    g_frameNo++;
-    g_touchedCount[g_side] = 0;
+    ChargeSites();
+    if (g_frames % FramesPerSites == 0) ClearSites();
+    for (uint32_t i = 0; i < g_touchedCount; i++)
+    {
+        const uint32_t row = g_touched[i];
+        g_last[i].cost = g_now[row];
+        g_last[i].row = row;
+        g_total[row].Add(g_now[row]);
+        g_now[row] = {};
+    }
+    g_lastCount = g_touchedCount;
+    g_touchedCount = 0;
 }
 
 uint32_t FrameRows(Row* out, uint32_t capacity)
 {
-    const uint32_t side = g_side ^ 1;
-    uint32_t* rows = g_touched[side];
-    const uint32_t count = g_touchedCount[side], n = std::min(count, capacity);
-    std::partial_sort(rows, rows + n, rows + count, [side](uint32_t a, uint32_t b) { return g_rows[a].frame[side].exclusive > g_rows[b].frame[side].exclusive; });
+    const uint32_t n = std::min(g_lastCount, capacity);
+    std::partial_sort(g_last, g_last + n, g_last + g_lastCount, [](const FrameRow& a, const FrameRow& b) { return a.cost.exclusive > b.cost.exclusive; });
     const double ns = NsPerTick();
-    for (uint32_t i = 0; i < n; i++) out[i] = Describe(rows[i], g_rows[rows[i]].frame[side], ns);
+    for (uint32_t i = 0; i < n; i++) out[i] = Describe(g_last[i].row, g_last[i].cost, ns);
     return n;
 }
 
@@ -809,8 +1084,8 @@ uint32_t Snapshot(Row* out, uint32_t capacity, bool resetWorst)
     const double ns = NsPerTick();
     for (uint32_t i = 0; i < n; i++)
     {
-        out[i] = Describe(i, g_rows[i].total, ns);
-        if (resetWorst) g_rows[i].total.worst = 0;
+        out[i] = Describe(i, g_total[i], ns);
+        if (resetWorst) g_total[i].worst = 0;
     }
     return n;
 }

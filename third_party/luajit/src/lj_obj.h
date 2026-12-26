@@ -679,10 +679,6 @@ typedef struct global_State {
   lua_CFunction panic;	/* Called as a last resort for errors. */
   BCIns bc_cfunc_int;	/* Bytecode for internal C function calls. */
   BCIns bc_cfunc_ext;	/* Bytecode for external C function calls. */
-#if LUAJIT_GMOD
-  BCIns bc_cfunc_timed;	/* gthruster64: of C functions whose calls are counted. */
-  const volatile uint32_t *gmod_costreq;  /* Not 0: a sample was asked for. */
-#endif
   GCRef cur_L;		/* Currently executing lua_State. */
   MRef jit_base;	/* Current JIT code L->base or NULL. */
   MRef ctype_state;	/* Pointer to C type state. */
@@ -718,6 +714,7 @@ typedef struct global_State {
   MSize gmod_strmoved;	/* Its chains that are in use; the rest is not set yet. */
   uint64_t gmod_stepcpu;	/* gmod_cputicks when the step began its work. */
   uint8_t gmod_pacedstep;	/* Inside a paced step: long work is split. */
+  void *gmod_cost;	/* gthruster64: CostState (lj_gmodcost.c) while costs are recorded. */
 #endif
   PRNGState prng;	/* Global PRNG state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */

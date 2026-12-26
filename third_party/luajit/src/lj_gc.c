@@ -597,6 +597,9 @@ static void gc_call_finalizer(global_State *g, lua_State *L,
   uint8_t oldh = hook_save(g);
   GCSize oldt = g->gc.threshold;
   int errcode;
+#if LUAJIT_GMOD
+  uint32_t inlua = gmod_cost_ctl.inlua;
+#endif
   lua_State *VL = vmthread(g);
   TValue *top;
   lj_trace_abort(g);
@@ -615,6 +618,8 @@ static void gc_call_finalizer(global_State *g, lua_State *L,
   setgcref(g->cur_L, obj2gco(L));
 #if LUAJIT_GMOD
   gmod_vmthread_leave(VL, L);
+  if (inlua) gmod_cost_ctl.inlua = 1;  /* The finalizer may have been a C function. */
+  else GMOD_COST_INC();
 #endif
   hook_restore(g, oldh);
   if (LJ_HASPROFILE && (oldh & HOOK_PROFILE)) lj_dispatch_update(g, 0);
@@ -1020,7 +1025,7 @@ LUA_API int gmod_gcoff_ready(lua_State *L)
 	 !(g->hookmask & (HOOK_ACTIVE|HOOK_VMEVENT|HOOK_GC|HOOK_PROFILE)) &&
 	 g->vmstate < 0 && vs != LJ_VMST_GC && vs != LJ_VMST_EXIT &&
 	 vs != LJ_VMST_RECORD && vs != LJ_VMST_OPT && vs != LJ_VMST_ASM &&
-	 g->allocf == lj_alloc_f && g->gc.threshold < LJ_MAX_MEM &&
+	 gmod_ownalloc(g) && g->gc.threshold < LJ_MAX_MEM &&
 	 gmod_pace_on(g) && gcoff_haswork(g);
 }
 
@@ -1070,7 +1075,7 @@ static int gc_step_any(lua_State *L)
 static int gc_step_watched(lua_State *L)
 {
   global_State *g = G(L);
-  int ownalloc = g->allocf == lj_alloc_f;
+  int ownalloc = gmod_ownalloc(g);
   GmodGcSlowFn fn;
   GmodGcSlow s;
   uint64_t sysfrees = 0, sysfreeticks = 0, t0;
@@ -1115,8 +1120,11 @@ static int gc_step_timed(lua_State *L)
 
 int LJ_FASTCALL lj_gc_step(lua_State *L)
 {
-  uint64_t t0 = gmod_cost_begin();  /* 0 when costs are not recorded. */
-  int r = gc_step_timed(L);
+  uint64_t t0;
+  int r;
+  if (LJ_LIKELY(!gmod_cost_on)) return gc_step_timed(L);
+  t0 = gmod_cost_begin();
+  r = gc_step_timed(L);
   if (t0) gmod_cost_end(L, GMOD_COST_GC, t0, r == 1);
   return r;
 }
@@ -1325,9 +1333,6 @@ void *lj_mem_realloc(lua_State *L, void *p, GCSize osz, GCSize nsz)
   lj_assertG(checkptrGC(p),
 	     "allocated memory address %p outside required range", p);
   g->gc.total = (g->gc.total - osz) + nsz;
-#if LUAJIT_GMOD
-  if (nsz > osz) { GMOD_COST_NEWMEM(g, nsz - osz); }
-#endif
   return p;
 }
 
@@ -1341,9 +1346,6 @@ void * LJ_FASTCALL lj_mem_newgco(lua_State *L, GCSize size)
   lj_assertG(checkptrGC(o),
 	     "allocated memory address %p outside required range", o);
   g->gc.total += size;
-#if LUAJIT_GMOD
-  GMOD_COST_NEWMEM(g, size);
-#endif
   setgcrefr(o->gch.nextgc, g->gc.root);
   setgcref(g->gc.root, o);
   newwhite(g, o);

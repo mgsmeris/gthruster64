@@ -2,6 +2,13 @@
 //
 // Every function here runs on the game thread, outside any Lua call. None enters Lua, takes a lock
 // or allocates.
+//
+// Names of events and messages can hold a player's name. One is shown only when the engine itself has
+// it, or once it was seen in more than 20 of the engine's calls and for over a second; what it cost
+// before, and what all others cost, is in rows named "other names".
+//
+// "Exact" below: every call is counted and timed. Of rows whose calls take less than about 1 us
+// only one call in 32 is timed, and the others count as the average of those.
 #pragma once
 #include <cstdint>
 
@@ -34,7 +41,7 @@ struct Row
     uint32_t id;            // stable for one {realm, kind, name, source, line}; below MaxRows
     Kind kind;
     Realm realm;
-    bool counted;           // calls and worstNs are exact; else both are 0
+    bool counted;           // calls is exact and worstNs the longest call that was timed; else both are 0
     uint8_t lastAbort;      // Function: why its last trace was given up (LuaJIT's TraceError + 1), 0 = never
     uint32_t samples;       // samples that found it on the stack, 0 for exact rows; error of the times is about 1/sqrt(samples)
     uint64_t calls;         // of a CFunction: since the recorder found it expensive enough to count
@@ -57,8 +64,11 @@ void EndFrame();
 // Rows of the last closed frame, largest exclusiveNs first; every value is of that frame alone.
 uint32_t FrameRows(Row* out, uint32_t capacity);
 
-// All rows, cumulative since Start; worstNs is since the last call with resetWorst.
+// All rows, cumulative from Start to the last EndFrame; worstNs is since the last call with resetWorst.
 uint32_t Snapshot(Row* out, uint32_t capacity, bool resetWorst);
+
+// Bytes the recorded Lua states asked for since Start.
+uint64_t AllocatedBytes();
 
 // Changes whenever the cumulative values start over (Start, or a Lua state made again).
 uint32_t Generation();

@@ -75,12 +75,6 @@ void lj_dispatch_init(GG_State *GG)
   disp[BC_FUNCF] = disp[BC_IFUNCF];
   disp[BC_FUNCV] = disp[BC_IFUNCV];
   GG->g.bc_cfunc_ext = GG->g.bc_cfunc_int = BCINS_AD(BC_FUNCC, LUA_MINSTACK, 0);
-#if LUAJIT_GMOD
-  /* gthruster64: cost samples (lj_gmodcost.c). */
-  GG->g.bc_cfunc_timed = BCINS_AD(BC_FUNCCW, LUA_MINSTACK, 0);
-  GG->g.wrapf = (lua_CFunction)gmod_cost_wrapf;  /* Takes the function too. */
-  GG->g.gmod_costreq = &gmod_cost_pending;
-#endif
   for (i = 0; i < GG_NUM_ASMFF; i++)
     GG->bcff[i] = BCINS_AD(BC__MAX+i, 0, 0);
 #if LJ_TARGET_MIPS
@@ -131,6 +125,9 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
   if (oldmode != mode) {  /* Mode changed? */
     ASMFunction *disp = G2GG(g)->dispatch;
     ASMFunction f_forl, f_iterl, f_itern, f_loop, f_funcf, f_funcv;
+#if LUAJIT_GMOD
+    if (g->gmod_cost) gmod_cost_unlay(g);  /* gthruster64: lj_gmodcost.c. */
+#endif
     g->dispatchmode = mode;
 
     /* Hotcount if JIT is on, but not while recording. */
@@ -216,6 +213,9 @@ void LJ_FASTCALL lj_dispatch_update(global_State *g, int nolock)
     /* Reset hotcounts for JIT off to on transition. */
     if ((mode & DISPMODE_JIT) && !(oldmode & DISPMODE_JIT))
       lj_dispatch_init_hotcount(g);
+#endif
+#if LUAJIT_GMOD
+    if (g->gmod_cost) gmod_cost_overlay(g, !(mode & ~DISPMODE_JIT));
 #endif
   }
 #if LJ_HASPROFILE && !LJ_PROFILE_SIGPROF
