@@ -62,7 +62,6 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures, bool 
     }
     block->references_ = 1;
     block->lastBuffer = ~0ull;
-    block->modelMatrix = ModelMatrix::Unknown;
     block->home_ = pool;
     for (size_t index = 0; index < count; ++index) {
         MaterialVar& copy = block->vars_[index];

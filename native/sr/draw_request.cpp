@@ -401,7 +401,8 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
         if (const int eye = geometry.groups[geometry.meshes[mesh].firstGroup].eyeball; eye >= 0) writeEye(block, model, args, pass, eye, material);
     };
     const auto add = [&](uint32_t mesh, void* material) {
-        pass.binds->push_back(front_.prepareBind(material, pass.proxyData, tinted));
+        BindToken& bind = pass.binds->emplace_back(front_.prepareBind(material, pass.proxyData, tinted));
+        if (model.numBones > 1 && bind) bind.readsModelMatrix = front_.readsModelMatrix(material);
         pass.meshIds->push_back(mesh);
     };
     const auto round = [&](bool second) {

@@ -232,7 +232,7 @@ public:
     // Whether the shader reads the model matrix of a model with bones besides the skinning: to sway, or because it does not skin. True for a
     // shader not known to leave it alone. Game thread.
     bool readsModelMatrix();
-    // The same for $lightmap, asked for every mesh that is drawn.
+    // $lightmap, asked for every mesh that is drawn.
     MaterialVar* lightmapVar() { return knownVar(KnownVar::Lightmap); }
     // The mapping size of the representative texture; 64 without one (stock 0x11000). The engine divides the texture coordinates of the
     // world's surfaces by it: water, which has a normal map only, gets the size of its waves from it. vguimatsurface sizes its texture
@@ -392,6 +392,8 @@ private:
     alignas(64) std::atomic<uint32_t> changeId_{0};
     std::optional<uint32_t> translucentAt_;               // the change id translucentOpaque_ was found at
     bool translucentOpaque_ = false;                      // whether the material is translucent at full $alpha
+    std::optional<uint32_t> matrixReadAt_;    // the change id at which matrixRead_ was found (readsModelMatrix)
+    bool matrixRead_ = true;
     std::optional<uint32_t> modulationAt_;    // the change id at which modulation_ was written
     uint32_t lightmapAt_ = 0;
     const void* lightmapHeld_ = nullptr;

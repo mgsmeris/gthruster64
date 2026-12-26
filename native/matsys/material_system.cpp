@@ -13,6 +13,7 @@
 
 #include "console.h"
 #include "diag.h"
+#include "draw_lightmap.h"
 #include "game_layout.h"
 #include "var_block.h"
 #include "stub_system.h"
@@ -41,6 +42,11 @@ sr::PlainBind PlainBindFor(MaterialSystem& system) {
     };
     bind.unbind = [](void* self, void* material) { contextOf(self).unbindValues(static_cast<IMaterial*>(material)); };
     bind.dropValues = [](void*, void* values) { static_cast<VarBlock*>(values)->release(); };
+    bind.setLightmap = [](void* self, void* material, void* texture) {
+        writeLightmap(static_cast<Material&>(*static_cast<IMaterial*>(material)), static_cast<ITexture*>(texture),
+                      [self](const char* name) { return static_cast<MaterialSystem*>(self)->FindTexture(name, sr::kLightmapGroup, true, 0); });
+    };
+    bind.readsModelMatrix = [](void* material) { return static_cast<Material&>(*static_cast<IMaterial*>(material)).readsModelMatrix(); };
     return bind;
 }
 

@@ -16,7 +16,7 @@ namespace sr {
 
 struct BindToken {
     uint64_t value = 0;              // 0: nothing to bind, the mesh is not drawn
-    bool readsModelMatrix = true;    // the shader reads the matrix in slot 0 besides the skinning; false: draws that differ only in it may be joined
+    bool readsModelMatrix = true;    // RenderFront::readsModelMatrix, as the drawer found it; false: ranges that differ only in slot 0 may be joined
     explicit operator bool() const { return value != 0; }
 };
 
@@ -166,6 +166,9 @@ public:
     // The variables of an eye's material that it has (game thread, before its bind), and the glint made for it.
     virtual void writeEyeVars(void* material, const EyeVars& vars) { (void)material; (void)vars; }
     virtual void writeEyeGlint(void* material, TextureHandle glint) { (void)material; (void)glint; }
+    // Whether the shader reads the model matrix of a model with bones, the one in slot 0, besides the skinning: to sway, or because it does not
+    // skin. Asked after prepareBind; true where the front cannot tell.
+    virtual bool readsModelMatrix(void* material) { (void)material; return true; }
     // $lightmap of a material that is about to be bound for a mesh, if it has one: the lightmap of the draw's colour meshes, or null.
     virtual void setLightmap(void* material, void* texture) { (void)material; (void)texture; }
     // $translucent_material of a material that builds shadows, if it has one: `behind`, the material it stands in front of (may be null),

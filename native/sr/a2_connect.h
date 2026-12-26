@@ -20,7 +20,7 @@ struct StudioServiceSet {
 // Without a render thread the material system serves this name instead: a bind that leaves out the material's proxies. The drawer has run
 // them where stock runs them, before the draw is recorded; the interface's Bind would run them at the wrong time. All binds of a draw are
 // prepared before the first is carried out, so a material that changes from mesh to mesh keeps its values for each of them.
-constexpr const char kPlainBindName[] = "G64PlainBind002";
+constexpr const char kPlainBindName[] = "G64PlainBind003";
 
 struct PlainBind {
     void* system;                                                  // the first argument of the others
@@ -29,6 +29,8 @@ struct PlainBind {
     void (*bind)(void* system, void* renderContext, void* material, void* values, void* glint);
     void (*unbind)(void* system, void* material);                  // after the draws of a bind with values
     void (*dropValues)(void* system, void* values);
+    void (*setLightmap)(void* system, void* material, void* texture);   // RenderFront::setLightmap and readsModelMatrix
+    bool (*readsModelMatrix)(void* material);
 };
 
 }   // namespace sr

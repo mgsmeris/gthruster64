@@ -30,6 +30,7 @@ public:
     bool recordsAsynchronously() const override { return false; }
     OrderedSlot reserveOrdered() override;
     BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
+    bool readsModelMatrix(void* material) override { return !plainBind_ || plainBind_->readsModelMatrix(material); }
     bool hasProxies(void* material) override;
     void runProxies(void* material, void* proxyData) override;
     bool bindRunsProxies() const override { return !plainBind_; }
@@ -68,7 +69,7 @@ private:
     void uploadGlintImage(TextureHandle texture, const uint8_t* image) override;
 
     void makeDepthMaterials();
-    void forget(Prepared* prepared) const;
+    void forget(Prepared* prepared);
     void adopt(Geometry& geometry) const;
     void pumpPending() const;
     bool takesMorphs();
@@ -79,7 +80,7 @@ private:
     std::thread::id gameThread_;
     uint64_t frame_ = 0;
     std::optional<bool> takesMorphs_;
-    std::vector<Prepared*> pendingBinds_;
+    std::vector<Prepared*> pendingBinds_, spareBinds_;
     std::vector<std::unique_ptr<uint8_t[]>> frameData_;
     g64ms::IMaterial* glint_ = nullptr;
     Prepared* bound_ = nullptr;

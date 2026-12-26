@@ -7,6 +7,7 @@
 #include "mathlib/vector.h"
 
 #include "diag.h"
+#include "draw_lightmap.h"
 #include "material.h"
 #include "material_dict.h"
 #include "material_var.h"
@@ -209,10 +210,10 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
     prepared.block->addRef();
     BindRecord* record = takeRecord(&target, prepared.block, ownTint);
     pendingBinds_.push_back(record);
-    if (prepared.block->modelMatrix == VarBlock::ModelMatrix::Unknown)
-        prepared.block->modelMatrix = target.readsModelMatrix() ? VarBlock::ModelMatrix::Read : VarBlock::ModelMatrix::Unread;
-    return {reinterpret_cast<uint64_t>(record), prepared.block->modelMatrix == VarBlock::ModelMatrix::Read};
+    return {reinterpret_cast<uint64_t>(record)};
 }
+
+bool StudioServices::readsModelMatrix(void* material) { return materialOf(material)->readsModelMatrix(); }
 
 bool StudioServices::hasProxies(void* material) { return materialOf(material)->HasProxy(); }
 bool StudioServices::countsProxies(void* material) { return materialOf(material)->countsProxies(); }
@@ -236,14 +237,8 @@ bool StudioServices::holdsDrawState(void* handle, const float* color, float alph
     return !lightmap || !lightmap->IsDefined();
 }
 
-// Every mesh of every draw comes here, nearly always with nothing to write: a write makes the material's next bind copy its variables.
 void StudioServices::setLightmap(void* handle, void* texture) {
-    Material& material = *materialOf(handle);
-    if (material.holdsLightmap(texture)) return;
-    MaterialVar* var = material.lightmapVar();
-    if (var && (texture ? var->storedTexture() != texture : var->IsDefined()))
-        sr::storeLightmap(*var, static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().load(name, sr::kLightmapGroup, 0); });
-    material.noteLightmap(texture);
+    writeLightmap(*materialOf(handle), static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().load(name, sr::kLightmapGroup, 0); });
 }
 
 // One look at a material that has it all, as nearly every mesh of a pass over static props finds it.

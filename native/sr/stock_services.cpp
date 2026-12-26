@@ -66,8 +66,8 @@ struct StockFront::Saved {
 };
 
 struct StockFront::Prepared {
-    IMaterial* material;
-    void* proxyData;
+    IMaterial* material = nullptr;
+    void* proxyData = nullptr;
     void* values = nullptr;   // PlainBind::keepValues, for a material whose values may be another mesh's by the time this one is drawn
     // The same for the game's material system, of a shadow's material only: what stood behind this bind's mesh, as all binds of a draw are prepared before the first is carried out.
     IMaterialVar* shadowedVar = nullptr;
@@ -106,13 +106,14 @@ StockFront::StockFront(g64ms::IMaterialSystem& system)
 
 StockFront::~StockFront() {
     for (Prepared* prepared : pendingBinds_) forget(prepared);
+    for (Prepared* prepared : spareBinds_) delete prepared;
     depth_.release();
     if (glint_) glint_->DecrementReferenceCount();
 }
 
-void StockFront::forget(Prepared* prepared) const {
+void StockFront::forget(Prepared* prepared) {
     if (prepared->values) plainBind_->dropValues(plainBind_->system, prepared->values);
-    delete prepared;
+    spareBinds_.push_back(prepared);
 }
 
 void StockFront::makeDepthMaterials() {
@@ -142,7 +143,10 @@ OrderedSlot StockFront::reserveOrdered() {
 }
 
 BindToken StockFront::prepareBind(void* material, void* proxyData, bool) {
-    auto* prepared = new Prepared{static_cast<IMaterial*>(material), proxyData};
+    if (spareBinds_.empty()) spareBinds_.push_back(new Prepared);
+    Prepared* prepared = spareBinds_.back();
+    spareBinds_.pop_back();
+    *prepared = Prepared{static_cast<IMaterial*>(material), proxyData};
     if (plainBind_) {
         if (material == perMesh_ || prepared->material->HasProxy()) prepared->values = plainBind_->keepValues(plainBind_->system, material);
     } else if (material == perMesh_) {
@@ -161,6 +165,7 @@ void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVar
 void StockFront::writeEyeGlint(void* material, TextureHandle glint) { storeEyeGlint<g64ms::ITexture>(*static_cast<IMaterial*>(material), glint); }
 
 void StockFront::setLightmap(void* material, void* texture) {
+    if (plainBind_) return plainBind_->setLightmap(plainBind_->system, material, texture);
     static unsigned int token = 0;
     if (IMaterialVar* var = static_cast<IMaterial*>(material)->FindVarFast("$lightmap", &token))
         storeLightmap(*var, static_cast<g64ms::ITexture*>(texture), [&](const char* name) { return system_.FindTexture(name, kLightmapGroup, true, 0); });
@@ -209,6 +214,8 @@ void StockFront::closeSubStream(SubStream* stream) {
     Slot* slot = &static_cast<OpenStream*>(stream)->slot();
     slot->stream.reset();
     for (Prepared* prepared : slot->binds) forget(prepared);
+    slot->binds.clear();
+    if (pendingBinds_.empty()) pendingBinds_.swap(slot->binds);   // the next draw's have room then
     delete slot;
     ++frame_;
     frameData_.clear();

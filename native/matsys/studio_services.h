@@ -44,6 +44,7 @@ public:
     // sr::RenderFront
     sr::OrderedSlot reserveOrdered() override;
     sr::BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
+    bool readsModelMatrix(void* material) override;
     bool hasProxies(void* material) override;
     bool countsProxies(void* material) override;
     ProxyUse proxyUse(void* material) override;

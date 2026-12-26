@@ -428,6 +428,7 @@ bool Material::buildVars() {
     knownVarsFound_ = 0;
     paramPointers_.clear();
     shaderName_.clear();
+    matrixReadAt_.reset();
     shaderDef_ = nullptr;
     renderState_.reset();
     const uint32_t root = source_ ? source_->root() : VmtDoc::kNone;
@@ -738,11 +739,14 @@ MaterialVar* Material::knownVar(KnownVar which) {
 
 bool Material::readsModelMatrix() {
     static constexpr const char* kSkinning[] = {"VertexLitGeneric", "UnlitGeneric", "EyeRefract", "Eyes", "Teeth", "DepthWrite"};
-    const IMaterialVar* sway = treeSwayVar();
-    if (sway && sway->GetIntValueInternal() != 0) return true;
     if (Material* page = subRectPage()) return page->readsModelMatrix();
-    if (!flag2(MATERIAL_VAR2_SUPPORTS_HW_SKINNING)) return true;
-    return std::none_of(std::begin(kSkinning), std::end(kSkinning), [&](const char* name) { return _stricmp(shaderName_.c_str(), name) == 0; });
+    const uint32_t changeId = changeId_.load(std::memory_order_relaxed);
+    if (matrixReadAt_ == changeId) return matrixRead_;
+    const IMaterialVar* sway = treeSwayVar();
+    matrixRead_ = (sway && sway->GetIntValueInternal() != 0) || !flag2(MATERIAL_VAR2_SUPPORTS_HW_SKINNING) ||
+                  std::none_of(std::begin(kSkinning), std::end(kSkinning), [&](const char* name) { return _stricmp(shaderName_.c_str(), name) == 0; });
+    matrixReadAt_ = changeId;
+    return matrixRead_;
 }
 
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
