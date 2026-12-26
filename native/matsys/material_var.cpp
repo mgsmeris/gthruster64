@@ -169,15 +169,14 @@ MaterialVar::~MaterialVar() {
 
 void MaterialVar::keepTexture() {
     ITexture* texture = storedTexture();
-    if (!texture || texture == kLocalCubemapTexture || texture == keptTexture_) return;
+    if (!texture || texture == kLocalCubemapTexture || keepsTexture_) return;
     asTexture(texture)->IncrementReferenceCount();
-    dropKept();
-    keptTexture_ = texture;
+    keepsTexture_ = true;
 }
 
 void MaterialVar::dropKept() {
-    if (keptTexture_) asTexture(std::exchange(keptTexture_, nullptr))->DecrementReferenceCount();
-    if (keptMaterial_) std::exchange(keptMaterial_, nullptr)->DecrementReferenceCount();
+    if (std::exchange(keepsTexture_, false)) asTexture(texture_)->DecrementReferenceCount();
+    if (std::exchange(keepsMaterial_, false)) material_->DecrementReferenceCount();
 }
 
 void MaterialVar::takeName(const MaterialVar& source) {
@@ -224,12 +223,12 @@ std::unique_ptr<MaterialVar> MaterialVar::FromVmtNode(const VmtDoc& doc, uint32_
 }
 
 void MaterialVar::setType(MaterialVarType type) {
-    if (keptTexture_ || keptMaterial_) dropKept();
+    if (keepsTexture_ || keepsMaterial_) dropKept();
     m_typeBits = static_cast<uint8_t>((m_typeBits & ~kTypeMask) | type);
 }
 
 void MaterialVar::setVectorComponentsType(int components) {
-    if (keptTexture_ || keptMaterial_) dropKept();
+    if (keepsTexture_ || keepsMaterial_) dropKept();
     m_typeBits = static_cast<uint8_t>((m_typeBits & kFakeBit) | MATERIAL_VAR_TYPE_VECTOR |
                                       (components << kComponentShift));
 }
@@ -452,6 +451,7 @@ void MaterialVar::SetTextureValue(ITexture* texture) {   // 0x27A80
         texture = ErrorTexture();
     }
     if (type() == MATERIAL_VAR_TYPE_TEXTURE && texture_ == texture) return;
+    dropKept();
     texture_ = texture;
     clearNumbers();
     setType(MATERIAL_VAR_TYPE_TEXTURE);
@@ -489,10 +489,11 @@ IMaterial* MaterialVar::GetMaterialValue() {   // 0x26A50
 void MaterialVar::SetMaterialValue(IMaterial* material) {
     if (type() == MATERIAL_VAR_TYPE_MATERIAL && material_ == material) return;
     if (material) material->IncrementReferenceCount();
+    dropKept();
     material_ = material;
     clearNumbers();
     setType(MATERIAL_VAR_TYPE_MATERIAL);
-    keptMaterial_ = material;
+    keepsMaterial_ = material != nullptr;
     changed();
 }
 

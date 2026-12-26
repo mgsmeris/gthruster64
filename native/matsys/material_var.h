@@ -82,7 +82,7 @@ public:
     // Holds a reference on the texture the var has now until it gets another value, for a texture that may go before the var does.
     void keepTexture();
     // Drops what the var holds references on without touching it: the teardown, where it may be gone already.
-    void forgetKept() { keptTexture_ = nullptr; keptMaterial_ = nullptr; }
+    void forgetKept() { keepsTexture_ = keepsMaterial_ = false; }
     const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }
     // The write of SetFloatValue and SetVecValue without the report to the owner; false when the value was there already.
@@ -130,12 +130,12 @@ private:
     IMaterialInternal* owner_ = nullptr;
     ITexture* texture_ = nullptr;
     IMaterial* material_ = nullptr;
-    // What the var holds a reference on (stock 0x25BF0 gives it back). A copy made by assignValue holds none.
-    ITexture* keptTexture_ = nullptr;
-    IMaterial* keptMaterial_ = nullptr;
     std::unique_ptr<VMatrix> matrix_;
     uint32_t fourccType_ = 0;
+    // Whether the var holds a reference on texture_ or material_ (stock 0x25BF0 gives it back). A copy made by assignValue holds none.
+    bool keepsTexture_ = false, keepsMaterial_ = false;
     void* fourccData_ = nullptr;
 };
+static_assert(sizeof(MaterialVar) <= 104, "a draw reads a hundred of them, each from memory of its own");
 
 }   // namespace g64ms
