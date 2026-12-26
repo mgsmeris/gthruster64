@@ -6,10 +6,7 @@
 #include "frametree.h"
 #include "markerkey.h"
 #include "recorder.h"
-#if __has_include("../luacost.h")
 #include "../luacost.h"
-#define G64_LUA_COST 1
-#endif
 
 namespace sessionmodule
 {
@@ -169,9 +166,7 @@ static void Start()
     s.info = DescribeInstall();
     s.ticksPerMs = g_tscMs;
     s.game = { ReadTotals, ReadState, ReadSurroundings };
-#if G64_LUA_COST
     if (luacost::Start()) s.lua = { luacost::EndFrame, luacost::FrameRows, luacost::Snapshot, luacost::Generation };
-#endif
     s.inFront = GameWindowInFront;
     s.stackOf = StackOf;
     s.log = Log;
@@ -199,9 +194,7 @@ static void Stop()
     if (g_recordFrames) g_recordFrames(false, nullptr);
     session::MarkerKey::Remove();
     g_probe.Remove();
-#if G64_LUA_COST
     luacost::Stop();
-#endif
     g_recorderNow.store(nullptr, std::memory_order_release);
     g_recorder.reset();
 }
