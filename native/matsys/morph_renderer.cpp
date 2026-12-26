@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include <xmmintrin.h>
+#include <emmintrin.h>
+
 #include "materialsystem/imesh.h"
 
 #include "diag.h"
@@ -49,7 +52,7 @@ constexpr float kHalfPixel = 0.5f;
 constexpr int kQuadCorners = 4;
 constexpr int kQuadIndices = 6;
 constexpr int kRunsPerDraw = 1024;
-constexpr int kMaxDynamicVertices = 0xFFFF;
+static_assert(kRunsPerDraw * kQuadCorners <= 0xFFFF, "the indices of a draw have 16 bits");
 
 template <class T>
 T* element(T* stream, int stride, int vertex) {
@@ -180,37 +183,43 @@ void MorphRenderer::restoreState() {
 }
 
 void MorphRenderer::beginPass(MorphList&) {
+    weightPoints_.clear();
     saveState();
     if (weightTarget_) context_.PushRenderTargetAndViewport(static_cast<ITexture*>(weightTarget_));
 }
 
 bool MorphRenderer::drawWeights(int position, Morph&, std::span<const MorphWeight> weights, std::span<const int> activeTargets) {
     if (!weightMaterial_ || !weightTarget_ || activeTargets.empty()) return false;
-    context_.immediate().bind(*weightMaterial_);
-    IMesh* mesh = context_.immediate().dynamicMesh();
-    if (!mesh) return false;
-
     int originX = 0, originY = 0;
     MorphManager::tileOrigin(position, MorphManager::kWeightTileEdge, originX, originY);
+    for (const int target : activeTargets) {
+        const int column = target / MorphManager::kWeightTileEdge;
+        const int row = target - column * MorphManager::kWeightTileEdge;
+        weightPoints_.push_back({static_cast<float>(column + originX), static_cast<float>(row + originY), weights[static_cast<size_t>(target)]});
+    }
+    return true;
+}
+
+// The weights of all morphs of the pass: each has a tile of its own, so one draw writes them.
+void MorphRenderer::drawWeightPoints() {
+    if (weightPoints_.empty()) return;
+    context_.immediate().bind(*weightMaterial_);
+    IMesh* mesh = context_.immediate().dynamicMesh();
+    if (!mesh) return;
     const float width = static_cast<float>(textureWidth(weightTarget_));
     const float height = static_cast<float>(textureHeight(weightTarget_));
-    const int count = static_cast<int>(activeTargets.size());
-
+    const int count = static_cast<int>(weightPoints_.size());
     mesh->SetPrimitiveType(MATERIAL_POINTS);
     MeshDesc_t desc;
     mesh->LockMesh(count, 0, desc);
     for (int i = 0; i < count; ++i) {
-        const int target = activeTargets[static_cast<size_t>(i)];
-        const int column = target / MorphManager::kWeightTileEdge;
-        const int row = target - column * MorphManager::kWeightTileEdge;
-        const MorphWeight& weight = weights[static_cast<size_t>(target)];
+        const WeightPoint& point = weightPoints_[static_cast<size_t>(i)];
         // No texel centre: the half-pixel offset of the vertex stage puts the point on the pixel.
-        writeTexCoord(desc, 0, i, {static_cast<float>(column + originX) / width, static_cast<float>(row + originY) / height});
-        writeTexCoord(desc, 1, i, {weight.current, weight.delayed, weight.pair, weight.pairDelayed});
+        writeTexCoord(desc, 0, i, {point.x / width, point.y / height});
+        writeTexCoord(desc, 1, i, {point.weight.current, point.weight.delayed, point.weight.pair, point.weight.pairDelayed});
     }
     mesh->UnlockMesh(count, 0, desc);
     mesh->Draw();
-    return true;
 }
 
 bool MorphRenderer::ensureGpu(Morph& morph) {
@@ -285,24 +294,28 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
     const float height = static_cast<float>(data.height);
     const float tileWidth = static_cast<float>(MorphManager::kTileEdge);
     const float tileHeight = static_cast<float>(data.rows);
-    size_t next = 0;
-    while (next < data.runs.size()) {
-        std::vector<const MorphRun*> batch;
-        for (; next < data.runs.size() && static_cast<int>(batch.size()) < kRunsPerDraw; ++next) {
-            const MorphRun& run = data.runs[next];
-            if (std::binary_search(active.begin(), active.end(), run.targetId)) batch.push_back(&run);
-        }
-        if (batch.empty()) continue;
+    // The runs lie in the order of their targets, as the active ones do.
+    activeRuns_.clear();
+    auto run = data.runs.begin();
+    for (const int target : active) {
+        run = std::lower_bound(run, data.runs.end(), target, [](const MorphRun& r, int id) { return r.targetId < id; });
+        for (; run != data.runs.end() && run->targetId == target; ++run) activeRuns_.push_back(&*run);
+    }
+    const __m128 scale = _mm_setr_ps(deltaWidth, height, tileWidth, tileHeight);
+    const __m128 offset = _mm_setr_ps(0.0f, 0.0f, kHalfPixel, kHalfPixel);
+    for (size_t first = 0; first < activeRuns_.size(); first += kRunsPerDraw) {
+        const std::span<const MorphRun* const> batch = std::span(activeRuns_).subspan(first, (std::min)(activeRuns_.size() - first, static_cast<size_t>(kRunsPerDraw)));
         const int runCount = static_cast<int>(batch.size());
         const int vertexCount = runCount * kQuadCorners;
         const int indexCount = runCount * kQuadIndices;
-        if (vertexCount > kMaxDynamicVertices) break;
 
         IMesh* mesh = context_.immediate().dynamicMesh();
         if (!mesh) return;
         mesh->SetPrimitiveType(MATERIAL_TRIANGLES);
         MeshDesc_t desc;
         mesh->LockMesh(vertexCount, indexCount, desc);
+        float* const coords = desc.m_pTexCoord[0];
+        float* const targets = desc.m_pTexCoord[1];
         for (int i = 0; i < runCount; ++i) {
             const MorphRun& run = *batch[static_cast<size_t>(i)];
             const int left = data.texelX(run.targetSlot, run.column, 0);
@@ -312,10 +325,10 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
                 const int dx = (corner & 1) * MorphTextures::kFields;
                 const int dy = (corner >> 1) * run.rowCount;
                 const int vertex = i * kQuadCorners + corner;
-                writeTexCoord(desc, 0, vertex,
-                              {static_cast<float>(left + dx) / deltaWidth, static_cast<float>(top + dy) / height,
-                               (static_cast<float>(dstLeft + dx) - kHalfPixel) / tileWidth, (static_cast<float>(run.firstRow + dy) - kHalfPixel) / tileHeight});
-                writeTexCoord(desc, 1, vertex, {static_cast<float>(run.targetId), 0.0f, 0.0f, 0.0f});
+                // The place in the delta texture, then the one in the tile.
+                const __m128 place = _mm_cvtepi32_ps(_mm_setr_epi32(left + dx, top + dy, dstLeft + dx, run.firstRow + dy));
+                if (coords) _mm_storeu_ps(element(coords, desc.m_VertexSize_TexCoord[0], vertex), _mm_div_ps(_mm_sub_ps(place, offset), scale));
+                if (targets) _mm_storeu_ps(element(targets, desc.m_VertexSize_TexCoord[1], vertex), _mm_set_ss(static_cast<float>(run.targetId)));
             }
             const unsigned short first = static_cast<unsigned short>(desc.m_nFirstVertex + i * kQuadCorners);
             static constexpr unsigned short kTriangles[kQuadIndices] = {0, 2, 1, 1, 2, 3};
@@ -327,6 +340,7 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
 }
 
 void MorphRenderer::endPass(MorphList& list, const MorphActiveTargets& active) {
+    drawWeightPoints();
     if (weightTarget_) context_.PopRenderTargetAndViewport();
     if (list.count > 0 && accumulatorTarget_) {
         context_.PushRenderTargetAndViewport(static_cast<ITexture*>(accumulatorTarget_));

@@ -389,6 +389,7 @@ void StudioServices::runSlot(void* executor, const void* payload) {
     }
     RenderContext& context = *static_cast<RenderContext*>(executor);
     StudioServices& services = *command->services;
+    services.scratch_[static_cast<size_t>(drawSlot())].accumulatedCount = 0;   // of an earlier slot: its geometry may be gone
     if (slot.picture.stamp != 0) Sa12FarImpostorBegin(&slot.picture);
     {
         sr::ContextStream stream(context, services);
@@ -459,23 +460,61 @@ void StudioServices::unbind(IMatRenderContext&) {
     scratch.overrideVars.clear();
 }
 
+bool StudioServices::bindFlexes(RenderContext& context, sr::GeometryHandle handle, uint32_t baseVertex, const sr::FlexDraw& flex) {
+    const Geometry& geometry = *reinterpret_cast<Geometry*>(handle);
+    const std::vector<sr::RangeMorph>& ranges = geometry.desc.morphs;
+    size_t range = 0;
+    while (range < ranges.size() && ranges[range].baseVertex != baseVertex) ++range;
+    if (range >= geometry.morphs.size() || !geometry.morphs[range]) return false;
+    const size_t current = flex.find(handle, ranges[range].group);
+    if (current == flex.groups.size()) return false;
+
+    IMorph* const morph = geometry.morphs[range];
+    BindScratch& scratch = scratch_[static_cast<size_t>(drawSlot())];
+    const std::span<const sr::FlexWeight> weights = flex.weightsOf(flex.groups[current]);
+    for (const BindScratch::Accumulated& held : std::span(scratch.accumulated).first(scratch.accumulatedCount)) {
+        if (held.morph != morph || held.weights.size() != weights.size() || std::memcmp(held.weights.data(), weights.data(), weights.size_bytes()) != 0) continue;
+        if (held.moves) context.BindMorph(morph);
+        return held.moves;
+    }
+
+    scratch.accumulatedCount = 0;
+    const auto accumulate = [&](IMorph* added, const sr::RangeMorph& data, std::span<const sr::FlexWeight> values) {
+        sr::accumulateRangeMorph(context, added, data, values);
+        if (scratch.accumulated.size() == scratch.accumulatedCount) scratch.accumulated.emplace_back();
+        BindScratch::Accumulated& entry = scratch.accumulated[scratch.accumulatedCount++];
+        entry.morph = added;
+        entry.moves = context.accumulatesMorph(*added);
+        entry.weights.assign(values.begin(), values.end());
+        return entry.moves;
+    };
+    context.BeginMorphAccumulation();
+    const bool moves = accumulate(morph, ranges[range], weights);
+    // The ranges still to come, as many as the accumulator has room for.
+    bool room = true;
+    for (size_t g = current; g < flex.groups.size() && room; ++g) {
+        const sr::FlexGroup& group = flex.groups[g];
+        const Geometry& its = *reinterpret_cast<const Geometry*>(group.geometry);
+        for (size_t i = 0; i < its.morphs.size() && room; ++i) {
+            IMorph* const next = its.morphs[i];
+            if (its.desc.morphs[i].group != group.group || !next || next == morph) continue;
+            room = context.hasMorphRoom(*next);
+            if (room) accumulate(next, its.desc.morphs[i], flex.weightsOf(group));
+        }
+    }
+    context.EndMorphAccumulation();
+    if (moves) context.BindMorph(morph);
+    return moves;
+}
+
 void StudioServices::drawGeometry(IMatRenderContext& context, sr::GeometryHandle handle, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount,
                                   const sr::ColorStream* colors, const sr::FlexDraw* flex) {
     auto* geometry = reinterpret_cast<Geometry*>(handle);
     if (!geometry->mesh) return;
     Sa12SetMeshBaseVertex(geometry->mesh, static_cast<int>(baseVertex));
-    // A flexed range: its morph takes the weights and the draw reads its vertices from the range's first vertex on.
-    bool morphBound = false;
-    if (flex) {
-        const std::vector<sr::RangeMorph>& ranges = geometry->desc.morphs;
-        for (size_t i = 0; i < ranges.size(); ++i) {
-            if (ranges[i].baseVertex != baseVertex || ranges[i].group != flex->group || !geometry->morphs[i]) continue;
-            sr::bindRangeMorph(context, geometry->morphs[i], ranges[i], flex->weights);
-            Sa12SetMeshVertexIdBase(geometry->mesh, static_cast<int>(baseVertex));
-            morphBound = true;
-            break;
-        }
-    }
+    // A flexed range: the draw reads the vertices of its morph from the range's first vertex on.
+    const bool morphBound = flex && bindFlexes(static_cast<RenderContext&>(context), handle, baseVertex, *flex);
+    if (morphBound) Sa12SetMeshVertexIdBase(geometry->mesh, static_cast<int>(baseVertex));
     // The colour stream of a prop starts at the group's first vertex; the base vertex moves every stream, so the start is taken back by it.
     IMesh* colorMesh = colors && colors->mesh ? static_cast<QueuedMesh*>(colors->mesh)->backing() : nullptr;
     if (colorMesh) geometry->mesh->SetColorMesh(colorMesh, colors->vertexOffsetInBytes - static_cast<int>(baseVertex) * kColorVertexBytes);

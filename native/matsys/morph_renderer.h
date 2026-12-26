@@ -4,6 +4,7 @@
 // Everything here runs on the thread that draws.
 #pragma once
 #include <string>
+#include <vector>
 
 #include "material_dict.h"
 #include "morph.h"
@@ -45,6 +46,7 @@ private:
 
     bool ensureGpu(Morph& morph);
     void drawMorph(int position, Morph& morph, std::span<const int> active);
+    void drawWeightPoints();
     void saveState();
     void restoreState();
 
@@ -56,6 +58,9 @@ private:
     void* accumulatorTarget_ = nullptr;
     SavedState saved_;
     int nextMorphId_ = 0;
+    struct WeightPoint { float x, y; MorphWeight weight; };
+    std::vector<WeightPoint> weightPoints_;       // of the pass, drawn at its end
+    std::vector<const MorphRun*> activeRuns_;
 };
 
 }   // namespace g64ms

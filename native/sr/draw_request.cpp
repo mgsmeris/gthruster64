@@ -97,11 +97,25 @@ void recordEyeParams(const DrawRequest& request, const HwGroup& group, SubStream
     if (request.eyeGlints && request.eyeGlints[group.eyeball].texture) stream.setGlint(request.eyeGlints[group.eyeball]);
 }
 
+// The flex weights of every group that will be drawn, before the first: the morphs of several groups are accumulated in one pass.
+void recordMorphs(const DrawRequest& request, const LodGeometry& geometry, SubStream& stream) {
+    if (!request.flexWeights) return;
+    for (int b = 0; b < request.numBinds; ++b) {
+        if (!request.binds[b]) continue;
+        const MeshSpan& span = geometry.meshes[request.meshIds[b]];
+        for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
+            const HwGroup& group = geometry.groups[g];
+            if ((group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, geometry.geometries[group.geometry], stream);
+        }
+    }
+}
+
 // Meshes in draw order, each with its bind.
 void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cursor) {
     const HardwareModel& model = *request.model;
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(request.lod)];
     const bool skinned = model.numBones > 1;
+    recordMorphs(request, geometry, stream);
     for (int b = 0; b < request.numBinds; ++b) {
         const BindToken bind = request.binds[b];
         if (!bind) continue;
@@ -115,8 +129,6 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
                 stream.setColorStream(colors.mesh ? &colors : nullptr);
             }
             recordEyeParams(request, group, stream);
-            // Also in the depth passes: the stream keeps only the last group's weights, which would flex that group alone.
-            if (request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
             for (uint32_t r = 0; r < group.numRanges; ++r) {
                 HwRange range = geometry.ranges[group.firstRange + r];
                 if (!bind.readsModelMatrix)

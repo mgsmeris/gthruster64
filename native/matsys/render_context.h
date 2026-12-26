@@ -111,6 +111,9 @@ public:
     void setMorphs(MorphManager* morphs) { morphs_ = morphs; }
     // MorphHost::prepareMorph for a morph of CreateMorph.
     void prepareMorph(IMorph& morph);
+    // Of the accumulation begun last: whether another morph fits into it, and whether this one is in it (one without a weight that draws is not).
+    bool hasMorphRoom(const IMorph& morph) const;
+    bool accumulatesMorph(const IMorph& morph) const;
     // A parallel draw run (parallel_draws.h): a worker's context starts its slice with the draw state `from` has there; the
     // render thread's context forgets the dynamic upload it did not make (a worker drew it).
     void copyDrawState(const RenderContext& from);

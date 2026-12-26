@@ -37,11 +37,26 @@ struct FlexWeight {
     float values[4];
 };
 
-// The flexes a draw of a group applies. The host finds the morph of the range being drawn and accumulates the weights into it; a range of
-// another group, or one without a morph, is drawn unflexed.
-struct FlexDraw {
+// The flexes of one group of the model being drawn: `count` weights from `first` on, in FlexDraw::weights.
+struct FlexGroup {
+    GeometryHandle geometry;
     uint32_t group;
+    uint32_t first, count;
+};
+
+// The flexes of the pass being drawn, its groups in draw order. The host finds the morph of the range being drawn and accumulates the weights of
+// its group into it; a range of a group that is not here, or one without a morph, is drawn unflexed. A host may accumulate the groups to
+// come in the same pass.
+struct FlexDraw {
+    std::span<const FlexGroup> groups;
     std::span<const FlexWeight> weights;
+    // The place of a group in `groups`, or groups.size().
+    size_t find(GeometryHandle geometry, uint32_t group) const {
+        size_t i = 0;
+        while (i < groups.size() && !(groups[i].geometry == geometry && groups[i].group == group)) ++i;
+        return i;
+    }
+    std::span<const FlexWeight> weightsOf(const FlexGroup& of) const { return weights.subspan(of.first, of.count); }
 };
 
 // The flex pass both hosts run over a context's morph interface (stock studiorender's hardware morph path): a morph made from the range's
@@ -49,6 +64,8 @@ struct FlexDraw {
 // unbound. The morph's vertex ids count from the range's base vertex.
 IMorph* createRangeMorph(g64ms::IMatRenderContext& context, const RangeMorph& data);
 void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights);
+// The accumulation alone, between BeginMorphAccumulation and EndMorphAccumulation.
+void accumulateRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights);
 void unbindRangeMorph(g64ms::IMatRenderContext& context);
 
 class StreamHost {
@@ -119,8 +136,7 @@ private:
     bool hasColorStream_ = false;
     bool groupable_ = false;
     // The flexes recorded for the group being drawn: the draws that follow, until another group's weights come, carry them.
-    GeometryHandle flexGeometry_ = kNoGeometry;
-    uint32_t flexGroup_ = 0;
+    std::vector<FlexGroup> flexGroups_;    // of the pass being drawn, in draw order
     std::vector<FlexWeight> flexWeights_;
 };
 

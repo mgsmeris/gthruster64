@@ -380,10 +380,12 @@ void StockFront::drawGeometry(g64ms::IMatRenderContext& context, GeometryHandle 
         const std::vector<RangeMorph>& ranges = geometry->desc.morphs;
         geometry->morphs.resize(ranges.size(), nullptr);
         for (size_t i = 0; i < ranges.size(); ++i) {
-            if (ranges[i].baseVertex != baseVertex || ranges[i].group != flex->group) continue;
+            if (ranges[i].baseVertex != baseVertex) continue;
+            const size_t group = flex->find(handle, ranges[i].group);
+            if (group == flex->groups.size()) break;
             if (!geometry->morphs[i]) geometry->morphs[i] = createRangeMorph(context, ranges[i]);
             if (!geometry->morphs[i]) break;
-            bindRangeMorph(context, geometry->morphs[i], ranges[i], flex->weights);
+            bindRangeMorph(context, geometry->morphs[i], ranges[i], flex->weightsOf(flex->groups[group]));
             morphBound = true;
             break;
         }

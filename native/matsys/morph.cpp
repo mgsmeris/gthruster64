@@ -150,10 +150,8 @@ bool Morph::hasActiveTarget(std::span<const MorphWeight> weights) const {
 
 void Morph::collectActiveTargets(std::span<const MorphWeight> weights, std::vector<int>& active) const {
     active.clear();
-    const int limit = targets_.empty() ? 0 : targets_.rbegin()->first + 1;
-    const int count = std::min(static_cast<int>(weights.size()), limit);
-    for (int i = 0; i < count; ++i)
-        if (weightDraws(weights[static_cast<size_t>(i)]) && targets_.count(i)) active.push_back(i);
+    for (auto target = targets_.lower_bound(0); target != targets_.end() && target->first < static_cast<int>(weights.size()); ++target)
+        if (weightDraws(weights[static_cast<size_t>(target->first)])) active.push_back(target->first);
 }
 
 void Morph::SelectInList(const MorphList& list) {

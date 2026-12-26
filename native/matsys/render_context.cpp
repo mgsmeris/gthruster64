@@ -785,6 +785,15 @@ void RenderContext::prepareMorph(IMorph& morph) {
     if (morphs_) morphs_->host().prepareMorph(static_cast<Morph&>(reinterpret_cast<GmodMorph&>(morph)));
 }
 
+bool RenderContext::hasMorphRoom(const IMorph& morph) const {
+    return morphs_ && MorphManager::hasRoom(morphList_, static_cast<const Morph&>(reinterpret_cast<const GmodMorph&>(morph)));
+}
+
+bool RenderContext::accumulatesMorph(const IMorph& morph) const {
+    const Morph* const wanted = static_cast<const Morph*>(reinterpret_cast<const GmodMorph*>(&morph));
+    return std::find(morphList_.morphs, morphList_.morphs + morphList_.count, wanted) != morphList_.morphs + morphList_.count;
+}
+
 void RenderContext::BindMorph(IMorph* morph) {
     if (boundMorph_ != morph) api_.FlushBufferedPrimitives();
     api_.EnableHWMorphing(morph != nullptr);

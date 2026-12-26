@@ -154,7 +154,17 @@ private:
         std::vector<IMaterialVar*> overrideParams;
         std::array<int, 6> overridePlaces{};     // where the variables a bind overrides were found last
         BindRecord* boundRecord = nullptr;
+        // What the morph accumulator holds, until the slot ends: a later pass of the model draws the same flexes again.
+        struct Accumulated {
+            IMorph* morph;
+            bool moves;                          // false: no weight of it draws, it has no tile
+            std::vector<sr::FlexWeight> weights;
+        };
+        std::vector<Accumulated> accumulated;
+        size_t accumulatedCount = 0;             // of `accumulated`, whose entries keep their memory
     };
+    // Binds the morph of the geometry's range at `baseVertex` with its weights accumulated. False: the range is drawn unflexed.
+    bool bindFlexes(RenderContext& context, sr::GeometryHandle handle, uint32_t baseVertex, const sr::FlexDraw& flex);
     std::array<BindScratch, kDrawSlots> scratch_;
     bool glintImageReported_ = false;
 };

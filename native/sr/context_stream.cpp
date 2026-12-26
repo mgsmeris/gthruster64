@@ -79,7 +79,7 @@ IMorph* createRangeMorph(g64ms::IMatRenderContext& context, const RangeMorph& da
     return morph;
 }
 
-void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights) {
+void accumulateRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights) {
     // One weight per target, the targets that no active flex names zero; the pass draws only the targets that have a weight.
     thread_local std::vector<MorphWeight_t> all;
     all.assign(data.endTarget - data.firstTarget, MorphWeight_t{});
@@ -88,8 +88,12 @@ void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const Rang
         static_assert(sizeof(MorphWeight_t) == sizeof(weight.values));
         std::memcpy(&all[weight.record - data.firstTarget], weight.values, sizeof weight.values);
     }
-    context.BeginMorphAccumulation();
     context.AccumulateMorph(morph, static_cast<int>(all.size()), all.data());
+}
+
+void bindRangeMorph(g64ms::IMatRenderContext& context, IMorph* morph, const RangeMorph& data, std::span<const FlexWeight> weights) {
+    context.BeginMorphAccumulation();
+    accumulateRangeMorph(context, morph, data, weights);
     context.EndMorphAccumulation();
     context.BindMorph(morph);
 }
@@ -241,15 +245,22 @@ void ContextStream::drawGeometry(GeometryHandle geometry, uint32_t baseVertex, u
     if (!token_) return;
     applyBinding();
     loadBones();
-    const FlexDraw flex{flexGroup_, flexWeights_};
-    const bool flexed = geometry == flexGeometry_ && !flexWeights_.empty();
-    host_.drawGeometry(context_, geometry, baseVertex, firstIndex, indexCount, hasColorStream_ ? &colorStream_ : nullptr, flexed ? &flex : nullptr);
+    const FlexDraw flex{flexGroups_, flexWeights_};
+    host_.drawGeometry(context_, geometry, baseVertex, firstIndex, indexCount, hasColorStream_ ? &colorStream_ : nullptr, !flexGroups_.empty() ? &flex : nullptr);
 }
 
 void ContextStream::morphWeights(GeometryHandle geometry, uint32_t group, const float weights[4], uint32_t record) {
-    if (geometry != flexGeometry_ || group != flexGroup_) flexWeights_.clear();
-    flexGeometry_ = geometry;
-    flexGroup_ = group;
+    const auto isGroup = [&](const FlexGroup& known) { return known.geometry == geometry && known.group == group; };
+    // A group's records come in ascending order, all after another: one that is there already begins the next pass of the model.
+    const bool goesOn = !flexGroups_.empty() && isGroup(flexGroups_.back()) && record > flexWeights_.back().record;
+    if (!goesOn) {
+        if (std::any_of(flexGroups_.begin(), flexGroups_.end(), isGroup)) {
+            flexGroups_.clear();
+            flexWeights_.clear();
+        }
+        flexGroups_.push_back({geometry, group, static_cast<uint32_t>(flexWeights_.size()), 0});
+    }
+    ++flexGroups_.back().count;
     FlexWeight weight{record, {}};
     std::memcpy(weight.values, weights, sizeof weight.values);
     flexWeights_.push_back(weight);
