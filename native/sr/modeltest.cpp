@@ -45,6 +45,7 @@ struct Totals {
     uint64_t activeFlexes = 0;
     size_t eyeModels = 0, eyesWithoutMesh = 0, remapModels = 0, remapOverflows = 0;
     uint64_t decalVertices = 0;
+    uint64_t joinedRanges = 0;   // draw ranges that differ from the one before in slot 0 only
     uint64_t greedyRanges = 0, sequentialRanges = 0;   // draw ranges of the models that need a non-identity palette, by palette order
     uint64_t flexDeltas = 0;
     size_t lodSanityFailures = 0, meshIdMismatches = 0, tristrips = 0, weightSumOdd = 0;
@@ -65,7 +66,7 @@ struct Totals {
         mostRangeTargets = std::max(mostRangeTargets, other.mostRangeTargets); mostRangeVertices = std::max(mostRangeVertices, other.mostRangeVertices);
         extraFailures += other.extraFailures; eyeModels += other.eyeModels; eyesWithoutMesh += other.eyesWithoutMesh; remapModels += other.remapModels;
         remapOverflows += other.remapOverflows; decalVertices += other.decalVertices;
-        orderFailures += other.orderFailures; greedyRanges += other.greedyRanges; sequentialRanges += other.sequentialRanges;
+        orderFailures += other.orderFailures; greedyRanges += other.greedyRanges; joinedRanges += other.joinedRanges; sequentialRanges += other.sequentialRanges;
         flexFailures += other.flexFailures; flexModels += other.flexModels; flexConvertedModels += other.flexConvertedModels; flexDeltas += other.flexDeltas;
         groups += other.groups; ranges += other.ranges; stockStrips += other.stockStrips;
         sourceVertices += other.sourceVertices; builtVertices += other.builtVertices; triangles += other.triangles;
@@ -407,6 +408,18 @@ private:
                         ++t_->structureFailures;
                         note("structure", "range outside its group");
                         return false;
+                    }
+                    // Ranges with one base vertex are drawn as one where slot 0 does not matter: they follow each other and skin alike.
+                    if (r > 0 && range.baseVertex == lod.ranges[group.firstRange + r - 1].baseVertex) {
+                        const DrawRange& before = lod.ranges[group.firstRange + r - 1];
+                        const auto tail = [&](const DrawRange& of) { return std::vector<uint16_t>(data_.palettes[of.palette].bones.begin() + 1, data_.palettes[of.palette].bones.end()); };
+                        ++t_->joinedRanges;
+                        if (range.palette == kNoPalette || range.firstIndex != before.firstIndex + before.indexCount || range.weightClass != before.weightClass ||
+                            data_.palettes[range.palette].skinning != data_.palettes[before.palette].skinning || tail(range) != tail(before)) {
+                            ++t_->structureFailures;
+                            note("structure", "ranges with one base vertex cannot be drawn as one");
+                            return false;
+                        }
                     }
                     const size_t paletteSize = range.palette == kNoPalette ? 1 : data_.palettes[range.palette].bones.size();
                     for (uint32_t i = 0; i < range.indexCount; ++i) {
@@ -1086,6 +1099,7 @@ int main(int argc, char** argv) {
                t.worstNormalAngle);
         printf("  %zu flexed models (%zu with converted flex data), %llu flex deltas; %zu models whose LOD 1 leaves LOD 0's bounds\n", t.flexModels, t.flexConvertedModels,
                static_cast<unsigned long long>(t.flexDeltas), t.lodSanityFailures);
+        printf("  %llu draw ranges differ from the one before in the model matrix only\n", static_cast<unsigned long long>(t.joinedRanges));
         if (t.sequentialRanges)
             printf("  triangle order kept across palettes: %llu draw ranges in order, %llu if triangles could move between palettes\n", static_cast<unsigned long long>(t.sequentialRanges),
                    static_cast<unsigned long long>(t.greedyRanges));

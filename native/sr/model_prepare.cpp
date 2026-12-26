@@ -343,7 +343,7 @@ private:
             plan.trianglePalette.assign(triangleCount, 0);
             plan.triangleWeightClass.assign(triangleCount, 1);
         } else {
-            planPalettes(groupBones_.data(), triangles_.data(), triangleFirstBone_.data(), triangleCount, out_->numBones, hardwareBones_, paletteOrder_, &plan);
+            planPalettes(groupBones_.data(), triangles_.data(), triangleCount, out_->numBones, hardwareBones_, paletteOrder_, &plan);
         }
 
         LodData& lod = *context.lod;
@@ -451,12 +451,14 @@ private:
         BonePalette palette;
         palette.bones = bones;
         const uint16_t id = static_cast<uint16_t>(out_->palettes.size());
+        palette.skinning = skinningIds_.try_emplace(std::vector<uint16_t>(bones.begin() + 1, bones.end()), id).first->second;
         out_->palettes.push_back(std::move(palette));
         paletteIds_.emplace(bones, id);
         return id;
     }
 
-    // Lays the group out batch by batch: one vertex run and one index range per palette, in source triangle order.
+    // Lays the group out batch by batch: one vertex run per palette, in source triangle order, and an index range for each
+    // bone the .vtx has in slot 0 on the way.
     void emitBatches(const PalettePlan& plan, const GroupContext& context, LodData* lod, GroupData* group) {
         std::vector<std::vector<uint32_t>> trianglesOfPalette(plan.palettes.size());
         for (uint32_t t = 0; t < plan.trianglePalette.size(); ++t) trianglesOfPalette[plan.trianglePalette[t]].push_back(t);
@@ -464,7 +466,7 @@ private:
         std::vector<int32_t> slotOfBone(kBoneIdLimit);
         for (size_t p = 0; p < plan.palettes.size(); ++p) {
             if (trianglesOfPalette[p].empty()) continue;
-            const uint16_t paletteId = rigid_ ? kNoPalette : internPalette(plan.palettes[p]);
+            std::vector<uint16_t> palette = plan.palettes[p];
             if (!rigid_) {
                 std::fill(slotOfBone.begin(), slotOfBone.end(), -1);
                 for (size_t slot = 1; slot < plan.palettes[p].size(); ++slot) slotOfBone[plan.palettes[p][slot]] = static_cast<int32_t>(slot);
@@ -472,10 +474,15 @@ private:
             std::fill(remap_.begin(), remap_.end(), -1);
             remap_.resize(groupVertices_.size(), -1);
             const uint32_t baseVertex = static_cast<uint32_t>(lod->vertices.size());
-            const uint32_t firstIndex = static_cast<uint32_t>(lod->indices.size());
+            const size_t firstRange = lod->ranges.size();
 
             uint8_t weightClass = 1;
             for (const uint32_t t : trianglesOfPalette[p]) {
+                if (lod->ranges.size() == firstRange || (!rigid_ && triangleFirstBone_[t] != palette[0])) {
+                    if (!rigid_) palette[0] = triangleFirstBone_[t];
+                    lod->ranges.push_back({baseVertex, static_cast<uint32_t>(lod->indices.size()), 0, rigid_ ? kNoPalette : internPalette(palette), 0});
+                }
+                lod->ranges.back().indexCount += 3;
                 weightClass = std::max(weightClass, plan.triangleWeightClass[t]);
                 for (int corner = 0; corner < 3; ++corner) {
                     const uint16_t groupVertex = triangles_[size_t{t} * 3 + corner];
@@ -488,7 +495,7 @@ private:
                     lod->indices.push_back(static_cast<uint16_t>(emitted));
                 }
             }
-            lod->ranges.push_back({baseVertex, firstIndex, static_cast<uint32_t>(lod->indices.size()) - firstIndex, paletteId, rigid_ ? uint8_t{0} : weightClass});
+            for (size_t r = firstRange; r < lod->ranges.size(); ++r) lod->ranges[r].weightClass = rigid_ ? uint8_t{0} : weightClass;
         }
         sortFlexDeltas(lod, group);
     }
@@ -555,7 +562,7 @@ private:
     bool flexConverted_ = false;
     float flexScale_ = kDefaultVertAnimScale;
     std::vector<std::vector<FlexEntry>> flexByMesh_;
-    std::map<std::vector<uint16_t>, uint16_t> paletteIds_;
+    std::map<std::vector<uint16_t>, uint16_t> paletteIds_, skinningIds_;
 
     // Scratch of the group being built.
     std::vector<SourceVertex> groupVertices_;

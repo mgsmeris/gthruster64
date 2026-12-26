@@ -736,6 +736,15 @@ MaterialVar* Material::knownVar(KnownVar which) {
     return knownVars_[index];
 }
 
+bool Material::readsModelMatrix() {
+    static constexpr const char* kSkinning[] = {"VertexLitGeneric", "UnlitGeneric", "EyeRefract", "Eyes", "Teeth", "DepthWrite"};
+    const IMaterialVar* sway = treeSwayVar();
+    if (sway && sway->GetIntValueInternal() != 0) return true;
+    if (Material* page = subRectPage()) return page->readsModelMatrix();
+    if (!flag2(MATERIAL_VAR2_SUPPORTS_HW_SKINNING)) return true;
+    return std::none_of(std::begin(kSkinning), std::end(kSkinning), [&](const char* name) { return _stricmp(shaderName_.c_str(), name) == 0; });
+}
+
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
     completeVars();
     if (Material* page = subRectPage())

@@ -489,7 +489,7 @@ void testDecalsOfManyBones() {
     delta.position = {10, 0, 0};
     moved->flexDeltas.push_back(delta);
     float flexWeight = 1.0f;
-    const std::array<BindToken, 2> binds{1, 1};
+    const std::array<BindToken, 2> binds{BindToken{1}, BindToken{1}};
     std::vector<DynamicVertex> room(6);
     ContextBlock context;
     DrawRequest request;

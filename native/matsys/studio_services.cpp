@@ -207,7 +207,9 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
     prepared.block->addRef();
     BindRecord* record = takeRecord(&target, prepared.block, ownTint);
     pendingBinds_.push_back(record);
-    return {reinterpret_cast<uint64_t>(record)};
+    if (prepared.block->modelMatrix == VarBlock::ModelMatrix::Unknown)
+        prepared.block->modelMatrix = target.readsModelMatrix() ? VarBlock::ModelMatrix::Read : VarBlock::ModelMatrix::Unread;
+    return {reinterpret_cast<uint64_t>(record), prepared.block->modelMatrix == VarBlock::ModelMatrix::Read};
 }
 
 bool StudioServices::hasProxies(void* material) { return materialOf(material)->HasProxy(); }

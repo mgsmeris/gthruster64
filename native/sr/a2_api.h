@@ -16,6 +16,7 @@ namespace sr {
 
 struct BindToken {
     uint64_t value = 0;              // 0: nothing to bind, the mesh is not drawn
+    bool readsModelMatrix = true;    // the shader reads the matrix in slot 0 besides the skinning; false: draws that differ only in it may be joined
     explicit operator bool() const { return value != 0; }
 };
 

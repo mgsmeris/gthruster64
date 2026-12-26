@@ -6,7 +6,8 @@
 //
 // Slot 0 is kept for the bone the .vtx has there. Its matrix is also the model matrix of the draw, which the shaders read besides the
 // skinning: $treesway turns and measures the sway with it. The bones the vertices name start at slot 1, and a model that fits has them all
-// there in order: from one group to the next only slot 0 changes. A group the .vtx does not mark for the hardware has none of its own and
+// there in order: from one group to the next only slot 0 changes. The plan leaves slot 0 open and does not cut where its bone changes, which
+// only a material that reads the model matrix sees (DrawRange). A group the .vtx does not mark for the hardware has none of its own and
 // keeps the last: stock skins its vertices on the CPU and draws them in the world with the identity (0xFB1A). The sway of
 // such a group is not quite stock's.
 #pragma once
@@ -27,13 +28,13 @@ struct VertexBones {
 };
 
 struct PalettePlan {
-    std::vector<std::vector<uint16_t>> palettes;    // slot -> model bone, slot 0 the .vtx's
+    std::vector<std::vector<uint16_t>> palettes;    // slot -> model bone; slot 0 is left open
     std::vector<uint16_t> trianglePalette;          // per triangle
     std::vector<uint8_t> triangleWeightClass;       // per triangle: most bones on one of its vertices, 1 to 3
 };
 
-// `indices` is a triangle list over `vertices`, `firstBones` the bone in slot 0 for each triangle. hardwareBones must be at least 10.
-void planPalettes(const VertexBones* vertices, const uint16_t* indices, const uint16_t* firstBones, size_t triangleCount, int modelBones, int hardwareBones,
-                   PaletteOrder order, PalettePlan* plan);
+// `indices` is a triangle list over `vertices`. hardwareBones must be at least 10.
+void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int modelBones, int hardwareBones, PaletteOrder order,
+                  PalettePlan* plan);
 
 }   // namespace sr

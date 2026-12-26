@@ -229,6 +229,9 @@ public:
     IMaterialVar* FindVar(const char* name, bool* found, bool complain = true) override;
     // $treesway, null without one. Asked for every model tested against the occluders, so the material remembers where it is. Game thread.
     const IMaterialVar* treeSwayVar() { return knownVar(KnownVar::TreeSway); }
+    // Whether the shader reads the model matrix of a model with bones besides the skinning: to sway, or because it does not skin. True for a
+    // shader not known to leave it alone. Game thread.
+    bool readsModelMatrix();
     // The same for $lightmap, asked for every mesh that is drawn.
     MaterialVar* lightmapVar() { return knownVar(KnownVar::Lightmap); }
     // The mapping size of the representative texture; 64 without one (stock 0x11000). The engine divides the texture coordinates of the

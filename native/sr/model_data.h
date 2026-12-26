@@ -36,8 +36,11 @@ struct BuildOptions {
 // slot -> model bone. Slot 0 is the .vtx's (model_restrip.h), the vertices name the others.
 struct BonePalette {
     std::vector<uint16_t> bones;
+    uint16_t skinning = 0;   // the first palette with the same bones from slot 1 on: palettes with equal numbers skin alike
 };
 
+// Triangles of a group with one palette. Ranges that follow each other with one base vertex differ only in slot 0 (joins): a material that
+// does not read the model matrix draws them as one.
 struct DrawRange {
     uint32_t baseVertex = 0;         // first vertex of the batch, in the LOD's vertex array
     uint32_t firstIndex = 0;         // in the LOD's index array; the indices are relative to baseVertex

@@ -19,8 +19,7 @@ private:
 };
 
 struct Palette {
-    explicit Palette(uint16_t firstBone) : bones{firstBone} {}
-    std::vector<uint16_t> bones;
+    std::vector<uint16_t> bones{0};
     BoneSet members;   // of the slots from 1 on
 };
 
@@ -35,9 +34,9 @@ struct TriangleBones {
     }
 };
 
-// A run of consecutive triangles shares a palette until the next triangle has another bone in slot 0 or would need a slot beyond `hardwareBones`.
-void planSequential(const VertexBones* vertices, const uint16_t* indices, const uint16_t* firstBones, size_t triangleCount, int hardwareBones, PalettePlan* plan) {
-    Palette current(0);
+// A run of consecutive triangles shares a palette until the next triangle would need a slot beyond `hardwareBones`.
+void planSequential(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int hardwareBones, PalettePlan* plan) {
+    Palette current;
     bool open = false;
     const auto closeRun = [&] {
         if (open) plan->palettes.push_back(std::move(current.bones));
@@ -51,8 +50,8 @@ void planSequential(const VertexBones* vertices, const uint16_t* indices, const 
         }
         int missing = 0;
         for (int k = 0; k < needed.count; ++k) missing += !current.members.contains(needed.bone[k]);
-        if (open && (current.bones[0] != firstBones[t] || static_cast<int>(current.bones.size()) + missing > hardwareBones)) closeRun();
-        if (!open) current = Palette(firstBones[t]);
+        if (open && static_cast<int>(current.bones.size()) + missing > hardwareBones) closeRun();
+        if (!open) current = Palette();
         open = true;
         for (int k = 0; k < needed.count; ++k) {
             if (current.members.contains(needed.bone[k])) continue;
@@ -66,8 +65,8 @@ void planSequential(const VertexBones* vertices, const uint16_t* indices, const 
 
 }   // namespace
 
-void planPalettes(const VertexBones* vertices, const uint16_t* indices, const uint16_t* firstBones, size_t triangleCount, int modelBones, int hardwareBones,
-                   PaletteOrder order, PalettePlan* plan) {
+void planPalettes(const VertexBones* vertices, const uint16_t* indices, size_t triangleCount, int modelBones, int hardwareBones, PaletteOrder order,
+                  PalettePlan* plan) {
     plan->palettes.clear();
     plan->trianglePalette.assign(triangleCount, 0);
     plan->triangleWeightClass.assign(triangleCount, 1);
@@ -79,19 +78,13 @@ void planPalettes(const VertexBones* vertices, const uint16_t* indices, const ui
     }
 
     if (modelBones < hardwareBones) {
-        for (size_t t = 0; t < triangleCount; ++t) {
-            if (t == 0 || firstBones[t] != firstBones[t - 1]) {
-                std::vector<uint16_t>& whole = plan->palettes.emplace_back(static_cast<size_t>(modelBones) + 1);
-                whole[0] = firstBones[t];
-                for (size_t slot = 1; slot < whole.size(); ++slot) whole[slot] = static_cast<uint16_t>(slot - 1);
-            }
-            plan->trianglePalette[t] = static_cast<uint16_t>(plan->palettes.size() - 1);
-        }
+        std::vector<uint16_t>& whole = plan->palettes.emplace_back(static_cast<size_t>(modelBones) + 1);
+        for (size_t slot = 1; slot < whole.size(); ++slot) whole[slot] = static_cast<uint16_t>(slot - 1);
         return;
     }
 
     if (order == PaletteOrder::Sequential) {
-        planSequential(vertices, indices, firstBones, triangleCount, hardwareBones, plan);
+        planSequential(vertices, indices, triangleCount, hardwareBones, plan);
         return;
     }
 
@@ -108,7 +101,6 @@ void planPalettes(const VertexBones* vertices, const uint16_t* indices, const ui
         size_t best = open.size();
         int bestMissing = hardwareBones + 1;
         for (size_t p = 0; p < open.size() && bestMissing > 0; ++p) {
-            if (open[p].bones[0] != firstBones[t]) continue;
             int missing = 0;
             for (int k = 0; k < needed.count; ++k) missing += !open[p].members.contains(needed.bone[k]);
             if (missing < bestMissing && static_cast<int>(open[p].bones.size()) + missing <= hardwareBones) {
@@ -116,7 +108,7 @@ void planPalettes(const VertexBones* vertices, const uint16_t* indices, const ui
                 bestMissing = missing;
             }
         }
-        if (best == open.size()) open.emplace_back(firstBones[t]);
+        if (best == open.size()) open.emplace_back();
         Palette& palette = open[best];
         for (int k = 0; k < needed.count; ++k) {
             if (palette.members.contains(needed.bone[k])) continue;

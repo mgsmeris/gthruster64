@@ -48,7 +48,17 @@ constexpr BoneMatrix kIdentityBone = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}
 struct MeshCursor {
     uint32_t map = kIdentityMap;
     int weights = -1;
+
+    // Whether vertices of `palette` are skinned right with the map there is; slot 0 may hold another bone.
+    bool skins(const HardwareModel& model, uint32_t palette) const {
+        return map != kIdentityMap && model.palettes[map].skinning == model.palettes[palette].skinning;
+    }
 };
+
+// Whether `next` goes on where `range` ends with another bone in slot 0 only (DrawRange).
+bool joins(const HwRange& range, const HwRange& next) {
+    return next.baseVertex == range.baseVertex && next.firstIndex == range.firstIndex + range.indexCount && next.weightClass == range.weightClass;
+}
 
 FlexWeights flexWeightsOf(const DrawRequest& request) {
     return {{request.flexWeights, static_cast<size_t>(request.numFlexWeights)}, {request.flexDelayedWeights, static_cast<size_t>(request.numFlexWeights)}};
@@ -93,8 +103,9 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(request.lod)];
     const bool skinned = model.numBones > 1;
     for (int b = 0; b < request.numBinds; ++b) {
-        if (!request.binds[b]) continue;
-        stream.bind(request.binds[b]);
+        const BindToken bind = request.binds[b];
+        if (!bind) continue;
+        stream.bind(bind);
         const MeshSpan& span = geometry.meshes[request.meshIds[b]];
         for (uint32_t g = span.firstGroup; g < span.firstGroup + span.numGroups; ++g) {
             const HwGroup& group = geometry.groups[g];
@@ -107,7 +118,10 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
             // Also in the depth passes: the stream keeps only the last group's weights, which would flex that group alone.
             if (request.flexWeights && (group.flags & kGroupFlexed) && group.numFlexDeltas) recordGroupMorph(request, geometry, group, g, handle, stream);
             for (uint32_t r = 0; r < group.numRanges; ++r) {
-                const HwRange& range = geometry.ranges[group.firstRange + r];
+                HwRange range = geometry.ranges[group.firstRange + r];
+                if (!bind.readsModelMatrix)
+                    for (; r + 1 < group.numRanges && joins(range, geometry.ranges[group.firstRange + r + 1]); ++r)
+                        range.indexCount += geometry.ranges[group.firstRange + r + 1].indexCount;
                 if (skinned) {
                     if (range.weightClass != cursor->weights) {
                         cursor->weights = range.weightClass;
@@ -115,7 +129,7 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
                     }
                     if (range.palette == kNoPalette) {
                         setIdentityMap(stream, cursor);
-                    } else if (range.palette != cursor->map) {
+                    } else if (range.palette != cursor->map && (bind.readsModelMatrix || !cursor->skins(model, range.palette))) {
                         cursor->map = range.palette;
                         const std::vector<uint16_t>& bones = model.palettes[range.palette].bones;
                         stream.setBoneMap(bones.data(), static_cast<int>(bones.size()));

@@ -78,6 +78,9 @@ public:
     uint64_t lastBuffer = ~0ull;
     // The material's change id when the variables were copied (Material::publishVars); the caches a shader fills while it draws go by it.
     uint32_t changeId = 0;
+    // Material::readsModelMatrix of these variables, asked at the block's first use by a model.
+    enum class ModelMatrix : uint8_t { Unknown, Read, Unread };
+    ModelMatrix modelMatrix = ModelMatrix::Unknown;
     VarBlock(const VarBlock&) = delete;
     VarBlock& operator=(const VarBlock&) = delete;
 
