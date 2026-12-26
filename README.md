@@ -829,13 +829,13 @@ Run these from the repository root, in this order. Output folders are created as
    .\native\build.cmd
    ```
 
-4. Create a release package in `release\`. Its version is the one in [release-version.txt](release-version.txt):
+4. Create a package in `release\`. This raises the last number in [release-version.txt](release-version.txt) by one, so every package has its own version:
 
    ```powershell
    .\native\package.cmd
    ```
 
-   With `release`, the package has no `.pdb` files, which is what the GitHub releases contain:
+   With `release`, the version stays as it is and the package has no `.pdb` files. This is what the GitHub releases contain:
 
    ```powershell
    .\native\package.cmd release
@@ -852,7 +852,7 @@ Run these from the repository root, in this order. Output folders are created as
 3. It fails if the zip contains any `.pdb`, `.ilk`, `.exp`, `.lib`, `.map` or object file.
 4. It publishes the zip as a release tagged `v<version>`.
 
-Local builds and GitHub releases share one version number, for example `0.2.79`. To publish a release, raise that number in the commit that should become it. Commits that leave it alone aren't released, so a lot of the work described here is newer than the latest release.
+Local builds and GitHub releases share one version number, for example `0.2.79`. Every local package raises it, and a push to `main` with a number that isn't released yet publishes it. Not every local package is pushed, so numbers can be missing on GitHub, and a lot of the work described here is newer than the latest release.
 
 The build lock of a GitHub release is the one in [tested-builds/](native/tested-builds/), so it's only as current as the last package made next to the game.
 

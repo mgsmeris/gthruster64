@@ -3,9 +3,10 @@ rem Builds the release: ..\release\gthruster64\ (the files the installer copies)
 rem ..\release\gthruster64-<version>.zip. Run build.cmd first. The tested game build recorded
 rem is this computer's Garry's Mod: record it only after the tests passed on it.
 rem dotnet publish needs the win-x64 runtime packs (NuGet downloads them on first use).
-rem The version is the one in ..\release-version.txt, the same for local and GitHub builds.
+rem The version is in ..\release-version.txt, the same for local and GitHub builds. A package made here raises its last
+rem number by one, so no two packages carry the same version; the file is written when the package is complete.
 rem   package.cmd            the symbols (.pdb) go in, for crash reports and CPU captures on this computer
-rem   package.cmd release    no symbols or other debug files: the release published on GitHub
+rem   package.cmd release    no symbols or other debug files, the version as it is: the release published on GitHub
 setlocal
 set G64_PDB=1
 if /i "%~1"=="release" set G64_PDB=0
@@ -14,6 +15,10 @@ set VERSION=
 set /p VERSION=<"%~dp0..\release-version.txt"
 for /f "tokens=* delims= " %%v in ("%VERSION%") do set VERSION=%%v
 echo %VERSION%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul || (echo release-version.txt must hold a version like 0.2.79 & exit /b 1)
+if %G64_PDB%==1 for /f "tokens=1-3 delims=." %%a in ("%VERSION%") do (
+  set /a G64_PATCH=%%c+1 >nul
+  call set VERSION=%%a.%%b.%%G64_PATCH%%
+)
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
@@ -92,4 +97,5 @@ powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: s
 pushd ..\release
 tar -a -cf gthruster64-%VERSION%.zip gthruster64 || (popd & exit /b 1)
 popd
+if %G64_PDB%==1 (>"%~dp0..\release-version.txt" echo %VERSION%) || exit /b 1
 echo packaged ..\release\gthruster64-%VERSION%.zip
