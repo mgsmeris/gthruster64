@@ -152,6 +152,7 @@ private:
     struct BindScratch {
         std::vector<std::unique_ptr<class MaterialVar>> overrideVars;
         std::vector<IMaterialVar*> overrideParams;
+        std::array<int, 6> overridePlaces{};     // where the variables a bind overrides were found last
         BindRecord* boundRecord = nullptr;
     };
     std::array<BindScratch, kDrawSlots> scratch_;

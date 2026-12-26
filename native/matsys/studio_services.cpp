@@ -37,10 +37,12 @@ Material* materialOf(void* material) {
     return static_cast<Material*>(static_cast<IMaterialInternal*>(static_cast<IMaterial*>(material)));
 }
 
-// The variable of `name` in `vars`, case insensitive, or -1.
-int findVar(IMaterialVar* const* vars, size_t count, const char* name) {
+// The variable of `name` in `vars`, case insensitive, or -1. `last` is where it was the last time: materials of one shader have it in one place.
+int findVar(IMaterialVar* const* vars, size_t count, const char* name, int& last) {
+    const auto isIt = [&](size_t i) { return _stricmp(vars[i]->GetName(), name) == 0; };
+    if (last >= 0 && static_cast<size_t>(last) < count && isIt(static_cast<size_t>(last))) return last;
     for (size_t i = 0; i < count; ++i) {
-        if (_stricmp(vars[i]->GetName(), name) == 0) return static_cast<int>(i);
+        if (isIt(i)) return last = static_cast<int>(i);
     }
     return -1;
 }
@@ -422,8 +424,11 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
 
     overrideVars.clear();
     overrideParams.assign(params, params + count);
-    const auto overrideVar = [&](const char* name) -> MaterialVar* {
-        const int index = findVar(params, count, name);
+    enum Overridden { kColor, kAlpha, kEyeOrigin, kIrisU, kIrisV, kGlint };
+    const auto overrideVar = [&](Overridden which) -> MaterialVar* {
+        static constexpr const char* kNames[] = {"$color", "$alpha", "$eyeorigin", "$irisu", "$irisv", "$glint"};
+        static_assert(std::size(kNames) == std::tuple_size_v<decltype(scratch.overridePlaces)>);
+        const int index = findVar(params, count, kNames[which], scratch.overridePlaces[which]);
         if (index < 0) return nullptr;
         auto copy = std::make_unique<MaterialVar>(params[index]->GetName(), params[index]->GetNameAsSymbol(), nullptr);
         copy->CopyFrom(params[index]);
@@ -432,16 +437,16 @@ void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const
         return overrideVars.back().get();
     };
     if (modulated) {
-        if (MaterialVar* color = overrideVar("$color")) color->SetVecValue3(constants.color[0], constants.color[1], constants.color[2]);
-        if (MaterialVar* alpha = overrideVar("$alpha")) alpha->SetFloatValue(constants.color[3]);
+        if (MaterialVar* color = overrideVar(kColor)) color->SetVecValue3(constants.color[0], constants.color[1], constants.color[2]);
+        if (MaterialVar* alpha = overrideVar(kAlpha)) alpha->SetFloatValue(constants.color[3]);
     }
     if (constants.hasEye) {
-        if (MaterialVar* origin = overrideVar("$eyeorigin")) origin->SetVecValue3(constants.eye.origin[0], constants.eye.origin[1], constants.eye.origin[2]);
-        if (MaterialVar* irisU = overrideVar("$irisu")) irisU->SetVecValue4(constants.eye.irisU[0], constants.eye.irisU[1], constants.eye.irisU[2], constants.eye.irisU[3]);
-        if (MaterialVar* irisV = overrideVar("$irisv")) irisV->SetVecValue4(constants.eye.irisV[0], constants.eye.irisV[1], constants.eye.irisV[2], constants.eye.irisV[3]);
+        if (MaterialVar* origin = overrideVar(kEyeOrigin)) origin->SetVecValue3(constants.eye.origin[0], constants.eye.origin[1], constants.eye.origin[2]);
+        if (MaterialVar* irisU = overrideVar(kIrisU)) irisU->SetVecValue4(constants.eye.irisU[0], constants.eye.irisU[1], constants.eye.irisU[2], constants.eye.irisU[3]);
+        if (MaterialVar* irisV = overrideVar(kIrisV)) irisV->SetVecValue4(constants.eye.irisV[0], constants.eye.irisV[1], constants.eye.irisV[2], constants.eye.irisV[3]);
     }
     if (constants.glint) {
-        if (MaterialVar* glint = overrideVar("$glint")) glint->SetTextureValue(static_cast<ITexture*>(constants.glint));
+        if (MaterialVar* glint = overrideVar(kGlint)) glint->SetTextureValue(static_cast<ITexture*>(constants.glint));
     }
     renderContext.bindRecorded(*record->material, overrideParams.data(), record->block->changeId);
 }
